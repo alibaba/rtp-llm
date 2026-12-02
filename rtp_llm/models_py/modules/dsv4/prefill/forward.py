@@ -121,6 +121,7 @@ from rtp_llm.models_py.modules.factory.attention.common import (
 from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.chunked_layer import (
     synchronized_moe_chunk_plan,
 )
+from rtp_llm.models_py.utils.cuda_graph_warmup import stream_is_capturing
 from rtp_llm.ops import ParallelismConfig
 from rtp_llm.ops.compute_ops import (
     KVCache,
@@ -366,6 +367,17 @@ def forward_layers(
     owned KV regions are registered with the PD-disagg cache_store immediately
     after that layer's forward.
     """
+    # Defragment cached blocks on large prefills before allocating the
+    # multi-GiB PrefillWorkspace, skipping while CUDA graph capture is active.
+    if (
+        getattr(v4, "_defrag_before_large_prefill", False)
+        and int(input_ids.size(0)) > 8192
+        and input_ids.is_cuda
+    ):
+        if not stream_is_capturing(input_ids.device):
+            with torch.cuda.device(input_ids.device):
+                torch.cuda.empty_cache()
+
     # Allocate the max-sized workspace before CP metadata, embedding, or any
     # other forward-local CUDA tensor. If embedding lands in the cached block
     # first, it can split the only contiguous region large enough for this
@@ -379,10 +391,10 @@ def forward_layers(
         )
         ws = PrefillWorkspace(
             input_ids.device,
-            q_rows=v4._prefill_ws_q_rows,
+            q_rows=int(v4._prefill_ws_q_rows),
             q_dim=v4._prefill_ws_q_dim,
             reserve_cp=reserve_cp,
-            cp_rows=v4._prefill_ws_full_rows,
+            cp_rows=int(v4._prefill_ws_full_rows),
             main_w=v4._prefill_ws_main_w,
             idx_w=v4._prefill_ws_idx_w,
         )
@@ -515,7 +527,7 @@ def forward_layers(
                 any_cont_for_meta = bool((host_prefix_lengths > 0).any().item())
             elif (
                 positions.device.type == "cpu"
-                or not torch.cuda.is_current_stream_capturing()
+                or not stream_is_capturing(positions.device)
             ):
                 sp_int_for_meta = int(positions[0].item())
             else:
@@ -741,7 +753,7 @@ def forward_prefill(
     # boundaries retained at capture time, and D2H copies are not capture-safe.
     host_cu_seqlens = attn.cu_seqlens
     cu_seqlens_device = attn.cu_seqlens_device
-    is_capturing = input_ids.is_cuda and torch.cuda.is_current_stream_capturing()
+    is_capturing = stream_is_capturing(input_ids.device)
     framework_cu_seqlens = host_cu_seqlens
     if (
         is_capturing

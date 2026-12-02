@@ -20,11 +20,12 @@ from rtp_llm.config.log_config import setup_logging
 from rtp_llm.config.py_config_modules import PyEnvConfigs, resolve_engine_restart_limit
 from rtp_llm.config.server_config_setup import (
     load_gpu_nic_affinity,
+    normalize_legacy_vit_role,
     setup_and_configure_server,
 )
 from rtp_llm.distribute.distributed_server import get_local_world_info
 from rtp_llm.models_py.distributed.rank_layout import RankLayout
-from rtp_llm.ops import RoleType, SpeculativeType, VitSeparation
+from rtp_llm.ops import RoleType, SpeculativeType
 from rtp_llm.server.server_args.server_args import setup_args
 from rtp_llm.utils.backend_restart import ShutdownRequested
 from rtp_llm.utils.concurrency_controller import init_controller
@@ -942,17 +943,7 @@ def start_server(py_env_configs: PyEnvConfigs):
             py_env_configs.server_config.backend_post_frontend_drain_seconds
         ),
     )
-    # Backward compat: VIT_SEPARATION=ROLE without ROLE_TYPE=VIT
-    if (
-        py_env_configs.vit_config.vit_separation == VitSeparation.VIT_SEPARATION_ROLE
-        and py_env_configs.role_config.role_type == RoleType.PDFUSION
-    ):
-        logging.warning(
-            "VIT_SEPARATION=ROLE detected without ROLE_TYPE=VIT. "
-            "Auto-setting ROLE_TYPE=VIT for backward compatibility. "
-            "Please migrate to ROLE_TYPE=VIT explicitly."
-        )
-        py_env_configs.role_config.role_type = RoleType.VIT
+    normalize_legacy_vit_role(py_env_configs)
 
     dash_sc_enabled = py_env_configs.role_config.role_type != RoleType.VIT
     py_env_configs.server_config.validate_port_layout(dash_sc_enabled=dash_sc_enabled)

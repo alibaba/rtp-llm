@@ -3003,6 +3003,62 @@ void MtpExecutor::releaseAllModelBuffers() {
     }
 }
 
+bool MtpExecutor::isPrefillPhaseStream(const GenerateStreamPtr& stream) {
+    if (!stream) {
+        return false;
+    }
+    return isPrefillOnly(stream) || (!stream->hasMtpCacheSnapshot() && stream->isContextStream());
+}
+
+void MtpExecutor::validateAndFilterStreams(std::list<GenerateStreamPtr>& streams, RoleType role_type) {
+    std::vector<std::list<GenerateStreamPtr>::iterator> prefill_iters;
+
+    for (auto it = streams.begin(); it != streams.end();) {
+        const auto& stream = *it;
+        if (!stream || stream->hasError()) {
+            it = streams.erase(it);
+            continue;
+        }
+        if (isPrefillOnly(stream)) {
+            if (role_type == RoleType::DECODE) {
+                stream->reportError(ErrorCode::INVALID_PARAMS, kDecodeRolePrefillOnlyError);
+                it = streams.erase(it);
+                continue;
+            }
+            prefill_iters.push_back(it);
+            ++it;
+            continue;
+        }
+        if (auto error = LogitsProcessorFactory::validateMtpCompatibility(stream->getAllLogitsProcessorPtr());
+            error.has_value()) {
+            stream->reportError(error->code(), error->ToString());
+            it = streams.erase(it);
+            continue;
+        }
+        if (isPrefillPhaseStream(stream)) {
+            prefill_iters.push_back(it);
+        }
+        ++it;
+    }
+
+    if (prefill_iters.size() > 1) {
+        const bool first_prefill_only = isPrefillOnly(*prefill_iters.front());
+        const bool mixed              = std::any_of(std::next(prefill_iters.begin()),
+                                         prefill_iters.end(),
+                                         [first_prefill_only](const auto& bucket_it) {
+                                             return isPrefillOnly(*bucket_it) != first_prefill_only;
+                                         });
+        if (mixed) {
+            for (const auto& bucket_it : prefill_iters) {
+                if (!(*bucket_it)->hasError()) {
+                    (*bucket_it)->reportError(ErrorCode::INVALID_PARAMS, kMixedExecutionModeBatchError);
+                }
+                streams.erase(bucket_it);
+            }
+        }
+    }
+}
+
 void MtpExecutor::prepareStreams(const std::list<GenerateStreamPtr>& streams,
                                  std::list<GenerateStreamPtr>&       prefill_streams,
                                  std::list<GenerateStreamPtr>&       decode_streams) {
@@ -3035,7 +3091,7 @@ void MtpExecutor::prepareStreams(const std::list<GenerateStreamPtr>& streams,
         // speculative buffer were initialized before the first async round;
         // repeated writes here would race the worker's specUpdate reads/writes.
         const bool use_mtp_snapshot = stream->hasMtpCacheSnapshot();
-        const bool is_context       = use_mtp_snapshot ? false : stream->isContextStream();
+        const bool is_context       = isPrefillPhaseStream(stream);
 
         // split streams into prefill and decode
         if (is_context) {

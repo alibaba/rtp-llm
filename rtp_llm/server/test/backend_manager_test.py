@@ -1,7 +1,7 @@
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import ANY, MagicMock, Mock, patch
 
 from rtp_llm.config.collective_config import CollectiveConfig
 from rtp_llm.config.py_config_modules import PyEnvConfigs
@@ -83,6 +83,136 @@ class BackendManagerStartupTest(unittest.TestCase):
             collective_config=CollectiveConfig("nccl", False),
             timeout=configs.distribute_config.dist_comm_timeout,
         )
+
+    def test_moe_ep_consistency_failure_blocks_deepep_and_unsupported_raises(self):
+        configs = PyEnvConfigs()
+        configs.parallelism_config.tp_size = 1
+        configs.parallelism_config.dp_size = 4
+        configs.parallelism_config.ep_size = 4
+        configs.parallelism_config.world_size = 4
+        configs.parallelism_config.local_world_size = 2
+        set_parallelism_config(configs.parallelism_config)
+        configs.moe_config.use_deepep_moe = True
+        configs.moe_config.use_all_gather = False
+        configs.moe_config.moe_strategy = "auto"
+
+        server = MagicMock()
+        server.validate_moe_ep_consistency.side_effect = ValueError("EP mismatch")
+        model_config = SimpleNamespace(expert_num=256, task_type=None)
+
+        with (
+            patch.object(backend_manager, "AccessLogger"),
+            patch.object(backend_manager, "DistributedServer", return_value=server),
+            patch.object(backend_manager.kmonitor, "init"),
+            patch.object(backend_manager, "init_distributed_environment"),
+            patch.object(backend_manager, "get_world_info"),
+            patch.object(
+                backend_manager.ModelFactory,
+                "create_model_config",
+                return_value=model_config,
+            ),
+            patch.object(
+                backend_manager.ModelFactory, "update_engine_config_from_model_config"
+            ),
+            patch(
+                "rtp_llm.models_py.distributed.deepep_wrapper.DeepEPWrapper.supported",
+                return_value=False,
+            ),
+            patch(
+                "rtp_llm.models_py.distributed.deepep_wrapper.init_deepep_wrapper"
+            ) as init_deepep,
+        ):
+            manager = BackendManager(configs)
+            with self.assertRaisesRegex(ValueError, "EP mismatch"):
+                manager.start()
+        server.validate_moe_ep_consistency.assert_called_once_with(
+            ANY, 256, deepep_supported=False
+        )
+        init_deepep.assert_not_called()
+
+        from rtp_llm.models_py.distributed import deepep_wrapper
+
+        with patch.object(
+            deepep_wrapper.DeepEPWrapper, "supported", return_value=False
+        ):
+            with self.assertRaisesRegex(RuntimeError, "not supported"):
+                deepep_wrapper.init_deepep_wrapper(MagicMock(), model_config)
+
+    def test_start_skips_deepep_probe_import_when_not_required(self):
+        for use_deepep, strategy in ((False, "auto"), (True, "mega_moe")):
+            with self.subTest(use_deepep=use_deepep, strategy=strategy):
+                configs = PyEnvConfigs()
+                configs.parallelism_config.tp_size = 1
+                configs.parallelism_config.dp_size = 4
+                configs.parallelism_config.ep_size = 4
+                configs.parallelism_config.world_size = 4
+                configs.parallelism_config.local_world_size = 2
+                set_parallelism_config(configs.parallelism_config)
+                configs.moe_config.use_deepep_moe = use_deepep
+                configs.moe_config.use_all_gather = False
+                configs.moe_config.moe_strategy = strategy
+
+                server = MagicMock()
+                server.validate_moe_ep_consistency.side_effect = RuntimeError(
+                    "stop after preflight"
+                )
+                model_config = SimpleNamespace(expert_num=256, task_type=None)
+
+                with (
+                    patch.dict(
+                        "sys.modules",
+                        {"rtp_llm.models_py.distributed.deepep_wrapper": None},
+                    ),
+                    patch.object(backend_manager, "AccessLogger"),
+                    patch.object(
+                        backend_manager, "DistributedServer", return_value=server
+                    ),
+                    patch.object(backend_manager.kmonitor, "init"),
+                    patch.object(backend_manager, "init_distributed_environment"),
+                    patch.object(backend_manager, "get_world_info"),
+                    patch.object(
+                        backend_manager.ModelFactory,
+                        "create_model_config",
+                        return_value=model_config,
+                    ),
+                    patch.object(
+                        backend_manager.ModelFactory,
+                        "update_engine_config_from_model_config",
+                    ),
+                ):
+                    manager = BackendManager(configs)
+                    with self.assertRaisesRegex(RuntimeError, "stop after preflight"):
+                        manager.start()
+                server.validate_moe_ep_consistency.assert_called_once_with(
+                    ANY, 256, deepep_supported=None
+                )
+
+    def test_world_topology_mismatch_fails_before_init_distributed_environment(self):
+        configs = PyEnvConfigs()
+        configs.parallelism_config.tp_size = 2
+        configs.parallelism_config.dp_size = 1
+        configs.parallelism_config.ep_size = 2
+        configs.parallelism_config.world_size = 2
+        configs.parallelism_config.local_world_size = 2
+        set_parallelism_config(configs.parallelism_config)
+
+        server = MagicMock()
+        server.validate_world_topology_consistency.side_effect = ValueError(
+            "WORLD topology mismatch across ranks"
+        )
+        with (
+            patch.object(backend_manager, "AccessLogger"),
+            patch.object(backend_manager, "DistributedServer", return_value=server),
+            patch.object(backend_manager.kmonitor, "init"),
+            patch.object(
+                backend_manager, "init_distributed_environment"
+            ) as init_dist,
+        ):
+            manager = BackendManager(configs)
+            with self.assertRaisesRegex(ValueError, "WORLD topology mismatch"):
+                manager.start()
+        server.validate_world_topology_consistency.assert_called_once()
+        init_dist.assert_not_called()
 
 
 class BackendManagerStopTest(unittest.TestCase):
@@ -200,6 +330,7 @@ class BackendManagerDeepEPTest(unittest.TestCase):
     def test_mega_moe_skips_deepep_but_other_strategies_initialize_it(self):
         for strategy in (
             "mega_moe",
+            " mega_moe ",
             "mega_moe_se",
             "mega_moe_fp8",
             "mega_moe_fp8_se",
@@ -220,6 +351,7 @@ class BackendManagerDeepEPTest(unittest.TestCase):
                 factory = Mock()
                 factory.create_model_config.return_value.expert_num = 8
                 init_deepep = Mock()
+                deepep_wrapper_cls = Mock(supported=Mock(return_value=True))
                 with (
                     patch.multiple(
                         "rtp_llm.server.backend_manager",
@@ -234,17 +366,20 @@ class BackendManagerDeepEPTest(unittest.TestCase):
                         "sys.modules",
                         {
                             "rtp_llm.models_py.distributed.deepep_wrapper": SimpleNamespace(
-                                init_deepep_wrapper=init_deepep
+                                DeepEPWrapper=deepep_wrapper_cls,
+                                init_deepep_wrapper=init_deepep,
                             )
                         },
                     ),
                 ):
                     manager.start()
                 if strategy == "auto":
+                    deepep_wrapper_cls.supported.assert_called_once_with()
                     init_deepep.assert_called_once_with(
                         config, factory.create_model_config.return_value
                     )
                 else:
+                    deepep_wrapper_cls.supported.assert_not_called()
                     init_deepep.assert_not_called()
                 factory.from_model_configs.assert_called_once()
 

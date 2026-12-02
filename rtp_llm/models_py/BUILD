@@ -6,13 +6,21 @@ exports_files(
     visibility = ["//rtp_llm/models_py/modules/factory/linear/test:__pkg__"],
 )
 
+exports_files(
+    ["modules/dsv4/fp8/attention.py"],
+    visibility = ["//rtp_llm/models_py/modules/dsv4/ppu/test:__pkg__"],
+)
+
 py_library(
     name = "utils",
     srcs = glob([
         "utils/*.py",
     ]),
     visibility = ["//visibility:public"],
-    deps = ["//rtp_llm:torch"],
+    deps = [
+        "//rtp_llm:device_type",
+        "//rtp_llm:torch",
+    ],
 )
 
 # CPU-only subset of the DSv4 decode package: pure-torch modules plus the
