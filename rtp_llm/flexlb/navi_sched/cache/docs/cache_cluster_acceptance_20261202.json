@@ -1,7 +1,7 @@
 {
   "schema": "navisched-cache-cluster-acceptance/v2",
   "status": "IN_PROGRESS",
-  "updated_at_unix": 1796237713,
+  "updated_at_unix": 1796238931,
   "requirements": {
     "site": "na61",
     "same_site_as_h3": true,
@@ -5833,6 +5833,224 @@
         "mutations": 0
       },
       "scope_note": "A later cold read verified the conditioning and step-state payload SHA-256 after the GPU generation failed."
+    }
+  },
+  "storage_node_turnover_under_business_load": {
+    "observed_deletion_utc": "2026-12-02T18:55:21Z",
+    "job": 6259751,
+    "cold_reader_observations": {
+      "job": 6259751,
+      "as_of_epoch": 1796238296,
+      "pod_membership": {
+        "previous": 10,
+        "current": 10,
+        "unchanged": 9
+      },
+      "all_node_list_calls": 320,
+      "before_sample_epoch": 1796237382,
+      "after_catalog_time": "2026-12-02T18:59:48.564635+00:00",
+      "sample_size": 32,
+      "finished_at_marker_recheck": 0,
+      "lineages_with_fewer_physical_records": 31,
+      "physical_records_before": 32196,
+      "physical_records_after": 29326,
+      "unique_descriptor_counts_and_lengths_retained": 32,
+      "total_unique_gib_after": 14.985,
+      "independent_reader_pods": 2,
+      "sample_full_reads": [
+        {
+          "previously_logged_step": 1,
+          "verified_committed_step": 4,
+          "prefix_mib": 501.58,
+          "first_reader_ms": 5157.51,
+          "second_reader_ms": 5019.19,
+          "two_verified_bundles": true,
+          "whole_prefix_hash_matched": true,
+          "missing_physical_records": 295
+        },
+        {
+          "previously_logged_step": 2,
+          "verified_committed_step": 4,
+          "prefix_mib": 534.79,
+          "first_reader_ms": 5884.88,
+          "second_reader_ms": 4942.47,
+          "two_verified_bundles": true,
+          "whole_prefix_hash_matched": true,
+          "missing_physical_records": 285
+        },
+        {
+          "previously_logged_step": 3,
+          "verified_committed_step": 3,
+          "prefix_mib": 475.28,
+          "first_reader_ms": 4990.56,
+          "second_reader_ms": 4392.59,
+          "two_verified_bundles": true,
+          "whole_prefix_hash_matched": true,
+          "missing_physical_records": 298
+        },
+        {
+          "previously_logged_step": 4,
+          "verified_committed_step": 4,
+          "prefix_mib": 493.51,
+          "first_reader_ms": 4228.74,
+          "second_reader_ms": 3996.65,
+          "two_verified_bundles": true,
+          "whole_prefix_hash_matched": true,
+          "missing_physical_records": 50
+        }
+      ],
+      "scope": "Two fresh client processes in different surviving storage pods read the same four keys after a real storage endpoint change. They validated the contiguous prefixes and independently hashed each referenced conditioning and step bundle. Before the change, only descriptor counts and aggregate sizes were captured for all 32 keys."
+    },
+    "list_budget_recheck": {
+      "observed": "2026-12-02T19:11:53.468597+00:00",
+      "per_get_catalog_budget_fraction": "1/3 of 5000 ms",
+      "all_ten_nodes_replied_in_rounds": 32,
+      "catalog_wall_ms": {
+        "min": 2.736,
+        "median": 3.377,
+        "max": 6.09
+      },
+      "chunks_by_distinct_surviving_copy_count": {
+        "2": 13228,
+        "1": 2870
+      },
+      "sample_chunks_on_new_endpoint": 0,
+      "payload_reads": 0,
+      "measurement": "Fresh client in one surviving NA61 storage pod. Timings cover parallel LIST responses to one key. Source API returns validated lengths and chain IDs. This does not time cross-site GIG propagation."
+    },
+    "application_during_turnover": {
+      "window_epoch_half_open": [
+        1796237420,
+        1796238140
+      ],
+      "bucket_s": 20,
+      "rates": {
+        "append_mib_s": {
+          "buckets": 36,
+          "positive_buckets": 36,
+          "min": 88.7508,
+          "max": 645.7689
+        },
+        "read_mib_s": {
+          "buckets": 36,
+          "positive_buckets": 36,
+          "min": 587.4702,
+          "max": 1164.7271
+        },
+        "failed_append_qps": {
+          "buckets": 36,
+          "positive_buckets": 0,
+          "min": 0,
+          "max": 0
+        },
+        "failed_read_qps": {
+          "buckets": 36,
+          "positive_buckets": 0,
+          "min": 0,
+          "max": 0
+        },
+        "chunk_get_no_reply_qps": {
+          "buckets": 36,
+          "positive_buckets": 11,
+          "min": 0,
+          "max": 4.3647
+        },
+        "list_no_reply_qps": {
+          "buckets": 36,
+          "positive_buckets": 0,
+          "min": 0,
+          "max": 0
+        },
+        "miss_qps": {
+          "buckets": 36,
+          "positive_buckets": 36,
+          "min": 2.4983,
+          "max": 10.2959
+        },
+        "read_success_qps": {
+          "buckets": 36,
+          "positive_buckets": 36,
+          "min": 1.5667,
+          "max": 2.8769
+        }
+      },
+      "scope": "Application rates from mature 20s samples. One selected value per timestamp across overlapping snapshots. Storage budget contributors counted per timestamp, including overlap. No-reply includes channel loss and expired waits. A positive prefix read may be short. These buckets do not trace individual requests or existing-client subscription propagation."
+    },
+    "memory": {
+      "same_surviving_processes": 9,
+      "cache_charge_and_rss_gib": {
+        "rss": {
+          "min": 82.4,
+          "median": 85.541,
+          "max": 92.455
+        },
+        "rss_delta": {
+          "min": -0.379,
+          "median": 0.986,
+          "max": 1.833
+        },
+        "cache_delta": {
+          "min": -4.204,
+          "median": -4.026,
+          "max": -3.205
+        },
+        "charge": {
+          "min": 69.952,
+          "median": 70.22,
+          "max": 70.535
+        },
+        "anon": {
+          "min": 82.39,
+          "median": 85.529,
+          "max": 92.435
+        }
+      },
+      "new_node_budget_gib": 115.0,
+      "new_endpoint_direct_rss_verified": false,
+      "old_final_cause": "not provided by platform event list",
+      "old_pod_gauge_at_deletion": {
+        "points": 32,
+        "after_delete_points": 2,
+        "peak_gib": 87.943,
+        "last_before_delete_gib": 87.943,
+        "last_before_delete_delta_s": 1,
+        "last_point_relative_to_delete_s": 39
+      }
+    },
+    "second_attempt_delivery_recheck": {
+      "affected": 4,
+      "videos_and_receipts_verified": 4,
+      "driver_handoffs": {
+        "missing": 1,
+        "error": 3
+      },
+      "observed_epoch": 1796237806
+    },
+    "isolated_h3_read_call_profile": {
+      "running_h3_source": "f51ff6a",
+      "client_image_id": 2104,
+      "servers": 3,
+      "source": "Isolated CPU fixture. Each phase used a fresh client, called the real repository and read a verified, unchanged four-step session. Counts measure logical SDK payload bytes and exclude protocol overhead. Blob and tensor values validated during load.",
+      "phases": {
+        "probe": {
+          "prefix_gets": 10,
+          "verified_prefix_bytes": 4224900,
+          "aggregate_returned_bytes": 42249000,
+          "recovered_step": 4
+        },
+        "load": {
+          "prefix_gets": 10,
+          "verified_prefix_bytes": 4224900,
+          "aggregate_returned_bytes": 42249000,
+          "recovered_step": 4
+        }
+      }
+    },
+    "live_during_review": {
+      "observed": "2026-12-03T03:15:10.066765+08:00",
+      "registered_gpu_raylets": 353,
+      "requested_gpu_workers": 1500,
+      "cache_serving": 10
     }
   }
 }
