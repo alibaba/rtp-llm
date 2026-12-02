@@ -60,8 +60,17 @@ size_t blockTableWidth(const StreamGroups& stream_groups, const std::vector<std:
         if (!ordinaryStreamHasBlockTable(stream)) {
             return;
         }
-        const auto& resource = *stream->kvCachePtr();
-        for (int batch = 0; batch < stream->currentBatchSize(); ++batch) {
+        // Normal decode has no device page table, but a pending worker still
+        // owns the token history that currentBatchSize() derives from.
+        const bool use_normal_snapshot =
+            decode && stream->hasPendingAsyncBookkeeping() && stream->hasNormalAsyncDeviceState();
+        if (use_normal_snapshot) {
+            RTP_LLM_CHECK_WITH_INFO(stream->maxBatchSize() == 1 && !stream->hasNumBeams(),
+                                    "Normal async decode snapshots require one non-beam sequence per stream");
+        }
+        const auto& resource   = *stream->kvCachePtr();
+        const int   batch_size = use_normal_snapshot ? 1 : stream->currentBatchSize();
+        for (int batch = 0; batch < batch_size; ++batch) {
             for (const auto& tag : tags) {
                 const auto& ids = kernel ? resource.kernelBlocks(batch, tag) : resource.blocks(batch, tag);
                 width           = std::max(width, ids.size());
@@ -546,9 +555,8 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
                 break;
             }
             const auto& state = stream->getNormalAsyncDeviceState();
-            if (stream->currentBatchSize() != 1 || !state.last_sample_token_gpu.defined()
-                || !state.last_sample_token_gpu.is_cuda() || !state.next_seq_len_gpu.defined()
-                || !state.next_seq_len_gpu.is_cuda()
+            if (stream->maxBatchSize() != 1 || stream->hasNumBeams()
+                || !GenerateStream::hasNormalAsyncDeviceState(state)
                 || (config_.has_engram && !state.engram_token_window_gpu.defined())) {
                 use_normal_device_state = false;
                 break;
@@ -567,16 +575,20 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
         model_input.need_all_logits        = model_input.need_all_logits || stream->calculateLoss();
         model_input.need_all_hidden_states = model_input.need_all_hidden_states || stream->needReturnHiddenStates();
         const bool use_mtp_cache_snapshot  = stream->hasMtpCacheSnapshot();
-        if (config_.has_engram && !use_mtp_cache_snapshot && !use_normal_device_state) {
+        // Without either snapshot the host token history is the only source, so
+        // join the prior worker before reading any of it.
+        if (!use_mtp_cache_snapshot && !use_normal_device_state && stream->hasPendingAsyncBookkeeping()) {
             stream->waitPendingAsyncBookkeeping();
         }
-        const auto current_batch_size = use_mtp_cache_snapshot ? 1 : stream->currentBatchSize();
+        const auto current_batch_size =
+            (use_mtp_cache_snapshot || use_normal_device_state) ? 1 : stream->currentBatchSize();
         if (use_mtp_cache_snapshot) {
             RTP_LLM_CHECK_WITH_INFO(stream->maxBatchSize() == 1 && !stream->hasNumBeams(),
                                     "MTP cache snapshots require one non-beam sequence per stream, stream=%ld",
                                     stream->streamId());
         }
-        if (!use_mtp_cache_snapshot) {
+        const bool normal_snapshot_pending = use_normal_device_state && stream->hasPendingAsyncBookkeeping();
+        if (!use_mtp_cache_snapshot && !normal_snapshot_pending) {
             auto& kv_cache = *stream->kvCachePtr();
             RTP_LLM_LOG_DEBUG("decode kv_cache: %s", kv_cache.debugString().c_str());
             RTP_LLM_LOG_DEBUG("decode stream: %s", stream->debugString().c_str());
@@ -607,7 +619,7 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
                                         stream->streamId(),
                                         stream->queryPdSep(),
                                         StreamStateToString(stream->getStatus()).c_str(),
-                                        stream->seqLength(),
+                                        stream->asyncSafeSeqLength(),
                                         state.next_real_seq_len,
                                         stream->curBlocksNum(),
                                         ctx.batch_idx);
@@ -652,8 +664,12 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
             }
             ctx.batch_idx += 1;
         }
-        addCacheUpdateCopy(
-            ctx, stream->streamCacheResource().getKVBlockUpdateMapping(), model_input.kv_cache_group_tags);
+        // Single non-beam decode never produces beam-copy mappings, and the
+        // prior worker owns block_update_mapping_ until it retires.
+        if (!normal_snapshot_pending) {
+            addCacheUpdateCopy(
+                ctx, stream->streamCacheResource().getKVBlockUpdateMapping(), model_input.kv_cache_group_tags);
+        }
         stream->step();
     }
 

@@ -1663,6 +1663,319 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathAllowsAsyncLogitsP
     stream->decPendingAsyncBookkeepingAndMaybeRelease();
 }
 
+namespace {
+
+// Restores RTP_LLM_DEVICE_INPUT so a device-input case cannot leak into peers.
+struct RestoreDeviceInputEnv {
+    std::optional<std::string> previous;
+    explicit RestoreDeviceInputEnv(): previous([]() -> std::optional<std::string> {
+        const char* value = std::getenv("RTP_LLM_DEVICE_INPUT");
+        return value ? std::optional<std::string>(value) : std::nullopt;
+    }()) {
+        setenv("RTP_LLM_DEVICE_INPUT", "1", 1);
+    }
+    ~RestoreDeviceInputEnv() {
+        if (previous.has_value()) {
+            setenv("RTP_LLM_DEVICE_INPUT", previous->c_str(), 1);
+        } else {
+            unsetenv("RTP_LLM_DEVICE_INPUT");
+        }
+    }
+};
+
+// Stops and joins the bookkeeping worker even when an assertion returns early.
+struct StopAndJoinWorker {
+    std::atomic<bool>& stop;
+    std::thread&       worker;
+    ~StopAndJoinWorker() {
+        stop.store(true, std::memory_order_release);
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+};
+
+}  // namespace
+
+TEST_F(NormalBatchStreamProcessorTest, NormalAsyncSnapshotCoversStreamGroupsUntilBookkeepingRetires) {
+    ModelConfig model_config;
+    model_config.max_seq_len = 128;
+    model_config.vocab_size  = 128;
+    auto query               = std::make_shared<GenerateInput>();
+    query->input_ids         = hostIntBuffer({1, 2, 3});
+    query->generate_config   = std::make_shared<GenerateConfig>();
+    auto stream              = std::make_shared<NormalGenerateStream>(
+        query, model_config, RuntimeConfig{}, ResourceContext{}, nullptr);
+    stream->setIsContextStream(false);
+    stream->generate_status_->status = StreamState::RUNNING;
+
+    const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    stream->setNormalAsyncDeviceState(GenerateStream::NormalAsyncDeviceState{
+        .last_sample_token_gpu = torch::full({1}, 42, cuda_i32),
+        .next_seq_len_gpu      = torch::full({1}, 7, cuda_i32),
+        .last_real_seq_len     = 6,
+        .next_real_seq_len     = 7,
+    });
+    std::list<GenerateStreamPtr> streams{stream};
+
+    // No worker in flight: the authoritative host length still drives grouping.
+    {
+        StreamGroups groups(streams);
+        EXPECT_EQ(groups.maxSeqLen(), 3u);
+        EXPECT_EQ(stream->asyncSafeSeqLength(), 3);
+    }
+
+    stream->incPendingAsyncBookkeeping();
+    {
+        StreamGroups groups(streams);
+        EXPECT_EQ(groups.maxSeqLen(), 7u);
+        EXPECT_EQ(groups.totalContextBatchSize(), 0u);
+        EXPECT_EQ(groups.totalDecodeBatchSize(), 1u);
+        EXPECT_EQ(groups.modelExecuteTokenSize(), 1u);
+        EXPECT_EQ(groups.totalSamplerBatchSizeIn(), 1u);
+        EXPECT_EQ(groups.decodeBlockUpdateCopyNum(), 0u);
+        EXPECT_EQ(stream->asyncSafeSeqLength(), 7);
+    }
+    // The worker owns the host length while it is in flight; the snapshot wins.
+    stream->setSeqLength(5);
+    {
+        StreamGroups groups(streams);
+        EXPECT_EQ(groups.maxSeqLen(), 7u);
+        EXPECT_EQ(stream->asyncSafeSeqLength(), 7);
+    }
+    stream->decPendingAsyncBookkeepingAndMaybeRelease();
+    {
+        StreamGroups groups(streams);
+        EXPECT_EQ(groups.maxSeqLen(), 5u);
+        EXPECT_EQ(stream->asyncSafeSeqLength(), 5);
+    }
+}
+
+TEST_F(NormalBatchStreamProcessorTest, DeviceStateFastPathRequiresSeqLenMirrorAndEngramWindow) {
+    ModelConfig model_config;
+    model_config.max_seq_len = 128;
+    model_config.vocab_size  = 128;
+    auto query               = std::make_shared<GenerateInput>();
+    query->input_ids         = hostIntBuffer({1, 2, 3});
+    query->generate_config   = std::make_shared<GenerateConfig>();
+    auto stream              = std::make_shared<NormalGenerateStream>(
+        query, model_config, RuntimeConfig{}, ResourceContext{}, nullptr);
+    stream->setIsContextStream(false);
+    stream->generate_status_->status = StreamState::RUNNING;
+    std::list<GenerateStreamPtr> streams{stream};
+
+    EngineInitParams params;
+    params.model_config_ = model_config;
+    params.py_model      = py::none();
+    NormalExecutor executor(params, nullptr, true);
+
+    const auto cuda_i32    = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    const auto token_gpu   = torch::full({1}, 42, cuda_i32);
+    const auto seq_len_gpu = torch::full({1}, 4, cuda_i32);
+
+    // Device tensors alone are not enough: the host mirror drives incrKVBlock.
+    stream->setNormalAsyncDeviceState(GenerateStream::NormalAsyncDeviceState{
+        .last_sample_token_gpu = token_gpu,
+        .next_seq_len_gpu      = seq_len_gpu,
+        .last_real_seq_len     = 3,
+        .next_real_seq_len     = -1,
+    });
+    {
+        StreamGroups groups(streams);
+        EXPECT_FALSE(executor.gatherCanUseDeviceState(groups));
+    }
+
+    stream->setNormalAsyncDeviceState(GenerateStream::NormalAsyncDeviceState{
+        .last_sample_token_gpu = token_gpu,
+        .next_seq_len_gpu      = seq_len_gpu,
+        .last_real_seq_len     = 3,
+        .next_real_seq_len     = 4,
+    });
+    {
+        StreamGroups groups(streams);
+        EXPECT_TRUE(executor.gatherCanUseDeviceState(groups));
+    }
+
+    executor.has_engram_ = true;
+    {
+        StreamGroups groups(streams);
+        EXPECT_FALSE(executor.gatherCanUseDeviceState(groups));
+    }
+    stream->setNormalAsyncDeviceState(GenerateStream::NormalAsyncDeviceState{
+        .last_sample_token_gpu   = token_gpu,
+        .next_seq_len_gpu        = seq_len_gpu,
+        .engram_token_window_gpu = torch::full({1, 4}, 42, torch::TensorOptions().dtype(torch::kInt32)),
+        .last_real_seq_len       = 3,
+        .next_real_seq_len       = 4,
+    });
+    {
+        StreamGroups groups(streams);
+        EXPECT_FALSE(executor.gatherCanUseDeviceState(groups));
+    }
+    stream->setNormalAsyncDeviceState(GenerateStream::NormalAsyncDeviceState{
+        .last_sample_token_gpu   = token_gpu,
+        .next_seq_len_gpu        = seq_len_gpu,
+        .engram_token_window_gpu = torch::full({1, 4}, 42, cuda_i32),
+        .last_real_seq_len       = 3,
+        .next_real_seq_len       = 4,
+    });
+    {
+        StreamGroups groups(streams);
+        EXPECT_TRUE(executor.gatherCanUseDeviceState(groups));
+    }
+}
+
+TEST_F(NormalBatchStreamProcessorTest, NormalAsyncSnapshotGatherAvoidsWorkerOwnedHostState) {
+    RestoreDeviceInputEnv restore;
+
+    ModelConfig model_config;
+    model_config.max_seq_len      = 128;
+    model_config.vocab_size       = 128;
+    model_config.input_vocab_size = 128;
+    model_config.num_layers       = 1;
+    CacheConfig cache_config;
+    initFullCacheConfig(cache_config, 1);
+    rtp_llm::test::setGroupBlockLayout(cache_config, {"default"}, {64}, {4096}, {256});
+    NormalBatchStreamProcessor processor(
+        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config, false);
+
+    auto query             = std::make_shared<GenerateInput>();
+    query->input_ids       = hostIntBuffer({1, 2, 3});
+    query->generate_config = std::make_shared<GenerateConfig>();
+    auto stream            = std::make_shared<NormalGenerateStream>(
+        query, model_config, RuntimeConfig{}, ResourceContext{}, nullptr);
+    BatchKVCacheResource cache;
+    cache.resetBatchSize(1);
+    cache.initGroups(cache_config.topologyPtr());
+    cache.setBatchBlocks(0, "default", {1, 2});
+    stream->setKVCache(cache);
+    stream->setIsContextStream(false);
+    stream->generate_status_->status = StreamState::RUNNING;
+
+    const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    stream->setNormalAsyncDeviceState(GenerateStream::NormalAsyncDeviceState{
+        .last_sample_token_gpu = torch::full({1}, 42, cuda_i32),
+        .next_seq_len_gpu      = torch::full({1}, 7, cuda_i32),
+        .last_real_seq_len     = 6,
+        .next_real_seq_len     = 7,
+    });
+    std::list<GenerateStreamPtr> streams{stream};
+
+    stream->incPendingAsyncBookkeeping();
+    // Diverge the worker-owned host length: the gather must follow the snapshot.
+    stream->setSeqLength(5);
+    {
+        StreamGroups groups(streams);
+        TensorHolder holder;
+        auto         inputs = processor.gatherModelInput(groups, holder);
+        ASSERT_TRUE(inputs.ok());
+        EXPECT_EQ(groups.maxSeqLen(), 7u);
+        EXPECT_EQ(toVec<int32_t>(inputs->combo_tokens), (std::vector<int32_t>{42}));
+        EXPECT_EQ(toVec<int32_t>(inputs->sequence_lengths), (std::vector<int32_t>{6}));
+        EXPECT_FALSE(inputs->kv_cache_update_mapping.defined() && inputs->kv_cache_update_mapping.numel() > 0);
+    }
+    stream->decPendingAsyncBookkeepingAndMaybeRelease();
+
+    // Pending without any snapshot: the gather must join the worker first.
+    stream->setNormalAsyncDeviceState(GenerateStream::NormalAsyncDeviceState{});
+    stream->setSeqLength(3);
+    stream->incPendingAsyncBookkeeping();
+    std::atomic<bool> stop{false};
+    std::atomic<bool> worker_retired{false};
+    std::thread       worker([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const StreamUpdateInfo update{torch::tensor({{42}}, torch::kInt32), 1};
+        stream->update(update);
+        worker_retired.store(true, std::memory_order_release);
+        stream->decPendingAsyncBookkeepingAndMaybeRelease();
+    });
+    StopAndJoinWorker guard{stop, worker};
+    StreamGroups      groups(streams);
+    TensorHolder      holder;
+    auto              inputs = processor.gatherModelInput(groups, holder);
+    stop.store(true, std::memory_order_release);
+    worker.join();
+    ASSERT_TRUE(inputs.ok());
+    EXPECT_TRUE(worker_retired.load(std::memory_order_acquire));
+    EXPECT_EQ(toVec<int32_t>(inputs->combo_tokens), (std::vector<int32_t>{42}));
+}
+
+TEST_F(NormalBatchStreamProcessorTest, NormalAsyncSnapshotStaysStableUnderConcurrentBookkeeping) {
+    RestoreDeviceInputEnv restore;
+
+    ModelConfig model_config;
+    model_config.max_seq_len      = 8192;
+    model_config.vocab_size       = 128;
+    model_config.input_vocab_size = 128;
+    model_config.num_layers       = 1;
+    CacheConfig cache_config;
+    initFullCacheConfig(cache_config, 1);
+    rtp_llm::test::setGroupBlockLayout(cache_config, {"default"}, {64}, {4096}, {256});
+    NormalBatchStreamProcessor processor(
+        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config, false);
+
+    auto query                             = std::make_shared<GenerateInput>();
+    query->input_ids                       = hostIntBuffer({1, 2, 3});
+    query->generate_config                 = std::make_shared<GenerateConfig>();
+    query->generate_config->max_new_tokens = 4096;
+    query->generate_config->ignore_eos     = true;
+    auto stream                            = std::make_shared<NormalGenerateStream>(
+        query, model_config, RuntimeConfig{}, ResourceContext{}, nullptr);
+    BatchKVCacheResource cache;
+    cache.resetBatchSize(1);
+    cache.initGroups(cache_config.topologyPtr());
+    cache.setBatchBlocks(0, "default", {1, 2});
+    stream->setKVCache(cache);
+    stream->setIsContextStream(false);
+    stream->generate_status_->status = StreamState::RUNNING;
+
+    const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    stream->setNormalAsyncDeviceState(GenerateStream::NormalAsyncDeviceState{
+        .last_sample_token_gpu = torch::full({1}, 42, cuda_i32),
+        .next_seq_len_gpu      = torch::full({1}, 7, cuda_i32),
+        .last_real_seq_len     = 6,
+        .next_real_seq_len     = 7,
+    });
+    std::list<GenerateStreamPtr> streams{stream};
+
+    std::atomic<bool> stop{false};
+    std::atomic<int>  worker_updates{0};
+    stream->incPendingAsyncBookkeeping();
+    std::thread worker([&] {
+        while (!stop.load(std::memory_order_acquire) && worker_updates.load(std::memory_order_relaxed) < 2000) {
+            const StreamUpdateInfo update{torch::tensor({{42}}, torch::kInt32), 1};
+            stream->update(update);
+            worker_updates.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::yield();
+        }
+    });
+    StopAndJoinWorker guard{stop, worker};
+
+    for (int i = 0; i < 200; ++i) {
+        StreamGroups groups(streams);
+        EXPECT_EQ(groups.maxSeqLen(), 7u);
+        EXPECT_EQ(groups.totalDecodeBatchSize(), 1u);
+        EXPECT_EQ(groups.decodeBlockUpdateCopyNum(), 0u);
+        EXPECT_EQ(stream->asyncSafeSeqLength(), 7);
+        TensorHolder holder;
+        auto         inputs = processor.gatherModelInput(groups, holder);
+        ASSERT_TRUE(inputs.ok());
+        EXPECT_EQ(toVec<int32_t>(inputs->combo_tokens), (std::vector<int32_t>{42}));
+        EXPECT_EQ(toVec<int32_t>(inputs->sequence_lengths), (std::vector<int32_t>{6}));
+    }
+    stop.store(true, std::memory_order_release);
+    worker.join();
+    EXPECT_GT(worker_updates.load(std::memory_order_relaxed), 0);
+
+    // Retirement restores the authoritative host length for every reader.
+    stream->decPendingAsyncBookkeepingAndMaybeRelease();
+    const int committed = stream->seqLength();
+    EXPECT_GT(committed, 3);
+    EXPECT_EQ(stream->asyncSafeSeqLength(), committed);
+    StreamGroups groups(streams);
+    EXPECT_EQ(groups.maxSeqLen(), static_cast<size_t>(committed));
+}
+
 TEST_P(OutputDispatchTest, testSoftmaxProbs) {
     ResourceContext resource_context;
     ModelConfig     model_config;

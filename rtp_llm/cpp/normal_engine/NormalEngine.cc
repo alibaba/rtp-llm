@@ -1128,12 +1128,12 @@ absl::Status NormalEngine::step() try {
                 ++measurement_fake;
                 continue;
             }
-            measurement_lengths.emplace_back(stream, stream->seqLength());
+            measurement_lengths.emplace_back(stream, stream->asyncSafeSeqLength());
             if (stream->isContextStream()) {
                 ++measurement_prefill;
                 measurement_input_tokens += stream->inputLength();
             } else {
-                const int length = stream->seqLength();
+                const int length = stream->asyncSafeSeqLength();
                 if (measurement_decode == 0) {
                     measurement_seq_min = length;
                 }
@@ -1227,7 +1227,7 @@ absl::Status NormalEngine::step() try {
     // captures THIS step.
     if (!step_profiler_.enabled()) {
         for (const auto& stream : streams) {
-            if (stream && stream->genTimeline()) {
+            if (stream && stream->genTimelineAtSeqLength(stream->asyncSafeSeqLength())) {
                 const auto& cfg = stream->generateConfig();
                 step_profiler_.configure(true, cfg->profile_trace_name, 0, cfg->profile_step, cfg->profile_light);
                 break;

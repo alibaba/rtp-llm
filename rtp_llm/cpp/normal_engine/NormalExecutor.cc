@@ -280,6 +280,30 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& schedul
         worker_synced = true;
     }
 
+    // StreamGroups itself reads worker-owned host state. A pending stream that
+    // publishes neither snapshot has nothing to stand in for those reads, so
+    // join the previous dispatch before grouping instead of racing it.
+    if (useStreamAsync() && useDropBroadSync() && !worker_synced) {
+        bool needs_host_sync = false;
+        for (const auto& stream : streams) {
+            if (!stream->hasPendingAsyncBookkeeping()) {
+                continue;
+            }
+            const auto mtp_state = stream->getMtpAsyncDeviceState();
+            const bool mtp_covered =
+                GenerateStream::hasMtpCacheSnapshot(mtp_state) && mtp_state.next_seq_len_upper_bound > 0;
+            if (!mtp_covered && !stream->hasNormalAsyncDeviceState()) {
+                needs_host_sync = true;
+                break;
+            }
+        }
+        if (needs_host_sync) {
+            RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.wait_prev_dispatch_pre_groups(stream_count=%zu)", streams.size());
+            dispatch_runner_.sync(cuda_graph::graphGetCurrentStream());
+            worker_synced = true;
+        }
+    }
+
     StreamGroups stream_groups(streams);
     prepareGrpcNormalDeviceState(stream_groups);
 
@@ -635,8 +659,10 @@ bool NormalExecutor::gatherCanUseDeviceState(const StreamGroups& stream_groups) 
             return false;
         }
         const auto& state = stream->getNormalAsyncDeviceState();
-        if (!state.last_sample_token_gpu.defined() || !state.last_sample_token_gpu.is_cuda()
-            || !state.next_seq_len_gpu.defined() || !state.next_seq_len_gpu.is_cuda()) {
+        if (!GenerateStream::hasNormalAsyncDeviceState(state)) {
+            return false;
+        }
+        if (has_engram_ && (!state.engram_token_window_gpu.defined() || !state.engram_token_window_gpu.is_cuda())) {
             return false;
         }
     }
