@@ -674,6 +674,7 @@ public:
     // releaseResource waits for zero so worker-side update/specUpdate cannot
     // write into blocks already returned to the pool.
     bool mayCrossDecodePublicationBoundary(size_t unit, size_t advance) const;
+    bool isActiveFakeDecodeStream() const;
     bool beginDecodePublicationSubmission(size_t dspark_publication_unit = 0);
     void endDecodePublicationSubmission();
     void retainUnknownDecodePublication(const std::shared_ptr<GenerateStream>& owner);
@@ -980,6 +981,7 @@ protected:
     void         reportTimeoutWithoutLock(int64_t running_time_ms, int64_t timeout_ms);
     bool         hasEventWithoutLock(StreamEvents::EventType event) const;
     bool         hasErrorWithoutLock() const;
+    bool         canBeginDecodePublicationWithoutLock() const;
     ErrorInfo    statusInfoWithoutLock() const;
     bool         consumerFinishedWithoutLock() const;
     virtual bool consumerReadyWithoutLock() const;

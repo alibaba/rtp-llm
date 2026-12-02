@@ -1804,10 +1804,13 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
                                      MtpMetricsCollector&                metrics_collector) {
     RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.mtp.decode_step(decode_stream_size=%zu)", scheduled_streams.size());
 
-    const bool publication_frame = remoteCacheDecodePublicationEnabled() && role_type_ == RoleType::DECODE;
+    const bool protect_decode = remoteCacheDecodePublicationEnabled() && role_type_ == RoleType::DECODE;
+    const auto active_fake    = [](const auto& stream) { return stream->isActiveFakeDecodeStream(); };
+    const bool fake_only      = protect_decode && !scheduled_streams.empty()
+                           && std::all_of(scheduled_streams.begin(), scheduled_streams.end(), active_fake);
+    const bool publish_decode = protect_decode && !fake_only;
     const bool use_release_publication =
-        publication_frame && isTpRank0() && is_dspark_
-        && (v41_async_cache_reservation_ || is_linear_attention_model_);
+        publish_decode && isTpRank0() && is_dspark_ && (v41_async_cache_reservation_ || is_linear_attention_model_);
     const size_t dspark_publication_unit =
         use_release_publication ? cache_manager_->decodePublicationUnit(/*allow_linear=*/true) : 0;
     struct SubmissionFrame {
@@ -1815,9 +1818,9 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
         bool handed_off{false};
         std::shared_ptr<SubmissionFrame> unknown;
     };
-    auto frame = publication_frame ? std::make_shared<SubmissionFrame>() : nullptr;
+    auto frame = protect_decode ? std::make_shared<SubmissionFrame>() : nullptr;
     if (frame) frame->streams.reserve(scheduled_streams.size());
-    auto close_frame = frame ? std::shared_ptr<void>(nullptr, [this, frame](void*) {
+    auto close_frame = frame ? std::shared_ptr<void>(nullptr, [this, frame, fake_only](void*) {
         if (!frame->handed_off && !frame->streams.empty()) {
             // A device drain cannot stop a host preparer from submitting more
             // work afterwards. Join original host tasks before the GPU drain;
@@ -1838,6 +1841,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
                         frame->unknown = frame; // Protection installation failed; keep this admission alive.
                         continue;
                     }
+                    if (fake_only) continue; // No submission was acquired.
                     // The failed GPU drain does not prevent retiring host
                     // admissions once native pages and unpooled tensors are held.
                     try { stream->endDecodePublicationSubmission(); }
@@ -1846,6 +1850,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
                 return;
             }
         }
+        if (fake_only) return;
         for (const auto& stream : frame->streams) {
             try { stream->endDecodePublicationSubmission(); }
             catch (...) {
@@ -1857,11 +1862,16 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
         }
     }) : std::shared_ptr<void>{};
     std::list<GenerateStreamPtr> publication_streams;
-    const auto& streams = publication_frame ? publication_streams : scheduled_streams;
-    if (frame) for (const auto& stream : scheduled_streams) {
-        if (stream->beginDecodePublicationSubmission(dspark_publication_unit)) {
-            frame->streams.push_back(stream); // Capacity prepared before acquiring the submission gate.
-            publication_streams.push_back(stream);
+    const auto&                  streams = publish_decode ? publication_streams : scheduled_streams;
+    if (fake_only) {
+        // Keep the owners for error recovery without acquiring publication claims on placeholder KV.
+        frame->streams.assign(scheduled_streams.begin(), scheduled_streams.end());
+    } else if (publish_decode) {
+        for (const auto& stream : scheduled_streams) {
+            if (stream->beginDecodePublicationSubmission(dspark_publication_unit)) {
+                frame->streams.push_back(stream);  // Capacity prepared before acquiring the submission gate.
+                publication_streams.push_back(stream);
+            }
         }
     }
     RtpLLMExecutorMetricsCollector& executor_collector = metrics_collector.executor_collector;
@@ -2153,10 +2163,10 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
                 model_input.combo_tokens.numel(),
                 model_input.is_packed_target_verify,
                 model_input.is_fake_stream);
-            if (publication_frame && !dspark_publication_unit) publication_target.emplace(model_input);
+            if (publish_decode && !dspark_publication_unit) publication_target.emplace(model_input);
             model_output = runTargetVerifyForward(model_input, stream_groups);
         } else {
-            if (publication_frame && !dspark_publication_unit) publication_target.emplace(model_input);
+            if (publish_decode && !dspark_publication_unit) publication_target.emplace(model_input);
             model_output = runTargetVerifyForward(model_input, stream_groups);
         }
         maybeOverrideLastHiddenWithMtpBuffer(model_output, *model_, model_input.combo_tokens.numel());
@@ -2374,9 +2384,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
 
         releaseAllModelBuffers();
         if (frame && model_input.is_fake_stream
-            && std::all_of(frame->streams.begin(), frame->streams.end(), [](const auto& stream) {
-                   return stream->isFakeStream() && !stream->hasError();
-               })) {
+            && std::all_of(frame->streams.begin(), frame->streams.end(), active_fake)) {
             // Normal fake work publishes no payload and retains the original
             // buffer-lifetime fence above. Complete its frame only after both
             // cleanup calls succeed; failures and real streams keep the drain.
@@ -2401,7 +2409,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
 
     // Record after draft_model_sample so worker all_probs/token_ids reads wait
     // on the earliest valid point, not metrics or dispatch slicing.
-    if (useStreamAsync() || publication_frame) {
+    if (useStreamAsync() || publish_decode) {
         draft_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
         // Include asynchronous sampling results in the worker's final KV-use fence.
         if (speculative_sampler_output.graph_buffers) {

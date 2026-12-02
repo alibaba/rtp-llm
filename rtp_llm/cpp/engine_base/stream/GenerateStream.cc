@@ -299,10 +299,20 @@ bool GenerateStream::mayCrossDecodePublicationBoundary(size_t unit, size_t advan
     return before / unit != upper / unit;
 }
 
+bool GenerateStream::canBeginDecodePublicationWithoutLock() const {
+    return stream_cache_resource_ && !stream_cache_resource_->isResourceReleased() && !isFinished()
+           && !hasErrorWithoutLock() && !unknown_decode_publication_;
+}
+
+bool GenerateStream::isActiveFakeDecodeStream() const {
+    // The engine creates idle streams for a single step. They have no scheduler or RPC owner.
+    return isFakeStream() && canBeginDecodePublicationWithoutLock();
+}
+
 bool GenerateStream::beginDecodePublicationSubmission(size_t dspark_publication_unit) {
     std::lock_guard<std::mutex> lock(*mutex_);
-    if (!stream_cache_resource_ || stream_cache_resource_->isResourceReleased() || isFinished()
-        || hasErrorWithoutLock() || unknown_decode_publication_) return false;
+    if (!canBeginDecodePublicationWithoutLock())
+        return false;
     if (dspark_publication_unit && !isFakeStream() && maxBatchSize() == 1 && !hasNumBeams()
         && !kvCache().dspark_decode_publication_unit) {
         auto& resource = kvCacheMutable();
@@ -1883,12 +1893,13 @@ void GenerateStream::update(const StreamUpdateInfo& update_info) {
     // Ordinary output dispatch has already joined the model writer. Retain a
     // newly completed native endpoint before remapping, without another GPU
     // wait or an early upload. Speculative capture uses its actual writer table.
-    if (!hasEventWithoutLock(StreamEvents::Error) && !hasErrorWithoutLock() && resourceContext().cache_manager
-        && num_new_tokens == 1 && currentBatchSize() == 1 && remoteCacheDecodePublicationEnabled()
-        && resourceContext().role_type == RoleType::DECODE && stream_cache_resource_->reuseCache() && seqLength() > 0) {
+    if (!isFakeStream() && !hasEventWithoutLock(StreamEvents::Error) && !hasErrorWithoutLock()
+        && resourceContext().cache_manager && num_new_tokens == 1 && currentBatchSize() == 1
+        && remoteCacheDecodePublicationEnabled() && resourceContext().role_type == RoleType::DECODE
+        && stream_cache_resource_->reuseCache() && seqLength() > 0) {
         auto& resource = kvCacheMutable();
         const auto& manager = resourceContext().cache_manager;
-        if (!isFakeStream() && manager->cacheConfig().mtp_sub_configs.empty()) {
+        if (manager->cacheConfig().mtp_sub_configs.empty()) {
             const size_t unit = manager->decodePublicationUnit();
             const size_t computed = seqLength() - 1;
             const size_t previous_computed = old_seq_length > 0 ? old_seq_length - 1 : 0;
