@@ -442,7 +442,8 @@ std::string FIFOSchedulerConfig::to_string() const {
         << "force_single_prefill: " << force_single_prefill << "\n"
         << "max_inited_kv_cache_streams: " << max_inited_kv_cache_streams << "\n"
         << "max_batch_tokens_without_cache: " << max_batch_tokens_without_cache << "\n"
-        << "prefill_chunk_size: " << prefill_chunk_size;
+        << "prefill_chunk_size: " << prefill_chunk_size << "\n"
+        << "adaptive_prefill_chunk_size: " << adaptive_prefill_chunk_size;
     return oss.str();
 }
 

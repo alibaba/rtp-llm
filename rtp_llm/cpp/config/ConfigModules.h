@@ -524,6 +524,9 @@ struct FIFOSchedulerConfig {
     // Global real-context token budget per chunked-prefill forward; <=0 disables, >0 enables.
     // Config injection requires at least one seq_size_per_block and floor-aligns larger values.
     int64_t     prefill_chunk_size = 0;
+    // Under pdfusion_scheduler_mode="ratio", scale effective prefill_chunk_size and
+    // decode_prefill_ratio inversely with active decode batch size B_dec.
+    bool        adaptive_prefill_chunk_size = true;
     std::string to_string() const;
 };
 
