@@ -376,7 +376,7 @@ void NaviSchedClient::recordScheduleResult(
 NaviSchedClient::NaviSchedClient(const NaviSchedClientConfig &config)
     : NaviSchedRole(config.service)
     , _defaultMasterBizName(config.masterBizName)
-    , _clientConfig(config.runtime)
+    , _clientConfig(config)
     , _localAgentBizName(config.localAgentBizName)
     , _localAgentAddress(config.localAgentAddress)
     , _enableAgentForward(config.enableAgentForward)
@@ -397,7 +397,7 @@ bool NaviSchedClient::init()
     if (!NaviSchedRole::init()) {
         return false;
     }
-    const auto &config = _clientConfig;
+    const auto &config = _clientConfig.runtime;
     auto replayClientId = config.bizName + "@" + autil::NetUtil::getBindIp();
     if (getGrpcPort() > 0) {
         replayClientId += ":" + std::to_string(getGrpcPort());
