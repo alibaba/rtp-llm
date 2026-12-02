@@ -1656,6 +1656,91 @@ bool NaviSchedAgentImpl::recordObservedExecutionSample(
                requests, latencyMs, executionStepCount, globalPaddedTokens, eventTimeUs);
 }
 
+struct NaviSchedObservedPrefillStep::State {
+    std::weak_ptr<AgentReportR> report;
+    int64_t id = 0;
+    std::mutex mutex;
+    std::set<NaviSchedCacheKeyType> pending;
+    bool settled = false;
+
+    bool retire(bool completed)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (completed && settled) return false;
+        settled = true;
+        auto target = report.lock();
+        for (auto it = pending.begin(); it != pending.end();) {
+            if (target && (completed ? target->reportPendingCacheCompleted(id, *it)
+                                     : target->reportPendingCacheAborted(id, *it))) {
+                it = pending.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return pending.empty();
+    }
+};
+
+NaviSchedObservedPrefillStep::NaviSchedObservedPrefillStep(std::shared_ptr<State> state)
+    : _state(std::move(state))
+{
+}
+
+NaviSchedObservedPrefillStep::~NaviSchedObservedPrefillStep() { abort(); }
+void NaviSchedObservedPrefillStep::abort() { _state->retire(false); }
+bool NaviSchedObservedPrefillStep::finish() { return _state->retire(true); }
+
+bool NaviSchedObservedPrefillStep::publicationFailed(
+    NaviSchedCacheKeyType type, const NaviSchedBlockHashes &full, const NaviSchedBlockHashes &tail)
+{
+    std::lock_guard<std::mutex> lock(_state->mutex);
+    if (!_state->pending.count(type)) return true;
+    auto report = _state->report.lock();
+    bool retired = false;
+    if (!report || !report->removePendingCachePublications(_state->id, full, tail, type, retired)) {
+        return false;
+    }
+    if (retired) _state->pending.erase(type);
+    return true;
+}
+
+std::shared_ptr<NaviSchedObservedPrefillStep> NaviSchedAgentImpl::startObservedPrefillStep(
+    const std::vector<NaviSchedBatchRequest> &requests, const std::vector<int64_t> &computedTokens)
+{
+    if (!_agentBatchR || !_agentReportR || requests.empty() || requests.size() != computedTokens.size())
+        return nullptr;
+    std::vector<PendingCacheReferencedRequest> keys;
+    keys.reserve(requests.size());
+    for (size_t i = 0; i < requests.size(); ++i) {
+        const auto &r = requests[i];
+        if (!r.valid() || computedTokens[i] < 0 || computedTokens[i] > r.totalTokenCount)
+            return nullptr;
+        keys.push_back({r.blockHashes.get(), r.totalTokenCount, r.blockSize,
+                        r.cachePublicationTokenCount, computedTokens[i]});
+    }
+    auto state = std::make_shared<NaviSchedObservedPrefillStep::State>();
+    state->report = _agentReportR;
+    state->id = _agentBatchR->allocateObservedStepId();
+    auto step = std::shared_ptr<NaviSchedObservedPrefillStep>(new NaviSchedObservedPrefillStep(state));
+    for (auto type : {NaviSchedCacheKeyType::BLOCK_POOL, NaviSchedCacheKeyType::V6D}) {
+        const auto cache = _agentReportR->getCacheState(type);
+        NaviSchedPendingCacheReservation reservation;
+        if (!cache.policy.valid(type) ||
+            !PendingCacheUtil::makeReservation(state->id, keys, cache.policy, reservation, type))
+            continue;
+        if (_agentReportR->reportPendingCacheReady(reservation, type)) state->pending.insert(type);
+    }
+    return step;
+}
+
+bool NaviSchedAgentImpl::recordObservedPrefillStep(
+    const std::vector<NaviSchedRequestStats> &physical,
+    const std::vector<NaviSchedRequestStats> &completed, double latencyMs, int64_t eventTimeUs) const
+{
+    return _agentLatencyInputR && _agentLatencyInputR->submitObservedBatchFinished(
+        physical, latencyMs, getInflightRequestCount(), eventTimeUs, &completed);
+}
+
 bool NaviSchedAgentImpl::recordObservedBatch(
     const std::vector<NaviSchedRequestStats> &requests, double latencyMs,
     int64_t eventTimeUs,
@@ -2882,6 +2967,19 @@ bool NaviSchedAgent::recordObservedExecutionSample(
     return _impl &&
            _impl->recordObservedExecutionSample(requests, latencyMs, executionStepCount,
                                                 globalPaddedTokens, eventTimeUs);
+}
+
+std::shared_ptr<NaviSchedObservedPrefillStep> NaviSchedAgent::startObservedPrefillStep(
+    const std::vector<NaviSchedBatchRequest> &requests, const std::vector<int64_t> &computedTokens)
+{
+    return _impl ? _impl->startObservedPrefillStep(requests, computedTokens) : nullptr;
+}
+
+bool NaviSchedAgent::recordObservedPrefillStep(
+    const std::vector<NaviSchedRequestStats> &physical,
+    const std::vector<NaviSchedRequestStats> &completed, double latencyMs, int64_t eventTimeUs) const
+{
+    return _impl && _impl->recordObservedPrefillStep(physical, completed, latencyMs, eventTimeUs);
 }
 
 bool NaviSchedAgent::recordObservedBatch(

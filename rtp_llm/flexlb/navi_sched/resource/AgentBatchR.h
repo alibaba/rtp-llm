@@ -291,6 +291,7 @@ public:
     uint64_t getGraphPipeGeneration() const;
     int64_t getNextBatchTimeoutMs() const;
     int64_t getLatestLocalBatchId() const;
+    int64_t allocateObservedStepId();
     size_t getPendingBatchCount() const;
     uint64_t getTimeoutBatchCount() const;
     uint64_t getTimeoutMissingRequestCount() const;

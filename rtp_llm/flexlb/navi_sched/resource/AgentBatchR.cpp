@@ -2057,6 +2057,12 @@ void AgentBatchR::makeCallbackBatchReady(int64_t groupBatchId, CallbackBatchPtr 
     publishReadyBatch(batch);
 }
 
+int64_t AgentBatchR::allocateObservedStepId()
+{
+    autil::ScopedLock lock(_lock);
+    return makeBatchId();
+}
+
 int64_t AgentBatchR::makeBatchId()
 {
     const auto current = _nextBatchId.load(std::memory_order_relaxed);

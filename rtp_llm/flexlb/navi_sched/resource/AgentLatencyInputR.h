@@ -1,5 +1,8 @@
 #pragma once
 
+#include <optional>
+#include <utility>
+
 #include "aios/navi_sched/common/NaviSchedCommon.h"
 #include "aios/navi_sched/data/NaviSchedLatencySample.h"
 #include "autil/Lock.h"
@@ -56,6 +59,8 @@ struct AgentLatencyInput {
     int32_t queuedBatchRequests = 0;
     int32_t runningRequests = 0;
     int32_t completedRequestCount = 0;
+    // Local physical prefill steps may complete only a subset of logical requests.
+    std::optional<std::pair<int64_t, int64_t>> completedCacheTokens;
     int64_t eventTimeUs = 0;
     bool graphRecovery = false;
     int64_t executionStepCount = 0;
@@ -167,7 +172,8 @@ public:
                                        int64_t globalPaddedTokens, int64_t eventTimeUs);
     bool submitObservedBatchFinished(const std::vector<NaviSchedRequestStats> &requests,
                                      double latencyMs, int32_t inflightRequests,
-                                     int64_t eventTimeUs);
+                                     int64_t eventTimeUs,
+                                     const std::vector<NaviSchedRequestStats> *completed = nullptr);
     bool submitExecutionLoad(int32_t batchWaitingRequests, int32_t queuedBatchRequests,
                              int32_t runningRequests, int64_t eventTimeUs);
     size_t getPendingInputCount() const;

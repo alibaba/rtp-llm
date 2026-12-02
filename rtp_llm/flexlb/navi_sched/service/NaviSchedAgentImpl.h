@@ -45,6 +45,12 @@ public:
                                        double latencyMs, int64_t executionStepCount,
                                        int64_t globalPaddedTokens,
                                        int64_t eventTimeUs) const;
+    std::shared_ptr<NaviSchedObservedPrefillStep> startObservedPrefillStep(
+        const std::vector<NaviSchedBatchRequest> &requests,
+        const std::vector<int64_t> &computedTokens);
+    bool recordObservedPrefillStep(const std::vector<NaviSchedRequestStats> &physical,
+                                   const std::vector<NaviSchedRequestStats> &completed,
+                                   double latencyMs, int64_t eventTimeUs) const;
     bool recordObservedBatch(
         const std::vector<NaviSchedRequestStats> &requests, double latencyMs,
         int64_t eventTimeUs,
