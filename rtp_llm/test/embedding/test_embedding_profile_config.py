@@ -1,6 +1,14 @@
+import asyncio
+import socket
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import grpc
+import torch
+
+from rtp_llm.async_decoder_engine.embedding.interface import EngineInputs
+from rtp_llm.cpp.model_rpc.proto import model_rpc_service_pb2 as pb2
+from rtp_llm.cpp.model_rpc.proto import model_rpc_service_pb2_grpc as pb2_grpc
 from rtp_llm.embedding.embedding_endpoint import EmbeddingEndpoint
 
 
@@ -14,6 +22,62 @@ class TestEmbeddingEndpointLifecycle(unittest.IsolatedAsyncioTestCase):
         await endpoint.close()
 
         channel_pool.close.assert_awaited_once()
+
+
+class TestEmbeddingBackendStartup(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        # Reserve a port without listening so the first health probe gets ECONNREFUSED.
+        self.socket = socket.socket()
+        self.socket.bind(("127.0.0.1", 0))
+        self.addCleanup(self.socket.close)
+        port = self.socket.getsockname()[1]
+        grpc_config = MagicMock()
+        grpc_config.get_client_config.return_value = {}
+        with (
+            patch("rtp_llm.embedding.embedding_endpoint.create_custom_module"),
+            patch("rtp_llm.embedding.embedding_endpoint.HostServiceArgs"),
+            patch("rtp_llm.embedding.embedding_endpoint.HostService"),
+        ):
+            self.endpoint = EmbeddingEndpoint(
+                None, grpc_config, MagicMock(embedding_rpc_server_port=port), None
+            )
+        self.addAsyncCleanup(self.endpoint.close)
+        self.inputs = EngineInputs(
+            torch.tensor([42]), torch.tensor([0]), torch.tensor([1])
+        )
+        self.assertFalse(await self.endpoint.health_check())
+        channel = await self.endpoint._channel_pool.get(self.endpoint.address)
+        self.assertEqual(
+            channel.get_state(), grpc.ChannelConnectivity.TRANSIENT_FAILURE
+        )
+
+    async def test_embedding_recovers_when_backend_starts_after_probe(self):
+        backend = pb2_grpc.EmbeddingRpcServiceServicer()
+        backend.embedding = AsyncMock(return_value=pb2.EmbeddingOutputPB())
+        server = grpc.aio.server()
+        pb2_grpc.add_EmbeddingRpcServiceServicer_to_server(backend, server)
+        self.addAsyncCleanup(server.stop, 0)
+
+        pending = asyncio.create_task(self.endpoint.generate_embeddings(self.inputs))
+        await asyncio.sleep(0)
+        self.socket.close()
+        server.add_insecure_port(self.endpoint.address)
+        await server.start()
+        output = await pending
+
+        backend.embedding.assert_awaited_once()
+        self.assertEqual(list(backend.embedding.await_args.args[0].token_ids), [42])
+        self.assertEqual(output.input_length, 1)
+        self.assertEqual(output.outputs, [])
+
+    async def test_unavailable_backend_has_bounded_connect_wait(self):
+        with patch.object(self.endpoint, "_CONNECT_TIMEOUT_SECONDS", 0.1):
+            with self.assertRaisesRegex(
+                TimeoutError, "connecting to embedding backend"
+            ):
+                await asyncio.wait_for(
+                    self.endpoint.generate_embeddings(self.inputs), 2
+                )
 
 
 class TestExtractProfileConfig(unittest.TestCase):
