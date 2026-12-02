@@ -70,24 +70,45 @@ def configure_cache_observability(original):
         "缓存服务端": [
             ("缓存利用率", "utilization_pct", "percent", "global_avg", {}),
             ("已用缓存", "used_bytes", "bytes", "sum", {}),
-            ("Chunk 写入 QPS", "operation_qps", "ops", "sum", {"operation": "0", "status": "*"}),
+            ("Chunk 写入 QPS", "operation_qps", "ops", "sum", {"operation": "0", "status": "0"}),
+            ("Chunk 读取 QPS", "operation_qps", "ops", "sum", {"operation": "2", "status": "0"}),
             ("Chunk 写入吞吐", "payload_bytes_per_second", "Bps", "sum", {"operation": "0", "status": "0"}),
-            ("Chunk 写入执行延迟", "operation_latency_ms", "ms", "global_avg", {"operation": "0", "status": "*"}),
+            ("Chunk 读取吞吐", "payload_bytes_per_second", "Bps", "sum", {"operation": "2", "status": "0"}),
+            ("Chunk 写入服务端处理延迟", "operation_latency_ms", "ms", "global_avg", {"operation": "0", "status": "0"}),
+            ("Chunk 读取服务端处理延迟", "operation_latency_ms", "ms", "global_avg", {"operation": "2", "status": "0"}),
             ("Chunk 大小", "chunk_write_bytes", "bytes", "global_avg", {"operation": "0", "status": "0"}),
+            ("Chunk 写入失败 QPS", "failure_qps", "ops", "sum", {"operation": "0", "status": "*"}),
+            ("Chunk 读取未命中 QPS", "operation_qps", "ops", "sum", {"operation": "2", "status": "1"}),
+            ("删除 Key 请求 QPS", "operation_qps", "ops", "sum", {"operation": "3", "status": "0"}),
+            ("删除 Key 服务端处理延迟", "operation_latency_ms", "ms", "global_avg", {"operation": "3", "status": "0"}),
             ("回收记录 QPS", "reclaim_qps", "ops", "sum", {"reason": "delete", "record_type": "*"}),
             ("淘汰记录 QPS", "reclaim_qps", "ops", "sum", {"reason": "eviction", "record_type": "*"}),
-            ("回收和淘汰字节吞吐", "reclaimed_bytes_per_second", "Bps", "sum", {"reason": "*", "record_type": "*"})],
+            ("回收字节吞吐", "reclaimed_bytes_per_second", "Bps", "sum", {"reason": "delete", "record_type": "*"}),
+            ("淘汰字节吞吐", "reclaimed_bytes_per_second", "Bps", "sum", {"reason": "eviction", "record_type": "*"}),
+            ("失败会话 Quota 回收 QPS", "reclaim_qps", "ops", "sum", {"reason": "session_failed", "record_type": "*"})],
         "缓存客户端": [
-            ("写入端到端延迟", "client_operation_latency_ms", "ms", "global_avg", {"operation": "0", "status": "*"}),
-            ("拉取端到端延迟", "client_operation_latency_ms", "ms", "global_avg", {"operation": "2", "status": "*"}),
-            ("写入调用 QPS", "client_operation_qps", "ops", "sum", {"operation": "0", "status": "*"}),
+            ("写入端到端延迟", "client_operation_latency_ms", "ms", "global_avg", {"operation": "0", "status": "0"}),
+            ("拉取端到端延迟", "client_operation_latency_ms", "ms", "global_avg", {"operation": "2", "status": "0"}),
+            ("写入 QPS", "client_operation_qps", "ops", "sum", {"operation": "0", "status": "0"}),
+            ("读取成功 QPS", "client_read_success_qps", "ops", "sum", {}),
+            ("读取成功 Chunk 数", "client_read_success_chunks", "short", "global_avg", {}),
+            ("读取成功 Key 总大小", "client_read_success_bytes", "bytes", "global_avg", {}),
+            ("读取未命中 QPS", "client_operation_qps", "ops", "sum", {"operation": "2", "status": "1"}),
+            ("写入失败 QPS", "client_operation_qps", "ops", "sum", {"operation": "0", "status": "100"}),
+            ("读取失败 QPS", "client_operation_qps", "ops", "sum", {"operation": "2", "status": "100"}),
             ("新增写入 Key QPS", "client_new_key_qps", "ops", "sum", {}),
             ("本客户端未删除 Key 数", "client_written_keys", "short", "sum", {}),
             ("本客户端未删除 Key 总大小", "client_written_bytes", "bytes", "sum", {}),
             ("写入 Key 累计大小", "client_written_key_bytes", "bytes", "global_avg", {}),
             ("单次追加大小", "client_operation_bytes", "bytes", "global_avg", {"operation": "0", "status": "0"}),
             ("有效写入吞吐", "client_payload_bytes_per_second", "Bps", "sum", {"operation": "0", "status": "0"}),
-            ("回收 Key 请求 QPS", "client_operation_qps", "ops", "sum", {"operation": "3", "status": "*"})]}
+            ("有效读取吞吐", "client_payload_bytes_per_second", "Bps", "sum", {"operation": "2", "status": "0"}),
+            ("Chunk 写入 QPS", "operation_qps", "ops", "sum", {"operation": "0", "status": "0"}),
+            ("Chunk 读取 QPS", "operation_qps", "ops", "sum", {"operation": "2", "status": "0"}),
+            ("Chunk 写入 RPC 批次延迟", "operation_latency_ms", "ms", "global_avg", {"operation": "0", "status": "0"}),
+            ("Chunk 读取 RPC 批次延迟", "operation_latency_ms", "ms", "global_avg", {"operation": "2", "status": "0"}),
+            ("回收 Key 请求 QPS", "client_operation_qps", "ops", "sum", {"operation": "3", "status": "0"}),
+            ("回收 Key 端到端延迟", "client_operation_latency_ms", "ms", "global_avg", {"operation": "3", "status": "0"})]}
     y = None
     for row in dashboard["panels"]:
         if row.get("description") != "navi_sched_cache":
@@ -96,21 +117,27 @@ def configure_cache_observability(original):
             y = row["gridPos"]["y"]
         row["gridPos"]["y"] = y
         panels = row["panels"]
+        template = copy.deepcopy(panels[0])
+        obsolete = {"操作 QPS", "传输吞吐", "非成功操作 QPS", "执行延迟", "RPC 批次完成延迟",
+                    "Chunk 写入执行延迟", "回收和淘汰字节吞吐", "写入调用 QPS"}
+        panels[:] = [p for p in panels if p["title"] not in obsolete]
         titles = {p["title"] for p in panels}
         for title, metric, unit, aggregator, tags in specs[row["title"]]:
-            if title in titles:
-                continue
+            existing = next((p for p in panels if p["title"] == title), None)
             panel_id += 1
-            panel = copy.deepcopy(panels[0])
-            panel.update(id=panel_id, title=title)
+            panel = copy.deepcopy(template)
+            panel.update(id=existing["id"] if existing else panel_id, title=title, fill=0, decimals=2)
             panel["yaxes"][0]["format"] = unit
-            target = copy.deepcopy(panels[0]["targets"][0])
+            target = copy.deepcopy(template["targets"][0])
             target.update(metric="navi_sched.cache." + metric, aggregator=aggregator, alias=title,
                           refId="A", tags=dict(role="cache_server" if row["title"] == "缓存服务端" else "cache_client", **tags))
             target["cache_fixed_tags"] = tags
             panel["targets"] = [target]
             panel["description"] = "navi_sched_cache_operation_detail"
-            panels.append(panel)
+            if existing:
+                panels[panels.index(existing)] = panel
+            else:
+                panels.append(panel)
         for index, panel in enumerate(panels):
             panel["gridPos"] = dict(x=index % 2 * 12, y=row["gridPos"]["y"] + 1 + index // 2 * 8, w=12, h=8)
         y += 1 + (len(panels) + 1) // 2 * 8
@@ -175,10 +202,10 @@ def configure_cache_filters(original):
                                           filter=value, groupBy=name in grouped)
                                      for name, value in tags.items()]
                 target["alias"] = prefix
-                if "operation" in tags:
-                    target["alias"] += " / operation=$tag_operation / status=$tag_status"
-                if "reason" in tags:
-                    target["alias"] += " / reason=$tag_reason / type=$tag_record_type"
+                if tags.get("status") == "*":
+                    target["alias"] += " / status=$tag_status"
+                if tags.get("record_type") == "*":
+                    target["alias"] += " / $tag_record_type"
             configure(panel.get("panels", []))
     configure(dashboard.get("panels", []))
     return dashboard

@@ -180,6 +180,10 @@ void Runtime::reportClientOperation(uint32_t action, uint32_t status, size_t byt
     cache::reportClientOperation(_metrics, action, status, bytes, latencyMs);
 }
 
+void Runtime::reportClientReadSuccess(size_t chunks, size_t bytes) {
+    cache::reportClientReadSuccess(_metrics, chunks, bytes);
+}
+
 void Runtime::reportClientKeys(size_t keys, size_t bytes, size_t keyBytes, bool firstWrite) {
     cache::reportClientKeys(_metrics, keys, bytes, keyBytes, firstWrite);
 }

@@ -88,7 +88,8 @@ PYBIND11_MODULE(_navi_sched_cache_core, m) {
         .def("discovery_stats", &Runtime::discoveryStats, py::call_guard<py::gil_scoped_release>())
         .def("call", &Runtime::call, py::call_guard<py::gil_scoped_release>())
         .def("report_client_operation", &Runtime::reportClientOperation)
-        .def("report_client_keys", &Runtime::reportClientKeys);
+        .def("report_client_keys", &Runtime::reportClientKeys)
+        .def("report_client_read_success", &Runtime::reportClientReadSuccess);
 
     m.def("_sha256", [](py::bytes bytes) {
         const std::string input = bytes;

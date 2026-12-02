@@ -1,7 +1,7 @@
 {
   "schema": "navisched-cache-cluster-acceptance/v2",
   "status": "IN_PROGRESS",
-  "updated_at_unix": 1796203062,
+  "updated_at_unix": 1796203866,
   "requirements": {
     "site": "na61",
     "same_site_as_h3": true,
@@ -2953,7 +2953,7 @@
     "checkpoint_gc_grace_seconds": 30
   },
   "current_cache_observability": {
-    "dashboard_version": 122,
+    "dashboard_version": 123,
     "shared_variables": 10,
     "new_cache_variables": 0,
     "app_multi_select": true,
@@ -3168,6 +3168,15 @@
           ]
         }
       }
+    },
+    "server_image_published": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:ec1f7a837ae3777cca2f4cdb8f1242dcec966ed0aa0843e7cf58dd6066a16be2",
+    "server_ready_nodes_observed": 10,
+    "client_verified_reads": "Every nonempty validated prefix, not first read/restart only",
+    "read_metrics_validation": {
+      "native_tests_passed": 19,
+      "native_build_directory": "build-1796203696260983219",
+      "packaged_python_tests_passed": true,
+      "wheel_sha256": "3743e56c8580a180ac3721df10032bb440fc66525ef4548e52d7d5a0e80edbd4"
     }
   },
   "current_h3_final_image_conversion": {

@@ -35,6 +35,7 @@ class NaviSchedCacheClient:
                             runtime_config(config), 0)
         self._report_client_operation = self._runtime.report_client_operation
         self._report_client_keys = self._runtime.report_client_keys
+        self._report_client_read_success = self._runtime.report_client_read_success
         self._written_keys = {}
         self._written_bytes = 0
         self._positions = {}
@@ -157,14 +158,16 @@ class NaviSchedCacheClient:
         # Freeze the key at entry through canonical native encoding/hash. The
         # current synchronous API requires caller serialization of mutable keys.
         prefix = collector.finish()
+        data = prefix.data if prefix.chunk_count else None
+        if data is not None:
+            self._report_client_read_success(prefix.chunk_count, len(data))
         # Observing stored data must not discard an operation whose ACK was
         # lost. Its original identity is still needed for an identical retry.
         if key_hash in self._pending:
-            return prefix.data if prefix.chunk_count else None
+            return data
         if not prefix.chunk_count:
             self._positions.pop(key_hash, None)
             return None
-        data = prefix.data
         self._positions[key_hash] = _Position(prefix.generation, prefix.last_hash,
                                               prefix.chunk_count, len(data))
         return data

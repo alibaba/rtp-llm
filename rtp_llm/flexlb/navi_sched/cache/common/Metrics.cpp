@@ -95,6 +95,13 @@ void reportClientOperation(const kmonitor::MetricsReporterPtr &reporter, uint32_
     }
 }
 
+void reportClientReadSuccess(const kmonitor::MetricsReporterPtr &reporter, size_t chunks, size_t bytes) {
+    if (!reporter || !chunks || !bytes) { return; }
+    reporter->report(1, "cache.client_read_success_qps", kmonitor::MetricType::QPS, nullptr, kmonitor::MetricLevel::FATAL);
+    reporter->report(chunks, "cache.client_read_success_chunks", kmonitor::MetricType::GAUGE, nullptr, kmonitor::MetricLevel::FATAL);
+    reporter->report(bytes, "cache.client_read_success_bytes", kmonitor::MetricType::GAUGE, nullptr, kmonitor::MetricLevel::FATAL);
+}
+
 void reportClientKeys(const kmonitor::MetricsReporterPtr &reporter, size_t keys, size_t bytes,
                       size_t keyBytes, bool firstWrite) {
     if (!reporter) { return; }

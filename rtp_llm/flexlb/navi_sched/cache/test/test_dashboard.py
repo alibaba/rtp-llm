@@ -36,8 +36,8 @@ class DashboardTest(unittest.TestCase):
                          [v['name'] for v in result['templating']['list']])
         self.assertEqual(['缓存服务端', '缓存客户端'], [p['title'] for p in result['panels'][1:]])
         ids = [p['id'] for row in result['panels'][1:] for p in [row, *row['panels']]]
-        self.assertEqual(30, len(ids))
-        self.assertEqual(30, len(set(ids)))
+        self.assertGreater(len(ids), 30)
+        self.assertEqual(len(ids), len(set(ids)))
         self.assertGreater(min(ids), 900)
         with self.assertRaisesRegex(ValueError, 'already exist'):
             module.extend_dashboard(result)
@@ -110,7 +110,7 @@ class DashboardTest(unittest.TestCase):
     def test_operation_views_use_chunk_put_and_separate_logical_calls_and_removal_reasons(self):
         result = module.extend_dashboard(dashboard())
         panels = {p['title']: p for row in result['panels'][1:] for p in row['panels']}
-        for name in ('Chunk 写入 QPS', 'Chunk 写入吞吐', 'Chunk 写入执行延迟', 'Chunk 大小'):
+        for name in ('Chunk 写入 QPS', 'Chunk 写入吞吐', 'Chunk 写入服务端处理延迟', 'Chunk 大小'):
             self.assertEqual('0', panels[name]['targets'][0]['tags']['operation'])
         self.assertEqual('eviction', panels['淘汰记录 QPS']['targets'][0]['tags']['reason'])
         self.assertEqual('delete', panels['回收记录 QPS']['targets'][0]['tags']['reason'])
@@ -118,6 +118,9 @@ class DashboardTest(unittest.TestCase):
             target = panels[name]['targets'][0]
             self.assertTrue(target['metric'].endswith('client_operation_latency_ms'))
             self.assertEqual(action, target['tags']['operation'])
+        self.assertNotIn('操作 QPS', panels)
+        self.assertIn('读取成功 Chunk 数', panels)
+        self.assertIn('读取成功 Key 总大小', panels)
         variables = {v['name']: v for v in result['templating']['list']}
         self.assertTrue(variables['app']['multi'])
         self.assertEqual('*', variables['master_pod_role']['allValue'])

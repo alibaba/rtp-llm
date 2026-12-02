@@ -238,6 +238,22 @@ class MemorySpecTest(unittest.TestCase):
 
 
 class NativeClusterTest(unittest.TestCase):
+    def test_every_successful_read_reports_verified_chunk_count_and_bytes(self):
+        key = _key("recovery-metrics")
+        with NaviSchedCacheClient(self.config()) as writer:
+            writer.append(key, b"abc")
+            writer.append(key, b"de")
+            with NaviSchedCacheClient(self.config()) as reader:
+                restored = []
+                reader._report_client_read_success = lambda *args: restored.append(args)
+                self.assertEqual(b"abcde", reader.get(key))
+                self.assertEqual([(2, 5)], restored)
+                self.assertEqual(b"abcde", reader.get(key))
+                self.assertEqual([(2, 5), (2, 5)], restored)
+                self.assertIsNone(reader.get(_key("recovery-missing")))
+                self.assertEqual([(2, 5), (2, 5)], restored)
+                reader.delete(key)
+
     def test_logical_metrics_count_append_once_and_keep_key_size_through_retries_and_delete(self):
         operations, keys = [], []
         key = _key("logical-metrics")
