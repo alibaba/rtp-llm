@@ -4,6 +4,7 @@
 #include "c10/core/Event.h"
 #include "rtp_llm/cpp/engine_base/EngineInitParams.h"
 #include "rtp_llm/cpp/engine_base/ProposeModelEngineInitParams.h"
+#include "rtp_llm/cpp/engine_base/stream/GenerateConfig.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "rtp_llm/cpp/models/SampleInfos.h"
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
@@ -32,6 +33,9 @@ public:
     torch::Tensor verified_draft_lengths_cpu;
     // Host-known full width for legacy paths without a per-row payload; -1 is unknown.
     int32_t verified_draft_length = -1;
+    // [stream, verify_row, vocab] target probabilities for client output.
+    // Draft probabilities remain private to rejection sampling.
+    torch::Tensor target_probs_cpu;
 
     std::shared_ptr<torch::Event> transfer_done_event;
     // Retain graph-owned pinned results until asynchronous bookkeeping ends.
@@ -46,6 +50,7 @@ public:
 struct FastTopKSamplerOutput {
     torch::Tensor all_probs;
     torch::Tensor token_ids;
+    bool          token_ids_are_point_mass = false;
 };
 
 class FastTopKSampler {
@@ -53,13 +58,15 @@ public:
     // Default: no draft-to-target vocab mapping (execMappingDraft2Target
     // no-ops on an undefined map). Keeps main's ctor contract for tests.
     FastTopKSampler() = default;
-    explicit FastTopKSampler(torch::Tensor d2t_map): d2t_map_(std::move(d2t_map)) {}
+    explicit FastTopKSampler(torch::Tensor d2t_map, bool materialize_all_probs = true):
+        d2t_map_(std::move(d2t_map)), materialize_all_probs_(materialize_all_probs) {}
     virtual ~FastTopKSampler() {}
 
     virtual FastTopKSamplerOutput forward(const torch::Tensor& logits, int top_k = 1);
 
 private:
     torch::Tensor d2t_map_;
+    bool          materialize_all_probs_{true};
 };
 
 struct SpeculativeSamplingParams {
@@ -69,6 +76,7 @@ struct SpeculativeSamplingParams {
     std::vector<at::Generator> generators;
     std::vector<std::optional<int64_t>> seeds;
     std::vector<int64_t> base_positions;
+    std::vector<ReturnAllProbsMode> response_modes;
 };
 
 // The exact draft q used both to draw DFlash proposals and in rejection sampling.
@@ -130,6 +138,17 @@ public:
     // confidence_head_w retains [1, hidden+markov_rank]; only its last
     // markov_rank columns are consumed here. Both tensors must be present or
     // both absent. Confidence temperature is independent of sampling temperature.
+    /** Pure-greedy verification without materializing or scanning target all_probs. */
+    virtual SpeculativeSamplerOutput forwardGreedyDirect(const SpeculativeSamplingParams& params,
+                                                         const torch::Tensor&             draft_token_ids,
+                                                         const torch::Tensor&             target_token_ids);
+
+    SpeculativeSamplerOutput forwardGreedyDirectFused(const SpeculativeSamplingParams& params,
+                                                      const torch::Tensor& draft_token_ids,
+                                                      const torch::Tensor& target_token_ids,
+                                                      bool prepare_fixed_width_lm_idx,
+                                                      torch::Tensor* out_lm_output_indexes);
+
     SamplerOutput sampleDSparkDraft(const torch::Tensor& base_logits,
                                     const torch::Tensor& anchors,
                                     const torch::Tensor& temperature,
@@ -156,6 +175,11 @@ public:
     SamplerOutput sampleDFlashDraft(const torch::Tensor&                base_logits,
                                     const std::list<GenerateStreamPtr>& streams,
                                     size_t                              draft_vocab_size) const;
+
+    // Return one target distribution per verify row, selected by request mode.
+    // Rejection sampling continues to use SamplerOutput::all_probs unchanged.
+    static torch::Tensor targetResponseProbabilities(const std::vector<ReturnAllProbsMode>& modes,
+                                                     const SamplerOutput&                   target_sampler_output);
 
 private:
     SamplerOutput                            sampleDSparkDraftEager(const torch::Tensor& base_logits,
@@ -194,9 +218,12 @@ protected:
     size_t               propose_step_;
     mutable TensorHolder buffer_holder_;
 
-    // Reusable buffer for draft_probs vocab-padding when draft/target vocab sizes differ.
-    // Grow-only; reused across batchSample calls to avoid per-forward GPU allocation in hot path.
+    // Reusable buffers to avoid per-forward GPU allocations and uniform H2D
+    // transfers in batchSample(). Grow-only along batch dim.
     mutable torch::Tensor draft_probs_padding_buffer_;
+    mutable torch::Tensor cached_do_sample_false_;
+    mutable torch::Tensor cached_do_sample_true_;
+    mutable torch::Tensor cached_dummy_uniforms_;
 };
 
 }  // namespace speculative

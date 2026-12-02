@@ -292,7 +292,7 @@ void NormalSamplerInputGatherer::fillSamplerCommonInputs(SamplerInputs&         
     for (auto& stream : all_streams) {
         int sampler_batch_size;
         if (score_batch) {
-            sampler_batch_size = stream->scoreLen();
+            sampler_batch_size = propose_step > 0 ? static_cast<int>(propose_step + 1) : stream->scoreLen();
         } else if (stream->needTilingForSampling()) {
             sampler_batch_size = stream->nextBatchSize();
         } else {

@@ -232,6 +232,23 @@ protected:
         stream->generate_status_->status = StreamState::RUNNING;
     }
 
+    static GenerateStreamPtr createMtpProbabilityStream(bool streaming, RoleType role = RoleType::PDFUSION) {
+        GenerateStreamBuilder builder;
+        auto                  stream = builder.createChunkedContextStream({9}, role, 0);
+        markRunning(stream);
+        auto config              = stream->generateConfig();
+        config->return_all_probs = ReturnAllProbsMode::DEFAULT;
+        config->is_streaming     = streaming;
+        config->max_new_tokens   = 4;
+        config->min_new_tokens   = 0;
+        config->ignore_eos       = true;
+        config->aux_info         = true;
+        auto buffer              = std::make_shared<SpeculativeExecutorStreamOutput>();
+        buffer->tokens           = torch::zeros({1, 2}, torch::kInt32);
+        stream->setSPOutputBuffer(buffer);
+        return stream;
+    }
+
     static std::vector<int> makeInputIds(int count) {
         std::vector<int> input_ids(count);
         std::iota(input_ids.begin(), input_ids.end(), 1);
@@ -908,6 +925,50 @@ TEST_F(GenerateStreamTest, grammarRejectionOnThirdSlowCommitStillFailsWithoutPub
         auto output = stream->nextOutput(1);
         ASSERT_FALSE(output.ok());
         EXPECT_EQ(output.status().code(), ErrorCode::GRAMMAR_PARSER_REJECTED_TOKEN);
+    }
+}
+
+TEST_F(GenerateStreamTest, mtpProbabilitiesMatchOrdinaryOutputWindows) {
+    for (auto mode : {ReturnAllProbsMode::DEFAULT, ReturnAllProbsMode::ORIGINAL}) {
+        for (int output_mode = 0; output_mode < 3; ++output_mode) {
+            for (int final_count : {3, 4}) {
+                auto stream = createMtpProbabilityStream(output_mode == 1, output_mode == 2 ? RoleType::DECODE : RoleType::PDFUSION);
+                auto config = stream->generateConfig();
+                config->max_new_tokens = 8; config->min_new_tokens = 8;
+                config->pd_separation = (output_mode == 2); config->aux_info = false; config->return_all_probs = mode;
+                auto expected_tokens = torch::arange(10, 19, torch::kInt32).reshape({1, 9});
+                auto expected_probs  = torch::arange(1, 37, torch::kFloat32).reshape({1, 9, 4});
+                expected_probs       = expected_probs / expected_probs.sum(-1, true);
+                auto staging         = torch::empty({1, 4, 4}, torch::kFloat32);
+                int  generated = 0, emitted = 0;
+                for (int count : {1, 4, final_count}) {
+                    auto probs = staging.narrow(1, 0, count);
+                    probs.copy_(expected_probs.narrow(1, generated, count));
+                    StreamSpecUpdateInfo update{expected_tokens.narrow(1, generated, count), count, {}, {}, {}};
+                    update.all_probs = probs; update.update_remote_generate = false;
+                    stream->step(); stream->specUpdate(update); staging.fill_(-1);
+                    generated = std::min(generated + count, 8);
+                    if (output_mode != 1 && generated < 8 && !(output_mode == 2 && emitted == 0)) {
+                        EXPECT_FALSE(stream->hasOutput());
+                        continue;
+                    }
+                    const int frames = output_mode == 1 ? generated - emitted : 1;
+                    for (int frame = 0; frame < frames; ++frame) {
+                        const int end = output_mode == 1 ? emitted + 1 : generated;
+                        auto result = stream->nextOutput(100);
+                        ASSERT_TRUE(result.ok()) << result.status().ToString();
+                        const auto& output = result.value().generate_outputs.at(0);
+                        EXPECT_TRUE(torch::equal(output.output_ids, expected_tokens.narrow(1, emitted, end - emitted)));
+                        ASSERT_TRUE(output.aux_info.all_probs.has_value());
+                        EXPECT_TRUE(torch::equal(*output.aux_info.all_probs, expected_probs.select(1, end - 1)));
+                        EXPECT_EQ(output.finished, end == 8);
+                        emitted = end;
+                    }
+                }
+                EXPECT_EQ(emitted, 8);
+                EXPECT_FALSE(stream->hasOutput());
+            }
+        }
     }
 }
 
@@ -2560,7 +2621,8 @@ TEST_F(GenerateStreamTest, testDynamicBeamOutputUsesUpdatedCurrentBatchSize) {
                                                   torch::Tensor(),
                                                   torch::Tensor(),
                                                   torch::Tensor(),
-                                                  torch::Tensor()});
+                                                  torch::Tensor()},
+                                                 stream->seqLength());
     ASSERT_EQ(outputs.generate_outputs.size(), 2);
     EXPECT_EQ(outputs.generate_outputs[0].output_ids[0][0].item<int32_t>(), 4);
     EXPECT_EQ(outputs.generate_outputs[1].output_ids[0][0].item<int32_t>(), 7);
@@ -3062,6 +3124,39 @@ TEST_F(GenerateStreamTest, testHiddenStateCaptureRequiresFullPromptWithoutCacheR
     }
 }
 
+TEST_F(GenerateStreamTest, testChunkedPrefillReturnsOnlyCommittedTokenProbabilities) {
+    GenerateStreamBuilder builder;
+    for (auto mode : {ReturnAllProbsMode::DEFAULT, ReturnAllProbsMode::ORIGINAL}) {
+        for (const auto role : {RoleType::PREFILL, RoleType::PDFUSION}) {
+            auto stream = builder.createChunkedContextStream(
+                makeInputIds(18), role, 8, mode == ReturnAllProbsMode::DEFAULT
+                    ? [](GenerateInput&, GenerateConfig& c) { c.return_all_probs = ReturnAllProbsMode::DEFAULT; }
+                    : [](GenerateInput&, GenerateConfig& c) { c.return_all_probs = ReturnAllProbsMode::ORIGINAL; });
+            ASSERT_TRUE(!stream->hasError() && stream->chunkedPrefillEnabled());
+            stream->generateConfig()->is_streaming = true; stream->generateConfig()->max_new_tokens = 2;
+            markRunning(stream);
+            for (int chunk = 0; chunk < 2; ++chunk) {
+                ASSERT_TRUE(stream->isMiddleChunk());
+                updateOneToken(stream, 100);
+                EXPECT_EQ(stream->seqLength(), 18); EXPECT_FALSE(stream->hasOutput());
+            }
+            ASSERT_TRUE(stream->isLastChunk());
+            for (int step = 0; step < 2; ++step) {
+                auto probs = torch::zeros({1, 1024}, torch::kFloat32);
+                probs[0][101 + step] = 0.75f; probs[0][99] = 0.25f;
+                StreamUpdateInfo update{torch::full({1, 1}, 101 + step, torch::kInt32), 1, {}, {}, {}, {}, probs, {}, {}, {}};
+                stream->update(update);
+                auto result = stream->nextOutput(100);
+                ASSERT_TRUE(result.ok());
+                const auto& out = result.value().generate_outputs[0];
+                EXPECT_EQ(out.output_ids.item<int32_t>(), 101 + step);
+                EXPECT_TRUE(out.aux_info.all_probs.has_value() && torch::equal(*out.aux_info.all_probs, update.all_probs));
+                EXPECT_EQ(out.finished, step == 1);
+            }
+        }
+    }
+}
+
 TEST_F(GenerateStreamTest, testLastWorkerReleaseCancelsCaptureAfterCallerDropsStream) {
     GenerateStreamBuilder         builder;
     auto                          stream      = builder.createContextStream({1, 2});
@@ -3115,7 +3210,6 @@ TEST_F(GenerateStreamTest, testLastWorkerReleaseCancelsCaptureAfterCallerDropsSt
     reservation.reset();
     EXPECT_EQ(cancellation_count.load(), 1);
 }
-
 TEST_F(GenerateStreamTest, testChunkedPrefillActivationGates) {
     GenerateStreamBuilder builder;
     const auto            input_ids = makeInputIds(9);
@@ -3198,8 +3292,6 @@ TEST_F(GenerateStreamTest, testChunkedPrefillActivationGates) {
         {"return_hidden_states", [](GenerateInput&, GenerateConfig& config) { config.return_hidden_states = true; }},
         {"return_all_hidden_states",
          [](GenerateInput&, GenerateConfig& config) { config.return_all_hidden_states = true; }},
-        {"return_all_probs",
-         [](GenerateInput&, GenerateConfig& config) { config.return_all_probs = ReturnAllProbsMode::DEFAULT; }},
         {"custom_output", [](GenerateInput& input, GenerateConfig&) { input.custom_output_token_position = 3; }},
         {"multimodal",
          [](GenerateInput& input, GenerateConfig&) {

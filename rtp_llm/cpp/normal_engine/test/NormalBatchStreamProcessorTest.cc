@@ -4267,6 +4267,99 @@ TEST_F(ChunkedPrefillBatchStreamProcessorTest, testMiddleChunkPreservesNormalDev
     EXPECT_EQ(toVec<int32_t>(plain_state.last_sample_token_gpu), (vector<int32_t>{43}));
 }
 
+TEST_F(NormalBatchStreamProcessorTest, testPinnedHostFieldPoolReuseGrowthAndLiveViewIsolation) {
+    NormalModelInputGatherer::PinnedHostFieldPool pool;
+    constexpr size_t kSlots = NormalModelInputGatherer::PinnedHostFieldPool::kMaxSlots;
+    std::vector<void*> first_pass_ptrs;
+    for (size_t i = 0; i < kSlots; ++i) {
+        auto t = pool.acquire({4}, torch::kInt32, false);
+        ASSERT_TRUE(t.is_pinned());
+        first_pass_ptrs.push_back(t.data_ptr());
+    }
+    auto reused = pool.acquire({4}, torch::kInt32, false);
+    EXPECT_EQ(reused.data_ptr(), first_pass_ptrs[0]);
+    reused.fill_(42); reused.reset();
+
+    for (size_t i = 1; i < kSlots; ++i) { (void)pool.acquire({4}, torch::kInt32, false); }
+    auto grown = pool.acquire({10}, torch::kInt32, true);
+    EXPECT_EQ(toVec<int32_t>(grown), std::vector<int32_t>(10, 0));
+    void* grown_ptr = grown.data_ptr();
+    grown.fill_(7); grown.reset();
+    for (size_t i = 1; i < kSlots; ++i) { (void)pool.acquire({4}, torch::kInt32, false); }
+    auto smaller = pool.acquire({2, 3}, torch::kInt32, true);
+    EXPECT_EQ(smaller.data_ptr(), grown_ptr);
+    EXPECT_EQ(toVec<int32_t>(smaller), std::vector<int32_t>(6, 0));
+    smaller.reset();
+
+    auto base_view = pool.acquire({2, 3}, torch::kInt32, false);
+    base_view.fill_(99);
+    void* protected_ptr = base_view.data_ptr();
+    auto sub_view = base_view.reshape({6}).narrow(0, 2, 3);
+    TensorHolder holder; holder.hold_host(base_view); base_view.reset();
+    std::vector<torch::Tensor> active_others;
+    for (size_t i = 0; i < kSlots + 2; ++i) {
+        auto other = pool.acquire({2, 3}, torch::kInt32, true);
+        EXPECT_NE(other.data_ptr(), protected_ptr);
+        active_others.push_back(std::move(other));
+    }
+    EXPECT_EQ(toVec<int32_t>(sub_view), (std::vector<int32_t>{99, 99, 99}));
+    sub_view.reset(); active_others.clear();
+    holder.release(); holder.release();
+    for (size_t i = 0; i < kSlots; ++i) { EXPECT_NE(pool.acquire({2, 3}, torch::kInt32, false).data_ptr(), protected_ptr); }
+    holder.release();
+    bool saw_reused = false;
+    for (size_t i = 0; i < kSlots && !saw_reused; ++i) {
+        saw_reused = (pool.acquire({2, 3}, torch::kInt32, false).data_ptr() == protected_ptr);
+    }
+    EXPECT_TRUE(saw_reused);
+
+    EXPECT_EQ(pool.acquire({0}, torch::kInt32, true).numel(), 0);
+    constexpr int64_t kMaxElems = NormalModelInputGatherer::PinnedHostFieldPool::kMaxPoolElems;
+    auto oversized = pool.acquire({kMaxElems + 1}, torch::kBool, false);
+    EXPECT_TRUE(oversized.is_pinned() && oversized.numel() == kMaxElems + 1);
+    std::vector<std::future<void>> workers;
+    for (int t = 0; t < 4; ++t) {
+        workers.push_back(std::async(std::launch::async, [&pool, t]() {
+            for (int iter = 0; iter < 16; ++iter) {
+                auto a = pool.acquire({16}, torch::kInt32, false), b = pool.acquire({16}, torch::kInt32, false);
+                EXPECT_NE(a.data_ptr(), b.data_ptr());
+                a.fill_(t * 100 + iter); b.fill_(t * 100 + iter + 1);
+                EXPECT_EQ(a[0].item<int32_t>(), t * 100 + iter); EXPECT_EQ(b[0].item<int32_t>(), t * 100 + iter + 1);
+            }
+        }));
+    }
+    for (auto& fut : workers) { fut.get(); }
+}
+
+TEST_F(NormalBatchStreamProcessorTest, testNormalModelInputGathererReusesPinnedHostPoolsAcrossSteps) {
+    ModelConfig model_config = makeLogprobsModelConfig();
+    model_config.has_positional_encoding = true;
+    CacheConfig cache_config; initFullCacheConfig(cache_config, model_config.num_layers);
+    NormalBatchStreamProcessor processor(model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config, false);
+    NormalModelInputGatherer gatherer(processor.model_input_gatherer_config_);
+    ResourceContext resource_context; RuntimeConfig runtime_config;
+    auto query = std::make_shared<GenerateInput>();
+    query->input_ids = hostIntBuffer({1, 2, 3}); query->generate_config = std::make_shared<GenerateConfig>();
+    auto stream = std::make_shared<NormalGenerateStream>(query, model_config, runtime_config, resource_context, nullptr);
+    BatchKVCacheResource resource; resource.resetBatchSize(1); resource.initGroups(cache_config.topologyPtr());
+    resource.mutableBlockIds(0, "default").assign({10, 11}); stream->setKVCache(resource);
+    stream->generate_status_->status = StreamState::RUNNING; stream->setIsContextStream(false);
+    StreamGroups groups({stream});
+    constexpr size_t kSlots = NormalModelInputGatherer::PinnedHostFieldPool::kMaxSlots;
+    void *slot0_tokens_ptr = nullptr, *slot0_positions_ptr = nullptr;
+    for (size_t step = 0; step <= kSlots; ++step) {
+        TensorHolder local_holder;
+        auto inputs = gatherer.gather(groups, local_holder);
+        ASSERT_TRUE(inputs.ok() && inputs->combo_tokens.is_pinned() && inputs->combo_position_ids.is_pinned());
+        if (step == 0) {
+            slot0_tokens_ptr = inputs->combo_tokens.data_ptr(); slot0_positions_ptr = inputs->combo_position_ids.data_ptr();
+        } else if (step == kSlots) {
+            EXPECT_EQ(inputs->combo_tokens.data_ptr(), slot0_tokens_ptr);
+            EXPECT_EQ(inputs->combo_position_ids.data_ptr(), slot0_positions_ptr);
+        }
+    }
+}
+
 TEST_F(NormalBatchStreamProcessorTest, WritebackReadinessExcludesSampledToken) {
     ModelConfig model;
     model.max_seq_len = 64;

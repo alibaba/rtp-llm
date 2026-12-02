@@ -12,6 +12,7 @@
 
 #include "rtp_llm/cpp/models/logits_processor/SpecLogitsProcessor.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpCompute.h"
+#include "rtp_llm/cpp/normal_engine/speculative/MtpDevicePrepareKernels.h"
 #include "rtp_llm/cpp/testing/TestBase.h"
 
 using namespace std;
@@ -952,6 +953,177 @@ TEST_F(MtpComputeTest, SharedRejectionAppliesCapBeforeCpuTransfer) {
         EXPECT_EQ(accepted.processor_errors[1]->code(), ErrorCode::INVALID_PARAMS);
         EXPECT_EQ(accepted.processor_errors[1]->ToString(), "speculative cap failed");
         EXPECT_FALSE(accepted.processor_errors[2].has_value());
+    }
+}
+
+TEST_F(MtpComputeTest, DirectDecodeStep0GraphInputsFusedKernelEquivalence) {
+    const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    const auto cuda_bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA);
+    constexpr int32_t bs = 3, cap_bs = 8, cg_n = 8, pos_fac = 3, hid_cols = 64;
+    auto src_tokens = torch::tensor({101, 202, 303}, cuda_i32);
+    auto src_seq_lens = torch::tensor({0, 17, 41}, cuda_i32);
+    auto src_pos_ids = torch::tensor({10, 11, 12, 20, 21, 22, 30, 31, 32}, cuda_i32);
+    auto src_hiddens = torch::arange(bs * hid_cols, cuda_bf16).reshape({bs, hid_cols});
+    auto bt0_strided = (torch::arange(bs * 5, cuda_i32).reshape({bs, 5}) + 100).narrow(1, 0, 4);
+    auto bt1_src = torch::arange(bs * 4, cuda_i32).reshape({bs, 4}) + 500;
+    auto dst_input_ids = torch::full({cap_bs}, 999, cuda_i32), dst_pos_ids = torch::full({cap_bs * pos_fac}, -77, cuda_i32);
+    auto dst_seq_p1 = torch::full({cap_bs}, 888, cuda_i32), dst_fmha0 = torch::full({cg_n}, 777, cuda_i32);
+    auto dst_fmha1 = torch::full({cg_n}, 666, cuda_i32), dst_rope0 = torch::full({cg_n}, 555, cuda_i32), dst_rope1 = torch::full({cg_n}, 444, cuda_i32);
+    auto dst_hiddens = torch::full({cap_bs, hid_cols}, 9.5f, cuda_bf16);
+    auto dst_bt0 = torch::full({cap_bs, 6}, -99, cuda_i32), dst_bt1 = torch::full({cap_bs, 2}, -55, cuda_i32);
+
+    DirectDecodeStep0GraphInputsParams params;
+    params.batch_size = bs; params.src_tokens = src_tokens.data_ptr<int32_t>(); params.dst_input_ids = dst_input_ids.data_ptr<int32_t>();
+    params.cap_input_ids = cap_bs; params.src_seq_lens = src_seq_lens.data_ptr<int32_t>(); params.dst_seq_plus_1 = dst_seq_p1.data_ptr<int32_t>();
+    params.cap_seq_plus_1 = cap_bs; params.src_pos_ids = src_pos_ids.data_ptr<int32_t>(); params.dst_pos_ids = dst_pos_ids.data_ptr<int32_t>();
+    params.live_pos_ids = bs * pos_fac; params.cap_pos_ids = cap_bs * pos_fac;
+    params.src_hiddens = src_hiddens.data_ptr(); params.dst_hiddens = dst_hiddens.data_ptr();
+    params.live_hiddens_bytes = int64_t(src_hiddens.nbytes()); params.cap_hiddens_bytes = int64_t(dst_hiddens.nbytes());
+    params.num_seq_targets = 4;
+    params.seq_targets[0] = {dst_fmha0.data_ptr<int32_t>(), cg_n, 0}; params.seq_targets[1] = {dst_fmha1.data_ptr<int32_t>(), cg_n, 0};
+    params.seq_targets[2] = {dst_rope0.data_ptr<int32_t>(), cg_n, 1}; params.seq_targets[3] = {dst_rope1.data_ptr<int32_t>(), cg_n, 1};
+    params.num_block_tables = 2;
+    params.block_tables[0] = {bt0_strided.data_ptr<int32_t>(), dst_bt0.data_ptr<int32_t>(), 4, int32_t(bt0_strided.stride(0)), cap_bs, 6};
+    params.block_tables[1] = {bt1_src.data_ptr<int32_t>(), dst_bt1.data_ptr<int32_t>(), 2, int32_t(bt1_src.stride(0)), cap_bs, 2};
+    cuda_graph_direct_kernels::invokePrepareDecodeStep0GraphInputs(params, src_tokens.device());
+    at::cuda::getCurrentCUDAStream().synchronize();
+
+    EXPECT_EQ(toVec<int32_t>(dst_input_ids), (std::vector<int32_t>{101, 202, 303, 0, 0, 0, 0, 0}));
+    EXPECT_EQ(toVec<int32_t>(dst_seq_p1), (std::vector<int32_t>{1, 18, 42, 1, 1, 1, 1, 1}));
+    EXPECT_EQ(toVec<int32_t>(dst_fmha0), (std::vector<int32_t>{1, 18, 42, 1, 1, 1, 1, 1}));
+    EXPECT_EQ(toVec<int32_t>(dst_rope0), (std::vector<int32_t>{0, 17, 41, 0, 0, 0, 0, 0}));
+    std::vector<int32_t> expected_pos(cap_bs * pos_fac, 0);
+    for (int i = 0; i < bs * pos_fac; ++i) expected_pos[i] = src_pos_ids[i].item<int32_t>();
+    EXPECT_EQ(toVec<int32_t>(dst_pos_ids), expected_pos);
+    auto expected_hiddens = torch::zeros({cap_bs, hid_cols}, cuda_bf16); expected_hiddens.narrow(0, 0, bs).copy_(src_hiddens);
+    EXPECT_TRUE(torch::equal(dst_hiddens.cpu(), expected_hiddens.cpu()));
+    auto expected_bt0 = torch::zeros({cap_bs, 6}, cuda_i32); expected_bt0.narrow(0, 0, bs).narrow(1, 0, 4).copy_(bt0_strided);
+    EXPECT_TRUE(torch::equal(dst_bt0.cpu(), expected_bt0.cpu()));
+    auto expected_bt1 = torch::zeros({cap_bs, 2}, cuda_i32); expected_bt1.narrow(0, 0, bs).copy_(bt1_src.narrow(1, 0, 2));
+    EXPECT_TRUE(torch::equal(dst_bt1.cpu(), expected_bt1.cpu()));
+
+    // Unaligned row byte width (30B/row) + negative seq clamp.
+    auto odd_ids = torch::tensor({7, 9}, cuda_i32), odd_seq = torch::tensor({-2, 5}, cuda_i32);
+    auto odd_src_hid = torch::arange(30, cuda_bf16).reshape({2, 15});
+    auto odd_dst_ids = torch::full({4}, -1, cuda_i32), odd_dst_sp1 = torch::full({4}, -1, cuda_i32), odd_dst_rope = torch::full({4}, -1, cuda_i32);
+    auto odd_dst_hid = torch::full({4, 15}, 3.25f, cuda_bf16);
+    DirectDecodeStep0GraphInputsParams odd_params;
+    odd_params.batch_size = 2; odd_params.src_tokens = odd_ids.data_ptr<int32_t>(); odd_params.dst_input_ids = odd_dst_ids.data_ptr<int32_t>();
+    odd_params.cap_input_ids = 4; odd_params.src_seq_lens = odd_seq.data_ptr<int32_t>(); odd_params.dst_seq_plus_1 = odd_dst_sp1.data_ptr<int32_t>();
+    odd_params.cap_seq_plus_1 = 4; odd_params.src_hiddens = odd_src_hid.data_ptr(); odd_params.dst_hiddens = odd_dst_hid.data_ptr();
+    odd_params.live_hiddens_bytes = int64_t(odd_src_hid.nbytes()); odd_params.cap_hiddens_bytes = int64_t(odd_dst_hid.nbytes());
+    odd_params.num_seq_targets = 1; odd_params.seq_targets[0] = {odd_dst_rope.data_ptr<int32_t>(), 4, 1};
+    cuda_graph_direct_kernels::invokePrepareDecodeStep0GraphInputs(odd_params, odd_ids.device());
+    at::cuda::getCurrentCUDAStream().synchronize();
+    EXPECT_EQ(toVec<int32_t>(odd_dst_ids), (std::vector<int32_t>{7, 9, 0, 0}));
+    EXPECT_EQ(toVec<int32_t>(odd_dst_sp1), (std::vector<int32_t>{-1, 6, 1, 1}));
+    EXPECT_EQ(toVec<int32_t>(odd_dst_rope), (std::vector<int32_t>{0, 5, 0, 0}));
+    auto odd_exp_hid = torch::zeros({4, 15}, cuda_bf16); odd_exp_hid.narrow(0, 0, 2).copy_(odd_src_hid);
+    EXPECT_TRUE(torch::equal(odd_dst_hid.cpu(), odd_exp_hid.cpu()));
+}
+
+TEST_F(MtpComputeTest, DirectMultiTokenGraphInputsFusedKernelEquivalence) {
+    const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    const auto cuda_bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA);
+    {
+        constexpr int32_t bs = 3, t_per_bs = 4, cap_bs = 6, cap_tok = 24, pos_fac = 3;
+        auto src_tokens = torch::arange(100, 100 + bs * t_per_bs, cuda_i32), src_pfx = torch::tensor({5, 11, 2}, cuda_i32);
+        auto src_pos_ids = torch::arange(1, 1 + bs * t_per_bs * pos_fac, cuda_i32);
+        auto bt_lin_str = torch::tensor({{10, 11, 12, 99}, {20, 21, 22, 98}, {30, 31, 32, 97}}, cuda_i32).narrow(1, 0, 3);
+        auto bt_full_src = torch::tensor({{7, 8}, {9, 10}, {11, 12}}, cuda_i32);
+        auto dst_ids = torch::full({cap_tok}, -1, cuda_i32), dst_pos = torch::full({cap_tok * pos_fac}, -1, cuda_i32);
+        auto dst_pfx = torch::full({cap_bs}, -1, cuda_i32), dst_in = torch::full({cap_bs}, -1, cuda_i32);
+        auto dst_cu_seq = torch::full({cap_bs + 1}, -1, cuda_i32), dst_cu_kv = torch::full({cap_bs + 1}, -1, cuda_i32);
+        auto dst_seq_p1 = torch::full({cap_bs}, -1, cuda_i32), dst_fmha_sl = torch::full({cap_bs}, -1, cuda_i32);
+        auto dst_bt_lin = torch::full({cap_bs, 4}, -1, cuda_i32), dst_bt_full = torch::full({cap_bs, 3}, -1, cuda_i32);
+        auto dst_kv_off = torch::full({cap_bs, 2, 3}, -1, cuda_i32);
+
+        DirectMultiTokenGraphInputsParams p;
+        p.batch_size = bs; p.tokens_per_bs = t_per_bs; p.cap_bs = cap_bs; p.is_draft_extend = 0;
+        p.src_tokens = src_tokens.data_ptr<int32_t>(); p.dst_input_ids = dst_ids.data_ptr<int32_t>(); p.cap_input_ids = cap_tok;
+        p.src_pos_ids = src_pos_ids.data_ptr<int32_t>(); p.dst_pos_ids = dst_pos.data_ptr<int32_t>();
+        p.live_pos_ids = bs * t_per_bs * pos_fac; p.cap_pos_ids = cap_tok * pos_fac;
+        p.src_prefix_lengths = src_pfx.data_ptr<int32_t>(); p.dst_prefix_lengths = dst_pfx.data_ptr<int32_t>();
+        p.dst_input_lengths = dst_in.data_ptr<int32_t>(); p.dst_cu_seqlens = dst_cu_seq.data_ptr<int32_t>();
+        p.dst_cu_kv_seqlens = dst_cu_kv.data_ptr<int32_t>(); p.dst_seq_plus_1 = dst_seq_p1.data_ptr<int32_t>();
+        p.num_seq_targets = 1; p.seq_targets[0] = {dst_fmha_sl.data_ptr<int32_t>(), cap_bs, 0};
+        p.num_block_tables = 2;
+        p.block_tables[0] = {bt_lin_str.data_ptr<int32_t>(), dst_bt_lin.data_ptr<int32_t>(), 3, int32_t(bt_lin_str.stride(0)), cap_bs, 4};
+        p.block_tables[1] = {bt_full_src.data_ptr<int32_t>(), dst_bt_full.data_ptr<int32_t>(), 2, int32_t(bt_full_src.stride(0)), cap_bs, 3};
+        p.num_kv_offset_targets = 1; p.kv_offset_targets[0] = {dst_kv_off.data_ptr<int32_t>(), 1, cap_bs, 3};
+        cuda_graph_direct_kernels::invokePrepareMultiTokenGraphInputs(p, src_tokens.device());
+        at::cuda::getCurrentCUDAStream().synchronize();
+
+        auto exp_ids = torch::zeros({cap_tok}, cuda_i32); exp_ids.narrow(0, 0, bs * t_per_bs).copy_(src_tokens);
+        EXPECT_EQ(toVec<int32_t>(dst_ids), toVec<int32_t>(exp_ids));
+        auto exp_pos = torch::zeros({cap_tok * pos_fac}, cuda_i32); exp_pos.narrow(0, 0, bs * t_per_bs * pos_fac).copy_(src_pos_ids);
+        EXPECT_EQ(toVec<int32_t>(dst_pos), toVec<int32_t>(exp_pos));
+        EXPECT_EQ(toVec<int32_t>(dst_pfx), (std::vector<int32_t>{5, 11, 2, 0, 0, 0}));
+        EXPECT_EQ(toVec<int32_t>(dst_in), (std::vector<int32_t>{4, 4, 4, 4, 4, 4}));
+        EXPECT_EQ(toVec<int32_t>(dst_cu_seq), (std::vector<int32_t>{0, 4, 8, 12, 16, 20, 24}));
+        EXPECT_EQ(toVec<int32_t>(dst_cu_kv), (std::vector<int32_t>{0, 9, 24, 30, 34, 38, 42}));
+        EXPECT_EQ(toVec<int32_t>(dst_seq_p1), (std::vector<int32_t>{6, 12, 3, 4, 4, 4}));
+        EXPECT_EQ(toVec<int32_t>(dst_fmha_sl), (std::vector<int32_t>{9, 15, 6, 4, 4, 4}));
+        auto exp_bt = torch::zeros({cap_bs, 3}, cuda_i32); exp_bt.narrow(0, 0, bs).narrow(1, 0, 2).copy_(bt_full_src);
+        EXPECT_TRUE(torch::equal(dst_bt_full.cpu(), exp_bt.cpu()));
+        EXPECT_TRUE(torch::equal(dst_kv_off.cpu(), torch::stack({exp_bt * 2, exp_bt * 2 + 1}, 1).cpu()));
+    }
+    {
+        constexpr int32_t bs = 3, t_per_bs = 3, cap_bs = 6, cap_tok = 18; constexpr int64_t hid_cols = 15;
+        auto src_tokens = torch::arange(10, 19, cuda_i32), src_pfx = torch::tensor({3, 0, 7}, cuda_i32), src_lm = torch::tensor({1, 5, 6}, cuda_i32);
+        auto src_hid = torch::arange(9 * hid_cols, cuda_bf16).reshape({9, hid_cols}), bt_src = torch::tensor({{4, 5}, {6, 7}, {8, 9}}, cuda_i32);
+        auto dst_ids = torch::full({cap_tok}, -1, cuda_i32), dst_hid = torch::full({cap_tok, hid_cols}, 2.5f, cuda_bf16);
+        auto dst_pfx = torch::full({cap_bs}, -1, cuda_i32), dst_in = torch::full({cap_bs}, -1, cuda_i32);
+        auto dst_cu_seq = torch::full({cap_bs + 1}, -1, cuda_i32), dst_cu_kv = torch::full({cap_bs + 1}, -1, cuda_i32);
+        auto dst_lm = torch::full({cap_bs}, -1, cuda_i32), dst_fmha_sl = torch::full({cap_bs}, -1, cuda_i32);
+        auto dst_bt = torch::full({cap_bs, 3}, -1, cuda_i32), dst_kv_off = torch::full({cap_bs, 2, 3}, -1, cuda_i32);
+
+        DirectMultiTokenGraphInputsParams p;
+        p.batch_size = bs; p.tokens_per_bs = t_per_bs; p.cap_bs = cap_bs; p.is_draft_extend = 1;
+        p.src_tokens = src_tokens.data_ptr<int32_t>(); p.dst_input_ids = dst_ids.data_ptr<int32_t>(); p.cap_input_ids = cap_tok;
+        p.src_hiddens = src_hid.data_ptr(); p.dst_hiddens = dst_hid.data_ptr();
+        p.live_hiddens_bytes = int64_t(src_hid.nbytes()); p.cap_hiddens_bytes = int64_t(dst_hid.nbytes());
+        p.src_prefix_lengths = src_pfx.data_ptr<int32_t>(); p.dst_prefix_lengths = dst_pfx.data_ptr<int32_t>();
+        p.dst_input_lengths = dst_in.data_ptr<int32_t>(); p.dst_cu_seqlens = dst_cu_seq.data_ptr<int32_t>();
+        p.dst_cu_kv_seqlens = dst_cu_kv.data_ptr<int32_t>(); p.src_lm_output_indexes = src_lm.data_ptr<int32_t>();
+        p.dst_lm_output_indexes = dst_lm.data_ptr<int32_t>(); p.cap_lm_output_indexes = cap_bs;
+        p.num_seq_targets = 1; p.seq_targets[0] = {dst_fmha_sl.data_ptr<int32_t>(), cap_bs, 0};
+        p.num_block_tables = 1; p.block_tables[0] = {bt_src.data_ptr<int32_t>(), dst_bt.data_ptr<int32_t>(), 2, int32_t(bt_src.stride(0)), cap_bs, 3};
+        p.num_kv_offset_targets = 1; p.kv_offset_targets[0] = {dst_kv_off.data_ptr<int32_t>(), 0, cap_bs, 3};
+        cuda_graph_direct_kernels::invokePrepareMultiTokenGraphInputs(p, src_tokens.device());
+        at::cuda::getCurrentCUDAStream().synchronize();
+
+        EXPECT_EQ(toVec<int32_t>(dst_pfx), (std::vector<int32_t>{3, 0, 7, 0, 0, 0}));
+        EXPECT_EQ(toVec<int32_t>(dst_in), (std::vector<int32_t>{3, 3, 3, 0, 0, 0}));
+        EXPECT_EQ(toVec<int32_t>(dst_cu_seq), (std::vector<int32_t>{0, 3, 6, 9, 9, 9, 9}));
+        EXPECT_EQ(toVec<int32_t>(dst_cu_kv), (std::vector<int32_t>{0, 6, 9, 19, 19, 19, 19}));
+        EXPECT_EQ(toVec<int32_t>(dst_lm), (std::vector<int32_t>{1, 5, 6, 0, 0, 0}));
+        auto exp_hid = torch::zeros({cap_tok, hid_cols}, cuda_bf16); exp_hid.narrow(0, 0, 9).copy_(src_hid);
+        EXPECT_TRUE(torch::equal(dst_hid.cpu(), exp_hid.cpu()));
+        auto exp_bt = torch::zeros({cap_bs, 3}, cuda_i32); exp_bt.narrow(0, 0, bs).narrow(1, 0, 2).copy_(bt_src);
+        EXPECT_TRUE(torch::equal(dst_bt.cpu(), exp_bt.cpu()));
+    }
+    {
+        constexpr int32_t bs = 300, t_per_bs = 2, cap_bs = 320;
+        auto src_tokens = torch::arange(bs * t_per_bs, cuda_i32), src_pfx = torch::arange(bs, cuda_i32) % 7, src_seq_p1 = src_pfx + 10;
+        auto bt_src = torch::ones({bs, 2}, cuda_i32), dst_ids = torch::zeros({cap_bs * t_per_bs}, cuda_i32);
+        auto dst_pfx = torch::zeros({cap_bs}, cuda_i32), dst_in = torch::zeros({cap_bs}, cuda_i32);
+        auto dst_cu_seq = torch::zeros({cap_bs + 1}, cuda_i32), dst_cu_kv = torch::zeros({cap_bs + 1}, cuda_i32);
+        auto dst_seq_p1 = torch::zeros({cap_bs}, cuda_i32), dst_bt = torch::zeros({cap_bs, 2}, cuda_i32);
+        DirectMultiTokenGraphInputsParams p;
+        p.batch_size = bs; p.tokens_per_bs = t_per_bs; p.cap_bs = cap_bs;
+        p.src_tokens = src_tokens.data_ptr<int32_t>(); p.dst_input_ids = dst_ids.data_ptr<int32_t>(); p.cap_input_ids = cap_bs * t_per_bs;
+        p.src_prefix_lengths = src_pfx.data_ptr<int32_t>(); p.src_seq_plus_1 = src_seq_p1.data_ptr<int32_t>();
+        p.dst_prefix_lengths = dst_pfx.data_ptr<int32_t>(); p.dst_input_lengths = dst_in.data_ptr<int32_t>();
+        p.dst_cu_seqlens = dst_cu_seq.data_ptr<int32_t>(); p.dst_cu_kv_seqlens = dst_cu_kv.data_ptr<int32_t>(); p.dst_seq_plus_1 = dst_seq_p1.data_ptr<int32_t>();
+        p.num_block_tables = 1; p.block_tables[0] = {bt_src.data_ptr<int32_t>(), dst_bt.data_ptr<int32_t>(), 2, 2, cap_bs, 2};
+        cuda_graph_direct_kernels::invokePrepareMultiTokenGraphInputs(p, src_tokens.device());
+        at::cuda::getCurrentCUDAStream().synchronize();
+        auto pfx_host = toVec<int32_t>(src_pfx); std::vector<int32_t> exp_cu_kv(cap_bs + 1, 0);
+        for (int i = 0; i < bs; ++i) exp_cu_kv[i + 1] = exp_cu_kv[i] + pfx_host[i] + t_per_bs;
+        for (int i = bs + 1; i <= cap_bs; ++i) exp_cu_kv[i] = exp_cu_kv[bs] + (i - bs) * t_per_bs;
+        EXPECT_EQ(toVec<int32_t>(dst_cu_kv), exp_cu_kv);
+        EXPECT_EQ(toVec<int32_t>(dst_seq_p1.narrow(0, 0, bs)), toVec<int32_t>(src_seq_p1));
     }
 }
 

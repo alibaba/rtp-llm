@@ -202,7 +202,6 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
                              calculateLoss()                                 ? "calculate_loss" :
                              config.return_hidden_states                     ? "return_hidden_states" :
                              config.return_all_hidden_states                 ? "return_all_hidden_states" :
-                             getReturnAllProbs() != ReturnAllProbsMode::NONE ? "return_all_probs" :
                              input->custom_output_token_position >= 0        ? "custom_output" :
                              multimodalFeaturesLength() != 0                 ? "multimodal" :
                                                                                nullptr;
@@ -315,6 +314,21 @@ absl::Status GenerateStream::incrKVBlock() {
     RTP_LLM_PROFILE_FUNCTION();
     std::lock_guard<std::mutex> lock(*mutex_);
     return stream_cache_resource_->incrKVBlock();
+}
+
+bool GenerateStream::preReserveMtpKvBlocks(int target_seq_len) {
+    RTP_LLM_PROFILE_FUNCTION();
+    if (target_seq_len <= 0 || hasPendingAsyncBookkeeping()) return false;
+    std::lock_guard<std::mutex> lock(*mutex_);
+    if (getStatus() != StreamState::RUNNING || isFakeStream() || isContextStream() || maxBatchSize() != 1
+        || hasNumBeams() || !stream_cache_resource_ || curBlocksNum() == 0) return false;
+    if (stream_cache_resource_->singleBatchNeedBlocks(target_seq_len, static_cast<int>(reserve_step_)) <= 0) return true;
+    auto st = stream_cache_resource_->incrKVBlock(target_seq_len, /*preserve_inflight=*/false);
+    if (!st.ok()) {
+        RTP_LLM_LOG_DEBUG("preReserveMtpKvBlocks deferred stream=%ld target=%d: %s", streamId(), target_seq_len, st.ToString().c_str());
+        return false;
+    }
+    return true;
 }
 
 void GenerateStream::setKVCacheWriteProgress(uint64_t step, const std::shared_ptr<torch::Event>& event) {
@@ -699,6 +713,16 @@ int GenerateStream::nextChunkBoundaryToken() const {
     return complete_token_ids_->contextTokens(0, boundary_pos, 1).at(0);
 }
 
+int GenerateStream::nextChunkBoundaryTextTokenMask() const {
+    if (!generate_input_->text_tokens_mask) return 1;
+    const auto& raw = generate_input_->text_tokens_mask.value();
+    const int64_t pos = static_cast<int64_t>(prefixLength()) + static_cast<int64_t>(contextLength());
+    if (!raw.defined() || raw.numel() == 0 || pos < 0 || pos >= raw.numel()) return 1;
+    const auto mask = (raw.is_cpu() && raw.is_contiguous()) ? raw : raw.cpu().contiguous();
+    RTP_LLM_CHECK_WITH_INFO(mask.scalar_type() == torch::kInt32, "text_tokens_mask must have int32 dtype");
+    return mask.data_ptr<int>()[pos];
+}
+
 int GenerateStream::initialReuseLength() const {
     return __atomic_load_n(&initial_reuse_length_, __ATOMIC_RELAXED);
 }
@@ -880,10 +904,19 @@ vector<int> GenerateStream::textTokensMask() const {
     if (!generate_input_->text_tokens_mask) {
         return {};
     }
-    auto& mask  = generate_input_->text_tokens_mask.value();
-    auto* data  = mask.data_ptr<int>();
-    int   start = reuseLength() > 0 ? reuseLength() : 0;
-    return vector<int>(data + start, data + mask.numel());
+    const auto& raw_mask = generate_input_->text_tokens_mask.value();
+    if (!raw_mask.defined() || raw_mask.numel() == 0) {
+        return {};
+    }
+    const auto mask = (raw_mask.is_cpu() && raw_mask.is_contiguous()) ? raw_mask : raw_mask.cpu().contiguous();
+    RTP_LLM_CHECK_WITH_INFO(mask.scalar_type() == torch::kInt32,
+                            "text_tokens_mask must have int32 dtype, got %s",
+                            c10::toString(mask.scalar_type()));
+    const auto* data  = mask.data_ptr<int>();
+    const int   total = static_cast<int>(mask.numel());
+    const int   start = std::clamp(reuseLength(), 0, total);
+    const int   end   = std::min(start + std::max(contextLength(), 0), total);
+    return vector<int>(data + start, data + end);
 }
 
 torch::Tensor GenerateStream::generateContextPositionIds() {
@@ -1325,6 +1358,14 @@ StreamState GenerateStream::moveToNext() {
         reportMetricOnce();
     }
     return state;
+}
+
+bool GenerateStream::needsAsyncBookkeepingJoinForKvReservation() const {
+    if (getStatus() != StreamState::RUNNING || !hasPendingAsyncBookkeeping()) return false;
+    const auto state = getMtpAsyncDeviceState();
+    if (state.epoch == 0) return getNormalAsyncDeviceState().next_real_seq_len <= 0;
+    if (!hasMtpCacheSnapshot(state) || state.next_seq_len_upper_bound <= 0 || stream_cache_resource_ == nullptr) return true;
+    return stream_cache_resource_->singleBatchNeedBlocks(state.next_seq_len_upper_bound, static_cast<int>(reserve_step_)) > 0;
 }
 
 bool GenerateStream::prepareMtpCacheForNextStep() {
@@ -1827,6 +1868,24 @@ void GenerateStream::matchStopWordsList(int batch_id) {
     }
 }
 
+int GenerateStream::speculativeTokenCount(const torch::Tensor& new_tokens, int num_new_tokens) const {
+    const int tb = seqLength();
+    num_new_tokens = std::min(num_new_tokens, static_cast<int>(maxTokenNum()) - tb);
+    const auto& cfg = *generateConfig();
+    const int first = std::max(1, inputLength() + cfg.min_new_tokens - tb);
+    for (int count = first; count <= num_new_tokens; ++count) {
+        for (int b = 0; b < new_tokens.size(0); ++b) {
+            const auto* toks = new_tokens[b].data_ptr<int>();
+            if (!cfg.ignore_eos && toks[count - 1] == special_tokens_.eos_token_id) return count;
+            for (const auto& stop : cfg.stop_words_list) {
+                if (!(cfg.ignore_eos && stop.size() == 1 && stop[0] == special_tokens_.eos_token_id)
+                    && complete_token_ids_->matchesStopWordsAt(b, stop, tb + count, toks)) return count;
+            }
+        }
+    }
+    return num_new_tokens;
+}
+
 void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info,
                                 bool                        update_processor,
                                 RecordedTokenTiming*        timings,
@@ -1848,8 +1907,22 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info,
         const_cast<torch::Tensor&>(new_tokens).zero_();
     }
 
-    auto      num_new_tokens = update_info.num_new_tokens;
-    int       cur_cached_len = seqLength() - 1;
+    auto       num_new_tokens  = update_info.num_new_tokens;
+    const int  token_begin     = seqLength();
+    const bool per_token_probs = generateConfig()->return_all_probs != ReturnAllProbsMode::NONE
+                                 && update_info.all_probs.defined() && update_info.all_probs.dim() == 3;
+    if (per_token_probs) {
+        num_new_tokens = speculativeTokenCount(new_tokens, num_new_tokens);
+        if (num_new_tokens <= 0) {
+            if (needFinish()) {
+                fillSubGenerateStatus(StreamState::FINISHED);
+                reportEventWithoutLock(StreamEvents::GenerateDone);
+            }
+            return;
+        }
+        new_tokens = new_tokens.narrow(1, 0, num_new_tokens).contiguous();
+    }
+    int cur_cached_len = token_begin - 1;
 
     int error_token_id = 0;
     if (!complete_token_ids_->update(new_tokens,
@@ -1867,6 +1940,12 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info,
         return;
     }
     num_new_tokens = std::max(0, seqLength() - old_seq_length);
+
+    if (per_token_probs) {
+        // The prefix was checked above; final finish checks must not rescan an
+        // EOS that occurred before min_new_tokens became effective.
+        complete_token_ids_->setSeqLength(seqLength());
+    }
 
     int nxt_cached_len   = seqLength() - 1;
     int accept_token_num = nxt_cached_len - cur_cached_len;
@@ -1906,7 +1985,9 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info,
                 speculative_verified_draft_tokens_ += verified;
             }
         }
-        speculative_accepted_tokens_per_pos_.resize(update_info.speculative_propose_step, 0);
+        if (speculative_accepted_tokens_per_pos_.size() < static_cast<size_t>(update_info.speculative_propose_step)) {
+            speculative_accepted_tokens_per_pos_.resize(update_info.speculative_propose_step, 0);
+        }
         const int accepted_draft_tokens =
             std::clamp(update_info.accepted_draft_tokens, 0, update_info.speculative_propose_step);
         for (int position = 0; position < accepted_draft_tokens; ++position) {
@@ -1943,7 +2024,7 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info,
     }
 
     // for spec-decode linear attention, we need to adjust cache blocks
-    if (accept_token_num > 1 && stream_cache_resource_) {
+    if (accept_token_num > 1 && stream_cache_resource_ && stream_cache_resource_->resourceContext().cache_manager) {
         const auto& config   = stream_cache_resource_->resourceContext().cache_manager->cacheConfig();
         const auto& topology = config.topology();
         for (const auto& group : topology.groups()) {
@@ -2022,15 +2103,20 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info,
     // Prefill publishes the first token's probabilities from this update to Decode.
     updateOutput({.new_tokens             = new_tokens,
                   .num_new_tokens         = num_new_tokens,
+                  .all_probs              = update_info.all_probs,
                   .update_remote_generate = update_info.update_remote_generate,
                   .force_update_info      = update_info.force_update_info,
                   .token_logprobs         = update_info.token_logprobs,
-                  .top_logprob_token_ids  = update_info.top_logprob_token_ids,
-                  .top_logprobs           = update_info.top_logprobs,
-                  .logprobs_offset        = update_info.logprobs_offset});
+                  .top_logprob_token_ids   = update_info.top_logprob_token_ids,
+                  .top_logprobs            = update_info.top_logprobs,
+                  .logprobs_offset         = update_info.logprobs_offset,
+                  .speculative_token_begin = per_token_probs ? static_cast<int64_t>(token_begin) : int64_t{-1}});
     // Accepted tokens and both speculative cache swaps are now committed.
     // The scheduler will reclaim history before its next allocation.
-    stream_cache_resource_->reclaimLinearHistory(nxt_cached_len);
+    if (stream_cache_resource_) {
+        stream_cache_resource_->reclaimLinearHistory(nxt_cached_len);
+    }
+
     // Freeze TTFT after output update while holding the stream lock; mirrors
     // update(). Later speculative steps re-freeze the same first-token value.
     if (timings && timing_count && seqLength() > inputLength()) {

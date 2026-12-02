@@ -332,6 +332,7 @@ class Dsv4MoeConfigTest(unittest.TestCase):
                         model._initialize_impl(
                             SimpleNamespace(
                                 kv_cache=None,
+                                lm_head_init_params=None,
                                 is_speculative=False,
                                 is_decode_role=False,
                                 max_context_batch_size=3,
