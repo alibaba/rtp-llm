@@ -4320,5 +4320,82 @@
     "deleted_and_miss": 4,
     "checks": "Writers exited before reads. Readers regenerated the expected hash for every MiB prefix. Fresh clients on separate hosts deleted the four keys and verified misses.",
     "scope": "Four keys repeatedly read while production was active; same site, shared CPU with storage. Client get latency includes its native validation and materialization, excludes the independent SHA-256 assertion. This is not a 1500-GPU recovery benchmark."
+  },
+  "full_job_6255595_failure_review": {
+    "image_center": 2098,
+    "source": "Final H3 evaluation.json, 10021 recorded rows, Ray dataset and Omega job status",
+    "job_exit": "FAILED",
+    "batch": {
+      "expected_samples": 50000,
+      "succeeded": 6076,
+      "failed": 3945,
+      "pending_samples": 39979,
+      "dataset_error_categories": [
+        "actor died",
+        "node has died"
+      ]
+    },
+    "delivered_rows": 6076,
+    "read_timeouts": {
+      "job": 6255595,
+      "source": "H3 evaluation.json business row error text",
+      "read_timeout_text_rows": 150,
+      "by_phase": [
+        {
+          "phase": "commit",
+          "scope": "artifact",
+          "type": "RequestError",
+          "n": 94
+        },
+        {
+          "phase": "unspecified",
+          "scope": "input",
+          "type": "ValueError",
+          "n": 56
+        }
+      ],
+      "endpoint_class_counts": {
+        "oss": 150
+      },
+      "explicit_read_timeout_s": {
+        "30": 150
+      },
+      "overlapping_error_tokens": {
+        "httpsconnectionpool": 150
+      }
+    },
+    "cuda_oom_rows": 3472,
+    "cuda_reported_device_capacity_GiB": 71.12,
+    "success_rows_with_checkpoint_bytes": {
+      "n": 605,
+      "min": 229.411,
+      "median": 443.169,
+      "p95": 498.995,
+      "max": 509.965
+    },
+    "units_for_checkpoint_sizes": "MiB of cumulative logical writes per successful row with positive bytes",
+    "checkpoint_bytes_over_final_video_bytes": {
+      "n": 605,
+      "min": 41.459,
+      "median": 64.992,
+      "p95": 86.554,
+      "max": 120.706
+    },
+    "success_generation_wall_s": {
+      "n": 6076,
+      "min": 184.34,
+      "median": 860.839,
+      "p95": 1196.307,
+      "max": 1326.212
+    },
+    "next_instance": {
+      "workflow": 6259724,
+      "job": 6259751,
+      "omega_image": 2104,
+      "requested_workers": 1500,
+      "full_input": true,
+      "same_runtime_args": true
+    },
+    "interpretation": "Timeout classification covers the returned row errors. Separate worker log events can include non-fatal cache discovery or cleanup failures. Requested worker count is not observed concurrency."
   }
 }
