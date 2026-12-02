@@ -1073,17 +1073,52 @@ class NativeClusterTest(unittest.TestCase):
             self.assertEqual(9, client.append(key, b"abcdefghi"))
             nodes = client._nodes()
             listings = client._runtime.call(nodes, [client._request(core._Action.LIST, key.hash()) for _ in nodes], 3000)
-            middle_node = None
-            generation = None
-            for node, reply in zip(nodes, listings):
-                for chunk in reply.chunks:
-                    if chunk.index == 1:
-                        middle_node, generation = node, chunk.generation
-            self.assertIsNotNone(middle_node)
-            request = client._request(core._Action.DELETE_GENERATION, key.hash(), generation)
-            self.assertEqual(0, client._runtime.call([middle_node], [request], 3000)[0].status)
+            middle_node, = [node for node, reply in zip(nodes, listings)
+                            if any(chunk.index == 1 for chunk in reply.chunks)]
+        config.diagnostic_nodes = [endpoint for endpoint in self.nodes if endpoint[1] != middle_node.port]
         with NaviSchedCacheClient(config) as recovered:
             self.assertEqual(b"abc", recovered.get(key))
+        with NaviSchedCacheClient(self.config()) as cleanup:
+            cleanup.delete(key)
+
+    def test_deleted_generations_are_not_restored_from_rejoined_replica(self):
+        key = _key("rejoined-replica")
+        config = self.config()
+        with NaviSchedCacheClient(config) as writer:
+            writer.append(key, b"old")
+            nodes = writer._nodes()
+            requests = [writer._request(core._Action.LIST, key.hash()) for _ in nodes]
+            replies = writer._call(nodes, requests, time.monotonic() + 2)
+            hosts = [node.port for node, reply in zip(nodes, replies) if reply.chunks]
+            self.assertEqual(2, len(hosts))
+        reduced = self.config()
+        reduced.diagnostic_nodes = [endpoint for endpoint in self.nodes if endpoint[1] != hosts[0]]
+        with NaviSchedCacheClient(reduced) as cleanup:
+            cleanup.delete(key)
+        with NaviSchedCacheClient(config) as rejoined:
+            self.assertIsNone(rejoined.get(key))
+        with NaviSchedCacheClient(reduced) as writer:
+            writer.append(key, b"new")
+        with NaviSchedCacheClient(config) as rejoined:
+            self.assertEqual(b"new", rejoined.get(key))
+            normal_call = rejoined._call
+
+            def lose_generation_check(nodes, requests, deadline):
+                if requests[0].record_id == "check_generation":
+                    return [None] * len(requests)
+                return normal_call(nodes, requests, deadline)
+
+            with patch.object(rejoined, "_call", side_effect=lose_generation_check):
+                self.assertIsNone(rejoined.get(key))
+        with NaviSchedCacheClient(reduced) as cleaner:
+            cleaner.delete(key)
+        with NaviSchedCacheClient(config) as rejoined:
+            # The newest marker now identifies the second generation. The first must still be rejected.
+            self.assertIsNone(rejoined.get(key))
+            rejoined.delete(key)
+            rejoined.append(key, b"third")
+            self.assertEqual(b"third", rejoined.get(key))
+            rejoined.delete(key)
 
     def test_directory_bucket_collisions_preserve_order(self):
         config = self.config()

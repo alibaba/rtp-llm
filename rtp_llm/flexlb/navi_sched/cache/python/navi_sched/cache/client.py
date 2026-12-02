@@ -129,9 +129,12 @@ class NaviSchedCacheClient:
         if not any(reply is not None and reply.status == 0 for reply in listings):
             raise ConnectionError("all cache metadata queries failed")
         replicas, seen = {}, set()
+        deletion_nodes = []
         for node, reply in zip(nodes, listings):
             if reply is None or reply.status != 0 or reply.key_hash != key_hash:
                 continue
+            if reply.generation:
+                deletion_nodes.append((node, reply.generation))
             for chunk in reply.chunks:
                 if chunk.key_hash != key_hash:
                     continue
@@ -145,6 +148,22 @@ class NaviSchedCacheClient:
                 if (*identity, *endpoint) not in seen:
                     seen.add((*identity, *endpoint))
                     replicas.setdefault(identity, []).append((node, chunk))
+        if deletion_nodes and replicas:
+            candidates = {generation for generation, _ in replicas}
+            deleted = {generation for _, generation in deletion_nodes}
+            # Usually the latest marker directly names the stale generation.
+            # Reused keys can have older markers. Query only the nodes that reported deletion history.
+            witnesses = [node for node, _ in deletion_nodes]
+            for generation in candidates - deleted:
+                checks = [self._request(core._Action.LIST, key_hash, generation) for _ in witnesses]
+                for check in checks:
+                    check.record_id = "check_generation"
+                answers = self._call(witnesses, checks, metadata_deadline)
+                if any(answer is None or answer.status != 0 or answer.key_hash != key_hash
+                       or answer.generation != generation or answer.record_id != "not_deleted"
+                       for answer in answers):
+                    deleted.add(generation)
+            replicas = {identity: copies for identity, copies in replicas.items() if identity[0] not in deleted}
         pending = list(replicas.values())
         collector = core._PrefixCollector(key)
         assigned = {(node.host, node.port): 0 for node in nodes}

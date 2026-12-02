@@ -185,7 +185,22 @@ std::shared_ptr<OperationData> StoreR::executeImpl(const OperationData &request,
         return _store->put(catalogId(bucket), encoded, sha256(encoded), now + _ttlUs, true);
     };
     autil::ScopedLock lock(_catalogLock);
+    const std::string deletedId = "deleted:" + request.keyHash + ":" + request.generation;
+    const std::string latestDeletionId = "last_deleted:" + request.keyHash;
     if (request.action == Action::LIST) {
+        if (request.recordId == "check_generation") {
+            if (request.generation.empty()) { return reply; }
+            std::string marker;
+            const auto result = _store->get(deletedId, "", now, marker);
+            if (result == StoreResult::OK || result == StoreResult::MISS) {
+                reply->recordId = result == StoreResult::OK ? "deleted" : "not_deleted";
+                reply->status = static_cast<uint32_t>(StoreResult::OK);
+            }
+            return reply;
+        }
+        // An empty catalog on this node can still veto stale chunks on a rejoined node.
+        const auto marker = _store->get(latestDeletionId, "", now, reply->generation);
+        if (marker != StoreResult::MISS && marker != StoreResult::OK) { return reply; }
         for (size_t bucket = 0; bucket < BUCKET_COUNT; ++bucket) {
             OperationData catalog;
             readCatalog(bucket, catalog);
@@ -194,10 +209,12 @@ std::shared_ptr<OperationData> StoreR::executeImpl(const OperationData &request,
         reply->status = static_cast<uint32_t>(StoreResult::OK);
         return reply;
     }
-    const std::string deletedId = "deleted:" + request.keyHash + ":" + request.generation;
     if (request.action == Action::DELETE_GENERATION) {
         if (request.generation.empty()) { return reply; }
-        auto result = _store->put(deletedId, "deleted", sha256("deleted"), now + _ttlUs);
+        auto result = _store->put(latestDeletionId, request.generation, sha256(request.generation),
+                                  now + _ttlUs, true, "", now);
+        if (result != StoreResult::OK) { reply->status = static_cast<uint32_t>(result); return reply; }
+        result = _store->put(deletedId, "deleted", sha256("deleted"), now + _ttlUs, false, "", now);
         if (result != StoreResult::OK) { reply->status = static_cast<uint32_t>(result); return reply; }
         for (size_t bucket = 0; bucket < BUCKET_COUNT; ++bucket) {
             OperationData catalog;
