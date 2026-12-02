@@ -1,5 +1,7 @@
 import os
 
+from rtp_llm.server.server_args.util import str2bool
+
 
 def init_server_group_args(parser, server_config):
     ##############################################################################################################
