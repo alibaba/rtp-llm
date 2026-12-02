@@ -14,9 +14,6 @@ from tokenizers import Tokenizer
 from rtp_llm.cpp.model_rpc.proto import model_rpc_service_pb2 as pb
 from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2_grpc import RpcServiceStub
 
-# Each digit is a separate token in both Qwen vocabularies. A regex literal
-# can otherwise admit several token sequences for the same text.
-CONTINUATION = "1234"
 SHORT_LENGTH = 11
 BLOCKER_STEPS = 64
 
@@ -29,17 +26,16 @@ def read_vocab_size(checkpoint):
     return vocab_size
 
 
-def make_prompt(tokenizer, length, lead):
-    instruction = tokenizer.encode(
-        f"\nContinue: {CONTINUATION}\n", add_special_tokens=False
-    ).ids
+def make_prompt(tokenizer, length, lead, instruction_ids):
+    instruction = instruction_ids[-length:]
     text = tokenizer.encode(lead * (length + 1), add_special_tokens=False).ids
     prompt = text[: length - len(instruction)] + instruction
     assert len(prompt) == length
     return prompt
 
 
-def start_request(stub, ids, steps, *, measure=False):
+def start_request(stub, ids, steps, *, continuation=None):
+    measure = continuation is not None
     generate = pb.GenerateConfigPB(
         max_new_tokens=steps,
         num_beams=1,
@@ -58,7 +54,7 @@ def start_request(stub, ids, steps, *, measure=False):
     )
     generate.aux_info.value = measure
     if measure:
-        generate.regex.value = CONTINUATION
+        generate.regex.value = continuation
     request = pb.GenerateInputPB(
         request_id=time.time_ns(), token_ids=ids, generate_config=generate
     )
@@ -199,7 +195,8 @@ def verify_execution(
     neighbors=(),
     *,
     target_length,
-    prefill_grants,
+    chunked,
+    prefill_grants=None,
     target_first=True,
     decode_steps=0,
 ):
@@ -226,8 +223,18 @@ def verify_execution(
                 lengths = {peer["input_len"] for peer in rows if peer["phase"] == phase}
                 if neighbors and i == wanted_row and set(neighbors) <= lengths:
                     mixed_phases.add(phase)
-            grants = [size for _, size in sorted(prefill)]
-            if grants != prefill_grants:
+            covered = 0
+            grants = []
+            for start, size in sorted(prefill):
+                if start != covered or size <= 0:
+                    break
+                covered += size
+                grants.append(size)
+            if covered != target_length or len(grants) != len(prefill):
+                continue
+            if (len(grants) > 1) != chunked:
+                continue
+            if prefill_grants is not None and grants != prefill_grants:
                 continue
             if neighbors:
                 if mixed_phases != {"prefill", "decode"}:
@@ -245,18 +252,18 @@ def verify_execution(
             return
         time.sleep(0.1)
     raise AssertionError(
-        f"missing execution evidence for {neighbors=}, {target_first=}, "
-        f"{target_length=}, {prefill_grants=}"
+        f"missing execution evidence for {neighbors=}, {target_first=}, {chunked=}"
     )
 
 
-def run_mixed(stub, blocker, order, target, steps, vocab_size):
+def run_mixed(stub, blocker, order, target, steps, vocab_size, continuation):
     # Keep the worker busy so all the measured requests can queue together.
     hold = start_request(stub, blocker, BLOCKER_STEPS)
     next(hold)
     calls = []
     for ids in order:
-        calls.append(start_request(stub, ids, steps, measure=ids is target))
+        constraint = continuation if ids is target else None
+        calls.append(start_request(stub, ids, steps, continuation=constraint))
         time.sleep(0.025)
     for _ in hold:
         pass
@@ -273,6 +280,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--address", default="127.0.0.1:19481")
+    parser.add_argument(
+        "--target-length",
+        type=int,
+        help="Measured prompt length. Use 2305 to exercise compressed DeepSeek top-k.",
+    )
     parser.add_argument(
         "--peer-address",
         help="Also compare the target on a second DP worker while the first decodes",
@@ -294,28 +306,47 @@ def main():
     args = parser.parse_args()
     if args.decode_graph and not args.reference:
         parser.error("--decode-graph requires an eager --reference at the same TP size")
-    if args.page_size < 1:
-        parser.error("--page-size must be positive")
-    # Match the server's aligned chunk budget. The target spans at least three pages.
-    chunk_size = max(2, 192 // args.page_size) * args.page_size
-    target_length = chunk_size + 1
-    long_length = target_length + 128
     if args.peer_address == args.address:
         parser.error("--peer-address must point to another DP worker")
+    if args.page_size < 1:
+        parser.error("--page-size must be positive")
+    # Match the server's aligned chunk budget for the default page-size cases.
+    chunk_size = max(2, 192 // args.page_size) * args.page_size
+    default_target = chunk_size + 1
+    long_length = default_target + 128
+    target_length = default_target if args.target_length is None else args.target_length
+    if target_length <= SHORT_LENGTH or target_length in (37, long_length):
+        parser.error(
+            "--target-length must exceed the short request and differ from its peers"
+        )
     chunked = args.reference is not None and args.decode_graph != "unchunked"
     tokenizer = Tokenizer.from_file(str(args.checkpoint / "tokenizer.json"))
     vocab_size = read_vocab_size(args.checkpoint)
-    fixed = tokenizer.encode(CONTINUATION, add_special_tokens=False).ids
-    target = make_prompt(tokenizer, target_length, " The ocean is calm.")
-    short = make_prompt(tokenizer, SHORT_LENGTH, " Good.")
-    long = make_prompt(tokenizer, long_length, " An oak grew near the hill.")
-    blocker = make_prompt(tokenizer, 37, " Write a long story.")
+    continuation = "1234"
+    fixed = tokenizer.encode(continuation, add_special_tokens=False).ids
+    if len(fixed) == 4:
+        instruction = f"\nContinue: {continuation}\n"
+    else:
+        # DeepSeek merges digits. Keep its four-token target and reference prompts.
+        continuation = " red blue green yellow"
+        fixed = tokenizer.encode(continuation, add_special_tokens=False).ids
+        instruction = f"\nContinue with the text:{continuation}\n"
+    assert len(fixed) == 4, (args.checkpoint, fixed)
+    instruction_ids = tokenizer.encode(instruction, add_special_tokens=False).ids
+    target = make_prompt(
+        tokenizer, target_length, " The ocean is calm.", instruction_ids
+    )
+    short = make_prompt(tokenizer, SHORT_LENGTH, " Good.", instruction_ids)
+    long = make_prompt(
+        tokenizer, long_length, " An oak grew near the hill.", instruction_ids
+    )
+    blocker = make_prompt(tokenizer, 37, " Write a long story.", instruction_ids)
     with grpc.insecure_channel(args.address) as channel:
         grpc.channel_ready_future(channel).result(timeout=600)
         stub = RpcServiceStub(channel)
         offsets = record_offsets(args.log_dir, args.decode_graph)
         solo = collect(
-            start_request(stub, target, len(fixed), measure=True),
+            start_request(stub, target, len(fixed), continuation=continuation),
             len(fixed),
             vocab_size,
         )
@@ -323,8 +354,11 @@ def main():
         verify_execution(
             args.log_dir,
             offsets,
+            chunked=chunked,
             target_length=target_length,
-            prefill_grants=[chunk_size, 1] if chunked else [target_length],
+            prefill_grants=(
+                [chunk_size, 1] if chunked and target_length == default_target else None
+            ),
             decode_steps=decode_steps,
         )
         np.testing.assert_array_equal(solo["tokens"], fixed)
@@ -346,9 +380,11 @@ def main():
         for order in cases:
             target_first = order[0] is target
             offsets = record_offsets(args.log_dir, args.decode_graph)
-            result = run_mixed(stub, blocker, order, target, len(fixed), vocab_size)
-            prefill_grants = [target_length]
-            if chunked:
+            result = run_mixed(
+                stub, blocker, order, target, len(fixed), vocab_size, continuation
+            )
+            prefill_grants = None
+            if chunked and target_length == default_target:
                 budget = chunk_size if target_first else chunk_size - SHORT_LENGTH
                 first_chunk = budget // args.page_size * args.page_size
                 prefill_grants = [first_chunk, target_length - first_chunk]
@@ -356,9 +392,10 @@ def main():
                 args.log_dir,
                 offsets,
                 neighbors,
+                target_first=target_first,
+                chunked=chunked,
                 target_length=target_length,
                 prefill_grants=prefill_grants,
-                target_first=target_first,
                 decode_steps=decode_steps,
             )
             compare(baseline, result, f"target {'first' if target_first else 'last'}")
@@ -370,7 +407,10 @@ def main():
                 try:
                     next(load)
                     target_call = start_request(
-                        RpcServiceStub(peer), target, len(fixed), measure=True
+                        RpcServiceStub(peer),
+                        target,
+                        len(fixed),
+                        continuation=continuation,
                     )
                     result = collect(target_call, len(fixed), vocab_size)
                     assert load.is_active(), "peer load completed before the comparison"

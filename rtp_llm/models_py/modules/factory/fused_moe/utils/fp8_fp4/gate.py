@@ -10,8 +10,8 @@ For first ``n_hash_layers`` of the network, routing is deterministic via a
 None. Otherwise routing picks top-k from biased scores; weights are pulled
 from un-biased scores.
 
-Optional fused-Triton fast path for ``score_func='sqrtsoftplus' + non-hash``
-(see ``_use_fused_gate``); env-gated by ``MOE_GATE_FUSED`` (default ON).
+``MOE_GATE_FUSED`` (default on) enables the fused sqrtsoftplus epilogue and
+the stable top-k epilogue for supported batch-invariant MoE shapes.
 """
 
 import os
@@ -29,6 +29,7 @@ from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import ExpertGat
 # fused kernel.  ~4× per-call speedup, identical top-k indices vs eager.
 try:
     from rtp_llm.models_py.triton_kernels.moe.gate_fused import (
+        batch_invariant_route,
         fused_sqrtsoftplus_gate,
         fused_sqrtsoftplus_hash_gate,
     )
@@ -72,8 +73,27 @@ def _select_routes_with_nonfinite_fallback(
     route_scale: float,
     normalize: bool,
     indices: Optional[torch.Tensor] = None,
+    *,
+    batch_invariant: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Select routes without exposing non-finite router outputs downstream."""
+    if (
+        batch_invariant
+        and indices is None
+        and _GATE_FUSED_OK
+        and os.environ.get("MOE_GATE_FUSED", "1") != "0"
+        and ranking_scores.is_cuda
+        and ranking_scores.device == original_scores.device
+        and ranking_scores.ndim == 2
+        and ranking_scores.shape == original_scores.shape
+        and (ranking_scores.shape[1], topk) in ((256, 6),)
+        and ranking_scores.dtype == original_scores.dtype == torch.float32
+        and ranking_scores.is_contiguous()
+        and original_scores.is_contiguous()
+    ):
+        return batch_invariant_route(
+            original_scores, ranking_scores, topk, route_scale, normalize
+        )
     # ranking_scores contains original_scores plus the optional bias, so every
     # non-finite original score remains non-finite here as well.
     row_is_finite = torch.isfinite(ranking_scores).all(dim=-1)
@@ -85,11 +105,25 @@ def _select_routes_with_nonfinite_fallback(
             posinf=-float("inf"),
             neginf=-float("inf"),
         )
-        indices = safe_ranking_scores.topk(topk, dim=-1)[1]
+        if batch_invariant:
+            ranked = safe_ranking_scores.argsort(descending=True, stable=True)
+            # Expert dispatch reads packed [token, topk] IDs. The slice alone
+            # retains the full expert count as its row stride.
+            indices = ranked[:, :topk].contiguous()
+        else:
+            indices = safe_ranking_scores.topk(topk, dim=-1)[1]
 
     weights = original_scores.gather(1, indices)
     if normalize:
-        weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-12)
+        if batch_invariant:
+            columns = weights.unbind(-1)
+            total = columns[0]
+            for column in columns[1:]:
+                total = total + column
+            denom = total.unsqueeze(-1)
+        else:
+            denom = weights.sum(dim=-1, keepdim=True)
+        weights = weights / (denom + 1e-12)
     weights = weights * route_scale
 
     # A bad router row must not reach MegaMoE. PyTorch topk still returns valid
@@ -128,6 +162,8 @@ class Gate(nn.Module):
         n_hash_layers: int = 0,
         vocab_size: int = 0,
         layer_weights: Optional[Dict[str, torch.Tensor]] = None,
+        *,
+        batch_invariant: bool = False,
     ):
         """``layer_weights`` is the framework's per-layer dict
         (``ModelWeights.weights[layer_id]``) keyed by ``W``. Reads
@@ -141,6 +177,7 @@ class Gate(nn.Module):
         self.route_scale = route_scale
         self.hash = layer_id < n_hash_layers
         self.fuse_hash_gate = False
+        self.batch_invariant = batch_invariant
         self.vocab_size = int(vocab_size)
         from rtp_llm.utils.model_weight import W
 
@@ -185,6 +222,10 @@ class Gate(nn.Module):
         original positions; ``_prefill_gate_chunk_rows`` bounds the GEMM rows
         independently of the MoE token budget.
         """
+        if self.batch_invariant:
+            from rtp_llm.models_py.determinism.quantized_linear import linear
+
+            return linear(x, weight)
         projection = getattr(self, "_ced_row_projection", None)
         if projection is not None:
             return projection(x, weight)
@@ -226,7 +267,8 @@ class Gate(nn.Module):
         """Return whether this call can use the fused route-and-pack path."""
 
         if (
-            x.size(0) == 0
+            self.batch_invariant
+            or x.size(0) == 0
             or os.environ.get("MOE_GATE_FP32", "0") == "1"
             or self._visual_routing_active()
             or not _use_fused_gate(self.score_func, x.size(0), self.topk)
@@ -286,7 +328,8 @@ class Gate(nn.Module):
         else:
             scores = self._bf16_scores(x)
             if (
-                self.hash
+                not self.batch_invariant
+                and self.hash
                 and self.fuse_hash_gate
                 and not self._visual_routing_active()
                 and _use_fused_gate(self.score_func, x.size(0), self.topk)
@@ -304,7 +347,8 @@ class Gate(nn.Module):
         # Fuse softplus+sqrt+bias+topk+normalize for sqrtsoftplus + non-hash
         # routing.
         if (
-            not self.hash
+            not self.batch_invariant
+            and not self.hash
             and self.bias is not None
             and not self._visual_routing_active()
             and _use_fused_gate(self.score_func, x.size(0), self.topk)
@@ -345,9 +389,12 @@ class Gate(nn.Module):
                 indices = self.tid2eid[flat_ids].long()  # [N, topk]
             else:
                 indices = self.tid2eid[torch.where(image_mask, 0, flat_ids)].long()
-                vision_indices = (original_scores + self.bias_vl).topk(
-                    self.topk, dim=-1
-                )[1]
+                vision_scores = original_scores + self.bias_vl
+                vision_indices = (
+                    vision_scores.argsort(descending=True, stable=True)[:, : self.topk]
+                    if self.batch_invariant
+                    else vision_scores.topk(self.topk, dim=-1)[1]
+                )
                 indices = torch.where(
                     image_mask.unsqueeze(-1), vision_indices.long(), indices
                 )
@@ -361,4 +408,5 @@ class Gate(nn.Module):
             float(self.route_scale),
             self.score_func != "softmax",
             indices,
+            batch_invariant=self.batch_invariant,
         )

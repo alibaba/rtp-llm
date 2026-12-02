@@ -440,11 +440,11 @@ class WorkspaceStreamingOutputProjectionTest(unittest.TestCase):
         workspace = PrefillWorkspace(
             torch.device("cpu"),
             q_rows=5,
-            q_dim=2,
+            q_dim=4,
             reserve_cp=False,
             align_bytes=1,
         )
-        q_from_workspace = workspace.prefill_q(5).view(5, 1, 2)
+        q_from_workspace = workspace.prefill_q(5, 2).view(5, 1, 2)
         q_from_workspace.copy_(
             torch.arange(10, dtype=torch.float32).view(5, 1, 2).to(torch.bfloat16)
         )

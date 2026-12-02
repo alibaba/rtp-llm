@@ -12,6 +12,7 @@
 
 | 模型 | TP/EP | 并发 × 输入 / 输出 | 最大实际 decode batch 前 / 后 | 输出 tok/s 前 → 后 | 吞吐增益 | TTFT P50，ms 前 → 后 | TPOT P50，ms 前 → 后 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| DeepSeek-V4-Flash | 2/2 | 16 × 4096 / 256 | 15 / 15 | 37.31 → 58.26 | +56.16% | 51013 → 33836 | 218.35 → 138.64 |
 | Qwen3-8B | 1/1 | 128 × 2048 / 256 | 127 / 127 | 2149.01 → 2865.57 | +33.34% | 5962 → 4634 | 35.96 → 26.41 |
 | Qwen3-30B-A3B | 1/1 | 32 × 2048 / 256 | 31 / 31 | 1068.03 → 1201.10 | +12.46% | 3489 → 3058 | 16.05 → 14.51 |
 | Qwen3.6-35B-A3B BF16 | 1/1 | 32 × 2048 / 256 | 31 / 31 | 1074.72 → 1077.76 | +0.28% | 3208 → 3184 | 17.00 → 16.99 |
@@ -25,14 +26,23 @@ Qwen3-8B 只应用 GQA 优化时测得 2160.51 tok/s，加入 dense MLP 调优�
 
 | 模型 | TP/EP | 并发 × 输入 / 输出 | 最大实际 decode batch 前 / 后 | 输出 tok/s 前 → 后 | 吞吐增益 | TTFT P50，ms 前 → 后 | TPOT P50，ms 前 → 后 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| DeepSeek-V4-Flash | 2/2 | 16 × 65536 / 256 | 15 / 15 | 4.60 → 9.98 | +117.13% | 466457 → 214190 | 1462.94 → 682.28 |
 | Qwen3.6-35B-A3B BF16 | 1/1 | 16 × 65536 / 256 | 8 / 8 | 52.51 → 62.87 | +19.74% | 36881 → 30521 | 70.11 → 56.48 |
 | Qwen3.6-35B-A3B BF16 | 1/1 | 16 × 131072 / 256 | 8 / 8 | 21.73 → 29.32 | +34.94% | 92514 → 67781 | 160.25 → 121.11 |
 
-Qwen3.6 BF16 每侧测两轮，使用旧、新和新、旧的配对顺序，prefill chunk 为 2048。64K 输入的两次候选值为 63.48、62.26 tok/s，128K 为 29.21、29.43 tok/s。两组长度在四次正式服务测量中的逐请求输入和输出哈希均匹配。
+V4 两侧真实 decode 均为 1 条和 15 条各 255 步。Qwen3.6 BF16 每侧测两轮，使用旧、新和新、旧的配对顺序，prefill chunk 为 2048。64K 输入的两次候选值为 63.48、62.26 tok/s，128K 为 29.21、29.43 tok/s。两组长度在四次正式服务测量中的逐请求输入和输出哈希均匹配。
 
 ## 算子测量
 
 基线和候选在同一卡使用相同输入交替重放 CUDA Graph。耗时取多轮中位数。以下为本卡算子耗时，TP/EP 服务的实际吞吐见上表。
+
+### DeepSeek V4 Flash 的 MXFP4 专家
+
+原实现为两个相邻的 K 元素分别读取、展开同一个字节。新实现沿连续的 K 维每次读取一个字节，用一条原生转换指令得到两个 FP16 值，再按原来的每 32 个 K 元素做点积、缩放和 FP32 累加。算子表按V4 checkpoint 的实际本地分片形状构造随机 packed 权重和路由，计时包含完整本地专家路径，取 9 轮中位数，每轮重放 8 次 graph。
+
+| 本地专家分片 | 16 行，µs 前 → 后 | 加速倍数 | 512 行，µs 前 → 后 | 加速倍数 |
+| --- | ---: | ---: | ---: | ---: |
+| V4-Flash，TP2/EP2 | 1447.44 → 425.18 | 3.40× | 6835.99 → 1755.92 | 3.89× |
 
 ### Qwen3-8B 的 dense MLP
 
@@ -79,5 +89,6 @@ tests=rtp_llm/test/batch_invariant
 python -m rtp_llm.test.batch_invariant.qwen_linear_benchmark --baseline "$OLD_GQA" --mlp-only
 python -m rtp_llm.test.batch_invariant.qwen_moe_benchmark --prefill
 python "$tests/qwen_attention_benchmark.py" --baseline "$OLD_GQA" --candidate rtp_llm/models_py/determinism/batch_invariant.py
+python "$tests/deepseek_mxfp4_experts_benchmark.py" --models deepseek_v4 --rows 1 4 13 16 64 512 2048 --rounds 9 --replays 8
 python -m rtp_llm.test.batch_invariant.qwen_fp8_moe_benchmark --profile
 ```

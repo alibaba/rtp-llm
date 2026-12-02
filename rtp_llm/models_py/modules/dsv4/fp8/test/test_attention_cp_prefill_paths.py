@@ -37,6 +37,7 @@ def _make_common(
     cp_on: bool,
     device: torch.device,
     cp_size: int = 2,
+    reserved_q_dim: int = 4,
 ) -> PrefillMeta:
     cp_ctx = None
     if cp_on:
@@ -49,9 +50,8 @@ def _make_common(
     tensor_device = torch.device("cpu")
     # Per-forward prefill scratch is now threaded via ``PrefillMeta.workspace``;
     # the real ``_prefill_compute_qkv`` reads ``common.workspace.prefill_q``.
-    # ``_make_qkv_layer`` uses n_heads=1, head_dim=4 → q_dim=4; size for it.
     workspace = PrefillWorkspace(
-        tensor_device, q_rows=8, q_dim=4, reserve_cp=False, align_bytes=1
+        tensor_device, q_rows=8, q_dim=reserved_q_dim, reserve_cp=False, align_bytes=1
     )
     return PrefillMeta(
         seqlen=3,
@@ -248,7 +248,7 @@ class AttentionSwaAsyncGatherTest(unittest.TestCase):
         # writes wq_b straight into the workspace Q slice and RoPEs it in-place.
         seq: list = []
         layer = self._make_qkv_layer(seq)
-        common = _make_common(cp_on=False, device=torch.device("cuda"))
+        common = _make_common(cp_on=False, device=torch.device("cuda"), reserved_q_dim=8)
         seen: dict[str, torch.Tensor] = {}
 
         def fake_fused(t, weight, *args, **kwargs):

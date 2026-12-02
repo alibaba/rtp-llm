@@ -5,6 +5,7 @@ BF16 activations, dynamic batching and chunked prefill. Qwen3 uses a BF16 KV
 cache. Its physical page size defaults to 64 tokens and must be a positive
 multiple of the kernel page size. The Qwen3 loader validates the TP size
 against the weight partitions. The hybrid Qwen checkpoints use 64-token pages.
+DeepSeek uses the native checkpoint and paged cache layouts described below.
 Leave speculative decoding and prefix reuse disabled. An unset switch or `0`
 selects the regular execution path.
 
@@ -14,6 +15,7 @@ selects the regular execution path.
 | Qwen3-30B-A3B | `qwen_3_moe` | TP/1/1 | BF16 | Eager or decode CUDA Graph |
 | Qwen3.6-35B-A3B | `qwen35_moe` | 1/1/1, 1/4/4 | BF16, `FP8_PER_BLOCK` | Eager or decode CUDA Graph |
 | Qwen3.5-397B-A17B | `qwen35_moe` | 4/1/1, 4/1/4 | BF16, `FP8_PER_BLOCK` | Eager or decode CUDA Graph |
+| DeepSeek-V4-Flash | `deepseek_v4` | 2/1/2 | Native FP8 projections and FP4 routed experts | Eager or decode CUDA Graph |
 
 The L20D reports include operator timings, end-to-end throughput and observed
 decode batch sizes. See the [64K/128K and operator measurements](performance_round2.md)
@@ -124,8 +126,9 @@ and `PP_SIZE=1`. Use a fresh reference for each checkpoint, weight format and
 topology. To compare eager and graph execution, save the unchunked reference
 with `--enable_cuda_graph 0`, then restart with `--enable_cuda_graph 1` for the
 chunked comparison. For hybrid DP4, inspect the replay log on every participating
-rank, since the workers can vote for a larger common bucket. Add `--peer-address HOST:PORT` to compare the same
-target on a second worker while the first worker serves a long request.
+rank, since the workers can vote for a larger common bucket. Add
+`--peer-address HOST:PORT` to compare the target on a second worker while
+the first worker serves a long request.
 
 The hybrid operator tests cover both GDN head layouts, block FP8 projections
 and four-rank expert routing. Run the four-rank checks with four visible GPUs.
@@ -141,6 +144,22 @@ for topology in "" "--tp"; do
     torchrun --standalone --nproc-per-node=4 "$tests/ep_test.py" $topology --fp8
 done
 ```
+
+For DeepSeek, use the release checkpoint with BF16 activations and leave
+`--moe_strategy auto`. Enable `--fp8_kv_cache 1`. Set
+`--seq_size_per_block 256 --kernel_seq_size_per_block 128` for V4.
+Use single-node PDFUSION with `TP_SIZE=EP_SIZE=WORLD_SIZE=LOCAL_WORLD_SIZE`
+and `DP_SIZE=PP_SIZE=1`. V4-Flash supports eager prefill and
+pure decode CUDA Graph replay. The performance report includes measurements with
+decode graphs enabled.
+Keep context parallelism, speculative decoding and cache reuse disabled.
+
+Use `--max_seq_len 4096` and pass `--target-length 2305` to both service
+comparisons. Save the solo reference with `--prefill_chunk_size 0`, then use
+`--prefill_chunk_size 2304` for the chunked comparison. This target crosses
+the V4 CSA top-512 cutoff after 4:1 compression and paged-cache boundaries
+on V4-Flash. `deepseek_attention_test.py` contains the lower-level
+comparisons for sparse attention and paged indexing.
 
 The Linear and Attention factories select the fixed-order implementations
 using the same separation between model code and backend selection as vLLM.

@@ -52,13 +52,17 @@ def is_mxfp8_scale(weight: torch.Tensor, scale: torch.Tensor) -> bool:
     )
 
 
-def create_fp8_linear(weight: torch.Tensor, scale: torch.Tensor):
+def create_fp8_linear(weight: torch.Tensor, scale: torch.Tensor, hw_kernel_config=None):
     """Build the CUDA FP8 linear used by FP8 shared experts."""
     from rtp_llm.models_py.modules.factory.linear import LinearFactory
 
     if is_mxfp8_scale(weight, scale):
         return Mxfp8Linear(weight, scale)
 
+    if getattr(hw_kernel_config, "batch_invariant", False) is True:
+        from rtp_llm.models_py.determinism.quantized_linear import BlockFp8Linear
+
+        return BlockFp8Linear(weight, scale)
     if scale.dtype == torch.float8_e8m0fnu:
         from deep_gemm.utils.layout import get_mn_major_tma_aligned_packed_ue8m0_tensor
 

@@ -123,17 +123,20 @@ class PrefillWorkspace:
         union_bytes = ((union_bytes + align - 1) // align) * align
         self._union = torch.empty(union_bytes, dtype=torch.uint8, device=device)
 
-    def prefill_q(self, num_tokens: int) -> torch.Tensor:
-        """``[num_tokens, q_dim]`` bf16 view at the front of the union buffer."""
+    def prefill_q(self, num_tokens: int, q_dim: int | None = None) -> torch.Tensor:
+        """Return contiguous BF16 Q rows, optionally at the TP-local width."""
         num_tokens = int(num_tokens)
         assert (
             0 <= num_tokens <= self._q_rows
         ), f"prefill_q overflow: num_tokens={num_tokens} > capacity {self._q_rows}"
-        return (
-            self._union[: self._q_bytes]
-            .view(torch.bfloat16)
-            .view(self._q_rows, self._q_dim)[:num_tokens]
+        q = self._union[: self._q_bytes].view(torch.bfloat16)
+        if q_dim is None or q_dim == self._q_dim:
+            return q.view(self._q_rows, self._q_dim)[:num_tokens]
+        assert 0 < q_dim < self._q_dim, (
+            f"prefill Q width {q_dim} exceeds reserved width {self._q_dim}"
         )
+        # Ordinary TP can reserve the global width; rows are packed locally.
+        return q[: num_tokens * q_dim].view(num_tokens, q_dim)
 
     def cp_gather_main(self, rows: int, dim: int, dtype: torch.dtype) -> torch.Tensor:
         """``[rows, dim]`` view of the main compressor's CP gather buffer."""

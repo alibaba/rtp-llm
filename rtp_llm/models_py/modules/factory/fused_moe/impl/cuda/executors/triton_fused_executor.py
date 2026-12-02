@@ -31,6 +31,7 @@ from .decode_capabilities import decode_capabilities
 
 class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
     _batch_invariant = False
+    _projection_plan = None
 
     @classmethod
     def executor_type(cls):
@@ -140,6 +141,7 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
                 topk_weights,
                 self._project_experts,
                 ep_size=self.ep_size,
+                projection_plan=self._projection_plan,
             )
             return CombineForwardPayload(fused_expert_output=output)
 
@@ -205,7 +207,7 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
 
         # GEMM1: hidden_states @ w1.T → intermediate1 [M*top_k, 2*inter]
         intermediate1 = torch.empty(M * top_k, self.N, device=device, dtype=dtype)
-        invoke_fused_moe_kernel(
+        self._invoke_projection(
             hidden_states,
             self.w1,
             intermediate1,
@@ -221,16 +223,13 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
         )
 
         # Activation: silu_and_mul(intermediate1) → intermediate2 [M*top_k, inter]
-        intermediate2 = torch.empty(
-            M * top_k, self.inter_size, device=device, dtype=dtype
-        )
-        silu_and_mul(intermediate2, intermediate1)
+        intermediate2 = self._activate(intermediate1)
         if self._batch_invariant:
             del intermediate1  # Keep invariant chunks within their workspace budget.
 
         # GEMM2: intermediate2 @ w2.T → out [M*top_k, K]
         out = torch.empty(M * top_k, K, device=device, dtype=dtype)
-        invoke_fused_moe_kernel(
+        self._invoke_projection(
             intermediate2,
             self.w2,
             out,
@@ -248,3 +247,111 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
         if self._batch_invariant:
             return out
         return out.view(M, top_k, K).sum(dim=1)
+
+    def _activate(self, up_gate):
+        activated = up_gate.new_empty((up_gate.size(0), self.inter_size))
+        return silu_and_mul(activated, up_gate)
+
+    def _invoke_projection(self, *args, **kwargs):
+        invoke_fused_moe_kernel(*args, **kwargs)
+
+
+class BatchInvariantMXFP4Executor(TritonFusedMoeExecutor):
+    """Native DeepSeek E2M1 expert weights with per-token FP8 activations."""
+
+    @classmethod
+    def check_conditions(cls, checker, config):
+        checker.check(config.moe_quant_method == "FP8_FP4")
+        checker.check(config.model_type == "deepseek_v4")
+        checker.check(config.data_type == torch.bfloat16)
+
+    def __init__(self, config, quant_config, weights):
+        super().__init__(config, quant_config, weights)
+        self.K *= 2
+        self.group_size = 128
+        if (
+            not self._batch_invariant
+            or config.model_type != "deepseek_v4"
+            or config.tp_size != config.ep_size
+            or config.dp_size != 1
+            or config.tp_rank != config.ep_rank
+            or self.E != self.num_experts_per_partition
+            or self.K != config.hidden_size
+            or self.inter_size != config.moe_inter_dim
+            or self.N != 2 * self.inter_size
+            or self.K % self.group_size
+            or self.inter_size % self.group_size
+            or self.w2.shape != (self.E, self.K, self.inter_size // 2)
+        ):
+            raise ValueError(
+                "DeepSeek MXFP4 requires matching TP/EP groups and local expert shapes"
+            )
+        self.w1_scales = self._weight_scales(self.w1, weights[W.moe_s1])
+        self.w2_scales = self._weight_scales(self.w2, weights[W.moe_s2])
+        native_unpack = (
+            self.w1.is_cuda
+            and torch.version.hip is None
+            and torch.cuda.get_device_capability(self.w1.device)[0] == 10
+        )
+        self.tile = {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 32,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 2 if native_unpack else 4,
+            "native_mxfp4_unpack": native_unpack,
+        }
+
+    @staticmethod
+    def _weight_scales(weight, scales):
+        if (
+            weight.dtype != torch.int8
+            or scales.dtype not in (torch.uint8, torch.float8_e8m0fnu)
+            or weight.device != scales.device
+            or scales.shape != (*weight.shape[:-1], weight.size(-1) // 16)
+        ):
+            raise ValueError(
+                "routed weights require packed E2M1 and group-32 UE8M0 scales"
+            )
+        return scales.view(torch.uint8)
+
+    def _projection_plan(self, hidden_states, topk_ids, topk_weights):
+        if hidden_states.dtype != torch.bfloat16 or hidden_states.size(1) != self.K:
+            raise ValueError(
+                "MXFP4 experts require BF16 hidden states of the checkpoint width"
+            )
+        # Limit routed BF16 intermediates and FP8 activation buffers during prefill.
+        bytes_per_token = topk_ids.size(1) * (6 * self.inter_size + 2 * self.K)
+        return self.tile, max(1, (64 * 1024 * 1024) // bytes_per_token)
+
+    def _activate(self, gate_up):
+        from rtp_llm.models_py.triton_kernels.moe.silu_mul_split import silu_mul_split
+
+        first, second = gate_up.chunk(2, dim=-1)
+        gate, up = (
+            (first, second)
+            if self.config.moe_w1_layout == "gate_up"
+            else (second, first)
+        )
+        return silu_mul_split(
+            gate.float().contiguous(), up.float().contiguous(), self.config.swiglu_limit
+        ).to(gate_up.dtype)
+
+    def _invoke_projection(self, x, weight, *args, **kwargs):
+        from rtp_llm.models_py.determinism.quantized_linear import quantize_fp8_blocks
+
+        quantized, scales = quantize_fp8_blocks(
+            x,
+            True,
+            self.group_size,
+            eps=torch.finfo(torch.float32).tiny if self.group_size == 32 else 1e-4,
+        )
+        invoke_fused_moe_kernel(
+            quantized,
+            weight,
+            *args,
+            **kwargs,
+            A_scale=scales,
+            B_scale=self.w1_scales if weight is self.w1 else self.w2_scales,
+            mxfp4_activation_group_size=self.group_size,
+        )

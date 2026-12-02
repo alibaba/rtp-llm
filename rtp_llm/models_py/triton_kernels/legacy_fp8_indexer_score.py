@@ -46,6 +46,10 @@ def _score(
     CLEAN: tl.constexpr,
     BH: tl.constexpr,
     BN: tl.constexpr,
+    TABLE_ROWS: tl.constexpr = -1,
+    CACHE_PAGE_STRIDE: tl.constexpr = 0,
+    FIRST_VALID_PAGE: tl.constexpr = 0,
+    RADIX_KEYS: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     n = (tl.program_id(1) * BN + tl.arange(0, BN)).to(tl.int64)
@@ -55,22 +59,33 @@ def _score(
         Q + row * Q_ROW + h[:, None] * Q_HEAD + d[None, :], h[:, None] < H, 0.0
     ).to(tl.bfloat16)
     if PAGED:
+        if TABLE_ROWS >= 0:
+            request = tl.load(START + row).to(tl.int64)
+            request_valid = (request >= 0) & (request < TABLE_ROWS)
+        else:
+            request = row // NEXT_N
+            request_valid = True
         length = tl.load(END + row)
         logical_page = n // PAGE
         physical_page = tl.load(
-            TABLE + (row // NEXT_N) * TABLE_WIDTH + logical_page,
-            (n < N) & (n < length) & (logical_page < TABLE_WIDTH),
+            TABLE + request * TABLE_WIDTH + logical_page,
+            request_valid & (n < N) & (n < length) & (logical_page < TABLE_WIDTH),
             -1,
         )
         valid = (
-            (n < N) & (n < length) & (physical_page >= 0) & (physical_page < N_PAGES)
+            (n < N)
+            & (n < length)
+            & (physical_page >= FIRST_VALID_PAGE)
+            & (physical_page < N_PAGES)
         )
         # DeepGEMM's fused 132-byte pool is block-planar: each page holds
         # PAGE*128 K bytes followed by PAGE*4 scale bytes. Slot (page, off)
         # therefore reads K at page*PAGE*132 + off*128 and its FP32 scale
         # at page*PAGE*132 + PAGE*128 + off*4; both are naturally aligned
         # for the page sizes DeepGEMM accepts.
-        block = physical_page.to(tl.int64) * (PAGE * 132)
+        block = physical_page.to(tl.int64) * (
+            CACHE_PAGE_STRIDE if CACHE_PAGE_STRIDE else PAGE * 132
+        )
         off = n % PAGE
         raw = tl.load(
             K + block[None, :] + off[None, :] * 128 + d[:, None],
@@ -91,6 +106,15 @@ def _score(
     dots = tl.dot(q, k, out_dtype=tl.float32)
     weight = tl.load(WEIGHTS + row * W_ROW + h * W_HEAD, h < H, 0).to(tl.float32)
     scores = tl.sum(tl.maximum(dots, 0.0) * weight[:, None], axis=0) * scale
+    if RADIX_KEYS:
+        # CUDA stable radix sort groups both zeros as equal. Non-finite values
+        # never reach attention, but their rank can affect the last finite key.
+        bits = scores.to(tl.int32, bitcast=True)
+        magnitude = bits & 0x7FFFFFFF
+        bits = tl.where(magnitude == 0, 0, bits)
+        # Map signed NaNs to the same extreme ranks as CUDA's float radix keys.
+        bits = tl.where(magnitude > 0x7F800000, bits & -0x800000, bits)
+        scores = bits.to(tl.float32, bitcast=True)
     padding = float("-inf") if CLEAN else 0.0
     tl.store(OUT + row * N + n, tl.where(valid, scores, padding), n < N)
 
@@ -157,6 +181,159 @@ def legacy_fp8_mqa_logits(
         num_warps=4,
     )
     return output
+
+
+def _packed_fp8_paged_mqa_logits(
+    q, kv_cache, weights, requests, lengths, block_table, radix_keys=False
+):
+    """Score packed query tokens with a causal extent and page table per request."""
+    rows, heads, _ = q.shape
+    page_size = kv_cache.size(1)
+    width = block_table.size(1) * page_size
+    if not is_supported(q, weights) or kv_cache.shape[2:] != (132,):
+        raise ValueError("unsupported batch-invariant MLA indexer data format")
+    output = torch.empty((rows, width), dtype=torch.float32, device=q.device)
+    if rows and width:
+        _score[(rows, triton.cdiv(width, 64))](
+            q,
+            kv_cache,
+            None,
+            weights,
+            requests,
+            lengths,
+            block_table,
+            output,
+            width,
+            heads,
+            q.stride(0),
+            q.stride(1),
+            132,
+            1,
+            weights.stride(0),
+            weights.stride(1),
+            page_size,
+            block_table.size(1),
+            kv_cache.size(0),
+            1,
+            True,
+            True,
+            max(16, triton.next_power_of_2(heads)),
+            64,
+            TABLE_ROWS=block_table.size(0),
+            CACHE_PAGE_STRIDE=kv_cache.stride(0),
+            # RTP's BlockPool reserves page zero; the generic MQA API allows it.
+            FIRST_VALID_PAGE=1,
+            RADIX_KEYS=radix_keys,
+            num_warps=4,
+        )
+    return output
+
+
+@triton.jit
+def _compact_finite_indices(SCORES, OUT, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.arange(0, BLOCK)
+    value = tl.load(SCORES + row * WIDTH + col, col < WIDTH, -float("inf"))
+    valid = tl.abs(value) < float("inf")
+    rank = tl.cumsum(valid.to(tl.int32)) - 1
+    valid_count = tl.sum(valid.to(tl.int32), axis=0)
+    tl.store(OUT + row * WIDTH + rank, col, valid)
+    tl.store(OUT + row * WIDTH + col, -1, (col >= valid_count) & (col < WIDTH))
+
+
+@triton.jit
+def _order_selected_indices(
+    SCORES,
+    IDS,
+    OUT,
+    WIDTH: tl.constexpr,
+    ID_STRIDE: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    i = tl.arange(0, BLOCK)
+    pos = tl.load(IDS + row * ID_STRIDE + i, i < K, -1).to(tl.int32)
+    value = tl.load(SCORES + row * WIDTH + pos, pos >= 0, -float("inf"))
+    ordered = tl.sort(tl.where(tl.abs(value) < float("inf"), pos, WIDTH))
+    tl.store(OUT + row * K + i, tl.where(ordered == WIDTH, -1, ordered), i < K)
+
+
+def _stable_topk_kernel(device, count, lengths):
+    # The native selector is built for SM10x and these three model top-k sizes.
+    if (
+        device.type != "cuda"
+        or count not in (512, 1024, 2048)
+        or lengths.dtype != torch.int32
+        or torch.cuda.get_device_capability(device)[0] != 10
+    ):
+        return None
+    try:
+        from rtp_llm.ops.compute_ops import rtp_llm_ops
+    except ImportError:
+        return None
+    return getattr(rtp_llm_ops, "topk_v3_tie_break", None)
+
+
+def packed_fp8_paged_mqa_topk(
+    q, kv_cache, weights, requests, lengths, block_table, topk
+):
+    """Return request-local indices in a fixed order, with -1 padding."""
+    block_table = block_table.contiguous()
+    requests = requests.contiguous()
+    lengths = lengths.contiguous()
+    capacity = block_table.size(1) * kv_cache.size(1)
+    count = min(topk, capacity)
+    result = torch.empty((q.size(0), count), device=q.device, dtype=torch.int32)
+    if not count or not q.size(0):
+        return result
+
+    # Amortize launches for short contexts. For long contexts stay within the
+    # original 32-row workspace or 2M score elements, whichever is larger.
+    chunk = max(32, min(512, (1 << 21) // capacity))
+    native = _stable_topk_kernel(q.device, count, lengths) if count < capacity else None
+    if native is not None:
+        starts = torch.zeros_like(lengths[:chunk])
+        selected = torch.empty_like(result[:chunk])
+    for begin in range(0, q.size(0), chunk):
+        rows = slice(begin, begin + chunk)
+        scores = _packed_fp8_paged_mqa_logits(
+            q[rows],
+            kv_cache,
+            weights[rows],
+            requests[rows],
+            lengths[rows],
+            block_table,
+            radix_keys=native is not None,
+        )
+        nrows = scores.size(0)
+        if count == capacity and count <= 2048:
+            # All finite keys survive. Compact them directly in position order.
+            _compact_finite_indices[(nrows,)](
+                scores, result[rows], count, triton.next_power_of_2(count)
+            )
+            continue
+        if native is not None:
+            indices = selected[:nrows]
+            native(scores, starts[:nrows], lengths[rows], indices, count, capacity)
+        else:
+            indices = scores.argsort(descending=True, stable=True)[:, :count]
+        # Attention always consumes the selected finite keys in position order.
+        if count <= 2048:
+            _order_selected_indices[(nrows,)](
+                scores,
+                indices,
+                result[rows],
+                capacity,
+                indices.stride(0),
+                count,
+                triton.next_power_of_2(count),
+            )
+        else:
+            unavailable = ~torch.isfinite(scores.gather(1, indices))
+            ordered = indices.masked_fill(unavailable, capacity).sort(dim=-1).values
+            result[rows] = ordered.masked_fill(ordered == capacity, -1)
+    return result
 
 
 def legacy_fp8_paged_mqa_logits(

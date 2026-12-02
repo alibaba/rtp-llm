@@ -16,7 +16,9 @@ eager epilogue.
 
 from __future__ import annotations
 
+import os
 import unittest
+from unittest import mock
 
 import torch
 import torch.nn.functional as F
@@ -129,6 +131,120 @@ class GateFusedEquivTest(unittest.TestCase):
         # K=8 is the next power of 2 above the 6-default — kernel BLOCK_K
         # should pick this up.
         self._check(N=64, E=256, K=8)
+
+    def test_batch_invariant_topk_dispatches_each_token_to_its_experts(self):
+        from rtp_llm.models_py.triton_kernels.moe.ep_kernels import (
+            recompute_topk_ids_sum_expert_count,
+        )
+
+        scores = torch.tensor(
+            [[0, 0, 5, 4, 1, 1], [0, 2, 1, 3, 4, 5], [5, 5, 5, 0, 0, 0]],
+            device="cuda",
+            dtype=torch.float32,
+        )
+        # This rank owns experts 3, 4 and 5. Stable ties on the last row
+        # select global experts 0 and 1, both on the other rank.
+        expected = torch.tensor([[-1, 0], [2, 1], [-1, -1]], device="cuda")
+        counts = torch.ones(3, device="cuda", dtype=torch.int32)
+        select_routes = _load_eager_route_selector()
+        for order in ([0, 1, 2], [2, 0, 1]):
+            with self.subTest(order=order):
+                rows = scores[order]
+                _, ids = select_routes(rows, rows, 2, 1.0, True, batch_invariant=True)
+                local_ids, expert_counts = recompute_topk_ids_sum_expert_count(
+                    ids, 3, 3
+                )
+                self.assertTrue(torch.equal(local_ids, expected[order]))
+                self.assertTrue(torch.equal(expert_counts, counts))
+
+    def test_batch_invariant_fused_route_matches_stable_sort_bitwise(self):
+        from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4 import gate
+
+        torch.manual_seed(9301)
+        for experts, k in ((256, 6),):
+            original = torch.rand(7, experts, device="cuda", dtype=torch.float32)
+            ranking = original + torch.randn(experts, device="cuda")
+            ranking[1] = -0.0
+            ranking[1, 1::2] = 0.0
+            ranking[2, : k + 1] = 100.0
+            ranking[3, 0] = float("nan")
+            ranking[4] = float("inf")
+            ranking[4, -2:] = 1.0
+            ranking[5] = -float("inf")
+            ranking[6, -1] = 100.0
+            for normalize in (False, True):
+                with self.subTest(experts=experts, k=k, normalize=normalize):
+                    args = (original, ranking, k, 2.5, normalize)
+                    with mock.patch.dict(os.environ, MOE_GATE_FUSED="0"):
+                        ref_w, ref_i = gate._select_routes_with_nonfinite_fallback(
+                            *args, batch_invariant=True
+                        )
+                    with mock.patch.dict(
+                        os.environ, MOE_GATE_FUSED="1"
+                    ), mock.patch.object(
+                        gate, "batch_invariant_route", wraps=gate.batch_invariant_route
+                    ) as fused:
+                        gate._select_routes_with_nonfinite_fallback(
+                            *args, batch_invariant=True
+                        )
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph):
+                            weights, ids = gate._select_routes_with_nonfinite_fallback(
+                                *args, batch_invariant=True
+                            )
+                        self.assertEqual(fused.call_count, 2)
+                    for shift in (0, 1):
+                        if shift:
+                            original.copy_(original.roll(shift, dims=0))
+                            ranking.copy_(ranking.roll(shift, dims=0))
+                        graph.replay()
+                        self.assertTrue(torch.equal(ids, ref_i.roll(shift, dims=0)))
+                        self.assertTrue(
+                            torch.equal(
+                                weights.view(torch.int32),
+                                ref_w.roll(shift, dims=0).view(torch.int32),
+                            )
+                        )
+                    self.assertEqual(weights.stride(), (k, 1))
+                    self.assertEqual(ids.stride(), (k, 1))
+                    self.assertEqual(ids.dtype, torch.int64)
+
+    def test_batch_invariant_fused_route_dispatch_guards(self):
+        from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4 import gate
+
+        original = torch.rand(3, 256, device="cuda")
+        ranking = original + torch.rand_like(original)
+        select = gate._select_routes_with_nonfinite_fallback
+        pairs = [
+            (original, ranking, "0"),
+            (original, ranking[:2], "1"),
+            (original, ranking.T.contiguous().T, "1"),
+            (original.half(), ranking.half(), "1"),
+            (original.bfloat16(), ranking.bfloat16(), "1"),
+            (original.double(), ranking.double(), "1"),
+            (original.bfloat16(), ranking, "1"),
+        ]
+        with mock.patch.object(gate, "batch_invariant_route") as fused:
+            for scores, biased, enabled in pairs:
+                with self.subTest(
+                    dtype=scores.dtype,
+                    ranking_dtype=biased.dtype,
+                    rows=len(biased),
+                    enabled=enabled,
+                ), mock.patch.dict(os.environ, MOE_GATE_FUSED=enabled):
+                    weights, ids = select(
+                        scores, biased, 6, 1.0, False, batch_invariant=True
+                    )
+                    expected = biased.argsort(descending=True, stable=True)[:, :6]
+                    self.assertTrue(torch.equal(ids, expected))
+                    self.assertTrue(torch.equal(weights, scores.gather(1, expected)))
+                    self.assertEqual(weights.dtype, scores.dtype)
+                    self.assertTrue(ids.is_contiguous())
+            with mock.patch.dict(os.environ, MOE_GATE_FUSED="1"), self.assertRaises(
+                RuntimeError
+            ):
+                select(original.cpu(), ranking, 6, 1.0, False, batch_invariant=True)
+            fused.assert_not_called()
 
     def test_indices_unique_per_row(self):
         """topk indices must be unique within each row (sanity check)."""

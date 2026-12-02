@@ -13,13 +13,79 @@ with a single Triton kernel that does all of it per token.
 Shapes: scores [N, E] fp32, bias [E] fp32, output indices [N, K] long,
 weights [N, K] fp32.
 
-Currently supports score_func='sqrtsoftplus'. For other
-score functions, fall back to the eager path.
+The sqrtsoftplus kernels include score activation. The batch-invariant
+kernel accepts activated scores and separate, optionally biased ranking scores.
 """
 
 import torch
 import triton
 import triton.language as tl
+
+
+@triton.jit
+def _stable_route_kernel(
+    original,
+    ranking,
+    out_weights,
+    out_ids,
+    E: tl.constexpr,
+    K: tl.constexpr,
+    SCALE: tl.constexpr,
+    NORMALIZE: tl.constexpr,
+    FALLBACK: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    expert = tl.arange(0, BLOCK_E)
+    score = tl.load(ranking + row * E + expert, expert < E, other=0.0)
+    finite = tl.abs(score) < float("inf")
+    bad_row = tl.max(((expert < E) & ~finite).to(tl.int32), 0) != 0
+
+    # Sort finite FP32 scores numerically, including ties between +0 and -0.
+    # Low bits put the smaller expert ID first on every tie. Bad scores rank
+    # below all finite scores, and real experts always rank above padding.
+    bits = score.to(tl.uint32, bitcast=True)
+    bits = tl.where((bits & 0x7FFFFFFF) == 0, 0, bits)
+    ordered = tl.where((bits >> 31) != 0, ~bits, bits ^ 0x80000000)
+    high = tl.where(finite, ordered, 0).to(tl.uint64)
+    key = (high << 32) | (E - expert).to(tl.uint64)
+    winners = tl.topk(tl.where(expert < E, key, 0), BLOCK_K)
+    ids = E - winners.to(tl.uint32).to(tl.int32)
+    slot = tl.arange(0, BLOCK_K)
+    weight = tl.load(original + row * E + ids, slot < K, other=0.0)
+    if NORMALIZE:
+        # Match the eager left-to-right FP32 sum and correctly rounded divide.
+        denom = tl.gather(weight, tl.full((1,), 0, tl.int32), 0)
+        for i in tl.static_range(1, K):
+            denom += tl.gather(weight, tl.full((1,), i, tl.int32), 0)
+        weight = tl.div_rn(weight, denom + 1e-12)
+    weight = tl.where(bad_row, FALLBACK, weight * SCALE)
+    tl.store(out_weights + row * K + slot, weight, slot < K)
+    tl.store(out_ids + row * K + slot, ids, slot < K)
+
+
+def batch_invariant_route(original, ranking, topk, route_scale, normalize):
+    """Rank already activated scores and write packed expert IDs and weights."""
+    rows, experts = ranking.shape
+    weights = original.new_empty((rows, topk))
+    ids = torch.empty_like(weights, dtype=torch.int64)
+    if rows:
+        _stable_route_kernel[(rows,)](
+            original,
+            ranking,
+            weights,
+            ids,
+            experts,
+            topk,
+            route_scale,
+            normalize,
+            route_scale / topk,
+            triton.next_power_of_2(experts),
+            triton.next_power_of_2(topk),
+            enable_fp_fusion=False,
+        )
+    return weights, ids
 
 
 @triton.jit(do_not_specialize=["N"])

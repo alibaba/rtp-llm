@@ -1,4 +1,4 @@
-"""Validate and apply startup settings for batch-invariant Qwen3 inference."""
+"""Validate and apply startup settings for batch-invariant text generation."""
 
 from typing import TYPE_CHECKING
 
@@ -35,6 +35,28 @@ def _supported_topologies(
 ) -> tuple[tuple[int, int, int], ...] | None:
     """Return supported (TP, DP, EP) layouts. Qwen3 defers TP sizing to its loader."""
     attn = model.attn_config
+    if model.model_type == "deepseek_v4":
+        # These are the unsharded Flash checkpoints. Pro uses the same V4
+        # registration, with different dimensions and expert sharding.
+        expected = (43, 4096, 256, 2048)
+        if (
+            (
+                model.num_layers,
+                model.hidden_size,
+                model.expert_num,
+                model.moe_inter_size,
+            )
+            != expected
+            or model.moe_k != 6
+            or model.hc_mult != 4
+            or (attn.head_num, attn.kv_head_num, attn.size_per_head) != (64, 1, 512)
+            or (attn.rope_head_dim, attn.indexer_head_dim) != (64, 128)
+            or set(attn.layer_compress_ratios) != {0, 4, 128}
+        ):
+            raise ValueError(
+                "RTP_BATCH_INVARIANT=1 requires a DeepSeek Flash checkpoint"
+            )
+        return ((2, 1, 2),)
     ffn = (
         (model.inter_size, model.expert_num, model.moe_k, model.moe_inter_size)
         if model.model_type in ("qwen_3_moe", "qwen35_moe")
@@ -65,7 +87,7 @@ def _supported_topologies(
         return ((4, 1, 1), (4, 1, 4))
     raise ValueError(
         "RTP_BATCH_INVARIANT=1 requires Qwen3-8B Dense, Qwen3-30B-A3B, "
-        "Qwen3.6-35B-A3B or Qwen3.5-397B-A17B"
+        "Qwen3.6-35B-A3B, Qwen3.5-397B-A17B or DeepSeek-V4-Flash"
     )
 
 
@@ -73,8 +95,9 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
     hw = engine.hw_kernel_config
     attn = model.attn_config
     layouts = _supported_topologies(model)
+    deepseek = model.model_type == "deepseek_v4"
     hybrid = model.model_type == "qwen35_moe"
-    is_moe = hybrid or model.model_type == "qwen_3_moe"
+    is_moe = deepseek or hybrid or model.model_type == "qwen_3_moe"
     parallel = engine.parallelism_config
     cp = parallel.prefill_cp_config
     cache = engine.kv_cache_config
@@ -110,12 +133,10 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
         config = get_config_from_path(model.ckpt_path) or {}
         text_config = config.get("text_config") or {}
         dtype = text_config.get("dtype") or text_config.get("torch_dtype")
-        if model.vit_separation != VitSeparation.VIT_SEPARATION_LOCAL:
-            conflicts.append(
-                "requires colocated text generation without a separate ViT"
-            )
         if model.linear_attention_config.ssm_state_dtype != DataType.TYPE_FP32:
             conflicts.append("requires FP32 SSM state")
+    if hybrid and model.vit_separation != VitSeparation.VIT_SEPARATION_LOCAL:
+        conflicts.append("requires colocated text generation without a separate ViT")
     try:
         checkpoint_dtype = WEIGHT_TYPE.from_str(str(dtype))
     except ValueError:
@@ -131,7 +152,20 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
     valid_dtype = (
         checkpoint_dtype is WEIGHT_TYPE.BF16 and model.data_type == DataType.TYPE_BF16
     )
-    if hybrid:
+    if deepseek:
+        weight_group = 128
+        if (
+            not valid_dtype
+            or quant is None
+            or quant.get_method() != "FP8_PER_BLOCK"
+            or not quant.is_quanted()
+            or quant.group_size() != weight_group
+        ):
+            conflicts.append(
+                f"requires native DeepSeek Flash weights with FP8 group size "
+                f"{weight_group}, FP4 routed experts and BF16 activations"
+            )
+    elif hybrid:
         if not valid_dtype:
             conflicts.append("requires a BF16 text checkpoint and BF16 activations")
         if quant is not None and not fp8_block:
@@ -152,9 +186,16 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
         conflicts.append("requires speculative decoding to be disabled")
     if engine.runtime_config.use_batch_decode_scheduler:
         conflicts.append("requires USE_BATCH_DECODE_SCHEDULER to be disabled")
-    if attn.kv_cache_dtype != KvCacheDataType.BASE:
+    page_sizes = (attn.tokens_per_block, attn.kernel_tokens_per_block)
+    if deepseek:
+        required_pages = (256, 128)
+        if attn.kv_cache_dtype != KvCacheDataType.FP8 or page_sizes != required_pages:
+            conflicts.append(
+                f"requires FP8 KV cache with logical/kernel pages {required_pages}"
+            )
+    elif attn.kv_cache_dtype != KvCacheDataType.BASE:
         conflicts.append("requires BF16 KV cache")
-    if hybrid and (attn.tokens_per_block, attn.kernel_tokens_per_block) != (64, 64):
+    elif hybrid and page_sizes != (64, 64):
         conflicts.append("requires 64-token pages for hybrid attention")
     if (
         cache.reuse_cache
@@ -170,7 +211,15 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
         )
     if is_moe:
         moe = engine.moe_config
-        if parallel.dp_size > 1 and hybrid:
+        if deepseek:
+            # The model owns its native FP8/FP4 MoE layer. Its BI route
+            # consumes replicated tokens and partitions experts across TP=EP.
+            strategy = "auto"
+            if moe.moe_strategy != strategy or moe.use_mori_ep:
+                conflicts.append(
+                    "requires native DeepSeek MoE with --moe_strategy auto"
+                )
+        elif parallel.dp_size > 1 and hybrid:
             # The DP/EP router gathers rows and combines expert outputs in rank order.
             strategy, alias = (
                 ("fp8_per_block_pure_dp", "fp8_per_block_ep_normal")
@@ -212,7 +261,7 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
         model.mm_model_config.is_multimodal = False
     if is_moe:
         moe.moe_strategy = strategy
-        if parallel.dp_size > 1:
+        if parallel.dp_size > 1 or deepseek:
             moe.use_all_gather = True
             moe.use_deepep_moe = False
             moe.use_deepep_low_latency = False

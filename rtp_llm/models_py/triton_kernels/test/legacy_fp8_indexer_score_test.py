@@ -5,8 +5,10 @@ import unittest
 import torch
 
 from rtp_llm.models_py.triton_kernels.legacy_fp8_indexer_score import (
+    _packed_fp8_paged_mqa_logits,
     legacy_fp8_mqa_logits,
     legacy_fp8_paged_mqa_logits,
+    packed_fp8_paged_mqa_topk,
 )
 
 
@@ -78,6 +80,66 @@ class LegacyFP8IndexerScoreTest(unittest.TestCase):
             torch.testing.assert_close(
                 actual[b * next_n : (b + 1) * next_n], expected, rtol=2e-5, atol=2e-5
             )
+
+    def test_packed_selection_matches_stable_sort_after_graph_replay(self):
+        # Repeated keys put equal scores exactly at the cutoff. Scale signs
+        # exercise both zero signs and both NaN signs in CUDA's stable radix sort.
+        rows, heads, page = 7, 8, 64
+        q = torch.ones((rows, heads, 128), device="cuda").to(torch.float8_e4m3fn)
+        weights = torch.ones(rows, heads, device="cuda")
+        for width, k in (
+            (448, 512),
+            (576, 512),
+            (4096, 1024),
+            (65536, 2048),
+            (2368, 63),
+            (3072, 2500),
+        ):
+            with self.subTest(width=width, k=k):
+                pages = width // page
+                table = torch.arange(1, pages + 1, device="cuda", dtype=torch.int32)
+                table = table.unsqueeze(0).repeat(3, 1)
+                table[1, ::5] = 0
+                table[1, 1::5] = pages + 1
+                table[2] = table[0].flip((0,))
+                requests = torch.tensor(
+                    [0, 0, 1, 2, -1, 3, 1], device="cuda", dtype=torch.int32
+                )
+                lengths = torch.tensor(
+                    [width + 1, 0, width, width - 1, width, 17, 9],
+                    device="cuda",
+                    dtype=torch.int32,
+                )
+                packed = torch.empty(
+                    (pages + 1, page * 132), dtype=torch.uint8, device="cuda"
+                )
+                packed[:, : page * 128].fill_(0x38)  # FP8 1.0
+                scales = torch.zeros(pages + 1, page, device="cuda")
+                scales[:, 1::2] = -0.0
+                scales[:, 5::16] = -1.0
+                scales[:, 7::16] = 1.0
+                scales[:, 0] = float("nan")
+                scales[:, 1] = -float("nan")
+                scales[:, 2] = float("inf")
+                scales[:, 3] = -float("inf")
+                packed[:, page * 128 :] = scales.view(torch.uint8)
+                cache = packed.view(-1, page, 132)
+                inputs = (q, cache, weights, requests, lengths, table)
+                packed_fp8_paged_mqa_topk(*inputs, k)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    actual = packed_fp8_paged_mqa_topk(*inputs, k)
+                for iteration in range(2):
+                    if iteration:
+                        lengths.copy_(lengths.roll(1))
+                        requests.copy_(requests.roll(-1))
+                    graph.replay()
+                    scores = _packed_fp8_paged_mqa_logits(*inputs)
+                    order = scores.argsort(descending=True, stable=True)[:, :k]
+                    valid = scores.gather(1, order).isfinite()
+                    expected = order.masked_fill(~valid, width).sort(dim=-1).values
+                    expected = expected.masked_fill(expected == width, -1).int()
+                    self.assertTrue(torch.equal(actual, expected))
 
 
 if __name__ == "__main__":
