@@ -50,12 +50,14 @@ public:
                       int64_t                      hidden_size,
                       std::vector<std::string>     group_tags,
                       std::optional<torch::Tensor> position_encoding,
-                      std::optional<torch::Tensor> token_type_embedding) {
+                      std::optional<torch::Tensor> token_type_embedding,
+                      bool                         stream_async_replay_prep) {
         reset_runner();
         GraphParams params;
         params.enable_cuda_graph            = true;
         params.enable_cuda_graph_debug_mode = true;
         params.is_prefill_cuda_graph_mode   = true;
+        params.stream_async_replay_prep     = stream_async_replay_prep;
         params.max_seq_len                  = static_cast<int>(max_seq_len);
 
         params.num_tokens_per_bs        = static_cast<int>(max_seq_len);
@@ -76,11 +78,12 @@ public:
         runner_ = CudaGraphRunner::initializeCapture(std::make_unique<CudaGraphRunner>(params, std::move(py_instance)));
     }
 
-    void init_mtp_draft_prefill(py::object py_instance,
-                                int64_t    max_requests,
-                                int64_t    hidden_size,
-                                int64_t    num_tokens_per_request,
-                                int64_t    hc_mult) {
+    void init_mtp_draft_prefill(py::object       py_instance,
+                                int64_t          max_requests,
+                                int64_t          hidden_size,
+                                int64_t          num_tokens_per_request,
+                                int64_t          hc_mult,
+                                std::vector<int> prefill_capture_seq_lens = {}) {
         reset_runner();
         GraphParams params;
         params.enable_cuda_graph        = true;
@@ -92,6 +95,7 @@ public:
         params.hidden_size              = static_cast<size_t>(hidden_size);
         params.input_hidden_size        = static_cast<size_t>(hidden_size * hc_mult);
         params.model_data_type          = c10::ScalarType::BFloat16;
+        params.prefill_capture_seq_lens = std::move(prefill_capture_seq_lens);
         params.position_id_len_factor   = 1;
         params.kv_cache_group_tags      = {"full"};
         runner_ = CudaGraphRunner::initializeCapture(std::make_unique<CudaGraphRunner>(params, std::move(py_instance)));
@@ -107,9 +111,11 @@ public:
                                  int64_t                      position_id_len_factor,
                                  std::optional<torch::Tensor> position_encoding,
                                  std::optional<torch::Tensor> token_type_embedding,
-                                 int64_t                      request_max_seq_len) {
+                                 int64_t                      request_max_seq_len,
+                                 bool                         stream_async_replay_prep) {
         reset_runner();
         GraphParams params;
+        params.stream_async_replay_prep     = stream_async_replay_prep;
         params.request_max_seq_len          = static_cast<int>(request_max_seq_len);
         params.enable_cuda_graph            = true;
         params.enable_cuda_graph_debug_mode = true;
@@ -146,9 +152,11 @@ public:
                      int64_t                  num_tokens_per_bs,
                      int64_t                  position_id_len_factor,
                      int64_t                  max_context_batch_size,
-                     int64_t                  linear_replay_group_count) {
+                     int64_t                  linear_replay_group_count,
+                     bool                     stream_async_replay_prep) {
         reset_runner();
         GraphParams params;
+        params.stream_async_replay_prep     = stream_async_replay_prep;
         params.enable_cuda_graph            = true;
         params.enable_cuda_graph_debug_mode = false;
         params.is_prefill_cuda_graph_mode   = false;
@@ -302,6 +310,10 @@ public:
         return runner_ != nullptr ? runner_->getCurrentRealGraphSize(activeState()) : 0;
     }
 
+    int getCurrentRealGraphSeqLen() {
+        return runner_ != nullptr ? runner_->getCurrentRealGraphSeqLen(state_) : 0;
+    }
+
     bool captureSessionMayBeDirty() const {
         return runner_ != nullptr && runner_->captureSessionMayBeDirty();
     }
@@ -411,14 +423,16 @@ PYBIND11_MODULE(libtest_cuda_graph_runner, m) {
              py::arg("hidden_size"),
              py::arg("group_tags")           = std::vector<std::string>{},
              py::arg("position_encoding")    = py::none(),
-             py::arg("token_type_embedding") = py::none())
+             py::arg("token_type_embedding") = py::none(),
+             py::arg("stream_async_replay_prep") = false)
         .def("init_mtp_draft_prefill",
              &CudaGraphTestRunner::init_mtp_draft_prefill,
              py::arg("py_instance"),
              py::arg("max_requests"),
              py::arg("hidden_size"),
              py::arg("num_tokens_per_request") = 4,
-             py::arg("hc_mult")                = 4)
+             py::arg("hc_mult")                = 4,
+             py::arg("prefill_capture_seq_lens") = std::vector<int>{})
         .def("init_decode",
              &CudaGraphTestRunner::init_decode,
              py::arg("py_instance"),
@@ -431,7 +445,8 @@ PYBIND11_MODULE(libtest_cuda_graph_runner, m) {
              py::arg("num_tokens_per_bs")      = 1,
              py::arg("position_id_len_factor") = 0,
              py::arg("max_context_batch_size") = 128,
-             py::arg("linear_replay_group_count") = 0)
+             py::arg("linear_replay_group_count") = 0,
+             py::arg("stream_async_replay_prep") = false)
         .def("init_generation_prefill",
              &CudaGraphTestRunner::init_generation_prefill,
              py::arg("py_instance"),
@@ -444,7 +459,8 @@ PYBIND11_MODULE(libtest_cuda_graph_runner, m) {
              py::arg("position_id_len_factor") = 0,
              py::arg("position_encoding")      = py::none(),
              py::arg("token_type_embedding")   = py::none(),
-             py::arg("request_max_seq_len")    = 0)
+             py::arg("request_max_seq_len")    = 0,
+             py::arg("stream_async_replay_prep") = false)
         .def("updateBlockTables", &CudaGraphTestRunner::updateBlockTables)
         .def("canRun", &CudaGraphTestRunner::canRun)
         .def("canPrepare", &CudaGraphTestRunner::canPrepare)
@@ -457,5 +473,6 @@ PYBIND11_MODULE(libtest_cuda_graph_runner, m) {
         .def("updateBlockTables", &CudaGraphTestRunner::updateBlockTables)
         .def("getGenerationPrefillStatus", &CudaGraphTestRunner::getGenerationPrefillStatus)
         .def("getCurrentRealGraphSize", &CudaGraphTestRunner::getCurrentRealGraphSize)
+        .def("getCurrentRealGraphSeqLen", &CudaGraphTestRunner::getCurrentRealGraphSeqLen)
         .def("captureSessionMayBeDirty", &CudaGraphTestRunner::captureSessionMayBeDirty);
 }

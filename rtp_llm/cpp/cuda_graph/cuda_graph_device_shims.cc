@@ -154,6 +154,26 @@ void graphMemcpyAsync(void* dst, const void* src, size_t size, GraphMemcpyKind k
 #endif
 }
 
+void graphMemcpy2DAsync(
+    void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width, size_t height, GraphMemcpyKind kind, void* stream) {
+    if (width == 0 || height == 0) {
+        return;
+    }
+#if USING_ROCM
+    hipMemcpyKind k = kind == GraphMemcpyKind::D2H ? hipMemcpyDeviceToHost :
+                      kind == GraphMemcpyKind::H2D ? hipMemcpyHostToDevice :
+                                                     hipMemcpyDeviceToDevice;
+    graphCheck(hipMemcpy2DAsync(dst, dst_pitch, src, src_pitch, width, height, k, static_cast<hipStream_t>(stream)),
+               "hipMemcpy2DAsync");
+#else
+    cudaMemcpyKind k = kind == GraphMemcpyKind::D2H ? cudaMemcpyDeviceToHost :
+                       kind == GraphMemcpyKind::H2D ? cudaMemcpyHostToDevice :
+                                                      cudaMemcpyDeviceToDevice;
+    graphCheck(cudaMemcpy2DAsync(dst, dst_pitch, src, src_pitch, width, height, k, static_cast<cudaStream_t>(stream)),
+               "cudaMemcpy2DAsync");
+#endif
+}
+
 void graphDeviceSynchronize() {
 #if USING_ROCM
     graphCheck(hipDeviceSynchronize(), "hipDeviceSynchronize");
@@ -206,6 +226,18 @@ void graphCaptureBegin(at::cuda::CUDAGraph& graph, GraphPoolHandle pool) {
 #else
     (void)pool;
     graph.capture_begin();
+#endif
+}
+
+void graphUpload(at::cuda::CUDAGraph& graph, GraphStream stream) {
+#if USING_CUDA
+    cudaGraphExec_t exec = graph.raw_cuda_graph_exec();
+    if (exec != nullptr) {
+        graphCheck(cudaGraphUpload(exec, stream.stream()), "cudaGraphUpload");
+    }
+#else
+    (void)graph;
+    (void)stream;
 #endif
 }
 

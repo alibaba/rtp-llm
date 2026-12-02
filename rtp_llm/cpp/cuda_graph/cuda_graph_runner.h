@@ -4,12 +4,14 @@
 #include <array>
 #include <atomic>
 #include <exception>
+#include <map>
 #include <memory>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <pybind11/embed.h>
 #include <pybind11/pybind11.h>
@@ -66,6 +68,7 @@ public:
         dspark_capacity_query_width_(graph_params.dspark_capacity_query_width),
         role_(graph_params.role),
         capture_stream_(cuda_graph::graphGetStreamFromPool(true)),
+        mirror_stream_(cuda_graph::graphGetStreamFromPool(false)),
         enable_cuda_graph_debug_mode_(graph_params.enable_cuda_graph_debug_mode),
         num_tokens_per_bs_(graph_params.num_tokens_per_bs),
         linear_replay_group_count_(graph_params.linear_replay_group_count),
@@ -84,7 +87,13 @@ public:
         position_id_len_factor_(graph_params.position_id_len_factor),
         metrics_reporter_(std::move(metrics_reporter)),
         generation_prefill_cuda_graph_max_requests_(graph_params.generation_prefill_cuda_graph_max_requests),
-        generation_prefill_cuda_graph_pad_token_id_(graph_params.generation_prefill_cuda_graph_pad_token_id) {
+        generation_prefill_cuda_graph_pad_token_id_(graph_params.generation_prefill_cuda_graph_pad_token_id),
+        capture_in_graph_lm_head_(graph_params.capture_in_graph_lm_head),
+        in_graph_select_lm_output_(graph_params.in_graph_select_lm_output),
+        in_graph_emit_bf16_logits_(graph_params.in_graph_emit_bf16_logits),
+        in_graph_use_distributed_argmax_(graph_params.in_graph_use_distributed_argmax),
+        stream_async_replay_prep_(graph_params.stream_async_replay_prep),
+        multi_step_draft_k_steps_(graph_params.multi_step_draft_k_steps) {
         py::gil_scoped_acquire gil;
         if (!py_instance_ || py_instance_.is_none()) {
             throw std::runtime_error("CudaGraphRunner constructor: Python instance is null or none.");
@@ -94,6 +103,11 @@ public:
         RTP_LLM_CHECK_WITH_INFO(max_kernel_block_table_width_ > 0,
                                 "CUDA graph requires a positive kernel block table width");
         max_bs_ = graph_params.max_context_batch_size;
+        if (capture_in_graph_lm_head_) {
+            RTP_LLM_CHECK_WITH_INFO(py::hasattr(py_instance_, "forward_with_head"), "capture_in_graph_lm_head requires forward_with_head");
+            py_forward_with_head_ = py_instance_.attr("forward_with_head");
+        }
+        if (py::hasattr(py_instance_, "forward_multi_step_draft")) py_forward_multi_step_draft_ = py_instance_.attr("forward_multi_step_draft");
         if (py::hasattr(py_instance_, "cuda_graph_engram_window_size")) {
             engram_window_size_ = py_instance_.attr("cuda_graph_engram_window_size")().cast<int>();
         }
@@ -178,8 +192,13 @@ public:
                 RTP_LLM_LOG_WARNING("CUDA graph runner drain failed during teardown with unknown exception");
             }
         }
-        py::gil_scoped_acquire gil;
-        py_instance_.release();
+        if (Py_IsInitialized()) {
+            py::gil_scoped_acquire gil;
+            py_forward_with_head_ = py_forward_multi_step_draft_ = py::none();
+            py_instance_.release();
+        } else {
+            py_forward_with_head_.release(); py_forward_multi_step_draft_.release(); py_instance_.release();
+        }
         RTP_LLM_LOG_INFO("Release CudaGraphRunner Successfully");
     }
     void captureDecode();
@@ -203,10 +222,30 @@ public:
     bool canRun(const PyModelInputs& inputs,
                 CudaGraphState&      state,
                 CudaGraphCheckMode   mode = CudaGraphCheckMode::FORWARD) override;
-    void replayGraph(int key);
-    void replayDecode(int bs);
-    void replayPrefill(int seq_len);
-    int  getCurrentRealGraphSize(const CudaGraphState& state) const;
+    void replayGraph(int64_t key);
+    bool hasValidDecodeContinuation() const override {
+        return decode_continuation_.valid;
+    }
+    int decodeContinuationHeadroom() const override {
+        return decode_continuation_.valid ? std::numeric_limits<int>::max() : 0;
+    }
+    void    replayDecode(int bs);
+    void    replayPrefill(int seq_len);
+    int     getCurrentRealGraphSize(const CudaGraphState& state) const;
+    int     getCurrentRealGraphSeqLen(const CudaGraphState& state) const;
+    int64_t getGraphKey(const CudaGraphState& state) const {
+        return is_prefill_cuda_graph_mode_ ? static_cast<int64_t>(state.current_real_graph_seq_len) :
+                                             static_cast<int64_t>(state.current_real_graph_bs);
+    }
+    bool needsHostMirrorsForKey(int64_t graph_key) const;
+    bool supportsDirectReplay(size_t batch_size, size_t tokens_per_bs) const override;
+    bool tryForwardDirect(const DirectGraphForwardRequest& req, PyModelOutputs& out) override;
+    bool tryForwardDirectContinuation(const DirectGraphForwardRequest& req, PyModelOutputs& out) override;
+    bool tryForwardMultiStepDraft(const DirectGraphForwardRequest& req, int k_steps, torch::Tensor& out_tokens) override;
+    void invalidateDecodeContinuation() override;
+    void armDecodeContinuation(const CudaGraphState& state,
+                               bool                  has_input_hiddens,
+                               const torch::Tensor&  raw_block_table_tensor) override;
     PyModelOutputs forward(const PyModelInputs& inputs, CudaGraphState& state) override;
     PyModelOutputs
          forward(const PyModelInputs& inputs, CudaGraphState& state, const AttentionInputMetadataParams* metadata);
@@ -222,10 +261,20 @@ public:
     static CudaGraphRunner* initializeCapture(std::unique_ptr<CudaGraphRunner> runner);
 
 private:
-    // Common capture logic for both prefill and decode
-    void captureOneGraphInstance(int key, const char* key_type);
-    // Common replay and sync check logic
-    void replayAndSyncCheck(int key, const char* key_type);
+    void           captureOneGraphInstance(int64_t key, const char* key_type);
+    void           replayAndSyncCheck(int64_t key, const char* key_type);
+    void           warmUpCapturedGraphs();
+    void           captureMultiStepDraftGraphs(const std::vector<int>& k_steps_list);
+    bool           computeRequiresHostMirrors(const py::object& attn_pyobj) const;
+    void           initDirectContinuation(CaptureMemoryHold& mem_hold) const;
+    void           initDirectMultiToken(CaptureMemoryHold& mem_hold) const;
+    const CaptureMemoryHold* lookupReadyGraphHold(int64_t graph_key) const;
+    bool           canDoDirectReplayBase() const;
+    bool           selectGraphKeyByMinCap(int64_t min_cap, int& out_cap, int64_t& out_key) const;
+    bool           hasDirectMultiTokenReady(int batch_size, int tokens_per_bs, bool is_draft_extend) const;
+    bool           tryForwardDirectMultiToken(const DirectGraphForwardRequest& req, bool is_draft_extend, PyModelOutputs& out);
+    PyModelOutputs invokeCaptureForward(const PyModelInputs& inputs, const py::object& attn_pyobj, const at::Tensor& out_logits);
+    static void    populateCapturedOutputs(const CaptureMemoryHold& mem_hold, int64_t token_rows, int64_t logits_rows, PyModelOutputs& out);
 
     bool isEmbeddingStylePrefillCudaGraph() const {
         return role_ == CudaGraphRole::EMBEDDING_PREFILL;
@@ -269,7 +318,7 @@ private:
     void                    initCaptureAttentionInputs(PyModelInputs& inputs, int max_bs, int num_tokens_per_bs);
     void                    initCaptureBertEmbeddingInputs(PyModelInputs& inputs, int max_bs, int max_num_token);
     void                    initCaptureAttentionInputsPost();
-    py::object              py_forward_method_;
+    py::object              py_forward_method_, py_forward_with_head_, py_forward_multi_step_draft_;
     py::object              py_attn_pyobj_method_;
     py::object              py_after_warmup_method_;
     py::object              py_after_capture_method_;
@@ -281,8 +330,15 @@ private:
     bool                    is_packed_target_verify_{false};
     int                     dspark_capacity_query_width_{0};
     CudaGraphRole           role_{CudaGraphRole::AUTO};
-    cuda_graph::GraphStream capture_stream_;
+    cuda_graph::GraphStream capture_stream_, mirror_stream_;
     bool                    enable_cuda_graph_debug_mode_{false};
+    bool shouldKeepRawCudaGraph() const {
+#if USING_CUDA && ((TORCH_VERSION_MAJOR > 2) || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 9))
+        return true;
+#else
+        return enable_cuda_graph_debug_mode_;
+#endif
+    }
     size_t                  max_bs_{1};
     int                     num_tokens_per_bs_{1};
     int                     linear_replay_group_count_{0};
@@ -292,12 +348,19 @@ private:
     int                     request_max_seq_len_{0};
     int                     hidden_size_{0};
     size_t                  input_hidden_size_{0};
-    std::vector<int>        capture_range_;
-    std::vector<int>        prefill_capture_seq_lens_;    // Pre-configured sequence lengths from Python
-    std::vector<int>        decode_capture_batch_sizes_;  // Pre-configured batch sizes from Python
+    std::vector<int>                       capture_range_;
+    std::vector<int>                       prefill_capture_seq_lens_;    // Pre-configured sequence lengths from Python
+    std::vector<int>                       decode_capture_batch_sizes_;  // Pre-configured batch sizes from Python
     // capture seqLen -> GraphInstance (prefill)
     // batch_size -> GraphInstance (decode)
-    std::unordered_map<int, GraphInstance> graph_instances_;
+    std::unordered_map<int64_t, GraphInstance> graph_instances_;
+    struct MultiStepDraftGraphInstance {
+        std::unique_ptr<GraphInstance> graph_instance_;
+        at::Tensor                     out_tokens_;
+        int                            real_graph_bs_{0}, k_steps_{0};
+        bool                           is_captured_{false};
+    };
+    std::map<std::pair<int64_t, int>, MultiStepDraftGraphInstance> multi_step_draft_graphs_;
     CaptureMemoryHold                      capture_mem_hold_;
     torch::Tensor                          position_encoding_;
     torch::Tensor                          token_type_embedding_;
@@ -326,9 +389,18 @@ private:
     torch::Event forward_event_ = cuda_graph::makeGraphEvent();
     // Used only by generation-prefill to protect its asynchronous staging copies.
     torch::Event generation_prefill_prepare_event_ = cuda_graph::makeGraphEvent();
-
-    std::atomic<bool> prepared_attention_inputs_    = false;
+    torch::Event mirror_dependency_event_ = cuda_graph::makeGraphEvent(), host_mirror_copy_event_ = cuda_graph::makeGraphEvent();
+    std::atomic<bool> prepared_attention_inputs_ = false;
+    int64_t           prepared_graph_key_{-1};
     std::atomic<bool> capture_session_may_be_dirty_ = false;
+    bool capture_in_graph_lm_head_{false}, in_graph_select_lm_output_{false}, in_graph_emit_bf16_logits_{false},
+        in_graph_use_distributed_argmax_{false}, stream_async_replay_prep_{false};
+    std::vector<int> multi_step_draft_k_steps_;
+    struct DecodeContinuationState {
+        bool valid{false}, has_input_hiddens{false};
+        int64_t graph_key{0}; int batch_size{0};
+        torch::Tensor kv_cache_kernel_block_id;
+    } decode_continuation_;
 };
 
 }  // namespace rtp_llm

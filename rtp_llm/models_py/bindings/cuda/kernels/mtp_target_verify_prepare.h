@@ -109,6 +109,8 @@ void invokeMtpPositionGather(const std::vector<const int32_t*>& rows, torch::Ten
 // bases may have a non-contiguous row stride; its factor dimension is contiguous.
 void invokeMtpPositionExpand(const torch::Tensor& bases, torch::Tensor& output, int64_t width, cudaStream_t stream);
 
+inline constexpr int32_t kMaxSpecDecodeTokenColumns = 16;
+
 void invokeMtpTargetVerifyPrepare(const torch::Tensor& sequence_lengths,
                                   torch::Tensor&       input_lengths,
                                   torch::Tensor&       prefix_lengths,
@@ -167,6 +169,7 @@ void invokeMtpSelectedRowLogProbs(const torch::Tensor& logits,
 // Single-kernel replacement for MtpBatchStreamProcessor::advanceLinearCacheBlockTable.
 // Applies the two sequential block swaps on every linear group specified by
 // bitmask `linear_group_mask` (up to 64 groups) and copies non-linear groups verbatim.
+// When `current_table.data_ptr() == next_table.data_ptr()`, mutates `next_table` in place.
 void invokeAdvanceLinearCacheBlockTable(const torch::Tensor& current_table,
                                         torch::Tensor&       next_table,
                                         const torch::Tensor& previous_seq_lengths,
@@ -184,4 +187,26 @@ void invokeExpandTargetVerifyPositionIds(const torch::Tensor& prefix_lengths,
                                          int64_t              position_id_len_factor,
                                          cudaStream_t         stream);
 
+void invokeFastArgmaxInt32Into(const torch::Tensor& logits,
+                                int64_t              vocab_limit,
+                                torch::Tensor&       out_token_ids,
+                                torch::Tensor&       workspace,
+                                cudaStream_t         stream,
+                                const int64_t*       d2t_map_ptr  = nullptr,
+                                int64_t              d2t_map_size = 0);
+
+void invokeFastArgmaxWithValInto(const torch::Tensor& logits,
+                                 int64_t              vocab_limit,
+                                 int64_t              vocab_offset,
+                                 torch::Tensor&       out_packed_local,
+                                 torch::Tensor&       workspace,
+                                 cudaStream_t         stream);
+
+void invokeReducePackedArgmaxInt32Into(const torch::Tensor& packed_gathered,
+                                       int64_t              tp_size,
+                                       int64_t              batch_size,
+                                       torch::Tensor&       out_token_ids,
+                                       cudaStream_t         stream,
+                                       const int64_t*       d2t_map_ptr  = nullptr,
+                                       int64_t              d2t_map_size = 0);
 }  // namespace rtp_llm

@@ -43,6 +43,7 @@ filegroup(
         "cuda_graph_device_shims.cc",
         "cuda_graph_utils.cc",
         "cuda_graph_runner.cc",
+        "cuda_graph_direct_replay.cc",
         "cuda_graph_prefill.cc",
         "cuda_graph_decode.cc",
     ],
@@ -54,6 +55,7 @@ filegroup(
     srcs = [
         "cuda_graph_base.h",
         "dspark_cuda_graph_budget.h",
+        "cuda_graph_internal.h",
         "combo_position_ids_validation.h",
         "generation_prefill_cuda_graph_replay_metadata.h",
         "cuda_graph_device_shims.h",
@@ -71,6 +73,7 @@ cc_library(
         "cuda_graph_device_shims.h",
         "cuda_graph_utils.h",
         "cuda_graph_runner.h",
+        "cuda_graph_internal.h",
     ],
     deps = [
         ":dspark_cuda_graph_budget",
@@ -87,11 +90,13 @@ cc_library(
         "cuda_graph_device_shims.h",
         "cuda_graph_utils.h",
         "cuda_graph_runner.h",
+        "cuda_graph_internal.h",
     ],
     srcs = [
         "cuda_graph_device_shims.cc",
         "cuda_graph_utils.cc",
         "cuda_graph_runner.cc",
+        "cuda_graph_direct_replay.cc",
         "cuda_graph_prefill.cc",
         "cuda_graph_decode.cc",
     ],
@@ -116,6 +121,7 @@ cc_library(
             "//rtp_llm/models_py/bindings/cuda:cuda",
             "//rtp_llm/models_py/bindings/cuda/kernels:attention_input_metadata",
             "//rtp_llm/models_py/bindings/cuda/kernels:cuda_graph_prepare",
+            "//rtp_llm/models_py/bindings/cuda/kernels:cuda_graph_direct_prepare",
         ],
         "@//:using_rocm": [
             "//rtp_llm/models_py/bindings/cuda/kernels:cuda_graph_prepare",

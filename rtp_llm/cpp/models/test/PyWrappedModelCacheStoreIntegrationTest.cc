@@ -38,6 +38,10 @@
 #include "rtp_llm/cpp/utils/KVCacheUtils.h"
 #include "rtp_llm/models_py/bindings/OpDefs.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
+#ifndef USING_ROCM
+#include "rtp_llm/models_py/bindings/cuda/Bf16GemmOp.h"
+#include "rtp_llm/models_py/bindings/cuda/kernels/scaled_fp8_quant.h"
+#endif
 
 namespace py = pybind11;
 
@@ -2145,6 +2149,11 @@ PYBIND11_MODULE(libth_pywrapped_model_cache_store_integration_test, m) {
         .def("build", &rtp_llm::test::AttentionInputBuilder::build)
         .def("build_cache_store_inputs", &rtp_llm::test::AttentionInputBuilder::buildCacheStoreInputs);
 
+#ifndef USING_ROCM
+    m.def("cublas_gemm_bf16_bf16_fp32", &torch_ext::cublas_gemm_bf16_bf16_fp32, py::arg("input"), py::arg("weight"));
+    m.def("per_tensor_quant_fp8", &rtp_llm::per_tensor_quant_fp8, py::arg("input"), py::arg("output_q"), py::arg("output_s"), py::arg("is_static"));
+    m.def("per_token_quant_fp8", &rtp_llm::per_token_quant_fp8, py::arg("input"), py::arg("output_q"), py::arg("output_s"));
+#endif
     m.def("make_native_lm_head",
           &rtp_llm::test::makeNativeLmHead,
           py::arg("py_model"),

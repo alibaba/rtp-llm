@@ -29,8 +29,8 @@ from rtp_llm.test.utils.numeric_util import assert_close_with_mismatch_tolerance
 
 device = torch.device("cuda")
 
-from rtp_llm.ops import AttentionConfigs, KvCacheDataType
-from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs
+from rtp_llm.ops import AttentionConfigs, KvCacheDataType, RopeConfig, RopeStyle
+from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs, get_typemeta
 
 
 class FlashInferTRTLLMDecodeImplReplayTest(TestCase):
@@ -63,6 +63,7 @@ class FlashInferTRTLLMDecodeImplReplayTest(TestCase):
         class FakeRope:
             def __init__(self, device):
                 self.calls = 0
+                self._sequence_lengths_device = None
                 self.buffer = torch.empty(1, dtype=torch.int32, device=device)
 
             def refresh_sequence_lengths(self, inputs, *, forbid_reallocation=False):
@@ -84,6 +85,7 @@ class FlashInferTRTLLMDecodeImplReplayTest(TestCase):
             BLOCK_SIZE=1,
         )
         impl.need_rope_kv_cache = True
+        impl._fused_decode_seq_lens = None
         impl.rope_kvcache_impl = fake_rope
         impl.rope_params = SimpleNamespace(
             sequence_lengths=torch.empty(1, dtype=torch.int32, device=self.device)
@@ -96,6 +98,47 @@ class FlashInferTRTLLMDecodeImplReplayTest(TestCase):
         self.assertEqual(fake_rope.calls, 1)
         self.assertIs(impl.rope_params.sequence_lengths, fake_rope.buffer)
         torch.testing.assert_close(fake_rope.buffer.cpu(), host_lengths)
+
+
+class FlashInferTRTLLMDecodeRealInitReplayTest(TestCase):
+    def setUp(self) -> None:
+        if not torch.cuda.is_available():
+            raise SkipTest("CUDA is not available")
+        self.device = torch.device("cuda")
+
+    def test_real_init_base_kv_requires_host_mirrors_and_replay_spec(self):
+        cfg = AttentionConfigs()
+        cfg.head_num, cfg.kv_head_num, cfg.size_per_head = 24, 4, 256
+        cfg.tokens_per_block, cfg.kernel_tokens_per_block = 64, 64
+        cfg.kv_cache_dtype, cfg.dtype, cfg.use_mla, cfg.is_causal = KvCacheDataType.BASE, torch.bfloat16, False, True
+        cfg.q_scaling, cfg.need_rope_kv_cache, cfg.max_seq_len = 1.0, True, 2048
+        cfg.rope_config = RopeConfig()
+        cfg.rope_config.style, cfg.rope_config.dim, cfg.rope_config.base, cfg.rope_config.scale, cfg.rope_config.is_neox_style = RopeStyle.Base, 64, 1000000, 1.0, True
+        bs, attn_in = 2, PyAttentionInputs()
+        attn_in.is_prefill, attn_in.is_target_verify, attn_in.is_cuda_graph = False, False, True
+        attn_in.input_lengths = torch.ones(bs, dtype=torch.int32)
+        attn_in.sequence_lengths = torch.tensor([8, 15], dtype=torch.int32).pin_memory()
+        attn_in.sequence_lengths_plus_1_device = attn_in.sequence_lengths.to(self.device) + 1
+        attn_in.decode_cu_seqlens_device = torch.arange(bs + 1, dtype=torch.int32, device=self.device)
+        attn_in.prefix_lengths = torch.empty(0, dtype=torch.int32)
+        attn_in.kv_cache_kernel_block_id = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+        attn_in.kv_cache_kernel_block_id_device = attn_in.kv_cache_kernel_block_id.to(self.device)
+        attn_in.kv_cache_block_id_device = attn_in.kv_cache_kernel_block_id_device
+        attn_in.dtype = get_typemeta(torch.empty(0, dtype=torch.bfloat16, device=self.device))
+        impl = FlashInferTRTLLMDecodeImpl(cfg, attn_in)
+        has_pr_a = impl._supports_fused_rope_seq_lens
+        self.assertFalse(impl._use_fused_rope_fp8)
+        self.assertIsNone(impl._fused_decode_seq_lens)
+        saved_buf = impl.rope_kvcache_impl._sequence_lengths_device
+        impl.rope_kvcache_impl._sequence_lengths_device = None
+        self.assertTrue(impl.requires_host_mirrors and impl.direct_graph_replay_spec(attn_in) is None)
+        valid_buf = saved_buf if (saved_buf is not None and saved_buf.is_cuda and saved_buf.dtype == torch.int32 and saved_buf.is_contiguous() and saved_buf.numel() == impl._cg.N) else torch.empty(impl._cg.N, dtype=torch.int32, device=self.device)
+        impl.rope_kvcache_impl._sequence_lengths_device = valid_buf
+        if impl.rope_params is not None:
+            impl.rope_params.sequence_lengths = valid_buf
+        self.assertEqual(not impl.requires_host_mirrors, has_pr_a)
+        spec = impl.direct_graph_replay_spec(attn_in)
+        self.assertTrue(spec is not None and spec.is_decode and spec.cg_n == impl._cg.N)
 
 
 def set_seed(seed: int):

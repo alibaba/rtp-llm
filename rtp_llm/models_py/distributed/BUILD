@@ -62,3 +62,13 @@ py_library(
     ],
     visibility = ["//visibility:public"],
 )
+py_library(
+    name = "distributed_argmax",
+    srcs = ["distributed_argmax.py"],
+    deps = [
+        ":collective_torch",
+        ":rank_layout",
+        "//rtp_llm:torch",
+    ],
+    visibility = ["//visibility:public"],
+)

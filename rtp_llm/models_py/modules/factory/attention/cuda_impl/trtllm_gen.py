@@ -1,4 +1,4 @@
-from typing import NamedTuple, Optional
+from typing import Any, NamedTuple, Optional
 
 import flashinfer
 import torch
@@ -14,6 +14,7 @@ from rtp_llm.ops.compute_ops import (
     FusedRopeKVCachePrefillOpQOut,
     LayerKVCache,
     PyAttentionInputs,
+    PyDirectGraphReplaySpec,
 )
 
 # Constants
@@ -314,6 +315,8 @@ def _init_prefill_cg_params(
 
 
 class FlashInferTRTLLMPrefillOp(object):
+    supports_forgen_small_q: bool = False
+
     def __init__(
         self,
         attn_configs: AttentionConfigs,
@@ -560,6 +563,7 @@ class FlashInferTRTLLMPrefillImpl(FMHAImplBase):
         parallelism_config: Optional[ParallelismConfig] = None,
     ) -> None:
         self.need_rope_kv_cache = attn_configs.need_rope_kv_cache
+        self._use_fused_rope_fp8: bool = False
         self.fmha_impl = FlashInferTRTLLMPrefillOp(attn_configs)
         self.rope_kvcache_impl = FusedRopeKVCachePrefillOpQOut(attn_configs)
         self.attn_inputs = attn_inputs
@@ -615,6 +619,47 @@ class FlashInferTRTLLMPrefillImpl(FMHAImplBase):
             BLOCK_SIZE=p.BLOCK_SIZE,
         )
 
+    @property
+    def requires_host_mirrors(self) -> bool:
+        return False
+
+    def direct_graph_replay_spec(
+        self, attn_inputs: PyAttentionInputs, *, is_draft_extend: bool = False, position_id_len_factor: int = 0
+    ) -> Optional[PyDirectGraphReplaySpec]:
+        if is_draft_extend and (self.fmha_params is None or not self.fmha_params.max_q_len or self.fmha_params.max_q_len >= 16):
+            return None
+        if not self.fmha_impl.supports_forgen_small_q:
+            return None
+        return _build_trtllm_replay_spec(
+            self._cg, self.fmha_params, self.rope_params, self.write_cache_store_impl,
+            self.need_rope_kv_cache and not self._use_fused_rope_fp8, attn_inputs, position_id_len_factor,
+        )
+
+
+def _build_trtllm_replay_spec(
+    cg: Any, fp: Any, rp: Any, write_cache_store_impl: Any, check_rope: bool,
+    attn_inputs: PyAttentionInputs, position_id_len_factor: int,
+) -> Optional[PyDirectGraphReplaySpec]:
+    if cg is None or write_cache_store_impl is not None or fp is None:
+        return None
+    if check_rope:
+        if rp is None or rp.prefix_lengths_device is None or rp.prefix_lengths_device.data_ptr() != attn_inputs.prefix_lengths_device.data_ptr():
+            return None
+        if (rp.cu_seqlens is not None and rp.cu_seqlens.data_ptr() != attn_inputs.cu_seqlens_device.data_ptr()) or (
+            rp.cu_kv_seqlens is not None and rp.cu_kv_seqlens.data_ptr() != attn_inputs.cu_kv_seqlens_device.data_ptr()
+        ):
+            return None
+        if rp.padding_offset is not None and (not rp.padding_offset.is_cuda or rp.padding_offset.device != cg.seq_lens.device):
+            return None
+        if position_id_len_factor > 0 and rp.position_ids is not None and (
+            not attn_inputs.combo_position_ids.defined() or rp.position_ids.data_ptr() != attn_inputs.combo_position_ids.data_ptr()
+        ):
+            return None
+    return PyDirectGraphReplaySpec(
+        is_decode=False, cg_n=int(cg.N), fmha_seq_lens=cg.seq_lens,
+        kv_cache_offset=cg.kv_cache_offset, fmha_block_tables=fp.block_tables,
+    )
+
 
 class FlashInferTRTLLMSpecDecodeImpl(FMHAImplBase):
 
@@ -625,6 +670,7 @@ class FlashInferTRTLLMSpecDecodeImpl(FMHAImplBase):
         parallelism_config: Optional[ParallelismConfig] = None,
     ) -> None:
         self.need_rope_kv_cache = attn_configs.need_rope_kv_cache
+        self._use_fused_rope_fp8: bool = False
         self.fmha_impl = FlashInferTRTLLMDecodeOp(attn_configs)
         self.rope_kvcache_impl = FusedRopeKVCachePrefillOpQOut(attn_configs)
         self.attn_configs = attn_configs
@@ -691,8 +737,22 @@ class FlashInferTRTLLMSpecDecodeImpl(FMHAImplBase):
                 BLOCK_SIZE=p.BLOCK_SIZE,
             )
 
+    @property
+    def requires_host_mirrors(self) -> bool:
+        return False
+
+    def direct_graph_replay_spec(
+        self, attn_inputs: PyAttentionInputs, *, is_draft_extend: bool = False, position_id_len_factor: int = 0
+    ) -> Optional[PyDirectGraphReplaySpec]:
+        del is_draft_extend
+        return _build_trtllm_replay_spec(
+            self._cg, self.fmha_params, self.rope_params, self.write_cache_store_impl,
+            self.need_rope_kv_cache and not self._use_fused_rope_fp8, attn_inputs, position_id_len_factor,
+        )
+
 
 class FlashInferTRTLLMDecodeImpl(FMHAImplBase):
+    _supports_fused_rope_seq_lens: bool = False
 
     def __init__(
         self,
@@ -701,6 +761,8 @@ class FlashInferTRTLLMDecodeImpl(FMHAImplBase):
         parallelism_config: Optional[ParallelismConfig] = None,
     ) -> None:
         self.need_rope_kv_cache = attn_configs.need_rope_kv_cache
+        self._use_fused_rope_fp8: bool = False
+        self._fused_decode_seq_lens: Optional[torch.Tensor] = None
         self.fmha_impl = FlashInferTRTLLMDecodeOp(attn_configs)
         self.rope_kvcache_impl = FusedRopeKVCacheDecodeOp(attn_configs)
         self.attn_configs = attn_configs
@@ -761,3 +823,40 @@ class FlashInferTRTLLMDecodeImpl(FMHAImplBase):
                     attn_inputs, forbid_reallocation=True
                 )
             )
+
+    def _get_fusable_rope_seq_lens_buffer(self) -> Optional[torch.Tensor]:
+        if not self.need_rope_kv_cache or self._cg is None:
+            return None
+        b = self.rope_kvcache_impl._sequence_lengths_device
+        if b is not None and b.is_cuda and b.dtype == torch.int32 and b.is_contiguous() and b.numel() == self._cg.N:
+            return b
+        return None
+
+    @property
+    def requires_host_mirrors(self) -> bool:
+        if not self.need_rope_kv_cache:
+            return False
+        if not self._supports_fused_rope_seq_lens:
+            return True
+        return self._get_fusable_rope_seq_lens_buffer() is None
+
+    def direct_graph_replay_spec(
+        self, attn_inputs: PyAttentionInputs, *, is_draft_extend: bool = False, position_id_len_factor: int = 0
+    ) -> Optional[PyDirectGraphReplaySpec]:
+        del attn_inputs, is_draft_extend, position_id_len_factor
+        cg, fp = self._cg, self.fmha_params
+        if cg is None or self.write_cache_store_impl is not None:
+            return None
+        rb = None
+        if self.need_rope_kv_cache:
+            rb = self._get_fusable_rope_seq_lens_buffer() if self._supports_fused_rope_seq_lens else self.rope_kvcache_impl._sequence_lengths_device
+            rp = self.rope_params
+            if rb is None or not ((self._fused_decode_seq_lens is not None and self._fused_decode_seq_lens.data_ptr() == rb.data_ptr())
+                                  or (rp is not None and rp.sequence_lengths is not None and rp.sequence_lengths.data_ptr() == rb.data_ptr())):
+                return None
+            if rp is not None and rp.kv_cache_offset is not None and (cg.kv_cache_offset is None or rp.kv_cache_offset.data_ptr() != cg.kv_cache_offset.data_ptr()):
+                return None
+        return PyDirectGraphReplaySpec(
+            is_decode=True, cg_n=int(cg.N), fmha_seq_lens=cg.seq_lens, rope_seq_lens=rb,
+            kv_cache_offset=cg.kv_cache_offset, fmha_block_tables=fp.block_tables if fp is not None else None,
+        )

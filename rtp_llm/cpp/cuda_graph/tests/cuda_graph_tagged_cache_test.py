@@ -1527,13 +1527,11 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
             self.assertEqual(model.events[-1], ("replay", 1 if batch == 1 else 4))
 
     def test_prepare_sync_policy_is_role_scoped(self) -> None:
-        # Run in a fresh process for each async environment: the production
-        # helper intentionally caches these startup switches. Observe the
-        # actual wait scopes, not elapsed time or unrelated copy synchronizations.
-        stream_async = any(
-            os.environ.get(name) == "1"
-            for name in ("RTP_LLM_STREAM_ASYNC", "RTP_LLM_MTP_ASYNC_PREPARE")
-        )
+        # Observe the actual wait scopes (not elapsed time) for both replay-prep policies.
+        for stream_async in (False, True):
+            self._check_prepare_sync_policy(stream_async)
+
+    def _check_prepare_sync_policy(self, stream_async: bool) -> None:
         for role in ("decode", "target_verify", "embedding", "generation"):
             runner = CudaGraphRunner()
             if role in ("decode", "target_verify"):
@@ -1546,6 +1544,7 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                     GROUP_TAGS,
                     role == "target_verify",
                     2 if role == "target_verify" else 1,
+                    stream_async_replay_prep=stream_async,
                 )
                 inputs = (
                     _build_target_verify_inputs(
@@ -1569,6 +1568,7 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                         HIDDEN_SIZE,
                         GROUP_TAGS,
                         0,
+                        stream_async_replay_prep=stream_async,
                     )
                 else:
                     runner.init_prefill(
@@ -1579,13 +1579,14 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                         [4],
                         HIDDEN_SIZE,
                         GROUP_TAGS,
+                        stream_async_replay_prep=stream_async,
                     )
                 inputs = _build_prefill_inputs(
                     GROUP_TAGS, {"full": 1, "aux": 2}, seq_len=[2, 2]
                 )
 
             for skip_sync in (False, True):
-                with self.subTest(role=role, skip_sync=skip_sync):
+                with self.subTest(role=role, skip_sync=skip_sync, stream_async=stream_async):
                     with torch.profiler.profile(
                         activities=[torch.profiler.ProfilerActivity.CPU]
                     ) as prof:
@@ -1594,9 +1595,10 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                         )
                     scopes = {event.key for event in prof.key_averages()}
                     prefix = "cuda_graph.prepareAttentionInputs("
+                    # Legacy host-mirror / embedding roles always wait on forward_event_.
                     self.assertEqual(
                         prefix + "wait_forward_event)" in scopes,
-                        role != "generation" and (not skip_sync or not stream_async),
+                        role != "generation",
                     )
                     for event in (
                         "generation_prefill_wait_staging_event)",
@@ -2769,6 +2771,47 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                         )
                     else:
                         self.assertIsNone(partial)
+
+    def test_mtp_draft_prefill_ignores_default_160_1_and_filters_invalid_tiers(self) -> None:
+        class _Probe:
+            def __init__(self) -> None:
+                self.captured_shapes: set[tuple[int, int]] = set()
+            def cuda_graph_draft_prefill_uses_request_lanes(self) -> bool:
+                return True
+            def prepare_fmha_impl(self, inputs, is_cuda_graph: bool = False):
+                return None
+            def forward(self, inputs, fmha_impl=None) -> PyModelOutputs:
+                rows = int(inputs.input_ids.numel())
+                batch = int(get_primary_attention_inputs(inputs).input_lengths_device.numel())
+                if torch.cuda.is_current_stream_capturing():
+                    self.captured_shapes.add((rows, batch))
+                return PyModelOutputs(inputs.input_hiddens[:, :HIDDEN_SIZE])
+
+        def _make_in(lengths: list[int]) -> PyModelInputs:
+            inp = _build_prefill_inputs(["full"], {"full": 1}, lengths)
+            inp.attention_inputs = get_primary_attention_inputs(inp)
+            inp.combo_position_ids = torch.arange(sum(lengths), dtype=torch.int32, device="cuda")
+            return inp
+
+        default_lens = list(range(1, 161))
+        probe_32, runner_32 = _Probe(), CudaGraphRunner()
+        runner_32.init_mtp_draft_prefill(probe_32, 32, HIDDEN_SIZE, 4, 1, default_lens)
+        self.assertEqual(probe_32.captured_shapes, {(4 * b, b) for b in range(1, 33)})
+        self.assertTrue(runner_32.canRun(_make_in([4])))
+        self.assertEqual(runner_32.getCurrentRealGraphSize(), 4)
+        self.assertTrue(runner_32.canRun(_make_in([4] * 32)))
+        self.assertFalse(runner_32.canRun(_make_in([4] * 33)))
+
+        probe_64 = _Probe()
+        CudaGraphRunner().init_mtp_draft_prefill(probe_64, 64, HIDDEN_SIZE, 4, 1, default_lens)
+        self.assertEqual(probe_64.captured_shapes, {(4 * b, b) for b in range(1, 65)})
+
+        probe_tier, runner_tier = _Probe(), CudaGraphRunner()
+        runner_tier.init_mtp_draft_prefill(probe_tier, 4, HIDDEN_SIZE, 3, 1, [1, 2, 3, 5, 9, 15, 160])
+        self.assertEqual(probe_tier.captured_shapes, {(3, 1), (9, 3)})
+        self.assertTrue(runner_tier.canRun(_make_in([3, 3, 3])))
+        self.assertEqual(runner_tier.getCurrentRealGraphSize(), 9)
+        self.assertFalse(runner_tier.canRun(_make_in([3, 3, 3, 3])))
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
 #include "rtp_llm/models_py/bindings/core/Types.h"
@@ -112,6 +113,10 @@ public:
     const torch::Tensor& proposalLogitsBuffer() const {
         return proposal_logits_buffer_;
     }
+    bool canSkipAsyncPrepare(size_t batch_size, size_t tokens_per_bs) const override;
+    bool checkNanEnabled() const {
+        return check_nan_;
+    }
     void                                  releaseBuffers() override;
     std::optional<DSparkCapturedCapacity> capturedDSparkCapacity(int64_t batch) const override;
     torch::Tensor                         getMtpTargetHiddenStates(int64_t num_tokens) override;
@@ -160,9 +165,16 @@ private:
     bool          shouldCaptureHiddenStates(const GptModelInputs& inputs);
     ErrorInfo     discardHiddenStateCapture(const GptModelInputs& inputs, const std::string& reason);
 
-    // Methods absorbed from GptModel
-    torch::Tensor   computeLogits(const torch::Tensor& hidden, const torch::Tensor& output = {});
     torch::Tensor   tpSyncEmbeddingOrLogits(const torch::Tensor& input);
+    bool            supportsDistributedArgmax() const;
+    bool            shouldUseDistributedArgmax(const GptModelInputs& inputs) const;
+    torch::Tensor   gatherLocalLogitsToFullVocab(const torch::Tensor& local_logits);
+    bool            checkCommonDirectGraphReplay(const GptModelInputs& inputs, bool allow_linear_replay = false) const;
+    bool            buildDirectBlockTablesByTag(const GptModelInputs& inputs, int batch_size,
+                                                std::vector<std::pair<std::string, torch::Tensor>>& out_tables) const;
+    bool            buildDirectDecodeRequest(const GptModelInputs& inputs, int pos_factor, DirectGraphForwardRequest& out_req) const;
+    GptModelOutputs finalizeGraphModelOutputs(const PyModelOutputs& py_out, const GptModelInputs& inputs,
+                                              bool is_single_token_decode, bool is_draft_prefill);
     GptModelOutputs forwardPostLayers(torch::Tensor         hidden,
                                       const bool            has_context_request,
                                       const bool            need_all_logits,
@@ -171,11 +183,6 @@ private:
                                       const GptModelInputs& inputs,
                                       torch::Tensor         merged_eagle3_hidden,
                                       bool                  skip_final_layernorm = false);
-    // CP gather-last-hidden exit: `hidden` is already the lm_output_indexes-selected,
-    // post-final-layernorm rows produced by handleOutputsLastHidden, so this runs
-    // lm_head directly (no index_select, no final layernorm — matching the existing
-    // CP path's skip_final_layernorm=true) and returns the small [num_lm, hidden]
-    // both as hidden_states and all_hidden_states.
     GptModelOutputs forwardPostLayersLastHidden(torch::Tensor hidden, const GptModelInputs& inputs);
     void            holdInputsHostBuffers(const GptModelInputs& inputs);
     GraphBase*      selectGraphRunner(const torch_ext::PyAttentionInputs& attention_inputs) const;
@@ -190,6 +197,7 @@ private:
     const DSparkModelRole                           dspark_model_role_;
     const bool                                      track_cache_store_completion_;
     const bool                                      owns_py_model_;
+    const bool emit_bf16_logits_{false}, emit_bf16_target_verify_logits_{false}, distributed_argmax_enabled_{true};
     const size_t                                    layer_num_;
     const int64_t                                   pp_size_;
     const int64_t                                   hidden_size_;
@@ -202,6 +210,7 @@ private:
     bool                                            deferred_context_total_kv_length_{false};
     std::shared_ptr<KVCacheManager>                 cache_manager_;  // For cache_store access
     torch::Tensor                                   cp_mtp_last_hidden_states_;
+    bool                                            has_py_mtp_target_hidden_getter_ = false;
     bool                                            has_py_mtp_last_hidden_getter_ = false;
     torch::Tensor                                   residual_scale_fp32_;
     torch::Tensor                                   residual_scale_;
@@ -220,17 +229,20 @@ private:
     int                                dspark_capacity_query_width_{0};
     std::vector<DSparkCudaGraphBudget> dspark_graph_budgets_;
     std::vector<DSparkBudgetGraph>     dspark_budget_graphs_;
-    py::object                 py_model_;
-    py::object                 py_forward_method_;
-    bool                       pooled_host_attention_lengths_ = false;
-    bool                       prepare_attention_in_forward_  = false;
-    bool                       use_host_multimodal_locs_      = false;
-    py::object                 held_attn_pyobj_;
+    py::object                         py_model_;
+    py::object                         py_forward_method_;
+    bool                               pooled_host_attention_lengths_ = false;
+    bool                               prepare_attention_in_forward_  = false;
+    bool                               use_host_multimodal_locs_      = false;
+    py::object                         held_attn_pyobj_;
+    py::object                         py_lm_head_module_;
     // Per-wrapper ownership, not the process-wide configuration request. Only
     // the normal main-generation wrapper can own this secondary runner.
     const bool                       owns_generation_prefill_cuda_graph_{false};
     bool                             enable_cuda_graph_{false};
     bool                             is_prefill_cuda_graph_mode_{false};
+    bool                             has_in_graph_draft_prefill_lm_head_{false};
+    int                              position_id_len_factor_{0};
     GenerationPrefillCudaGraphStatus generation_prefill_cuda_graph_init_status_{
         GenerationPrefillCudaGraphStatus::NOT_REQUESTED};
     bool use_spec_decoding_{false};
@@ -239,6 +251,7 @@ private:
     bool supports_micro_batch_{false};
     bool synchronize_moe_forward_{false};
     bool moe_forward_allows_graph_{true};
+    bool dynamic_decode_enabled_{false};
     bool check_nan_{false};
 
     kmonitor::MetricsReporterPtr hidden_state_capture_metrics_reporter_;
@@ -291,6 +304,9 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     dspark_model_role_(dspark_model_role),
     track_cache_store_completion_(track_cache_store_completion),
     owns_py_model_(params.owns_py_model),
+    emit_bf16_logits_(params.emit_bf16_logits),
+    emit_bf16_target_verify_logits_(params.emit_bf16_target_verify_logits),
+    distributed_argmax_enabled_(params.enable_distributed_argmax),
     layer_num_(params.weights.layers.size()),
     pp_size_(params.parallelism_config.pp_size),
     hidden_size_(params.hidden_size),
@@ -421,6 +437,35 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     init_resources.is_decode_role         = (params.parallelism_config.role_type == RoleType::DECODE);
     init_resources.max_context_batch_size = params.runtime_config.fifo_scheduler_config.max_context_batch_size;
 
+    if (const auto& lh = weights_.lm_head ? weights_.lm_head : params.weights.lm_head; lh && lh->kernel.defined()) {
+        int64_t max_rows = 0;
+        if (enable_cuda_graph_) {
+            const int64_t sp_n = params.sp_config.gen_num_per_cycle;
+            int tpr = dspark_model_role_ == DSparkModelRole::PROPOSE ? sp_n + (int)(!params.sp_config.sp_dspark_sample_from_anchor)
+                    : dspark_model_role_ == DSparkModelRole::COMMIT  ? sp_n + 1
+                    : (is_prefill_cuda_graph_mode && params.sp_config.type == SP_TYPE_NONE) ? params.max_seq_len
+                    : (params.sp_config.type != SP_TYPE_NONE && sp_n > 0 && (!params.model_id || is_prefill_cuda_graph_mode)) ? sp_n + 1 : 1;
+            max_rows = std::max<int64_t>(1, std::min<int64_t>(std::max(params.concurrency_config.concurrency_limit, 1), std::max<int64_t>(params.runtime_config.max_generate_batch_size, 1)) * std::max(1, tpr));
+            if (is_prefill_cuda_graph_mode && params.sp_config.type == SP_TYPE_NONE)
+                for (int plen : params.hw_kernel_config.prefill_capture_seq_lens) max_rows = std::max<int64_t>(max_rows, plen);
+        }
+        torch_ext::PyLmHeadInitParams lm_init;
+        lm_init.kernel                         = lh->kernel;
+        lm_init.scales                         = lh->scales;
+        lm_init.bias                           = lh->bias;
+        lm_init.d2t_map                        = weights_.d2t_map;
+        lm_init.output_vocab_size              = static_cast<int64_t>(description_.output_vocab_size);
+        lm_init.output_vocab_padded_size       = static_cast<int64_t>(description_.output_vocab_padded_size);
+        lm_init.tp_size                        = static_cast<int64_t>(device_props_.tp_size);
+        lm_init.tp_rank                        = static_cast<int64_t>(device_props_.tp_rank);
+        lm_init.lm_head_replicated             = false;
+        lm_init.emit_bf16_logits               = emit_bf16_logits_;
+        lm_init.emit_bf16_target_verify_logits = emit_bf16_target_verify_logits_;
+        lm_init.enable_distributed_argmax      = supportsDistributedArgmax();
+        lm_init.max_graph_logits_rows          = max_rows;
+        init_resources.lm_head_init_params.emplace(std::move(lm_init));
+    }
+
     py::object py_init_result;
     // Always initialize py_model_ so it can be used as fallback when CUDA graph cannot run
     py_model_ = py_instance;
@@ -442,6 +487,20 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         throw;
     }
     expert_balancer_.initialize(py_model_);
+    auto resolve_lm_head_module = [&]() {
+        if (py::hasattr(py_model_, "lm_head")) {
+            if (auto a = py_model_.attr("lm_head"); !a.is_none() && py::hasattr(a, "forward")) {
+                py_lm_head_module_ = a;
+                return;
+            }
+        }
+        if (init_resources.lm_head_init_params) {
+            py_lm_head_module_ = py::module_::import("rtp_llm.models_py.modules.base.common.lm_head")
+                                     .attr("LmHeadModule")
+                                     .attr("from_init_params")(*init_resources.lm_head_init_params);
+        }
+    };
+    resolve_lm_head_module();
     // Registration enables the handler; only batches with selected prefill rows invoke it.
     if (py::hasattr(py_model_, "custom_output_handler")) {
         initializeCustomOutput();
@@ -521,6 +580,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
             static_cast<size_t>(std::max(params.runtime_config.max_generate_batch_size, int64_t(1))));
         graph_params.prefill_capture_seq_lens   = params.hw_kernel_config.prefill_capture_seq_lens;
         graph_params.decode_capture_batch_sizes = params.hw_kernel_config.decode_capture_batch_sizes;
+        graph_params.stream_async_replay_prep   = params.stream_async_replay_prep;
         if (params.kv_cache_layer_layout.has_value()) {
             RTP_LLM_CHECK_WITH_INFO(cache_manager_ != nullptr, "cache-backed CUDA graph requires a cache manager");
             graph_params.kv_cache_group_tags = params.kv_cache_layer_layout->topology().groupTags();
@@ -596,6 +656,27 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         graph_params.kernel_block_table_width = params.kernel_block_table_width;
         RTP_LLM_CHECK_WITH_INFO(graph_params.kernel_block_table_width > 0,
                                 "CUDA graph requires Executor to provide a positive kernel block table width");
+        position_id_len_factor_ = graph_params.position_id_len_factor;
+
+#if USING_CUDA
+        const bool lm_ok = dspark_model_role_ == DSparkModelRole::NONE && params.hidden_state_capture_layer_ids.empty()
+                           && py_lm_head_module_ && !py_lm_head_module_.is_none() && py::hasattr(py_instance, "forward_with_head")
+                           && weights_.lm_head && weights_.lm_head->kernel.defined() && weights_.lm_head->kernel.is_cuda() && !custom_output_enabled_;
+        const bool sp_on = params.sp_config.type != SP_TYPE_NONE && params.sp_config.gen_num_per_cycle > 0;
+        const bool is_dd = lm_ok && sp_on && params.model_id > 0 && !is_prefill_cuda_graph_mode;
+        const bool is_dp = lm_ok && graph_params.role == CudaGraphRole::MTP_DRAFT_PREFILL && sp_on && params.model_id > 0 && is_prefill_cuda_graph_mode;
+        has_in_graph_draft_prefill_lm_head_ = is_dp;
+        graph_params.capture_in_graph_lm_head = is_dd || (lm_ok && !params.model_id && !is_prefill_cuda_graph_mode) || is_dp;
+        graph_params.in_graph_select_lm_output = is_dp;
+        graph_params.in_graph_emit_bf16_logits = emit_bf16_logits_ || (emit_bf16_target_verify_logits_ && graph_params.is_target_verify);
+        bool dist_ok = true;
+        if (lm_ok && py::hasattr(py_lm_head_module_, "supports_distributed_argmax")) {
+            auto a = py_lm_head_module_.attr("supports_distributed_argmax");
+            dist_ok = py::isinstance<py::bool_>(a) ? a.cast<bool>() : a().cast<bool>();
+        }
+        graph_params.in_graph_use_distributed_argmax = supportsDistributedArgmax() && dist_ok;
+        if (is_dd) graph_params.multi_step_draft_k_steps = params.multi_step_draft_k_steps;
+#endif
 
         if (use_dspark_budget_graphs) {
             // Scheduler admission uses max_generate_batch_size, independently
@@ -641,6 +722,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         auto py_initialize_method = py_instance.attr("initialize");
         try {
             py_init_result = py_initialize_method(init_resources);
+            resolve_lm_head_module();
             // Python initialization/JIT can take a different amount of time on
             // each EP/TP rank. Synchronize immediately before capture so every
             // rank enters graph-held collectives in the same order.
@@ -680,9 +762,8 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
             for (auto& graph : dspark_budget_graphs_) {
                 (void)graph.runner.release();
             }
-            RTP_LLM_LOG_ERROR("DSpARK CUDA graph capture failed with dirty device state; retaining captured budgets "
-                              "until process exit: %s",
-                              e.what());
+            (void)graph_runner_.release();
+            RTP_LLM_LOG_ERROR("CUDA graph initialization failed after capture began: %s", e.what());
             throw;
         } catch (const py::error_already_set& e) {
             RTP_LLM_LOG_ERROR("Python model initialize failed (cuda_graph branch):\n%s", e.what());
@@ -734,6 +815,10 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                 generation_prefill_cuda_graph_params.role                       = CudaGraphRole::GENERATION_PREFILL;
                 generation_prefill_cuda_graph_params.is_prefill_cuda_graph_mode = true;
                 generation_prefill_cuda_graph_params.is_target_verify           = false;
+                generation_prefill_cuda_graph_params.capture_in_graph_lm_head   = false;
+                generation_prefill_cuda_graph_params.in_graph_select_lm_output  = false;
+                generation_prefill_cuda_graph_params.in_graph_emit_bf16_logits = generation_prefill_cuda_graph_params.in_graph_use_distributed_argmax = false;
+                generation_prefill_cuda_graph_params.multi_step_draft_k_steps.clear();
                 generation_prefill_cuda_graph_params.num_tokens_per_bs          = 1;
                 generation_prefill_cuda_graph_params.request_max_seq_len        = params.max_seq_len;
                 generation_prefill_cuda_graph_params.max_seq_len =
@@ -821,7 +906,12 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         has_mtp_hidden_buffer_ = py_model_.attr("has_mtp_hidden_buffer")().cast<bool>();
     }
 
-    has_py_mtp_last_hidden_getter_ = py::hasattr(py_model_, "get_mtp_last_hidden_states");
+    if (py::hasattr(py_model_, "_dynamic_decode_enabled")) {
+        dynamic_decode_enabled_ = py::cast<bool>(py_model_.attr("_dynamic_decode_enabled"));
+    }
+
+    has_py_mtp_target_hidden_getter_ = py::hasattr(py_model_, "get_mtp_target_hidden_states");
+    has_py_mtp_last_hidden_getter_   = py::hasattr(py_model_, "get_mtp_last_hidden_states");
 
     // Speculative prefill CP needs every target rank to retain the complete
     // rank-local hidden sequence for the following draft prefill. The normal

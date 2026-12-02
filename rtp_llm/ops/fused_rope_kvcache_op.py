@@ -84,6 +84,7 @@ class FusedRopeAttnParams:
     context_total_kv_length: int
     decode_plan: bool
     attn_type: torch.dtype
+    prefix_lengths_device: Optional[torch.Tensor] = None
 
 
 class FusedRopeKVCachePrefillOpBase:

@@ -342,3 +342,40 @@ py_test(
     tags = ["RTX_5000_PRO_CU13"],
     exec_properties = {"gpu": "RTX_5000_PRO_CU13"},
 )
+
+cc_library(
+    name = "pywrapped_in_graph_lm_head_test_lib",
+    srcs = ["pywrapped_model_in_graph_lm_head_ext.cc"],
+    alwayslink = True,
+    copts = copts(),
+    deps = [
+        "//rtp_llm/cpp/cache",
+        "//rtp_llm/cpp/config:config_modules",
+        "//rtp_llm/cpp/models",
+        "//rtp_llm/cpp/utils:core_utils",
+        "//rtp_llm/models_py/bindings:op_defs",
+        "//rtp_llm/models_py/bindings/core:exec_ops_test_lib",
+        "//rtp_llm/models_py/bindings/cuda/ops:cuda_impl",
+        "//rtp_llm/models_py/bindings/cuda/ops:gpu_base",
+    ] + torch_deps(),
+)
+
+cc_binary(
+    name = "th_pywrapped_in_graph_lm_head_test",
+    deps = [":pywrapped_in_graph_lm_head_test_lib"],
+    linkshared = 1,
+)
+
+py_test(
+    name = "pywrapped_model_in_graph_lm_head_test",
+    srcs = ["pywrapped_model_in_graph_lm_head_test.py"],
+    data = [
+        ":th_pywrapped_in_graph_lm_head_test",
+        "//:rtp_compute_ops",
+        "//rtp_llm/libs:libth_transformer_config_so",
+    ],
+    deps = ["//rtp_llm:config", "//rtp_llm:device", "//rtp_llm:ops", "//rtp_llm:torch", "//rtp_llm/models_py:modules"],
+    env = {"TEST_USING_DEVICE": "CUDA"},
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)

@@ -4,7 +4,7 @@
 
 namespace rtp_llm {
 void CudaGraphRunner::replayDecode(int bs) {
-    replayGraph(bs);
+    replayGraph(static_cast<int64_t>(bs));
 }
 
 std::vector<int> CudaGraphRunner::getDecodeBatchSizesToCapture() {
@@ -50,18 +50,19 @@ std::vector<int> CudaGraphRunner::getDecodeBatchSizesToCapture() {
 }
 
 void CudaGraphRunner::captureDecodeOneBatchSize(int bs) {
-    captureOneGraphInstance(bs, "batch size");
+    captureOneGraphInstance(static_cast<int64_t>(bs), "batch size");
 }
 
 void CudaGraphRunner::captureDecode() {
     RTP_LLM_LOG_INFO("Capture Decode Start");
     // Pre-initialize all graph instances with keep_graph based on debug mode
     for (int bs : capture_range_) {
-        graph_instances_.try_emplace(bs, enable_cuda_graph_debug_mode_);
+        graph_instances_.try_emplace(static_cast<int64_t>(bs), shouldKeepRawCudaGraph());
     }
     int capture_range_size = capture_range_.size();
     for (int i = capture_range_size - 1; i >= 0; i--) {
-        int           bs = capture_range_[i];
+        int           bs  = capture_range_[i];
+        const int64_t key = static_cast<int64_t>(bs);
         PyModelInputs inputs;
         // Prepare common inputs using shared function
         prepareCaptureInputs(inputs, bs, bs * num_tokens_per_bs_);
@@ -69,26 +70,32 @@ void CudaGraphRunner::captureDecode() {
         // calculate context_total_kv_length
         int max_input_len  = inputs.attention_inputs.input_lengths.max().item<int>();
         int max_prefix_len = 0;
-        if (inputs.attention_inputs.prefix_lengths.defined() && inputs.attention_inputs.prefix_lengths.numel() > 0) {
+        if (inputs.attention_inputs.prefix_lengths.defined()
+            && inputs.attention_inputs.prefix_lengths.numel() > 0) {
             max_prefix_len = inputs.attention_inputs.prefix_lengths.max().item<int>();
         }
         inputs.attention_inputs.context_total_kv_length = bs * (max_input_len + max_prefix_len);
         // capture-specific metadata above was written after prepareCaptureInputs synchronized the tag map.
         refreshTaggedAttentionInputs(inputs);
 
-        graph_instances_[bs].mem_hold_ = createCaptureMemoryHold(inputs, bs * num_tokens_per_bs_);
-        graph_instances_[bs].mem_hold_.attn_pyobj_ =
-            prepareFmhaImpl(graph_instances_[bs].mem_hold_.py_model_inputs_, true);
-        graph_instances_[bs].mem_hold_.skip_host_block_table_mirror_d2h_ =
-            shouldSkipHostBlockTableMirrorD2H(graph_instances_[bs].mem_hold_.attn_pyobj_);
+        graph_instances_[key].mem_hold_ = createCaptureMemoryHold(inputs, bs * num_tokens_per_bs_);
+        graph_instances_[key].mem_hold_.attn_pyobj_ =
+            prepareFmhaImpl(graph_instances_[key].mem_hold_.py_model_inputs_, true);
+        graph_instances_[key].mem_hold_.requires_host_mirrors_ =
+            computeRequiresHostMirrors(graph_instances_[key].mem_hold_.attn_pyobj_);
         captureDecodeOneBatchSize(bs);
         cuda_graph::finish_capture_session();
-        replayAndSyncCheck(bs, "batch size");
+        replayAndSyncCheck(key, "batch size");
+        initDirectContinuation(graph_instances_[key].mem_hold_);
+        initDirectMultiToken(graph_instances_[key].mem_hold_);
         // Retain graph-owned buffers until the first replay is known complete.
         // A launch/synchronization failure must take the same fail-closed path
         // as a partially captured graph instead of deleting in-flight storage.
         capture_session_may_be_dirty_.store(false, std::memory_order_release);
         RTP_LLM_LOG_INFO("capture success for batch size: %d", bs);
+    }
+    if (!multi_step_draft_k_steps_.empty() && capture_in_graph_lm_head_) {
+        captureMultiStepDraftGraphs(multi_step_draft_k_steps_);
     }
     RTP_LLM_LOG_INFO("Capture Decode End");
 }

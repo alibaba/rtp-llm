@@ -1,6 +1,6 @@
 import logging
 from collections.abc import Mapping
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import torch
 from torch import nn
@@ -18,6 +18,7 @@ from rtp_llm.models_py.model_desc.hidden_state_capture import (
     CaptureContext,
 )
 from rtp_llm.models_py.modules import AttnImplFactory
+from rtp_llm.models_py.modules.base.common.lm_head import LmHeadModule
 from rtp_llm.models_py.modules.factory.attention.attn_factory import AttentionImpl
 from rtp_llm.ops.compute_ops import (
     KVCache,
@@ -54,6 +55,7 @@ class GptModelBase(nn.Module):
         self.vocab_size: int = config.vocab_size
 
         self.kv_cache: Optional[KVCache] = None
+        self.lm_head: Optional[LmHeadModule] = None
         self.device_type: DeviceType = get_device_type()
         self._mtp_aux_capture_layer_ids = tuple(
             config.capture_aux_hidden_layer_ids or ()
@@ -148,6 +150,10 @@ class GptModelBase(nn.Module):
 
     def initialize(self, init_resource: PyModelInitResources) -> bool:
         self.kv_cache = init_resource.kv_cache
+        if init_resource.lm_head_init_params is not None:
+            self.lm_head = LmHeadModule.from_init_params(
+                init_resource.lm_head_init_params
+            )
         if self.kv_cache is not None:
             num_layers = self.kv_cache.layer_count
             layer0_caches = (
@@ -379,3 +385,43 @@ class GptModelBase(nn.Module):
 
     def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:
         raise NotImplementedError("forward method must be implemented in subclass")
+
+    def forward_with_head(
+        self, inputs: PyModelInputs, fmha_impl: Any = None, *, out_logits: Optional[torch.Tensor] = None,
+        select_lm_output: bool = False, emit_bf16: Optional[bool] = None, use_distributed_argmax: bool = False,
+        compute_top1_token: bool = False, apply_d2t: bool = False,
+    ) -> PyModelOutputs:
+        outputs = self.forward(inputs, fmha_impl)
+        if self.lm_head is None or outputs.pp_intermediates:
+            return outputs
+        hidden = outputs.hidden_states
+        selected_hidden = torch.index_select(hidden, 0, inputs.lm_output_indexes.to(torch.long)) if select_lm_output else None
+        logits, token_ids, logits_are_sharded = self.lm_head.forward(
+            selected_hidden if selected_hidden is not None else hidden, out_logits=out_logits, emit_bf16=emit_bf16,
+            use_distributed_argmax=use_distributed_argmax, compute_top1_token=compute_top1_token, apply_d2t=apply_d2t,
+        )
+        outputs.logits, outputs.logits_are_sharded = logits, logits_are_sharded
+        if selected_hidden is not None:
+            outputs.selected_hidden_states = selected_hidden
+        if token_ids is not None:
+            outputs.token_ids = token_ids
+        return outputs
+
+    def forward_multi_step_draft(
+        self, inputs: PyModelInputs, fmha_impl: Any, k_steps: int, out_tokens: torch.Tensor,
+        advance_attention_fn: Callable[[], None], *, step_logits_buf: Optional[torch.Tensor] = None,
+        emit_bf16: Optional[bool] = None, use_distributed_argmax: bool = False,
+    ) -> PyModelOutputs:
+        bs, last_outputs = int(out_tokens.size(1)), None
+        for step in range(k_steps):
+            last_outputs = self.forward_with_head(
+                inputs, fmha_impl, out_logits=step_logits_buf, select_lm_output=False, emit_bf16=emit_bf16,
+                use_distributed_argmax=use_distributed_argmax, compute_top1_token=True, apply_d2t=True,
+            )
+            flat_tok = last_outputs.token_ids.reshape(bs).to(torch.int32).contiguous()
+            out_tokens[step].copy_(flat_tok)
+            if step + 1 < k_steps:
+                inputs.input_ids.copy_(flat_tok)
+                inputs.input_hiddens.copy_(last_outputs.hidden_states)
+                advance_attention_fn()
+        return PyModelOutputs(hidden_states=last_outputs.hidden_states if last_outputs is not None else torch.empty(0), token_ids=out_tokens)

@@ -392,6 +392,19 @@ cc_library(
 )
 
 cc_library(
+    name = "cuda_graph_direct_prepare",
+    srcs = ["cuda_graph_direct_prepare.cu"],
+    hdrs = ["cuda_graph_direct_prepare.h"],
+    deps = [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+        "//rtp_llm/cpp/utils:core_utils",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "mha_paged_attn_plan",
     srcs = ["mha_paged_attn_plan.cu"],
     hdrs = ["mha_paged_attn_plan.h"],

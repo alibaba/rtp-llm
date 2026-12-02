@@ -98,6 +98,23 @@ struct GptModelInitParams {
     bool accuracy_check_mode = false;
     EPLBConfig              eplb_config;
     QuantAlgo               quant_algo;
+
+    // Emit BF16 logits directly from quantized LM heads (FP8 / W4A8_MXFP4)
+    // when downstream sampling consumes raw logits without FP32 softmax.
+    bool emit_bf16_logits = false;
+    // Emit BF16 logits for TARGET_VERIFY CUDA graph replays when target FP32
+    // logits are disabled, while leaving prefill/eager logits in FP32.
+    bool emit_bf16_target_verify_logits = false;
+
+    // Distributed greedy argmax over TP-sharded logits (avoids a full-vocab AllGather). Executors that cannot
+    // consume GptModelOutputs::token_ids (e.g. the normal target model) turn it off.
+    bool enable_distributed_argmax = true;
+
+    // Stream-async replay-prep policy forwarded to CudaGraphRunner (see GraphParams::stream_async_replay_prep).
+    bool stream_async_replay_prep = false;
+
+    // Multi-step draft K counts to capture during decode CUDA graph warmup (empty disables multi-step draft graphs).
+    std::vector<int> multi_step_draft_k_steps;
 };
 
 enum GptModelInputIndex : size_t {
@@ -205,8 +222,9 @@ enum GptModelInputControlFlag : uint32_t {
     kControlPdSeparation        = 1u << 7,
     kControlOpaqueKvCacheStore  = 1u << 9,
     kControlShutdown            = 1u << 10,
-    kControlMiddleChunkOnly     = 1u << 11,
-    kControlDraftExtend         = 1u << 12,
+    kControlMiddleChunkOnly         = 1u << 11,
+    kControlDraftExtend             = 1u << 12,
+    kControlPreferDistributedArgmax = 1u << 13,
 };
 
 GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs);
@@ -214,7 +232,8 @@ torch::Tensor           makeModelInputShapeHintsTensor(const GptModelInputs& inp
 std::array<int64_t, 2>  decodeMtpHiddenStatesShape(int64_t total_numel, int64_t rows);
 std::vector<int64_t> decodeKvBlockTableShape(int64_t rank, int64_t group_num, int64_t batch_size, int64_t max_blocks);
 
-void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallelism_config);
+torch::Tensor reorderCacheRows(const torch::Tensor& tensor, const std::vector<int64_t>& rows, bool block_table);
+void          tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallelism_config);
 
 struct HiddenStateCaptureFatalState {
     bool        failed{false};
@@ -265,6 +284,10 @@ public:
     }
     /** Runs this model instance; a partitioned target executes only its local stage. */
     virtual GptModelOutputs forward(const GptModelInputs& inputs) = 0;
+    /** Returns true when async pre-gather/bookkeeping prepare can be skipped for a direct 0-GIL graph replay. */
+    virtual bool canSkipAsyncPrepare(size_t /*batch_size*/, size_t /*tokens_per_bs*/) const {
+        return false;
+    }
     /** Builds rank-local PP warmup activations from full model inputs, applying CP padding when enabled. */
     virtual PPIntermediateTensors      makePPWarmUpInputTensors(const GptModelInputs& inputs, bool enable_cp);
     virtual void                       releaseBuffers() {}
