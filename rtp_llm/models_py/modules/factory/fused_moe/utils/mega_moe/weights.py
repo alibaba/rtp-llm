@@ -41,7 +41,7 @@ def _interleave_stacked_up_gate(t: torch.Tensor, gran: int = 8) -> torch.Tensor:
     return result.squeeze(0) if squeeze_group_dim else result
 
 
-def transform_fp8_to_fp4_mega_weights(
+def prepare_fp8_as_fp4_mega_weights(
     cfg,
     w1_fp8: torch.Tensor,  # [E_local, N_out, K_in] float8_e4m3fn (gate projection)
     w1_scale: torch.Tensor,  # [E_local, N_out, K_in//128] float32
@@ -49,16 +49,12 @@ def transform_fp8_to_fp4_mega_weights(
     w2_scale: torch.Tensor,  # [E_local, K_out, K_in//128] float32
     w3_fp8: torch.Tensor,  # [E_local, N_out, K_in] float8_e4m3fn (up projection)
     w3_scale: torch.Tensor,  # [E_local, N_out, K_in//128] float32
-    *,
-    transform_name: str = "transform_weights_for_mega_moe",
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
     """Prepare weights from FP8 per-block format (GLM-5 checkpoint).
 
     Converts FP8 → BF16 → FP4 for the mega kernel.
     w1 = gate, w2 = down, w3 = up (following DeepSeek/GLM convention).
     """
-    import deep_gemm
-
     E, D, inter = cfg.n_local_experts, cfg.dim, cfg.moe_inter_dim
     gate, gate_sf = convert_fp8_moe_to_fp4_ue8m0(w1_fp8, w1_scale)
     del w1_fp8, w1_scale
@@ -75,10 +71,7 @@ def transform_fp8_to_fp4_mega_weights(
     del w2_fp8, w2_scale
     s2 = prepare_fp4_weight_scale_for_deepgemm(s2, D, inter, E)
     torch.cuda.empty_cache()
-    transformed = getattr(deep_gemm, transform_name)((w13, s13), (w2, s2))
-    del w13, s13, w2, s2
-    torch.cuda.empty_cache()
-    return transformed
+    return (w13, s13), (w2, s2)
 
 
 def transform_fp8_mega_weights(

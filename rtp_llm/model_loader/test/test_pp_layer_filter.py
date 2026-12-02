@@ -83,40 +83,30 @@ class FakeWeight:
 def make_eplb_loader(
     cfg,
     moe_layers,
-    *,
-    enabled=True,
     eplb_mode=EplbMode.EPLB,
     phy_exp_num=4,
+    local_world_size=1,
 ):
     """Exercise static placement and stage-local mapping without device I/O."""
     cfg.moe_layer_index = moe_layers
     cfg.expert_num = 2
     cfg.phy_exp_num = phy_exp_num
-    cfg.enable_eplb = enabled
+    cfg.enable_eplb = eplb_mode != EplbMode.NONE
     model_config = SimpleNamespace(
         task_type=TaskType.LANGUAGE_MODEL,
         compute_dtype=cfg.compute_dtype,
         num_layers=cfg.num_layers,
-        expert_num=cfg.expert_num,
         phy2log_path=None,
-        ckpt_path="unused-checkpoint",
-        eplb_config=SimpleNamespace(
-            balance_method="mix",
-            eplb_stats_window_size=2,
-            eplb_force_repack=0,
-            eplb_mode=eplb_mode,
-        ),
+        eplb_config=SimpleNamespace(eplb_mode=eplb_mode),
     )
     weights_info = MagicMock(
         is_attn_model=False,
         layer_range=cfg.layer_range,
         expert_num_=cfg.expert_num,
         phy_exp_num_=cfg.phy_exp_num,
-        ep_size=cfg.ep_size,
-        num_nodes=cfg.num_nodes,
+        ep_world_ranks=range(cfg.ep_size),
+        local_world_size=local_world_size,
         moe_layer_index_=moe_layers,
-        moe_style_=1 if moe_layers else 0,
-        enable_eplb_=enabled,
     )
 
     def load_config(**kwargs):
@@ -126,9 +116,7 @@ def make_eplb_loader(
 
     weights_info.create_load_config.side_effect = load_config
     device = SimpleNamespace(support_dio_load=False)
-    with patch(
-        "rtp_llm.model_loader.loader.CkptDatabase", return_value=cfg.database
-    ), patch("rtp_llm.device.get_current_device", return_value=device):
+    with patch("rtp_llm.device.get_current_device", return_value=device):
         return ModelLoader(
             model_config,
             weights_info,
@@ -154,7 +142,7 @@ class PPEplbLoadingTest(unittest.TestCase):
                 loader = make_eplb_loader(cfg, moe_layers)
                 self.assertEqual(loader._load_config.phy2log, [[0, 1, 0, 1]] * layers)
                 weights = ModelWeights(layers, "cpu", torch.float32)
-                loader._init_eplb_weight(weights, "cpu")
+                loader._init_expert_routing_tables(weights, "cpu")
                 self.assertEqual(
                     [i for i, row in enumerate(weights.weights) if W.log2phy in row],
                     expected,
@@ -172,10 +160,10 @@ class PPEplbLoadingTest(unittest.TestCase):
 
     def test_redundant_mapping_without_dynamic_balancer(self):
         cfg = make_load_config(8, range(4, 8))
-        loader = make_eplb_loader(cfg, [1, 3, 5, 7], enabled=False)
+        loader = make_eplb_loader(cfg, [1, 3, 5, 7], eplb_mode=EplbMode.NONE)
         self.assertEqual(loader._load_config.phy2log, [[0, 1, 0, 1]] * 8)
         weights = ModelWeights(8, "cpu", torch.float32)
-        loader._init_eplb_weight(weights, "cpu")
+        loader._init_expert_routing_tables(weights, "cpu")
         self.assertEqual(
             [i for i, row in enumerate(weights.weights) if W.log2phy in row], [5, 7]
         )
@@ -186,7 +174,7 @@ class PPEplbLoadingTest(unittest.TestCase):
         untouched = torch.tensor([99], dtype=torch.int32)
         for layer_id in (1, 3):
             weights.weights[layer_id][W.logic_expert_cnt] = untouched
-        loader._init_eplb_weight(weights, "cpu")
+        loader._init_expert_routing_tables(weights, "cpu")
         for layer_id in (1, 3):
             self.assertIs(weights.weights[layer_id][W.logic_expert_cnt], untouched)
             self.assertNotIn(W.log2phy, weights.weights[layer_id])
@@ -196,43 +184,32 @@ class PPEplbLoadingTest(unittest.TestCase):
                 torch.tensor([2, 2], dtype=torch.int32),
             )
 
-    def test_static_placement_uses_ep_node_count(self):
-        for ep_size, num_nodes in ((1, 1), (2, 1), (2, 2)):
-            with self.subTest(ep_size=ep_size, num_nodes=num_nodes):
+    def test_static_placement_uses_node_local_ep_ranks(self):
+        for ep, local, expected in (
+            (1, 1, [0, 1, 0, 1]),
+            (2, 2, [0, 1, 1, 0]),
+            (2, 1, [0, 0, 1, 1]),
+        ):
+            with self.subTest(ep=ep, local=local):
                 cfg = make_load_config(8, range(4, 8))
-                cfg.ep_size = ep_size
-                cfg.num_nodes = num_nodes
-                with patch.object(
-                    LoadConfig,
-                    "create_redundant_expert",
-                    wraps=LoadConfig.create_redundant_expert,
-                ) as static_placement:
-                    loader = make_eplb_loader(cfg, [1, 3, 5, 7])
-                self.assertEqual(
-                    static_placement.call_args.kwargs["num_nodes"], num_nodes
-                )
-                self.assertEqual(static_placement.call_args.kwargs["ep_size"], ep_size)
-                expected = LoadConfig.create_redundant_expert(
-                    layer_num=8,
-                    expert_num=2,
-                    phy_exp_num=4,
-                    ep_size=ep_size,
-                    num_nodes=num_nodes,
-                )
-                self.assertEqual(loader._load_config.phy2log, expected)
+                cfg.ep_size = ep
+                loader = make_eplb_loader(cfg, [1, 3, 5, 7], local_world_size=local)
+                self.assertEqual(loader.get_load_config().phy2log[4], expected)
 
-    def test_node_layout_guard_only_applies_to_redundant_placement(self):
+    def test_zero_redundancy_publishes_identity_only_for_eplb(self):
         for mode in (EplbMode.NONE, EplbMode.STATS, EplbMode.EPLB, EplbMode.ALL):
-            with self.subTest(eplb_mode=mode):
-                cfg = make_load_config(8, range(8))
-                cfg.ep_size = 1
-                cfg.num_nodes = 2
-                loader = make_eplb_loader(
-                    cfg, [1, 3, 5, 7], eplb_mode=mode, phy_exp_num=2
-                )
-                self.assertEqual(loader._load_config.phy2log, [[0, 1]] * 8)
-                with self.assertRaisesRegex(Exception, "ep_size 1.*num_nodes 2"):
-                    make_eplb_loader(cfg, [1, 3, 5, 7], eplb_mode=mode, phy_exp_num=4)
+            with self.subTest(mode=mode):
+                cfg = make_load_config(2, range(1, 2))
+                loader = make_eplb_loader(cfg, [0, 1], eplb_mode=mode, phy_exp_num=2)
+                weights = ModelWeights(2, "cpu", torch.float32)
+                loader._init_expert_routing_tables(weights, "cpu")
+                self.assertNotIn(W.log2phy, weights.weights[0])
+                if mode == EplbMode.NONE:
+                    self.assertIsNone(cfg.phy2log)
+                    self.assertNotIn(W.log2phy, weights.weights[1])
+                else:
+                    self.assertEqual(cfg.phy2log, [[0, 1], [0, 1]])
+                    self.assertEqual(weights.weights[1][W.log2phy].tolist(), [[0], [1]])
 
 
 EMBEDDING_NAMES = {W.embedding, W.positional_embedding}

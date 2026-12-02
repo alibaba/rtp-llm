@@ -439,6 +439,18 @@ class Dsv4MoeConfigTest(unittest.TestCase):
         ):
             FusedMoeFactory().create_fused_moe(runtime, {})
 
+    def test_physical_expert_count_reaches_v41_block_inputs(self):
+        from rtp_llm.models_py.model_desc.deepseek_v41_base_model import (
+            _args_from_model_config as v41_args,
+        )
+        from rtp_llm.models_py.modules.dsv41.transformer import _block_kwargs
+
+        model_config = self._load_minimal_model_config(1)
+        model_config.eplb_config.redundant_expert = 8
+        kwargs = _block_kwargs(0, v41_args(model_config), layer_weights={})
+        self.assertEqual(kwargs["n_routed_experts"], 16)
+        self.assertEqual(kwargs["n_physical_experts"], 24)
+
     def test_zero_routed_expert_width_fails_fast(self):
         model_config = self._load_minimal_model_config(0)
         model_config.moe_inter_size = 0

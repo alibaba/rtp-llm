@@ -83,13 +83,13 @@ def _exercise_migration(rank, world_size):
     reference = torch.stack(reference_parts, dim=1).sum(dim=1)
 
     with torch.inference_mode():
-        before = moe(x, routing_weights, ids, context).clone()
+        before = moe(x, routing_weights, ids, expert_load=context).clone()
         torch.testing.assert_close(before, reference, rtol=0.02, atol=0.02)
         warmup = torch.cuda.Stream()
         warmup.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(warmup):
             for _ in range(3):
-                moe(x, routing_weights, ids, context)
+                moe(x, routing_weights, ids, expert_load=context)
         torch.cuda.current_stream().wait_stream(warmup)
         torch.cuda.synchronize(device)
         if world_size > 1:
@@ -97,7 +97,7 @@ def _exercise_migration(rank, world_size):
         counts.zero_()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            captured = moe(x, routing_weights, ids, context)
+            captured = moe(x, routing_weights, ids, expert_load=context)
 
         # Change replica ownership and cycle the only source of expert 1.
         next_physical = torch.tensor([1, 0, 1, 1])
@@ -128,7 +128,7 @@ def _exercise_migration(rank, world_size):
         ]
         torch.testing.assert_close(counts, expected_counts.int(), rtol=0, atol=0)
         assert pointers == tuple(t.data_ptr() for t in stable_tensors)
-        eager = moe(x, routing_weights, ids, None)
+        eager = moe(x, routing_weights, ids)
         torch.testing.assert_close(eager, captured, rtol=0, atol=0)
 
 

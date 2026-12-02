@@ -47,6 +47,7 @@ class MegaMoeGatePackEquivTest(unittest.TestCase):
         dim: int = 512,
         experts: int = 256,
         topk: int = 6,
+        redundant_experts: int = 0,
     ):
         from rtp_llm.models_py.triton_kernels.moe.gate_fused import (
             fused_sqrtsoftplus_gate,
@@ -85,6 +86,30 @@ class MegaMoeGatePackEquivTest(unittest.TestCase):
                 route_scale=2.5,
             )
             kwargs["bias"] = bias
+
+        if redundant_experts:
+            device = x.device
+            logical = torch.arange(experts, device=device, dtype=torch.int32)
+            # Give row 1's first expert three copies so both gate variants
+            # exercise the third slot regardless of which experts they select.
+            replicated = (indices[1, 0] + logical[: redundant_experts - 1]) % experts
+            counts = torch.ones_like(logical)
+            counts[replicated] = 2
+            counts[replicated[0]] = 3
+            mapping = torch.full((experts, 3), -1, dtype=torch.int32, device=device)
+            mapping[:, 0] = (logical + 1) % experts
+            mapping[replicated, 1] = experts + logical[: redundant_experts - 1]
+            mapping[replicated[0], 2] = experts + redundant_experts - 1
+            ep_rank = 3
+            token = torch.arange(tokens, device=device).view(-1, 1)
+            replica = ((ep_rank + 23333 * token) & 0xFFFFFFFF) % counts[indices]
+            indices = mapping[indices, replica].long()
+            self.assertEqual(indices[1, 0].item(), experts + redundant_experts - 1)
+            kwargs.update(
+                logical_to_physical=mapping,
+                logical_count=counts,
+                ep_rank=ep_rank,
+            )
 
         ref = _make_buf(tokens, dim, topk)
         fused_pack_mega_moe_inputs_optimized(
@@ -246,6 +271,45 @@ class MegaMoeGatePackEquivTest(unittest.TestCase):
 
     def test_hash_small(self):
         self._check(tokens=19, hash_routing=True)
+
+    def test_redundant_experts_preserve_hash_and_score_weights(self):
+        for hash_routing in (False, True):
+            with self.subTest(hash_routing=hash_routing):
+                self._check(
+                    tokens=33,
+                    hash_routing=hash_routing,
+                    experts=384,
+                    redundant_experts=64,
+                )
+
+    def test_materialized_replica_mapping_preserves_shape_and_strides_of_sources(self):
+        from rtp_llm.models_py.triton_kernels.moe.expert_replica import map_route_ids
+
+        # Exercise views of the live EPLB tables and non-contiguous gate IDs.
+        layout = torch.tensor([[0, 1, 2], [3, 4, -1]], device="cuda").t()
+        counts = torch.tensor([2, 0, 2, 0, 1, 0], device="cuda")[::2]
+        ids = torch.tensor(
+            [[0, 1, -1], [1, 0, 2]], device="cuda", dtype=torch.int32
+        ).t()
+        phase = 0xFFFFFFFD
+        for logical, top_k in (
+            (ids, 2),
+            (ids.reshape(-1), 1),
+            (ids[0, 0], 1),
+            (ids[:0], 2),
+        ):
+            row = (
+                torch.arange(logical.numel(), device="cuda").reshape(logical.shape)
+                // top_k
+            )
+            valid_ids = logical.clamp_min(0).long()
+            replica = ((phase + 23333 * row) & 0xFFFFFFFF) % counts[valid_ids]
+            expected = torch.where(logical >= 0, layout[valid_ids, replica], -1).to(
+                logical.dtype
+            )
+            torch.testing.assert_close(
+                map_route_ids(logical, layout, counts, phase), expected
+            )
 
     def test_hash_large(self):
         self._check(tokens=257, hash_routing=True)

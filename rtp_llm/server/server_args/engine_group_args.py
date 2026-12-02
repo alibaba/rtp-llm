@@ -1,18 +1,4 @@
-import argparse
-
-from rtp_llm.server.server_args.util import str2bool
-
-
-def _non_negative_int(value: str) -> int:
-    try:
-        parsed = int(value)
-    except ValueError as error:
-        raise argparse.ArgumentTypeError(
-            "value must be a non-negative integer"
-        ) from error
-    if parsed < 0:
-        raise argparse.ArgumentTypeError("value must be a non-negative integer")
-    return parsed
+from rtp_llm.server.server_args.util import non_negative_int, str2bool
 
 
 def init_engine_group_args(parser, runtime_config):
@@ -58,7 +44,7 @@ def init_engine_group_args(parser, runtime_config):
         "--output_dispatcher_worker_count",
         env_name="OUTPUT_DISPATCHER_WORKER_COUNT",
         bind_to=(runtime_config, "output_dispatcher_worker_count"),
-        type=_non_negative_int,
+        type=non_negative_int,
         metavar="INT",
         default=0,
         help="输出分发器并行处理的 worker 数量，必须为非负整数，0 表示串行分发",

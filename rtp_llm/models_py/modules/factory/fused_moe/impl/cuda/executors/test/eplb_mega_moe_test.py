@@ -105,7 +105,7 @@ def _worker(rank, rendezvous, hash_routing):
             hash_routing=hash_routing,
         )
         state = moe.fused_moe.eplb_layer
-        assert not moe.fused_moe.supports_gate_pack
+        assert moe.fused_moe.supports_gate_pack
         pointers = tuple(
             t.data_ptr()
             for t in (*state.weights, state.logical_to_physical, state.logical_count)

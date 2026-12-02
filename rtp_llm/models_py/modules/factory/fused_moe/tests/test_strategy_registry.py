@@ -221,7 +221,6 @@ class StrategyRegistryDiagnosticsTest(unittest.TestCase):
                 "sys.modules",
                 {
                     "deep_gemm": SimpleNamespace(
-                        transform_weights_for_mega_moe_fused=MagicMock(),
                         transform_shared_expert_weights_for_mega_moe_fused=MagicMock(),
                     )
                 },

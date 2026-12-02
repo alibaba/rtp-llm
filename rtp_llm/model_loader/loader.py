@@ -27,7 +27,7 @@ from rtp_llm.model_loader.tensor_source import DatabaseTensorSource, TensorColle
 from rtp_llm.model_loader.weight_module import CustomAtomicWeight, WeightModule
 from rtp_llm.ops import EplbMode, TaskType, VitSeparation
 from rtp_llm.resident_weights import GLOBAL_SCOPE, RestoredTensor
-from rtp_llm.utils.database import BaseDatabase, CkptDatabase
+from rtp_llm.utils.database import BaseDatabase
 from rtp_llm.utils.model_weight import W, WeightStyle, identity
 from rtp_llm.utils.module_util import has_module
 from rtp_llm.utils.time_util import timer_wrapper
@@ -165,8 +165,7 @@ class ModelLoader:
 
         # load dynamic weight
         self._load_dynamic_weights(weights, device)
-        # load eplb weight
-        self._init_eplb_weight(weights, device)
+        self._init_expert_routing_tables(weights, device)
         return weights
 
     def load_lora_weights(self, adapter_name: str, lora_path: str, device: str = "cpu"):
@@ -936,7 +935,7 @@ class ModelLoader:
             else:
                 weights.set_layer_weight(item.scope, item.name, item.tensor)
         self._apply_loaded_shapes(weights)
-        self._init_eplb_weight(weights, device)
+        self._init_expert_routing_tables(weights, device)
         return weights
 
     def _apply_loaded_shapes(self, weight: ModelWeights):
@@ -991,58 +990,61 @@ class ModelLoader:
                 )
 
     def _create_expert_placement(self):
+        """Resolve the physical slots used for checkpoint loading and routing."""
         weights_info = self._weights_info
+        expert_num = weights_info.expert_num_
+        phy_exp_num = weights_info.phy_exp_num_
+        layer_num = self.model_config.num_layers
 
         logging.info(
-            "create expert placement: expert_num: %d, phy_exp_num: %d",
-            weights_info.expert_num_,
-            weights_info.phy_exp_num_,
+            "expert placement: expert_num: %d, phy_exp_num: %d",
+            expert_num,
+            phy_exp_num,
         )
+        phy2log = None
+        if self.model_config.phy2log_path:
+            phy2log = LoadConfig.load_phy2log(
+                self.model_config.phy2log_path, layer_num, expert_num, phy_exp_num
+            )
+        elif phy_exp_num > expert_num:
+            phy2log = LoadConfig.create_redundant_expert(
+                layer_num=layer_num,
+                expert_num=expert_num,
+                phy_exp_num=phy_exp_num,
+                ep_world_ranks=weights_info.ep_world_ranks,
+                local_world_size=weights_info.local_world_size,
+            )
+        elif expert_num and self.model_config.eplb_config.eplb_mode != EplbMode.NONE:
+            phy2log = [list(range(expert_num)) for _ in range(layer_num)]
+        return phy2log
 
-        # static expert placement info
-        phy2log_path = self.model_config.phy2log_path
-        return LoadConfig.create_redundant_expert(
-            layer_num=self.model_config.num_layers,
-            expert_num=self.model_config.expert_num,
-            ep_size=weights_info.ep_size,
-            num_nodes=weights_info.num_nodes,
-            phy_exp_num=weights_info.phy_exp_num_,
-            phy2log_path=phy2log_path,
-        )
-
-    def _init_eplb_weight(self, weight: ModelWeights, device: str):
+    def _init_expert_routing_tables(self, weight: ModelWeights, device: str):
         weights_info = self._weights_info
-        expert_num = self._load_config.expert_num
-        redundant_expert = self._load_config.phy_exp_num - expert_num
         phy2log = self._load_config.phy2log
 
-        balance_enabled = self.model_config.eplb_config.eplb_mode != EplbMode.NONE
-        if expert_num == 0 or (not balance_enabled and redundant_expert == 0):
-            logging.info("don't need to init eplb weight, skip...")
+        if phy2log is None:
+            logging.info("Skipping expert routing table initialization")
             return
 
-        moe_layer_index = [
-            layer_id
-            for layer_id in weights_info.moe_layer_index_
-            if layer_id in self._load_config.layer_range
-        ]
-        # init logic_expert_cnt and log2phy
-        for layer_id in moe_layer_index:
-            logic_expert_cnt = torch.zeros((expert_num,), dtype=torch.int32)
-            log2phy = torch.empty(
-                (expert_num, redundant_expert + 1), dtype=torch.int32
-            ).fill_(-1)
-            layer_phy2log = phy2log[layer_id]
+        expert_num = self._load_config.expert_num
+        redundant_expert = self._load_config.phy_exp_num - expert_num
+        for layer_id in weights_info.moe_layer_index_:
+            if layer_id not in self._load_config.layer_range:
+                continue
+            replica_counts = [0] * expert_num
+            log2phy = torch.full(
+                (expert_num, redundant_expert + 1), -1, dtype=torch.int32, device="cpu"
+            )
+            for physical_id, logical_id in enumerate(phy2log[layer_id]):
+                log2phy[logical_id, replica_counts[logical_id]] = physical_id
+                replica_counts[logical_id] += 1
 
-            for phy_exp_id, expert_id in enumerate(layer_phy2log):
-                cnt = logic_expert_cnt[expert_id]
-                log2phy[expert_id, cnt] = phy_exp_id
-                logic_expert_cnt[expert_id] += 1
-
-            weight.weights[layer_id][
-                W.logic_expert_cnt
-            ] = logic_expert_cnt.contiguous().to(device)
-            weight.weights[layer_id][W.log2phy] = log2phy.contiguous().to(device)
+            weight.set_layer_weight(
+                layer_id,
+                W.logic_expert_cnt,
+                torch.tensor(replica_counts, dtype=torch.int32, device=device),
+            )
+            weight.set_layer_weight(layer_id, W.log2phy, log2phy.to(device))
 
 
 def get_model_loader(

@@ -256,6 +256,7 @@ py_library(
         ":device",
         ":torch",
         ":utils",
+        "//rtp_llm/models_py/triton_kernels:moe",
     ] + select({
         "@//:using_cuda13_x86": [":deep_ep"],
         "@//:using_cuda13_arm": [":deep_ep"],

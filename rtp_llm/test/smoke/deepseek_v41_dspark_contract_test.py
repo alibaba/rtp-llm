@@ -10,7 +10,7 @@ from pathlib import Path
 from rtp_llm.test.smoke import deepseek_v41_contract_test as contract
 
 
-class DeepSeekV41DSparkContractTest(contract.DeepSeekV41ContractTest):
+class DSparkContractMixin:
     graph_target_verify = 1
     # Main represents multi-token verification with prefix/input lengths.
     graph_is_prefill = 1
@@ -134,6 +134,19 @@ class DeepSeekV41DSparkContractTest(contract.DeepSeekV41ContractTest):
                     self.assertEqual(content, reference["message"]["content"])
                     self.assertEqual(records, reference["logprobs"]["content"])
                 reference = choice
+
+
+class DeepSeekV41DSparkContractTest(
+    DSparkContractMixin, contract.DeepSeekV41ContractTest
+):
+    response_fixture = (
+        Path(__file__).parent / "data/model/deepseek_v41/dspark_ep4_responses.json"
+    )
+    startup_markers = (
+        *contract.DeepSeekV41ContractTest.startup_markers,
+        "expert_num: 384, phy_exp_num: 448",
+        "expert_num: 128, phy_exp_num: 192",
+    )
 
 
 if __name__ == "__main__":

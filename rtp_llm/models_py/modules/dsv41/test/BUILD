@@ -245,7 +245,6 @@ py_test(
 
 dsv4_sm100_py_test(
     name = "test_eplb_contract",
-    gpu_count = 0,
     tags = ["dsv41_cuda13"],
     deps = [
         "//rtp_llm:testlib",

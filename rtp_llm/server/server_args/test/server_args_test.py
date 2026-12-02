@@ -1149,6 +1149,33 @@ class DecodeGraphCapacityArgumentsTest(TestCase):
 class ServerArgsPyEnvConfigsTest(TestCase):
     """Test that environment variables and command line arguments are correctly set to py_env_configs structure."""
 
+    def test_redundant_expert_count_from_cli_and_environment(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        with patch.dict(os.environ, {"REDUNDANT_EXPERT": "64"}, clear=True):
+            self.assertEqual(setup_args([]).eplb_config.redundant_expert, 64)
+            for count in (0, 32):
+                config = setup_args(["--redundant_expert", str(count)])
+                self.assertEqual(config.eplb_config.redundant_expert, count)
+
+    def test_negative_redundant_expert_count_is_rejected(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        for env, args in (
+            ({}, ["--redundant_expert", "-1"]),
+            ({"REDUNDANT_EXPERT": "-1"}, None),
+            ({"REDUNDANT_EXPERT": "-1"}, ["--moe_strategy", "auto"]),
+        ):
+            with (
+                self.subTest(env=env, args=args),
+                patch.dict(os.environ, env, clear=True),
+                patch.object(sys, "argv", ["rtp_llm_server"]),
+                patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            ):
+                with self.assertRaises(SystemExit):
+                    setup_args(args)
+                self.assertIn("non-negative integer", stderr.getvalue())
+
     def test_vit_proxy_health_threshold_default_environment_and_cli(self):
         from rtp_llm.server.server_args import server_args
 

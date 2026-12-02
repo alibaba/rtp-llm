@@ -67,6 +67,12 @@ py_test(
     deps = ["//rtp_llm:eplb", ":torch"],
 )
 
+cuda13_sm100_py_test(
+    name = "runtime_mapping_test",
+    srcs = ["runtime_mapping_test.py", "runtime_test.py"],
+    deps = ["//rtp_llm:eplb", ":torch"],
+)
+
 py_test(
     name = "policy_larges_test",
     srcs = ["policy_larges_test.py", "policy_larges_reference.py", "policy_reference.py"],
