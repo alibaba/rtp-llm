@@ -216,7 +216,9 @@ class LegacyMQADispatchTest(unittest.TestCase):
 
         impl = sparse.SparseMlaImpl.__new__(sparse.SparseMlaImpl)
         impl.seq_size_per_block = 64
-        impl.fmha_params = SimpleNamespace(kvlen_d=lengths, expanded_seq_lens=lengths)
+        impl.fmha_params = SimpleNamespace(
+            kvlen_d=lengths, expanded_seq_lens=lengths, schedule_metadata=None
+        )
         with patch.dict("sys.modules", {"deep_gemm": restored_only}), patch.object(
             indexer_op, "deep_gemm", restored_only
         ), patch.object(indexer_op, "_paged_mqa_context_lens_dim", None), patch.object(
@@ -232,7 +234,7 @@ class LegacyMQADispatchTest(unittest.TestCase):
         impl_sm103 = sparse.SparseMlaImpl.__new__(sparse.SparseMlaImpl)
         impl_sm103.seq_size_per_block = 64
         impl_sm103.fmha_params = SimpleNamespace(
-            kvlen_d=lengths, expanded_seq_lens=lengths
+            kvlen_d=lengths, expanded_seq_lens=lengths, schedule_metadata=None
         )
         with patch.dict("sys.modules", {"deep_gemm": restored_only}), patch.object(
             indexer_op, "deep_gemm", restored_only
@@ -243,7 +245,7 @@ class LegacyMQADispatchTest(unittest.TestCase):
         ):
             # Must skip cleanly on SM103 even during graph replay (forbid_realloc=True).
             impl_sm103._refresh_paged_mqa_schedule_metadata(inputs, True)
-            self.assertFalse(hasattr(impl_sm103.fmha_params, "schedule_metadata"))
+            self.assertIsNone(impl_sm103.fmha_params.schedule_metadata)
 
 
 class _CountingDeepGemm:

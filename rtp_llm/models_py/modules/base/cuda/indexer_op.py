@@ -32,11 +32,11 @@ from rtp_llm.models_py.triton_kernels.legacy_fp8_indexer_score import (
 )
 
 
-def _query_num_heads(q: Any) -> Optional[int]:
-    ndim = getattr(q, "ndim", None)
-    if isinstance(ndim, int) and ndim < 2:
+def _query_num_heads(q: torch.Tensor) -> Optional[int]:
+    try:
+        return q.size(-2)
+    except IndexError:
         return None
-    return q.size(-2)
 
 
 def _fp8_mqa_logits_compat(q, *args, **kwargs):

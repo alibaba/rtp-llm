@@ -18,9 +18,13 @@ def _device_capability(device) -> Optional[Tuple[int, int]]:
 
 
 def has_restored_api(deep_gemm) -> bool:
-    return _ARM64 and callable(
-        getattr(deep_gemm, "get_legacy_paged_mqa_logits_metadata", None)
-    )
+    if not _ARM64 or deep_gemm is None:
+        return False
+    try:
+        getter = deep_gemm.get_legacy_paged_mqa_logits_metadata
+    except AttributeError:
+        return False
+    return callable(getter)
 
 
 def restored_support(
@@ -39,7 +43,12 @@ def restored_support(
 def group128_metadata(deep_gemm, device, block_kv):
     supported = restored_support(deep_gemm, device, block_kv=block_kv)
     if supported is None:
-        getter = getattr(deep_gemm, "get_paged_mqa_logits_metadata", None)
+        if deep_gemm is None:
+            return None
+        try:
+            getter = deep_gemm.get_paged_mqa_logits_metadata
+        except AttributeError:
+            return None
         return getter if callable(getter) else None
     if supported:
         return deep_gemm.get_legacy_paged_mqa_logits_metadata
