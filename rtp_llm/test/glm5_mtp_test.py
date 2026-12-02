@@ -161,6 +161,8 @@ class Glm5MtpTest(unittest.TestCase):
     def test_graph_wrapper_initialization_keeps_captured_offload_runtime(self):
         model = GenericMoeMTPModel.__new__(GenericMoeMTPModel)
         torch.nn.Module.__init__(model)
+        model.parallelism_config = SimpleNamespace(prefill_cp_config=None)
+        model._shares_offload_adapters = True
         model.max_generate_batch_size = 2
         model.config = SimpleNamespace(
             gen_num_per_cycle=3,
@@ -168,7 +170,12 @@ class Glm5MtpTest(unittest.TestCase):
                 [
                     SimpleNamespace(
                         tag="default",
-                        offload=SimpleNamespace(enabled=True, max_selected_rows=8, max_requests=2, runtime_group=None),
+                        offload=SimpleNamespace(
+                            enabled=True,
+                            max_selected_rows=8,
+                            max_requests=2,
+                            runtime_group=None,
+                        ),
                     )
                 ]
             ],
@@ -180,25 +187,26 @@ class Glm5MtpTest(unittest.TestCase):
             resident_planes=[torch.ones(9, 1, 8)],
             generations=torch.zeros(2, dtype=torch.int64),
         )
-        plan = SimpleNamespace(storage=storage)
-        model.offload_plans = {(0, "default"): plan}
+        runtime = SimpleNamespace(storages=(storage,))
+        plans = {(0, "default"): SimpleNamespace(runtime=runtime)}
+        model.offload_plans = plans
         cache = SimpleNamespace(
             layer_count=1,
             group_tags=["default"],
+            get_layer_cache_groups=lambda layer: [],
             get_offload_storage=lambda layer, tag: storage,
         )
-        resource = SimpleNamespace(kv_cache=cache)
+        resource = SimpleNamespace(
+            kv_cache=cache, is_speculative=True, is_decode_role=True
+        )
         model._offload_signature = (
             offload_plan_signature(cache, model.config.kv_cache_spec_descs),
             8,
         )
-        with patch(
-            "rtp_llm.models_py.model_desc.generic_moe.GenericMoeModel.initialize"
-        ) as rebuild:
+        for _ in range(2):
             self.assertTrue(model.initialize(resource))
-            self.assertTrue(model.initialize(resource))
-            rebuild.assert_not_called()
-        self.assertIs(model.offload_plans[0, "default"], plan)
+            self.assertIs(model.offload_plans, plans)
+            self.assertIs(model.offload_plans[0, "default"].runtime, runtime)
         replacement = SimpleNamespace(**vars(storage))
         replacement.resident_planes = [torch.zeros_like(storage.resident_planes[0])]
         cache.get_offload_storage = lambda layer, tag: replacement

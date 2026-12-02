@@ -50,6 +50,8 @@ def tensor_pb_to_torch(tensor_pb) -> Optional[torch.Tensor]:
 
 
 class EmbeddingEndpoint(object):
+    _CONNECT_TIMEOUT_SECONDS = 3
+
     def __init__(
         self,
         model_config,
@@ -233,6 +235,15 @@ class EmbeddingEndpoint(object):
             profile_trace_name=profile_config.get("profile_trace_name", ""),
         )
         try:
+            if channel.get_state() != grpc.ChannelConnectivity.READY:
+                try:
+                    await asyncio.wait_for(
+                        channel.channel_ready(), timeout=self._CONNECT_TIMEOUT_SECONDS
+                    )
+                except asyncio.TimeoutError as e:
+                    raise TimeoutError(
+                        f"Timed out connecting to embedding backend at {self.address}"
+                    ) from e
             response = await stub.embedding(request)
             if response.output_is_tensor:
                 tensor_pb = response.output_t
