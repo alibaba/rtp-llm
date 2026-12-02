@@ -66,7 +66,7 @@ class QsaMainMetadataTest(unittest.TestCase):
         fmha_validation.validate_qsa_before_side_write(owner, runtime, object(), source)
         plan = fmha_inputs._prepare_paged_inputs(owner, source, cache, selected)
         self.assertIs(plan.kv_lens, visible)
-        self.assertIsNone(owner._qsa_target_visible_lengths)
+        self.assertIsNone(owner._qsa_paged_visible_lengths)
         owner.attn_inputs.prefix_lengths.add_(1)
         owner.attn_inputs.prefix_lengths_device.copy_(owner.attn_inputs.prefix_lengths)
         fallback = fmha_inputs._prepare_paged_inputs(owner, source, cache, selected)
@@ -112,12 +112,12 @@ class QsaMainMetadataTest(unittest.TestCase):
             (owner.attn_inputs, 16, good.long()),
             (owner.attn_inputs, 16, good[:, :3]),
         ):
-            owner._qsa_target_visible_lengths = (foreign, tokens, visible)
+            owner._qsa_paged_visible_lengths = (foreign, tokens, visible)
             with self.assertRaisesRegex(
                 RuntimeError, "metadata owner/geometry changed"
             ):
                 fmha_inputs._prepare_paged_inputs(owner, source, cache, selected)
-            self.assertIsNone(owner._qsa_target_visible_lengths)
+            self.assertIsNone(owner._qsa_paged_visible_lengths)
             self.assertEqual(
                 int(cache.kv_cache_base.view(torch.uint8).count_nonzero()), 0
             )
@@ -133,7 +133,7 @@ class QsaMainMetadataTest(unittest.TestCase):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 visible = try_target_metadata(prefixes, 4, 4)[0]
-                owner._qsa_target_visible_lengths = (owner.attn_inputs, 16, visible)
+                owner._qsa_paged_visible_lengths = (owner.attn_inputs, 16, visible)
                 outputs.append(
                     fmha_inputs._prepare_paged_inputs(
                         owner, source, cache, selected

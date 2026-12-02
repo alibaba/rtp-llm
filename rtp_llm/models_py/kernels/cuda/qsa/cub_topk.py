@@ -21,6 +21,19 @@ _INITIALIZED_DEVICES = set()
 _LOGGER = logging.getLogger(__name__)
 
 _CUDA_SOURCE = Path(__file__).with_name("topk.cuh").read_text()
+_ORDERED_SOURCE = Path(__file__).with_name("ordered_decode.cu").read_text()
+_ORDERED_DEVICES = set()
+
+
+def _initialize_device(index):
+    _MODULE.qsa_cub_init()
+    _INITIALIZED_DEVICES.add(index)
+    try:
+        _MODULE.qsa_ordered_init()
+    except RuntimeError:
+        _LOGGER.warning("Qwen4 ordered Decode TopK unavailable", exc_info=True)
+    else:
+        _ORDERED_DEVICES.add(index)
 
 
 def is_supported(scores, lengths):
@@ -59,8 +72,7 @@ def _load_module(device):
             if index not in _INITIALIZED_DEVICES:
                 if torch.cuda.is_current_stream_capturing():
                     return None
-                _MODULE.qsa_cub_init()
-                _INITIALIZED_DEVICES.add(index)
+                _initialize_device(index)
         return _MODULE
     if _BUILD_FAILED:
         return None
@@ -81,20 +93,36 @@ def _load_module(device):
                     "-gencode=arch=compute_120,code=sm_120",
                 ]
                 identity = hashlib.sha256(
-                    (_CUDA_SOURCE + _TORCH_GIT + repr(flags)).encode()
+                    (_CUDA_SOURCE + _ORDERED_SOURCE + _TORCH_GIT + repr(flags)).encode()
                 ).hexdigest()[:16]
                 _MODULE = load_inline(
                     name="qwen4_qsa_topk_" + identity,
-                    cpp_sources="void qsa_cub_init(); void qsa_cub_topk(torch::Tensor scores, torch::Tensor lengths, torch::Tensor output, int64_t threads, bool finite_only, bool merge); void qsa_cub_topk_draft(torch::Tensor scores, torch::Tensor lengths, torch::Tensor output, torch::Tensor row_lengths, torch::Tensor cu);",
-                    cuda_sources=_CUDA_SOURCE,
-                    functions=["qsa_cub_init", "qsa_cub_topk", "qsa_cub_topk_draft"],
+                    cpp_sources="""
+                        void qsa_cub_init();
+                        void qsa_ordered_init();
+                        void qsa_cub_topk(torch::Tensor scores, torch::Tensor lengths,
+                                          torch::Tensor output, int64_t threads,
+                                          bool finite_only, bool merge);
+                        void qsa_cub_topk_draft(torch::Tensor scores, torch::Tensor lengths,
+                                                torch::Tensor output, torch::Tensor row_lengths,
+                                                torch::Tensor cu);
+                        void qsa_ordered_topk(torch::Tensor scores, torch::Tensor lengths,
+                                              torch::Tensor output);
+                    """,
+                    cuda_sources=_CUDA_SOURCE + _ORDERED_SOURCE,
+                    functions=[
+                        "qsa_cub_init",
+                        "qsa_cub_topk",
+                        "qsa_cub_topk_draft",
+                        "qsa_ordered_init",
+                        "qsa_ordered_topk",
+                    ],
                     extra_cflags=["-O2"],
                     extra_cuda_cflags=flags,
                     with_cuda=True,
                     verbose=False,
                 )
-                _MODULE.qsa_cub_init()
-                _INITIALIZED_DEVICES.add(torch.cuda.current_device())
+                _initialize_device(torch.cuda.current_device())
             except Exception:
                 _MODULE = None
                 _BUILD_FAILED = True
@@ -154,4 +182,32 @@ def try_cub_draft_qsa_tokens(scores, visible, row_lengths, cu):
         (scores.shape[0], 2051), device=scores.device, dtype=torch.int32
     )
     module.qsa_cub_topk_draft(scores, visible, output, row_lengths, cu)
+    return output
+
+
+def try_ordered_decode_qsa_tokens(scores, lengths):
+    if not (
+        scores.is_cuda
+        and torch.version.hip is None
+        and torch.version.git_version == _TORCH_GIT
+        and scores.ndim == 2
+        and scores.shape[0] in (2, 4, 8, 16)
+        and 512 <= scores.shape[1] <= 4096
+        and scores.dtype == torch.float32
+        and scores.is_contiguous()
+        and not scores.requires_grad
+        and lengths.shape == (scores.shape[0],)
+        and lengths.dtype == torch.int32
+        and lengths.is_contiguous()
+        and lengths.device == scores.device
+        and torch.cuda.get_device_capability(scores.device) == (12, 0)
+    ):
+        return None
+    module = _load_module(scores.device)
+    if module is None or scores.device.index not in _ORDERED_DEVICES:
+        return None
+    output = torch.empty(
+        (scores.shape[0], 2051), device=scores.device, dtype=torch.int32
+    )
+    module.qsa_ordered_topk(scores, lengths, output)
     return output

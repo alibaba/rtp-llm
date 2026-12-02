@@ -798,6 +798,53 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
             self.local_num_k_heads * 2 + self.local_num_v_heads,
             self.head_k_dim,
         )
+        ssm_states = self._get_ssm_states(kv_cache_tensor)
+        block_map = attn_inputs.kv_cache_kernel_block_id_device
+        lengths = attn_inputs.sequence_lengths_plus_1_device
+        if (
+            getattr(self, "_use_packed_decode", False)
+            and not is_target_verify
+            and not attn_inputs.is_prefill
+            and seq == 1
+            and batch in (2, 4, 8, 16)
+            and mixed_qkv.dtype == a.dtype == b.dtype == torch.bfloat16
+            and mixed_qkv.shape[2:] == (40, 128)
+            and mixed_qkv.stride()[-2:] == (128, 1)
+            and a.shape == b.shape == (batch, 24)
+            and a.stride(1) == b.stride(1) == 1
+            and ssm_states.dtype == torch.float32
+            and ssm_states.shape[1:] == (24, 128, 128)
+            and ssm_states.stride()[1:] == (16384, 128, 1)
+            and self.alog.is_contiguous()
+            and self.dt_bias.is_contiguous()
+            and block_map is not None
+            and block_map.ndim == 2
+            and block_map.shape[0] == batch
+            and block_map.stride(1) == 1
+            and block_map.dtype == torch.int32
+            and lengths is not None
+            and lengths.shape == (batch,)
+            and lengths.is_contiguous()
+            and lengths.dtype == torch.int32
+            and block_map.device == lengths.device == mixed_qkv.device
+        ):
+            from rtp_llm.models_py.triton_kernels.fla.packed_gdn import (
+                packed_gdn_decode,
+            )
+
+            return packed_gdn_decode(
+                mixed_qkv.view(batch, -1),
+                a,
+                b,
+                self.alog,
+                self.dt_bias,
+                ssm_states,
+                block_map,
+                lengths,
+                seq_size_per_block,
+                bv=8,
+            ).squeeze(1)
+
         query, key, value = torch.split(
             mixed_qkv,
             [
@@ -808,8 +855,6 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
             dim=2,
         )
 
-        ssm_states = self._get_ssm_states(kv_cache_tensor)
-        block_map = attn_inputs.kv_cache_kernel_block_id_device
         cache_entry = None
         # The state-index adapter resolves one recurrent transition per request.
         # Target verification advances multiple tokens and retains Triton.
@@ -1035,6 +1080,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         hw_kernel_config: Optional["HWKernelConfig"] = None,
         norm_activation: Optional[str] = None,
         linear_factory=None,
+        prefer_nk_layout: bool = False,
     ):
         super().__init__()
         self.linear_factory = linear_factory or LinearFactory
@@ -1071,12 +1117,19 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         if qkvz_is_bf16 and rocm_swizzle_enabled and not rocm_fused_layout_safe:
             _warn_qkvz_ba_swizzle_fallback(tuple(qkvz_w.shape), tuple(ba_w.shape))
 
+        use_nk = (
+            prefer_nk_layout
+            and not _is_rocm
+            and qkvz_is_bf16
+            and qkvz_w.dtype == ba_w.dtype == torch.bfloat16
+            and qkvz_w.is_cuda
+            and torch.cuda.get_device_capability(qkvz_w.device) == (12, 0)
+        )
         if self._qkvz_ba_fused:
             self._qkvz_size = qkvz_w.shape[1]
             self._ba_size = ba_w.shape[1]
-            if _is_rocm:
-                # ROCm: cat in [N, K] space then .t() to preserve column-major
-                # physical layout that hipb_mm / swizzle kernels expect.
+            if _is_rocm or use_nk:
+                # Keep [N, K] storage behind the logical [K, N] weight view.
                 fused_w = torch.cat([qkvz_w.t(), ba_w.t()], dim=0).t()
             else:
                 # CUDA: row-major contiguous buffer (cuBLAS compatible).
@@ -1128,12 +1181,19 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         self.decode_gdn = Qwen3NextGatedDeltaNetDecode(
             linear_attn_config, parallelism_config, weights
         )
+        self.decode_gdn._use_packed_decode = use_nk
         self.norm = RmsNormGated(
             weights[W.linear_attn_norm_w],
             eps=layernorm_eps,
             group_size=linear_attn_config.linear_value_head_dim,
             activation=norm_activation or "silu",
         )
+        if use_nk and weights.get(W.linear_attn_out_s) is None:
+            out_w = weights[W.linear_attn_out_w]
+            if out_w.dtype == torch.bfloat16 and not out_w.t().is_contiguous():
+                # Retain the tensor owner used by the weight manager.
+                with torch.inference_mode():
+                    out_w.set_(out_w.t().contiguous().t())
         self.out_proj = self.linear_factory.create_linear_from_weights(
             weights,
             W.linear_attn_out_w,
@@ -1410,6 +1470,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
 
 
 class Qwen3NextDecoderLayer(nn.Module):
+    _prefer_decode_gdn_nk = False
     _linear_factory = LinearFactory
     _moe_layer_cls = GenericMoeLayer
 
@@ -1439,6 +1500,11 @@ class Qwen3NextDecoderLayer(nn.Module):
                 attention_quant_config,
                 hw_kernel_config=hw_kernel_config,
                 linear_factory=self._linear_factory,
+                prefer_nk_layout=(
+                    self._prefer_decode_gdn_nk
+                    and getattr(config, "_qwen4_dense_storage", None) == "source_bf16"
+                    and str(parallelism_config.role_type).rsplit(".", 1)[-1] == "DECODE"
+                ),
                 # Qwen4-Exp gates this norm with `output_gate_type` (sigmoid);
                 # Qwen3-Next checkpoints leave it unset and keep silu.
                 norm_activation=getattr(config, "linear_attn_norm_activation", None),

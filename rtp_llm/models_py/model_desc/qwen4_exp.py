@@ -107,6 +107,41 @@ class Qwen4ExpAttention(Qwen3NextAttention):
         hw_kernel_config: Optional[HWKernelConfig] = None,
         layer_idx: int = 0,
     ) -> None:
+        projection_names = (W.attn_qkv_w, W.attn_gate_w, W.attn_o_w)
+        projections = tuple(weights.get(name) for name in projection_names)
+        if (
+            str(parallelism_config.role_type).rsplit(".", 1)[-1] == "DECODE"
+            and getattr(model_config, "enable_qwen4_qsa", False)
+            and not getattr(model_config, "is_mtp", False)
+            and getattr(model_config, "_qwen4_dense_storage", None) == "source_bf16"
+            and all(
+                weight is not None and weight.is_cuda and weight.dtype == torch.bfloat16
+                for weight in projections
+            )
+            and tuple(weight.shape for weight in projections)
+            == ((2560, 3584), (2560, 3072), (3072, 2560))
+            and all(
+                weights.get(name) is None
+                for name in (
+                    W.attn_qkv_s,
+                    W.attn_gate_s,
+                    W.attn_o_s,
+                    W.attn_qkv_b,
+                    W.attn_o_b,
+                )
+            )
+            and all(
+                weights.get(name + FP8_STORAGE_SCALE_SUFFIX) is None
+                for name in projection_names
+            )
+            and torch.cuda.get_device_capability(projections[0].device) == (12, 0)
+        ):
+            # Keep the checkpoint tensor owner and logical [K, N] shape. The
+            # transposed storage selects the BF16 TN GEMM.
+            with torch.inference_mode():
+                for projection in projections:
+                    if not projection.t().is_contiguous():
+                        projection.set_(projection.t().contiguous().t())
         super().__init__(
             attn_config,
             parallelism_config,
@@ -189,8 +224,18 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                 for name in ("project", "project_raw", "split_projected")
             )
         )
+        decode_graph = (
+            not getattr(self, "is_mtp_draft", False)
+            and not qsa_runtime.main_inputs.is_prefill
+            and getattr(qsa_runtime.main_inputs, "is_cuda_graph", False)
+            and type(self.qsa_indexer) is Qwen4ExpQSAIndexer
+        )
         raw_query = (
-            (bool(qsa_runtime.main_inputs.is_target_verify) or raw_draft)
+            (
+                bool(qsa_runtime.main_inputs.is_target_verify)
+                or raw_draft
+                or decode_graph
+            )
             and callable(getattr(self.qsa_indexer, "project_raw", None))
             and hidden_states.is_cuda
             and torch.version.hip is None
@@ -227,6 +272,7 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                 raw_keys,
                 indexer=self.qsa_indexer,
                 rope_config=self.qsa_rope_config,
+                **({"raw_query": True} if raw_query else {}),
             )
         if self.is_mtp_draft and bool(qsa_runtime.main_inputs.is_cuda_graph):
             return qsa_runtime.select_draft_graph_tokens(
@@ -415,7 +461,39 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                         self.gate,
                         self.qsa_indexer.qk_projection,
                     )
-                if prepared is None:
+                qkv = None
+                if (
+                    prepared is None
+                    and type(fmha_impl) is _sparse_gqa_backend.SparseGqaFmhaImpl
+                    and type(self.qsa_indexer) is Qwen4ExpQSAIndexer
+                    and not self.is_mtp_draft
+                    and not attention_inputs.is_prefill
+                    and not attention_inputs.is_target_verify
+                    and attention_inputs.is_cuda_graph
+                    and hidden_states.ndim == 2
+                    and hidden_states.shape[0] in (2, 4, 8, 16)
+                    and hidden_states.is_cuda
+                    and hidden_states.dtype == torch.bfloat16
+                    and torch.version.hip is None
+                    and torch.cuda.get_device_capability(hidden_states.device)
+                    == (12, 0)
+                ):
+                    main_stream = torch.cuda.current_stream(hidden_states.device)
+                    index_stream = fmha_impl.decode_aux_stream(hidden_states.device)
+                    index_stream.wait_stream(main_stream)
+                    try:
+                        with torch.cuda.stream(index_stream):
+                            selected = self._qsa_selected_indices(
+                                hidden_states, qsa_runtime
+                            )
+                        gate = self.gate(hidden_states)
+                        qkv = self.qkv_proj(hidden_states)
+                    finally:
+                        # On projection failure, side-cache rollback still has
+                        # to run after all indexer writes on the auxiliary stream.
+                        main_stream.wait_stream(index_stream)
+                    selected.record_stream(main_stream)
+                elif prepared is None:
                     gate = self.gate(hidden_states)
                     selected = self._qsa_selected_indices(hidden_states, qsa_runtime)
                 else:
@@ -454,7 +532,8 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                         all_reduce,
                     )
 
-                    qkv = self.qkv_proj(hidden_states)
+                    if qkv is None:
+                        qkv = self.qkv_proj(hidden_states)
                     norm_gate_forward = getattr(
                         fmha_impl, "forward_with_qk_norm_and_output_gate", None
                     )
@@ -505,6 +584,7 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
     ``input_layernorm`` / ``post_attention_layernorm``.
     """
 
+    _prefer_decode_gdn_nk = True
     _linear_factory = Qwen4LinearFactory
     _moe_layer_cls = Qwen4MoeLayer
 

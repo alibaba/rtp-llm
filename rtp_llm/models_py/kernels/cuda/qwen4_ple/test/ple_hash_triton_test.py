@@ -82,18 +82,22 @@ class PLEHashTritonTest(unittest.TestCase):
 
     def test_graph_reads_new_tokens_and_metadata(self):
         obj = self.module()
-        history = torch.randint(0, 248320, (3, 18), device="cuda")
-        self.call(obj, history, 16)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            actual = self.call(obj, history, 16)
-        for value in (0, 248044, 248319):
-            history.fill_(value)
-            obj.multipliers.add_(1)
-            obj.offsets.add_(17)
-            graph.replay()
-            torch.cuda.synchronize()
-            self.assertTrue(torch.equal(actual, self.reference(obj, history, 16)))
+        for seq in (1, 16):
+            with self.subTest(seq=seq):
+                history = torch.randint(0, 248320, (3, seq + 2), device="cuda")
+                self.call(obj, history, seq)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    actual = self.call(obj, history, seq)
+                for value in (0, 248044, 248319):
+                    history.fill_(value)
+                    obj.multipliers.add_(1)
+                    obj.offsets.add_(17)
+                    graph.replay()
+                    torch.cuda.synchronize()
+                    self.assertTrue(
+                        torch.equal(actual, self.reference(obj, history, seq))
+                    )
 
     def test_unsupported_keeps_original(self):
         obj = self.module()

@@ -41,6 +41,7 @@ def select_decode_tokens(
     *,
     indexer: Any,
     rope_config: Any,
+    raw_query: bool = False,
 ) -> torch.Tensor:
     """Write/score one ordinary text decode token per request.
 
@@ -133,8 +134,18 @@ def select_decode_tokens(
         prepared = try_prepare_decode_positions(
             sequence_lengths, position_ids, frequency, rope_config
         )
+    group_inputs = None
     if position_state is not None:
-        current_cos, current_sin = position_state.rope(rope_config)
+        if raw_query and frequency is not None:
+            group_inputs = position_state.group_rope_inputs(
+                rope_config, raw_keys.dtype, frequency=frequency
+            )
+        if group_inputs is None:
+            current_cos, current_sin = position_state.rope(rope_config)
+        else:
+            current_cos, current_sin = position_state.target_query_rope(
+                rope_config, frequency
+            )
     elif prepared is not None:
         (
             current_cos,
@@ -223,17 +234,34 @@ def select_decode_tokens(
         device=q.device,
     )
 
-    active = state_table.ne(0).any(dim=1) if self.main_inputs.is_s_padded else None
-
     if prepared is None:
         visible, compressed, _, block_starts = cached_query_geometry(
             self, sequence_lengths, 1, ratio
         )
         visible_token_lengths = visible.reshape(-1)
         compressed_lengths = compressed.reshape(-1)
-    if active is not None:
-        visible_token_lengths = torch.where(active, visible_token_lengths, 0)
-        compressed_lengths = torch.where(active, compressed_lengths, 0)
+    if self.main_inputs.is_s_padded:
+
+        def mask_side_lengths():
+            active = state_table.ne(0).any(dim=1)
+            return (
+                torch.where(active, visible_token_lengths, 0),
+                torch.where(active, compressed_lengths, 0),
+            )
+
+        if raw_query:
+            visible_token_lengths, compressed_lengths = cached_step_value(
+                self,
+                (
+                    "decode_side_padding",
+                    tensor_signature(state_table),
+                    tensor_signature(visible_token_lengths),
+                    tensor_signature(compressed_lengths),
+                ),
+                mask_side_lengths,
+            )
+        else:
+            visible_token_lengths, compressed_lengths = mask_side_lengths()
     compressed_capacity = int(kv_table.shape[1]) * kv_entries_per_block
     exceeds_capacity = host_max_compressed > compressed_capacity
     if exceeds_capacity:
@@ -273,7 +301,14 @@ def select_decode_tokens(
             device=raw_keys.device,
         )
     if position_state is not None:
-        rope_cos, rope_sin = position_state.rope(rope_config, group=True)
+        if group_inputs is None:
+            rope_cos, rope_sin = position_state.rope(rope_config, group=True)
+        else:
+            from rtp_llm.models_py.kernels.cuda.qsa.position_state import (
+                group_position_rope,
+            )
+
+            rope_cos, rope_sin = group_position_rope(*group_inputs)
         position_state.stage()
     fused_writer = True
     if fused_writer:
@@ -336,9 +371,24 @@ def select_decode_tokens(
             rope_is_token_aligned=True,
         )
 
-    rotated_q = apply_partial_rope(
-        q, current_cos.unsqueeze(1), current_sin.unsqueeze(1)
-    )
+    cosine, sine = current_cos.unsqueeze(1), current_sin.unsqueeze(1)
+    rotated_q = None
+    if raw_query:
+        from rtp_llm.models_py.kernels.cuda.qsa.indexer_norm_rope import (
+            try_indexer_norm_rope,
+        )
+
+        rotated_q = try_indexer_norm_rope(
+            q, cosine, sine, indexer.q_norm_gamma, indexer.norm_eps
+        )
+        if rotated_q is None:
+            from rtp_llm.models_py.modules.base.common.zero_centered_rms_norm import (
+                exact_head_rms_norm,
+            )
+
+            q = exact_head_rms_norm(q, indexer.q_norm_gamma, indexer.norm_eps)
+    if rotated_q is None:
+        rotated_q = apply_partial_rope(q, cosine, sine)
     get_weights = getattr(indexer, "score_weights", None)
     score_weights = get_weights(batch_size, q.device) if callable(get_weights) else None
     if score_weights is None:
@@ -364,6 +414,20 @@ def select_decode_tokens(
         validate_block_table=False,
         max_ctx_len=host_max_compressed,
     )
+    if (
+        graph_decode
+        and raw_query
+        and not self.is_mtp_draft
+        and ratio == 4
+        and token_budget == 2048
+    ):
+        from rtp_llm.models_py.kernels.cuda.qsa.cub_topk import (
+            try_ordered_decode_qsa_tokens,
+        )
+
+        ordered = try_ordered_decode_qsa_tokens(block_logits, visible_token_lengths)
+        if ordered is not None:
+            return ordered
     return select_qsa_paged_tokens(
         block_logits,
         visible_token_lengths,

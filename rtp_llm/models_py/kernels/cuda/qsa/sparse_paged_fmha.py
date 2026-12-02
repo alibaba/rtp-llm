@@ -113,6 +113,38 @@ def main_kv_scale_view(cache, scale, *, kv_heads, page_size):
 
 
 @triton.jit
+def _qsa_decode_physical_slots(
+    ids,
+    table,
+    lengths,
+    output,
+    WIDTH: tl.constexpr,
+    IDS_STRIDE: tl.constexpr,
+    TABLE_STRIDE_B: tl.constexpr,
+    TABLE_STRIDE_P: tl.constexpr,
+    LENS_STRIDE: tl.constexpr,
+    MAX_BLOCKS: tl.constexpr,
+    CACHE_BLOCKS: tl.constexpr,
+    PAGE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    batch = tl.program_id(0)
+    position = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    index = tl.load(ids + batch * IDS_STRIDE + position, position < WIDTH, other=-1)
+    length = tl.load(lengths + batch * LENS_STRIDE)
+    logical = index // PAGE
+    candidate = (position < WIDTH) & (index >= 0) & (index < length)
+    page = tl.load(
+        table + batch * TABLE_STRIDE_B + logical * TABLE_STRIDE_P,
+        candidate & (logical < MAX_BLOCKS),
+        other=0,
+    )
+    valid = candidate & (logical < MAX_BLOCKS) & (page > 0) & (page < CACHE_BLOCKS)
+    slot = tl.where(valid, page * PAGE + index % PAGE, -1)
+    tl.store(output + batch * WIDTH + position, slot, position < WIDTH)
+
+
+@triton.jit
 def _sparse_paged_online_split_kernel(
     q_ptr,
     cache_ptr,
@@ -142,6 +174,7 @@ def _sparse_paged_online_split_kernel(
     max_blocks,
     cache_blocks,
     HAS_COUNT: tl.constexpr,
+    HEAD_FIRST: tl.constexpr,
     FP8_CACHE: tl.constexpr,
     H_Q: tl.constexpr,
     H_KV: tl.constexpr,
@@ -153,10 +186,16 @@ def _sparse_paged_online_split_kernel(
     NUM_SPLITS: tl.constexpr,
     BLOCKS_PER_SPLIT: tl.constexpr,
 ):
-    batch = tl.program_id(1).to(tl.int64)
-    head = tl.program_id(2)
-    query = tl.program_id(0).to(tl.int64) // NUM_SPLITS
-    split = tl.program_id(0) % NUM_SPLITS
+    if HEAD_FIRST:
+        head = tl.program_id(0)
+        query_split = tl.program_id(1)
+        batch = tl.program_id(2).to(tl.int64)
+    else:
+        query_split = tl.program_id(0)
+        batch = tl.program_id(1).to(tl.int64)
+        head = tl.program_id(2)
+    query = query_split.to(tl.int64) // NUM_SPLITS
+    split = query_split % NUM_SPLITS
     kv_head = head // (H_Q // H_KV)
     rd = tl.arange(0, D)
     q = tl.load(
@@ -178,24 +217,29 @@ def _sparse_paged_online_split_kernel(
             BLOCKS_PER_SPLIT, tl.cdiv(count - split * BLOCK_K, NUM_SPLITS * BLOCK_K)
         ),
     )
-    for block in range(limit):
+    for block in tl.range(0, limit, loop_unroll_factor=2 if HEAD_FIRST else None):
         # Interleave chunks so a short valid prefix is not concentrated in
         # one partition when the selected tensor has a fixed wide capacity.
         offset = (block * NUM_SPLITS + split) * BLOCK_K + tl.arange(0, BLOCK_K)
         index = tl.load(row + offset, mask=offset < count, other=-1)
-        logical = index // PAGE_SIZE
-        candidate = (offset < count) & (index >= 0) & (index < kv_len)
-        physical = tl.load(
-            block_table_ptr + batch * stride_bt_b + logical * stride_bt_block,
-            mask=candidate & (logical < max_blocks),
-            other=0,
-        ).to(tl.int64)
-        valid = (
-            candidate
-            & (logical < max_blocks)
-            & (physical > 0)
-            & (physical < cache_blocks)
-        )
+        if HEAD_FIRST:
+            # The producer checked lengths, logical pages and physical page IDs.
+            physical = (index // PAGE_SIZE).to(tl.int64)
+            valid = (offset < count) & (index >= 0)
+        else:
+            logical = index // PAGE_SIZE
+            candidate = (offset < count) & (index >= 0) & (index < kv_len)
+            physical = tl.load(
+                block_table_ptr + batch * stride_bt_b + logical * stride_bt_block,
+                mask=candidate & (logical < max_blocks),
+                other=0,
+            ).to(tl.int64)
+            valid = (
+                candidate
+                & (logical < max_blocks)
+                & (physical > 0)
+                & (physical < cache_blocks)
+            )
         key_ptr = (
             cache_ptr
             + physical[:, None] * stride_cache_page
@@ -275,6 +319,58 @@ def _merge_sparse_paged_splits_kernel(
     tl.store(out_ptr + offset, out.to(out_ptr.dtype.element_ty))
 
 
+def supports_b2_decode_slots(
+    selected: torch.Tensor,
+    cache: torch.Tensor,
+    *,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    page_size: int,
+) -> bool:
+    return (
+        (q_heads, kv_heads, head_dim, page_size) == (12, 1, 256, 128)
+        and selected.shape == (2, 1, 2051)
+        and selected.dtype == torch.int32
+        and selected.is_contiguous()
+        and selected.is_cuda
+        and cache.dtype == torch.float8_e4m3fn
+        and cache.device == selected.device
+        and cache.shape[0] <= (2**31 - 1) // page_size
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability(selected.device) == (12, 0)
+    )
+
+
+def prepare_decode_physical_slots(
+    selected: torch.Tensor,
+    block_table: torch.Tensor,
+    kv_lens: torch.Tensor,
+    *,
+    cache_blocks: int,
+    page_size: int,
+) -> torch.Tensor:
+    """Resolve logical IDs for a validated single-query FP8 decode plan."""
+    width = selected.shape[-1]
+    slots = torch.empty_like(selected)
+    _qsa_decode_physical_slots[(selected.shape[0], triton.cdiv(width, 128))](
+        selected,
+        block_table,
+        kv_lens,
+        slots,
+        width,
+        selected.stride(0),
+        *block_table.stride(),
+        kv_lens.stride(0),
+        block_table.shape[1],
+        cache_blocks,
+        page_size,
+        128,
+        num_warps=4,
+    )
+    return slots
+
+
 def sparse_paged_gqa_attn(
     q: torch.Tensor,
     kv_cache: torch.Tensor,
@@ -292,6 +388,7 @@ def sparse_paged_gqa_attn(
     fp16_pv: bool = False,
     validate_selected: bool = True,
     _validated_plan=None,
+    _prepared_decode_slots: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Attend to request-local token indices in a paged main MHA cache.
 
@@ -539,7 +636,36 @@ def sparse_paged_gqa_attn(
             fp16_pv=fp16_pv,
         )
     if not grouped:
-        _sparse_paged_online_split_kernel[(query_len * splits, batch, q_heads)](
+        head_first = (
+            graph_capture
+            and (block_k, splits) == (64, 8)
+            and supports_b2_decode_slots(
+                selected,
+                kv_cache,
+                q_heads=q_heads,
+                kv_heads=kv_heads,
+                head_dim=head_dim,
+                page_size=page_size,
+            )
+        )
+        if head_first:
+            selected = (
+                _prepared_decode_slots
+                if _prepared_decode_slots is not None
+                else prepare_decode_physical_slots(
+                    selected,
+                    block_table,
+                    kv_lens,
+                    cache_blocks=cache_blocks,
+                    page_size=page_size,
+                )
+            )
+        grid = (
+            (q_heads, query_len * splits, batch)
+            if head_first
+            else (query_len * splits, batch, q_heads)
+        )
+        _sparse_paged_online_split_kernel[grid](
             q,
             kv_cache,
             scale_pointer,
@@ -557,6 +683,7 @@ def sparse_paged_gqa_attn(
             int(block_table.shape[1]),
             cache_blocks,
             HAS_COUNT=selected_has_count,
+            HEAD_FIRST=head_first,
             FP8_CACHE=scale_view is not None,
             H_Q=q_heads,
             H_KV=kv_heads,

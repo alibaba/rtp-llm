@@ -4,7 +4,11 @@ from unittest.mock import patch
 import torch
 
 import rtp_llm.models_py.kernels.cuda.qsa.grouped_sparse_paged_fmha as grouped
-from rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha import sparse_paged_gqa_attn
+from rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha import (
+    prepare_decode_physical_slots,
+    sparse_paged_gqa_attn,
+    supports_b2_decode_slots,
+)
 from rtp_llm.models_py.kernels.cuda.qsa.test.reference.sparse_paged import _reference
 
 
@@ -69,6 +73,41 @@ class GroupedFp8Test(unittest.TestCase):
                 q, cache.float() * scale.unsqueeze(-1), table, lengths, selected
             )
             torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+
+    def test_b2_slot_graph_refreshes_page_table_and_lengths(self):
+        q, cache, scale, table, lengths, selected = self.fixture(12, 1, 1)
+        q, table, lengths, selected = (
+            t[:2].contiguous() for t in (q, table, lengths, selected)
+        )
+        if not supports_b2_decode_slots(
+            selected, cache, q_heads=12, kv_heads=1, head_dim=256, page_size=128
+        ):
+            self.skipTest("B2 slot path requires SM120")
+        operands = (q, cache, scale, table, lengths, selected, 1)
+
+        self.run_grouped(*operands, graph_capture=True)
+        graph = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream()
+        with torch.cuda.graph(graph):
+            main = torch.cuda.current_stream()
+            stream.wait_stream(main)
+            with torch.cuda.stream(stream):
+                slots = prepare_decode_physical_slots(
+                    selected, table, lengths, cache_blocks=cache.shape[0], page_size=128
+                )
+            main.wait_stream(stream)
+            slots.record_stream(main)
+            actual = self.run_grouped(
+                *operands, graph_capture=True, _prepared_decode_slots=slots
+            )
+
+        for length in (3000, 97, 0):
+            lengths.fill_(length)
+            table.copy_(table.flip(-1))
+            selected.masked_fill_(selected >= length, -1)
+            graph.replay()
+            expected = self.run_grouped(*operands)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
     @staticmethod
     def fp64_reference(q, cache, scale, table, lengths, selected):
