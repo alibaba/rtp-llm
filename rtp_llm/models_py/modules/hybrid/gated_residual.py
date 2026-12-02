@@ -228,6 +228,13 @@ class GatedResidual(nn.Module):
             return None
         if self.inject is not None and inj_p is not None and inj_p.bias is not None:
             return None
+        for proj in (down_p, up_p, inj_p):
+            if proj is not None and getattr(proj, "role", None) not in (
+                None,
+                "DECODE",
+                "PDFUSION",
+            ):
+                return None
         w_down = (
             self.mix_down
             if down_p is None

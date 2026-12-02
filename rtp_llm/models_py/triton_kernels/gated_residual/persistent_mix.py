@@ -42,8 +42,9 @@ def _hc_mix_persistent_kernel(
     w_up_ptr,
     scale_up_ptr,
     w_inj_ptr,
+    t_partial_ptr,
     t_raw_ptr,
-    inj_raw_ptr,
+    inj_partial_ptr,
     out_ptr,
     inj_out_ptr,
     counters_ptr,
@@ -56,6 +57,7 @@ def _hc_mix_persistent_kernel(
     IS_DOWN_FP8: tl.constexpr,
     IS_UP_FP8: tl.constexpr,
     HAS_INJECT: tl.constexpr,
+    SPLIT_K: tl.constexpr,
     ROWS: tl.constexpr,
     HC: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -68,57 +70,51 @@ def _hc_mix_persistent_kernel(
     offs_m = tl.arange(0, ROWS)
     mask_m = offs_m < num_rows
 
-    # Phase 0: cooperatively zero accumulation buffers before barrier 0.
-    zero_span = ROWS * LOWRANK
-    offs_z = tl.arange(0, 256)
-    for z0 in range(pid * 256, zero_span, num_ctas * 256):
-        idx = z0 + offs_z
-        tl.store(t_raw_ptr + idx, 0.0, mask=idx < zero_span)
-    if HAS_INJECT and pid == 0:
-        offs_r16 = tl.arange(0, 16)
-        tl.store(inj_raw_ptr + offs_m[:, None] * 16 + offs_r16[None, :], 0.0)
-    _grid_barrier(counters_ptr + 0, num_ctas)
-
-    # Phase 1: mix_down projection across CTAs, then inject TensorCore dot on remaining CTAs.
+    # Phase 1: deterministic split-K mix_down + inject projections into partial buffers.
     offs_k = tl.arange(0, BLOCK_K)
     offs_n = tl.arange(0, BLOCK_N)
     n_blocks = tl.cdiv(LOWRANK, BLOCK_N)
     k_chunks = tl.cdiv(K, BLOCK_K)
-    total_tiles = n_blocks * k_chunks
+    total_tiles = n_blocks * SPLIT_K
     for tile in range(pid, total_tiles, num_ctas):
         nb = tile % n_blocks
-        kc = tile // n_blocks
+        sp = tile // n_blocks
         n = nb * BLOCK_N + offs_n
-        k = kc * BLOCK_K + offs_k
         mask_n = n < LOWRANK
-        xt = tl.load(
-            x_ptr + offs_m[:, None] * K + k[None, :],
-            mask=mask_m[:, None],
-            other=0.0,
-        )
-        if IS_DOWN_FP8:
-            w = (
-                tl.load(
-                    w_down_ptr.to(tl.pointer_type(tl.uint8)) + n[:, None] * K + k[None, :],
-                    mask=mask_n[:, None],
-                    other=0,
-                )
-                .to(tl.float8e4nv, bitcast=True)
-                .to(x_ptr.dtype.element_ty)
-            )
-        else:
-            w = tl.load(
-                w_down_ptr + n[:, None] * K + k[None, :],
-                mask=mask_n[:, None],
+        acc = tl.zeros((ROWS, BLOCK_N), dtype=tl.float32)
+        for kc in range(sp, k_chunks, SPLIT_K):
+            k = kc * BLOCK_K + offs_k
+            xt = tl.load(
+                x_ptr + offs_m[:, None] * K + k[None, :],
+                mask=mask_m[:, None],
                 other=0.0,
             )
-        acc = tl.dot(xt, tl.trans(w))
-        tl.atomic_add(
-            t_raw_ptr + offs_m[:, None] * LOWRANK + n[None, :],
+            if IS_DOWN_FP8:
+                w = (
+                    tl.load(
+                        w_down_ptr.to(tl.pointer_type(tl.uint8))
+                        + n[:, None] * K
+                        + k[None, :],
+                        mask=mask_n[:, None],
+                        other=0,
+                    )
+                    .to(tl.float8e4nv, bitcast=True)
+                    .to(x_ptr.dtype.element_ty)
+                )
+            else:
+                w = tl.load(
+                    w_down_ptr + n[:, None] * K + k[None, :],
+                    mask=mask_n[:, None],
+                    other=0.0,
+                )
+            acc = tl.dot(xt, tl.trans(w), acc)
+        tl.store(
+            t_partial_ptr
+            + sp * (ROWS * LOWRANK)
+            + offs_m[:, None] * LOWRANK
+            + n[None, :],
             acc,
             mask=mask_n[None, :],
-            sem="relaxed",
-            scope="gpu",
         )
 
     if HAS_INJECT:
@@ -127,45 +123,72 @@ def _hc_mix_persistent_kernel(
         inj_pid = (pid - start_pid + num_ctas) % num_ctas
         offs_h16 = tl.arange(0, 16)
         mask_h16 = offs_h16 < HC
-        for kc in range(inj_pid, k_chunks, num_ctas):
-            k = kc * BLOCK_K + offs_k
-            xt = tl.load(
-                x_ptr + offs_m[:, None] * K + k[None, :],
-                mask=mask_m[:, None],
-                other=0.0,
-            )
-            wi = tl.load(
-                w_inj_ptr + offs_h16[:, None] * K + k[None, :],
-                mask=mask_h16[:, None],
-                other=0.0,
-            )
-            iacc = tl.dot(xt, tl.trans(wi))
-            tl.atomic_add(
-                inj_raw_ptr + offs_m[:, None] * 16 + offs_h16[None, :],
+        for sp_inj in range(inj_pid, SPLIT_K, num_ctas):
+            iacc = tl.zeros((ROWS, 16), dtype=tl.float32)
+            for kc in range(sp_inj, k_chunks, SPLIT_K):
+                k = kc * BLOCK_K + offs_k
+                xt = tl.load(
+                    x_ptr + offs_m[:, None] * K + k[None, :],
+                    mask=mask_m[:, None],
+                    other=0.0,
+                )
+                wi = tl.load(
+                    w_inj_ptr + offs_h16[:, None] * K + k[None, :],
+                    mask=mask_h16[:, None],
+                    other=0.0,
+                )
+                iacc = tl.dot(xt, tl.trans(wi), iacc)
+            tl.store(
+                inj_partial_ptr
+                + sp_inj * (ROWS * 16)
+                + offs_m[:, None] * 16
+                + offs_h16[None, :],
                 iacc,
                 mask=mask_h16[None, :],
-                sem="relaxed",
-                scope="gpu",
             )
-    _grid_barrier(counters_ptr + 1, num_ctas)
+    _grid_barrier(counters_ptr + 0, num_ctas)
 
-    # Phase 2: inject gate store + mix_up + sigmoid*normed + 4-branch mean.
-    scale_d = tl.load(scale_down_ptr).to(tl.float32) if IS_DOWN_FP8 else 1.0
-    scale_u = tl.load(scale_up_ptr).to(tl.float32) if IS_UP_FP8 else 1.0
-
-    if HAS_INJECT and pid == 0:
-        offs_h = tl.arange(0, HC)
-        inj_logits = tl.load(
-            inj_raw_ptr + offs_m[:, None] * 16 + offs_h[None, :],
-            mask=mask_m[:, None],
-            other=0.0,
+    # Phase 1.5: deterministic fixed-order split-K reduction + inject gate store.
+    for nb in range(pid, n_blocks, num_ctas):
+        n = nb * BLOCK_N + offs_n
+        mask_n = n < LOWRANK
+        acc_red = tl.zeros((ROWS, BLOCK_N), dtype=tl.float32)
+        for sp_red in tl.static_range(SPLIT_K):
+            acc_red += tl.load(
+                t_partial_ptr
+                + sp_red * (ROWS * LOWRANK)
+                + offs_m[:, None] * LOWRANK
+                + n[None, :],
+                mask=mask_n[None, :],
+                other=0.0,
+            )
+        tl.store(
+            t_raw_ptr + offs_m[:, None] * LOWRANK + n[None, :],
+            acc_red,
+            mask=mask_n[None, :],
         )
+
+    if HAS_INJECT and pid == (n_blocks % num_ctas):
+        offs_h = tl.arange(0, HC)
+        inj_logits = tl.zeros((ROWS, HC), dtype=tl.float32)
+        for sp_inj_red in tl.static_range(SPLIT_K):
+            inj_logits += tl.load(
+                inj_partial_ptr
+                + sp_inj_red * (ROWS * 16)
+                + offs_m[:, None] * 16
+                + offs_h[None, :]
+            )
         inj_gate = (2.0 * tl.sigmoid(inj_logits * inv_hc)).to(out_ptr.dtype.element_ty)
         tl.store(
             inj_out_ptr + offs_m[:, None] * HC + offs_h[None, :],
             inj_gate,
             mask=mask_m[:, None],
         )
+    _grid_barrier(counters_ptr + 1, num_ctas)
+
+    # Phase 2: mix_up + sigmoid*normed + 4-branch mean.
+    scale_d = tl.load(scale_down_ptr).to(tl.float32) if IS_DOWN_FP8 else 1.0
+    scale_u = tl.load(scale_up_ptr).to(tl.float32) if IS_UP_FP8 else 1.0
 
     offs_j = tl.arange(0, BLOCK_J)
     offs_r = tl.arange(0, BLOCK_R)
@@ -344,14 +367,20 @@ def try_persistent_hc_mix(
     normed_2d = normed.reshape(rows, hc_hidden)
 
     num_ctas = torch.cuda.get_device_properties(device).multi_processor_count
+    split_k = min(16, hc_hidden // 256)
+    t_partial = torch.empty(
+        (split_k, rows_pad, lowrank), dtype=torch.float32, device=device
+    )
     t_raw = torch.empty((rows_pad, lowrank), dtype=torch.float32, device=device)
     has_inject = w_inj is not None
     if has_inject:
         # 16 columns required for tl.dot minimum N dimension.
-        inj_raw = torch.empty((rows_pad, 16), dtype=torch.float32, device=device)
+        inj_partial = torch.empty(
+            (split_k, rows_pad, 16), dtype=torch.float32, device=device
+        )
         inj_out = torch.empty((rows, hc_mult), dtype=normed.dtype, device=device)
     else:
-        inj_raw = t_raw
+        inj_partial = t_partial
         inj_out = normed_2d
     out = torch.empty((rows, hs), dtype=normed.dtype, device=device)
 
@@ -362,8 +391,9 @@ def try_persistent_hc_mix(
         w_up,
         scale_up if scale_up is not None else normed_2d,
         w_inj if w_inj is not None else normed_2d,
+        t_partial,
         t_raw,
-        inj_raw,
+        inj_partial,
         out,
         inj_out,
         counters,
@@ -376,6 +406,7 @@ def try_persistent_hc_mix(
         IS_DOWN_FP8=scale_down is not None,
         IS_UP_FP8=scale_up is not None,
         HAS_INJECT=has_inject,
+        SPLIT_K=split_k,
         ROWS=rows_pad,
         HC=hc_mult,
         BLOCK_N=32,
