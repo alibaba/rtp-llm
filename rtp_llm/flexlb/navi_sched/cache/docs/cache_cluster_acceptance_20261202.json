@@ -1,7 +1,7 @@
 {
   "schema": "navisched-cache-cluster-acceptance/v2",
   "status": "IN_PROGRESS",
-  "updated_at_unix": 1796242896,
+  "updated_at_unix": 1796244706,
   "requirements": {
     "site": "na61",
     "same_site_as_h3": true,
@@ -6821,5 +6821,130 @@
       "scope": "Application and container-IP filtered, 20-second KMon host-bucket averages. Native latency covers submit and wait for the entire batch, reported on its component operations. Missing hosts were excluded. Values are not per-request maxima or percentiles."
     },
     "decision": "Retain the running 15000 ms empty-snapshot wait and 5000 ms data RPC budget. Doubling the shared budget also doubled recovery delay when a listed node stopped replying. The multi-site single-request tail and a 1500-worker load remain unverified. A separate LIST cap would need multi-site per-request data, including slow valid responses."
+  },
+  "h3_resume_after_6259751": {
+    "previous_job": 6259751,
+    "previous_summary": {
+      "expected_samples": 50000,
+      "requested_gpu_cards": 1500,
+      "resumed": 6137,
+      "new_generated": 3640,
+      "recovered_from_oss": 6134,
+      "succeeded": 9777,
+      "failed": 1549,
+      "pending_samples": 38674,
+      "batch_status": "interrupted"
+    },
+    "previous_delivery": {
+      "written_count": 3659,
+      "pending_count": 0,
+      "status": "complete"
+    },
+    "previous_report_input_routes": {
+      "error": {
+        "ready": 1150,
+        "cpu_stage": 399
+      },
+      "success": {
+        "ready": 7349,
+        "cpu_stage": 2428
+      },
+      "pending": {
+        "ready": 29194,
+        "cpu_stage": 9480
+      }
+    },
+    "source": "189b41d2b2fa19b6df60f9ade363ac76924fdad2",
+    "image": 2104,
+    "retained_state_reuse": {
+      "existing_receipts_recognized": 16,
+      "pending_returned_missing": 32,
+      "writes": 0
+    },
+    "isolated_report": {
+      "bytes": 102619327,
+      "sha256_matches": true,
+      "parts": 13,
+      "part_calls": {
+        "1": 1,
+        "2": 1,
+        "3": 1,
+        "4": 2,
+        "5": 1,
+        "6": 1,
+        "7": 1,
+        "8": 1,
+        "9": 1,
+        "10": 1,
+        "11": 1,
+        "12": 1,
+        "13": 1
+      },
+      "complete_calls": 1,
+      "confirmed_lost_completion_reply": true,
+      "upload_wall_seconds": 268.785,
+      "temporary_canary_object_deleted": true,
+      "business_output_writes": 0
+    },
+    "regression_tests": 94,
+    "subtests": 27,
+    "runtime_cpu_actor_fixture": {
+      "ray_version": "2.58.0.4",
+      "cpu_slots": 4,
+      "rows": 25,
+      "unique": 25,
+      "first_result_was_direct": true,
+      "slow_source_saw_direct_result": true,
+      "fixture_used_business_source": false,
+      "H3_source_demand_guard": true,
+      "native_prediction_entrypoint": true,
+      "ray_commit": "3752cb7df1472ead360b1cee66f867404e1faec1"
+    },
+    "actual_omega_submission": {
+      "phase": "job_created",
+      "previous_workflow": 6259724,
+      "previous_job": 6259751,
+      "previous_status": "FAILED",
+      "workflow_instance": 6265158,
+      "submitted_at": "2026-12-03T04:39:38.778898+08:00",
+      "source": "189b41d2b2fa19b6df60f9ade363ac76924fdad2",
+      "image": 2104,
+      "requested_workers": 1500,
+      "scheduled_date_epoch_ms": 1796140800000,
+      "source_snapshot_and_output_root_reused": true,
+      "storage_nodes_before_submit": 10,
+      "published_h3_worker_host_ram_gib": 128,
+      "job": 6265171,
+      "instance_worker_host_ram_gib": 200,
+      "worker_memory_scope": "The workflow template showed 128 GiB. The launched instance arguments showed 200 GiB. Both refer to H3 host memory."
+    },
+    "scope": "Report transfer used a unique object in the existing canary namespace. CPU routing exercised production predict_native_records with a synthetic predictor and the exact running Ray build. GPU model execution and scale are measured on the acknowledged business instance.",
+    "storage_after_submission": {
+      "observed": "2026-12-02T20:48:31.370967+00:00",
+      "business_job": 6265171,
+      "sample_key_origin": 6259751,
+      "nodes": 10,
+      "successful_all_node_list_rounds": 32,
+      "metadata_replies": 320,
+      "p50_ms": 3.917,
+      "p95_ms": 6.652,
+      "max_ms": 8.437,
+      "business_mutations": 0,
+      "scope": "Independent read-only GIG probe from a NA61 cache container after the new H3 submission."
+    },
+    "previous_final_report": {
+      "oss_write_attempts": 6,
+      "last_outcome": "give_up: RequestError",
+      "observed_current_evaluation_bytes": 130989974,
+      "records_jsonl_present_at_check": false,
+      "scope": "The single PUT writer reported failure while its evaluation.json was visible. The multipart control verified a committed object after a deliberately lost completion acknowledgement."
+    },
+    "public_source_scope": "The published template pins this H3 source. The actor guard and routing test used the Ray commit returned by the previous production dashboard. The isolated predictor used no GPU.",
+    "initial_business_observation": {
+      "time": "2026-12-03T04:50:46.571432+08:00",
+      "head_ready": 1,
+      "worker_pods": 0,
+      "worker_ready": 0
+    }
   }
 }
