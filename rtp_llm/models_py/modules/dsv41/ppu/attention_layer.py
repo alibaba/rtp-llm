@@ -42,7 +42,10 @@ from rtp_llm.models_py.modules.dsv41.ppu import prefill_token_topk as _token_top
 from rtp_llm.models_py.modules.dsv41.ppu import ops as _step_ops
 from rtp_llm.models_py.modules.dsv41.ppu import packed_attention as _step_packed
 from rtp_llm.models_py.modules.dsv41.ppu import prefill as _step_prefill
-from rtp_llm.models_py.modules.dsv41.ppu.mega_attention import readonly_prefill_positions
+from rtp_llm.models_py.modules.dsv41.ppu.mega_attention import (
+    readonly_decode_positions,
+    readonly_prefill_positions,
+)
 from rtp_llm.models_py.modules.dsv41.ppu.topk import select_tokens
 from rtp_llm.models_py.modules.dsv41.ppu.attention import flash_mla_sparse_fwd_ppu
 from rtp_llm.models_py.modules.dsv41.ppu.rope import try_rotate_inplace as try_rope_
@@ -51,6 +54,9 @@ from rtp_llm.models_py.modules.dsv41.ppu.grouped_projection import (
     project_wo_a,
 )
 from rtp_llm.models_py.modules.dsv41.ppu.optimization_config import (
+    L20_SAIL_ALIGNMENT,
+    L20_SAIL_REFINEMENTS,
+    L20_SAIL_SWA_FUSION,
     enabled as optimization_enabled,
     env_value as optimization_env_value,
 )
@@ -61,6 +67,7 @@ from rtp_llm.models_py.modules.dsv41.ppu.native_cache_adapter import (
     _source_tensor_key,
 )
 from rtp_llm.models_py.modules.dsv41.ppu.prefill import (
+    _LocalProducerRotaryProof,
     _build_reference_workspace,
     _make_local_producer_rotary_proof,
     _produce_global,
@@ -78,6 +85,7 @@ from rtp_llm.models_py.modules.dsv41.ppu.packed_attention import (
     DEPENDENCY_ENV,
     FUSION_ENV,
     STREAMS_ENV,
+    _pool_reason,
     enabled,
     ordinary_eager_reason,
     prepare_packed_attention,
@@ -98,6 +106,8 @@ CP8_INDEXER_TILE_PREP_ENV = "RTP_V41_PPU_CP8_INDEXER_TILE_PREP"
 LOCAL_PREFILL_WORKSPACE_ENV = "RTP_V41_PPU_LOCAL_PREFILL_WORKSPACE"
 LOCAL_PREFILL_GROUPED_QO_ROPE_ENV = "RTP_V41_PPU_LOCAL_PREFILL_GROUPED_QO_ROPE"
 LOCAL_PREFILL_DENSE_PROJECTIONS_ENV = "RTP_V41_PPU_LOCAL_PREFILL_DENSE_PROJECTIONS"
+LOCAL_PREFILL_SAIL_TAIL_ENV = "RTP_V41_PPU_PREFILL_SAIL_TAIL"
+LOCAL_PREFILL_SAIL_TAIL_V2_ENV = "RTP_V41_PPU_PREFILL_SAIL_TAIL_V2"
 _CP8_DENSE_TOPK_BYTES = 1 << 30
 _OPTIMIZED_LATE_FOCUS_LAYERS = (16, 20, 20, 20, 21, 20, 22, 20)
 
@@ -122,6 +132,64 @@ def _local_prefill_dense_projections_enabled(state, cp, x, geometry, *, diagnost
         and (geometry.q_lora_rank, geometry.head_dim) == (1280, 512)
         and not torch.cuda.is_current_stream_capturing()
     )
+
+
+def _compact_l20_swa_rows(cache, prefixes, *, keep_tokens, window):
+    """Keep the replay suffix and every row written to an allocated SWA block."""
+    pool = cache.pools[20, "swa_kv"]
+    table = cache._verified_local_swa_write_table(pool)
+    if table is None:
+        return None
+    producer_rows, query_rows = [], []
+    offset = 0
+    for rid, (prefix, total) in enumerate(zip(prefixes, cache.lengths)):
+        start = total - keep_tokens
+        if prefix > start:
+            return None
+        first, last = prefix // pool.span, (total - 1) // pool.span
+        if last >= table.shape[1]:
+            return None
+        seen = set()
+        for column, block in enumerate(table[rid, first:last + 1].tolist(), first):
+            end = min(total, (column + 1) * pool.span)
+            if block == -1 and end <= total - window:
+                continue
+            if not 0 <= block < pool.tensor.shape[0] or block in seen:
+                return None
+            seen.add(block)
+            begin = max(prefix, column * pool.span, end - pool.entries)
+            if begin < start:
+                producer_rows.extend(range(offset + begin - prefix, offset + min(end, start) - prefix))
+        query_rows.extend(range(len(producer_rows), len(producer_rows) + keep_tokens))
+        producer_rows.extend(range(offset + start - prefix, offset + total - prefix))
+        offset += total - prefix
+    return (producer_rows, query_rows) if len(producer_rows) < offset else None
+
+
+def _pack_raw_prefill_swa(
+    attention, raw, freqs, *, fallback_row_stride=None, positions=None, source_rows=None,
+):
+    from rtp_llm.models_py.modules.dsv41.ppu.norm_store import try_norm_rope_pack_swa
+
+    if source_rows is not None:
+        packed = try_norm_rope_pack_swa(
+            raw, attention.kv_norm.weight, attention.kv_norm.variance_epsilon, freqs,
+            positions=positions, source_rows=source_rows,
+        )
+        if packed is not None:
+            return packed
+        freqs = freqs[positions[source_rows]]
+    packed = try_norm_rope_pack_swa(
+        raw, attention.kv_norm.weight, attention.kv_norm.variance_epsilon, freqs,
+    )
+    if packed is not None:
+        return packed
+    if fallback_row_stride is not None:
+        raw = torch.empty_strided(
+            raw.shape, (fallback_row_stride, 1), dtype=raw.dtype, device=raw.device,
+        ).copy_(raw)
+    normalized = attention.kv_norm(raw, allow_strided=True)
+    return attention.ops.encode_kv(_rope_tail(normalized, freqs), pool_tag="swa_kv")
 
 
 def _local_prefill_token_topk_enabled(state, cp, *, diagnostic=None, packed_plan=None):
@@ -1536,6 +1604,91 @@ class SharedPPUAttention(PPUAttentionProjections):
             and (mega is not None or sg_rope_positions is not None)
             else None
         )
+        def gather(value):
+            if cp is not None:
+                if cp.cp_size == 1:
+                    return _cp_restore_gathered_full_2d(value, cp)
+                shared.setdefault("current_row_gathers", []).append({
+                    "layer": self.layer_id, "local_rows": value.shape[0],
+                    "width": value.shape[1], "cp_size": cp.cp_size,
+                    "dtype": str(value.dtype), "local_bytes": value.numel() * value.element_size(),
+                    "gathered_logical_bytes": value.numel() * value.element_size() * cp.cp_size,
+                })
+                receive = getattr(cache, "gather_receive", None)
+                return cp_all_gather_full(value.contiguous(), cp, receive=receive)
+            return value
+
+        def publish_global(full_pos, full_req, real, producer_rows, proof=None):
+            values = gather(self.global_wkv(x))
+            scores = gather(self.global_wgate(x)) if self.global_wgate is not None else None
+            prefill_layout = None
+            if state.prefill and (cp is None or cp.gather_restore_positions is None):
+                prefill_layout = (state.query_prefixes, state.lengths)
+            producer_positions, producer_requests = full_pos[real], full_req[real]
+            if proof is not None and _valid_local_producer_rotary_proof(
+                proof, cache=cache, layer_id=self.layer_id, prefill_layout=prefill_layout,
+                positions=producer_rows[0], request_ids=producer_rows[1],
+            ):
+                producer_positions, producer_requests = proof.positions, proof.request_ids
+            else:
+                proof = None
+            _produce_global(
+                ops=self.ops, layer=self._layer_weights(), geometry=g, freqs=frequency_table,
+                values=values[real], scores=scores[real] if scores is not None else None,
+                positions=producer_positions, request_ids=producer_requests, cache=cache,
+                layer_id=self.layer_id, append_starts=state.append_starts,
+                prefill_layout=prefill_layout,
+                **({"local_rotary_proof": proof} if proof is not None else {}),
+            )
+            shared.setdefault("global", {})[self.layer_id] = source_identity(cache, self.layer_id)
+
+        sail_l20 = (
+            query_rows is not None and cp is None and mega is not None
+            and self.compress_ratio == 1 and self.kv_source_layer_id == 20
+            and type(cache) is SharedNativeCache and enabled(LOCAL_PREFILL_SAIL_TAIL_ENV)
+            and is_ppu()
+        )
+        swa_projection_rows = None
+        swa_query_rows = query_rows
+        swa_host_producer_rows = None
+        if sail_l20:
+            full_pos, full_req, real = state.full_rows(cp)
+            sail_l20 = isinstance(real, slice) and real == slice(None)
+        sail_tail_v2 = sail_l20 and enabled(LOCAL_PREFILL_SAIL_TAIL_V2_ENV)
+        if sail_l20:
+            ranges = state._local_swa_stage_rows(cp, full_pos, full_req)
+            proof = None
+            if ranges is not None:
+                proof = _LocalProducerRotaryProof(
+                    cache, self.layer_id, full_pos, full_req,
+                    (_source_tensor_key(full_pos), _source_tensor_key(full_req)),
+                    tuple(state.query_prefixes), tuple(state.lengths), ranges,
+                    lambda positions=full_pos, requests=full_req: (
+                        state._local_swa_stage_rows(None, positions, requests) == ranges
+                    ),
+                )
+            publish_global(full_pos, full_req, real, (full_pos, full_req), proof)
+            compact_swa = _compact_l20_swa_rows(
+                cache, state.query_prefixes, keep_tokens=state.runtime.policy.keep_tokens,
+                window=g.window,
+            )
+            if compact_swa is not None:
+                from rtp_llm.models_py.modules.dsv41.fp8._v41_swa_metadata import _upload
+
+                producer_rows, query_rows_in_swa = compact_swa
+                swa_host_producer_rows = producer_rows
+                if len(producer_rows) == len(query_rows_in_swa):
+                    swa_projection_rows, swa_query_rows = query_rows, None
+                else:
+                    swa_projection_rows = _upload(producer_rows, x.device, torch.int64)
+                    swa_query_rows = _upload(query_rows_in_swa, x.device, torch.int64)
+        index_swa_input = (
+            sail_tail_v2 and isinstance(swa_projection_rows, torch.Tensor)
+            and swa_query_rows is not None and optimization_env_value(L20_SAIL_ALIGNMENT) == "1"
+        )
+        refine_swa_projection = index_swa_input and optimization_env_value(L20_SAIL_REFINEMENTS) == "1"
+        fuse_swa = refine_swa_projection and optimization_env_value(L20_SAIL_SWA_FUSION) == "1"
+        projection_input = x if swa_projection_rows is None or index_swa_input else x[swa_projection_rows]
         q_rope_positions = (
             sg_rope_positions[query_rows]
             if query_rows is not None and sg_rope_positions is not None else sg_rope_positions
@@ -1572,12 +1725,19 @@ class SharedPPUAttention(PPUAttentionProjections):
             (qr, q), kv = self.runtime.qkv_streams.run(x, query_branch, kv_branch)
         elif state.prefill or joined_projection or deferred_kv_norm:
             qr, q, kv, indexer_quantized_input = self.project_query_kv(
-                x, reuse_ptpc=True,
+                projection_input, reuse_ptpc=True,
                 fuse_qr_norm=bool(use_cp_workspace and cp.cp_size == 8),
                 prepare_indexer=bool(self.compress_ratio and self.is_index_source),
                 defer_kv_norm=deferred_kv_norm,
                 q_projector=mega.project_q if mega is not None else None,
-                **({"fused_qkv": True, "query_rows": query_rows} if dense_projections else {}),
+                **({
+                    "fused_qkv": True,
+                    "query_rows": swa_query_rows,
+                } if dense_projections else {}),
+                **({"split_retained_query": True} if sail_tail_v2 else {}),
+                **({"projection_rows": swa_projection_rows} if index_swa_input else {}),
+                **({"defer_split_kv_layout": True} if refine_swa_projection else {}),
+                **({"query_run_rows": state.runtime.policy.keep_tokens} if fuse_swa else {}),
             )
             projection_receipt = {
                 "layer": self.layer_id, "input_rows": x.shape[0],
@@ -1585,6 +1745,8 @@ class SharedPPUAttention(PPUAttentionProjections):
                 "joined": bool(getattr(self, "_last_local_prefill_qkv_joined", False)),
             }
             shared.setdefault("dense_projection_calls", []).append(projection_receipt)
+            if sail_tail_v2:
+                projection_receipt["qa_rows"] = self._last_local_prefill_qa_rows
             q = q.reshape(-1, g.n_heads, g.head_dim)
         else:
             qr, q = query_branch(x)
@@ -1610,6 +1772,8 @@ class SharedPPUAttention(PPUAttentionProjections):
             # been rotated. Ordinary K publication retains its existing order.
             if not deferred_kv_norm:
                 kv_freqs = frequency_table[positions] if freqs is None else freqs
+                if swa_projection_rows is not None:
+                    kv_freqs = kv_freqs[swa_projection_rows]
                 kv = _rope_tail(kv, kv_freqs)
             rope_backend = "mega_q_rope"
         elif deferred_kv_norm:
@@ -1661,20 +1825,6 @@ class SharedPPUAttention(PPUAttentionProjections):
         }
         state.shared.setdefault("n5_routes", []).append(route)
 
-        def gather(value):
-            if cp is not None:
-                if cp.cp_size == 1:
-                    return _cp_restore_gathered_full_2d(value, cp)
-                shared.setdefault("current_row_gathers", []).append({
-                    "layer": self.layer_id, "local_rows": value.shape[0],
-                    "width": value.shape[1], "cp_size": cp.cp_size,
-                    "dtype": str(value.dtype), "local_bytes": value.numel() * value.element_size(),
-                    "gathered_logical_bytes": value.numel() * value.element_size() * cp.cp_size,
-                })
-                receive = getattr(cache, "gather_receive", None)
-                return cp_all_gather_full(value.contiguous(), cp, receive=receive)
-            return value
-
         starts = cp_swa_replay_starts(cp)
         swa_starts = (
             {rid: state.query_prefixes[rid] + start for rid, start in enumerate(starts)}
@@ -1708,7 +1858,23 @@ class SharedPPUAttention(PPUAttentionProjections):
             diagnostic is None and not self.is_kv_source
             and getattr(state, "use_local_compact_rows", lambda context: False)(cp)
         )
-        if local_compact_rows:
+        indexed_swa_freqs = (
+            fuse_swa and deferred_kv_norm and frequency_table.shape[0] >= max(cache.lengths, default=0)
+            and _valid_local_producer_rotary_proof(
+                proof, cache=cache, layer_id=self.layer_id,
+                prefill_layout=(state.query_prefixes, state.lengths),
+                positions=full_pos, request_ids=full_req,
+            )
+        )
+        if swa_projection_rows is not None:
+            full_kv = swa_rows
+            full_swa_layout = full_pos, full_req, real
+            if not indexed_swa_freqs:
+                full_pos = full_pos[swa_projection_rows]
+            if not refine_swa_projection:
+                full_req = full_req[swa_projection_rows]
+            route["swa_rows_backend"] = "local_l20_compact"
+        elif local_compact_rows:
             # CP1 is local. The varlen helper's TP group may resolve to the
             # DP world, so reuse only its replay-only restore operation.
             full_kv = swa_rows.index_select(0, cp.unpad_restore)
@@ -1725,25 +1891,51 @@ class SharedPPUAttention(PPUAttentionProjections):
             full_pos, full_req, real = state.full_rows(cp)
         packed = full_kv[real]
         if deferred_kv_norm and not local_norm_swa:
-            from rtp_llm.models_py.modules.dsv41.ppu.norm_store import try_norm_rope_pack_swa
-
-            pack_freqs = frequency_table[full_pos[real]]
-            fused_packed = try_norm_rope_pack_swa(
-                packed, self.kv_norm.weight, self.kv_norm.variance_epsilon, pack_freqs,
+            # Without a split, Q-a projects every K row and its provider has
+            # already returned the expected raw layout.
+            fallback_row_stride = (
+                self.wq_a.weight.shape[0] + packed.shape[1]
+                if refine_swa_projection and projection_receipt["qa_rows"] < packed.shape[0]
+                else None
             )
-            if fused_packed is None:
-                normalized = self.kv_norm(packed, allow_strided=True)
-                fused_packed = self.ops.encode_kv(_rope_tail(normalized, pack_freqs), pool_tag="swa_kv")
-            packed = fused_packed
+            if indexed_swa_freqs:
+                packed = _pack_raw_prefill_swa(
+                    self, packed, frequency_table, fallback_row_stride=fallback_row_stride,
+                    positions=full_pos, source_rows=swa_projection_rows,
+                )
+            else:
+                pack_freqs = frequency_table[full_pos[real]]
+                packed = _pack_raw_prefill_swa(self, packed, pack_freqs, fallback_row_stride=fallback_row_stride)
         elif not (pack_local_swa or local_norm_swa):
             packed = self.ops.encode_kv(packed, pool_tag="swa_kv")
+        paged_swa = packed
+        compact_swa_staged = False
+        if (sail_tail_v2 and swa_host_producer_rows is not None and state.plan is not None
+                and proof is not None and optimization_env_value(L20_SAIL_ALIGNMENT) == "1"):
+            replay_offsets = cp_swa_replay_starts(state.plan.context)
+            if replay_offsets is not None:
+                replay_starts = tuple(prefix + start for prefix, start in zip(state.query_prefixes, replay_offsets))
+                compact_swa_staged = cache.try_stage_local_l20_swa(
+                    paged_swa, swa_host_producer_rows, replay_starts,
+                    proof=proof, prefill_layout=(state.query_prefixes, state.lengths),
+                )
+        if swa_projection_rows is not None:
+            # Keep the native writer's contiguous request ranges. Holes are
+            # outside both its write set and this compact attention's SWA floor.
+            full_pos, full_req, real = full_swa_layout
+            if not compact_swa_staged:
+                packed = paged_swa.new_zeros((full_pos.numel(), paged_swa.shape[1]))
+                if isinstance(swa_projection_rows, slice):
+                    packed[swa_projection_rows].copy_(paged_swa)
+                else:
+                    packed.index_copy_(0, swa_projection_rows, paged_swa)
         stage_positions, stage_requests = full_pos[real], full_req[real]
         stage_options = dict(
             retain_rows=plan is None, retain_prefix_tail=swa_starts is None,
             bounded_starts=(tuple(swa_starts.values()) if state.compacted and cp is state.context
                             and starts is not None and swa_starts is not None else None),
         )
-        local_ranges = _local_swa_stage_ranges(
+        local_ranges = None if compact_swa_staged else _local_swa_stage_ranges(
             state, cp, self.layer_id, full_pos, full_req, real, stage_positions, stage_requests, packed,
             packed_plan=plan, diagnostic=diagnostic, **stage_options,
         )
@@ -1753,39 +1945,17 @@ class SharedPPUAttention(PPUAttentionProjections):
             _make_local_producer_rotary_proof(
                 local_ranges, cache=cache, layer_id=self.layer_id,
                 prefixes=state.query_prefixes, lengths=state.lengths,
-            ) if self.is_kv_source and local_ranges is not None else None
+            ) if self.is_kv_source and not sail_l20 and local_ranges is not None else None
         )
-        cache.stage_swa(self.layer_id, stage_positions, stage_requests, packed, state.query_prefixes, **stage_options)
-        if self.is_kv_source:
-            values = gather(self.global_wkv(x))
-            scores = gather(self.global_wgate(x)) if self.global_wgate is not None else None
-            prefill_layout = None
-            if state.prefill and (cp is None or cp.gather_restore_positions is None):
-                prefill_layout = (state.query_prefixes, state.lengths)
-            source_options = {}
-            if local_rotary_proof is not None and _valid_local_producer_rotary_proof(
-                local_rotary_proof, cache=cache, layer_id=self.layer_id,
-                prefill_layout=prefill_layout, positions=stage_positions,
-                request_ids=stage_requests,
-            ):
-                producer_positions, producer_requests = stage_positions, stage_requests
-                source_options["local_rotary_proof"] = local_rotary_proof
-            else:
-                producer_positions, producer_requests = full_pos[real], full_req[real]
-            _produce_global(
-                ops=self.ops, layer=self._layer_weights(), geometry=g,
-                freqs=self.runtime.freqs_for(self.layer_id),
-                values=values[real], scores=scores[real] if scores is not None else None,
-                positions=producer_positions, request_ids=producer_requests, cache=cache,
-                layer_id=self.layer_id, append_starts=state.append_starts,
-                prefill_layout=prefill_layout, **source_options,
+        if not compact_swa_staged:
+            cache.stage_swa(self.layer_id, stage_positions, stage_requests, packed, state.query_prefixes, **stage_options)
+        if self.is_kv_source and not sail_l20:
+            publish_global(
+                full_pos, full_req, real, (stage_positions, stage_requests), local_rotary_proof,
             )
-            shared.setdefault("global", {})[self.layer_id] = source_identity(cache, self.layer_id)
         indexer_inputs = None
         if compact_after_producer is not None:
-            # All full-row SWA/Global/Indexer/CSA writes above complete before
-            # the existing state callback. Query projections may already be
-            # in the plan's proven contiguous retained-row order.
+            # The compressed source and persistent SWA have been written.
             exchange = state.plan.exchange
             if deferred_query is not None:
                 retained = deferred_query.finish(rope_indexer=_rope_tail, producer_complete=True)
@@ -1810,15 +1980,19 @@ class SharedPPUAttention(PPUAttentionProjections):
                     not isinstance(query_rows, slice) or current_rows != query_rows
                 ):
                     raise RuntimeError("L20 query transport changed after projection admission")
-                producer_x, x = x, x[query_rows]
+                producer_x = x
+                x = projection_input if swa_projection_rows is not None and swa_query_rows is None else x[query_rows]
+                weight_options = {} if sail_l20 else dict(weight_input=producer_x, weight_rows=query_rows)
                 index_q, weights = self._project_indexer(
                     x, qr, positions[query_rows], shared, quantized_input=indexer_quantized_input,
-                    weight_input=producer_x, weight_rows=query_rows,
+                    **weight_options,
                 )
                 indexer_inputs = index_q, weights
                 del producer_x
             if projection_receipt is not None:
                 projection_receipt["indexer_rows"] = index_q.shape[0]
+                if sail_l20:
+                    projection_receipt["indexer_weight_rows"] = index_q.shape[0]
             indexer_quantized_input = None
             del index_q, weights
             qr = None
@@ -1887,6 +2061,20 @@ class SharedPPUAttention(PPUAttentionProjections):
                 )
                 if cp_indexer_rows is None:
                     raise RuntimeError("CP shared Indexer bank lost its admitted row publication")
+        # The paged tail uses the physical L20 Global pool directly. Resolve
+        # its admission before the Indexer so the latter can read only its K.
+        paged_tail_pool = shared.get("local_sail_tail_pool")
+        if sail_l20 and state.use_local_compact_rows(cp):
+            key = 20, "global_kv_1"
+            pool = cache.pools[key]
+            table = cache._verified_local_source_native_table(key, pool)
+            if table is not None and _pool_reason(
+                pool, 288, cache.lengths, ratio=1, full=True, host_table=table,
+            ) is None:
+                paged_tail_pool = shared["local_sail_tail_pool"] = pool
+                shared["local_sail_tail_native_indices"] = sail_tail_v2 and _pool_reason(
+                    pool, 288, cache.lengths, ratio=1, full=True, host_table=table, min_block=1,
+                ) is None
         selected = self._select(
             x, qr, context, cache, shared, prefill=state.prefill,
             request_slices=request_slices, lookup_slices=lookup_slices,
@@ -1909,6 +2097,42 @@ class SharedPPUAttention(PPUAttentionProjections):
             ) else {}),
         ) if self.compress_ratio else None
         indexer_quantized_input = None
+        if (
+            paged_tail_pool is not None and mega is not None and selected is not None
+            and self.kv_source_layer_id == 20 and self.compress_ratio == 1
+            and (sail_l20 or local_compact_rows)
+            and cp.chunk_lengths_per_req == (140,) * len(cache.lengths)
+        ):
+            from rtp_llm.models_py.modules.dsv41.ppu.packed_prefill import compact_tail_paged_plan
+
+            swa = paged_swa[swa_query_rows] if sail_l20 and swa_query_rows is not None else paged_swa
+            if swa.shape == (q.shape[0], 528):
+                tail_plan = compact_tail_paged_plan(
+                    swa, paged_tail_pool, context, selected, keep_tokens=140, window=g.window,
+                    metadata_cache=shared.setdefault("local_sail_tail_metadata", {}),
+                    native_indices=shared["local_sail_tail_native_indices"],
+                )
+                mega_positions = context.positions
+                if shared["local_sail_tail_native_indices"]:
+                    tail_plan.valid_mask = state.mega_attention_valid_mask(cp, valid, q.shape[0])
+                    if tail_plan.valid_mask is None and readonly_decode_positions(mega):
+                        converted = state.local_prefill_positions32(cp, (positions, requests, cu, valid))
+                        if converted is not None:
+                            mega_positions = converted
+                reason = mega.decode_reason(q, tail_plan, mega_positions, phase="prefill")
+                if projection_receipt is not None:
+                    projection_receipt["paged_tail"] = reason is None
+                    if shared["local_sail_tail_native_indices"]:
+                        projection_receipt["paged_tail_native_indices"] = reason is None
+                if reason is None:
+                    projected = mega.decode(
+                        q, tail_plan, mega_positions, packed_q=True, phase="prefill",
+                    )
+                    route.update(attention_backend="ppu_mega_attention_paged_tail", bf16_kv_workspace=False)
+                    result = self.wo_b(projected.flatten(1))
+                    cache.release_swa(self.layer_id)
+                    return result.reshape(shape)
+                route["paged_tail_fallback"] = reason
         if diagnostic is not None:
             diagnostic_swa_before = cache._copy_rows((self.layer_id, "swa_kv"), 0, full_pos[real])
             diagnostic_global_before = None

@@ -66,11 +66,14 @@ def _prefill_topk_finite_kernel(
     output,
     STRIDE,
     K: tl.constexpr,
+    SORT_INDICES: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     slot = tl.arange(0, K)
     end = tl.load(ends + row)
     index = tl.load(output + row * K + slot)
+    if SORT_INDICES:
+        index = tl.sort(tl.where(index >= 0, index, 2147483647), descending=False)
     in_range = (index >= 0) & (index < end)
     value = tl.load(logits + row * STRIDE + index, in_range, other=-float("inf"))
     keep = in_range & (tl.abs(value) < float("inf"))
@@ -187,10 +190,10 @@ def _select_tokens(
     return output
 
 
-def finish_tokens(logits, ends, output):
+def finish_tokens(logits, ends, output, *, sort_indices=False):
     """Finish a previously qualified raw selection with the original predicate."""
     _prefill_topk_finite_kernel[(logits.shape[0],)](
-        logits, ends, output, logits.stride(0), output.shape[1]
+        logits, ends, output, logits.stride(0), output.shape[1], SORT_INDICES=sort_indices,
     )
     return output
 

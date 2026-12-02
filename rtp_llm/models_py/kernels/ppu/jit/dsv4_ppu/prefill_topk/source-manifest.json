@@ -12,6 +12,7 @@
   ],
   "license": "Apache-2.0",
   "adaptations": [
+    "compat/l20_candidate_pool.cuh: RTP L20 BF16 pooling with SAIL block amax launch geometry and RTP candidate-key ordering",
     "compat/prefill_topk_entry.cuh: host-only Optional blocks export; native device kernels unchanged",
     "include/sgl_kernel/runtime.cuh: use the bundled CHECK_HOST macro for the host-only carveout error",
     "compat/sgl_kernel/tensor.h: host pointer alignment uses reinterpret_cast instead of unavailable std::bit_cast; native device kernels unchanged",
@@ -19,6 +20,7 @@
   ],
   "sources": {
     "LICENSE": "1495e1e757ef4d0925a2350563cf5754bb23c51701a8ec4fb3c5cdcbedae6747",
+    "compat/l20_candidate_pool.cuh": "6622dde5a2f0ca1d58d0e9d3d94111b7371ae5cab4d8942476587a2ddbb684fd",
     "compat/prefill_topk_entry.cuh": "9a2a17a496df6a9f7b2a77dda4c321328fee01d08ae727fff8c9c7865fcdcf9b",
     "compat/sgl_kernel/tensor.h": "bebe1d9b3e08ab5c180a4173f5911dfe1bf0ac05dee206bd72a7113c254011a7",
     "compat/sgl_kernel/warp.cuh": "854d122da39f620666f2a4308a1062086046b90425c2d9549c54520872e869a7",

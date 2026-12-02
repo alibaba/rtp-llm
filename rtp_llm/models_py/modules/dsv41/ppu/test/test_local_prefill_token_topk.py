@@ -20,6 +20,7 @@ from rtp_llm.models_py.modules.dsv41.fp8 import _v41_sparse_prefill_indexer as s
 from rtp_llm.models_py.modules.dsv41.fp8.attention_v41 import mask_candidate_logits, select_candidate_blocks
 from rtp_llm.models_py.modules.dsv41.fp8.test.test_v41_prefill_topk import assert_equivalent, reference
 from rtp_llm.models_py.modules.dsv41.ppu import _quant, prefill_token_topk as token
+from rtp_llm.models_py.modules.dsv41.ppu.optimization_config import DEEPSELECT_TOPK
 
 
 def _bytes_equal(case, actual, expected):
@@ -316,6 +317,7 @@ class LocalPrefillTokenTopKDevice(unittest.TestCase):
             for tensor, snapshot in zip(inputs, snapshots):
                 self.assertTrue(torch.equal(_raw_bytes(tensor), snapshot))
 
+    @patch.dict(os.environ, {DEEPSELECT_TOPK: "0"})
     def test_native_nonfinite_ties_signed_zero_short_empty_and_poisoned_tail(self):
         for width in (8192, 65536):
             with self.subTest(width=width):
@@ -328,6 +330,20 @@ class LocalPrefillTokenTopKDevice(unittest.TestCase):
                 # membership/order is intentionally not prescribed.
                 again = token.try_select_tokens(original.clone(), visible, disposable=True)
                 self.assertTrue(torch.equal(got, again))
+
+    @unittest.skipUnless(os.environ.get(DEEPSELECT_TOPK) == "1", "requires the DeepSelect wheel")
+    def test_deepselect_ragged_scores_keep_finite_filter_and_order(self):
+        for width in (8208, 65536):
+            with self.subTest(width=width):
+                logits, visible = _adversarial("cuda", width)
+                with patch.object(token, "_native_ops", side_effect=AssertionError("unexpected native TopK")):
+                    for _ in range(2):
+                        got = token.try_select_tokens(logits.clone(), visible, disposable=True)
+                        self.assertIsNotNone(got)
+                        _assert_semantics(self, got, logits, visible)
+                        for row in got:
+                            valid = row[row >= 0]
+                            self.assertTrue(bool((valid[1:] > valid[:-1]).all()))
 
     def test_actual_full_compact_wide_and_chunk_stride_preserve_canaries(self):
         for rows, width in ((4096, 65536), (4097, 65536), (140, 131072),

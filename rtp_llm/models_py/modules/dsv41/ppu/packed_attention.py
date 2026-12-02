@@ -185,7 +185,7 @@ class PackedAttentionPlan:
         return self
 
 
-def _pool_reason(pool, width, lengths, *, ratio, full, window=None):
+def _pool_reason(pool, width, lengths, *, ratio, full, window=None, host_table=None, min_block=0):
     tensor, table = pool.tensor, pool.table
     if (tensor.ndim != 2 or tensor.dtype != torch.uint8
             or tensor.device.type != "cuda" or tensor.stride(1) != 1
@@ -208,8 +208,9 @@ def _pool_reason(pool, width, lengths, *, ratio, full, window=None):
         if columns > table.shape[1]:
             return "short_physical_table"
         first = 0 if window is None else max(0, total - window) // pool.span
-        blocks = table[rid, first:columns]
-        if bool(((blocks < 0) | (blocks >= tensor.shape[0])).any()):
+        # Local Prefill can provide the cache's creation-verified host mirror.
+        blocks = (table if host_table is None else host_table)[rid, first:columns]
+        if bool(((blocks < min_block) | (blocks >= tensor.shape[0])).any()):
             return "unallocated_physical_page"
     return None
 

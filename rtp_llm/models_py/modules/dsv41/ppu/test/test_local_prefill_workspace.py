@@ -15,6 +15,7 @@ import torch
 from rtp_llm.models_py.modules.dsv41.ppu import attention_layer, prefill
 from rtp_llm.models_py.modules.dsv41.ppu._quant import is_ppu
 from rtp_llm.models_py.modules.dsv41.ppu.native_cache_adapter import SharedNativeCache
+from rtp_llm.models_py.modules.dsv41.ppu.packed_prefill import compact_tail_paged_plan
 from rtp_llm.models_py.modules.dsv41.ppu.prefill import (
     _build_reference_workspace,
     build_cp_prefill_workspace,
@@ -111,6 +112,66 @@ class _WorkspaceFixture:
 
 
 class _WorkspaceCases:
+    def test_paged_tail_maps_swa_suffix_and_physical_global_pages(self):
+        device = self.device
+        swa = torch.arange(6, device=device, dtype=torch.uint8)[:, None].expand(-1, 528)
+        tensor = torch.empty(8, 4 * 288, device=device, dtype=torch.uint8)
+        pool = NS(
+            tensor=tensor, table=torch.tensor([[2, 0], [4, 3]], device=device),
+            span=4, entries=4,
+        )
+        context = NS(
+            positions=torch.tensor([3, 4, 5, 3, 4, 5], device=device),
+            request_ids=torch.tensor([0, 0, 0, 1, 1, 1], device=device),
+            valid_mask=torch.tensor([True, True, True, True, True, False], device=device),
+        )
+        selected = torch.tensor([[0, 4, -1, 3]] * 6, device=device, dtype=torch.int32)
+        metadata_cache = {}
+        plan = compact_tail_paged_plan(
+            swa, pool, context, selected, keep_tokens=3, window=4, metadata_cache=metadata_cache,
+        )
+
+        self.assertEqual(plan.global_cache.data_ptr(), tensor.data_ptr())
+        self.assertEqual(plan.swa_cache.shape, (2, 4, 1, 528))
+        self.assertEqual(plan.swa_cache.flatten(0, 1)[:6, 0, 0].tolist(), list(range(6)))
+        self.assertEqual(plan.swa_lengths.tolist(), [1, 2, 3, 1, 2, 0])
+        self.assertEqual(plan.swa_indices[:, 0].tolist(), [
+            [0, -1, -1, -1], [0, 1, -1, -1], [0, 1, 2, -1],
+            [3, -1, -1, -1], [3, 4, -1, -1], [-1, -1, -1, -1],
+        ])
+        self.assertEqual(plan.global_lengths.tolist(), [2, 3, 3, 2, 3, 0])
+        self.assertEqual(plan.global_indices[:, 0].tolist(), [
+            [8, 11, -1, -1], [8, 0, 11, -1], [8, 0, 11, -1],
+            [16, 19, -1, -1], [16, 12, 19, -1], [-1, -1, -1, -1],
+        ])
+        follower = compact_tail_paged_plan(
+            swa + 1, pool, context, selected, keep_tokens=3, window=4, metadata_cache=metadata_cache,
+        )
+        self.assertIs(follower.swa_indices, plan.swa_indices)
+        self.assertIs(follower.global_indices, plan.global_indices)
+        self.assertEqual(follower.swa_cache[0, 0, 0, 0].item(), 1)
+        direct_swa = compact_tail_paged_plan(
+            swa, pool, context, selected, keep_tokens=3, window=4, native_indices=True,
+        )
+        assert_bytes(self, direct_swa.swa_indices, plan.swa_indices)
+        assert_bytes(self, direct_swa.swa_lengths, plan.swa_lengths)
+
+    def test_l20_swa_projection_preserves_all_persistent_writes(self):
+        pool = NS(tensor=torch.empty(3, 0), span=256, entries=128)
+        cache = NS(
+            pools={(20, "swa_kv"): pool}, lengths=(512,),
+            _verified_local_swa_write_table=lambda _: torch.tensor([[-1, 2]]),
+        )
+        rows = attention_layer._compact_l20_swa_rows
+        self.assertEqual(rows(cache, (0,), keep_tokens=140, window=128),
+                         (list(range(372, 512)), list(range(140))))
+        self.assertIsNone(rows(cache, (373,), keep_tokens=140, window=128))
+        cache._verified_local_swa_write_table = lambda _: torch.tensor([[1, 2]])
+        self.assertEqual(rows(cache, (0,), keep_tokens=140, window=128),
+                         (list(range(128, 256)) + list(range(372, 512)), list(range(128, 268))))
+        cache._verified_local_swa_write_table = lambda _: torch.tensor([[1, 1]])
+        self.assertIsNone(rows(cache, (0,), keep_tokens=140, window=128))
+
     @torch.inference_mode()
     def test_full_local_banks_indices_and_topk_holes(self):
         # Ratio16 tests generic index arithmetic only, not a native model mode.

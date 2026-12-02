@@ -13,6 +13,80 @@ import torch
 from torch.nn.functional import pad
 
 from rtp_llm.models_py.modules.dsv41.ppu.attention import Q_CHUNK, _pad_heads
+from rtp_llm.models_py.modules.dsv41.ppu.packed_attention import (
+    PackedAttentionPlan,
+    compact_prefix,
+    packed_pool_view,
+    physical_slots,
+)
+
+
+def compact_tail_paged_plan(
+    swa, pool, context, selected, *, keep_tokens, window, metadata_cache=None, native_indices=False,
+):
+    """Use the staged fresh SWA suffix and the authoritative paged FP4 source."""
+    rows, width = swa.shape
+    # Native SWA rings only guarantee the final window. The earliest retained
+    # queries also need the first rows of the staged suffix, even if their ring
+    # slots have already been overwritten.
+    swa = pad(swa, (0, 0, 0, -rows % window)).view(-1, window, 1, width)
+    if metadata_cache is None:
+        metadata_cache = {}
+    base_key = id(context), id(pool), keep_tokens, window, native_indices
+    base = metadata_cache.get(base_key)
+    if base is None:
+        row = torch.arange(rows, device=swa.device, dtype=torch.int32)
+        table = None
+        if native_indices:
+            columns = torch.arange(window, device=swa.device, dtype=torch.int32)
+            swa_lengths = torch.where(context.valid_mask, (row % keep_tokens + 1).clamp_max(window), 0)
+            slots = (row - swa_lengths + 1)[:, None] + columns
+            swa_indices = torch.where(columns < swa_lengths[:, None], slots, -1).unsqueeze(1)
+            table = pool.table.index_select(0, context.request_ids)
+        else:
+            distance = torch.arange(window - 1, -1, -1, device=swa.device, dtype=torch.int32)
+            in_request = row[:, None] % keep_tokens >= distance
+            swa_slots = torch.where(in_request & context.valid_mask[:, None], row[:, None] - distance, -1)
+            swa_indices, swa_lengths = compact_prefix(swa_slots)
+        base = context, pool, swa_indices, swa_lengths, packed_pool_view(pool, 288), table
+        metadata_cache[base_key] = base
+    _, _, swa_indices, swa_lengths, global_cache, table = base
+
+    # An indexer publication is immutable within the forward and reused by
+    # every follower of that index source.
+    global_key = base_key, id(selected)
+    global_metadata = metadata_cache.get(global_key)
+    if global_metadata is None:
+        if table is not None and table.is_cuda:
+            from rtp_llm.models_py.modules.dsv41.ppu.graph_packed_attention import _packed_metadata_kernel
+
+            # FlashMLA skips -1 within the positional prefix. The native
+            # mapper can publish that prefix directly without scan/scatter.
+            topk = selected.shape[1]
+            global_indices = torch.empty((rows, 1, topk), device=selected.device, dtype=torch.int32)
+            global_lengths = torch.empty(rows, device=selected.device, dtype=torch.int32)
+            triton, map_slots = _packed_metadata_kernel()
+            map_slots[(rows, triton.cdiv(topk, 128))](
+                context.positions, context.valid_mask, selected, table, global_indices, global_lengths,
+                None, None, None, None, None, context.positions.stride(0), context.valid_mask.stride(0),
+                *selected.stride(), *table.stride(), table.shape[1], pool.tensor.shape[0],
+                pool.span, pool.entries, topk, 1, True, rows, 0, 0, 128, num_warps=4,
+            )
+        else:
+            visible = context.positions[:, None] + 1
+            columns = torch.arange(selected.shape[1], device=selected.device)
+            live = context.valid_mask[:, None] & (columns < visible) & (selected >= 0) & (selected < visible)
+            global_slots = physical_slots(pool, context.request_ids, selected.long(), ratio=1, full=True, valid=live)
+            global_indices, global_lengths = compact_prefix(global_slots)
+        global_metadata = selected, global_indices, global_lengths
+        metadata_cache[global_key] = global_metadata
+    _, global_indices, global_lengths = global_metadata
+    return PackedAttentionPlan(
+        swa, global_cache, None, pool,
+        context.positions, context.request_ids, context.valid_mask, 1, window, None, None,
+        swa_indices=swa_indices, swa_lengths=swa_lengths,
+        global_indices=global_indices, global_lengths=global_lengths,
+    )
 
 
 def packed_prefill(q, plan, *, softmax_scale, attn_sink):

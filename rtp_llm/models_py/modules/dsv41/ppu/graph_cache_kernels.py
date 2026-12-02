@@ -579,6 +579,26 @@ def _kernels():
         tl.store(pool + block * POOL_STRIDE + target, value, column < WIDTH)
 
     @triton.jit
+    def store_local_prefill_segments(
+        pool, packed, plan, stride, WIDTH: tl.constexpr, ENTRIES: tl.constexpr,
+        PLANAR: tl.constexpr, TILE: tl.constexpr,
+    ):
+        segment = tl.program_id(0)
+        block = tl.load(plan + 4 * segment).to(tl.int64)
+        entry = tl.load(plan + 4 * segment + 1)
+        count = tl.load(plan + 4 * segment + 2)
+        start = tl.load(plan + 4 * segment + 3)
+        word = tl.program_id(1) * TILE + tl.arange(0, TILE)
+        row, col = word // WIDTH, word % WIDTH
+        ring = (entry + row) % ENTRIES
+        if PLANAR:
+            target = tl.where(col < 16, ring * 16 + col, ENTRIES * 16 + ring)
+        else:
+            target = ring * WIDTH + col
+        value = tl.load(packed + start.to(tl.int64) * WIDTH + word, row < count, other=0)
+        tl.store(pool + block * stride + target, value, row < count)
+
+    @triton.jit
     def store_prefill_csa(pool, plan, rows, scores, WIDTH: tl.constexpr, SEPARATE: tl.constexpr):
         item = tl.program_id(0).to(tl.int64)
         target = tl.load(plan + 2 * item)
@@ -636,7 +656,23 @@ def _kernels():
         copy_verify_publication_batch=copy_verify_publication_batch,
         copy_verify_publication_pair=copy_verify_publication_pair,
         store_cp_prefill_rows=store_cp_prefill_rows, store_prefill_csa=store_prefill_csa,
+        store_local_prefill_segments=store_local_prefill_segments,
         assemble_cp_prefill_indices=assemble_cp_prefill_indices,
+    )
+
+
+def write_local_prefill_segments(pool, packed, segments, *, planar=False):
+    """Launch once for validated, nonoverlapping native page segments."""
+    from rtp_llm.models_py.modules.dsv41.fp8._v41_swa_metadata import _upload
+
+    kernels = _kernels()
+    width = packed.shape[1] // 4
+    plan = _upload(segments, packed.device, torch.int32)
+    tile = 256
+    columns = kernels.triton.cdiv(max(segment[2] for segment in segments) * width, tile)
+    kernels.store_local_prefill_segments[(len(segments), columns)](
+        pool.tensor.view(torch.int32), packed.view(torch.int32), plan, pool.tensor.stride(0) // 4,
+        width, pool.entries, planar, tile, num_warps=4,
     )
 
 

@@ -13,7 +13,7 @@ No tensor values are inspected on the host and no allocation survives a call.
 """
 
 import math
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import torch
 
@@ -113,6 +113,13 @@ def _kernel():
         block_stride,
         pool_blocks,
         freq_rows,
+        requests,
+        table_rows,
+        table_cols,
+        table_stride_row,
+        table_stride_col,
+        source_rows,
+        PAGE_SPAN: tl.constexpr,
         ENTRIES: tl.constexpr,
         INDEXER: tl.constexpr,
         ROW_PACK: tl.constexpr,
@@ -120,7 +127,24 @@ def _kernel():
     ):
         row = tl.program_id(0).to(tl.int64)
         dim: tl.constexpr = 128 if INDEXER else 512
-        if ROW_PACK:
+        freq_row = row
+        if requests is not None:
+            position = tl.load(positions + row)
+            request = tl.load(requests + row)
+            logical_page = position // PAGE_SPAN
+            present = (
+                (position >= 0) & (request >= 0) & (request < table_rows)
+                & (logical_page < table_cols)
+            )
+            block = tl.load(
+                slots + request * table_stride_row + logical_page * table_stride_col,
+                present, other=-1,
+            ).to(tl.int64)
+            offset = position % PAGE_SPAN
+            base = pool + block * block_stride
+            writable = present & (block >= 0) & (block < pool_blocks)
+            freq_row = tl.minimum(position, freq_rows - 1)
+        elif ROW_PACK:
             base = pool + row * block_stride
             offset = 0
             writable = True
@@ -133,10 +157,12 @@ def _kernel():
             offset = slot % ENTRIES
             base = pool + block * block_stride
             writable = (slot >= 0) & (block > 0) & (block < pool_blocks)
-        freq_row = row
-        if positions is not None:
-            freq_row = tl.load(positions + row)
-            writable = writable & (freq_row >= 0) & (freq_row < freq_rows) & (tl.load(status) == 0)
+        if positions is not None and requests is None:
+            position_row = tl.load(source_rows + row) if source_rows is not None else row
+            freq_row = tl.load(positions + position_row)
+            writable = writable & (freq_row >= 0) & (freq_row < freq_rows)
+            if status is not None:
+                writable = writable & (tl.load(status) == 0)
         if writable:
             columns = tl.arange(0, dim)
             values = tl.load(raw + row * row_stride + columns).to(tl.float32)
@@ -205,9 +231,11 @@ def _kernel():
 
 
 def _launch(
-    raw, weight, eps, freqs, slots, pool, generations, entries, indexer, row_pack, *, positions=None, status=None,
+    raw, weight, eps, freqs, slots, pool, generations, entries, indexer, row_pack,
+    *, positions=None, status=None, requests=None, page_span=0, source_rows=None,
 ):
     if raw.shape[0]:
+        table_shape = (*slots.shape, *slots.stride()) if requests is not None else (0, 0, 0, 0)
         _kernel()[(raw.shape[0],)](
             raw,
             weight,
@@ -222,37 +250,75 @@ def _launch(
             pool.stride(0),
             pool.shape[0],
             freqs.shape[0],
+            requests,
+            *table_shape,
+            source_rows,
+            page_span,
             entries,
             indexer,
             row_pack,
             generations is not None,
-            num_warps=4,
+            num_warps=1 if requests is not None else 4,
             enable_fp_fusion=False,
         )
 
 
-def _try_pack(raw, weight, eps, freqs, *, indexer):
+def _try_pack(raw, weight, eps, freqs, *, indexer, positions=None, source_rows=None):
     dim = INDEXER_HEAD_DIM if indexer else KV_DIM
     width = INDEXER_K_ENTRY_BYTES if indexer else SWA_KV_ENTRY_BYTES
-    if not _inputs_supported(raw, weight, eps, freqs, dim):
+    if not _inputs_supported(raw, weight, eps, freqs, dim, indexed_freqs=positions is not None):
+        return None
+    if positions is not None and not (
+        _raw(positions) and positions.device == raw.device
+        and positions.dtype == torch.int64 and positions.ndim == 1
+        and positions.shape[0] >= raw.shape[0] and positions.is_contiguous()
+        and _slots_supported(source_rows, raw)
+    ):
         return None
     packed = torch.empty((raw.shape[0], width), dtype=torch.uint8, device=raw.device)
-    _launch(raw, weight, eps, freqs, None, packed, None, 1, indexer, True)
+    _launch(raw, weight, eps, freqs, None, packed, None, 1, indexer, True,
+            positions=positions, source_rows=source_rows)
     return packed
 
 
-def try_norm_rope_pack_swa(raw_kv, norm_weight, eps, freqs):
+def try_norm_rope_pack_swa(raw_kv, norm_weight, eps, freqs, *, positions=None, source_rows=None):
     """Return interleaved [T,528] bytes, or None before unsupported work.
 
     Useful when Prefill owns cache publication/bookkeeping: feed the result
     to its existing packed-row write instead of bypassing that lifecycle.
+    With source rows, the caller proves that positions[source_rows] addresses
+    the frequency table in the projected KV's row order.
     """
-    return _try_pack(raw_kv, norm_weight, eps, freqs, indexer=False)
+    if (positions is None) != (source_rows is None):
+        return None
+    return _try_pack(raw_kv, norm_weight, eps, freqs, indexer=False,
+                     positions=positions, source_rows=source_rows)
 
 
 def try_norm_rope_pack_indexer(raw_index, norm_weight, eps, freqs):
     """Return [T,68] FP4/UE8M0 rows, or None before unsupported work."""
     return _try_pack(raw_index, norm_weight, eps, freqs, indexer=True)
+
+
+def prepare_local_prefill_indexer_store(raw, weight, eps, freqs, positions, requests, pool):
+    """Prepare a direct planar writer after the cache validates the request ranges."""
+    tensor, table = pool.tensor, pool.table
+    if not (
+        _inputs_supported(raw, weight, eps, freqs, INDEXER_HEAD_DIM, indexed_freqs=True)
+        and _slots_supported(positions, raw) and _slots_supported(requests, raw)
+        and _raw(tensor) and tensor.device == raw.device and tensor.dtype == torch.uint8
+        and tensor.ndim == 2 and tensor.is_contiguous()
+        and 0 < pool.span <= pool.entries
+        and tensor.shape[1] >= pool.entries * INDEXER_K_ENTRY_BYTES
+        and _raw(table) and table.device == raw.device and table.ndim == 2
+        and table.dtype in (torch.int32, torch.int64) and min(table.stride()) > 0
+        and _disjoint_writes((tensor,), (raw, weight, freqs, positions, requests, table))
+    ):
+        return None
+    return partial(
+        _launch, raw, weight, eps, freqs, table, tensor, None, pool.entries, True, False,
+        positions=positions, requests=requests, page_span=pool.span,
+    )
 
 
 def _try_store(raw, weight, eps, freqs, cache, layer_id, slots, *, indexer, journal, positions=None, status=None):

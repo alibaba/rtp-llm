@@ -166,6 +166,36 @@ class TopKDispatchContract(unittest.TestCase):
         self.assertTrue(topk.raw_tensor(left))
         self.assertFalse(topk.raw_tensor(torch._neg_view(left.int())))
 
+    def test_deepselect_defaults_on_for_ppu_bf16_with_an_optional_wheel(self):
+        scores = NS(dtype=torch.bfloat16, is_cuda=True, device=torch.device("cuda"))
+        wheel = object()
+        with patch.dict(os.environ), patch.object(
+            topk._quant, "is_ppu", return_value=True
+        ) as is_ppu, patch.object(
+            torch.cuda, "get_device_capability", return_value=(8, 9)
+        ), patch.object(topk, "_load_deepselect", return_value=wheel) as load:
+            os.environ.pop(topk.DEEPSELECT_TOPK, None)
+            self.assertIs(topk.deepselect_ops(scores), wheel)
+            load.return_value = None
+            self.assertIsNone(topk.deepselect_ops(scores))
+            os.environ[topk.DEEPSELECT_TOPK] = "1"
+            with self.assertRaisesRegex(RuntimeError, "requires the PPU DeepSelect wheel"):
+                topk.deepselect_ops(scores)
+            os.environ[topk.DEEPSELECT_TOPK] = "0"
+            load.reset_mock()
+            self.assertIsNone(topk.deepselect_ops(scores))
+            load.assert_not_called()
+            load.return_value = wheel
+            os.environ[topk.DEEPSELECT_TOPK] = "1"
+            self.assertIsNone(topk.deepselect_ops(torch.empty(1, dtype=torch.bfloat16)))
+            self.assertIsNone(topk.deepselect_ops(NS(dtype=torch.float32, is_cuda=True)))
+            self.assertIs(topk.deepselect_ops(scores), wheel)
+            with patch.object(torch, "are_deterministic_algorithms_enabled", return_value=True):
+                self.assertIsNone(topk.deepselect_ops(scores))
+            is_ppu.return_value = False
+            self.assertIsNone(topk.deepselect_ops(scores))
+            load.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()

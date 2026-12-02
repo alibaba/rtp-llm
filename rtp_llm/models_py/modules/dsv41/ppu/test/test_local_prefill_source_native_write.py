@@ -532,6 +532,103 @@ class LocalSourceNativeWriteDevice(_Cases, unittest.TestCase):
         self.assertEqual(torch.cuda.get_device_capability(), (8, 9))
 
     @torch.no_grad()
+    def test_l20_fused_source_writes_match_packed_rows_and_page_canaries(self):
+        from rtp_llm.models_py.modules.dsv41.ppu.norm_store import try_norm_rope_pack_indexer
+
+        def set_page_zero(tag, table, blocks):
+            table[0, 0] = 0
+
+        prefixes, lengths = (254, 511, 601), (258, 0, 19)
+        old, new = (
+            _fixture(self.device, prefixes, lengths, ratios={20: 1}, configure=set_page_zero)
+            for _ in range(2)
+        )
+        proof = new.proofs[20]
+        tile = list(prefill._global_write_ranges(proof.positions, proof.request_ids, {}, (prefixes, lengths)))
+        angles = torch.arange(512, device=self.device)[:, None] * 0.03
+        angles = angles + torch.arange(32, device=self.device)[None] * 0.06
+        frequencies = torch.polar(torch.ones_like(angles), angles)
+        generator = torch.Generator(device=self.device).manual_seed(20)
+        raw = torch.randn((sum(lengths), 128), dtype=torch.bfloat16, device=self.device, generator=generator)
+        raw[0, :5] = raw.new_tensor([float("nan"), float("inf"), -0.0, 0.0, -float("inf")])
+        raw[1].zero_()
+        raw[1, 0] = -0.0
+        weight = torch.linspace(0.1, 1.2, raw.shape[1], device=self.device)
+        eps = 1e-6
+        indexer = try_norm_rope_pack_indexer(
+            raw, weight, eps, frequencies[proof.positions.clamp_max(frequencies.shape[0] - 1)],
+        )
+        self.assertIsNotNone(indexer)
+        latent = raw.repeat(1, 4).contiguous()
+        global_rows = _quant.try_pack_rotary_fp4_rows(latent, frequencies, proof.positions, global_pool=True)
+        self.assertIsNotNone(global_rows)
+        self.assertTrue(old.cache.try_insert_local_l20_source_batch(
+            tile, global_rows, indexer, proof=old.proofs[20], prefill_layout=(prefixes, lengths),
+        ))
+        self.assertTrue(new.cache.try_insert_local_l20_source_batch(
+            tile, latent, raw, proof=proof, prefill_layout=(prefixes, lengths),
+            indexer_transform=(weight, eps, frequencies), global_frequencies=frequencies,
+        ))
+        for key, expected in old.cache.native.raw.items():
+            assert_bytes(self, new.cache.native.raw[key], expected)
+        self.assertEqual(new.cache.writes, old.cache.writes)
+        for key in ("writes", "rows", "launches", "bytes", "geometries"):
+            self.assertEqual(new.cache._local_source_native_write_stats[key],
+                             old.cache._local_source_native_write_stats[key])
+
+    @torch.no_grad()
+    def test_l20_single_request_producer_writes_full_prefix_cache(self):
+        from rtp_llm.models_py.modules.dsv41.ppu.optimization_config import (
+            L20_SAIL_ALIGNMENT, L20_SAIL_REFINEMENTS, NORM_STORE,
+        )
+
+        prefixes, lengths = (256,), (4096,)
+        old, new = (_fixture(self.device, prefixes, lengths, ratios={20: 1}) for _ in range(2))
+        ops = PPUOps(num_routed_experts=8, num_local_experts=8)
+        generator = torch.Generator(device=self.device).manual_seed(20)
+        values = torch.randn((4096, 512), dtype=torch.bfloat16, device=self.device, generator=generator)
+        weight = torch.randn((128, 512), dtype=torch.bfloat16, device=self.device, generator=generator)
+        layer = NS(index_wk=NS(weight=weight), compressor_norm=values.new_ones(512),
+                   index_k_norm=values.new_ones(128))
+        angle = torch.arange(512, device=self.device)[:, None] * 0.03
+        angle = angle + torch.arange(32, device=self.device)[None] * 0.06
+        freqs = torch.polar(torch.ones_like(angle), angle)
+
+        def produce(fixture, optimized):
+            proof = fixture.proofs[20]
+            fixture.cache.geometry.norm_eps = 1e-6
+            with patch.dict(os.environ, {L20_SAIL_ALIGNMENT: "1", NORM_STORE: "1",
+                                         L20_SAIL_REFINEMENTS: optimized}):
+                prefill._produce_global(
+                    ops=ops, layer=layer, geometry=fixture.cache.geometry,
+                    freqs=freqs, values=values, scores=None, positions=proof.positions,
+                    request_ids=proof.request_ids, cache=fixture.cache, layer_id=20,
+                    prefill_layout=(prefixes, lengths), local_rotary_proof=proof,
+                )
+
+        produce(old, "0")
+        with patch.object(new.cache, "try_insert_local_l20_source_batch",
+                          wraps=new.cache.try_insert_local_l20_source_batch) as store:
+            produce(new, "1")
+        store.assert_called_once()
+        self.assertIsNotNone(store.call_args.kwargs["indexer_transform"])
+        self.assertIsNotNone(store.call_args.kwargs["global_frequencies"])
+        for key, expected in old.cache.native.raw.items():
+            assert_bytes(self, new.cache.native.raw[key], expected)
+        self.assertEqual(new.cache.writes, old.cache.writes)
+        self.assertEqual(new.cache._local_source_native_write_stats["launches"], 2)
+
+    @torch.no_grad()
+    def test_l20_batched_bf16_indexer_gemm_matches_per_request(self):
+        generator = torch.Generator(device=self.device).manual_seed(20)
+        latent = torch.randn((16384, 512), dtype=torch.bfloat16, device=self.device, generator=generator)
+        weight = torch.randn((128, 512), dtype=torch.bfloat16, device=self.device, generator=generator)
+        for batch in (2, 4):
+            rows = latent[:batch * 4096]
+            per_request = torch.cat([torch.nn.functional.linear(part, weight) for part in rows.split(4096)])
+            assert_bytes(self, torch.nn.functional.linear(rows, weight), per_request)
+
+    @torch.no_grad()
     def test_actual_four_sources_512_pages_2880_blocks_eight_store_profile(self):
         ratios = {2: 2, 8: 2, 14: 2, 20: 1}
         def reorder(tag, table, blocks):

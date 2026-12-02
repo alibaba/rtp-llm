@@ -26,7 +26,7 @@ pure-torch paths are the portable ground truth.
 from __future__ import annotations
 
 import types
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import torch
 
@@ -730,12 +730,15 @@ def _triton_kernels():
     @triton.jit
     def _pack_v41_rotary_fp4_row(
         kv, frequencies, positions, packed, fp8, position_stride, max_position,
+        requests, page_table, pool_stride, pool_blocks, table_rows, table_cols,
+        table_stride_row, table_stride_col, PAGE_SPAN: tl.constexpr,
         DIM: tl.constexpr, GROUP: tl.constexpr, HALF_ROPE: tl.constexpr,
         GLOBAL: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         pair = tl.arange(0, DIM // 2)
-        token = tl.minimum(tl.load(positions + row * position_stride), max_position)
+        position = tl.load(positions + row * position_stride)
+        token = tl.minimum(position, max_position)
         frequency = pair - (DIM // 2 - HALF_ROPE)
         rotates = frequency >= 0
         angle = frequencies + token * (2 * HALF_ROPE) + 2 * frequency
@@ -754,7 +757,18 @@ def _triton_kernels():
         maximum = tl.where(poison, float("nan"), maximum)
         real_sign = ((real.to(tl.int32, bitcast=True) >> 28) & 8).to(tl.uint8)
         imag_sign = ((imag.to(tl.int32, bitcast=True) >> 28) & 8).to(tl.uint8)
-        base = row * (DIM // 2 + DIM // GROUP)
+        width: tl.constexpr = DIM // 2 + DIM // GROUP
+        base = row * width
+        writable = True
+        if requests is not None:
+            request = tl.load(requests + row)
+            logical_page = position // PAGE_SPAN
+            present = (position >= 0) & (request >= 0) & (request < table_rows) & (logical_page < table_cols)
+            block = tl.load(
+                page_table + request * table_stride_row + logical_page * table_stride_col, present, other=-1,
+            ).to(tl.int64)
+            base = block * pool_stride + (position % PAGE_SPAN) * width
+            writable = present & (block >= 0) & (block < pool_blocks)
         groups = tl.arange(0, DIM // GROUP)
         if GLOBAL:
             scale = maximum * (1.0 / 6.0)
@@ -763,7 +777,7 @@ def _triton_kernels():
             inverse = tl.div_rn(1.0, encoded.to(tl.float32))
             real *= inverse[:, None]
             imag *= inverse[:, None]
-            tl.store(fp8 + base + DIM // 2 + groups, encoded)
+            tl.store(fp8 + base + DIM // 2 + groups, encoded, writable)
         else:
             scaled = tl.where(poison, maximum, tl.maximum(maximum, 6.0 * (2.0**-126))) * (1.0 / 6.0)
             bits = scaled.to(tl.int32, bitcast=True)
@@ -778,7 +792,7 @@ def _triton_kernels():
         high = tl.where(imag == 0, imag_sign, high)
         low = tl.where(real == real, low, ((real.to(tl.int32, bitcast=True) >> 28) & 8).to(tl.uint8))
         high = tl.where(imag == imag, high, ((imag.to(tl.int32, bitcast=True) >> 28) & 8).to(tl.uint8))
-        tl.store(packed + base + pair, (low | (high << 4)).reshape((DIM // 2,)))
+        tl.store(packed + base + pair, (low | (high << 4)).reshape((DIM // 2,)), writable)
 
     ns.pack_v41_swa_row = _pack_v41_swa_row
     ns.pack_v41_rotary_fp4_row = _pack_v41_rotary_fp4_row
@@ -1165,11 +1179,8 @@ def try_pack_swa_rows(kv):
     return packed
 
 
-def try_pack_rotary_fp4_rows(kv, freqs, positions, *, global_pool):
-    """Fuse indexed RoPE/FP4; the caller proves nonnegative positions."""
-    dim = KV_DIM if global_pool else INDEXER_HEAD_DIM
-    group = FP4_GROUP if global_pool else MX_GROUP
-    if not (
+def _rotary_fp4_supported(kv, freqs, positions, dim):
+    return (
         all(isinstance(value, torch.Tensor) and value.layout == torch.strided
             and not value.is_neg() and not value.is_conj() for value in (kv, freqs, positions))
         and kv.ndim == 2 and kv.shape[1] == dim and kv.dtype == torch.bfloat16 and kv.is_contiguous()
@@ -1178,13 +1189,50 @@ def try_pack_rotary_fp4_rows(kv, freqs, positions, *, global_pool):
         and freqs.ndim == 2 and freqs.shape[0] > 0 and 0 < freqs.shape[1] <= dim // 2
         and freqs.dtype == torch.complex64 and freqs.is_contiguous() and not freqs.is_conj()
         and kv.device == freqs.device == positions.device and _ppu_fast_path(kv)
-    ):
-        return None
-    packed = torch.empty((kv.shape[0], dim // 2 + dim // group), dtype=torch.uint8, device=kv.device)
+    )
+
+
+def _pack_rotary_fp4_rows(kv, freqs, positions, packed, dim, group, global_pool, *, requests=None, pool=None):
     if kv.shape[0]:
+        table = pool.table if pool is not None else None
+        layout = (
+            (packed.stride(0), packed.shape[0], *table.shape, *table.stride(), pool.span)
+            if table is not None else (0, 0, 0, 0, 0, 0, 0)
+        )
         _triton_kernels().pack_v41_rotary_fp4_row[(kv.shape[0],)](
             kv, torch.view_as_real(freqs), positions, packed, packed.view(torch.float8_e4m3fn),
-            positions.stride(0), freqs.shape[0] - 1, dim, group, freqs.shape[1], global_pool,
-            enable_fp_fusion=False,
+            positions.stride(0), freqs.shape[0] - 1, requests, table, *layout,
+            dim, group, freqs.shape[1], global_pool,
+            enable_fp_fusion=False, num_warps=1 if table is not None else 4,
         )
+
+
+def try_pack_rotary_fp4_rows(kv, freqs, positions, *, global_pool):
+    """Fuse indexed RoPE/FP4; the caller proves nonnegative positions."""
+    dim = KV_DIM if global_pool else INDEXER_HEAD_DIM
+    group = FP4_GROUP if global_pool else MX_GROUP
+    if not _rotary_fp4_supported(kv, freqs, positions, dim):
+        return None
+    packed = torch.empty((kv.shape[0], dim // 2 + dim // group), dtype=torch.uint8, device=kv.device)
+    _pack_rotary_fp4_rows(kv, freqs, positions, packed, dim, group, global_pool)
     return packed
+
+
+def prepare_local_prefill_global_store(kv, freqs, positions, requests, pool):
+    """Prepare the ordinary Global FP4 codec with a proven interleaved page destination."""
+    tensor, table = pool.tensor, pool.table
+    if not (
+        _rotary_fp4_supported(kv, freqs, positions, KV_DIM)
+        and all(isinstance(x, torch.Tensor) and x.layout == torch.strided and x.device == kv.device
+                and not x.is_neg() and not x.is_conj() for x in (requests, tensor, table))
+        and requests.shape == positions.shape and requests.dtype == torch.int64 and requests.is_contiguous()
+        and tensor.ndim == 2 and tensor.dtype == torch.uint8 and tensor.is_contiguous()
+        and 0 < pool.span <= pool.entries and tensor.shape[1] >= pool.entries * FP4_GLOBAL_ENTRY_BYTES
+        and table.ndim == 2 and table.dtype in (torch.int32, torch.int64) and min(table.stride()) > 0
+        and not any(torch._C._is_alias_of(tensor, x) for x in (kv, freqs, positions, requests, table))
+    ):
+        return None
+    return partial(
+        _pack_rotary_fp4_rows, kv, freqs, positions, tensor, KV_DIM, FP4_GROUP, True,
+        requests=requests, pool=pool,
+    )

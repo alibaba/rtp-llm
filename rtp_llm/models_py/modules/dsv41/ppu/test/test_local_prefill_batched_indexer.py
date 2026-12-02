@@ -1,8 +1,10 @@
 """Geometry and native-score equivalence for request-relative Prefill tiles."""
 
 import os
+from functools import wraps
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -12,6 +14,48 @@ from rtp_llm.models_py.modules.dsv41.ppu import local_prefill_indexer as batch
 
 
 class LocalPrefillIndexerLayoutTest(unittest.TestCase):
+    @patch.object(batch, "_try_gather_l20_indexer_keys", return_value=None)
+    def test_l20_indexer_only_bank_reuses_split_reads_until_a_full_pool_write(self, _gather):
+        group, = batch.score_groups((slice(0, 1), slice(1, 2)), (3, 5), 2, 32)
+        raw = [(torch.full((count, 64), i, dtype=torch.int8),
+                torch.full((count,), i, dtype=torch.int32)) for i, count in enumerate(group.counts, 1)]
+        calls = []
+
+        def read_pool(key, request, count, *, split_indexer):
+            self.assertEqual(key, (20, "indexer_kv"))
+            self.assertTrue(split_indexer)
+            self.assertEqual(count, group.counts[request])
+            calls.append(request)
+            return raw[request]
+
+        def signature(source, *, owners):
+            self.assertEqual(source, 20)
+            owners.extend(raw)
+            return "pool-stamp"
+
+        cache = SimpleNamespace(
+            _local_sg_source_enabled=False, _local_source_cache_eligible=lambda: True,
+            _local_source_native_read_stats={"closed": False}, _local_source_signature=signature,
+            _cp_shared_global_epoch=1, _try_read_local_source_pool=read_pool,
+            read_indexer_fp4=lambda source, rid, global_entries: raw[rid],
+        )
+        reference = batch._pack_keys(cache, 20, group)
+        shared = {}
+        first = batch._try_l20_indexer_only_keys(cache, 20, group, shared, "stream")
+        torch.testing.assert_close(first.quant, reference.quant, rtol=0, atol=0)
+        torch.testing.assert_close(first.scale, reference.scale, rtol=0, atol=0)
+        self.assertIs(batch._try_l20_indexer_only_keys(cache, 20, group, shared, "stream"), first)
+        self.assertEqual(calls, [0, 1])
+
+        cache._cp_shared_global_epoch += 1
+        raw[0][0].fill_(9)
+        new = batch._try_l20_indexer_only_keys(cache, 20, group, shared, "stream")
+        self.assertIsNot(new, first)
+        self.assertEqual(int(new.quant[0, 0]), 9)
+        self.assertEqual(calls, [0, 1, 0, 1])
+        cache._local_source_native_read_stats["closed"] = True
+        self.assertIsNone(batch._try_l20_indexer_only_keys(cache, 20, group, shared, "stream"))
+
     def test_large_score_tile_reuses_the_hierarchical_selector(self):
         logits = SimpleNamespace(shape=(9007, 65536))
         output = SimpleNamespace(shape=(9007, 512))
@@ -73,6 +117,93 @@ class LocalPrefillIndexerDeviceTest(unittest.TestCase):
         return SimpleNamespace(values=self.q.values[span], scales=self.q.scales[span])
 
     @torch.no_grad()
+    def test_l20_direct_page_gather_matches_ragged_legacy_bank(self):
+        group = batch.ScoreGroup(1, slice(0, 2), (257, 69), (0, 512), 581, 257, 2)
+        page_bytes = 256 * 68
+        host = torch.randint(0, 256, (5, page_bytes + 32), dtype=torch.uint8)
+        table = torch.tensor([[-1, -1, -1, -1], [4, -1, 0, -1], [2, -1, -1, -1]], device="cuda")
+        pool = SimpleNamespace(tensor=host.cuda(), table=table[:, ::2])
+        keys = batch._gather_l20_indexer_keys(pool, group)
+        banks = []
+        for physical, count in (((4, 0), 257), ((2,), 69)):
+            pages = host[list(physical)]
+            payload = pages[:, :256 * 64].contiguous().view(-1, 64)[:count].view(torch.int8)
+            scales = pages[:, 256 * 64:page_bytes].contiguous().view(torch.int32).view(-1)[:count]
+            banks.append((payload, scales))
+        expected = batch._join_key_banks(banks, group)
+        torch.testing.assert_close(keys.quant.cpu(), expected.quant, rtol=0, atol=0)
+        torch.testing.assert_close(keys.scale.cpu(), expected.scale, rtol=0, atol=0)
+
+        uniform = batch.ScoreGroup(1, slice(0, 2), (256, 256), (0, 256), 512, 256, 2)
+        packed = batch._gather_l20_indexer_keys(pool, uniform, uniform_count=256)
+        baseline = batch._gather_l20_indexer_keys(pool, uniform)
+        torch.testing.assert_close(packed.quant, baseline.quant, rtol=0, atol=0)
+        torch.testing.assert_close(packed.scale, baseline.scale, rtol=0, atol=0)
+
+    @torch.no_grad()
+    def test_l20_page_store_preserves_untouched_bytes(self):
+        from rtp_llm.models_py.modules.dsv41.ppu.graph_cache_kernels import write_local_prefill_segments
+
+        segments = [(3, 254, 4, 1), (0, 17, 5, 7)]
+        for width, planar in ((528, False), (288, False), (68, True)):
+            with self.subTest(width=width):
+                packed = torch.randint(0, 256, (12, width), dtype=torch.uint8)
+                expected = torch.full((5, 256 * width + 32), 231, dtype=torch.uint8)
+                pool = SimpleNamespace(tensor=expected.cuda(), entries=256)
+                write_local_prefill_segments(pool, packed.cuda(), segments, planar=planar)
+                for block, start, count, source in segments:
+                    for row in range(count):
+                        entry = (start + row) % 256
+                        value = packed[source + row]
+                        if planar:
+                            expected[block, entry * 64:(entry + 1) * 64] = value[:64]
+                            scale = 256 * 64 + entry * 4
+                            expected[block, scale:scale + 4] = value[64:]
+                        else:
+                            expected[block, entry * width:(entry + 1) * width] = value
+                torch.testing.assert_close(pool.tensor.cpu(), expected, rtol=0, atol=0)
+
+    @torch.no_grad()
+    def test_l20_indexed_ptpc_matches_quantizing_selected_rows(self):
+        from rtp_llm.models_py.modules.dsv41.ppu.ptpc_quant import (
+            quantize_ptpc_activation,
+            try_quantize_ptpc_indexed_activation,
+        )
+
+        hidden = torch.randn((131, 5120), dtype=torch.bfloat16, device="cuda")
+        index = torch.tensor([121, 0, 55, 130, 11, 67, 55], device="cuda")
+        quant, scale = try_quantize_ptpc_indexed_activation(hidden, index)
+        expected_q, expected_s = quantize_ptpc_activation(hidden[index])
+        torch.testing.assert_close(quant.view(torch.uint8), expected_q.view(torch.uint8), rtol=0, atol=0)
+        torch.testing.assert_close(scale, expected_s, rtol=0, atol=0)
+
+    @torch.no_grad()
+    def test_l20_indexer_q_pack_and_bounds_match_legacy(self):
+        from rtp_llm.models_py.modules.dsv41.ppu.local_prefill_indexer_quant import try_pack_l20_queries
+
+        for requests in (1, 2, 4):
+            with self.subTest(requests=requests):
+                rows = requests * 140
+                query = torch.randn((rows, 32, 128), device="cuda", dtype=torch.bfloat16)
+                query[0, :, :32] = 0
+                query[1, :, 32:64] = -0.0
+                positions = torch.arange(131072 - rows, 131072, device="cuda") * 2 - 131072
+                positions[0] = -3
+                positions[1] = 131080
+                req_ids = (torch.arange(rows, device="cuda", dtype=torch.int32) % requests) + 3
+                packed, starts, visible, ends = try_pack_l20_queries(
+                    query, positions, req_ids, 3, requests, 131072,
+                )
+                reference = batch._quantized_indexer_query(query)
+                legacy_starts = (req_ids - 3) * 131072
+                legacy_visible = (positions + 1).clamp(0, 131072).int()
+                torch.testing.assert_close(packed.values, reference.values, rtol=0, atol=0)
+                torch.testing.assert_close(packed.scales, reference.scales, rtol=0, atol=0)
+                torch.testing.assert_close(starts, legacy_starts, rtol=0, atol=0)
+                torch.testing.assert_close(visible, legacy_visible, rtol=0, atol=0)
+                torch.testing.assert_close(ends, legacy_starts + legacy_visible, rtol=0, atol=0)
+
+    @torch.no_grad()
     def test_dense_scores_match_each_request_with_odd_row_boundaries(self):
         logits = batch.dense_logits(self.q, self.bank, self.weights, self.offsets, self.visible, max(self.counts))
         for span, keys in zip(self.spans, self.keys):
@@ -82,6 +213,52 @@ class LocalPrefillIndexerDeviceTest(unittest.TestCase):
             )
             torch.testing.assert_close(logits[span, :len(keys)], expected, rtol=0, atol=0)
             self.assertTrue(logits[span, len(keys):].isneginf().all())
+
+    @torch.no_grad()
+    def test_dense_single_deepselect_ignores_unwritten_tail(self):
+        wheel = batch.deepselect_ops(torch.empty(1, device="cuda", dtype=torch.bfloat16))
+        if wheel is None:
+            self.skipTest("requires the DeepSelect wheel")
+        rows, width, k = 16384, 65536, batch.token_topk.K
+        scores = torch.empty((rows, width), device="cuda", dtype=torch.bfloat16)
+        score_bits = scores.view(torch.int16)
+        ends = torch.empty(rows, device="cuda", dtype=torch.int32)
+        lengths = (0, 1, 511, 512, 513, 1025, 3073, 8193, 16385, 32769, 63489, 65535, 65536)
+        for group, end in enumerate(lengths):
+            part = slice(rows * group // len(lengths), rows * (group + 1) // len(lengths))
+            ends[part].fill_(end)
+            scores[part, :end].fill_(-1)
+            scores[part, max(0, end - k):end].fill_(1)
+            if group % 2:
+                score_bits[part, end::2].fill_(0x7FC1)
+                score_bits[part, end + 1::2].fill_(-63)  # BF16 0xffc1
+            else:
+                scores[part, end:].fill_(float("inf"))
+
+        alignment, select, page_transform = wheel
+        calls = []
+
+        @wraps(select)
+        def record_select(*args, **kwargs):
+            calls.append(kwargs["abort_when_nan_found"])
+            return select(*args, **kwargs)
+
+        poisoned = torch.empty((rows, k), device="cuda", dtype=torch.int32)
+        masked = torch.empty_like(poisoned)
+        with patch.object(batch, "deepselect_ops", return_value=(alignment, record_select, page_transform)):
+            with patch.dict(os.environ):
+                os.environ.pop(batch._DEEPSELECT_UNMASKED_TAIL_ENV, None)
+                self.assertTrue(batch._try_dense_topk_nan_retry(scores, ends, poisoned, wide=True, single=True))
+            self.assertEqual(calls, [False])
+            batch._mask_tail_kernel[(rows,)](scores, ends, width, scores.stride(0), 512)
+            with patch.dict(os.environ, {batch._DEEPSELECT_UNMASKED_TAIL_ENV: "0"}):
+                self.assertTrue(batch._try_dense_topk_nan_retry(scores, ends, masked, wide=True, single=True))
+        self.assertEqual(calls, [False, False])
+
+        column = torch.arange(k, device="cuda", dtype=torch.int32)
+        expected = torch.where(column < ends[:, None], (ends - k).clamp_min(0)[:, None] + column, -1)
+        torch.testing.assert_close(poisoned, expected, rtol=0, atol=0)
+        torch.testing.assert_close(poisoned, masked, rtol=0, atol=0)
 
     @torch.no_grad()
     def test_sparse_scores_and_relative_remap_match_each_request(self):

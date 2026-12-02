@@ -8,6 +8,7 @@ import hashlib
 import logging
 import math
 import os
+from bisect import bisect_left
 from functools import lru_cache
 from importlib.machinery import ExtensionFileLoader
 from types import BuiltinFunctionType, MethodDescriptorType, SimpleNamespace
@@ -87,6 +88,16 @@ def _source_tensor_key(tensor):
     if not isinstance(tensor, torch.Tensor):
         return type(tensor), id(tensor)
     return tensor_metadata_key(tensor)
+
+
+def _local_page_copy_compatible(pool, rows, width):
+    tensor = pool.tensor
+    return (all(_local_swa_raw_tensor(value) and value.dtype == torch.uint8
+                and value.ndim == 2 and value.is_contiguous()
+                and value.data_ptr() % 4 == 0 for value in (tensor, rows))
+            and tensor.shape[1] >= pool.entries * width and tensor.shape[1] % 4 == 0
+            and rows.shape[1] == width and rows.device == tensor.device
+            and not torch._C._is_alias_of(tensor, rows))
 
 
 class _StagedSwaSegments(NamedTuple):
@@ -1062,6 +1073,118 @@ class SharedNativeCache(NativeCacheBridge):
         ))
         return True
 
+    def try_insert_local_l20_source_batch(
+        self, tile, global_rows, indexer_rows, *, proof, prefill_layout,
+        indexer_transform=None, global_frequencies=None,
+    ):
+        """Publish full ratio-one compressed rows in one write per native pool.
+
+        Transform arguments use BF16 global latents and Indexer pre-norm
+        projections. Admit both pools and all destination rows before writing.
+        """
+        from rtp_llm.models_py.modules.dsv41.ppu.prefill import _valid_local_producer_rotary_proof
+
+        stats = self._local_source_native_write_stats
+        if (not self._local_source_native_write_enabled or stats["closed"]
+                or self._local_source_native_read_stats["closed"]
+                or self._local_source_native_read_nonce is not self._local_source_native_read_birth_nonce
+                or not self._local_source_native_read_business() or self.geometry.ratio(20) != 1
+                or not _valid_local_producer_rotary_proof(
+                    proof, cache=self, layer_id=20, prefill_layout=prefill_layout,
+                )):
+            return False
+        row_count = sum(end - start for _, start, end, _, _, _ in tile)
+        if not 0 < row_count <= 16384:
+            return False
+        row_start = tile[0][4].start
+        selected = slice(row_start, row_start + row_count)
+        positions = proof.positions[selected]
+        request_ids = proof.request_ids[selected]
+        targets = []
+        for tag, rows in (("global_kv_1", global_rows), ("indexer_kv", indexer_rows)):
+            key = 20, tag
+            pool = self.pools[key]
+            width = _WIDTH[tag]
+            if not self._local_source_native_read_device(pool) or not 0 < pool.span <= pool.entries:
+                return False
+            write = None
+            if tag == "global_kv_1" and global_frequencies is not None:
+                from rtp_llm.models_py.modules.dsv41.ppu._quant import prepare_local_prefill_global_store
+
+                write = prepare_local_prefill_global_store(rows, global_frequencies, positions, request_ids, pool)
+                if write is None:
+                    return False
+            elif tag == "indexer_kv" and indexer_transform is not None:
+                from rtp_llm.models_py.modules.dsv41.ppu.norm_store import (
+                    prepare_local_prefill_indexer_store,
+                )
+
+                write = prepare_local_prefill_indexer_store(
+                    rows, *indexer_transform, positions, request_ids, pool,
+                )
+                if write is None:
+                    return False
+            elif not _local_page_copy_compatible(pool, rows, width) or rows.shape[0] != row_count:
+                return False
+            mirror = self._verified_local_source_native_table(key, pool)
+            if mirror is None:
+                return False
+            segments, records, seen = [], [], set()
+            offset = 0
+            for request, start, end, append, row_slice, _ in tile:
+                count = end - start
+                if (type(request) is not int or not 0 <= request < len(proof.ranges) or count <= 0
+                        or start != append or end != self.lengths[request]
+                        or proof.ranges[request] != (row_start + offset, start, count)
+                        or row_slice != slice(row_start + offset, row_start + offset + count)):
+                    return False
+                first_page, page_end = start // pool.span, (end - 1) // pool.span + 1
+                if page_end > mirror.shape[1]:
+                    return False
+                for column, block in enumerate(mirror[request, first_page:page_end].tolist(), first_page):
+                    if not 0 <= block < pool.tensor.shape[0] or block in seen:
+                        return False
+                    seen.add(block)
+                    if write is None:
+                        begin = max(start, column * pool.span)
+                        span_count = min(end, (column + 1) * pool.span) - begin
+                        segments.append((block, begin % pool.span, span_count, offset + begin - start))
+                offset += count
+                records.append(dict(source=20, tag=tag, request=request, count=count, ratio=1,
+                                    entries=pool.entries, span=pool.span, page_rows=pool.span,
+                                    stride=pool.tensor.shape[1], blocks=pool.tensor.shape[0],
+                                    rawstart=start, first=start, first_page=first_page,
+                                    written_pages=page_end - first_page))
+            targets.append((pool, rows, tag, segments, records, write))
+        global_pool, indexer_pool = (target[0] for target in targets)
+        indexer_inputs = (indexer_pool.tensor, indexer_pool.table, indexer_rows)
+        if indexer_transform is not None:
+            norm_weight, _, frequencies = indexer_transform
+            indexer_inputs += (norm_weight, frequencies, proof.positions, proof.request_ids)
+        if any(value is not None and torch._C._is_alias_of(global_pool.tensor, value)
+               for value in indexer_inputs):
+            return False
+
+        from rtp_llm.models_py.modules.dsv41.ppu.graph_cache_kernels import write_local_prefill_segments
+
+        self._invalidate_source_readbacks()
+        for pool, rows, tag, segments, records, write in targets:
+            if write is not None:
+                write()
+            else:
+                write_local_prefill_segments(pool, rows, segments, planar=tag == "indexer_kv")
+            stats["launches"] += 1
+            stats["writes"] += len(records)
+            stats["rows"] += row_count
+            stats["bytes"] += row_count * _WIDTH[tag]
+        for records in zip(*(target[4] for target in targets)):
+            for record in records:
+                count = record["count"]
+                self.writes.append(dict(layer=20, tag=record["tag"], request=record["request"],
+                                        rows=count, owned_rows=count))
+                stats["geometries"].append(record)
+        return True
+
     def _local_source_native_binding_valid(self, key, pool):
         return _local_pool_binding_valid(
             key, pool, self._local_source_native_read_bindings.get(key),
@@ -1895,6 +2018,71 @@ class SharedNativeCache(NativeCacheBridge):
         stats["launches"] += 1
         stats["direct" if direct else "packet"] += 1
         return output
+
+    def try_stage_local_l20_swa(self, packed, producer_rows, replay_starts, *, proof, prefill_layout):
+        """Write compact checkpoint segments and retain only the proved replay suffix."""
+        from rtp_llm.models_py.modules.dsv41.ppu.prefill import _valid_local_producer_rotary_proof
+
+        pool = self.pools[20, "swa_kv"]
+        if (not self._local_source_native_read_business() or not self._local_source_native_read_device(pool)
+                or self._local_swa_native_geometry(pool, packed) is None
+                or not _local_page_copy_compatible(pool, packed, _WIDTH["swa_kv"])
+                or packed.shape[0] != len(producer_rows) or len(replay_starts) != len(self.lengths)
+                or not _valid_local_producer_rotary_proof(
+                    proof, cache=self, layer_id=20, prefill_layout=prefill_layout,
+                )):
+            return False
+        host = self._verified_local_swa_write_table(pool)
+        if host is None:
+            return False
+
+        def source_slice(first, count):
+            start = bisect_left(producer_rows, first)
+            stop = start + count
+            if (stop > len(producer_rows) or producer_rows[start] != first
+                    or producer_rows[stop - 1] != first + count - 1):
+                return None
+            return slice(start, stop)
+
+        segments, saved, seen = [], [], set()
+        for request, ((offset, start, length), replay) in enumerate(zip(proof.ranges, replay_starts)):
+            end = start + length
+            if not start <= replay < end:
+                return False
+            tail = source_slice(offset + replay - start, end - replay)
+            page_start, page_end = start // pool.span, (end - 1) // pool.span + 1
+            if tail is None or page_end > host.shape[1]:
+                return False
+            written = []
+            for column, block in enumerate(host[request, page_start:page_end].tolist(), page_start):
+                stop = min(end, (column + 1) * pool.span)
+                if block == -1 and stop <= end - self.geometry.window:
+                    continue
+                if not 0 <= block < pool.tensor.shape[0] or block in seen:
+                    return False
+                seen.add(block)
+                begin = max(start, column * pool.span, stop - pool.entries)
+                count = stop - begin
+                source = source_slice(offset + begin - start, count)
+                if source is None:
+                    return False
+                segments.append((block, begin % pool.entries, count, source.start))
+                written.extend(range(begin, stop))
+            saved.append((replay, tail, written))
+        if not segments:
+            return False
+
+        from rtp_llm.models_py.modules.dsv41.ppu.graph_cache_kernels import write_local_prefill_segments
+
+        write_local_prefill_segments(pool, packed, segments)
+        stats = self._local_swa_native_write_stats
+        stats["requests"] += len(saved)
+        stats["launches"] += 1
+        for request, (replay, tail, written) in enumerate(saved):
+            self._fresh_swa[20, request] = _StagedSwaSegments(replay, packed[:0], packed[tail])
+            self.writes.append(dict(layer=20, tag=pool.framework_tag, request=request,
+                                    rows=len(written), absolute_positions=written, owned_rows=len(written)))
+        return True
 
     def stage_swa(
         self, layer, positions, requests, packed, prefixes, *,

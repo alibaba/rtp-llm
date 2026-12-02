@@ -17,6 +17,7 @@ import torch
 from rtp_llm.models_py.modules.dsv41.fp8 import _v41_prefill_topk as _topk
 from rtp_llm.models_py.modules.dsv41.ppu import _quant
 from rtp_llm.models_py.modules.dsv41.ppu.optimization_config import env_value as optimization_env_value
+from rtp_llm.models_py.modules.dsv41.ppu.topk import deepselect_ops
 
 
 ENV = "RTP_V41_PPU_LOCAL_PREFILL_TOKEN_TOPK"
@@ -114,30 +115,42 @@ def try_select_tokens(logits, visible, *, bounds=None, out=None, disposable=Fals
     """
     if not is_supported(logits, visible, bounds=bounds, out=out, disposable=disposable):
         return None
-    try:
-        select, canonicalize = _native_ops(bounds is not None)
-    except ImportError:
-        return None
+    wheel = deepselect_ops(logits) if bounds is None else None
     rows, width = logits.shape
     ends = torch.empty((rows,), dtype=torch.int32, device=logits.device)
     output = out if out is not None else torch.empty((rows, K), dtype=torch.int32, device=logits.device)
-    try:
-        hierarchical = _hierarchical_ops(logits, ends, output) if bounds is None else None
-    except ImportError:
-        return None
-    if hierarchical is not None:
-        select, canonicalize = hierarchical
+    if wheel is None:
+        try:
+            select, canonicalize = _native_ops(bounds is not None)
+            hierarchical = _hierarchical_ops(logits, ends, output) if bounds is None else None
+        except ImportError:
+            return None
+        if hierarchical is not None:
+            select, canonicalize = hierarchical
     _topk._prefill_topk_bounds_kernel[((rows + 255) // 256,)](
         visible, ends, rows, width, visible.stride(0), 256,
     )
-    if bounds is None:
-        starts = torch.zeros_like(ends)
-    else:
+    if bounds is not None:
         ends = torch.minimum(ends, bounds[1].clamp(0, width))
         starts = torch.minimum(bounds[0].clamp(0, width), ends)
     # Candidate block pooling/publication must already be complete. Collapse
     # both NaN signs above finite values, preserving the legacy finite count.
     logits.nan_to_num_(nan=torch.inf, posinf=torch.inf, neginf=-torch.inf)
+    if wheel is not None:
+        get_alignment, select, _ = wheel
+        alignment = get_alignment()[0] // logits.element_size()
+        scores = logits
+        if logits.stride(0) % alignment:
+            stride = (width + alignment - 1) // alignment * alignment
+            scores = torch.empty((rows, stride), dtype=logits.dtype, device=logits.device)[:, :width]
+            scores.copy_(logits)
+        select(
+            scores, K, end=ends, indices_type=torch.int32, sorted_index=True,
+            output_idx=output, idx_oob_fill_value=-1, return_value=False,
+        )
+        return _topk.finish_tokens(logits, ends, output)
+    if bounds is None:
+        starts = torch.zeros_like(ends)
     result = select(logits, starts, ends, output)
     if hierarchical is not None and result is not output:
         raise RuntimeError("local Prefill hierarchical TopK admission changed before launch")

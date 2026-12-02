@@ -126,6 +126,7 @@ def _prefill_candidate_pool_kernel(
     token_ends=None,
     FILTER_TOKENS: tl.constexpr = False,
     block_lengths=None,
+    native_metadata=None,
 ):
     row = tl.program_id(0).to(tl.int64)
     blocks = tl.program_id(1) * TILE + tl.arange(0, TILE)
@@ -152,6 +153,19 @@ def _prefill_candidate_pool_kernel(
         tl.where(length > 0, float("inf"), -float("inf")),
         pooled,
     )
+    if native_metadata is not None:
+        canonical = tl.where(pooled == 0.0, 0.0, pooled)
+        bits = canonical.to(tl.uint32, bitcast=True) >> 16
+        rank = tl.where(bits < 0x8000, bits ^ 0x8000, bits ^ 0xFFFF)
+        pooled = tl.where(pooled != pooled, 0xFFFF, rank).to(tl.int32)
+        if tl.program_id(1) == 0:
+            ends = tl.minimum(tl.maximum(length, 0), WIDTH)
+            rows = tl.num_programs(0)
+            tl.store(native_metadata + row, tl.cdiv(ends, BLOCK_SIZE))
+            tl.store(native_metadata + rows + row, ends)
+        # The raw max above must see the original NaNs. After that, collapse
+        # both NaN signs for token selection without a second full-slab pass.
+        tl.store(logits + row * STRIDE + columns, float("inf"), mask & (values != values))
     if RETURN_IDS:
         valid = (blocks < NBLOCKS) & (pooled > -float("inf"))
         tl.store(

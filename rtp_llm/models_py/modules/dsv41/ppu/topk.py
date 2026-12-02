@@ -4,9 +4,45 @@ Scores keep their producer's dtype and candidate domain. In particular,
 SG output is never passed through local Prefill's sanitizer/finite finish.
 """
 
+import os
+from functools import lru_cache
+
 import torch
 
 from rtp_llm.models_py.modules.dsv41.ppu import _quant
+from rtp_llm.models_py.modules.dsv41.ppu.optimization_config import (
+    DEEPSELECT_TOPK,
+    enabled,
+)
+
+
+@lru_cache(maxsize=1)
+def _load_deepselect():
+    try:
+        from deep_select import get_stride_requirement, topk, topk_page_transform
+    except ImportError:
+        return None
+    return get_stride_requirement, topk, topk_page_transform
+
+
+def deepselect_ops(scores):
+    """Prefer the wheel for qualified local Prefill BF16 scores."""
+    if (
+        enabled(DEEPSELECT_TOPK, default=True)
+        # The wheel can choose different representatives of cutoff ties.
+        and not torch.are_deterministic_algorithms_enabled()
+        and scores.dtype == torch.bfloat16
+        and scores.is_cuda
+        and _quant.is_ppu()
+        and torch.cuda.get_device_capability(scores.device) == (8, 9)
+    ):
+        wheel = _load_deepselect()
+        if wheel is None and os.environ.get(DEEPSELECT_TOPK) == "1":
+            raise RuntimeError(
+                f"{DEEPSELECT_TOPK}=1 requires the PPU DeepSelect wheel with paged TopK"
+            )
+        return wheel
+    return None
 
 
 def select_tokens(scores, lengths, *, contract, **options):

@@ -218,6 +218,85 @@ class L20QueryProjectionContracts(unittest.TestCase):
         weights.assert_called_once()
         self.assertIs(weights.call_args.args[0], x, "BF16 weights projection retains full M4096 arithmetic")
 
+    @torch.no_grad()
+    def test_split_swa_copies_joined_stride_only_on_fused_pack_decline(self):
+        from rtp_llm.models_py.modules.dsv41.ppu import norm_store, ptpc_quant
+
+        hidden = torch.ones((12, 8), dtype=torch.bfloat16)
+        projection_rows = torch.tensor([1, 4, 5, 8, 10])
+        query_rows = torch.tensor([2, 4])
+        payload = torch.zeros((5, 8), dtype=torch.float8_e4m3fn)
+        scale = torch.ones((5, 1), dtype=torch.float32)
+        raw_kv = torch.arange(5 * 512, dtype=torch.bfloat16).view(5, 512)
+        wq_a = NS(
+            weight=torch.empty((1280, 8)),
+            forward_quantized=Mock(return_value=torch.zeros((2, 1280), dtype=torch.bfloat16)),
+        )
+        wkv = NS(weight=torch.empty((512, 8)), forward_quantized=Mock(return_value=raw_kv))
+        prepared = NS(_sources=(wq_a, wkv), _current=lambda: True, _input_supported=lambda value: True)
+        op = NS(
+            wq_a=wq_a, wkv=wkv, wq_b=object(), _local_prefill_qkv=prepared,
+            q_norm=Mock(side_effect=lambda value, **kwargs: value),
+        )
+        kwargs = dict(
+            fused_qkv=True, reuse_ptpc=True, split_retained_query=True, defer_kv_norm=True,
+            projection_rows=projection_rows, query_rows=query_rows,
+            q_projector=Mock(return_value=torch.empty((2, 8))),
+        )
+        with patch.object(ptpc_quant, "try_quantize_ptpc_indexed_activation", return_value=(payload, scale)):
+            _, _, original, _ = layers.PPUAttentionProjections.project_query_kv(op, hidden, **kwargs)
+            _, _, deferred, _ = layers.PPUAttentionProjections.project_query_kv(
+                op, hidden, defer_split_kv_layout=True, **kwargs,
+            )
+        self.assertEqual(original.stride(), (1792, 1))
+        self.assertIs(deferred, raw_kv)
+        self.assertEqual(op._last_local_prefill_qa_rows, len(query_rows))
+        self.assertTrue(torch.equal(deferred, original))
+
+        freqs = torch.ones((5, 32), dtype=torch.complex64)
+        norm = Mock(weight=torch.ones(512), variance_epsilon=1e-6, side_effect=lambda x, **kw: x)
+        encoded = torch.zeros((5, 528), dtype=torch.uint8)
+        attention = NS(kv_norm=norm, ops=NS(encode_kv=Mock(return_value=encoded)))
+        with patch.object(norm_store, "try_norm_rope_pack_swa", side_effect=(encoded, None)) as pack, patch.object(
+            attention_layer, "_rope_tail", side_effect=lambda x, freqs: x,
+        ):
+            self.assertIs(
+                attention_layer._pack_raw_prefill_swa(attention, deferred, freqs, fallback_row_stride=1792), encoded,
+            )
+            norm.assert_not_called()
+            self.assertIs(
+                attention_layer._pack_raw_prefill_swa(attention, deferred, freqs, fallback_row_stride=1792), encoded,
+            )
+        self.assertIs(pack.call_args.args[0], deferred)
+        norm.assert_called_once()
+        restored = norm.call_args.args[0]
+        self.assertEqual(restored.stride(), original.stride())
+        self.assertTrue(torch.equal(restored, original))
+        self.assertTrue(norm.call_args.kwargs["allow_strided"])
+
+    def test_indexed_ptpc_query_pair_declines_unsupported_metadata(self):
+        from rtp_llm.models_py.modules.dsv41.ppu import ptpc_quant
+
+        hidden = torch.empty((20, 16), dtype=torch.bfloat16)
+        producer_rows = torch.arange(16)
+        with patch.object(ptpc_quant, "_indexed_activation_supported", return_value=True), patch.object(
+            ptpc_quant, "_quantize_device", side_effect=AssertionError("invalid metadata reached the kernel"),
+        ):
+            for rows, run_rows in (
+                (torch.arange(4, dtype=torch.int32), 4),
+                (torch.arange(8)[::2], 4),
+                (torch.arange(4).reshape(2, 2), 4),
+                (torch.arange(9), 1),
+                (torch.arange(17), 17),
+                (torch.arange(5), 4),
+                (torch.arange(4), True),
+                (torch.arange(4), 0),
+            ):
+                with self.subTest(rows=rows, run_rows=run_rows):
+                    self.assertIsNone(ptpc_quant.try_quantize_ptpc_indexed_activation_with_query(
+                        hidden, producer_rows, rows, query_run_rows=run_rows,
+                    ))
+
     @torch.inference_mode()
     def test_full_cache_publication_and_selected_outputs_are_unchanged(self):
         results = []
@@ -225,12 +304,22 @@ class L20QueryProjectionContracts(unittest.TestCase):
             ENV: "1", "RTP_V41_PPU_LOCAL_PREFILL_WORKSPACE": "1",
             DENSE_PROJECTIONS: "0",
             "RTP_V41_PPU_LOCAL_PREFILL_AIU_PRENORM": "0",
+            "RTP_V41_PPU_MEGA_ATTENTION": "0",
+            "RTP_V41_PPU_NORM_STORE": "0",
             "RTP_V41_PPU_QUANT_MODE": "mxfp4_fp8_ptpc",
             attention_layer.FUSION_ENV: "0", attention_layer.STREAMS_ENV: "0",
         }
+
+        def cpu_rms_norm(hidden, weight, eps):
+            return torch.nn.functional.rms_norm(
+                hidden, (hidden.shape[-1],), weight.to(hidden.dtype), eps,
+            )
+
         for early in (False, True):
             with ExitStack() as stack:
                 stack.enter_context(patch.dict(os.environ, environment))
+                stack.enter_context(patch.object(layers, "rms_norm", cpu_rms_norm))
+                stack.enter_context(patch.object(attention_layer._step_prefill, "rms_norm", cpu_rms_norm))
                 stack.enter_context(patch.object(attention_layer, "optimized_diagnostics_enabled", return_value=False))
                 stack.enter_context(patch.object(attention_layer, "prepare_packed_attention", return_value=(None, "disabled")))
                 stack.enter_context(patch.object(attention_layer, "_local_prefill_dense_projections_enabled", return_value=early))
@@ -269,6 +358,89 @@ class L20QueryProjectionContracts(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("RTP_V41_TEST_LOCAL_WORKSPACE_DEVICE") == "1", "explicit PPU device test")
 class L20NativeProjectionRows(unittest.TestCase):
+    @torch.inference_mode()
+    def test_swa_pack_composes_producer_rows_with_frequency_positions(self):
+        from rtp_llm.models_py.modules.dsv41.ppu.norm_store import try_norm_rope_pack_swa
+
+        self.assertTrue(is_ppu())
+        device = "cuda:0"
+        torch.manual_seed(20261201)
+        offsets = torch.arange(4096, device=device)
+        selected = offsets[(offsets % 256 >= 128) | (offsets >= 4096 - 140)]
+        phase = torch.randn((131072, 32), device=device)
+        freqs = torch.polar(torch.ones_like(phase), phase)
+        gamma = torch.randn(512, dtype=torch.bfloat16, device=device)
+        for batch in (1, 2, 4):
+            with self.subTest(batch=batch):
+                positions = (126976 + offsets).repeat(batch)
+                rows = (selected[None, :] + 4096 * torch.arange(batch, device=device)[:, None]).reshape(-1)
+                raw = torch.randn((rows.numel(), 512), dtype=torch.bfloat16, device=device)
+                raw[0, :4] = raw.new_tensor([-0.0, 0.0, float("nan"), float("inf")])
+                expected = try_norm_rope_pack_swa(raw, gamma, 1e-6, freqs[positions[rows]])
+                actual = try_norm_rope_pack_swa(
+                    raw, gamma, 1e-6, freqs, positions=positions, source_rows=rows,
+                )
+                self.assertIsNotNone(expected)
+                self.assertIsNotNone(actual)
+                self.assertTrue(torch.equal(actual, expected))
+
+    @torch.inference_mode()
+    def test_indexed_ptpc_produces_exact_swa_and_retained_query_pairs(self):
+        from rtp_llm.models_py.modules.dsv41.ppu import ptpc_quant
+
+        self.assertTrue(is_ppu())
+        torch.manual_seed(20261201)
+        device = "cuda:0"
+        hidden = torch.randn((16384, 5120), device=device, dtype=torch.bfloat16)
+        hidden[2034, :4] = torch.tensor(
+            [float("nan"), float("inf"), float("-inf"), -0.0], device=device, dtype=hidden.dtype,
+        )
+        for widths in ((2060,), (2060,) * 2, (2070, 2055, 1914), (2060,) * 4):
+            with self.subTest(widths=widths):
+                producer_rows = torch.cat([
+                    torch.arange(request * 4096 + 16, request * 4096 + 16 + width, device=device)
+                    for request, width in enumerate(widths)
+                ])
+                query_rows = torch.cat([
+                    torch.arange(sum(widths[:count]) - 140, sum(widths[:count]), device=device)
+                    for count in range(1, len(widths) + 1)
+                ])
+                reference = ptpc_quant.try_quantize_ptpc_indexed_activation(hidden, producer_rows)
+                candidate = ptpc_quant.try_quantize_ptpc_indexed_activation_with_query(
+                    hidden, producer_rows, query_rows,
+                )
+                self.assertIsNotNone(reference)
+                self.assertIsNotNone(candidate)
+                reference_payload, reference_scale = reference
+                (swa_payload, swa_scale), (query_payload, query_scale) = candidate
+                self.assertTrue(torch.equal(swa_payload.view(torch.uint8), reference_payload.view(torch.uint8)))
+                self.assertTrue(torch.equal(swa_scale.view(torch.int32), reference_scale.view(torch.int32)))
+                self.assertTrue(torch.equal(
+                    query_payload.view(torch.uint8), reference_payload.view(torch.uint8)[query_rows],
+                ))
+                self.assertTrue(torch.equal(
+                    query_scale.view(torch.int32), reference_scale.view(torch.int32)[query_rows],
+                ))
+
+    @torch.inference_mode()
+    def test_split_swa_dense_and_joined_raw_layout_pack_exact_bytes(self):
+        from rtp_llm.models_py.modules.dsv41.ppu.norm_store import try_norm_rope_pack_swa
+
+        self.assertTrue(is_ppu())
+        torch.manual_seed(20261201)
+        raw = torch.randn((8240, 512), device="cuda:0", dtype=torch.bfloat16)
+        gamma = torch.randn((512,), device=raw.device, dtype=raw.dtype)
+        phase = torch.randn((raw.shape[0], 32), device=raw.device)
+        freqs = torch.polar(torch.ones_like(phase), phase)
+        joined_layout = torch.empty_strided(
+            raw.shape, (1792, 1), dtype=raw.dtype, device=raw.device,
+        ).copy_(raw)
+        original = try_norm_rope_pack_swa(joined_layout, gamma, 1e-6, freqs)
+        direct = try_norm_rope_pack_swa(raw, gamma, 1e-6, freqs)
+        self.assertIsNotNone(original)
+        self.assertIsNotNone(direct)
+        self.assertTrue(torch.equal(original, direct))
+
     @torch.inference_mode()
     def test_qb_and_indexer_retained_rows_match_full_native_gemm_bytes(self):
         self.assertTrue(is_ppu())

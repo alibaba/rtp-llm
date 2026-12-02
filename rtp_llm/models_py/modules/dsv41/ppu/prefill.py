@@ -25,7 +25,11 @@ from rtp_llm.models_py.modules.dsv41.ppu.packed_attention import compact_prefix
 from rtp_llm.models_py.modules.dsv41.ppu.rmsnorm import rms_norm
 from rtp_llm.models_py.modules.dsv41.ppu.rope import rotate
 from rtp_llm.models_py.modules.dsv41.ppu.weight import V41Geometry
-from rtp_llm.models_py.modules.dsv41.ppu.optimization_config import env_value as optimization_env_value
+from rtp_llm.models_py.modules.dsv41.ppu.optimization_config import (
+    L20_SAIL_ALIGNMENT,
+    L20_SAIL_REFINEMENTS,
+    env_value as optimization_env_value,
+)
 
 
 def _rms_norm(x: torch.Tensor, weight: Optional[torch.Tensor], eps: float):
@@ -765,6 +769,7 @@ def _global_write_ranges(positions, request_ids, append_starts, prefill_layout):
 _PRODUCER_TILE_ENTRIES = 8192
 _DIRECT_PRODUCER_WRITE_ENV = "RTP_V41_PPU_CP8_DIRECT_PRODUCER_WRITE"
 LOCAL_PREFILL_ROTARY_PACK_ENV = "RTP_V41_PPU_LOCAL_PREFILL_ROTARY_PACK"
+_L20_BATCH_INDEXER_K_ENV = "RTP_V41_PPU_PREFILL_L20_BATCH_INDEXER_K_GEMM"
 
 
 class _LocalProducerRotaryProof(NamedTuple):
@@ -841,17 +846,17 @@ def _make_local_producer_rotary_proof(ticket, *, cache, layer_id, prefixes, leng
     ) else None
 
 
-def _producer_tiles(requests, ratio):
+def _producer_tiles(requests, ratio, limit=_PRODUCER_TILE_ENTRIES):
     """Group adjacent whole requests without crossing a compression pair."""
     tile, count = [], 0
     for request in requests:
         _, start, end, _, _, _ = request
         entries = (end - start) // ratio
         aligned = start % ratio == 0 and end % ratio == 0
-        if tile and (not aligned or count + entries > _PRODUCER_TILE_ENTRIES):
+        if tile and (not aligned or count + entries > limit):
             yield tile
             tile, count = [], 0
-        if not aligned or entries > _PRODUCER_TILE_ENTRIES:
+        if not aligned or entries > limit:
             yield [request]
         else:
             tile.append(request)
@@ -861,15 +866,31 @@ def _producer_tiles(requests, ratio):
 
 
 def _tiled_producer_inputs(
-    requests, ops, layer, eps, freqs, values, scores, positions, ratio, tag
+    requests, ops, layer, eps, freqs, values, scores, positions, ratio, tag,
+    *, write_l20_batch=None, refine_l20_batch=False,
 ):
     pack_rotary = getattr(ops, "try_encode_rotary_kv", None)
-    for tile in _producer_tiles(requests, ratio):
+
+    def encode_global(latent, entry_positions, rotation):
+        packed_global = (
+            pack_rotary(latent, freqs, entry_positions, global_pool=True)
+            if pack_rotary is not None else None
+        )
+        if packed_global is None:
+            if rotation is None:
+                rotation = freqs[entry_positions.clamp_max(freqs.shape[0] - 1)]
+            packed_global = ops.encode_kv(_rope_tail(latent, rotation), pool_tag=tag)
+        return packed_global, rotation
+
+    limit = 16384 if write_l20_batch is not None else _PRODUCER_TILE_ENTRIES
+    for tile in _producer_tiles(requests, ratio, limit):
         if len(tile) == 1:
+            _, start, end, _, _, _ = tile[0]
             # Odd prefixes, unpaired tails, and oversized requests use the
-            # original producer, including its CSA carry and error checks.
-            yield tile[0], None
-            continue
+            # original producer. L20's ratio-one page writer admits one request.
+            if not refine_l20_batch or not 0 < end - start <= limit:
+                yield tile[0], None
+                continue
 
         with record_function_range("dsv41.ppu.prefill.compressor.tile"):
             begin, end = tile[0][4].start, tile[-1][4].stop
@@ -885,19 +906,20 @@ def _tiled_producer_inputs(
                     eps,
                 )
             entry_positions = positions[begin:end:ratio]
-            rotation = None
-            packed_global = (
-                pack_rotary(latent, freqs, entry_positions, global_pool=True)
-                if pack_rotary is not None else None
+            packed_global, rotation = (
+                (None, None) if refine_l20_batch else encode_global(latent, entry_positions, None)
             )
-            if packed_global is None:
-                rotation = freqs[entry_positions.clamp_max(freqs.shape[0] - 1)]
-                packed_global = ops.encode_kv(_rope_tail(latent, rotation), pool_tag=tag)
             counts = tuple((request[2] - request[1]) // ratio for request in tile)
-            # Keep the GEMM shape of each request. Tile the row-local norm,
-            # rotary embedding and codec around that BF16 rounding boundary.
+            # The existing path keeps each request's GEMM shape and rounds
+            # its projection to BF16 before row-local norm and encoding.
             weight = layer.index_wk.weight
-            if isinstance(layer.index_wk, PPUPTPCLinear):
+            if len(tile) == 1:
+                projected = (layer.index_wk(latent) if isinstance(layer.index_wk, PPUPTPCLinear)
+                             else F.linear(latent, weight))
+            elif (refine_l20_batch and optimization_env_value(_L20_BATCH_INDEXER_K_ENV) == "1"
+                    and weight.dtype == latent.dtype and not isinstance(layer.index_wk, PPUPTPCLinear)):
+                projected = F.linear(latent, weight)
+            elif isinstance(layer.index_wk, PPUPTPCLinear):
                 if (
                     os.environ.get(_DIRECT_PRODUCER_WRITE_ENV, "0") == "1"
                     and not torch.is_grad_enabled()
@@ -926,6 +948,11 @@ def _tiled_producer_inputs(
             if fusion_enabled(NORM_STORE):
                 from rtp_llm.models_py.modules.dsv41.ppu.norm_store import try_norm_rope_pack_indexer
 
+                if refine_l20_batch and write_l20_batch(
+                    tile, latent, projected, indexer_transform=(layer.index_k_norm, eps, freqs),
+                    global_frequencies=freqs,
+                ):
+                    continue
                 if rotation is None:
                     rotation = freqs[entry_positions.clamp_max(freqs.shape[0] - 1)]
                 packed_index = try_norm_rope_pack_indexer(
@@ -941,7 +968,11 @@ def _tiled_producer_inputs(
                 if rotation is None:
                     rotation = freqs[entry_positions.clamp_max(freqs.shape[0] - 1)]
                 packed_index = ops.encode_kv(_rope_tail(projected, rotation), pool_tag="indexer_kv")
+            if packed_global is None:
+                packed_global, rotation = encode_global(latent, entry_positions, rotation)
             del latent, projected, rotation
+        if write_l20_batch is not None and write_l20_batch(tile, packed_global, packed_index):
+            continue
         yield from zip(
             tile,
             zip(entry_positions.split(counts), packed_global.split(counts), packed_index.split(counts)),
@@ -999,11 +1030,26 @@ def _produce_global(
         )
     )
     ranges = _global_write_ranges(positions, request_ids, append_starts or {}, prefill_layout)
+    write_l20_batch = None
+    if (layer_id == 20 and ratio == 1 and local_store and pack_rotary is not None
+            and optimization_env_value(L20_SAIL_ALIGNMENT) == "1"):
+        def write_l20_batch(tile, global_rows, indexer_rows, *, indexer_transform=None, global_frequencies=None):
+            return cache.try_insert_local_l20_source_batch(
+                tile, global_rows, indexer_rows, proof=local_rotary_proof,
+                prefill_layout=prefill_layout, indexer_transform=indexer_transform,
+                global_frequencies=global_frequencies,
+            )
+
     prepared = (
         _tiled_producer_inputs(
             ranges, ops, layer, geometry.norm_eps, freqs, values, scores, positions, ratio, tag,
+            write_l20_batch=write_l20_batch,
+            refine_l20_batch=write_l20_batch is not None
+            and optimization_env_value(L20_SAIL_REFINEMENTS) == "1",
         )
-        if request_local and os.environ.get("RTP_V41_PPU_CP8_TILED_COMPRESSOR", "0") == "1"
+        if write_l20_batch is not None or (
+            request_local and os.environ.get("RTP_V41_PPU_CP8_TILED_COMPRESSOR", "0") == "1"
+        )
         else ((request, None) for request in ranges)
     )
     for (rid, start, end, append, rows, state_rows), packed in prepared:

@@ -53,6 +53,13 @@ def _kernels():
         GROUP_MAJOR: tl.constexpr,
         INV_MAX: tl.constexpr,
         BLOCK: tl.constexpr,
+        ROW_INDICES=None,
+        QUERY_ROWS=None,
+        QUERY_PAYLOAD=None,
+        QUERY_SCALE=None,
+        QUERY_RUN_ROWS: tl.constexpr = 0,
+        QUERY_RUNS: tl.constexpr = 0,
+        QUERY_RUN_BLOCK: tl.constexpr = 0,
     ):
         row = tl.program_id(0).to(tl.int64)
         group = tl.program_id(1).to(tl.int64)
@@ -60,6 +67,8 @@ def _kernels():
             out_row = group * ROWS + row
         else:
             out_row = row * GROUPS + group
+        if ROW_INDICES is not None:
+            row = tl.load(ROW_INDICES + row).to(tl.int64)
         columns = tl.arange(0, BLOCK)
         values = tl.load(
             X + row * STRIDE_ROW + group * STRIDE_GROUP + columns * STRIDE_COL,
@@ -76,6 +85,15 @@ def _kernels():
         quantized = tl.minimum(tl.maximum(quantized, -448.0), 448.0)
         tl.store(Q + out_row * WIDTH + columns, quantized, columns < WIDTH)
         tl.store(S + out_row, scale)
+        if QUERY_ROWS is not None:
+            request = tl.arange(0, QUERY_RUN_BLOCK)
+            start = tl.load(QUERY_ROWS + request * QUERY_RUN_ROWS, request < QUERY_RUNS, other=0)
+            in_run = out_row - start
+            selected = (request < QUERY_RUNS) & (in_run >= 0) & (in_run < QUERY_RUN_ROWS)
+            query_row = tl.max(tl.where(selected, request * QUERY_RUN_ROWS + in_run, -1), 0)
+            if query_row >= 0:
+                tl.store(QUERY_PAYLOAD + query_row * WIDTH + columns, quantized, columns < WIDTH)
+                tl.store(QUERY_SCALE + query_row, scale)
 
     @triton.jit(do_not_specialize=["ROWS"])
     def pack_grouped_bytes(
@@ -110,23 +128,29 @@ def _validate(x):
         raise ValueError("PTPC quantization requires a strided tensor")
 
 
-def _quantize_device(x, *, group_major):
+def _quantize_device(
+    x, *, group_major, row_indices=None, query_rows=None, query_run_rows=0, query_outputs=(None, None),
+):
     if x.ndim == 1:
         rows, groups, width = 1, 1, x.shape[0]
         stride_row, stride_group, stride_col = 0, 0, x.stride(0)
     elif x.ndim == 2:
-        rows, groups, width = x.shape[0], 1, x.shape[1]
+        rows = x.shape[0] if row_indices is None else row_indices.numel()
+        groups, width = 1, x.shape[1]
         stride_row, stride_group, stride_col = x.stride(0), 0, x.stride(1)
     else:
         rows, groups, width = x.shape
         stride_row, stride_group, stride_col = x.stride()
-    shape = (groups, rows, width) if group_major else tuple(x.shape)
-    scale_shape = (groups, rows, 1) if group_major else (*x.shape[:-1], 1)
+    shape = (groups, rows, width) if group_major else (
+        tuple(x.shape) if row_indices is None else (rows, width)
+    )
+    scale_shape = (*shape[:-1], 1)
     payload = torch.empty(shape, device=x.device, dtype=torch.float8_e4m3fn)
     scale = torch.empty(scale_shape, device=x.device, dtype=torch.float32)
     if rows * groups:
         triton, kernel, _ = _kernels()
         block = triton.next_power_of_2(width)
+        query_runs = 0 if query_rows is None else query_rows.numel() // query_run_rows
         kernel[(rows, groups)](
             x,
             payload,
@@ -140,6 +164,13 @@ def _quantize_device(x, *, group_major):
             group_major,
             FP8_INV_MAX,
             block,
+            ROW_INDICES=row_indices,
+            QUERY_ROWS=query_rows,
+            QUERY_PAYLOAD=query_outputs[0],
+            QUERY_SCALE=query_outputs[1],
+            QUERY_RUN_ROWS=query_run_rows,
+            QUERY_RUNS=query_runs,
+            QUERY_RUN_BLOCK=triton.next_power_of_2(query_runs) if query_runs else 0,
             num_warps=4 if block <= 4096 else 8,
             num_stages=1,
             enable_fp_fusion=False,
@@ -158,6 +189,49 @@ def quantize_ptpc_activation(x):
     if _device_supported(x):
         return _quantize_device(x, group_major=False)
     return quantize_ptpc_activation_reference(x)
+
+
+def _indexed_activation_supported(x, row_indices):
+    return (
+        x.ndim == 2 and _device_supported(x) and row_indices.is_contiguous()
+        and row_indices.ndim == 1 and row_indices.dtype == torch.int64
+        and row_indices.device == x.device
+    )
+
+
+def try_quantize_ptpc_indexed_activation(x, row_indices):
+    """Quantize rank-two input using caller-proved in-bounds L20 row IDs."""
+    if not _indexed_activation_supported(x, row_indices):
+        return None
+    return _quantize_device(x, group_major=False, row_indices=row_indices)
+
+
+def try_quantize_ptpc_indexed_activation_with_query(x, row_indices, query_rows, *, query_run_rows=140):
+    """Return (SWA pair, Q-a pair) from the same indexed PTPC launch.
+
+    The L20 row planner owns in-bounds producer IDs and disjoint, ordered
+    query runs of equal length in the producer domain. Only the first ID in
+    each run is needed to reconstruct the compact upload order. Decline on
+    unsupported metadata before dispatch so callers can gather from the SWA pair.
+    """
+    if (
+        not _indexed_activation_supported(x, row_indices)
+        or type(query_run_rows) is not int or query_run_rows <= 0
+        or query_rows.ndim != 1 or query_rows.dtype != torch.int64
+        or query_rows.device != x.device or not query_rows.is_contiguous()
+        or not query_run_rows <= query_rows.numel() <= min(8 * query_run_rows, row_indices.numel())
+        or query_rows.numel() % query_run_rows
+    ):
+        return None
+    query_outputs = (
+        torch.empty((query_rows.numel(), x.shape[1]), device=x.device, dtype=torch.float8_e4m3fn),
+        torch.empty((query_rows.numel(), 1), device=x.device, dtype=torch.float32),
+    )
+    swa_outputs = _quantize_device(
+        x, group_major=False, row_indices=row_indices, query_rows=query_rows,
+        query_run_rows=query_run_rows, query_outputs=query_outputs,
+    )
+    return swa_outputs, query_outputs
 
 
 def quantize_ptpc_grouped_activation(x):

@@ -531,6 +531,8 @@ class PPUAttentionProjections(nn.Module):
     def project_query_kv(
         self, x, *, prepare_indexer=False, reuse_ptpc=False, fuse_qr_norm=False,
         fused_qkv=False, query_rows=None, defer_kv_norm=False, q_projector=None,
+        split_retained_query=False, projection_rows=None, defer_split_kv_layout=False,
+        query_run_rows=None,
     ):
         """Keep projection order while sharing identical PTPC input rows.
 
@@ -558,16 +560,58 @@ class PPUAttentionProjections(nn.Module):
         # launch; the legacy local-Prefill flag retains its caller qualification.
         joined_enabled = fused_qkv or optimization_enabled(DENSE_PROJECTIONS)
         prepared = getattr(self, "_local_prefill_qkv", None) if joined_enabled else None
-        joined = prepared.project(x) if prepared is not None else None
-        x_pair = (
-            prepare_shared_ptpc_input(x, (self.wq_a, self.wkv))
-            if reuse_ptpc and joined is None else None
+        split_supported = (
+            split_retained_query and query_rows is not None and reuse_ptpc
+            and not fuse_qr_norm and prepared is not None
+            and prepared._sources == (self.wq_a, self.wkv)
+            and prepared._current()
         )
-        raw_qr = joined[0] if joined is not None else (
-            self.wq_a(x) if x_pair is None else self.wq_a.forward_quantized(*x_pair)
-        )
-        if query_rows is not None:
-            raw_qr = raw_qr[query_rows]
+        split_pair = query_pair = None
+        if projection_rows is not None:
+            if split_supported and prepared._input_supported(x):
+                from rtp_llm.models_py.modules.dsv41.ppu.ptpc_quant import (
+                    try_quantize_ptpc_indexed_activation,
+                    try_quantize_ptpc_indexed_activation_with_query,
+                )
+
+                if indexed_rows and query_run_rows is not None:
+                    pairs = try_quantize_ptpc_indexed_activation_with_query(
+                        x, projection_rows, query_rows, query_run_rows=query_run_rows,
+                    )
+                    if pairs is not None:
+                        split_pair, query_pair = pairs
+                if split_pair is None:
+                    split_pair = try_quantize_ptpc_indexed_activation(x, projection_rows)
+            if split_pair is None:
+                x = x[projection_rows]
+        if split_pair is None and split_supported and prepared._input_supported(x):
+            split_pair = prepare_shared_ptpc_input(x, (self.wq_a, self.wkv))
+        split_stride = None
+        if split_pair is not None:
+            joined = None
+            x_pair = split_pair
+            if query_pair is None:
+                payload, scale = x_pair
+                query_pair = payload.view(torch.uint8)[query_rows].view(payload.dtype), scale[query_rows]
+            raw_qr = self.wq_a.forward_quantized(*query_pair)
+            # Match the original joined projection's norm dispatch, including
+            # the strided Q-a suffix and strided SWA on the one-request path.
+            split_stride = (raw_qr.shape[1] + self.wkv.weight.shape[0], 1)
+            if suffix:
+                raw_qr = torch.empty_strided(
+                    raw_qr.shape, split_stride, dtype=raw_qr.dtype, device=raw_qr.device,
+                ).copy_(raw_qr)
+        else:
+            joined = prepared.project(x) if prepared is not None else None
+            x_pair = (
+                prepare_shared_ptpc_input(x, (self.wq_a, self.wkv))
+                if reuse_ptpc and joined is None else None
+            )
+            raw_qr = joined[0] if joined is not None else (
+                self.wq_a(x) if x_pair is None else self.wq_a.forward_quantized(*x_pair)
+            )
+            if query_rows is not None:
+                raw_qr = raw_qr[query_rows]
         qr_consumers = (self.wq_b, self.index_wq) if prepare_indexer else (self.wq_b,)
         can_prepare_qr = (
             fuse_qr_norm and joined is None
@@ -585,7 +629,7 @@ class PPUAttentionProjections(nn.Module):
         else:
             qr = (
                 self.q_norm(raw_qr, allow_strided=True)
-                if joined is not None else self.q_norm(raw_qr)
+                if joined is not None or split_stride is not None else self.q_norm(raw_qr)
             )
             qr_pair = None
         if qr_pair is None and reuse_ptpc and prepare_indexer:
@@ -598,11 +642,18 @@ class PPUAttentionProjections(nn.Module):
         raw_kv = joined[1] if joined is not None else (
             self.wkv(x) if x_pair is None else self.wkv.forward_quantized(*x_pair)
         )
+        # The fused SWA pack consumes the dense GEMM output directly. Its
+        # fallback restores the joined layout before the original RMSNorm.
+        if split_stride is not None and not (defer_kv_norm and defer_split_kv_layout):
+            raw_kv = torch.empty_strided(
+                raw_kv.shape, split_stride, dtype=raw_kv.dtype, device=raw_kv.device,
+            ).copy_(raw_kv)
         kv = raw_kv if defer_kv_norm else (
             self.kv_norm(raw_kv, allow_strided=True)
-            if joined is not None else self.kv_norm(raw_kv)
+            if joined is not None or split_stride is not None else self.kv_norm(raw_kv)
         )
         self._last_local_prefill_qkv_joined = joined is not None
+        self._last_local_prefill_qa_rows = raw_qr.shape[0] if split_pair is not None else x.shape[0]
         return qr, q, kv, qr_pair
 
     def project_indexer_query(self, qr, *, quantized_input=None):

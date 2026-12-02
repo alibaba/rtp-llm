@@ -19,6 +19,10 @@ import torch
 
 from rtp_llm.models_py.modules.dsv41.ppu import _quant
 from rtp_llm.models_py.modules.dsv41.ppu import local_prefill_sg_topk as sg
+from rtp_llm.models_py.modules.dsv41.ppu.optimization_config import (
+    DEEPSELECT_TOPK,
+    L20_SAIL_REFINEMENTS,
+)
 
 
 def _bundle():
@@ -201,6 +205,97 @@ class LocalPrefillSGTopKDevice(unittest.TestCase):
         guard.__enter__()
         self.addCleanup(guard.__exit__, None, None, None)
         torch.manual_seed(11212)
+
+    @patch.dict(os.environ, {L20_SAIL_REFINEMENTS: "0"})
+    def test_l20_ragged_selection_matches_rtp_nonfinite_and_cutoff_contract(self):
+        self._assert_l20_selection_matches_rtp()
+
+    @patch.dict(os.environ, {L20_SAIL_REFINEMENTS: "1"})
+    def test_l20_sail_v1_refines_overfull_cutoff_bins(self):
+        self._assert_l20_selection_matches_rtp()
+
+    def test_l20_vectorized_pool_matches_bf16_bits_and_ignores_inactive_columns(self):
+        rows, width = 6, 8192
+        raw = torch.randint(0, 65536, (rows, width + 32), dtype=torch.int32, device="cuda")
+        raw = raw.to(torch.int16).view(torch.bfloat16)
+        scores = raw[:, :width]
+        scores[:, 8:16] = -float("inf")
+        scores[:, 16:24] = -0.0
+        scores[:, 24] = float("inf")
+        before = raw.clone()
+        visible = torch.tensor([0, 7, 1025, 4087, 8190, 8192], device="cuda", dtype=torch.int32)
+        keys = torch.empty((rows, width // 8), dtype=torch.float32, device="cuda")
+        metadata = torch.empty((3, rows), dtype=torch.int32, device="cuda")
+        sg._module("l20_pool").forward(scores, visible, keys, metadata)
+
+        columns = torch.arange(width, device="cuda")
+        active = columns[None, :] < visible[:, None]
+        block_cols = columns[::8] // 8
+        logical = (visible + 7) // 8
+        padded = (logical + 3) // 4 * 4
+        maximum = torch.where(active, before[:, :width], -float("inf")).float().reshape(rows, -1, 8).amax(2)
+        maximum = torch.where(block_cols[None, :] == logical[:, None] - 1, float("inf"), maximum)
+        maximum = torch.where(maximum == 0, 0.0, maximum)
+        bits = maximum.view(torch.int32)
+        bits = torch.where(maximum.isneginf(), -8388609, bits)
+        bits = torch.where(maximum.isposinf(), 0x7F7F8000, bits)
+        bits = torch.where(maximum.isnan(), 0x7F7FFFFF, bits)
+        inspect = block_cols[None, :] < padded[:, None]
+        _bytes(self, keys.view(torch.int32)[inspect], bits[inspect])
+        _bytes(self, metadata, torch.stack((logical, visible, padded)))
+        before[:, :width].masked_fill_(active & before[:, :width].isnan(), float("inf"))
+        _bytes(self, raw, before)
+
+    def _assert_l20_selection_matches_rtp(self):
+        from rtp_llm.models_py.modules.dsv41.fp8._v41_prefill_candidates import select_candidates
+        from rtp_llm.models_py.modules.dsv41.ppu.prefill_token_topk import try_select_tokens
+
+        torch.manual_seed(164)
+        width = 131072
+        ends = torch.tensor(
+            [0, 7, 509, 8193, 65533, width, width - 11, width - 3],
+            dtype=torch.int32, device="cuda",
+        )
+        scores = torch.randn((ends.numel(), width), dtype=torch.bfloat16, device="cuda")
+        # More than 2048 distinct-score candidates share the FP16 infinity
+        # bin. Native V1 must refine it with its exact radix fallback.
+        key = torch.arange(width // 8, device="cuda")
+        scores[6] = (1_000_000 + (key % 101) * 4096).repeat_interleave(8)
+        scores[7].fill_(-0.125)  # Same-score overflow can choose arbitrary ties.
+        scores[:, 2] = float("nan")
+        scores[:, 10] = -float("nan")
+        scores[:, 16] = float("inf")
+        scores[:, 24:32] = -float("inf")
+        active = torch.arange(width, device="cuda")[None, :] < ends[:, None]
+        scores.masked_fill_(~active, -float("inf"))
+        original = scores.clone()
+        reference_scores = scores.clone()
+        expected_blocks, _ = select_candidates(reference_scores, ends, 8, 2048, build_bitmap=False)
+        expected = try_select_tokens(reference_scores, ends, disposable=True)
+        out = torch.empty_like(expected)
+        blocks = torch.empty_like(expected_blocks)
+        self.assertTrue(sg.try_select_l20(scores, ends, out, blocks))
+        # The wheel makes arbitrary choices among equal cutoff scores.
+        torch.testing.assert_close(scores.view(torch.int16), reference_scores.view(torch.int16), rtol=0, atol=0)
+        for row in range(ends.numel()):
+            got_tokens = out[row][out[row] >= 0].long()
+            ref_tokens = expected[row][expected[row] >= 0].long()
+            self.assertTrue((got_tokens[1:] > got_tokens[:-1]).all())
+            self.assertTrue((got_tokens < ends[row]).all())
+            torch.testing.assert_close(
+                scores[row, got_tokens].sort().values, scores[row, ref_tokens].sort().values, rtol=0, atol=0,
+            )
+            maxima = original[row].reshape(-1, 8).float().amax(-1)
+            if int(ends[row]):
+                maxima[(int(ends[row]) - 1) // 8] = float("inf")
+            actual_ids = blocks[row][blocks[row] >= 0].long()
+            reference_ids = expected_blocks[row][expected_blocks[row] >= 0].long()
+            self.assertTrue((blocks[row] >= -1).all())
+            self.assertTrue((actual_ids < (ends[row] + 7) // 8).all())
+            self.assertEqual(actual_ids.numel(), actual_ids.unique().numel())
+            torch.testing.assert_close(
+                maxima[actual_ids].sort().values, maxima[reference_ids].sort().values, rtol=0, atol=0,
+            )
 
     def test_dense_finite_short_partial_padding_and_both_publication_widths(self):
         rows, width = 9, 32768
@@ -411,6 +506,30 @@ class LocalPrefillSGTopKDevice(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "original native error"):
                 sg.select_sparse(small, ends, pages)
 
+    def test_default_deepselect_paged_prefill_retries_nan_rows(self):
+        rows, width = 64, 16384
+        scores = torch.randn((rows, width), dtype=torch.bfloat16, device="cuda")
+        ends = torch.full((rows,), width, dtype=torch.int32, device="cuda")
+        pages = torch.arange(width // 8, dtype=torch.int32, device="cuda").repeat(rows, 1)
+        ends[2] = 7
+        with patch.dict(os.environ):
+            os.environ.pop(DEEPSELECT_TOPK, None)
+            wheel = sg.deepselect_ops(scores)
+            if wheel is None:
+                self.skipTest("requires the DeepSelect wheel")
+            alignment, ragged, paged = wheel
+            select = Mock(wraps=paged)
+            with patch.object(sg, "deepselect_ops", return_value=(alignment, ragged, select)):
+                sg.select_sparse(scores[:1], ends[:1], pages[:1])
+                select.assert_not_called()
+                eager = sg.select_sparse(scores, ends, pages)
+                _assert_finite(self, eager[:3], scores[:3], ends[:3], pages[:3])
+                scores[0, :513] = torch.nan
+                output = sg.select_sparse(scores, ends, pages)
+            self.assertEqual(select.call_count, 2)
+            self.assertTrue(bool((output[0] == -1).all()))
+            _assert_finite(self, output[1:3], scores[1:3], ends[1:3], pages[1:3])
+
     def _write(self, name, value):
         # Runtime test evidence, never project source.
         directory = Path(os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR") or tempfile.gettempdir())
@@ -450,7 +569,7 @@ class LocalPrefillSGTopKDevice(unittest.TestCase):
             blocks = torch.empty((rows, block_k), dtype=torch.int32, device="cuda")
             call_new = lambda: sg.select_dense(fp32, ends, out, block_topk=block_k, blocks_out=blocks)
             call_old = lambda: old.try_select_tokens(bf16, visible, disposable=True)
-            env = {old.ENV: "1", "RTP_V41_PPU_LOCAL_PREFILL_HIERARCHICAL_TOPK": "0"}
+            env = {old.ENV: "1", "RTP_V41_PPU_LOCAL_PREFILL_HIERARCHICAL_TOPK": "0", DEEPSELECT_TOPK: "0"}
             with patch.dict(os.environ, env):
                 for _ in range(3):
                     self.assertIsNotNone(call_old())
@@ -495,11 +614,12 @@ class LocalPrefillSGTopKDevice(unittest.TestCase):
         sparse = torch.randn((140, 16384), device="cuda", dtype=torch.bfloat16)
         lens = torch.full((140,), 16381, device="cuda", dtype=torch.int32)
         pages = torch.arange(140 * 2048, device="cuda", dtype=torch.int32).view(140, 2048)
-        got = sg.select_sparse(sparse, lens, pages)
-        _assert_finite(self, got[[0, 70, 139]], sparse[[0, 70, 139]], lens[[0, 70, 139]], pages[[0, 70, 139]])
-        directory = self._write("sg-topk-timings.json", reports)
-        self._profile(lambda: sg.select_sparse(sparse, lens, pages),
-                      directory / "sg-topk-140-16384-sparse.json", sparse=True)
+        with patch.dict(os.environ, {DEEPSELECT_TOPK: "0"}):
+            got = sg.select_sparse(sparse, lens, pages)
+            _assert_finite(self, got[[0, 70, 139]], sparse[[0, 70, 139]], lens[[0, 70, 139]], pages[[0, 70, 139]])
+            directory = self._write("sg-topk-timings.json", reports)
+            self._profile(lambda: sg.select_sparse(sparse, lens, pages),
+                          directory / "sg-topk-140-16384-sparse.json", sparse=True)
 
 
 if __name__ == "__main__":
