@@ -246,6 +246,8 @@ cc_test(
         "@io_opentelemetry_cpp//exporters/memory:in_memory_span_exporter",
         "//rtp_llm/cpp/cache/connector/p2p:components",
         "//rtp_llm/cpp/cache/connector/p2p/plan:transfer_plan_glue",
+        # PDRequestUtilsTest includes MmTraceSession.h directly.
+        "//rtp_llm/cpp/multimodal_processor",
     ],
     env = {
         "TEST_USING_DEVICE": "CUDA",

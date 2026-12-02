@@ -204,6 +204,12 @@ class Qwen4SM120ScenariosTest(unittest.TestCase):
         cls.graph_enabled, cls.mtp_enabled = execution_modes(smoke_args)
         if cls.mtp_enabled:
             smoke_args += " --sp_checkpoint_path " + shlex.quote(cls.model_path)
+        # Request-scoped ViT traces (gen_timeline media requests) land next to
+        # the step-window traces in this shared directory; the directory alone
+        # keeps both profilers inert until a request asks for a timeline.
+        cls.vit_trace_dir = cls.output_dir / "vit_traces"
+        cls.vit_trace_dir.mkdir(parents=True, exist_ok=True)
+        smoke_args += " --torch_cuda_profiler_dir " + shlex.quote(str(cls.vit_trace_dir))
         cls.gr_mtp_enabled = cls.gr_enabled and cls.mtp_enabled
         if cls.gr_enabled and not cls.pd_separation:
             raise ValueError("GR smoke coverage requires P/D separation")
@@ -257,6 +263,48 @@ class Qwen4SM120ScenariosTest(unittest.TestCase):
                 REMOTE_RPC_SERVER_IP="localhost",
                 MODEL_SERVICE_CONFIG=route.model_dump_json(),
             )
+        # The bazel runfiles PYTHONPATH orders nvidia-cutlass-dsl-libs-core ahead
+        # of base/cu13 and nvidia_cutlass_dsl_packages.pth resolves the
+        # nvidia_cutlass_dsl namespace to its first path entry: core's
+        # dsl_packages/cutlass has no _mlir module and base's has no CUDA-13
+        # native flavor, so flashinfer's cute_dsl probe and deep_gemm (through
+        # the Linear factory registration) both fail to import cutlass and the
+        # server ranks die. Let servers resolve the wheel matching the CUDA
+        # runtime first, like a pip co-install of the cu13 extras.
+        cutlass_repo = None
+        try:
+            import torch
+
+            cuda_major = (torch.version.cuda or "").split(".", 1)[0]
+        except Exception:
+            cuda_major = ""
+        marker = os.path.join("nvidia_cutlass_dsl", "dsl_packages", "cutlass", "_mlir")
+        for entry in sys.path:
+            if not os.path.isdir(os.path.join(entry, marker)):
+                continue
+            # The trailing cu{N} names the wheel's CUDA flavor; the pip repo
+            # prefix "cuda13" does not match "cu13" as a substring.
+            if cuda_major and f"cu{cuda_major}" in entry:
+                cutlass_repo = entry
+                break
+        if cutlass_repo:
+            inherited = os.environ.get("PYTHONPATH", "")
+            common_env["PYTHONPATH"] = (
+                cutlass_repo + os.pathsep + inherited if inherited else cutlass_repo
+            )
+        # flashinfer's SM120 MoE JIT produces modules that resolve CUDA runtime
+        # libraries (cublasLt among them) from the nvidia/cu{N} wheel at load
+        # time; the image carries that lib dir in LD_LIBRARY_PATH, the bazel
+        # test env does not. Mirror the image loader path for the servers.
+        if cuda_major:
+            for entry in sys.path:
+                cu_lib = os.path.join(entry, "nvidia", f"cu{cuda_major}", "lib")
+                if os.path.isfile(os.path.join(cu_lib, "libcublasLt.so")):
+                    inherited_ld = os.environ.get("LD_LIBRARY_PATH", "")
+                    common_env["LD_LIBRARY_PATH"] = (
+                        cu_lib + os.pathsep + inherited_ld if inherited_ld else cu_lib
+                    )
+                    break
         cls.servers = {}
         for role, spec in specs.items():
             env = dict(common_env)
@@ -284,7 +332,9 @@ class Qwen4SM120ScenariosTest(unittest.TestCase):
                             manager.start_server,
                             model_path=cls.model_path,
                             model_type="qwen4_exp",
-                            timeout=1200,
+                            # Headroom for the cold-start flashinfer JIT: the
+                            # SM120 MoE warm-up compiles ~90 nvcc objects.
+                            timeout=1800,
                         )
                     ] = role
                 for future in as_completed(futures):
@@ -674,8 +724,14 @@ class Qwen4SM120ScenariosTest(unittest.TestCase):
         }
 
     def media_request(
-        self, label, parts, question, *, reuse=False, max_tokens=64, ignore_eos=False
+        self, label, parts, question, *, reuse=False, max_tokens=64, ignore_eos=False,
+        gen_timeline=False, trace_name="",
     ):
+        extra_configs = {"reuse_cache": reuse, "ignore_eos": ignore_eos}
+        if gen_timeline:
+            extra_configs["gen_timeline"] = True
+            if trace_name:
+                extra_configs["profile_trace_name"] = trace_name
         actual = self.post(
             label,
             "/v1/chat/completions",
@@ -690,7 +746,7 @@ class Qwen4SM120ScenariosTest(unittest.TestCase):
                 "enable_thinking": False,
                 "temperature": 0,
                 "max_tokens": max_tokens,
-                "extra_configs": {"reuse_cache": reuse, "ignore_eos": ignore_eos},
+                "extra_configs": extra_configs,
             },
             server=self.servers["decode"] if self.pd_separation else None,
         )
@@ -704,6 +760,20 @@ class Qwen4SM120ScenariosTest(unittest.TestCase):
     @staticmethod
     def answer(actual):
         return actual["choices"][0]["message"]["content"].strip().upper()
+
+    def wait_for_vit_traces(self, trace_name, timeout=120):
+        import time
+
+        deadline = time.monotonic() + timeout
+        while True:
+            traces = sorted(self.vit_trace_dir.glob(f"{trace_name}_vit_r*.json"))
+            if traces:
+                return traces
+            if time.monotonic() >= deadline:
+                self.fail(
+                    f"no ViT trace {trace_name}_vit_r*.json under {self.vit_trace_dir}"
+                )
+            time.sleep(1.0)
 
     def test_06_single_image_and_text_regression(self):
         for color in ("red", "blue"):
@@ -828,6 +898,33 @@ class Qwen4SM120ScenariosTest(unittest.TestCase):
         self.assertEqual(
             re.findall(r"RED|GREEN", self.answer(actual)), ["RED", "GREEN"]
         )
+
+    def test_11_vit_timeline_capture(self):
+        # gen_timeline media requests must bracket the whole multimodal stage on
+        # the process that owns multimodal ingress (Prefill under P/D
+        # separation, the single service otherwise) with a request-scoped chrome
+        # trace, while ordinary media requests must not write any ViT trace.
+        self.assertEqual(
+            list(self.vit_trace_dir.glob("*vit_r*.json")),
+            [],
+            "non-timeline media requests must not produce ViT traces",
+        )
+        actual = self.media_request(
+            "vit_timeline",
+            [self.image_part("red")],
+            "What is the color of this image? Answer with one English color word only.",
+            gen_timeline=True,
+            trace_name="smokevit",
+        )
+        self.assertEqual(self.answer(actual).strip(". "), "RED")
+        traces = self.wait_for_vit_traces("smokevit")
+        self.assertEqual(len(traces), 1, "one gen_timeline media request must produce one ViT trace")
+        text = traces[0].read_text()
+        # The multimodal stage ran inside the traced window. The mm record
+        # functions come from rtp_llm/multimodal/mm_process_engine.py.
+        self.assertIn("mm_embedding_impl", text)
+        self.assertIn("preprocess", text)
+        self.assertIn("compute_embeddings", text)
 
 
 if __name__ == "__main__":

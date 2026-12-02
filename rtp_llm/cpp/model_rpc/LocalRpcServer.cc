@@ -19,6 +19,7 @@
 #include "rtp_llm/cpp/model_rpc/PDRequestUtils.h"
 #include "rtp_llm/cpp/model_rpc/RpcTimeoutUtils.h"
 #include "rtp_llm/cpp/multimodal_processor/MMProcessorConfig.h"
+#include "rtp_llm/cpp/multimodal_processor/MmTraceSession.h"
 #include "rtp_llm/cpp/model_rpc/BatchStreamOutputCollector.h"
 #include "rtp_llm/cpp/model_rpc/QueryConverter.h"
 #include "rtp_llm/cpp/model_rpc/proto/model_rpc_service.pb.h"
@@ -292,6 +293,9 @@ grpc::Status LocalRpcServer::init(const EngineInitParams&                       
         engine_.reset(new NormalEngine(maga_init_params, std::move(propose_params)));
     }
     if (mm_kind == MMProcessorKind::LOCAL) {
+        // This process owns multimodal ingress: request-scoped ViT timeline
+        // traces (gen_timeline requests) land next to the step-window traces.
+        MmTraceSession::setDefaultOutputDir(maga_init_params.profiling_debug_logging_config.torch_cuda_profiler_dir);
         mm_processor_.reset(new LocalMultimodalProcessor(mm_process_engine,
                                                          maga_init_params.model_config_.mm_model_config,
                                                          maga_init_params.model_config_.max_seq_len));

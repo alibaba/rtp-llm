@@ -84,6 +84,30 @@ cc_test(
     tags = ["L20_CU13"],
 )
 
+# ViT-side request-scoped timeline capture policy: activation rules, the Kineto
+# gate race, trace naming and the on-disk chrome trace content.
+cc_test(
+    name = "mm_trace_session_test",
+    srcs = [
+        "MmTraceSessionTest.cc",
+    ],
+    copts = test_copts,
+    deps = torch_deps() + cuda13_torch_link_deps + [
+        "//rtp_llm/cpp/multimodal_processor",
+        "//rtp_llm/cpp/multimodal_processor:multimodal_input_class",
+        "//rtp_llm/cpp/engine_base:profiler",
+        "//rtp_llm/cpp/engine_base/stream:generate_types",
+        "//rtp_llm/cpp/utils:profiling_scope",
+        "@havenask//aios/autil:json",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+    # Assertions are CPU-only, but linking torch pulls in libtorch_cuda, which needs
+    # libcuda.so.1 just to load the process -- so this still has to land on a GPU node.
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)
+
 # ViT output RDMA slot planning + manifest reassembly, driven by a fake transport and CPU tensors.
 cc_test(
     name = "mm_rdma_transport_test",
