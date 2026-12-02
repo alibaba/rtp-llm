@@ -670,3 +670,15 @@ def test_device_selection_precedes_worker_initialization(monkeypatch):
     factory.assert_called_once_with(config, kv_config, geometry)
     region.assert_not_called()
     assert connector.worker is worker
+
+
+def test_worker_keeps_mapping_when_storage_cannot_drain(monkeypatch):
+    from btc_vllm import host_region
+
+    retained = []
+    monkeypatch.setattr(host_region, "_retained_registrations", retained)
+    region, storage = Mock(), Mock()
+    storage.close.return_value = False
+    host_region.close_worker_region(region, storage)
+    region.cleanup.assert_not_called()
+    assert retained == [(region, storage)]

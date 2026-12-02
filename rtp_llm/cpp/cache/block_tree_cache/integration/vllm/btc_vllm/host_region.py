@@ -144,3 +144,21 @@ def attach_worker(region, geometry, config, rank, num_groups):
                                (row_size,) * num_groups)
             return open_provider(factory, options).open_worker(rank, rows, region)
     return None
+
+
+# A provider with no drain proof may still have a native pointer into these rows.
+_retained_registrations = []
+
+
+def close_worker_region(region, storage):
+    if storage is not None:
+        try:
+            safe = storage.close()
+        except BaseException:
+            _retained_registrations.append((region, storage))
+            raise
+        if not safe:
+            _retained_registrations.append((region, storage))
+            return
+    if region is not None:
+        region.cleanup()

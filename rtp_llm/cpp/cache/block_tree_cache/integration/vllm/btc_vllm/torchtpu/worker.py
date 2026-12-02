@@ -177,15 +177,12 @@ class BtcTpuWorker:
         return self._jobs.stats()
 
     def close(self) -> None:
-        safe_to_unmap = True
-        if self._storage_worker is not None:
-            safe_to_unmap = self._storage_worker.close()
-            self._storage_worker = None
+        from btc_vllm.host_region import close_worker_region
+
         if self._jobs is not None:
             self._jobs.close()
             self._jobs = None
-        if self._region is not None:
-            if safe_to_unmap:
-                self._region.cleanup()
-            self._region = None
+        close_worker_region(self._region, self._storage_worker)
+        self._storage_worker = None
+        self._region = None
         self._tensors.clear()

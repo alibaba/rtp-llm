@@ -223,8 +223,8 @@ class CudaWorker:
                 _quarantined.append((self.copies, self.region, self.storage))
                 raise
             self.copies = None
-        safe = self.storage is None or self.storage.close()
+        from btc_vllm.host_region import close_worker_region
+
+        close_worker_region(self.region, self.storage)
         self.storage = None
-        if self.region is not None and safe:
-            self.region.cleanup()
         self.region = None
