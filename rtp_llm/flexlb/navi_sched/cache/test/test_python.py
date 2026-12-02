@@ -1217,7 +1217,9 @@ class DiscoveryErrorTest(unittest.TestCase):
         client._runtime.discovery_stats.return_value = {
             "registry_ok": 1, "registry_error": 0, "registry_nodes": 3,
             "registry_valid": 3, "gig_nodes": 0}
-        client._config = SimpleNamespace(server_biz="fixture", vip_domain="fixture", jmenv_domain="env")
+        client._config = SimpleNamespace(server_biz="fixture", vip_domain="fixture", jmenv_domain="env",
+                                         discovery_timeout_ms=15000)
+        client._runtime.wait_nodes.return_value = []
         try:
             diagnostic_patch = patch("navi_sched.cache.client.vip_bootstrap_log_stats", return_value={})
             log_stats = diagnostic_patch.start()

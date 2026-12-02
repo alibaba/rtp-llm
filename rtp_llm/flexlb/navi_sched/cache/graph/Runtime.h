@@ -32,6 +32,7 @@ public:
     void stop();
     int32_t port() const;
     std::vector<Node> nodes(const std::string &biz) const;
+    std::vector<Node> waitNodes(const std::string &biz, int64_t timeoutMs) const;
     // Called on the Python/application caller thread, never from a Kernel or callback.
     std::vector<std::shared_ptr<OperationData>> call(
         const std::vector<Node> &nodes, const std::vector<std::shared_ptr<OperationData>> &requests,

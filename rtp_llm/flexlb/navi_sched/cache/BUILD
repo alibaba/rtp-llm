@@ -55,7 +55,7 @@ cc_library(
     srcs = ["graph/Runtime.cpp", "resource/ChannelR.cpp"],
     hdrs = ["graph/Runtime.h", "resource/ChannelR.h", "data/CallData.h"],
     includes = ["."],
-    deps = [":cache_navi", "//aios/kmonitor:metrics_report_navi_resource", "//aios/autil:time", "//aios/network/gig:multi_call", "@vipserver"],
+    deps = [":cache_navi", "//aios/autil:scope", "//aios/kmonitor:metrics_report_navi_resource", "//aios/autil:time", "//aios/network/gig:multi_call", "@vipserver"],
 )
 
 cc_test(

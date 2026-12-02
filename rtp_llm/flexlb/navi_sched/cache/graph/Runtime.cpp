@@ -4,6 +4,7 @@
 #include <vipclient.h>
 
 #include "graph/Runtime.h"
+#include "autil/Scope.h"
 #include "autil/TimeUtility.h"
 #include "kmonitor/client/MetricsReporterR.h"
 #include "multi_call/rpc/GigRpcServer.h"
@@ -141,6 +142,38 @@ std::vector<Node> Runtime::nodes(const std::string &biz) const {
         for (auto &node : result) { node.availableBytes = channels->capacity(node); }
     }
     return result;
+}
+
+std::vector<Node> Runtime::waitNodes(const std::string &biz, int64_t timeoutMs) const {
+    std::shared_ptr<multi_call::SearchService> search;
+    { autil::ScopedLock lock(_stateLock); search = _search; }
+    if (!search || timeoutMs <= 0) { return nodes(biz); }
+
+    const auto deadline = autil::TimeUtility::monotonicTimeUs() + timeoutMs * 1000;
+    autil::ThreadCond changed;
+    bool dirty = true;
+    // GIG synchronizes listener removal with callbacks. Only the SDK caller
+    // waits, and it checks the snapshot outside the callback/condition locks.
+    const auto listener = search->addSnapshotChangeListener([&] {
+        autil::ScopedLock lock(changed);
+        dirty = true;
+        changed.signal();
+    });
+    autil::ScopeGuard remove([&] { search->removeSnapshotChangeListener(listener); });
+    while (autil::TimeUtility::monotonicTimeUs() < deadline) {
+        {
+            autil::ScopedLock lock(changed);
+            while (!dirty) {
+                const auto left = deadline - autil::TimeUtility::monotonicTimeUs();
+                if (left <= 0) { break; }
+                changed.wait(left);
+            }
+            dirty = false;
+        }
+        auto snapshot = nodes(biz);
+        if (!snapshot.empty()) { return snapshot; }
+    }
+    return {};
 }
 
 std::map<std::string, uint64_t> Runtime::connectionStats() const {

@@ -84,6 +84,7 @@ PYBIND11_MODULE(_navi_sched_cache_core, m) {
         .def("close", &Runtime::stop, py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("port", &Runtime::port)
         .def("nodes", &Runtime::nodes, py::call_guard<py::gil_scoped_release>())
+        .def("wait_nodes", &Runtime::waitNodes, py::call_guard<py::gil_scoped_release>())
         .def("connection_stats", &Runtime::connectionStats, py::call_guard<py::gil_scoped_release>())
         .def("discovery_stats", &Runtime::discoveryStats, py::call_guard<py::gil_scoped_release>())
         .def("call", &Runtime::call, py::call_guard<py::gil_scoped_release>())

@@ -22,10 +22,12 @@ class NaviSchedCacheClientConfig:
     max_nodes_per_key: int = 3
     # Explicit test-only discovery; never an automatic fallback from VIPServer.
     diagnostic_nodes: list = field(default_factory=list)
+    discovery_timeout_ms: int = 15000
 
     @classmethod
     def from_env(cls):
         return cls(**_settings({
+            "discovery_timeout_ms": ("DISCOVERY_TIMEOUT_MS", int, 15000),
             "vip_domain": ("VIP_DOMAIN", str, ""),
             "jmenv_domain": ("JMENV_DOMAIN", str, ""),
             "service_key": ("SERVICE_KEY", str, ""),
@@ -45,6 +47,8 @@ class NaviSchedCacheClientConfig:
             raise ValueError("VIPServer domain and jmenv_domain are required")
         if not (0 < self.block_bytes <= 8 * 1024 * 1024):
             raise ValueError("block_bytes must be in (0, 8 MiB]")
+        if not 0 <= self.discovery_timeout_ms <= (1 << 31) - 1:
+            raise ValueError("discovery_timeout_ms must fit a nonnegative millisecond interval")
         if self.timeout_ms <= 0 or self.replicas <= 0 or self.max_fanout <= 0:
             raise ValueError("timeout, replicas and max_fanout must be positive")
         if self.max_nodes_per_key < 0 or (self.max_nodes_per_key and self.max_nodes_per_key < self.replicas):

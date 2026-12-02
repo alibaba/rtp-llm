@@ -61,6 +61,8 @@ class NaviSchedCacheClient:
         if self._closed:
             raise RuntimeError("cache client is closed")
         nodes = self._runtime.nodes(self._config.server_biz)
+        if not nodes and self._config.vip_domain and self._config.discovery_timeout_ms:
+            nodes = self._runtime.wait_nodes(self._config.server_biz, self._config.discovery_timeout_ms)
         # Stable ordering within this snapshot; no dependence on callback order.
         nodes.sort(key=lambda node: (node.host, node.port))
         if not nodes:

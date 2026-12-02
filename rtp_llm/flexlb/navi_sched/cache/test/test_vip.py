@@ -107,7 +107,59 @@ def _bootstrap_data_probe(pipe, config):
             pipe.close()
 
 
+def _wait_for_publication(pipe, config):
+    with NaviSchedCacheClient(config) as client:
+        assert not client._runtime.nodes(config.server_biz)
+        started = time.monotonic()
+        assert not client._runtime.wait_nodes(config.server_biz, 150)
+        pipe.send(("waiting", time.monotonic() - started))
+        value = client.get(_key())
+        pipe.send(("read", value, len(client._nodes())))
+
+
 class VipDiscoveryTest(unittest.TestCase):
+    def test_cold_read_waits_for_first_usable_snapshot(self):
+        ctx = multiprocessing.get_context("spawn")
+        pipe, peer = ctx.Pipe()
+        fixture = ctx.Process(target=_vip_fixture, args=(peer,))
+        fixture.start()
+        self.addCleanup(pipe.close)
+        def stop(process):
+            if process.is_alive():
+                process.terminate()
+            process.join(10)
+        self.addCleanup(stop, fixture)
+        self.assertTrue(pipe.poll(10))
+        fixture_port = pipe.recv()
+        domain = "navi-sched-cache-late-publication-" + str(os.getpid())
+        with patch.dict(os.environ, {"NAVI_CACHE_TEST_VIP_PORT": str(fixture_port)}):
+            parent, peer = ctx.Pipe()
+            server = ctx.Process(target=_server_process, args=(peer, NaviSchedCacheServerConfig(
+                vip_domain=domain, execution_reserve_bytes=16 * 1024 * 1024)))
+            server.start()
+            self.addCleanup(parent.close)
+            self.addCleanup(stop, server)
+            self.assertTrue(parent.poll(30))
+            port = parent.recv()
+            events, child = ctx.Pipe()
+            config = NaviSchedCacheClientConfig(vip_domain=domain, jmenv_domain=HOST, discovery_timeout_ms=15000)
+            reader = ctx.Process(target=_wait_for_publication, args=(child, config))
+            reader.start()
+            self.addCleanup(events.close)
+            self.addCleanup(stop, reader)
+            self.assertTrue(events.poll(20))
+            label, elapsed = events.recv()
+            self.assertEqual("waiting", label)
+            self.assertGreaterEqual(elapsed, 0.14)
+            self.assertLess(elapsed, 2)
+            self.assertFalse(events.poll(0.25))
+            _platform_publish(fixture_port, domain, port)
+            self.assertTrue(events.poll(18))
+            self.assertEqual(("read", None, 1), events.recv())
+            reader.join(10)
+            self.assertEqual(0, reader.exitcode)
+
+
     def test_cloud_bootstrap_original_fixed_original_fixed(self):
         context = multiprocessing.get_context("spawn")
         parent, child = context.Pipe()
