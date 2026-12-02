@@ -639,15 +639,25 @@ void explicit_host_writeback_preserves_each_requested_group() {
         cache.finish(work(cache.poll(), BTC_WORK_DEVICE_TO_HOST, 1));
         cache.finish_releases();
     }
-    std::vector<Batch> pending;
+    std::set<uint32_t> requested;
+    Batch pending;
     for (const uint32_t group : {3u, 2u, 1u, 0u}) {
+        requested.insert(group);
         check(btc_reclaim_local(cache.handle, BTC_HOST_POOL, group, 1) == BTC_OK, "request Host writeback");
-        pending.push_back(cache.poll());
-        const auto& spill = work(pending.back(), BTC_WORK_HOST_TO_REMOTE, 1);
-        check(spill.pages[0].position.group == group, "write back the requested group");
+        pending = cache.poll();
+        const auto view = btc_batch_get(pending.get());
+        check(view.work_count == requested.size(), "one outstanding writeback per request");
+        std::set<uint32_t> groups_in_flight;
+        for (size_t i = 0; i < view.work_count; ++i) {
+            const auto& spill = view.work[i];
+            check(spill.kind == BTC_WORK_HOST_TO_REMOTE && spill.page_count == 1, "expected a one-page writeback");
+            groups_in_flight.insert(spill.pages[0].position.group);
+        }
+        check(groups_in_flight == requested, "write back the requested groups");
     }
-    for (const auto& batch : pending) {
-        cache.finish(work(batch, BTC_WORK_HOST_TO_REMOTE, 1));
+    const auto view = btc_batch_get(pending.get());
+    for (size_t i = 0; i < view.work_count; ++i) {
+        cache.finish(view.work[i]);
     }
     cache.finish_releases();
     cache.close();
