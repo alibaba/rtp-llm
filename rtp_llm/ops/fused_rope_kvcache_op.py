@@ -263,6 +263,8 @@ class FusedRopeKVCachePrefillOpQOut(FusedRopeKVCachePrefillOpBase):
 
 
 class FusedRopeKVCacheDecodeOp:
+    supports_device_plus_1_refresh = True
+
     def __init__(self, attn_configs: AttentionConfigs) -> None:
         self.attn_configs = attn_configs
         self._dummy_scale: Optional[torch.Tensor] = None
@@ -295,6 +297,7 @@ class FusedRopeKVCacheDecodeOp:
         device: Optional[torch.device] = None,
         *,
         forbid_reallocation: bool = False,
+        use_device_plus_1: bool = False,
     ) -> torch.Tensor:
         """Refresh the stable CUDA buffer consumed by decode RoPE.
 
@@ -307,6 +310,20 @@ class FusedRopeKVCacheDecodeOp:
         ``forbid_reallocation=True`` and enqueue this refresh on the same stream
         as the subsequent graph replay.
         """
+        if (
+            use_device_plus_1
+            and forbid_reallocation
+            and attn_inputs.is_cuda_graph
+            and self._sequence_lengths_device is not None
+        ):
+            sp1 = attn_inputs.sequence_lengths_plus_1_device
+            if (
+                sp1 is not None
+                and sp1.is_cuda
+                and sp1.dtype == torch.int32
+                and sp1.shape == self._sequence_lengths_device.shape
+            ):
+                return torch.sub(sp1, 1, out=self._sequence_lengths_device)
         sequence_lengths = attn_inputs.sequence_lengths
         if sequence_lengths is None or sequence_lengths.numel() == 0:
             raise DecodeRopeContractError(
@@ -451,6 +468,7 @@ class FusedRopeKVCacheDecodeOp:
         attn_inputs: PyAttentionInputs,
         *,
         forbid_reallocation: bool = False,
+        use_device_plus_1: bool = False,
     ) -> FusedRopeAttnParams:
         assert (
             attn_inputs.kv_cache_kernel_block_id_device is not None
@@ -465,6 +483,7 @@ class FusedRopeKVCacheDecodeOp:
                 attn_inputs,
                 kv_cache_offset.device,
                 forbid_reallocation=forbid_reallocation,
+                use_device_plus_1=use_device_plus_1,
             )
         else:
             # The params object is retained by attention implementations even

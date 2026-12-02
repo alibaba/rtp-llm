@@ -357,6 +357,11 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             and (not self.is_prefill or self.is_target_verify or self._is_draft_graph())
         )
 
+    @property
+    def skip_host_block_table_mirror_d2h(self) -> bool:
+        """Target-verify and decode graph replay read device block tables only."""
+        return bool(self.is_target_verify or not self.is_prefill)
+
     def prepare_cuda_graph(self, attn_inputs: PyAttentionInputs) -> None:
         """Refresh the captured RoPE page offsets for this replay's block table."""
         if not self.support_cuda_graph():
@@ -366,10 +371,17 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         if self.is_target_verify or self._is_draft_graph():
             offset = self.rope_kvcache_impl.prepare_kv_cache_offset(attn_inputs)
         else:
-            # Decode also refreshes its stable sequence-length buffer.
-            offset = self.rope_kvcache_impl.prepare(
-                attn_inputs, forbid_reallocation=True
-            ).kv_cache_offset
+            # Decode also refreshes its stable sequence-length buffer on device when supported.
+            if getattr(
+                self.rope_kvcache_impl, "supports_device_plus_1_refresh", False
+            ):
+                offset = self.rope_kvcache_impl.prepare(
+                    attn_inputs, forbid_reallocation=True, use_device_plus_1=True
+                ).kv_cache_offset
+            else:
+                offset = self.rope_kvcache_impl.prepare(
+                    attn_inputs, forbid_reallocation=True
+                ).kv_cache_offset
         captured_offset = self.rope_params.kv_cache_offset
         if (
             offset is None

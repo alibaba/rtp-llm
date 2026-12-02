@@ -3459,11 +3459,11 @@ void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
         // Thus, we need to broadcast the combo_tokens to other tp ranks.
         if (parallelism_config_.tp_size > 1) {
             RTP_LLM_PROFILE_SCOPE("executor.mtp.draft_model_decode(build_spec_tp_broadcast)");
-            std::vector<torch::Tensor> broadcast_tensors{model_input.combo_tokens};
+            std::vector<torch::Tensor*> broadcast_ptrs{&model_input.combo_tokens};
             if (model_input.combo_position_ids.defined()) {
-                broadcast_tensors.push_back(model_input.combo_position_ids);
+                broadcast_ptrs.push_back(&model_input.combo_position_ids);
             }
-            execBroadcast({broadcast_tensors, 0});
+            mtp::execPackedCudaBroadcast(broadcast_ptrs, 0, tp_rank_);
         }
 
         mtp::applyCacheStrideToModelInput(model_input, cache_manager_->cacheConfig());

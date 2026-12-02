@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 
+import numpy as np
 import torch
 
 from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import INDEXER_STATE_TAG
@@ -62,6 +63,10 @@ class DraftPrefillGraphReplay(Mapping):
         self.position_factor = position_factor
         self.token_capacity = token_capacity
         self.state_cache = state_cache
+        self._host_pos_cache = {}
+        self._dev_pos_cache = {}
+        self._host_cu_cache = {}
+        self._host_canonical_cache = {}
 
     def __getitem__(self, key):
         return self.impls[key]
@@ -102,12 +107,18 @@ class DraftPrefillGraphReplay(Mapping):
             raise RuntimeError(
                 "QSA draft graph cu_seqlens do not partition the live token capacity"
             )
+        anchor_in_np = anchor.input_lengths.numpy()
+        anchor_pr_np = anchor.prefix_lengths.numpy()
         state_geometry = None
         for tag, pool_size, page_size, compressed in self.bounds:
             inputs = groups[tag]
-            if not torch.equal(
-                inputs.input_lengths, anchor.input_lengths
-            ) or not torch.equal(inputs.prefix_lengths, anchor.prefix_lengths):
+            if (
+                inputs.input_lengths is not anchor.input_lengths
+                and not np.array_equal(inputs.input_lengths.numpy(), anchor_in_np)
+            ) or (
+                inputs.prefix_lengths is not anchor.prefix_lengths
+                and not np.array_equal(inputs.prefix_lengths.numpy(), anchor_pr_np)
+            ):
                 raise RuntimeError("QSA draft graph cache groups disagree on lengths")
             if tag == INDEXER_STATE_TAG:
                 # The model's state view derives physical pages from the
@@ -129,18 +140,15 @@ class DraftPrefillGraphReplay(Mapping):
                 if not length:
                     continue
                 if compressed:
-                    first = 0
                     end = ((prefix + length) // 4 + page_size - 1) // page_size
                 else:
-                    first = 0
                     end = (prefix + length + page_size - 1) // page_size
                 if end > table.shape[1]:
                     raise RuntimeError(
                         "QSA draft graph block table does not cover the visible tail"
                     )
-                if any(
-                    not 0 < int(block) < pool_size for block in values[row, first:end]
-                ):
+                sub = values[row, :end]
+                if sub.size and (int(sub.min()) <= 0 or int(sub.max()) >= pool_size):
                     raise RuntimeError(
                         "QSA draft graph live row resolves to an unallocated or out-of-range physical block"
                     )
@@ -153,25 +161,84 @@ class DraftPrefillGraphReplay(Mapping):
             or transported.numel() != self.token_capacity * self.position_factor
         ):
             raise RuntimeError("QSA draft graph transported position capacity changed")
-        expected_positions = torch.tensor(
-            positions,
-            dtype=transported.dtype,
-            device="cpu",
-            pin_memory=transported.is_cuda,
-        ).to(device=transported.device, non_blocking=True)
-        canonical = torch.zeros_like(transported).reshape(
-            self.token_capacity, self.position_factor
+        n_pos = len(positions)
+        pos_key = (n_pos, transported.dtype, transported.is_cuda)
+        pos_host = self._host_pos_cache.get(pos_key)
+        if pos_host is None:
+            pos_host = torch.empty(
+                n_pos,
+                dtype=transported.dtype,
+                device="cpu",
+                pin_memory=transported.is_cuda,
+            )
+            self._host_pos_cache[pos_key] = pos_host
+        if n_pos:
+            pos_np = np.asarray(positions, dtype=pos_host.numpy().dtype)
+            pos_host.numpy()[:] = pos_np
+        else:
+            pos_np = None
+
+        can_key = (
+            self.token_capacity,
+            self.position_factor,
+            transported.dtype,
+            transported.is_cuda,
         )
-        canonical[: len(positions)] = expected_positions[:, None]
+        canonical_host = self._host_canonical_cache.get(can_key)
+        if canonical_host is None:
+            canonical_host = torch.empty(
+                (self.token_capacity, self.position_factor),
+                dtype=transported.dtype,
+                device="cpu",
+                pin_memory=transported.is_cuda,
+            )
+            self._host_canonical_cache[can_key] = canonical_host
+        can_np = canonical_host.numpy()
+        if n_pos < self.token_capacity:
+            can_np[n_pos:].fill(0)
+        if n_pos:
+            can_np[:n_pos] = pos_np[:, None]
+
+        if transported.is_cuda:
+            dev_pos_key = (n_pos, transported.dtype, transported.device)
+            expected_positions = self._dev_pos_cache.get(dev_pos_key)
+            if expected_positions is None:
+                expected_positions = torch.empty(
+                    n_pos, dtype=transported.dtype, device=transported.device
+                )
+                self._dev_pos_cache[dev_pos_key] = expected_positions
+            if n_pos:
+                expected_positions.copy_(pos_host, non_blocking=True)
+        else:
+            expected_positions = pos_host
+
         copied = set()
+        first_target = None
         for value in groups.values():
             target = value.combo_position_ids
-            if target.data_ptr() not in copied:
-                target.copy_(canonical.reshape_as(target))
-                copied.add(target.data_ptr())
+            ptr = target.data_ptr()
+            if ptr not in copied:
+                if first_target is None:
+                    target.copy_(
+                        canonical_host.reshape_as(target),
+                        non_blocking=transported.is_cuda,
+                    )
+                    first_target = target
+                else:
+                    target.copy_(first_target.reshape_as(target))
+                copied.add(ptr)
         if state_geometry is None:
             raise RuntimeError("QSA draft graph requires a raw-state cache group")
         table, pool_size, page_size = state_geometry
+        cu = getattr(anchor, "cu_seqlens_device", None)
+        if (
+            not isinstance(cu, torch.Tensor)
+            or cu.dtype != torch.int32
+            or tuple(cu.shape) != (len(expected),)
+        ):
+            raise RuntimeError(
+                "QSA draft graph requires int32 device cu_seqlens matching the request capacity"
+            )
         length_device = anchor.input_lengths_device
         prefix_device = anchor.prefix_lengths_device
         invalid_replay = None
@@ -186,6 +253,7 @@ class DraftPrefillGraphReplay(Mapping):
                 table,
                 transported,
                 expected_positions,
+                cu=cu,
                 pool_size=pool_size,
                 page_size=page_size,
                 token_capacity=self.token_capacity,
@@ -210,21 +278,18 @@ class DraftPrefillGraphReplay(Mapping):
                 : len(positions)
             ]
             invalid_positions = (actual != expected_positions.unsqueeze(1)).any()
-            invalid_replay = invalid_state | invalid_positions
-        cu = getattr(anchor, "cu_seqlens_device", None)
-        if (
-            not isinstance(cu, torch.Tensor)
-            or cu.dtype != torch.int32
-            or tuple(cu.shape) != (len(expected),)
-        ):
-            raise RuntimeError(
-                "QSA draft graph requires int32 device cu_seqlens matching the request capacity"
+            cu_key = (len(expected), cu.dtype, cu.is_cuda)
+            cu_host = self._host_cu_cache.get(cu_key)
+            if cu_host is None:
+                cu_host = torch.empty(
+                    len(expected), dtype=cu.dtype, device="cpu", pin_memory=cu.is_cuda
+                )
+                self._host_cu_cache[cu_key] = cu_host
+            cu_host.numpy()[:] = np.asarray(expected, dtype=cu_host.numpy().dtype)
+            expected_cu = (
+                cu_host.to(device=cu.device, non_blocking=True) if cu.is_cuda else cu_host
             )
-        expected_cu = torch.tensor(
-            expected, device="cpu", dtype=cu.dtype, pin_memory=cu.is_cuda
-        )
-        expected_cu = expected_cu.to(device=cu.device, non_blocking=True)
-        invalid_replay = invalid_replay | torch.any(cu != expected_cu)
+            invalid_replay = invalid_state | invalid_positions | torch.any(cu != expected_cu)
         if bool(invalid_replay.item()):
             raise RuntimeError(
                 "QSA draft graph has invalid raw-state pages, cu_seqlens or positions disagree with logical cache positions"
