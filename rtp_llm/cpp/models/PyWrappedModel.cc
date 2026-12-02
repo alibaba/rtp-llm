@@ -1403,7 +1403,8 @@ std::pair<torch::Tensor, torch::Tensor> PyWrappedModel::sampleMtpDraftTop1(const
     if (tokens.size(0) > 0) {
         execMappingDraft2Target({tokens, weights_.d2t_map, static_cast<int>(tokens.size(0)), 0, 1});
     }
-    return {tokens, probs};
+    // Mapping and scatter take int64 indices; the MTP stream owns int32 proposal IDs.
+    return {tokens.to(torch::kInt32), probs};
 #else
     TORCH_CHECK(false, "MTP sharded top1 requires CUDA");
 #endif

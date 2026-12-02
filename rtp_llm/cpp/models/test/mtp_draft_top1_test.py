@@ -85,7 +85,8 @@ def worker(rank, rendezvous, point_mass):
                                 -1, expected, 1
                             ),
                         )
-                    assert result["tokens"].dtype == torch.int64
+                    assert result["tokens"].dtype == torch.int32
+                    assert result["tokens"].device == local.device
                     if rows:
                         assert gathers[before:] == [(torch.int64, 2 * rows)]
                     else:
