@@ -485,6 +485,9 @@ bool ReplayHistoryStore::scanLocked(uint64_t offset) const
         }
     }
     _validDataSize = offset;
+    if (!_sharedFile) {
+        return true;
+    }
     _indexedFd = ::open(_dataFile.c_str(), O_RDONLY | O_CLOEXEC);
     return _indexedFd >= 0;
 }
