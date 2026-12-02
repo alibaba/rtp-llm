@@ -3487,5 +3487,250 @@
     "janitor_gc_grace_s": 30,
     "janitor_retries_failed_work_item": false,
     "per_failed_business_delete_stage": "UNAVAILABLE_IN_2098_LOG"
+  },
+  "default_deadline_50000_query_retest": {
+    "observed_at": "2026-12-02T19:39:56.377297+08:00",
+    "discovery": "VIPServer through GIG; 10 nodes; no diagnostic endpoints",
+    "server_nodes": 10,
+    "cpu_per_node": 16,
+    "memory_GiB_per_node": 120,
+    "reserve_GiB_per_node": 5,
+    "cache_budget_GiB_per_node": 115,
+    "client_default_timeout_ms": 5000,
+    "logical_payload_bytes": 262144,
+    "replicas": 2,
+    "queries": 50000,
+    "success": 50000,
+    "errors": 0,
+    "stages": [
+      {
+        "requested": 500,
+        "completed": 500,
+        "concurrency": 1,
+        "wall_seconds": 8.760556541383266,
+        "queries_per_second": 57.07399953851008,
+        "read_payload_MiB_s": 14.26849988462752,
+        "write_payload_MiB_s": 14.26849988462752,
+        "latency_ms": {
+          "append": {
+            "p50": 6.390966475009918,
+            "p95": 7.1802884340286255,
+            "p99": 7.934063673019409
+          },
+          "read": {
+            "p50": 3.620423376560211,
+            "p95": 4.185080528259277,
+            "p99": 6.358727812767029
+          },
+          "delete": {
+            "p50": 1.9537657499313354,
+            "p95": 2.7913898229599,
+            "p99": 5.283281207084656
+          },
+          "query": {
+            "p50": 12.038223445415497,
+            "p95": 13.836942613124847,
+            "p99": 16.955934464931488
+          }
+        },
+        "checks": [
+          "two acknowledged incremental appends",
+          "independent reader exact bytes",
+          "delete then miss"
+        ]
+      },
+      {
+        "requested": 1500,
+        "completed": 1500,
+        "concurrency": 4,
+        "wall_seconds": 5.629714362323284,
+        "queries_per_second": 266.44335812820464,
+        "read_payload_MiB_s": 66.61083953205116,
+        "write_payload_MiB_s": 66.61083953205116,
+        "latency_ms": {
+          "append": {
+            "p50": 6.736673414707184,
+            "p95": 7.700055837631226,
+            "p99": 9.62778925895691
+          },
+          "read": {
+            "p50": 3.8050785660743713,
+            "p95": 4.439204931259155,
+            "p99": 5.201555788516998
+          },
+          "delete": {
+            "p50": 1.910567283630371,
+            "p95": 2.5763437151908875,
+            "p99": 4.292406141757965
+          },
+          "query": {
+            "p50": 12.551739811897278,
+            "p95": 14.373935759067535,
+            "p99": 16.467496752738953
+          }
+        },
+        "checks": [
+          "two acknowledged incremental appends",
+          "independent reader exact bytes",
+          "delete then miss"
+        ]
+      },
+      {
+        "requested": 8000,
+        "completed": 8000,
+        "concurrency": 8,
+        "wall_seconds": 15.88380003720522,
+        "queries_per_second": 503.6578137008336,
+        "read_payload_MiB_s": 125.9144534252084,
+        "write_payload_MiB_s": 125.9144534252084,
+        "latency_ms": {
+          "append": {
+            "p50": 7.642164826393127,
+            "p95": 9.333103895187378,
+            "p99": 11.62092387676239
+          },
+          "read": {
+            "p50": 4.284098744392395,
+            "p95": 5.263395607471466,
+            "p99": 7.192410528659821
+          },
+          "delete": {
+            "p50": 2.143196761608124,
+            "p95": 3.309786319732666,
+            "p99": 5.772210657596588
+          },
+          "query": {
+            "p50": 14.211095869541168,
+            "p95": 17.35241711139679,
+            "p99": 20.399153232574463
+          }
+        },
+        "checks": [
+          "two acknowledged incremental appends",
+          "independent reader exact bytes",
+          "delete then miss"
+        ]
+      },
+      {
+        "requested": 20000,
+        "completed": 20000,
+        "concurrency": 16,
+        "wall_seconds": 30.466015331447124,
+        "queries_per_second": 656.4691766355127,
+        "read_payload_MiB_s": 164.11729415887817,
+        "write_payload_MiB_s": 164.11729415887817,
+        "latency_ms": {
+          "append": {
+            "p50": 11.357337236404419,
+            "p95": 14.675341546535492,
+            "p99": 17.5691619515419
+          },
+          "read": {
+            "p50": 6.314963102340698,
+            "p95": 8.886091411113739,
+            "p99": 11.597640812397003
+          },
+          "delete": {
+            "p50": 4.0271952748298645,
+            "p95": 6.60569965839386,
+            "p99": 10.03873348236084
+          },
+          "query": {
+            "p50": 22.166229784488678,
+            "p95": 27.55594253540039,
+            "p99": 33.00449252128601
+          }
+        },
+        "checks": [
+          "two acknowledged incremental appends",
+          "independent reader exact bytes",
+          "delete then miss"
+        ]
+      },
+      {
+        "requested": 20000,
+        "completed": 20000,
+        "concurrency": 32,
+        "wall_seconds": 35.87024900317192,
+        "queries_per_second": 557.5651286455092,
+        "read_payload_MiB_s": 139.3912821613773,
+        "write_payload_MiB_s": 139.3912821613773,
+        "latency_ms": {
+          "append": {
+            "p50": 17.940253019332886,
+            "p95": 45.09406536817551,
+            "p99": 106.50809109210968
+          },
+          "read": {
+            "p50": 9.857572615146637,
+            "p95": 30.172519385814667,
+            "p99": 74.35280084609985
+          },
+          "delete": {
+            "p50": 6.510205566883087,
+            "p95": 24.04347062110901,
+            "p99": 65.99146127700806
+          },
+          "query": {
+            "p50": 37.17176616191864,
+            "p95": 97.91389107704163,
+            "p99": 220.576673746109
+          }
+        },
+        "checks": [
+          "two acknowledged incremental appends",
+          "independent reader exact bytes",
+          "delete then miss"
+        ]
+      }
+    ],
+    "process_memory": {
+      "before": {
+        "oldest": "2026-12-02T11:34:15.703561+00:00",
+        "newest": "2026-12-02T11:34:33.889652+00:00",
+        "min_rss_GiB": 29.5294,
+        "max_rss_GiB": 29.9043,
+        "max_process_lifetime_high_water_GiB": 29.9043
+      },
+      "during": {
+        "oldest": "2026-12-02T11:35:42.836327+00:00",
+        "newest": "2026-12-02T11:36:04.192440+00:00",
+        "min_rss_GiB": 29.989,
+        "max_rss_GiB": 30.3399,
+        "max_process_lifetime_high_water_GiB": 30.3399
+      },
+      "after": {
+        "oldest": "2026-12-02T11:37:31.682346+00:00",
+        "newest": "2026-12-02T11:37:59.885792+00:00",
+        "min_rss_GiB": 30.2359,
+        "max_rss_GiB": 30.5003,
+        "max_process_lifetime_high_water_GiB": 30.5072
+      }
+    },
+    "processes_continuous": 10,
+    "scope": "CPU clients on one of ten serving nodes. Read latency includes local verification by the cache, append includes two calls, delete includes subsequent miss check. Concurrent H3 traffic was not isolated. High-water mark is process-lifetime RSS, not container-wide or exclusively attributable to test. Container samples are recorded separately from process-lifetime RSS.",
+    "container_memory_during_test": {
+      "metric": "pod_memory_usage_bytes",
+      "application": "cache server",
+      "scope": "Actual 10 serving pod IPs, including file cache and any co-located load clients. Sampled maximum, not continuous kernel high-water mark.",
+      "resolution": "20s-max",
+      "start_ms": 1796211309691,
+      "end_ms": 1796211407867,
+      "samples_across_pods": 50,
+      "per_pod_sample_counts": [
+        5,
+        5,
+        5,
+        5,
+        5,
+        5,
+        5,
+        5,
+        5,
+        5
+      ],
+      "min_per_pod_sampled_peak_GiB": 30.4644,
+      "max_per_pod_sampled_peak_GiB": 31.8125
+    }
   }
 }
