@@ -71,7 +71,9 @@ class MediaNetwork:
         )
         if os.path.isdir(policy.ca):
             raise UnsupportedMediaNetworkPolicy("the configured CA path is a directory")
-        self._download_proxy = self._configure_internal_policy(policy)
+        self._download_proxy = self._configure_internal_policy(
+            policy, config.enable_oss_internal_endpoint_rewrite
+        )
         self._pool = native.Network(
             max(1, config.mm_preprocess_max_workers),
             max(0, config.url_cache_item_num),
@@ -90,7 +92,7 @@ class MediaNetwork:
             raise
 
     @staticmethod
-    def _configure_internal_policy(policy):
+    def _configure_internal_policy(policy, enable_oss_internal_endpoint_rewrite):
         networks = set(_PRIVATE_MEDIA_NETWORKS)
         ssrf_module = "internal_source.rtp_llm.utils.ssrf_check"
         try:
@@ -115,7 +117,7 @@ class MediaNetwork:
 
             from rtp_llm.config.oss_download import get_oss_internal_region_allowlist
 
-            policy.rewrite_oss = os.getenv("ENABLE_OSS_INTERNAL_REWRITE") != "0"
+            policy.rewrite_oss = enable_oss_internal_endpoint_rewrite
             policy.group_hosts = ssrf_check.OSS_PUBLIC_TO_GROUP_INTERNAL
             regions = get_oss_internal_region_allowlist()
             policy.region_list = regions is not None

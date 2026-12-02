@@ -901,7 +901,6 @@ class MMHashKeyCache:
     ) -> Dict[str, Any]:
         results = []
         total_rows = 0
-        tiers = embedding_cache.resident_tiers(keys)
         for key in keys:
             with self._lock:
                 value = self._entries.get(key)
@@ -918,13 +917,15 @@ class MMHashKeyCache:
                 and bool(value[0])
                 and all(tensor.numel() > 0 for tensor in value[0])
             )
+            # Prefill can use the resident embedding after routing with these hashes.
+            tier = embedding_cache.resident_tier(key, touch=hash_hit)
             result = {
                 "key": key,
                 "hit": hash_hit,
                 "hash_hit": hash_hit,
                 "greennet_passed": bool(hash_hit and value[4]),
-                "embedding_hit": key in tiers,
-                "embedding_tier": tiers.get(key),
+                "embedding_hit": tier is not None,
+                "embedding_tier": tier,
             }
             results.append(result)
             if not hash_hit:
@@ -1522,6 +1523,26 @@ class MMEmbeddingCache:
                 return action()
         return False
 
+    def _resident_tier_locked(self, key: str) -> Optional[str]:
+        entry = self._entries.get(key)
+        if (
+            entry is not None
+            and entry._event.is_set()
+            and entry.error is None
+            and entry.tier in ("gpu", "cpu")
+        ):
+            return entry.tier
+        return None
+
+    def resident_tier(self, key: str, *, touch: bool = False) -> Optional[str]:
+        # Lookup residency and optionally refresh tier LRU without reading tensors.
+        with self._lock:
+            tier = self._resident_tier_locked(key)
+            if touch and tier is not None:
+                lru = self._gpu_lru if tier == "gpu" else self._cpu_lru
+                lru.move_to_end(key)
+            return tier
+
     def resident_tiers(
         self, keys: Optional[List[str]] = None, limit: Optional[int] = None
     ) -> Dict[str, str]:
@@ -1536,14 +1557,9 @@ class MMEmbeddingCache:
             )
             tiers = {}
             for key in candidates:
-                entry = self._entries.get(key)
-                if (
-                    entry is not None
-                    and entry._event.is_set()
-                    and entry.error is None
-                    and entry.tier in ("gpu", "cpu")
-                ):
-                    tiers[key] = entry.tier
+                tier = self._resident_tier_locked(key)
+                if tier is not None:
+                    tiers[key] = tier
                     if limit is not None and len(tiers) >= limit:
                         break
             return tiers

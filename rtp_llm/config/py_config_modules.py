@@ -465,7 +465,11 @@ class VitConfig:
         self.trt_cache_enabled: int = 0
         self.trt_cache_path: Optional[str] = None
         self.download_headers: str = ""
-        self.enable_oss_internal_endpoint_rewrite: bool = True
+        # Keep the legacy native downloader opt-out as the default. The
+        # server parser can override it with the current env name or CLI.
+        self.enable_oss_internal_endpoint_rewrite: bool = (
+            os.getenv("ENABLE_OSS_INTERNAL_REWRITE") != "0"
+        )
         self.mm_image_max_file_size_kb: int = (
             VitConfig.DEFAULT_MM_IMAGE_MAX_FILE_SIZE_KB
         )

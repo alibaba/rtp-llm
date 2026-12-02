@@ -4,7 +4,7 @@ import threading
 import unittest
 from concurrent import futures
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import grpc
 import torch
@@ -27,6 +27,7 @@ from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2_grpc import (
     MultimodalRpcServiceStub,
     add_MultimodalRpcServiceServicer_to_server,
 )
+from rtp_llm.metrics import AccMetrics
 from rtp_llm.multimodal.mm_embedding_cache import MMEmbeddingCache, MMHashKeyCache
 from rtp_llm.multimodal.mm_process_engine import MMEmbeddingRes
 from rtp_llm.ops import MMPreprocessConfig, MultimodalInput, PDSepConfig, VitSeparation
@@ -213,6 +214,42 @@ class MMHashRpcTest(unittest.IsolatedAsyncioTestCase):
             list(hot["entries"][0]["feature_hashes"]), self.hashes[0].tolist()
         )
         self.assertFalse(hot["entries"][0]["embedding_hit"])
+
+    async def test_hash_metrics_count_distinct_probe_keys_before_inspection(self):
+        self.engine._greennet_enabled.return_value = True
+        resident = self.keys[0]
+        self.engine._hash_key_cache.put(resident, self.hashes)
+        keys = [resident, "missing", resident, "missing", "other-miss"]
+        with patch("rtp_llm.server.mm_cache_metadata.kmonitor.report") as report:
+            probe = await self.stub.GetMultimodalHashes(
+                MultimodalHashRequestPB(keys=keys)
+            )
+            self.assertFalse(any(entry.hash_hit for entry in probe.entries))
+            self.assertEqual(
+                report.call_args_list,
+                [
+                    call(AccMetrics.VIT_HASH_KEY_CACHE_HIT_QPS_METRIC, 1),
+                    call(AccMetrics.VIT_HASH_KEY_CACHE_MISS_QPS_METRIC, 2),
+                ],
+            )
+            report.reset_mock()
+
+            fill = await self.stub.GetMultimodalHashes(self.wire_request())
+            self.assertTrue(all(entry.hash_hit for entry in fill.entries))
+            report.assert_not_called()
+
+    async def test_hash_metric_failure_does_not_fail_probe(self):
+        with (
+            patch(
+                "rtp_llm.server.mm_cache_metadata.kmonitor.report",
+                side_effect=RuntimeError("metrics unavailable"),
+            ),
+            self.assertLogs("root", level="ERROR"),
+        ):
+            result = await self.stub.GetMultimodalHashes(
+                MultimodalHashRequestPB(keys=self.keys)
+            )
+        self.assertEqual([entry.key for entry in result.entries], self.keys)
 
     async def test_cache_disabled_still_returns_hashes_without_embeddings(self):
         self.engine._hash_key_cache.resize(0)

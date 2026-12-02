@@ -33,6 +33,40 @@ def _assert_read_copies_are_released(testcase, entry, device_type):
             gc.enable()
 
 
+class HashHitEmbeddingLRUTest(unittest.TestCase):
+    def check_eviction(self, device):
+        for hash_hit in (False, True):
+            with self.subTest(device=device, hash_hit=hash_hit):
+                hashes = MMHashKeyCache(max_bytes=8192)
+                cache = MMEmbeddingCache(
+                    gpu_max_bytes=16 if device == "cuda" else 0,
+                    cpu_max_bytes=16 if device == "cpu" else 0,
+                )
+                if hash_hit:
+                    hashes.put("a", [torch.tensor([1, 2])])
+                result = torch.ones(2, device=device)
+                for key in ("a", "b"):
+                    cache.try_acquire(key)[1].complete(result)
+
+                before = cache.stats()
+                entry = hashes.metadata(["a"], cache)["entries"][0]
+                self.assertIs(entry["hash_hit"], hash_hit)
+                self.assertTrue(entry["embedding_hit"])
+                self.assertEqual(cache.stats(), before)
+
+                cache.try_acquire("c")[1].complete(result)
+                remaining = "a" if hash_hit else "b"
+                tier = "gpu" if device == "cuda" else "cpu"
+                self.assertEqual(cache.resident_tiers(), {"c": tier, remaining: tier})
+
+    def test_cpu_lru(self):
+        self.check_eviction("cpu")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_gpu_lru(self):
+        self.check_eviction("cuda")
+
+
 class UncachedEntryReadinessTest(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_wait_observes_output_from_another_stream(self):

@@ -1,10 +1,12 @@
 """Shared ViT hash lookup/submission for HTTP and gRPC entry points."""
 
+import logging
 import sys
 from array import array
 
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import MultimodalHashResponsePB
+from rtp_llm.metrics import AccMetrics, kmonitor
 
 MAX_METADATA_KEYS = 256
 MAX_METADATA_ROWS = 1048576
@@ -64,6 +66,19 @@ def get_mm_cache_metadata(
         )
     except ValueError as error:
         raise OverflowError(str(error)) from error
+    # A fill rechecks the same keys, and inspection may reject a resident hash.
+    # Count each distinct key only on the probe, before applying inspection.
+    if inputs is None:
+        key_hits = {entry["key"]: entry["hash_hit"] for entry in metadata["entries"]}
+        hits = sum(key_hits.values())
+        misses = len(key_hits) - hits
+        try:
+            if hits:
+                kmonitor.report(AccMetrics.VIT_HASH_KEY_CACHE_HIT_QPS_METRIC, hits)
+            if misses:
+                kmonitor.report(AccMetrics.VIT_HASH_KEY_CACHE_MISS_QPS_METRIC, misses)
+        except Exception:
+            logging.exception("Failed to report ViT hash cache metrics")
     inspection_enabled = (
         engine._greennet_enabled() if hasattr(engine, "_greennet_enabled") else False
     )

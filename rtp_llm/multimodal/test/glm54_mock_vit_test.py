@@ -196,7 +196,7 @@ class Glm54MockVitTest(unittest.TestCase):
                 return_value={"test-region"},
             ),
         ):
-            self.assertIs(MediaNetwork._configure_internal_policy(policy), proxy)
+            self.assertIs(MediaNetwork._configure_internal_policy(policy, True), proxy)
 
         self.assertTrue(policy.internal)
         self.assertEqual(policy.group_hosts, group_hosts)
@@ -206,6 +206,52 @@ class Glm54MockVitTest(unittest.TestCase):
         self.assertEqual(networks.count("127.0.0.0/8"), 1)
         self.assertIn("192.0.2.0/24", networks)
         self.assertIn("fc00::/7", networks)
+
+    def test_native_oss_rewrite_uses_resolved_server_config(self):
+        from rtp_llm.server.server_args.server_args import EnvArgumentParser
+        from rtp_llm.server.server_args.vit_group_args import init_vit_group_args
+
+        ssrf = SimpleNamespace(INTRANET_CIDRS=(), OSS_PUBLIC_TO_GROUP_INTERNAL={})
+        current_env = "ENABLE_OSS_INTERNAL_ENDPOINT_REWRITE"
+        legacy_env = "ENABLE_OSS_INTERNAL_REWRITE"
+        for env, cli_value, expected in (
+            ({}, None, True),
+            ({legacy_env: "0"}, None, False),
+            ({current_env: "0"}, None, False),
+            ({current_env: "1", legacy_env: "0"}, None, True),
+            ({current_env: "0", legacy_env: "0"}, "1", True),
+            ({current_env: "1"}, "0", False),
+        ):
+            with self.subTest(env=env, cli=cli_value), patch.dict(os.environ, env):
+                for name in (current_env, legacy_env):
+                    if name not in env:
+                        os.environ.pop(name, None)
+                config = VitConfig()
+                parser = EnvArgumentParser()
+                parser.set_root_config(config)
+                init_vit_group_args(parser, config)
+                args = (
+                    ["--enable_oss_internal_endpoint_rewrite", cli_value]
+                    if cli_value is not None
+                    else []
+                )
+                policy = Mock()
+                native = Mock()
+                native.Policy.return_value = policy
+                native.Network.return_value.next.return_value = None
+                with (
+                    patch(
+                        "rtp_llm.multimodal.media_network.import_module",
+                        side_effect=[ssrf, object()],
+                    ),
+                    patch(
+                        "rtp_llm.cpp.media_network._media_network", native, create=True
+                    ),
+                ):
+                    parser.parse_args(args)
+                    network = MediaNetwork(config)
+                    network.close()
+                self.assertIs(policy.rewrite_oss, expected)
 
     def test_legacy_http_loader_checks_denylist_on_redirects(self):
         paths = []
@@ -277,7 +323,7 @@ class Glm54MockVitTest(unittest.TestCase):
             return_value=SimpleNamespace(),
         ):
             with self.assertRaises(UnsupportedMediaNetworkPolicy):
-                MediaNetwork._configure_internal_policy(policy)
+                MediaNetwork._configure_internal_policy(policy, True)
         policy.set_networks.assert_not_called()
 
     def test_mock_preprocess_passes_image_size_limit_to_transport(self):
