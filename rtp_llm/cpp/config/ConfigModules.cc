@@ -138,6 +138,9 @@ std::string KVCacheConfig::to_string() const {
         << "device_cache_evict_max_pending_bytes: " << device_cache_evict_max_pending_bytes << "\n"
         << "host_cache_evict_max_pending_bytes: " << host_cache_evict_max_pending_bytes << "\n"
         << "disk_cache_staging_block_count: " << disk_cache_staging_block_count << "\n"
+        << "disk_cache_full_staging_block_count: " << disk_cache_full_staging_block_count.value_or(disk_cache_staging_block_count) << "\n"
+        << "disk_cache_swa_staging_block_count: " << disk_cache_swa_staging_block_count.value_or(disk_cache_staging_block_count) << "\n"
+        << "disk_cache_linear_staging_block_count: " << disk_cache_linear_staging_block_count.value_or(disk_cache_staging_block_count) << "\n"
         << "memory_cache_max_descriptors_per_transfer_batch: " << memory_cache_max_descriptors_per_transfer_batch
         << "\n"
         << "block_tree_task_pool_size: " << block_tree_task_pool_size << "\n"

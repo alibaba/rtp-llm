@@ -8,7 +8,6 @@
 
 #include "rtp_llm/cpp/cache/Types.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTree.h"
-#include "rtp_llm/cpp/cache/block_tree_cache/metrics/BlockTreeCacheMetricsReporter.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/evict/BlockTreeEvictor.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/GroupSet.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/StorageBackend.h"
@@ -20,7 +19,6 @@ public:
     // Invoked with the shared cache mutex held.
     BlockTreeStorer(BlockTree*                      tree,
                     BlockTreeEvictor&               evictor,
-                    BlockTreeCacheMetricsReporter&  metrics_reporter,
                     std::shared_ptr<StorageBackend> storage_backend,
                     std::function<void()>           schedule_capacity_check);
 
@@ -51,7 +49,6 @@ private:
 
     BlockTree*                      tree_;
     BlockTreeEvictor&               evictor_;
-    BlockTreeCacheMetricsReporter&  metrics_reporter_;
     std::shared_ptr<StorageBackend> storage_backend_;
     std::function<void()>           schedule_capacity_check_;
 };

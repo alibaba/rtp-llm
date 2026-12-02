@@ -8,12 +8,10 @@ namespace rtp_llm {
 
 BlockTreeStorer::BlockTreeStorer(BlockTree*                      tree,
                                  BlockTreeEvictor&               evictor,
-                                 BlockTreeCacheMetricsReporter&  metrics_reporter,
                                  std::shared_ptr<StorageBackend> storage_backend,
                                  std::function<void()>           schedule_capacity_check):
     tree_(tree),
     evictor_(evictor),
-    metrics_reporter_(metrics_reporter),
     storage_backend_(std::move(storage_backend)),
     schedule_capacity_check_(std::move(schedule_capacity_check)) {}
 
@@ -50,9 +48,6 @@ size_t BlockTreeStorer::publishDeviceLocked(const CacheKeysType&                
         if (version == match.publication_version) {
             version = -1;
         }
-    }
-    if (insert_result.hard_stop) {
-        metrics_reporter_.reportInsertHardStop();
     }
     const bool resources_inserted = !insert_result.inserted_nodes.empty() || !insert_result.adopted_nodes.empty();
     if (resources_inserted || !insert_result.newly_resident_nodes.empty()) {
