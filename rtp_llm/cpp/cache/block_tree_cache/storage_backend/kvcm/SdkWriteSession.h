@@ -58,16 +58,33 @@ public:
 
     template<class Before, class Finish, class Confirm>
     bool finish(WorkerPayloadProof::Result proof, Before&& before, Finish&& close, Confirm&& confirm) {
+        return finish(proof, std::forward<Before>(before), std::forward<Finish>(close),
+                      std::forward<Confirm>(confirm), [] { return false; });
+    }
+
+    // A lost FinishWrite reply leaves the session terminal from the client's
+    // perspective. Only an exact lookup of this allocation can recover it.
+    template<class Before, class Finish, class Confirm, class Reconcile>
+    bool finish(WorkerPayloadProof::Result proof, Before&& before, Finish&& close, Confirm&& confirm,
+                Reconcile&& reconcile) {
         if (finish_attempted_ || location_.write_session_id.empty()) {
             return false;
         }
+        bool recovered = false;
         return finishReplicaWrite(proof,
                                   [&](bool complete) {
                                       before();
                                       finish_attempted_ = true;
-                                      close(location_.write_session_id, complete);
+                                      try {
+                                          close(location_.write_session_id, complete);
+                                      } catch (...) {
+                                          if (!complete || !reconcile()) {
+                                              throw;
+                                          }
+                                          recovered = true;
+                                      }
                                   },
-                                  std::forward<Confirm>(confirm));
+                                  [&] { return recovered || confirm(); });
     }
 
     template<class Abort>

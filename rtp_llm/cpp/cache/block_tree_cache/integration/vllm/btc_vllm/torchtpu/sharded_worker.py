@@ -158,6 +158,13 @@ class ShardedBtcWorker:
         assert self._jobs is not None
         return self._jobs.stats()
 
+    def detach_host_mapping(self) -> tuple[mmap.mmap, int]:
+        """Transfer the mapping and fd to the owner of an outstanding SDK registration."""
+        assert self.region is not None and self.host_fd is not None
+        mapping = self.region, self.host_fd
+        self.region = self.host_fd = None
+        return mapping
+
     def close(self) -> None:
         if self._jobs is not None:
             self._jobs.close()

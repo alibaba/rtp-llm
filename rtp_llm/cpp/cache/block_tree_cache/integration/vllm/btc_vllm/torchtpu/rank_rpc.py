@@ -126,7 +126,15 @@ class RankServer:
         ):
             raise ValueError("Previous BTC rank RPC did not complete safely")
         self._session, self._sequence, self._command = session, sequence, command
-        self._operation = asyncio.create_task(self._execute(command))
+        if message.get("recover_only") is True:
+            # Reserve this sequence as never submitted. A delayed original
+            # frame now replays this same safe rejection instead of starting I/O.
+            async def not_sent():
+                return {"failed": True, "safe": True, "not_sent": True,
+                        "id": command.get("id"), "rank": self._rank}
+            self._operation = asyncio.create_task(not_sent())
+        else:
+            self._operation = asyncio.create_task(self._execute(command))
         return self._operation
 
     async def _execute(self, command: Message) -> Message:
@@ -192,6 +200,7 @@ class RankClient:
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._failed = False
+        self._unconfirmed = None
 
     async def call(self, command: Message, timeout: float) -> Message:
         if self._failed:
@@ -217,9 +226,32 @@ class RankClient:
                 return reply
         except (Exception, asyncio.CancelledError):
             self._failed = True
+            self._unconfirmed = message
             if self._writer is not None:
                 self._writer.transport.abort()
             raise
+
+    async def submit(self, command: Message, timeout: float) -> Message:
+        try:
+            return await self.call(command, timeout)
+        except RankCommandNotSent:
+            return {"failed": True, "not_sent": True}
+
+    async def recover(self, operation, timeout: float) -> bool:
+        """Retrieve the original sequence, never start a new payload."""
+        message = self._unconfirmed
+        if message is None or message["command"].get("id") != operation:
+            return False
+        host, port, _ = self._endpoint
+        await self.close()
+        async with asyncio.timeout(timeout):
+            reply = await self._exchange(host, port, dict(message, recover_only=True))
+        if (reply.get("sequence") != message["sequence"] or reply.get("id") != operation
+                or reply.get("rank") != self._rank or reply.get("safe") is not True):
+            return False
+        self._unconfirmed = None
+        self._failed = False
+        return True
 
     async def _exchange(self, host: str, port: int, message: Message) -> Message:
         for attempt in range(_MAX_RECONNECTS + 1):

@@ -8,7 +8,7 @@ namespace rtp_llm {
 namespace {
 
 ErrorInfo
-readStatus(KVCMStorageBackend& backend, StorageRequest request, std::shared_ptr<StorageBackendMatchMeta> match_meta) {
+readStatus(RtpKVCMStorage& backend, StorageRequest request, std::shared_ptr<StorageBackendMatchMeta> match_meta) {
     auto promise = std::make_shared<std::promise<ErrorInfo>>();
     auto future  = promise->get_future();
     backend.read(std::move(request), std::move(match_meta), [promise](ErrorInfo error) {
@@ -292,7 +292,7 @@ TEST(KVCMSafetyTest, BroadcastWaitClassifiesDeadlineAndRpcFailureBeforeFreezing)
         try {
             auto request = makeStorageRequest(environment);
             request.transfer_task.emplace(std::vector<TransferDescriptor>{}, std::chrono::seconds(1));
-            backend->readImpl(request, matched.match_meta);
+            readPayload(*backend.backend, request, matched.match_meta);
             FAIL() << "expected broadcast failure";
         } catch (const StorageOperationTimeout& exception) {
             EXPECT_TRUE(timeout);

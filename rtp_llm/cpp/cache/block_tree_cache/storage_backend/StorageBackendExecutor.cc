@@ -1,76 +1,120 @@
-#include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/StorageBackendExecutor.h"
+#include "StorageBackendExecutor.h"
 
-#include <limits>
+#include <map>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <utility>
 
 namespace rtp_llm {
 namespace {
 
-class DefaultStorageBackendExecutor final: public StorageBackendExecutor {
+// A callback captures this submission, so a reply cannot target a new
+// instance or a later allocation even if the engine reuses its slot number.
+class Submission {
 public:
-    DefaultStorageBackendExecutor(size_t thread_count, size_t queue_size):
-        pool_(thread_count, queue_size, "remote_cache") {}
-
-    ~DefaultStorageBackendExecutor() override {
-        shutdown();
+    Submission(const StorageTransfer& transfer, StorageBackendExecutor::OnReceipt receive):
+        id_(transfer.id), receive_(std::move(receive)) {
+        for (const auto& rank : transfer.ranks) {
+            if (!states_.try_emplace(rank.participant).second) {
+                throw std::invalid_argument("storage transfer contains a duplicate participant");
+            }
+        }
     }
 
-    bool start() override {
-        std::lock_guard<std::mutex> lock(shutdown_mutex_);
-        return pool_.start();
+    void report(StoragePayloadReceipt receipt) {
+        std::unique_lock lock(mutex_);
+        auto             found = states_.find(receipt.participant);
+        if (receipt.id.instance != id_.instance || receipt.id.operation != id_.operation || found == states_.end())
+            return;
+        auto& state = found->second;
+        if (state.safe || (state.reported && !receipt.safe))
+            return;
+        if (state.reported && state.result != BTC_SUCCESS)
+            receipt.result = state.result;
+        state = {true, receipt.safe, receipt.result};
+        pending_.push_back(std::move(receipt));
+        deliver(lock);
     }
 
-    bool submit(Task task, BlockTreeTaskClass task_class) override {
-        return pool_.submit(task_class, std::move(task));
-    }
-
-    bool submitWithDeadline(Task task, BlockTreeTaskClass task_class, std::optional<Clock::time_point> deadline) override {
-        Task on_timeout = deadline ? task : Task{};
-        return pool_.submit(task_class, std::move(task), deadline, std::move(on_timeout));
-    }
-
-    bool submitCompletion(Task task) override {
-        return pool_.submitCompletion(std::move(task));
-    }
-
-    BlockTreeQueueSizes queueSizes() const override {
-        return pool_.queueSizes();
-    }
-
-    void stopAdmission() noexcept override {
-        pool_.stopAdmission();
-    }
-
-    void shutdown() noexcept override {
-        std::lock_guard<std::mutex> lock(shutdown_mutex_);
-        stopAdmission();
-        pool_.waitForIdle();
-        pool_.shutdown();
+    void admitted() {
+        std::unique_lock lock(mutex_);
+        admitted_ = true;
+        deliver(lock);
     }
 
 private:
-    BlockTreeTaskPool pool_;
-    std::mutex        shutdown_mutex_;
+    void deliver(std::unique_lock<std::mutex>& lock) {
+        if (!admitted_ || delivering_)
+            return;
+        delivering_ = true;
+        while (!pending_.empty()) {
+            std::vector<StoragePayloadReceipt> batch;
+            batch.swap(pending_);
+            lock.unlock();
+            for (auto& receipt : batch)
+                receive_(std::move(receipt));
+            lock.lock();
+        }
+        delivering_ = false;
+    }
+    struct RankState {
+        bool       reported = false;
+        bool       safe     = false;
+        btc_result result   = 0;
+    };
+    btc_operation                      id_;
+    StorageBackendExecutor::OnReceipt  receive_;
+    std::map<uint32_t, RankState>      states_;
+    std::mutex                         mutex_;
+    bool                               admitted_   = false;
+    bool                               delivering_ = false;
+    std::vector<StoragePayloadReceipt> pending_;
+};
+
+class RankExecutor final: public StorageBackendExecutor {
+public:
+    explicit RankExecutor(std::shared_ptr<StorageTransferChannel> channel): channel_(std::move(channel)) {}
+
+    bool submit(StorageTransfer transfer, OnReceipt receive) override {
+        if (transfer.ranks.empty() || !receive)
+            throw std::invalid_argument("storage transfer requires participants and a receipt callback");
+        if (std::chrono::steady_clock::now() >= transfer.deadline)
+            return false;
+        auto operation = std::make_shared<Submission>(transfer, std::move(receive));
+        try {
+            if (!channel_->dispatch(
+                    transfer, [operation](StoragePayloadReceipt receipt) { operation->report(std::move(receipt)); }))
+                return false;
+        } catch (...) {
+            for (const auto& rank : transfer.ranks)
+                operation->report({transfer.id, rank.participant, BTC_FAILED, false, {}});
+        }
+        operation->admitted();
+        return true;
+    }
+
+    void shutdown() noexcept override {
+        channel_->shutdown();
+    }
+
+private:
+    std::shared_ptr<StorageTransferChannel> channel_;
 };
 
 }  // namespace
 
-std::shared_ptr<StorageBackendExecutor> makeStorageBackendExecutor(size_t thread_count, size_t queue_size) {
-    if (thread_count == 0) {
-        throw std::invalid_argument("StorageBackendExecutor thread count must be positive");
-    }
-    // Match the BTC business pool: background capacity plus reserved LOAD slots.
-    constexpr size_t reserve = BlockTreeTaskPool::kLoadReservedSlots;
-    if (queue_size > std::numeric_limits<size_t>::max() - reserve) {
-        throw std::invalid_argument("StorageBackendExecutor queue size is too large");
-    }
-    return std::make_shared<DefaultStorageBackendExecutor>(thread_count, queue_size == 0 ? 0 : queue_size + reserve);
+std::unique_ptr<StorageBackendExecutor> makeStorageTransferExecutor(std::shared_ptr<StorageTransferChannel> channel) {
+    if (!channel)
+        throw std::invalid_argument("storage transfer requires a rank channel");
+    return std::make_unique<RankExecutor>(std::move(channel));
 }
-
-std::shared_ptr<StorageBackendExecutor> makeDefaultStorageBackendExecutor() {
-    return makeStorageBackendExecutor(/*thread_count=*/4, BlockTreeTaskPool::kDefaultQueueSize);
+uint64_t newStorageInstance() {
+    std::random_device random;
+    uint64_t           id = 0;
+    while (!id)
+        id = (uint64_t(random()) << 32) ^ random();
+    return id;
 }
 
 }  // namespace rtp_llm

@@ -7,6 +7,7 @@
 #include "group_set/PrefixCoverage.h"
 #include "group_set/SWAGroupSet.h"
 #include "storage_backend/PolledStorage.h"
+#include "storage_backend/StorageBackendExecutor.h"
 #include "transfer/BlockTransferDispatcher.h"
 #include "transfer/MultiRankBlockTransferEngine.h"
 
@@ -22,13 +23,6 @@ using namespace rtp_llm::c_api;
 namespace {
 thread_local std::string last_error;
 
-uint64_t instanceId() {
-    std::random_device random;
-    uint64_t           value = 0;
-    while (!value)
-        value = (uint64_t(random()) << 32) ^ random();
-    return value;
-}
 
 CacheGroupType groupType(btc_rule rule) {
     switch (rule) {
@@ -284,12 +278,14 @@ PreparedPages::~PreparedPages() {
 }
 }  // namespace rtp_llm::c_api
 
-btc_cache::btc_cache(const btc_config& config, const btc_host_region* host_region):
-    instance(instanceId()),
+btc_cache::btc_cache(const btc_config& config, const btc_host_region* host_region, const btc_storage_driver_v1* driver):
+    instance(newStorageInstance()),
     key_tokens(config.key_tokens),
     name_space(copyBytes(config.name_space)),
+    storage_timeout(driver ? std::optional<std::chrono::milliseconds>(driver->lookup_timeout_ms) : std::nullopt),
     device(std::make_shared<ExternalPagePool>()),
     transfers(std::make_shared<PolledTransfer>(instance, routes(config))),
+    remote_to_host(driver || transfers->supports(BTC_WORK_REMOTE_TO_HOST)),
     requests(makeRequests()) {
     if (!key_tokens || name_space.empty() || !config.group_count
         || !config.groups || config.tiered_eviction > 1 || config.release_local_pages > 1
@@ -366,6 +362,10 @@ btc_cache::btc_cache(const btc_config& config, const btc_host_region* host_regio
         groups.push_back({spec.id, spec.page_tokens, std::move(member_pools), set, host_start, disk_start});
     }
     const auto route = [&](btc_work_kind k) { return transfers->supports(k); };
+    if (driver && (!host_capacity || route(BTC_WORK_REMOTE_QUERY) || route(BTC_WORK_REMOTE_TO_HOST)
+                   || route(BTC_WORK_HOST_TO_REMOTE) || route(BTC_WORK_REMOTE_TO_DEVICE) || route(BTC_WORK_DEVICE_TO_REMOTE))) {
+        throw std::invalid_argument("A storage driver requires Host capacity and exclusive ownership of remote routes");
+    }
     if ((host_region && !host_capacity)
         || (host_capacity != 0) != route(BTC_WORK_HOST_TO_DEVICE) || (disk_capacity != 0) != route(BTC_WORK_HOST_TO_DISK)
         || (disk_capacity != 0) != (route(BTC_WORK_DISK_TO_HOST) || route(BTC_WORK_DISK_TO_DEVICE))
@@ -388,8 +388,8 @@ btc_cache::btc_cache(const btc_config& config, const btc_host_region* host_regio
     options.enable_host_cache = host_capacity != 0;
     options.enable_disk_cache = disk_capacity != 0;
     options.enable_remote_cache =
-        route(BTC_WORK_REMOTE_QUERY) || route(BTC_WORK_DEVICE_TO_REMOTE) || route(BTC_WORK_HOST_TO_REMOTE);
-    options.write_remote_on_host_pressure = route(BTC_WORK_HOST_TO_REMOTE);
+        driver || route(BTC_WORK_REMOTE_QUERY) || route(BTC_WORK_DEVICE_TO_REMOTE) || route(BTC_WORK_HOST_TO_REMOTE);
+    options.write_remote_on_host_pressure = driver || route(BTC_WORK_HOST_TO_REMOTE);
     options.external_device_capacity = true;
     options.device_watermark = options.host_watermark = options.disk_watermark = {1.0, 1.0};
     if (config.tiered_eviction) {
@@ -399,7 +399,7 @@ btc_cache::btc_cache(const btc_config& config, const btc_host_region* host_regio
     options.device_eviction_policy                                             = policy(config.device_eviction_policy);
     options.full_prefix_scan_interval_ms                                       = 0;
     if (options.enable_remote_cache)
-        storage = makeHostStorage(*this, config);
+        storage = driver ? makeDriverStorage(*this, *driver) : makeHostStorage(*this, config);
     auto workers = std::make_unique<BlockTreeTaskPool>(1, 0, "btc_host");
     task_pool    = workers.get();
     auto reclaimer = std::make_shared<BlockTreeReclaimer>();
@@ -422,6 +422,9 @@ btc_cache::btc_cache(const btc_config& config, const btc_host_region* host_regio
 }
 
 btc_cache::~btc_cache() = default;
+size_t btc_cache::pendingWork() const {
+    return transfers->size() + (storage_timeout ? storage->pendingOperations() : 0);
+}
 size_t btc_cache::groupIndex(uint32_t id) const {
     return group_indices.at(id);
 }
@@ -519,6 +522,16 @@ btc_status btc_open(const btc_config* config, btc_cache** output) {
     return status([&] {
         require(output) = nullptr;
         *output         = new btc_cache(checkedConfig(config));
+        return BTC_OK;
+    });
+}
+btc_status btc_open_with_storage_v1(const btc_config* config, const btc_storage_driver_v1* driver, btc_cache** output) {
+    return status([&] {
+        require(output) = nullptr;
+        if (!driver || driver->version != 1 || !driver->execute || !driver->prepare_write || !driver->lookup_timeout_ms
+            || driver->lookup_timeout_ms > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
+            throw std::invalid_argument("Invalid BTC storage driver");
+        *output = new btc_cache(checkedConfig(config), nullptr, driver);
         return BTC_OK;
     });
 }
@@ -644,7 +657,7 @@ void btc_batch_free(btc_batch* b) {
 btc_status btc_pending_work(btc_cache* c, size_t* count) {
     return locked(c, [&](auto& cache) {
         cache.flush();
-        require(count) = cache.transfers->size();
+        require(count) = cache.pendingWork();
         return BTC_OK;
     });
 }
@@ -659,6 +672,24 @@ btc_status btc_complete(btc_cache* c, const btc_receipt* receipts, size_t count)
         cache.transfers->complete(receipts, count);
         cache.flush();
         return BTC_OK;
+    });
+}
+btc_status btc_storage_buffers_released(btc_cache* c, btc_operation operation) {
+    return locked(c, [&](auto& cache) {
+        if (!cache.storage_timeout)
+            throw std::invalid_argument("Cache has no native storage driver");
+        if (operation.instance == cache.instance)
+            releaseDriverBuffers(*cache.storage, operation);
+        return BTC_OK;
+    });
+}
+btc_status btc_wait_storage_idle(btc_cache* c) {
+    return locked(c, [&](auto& cache) -> btc_status {
+        if (!cache.storage_timeout || !cache.draining)
+            throw std::invalid_argument("Waiting for storage requires a draining driver cache");
+        if (cache.native)
+            cache.storage->waitForIoQueue();
+        return cache.storage->pendingOperations() ? BTC_PENDING : BTC_OK;
     });
 }
 btc_status btc_ack_events(btc_cache* c, uint64_t cursor) {
@@ -803,7 +834,7 @@ btc_status btc_drain(btc_cache* c) {
         cache.flush();
         cache.transfers->cancelUnexposed();
         cache.flush();
-        if (cache.transfers->size())
+        if (cache.pendingWork())
             return BTC_PENDING;
         cache.native.reset();
         cache.task_pool = nullptr;

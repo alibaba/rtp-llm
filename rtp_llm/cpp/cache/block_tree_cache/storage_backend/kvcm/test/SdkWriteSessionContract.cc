@@ -67,10 +67,30 @@ void partial_or_unknown_cleanup() {
     assert(aborted == 1);
     assert(!unknown.finish(Proof::SUCCESS, [] {}, [](const std::string&, bool) { assert(false); }, [] { return true; }));
 }
+
+void lost_finish_reply() {
+    for (bool found_exact_replica : {true, false}) {
+        SdkWriteSession session(sdk::WriteLocation{"lease", sdk::BlockMaskOffset{0}, {{{"g", "uri"}}}});
+        int submits = 0, lookups = 0;
+        try {
+            const bool published = session.finish(
+                Proof::SUCCESS, [] {},
+                [&](const std::string&, bool) { ++submits; throw std::runtime_error("lost finish reply"); },
+                [] { assert(false); return false; },
+                [&] { ++lookups; return found_exact_replica; });
+            assert(found_exact_replica && published);
+        } catch (const std::runtime_error&) {
+            assert(!found_exact_replica);
+        }
+        session.abort(Proof::BUFFER_SAFE_FAILURE, [](const auto&) { assert(false); });
+        assert(submits == 1 && lookups == 1);
+    }
+}
 }  // namespace
 
 int main() {
     compact_allocations();
     one_terminal_owner();
     partial_or_unknown_cleanup();
+    lost_finish_reply();
 }

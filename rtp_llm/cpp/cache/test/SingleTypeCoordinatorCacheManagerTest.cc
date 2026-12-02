@@ -22,7 +22,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/StorageBackend.h"
-#include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/StorageBackendExecutor.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/StorageTaskQueue.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferDispatcher.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/PerRankBlockTransferEngine.h"
 #include "rtp_llm/cpp/config/MTPModelConfigHelper.h"
@@ -61,7 +61,7 @@ private:
     size_t submit_count_{0};
 };
 
-class InlineSingleTypeStorageBackendExecutor: public StorageBackendExecutor {
+class InlineSingleTypeStorageTaskQueue: public StorageTaskQueue {
 public:
     bool start() override {
         return true;
@@ -75,7 +75,7 @@ public:
 
 class AlwaysHitSingleTypeStorageBackend: public StorageBackend {
 public:
-    AlwaysHitSingleTypeStorageBackend(): StorageBackend(std::make_shared<InlineSingleTypeStorageBackendExecutor>()) {}
+    AlwaysHitSingleTypeStorageBackend(): StorageBackend(std::make_shared<InlineSingleTypeStorageTaskQueue>()) {}
     ~AlwaysHitSingleTypeStorageBackend() override {
         shutdown();
     }

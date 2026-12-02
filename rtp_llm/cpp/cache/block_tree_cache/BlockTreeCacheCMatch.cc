@@ -526,7 +526,7 @@ bool startPrefetch(btc_cache& cache, MatchAdmission& request, const BlockTreeKey
         [attempt, &cache, retire](bool, std::shared_ptr<HostPrefetchMatch> residency) {
             attempt->progress(cache, true, std::move(residency));
             retire();
-        }, std::move(on_preview));
+        }, std::move(on_preview), cache.storage_timeout);
     if (started) {
         request.remote = std::move(attempt);
         rollback.dismiss();
@@ -844,7 +844,7 @@ btc_status advanceHostAdmission(btc_cache& cache, MatchAdmission& admission) {
     if (!admission.local) {
         bool lookup_started = false;
         HostMatchOptions host{admission.max_load_rows, {}, admission.overlap};
-        if (admission.allow_remote && cache.transfers->supports(BTC_WORK_REMOTE_TO_HOST)) {
+        if (admission.allow_remote && cache.remote_to_host) {
             host.lookup = [&](const BlockTreeKeys& path, size_t local) -> std::shared_ptr<HostMatchRead> {
                 if (!startPrefetch(cache, admission, path, local)) return {};
                 auto read = std::make_shared<PolledHostRead>(std::move(admission.remote), plan.request);
@@ -901,7 +901,7 @@ btc_status advanceStagedAdmission(btc_cache& cache, MatchAdmission& admission, b
         plan.native.reset();
     }
     const bool direct = admission.allow_remote && !admission.direct_query
-        && cache.transfers->supports(BTC_WORK_REMOTE_TO_DEVICE) && !cache.transfers->supports(BTC_WORK_REMOTE_TO_HOST);
+        && cache.transfers->supports(BTC_WORK_REMOTE_TO_DEVICE) && !cache.remote_to_host;
     const auto warm = admission.remote ? admission.remote->takeResidency(plan.request) : nullptr;
     if (!projectNativeMatch(cache, limits, plan, admission.max_load_pages, direct, stage_disk)) {
         return BTC_RETRY;
@@ -939,7 +939,7 @@ btc_status advanceStagedAdmission(btc_cache& cache, MatchAdmission& admission, b
     }
     const auto local = plan.recoverable / cache.key_tokens;
     if (admission.allow_remote && admission.max_load_pages && !admission.remote && local < plan.keys.size()
-        && cache.transfers->supports(BTC_WORK_REMOTE_TO_HOST) && startPrefetch(cache, admission, plan.keys, local)) {
+        && cache.remote_to_host && startPrefetch(cache, admission, plan.keys, local)) {
         plan.native.reset();
         return BTC_PENDING;
     }
@@ -960,7 +960,7 @@ btc_status advanceAdmission(btc_cache& cache, uint64_t request, btc_plan** resul
     const bool stage_disk = cache.transfers->supports(BTC_WORK_DISK_TO_HOST)
         && !cache.transfers->supports(BTC_WORK_DISK_TO_DEVICE);
     const bool direct = pending.allow_remote && cache.transfers->supports(BTC_WORK_REMOTE_TO_DEVICE)
-        && !cache.transfers->supports(BTC_WORK_REMOTE_TO_HOST);
+        && !cache.remote_to_host;
     if (stage_disk) {
         std::lock_guard lock(cache.requests->warm_mutex);
         if (cache.requests->awaiting_local_slot.count(request)) {
@@ -1105,7 +1105,7 @@ btc_status beginMatch(btc_cache* cache, uint64_t request, btc_keys keys, const b
         const bool allow_remote = config.allow_remote && max_rows;
         if ((overlap || max_load_tokens != UINT64_MAX) && (handle.transfers->supports(BTC_WORK_DISK_TO_HOST)
             || (allow_remote && handle.transfers->supports(BTC_WORK_REMOTE_TO_DEVICE)
-                && !handle.transfers->supports(BTC_WORK_REMOTE_TO_HOST)))) {
+                && !handle.remote_to_host))) {
             throw std::invalid_argument("A relative token budget requires Device/Host admission");
         }
         const auto found = handle.requests->requests.find(request);

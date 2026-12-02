@@ -243,6 +243,13 @@ class _Config(_c.Structure):
     ]
 
 
+class StorageDriverV1(_c.Structure):
+    """Native transaction provider borrowed by an open cache."""
+
+    _fields_ = [("version", _U32), ("context", _Ptr), ("execute", _Ptr), ("lookup_timeout_ms", _U64),
+                ("prepare_write", _Ptr)]
+
+
 class _Limits(_c.Structure):
     _fields_ = [
         ("max_tokens", _U64), ("groups", _P(_U32)), ("group_count", _Size),
@@ -337,7 +344,7 @@ class _HostRegion(_c.Structure):
     _fields_ = [("memory", _Buffer), ("stride_bytes", _Size), ("payload_bytes", _Size)]
 
 
-def _load_library(path, *, with_host_region=False):
+def _load_library(path, *, with_host_region=False, with_storage=False):
     if path is None:
         path = os.environ.get("BLOCK_TREE_CACHE_LIBRARY")
     if path is None:
@@ -387,6 +394,10 @@ def _load_library(path, *, with_host_region=False):
         "close": (_U32, [_Ptr]),
         "execute_disk": (_U32, [_Ptr, _Operation, _P(_Buffer), _Size]),
     }
+    if with_storage:
+        signatures["open_with_storage_v1"] = (_U32, [_P(_Config), _P(StorageDriverV1), _P(_Ptr)])
+        signatures["storage_buffers_released"] = (_U32, [_Ptr, _Operation])
+        signatures["wait_storage_idle"] = (_U32, [_Ptr])
     if with_host_region:
         signatures["open_with_host_region"] = (_U32, [_P(_Config), _P(_HostRegion), _P(_Ptr)])
         signatures["host_slot_buffer"] = (_U32, [_Ptr, _U32, _U64, _P(_Buffer)])
@@ -465,7 +476,7 @@ class Cache:
     def __init__(self, namespace, key_tokens, groups, host_slots=0, disk_slots=0,
                  disk_directory=None, routes=None, library_path=None, *,
                  tiered_eviction=False, release_local_pages=False, device_eviction_policy=0,
-                 external_disk_io=False, host_region: HostRegion | None = None):
+                 external_disk_io=False, host_region: HostRegion | None = None, storage=None):
         def group_config(group):
             pools = group.member_pools
             if pools is not None and len(pools) != group.members:
@@ -479,7 +490,10 @@ class Cache:
             participants = _array(_U32, ids)
             return _Route(kind, participants, len(participants))
 
-        self._lib = _load_library(library_path, with_host_region=host_region is not None)
+        if storage is not None and host_region is not None:
+            raise ValueError("A worker-owned storage layout requires worker-local Host mappings")
+        self._storage = storage
+        self._lib = _load_library(library_path, with_host_region=host_region is not None, with_storage=storage is not None)
         self._handle = _Ptr()
         self._host_memory = None
         specifications = _array(_Group, map(group_config, groups))
@@ -489,7 +503,13 @@ class Cache:
                          _Bytes.encode(os.fsencode(disk_directory) if disk_directory else b""),
                          directions, len(directions), release_local_pages,
                          device_eviction_policy, external_disk_io, tiered_eviction)
-        if host_region is None:
+        if storage is not None:
+            from threading import Lock
+            self._storage_lock = Lock()
+            self._check(self._lib.btc_open_with_storage_v1(_c.byref(config), _c.byref(storage.driver),
+                                                          _c.byref(self._handle)))
+            storage.buffers_released = self._storage_buffers_released
+        elif host_region is None:
             self._check(self._lib.btc_open(_c.byref(config), _c.byref(self._handle)))
         else:
             # Keeping the export alive also prevents resize/unmap while a native
@@ -647,7 +667,25 @@ class Cache:
     def drain(self):
         return self._check(self._lib.btc_drain(self._live()), (Status.PENDING,))
 
+    def _storage_buffers_released(self, instance, operation):
+        with self._storage_lock:
+            if self._handle:
+                self._check(self._lib.btc_storage_buffers_released(self._handle, _Operation(instance, operation)))
+
+    def wait_storage_idle(self):
+        return self._check(self._lib.btc_wait_storage_idle(self._live()), (Status.PENDING,))
+
     def close(self):
+        if self._storage is not None:
+            with self._storage_lock:
+                status = self._close()
+                if status == Status.OK:
+                    self._storage.buffers_released = None
+                    self._storage = None
+                return status
+        return self._close()
+
+    def _close(self):
         if not self._handle:
             return Status.OK
         status = self._check(self._lib.btc_close(self._handle), (Status.PENDING,))

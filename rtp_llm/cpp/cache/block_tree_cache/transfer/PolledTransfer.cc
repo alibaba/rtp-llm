@@ -170,7 +170,7 @@ uint64_t PolledTransfer::enqueue(btc_work_kind                        kind,
                                  std::shared_ptr<PolledRankBroadcast> ranks) {
     const auto&     actors = routes_.at(kind);
     std::lock_guard lock(mutex_);
-    const auto      id = ++next_;
+    const auto      id = nextOperation();
     Pending         p{{id, kind, request, actors, std::move(pages)}, {}, std::move(done), {}};
     p.ranks = std::move(ranks);
     for (auto actor : actors) {

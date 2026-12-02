@@ -109,7 +109,8 @@ public:
                         std::function<bool()> still_needed,
                         std::function<void(bool)> notice,
                         BlockTreeLoader::RemotePrefetchDone on_ready,
-                        BlockTreeLoader::RemotePrefetchPreview on_preview = {});
+                        BlockTreeLoader::RemotePrefetchPreview on_preview = {},
+                        std::optional<std::chrono::milliseconds> timeout = {});
     void advanceRemotePrefetch();
     void expireRemotePrefetches();
     void notifyRemoteHostPressureFailure(const HostBlockPool& pool);

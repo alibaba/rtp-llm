@@ -4,6 +4,7 @@
 #include "MultiRankBlockTransferEngine.h"
 
 #include <functional>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <string>
@@ -68,6 +69,7 @@ public:
     uint64_t instance() const {
         return instance_;
     }
+    uint64_t nextOperation() noexcept { return ++next_; }
 
 private:
     struct Participant {
@@ -96,7 +98,7 @@ private:
     const uint64_t              instance_;
     const Routes                routes_;
     mutable std::mutex          mutex_;
-    uint64_t                    next_ = 0;
+    std::atomic<uint64_t>       next_{0};
     std::map<uint64_t, Pending> pending_;
 };
 }  // namespace rtp_llm

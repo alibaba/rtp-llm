@@ -67,10 +67,11 @@ if(BUILD_TESTING)
     endfunction()
     add_native_contract(block_tree_cache_native_tree_contract NativeTreeContract.cc)
     add_native_contract(block_tree_cache_multi_rank_contract MultiRankContract.cc)
+    add_native_contract(block_tree_cache_storage_executor_contract StorageExecutorContract.cc)
     add_native_contract(block_tree_cache_native_worker_contract NativeWorkerContract.cc)
     find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
-        foreach(contract IN ITEMS process_receipts group_matching host_region tiered_eviction)
+        foreach(contract IN ITEMS process_receipts group_matching host_region tiered_eviction storage_driver)
             add_test(NAME block_tree_cache_${contract}
                 COMMAND "${CMAKE_COMMAND}" -E env "BLOCK_TREE_CACHE_LIBRARY=$<TARGET_FILE:block_tree_cache>"
                     "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/bindings/python" "PYTHONDONTWRITEBYTECODE=1"

@@ -148,7 +148,7 @@ TEST(KVCMMockOnlyFullTest, RejectsLegacyDsv41CustomLocationSpecNames) {
     auto client        = std::make_shared<MockClientWrapper>();
     EXPECT_CALL(*client, initForPools(_, _, _, _)).Times(0);
     EXPECT_CALL(*client, shutdown()).Times(1);
-    BackendHandle backend(std::make_unique<KVCMStorageBackend>(environment.cache_config,
+    BackendHandle backend(std::make_unique<RtpKVCMStorage>(environment.cache_config,
                                                                config,
                                                                runtime,
                                                                singleRankConfig(),
@@ -212,7 +212,7 @@ TEST(KVCMMockOnlyFullTest, CustomConfigExcludesDisabledStateAndKeepsActiveAliase
     config.kvcm_client_config = autil::legacy::ToJsonString(kvcm::ClientWrapper::ConfigMap{{"custom", custom}});
     RuntimeConfig runtime;
     runtime.model_name = "kvcm_test_model";
-    BackendHandle backend(std::make_unique<KVCMStorageBackend>(environment.cache_config,
+    BackendHandle backend(std::make_unique<RtpKVCMStorage>(environment.cache_config,
                                                                config,
                                                                runtime,
                                                                singleRankConfig(),
@@ -253,7 +253,7 @@ TEST(KVCMMockOnlyFullTest, SwaPayloadMatchUsesBatchLocationsForFullPrefix) {
     runtime.model_name = "kvcm_test_model";
     EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client, shutdown()).Times(1);
-    BackendHandle backend(std::make_unique<KVCMStorageBackend>(environment.cache_config,
+    BackendHandle backend(std::make_unique<RtpKVCMStorage>(environment.cache_config,
                                                                config,
                                                                runtime,
                                                                ParallelismConfig{},
@@ -736,7 +736,7 @@ TEST(KVCMMockOnlyFullTest, DeviceInsertWritesThroughKvcmAndPublishesActualUri) {
     RuntimeConfig runtime_config;
     runtime_config.model_name = "kvcm_test_model";
     // The cache factory installs its own reclaimer before initializing the backend.
-    auto backend = std::make_shared<KVCMStorageBackend>(environment.cache_config, kvcm_config, runtime_config,
+    auto backend = std::make_shared<RtpKVCMStorage>(environment.cache_config, kvcm_config, runtime_config,
                                                         singleRankConfig(), SpeculativeExecutionConfig{}, nullptr,
                                                         false, nullptr, client_wrapper);
     auto group = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{environment.device_pool}, nullptr, nullptr);

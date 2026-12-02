@@ -51,7 +51,7 @@ private:
     }
 };
 
-class ManualExecutor: public StorageBackendExecutor {
+class ManualExecutor: public StorageTaskQueue {
 public:
     bool start() override {
         return true;

@@ -89,7 +89,7 @@ public:
 struct NativeWorker {
     BackendEnvironment environment{nativeEnvironment()};
     std::shared_ptr<kvcm::ClientWrapper> client;
-    std::shared_ptr<KVCMStorageBackend> backend;
+    std::shared_ptr<RtpKVCMStorage> backend;
     std::shared_ptr<KVCacheManager> manager;
 
     bool init(const FilePayload& file, int rank, int ranks, std::shared_ptr<BroadcastManager> broadcast = nullptr) {
@@ -114,7 +114,7 @@ struct NativeWorker {
         parallel.world_rank = rank;
         RuntimeConfig runtime;
         runtime.model_name = "native_timeout_smoke";
-        backend = std::make_shared<KVCMStorageBackend>(environment.cache_config, config, runtime, parallel,
+        backend = std::make_shared<RtpKVCMStorage>(environment.cache_config, config, runtime, parallel,
             SpeculativeExecutionConfig{}, broadcast, false, nullptr, client);
         manager = std::make_shared<KVCacheManager>(environment.cache_config, false, nullptr, config, parallel);
         auto full = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{environment.device_pool}, nullptr, nullptr);

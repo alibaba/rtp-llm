@@ -160,8 +160,8 @@ class BtcTpuWorker:
         self._config = kv_cache_config
         self._geometry = geometry
         self._rank = get_tensor_model_parallel_rank()
-        self._pace_config = vllm_config.kv_transfer_config.get_from_extra_config("btc_pace", None)
-        self._pace_server = None
+        self._remote_enabled = vllm_config.kv_transfer_config.get_from_extra_config("btc_pace", None) is not None
+        self._storage_worker = None
         if not 0 <= self._rank < geometry.num_ranks:
             raise ValueError(f"TPU rank {self._rank} is outside the Host row layout")
         self._host_rows = BtcHostRows(
@@ -183,7 +183,7 @@ class BtcTpuWorker:
 
         assert self._region is not None, "BTC TPU buffers have not been registered"
         return BtcHostHandshakeMetadata(self.rank, self._region.backing_identity(), self._geometry,
-                                        self._pace_server.endpoint if self._pace_server is not None else None)
+                                        self._storage_worker.endpoint if self._storage_worker is not None else None)
 
     def register_kv_caches(self, kv_caches: dict[str, Any]) -> None:
         from _btc_tpu_transfer import RankTransfer
@@ -237,10 +237,14 @@ class BtcTpuWorker:
             if self.rank == 0:
                 if not region.detach_name():
                     raise RuntimeError("BTC Host rendezvous no longer names the attached backing")
-                if self._pace_config is not None:
-                    from btc_vllm.torchtpu.remote import WholeRowPaceServer
+                if self._remote_enabled:
+                    from btc_vllm.torchtpu.storage_worker import RankStorageWorker
 
-                    self._pace_server = WholeRowPaceServer(self._geometry, region, self._pace_config)
+                    row_size = self._geometry.rank_bytes * self._geometry.num_ranks
+                    rows = BtcHostRows(self._geometry.num_slots, self._geometry.row_bytes,
+                                       (row_size,) * len(self._config.kv_cache_groups))
+                    with region.create_kv_memoryview() as memory:
+                        self._storage_worker = RankStorageWorker("127.0.0.1", self.rank, rows, lambda: region, memory, region.fd)
         except BaseException:
             self.close()
             raise
@@ -284,9 +288,9 @@ class BtcTpuWorker:
 
     def close(self) -> None:
         safe_to_unmap = True
-        if self._pace_server is not None:
-            safe_to_unmap = self._pace_server.close()
-            self._pace_server = None
+        if self._storage_worker is not None:
+            safe_to_unmap = self._storage_worker.close()
+            self._storage_worker = None
         if self._jobs is not None:
             self._jobs.close()
             self._jobs = None

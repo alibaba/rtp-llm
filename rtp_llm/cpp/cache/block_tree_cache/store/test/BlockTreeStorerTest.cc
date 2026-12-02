@@ -76,7 +76,7 @@ StoreEnvironment makeStoreEnvironment(const std::string&              name,
     return env;
 }
 
-class PendingWriteExecutor: public StorageBackendExecutor {
+class PendingWriteExecutor: public StorageTaskQueue {
 public:
     bool start() override {
         return true;

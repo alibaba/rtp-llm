@@ -77,16 +77,14 @@ struct StorageTaskState {
 
 // Keep one copy of the settlement state across the worker and RPC callback.
 template<typename Result, typename Settle>
-auto makeIoCompletion(std::shared_ptr<StorageBackendExecutor> executor,
-                      std::shared_ptr<StorageTaskState>       state,
-                      Settle                                  settle) {
+auto makeIoCompletion(std::shared_ptr<StorageTaskQueue> queue, std::shared_ptr<StorageTaskState> state, Settle settle) {
     auto continuation = std::make_shared<Settle>(std::move(settle));
-    return [executor = std::move(executor), state = std::move(state), continuation](Result result, bool asynchronous) {
+    return [queue = std::move(queue), state = std::move(state), continuation](Result result, bool asynchronous) {
         if (state->completion_started.exchange(true))
             return;
         if (asynchronous) {
             try {
-                if (executor->submitCompletion(
+                if (queue->submitCompletion(
                         [continuation, result]() mutable { (*continuation)(std::move(result), true); }))
                     return;
             } catch (...) {}
@@ -119,11 +117,11 @@ struct BlockKeyHash {
 StorageWriteTask::StorageWriteTask(std::shared_ptr<storage_backend_detail::StorageTaskState> state):
     state_(std::move(state)) {}
 
-StorageBackend::StorageBackend(std::shared_ptr<StorageBackendExecutor>        executor,
-                               std::shared_ptr<CacheObserver>                  reporter,
-                               int64_t                                        world_rank,
-                               std::optional<std::chrono::milliseconds>       timeout):
-    executor_(std::move(executor)),
+StorageBackend::StorageBackend(std::shared_ptr<StorageTaskQueue>        queue,
+                               std::shared_ptr<CacheObserver>           reporter,
+                               int64_t                                  world_rank,
+                               std::optional<std::chrono::milliseconds> timeout):
+    queue_(std::move(queue)),
     stage_metrics_reporter_(std::move(reporter)),
     stage_metrics_enabled_(stage_metrics_reporter_ && stage_metrics_reporter_->stageMetricsEnabled()),
     world_rank_(world_rank),
@@ -141,7 +139,7 @@ void StorageBackend::applyDeadline(StorageRequest& request) const {
     }
 }
 
-std::optional<StorageBackendExecutor::Clock::time_point> StorageBackend::deadline(const StorageRequest& request) const {
+std::optional<StorageTaskQueue::Clock::time_point> StorageBackend::deadline(const StorageRequest& request) const {
     return timeout_ ? std::optional{request.transfer_task->deadline()} : std::nullopt;
 }
 
@@ -211,11 +209,11 @@ bool StorageBackend::init(Groups groups) {
         }
     }
     init_attempted_ = true;
-    if (executor_ == nullptr) {
-        executor_ = makeDefaultStorageBackendExecutor();
+    if (queue_ == nullptr) {
+        queue_ = makeDefaultStorageTaskQueue();
     }
-    if (executor_->bound_to_backend_.exchange(true)) {
-        BTC_LOG_ERROR("StorageBackend executor cannot be shared between backends");
+    if (queue_->bound_to_backend_.exchange(true)) {
+        BTC_LOG_ERROR("StorageBackend queue cannot be shared between backends");
         return false;
     }
     groups_ = std::move(groups);
@@ -229,17 +227,17 @@ bool StorageBackend::init(Groups groups) {
         impl_initialized = initImpl();
     } catch (...) {}
     if (!impl_initialized) {
-        // The executor has never started and may still be used by another backend.
-        executor_->bound_to_backend_.store(false);
+        // The queue has never started and may still be used by another backend.
+        queue_->bound_to_backend_.store(false);
         return fail_init();
     }
     bool started = false;
     try {
-        started = executor_->start();
+        started = queue_->start();
     } catch (...) {}
     if (!started) {
-        executor_->shutdown();
-        // Keep the binding: shutdown executors are terminal and must not be reused.
+        queue_->shutdown();
+        // Keep the binding: stopped queues are terminal and must not be reused.
         return fail_init();
     }
     initialized_ = true;
@@ -250,10 +248,10 @@ bool StorageBackend::init(Groups groups) {
     return true;
 }
 
-bool StorageBackend::dispatch(Operation                                                operation,
-                              BlockTreeTaskClass                                       task_class,
-                              bool                                                     run_inline,
-                              std::optional<StorageBackendExecutor::Clock::time_point> io_deadline) {
+bool StorageBackend::dispatch(Operation                                          operation,
+                              BlockTreeTaskClass                                 task_class,
+                              bool                                               run_inline,
+                              std::optional<StorageTaskQueue::Clock::time_point> io_deadline) {
     const auto once        = std::make_shared<std::once_flag>();
     const auto finish_once = std::make_shared<std::once_flag>();
     Lifecycle  outcome;
@@ -289,19 +287,24 @@ bool StorageBackend::dispatch(Operation                                         
         return false;
     }
     // Local-only completions must not queue behind stalled remote I/O or
-    // become allocation errors when that executor is full.
+    // become allocation errors when that queue is full.
     if (run_inline) {
         complete(Lifecycle::ACCEPTING);
         return true;
     }
     try {
-        if (executor_->submitWithDeadline(
+        if (queue_->submitWithDeadline(
                 [complete]() mutable { complete(Lifecycle::ACCEPTING); }, task_class, io_deadline)) {
             return true;
         }
     } catch (...) {}
     complete(Lifecycle::STOPPING);
     return false;
+}
+
+size_t StorageBackend::pendingOperations() const {
+    std::lock_guard lock(lifecycle_mutex_);
+    return in_flight_;
 }
 
 void StorageBackend::taskFinished() {
@@ -315,7 +318,7 @@ void StorageBackend::taskFinished() {
 void StorageBackend::shutdown() {
     BTC_CHECK_WITH_INFO(storage_backend_detail::completing_backend != this,
                             "StorageBackend shutdown cannot run from its callback");
-    std::shared_ptr<StorageBackendExecutor> executor;
+    std::shared_ptr<StorageTaskQueue> queue;
     {
         std::unique_lock<std::mutex> lock(lifecycle_mutex_);
         if (lifecycle_ == Lifecycle::CREATED || lifecycle_ == Lifecycle::STOPPED) {
@@ -326,15 +329,15 @@ void StorageBackend::shutdown() {
             return;
         }
         lifecycle_ = Lifecycle::STOPPING;
-        executor   = executor_;
+        queue      = queue_;
     }
-    executor->stopAdmission();
+    queue->stopAdmission();
     {
         std::unique_lock<std::mutex> lock(lifecycle_mutex_);
         lifecycle_cv_.wait(lock, [this] { return in_flight_ == 0; });
         lifecycle_ = Lifecycle::FINALIZING;
     }
-    executor->shutdown();
+    queue->shutdown();
     shutdownImpl();
     // FROZEN references remain until the block pools are destroyed.
     {
@@ -476,7 +479,7 @@ void StorageBackend::match(StorageRequest request, MatchDone done) {
                     total.finish(success);
                 });
             };
-            auto complete = storage_backend_detail::makeIoCompletion<MatchResult>(executor_, state, std::move(settle));
+            auto complete = storage_backend_detail::makeIoCompletion<MatchResult>(queue_, state, std::move(settle));
             if (!admitted) {
                 complete({}, false);
                 return;
@@ -601,8 +604,7 @@ void StorageBackend::readOwned(StorageRequest request, std::shared_ptr<StorageBa
                         total.finish(success);
                     });
                 };
-            auto complete_read =
-                storage_backend_detail::makeIoCompletion<Task>(executor_, state, std::move(settle_read));
+            auto complete_read = storage_backend_detail::makeIoCompletion<Task>(queue_, state, std::move(settle_read));
             if (!error.ok()) {
                 complete_read({}, false);
                 return;
@@ -730,7 +732,7 @@ bool StorageBackend::write(StorageWriteTask task, TransferDone done) {
                 return;
             }
             auto complete =
-                storage_backend_detail::makeIoCompletion<WriteResult>(executor_, state, std::move(settle_write));
+                storage_backend_detail::makeIoCompletion<WriteResult>(queue_, state, std::move(settle_write));
             try {
                 std::optional<TransferStageTimer> submit;
                 if (io_kind == AsyncProfileKind::Lifecycle)

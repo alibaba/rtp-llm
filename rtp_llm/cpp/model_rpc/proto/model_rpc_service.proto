@@ -1208,6 +1208,9 @@ message RemoteOperationRequestPB {
     // Empty preserves one block per URI. Otherwise each positive count gives
     // the number of consecutive physical group_tags/block_ids for that URI.
     repeated uint32 uri_block_counts = 9;
+    uint64 storage_instance = 10;
+    uint64 storage_operation = 11;
+    repeated uint64 block_generations = 12;
 }
 
 message RemoteMetadataRequestPB {

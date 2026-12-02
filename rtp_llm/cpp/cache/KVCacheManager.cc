@@ -27,7 +27,7 @@
 #include "rtp_llm/cpp/cache/PPTopologyValidator.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCacheFactory.h"
 #ifdef RTP_LLM_USE_REMOTE_KV_CACHE
-#include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/KVCMStorageBackend.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/integration/rtp_llm/RtpKVCMStorage.h"
 #endif
 #include "rtp_llm/cpp/cache/connector/p2p/LayerBlockConverterImpl.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnector.h"
@@ -362,7 +362,7 @@ bool KVCacheManager::init() {
     std::shared_ptr<StorageBackend> storage_backend;
     if (kv_cache_config_.enable_remote_cache) {
 #ifdef RTP_LLM_USE_REMOTE_KV_CACHE
-        storage_backend = std::make_shared<KVCMStorageBackend>(config_,
+        storage_backend = std::make_shared<RtpKVCMStorage>(config_,
                                                                kv_cache_config_,
                                                                runtime_config_,
                                                                parallelism_config_,
@@ -1255,7 +1255,7 @@ void KVCacheManager::initCacheEventPublisher(std::shared_ptr<KVCacheEventReporte
         std::optional<KVCacheEventPublisherContext> control_context;
         std::optional<bool>                         control_merge_full_specs;
 #ifdef RTP_LLM_USE_REMOTE_KV_CACHE
-        if (const auto backend = std::dynamic_pointer_cast<KVCMStorageBackend>(block_tree_cache_->storageBackend())) {
+        if (const auto backend = std::dynamic_pointer_cast<RtpKVCMStorage>(block_tree_cache_->storageBackend())) {
             if (const auto control = backend->controlConfig()) {
                 control_context.emplace();
                 control_merge_full_specs                   = control->merge_full_specs;

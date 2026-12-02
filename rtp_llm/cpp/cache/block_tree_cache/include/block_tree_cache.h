@@ -222,6 +222,32 @@ typedef struct {
     size_t object_count;
 } btc_receipt;
 
+/* Optional storage-owned transactions. execute runs on a native I/O worker
+ * and may block. All views, including the reply sink, are borrowed until it
+ * returns. prepare_write reports the payload outcome and transfers a lease
+ * handle to the backend. Publication runs on its completion queue. */
+typedef void (*btc_storage_reply_fn)(void* sink, btc_result result, uint32_t safe,
+                                     const btc_remote_object* objects, size_t object_count);
+typedef void (*btc_storage_execute_fn)(void* context, const btc_work* work,
+                                       btc_storage_reply_fn reply, void* sink);
+/* A prepared write owns its leases and payload evidence. Only the backend
+ * settlement worker invokes finish, once. destroy never publishes a lease. */
+typedef struct {
+    void* context;
+    btc_result (*finish)(void* context, uint32_t publish);
+    void (*destroy)(void* context);
+} btc_storage_publication_v1;
+typedef void (*btc_storage_prepare_write_fn)(void* context, const btc_work* work,
+                                            btc_storage_reply_fn reply, void* sink,
+                                            btc_storage_publication_v1* publication);
+typedef struct {
+    uint32_t version;
+    void* context;
+    btc_storage_execute_fn execute;
+    uint64_t lookup_timeout_ms;
+    btc_storage_prepare_write_fn prepare_write;
+} btc_storage_driver_v1;
+
 /* Poll results own their views. Inputs are borrowed for the duration of a call.
  * Status text for the last error is thread-local. */
 BTC_API uint32_t btc_abi_version(void);
@@ -247,6 +273,14 @@ BTC_API btc_status btc_scan_prefix(btc_cache* cache, size_t cursor, size_t end, 
 BTC_API size_t btc_required_pages(btc_rule rule, uint64_t page_tokens, uint64_t window_tokens,
                                   uint64_t end_token);
 BTC_API btc_status btc_open(const btc_config* config, btc_cache** cache);
+BTC_API btc_status btc_open_with_storage_v1(const btc_config* config, const btc_storage_driver_v1* storage,
+                                             btc_cache** cache);
+/* After reporting an unsafe payload failure, the driver can return custody
+ * once every participant has stopped accessing this operation's pages. */
+BTC_API btc_status btc_storage_buffers_released(btc_cache* cache, btc_operation operation);
+/* Wait for queued storage callbacks during teardown. Unproven buffers still
+ * keep btc_close pending. Do not call from a driver callback. */
+BTC_API btc_status btc_wait_storage_idle(btc_cache* cache);
 /* Borrow existing writable storage for all Host slots. Slot zero begins at
  * memory.data. Keep the region mapped at that address until btc_close returns
  * BTC_OK, including while drain or close returns BTC_PENDING. */

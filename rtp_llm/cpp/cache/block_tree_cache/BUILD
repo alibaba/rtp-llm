@@ -65,6 +65,12 @@ cc_test(
 )
 
 cc_test(
+    name = "storage_executor_contract",
+    srcs = ["tests/contract/StorageExecutorContract.cc"],
+    deps = [":btc_core"],
+)
+
+cc_test(
     name = "multi_rank_contract",
     srcs = ["tests/contract/MultiRankContract.cc"],
     deps = [":btc_core"],
@@ -349,6 +355,7 @@ cc_library(
         "load/LoadTaskRunner.h",
         "storage_backend/StorageBackend.h",
         "storage_backend/StorageBackendExecutor.h",
+        "storage_backend/StorageTaskQueue.h",
         "store/BlockTreeStorer.h",
         "transfer/BlockTransferDispatcher.h",
         "transfer/MultiRankBlockTransferEngine.h",

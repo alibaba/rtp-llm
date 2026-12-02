@@ -45,7 +45,6 @@ from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 
 from btc_vllm.cache_integration import BtcCacheBlocks, BtcCacheIntegration
-from btc_vllm.remote_executor import RemoteExecutor
 from btc_vllm.torchtpu.rank_transfers import RankResult
 
 if TYPE_CHECKING:
@@ -54,18 +53,13 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.request import Request
 
-    from btc_vllm.remote_executor import RemoteStorage
+    from btc_kvcm import PaceRankStorage
     from btc_vllm.connector import BtcHostHandshakeMetadata
     from btc_vllm.torchtpu.worker import BtcHostGeometry
 
 _DEVICE_POOL = 0
 _EXECUTOR = 0
 _DEVICE_ROUTES = (WorkKind.HOST_TO_DEVICE, WorkKind.DEVICE_TO_HOST)
-_REMOTE_ROUTES = (
-    WorkKind.REMOTE_QUERY,
-    WorkKind.REMOTE_TO_HOST,
-    WorkKind.HOST_TO_REMOTE,
-)
 
 
 @dataclass(slots=True)
@@ -106,7 +100,7 @@ class BtcScheduler:
         self._geometry = geometry
         self._num_ranks = geometry.num_ranks if geometry is not None else 0
         self._capacity = geometry.num_slots if geometry is not None else 0
-        self._remote: RemoteExecutor | None = None
+        self._remote: PaceRankStorage | None = None
         self._native: Cache | None = None
         self._holds: dict[int, Page] = {}
         self._load_keys: dict[int, tuple[bytes, ...]] = {}
@@ -180,11 +174,12 @@ class BtcScheduler:
         if self.remote_config is None:
             self._open(layout)
         else:
-            from btc_vllm.torchtpu.remote import WholeRowPaceClient
+            from btc_kvcm import PaceRankStorage
+            from btc_vllm.torchtpu.rank_rpc import RankClient
 
             endpoint = next(item.endpoint for item in reports if item.rank == 0)
-            storage = WholeRowPaceClient(endpoint, geometry.num_slots, self.remote_config,
-                                         self.step, self.last_checkpoint)
+            storage = PaceRankStorage.whole_rows(self.remote_config, geometry, self.last_checkpoint,
+                                                 self.step, RankClient(endpoint, 0))
             self.configure_remote(storage, layout)
 
     def configure_host(self, num_ranks: int, capacity: int) -> None:
@@ -192,10 +187,11 @@ class BtcScheduler:
         self._num_ranks = num_ranks
         self._capacity = capacity
 
-    def configure_remote(self, storage: RemoteStorage, layout: object) -> None:
+    def configure_remote(self, storage: PaceRankStorage, layout: object) -> None:
         try:
             assert self.remote_config is not None and storage.capacity == self._capacity
-            self._remote = RemoteExecutor(storage, self.remote_config)
+            storage.bind_driver(self.remote_config)
+            self._remote = storage
             self._open(layout)
         except BaseException:
             if self._remote is None:
@@ -212,11 +208,9 @@ class BtcScheduler:
             separators=(",", ":"),
         ).encode()
         routes = {kind: list(range(self._num_ranks)) for kind in _DEVICE_ROUTES}
-        if self._remote is not None:
-            routes.update({kind: [_EXECUTOR] for kind in _REMOTE_ROUTES})
         self._native = Cache(
             namespace, self.step, self._groups, host_slots=self._capacity, routes=routes,
-            tiered_eviction=True,
+            tiered_eviction=True, storage=self._remote,
         )
 
     def _hold(self, slot: int) -> Page:
@@ -493,18 +487,10 @@ class BtcScheduler:
         self.native.complete([Receipt(work.id, _EXECUTOR, Result.SUCCESS, True)])
 
     def _advance(self) -> tuple[Work, ...]:
-        if self._remote is not None:
-            receipts = self._remote.completed()
-            if receipts:
-                self.native.complete(receipts)
         batch = self.native.poll()
         for work in batch.work:
             if work.kind is WorkKind.RELEASE:
                 self._complete_release(work, evict_hash=True)
-            elif work.kind in _REMOTE_ROUTES:
-                assert self._remote is not None, "BTC backend did not register"
-                if self._remote.submit(work):
-                    self.native.accept(work.id, _EXECUTOR)
         for event in batch.events:
             rid = self._request_names.get(event.request)
             if rid is None:
@@ -685,6 +671,8 @@ class BtcScheduler:
             self.abandon_admission(rid)
         self.cache.abort_all_splits()
         self.native.drain()
+        if self._remote is not None:
+            self.native.wait_storage_idle()
         # The executor can stop workers by signal on failure. Accepted DMA
         # needs its own rank receipt even after executor shutdown returns.
         worker_receipts = [
@@ -694,13 +682,9 @@ class BtcScheduler:
             for rank in work.participants
         ]
         self.native.complete(worker_receipts)
-        if self._remote is not None:
-            self.native.complete(self._remote.stop())
         for work in self.native.poll().work:
             if work.kind is WorkKind.RELEASE:
                 self._complete_release(work)
-            elif work.kind in _REMOTE_ROUTES and self._remote is not None:
-                self.native.complete(self._remote.reject_unsubmitted(work))
         if self.native.close() is not Status.OK:
             raise RuntimeError("BTC shutdown is waiting for safe transfer receipts")
         self._native = None

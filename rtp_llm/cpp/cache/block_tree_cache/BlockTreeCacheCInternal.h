@@ -60,24 +60,28 @@ private:
 }  // namespace rtp_llm::c_api
 
 struct btc_cache {
-    explicit btc_cache(const btc_config& config, const btc_host_region* host_region = nullptr);
+    explicit btc_cache(const btc_config& config, const btc_host_region* host_region = nullptr,
+                       const btc_storage_driver_v1* driver = nullptr);
     ~btc_cache();
     size_t   groupIndex(uint32_t id) const;
     btc_page describePage(size_t group_index, rtp_llm::Tier tier, rtp_llm::BlockIdxType block) const;
     void     event(uint64_t request, btc_event_kind kind, uint64_t tokens = 0);
     void     flush();
     void     queueReleases();
+    size_t   pendingWork() const;
 
     std::mutex                         api_mutex;  // serializes foreign callers; worker callbacks never take this lock
     const uint64_t                     instance;
     const uint64_t                     key_tokens;
     const std::string                  name_space;
+    const std::optional<std::chrono::milliseconds> storage_timeout;
     std::vector<rtp_llm::c_api::Group> groups;
     std::map<uint64_t, bool>           device_watermark_rounds;
     std::map<uint32_t, size_t>         group_indices;
     std::vector<std::shared_ptr<rtp_llm::c_api::LocalReleases>> local_releases;
     std::shared_ptr<rtp_llm::ExternalPagePool>    device;
     std::shared_ptr<rtp_llm::PolledTransfer>      transfers;
+    const bool                                    remote_to_host;
     std::shared_ptr<rtp_llm::c_api::RequestTable> requests;
     std::shared_ptr<rtp_llm::StorageBackend>      storage;
     std::unique_ptr<rtp_llm::DiskFiles>           disk_files;

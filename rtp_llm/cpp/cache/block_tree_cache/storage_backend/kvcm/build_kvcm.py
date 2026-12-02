@@ -35,6 +35,7 @@ def main():
     files = next(ast.literal_eval(item.value) for item in manifest.body
                  if isinstance(item, ast.Assign) and item.targets[0].id == "KVCM_STANDALONE_FILES")
     sources = [here / path for path in files if path.endswith(".cc") and "/" not in path]
+    sources.append(here.parent / "StorageBackendExecutor.cc")
     includes = [path.resolve(strict=True) for path in args.include]
     sdk = args.sdk_library.resolve(strict=True)
     curl = (
@@ -68,6 +69,7 @@ def main():
             "-shared",
             "-pthread",
             f"-I{include_compat}",
+            f"-I{here.parents[1] / 'include'}",
             *(f"-I{path}" for path in includes),
             *(str(path) for path in sources),
             f"-L{sdk.parent}",

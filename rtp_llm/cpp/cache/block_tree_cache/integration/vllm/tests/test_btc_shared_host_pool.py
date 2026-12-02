@@ -36,39 +36,56 @@ def scheduler_for(geometry, pace=None):
     return scheduler
 
 
-class TestStorage:
-    """Stand in for the SDK. Keep old full-row spec names, rank lengths and descriptor bytes."""
+class TestTransfer:
     __test__ = False
 
-    def __init__(self, config, rank_bytes, ranks, *, memory, memory_fd):
-        assert ranks == 2 and rank_bytes == RANK_BYTES
-        assert os.fstat(memory_fd).st_size == memory.nbytes
-        for group, name in enumerate(("F0", "L1")):
-            spec, = config["specs"][group]
-            assert (spec.name, spec.offset, spec.rank_bytes) == (name, 0, (rank_bytes,) * ranks)
+    def __init__(self, memory, fd):
+        self.memory = memoryview(memory).cast("B")
+        assert os.fstat(fd).st_size == self.memory.nbytes
 
-    def describe(self, keys):
-        return {key: b"old-format-descriptor" for key in keys}
+    def connect(self, storage, options, name):
+        assert name == "F0"
 
-    def read_described(self, items):
+    def read_many(self, items):
         from btc_kvcm import PaceBufferOwnershipUnknown
-
-        for _, _, view, proof in items:
-            if proof == b"unconfirmed":
+        for uri, spec, offset, digests in items:
+            if uri == "pace://lost":
                 raise PaceBufferOwnershipUnknown("SDK lost its completion")
-            assert proof == b"old-format-descriptor"
-            view[:] = bytes([31]) * RANK_BYTES + bytes([47]) * RANK_BYTES
+            assert spec.rank_bytes == (RANK_BYTES, RANK_BYTES)
+            self.memory[offset:offset + spec.size] = bytes([31]) * RANK_BYTES + bytes([47]) * RANK_BYTES
         return True
 
-    def write(self, group, key, source):
-        return bytes(source) == bytes([31]) * RANK_BYTES + bytes([47]) * RANK_BYTES
+    def write_receipt(self, uri, spec, offset):
+        assert bytes(self.memory[offset:offset + spec.size]) == bytes([31]) * RANK_BYTES + bytes([47]) * RANK_BYTES
+        return [uri, {"ch3:0": "a" * 16, "ch3:1": "b" * 16}]
+
+    def close(self):
+        self.memory.release()
+
+
+class TestMetadata:
+    __test__ = False
+
+    def __init__(self, config, specs):
+        self.specs = specs
+
+    def connect(self):
+        return [], {}
 
     def close(self):
         pass
 
 
+def transfer(client, operation, action, group, slot, uri, *, generation=1):
+    name = ("F0", "L1")[group]
+    entry = [group, [(1 << 64) - 1, slot, generation, 0], name, uri, {}]
+    return client.deliver(dict(id=[42, operation], parent=[42, 100 + operation], op=action,
+                               budget_ms=5000, ranks=[[0, [entry]]]))[0]
+
+
 def worker_peer(channel, geometry, rank):
-    from btc_vllm.torchtpu.remote import WholeRowPaceServer
+    from btc_vllm.torchtpu.storage_worker import RankStorageWorker
+    from btc_vllm.torchtpu.layout import BtcHostRows
 
     with ExitStack() as stack:
         region = open_tpu_host_region(geometry)
@@ -77,8 +94,9 @@ def worker_peer(channel, geometry, rank):
         endpoint = None
         if rank == 0:
             memory[:] = bytes([GUARD]) * len(memory)
-            stack.enter_context(patch("btc_vllm.torchtpu.remote.PaceStorageBackend", TestStorage))
-            server = WholeRowPaceServer(geometry, region, {})
+            stack.enter_context(patch("btc_vllm.torchtpu.storage_worker.PaceHostTransfer", TestTransfer))
+            rows = BtcHostRows(SLOTS, geometry.row_bytes, (2 * RANK_BYTES,) * 2)
+            server = RankStorageWorker("127.0.0.1", rank, rows, lambda: region, memory, region.fd)
             stack.callback(server.close)
             endpoint = server.endpoint
         channel.send(BtcHostHandshakeMetadata(rank, region.backing_identity(), geometry, endpoint))
@@ -118,18 +136,21 @@ def test_whole_row_pace_tp2_and_reset():
             channels.append(parent)
         channels[0].send("detach")
         assert channels[0].recv() and not path.exists()
-        scheduler = scheduler_for(geometry, {})
+        config = dict(instance_id="host-contract", instance_group="contract", kvcm_url="http://127.0.0.1:1")
+        scheduler = scheduler_for(geometry, config)
         stack.callback(scheduler.close)
         with pytest.raises(ValueError):
             scheduler.finish_host_attachment({(0, 0): reports[0, 0]})
         scheduler.finish_host_attachment(reports)
         assert geometry.engine_id not in Path("/proc/self/maps").read_text()
         assert scheduler.native._host_memory is None and scheduler.reset()
-        storage = scheduler._remote.storage
-        keys = [(0, b"a"), (1, b"b")]
-        proofs = storage.describe(keys)
-        assert storage.read_described([(g, k, slot, proofs[g, k]) for (g, k), slot in zip(keys, (0, 2))])
-        assert storage.write(1, b"b", 2)
+        storage = scheduler._remote
+        fake = TestMetadata(config, storage._metadata._specs)
+        stack.enter_context(patch.object(storage._metadata, "connect", fake.connect))
+        assert not transfer(storage, 1, "read", 0, 0, "pace://F0")["failed"]
+        assert not transfer(storage, 2, "read", 1, 2, "pace://L1", generation=2)["failed"]
+        assert transfer(storage, 3, "write", 1, 2, "pace://L1", generation=1)["failed"]
+        assert transfer(storage, 4, "write", 1, 2, "pace://L1", generation=2)["written"]["L1"][0] == "pace://L1"
         expected = bytearray([GUARD]) * (SLOTS * geometry.row_bytes)
         for slot in (0, 2):
             start = slot * geometry.row_bytes
@@ -140,25 +161,28 @@ def test_whole_row_pace_tp2_and_reset():
 
 
 def test_lost_sdk_receipt_keeps_registration_and_rejects_new_io():
-    from btc_kvcm import BtcHostOwnershipUnknown
-    from btc_vllm.torchtpu.remote import WholeRowPaceClient, WholeRowPaceServer
-    from btc_vllm.torchtpu.rank_rpc import RankCommandNotSent
+    from btc_kvcm import PaceRankStorage
+    from btc_vllm.torchtpu.layout import BtcHostRows
+    from btc_vllm.torchtpu.rank_rpc import RankClient
+    from btc_vllm.torchtpu.storage_worker import RankStorageWorker
     from btc_vllm.torchtpu.worker import BtcTpuWorker
 
     geometry = BtcHostGeometry("btc_test_" + uuid.uuid4().hex, 2, RANK_BYTES, mmap.PAGESIZE, SLOTS)
     region = open_tpu_host_region(geometry)
     assert region.detach_name()
-    with patch("btc_vllm.torchtpu.remote.PaceStorageBackend", TestStorage):
-        server = WholeRowPaceServer(geometry, region, {})
-        client = WholeRowPaceClient(server.endpoint, SLOTS, {}, 8, (False, True))
+    rows = BtcHostRows(SLOTS, geometry.row_bytes, (2 * RANK_BYTES,) * 2)
+    with patch("btc_vllm.torchtpu.storage_worker.PaceHostTransfer", TestTransfer), region.create_kv_memoryview() as memory:
+        server = RankStorageWorker("127.0.0.1", 0, rows, lambda: region, memory, region.fd)
+        with patch("btc_kvcm.PaceMetadata", TestMetadata):
+            client = PaceRankStorage.whole_rows({}, geometry, (False, True), 8, RankClient(server.endpoint, 0))
         try:
-            with pytest.raises(BtcHostOwnershipUnknown):
-                client.read_described([(0, b"first", 0, b"unconfirmed")])
-            with pytest.raises(RankCommandNotSent):
-                client.read_described([(0, b"new", 1, b"old-format-descriptor")])
+            lost = transfer(client, 1, "read", 0, 0, "pace://lost")
+            assert lost["failed"] and not lost["safe"]
+            refused = transfer(client, 2, "read", 0, 1, "pace://F0")
+            assert refused["failed"] and refused["safe"]
         finally:
             client.close()
-            worker = SimpleNamespace(_pace_server=server, _region=region, _jobs=None, _tensors=[])
+            worker = SimpleNamespace(_storage_worker=server, _region=region, _jobs=None, _tensors=[])
             BtcTpuWorker.close(worker)
     assert os.fstat(region.fd).st_nlink == 0 and not region.mmap_obj.closed
 
@@ -186,8 +210,51 @@ def test_no_pace_late_receipt_holds_slot():
     scheduler.close()
 
 
+def test_rank_rpc_recovers_original_command_without_a_scheduler_tick():
+    from threading import Event
+    from btc_kvcm import PaceRankStorage
+    from btc_vllm.torchtpu.layout import BtcHostRows
+    from btc_vllm.torchtpu.rank_rpc import RankClient
+    from btc_vllm.torchtpu.storage_worker import RankStorageWorker
+
+    started, release, settled = Event(), Event(), Event()
+    calls = []
+
+    class SlowTransfer(TestTransfer):
+        def read_many(self, items):
+            calls.append("read")
+            started.set()
+            assert release.wait(5)
+            return super().read_many(items)
+
+    geometry = BtcHostGeometry("btc_test_" + uuid.uuid4().hex, 2, RANK_BYTES, mmap.PAGESIZE, SLOTS)
+    with ExitStack() as stack:
+        region = open_tpu_host_region(geometry)
+        stack.callback(region.cleanup)
+        rows = BtcHostRows(SLOTS, geometry.row_bytes, (2 * RANK_BYTES,) * 2)
+        memory = stack.enter_context(region.create_kv_memoryview())
+        stack.enter_context(patch("btc_vllm.torchtpu.storage_worker.PaceHostTransfer", SlowTransfer))
+        worker = RankStorageWorker("127.0.0.1", 0, rows, lambda: region, memory, region.fd)
+        stack.callback(worker.close)
+        with patch("btc_kvcm.PaceMetadata", TestMetadata):
+            client = PaceRankStorage.whole_rows({}, geometry, (False, True), 8, RankClient(worker.endpoint, 0))
+        stack.callback(client.close)
+        def safe(instance, parent):
+            calls.append((instance, parent))
+            settled.set()
+        client.buffers_released = safe
+        client._connect()
+        client._timeout = 0.1
+        receipt = transfer(client, 17, "read", 0, 0, "pace://F0")
+        assert started.is_set() and receipt["failed"] and not receipt["safe"]
+        assert not settled.is_set()
+        release.set()
+        assert settled.wait(5) and calls == ["read", (42, 117)]
+
+
 if __name__ == "__main__":
     for test in (test_whole_row_pace_tp2_and_reset, test_no_pace_late_receipt_holds_slot,
-                 test_lost_sdk_receipt_keeps_registration_and_rejects_new_io):
+                 test_lost_sdk_receipt_keeps_registration_and_rejects_new_io,
+                 test_rank_rpc_recovers_original_command_without_a_scheduler_tick):
         test()
         print("BTC_SHARED_HOST_TEST_OK", test.__name__, flush=True)

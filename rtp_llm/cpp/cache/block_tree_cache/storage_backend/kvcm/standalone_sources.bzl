@@ -1,5 +1,6 @@
 KVCM_STANDALONE_FILES = [
     "BtcKvcmBackend.cc",
+    "KVCMWriteTransaction.h",
     "ReplicaProof.h",
     "SdkBufferSafety.h",
     "SdkClient.cc",

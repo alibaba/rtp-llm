@@ -22,13 +22,13 @@ namespace {
 
 using block_tree_cache_test::BoundedThread;
 
-TEST(StorageBackendExecutorTest, RejectsZeroWorkersAndAllowsUnboundedQueue) {
-    EXPECT_THROW((void)makeStorageBackendExecutor(/*thread_count=*/0, /*queue_size=*/1), std::invalid_argument);
-    EXPECT_NO_THROW((void)makeStorageBackendExecutor(/*thread_count=*/1, /*queue_size=*/0));
+TEST(StorageTaskQueueTest, RejectsZeroWorkersAndAllowsUnboundedQueue) {
+    EXPECT_THROW((void)makeStorageTaskQueue(/*thread_count=*/0, /*queue_size=*/1), std::invalid_argument);
+    EXPECT_NO_THROW((void)makeStorageTaskQueue(/*thread_count=*/1, /*queue_size=*/0));
 }
 
-TEST(StorageBackendExecutorTest, HonorsConfiguredWorkerAndQueueCapacity) {
-    auto executor = makeStorageBackendExecutor(/*thread_count=*/2, /*queue_size=*/1);
+TEST(StorageTaskQueueTest, HonorsConfiguredWorkerAndQueueCapacity) {
+    auto executor = makeStorageTaskQueue(/*thread_count=*/2, /*queue_size=*/1);
     ASSERT_TRUE(executor->start());
 
     std::mutex              mutex;
@@ -88,8 +88,8 @@ TEST(StorageBackendExecutorTest, HonorsConfiguredWorkerAndQueueCapacity) {
     EXPECT_EQ(completed.load(), 3u);
 }
 
-TEST(StorageBackendExecutorTest, ShutdownDrainsQueuedTasksAndWaitsForConcurrentShutdown) {
-    auto executor = makeStorageBackendExecutor(/*thread_count=*/1, /*queue_size=*/8);
+TEST(StorageTaskQueueTest, ShutdownDrainsQueuedTasksAndWaitsForConcurrentShutdown) {
+    auto executor = makeStorageTaskQueue(/*thread_count=*/1, /*queue_size=*/8);
     ASSERT_TRUE(executor->start());
     auto               entered = std::make_shared<std::promise<void>>();
     auto               started = entered->get_future();
@@ -123,8 +123,8 @@ TEST(StorageBackendExecutorTest, ShutdownDrainsQueuedTasksAndWaitsForConcurrentS
     EXPECT_FALSE(executor->submit([] {}));
 }
 
-TEST(StorageBackendExecutorTest, BackgroundExceptionKeepsSharedPoolUsable) {
-    auto executor = makeStorageBackendExecutor(/*thread_count=*/1, /*queue_size=*/8);
+TEST(StorageTaskQueueTest, BackgroundExceptionKeepsSharedPoolUsable) {
+    auto executor = makeStorageTaskQueue(/*thread_count=*/1, /*queue_size=*/8);
     ASSERT_TRUE(executor->start());
     std::promise<void>                     release;
     auto                                   released = release.get_future().share();
@@ -188,7 +188,7 @@ protected:
     }
 };
 
-class HoldingExecutor: public StorageBackendExecutor {
+class HoldingExecutor: public StorageTaskQueue {
 public:
     explicit HoldingExecutor(bool start_result = true): start_result_(start_result) {}
 
@@ -308,7 +308,7 @@ private:
 
 class TestBackend: public RtpStorageBackend {
 public:
-    explicit TestBackend(bool init_result = true, std::shared_ptr<StorageBackendExecutor> executor = nullptr):
+    explicit TestBackend(bool init_result = true, std::shared_ptr<StorageTaskQueue> executor = nullptr):
         RtpStorageBackend(std::move(executor)), init_result_(init_result) {}
 
     ~TestBackend() override {
@@ -574,7 +574,7 @@ TEST(StorageBackendTest, ExpiredReadsAndWritesSettleWithoutIoOnFullSharedQueue) 
         auto       pool  = std::make_shared<TestBlockPool>();
         const auto block = pool->malloc().value();
         pool->incRef(block);
-        auto            executor = makeStorageBackendExecutor(1, 1);
+        auto            executor = makeStorageTaskQueue(1, 1);
         CallbackBackend backend(true, executor);
         ASSERT_TRUE(initBackend(backend, pool));
 
@@ -638,7 +638,7 @@ TEST(StorageBackendTest, SingleWorkerStartsNextReadWhileFirstRetainsPinsThroughS
     pool->incRef(block);
     const auto next_block = pool->malloc().value();
     pool->incRef(next_block);
-    auto executor = makeStorageBackendExecutor(1, 8);
+    auto executor = makeStorageTaskQueue(1, 8);
     auto backend  = std::make_shared<DeferredReadBackend>(true, executor);
     ASSERT_TRUE(initBackend(*backend, pool));
     auto                                   read_done   = std::make_shared<std::promise<std::thread::id>>();
@@ -954,7 +954,7 @@ TEST(StorageBackendTest, InvalidPoolBindingsFailBeforeDerivedInitOrIo) {
 
 TEST(StorageBackendTest, RejectsSharedExecutorBeforeInitializingSecondBackend) {
     auto        pool     = std::make_shared<TestBlockPool>();
-    auto        executor = makeStorageBackendExecutor(1, 8);
+    auto        executor = makeStorageTaskQueue(1, 8);
     TestBackend first(true, executor);
     TestBackend second(true, executor);
     ASSERT_TRUE(initBackend(first, pool));
@@ -1026,7 +1026,7 @@ TEST(StorageBackendTest, DefaultExecutorShutdownSettlesQueuedOperationsAndPins) 
     auto pool  = std::make_shared<TestBlockPool>();
     auto block = pool->malloc().value();
     pool->incRef(block);
-    auto executor    = makeStorageBackendExecutor(/*thread_count=*/1, /*queue_size=*/8);
+    auto executor    = makeStorageTaskQueue(/*thread_count=*/1, /*queue_size=*/8);
     auto backend     = std::make_shared<TestBackend>(true, executor);
     auto completions = std::make_shared<std::atomic<size_t>>(0);
     backend->blockMatch();

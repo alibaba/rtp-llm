@@ -423,7 +423,8 @@ bool BlockTreeCache::prefetchRemote(const BlockTreeKeys& cache_keys,
                                     std::function<bool()> still_needed,
                                     std::function<void(bool)> notice,
                                     BlockTreeLoader::RemotePrefetchDone on_ready,
-                                    BlockTreeLoader::RemotePrefetchPreview on_preview) {
+                                    BlockTreeLoader::RemotePrefetchPreview on_preview,
+                                    std::optional<std::chrono::milliseconds> timeout) {
     if (stopping_.load() || !config_.enable_host_cache || !config_.enable_remote_cache) {
         return false;
     }
@@ -431,7 +432,7 @@ bool BlockTreeCache::prefetchRemote(const BlockTreeKeys& cache_keys,
         throw std::invalid_argument("cache group selection does not match the tree topology");
     }
     return loader_.prefetchRemote(cache_keys, locally_matched_rows, valid_prefix, selected_groups, max_load_pages, request_id,
-        std::chrono::milliseconds(config_.device_host_timeout_ms),
+        timeout.value_or(std::chrono::milliseconds(config_.device_host_timeout_ms)),
         [this](const BlockTreeKeys& keys, const std::vector<std::vector<GroupSetResource>>& resources) {
             size_t unused = 0;
             const auto write = storer_.storeLocked(keys, resources, Tier::HOST, false, unused, {}, 0, 0);

@@ -122,7 +122,7 @@ struct MemoryStorageState {
     std::unordered_map<CacheKeyType, std::unordered_set<std::string>> groups_by_key;
 };
 
-class InlineStorageBackendExecutor: public StorageBackendExecutor {
+class InlineStorageTaskQueue: public StorageTaskQueue {
 public:
     bool start() override {
         return true;
@@ -134,7 +134,7 @@ public:
     void shutdown() noexcept override {}
 };
 
-class ManualStorageBackendExecutor: public StorageBackendExecutor {
+class ManualStorageTaskQueue: public StorageTaskQueue {
 public:
     bool start() override {
         return true;
@@ -176,7 +176,7 @@ class PolicyMemoryStorageBackend: public StorageBackend {
 public:
     explicit PolicyMemoryStorageBackend(
         std::shared_ptr<MemoryStorageState>     state,
-        std::shared_ptr<StorageBackendExecutor> executor = std::make_shared<InlineStorageBackendExecutor>()):
+        std::shared_ptr<StorageTaskQueue> executor = std::make_shared<InlineStorageTaskQueue>()):
         StorageBackend(std::move(executor)), state_(std::move(state)) {}
     ~PolicyMemoryStorageBackend() override {
         shutdown();
@@ -966,7 +966,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, StorageRoundTripMapsCpCanonicalFul
 TEST_F(HybridPoolCoordinatorCacheManagerTest, DestroyingAllocatorAbortsDeferredBackendMatch) {
     const auto    config    = makeTinyFullSwaMultiPoolHybridConfig();
     auto          state     = std::make_shared<MemoryStorageState>();
-    auto          executor  = std::make_shared<ManualStorageBackendExecutor>();
+    auto          executor  = std::make_shared<ManualStorageTaskQueue>();
     auto          backend   = std::make_shared<PolicyMemoryStorageBackend>(state, executor);
     auto          allocator = makeAllocator(config);
     KVCacheConfig remote_config;
@@ -1988,7 +1988,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, PreparedNoReuseCountsRequiredSpars
 TEST_F(HybridPoolCoordinatorCacheManagerTest, DeferredBackendMatchReportsSWAPoolShortfallAsRetryable) {
     auto config    = makeTinyFullSwaMultiPoolHybridConfig(/*full_block_num=*/8, /*swa_block_num=*/4);
     auto state     = std::make_shared<MemoryStorageState>();
-    auto executor  = std::make_shared<ManualStorageBackendExecutor>();
+    auto executor  = std::make_shared<ManualStorageTaskQueue>();
     auto backend   = std::make_shared<PolicyMemoryStorageBackend>(state, executor);
     auto allocator = makeAllocator(config);
 

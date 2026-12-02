@@ -558,7 +558,7 @@ void expectDevicePattern(const void* address, size_t bytes, uint8_t pattern) {
 
 class BlockTreeCacheFactoryTest: public DeviceTestBase {};
 
-class InlineFactoryExecutor: public StorageBackendExecutor {
+class InlineFactoryExecutor: public StorageTaskQueue {
 public:
     bool start() override {
         return true;

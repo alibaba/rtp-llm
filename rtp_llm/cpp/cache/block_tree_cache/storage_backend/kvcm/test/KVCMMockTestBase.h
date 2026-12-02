@@ -23,7 +23,7 @@
 #include "autil/legacy/jsonizable.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeReclaimer.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/ClientWrapper.h"
-#include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/KVCMStorageBackend.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/integration/rtp_llm/RtpKVCMStorage.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/test/MockKVCMClient.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
@@ -339,11 +339,11 @@ struct BackendEnvironment {
 };
 
 struct BackendHandle {
-    std::unique_ptr<KVCMStorageBackend> backend;
+    std::unique_ptr<RtpKVCMStorage> backend;
     std::shared_ptr<BlockTreeReclaimer> reclaimer;
 
     BackendHandle() = default;
-    explicit BackendHandle(std::unique_ptr<KVCMStorageBackend> value):
+    explicit BackendHandle(std::unique_ptr<RtpKVCMStorage> value):
         backend(std::move(value)), reclaimer(std::make_shared<BlockTreeReclaimer>()) {
         backend->setReclaimer(reclaimer);
     }
@@ -357,7 +357,7 @@ struct BackendHandle {
         }
     }
 
-    KVCMStorageBackend* operator->() const {
+    RtpKVCMStorage* operator->() const {
         return backend.get();
     }
 };
@@ -513,7 +513,7 @@ makeMultiGroupBackendEnvironment(const std::string& pool_name, size_t full_group
     kv_cache_config.kvcm_server_address = "unused-test-address";
     RuntimeConfig runtime_config;
     runtime_config.model_name = "kvcm_test_model";
-    return BackendHandle(std::make_unique<KVCMStorageBackend>(environment.cache_config,
+    return BackendHandle(std::make_unique<RtpKVCMStorage>(environment.cache_config,
                                                               kv_cache_config,
                                                               runtime_config,
                                                               parallelism_config,
@@ -588,7 +588,7 @@ makeMultiGroupBackendEnvironment(const std::string& pool_name, size_t full_group
     return info.front().addr;
 }
 
-[[maybe_unused]] MatchObservation match(KVCMStorageBackend& backend, StorageRequest request) {
+[[maybe_unused]] MatchObservation match(RtpKVCMStorage& backend, StorageRequest request) {
     auto promise = std::make_shared<std::promise<MatchObservation>>();
     auto future  = promise->get_future();
     backend.match(
@@ -599,8 +599,18 @@ makeMultiGroupBackendEnvironment(const std::string& pool_name, size_t full_group
     return await(future);
 }
 
+// Observe the payload exception before the public read path maps it to ErrorInfo.
+[[maybe_unused]] void readPayload(RtpKVCMStorage& backend, const StorageRequest& request,
+                                  const std::shared_ptr<StorageBackendMatchMeta>& meta) {
+    auto promise = std::make_shared<std::promise<std::function<void()>>>();
+    auto future  = promise->get_future();
+    if (!backend.readAsyncImpl(request, meta, [promise](auto settle) { promise->set_value(std::move(settle)); }))
+        throw std::runtime_error("KVCM payload was not accepted");
+    await(future)();
+}
+
 [[maybe_unused]] ErrorInfo
-readResult(KVCMStorageBackend& backend, StorageRequest request, std::shared_ptr<StorageBackendMatchMeta> match_meta) {
+readResult(RtpKVCMStorage& backend, StorageRequest request, std::shared_ptr<StorageBackendMatchMeta> match_meta) {
     auto promise = std::make_shared<std::promise<ErrorInfo>>();
     auto future  = promise->get_future();
     backend.read(std::move(request), std::move(match_meta), [promise](ErrorInfo error) {
@@ -610,7 +620,7 @@ readResult(KVCMStorageBackend& backend, StorageRequest request, std::shared_ptr<
 }
 
 [[maybe_unused]] bool
-read(KVCMStorageBackend& backend, StorageRequest request, std::shared_ptr<StorageBackendMatchMeta> match_meta) {
+read(RtpKVCMStorage& backend, StorageRequest request, std::shared_ptr<StorageBackendMatchMeta> match_meta) {
     auto promise = std::make_shared<std::promise<bool>>();
     auto future  = promise->get_future();
     backend.read(
@@ -626,7 +636,7 @@ read(KVCMStorageBackend& backend, StorageRequest request, std::shared_ptr<Storag
     return config;
 }
 
-[[maybe_unused]] bool initSingleRank(KVCMStorageBackend& backend, const BackendEnvironment& environment) {
+[[maybe_unused]] bool initSingleRank(RtpKVCMStorage& backend, const BackendEnvironment& environment) {
     return backend.init(environment.cache_config.topologyPtr(),
                         environment.pools_by_tag,
                         [&](int layer_id, const std::string& tag, int block_id) {

@@ -12,6 +12,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from threading import Thread
 from time import time
 from urllib.parse import urlsplit
 
@@ -42,6 +43,8 @@ def _library():
         "destroy_metadata": (None, (ptr,)),
         "metadata": (ctypes.c_int, (ptr, text, ctypes.POINTER(ptr))),
         "write_group": (ctypes.c_int, (ptr, ctypes.c_int64, ctypes.c_int64, ctypes.c_int, _Payload)),
+        "bind_driver": (ptr, (ptr, text, _Payload, ptr)),
+        "destroy_driver": (None, (ptr,)),
         "create_transfer": (ptr, (ptr, ctypes.c_size_t, ctypes.c_int)),
         "destroy_transfer": (None, (ptr,)),
         "transfer": (ctypes.c_int, (ptr, text, ctypes.POINTER(ptr))),
@@ -343,6 +346,9 @@ class PaceHostTransfer:
     def write_spec(self, uri, spec, offset):
         return self._call("write", uri=uri, rank_bytes=spec.rank_bytes, offset=offset)
 
+    def write_receipt(self, uri, spec, offset):
+        return self._call("write_receipt", uri=uri, rank_bytes=spec.rank_bytes, offset=offset)
+
     def close(self):
         if not self._closed:
             self._lib.btc_kvcm_destroy_transfer(self._handle)
@@ -444,142 +450,203 @@ def shard_spec(group: int, rank: int, size: int) -> PaceSpec:
     return PaceSpec(f"G{group}.R{rank}", 0, (size,))
 
 
-class BtcShardedPaceStorage:
-    """Scheduler-side KVCM control and rank-local PACE data plane."""
+class PaceRankStorage:
+    """Coordinate one KVCM transaction across the owners of a Host page."""
 
-    def __init__(self, config, group_bytes_by_rank, clients, capacity):
-        self.capacity = capacity
-        self._group_specs = {
-            group: {
-                rank: shard_spec(group, rank, size)
-                for rank, size in enumerate(sizes)
-                if size
-            }
+    @classmethod
+    def whole_rows(cls, config, geometry, checkpoints, step, client):
+        rank_bytes = (geometry.rank_bytes,) * geometry.num_ranks
+        specs = config.get("specs")
+        if specs is None:
+            specs = {g: (PaceSpec(f"{'L' if cp else 'F'}{g}", 0, rank_bytes),)
+                     for g, cp in enumerate(checkpoints)}
+        if set(specs) != set(range(len(checkpoints))):
+            raise ValueError("BTC PACE requires specs for every cache group")
+        for locations in specs.values():
+            end = 0
+            if not locations:
+                raise ValueError("BTC PACE requires a nonempty group")
+            for spec in sorted(locations, key=lambda spec: spec.offset):
+                if spec.offset < end or spec.offset + spec.size > sum(rank_bytes):
+                    raise ValueError(f"Invalid BTC PACE Host slice {spec}")
+                end = spec.offset + spec.size
+        deployment = {"tp_size": geometry.num_ranks, **config.get("model_deployment", {})}
+        return cls(dict(config, block_size=step, model_deployment=deployment, use_eagle_pop=False),
+                   {g: {0: tuple(parts)} for g, parts in specs.items()}, {0: client},
+                   geometry.num_slots, verify_existing=True)
+
+    @classmethod
+    def sharded(cls, config, group_bytes_by_rank, clients, capacity):
+        owners = {
+            group: {rank: (shard_spec(group, rank, size),)
+                    for rank, size in enumerate(sizes) if size}
             for group, sizes in enumerate(group_bytes_by_rank)
         }
+        return cls(config, owners, clients, capacity, verify_existing=False)
+
+    def __init__(self, config, owners, clients, capacity, *, verify_existing):
+        self.capacity = capacity
+        self._owners = owners
+        self._verify_existing = verify_existing
         config = dict(config)
-        self._timeout = float(config.get("worker_timeout_s", 30))
-        write_timeout = config.setdefault("write_timeout_seconds", 60)
+        self._timeout = float(config.get("worker_timeout_s", 60 if verify_existing else 30))
+        write_timeout = config.setdefault("write_timeout_seconds", 30 if verify_existing else 60)
         request_timeout = float(config.get("request_timeout_s", 5))
-        sdk_put_ms = (
-            config.get("sdk_config", {})
-            .get("timeout_config", {})
-            .get("put_timeout_ms", 10000)
-        )
+        sdk_put_ms = config.get("sdk_config", {}).get("timeout_config", {}).get("put_timeout_ms", 10000)
         if not math.isfinite(self._timeout) or self._timeout <= 0:
             raise ValueError("BTC PACE worker_timeout_s must be finite and positive")
-        if (
-            type(write_timeout) is not int
-            or type(sdk_put_ms) is not int
-            or not math.isfinite(request_timeout)
-            or request_timeout <= 0
-            or sdk_put_ms <= 0
-            or write_timeout <= request_timeout + self._timeout + sdk_put_ms / 1000
-        ):
-            raise ValueError(
-                "BTC PACE write lease must outlive RPC and SDK write timeouts"
-            )
-        self._metadata = PaceMetadata(
-            config,
-            {
-                group: tuple(specs.values())
-                for group, specs in self._group_specs.items()
-            },
-        )
-        self._clients = dict(clients)
-        self._runner = asyncio.Runner()
+        if (type(write_timeout) is not int or write_timeout <= 0 or type(sdk_put_ms) is not int or sdk_put_ms <= 0
+                or not math.isfinite(request_timeout) or request_timeout <= 0):
+            raise ValueError("Invalid KVCM write lease or SDK timeout")
+        if verify_existing:
+            # A whole-row deployment can have a short legacy lease. Reserve
+            # time for the SDK put, including on SDKs without per-call deadlines.
+            put = sdk_put_ms if sdk_put_ms < write_timeout * 1000 else write_timeout * 500
+            if put != sdk_put_ms:
+                sdk_config = dict(config.get("sdk_config", {}))
+                sdk_config["timeout_config"] = {"get_timeout_ms": 5000, **sdk_config.get("timeout_config", {}),
+                                                "put_timeout_ms": put}
+                config["sdk_config"] = sdk_config
+            self._admit_budget = write_timeout - put / 1000
+        else:
+            self._admit_budget = write_timeout - request_timeout - sdk_put_ms / 1000
+            if self._admit_budget <= self._timeout:
+                raise ValueError("BTC PACE write lease must outlive RPC and SDK write timeouts")
+        self._rank_specs = defaultdict(list)
+        for group, ranks in owners.items():
+            for rank, specs in ranks.items():
+                for spec in specs:
+                    self._rank_specs[rank].append((group, spec.name, spec.offset, spec.rank_bytes))
+        self._metadata = PaceMetadata(config, {
+            group: tuple(spec for parts in ranks.values() for spec in parts)
+            for group, ranks in owners.items()
+        })
+        self._clients = {rank: clients[rank] for rank in self._rank_specs}
+        self._loop = asyncio.new_event_loop()
+        self._thread = Thread(target=self._loop.run_forever, name="btc-storage-ranks", daemon=True)
+        self._thread.start()
+        self._recoveries = set()
+        self._instance = None
+        self._driver = None
         self._connected = False
+
+    def bind_driver(self, config):
+        from block_tree_cache import StorageDriverV1
+
+        timeout = float(config.get("lookup_timeout_s", 5))
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("lookup_timeout_s must be finite and positive")
+        self.driver = StorageDriverV1()
+        self._callback = _Payload(self._deliver_native)
+        layout = dict(verify_existing=self._verify_existing,
+                      specs=[(group, rank, spec.name) for group, ranks in self._owners.items()
+                             for rank, specs in ranks.items() for spec in specs],
+                      budget_ms=math.ceil(self._timeout * 1000),
+                      write_budget_ms=math.ceil(min(self._timeout, self._admit_budget) * 1000),
+                      lookup_timeout_ms=math.ceil(timeout * 1000))
+        self._driver = self._metadata._lib.btc_kvcm_bind_driver(
+            self._metadata._handle, _json(layout), self._callback, ctypes.byref(self.driver))
+        if not self._driver:
+            _raise_native_error(self._metadata._lib, -1)
+
+    def _deliver_native(self, data, output):
+        try:
+            self._reply_buffer = ctypes.create_string_buffer(_json(self.deliver(json.loads(data))))
+            output[0] = ctypes.cast(self._reply_buffer, ctypes.c_void_p)
+            return 0
+        except BaseException:
+            return -1
+
+    def deliver(self, work):
+        limit = time() + work["budget_ms"] / 1000
+        try:
+            self._connect()
+            instance = work["id"][0]
+            if instance != self._instance:
+                results = self._call({rank: dict(op="instance", instance=instance) for rank in self._clients})
+                if any(result["failed"] for result in results):
+                    raise RuntimeError("Storage owner refused the new cache instance")
+                self._instance = instance
+        except Exception:
+            # Registration cannot touch a page from this payload.
+            return [dict(id=work["id"], rank=rank, failed=True, safe=True) for rank, _ in work["ranks"]]
+        async def dispatch():
+            async def send(rank, entries):
+                action = work["op"]
+                command = dict(op=action if action == "source_digest" else "transfer_" + action, id=work["id"],
+                               entries=entries, admit_until=limit)
+                try:
+                    reply = await self._clients[rank].submit(command, self._timeout)
+                    if reply.get("not_sent"):
+                        return dict(id=work["id"], rank=rank, failed=True, safe=True)
+                    if reply.get("id") != work["id"] or reply.get("rank") != rank:
+                        raise ValueError("Worker receipt does not match its command")
+                    return reply
+                except Exception:
+                    return dict(id=work["id"], rank=rank, failed=True, safe=False)
+            replies = await asyncio.gather(*(send(rank, entries) for rank, entries in work["ranks"]))
+            unknown = [reply["rank"] for reply in replies if not reply["safe"]]
+            if unknown:
+                recovery = asyncio.create_task(self._recover(work["parent"], work["id"], unknown))
+                self._recoveries.add(recovery)
+                recovery.add_done_callback(self._recoveries.discard)
+            return replies
+
+        return self._run(dispatch())
+
+    def _run(self, coroutine):
+        return asyncio.run_coroutine_threadsafe(coroutine, self._loop).result()
+
+    async def _recover(self, parent, command, ranks):
+        async def recover_rank(rank):
+            delay = 0.1
+            while True:
+                try:
+                    return await self._clients[rank].recover(command, self._timeout)
+                except (TimeoutError, OSError, asyncio.IncompleteReadError):
+                    await asyncio.sleep(delay)
+                    delay = min(5.0, 2 * delay)
+        if all(await asyncio.gather(*(recover_rank(rank) for rank in ranks))):
+            await asyncio.to_thread(self.buffers_released, *parent)
 
     def _call(self, commands):
         async def fanout():
             return await asyncio.gather(
-                *(
-                    self._clients[rank].call(command, self._timeout)
-                    for rank, command in commands.items()
-                ),
+                *(self._clients[rank].submit(command, self._timeout) for rank, command in commands.items()),
                 return_exceptions=True,
             )
 
-        results = self._runner.run(fanout())
+        results = self._run(fanout())
         for rank, result in zip(commands, results, strict=True):
             if isinstance(result, BaseException):
-                # A dropped reply does not prove the rank stopped using its slot.
-                raise BtcHostOwnershipUnknown(
-                    f"Lost BTC PACE receipt from rank {rank}"
-                ) from result
-        return dict(zip(commands, results, strict=True))
+                raise BtcHostOwnershipUnknown(f"Lost BTC PACE receipt from rank {rank}") from result
+        return results
 
     def _connect(self):
         if not self._connected:
             storage, options = self._metadata.connect()
-            command = {"op": "connect", "storage_configs": storage, "options": options}
-            results = self._call(dict.fromkeys(self._clients, command))
-            if any(result["failed"] for result in results.values()):
-                raise RuntimeError(
-                    "A BTC worker did not register its PACE Host mapping"
-                )
+            results = self._call({
+                rank: dict(op="connect", storage_configs=storage, options=options, specs=specs)
+                for rank, specs in self._rank_specs.items()
+            })
+            if any(result["failed"] for result in results):
+                raise RuntimeError("A BTC worker did not register its PACE Host mapping")
             self._connected = True
-
-    def lookup(self, keys):
-        return self._metadata.lookup(keys)
-
-    def describe(self, keys):
-        return self._metadata.describe(keys)
-
-    def read_many(self, items):
-        return _read_current(self, items)
-
-    def read_described(self, items):
-        self._connect()
-        by_rank = defaultdict(list)
-        for group, key, slot, descriptor in items:
-            locations = _locations(group, key, descriptor)
-            for rank, spec in self._group_specs[group].items():
-                uri, digests = locations[spec.name]
-                by_rank[rank].append((group, slot, uri, digests))
-        results = self._call(
-            {
-                rank: {"op": "read", "entries": entries}
-                for rank, entries in by_rank.items()
-            }
-        )
-        return all(not result["failed"] for result in results.values())
-
-    def write(self, group, key, slot):
-        self._connect()
-        specs = self._group_specs[group]
-
-        def write_shards(uris):
-            admit_until = time() + self._timeout
-            results = self._call(
-                {
-                    rank: {
-                        "op": "write",
-                        "group": group,
-                        "slot": slot,
-                        "uri": uris[spec.name],
-                        "admit_until": admit_until,
-                    }
-                    for rank, spec in specs.items()
-                    if spec.name in uris
-                }
-            )
-            return {
-                specs[rank].name: result["digests"]
-                for rank, result in results.items()
-                if not result["failed"]
-            }
-
-        return self._metadata.write_group_via((group, key), write_shards)
 
     def close(self):
         async def close_clients():
+            for task in self._recoveries:
+                task.cancel()
+            await asyncio.gather(*self._recoveries, return_exceptions=True)
             await asyncio.gather(*(client.close() for client in self._clients.values()))
 
         try:
-            self._runner.run(close_clients())
+            self._run(close_clients())
         finally:
-            try:
-                self._runner.close()
-            finally:
-                self._metadata.close()
+            self._loop.call_soon_threadsafe(self._loop.stop)
+            self._thread.join()
+            self._loop.close()
+            if self._driver:
+                self._metadata._lib.btc_kvcm_destroy_driver(self._driver)
+                self._driver = None
+            self._metadata.close()

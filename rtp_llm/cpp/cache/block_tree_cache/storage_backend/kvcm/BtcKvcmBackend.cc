@@ -24,7 +24,8 @@
 #include "ReplicaProof.h"
 #include "SdkBufferSafety.h"
 #include "SdkClient.h"
-#include "SdkWriteSession.h"
+#include "KVCMWriteTransaction.h"
+#include "../StorageBackendExecutor.h"
 
 namespace {
 namespace sdk                        = kv_cache_manager;
@@ -202,56 +203,119 @@ public:
         return result;
     }
 
-    bool writeGroup(int64_t group_id, int64_t key, bool verify_existing, PayloadCallback payload) {
-        if (!payload) {
-            throw std::invalid_argument("KVCM requires a payload executor");
-        }
+    using Payload     = std::function<Json(const Json&)>;
+    using Publication = std::function<bool(bool publish)>;
+    bool prepareGroup(int64_t                   group_id,
+                      int64_t                   key,
+                      bool                      verify_existing,
+                      const Payload&            payload,
+                      std::vector<Publication>& publications) {
         const auto& descriptor = group(group_id);
-        const auto existing = checksums(group_id, key);
+        const auto  existing   = replica(group_id, key);
         if (existing.size() == descriptor.at("specs").size()) {
-            return !verify_existing || existing == invokePayload(payload, {{"op", "digest"}});
+            return !verify_existing || digestsOf(existing) == payload({{"op", "digest"}});
         }
-        auto [code, allocation] = kvcm::startSdkWrite(*client_, traceId(), {key}, {},
-                                                       {descriptor.at("name").get<std::string>()},
-                                                       write_timeout_, replicas_);
-        checkSdk(code, "StartWrite");
-        kvcm::SdkWriteSession session(std::move(allocation));
-        using Proof = kvcm::WorkerPayloadProof::Result;
-        const auto abort = [&](const std::string& id) { finishWithoutPayload(id); };
-        try {
-            const auto keys = session.allocatedKeys(1);
-            if (keys.empty()) {
-                session.abort(Proof::BUFFER_SAFE_FAILURE, abort);
-                return confirm(group_id, key,
-                               verify_existing ? invokePayload(payload, {{"op", "digest"}}) : Json::object());
-            }
-            const auto& specs = descriptor.at("specs");
-            const auto uris = writeUris(session.location().locations.front(), specs);
-            const auto written = invokePayload(payload, {{"op", "write"}, {"uris", uris}});
-            return session.finish(
-                writeProof(uris, specs, written),
-                [] {},
-                [&](const std::string& id, bool complete) {
-                    if (complete) {
-                        finishWithChecksums(id, written);
-                    } else {
-                        finishWithoutPayload(id);
+        using Proof      = kvcm::WorkerPayloadProof::Result;
+        auto transaction = std::make_shared<kvcm::KVCMWriteTransaction>();
+        auto allocate    = [&] {
+            auto [code, location] = kvcm::startSdkWrite(
+                *client_, traceId(), {key}, {}, {descriptor.at("name").get<std::string>()}, write_timeout_, replicas_);
+            checkSdk(code, "StartWrite");
+            return std::move(location);
+        };
+        auto reuse = [&] {
+            auto expected = verify_existing ? payload({{"op", "digest"}}) : Json::object();
+            if (verify_existing && (!expected.is_object() || expected.size() != descriptor.at("specs").size()))
+                return kvcm::PayloadPreparation::FAILED;
+            return confirm(group_id, key, expected) ? kvcm::PayloadPreparation::READY :
+                                                      kvcm::PayloadPreparation::FAILED;
+        };
+        auto dispatch = [&](const auto&, const sdk::Locations& locations) {
+            const auto& specs   = descriptor.at("specs");
+            const auto  uris    = writeUris(locations.front(), specs);
+            auto        written = payload({{"op", "write"}, {"uris", uris}});
+            Json        actual  = uris;
+            for (auto& [name, value] : written.items()) {
+                // The original callback returns only digests. The worker
+                // command also carries the URI returned by the SDK.
+                if (value.is_array()) {
+                    if (value.size() != 2 || !value.at(0).is_string()
+                        || value.at(0).get_ref<const std::string&>().rfind("pace://", 0) != 0) {
+                        throw std::runtime_error("KVCM worker returned invalid write evidence");
                     }
-                },
-                [&] { return confirm(group_id, key, written); });
-        } catch (const BufferOwnershipUnknown&) {
-            // The legacy Host executor keeps the session pending when it
-            // cannot prove the worker released the registered mmap.
-            session.abort(Proof::UNKNOWN, abort);
-            throw;
-        } catch (...) {
-            try {
-                session.abort(Proof::BUFFER_SAFE_FAILURE, abort);
-            } catch (...) {
-                // Keep the original error if the session cannot be closed.
+                    actual.at(name) = value.at(0);
+                    Json checksums  = value.at(1);
+                    value           = std::move(checksums);
+                }
             }
-            throw;
+            // The checksum-capable Host metadata service publishes its allocated URIs.
+            // Its deprecated locations field is ignored, even on a successful FinishWrite.
+            const auto proof = actual == uris ? writeProof(uris, specs, written) : Proof::BUFFER_SAFE_FAILURE;
+            publications.push_back([this,
+                                    transaction,
+                                    group_id,
+                                    key,
+                                    proof,
+                                    uris,
+                                    written = std::move(written)](bool publish) {
+                const auto visible = [&] { return confirm(group_id, key, written, uris); };
+                return transaction->session().finish(
+                    publish ? proof : Proof::BUFFER_SAFE_FAILURE,
+                    [] {},
+                    [&](const std::string& id, bool complete) {
+                        if (complete)
+                            finishWithChecksums(id, written);
+                        else
+                            finishWithoutPayload(id);
+                    },
+                    visible,
+                    visible);
+            });
+            return proof == Proof::SUCCESS ? kvcm::PayloadPreparation::READY : kvcm::PayloadPreparation::FAILED;
+        };
+        auto abort = [&](kvcm::SdkWriteSession& session, const std::exception_ptr& error) {
+            try {
+                std::rethrow_exception(error);
+            } catch (const BufferOwnershipUnknown&) {
+                // An unconfirmed Host transfer retains its registration and lease.
+                return;
+            } catch (...) {
+                try {
+                    session.abort(Proof::BUFFER_SAFE_FAILURE, [&](const std::string& id) {
+                        finishWithoutPayload(id);
+                    });
+                } catch (...) {
+                    // Preserve the original transfer error.
+                }
+            }
+        };
+        return transaction->run(
+                   1,
+                   allocate,
+                   [](const auto&) {},
+                   [] {},
+                   [&](const auto& id) { finishWithoutPayload(id); },
+                   reuse,
+                   dispatch,
+                   abort)
+               == kvcm::PayloadPreparation::READY;
+    }
+
+    static bool finishPublications(std::vector<Publication>& publications, bool publish) {
+        bool               success = publish;
+        std::exception_ptr failure;
+        for (auto& settle : publications) {
+            try {
+                success = settle(publish && !failure) && success;
+            } catch (...) {
+                if (!failure)
+                    failure = std::current_exception();
+            }
         }
+        publications.clear();
+        if (failure)
+            std::rethrow_exception(failure);
+        return success;
     }
 
 private:
@@ -307,7 +371,10 @@ private:
         return host + ":" + std::to_string(port);
     }
 
+public:
     static Json invokePayload(PayloadCallback payload, const Json& request) {
+        if (!payload)
+            throw std::invalid_argument("KVCM requires a payload executor");
         const char* response = nullptr;
         if (payload(request.dump().c_str(), &response) != 0 || response == nullptr) {
             // The executor may still be using the lease. Leave it to the server.
@@ -320,6 +387,7 @@ private:
         return result;
     }
 
+private:
     static Json completeGroup(const Json& required_specs, const Json& found) {
         std::vector<kvcm::ReplicaMember> required;
         std::vector<kvcm::ReplicaLocation> locations;
@@ -370,14 +438,15 @@ private:
         return proof.result();
     }
 
-    bool confirm(int64_t group_id, int64_t key, const Json& expected) {
+    bool confirm(int64_t group_id, int64_t key, const Json& expected, const Json& uris = Json::object()) {
         const auto& specs    = group(group_id).at("specs");
         const auto  deadline = Clock::now() + commit_timeout_;
         for (;;) {
-            const auto found = checksums(group_id, key);
+            const auto found = replica(group_id, key);
             if (found.size() == specs.size()) {
                 for (const auto& [name, digest] : expected.items()) {
-                    if (!found.contains(name) || found.at(name) != digest) {
+                    if (!found.contains(name) || found.at(name).at(1) != digest
+                        || (uris.contains(name) && found.at(name).at(0) != uris.at(name))) {
                         return false;
                     }
                 }
@@ -458,7 +527,7 @@ private:
         return groups_.at(std::to_string(id));
     }
 
-    Json checksums(int64_t group_id, int64_t key) {
+    Json replica(int64_t group_id, int64_t key) {
         Json items = Json::array();
         const auto& specs = group(group_id).at("specs");
         for (const auto& [name, count] : specs.items()) {
@@ -470,9 +539,12 @@ private:
             found[items.at(proof.at(0).get<size_t>()).at(2).get_ref<const std::string&>()] =
                 Json::array({proof.at(1), proof.at(2)});
         }
+        return completeGroup(specs, found);
+    }
+
+    static Json digestsOf(const Json& locations) {
         Json result = Json::object();
-        const auto complete = completeGroup(specs, found);
-        for (const auto& [name, proof] : complete.items()) {
+        for (const auto& [name, proof] : locations.items()) {
             result[name] = proof.at(1);
         }
         return result;
@@ -488,10 +560,10 @@ private:
         for (const auto& [name, value] : digests.items()) {
             batches.push_back({{"location_spec_name", name}, {"checksums", {value.dump()}}});
         }
-        rpc("finishWriteCache",
-            {{"write_session_id", session},
-             {"success_blocks", {{"bool_masks", {{"values", {true}}}}}},
-             {"checksum_batches", std::move(batches)}});
+        Json fields = {{"write_session_id", session},
+                       {"success_blocks", {{"bool_masks", {{"values", {true}}}}}},
+                       {"checksum_batches", std::move(batches)}};
+        rpc("finishWriteCache", std::move(fields));
     }
 
     std::string url_;
@@ -600,13 +672,26 @@ public:
         return true;
     }
 
-    Json write(const std::string& uri, size_t offset, const std::vector<size_t>& rank_sizes) {
+    Json write(const std::string& uri, size_t offset, const std::vector<size_t>& rank_sizes, bool with_location) {
         ensureConnected();
         const sdk::BlockBuffers buffers{makeBuffer(offset, rank_sizes)};
         const auto              checksums = digests(offset, rank_sizes);
         const sdk::UriStrVec    uris{uri};
-        const bool ok = check([&] { return client_.save(uris, buffers).first; });
-        return ok ? checksums : Json(nullptr);
+        sdk::UriStrVec          actual;
+        if (!check([&] {
+                auto [code, locations] = client_.save(uris, buffers);
+                actual                 = std::move(locations);
+                return code;
+            })) {
+            return nullptr;
+        }
+        if (actual.size() > 1) {
+            throw std::runtime_error("PACE returned multiple locations for one Host segment");
+        }
+        const auto& saved = actual.empty() || actual.front().empty() ? uri : actual.front();
+        if (with_location)
+            return Json::array({saved, checksums});
+        return saved == uri ? checksums : Json(nullptr);
     }
 
 private:
@@ -657,6 +742,274 @@ private:
     size_t                               size_;
     int                                  fd_;
     kvcm::SdkTransferClient client_;
+};
+
+// Python supplies only the rank command channel. Metadata calls and write
+// leases stay on the native backend's I/O queue.
+class HostRankChannel final: public rtp_llm::StorageTransferChannel {
+public:
+    HostRankChannel(PayloadCallback callback, btc_operation parent): callback_(callback), parent_(parent) {}
+
+    bool dispatch(const rtp_llm::StorageTransfer& work, rtp_llm::StorageBackendExecutor::OnReceipt receive) override {
+        Json       commands = Json::array();
+        const bool read     = work.direction == BTC_WORK_REMOTE_TO_HOST;
+        for (const auto& rank : work.ranks) {
+            Json entries = Json::array();
+            for (const auto& segment : rank.segments) {
+                const auto& ref = segment.pages.at(0);
+                entries.push_back({ref.position.group,
+                                   {ref.page.pool, ref.page.slot, ref.page.generation, ref.page.hold},
+                                   segment.spec,
+                                   segment.location,
+                                   read ? Json::parse(segment.verification) : Json(nullptr)});
+            }
+            commands.push_back({rank.participant, std::move(entries)});
+        }
+        const Json id        = {work.id.instance, work.id.operation};
+        const auto remaining = std::chrono::duration_cast<Ms>(work.deadline - Clock::now()).count();
+        if (remaining <= 0)
+            return false;
+        const auto replies = Metadata::invokePayload(callback_,
+                                                     {{"op", read ? "read" : "write"},
+                                                      {"id", id},
+                                                      {"parent", {parent_.instance, parent_.operation}},
+                                                      {"budget_ms", remaining},
+                                                      {"ranks", std::move(commands)}});
+        if (!replies.is_array() || replies.size() != work.ranks.size())
+            throw BufferOwnershipUnknown("Missing KVCM rank receipts");
+        for (size_t index = 0; index < work.ranks.size(); ++index) {
+            const auto& rank  = work.ranks[index];
+            const auto& reply = replies.at(index);
+            if (reply.at("id") != id || reply.at("rank") != rank.participant)
+                throw BufferOwnershipUnknown("KVCM rank receipt belongs to another operation");
+            const bool                     safe   = reply.at("safe").get<bool>();
+            const bool                     failed = reply.at("failed").get<bool>();
+            rtp_llm::StoragePayloadReceipt receipt{
+                work.id, rank.participant, failed ? BTC_FAILED : BTC_SUCCESS, safe, {}};
+            if (!read && safe && !failed) {
+                try {
+                    const auto& written = reply.at("written");
+                    for (const auto& segment : rank.segments) {
+                        const auto& value = written.at(segment.spec);
+                        receipt.written.push_back({value.at(0).get<std::string>(), value.at(1).dump()});
+                    }
+                } catch (const Json::exception&) {
+                    receipt.result = BTC_FAILED;
+                    receipt.written.clear();
+                }
+            }
+            receive(std::move(receipt));
+        }
+        return true;
+    }
+    void shutdown() noexcept override {}
+
+private:
+    PayloadCallback callback_;
+    btc_operation   parent_;
+};
+
+class HostStorageDriver {
+public:
+    HostStorageDriver(Metadata& metadata, Json layout, PayloadCallback payload):
+        meta_(metadata),
+        payload_(payload),
+        verify_existing_(layout.at("verify_existing").get<bool>()),
+        transfer_budget_(layout.at("budget_ms").get<int64_t>()),
+        write_budget_(layout.at("write_budget_ms").get<int64_t>()) {
+        for (const auto& item : layout.at("specs"))
+            specs_[item.at(0).get<uint32_t>()].emplace_back(item.at(1).get<uint32_t>(), item.at(2).get<std::string>());
+    }
+
+    void execute(const btc_work& work, btc_storage_reply_fn reply, void* sink) {
+        if (work.kind == BTC_WORK_REMOTE_QUERY) {
+            Json rows = Json::array();
+            for (size_t i = 0; i < work.page_count; ++i) {
+                const auto& p = work.pages[i];
+                rows.push_back({p.position.group, sdkKey(p.key), hexKey(p.key)});
+            }
+            const auto                     found = meta_.describe(rows);
+            std::vector<btc_remote_object> objects;
+            for (const auto& entry : found) {
+                const auto& proof = entry.at(1).get_ref<const std::string&>();
+                objects.push_back({work.pages[entry.at(0).get<size_t>()].position, {proof.data(), proof.size()}});
+            }
+            reply(sink, BTC_SUCCESS, 1, objects.data(), objects.size());
+            return;
+        }
+        if (work.kind == BTC_WORK_REMOTE_TO_HOST) {
+            std::map<uint32_t, rtp_llm::RankStorageTransfer> ranks;
+            for (size_t i = 0; i < work.page_count; ++i) {
+                const auto& p     = work.pages[i];
+                const auto* begin = static_cast<const char*>(p.remote.data);
+                const auto  proof = Json::parse(begin, begin + p.remote.size);
+                if (proof.at(0) != p.position.group || proof.at(1) != hexKey(p.key) || p.target_count != 1)
+                    throw std::invalid_argument("KVCM read descriptor does not identify the bound Host page");
+                addSegments(ranks, p.position, p.target[0], proof.at(2), true);
+            }
+            auto result = dispatch(work, ranks, Clock::now() + transfer_budget_);
+            reply(sink, result.is_null() ? BTC_FAILED : BTC_SUCCESS, 1, nullptr, 0);
+            return;
+        }
+        throw std::invalid_argument("Unsupported KVCM Host query/read work");
+    }
+
+    void prepareWrite(const btc_work&             work,
+                      btc_storage_reply_fn        reply,
+                      void*                       sink,
+                      btc_storage_publication_v1& publication) {
+        auto  batch   = std::make_unique<std::vector<Metadata::Publication>>();
+        auto* records = batch.get();
+        publication   = {batch.release(),
+                         [](void* ctx, uint32_t publish) -> btc_result {
+                           try {
+                               return Metadata::finishPublications(
+                                          *static_cast<std::vector<Metadata::Publication>*>(ctx), publish) ?
+                                            BTC_SUCCESS :
+                                            BTC_FAILED;
+                           } catch (...) {
+                               return BTC_FAILED;
+                           }
+                       },
+                         [](void* ctx) { delete static_cast<std::vector<Metadata::Publication>*>(ctx); }};
+        bool success  = true;
+        for (size_t i = 0; i < work.page_count; ++i) {
+            const auto& p = work.pages[i];
+            if (p.source_count != 1)
+                throw std::invalid_argument("KVCM write requires one Host page");
+            const auto deadline = Clock::now() + write_budget_;
+            const bool prepared = meta_.prepareGroup(
+                p.position.group,
+                sdkKey(p.key),
+                verify_existing_,
+                [&](const Json& command) {
+                    if (command.at("op") == "digest")
+                        return sourceDigests(work.id, p);
+                    std::map<uint32_t, rtp_llm::RankStorageTransfer> ranks;
+                    addSegments(ranks, p.position, p.source[0], command.at("uris"), false);
+                    return dispatch(work, ranks, deadline);
+                },
+                *records);
+            success = success && prepared;
+        }
+        reply(sink, success ? BTC_SUCCESS : BTC_FAILED, 1, nullptr, 0);
+    }
+
+private:
+    static std::string hexKey(btc_bytes key) {
+        static constexpr char digits[] = "0123456789abcdef";
+        const auto*           bytes    = static_cast<const uint8_t*>(key.data);
+        std::string           output;
+        output.reserve(key.size * 2);
+        for (size_t i = 0; i < key.size; ++i) {
+            output.push_back(digits[bytes[i] >> 4]);
+            output.push_back(digits[bytes[i] & 15]);
+        }
+        return output;
+    }
+    static int64_t sdkKey(btc_bytes key) {
+        const auto* bytes = static_cast<const uint8_t*>(key.data);
+        uint64_t    bits  = 0;
+        for (size_t i = key.size > 8 ? key.size - 8 : 0; i < key.size; ++i)
+            bits = (bits << 8) | bytes[i];
+        int64_t index;
+        std::memcpy(&index, &bits, sizeof(index));
+        return index;
+    }
+
+    void addSegments(std::map<uint32_t, rtp_llm::RankStorageTransfer>& ranks,
+                     btc_position                                      position,
+                     btc_page                                          page,
+                     const Json&                                       locations,
+                     bool                                              read) {
+        for (const auto& [rank, name] : specs_.at(position.group)) {
+            if (!read && !locations.contains(name))
+                continue;  // StartWrite only allocated a subset.
+            std::string uri, verification;
+            if (read) {
+                uri          = locations.at(name).at(0).get<std::string>();
+                verification = locations.at(name).at(1).dump();
+            } else {
+                uri = locations.at(name).get<std::string>();
+            }
+            auto& command       = ranks[rank];
+            command.participant = rank;
+            command.segments.push_back({std::move(uri), name, {{name, position, page}}, std::move(verification)});
+        }
+    }
+
+    Json sourceDigests(btc_operation parent, const btc_work_page& item) {
+        const auto&              p = item.source[0];
+        std::map<uint32_t, Json> by_rank;
+        for (const auto& [rank, spec] : specs_.at(item.position.group))
+            by_rank[rank].push_back({item.position.group, {p.pool, p.slot, p.generation, p.hold}, spec});
+        Json ranks = Json::array();
+        for (const auto& [rank, entries] : by_rank)
+            ranks.push_back({rank, entries});
+        const Json id      = {parent.instance, ++transfer_sequence_};
+        const auto replies = Metadata::invokePayload(payload_,
+                                                     {{"op", "source_digest"},
+                                                      {"id", id},
+                                                      {"parent", {parent.instance, parent.operation}},
+                                                      {"budget_ms", transfer_budget_.count()},
+                                                      {"ranks", std::move(ranks)}});
+        if (replies.size() != by_rank.size())
+            throw BufferOwnershipUnknown("Missing KVCM source checksum receipt");
+        Json   digests  = Json::object();
+        size_t i        = 0;
+        bool   complete = true;
+        for (const auto& [rank, entries] : by_rank) {
+            const auto& reply = replies.at(i++);
+            if (reply.at("id") != id || reply.at("rank") != rank || !reply.at("safe").get<bool>())
+                throw BufferOwnershipUnknown("KVCM source checksum has no matching safe receipt");
+            if (reply.at("failed").get<bool>()) {
+                complete = false;
+            } else {
+                for (const auto& entry : entries) {
+                    const auto name = entry.at(2).get<std::string>();
+                    digests[name]   = reply.at("digests").at(name);
+                }
+            }
+        }
+        return complete ? digests : Json(nullptr);
+    }
+
+    Json dispatch(const btc_work&                                   work,
+                  std::map<uint32_t, rtp_llm::RankStorageTransfer>& ranks,
+                  Clock::time_point                                 deadline) {
+        rtp_llm::StorageTransfer transfer{{work.id.instance, ++transfer_sequence_}, work.kind, deadline, {}};
+        std::map<uint32_t, std::vector<std::string>> names;
+        for (auto& [id, rank] : ranks) {
+            for (const auto& segment : rank.segments)
+                names[id].push_back(segment.spec);
+            transfer.ranks.push_back(std::move(rank));
+        }
+        kvcm::WorkerPayloadProof proof;
+        Json                     written = Json::object();
+        size_t                   replies = 0;
+        auto executor   = rtp_llm::makeStorageTransferExecutor(std::make_shared<HostRankChannel>(payload_, work.id));
+        const bool sent = executor->submit(std::move(transfer), [&](rtp_llm::StoragePayloadReceipt receipt) {
+            ++replies;
+            proof.observe(receipt.safe, receipt.result == BTC_SUCCESS, receipt.result != BTC_SUCCESS);
+            for (size_t i = 0; i < receipt.written.size(); ++i) {
+                const auto& item                             = receipt.written[i];
+                const auto  digests                          = Json::parse(item.verification);
+                written[names.at(receipt.participant).at(i)] = Json::array({item.location, digests});
+            }
+        });
+        if (!sent)
+            return nullptr;
+        if (replies != ranks.size() || proof.result() == kvcm::WorkerPayloadProof::Result::UNKNOWN)
+            throw BufferOwnershipUnknown("KVCM Host transfer has unconfirmed participants");
+        return proof.result() == kvcm::WorkerPayloadProof::Result::SUCCESS ? written : Json(nullptr);
+    }
+
+    Metadata&                                                         meta_;
+    PayloadCallback                                                   payload_;
+    std::map<uint32_t, std::vector<std::pair<uint32_t, std::string>>> specs_;
+    bool                                                              verify_existing_;
+    Ms                                                                transfer_budget_, write_budget_;
+    uint64_t                                                          transfer_sequence_ = 0;
 };
 
 thread_local std::string last_error;
@@ -730,13 +1083,65 @@ BTC_KVCM_API int btc_kvcm_metadata(void* handle, const char* input, char** outpu
 BTC_KVCM_API int btc_kvcm_write_group(
     void* handle, int64_t group, int64_t key, int verify_existing, PayloadCallback payload) noexcept {
     return ffi<int>(
-        [&] { return static_cast<Metadata*>(handle)->writeGroup(group, key, verify_existing != 0, payload) ? 1 : 0; },
+        [&] {
+            std::vector<Metadata::Publication> publications;
+            bool                               ready = static_cast<Metadata*>(handle)->prepareGroup(
+                group,
+                key,
+                verify_existing != 0,
+                [&](const Json& request) { return Metadata::invokePayload(payload, request); },
+                publications);
+            return Metadata::finishPublications(publications, ready) ? 1 : 0;
+        },
         -1,
         -2);
 }
 
 BTC_KVCM_API void* btc_kvcm_create_transfer(void* base, size_t bytes, int fd) noexcept {
     return ffi<void*>([&] { return new HostTransfer(base, bytes, fd); }, nullptr, nullptr);
+}
+
+BTC_KVCM_API void* btc_kvcm_bind_driver(void*                  metadata,
+                                        const char*            layout,
+                                        PayloadCallback        payload,
+                                        btc_storage_driver_v1* driver) noexcept {
+    return ffi<void*>(
+        [&] {
+            auto config = Json::parse(layout);
+            auto owner  = std::make_unique<HostStorageDriver>(*static_cast<Metadata*>(metadata), config, payload);
+            *driver     = {1,
+                           owner.get(),
+                           [](void* context, const btc_work* work, btc_storage_reply_fn reply, void* sink) {
+                           try {
+                               static_cast<HostStorageDriver*>(context)->execute(*work, reply, sink);
+                           } catch (const BufferOwnershipUnknown&) {
+                               reply(sink, BTC_FAILED, 0, nullptr, 0);
+                           } catch (const std::exception&) {
+                               reply(sink, BTC_FAILED, 1, nullptr, 0);
+                           }
+                       },
+                           config.at("lookup_timeout_ms").get<uint64_t>(),
+                           [](void*                       context,
+                          const btc_work*             work,
+                          btc_storage_reply_fn        reply,
+                          void*                       sink,
+                          btc_storage_publication_v1* out) {
+                           try {
+                               static_cast<HostStorageDriver*>(context)->prepareWrite(*work, reply, sink, *out);
+                           } catch (const BufferOwnershipUnknown&) {
+                               reply(sink, BTC_FAILED, 0, nullptr, 0);
+                           } catch (...) {
+                               reply(sink, BTC_FAILED, 1, nullptr, 0);
+                           }
+                       }};
+            return owner.release();
+        },
+        nullptr,
+        nullptr);
+}
+
+BTC_KVCM_API void btc_kvcm_destroy_driver(void* driver) noexcept {
+    delete static_cast<HostStorageDriver*>(driver);
 }
 
 BTC_KVCM_API void btc_kvcm_destroy_transfer(void* handle) noexcept {
@@ -758,11 +1163,12 @@ BTC_KVCM_API int btc_kvcm_transfer(void* handle, const char* input, char** outpu
                 reply(output,
                       transfer.digests(command.at("offset").get<size_t>(),
                                        command.at("rank_bytes").get<std::vector<size_t>>()));
-            } else if (operation == "write") {
+            } else if (operation == "write" || operation == "write_receipt") {
                 reply(output,
                       transfer.write(command.at("uri").get<std::string>(),
                                      command.at("offset").get<size_t>(),
-                                     command.at("rank_bytes").get<std::vector<size_t>>()));
+                                     command.at("rank_bytes").get<std::vector<size_t>>(),
+                                     operation == "write_receipt"));
             } else {
                 throw std::invalid_argument("unknown BTC PACE transfer operation");
             }

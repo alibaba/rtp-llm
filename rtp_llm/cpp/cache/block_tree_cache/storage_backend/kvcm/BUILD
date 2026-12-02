@@ -29,7 +29,7 @@ cc_library(
 
 cc_library(
     name = "sdk_write_session",
-    hdrs = ["SdkWriteSession.h"],
+    hdrs = ["KVCMWriteTransaction.h", "SdkWriteSession.h"],
     visibility = ["//rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm:__subpackages__"],
     deps = [
         ":replica_proof",
@@ -52,8 +52,11 @@ cc_library(
 
 cc_library(
     name = "kvcm_storage_backend",
-    srcs = ["KVCMStorageBackend.cc"],
-    hdrs = ["KVCMStorageBackend.h"],
+    srcs = ["//rtp_llm/cpp/cache/block_tree_cache/integration/rtp_llm:RtpKVCMStorage.cc"],
+    hdrs = [
+        "//rtp_llm/cpp/cache/block_tree_cache/integration/rtp_llm:RtpKVCMStorage.h",
+        "//rtp_llm/cpp/cache/block_tree_cache/integration/rtp_llm:RtpStorageChannel.h",
+    ],
     copts = copts(),
     visibility = ["//visibility:public"],
     deps = [

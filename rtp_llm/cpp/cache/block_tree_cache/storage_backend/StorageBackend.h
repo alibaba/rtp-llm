@@ -18,7 +18,7 @@
 
 #include "rtp_llm/cpp/cache/BlockIndex.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeKey.h"
-#include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/StorageBackendExecutor.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/StorageTaskQueue.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferTypes.h"
 #include "rtp_llm/cpp/utils/ErrorCode.h"
 
@@ -216,22 +216,25 @@ public:
     };
     using Groups = std::unordered_map<std::string, GroupAccess>;
 
-    // An injected executor may be observed by its owner but belongs to only
+    // An injected queue may be observed by its owner but belongs to only
     // one backend; init rejects binding the same instance a second time.
-    explicit StorageBackend(std::shared_ptr<StorageBackendExecutor>        executor         = nullptr,
-                            std::shared_ptr<CacheObserver>                  metrics_reporter = nullptr,
-                            int64_t                                        world_rank       = -1,
-                            std::optional<std::chrono::milliseconds>       timeout          = std::chrono::seconds(10));
+    explicit StorageBackend(std::shared_ptr<StorageTaskQueue>        queue            = nullptr,
+                            std::shared_ptr<CacheObserver>           metrics_reporter = nullptr,
+                            int64_t                                  world_rank       = -1,
+                            std::optional<std::chrono::milliseconds> timeout          = std::chrono::seconds(10));
     virtual ~StorageBackend();
     // Atomic replacement allows attaching the cache reporter before or after init.
     void                        setStageMetricsReporter(std::shared_ptr<CacheObserver> reporter);
     virtual BlockTreeQueueSizes queueSizes() const {
-        return executor_ ? executor_->queueSizes() : BlockTreeQueueSizes{};
+        return queue_ ? queue_->queueSizes() : BlockTreeQueueSizes{};
     }
 
     // Initialization is single-attempt. A failed start may permanently stop
-    // an injected executor; create a fresh backend/executor to retry.
+    // an injected queue; create a fresh backend/queue to retry.
     bool init(Groups groups);
+    bool initializationAttempted() const noexcept {
+        return init_attempted_;
+    }
     // Runtime admission only. Disabling must not tear down clients or interrupt
     // a payload batch that rank 0 has already admitted.
     void setRemoteCacheEnabled(bool enabled) noexcept {
@@ -252,9 +255,13 @@ public:
     bool write(StorageWriteTask task, TransferDone done = {});
     // Must not be called from backend I/O or completion callbacks.
     void shutdown();
+    size_t pendingOperations() const;
+    void   waitForIoQueue() {
+        queue_->waitForIdle();
+    }
 
 protected:
-    using Task = StorageBackendExecutor::Task;
+    using Task            = StorageTaskQueue::Task;
     using MatchResult     = std::function<StorageMatchResult()>;
     using MatchCompletion = std::function<void(MatchResult)>;
     // The completion callable only checks results and updates local state; it
@@ -265,7 +272,6 @@ protected:
     using WriteResult     = std::function<void(bool on_worker)>;
     using WriteCompletion = std::function<void(WriteResult)>;
     using WritePinFilter  = std::function<void(const std::vector<size_t>&)>;
-    bool initializationAttempted() const noexcept { return init_attempted_; }
     // Match queries contain every possible group handle. Derived matchers use
     // this predicate for each candidate prefix; the core applies the same rule
     // before allocating read targets.
@@ -321,16 +327,16 @@ private:
                                         uint64_t              trace_id) const noexcept;
     void                     validateRequest(const StorageRequest& request, bool allow_null_blocks) const;
     void                     applyDeadline(StorageRequest& request) const;
-    std::optional<StorageBackendExecutor::Clock::time_point> deadline(const StorageRequest& request) const;
+    std::optional<StorageTaskQueue::Clock::time_point> deadline(const StorageRequest& request) const;
     bool                     expired(const StorageRequest& request) const;
-    bool                     dispatch(Operation                                                operation,
-                                      BlockTreeTaskClass                                       task_class,
-                                      bool                                                     run_inline = false,
-                                      std::optional<StorageBackendExecutor::Clock::time_point> io_deadline = std::nullopt);
+    bool                                               dispatch(Operation                                          operation,
+                                                                BlockTreeTaskClass                                 task_class,
+                                                                bool                                               run_inline = false,
+                                                                std::optional<StorageTaskQueue::Clock::time_point> io_deadline = std::nullopt);
     void                     taskFinished();
     std::atomic<bool>                              remote_cache_enabled_{true};
     Groups                                         groups_;
-    std::shared_ptr<StorageBackendExecutor>        executor_;
+    std::shared_ptr<StorageTaskQueue>                  queue_;
     std::shared_ptr<CacheObserver>                  stage_metrics_reporter_;
     std::atomic<bool>                              stage_metrics_enabled_{false};
     const int64_t                                  world_rank_;
@@ -338,7 +344,7 @@ private:
     bool                                           init_attempted_{false};
     bool                                           initialized_{false};
 
-    std::mutex              lifecycle_mutex_;
+    mutable std::mutex      lifecycle_mutex_;
     std::condition_variable lifecycle_cv_;
     Lifecycle               lifecycle_{Lifecycle::CREATED};
     size_t                  in_flight_{0};

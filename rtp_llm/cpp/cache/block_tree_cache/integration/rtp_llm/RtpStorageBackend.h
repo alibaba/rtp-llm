@@ -11,28 +11,24 @@ namespace rtp_llm {
 
 // Native storage drivers may resolve CUDA buffers and register an entire
 // device pool at startup. The common backend only sees page holds and policy.
-class RtpStorageBackend: public StorageBackend {
+class RtpStorageLayout {
 public:
-    using StorageBackend::StorageBackend;
+    virtual ~RtpStorageLayout() = default;
     using PoolsByTag     = std::unordered_map<std::string, DeviceBlockPoolPtr>;
     using BufferResolver = std::function<std::vector<BlockInfo>(int layer_id, const std::string&, int block_id)>;
-
-    bool init(std::shared_ptr<const CacheTopology> topology, PoolsByTag pools, BufferResolver resolver) {
-        return initEngine(*this, std::move(topology), std::move(pools), std::move(resolver));
-    }
 
     static bool initEngine(StorageBackend&                      backend,
                            std::shared_ptr<const CacheTopology> topology,
                            PoolsByTag                           pools,
                            BufferResolver                       resolver) {
-        auto* native = dynamic_cast<RtpStorageBackend*>(&backend);
-        if (native && native->initializationAttempted()) {
+        auto* native = dynamic_cast<RtpStorageLayout*>(&backend);
+        if (native && backend.initializationAttempted()) {
             return false;
         }
         if (!topology || !resolver || pools.size() != topology->groups().size()) {
             throw std::invalid_argument("RTP storage requires one pool per topology group and a buffer resolver");
         }
-        Groups                                groups;
+        StorageBackend::Groups                 groups;
         std::unordered_set<const IBlockPool*> seen;
         for (const auto& [tag, pool] : pools) {
             (void)topology->group(tag);
@@ -40,7 +36,7 @@ public:
                 throw std::invalid_argument("RTP storage group has a null or shared device pool: " + tag);
             }
             groups.emplace(tag,
-                           GroupAccess{
+                           StorageBackend::GroupAccess{
                                {pool, [pool](BlockIdxType block) { return pool->pinForStorageIo(block); }},
                                {},
                                [topology, tag](size_t index, size_t matched) {
@@ -80,6 +76,14 @@ private:
     std::shared_ptr<const CacheTopology> topology_;
     PoolsByTag                           pools_;
     BufferResolver                       resolver_;
+};
+
+class RtpStorageBackend: public StorageBackend, public RtpStorageLayout {
+public:
+    using StorageBackend::StorageBackend;
+    bool init(std::shared_ptr<const CacheTopology> topology, PoolsByTag pools, BufferResolver resolver) {
+        return initEngine(*this, std::move(topology), std::move(pools), std::move(resolver));
+    }
 };
 
 }  // namespace rtp_llm

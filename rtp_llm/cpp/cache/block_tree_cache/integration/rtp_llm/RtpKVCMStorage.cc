@@ -1,4 +1,7 @@
-#include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/KVCMStorageBackend.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/integration/rtp_llm/RtpKVCMStorage.h"
+
+#include "rtp_llm/cpp/cache/block_tree_cache/integration/rtp_llm/RtpStorageChannel.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/KVCMWriteTransaction.h"
 
 #include <algorithm>
 #include <array>
@@ -125,7 +128,7 @@ void appendHostCacheMatch(const Match& host, RemoteHostCacheMatchPB& output) {
 
 }  // namespace
 
-class KVCMStorageBackend::Impl: public std::enable_shared_from_this<Impl> {
+class RtpKVCMStorage::Impl: public std::enable_shared_from_this<Impl> {
 public:
     using ActualUriGather = std::vector<std::vector<kv_cache_manager::LocationSpecUnit*>>;
     using PayloadResult   = BroadcastResult<FunctionRequestPB, FunctionResponsePB>;
@@ -181,49 +184,46 @@ public:
     };
     using PayloadTracePtr = std::shared_ptr<PayloadTrace>;
 
-    void prepareRecovery(const StorageRequest& request, const std::vector<FunctionRequestPB>& requests,
-                         PayloadTrace& trace) const {
+    void prepareRecovery(const StorageRequest& request, const StorageTransfer& transfer, PayloadTrace& trace,
+                         std::vector<TransferTargetBlock>& targets) const {
         FrozenTask::ExecutionInfo execution;
-        const bool read      = requests.front().remote_request().op() == REMOTE_OPERATION_READ;
-        execution.trace_id   = requests.front().remote_request().trace_id();
+        const bool                read = transfer.direction == BTC_WORK_REMOTE_TO_DEVICE;
+        execution.trace_id             = trace.id;
         execution.operation  = read ? "read" : "write";
         execution.request_id = request.request_id;
-        execution.remote     = broadcast_manager_ != nullptr;
+        execution.remote               = broadcast_ != nullptr;
         if (request.transfer_task) {
             execution.workflow_id     = request.transfer_task->workflowId();
             execution.parent_trace_id = request.transfer_task->traceId();
         }
-        if (broadcast_manager_) {
-            const auto& addresses = broadcast_manager_->workerAddresses();
+        if (broadcast_) {
+            const auto& addresses = broadcast_->addresses();
             for (size_t rank = 0; rank < addresses.size(); ++rank)
                 execution.expected_peers.push_back({rank, addresses[rank]});
         } else {
             execution.expected_peers.push_back({0, "local"});
         }
         execution.expected_rank_count = execution.expected_peers.size();
-        for (size_t rank = 0; rank < requests.size(); ++rank) {
-            const auto& remote      = requests[rank].remote_request();
-            size_t      block_index = 0;
-            for (int uri = 0; uri < remote.uris_size(); ++uri) {
-                const size_t count = remote.uri_block_counts().empty() ? 1 : remote.uri_block_counts(uri);
-                for (size_t member = 0; member < count; ++member, ++block_index) {
-                    const auto&                tag  = remote.group_tags(static_cast<int>(block_index));
-                    const auto&                pool = pools_by_tag_.at(tag);
+        for (const auto& rank : transfer.ranks) {
+            size_t index = 0;
+            for (const auto& segment : rank.segments) {
+                for (size_t member = 0; member < segment.pages.size(); ++member, ++index) {
+                    const auto&                ref = segment.pages[member];
                     FrozenTask::DescriptorInfo descriptor;
-                    descriptor.path_index  = block_index;
+                    descriptor.path_index  = index;
                     descriptor.source_tier = read ? Tier::REMOTE : Tier::DEVICE;
                     descriptor.target_tier = read ? Tier::DEVICE : Tier::REMOTE;
-                    descriptor.rank        = rank;
-                    descriptor.group_tag   = tag;
+                    descriptor.rank        = rank.participant;
+                    descriptor.group_tag   = ref.tag;
                     auto& device = read ? descriptor.targets : descriptor.sources;
-                    device.push_back({pool, remote.block_ids(static_cast<int>(block_index)), member});
+                    device.push_back({pools_by_tag_.at(ref.tag), static_cast<BlockIdxType>(ref.page.slot), member});
                     if (read) {
-                        descriptor.source_uri = remote.uris(uri);
+                        descriptor.source_uri = segment.location;
+                        targets.push_back({pools_by_tag_.at(ref.tag), static_cast<BlockIdxType>(ref.page.slot)});
                     }
                     execution.descriptors.push_back(std::move(descriptor));
                 }
             }
-            RTP_LLM_CHECK(block_index == static_cast<size_t>(remote.block_ids_size()));
         }
         trace.diagnostics = std::make_shared<TransferExecutionDiagnostics>();
         trace.diagnostics->trace_id = execution.trace_id;
@@ -240,18 +240,18 @@ public:
         trace.recovery = std::make_shared<FrozenTask>(FrozenTask::prepare(std::move(execution)), std::move(unknown));
     }
 
-    PayloadTracePtr registerPayload(const StorageRequest& request, const std::vector<FunctionRequestPB>& requests) {
-        const auto& remote = requests.front().remote_request();
+    PayloadTracePtr registerPayload(const StorageRequest& request, const StorageTransfer& transfer,
+                                    const std::string& trace_id) {
         auto trace = std::make_shared<PayloadTrace>();
-        trace->id = remote.trace_id();
-        prepareRecovery(request, requests, *trace);
+        trace->id = trace_id;
+        std::vector<TransferTargetBlock> targets;
+        prepareRecovery(request, transfer, *trace, targets);
         // The receipt and reclaimer share ownership of the physical holds.
         BlockTreeReclaimer::TargetCustody custody{[task = trace->recovery] { task->freeze(); },
                                                   [task = trace->recovery] { task->unfreeze(); }};
         const TransferCompletionKey key{trace->id, TransferCompletionKey::LegacyWireField::KVCM_TRACE_ID};
-        const auto ranks = broadcast_manager_ ? broadcast_manager_->workerNum() : 1;
-        auto targets = remote.op() == REMOTE_OPERATION_READ ? readTargets(requests) : std::vector<TransferTargetBlock>{};
-        RTP_LLM_CHECK(reclaimer_->registerTask(key, {broadcast_manager_ != nullptr, ranks}, std::move(targets), "kvcm",
+        const auto ranks = broadcast_ ? broadcast_->workerNum() : 1;
+        RTP_LLM_CHECK(reclaimer_->registerTask(key, {broadcast_ != nullptr, ranks}, std::move(targets), "kvcm",
                                                std::move(custody)));
         return trace;
     }
@@ -282,25 +282,13 @@ public:
         std::terminate();
     }
 
-    std::vector<TransferTargetBlock> readTargets(const std::vector<FunctionRequestPB>& requests) const {
-        std::vector<TransferTargetBlock> targets;
-        for (const auto& request : requests) {
-            const auto& remote = request.remote_request();
-            RTP_LLM_CHECK(remote.group_tags_size() == remote.block_ids_size());
-            for (int index = 0; index < remote.block_ids_size(); ++index) {
-                targets.push_back({pools_by_tag_.at(remote.group_tags(index)), remote.block_ids(index)});
-            }
-        }
-        return targets;
-    }
-
     enum class TransferResult {
         SUCCESS,
         FAILED,
         TIMEOUT
     };
 
-    Impl(const KVCMStorageBackend&                      backend,
+    Impl(const RtpKVCMStorage&                      backend,
          const CacheConfig&                         cache_config,
          const KVCacheConfig&                       kv_cache_config,
          const RuntimeConfig&                       runtime_config,
@@ -316,7 +304,7 @@ public:
         runtime_config_(runtime_config),
         parallelism_config_(parallelism_config),
         sp_config_(sp_config),
-        broadcast_manager_(std::move(broadcast_manager)),
+        broadcast_(broadcast_manager ? std::make_unique<RtpStorageBroadcast>(std::move(broadcast_manager)) : nullptr),
         metrics_reporter_(std::move(metrics_reporter)),
         client_wrapper_(std::move(client_wrapper)),
         gdr_enabled_(gdr_enabled) {}
@@ -335,14 +323,14 @@ public:
     }
 
     bool init(const CacheTopology&                                                topology,
-              RtpStorageBackend::BufferResolver                                      buffer_resolver,
+              RtpStorageLayout::BufferResolver                                      buffer_resolver,
               const std::function<const DeviceBlockPoolPtr&(const std::string&)>& pool_resolver) {
         if (!reclaimer_) {
             RTP_LLM_LOG_ERROR("BlockTree KVCM storage backend requires a reclaimer");
             return false;
         }
         RTP_LLM_LOG_INFO("start init BlockTree KVCM storage backend");
-        if (parallelism_config_.tp_rank == 0 && parallelism_config_.tp_size > 1 && !broadcast_manager_) {
+        if (parallelism_config_.tp_rank == 0 && parallelism_config_.tp_size > 1 && !broadcast_) {
             RTP_LLM_LOG_ERROR("BlockTree KVCM rank 0 requires a broadcast manager for tp_size=%ld",
                               parallelism_config_.tp_size);
             return false;
@@ -516,7 +504,7 @@ public:
             const auto workers  = kv_cache_config_.kvcm_storage_thread_num;
             local_payload_pool_ = std::make_unique<BlockTreeTaskPool>(workers, capacity, "remote_read");
             rank_write_pool_    = std::make_unique<BlockTreeTaskPool>(workers, capacity, "remote_write");
-        } else if (parallelism_config_.tp_size == 1 && !broadcast_manager_) {
+        } else if (parallelism_config_.tp_size == 1 && !broadcast_) {
             local_payload_pool_ = std::make_unique<BlockTreeTaskPool>(
                 kv_cache_config_.kvcm_asyncwrapper_thread_num, capacity, "remote_payload");
         }
@@ -646,34 +634,24 @@ public:
         return {request.local_matched_blocks_num + locations_view.size(), std::move(meta)};
     }
 
-    bool usesAsyncPayload(const StorageRequest&, bool) const noexcept {
-        return true;
-    }
-
     bool readAsync(const StorageRequest&                           request,
                    const std::shared_ptr<StorageBackendMatchMeta>& match_meta,
-                   ReadCompletion                                  done) {
-        read(request, match_meta, std::move(done));
-        return true;
-    }
-
-    void read(const StorageRequest&                           request,
-              const std::shared_ptr<StorageBackendMatchMeta>& match_meta,
-              ReadCompletion                                  done = {}) {
+                   ReadReady                                       done) {
         bool               source_may_be_touched = false;
-        PayloadTracePtr read_trace;
+        PayloadTracePtr coordinated;
         try {
-            readTransaction(request, match_meta, source_may_be_touched, std::move(done), read_trace);
+            readTransaction(request, match_meta, source_may_be_touched, std::move(done), coordinated);
+            return true;
         } catch (...) {
-            rethrowReadPayloadFailure(source_may_be_touched, read_trace);
+            rethrowReadPayloadFailure(source_may_be_touched, coordinated);
         }
     }
 
     void readTransaction(const StorageRequest&                           request,
                          const std::shared_ptr<StorageBackendMatchMeta>& match_meta,
                          bool&                                           source_may_be_touched,
-                         ReadCompletion                                  done,
-                         PayloadTracePtr&                                 read_trace) {
+                         ReadReady                                       done,
+                         PayloadTracePtr&                          coordinated) {
         RTP_LLM_CHECK_WITH_INFO(parallelism_config_.tp_rank == 0,
                                 "KVCM metadata read must run on tp rank 0, got %ld",
                                 parallelism_config_.tp_rank);
@@ -723,32 +701,16 @@ public:
                                 locations_view.size(),
                                 remote_blocks);
 
-        std::vector<FunctionRequestPB> requests(static_cast<size_t>(parallelism_config_.tp_size));
-        const auto&                    spec_info = group_policy_->spec_info_map();
-        const std::string trace_id = request.payload_trace_id.empty()
-            ? nextTraceId("read", read_trace_sequence_) : request.payload_trace_id;
-        initializeRequests(requests, REMOTE_OPERATION_READ, trace_id);
-        for (size_t location_idx = 0; location_idx < locations_view.size(); ++location_idx) {
-            const size_t key_idx = request.local_matched_blocks_num + location_idx;
-            for (const auto& location_spec : locations_view[location_idx]) {
-                const auto        info = spec_info.find(location_spec.spec_name);
-                const std::string spec_name(location_spec.spec_name);
-                RTP_LLM_CHECK_WITH_INFO(info != spec_info.end(), "KVCM read has unknown spec [%s]", spec_name.c_str());
-                auto* remote = requests.at(static_cast<size_t>(info->second.tp_rank)).mutable_remote_request();
-                remote->add_uris(std::string(location_spec.uri));
-                if (merge_full_specs_)
-                    remote->add_uri_block_counts(info->second.group_ids.size());
-                for (const auto group_id : info->second.group_ids) {
-                    const auto& group  = group_policy_->groups().at(group_id);
-                    const auto* handle = findHandle(request.handles[key_idx], group.tag);
-                    RTP_LLM_CHECK_WITH_INFO(handle != nullptr,
-                                            "KVCM read has no destination for key=%zu tag=%s",
-                                            key_idx,
-                                            group.tag.c_str());
-                    remote->add_group_tags(group.tag);
-                    remote->add_block_ids(handle->block);
-                }
-            }
+        auto       transfer = makeTransfer(request, BTC_WORK_REMOTE_TO_DEVICE);
+        const auto trace_id =
+            request.payload_trace_id.empty() ? nextTraceId("read", read_trace_sequence_) : request.payload_trace_id;
+        for (size_t row = 0; row < locations_view.size(); ++row) {
+            for (const auto& spec : locations_view[row])
+                addSegment(transfer,
+                           request,
+                           request.local_matched_blocks_num + row,
+                           std::string(spec.spec_name),
+                           std::string(spec.uri));
         }
         if (!backend_.remoteCacheEnabled()) {
             reportRemoteCacheSkipped("read");
@@ -758,66 +720,63 @@ public:
         }
         // Capture the exact selected request targets, before any rank can
         // start. Ordinary StorageRequest pins remain held through settlement.
-        read_trace = registerPayload(request, requests);
-        if (done) {
-            auto prepare_completion = [&](auto collect) {
-                Task finish = [this,
-                               collect = std::move(collect),
-                               read_trace,
-                               deadline = request.transfer_task->deadline(),
-                               collector,
-                               start,
-                               tokens = remote_blocks * topology_->groups().front().cacheKeyTokenStride()]() mutable {
-                    bool                                   sdk_failed = false;
-                    block_tree_cache_detail::ScopeRollback report([&] {
-                        collector.remote_read_task_cost_time_us = elapsedTimeUs(start);
-                        reportRemoteMetrics<RtpLLMRemoteCacheReadMetrics>(collector);
-                        if (collector.remote_read_fail_qps && sdk_failed)
-                            reportSdkFailure("read");
-                    });
-                    bool                                   unknown = true;
-                    try {
-                        (void)collect(unknown, sdk_failed);
-                        if (Clock::now() >= deadline) {
-                            throw StorageOperationBufferSafeFailure("KVCM task deadline exceeded: after read");
-                        }
-                        collector.remote_read_token_num = static_cast<int64_t>(tokens);
-                        collector.remote_read_fail_qps  = false;
-                        reclaimer_->unregisterTask(read_trace->id);
-                    } catch (...) {
-                        rethrowReadPayloadFailure(unknown, read_trace);
-                    }
+        coordinated = registerPayload(request, transfer, trace_id);
+        struct ReadResult {
+            RtpLLMRemoteCacheReadMetricsCollector collector;
+            bool                                  unknown    = true;
+            bool                                  sdk_failed = false;
+        };
+        auto result             = std::make_shared<ReadResult>(ReadResult{collector});
+        auto prepare_completion = [&](auto collect) {
+            ReadSettlement settlement;
+            settlement.collect =
+                [result, collect = std::move(collect), deadline = request.transfer_task->deadline()]() mutable {
+                    (void)collect(result->unknown, result->sdk_failed);
+                    if (Clock::now() >= deadline)
+                        throw StorageOperationBufferSafeFailure("KVCM task deadline exceeded: after read");
                 };
-                return [done = std::move(done), finish = std::move(finish)]() mutable { done(std::move(finish)); };
+            settlement.delivered =
+                [this, result, coordinated, tokens = remote_blocks * topology_->groups().front().cacheKeyTokenStride()] {
+                    result->collector.remote_read_token_num = static_cast<int64_t>(tokens);
+                    result->collector.remote_read_fail_qps  = false;
+                    if (coordinated)
+                        reclaimer_->unregisterTask(coordinated->id);
+                };
+            settlement.fail = [this, result, coordinated] { rethrowReadPayloadFailure(result->unknown, coordinated); };
+            settlement.finished = [this, result, start] {
+                result->collector.remote_read_task_cost_time_us = elapsedTimeUs(start);
+                reportRemoteMetrics<RtpLLMRemoteCacheReadMetrics>(result->collector);
+                if (result->collector.remote_read_fail_qps && result->sdk_failed)
+                    reportSdkFailure("read");
             };
-            dispatchPayloadAsync(requests, request, source_may_be_touched, prepare_completion, read_trace);
-            report.dismiss();
-            return;
-        }
-        (void)dispatchRequests(requests, request, source_may_be_touched, sdk_failed, nullptr, read_trace);
-        source_may_be_touched = false;
-        (void)remainingTimeout(request, "after read");
-        // A canonical CP key already covers every shard. Do not multiply this
-        // logical token count by the number of TP ranks or payload groups.
-        collector.remote_read_token_num =
-            static_cast<int64_t>(remote_blocks * topology_->groups().front().cacheKeyTokenStride());
-        collector.remote_read_fail_qps = false;
-        reclaimer_->unregisterTask(read_trace->id);
+            return [done = std::move(done), s = std::move(settlement)]() mutable { done(std::move(s)); };
+        };
+        submitPayload(std::move(transfer),
+                      REMOTE_OPERATION_READ,
+                      trace_id,
+                      request,
+                      source_may_be_touched,
+                      prepare_completion,
+                      coordinated);
+        report.dismiss();
     }
 
     struct WritePublication {
-        kvcm::SdkWriteSession                 session;
+        std::vector<StoragePayloadReceipt>     responses;
+        bool                                   touched    = true;
+        bool                                   sdk_failed = false;
+        kvcm::KVCMWriteTransaction             transaction;
         ActualUriGather                        actual_uris;
         RtpLLMRemoteCacheWriteMetricsCollector collector;
     };
 
-    bool write(const StorageRequest& request, WriteCompletion done = {}, WritePinFilter retain_pins = {}) {
+    bool write(const StorageRequest& request, WriteReady done, WritePinFilter retain_pins) {
         bool source_may_be_touched = false;
-        PayloadTracePtr write_trace;
+        PayloadTracePtr coordinated;
         try {
-            return writeTransaction(request, source_may_be_touched, std::move(done), std::move(retain_pins), write_trace);
+            return writeTransaction(request, source_may_be_touched, std::move(done), std::move(retain_pins), coordinated);
         } catch (...) {
-            rethrowWritePayloadFailure(source_may_be_touched, write_trace);
+            rethrowWritePayloadFailure(source_may_be_touched, coordinated);
         }
     }
 
@@ -863,11 +822,11 @@ public:
         }
     }
 
-    bool writeTransaction(const StorageRequest& request,
-                          bool&                 source_may_be_touched,
-                          WriteCompletion       done,
-                          WritePinFilter        retain_pins,
-                          PayloadTracePtr&      write_trace) {
+    bool writeTransaction(const StorageRequest&  request,
+                          bool&                  source_may_be_touched,
+                          WriteReady             done,
+                          WritePinFilter         retain_pins,
+                          PayloadTracePtr& coordinated) {
         if (!backend_.remoteCacheEnabled()) {
             reportRemoteCacheSkipped("write");
             return false;
@@ -880,11 +839,8 @@ public:
         if (valid_keys_size == 0) {
             return false;
         }
-        const bool                             defer       = static_cast<bool>(done);
-        auto                                   async_write = defer ? std::make_shared<WritePublication>() : nullptr;
-        WritePublication                       local;
-        auto&                                  publication = defer ? *async_write : local;
-        auto&                                  collector   = publication.collector;
+        auto                                   publication = std::make_shared<WritePublication>();
+        auto&                                  collector   = publication->collector;
         bool                                   sdk_failed  = false;
         const auto                             start       = Clock::now();
         block_tree_cache_detail::ScopeRollback report([&] {
@@ -900,90 +856,50 @@ public:
         const std::string trace_id = request.payload_trace_id.empty()
             ? nextTraceId("write", write_trace_sequence_) : request.payload_trace_id;
         (void)remainingTimeout(request, "before StartWrite");
-        auto [success, allocation] = [&] {
+        auto allocate = [&] {
             const auto                             stage_start = Clock::now();
             block_tree_cache_detail::ScopeRollback timer(
                 [&] { collector.remote_get_write_location_time_us = elapsedTimeUs(stage_start); });
             // The server interprets 0 as one readable replica.
-            return client_wrapper_->getWriteLocation("",
-                                                     trace_id,
-                                                     keys,
-                                                     /*tokens=*/{},
-                                                     location_spec_group_names,
-                                                     /*write_timeout_seconds=*/300,
-                                                     /*min_replica_count=*/0);
-        }();
-        RTP_LLM_CHECK_WITH_INFO(success, "KVCM StartWrite failed");
-        publication.session  = kvcm::SdkWriteSession(std::move(allocation));
-        auto& write_location = publication.session.location();
-        static const kv_cache_manager::Locations empty_locations;
-        try {
-            std::vector<FunctionRequestPB> requests(static_cast<size_t>(parallelism_config_.tp_size));
-            auto&                          actual_uri_gather = publication.actual_uris;
-            actual_uri_gather.resize(requests.size());
-            initializeRequests(requests,
-                               request.positional_replicas ? REMOTE_OPERATION_TRACKED_WRITE : REMOTE_OPERATION_WRITE,
-                               trace_id);
-            const auto key_indices = publication.session.allocatedKeys(valid_keys_size);
-            if (retain_pins)
-                retain_pins(key_indices);
-            if (write_location.locations.empty()) {
-                if (!write_location.write_session_id.empty()) {
-                    // The server can create an empty, short-lived session when
-                    // every key already has enough replicas. Close it normally.
-                    publication.session.finish(
-                        kvcm::WorkerPayloadProof::Result::BUFFER_SAFE_FAILURE,
-                        [&] { (void)remainingTimeout(request, "before empty FinishWrite"); },
-                        [&](const std::string& session, bool) {
-                            const auto stage_start = Clock::now();
-                            block_tree_cache_detail::ScopeRollback timer(
-                                [&] { collector.remote_finish_write_time_us += elapsedTimeUs(stage_start); });
-                            try {
-                                if (client_wrapper_->finishWrite("",
-                                                                 nextTraceId("finish_write", finish_write_trace_sequence_),
-                                                                 session,
-                                                                 kv_cache_manager::BlockMaskOffset{0},
-                                                                 empty_locations)) {
-                                    return;
-                                }
-                            } catch (...) {
-                            }
-                            RTP_LLM_LOG_WARNING("KVCM failed to close empty write session [%s]", session.c_str());
-                        },
-                        [] { return false; });
-                }
-                // Keep the legacy task QPS, but report no payload blocks or
-                // transfer time when all keys already have enough replicas.
-                confirmReplicaWrite(request);
-                collector.remote_write_fail_qps = false;
-                return false;
-            }
-            const auto& spec_info = group_policy_->spec_info_map();
-            for (size_t location_idx = 0; location_idx < write_location.locations.size(); ++location_idx) {
-                const size_t key_idx = key_indices[location_idx];
-                for (auto& location_spec : write_location.locations[location_idx]) {
-                    const auto info = spec_info.find(location_spec.spec_name);
-                    RTP_LLM_CHECK_WITH_INFO(
-                        info != spec_info.end(), "KVCM write has unknown spec [%s]", location_spec.spec_name.c_str());
-                    const size_t rank   = static_cast<size_t>(info->second.tp_rank);
-                    auto*        remote = requests.at(rank).mutable_remote_request();
-                    remote->add_uris(location_spec.uri);
-                    if (merge_full_specs_)
-                        remote->add_uri_block_counts(info->second.group_ids.size());
-                    for (const auto group_id : info->second.group_ids) {
-                        const auto&               group  = group_policy_->groups().at(group_id);
-                        const StorageBlockHandle* handle = findHandle(request.handles[key_idx], group.tag);
-                        RTP_LLM_CHECK_WITH_INFO(handle != nullptr,
-                                                "KVCM write has no source handle for key=%zu tag=%s",
-                                                key_idx,
-                                                group.tag.c_str());
-                        remote->add_group_tags(group.tag);
-                        remote->add_block_ids(handle->block);
-                    }
-                    actual_uri_gather[rank].push_back(&location_spec);
+            auto [success, allocation] = client_wrapper_->getWriteLocation("",
+                                                                           trace_id,
+                                                                           keys,
+                                                                           /*tokens=*/{},
+                                                                           location_spec_group_names,
+                                                                           /*write_timeout_seconds=*/300,
+                                                                           /*min_replica_count=*/0);
+            RTP_LLM_CHECK_WITH_INFO(success, "KVCM StartWrite failed");
+            return std::move(allocation);
+        };
+        auto close_empty = [&](const std::string& id) {
+            const auto                             close_start = Clock::now();
+            block_tree_cache_detail::ScopeRollback timer(
+                [&] { collector.remote_finish_write_time_us += elapsedTimeUs(close_start); });
+            try {
+                if (client_wrapper_->finishWrite("",
+                                                 nextTraceId("finish_write", finish_write_trace_sequence_),
+                                                 id,
+                                                 kv_cache_manager::BlockMaskOffset{0},
+                                                 {}))
+                    return;
+            } catch (...) {}
+            RTP_LLM_LOG_WARNING("KVCM failed to close empty write session [%s]", id.c_str());
+        };
+        auto existing = [&] {
+            confirmReplicaWrite(request);
+            collector.remote_write_fail_qps = false;
+            return kvcm::WriteSubmission::SETTLED;
+        };
+        auto dispatch = [&](const std::vector<size_t>& key_indices, kv_cache_manager::Locations& locations) {
+            auto  transfer    = makeTransfer(request, BTC_WORK_DEVICE_TO_REMOTE);
+            auto& actual_uris = publication->actual_uris;
+            actual_uris.resize(transfer.ranks.size());
+            for (size_t row = 0; row < locations.size(); ++row) {
+                for (auto& spec : locations[row]) {
+                    auto rank = addSegment(transfer, request, key_indices[row], spec.spec_name, spec.uri);
+                    actual_uris[rank].push_back(&spec);
                 }
             }
-
             const auto                             broadcast_start = Clock::now();
             block_tree_cache_detail::ScopeRollback broadcast_timer(
                 [&] { collector.remote_write_broadcast_time_us = elapsedTimeUs(broadcast_start); });
@@ -992,80 +908,92 @@ public:
                 throw StorageOperationBufferSafeFailure("remote cache disabled by KVCM before write submission");
             }
             (void)remainingTimeout(request, "before write dispatch");
-            if (tracksPayload(requests.front().remote_request()))
-                write_trace = registerPayload(request, requests);
-            if (defer) {
-                auto prepare_completion = [&](auto collect) {
-                    WriteResult finish =
-                        [this, async_write, collect = std::move(collect), &request, start, write_trace](bool on_worker) {
-                            auto&                                  write      = *async_write;
-                            bool                                   sdk_failed = false;
-                            block_tree_cache_detail::ScopeRollback report([&] {
-                                write.collector.remote_write_task_cost_time_us = elapsedTimeUs(start);
-                                reportRemoteMetrics<RtpLLMRemoteCacheWriteMetrics>(write.collector);
-                                if (write.collector.remote_write_fail_qps && sdk_failed)
-                                    reportSdkFailure("write");
-                            });
-                            bool                                   touched = true;
-                            try {
-                                auto responses = collect(touched, sdk_failed);
-                                if (!on_worker)
-                                    std::rethrow_exception(buffer_safe_failure_);
-                                publishWrite(request, write, responses);
-                                if (write_trace)
-                                    reclaimer_->unregisterTask(write_trace->id);
-                            } catch (...) {
-                                settleFailedWrite(write, touched, on_worker, write_trace);
-                                rethrowWritePayloadFailure(touched, write_trace);
-                            }
-                        };
-                    return
-                        [async_write, broadcast_start, done = std::move(done), finish = std::move(finish)]() mutable {
-                            async_write->collector.remote_write_broadcast_time_us = elapsedTimeUs(broadcast_start);
-                            done(std::move(finish));
-                        };
-                };
-                dispatchPayloadAsync(requests, request, source_may_be_touched, prepare_completion, write_trace);
-                broadcast_timer.dismiss();
-                report.dismiss();
-                return true;
+            if (request.positional_replicas) {
+                coordinated = registerPayload(request, transfer, trace_id);
             }
-            auto responses = dispatchRequests(requests, request, source_may_be_touched, sdk_failed, nullptr, write_trace);
-            source_may_be_touched = false;
-            publishWrite(request, publication, responses);
-            if (write_trace)
-                reclaimer_->unregisterTask(write_trace->id);
-            return false;
-        } catch (...) {
-            settleFailedWrite(publication, source_may_be_touched, true, write_trace);
-            throw;
-        }
+            auto prepare_completion = [&](auto collect) {
+                WriteSettlement settlement;
+                settlement.collect = [publication, collect = std::move(collect)]() mutable {
+                    publication->responses = collect(publication->touched, publication->sdk_failed);
+                };
+                settlement.publish = [this, &request, publication, coordinated] {
+                    publishWrite(request, *publication, publication->responses);
+                    if (coordinated)
+                        reclaimer_->unregisterTask(coordinated->id);
+                };
+                settlement.abort = [this, publication] {
+                    abortUnfinishedWrite(
+                        publication->transaction.session(), publication->touched, publication->collector);
+                };
+                settlement.fail = [this, publication, coordinated](bool on_worker) {
+                    settleWriteCustody(publication->touched || !on_worker, coordinated);
+                    rethrowWritePayloadFailure(publication->touched, coordinated);
+                };
+                settlement.finished = [this, publication, start] {
+                    auto& metrics                          = publication->collector;
+                    metrics.remote_write_task_cost_time_us = elapsedTimeUs(start);
+                    reportRemoteMetrics<RtpLLMRemoteCacheWriteMetrics>(metrics);
+                    if (metrics.remote_write_fail_qps && publication->sdk_failed)
+                        reportSdkFailure("write");
+                };
+                return [publication, broadcast_start, done = std::move(done), s = std::move(settlement)]() mutable {
+                    publication->collector.remote_write_broadcast_time_us = elapsedTimeUs(broadcast_start);
+                    done(std::move(s));
+                };
+            };
+            submitPayload(std::move(transfer),
+                          request.positional_replicas ? REMOTE_OPERATION_TRACKED_WRITE : REMOTE_OPERATION_WRITE,
+                          trace_id,
+                          request,
+                          source_may_be_touched,
+                          prepare_completion,
+                          coordinated);
+            broadcast_timer.dismiss();
+            report.dismiss();
+            return kvcm::WriteSubmission::DEFERRED;
+        };
+        return publication->transaction.run(
+                   valid_keys_size,
+                   allocate,
+                   [&](const auto& rows) {
+                       if (retain_pins)
+                           retain_pins(rows);
+                   },
+                   [&] { (void)remainingTimeout(request, "before empty FinishWrite"); },
+                   close_empty,
+                   existing,
+                   dispatch,
+                   [&](auto& session, const std::exception_ptr&) {
+                       abortUnfinishedWrite(session, source_may_be_touched, collector);
+                       settleWriteCustody(source_may_be_touched, coordinated);
+                   })
+               == kvcm::WriteSubmission::DEFERRED;
     }
 
-    void publishWrite(const StorageRequest&                  request,
-                      WritePublication&                      write,
-                      const std::vector<FunctionResponsePB>& responses) {
-        auto&                                    write_location    = write.session.location();
+    void publishWrite(const StorageRequest&                     request,
+                      WritePublication&                         write,
+                      const std::vector<StoragePayloadReceipt>& responses) {
+        auto&                                    write_location    = write.transaction.session().location();
         auto&                                    actual_uri_gather = write.actual_uris;
         auto&                                    collector         = write.collector;
         static const kv_cache_manager::Locations empty_locations;
         bool                                     has_actual_uri = false;
         for (size_t rank = 0; rank < responses.size(); ++rank) {
-            const auto& actual_uris = responses[rank].remote_response().actual_uris();
+            const auto& actual_uris = responses[rank].written;
             RTP_LLM_CHECK_WITH_INFO(actual_uris.empty()
                                         || static_cast<size_t>(actual_uris.size()) == actual_uri_gather[rank].size(),
                                     "KVCM write returned a partial actual URI vector for rank=%zu",
                                     rank);
-            for (int uri_idx = 0; uri_idx < actual_uris.size(); ++uri_idx) {
-                if (!actual_uris[uri_idx].empty()) {
+            for (size_t uri_idx = 0; uri_idx < actual_uris.size(); ++uri_idx) {
+                if (!actual_uris[uri_idx].location.empty()) {
                     has_actual_uri                                             = true;
-                    actual_uri_gather[rank][static_cast<size_t>(uri_idx)]->uri = actual_uris[uri_idx];
+                    actual_uri_gather[rank][uri_idx]->uri                      = actual_uris[uri_idx].location;
                 }
             }
         }
         const auto& actual_locations = has_actual_uri ? write_location.locations : empty_locations;
         // The worker receipts have already proved all payloads completed.
-        write.session.finish(
+        write.transaction.session().finish(
             kvcm::WorkerPayloadProof::Result::SUCCESS,
             [&] { (void)remainingTimeout(request, "before FinishWrite"); },
             [&](const std::string& session, bool) {
@@ -1081,7 +1009,13 @@ public:
                     "KVCM FinishWrite failed");
             },
             [&] {
-                confirmReplicaWrite(request);
+                confirmReplicaWrite(request, &write.transaction.session());
+                return true;
+            },
+            [&] {
+                if (!request.positional_replicas)
+                    return false;
+                confirmReplicaWrite(request, &write.transaction.session());
                 return true;
             });
         collector.remote_write_cache_block_num = static_cast<int64_t>(write_location.locations.size());
@@ -1097,19 +1031,20 @@ public:
         }
     }
 
-    void settleFailedWrite(WritePublication& write, bool touched, bool on_worker, const PayloadTracePtr& trace) {
-        if (touched || !on_worker) {
-            // An uncertain write leaves the session open. A tracked receipt only records buffer safety.
-            if (trace)
-                reclaimer_->freezeTargetBlocksWithTraceIDAndStillIOWorkerID(trace->id, {});
-            return;
-        }
-        if (trace)
+    void settleWriteCustody(bool uncertain, const PayloadTracePtr& trace) {
+        if (!trace) return;
+        if (uncertain)
+            reclaimer_->freezeTargetBlocksWithTraceIDAndStillIOWorkerID(trace->id, {});
+        else
             reclaimer_->unregisterTask(trace->id);
-        write.session.abort(kvcm::WorkerPayloadProof::Result::BUFFER_SAFE_FAILURE, [&](const std::string& id) {
-            const auto stage_start = Clock::now();
-            block_tree_cache_detail::ScopeRollback timer(
-                [&] { write.collector.remote_finish_write_time_us += elapsedTimeUs(stage_start); });
+    }
+
+    void abortUnfinishedWrite(kvcm::SdkWriteSession& session, bool touched,
+                              RtpLLMRemoteCacheWriteMetricsCollector& collector) {
+        if (touched) return;
+        session.abort(kvcm::WorkerPayloadProof::Result::BUFFER_SAFE_FAILURE, [&](const std::string& id) {
+            const auto start = Clock::now();
+            block_tree_cache_detail::ScopeRollback timer([&] { collector.remote_finish_write_time_us += elapsedTimeUs(start); });
             abortWriteSession(*client_wrapper_, nextTraceId("abort_write", finish_write_trace_sequence_), id);
         });
     }
@@ -1425,7 +1360,7 @@ public:
         const std::vector<int32_t>        blocks(request.block_ids().begin(), request.block_ids().end());
         const kv_cache_manager::UriStrVec uris(request.uris().begin(), request.uris().end());
         kv_cache_manager::BlockBuffers    buffers;
-        if (!prepareBlockBuffers(request, tags, blocks, buffers)) {
+        if (!prepareBlockBuffers(request, tags, blocks, buffers) || !currentPages(request, tags, blocks)) {
             RTP_LLM_LOG_WARNING("KVCM transfer has invalid block/URI layout");
             response.set_transfer_status(REMOTE_TRANSFER_STATUS_FAILED);
             return false;
@@ -1476,7 +1411,7 @@ public:
     }
 
 private:
-    void confirmReplicaWrite(const StorageRequest& request) {
+    void confirmReplicaWrite(const StorageRequest& request, kvcm::SdkWriteSession* session = nullptr) {
         if (!request.positional_replicas) {
             return;
         }
@@ -1486,6 +1421,21 @@ private:
             "", trace_id, kv_cache_manager::QueryType::QT_BATCH_GET, *request.keys, kv_cache_manager::BlockMaskOffset{0}, {});
         RTP_LLM_CHECK_WITH_INFO(ok, "KVCM committed replica lookup failed");
         const auto meta = describeReplicaLocations(locations, request.keys->size());
+        if (session) {
+            const auto keys = session->allocatedKeys(request.keys->size());
+            for (size_t row = 0; row < keys.size(); ++row) {
+                const auto& found = locations.at(keys[row]);
+                for (const auto& expected : session->location().locations[row]) {
+                    const bool visible = std::any_of(found.begin(), found.end(), [&](const auto& actual) {
+                        return actual.spec_name == expected.spec_name && actual.uri == expected.uri;
+                    });
+                    RTP_LLM_CHECK_WITH_INFO(visible,
+                                            "KVCM wrote a different replica at key index=%zu spec=%s",
+                                            keys[row],
+                                            expected.spec_name.c_str());
+                }
+            }
+        }
         for (size_t key = 0; key < request.handles.size(); ++key) {
             std::vector<std::string> tags;
             tags.reserve(request.handles[key].size());
@@ -2083,13 +2033,33 @@ private:
         }
     }
 
-    void initializeRequests(std::vector<FunctionRequestPB>& requests,
-                            RemoteOpType                    operation,
-                            const std::string&              trace_id) const {
-        for (auto& request : requests) {
-            request.mutable_remote_request()->set_op(operation);
-            request.mutable_remote_request()->set_trace_id(trace_id);
+    StorageTransfer makeTransfer(const StorageRequest& request, btc_work_kind direction) {
+        StorageTransfer work{{instance_, ++storage_sequence_}, direction, request.transfer_task->deadline(), {}};
+        for (uint32_t rank = 0; rank < static_cast<uint32_t>(parallelism_config_.tp_size); ++rank)
+            work.ranks.push_back({rank, {}});
+        return work;
+    }
+
+    uint32_t addSegment(
+        StorageTransfer& work, const StorageRequest& request, size_t row, const std::string& name, std::string uri) {
+        const auto&    info = group_policy_->spec_info_map().at(name);
+        StorageSegment segment{std::move(uri), name, {}, {}};
+        for (const auto group_id : info.group_ids) {
+            const auto& group  = group_policy_->groups().at(group_id);
+            const auto* handle = findHandle(request.handles.at(row), group.tag);
+            RTP_LLM_CHECK_WITH_INFO(
+                handle != nullptr, "KVCM has no bound block at row=%zu tag=%s", row, group.tag.c_str());
+            const auto identity = pools_by_tag_.at(group.tag)->pageIdentity(handle->block);
+            RTP_LLM_CHECK_WITH_INFO(
+                identity.has_value(), "KVCM storage block is no longer allocated: %d", handle->block);
+            segment.pages.push_back(
+                {group.tag,
+                 {static_cast<uint32_t>(group_id), handle->end_token},
+                 {static_cast<uint64_t>(group_id), static_cast<uint64_t>(handle->block), identity->generation, 0}});
         }
+        const auto rank = static_cast<uint32_t>(info.tp_rank);
+        work.ranks.at(rank).segments.push_back(std::move(segment));
+        return rank;
     }
 
     template<typename Completion>
@@ -2104,13 +2074,137 @@ private:
     }
 
     template<typename PrepareCompletion>
+    void submitPayload(StorageTransfer              transfer,
+                       RemoteOpType                 operation,
+                       const std::string&           trace,
+                       const StorageRequest&        request,
+                       bool&                        possibly_sent,
+                       PrepareCompletion            prepare,
+                       const PayloadTracePtr& coordinated) {
+        struct Batch {
+            std::vector<StoragePayloadReceipt> receipts;
+            std::shared_ptr<PayloadResult>     rpc;
+            std::exception_ptr                 failure;
+            bool                               touched    = true;
+            bool                               sdk_failed = false;
+            size_t                             remaining;
+            Task                               ready;
+        };
+        auto       batch = std::make_shared<Batch>();
+        const auto count = transfer.ranks.size();
+        const auto id    = transfer.id;
+        batch->receipts.resize(count);
+        batch->remaining = count;
+        batch->ready     = prepare([batch](bool& touched, bool& sdk_failed) {
+            touched =
+                std::any_of(batch->receipts.begin(), batch->receipts.end(), [](const auto& r) { return !r.safe; });
+            sdk_failed = batch->sdk_failed;
+            if (batch->failure)
+                std::rethrow_exception(batch->failure);
+            for (const auto& receipt : batch->receipts) {
+                if (!receipt.safe)
+                    throw StorageOperationCompletionUnknown("RTP payload lacks a safe receipt",
+                                                            StorageQuarantineReason::RPC_ERROR);
+                if (receipt.result != BTC_SUCCESS)
+                    throw StorageOperationBufferSafeFailure("RTP storage worker did not complete the payload");
+            }
+            return std::move(batch->receipts);
+        });
+        // Hold no callback cycle on pre-admission rejection or allocation failure.
+        block_tree_cache_detail::ScopeRollback rejected([&] { batch->ready = {}; });
+        auto                                   channel = std::make_shared<RtpStorageChannel>(
+            operation,
+            trace,
+            merge_full_specs_,
+            [&, batch, id, count](std::vector<FunctionRequestPB> messages, StorageBackendExecutor::OnReceipt receive) {
+                try {
+                    dispatchPayloadAsync(
+                        messages,
+                        request,
+                        possibly_sent,
+                        [batch, id, count, receive](auto collect) {
+                            return [batch, id, count, receive, collect = std::move(collect)]() mutable {
+                                std::vector<FunctionResponsePB> responses;
+                                try {
+                                    responses = collect(batch->touched, batch->sdk_failed);
+                                } catch (...) {
+                                    batch->failure = std::current_exception();
+                                }
+                                std::map<size_t, std::pair<btc_result, bool>> dispositions;
+                                if (batch->failure && batch->rpc) {
+                                    for (const auto& rank : batch->rpc->rankSnapshots()) {
+                                        if (rank.dispatch_state == BroadcastDispatchState::NOT_SUBMITTED) {
+                                            dispositions[rank.rank] = {BTC_REJECTED, true};
+                                        } else if (rank.cq_received && rank.cq_ok && rank.grpc_code
+                                                   && *rank.grpc_code == grpc::StatusCode::OK && rank.response
+                                                   && rank.response->has_remote_response()) {
+                                            const auto& r = rank.response->remote_response();
+                                            const auto  status = r.transfer_status();
+                                            const bool  valid = status == REMOTE_TRANSFER_STATUS_SUCCESS
+                                                               || status == REMOTE_TRANSFER_STATUS_FAILED
+                                                               || status == REMOTE_TRANSFER_STATUS_TIMEOUT;
+                                            dispositions[rank.rank] = {
+                                                status == REMOTE_TRANSFER_STATUS_SUCCESS ? BTC_SUCCESS :
+                                                                                  status == REMOTE_TRANSFER_STATUS_TIMEOUT ? BTC_TIMEOUT :
+                                                                                                                             BTC_FAILED,
+                                                valid && r.payload_buffer_safe()};
+                                        }
+                                    }
+                                }
+                                for (size_t i = 0; i < count; ++i) {
+                                    StoragePayloadReceipt r{id,
+                                                            static_cast<uint32_t>(i),
+                                                            batch->failure ? BTC_FAILED : BTC_SUCCESS,
+                                                            !batch->touched,
+                                                                                              {}};
+                                    if (auto found = dispositions.find(i); found != dispositions.end()) {
+                                        r.result = found->second.first;
+                                        r.safe   = found->second.second;
+                                    }
+                                    if (!batch->failure) {
+                                        for (const auto& uri : responses.at(i).remote_response().actual_uris())
+                                            r.written.push_back({uri, {}});
+                                    }
+                                    receive(std::move(r));
+                                }
+                            };
+                        },
+                        coordinated,
+                        batch->rpc);
+                    return true;
+                } catch (...) {
+                    batch->failure = std::current_exception();
+                    batch->touched = possibly_sent;
+                    if (!possibly_sent)
+                        return false;
+                    throw;
+                }
+            });
+        auto executor = makeStorageTransferExecutor(std::move(channel));
+        if (!executor->submit(std::move(transfer), [batch](StoragePayloadReceipt receipt) {
+                batch->receipts.at(receipt.participant) = std::move(receipt);
+                if (--batch->remaining == 0) {
+                    auto ready = std::move(batch->ready);
+                    ready();
+                }
+            })) {
+            if (batch->failure)
+                std::rethrow_exception(batch->failure);
+            std::rethrow_exception(buffer_safe_failure_);
+        }
+        rejected.dismiss();
+    }
+
+    template<typename PrepareCompletion>
     void dispatchPayloadAsync(std::vector<FunctionRequestPB>& requests,
                               const StorageRequest&           request,
                               bool&                           source_may_be_touched,
                               PrepareCompletion               prepare_completion,
-                              PayloadTracePtr                 trace = {}) {
-        if (broadcast_manager_) {
+                              PayloadTracePtr                 trace,
+                              std::shared_ptr<PayloadResult>& submitted) {
+        if (broadcast_) {
             auto result = dispatchRemoteRequests(requests, request, source_may_be_touched);
+            submitted = result;
             onPayloadDone(result, prepare_completion([this, result, trace](bool& touched, bool& sdk_failed) {
                               return collectResponses(result, touched, sdk_failed, trace);
                           }));
@@ -2189,25 +2283,8 @@ private:
                                                           const StorageRequest&           storage_request,
                                                           bool&                           source_may_be_touched) {
         const int timeout_ms = remainingTimeout(storage_request, "before payload dispatch");
-        for (auto& request : requests) {
-            request.mutable_remote_request()->set_timeout_ms(timeout_ms);
-        }
-        const auto&       remote    = requests.front().remote_request();
-        const std::string direction = remote.op() == REMOTE_OPERATION_READ ? "REMOTE2D" : "D2REMOTE";
-        auto              rpc_call  = [&](const std::shared_ptr<RpcService::Stub>&    stub,
-                            const std::shared_ptr<grpc::ClientContext>& context,
-                            const FunctionRequestPB&                    request,
-                            grpc::CompletionQueue*                      queue) {
-            const auto remaining = storage_request.transfer_task->remainingTimeout();
-            if (!remaining) {
-                throw StorageDeadlineExceeded("KVCM task expired before rank submission");
-            }
-            context->set_deadline(std::chrono::system_clock::now() + *remaining);
-            return stub->AsyncExecuteFunction(context.get(), request, queue);
-        };
         source_may_be_touched = true;
-        auto result = broadcast_manager_->broadcast<FunctionRequestPB, FunctionResponsePB>(
-            requests, timeout_ms, rpc_call, storage_request.request_id, direction, /*fatal_on_error=*/false);
+        auto result = broadcast_->send(requests, storage_request, timeout_ms);
         if (result == nullptr) {
             // BroadcastManager returns no result only during validation or
             // connection preparation, before invoking any rank's RPC call.
@@ -2222,7 +2299,7 @@ private:
     collectResponses(const std::shared_ptr<PayloadResult>& result, bool& source_may_be_touched, bool& sdk_failed, const PayloadTracePtr& trace) {
         auto       responses = result->responses();
         const bool success   = result->success();
-        const bool track_workers = trace && responses.size() == broadcast_manager_->workerNum();
+        const bool track_workers = trace && responses.size() == broadcast_->workerNum();
         std::vector<size_t> pending;
         for (size_t rank = 0; rank < responses.size(); ++rank) {
             const auto& response = responses[rank];
@@ -2253,7 +2330,7 @@ private:
             throw StorageOperationCompletionUnknown("KVCM broadcast completion is unknown: " + result->failureSummary(),
                                                     StorageQuarantineReason::RPC_ERROR);
         }
-        return validateResponses(std::move(responses), broadcast_manager_->workerNum(), source_may_be_touched);
+        return validateResponses(std::move(responses), broadcast_->workerNum(), source_may_be_touched);
     }
 
     std::vector<FunctionResponsePB>
@@ -2293,7 +2370,7 @@ private:
                                                      bool&                           sdk_failed,
                                                      PayloadExecutionPtr                execution   = nullptr,
                                                      const PayloadTracePtr&          trace = {}) {
-        if (broadcast_manager_) {
+        if (broadcast_) {
             auto result = dispatchRemoteRequests(requests, storage_request, source_may_be_touched);
             (void)result->waitDone(/*timeout_ms=*/0, /*fatal_on_error=*/false);
             return collectResponses(result, source_may_be_touched, sdk_failed, trace);
@@ -2333,6 +2410,32 @@ private:
         return validateResponses(std::move(responses), 1, source_may_be_touched);
     }
 
+    bool currentPages(const RemoteOperationRequestPB& request,
+                      const std::vector<std::string>& tags,
+                      const std::vector<int32_t>&     blocks) {
+        if (!request.storage_instance())
+            return !request.storage_operation() && request.block_generations().empty();
+        if (!request.storage_operation() || request.block_generations_size() != static_cast<int>(blocks.size()))
+            return false;
+        std::lock_guard lock(generation_mutex_);
+        if (peer_instance_ && peer_instance_ != request.storage_instance())
+            return false;
+        for (size_t i = 0; i < blocks.size(); ++i) {
+            const auto generation = request.block_generations(i);
+            if (!generation || generation < peer_generations_[tags[i]][blocks[i]])
+                return false;
+            if (parallelism_config_.tp_rank == 0) {
+                const auto& pool = pools_by_tag_.at(tags[i]);
+                if (!pool->isCurrentPage({pool.get(), blocks[i], generation}))
+                    return false;
+            }
+        }
+        peer_instance_ = request.storage_instance();
+        for (size_t i = 0; i < blocks.size(); ++i)
+            peer_generations_[tags[i]][blocks[i]] = request.block_generations(i);
+        return true;
+    }
+
     void setCudaDevice() const {
         const int expected = static_cast<int>(parallelism_config_.local_rank);
         int       current  = -1;
@@ -2343,14 +2446,19 @@ private:
     }
 
 private:
-    const KVCMStorageBackend&                      backend_;
+    const RtpKVCMStorage&                      backend_;
     std::shared_ptr<BlockTreeReclaimer>            reclaimer_;
     CacheConfig                                    cache_config_;
     KVCacheConfig                                  kv_cache_config_;
     RuntimeConfig                                  runtime_config_;
     ParallelismConfig                              parallelism_config_;
     SpeculativeExecutionConfig                     sp_config_;
-    std::shared_ptr<BroadcastManager>              broadcast_manager_;
+    std::unique_ptr<RtpStorageBroadcast> broadcast_;
+    const uint64_t instance_ = newStorageInstance();
+    std::atomic<uint64_t> storage_sequence_{0};
+    std::mutex generation_mutex_;
+    uint64_t peer_instance_{0};
+    std::unordered_map<std::string, std::unordered_map<int32_t,uint64_t>> peer_generations_;
     std::atomic<bool>                              payload_stopped_{false};
     std::mutex                                           recovery_discard_mutex_;
     std::unordered_set<std::string>                      pending_recovery_discards_;
@@ -2381,7 +2489,7 @@ private:
     const int32_t         default_query_type_ = static_cast<int32_t>(kv_cache_manager::QueryType::QT_PREFIX_MATCH);
 };
 
-KVCMStorageBackend::KVCMStorageBackend(const CacheConfig&                         cache_config,
+RtpKVCMStorage::RtpKVCMStorage(const CacheConfig&                         cache_config,
                                        const KVCacheConfig&                       kv_cache_config,
                                        const RuntimeConfig&                       runtime_config,
                                        const ParallelismConfig&                   parallelism_config,
@@ -2390,7 +2498,7 @@ KVCMStorageBackend::KVCMStorageBackend(const CacheConfig&                       
                                        bool                                       gdr_enabled,
                                        std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter,
                                        std::shared_ptr<kvcm::ClientWrapper>       client_wrapper):
-    RtpStorageBackend(makeStorageBackendExecutor(kv_cache_config.kvcm_asyncwrapper_thread_num,
+    KVCMStorageBackend(makeStorageTaskQueue(kv_cache_config.kvcm_asyncwrapper_thread_num,
                                               kv_cache_config.kvcm_asyncwrapper_queue_size),
                    std::make_shared<BlockTreeCacheMetricsReporter>(metrics_reporter),
                    parallelism_config.world_rank,
@@ -2406,7 +2514,7 @@ KVCMStorageBackend::KVCMStorageBackend(const CacheConfig&                       
                                  std::move(metrics_reporter),
                                  gdr_enabled)) {}
 
-KVCMStorageBackend::KVCMStorageBackend(const CacheConfig&                         cache_config,
+RtpKVCMStorage::RtpKVCMStorage(const CacheConfig&                         cache_config,
                                        const KVCacheConfig&                       kv_cache_config,
                                        const RuntimeConfig&                       runtime_config,
                                        const ParallelismConfig&                   parallelism_config,
@@ -2414,7 +2522,7 @@ KVCMStorageBackend::KVCMStorageBackend(const CacheConfig&                       
                                        std::shared_ptr<BroadcastManager>          broadcast_manager,
                                        std::shared_ptr<kvcm::ClientWrapper>       client_wrapper,
                                        std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter):
-    KVCMStorageBackend(cache_config,
+    RtpKVCMStorage(cache_config,
                        kv_cache_config,
                        runtime_config,
                        parallelism_config,
@@ -2424,9 +2532,9 @@ KVCMStorageBackend::KVCMStorageBackend(const CacheConfig&                       
                        std::move(metrics_reporter),
                        std::move(client_wrapper)) {}
 
-KVCMStorageBackend::~KVCMStorageBackend() = default;
+RtpKVCMStorage::~RtpKVCMStorage() = default;
 
-BlockTreeQueueSizes KVCMStorageBackend::queueSizes() const {
+BlockTreeQueueSizes RtpKVCMStorage::queueSizes() const {
     auto       sizes = StorageBackend::queueSizes();
     const auto local = impl_->localPayloadQueueSizes();
     sizes.load += local.load;
@@ -2434,11 +2542,11 @@ BlockTreeQueueSizes KVCMStorageBackend::queueSizes() const {
     return sizes;
 }
 
-std::optional<KVCMStorageBackend::ControlConfig> KVCMStorageBackend::controlConfig() const {
+std::optional<RtpKVCMStorage::ControlConfig> RtpKVCMStorage::controlConfig() const {
     return impl_->controlConfig();
 }
 
-bool KVCMStorageBackend::initImpl() {
+bool RtpKVCMStorage::initImpl() {
     return impl_->init(
         topology(),
         [this](int layer_id, const std::string& tag, int block_id) {
@@ -2447,44 +2555,29 @@ bool KVCMStorageBackend::initImpl() {
         [this](const std::string& tag) -> const DeviceBlockPoolPtr& { return devicePool(tag); });
 }
 
-StorageMatchResult KVCMStorageBackend::matchImpl(const StorageRequest& request) {
+StorageMatchResult RtpKVCMStorage::lookup(const StorageRequest& request) {
     return impl_->match(request);
 }
 
-void KVCMStorageBackend::readImpl(const StorageRequest&                           request,
-                                  const std::shared_ptr<StorageBackendMatchMeta>& match_meta) {
-    impl_->read(request, match_meta);
-}
-
-bool KVCMStorageBackend::readAsyncImpl(const StorageRequest&                           request,
-                                       const std::shared_ptr<StorageBackendMatchMeta>& match_meta,
-                                       ReadCompletion                                  done) {
+bool RtpKVCMStorage::submitRead(const StorageRequest&                           request,
+                                const std::shared_ptr<StorageBackendMatchMeta>& match_meta,
+                                ReadReady                                       done) {
     return impl_->readAsync(request, match_meta, std::move(done));
 }
 
-bool KVCMStorageBackend::usesAsyncPayload(const StorageRequest& request, bool is_write) const noexcept {
-    return impl_->usesAsyncPayload(request, is_write);
-}
-
-void KVCMStorageBackend::writeImpl(const StorageRequest& request) {
-    impl_->write(request);
-}
-
-bool KVCMStorageBackend::startWriteImpl(const StorageRequest& request,
-                                        WriteCompletion       done,
-                                        WritePinFilter        retain_pins) {
+bool RtpKVCMStorage::submitWrite(const StorageRequest& request, WriteReady done, WritePinFilter retain_pins) {
     return impl_->write(request, std::move(done), std::move(retain_pins));
 }
 
-void KVCMStorageBackend::shutdownImpl() noexcept {
+void RtpKVCMStorage::shutdownImpl() noexcept {
     impl_->shutdown();
 }
 
-void KVCMStorageBackend::onRemoteCacheSkipped(const char* stage) noexcept {
+void RtpKVCMStorage::onRemoteCacheSkipped(const char* stage) noexcept {
     impl_->reportRemoteCacheSkipped(stage);
 }
 
-bool KVCMStorageBackend::execute(const RemoteOperationRequestPB& request, RemoteOperationResponsePB& response) {
+bool RtpKVCMStorage::execute(const RemoteOperationRequestPB& request, RemoteOperationResponsePB& response) {
     Impl::PayloadExecutionPtr execution;
     if (Impl::tracksPayload(request)) {
         try {
@@ -2517,11 +2610,11 @@ bool KVCMStorageBackend::execute(const RemoteOperationRequestPB& request, Remote
     }
 }
 
-void KVCMStorageBackend::setReclaimer(std::shared_ptr<BlockTreeReclaimer> reclaimer) {
+void RtpKVCMStorage::setReclaimer(std::shared_ptr<BlockTreeReclaimer> reclaimer) {
     impl_->setReclaimer(std::move(reclaimer));
 }
 
-bool KVCMStorageBackend::executeRemoteRequest(const RemoteOperationRequestPB& request, FunctionResponsePB& response) {
+bool RtpKVCMStorage::executeRemoteRequest(const RemoteOperationRequestPB& request, FunctionResponsePB& response) {
     const bool success = execute(request, *response.mutable_remote_response());
     return request.op() == REMOTE_OPERATION_READ || request.op() == REMOTE_OPERATION_WRITE
            || request.op() == REMOTE_OPERATION_TRACKED_WRITE || success;

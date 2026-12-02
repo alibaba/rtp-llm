@@ -211,7 +211,7 @@ protected:
             parallel.tp_size = 2;
             parallel.tp_rank = rank;
         }
-        backend_ = std::make_shared<KVCMStorageBackend>(config_,
+        backend_ = std::make_shared<RtpKVCMStorage>(config_,
                                                         options,
                                                         RuntimeConfig{},
                                                         parallel,
@@ -280,7 +280,7 @@ protected:
     std::shared_ptr<PoolTransferState>                   state_;
     std::shared_ptr<kvcm::ClientWrapper>                 wrapper_;
     kv_cache_manager::MockMetaClient*                    meta_{nullptr};
-    std::shared_ptr<KVCMStorageBackend>                  backend_;
+    std::shared_ptr<RtpKVCMStorage>                  backend_;
     BlockTreeCachePtr                                    cache_;
 };
 

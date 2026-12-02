@@ -103,7 +103,7 @@ TEST(KVCMLocalTest, ManagerKeepsRemoteControlIndependentOfHbmPublicationSettings
                 kvcm::ModelDeployment(runtime.model_name, "fp16", false, 1, 1, 1, "extra", "user-data"));
             config.kvcm_client_config = autil::legacy::ToJsonString(kvcm::ClientWrapper::ConfigMap{{"alias", custom}});
         }
-        auto backend = std::make_shared<KVCMStorageBackend>(environment.cache_config,
+        auto backend = std::make_shared<RtpKVCMStorage>(environment.cache_config,
                                                             config,
                                                             runtime,
                                                             singleRankConfig(),
@@ -231,7 +231,7 @@ TEST(KVCMLocalTest, Dsv41PublisherUsesEffectiveBackendFullSpecMerge) {
             config.kv_cache_event_snapshot_interval_ms = 600000;
             RuntimeConfig runtime;
             runtime.model_name = model_name;
-            auto backend       = std::make_shared<KVCMStorageBackend>(environment.cache_config,
+            auto backend       = std::make_shared<RtpKVCMStorage>(environment.cache_config,
                                                                 config,
                                                                 runtime,
                                                                 singleRankConfig(),
@@ -586,7 +586,7 @@ TEST(KVCMLocalTest, ExternalWritebackPersistsDevicePrefixMissingFromRemote) {
         kv_config.kvcm_server_address = "unused-test-address";
         RuntimeConfig runtime;
         runtime.model_name = "kvcm_test_model";
-        auto backend       = std::make_shared<KVCMStorageBackend>(env.cache_config,
+        auto backend       = std::make_shared<RtpKVCMStorage>(env.cache_config,
                                                             kv_config,
                                                             runtime,
                                                             singleRankConfig(),
@@ -931,7 +931,7 @@ TEST(KVCMLocalTest, TP2PayloadWaitReleasesCoordinatorAndShutdownDrainsSettlement
             std::promise<void>                     release_worker;
             auto                                   worker_released = release_worker.get_future().share();
             block_tree_cache_detail::ScopeRollback unblock_worker([&] { release_worker.set_value(); });
-            ASSERT_TRUE(backend->backend->executor_->submit(
+            ASSERT_TRUE(backend->backend->queue_->submit(
                 [worker_entered, worker_released] {
                     worker_entered->set_value();
                     worker_released.wait();
@@ -942,10 +942,10 @@ TEST(KVCMLocalTest, TP2PayloadWaitReleasesCoordinatorAndShutdownDrainsSettlement
             const auto deadline = request.transfer_task->deadline();
             // Observe successful RPC completion queued before the deadline, then
             // delay only its settlement. A transport timeout is a different case.
-            while (backend->backend->executor_->queueSizes().completion == 0
+            while (backend->backend->queueSizes().completion == 0
                    && std::chrono::steady_clock::now() < deadline)
                 ASSERT_EQ(result.wait_for(std::chrono::milliseconds(1)), std::future_status::timeout);
-            ASSERT_EQ(backend->backend->executor_->queueSizes().completion, 1u);
+            ASSERT_EQ(backend->backend->queueSizes().completion, 1u);
             ASSERT_EQ(result.wait_until(deadline), std::future_status::timeout);
         }
         block_tree_cache_test::BoundedThread<void> stopping([backend, environment] { backend->backend->shutdown(); });
