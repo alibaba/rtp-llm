@@ -48,6 +48,7 @@ from rtp_llm.dash_sc.inference.core_dump_control import (
     _configure_xgrammar_sandbox_core_dump_for_current_process,
 )
 from rtp_llm.ops import GrammarConfig
+from rtp_llm.telemetry import internal_span
 
 logger = logging.getLogger(__name__)
 
@@ -820,6 +821,7 @@ class GrammarValidator:
         queue_wait_s = 0.0
         last_error: Exception | None = None
         owned_worker: tuple[Any, Any, BinaryIO] | None = None
+        reuse_worker = False
         self._ensure_pool()
 
         def checkout_failure(message: str) -> GrammarCheckUnavailable:
@@ -901,100 +903,98 @@ class GrammarValidator:
 
                 # Queue time is no longer relevant after checkout: this worker gets a full
                 # compile budget even if checkout completed on the queue-timeout boundary.
-                compile_started = time.monotonic()
-                try:
-                    conn.send((kind, spec_str))
-                except (EOFError, OSError, BrokenPipeError, ValueError) as e:
-                    last_error = e
-                    retire_owned()  # the spec never landed, so this is infrastructure-only
-                    continue
+                with internal_span(
+                    "rtp_llm.frontend.xgrammar_compile", grammar_kind=kind
+                ) as span:
+                    compile_started = time.monotonic()
+                    try:
+                        conn.send((kind, spec_str))
+                    except (EOFError, OSError, BrokenPipeError, ValueError) as e:
+                        last_error = e
+                        if span is not None:
+                            span.finish(error=e)
+                        retire_owned()  # the spec never landed, so this is infrastructure-only
+                        continue
 
-                if not conn.poll(self._compile_timeout_s):
-                    # A partial thread-pool startup in xgrammar 0.2.9 can hang at
-                    # RLIMIT_AS. Inspect the worker before retiring its process.
-                    if self._sandbox_address_space_exhausted(proc.pid):
-                        retire_owned()
-                        raise GrammarCheckOverloaded(
-                            "sandbox grammar compiler exhausted its address space"
-                        )
-                    logger.warning(
-                        _with_request_id(
-                            f"GrammarValidator: sandbox compile timed out after {self._compile_timeout_s:g}s; retiring the worker"
-                        )
-                    )
-                    retire_owned()
-                    raise GrammarCheckTimeout("sandbox grammar compile timed out")
-
-                try:
-                    reply = conn.recv()
-                except (EOFError, OSError, BrokenPipeError, ValueError) as e:
-                    exit_detail = _describe_worker_exit(proc)
-                    native_crash = _worker_died_from_signal(proc)
-                    fault_trace = _read_worker_fault_trace(fault_file)
-                    if native_crash:
-                        self._record_native_crash(key)
-                    retire_owned()
-                    logger.warning(
-                        _with_worker_fault_trace(
+                    if not conn.poll(self._compile_timeout_s):
+                        # A partial thread-pool startup in xgrammar 0.2.9 can hang at
+                        # RLIMIT_AS. Inspect the worker before retiring its process.
+                        if self._sandbox_address_space_exhausted(proc.pid):
+                            raise GrammarCheckOverloaded(
+                                "sandbox grammar compiler exhausted its address space"
+                            )
+                        logger.warning(
                             _with_request_id(
-                                "GrammarValidator: sandbox worker died or disconnected while "
-                                f"compiling this spec ({exit_detail}; transport_error={e}); "
-                                "treating the result as transient"
-                            ),
-                            fault_trace,
+                                f"GrammarValidator: sandbox compile timed out after {self._compile_timeout_s:g}s; retiring the worker"
+                            )
+                        )
+                        raise GrammarCheckTimeout("sandbox grammar compile timed out")
+
+                    try:
+                        reply = conn.recv()
+                    except (EOFError, OSError, BrokenPipeError, ValueError) as e:
+                        exit_detail = _describe_worker_exit(proc)
+                        native_crash = _worker_died_from_signal(proc)
+                        fault_trace = _read_worker_fault_trace(fault_file)
+                        if native_crash:
+                            self._record_native_crash(key)
+                        logger.warning(
+                            _with_worker_fault_trace(
+                                _with_request_id(
+                                    "GrammarValidator: sandbox worker died or disconnected while "
+                                    f"compiling this spec ({exit_detail}; transport_error={e}); "
+                                    "treating the result as transient"
+                                ),
+                                fault_trace,
+                            )
+                        )
+                        raise GrammarCheckUnavailable(
+                            f"sandbox worker unavailable while compiling grammar ({exit_detail})"
+                        ) from e
+
+                    if (
+                        not isinstance(reply, tuple)
+                        or len(reply) != 3
+                        or not isinstance(reply[0], _WorkerStatus)
+                        or not isinstance(reply[1], bool)
+                        or not isinstance(reply[2], str)
+                    ):
+                        raise GrammarCheckUnavailable(
+                            f"invalid sandbox worker reply: {reply!r}"
+                        )
+
+                    status, retire_after_reply, compile_error = reply
+                    compile_ms = (time.monotonic() - compile_started) * 1000.0
+                    error_log = f" error={compile_error}" if compile_error else ""
+                    logger.debug(
+                        _with_request_id(
+                            "GrammarValidator sandbox compile finished "
+                            f"kind={kind} result={status.value} "
+                            f"queue_ms={queue_wait_s * 1000.0:.3f} "
+                            f"compile_ms={compile_ms:.3f}{error_log}"
                         )
                     )
-                    raise GrammarCheckUnavailable(
-                        f"sandbox worker unavailable while compiling grammar ({exit_detail})"
-                    ) from e
-
-                if (
-                    not isinstance(reply, tuple)
-                    or len(reply) != 3
-                    or not isinstance(reply[0], _WorkerStatus)
-                    or not isinstance(reply[1], bool)
-                    or not isinstance(reply[2], str)
-                ):
-                    retire_owned()
-                    raise GrammarCheckUnavailable(
-                        f"invalid sandbox worker reply: {reply!r}"
-                    )
-
-                status, retire_after_reply, compile_error = reply
-                compile_ms = (time.monotonic() - compile_started) * 1000.0
-                error_log = f" error={compile_error}" if compile_error else ""
-                logger.debug(
-                    _with_request_id(
-                        "GrammarValidator sandbox compile finished "
-                        f"kind={kind} result={status.value} "
-                        f"queue_ms={queue_wait_s * 1000.0:.3f} "
-                        f"compile_ms={compile_ms:.3f}{error_log}"
-                    )
-                )
-                if status is _WorkerStatus.OVERLOADED:
-                    retire_owned()
-                    detail = compile_error or "worker resources exhausted"
-                    raise GrammarCheckOverloaded(
-                        f"sandbox grammar compiler overloaded: {detail}"
-                    )
-                if status is _WorkerStatus.UNAVAILABLE:
-                    retire_owned()
-                    detail = compile_error or "worker runtime failure"
-                    raise GrammarCheckUnavailable(
-                        f"sandbox grammar compiler unavailable: {detail}"
-                    )
-                if retire_after_reply:
-                    retire_owned()
-                else:
-                    release_owned()
-                if status is _WorkerStatus.INVALID:
-                    raise GrammarCompilationError(
-                        compile_error or "sandbox compiler rejected the grammar"
-                    )
-                return status is _WorkerStatus.VALID
+                    if status is _WorkerStatus.OVERLOADED:
+                        detail = compile_error or "worker resources exhausted"
+                        raise GrammarCheckOverloaded(
+                            f"sandbox grammar compiler overloaded: {detail}"
+                        )
+                    if status is _WorkerStatus.UNAVAILABLE:
+                        detail = compile_error or "worker runtime failure"
+                        raise GrammarCheckUnavailable(
+                            f"sandbox grammar compiler unavailable: {detail}"
+                        )
+                    reuse_worker = not retire_after_reply
+                    if status is _WorkerStatus.INVALID:
+                        raise GrammarCompilationError(
+                            compile_error or "sandbox compiler rejected the grammar"
+                        )
+                    return status is _WorkerStatus.VALID
         finally:
             # Covers future early returns/exceptions: checkout ownership must never vanish.
-            if owned_worker is not None:
+            if reuse_worker:
+                release_owned()
+            elif owned_worker is not None:
                 retire_owned()
 
     def close(self) -> None:

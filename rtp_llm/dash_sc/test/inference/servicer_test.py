@@ -75,6 +75,7 @@ from rtp_llm.dash_sc.inference.grammar_validator import (
     GrammarCheckUnavailable,
     GrammarCompilationError,
     GrammarValidator,
+    _WorkerStatus,
 )
 from rtp_llm.dash_sc.inference.servicer import (
     DashScInferenceServicer,
@@ -6080,6 +6081,52 @@ class DashScInferenceTracingTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("traceparent", dict(visitor.metadata[0]))
         self.assertEqual(server.status.status_code.name, "OK")
         self.assertEqual(client.status.status_code.name, "OK")
+
+    async def test_xgrammar_compile_span_only_on_cache_miss(self) -> None:
+        connection = MagicMock()
+        connection.recv.return_value = (_WorkerStatus.VALID, False, "")
+        with patch.object(GrammarValidator, "_build_backend"), patch.object(
+            GrammarValidator, "_ensure_pool"
+        ):
+            validator = GrammarValidator(
+                "{}",
+                GrammarConfig(),
+                GrammarAdmissionConfig(result_cache_max_entries=1),
+            )
+            validator._idle.put((MagicMock(), connection, None))
+            servicer = DashScInferenceServicer(
+                backend_visitor=self._ClientSpanVisitor(self._terminal_stream),
+                grammar_validator=validator,
+            )
+            for request_id in ("cold", "cached"):
+                request = self._request(request_id)
+                request.parameters["response_format"].string_param = (
+                    '{"type":"json_object"}'
+                )
+                responses = await _drain(
+                    servicer.ModelStreamInfer(
+                        _areq_iter([request]), _FakeGrpcContext(())
+                    )
+                )
+                self.assertEqual(_gen_ids(responses[-1]), [9])
+
+        connection.send.assert_called_once()
+        spans = self._finished_spans()
+        cold, cached = [s for s in spans if s.kind.name == "SERVER"]
+        (compile_span,) = [
+            s for s in spans if s.name == "rtp_llm.frontend.xgrammar_compile"
+        ]
+        self.assertEqual(compile_span.kind.name, "INTERNAL")
+        self.assertEqual(compile_span.parent.span_id, cold.context.span_id)
+        self.assertNotEqual(compile_span.context.trace_id, cached.context.trace_id)
+        self.assertEqual(compile_span.attributes["grammar_kind"], "json")
+        events = {event.name: event.timestamp for event in cold.events}
+        self.assertLessEqual(
+            events["dash_sc.grammar_validation_started"], compile_span.start_time
+        )
+        self.assertLessEqual(
+            compile_span.end_time, events["dash_sc.grammar_validation_completed"]
+        )
 
     async def test_grammar_rejection_records_stage_and_never_enqueues(self) -> None:
         validator = MagicMock()
