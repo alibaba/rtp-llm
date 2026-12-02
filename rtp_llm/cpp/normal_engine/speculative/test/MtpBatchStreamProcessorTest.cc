@@ -2056,7 +2056,10 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdateOneStepDraftSamplerOutput) {
     SamplerOutput sampler_output;
     TensorHolder  holder;
 
-    processor.updateOneStepDraftSamplerOutput(stream_groups, sampler_output, draft_token_probs_d_t, holder);
+    GptModelInputs input;
+    input.sequence_lengths = torch::tensor({1, 2}, torch::kInt32);
+    processor.prepareOneStepSpecDecodeModelInput(stream_groups, input, holder);
+    processor.updateOneStepDraftSamplerOutput(stream_groups, sampler_output, draft_token_probs_d_t, input.combo_tokens);
 
     vector<int> expect_token_ids = {2, 3};
     EXPECT_EQ(expect_token_ids, toVec<int>(sampler_output.token_ids));
@@ -2123,7 +2126,10 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdateOneStepDraftSamplerOutputFromDevic
     SamplerOutput sampler_output;
     TensorHolder  holder;
 
-    processor.updateOneStepDraftSamplerOutput(stream_groups, sampler_output, draft_token_probs_d_t, holder);
+    GptModelInputs input;
+    input.sequence_lengths = torch::tensor({1, 2}, torch::kInt32);
+    processor.prepareOneStepSpecDecodeModelInput(stream_groups, input, holder);
+    processor.updateOneStepDraftSamplerOutput(stream_groups, sampler_output, draft_token_probs_d_t, input.combo_tokens);
 
     vector<int> expect_token_ids = {3, 1};
     EXPECT_TRUE(sampler_output.token_ids.is_cuda());
@@ -2138,7 +2144,7 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdateOneStepDraftSamplerOutputFromDevic
     point_mass_state.draft_all_probs_gpu            = torch::Tensor();
     point_mass_state.draft_token_ids_are_point_mass = true;
     stream1->setMtpAsyncDeviceState(point_mass_state);
-    processor.updateOneStepDraftSamplerOutput(stream_groups, sampler_output, draft_token_probs_d_t, holder);
+    processor.updateOneStepDraftSamplerOutput(stream_groups, sampler_output, draft_token_probs_d_t, input.combo_tokens);
     EXPECT_TRUE(sampler_output.token_ids_are_point_mass);
     EXPECT_FALSE(sampler_output.all_probs.defined());
     EXPECT_FALSE(draft_token_probs_d_t.defined());
@@ -2148,9 +2154,28 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdateOneStepDraftSamplerOutputFromDevic
     point_mass_state.draft_token_ids_are_point_mass = false;
     stream1->setMtpAsyncDeviceState(point_mass_state);
     stream1->getSPOutputBuffer()->token_ids_are_point_mass = true;
-    processor.updateOneStepDraftSamplerOutput(stream_groups, sampler_output, draft_token_probs_d_t, holder);
+    processor.updateOneStepDraftSamplerOutput(stream_groups, sampler_output, draft_token_probs_d_t, input.combo_tokens);
     EXPECT_FALSE(sampler_output.token_ids_are_point_mass);
     EXPECT_TRUE(sampler_output.all_probs.defined());
+
+    // A fresh P/D stream publishes host token IDs while a continuing stream has a CUDA proposal.
+    point_mass_state.accept_len_gpu    = torch::tensor({1}, torch::kInt32).to(torch::kCUDA);
+    point_mass_state.accept_tokens_gpu = torch::tensor({{2, 0}}, torch::kInt32).to(torch::kCUDA);
+    point_mass_state.next_seq_len_gpu  = torch::tensor({3}, torch::kInt32).to(torch::kCUDA);
+    stream1->setMtpAsyncDeviceState(point_mass_state);
+    stream2->clearSpecDecodeDeviceState();
+    stream2->getSPOutputBuffer()->tokens                   = torch::tensor({{2, 0}}, torch::kInt32);
+    stream2->getSPOutputBuffer()->token_ids_are_point_mass = true;
+    stream2->getSPOutputBuffer()->all_probs                = torch::Tensor();
+    input                                                  = GptModelInputs{};
+    input.sequence_lengths                                 = torch::tensor({1, 2}, torch::kInt32);
+    processor.prepareOneStepSpecDecodeModelInput(stream_groups, input, holder);
+    processor.updateOneStepDraftSamplerOutput(stream_groups, sampler_output, draft_token_probs_d_t, input.combo_tokens);
+    EXPECT_TRUE(sampler_output.token_ids.is_cuda());
+    EXPECT_TRUE(sampler_output.token_ids.is_contiguous());
+    EXPECT_TRUE(sampler_output.token_ids_are_point_mass);
+    EXPECT_FALSE(sampler_output.all_probs.defined());
+    EXPECT_EQ((vector<int>{3, 0}), toVec<int>(sampler_output.token_ids));
 
     unsetenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE");
 }

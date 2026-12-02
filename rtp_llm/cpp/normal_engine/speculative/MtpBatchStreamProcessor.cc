@@ -527,31 +527,11 @@ bool shouldLogFallback(uint64_t count) {
     return count % 1000 == 0;
 }
 
-bool useMtpDeviceInput() {
-    static const bool enabled = []() {
-        const char* env = std::getenv("RTP_LLM_DEVICE_INPUT");
-        bool        on  = (env != nullptr && std::string(env) == "1");
-        RTP_LLM_LOG_INFO("[mtp-device-input] RTP_LLM_DEVICE_INPUT=%s -> processor enabled=%d",
-                         env ? env : "(unset)",
-                         static_cast<int>(on));
-        return on;
-    }();
-    return enabled;
-}
-
 bool useMtpDeviceState() {
     const char* stream_async = std::getenv("RTP_LLM_STREAM_ASYNC");
     const char* device_state = std::getenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE");
     return (stream_async != nullptr && std::string(stream_async) == "1")
            || (device_state != nullptr && std::string(device_state) == "1");
-}
-
-torch::Tensor emptyInt32OnPreferredDevice(std::initializer_list<int64_t> shape) {
-    auto options = torch::TensorOptions().dtype(torch::kInt32).device(useMtpDeviceInput() ? torch::kCUDA : torch::kCPU);
-    if (!useMtpDeviceInput()) {
-        options = options.pinned_memory(true);
-    }
-    return torch::empty(shape, options);
 }
 
 torch::TensorOptions cudaInt32Options() {
@@ -1782,61 +1762,45 @@ void MtpBatchStreamProcessor::updateDecodePostDraftModelInput(
                                         host_holder);
 }
 
-void MtpBatchStreamProcessor::updateOneStepDraftSamplerOutput(const StreamGroups& stream_groups,
-                                                              SamplerOutput&      draft_sampler_output,
-                                                              torch::Tensor&      draft_token_probs_d_t,
-                                                              TensorHolder&       host_holder) {
-    const size_t batch_size      = stream_groups.size();
-    auto         draft_token_ids = emptyInt32OnPreferredDevice({(int64_t)batch_size, (int64_t)propose_step_});
-
-    std::vector<torch::Tensor> draft_token_probs_list;
-    std::vector<torch::Tensor> draft_token_id_slices;
-    draft_token_id_slices.reserve(batch_size);
-
+void MtpBatchStreamProcessor::updateOneStepDraftSamplerOutput(const StreamGroups&  stream_groups,
+                                                              SamplerOutput&       draft_sampler_output,
+                                                              torch::Tensor&       draft_token_probs_d_t,
+                                                              const torch::Tensor& verify_tokens) {
+    const auto streams = stream_groups.allStreams();
+    // The verify input already contains the authoritative [target, proposal] pair
+    // for both newly handed-off and continuing streams.
+    draft_sampler_output.token_ids =
+        verify_tokens.reshape({static_cast<int64_t>(streams.size()), 2}).narrow(1, 1, 1).contiguous();
     // Ordinary MTP always selects top-1. A batch mixing dense and token-only
     // handoffs can therefore use point masses for every row. DSpARK does not
     // enter this assembly path.
-    const auto streams      = stream_groups.allStreams();
     const bool device_state = useMtpDeviceState();
     const bool point_mass   = std::any_of(streams.begin(), streams.end(), [device_state](const auto& stream) {
         return stream->draftTokenIdsArePointMass(device_state);
     });
 
+    draft_sampler_output.token_ids_are_point_mass = point_mass;
+    if (point_mass) {
+        draft_token_probs_d_t          = torch::Tensor();
+        draft_sampler_output.all_probs = torch::Tensor();
+        return;
+    }
+
+    std::vector<torch::Tensor> draft_token_probs_list;
     for (const auto& stream : streams) {
         auto sp_output_buffer = stream->getSPOutputBuffer();
-        auto draft_token      = pickOneStepDraftToken(stream);
-        RTP_LLM_CHECK_WITH_INFO(
-            draft_token.defined(), "one-step MTP draft sampler token missing for stream %ld", stream->streamId());
-        draft_token_id_slices.push_back(draft_token);
-
-        if (point_mass) {
-            continue;
-        }
-
         // Prefer main-thread device-state all_probs; fallback is safe after
         // worker clear because clear runs after specUpdate writes all_probs.
         const auto& dev_probs     = stream->getDraftAllProbsGpu();
-        const bool  use_dev_probs = useMtpDeviceState() && dev_probs.defined();
+        const bool  use_dev_probs = device_state && dev_probs.defined();
         RTP_LLM_CHECK_WITH_INFO(use_dev_probs || (sp_output_buffer && sp_output_buffer->all_probs.defined()),
                                 "one-step MTP draft all_probs missing for stream %ld",
                                 stream->streamId());
         draft_token_probs_list.push_back(use_dev_probs ? dev_probs : sp_output_buffer->all_probs);
     }
 
-    if (!draft_token_id_slices.empty()) {
-        draft_token_ids = torch::cat(draft_token_id_slices, 0)
-                              .to(torch::kInt32)
-                              .reshape({(int64_t)batch_size, (int64_t)propose_step_});
-        if (useMtpDeviceInput() && !draft_token_ids.is_cuda()) {
-            host_holder.hold_host(draft_token_ids);
-            draft_token_ids = draft_token_ids.to(torch::kCUDA, /*non_blocking=*/true);
-        }
-    }
-
-    draft_token_probs_d_t = point_mass ? torch::Tensor() : torch::stack(draft_token_probs_list, 0).contiguous();
-    draft_sampler_output.all_probs                = draft_token_probs_d_t;
-    draft_sampler_output.token_ids                = std::move(draft_token_ids);
-    draft_sampler_output.token_ids_are_point_mass = point_mass;
+    draft_token_probs_d_t          = torch::stack(draft_token_probs_list, 0).contiguous();
+    draft_sampler_output.all_probs = draft_token_probs_d_t;
 }
 
 void MtpBatchStreamProcessor::updateMultiStepDraftSamplerOutput(const StreamGroups&         stream_groups,

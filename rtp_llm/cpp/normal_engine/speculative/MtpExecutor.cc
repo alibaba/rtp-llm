@@ -1967,7 +1967,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
                     // Round-head propose already populated draft_sampler_output, post process is not needed.
                 } else if (propose_step_ == 1) {
                     batch_stream_processor_->updateOneStepDraftSamplerOutput(
-                        stream_groups, draft_sampler_output, draft_token_probs_d_t, buffer_holder_);
+                        stream_groups, draft_sampler_output, draft_token_probs_d_t, model_input.combo_tokens);
                 } else {
                     batch_stream_processor_->updateMultiStepDraftSamplerOutput(stream_groups,
                                                                                draft_sampler_output,
