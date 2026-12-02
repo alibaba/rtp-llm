@@ -94,6 +94,33 @@ public class RecentCacheKeyWindow {
         return new Snapshot(timeWindowMs, requestOccurrences, requestHitOccurrences, historyCoverageMs);
     }
 
+    /**
+     * Read the contiguous reusable prefix length from block 0 without inserting keys or starting history.
+     */
+    public int prefixMatchBlocks(List<Long> cacheKeys) {
+        return prefixMatchBlocks(cacheKeys, nowSupplier.getAsLong());
+    }
+
+    synchronized int prefixMatchBlocks(List<Long> cacheKeys, long nowMs) {
+        if (cacheKeys == null || cacheKeys.isEmpty() || !historyStarted || entrySize == 0) {
+            return 0;
+        }
+        evictExpired(nowMs);
+        if (entrySize == 0) {
+            return 0;
+        }
+        int matched = 0;
+        int size = cacheKeys.size();
+        for (int i = 0; i < size; i++) {
+            Long cacheKey = cacheKeys.get(i);
+            if (cacheKey == null || getCount(cacheKey) <= 0) {
+                break;
+            }
+            matched++;
+        }
+        return matched;
+    }
+
     public synchronized void reset() {
         if (!historyStarted) {
             return;

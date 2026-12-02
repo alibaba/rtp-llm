@@ -6,6 +6,7 @@ import org.flexlb.cache.monitor.CacheHitTheoryStats;
 import org.flexlb.cache.monitor.CacheMetricsReporter;
 import org.flexlb.config.ConfigService;
 import org.flexlb.config.FlexlbConfig;
+import org.flexlb.config.LocalGlobalCacheMatchingConfig;
 import org.flexlb.consistency.MasterElectService;
 import org.flexlb.dao.BalanceContext;
 import org.flexlb.dao.loadbalance.Request;
@@ -65,8 +66,12 @@ public class RecentCacheKeyTraceReporter {
             return;
         }
         FlexlbConfig config = balanceContext.getConfig();
-        if (config != null && !config.getObservability().getCacheHit()
-                .getRecentKeyWindow().isWriteEnabled()) {
+        boolean observe = config == null || config.getObservability().getCacheHit()
+                .getRecentKeyWindow().isWriteEnabled();
+        boolean retainForRouting = config != null
+                && config.getCacheMatching() instanceof LocalGlobalCacheMatchingConfig local
+                && local.isRemoteKvsEnabled();
+        if (!observe && !retainForRouting) {
             if (shardedRecentCacheKeyWindow != null) {
                 shardedRecentCacheKeyWindow.reset();
             }
@@ -85,6 +90,9 @@ public class RecentCacheKeyTraceReporter {
         RecentCacheKeyWindow.Snapshot snapshot = clusterOwner
                 ? shardedRecentCacheKeyWindow.recordForLeader(epoch, cacheKeys)
                 : shardedRecentCacheKeyWindow.record(balanceContext.getRequestId(), cacheKeys);
+        if (!observe) {
+            return;
+        }
         long inputTokens = Math.max(0L, request.getSeqLen());
         long hitTokens = theoryHitTokens(
                 snapshot.getRequestHitOccurrences(),

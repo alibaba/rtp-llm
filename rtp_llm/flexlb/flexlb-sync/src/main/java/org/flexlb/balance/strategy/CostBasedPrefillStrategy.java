@@ -44,7 +44,13 @@ public class CostBasedPrefillStrategy {
     private final EngineHealthReporter engineHealthReporter;
     @org.springframework.beans.factory.annotation.Autowired
     private KvcmRoutingCache kvcmCache;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private LocalGlobalRoutingCache localGlobalCache;
     private final EndpointRoundRobin tieRotation = new EndpointRoundRobin();
+
+    void setLocalGlobalCache(LocalGlobalRoutingCache localGlobalCache) {
+        this.localGlobalCache = localGlobalCache;
+    }
 
     public CostBasedPrefillStrategy(WorkerDirectory workerDirectory,
                                     CacheAwareService cacheAwareService,
@@ -468,6 +474,9 @@ public class CostBasedPrefillStrategy {
             EndpointDiscovery discovery) {
         if (kvcmCache != null && kvcmCache.enabled()) {
             return kvcmCache.match(balanceContext, roleType, group, discovery.candidates());
+        }
+        if (localGlobalCache != null && localGlobalCache.enabled()) {
+            return localGlobalCache.match(balanceContext, roleType, discovery.candidates());
         }
         List<Long> blockCacheKeys = balanceContext.getRequest().getBlockCacheKeys();
         return cacheAwareService.findMatchingEngines(

@@ -58,8 +58,7 @@ final class KvcmRoutingCache {
             primary = false;
             matches = HostCacheMatch.fromLocalMatches(standby.findMatchingEngines(keys, role, group));
         }
-        var affinity = context.getConfig().getRouter().getRoles().getPrefill().getCacheAffinity();
-        double discount = affinity == null ? 0.2 : affinity.getRemoteDiscount();
+        double discount = remoteDiscount(context);
         Map<String, Double> result = new HashMap<>();
         for (var candidate : candidates) {
             var worker = candidate.endpoint().getStatus();
@@ -69,11 +68,20 @@ final class KvcmRoutingCache {
                 hit = matches.get(worker.getIpPort());
             }
             if (hit != null) {
-                long local = Math.min(keys.size(), Math.max(0, hit.localMatchBlocks()));
-                long global = Math.min(keys.size(), Math.max(0, hit.globalMatchBlocks()));
-                result.put(candidate.address(), local + Math.max(0, global - local) * discount);
+                result.put(candidate.address(), scoreMatch(hit, keys.size(), discount));
             }
         }
         return result;
+    }
+
+    static double remoteDiscount(BalanceContext context) {
+        var affinity = context.getConfig().getRouter().getRoles().getPrefill().getCacheAffinity();
+        return affinity == null ? 0.2 : affinity.getRemoteDiscount();
+    }
+
+    static double scoreMatch(HostCacheMatch hit, int keyCount, double discount) {
+        long local = Math.min(keyCount, Math.max(0, hit.localMatchBlocks()));
+        long global = Math.min(keyCount, Math.max(0, hit.globalMatchBlocks()));
+        return local + Math.max(0, global - local) * discount;
     }
 }

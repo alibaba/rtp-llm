@@ -531,6 +531,37 @@ class ConfigServiceTest {
     }
 
     @Test
+    void localGlobalCacheMatchingSupportsRemoteKvsSwitchAndStrictValidation() {
+        FlexlbConfig defaults = ConfigTestFixtures.parse("""
+                {"cacheMatching":{"type":"LOCAL_GLOBAL_CACHE"}}
+                """);
+        assertEquals(CacheMatchMode.LOCAL_GLOBAL_CACHE, defaults.getCacheMatching().mode());
+        assertFalse(defaults.isKvcmCacheMatching());
+        assertTrue(((LocalGlobalCacheMatchingConfig) defaults.getCacheMatching()).isRemoteKvsEnabled());
+
+        FlexlbConfig disabled = ConfigTestFixtures.parse("""
+                {"cacheMatching":{"type":"LOCAL_GLOBAL_CACHE","remoteKvsEnabled":false}}
+                """);
+        assertEquals(CacheMatchMode.LOCAL_GLOBAL_CACHE, disabled.getCacheMatching().mode());
+        assertFalse(((LocalGlobalCacheMatchingConfig) disabled.getCacheMatching()).isRemoteKvsEnabled());
+
+        ModelMetaConfig meta = org.mockito.Mockito.mock(ModelMetaConfig.class);
+        org.mockito.Mockito.when(meta.getServiceRoute()).thenReturn(new org.flexlb.dao.route.ServiceRoute());
+        CacheMatchConfiguration matchConfig = new CacheMatchConfiguration(meta, defaults);
+        assertEquals(CacheMatchMode.LOCAL_GLOBAL_CACHE, matchConfig.getConfiguredMode());
+        assertTrue(matchConfig.isRemoteKvsEnabled());
+        assertTrue(matchConfig.isLocalSyncEnabled());
+        assertFalse(matchConfig.isKvcmEnabled());
+
+        for (String invalid : new String[]{
+                "{\"cacheMatching\":{\"type\":\"LOCAL_GLOBAL_CACHE\",\"remoteKvsEnabled\":null}}",
+                "{\"cacheMatching\":{\"type\":\"LOCAL_GLOBAL_CACHE\",\"remoteKvsEnabled\":\"true\"}}",
+                "{\"cacheMatching\":{\"type\":\"LOCAL_GLOBAL_CACHE\",\"unknown\":1}}"}) {
+            assertThrows(ConfigValidationException.class, () -> ConfigTestFixtures.parse(invalid), invalid);
+        }
+    }
+
+    @Test
     void shipped_examples_parse_using_the_runtime_contract() throws Exception {
         for (String name : new String[]{"flexlb-queue-priority-batch.json", "flexlb-queue-priority-non-batch.json"}) {
             String document = java.nio.file.Files.readString(java.nio.file.Path.of("../docs/config-examples", name));

@@ -100,6 +100,27 @@ class ShardedRecentCacheKeyWindowTest {
     }
 
     @Test
+    void should_match_contiguous_prefix_without_inserting_or_ignoring_expiry_and_epoch() {
+        AtomicLong now = new AtomicLong(0L);
+        ShardedRecentCacheKeyWindow window =
+                new ShardedRecentCacheKeyWindow(1000L, 40L, now::get);
+
+        assertEquals(0, window.prefixMatchBlocks(List.of(11L, 22L), null));
+        // Read-only probe must not insert keys into the window.
+        assertEquals(0, window.prefixMatchBlocks(List.of(11L, 22L), null));
+
+        window.recordForLeader(1L, List.of(11L, 22L, 33L));
+        now.set(10L);
+        assertEquals(2, window.prefixMatchBlocks(List.of(11L, 22L, 99L, 33L), 1L));
+        assertEquals(0, window.prefixMatchBlocks(List.of(99L, 11L, 22L), 1L));
+        // Unrecorded leader epoch starts cold.
+        assertEquals(0, window.prefixMatchBlocks(List.of(11L, 22L), 2L));
+
+        now.set(1001L);
+        assertEquals(0, window.prefixMatchBlocks(List.of(11L, 22L), 1L));
+    }
+
+    @Test
     void should_atomically_match_and_retain_concurrent_requests() throws Exception {
         int requestCount = 32;
         ShardedRecentCacheKeyWindow window =

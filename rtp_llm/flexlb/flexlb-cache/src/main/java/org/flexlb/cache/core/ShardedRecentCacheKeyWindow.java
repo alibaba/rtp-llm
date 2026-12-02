@@ -40,6 +40,17 @@ public class ShardedRecentCacheKeyWindow {
         return window.record(cacheKeys);
     }
 
+    public synchronized int prefixMatchBlocks(List<Long> cacheKeys, Long leaderEpoch) {
+        if (cacheKeys == null || cacheKeys.isEmpty()) {
+            return 0;
+        }
+        // A new leader starts cold, even before its first successful route is recorded.
+        if (leaderEpoch != null && leadershipEpoch != leaderEpoch) {
+            return 0;
+        }
+        return window.prefixMatchBlocks(cacheKeys);
+    }
+
     public synchronized void reset() {
         window.reset();
         leadershipEpoch = Long.MIN_VALUE;

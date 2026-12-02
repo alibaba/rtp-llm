@@ -6,6 +6,7 @@ import org.flexlb.cache.monitor.CacheHitTheoryStats;
 import org.flexlb.cache.monitor.CacheMetricsReporter;
 import org.flexlb.config.ConfigService;
 import org.flexlb.config.FlexlbConfig;
+import org.flexlb.config.LocalGlobalCacheMatchingConfig;
 import org.flexlb.consistency.MasterElectService;
 import org.flexlb.dao.BalanceContext;
 import org.flexlb.dao.loadbalance.Request;
@@ -228,6 +229,31 @@ class RecentCacheKeyTraceReporterTest {
                 60_000L, 0L, 2048L);
         inOrder.verify(cacheMetricsReporter).reportRecentCacheKeyHitMetrics(
                 60_000L, 1024L, 2048L);
+    }
+
+    @Test
+    void should_retain_window_for_local_global_routing_even_when_observability_write_is_off() throws Exception {
+        RecentCacheKeyTraceReporter reporter = new RecentCacheKeyTraceReporter();
+        ShardedRecentCacheKeyWindow window = smallWindow();
+        inject(reporter, "shardedRecentCacheKeyWindow", window);
+        inject(reporter, "cacheMetricsReporter", cacheMetricsReporter);
+
+        FlexlbConfig config = new FlexlbConfig();
+        config.getObservability().getCacheHit().getRecentKeyWindow().setWriteEnabled(false);
+        config.setCacheMatching(new LocalGlobalCacheMatchingConfig());
+
+        BalanceContext balanceContext = new BalanceContext(config);
+        Request request = new Request();
+        request.setRequestId("routing-only");
+        request.setBlockCacheKeys(List.of(10L, 20L, 30L));
+        balanceContext.setRequest(request);
+
+        reporter.report(balanceContext);
+        assertEquals(2, window.prefixMatchBlocks(List.of(10L, 20L, 99L), null));
+        verify(cacheMetricsReporter, never()).reportRecentCacheKeyHitMetrics(
+                org.mockito.Mockito.anyLong(),
+                org.mockito.Mockito.anyLong(),
+                org.mockito.Mockito.anyLong());
     }
 
     private static void inject(Object target, String fieldName, Object value) throws Exception {

@@ -23,6 +23,7 @@ public class CacheMatchConfiguration {
     private final LocalStandbyConfig localStandbyConfig;
     private volatile KvcmCacheMatchingConfig kvcmRuntimeConfig;
     private final boolean kvcmEnabled;
+    private final boolean remoteKvsEnabled;
     private final boolean localSyncEnabled;
     private final boolean localStandbyEnabled;
     private final boolean autoSwitchEnabled;
@@ -38,7 +39,11 @@ public class CacheMatchConfiguration {
         this.serviceRoutes = List.of(modelMetaConfig.getServiceRoute());
         this.kvcmServiceRoute = resolveKvcmServiceRoute(serviceRoutes);
         this.kvcmConfig = kvcmServiceRoute == null ? null : kvcmServiceRoute.getKvcm();
-        this.kvcmEnabled = flexlbConfig.isKvcmCacheMatching();
+        CacheMatchingConfig matching = flexlbConfig.getCacheMatching();
+        this.configuredMode = matching.mode();
+        this.kvcmEnabled = configuredMode == CacheMatchMode.KVCM;
+        this.remoteKvsEnabled = matching instanceof LocalGlobalCacheMatchingConfig local
+                && local.isRemoteKvsEnabled();
         if (kvcmEnabled && kvcmConfig == null) {
             throw new IllegalStateException(
                     "FLEXLB_CONFIG cacheMatching.type=KVCM requires MODEL_SERVICE_CONFIG kvcm topology");
@@ -48,7 +53,6 @@ public class CacheMatchConfiguration {
         this.localStandbyEnabled = kvcmEnabled;
         this.localStandbyConfig = kvcmEnabled ? kvcmRuntimeConfig.getLocalStandby() : null;
         this.autoSwitchEnabled = localStandbyEnabled && localStandbyConfig.isAutoSwitch();
-        this.configuredMode = kvcmEnabled ? CacheMatchMode.KVCM : CacheMatchMode.LOCAL_SYNC;
         logInitialization();
     }
 
