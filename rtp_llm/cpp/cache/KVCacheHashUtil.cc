@@ -63,17 +63,22 @@ void initCacheKeys(BatchKVCacheResourcePtr batch_kv_cache_resource,
 void updateCacheKeys(BatchKVCacheResourcePtr batch_kv_cache_resource,
                      CompleteTokenIdsPtr     complete_token_ids,
                      int                     seq_size_per_block,
-                     int64_t                 initial_hash) {
-    const int batch_size = batch_kv_cache_resource->batchSize();
-    const int seq_len    = complete_token_ids->seqLength();
+                     int64_t                 initial_hash,
+                     int                     max_seq_len) {
+    const int batch_size  = batch_kv_cache_resource->batchSize();
+    const int raw_seq_len = complete_token_ids->seqLength();
+    const int seq_len     = max_seq_len >= 0 ? std::min(raw_seq_len, max_seq_len) : raw_seq_len;
 
     for (int i = 0; i < batch_size; ++i) {
         const auto& keys         = batch_kv_cache_resource->cacheKeys(i);
-        const int   total_blocks = seq_len / seq_size_per_block;  // floor, only full blocks
+        const int   total_blocks = std::max(0, seq_len) / seq_size_per_block;
 
         // If last_block_aligned was false previously, the last cache key corresponds to a partial block.
         // Drop it before we append new full-block cache keys.
         if (!batch_kv_cache_resource->lastBlockAligned() && !keys.empty()) {
+            batch_kv_cache_resource->popBackCacheKey(i);
+        }
+        while (static_cast<int>(keys.size()) > total_blocks) {
             batch_kv_cache_resource->popBackCacheKey(i);
         }
 
@@ -98,14 +103,6 @@ void updateCacheKeys(BatchKVCacheResourcePtr batch_kv_cache_resource,
         batch_kv_cache_resource->cacheResource(i).ensureLinearBlockDependencies();
     }
     batch_kv_cache_resource->markCacheKeysInitialized();
-}
-
-void dropLastPartialBlock(BatchKVCacheResourcePtr batch_kv_cache_resource) {
-    if (batch_kv_cache_resource->lastBlockAligned()) {
-        return;
-    }
-    batch_kv_cache_resource->popBackAllBatchCacheKeys();
-    batch_kv_cache_resource->setLastBlockAligned(true);
 }
 
 }  // namespace rtp_llm

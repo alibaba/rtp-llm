@@ -610,7 +610,17 @@ void KVCacheManager::reclaimLinearHistory(const BatchKVCacheResourcePtr& resourc
 void KVCacheManager::insertIntoCache(const InsertInfo& insert_info, size_t& resident_prefix_length) {
     RTP_LLM_PROFILE_FUNCTION();
     const int64_t begin_time_us = metrics_reporter_ == nullptr ? 0 : currentTimeUs();
-    dropLastPartialBlock(insert_info.batch_kv_cache_resource);
+    RTP_LLM_CHECK(insert_info.batch_kv_cache_resource && insert_info.complete_token_ids);
+    const int raw = insert_info.complete_token_ids->seqLength();
+    int       len = (insert_info.prompt_len >= 0 && raw > insert_info.prompt_len) ? raw - 1 : raw;
+    if (insert_info.max_computed_seq_len >= 0) {
+        len = std::min(len, insert_info.max_computed_seq_len);
+    }
+    updateCacheKeys(insert_info.batch_kv_cache_resource,
+                    insert_info.complete_token_ids,
+                    static_cast<int>(config_.seq_size_per_block),
+                    config_.cache_key_hash_seed,
+                    std::max(0, len));
     coordinator_manager_->insertIntoCache(insert_info, resident_prefix_length);
     reportCacheOperation(metrics_reporter_, RtpLLMCacheOperationMetricsCollector::OpType::INSERT, begin_time_us);
 }

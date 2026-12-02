@@ -451,6 +451,7 @@ int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
             if (target_tier != Tier::NONE) {
                 InsertInfo insert_info{
                     batch_kv_cache_resource_, stream_->completeTokenIdsPtr(), false, target_tier, stream_->streamId()};
+                insert_info.prompt_len                 = stream_->inputLength();
                 insert_info.pd_decode_linear_tail_only = pd_decode_linear_tail_only_;
                 if (reuse_accounting_done_) {
                     insert_info.reuse_accounting = std::move(reuse_accounting_);
@@ -915,6 +916,8 @@ void StreamCacheResource::publishPrefillCache(int processed_length) {
     }
     prefix->setLastBlockAligned(true);
     InsertInfo insert_info{prefix, stream_->completeTokenIdsPtr(), false, target_tier};
+    insert_info.prompt_len                 = stream_->inputLength();
+    insert_info.max_computed_seq_len       = processed_length;
     insert_info.pd_decode_linear_tail_only = pd_decode_linear_tail_only_;
     size_t resident_prefix_length = 0;
     manager->insertIntoCache(insert_info, resident_prefix_length);

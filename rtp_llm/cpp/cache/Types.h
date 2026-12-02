@@ -191,6 +191,8 @@ struct InsertInfo {
     // handoff whose linear state is supplied by the prefill side.
     bool pd_decode_linear_tail_only = false;
     ReuseAccounting reuse_accounting{};
+    int prompt_len           = -1;  // Original prompt tokens; detects decoded final uncomputed token.
+    int max_computed_seq_len = -1;  // Upper bound on computed KV/linear tokens (chunked prefill).
 };
 
 }  // namespace rtp_llm

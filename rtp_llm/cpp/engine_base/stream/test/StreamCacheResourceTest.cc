@@ -4375,4 +4375,50 @@ TEST_F(StreamCacheResourceTest, testFailedP2PLoadRetainsPhysicalLeaseProof) {
     EXPECT_FALSE(stream_->streamCacheResource().p2pReleasePending());
 }
 
+static void expectNextStreamReuse(const GenerateStreamPtr& prev, const std::vector<int32_t>& ids, int expected) {
+    auto in = std::make_shared<GenerateInput>();
+    in->request_id = 2, in->input_ids = torch::tensor(ids, torch::kInt32), in->generate_config = prev->generateConfig();
+    ModelConfig mc;
+    mc.attn_config.tokens_per_block = 2, mc.max_seq_len = 2048;
+    auto s2 = std::make_shared<NormalGenerateStream>(
+        in, mc, RuntimeConfig{}, prev->streamCacheResource().resource_context_, nullptr);
+    s2->generate_status_->status = StreamState::RUNNING;
+    ASSERT_TRUE(s2->initKVBlock().ok());
+    EXPECT_EQ(s2->reuseLength(), expected);
+    s2->releaseResource();
+}
+
+TEST_F(StreamCacheResourceTest, DecodeEndExcludesUncomputedTerminalTokenAndInsertsFullBlock) {
+    auto cfg = test::makeSimpleHybridMhaCacheConfig(4, 32, 2, DataType::TYPE_FP16, 2);
+    KVCacheConfig kv;
+    kv.reuse_cache_tail_blocks = cfg.reuse_cache_tail_blocks = 128;
+    prepareResourceWithCacheConfig(cfg, {21}, true, RoleType::PDFUSION, kv, 1);
+    stream_->generateConfig()->reuse_cache = true;
+    ASSERT_TRUE(stream_->initKVBlock().ok());
+    stream_->setIsContextStream(false);
+    ASSERT_TRUE(stream_->streamCacheResource().incrKVBlock(4).ok());
+    auto* ids = stream_->completeTokenIdsPtr()->data(0);
+    ids[1] = 202, ids[2] = 203, ids[3] = 204;  // Final token 204 completes len=4 without forward.
+    stream_->setSeqLength(4);
+    stream_->generate_status_->status = StreamState::FINISHED;
+    stream_->releaseResource();
+    expectNextStreamReuse(stream_, {21, 202, 203, 204, 205}, 2);
+}
+
+TEST_F(StreamCacheResourceTest, PublishPrefillCacheRespectsProcessedLengthCap) {
+    auto cfg          = test::makeSimpleHybridMhaCacheConfig(4, 32, 2, DataType::TYPE_FP16, 2);
+    cfg.linear_replay = LinearReplayPlan::create(
+        {static_cast<int>(cfg.topology().groupIdForTag("linear"))}, 1, 2, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
+    KVCacheConfig kv;
+    kv.reuse_cache_tail_blocks = cfg.reuse_cache_tail_blocks = 128;
+    std::vector<int32_t> tokens{101, 102, 103, 104, 105};
+    prepareResourceWithCacheConfig(cfg, tokens, true, RoleType::PDFUSION, kv, 1);
+    stream_->generateConfig()->reuse_cache = true;
+    ASSERT_TRUE(stream_->initKVBlock().ok());
+    stream_->streamCacheResource().publishPrefillCache(2);
+    stream_->generate_status_->status = StreamState::WAITING;
+    stream_->releaseResource();
+    expectNextStreamReuse(stream_, tokens, 2);
+}
+
 }  // namespace rtp_llm
