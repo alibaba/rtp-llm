@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "rtp_llm/cpp/disaggregate/cache_store/ascend/HixlMessager.h"
 #include "rtp_llm/cpp/disaggregate/cache_store/TcpServer.h"
+#include "rtp_llm/cpp/disaggregate/cache_store/ascend/HixlChecksum.h"
 #include "rtp_llm/cpp/disaggregate/cache_store/ascend/HixlManifestService.h"
 #include "rtp_llm/cpp/disaggregate/cache_store/ascend/HixlMemoryUtil.h"
+#include "rtp_llm/cpp/disaggregate/cache_store/ascend/HixlMetrics.h"
 #include "rtp_llm/cpp/disaggregate/cache_store/ascend/HixlManifest.h"
 #include "rtp_llm/cpp/disaggregate/cache_store/ascend/HixlReadWorker.h"
 #include "rtp_llm/cpp/disaggregate/cache_store/ascend/HixlTimerQueue.h"
@@ -313,7 +315,9 @@ public:
 
 private:
     void start(uint64_t sequence) {
-        sequence_    = sequence;
+        sequence_   = sequence;
+        load_begin_ = std::chrono::steady_clock::now();
+        collector_->markTaskRun();
         auto channel = state_->tcp->getChannel(ip_, port_);
         if (!channel) {
             // Manifest RPC was never sent, so no remote grant exists. Retire locally
@@ -361,9 +365,37 @@ private:
             retireAndFinish(CacheStoreErrorCode::InvalidParams);
             return;
         }
+        transfer_blocks_ = plan.size();
+        transfer_bytes_  = 0;
+        for (const auto& slice : plan) {
+            transfer_bytes_ += slice.bytes;
+        }
+        if (hixlChecksumEnabled()) {
+            expected_checksums_.clear();
+            auto dest_blocks = request_->request_block_buffer->getBlocks();
+            for (const auto& remote : response.blocks()) {
+                if (!remote.has_checksum()) {
+                    continue;
+                }
+                auto it = dest_blocks.find(remote.key());
+                if (it != dest_blocks.end()) {
+                    expected_checksums_.push_back({remote.key(),
+                                                   it->second->addr.get(),
+                                                   it->second->len,
+                                                   it->second->gpu_mem,
+                                                   remote.checksum()});
+                }
+            }
+        }
         auto        self = shared_from_this();
         HixlReadJob job{response.engine_id(), std::move(plan), deadline_, request_, [self](HixlReadResult result) {
-                            self->retireAndFinish(readError(result));
+                            auto error = readError(result);
+                            if (error == CacheStoreErrorCode::None && !self->expected_checksums_.empty()) {
+                                if (!self->verifyBlockChecksums()) {
+                                    error = CacheStoreErrorCode::LoadRdmaWriteFailed;
+                                }
+                            }
+                            self->retireAndFinish(error);
                         }};
         job.source_instance = response.source_instance();
         if (!state_->progress->submit(std::move(job))) {
@@ -393,7 +425,42 @@ private:
         finish(error);
     }
 
+    bool verifyBlockChecksums() {
+        uint64_t matched = 0;
+        uint64_t failed  = 0;
+        for (const auto& item : expected_checksums_) {
+            uint32_t actual = 0;
+            if (!state_->memory->computeBlockChecksum(item.ptr, item.bytes, item.gpu_mem, actual)
+                || actual != item.expected_crc) {
+                ++failed;
+                RTP_LLM_LOG_ERROR(
+                    "HIXL_CHECKSUM_MISMATCH request_id=%s key=%s bytes=%llu expected=0x%08x actual=0x%08x",
+                    request_->request_block_buffer->getRequestId().c_str(),
+                    item.key.c_str(),
+                    static_cast<unsigned long long>(item.bytes),
+                    item.expected_crc,
+                    actual);
+            } else {
+                ++matched;
+            }
+        }
+        HixlTransferMetrics::instance().recordChecksumResult(matched, failed);
+        RTP_LLM_LOG_INFO("HIXL_CHECKSUM_VERIFY request_id=%s blocks=%zu matched=%llu failed=%llu",
+                         request_->request_block_buffer->getRequestId().c_str(),
+                         expected_checksums_.size(),
+                         static_cast<unsigned long long>(matched),
+                         static_cast<unsigned long long>(failed));
+        return failed == 0;
+    }
+
     void finish(CacheStoreErrorCode error) {
+        const auto latency_us = load_begin_ == std::chrono::steady_clock::time_point{} ?
+            0ULL :
+            static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - load_begin_)
+                    .count());
+        HixlTransferMetrics::instance().recordLoadComplete(
+            error == CacheStoreErrorCode::None, transfer_bytes_, transfer_blocks_, latency_us);
         collector_->markRequestCallEnd(0);
         collector_->markEnd(error == CacheStoreErrorCode::None);
         auto completed = std::move(request_);
@@ -449,12 +516,24 @@ private:
                                  [self] { self->release(); });
     }
 
+    struct ExpectedChecksum {
+        std::string key;
+        const void* ptr{nullptr};
+        uint64_t    bytes{0};
+        bool        gpu_mem{false};
+        uint32_t    expected_crc{0};
+    };
+
     std::shared_ptr<HixlClientState>                      state_;
     std::shared_ptr<LoadRequest>                          request_;
     std::shared_ptr<CacheStoreClientLoadMetricsCollector> collector_;
     uint64_t                                              sequence_{0};
     std::atomic<bool>                                     retirement_started_{false};
     std::atomic<uint32_t>                                 release_retries_{0};
+    std::chrono::steady_clock::time_point                 load_begin_{};
+    uint64_t                                              transfer_bytes_{0};
+    uint64_t                                              transfer_blocks_{0};
+    std::vector<ExpectedChecksum>                         expected_checksums_;
     const std::string                                     ip_;
     const uint32_t                                        port_;
     const std::chrono::steady_clock::time_point           deadline_;

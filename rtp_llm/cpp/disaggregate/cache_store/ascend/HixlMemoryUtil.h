@@ -43,6 +43,7 @@ public:
     bool requiresBlockLease() const override {
         return true;
     }
+    bool computeBlockChecksum(const void* ptr, uint64_t size, bool gpu, uint32_t& crc) const override;
 
     void freezeRegistrations();
     void thawAfterDisconnect();

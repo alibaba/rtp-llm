@@ -5,6 +5,7 @@ cc_library(
     srcs = ["HixlMemoryUtil.cc"],
     hdrs = ["HixlMemoryUtil.h"],
     deps = [
+        ":hixl_checksum",
         ":hixl_protocol",
         "//rtp_llm/cpp/disaggregate/cache_store:cache_store_interface",
         "//rtp_llm/cpp/utils:core_utils",
@@ -23,6 +24,7 @@ cc_library(
     srcs = ["HixlManifestService.cc"],
     hdrs = ["HixlManifestService.h"],
     deps = [
+        ":hixl_checksum",
         ":hixl_protocol",
         ":hixl_manifest",
         ":hixl_timer_queue",
@@ -37,6 +39,7 @@ cc_library(
     srcs = ["HixlManifest.cc"],
     hdrs = ["HixlManifest.h"],
     deps = [
+        ":hixl_metrics",
         ":hixl_protocol",
         "//rtp_llm/cpp/disaggregate/cache_store:cache_store_interface",
         "//rtp_llm/cpp/disaggregate/cache_store/ascend/proto:hixl_cache_store_cc_proto",
@@ -56,6 +59,8 @@ cc_library(
     srcs = ["HixlMessager.cc"],
     hdrs = ["HixlMessager.h"],
     deps = [
+        ":hixl_checksum",
+        ":hixl_metrics",
         ":hixl_memory_util",
         ":hixl_read_worker",
         ":hixl_timer_queue",
@@ -69,6 +74,18 @@ cc_library(
         "@//:using_ascend": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
+)
+
+cc_library(
+    name = "hixl_checksum",
+    hdrs = ["HixlChecksum.h"],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "hixl_metrics",
+    hdrs = ["HixlMetrics.h"],
+    visibility = ["//visibility:public"],
 )
 
 cc_library(

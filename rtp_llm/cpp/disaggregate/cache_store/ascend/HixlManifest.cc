@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "rtp_llm/cpp/disaggregate/cache_store/ascend/HixlManifest.h"
+#include "rtp_llm/cpp/disaggregate/cache_store/ascend/HixlMetrics.h"
 
 #include <iterator>
 #include <limits>
@@ -131,6 +132,13 @@ bool HixlSourceGrants::acquireReserved(const std::string&                       
     }
     active->second.blocks      = blocks;
     active->second.acquired_at = std::chrono::steady_clock::now();
+    size_t count               = 0;
+    for (const auto& s : sessions_) {
+        for (const auto& a : s.second.active) {
+            count += !a.second.blocks.empty();
+        }
+    }
+    HixlTransferMetrics::instance().setActiveSourceGrants(count);
     return true;
 }
 
@@ -167,6 +175,13 @@ bool HixlSourceGrants::retire(const std::string& reader,
         while (session->completed.erase(session->retired + 1)) {
             ++session->retired;
         }
+        size_t count = 0;
+        for (const auto& s : sessions_) {
+            for (const auto& a : s.second.active) {
+                count += !a.second.blocks.empty();
+            }
+        }
+        HixlTransferMetrics::instance().setActiveSourceGrants(count);
     }
     return true;
 }

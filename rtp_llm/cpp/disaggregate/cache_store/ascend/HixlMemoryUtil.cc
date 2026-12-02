@@ -1,11 +1,13 @@
 // Copyright (c) 2026 Alibaba Cloud.
 // SPDX-License-Identifier: Apache-2.0
 #include "rtp_llm/cpp/disaggregate/cache_store/ascend/HixlMemoryUtil.h"
+#include "rtp_llm/cpp/disaggregate/cache_store/ascend/HixlChecksum.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace rtp_llm {
 namespace {
@@ -154,6 +156,26 @@ void HixlMemoryUtil::freezeRegistrations() {
 void HixlMemoryUtil::thawAfterDisconnect() {
     std::lock_guard<std::mutex> lock(mutex_);
     frozen_ = false;
+}
+
+bool HixlMemoryUtil::computeBlockChecksum(const void* ptr, uint64_t size, bool gpu, uint32_t& crc) const {
+    if (!ptr || size == 0) {
+        return false;
+    }
+    if (!gpu) {
+        crc = hixlCrc32(ptr, static_cast<size_t>(size));
+        return true;
+    }
+    if (!checked(aclrtSetCurrentContext(context_), "restore checksum context")) {
+        return false;
+    }
+    std::vector<uint8_t> host_buf(static_cast<size_t>(size));
+    if (!checked(aclrtMemcpy(host_buf.data(), host_buf.size(), ptr, host_buf.size(), ACL_MEMCPY_DEVICE_TO_HOST),
+                 "checksum D2H copy")) {
+        return false;
+    }
+    crc = hixlCrc32(host_buf.data(), host_buf.size());
+    return true;
 }
 
 }  // namespace rtp_llm

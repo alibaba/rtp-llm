@@ -24,6 +24,15 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
+cc_library(
+    name = "pd_trace",
+    hdrs = ["PDTrace.h"],
+    srcs = ["PDTrace.cc"],
+    copts = copts(),
+    linkopts = ["-pthread"],
+    visibility = ["//visibility:public"],
+)
+
 # New modular targets
 cc_library(
     name = "core_utils",

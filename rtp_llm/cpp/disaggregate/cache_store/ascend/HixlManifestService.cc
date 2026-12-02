@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Alibaba Cloud.
 // SPDX-License-Identifier: Apache-2.0
 #include "rtp_llm/cpp/disaggregate/cache_store/ascend/HixlManifestService.h"
+#include "rtp_llm/cpp/disaggregate/cache_store/ascend/HixlChecksum.h"
 #include "rtp_llm/cpp/disaggregate/cache_store/ascend/HixlProtocol.h"
 
 #include <utility>
@@ -93,6 +94,12 @@ private:
             descriptor->set_region_id(region.id);
             descriptor->set_region_address(region.address);
             descriptor->set_region_bytes(region.bytes);
+            if (hixlChecksumEnabled()) {
+                uint32_t crc = 0;
+                if (memory_->computeBlockChecksum(block->addr.get(), block->len, block->gpu_mem, crc)) {
+                    descriptor->set_checksum(crc);
+                }
+            }
             ready_.push_back(block);
             pending_.erase(it);
         }

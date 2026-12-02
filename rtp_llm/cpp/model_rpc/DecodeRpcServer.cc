@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/utils/PDTrace.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -379,6 +380,7 @@ void DecodeRpcServer::prepareGenerateContext(DecodeGenerateContext& decode_conte
 }
 
 void DecodeRpcServer::allocateResource(DecodeGenerateContext& decode_context) {
+    PDTraceScope trace_control(PDTraceEvent::DECODE_ALLOCATE_CONTROL, decode_context.request_id);
     RTP_LLM_PROFILE_FUNCTION();
     RTP_LLM_LOG_DEBUG("request [%s] start to allocate resource", decode_context.request_key.c_str());
     auto input                  = QueryConverter::transQuery(&decode_context.allocate_request.input());
@@ -506,6 +508,11 @@ void DecodeRpcServer::allocateResource(DecodeGenerateContext& decode_context) {
                       grpc::StatusCode::INTERNAL,
                       "failed to write allocate output");
 
+    const auto& trace_stream = decode_context.getStream();
+    PDTrace::instance().record(PDTraceEvent::DECODE_ALLOCATED, trace_stream->streamId(), 0, 0,
+                               decode_context.request_id, 0, decode_context.allocate_request.client_id());
+    PDTrace::instance().record(PDTraceEvent::DECODE_CACHE, trace_stream->streamId(), 0, 0,
+                               trace_stream->inputLength(), trace_stream->initialReuseLength());
     RTP_LLM_LOG_DEBUG("request [%s] allocate resource done", decode_context.request_key.c_str());
 }
 
@@ -518,7 +525,10 @@ void DecodeRpcServer::loadCacheFromPrefill(DecodeGenerateContext& decode_context
     GRPC_RET_IF_ERROR(
         decode_context, grpc_stream->Read(&load_request), grpc::StatusCode::INTERNAL, "failed to get loadReqeust");
     decode_context.time_info.updateLoadBeginTime();
+    PDTrace::instance().record(PDTraceEvent::DECODE_LOAD_BEGIN, decode_context.request_id);
     auto load_result = loadCacheForAllRank(decode_context);
+    PDTrace::instance().record(PDTraceEvent::DECODE_LOAD_END, decode_context.request_id, 0, 0,
+                               static_cast<int>(load_result.error_info.code()));
     decode_context.time_info.updateLoadEndTime();
     const auto& error_info      = load_result.error_info;
     auto&       generate_stream = decode_context.getStream();
@@ -619,6 +629,8 @@ void DecodeRpcServer::localGenerate(DecodeGenerateContext& decode_context) {
                       generate_request.stage() == RemoteStage::GENERATE,
                       grpc::StatusCode::INTERNAL,
                       "message first status != RemoteStage::GENERATE");
+    PDTrace::instance().record(PDTraceEvent::DECODE_GENERATE_RECEIVED, generate_stream->streamId());
+    const auto install_begin_ns = PDTrace::instance().enabled() ? PDTrace::nowNs() : 0;
     decode_context.time_info.updateGenerateBeginTime();
     generate_stream->setIsContextStream(false);
     generate_stream->step();
@@ -732,7 +744,9 @@ void DecodeRpcServer::localGenerate(DecodeGenerateContext& decode_context) {
     generate_stream->resetBeginTime(currentTimeUs());
     RTP_LLM_LOG_DEBUG(
         "decode init stream[%s]: %s", generate_stream->streamLogTag().c_str(), generate_stream->debugString().c_str());
+    PDTrace::instance().record(PDTraceEvent::DECODE_READY, generate_stream->streamId());
     engine_->enqueue(generate_stream);
+    PDTrace::instance().record(PDTraceEvent::DECODE_INSTALL_CONTROL, generate_stream->streamId(), 0, install_begin_ns);
     RTP_LLM_LOG_DEBUG("request [%s] enqueue success", decode_context.request_key.c_str());
     decode_context.error_status =
         pollStreamOutput(decode_context.server_context,

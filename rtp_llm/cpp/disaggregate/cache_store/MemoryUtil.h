@@ -28,6 +28,11 @@ public:
         return false;
     }
 
+    // Optional test-mode block CRC32 computation for transfer integrity verification.
+    virtual bool computeBlockChecksum(const void*, uint64_t, bool, uint32_t&) const {
+        return false;
+    }
+
     virtual bool isRdmaMode() = 0;
 };
 

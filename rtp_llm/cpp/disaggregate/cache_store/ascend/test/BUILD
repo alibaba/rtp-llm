@@ -18,6 +18,8 @@ cc_test(
     srcs = ["HixlManifestServiceTest.cc"],
     timeout = "short",
     deps = [
+        "//rtp_llm/cpp/disaggregate/cache_store/ascend:hixl_checksum",
+        "//rtp_llm/cpp/disaggregate/cache_store/ascend:hixl_metrics",
         "//rtp_llm/cpp/disaggregate/cache_store/ascend:hixl_manifest_service",
         "//rtp_llm/cpp/disaggregate/cache_store/ascend:hixl_protocol",
         "//rtp_llm/cpp/disaggregate/cache_store:cache_store_base",

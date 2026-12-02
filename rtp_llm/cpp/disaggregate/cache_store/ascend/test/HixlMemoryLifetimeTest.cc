@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "rtp_llm/cpp/disaggregate/cache_store/ascend/HixlMemoryUtil.h"
 
+#include <cstring>
 #include <functional>
 #include <gtest/gtest.h>
 
@@ -49,6 +50,13 @@ extern "C" aclError aclrtSetCurrentContext(aclrtContext) {
 }
 extern "C" aclError aclrtGetCurrentContext(aclrtContext* context) {
     *context = reinterpret_cast<aclrtContext>(1);
+    return ACL_SUCCESS;
+}
+extern "C" aclError aclrtMemcpy(void* dst, size_t dest_max, const void* src, size_t count, aclrtMemcpyKind) {
+    if (count > dest_max) {
+        return ACL_ERROR_INVALID_PARAM;
+    }
+    std::memcpy(dst, src, count);
     return ACL_SUCCESS;
 }
 
