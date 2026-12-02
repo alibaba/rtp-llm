@@ -35,10 +35,10 @@ public:
     /// @param wait_check_interval_us Retained for compatibility with existing callers.
     /// @param worker_thread_count 工作线程数
     /// @param per_connection_block_count 每个connection最多传输的block数，默认UINT64_MAX表示不限制
-    bool init(int64_t wait_check_interval_us = 1000,
-              int worker_thread_count = 16,
+    bool init(int64_t  wait_check_interval_us     = 1000,
+              int      worker_thread_count        = 16,
               uint64_t per_connection_block_count = UINT64_MAX,
-              int worker_queue_size = 100);
+              int      worker_queue_size          = 4096);
 
     void transfer(::google::protobuf::RpcController*                    controller,
                   const ::rdma_transfer::RdmaLayerBlockTransferRequest* request,
