@@ -1,7 +1,7 @@
 {
   "schema": "navisched-cache-cluster-acceptance/v2",
   "status": "IN_PROGRESS",
-  "updated_at_unix": 1796236320,
+  "updated_at_unix": 1796237713,
   "requirements": {
     "site": "na61",
     "same_site_as_h3": true,
@@ -5446,6 +5446,393 @@
         "write_trials_started": 0
       },
       "scope": "The same SDK configuration can return an empty registry on a development host. Network placement and permissions differ from production workers. A fast HTTP 400 cannot be fixed by extending the application data deadline."
+    }
+  },
+  "second_dataset_pressure_and_business_recovery": {
+    "status": "IN_PROGRESS",
+    "worker_demand": {
+      "observed_at": "2026-12-03T02:42:42.934844+08:00",
+      "business_actor_states": {
+        "ALIVE": 427,
+        "DEAD": 1510,
+        "PENDING_CREATION": 1058,
+        "RESTARTING": 224
+      },
+      "sample_pending_with_one_gpu": 128,
+      "pending_actors_at_resource_query": 1060,
+      "actor_state_scope": "Ray actor summary includes both dataset attempts, terminated actors and actors awaiting restart. A pending actor is a request for resources."
+    },
+    "throughput_and_failures": {
+      "job": 6259751,
+      "as_of_epoch": 1796237624,
+      "aligned_20s_buckets": 140,
+      "first_and_last_buckets": [
+        1796234620,
+        1796237420
+      ],
+      "missing_20s_buckets": 1,
+      "metrics": {
+        "client_write": {
+          "buckets": 140,
+          "positive_buckets": 140,
+          "min": 35.56,
+          "p50": 331.024,
+          "p95": 539.117,
+          "max": 642.012
+        },
+        "client_read": {
+          "buckets": 140,
+          "positive_buckets": 140,
+          "min": 727.732,
+          "p50": 1128.102,
+          "p95": 3751.887,
+          "max": 4574.68
+        },
+        "stored_write": {
+          "buckets": 140,
+          "positive_buckets": 140,
+          "min": 101.741,
+          "p50": 417.794,
+          "p95": 648.222,
+          "max": 1082.017
+        },
+        "read_failed": {
+          "buckets": 140,
+          "positive_buckets": 0,
+          "min": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "write_failed": {
+          "buckets": 140,
+          "positive_buckets": 5,
+          "min": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 1.021
+        },
+        "used_GiB": {
+          "buckets": 140,
+          "positive_buckets": 140,
+          "min": 532.302,
+          "p50": 741.659,
+          "p95": 788.724,
+          "max": 795.309
+        },
+        "max_single_pod_GiB": {
+          "buckets": 140,
+          "positive_buckets": 140,
+          "min": 66.422,
+          "p50": 88.389,
+          "p95": 92.868,
+          "max": 93.842
+        }
+      },
+      "scope": "Correct job/app and complete 10-pod KMon/platform 20s buckets. Throughput MiB/s, failure rates QPS. Cache servers see other apps and replicas. Percentiles describe time buckets, not request latency."
+    },
+    "memory": {
+      "process_observation_utc": [
+        "2026-12-02T18:40:48.959064+00:00",
+        "2026-12-02T18:41:36.188084+00:00"
+      ],
+      "same_process_pid_and_start_ticks": 10,
+      "confirmed_limit_gib": 120,
+      "reserved_gib": 5,
+      "joined": {
+        "offset": {
+          "min": 0.605,
+          "p50": 6.854,
+          "max": 9.989
+        },
+        "cache": {
+          "min": 73.74,
+          "p50": 74.217,
+          "max": 74.377
+        },
+        "pod": {
+          "min": 83.897,
+          "p50": 85.763,
+          "max": 92.574
+        },
+        "rss": {
+          "min": 82.56,
+          "p50": 84.517,
+          "max": 92.228
+        },
+        "headroom": {
+          "min": 27.426,
+          "p50": 34.237,
+          "max": 36.103
+        },
+        "rss_minus_charge": {
+          "min": 8.275,
+          "p50": 10.487,
+          "max": 18.417
+        },
+        "hwm": {
+          "min": 82.584,
+          "p50": 84.524,
+          "max": 92.244
+        },
+        "rss_delta": {
+          "min": 22.431,
+          "p50": 23.982,
+          "max": 33.696
+        }
+      },
+      "scope": "RSS and VmHWM read directly from processes. Platform pod memory and cache charge use nearest mature 20-second bucket for the same pod. Pod memory is a distinct metric and is sampled as max."
+    },
+    "sampled_h3_deliveries": {
+      "job": 6259751,
+      "second_start_epoch": 1796234618,
+      "cutoff_epoch": 1796237289,
+      "eligible_completion_markers": 928,
+      "total_missing_required_files_in_directory_listing": 4,
+      "sampled": 256,
+      "verified_handoffs": 256,
+      "sample_non_success_handoffs": 0,
+      "sample_missing": 0,
+      "positive_restore_seconds": {
+        "n": 29,
+        "p50": 24.9126,
+        "p95": 31.7887,
+        "p99": 34.088,
+        "max": 34.088
+      },
+      "writer_wall_seconds": {
+        "n": 232,
+        "p50": 11.2738,
+        "p95": 25.7676,
+        "p99": 35.9857,
+        "max": 41.4429
+      },
+      "bytes_written": {
+        "n": 232,
+        "p50": 464692214,
+        "p95": 521034400,
+        "p99": 530567889,
+        "max": 530578694
+      },
+      "restored_step_counts": {
+        "4": 18,
+        "1": 3,
+        "3": 4,
+        "2": 4
+      },
+      "base_error_at_receipt": 7,
+      "in_flight_at_receipt": 238,
+      "scope": "Second-round success markers older than 180s. Deterministic hash-ordered sample. Winner and delivered receipt match byte for byte and match marker SHA-256. Read durations are full H3 restores; background write seconds sum storage work for a case."
+    },
+    "indexed_upload_error_lineages": {
+      "log_records": 43,
+      "lineages": 14,
+      "verified_success_handoffs": 14,
+      "no_step_acknowledged_at_receipt": 6,
+      "step_three_acknowledged_at_receipt": 8,
+      "all_base_commit_unacknowledged_at_receipt": true,
+      "pending_at_receipt": 14,
+      "scope": "Current delivered winner with exact lineage, receipts byte-equal, MP4 HEAD compared with the immutable marker. The writer can still have work in flight at receipt time. Several attempts may share a lineage."
+    },
+    "completed_lineage_cleanup": {
+      "observed_at": "2026-12-02T18:44:29.653422+00:00",
+      "job": 6259751,
+      "nodes": 10,
+      "list_calls": 460,
+      "reads": 0,
+      "mutations": 0,
+      "age_of_second_wave_deliveries_s": [
+        217,
+        1862
+      ],
+      "eligible_second_attempt_markers": 737,
+      "outcomes": {
+        "completed_second_wave": {
+          "lineages": 32,
+          "empty_on_all_nodes": 32,
+          "remaining_replica_records": 0,
+          "remaining_unique_chunks": 0,
+          "remaining_unique_gib": 0.0
+        },
+        "upload_error": {
+          "lineages": 14,
+          "empty_on_all_nodes": 14,
+          "remaining_replica_records": 0,
+          "remaining_unique_chunks": 0,
+          "remaining_unique_gib": 0.0
+        }
+      }
+    },
+    "unfinished_lineage_retention": {
+      "job": 6259751,
+      "observed_at": 1796237487,
+      "indexed_distinct_first_dataset_lineages_with_saves": 553,
+      "log_windows_at_page_cap": 0,
+      "no_marker_before_catalog": 32,
+      "newly_completed_at_second_head": 0,
+      "retained_on_current_topology": 32,
+      "sample_steps": {
+        "1": 19,
+        "3": 5,
+        "2": 7,
+        "4": 1
+      },
+      "retained_unique_gib": 14.985,
+      "age_since_save_s_min_max": [
+        2894.3,
+        7480.1
+      ],
+      "all_node_list_count": 320,
+      "sampled_independent_reads": [
+        {
+          "observed_first_dataset_step": 1,
+          "observed_gpu_oom": true,
+          "outcome": "verified",
+          "validated_prefix_bytes": 414207254,
+          "cold_get_ms": 3346.69,
+          "committed_step": 1,
+          "total_steps": 4,
+          "verified_base_and_state_bytes": [
+            378384408,
+            35610793
+          ]
+        },
+        {
+          "observed_first_dataset_step": 1,
+          "observed_gpu_oom": false,
+          "outcome": "verified",
+          "validated_prefix_bytes": 423237582,
+          "cold_get_ms": 3264.15,
+          "committed_step": 1,
+          "total_steps": 4,
+          "verified_base_and_state_bytes": [
+            385471488,
+            37546153
+          ]
+        },
+        {
+          "observed_first_dataset_step": 2,
+          "observed_gpu_oom": false,
+          "outcome": "verified",
+          "validated_prefix_bytes": 572239431,
+          "cold_get_ms": 4418.83,
+          "committed_step": 4,
+          "total_steps": 4,
+          "verified_base_and_state_bytes": [
+            406281654,
+            41416874
+          ]
+        },
+        {
+          "observed_first_dataset_step": 4,
+          "observed_gpu_oom": false,
+          "outcome": "verified",
+          "validated_prefix_bytes": 517487446,
+          "cold_get_ms": 3862.03,
+          "committed_step": 4,
+          "total_steps": 4,
+          "verified_base_and_state_bytes": [
+            377462712,
+            34939561
+          ]
+        }
+      ],
+      "scope": "Completed status checked before and after all-node metadata inspection. Full GET entries validate the content hash in the committed conditioning and state references. The GPU failure is reported by the model handoff and followed by a separate read-only cache client."
+    },
+    "canonical_delivery_reconciliation": {
+      "job": 6259751,
+      "rechecked_at": 1796237713,
+      "affected": 4,
+      "canonical_video_and_receipt_verified": 4,
+      "handoff_counts": {
+        "missing": 1,
+        "error": 3
+      },
+      "cases": [
+        {
+          "originally_missing": [
+            ".result.json",
+            ".receipt.json",
+            ".mp4"
+          ],
+          "before_handoff": null,
+          "before_phase": null,
+          "prior_handoff_older_than_marker": null,
+          "explicit_oss_timeout": false,
+          "video_bytes": 8430793,
+          "full_video_and_receipt_verified": true,
+          "conditional_copy_and_verification_s": 23.838,
+          "handoff_at_recheck": "missing"
+        },
+        {
+          "originally_missing": [
+            ".receipt.json",
+            ".mp4"
+          ],
+          "before_handoff": "error",
+          "before_phase": "commit",
+          "prior_handoff_older_than_marker": false,
+          "explicit_oss_timeout": true,
+          "video_bytes": 12339538,
+          "full_video_and_receipt_verified": true,
+          "conditional_copy_and_verification_s": 34.736,
+          "handoff_at_recheck": "error"
+        },
+        {
+          "originally_missing": [
+            ".receipt.json",
+            ".mp4"
+          ],
+          "before_handoff": "error",
+          "before_phase": "commit",
+          "prior_handoff_older_than_marker": false,
+          "explicit_oss_timeout": true,
+          "video_bytes": 12072178,
+          "full_video_and_receipt_verified": true,
+          "conditional_copy_and_verification_s": 36.018,
+          "handoff_at_recheck": "error"
+        },
+        {
+          "originally_missing": [
+            ".receipt.json",
+            ".mp4"
+          ],
+          "before_handoff": "error",
+          "before_phase": "generation",
+          "prior_handoff_older_than_marker": true,
+          "explicit_oss_timeout": false,
+          "video_bytes": 9660902,
+          "full_video_and_receipt_verified": true,
+          "conditional_copy_and_verification_s": 27.595,
+          "handoff_at_recheck": "error"
+        }
+      ],
+      "scope": "Restored only the outputs specified by the immutable completion markers through CommitStore.committed. Checked whole winner and canonical MP4 bodies and both receipts. The active H3 driver owns the business handoffs and table delivery."
+    },
+    "restored_but_inference_failed": {
+      "restored_step": 1,
+      "new_handoff_status": "error",
+      "phase": "generation",
+      "scope": "capacity",
+      "device_capacity_gib": 71.12,
+      "failed_allocation_gib": 2.65,
+      "independent_checkpoint_read": {
+        "observed_first_dataset_step": 1,
+        "observed_gpu_oom": true,
+        "outcome": "verified",
+        "time": "2026-12-02T18:50:30.739300+00:00",
+        "discovered_nodes": 10,
+        "validated_prefix_bytes": 414207254,
+        "cold_get_ms": 3346.69,
+        "committed_step": 1,
+        "total_steps": 4,
+        "verified_base_and_state_bytes": [
+          378384408,
+          35610793
+        ],
+        "mutations": 0
+      },
+      "scope_note": "A later cold read verified the conditioning and step-state payload SHA-256 after the GPU generation failed."
     }
   }
 }
