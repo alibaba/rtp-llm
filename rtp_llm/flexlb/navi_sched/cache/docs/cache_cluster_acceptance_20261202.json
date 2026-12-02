@@ -1,7 +1,7 @@
 {
   "schema": "navisched-cache-cluster-acceptance/v2",
   "status": "IN_PROGRESS",
-  "updated_at_unix": 1796207428,
+  "updated_at_unix": 1796219102,
   "requirements": {
     "site": "na61",
     "same_site_as_h3": true,
@@ -98,9 +98,9 @@
     "per_worker_resource_configuration_preserved": true
   },
   "pending": [
-    "verify actual allocation and readiness of requested 1500 H3 GPU workers",
-    "observe full-input H3 generation and sustained real checkpoint writes on the final cache cluster",
-    "verify current H3 client metric tags and error/capacity trends under real business writes"
+    "verify 1,500 concurrently ready H3 GPU workers with full production input",
+    "verify the new idle QPS series in a long-lived cloud client and, after rollout, in the storage service",
+    "apply the new images to the active full workload and storage nodes at an authorized transition, then verify the production error trends"
   ],
   "historical_evidence": {
     "scope": "Superseded EA119/EA120 ten-node 8 CPU / 96 GiB tests; deployments were deleted. These results do not prove current NA61 16 CPU / 120 GiB acceptance.",
@@ -3993,5 +3993,72 @@
     "omega_dadi_job": 154503422,
     "omega_canary_image_digest": "sha256:cac2222da5a8b4e4a64e8dca169974b88c0b5c9f1b252ae7e0dcea13c1e7efca",
     "limits": "Collector tests covered 30 idle collection intervals and periodic Navi activation. Dashboard continuity for the new rate series on a long-lived cloud runtime is pending. The live business job remains on image 2098."
+  },
+  "full_job_server_load_2134": {
+    "job": 6255595,
+    "observed_at": "2026-12-02T21:36:08.091349+08:00",
+    "memory_window": [
+      "2026-12-02T16:21:41+08:00",
+      "2026-12-02T21:33:00+08:00"
+    ],
+    "metric": "pod_memory_usage_bytes",
+    "returned_bucket_spacing_s": 60,
+    "nodes_ready": 10,
+    "nodes_on_same_server_pid_and_start_time_as_50k_test": 10,
+    "cpu_per_node": 16,
+    "container_GiB": 120,
+    "reserve_GiB": 5,
+    "cache_budget_GiB": 115,
+    "max_observed_pod_GiB": 56.189,
+    "max_server_lifetime_hwm_GiB": 54.071,
+    "serving_window": [
+      "2026-12-02T21:04:40+08:00",
+      "2026-12-02T21:34:40+08:00"
+    ],
+    "metrics": {
+      "Chunk 写入吞吐": {
+        "avg": 26.68,
+        "max": 141.647,
+        "buckets": 90,
+        "unit": "MiB/s"
+      },
+      "Chunk 读取吞吐": {
+        "avg": 71.096,
+        "max": 212.822,
+        "buckets": 90,
+        "unit": "MiB/s"
+      },
+      "Chunk 写入 QPS": {
+        "avg": 28.413,
+        "max": 145.188,
+        "buckets": 90,
+        "unit": "QPS"
+      },
+      "已用缓存": {
+        "avg": 520.744,
+        "max": 536.317,
+        "buckets": 91,
+        "unit": "GiB"
+      },
+      "缓存利用率": {
+        "avg": 45.268,
+        "max": 46.636,
+        "buckets": 1801,
+        "unit": "%"
+      }
+    },
+    "scope": "Pod samples and process VmHWM cover all work in their respective time windows; the server-side dashboard includes all clients. No cache node was restarted for this observation.",
+    "samples_per_pod": [
+      311,
+      311,
+      311,
+      311,
+      311,
+      311,
+      311,
+      311,
+      311,
+      311
+    ]
   }
 }
