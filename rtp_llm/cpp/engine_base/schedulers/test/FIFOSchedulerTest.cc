@@ -1,3 +1,4 @@
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <iostream>
@@ -7,6 +8,7 @@
 #include <numeric>
 #include <future>
 #include <string>
+#include <thread>
 #include "torch/all.h"
 #include "gmock/gmock-actions.h"
 #include "gmock/gmock-function-mocker.h"
@@ -7564,6 +7566,305 @@ TEST_F(FIFOSchedulerTest, testGlobalChunkBudgetValidatesFanoutReuseAndShortFinal
     ASSERT_TRUE(unaligned_stream->hasError());
     ASSERT_TRUE(unaligned_stream->isFinished());
     ASSERT_EQ(short_stream->currentBatchSize(), 8);
+}
+
+TEST_F(FIFOSchedulerTest, testDpIdleWaitSkipsTenMsBarrierWhenPeersActiveAndSleepsWhenClusterIdle) {
+    CacheConfig                     cache_config  = makeMhaCacheConfig(1, 4, 1, 4, 8, rtp_llm::DataType::TYPE_FP16);
+    std::shared_ptr<KVCacheManager> cache_manager = std::make_shared<KVCacheManager>(cache_config);
+    ASSERT_TRUE(cache_manager->init());
+    ResourceContext resource_context;
+    resource_context.cache_manager = cache_manager;
+
+    ModelConfig model_config;
+    model_config.max_seq_len = 8192;
+    RuntimeConfig runtime_config;
+    runtime_config.max_generate_batch_size                     = 16;
+    runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    parallelism_config.dp_size = 8;
+    parallelism_config.tp_rank = 0;
+
+    FIFOScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    ASSERT_TRUE(scheduler.need_fill_fake_stream_);
+
+    // 1. Cluster genuinely idle (no recent work, no active peers): schedule() sleeps ~10ms.
+    EXPECT_FALSE(scheduler.shouldSkipDpFakeIdleWait());
+    const auto idle_start  = std::chrono::steady_clock::now();
+    auto       idle_result = scheduler.schedule();
+    const auto idle_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - idle_start).count();
+    ASSERT_TRUE(idle_result.ok());
+    EXPECT_TRUE(idle_result->streams.empty());
+    EXPECT_GE(idle_ms, 8);
+
+    // 2. When any DP peer is reported active, empty schedules skip the 10ms wait up to
+    // kDpPeerActiveMaxFakeSteps consecutive fake steps, then force a single probe yield so a
+    // phase-misaligned 0-QPS barrier wait cannot self-latch forever.
+    scheduler.reportDpStepActivity(/*has_local_real_work=*/false, /*any_dp_active=*/true);
+    EXPECT_TRUE(scheduler.shouldSkipDpFakeIdleWait());
+    const auto active_start = std::chrono::steady_clock::now();
+    for (uint32_t step = 0; step < FIFOScheduler::kDpPeerActiveMaxFakeSteps; ++step) {
+        EXPECT_TRUE(scheduler.shouldSkipDpFakeIdleWait());
+        auto res = scheduler.schedule();
+        ASSERT_TRUE(res.ok());
+        EXPECT_TRUE(res->streams.empty());
+        EXPECT_EQ(scheduler.dp_consecutive_peer_fake_steps_, step + 1);
+        scheduler.reportDpStepActivity(/*has_local_real_work=*/false, /*any_dp_active=*/true);
+    }
+    const auto active_total_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - active_start).count();
+    // 32 * 10ms = 320ms if sleeping; skipping the wait finishes well under 100ms.
+    EXPECT_LT(active_total_ms, 100);
+
+    // Peer fake-skip budget exhausted: reportDpStepActivity(false, true) must not prevent
+    // the single probe yield, which sleeps ~10ms and clears dp_peer_active_.
+    EXPECT_FALSE(scheduler.shouldSkipDpFakeIdleWait());
+    const auto probe_start = std::chrono::steady_clock::now();
+    auto       probe_res   = scheduler.schedule();
+    const auto probe_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - probe_start).count();
+    ASSERT_TRUE(probe_res.ok());
+    EXPECT_TRUE(probe_res->streams.empty());
+    EXPECT_GE(probe_ms, 8);
+    EXPECT_FALSE(scheduler.dp_peer_active_);
+    EXPECT_EQ(scheduler.dp_consecutive_peer_fake_steps_, 0u);
+    EXPECT_FALSE(scheduler.shouldSkipDpFakeIdleWait());
+
+    // After a probe yield, a genuinely active peer re-arms another window, while an idle
+    // peer leaves the scheduler in idle-sleep mode.
+    scheduler.reportDpStepActivity(/*has_local_real_work=*/false, /*any_dp_active=*/true);
+    EXPECT_TRUE(scheduler.shouldSkipDpFakeIdleWait());
+    scheduler.reportDpStepActivity(/*has_local_real_work=*/false, /*any_dp_active=*/false);
+    EXPECT_FALSE(scheduler.shouldSkipDpFakeIdleWait());
+
+    // 3. Once local work runs, hysteresis resets and allows kDpIdleHysteresisSteps immediate tail
+    // steps before sleeping 10ms again.
+    std::shared_ptr<GenerateInput> query = make_shared<GenerateInput>();
+    query->input_ids                     = torch::tensor({1}, torch::kInt32);
+    query->generate_config               = makeTestGenerateConfig();
+    auto stream = make_shared<NormalGenerateStream>(query, model_config, runtime_config, resource_context, nullptr);
+    ASSERT_TRUE(scheduler.enqueue(stream).ok());
+    auto work_batch = scheduler.schedule();
+    ASSERT_TRUE(work_batch.ok());
+    ASSERT_EQ(work_batch->streams.size(), 1u);
+    scheduler.reportDpStepActivity(/*has_local_real_work=*/true, /*any_dp_active=*/true);
+    EXPECT_FALSE(scheduler.dp_peer_active_);
+    EXPECT_EQ(scheduler.dp_consecutive_idle_steps_, 0u);
+    EXPECT_EQ(scheduler.dp_consecutive_peer_fake_steps_, 0u);
+    stream->reportEvent(StreamEvents::GenerateDone);
+
+    // Reap done stream and drain post-work hysteresis; verify exact state transitions and a
+    // timing bound strictly below kDpIdleHysteresisSteps * 10ms (80ms) so 10ms sleeps cannot pass.
+    const auto drain_start = std::chrono::steady_clock::now();
+    for (uint32_t i = 0; i < FIFOScheduler::kDpIdleHysteresisSteps; ++i) {
+        EXPECT_TRUE(scheduler.shouldSkipDpFakeIdleWait());
+        EXPECT_EQ(scheduler.dp_consecutive_idle_steps_, i);
+        auto res = scheduler.schedule();
+        ASSERT_TRUE(res.ok());
+        EXPECT_TRUE(res->streams.empty());
+    }
+    const auto drain_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - drain_start).count();
+    EXPECT_LT(drain_ms, 40);
+    EXPECT_EQ(scheduler.dp_consecutive_idle_steps_, FIFOScheduler::kDpIdleHysteresisSteps);
+    EXPECT_FALSE(scheduler.shouldSkipDpFakeIdleWait());
+
+    // Hysteresis exhausted with inactive peers -> 10ms sleep resumes to avoid busy spinning at 0 QPS.
+    const auto final_idle_start = std::chrono::steady_clock::now();
+    auto       final_idle_res   = scheduler.schedule();
+    const auto final_idle_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - final_idle_start)
+            .count();
+    ASSERT_TRUE(final_idle_res.ok());
+    EXPECT_TRUE(final_idle_res->streams.empty());
+    EXPECT_GE(final_idle_ms, 8);
+}
+
+TEST_F(FIFOSchedulerTest, testDpPeerWakeupInterruptsIdleWaitImmediately) {
+    CacheConfig                     cache_config  = makeMhaCacheConfig(1, 4, 1, 4, 8, rtp_llm::DataType::TYPE_FP16);
+    std::shared_ptr<KVCacheManager> cache_manager = std::make_shared<KVCacheManager>(cache_config);
+    ASSERT_TRUE(cache_manager->init());
+    ResourceContext resource_context;
+    resource_context.cache_manager = cache_manager;
+
+    ModelConfig model_config;
+    model_config.max_seq_len = 8192;
+    RuntimeConfig runtime_config;
+    runtime_config.max_generate_batch_size                     = 16;
+    runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    parallelism_config.dp_size = 4;
+    parallelism_config.tp_rank = 0;
+
+    FIFOScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    ASSERT_TRUE(scheduler.need_fill_fake_stream_);
+    ASSERT_FALSE(scheduler.shouldSkipDpFakeIdleWait());
+
+    // 1. Deterministic multi-threaded proof that reportDpStepActivity() flips waitPredicate()
+    // and wakes a waiter blocked on cond_ via notify_all().
+    std::promise<void> waiting_promise;
+    auto               waiting_future = waiting_promise.get_future();
+    bool               woke           = false;
+    int64_t            wake_ms        = 0;
+    std::thread        cond_waiter([&]() {
+        std::unique_lock<std::mutex> lock(scheduler.lock_);
+        EXPECT_FALSE(scheduler.waitPredicate());
+        waiting_promise.set_value();
+        const auto t0 = std::chrono::steady_clock::now();
+        woke = scheduler.cond_.wait_for(lock, std::chrono::seconds(5), [&]() { return scheduler.waitPredicate(); });
+        wake_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    });
+    waiting_future.wait();
+    scheduler.reportDpStepActivity(/*has_local_real_work=*/false, /*any_dp_active=*/true);
+    cond_waiter.join();
+    EXPECT_TRUE(woke);
+    EXPECT_LT(wake_ms, 500);
+    EXPECT_TRUE(scheduler.shouldSkipDpFakeIdleWait());
+
+    // 2. End-to-end multi-threaded schedule() wakeup plus tight burst check (10 * 10ms = 100ms
+    // if sleeping; non-blocking path completes well below 40ms).
+    scheduler.reportDpStepActivity(/*has_local_real_work=*/false, /*any_dp_active=*/false);
+    std::atomic<bool>              entered{false};
+    absl::StatusOr<ScheduleOutput> thread_res;
+    std::thread                    schedule_worker([&]() {
+        entered.store(true, std::memory_order_release);
+        thread_res = scheduler.schedule();
+    });
+    while (!entered.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    scheduler.reportDpStepActivity(/*has_local_real_work=*/false, /*any_dp_active=*/true);
+    schedule_worker.join();
+    ASSERT_TRUE(thread_res.ok());
+    EXPECT_TRUE(thread_res->streams.empty());
+
+    const auto burst_start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 10; ++i) {
+        EXPECT_TRUE(scheduler.shouldSkipDpFakeIdleWait());
+        auto res = scheduler.schedule();
+        ASSERT_TRUE(res.ok());
+        EXPECT_TRUE(res->streams.empty());
+    }
+    const auto burst_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - burst_start).count();
+    EXPECT_LT(burst_ms, 40);
+
+    // 3. Even when peer fake-skip budget is exhausted (probe yield), local enqueue() interrupts
+    // the wait immediately.
+    scheduler.dp_consecutive_peer_fake_steps_ = FIFOScheduler::kDpPeerActiveMaxFakeSteps;
+    scheduler.reportDpStepActivity(/*has_local_real_work=*/false, /*any_dp_active=*/true);
+    EXPECT_FALSE(scheduler.shouldSkipDpFakeIdleWait());
+
+    std::promise<void> enqueue_wait_promise;
+    auto               enqueue_wait_future = enqueue_wait_promise.get_future();
+    bool               enqueue_woke        = false;
+    int64_t            enqueue_wake_ms     = 0;
+    std::thread        enqueue_waiter([&]() {
+        std::unique_lock<std::mutex> lock(scheduler.lock_);
+        EXPECT_FALSE(scheduler.waitPredicate());
+        enqueue_wait_promise.set_value();
+        const auto t0 = std::chrono::steady_clock::now();
+        enqueue_woke =
+            scheduler.cond_.wait_for(lock, std::chrono::seconds(5), [&]() { return scheduler.waitPredicate(); });
+        enqueue_wake_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    });
+    enqueue_wait_future.wait();
+    std::shared_ptr<GenerateInput> query = make_shared<GenerateInput>();
+    query->input_ids                     = torch::tensor({1}, torch::kInt32);
+    query->generate_config               = makeTestGenerateConfig();
+    auto stream = make_shared<NormalGenerateStream>(query, model_config, runtime_config, resource_context, nullptr);
+    const auto enqueue_status = scheduler.enqueue(stream);
+    if (!enqueue_status.ok()) {
+        (void)scheduler.requestStop();
+    }
+    enqueue_waiter.join();
+    ASSERT_TRUE(enqueue_status.ok());
+    EXPECT_TRUE(enqueue_woke);
+    EXPECT_LT(enqueue_wake_ms, 500);
+}
+
+TEST_F(FIFOSchedulerTest, testDpActivityReportIsNoOpWhenFakeFillDisabled) {
+    CacheConfig                     cache_config  = makeMhaCacheConfig(1, 4, 1, 4, 8, rtp_llm::DataType::TYPE_FP16);
+    std::shared_ptr<KVCacheManager> cache_manager = std::make_shared<KVCacheManager>(cache_config);
+    ASSERT_TRUE(cache_manager->init());
+
+    ModelConfig model_config;
+    model_config.max_seq_len = 8192;
+    RuntimeConfig runtime_config;
+    runtime_config.max_generate_batch_size                     = 16;
+    runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
+    PDSepConfig pd_sep_config;
+
+    for (const auto& cfg : std::vector<std::pair<int64_t, int64_t>>{{1, 0}, {4, 1}}) {
+        ParallelismConfig parallelism_config;
+        parallelism_config.dp_size = cfg.first;
+        parallelism_config.tp_rank = cfg.second;
+        FIFOScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+        ASSERT_FALSE(scheduler.need_fill_fake_stream_);
+        EXPECT_FALSE(scheduler.shouldSkipDpFakeIdleWait());
+
+        scheduler.reportDpStepActivity(/*has_local_real_work=*/false, /*any_dp_active=*/true);
+        scheduler.reportDpStepActivity(/*has_local_real_work=*/true, /*any_dp_active=*/true);
+        EXPECT_FALSE(scheduler.dp_peer_active_);
+        EXPECT_FALSE(scheduler.shouldSkipDpFakeIdleWait());
+        EXPECT_FALSE(scheduler.waitPredicate());
+    }
+}
+
+TEST_F(FIFOSchedulerTest, testDpHysteresisResetsOnChunkedPrefillEarlyReturn) {
+    ChunkSchedulerTestConfig config;
+    config.role_type          = RoleType::PDFUSION;
+    config.seq_size_per_block = 2;
+    config.prefill_chunk_size = 4;
+    ChunkSchedulerTestEnv<FIFOScheduler> env(config);
+    env.parallelism_config.dp_size = 4;
+    env.parallelism_config.tp_rank = 0;
+    ASSERT_TRUE(env.init());
+    auto& scheduler = env.scheduler();
+    ASSERT_TRUE(scheduler.need_fill_fake_stream_);
+    ASSERT_GT(scheduler.prefill_chunk_size_, 0);
+
+    // Prime exhausted idle hysteresis and a non-zero peer-fake counter.
+    scheduler.dp_consecutive_idle_steps_      = FIFOScheduler::kDpIdleHysteresisSteps;
+    scheduler.dp_consecutive_peer_fake_steps_ = 5;
+    EXPECT_FALSE(scheduler.shouldSkipDpFakeIdleWait());
+
+    // Scheduling a chunked prefill takes the prefill_chunk_size_ > 0 early-return path and
+    // must reset both DP idle hysteresis and peer-fake step counters.
+    auto stream = env.makeStream({1, 2, 3, 4, 5, 6}, /*max_new_tokens=*/4);
+    ASSERT_TRUE(scheduler.enqueue(stream).ok());
+    auto batch = scheduler.schedule();
+    ASSERT_TRUE(batch.ok());
+    ASSERT_EQ(batch->streams.size(), 1u);
+    EXPECT_TRUE(batch->streams.front()->isContextStream());
+    EXPECT_EQ(scheduler.dp_consecutive_idle_steps_, 0u);
+    EXPECT_EQ(scheduler.dp_consecutive_peer_fake_steps_, 0u);
+    EXPECT_TRUE(scheduler.shouldSkipDpFakeIdleWait());
+
+    stream->reportEvent(StreamEvents::GenerateDone);
+    const auto drain_start = std::chrono::steady_clock::now();
+    for (uint32_t i = 0; i < FIFOScheduler::kDpIdleHysteresisSteps; ++i) {
+        EXPECT_TRUE(scheduler.shouldSkipDpFakeIdleWait());
+        auto res = scheduler.schedule();
+        ASSERT_TRUE(res.ok());
+        EXPECT_TRUE(res->streams.empty());
+    }
+    const auto drain_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - drain_start).count();
+    EXPECT_LT(drain_ms, 40);
+    EXPECT_FALSE(scheduler.shouldSkipDpFakeIdleWait());
+
+    const auto idle_start = std::chrono::steady_clock::now();
+    auto       idle_res   = scheduler.schedule();
+    const auto idle_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - idle_start).count();
+    ASSERT_TRUE(idle_res.ok());
+    EXPECT_TRUE(idle_res->streams.empty());
+    EXPECT_GE(idle_ms, 8);
 }
 
 }  // namespace rtp_llm

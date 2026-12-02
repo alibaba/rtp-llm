@@ -3006,4 +3006,79 @@ TEST_F(NormalEngineTest, testAllowsUnsupportedCombosWithoutOutputVocab) {
     EXPECT_NE(dynamic_cast<MtpExecutor*>(engine.executor_.get()), nullptr);
 }
 
+TEST_F(NormalEngineTest, testDpFakeStepBaselineAvoidsSlowFakeSelfLatch) {
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+
+    // First fake-only step calibrates the baseline without claiming peer activity,
+    // even when an all-idle fake step exceeds 2ms (e.g., large MoE models).
+    EXPECT_FALSE(engine->observeDpFakeStepPeerActive(5000));
+    EXPECT_EQ(engine->dp_fake_step_baseline_us_, 5000);
+    EXPECT_FALSE(engine->observeDpFakeStepPeerActive(5200));
+    EXPECT_FALSE(engine->observeDpFakeStepPeerActive(5400));
+
+    // A genuine peer-active burst above baseline + max(2000, baseline/2) triggers peer activity
+    // without inflating the idle baseline.
+    const int64_t baseline_before_burst = engine->dp_fake_step_baseline_us_;
+    EXPECT_TRUE(engine->observeDpFakeStepPeerActive(10000));
+    EXPECT_EQ(engine->dp_fake_step_baseline_us_, baseline_before_burst);
+
+    // Faster all-idle fake steps adapt the baseline downward immediately.
+    EXPECT_FALSE(engine->observeDpFakeStepPeerActive(400));
+    EXPECT_EQ(engine->dp_fake_step_baseline_us_, 400);
+    EXPECT_FALSE(engine->observeDpFakeStepPeerActive(2399));
+    EXPECT_TRUE(engine->observeDpFakeStepPeerActive(3000));
+}
+
+TEST_F(NormalEngineTest, testDpStepClearsPeerActiveOnExecutorExceptionOrError) {
+    class FailingExecutor: public Executor {
+    public:
+        bool throw_exception = false;
+
+        absl::Status process(const ScheduleOutput&, int64_t) override {
+            if (throw_exception) {
+                throw std::runtime_error("simulated executor throw");
+            }
+            return absl::InternalError("simulated executor status error");
+        }
+    };
+
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+    engine->parallelism_config.dp_size = 2;
+    engine->parallelism_config.tp_rank = 0;
+
+    auto  scheduler     = std::make_unique<FIFOScheduler>(engine->runtime_config,
+                                                     engine->model_config_,
+                                                     engine->pd_sep_config,
+                                                     engine->parallelism_config,
+                                                     engine->resource_context_.cache_manager);
+    auto* scheduler_ptr = scheduler.get();
+    engine->scheduler_  = std::move(scheduler);
+
+    auto  executor     = std::make_unique<FailingExecutor>();
+    auto* executor_ptr = executor.get();
+    engine->executor_  = std::move(executor);
+
+    // Exception thrown by executor_->process() must clear dp_peer_active_ via RAII guard.
+    scheduler_ptr->reportDpStepActivity(/*has_local_real_work=*/false, /*any_dp_active=*/true);
+    ASSERT_TRUE(scheduler_ptr->dp_peer_active_);
+    executor_ptr->throw_exception = true;
+    EXPECT_THROW((void)engine->step(), std::runtime_error);
+    EXPECT_FALSE(scheduler_ptr->dp_peer_active_);
+    EXPECT_FALSE(scheduler_ptr->shouldSkipDpFakeIdleWait());
+
+    // Non-OK status returned by executor_->process() must also clear dp_peer_active_.
+    scheduler_ptr->reportDpStepActivity(/*has_local_real_work=*/false, /*any_dp_active=*/true);
+    ASSERT_TRUE(scheduler_ptr->dp_peer_active_);
+    executor_ptr->throw_exception = false;
+    EXPECT_FALSE(engine->step().ok());
+    EXPECT_FALSE(scheduler_ptr->dp_peer_active_);
+    EXPECT_FALSE(scheduler_ptr->shouldSkipDpFakeIdleWait());
+
+    // engine->stop() already joined and cleared loop_thread_; release the injected test executor
+    // before ~NormalEngine() calls stop() again.
+    engine->executor_.reset();
+}
+
 }  // namespace rtp_llm

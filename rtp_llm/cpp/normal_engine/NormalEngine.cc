@@ -1488,12 +1488,14 @@ absl::Status NormalEngine::step() try {
 
     int64_t        tps_schedule_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
     ScheduleOutput schedule_output;
-    auto&          streams = schedule_output.streams;
+    auto&          streams             = schedule_output.streams;
+    bool           had_local_real_work = false;
     if (parallelism_config.tp_rank == 0) {
         {
             RTP_LLM_PROFILE_SCOPE_DYNAMIC("engine.normal.schedule(reserve_step=%d)", reserve_step_);
             CHECK_AND_ASSIGN(schedule_output, scheduler_->schedule());
         }
+        had_local_real_work = !streams.empty();
         if (parallelism_config.dp_size > 1) {
             RTP_LLM_PROFILE_SCOPE("engine.normal.may_add_fake_stream_work");
             mayAddFakeStream(streams);
@@ -1536,7 +1538,35 @@ absl::Status NormalEngine::step() try {
         // Both executors drive profiling from actual model-work callbacks,
         // after TP input synchronization has rejected idle steps.
         RTP_LLM_PROFILE_SCOPE_DYNAMIC("engine.normal.execute(stream_size=%zu)", streams.size());
+        const bool track_dp_activity = parallelism_config.tp_rank == 0 && parallelism_config.dp_size > 1 && scheduler_;
+        const int64_t exec_begin_us  = track_dp_activity ? autil::TimeUtility::currentTimeInMicroSeconds() : 0;
+        // Clear dp_peer_active_ on any exception or non-ok exit from executor_->process().
+        struct DpStepActivityResetGuard {
+            SchedulerBase* scheduler = nullptr;
+            bool           reported  = false;
+            ~DpStepActivityResetGuard() {
+                if (scheduler && !reported) {
+                    try {
+                        scheduler->reportDpStepActivity(false, false);
+                    } catch (...) {}
+                }
+            }
+        } dp_activity_guard{track_dp_activity ? scheduler_.get() : nullptr, false};
+
         status = executor_->process(schedule_output, tps_schedule_time_us);
+        if (track_dp_activity) {
+            if (status.ok()) {
+                // Active DP/EP peers block fake-only steps inside EP collectives/cudaSyncAndCheck
+                // significantly longer than the adaptive all-idle fake-step baseline.
+                const bool any_dp_active =
+                    had_local_real_work
+                    || observeDpFakeStepPeerActive(autil::TimeUtility::currentTimeInMicroSeconds() - exec_begin_us);
+                scheduler_->reportDpStepActivity(had_local_real_work, any_dp_active);
+            } else {
+                scheduler_->reportDpStepActivity(false, false);
+            }
+            dp_activity_guard.reported = true;
+        }
     }
 
     if (!streams.empty()) {
@@ -1658,6 +1688,27 @@ bool NormalEngine::shouldEarlyReturnEmptyBatch(bool streams_empty, int64_t tp_si
 
 bool NormalEngine::shouldAddMtpFakePrefill(bool has_prefill, bool use_batch_decode_scheduler, int64_t dp_size) {
     return !has_prefill && (!use_batch_decode_scheduler || dp_size > 1);
+}
+
+bool NormalEngine::observeDpFakeStepPeerActive(int64_t exec_duration_us) {
+    const int64_t duration_us = std::max<int64_t>(exec_duration_us, 0);
+    if (dp_fake_step_baseline_us_ < 0) {
+        dp_fake_step_baseline_us_ = duration_us;
+        return false;
+    }
+    const int64_t margin_us    = std::max<int64_t>(kDpPeerActiveMinMarginUs, dp_fake_step_baseline_us_ / 2);
+    const int64_t threshold_us = dp_fake_step_baseline_us_ + margin_us;
+    if (duration_us >= threshold_us) {
+        return true;
+    }
+    if (duration_us < dp_fake_step_baseline_us_) {
+        dp_fake_step_baseline_us_ = duration_us;
+    } else {
+        // Gently track upward idle drift (e.g. thermal/clock changes) without letting
+        // peer-active steps inflate the all-idle fake baseline.
+        dp_fake_step_baseline_us_ += (duration_us - dp_fake_step_baseline_us_) / 8;
+    }
+    return false;
 }
 
 void NormalEngine::mayAddFakeStream(std::list<GenerateStreamPtr>& streams) {

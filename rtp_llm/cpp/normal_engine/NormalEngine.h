@@ -97,6 +97,7 @@ private:
     static bool   shouldEarlyReturnEmptyBatch(bool streams_empty, int64_t tp_size);
     static bool   shouldAddMtpFakePrefill(bool has_prefill, bool use_batch_decode_scheduler, int64_t dp_size);
     void          mayAddFakeStream(std::list<GenerateStreamPtr>& streams);
+    bool          observeDpFakeStepPeerActive(int64_t exec_duration_us);
 
     void initExecutor(const EngineInitParams& params);
 
@@ -128,7 +129,9 @@ private:
     kmonitor::MetricsReporterPtr                  metrics_reporter_;
     std::unique_ptr<ProposeModelEngineInitParams> propose_params_;
     StepWindowProfiler                            step_profiler_;
-    int                                           reserve_step_ = 0;
+    int                                           reserve_step_             = 0;
+    static constexpr int64_t                      kDpPeerActiveMinMarginUs  = 2000;
+    int64_t                                       dp_fake_step_baseline_us_ = -1;
 };
 
 }  // namespace rtp_llm
