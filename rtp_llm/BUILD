@@ -274,7 +274,7 @@ py_library(
 )
 
 config_setting(
-    name = "rocm_release_vit",
+    name = "rocm_vit_precompile",
     define_values = {
         "using_rocm": "true",
         "rtp_vit_precompile": "true",
@@ -325,10 +325,7 @@ py_library(
         "multimodal/native_vit/*.cpp",
         "multimodal/native_vit/*.h",
         "multimodal/native_vit/*.sh",
-    ]) + select({
-        ":rocm_release_vit": [":qwen38_flash_next_mi308x_vit_bundle"],
-        "//conditions:default": [],
-    }) + ["//rtp_llm/cpp/model_rpc/proto:model_rpc_service.proto"],
+    ]) + ["//rtp_llm/cpp/model_rpc/proto:model_rpc_service.proto"],
     deps = [
         ":utils",
         ":Pillow",
@@ -705,7 +702,10 @@ py_library(
     ],
     data = [
         "//rtp_llm/libs:whl_package_libs"
-    ]
+    ] + select({
+        ":rocm_vit_precompile": [":qwen38_flash_next_mi308x_vit_bundle"],
+        "//conditions:default": [],
+    }),
 )
 
 py_package(

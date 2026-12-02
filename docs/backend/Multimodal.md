@@ -106,24 +106,24 @@ scheduler. Without a matching bundle the default is the standard scheduler.
 Explicit model and bridge paths together with a positive stream count still
 override discovery.
 
-Build the release wheel on a local MI308X with the serving versions of ROCm,
+Build the ROCm wheel on a local MI308X with the serving versions of ROCm,
 PyTorch, torchvision, ATOM and AITER installed:
 
 ```bash
-bazelisk build --config=rocm_release -c opt //rtp_llm:rtp_llm_whl
+bazelisk build --config=rocm -c opt //rtp_llm:rtp_llm
 ```
 
-The release target reads the checked-in
+The ViT build reads the checked-in
 `rtp_llm/multimodal/native_vit/configs/qwen38_flash_next_ptpc_fp8/config.json`
 and builds with temporary BF16 tensors. Checkpoint weights are loaded by the
 serving model at runtime. Set `RTP_VIT_RELEASE_PYTHON` to use a release Python
 other than `/opt/conda310/bin/python`.
 
 The wheel target packages the graph, its weight manifest, the runner bridge
-and the preprocessing extension from the Bazel output directory. The normal
-`--config=rocm` developer build works without a GPU and omits the bundle. To add a new vision architecture,
-add a compatible export and forward adapter and validate it against the
-serving tower before adding its release bundle.
+and the preprocessing extension from the Bazel output directory. The MI308X
+bundle is specific to the default ROCm wheel for gfx942. To add a new vision
+architecture, add a compatible export and forward adapter and validate it
+against the serving tower before adding its bundle.
 
 The graph binds its read-only inputs to the loaded ATOM tower at startup. Each
 C++ lane dequeues tensors, submits the graph on its HIP stream and records an
