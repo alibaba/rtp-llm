@@ -90,6 +90,8 @@ def _init_all_reduce(
     if parallelism_config.tp_size <= 1:
         collective_config.validate_topology(parallelism_config)
         return
+    if _is_host_collective_backend():
+        return
     module = _get_all_reduce_module()
     module.init_all_reduce(
         _get_group(Group.TP),
@@ -166,6 +168,19 @@ def _normalize_parallelism_ranks(parallelism_config: ParallelismConfig) -> None:
     parallelism_config.pp_rank = coord.pp
 
 
+# Active torch.distributed backend name; Gloo routes host-resident collectives.
+_ACTIVE_BACKEND_STATE = {"backend": "nccl"}
+
+
+def _is_host_collective_backend() -> bool:
+    """Return True when collectives run over a host backend (Gloo / CPU-only)."""
+    return _ACTIVE_BACKEND_STATE["backend"] == "gloo"
+
+
+#: Gloo lacks bfloat16/int16 and all_gather_into_tensor support on some CPU builds.
+_GLOO_SAFE_DTYPES = (torch.float32, torch.float64, torch.int32, torch.int64, torch.uint8)
+
+
 def init_distributed_environment(
     parallelism_config: ParallelismConfig,
     nccl_comm_config: NcclCommConfig,
@@ -197,6 +212,11 @@ def init_distributed_environment(
 
     if collective_config is None:
         collective_config = CollectiveConfig()
+    assert backend in (
+        "nccl",
+        "gloo",
+    ), f"backend current only supports nccl/gloo, got {backend}"
+    _ACTIVE_BACKEND_STATE["backend"] = backend
 
     # Check if already initialized (and not destroyed)
     if _initialized and torch.distributed.is_initialized():
@@ -227,7 +247,6 @@ def init_distributed_environment(
         parallelism_config, nccl_init_port
     )
 
-    assert backend in ["nccl"], "backend current only supports nccl"
     ip = nccl_comm_config.nccl_ip
     port = nccl_init_port
     world_rank = parallelism_config.world_rank
@@ -361,12 +380,12 @@ def _create_process_groups(
                 logging.info(
                     f"[rank: {world_rank}] Stored TP group with key: {group_key} {tp_group} with ranks: {tp_ranks}"
                 )
-                if tp_size > 1:
+                if tp_size > 1 and not _is_host_collective_backend():
                     _get_symm_mem().init_symm_mem_communicator(tp_group)
 
             # WORLD barrier: nonmembers must participate too.
             torch.distributed.barrier()
-    elif tp_size > 1:
+    elif tp_size > 1 and not _is_host_collective_backend():
         _get_symm_mem().init_symm_mem_communicator(torch.distributed.group.WORLD)
 
     if pp_size > 1:
@@ -556,9 +575,15 @@ def _register_process_groups_to_cpp():
     # The module-level functions have different signatures and semantics (e.g. all_gather
     # allocates a new tensor), so we implement the C++ contract directly here.
 
+    _host_backend = _is_host_collective_backend()
+
     def _ensure_cuda(t: torch.Tensor, device_id: int):
-        """Move CPU tensor to CUDA if needed (NCCL requires CUDA tensors)."""
-        if t.is_cuda:
+        """Move CPU tensor to CUDA if needed (NCCL requires CUDA tensors).
+
+        Host-collective builds (e.g. gloo on CPU tensors) do not promote to
+        CUDA because CPU builds have no CUDA runtime.
+        """
+        if _host_backend or t.is_cuda:
             return t, False
         return t.to(torch.device("cuda", device_id)), True
 
@@ -574,8 +599,21 @@ def _register_process_groups_to_cpp():
         if pg is None or pg.size() < 2:
             return
         global_root = torch.distributed.get_global_rank(pg, root)
-        device_id = torch.cuda.current_device()
+        device_id = 0 if _host_backend else torch.cuda.current_device()
         for t in tensors:
+            if _host_backend and t.dtype not in _GLOO_SAFE_DTYPES:
+                # Gloo lacks bf16/int16 support; broadcast via contiguous uint8 byte view.
+                if t.is_contiguous():
+                    torch.distributed.broadcast(
+                        t.view(torch.uint8), global_root, group=pg
+                    )
+                else:
+                    flat = t.contiguous()
+                    torch.distributed.broadcast(
+                        flat.view(torch.uint8), global_root, group=pg
+                    )
+                    t.copy_(flat)
+                continue
             gpu_t, was_cpu = _ensure_cuda(t, device_id)
             torch.distributed.broadcast(gpu_t, global_root, group=pg)
             if was_cpu:
@@ -609,7 +647,9 @@ def _register_process_groups_to_cpp():
             dest.copy_(tensor)
             return dest
         target = dest if dest is not None else tensor
-        all_reduce_comm = _get_all_reduce_module().get_all_reduce()
+        all_reduce_comm = (
+            None if _host_backend else _get_all_reduce_module().get_all_reduce()
+        )
         if (
             op == 0
             and mode == _CPP_PARALLEL_MODE_TP
@@ -631,9 +671,18 @@ def _register_process_groups_to_cpp():
             return all_reduce_comm.all_reduce_into(tensor, target)
         if dest is not None:
             target.copy_(tensor)
-        device_id = torch.cuda.current_device()
+        if _host_backend and target.dtype not in _GLOO_SAFE_DTYPES:
+            f32 = target.to(torch.float32)
+            torch.distributed.all_reduce(
+                f32, op=_REDUCE_OPS.get(op, torch.distributed.ReduceOp.SUM), group=pg
+            )
+            target.copy_(f32.to(target.dtype))
+            return target
+        device_id = 0 if _host_backend else torch.cuda.current_device()
         gpu_t, was_cpu = _ensure_cuda(target, device_id)
-        all_reduce_comm = _get_all_reduce_module().get_all_reduce()
+        all_reduce_comm = (
+            None if _host_backend else _get_all_reduce_module().get_all_reduce()
+        )
         if (
             op == 0
             and mode == _CPP_PARALLEL_MODE_TP
@@ -706,10 +755,10 @@ def _register_process_groups_to_cpp():
                     continue
 
             if device_id is None:
-                device_id = torch.cuda.current_device()
+                device_id = 0 if _host_backend else torch.cuda.current_device()
             gpu_recv = (
                 recv_buf.to(torch.device("cuda", device_id))
-                if recv_on_cpu
+                if recv_on_cpu and not _host_backend
                 else recv_buf
             )
             gpu_recv_flat = gpu_recv.reshape(-1)
@@ -719,9 +768,22 @@ def _register_process_groups_to_cpp():
                 ).contiguous()
             else:
                 send_tensor, _ = _ensure_cuda(send_tensor, device_id)
-            torch.distributed.all_gather_into_tensor(
-                gpu_recv_flat, send_tensor, group=pg
-            )
+            if _host_backend:
+                # Gloo lacks all_gather_into_tensor and bf16/int16; gather list via uint8 view.
+                send_flat = send_tensor.reshape(-1).contiguous()
+                if send_flat.dtype in _GLOO_SAFE_DTYPES:
+                    wire = send_flat
+                    wire_recv = gpu_recv_flat
+                else:
+                    wire = send_flat.view(torch.uint8)
+                    wire_recv = gpu_recv_flat.view(torch.uint8)
+                parts = [torch.empty_like(wire) for _ in range(world_size)]
+                torch.distributed.all_gather(parts, wire, group=pg)
+                wire_recv.copy_(torch.cat(parts, dim=0))
+            else:
+                torch.distributed.all_gather_into_tensor(
+                    gpu_recv_flat, send_tensor, group=pg
+                )
             if recv_on_cpu:
                 recv_buf.copy_(gpu_recv)
 
@@ -829,7 +891,8 @@ def destroy_distributed_environment():
         )
 
         destroy_user_buffers_communicator()
-    _get_all_reduce_module().destroy_all_reduce()
+    if not _is_host_collective_backend():
+        _get_all_reduce_module().destroy_all_reduce()
 
     try:
         import librtp_compute_ops
@@ -861,6 +924,7 @@ def destroy_distributed_environment():
     logging.info(f"[rank: {rank}] Distributed environment destroyed")
     _parallelism_config = None
     _cpu_tp_broadcaster_base_path = None
+    _ACTIVE_BACKEND_STATE["backend"] = "nccl"
     _initialized = False
     gc.collect()
 
@@ -999,7 +1063,7 @@ def all_reduce(
             target = tensor if inplace else tensor.clone()
             return rocm_rccl.capture_all_reduce(target, _get_group(group))
 
-    if group == Group.TP:
+    if group == Group.TP and not _is_host_collective_backend():
         if _canonical_p2p is not None and _canonical_p2p.should_use(tensor):
             return _canonical_p2p.all_reduce(tensor, inplace=inplace)
 
@@ -1038,7 +1102,7 @@ def _all_gather_impl(
         if rocm_rccl.should_use_capture_collectives(group == Group.TP):
             return rocm_rccl.capture_all_gather(tensor, _get_group(group))
 
-    if group == Group.TP:
+    if group == Group.TP and not _is_host_collective_backend():
         symm_mem_comm = _get_symm_mem().get_symm_mem_communicator()
         if symm_mem_comm is not None and symm_mem_comm.should_torch_symm_mem_allgather(
             tensor

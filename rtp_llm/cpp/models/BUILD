@@ -85,6 +85,7 @@ cc_library(
         "//rtp_llm/cpp/config:config_modules",
         "//rtp_llm/cpp/pybind:py_utils",
         "//rtp_llm/cpp/utils:core_utils",
+        "//rtp_llm/cpp/utils:device_tensor_utils",
         "//rtp_llm/cpp/utils:error_code",
         "//rtp_llm/cpp/utils:profiling_scope",
         "//rtp_llm/models_py/bindings/core:exec_ops_hdr",
@@ -140,6 +141,7 @@ cc_library(
         "//rtp_llm/models_py/bindings/core:exec_ops_hdr",
         "//rtp_llm/cpp/multimodal_processor:multimodal_input_utils",
         "//rtp_llm/cpp/utils:core_utils",
+        "//rtp_llm/cpp/utils:device_tensor_utils",
     ],
     visibility = ["//visibility:public"],
 )
@@ -184,6 +186,7 @@ cc_library(
         "//rtp_llm/cpp/metrics",
         "//rtp_llm/models_py/bindings/core:cache_store_async_writer",
         "//rtp_llm/cpp/utils:debug_utils",
+        "//rtp_llm/cpp/utils:device_tensor_utils",
         "//rtp_llm/cpp/utils:profiling_scope",
         "//rtp_llm/cpp/utils:tensor_debug_utils",
         "//rtp_llm/cpp/cuda_graph:cuda_graph_impl",

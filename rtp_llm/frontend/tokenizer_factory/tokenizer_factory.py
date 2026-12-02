@@ -5,6 +5,7 @@ import os
 from rtp_llm.frontend.tokenizer_factory.tokenizer_factory_register import (
     _tokenizer_factory,
     ensure_tokenizer_registered,
+    get_tokenizer_cls,
 )
 from rtp_llm.frontend.tokenizer_factory.tokenizers.base_tokenizer import BaseTokenizer
 
@@ -23,7 +24,6 @@ class TokenizerFactory:
         Returns:
             A tokenizer instance
         """
-        global _tokenizer_factory
         config_json = {}
         config_json_path = os.path.join(ckpt_path, "config.json")
         if os.path.exists(config_json_path):
@@ -31,11 +31,11 @@ class TokenizerFactory:
                 text = reader.read()
                 config_json = json.loads(text)
 
-        ensure_tokenizer_registered(model_type)
-        if _tokenizer_factory.get(model_type) is None:
+        tokenizer_cls = get_tokenizer_cls(model_type)
+        if tokenizer_cls is None:
             logging.info(
                 f"not register special tokenizer, use transformers.AutoTokenizer for model {model_type}"
             )
             return BaseTokenizer(tokenizer_path, config_json)
         else:
-            return _tokenizer_factory[model_type](tokenizer_path, config_json)
+            return tokenizer_cls(tokenizer_path, config_json)

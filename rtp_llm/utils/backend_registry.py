@@ -49,9 +49,22 @@ _inflight: Dict[str, Tuple[int, threading.Event]] = {}
 _failures: Dict[str, BaseException] = {}
 
 
+_ENGINE_PLUGIN_ENTRYPOINTS: Tuple[str, ...] = ("rtp_llm.tpu.engine",)
+_ENGINE_PLUGIN_SLOTS = frozenset({"lazy_models", "server_args", "post_setup_args"})
+
+
+def ensure_engine_plugin_entrypoints_loaded() -> None:
+    """Load lightweight engine-plugin entrypoints without importing models_py."""
+    for module_path in _ENGINE_PLUGIN_ENTRYPOINTS:
+        try:
+            importlib.import_module(module_path)
+        except ModuleNotFoundError as exc:
+            if exc.name != module_path and not module_path.startswith(f"{exc.name}."):
+                raise
+
+
 def ensure_backend_entrypoint_loaded() -> bool:
     """Load the optional model-backend entrypoint before consuming a slot."""
-    # The public PPU entrypoint owns the migrated backend registrations.
     try:
         importlib.import_module("rtp_llm.models_py")
     except ModuleNotFoundError as exc:
@@ -87,7 +100,10 @@ def run_backend_registrations(
     different alias does not double-register. A repeatable slot freezes its
     hook set on the first call and replays those hooks for every new owner.
     """
-    ensure_backend_entrypoint_loaded()
+    if slot in _ENGINE_PLUGIN_SLOTS:
+        ensure_engine_plugin_entrypoints_loaded()
+    else:
+        ensure_backend_entrypoint_loaded()
 
     # Loading the entrypoint is deliberately outside the condition: its import
     # body records hooks and therefore needs to acquire this same lock.

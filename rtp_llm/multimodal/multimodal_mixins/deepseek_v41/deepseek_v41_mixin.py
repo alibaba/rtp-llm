@@ -31,7 +31,8 @@ class DeepSeekV41Mixin(BaseMultiModalMixin):
         config = mm_related_params.config["v41_config"]
         if not isinstance(config, V41Config):
             config = V41Config.from_dict(config)
-        return DeepSeekV41VisionEmbedding(config)
+        with torch.device("meta"):
+            return DeepSeekV41VisionEmbedding(config, device="meta")
 
     def _init_multimodal(self):
         self.mm_part = self._get_mm_module(self.mm_related_params, self.vit_config)

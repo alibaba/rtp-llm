@@ -1,6 +1,7 @@
 #include "rtp_llm/cpp/models/Sampler.h"
 #include <cstring>
 #include "rtp_llm/cpp/utils/DebugUtils.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 #include "rtp_llm/cpp/models/logits_processor/BaseLogitsProcessor.h"
 #include "rtp_llm/cpp/models/logits_processor/LogitsProcessorStates.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
@@ -24,7 +25,7 @@ Sampler::Sampler(const SamplerInitParams& params):
 void Sampler::allocateGreedySamplingBuffers(size_t max_batch_size) {
     waitGreedySamplingBufferEvents();
     max_batch_size_ = max_batch_size;
-    auto pinned_i64 = torch::TensorOptions().dtype(torch::kInt64).pinned_memory(true);
+    auto pinned_i64 = maybePinnedHostOptions(torch::kInt64);
     for (auto& slot : greedy_sampling_buffer_slots_) {
         auto& buffers                = slot.buffers;
         buffers.seed_host            = torch::empty({(int64_t)max_batch_size_}, pinned_i64);
@@ -52,7 +53,7 @@ void Sampler::ensureGreedySamplingBuffers(size_t batch_size) {
 void Sampler::waitGreedySamplingBufferEvents() {
     for (auto& slot : greedy_sampling_buffer_slots_) {
         if (slot.ready_event) {
-            slot.ready_event->synchronize();
+            synchronizeTorchEvent(*slot.ready_event);
             slot.ready_event.reset();
         }
     }
@@ -62,7 +63,7 @@ GreedySamplingBuffers& Sampler::nextGreedySamplingBuffers(size_t batch_size) {
     ensureGreedySamplingBuffers(batch_size);
     auto& slot = greedy_sampling_buffer_slots_[greedy_sampling_buffer_index_];
     if (slot.ready_event) {
-        slot.ready_event->synchronize();
+        synchronizeTorchEvent(*slot.ready_event);
         slot.ready_event.reset();
     }
     current_greedy_sampling_slot_ = &slot;
@@ -119,10 +120,11 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
     // allocate output tensors
     // Keep success on CUDA to avoid a blocking D2H copy: the GPU sampling kernel writes success
     // directly, and callers that need CPU access should call .cpu() explicitly.
-    auto all_success =
-        torch::empty({(int64_t)inputs.batch_size}, torch::TensorOptions().dtype(torch::kBool).device(torch::kCUDA));
+    // Keep success on device to avoid a blocking D2H copy when GPU sampling writes directly.
+    auto all_success = torch::empty({(int64_t)inputs.batch_size}, preferredDeviceOptions(torch::kBool));
     auto all_beam_indices =
         has_num_beams ? torch::empty({(int64_t)inputs.batch_size_out}, torch::kInt32) : torch::Tensor();
+#if USING_CUDA || USING_ROCM
 #if USING_ROCM || (defined(USE_PPU) && USE_PPU)
     // ROCm: hipMemcpyAsync from pageable memory is truly async, and
     // Tensor::record_stream() rejects at::hip streams.
@@ -142,11 +144,14 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
         inputs_token_ids_cuda.record_stream(main_stream);
     }
 #endif
-
-    auto all_token_ids_out     = requires_independent_output ?
-                                     torch::empty({(int64_t)inputs.batch_size_out, (int64_t)max_seq_len},
-                                              torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA)) :
-                                     inputs_token_ids_cuda;
+#else
+    // CPU/TPU builds keep logits and token_ids on host for generic torch sampling.
+    auto inputs_token_ids_cuda = inputs.token_ids;
+#endif
+    auto all_token_ids_out = requires_independent_output ?
+                                 torch::empty({(int64_t)inputs.batch_size_out, (int64_t)max_seq_len},
+                                              preferredDeviceOptions(torch::kInt32)) :
+                                 inputs_token_ids_cuda;
     auto all_cum_log_probs_out = requires_independent_output && inputs.cum_log_probs.defined() ?
                                      torch::empty({(int64_t)inputs.batch_size_out}, torch::kFloat32) :
                                      inputs.cum_log_probs;

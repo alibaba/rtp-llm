@@ -15,6 +15,7 @@
 #include "rtp_llm/cpp/normal_engine/NormalModelInputGatherer.h"
 #include "rtp_llm/cpp/normal_engine/EngramTokenHistory.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 #include "rtp_llm/cpp/utils/StatusUtil.h"
 
 namespace rtp_llm {
@@ -33,9 +34,9 @@ size_t blockTableWidth(const StreamGroups& stream_groups, const std::vector<std:
             RTP_LLM_CHECK_WITH_INFO(stream->maxBatchSize() == 1 && !stream->hasNumBeams(),
                                     "MTP cache snapshots require one non-beam sequence per stream");
             const auto& table = kernel ? state.next_kv_cache_kernel_block_id_gpu : state.next_kv_cache_block_id_gpu;
-            RTP_LLM_CHECK_WITH_INFO(table.defined() && table.is_cuda() && table.scalar_type() == torch::kInt32
+            RTP_LLM_CHECK_WITH_INFO(tensorOnPreferredDevice(table) && table.scalar_type() == torch::kInt32
                                         && table.dim() == 3 && table.size(1) == 1,
-                                    "MTP cache snapshot must be a CUDA int32 [group,1,blocks] tensor");
+                                    "MTP cache snapshot must be a preferred-device int32 [group,1,blocks] tensor");
             RTP_LLM_CHECK_WITH_INFO(static_cast<size_t>(table.size(0)) == tags.size(),
                                     "MTP cache snapshot group count differs from gather tags");
             width = std::max(width, static_cast<size_t>(table.size(2)));
@@ -264,12 +265,10 @@ void gatherMultimodalInputsForContextBatch(const GenerateStreamPtr&    stream,
         // features with non-negative local locations only.
         const int64_t token_offset    = std::max<int64_t>(reuse_length - feature_loc, 0);
         auto          current_feature = mm_feature.slice(0, token_offset, feature_len).contiguous();
-        if (!current_feature.is_cuda()) {
+        if (kHasDeviceBackend && !current_feature.is_cuda()) {
             host_holder.hold_host(current_feature);
-            gathered_mm_features.emplace_back(current_feature.to(torch::kCUDA, /*non_blocking=*/true));
-        } else {
-            gathered_mm_features.emplace_back(std::move(current_feature));
         }
+        gathered_mm_features.emplace_back(toPreferredDevice(current_feature, /*non_blocking=*/true));
 
         ctx.mm_features_locs[ctx.mm_feature_index] =
             ctx.token_idx + static_cast<int>(std::max<int64_t>(feature_loc - reuse_length, 0));
@@ -281,12 +280,10 @@ void gatherMultimodalInputsForContextBatch(const GenerateStreamPtr&    stream,
         if (!mm_extra_input.empty()) {
             auto current_extra_input =
                 sliceMultimodalExtraInput(mm_extra_input[i], mm_feature, token_offset, feature_len);
-            if (!current_extra_input.is_cuda()) {
+            if (kHasDeviceBackend && !current_extra_input.is_cuda()) {
                 host_holder.hold_host(current_extra_input);
-                gathered_mm_extra_input.emplace_back(current_extra_input.to(torch::kCUDA, /*non_blocking=*/true));
-            } else {
-                gathered_mm_extra_input.emplace_back(std::move(current_extra_input));
             }
+            gathered_mm_extra_input.emplace_back(toPreferredDevice(current_extra_input, /*non_blocking=*/true));
         }
     }
     auto text_token_mask = stream->textTokensMask();
@@ -319,7 +316,7 @@ torch::Tensor buildLmOutputIndexesOnCuda(const GptModelInputs& model_input, cons
     const auto total_batch_size         = static_cast<int64_t>(stream_groups.totalModelBatchSize());
     const auto total_decode_batch_size  = static_cast<int64_t>(stream_groups.totalDecodeBatchSize());
     const auto total_context_batch_size = total_batch_size - total_decode_batch_size;
-    auto       cuda_i32                 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    auto       cuda_i32                 = preferredDeviceOptions(torch::kInt32);
 
     if (total_batch_size == 0) {
         return torch::empty({0}, cuda_i32);
@@ -352,8 +349,8 @@ torch::Tensor buildLmOutputIndexesOnHost(const GptModelInputs& model_input, cons
     const auto total_batch_size         = static_cast<int64_t>(stream_groups.totalModelBatchSize());
     const auto total_decode_batch_size  = static_cast<int64_t>(stream_groups.totalDecodeBatchSize());
     const auto total_context_batch_size = total_batch_size - total_decode_batch_size;
-    auto       indexes = torch::empty({total_batch_size}, torch::TensorOptions(torch::kInt32).pinned_memory(true));
-    auto*      dst     = indexes.data_ptr<int32_t>();
+    auto  indexes = torch::empty({total_batch_size}, maybePinnedHostOptions(torch::kInt32));
+    auto* dst     = indexes.data_ptr<int32_t>();
     for (int64_t i = 0; i < total_decode_batch_size; ++i) {
         dst[i] = static_cast<int32_t>(i);
     }
@@ -374,7 +371,11 @@ torch::Tensor publishInt32ToCuda(const torch::Tensor& tensor, TensorHolder& host
     if (!tensor.defined()) {
         return tensor;
     }
-    auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    if (!kHasDeviceBackend) {
+        (void)host_holder;
+        return toPreferredInt32(tensor);
+    }
+    auto cuda_i32 = preferredDeviceOptions(torch::kInt32);
     if (tensor.is_cuda() && tensor.scalar_type() == torch::kInt32) {
         return tensor;
     }
@@ -486,9 +487,9 @@ GptModelInputs NormalModelInputGatherer::allocateModelInputBuffers(const StreamG
                     stream_groups.contextStreams().end(),
                     [](const auto& stream) { return stream->generateInput()->custom_output_token_position >= 0; });
 
-    static const auto pinned_i32  = torch::TensorOptions(torch::kInt32).pinned_memory(true);
-    static const auto pinned_i64  = torch::TensorOptions(torch::kInt64).pinned_memory(true);
-    static const auto pinned_bool = torch::TensorOptions(torch::kBool).pinned_memory(true);
+    static const auto pinned_i32  = maybePinnedHostOptions(torch::kInt32);
+    static const auto pinned_i64  = maybePinnedHostOptions(torch::kInt64);
+    static const auto pinned_bool = maybePinnedHostOptions(torch::kBool);
 
     GptModelInputs model_input;
     model_input.combo_tokens = torch::empty({(int64_t)current_tokens_size}, pinned_i32);
@@ -772,8 +773,7 @@ absl::Status NormalModelInputGatherer::processContextStreams(GptModelInputs&    
     std::vector<torch::Tensor> gathered_mm_features;
     std::vector<torch::Tensor> gathered_mm_extra_input;
     const auto                 context_batch_size = static_cast<int64_t>(stream_groups.totalContextBatchSize());
-    auto                       prefix_lengths_host =
-        torch::empty({context_batch_size}, torch::TensorOptions(torch::kInt32).pinned_memory(true));
+    auto prefix_lengths_host = torch::empty({context_batch_size}, maybePinnedHostOptions(torch::kInt32));
     auto ctx                = createGatherContext(config_, model_input, stream_groups, GatherContextMode::CONTEXT);
     ctx.prefix_lengths_host = prefix_lengths_host.data_ptr<int32_t>();
     int custom_output_count = 0;
@@ -934,7 +934,7 @@ absl::StatusOr<torch::Tensor> NormalModelInputGatherer::gatherKvCacheKernelBlock
         return torch::Tensor{};
     }
 
-    static const auto pinned_i32  = torch::TensorOptions(torch::kInt32).pinned_memory(true);
+    static const auto pinned_i32 = maybePinnedHostOptions(torch::kInt32);
     auto              host_tensor = torch::zeros(
         {(int64_t)config_.kv_cache_group_nums, (int64_t)total_batch_size, (int64_t)kernel_width}, pinned_i32);
 
@@ -985,9 +985,9 @@ absl::StatusOr<torch::Tensor> NormalModelInputGatherer::gatherKvCacheKernelBlock
         const auto state = stream->getMtpAsyncDeviceState();
         if (GenerateStream::hasMtpCacheSnapshot(state)) {
             const auto& source = state.next_kv_cache_kernel_block_id_gpu;
-            RTP_LLM_CHECK_WITH_INFO(source.defined() && source.is_cuda() && source.scalar_type() == torch::kInt32
+            RTP_LLM_CHECK_WITH_INFO(tensorOnPreferredDevice(source) && source.scalar_type() == torch::kInt32
                                         && source.dim() == 3,
-                                    "MTP kernel snapshot must be a CUDA int32 [group,batch,blocks] tensor");
+                                    "MTP kernel snapshot must be a preferred-device int32 [group,batch,blocks] tensor");
             RTP_LLM_CHECK_WITH_INFO(source.size(0) == device_tensor.size(0),
                                     "MTP kernel snapshot group count differs from gathered table");
             RTP_LLM_CHECK_WITH_INFO(source.size(2) <= device_tensor.size(2),

@@ -99,11 +99,15 @@ private:
     bool isEagle() override;
     bool isDSpark() override;
 
+    class ExternalKvImportWorker;
+
 private:
     int64_t                                       previous_execution_release_us_ = 0;
     autil::ThreadPtr                              loop_thread_;
     std::atomic<bool>                             running_{false};
     bool                                          dynamic_decode_gate_enabled_ = false;
+    bool                                          model_supports_mixed_prefill_decode_ = false;
+    std::shared_ptr<ExternalKvImportWorker>       external_kv_import_worker_;
     std::unique_ptr<Executor>                     executor_;
     ModelConfig                                   model_config_;
     py::object                                    custom_output_selector_;

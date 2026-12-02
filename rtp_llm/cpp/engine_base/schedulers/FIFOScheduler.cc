@@ -20,7 +20,8 @@ FIFOScheduler::FIFOScheduler(const RuntimeConfig&                   runtime_conf
                              const ParallelismConfig&               parallelism_config,
                              const std::shared_ptr<KVCacheManager>& cache_manager,
                              const kmonitor::MetricsReporterPtr     metrics_reporter,
-                             const int                              max_score_len):
+                             const int                              max_score_len,
+                             bool                                   model_supports_mixed_prefill_decode):
     FIFOSchedulerBase(runtime_config,
                       model_config,
                       pd_sep_config,
@@ -32,14 +33,22 @@ FIFOScheduler::FIFOScheduler(const RuntimeConfig&                   runtime_conf
         std::max<int64_t>(runtime_config.fifo_scheduler_config.max_batch_tokens_without_cache, 0))),
     prefill_cp_size_(parallelism_config.prefill_cp_config.is_enabled() ?
                          static_cast<size_t>(std::max<int64_t>(parallelism_config.tp_size, 1)) :
-                         1) {
+                         1),
+    allow_mixed_prefill_decode_(
+        model_supports_mixed_prefill_decode
+        && parsePDFusionSchedulerMode(runtime_config.fifo_scheduler_config.pdfusion_scheduler_mode)
+               == PDFusionSchedulerMode::MIXED
+        && pd_sep_config.role_type == RoleType::PDFUSION
+        && runtime_config.fifo_scheduler_config.prefill_chunk_size <= 0) {
     RTP_LLM_LOG_INFO("max_generate_batch_size is [%zu], max_batch_tokens_size is [%zu], "
                      "max_batch_tokens_without_cache is [%zu], cp_force_single_prefill is [%d], "
-                     "prefill_cp_size is [%zu], max_inited_kv_cache_streams is [%zu]",
+                     "allow_mixed_prefill_decode is [%d], prefill_cp_size is [%zu], "
+                     "max_inited_kv_cache_streams is [%zu]",
                      max_generate_batch_size_,
                      max_batch_tokens_size_,
                      max_batch_tokens_without_cache_,
                      force_single_prefill_,
+                     allow_mixed_prefill_decode_,
                      prefill_cp_size_,
                      max_inited_kv_cache_streams_);
 }
@@ -147,9 +156,10 @@ bool FIFOScheduler::evaluateRunningBatch(const ScheduleRuntime&   schedule_runti
             return true;
         }
     }
-    // Active decode rows cannot mix with prefill; parked decode rows may coexist with a chunked context round
+    // Active decode rows cannot mix with prefill unless pdfusion_scheduler_mode == "mixed";
+    // parked decode rows may coexist with a chunked context round
     // because pending_decode_streams_ is excluded from the returned prefill batch.
-    if (!running_streams_.empty()
+    if ((!allow_mixed_prefill_decode_ && !running_streams_.empty())
         || (!pending_decode_streams_.empty()
             && !(new_stream->chunkedPrefillEnabled() && new_stream->isContextStream()))) {
         return false;
@@ -183,7 +193,7 @@ bool FIFOScheduler::evaluateRunningBatch(const std::list<GenerateStreamPtr>& str
             return true;
         }
     }
-    if (!running_streams_.empty()) {
+    if (!allow_mixed_prefill_decode_ && !running_streams_.empty()) {
         return false;
     }
     if (force_single_prefill_ && admitted_count > 0) {

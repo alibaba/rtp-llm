@@ -28,7 +28,10 @@ def normalize_v41_reasoning_effort(value: Any) -> int:
 
 
 def validate_reasoning_effort_for_model(value: Any, model_type: str) -> None:
-    if model_type in ("deepseek_v41", "deepseek_v41_dspark"):
+    from rtp_llm.model_factory_register import resolve_model_family
+
+    canonical = resolve_model_family(model_type)
+    if canonical in ("deepseek_v41", "deepseek_v41_dspark"):
         normalize_v41_reasoning_effort(value)
     elif value is not None and type(value) is not str:
         raise ValueError("reasoning_effort must be a string for this model")

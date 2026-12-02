@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -28,6 +29,17 @@ class KVCacheManager;  // Forward declaration
 /** Model-level container for stage-boundary tensors, independent of PP transport. */
 struct PPIntermediateTensors {
     std::map<std::string, torch::Tensor> tensors;
+    // Non-empty when an upstream PP stage rejected this batch with a recoverable
+    // ModelRequestError before execution, signaling downstream stages to skip
+    // compute and emit per-request EXECUTION_EXCEPTION without stalling the ring.
+    std::string                          request_error;
+};
+
+// Only for input rejection before model execution or KV mutation. Providers must
+// synchronize this outcome across TP ranks before throwing; device errors are fatal.
+class ModelRequestError: public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
 };
 
 struct GptModelDescription {

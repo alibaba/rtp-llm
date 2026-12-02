@@ -59,8 +59,25 @@ def _load_internal_legacy_tokenizers() -> None:
         _internal_legacy_tokenizers_loaded = True
 
 
+def _resolve_model_family(model_type: Optional[str]) -> Optional[str]:
+    if not model_type:
+        return model_type
+    try:
+        from rtp_llm.model_factory_register import resolve_model_family
+    except ModuleNotFoundError as exc:
+        if exc.name in ("rtp_llm.model_factory_register", "rtp_llm"):
+            return model_type
+        raise
+    return resolve_model_family(model_type)
+
+
 def _should_try_internal_legacy_tokenizer(model_type: str) -> bool:
-    from rtp_llm.model_factory_register import get_lazy_model_module_path
+    try:
+        from rtp_llm.model_factory_register import get_lazy_model_module_path
+    except ModuleNotFoundError as exc:
+        if exc.name in ("rtp_llm.model_factory_register", "rtp_llm"):
+            return True
+        raise
 
     model_module_path = get_lazy_model_module_path(model_type)
     return model_module_path is None or model_module_path.startswith("internal_source.")
@@ -69,24 +86,41 @@ def _should_try_internal_legacy_tokenizer(model_type: str) -> bool:
 def ensure_tokenizer_registered(model_type: Optional[str]) -> bool:
     if not model_type:
         return False
+
     _load_internal_lazy_tokenizers()
+    candidates = [model_type]
+    canonical = _resolve_model_family(model_type)
+    if canonical and canonical != model_type:
+        candidates.append(canonical)
     with _tokenizer_registry_lock:
-        if model_type in _tokenizer_factory:
+        if any(candidate in _tokenizer_factory for candidate in candidates):
             return True
-    module_path = _lazy_tokenizer_registry.get_module_path(model_type)
-    if not module_path:
-        if not _should_try_internal_legacy_tokenizer(model_type):
-            return False
-        _load_internal_legacy_tokenizers()
-        with _tokenizer_registry_lock:
-            if model_type in _tokenizer_factory:
-                return True
-        module_path = _lazy_tokenizer_registry.get_module_path(model_type)
-        if not module_path:
-            return False
-    _import_tokenizer_module(module_path)
+    for candidate in candidates:
+        module_path = _lazy_tokenizer_registry.get_module_path(candidate)
+        if not module_path and _should_try_internal_legacy_tokenizer(candidate):
+            _load_internal_legacy_tokenizers()
+            with _tokenizer_registry_lock:
+                if any(c in _tokenizer_factory for c in candidates):
+                    return True
+            module_path = _lazy_tokenizer_registry.get_module_path(candidate)
+        if module_path:
+            _import_tokenizer_module(module_path)
+            with _tokenizer_registry_lock:
+                if any(c in _tokenizer_factory for c in candidates):
+                    return True
+    return False
+
+
+def get_tokenizer_cls(model_type: Optional[str]) -> Optional[Type[Any]]:
+    if not model_type:
+        return None
+    ensure_tokenizer_registered(model_type)
+    canonical = _resolve_model_family(model_type)
     with _tokenizer_registry_lock:
-        return model_type in _tokenizer_factory
+        cls = _tokenizer_factory.get(model_type)
+        if cls is None and canonical:
+            cls = _tokenizer_factory.get(canonical)
+        return cls
 
 
 def ensure_all_tokenizers_registered() -> None:

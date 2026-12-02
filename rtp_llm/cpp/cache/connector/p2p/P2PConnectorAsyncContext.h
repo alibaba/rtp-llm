@@ -24,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -136,6 +137,25 @@ public:
         return lease_hold_pending_.load(std::memory_order_acquire);
     }
 
+    // Decode cache tag -> physical block ids whose host pages receive peer KV for this
+    // request. Populated by the scheduler from the projected routes before kickoff;
+    // the external-backend import hook consumes it at load completion.
+    void setImportedBlocksByTag(std::map<std::string, std::set<int32_t>> blocks) {
+        imported_blocks_by_tag_ = std::move(blocks);
+    }
+    const std::map<std::string, std::set<int32_t>>& importedBlocksByTag() const {
+        return imported_blocks_by_tag_;
+    }
+
+    bool noTransfer() const {
+        return no_transfer_;
+    }
+
+    // Request wall-clock deadline (ms) used to budget post-transfer work.
+    int64_t requestDeadlineMs() const {
+        return request_deadline_ms_;
+    }
+
     std::string uniqueKey() const {
         if (!unique_key_.empty()) {
             return unique_key_;
@@ -205,6 +225,7 @@ private:
     std::shared_ptr<P2PBroadcastClient::Result>            tp_sync_result_;
     std::shared_ptr<DecodeLoadHelper::Result>              server_call_result_;
     const std::shared_ptr<P2PConnectorMetricsCollector>    collector_;
+    std::map<std::string, std::set<int32_t>>               imported_blocks_by_tag_;
 
     const int64_t lease_query_timeout_ms_;
     const bool    no_transfer_;

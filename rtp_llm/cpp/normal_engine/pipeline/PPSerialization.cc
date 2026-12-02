@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "rtp_llm/cpp/utils/AssertUtils.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 
 namespace rtp_llm::pp_serialization {
 
@@ -321,8 +322,8 @@ struct ByteReader {
                                 static_cast<unsigned long long>(wire_nbytes),
                                 expected_nbytes);
         RTP_LLM_CHECK_WITH_INFO(remaining() >= expected_nbytes, "PP serialization tensor payload truncated");
-        /** Plan execution uses fused H2D copies that require pinned source memory. */
-        out = torch::empty(sizes, torch::TensorOptions().dtype(dtype).device(torch::kCPU).pinned_memory(true));
+        /** Plan execution uses fused H2D copies that require pinned source memory when a device backend exists. */
+        out = torch::empty(sizes, maybePinnedHostOptions(dtype));
         if (expected_nbytes > 0) {
             raw(out.data_ptr(), expected_nbytes);
         }
@@ -578,6 +579,8 @@ PPExecutionResult deserializeExecutionResult(const torch::Tensor& buffer) {
     return result;
 }
 
+constexpr uint8_t kIntermediateRequestErrorTag = 0xEE;
+
 torch::Tensor serializeTensorsMetadata(const PPIntermediateTensors& tensors) {
     return encodeToTensor([&](ByteEncoder& w) {
         w.val<uint64_t>(tensors.tensors.size());
@@ -593,6 +596,10 @@ torch::Tensor serializeTensorsMetadata(const PPIntermediateTensors& tensors) {
                 w.val<int64_t>(t.size(d));
             }
             w.val<uint8_t>(static_cast<uint8_t>(toWireDType(t.scalar_type())));
+        }
+        if (!tensors.request_error.empty()) {
+            w.val<uint8_t>(kIntermediateRequestErrorTag);
+            w.str(tensors.request_error);
         }
     });
 }
@@ -622,9 +629,18 @@ PPIntermediateTensors deserializeTensorsMetadata(const torch::Tensor&   metadata
         /** Each field has a fixed dtype; reuse storage while capacity is sufficient. */
         auto& buffer = backing_buffers.tensors[name];
         if (!buffer.defined() || buffer.numel() < tensor_numel) {
-            buffer = torch::empty({tensor_numel}, torch::TensorOptions().dtype(dtype).device(torch::kCUDA));
+            buffer = torch::empty({tensor_numel}, preferredDeviceOptions(dtype));
         }
         out.tensors.emplace(std::move(name), buffer.narrow(0, 0, tensor_numel).view(sizes));
+    }
+    if (r.remaining() > 0) {
+        const auto tag = r.val<uint8_t>();
+        RTP_LLM_CHECK_WITH_INFO(tag == kIntermediateRequestErrorTag,
+                                "PP intermediate metadata has unexpected trailing tag=%u",
+                                static_cast<unsigned>(tag));
+        r.str(out.request_error);
+        RTP_LLM_CHECK_WITH_INFO(!out.request_error.empty(),
+                                "PP intermediate metadata request_error payload must be non-empty");
     }
     r.expectEnd();
     return out;

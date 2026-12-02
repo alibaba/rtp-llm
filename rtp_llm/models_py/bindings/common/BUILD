@@ -5,19 +5,21 @@ load("//:def.bzl", "copts")
 cc_library(
     name = "fuse_copy_op",
     srcs = ["FusedCopyOp.cc"],
+    # fuse_copy_kernel（.cu）仅 CUDA/ROCm 可编译；cpu/tpu 构建走 .cc 内的 throw 分支。
     deps = [
         "//rtp_llm/models_py/bindings/core:exec_ops_hdr",
         "//rtp_llm/models_py/bindings/core:types_hdr",
-        "//rtp_llm/models_py/bindings/common/kernels:fuse_copy_kernel",
     ] + torch_deps() + select({
         "//:using_cuda": [
             "@local_config_cuda//cuda:cuda_headers",
             "@local_config_cuda//cuda:cudart",
+            "//rtp_llm/models_py/bindings/common/kernels:fuse_copy_kernel",
         ],
         "//:using_rocm": [
             "@local_config_rocm//rocm:rocm_headers",
             "@local_config_rocm//rocm:rocm",
             "//rtp_llm/models_py/bindings/rocm:rocm_types_hdr",
+            "//rtp_llm/models_py/bindings/common/kernels:fuse_copy_kernel",
         ],
         "//conditions:default": [],
     }),
@@ -33,13 +35,14 @@ cc_library(
     deps = [
         ":fuse_copy_op",
         "//rtp_llm/models_py/bindings:op_defs",
-        "//rtp_llm/models_py/bindings/common/kernels:fuse_copy_kernel",
     ] + torch_deps() + select({
         "//:using_cuda": [
+            "//rtp_llm/models_py/bindings/common/kernels:fuse_copy_kernel",
             "//rtp_llm/models_py/bindings/common/kernels:kernels_cu",
             "//rtp_llm/models_py/bindings/cuda/ops:cuda_impl",
         ],
         "//:using_rocm": [
+            "//rtp_llm/models_py/bindings/common/kernels:fuse_copy_kernel",
             "//rtp_llm/models_py/bindings/common/kernels:kernels_cu",
             "//rtp_llm/models_py/bindings/core:exec_ctx_rocm",
         ],

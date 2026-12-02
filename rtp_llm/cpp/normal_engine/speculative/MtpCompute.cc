@@ -2,6 +2,7 @@
 #include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/multimodal_processor/MultimodalInputUtils.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
@@ -14,6 +15,7 @@
 namespace rtp_llm {
 namespace mtp {
 namespace {
+
 torch::Tensor
 shiftedMtpTokenField(const torch::Tensor& field, const torch::Tensor& input_lengths_cpu, int32_t append_value) {
     if (!field.defined() || field.numel() == 0) {
@@ -40,8 +42,7 @@ shiftedMtpTokenField(const torch::Tensor& field, const torch::Tensor& input_leng
                             total_tokens,
                             length_sum);
 
-    auto output =
-        torch::empty({total_tokens}, torch::TensorOptions(torch::kInt32).device(torch::kCPU).pinned_memory(true));
+    auto output = torch::empty({total_tokens}, maybePinnedHostOptions(torch::kInt32));
     const auto* src    = source.data_ptr<int32_t>();
     auto*       dst    = output.data_ptr<int32_t>();
     int64_t     offset = 0;
@@ -156,8 +157,8 @@ void shiftMtpMultimodalLocations(GptModelInputs& model_input, const torch::Tenso
         }
     }
 
-    auto shifted_locs_cpu = torch::empty({static_cast<int64_t>(shifted_locs.size())},
-                                         torch::TensorOptions(torch::kInt32).device(torch::kCPU).pinned_memory(true));
+    auto shifted_locs_cpu =
+        torch::empty({static_cast<int64_t>(shifted_locs.size())}, maybePinnedHostOptions(torch::kInt32));
     if (!shifted_locs.empty()) {
         std::memcpy(shifted_locs_cpu.data_ptr<int32_t>(), shifted_locs.data(), shifted_locs.size() * sizeof(int32_t));
     }
@@ -175,14 +176,18 @@ torch::Tensor toCudaInt32(const torch::Tensor& tensor, TensorHolder& host_holder
     if (!tensor.defined()) {
         return tensor;
     }
+    if (!kHasDeviceBackend) {
+        (void)host_holder;
+        return toPreferredInt32(tensor);
+    }
     if (tensor.is_cuda() && tensor.scalar_type() == torch::kInt32) {
         return tensor;
     }
     if (tensor.numel() == 0) {
-        return torch::empty(tensor.sizes(), torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+        return torch::empty(tensor.sizes(), preferredDeviceOptions(torch::kInt32));
     }
     host_holder.hold_host(tensor);
-    return tensor.to(torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA), /*non_blocking=*/true);
+    return toPreferredInt32(tensor, /*non_blocking=*/true);
 }
 
 void applySpecLogitsAcceptLenCap(const SpecLogitsVerifyRunner::LaunchResult& verify_result,
@@ -199,12 +204,13 @@ void applySpecLogitsAcceptLenCap(const SpecLogitsVerifyRunner::LaunchResult& ver
     auto&      accept_len    = accepted.accept_len;
     const auto batch_size    = accept_tokens.size(0);
     const auto propose_step  = accept_tokens.size(1) - 1;
-    RTP_LLM_CHECK_WITH_INFO(accept_len.defined() && accept_len.is_cuda(), "spec logits cap requires CUDA accept_len");
+    RTP_LLM_CHECK_WITH_INFO(tensorOnPreferredDevice(accept_len),
+                            "spec logits cap requires preferred-device accept_len");
 
-    if (verify_result.ready_event) {
+    if (kHasDeviceBackend && verify_result.ready_event) {
         verify_result.ready_event->block(cuda_graph::graphGetCurrentStream());
     }
-    if (!cap_src.is_cuda()) {
+    if (cap_src.device() != accept_len.device()) {
         cap_src = cap_src.to(accept_len.device());
     }
 #if USING_CUDA
@@ -215,11 +221,11 @@ void applySpecLogitsAcceptLenCap(const SpecLogitsVerifyRunner::LaunchResult& ver
     auto cap_plus_one = cap_gpu + 1;
     accept_len        = torch::minimum(accept_len, cap_plus_one);
 
-    RTP_LLM_CHECK_WITH_INFO(accept_tokens.defined() && accept_tokens.is_cuda(),
-                            "spec logits cap requires CUDA accept_tokens");
+    RTP_LLM_CHECK_WITH_INFO(tensorOnPreferredDevice(accept_tokens),
+                            "spec logits cap requires preferred-device accept_tokens");
     RTP_LLM_CHECK_WITH_INFO(target_token_ids.defined(), "spec logits cap requires target sampler token_ids");
-    if (!target_token_ids.is_cuda()) {
-        target_token_ids = target_token_ids.to(accept_tokens.device(), /*non_blocking=*/true);
+    if (target_token_ids.device() != accept_tokens.device()) {
+        target_token_ids = target_token_ids.to(accept_tokens.device(), /*non_blocking=*/kHasDeviceBackend);
     }
     const int64_t token_stride  = target_token_ids.size(1);
     auto          target_tokens = target_token_ids.reshape({batch_size, propose_step + 1, token_stride})
@@ -246,8 +252,8 @@ torch::Tensor compactAcceptedPositionIds(const torch::Tensor&    combo_position_
         return torch::Tensor();
     }
 
-    auto compact_position_ids =
-        torch::empty({(int64_t)(total_accept_len * position_id_len_factor)}, torch::kInt32).pin_memory();
+    auto compact_position_ids = torch::empty({(int64_t)(total_accept_len * position_id_len_factor)},
+                                             maybePinnedHostOptions(torch::kInt32));
     const int* src_position_ids = combo_position_ids.data_ptr<int>();
     int*       dst_position_ids = compact_position_ids.data_ptr<int>();
 
@@ -327,17 +333,22 @@ void runRejectionSampling(speculative::SpeculativeSampler&              sampler,
     output                  = sampler.forward(params, draft_sampler_output, target_sampler_output);
     output.processor_errors = verify_result.processor_errors;
     applySpecLogitsAcceptLenCap(verify_result, target_sampler_output.token_ids, output);
-    output.accept_tokens_cpu = output.accept_tokens.to(torch::kCPU, /*non_blocking=*/true);
-    output.accept_len_cpu    = output.accept_len.to(torch::kCPU, /*non_blocking=*/true);
-    output.transfer_done_event->record(cuda_graph::graphGetCurrentStream());
-    if (verify_result.consumed_event) {
-        verify_result.consumed_event->record(cuda_graph::graphGetCurrentStream());
+    if (kHasDeviceBackend) {
+        output.accept_tokens_cpu = output.accept_tokens.to(torch::kCPU, /*non_blocking=*/true);
+        output.accept_len_cpu    = output.accept_len.to(torch::kCPU, /*non_blocking=*/true);
+        output.transfer_done_event->record(cuda_graph::graphGetCurrentStream());
+        if (verify_result.consumed_event) {
+            verify_result.consumed_event->record(cuda_graph::graphGetCurrentStream());
+        }
+    } else {
+        output.accept_tokens_cpu = output.accept_tokens;
+        output.accept_len_cpu    = output.accept_len;
     }
 }
 
 AcceptedTokens getHostAcceptedTokens(const speculative::SpeculativeSamplerOutput& output, bool wait_for_transfer) {
-    if (wait_for_transfer) {
-        output.transfer_done_event->synchronize();
+    if (kHasDeviceBackend && wait_for_transfer) {
+        synchronizeTorchEvent(*output.transfer_done_event);
     }
     return {output.accept_tokens_cpu.defined() ? output.accept_tokens_cpu : output.accept_tokens.cpu(),
             output.accept_len_cpu.defined() ? output.accept_len_cpu : output.accept_len.cpu()};
@@ -354,12 +365,12 @@ void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_input,
                                            size_t               position_id_len_factor,
                                            TensorHolder&        host_holder) {
     auto to_cuda = [&host_holder](torch::Tensor tensor) {
-        if (tensor.is_cuda()) {
+        if (!kHasDeviceBackend || tensor.is_cuda()) {
             return tensor;
         }
-        tensor = tensor.pin_memory();
+        tensor = maybePinHost(tensor);
         host_holder.hold_host(tensor);
-        return tensor.to(torch::kCUDA, /*non_blocking=*/true);
+        return toPreferredDevice(tensor, /*non_blocking=*/true);
     };
 
     draft_input.last_hidden_states = target_hidden_states;
@@ -400,9 +411,7 @@ void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_input,
         positions = torch::roll(positions, {-1}, {0});
         positions.index_copy_(0, position_indices, next_positions);
         /** CPU roll allocates pageable storage; the draft model's fused H2D copy requires pinned memory. */
-        if (positions.is_cpu()) {
-            positions = positions.pin_memory();
-        }
+        positions                      = maybePinHost(positions);
         draft_input.combo_position_ids = positions.reshape(draft_input.combo_position_ids.sizes());
     }
 }
@@ -420,7 +429,7 @@ void prepareDraftPrefillAfterVerify(GptModelInputs&                             
     if (layout == DraftInputLayout::COMPACT) {
         if (speculative_sampler_output.accept_len_cpu.defined()
             && speculative_sampler_output.accept_len_cpu.is_pinned()) {
-            speculative_sampler_output.transfer_done_event->synchronize();
+            synchronizeTorchEvent(*speculative_sampler_output.transfer_done_event);
         }
         auto accept_lens_cpu   = speculative_sampler_output.accept_len_cpu.defined() ?
                                      speculative_sampler_output.accept_len_cpu.contiguous() :
@@ -441,12 +450,9 @@ void prepareDraftPrefillAfterVerify(GptModelInputs&                             
             total_accept_len += accept_lens[i];
         }
 
-        auto combo_tokens = torch::empty({static_cast<int64_t>(total_accept_len)},
-                                         torch::TensorOptions(torch::kInt32).pinned_memory(true));
-        auto input_lengths =
-            torch::empty({static_cast<int64_t>(batch_size)}, torch::TensorOptions(torch::kInt32).pinned_memory(true));
-        auto lm_output_indexes =
-            torch::empty({static_cast<int64_t>(batch_size)}, torch::TensorOptions(torch::kInt32).pinned_memory(true));
+        auto combo_tokens      = torch::empty({static_cast<int64_t>(total_accept_len)}, maybePinnedHostOptions(torch::kInt32));
+        auto input_lengths     = torch::empty({static_cast<int64_t>(batch_size)}, maybePinnedHostOptions(torch::kInt32));
+        auto lm_output_indexes = torch::empty({static_cast<int64_t>(batch_size)}, maybePinnedHostOptions(torch::kInt32));
         const auto* accept_tokens_ptr  = accept_tokens_cpu.data_ptr<int32_t>();
         auto*       combo_tokens_ptr   = combo_tokens.data_ptr<int32_t>();
         auto*       input_lengths_ptr  = input_lengths.data_ptr<int32_t>();
@@ -496,8 +502,7 @@ void prepareDraftPrefillAfterVerify(GptModelInputs&                             
         toCudaInt32(speculative_sampler_output.accept_tokens.reshape({(int64_t)total_tokens}), host_holder);
     auto accept_len_d = toCudaInt32(speculative_sampler_output.accept_len, host_holder);
     model_input.lm_output_indexes =
-        torch::arange(
-            0, total_tokens, propose_step + 1, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA))
+        torch::arange(0, total_tokens, propose_step + 1, preferredDeviceOptions(torch::kInt32))
         + (accept_len_d - 1);
     model_input.last_hidden_states = target_hidden_states;
     hidden_states_d_t              = model_input.last_hidden_states;
@@ -530,7 +535,8 @@ void advanceDraftInput(GptModelInputs&      draft_input,
         const auto& position_ids = draft_input.combo_position_ids;
         /** Keep CPU output pinned for the model's asynchronous H2D copy. */
         auto next_position_ids =
-            torch::empty(position_ids.sizes(), position_ids.options().pinned_memory(position_ids.device().is_cpu()));
+            torch::empty(position_ids.sizes(),
+                         position_ids.options().pinned_memory(kHasDeviceBackend && position_ids.device().is_cpu()));
         torch::add_out(next_position_ids, position_ids, 1);
         draft_input.combo_position_ids = std::move(next_position_ids);
     }
@@ -556,7 +562,7 @@ void prepareDSparkProposeInput(GptModelInputs&            draft_input,
     const int64_t batch_size    = anchors.numel();
     const int64_t query_width   = static_cast<int64_t>(propose_step) + static_cast<int64_t>(!sample_from_anchor);
     const int64_t logits_rows   = batch_size * static_cast<int64_t>(propose_step);
-    const auto    cuda_i32      = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    const auto    cuda_i32      = preferredDeviceOptions(torch::kInt32);
     const bool    width_changed = buffers.combo_tokens.defined()
                                && (buffers.combo_tokens.dim() != 2 || buffers.combo_tokens.size(1) != query_width);
     if (!buffers.combo_tokens.defined() || width_changed || buffers.combo_tokens.size(0) < batch_size) {
@@ -602,8 +608,7 @@ torch::Tensor expandDSparkPositionIds(const torch::Tensor& position_bases, int64
     RTP_LLM_CHECK_WITH_INFO(
         position_bases.dim() == 2, "DSpARK position bases must be [batch, factor], got dim=%ld", position_bases.dim());
     auto bases = position_bases.to(torch::kInt32).unsqueeze(1);
-    auto steps =
-        torch::arange(width, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA)).reshape({1, width, 1});
+    auto steps = torch::arange(width, preferredDeviceOptions(torch::kInt32)).reshape({1, width, 1});
     return (bases + steps).reshape({-1}).contiguous();
 }
 

@@ -17,6 +17,7 @@ CUR_PATH = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(os.path.join(str(CUR_PATH), ".."))
 from rtp_llm.config.log_config import setup_logging
 from rtp_llm.config.py_config_modules import PyEnvConfigs, resolve_engine_restart_limit
+from rtp_llm.model_factory_register import supports_host_multi_rank
 from rtp_llm.config.server_config_setup import (
     configure_kv_cache_event_host_ip_port,
     finalize_rank_local_deepep_internode,
@@ -164,17 +165,28 @@ def local_rank_start(
 
 def _get_local_world_size(py_env_configs: PyEnvConfigs) -> int:
     """Calculate local world size based on environment and hardware"""
-    world_size = py_env_configs.parallelism_config.world_size
-    local_world_size = min(torch.cuda.device_count(), world_size)
+    pc = py_env_configs.parallelism_config
+    world_size = pc.world_size
     if "LOCAL_WORLD_SIZE" in os.environ:
         logging.info(
             f"multi rank starts with local world size specified in env: {os.environ['LOCAL_WORLD_SIZE']}"
         )
         local_world_size = int(os.environ["LOCAL_WORLD_SIZE"])
-    else:
+    elif torch.cuda.is_available():
+        local_world_size = min(torch.cuda.device_count(), world_size)
         logging.info(
             f"multi rank starts with default local world size: {local_world_size}, "
             f"device count = {torch.cuda.device_count()}, world size = {world_size}"
+        )
+    else:
+        local_world_size = pc.local_world_size if pc.local_world_size > 1 else world_size
+        logging.info(
+            f"multi rank starts without CUDA using local world size: {local_world_size}, "
+            f"configured local_world_size = {pc.local_world_size}, world size = {world_size}"
+        )
+    if local_world_size <= 0:
+        raise ValueError(
+            f"Invalid local_world_size={local_world_size} for world_size={world_size}"
         )
     os.environ["LOCAL_WORLD_SIZE"] = str(local_world_size)
     return local_world_size
@@ -243,6 +255,7 @@ def _create_rank_processes(
             proc.start()
         finally:
             writer.close()  # drop parent copy so reader EOFs when the rank dies
+    return local_world_size
 
 
 def _close_readers(readers: List[Connection]) -> None:
@@ -351,7 +364,7 @@ def multi_rank_start(
     ctx = multiprocessing.get_context("spawn")
     processes, rank_pipe_readers = [], []
     try:
-        _create_rank_processes(
+        expected_local_world_size = _create_rank_processes(
             global_controller,
             py_env_configs,
             ctx,
@@ -360,6 +373,14 @@ def multi_rank_start(
             service_draining,
         )
         local_world_size = len(processes)
+        if local_world_size <= 0 or (
+            expected_local_world_size is not None
+            and local_world_size != expected_local_world_size
+        ):
+            raise RuntimeError(
+                f"Multi-rank startup spawned {local_world_size} processes, "
+                f"expected {expected_local_world_size}"
+            )
 
         if py_env_configs.distribute_config.fake_gang_env:
             # Test-only path: returning releases the manager, which publishes one
@@ -470,6 +491,14 @@ def start_backend_server(
 
     pc = py_env_configs.parallelism_config
     if not torch.cuda.is_available():
+        model_type = py_env_configs.model_args.model_type
+        if pc.world_size > 1 and model_type and supports_host_multi_rank(model_type):
+            return multi_rank_start(
+                global_controller,
+                py_env_configs,
+                pipe_writer,
+                service_draining=service_draining,
+            )
         return local_rank_start(
             global_controller,
             py_env_configs,

@@ -4,7 +4,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass, replace
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from rtp_llm.config.kv_cache_config import KVCacheConfig
 from rtp_llm.config.model_args import ModelArgs
@@ -495,6 +495,8 @@ class VitConfig:
         self.use_local_preprocess: bool = False
         self.vit_proxy_load_balance_strategy: str = "round_robin"
         self.vit_proxy_min_healthy_workers: int = 0
+        self.vit_server_id: int = 0
+        self.vit_server_count: int = 1
         self.output_transport = MMTransportConfig()
         # Cross-request GPU batching is inferred from gpu_max_batch_size alone:
         # == 1 -> serial (one request per forward, no wait window); > 1 -> merge
@@ -924,8 +926,13 @@ class PyEnvConfigs:
         self.grammar_admission_config = GrammarAdmissionConfig()
         self.deep_ep_config = DeepEPConfig()
         self.prefill_cp_config = PrefillCPConfig()
+        self.backend_configs: Dict[str, Any] = {}
 
     def to_string(self):
+        backend_sections = "".join(
+            f"[{name}_config]\n{cfg.to_string()}\n\n"
+            for name, cfg in sorted(self.backend_configs.items())
+        )
         return (
             "[server_config]\n" + self.server_config.to_string() + "\n\n"
             "[profiling_debug_logging_config]\n"
@@ -982,6 +989,7 @@ class PyEnvConfigs:
             + self.grammar_admission_config.to_string()
             + "\n\n"
             "[prefill_cp_config]\n" + self.prefill_cp_config.to_string() + "\n\n"
+            + backend_sections
         )
 
 

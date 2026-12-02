@@ -270,13 +270,15 @@ test:cuda12_9 --test_env=RAYON_NUM_THREADS=8
 test:cuda12_9 --test_env=TRITON_PTXAS_PATH=/usr/local/cuda/bin/ptxas
 
 build:cpu --copt="-DENABLE_BF16=1"
+# Match the existing CUDA/ROCm workaround for grpc tcp_posix.cc on GCC.
+build:cpu --copt=-Wno-tautological-compare
 build:cpu --define=using_cuda=false --define=using_cuda_nvcc=false --define=using_cpu=true
 build:cpu --action_env TF_NEED_CUDA="0"
 build:cpu --host_action_env TF_NEED_CUDA="0"
 build:cpu --crosstool_top=@bazel_tools//tools/cpp:toolchain
 build:cpu --host_crosstool_top=@bazel_tools//tools/cpp:toolchain
 build:cpu --copt="-DUSING_CUDA=0"
-build:cpu --copt="-D_GLIBCXX_USE_CXX11_ABI=0"
+build:cpu --copt="-D_GLIBCXX_USE_CXX11_ABI=1"
 
 # NOTE: intel xfastertransformer package has two version,
 # icx version is for 1-3 gen intel xeon cpu, non-icl version is for 4th gen and later.

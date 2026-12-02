@@ -66,7 +66,8 @@ if _torch_mm != _TORCH_TESTED_MAJOR_MINOR:
         *_TORCH_TESTED_MAJOR_MINOR,
     )
 
-_UE8M0_DTYPE = torch.float8_e8m0fnu
+# torch < 2.7 lacks float8_e8m0fnu; install UE8M0 shim only when available.
+_UE8M0_DTYPE = vars(torch).get("float8_e8m0fnu")
 _orig_broadcast = _dist.broadcast
 
 

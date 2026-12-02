@@ -2,7 +2,7 @@ import json
 import logging
 import math
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import torch
 from rtp_llm.config.py_config_modules import VitConfig
@@ -210,6 +210,11 @@ class ModelConfig(CppModelConfig):
         "index_skip_topk_offset",
         "index_topk_pattern",
         "indexer_types",
+        # GLM-5.3 (glm_moe_dsa) DSA shared-indexer topology. Mirrors the HF
+        # config keys; None keeps the legacy all-layer indexer layout.
+        "indexer_full_layers",
+        "index_share_for_mtp_iteration",
+        "num_nextn_predict_layers",
     }
 
     # Known C++ ModelConfig members (from ModelConfig.h)
@@ -846,6 +851,17 @@ class ModelConfig(CppModelConfig):
         self.mm_related_params = VitParameters()
         self.vit_separation: VitSeparation = VitSeparation.VIT_SEPARATION_LOCAL
         self.quant_config = None
+
+        # GLM-5.3 (glm_moe_dsa) DSA shared-indexer topology, populated by
+        # Glm5._create_config (models/glm5.py). None and default values keep
+        # the legacy all-layer indexer descriptor layout.
+        self.indexer_types: Optional[List[str]] = None
+        self.indexer_full_layers: Optional[List[int]] = None
+        self.index_topk_pattern: Optional[Any] = None
+        self.index_topk_freq: int = 1
+        self.index_skip_topk_offset: int = 2
+        self.index_share_for_mtp_iteration: bool = False
+        self.num_nextn_predict_layers: int = 0
 
     def apply_override_args(self, json_model_override_args: str) -> None:
         """Apply model override arguments to ModelConfig.

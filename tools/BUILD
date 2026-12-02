@@ -33,3 +33,10 @@ sh_test(
     data = ["nvidia_wheel_env.sh"],
     env = {"GPU_COUNT": "0"},
 )
+
+sh_binary(
+    name = "tpu_device_env",
+    srcs = ["tpu_device_env.sh"],
+    data = ["//rtp_llm/tpu:_oss_io.py"],
+    visibility = ["//visibility:public"],
+)

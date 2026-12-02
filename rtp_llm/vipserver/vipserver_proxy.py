@@ -2,6 +2,7 @@ import logging
 import os
 import random
 import threading
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
@@ -40,6 +41,7 @@ class VIPServerProxy:
         jm_domain = os.getenv("com.alibaba.vipserver.jmenv")
         if jm_domain:
             self.jmenv = jm_domain
+        self.wos_discovery_root = (os.getenv("WOS_DISCOVERY_ROOT") or "").strip()
 
         self.update_srv_thread = UpdateThread(
             "vipserver-srv-update", self.refresh_srv_lst
@@ -65,7 +67,26 @@ class VIPServerProxy:
         params = get_address_server_params()
         query_string = get_query_string(params)
 
-        jmenv_url = f"http://{self.jmenv}/vipserver/serverlist?nofix=1&{query_string}"
+        wos_root = (
+            os.getenv("WOS_DISCOVERY_ROOT") or self.wos_discovery_root or ""
+        ).strip()
+        if wos_root:
+            raw = wos_root if "://" in wos_root else f"http://{wos_root}"
+            parts = urlsplit(raw)
+            path = (
+                parts.path
+                if parts.path and parts.path != "/"
+                else "/vipserver/serverlist"
+            )
+            extra_q = f"nofix=1&{query_string}".rstrip("&")
+            merged_q = f"{parts.query}&{extra_q}" if parts.query else extra_q
+            jmenv_url = urlunsplit(
+                (parts.scheme or "http", parts.netloc, path, merged_q, parts.fragment)
+            )
+        else:
+            jmenv_url = (
+                f"http://{self.jmenv}/vipserver/serverlist?nofix=1&{query_string}"
+            )
 
         try:
             resp = requests.get(jmenv_url, timeout=3).text

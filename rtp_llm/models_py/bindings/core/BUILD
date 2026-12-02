@@ -142,6 +142,8 @@ cc_library(
     ],
     deps = [
         ":device_data",
+        ":exec_ops_cache_store",
+        ":exec_ops_comm",
         ":op_data",
         ":type_convert",
         ":types_hdr",
@@ -225,6 +227,8 @@ cc_library(
     ],
     deps = [
         ":device_data",
+        ":exec_ops_cache_store",
+        ":exec_ops_comm",
         ":op_data",
         ":type_convert",
         ":types_hdr",
@@ -268,6 +272,17 @@ cc_library(
 )
 
 cc_library(
+    name = "exec_ops_packed_mask",
+    srcs = ["ExecOpsPackedMask.cc"],
+    hdrs = ["ExecOpsPackedMask.h"],
+    deps = [
+        "//rtp_llm/cpp/utils:core_utils",
+    ] + torch_deps(),
+    copts = copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "exec_ctx_ops",
     srcs = [
         "CudaOps.cc",
@@ -276,6 +291,7 @@ cc_library(
     ],
     deps = [
         ":exec_ops_hdr",
+        ":exec_ops_packed_mask",
         ":device_data",
         ":op_data",
         ":type_convert",
@@ -404,4 +420,104 @@ cc_library(
     ] + torch_deps(),
     visibility = ["//visibility:public"],
     copts = copts(),
+)
+
+# CacheStore 数据面写路径（runtimeWriteCacheStore）的正典 host 实现：三种构建
+# 共用（cuda/rocm 构建原先由 exec_ctx_state 里的 ExecOps.cc 提供，CPU 构建原先只有
+# ExecOpsCpuStubs 的 failCpuOnly 桩——M2 PD 协议面需要真链路，2026-10-26 移出成
+# 独立 TU；见 ExecOpsCacheStore.cc 头注）。
+cc_library(
+    name = "exec_ops_cache_store",
+    srcs = [
+        "ExecOpsCacheStore.cc",
+    ],
+    hdrs = [
+        "ExecOps.h",
+    ],
+    deps = [
+        ":common_defines",
+        ":op_data",
+        ":device_data",
+        ":exec_ops_hdr",
+        "//rtp_llm/cpp/cache:cache_config",
+        "//rtp_llm/cpp/cache:cache_group_type",
+        "//rtp_llm/cpp/utils:kv_cache_utils",
+        "//rtp_llm/cpp/utils:core_utils",
+        "//rtp_llm/cpp/utils:error_code",
+        "//rtp_llm/cpp/disaggregate/cache_store:cache_store_interface",
+        "//rtp_llm/models_py/bindings:op_defs",
+        "@havenask//aios/autil:log",
+    ] + torch_deps(),
+    copts = copts(),
+    alwayslink = True,
+    visibility = ["//visibility:public"],
+)
+
+# CPU/TPU 构建的 ExecOps 符号补丁（见 ExecOpsCpuStubs.cc 头注）：exec_ctx_state
+# 只在 cuda/rocm select 下链接，CPU 构建需要这批符号的退化实现，否则
+# libth_transformer.so dlopen 报 31 个未解析符号。
+cc_library(
+    name = "exec_ctx_cpu_stubs",
+    srcs = [
+        "ExecOpsCpuStubs.cc",
+    ],
+    hdrs = [
+        "ExecOps.h",
+    ],
+    deps = [
+        ":device_data",
+        ":op_data",
+        ":types_hdr",
+        ":common_defines",
+        ":exec_ops_comm",
+        ":exec_ops_packed_mask",
+        "//rtp_llm/cpp/cache:cache_config",
+        "//rtp_llm/cpp/config:config_modules",
+        "//rtp_llm/cpp/models:stats",
+        "//rtp_llm/cpp/disaggregate/cache_store:cache_store_interface",
+        "//rtp_llm/cpp/model_utils:model_utils",
+        "//rtp_llm/models_py/bindings/common/kernels:fuse_copy_util",
+    ] + torch_deps(),
+    copts = copts(),
+    alwayslink = True,
+    visibility = ["//visibility:public"],
+)
+
+# Shared host-side communication callbacks, CpuTpBroadcaster bridge,
+# preprocessWeightScale, and registerExecCtxOps bindings across CUDA/ROCm/CPU.
+cc_library(
+    name = "exec_ops_comm",
+    srcs = ["ExecOpsComm.cc"],
+    hdrs = ["ExecOps.h"],
+    deps = [
+        ":common_defines",
+        ":device_data",
+        ":exec_ops_hdr",
+        ":op_data",
+        ":types_hdr",
+        "//rtp_llm/cpp/distribute:cpu_tp_broadcaster",
+        "//rtp_llm/cpp/models:stats",
+        "//rtp_llm/cpp/utils:core_utils",
+        "//rtp_llm/models_py/bindings:op_defs",
+    ] + torch_deps(),
+    copts = copts(),
+    alwayslink = True,
+    visibility = ["//visibility:public"],
+)
+
+# 生产 CPU/TPU 路径的通用采样 fallback：CudaSampleOp.cc 的 #else 分支
+# （sampleGreedy/mappingDraft2Target，纯 torch）随 pybind default 分支链接，
+# 供 ExecOpsCpuStubs 的 execSampleGreedy/execMappingDraft2Target 转发。
+cc_library(
+    name = "generic_sampler_fallback",
+    srcs = ["CudaSampleOp.cc"],
+    hdrs = ["ExecOps.h"],
+    deps = [
+        ":common_defines",
+        ":op_data",
+        ":device_data",
+    ] + torch_deps(),
+    copts = copts(),
+    alwayslink = True,
+    visibility = ["//visibility:public"],
 )

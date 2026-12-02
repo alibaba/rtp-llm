@@ -66,6 +66,7 @@ cc_library(
     ],
     deps = [
         "//rtp_llm/cpp/config:config_modules",
+        "//rtp_llm/cpp/utils:device_tensor_utils",
         "//rtp_llm/models_py/bindings:op_defs",
     ],
     visibility = ["//visibility:public"],
@@ -79,13 +80,25 @@ cc_library(
         "cuda_graph_utils.h",
         "cuda_graph_runner.h",
     ],
+    # CPU/TPU 构建只编 shims（含 cpu/tpu stub 分支）：runner/prefill/decode/utils
+    # 持有 at::cuda::CUDAGraph 成员且引擎侧对它们的引用均在 USING_CUDA/USING_ROCM 守卫内。
     srcs = [
         "cuda_graph_device_shims.cc",
-        "cuda_graph_utils.cc",
-        "cuda_graph_runner.cc",
-        "cuda_graph_prefill.cc",
-        "cuda_graph_decode.cc",
-    ],
+    ] + select({
+        "//:using_cuda": [
+            "cuda_graph_utils.cc",
+            "cuda_graph_runner.cc",
+            "cuda_graph_prefill.cc",
+            "cuda_graph_decode.cc",
+        ],
+        "@//:using_rocm": [
+            "cuda_graph_utils.cc",
+            "cuda_graph_runner.cc",
+            "cuda_graph_prefill.cc",
+            "cuda_graph_decode.cc",
+        ],
+        "//conditions:default": [],
+    }),
     deps = torch_deps() + [
         "//rtp_llm/cpp/metrics:metrics",
         ":cuda_graph_base",
@@ -96,6 +109,7 @@ cc_library(
         "//rtp_llm/cpp/config:config_modules",
         "//rtp_llm/models_py/bindings/core:exec_ops_hdr",
         "//rtp_llm/cpp/utils:core_utils",
+        "//rtp_llm/cpp/utils:device_tensor_utils",
         "//rtp_llm/cpp/utils:profiling_scope",
         "//rtp_llm/cpp/utils:torch_cuda_oom",
         "//rtp_llm/models_py/bindings:op_defs",

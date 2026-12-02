@@ -4,6 +4,7 @@ import json
 import logging
 import os
 from typing import (
+    TYPE_CHECKING,
     Any,
     Dict,
     List,
@@ -48,6 +49,9 @@ from rtp_llm.resident_weights.weights import all_ranks_true
 from rtp_llm.utils.database import CkptDatabase
 from rtp_llm.utils.model_weight import W, sp_0_pad8_size
 from rtp_llm.utils.time_util import timer_wrapper
+
+if TYPE_CHECKING:
+    from rtp_llm.config.engine_config import EngineConfig
 
 
 @runtime_checkable
@@ -235,6 +239,13 @@ class BaseModel(object):
 
     def support_cuda_graph(self) -> bool:
         return False
+
+    @classmethod
+    def configure_engine_config(
+        cls, engine_config: "EngineConfig", model_config: ModelConfig
+    ) -> None:
+        """Apply model-specific defaults to ``engine_config`` before scheduler finalization."""
+        pass
 
     def _load(self, device: str):
         # set empty weights for attention service

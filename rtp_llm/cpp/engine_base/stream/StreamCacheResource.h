@@ -241,6 +241,8 @@ private:
     int64_t                          load_wait_begin_time_us_ = 0;
     std::shared_ptr<AsyncContext>    p2p_load_context_;
     std::weak_ptr<AsyncContext>      released_p2p_load_context_;
+    std::shared_ptr<AsyncContext>    external_kv_import_context_;
+    std::weak_ptr<AsyncContext>      released_external_kv_import_context_;
     absl::Status                     allocator_load_error_;
     bool                             p2p_cancel_requested_{false};
 

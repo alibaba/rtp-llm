@@ -13,6 +13,22 @@ exports_files([
     "ops/librtp_compute_ops/__init__.pyi",
 ])
 
+exports_files(
+    [
+        "model_factory_register.py",
+        "utils/backend_registry.py",
+        "utils/import_util.py",
+        "config/py_config_modules.py",
+        "start_backend_server.py",
+        "utils/hot_hook_runtime.py",
+        "models/glm5.py",
+        "openai/reasoning_effort.py",
+        "frontend/tokenizer_factory/tokenizer_factory_register.py",
+        "multimodal/multimodal_mixin_register.py",
+    ],
+    visibility = ["//rtp_llm/tpu:__subpackages__"],
+)
+
 load("@rules_python//python:packaging.bzl", "py_package", "py_wheel")
 # make different torch for different device when in compiling
 load("//bazel:defs.bzl", "upload_pkg", "copy_target_to", "upload_wheel", "rename_wheel", "rename_wheel_aarch64")
@@ -327,6 +343,12 @@ py_library(
         "@//:using_ppu": ["//rtp_llm/models_py:ppu_entrypoint"],
         "//conditions:default": [],
     }) + select({
+        # Native TPU engine face: a zero-dependency pure-source py_library
+        # (engine/pd/protocol), wired into the CPU/TPU build lane where the
+        # TPU engine actually builds and runs (PPU entrypoint precedent).
+        "@//:using_cpu": ["//rtp_llm/tpu:engine"],
+        "//conditions:default": [],
+    }) + select({
         # cuda13 locks ship deep-gemm and deep-ep.
         "@//:using_cuda13_x86": deep,
         "@//:using_cuda13_arm": deep,
@@ -443,6 +465,18 @@ py_library(
 filegroup(
     name = "async_model_files",
     srcs = glob(["async_decoder_engine/**/*.py"]),
+)
+
+filegroup(
+    name = "openai_renderer_files",
+    srcs = [
+        "openai/reasoning_effort.py",
+        "openai/renderer_factory_register.py",
+        "openai/renderers/chatglm45_renderer.py",
+        "openai/renderers/deepseekv32_renderer.py",
+        "openai/renderers/deepseekv41_renderer.py",
+        "multimodal/multimodal_mixins/deepseek_v41/deepseek_v41_processor.py",
+    ],
 )
 
 py_library(

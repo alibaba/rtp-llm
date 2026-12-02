@@ -6,6 +6,7 @@
 #include <string>
 
 #include <c10/util/Exception.h>
+#include <torch/version.h>  // TORCH_VERSION_*（backtrace() 返回类型随版本变化）
 #include <pybind11/embed.h>
 
 #if USING_CUDA
@@ -46,8 +47,14 @@ std::string exceptionBacktrace(const std::exception& exception) {
     if (c10_error == nullptr) {
         return {};
     }
+    // torch < 2.9（如 CPU 构建的 2.1）: backtrace() 返回 const std::string&；
+    // 新版返回 optional<Backtrace>（->get()）。
+#if TORCH_VERSION_MAJOR > 2 || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 9)
     const auto& backtrace = c10_error->backtrace();
     return backtrace ? backtrace->get() : std::string{};
+#else
+    return c10_error->backtrace();
+#endif
 }
 
 void logAllocatorSummary(int detail_device) noexcept {

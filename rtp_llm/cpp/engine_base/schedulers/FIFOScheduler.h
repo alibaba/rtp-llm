@@ -19,8 +19,9 @@ public:
                            const PDSepConfig&                     pd_sep_config,
                            const ParallelismConfig&               parallelism_config,
                            const std::shared_ptr<KVCacheManager>& cache_manager,
-                           const kmonitor::MetricsReporterPtr     metrics_reporter = nullptr,
-                           const int                              max_score_len    = 1);
+                           const kmonitor::MetricsReporterPtr     metrics_reporter                     = nullptr,
+                           const int                              max_score_len                        = 1,
+                           bool                                   model_supports_mixed_prefill_decode  = true);
 
     ~FIFOScheduler() override;
 
@@ -125,6 +126,9 @@ private:
     // excluded). 0 disables it.
     const size_t max_batch_tokens_without_cache_ = 0;
     const size_t prefill_cp_size_                = 1;
+    // Allow admitting waiting context streams alongside running decode streams
+    // when pdfusion_scheduler_mode == "mixed" on non-chunked PDFUSION role.
+    const bool allow_mixed_prefill_decode_ = false;
 
     // Consumed (exchanged to 0) from the const fillExtraMetrics() reporting hook.
     mutable std::atomic<int64_t> pending_group_fallback_count_ = 0;

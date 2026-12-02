@@ -444,6 +444,11 @@ class ModelFactory:
             model_config: ModelConfig containing model information
         """
         finalize_pp_partition(engine_config.parallelism_config, model_config.num_layers)
+        model_type = model_config.model_type
+        if model_type and ensure_model_registered(model_type):
+            _model_factory[model_type].configure_engine_config(
+                engine_config, model_config
+            )
 
         # Finalize scheduler config based on ModelConfig (only once, for main model)
         finalize_scheduler_config(

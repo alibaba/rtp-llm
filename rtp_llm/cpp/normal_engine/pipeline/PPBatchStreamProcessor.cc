@@ -7,7 +7,7 @@
 #include <utility>
 
 #include <ATen/Generator.h>
-#if defined(USING_CUDA) || defined(USING_ROCM)
+#if USING_CUDA || USING_ROCM
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 #else
 #include <ATen/CPUGeneratorImpl.h>
@@ -21,6 +21,7 @@
 #include "rtp_llm/cpp/normal_engine/pipeline/PPExecutor.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpCompute.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include "rtp_llm/cpp/utils/StatusUtil.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
@@ -453,7 +454,7 @@ void PPBatchStreamProcessor::prepareSampling(const PPExecutionPlan&             
             if (!dspark_verify_q_buffer_.defined() || dspark_verify_q_buffer_.size(0) < stream_count) {
                 dspark_verify_q_buffer_ =
                     torch::empty({stream_count, propose_step_, target_vocab_size},
-                                 torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
+                                 preferredDeviceOptions(torch::kFloat32));
             }
             draft_sampler_output.all_probs = dspark_verify_q_buffer_.narrow(0, 0, stream_count);
             draft_sampler_output.all_probs.zero_();
@@ -486,7 +487,7 @@ void PPBatchStreamProcessor::prepareSampling(const PPExecutionPlan&             
         if (new_request) {
             state.cum_log_probs = torch::zeros({stream_sequence_count}, torch::kFloat32);
             if (sampling_plan.random_seeds[stream_idx].has_value()) {
-#if defined(USING_CUDA) || defined(USING_ROCM)
+#if USING_CUDA || USING_ROCM
                 state.generator = torch::make_generator<torch::CUDAGeneratorImpl>();
 #else
                 state.generator = torch::make_generator<torch::CPUGeneratorImpl>();
@@ -878,7 +879,8 @@ PPPendingResult PPBatchStreamProcessor::submitExecutionResult(const PPExecutionP
 }
 
 void PPBatchStreamProcessor::finishExecutionResult(const PPExecutionPlan& plan, PPPendingResult& pending) const {
-    if (plan.model_input.is_middle_chunk_only || plan.model_input.is_fake_stream || plan.model_input.skip_lm_head) {
+    if (plan.model_input.is_middle_chunk_only || plan.model_input.is_fake_stream || plan.model_input.skip_lm_head
+        || !pending.success.defined()) {
         return;
     }
     auto& result      = pending.result;
@@ -1098,16 +1100,16 @@ void PPBatchStreamProcessor::prepareDraftDecodeAfterPrefill(GptModelInputs&     
     draft_input.prefix_lengths = draft_input.prefix_lengths.narrow(0, 0, batch_size);
     draft_input.lm_output_indexes = draft_input.lm_output_indexes.narrow(0, 0, batch_size);
     const auto position_indexes = draft_input.lm_output_indexes;
-    /** Derive valid lengths from physical row offsets on CUDA, keeping fixed-layout acceptance off the CPU. */
-    const auto output_indexes = draft_input.lm_output_indexes.to(torch::kCUDA, /*non_blocking=*/true).to(torch::kLong);
-    const auto physical_lengths = draft_input.input_lengths.to(torch::kCUDA, /*non_blocking=*/true).to(torch::kLong);
+    /** Derive valid lengths from physical row offsets on the preferred device, keeping fixed-layout acceptance off the CPU on GPU builds. */
+    const auto output_indexes = toPreferredDevice(draft_input.lm_output_indexes, /*non_blocking=*/true).to(torch::kLong);
+    const auto physical_lengths = toPreferredDevice(draft_input.input_lengths, /*non_blocking=*/true).to(torch::kLong);
     const auto starts           = physical_lengths.cumsum(0) - physical_lengths;
     const auto valid_lengths    = output_indexes - starts + 1;
 
     draft_input.combo_tokens       = draft_token_ids.reshape({batch_size});
     draft_input.last_hidden_states = draft_last_hidden_states;
     draft_input.sequence_lengths =
-        (draft_input.prefix_lengths.to(torch::kCUDA, /*non_blocking=*/true) + valid_lengths).to(torch::kInt32);
+        (toPreferredDevice(draft_input.prefix_lengths, /*non_blocking=*/true) + valid_lengths).to(torch::kInt32);
     draft_input.input_lengths           = torch::ones_like(draft_input.input_lengths);
     draft_input.prefix_lengths          = torch::empty({0}, draft_input.prefix_lengths.options());
     draft_input.sequence_lengths_plus_1 = torch::Tensor();
@@ -1122,9 +1124,10 @@ void PPBatchStreamProcessor::prepareDraftDecodeAfterPrefill(GptModelInputs&     
         /** Select host inputs before H2D to copy fewer position rows.
          * Keep CUDA indexes on device to avoid reading fixed-layout acceptance on the CPU. */
         const auto device   = position_indexes.is_cuda() ? position_indexes.device() : positions.device();
-        const auto indexes  = position_indexes.to(device, torch::kLong, /*non_blocking=*/true);
-        auto next_positions = (positions.to(device, /*non_blocking=*/true).index_select(0, indexes) + 1).flatten();
-        draft_input.combo_position_ids = next_positions.is_cpu() ? next_positions.pin_memory() : next_positions;
+        const auto indexes  = position_indexes.to(device, torch::kLong, /*non_blocking=*/kHasDeviceBackend);
+        auto next_positions = (positions.to(device, /*non_blocking=*/kHasDeviceBackend).index_select(0, indexes) + 1).flatten();
+        draft_input.combo_position_ids =
+            (kHasDeviceBackend && next_positions.is_cpu()) ? next_positions.pin_memory() : next_positions;
     }
     retainKvPrefix(draft_input, batch_size);
 }
@@ -1197,7 +1200,7 @@ mtp::DSparkRoundState PPBatchStreamProcessor::buildDSparkRoundState(const GptMod
         }
     }
     host_holder.hold_host(round_state.anchors);
-    round_state.anchors = round_state.anchors.to(torch::kCUDA, /*non_blocking=*/true);
+    round_state.anchors = toPreferredDevice(round_state.anchors, /*non_blocking=*/true);
     return round_state;
 }
 
@@ -1236,7 +1239,7 @@ torch::Tensor PPBatchStreamProcessor::prepareDSparkDraftTemperature(const PPSamp
         values[row] = stochastic[row] ? std::max(values[row], kMinDraftTemperature) : kMinDraftTemperature;
     }
     host_holder.hold_host(draft_temperature);
-    return draft_temperature.to(device, /*non_blocking=*/true);
+    return draft_temperature.to(device, /*non_blocking=*/kHasDeviceBackend);
 }
 
 PPExecutionSnapshot PPBatchStreamProcessor::captureExecution(const StreamGroups& groups) {

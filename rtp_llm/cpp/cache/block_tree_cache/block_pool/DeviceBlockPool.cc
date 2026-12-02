@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "rtp_llm/cpp/utils/AssertUtils.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/TimeUtil.h"
 #include "rtp_llm/cpp/disaggregate/cache_store/CacheStore.h"
@@ -388,8 +389,8 @@ void DeviceBlockPool::initializeCacheBuffer() {
     } else if (cfg.use_device_malloc_backing) {
         initializeDeviceMallocBuffer();
     } else {
-        cache_aligned_buffer_ = torch::empty({static_cast<int64_t>(cfg.total_size_bytes)},
-                                             torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA));
+        cache_aligned_buffer_ =
+            torch::empty({static_cast<int64_t>(cfg.total_size_bytes)}, preferredDeviceOptions(torch::kUInt8));
         allocation_size_bytes_ = cfg.total_size_bytes;
     }
 #if USING_ROCM

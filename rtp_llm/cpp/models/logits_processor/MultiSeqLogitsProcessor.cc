@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/models/logits_processor/MultiSeqLogitsProcessor.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 
 namespace rtp_llm {
 
@@ -40,7 +41,7 @@ MultiSeqLogitsProcessor::process(const SamplerInputs& inputs, size_t start_idx, 
         }
     }
 
-    auto logit_mask = logit_mask_host_tensor.to(torch::kCUDA);
+    auto logit_mask = toPreferredDevice(logit_mask_host_tensor);
 
     maskLogits(logits, logit_mask);
     return std::nullopt;

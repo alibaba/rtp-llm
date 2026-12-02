@@ -128,7 +128,14 @@ void registerPyOpDefs(pybind11::module& m) {
         [](caffe2::TypeMeta dtype) { return dtype.toScalarType(); },
         "Convert TypeMeta to scalar type");
 
-    pybind11::class_<PyCacheStoreInputs>(m, "PyCacheStoreInputs").def(pybind11::init<>());
+    // request_id is the only field exposed on purpose: PD prefill-side Python hooks
+    // (e.g. TPU pd seam incremental KV transfer bookkeeping) key their per-request
+    // lineage state by the real request id. Block tables / lengths stay opaque;
+    // consumers derive them from PyAttentionInputs exposed fields instead.
+    pybind11::class_<PyCacheStoreInputs>(m, "PyCacheStoreInputs")
+        .def(pybind11::init<>())
+        .def_readwrite("request_id", &PyCacheStoreInputs::request_id,
+                       "int64 [context] host tensor of request ids");
 
     pybind11::class_<rtp_llm::CacheStoreWriter, std::shared_ptr<rtp_llm::CacheStoreWriter>>(m, "CacheStoreWriter")
         .def("write", &rtp_llm::CacheStoreWriter::write);

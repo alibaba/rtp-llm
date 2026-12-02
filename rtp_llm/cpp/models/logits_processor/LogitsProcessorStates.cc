@@ -22,9 +22,20 @@ std::vector<std::optional<ErrorInfo>> LogitsProcessorStates::batchProcess(const 
     std::vector<std::optional<ErrorInfo>> processor_errors(inputs.batch_size);
     for (const auto& invocation : invocations_) {
         const auto& interval = invocation.interval;
-        auto        error    = invocation.processor->process(inputs, interval.first, interval.second);
-        if (error.has_value()) {
-            setIntervalError(processor_errors, interval, error.value());
+        try {
+            auto error = invocation.processor->process(inputs, interval.first, interval.second);
+            if (error.has_value()) {
+                setIntervalError(processor_errors, interval, error.value());
+            }
+        } catch (const std::exception& e) {
+            setIntervalError(processor_errors,
+                             interval,
+                             ErrorInfo(ErrorCode::EXECUTION_EXCEPTION,
+                                       std::string("logits processor failed: ") + e.what()));
+        } catch (...) {
+            setIntervalError(processor_errors,
+                             interval,
+                             ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "logits processor failed with unknown error"));
         }
     }
     return processor_errors;

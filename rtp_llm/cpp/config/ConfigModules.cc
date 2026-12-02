@@ -420,6 +420,9 @@ PDFusionSchedulerMode parsePDFusionSchedulerMode(const std::string& mode) {
     if (mode == "ratio") {
         return PDFusionSchedulerMode::RATIO;
     }
+    if (mode == "mixed") {
+        return PDFusionSchedulerMode::MIXED;
+    }
     return PDFusionSchedulerMode::UNKNOWN;
 }
 

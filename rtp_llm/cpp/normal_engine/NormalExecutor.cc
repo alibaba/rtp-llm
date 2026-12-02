@@ -425,7 +425,24 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
                 }
             }
         }
-        model_output                        = std::move(model_->forward(model_input));
+        try {
+            model_output = std::move(model_->forward(model_input));
+        } catch (const ModelRequestError& error) {
+            // This type certifies no model/KV mutation and rank-consistent rejection.
+            // Do not broaden this to std::exception: device and collective errors
+            // may leave donated buffers or rank state unusable.
+            if (warm_up_ || is_propose_) {
+                throw;
+            }
+            model_->releaseBuffers();
+            for (const auto& stream : streams) {
+                stream->reportError(ErrorCode::EXECUTION_EXCEPTION, error.what());
+            }
+            if (profile_step_finish_) {
+                profile_step_finish_();
+            }
+            return absl::OkStatus();
+        }
         executor_collector.model_forward_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
     if (expert_balancer_) {

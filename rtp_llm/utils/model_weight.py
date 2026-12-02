@@ -7,6 +7,19 @@ import torch
 
 from rtp_llm.utils.util import check_with_info
 
+# FP8 tensors require uint8 byte-view concat/stack on older PyTorch / ROCm builds.
+_FP8_BYTE_VIEW_DTYPES = tuple(
+    dtype
+    for name in (
+        "float8_e4m3fn",
+        "float8_e4m3fnuz",
+        "float8_e5m2",
+        "float8_e5m2fnuz",
+        "float8_e8m0fnu",
+    )
+    if (dtype := vars(torch).get(name)) is not None
+)
+
 
 def get_pad_size(size: int, align_size: int) -> int:
     """Calculate padding size to align to align_size."""
@@ -39,14 +52,7 @@ def max_scalar(ts: List[torch.Tensor]) -> torch.Tensor:
 def concat_0(ts: List[torch.Tensor]) -> torch.Tensor:
     if len(ts) == 1:
         return ts[0]
-    # torch.concat() dose not support fp8 in current rocm torch version
-    if ts[0].dtype in [
-        torch.float8_e4m3fn,
-        torch.float8_e4m3fnuz,
-        torch.float8_e5m2,
-        torch.float8_e5m2fnuz,
-        torch.float8_e8m0fnu,
-    ]:
+    if ts[0].dtype in _FP8_BYTE_VIEW_DTYPES:
         dtype = ts[0].dtype
         out_u8 = torch.concat([x.view(torch.uint8) for x in ts], dim=0).contiguous()
         return out_u8.view(dtype)
@@ -57,14 +63,7 @@ def concat_0(ts: List[torch.Tensor]) -> torch.Tensor:
 def concat_1(ts: List[torch.Tensor]) -> torch.Tensor:
     if len(ts) == 1:
         return ts[0]
-    # torch.concat() does not support fp8 in current rocm torch version
-    if ts[0].dtype in [
-        torch.float8_e4m3fn,
-        torch.float8_e4m3fnuz,
-        torch.float8_e5m2,
-        torch.float8_e5m2fnuz,
-        torch.float8_e8m0fnu,
-    ]:
+    if ts[0].dtype in _FP8_BYTE_VIEW_DTYPES:
         dtype = ts[0].dtype
         out_u8 = torch.concat([x.view(torch.uint8) for x in ts], dim=1).contiguous()
         return out_u8.view(dtype)
@@ -410,14 +409,7 @@ def stack_moe_w1_pad(ts: List[torch.Tensor], moe_align_size: int, dim: int):
 def stack_0(ts: List[torch.Tensor]) -> torch.Tensor:
     if len(ts) == 1:
         return ts[0].unsqueeze(0)
-    # torch.stack() does not support fp8 in current rocm torch version
-    if ts[0].dtype in [
-        torch.float8_e4m3fn,
-        torch.float8_e4m3fnuz,
-        torch.float8_e5m2,
-        torch.float8_e5m2fnuz,
-        torch.float8_e8m0fnu,
-    ]:
+    if ts[0].dtype in _FP8_BYTE_VIEW_DTYPES:
         dtype = ts[0].dtype
         out_u8 = torch.concat(
             [x.view(torch.uint8).unsqueeze(0) for x in ts], dim=0
@@ -951,13 +943,7 @@ def pad_w13(ts: List[torch.Tensor], align_size: int, dim: int):
     """
     w1 = pad([ts[0]], align_size, dim)
     w3 = pad([ts[1]], align_size, dim)
-    if w1.dtype in [
-        torch.float8_e4m3fn,
-        torch.float8_e4m3fnuz,
-        torch.float8_e5m2,
-        torch.float8_e5m2fnuz,
-        torch.float8_e8m0fnu,
-    ]:
+    if w1.dtype in _FP8_BYTE_VIEW_DTYPES:
         dtype = w1.dtype
         out_u8 = torch.concat(
             [w1.view(torch.uint8), w3.view(torch.uint8)], dim=dim
@@ -984,13 +970,7 @@ def concat_w13(ts: List[torch.Tensor]):
 
 
 def concat_w13_2(ts: List[torch.Tensor]):
-    # torch.concat() dose not support fp8 in current rocm torch version
-    if ts[0].dtype in [
-        torch.float8_e4m3fn,
-        torch.float8_e4m3fnuz,
-        torch.float8_e5m2,
-        torch.float8_e5m2fnuz,
-    ]:
+    if ts[0].dtype in _FP8_BYTE_VIEW_DTYPES:
         dtype = ts[0].dtype
         out_u8 = torch.concat([x.view(torch.uint8) for x in ts], dim=0).contiguous()
         return out_u8.view(dtype)

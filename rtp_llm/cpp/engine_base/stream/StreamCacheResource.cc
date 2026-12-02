@@ -1,12 +1,14 @@
 #include "rtp_llm/cpp/engine_base/stream/StreamCacheResource.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include "rtp_llm/cpp/utils/TimeUtil.h"
 #include "rtp_llm/cpp/cache/AsyncContext.h"
 #include "rtp_llm/cpp/cache/CacheTopology.h"
 #include "rtp_llm/cpp/cache/KVCacheHashUtil.h"
 #include "rtp_llm/cpp/cache/MHAKVCacheSpec.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCache.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
 #include "rtp_llm/cpp/cache/connector/Meta.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorAsyncContext.h"
@@ -232,8 +234,8 @@ void applyP2PSideChannel(const P2PSideChannelPayload& payload, GenerateStream* s
                    payload.propose_tokens.data(),
                    payload.propose_tokens.size() * sizeof(int));
             // Wire snapshots are CPU-owned; speculative execution consumes device tensors.
-            output->all_probs     = probs.to(torch::kCUDA);
-            output->hidden_states = hidden.to(torch::kCUDA);
+            output->all_probs     = toPreferredDevice(probs, /*non_blocking=*/false);
+            output->hidden_states = toPreferredDevice(hidden, /*non_blocking=*/false);
             output->tensors_holder.emplace_back(std::move(probs));
             output->tensors_holder.emplace_back(std::move(hidden));
             stream->setSPOutputBuffer(output);
@@ -281,6 +283,112 @@ std::shared_ptr<const CacheTopology> warmupCacheTopology() {
         return CacheTopology::create({std::move(group)}, {{0, {kWarmupCacheTag}}});
     }();
     return topology;
+}
+
+bool hasImportedBlocks(const std::map<std::string, std::set<int32_t>>& blocks_by_tag) {
+    for (const auto& [tag, ids] : blocks_by_tag) {
+        (void)tag;
+        if (!ids.empty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool externalKvImportSafeToRelease(const std::shared_ptr<AsyncContext>& context) {
+    return !context || context->done();
+}
+
+std::map<std::string, std::set<int32_t>> collectRestoredLocalTierBlocks(
+    const LoadAsyncContext& load_context,
+    const BlockTreeCache*   block_tree_cache) {
+    std::map<std::string, std::set<int32_t>> blocks_by_tag;
+    if (block_tree_cache == nullptr) {
+        return blocks_by_tag;
+    }
+    const auto& group_sets = block_tree_cache->groupSets();
+    for (const auto& desc : load_context.loadDescs()) {
+        if (desc.source_tier != Tier::HOST && desc.source_tier != Tier::DISK) {
+            continue;
+        }
+        if (desc.target_tier != Tier::DEVICE || desc.group_set_id >= group_sets.size()
+            || !group_sets[desc.group_set_id]) {
+            continue;
+        }
+        const auto&  group_tags   = group_sets[desc.group_set_id]->groupTags();
+        const size_t member_count = std::min(group_tags.size(), desc.target_blocks.size());
+        for (size_t member_idx = 0; member_idx < member_count; ++member_idx) {
+            const BlockIdxType block_id = desc.target_blocks[member_idx];
+            if (isNullBlockIdx(block_id) || block_id <= 0) {
+                continue;
+            }
+            blocks_by_tag[group_tags[member_idx]].insert(block_id);
+        }
+    }
+    return blocks_by_tag;
+}
+
+std::map<std::string, std::set<int32_t>> collectBatchExportBlocks(const BatchKVCacheResource& batch_resource) {
+    std::map<std::string, std::set<int32_t>> blocks_by_tag;
+    for (int batch = 0; batch < batch_resource.batchSize(); ++batch) {
+        const auto& resource = batch_resource.cacheResource(batch);
+        for (const auto& tag : resource.groupTags()) {
+            for (const auto block_id : resource.blocks(tag)) {
+                if (!isNullBlockIdx(block_id) && block_id > 0) {
+                    blocks_by_tag[tag].insert(block_id);
+                }
+            }
+        }
+    }
+    return blocks_by_tag;
+}
+
+std::shared_ptr<void> pinExternalKvBlocks(KVCacheManager*                                 cache_manager,
+                                          const std::map<std::string, std::set<int32_t>>& blocks_by_tag) {
+    if (cache_manager == nullptr || !hasImportedBlocks(blocks_by_tag)) {
+        return nullptr;
+    }
+    const auto      topology = cache_manager->cacheConfig().topologyPtr();
+    KVCacheResource pin_resource;
+    pin_resource.initGroups(topology);
+    pin_resource.setLastBlockAligned(true);
+    pin_resource.cacheKeys() = {0};
+    bool any_pinned_block    = false;
+    for (const auto& group : topology->groups()) {
+        const auto it = blocks_by_tag.find(group.tag);
+        if (it == blocks_by_tag.end() || it->second.empty()) {
+            continue;
+        }
+        BlockIndicesType block_ids(it->second.begin(), it->second.end());
+        pin_resource.mutableBlockIds(group.tag).assign(std::move(block_ids));
+        any_pinned_block = true;
+    }
+    if (!any_pinned_block) {
+        return nullptr;
+    }
+    return cache_manager->incrKVCacheRef(pin_resource, pin_resource.cacheKeys(), /*is_connector=*/true);
+}
+
+BatchKVCacheResourcePtr cloneBatchKVCacheResourceForExport(const BatchKVCacheResource&                 src,
+                                                           const std::shared_ptr<const CacheTopology>& topology) {
+    auto dst = std::make_shared<BatchKVCacheResource>();
+    dst->resetBatchSize(static_cast<size_t>(src.batchSize()));
+    dst->initGroups(topology);
+    dst->setLastBlockAligned(src.lastBlockAligned());
+    for (int batch = 0; batch < src.batchSize(); ++batch) {
+        const auto& s = src.cacheResource(batch);
+        auto&       d = dst->cacheResource(batch);
+        d.setDeviceReuseBlockNum(s.deviceReuseBlockNum());
+        d.setMemoryReuseBlockNum(s.memoryReuseBlockNum());
+        d.setDiskReuseBlockNum(s.diskReuseBlockNum());
+        d.setStorageBackendReuseBlockNum(s.storageBackendReuseBlockNum());
+        d.setBlockDependencies(s.blockDependencies());
+        dst->setBatchCacheKeys(batch, s.cacheKeys());
+        for (const auto& tag : s.groupTags()) {
+            d.mutableBlockIds(tag).assign(s.blocks(tag));
+        }
+    }
+    return dst;
 }
 
 }  // namespace
@@ -339,7 +447,9 @@ bool StreamCacheResource::copyChunkKernelBlocks(int batch, const std::string& ta
 }
 
 bool StreamCacheResource::p2pReleasePending() const {
-    return !p2pLoadSafeToRelease(p2p_load_context_) || !p2pLoadSafeToRelease(released_p2p_load_context_.lock());
+    return !p2pLoadSafeToRelease(p2p_load_context_) || !p2pLoadSafeToRelease(released_p2p_load_context_.lock())
+           || !externalKvImportSafeToRelease(external_kv_import_context_)
+           || !externalKvImportSafeToRelease(released_external_kv_import_context_.lock());
 }
 
 void StreamCacheResource::trackReleasedP2PLoad() {
@@ -395,6 +505,15 @@ void StreamCacheResource::releaseResource() {
         }
         allocator_load_context_.reset();
     }
+    if (external_kv_import_context_) {
+        released_external_kv_import_context_ = external_kv_import_context_;
+        auto import_ctx                      = std::move(external_kv_import_context_);
+        import_ctx->onDone([weak_stream = stream_->weak_from_this()](ErrorInfo) {
+            if (auto stream = weak_stream.lock()) {
+                stream->notifyLocalCleanupProgress();
+            }
+        });
+    }
     if (p2p_load_context_) {
         resource_context_.cache_manager->cancelP2PLoad(p2p_load_context_);
         trackReleasedP2PLoad();
@@ -449,14 +568,51 @@ int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
                               total_blocks,
                               tierName(target_tier));
             if (target_tier != Tier::NONE) {
-                InsertInfo insert_info{
-                    batch_kv_cache_resource_, stream_->completeTokenIdsPtr(), false, target_tier, stream_->streamId()};
-                insert_info.pd_decode_linear_tail_only = pd_decode_linear_tail_only_;
-                if (reuse_accounting_done_) {
-                    insert_info.reuse_accounting = std::move(reuse_accounting_);
+                if ((enableMemoryCache() || enableDiskCache()) && resource_context_.external_kv_export) {
+                    const auto export_blocks = collectBatchExportBlocks(*batch_kv_cache_resource_);
+                    if (hasImportedBlocks(export_blocks)) {
+                        auto pin = pinExternalKvBlocks(resource_context_.cache_manager.get(), export_blocks);
+                        if (!pin) {
+                            RTP_LLM_LOG_WARNING(
+                                "tryReleaseKVBlock: skipping cache insert because external KV export pin failed, "
+                                "stream=%ld",
+                                stream_->streamId());
+                        } else {
+                            auto snapshot = cloneBatchKVCacheResourceForExport(
+                                *batch_kv_cache_resource_,
+                                resource_context_.cache_manager->cacheConfig().topologyPtr());
+                            InsertInfo insert_info{
+                                snapshot, stream_->completeTokenIdsPtr(), false, target_tier, stream_->streamId()};
+                            insert_info.pd_decode_linear_tail_only = pd_decode_linear_tail_only_;
+                            if (reuse_accounting_done_) {
+                                insert_info.reuse_accounting = std::move(reuse_accounting_);
+                            }
+                            const int64_t req_id =
+                                stream_->generateInput() ? stream_->generateInput()->request_id : stream_->streamId();
+                            std::weak_ptr<KVCacheManager> weak_mgr = resource_context_.cache_manager;
+                            resource_context_.external_kv_export(
+                                req_id,
+                                export_blocks,
+                                /*timeout_ms=*/0,
+                                std::move(pin),
+                                [weak_mgr, insert_info = std::move(insert_info)]() mutable {
+                                    if (auto mgr = weak_mgr.lock()) {
+                                        size_t resident_prefix_length = 0;
+                                        mgr->insertIntoCache(insert_info, resident_prefix_length);
+                                    }
+                                });
+                        }
+                    }
+                } else {
+                    InsertInfo insert_info{
+                        batch_kv_cache_resource_, stream_->completeTokenIdsPtr(), false, target_tier, stream_->streamId()};
+                    insert_info.pd_decode_linear_tail_only = pd_decode_linear_tail_only_;
+                    if (reuse_accounting_done_) {
+                        insert_info.reuse_accounting = std::move(reuse_accounting_);
+                    }
+                    size_t resident_prefix_length = 0;
+                    resource_context_.cache_manager->insertIntoCache(insert_info, resident_prefix_length);
                 }
-                size_t resident_prefix_length = 0;
-                resource_context_.cache_manager->insertIntoCache(insert_info, resident_prefix_length);
             }
         } else {
             RTP_LLM_LOG_DEBUG(
@@ -1059,8 +1215,9 @@ std::shared_ptr<LinearReplayBlockHold> StreamCacheResource::holdLinearReplayBloc
 bool StreamCacheResource::asyncLoadCache() {
     RTP_LLM_PROFILE_FUNCTION();
     // Async tree allocation publishes its final physical table on completion.
-    // P2P must hold that committed table, including newly materialized targets.
-    if (allocator_load_context_) {
+    // P2P must hold that committed table, including newly materialized targets,
+    // and must not start while a local-tier external KV import is in flight.
+    if (allocator_load_context_ || external_kv_import_context_) {
         return true;
     }
     if (stream_->queryPdSep() && !p2p_load_context_ && resource_context_.cache_manager
@@ -1073,7 +1230,7 @@ bool StreamCacheResource::asyncLoadCache() {
         p2p_load_context_ = resource_context_.cache_manager->asyncLoadCache(
             batch_kv_cache_resource_->cacheResource(0), meta, treeCoveredBlockNum());
     }
-    return allocator_load_context_ != nullptr || p2p_load_context_ != nullptr;
+    return allocator_load_context_ != nullptr || external_kv_import_context_ != nullptr || p2p_load_context_ != nullptr;
 }
 
 size_t StreamCacheResource::treeCoveredBlockNum() const {
@@ -1092,7 +1249,9 @@ size_t StreamCacheResource::treeCoveredBlockNum() const {
 }
 
 bool StreamCacheResource::loadCacheDone() {
-    bool allocator_completed = false;
+    bool                                     allocator_completed = false;
+    bool                                     local_tier_ok       = false;
+    std::map<std::string, std::set<int32_t>> restored_local_blocks;
     if (allocator_load_context_) {
         if (!allocator_load_context_->done()) {
             return false;
@@ -1103,6 +1262,13 @@ bool StreamCacheResource::loadCacheDone() {
         const int64_t   completed_us = load_context ? load_context->completionTimeUs() : 0;
         if (completed_us > 0) {
             stream_->endCacheExposedWaitWithoutLock(completed_us);
+        }
+        if (load_context && resource_context_.external_kv_import && !p2p_load_context_
+            && (success || load_context->localLoadSucceeded())) {
+            const BlockTreeCache* block_tree_cache =
+                resource_context_.cache_manager ? resource_context_.cache_manager->blockTreeCache().get() : nullptr;
+            restored_local_blocks = collectRestoredLocalTierBlocks(*load_context, block_tree_cache);
+            local_tier_ok         = true;
         }
         const auto status = finalizeAllocatorLoad();
         const bool retry_prefill_without_remote =
@@ -1154,6 +1320,47 @@ bool StreamCacheResource::loadCacheDone() {
         return true;
     }
 
+    if (allocator_completed && !p2p_load_context_ && resource_context_.external_kv_import && local_tier_ok
+        && hasImportedBlocks(restored_local_blocks)) {
+        auto pin = pinExternalKvBlocks(resource_context_.cache_manager.get(), restored_local_blocks);
+        if (resource_context_.cache_manager && !pin) {
+            const ErrorInfo reported_error(ErrorCode::LOAD_KV_CACHE_FAILED,
+                                           "failed to pin restored KV blocks for external import");
+            RTP_LLM_LOG_WARNING("external KV import pin failed after allocator load, stream=%ld error=%s",
+                                stream_->streamId(),
+                                reported_error.ToString().c_str());
+            stream_->reportEventWithoutLock(
+                StreamEvents::Error, reported_error.code(), reported_error.ToString());
+            return true;
+        }
+        const int64_t req_id =
+            stream_->generateInput() ? stream_->generateInput()->request_id : stream_->streamId();
+        external_kv_import_context_ = resource_context_.external_kv_import(
+            req_id, restored_local_blocks, stream_->deadlineMs(), std::move(pin));
+    }
+    if (external_kv_import_context_ && !p2p_load_context_) {
+        if (!external_kv_import_context_->done()) {
+            return false;
+        }
+        const bool      import_ok    = external_kv_import_context_->success();
+        const ErrorInfo import_error = external_kv_import_context_->errorInfo();
+        external_kv_import_context_.reset();
+        if (!import_ok || import_error.hasError()) {
+            const ErrorInfo reported_error =
+                import_error.hasError() ?
+                    import_error :
+                    ErrorInfo(ErrorCode::LOAD_KV_CACHE_FAILED, "external KV import failed");
+            RTP_LLM_LOG_WARNING("external KV import failed after allocator load, stream=%ld error=%s",
+                                stream_->streamId(),
+                                reported_error.ToString().c_str());
+            stream_->reportEventWithoutLock(
+                StreamEvents::Error, reported_error.code(), reported_error.ToString());
+            return true;
+        }
+        // Resume a deferred P2P start now that restored Memory/Disk blocks are imported.
+        allocator_completed = true;
+    }
+
     if (allocator_completed && !p2p_load_context_) {
         // Resume a P2P start deferred until tree allocation supplied its blocks.
         asyncLoadCache();
@@ -1164,6 +1371,42 @@ bool StreamCacheResource::loadCacheDone() {
         }
         if (p2p_load_context_->success()) {
             if (const auto p2p = std::dynamic_pointer_cast<P2PConnectorAsyncReadContext>(p2p_load_context_)) {
+                if (resource_context_.role_type == RoleType::DECODE && resource_context_.external_kv_import
+                    && !p2p->noTransfer() && hasImportedBlocks(p2p->importedBlocksByTag())) {
+                    // External execution backends stage peer KV in host pages; import them
+                    // asynchronously off the scheduler/stream locks before the stream leaves
+                    // LOADING_CACHE (the decode-entrance handoff publishes only after this
+                    // gate succeeds). Result-only / no-transfer handoffs carry no imported
+                    // blocks and proceed directly to the side-channel payload.
+                    if (!external_kv_import_context_) {
+                        external_kv_import_context_ = resource_context_.external_kv_import(
+                            stream_->generateInput()->request_id,
+                            p2p->importedBlocksByTag(),
+                            p2p->requestDeadlineMs(),
+                            p2p_load_context_);
+                    }
+                    if (external_kv_import_context_) {
+                        if (!external_kv_import_context_->done()) {
+                            return false;
+                        }
+                        const bool      import_ok    = external_kv_import_context_->success();
+                        const ErrorInfo import_error = external_kv_import_context_->errorInfo();
+                        external_kv_import_context_.reset();
+                        if (!import_ok || import_error.hasError()) {
+                            const ErrorInfo reported_error =
+                                import_error.hasError() ?
+                                    import_error :
+                                    ErrorInfo(ErrorCode::LOAD_KV_CACHE_FAILED, "external KV import failed");
+                            RTP_LLM_LOG_WARNING("external KV import failed, stream=%ld error=%s",
+                                                stream_->streamId(),
+                                                reported_error.ToString().c_str());
+                            p2p_load_context_.reset();
+                            stream_->reportEventWithoutLock(
+                                StreamEvents::Error, reported_error.code(), reported_error.ToString());
+                            return true;
+                        }
+                    }
+                }
                 if (const auto* payload = p2p->sideChannelPayload()) {
                     try {
                         applyP2PSideChannel(*payload, stream_);

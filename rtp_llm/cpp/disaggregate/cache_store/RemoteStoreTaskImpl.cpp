@@ -1,5 +1,6 @@
 #include "rtp_llm/cpp/disaggregate/cache_store/RemoteStoreTaskImpl.h"
 #include "rtp_llm/cpp/utils/Logger.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include <chrono>
 #include <thread>
@@ -63,7 +64,7 @@ RemoteStoreTaskImpl::makeAvailableRequest(const std::shared_ptr<RequestBlockBuff
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
 #else
-        event->synchronize();
+        synchronizeTorchEvent(*event);
 #endif
     }
 

@@ -75,6 +75,22 @@ enum class DSparkModelRole : uint8_t {
     COMMIT,
 };
 
+inline bool resolveModelSupportsMixedPrefillDecode(const py::object& py_model) {
+    if (!py_model || py_model.is_none()) {
+        return false;
+    }
+    py::gil_scoped_acquire gil;
+    if (!py::hasattr(py_model, "supports_mixed_prefill_decode")) {
+        return false;
+    }
+    py::object attr = py_model.attr("supports_mixed_prefill_decode");
+    RTP_LLM_CHECK_WITH_INFO(
+        py::isinstance<py::bool_>(attr),
+        "Python model attribute `supports_mixed_prefill_decode` must be a bool, got %s",
+        py::str(py::type::of(attr)).cast<std::string>().c_str());
+    return attr.cast<bool>();
+}
+
 class PyWrappedModel: public ModelBase {
 public:
     // py_instance is `py_model` indeedly.
@@ -196,6 +212,7 @@ private:
     bool has_speculative_target_commit_hooks_{false};
     bool has_speculative_target_status_reducer_{false};
     bool supports_micro_batch_{false};
+    bool supports_mixed_prefill_decode_{false};
     bool synchronize_moe_forward_{false};
     bool moe_forward_allows_graph_{true};
     bool check_nan_{false};
@@ -348,7 +365,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         residual_scale_      = residual_tensor.to(dataTypeToTorchType(description_.data_type));
     }
     if (params.description.ffn_conf.moe_configs.has_value()) {
-        auto moe_conf         = params.description.ffn_conf.moe_configs.value();
+        auto moe_conf = params.description.ffn_conf.moe_configs.value();
         overall_expert_stats_ = execCreateMoeExpertStates(
             {layer_num_, moe_conf.ep_size, moe_conf.expert_num, moe_conf.expert_num + moe_conf.extra_expert_num});
     }
@@ -417,7 +434,8 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                                 "speculative target transactions require a CPU TP status reducer");
     }
 
-    supports_micro_batch_ = py::hasattr(py_model_, "forward_micro_batch");
+    supports_micro_batch_          = py::hasattr(py_model_, "forward_micro_batch");
+    supports_mixed_prefill_decode_ = resolveModelSupportsMixedPrefillDecode(py_model_);
     synchronize_moe_forward_ =
         params.sp_config.type == SP_TYPE_NONE && params.parallelism_config.role_type == RoleType::PDFUSION
         && params.parallelism_config.dp_size > 1 && py::hasattr(py_model_, "prepare_moe_forward");

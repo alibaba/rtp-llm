@@ -903,8 +903,8 @@ class MMEmbeddingCache:
         self._cpu_max_bytes = cpu_max_bytes
         gpu_device = (
             torch.device("cuda", torch.cuda.current_device())
-            if gpu_max_bytes > 0
-            else torch.device("cuda")
+            if torch.cuda.is_available() and gpu_max_bytes > 0
+            else torch.device("cuda" if torch.cuda.is_available() else "cpu")
         )
         self._gpu_pool = _TensorMemoryPool(gpu_max_bytes, gpu_device)
         self._cpu_pool = _TensorMemoryPool(cpu_max_bytes, torch.device("cpu"))
@@ -1436,7 +1436,9 @@ class MMEmbeddingCache:
                 if grow_gpu:
                     self._gpu_pool = _TensorMemoryPool(
                         gpu_max_bytes,
-                        torch.device("cuda", torch.cuda.current_device()),
+                        torch.device("cuda", torch.cuda.current_device())
+                        if torch.cuda.is_available()
+                        else torch.device("cpu"),
                     )
                 if grow_cpu:
                     self._cpu_pool = _TensorMemoryPool(

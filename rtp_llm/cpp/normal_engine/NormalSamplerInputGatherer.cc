@@ -4,6 +4,7 @@
 #include "torch/all.h"
 #include "rtp_llm/cpp/normal_engine/NormalSamplerInputGatherer.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 #include "rtp_llm/cpp/models/logits_processor/LogitsProcessorStates.h"
 #include "rtp_llm/cpp/utils/TensorDebugUtils.h"
 
@@ -117,8 +118,8 @@ absl::StatusOr<SamplerInputs> NormalSamplerInputGatherer::gather(const StreamGro
             model_output.logits.narrow(1, 0, real_vocab_size).index_select(0, row_indices_device);
     }
     if (return_all_probs != ReturnAllProbsMode::NONE) {
-        sampler_inputs.all_probs = torch::zeros({(int64_t)total_batch_size_in, (int64_t)vocab_size},
-                                                torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
+        sampler_inputs.all_probs =
+            torch::zeros({(int64_t)total_batch_size_in, (int64_t)vocab_size}, preferredDeviceOptions(torch::kFloat32));
         if (return_all_probs == ReturnAllProbsMode::ORIGINAL) {
             sampler_inputs.return_original_all_probs = true;
         }
@@ -178,10 +179,10 @@ SamplerInputs NormalSamplerInputGatherer::allocateSamplerInputs(const StreamGrou
     sampler_inputs.input_lengths  = torch::empty({bs}, torch::kInt32);
     sampler_inputs.num_beams_in   = torch::empty({bs}, torch::kLong);
     sampler_inputs.num_beams_out  = torch::empty({bs}, torch::kLong);
-    static const auto pinned_int  = torch::TensorOptions(torch::kInt).pinned_memory(true);
-    static const auto pinned_i32  = torch::TensorOptions(torch::kInt32).pinned_memory(true);
-    static const auto pinned_f32  = torch::TensorOptions(torch::kFloat32).pinned_memory(true);
-    static const auto pinned_bool = torch::TensorOptions(torch::kBool).pinned_memory(true);
+    static const auto pinned_int  = maybePinnedHostOptions(torch::kInt);
+    static const auto pinned_i32  = maybePinnedHostOptions(torch::kInt32);
+    static const auto pinned_f32  = maybePinnedHostOptions(torch::kFloat32);
+    static const auto pinned_bool = maybePinnedHostOptions(torch::kBool);
 
     sampler_inputs.top_k                = torch::empty({bs}, pinned_int);
     sampler_inputs.top_p                = torch::empty({bs}, pinned_f32);

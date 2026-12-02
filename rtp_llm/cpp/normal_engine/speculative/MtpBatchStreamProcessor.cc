@@ -7,6 +7,7 @@
 #include "rtp_llm/cpp/utils/TensorDebugUtils.h"
 #include "rtp_llm/cpp/utils/StringUtil.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include <algorithm>
 #include <atomic>
@@ -71,12 +72,8 @@ stageMtpFieldToPinnedCpu(std::vector<StreamSpecUpdateInfo>& update_infos, MtpLog
 
     RTP_LLM_CHECK(!flattened.empty());
     auto device_storage = torch::cat(flattened, /*dim=*/0).contiguous();
-    packed.host_storage = torch::empty({offset},
-                                       torch::TensorOptions()
-                                           .dtype(device_storage.scalar_type())
-                                           .device(torch::kCPU)
-                                           .pinned_memory(true)
-                                           .requires_grad(false));
+    packed.host_storage =
+        torch::empty({offset}, maybePinnedHostOptions(device_storage.scalar_type()).requires_grad(false));
     if (offset > 0) {
         packed.host_storage.copy_(device_storage, /*non_blocking=*/true);
         need_sync = true;
@@ -408,8 +405,8 @@ void MtpBatchStreamProcessor::expandTargetVerifyPositionIds(const StreamGroups& 
     // stream-derived base row needs pinned host storage and upload.
     const size_t host_steps = authoritative_prefix_lengths.defined() ? 1 : target_width;
     auto         target_combo_position_ids =
-        torch::empty({static_cast<int64_t>(batch_size * host_steps * position_id_len_factor)}, torch::kInt32)
-            .pin_memory();
+        torch::empty({static_cast<int64_t>(batch_size * host_steps * position_id_len_factor)},
+                     maybePinnedHostOptions(torch::kInt32));
 
     int* dst_position_ids = target_combo_position_ids.data_ptr<int>();
     if (stream_groups.empty()) {
@@ -428,7 +425,7 @@ void MtpBatchStreamProcessor::expandTargetVerifyPositionIds(const StreamGroups& 
     size_t batch_idx = 0;
     auto   host_position_anchors =
         authoritative_prefix_lengths.defined() ?
-              torch::empty({static_cast<int64_t>(batch_size)}, torch::TensorOptions(torch::kInt32).pinned_memory(true)) :
+              torch::empty({static_cast<int64_t>(batch_size)}, maybePinnedHostOptions(torch::kInt32)) :
               torch::Tensor();
     // Speculative decoding rejects num_return_sequences > 1 and beam search before this path.
     for (const auto& stream : stream_groups.allStreams()) {
@@ -469,7 +466,8 @@ void MtpBatchStreamProcessor::expandTargetVerifyPositionIds(const StreamGroups& 
                         .reshape({static_cast<int64_t>(batch_size), static_cast<int64_t>(position_id_len_factor)});
     auto host_anchor_gpu = host_position_anchors.to(cuda_i32, /*non_blocking=*/true);
     auto delta           = authoritative_prefix_lengths - host_anchor_gpu;
-    auto steps           = torch::arange(target_width, cuda_i32).reshape({1, static_cast<int64_t>(target_width), 1});
+    auto steps = torch::arange(static_cast<int64_t>(target_width), cuda_i32)
+                     .reshape({1, static_cast<int64_t>(target_width), 1});
     model_input.combo_position_ids =
         (base_gpu.unsqueeze(1) + delta.reshape({static_cast<int64_t>(batch_size), 1, 1}) + steps).reshape({-1});
 }
@@ -514,15 +512,12 @@ bool useMtpDeviceState() {
 }
 
 torch::Tensor emptyInt32OnPreferredDevice(std::initializer_list<int64_t> shape) {
-    auto options = torch::TensorOptions().dtype(torch::kInt32).device(useMtpDeviceInput() ? torch::kCUDA : torch::kCPU);
-    if (!useMtpDeviceInput()) {
-        options = options.pinned_memory(true);
-    }
-    return torch::empty(shape, options);
+    return torch::empty(
+        shape, useMtpDeviceInput() ? preferredDeviceOptions(torch::kInt32) : maybePinnedHostOptions(torch::kInt32));
 }
 
 torch::TensorOptions cudaInt32Options() {
-    return torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    return preferredDeviceOptions(torch::kInt32);
 }
 
 torch::Tensor emptyInt32OnCuda(std::initializer_list<int64_t> shape) {
@@ -537,6 +532,10 @@ torch::Tensor toCudaInt32(const torch::Tensor& tensor, TensorHolder& host_holder
     if (!tensor.defined()) {
         return tensor;
     }
+    if (!kHasDeviceBackend) {
+        (void)host_holder;
+        return toPreferredInt32(tensor);
+    }
     if (tensor.is_cuda() && tensor.scalar_type() == torch::kInt32) {
         return tensor;
     }
@@ -544,7 +543,7 @@ torch::Tensor toCudaInt32(const torch::Tensor& tensor, TensorHolder& host_holder
         return torch::empty(tensor.sizes(), cudaInt32Options());
     }
     host_holder.hold_host(tensor);
-    return tensor.to(cudaInt32Options(), /*non_blocking=*/true);
+    return toPreferredInt32(tensor, /*non_blocking=*/true);
 }
 
 torch::Tensor lastColumnAsFlat(const torch::Tensor& tensor) {
@@ -816,8 +815,7 @@ torch::Tensor MtpBatchStreamProcessor::collectDSparkPositionBases(const StreamGr
             continue;
         }
 
-        auto host_positions =
-            torch::zeros({position_factor}, torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
+        auto host_positions = torch::zeros({position_factor}, maybePinnedHostOptions(torch::kInt32));
         stream->generateNextPositionId(host_positions.data_ptr<int32_t>());
         base_positions.push_back(toCudaInt32(host_positions, host_holder).reshape({1, position_factor}));
     }
@@ -954,7 +952,8 @@ MtpBatchStreamProcessor::gatherLinearReplayInputs(const StreamGroups&           
     }
     const int64_t        batch  = static_cast<int64_t>(streams.size());
     const int64_t        groups = cache_config.groupNums();
-    auto                 host   = LinearReplayInputs::allocateInactive(batch, groups, torch::kCPU, /*pin_memory=*/true);
+    auto host =
+        LinearReplayInputs::allocateInactive(batch, groups, torch::kCPU, /*pin_memory=*/kHasDeviceBackend);
     std::vector<int64_t> history_rows;
     std::vector<torch::Tensor> accepts;
     std::vector<torch::Tensor> anchors;
@@ -1005,14 +1004,14 @@ MtpBatchStreamProcessor::gatherLinearReplayInputs(const StreamGroups&           
     auto replay = host;
     for (auto* tensor : replay.tensors()) {
         host_holder.hold_host(*tensor);
-        *tensor = tensor->to(torch::kCUDA, /*non_blocking=*/true);
+        *tensor = toPreferredDevice(*tensor, /*non_blocking=*/true);
     }
     if (!history_rows.empty()) {
-        auto rows_host = torch::empty({static_cast<int64_t>(history_rows.size())},
-                                      torch::TensorOptions().dtype(torch::kInt64).pinned_memory(true));
+        auto rows_host =
+            torch::empty({static_cast<int64_t>(history_rows.size())}, maybePinnedHostOptions(torch::kInt64));
         std::copy(history_rows.begin(), history_rows.end(), rows_host.data_ptr<int64_t>());
         host_holder.hold_host(rows_host);
-        auto rows     = rows_host.to(torch::kCUDA, /*non_blocking=*/true);
+        auto rows     = toPreferredDevice(rows_host, /*non_blocking=*/true);
         auto accepted = torch::cat(accepts).to(torch::kInt32);
         replay.prev_accept_lengths.index_copy_(0, rows, accepted);
         replay.anchor_processed_lengths.index_copy_(0, rows, torch::cat(processed_lengths) + accepted);
@@ -1175,7 +1174,7 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
     sampler_inputs.vocab_size = vocab_size_;
     if (return_all_probs != ReturnAllProbsMode::NONE) {
         sampler_inputs.all_probs = torch::zeros({(int64_t)total_batch_size, (int64_t)vocab_size_},
-                                                torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
+                                                preferredDeviceOptions(torch::kFloat32));
         if (return_all_probs == ReturnAllProbsMode::ORIGINAL) {
             sampler_inputs.return_original_all_probs = true;
         }
@@ -1192,19 +1191,18 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
     // The sampler already needs token history on device. Fill every proposal
     // slot once for all score rows, then let each row's sequence length expose
     // exactly proposals [0, score_position).
-    auto token_ids_gpu = sampler_inputs.token_ids.to(torch::kCUDA, /*non_blocking=*/true);
+    auto token_ids_gpu = kHasDeviceBackend ? sampler_inputs.token_ids.to(torch::kCUDA, /*non_blocking=*/true) :
+                                             sampler_inputs.token_ids.clone();
     auto histories     = token_ids_gpu.view({batch_size, rows, static_cast<int64_t>(sampler_inputs.step + 1)});
-    auto proposals     = draft_token_ids.to(torch::kCUDA, /*non_blocking=*/true)
+    auto proposals     = toPreferredDevice(draft_token_ids, /*non_blocking=*/true)
                          .contiguous()
                          .view({batch_size, 1, gamma})
                          .expand({batch_size, rows, gamma});
     auto base_lengths = sampler_inputs.sequence_lengths.view({batch_size, rows})
                             .select(1, 0)
-                            .to(torch::Device(torch::kCUDA), torch::kLong, /*non_blocking=*/true)
+                            .to(preferredDeviceOptions(torch::kLong), /*non_blocking=*/true)
                             .view({batch_size, 1, 1});
-    auto proposal_offsets =
-        torch::arange(gamma, torch::TensorOptions().dtype(torch::kLong).device(torch::Device(torch::kCUDA)))
-            .view({1, 1, gamma});
+    auto proposal_offsets = torch::arange(gamma, preferredDeviceOptions(torch::kLong)).view({1, 1, gamma});
     auto proposal_columns = (base_lengths + proposal_offsets).expand({batch_size, rows, gamma});
     histories.scatter_(2, proposal_columns, proposals);
     sampler_inputs.token_ids = std::move(token_ids_gpu);
@@ -1407,7 +1405,7 @@ void MtpBatchStreamProcessor::prepareDecodeDraftModelInput(const StreamGroups& s
     }
 
     int  batch_idx    = 0;
-    auto combo_tokens = torch::empty({(int64_t)batch_size}, torch::kInt32).pin_memory();
+    auto combo_tokens = torch::empty({(int64_t)batch_size}, maybePinnedHostOptions(torch::kInt32));
 
     for (const auto& stream : stream_groups.allStreams()) {
         int propose_token                       = stream->getSPOutputBuffer()->tokens.data_ptr<int>()[1];
@@ -1767,9 +1765,9 @@ void MtpBatchStreamProcessor::updateOneStepDraftSamplerOutput(const StreamGroups
         draft_token_ids = torch::cat(draft_token_id_slices, 0)
                               .to(torch::kInt32)
                               .reshape({(int64_t)batch_size, (int64_t)propose_step_});
-        if (useMtpDeviceInput() && !draft_token_ids.is_cuda()) {
+        if (useMtpDeviceInput() && kHasDeviceBackend && !draft_token_ids.is_cuda()) {
             host_holder.hold_host(draft_token_ids);
-            draft_token_ids = draft_token_ids.to(torch::kCUDA, /*non_blocking=*/true);
+            draft_token_ids = toPreferredDevice(draft_token_ids, /*non_blocking=*/true);
         }
     }
 
@@ -1860,7 +1858,7 @@ void MtpBatchStreamProcessor::preparePrefillSpecUpdateInfo(const StreamGroups&  
         torch::Tensor propose_all_probs;
         if (draft_sampler_output.all_probs.defined()) {
             propose_all_probs =
-                draft_sampler_output.all_probs.narrow(0, batch_idx_out, next_batch_size).to(torch::kCUDA).clone();
+                draft_sampler_output.all_probs.narrow(0, batch_idx_out, next_batch_size).to(kPreferredDevice).clone();
         }
 
         torch::Tensor last_hidden_states;
@@ -1924,7 +1922,7 @@ void MtpBatchStreamProcessor::prepareDecodeSpecUpdateInfo(
         torch::Tensor propose_all_probs;
         if (draft_sampler_output.all_probs.defined()) {
             propose_all_probs =
-                draft_sampler_output.all_probs.narrow(0, batch_idx_out, next_batch_size).to(torch::kCUDA).clone();
+                draft_sampler_output.all_probs.narrow(0, batch_idx_out, next_batch_size).to(kPreferredDevice).clone();
         }
 
         // This scalar read runs on the bookkeeping worker after accept_len is
@@ -2026,7 +2024,7 @@ void MtpBatchStreamProcessor::gatherHiddenStates(const StreamGroups& stream_grou
     } else {
         RTP_LLM_PROFILE_SCOPE("normal_engine.mtp_batch_stream_processor.gather_hidden_states.fused_copy");
         all_hidden_states = torch::empty({(int64_t)all_hidden_tokens_num, (int64_t)hidden_size},
-                                         torch::TensorOptions().dtype(dtype).device(torch::kCUDA));
+                                         preferredDeviceOptions(dtype));
 
         bool all_sources_fused_copy_ready = true;
         for (auto& stream : all_streams) {

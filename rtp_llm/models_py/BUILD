@@ -439,3 +439,11 @@ exports_files(
     ["model_desc/cp_mtp_hidden_handoff.py"],
     visibility = ["//rtp_llm/models_py/model_desc/test:__pkg__"],
 )
+
+exports_files(
+    [
+        "model_desc/module_base.py",
+        "model_desc/block_map.py",
+    ],
+    visibility = ["//rtp_llm/tpu/tests/engine:__pkg__"],
+)

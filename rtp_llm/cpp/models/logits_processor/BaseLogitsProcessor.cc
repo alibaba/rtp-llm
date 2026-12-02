@@ -2,6 +2,7 @@
 
 #include "rtp_llm/cpp/models/logits_processor/SpecLogitsProcessor.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 #if USING_CUDA
 #include "rtp_llm/models_py/bindings/cuda/ops/StandaloneOps.h"
 #include "ATen/cuda/CUDAContext.h"
@@ -39,7 +40,7 @@ torch::Tensor BaseLogitsProcessor::generateVocabMask(
         }
     }
 
-    return vocab_mask_cpu.to(torch::kCUDA);
+    return toPreferredDevice(vocab_mask_cpu);
 }
 void BaseLogitsProcessor::maskLogits(torch::Tensor& new_tokens_logits, const torch::Tensor& vocab_mask) {
     RTP_LLM_CHECK(new_tokens_logits.dim() == 2);

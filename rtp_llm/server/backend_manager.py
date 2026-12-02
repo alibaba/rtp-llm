@@ -9,6 +9,7 @@ from rtp_llm.config.engine_config import EngineConfig, update_worker_addrs
 from rtp_llm.config.log_config import get_log_path
 from rtp_llm.config.mega_moe import MEGA_MOE_STRATEGIES
 from rtp_llm.config.py_config_modules import PyEnvConfigs
+from rtp_llm.device.device_type import default_collective_backend
 from rtp_llm.distribute.distributed_server import DistributedServer, get_world_info
 from rtp_llm.metrics import kmonitor
 from rtp_llm.model_factory import ModelFactory
@@ -73,7 +74,7 @@ class BackendManager(object):
                 engine_config.parallelism_config,
                 nccl_comm_config=self._distributed_server.get_nccl_comm_config(),
                 nccl_init_port=self._distributed_server.get_nccl_init_port(),
-                backend="nccl",
+                backend=default_collective_backend(),
                 collective_config=engine_config.collective_config,
                 timeout=self.py_env_configs.distribute_config.dist_comm_timeout,
             )
