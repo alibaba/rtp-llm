@@ -3759,5 +3759,176 @@
     },
     "no_injected_fault": true,
     "cross_site_latency_percentiles_available": false
+  },
+  "large_key_read_deadline": {
+    "date": "2026-12-02",
+    "topology": "NA61; one same-site CPU client, ten GIG-discovered nodes; one unique test key per run, up to 3 preferred nodes, 2 replicas",
+    "method": "16 MiB sequential append, 1 MiB chunks, pseudorandom bytes from os.urandom; each independently computed SHA-256 prefix matched; cleanup followed by verified miss for every run. Network/CPU contention was not isolated.",
+    "read_budget_sweep": [
+      {
+        "target_MiB": 128,
+        "budget_ms": 5000,
+        "received_bytes": 134217728,
+        "elapsed_ms": 952.56,
+        "exact_prefix": true
+      },
+      {
+        "target_MiB": 128,
+        "budget_ms": 15000,
+        "received_bytes": 134217728,
+        "elapsed_ms": 943.61,
+        "exact_prefix": true
+      },
+      {
+        "target_MiB": 128,
+        "budget_ms": 5000,
+        "received_bytes": 134217728,
+        "elapsed_ms": 942.45,
+        "exact_prefix": true
+      },
+      {
+        "target_MiB": 256,
+        "budget_ms": 5000,
+        "received_bytes": 268435456,
+        "elapsed_ms": 1897.39,
+        "exact_prefix": true
+      },
+      {
+        "target_MiB": 256,
+        "budget_ms": 15000,
+        "received_bytes": 268435456,
+        "elapsed_ms": 1952.88,
+        "exact_prefix": true
+      },
+      {
+        "target_MiB": 256,
+        "budget_ms": 5000,
+        "received_bytes": 268435456,
+        "elapsed_ms": 1917.93,
+        "exact_prefix": true
+      },
+      {
+        "target_MiB": 512,
+        "budget_ms": 5000,
+        "received_bytes": 536870912,
+        "elapsed_ms": 3947.24,
+        "exact_prefix": true
+      },
+      {
+        "target_MiB": 512,
+        "budget_ms": 15000,
+        "received_bytes": 536870912,
+        "elapsed_ms": 3999.65,
+        "exact_prefix": true
+      },
+      {
+        "target_MiB": 512,
+        "budget_ms": 5000,
+        "received_bytes": 536870912,
+        "elapsed_ms": 3905.98,
+        "exact_prefix": true
+      },
+      {
+        "target_MiB": 768,
+        "budget_ms": 5000,
+        "received_bytes": 805306368,
+        "elapsed_ms": 5851.81,
+        "exact_prefix": true
+      },
+      {
+        "target_MiB": 768,
+        "budget_ms": 15000,
+        "received_bytes": 805306368,
+        "elapsed_ms": 6289.2,
+        "exact_prefix": true
+      },
+      {
+        "target_MiB": 768,
+        "budget_ms": 5000,
+        "received_bytes": 805306368,
+        "elapsed_ms": 5944.61,
+        "exact_prefix": true
+      },
+      {
+        "target_MiB": 1024,
+        "budget_ms": 5000,
+        "received_bytes": 1073741824,
+        "elapsed_ms": 7957.77,
+        "exact_prefix": true
+      },
+      {
+        "target_MiB": 1024,
+        "budget_ms": 15000,
+        "received_bytes": 1073741824,
+        "elapsed_ms": 7876.37,
+        "exact_prefix": true
+      },
+      {
+        "target_MiB": 1024,
+        "budget_ms": 5000,
+        "received_bytes": 1073741824,
+        "elapsed_ms": 7257.45,
+        "exact_prefix": true
+      }
+    ],
+    "short_budget_comparison": [
+      {
+        "target_MiB": 512,
+        "budget_ms": 1000,
+        "received_bytes": 6291456,
+        "elapsed_ms": 2180.11,
+        "exact_prefix": true
+      },
+      {
+        "target_MiB": 512,
+        "budget_ms": 5000,
+        "received_bytes": 536870912,
+        "elapsed_ms": 3964.56,
+        "exact_prefix": true
+      },
+      {
+        "target_MiB": 512,
+        "budget_ms": 15000,
+        "received_bytes": 536870912,
+        "elapsed_ms": 3970.24,
+        "exact_prefix": true
+      },
+      {
+        "target_MiB": 1024,
+        "budget_ms": 1000,
+        "received_bytes": 0,
+        "elapsed_ms": 2552.97,
+        "exact_prefix": true
+      },
+      {
+        "target_MiB": 1024,
+        "budget_ms": 5000,
+        "received_bytes": 1073741824,
+        "elapsed_ms": 7998.51,
+        "exact_prefix": true
+      },
+      {
+        "target_MiB": 1024,
+        "budget_ms": 15000,
+        "received_bytes": 1073741824,
+        "elapsed_ms": 7798.87,
+        "exact_prefix": true
+      }
+    ],
+    "independent_1_GiB_trace": {
+      "target_MiB": 1024,
+      "budget_ms": 5000,
+      "received_bytes": 1073741824,
+      "elapsed_ms": 7837.06,
+      "exact_prefix": true,
+      "timed_ms": {
+        "topology_snapshot": 0.08,
+        "list_and_get_batches": 1378.74,
+        "add_reply": 4608.7,
+        "finish": 772.25
+      },
+      "client_type": "NaviSchedCacheClient"
+    },
+    "trace_scope": "List and fetch calls timed together; add_reply includes integrity and copying; finish joins prefix. Other SDK work is included only in total. Each probe measured get on this host, not H3 whole-session or cross-site latency."
   }
 }
