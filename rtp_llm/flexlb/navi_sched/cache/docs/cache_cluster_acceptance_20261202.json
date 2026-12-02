@@ -1,7 +1,7 @@
 {
   "schema": "navisched-cache-cluster-acceptance/v2",
   "status": "IN_PROGRESS",
-  "updated_at_unix": 1796240648,
+  "updated_at_unix": 1796241488,
   "requirements": {
     "site": "na61",
     "same_site_as_h3": true,
@@ -5663,82 +5663,6 @@
         }
       }
     },
-    "unfinished_lineage_retention": {
-      "job": 6259751,
-      "observed_at": 1796237487,
-      "indexed_distinct_first_dataset_lineages_with_saves": 553,
-      "log_windows_at_page_cap": 0,
-      "no_marker_before_catalog": 32,
-      "newly_completed_at_second_head": 0,
-      "retained_on_current_topology": 32,
-      "sample_steps": {
-        "1": 19,
-        "3": 5,
-        "2": 7,
-        "4": 1
-      },
-      "retained_unique_gib": 14.985,
-      "age_since_save_s_min_max": [
-        2894.3,
-        7480.1
-      ],
-      "all_node_list_count": 320,
-      "sampled_independent_reads": [
-        {
-          "observed_first_dataset_step": 1,
-          "observed_gpu_oom": true,
-          "outcome": "verified",
-          "validated_prefix_bytes": 414207254,
-          "cold_get_ms": 3346.69,
-          "committed_step": 1,
-          "total_steps": 4,
-          "verified_base_and_state_bytes": [
-            378384408,
-            35610793
-          ]
-        },
-        {
-          "observed_first_dataset_step": 1,
-          "observed_gpu_oom": false,
-          "outcome": "verified",
-          "validated_prefix_bytes": 423237582,
-          "cold_get_ms": 3264.15,
-          "committed_step": 1,
-          "total_steps": 4,
-          "verified_base_and_state_bytes": [
-            385471488,
-            37546153
-          ]
-        },
-        {
-          "observed_first_dataset_step": 2,
-          "observed_gpu_oom": false,
-          "outcome": "verified",
-          "validated_prefix_bytes": 572239431,
-          "cold_get_ms": 4418.83,
-          "committed_step": 4,
-          "total_steps": 4,
-          "verified_base_and_state_bytes": [
-            406281654,
-            41416874
-          ]
-        },
-        {
-          "observed_first_dataset_step": 4,
-          "observed_gpu_oom": false,
-          "outcome": "verified",
-          "validated_prefix_bytes": 517487446,
-          "cold_get_ms": 3862.03,
-          "committed_step": 4,
-          "total_steps": 4,
-          "verified_base_and_state_bytes": [
-            377462712,
-            34939561
-          ]
-        }
-      ],
-      "scope": "Completed status checked before and after all-node metadata inspection. Full GET entries validate the content hash in the committed conditioning and state references. The GPU failure is reported by the model handoff and followed by a separate read-only cache client."
-    },
     "canonical_delivery_reconciliation": {
       "job": 6259751,
       "rechecked_at": 1796237713,
@@ -5833,6 +5757,82 @@
         "mutations": 0
       },
       "scope_note": "A later cold read verified the conditioning and step-state payload SHA-256 after the GPU generation failed."
+    },
+    "retention_for_keys_without_success_marker": {
+      "job": 6259751,
+      "observed_at": 1796237487,
+      "indexed_distinct_first_dataset_lineages_with_saves": 553,
+      "log_windows_at_page_cap": 0,
+      "no_marker_before_catalog": 32,
+      "newly_completed_at_second_head": 0,
+      "retained_on_current_topology": 32,
+      "sample_steps": {
+        "1": 19,
+        "3": 5,
+        "2": 7,
+        "4": 1
+      },
+      "retained_unique_gib": 14.985,
+      "age_since_save_s_min_max": [
+        2894.3,
+        7480.1
+      ],
+      "all_node_list_count": 320,
+      "sampled_independent_reads": [
+        {
+          "observed_first_dataset_step": 1,
+          "observed_gpu_oom": true,
+          "outcome": "verified",
+          "validated_prefix_bytes": 414207254,
+          "cold_get_ms": 3346.69,
+          "committed_step": 1,
+          "total_steps": 4,
+          "verified_base_and_state_bytes": [
+            378384408,
+            35610793
+          ]
+        },
+        {
+          "observed_first_dataset_step": 1,
+          "observed_gpu_oom": false,
+          "outcome": "verified",
+          "validated_prefix_bytes": 423237582,
+          "cold_get_ms": 3264.15,
+          "committed_step": 1,
+          "total_steps": 4,
+          "verified_base_and_state_bytes": [
+            385471488,
+            37546153
+          ]
+        },
+        {
+          "observed_first_dataset_step": 2,
+          "observed_gpu_oom": false,
+          "outcome": "verified",
+          "validated_prefix_bytes": 572239431,
+          "cold_get_ms": 4418.83,
+          "committed_step": 4,
+          "total_steps": 4,
+          "verified_base_and_state_bytes": [
+            406281654,
+            41416874
+          ]
+        },
+        {
+          "observed_first_dataset_step": 4,
+          "observed_gpu_oom": false,
+          "outcome": "verified",
+          "validated_prefix_bytes": 517487446,
+          "cold_get_ms": 3862.03,
+          "committed_step": 4,
+          "total_steps": 4,
+          "verified_base_and_state_bytes": [
+            377462712,
+            34939561
+          ]
+        }
+      ],
+      "scope": "The selection excluded sealed success markers. A later check of the original handoff timestamps found that 31 of the 32 keys already had a terminal error at selection time. One request subsequently completed with a verified restore. Independent reads checked the referenced checkpoint payload hashes."
     }
   },
   "storage_node_turnover_under_business_load": {
@@ -6542,6 +6542,128 @@
           "end_time": 1796234507.9977975
         }
       ]
+    }
+  },
+  "business_handoff_and_checkpoint_retention_after_dataset_exit": {
+    "original_selection": {
+      "based_on_missing_success_marker": 32,
+      "terminal_error_handoff_already_present": 31,
+      "terminal_error_phases": {
+        "initialization": 15,
+        "generation": 16
+      },
+      "explicit_cuda_oom": 28,
+      "subsequent_same_lineage_recovery": {
+        "saved_step": 3,
+        "restored_steps": 4,
+        "executed_steps": 0,
+        "total_steps": 4,
+        "read_seconds": 27.4584,
+        "verified_video_bytes": 7580781
+      },
+      "scope": "The 32 keys had no success marker; a failure handoff already existed for 31 and those were terminal for the attempt.",
+      "later_ten_node_catalog_by_terminal_status": {
+        "error": {
+          "checked": 31,
+          "still_has_chunks": 31,
+          "unique_bytes_remaining": 15549428608
+        },
+        "success": {
+          "checked": 1,
+          "still_has_chunks": 0,
+          "unique_bytes_remaining": 0
+        }
+      }
+    },
+    "selection": {
+      "job": 6259751,
+      "lookback_seconds": 900,
+      "window_epoch_ms": [
+        1796239295000,
+        1796240195009
+      ],
+      "indexed_unique_logged_saves": 126,
+      "truncated_windows": 0,
+      "with_handoff": 69,
+      "with_marker": 58,
+      "without_either_in_listing": 57,
+      "selected_after_heads": 32,
+      "selection_epoch": 1796240987
+    },
+    "live_reads": {
+      "nodes": 10,
+      "all_node_catalog_queries": 320,
+      "nonempty_catalogs": 32,
+      "unique_bytes": 16163497181,
+      "verified_checkpoints": 32,
+      "verified_prefix_bytes": 16163497181,
+      "cold_get_latency_ms": {
+        "p50": 3865.8,
+        "p95": 4211.41,
+        "max": 4250.32
+      },
+      "restorable_step_counts": {
+        "4": 32
+      },
+      "still_without_either_after_reads": 32,
+      "post_read_check_epoch": 1796241291,
+      "scope": "15-minute save-log window before the second dataset failed. No final handoff or sealed marker before selection. A read-only client on a storage host used GIG, validated native hash chains, and independently checked size and SHA-256 of the conditioning and state tensors named by each committed manifest. One client, sequential reads; this measures bytes suitable for restart and does not claim a GPU executed them."
+    },
+    "prepared_h3_reader": {
+      "job": 6259751,
+      "source": "87b27ebbbfd17025b04f86d70fdce50a7707cf0e",
+      "old_source": "f51ff6a",
+      "as_of": 1796241344,
+      "existing_receipts_recognized": 16,
+      "pending_returned_missing": 32,
+      "previously_pending_now_sealed": 0,
+      "calls": {
+        "GET": 80,
+        "HEAD": 32
+      },
+      "writes": 0,
+      "scope": "Prepared H3 CommitStore.committed executed read-only against sixteen old sealed outputs and thirty-two previously unsealed input identities from the immutable source snapshot; no mutable or write-capable OSS API is exposed by the fixture."
+    },
+    "driver_scan": {
+      "job": 6259751,
+      "snapshot_inputs": 50000,
+      "samples": [
+        {
+          "utc_span": [
+            "2026-12-02 19:52:23",
+            "2026-12-02 19:53:15"
+          ],
+          "lines": 1500,
+          "matching_input_ids": 1500,
+          "range": [
+            34915,
+            36414
+          ],
+          "first": 34915,
+          "last": 36414,
+          "out_of_order": 0,
+          "missing_key_count": 1500,
+          "http404": 1500
+        },
+        {
+          "utc_span": [
+            "2026-12-02 19:56:40",
+            "2026-12-02 19:57:31"
+          ],
+          "lines": 1500,
+          "matching_input_ids": 1500,
+          "range": [
+            42454,
+            43953
+          ],
+          "first": 42454,
+          "last": 43953,
+          "out_of_order": 0,
+          "missing_key_count": 1500,
+          "http404": 1500
+        }
+      ],
+      "scope": "Root completion-marker lookup lines from the Ray driver, matched by SHA-256 of the full input ID against the exact ordinal in the immutable input snapshot. A probe does not generate or deliver a video."
     }
   }
 }
