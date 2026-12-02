@@ -680,7 +680,14 @@ class OpenaiEndpoint(object):
             and chat_request.user_template
             and any(
                 isinstance(message.content, list)
-                and any(part.type != ContentPartTypeEnum.text for part in message.content)
+                and any(
+                    part.type
+                    not in (
+                        ContentPartTypeEnum.text,
+                        ContentPartTypeEnum.tool_reference,
+                    )
+                    for part in message.content
+                )
                 for message in chat_request.messages
             )
         ):
@@ -694,7 +701,12 @@ class OpenaiEndpoint(object):
             and any(
                 isinstance(message.content, list)
                 and any(
-                    part.type != ContentPartTypeEnum.text for part in message.content
+                    part.type
+                    not in (
+                        ContentPartTypeEnum.text,
+                        ContentPartTypeEnum.tool_reference,
+                    )
+                    for part in message.content
                 )
                 for message in chat_request.messages
             )
@@ -711,7 +723,10 @@ class OpenaiEndpoint(object):
             and chat_request.messages
             and chat_request.messages[-1].partial
             and isinstance(chat_request.messages[-1].content, list)
-            and any(part.type != ContentPartTypeEnum.text for part in chat_request.messages[-1].content)
+            and any(
+                part.type != ContentPartTypeEnum.text
+                for part in chat_request.messages[-1].content
+            )
         ):
             raise FtRuntimeException(
                 ExceptionType.ERROR_INPUT_FORMAT_ERROR,

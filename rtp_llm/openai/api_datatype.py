@@ -56,6 +56,7 @@ class RoleEnum(str, Enum):
 
 
 class ContentPartTypeEnum(str, Enum):
+    tool_reference = "tool_reference"
     text = "text"
     igraph = "igraph"
     image_url = "image_url"
@@ -94,12 +95,19 @@ class AudioURL(BaseModel):
 
 class ContentPart(BaseModel):
     type: ContentPartTypeEnum
+    name: Optional[str] = None
     text: Optional[str] = None
     igraph: Optional[IgraphInfo] = None
     image_url: Optional[ImageURL] = None
     video_url: Optional[ImageURL] = None
     audio_url: Optional[AudioURL] = None
     preprocess_config: Optional[MMPreprocessConfigPart] = None
+
+    @model_validator(mode="after")
+    def _validate_tool_reference(self):
+        if self.type == ContentPartTypeEnum.tool_reference and not self.name:
+            raise ValueError("tool_reference requires a nonempty name")
+        return self
 
 
 class ChatMessage(BaseModel):

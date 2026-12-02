@@ -83,6 +83,50 @@ class Glm54NativeRendererTest(unittest.TestCase):
         request.tools[0].function.defer_loading = False
         self.assertEqual(renderer._build_prompt(request), "hidden_tool")
 
+    def test_native_tool_reference_reaches_checkpoint_template(self):
+        request = ChatCompletionRequest.model_validate(
+            {
+                "messages": [
+                    {
+                        "role": "tool",
+                        "content": [
+                            {"type": "tool_reference", "name": "deferred_lookup"}
+                        ],
+                    }
+                ],
+            }
+        )
+        renderer = self.renderer()
+        renderer._build_prompt = lambda req: req.messages[0].content[0].name
+        output = renderer.render_chat(request)
+        self.assertEqual(output.rendered_prompt, "deferred_lookup")
+        self.assertEqual(output.multimodal_inputs, [])
+        from rtp_llm.openai.openai_endpoint import OpenaiEndpoint
+
+        endpoint = object.__new__(OpenaiEndpoint)
+        endpoint._glm_loop_checkpoint = True
+        endpoint._glm_loop_native_vit = False
+        endpoint.model_type = "glm5_4_loop"
+        endpoint.chat_renderer = renderer
+        self.assertEqual(
+            endpoint.render_chat(request).rendered_prompt, "deferred_lookup"
+        )
+        endpoint._glm_loop_native_vit = True
+        endpoint.template_renderer = renderer
+        request.user_template = "custom tool-reference template"
+        self.assertEqual(
+            endpoint.render_chat(request).rendered_prompt, "deferred_lookup"
+        )
+        self.assertEqual(request.messages[0].content[0].name, "deferred_lookup")
+        with self.assertRaisesRegex(ValueError, "nonempty name"):
+            ChatCompletionRequest.model_validate(
+                {
+                    "messages": [
+                        {"role": "tool", "content": [{"type": "tool_reference"}]}
+                    ],
+                }
+            )
+
     def request(self):
         return ChatCompletionRequest.model_validate(
             {

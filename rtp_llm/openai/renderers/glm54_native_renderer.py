@@ -43,7 +43,10 @@ class Glm54NativeRenderer(ChatGlm54TextRenderer):
                 continue
             rewritten = []
             for part in message.content:
-                if part.type == ContentPartTypeEnum.text:
+                if part.type in (
+                    ContentPartTypeEnum.text,
+                    ContentPartTypeEnum.tool_reference,
+                ):
                     rewritten.append(part)
                     continue
                 if part.type not in (
