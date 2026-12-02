@@ -1,7 +1,7 @@
 {
   "schema": "navisched-cache-cluster-acceptance/v2",
   "status": "IN_PROGRESS",
-  "updated_at_unix": 1796239946,
+  "updated_at_unix": 1796240648,
   "requirements": {
     "site": "na61",
     "same_site_as_h3": true,
@@ -6169,6 +6169,379 @@
       },
       "cold_list_all_nodes": 20,
       "remaining_replica_records": 0
+    }
+  },
+  "closed_window_query_budget_and_full_cache_latency": {
+    "job": 6259751,
+    "subscription_budget_ms": 15000,
+    "data_rpc_budget_ms": 5000,
+    "live_closed_window": {
+      "job": 6259751,
+      "begin": "2026-12-03T03:10:00+08:00",
+      "end_exclusive": "2026-12-03T03:25:00+08:00",
+      "terminal_handoffs": 355,
+      "status": {
+        "success": 336,
+        "error": 19
+      },
+      "error_phase": {
+        "initialization": 5,
+        "generation": 6,
+        "unknown": 8
+      },
+      "error_types": {
+        "ModelProcessError": 11,
+        "ValueError": 8
+      },
+      "overlapping_error_terms": {
+        "checkpoint": 4,
+        "read timed out": 8,
+        "read timeout": 8,
+        "oss": 8,
+        "timed out": 8,
+        "timeout": 8
+      },
+      "explicit_oss_read_timeout_s": {
+        "30": 8
+      },
+      "error_markers": {},
+      "markers_in_window_still_without_handoff": 0,
+      "receipt_and_canonical_head_verified": 336,
+      "restores": 63,
+      "restore_s": {
+        "n": 63,
+        "p50": 21.2131,
+        "p95": 27.4584,
+        "p99": 40.4966,
+        "max": 40.4966
+      },
+      "restored_steps": {
+        "2": 14,
+        "1": 16,
+        "3": 24,
+        "4": 9
+      },
+      "writers": 303,
+      "accumulated_background_write_s": {
+        "n": 303,
+        "p50": 10.6732,
+        "p95": 14.3654,
+        "p99": 17.4029,
+        "max": 27.6762
+      },
+      "bytes_written": {
+        "n": 303,
+        "p50": 464692233,
+        "p95": 521038459,
+        "p99": 530568539,
+        "max": 534737378
+      },
+      "pending_in_receipt": 327,
+      "upload_error_in_receipt": 0,
+      "scope": "All terminal result objects by modification time in the interval. Does not include requests still running or without terminal handoffs. Verified winning receipt bytes, marker digest and canonical video HEAD metadata; this window did not download video bodies."
+    },
+    "live_indexed_cleanup": {
+      "job": 6259751,
+      "window_utc": [
+        "2026-12-02 19:10:00",
+        "2026-12-02 19:25:00"
+      ],
+      "search": {
+        "completed_cleanup objects=": {
+          "pages": 15,
+          "row_limit_reached": true,
+          "lines_within_window": 335,
+          "unparseable_timestamps": 0
+        },
+        "completed_cleanup_deferred": {
+          "pages": 1,
+          "row_limit_reached": false,
+          "lines_within_window": 0,
+          "unparseable_timestamps": 0
+        },
+        "completed_cleanup_retry": {
+          "pages": 1,
+          "row_limit_reached": false,
+          "lines_within_window": 0,
+          "unparseable_timestamps": 0
+        },
+        "queue_full": {
+          "pages": 1,
+          "row_limit_reached": false,
+          "lines_within_window": 0,
+          "unparseable_timestamps": 0
+        },
+        "probe_unavailable": {
+          "pages": 1,
+          "row_limit_reached": false,
+          "lines_within_window": 0,
+          "unparseable_timestamps": 0
+        },
+        "no_vipserver_and_empty_gig": {
+          "pages": 1,
+          "row_limit_reached": false,
+          "lines_within_window": 0,
+          "unparseable_timestamps": 0
+        }
+      },
+      "parsed_cleanup_acks": 335,
+      "distinct_prefixes": 335,
+      "queue_after_grace_ms": {
+        "p50": 0.1,
+        "p95": 1.4,
+        "max": 321.6
+      },
+      "cleanup_work_ms": {
+        "p50": 23.9,
+        "p95": 106.3,
+        "max": 441.7
+      },
+      "from_grace_start_to_ack_s": {
+        "p50": 30.024,
+        "p95": 30.184,
+        "max": 30.442
+      },
+      "scope": "Observed indexed events filtered by the timestamp on the individual log line. Multiple windows or delayed indexing may leave additional events unseen. Grace start is the scheduled cleanup start minus the configured 30 seconds."
+    },
+    "isolated_same_host": {
+      "nodes": 10,
+      "workers": 4,
+      "cache_gib_per_node": 7,
+      "reserve_gib_per_node": 5,
+      "replicas": 2,
+      "chunk_mib": 1,
+      "preferred_nodes": 3,
+      "client": "OCI image 2104, CPython 3.12",
+      "server": "Deployed storage wheel",
+      "near_capacity": {
+        "16m": {
+          "keys": 256,
+          "clients": 4,
+          "wall_seconds": 10.92,
+          "min_total_charge_gib": 69.841,
+          "max_total_charge_gib": 69.998,
+          "max_process_hwm_gib": 7.3096,
+          "operation_outcome_counts": {
+            "append_first": {
+              "ok": 256
+            },
+            "append_next": {
+              "ok": 256
+            },
+            "cold_delete": {
+              "ok": 256
+            },
+            "confirm_miss": {
+              "miss": 256
+            },
+            "get_after_2_acks": {
+              "full": 256
+            }
+          },
+          "p95_ms": {
+            "append_first": 49.65,
+            "append_next": 47.507,
+            "cold_delete": 1.337,
+            "confirm_miss": 0.562,
+            "get_after_2_acks": 76.781
+          },
+          "p99_ms": {
+            "append_first": 52.105,
+            "append_next": 48.647,
+            "cold_delete": 1.589,
+            "confirm_miss": 0.621,
+            "get_after_2_acks": 77.809
+          }
+        },
+        "256m": {
+          "keys": 48,
+          "clients": 4,
+          "wall_seconds": 42.59,
+          "min_total_charge_gib": 67.975,
+          "max_total_charge_gib": 69.841,
+          "max_process_hwm_gib": 7.3958,
+          "operation_outcome_counts": {
+            "append_first": {
+              "ok": 48
+            },
+            "append_next": {
+              "ok": 48
+            },
+            "cold_delete": {
+              "ok": 48
+            },
+            "confirm_miss": {
+              "miss": 48
+            },
+            "get_after_2_acks": {
+              "full": 48
+            }
+          },
+          "p95_ms": {
+            "append_first": 860.014,
+            "append_next": 864.399,
+            "cold_delete": 5.34,
+            "confirm_miss": 4.005,
+            "get_after_2_acks": 1420.724
+          },
+          "p99_ms": {
+            "append_first": 860.975,
+            "append_next": 890.546,
+            "cold_delete": 5.547,
+            "confirm_miss": 4.459,
+            "get_after_2_acks": 1429.152
+          }
+        },
+        "prefill_key_reads": {
+          "before": {
+            "n": 128,
+            "outcome": {
+              "miss": 15,
+              "short": 1,
+              "full": 112
+            },
+            "returned_or_offered_bytes": 1881145344,
+            "latency_ms": {
+              "p50": 69.282,
+              "p95": 81.469,
+              "p99": 83.522,
+              "max": 83.986
+            }
+          },
+          "after": {
+            "n": 128,
+            "outcome": {
+              "miss": 15,
+              "short": 1,
+              "full": 112
+            },
+            "returned_or_offered_bytes": 1881145344,
+            "latency_ms": {
+              "p50": 69.736,
+              "p95": 78.458,
+              "p99": 83.357,
+              "max": 84.613
+            }
+          }
+        }
+      },
+      "initially_empty": {
+        "16m": {
+          "keys": 256,
+          "clients": 4,
+          "wall_seconds": 11.11,
+          "min_total_charge_gib": 0.0,
+          "max_total_charge_gib": 0.001,
+          "max_process_hwm_gib": 0.1718,
+          "operation_outcome_counts": {
+            "append_first": {
+              "ok": 256
+            },
+            "append_next": {
+              "ok": 256
+            },
+            "cold_delete": {
+              "ok": 256
+            },
+            "confirm_miss": {
+              "miss": 256
+            },
+            "get_after_2_acks": {
+              "full": 256
+            }
+          },
+          "p95_ms": {
+            "append_first": 49.792,
+            "append_next": 50.939,
+            "cold_delete": 1.924,
+            "confirm_miss": 0.559,
+            "get_after_2_acks": 74.58
+          },
+          "p99_ms": {
+            "append_first": 65.783,
+            "append_next": 58.589,
+            "cold_delete": 2.308,
+            "confirm_miss": 0.936,
+            "get_after_2_acks": 79.75
+          }
+        },
+        "256m": {
+          "keys": 48,
+          "clients": 4,
+          "wall_seconds": 44.17,
+          "min_total_charge_gib": 0.001,
+          "max_total_charge_gib": 0.001,
+          "max_process_hwm_gib": 0.5681,
+          "operation_outcome_counts": {
+            "append_first": {
+              "ok": 48
+            },
+            "append_next": {
+              "ok": 48
+            },
+            "cold_delete": {
+              "ok": 48
+            },
+            "confirm_miss": {
+              "miss": 48
+            },
+            "get_after_2_acks": {
+              "full": 48
+            }
+          },
+          "p95_ms": {
+            "append_first": 894.683,
+            "append_next": 963.192,
+            "cold_delete": 10.258,
+            "confirm_miss": 4.99,
+            "get_after_2_acks": 1710.141
+          },
+          "p99_ms": {
+            "append_first": 935.656,
+            "append_next": 977.822,
+            "cold_delete": 16.076,
+            "confirm_miss": 8.824,
+            "get_after_2_acks": 1753.993
+          }
+        }
+      },
+      "method": "Two independent sequential runs using the same 32-core CPU affinity and ten loopback endpoints; four worker processes each own a writer, independent reader and independent deleter. Keys contain two equal appends; every byte of each returned prefix, including short reads, was checked. Native RPC and local validation are both included in API timings. Measured keys are immediately deleted, so the indicated occupancy is sampled between batches. 48 large keys give nearest-rank P99 equal to max. Measurements do not cover remote links or GIG membership discovery."
+    },
+    "second_dataset_exit": {
+      "dataset_end_epoch": 1796240195.0096889,
+      "progress": 3319,
+      "total": 41981,
+      "physical_pool": "asi_wlcb_ai-infra_egs_01",
+      "gpu_eviction_local_time": "2026-12-03T03:36:33+08:00",
+      "ray_trace_actor": "NativeODPSPredictor",
+      "node_id_and_address_match_driver_trace": true,
+      "matched_ray_exit_ms_before_dataset_failure": 540,
+      "ray_exit_reason": "EXPECTED_TERMINATION",
+      "sigterm": true,
+      "scope": "A driver trace and node ID/address matched a physical GPU worker eviction at the end of the dataset. A separate node ID in the trace also exited around that time. The online cache was not restarted."
+    },
+    "runtime_snapshot": {
+      "read_at": "2026-12-03T03:43:38.160971+08:00",
+      "engine_status": "RUNNING",
+      "registered_gpu_raylets": 12,
+      "datasets": [
+        {
+          "state": "FAILED",
+          "progress": 3319,
+          "total": 41981,
+          "total_rows": 41981,
+          "start_time": 1796234618.0370893,
+          "end_time": 1796240195.0096889
+        },
+        {
+          "state": "FAILED",
+          "progress": 1875,
+          "total": 43856,
+          "total_rows": 43856,
+          "start_time": 1796229443.481863,
+          "end_time": 1796234507.9977975
+        }
+      ]
     }
   }
 }
