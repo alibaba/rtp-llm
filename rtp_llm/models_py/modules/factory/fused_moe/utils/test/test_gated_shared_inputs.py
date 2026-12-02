@@ -34,17 +34,21 @@ class GatedSharedInputsTest(unittest.TestCase):
         prefill_logits = torch.randn(
             capacity + 128, 1, device=logits.device, dtype=logits.dtype
         )
-        prefill_gates = shared_expert_sigmoid(prefill_logits, use_static_buffer=False)
-        self.assertNotEqual(prefill_gates.data_ptr(), address)
-        self.assertEqual(
-            ensure_shared_gate_capacity(logits.device, 129).data_ptr(), address
-        )
-        torch.testing.assert_close(
-            prefill_gates,
-            torch.sigmoid(prefill_logits[:, 0].float()),
-            rtol=1e-6,
-            atol=1e-7,
-        )
+        for use_static_buffer in (False, True):
+            with self.subTest(use_static_buffer=use_static_buffer):
+                prefill_gates = shared_expert_sigmoid(
+                    prefill_logits, use_static_buffer=use_static_buffer
+                )
+                self.assertNotEqual(prefill_gates.data_ptr(), address)
+                self.assertEqual(
+                    ensure_shared_gate_capacity(logits.device, 129).data_ptr(), address
+                )
+                torch.testing.assert_close(
+                    prefill_gates,
+                    torch.sigmoid(prefill_logits[:, 0].float()),
+                    rtol=1e-6,
+                    atol=1e-7,
+                )
         for value in (-3.0, 0.0, 2.0):
             logits.copy_(torch.randn_like(logits) + value)
             graph.replay()

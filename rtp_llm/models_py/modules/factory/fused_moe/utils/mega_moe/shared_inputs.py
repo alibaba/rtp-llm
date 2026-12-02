@@ -37,17 +37,18 @@ def shared_expert_sigmoid(logits, *, use_static_buffer: bool = True):
     if logits.ndim != 2 or logits.shape[1] != 1 or not logits.is_cuda:
         raise ValueError("Expected CUDA gate logits [tokens, 1]")
     tokens = logits.shape[0]
+    gates = None
     if use_static_buffer:
         cached = _SHARED_GATE_CACHE.get(str(logits.device))
-        if cached is None or cached.numel() < max(tokens, 1):
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "shared_expert_sigmoid has no static gate buffer large enough "
-                    f"for tokens={tokens} during CUDA graph capture"
-                )
-            cached = ensure_shared_gate_capacity(logits.device, max(tokens, 1))
-        gates = cached[:tokens]
-    else:
+        if cached is not None and cached.numel() >= max(tokens, 1):
+            gates = cached[:tokens]
+        elif torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "shared_expert_sigmoid has no static gate buffer large enough "
+                f"for tokens={tokens} during CUDA graph capture"
+            )
+    if gates is None:
+        # Keep the decode graph's reserved address when eager prefill exceeds it.
         gates = torch.empty((tokens,), device=logits.device, dtype=torch.float32)
     if tokens:
         _shared_expert_sigmoid[(triton.cdiv(tokens, 256),)](
