@@ -5,7 +5,15 @@ from typing import TYPE_CHECKING
 import torch
 
 from rtp_llm.device.device_type import is_cuda
-from rtp_llm.ops import DataType, KvCacheDataType, RoleType, SpeculativeType, TaskType
+from rtp_llm.ops import (
+    DataType,
+    KvCacheDataType,
+    RoleType,
+    SpeculativeType,
+    TaskType,
+    VitSeparation,
+)
+from rtp_llm.utils.util import get_config_from_path
 from rtp_llm.utils.weight_type import WEIGHT_TYPE
 
 if TYPE_CHECKING:
@@ -22,53 +30,113 @@ def is_qwen3_8b_dense(model: "ModelConfig") -> bool:
     ) == ("qwen_3", 36, 4096, 12288)
 
 
+def _supported_topologies(
+    model: "ModelConfig",
+) -> tuple[tuple[int, int, int], ...] | None:
+    """Return supported (TP, DP, EP) layouts. Qwen3 defers TP sizing to its loader."""
+    attn = model.attn_config
+    ffn = (
+        (model.inter_size, model.expert_num, model.moe_k, model.moe_inter_size)
+        if model.model_type in ("qwen_3_moe", "qwen35_moe")
+        else (model.inter_size,)
+    )
+    shape = (
+        model.model_type,
+        model.num_layers,
+        model.hidden_size,
+        attn.head_num,
+        attn.kv_head_num,
+        attn.size_per_head,
+        ffn,
+    )
+    if (is_qwen3_8b_dense(model) and shape[3:6] == (32, 8, 128)) or shape == (
+        "qwen_3_moe",
+        48,
+        2048,
+        32,
+        4,
+        128,
+        (0, 128, 8, 768),
+    ):
+        return None
+    if shape == ("qwen35_moe", 40, 2048, 16, 2, 256, (512, 256, 8, 512)):
+        return ((1, 1, 1), (1, 4, 4))
+    raise ValueError(
+        "RTP_BATCH_INVARIANT=1 requires Qwen3-8B Dense, Qwen3-30B-A3B or "
+        "Qwen3.6-35B-A3B"
+    )
+
+
 def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -> None:
     hw = engine.hw_kernel_config
     attn = model.attn_config
-    is_moe = model.model_type == "qwen_3_moe"
-    heads = (attn.head_num, attn.kv_head_num, attn.size_per_head)
-    if is_moe:
-        # The MoE loader uses inter_size for shared experts. The 30B has none.
-        ffn = (model.inter_size, model.expert_num, model.moe_k, model.moe_inter_size)
-        supported = (model.num_layers, model.hidden_size, heads, ffn) == (
-            48,
-            2048,
-            (32, 4, 128),
-            (0, 128, 8, 768),
-        )
-    else:
-        supported = is_qwen3_8b_dense(model) and heads == (32, 8, 128)
-    if not supported:
-        raise ValueError(
-            "RTP_BATCH_INVARIANT=1 requires Qwen3-8B Dense or Qwen3-30B-A3B"
-        )
-
+    layouts = _supported_topologies(model)
+    hybrid = model.model_type == "qwen35_moe"
+    is_moe = hybrid or model.model_type == "qwen_3_moe"
     parallel = engine.parallelism_config
     cp = parallel.prefill_cp_config
     cache = engine.kv_cache_config
     conflicts = []
     if not is_cuda() or torch.cuda.get_device_capability() != (10, 3):
         conflicts.append("requires an SM103 CUDA GPU")
+    if layouts is None:
+        supported_parallel = parallel.dp_size == parallel.ep_size == 1
+        layout_description = "DP=EP=PP=1"
+    else:
+        tp = parallel.tp_size
+        supported_parallel = (
+            (tp, parallel.dp_size, parallel.ep_size) in layouts
+            and parallel.world_size == tp * parallel.dp_size
+            and parallel.ffn_tp_size == tp
+        )
+        layout_description = f"TP/DP/EP in {layouts}, FFN TP=TP and PP=1"
     if (
-        parallel.local_world_size != parallel.world_size
-        or (parallel.dp_size, parallel.ep_size, parallel.pp_size) != (1, 1, 1)
+        not supported_parallel
+        or parallel.local_world_size != parallel.world_size
+        or parallel.pp_size != 1
         or cp.is_enabled()
         or cp.is_prefill_enabled()
         or parallel.role_type != RoleType.PDFUSION
     ):
         conflicts.append(
             "requires single-node PDFUSION (local_world_size=world_size) with "
-            "DP=EP=PP=1 and context parallelism disabled"
+            f"{layout_description} and context parallelism disabled"
         )
+    dtype = model.config_dtype
+    if hybrid:
+        # The official multimodal checkpoints declare the text dtype separately.
+        config = get_config_from_path(model.ckpt_path) or {}
+        text_config = config.get("text_config") or {}
+        dtype = text_config.get("dtype") or text_config.get("torch_dtype")
+        if model.vit_separation != VitSeparation.VIT_SEPARATION_LOCAL:
+            conflicts.append(
+                "requires colocated text generation without a separate ViT"
+            )
+        if model.linear_attention_config.ssm_state_dtype != DataType.TYPE_FP32:
+            conflicts.append("requires FP32 SSM state")
     try:
-        checkpoint_dtype = WEIGHT_TYPE.from_str(str(model.config_dtype))
+        checkpoint_dtype = WEIGHT_TYPE.from_str(str(dtype))
     except ValueError:
         checkpoint_dtype = None
-    if (
-        checkpoint_dtype is not WEIGHT_TYPE.BF16
-        or model.data_type != DataType.TYPE_BF16
-        or model.quant_config is not None
-    ):
+    quant = model.quant_config
+    fp8_block = (
+        hybrid
+        and quant is not None
+        and quant.get_method() == "FP8_PER_BLOCK"
+        and quant.bits == 8
+        and quant.group_size() == 128
+    )
+    valid_dtype = (
+        checkpoint_dtype is WEIGHT_TYPE.BF16 and model.data_type == DataType.TYPE_BF16
+    )
+    if hybrid:
+        if not valid_dtype:
+            conflicts.append("requires a BF16 text checkpoint and BF16 activations")
+        if quant is not None and not fp8_block:
+            conflicts.append(
+                "only FP8_PER_BLOCK with 128x128 weight blocks is supported"
+            )
+    elif not valid_dtype or quant is not None:
         conflicts.append("requires unquantized BF16 weights and BF16 activations")
     if model.task_type != TaskType.LANGUAGE_MODEL or model.lora_infos:
         conflicts.append("requires text generation with LoRA disabled")
@@ -84,6 +152,8 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
         conflicts.append("requires USE_BATCH_DECODE_SCHEDULER to be disabled")
     if attn.kv_cache_dtype != KvCacheDataType.BASE:
         conflicts.append("requires BF16 KV cache")
+    if hybrid and (attn.tokens_per_block, attn.kernel_tokens_per_block) != (64, 64):
+        conflicts.append("requires 64-token pages for hybrid attention")
     if (
         cache.reuse_cache
         or cache.enable_remote_cache
@@ -98,16 +168,28 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
         )
     if is_moe:
         moe = engine.moe_config
-        if (
-            moe.moe_strategy not in ("auto", "no_quant_cpp")
-            or not moe.use_all_gather
-            or moe.use_deepep_moe
-            or moe.use_mori_ep
-        ):
-            conflicts.append(
-                "requires the local BF16 MoE strategy with USE_ALL_GATHER enabled "
-                "and DeepEP and MoriEP disabled"
+        if parallel.dp_size > 1 and hybrid:
+            # The DP/EP router gathers rows and combines expert outputs in rank order.
+            strategy, alias = (
+                ("fp8_per_block_pure_dp", "fp8_per_block_ep_normal")
+                if fp8_block
+                else ("no_quant_pure_dp", "no_auant_dp_normal")
             )
+            if moe.moe_strategy not in ("auto", strategy, alias) or moe.use_mori_ep:
+                conflicts.append(f"requires the {strategy} all-gather DP/EP route")
+        else:
+            strategy = "fp8_per_block_no_dp" if fp8_block else "no_quant_cpp"
+            if (
+                moe.moe_strategy not in ("auto", strategy)
+                or not moe.use_all_gather
+                or moe.use_deepep_moe
+                or moe.use_mori_ep
+            ):
+                backend = "local DeepGEMM MoE" if fp8_block else "local BF16 MoE"
+                conflicts.append(
+                    f"requires the {backend} strategy with USE_ALL_GATHER enabled "
+                    "and DeepEP and MoriEP disabled"
+                )
         if (
             moe.fake_balance_expert
             or model.eplb_config.enable_eplb()
@@ -124,6 +206,12 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
     hw.enable_decode_cascade_attention = False
     # The invariant projection accumulates BF16 products directly into FP32 logits.
     model.enable_fp32_lm_head = False
+    if hybrid:
+        model.mm_model_config.is_multimodal = False
     if is_moe:
-        # Select the BF16 backend that implements fixed-order expert projections.
-        engine.moe_config.moe_strategy = "no_quant_cpp"
+        moe.moe_strategy = strategy
+        if parallel.dp_size > 1:
+            moe.use_all_gather = True
+            moe.use_deepep_moe = False
+            moe.use_deepep_low_latency = False
+            moe.use_deepep_internode = False

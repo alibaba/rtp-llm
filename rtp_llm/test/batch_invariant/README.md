@@ -1,22 +1,29 @@
-# Qwen3 batch-invariant inference
+# Batch-invariant text generation
 
-Set `RTP_BATCH_INVARIANT=1` for Qwen3-8B Dense or Qwen3-30B-A3B with unquantized BF16
-weights and SM103 CUDA GPUs. Use single-node tensor parallelism in `PDFUSION`
-with `WORLD_SIZE=LOCAL_WORLD_SIZE=TP_SIZE`, `DP=EP=PP=1`, and context
-parallelism disabled. RTP sets FFN TP to the same size, and the model loader
-validates the TP size against the model's weight partitioning rules. Use a BF16
-KV cache and the regular scheduler, including dynamic batching and chunked
-prefill. The default physical page is 64 tokens. Use `--seq_size_per_block` and
-`--kernel_seq_size_per_block` to set the page sizes. The physical page size must
-be a positive multiple of the kernel page size. Leave speculative decoding
-and prefix reuse disabled.
-An unset switch or `0` selects the regular execution path.
+Set `RTP_BATCH_INVARIANT=1` for text generation on one SM103 CUDA node with
+BF16 activations, dynamic batching and chunked prefill. Qwen3 uses a BF16 KV
+cache. Its physical page size defaults to 64 tokens and must be a positive
+multiple of the kernel page size. The Qwen3 loader validates the TP size
+against the weight partitions. The hybrid Qwen checkpoint uses 64-token pages.
+Leave speculative decoding and prefix reuse disabled. An unset switch or `0`
+selects the regular execution path.
+
+| Checkpoint | Model type | TP / DP / EP | Weight format | Execution |
+| --- | --- | --- | --- | --- |
+| Qwen3-8B Dense | `qwen_3` | TP/1/1 | BF16 | Eager or decode CUDA Graph |
+| Qwen3-30B-A3B | `qwen_3_moe` | TP/1/1 | BF16 | Eager or decode CUDA Graph |
+| Qwen3.6-35B-A3B | `qwen35_moe` | 1/1/1, 1/4/4 | BF16, `FP8_PER_BLOCK` | Eager or decode CUDA Graph |
 
 The L20D reports include operator timings, end-to-end throughput and observed
 decode batch sizes. See the [64K/128K and operator measurements](performance_round2.md)
 and the [first round of optimizations](performance.md).
 
-RTP uses its native tiled Triton attention for both prefill and decode.
+The `qwen35_moe` model uses the text weights and rotary position
+configuration from the multimodal checkpoint and keeps Gated DeltaNet state in
+FP32. Leave `--moe_strategy` at `auto`. For block FP8, add
+`--quantization FP8_PER_BLOCK` to quantize the checkpoint at load time.
+
+Qwen full-attention layers use native tiled Triton attention for prefill and decode.
 Prefill groups query tokens by their absolute positions and visits KV tiles
 in a fixed order across chunk boundaries. Decode groups the query heads
 that share a KV head. Each decode graph replay reads the current sequence
@@ -29,10 +36,11 @@ the small-batch kernel’s 64-element K-reduction order.
 Resident weight slots retain their published layout and use the original
 projection path.
 
-Add `--enable_cuda_graph 1` to capture pure decode batches. The runner pads
-each batch to the smallest captured batch size that fits. Larger batches and
+Use `--enable_cuda_graph 1` to capture pure decode batches. The runner pads
+each batch to the smallest captured size that fits. Larger batches and
 all prefill steps run eagerly. Use `--decode_capture_config` to select the
 decode batch sizes and leave `--generation_prefill_capture_config` unset.
+On hybrid DP4 all workers agree on the decode bucket or run eagerly together.
 
 With tensor parallelism, each rank computes the existing BF16 projections on
 its weight shards. Attention and MLP output projections use an all-gather and
@@ -108,6 +116,26 @@ full-vocabulary FP32 logits, sampled-token softmax probabilities and token
 logprobs returned by gRPC bit for bit. Graph runs match the target request's
 batch records to completed decode replays, including batches of two or three
 requests replayed in bucket four. Regenerate older reference files with `--save`.
+
+For the hybrid model, use the same service comparison with `model_type=qwen35_moe`
+and the topology from the table. Set `WORLD_SIZE=LOCAL_WORLD_SIZE=TP_SIZE*DP_SIZE`
+and `PP_SIZE=1`. Use a fresh reference for each checkpoint, weight format and
+topology. To compare eager and graph execution, save the unchunked reference
+with `--enable_cuda_graph 0`, then restart with `--enable_cuda_graph 1` for the
+chunked comparison. For hybrid DP4, inspect the replay log on every participating
+rank, since the workers can vote for a larger common bucket. Add `--peer-address HOST:PORT` to compare the same
+target on a second worker while the first worker serves a long request.
+
+The hybrid operator tests cover the GDN head layout, block FP8 projections
+and four-rank expert routing. Run the four-rank checks with four visible GPUs.
+
+```bash
+tests="$repo/rtp_llm/test/batch_invariant"
+python3 "$tests/gdn_test.py"
+python3 "$tests/fp8_block_test.py"
+torchrun --standalone --nproc-per-node=4 "$tests/ep_test.py"
+torchrun --standalone --nproc-per-node=4 "$tests/ep_test.py" --fp8
+```
 
 The Linear and Attention factories select the fixed-order implementations
 using the same separation between model code and backend selection as vLLM.

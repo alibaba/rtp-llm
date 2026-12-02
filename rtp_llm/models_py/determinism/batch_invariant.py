@@ -282,7 +282,7 @@ def _kv_step(
     PAGE_STRIDE: tl.constexpr, HEAD_STRIDE: tl.constexpr, TOKEN_STRIDE: tl.constexpr,
     DIM_STRIDE: tl.constexpr, TABLE_COL_STRIDE: tl.constexpr, PAGE_SIZE: tl.constexpr,
     D: tl.constexpr, N: tl.constexpr, SCALE_LOG2: tl.constexpr,
-    BOUNDARY: tl.constexpr,
+    BOUNDARY: tl.constexpr, VD: tl.constexpr, value_tile,
 ):
     n = start + tl.arange(0, N)
     d = tl.arange(0, D)
@@ -297,12 +297,14 @@ def _kv_step(
         ).to(tl.int64)
     offset = page * PAGE_STRIDE + kv_head * HEAD_STRIDE + (n % PAGE_SIZE) * TOKEN_STRIDE
     k_offset = offset[:, None] + d[None, :] * DIM_STRIDE
+    v_dims = value_tile * VD + tl.arange(0, VD)
+    v_offset = offset[:, None] + v_dims[None, :] * DIM_STRIDE
     if BOUNDARY:
         k = tl.load(key + k_offset, mask=(n < length)[:, None], other=0)
-        v = tl.load(value + k_offset, mask=(n < length)[:, None], other=0)
+        v = tl.load(value + v_offset, mask=(n < length)[:, None], other=0)
     else:
         k = tl.load(key + k_offset)
-        v = tl.load(value + k_offset)
+        v = tl.load(value + v_offset)
 
     scores = tl.dot(q, tl.trans(k))
     if BOUNDARY:
@@ -331,7 +333,7 @@ def _tiled_attention(
     CU_STRIDE: tl.constexpr, LENGTH_STRIDE: tl.constexpr, PAGE_SIZE: tl.constexpr,
     Q_HEADS: tl.constexpr, GROUP: tl.constexpr, D: tl.constexpr,
     SCALE_LOG2: tl.constexpr, DECODE: tl.constexpr, M: tl.constexpr, N: tl.constexpr,
-    HEADS_PER_TILE: tl.constexpr,
+    HEADS_PER_TILE: tl.constexpr, VD: tl.constexpr,
 ):
     tile = tl.program_id(0)
     head = tl.program_id(1)
@@ -344,6 +346,9 @@ def _tiled_attention(
     if q_len == 0:
         return
 
+    # A decode CTA may own only part of V. Each part visits every KV tile
+    # in the original order and writes disjoint output channels.
+    value_tile = tile if DECODE and VD != D else 0
     if DECODE:
         # Put the singleton queries sharing one KV head in different MMA rows.
         kv_head = head
@@ -372,7 +377,7 @@ def _tiled_attention(
     )
     maximum = tl.full((M,), -float("inf"), tl.float32)
     total = tl.full((M,), 0, tl.float32)
-    acc = tl.full((M, D), 0, tl.float32)
+    acc = tl.full((M, VD), 0, tl.float32)
     table = Table + request * TABLE_ROW
     if length > 0:
         # Q and KV tiles are the same width. Only the newest logical KV tile
@@ -380,18 +385,19 @@ def _tiled_attention(
         maximum, total, acc = _kv_step(
             q, K, V, table, kv_head, last_block * N, length, positions, maximum,
             total, acc, PAGE_STRIDE, HEAD_STRIDE, TOKEN_STRIDE, DIM_STRIDE, TABLE_COL,
-            PAGE_SIZE, D, N, SCALE_LOG2, True,
+            PAGE_SIZE, D, N, SCALE_LOG2, True, VD, value_tile,
         )
         for i in range(last_block):
             start_k = (last_block - i - 1) * N
             maximum, total, acc = _kv_step(
                 q, K, V, table, kv_head, start_k, length, positions, maximum,
                 total, acc, PAGE_STRIDE, HEAD_STRIDE, TOKEN_STRIDE, DIM_STRIDE, TABLE_COL,
-                PAGE_SIZE, D, N, SCALE_LOG2, False,
+                PAGE_SIZE, D, N, SCALE_LOG2, False, VD, value_tile,
             )
     out_offsets = (packed_rows.to(tl.int64) * Q_HEADS + heads) * D
     result = acc / tl.where(total > 0, total, 1.0)[:, None]
-    tl.store(O + out_offsets[:, None] + dims[None, :], result, mask=valid[:, None])
+    v_dims = value_tile * VD + tl.arange(0, VD)
+    tl.store(O + out_offsets[:, None] + v_dims[None, :], result, mask=valid[:, None])
 
 
 def tiled_paged_attention(
@@ -430,27 +436,32 @@ def tiled_paged_attention(
         return output
 
     tile = 64
+    # Split disjoint value channels when decode has too few KV heads to
+    # occupy the GPU. Each CTA reads the same query and key tile.
+    value_width = 64 if decode and dim == 256 and batch * kv_heads <= 32 else dim
     # An unaligned prefix can require one more tile than ceil(q_len / tile).
-    q_tiles = 1 if decode else triton.cdiv(max_seqlen_q + tile - 1, tile)
+    q_tiles = (
+        dim // value_width if decode else triton.cdiv(max_seqlen_q + tile - 1, tile)
+    )
     # Large prefill grids can share each K/V tile between adjacent Q heads.
     pack = 1
     warps, stages = 4, 2
     if (
         not decode
-        and dim == 128
+        and dim in (128, 256)
         and group % 2 == 0
         and max_seqlen_q >= 1024
         and tokens * q_heads >= 256 * tile
     ):
         pack = 2
-        warps, stages = 4, 3
+        warps, stages = (4, 3) if dim == 128 else (8, 2)
     grid = (q_tiles, kv_heads if decode else q_heads // pack, batch)
     _tiled_attention[grid](
         q, cache[:, 0], cache[:, 1], output, block_table, cu_seqlens_q, seqused_k,
         *q.stride(), cache.stride(0), cache.stride(2), cache.stride(3), cache.stride(4),
         *block_table.stride(), cu_seqlens_q.stride(0), seqused_k.stride(0),
         page_size, q_heads, group, dim, dim**-0.5 * 1.4426950408889634,
-        decode, tile * pack, tile, pack, num_warps=warps, num_stages=stages,
+        decode, tile * pack, tile, pack, value_width, num_warps=warps, num_stages=stages,
     )
     return output
 
@@ -569,6 +580,8 @@ def batch_invariant_moe_plan(
     w2: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
+    *,
+    ep_size: int = 1,
 ) -> tuple[dict[str, int], int]:
     """Return the fixed GEMM tile and the maximum token count per projection chunk."""
     rows, hidden = hidden_states.shape
@@ -586,7 +599,7 @@ def batch_invariant_moe_plan(
         topk_ids.ndim != 2
         or topk_ids.shape != topk_weights.shape
         or topk_ids.size(0) != rows
-        or not 0 < topk_ids.size(1) <= experts
+        or not 0 < topk_ids.size(1) <= experts * ep_size
         or topk_ids.dtype not in (torch.int32, torch.int64)
         or topk_weights.dtype != torch.float32
         or any(
@@ -623,6 +636,7 @@ def batch_invariant_experts(
     topk_weights,
     project_experts,
     *,
+    ep_size=1,
     projection_plan=None,
 ) -> torch.Tensor:
     """Project bounded chunks with fixed tiles and sum in routing-slot order."""
@@ -632,7 +646,7 @@ def batch_invariant_experts(
 
     if projection_plan is None:
         tile, chunk_size = batch_invariant_moe_plan(
-            hidden_states, w1, w2, topk_ids, topk_weights
+            hidden_states, w1, w2, topk_ids, topk_weights, ep_size=ep_size
         )
     else:
         tile, chunk_size = projection_plan(hidden_states, topk_ids, topk_weights)

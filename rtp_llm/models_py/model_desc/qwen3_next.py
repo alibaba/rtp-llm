@@ -412,10 +412,13 @@ class Qwen3NextGatedDeltaNetBase(torch.nn.Module):
         linear_attn_config: LinearAttentionConfig,
         parallelism_config: ParallelismConfig,
         weights: Dict[str, torch.Tensor],
+        *,
+        batch_invariant: bool = False,
     ):
         super().__init__()
         self.linear_attn_config = linear_attn_config
         self.parallelism_config = parallelism_config
+        self.batch_invariant = batch_invariant
         self.weights = weights
         # params
         self.head_k_dim: int = linear_attn_config.linear_key_head_dim
@@ -484,14 +487,6 @@ class Qwen3NextGatedDeltaNetBase(torch.nn.Module):
 
 
 class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
-    def __init__(
-        self,
-        linear_attn_config: LinearAttentionConfig,
-        parallelism_config: ParallelismConfig,
-        weights: Dict[str, torch.Tensor],
-    ):
-        super().__init__(linear_attn_config, parallelism_config, weights)
-
     def _conv1d(
         self,
         mixed_qkv: torch.Tensor,
@@ -662,6 +657,7 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
                 output_final_state=True,
                 cu_seqlens=cu_seqlens_without_padding,
                 use_qk_l2norm_in_kernel=True,
+                batch_invariant=self.batch_invariant,
             )
         if ssm_states is not None and not use_flydsl_chunk_gdn:
             store_ssm_state_to_block_map(
@@ -907,6 +903,7 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
                 seq_size_per_block=seq_size_per_block,
                 sequence_lengths=attn_inputs.sequence_lengths_plus_1_device,
                 use_qk_l2norm_in_kernel=True,
+                batch_invariant=self.batch_invariant,
             )
         res = core_attn_out.reshape(
             [-1, core_attn_out.shape[2], core_attn_out.shape[3]]
@@ -1122,11 +1119,18 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             )
             self.in_proj_fused = None
 
+        batch_invariant = getattr(hw_kernel_config, "batch_invariant", False) is True
         self.prefill_gdn = Qwen3NextGatedDeltaNetPrefill(
-            linear_attn_config, parallelism_config, weights
+            linear_attn_config,
+            parallelism_config,
+            weights,
+            batch_invariant=batch_invariant,
         )
         self.decode_gdn = Qwen3NextGatedDeltaNetDecode(
-            linear_attn_config, parallelism_config, weights
+            linear_attn_config,
+            parallelism_config,
+            weights,
+            batch_invariant=batch_invariant,
         )
         self.norm = RmsNormGated(
             weights[W.linear_attn_norm_w],

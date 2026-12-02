@@ -130,6 +130,7 @@ def sgl_per_token_group_quant_fp8(
     fuse_silu_and_mul: bool = False,
     masked_m: Optional[torch.Tensor] = None,
     preserve_silu_mul_rounding: bool = False,
+    prefer_v2: bool = False,
 ):
     assert (
         x.shape[-1] % group_size == 0
@@ -174,7 +175,9 @@ def sgl_per_token_group_quant_fp8(
         def should_auto_use_v2() -> bool:
             if not can_use_v2():
                 return False
-            if masked_m is not None or fuse_silu_and_mul:
+            # Batch-invariant callers use a single scale floor even when a
+            # different batch would otherwise switch between v1 and v2.
+            if prefer_v2 or masked_m is not None or fuse_silu_and_mul:
                 return True
             # Microbench on the target 16..64K token sweep shows v2 wins
             # consistently once the quantized matrix has at least ~4M elements.

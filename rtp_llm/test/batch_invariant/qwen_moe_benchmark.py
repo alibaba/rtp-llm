@@ -37,8 +37,6 @@ def measure(model_type, local_experts, intermediate, hidden, topk, ep, prefill):
     down = bf16_randn(local_experts, hidden, intermediate)
     config = SimpleNamespace(
         ep_size=ep,
-        tp_size=1,
-        dp_size=1,
         ep_rank=0,
         expert_num=local_experts * ep,
         moe_k=topk,
@@ -49,7 +47,7 @@ def measure(model_type, local_experts, intermediate, hidden, topk, ep, prefill):
     assert executor._decode_alignment
 
     def baseline_plan(x, ids, weights):
-        _, chunk_size = batch_invariant_moe_plan(x, up, down, ids, weights)
+        _, chunk_size = batch_invariant_moe_plan(x, up, down, ids, weights, ep_size=ep)
         return _MOE_GEMM_CONFIG, chunk_size
 
     def project(x, ids, weights, baseline_tile=False):
@@ -60,6 +58,7 @@ def measure(model_type, local_experts, intermediate, hidden, topk, ep, prefill):
             ids,
             weights,
             executor._project_experts,
+            ep_size=ep,
             projection_plan=baseline_plan if baseline_tile else None,
         )
 
@@ -137,5 +136,8 @@ if __name__ == "__main__":
     # Model type, local expert count, intermediate width, hidden width, top-k, EP.
     for shape in (
         ("qwen_3_moe", 128, 768, 2048, 8, 1),
+        ("qwen35_moe", 256, 512, 2048, 8, 1),
     ):
         measure(*shape, prefill=args.prefill)
+    if args.prefill:
+        measure("qwen35_moe", 64, 512, 2048, 8, 4, prefill=True)

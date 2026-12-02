@@ -53,15 +53,15 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     V: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    stride_qb: tl.constexpr,  # q stride for batch/token dimension
-    stride_qs: tl.constexpr,  # q stride for head dimension
-    stride_qh: tl.constexpr,  # q stride for K dimension
-    stride_kb: tl.constexpr,  # k stride for batch/token dimension
-    stride_ks: tl.constexpr,  # k stride for head dimension
-    stride_kh: tl.constexpr,  # k stride for K dimension
-    stride_vb: tl.constexpr,  # v stride for batch/token dimension
-    stride_vs: tl.constexpr,  # v stride for head dimension
-    stride_vh: tl.constexpr,  # v stride for V dimension
+    stride_qb: tl.constexpr,  # Q/K/V strides in batch, sequence, head order
+    stride_qs: tl.constexpr,
+    stride_qh: tl.constexpr,
+    stride_kb: tl.constexpr,
+    stride_ks: tl.constexpr,
+    stride_kh: tl.constexpr,
+    stride_vb: tl.constexpr,
+    stride_vs: tl.constexpr,
+    stride_vh: tl.constexpr,
     stride_init_state_token: tl.constexpr,
     stride_final_state_token: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,  # whether to use initial state
@@ -71,6 +71,7 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     IS_VARLEN: tl.constexpr,
     IS_CONTINUOUS_BATCHING: tl.constexpr,
     SEQ_SIZE_PER_BLOCK: tl.constexpr,
+    BATCH_INVARIANT: tl.constexpr = False,
 ):
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
@@ -82,8 +83,18 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
         all = T
         T = eos - bos
     else:
-        bos, eos = i_n * T, i_n * T + T
+        bos = i_n * T
         all = B * T
+
+    if BATCH_INVARIANT and not IS_VARLEN:
+        # A one-token decode view can have an arbitrary sequence stride.
+        q += i_n * stride_qb
+        k += i_n * stride_kb
+        v += i_n * stride_vb
+    else:
+        q += bos * stride_qs
+        k += bos * stride_ks
+        v += bos * stride_vs
 
     # Skipped graph rows still feed normalization, routing and MoE. Initialize
     # their output deterministically without touching any cache state.
@@ -107,11 +118,10 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
         return
 
     o_k = i_k * BK + tl.arange(0, BK)
-    o_v = i_v * BV + tl.arange(0, BV)
 
-    p_q = q + bos * stride_qs + i_h * stride_qh + o_k
-    p_k = k + bos * stride_ks + i_h * stride_kh + o_k
-    p_v = v + bos * stride_vs + i_hv * stride_vh + o_v
+    p_q = q + i_h * stride_qh + o_k
+    p_k = k + i_h * stride_kh + o_k
+    p_v = v + i_hv * stride_vh + o_v
     if IS_BETA_HEADWISE:
         p_beta = beta + (bos * HV + i_hv) * V + o_v
     else:
@@ -203,6 +213,7 @@ def fused_recurrent_gated_delta_rule_fwd(
     seq_size_per_block=1,
     sequence_lengths: Optional[torch.Tensor] = None,
     use_qk_l2norm_in_kernel: bool = False,
+    batch_invariant: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
@@ -277,6 +288,7 @@ def fused_recurrent_gated_delta_rule_fwd(
         num_warps=num_warps,
         num_stages=num_stages,
         SEQ_SIZE_PER_BLOCK=seq_size_per_block,
+        BATCH_INVARIANT=batch_invariant,
     )
     o = o.squeeze(0)
     return o, final_state
@@ -300,6 +312,7 @@ class FusedRecurrentFunction(torch.autograd.Function):
         seq_size_per_block=1,
         sequence_lengths: Optional[torch.Tensor] = None,
         use_qk_l2norm_in_kernel: bool = False,
+        batch_invariant: bool = False,
     ):
         o, final_state = fused_recurrent_gated_delta_rule_fwd(
             q=q,
@@ -315,6 +328,7 @@ class FusedRecurrentFunction(torch.autograd.Function):
             seq_size_per_block=seq_size_per_block,
             sequence_lengths=sequence_lengths,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            batch_invariant=batch_invariant,
         )
 
         return o, final_state
@@ -334,6 +348,7 @@ def fused_recurrent_gated_delta_rule(
     seq_size_per_block=1,
     sequence_lengths: Optional[torch.Tensor] = None,
     use_qk_l2norm_in_kernel: bool = False,
+    batch_invariant: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""
     Args:
@@ -450,5 +465,6 @@ def fused_recurrent_gated_delta_rule(
         seq_size_per_block,
         sequence_lengths,
         use_qk_l2norm_in_kernel,
+        batch_invariant,
     )
     return o, final_state

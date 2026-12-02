@@ -252,7 +252,7 @@ class BatchInvariantAttentionTest(unittest.TestCase):
     @torch.inference_mode()
     def test_prefill_across_reordered_kv_pages_with_prefix(self):
         for page_size in (32, 64, 128, 256):
-            for q_heads, kv_heads, dim in ((32, 8, 128),):
+            for q_heads, kv_heads, dim in ((32, 8, 128), (16, 2, 256)):
                 with self.subTest(
                     page_size=page_size, q_heads=q_heads, kv_heads=kv_heads, dim=dim
                 ):
@@ -327,7 +327,7 @@ class BatchInvariantAttentionTest(unittest.TestCase):
 
         device_int = {"device": "cuda", "dtype": torch.int32}
         torch.manual_seed(61)
-        for dim, page_size in ((128, 32), (128, 64), (128, 128)):
+        for dim, page_size in ((128, 32), (128, 64), (128, 128), (256, 64), (256, 256)):
             length, rows, heads, kv_heads = 1193, 1024, 16, 2
             pages = (length + page_size - 1) // page_size
             q = torch.randn(rows, heads + 1, dim, device="cuda", dtype=torch.bfloat16)[

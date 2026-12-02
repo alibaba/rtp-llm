@@ -7,6 +7,27 @@ import torch
 import triton.language as tl
 
 
+def supports_bi_masked_fp8_decode(config) -> bool:
+    """SM103 Qwen3.5/3.6 35B expert geometry validated for masked FP8 GEMMs."""
+    if (
+        getattr(config, "batch_invariant", False) is not True
+        or config.ep_size != 1
+        or config.tp_size != 1
+    ):
+        return False
+    if (
+        config.model_config.model_type != "qwen35_moe"
+        or (config.expert_num, config.hidden_size, config.moe_inter_dim, config.moe_k)
+        != (256, 2048, 512, 8)
+    ):
+        return False
+
+    from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import is_deep_gemm_e8m0_used
+    from rtp_llm.models_py.utils.arch import get_sm
+
+    return get_sm() == (10, 3) and is_deep_gemm_e8m0_used()
+
+
 @dataclass(frozen=True)
 class DecodeCapabilities:
     alignment: bool
@@ -39,7 +60,7 @@ def decode_capabilities(
         # the generic alignment. Both expert GEMMs keep their fixed BI tiles.
         experts = weight.shape[0]
         aligned = (
-            model_type == "qwen_3_moe"
+            model_type in ("qwen_3_moe", "qwen35_moe")
             and cuda_bf16
             and 0 < experts <= 512
             and experts & (experts - 1) == 0

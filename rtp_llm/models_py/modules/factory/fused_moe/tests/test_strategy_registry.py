@@ -298,6 +298,19 @@ class StrategyRegistryDiagnosticsTest(unittest.TestCase):
 
         self.assertIs(registry.get_strategy(legacy_config), strategy)
 
+    def test_batch_invariant_strategies_allow_legacy_auto_selection(self):
+        fallback = SimpleNamespace(
+            can_handle=lambda config: True,
+            get_attributes=lambda: SimpleNamespace(calculate_priority=lambda: 7),
+        )
+        registry = StrategyRegistry()
+        registry.register(cuda_strategies.CudaNoQuantPureDPStrategy())
+        registry.register(fallback)
+        for quant_method in (None, "FP8_PER_BLOCK", "FP8_FP4"):
+            with self.subTest(quant_method=quant_method):
+                config = SimpleNamespace(moe_quant_method=quant_method)
+                self.assertIs(registry.get_strategy(config), fallback)
+
     def test_named_external_strategy_can_claim_explicit_request(self):
         class LegacyStrategy:
             strategy_name = "external_strategy"
@@ -538,6 +551,21 @@ class StrategyRegistryDiagnosticsTest(unittest.TestCase):
 
         self.assertNotIn(None, public_names)
         self.assertTrue(public_names.issubset(MOE_STRATEGY_CHOICES))
+
+    def test_bf16_pure_dp_strategy_requires_batch_invariant_selection(self):
+        strategy = cuda_strategies.CudaNoQuantPureDPStrategy()
+        self.assertNotIn(strategy.strategy_name, MOE_STRATEGY_CHOICES)
+        for enabled, requested in (
+            (False, "auto"),
+            (False, strategy.strategy_name),
+            (True, "auto"),
+        ):
+            with self.subTest(enabled=enabled, requested=requested):
+                config = _config(requested)
+                config.batch_invariant = enabled
+                with patch.object(strategy, "get_attributes") as get_attributes:
+                    self.assertFalse(strategy.can_handle(config))
+                    get_attributes.assert_not_called()
 
     def test_factory_uses_class_name_when_strategy_name_is_empty(self):
         class UnnamedStrategy:

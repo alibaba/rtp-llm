@@ -673,6 +673,7 @@ def _silu_and_mul_post_quant_packed_kernel(
     fp8_min,
     BLOCK_N: tl.constexpr,  # group_size (e.g., 128)
     NUM_STAGE: tl.constexpr,
+    PRESERVE_CONTIGUOUS_ROUNDING: tl.constexpr,
 ):
     """
     Fused SiLU-and-mul + FP8 quantization with UE8M0 scale packing.
@@ -739,18 +740,32 @@ def _silu_and_mul_post_quant_packed_kernel(
             )
 
             # SiLU activation
-            gate = gate / (1 + tl.exp(-gate))
-            gate = gate.to(input_ptr.dtype.element_ty)
-            gate_up = up * gate
+            if PRESERVE_CONTIGUOUS_ROUNDING:
+                # Match silu_and_mul's FP32 operations, with just one BF16 store.
+                gate_up = (
+                    ((gate * tl.sigmoid(gate)) * up).to(tl.bfloat16).to(tl.float32)
+                )
+            else:
+                gate = gate / (1 + tl.exp(-gate))
+                gate = gate.to(input_ptr.dtype.element_ty)
+                gate_up = up * gate
 
             # Compute scale with UE8M0 rounding (power of 2)
             _absmax = tl.maximum(tl.max(tl.abs(gate_up)), 1e-10)
-            output_s = _absmax / fp8_max
-            # Round to power of 2 (UE8M0 format requires this)
-            output_s = tl.exp2(tl.ceil(tl.log2(tl.abs(output_s))))
-
-            # Quantize to FP8
-            output_q = tl.clamp(gate_up / output_s, fp8_min, fp8_max).to(
+            if PRESERVE_CONTIGUOUS_ROUNDING:
+                # Same UE8M0 exponent and inverse as CUDA quantizer v2. Compute
+                # ceil(log2(amax / 448)) from the FP32 exponent and mantissa.
+                bits = (_absmax * (1.0 / 448.0)).to(tl.uint32, bitcast=True)
+                exp_bits = (bits >> 23) + ((bits & 0x7FFFFF) != 0).to(tl.uint32)
+                multiplier = ((254 - exp_bits) << 23).to(tl.float32, bitcast=True)
+                quantized = gate_up * multiplier
+            else:
+                output_s = _absmax / fp8_max
+                output_s = tl.exp2(tl.ceil(tl.log2(tl.abs(output_s))))
+                scale_bits = output_s.to(tl.int32, bitcast=True)
+                exp_bits = (scale_bits >> 23) & 0xFF
+                quantized = gate_up / output_s
+            output_q = tl.clamp(quantized, fp8_min, fp8_max).to(
                 output_ptr.dtype.element_ty
             )
 
@@ -761,15 +776,9 @@ def _silu_and_mul_post_quant_packed_kernel(
                 mask=mask,
             )
 
-            # Extract exponent from float32 scale for UE8M0 packing
-            # float32 format: 1 sign bit + 8 exponent bits + 23 mantissa bits
-            # We extract the 8 exponent bits by bitcasting to int32 and shifting
-            scale_bits = output_s.to(tl.int32, bitcast=True)
-            exp_bits = (scale_bits >> 23) & 0xFF
-
             # Pack this exponent into the appropriate byte position
             # Little endian: exp0 at bits[0:7], exp1 at bits[8:15], etc.
-            packed_scale = packed_scale | (exp_bits << (g * 8))
+            packed_scale = packed_scale | (exp_bits.to(tl.int32) << (g * 8))
 
         # Store packed scale (one int32 containing 4 UE8M0 exponents)
         tl.store(
@@ -1036,6 +1045,8 @@ def silu_and_mul_masked_post_quant_packed_fwd(
     output_scale: torch.Tensor,
     quant_group_size: int,
     masked_m: torch.Tensor,
+    *,
+    preserve_contiguous_rounding: bool = False,
 ):
     """
     Fused SiLU-and-mul + FP8 quantization with UE8M0 scale packing.
@@ -1070,7 +1081,9 @@ def silu_and_mul_masked_post_quant_packed_fwd(
 
     expert_num = len(masked_m)
 
-    if expert_num < 4:
+    if preserve_contiguous_rounding:
+        BLOCK_NUM_PER_EXPERT = 4
+    elif expert_num < 4:
         BLOCK_NUM_PER_EXPERT = 64
     else:
         BLOCK_NUM_PER_EXPERT = 32
@@ -1102,6 +1115,7 @@ def silu_and_mul_masked_post_quant_packed_fwd(
         fp8_min,
         BLOCK_N=BLOCK_N,
         NUM_STAGE=NUM_STAGES,
+        PRESERVE_CONTIGUOUS_ROUNDING=preserve_contiguous_rounding,
     )
     return
 

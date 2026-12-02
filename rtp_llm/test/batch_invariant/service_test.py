@@ -24,7 +24,7 @@ BLOCKER_STEPS = 64
 def read_vocab_size(checkpoint):
     with (checkpoint / "config.json").open(encoding="utf-8") as config_file:
         config = json.load(config_file)
-    vocab_size = config.get("vocab_size")
+    vocab_size = (config.get("text_config") or config).get("vocab_size")
     assert isinstance(vocab_size, int) and vocab_size > 0, (checkpoint, vocab_size)
     return vocab_size
 
@@ -273,6 +273,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--address", default="127.0.0.1:19481")
+    parser.add_argument(
+        "--peer-address",
+        help="Also compare the target on a second DP worker while the first decodes",
+    )
     parser.add_argument("--log-dir", type=Path, default=Path("logs"))
     parser.add_argument(
         "--page-size", type=int, default=64, help="Physical KV cache page size"
@@ -296,6 +300,8 @@ def main():
     chunk_size = max(2, 192 // args.page_size) * args.page_size
     target_length = chunk_size + 1
     long_length = target_length + 128
+    if args.peer_address == args.address:
+        parser.error("--peer-address must point to another DP worker")
     chunked = args.reference is not None and args.decode_graph != "unchunked"
     tokenizer = Tokenizer.from_file(str(args.checkpoint / "tokenizer.json"))
     vocab_size = read_vocab_size(args.checkpoint)
@@ -356,6 +362,21 @@ def main():
                 decode_steps=decode_steps,
             )
             compare(baseline, result, f"target {'first' if target_first else 'last'}")
+
+        if args.peer_address:
+            with grpc.insecure_channel(args.peer_address) as peer:
+                grpc.channel_ready_future(peer).result(timeout=600)
+                load = start_request(stub, long, 512)
+                try:
+                    next(load)
+                    target_call = start_request(
+                        RpcServiceStub(peer), target, len(fixed), measure=True
+                    )
+                    result = collect(target_call, len(fixed), vocab_size)
+                    assert load.is_active(), "peer load completed before the comparison"
+                    compare(baseline, result, "target on second DP worker")
+                finally:
+                    load.cancel()
 
 
 if __name__ == "__main__":

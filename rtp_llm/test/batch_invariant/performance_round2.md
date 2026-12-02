@@ -14,8 +14,20 @@
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Qwen3-8B | 1/1 | 128 × 2048 / 256 | 127 / 127 | 2149.01 → 2865.57 | +33.34% | 5962 → 4634 | 35.96 → 26.41 |
 | Qwen3-30B-A3B | 1/1 | 32 × 2048 / 256 | 31 / 31 | 1068.03 → 1201.10 | +12.46% | 3489 → 3058 | 16.05 → 14.51 |
+| Qwen3.6-35B-A3B BF16 | 1/1 | 32 × 2048 / 256 | 31 / 31 | 1074.72 → 1077.76 | +0.28% | 3208 → 3184 | 17.00 → 16.99 |
+| Qwen3.6-35B-A3B BF16 | 1/1 | 128 × 2048 / 256 | 35 / 35 | 1158.46 → 1188.95 | +2.63% | 11492 → 11316 | 20.94 → 20.15 |
+| Qwen3.6-35B-A3B block-FP8 | 1/1 | 32 × 2048 / 256 | 31 / 31 | 1054.88 → 1150.76 | +9.09% | 3030 → 2961 | 18.30 → 15.92 |
 
-Qwen3-8B 只应用 GQA 优化时测得 2160.51 tok/s，加入 dense MLP 调优后达到 2865.57 tok/s。
+Qwen3-8B 只应用 GQA 优化时测得 2160.51 tok/s，加入 dense MLP 调优后达到 2865.57 tok/s。Qwen3.6 BF16 的 32 并发短负载前后分别为 1072.82–1076.66 和 1069.77–1077.94 tok/s，三轮区间重叠。128 并发档按 16∶1 配置 full / linear KV 池，两侧实际 decode 峰值均为 35，三轮吞吐区间也有重叠。Qwen 的 FP8 行在同一 35B checkpoint 上显式启用 `FP8_PER_BLOCK`。
+
+### 64K / 128K 输入
+
+| 模型 | TP/EP | 并发 × 输入 / 输出 | 最大实际 decode batch 前 / 后 | 输出 tok/s 前 → 后 | 吞吐增益 | TTFT P50，ms 前 → 后 | TPOT P50，ms 前 → 后 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.6-35B-A3B BF16 | 1/1 | 16 × 65536 / 256 | 8 / 8 | 52.51 → 62.87 | +19.74% | 36881 → 30521 | 70.11 → 56.48 |
+| Qwen3.6-35B-A3B BF16 | 1/1 | 16 × 131072 / 256 | 8 / 8 | 21.73 → 29.32 | +34.94% | 92514 → 67781 | 160.25 → 121.11 |
+
+Qwen3.6 BF16 每侧测两轮，使用旧、新和新、旧的配对顺序，prefill chunk 为 2048。64K 输入的两次候选值为 63.48、62.26 tok/s，128K 为 29.21、29.43 tok/s。两组长度在四次正式服务测量中的逐请求输入和输出哈希均匹配。
 
 ## 算子测量
 
@@ -27,12 +39,14 @@ Qwen3-8B 只应用 GQA 优化时测得 2160.51 tok/s，加入 dense MLP 调优�
 
 ### Qwen 的 paged GQA
 
-大块 prefill 将共享一个 KV 头的相邻 Q 头打包，每次加载 K/V 后供两个头复用。128 维头显式保留原来先对两个连续 32-key 分片分别求和、再相加的 FP32 顺序。计时为 7 轮，每轮 4 次重放。
+大块 prefill 将共享一个 KV 头的相邻 Q 头打包，每次加载 K/V 后供两个头复用。128 维头显式保留原来先对两个连续 32-key 分片分别求和、再相加的 FP32 顺序。256 维头的小批量 decode 把互不重叠的 V 输出通道分给多个 CTA，保持每个输出通道遍历 KV 的顺序。计时为 7 轮，每轮 4 次重放。12 组测试均在更换页映射和上下文长度后逐位相同。[FlashAttention 的 PackGQA](https://github.com/Dao-AILab/flash-attention/blob/main/hopper/pack_gqa.h) · [Triton fused attention](https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html)
 
 | 本卡几何与阶段 | 64K，ms 前 → 后 | 128K，ms 前 → 后 |
 | --- | ---: | ---: |
 | Qwen3-8B，TP1，2048 行 prefill | 5.65 → 3.33 | 11.42 → 6.71 |
 | Qwen3-30B-A3B，TP1，2048 行 prefill | 5.46 → 3.30 | 11.35 → 6.64 |
+| Qwen3.6-35B-A3B，TP1，2048 行 prefill | 7.30 → 4.03 | 14.82 → 8.16 |
+| Qwen3.6-35B-A3B，TP1，16 请求 decode | 1.98 → 1.64 | 3.95 → 3.27 |
 
 Qwen3-8B、30B 两份 checkpoint 的原始上下文上限均为 40,960。这两行按实际头数构造长 KV 缓存，用于测量算子本身。实际服务负载见整模表。用同目录的 `qwen_attention_benchmark.py --baseline <旧 batch_invariant.py> --candidate <新 batch_invariant.py>` 可复现此表。`attention_test.py` 另外覆盖 1024 行 prefill 与短分块，以及 1、16、17 请求 decode 分发边界的逐位对照。
 
@@ -43,8 +57,14 @@ Qwen3-8B、30B 两份 checkpoint 的原始上下文上限均为 40,960。这两�
 | 专家分片，2048 个输入 token | 本卡 ms 前 → 后 | 加速倍数 |
 | --- | ---: | ---: |
 | Qwen3-30B，TP1/EP1 | 1.348 → 0.788 | 1.71× |
+| Qwen3.6-35B，TP1/EP1 | 1.112 → 0.821 | 1.35× |
+| Qwen3.6-35B，DP4/EP4 | 0.953 → 0.520 | 1.83× |
 
 表中为本地专家性能，跨卡通信计入整模表。
+
+### Qwen3.6-35B 的 block-FP8 专家
+
+在 16–32 行、支持的 SM103 专家几何和 CUDA Graph 路径上使用 DeepGEMM 的 masked grouped GEMM，按各专家实际获分配的行数计算。融合激活和后量化时，保留 contiguous 路径的 BF16 舍入点。最终测量包括 router 输入量化、两次专家投影和聚合。32 行随机路由从 214.49 降到 162.58 µs（−24.2%），集中路由从 168.37 降到 101.42 µs（−39.8%）。16 行随机路由为 141.99 → 132.26 µs（−6.9%）。小批量有代价，1 行为 43.78 → 44.06 µs（+0.6%），8 行为 89.49 → 94.44 µs（+5.5%）。计时为 9 轮，每轮 12 次重放。逐位对照包含两次专家投影、量化值、打包的 scale 和聚合输出。额外修正了极小输入在旧版两种输入量化内核中使用不同缩放下限的问题。对同一组量级约为 2⁻³⁵ 的输入，旧版在 1 行和 2048 行之间有 2048 个 FP8 字节和 4 个打包 scale 不同，修复后两项差异均为零。[DeepGEMM masked grouped GEMM](https://github.com/deepseek-ai/DeepGEMM#grouped-gemms-masked-layout)
 
 ## 复现算子对照
 
@@ -55,4 +75,5 @@ tests=rtp_llm/test/batch_invariant
 python -m rtp_llm.test.batch_invariant.qwen_linear_benchmark --baseline "$OLD_GQA" --mlp-only
 python -m rtp_llm.test.batch_invariant.qwen_moe_benchmark --prefill
 python "$tests/qwen_attention_benchmark.py" --baseline "$OLD_GQA" --candidate rtp_llm/models_py/determinism/batch_invariant.py
+python -m rtp_llm.test.batch_invariant.qwen_fp8_moe_benchmark --profile
 ```

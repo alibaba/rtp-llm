@@ -1100,7 +1100,9 @@ def all_gather(tensor: torch.Tensor, group: Group) -> torch.Tensor:
     # return torch.cat(tensor_list, dim=0)
 
 
-def reduce_scatter(input_tensor: torch.Tensor, group: Group) -> torch.Tensor:
+def reduce_scatter(
+    input_tensor: torch.Tensor, group: Group, *, batch_invariant: bool = False
+) -> torch.Tensor:
     """Reduce-scatter a tensor across all ranks in the group.
 
     Reduces (sums) the input tensor across all ranks and scatters the result
@@ -1110,6 +1112,7 @@ def reduce_scatter(input_tensor: torch.Tensor, group: Group) -> torch.Tensor:
         input_tensor: Full-size tensor to reduce-scatter
             (shape: [world_size * chunk_size] + remaining_dims)
         group: Process group to use
+        batch_invariant: Sum BF16 expert outputs in ascending group-rank order.
 
     Returns:
         Scattered chunk of the reduced tensor for this rank
@@ -1127,6 +1130,23 @@ def reduce_scatter(input_tensor: torch.Tensor, group: Group) -> torch.Tensor:
         device=input_tensor.device,
         dtype=input_tensor.dtype,
     )
+    if batch_invariant and input_tensor.dtype == torch.bfloat16:
+        if world_size == 1:
+            return output_tensor.copy_(input_tensor)
+        if output_tensor.numel() == 0:
+            return output_tensor
+        from rtp_llm.models_py.triton_kernels.peer_all_reduce import sum_gathered_ranks
+
+        # Gather the contributions to this EP shard in source-rank order.
+        with torch.cuda.device_of(input_tensor):
+            contributions = torch.empty_like(
+                input_tensor, memory_format=torch.contiguous_format
+            )
+            torch.distributed.all_to_all_single(
+                contributions, input_tensor.contiguous(), group=process_group
+            )
+            sum_gathered_ranks(contributions, output_tensor, world_size)
+        return output_tensor
     torch.distributed.reduce_scatter_tensor(
         output_tensor,
         input_tensor,

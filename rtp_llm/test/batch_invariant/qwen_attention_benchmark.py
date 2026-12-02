@@ -95,9 +95,11 @@ def main():
         load_attention(args.baseline, "qwen_attention_before"),
         load_attention(args.candidate, "qwen_attention_after"),
     ]
-    for geometry in ((32, 8, 128), (32, 4, 128)):
+    for geometry in ((32, 8, 128), (32, 4, 128), (16, 2, 256)):
         for length in (65536, 131072):
             compare(functions, geometry, length, 2048, 1, args.rounds, args.replays)
+            if geometry[2] == 256:
+                compare(functions, geometry, length, 1, 16, args.rounds, args.replays)
 
 
 if __name__ == "__main__":

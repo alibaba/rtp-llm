@@ -24,6 +24,9 @@ from rtp_llm.models_py.modules.factory.fused_moe.defs.quant_config import (
     FusedMoEQuantConfig,
 )
 from rtp_llm.models_py.modules.factory.fused_moe.defs.type import RouterType
+from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.decode_capabilities import (
+    supports_bi_masked_fp8_decode,
+)
 from rtp_llm.models_py.modules.factory.fused_moe.utils.config_resolver import (
     MoeConfigResolver,
 )
@@ -199,6 +202,7 @@ class PureTpRouterFp8PerBlock(PureTpRouterBase):
         quant_config: FusedMoEQuantConfig,
     ):
         super().__init__(config, quant_config, do_recompute_topk=True)
+        self._use_v2_quant = supports_bi_masked_fp8_decode(config)
 
     @classmethod
     def check_conditions(cls, checker: Any, config: MoEConfigAdapter) -> None:
@@ -219,6 +223,7 @@ class PureTpRouterFp8PerBlock(PureTpRouterBase):
                 column_major_scales=True,
                 scale_tma_aligned=True,
                 scale_ue8m0=True,
+                prefer_v2=self._use_v2_quant,
             )
         else:
             from rtp_llm.ops.compute_ops import trt_fp8_quantize_128

@@ -21,6 +21,7 @@ from rtp_llm.models_py.determinism import batch_invariant
 SHAPES = {
     "Qwen3-8B/TP1": ((151936, 4096), (6144, 4096), (4096, 4096)),
     "Qwen3-30B-A3B/TP1": ((151936, 2048), (5120, 2048), (2048, 4096)),
+    "Qwen3.6-35B-A3B/TP1": ((248320, 2048), (5120, 2048), (2048, 4096)),
 }
 
 

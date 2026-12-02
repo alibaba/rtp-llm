@@ -1,8 +1,11 @@
 """CUDA strategy tests"""
 
 import unittest
+from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import MagicMock, patch
+
+import torch
 
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.quant_config import (
@@ -273,6 +276,60 @@ class TestCudaNoQuantSingleGpuStrategy(unittest.TestCase):
 class TestCudaFp8PerBlockNoDPStrategy(unittest.TestCase):
     """Test CUDA FP8 PerBlock single GPU strategy"""
 
+    def test_legacy_fp8_config_keeps_router_quantization_and_eager_dispatch(self):
+        from rtp_llm.models_py.modules.factory.fused_moe.defs.quant_config import (
+            FusedMoEQuantConfig,
+        )
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.deepgemm_hybrid_executor import (
+            DeepGemmHybridExecutor,
+        )
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers import (
+            pure_tp_router,
+        )
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.pure_dp_router import (
+            PureDpRouterFp8PerBlock,
+        )
+        from rtp_llm.utils.model_weight import W
+
+        config = create_moe_config_adapter(
+            model_config=create_model_config_with_fp8_block_quant(),
+            parallelism_config=create_parallelism_config(
+                ep_size=1, tp_size=1, dp_size=1
+            ),
+            moe_config=create_moe_config(use_all_gather=True),
+            enable_cuda_graph=False,
+        )
+        del config.batch_invariant
+        config.expert_num = 4
+        config.masked_max_token_num = 8
+        quant = FusedMoEQuantConfig(quant_dtype=torch.float8_e4m3fn)
+        router = pure_tp_router.PureTpRouterFp8PerBlock(config, quant)
+        with patch.object(
+            pure_tp_router, "is_deep_gemm_e8m0_used", return_value=True
+        ), patch.object(pure_tp_router, "sgl_per_token_group_quant_fp8") as quantize:
+            router._do_quant(torch.empty(1, 128))
+            self.assertFalse(quantize.call_args.kwargs.get("prefer_v2", False))
+        dp = PureDpRouterFp8PerBlock(config, quant)
+        self.assertFalse(dp._graph_inputs_are_padded)
+
+        # Only dispatch is exercised. No expert weights are read by either mock.
+        weights = {
+            W.moe_w1: torch.empty(4, 256, 128),
+            W.moe_w2: torch.empty(4, 128, 128),
+            W.moe_s1: None,
+            W.moe_s2: None,
+        }
+        executor = DeepGemmHybridExecutor(config, quant, weights)
+        for rows, expected in ((1, "masked"), (8, "masked"), (9, "contiguous")):
+            with self.subTest(rows=rows), patch.object(
+                executor, "execute_masked", return_value="masked"
+            ), patch.object(executor, "execute_contiguous", return_value="contiguous"):
+                payload = SimpleNamespace(expert_x=torch.empty(rows, 128))
+                self.assertEqual(
+                    executor.execute(payload, "SiGLU", None, None, False, None),
+                    expected,
+                )
+
     @patch("rtp_llm.models_py.kernels.cuda.deepgemm_wrapper.has_deep_gemm")
     def test_can_handle_single_gpu(self, mock_has_deep_gemm: Any) -> None:
         """Test single GPU case"""
@@ -334,6 +391,10 @@ class TestCudaFp8PerBlockNoDPStrategy(unittest.TestCase):
         mock_get_sm.return_value = (9, 0)
         self.assertFalse(strategy.can_handle(config))
         mock_get_sm.return_value = (10, 0)
+        self.assertFalse(strategy.can_handle(config))
+        mock_get_sm.return_value = (10, 3)
+        self.assertFalse(strategy.can_handle(config))
+        del config.batch_invariant  # Configs supplied by pre-BI callers.
         self.assertFalse(strategy.can_handle(config))
         mock_get_sm.return_value = (12, 0)
         self.assertTrue(strategy.can_handle(config))

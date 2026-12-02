@@ -178,11 +178,11 @@ def _advance_pingpong_peer_barrier(
 def _fixed_rank_sum(
     gathered, output, count, WORLD_SIZE: tl.constexpr, BLOCK: tl.constexpr
 ):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     live = offsets < count
     acc = tl.full((BLOCK,), 0, tl.float32)
     for rank in tl.static_range(WORLD_SIZE):
-        values = tl.load(gathered + rank * count + offsets, live, other=0)
+        values = tl.load(gathered + rank * count.to(tl.int64) + offsets, live, other=0)
         acc += values.to(tl.float32)
     tl.store(output + offsets, acc, live)
 
