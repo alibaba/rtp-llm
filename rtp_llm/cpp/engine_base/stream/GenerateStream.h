@@ -861,6 +861,31 @@ public:
     const NormalAsyncDeviceState& getNormalAsyncDeviceState() const {
         return normal_async_state_;
     }
+    // The engram window is validated by callers that know has_engram, because
+    // the stream itself does not carry that configuration.
+    static bool hasNormalAsyncDeviceState(const NormalAsyncDeviceState& state) {
+        return state.last_sample_token_gpu.defined() && state.last_sample_token_gpu.is_cuda()
+               && state.next_seq_len_gpu.defined() && state.next_seq_len_gpu.is_cuda() && state.next_real_seq_len > 0;
+    }
+    bool hasNormalAsyncDeviceState() const {
+        return hasNormalAsyncDeviceState(normal_async_state_);
+    }
+    // Host seqLength() belongs to the bookkeeping worker while a dispatch is in
+    // flight. Prefer the publish-time bound of whichever device snapshot covers
+    // this stream, and fall back to the authoritative host length once the
+    // worker retires.
+    int asyncSafeSeqLength() const {
+        if (hasPendingAsyncBookkeeping()) {
+            const auto mtp_state = getMtpAsyncDeviceState();
+            if (hasMtpCacheSnapshot(mtp_state) && mtp_state.next_seq_len_upper_bound > 0) {
+                return mtp_state.next_seq_len_upper_bound;
+            }
+            if (hasNormalAsyncDeviceState(normal_async_state_)) {
+                return normal_async_state_.next_real_seq_len;
+            }
+        }
+        return seqLength();
+    }
     void markGrpcNormalDeviceStatePending() {
         grpc_normal_device_state_pending_->store(true, std::memory_order_release);
     }
