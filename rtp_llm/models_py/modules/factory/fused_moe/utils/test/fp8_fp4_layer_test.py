@@ -39,7 +39,7 @@ class DeepSeekBatchInvariantMXFP4Test(unittest.TestCase):
             max_tokens_per_rank=32,
             moe_strategy="auto",
             batch_invariant=True,
-            model_type="deepseek_v4",
+            model_type="deepseek_v41",
             moe_w1_layout="gate_up",
         )
         return Fp8Fp4MoeRuntimeConfig(**(options | overrides))
@@ -99,6 +99,7 @@ class DeepSeekBatchInvariantMXFP4Test(unittest.TestCase):
             BlockFp8Linear,
             mxfp4_linear,
         )
+        from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear
 
         device = torch.device("cuda")
         x = torch.tensor([1, 2], dtype=torch.bfloat16, device=device).repeat(1, 64)
@@ -123,8 +124,19 @@ class DeepSeekBatchInvariantMXFP4Test(unittest.TestCase):
             self.assertTrue(torch.equal(output[0], expected))
 
         weight = torch.ones(65, 128, device=device).to(torch.float8_e4m3fn)
+        exponents = scales[:3].clone()
+        exponents[1] += 1
+        mxfp8 = V41MXFP8Linear(
+            weight, exponents.view(torch.float8_e8m0fnu), batch_invariant=True
+        )
+        # Each K group contributes 16*(1+2). The middle N group doubles its scales.
+        expected = torch.full(
+            (1, 65), 48 * (0.25 + 1 + 2 + 4), dtype=x.dtype, device=device
+        )
+        expected[:, 32:64] *= 2
+        self.assertTrue(torch.equal(mxfp8(x), expected))
         fp8 = BlockFp8Linear(weight, torch.ones(1, 1, device=device))
-        self.assertTrue(torch.equal(fp8(x), torch.full((1, 65), 192, device=device, dtype=x.dtype)))
+        self.assertTrue(torch.equal(fp8(x), torch.full_like(expected, 192)))
 
     def test_native_experts_match_sparse_reference_across_permuted_rows(self):
         if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
@@ -169,58 +181,60 @@ class DeepSeekBatchInvariantMXFP4Test(unittest.TestCase):
         }
         ids = torch.tensor([1, 0], device=device, dtype=torch.int32).repeat(rows, 1)
         routing = torch.tensor([0.375, 0.625], device=device).repeat(rows, 1)
-        config = self._config(
-            ep_size=1,
-            ep_rank=0,
-            tp_size=1,
-            tp_rank=0,
-            world_size=1,
-            world_rank=0,
-            expert_num=experts,
-            model_type="deepseek_v4",
-        )
-        moe = FusedMoeFactory().create_fused_moe(config, weights)
-        result = moe(hidden, routing, ids, activation="silu")
-        self.assertTrue(moe.fused_experts.tile["native_mxfp4_unpack"])
-        with patch.dict(
-            moe.fused_experts.tile,
-            native_mxfp4_unpack=False,
-            BLOCK_SIZE_N=64,
-            num_warps=4,
-        ):
-            reference = moe(hidden, routing, ids, activation="silu")
-        self.assertTrue(
-            torch.equal(result.view(torch.int16), reference.view(torch.int16))
-        )
-        index = torch.tensor([18, 2, 9], device=device)
-        subset = moe(
-            hidden[index], routing[index], ids[index], activation="silu"
-        )
-        self.assertTrue(torch.equal(subset, result[index]))
-        # Apply each expert separately to one token. Include checkpoint gate/up
-        # order, clamping, per-slot weighting and BF16 rounding of each route.
-        routes = []
-        for slot, expert in enumerate((1, 0)):
-            gate_up = mxfp4_linear(
-                hidden[:1],
-                weights[W.moe_w1][expert],
-                weights[W.moe_s1][expert],
-                group_size=128,
-            ).float()
-            gate, up = gate_up.chunk(2, dim=-1)
-            activated = torch.nn.functional.silu(gate.clamp(max=5)) * up.clamp(
-                -5, 5
-            )
-            down = mxfp4_linear(
-                activated.bfloat16(),
-                weights[W.moe_w2][expert],
-                weights[W.moe_s2][expert],
-                group_size=128,
-                out_dtype=torch.float32,
-            )
-            routes.append((down * routing[0, slot]).bfloat16().float())
-        expected = (routes[0] + routes[1]).bfloat16()
-        torch.testing.assert_close(result[:1], expected, atol=2e-3, rtol=0.015)
+        for model_type, group_size in (("deepseek_v4", 128), ("deepseek_v41", 32)):
+            with self.subTest(model_type=model_type):
+                config = self._config(
+                    ep_size=1,
+                    ep_rank=0,
+                    tp_size=1,
+                    tp_rank=0,
+                    world_size=1,
+                    world_rank=0,
+                    expert_num=experts,
+                    model_type=model_type,
+                )
+                moe = FusedMoeFactory().create_fused_moe(config, weights)
+                result = moe(hidden, routing, ids, activation="silu")
+                self.assertTrue(moe.fused_experts.tile["native_mxfp4_unpack"])
+                with patch.dict(
+                    moe.fused_experts.tile,
+                    native_mxfp4_unpack=False,
+                    BLOCK_SIZE_N=64,
+                    num_warps=4,
+                ):
+                    reference = moe(hidden, routing, ids, activation="silu")
+                self.assertTrue(
+                    torch.equal(result.view(torch.int16), reference.view(torch.int16))
+                )
+                index = torch.tensor([18, 2, 9], device=device)
+                subset = moe(
+                    hidden[index], routing[index], ids[index], activation="silu"
+                )
+                self.assertTrue(torch.equal(subset, result[index]))
+                # Apply each expert separately to one token. Include checkpoint gate/up
+                # order, clamping, per-slot weighting and BF16 rounding of each route.
+                routes = []
+                for slot, expert in enumerate((1, 0)):
+                    gate_up = mxfp4_linear(
+                        hidden[:1],
+                        weights[W.moe_w1][expert],
+                        weights[W.moe_s1][expert],
+                        group_size=group_size,
+                    ).float()
+                    gate, up = gate_up.chunk(2, dim=-1)
+                    activated = torch.nn.functional.silu(gate.clamp(max=5)) * up.clamp(
+                        -5, 5
+                    )
+                    down = mxfp4_linear(
+                        activated.bfloat16(),
+                        weights[W.moe_w2][expert],
+                        weights[W.moe_s2][expert],
+                        group_size=group_size,
+                        out_dtype=torch.float32,
+                    )
+                    routes.append((down * routing[0, slot]).bfloat16().float())
+                expected = (routes[0] + routes[1]).bfloat16()
+                torch.testing.assert_close(result[:1], expected, atol=2e-3, rtol=0.015)
 
 
 class _FakeGate:

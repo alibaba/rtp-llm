@@ -16,6 +16,7 @@ selects the regular execution path.
 | Qwen3.6-35B-A3B | `qwen35_moe` | 1/1/1, 1/4/4 | BF16, `FP8_PER_BLOCK` | Eager or decode CUDA Graph |
 | Qwen3.5-397B-A17B | `qwen35_moe` | 4/1/1, 4/1/4 | BF16, `FP8_PER_BLOCK` | Eager or decode CUDA Graph |
 | DeepSeek-V4-Flash | `deepseek_v4` | 2/1/2 | Native FP8 projections and FP4 routed experts | Eager or decode CUDA Graph |
+| DeepSeek-V4.1-Flash (text) | `deepseek_v41` | 4/1/4 | Native MXFP8 projections and FP4 routed experts | Eager or decode CUDA Graph |
 
 The L20D reports include operator timings, end-to-end throughput and observed
 decode batch sizes. See the [64K/128K and operator measurements](performance_round2.md)
@@ -147,18 +148,21 @@ done
 
 For DeepSeek, use the release checkpoint with BF16 activations and leave
 `--moe_strategy auto`. Enable `--fp8_kv_cache 1`. Set
-`--seq_size_per_block 256 --kernel_seq_size_per_block 128` for V4.
+`--seq_size_per_block 256 --kernel_seq_size_per_block 128` for V4, or
+`--seq_size_per_block 128 --kernel_seq_size_per_block 128` for V4.1.
 Use single-node PDFUSION with `TP_SIZE=EP_SIZE=WORLD_SIZE=LOCAL_WORLD_SIZE`
-and `DP_SIZE=PP_SIZE=1`. V4-Flash supports eager prefill and
+and `DP_SIZE=PP_SIZE=1`. Both Flash checkpoints support eager prefill and
 pure decode CUDA Graph replay. The performance report includes measurements with
 decode graphs enabled.
 Keep context parallelism, speculative decoding and cache reuse disabled.
+For V4.1, leave `DSV41_CED` and
+`DSV41_SWA_BOUNDED_REPLAY` at zero.
 
 Use `--max_seq_len 4096` and pass `--target-length 2305` to both service
 comparisons. Save the solo reference with `--prefill_chunk_size 0`, then use
 `--prefill_chunk_size 2304` for the chunked comparison. This target crosses
 the V4 CSA top-512 cutoff after 4:1 compression and paged-cache boundaries
-on V4-Flash. `deepseek_attention_test.py` contains the lower-level
+on both models. `deepseek_attention_test.py` contains the lower-level
 comparisons for sparse attention and paged indexing.
 
 The Linear and Attention factories select the fixed-order implementations

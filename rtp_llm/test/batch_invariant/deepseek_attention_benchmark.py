@@ -18,6 +18,12 @@ import torch
 from rtp_llm.models_py.modules.dsv4.fp8._swa_kv_insert_triton import (
     quantize_and_insert_k_cache,
 )
+from rtp_llm.models_py.modules.dsv41.fp8._v41_fp4_triton import (
+    quantize_and_insert_k_cache_fp4,
+)
+from rtp_llm.models_py.modules.dsv41.fp8._v41_swa_triton import (
+    quantize_and_insert_swa_k_cache,
+)
 
 
 def load_module(name, path):
@@ -190,6 +196,15 @@ if __name__ == "__main__":
             584,
             quantize_and_insert_k_cache,
             quantize_and_insert_k_cache,
+        ),
+        (
+            "V4.1-Flash-TP4",
+            16,
+            2,
+            528,
+            288,
+            quantize_and_insert_swa_k_cache,
+            quantize_and_insert_k_cache_fp4,
         ),
     ]
     for context in (65536, 131072):

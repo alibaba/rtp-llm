@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 
 import torch
 
@@ -18,6 +19,12 @@ from rtp_llm.models_py.modules.dsv4.fp8.decode.fp8_sparse_attn_decode_op import 
 from rtp_llm.models_py.modules.dsv4.fp8.decode.paged_topk_translator import (
     translate_local_to_global_slots,
 )
+from rtp_llm.models_py.modules.dsv41.fp8 import _v41_fp4_triton, _v41_swa_triton
+from rtp_llm.models_py.modules.dsv41.fp8._v41_batch_invariant_indexer import score_paged
+from rtp_llm.models_py.modules.dsv41.fp8.attention_v41 import (
+    INDEXER_KV,
+    AttentionV41FP8,
+)
 from rtp_llm.models_py.triton_kernels.legacy_fp8_indexer_score import (
     packed_fp8_paged_mqa_topk,
 )
@@ -32,6 +39,12 @@ _CUDA = (
 @unittest.skipUnless(_CUDA, "requires NVIDIA SM89+")
 class BatchInvariantIndexedAttentionTest(unittest.TestCase):
     def test_prefill_and_dual_pool_decode(self):
+        self._run_dual_pool(v41=False)
+
+    def test_v41_prefill_and_dual_pool_decode(self):
+        self._run_dual_pool(v41=True)
+
+    def _run_dual_pool(self, *, v41):
         torch.manual_seed(314159)
         device, dtype = "cuda", torch.bfloat16
         heads = 18
@@ -43,11 +56,19 @@ class BatchInvariantIndexedAttentionTest(unittest.TestCase):
         sink = torch.randn(heads, device=device)
 
         slots = torch.arange(swa.size(0), device=device, dtype=torch.int64)
-        swa_pool = torch.empty((2, 32, 584), dtype=torch.uint8, device=device)
-        cmp_pool = torch.empty((4, 16, 584), dtype=torch.uint8, device=device)
-        quantize_and_insert_k_cache(swa, swa_pool, slots)
-        quantize_and_insert_k_cache(cmp, cmp_pool, slots)
-        swa, cmp = roundtrip_swa_kv(swa), roundtrip_swa_kv(cmp)
+        if v41:
+            swa_pool = torch.empty((2, 32, 528), dtype=torch.uint8, device=device)
+            cmp_pool = torch.empty((4, 16, 288), dtype=torch.uint8, device=device)
+            _v41_swa_triton.quantize_and_insert_swa_k_cache(swa, swa_pool, slots)
+            _v41_fp4_triton.quantize_and_insert_k_cache_fp4(cmp, cmp_pool, slots)
+            swa = _v41_swa_triton.roundtrip_swa_kv(swa)
+            cmp = _v41_fp4_triton.dequantize_k_cache_slots_fp4(cmp_pool, slots)
+        else:
+            swa_pool = torch.empty((2, 32, 584), dtype=torch.uint8, device=device)
+            cmp_pool = torch.empty((4, 16, 584), dtype=torch.uint8, device=device)
+            quantize_and_insert_k_cache(swa, swa_pool, slots)
+            quantize_and_insert_k_cache(cmp, cmp_pool, slots)
+            swa, cmp = roundtrip_swa_kv(swa), roundtrip_swa_kv(cmp)
 
         swa_indices = torch.full((requests, 40), -1, device=device, dtype=torch.int32)
         cmp_indices = torch.full((requests, 36), -1, device=device, dtype=torch.int32)
@@ -167,59 +188,125 @@ class BatchInvariantIndexedAttentionTest(unittest.TestCase):
         )
         op = SparseAttnV4DecodeFp8Op(heads, dims, dims**-0.5, batch_invariant=True)
 
-        swa_pool = torch.zeros(
-            (requests * 4 + 1, window, 584),
-            device=device,
-            dtype=torch.uint8,
-        )
-        cmp_pool = torch.zeros(
-            (6, 16, 584), device=device, dtype=torch.uint8
-        )
-        quantize_and_insert_k_cache(
-            swa[swa_indices[valid]], swa_pool, slots[valid].long()
-        )
-        dense_swa = roundtrip_swa_kv(swa)
-        quantize_and_insert_k_cache(cmp, cmp_pool, cmp_slots)
-        dense_cmp = roundtrip_swa_kv(cmp)
-        prefill = indexed_attention(
-            query, dense_swa[:, None], indices, lengths, sink, dims**-0.5
-        )[rows]
-        decode = op.forward(
-            q[:, None],
-            swa_pool,
-            sink,
-            slots[:, None],
-            None,
-            topk_length=swa_lengths,
-        )[:, 0]
-        self.assertTrue(
-            torch.equal(prefill.view(torch.uint8), decode.view(torch.uint8))
-        )
+        for v41 in (False, True):
+            with self.subTest(v41=v41):
+                swa_pool = torch.zeros(
+                    (requests * 4 + 1, window, 528 if v41 else 584),
+                    device=device,
+                    dtype=torch.uint8,
+                )
+                cmp_pool = torch.zeros(
+                    (6, 16, 288 if v41 else 584), device=device, dtype=torch.uint8
+                )
+                if v41:
+                    _v41_swa_triton.quantize_and_insert_swa_k_cache(
+                        swa[swa_indices[valid]], swa_pool, slots[valid].long()
+                    )
+                    dense_swa = _v41_swa_triton.roundtrip_swa_kv(swa)
+                    _v41_fp4_triton.quantize_and_insert_k_cache_fp4(
+                        cmp, cmp_pool, cmp_slots
+                    )
+                    dense_cmp = _v41_fp4_triton.dequantize_k_cache_slots_fp4(
+                        cmp_pool, cmp_slots
+                    )
+                else:
+                    quantize_and_insert_k_cache(
+                        swa[swa_indices[valid]], swa_pool, slots[valid].long()
+                    )
+                    dense_swa = roundtrip_swa_kv(swa)
+                    quantize_and_insert_k_cache(cmp, cmp_pool, cmp_slots)
+                    dense_cmp = roundtrip_swa_kv(cmp)
+                prefill = indexed_attention(
+                    query, dense_swa[:, None], indices, lengths, sink, dims**-0.5
+                )[rows]
+                decode = op.forward(
+                    q[:, None],
+                    swa_pool,
+                    sink,
+                    slots[:, None],
+                    None,
+                    topk_length=swa_lengths,
+                )[:, 0]
+                self.assertTrue(
+                    torch.equal(prefill.view(torch.uint8), decode.view(torch.uint8))
+                )
 
-        prefill = indexed_attention(
-            q,
-            torch.cat((dense_swa, dense_cmp))[:, None],
-            prefill_indices,
-            swa_lengths + cmp_lengths,
-            sink,
-            dims**-0.5,
+                prefill = indexed_attention(
+                    q,
+                    torch.cat((dense_swa, dense_cmp))[:, None],
+                    prefill_indices,
+                    swa_lengths + cmp_lengths,
+                    sink,
+                    dims**-0.5,
+                )
+                decode = op.forward(
+                    q.flip(0)[:, None],
+                    swa_pool,
+                    sink,
+                    slots.flip(0)[:, None],
+                    None,
+                    topk_length=swa_lengths.flip(0),
+                    extra_k_cache=cmp_pool,
+                    extra_topk_idxs=cmp_indices.flip(0)[:, None],
+                    extra_topk_length=cmp_lengths.flip(0),
+                )[:, 0]
+                self.assertTrue(
+                    torch.equal(
+                        prefill.flip(0).view(torch.uint8), decode.view(torch.uint8)
+                    )
+                )
+
+    def test_v41_fp4_indexer_half_pages(self):
+        torch.manual_seed(13)
+        device, dtype = "cuda", torch.bfloat16
+        heads, rows, logical, physical, head_dim = 32, 9, 16, 32, 128
+        key0 = torch.randn((logical * 2, head_dim), dtype=dtype, device=device)
+        key1 = torch.randn_like(key0)
+        query = torch.randn((rows, heads, head_dim), dtype=dtype, device=device)
+        weights = torch.randn((rows, heads), device=device)
+        pages = torch.tensor([[4, 1], [3, 2]], dtype=torch.int32, device=device)
+        pool = torch.empty((5, physical, 68), dtype=torch.uint8, device=device)
+        offsets = torch.arange(logical, device=device)
+        for keys, table in zip((key0, key1), pages):
+            slots = (table[:, None] * physical + offsets).reshape(-1)
+            _v41_fp4_triton.quantize_indexer_k_fp4(keys, slots, pool)
+        q, q_scale = _v41_fp4_triton.quantize_rows_fp4(query)
+        lengths = torch.tensor([31, 17, 2, 6, 5, 16, 28, 9, 8], device=device)
+        requests = torch.arange(rows, device=device) % 2
+        score = score_paged(
+            q, q_scale, weights, pool, pages, lengths, requests, logical
         )
-        decode = op.forward(
-            q.flip(0)[:, None],
-            swa_pool,
-            sink,
-            slots.flip(0)[:, None],
-            None,
-            topk_length=swa_lengths.flip(0),
-            extra_k_cache=cmp_pool,
-            extra_topk_idxs=cmp_indices.flip(0)[:, None],
-            extra_topk_length=cmp_lengths.flip(0),
-        )[:, 0]
+        order = torch.arange(rows - 1, -1, -1, device=device)
+        mixed = score_paged(
+            q[order],
+            q_scale[order],
+            weights[order],
+            pool,
+            pages.flip(0),
+            lengths[order],
+            1 - requests[order],
+            logical,
+        )
         self.assertTrue(
-            torch.equal(
-                prefill.flip(0).view(torch.uint8), decode.view(torch.uint8)
-            )
+            torch.equal(score[order].view(torch.uint8), mixed.view(torch.uint8))
         )
+        for row in range(rows):
+            single = score_paged(
+                q[row : row + 1],
+                q_scale[row : row + 1],
+                weights[row : row + 1],
+                pool,
+                pages,
+                lengths[row : row + 1],
+                requests[row : row + 1],
+                logical,
+            )
+            self.assertTrue(
+                torch.equal(
+                    score[row : row + 1].view(torch.uint8), single.view(torch.uint8)
+                )
+            )
+            self.assertTrue(torch.isneginf(score[row, lengths[row] :]).all().item())
 
     def test_v4_fp8_indexer_ties_and_padding(self):
         device = "cuda"
@@ -266,6 +353,50 @@ class BatchInvariantIndexedAttentionTest(unittest.TestCase):
             rows = slice(row, row + 1)
             self.assertTrue(torch.equal(select(rows), expected[rows]))
 
+    def test_v41_index_source_and_consumer_skip_unallocated_pages(self):
+        device, dtype = "cuda", torch.bfloat16
+        heads, dim = 16, 128
+        pool = torch.zeros(3, 4, 68, dtype=torch.uint8, device=device)
+        pages = torch.tensor([[0, 1, 2], [1, 2, 0]], dtype=torch.int32, device=device)
+        positions = torch.tensor([5, 11], device=device)
+        requests = torch.arange(2, device=device)
+        query = torch.zeros(2, heads, dim, dtype=dtype, device=device)
+        x = torch.zeros(2, dim, dtype=dtype, device=device)
+        shared = {}
+        source = SimpleNamespace(
+            _source_pool=lambda region: pool,
+            _block_tables_by_type={INDEXER_KV: pages},
+            _kv_cache=SimpleNamespace(get_kernel_seq_size_per_block=lambda region: 4),
+            compress_ratio=2,
+            _lin=lambda weight, qr: qr.clone(),
+            index_wq=None,
+            index_n_heads=heads,
+            index_head_dim=dim,
+            rope_head_dim=64,
+            freqs_cis=torch.ones(12, 32, dtype=torch.complex64, device=device),
+            index_weights=torch.zeros(heads, dim, dtype=dtype, device=device),
+            _shared_attention=shared,
+            v41_config={
+                "candidate_source_layer_id": 0,
+                "candidate_topk_blocks": 1,
+                "candidate_block_size": 2,
+            },
+            layer_id=0,
+            index_topk=4,
+        )
+        select = AttentionV41FP8._select_indices_batch_invariant
+        self.assertEqual(
+            select(source, x, query, positions, requests).tolist(),
+            [[2, -1, -1, -1], [0, 1, 2, 3]],
+        )
+        self.assertEqual(shared["candidates"].tolist(), [[1], [1]])
+        source.layer_id = 1
+        # Only the short row ignores the candidate mask.
+        shared["candidates"][0, 0] = 0
+        self.assertEqual(
+            select(source, x, query, positions, requests).tolist(),
+            [[2, -1, -1, -1], [2, 3, -1, -1]],
+        )
 
 
 if __name__ == "__main__":

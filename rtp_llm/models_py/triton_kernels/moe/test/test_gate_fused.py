@@ -161,7 +161,7 @@ class GateFusedEquivTest(unittest.TestCase):
         from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4 import gate
 
         torch.manual_seed(9301)
-        for experts, k in ((256, 6),):
+        for experts, k in ((256, 6), (384, 6)):
             original = torch.rand(7, experts, device="cuda", dtype=torch.float32)
             ranking = original + torch.randn(experts, device="cuda")
             ranking[1] = -0.0

@@ -18,23 +18,46 @@ def _load_cache_tile(
         page = slots // page_size
         row = slots % page_size
         block = pool + page.to(tl.int64) * stride
-        # V4 pages store 576 data bytes per token followed by an 8-byte
-        # scale plane per token.
-        data = block + row * 576
-        scales = block + page_size * 576 + row * 8
-        nope = (dim[:, None] < 448) & valid[None, :]
-        rope = (dim[:, None] >= 448) & valid[None, :]
-        raw = tl.load(data[None, :] + dim[:, None], nope, other=0)
-        exponent = tl.load(scales[None, :] + dim[:, None] // 64, nope, other=127)
-        scale = tl.exp2(exponent.to(tl.float32) - 127.0)
-        latent = raw.to(tl.float8e4nv, bitcast=True).to(tl.float32) * scale
-        position = tl.load(
-            (data + 448).to(tl.pointer_type(tl.bfloat16))[None, :]
-            + (dim[:, None] - 448),
-            rope,
-            other=0,
-        )
-        result = tl.where(dim[:, None] < 448, latent.to(tl.bfloat16), position)
+        if entry_bytes == 528:
+            data = block + row * 528
+            raw = tl.load(data[None, :] + dim[:, None], valid[None, :], other=0)
+            exponent = tl.load(
+                data[None, :] + 512 + dim[:, None] // 32, valid[None, :], other=127
+            )
+            value = raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            result = (value * tl.exp2(exponent.to(tl.float32) - 127.0)).to(tl.bfloat16)
+        elif entry_bytes == 288:
+            data = block + row * 288
+            raw = tl.load(data[None, :] + dim[:, None] // 2, valid[None, :], other=0)
+            code = (raw >> ((dim[:, None] & 1) * 4)) & 15
+            magnitude = code & 7
+            normal = tl.exp2((magnitude >> 1).to(tl.float32) - 1.0)
+            normal *= 1.0 + (magnitude & 1).to(tl.float32) * 0.5
+            value = tl.where(magnitude < 2, magnitude.to(tl.float32) * 0.5, normal)
+            value = tl.where((code & 8) != 0, -value, value)
+            scale = tl.load(
+                data[None, :] + 256 + dim[:, None] // 16, valid[None, :], other=0
+            )
+            scale = scale.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            result = (value * scale).to(tl.bfloat16)
+        else:
+            # V4 pages store 576 data bytes per token followed by an 8-byte
+            # scale plane per token.
+            data = block + row * 576
+            scales = block + page_size * 576 + row * 8
+            nope = (dim[:, None] < 448) & valid[None, :]
+            rope = (dim[:, None] >= 448) & valid[None, :]
+            raw = tl.load(data[None, :] + dim[:, None], nope, other=0)
+            exponent = tl.load(scales[None, :] + dim[:, None] // 64, nope, other=127)
+            scale = tl.exp2(exponent.to(tl.float32) - 127.0)
+            latent = raw.to(tl.float8e4nv, bitcast=True).to(tl.float32) * scale
+            position = tl.load(
+                (data + 448).to(tl.pointer_type(tl.bfloat16))[None, :]
+                + (dim[:, None] - 448),
+                rope,
+                other=0,
+            )
+            result = tl.where(dim[:, None] < 448, latent.to(tl.bfloat16), position)
     return result
 
 
@@ -166,7 +189,7 @@ def indexed_attention(
     extra_indices: torch.Tensor | None = None,
     extra_lengths: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Accept a BF16 prefill workspace or the typed V4 decode pools."""
+    """Accept a BF16 prefill workspace or the typed V4/V4.1 decode pools."""
     heads, dim = query.shape[-2:]
     query_per_request = query.size(1) if query.dim() == 4 else 1
     query = query.contiguous()
@@ -176,8 +199,8 @@ def indexed_attention(
     if (
         dim != 512
         or query.dtype != torch.bfloat16
-        or (packed and kv.shape[-1] != 584)
-        or (extra_kv is not None and extra_kv.shape[-1] != 584)
+        or (packed and kv.shape[-1] not in (528, 584))
+        or (extra_kv is not None and extra_kv.shape[-1] not in (288, 584))
         or (not packed and (kv.dtype != query.dtype or kv.shape[-1] != dim))
     ):
         raise ValueError("unsupported batch-invariant DeepSeek V4 attention layout")

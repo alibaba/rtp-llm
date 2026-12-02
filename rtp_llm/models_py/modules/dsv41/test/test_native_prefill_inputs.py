@@ -93,10 +93,10 @@ class NativePrefillInputsTest(unittest.TestCase):
                 self.assertEqual(tuple(output.hidden_states.shape), (5, 4))
 
     @unittest.skipUnless(torch.cuda.is_available(), "native model imports need CUDA")
-    def test_prefill_workspace_uses_local_attention_heads(self):
-        from rtp_llm.models_py.model_desc.deepseek_v41_base_model import (
-            DeepSeekV4Model,
-            Dsv4SharedRuntimeBufferStore,
+    def test_prefill_workspace_reserved_head_count(self):
+        from rtp_llm.models_py.model_desc import (
+            deepseek_v4_model,
+            deepseek_v41_base_model,
         )
 
         transformer = SimpleNamespace(
@@ -109,17 +109,81 @@ class NativePrefillInputsTest(unittest.TestCase):
             _prefill_cp_size=1,
             _resolve_prefill_q_token_capacity=lambda: 128,
         )
-        with patch.object(
-            Dsv4SharedRuntimeBufferStore, "mtp_hidden_requested", return_value=False
-        ), patch.object(
-            Dsv4SharedRuntimeBufferStore,
-            "get_or_create",
-            return_value=SimpleNamespace(bind=Mock()),
-        ):
-            DeepSeekV4Model._bind_runtime_buffers(owner, torch.device("cpu"))
-        transformer._bind_prefill_workspace_dims.assert_called_once_with(
-            128, 8192, 0, 0, 0
+        for module in (deepseek_v4_model, deepseek_v41_base_model):
+            for enabled in (False, True):
+                owner.batch_invariant = enabled
+                transformer._bind_prefill_workspace_dims.reset_mock()
+                store = module.Dsv4SharedRuntimeBufferStore
+                with (
+                    self.subTest(module=module.__name__, enabled=enabled),
+                    patch.object(store, "mtp_hidden_requested", return_value=False),
+                    patch.object(
+                        store, "get_or_create", return_value=SimpleNamespace(bind=Mock())
+                    ),
+                ):
+                    module.DeepSeekV4Model._bind_runtime_buffers(
+                        owner, torch.device("cpu")
+                    )
+                    local = enabled or module is deepseek_v41_base_model
+                    width = (16 if local else 64) * 512
+                    transformer._bind_prefill_workspace_dims.assert_called_once_with(
+                        128, width, 0, 0, 0
+                    )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "native model imports need CUDA")
+    def test_v41_multimodal_preparation_order(self):
+        from rtp_llm.models_py.model_desc.deepseek_v41_model import (
+            DeepSeekV4Model,
+            DeepSeekV41Model,
         )
+
+        model = DeepSeekV41Model.__new__(DeepSeekV41Model)
+        torch.nn.Module.__init__(model)
+        model.kv_cache = object()
+        layer = SimpleNamespace(engram_hashes=None, engram_token_mask=None)
+        model.v4 = SimpleNamespace(layers=[layer])
+        model._engram_layers = [(0, 0)]
+        calls = []
+        model._prepare_engram = lambda _: calls.append("engram")
+        prepare_image = model._prepare_image_features
+
+        def image(inputs):
+            calls.append("image")
+            if model.batch_invariant:
+                prepare_image(inputs)
+
+        model._prepare_image_features = image
+        mm = SimpleNamespace(multimodal_features=[torch.empty(1)])
+        inputs = SimpleNamespace(multimodal_inputs=mm)
+        with patch.object(
+            DeepSeekV4Model, "forward", side_effect=lambda *_: calls.append("model")
+        ):
+            model.batch_invariant = False
+            model(inputs)
+            self.assertEqual(calls, ["engram", "image", "model"])
+            calls.clear()
+            model.batch_invariant = True
+            with self.assertRaisesRegex(ValueError, "text-only"):
+                model(inputs)
+            self.assertEqual(calls, ["image"])
+            calls.clear()
+            mm.multimodal_features = []
+            model(inputs)
+            self.assertEqual(calls, ["image", "engram", "model"])
+
+        def broken_engram(_):
+            layer.engram_hashes = layer.engram_token_mask = model._image_plan = object()
+            raise RuntimeError("Engram preparation failed")
+
+        model._prepare_engram = broken_engram
+        for enabled in (False, True):
+            model.batch_invariant = enabled
+            with self.assertRaisesRegex(RuntimeError, "Engram preparation failed"):
+                model(inputs)
+            for actual in (
+                layer.engram_hashes, layer.engram_token_mask, model._image_plan
+            ):
+                self.assertEqual(actual is None, enabled)
 
 
 if __name__ == "__main__":

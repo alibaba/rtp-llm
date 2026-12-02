@@ -1,5 +1,6 @@
 """Validate and apply startup settings for batch-invariant text generation."""
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -35,10 +36,11 @@ def _supported_topologies(
 ) -> tuple[tuple[int, int, int], ...] | None:
     """Return supported (TP, DP, EP) layouts. Qwen3 defers TP sizing to its loader."""
     attn = model.attn_config
-    if model.model_type == "deepseek_v4":
+    if model.model_type in ("deepseek_v4", "deepseek_v41"):
+        v41 = model.model_type == "deepseek_v41"
         # These are the unsharded Flash checkpoints. Pro uses the same V4
         # registration, with different dimensions and expert sharding.
-        expected = (43, 4096, 256, 2048)
+        expected = (40, 5120, 384, 2304) if v41 else (43, 4096, 256, 2048)
         if (
             (
                 model.num_layers,
@@ -51,12 +53,12 @@ def _supported_topologies(
             or model.hc_mult != 4
             or (attn.head_num, attn.kv_head_num, attn.size_per_head) != (64, 1, 512)
             or (attn.rope_head_dim, attn.indexer_head_dim) != (64, 128)
-            or set(attn.layer_compress_ratios) != {0, 4, 128}
+            or set(attn.layer_compress_ratios) != ({0, 1, 2} if v41 else {0, 4, 128})
         ):
             raise ValueError(
                 "RTP_BATCH_INVARIANT=1 requires a DeepSeek Flash checkpoint"
             )
-        return ((2, 1, 2),)
+        return ((4, 1, 4),) if v41 else ((2, 1, 2),)
     ffn = (
         (model.inter_size, model.expert_num, model.moe_k, model.moe_inter_size)
         if model.model_type in ("qwen_3_moe", "qwen35_moe")
@@ -87,7 +89,7 @@ def _supported_topologies(
         return ((4, 1, 1), (4, 1, 4))
     raise ValueError(
         "RTP_BATCH_INVARIANT=1 requires Qwen3-8B Dense, Qwen3-30B-A3B, "
-        "Qwen3.6-35B-A3B, Qwen3.5-397B-A17B or DeepSeek-V4-Flash"
+        "Qwen3.6-35B-A3B, Qwen3.5-397B-A17B, DeepSeek-V4-Flash or DeepSeek-V4.1-Flash"
     )
 
 
@@ -95,7 +97,8 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
     hw = engine.hw_kernel_config
     attn = model.attn_config
     layouts = _supported_topologies(model)
-    deepseek = model.model_type == "deepseek_v4"
+    deepseek = model.model_type in ("deepseek_v4", "deepseek_v41")
+    v41 = model.model_type == "deepseek_v41"
     hybrid = model.model_type == "qwen35_moe"
     is_moe = deepseek or hybrid or model.model_type == "qwen_3_moe"
     parallel = engine.parallelism_config
@@ -135,7 +138,7 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
         dtype = text_config.get("dtype") or text_config.get("torch_dtype")
         if model.linear_attention_config.ssm_state_dtype != DataType.TYPE_FP32:
             conflicts.append("requires FP32 SSM state")
-    if hybrid and model.vit_separation != VitSeparation.VIT_SEPARATION_LOCAL:
+    if (hybrid or v41) and model.vit_separation != VitSeparation.VIT_SEPARATION_LOCAL:
         conflicts.append("requires colocated text generation without a separate ViT")
     try:
         checkpoint_dtype = WEIGHT_TYPE.from_str(str(dtype))
@@ -153,7 +156,7 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
         checkpoint_dtype is WEIGHT_TYPE.BF16 and model.data_type == DataType.TYPE_BF16
     )
     if deepseek:
-        weight_group = 128
+        weight_group = 32 if v41 else 128
         if (
             not valid_dtype
             or quant is None
@@ -188,11 +191,16 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
         conflicts.append("requires USE_BATCH_DECODE_SCHEDULER to be disabled")
     page_sizes = (attn.tokens_per_block, attn.kernel_tokens_per_block)
     if deepseek:
-        required_pages = (256, 128)
+        required_pages = (128, 128) if v41 else (256, 128)
         if attn.kv_cache_dtype != KvCacheDataType.FP8 or page_sizes != required_pages:
             conflicts.append(
                 f"requires FP8 KV cache with logical/kernel pages {required_pages}"
             )
+        if v41 and any(
+            os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+            for name in ("DSV41_CED", "DSV41_SWA_BOUNDED_REPLAY")
+        ):
+            conflicts.append("requires DSV41_CED and DSV41_SWA_BOUNDED_REPLAY disabled")
     elif attn.kv_cache_dtype != KvCacheDataType.BASE:
         conflicts.append("requires BF16 KV cache")
     elif hybrid and page_sizes != (64, 64):
@@ -257,7 +265,7 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
     hw.enable_decode_cascade_attention = False
     # The invariant projection accumulates BF16 products directly into FP32 logits.
     model.enable_fp32_lm_head = False
-    if hybrid:
+    if hybrid or v41:
         model.mm_model_config.is_multimodal = False
     if is_moe:
         moe.moe_strategy = strategy

@@ -63,6 +63,6 @@ def measure(experts, topk, rows):
 
 if __name__ == "__main__":
     torch.manual_seed(41)
-    for experts, topk in ((256, 6),):
+    for experts, topk in ((256, 6), (384, 6)):
         for rows in (1, 16, 128, 2048, 8192):
             print(json.dumps(measure(experts, topk, rows)), flush=True)

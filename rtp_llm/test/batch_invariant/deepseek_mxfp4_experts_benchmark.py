@@ -18,7 +18,7 @@ from rtp_llm.utils.model_weight import W
 
 
 # (hidden size, intermediate size, number of local experts, EP size).
-GEOMETRY = {"deepseek_v4": (4096, 2048, 128, 2)}
+GEOMETRY = {"deepseek_v41": (5120, 2304, 96, 4), "deepseek_v4": (4096, 2048, 128, 2)}
 
 
 def make_executor(model):

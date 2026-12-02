@@ -262,16 +262,16 @@ class BatchInvariantMXFP4Executor(TritonFusedMoeExecutor):
     @classmethod
     def check_conditions(cls, checker, config):
         checker.check(config.moe_quant_method == "FP8_FP4")
-        checker.check(config.model_type == "deepseek_v4")
+        checker.check(config.model_type in ("deepseek_v4", "deepseek_v41"))
         checker.check(config.data_type == torch.bfloat16)
 
     def __init__(self, config, quant_config, weights):
         super().__init__(config, quant_config, weights)
         self.K *= 2
-        self.group_size = 128
+        self.group_size = 32 if config.model_type == "deepseek_v41" else 128
         if (
             not self._batch_invariant
-            or config.model_type != "deepseek_v4"
+            or config.model_type not in ("deepseek_v4", "deepseek_v41")
             or config.tp_size != config.ep_size
             or config.dp_size != 1
             or config.tp_rank != config.ep_rank
