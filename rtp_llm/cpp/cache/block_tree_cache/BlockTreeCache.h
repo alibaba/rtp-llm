@@ -31,9 +31,18 @@ class BlockTreeTaskPool;
 class BlockTransferDispatcher;
 class FullPrefixInvariantScanner;
 // Called outside the tree lock. The reader may subscribe to an existing lookup.
+class HostMatchRead {
+public:
+    virtual ~HostMatchRead() = default;
+    virtual bool pending(bool allow_preview) const = 0;
+    virtual std::shared_ptr<HostPrefetchPreview> reservedPages() const = 0;
+    virtual std::shared_ptr<HostPrefetchMatch> takeResidency() = 0;
+};
+
 struct HostMatchOptions {
     size_t max_load_rows;
-    std::function<void(const BlockTreeKeys&, size_t local_rows)> lookup;
+    std::function<std::shared_ptr<HostMatchRead>(const BlockTreeKeys&, size_t local_rows)> lookup;
+    bool allow_preview = false;
 };
 
 struct MatchLoadOptions {

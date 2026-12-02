@@ -3,31 +3,34 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/load/BlockTreeLoader.h"
 
 namespace rtp_llm {
+class HostMatchRead;
 // The transport binds the physical copy batches before committing this request.
 class HostMatchContext final: public LoadAsyncContext {
 public:
     ~HostMatchContext() override;
     bool empty() const override { return false; }
+    bool planReady() const override;
     using Submit = std::function<bool()>;
     void bind(Submit submit);
     bool commit() override;
     bool abortPending() override;
     void resolved(size_t device_rows, bool reusable);
-    std::shared_ptr<LoadAsyncContext> remoteCopy(BlockTreeCache& cache,
-        const std::shared_ptr<HostPrefetchPreview>& preview, const std::shared_ptr<HostPrefetchMatch>& confirmed);
-    std::optional<BlockTreeMatchResult> claim(BlockTreeCache& cache,
-        const std::shared_ptr<HostPrefetchMatch>& warmed = {});
-    std::optional<StagedHostAdmission> preview(BlockTreeCache& cache,
-        const std::shared_ptr<HostPrefetchPreview>& remote);
+    // nullopt means the read is outstanding; a null context is a failed read.
+    std::optional<std::shared_ptr<LoadAsyncContext>> remoteCopy(BlockTreeCache& cache);
+    std::optional<StagedHostAdmission> plan(BlockTreeCache& cache, bool local_only = false);
 
 private:
     friend class BlockTreeLoader;
+    friend class BlockTreeCache;
+    void attach(std::shared_ptr<HostMatchRead> read, bool allow_preview);
     HostMatchContext(std::shared_ptr<LocalMatchAdmission> selection,
                      const std::shared_ptr<LoadContextCoordinator>& coordinator,
                      uint64_t id, StorageRequest request);
-    std::shared_ptr<LocalMatchAdmission> selection();
     std::shared_ptr<LocalMatchAdmission> selection_;
-    std::mutex submission_mutex_;
+    std::shared_ptr<HostMatchRead> read_;
+    std::shared_ptr<HostPrefetchPreview> preview_;
+    bool allow_preview_{false};
+    mutable std::mutex submission_mutex_;
     Submit submit_;
     bool submitted_{false};
 };

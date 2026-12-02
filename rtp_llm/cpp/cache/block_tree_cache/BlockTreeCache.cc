@@ -351,43 +351,65 @@ BlockTreeMatchResult BlockTreeCache::matchThroughHost(const BlockTreeKeys& keys,
                 groupSets()[ref.group_set_id]->unreferenceBlocks(ref);
         });
         const auto local = result.matched_recoverable_blocks;
-        if (lookup_end == keys.size()) host.lookup(keys, local);
-        else host.lookup(BlockTreeKeys(keys.begin(), keys.begin() + lookup_end), local);
+        auto read = lookup_end == keys.size() ? host.lookup(keys, local)
+            : host.lookup(BlockTreeKeys(keys.begin(), keys.begin() + lookup_end), local);
+        std::static_pointer_cast<HostMatchContext>(result.async_context)->attach(std::move(read), host.allow_preview);
         release.dismiss();
     }
     metrics_reporter_->reportCacheReuseTimeMetrics(result.reuse_time_metrics);
     return result;
 }
 
-std::optional<BlockTreeMatchResult> HostMatchContext::claim(
-    BlockTreeCache& cache, const std::shared_ptr<HostPrefetchMatch>& warmed) {
-    auto lease = selection();
-    if (!lease) return std::nullopt;
-    std::optional<BlockTreeMatchResult> result;
-    {
-        CacheLockGuard lock(cache.mutex_, *cache.metrics_reporter_, "complete_host_admission");
-        result = cache.loader_.completeHostAdmissionLocked(*lease, warmed);
+void HostMatchContext::attach(std::shared_ptr<HostMatchRead> read, bool allow_preview) {
+    std::lock_guard lock(submission_mutex_);
+    if (!submitted_) {
+        read_ = std::move(read);
+        allow_preview_ = allow_preview;
     }
-    if (result) cache.metrics_reporter_->reportCacheReuseTimeMetrics(result->reuse_time_metrics);
-    return result;
 }
 
-std::optional<StagedHostAdmission> HostMatchContext::preview(
-    BlockTreeCache& cache, const std::shared_ptr<HostPrefetchPreview>& remote) {
-    auto lease = selection();
-    if (!lease) return std::nullopt;
+bool HostMatchContext::planReady() const {
+    std::lock_guard lock(submission_mutex_);
+    return !read_ || !read_->pending(allow_preview_);
+}
+
+std::optional<StagedHostAdmission> HostMatchContext::plan(BlockTreeCache& cache, bool local_only) {
+    std::unique_lock state_lock(submission_mutex_);
+    if (!selection_) return std::nullopt;
+    if (local_only) {
+        read_.reset();
+        preview_.reset();
+    }
+    preview_ = read_ && allow_preview_ ? read_->reservedPages() : nullptr;
+    auto warm = read_ && !preview_ ? read_->takeResidency() : nullptr;
     std::optional<StagedHostAdmission> result;
     {
-        CacheLockGuard lock(cache.mutex_, *cache.metrics_reporter_, "stage_host_admission");
-        result = cache.loader_.stageHostAdmissionLocked(*lease, remote);
+        CacheLockGuard lock(cache.mutex_, *cache.metrics_reporter_, "claim_load_plan");
+        if (preview_) result = cache.loader_.stageHostAdmissionLocked(*selection_, preview_);
+        if (!result) {
+            if (auto local = cache.loader_.completeHostAdmissionLocked(*selection_, warm)) {
+                result.emplace();
+                result->local = std::move(*local);
+            }
+        }
     }
+    if (!result || !result->recovery_rows) {
+        read_.reset();
+        preview_.reset();
+    }
+    state_lock.unlock();
     if (result) cache.metrics_reporter_->reportCacheReuseTimeMetrics(result->local.reuse_time_metrics);
     return result;
 }
 
-std::shared_ptr<LoadAsyncContext> HostMatchContext::remoteCopy(
-    BlockTreeCache& cache, const std::shared_ptr<HostPrefetchPreview>& preview,
-    const std::shared_ptr<HostPrefetchMatch>& confirmed) {
+std::optional<std::shared_ptr<LoadAsyncContext>> HostMatchContext::remoteCopy(BlockTreeCache& cache) {
+    std::lock_guard state_lock(submission_mutex_);
+    if (!read_) return std::shared_ptr<LoadAsyncContext>{};
+    if (read_->pending(false)) return std::nullopt;
+    auto confirmed = read_->takeResidency();
+    auto preview = std::move(preview_);
+    read_.reset();
+    if (!confirmed) return std::shared_ptr<LoadAsyncContext>{};
     CacheLockGuard lock(cache.mutex_, *cache.metrics_reporter_, "prepare_staged_remote_load");
     return cache.loader_.prepareStagedRemoteLoadLocked(preview, confirmed, requestId());
 }

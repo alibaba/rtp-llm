@@ -27,13 +27,9 @@ struct OverlapTarget {
 // read keep their own DMA leases when this request cancels.
 class BoundOverlap {
 public:
-    using RemoteResult = std::optional<std::shared_ptr<HostPrefetchMatch>>;
-    using Collect = std::function<RemoteResult()>;
-
-    BoundOverlap(btc_cache& cache, uint64_t request, BlockTreeKeys keys, uint64_t ready, uint64_t local,
+    BoundOverlap(btc_cache& cache, BlockTreeKeys keys, uint64_t ready, uint64_t local,
                  uint64_t recovery, std::vector<OverlapTarget> targets, std::shared_ptr<LoadAsyncContext> local_load,
-                 std::shared_ptr<LoadAsyncContext> extension, std::shared_ptr<HostPrefetchPreview> preview,
-                 Collect collect, std::shared_ptr<HostMatchContext> workflow);
+                 std::shared_ptr<LoadAsyncContext> extension, std::shared_ptr<HostMatchContext> workflow, bool local_only);
     ~BoundOverlap();
     BoundOverlap(const BoundOverlap&) = delete;
 
@@ -44,20 +40,18 @@ public:
     bool finished() const { return finished_; }
 
 private:
-    bool startRemote(const std::shared_ptr<HostPrefetchMatch>& confirmed);
+    bool startRemote(std::shared_ptr<LoadAsyncContext> context);
     void finish(bool recovery_ok, bool local_ok);
 
     btc_cache& cache_;
-    uint64_t request_;
     BlockTreeKeys keys_;
     uint64_t ready_, local_, recovery_;
     std::vector<OverlapTarget> targets_;
     std::map<std::pair<size_t, size_t>, OverlapTarget*> remote_targets_;
     std::shared_ptr<LoadAsyncContext> local_load_, extension_, remote_load_;
-    std::shared_ptr<HostPrefetchPreview> preview_;
-    Collect collect_;
     std::shared_ptr<HostMatchContext> workflow_;
     bool local_only_;
+    bool remote_collected_ = false;
     bool remote_failed_ = false;
     bool finished_ = false;
 };

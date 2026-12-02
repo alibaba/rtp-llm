@@ -148,6 +148,10 @@ bool LoadAsyncContext::hostTransfersSucceeded() const {
     return settlement_ready_ && !has_host_failure_;
 }
 
+bool LoadAsyncContext::planReady() const {
+    return !need_backend_match_ || backend_plan_ready_.load(std::memory_order_acquire);
+}
+
 bool LoadAsyncContext::needBackendMatch() const {
     return need_backend_match_;
 }
@@ -321,6 +325,7 @@ void LoadAsyncContext::onBackendMatch(size_t                                   m
         failBeforeCommit();
         return;
     }
+    backend_plan_ready_.store(true, std::memory_order_release);
     if (pause_backend_read_) {
         paused_match_meta_ = std::move(match_meta);
         backend_read_prepared_ = true;

@@ -377,11 +377,6 @@ HostMatchContext::~HostMatchContext() {
     abortPending();
 }
 
-std::shared_ptr<LocalMatchAdmission> HostMatchContext::selection() {
-    std::lock_guard lock(submission_mutex_);
-    return selection_;
-}
-
 void HostMatchContext::bind(Submit submit) {
     std::lock_guard lock(submission_mutex_);
     if (submitted_ || submit_ || !submit) throw std::logic_error("Host load already bound or cancelled");
@@ -418,6 +413,13 @@ bool HostMatchContext::abortPending() {
 }
 
 void HostMatchContext::resolved(size_t device_rows, bool reusable) {
+    // Release the read subscription even if a plan object outlives its caller.
+    // In-flight copies and remote writes retain their own buffer references.
+    {
+        std::lock_guard lock(submission_mutex_);
+        read_.reset();
+        preview_.reset();
+    }
     finishAt(device_rows, reusable);
 }
 

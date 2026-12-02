@@ -24,13 +24,13 @@ bool commitLane(const std::shared_ptr<LoadAsyncContext>& context) {
 }
 }  // namespace
 
-BoundOverlap::BoundOverlap(btc_cache& cache, uint64_t request, BlockTreeKeys keys, uint64_t ready, uint64_t local,
+BoundOverlap::BoundOverlap(btc_cache& cache, BlockTreeKeys keys, uint64_t ready, uint64_t local,
                            uint64_t recovery, std::vector<OverlapTarget> targets,
                            std::shared_ptr<LoadAsyncContext> local_load, std::shared_ptr<LoadAsyncContext> extension,
-                           std::shared_ptr<HostPrefetchPreview> preview, Collect collect, std::shared_ptr<HostMatchContext> workflow):
-    cache_(cache), request_(request), keys_(std::move(keys)), ready_(ready), local_(local), recovery_(recovery),
+                           std::shared_ptr<HostMatchContext> workflow, bool local_only):
+    cache_(cache), keys_(std::move(keys)), ready_(ready), local_(local), recovery_(recovery),
     targets_(std::move(targets)), local_load_(std::move(local_load)), extension_(std::move(extension)),
-    preview_(std::move(preview)), collect_(std::move(collect)), workflow_(std::move(workflow)), local_only_(!collect_) {
+    workflow_(std::move(workflow)), local_only_(local_only) {
     for (auto& target : targets_) {
         if (target.from_remote) {
             remote_targets_.emplace(std::make_pair(target.group, target.row), &target);
@@ -62,14 +62,12 @@ void BoundOverlap::start() {
     commitLane(extension_);
 }
 
-bool BoundOverlap::startRemote(const std::shared_ptr<HostPrefetchMatch>& confirmed) {
-    if (!confirmed) return false;
+bool BoundOverlap::startRemote(std::shared_ptr<LoadAsyncContext> context) {
+    if (!context) return false;
     for (const auto& entry : remote_targets_) {
         const auto& target = *entry.second;
         if (!cache_.groups[target.group].set->canPublishDevice(target.blocks)) return false;
     }
-    auto context = workflow_->remoteCopy(*cache_.native, preview_, confirmed);
-    if (!context) return false;
     const auto& descs = context->loadDescs();
     if (descs.size() != remote_targets_.size()) return false;
     for (size_t i = 0; i < descs.size(); ++i) {
@@ -99,17 +97,16 @@ bool BoundOverlap::advance() {
     // Required R-only local positions have an independent copy context.
     const bool extra_done = done(extension_);
     const bool extra_failed = extra_done && !succeeded(extension_);
-    if (collect_ && !extra_failed) {
-        if (auto result = collect_()) {
-            collect_ = {};
-            try {
-                remote_failed_ = !startRemote(*result);
-            } catch (const std::exception& error) {
-                BTC_LOG_ERROR("split load could not prepare its remote copy: %s", error.what());
-                remote_failed_ = true;
+    if (!remote_collected_ && !extra_failed) {
+        try {
+            if (auto copy = workflow_->remoteCopy(*cache_.native)) {
+                remote_collected_ = true;
+                remote_failed_ = !startRemote(std::move(*copy));
+                if (!remote_failed_) return true;
             }
-            preview_.reset();
-            if (!remote_failed_) return true;
+        } catch (const std::exception& error) {
+            BTC_LOG_ERROR("split load could not prepare its remote copy: %s", error.what());
+            remote_collected_ = remote_failed_ = true;
         }
     }
     // The H bytes decide when fallback can wake. Outstanding R-only

@@ -316,16 +316,22 @@ struct RemoteAttempt {
     std::shared_ptr<HostPrefetchPreview> preview;
 };
 
-// This ownership moves from the proposal to the bound transfer at bind.
+// One waiter can cancel without cancelling a shared remote read.
+class PolledHostRead final: public HostMatchRead {
+public:
+    PolledHostRead(std::shared_ptr<RemoteAttempt> attempt, uint64_t request):
+        attempt_(std::move(attempt)), request_(request) {}
+    ~PolledHostRead() override { attempt_->detach(request_); }
+    bool pending(bool accept_preview) const override { return attempt_->pending(accept_preview); }
+    std::shared_ptr<HostPrefetchPreview> reservedPages() const override { return attempt_->reservedPages(); }
+    std::shared_ptr<HostPrefetchMatch> takeResidency() override { return attempt_->takeResidency(request_); }
+private:
+    std::shared_ptr<RemoteAttempt> attempt_;
+    uint64_t request_;
+};
+
 struct SplitProposal {
-    ~SplitProposal() {
-        if (attempt) attempt->detach(request);
-    }
-    uint64_t request = 0;
     MatchLimits limits;
-    std::shared_ptr<HostMatchContext> local;
-    std::shared_ptr<RemoteAttempt> attempt;
-    std::shared_ptr<HostPrefetchPreview> preview;
     std::shared_ptr<RequestState> extension;
 };
 
@@ -770,16 +776,14 @@ Position positionOf(const Row& row) {
     return {row.view.position.group, row.view.position.end_token};
 }
 
-bool snapshotOverlap(btc_cache& cache, MatchAdmission& admission, const std::shared_ptr<HostPrefetchPreview>& preview) {
+bool snapshotOverlap(btc_cache& cache, MatchAdmission& admission, StagedHostAdmission staged) {
     auto& plan = *admission.plan;
     auto split = std::make_shared<SplitProposal>();
     split->extension = std::make_shared<RequestState>(cache);
     plan.native = std::make_shared<RequestState>(cache);
-    auto staged = admission.local->preview(*cache.native, preview);
-    if (!staged) return false;
 
-    split->extension->context = std::move(staged->extension);
-    if (!snapshotMatch(cache, admission.limits, plan, std::move(staged->local))) return false;
+    split->extension->context = std::move(staged.extension);
+    if (!snapshotMatch(cache, admission.limits, plan, std::move(staged.local))) return false;
     if (plan.ready == plan.recoverable) plan.ready_rows = plan.rows;
     plan.host_rows = std::move(plan.rows);
     plan.rows.clear();
@@ -807,7 +811,7 @@ bool snapshotOverlap(btc_cache& cache, MatchAdmission& admission, const std::sha
             local_rows.emplace(positionOf(row), std::move(row));
         }
     }
-    for (const auto& item : staged->rows) {
+    for (const auto& item : staged.rows) {
         if (!item.for_r) continue;
         btc_position position{cache.groups.at(item.group).id, (item.row + 1) * cache.key_tokens};
         if (isNullBlockIdx(item.remote_host)) {
@@ -822,15 +826,11 @@ bool snapshotOverlap(btc_cache& cache, MatchAdmission& admission, const std::sha
             plan.rows.push_back(std::move(row));
         }
     }
-    plan.recoverable = staged->recovery_rows * cache.key_tokens;
+    plan.recoverable = staged.recovery_rows * cache.key_tokens;
     plan.views = pageViews(plan.rows);
     plan.ready_views = pageViews(plan.ready_rows);
     plan.host_views = pageViews(plan.host_rows);
     split->limits = admission.limits;
-    split->local = admission.local;
-    split->preview = preview;
-    split->request = plan.request;
-    split->attempt = std::move(admission.remote);
     plan.native->split = std::move(split);
     plan.staged = true;
     return true;
@@ -841,9 +841,15 @@ bool snapshotOverlap(btc_cache& cache, MatchAdmission& admission, const std::sha
 btc_status advanceHostAdmission(btc_cache& cache, MatchAdmission& admission) {
     auto& plan = *admission.plan;
     if (!admission.local) {
-        HostMatchOptions host{admission.max_load_rows, {}};
+        bool lookup_started = false;
+        HostMatchOptions host{admission.max_load_rows, {}, admission.overlap};
         if (admission.allow_remote && cache.transfers->supports(BTC_WORK_REMOTE_TO_HOST)) {
-            host.lookup = [&](const BlockTreeKeys& path, size_t local) { startPrefetch(cache, admission, path, local); };
+            host.lookup = [&](const BlockTreeKeys& path, size_t local) -> std::shared_ptr<HostMatchRead> {
+                if (!startPrefetch(cache, admission, path, local)) return {};
+                auto read = std::make_shared<PolledHostRead>(std::move(admission.remote), plan.request);
+                lookup_started = true;
+                return read;
+            };
         }
         plan.native = std::make_shared<RequestState>(cache);
         auto matched = cache.native->match(plan.keys, admission.limits.boundary, admission.allow_remote,
@@ -854,26 +860,21 @@ btc_status advanceHostAdmission(btc_cache& cache, MatchAdmission& admission) {
             return snapshotMatch(cache, admission.limits, plan, std::move(matched)) ? BTC_OK : BTC_RETRY;
         }
         plan.native->device_refs = std::move(matched.matched_device_resources);
-        if (admission.remote) return BTC_PENDING;
+        if (lookup_started) return BTC_PENDING;
     }
-    if (admission.overlap && admission.remote) {
-        if (auto preview = admission.remote->reservedPages()) {
-            if (snapshotOverlap(cache, admission, preview)) return BTC_OK;
-            // The union did not fit or one of its sources changed. Use the
-            // original pinned H selection without a second match.
-            plan.native.reset();
-            plan.rows.clear();
-            plan.ready_rows.clear();
-            plan.host_rows.clear();
-            admission.remote->detach(plan.request);
-            admission.remote.reset();
-        }
-    }
-    const auto warm = admission.remote ? admission.remote->takeResidency(plan.request) : nullptr;
-    // Once the loader hands off physical references, adopting them must not allocate.
+    if (!admission.local->planReady()) return BTC_PENDING;
     plan.native = std::make_shared<RequestState>(cache);
-    auto matched = admission.local->claim(*cache.native, warm);
-    return matched && snapshotMatch(cache, admission.limits, plan, std::move(*matched)) ? BTC_OK : BTC_RETRY;
+    auto selected = admission.local->plan(*cache.native);
+    if (selected && selected->recovery_rows) {
+        if (snapshotOverlap(cache, admission, std::move(*selected))) return BTC_OK;
+        // A concurrently completed join can invalidate the serialized long plan.
+        plan.native = std::make_shared<RequestState>(cache);
+        plan.rows.clear();
+        plan.ready_rows.clear();
+        plan.host_rows.clear();
+        selected = admission.local->plan(*cache.native, true);
+    }
+    return selected && snapshotMatch(cache, admission.limits, plan, std::move(selected->local)) ? BTC_OK : BTC_RETRY;
 }
 
 // Direct remote reads bind Device targets to their paused backend context.
@@ -1039,16 +1040,8 @@ btc_status bindOverlap(btc_cache& cache, btc_plan& plan, PreparedPages& prepared
     std::vector<OverlapTarget> targets;
     targets.reserve(selected.size());
     for (auto& entry : selected) targets.push_back(std::move(entry.second));
-    BoundOverlap::Collect collect_remote;
-    if (split) {
-        collect_remote = [split]() -> BoundOverlap::RemoteResult {
-            if (split->attempt->pending()) return std::nullopt;
-            return split->attempt->takeResidency(split->request);
-        };
-    }
-    auto bound = std::make_unique<BoundOverlap>(cache, plan.request, plan.keys, plan.ready, plan.host, plan.recoverable,
-        std::move(targets), state->context, split ? split->extension->context : nullptr,
-        split ? split->preview : nullptr, std::move(collect_remote), state->workflow);
+    auto bound = std::make_unique<BoundOverlap>(cache, plan.keys, plan.ready, plan.host, plan.recoverable,
+        std::move(targets), state->context, split ? split->extension->context : nullptr, state->workflow, !split);
     auto& table = *cache.requests;
     auto& record = table.requests.at(plan.request);
     auto& workflow = state->workflow;
@@ -1068,7 +1061,6 @@ btc_status bindOverlap(btc_cache& cache, btc_plan& plan, PreparedPages& prepared
     if (split) {
         split->extension->submitted = true;
         split->extension->releaseRefs();
-        split->local.reset();
         state->split.reset();
     }
     return BTC_WAITING;
@@ -1208,8 +1200,8 @@ btc_status btc_plan_use_local(btc_cache* cache, btc_plan* input, btc_plan** resu
         old.native->abandon();
         split->extension->abandon();
         block_tree_cache_detail::ScopeRollback rollback([&] { records.erase(found); });
-        auto matched = split->local->claim(*handle.native);
-        if (!matched || !snapshotMatch(handle, split->limits, *plan, std::move(*matched))) return BTC_RETRY;
+        auto matched = plan->native->workflow->plan(*handle.native, true);
+        if (!matched || !snapshotMatch(handle, split->limits, *plan, std::move(matched->local))) return BTC_RETRY;
         plan->epoch = found->second.epoch = ++handle.requests->epoch;
         found->second.proposed = plan->native;
         *result = plan.release();

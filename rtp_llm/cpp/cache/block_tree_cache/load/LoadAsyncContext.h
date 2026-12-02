@@ -77,6 +77,9 @@ public:
     size_t deviceReadyBlocks() const;
     bool   hostTransfersSucceeded() const;
     bool   needBackendMatch() const;
+    // True once the storage lookup permits allocation. Device readiness is
+    // reported separately by deviceReadyBlocks()/onDone().
+    virtual bool planReady() const;
 
     void                       setMatchCallback(MatchCallback callback);
     void                       setSettlementReadyCallback(SettlementReadyCallback callback);
@@ -168,6 +171,7 @@ private:
     std::function<bool(size_t)>     valid_prefix_;
     MatchCallback                   match_callback_;
     const bool                      need_backend_match_{false};
+    std::atomic<bool>               backend_plan_ready_{false};
     bool                            backend_started_{false};
     bool                            backend_pending_{false};
     bool                            pause_backend_read_{false};
