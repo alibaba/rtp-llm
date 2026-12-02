@@ -3,12 +3,15 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "rtp_llm/cpp/cache/CacheTier.h"
 #include "rtp_llm/cpp/cache/KVCacheResource.h"
 
 namespace rtp_llm {
+
+class LoadOperation;
 
 // Sorting metadata for a candidate node. A single copy per GroupSetResource follows the
 // data to its current serving tier (steady-state single-tier-service invariant).
@@ -24,10 +27,24 @@ struct CandidateMeta {
 // Real data-transfer state; a resource is excluded from all heaps while != IDLE.
 enum class GroupSetTransferState : uint8_t {
     IDLE,
-    DEMOTING,      // Device -> Host, or Host -> Disk
+    EVICTING,      // Device -> Host, or Host -> Disk
     LOAD_PENDING,  // Host/Disk source reserved by a deferred load ticket
     LOADING        // Host/Disk -> Device
 };
+
+inline const char* transferStateName(GroupSetTransferState state) {
+    switch (state) {
+        case GroupSetTransferState::IDLE:
+            return "IDLE";
+        case GroupSetTransferState::EVICTING:
+            return "EVICTING";
+        case GroupSetTransferState::LOAD_PENDING:
+            return "LOAD_PENDING";
+        case GroupSetTransferState::LOADING:
+            return "LOADING";
+    }
+    return "UNKNOWN";
+}
 
 // Per-GroupSet data location across storage tiers.
 // Each GroupSetResource corresponds to one GroupSet on one TreeNode.
@@ -42,8 +59,11 @@ struct GroupSetResource {
     // Async migration state and the single sorting-metadata copy (current serving tier).
     GroupSetTransferState transfer_state{GroupSetTransferState::IDLE};
     // The source remains owned by the in-flight operation, but its target must no longer be installed.
-    bool          transfer_detached{false};
-    CandidateMeta candidate_meta;
+    bool                           transfer_detached{false};
+    CandidateMeta                  candidate_meta;
+    uint64_t                       eviction_access_seq{0};
+    uint64_t                       generation{0};
+    std::shared_ptr<LoadOperation> load_operation;
 
     bool hasTier(Tier tier) const {
         switch (tier) {
@@ -73,8 +93,7 @@ struct GroupSetResource {
         return transfer_state == GroupSetTransferState::IDLE && is_empty();
     }
     bool isMatchUsable() const {
-        return !transfer_detached
-               && (transfer_state == GroupSetTransferState::IDLE || transfer_state == GroupSetTransferState::LOADING);
+        return !transfer_detached && (hasCompleteDeviceValue() || hasTier(Tier::HOST) || hasTier(Tier::DISK));
     }
     bool hasCompleteDeviceValue() const {
         return !device_blocks.empty()

@@ -50,7 +50,7 @@ public:
         auto coordinator = std::make_shared<LoadContextCoordinator>(
             [](const std::shared_ptr<LoadAsyncContext>&) { return true; }, [](LoadAsyncContext&) {});
         auto context = std::shared_ptr<CountingReadyContext>(new CountingReadyContext(coordinator));
-        EXPECT_TRUE(coordinator->registerContext(context));
+        coordinator->pending_contexts_.emplace(context->contextId(), context);
         return context;
     }
 
@@ -64,7 +64,7 @@ public:
 
 private:
     explicit CountingReadyContext(const std::shared_ptr<LoadContextCoordinator>& coordinator):
-        LoadAsyncContext({}, {}, /*matched_blocks=*/0, /*context_id=*/1, coordinator) {}
+        LoadAsyncContext({}, {}, {}, 0, 0, 0, {}, /*context_id=*/1, coordinator) {}
 
     size_t wait_calls_{0};
 };
@@ -216,7 +216,7 @@ TEST_F(SystemPromptConstructorTest, testSecondTaskFailureReleasesEarlierRequestO
     EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::CACHE), 1u);
     EXPECT_EQ(manager->blockTreeCache()->getStats().device_heap_total_size, 0u);
 
-    EXPECT_EQ(block_tree_cache_test::BlockTreeCacheTestPeer::reclaimBlocksForTest(
+    EXPECT_EQ(block_tree_cache_test::BlockTreeCacheTestPeer::dropBlocksForTest(
                   *manager->blockTreeCache(), /*num_blocks=*/100, Tier::DEVICE),
               0);
     EXPECT_EQ(manager->freeBlocksNum(), free_before - 1);

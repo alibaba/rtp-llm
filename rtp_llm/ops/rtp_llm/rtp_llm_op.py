@@ -5,7 +5,6 @@ from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from rtp_llm.config.engine_config import EngineConfig
-    from rtp_llm.frontend.token_processor import TokenProcessor
     from rtp_llm.models.base_model import BaseModel
     from rtp_llm.models.propose_model.propose_model import ProposeModel
     from rtp_llm.multimodal.mm_process_engine import MMProcessEngine
@@ -17,7 +16,6 @@ class RtpLLMOp:
         engine_config: "EngineConfig",
         model: "BaseModel",
         propose_model: Optional["ProposeModel"] = None,
-        token_processor: Optional["TokenProcessor"] = None,
         mm_process_engine: Optional["MMProcessEngine"] = None,
     ):
         self.engine_config = engine_config
@@ -29,11 +27,19 @@ class RtpLLMOp:
         from rtp_llm.ops import RtpLLMOp as CppRtpLLMOp
 
         self.ft_op = CppRtpLLMOp()
-        self.token_processor = token_processor
         self.mm_process_engine = mm_process_engine
 
     def start(self):
         self.weight = self.model.weight
+        # Resident weights restart: size the KV cache as the cold start did (see KVCacheConfig).
+        draft = self.propose_model.model if self.propose_model is not None else None
+        kv_cache_config = self.engine_config.kv_cache_config
+        kv_cache_config.target_initialize_gpu_growth_bytes = (
+            self.model.resident_initialize_gpu_growth_bytes
+        )
+        kv_cache_config.draft_initialize_gpu_growth_bytes = (
+            0 if draft is None else draft.resident_initialize_gpu_growth_bytes
+        )
         logging.info("engine_config: %s", self.engine_config.to_string())
         from rtp_llm.telemetry.config import load_trace_config
 
@@ -45,10 +51,12 @@ class RtpLLMOp:
             self.engine_config,
             self.model.vit_config,
             self.propose_model,
-            self.token_processor,
             self.mm_process_engine,
             trace_config,
         )
+
+    def set_serving(self, serving: bool) -> None:
+        self.ft_op.set_serving(serving)
 
     def stop(self):
         self.ft_op.stop()  # type: ignore

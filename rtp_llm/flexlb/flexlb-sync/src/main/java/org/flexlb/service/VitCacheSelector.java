@@ -49,8 +49,7 @@ public class VitCacheSelector {
             return null;
         }
         WorkerEndpoint.GenerationPin pin =
-                workers.captureEndpoint(
-                        RoleType.VIT, result.getServerIp() + ":" + result.getHttpPort());
+                workers.captureEndpoint(RoleType.VIT, result.getPhysicalIpPort());
         if (pin == null) {
             return null;
         }
@@ -73,7 +72,8 @@ public class VitCacheSelector {
         Map<String, Candidate> candidates = directory.candidates(group, keys);
         long now = System.currentTimeMillis();
         if (now - pendingPrunedAt >= 5000) {
-            pending.values().removeIf(p -> !p.matches(candidates.get(p.worker().getIpPort()), now));
+            pending.values()
+                    .removeIf(p -> !p.matches(candidates.get(p.worker().routingAddress()), now));
             pendingPrunedAt = now;
         }
         List<Candidate> best = new ArrayList<>();
@@ -131,15 +131,15 @@ public class VitCacheSelector {
      */
     public synchronized ServerStatus validate(BalanceContext ctx, String group) {
         ServerStatus selected = ctx.getRequest().getSelectedVit();
-        if (selected == null) {
+        if (selected == null || selected.getServerIp() == null || selected.getHttpPort() <= 0) {
             return errorStatus(StrategyErrorType.NO_VIT_WORKER);
         }
-        try (var pin =
-                workers.captureEndpoint(
-                        RoleType.VIT, selected.getServerIp() + ":" + selected.getHttpPort())) {
+        int selectedEngineIndex = Objects.requireNonNullElse(selected.getEngineIndex(), 0);
+        try (var pin = workers.captureEndpoint(RoleType.VIT, selected.getPhysicalIpPort())) {
             WorkerStatus worker = pin == null ? null : pin.endpoint().getStatus();
             if (selected.getRole() != RoleType.VIT
                     || worker == null
+                    || selectedEngineIndex != worker.getEngineIndex()
                     || (group != null && !Objects.equals(group, worker.getGroup()))
                     || selected.getGrpcPort() != worker.getGrpcPort()
                     || !Objects.equals(selected.getGroup(), worker.getGroup())
@@ -163,6 +163,7 @@ public class VitCacheSelector {
         status.setWorkerGeneration(worker.getGenerationId());
         status.setServerIp(worker.getIp());
         status.setHttpPort(worker.getPort());
+        status.setSelectedEngineIndex(worker.getEngineIndex(), worker.getMultiEngineNum());
         status.setGrpcPort(worker.getGrpcPort());
         status.setGroup(worker.getGroup());
         status.setRequestId(requestId);

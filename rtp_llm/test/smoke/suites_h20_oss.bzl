@@ -1,4 +1,5 @@
-load("//rtp_llm/test/smoke:defs.bzl", "smoke_test")
+load("//rtp_llm/test/smoke:cache_tier_args.bzl", "HOST_REUSE_AFTER_DEMOTION_ARGS")
+load("//rtp_llm/test/smoke:defs.bzl", "shared_smoke_test", "smoke_test")
 load("//rtp_llm/test/smoke:suites_remote_cache.bzl", "REMOTE_CACHE_DEVICE_STORE_ARGS")
 
 def h20_oss_suites():
@@ -14,7 +15,6 @@ def h20_oss_suites():
     #                                                     this file; lost only for
     #                                                     the MLA kernel path.
     #   --absorb_opt_len 1       MLA absorb path          no carrier left
-    #   --decode_entrance 1      decode-entrance routing  no carrier left
     #   --redundant_expert 24    non-zero EPLB redundancy no carrier left
     #   --hack_layer_num 1       truncated-layer load     no carrier left
     # The internal cuda13 DSv4 suites exercise graph capture and cache reuse on
@@ -32,11 +32,11 @@ def h20_oss_suites():
         name = "smoke_h20_mla",
         tests = [
             smoke_test(
-                name = "mla_kernel_block_size",
-                task_info = "data/model/glm5/glm_5_fp8_q_r_h20.json",
-                smoke_args = "--warm_up 0 --seq_size_per_block 512 --act_type BF16 --enable_cuda_graph 0 --tp_size 1 --world_size 1 --dp_size 1 --fp8_kv_cache 1 --kernel_seq_size_per_block 64",
-                envs = [],
-                gpu_type = ["H20_CU13"],
+                name="mla_kernel_block_size",
+                task_info="data/model/glm5/glm_5_fp8_q_r_h20.json",
+                smoke_args="--warm_up 0 --seq_size_per_block 512 --act_type BF16 --enable_cuda_graph 0 --tp_size 1 --world_size 1 --dp_size 1 --fp8_kv_cache 1 --kernel_seq_size_per_block 64",
+                envs=[],
+                gpu_type=["H20_CU13"],
             ),
             # Cold start (--warm_up 0) plus DeepEP init can exceed the default
             # 5s KV load deadline (load_cache_timeout_ms); the first PD request
@@ -163,6 +163,203 @@ def h20_oss_suites():
     native.test_suite(
         name = "smoke_h20_dense",
         tests = [
+            # Prefill/Decode P2P cases; repeated entrance names below share the same tests.
+            # Dense models cover asymmetric TP, DP routing and prefix reuse.
+            smoke_test(
+                name="dense_dp_sep_tp2",
+                task_info="data/model/qwen25/q_r_dp_sep_tp2.json",
+                gpu_type=["H20_CU13"],
+                envs={
+                    "prefill": [
+                        "PYTHONUNBUFFERED=TRUE",
+                        "LOG_LEVEL=INFO",
+                    ],
+                    "decode": [
+                        "PYTHONUNBUFFERED=TRUE",
+                        "LOG_LEVEL=INFO",
+                    ],
+                },
+                smoke_args={
+                    "prefill": "--warm_up 0 --seq_size_per_block 8 --act_type FP16 --cache_store_rdma_mode 0 --use_local 1 --role_type PREFILL --tp_size 2 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192",
+                    "decode": "--warm_up 0 --seq_size_per_block 8 --act_type FP16 --cache_store_rdma_mode 0 --use_local 1 --role_type DECODE --tp_size 2 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192",
+                },
+            ),
+            shared_smoke_test(
+                name="dense_dp_sep_tp2_decode_entrance",
+                test="dense_dp_sep_tp2",
+            ),
+            smoke_test(
+                name="dense_dp_sep_tp1_to_tp2",
+                task_info="data/model/qwen25/q_r_dp_sep_tp2.json",
+                gpu_type=["H20_CU13"],
+                envs={
+                    "prefill": [
+                        "PYTHONUNBUFFERED=TRUE",
+                        "LOG_LEVEL=INFO",
+                    ],
+                    "decode": [
+                        "PYTHONUNBUFFERED=TRUE",
+                        "LOG_LEVEL=INFO",
+                    ],
+                },
+                smoke_args={
+                    "prefill": "--warm_up 0 --seq_size_per_block 8 --act_type FP16 --cache_store_rdma_mode 0 --use_local 1 --role_type PREFILL --tp_size 1 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192",
+                    "decode": "--warm_up 0 --seq_size_per_block 8 --act_type FP16 --cache_store_rdma_mode 0 --use_local 1 --role_type DECODE --tp_size 2 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192",
+                },
+            ),
+            shared_smoke_test(
+                name="dense_dp_sep_tp1_to_tp2_decode_entrance",
+                test="dense_dp_sep_tp1_to_tp2",
+            ),
+            smoke_test(
+                name="dense_dp_sep_tp2_to_tp1",
+                task_info="data/model/qwen25/q_r_dp_sep_tp2.json",
+                gpu_type=["H20_CU13"],
+                envs={
+                    "prefill": [
+                        "PYTHONUNBUFFERED=TRUE",
+                        "LOG_LEVEL=INFO",
+                    ],
+                    "decode": [
+                        "PYTHONUNBUFFERED=TRUE",
+                        "LOG_LEVEL=INFO",
+                    ],
+                },
+                smoke_args={
+                    "prefill": "--warm_up 0 --seq_size_per_block 8 --act_type FP16 --cache_store_rdma_mode 0 --use_local 1 --role_type PREFILL --tp_size 2 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192",
+                    "decode": "--warm_up 0 --seq_size_per_block 8 --act_type FP16 --cache_store_rdma_mode 0 --use_local 1 --role_type DECODE --tp_size 1 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192",
+                },
+            ),
+            shared_smoke_test(
+                name="dense_dp_sep_tp2_to_tp1_decode_entrance",
+                test="dense_dp_sep_tp2_to_tp1",
+            ),
+            smoke_test(
+                name="dense_dp_sep_tp2_to_tp1_decode_entrance_reuse",
+                task_info="data/model/qwen25/q_r_dp_sep_p2p_reuse.json",
+                gpu_type=["H20_CU13"],
+                envs={
+                    "prefill": [
+                        "PYTHONUNBUFFERED=TRUE",
+                        "LOG_LEVEL=INFO",
+                    ],
+                    "decode": [
+                        "PYTHONUNBUFFERED=TRUE",
+                        "LOG_LEVEL=INFO",
+                    ],
+                },
+                smoke_args={
+                    "prefill": "--warm_up 0 --reuse_cache 1 --seq_size_per_block 8 --act_type FP16 --cache_store_rdma_mode 0 --use_local 1 --role_type PREFILL --tp_size 2 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192",
+                    "decode": "--warm_up 0 --reuse_cache 1 --seq_size_per_block 8 --act_type FP16 --cache_store_rdma_mode 0 --use_local 1 --role_type DECODE --tp_size 1 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192",
+                },
+            ),
+            # P2P TransferPlan asymmetric topology matrix. Keep each topology
+            # as a standalone target so every run has an unambiguous log and
+            # a dedicated validation document.
+            smoke_test(
+                name="p2p_cp2_to_tp2_decode_entrance",
+                task_info="data/model/qwen25/q_r_dp_sep_p2p_reuse_cp2.json",
+                gpu_type=["H20_CU13"],
+                envs={
+                    "prefill": ["PYTHONUNBUFFERED=TRUE", "LOG_LEVEL=INFO"],
+                    "decode": ["PYTHONUNBUFFERED=TRUE", "LOG_LEVEL=INFO"],
+                },
+                smoke_args={
+                    "prefill": "--warm_up 0 --reuse_cache 1 --seq_size_per_block 8 --act_type BF16 --cache_store_rdma_mode 0 --use_local 1 --role_type PREFILL --tp_size 2 --dp_size 1 --world_size 2 --cp_rotate_method ALL_GATHER --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192",
+                    "decode": "--warm_up 0 --reuse_cache 1 --seq_size_per_block 8 --act_type BF16 --cache_store_rdma_mode 0 --use_local 1 --role_type DECODE --tp_size 2 --dp_size 1 --world_size 2 --cp_rotate_method PREFILL_CP --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192",
+                },
+            ),
+            smoke_test(
+                name="p2p_tp2_to_tp2_bf16_decode_entrance",
+                task_info="data/model/qwen25/q_r_dp_sep_p2p_reuse_cp2.json",
+                gpu_type=["H20_CU13"],
+                envs={
+                    "prefill": ["PYTHONUNBUFFERED=TRUE", "LOG_LEVEL=INFO"],
+                    "decode": ["PYTHONUNBUFFERED=TRUE", "LOG_LEVEL=INFO"],
+                },
+                smoke_args={
+                    "prefill": "--warm_up 0 --reuse_cache 1 --seq_size_per_block 8 --act_type BF16 --cache_store_rdma_mode 0 --use_local 1 --role_type PREFILL --tp_size 2 --dp_size 1 --world_size 2 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192",
+                    "decode": "--warm_up 0 --reuse_cache 1 --seq_size_per_block 8 --act_type BF16 --cache_store_rdma_mode 0 --use_local 1 --role_type DECODE --tp_size 2 --dp_size 1 --world_size 2 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192",
+                },
+            ),
+            smoke_test(
+                name="p2p_tp2_to_tp2_bf16_decode_writeback",
+                task_info="data/model/qwen25/q_r_dp_sep_p2p_writeback.json",
+                gpu_type=["H20_CU13"],
+                envs={
+                    "prefill": ["PYTHONUNBUFFERED=TRUE", "LOG_LEVEL=INFO"],
+                    "decode": ["PYTHONUNBUFFERED=TRUE", "LOG_LEVEL=INFO"],
+                },
+                smoke_args={
+                    "prefill": "--warm_up 0 --reuse_cache 1 --seq_size_per_block 16 --kernel_seq_size_per_block 16 --act_type BF16 --cache_store_rdma_mode 0 --use_local 1 --role_type PREFILL --tp_size 2 --dp_size 1 --world_size 2 --p2p_writeback_enable 1 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192 --kv_cache_mem_mb 1024",
+                    "decode": "--warm_up 0 --reuse_cache 1 --seq_size_per_block 16 --kernel_seq_size_per_block 16 --act_type BF16 --cache_store_rdma_mode 0 --use_local 1 --role_type DECODE --tp_size 2 --dp_size 1 --world_size 2 --p2p_writeback_enable 1 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192 --kv_cache_mem_mb 1024",
+                },
+            ),
+            smoke_test(
+                name="p2p_tp2_to_tp1_bf16_decode_writeback",
+                task_info="data/model/qwen25/q_r_dp_sep_p2p_writeback.json",
+                gpu_type=["H20_CU13"],
+                envs={
+                    "prefill": ["PYTHONUNBUFFERED=TRUE", "LOG_LEVEL=INFO"],
+                    "decode": ["PYTHONUNBUFFERED=TRUE", "LOG_LEVEL=INFO"],
+                },
+                smoke_args={
+                    "prefill": "--warm_up 0 --reuse_cache 1 --seq_size_per_block 16 --kernel_seq_size_per_block 16 --act_type BF16 --cache_store_rdma_mode 0 --use_local 1 --role_type PREFILL --tp_size 2 --dp_size 1 --world_size 2 --p2p_writeback_enable 1 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192 --kv_cache_mem_mb 1024",
+                    "decode": "--warm_up 0 --reuse_cache 1 --seq_size_per_block 16 --kernel_seq_size_per_block 16 --act_type BF16 --cache_store_rdma_mode 0 --use_local 1 --role_type DECODE --tp_size 1 --dp_size 1 --world_size 1 --p2p_writeback_enable 1 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192 --kv_cache_mem_mb 1024",
+                },
+            ),
+            smoke_test(
+                name="p2p_tp1_to_tp2_bf16_decode_writeback",
+                task_info="data/model/qwen25/q_r_dp_sep_p2p_writeback.json",
+                gpu_type=["H20_CU13"],
+                envs={
+                    "prefill": ["PYTHONUNBUFFERED=TRUE", "LOG_LEVEL=INFO"],
+                    "decode": ["PYTHONUNBUFFERED=TRUE", "LOG_LEVEL=INFO"],
+                },
+                smoke_args={
+                    "prefill": "--warm_up 0 --reuse_cache 1 --seq_size_per_block 16 --kernel_seq_size_per_block 16 --act_type BF16 --cache_store_rdma_mode 0 --use_local 1 --role_type PREFILL --tp_size 1 --dp_size 1 --world_size 1 --p2p_writeback_enable 1 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192 --kv_cache_mem_mb 1024",
+                    "decode": "--warm_up 0 --reuse_cache 1 --seq_size_per_block 16 --kernel_seq_size_per_block 16 --act_type BF16 --cache_store_rdma_mode 0 --use_local 1 --role_type DECODE --tp_size 2 --dp_size 1 --world_size 2 --p2p_writeback_enable 1 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192 --kv_cache_mem_mb 1024",
+                },
+            ),
+            smoke_test(
+                name="p2p_tp2_to_dp2_decode_entrance",
+                task_info="data/model/qwen25/q_r_dp_sep_p2p_reuse_dp2.json",
+                gpu_type=["H20_CU13"],
+                envs={
+                    "prefill": ["PYTHONUNBUFFERED=TRUE", "LOG_LEVEL=INFO"],
+                    "decode": ["PYTHONUNBUFFERED=TRUE", "LOG_LEVEL=INFO"],
+                },
+                smoke_args={
+                    "prefill": "--warm_up 0 --reuse_cache 1 --seq_size_per_block 8 --act_type FP16 --cache_store_rdma_mode 0 --use_local 1 --role_type PREFILL --tp_size 2 --dp_size 1 --world_size 2 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192",
+                    "decode": "--warm_up 0 --reuse_cache 1 --seq_size_per_block 8 --act_type FP16 --cache_store_rdma_mode 0 --use_local 1 --role_type DECODE --tp_size 1 --dp_size 2 --world_size 2 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192",
+                },
+            ),
+            smoke_test(
+                name="p2p_tp1_to_dp2_tp2_decode_entrance",
+                task_info="data/model/qwen25/q_r_dp_sep_p2p_reuse_dp2.json",
+                gpu_type=["H20_CU13"],
+                envs={
+                    "prefill": ["PYTHONUNBUFFERED=TRUE", "LOG_LEVEL=INFO"],
+                    "decode": ["PYTHONUNBUFFERED=TRUE", "LOG_LEVEL=INFO"],
+                },
+                smoke_args={
+                    "prefill": "--warm_up 0 --reuse_cache 1 --seq_size_per_block 8 --act_type FP16 --cache_store_rdma_mode 0 --use_local 1 --role_type PREFILL --tp_size 1 --dp_size 1 --world_size 1 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192",
+                    "decode": "--warm_up 0 --reuse_cache 1 --seq_size_per_block 8 --act_type FP16 --cache_store_rdma_mode 0 --use_local 1 --role_type DECODE --tp_size 2 --dp_size 2 --world_size 4 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192",
+                },
+            ),
+            smoke_test(
+                name="p2p_tp2_to_dp3_decode_entrance",
+                task_info="data/model/qwen25/q_r_dp_sep_p2p_reuse_dp3.json",
+                gpu_type=["H20_CU13"],
+                envs={
+                    "prefill": ["PYTHONUNBUFFERED=TRUE", "LOG_LEVEL=INFO"],
+                    "decode": ["PYTHONUNBUFFERED=TRUE", "LOG_LEVEL=INFO"],
+                },
+                smoke_args={
+                    "prefill": "--warm_up 0 --reuse_cache 1 --seq_size_per_block 8 --act_type FP16 --cache_store_rdma_mode 0 --use_local 1 --role_type PREFILL --tp_size 2 --dp_size 1 --world_size 2 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192",
+                    "decode": "--warm_up 0 --reuse_cache 1 --seq_size_per_block 8 --act_type FP16 --cache_store_rdma_mode 0 --use_local 1 --role_type DECODE --tp_size 1 --dp_size 3 --world_size 3 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 8192",
+                },
+            ),
             smoke_test(
                 name = "dense_generation_prefill_cuda_graph",
                 task_info = "data/model/qwen25/q_r_generation_prefill_cuda_graph.json",
@@ -297,6 +494,17 @@ def h20_oss_suites():
                 smoke_args = "--act_type BF16 --seq_size_per_block 2048 --tp_size 2 --max_seq_len 12800 --reserver_runtime_mem_mb 10000 --sp_model_type qwen35_moe_mtp --gen_num_per_cycle 4 --sp_type eagle --sp_checkpoint_path /mnt/nas1/hf/Qwen3.5-35B-A3B-FP8 --sp_act_type bf16",
                 gpu_type = ["H20_CU13"],
             ),
+            # Exercise the Decode entry with separate Prefill/Decode engines and frontend routing.
+            smoke_test(
+                name="next_mtp_basic_decode_entrance",
+                task_info="data/model/qwen3_next/q_r_next_fp8_tp2_mtp_decode_entrance.json",
+                smoke_args = {
+                    "frontend": "--role_type FRONTEND --use_local 1 --warm_up 0",
+                    "prefill": "--act_type BF16 --seq_size_per_block 2048 --tp_size 2 --max_seq_len 12800 --reserver_runtime_mem_mb 10000 --sp_model_type qwen35_moe_mtp --gen_num_per_cycle 4 --sp_type eagle --sp_checkpoint_path /mnt/nas1/hf/Qwen3.5-35B-A3B-FP8 --sp_act_type bf16" + " --role_type PREFILL --cache_store_rdma_mode 0 --warm_up 0",
+                    "decode": "--act_type BF16 --seq_size_per_block 2048 --tp_size 2 --max_seq_len 12800 --reserver_runtime_mem_mb 10000 --sp_model_type qwen35_moe_mtp --gen_num_per_cycle 4 --sp_type eagle --sp_checkpoint_path /mnt/nas1/hf/Qwen3.5-35B-A3B-FP8 --sp_act_type bf16" + " --role_type DECODE --cache_store_rdma_mode 0 --warm_up 0",
+                },
+                gpu_type=["H20_CU13"],
+            ),
             smoke_test(
                 name = "next_mtp_reuse",
                 task_info = "data/model/qwen3_next/q_r_next_fp8_tp2_mtp_reuse_cache.json",
@@ -343,7 +551,7 @@ def h20_oss_suites():
                 name = "next_long_reuse_memcache",
                 task_info = "data/model/qwen3_next/q_r_next_fp8_tp2_long_input_reuse_memory.json",
                 sleep_time_qr = 10,
-                smoke_args = "--tp_size 2 --act_type BF16 --seq_size_per_block 2048 --reuse_cache_tail_blocks 8 --reuse_cache 1 --enable_device_cache 0 --enable_memory_cache 1 --memory_cache_size_mb 1024",
+                smoke_args = ("--tp_size 2 --act_type BF16 --seq_size_per_block 2048 --reuse_cache_tail_blocks 8 --reuse_cache 1 --memory_cache_size_mb 1024" + HOST_REUSE_AFTER_DEMOTION_ARGS),
                 gpu_type = ["H20_CU13"],
             ),
             smoke_test(
@@ -357,7 +565,7 @@ def h20_oss_suites():
                 name = "next_long_reuse_remote",
                 task_info = "data/model/qwen3_next/q_r_next_fp8_tp2_long_input_reuse_remote_only.json",
                 sleep_time_qr = 10,
-                smoke_args = "--tp_size 2 --act_type BF16 --seq_size_per_block 2048 --reuse_cache_tail_blocks 8 --reuse_cache 1 --enable_remote_cache 1 --kvcm_put_timeout_ms 17000 --kvcm_get_timeout_ms 17000 --kvcm_get_broadcast_timeout 20000 --kvcm_put_broadcast_timeout 20000" + REMOTE_CACHE_DEVICE_STORE_ARGS,
+                smoke_args = "--tp_size 2 --act_type BF16 --seq_size_per_block 2048 --reuse_cache_tail_blocks 8 --reuse_cache 1 --enable_remote_cache 1 --kvcm_put_timeout_ms 17000 --kvcm_get_timeout_ms 17000 --kvcm_task_timeout_ms 20000" + REMOTE_CACHE_DEVICE_STORE_ARGS,
                 gpu_type = ["H20_CU13"],
                 kvcm_envs = ["KVCM_LOG_LEVEL=DEBUG"],
                 data = ["//3rdparty/remote_kv_cache_manager:remote_kv_cache_manager_server_bin"],
@@ -366,7 +574,7 @@ def h20_oss_suites():
                 name = "next_long_reuse_remote_device",
                 task_info = "data/model/qwen3_next/q_r_next_fp8_tp2_long_input_reuse_device.json",
                 sleep_time_qr = 10,
-                smoke_args = "--tp_size 2 --act_type BF16 --seq_size_per_block 2048 --reuse_cache_tail_blocks 8 --reuse_cache 1 --enable_device_cache 1 --enable_memory_cache 0 --enable_remote_cache 1 --kvcm_put_timeout_ms 17000 --kvcm_get_timeout_ms 17000 --kvcm_get_broadcast_timeout 20000 --kvcm_put_broadcast_timeout 20000",
+                smoke_args = "--tp_size 2 --act_type BF16 --seq_size_per_block 2048 --reuse_cache_tail_blocks 8 --reuse_cache 1 --enable_device_cache 1 --enable_memory_cache 0 --enable_remote_cache 1 --kvcm_put_timeout_ms 17000 --kvcm_get_timeout_ms 17000 --kvcm_task_timeout_ms 20000",
                 gpu_type = ["H20_CU13"],
                 kvcm_envs = ["KVCM_LOG_LEVEL=DEBUG"],
                 data = ["//3rdparty/remote_kv_cache_manager:remote_kv_cache_manager_server_bin"],
@@ -398,6 +606,7 @@ def h20_oss_suites():
                     "decode": [],
                 },
                 smoke_args = {
+                    "frontend": "--use_local 1 --role_type FRONTEND --warm_up 0 --frontend_server_count 1",
                     "prefill": "--warm_up 0 --role_type PREFILL --cache_store_rdma_mode 0 --use_local 1 --load_cache_timeout_ms 120000 --tp_size 2 --dp_size 2 --world_size 4 --act_type BF16 --seq_size_per_block 2048 --reserver_runtime_mem_mb 12000 --use_deepep_moe 1 --use_deepep_low_latency 1",
                     "decode": "--warm_up 0 --role_type DECODE --cache_store_rdma_mode 0 --use_local 1 --load_cache_timeout_ms 120000 --tp_size 2 --dp_size 2 --world_size 4 --act_type BF16 --seq_size_per_block 2048 --reserver_runtime_mem_mb 12000 --use_deepep_moe 1 --use_deepep_low_latency 1",
                 },
@@ -413,10 +622,25 @@ def h20_oss_suites():
                 name = "next_pd",
                 task_info = "data/model/qwen3_next/q_r_next_fp8_tp2_pd_sep.json",
                 smoke_args = {
+                    "frontend": "--use_local 1 --role_type FRONTEND --warm_up 0",
                     "prefill": "--load_cache_timeout_ms 120000 --seq_size_per_block 2048 --act_type BF16 --role_type PREFILL --cache_store_rdma_mode 0 --use_local 1 --tp_size 2 --reserver_runtime_mem_mb 9861 --ssm_state_dtype fp32",
                     "decode": "--load_cache_timeout_ms 120000 --seq_size_per_block 2048 --act_type BF16 --role_type DECODE --cache_store_rdma_mode 0 --use_local 1 --tp_size 2 --reserver_runtime_mem_mb 9861 --ssm_state_dtype fp32",
                 },
                 gpu_type = ["H20_CU13"],
+            ),
+            # Direct Decode HTTP entry; the companion case uses a separate Frontend.
+            smoke_test(
+                name="next_pd_decode_entrance",
+                task_info="data/model/qwen3_next/q_r_next_fp8_tp2_pd_sep_decode_entrance.json",
+                envs={
+                    "prefill": [],
+                    "decode": [],
+                },
+                smoke_args={
+                    "prefill": "--load_cache_timeout_ms 120000 --seq_size_per_block 2048 --act_type BF16 --role_type PREFILL --cache_store_rdma_mode 0 --use_local 1 --tp_size 2 --reserver_runtime_mem_mb 9861 --ssm_state_dtype fp32",
+                    "decode": "--load_cache_timeout_ms 120000 --seq_size_per_block 2048 --act_type BF16 --role_type DECODE --cache_store_rdma_mode 0 --use_local 1 --tp_size 2 --reserver_runtime_mem_mb 9861 --ssm_state_dtype fp32"
+                },
+                gpu_type=["H20_CU13"],
             ),
             # DashSc gRPC frontend smoke. Tokenizes client-side, sends INT32
             # input_ids via predict_v2.proto ModelStreamInfer to port (START_PORT+8),
@@ -467,7 +691,7 @@ def h20_oss_suites():
                 name = "kimi_long_reuse_memcache",
                 task_info = "data/model/kimi_linear/q_r_bf16_tp2_long_input_reuse_cache_memory.json",
                 sleep_time_qr = 10,
-                smoke_args = "--tp_size 2 --act_type BF16 --max_seq_len 16384 --seq_size_per_block 2048 --reuse_cache_tail_blocks 8 --reuse_cache 1 --enable_device_cache 0 --enable_memory_cache 1 --memory_cache_size_mb 2048 --ssm_state_dtype fp32 --reserver_runtime_mem_mb 8192",
+                smoke_args = ("--tp_size 2 --act_type BF16 --max_seq_len 16384 --seq_size_per_block 2048 --reuse_cache_tail_blocks 8 --reuse_cache 1 --memory_cache_size_mb 2048 --ssm_state_dtype fp32 --reserver_runtime_mem_mb 8192" + HOST_REUSE_AFTER_DEMOTION_ARGS),
                 envs = ["TRITON_AUTOTUNE_CACHE_MODE=cached"],
                 gpu_type = ["H20_CU13"],
             ),
@@ -490,6 +714,7 @@ def h20_oss_suites():
                 name = "kimi_pd",
                 task_info = "data/model/kimi_linear/q_r_bf16_tp2_pd_sep.json",
                 smoke_args = {
+                    "frontend": "--use_local 1 --role_type FRONTEND --warm_up 0",
                     "prefill": "--seq_size_per_block 2048 --act_type BF16 --role_type PREFILL --cache_store_rdma_mode 0 --use_local 1 --tp_size 2 --ssm_state_dtype fp32 --reserver_runtime_mem_mb 8192",
                     "decode": "--seq_size_per_block 2048 --act_type BF16 --role_type DECODE --cache_store_rdma_mode 0 --use_local 1 --tp_size 2 --ssm_state_dtype fp32 --reserver_runtime_mem_mb 8192",
                 },
@@ -523,7 +748,7 @@ def h20_oss_suites():
             smoke_test(
                 name = "eagle_mtp_reuse_host",
                 task_info = "data/model/qwen2_14b/q_r_mtp_reuse_host_cache.json",
-                smoke_args = "--reuse_cache 1 --enable_device_cache 0 --enable_memory_cache 1 --enable_disk_cache 0 --enable_remote_cache 0 --memory_cache_size_mb 1024 --max_seq_len 16384 --sp_type eagle --gen_num_per_cycle 4 --act_type FP16 --sp_model_type qwen_2-mtp --sp_checkpoint_path /mnt/nas1/mtp_reg/qwen2_14b_draft/  --warm_up 0 --reserver_runtime_mem_mb 21954 --tp_size 2",
+                smoke_args = ("--reuse_cache 1 --enable_disk_cache 0 --enable_remote_cache 0 --memory_cache_size_mb 1024 --max_seq_len 16384 --sp_type eagle --gen_num_per_cycle 4 --act_type FP16 --sp_model_type qwen_2-mtp --sp_checkpoint_path /mnt/nas1/mtp_reg/qwen2_14b_draft/  --warm_up 0 --reserver_runtime_mem_mb 21954 --tp_size 2" + HOST_REUSE_AFTER_DEMOTION_ARGS),
                 sleep_time_qr = 10,
                 gpu_type = ["H20_CU13"],
             ),
@@ -557,8 +782,22 @@ def h20_oss_suites():
                 data = ["//3rdparty/remote_kv_cache_manager:remote_kv_cache_manager_server_bin"],
                 kvcm_envs = ["KVCM_LOG_LEVEL=DEBUG"],
                 sleep_time_qr = 20,
-                smoke_args = "--warm_up 0 --sp_type eagle --gen_num_per_cycle 4 --sp_model_type qwen_2-mtp --tp_size 2 --sp_checkpoint_path /mnt/nas1/mtp_reg/qwen2_14b_draft/ --act_type FP16 --reuse_cache 1 --seq_size_per_block 8 --max_seq_len 16384 --warm_up 0 --reserver_runtime_mem_mb 21954 --enable_remote_cache true --kvcm_put_timeout_ms 12000 --kvcm_get_timeout_ms 12000 --kvcm_get_broadcast_timeout 15000 --kvcm_put_broadcast_timeout 15000" + REMOTE_CACHE_DEVICE_STORE_ARGS,
+                smoke_args = "--warm_up 0 --sp_type eagle --gen_num_per_cycle 4 --sp_model_type qwen_2-mtp --tp_size 2 --sp_checkpoint_path /mnt/nas1/mtp_reg/qwen2_14b_draft/ --act_type FP16 --reuse_cache 1 --seq_size_per_block 8 --max_seq_len 16384 --warm_up 0 --reserver_runtime_mem_mb 21954 --enable_remote_cache true --kvcm_put_timeout_ms 12000 --kvcm_get_timeout_ms 12000 --kvcm_task_timeout_ms 20000" + REMOTE_CACHE_DEVICE_STORE_ARGS,
                 gpu_type = ["H20_CU13"],
+            ),
+            # Exercise the Decode entry with separate Prefill/Decode engines and frontend routing.
+            smoke_test(
+                name="eagle_remote_cache_tp2_decode_entrance",
+                task_info="data/model/qwen_sp/q_r_remote_cache_sp_tpsize2_decode_entrance.json",
+                data=["//3rdparty/remote_kv_cache_manager:remote_kv_cache_manager_server_bin"],
+                kvcm_envs=["KVCM_LOG_LEVEL=DEBUG"],
+                sleep_time_qr=20,
+                smoke_args = {
+                    "frontend": "--role_type FRONTEND --use_local 1 --warm_up 0",
+                    "prefill": "--warm_up 0 --sp_type eagle --gen_num_per_cycle 4 --sp_model_type qwen_2-mtp --tp_size 2 --sp_checkpoint_path /mnt/nas1/mtp_reg/qwen2_14b_draft/ --act_type FP16 --reuse_cache 1 --seq_size_per_block 8 --max_seq_len 16384 --all_reduce_backend nccl --warm_up 0 --reserver_runtime_mem_mb 21954 --enable_remote_cache true --kvcm_put_timeout_ms 12000 --kvcm_get_timeout_ms 12000 --kvcm_get_broadcast_timeout 15000 --kvcm_put_broadcast_timeout 15000" + REMOTE_CACHE_DEVICE_STORE_ARGS + " --role_type PREFILL --cache_store_rdma_mode 0 --warm_up 0",
+                    "decode": "--warm_up 0 --sp_type eagle --gen_num_per_cycle 4 --sp_model_type qwen_2-mtp --tp_size 2 --sp_checkpoint_path /mnt/nas1/mtp_reg/qwen2_14b_draft/ --act_type FP16 --reuse_cache 1 --seq_size_per_block 8 --max_seq_len 16384 --all_reduce_backend nccl --warm_up 0 --reserver_runtime_mem_mb 21954 --enable_remote_cache true --kvcm_put_timeout_ms 12000 --kvcm_get_timeout_ms 12000 --kvcm_get_broadcast_timeout 15000 --kvcm_put_broadcast_timeout 15000" + REMOTE_CACHE_DEVICE_STORE_ARGS + " --role_type DECODE --cache_store_rdma_mode 0 --warm_up 0",
+                },
+                gpu_type=["H20_CU13"],
             ),
         ],
     )
@@ -619,6 +858,8 @@ def h20_oss_suites():
                 name = "qwen3_vl_cp2",
                 task_info = "data/model/qwen_vl/q_r_3_cp2.json",
                 smoke_args = {
+                    "frontend": "--use_local 1 --role_type FRONTEND --warm_up 0",
+                    "vit": "--act_type BF16 --use_local 1 --use_local_preprocess 1",
                     "prefill": "--warm_up 0 --act_type BF16 --cache_store_rdma_mode 0 --use_local 1 --use_local_preprocess 1 --role_type PREFILL --tp_size 2 --world_size 2 --dp_size 1 --reuse_cache 1 --enable_cuda_graph 0 --cp_rotate_method ALL_GATHER",
                     "decode": "--warm_up 0 --act_type BF16 --cache_store_rdma_mode 0 --use_local 1 --role_type DECODE --tp_size 2 --world_size 2 --dp_size 1 --reuse_cache 1 --enable_cuda_graph 0 --cp_rotate_method PREFILL_CP",
                 },
@@ -647,6 +888,8 @@ def h20_oss_suites():
                 name = "qwen35_moe_vl_fp8",
                 task_info = "data/model/qwen35/q_r_35b_moe_vl_fp8.json",
                 smoke_args = {
+                    "frontend": "--use_local 1 --role_type FRONTEND --warm_up 0",
+                    "vit": "--act_type BF16 --use_local 1 --use_local_preprocess 1",
                     "prefill": "--use_local 1 --load_cache_timeout_ms 120000 --role_type PREFILL --tp_size 2 --act_type BF16 --seq_size_per_block 2048 --max_seq_len 8192 --enable_cuda_graph 0 --warm_up 0 --concurrency_limit 8 --reserver_runtime_mem_mb 8192",
                     "decode": "--use_local 1 --load_cache_timeout_ms 120000 --role_type DECODE  --tp_size 2 --act_type BF16 --seq_size_per_block 2048 --max_seq_len 8192 --enable_cuda_graph 1 --warm_up 0 --concurrency_limit 8 --reserver_runtime_mem_mb 8192 --use_deepep_moe 1 --use_deepep_low_latency 1",
                 },

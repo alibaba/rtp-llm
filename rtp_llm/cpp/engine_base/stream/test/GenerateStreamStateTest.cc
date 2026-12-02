@@ -10,6 +10,7 @@
 
 #define private public
 #define protected public
+#include "rtp_llm/cpp/metrics/ServiceStatus.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
@@ -127,6 +128,14 @@ TEST_F(GenerateStreamStateTest, testInitialStateIsWaiting) {
 }
 
 TEST_F(GenerateStreamStateTest, testMallocRetryMetricsIndependentOfTerminalOutcome) {
+    startKmonServiceStatus(nullptr);
+    setKmonServiceServing(true);
+    struct StopTestMetrics {
+        ~StopTestMetrics() {
+            stopKmonServiceStatus();
+        }
+    } stop_test_metrics;
+
     const struct {
         ErrorCode error;
         int       retries;
@@ -139,9 +148,9 @@ TEST_F(GenerateStreamStateTest, testMallocRetryMetricsIndependentOfTerminalOutco
                  {ErrorCode::DECODE_MALLOC_FAILED, 0}};
     for (const auto& test : cases) {
         SCOPED_TRACE(testing::Message() << "error=" << static_cast<int>(test.error) << " retries=" << test.retries);
-        kmonitor::MetricsTags tags;
-        auto                  reporter = std::make_shared<kmonitor::MetricsReporter>("", "", tags);
-        auto                  stream   = createStream({1, 2, 3}, /*reuse_cache=*/false, RoleType::PREFILL);
+        auto tags     = kmonTagsWithServiceStatus(nullptr);
+        auto reporter = std::make_shared<kmonitor::MetricsReporter>("", "", tags);
+        auto stream   = createStream({1, 2, 3}, /*reuse_cache=*/false, RoleType::PREFILL);
         stream->setMetricsReporter(reporter);
         auto  allocator  = installRetryableInitMalloc();
         auto* operations = reporter->getMetricsGroup<RtpLLMCacheOperationMetrics>();
@@ -163,12 +172,27 @@ TEST_F(GenerateStreamStateTest, testMallocRetryMetricsIndependentOfTerminalOutco
         EXPECT_EQ(stream->moveToNext(), StreamState::FINISHED);
         stream->reportMetricOnce();
         stream->reportMetricOnce();
+        const auto stream_tag_map =
+            buildStreamMetricTagMap(stream->priority(), test.error == ErrorCode::GENERATE_TIMEOUT);
+        const kmonitor::MetricsTags stream_tags(stream_tag_map);
+        const auto                  serving_stream_tags = kmonTagsWithServiceStatus(&stream_tags);
         stream.reset();
         expectQps(reporter->getMetricsGroup<RtpLLMStreamMetrics>()->kv_cache_malloc_failed_qps_metric,
-                  tags,
+                  serving_stream_tags,
                   test.error == ErrorCode::MALLOC_FAILED || test.error == ErrorCode::DECODE_MALLOC_FAILED);
         expectQps(operations->malloc_retry_qps_metric, tags, 0);
     }
+}
+
+TEST_F(GenerateStreamStateTest, testDecodeInitialCapacityPressureFailsImmediately) {
+    auto stream    = createStream({1, 2, 3}, false, RoleType::DECODE);
+    auto allocator = installRetryableInitMalloc();
+    EXPECT_CALL(*allocator, initMallocForCommonLen(testing::_)).Times(1);
+    stream->reportEvent(StreamEvents::CanRun);
+
+    EXPECT_EQ(stream->moveToNext(), StreamState::FINISHED);
+    EXPECT_EQ(stream->statusInfo().code(), ErrorCode::MALLOC_FAILED);
+    EXPECT_TRUE(stream->streamCacheResource().isResourceReleased());
 }
 
 TEST_F(GenerateStreamStateTest, testDirectStateManipulation) {
@@ -454,7 +478,7 @@ TEST_F(GenerateStreamStateTest, testNormalAsyncHostCommitPrecedesPageBoundaryRes
     ASSERT_EQ(stream->curBlocksNum(), 1u);
     stream->setIsContextStream(false);
     stream->incPendingAsyncBookkeeping();
-    EXPECT_TRUE(stream->needsAsyncBookkeepingJoinForKvReservation());
+    EXPECT_FALSE(stream->prepareMtpCacheForNextStep());
 
     std::promise<void> scheduling_started;
     auto               scheduling_ready = scheduling_started.get_future();
@@ -486,7 +510,7 @@ TEST_F(GenerateStreamStateTest, testNormalAsyncPublishedLengthReservesBeforeHost
     state.next_real_seq_len = 3;
     stream->setNormalAsyncDeviceState(std::move(state));
     stream->incPendingAsyncBookkeeping();
-    EXPECT_FALSE(stream->needsAsyncBookkeepingJoinForKvReservation());
+    EXPECT_TRUE(stream->prepareMtpCacheForNextStep());
     EXPECT_EQ(stream->moveToNext(), StreamState::RUNNING);
     EXPECT_EQ(stream->seqLength(), 2u);
     EXPECT_EQ(stream->curBlocksNum(), 2u);
@@ -544,6 +568,9 @@ TEST_F(GenerateStreamStateTest, testIncrementalAsyncAllocationTerminatesBeforeMo
     run_model_if_eligible();
     EXPECT_TRUE(stream->isFinished());
     EXPECT_EQ(stream->statusInfo().code(), ErrorCode::MALLOC_FAILED);
+    EXPECT_EQ(stream->firstError().error.code(), ErrorCode::MALLOC_FAILED);
+    stream->reportError(ErrorCode::CANCELLED, "later cancellation");
+    EXPECT_EQ(stream->firstError().error.code(), ErrorCode::MALLOC_FAILED);
     EXPECT_NE(stream->getStatus(), StreamState::RUNNING);
     EXPECT_EQ(model_entry_count, 0u);
     EXPECT_EQ(tracked_abort_count, 1u);
@@ -579,4 +606,26 @@ TEST_F(GenerateStreamStateTest, testNormalPathTriggersAsyncLoadCache) {
     ASSERT_TRUE(new_state == StreamState::LOADING_CACHE || new_state == StreamState::WAITING);
 }
 
+
+TEST_F(GenerateStreamStateTest, AsyncRequestLifecycleEndsOnlyAtCommittedTerminal) {
+    auto session = AsyncProfileSession::start(32);
+    auto stream = createStream();
+    stream->reportError(ErrorCode::CANCELLED, "trace cancellation");
+    EXPECT_NE(stream->getStatus(), StreamState::FINISHED);
+    EXPECT_EQ(stream->moveToNext(), StreamState::FINISHED);
+    stream->moveToNext();
+    stream.reset();
+    const auto events = session->finish();
+    size_t roots = 0, cancelled = 0, released = 0;
+    for (const auto& e : events) {
+        if (e.record.path != "request") continue;
+        roots += e.record.stage == "request_lifetime";
+        cancelled += e.record.stage == "cancelled";
+        released += e.record.stage == "released_without_terminal";
+        EXPECT_FALSE(e.end_clipped);
+    }
+    EXPECT_EQ(roots, 1u);
+    EXPECT_EQ(cancelled, 1u);
+    EXPECT_EQ(released, 0u);
+}
 }  // namespace rtp_llm

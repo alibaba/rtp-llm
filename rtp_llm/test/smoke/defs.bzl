@@ -103,6 +103,7 @@ def get_aiter_envs(name, envs):
 SMOKE_FRAMEWORK_DEPS = [
     "//rtp_llm/test/utils:maga_server_manager",
     "//rtp_llm/test/utils:test_util",  # smoke srcs import port_util/coredump_util
+    "//rtp_llm:anthropic_api",
     "//rtp_llm:uvicorn",
     "//rtp_llm:fastapi",
     "//rtp_llm:psutil",
@@ -163,7 +164,7 @@ def custom_smoke_test(name, main, smoke_args="", args=[], gpu_type=[], tags=[], 
 
 def smoke_test(name, task_info, tags=[], envs=[], gpu_type=[], data=[], smoke_args="",
                kvcm_envs=[], sleep_time_qr=0, kill_remote=False, concurrency_test=False,
-               test_envs={}):
+               test_envs={}, env_inherit=[]):
     gpu = _require_single_gpu_type("smoke_test", name, gpu_type)
     path = '/'.join(task_info.split('/')[:-1])
     data = data + native.glob([path + '/*.pt',
@@ -254,6 +255,20 @@ def smoke_test(name, task_info, tags=[], envs=[], gpu_type=[], data=[], smoke_ar
             'gpu':gpu,
             'gpu_count': str(gpu_count),
         },
+        env_inherit = env_inherit,
         env = test_env,
+    )
+    return name
+
+
+def shared_smoke_test(name, test):
+    """Reference an identical smoke case without creating another GPU test action.
+
+    Suite expansion selects the canonical test once even when both names appear
+    in a containing suite. The reference is not a distinct inference mode.
+    """
+    native.test_suite(
+        name = name,
+        tests = [test],
     )
     return name

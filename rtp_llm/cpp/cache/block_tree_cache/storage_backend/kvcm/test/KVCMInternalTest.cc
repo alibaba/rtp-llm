@@ -16,6 +16,15 @@
 namespace rtp_llm::kvcm {
 namespace {
 
+TEST(KVCMInternalTest, Dsv41LocationSpecsUseCompactNamesPerTpRank) {
+    EXPECT_EQ(genLocationSpecName(0, "Fglobal_kv_1"), "F0_TP0");
+    EXPECT_EQ(genLocationSpecName(3, "Fglobal_kv_2"), "F1_TP3");
+    EXPECT_EQ(genLocationSpecName(2, "Findexer_kv"), "F2_TP2");
+    EXPECT_EQ(genLocationSpecName(1, "Lcsa_state"), "S3_TP1");
+    EXPECT_EQ(genLocationSpecName(0, "Lswa_kv"), "S4_TP0");
+    EXPECT_EQ(genLocationSpecName(0, "Fdefault"), "tp0_Fdefault");
+}
+
 GroupBase makeGroup(std::string tag, int layer_id, CacheGroupType type, size_t kv_block_stride_bytes = 16) {
     (void)layer_id;
     auto base_spec                       = test::makeResolvedMhaSpec(DataType::TYPE_UINT8, 1, 1, 8, tag);
@@ -165,6 +174,44 @@ TEST(KVCMInternalTest, FullLinearPolicyPreservesTheSameCanonicalFullIdentityAndS
                                         "tp1_La_linear",
                                         "tp0_Lz_linear",
                                         "tp1_Lz_linear"}));
+}
+
+TEST(KVCMInternalTest, Dsv41CompactGroupsPreserveSpecsAndWriteSelection) {
+    const std::vector<std::string> tags{"hca_kv", "csa_kv", "indexer_kv", "csa_state", "swa_kv"};
+    std::vector<GroupBase> groups;
+    for (size_t i = 0; i < tags.size(); ++i) {
+        auto group = makeGroup(tags[i], 0, i < 3 ? CacheGroupType::FULL : CacheGroupType::SWA);
+        group.policy.enable_prefix_reuse = true;
+        groups.push_back(std::move(group));
+    }
+    auto topology = CacheTopology::create(std::move(groups), {{0, tags}});
+    FullLinearLayerGroupPolicy policy(
+        *topology, unusedResolver(), {tags[0], tags[1], tags[2]}, {tags[3], tags[4]});
+    ASSERT_TRUE(policy.init());
+    const std::vector<StorageBlockHandle> full_handles{{tags[0], 1}, {tags[1], 1}, {tags[2], 1}};
+    auto all_handles = full_handles;
+    all_handles.insert(all_handles.end(), {{tags[3], 1}, {tags[4], 1}});
+    GroupPolicy::LocationSpecGroups location_groups;
+    for (const std::string model_name : {"DeepSeekV41", "DeepSeekV41DSpark"}) {
+        SCOPED_TRACE(model_name);
+        for (const bool merge_full : {false, true}) {
+            SCOPED_TRACE(merge_full);
+            ASSERT_TRUE(policy.buildLocationSpecGroups(1, location_groups, model_name, merge_full));
+            const GroupPolicy::SpecNames full_specs =
+                merge_full ? GroupPolicy::SpecNames{"F_TP0"} : GroupPolicy::SpecNames{"F1_TP0", "F0_TP0", "F2_TP0"};
+            auto all_specs = full_specs;
+            all_specs.insert(all_specs.end(), {"S3_TP0", "S4_TP0"});
+            GroupPolicy::LocationSpecGroups expected{
+                {"F", full_specs}, {"FL", all_specs}, {"L3", {"S3_TP0"}}, {"L4", {"S4_TP0"}}};
+            if (!merge_full) {
+                expected.insert({{"F0", {"F0_TP0"}}, {"F1", {"F1_TP0"}}, {"F2", {"F2_TP0"}}});
+            }
+            EXPECT_EQ(location_groups, expected);
+            std::vector<std::string> selected;
+            ASSERT_TRUE(policy.getNeedWriteGroups(makeStorageRequest({full_handles, all_handles}), 2, selected));
+            EXPECT_EQ(selected, (std::vector<std::string>{"F", "FL"}));
+        }
+    }
 }
 
 TEST(KVCMInternalTest, InvalidAggregateBuildDoesNotPublishPartialState) {
@@ -336,12 +383,31 @@ TEST(KVCMInternalTest, FullLinearMultiGroupLoadMatrixCoversTP1TP2AndTwoFullGroup
             EXPECT_EQ(view[1][spec_idx].uri, complete[spec_idx].uri);
         }
 
+        // PD decode has its LINEAR state from the prefill peer. Remote FULL
+        // reuse must include suffix blocks after the last LINEAR checkpoint,
+        // and must also accept prefixes written with no LINEAR payload at all.
+        for (const auto& full_only_locations :
+             {locations, trailing_full_only, kv_cache_manager::Locations{full, full}}) {
+            ASSERT_TRUE(
+                policy.filterNeedLoadLocations(full_only_locations, view, /*block_mask=*/0, /*full_only=*/true));
+            ASSERT_EQ(view.size(), full_only_locations.size());
+            for (const auto& location_view : view) {
+                ASSERT_EQ(location_view.size(), full_spec_count);
+                for (size_t spec_idx = 0; spec_idx < location_view.size(); ++spec_idx) {
+                    EXPECT_EQ(location_view[spec_idx].spec_name, full[spec_idx].spec_name);
+                    EXPECT_EQ(location_view[spec_idx].uri, full[spec_idx].uri);
+                }
+            }
+        }
+
         auto missing_spec = complete;
         missing_spec.pop_back();
         EXPECT_FALSE(policy.filterNeedLoadLocations({missing_spec}, view));
+        EXPECT_FALSE(policy.filterNeedLoadLocations({missing_spec}, view, /*block_mask=*/0, /*full_only=*/true));
         auto duplicate_spec   = complete;
         duplicate_spec.back() = duplicate_spec.front();
         EXPECT_FALSE(policy.filterNeedLoadLocations({duplicate_spec}, view));
+        EXPECT_FALSE(policy.filterNeedLoadLocations({duplicate_spec}, view, /*block_mask=*/0, /*full_only=*/true));
     }
 }
 
@@ -596,8 +662,14 @@ TEST(KVCMInternalTest, PreservesHeterogeneousBlockSizesAndScalesLocationSpecsLin
     FullLayerGroupPolicy policy(*topology, unusedResolver(), full_group_tags, /*other_group_tags=*/{});
     ASSERT_TRUE(policy.init());
     ASSERT_EQ(policy.groups().size(), group_count);
-    EXPECT_EQ(policy.groups().at(0).block_size_bytes, 1u);
-    EXPECT_EQ(policy.groups().at(group_count - 1).block_size_bytes, static_cast<size_t>(group_count));
+    for (int group_id = 0; group_id < group_count; ++group_id) {
+        const std::string tag = "group_" + std::to_string(group_id);
+        const auto group      = std::find_if(policy.groups().begin(), policy.groups().end(), [&tag](const auto& entry) {
+            return entry.second.tag == tag;
+        });
+        ASSERT_NE(group, policy.groups().end()) << tag;
+        EXPECT_EQ(group->second.block_size_bytes, static_cast<size_t>(group_id + 1)) << tag;
+    }
 
     GroupPolicy::LocationSpecGroups location_groups;
     ASSERT_TRUE(policy.buildLocationSpecGroups(/*tp_size=*/2, location_groups));
@@ -776,6 +848,30 @@ TEST(KVCMInternalTest, BufferSizeMismatchDoesNotPublishPartialBuffers) {
     EXPECT_EQ(buffers.front().iovs.front().type, kv_cache_manager::MemoryType::CPU);
     EXPECT_EQ(buffers.front().iovs.front().base, sentinel_storage.data());
     EXPECT_EQ(buffers.front().iovs.front().size, sentinel_storage.size());
+}
+
+TEST(KVCMInternalTest, BufferMemoryTypeFollowsBackingStorage) {
+    std::array<char, 16> storage{};
+    auto topology = CacheTopology::create({makeGroup("full", 0, CacheGroupType::FULL)}, {{0, {"full"}}});
+    auto resolver = [&](int layer_id, const std::string& tag, int block_id) {
+        EXPECT_EQ(layer_id, 0);
+        EXPECT_EQ(tag, "full");
+        EXPECT_EQ(block_id, 7);
+        BlockInfo info;
+        info.is_cuda    = false;
+        info.addr       = storage.data();
+        info.size_bytes = storage.size();
+        return std::vector<BlockInfo>{info};
+    };
+    FullLayerGroupPolicy policy(*topology, resolver, /*full_group_tags=*/{"full"}, /*other_group_tags=*/{});
+    ASSERT_TRUE(policy.init());
+
+    kv_cache_manager::BlockBuffers buffers;
+    ASSERT_TRUE(policy.genBlockBuffers({"full"}, {7}, buffers));
+    ASSERT_EQ(buffers.size(), 1u);
+    ASSERT_EQ(buffers.front().iovs.size(), 1u);
+    EXPECT_EQ(buffers.front().iovs.front().type, kv_cache_manager::MemoryType::CPU);
+    EXPECT_EQ(buffers.front().iovs.front().base, storage.data());
 }
 
 TEST(KVCMInternalTest, RejectsInvalidGroupModeInputs) {

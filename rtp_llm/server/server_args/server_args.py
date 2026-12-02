@@ -31,6 +31,9 @@ from rtp_llm.server.server_args.grpc_group_args import (
 )
 from rtp_llm.server.server_args.hw_kernel_group_args import init_hw_kernel_group_args
 from rtp_llm.server.server_args.jit_group_args import init_jit_group_args
+from rtp_llm.server.server_args.kernel_tuning_group_args import (
+    init_kernel_tuning_group_args,
+)
 from rtp_llm.server.server_args.kv_cache_group_args import init_kv_cache_group_args
 from rtp_llm.server.server_args.load_group_args import init_load_group_args
 from rtp_llm.server.server_args.lora_group_args import init_lora_group_args
@@ -63,6 +66,7 @@ from rtp_llm.server.server_args.speculative_decoding_group_args import (
 )
 from rtp_llm.server.server_args.vit_group_args import init_vit_group_args
 from rtp_llm.utils.backend_registry import ensure_backend_entrypoint_loaded
+from rtp_llm.utils.kvcm_address import normalize_kvcm_address
 
 _T = TypeVar("_T")
 
@@ -170,10 +174,9 @@ class EnvArgumentGroup:
 
 
 class EnvArgumentParser(argparse.ArgumentParser):
-    _env_mappings: Dict[str, str] = {}
-
     def __init__(self, *args, env_prefix: str = "", **kwargs):
         self.env_prefix = env_prefix.upper()
+        self._env_mappings: Dict[str, str] = {}
         self._groups: Dict[str, EnvArgumentGroup] = {}
         self._config_bindings: List[ConfigBinding] = []  # 配置绑定列表
         self._root_config: Optional[Any] = None  # 根配置对象（PyEnvConfigs）
@@ -213,12 +216,10 @@ class EnvArgumentParser(argparse.ArgumentParser):
         self, *args, env_name: Optional[str] = None, **kwargs
     ) -> argparse.Action:
         if args and isinstance(args[0], str) and not args[0].startswith("-"):
-            action = self._positionals.add_argument(*args, **kwargs)
+            group = self._positionals
         else:
-            action = self._optionals.add_argument(*args, **kwargs)
-
-        self._register_env_mapping(action, args, env_name)
-        return action
+            group = self._optionals
+        return group.add_argument(*args, env_name=env_name, **kwargs)
 
     def _register_env_mapping(
         self,
@@ -244,7 +245,7 @@ class EnvArgumentParser(argparse.ArgumentParser):
         else:
             full_env_name = effective_env_name
 
-        EnvArgumentParser._env_mappings[action.dest] = full_env_name
+        self._env_mappings[action.dest] = full_env_name
 
     def parse_args(
         self,
@@ -414,14 +415,14 @@ class EnvArgumentParser(argparse.ArgumentParser):
             if group_name in self._groups:
                 group = self._groups[group_name]._group
                 for action in group._group_actions:
-                    if action.dest in EnvArgumentParser._env_mappings:
+                    if action.dest in self._env_mappings:
                         logging.info(
-                            f"{action.dest:<20} -> {EnvArgumentParser._env_mappings[action.dest]}"
+                            f"{action.dest:<20} -> {self._env_mappings[action.dest]}"
                         )
             else:
                 logging.info(f"Group '{group_name}' not found.")
         else:
-            for dest, env_name in EnvArgumentParser._env_mappings.items():
+            for dest, env_name in self._env_mappings.items():
                 logging.info(f"{dest:<20} -> {env_name}")
 
         logging.info("-" * 50)
@@ -431,11 +432,11 @@ class EnvArgumentParser(argparse.ArgumentParser):
             group = self._groups[group_name]._group
             mappings = {}
             for action in group._group_actions:
-                if action.dest in EnvArgumentParser._env_mappings:
-                    mappings[action.dest] = EnvArgumentParser._env_mappings[action.dest]
+                if action.dest in self._env_mappings:
+                    mappings[action.dest] = self._env_mappings[action.dest]
             return mappings
         else:
-            return EnvArgumentParser._env_mappings.copy()
+            return self._env_mappings.copy()
 
 
 def init_all_group_args(
@@ -469,6 +470,7 @@ def init_all_group_args(
     )
     init_hw_kernel_group_args(parser, py_env_configs.py_hw_kernel_config)
     init_kv_cache_group_args(parser, py_env_configs.kv_cache_config)
+    init_kernel_tuning_group_args(parser, py_env_configs.kernel_tuning_config)
     init_load_group_args(parser, py_env_configs.load_config, py_env_configs.model_args)
     init_lora_group_args(parser, py_env_configs.lora_config)
     init_master_group_args(parser, py_env_configs.master_config)
@@ -522,6 +524,11 @@ def setup_args(args: Optional[Sequence[str]] = None) -> PyEnvConfigs:
     # Internal backends must register parser and factory hooks before the
     # corresponding public argument groups and factories are initialized.
     ensure_backend_entrypoint_loaded()
+    from rtp_llm.utils.fastsafetensors_config import (
+        clear_injected_fastsafetensors_default,
+    )
+
+    clear_injected_fastsafetensors_default()
     parser = EnvArgumentParser(description="RTP LLM")
 
     # 先创建配置对象
@@ -536,6 +543,28 @@ def setup_args(args: Optional[Sequence[str]] = None) -> PyEnvConfigs:
     # 解析参数（会自动应用所有配置绑定）
     parsed_args = parser.parse_args(args)
     py_env_configs.server_config.validate_allocator_dump_config()
+    kv_cache_config = py_env_configs.kv_cache_config
+    server_address, vipserver_domain = normalize_kvcm_address(
+        kv_cache_config.kvcm_server_address
+    )
+    kv_cache_config.kvcm_server_address = server_address
+    kv_cache_config.kvcm_vipserver_domain = vipserver_domain
+    kv_cache_config.kvcm_enable_vipserver = bool(vipserver_domain)
+    if (
+        kv_cache_config.kv_cache_event_publisher_type == "kvcm"
+        and not kv_cache_config.kv_cache_event_instance_id
+    ):
+        kv_cache_config.kv_cache_event_instance_id = (
+            os.environ.get("SPECTRUM_DEPLOYMENT_NAME", "").strip()
+            or os.environ.get("DEPLOYMENT_NAME", "").strip()
+        )
+    if (
+        kv_cache_config.kv_cache_event_snapshot_interval_ms <= 0
+        and not kv_cache_config.enable_remote_cache
+    ):
+        parser.error(
+            "kv_cache_event_snapshot_interval_ms must be positive when remote cache is disabled"
+        )
 
     # Normalize the two switches before model construction and process spawn.
     from rtp_llm.utils.warmup import configure_warmup
@@ -550,6 +579,13 @@ def setup_args(args: Optional[Sequence[str]] = None) -> PyEnvConfigs:
     configure_loader_page_cache(
         py_env_configs.load_config.loader_drop_page_cache,
         py_env_configs.load_config.loader_drop_page_cache_threshold_mb,
+    )
+
+    from rtp_llm.utils.fastsafetensors_config import configure_fastsafetensors
+
+    configure_fastsafetensors(
+        py_env_configs.load_config.fastsafetensors_config_json,
+        py_env_configs.load_config.fastsafetensors_config,
     )
 
     return py_env_configs

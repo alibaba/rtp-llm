@@ -2,6 +2,8 @@
 #include <memory>
 #include <tuple>
 #include <vector>
+#include <algorithm>
+#include <chrono>
 #include "autil/EnvUtil.h"
 #include "autil/Log.h"
 #include "c10/util/intrusive_ptr.h"
@@ -29,6 +31,8 @@ namespace rtp_llm {
 
 namespace {
 
+using ShutdownClock = std::chrono::steady_clock;
+
 int64_t getGrpcStopTimeoutMs() {
     constexpr int64_t kDefaultStopTimeoutMs = 600 * 1000;
     const auto        explicit_timeout_ms   = autil::EnvUtil::getEnv("RTP_LLM_STOP_TIMEOUT_MS", int64_t(0));
@@ -49,7 +53,7 @@ prepareMTPEngineInitParams(size_t model_id, py::object propose_model, const Engi
     auto            sp_model = propose_model.attr("model");
     SpeculativeType sp_type  = propose_model.attr("sp_type").cast<SpeculativeType>();
     RTP_LLM_CHECK(sp_type == SP_TYPE_MTP || sp_type == SP_TYPE_EAGLE3 || sp_type == SP_TYPE_EAGLE
-                  || sp_type == SP_TYPE_DSPARK);
+                  || isBlockDraftType(sp_type));
 
     std::unique_ptr<std::vector<std::unique_ptr<EngineInitParams>>> mtp_params =
         std::make_unique<std::vector<std::unique_ptr<EngineInitParams>>>();
@@ -70,31 +74,31 @@ prepareMTPEngineInitParams(size_t model_id, py::object propose_model, const Engi
         py_eplb = sp_model.attr("py_eplb");
     }
 
-    if (sp_type == SP_TYPE_DSPARK) {
+    if (isBlockDraftType(sp_type)) {
         // DSpARK is one multi-layer draft model: gen_num_per_cycle controls the
         // width of its draft block, not the number of one-layer MTP modules, so
         // it keeps the full checkpoint config instead of an MTP module plan.
         auto gpt_weight = convert.createGptWeights(py_layers_weights, py_global_weights);
         mtp_params->push_back(std::move(std::make_unique<EngineInitParams>(model_id,
-                                                                          model_config,
-                                                                          base_params.parallelism_config,
-                                                                          base_params.runtime_config,
-                                                                          base_params.pd_sep_config,
-                                                                          base_params.concurrency_config,
-                                                                          base_params.fmha_config,
-                                                                          base_params.kv_cache_config,
-                                                                          base_params.profiling_debug_logging_config,
-                                                                          base_params.hw_kernel_config,
-                                                                          base_params.moe_config,
-                                                                          base_params.sp_config,
-                                                                          base_params.cache_store_config,
-                                                                          base_params.misc_config,
-                                                                          base_params.arpc_config,
-                                                                          base_params.grpc_config,
-                                                                          base_params.vit_config,
-                                                                          std::move(*gpt_weight),
-                                                                          py::none(),
-                                                                          py_eplb)));
+                                                                           model_config,
+                                                                           base_params.parallelism_config,
+                                                                           base_params.runtime_config,
+                                                                           base_params.pd_sep_config,
+                                                                           base_params.concurrency_config,
+                                                                           base_params.fmha_config,
+                                                                           base_params.kv_cache_config,
+                                                                           base_params.profiling_debug_logging_config,
+                                                                           base_params.hw_kernel_config,
+                                                                           base_params.moe_config,
+                                                                           base_params.sp_config,
+                                                                           base_params.cache_store_config,
+                                                                           base_params.misc_config,
+                                                                           base_params.arpc_config,
+                                                                           base_params.grpc_config,
+                                                                           base_params.vit_config,
+                                                                           std::move(*gpt_weight),
+                                                                           py::none(),
+                                                                           py_eplb)));
         return std::move(
             std::make_unique<ProposeModelEngineInitParams>(sp_type, gen_num_per_cycle, std::move(mtp_params)));
     }
@@ -136,7 +140,7 @@ prepareMTPEngineInitParams(size_t model_id, py::object propose_model, const Engi
                                                                            base_params.misc_config,
                                                                            base_params.arpc_config,
                                                                            base_params.grpc_config,
-                                                                            base_params.vit_config,
+                                                                           base_params.vit_config,
                                                                            std::move(*gpt_weight),
                                                                            py::none(),
                                                                            py_eplb)));
@@ -152,7 +156,6 @@ void RtpLLMOp::init(py::object model,
                     py::object engine_config,
                     py::object vit_config,
                     py::object propose_model,
-                    py::object token_processor,
                     py::object mm_process_engine,
                     py::object trace_config) {
     RTP_LLM_LOG_DEBUG(__PRETTY_FUNCTION__);
@@ -216,7 +219,6 @@ void RtpLLMOp::init(py::object model,
                                       this,
                                       std::move(params),
                                       std::move(propose_params),
-                                      std::move(token_processor),
                                       std::move(mm_process_engine),
                                       std::move(telemetry_config));
     grpc_server_thread_.detach();
@@ -239,14 +241,14 @@ EngineInitParams RtpLLMOp::initModel(py::object model, py::object engine_config,
         auto kv_cache_config    = engine_config.attr("kv_cache_config").cast<KVCacheConfig>();
         auto profiling_debug_logging_config =
             engine_config.attr("profiling_debug_logging_config").cast<ProfilingDebugLoggingConfig>();
-        auto hw_kernel_config       = engine_config.attr("hw_kernel_config").cast<HWKernelConfig>();
-        auto moe_config             = engine_config.attr("moe_config").cast<MoeConfig>();
-        auto sp_config              = engine_config.attr("sp_config").cast<SpeculativeExecutionConfig>();
-        auto cache_store_config     = engine_config.attr("cache_store_config").cast<CacheStoreConfig>();
-        auto misc_config            = engine_config.attr("misc_config").cast<MiscellaneousConfig>();
-        auto arpc_config            = engine_config.attr("arpc_config").cast<ArpcConfig>();
-        auto grpc_config            = engine_config.attr("grpc_config").cast<GrpcConfig>();
-        auto grammar_config         = engine_config.attr("grammar_config").cast<GrammarConfig>();
+        auto hw_kernel_config   = engine_config.attr("hw_kernel_config").cast<HWKernelConfig>();
+        auto moe_config         = engine_config.attr("moe_config").cast<MoeConfig>();
+        auto sp_config          = engine_config.attr("sp_config").cast<SpeculativeExecutionConfig>();
+        auto cache_store_config = engine_config.attr("cache_store_config").cast<CacheStoreConfig>();
+        auto misc_config        = engine_config.attr("misc_config").cast<MiscellaneousConfig>();
+        auto arpc_config        = engine_config.attr("arpc_config").cast<ArpcConfig>();
+        auto grpc_config        = engine_config.attr("grpc_config").cast<GrpcConfig>();
+        auto grammar_config     = engine_config.attr("grammar_config").cast<GrammarConfig>();
 
         // Extract vit_config
         const VitConfig vit_config_cpp = extractVitConfig(vit_config);
@@ -299,6 +301,7 @@ EngineInitParams RtpLLMOp::initModel(py::object model, py::object engine_config,
             auto kmon_tags = kmonitor::MetricsTags();
             kmon_tags.AddTag("dp_rank", std::to_string(parallelism_config.dp_rank));
             params.metrics_reporter.reset(new kmonitor::MetricsReporter("", "", kmon_tags));
+            startKmonServiceStatus(params.metrics_reporter);
         }
         return params;
     } catch (const std::exception& e) {
@@ -343,7 +346,7 @@ std::unique_ptr<ProposeModelEngineInitParams> RtpLLMOp::initProposeModel(py::obj
                                                                     py_eplb);
             model_id_++;
         } else if (sp_type == SP_TYPE_MTP || sp_type == SP_TYPE_EAGLE || sp_type == SP_TYPE_EAGLE3
-                   || sp_type == SP_TYPE_DSPARK) {
+                   || isBlockDraftType(sp_type)) {
             params = prepareMTPEngineInitParams(model_id_, propose_model, base_params);
             if (sp_type == SP_TYPE_MTP) {
                 size_t gen_num_per_cycle = base_params.sp_config.gen_num_per_cycle;
@@ -367,15 +370,13 @@ std::unique_ptr<ProposeModelEngineInitParams> RtpLLMOp::initProposeModel(py::obj
 
 void RtpLLMOp::initRPCServer(const EngineInitParams                        maga_init_params,
                              std::unique_ptr<ProposeModelEngineInitParams> propose_params,
-                             py::object                                    token_processor,
                              py::object                                    mm_process_engine,
                              telemetry::TelemetryConfig                    trace_config) {
     std::string server_address;
     {
         pybind11::gil_scoped_acquire acquire;
-        int64_t                      http_port = maga_init_params.server_config.attr("http_port").cast<int64_t>();
-        int64_t model_rpc_port                 = maga_init_params.server_config.attr("rpc_server_port").cast<int64_t>();
-        auto    role_type                      = maga_init_params.pd_sep_config.role_type;
+        int64_t model_rpc_port = maga_init_params.server_config.attr("rpc_server_port").cast<int64_t>();
+        auto    role_type      = maga_init_params.pd_sep_config.role_type;
         // NOTE: ip/ip段可自定义为所需范围。
         server_address = "0.0.0.0:" + std::to_string(model_rpc_port);
         // trace telemetry runtime: init once role/rank are known; only
@@ -420,13 +421,6 @@ void RtpLLMOp::initRPCServer(const EngineInitParams                        maga_
             RTP_LLM_FAIL("init rpc server failed, error msg: %s", grpc_status.error_message().c_str());
         }
 
-        // NOTE: ip/ip段可自定义为所需范围。
-        std::string http_server_address("tcp:0.0.0.0:" + std::to_string(http_port));
-        http_server_.reset(new HttpApiServer(model_rpc_service_->getEngine(),
-                                             model_rpc_service_->getMultimodalProcessor(),
-                                             http_server_address,
-                                             maga_init_params,
-                                             token_processor));
         if (model_rpc_port < 0) {
             is_server_ready_ = true;
             return;
@@ -458,24 +452,20 @@ void RtpLLMOp::initRPCServer(const EngineInitParams                        maga_
     RTP_LLM_LOG_INFO("Server exit on %s", server_address.c_str());
 }
 
-void RtpLLMOp::startHttpServer(py::object model_weights_loader,
-                               py::object world_info,
-                               py::object tokenizer,
-                               py::object render) {
-    if (http_server_ == nullptr) {
-        RTP_LLM_FAIL("normal HTTP Server nullptr error.");
-        return;
-    }
-    if (http_server_->start(model_weights_loader, world_info, tokenizer, render)) {
-        RTP_LLM_LOG_INFO("normal HTTP Server listening on %s", http_server_->getListenAddr().c_str());
-    } else {
-        RTP_LLM_FAIL("normal HTTP Server start fail.");
-    }
+void RtpLLMOp::setServing(bool serving) {
+    setKmonServiceServing(serving);
 }
 
 void RtpLLMOp::stop() {
+    setKmonServiceServing(false);
     const int64_t stop_timeout_ms = getGrpcStopTimeoutMs();
     if (!is_server_shutdown_) {
+        auto cache_manager = model_rpc_service_ ? model_rpc_service_->getCacheManager() : nullptr;
+        const bool writeback_enabled = cache_manager && cache_manager->hasP2PWriteback();
+        const auto now = ShutdownClock::now();
+        const auto max_timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
+            ShutdownClock::time_point::max() - now);
+        const auto deadline = now + std::min(std::chrono::milliseconds(stop_timeout_ms), max_timeout);
         if (model_rpc_service_) {
             model_rpc_service_->beginShutdown();
         }
@@ -492,9 +482,19 @@ void RtpLLMOp::stop() {
                     break;
                 }
             }
-            RTP_LLM_LOG_INFO("Server shutdowning");
-            grpc_server_->Shutdown();
-            pybind11::gil_scoped_acquire acquire;
+        }
+        if (writeback_enabled) {
+            pybind11::gil_scoped_release release;
+            cache_manager->stopWriteback(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline.time_since_epoch()).count());
+        }
+        cache_manager.reset();
+        if (grpc_server_) {
+            RTP_LLM_LOG_INFO("Shutting down gRPC server");
+            {
+                pybind11::gil_scoped_release release;
+                grpc_server_->Shutdown();
+            }
             grpc_server_.reset();
         }
         if (model_rpc_service_) {
@@ -502,10 +502,6 @@ void RtpLLMOp::stop() {
             model_rpc_service_->stop();
             pybind11::gil_scoped_acquire acquire;
             model_rpc_service_.reset();
-        }
-        if (http_server_) {
-            http_server_->stop();
-            http_server_.reset();
         }
         is_server_shutdown_ = true;
         // bounded flush of remaining spans; never blocks process exit
@@ -523,16 +519,6 @@ RtpLLMOp::~RtpLLMOp() {
     stop();
 }
 
-void RtpLLMOp::pause() {
-    auto engine = model_rpc_service_->getEngine();
-    engine->pause();
-}
-
-void RtpLLMOp::restart() {
-    auto engine = model_rpc_service_->getEngine();
-    engine->restart();
-}
-
 void registerRtpLLMOp(const py::module& m) {
     pybind11::class_<RtpLLMOp>(m, "RtpLLMOp")
         .def(pybind11::init<>())
@@ -542,15 +528,9 @@ void registerRtpLLMOp(const py::module& m) {
              py::arg("engine_config"),
              py::arg("vit_config"),
              py::arg("propose_model"),
-             py::arg("token_processor"),
              py::arg("mm_process_engine"),
              py::arg("trace_config") = py::none())
-        .def("start_http_server",
-             &RtpLLMOp::startHttpServer,
-             py::arg("model_weights_loader"),
-             py::arg("world_info"),
-             py::arg("tokenizer"),
-             py::arg("render"))
+        .def("set_serving", &RtpLLMOp::setServing)
         .def("stop", &RtpLLMOp::stop);
 }
 

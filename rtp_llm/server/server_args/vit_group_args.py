@@ -121,6 +121,14 @@ def init_vit_group_args(parser, vit_config):
         help="是否需要下载headers",
     )
     vit_group.add_argument(
+        "--enable_oss_internal_endpoint_rewrite",
+        env_name="ENABLE_OSS_INTERNAL_ENDPOINT_REWRITE",
+        bind_to=(vit_config, "enable_oss_internal_endpoint_rewrite"),
+        type=str2bool,
+        default=vit_config.enable_oss_internal_endpoint_rewrite,
+        help="Rewrite supported public OSS media URLs to internal endpoints",
+    )
+    vit_group.add_argument(
         "--mm_image_max_file_size_kb",
         env_name="MM_IMAGE_MAX_FILE_SIZE_KB",
         bind_to=(vit_config, "mm_image_max_file_size_kb"),
@@ -247,6 +255,16 @@ def init_vit_group_args(parser, vit_config):
         type=str,
         default="round_robin",
         help="VIT代理服务器的负载均衡策略，可选值: 'round_robin' 或 'least_connections'",
+    )
+    vit_group.add_argument(
+        "--vit_proxy_min_healthy_workers",
+        env_name="VIT_PROXY_MIN_HEALTHY_WORKERS",
+        bind_to=(vit_config, "vit_proxy_min_healthy_workers"),
+        type=_non_negative_int,
+        default=0,
+        help="VIT proxy 最少健康 worker 数：默认 0 视为 1（任一健康 worker 存活即端点健康、保持降级服务）；"
+        "设为 >1 即显式启用多数派仲裁：健康数低于该值时 gRPC 状态面报 UNAVAILABLE、FlexLB 会摘除端点；"
+        "显式值必须在 1..N",
     )
     transport_config = vit_config.output_transport
     control_config = transport_config.control

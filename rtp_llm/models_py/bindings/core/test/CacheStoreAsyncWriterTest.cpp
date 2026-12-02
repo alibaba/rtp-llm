@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "rtp_llm/cpp/cache/CacheConfig.h"
+#include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
 #include "rtp_llm/cpp/disaggregate/cache_store/CacheStore.h"
@@ -343,6 +344,9 @@ TEST_F(CacheStoreAsyncWriterTest, SelectsRequestedMtpCacheConfig) {
 
 TEST_F(CacheStoreAsyncWriterTest, UsesPhysicalCpTopologyFromAllocatorMapper) {
     auto              config = makeWriterTestCacheConfig("default", /*kv_stride=*/16);
+    // Physical KV ownership is resolved by the model/cache config, independently
+    // of forward-only CP execution settings.
+    config.local_kv_cache_sharded = true;
     ParallelismConfig parallelism;
     parallelism.tp_rank                            = 1;
     parallelism.tp_size                            = 2;
@@ -350,6 +354,9 @@ TEST_F(CacheStoreAsyncWriterTest, UsesPhysicalCpTopologyFromAllocatorMapper) {
     parallelism.prefill_cp_config.kv_cache_sharded = true;
     auto cache_manager                             = std::make_shared<KVCacheManager>(
         config, /*warmup=*/true, /*metrics_reporter=*/nullptr, KVCacheConfig{}, parallelism);
+    ASSERT_NE(cache_manager->cpSlotMapper(), nullptr);
+    ASSERT_EQ(cache_manager->cpSlotMapper()->cpRank(), 1);
+    ASSERT_EQ(cache_manager->cpSlotMapper()->cpSize(), 2);
     CacheStoreAsyncWriter writer(/*device_id=*/-1, cache_manager);
 
     EXPECT_EQ(writer.cp_rank_, 1);
@@ -389,6 +396,17 @@ TEST_F(CacheStoreAsyncWriterTest, ExceptionPropagation) {
     writer.submit([&counter]() { counter.fetch_add(1); });
     writer.waitAllDone();
     ASSERT_EQ(1, counter.load());
+}
+
+TEST_F(CacheStoreAsyncWriterTest, FailedForwardDrainRestoresIdle) {
+    CacheStoreAsyncWriter writer;
+    writer.init();
+    writer.submit([]() { throw std::runtime_error("background failure during forward unwind"); });
+
+    ASSERT_THROW(writer.waitAllDone(), std::runtime_error);
+
+    writer.init();
+    writer.waitAllDone();
 }
 
 TEST_F(CacheStoreAsyncWriterTest, FirstExceptionKeptOnMultipleFailures) {
@@ -508,6 +526,40 @@ TEST_F(CacheStoreAsyncWriterTest, TimeoutRetainsAllocatorBlockUntilLatePublicati
     EXPECT_EQ(allocator->freeBlocksNum(), initial_free_blocks);
 }
 
+TEST_F(CacheStoreAsyncWriterTest, RejectedP2PPublicationFailsTrackedCycleBeforeDecodeDispatch) {
+    auto config  = makeWriterTestCacheConfig("stored", /*kv_stride=*/16, /*block_num=*/3);
+    auto manager = std::make_shared<KVCacheManager>(config, /*warmup=*/false);
+    ASSERT_TRUE(manager->init());
+    const auto                    layout = manager->getMainModelGroupedCacheLayerLayout();
+    torch_ext::PyCacheStoreInputs inputs;
+    inputs.input_lengths_host    = torch::tensor({1}, torch::kInt32);
+    inputs.prefix_lengths_host   = torch::tensor({0}, torch::kInt32);
+    inputs.publish_start_tokens  = torch::tensor({0}, torch::kInt32);
+    inputs.host_kv_cache_offset  = torch::tensor({1}, torch::kInt32).reshape({1, 1});
+    inputs.request_id            = torch::tensor({int64_t{42}}, torch::kInt64);
+    inputs.request_pd_separation = torch::tensor({true}, torch::kBool);
+    inputs.cache_keys            = torch::tensor({int64_t{7001}}, torch::kInt64).reshape({1, 1});
+    std::atomic<bool> invoked{false};
+    inputs.p2p_layer_write = [&invoked](auto&&...) {
+        invoked.store(true);
+        return false;
+    };
+    torch_ext::LayerKVCache layer;
+    layer.kv_cache_base      = layout.at("stored", 0).kv_addr;
+    layer.seq_size_per_block = 1;
+    layer.layer_id           = 0;
+    layer.tag                = "stored";
+    CacheStoreAsyncWriter writer(/*device_id=*/-1, manager);
+    writer.init(/*track_store_completions=*/true);
+    writer.write(inputs, layer);
+    writer.finishSubmissions();
+    EXPECT_TRUE(invoked.load());
+    EXPECT_THROW(writer.waitStoreCompletions(), std::runtime_error);
+    writer.init(/*track_store_completions=*/true);
+    writer.finishSubmissions();
+    EXPECT_NO_THROW(writer.waitStoreCompletions());
+}
+
 TEST_F(CacheStoreAsyncWriterTest, OrdinaryWriteRetainsAllocatorBlockUntilStoreCallback) {
     auto       config    = makeWriterTestCacheConfig("stored", /*kv_stride=*/16, /*block_num=*/3);
     const auto unrelated = makeWriterTestCacheConfig("unrelated", /*kv_stride=*/16, /*block_num=*/3);
@@ -517,8 +569,10 @@ TEST_F(CacheStoreAsyncWriterTest, OrdinaryWriteRetainsAllocatorBlockUntilStoreCa
     ASSERT_TRUE(cache_manager->init());
     const auto initial_free_blocks = cache_manager->freeBlocksNum();
     ASSERT_EQ(cache_manager->coordinator_manager_->groupBlockPools().size(), 2u);
-    auto       other_pool        = cache_manager->coordinator_manager_->groupBlockPools().front();
-    auto       pool              = cache_manager->coordinator_manager_->groupBlockPools().back();
+    const auto& pools = cache_manager->coordinator_manager_->groupBlockPools();
+    auto       other_pool        = pools.at(config.topology().groupIdForTag("unrelated"));
+    auto       pool              = pools.at(config.topology().groupIdForTag("stored"));
+    ASSERT_NE(pool, other_pool);
     const auto other_free_before = other_pool->freeBlocksNum();
     auto       allocated         = pool->malloc(1);
     ASSERT_TRUE(allocated.has_value());

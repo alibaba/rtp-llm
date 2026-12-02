@@ -21,7 +21,7 @@
 
 namespace rtp_llm::test {
 
-// Used only when first-seen or merged publication order is itself the assertion.
+// Used when canonical topology publication order is itself the assertion.
 inline std::vector<std::string> publishedGroupTags(const CacheTopology& topology) {
     return topology.groupTags();
 }
@@ -622,6 +622,24 @@ inline CacheConfig makeSimpleHybridMhaCacheConfig(int               layer_num,
     config.fromGroupedSpecs(specs, layers_by_group, types, tags);
     config.finalizeBlockNums(static_cast<uint32_t>(block_num), RuntimeConfig{});
 
+    return config;
+}
+
+inline CacheConfig makeFullSwaLinearCacheConfig(bool reuse_swa = true) {
+    auto       config              = makeSimpleHybridMhaCacheConfig(3, 128, 4, DataType::TYPE_FP16, 1, 1, 2);
+    const auto full                = makeMhaSpec("full", 4, DataType::TYPE_FP16, 1, 2);
+    const auto swa                 = makeMhaSpec("swa", 4, DataType::TYPE_FP16, 1, 2);
+    const auto linear              = makeLinearSpec("linear", 4, DataType::TYPE_FP16, 1, 2);
+    auto       swa_policy          = defaultCacheGroupPolicy(CacheGroupType::SWA);
+    swa_policy.enable_prefix_reuse = reuse_swa;
+    swa_policy.sliding_window_size = 8;
+    config.fromGroupedSpecs(
+        {full, swa, linear},
+        {{0}, {1}, {2}},
+        {CacheGroupType::FULL, CacheGroupType::SWA, CacheGroupType::LINEAR},
+        {"full", "swa", "linear"},
+        {defaultCacheGroupPolicy(CacheGroupType::FULL), swa_policy, defaultCacheGroupPolicy(CacheGroupType::LINEAR)});
+    config.finalizeBlockNums(128, RuntimeConfig{});
     return config;
 }
 

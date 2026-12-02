@@ -16,7 +16,7 @@ from setproctitle import setproctitle
 CUR_PATH = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(os.path.join(str(CUR_PATH), ".."))
 from rtp_llm.config.log_config import setup_logging
-from rtp_llm.config.py_config_modules import PyEnvConfigs
+from rtp_llm.config.py_config_modules import PyEnvConfigs, resolve_engine_restart_limit
 from rtp_llm.config.server_config_setup import (
     configure_kv_cache_event_host_ip_port,
     finalize_rank_local_deepep_internode,
@@ -25,6 +25,7 @@ from rtp_llm.config.server_config_setup import (
     setup_cuda_device_and_accl_env,
 )
 from rtp_llm.models_py.distributed.rank_layout import RankLayout
+from rtp_llm.models_py.kernel_tuning import configure_kernel_tuning
 from rtp_llm.utils.concurrency_controller import (
     ConcurrencyController,
     set_global_controller,
@@ -56,12 +57,23 @@ def _install_hot_hook_runtime(role: str, py_env_configs) -> None:
         logging.error("failed to install RTP hot hook runtime for %s: %s", role, e)
 
 
-def _send_pipe_status(pipe_writer, status: str, message: str, error_trace: str = ""):
+def _send_pipe_status(
+    pipe_writer,
+    status: str,
+    message: str,
+    error_trace: str = "",
+    max_seq_len: Optional[int] = None,
+):
     if pipe_writer is None:
         return
     try:
         pipe_writer.send(
-            {"status": status, "message": message, "traceback": error_trace}
+            {
+                "status": status,
+                "message": message,
+                "traceback": error_trace,
+                "max_seq_len": max_seq_len,
+            }
         )
         pipe_writer.close()
     except Exception as e:
@@ -74,6 +86,7 @@ def local_rank_start(
     world_rank: int = 0,
     pipe_writer=None,
     expected_parent_pid: Optional[int] = None,
+    service_draining=None,
 ):
     """Start local rank with proper signal handling for graceful shutdown"""
     if expected_parent_pid is not None:
@@ -83,6 +96,8 @@ def local_rank_start(
     logging.info(f"[PROCESS_START]Start local rank process")
 
     def signal_handler(signum, frame):
+        if service_draining is not None:
+            service_draining.set()
         logging.info(
             f"Local rank received signal {signum}, shutting down gracefully..."
         )
@@ -109,13 +124,16 @@ def local_rank_start(
         py_env_configs.distribute_config.set_local_rank(local_rank)
         configure_kv_cache_event_host_ip_port(py_env_configs)
         setup_cuda_device_and_accl_env(local_rank)
+        configure_kernel_tuning(py_env_configs.kernel_tuning_config)
         if py_env_configs.parallelism_config.world_size > 1:
             setproctitle(f"rtp_llm_rank-{local_rank}")
         set_global_controller(global_controller)
         install_oom_dump()
         from rtp_llm.server.backend_manager import BackendManager
 
-        backend_manager = BackendManager(py_env_configs)
+        backend_manager = BackendManager(
+            py_env_configs, service_draining=service_draining
+        )
         backend_manager.start()
         # Defer these handlers until model loading completes.
         signal.signal(signal.SIGTERM, signal_handler)
@@ -126,6 +144,7 @@ def local_rank_start(
             pipe_writer,
             "success",
             f"Backend server started successfully on rank {py_env_configs.parallelism_config.local_rank}",
+            max_seq_len=int(backend_manager.engine.config.max_seq_len),
         )
         pipe_writer = None  # success closed it
 
@@ -133,6 +152,8 @@ def local_rank_start(
         backend_manager.serve_forever()
 
     except BaseException as e:
+        if service_draining is not None:
+            service_draining.set()
         error_msg = f"start server error: {e}"
         error_trace = traceback.format_exc()
         logging.error(f"{error_msg}, trace: {error_trace}")
@@ -189,6 +210,7 @@ def _create_rank_processes(
     ctx,
     processes: List[BaseProcess],
     rank_pipe_readers: List[Connection],
+    service_draining=None,
 ):
     """Create and start rank processes. Each proc is appended before start() so a
     mid-loop abort still leaves every spawned object in the caller's list; teardown
@@ -206,7 +228,14 @@ def _create_rank_processes(
         os.environ["WORLD_RANK"] = str(world_rank)
         proc = ctx.Process(
             target=local_rank_start,
-            args=(global_controller, py_env_configs, world_rank, writer, parent_pid),
+            args=(
+                global_controller,
+                py_env_configs,
+                world_rank,
+                writer,
+                parent_pid,
+                service_draining,
+            ),
             name=f"rank-{world_rank}",
         )
         processes.append(proc)
@@ -244,6 +273,7 @@ def _wait_for_ranks_startup(
 
     # Track which ranks have reported
     ranks_received = [False] * local_world_size
+    max_seq_len = None
     poll_timeout = 0.5  # seconds per poll
     max_wait_time = 3600  # Maximum 1 hour wait
     start_time = time.time()
@@ -289,6 +319,8 @@ def _wait_for_ranks_startup(
                     raise
                 ranks_received[i] = True
                 if data.get("status") == "success":
+                    if i == 0:
+                        max_seq_len = data.get("max_seq_len")
                     logging.info(
                         f"Rank {i} started successfully: {data.get('message', '')}"
                     )
@@ -303,6 +335,7 @@ def _wait_for_ranks_startup(
             time.sleep(5)
 
         logging.info(f"All {local_world_size} ranks started successfully")
+        return max_seq_len
     finally:
         _close_readers(rank_pipe_readers)
 
@@ -312,13 +345,19 @@ def multi_rank_start(
     py_env_configs: PyEnvConfigs,
     pipe_writer=None,
     cleanup=None,
+    service_draining=None,
 ):
     """Start multi-rank backend server with proper process management"""
     ctx = multiprocessing.get_context("spawn")
     processes, rank_pipe_readers = [], []
     try:
         _create_rank_processes(
-            global_controller, py_env_configs, ctx, processes, rank_pipe_readers
+            global_controller,
+            py_env_configs,
+            ctx,
+            processes,
+            rank_pipe_readers,
+            service_draining,
         )
         local_world_size = len(processes)
 
@@ -329,22 +368,28 @@ def multi_rank_start(
             return processes
 
         # Wait for all ranks to report startup status
-        _wait_for_ranks_startup(processes, rank_pipe_readers, local_world_size)
+        max_seq_len = _wait_for_ranks_startup(
+            processes, rank_pipe_readers, local_world_size
+        )
 
         manager = ProcessManager(
             shutdown_timeout=py_env_configs.server_config.shutdown_timeout,
             monitor_interval=py_env_configs.server_config.monitor_interval,
             allow_defer_first_sigterm=True,
             pre_exit_cleanup=cleanup,
+            service_draining=service_draining,
         )
         manager.set_processes(processes, shutdown_group="backend")
         _send_pipe_status(
             pipe_writer,
             "success",
             f"All {local_world_size} backend ranks started successfully",
+            max_seq_len=max_seq_len,
         )
         pipe_writer = None  # success closed it; a later abort speaks via exit code
     except BaseException as e:
+        if service_draining is not None:
+            service_draining.set()
         error_msg = str(e) or type(e).__name__
         error_trace = traceback.format_exc()
         logging.error(f"Multi-rank startup failed: {error_msg}")
@@ -394,15 +439,22 @@ def start_backend_server(
     py_env_configs: PyEnvConfigs,
     pipe_writer=None,
     expected_parent_pid: Optional[int] = None,
+    service_draining=None,
 ):
     # The debug-load path runs inline; only a spawned manager has a parent guard.
     if expected_parent_pid is not None:
         arm_parent_death_sigkill(expected_parent_pid)
+        if resolve_engine_restart_limit(py_env_configs) > 0:
+            # Lead a process group the ranks inherit, so start_server can kill this
+            # whole generation with one killpg before restarting it.
+            os.setpgid(0, 0)
 
     # Startup window only: turn SIGTERM/SIGINT into an exception so the teardown
     # below runs (a defaulted SIGTERM would kill the process with no cleanup);
     # local_rank_start / ProcessManager install the runtime handlers later.
     def abort(signum, frame):
+        if service_draining is not None:
+            service_draining.set()
         # A second signal must kill immediately, not be swallowed by teardown.
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
         signal.signal(signal.SIGINT, signal.SIG_DFL)
@@ -419,7 +471,11 @@ def start_backend_server(
     pc = py_env_configs.parallelism_config
     if not torch.cuda.is_available():
         return local_rank_start(
-            global_controller, py_env_configs, pc.world_rank, pipe_writer
+            global_controller,
+            py_env_configs,
+            pc.world_rank,
+            pipe_writer,
+            service_draining=service_draining,
         )
 
     if (
@@ -445,9 +501,14 @@ def start_backend_server(
                 py_env_configs,
                 pipe_writer,
                 cleanup=manager.stop if manager else None,
+                service_draining=service_draining,
             )
         return local_rank_start(
-            global_controller, py_env_configs, pc.world_rank, pipe_writer
+            global_controller,
+            py_env_configs,
+            pc.world_rank,
+            pipe_writer,
+            service_draining=service_draining,
         )
     finally:
         if manager:

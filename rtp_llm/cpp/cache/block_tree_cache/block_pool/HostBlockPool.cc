@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <sstream>
 
 #include <sys/mman.h>
@@ -85,6 +86,10 @@ const HostBlockPoolConfig& HostBlockPool::config() const {
 
 bool HostBlockPool::init() {
     const auto& cfg = config();
+    if (!cfg.allocate_storage) {
+        markInitialized();
+        return true;
+    }
     RTP_LLM_CHECK_WITH_INFO(
         cfg.payload_bytes > 0, "host block pool [%s] payload_bytes must be > 0", cfg.pool_name.c_str());
     RTP_LLM_CHECK_WITH_INFO(cfg.stride_bytes >= cfg.payload_bytes,
@@ -100,6 +105,9 @@ bool HostBlockPool::init() {
                             cfg.alignment);
 
     // block 0's slot is allocated as backing but is never handed out by malloc().
+    RTP_LLM_CHECK_WITH_INFO(cfg.physical_block_count <= std::numeric_limits<size_t>::max() / cfg.stride_bytes,
+                            "host block pool [%s] backing size overflow",
+                            cfg.pool_name.c_str());
     const size_t total_bytes = cfg.physical_block_count * cfg.stride_bytes;
     backing_.emplace(total_bytes, cfg.alignment, cfg.pool_name);
     markHostBlockPoolDontDump(cfg.pool_name.c_str(), backing_->data(), total_bytes);
@@ -121,8 +129,9 @@ bool HostBlockPool::init() {
 HostBlockBuffer HostBlockPool::blockBuffer(BlockIdxType block) const {
     RTP_LLM_CHECK(initialized());
     RTP_LLM_CHECK(validBlock(block));
-    const auto& cfg  = config();
-    void*       addr = backing_->data() + static_cast<size_t>(block) * cfg.stride_bytes;
+    const auto& cfg = config();
+    RTP_LLM_CHECK_WITH_INFO(cfg.allocate_storage, "no buffer for host pool %s block %d", cfg.pool_name.c_str(), block);
+    void* addr = backing_->data() + static_cast<size_t>(block) * cfg.stride_bytes;
     return HostBlockBuffer{block, addr, cfg.payload_bytes, cfg.stride_bytes};
 }
 

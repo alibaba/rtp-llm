@@ -1,8 +1,11 @@
 #pragma once
 
+#include "rtp_llm/cpp/metrics/ServiceStatus.h"
+
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <condition_variable>
 #include <deque>
 #include <memory>
@@ -21,9 +24,26 @@
 
 namespace rtp_llm {
 class BroadcastManager;
+class LoadOperation;
 }
 
 namespace rtp_llm::block_tree_cache_test {
+
+// Match the serving lifecycle used by production metric reporters.
+class ScopedServingMetrics {
+public:
+    ScopedServingMetrics() {
+        startKmonServiceStatus(nullptr);
+        setKmonServiceServing(true);
+    }
+    ~ScopedServingMetrics() {
+        stopKmonServiceStatus();
+    }
+    ScopedServingMetrics(const ScopedServingMetrics&)            = delete;
+    ScopedServingMetrics& operator=(const ScopedServingMetrics&) = delete;
+};
+
+std::vector<GroupSetPtr> workLoopTestGroups(std::vector<GroupSetPtr> groups);
 
 struct DeviceLayerBufferSpec {
     size_t kv_bytes{0};
@@ -46,7 +66,7 @@ private:
     std::vector<char> data_;
 };
 
-std::shared_ptr<BlockTreeDiskBlockPool>
+std::shared_ptr<DiskBlockPool>
 makeDiskPool(size_t payload_bytes, size_t usable_count, std::unique_ptr<DiskBlockIO> io = nullptr);
 
 bool cudaAvailable();
@@ -68,12 +88,14 @@ MultiNodeResource makeMultiNodeResourceForTest(size_t                        gro
                                                const std::vector<TreeNode*>& nodes,
                                                const MultiNodeBlocks&        blocks);
 
-size_t             unreferencedBlocksNum(const DeviceBlockPool& pool);
-DeviceBlockPoolPtr makeStructuralDevicePool(size_t group_set_id);
+size_t                         unreferencedBlocksNum(const DeviceBlockPool& pool);
+DeviceBlockPoolPtr             makeStructuralDevicePool(size_t group_set_id);
+std::shared_ptr<LoadOperation> makeLoadOperationForTest(Tier source_tier = Tier::HOST, uint64_t workflow_id = 1);
 void releaseDeviceBlocks(BlockTreeCache& cache, const DeviceBlockPoolPtr& pool, const BlockIdList& blocks);
 void releaseRequestRefsForTest(BlockTreeCache& cache, const std::vector<MultiNodeResource>& resources);
 
 void prepareGroupSetsForTest(std::vector<GroupSetPtr>& group_sets);
+void reserveEvictionSourceForTest(BlockTreeEvictor& evictor, const TransferDescriptor& desc);
 
 class CallbackBarrier {
 public:
@@ -103,7 +125,7 @@ public:
                                          TransferCopyAction               action,
                                          std::shared_ptr<CallbackBarrier> barrier = nullptr);
 
-    std::shared_ptr<TransferAsyncContext> execute(TransferTask task) override;
+    std::shared_ptr<TransferAsyncContext> executeBatch(TransferTask task) override;
 
     // Reconfigure only after all cache tasks settle and before submitting new work.
     void   setCopyBehavior(TransferCopyAction action, std::shared_ptr<CallbackBarrier> barrier);
@@ -115,12 +137,20 @@ private:
     std::atomic<size_t>              submit_count_{0};
 };
 
+struct RecoveryTestOptions {
+    int     rank{0};
+    int64_t interval_ms{0};
+    int64_t query_timeout_ms{1000};
+    int64_t force_release_timeout_ms{60000};
+};
+
 std::unique_ptr<BlockTreeCache>
 makeBlockTreeCacheForTest(std::vector<GroupSetPtr>                   group_sets,
                           BlockTreeCacheConfig                       config            = {},
                           std::shared_ptr<StorageBackend>            storage_backend   = nullptr,
                           std::shared_ptr<BroadcastManager>          broadcast_manager = nullptr,
-                          std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter  = nullptr);
+                          std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter  = nullptr,
+                          RecoveryTestOptions                        recovery          = {});
 
 bool insertGroupSetResources(BlockTreeCache&                                   cache,
                              const CacheKeysType&                              cache_keys,
@@ -158,12 +188,12 @@ public:
     static void   markPathMatchedForTest(BlockTreeCache& cache, const std::vector<TreeNode*>& path);
     static size_t pendingEvictionReleasesForTest(const BlockTreeCache& cache);
     static void   runMaintenanceForTest(BlockTreeCache& cache);
-    static void   beginStoreShutdownForTest(BlockTreeCache& cache);
     static bool
-    demoteOneForGroupSetForTest(BlockTreeCache& cache, size_t group_set_id, Tier tier, bool force_drop = false);
-    static int  reclaimBlocksForTest(BlockTreeCache& cache, size_t num_blocks, Tier tier = Tier::DEVICE);
+    evictOneForGroupSetForTest(BlockTreeCache& cache, size_t group_set_id, Tier tier, bool force_drop = false);
+    static int  dropBlocksForTest(BlockTreeCache& cache, size_t num_blocks, Tier tier = Tier::DEVICE);
     static void waitForTaskPoolIdleForTest(const BlockTreeCache& cache);
     static void setTransferDrainObserverForTest(BlockTreeCache& cache, std::function<void()> observer);
+    static std::unique_lock<std::mutex> lockForTest(const BlockTreeCache& cache);
 
 private:
     static bool armQueueRejectionForTest(BlockTreeCache& cache);
@@ -176,7 +206,7 @@ public:
                                                 bool                            perform_successful_transfers = true,
                                                 bool                            enable_disk_cache            = false);
 
-    std::shared_ptr<TransferAsyncContext> execute(TransferTask task) override;
+    std::shared_ptr<TransferAsyncContext> executeBatch(TransferTask task) override;
 
     // Scripts the outcome of upcoming submits. Successful submits delegate to
     // the real engine unless perform_successful_transfers is false.
@@ -199,9 +229,11 @@ private:
 
 struct FullSWAEnvironmentOptions {
     size_t task_pool_size{8};
+    size_t business_queue_max_size{1000};
     size_t path_length{4};
     size_t usable_device_blocks{16};
     size_t usable_host_blocks{16};
+    size_t usable_swa_host_blocks{0};  // Zero follows usable_host_blocks.
     size_t usable_disk_blocks{16};
     bool   enable_disk{true};
 };
@@ -215,13 +247,13 @@ public:
     void releaseRequestRefsForGroup(int group_id);
     void releaseMatch(BlockTreeMatchResult& result);
 
-    void demoteAll(Tier tier);
+    void evictAll(Tier tier);
     void runMaintenance();
-    void reclaimAll();
+    void dropAll();
 
     bool allResourcesAtTier(Tier tier) const;
     void expectPayloads() const;
-    void expectFullyReclaimed() const;
+    void expectAllBlocksFree() const;
     void expectPoolFreeCounts(const std::vector<size_t>& device_free,
                               const std::vector<size_t>& host_free,
                               const std::vector<size_t>& disk_free) const;
@@ -233,7 +265,7 @@ public:
     std::vector<GroupSetPtr>                             groups;
     std::vector<DeviceBlockPoolPtr>                      device_pools;
     std::vector<std::shared_ptr<HostBlockPool>>          host_pools;
-    std::vector<std::shared_ptr<BlockTreeDiskBlockPool>> disk_pools;
+    std::vector<std::shared_ptr<DiskBlockPool>>          disk_pools;
     std::shared_ptr<const CacheTopology>                 topology;
     std::vector<MultiNodeBlocks>                         request_blocks;
     std::shared_ptr<ScriptedPerRankBlockTransferEngine>  scripted_per_rank_transfer_engine;

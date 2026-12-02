@@ -49,6 +49,10 @@ public:
             return pool_->blockBuffer(block_id_, payload_bytes);
         }
 
+        bool belongsTo(const HostStagingBlockPool* pool) const {
+            return pool_ == pool;
+        }
+
     private:
         HostStagingBlockPool* pool_{nullptr};
         size_t                block_id_{0};
@@ -59,12 +63,25 @@ public:
 
     HostStagingBlockPool(size_t block_count, size_t stride_bytes);
 
-    // Test seam: no production caller; lets tests occupy staging blocks atomically.
+    // Nonblocking all-or-nothing allocation. Each load WorkLoop owns private pools
+    // and a local wait queue; it allocates and returns all of its staging leases.
     std::optional<HostStagingBlockBatch> tryMallocBatch(size_t count);
+
+    size_t capacity() const {
+        return block_count_;
+    }
+    size_t strideBytes() const {
+        return stride_bytes_;
+    }
+    size_t backingBytes() const {
+        return backing_.backingBytes();
+    }
 
     // Fair, all-or-nothing allocation; existing async waiters are never bypassed.
     // Invokes callback outside mutex_. A null result means expiration, cancellation, or an invalid request.
-    void requestBatch(size_t count, Clock::time_point deadline, BatchReadyCallback callback);
+    // Returns a nonzero waiter ID only when the request is queued.
+    size_t requestBatch(size_t count, Clock::time_point deadline, BatchReadyCallback callback);
+    void cancelBatchWaiter(size_t waiter_id);
 
     // Shutdown boundary: every queued waiter is notified even if another
     // waiter's callback throws, and no exception escapes a caller's destructor.
@@ -74,6 +91,7 @@ private:
     friend class HostStagingBlockLease;
 
     struct BatchWaiter {
+        size_t             id;
         size_t             count{0};
         Clock::time_point  deadline;
         BatchReadyCallback callback;
@@ -97,6 +115,7 @@ private:
     AlignedHostMemory       backing_;
     std::vector<size_t>     free_id_list_;
     std::deque<BatchWaiter> batch_waiters_;
+    size_t                  next_waiter_id_{1};
     std::mutex              mutex_;
 };
 

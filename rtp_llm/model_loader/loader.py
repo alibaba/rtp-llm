@@ -1,18 +1,23 @@
 import gc
+import json
 import logging
 import os
+import time
 from collections import OrderedDict
-from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Tuple
+from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 import safetensors
 import torch
 import torch.nn.functional as F
-
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.quant_config import Fp8PerChannelCompressedQuantConfig
 from rtp_llm.lora.lora_weights import LoRAWeights
 from rtp_llm.model_loader.ffn_weight import iter_stacked_moe_weights
 from rtp_llm.model_loader.load_config import LoadConfig, LoadMethod
+from rtp_llm.model_loader.load_quant_w8a8_int8_weight import (
+    is_load_time_w8a8,
+    validate_w8a8_source,
+)
 from rtp_llm.model_loader.model_weight_info import (
     ModelDeployWeightInfo,
     ModelWeightInfo,
@@ -21,6 +26,7 @@ from rtp_llm.model_loader.model_weight_info import (
 from rtp_llm.model_loader.tensor_source import DatabaseTensorSource, TensorCollector
 from rtp_llm.model_loader.weight_module import CustomAtomicWeight, WeightModule
 from rtp_llm.ops import TaskType, VitSeparation
+from rtp_llm.resident_weights import GLOBAL_SCOPE, RestoredTensor
 from rtp_llm.utils.database import BaseDatabase, CkptDatabase
 from rtp_llm.utils.model_weight import W, WeightStyle, identity
 from rtp_llm.utils.module_util import has_module
@@ -51,6 +57,25 @@ class ModelLoader:
         self.model_config = model_config
         self._task_type = model_config.task_type
         self._load_method = load_method
+        # Some callers construct partial configs (and unit-test loaders bypass
+        # __init__ entirely); a missing quant_config simply disables the
+        # load-time W8A8 path.
+        self._load_time_w8a8 = is_load_time_w8a8(getattr(model_config, "quant_config", None))
+        if self._load_time_w8a8:
+            if load_method not in (LoadMethod.AUTO, LoadMethod.SCRATCH):
+                raise ValueError(
+                    "load-time W8A8 supports LOAD_METHOD=scratch or auto only"
+                )
+            if getattr(model_config, "lora_infos", None):
+                raise ValueError("load-time W8A8 does not support LoRA")
+            targets = validate_w8a8_source(database)
+            self._load_method = LoadMethod.SCRATCH
+            force_cpu_load_weights = True
+            logging.info(
+                "W8A8 quant_source=load_time targets=%d chunk_rows=%d device=cpu load_method=scratch",
+                len(targets),
+                model_config.quant_config.load_chunk_rows,
+            )
         self._weights_info = weights_info
         self._misc_weights_info: Optional[CustomAtomicWeight] = misc_weights_info
         if self._misc_weights_info is None:
@@ -81,6 +106,14 @@ class ModelLoader:
             force_cpu_load_weights=force_cpu_load_weights,
             moe_pure_tp_preshard=moe_pure_tp_preshard,
         )
+        if self._load_time_w8a8 and self._load_config.merge_lora:
+            raise ValueError("load-time W8A8 does not support merging LoRA")
+        if self._load_time_w8a8 and self._load_config.tp_size > 1:
+            logging.warning(
+                "load-time W8A8 TP=%d is enabled but has not been validated on multiple devices; "
+                "channel scales are computed before K-dimension sharding",
+                self._load_config.tp_size,
+            )
 
     def get_load_config(self) -> LoadConfig:
         return self._load_config
@@ -180,6 +213,10 @@ class ModelLoader:
         part_idx = 0
         current_size = 0
         current_dict = OrderedDict()
+        # safetensors cannot persist Python tensor attributes, so the AITER
+        # preshuffle marker is recorded here and restored by
+        # _load_from_ft_style from the merged index entry.
+        preshuffled_keys: list[str] = []
 
         def maybe_save():
             nonlocal current_size, part_idx, current_dict
@@ -217,6 +254,8 @@ class ModelLoader:
                 )
             tensor_size = tensor.numel() * tensor.element_size()
             current_dict[tensor_name] = tensor.cpu().contiguous()
+            if getattr(tensor, "is_shuffled", False):
+                preshuffled_keys.append(tensor_name)
             current_size += tensor_size
             maybe_save()
             self.force_clean_cuda_memory()
@@ -229,6 +268,17 @@ class ModelLoader:
                 f"Saved final partition {part_idx} ({current_size/1024**3:.2f}GB)"
             )
             del current_dict
+
+        # Per-rank sidecar; _generate_safetensor_meta_info merges every
+        # sidecar into the shared index as moe_weights_preshuffled so the
+        # ft-style replay path can restore the AITER preshuffle markers.
+        sidecar_path = f"{filename_prefix}preshuffled.json"
+        with open(sidecar_path, "w", encoding="utf-8") as sidecar:
+            json.dump({"moe_weights_preshuffled": preshuffled_keys}, sidecar)
+        logging.info(
+            f"Recorded {len(preshuffled_keys)} preshuffled MoE tensors in {sidecar_path}"
+        )
+        return preshuffled_keys
 
     @timer_wrapper(description="load_from_ft_style")
     def _load_from_ft_style(self, device: str):
@@ -268,7 +318,11 @@ class ModelLoader:
             source_device,
             direct_io=direct_io and source_device == device,
         )
+        # safetensors cannot persist the Python tensor attribute, so the AITER
+        # preshuffle markers recorded at dump time are restored here.
+        preshuffled_keys = self._load_config.database.preshuffled_keys
         for key, tensor in all_tensors.items():
+            is_preshuffled = key in preshuffled_keys
             if key.startswith(layer_weight_prefix):
                 # 解析键名，例如 "layers.0.weight"
                 parts = key[len(layer_weight_prefix) :].split(".")
@@ -276,11 +330,14 @@ class ModelLoader:
                 name = ".".join(parts[1:])
                 # 将张量移动到设备，并设置到对应的层
                 check_with_info(len(tensor) == 1, f"{name} have {len(tensor)} tensor)")
-                weights[layer_id][name] = tensor[0].to(
+                loaded = tensor[0].to(
                     self._resident_weight_device(
                         resident_devices, layer_id, name, device
                     )
                 )
+                if is_preshuffled:
+                    loaded.is_shuffled = True
+                weights[layer_id][name] = loaded
             elif key.startswith(global_weight_prefix):
                 name = key[len(global_weight_prefix) :]
                 if (
@@ -292,6 +349,8 @@ class ModelLoader:
                 value = tensor[0].to(
                     self._resident_weight_device(resident_devices, None, name, device)
                 )
+                if is_preshuffled:
+                    value.is_shuffled = True
                 global_weights[name] = value
         model_weights.weights = weights
         model_weights.global_weights = global_weights
@@ -411,12 +470,17 @@ class ModelLoader:
             model_mem_bytes = non_expert_mem + expert_mem
         model_mem = model_mem_bytes / (1024.0**2)
         max_file_mem = max_file_size / (1024.0**2)
+        # Empirical reserve for RTP TensorCollector inputs overlapping final
+        # weight materialization. Revisit after model-level peak measurements.
+        rtp_reserve_mem = 2 * 1024
+        transient_mem = 3 * max_file_mem + rtp_reserve_mem
         logging.info(
             f"fastsafetensor memory check: free_mem={free_mem:.0f}MB, "
             f"model_mem={model_mem:.0f}MB, max_file_mem={max_file_mem:.0f}MB, "
-            f"enough={(free_mem - model_mem) > (3 * max_file_mem)}"
+            f"rtp_reserve_mem={rtp_reserve_mem:.0f}MB, "
+            f"enough={(free_mem - model_mem) > transient_mem}"
         )
-        return (free_mem - model_mem) > (3 * max_file_mem)
+        return (free_mem - model_mem) > transient_mem
 
     @staticmethod
     def _build_stacked_key_config(
@@ -495,97 +559,24 @@ class ModelLoader:
                 f"fastsafetensors per-expert split enabled for {len(stacked_key_config)} stacked keys"
             )
 
-        # Collect and load only the weights needed by this PP stage.
-        tensor_to_local_weight_map, local_weight_info_list = (
-            self._generate_weight_info()
-        )
-
-        inline_fp8 = self._is_online_ptpc()
-        if inline_fp8:
-            from rtp_llm.model_loader.per_channel_fp8_quant_weight import (
-                per_channel_cast_to_fp8,
-                per_channel_cast_to_fp8_expert,
-            )
-
-            logging.info(
-                "online PTPC detected: enabling inline FP8 quantization "
-                "during fastsafetensors loading to reduce peak GPU memory"
-            )
-
+        tensor_to_weight_map, weight_info_list = self._generate_weight_info()
         all_tensors = self._load_config.database.fastsafetensors_weights_iterator(
             device,
             True,
             stacked_key_config=stacked_key_config,
+            local_copyout_filter=tensor_to_weight_map.__contains__,
         )
 
-        _inline_count = 0
-        _total_count = 0
-        for key, loaded_tensor in all_tensors:
-            if key not in tensor_to_local_weight_map:
-                continue
-            weight_info = tensor_to_local_weight_map[key]
-            _total_count += 1
+        inline_fp8 = self._is_online_ptpc()
+        load_start = time.monotonic()
+        completed_load_units = set()
+        iterator_tensor_count = 0
+        collector_delivery_count = 0
+        materialized_count = 0
 
-            if inline_fp8 and self._should_inline_fp8_quantize(weight_info):
-                if (
-                    loaded_tensor.dtype != torch.float8_e4m3fn
-                    and loaded_tensor.dim() == 2
-                ):
-                    fp8_tensor, scale = per_channel_cast_to_fp8_expert(loaded_tensor)
-                    complete = weight_info.collector.store_fp8_quantized(
-                        key, fp8_tensor, scale
-                    )
-                    del loaded_tensor, fp8_tensor, scale
-                    _inline_count += 1
-                else:
-                    complete = weight_info.collector.store_tensor(key, loaded_tensor)
-            else:
-                complete = weight_info.collector.store_tensor(key, loaded_tensor)
-
-            if inline_fp8 and _total_count % 500 == 0 and torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            if _total_count % 5000 == 0 and torch.cuda.is_available():
-                alloc_gb = torch.cuda.memory_allocated() / (1024**3)
-                reserved_gb = torch.cuda.memory_reserved() / (1024**3)
-                logging.info(
-                    f"fastsafetensor loading progress: {_total_count} tensors, "
-                    f"{_inline_count} inline-fp8, "
-                    f"GPU alloc={alloc_gb:.1f}GiB reserved={reserved_gb:.1f}GiB"
-                )
-            if complete:
-                tensors = weight_info.weight.load(
-                    tensor_source=weight_info.collector,
-                    layer_id=weight_info.layer_id,
-                    device=device,
-                    load_config=self._load_config,
-                )
-                for name, tensor in tensors.items():
-                    if weight_info.layer_id is not None:
-                        model_weights.set_layer_weight(
-                            weight_info.layer_id, name, tensor
-                        )
-                    else:
-                        model_weights.set_global_weight(name, tensor)
-                weight_info.collector.clear()
-                if inline_fp8:
-                    torch.cuda.empty_cache()
-                    gc.collect()
-
-        _fallback_count = 0
-        for weight_info in local_weight_info_list:
-            weight_info.collector.clear()
-            if weight_info.collector.is_collection_complete():
-                continue
-            _fallback_count += 1
-            weight_name = getattr(weight_info.weight, "name", "") or str(
-                type(weight_info.weight).__name__
-            )
-            logging.info(
-                f"fastsafetensor fallback: loading {weight_name} "
-                f"layer={weight_info.layer_id} from database (collector incomplete)"
-            )
+        def materialize(weight_info, tensor_source):
             tensors = weight_info.weight.load(
-                tensor_source=DatabaseTensorSource(self._load_config.database),
+                tensor_source=tensor_source,
                 layer_id=weight_info.layer_id,
                 device=device,
                 load_config=self._load_config,
@@ -595,6 +586,58 @@ class ModelLoader:
                     model_weights.set_layer_weight(weight_info.layer_id, name, tensor)
                 else:
                     model_weights.set_global_weight(name, tensor)
+
+        for key, loaded_tensor in all_tensors:
+            if key not in tensor_to_weight_map:
+                continue
+            iterator_tensor_count += 1
+            for weight_info in tensor_to_weight_map[key]:
+                load_unit_id = id(weight_info)
+                if load_unit_id in completed_load_units:
+                    continue
+                collector_delivery_count += 1
+                if (
+                    inline_fp8
+                    and self._should_inline_fp8_quantize(weight_info)
+                    and loaded_tensor.dtype != torch.float8_e4m3fn
+                    and loaded_tensor.dim() == 2
+                ):
+                    from rtp_llm.model_loader.per_channel_fp8_quant_weight import (
+                        per_channel_cast_to_fp8_expert,
+                    )
+
+                    fp8_tensor, scale = per_channel_cast_to_fp8_expert(loaded_tensor)
+                    complete = weight_info.collector.store_fp8_quantized(
+                        key, fp8_tensor, scale
+                    )
+                    del fp8_tensor, scale
+                else:
+                    complete = weight_info.collector.store_tensor(key, loaded_tensor)
+                if complete:
+                    materialize(weight_info, weight_info.collector)
+                    completed_load_units.add(load_unit_id)
+                    materialized_count += 1
+                    weight_info.collector.clear()
+
+        fallback_count = 0
+        for weight_info in weight_info_list:
+            if id(weight_info) in completed_load_units:
+                continue
+            # Drop any partial AutoLoader tensors before the database fallback
+            # so large shared tensors do not overlap a second shard read.
+            weight_info.collector.clear()
+            materialize(weight_info, DatabaseTensorSource(self._load_config.database))
+            fallback_count += 1
+        logging.info(
+            "fastsafetensors materialization: iterator_tensors=%d, "
+            "collector_deliveries=%d, loaded_units=%d, fallback_units=%d, "
+            "elapsed=%.3fs",
+            iterator_tensor_count,
+            collector_delivery_count,
+            materialized_count,
+            fallback_count,
+            time.monotonic() - load_start,
+        )
         return model_weights
 
     def prepare_weights(self, device: str):
@@ -603,6 +646,7 @@ class ModelLoader:
                 results = self._load_layer_weights(id, device)
                 for name, tensor in results.items():
                     yield (id, name, tensor)
+                del results
 
         for weight in self._model_weights_info.weights:
             if self._maybe_skip_weight(weight):
@@ -626,55 +670,40 @@ class ModelLoader:
             for name, tensor in weights.items():
                 yield (None, name, tensor)
 
-    def _generate_weight_info(self) -> Tuple[Dict[str, WeightInfo], List[WeightInfo]]:
+    def _generate_weight_info(
+        self,
+    ) -> Tuple[Dict[str, List[WeightInfo]], List[WeightInfo]]:
         # WeightInfo = namedtuple("WeightInfo", ["weight", "layer_id", "collector"])
         WeightInfo = ModelLoader.WeightInfo
-        tensor_to_weight_map: Dict[str, WeightInfo] = {}
+        tensor_to_weight_map: Dict[str, List[WeightInfo]] = {}
         weight_info_list: List[WeightInfo] = []
+
+        def register(weight: WeightModule, layer_id: Optional[int]):
+            names = weight.get_tensor_names(layer_id, self._load_config)
+            collector = TensorCollector(names, self._load_config.database)
+            weight_info = WeightInfo(
+                weight=weight, layer_id=layer_id, collector=collector
+            )
+            for name in names:
+                tensor_to_weight_map.setdefault(name, []).append(weight_info)
+            weight_info_list.append(weight_info)
+
         if self._model_weights_info.layer_weights != []:
             for layer_id in self._load_config.layer_range:
                 layer_weights = self._model_weights_info.layer_weights[layer_id]
                 if isinstance(layer_weights, WeightModule):
-                    # For CompositeWeight (e.g. MoeWithSharedWeight), split into
-                    # sub-components so each gets its own collector. This prevents
-                    # large stacked MoE tensors from accumulating in a single
-                    # collector waiting for all sub-weights to arrive.
                     for component in layer_weights.get_components():
-                        names = component.get_tensor_names(layer_id, self._load_config)
-                        collector = TensorCollector(names, self._load_config.database)
-                        weight_info = WeightInfo(
-                            weight=component, layer_id=layer_id, collector=collector
-                        )
-                        tensor_to_weight_map.update({k: weight_info for k in names})
-                        weight_info_list.append(weight_info)
+                        register(component, layer_id)
                 else:
                     for weight in layer_weights:
                         for component in weight.get_components():
-                            names = component.get_tensor_names(
-                                layer_id, self._load_config
-                            )
-                            collector = TensorCollector(
-                                names, self._load_config.database
-                            )
-                            weight_info = WeightInfo(
-                                weight=component, layer_id=layer_id, collector=collector
-                            )
-                            tensor_to_weight_map.update({k: weight_info for k in names})
-                            weight_info_list.append(weight_info)
+                            register(component, layer_id)
         for weight in self._model_weights_info.weights:
             if self._maybe_skip_weight(weight):
                 continue
-            names = weight.get_tensor_names(None, self._load_config)
-            collector = TensorCollector(names, self._load_config.database)
-            weight_info = WeightInfo(weight=weight, layer_id=None, collector=collector)
-            tensor_to_weight_map.update({k: weight_info for k in names})
-            weight_info_list.append(weight_info)
+            register(weight, None)
         for weight in self._misc_weights_info:
-            names = weight.get_tensor_names(None, self._load_config)
-            collector = TensorCollector(names, self._load_config.database)
-            weight_info = WeightInfo(weight=weight, layer_id=None, collector=collector)
-            tensor_to_weight_map.update({k: weight_info for k in names})
-            weight_info_list.append(weight_info)
+            register(weight, None)
         return tensor_to_weight_map, weight_info_list
 
     def _maybe_skip_weight(self, weight: WeightModule):
@@ -823,6 +852,7 @@ class ModelLoader:
         return device
 
     def _load_from_scratch(self, device: str):
+        started = time.perf_counter()
         weights = self._create_model_weights(device)
         convert_device = self._choose_weight_convert_device(
             device
@@ -832,15 +862,32 @@ class ModelLoader:
 
         for layer_id, name, tensor in self.prepare_weights(convert_device):
             if convert_device != device:
+                # .to(device) returns a new tensor object and silently drops
+                # python tensor attributes (e.g. AITER's is_shuffled marker
+                # on preshuffled MoE kernels, which the deterministic FP8 MoE
+                # executor dispatches on); carry the marker across the move.
+                was_shuffled = getattr(tensor, "is_shuffled", None)
                 tensor = tensor.to(
                     self._resident_weight_device(
                         resident_devices, layer_id, name, device
                     )
                 )
+                if (
+                    was_shuffled is not None
+                    and getattr(tensor, "is_shuffled", None) is None
+                ):
+                    tensor.is_shuffled = was_shuffled
             if layer_id is not None:
                 weights.set_layer_weight(layer_id, name, tensor)
             else:
                 weights.set_global_weight(name, tensor)
+        if getattr(self, "_load_time_w8a8", False):
+            logging.info(
+                "w8a8_load_quant_complete seconds=%.3f tp=%d rank=%d",
+                time.perf_counter() - started,
+                self._load_config.tp_size,
+                self._load_config.tp_rank,
+            )
         return weights
 
     def _load_layer_weights(self, layer_id: int, device: str):
@@ -876,15 +923,36 @@ class ModelLoader:
             weights.update(res)
         return weights
 
-    def _load_dynamic_weights(self, weight: ModelWeights, device: str):
-        assert weight is not None, "weight is None"
+    def assemble_weights(
+        self,
+        device: str,
+        global_weight_aliases: Mapping[str, torch.Tensor],
+        restored: Sequence[RestoredTensor],
+    ) -> ModelWeights:
+        """ModelWeights from tensors resident weights mapped back, instead of the checkpoint."""
+        self._global_weight_aliases = dict(global_weight_aliases or {})
+        weights = self._create_model_weights(device)
+        for item in restored:
+            if item.scope == GLOBAL_SCOPE:
+                weights.set_global_weight(item.name, item.tensor)
+            else:
+                weights.set_layer_weight(item.scope, item.name, item.tensor)
+        self._apply_loaded_shapes(weights)
+        self._init_eplb_weight(weights, device)
+        return weights
 
+    def _apply_loaded_shapes(self, weight: ModelWeights):
         embedding_weight = weight.global_weights.get(W.embedding, None)
         if embedding_weight != None:
             self._weights_info.model_config.embedding_size = embedding_weight.shape[0]
             logging.info(
                 f"embedding_size is {self._weights_info.model_config.embedding_size}, vocab size is {self._weights_info.model_config.vocab_size}"
             )
+
+    def _load_dynamic_weights(self, weight: ModelWeights, device: str):
+        assert weight is not None, "weight is None"
+
+        self._apply_loaded_shapes(weight)
 
         if self._task_type == TaskType.LANGUAGE_MODEL:
             if self.is_global_weight_local(W.lm_head):

@@ -13,6 +13,7 @@
 #include "rtp_llm/cpp/cache/KVCacheResource.h"
 #include "rtp_llm/cpp/cache/events/KVCacheEventPublisher.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/TreeNode.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferTypes.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/GroupSet.h"
 
 namespace rtp_llm {
@@ -26,10 +27,19 @@ struct ReusableGroupLocation {
 
 using ReusableGroupLocations = std::unordered_map<std::string, ReusableGroupLocation>;
 
+struct BlockTreeReplacedCandidate {
+    TreeNode* node;
+    size_t    group_set_id;
+    Tier      source_tier;
+};
+
 struct BlockTreeInsertResult {
     std::vector<TreeNode*>                                 path;
     std::vector<TreeNode*>                                 inserted_nodes;
     std::vector<std::pair<TreeNode*, std::vector<size_t>>> adopted_nodes;
+    // Replaced FULL resources; old-tier heap erasure tolerates absent entries. Consumed under the cache mutex.
+    std::vector<BlockTreeReplacedCandidate> replaced_candidates;
+    std::vector<TransferDescriptor> revoked_evictions;
     // Borrowed from the tree; consumed under the BlockTreeCache mutex.
     std::vector<TreeNode*> newly_resident_nodes;
     // Number of logical GroupSetResources the tree took BLOCK_CACHE ownership of.
@@ -53,13 +63,16 @@ public:
 
     bool isLeafAtTier(const TreeNode* node, size_t group_set_id, Tier tier) const;
 
+    // Normal inserts account the visited path; writeback only leaves new nodes unaccounted.
     BlockTreeInsertResult insertNode(const CacheKeysType&                              cache_keys,
                                      const std::vector<std::vector<GroupSetResource>>& resources,
                                      bool                                              collect_path,
-                                     bool                                              is_resident);
+                                     bool                                              is_resident,
+                                     bool                                              is_writeback = false);
 
+    void      referenceNodeForNonOwnerTransfer(TreeNode* node);
     bool      isRemovable(TreeNode* node) const;
-    void      removePendingNodes(const std::unordered_set<TreeNode*>& nodes);
+    void      removePendingNodes(const std::unordered_map<TreeNode*, size_t>& nodes);
     TreeNode* removeNodeAndEmptyAncestors(TreeNode* node);
 
     TreeNode* root() const {
@@ -88,7 +101,7 @@ public:
                                                   const std::function<void(const TreeNode&)>& visitor) const;
 
     // All publication operations require the owning BlockTreeCache mutex.
-    // Only complete, matchable DEVICE values in every required group are advertised.
+    // Complete, matchable DEVICE components are advertised independently.
     void setEventPublisher(KVCacheEventPublisherPtr publisher, const std::vector<std::string>& required_group_tags);
     KVCacheSnapshot logicalCacheSnapshot() const;
     void            refreshPublishedState(const TreeNode* node);
@@ -97,7 +110,7 @@ private:
     void                               removePublishedKey(CacheKeyType key);
     KVCacheEventPublisherPtr           event_publisher_;
     std::vector<ReusableGroupLocation> publication_groups_;
-    std::unordered_set<CacheKeyType>   published_keys_;
+    std::unordered_map<CacheKeyType, std::vector<size_t>> published_groups_;
     int64_t                            publication_version_{-1};
 
     friend class BlockTreeEvictor;
@@ -105,17 +118,19 @@ private:
     BlockTreeInsertResult insertNodeImpl(const CacheKeysType&                              cache_keys,
                                          const std::vector<std::vector<GroupSetResource>>& resources,
                                          bool                                              collect_path,
-                                         bool                                              is_resident);
+                                         bool                                              is_resident,
+                                         bool                                              is_writeback);
 
+    bool      canReleaseNode(TreeNode* node) const;
     void      removeNode(TreeNode* node);
-    TreeNode* createNode(CacheKeyType key, TreeNode* parent);
+    TreeNode* createNode(CacheKeyType key, TreeNode* parent, const std::vector<GroupSetResource>& resources);
     void      releaseNode(TreeNode* node);
 
     std::vector<GroupSetPtr>              group_sets_;
     ReusableGroupLocations                reusable_group_locations_;
     std::unique_ptr<TreeNode>             root_;
     std::deque<std::unique_ptr<TreeNode>> node_pool_;
-    std::unordered_map<CacheKeyType, std::unique_ptr<TreeNode>> pending_node_pool_;
+    std::unordered_map<TreeNode*, std::unique_ptr<TreeNode>> pending_node_pool_;
     // Indexed together with node_pool_ for contiguous snapshot copies.
     CacheKeysType cache_keys_;
     int64_t       key_version_{-1};

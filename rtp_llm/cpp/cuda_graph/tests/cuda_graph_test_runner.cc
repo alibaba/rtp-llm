@@ -6,6 +6,7 @@
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_base.h"
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_runner.h"
 #include "rtp_llm/models_py/bindings/OpDefs.h"
+#include "rtp_llm/models_py/bindings/core/ExecOps.h"
 
 namespace py = pybind11;
 namespace rtp_llm {
@@ -144,7 +145,8 @@ public:
                      bool                     is_target_verify,
                      int64_t                  num_tokens_per_bs,
                      int64_t                  position_id_len_factor,
-                     int64_t                  max_context_batch_size) {
+                     int64_t                  max_context_batch_size,
+                     int64_t                  linear_replay_group_count) {
         reset_runner();
         GraphParams params;
         params.enable_cuda_graph            = true;
@@ -161,6 +163,7 @@ public:
         params.kv_cache_group_tags        = std::move(group_tags);
         params.is_target_verify           = is_target_verify;
         params.position_id_len_factor     = static_cast<int>(position_id_len_factor);
+        params.linear_replay_group_count  = static_cast<int>(linear_replay_group_count);
         params.kernel_block_table_width   = kernel_block_table_width;
 
         runner_ = CudaGraphRunner::initializeCapture(std::make_unique<CudaGraphRunner>(params, std::move(py_instance)));
@@ -263,6 +266,8 @@ private:
 
 PYBIND11_MODULE(libtest_cuda_graph_runner, m) {
     using namespace rtp_llm;
+    // Query the state linked into this test module, which owns the runner.
+    m.def("cuda_graph_warmup_forward_enabled", &cudaGraphWarmupForwardEnabled);
     py::register_exception<DirtyCudaGraphCaptureError>(m, "DirtyCudaGraphCaptureError", PyExc_RuntimeError);
     py::class_<CudaGraphTestRunner>(m, "CudaGraphRunner")
         .def(py::init<>())
@@ -298,7 +303,8 @@ PYBIND11_MODULE(libtest_cuda_graph_runner, m) {
              py::arg("is_target_verify")       = false,
              py::arg("num_tokens_per_bs")      = 1,
              py::arg("position_id_len_factor") = 0,
-             py::arg("max_context_batch_size") = 128)
+             py::arg("max_context_batch_size") = 128,
+             py::arg("linear_replay_group_count") = 0)
         .def("init_generation_prefill",
              &CudaGraphTestRunner::init_generation_prefill,
              py::arg("py_instance"),

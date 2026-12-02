@@ -21,6 +21,12 @@ public:
     ~RdmaKVCacheSender() = default;
 
 public:
+    void stop() override {
+        if (rdma_server_) {
+            rdma_server_->stop();
+        }
+    }
+
     /// @brief 初始化 TCP client 及 RDMA server
     bool init(int tcp_io_thread_count,
               int rdma_io_thread_count,
@@ -43,14 +49,15 @@ private:
                         const std::shared_ptr<TransferClientMetricsCollector>& collector);
 
     bool setBlockBufferInfo(::rdma_transfer::RdmaBlockBufferInfo* block_buffer_info,
-                            int64_t                               cache_key,
-                            const BlockInfo&                      block_info);
+                            int64_t cache_key,
+                            const BlockInfo& block_info);
 
     void loadToRemote(const std::string&                                                             ip,
                       uint32_t                                                                       port,
                       const std::shared_ptr<::rdma_transfer::RdmaLayerBlockTransferRequest>&        transfer_request,
                       std::function<void(TransferErrorCode, const std::string&)>          callback,
-                      int64_t                                                                        deadline_ms);
+                      int64_t                                                                        deadline_ms,
+                      const std::function<bool()>&                                                   is_cancelled);
 
 private:
     std::shared_ptr<TcpClient>   tcp_client_;

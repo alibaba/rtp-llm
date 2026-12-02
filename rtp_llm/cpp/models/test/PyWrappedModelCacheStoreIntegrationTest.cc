@@ -23,6 +23,7 @@
 #include "rtp_llm/cpp/models/models_weight/W.h"
 #include "rtp_llm/cpp/disaggregate/cache_store/CacheStore.h"
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
+#include "rtp_llm/cpp/metrics/ServiceStatus.h"
 #include "rtp_llm/cpp/models/HiddenStateCapturePublisher.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/cpp/models/PyWrappedModel.h"
@@ -138,7 +139,14 @@ std::optional<MetricSnapshot> readMetric(kmonitor::MutableMetric* mutable_metric
 
 class FakeMetricsReporter {
 public:
-    FakeMetricsReporter(): reporter_(std::make_shared<kmonitor::MetricsReporter>("", "", kmonitor::MetricsTags{})) {}
+    FakeMetricsReporter(): reporter_(std::make_shared<kmonitor::MetricsReporter>("", "", kmonitor::MetricsTags{})) {
+        startKmonServiceStatus(nullptr);
+        setKmonServiceServing(true);
+    }
+
+    ~FakeMetricsReporter() {
+        stopKmonServiceStatus();
+    }
 
     const kmonitor::MetricsReporterPtr& reporter() const {
         return reporter_;
@@ -181,7 +189,8 @@ public:
 
 private:
     void addMetric(py::dict& values, py::dict& types, kmonitor::MutableMetric* metric) const {
-        if (auto snapshot = readMetric(metric, reporter_->getTags()); snapshot.has_value()) {
+        if (auto snapshot = readMetric(metric, kmonTagsWithServiceStatus(&reporter_->getTags()));
+            snapshot.has_value()) {
             const auto name        = py::str(snapshot->name);
             values[name]           = snapshot->value;
             types[std::move(name)] = static_cast<unsigned int>(snapshot->type);
@@ -519,20 +528,19 @@ public:
     }
 
 protected:
-    bool plan(const std::vector<int>& total_input_tokens,
-              std::vector<int>&       input_tokens,
-              std::vector<int>&       shuffle_indices,
+    bool plan(int               input_length,
+              const int*        cpu_src,
+              int*              cpu_dst,
+              std::vector<int>& shuffle_indices,
               int,
               int,
               int cp_chunk_size,
               int) override {
         for (int i = 0; i < cp_chunk_size; ++i) {
-            if (i < static_cast<int>(total_input_tokens.size())) {
-                input_tokens[static_cast<size_t>(i)]    = total_input_tokens[static_cast<size_t>(i)];
-                shuffle_indices[static_cast<size_t>(i)] = i;
-            } else {
-                input_tokens[static_cast<size_t>(i)]    = 0;
-                shuffle_indices[static_cast<size_t>(i)] = -1;
+            const bool valid = i < input_length;
+            shuffle_indices[static_cast<size_t>(i)] = valid ? i : -1;
+            if (cpu_src && valid) {
+                cpu_dst[i] = cpu_src[i];
             }
         }
         return true;
@@ -665,12 +673,14 @@ Scenario makeMtpScenario() {
 
 Scenario makeScenario(const std::string& name) {
     if (name == "cyclic_chunk_views") {
-        auto config                          = makeCacheConfig({{"swa", 2, 24}, {"full", 2, 16}});
-        auto groups                          = config.topology().groups();
-        groups[0].policy                     = defaultCacheGroupPolicy(CacheGroupType::SWA);
-        auto full_spec                       = groups[1].spec->clone();
+        auto config      = makeCacheConfig({{"swa", 2, 24}, {"full", 2, 16}});
+        auto groups      = config.topology().groups();
+        auto& swa_group                      = groups.at(config.topology().groupIdForTag("swa"));
+        auto& full_group                     = groups.at(config.topology().groupIdForTag("full"));
+        swa_group.policy                     = defaultCacheGroupPolicy(CacheGroupType::SWA);
+        auto full_spec                      = full_group.spec->clone();
         full_spec->kernel_seq_size_per_block = 1;
-        groups[1].spec                       = std::move(full_spec);
+        full_group.spec                      = std::move(full_spec);
         config.setTopology(std::move(groups), {LayerBase{kLayerId, {"swa", "full"}}});
         auto layout = makeLayout(config);
         // Both chunk rows use cyclic execution banks, but only the final
@@ -811,6 +821,11 @@ Scenario makeScenario(const std::string& name) {
             torch::arange(rows * 2, torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true)).reshape({rows, 2});
         scenario.inputs.need_all_logits        = false;
         scenario.inputs.need_all_hidden_states = false;
+        return scenario;
+    }
+    if (name == "prefill_only_pd_cache_store_disabled") {
+        auto scenario                 = makeMultiTagScenario();
+        scenario.inputs.pd_separation = true;
         return scenario;
     }
     if (name == "capture_bf16") {
@@ -1129,7 +1144,7 @@ py::dict runPyWrappedModelCacheStoreScenario(py::object         py_model,
                               scenario.parallelism,
                               HWKernelConfig{},
                               ProfilingDebugLoggingConfig{},
-                              RuntimeConfig{},
+                              RuntimeConfig{/*max_generate_batch_size=*/32},
                               ConcurrencyConfig{},
                               SpeculativeExecutionConfig{},
                               /*max_seq_len=*/scenario_name.find("cuda_lengths_host_prefix") == 0 ? 1024 : 64,
@@ -1156,7 +1171,16 @@ py::dict runPyWrappedModelCacheStoreScenario(py::object         py_model,
     std::vector<std::string>   deferred_capture_errors;
     forward_hidden_states.reserve(forward_count);
     {
-        PyWrappedModel model(params, std::move(py_model));
+        const bool enable_cache_store =
+            scenario_name != "prefill_only_pd_cache_store_disabled";
+        PyWrappedModel model(params,
+                             std::move(py_model),
+                             /*is_prefill_cuda_graph_mode=*/false,
+                             /*use_spec_decoding=*/false,
+                             DSparkModelRole::NONE,
+                             /*allow_cuda_graph=*/true,
+                             /*track_cache_store_completion=*/false,
+                             enable_cache_store);
         if (scenario_name.find("cuda_lengths_host_prefix_graph_") == 0) {
             PyWrappedModelTestPeer::installDeviceLengthGraph(
                 model,
@@ -1278,7 +1302,7 @@ py::dict runDirtyGenerationPrefillCaptureScenario(py::object py_model) {
                                   ParallelismConfig{},
                                   hw_kernel_config,
                                   ProfilingDebugLoggingConfig{},
-                                  RuntimeConfig{},
+                                  RuntimeConfig{/*max_generate_batch_size=*/32},
                                   ConcurrencyConfig{},
                                   SpeculativeExecutionConfig{},
                                   /*max_seq_len=*/4,
@@ -1347,7 +1371,7 @@ py::dict runGenerationPrefillCaptureScenario(py::object                         
                               ParallelismConfig{},
                               hw_kernel_config,
                               ProfilingDebugLoggingConfig{},
-                              RuntimeConfig{},
+                              RuntimeConfig{/*max_generate_batch_size=*/32},
                               ConcurrencyConfig{},
                               SpeculativeExecutionConfig{},
                               /*max_seq_len=*/4,
@@ -1454,6 +1478,9 @@ runCustomOutput(py::object py_model, py::object handler, torch::Tensor indexes, 
     description.attention_conf.size_per_head = width;
     auto               layout = std::make_optional(makeLayout(makeCacheConfig({{"full", 4, 64}})).layout);
     GptModelInitParams params{weights, description, layout};
+    // Keep the decode graph capture bound in sync with the default
+    // concurrency limit; the aggregate default of 1 would cap capture buckets.
+    params.runtime_config.max_generate_batch_size = 32;
     if (enable_graph) {
         params.cache_manager = std::make_shared<KVCacheManager>(makeCacheConfig({{"full", 4, 64}}),
                                                                 /*warmup=*/true,
@@ -1550,6 +1577,7 @@ py::object makeNativeLmHead(py::object                   py_model,
     description.output_vocab_size            = vocab_size;
     description.output_vocab_padded_size     = kernel.size(0) * tp_size;
     GptModelInitParams params{*weights, description, std::nullopt};
+    params.runtime_config.max_generate_batch_size = 32;
     params.parallelism_config.tp_size    = tp_size;
     params.parallelism_config.tp_rank    = tp_rank;
     params.parallelism_config.local_rank = kernel.get_device();
@@ -1616,7 +1644,7 @@ runPyWrappedModelSpeculativeCommitBridge(py::object py_model, const std::string&
                               ParallelismConfig{},
                               HWKernelConfig{},
                               ProfilingDebugLoggingConfig{},
-                              RuntimeConfig{},
+                              RuntimeConfig{/*max_generate_batch_size=*/32},
                               ConcurrencyConfig{},
                               SpeculativeExecutionConfig{},
                               /*max_seq_len=*/64,

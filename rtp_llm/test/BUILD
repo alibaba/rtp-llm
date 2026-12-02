@@ -27,6 +27,22 @@ py_test(
 )
 
 py_test(
+    name = "engine_config_test",
+    srcs = [
+        "engine_config_test.py",
+    ],
+    data = [
+        "//rtp_llm/test/model_test/fake_test/testdata:testdata",
+        "//rtp_llm:sdk",
+    ],
+    deps = [
+        "//rtp_llm:testlib",
+    ],
+    exec_properties = {"gpu": "H20_CU13"},
+    tags = ["H20_CU13"],
+)
+
+py_test(
     name = "slice_stop_word_list_test",
     srcs = [
         "slice_stop_word_list_test.py",
@@ -503,4 +519,16 @@ py_test(
     ],
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
+)
+
+py_test(
+    name = "kmonitor_metric_reporter_test",
+    srcs = ["kmonitor_metric_reporter_test.py"],
+    deps = ["//rtp_llm:testlib"],
+)
+
+py_test(
+    name = "compact_logprobs_renderer_test",
+    srcs = ["compact_logprobs_renderer_test.py"],
+    deps = ["//rtp_llm:testlib"],
 )

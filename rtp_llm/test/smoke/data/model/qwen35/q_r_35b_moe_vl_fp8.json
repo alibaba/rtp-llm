@@ -33,7 +33,7 @@
             "index": 0,
             "message": {
               "role": "assistant",
-              "content": "The user wants a description of the provided image.\n\n1.  **Identify the main subjects:** A woman and a dog.\n2.  **Identify the setting:** A sandy beach with the ocean in the background. The lighting suggests late afternoon or sunset (golden hour).\n3.  **Describe the action:** The dog is sitting and giving its paw to the woman. The woman is holding the dog's paw. They are looking at each other and smiling.\n4.",
+              "content": "The user wants a description of the provided image.\n\n1.  **Identify the main subjects:** A woman and a dog.\n2.  **Identify the setting:** A sandy beach with the ocean in the background. The lighting suggests late afternoon or sunset (golden hour).\n3.  **Describe the action:** The woman is sitting on the sand. The dog is sitting opposite her. They are interacting, specifically touching paws/hands (a \"high five\" or \"",
               "name": null,
               "reasoning_content": null,
               "function_call": null,
@@ -64,7 +64,7 @@
           "iter_count": 100,
           "input_len": 2773,
           "output_len": 100,
-          "step_output_len": 99,
+          "step_output_len": 100,
           "pd_sep": true,
           "reuse_len": 0,
           "local_reuse_len": 0,
@@ -96,10 +96,22 @@
           "generation_prefill_cuda_graph_status": "not_requested",
           "role_addrs": [
             {
+              "role": "VIT",
+              "ip": "127.0.0.1",
+              "http_port": 13480,
+              "grpc_port": 13481
+            },
+            {
               "role": "DECODE",
               "ip": "127.0.0.1",
-              "http_port": 12532,
-              "grpc_port": 12533
+              "http_port": 17311,
+              "grpc_port": 17312
+            },
+            {
+              "role": "PREFILL",
+              "ip": "127.0.0.1",
+              "http_port": 13945,
+              "grpc_port": 13946
             }
           ],
           "aux_string": ""

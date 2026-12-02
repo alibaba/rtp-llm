@@ -1,7 +1,10 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <future>
 #include <memory>
 #include <vector>
 #include <set>
@@ -42,9 +45,12 @@ public:
     explicit CountingSingleTypePerRankBlockTransferEngine(const std::vector<GroupSetPtr>& groups):
         PerRankBlockTransferEngine(groups) {}
 
-    std::shared_ptr<TransferAsyncContext> execute(TransferTask) override {
+    std::shared_ptr<TransferAsyncContext> executeBatch(TransferTask task) override {
         ++submit_count_;
-        return std::make_shared<CompletedTransferAsyncContext>(ErrorInfo::OkStatus());
+        TransferResult result(TransferStatus::OK);
+        result.buffer_safe = true;
+        return std::make_shared<CompletedTransferAsyncContext>(
+            std::move(result), task.descriptors().size(), task.completionProof());
     }
 
     size_t submitCount() const {
@@ -60,7 +66,7 @@ public:
     bool start() override {
         return true;
     }
-    bool submit(Task task) override {
+    bool submit(Task task, BlockTreeTaskClass = BlockTreeTaskClass::BACKGROUND) override {
         task();
         return true;
     }
@@ -88,7 +94,7 @@ protected:
 class ScopedSingleTypeDiskDirectory {
 public:
     ScopedSingleTypeDiskDirectory() {
-        std::string       pattern = "/tmp/rtp_llm_target_single_load_XXXXXX";
+        std::string pattern = (std::filesystem::temp_directory_path() / "rtp_llm_target_single_load_XXXXXX").string();
         std::vector<char> writable(pattern.begin(), pattern.end());
         writable.push_back('\0');
         char* result = ::mkdtemp(writable.data());
@@ -154,7 +160,7 @@ BlockIdxType seedSingleTypeLowerTier(BlockTreeCache& cache, Tier source_tier, Ca
     const BlockTreeInsertResult insert_result =
         cache.tree()->insertNode(CacheKeysType{key}, resources, /*collect_path=*/false, /*is_resident=*/false);
     EXPECT_EQ(insert_result.inserted_nodes.size(), 1u);
-    group->releaseSingleBlock(source_tier, source_block, BlockTreeRefType::CACHE);
+    group->unreferenceBlocks(source_tier, {source_block}, BlockTreeRefType::CACHE);
     return insert_result.inserted_nodes.size() == 1u ? source_block : NULL_BLOCK_IDX;
 }
 
@@ -339,8 +345,387 @@ protected:
         return std::vector<uint8_t>(data, data + bytes);
     }
 
+    KVCacheResourcePtr allocateExternal(const CacheKeysType& keys, size_t prefix_blocks) {
+        KVCacheResourcePtr                resource;
+        size_t                            start = 0;
+        std::shared_ptr<LoadAsyncContext> load_context;
+        const auto error = allocator_->admitWriteBackDecodeCache(keys, prefix_blocks, resource, start, load_context);
+        EXPECT_TRUE(error.ok()) << error.ToString();
+        EXPECT_EQ(start, prefix_blocks);
+        EXPECT_EQ(load_context, nullptr);
+        return resource;
+    }
+
     std::shared_ptr<TestSingleTypeCoordinatorCacheManager> allocator_;
 };
+
+TEST_F(SingleTypeCoordinatorCacheManagerTest, ExternalAllocationOwnsExactlyTheOriginalReference) {
+    allocator_ = std::make_shared<TestSingleTypeCoordinatorCacheManager>(createSingleTypeTestConfig(2, 10, 4));
+    ASSERT_TRUE(allocator_->init());
+    ASSERT_TRUE(seedCompleteBlockTreePath(allocator_, {11}).success);
+    const auto pool  = allocator_->blockTreeCacheOwner()->groupSets().front()->devicePools().front();
+    const auto free  = allocator_->freeBlocksNum();
+    auto       owner = allocateExternal({11, 22, 33}, 1);
+    ASSERT_NE(owner, nullptr);
+    ASSERT_EQ(owner->blocks("default").size(), 3u);
+    const auto prefix = owner->blocks("default")[0];
+    EXPECT_EQ(pool->refCount(prefix), 2u);
+    const auto first = owner->blocks("default")[1];
+    const auto last  = owner->blocks("default")[2];
+    EXPECT_EQ(pool->refCount(first), 1u);
+    EXPECT_EQ(pool->refCount(last), 1u);
+    EXPECT_EQ(allocator_->freeBlocksNum(), free - 2);
+    owner.reset();
+    EXPECT_EQ(pool->refCount(prefix), 1u);
+    EXPECT_FALSE(pool->isAllocated(first));
+    EXPECT_FALSE(pool->isAllocated(last));
+    EXPECT_EQ(allocator_->freeBlocksNum(), free);
+}
+
+TEST_F(SingleTypeCoordinatorCacheManagerTest, WritebackAdmissionWaitsForAllocatorTransaction) {
+    allocator_ = std::make_shared<TestSingleTypeCoordinatorCacheManager>(createSingleTypeTestConfig(2, 10, 4));
+    ASSERT_TRUE(allocator_->init());
+
+    std::promise<void> started;
+    auto started_future = started.get_future();
+    std::unique_lock<std::mutex> allocation_lock(allocator_->malloc_mutex_);
+    auto admission = std::async(std::launch::async, [&] {
+        KVCacheResourcePtr resource;
+        size_t start = 0;
+        std::shared_ptr<LoadAsyncContext> load_context;
+        started.set_value();
+        return allocator_->admitWriteBackDecodeCache({11, 22}, 0, resource, start, load_context);
+    });
+    started_future.wait();
+
+    EXPECT_EQ(admission.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+    allocation_lock.unlock();
+    const auto error = admission.get();
+    EXPECT_TRUE(error.ok()) << error.ToString();
+}
+
+TEST_F(SingleTypeCoordinatorCacheManagerTest, PopulateMatchedBlocksRejectsConflictAndReleasesMatchReference) {
+    const auto config = createSingleTypeTestConfig(2, 10, 4);
+    allocator_        = std::make_shared<TestSingleTypeCoordinatorCacheManager>(config);
+    ASSERT_TRUE(allocator_->init());
+    ASSERT_TRUE(seedCompleteBlockTreePath(allocator_, {11}).success);
+
+    const auto cache = allocator_->blockTreeCacheOwner();
+    const auto pool  = cache->groupSets().front()->devicePools().front();
+    auto       match = cache->match({11});
+    ASSERT_EQ(match.matched_device_resources.size(), 1u);
+    const auto matched = match.matched_device_resources.front().node_blocks.front().second.front();
+    EXPECT_EQ(pool->refCount(matched), 2u);
+
+    auto conflict = pool->malloc(1);
+    ASSERT_TRUE(conflict.has_value());
+    ASSERT_EQ(conflict->size(), 1u);
+    pool->incRef(*conflict);
+    ASSERT_NE(conflict->front(), matched);
+
+    KVCacheResource resource;
+    resource.initGroups(config.topologyPtr());
+    resource.mutableBlockIds("default").assign(*conflict);
+
+    const auto error = allocator_->populateMatchedBlocksForTest(match, resource);
+    EXPECT_TRUE(error.hasError());
+    EXPECT_EQ(error.ToString(), "matched KV cache block changed");
+    EXPECT_EQ(resource.blocks("default"), *conflict);
+    EXPECT_EQ(pool->refCount(matched), 1u);
+    EXPECT_EQ(pool->refCount(conflict->front()), 1u);
+    pool->decRef(*conflict);
+}
+
+TEST_F(SingleTypeCoordinatorCacheManagerTest, ExternalDuplicatePublicationReleasesUnusedBlocks) {
+    allocator_ = std::make_shared<TestSingleTypeCoordinatorCacheManager>(createSingleTypeTestConfig(2, 12, 4));
+    ASSERT_TRUE(allocator_->init());
+    ASSERT_TRUE(seedCompleteBlockTreePath(allocator_, {11}).success);
+    const auto cache = allocator_->blockTreeCacheOwner();
+    const auto pool  = cache->groupSets().front()->devicePools().front();
+    auto       owner = allocateExternal({11, 22, 33}, 1);
+    ASSERT_NE(owner, nullptr);
+    auto duplicate = allocateExternal({11, 22, 33}, 1);
+    ASSERT_NE(duplicate, nullptr);
+    const auto published = owner->blocks("default")[1];
+    const auto result    = allocator_->commitWriteBackDecodeCache(*owner, 1, currentTimeMs() + 5000);
+    ASSERT_TRUE(result.ok()) << result.ToString();
+    EXPECT_EQ(pool->refCount(published), 2u);
+    owner.reset();
+    EXPECT_EQ(pool->refCount(published), 1u);
+    const auto unused = duplicate->blocks("default")[1];
+    const auto again  = allocator_->commitWriteBackDecodeCache(*duplicate, 1, currentTimeMs() + 5000);
+    EXPECT_TRUE(again.ok()) << again.ToString();
+    duplicate.reset();
+    EXPECT_FALSE(pool->isAllocated(unused));
+    EXPECT_EQ(pool->refCount(published), 1u);
+}
+
+TEST_F(SingleTypeCoordinatorCacheManagerTest, ExternalInsertRejectsInvalidTailWithoutPublishingEarlierBlocks) {
+    allocator_ = std::make_shared<TestSingleTypeCoordinatorCacheManager>(createSingleTypeTestConfig(2, 10, 4));
+    ASSERT_TRUE(allocator_->init());
+    ASSERT_TRUE(seedCompleteBlockTreePath(allocator_, {11}).success);
+    auto owner = allocateExternal({11, 22, 33}, 1);
+    ASSERT_NE(owner, nullptr);
+    KVCacheResource invalid;
+    invalid.initGroups(allocator_->config_.topologyPtr());
+    invalid.setCacheKeys(owner->cacheKeys());
+    invalid.mutableBlockIds("default").assign({NULL_BLOCK_IDX, owner->blocks("default")[1], NULL_BLOCK_IDX});
+    EXPECT_TRUE(allocator_->commitWriteBackDecodeCache(invalid, 1, currentTimeMs() + 5000).hasError());
+    EXPECT_EQ(allocator_->blockTreeCacheOwner()->tree()->findNode({11, 22, 33}).size(), 1u);
+    EXPECT_TRUE(allocator_->commitWriteBackDecodeCache(*owner, 1, currentTimeMs() - 1).hasError());
+    EXPECT_EQ(allocator_->blockTreeCacheOwner()->tree()->findNode({11, 22, 33}).size(), 1u);
+    const auto prefix = owner->blocks("default")[0];
+    EXPECT_EQ(allocator_->blockTreeCacheOwner()->evictForGroup("default", 1), 0);
+    EXPECT_TRUE(allocator_->groupBlockPools().front()->isAllocated(prefix));
+    ASSERT_EQ(allocator_->blockTreeCacheOwner()->tree()->findNode({11}).size(), 1u);
+    // The current evictor skips request-held blocks. Drop only the prefix reference
+    // to exercise publication against a lost prefix with the suffix still pinned.
+    owner->mutableBlockIds("default").remove({0});
+    allocator_->cacheGroups().front()->unreference({prefix});
+    ASSERT_EQ(allocator_->blockTreeCacheOwner()->evictForGroup("default", 1), 1);
+    const auto lost = allocator_->commitWriteBackDecodeCache(*owner, 1, currentTimeMs() + 5000);
+    EXPECT_TRUE(lost.hasError());
+    EXPECT_EQ(lost.ToString(), "prefix_evicted_or_demoted");
+    EXPECT_TRUE(allocator_->blockTreeCacheOwner()->tree()->findNode({11, 22, 33}).empty());
+}
+
+TEST_F(SingleTypeCoordinatorCacheManagerTest, ExternalInsertDoesNotOverwriteHostSuffixCreatedAfterAllocation) {
+    allocator_  = std::make_shared<TestSingleTypeCoordinatorCacheManager>(createSingleTypeTestConfig(2, 10, 4));
+    auto config = makeSingleTypeTieredConfig(Tier::HOST, "");
+    allocator_->setBlockTreeCacheConfigForTest(config);
+    ASSERT_TRUE(allocator_->init());
+    const auto cache = allocator_->blockTreeCacheOwner();
+    const auto free  = allocator_->freeBlocksNum();
+    auto       owner = allocateExternal({11, 22}, 0);
+    ASSERT_NE(owner, nullptr);
+    const auto host = seedSingleTypeLowerTier(*cache, Tier::HOST, 11);
+    ASSERT_NE(host, NULL_BLOCK_IDX);
+    const auto result = allocator_->commitWriteBackDecodeCache(*owner, 0, currentTimeMs() + 5000);
+    EXPECT_EQ(result.code(), ErrorCode::CACHE_STORE_STORE_FAILED);
+    EXPECT_NE(result.ToString().find("publication incomplete"), std::string::npos);
+    EXPECT_EQ(cache->tree()->findNode({11, 22}).size(), 1u);
+    const auto& resource = cache->tree()->findNode({11}).front()->group_set_resources.front();
+    EXPECT_EQ(resource.host_block, host);
+    EXPECT_TRUE(resource.device_blocks.empty());
+    EXPECT_EQ(resource.transfer_state, GroupSetTransferState::IDLE);
+    owner.reset();
+    EXPECT_EQ(allocator_->freeBlocksNum(), free);
+}
+
+TEST_F(SingleTypeCoordinatorCacheManagerTest, ExternalAllocationUsesNormalCacheEviction) {
+    allocator_ = std::make_shared<TestSingleTypeCoordinatorCacheManager>(createSingleTypeTestConfig(2, 4, 4));
+    ASSERT_TRUE(allocator_->init());
+    block_tree_cache_test::BlockTreeCacheTestPeer::setTierWatermarkForTest(
+        *allocator_->blockTreeCacheOwner(), Tier::DEVICE, 0.0);
+    ASSERT_TRUE(seedCompleteBlockTreePath(allocator_, {11, 22, 33}).success);
+    EXPECT_EQ(allocator_->freeBlocksNum(), 0u);
+    auto owner = allocateExternal({44, 55}, 0);
+    ASSERT_NE(owner, nullptr);
+    EXPECT_EQ(owner->blocks("default").size(), 2u);
+    EXPECT_LE(allocator_->blockTreeCacheOwner()->tree()->findNode({11, 22, 33}).size(), 1u);
+    owner.reset();
+    EXPECT_GE(allocator_->freeBlocksNum(), 2u);
+}
+
+TEST_F(SingleTypeCoordinatorCacheManagerTest, ExternalInsertDoesNotOverwriteBusySuffix) {
+    allocator_ = std::make_shared<TestSingleTypeCoordinatorCacheManager>(createSingleTypeTestConfig(2, 10, 4));
+    ASSERT_TRUE(allocator_->init());
+    ASSERT_TRUE(seedCompleteBlockTreePath(allocator_, {11}).success);
+    auto owner = allocateExternal({11, 22, 33}, 1);
+    ASSERT_NE(owner, nullptr);
+    ASSERT_TRUE(seedCompleteBlockTreePath(allocator_, {11, 22}).success);
+    const auto cache      = allocator_->blockTreeCacheOwner();
+    auto&      suffix     = cache->tree()->findNode({11, 22}).back()->group_set_resources.front();
+    suffix.transfer_state = GroupSetTransferState::EVICTING;
+    const auto result     = allocator_->commitWriteBackDecodeCache(*owner, 1, currentTimeMs() + 5000);
+    EXPECT_EQ(result.code(), ErrorCode::CACHE_STORE_STORE_FAILED);
+    EXPECT_NE(result.ToString().find("publication incomplete"), std::string::npos);
+    EXPECT_EQ(cache->tree()->findNode({11, 22, 33}).size(), 2u);
+    suffix.transfer_state = GroupSetTransferState::IDLE;
+}
+
+TEST_F(SingleTypeCoordinatorCacheManagerTest, ExternalAllocationLoadsLowerTierSuffixAndHoldsGpuPrefix) {
+    for (const auto& [tier, require_device_prefix] : {std::make_pair(Tier::HOST, true),
+                                                      std::make_pair(Tier::DISK, true),
+                                                      std::make_pair(Tier::HOST, false),
+                                                      std::make_pair(Tier::DISK, false)}) {
+        SCOPED_TRACE(tierName(tier));
+        SCOPED_TRACE(require_device_prefix);
+        ScopedSingleTypeDiskDirectory disk_directory;
+        allocator_ = std::make_shared<TestSingleTypeCoordinatorCacheManager>(createSingleTypeTestConfig(2, 10, 4));
+        allocator_->setBlockTreeCacheConfigForTest(makeSingleTypeTieredConfig(tier, disk_directory.path()));
+        ASSERT_TRUE(allocator_->init());
+        ASSERT_TRUE(seedCompleteBlockTreePath(allocator_, {11}).success);
+        const auto                        cache = allocator_->blockTreeCacheOwner();
+        const auto                        group = cache->groupSets().front();
+        const auto                        pool  = group->devicePools().front();
+        std::vector<std::vector<uint8_t>> expected(4, std::vector<uint8_t>(group->payloadBytes()));
+        for (size_t block = 0; block < expected.size(); ++block) {
+            for (size_t byte = 0; byte < expected[block].size(); ++byte) {
+                expected[block][byte] = static_cast<uint8_t>((53 * (block + 1) + 17 * byte + byte / 256) % 251);
+            }
+        }
+        std::vector<std::vector<GroupSetResource>> slots(3, std::vector<GroupSetResource>(1));
+        for (size_t index = 1; index < slots.size(); ++index) {
+            const auto source = group->allocateSingleBlock(tier, BlockTreeRefType::CACHE);
+            ASSERT_NE(source, NULL_BLOCK_IDX);
+            const auto staging = block_tree_cache_test::allocateDeviceBlocksForTest(*group, 1);
+            ASSERT_EQ(staging.size(), 1u);
+            size_t offset = 0;
+            for (int layer = 0; layer < 2; ++layer) {
+                for (const auto& buffer : pool->convertIndexToBuffer(layer, staging.front().front())) {
+                    ASSERT_LE(offset + buffer.size_bytes, expected[index].size());
+                    if (buffer.size_bytes > 0) {
+                        writeDeviceBytes(buffer.addr,
+                                         std::vector<uint8_t>(expected[index].begin() + offset,
+                                                              expected[index].begin() + offset + buffer.size_bytes));
+                    }
+                    offset += buffer.size_bytes;
+                }
+            }
+            EXPECT_EQ(offset, expected[index].size());
+            const auto host =
+                tier == Tier::HOST ? source : group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+            ASSERT_NE(host, NULL_BLOCK_IDX);
+            const auto to_host = TransferDescriptor::deviceToHost(group->groupSetId(), staging.front(), host);
+            const auto copied  = cache->executeTransfer(TransferTask({to_host}, std::chrono::seconds(5)));
+            block_tree_cache_test::unreferenceDeviceBlocksForTest(*group, staging);
+            ASSERT_TRUE(copied.ok()) << copied.status.ToString();
+            if (tier == Tier::DISK) {
+                const auto to_disk = TransferDescriptor::hostToDisk(group->groupSetId(), host, source);
+                const auto stored  = cache->executeTransfer(TransferTask({to_disk}, std::chrono::seconds(5)));
+                group->unreferenceBlocks(Tier::HOST, {host}, BlockTreeRefType::CACHE);
+                ASSERT_TRUE(stored.ok()) << stored.status.ToString();
+            }
+            slots[index][0].setBlocks(tier, {source});
+        }
+        cache->tree()->insertNode({11, 22, 33}, slots, /*collect_path=*/false, false);
+        for (size_t index = 1; index < slots.size(); ++index) {
+            group->unreferenceBlocks(tier, slots[index][0].getBlocks(tier), BlockTreeRefType::CACHE);
+        }
+
+        KVCacheResourcePtr                resource;
+        size_t                            start = 0;
+        std::shared_ptr<LoadAsyncContext> load_context;
+        EXPECT_TRUE(
+            allocator_->admitWriteBackDecodeCache({11, 22, 33, 44}, 3, resource, start, load_context).hasError());
+        EXPECT_EQ(resource, nullptr);
+        EXPECT_EQ(load_context, nullptr);
+        const auto error = allocator_->admitWriteBackDecodeCache(
+            {11, 22, 33, 44}, require_device_prefix ? 1 : 3, resource, start, load_context, require_device_prefix);
+        ASSERT_TRUE(error.ok()) << error.ToString();
+        ASSERT_NE(load_context, nullptr);
+        EXPECT_EQ(start, 3u);
+        ASSERT_EQ(resource->blocks("default").size(), expected.size());
+        const auto prefix      = resource->blocks("default")[0];
+        const auto loaded      = resource->blocks("default")[1];
+        const auto loaded_next = resource->blocks("default")[2];
+        const auto tail        = resource->blocks("default")[3];
+        EXPECT_EQ(pool->refCount(prefix), 2u);
+        EXPECT_EQ(pool->refCount(loaded), 1u);
+        EXPECT_EQ(pool->refCount(loaded_next), 1u);
+        EXPECT_EQ(pool->refCount(tail), 1u);
+        ASSERT_EQ(load_context->loadDescs().size(), 2u);
+        EXPECT_EQ(load_context->loadDescs().front().target_blocks, BlockIndicesType{loaded});
+        EXPECT_EQ(load_context->loadDescs().back().target_blocks, BlockIndicesType{loaded_next});
+        for (size_t index = 0; index < expected.size(); ++index) {
+            size_t offset = 0;
+            for (int layer = 0; layer < 2; ++layer) {
+                for (const auto& buffer : pool->convertIndexToBuffer(layer, resource->blocks("default")[index])) {
+                    if (buffer.size_bytes == 0) {
+                        continue;
+                    }
+                    ASSERT_LE(offset + buffer.size_bytes, expected[index].size());
+                    const auto bytes = (index == 1 || index == 2) ?
+                                           std::vector<uint8_t>(buffer.size_bytes, 0xFF) :
+                                           std::vector<uint8_t>(expected[index].begin() + offset,
+                                                                expected[index].begin() + offset + buffer.size_bytes);
+                    writeDeviceBytes(buffer.addr, bytes);
+                    offset += buffer.size_bytes;
+                }
+            }
+            ASSERT_EQ(offset, expected[index].size());
+        }
+        EXPECT_TRUE(allocator_->commitWriteBackDecodeCache(*resource, start, currentTimeMs() + 5000).hasError());
+        EXPECT_EQ(cache->tree()->findNode({11, 22, 33, 44}).size(), 3u);
+        ASSERT_TRUE(load_context->commit());
+        load_context->waitDone();
+        ASSERT_TRUE(load_context->success()) << load_context->errorInfo().ToString();
+        const auto expect_block_bytes = [&](BlockIdxType block, const std::vector<uint8_t>& bytes) {
+            size_t offset = 0;
+            for (int layer = 0; layer < 2; ++layer) {
+                SCOPED_TRACE(layer);
+                for (const auto& buffer : pool->convertIndexToBuffer(layer, block)) {
+                    if (buffer.size_bytes == 0) {
+                        continue;
+                    }
+                    ASSERT_LE(offset + buffer.size_bytes, bytes.size());
+                    const std::vector<uint8_t> expected_bytes(bytes.begin() + offset,
+                                                              bytes.begin() + offset + buffer.size_bytes);
+                    EXPECT_EQ(readDeviceBytes(buffer.addr, buffer.size_bytes), expected_bytes);
+                    offset += buffer.size_bytes;
+                }
+            }
+            EXPECT_EQ(offset, bytes.size());
+        };
+        for (size_t index = 0; index < expected.size(); ++index) {
+            SCOPED_TRACE(index);
+            expect_block_bytes(resource->blocks("default")[index], expected[index]);
+        }
+        EXPECT_EQ(allocator_->devicePrefixBlocksForTest({11, 22, 33, 44}), 3u);
+        EXPECT_TRUE(allocator_->commitWriteBackDecodeCache(*resource, start, currentTimeMs() + 5000).ok());
+        resource.reset();
+        EXPECT_EQ(pool->refCount(prefix), 1u);
+        EXPECT_EQ(pool->refCount(loaded), 1u);
+        EXPECT_EQ(pool->refCount(loaded_next), 1u);
+        EXPECT_EQ(pool->refCount(tail), 1u);
+        const auto path = cache->tree()->findNode({11, 22, 33, 44});
+        ASSERT_EQ(path.size(), expected.size());
+        for (size_t index = 0; index < path.size(); ++index) {
+            SCOPED_TRACE(index);
+            expect_block_bytes(path[index]->group_set_resources[0].device_blocks[0], expected[index]);
+        }
+        allocator_.reset();
+    }
+}
+
+TEST_F(SingleTypeCoordinatorCacheManagerTest, ExternalAllocationFailureAbortsPendingLoadAndReleasesPrefix) {
+    allocator_ = std::make_shared<TestSingleTypeCoordinatorCacheManager>(createSingleTypeTestConfig(2, 3, 4));
+    allocator_->setBlockTreeCacheConfigForTest(makeSingleTypeTieredConfig(Tier::HOST, ""));
+    ASSERT_TRUE(allocator_->init());
+    ASSERT_TRUE(seedCompleteBlockTreePath(allocator_, {11}).success);
+    const auto cache  = allocator_->blockTreeCacheOwner();
+    const auto group  = cache->groupSets().front();
+    const auto source = group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    ASSERT_NE(source, NULL_BLOCK_IDX);
+    std::vector<std::vector<GroupSetResource>> slots(2, std::vector<GroupSetResource>(1));
+    slots[1][0].host_block = source;
+    cache->tree()->insertNode({11, 22}, slots, /*collect_path=*/false, false);
+    group->unreferenceBlocks(Tier::HOST, {source}, BlockTreeRefType::CACHE);
+    allocator_->cacheGroups().front()->setEvictCallback([](size_t) { return 0; });
+    const auto         prefix = cache->tree()->findNode({11}).front()->group_set_resources[0].device_blocks[0];
+    const auto         free   = allocator_->freeBlocksNum();
+    KVCacheResourcePtr resource;
+    size_t             start = 0;
+    std::shared_ptr<LoadAsyncContext> load_context;
+    const auto error = allocator_->admitWriteBackDecodeCache({11, 22, 33}, 2, resource, start, load_context, false);
+    EXPECT_EQ(error.code(), ErrorCode::MALLOC_FAILED);
+    EXPECT_EQ(resource, nullptr);
+    EXPECT_EQ(load_context, nullptr);
+    EXPECT_EQ(allocator_->freeBlocksNum(), free);
+    EXPECT_EQ(group->devicePools().front()->refCount(prefix), 1u);
+    EXPECT_EQ(group->hostPool()->treeRefCount(source), 1u);
+    EXPECT_EQ(cache->tree()->findNode({11, 22}).back()->group_set_resources[0].transfer_state,
+              GroupSetTransferState::IDLE);
+    cache->shutdownLoads();
+    EXPECT_EQ(allocator_->admitWriteBackDecodeCache({11, 22, 33}, 2, resource, start, load_context, false).code(),
+              ErrorCode::CACHE_STORE_STORE_FAILED);
+    EXPECT_EQ(resource, nullptr);
+    EXPECT_EQ(load_context, nullptr);
+    EXPECT_EQ(allocator_->freeBlocksNum(), free);
+    EXPECT_EQ(group->devicePools().front()->refCount(prefix), 1u);
+    EXPECT_EQ(group->hostPool()->treeRefCount(source), 1u);
+}
 
 // Test init
 TEST_F(SingleTypeCoordinatorCacheManagerTest, ConstructorAndInit) {
@@ -354,11 +739,11 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, ConstructorAndInit) {
     EXPECT_EQ(allocator_->totalBlocksNum(), config.group("default").block_num - 1);
     EXPECT_EQ(allocator_->freeBlocksNum(), config.group("default").block_num - 1);  // reserve 1 block
 
-    const std::vector<KVCachePoolMetricsSnapshot> snapshots = allocator_->poolMetricsSnapshots();
-    ASSERT_EQ(snapshots.size(), 1u);
-    EXPECT_EQ(snapshots[0].total_blocks, config.group("default").block_num - 1);
-    EXPECT_EQ(snapshots[0].free_blocks, config.group("default").block_num - 1);
-    EXPECT_EQ(snapshots[0].used_blocks, 0u);
+    const std::vector<CachePoolMetrics> metrics_list = allocator_->poolMetrics();
+    ASSERT_EQ(metrics_list.size(), 1u);
+    EXPECT_EQ(metrics_list[0].total_blocks, config.group("default").block_num - 1);
+    EXPECT_EQ(metrics_list[0].free_blocks, config.group("default").block_num - 1);
+    EXPECT_EQ(metrics_list[0].used_blocks, 0u);
 }
 
 TEST_F(SingleTypeCoordinatorCacheManagerTest, InitAcceptsIndependentLinearGroup) {
@@ -416,10 +801,10 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, MallocSingleBatch) {
     EXPECT_EQ(batch_resource->blocksNum(0, "default"), 2);
     EXPECT_LT(allocator_->freeBlocksNum(), config.group("default").block_num);
 
-    const std::vector<KVCachePoolMetricsSnapshot> snapshots = allocator_->poolMetricsSnapshots();
-    ASSERT_EQ(snapshots.size(), 1u);
-    EXPECT_EQ(snapshots[0].used_blocks, snapshots[0].total_blocks - snapshots[0].free_blocks);
-    EXPECT_GT(snapshots[0].used_blocks, 0u);
+    const std::vector<CachePoolMetrics> metrics_list = allocator_->poolMetrics();
+    ASSERT_EQ(metrics_list.size(), 1u);
+    EXPECT_EQ(metrics_list[0].used_blocks, metrics_list[0].total_blocks - metrics_list[0].free_blocks);
+    EXPECT_GT(metrics_list[0].used_blocks, 0u);
 
     seq_length         = 160;
     complete_token_ids = createCompleteTokenIds(1, seq_length);
@@ -524,18 +909,18 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, AvailableCapacityUsesFreePlusCache
 
     pool->incRef(*block);
     EXPECT_EQ(allocator_->availableBlocksNum(), total_blocks - 1);
-    const std::vector<KVCachePoolMetricsSnapshot> request_snapshots = allocator_->poolMetricsSnapshots();
-    ASSERT_EQ(request_snapshots.size(), 1u);
-    EXPECT_FLOAT_EQ(request_snapshots.front().used_ratio, 20.0f);
+    const std::vector<CachePoolMetrics> request_metrics_list = allocator_->poolMetrics();
+    ASSERT_EQ(request_metrics_list.size(), 1u);
+    EXPECT_FLOAT_EQ(request_metrics_list.front().used_ratio, 20.0f);
     pool->decRef(*block);
     EXPECT_EQ(allocator_->availableBlocksNum(), total_blocks);
 
-    const std::vector<KVCachePoolMetricsSnapshot> snapshots = allocator_->poolMetricsSnapshots();
-    ASSERT_EQ(snapshots.size(), 1u);
-    EXPECT_EQ(snapshots.front().free_blocks, total_blocks - 1);
-    EXPECT_EQ(snapshots.front().available_blocks, total_blocks);
-    EXPECT_EQ(snapshots.front().used_blocks, 1u);
-    EXPECT_FLOAT_EQ(snapshots.front().used_ratio, 0.0f);
+    const std::vector<CachePoolMetrics> metrics_list = allocator_->poolMetrics();
+    ASSERT_EQ(metrics_list.size(), 1u);
+    EXPECT_EQ(metrics_list.front().free_blocks, total_blocks - 1);
+    EXPECT_EQ(metrics_list.front().available_blocks, total_blocks);
+    EXPECT_EQ(metrics_list.front().used_blocks, 1u);
+    EXPECT_FLOAT_EQ(metrics_list.front().used_ratio, 0.0f);
 
     pool->decTreeRef(*block, BlockTreeRefType::CACHE);
     EXPECT_EQ(allocator_->freeBlocksNum(), total_blocks);
@@ -777,7 +1162,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, ResidentPrefixRemainsMatchableUnde
     block_tree_cache_test::releaseRequestRefsForTest(*cache, match.matched_device_resources);
 }
 
-TEST_F(SingleTypeCoordinatorCacheManagerTest, OrdinaryAllocationEvictsTreeEntryWhileRequestStillHoldsBlock) {
+TEST_F(SingleTypeCoordinatorCacheManagerTest, OrdinaryAllocationPreservesTreeEntryWhileRequestStillHoldsBlock) {
     const auto config = createSingleTypeTestConfig(/*layer_num=*/2, /*block_num=*/4, /*seq_size_per_block=*/4);
     allocator_        = std::make_shared<TestSingleTypeCoordinatorCacheManager>(config);
     ASSERT_TRUE(allocator_->init());
@@ -805,14 +1190,16 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, OrdinaryAllocationEvictsTreeEntryW
     MallocInfo pressure_malloc{pressure, pressure_tokens};
     pressure_malloc.enable_cache_lookup = false;
     EXPECT_FALSE(allocator_->malloc(pressure_malloc).success);
-    EXPECT_TRUE(allocator_->blockTreeCacheOwner()->tree()->findNode(CacheKeysType{100}).empty());
+    EXPECT_FALSE(allocator_->blockTreeCacheOwner()->tree()->findNode(CacheKeysType{100}).empty());
     EXPECT_TRUE(device_pool->isAllocated(seed_block));
-    EXPECT_EQ(device_pool->refCount(seed_block), 1u);
+    EXPECT_EQ(device_pool->refCount(seed_block), 2u);
     EXPECT_EQ(pressure->curBlocksNum(), 0);
 
     allocator_->free(FreeInfo{seed, seed_tokens});
-    EXPECT_FALSE(device_pool->isAllocated(seed_block));
+    EXPECT_TRUE(device_pool->isAllocated(seed_block));
+    EXPECT_EQ(device_pool->refCount(seed_block), 1u);
     EXPECT_TRUE(allocator_->malloc(pressure_malloc).success);
+    EXPECT_TRUE(allocator_->blockTreeCacheOwner()->tree()->findNode(CacheKeysType{100}).empty());
     EXPECT_NE(std::find(pressure->blocks(0, "default").begin(), pressure->blocks(0, "default").end(), seed_block),
               pressure->blocks(0, "default").end())
         << "the released numeric id may be immediately reused by the pressure request";
@@ -1167,15 +1554,16 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, SuccessfulOuterAllocationCommitsLo
     EXPECT_EQ(device_pool->refCount(published_target), 3u);
     EXPECT_EQ(cache->getStats().device_heap_total_size, 1u);
     const auto before_watermark_retry = cache->getKeySnapshot();
-    // Logical eviction succeeds, but the API reports newly freed blocks. The
-    // two request holders keep the block allocated, so the reclaimed count is 0.
+    // Both request holders protect the cache entry as well as its physical block.
     EXPECT_EQ(cache->evictForGroup("default", 1), 0);
-    EXPECT_EQ(cache->getKeySnapshot().version, before_watermark_retry.version + 1);
-    EXPECT_TRUE(cache->tree()->findNode(CacheKeysType{100}).empty());
+    EXPECT_EQ(cache->getKeySnapshot().version, before_watermark_retry.version);
+    EXPECT_FALSE(cache->tree()->findNode(CacheKeysType{100}).empty());
     EXPECT_TRUE(device_pool->isAllocated(published_target));
-    EXPECT_EQ(device_pool->refCount(published_target), 2u);
+    EXPECT_EQ(device_pool->refCount(published_target), 3u);
 
     allocator_->free(FreeInfo{resource, token_ids});
+    EXPECT_EQ(device_pool->refCount(published_target), 1u);
+    EXPECT_EQ(cache->evictForGroup("default", 1), 1);
     EXPECT_FALSE(device_pool->isAllocated(published_target));
     coordinator->commit_callback_ = std::move(original_commit);
 }
@@ -1964,12 +2352,70 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, IncrKVCacheRefPreservesConnectorDu
     EXPECT_FALSE(ref_resource->lastBlockAligned());
     EXPECT_EQ(ref_resource->cacheKeys(), (CacheKeysType{101, 103, 999}));
     EXPECT_EQ(ref_resource->blocks("default"), (BlockIndicesType{blocks[0], blocks[1], NULL_BLOCK_IDX}));
+    EXPECT_EQ(block_pool->referencedBlocksNum(), 2u);
+    EXPECT_EQ(block_pool->referencedBlocksNum(DeviceBlockRefType::PD_CONNECTOR), 2u);
+    const auto metrics_list = allocator_->poolMetrics();
+    ASSERT_EQ(metrics_list.size(), 1u);
+    EXPECT_EQ(metrics_list.front().request_ref_blocks, 2u);
+    EXPECT_EQ(metrics_list.front().pd_connector_ref_blocks, 2u);
+    EXPECT_EQ(metrics_list.front().remote_connector_ref_blocks, 0u);
 
     block_pool->decRef(blocks);
+    EXPECT_EQ(block_pool->referencedBlocksNum(), 0u);
+    EXPECT_EQ(block_pool->referencedBlocksNum(DeviceBlockRefType::PD_CONNECTOR), 2u);
     EXPECT_EQ(allocator_->freeBlocksNum(), total_free_before - 2);
 
     ref_resource.reset();
+    EXPECT_EQ(block_pool->referencedBlocksNum(DeviceBlockRefType::PD_CONNECTOR), 0u);
     EXPECT_EQ(allocator_->freeBlocksNum(), total_free_before);
+}
+
+TEST_F(SingleTypeCoordinatorCacheManagerTest, ConnectorRefPreservesCpKeysAndLocalBlockSnapshot) {
+    for (int cp_rank : {0, 1}) {
+        for (size_t key_count : {4u, 5u}) {
+            SCOPED_TRACE(::testing::Message() << "cp_rank=" << cp_rank << " key_count=" << key_count);
+            auto config = createSingleTypeTestConfig(4, 10, 8);
+            allocator_  = std::make_shared<TestSingleTypeCoordinatorCacheManager>(config, AllocationType::HOST);
+            ASSERT_TRUE(allocator_->init());
+            allocator_->setCPSlotMapper(std::make_shared<CPSlotMapper>(cp_rank, 2, 8));
+            auto block_pool = allocator_->groupBlockPools().front();
+            const auto free_before = allocator_->freeBlocksNum();
+            auto blocks = block_pool->malloc((key_count + 1) / 2).value();
+            block_pool->incRef(blocks);
+
+            KVCacheResource resource;
+            resource.initGroups(config.topologyPtr());
+            for (size_t i = 0; i < key_count; ++i) {
+                resource.cacheKeys().push_back(100 + i);
+            }
+            resource.rebuildLinearBlockDependencies();
+            resource.setLastBlockAligned(key_count == 4);
+            resource.setDeviceReuseBlockNum(1);
+            auto snapshot = blocks;
+            snapshot.push_back(0);  // Reserved slots are retained but never referenced.
+            snapshot.push_back(NULL_BLOCK_IDX);
+            resource.mutableBlockIds(resource.groupTags().at(0)).assign(snapshot);
+
+            auto ref = allocator_->incrKVCacheRef(resource, resource.cacheKeys(), true);
+            ASSERT_NE(ref, nullptr);
+            EXPECT_EQ(ref->cacheKeys(), resource.cacheKeys());
+            EXPECT_EQ(ref->blocks(ref->groupTags().at(0)), snapshot);
+            EXPECT_EQ(ref->lastBlockAligned(), resource.lastBlockAligned());
+            EXPECT_EQ(ref->reuseBlockNum(), resource.reuseBlockNum());
+            EXPECT_EQ(ref->blockDependencies().size(), resource.blockDependencies().size());
+            for (auto block : blocks) {
+                EXPECT_EQ(block_pool->refCount(block), 2u);
+            }
+
+            // Mutating the stream table must not change the connector's release set.
+            resource.mutableBlockIds(resource.groupTags().at(0)).resize(0);
+            EXPECT_EQ(ref->blocks(ref->groupTags().at(0)), snapshot);
+            block_pool->decRef(blocks);
+            EXPECT_EQ(allocator_->freeBlocksNum(), free_before - blocks.size());
+            ref.reset();
+            EXPECT_EQ(allocator_->freeBlocksNum(), free_before);
+        }
+    }
 }
 
 TEST_F(SingleTypeCoordinatorCacheManagerTest, IncrKVCacheRefEmptyInputNoEffect) {

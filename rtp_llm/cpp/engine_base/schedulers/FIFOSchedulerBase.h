@@ -38,6 +38,7 @@ public:
     // with real group-queue semantics.
     std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
                  enqueueGroup(const std::vector<GenerateStreamPtr>& streams) override;
+    absl::Status requestStop() override;
     absl::Status stop() override;
     bool         empty() override;
     int64_t      lastScheduleTime() override;
@@ -68,8 +69,8 @@ protected:
     bool   checkInputLength(const GenerateStreamPtr& stream);
     absl::Status checkChunkedPrefillRequest(const GenerateStreamPtr& stream);
     std::list<GenerateStreamPtr> selectPrefillPrefix(std::list<GenerateStreamPtr>& active_streams);
-    void   cancelStreams(std::list<GenerateStreamPtr>& streams);
-    bool   refreshAndReapTerminalStreams(std::list<GenerateStreamPtr>& streams);
+    virtual void cancelStreams(std::list<GenerateStreamPtr>& streams);
+    virtual bool refreshAndReapTerminalStreams(std::list<GenerateStreamPtr>& streams);
     size_t                              evaluateAndUpdateStreams(std::list<GenerateStreamPtr>&              streams,
                                                                  const std::unordered_set<GenerateStream*>* admitted_streams = nullptr);
     std::unordered_set<GenerateStream*> evaluateWaitingStreams(std::list<GenerateStreamPtr>& waiting_streams,
@@ -90,6 +91,10 @@ protected:
     size_t                          max_seq_len_             = 0;
     size_t                          max_batch_tokens_size_   = 0;
     size_t                          max_generate_batch_size_ = 1;
+    // Force at most one stream per prefill round. The CP conservative prefill
+    // path and the --force_single_prefill option use it to pin the prefill
+    // batch-total M to the admitted request's own length.
+    bool                            force_single_prefill_    = false;
     size_t                          max_inited_kv_cache_streams_ = 0;
     int64_t                         prefill_chunk_size_      = 0;
     bool                            need_fill_fake_stream_   = false;

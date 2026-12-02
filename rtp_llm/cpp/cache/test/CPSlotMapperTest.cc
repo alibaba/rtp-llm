@@ -3,6 +3,7 @@
 #include <limits>
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
+#include "rtp_llm/cpp/cache/LinearKVCacheSpec.h"
 #include "rtp_llm/cpp/cache/MHAKVCacheSpec.h"
 
 namespace rtp_llm {
@@ -49,6 +50,26 @@ TEST_F(CPSlotMapperTest, RejectsOverflowingReuseGeometry) {
     EXPECT_EQ(mapper.reuseBlockTokens(config), std::numeric_limits<int>::max());
 }
 
+TEST_F(CPSlotMapperTest, ReuseWithoutFullGroupUsesCanonicalStride) {
+    for (const auto type : {CacheGroupType::LINEAR, CacheGroupType::SWA}) {
+        CacheConfig config;
+        config.seq_size_per_block = 256;
+        config.layer_num          = 1;
+        GroupBase group;
+        group.tag    = type == CacheGroupType::LINEAR ? "linear" : "swa";
+        group.policy = defaultCacheGroupPolicy(type);
+        if (type == CacheGroupType::LINEAR) {
+            group.spec = std::make_shared<LinearKVCacheSpec>(group.tag, 256, 256);
+        } else {
+            group.spec = std::make_shared<MHAKVCacheSpec>(group.tag, 256, 256);
+        }
+        config.setTopology({group}, {{0, {group.tag}}});
+
+        EXPECT_EQ(CPSlotMapper(0, 8, 256).reuseBlockTokens(config), 2048);
+        EXPECT_EQ(CPSlotMapper(0, 1, 256).reuseBlockTokens(config), 256);
+    }
+}
+
 TEST_F(CPSlotMapperTest, LocalBlockCount) {
     const int block_size = 4;
 
@@ -92,6 +113,34 @@ TEST_F(CPSlotMapperTest, LocalBlockCountFourRanks) {
         CPSlotMapper mapper(r, cp_size, block_size);
         EXPECT_EQ(mapper.localBlockCount(55), 2) << "rank=" << r;
     }
+}
+
+TEST_F(CPSlotMapperTest, PhysicalBlockPositionProjectsBlockRoundRobinOwner) {
+    CacheGroupPolicy policy   = defaultCacheGroupPolicy(CacheGroupType::FULL);
+    policy.cp_mapping         = CpBlockMappingMode::BLOCK_ROUND_ROBIN;
+
+    EXPECT_EQ(CPSlotMapper::physicalBlockPosition(policy, 0, 5, 0, 2), std::make_optional<size_t>(0));
+    EXPECT_EQ(CPSlotMapper::physicalBlockPosition(policy, 1, 5, 0, 2), std::nullopt);
+    EXPECT_EQ(CPSlotMapper::physicalBlockPosition(policy, 2, 5, 0, 2), std::make_optional<size_t>(1));
+    EXPECT_EQ(CPSlotMapper::physicalBlockPosition(policy, 0, 5, 1, 2), std::nullopt);
+    EXPECT_EQ(CPSlotMapper::physicalBlockPosition(policy, 1, 5, 1, 2), std::make_optional<size_t>(0));
+    EXPECT_EQ(CPSlotMapper::physicalBlockPosition(policy, 3, 5, 1, 2), std::make_optional<size_t>(1));
+}
+
+TEST_F(CPSlotMapperTest, PhysicalBlockPositionProjectsCompactLastRankKeys) {
+    CacheGroupPolicy policy   = defaultCacheGroupPolicy(CacheGroupType::LINEAR);
+    policy.cp_mapping         = CpBlockMappingMode::COMPACT_LAST_RANK;
+
+    EXPECT_EQ(CPSlotMapper::physicalBlockPosition(policy, 0, 5, 0, 2), std::nullopt);
+    EXPECT_EQ(CPSlotMapper::physicalBlockPosition(policy, 1, 5, 0, 2), std::make_optional<size_t>(0));
+    EXPECT_EQ(CPSlotMapper::physicalBlockPosition(policy, 3, 5, 0, 2), std::make_optional<size_t>(1));
+    EXPECT_EQ(CPSlotMapper::physicalBlockPosition(policy, 4, 5, 0, 2), std::make_optional<size_t>(2));
+}
+
+TEST_F(CPSlotMapperTest, PhysicalBlockPositionRejectsInvalidCpGeometry) {
+    const auto policy = defaultCacheGroupPolicy(CacheGroupType::FULL);
+    EXPECT_THROW(CPSlotMapper::physicalBlockPosition(policy, 0, 1, 0, 0), std::invalid_argument);
+    EXPECT_THROW(CPSlotMapper::physicalBlockPosition(policy, 0, 1, 2, 2), std::invalid_argument);
 }
 
 TEST_F(CPSlotMapperTest, EffectiveSeqLenForAllocIsRankIndependent) {

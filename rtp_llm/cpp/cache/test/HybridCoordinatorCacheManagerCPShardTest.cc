@@ -8,7 +8,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
@@ -19,6 +21,7 @@
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/engine_base/stream/CompleteTokenIds.h"
 #include "rtp_llm/cpp/utils/Logger.h"
+#include "rtp_llm/cpp/utils/TimeUtil.h"
 
 namespace rtp_llm {
 namespace test {
@@ -27,7 +30,27 @@ using TestHybridTypeCoordinatorCacheManager = BlockTreeCacheTestAllocator<Coordi
 
 namespace {
 
-// Two-group hybrid: group_id=0 linear (won't be exercised here), group_id=1 full (the CP-shard target).
+class CPRecordingBackend: public StorageBackend {
+public:
+    ~CPRecordingBackend() override { shutdown(); }
+    std::vector<StorageRequest> writes;
+
+protected:
+    bool initImpl() override { return true; }
+    StorageMatchResult matchImpl(const StorageRequest& request) override {
+        return {request.local_matched_blocks_num, nullptr};
+    }
+    void readImpl(const StorageRequest&, const std::shared_ptr<StorageBackendMatchMeta>&) override {}
+    void writeImpl(const StorageRequest& request) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        writes.push_back(request);
+    }
+
+private:
+    std::mutex mutex_;
+};
+
+// Two-group hybrid with rank-local FULL pages and unsharded LINEAR state.
 CacheConfig makeCPHybridConfig() {
     CacheConfig config;
     config.dtype              = rtp_llm::DataType::TYPE_FP16;
@@ -96,8 +119,10 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, PrefillNeedBlocksUsesEachGroups
     ASSERT_TRUE(allocator->init());
     allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, 2, 4));
     auto       resource    = makeBatchRes(1, config, {});
-    auto       linear_pool = allocator->groupBlockPools()[0];
-    auto       full_pool   = allocator->groupBlockPools()[1];
+    const auto& pools       = allocator->groupBlockPools();
+    const auto& topology    = config.topology();
+    const auto& linear_pool = pools[topology.groupIdForTag("linear")];
+    const auto& full_pool   = pools[topology.groupIdForTag("full")];
     const auto linear      = linear_pool->malloc(1).value();
     const auto full        = full_pool->malloc(2).value();
     linear_pool->incRef(linear);
@@ -115,8 +140,10 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, RecomputeDetachesSuffixUsingGro
     auto       allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
     ASSERT_TRUE(allocator->init());
     allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, 2, 4));
-    const auto linear_pool   = allocator->groupBlockPools()[0];
-    const auto pool          = allocator->groupBlockPools()[1];
+    const auto& pools        = allocator->groupBlockPools();
+    const auto& topology     = config.topology();
+    const auto& linear_pool  = pools[topology.groupIdForTag("linear")];
+    const auto& pool         = pools[topology.groupIdForTag("full")];
     auto       resource      = makeBatchRes(1, config, {100, 101, 102, 103});
     auto       linear_blocks = linear_pool->malloc(2);
     ASSERT_TRUE(linear_blocks.has_value());
@@ -160,6 +187,143 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, RecomputeDetachesSuffixUsingGro
     linear_pool->decTreeRef(*linear_blocks, BlockTreeRefType::CACHE);
     EXPECT_EQ(linear_pool->freeBlocksNum(), linear_pool->totalBlocksNum());
     EXPECT_EQ(pool->freeBlocksNum(), pool->totalBlocksNum());
+}
+
+TEST_F(HybridCoordinatorCacheManagerCPShardTest, WritebackUsesCanonicalKeysAndGroupLocalPositions) {
+    for (int cp_size : {2, 4}) {
+        for (int cp_rank = 0; cp_rank < cp_size; ++cp_rank) {
+            SCOPED_TRACE(::testing::Message() << "cp_size=" << cp_size << " rank=" << cp_rank);
+            auto config    = makeCPHybridConfig();
+            auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
+            ASSERT_TRUE(allocator->init());
+            auto mapper = std::make_shared<CPSlotMapper>(cp_rank, cp_size, config.seq_size_per_block);
+            allocator->setCPSlotMapper(mapper);
+            CacheKeysType keys;
+            for (int position = 0; position < 3 * cp_size; ++position) {
+                keys.push_back(100 + position);
+            }
+            const CacheKeysType               prefix(keys.begin(), keys.begin() + cp_size);
+            KVCacheResourcePtr                resource;
+            std::shared_ptr<LoadAsyncContext> load;
+            size_t                            start = 0;
+            ASSERT_TRUE(allocator->admitWriteBackDecodeCache(prefix, 0, resource, start, load).ok());
+            ASSERT_TRUE(allocator->commitWriteBackDecodeCache(*resource, start, currentTimeMs() + 5000).ok());
+            resource.reset();
+
+            const auto error = allocator->admitWriteBackDecodeCache(keys, cp_size + 1, resource, start, load);
+            ASSERT_TRUE(error.ok()) << error.ToString();
+            EXPECT_EQ(start, cp_size);
+            EXPECT_EQ(resource->cacheKeys(), keys);
+            EXPECT_FALSE(resource->cacheKeysAreCpCanonical());
+            ASSERT_EQ(resource->blocks("linear").size(), keys.size());
+            ASSERT_EQ(resource->blocks("full").size(), 3u);
+            EXPECT_GT(resource->blocks("linear")[cp_size - 1], 0);
+            EXPECT_TRUE(isNullBlockIdx(resource->blocks("linear")[2 * cp_size - 1]));
+            EXPECT_GT(resource->blocks("linear").back(), 0);
+            ASSERT_TRUE(allocator->commitWriteBackDecodeCache(*resource, start, currentTimeMs() + 5000).ok());
+            resource.reset();
+            const auto cache = allocator->blockTreeCacheOwner();
+            auto       match = cache->match(mapper->canonicalCacheKeys(keys));
+            EXPECT_EQ(match.matched_device_blocks, 3u);
+            block_tree_cache_test::releaseRequestRefsForTest(*cache, match.matched_device_resources);
+        }
+    }
+}
+
+TEST_F(HybridCoordinatorCacheManagerCPShardTest, WritebackRejectsIncompleteCanonicalUnitWithoutAllocating) {
+    auto config    = makeCPHybridConfig();
+    auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
+    ASSERT_TRUE(allocator->init());
+    allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, 2, config.seq_size_per_block));
+    const auto                        free_before = allocator->freeBlocksNum();
+    KVCacheResourcePtr                resource;
+    std::shared_ptr<LoadAsyncContext> load;
+    size_t                            start = 99;
+    EXPECT_TRUE(allocator->admitWriteBackDecodeCache({1, 2, 3}, 0, resource, start, load).hasError());
+    EXPECT_EQ(resource, nullptr);
+    EXPECT_EQ(start, 0u);
+    EXPECT_EQ(allocator->freeBlocksNum(), free_before);
+}
+
+TEST_F(HybridCoordinatorCacheManagerCPShardTest, WritebackCompactSwaAllocatesOnlyTransferredLocalTail) {
+    auto config    = makeFullSwaLinearCacheConfig();
+    auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
+    ASSERT_TRUE(allocator->init());
+    auto mapper = std::make_shared<CPSlotMapper>(0, 2, config.seq_size_per_block);
+    allocator->setCPSlotMapper(mapper);
+    const CacheKeysType               keys{11, 22, 33, 44, 55, 66, 77, 88};
+    KVCacheResourcePtr                resource;
+    std::shared_ptr<LoadAsyncContext> load;
+    size_t                            start = 0;
+    const auto                        error = allocator->admitWriteBackDecodeCache(keys, 0, resource, start, load);
+    ASSERT_TRUE(error.ok()) << error.ToString();
+    ASSERT_EQ(resource->blocks("full").size(), 4u);
+    ASSERT_EQ(resource->blocks("swa").size(), 4u);
+    ASSERT_EQ(resource->blocks("linear").size(), 8u);
+    EXPECT_TRUE(isNullBlockIdx(resource->blocks("swa")[0]));
+    EXPECT_TRUE(isNullBlockIdx(resource->blocks("swa")[1]));
+    EXPECT_GT(resource->blocks("swa")[2], 0);
+    EXPECT_GT(resource->blocks("swa")[3], 0);
+    EXPECT_TRUE(isNullBlockIdx(resource->blocks("linear")[5]));
+    EXPECT_GT(resource->blocks("linear")[7], 0);
+    ASSERT_TRUE(allocator->commitWriteBackDecodeCache(*resource, start, currentTimeMs() + 5000).ok());
+    resource.reset();
+    const auto cache = allocator->blockTreeCacheOwner();
+    auto       match = cache->match(mapper->canonicalCacheKeys(keys));
+    EXPECT_EQ(match.matched_device_blocks, 4u);
+    block_tree_cache_test::releaseRequestRefsForTest(*cache, match.matched_device_resources);
+}
+
+TEST_F(HybridCoordinatorCacheManagerCPShardTest, ConnectorRefPreservesKeysAndDifferentGroupLayouts) {
+    for (bool aligned : {true, false}) {
+        SCOPED_TRACE(::testing::Message() << "aligned=" << aligned);
+        auto config = makeCPHybridConfig();
+        auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::HOST);
+        ASSERT_TRUE(allocator->init());
+        allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, 2, 4));
+        ASSERT_EQ(allocator->groupBlockPools().size(), 2u);
+        auto linear_pool = allocator->groupBlockPools()[0];
+        auto full_pool = allocator->groupBlockPools()[1];
+        const auto free_before = allocator->freeBlocksNum();
+        auto linear_ids = linear_pool->malloc(1).value();
+        auto full_ids = full_pool->malloc(2).value();
+        linear_pool->incRef(linear_ids);
+        full_pool->incRef(full_ids);
+
+        KVCacheResource resource;
+        resource.initGroups(config.topologyPtr());
+        resource.cacheKeys() = {100, 101, 102, 103};
+        resource.rebuildLinearBlockDependencies();
+        resource.setLastBlockAligned(aligned);
+        resource.setDeviceReuseBlockNum(1);
+        const BlockIndicesType linear_blocks{NULL_BLOCK_IDX, linear_ids[0], NULL_BLOCK_IDX, NULL_BLOCK_IDX};
+        const BlockIndicesType full_blocks = full_ids;
+        resource.mutableBlockIds(resource.groupTags().at(0)).assign(linear_blocks);
+        resource.mutableBlockIds(resource.groupTags().at(1)).assign(full_blocks);
+
+        auto ref = allocator->incrKVCacheRef(resource, resource.cacheKeys(), true);
+        ASSERT_NE(ref, nullptr);
+        EXPECT_EQ(ref->cacheKeys(), resource.cacheKeys());
+        EXPECT_EQ(ref->blocks(ref->groupTags().at(0)), linear_blocks);
+        EXPECT_EQ(ref->blocks(ref->groupTags().at(1)), full_blocks);
+        EXPECT_EQ(ref->lastBlockAligned(), aligned);
+        EXPECT_EQ(ref->reuseBlockNum(), resource.reuseBlockNum());
+        EXPECT_EQ(ref->blockDependencies().size(), resource.blockDependencies().size());
+        EXPECT_EQ(linear_pool->refCount(linear_ids[0]), 2u);
+        for (auto block : full_ids) {
+            EXPECT_EQ(full_pool->refCount(block), 2u);
+        }
+
+        resource.mutableBlockIds(resource.groupTags().at(0)).resize(0);
+        resource.mutableBlockIds(resource.groupTags().at(1)).resize(0);
+        EXPECT_EQ(ref->blocks(ref->groupTags().at(0)), linear_blocks);
+        EXPECT_EQ(ref->blocks(ref->groupTags().at(1)), full_blocks);
+        linear_pool->decRef(linear_ids);
+        full_pool->decRef(full_ids);
+        EXPECT_EQ(allocator->freeBlocksNum(), free_before - linear_ids.size() - full_ids.size());
+        ref.reset();
+        EXPECT_EQ(allocator->freeBlocksNum(), free_before);
+    }
 }
 
 // 1) When cp_slot_mapper is null/passthrough, behavior is identical to the non-CP baseline:
@@ -305,6 +469,64 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, InsertIntoCacheUsesCanonicalKey
     block_tree_cache_test::releaseRequestRefsForTest(*allocator->blockTreeCacheOwner(), match.matched_device_resources);
 }
 
+TEST_F(HybridCoordinatorCacheManagerCPShardTest, RemoteReuseCountsFilterCanonicalKeysForEachBatch) {
+    const auto config = makeCPHybridConfig();
+    auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(
+        config, AllocationType::DEVICE, nullptr, 0, RoleType::PREFILL);
+    allocator->setSkipRemoteReusedWrite(true);
+    auto backend = std::make_shared<CPRecordingBackend>();
+    KVCacheConfig kv_config;
+    kv_config.enable_remote_cache = true;
+    allocator->setBlockTreeCacheConfigForTest(kv_config);
+    allocator->setStorageBackendForTest(backend);
+    ASSERT_TRUE(allocator->init());
+    allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, 2, 4));
+    auto resource = makeBatchRes(3, config, {100, 101, 102, 103, 104, 105});
+    const auto& pools = allocator->groupBlockPools();
+    for (int batch = 0; batch < 3; ++batch) {
+        const auto linear = pools[0]->malloc(3).value();
+        const auto full = pools[1]->malloc(3).value();
+        pools[0]->incRef(linear);
+        pools[1]->incRef(full);
+        resource->setBatchBlocks(batch, "linear", {NULL_BLOCK_IDX, linear[0], NULL_BLOCK_IDX, linear[1],
+                                                  NULL_BLOCK_IDX, linear[2]});
+        resource->setBatchBlocks(batch, "full", full);
+    }
+    resource->cacheResource(0).setDeviceReuseBlockNum(1);
+    resource->cacheResource(0).setStorageBackendReuseBlockNum(1);
+    resource->cacheResource(2).setDeviceReuseBlockNum(2);
+    resource->cacheResource(2).setStorageBackendReuseBlockNum(5);  // End extends past publish_prefix.
+    auto tokens = makeTokens(3, 24, 4);
+    size_t resident = 0;
+    allocator->insertIntoCache(InsertInfo{resource, tokens, false}, resident);
+    backend->shutdown();
+    ASSERT_EQ(backend->writes.size(), 3u);
+    const std::vector<std::vector<size_t>> kept{{0, 2}, {0, 1, 2}, {0, 1}};
+    const CacheKeysType canonical{101, 103, 105};
+    for (int batch = 0; batch < 3; ++batch) {
+        const auto write = std::find_if(backend->writes.begin(), backend->writes.end(), [&](const auto& current) {
+            return std::any_of(current.handles.front().begin(), current.handles.front().end(), [&](const auto& handle) {
+                return handle.tag == "full" && handle.block == resource->blocks(batch, "full").front();
+            });
+        });
+        ASSERT_NE(write, backend->writes.end());
+        CacheKeysType expected;
+        for (const size_t key : kept[batch]) {
+            expected.push_back(canonical[key]);
+        }
+        EXPECT_EQ(*write->keys, expected);
+        for (size_t key = 0; key < kept[batch].size(); ++key) {
+            ASSERT_EQ(write->handles[key].size(), 2u);
+            for (const auto& handle : write->handles[key]) {
+                const size_t position = handle.tag == "linear" ? kept[batch][key] * 2 + 1 : kept[batch][key];
+                EXPECT_EQ(handle.block, resource->blocks(batch, handle.tag)[position]);
+            }
+        }
+    }
+    EXPECT_EQ(allocator->blockTreeCacheOwner()->getKeySnapshot().keys, (CacheKeysType{101, 103, 105}));
+    allocator->free({resource, tokens});
+}
+
 // 6) Two-malloc smoke: cp_size=4 sharding, request occupies 8 logical blocks ⇒ 2 per rank.
 TEST_F(HybridCoordinatorCacheManagerCPShardTest, ShardedAllocCpSize4) {
     auto config    = makeCPHybridConfig();
@@ -325,6 +547,40 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, ShardedAllocCpSize4) {
     auto result = allocator->malloc(info);
     ASSERT_TRUE(result.success);
     EXPECT_EQ(batch_res->blocksNum(0, "full"), 2);  // ceil(8/4)=2
+}
+
+TEST_F(HybridCoordinatorCacheManagerCPShardTest, InflightReservationKeepsPageRoundRobinProjection) {
+    for (const int cp_size : {2, 16}) {
+        auto config    = makeCPHybridConfig();
+        auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
+        ASSERT_TRUE(allocator->init());
+        allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, cp_size, 4));
+        auto       resource       = makeBatchRes(1, config, {});
+        const int  initial_length = cp_size * 4;
+        auto       tokens         = makeTokens(1, initial_length, 4);
+        MallocInfo info{resource, tokens};
+        info.enable_cache_lookup = false;
+        info.reuse_cache         = false;
+        ASSERT_TRUE(allocator->malloc(info).success);
+        const auto physical = resource->blocks(0, "full");
+        const auto kernel   = resource->kernelBlocks(0, "full");
+        ASSERT_EQ(physical.size(), 1u);
+        ASSERT_EQ(kernel.size(), 2u);
+
+        info.incr_seq_len_override = initial_length + 1;
+        info.preserve_inflight     = true;
+        ASSERT_TRUE(allocator->malloc(info).success);
+        const auto& grown_physical = resource->blocks(0, "full");
+        const auto& grown_kernel   = resource->kernelBlocks(0, "full");
+        ASSERT_EQ(grown_physical.size(), 2u);
+        ASSERT_EQ(grown_kernel.size(), 4u);
+        EXPECT_EQ(grown_physical[0], physical[0]);
+        EXPECT_EQ(grown_kernel[0], kernel[0]);
+        EXPECT_EQ(grown_kernel[1], kernel[1]);
+        EXPECT_EQ(grown_kernel[2], grown_physical[1] * 2);
+        EXPECT_EQ(grown_kernel[3], grown_physical[1] * 2 + 1);
+        allocator->free(FreeInfo{resource, nullptr});
+    }
 }
 
 }  // namespace test

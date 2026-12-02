@@ -8,6 +8,8 @@
 #include "rtp_llm/cpp/model_utils/AttentionConfig.h"
 #include <algorithm>
 #include <cstdint>
+#include <limits>
+#include <map>
 #include <stdexcept>
 #include <mutex>
 #include <utility>
@@ -35,15 +37,26 @@ namespace rtp_llm {
 
 namespace {
 
-// Pairs init() with a full drain on exceptional exits. DSpark's normal path
-// finishes only writer submissions here and leaves actual publication for the
-// executor's pre-dispatch barrier, preserving overlap with draft computation.
+/** Record metadata readiness after these copies, independently of the per-layer KV events. */
+torch::Tensor toHostAsync(const torch::Tensor& tensor, bool& has_d2h) {
+    if (!tensor.defined() || !tensor.is_cuda()) {
+        return tensor;
+    }
+    auto host = torch::empty(tensor.sizes(), tensor.options().device(torch::kCPU).pinned_memory(true));
+    host.copy_(tensor, /*non_blocking=*/true);
+    has_d2h = true;
+    return host;
+}
+
+/** Pair init() with a full drain on exceptional exits. On the normal tracked
+ * path, finish submissions here and leave publication completion and error
+ * handling to the caller. */
 class CacheStoreWriteCycleGuard {
 public:
     CacheStoreWriteCycleGuard(const std::shared_ptr<CacheStoreAsyncWriter>& writer,
                               bool                                          has_work,
                               bool                                          track_store_completions):
-        writer_(writer), active_(has_work), track_store_completions_(track_store_completions) {
+        writer_(writer), active_(has_work && writer != nullptr), track_store_completions_(track_store_completions) {
         if (active_) {
             writer_->init(track_store_completions_);
         }
@@ -64,8 +77,8 @@ public:
         }
     }
 
-    // Normal path: let a drain failure propagate to the caller. Tracked cycles
-    // keep publication pending for MtpExecutor; legacy cycles drain everything.
+    /** Tracked cycles leave publication completion and error handling to the
+     * caller; untracked cycles finish here. */
     void finish() {
         if (!active_) {
             return;
@@ -181,8 +194,16 @@ torch::Tensor PyWrappedModel::getMtpLastHiddenStates(int64_t num_tokens) {
         return torch::Tensor();
     }
     py::gil_scoped_acquire gil;
-    if (!py::hasattr(py_model_, "get_mtp_last_hidden_states")) {
-        return torch::Tensor();
+    if (!has_py_mtp_last_hidden_getter_) {
+        if (!cp_mtp_last_hidden_states_.defined()) {
+            return torch::Tensor();
+        }
+        const auto rows = num_tokens < 0 ? cp_mtp_last_hidden_states_.size(0) : num_tokens;
+        RTP_LLM_CHECK_WITH_INFO(rows <= cp_mtp_last_hidden_states_.size(0),
+                                "requested %ld CP MTP last-hidden rows from %ld retained rows",
+                                rows,
+                                cp_mtp_last_hidden_states_.size(0));
+        return cp_mtp_last_hidden_states_.narrow(0, 0, rows);
     }
     py::object result = py_model_.attr("get_mtp_last_hidden_states")(num_tokens);
     return result.is_none() ? torch::Tensor() : result.cast<torch::Tensor>();
@@ -257,6 +278,16 @@ std::string PyWrappedModel::finalizeSpeculativeTargetCommit() {
     }
 }
 
+void PyWrappedModel::loadMtpIndexerTopk(const torch::Tensor& topk) {
+    py::gil_scoped_acquire gil;
+    py_model_.attr("load_mtp_indexer_topk")(topk);
+}
+
+torch::Tensor PyWrappedModel::snapshotMtpIndexerTopk(int64_t batch_size) {
+    py::gil_scoped_acquire gil;
+    return py_model_.attr("snapshot_mtp_indexer_topk")(batch_size).cast<torch::Tensor>();
+}
+
 PyWrappedModel::~PyWrappedModel() {
     try {
         py::gil_scoped_acquire gil;
@@ -317,6 +348,9 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
     RTP_LLM_PROFILE_SCOPE("py_model.buildPyAttentionInputs");
     torch_ext::PyAttentionInputs py_attn_inputs;
     context_total_kv_length_pending_ = false;
+    if (const auto* replay = inputs.targetLinearReplay()) {
+        py_attn_inputs.linear_replay = *replay;
+    }
 
     auto normalize_i32 = [this](const torch::Tensor& tensor) -> torch::Tensor {
         if (!tensor.defined()) {
@@ -367,6 +401,7 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
     }
     py_attn_inputs.prefix_lengths_device = to_device_i32(py_attn_inputs.prefix_lengths);
     py_attn_inputs.input_lengths_device  = to_device_i32(py_attn_inputs.input_lengths);
+    py_attn_inputs.mtp_indexer_seed_rows = to_device_i32(inputs.lm_output_indexes);
 
     if (inputs.combo_position_ids.defined()) {
         py_attn_inputs.combo_position_ids = tensorHoldHostAndToCuda(inputs.combo_position_ids);
@@ -379,6 +414,7 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
     py_attn_inputs.dtype            = dataTypeToTorchType(description_.data_type);
     py_attn_inputs.is_prefill       = !decode_batch_size;
     py_attn_inputs.is_target_verify = inputs.is_target_verify;
+    py_attn_inputs.is_draft_extend  = inputs.is_draft_extend;
     RTP_LLM_CHECK_WITH_INFO(
         context_batch_size + decode_batch_size == batch_size,
         "batch size check failed context_batch_size[%ld] decode_batch_size[%ld] total_batch_size[%ld]",
@@ -737,28 +773,76 @@ std::optional<PyCacheStoreInputs> PyWrappedModel::prepareWriteCacheParams(const 
     if (inputs.warmup || inputs.skip_lm_head) {
         return std::nullopt;
     }
+    if (!cache_store_async_writer_) {
+        return std::nullopt;
+    }
     if (!inputs.pd_separation || !inputs.request_id.defined() || inputs.request_id.numel() == 0) {
         return std::nullopt;
     }
 
     PyCacheStoreInputs cache_store_inputs;
-    // runtimeWriteCacheStore reads these via raw host pointers on the async
-    // writer thread; MTP device-state paths hand in CUDA tensors, so lift them
-    // to host here (sync copy, prefill-frequency only).
-    const auto to_host = [](const torch::Tensor& t) { return (t.defined() && t.is_cuda()) ? t.cpu() : t; };
-    cache_store_inputs.input_lengths_host    = to_host(inputs.input_lengths);
-    cache_store_inputs.prefix_lengths_host   = to_host(inputs.prefix_lengths);
-    cache_store_inputs.publish_start_tokens  = to_host(inputs.cache_store_publish_start_tokens);
-    cache_store_inputs.host_kv_cache_offset  = to_host(inputs.kv_cache_block_id);
+    bool               has_d2h               = false;
+    const auto&        block_ids             = inputs.kv_cache_block_id;
+    cache_store_inputs.host_kv_cache_offset  = block_ids.defined() && block_ids.is_cuda() ? block_ids.cpu() : block_ids;
+    cache_store_inputs.input_lengths_host    = toHostAsync(inputs.input_lengths, has_d2h);
+    cache_store_inputs.prefix_lengths_host   = toHostAsync(inputs.prefix_lengths, has_d2h);
+    cache_store_inputs.publish_start_tokens  = toHostAsync(inputs.cache_store_publish_start_tokens, has_d2h);
     cache_store_inputs.request_id            = inputs.request_id;
     cache_store_inputs.request_pd_separation = inputs.request_pd_separation;
-    cache_store_inputs.cache_keys            = inputs.cache_keys;
+    cache_store_inputs.request_deadline_ms   = toHostAsync(inputs.request_deadline_ms, has_d2h);
+    if (has_d2h) {
+        cache_store_inputs.metadata_ready_event = runtimeCreateEvent();
+    }
+    if (cache_manager_->hasP2PConnector()) {
+        // Chunk lookup consumes host metadata before the layer writer's event wait.
+        if (cache_store_inputs.metadata_ready_event) {
+            cache_store_inputs.metadata_ready_event->synchronize();
+        }
+        // Capture the per-request chunk for this forward (or microbatch). The writer
+        // can call back asynchronously with just the request ID and source deadline.
+        using ChunkIds = std::map<std::pair<int64_t, int64_t>, int32_t>;
+        ChunkIds    chunk_ids;
+        const auto& publish_starts = cache_store_inputs.publish_start_tokens;
+        if (publish_starts.defined() && publish_starts.numel() == cache_store_inputs.request_id.numel()
+            && (!cache_store_inputs.request_deadline_ms.defined()
+                || cache_store_inputs.request_deadline_ms.numel() == publish_starts.numel())) {
+            const auto  request_ids   = cache_store_inputs.request_id.accessor<int64_t, 1>();
+            const auto  starts        = publish_starts.accessor<int32_t, 1>();
+            const auto& deadlines     = cache_store_inputs.request_deadline_ms;
+            const auto* deadline_data = deadlines.defined() ? deadlines.data_ptr<int64_t>() : nullptr;
+            for (int64_t row = 0; row < starts.size(0); ++row) {
+                const int64_t deadline = deadline_data ? deadline_data[row] : std::numeric_limits<int64_t>::max();
+                chunk_ids.emplace(std::make_pair(request_ids[row], deadline), starts[row]);
+            }
+        }
+        cache_store_inputs.p2p_layer_write = [manager         = cache_manager_,
+                                              clock_offset_ms = inputs.p2p_deadline_clock_offset_ms,
+                                              chunk_ids       = std::make_shared<const ChunkIds>(std::move(chunk_ids))](
+                                                 size_t                               model_id,
+                                                 int                                  layer_id,
+                                                 const std::string&                   tag,
+                                                 const std::vector<int64_t>&          keys,
+                                                 const std::vector<int32_t>&          blocks,
+                                                 int64_t                              request_id,
+                                                 const std::shared_ptr<torch::Event>& event,
+                                                 int64_t                              deadline_ms) {
+            const auto chunk    = chunk_ids->find({request_id, deadline_ms});
+            const int  chunk_id = chunk == chunk_ids->end() ? -1 : chunk->second;
+            return manager->writeP2PLayer(
+                model_id, layer_id, tag, keys, blocks, request_id, event, deadline_ms, clock_offset_ms, chunk_id);
+        };
+    }
+    cache_store_inputs.cache_keys = inputs.cache_keys;
+
     return cache_store_inputs;
 }
 
 std::string PyWrappedModel::waitCacheStorePublication() {
     RTP_LLM_PROFILE_SCOPE("py_model.waitCacheStorePublication");
     if (!track_cache_store_completion_) {
+        return {};
+    }
+    if (!cache_store_async_writer_) {
         return {};
     }
     try {
@@ -822,6 +906,16 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs, bool s
         --pinned_check_remaining_;
     }
 
+    // Resolve the EP-wide phase before choosing graph replay. A decode rank
+    // must join prefill chunking eagerly when another rank has a context batch.
+    moe_forward_allows_graph_ = true;
+    if (synchronize_moe_forward_) {
+        py::gil_scoped_acquire acquire;
+        const bool             has_context = inputs.input_lengths.size(0) > inputs.sequence_lengths.size(0);
+        moe_forward_allows_graph_ =
+            py_model_.attr("prepare_moe_forward")(inputs.combo_tokens.numel(), has_context).cast<bool>();
+    }
+
     torch_ext::PyAttentionInputs attention_inputs;
     {
         RTP_LLM_PROFILE_SCOPE("py_model.prepareAttentionInputs(build)");
@@ -876,7 +970,7 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs, bool s
                                            torch_ext::BertEmbeddingInputs()});
     auto* runner          = selectGraphRunner(attention_inputs_);
     auto& state           = selectGraphState(attention_inputs_);
-    if (enable_cuda_graph_ && runner != nullptr
+    if (moe_forward_allows_graph_ && enable_cuda_graph_ && runner != nullptr
         && runner->canRun(py_model_inputs, state, CudaGraphCheckMode::PREPARE)) {
         RTP_LLM_PROFILE_SCOPE("py_model.prepareAttentionInputs(cuda_graph_prepare)");
         runner->prepareAttentionInputs(py_model_inputs, state, skip_forward_event_sync);
@@ -942,6 +1036,7 @@ GptModelOutputs PyWrappedModel::forwardImpl(const GptModelInputs& inputs, bool w
     if (hidden_state_capture_publisher_) {
         hidden_state_capture_publisher_->beginForward();
     }
+    cp_mtp_last_hidden_states_ = torch::Tensor();
     holdInputsHostBuffers(inputs);
     const bool capture_hidden_states = shouldCaptureHiddenStates(inputs);
     const auto capture_input_ids     = capture_hidden_states ? inputs.combo_tokens : torch::Tensor();
@@ -1040,11 +1135,14 @@ GptModelOutputs PyWrappedModel::forwardImpl(const GptModelInputs& inputs, bool w
         }
         const bool graph_matches_call =
             graph_runner != nullptr && ((graph_runner->mtpDraftSteps() > 0) == whole_mtp_draft);
-        const bool can_run_graph = graph_matches_call && !capture_hidden_states && enable_cuda_graph_
-                                   && graph_runner != nullptr && graph_runner->canRun(py_model_inputs, graph_state);
+        const bool can_run_graph = graph_matches_call && moe_forward_allows_graph_ && !capture_hidden_states
+                                   && enable_cuda_graph_ && graph_runner->canRun(py_model_inputs, graph_state);
         if (whole_mtp_draft && !can_run_graph) {
             return {};  // no forward or KV-cache mutation; executor uses its original loop
         }
+        // The eager Python instance retains this wrapper's SEED/REUSE role and
+        // shares its request-local TopK buffer with the graph clones. Batches
+        // outside the captured buckets must use that same role eagerly.
         if (!capture_hidden_states && is_generation_prefill_runner && !can_run_graph) {
             generation_prefill_cuda_graph_status =
                 graph_state.generation_prefill_status == GenerationPrefillCudaGraphStatus::NOT_REQUESTED ?
@@ -1174,10 +1272,21 @@ GptModelOutputs PyWrappedModel::forwardImpl(const GptModelInputs& inputs, bool w
         if (device_props_.enable_prefill_cp && has_context_request) {
             if (!inputs.need_all_logits && !inputs.need_all_hidden_states) {
                 context_parallel_processor_->handleOutputsLastHidden(hidden_states, inputs, cp_params);
+                if (has_mtp_hidden_buffer_ && !has_py_mtp_last_hidden_getter_) {
+                    cp_mtp_last_hidden_states_ = hidden_states;
+                }
                 return with_generation_prefill_cuda_graph_status(
                     attach_model_outputs(forwardPostLayersLastHidden(hidden_states, inputs)));
             }
             size_t num_valid_tokens = context_parallel_processor_->handleOutputs(hidden_states, inputs, cp_params);
+            if (has_mtp_hidden_buffer_ && !has_py_mtp_last_hidden_getter_) {
+                // Prompt-logit requests restore all rows, but the following
+                // MTP step still needs this batch's per-request last rows.
+                buffer_holder_.hold_host(inputs.lm_output_indexes);
+                auto indexes =
+                    inputs.lm_output_indexes.to(hidden_states.options().dtype(torch::kLong), /*non_blocking=*/true);
+                cp_mtp_last_hidden_states_ = hidden_states.index_select(0, indexes);
+            }
             return with_generation_prefill_cuda_graph_status(
                 attach_model_outputs(callForwardPostLayers(hidden_states, inputs, true, num_valid_tokens)));
         }
@@ -1547,6 +1656,7 @@ void PyWrappedModel::holdInputsHostBuffers(const GptModelInputs& inputs) {
 
     buffer_holder_.hold_host(inputs.request_id);
     buffer_holder_.hold_host(inputs.request_pd_separation);
+    buffer_holder_.hold_host(inputs.request_deadline_ms);
     buffer_holder_.hold_host(inputs.cache_keys);
 }
 

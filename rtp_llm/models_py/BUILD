@@ -1,6 +1,11 @@
 load("@arch_config//:arch_select.bzl", "requirement", "triton_deps")
 load("@local_config_cuda//cuda:build_defs.bzl", "cuda_default_copts_without_arch")
 
+exports_files(
+    ["modules/factory/linear/fixed_m_linear.py"],
+    visibility = ["//rtp_llm/models_py/modules/factory/linear/test:__pkg__"],
+)
+
 py_library(
     name = "utils",
     srcs = glob([
@@ -199,6 +204,8 @@ py_library(
         ":kernels",
         ":tile_kernels_mhc",
         "//rtp_llm:warmup",
+        "//rtp_llm/models_py/kernel_tuning",
+        "//rtp_llm/resident_weights",
         "//rtp_llm/models_py/triton_kernels:triton_kernels",
         "//rtp_llm/models_py/distributed:deepep_wrapper",
         "//rtp_llm/models_py/distributed:moriep_wrapper",
@@ -336,6 +343,7 @@ py_library(
     ] + glob(["kernels/cuda/qsa/*.cu", "kernels/cuda/qsa/*.cuh"]),
     deps = [
         ":utils",
+        "//rtp_llm/resident_weights",
         "//rtp_llm:torch",
         "//rtp_llm/models_py/triton_kernels:common",
         "//rtp_llm/models_py/triton_kernels:fla",
@@ -425,4 +433,9 @@ filegroup(
         "kernels/ppu/**/*.py",
     ], exclude = ["**/test/**", "**/tests/**"]) + [":ppu_jit_sources", "//rtp_llm:models/deepseek_v4.py"],
     visibility = ["//visibility:public"],
+)
+
+exports_files(
+    ["model_desc/cp_mtp_hidden_handoff.py"],
+    visibility = ["//rtp_llm/models_py/model_desc/test:__pkg__"],
 )

@@ -4,7 +4,6 @@ import logging
 import os
 import random
 import socket
-import tempfile
 import time
 from contextlib import closing
 from pathlib import Path
@@ -60,11 +59,9 @@ class PortInUseError(Exception):
 
 
 class ExpiredLockFile:
-    """lock file with expiration info"""
+    """Port reservation held by flock; timestamps are diagnostic metadata."""
 
-    def __init__(
-        self, path: Path, port: int, ttl: int = 3600
-    ):  # 1 hour ttl by default, make it long enough to guarantee the lock is valid during whole lifecycle of the test
+    def __init__(self, path: Path, port: int, ttl: int = 3600):
         self.path = path
         self.port = port
         self.ttl = ttl
@@ -79,27 +76,30 @@ class ExpiredLockFile:
             "ttl": self.ttl,
         }
 
-        self.fd = open(self.path, "w")
+        self.fd = open(self.path, "a+")
         try:
             fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.fd.seek(0)
+            self.fd.truncate()
             json.dump(metadata, self.fd)
             self.fd.flush()
             return self
         except (IOError, OSError):
             self.fd.close()
+            self.fd = None
             raise PortInUseError(f"Port {self.port} is already been locked")
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         if self.fd:
             fcntl.flock(self.fd, fcntl.LOCK_UN)
             self.fd.close()
-            try:
-                self.path.unlink()
-            except OSError:
-                pass
+            self.fd = None
+            # Never unlink: a waiter may already have opened this inode.
+            # Process exit releases flock, so stale metadata cannot block reuse.
 
 
 DEFAULT_PORT_RANGE_START = 10000
+DEFAULT_PORT_LOCK_DIR = Path("/tmp") / f"rtp_llm_test_port_locks_{os.getuid()}"
 
 
 class PortManager:
@@ -107,8 +107,9 @@ class PortManager:
         self.start_port = start_port or get_random_start_port()
         self.port_range = (self.start_port, get_linux_random_port_range()[0])
         self.ttl = ttl
-        self.lock_dir = lock_dir or Path(tempfile.gettempdir()) / "test_port_locks"
-        self.lock_dir.mkdir(parents=True, exist_ok=True)
+        # Remote actions share host networking but have different TMPDIRs.
+        self.lock_dir = lock_dir or DEFAULT_PORT_LOCK_DIR
+        self.lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         logging.info(f"port_range: {self.port_range} lock: {self.lock_dir}")
 
     def cleanup_stale_locks(self):
@@ -136,14 +137,13 @@ class PortManager:
                 # fine, skip this one
                 continue
 
-    def get_consecutive_ports(self, num_ports: int = 1):
+    def get_consecutive_ports(self, num_ports: int = 1, extra_offsets=()):
         """get real consecutive ports by checking the file locks"""
-        # always clean the stale lock files before getting the real available ports
-        # try best to reuse all the available ports
-        self.cleanup_stale_locks()
-
         range_start, range_end = self.port_range
-        last_base_port = range_end - num_ports + 1
+        offsets = list(dict.fromkeys([*range(num_ports), *extra_offsets]))
+        if num_ports < 1 or any(offset < 0 for offset in offsets):
+            raise ValueError("Port count must be positive and offsets nonnegative")
+        last_base_port = range_end - max(offsets)
         candidate_base_ports = range(range_start, last_base_port)
         if range_start > DEFAULT_PORT_RANGE_START:
             candidate_base_ports = list(candidate_base_ports) + list(
@@ -153,7 +153,7 @@ class PortManager:
         for base_port in candidate_base_ports:
             locks = []
             try:
-                ports = list(range(base_port, base_port + num_ports))
+                ports = [base_port + offset for offset in offsets]
 
                 # try to validate all the pre-claimed ports
                 for port in ports:
@@ -167,7 +167,7 @@ class PortManager:
                         raise PortInUseError(f"Port {port} is in use")
 
                 logging.info(f"alloc ports: {base_port}-{base_port + num_ports}")
-                return ports, locks
+                return ports[:num_ports], locks
 
             except PortInUseError:
                 # release all the pre-claimed locks
@@ -195,7 +195,6 @@ class PortsContext:
     """
 
     def __init__(self, lock_dir: Path = None, num_ports: int = 1, ttl: int = 3600):
-        lock_dir = lock_dir or Path(tempfile.gettempdir()) / "test_port_locks"
         self.manager = PortManager(lock_dir, get_random_start_port(), ttl)
         self.num_ports = num_ports
         self.ports = None

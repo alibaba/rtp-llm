@@ -14,12 +14,14 @@
 
 namespace rtp_llm {
 
+/** Set blocking=false to defer the D2H wait; the caller must complete the copies before reading CPU outputs. */
 std::optional<PromptLogitsOutput> makePromptLogitsOutput(const torch::Tensor& request_logits,
                                                          const torch::Tensor& request_tokens,
                                                          int                  top_k,
                                                          int                  start,
                                                          int                  end,
-                                                         bool                 return_target_logprob);
+                                                         bool                 return_target_logprob,
+                                                         bool                 blocking = true);
 
 std::optional<ErrorInfo> collectStreamSamplerError(const std::vector<std::optional<ErrorInfo>>& processor_errors,
                                                    const torch::Tensor&                         success_cpu,
@@ -49,7 +51,12 @@ private:
                               const torch::Tensor& token_ids_cpu,
                               const torch::Tensor& success_cpu,
                               const torch::Tensor& custom_output_cpu,
-                              int                  custom_output_batch_idx) const;
+                              int                  custom_output_batch_idx,
+                              bool                 return_content_logprobs,
+                              int                  logprobs_batch_idx,
+                              const torch::Tensor& token_logprobs_cpu,
+                              const torch::Tensor& top_logprob_token_ids_cpu,
+                              const torch::Tensor& top_logprobs_cpu) const;
 
 private:
     std::vector<int64_t>                       output_vocab_ids_;

@@ -85,7 +85,9 @@ public:
                    bool                      use_spec_decoding            = false,
                    DSparkModelRole           dspark_model_role            = DSparkModelRole::NONE,
                    bool                      allow_cuda_graph             = true,
-                   bool                      track_cache_store_completion = false);
+                   bool                      track_cache_store_completion = false,
+                   bool                      enable_cache_store           = true,
+                   MtpIndexerRole            mtp_indexer_role             = MtpIndexerRole::NORMAL);
     ~PyWrappedModel();
 
     GptModelOutputs       forward(const GptModelInputs& inputs) override;
@@ -95,6 +97,9 @@ public:
     }
     GptModelOutputs            forwardMtpDraft(const GptModelInputs& inputs, int steps) override;
     void                       releaseBuffers() override;
+    py::object&           getPyModel() {
+        return py_model_;
+    }
     torch::Tensor              getMtpTargetHiddenStates(int64_t num_tokens) override;
     torch::Tensor              getMtpLastHiddenStates(int64_t num_tokens) override;
     bool                       hasMtpTargetHiddenBuffer() const override;
@@ -109,6 +114,8 @@ public:
     std::string                finishSpeculativeTargetCommit(bool commit) override;
     std::string                finalizeSpeculativeTargetCommit() override;
     std::optional<bool>        reduceSpeculativeTargetPrepareStatus(bool local_ok) override;
+    void                       loadMtpIndexerTopk(const torch::Tensor& topk) override;
+    torch::Tensor              snapshotMtpIndexerTopk(int64_t batch_size) override;
 
 private:
     friend struct test::PyWrappedModelTestPeer;
@@ -164,6 +171,8 @@ private:
 
     // Member variables (formerly inherited from GptModel)
     const rtp_llm::ExecProperties                   device_props_;
+    const bool                                      enable_prefill_cp_;
+    const MtpIndexerRole                            mtp_indexer_role_;
     const DSparkModelRole                           dspark_model_role_;
     const bool                                      track_cache_store_completion_;
     const bool                                      owns_py_model_;
@@ -173,6 +182,8 @@ private:
     const GptModelDescription                       description_;
     std::optional<rtp_llm::GroupedCacheLayerLayout> kv_cache_layer_layout_;
     std::shared_ptr<KVCacheManager>                 cache_manager_;  // For cache_store access
+    torch::Tensor                                   cp_mtp_last_hidden_states_;
+    bool                                            has_py_mtp_last_hidden_getter_ = false;
     torch::Tensor                                   residual_scale_fp32_;
     torch::Tensor                                   residual_scale_;
     TensorHolder                                    buffer_holder_;
@@ -193,6 +204,9 @@ private:
     bool has_mtp_hidden_buffer_{false};
     bool has_speculative_target_commit_hooks_{false};
     bool has_speculative_target_status_reducer_{false};
+    bool supports_micro_batch_{false};
+    bool synchronize_moe_forward_{false};
+    bool moe_forward_allows_graph_{true};
     bool check_nan_{false};
     // Keep BF16 LM-head outputs in BF16 through TP communication. The public
     // logits returned to samplers remain FP32. Read once before graph capture.
@@ -231,7 +245,9 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                                       bool                      use_spec_decoding,
                                       DSparkModelRole           dspark_model_role,
                                       bool                      allow_cuda_graph,
-                                      bool                      track_cache_store_completion):
+                                      bool                      track_cache_store_completion,
+                                      bool                      enable_cache_store,
+                                      MtpIndexerRole            mtp_indexer_role):
     device_props_(buildExecProperties(params.parallelism_config)),
     // Every prefill-shaped forward of a CP-enabled model goes through the
     // standard split/gather path — including the DSpARK draft commit, whose
@@ -240,6 +256,8 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     // non-causal propose block never reaches a CP-enabled model: proposals
     // run only on decode roles, where prefill CP is off (colocated CP is
     // rejected at executor construction).
+    enable_prefill_cp_(device_props_.enable_prefill_cp),
+    mtp_indexer_role_(mtp_indexer_role),
     dspark_model_role_(dspark_model_role),
     track_cache_store_completion_(track_cache_store_completion),
     owns_py_model_(params.owns_py_model),
@@ -404,6 +422,9 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     if (params.kv_cache_layer_layout.has_value()) {
         // The layout carries the published per-group specs, including page geometry.
         init_resources.kv_cache.emplace(params.kv_cache_layer_layout.value());
+        if (cache_manager_ && !params.mtp_cache_config_index.has_value()) {
+            init_resources.kv_cache->setLinearReplayByTag(cache_manager_->linearReplayByTag());
+        }
     }
     init_resources.is_speculative         = (params.sp_config.type != SP_TYPE_NONE);
     init_resources.is_decode_role         = (params.parallelism_config.role_type == RoleType::DECODE);
@@ -453,6 +474,16 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                                 "speculative target transactions require a CPU TP status reducer");
     }
 
+    supports_micro_batch_ = py::hasattr(py_model_, "forward_micro_batch");
+    synchronize_moe_forward_ =
+        params.sp_config.type == SP_TYPE_NONE && params.parallelism_config.role_type == RoleType::PDFUSION
+        && params.parallelism_config.dp_size > 1 && py::hasattr(py_model_, "prepare_moe_forward");
+    if (mtp_indexer_role_ != MtpIndexerRole::NORMAL) {
+        RTP_LLM_CHECK_WITH_INFO(enable_cuda_graph_ && dspark_model_role_ == DSparkModelRole::NONE,
+                                "MTP index sharing requires a fixed ordinary CUDA graph wrapper");
+        RTP_LLM_CHECK(py::hasattr(py_model_, "set_mtp_indexer_role"));
+        py_model_.attr("set_mtp_indexer_role")(static_cast<int>(mtp_indexer_role_));
+    }
     auto py_initialize_method = py_model_.attr("initialize");
     try {
         py_init_result = py_initialize_method(init_resources);
@@ -506,13 +537,26 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
             RTP_LLM_CHECK_WITH_INFO(width > 0, "DSpARK CUDA graph input hidden width must be positive, got %ld", width);
             graph_params.input_hidden_size = static_cast<size_t>(width);
         }
-        graph_params.model_data_type            = dtype;
-        graph_params.max_context_batch_size     = params.concurrency_config.concurrency_limit;
+        graph_params.model_data_type = dtype;
+        // The decode scheduler caps decode batches at
+        // min(concurrency_limit, max_generate_batch_size); converge the capture
+        // side to the same bound. Decode-role DSV4 models size their MoE
+        // per-rank capacity from the (smaller) override, so capturing buckets
+        // at the raw concurrency limit makes the eager probe forward exceed
+        // max_tokens_per_rank and abort engine startup.
+        graph_params.max_context_batch_size     = std::min<size_t>(
+            static_cast<size_t>(std::max(params.concurrency_config.concurrency_limit, 1)),
+            static_cast<size_t>(std::max(params.runtime_config.max_generate_batch_size, int64_t(1))));
         graph_params.prefill_capture_seq_lens   = params.hw_kernel_config.prefill_capture_seq_lens;
         graph_params.decode_capture_batch_sizes = params.hw_kernel_config.decode_capture_batch_sizes;
         if (params.kv_cache_layer_layout.has_value()) {
             RTP_LLM_CHECK_WITH_INFO(cache_manager_ != nullptr, "cache-backed CUDA graph requires a cache manager");
             graph_params.kv_cache_group_tags = params.kv_cache_layer_layout->topology().groupTags();
+        }
+        if (cache_manager_ && cache_manager_->cacheConfig().linear_replay.enabled()) {
+            graph_params.linear_replay_group_count = static_cast<int>(graph_params.kv_cache_group_tags.size());
+            RTP_LLM_CHECK_WITH_INFO(graph_params.linear_replay_group_count > 0,
+                                    "LINEAR replay CUDA graph requires cache group tags");
         }
         // Most models transport explicit positions only for MRoPE. A model
         // that consumes those positions with Base RoPE (Qwen4 MTP's indexer)
@@ -581,6 +625,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
             std::make_unique<CudaGraphRunner>(graph_params, py_instance, forward_method, params.metrics_reporter);
         const char* mtp_loop_env = std::getenv("RTP_LLM_MTP_DRAFT_LOOP_GRAPH");
         if (mtp_loop_env && std::string(mtp_loop_env) == "1" && params.model_id == 1
+            && mtp_indexer_role_ == MtpIndexerRole::NORMAL
             && graph_params.role == CudaGraphRole::DECODE && params.sp_config.gen_num_per_cycle > 1 && !check_nan_
             && py::hasattr(py_instance, "prepare_mtp_draft_graph_step")) {
             graph_runner->configureMtpDraftLoop(
@@ -619,6 +664,9 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
             // each EP/TP rank. Synchronize immediately before capture so every
             // rank enters graph-held collectives in the same order.
             syncCudaGraphCaptureRanks(params.parallelism_config, "after_initialize_before_initCapture");
+            if (mtp_indexer_role_ != MtpIndexerRole::NORMAL) {
+                py_model_.attr("set_mtp_indexer_role")(static_cast<int>(mtp_indexer_role_));
+            }
             graph_runner_.reset(CudaGraphRunner::initializeCapture(std::move(graph_runner)));
         } catch (const py::error_already_set& e) {
             RTP_LLM_LOG_ERROR("Python model initialize failed (cuda_graph branch):\n%s", e.what());
@@ -739,15 +787,19 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         throw std::runtime_error("PyWrappedModel constructor: Python model initialization failed.");
     }
 
-    cache_store_async_writer_ =
-        std::make_shared<CacheStoreAsyncWriter>(static_cast<int>(params.parallelism_config.local_rank),
-                                                cache_manager_,
-                                                model_id_,
-                                                params.mtp_cache_config_index);
+    if (enable_cache_store) {
+        cache_store_async_writer_ =
+            std::make_shared<CacheStoreAsyncWriter>(static_cast<int>(params.parallelism_config.local_rank),
+                                                    cache_manager_,
+                                                    model_id_,
+                                                    params.mtp_cache_config_index);
+    }
 
     if (py::hasattr(py_model_, "has_mtp_hidden_buffer")) {
         has_mtp_hidden_buffer_ = py_model_.attr("has_mtp_hidden_buffer")().cast<bool>();
     }
+
+    has_py_mtp_last_hidden_getter_ = py::hasattr(py_model_, "get_mtp_last_hidden_states");
 
     // Speculative prefill CP needs every target rank to retain the complete
     // rank-local hidden sequence for the following draft prefill. The normal
@@ -755,6 +807,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     // configuration while initializing the target model if that hand-off is
     // unavailable.
     if (device_props_.enable_prefill_cp && use_spec_decoding_ && !hasMtpTargetHiddenBuffer()) {
+        RTP_LLM_LOG_ERROR("speculative prefill CP target is missing rank-local MTP hidden handoff");
         throw std::runtime_error(
             "speculative prefill CP requires the target model to provide a rank-local MTP hidden buffer");
     }

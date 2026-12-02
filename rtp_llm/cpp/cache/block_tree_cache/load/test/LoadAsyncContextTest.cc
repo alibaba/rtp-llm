@@ -1,4 +1,6 @@
+#include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/load/LoadOperation.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -7,12 +9,14 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 #include <gtest/gtest.h>
 
 #include "rtp_llm/cpp/cache/MHAKVCacheSpec.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/test/BoundedThreadTestUtils.h"
 
 namespace rtp_llm {
 namespace {
@@ -51,7 +55,7 @@ public:
     bool start() override {
         return true;
     }
-    bool submit(Task task) override {
+    bool submit(Task task, BlockTreeTaskClass = BlockTreeTaskClass::BACKGROUND) override {
         std::lock_guard<std::mutex> lock(mutex_);
         tasks_.push_back(std::move(task));
         return true;
@@ -91,7 +95,8 @@ private:
 
 class ManualBackend: public StorageBackend {
 public:
-    ManualBackend(): ManualBackend(std::make_shared<ManualExecutor>()) {}
+    explicit ManualBackend(std::chrono::milliseconds timeout = std::chrono::seconds(10)):
+        ManualBackend(std::make_shared<ManualExecutor>(), timeout) {}
 
     ~ManualBackend() override {
         shutdown();
@@ -134,6 +139,12 @@ public:
     const std::shared_ptr<TestMatchMeta>& readMatchMeta() const {
         return read_match_meta_;
     }
+    TransferTask::Clock::time_point matchDeadline() const {
+        return match_deadline_;
+    }
+    TransferTask::Clock::time_point readDeadline() const {
+        return read_deadline_;
+    }
 
 protected:
     bool initImpl() override {
@@ -146,18 +157,20 @@ protected:
         }
         match_keys_         = *request.keys;
         match_local_blocks_ = request.local_matched_blocks_num;
+        match_deadline_     = request.transfer_task->deadline();
         return pending_match_;
     }
     void readImpl(const StorageRequest& request, const std::shared_ptr<StorageBackendMatchMeta>& match_meta) override {
         if (timeout_read_) {
             timeout_read_ = false;
-            throw StorageOperationTimeout("read timed out", StorageQuarantineReason::SDK_TIMEOUT);
+            throw StorageOperationTimeout("read timed out", StorageQuarantineReason::RPC_TIMEOUT);
         }
         if (fail_read_) {
             fail_read_ = false;
             throw std::runtime_error("read failed");
         }
         read_match_meta_ = std::dynamic_pointer_cast<TestMatchMeta>(match_meta);
+        read_deadline_   = request.transfer_task->deadline();
         read_keys_       = *request.keys;
         for (const auto& key_handles : request.handles) {
             read_handle_counts_.push_back(key_handles.size());
@@ -171,8 +184,8 @@ protected:
     void writeImpl(const StorageRequest&) override {}
 
 private:
-    explicit ManualBackend(std::shared_ptr<ManualExecutor> executor):
-        StorageBackend(executor), executor_(std::move(executor)) {}
+    ManualBackend(std::shared_ptr<ManualExecutor> executor, std::chrono::milliseconds timeout):
+        StorageBackend(executor, nullptr, -1, timeout), executor_(std::move(executor)) {}
 
     std::shared_ptr<ManualExecutor>       executor_;
     StorageMatchResult                    pending_match_;
@@ -182,6 +195,8 @@ private:
     std::vector<size_t>                   read_handle_counts_;
     std::vector<std::vector<std::string>> read_group_tags_;
     std::shared_ptr<TestMatchMeta>        read_match_meta_;
+    TransferTask::Clock::time_point       match_deadline_;
+    TransferTask::Clock::time_point       read_deadline_;
     bool                                  fail_match_{false};
     bool                                  fail_read_{false};
     bool                                  timeout_read_{false};
@@ -251,8 +266,8 @@ TEST(LoadAsyncContextTest, EmptyStorageMatchStillRunsDeferredAllocationAndCommit
     auto   backend     = std::make_shared<ManualBackend>();
     auto   pool        = std::make_shared<TestBlockPool>();
     initBackend(*backend, pool);
-    auto context = coordinator->create({}, {}, 0, backend, makeRequest(1));
-    ASSERT_TRUE(coordinator->registerContext(context));
+    auto context = coordinator->create({}, {}, {}, 0, 0, 0, {}, backend, makeRequest(1));
+    ASSERT_NE(context, nullptr);
     size_t callbacks = 0;
     context->setMatchCallback([&](LoadAsyncContext& current, size_t matched) {
         ++callbacks;
@@ -277,8 +292,8 @@ TEST(LoadAsyncContextTest, OnDoneRunsOnceWhenCommittedTransferCompletes) {
     auto               coordinator = makeCoordinator(commits, aborts);
     TransferDescriptor descriptor;
     descriptor.source_tier = Tier::HOST;
-    auto context           = coordinator->create({descriptor}, {false}, 1);
-    ASSERT_TRUE(coordinator->registerContext(context));
+    auto context           = coordinator->create({descriptor}, {false}, {}, 1);
+    ASSERT_NE(context, nullptr);
 
     size_t callback_count = 0;
     context->onDone([&](ErrorInfo error) {
@@ -288,12 +303,81 @@ TEST(LoadAsyncContextTest, OnDoneRunsOnceWhenCommittedTransferCompletes) {
 
     ASSERT_TRUE(context->commit());
     EXPECT_FALSE(context->done());
+    EXPECT_EQ(context->completionTimeUs(), 0);
     EXPECT_TRUE(context->completeTransfers(1, true));
     EXPECT_TRUE(context->done());
+    EXPECT_GT(context->completionTimeUs(), 0);
     EXPECT_EQ(callback_count, 1u);
     EXPECT_EQ(commits, 1u);
     EXPECT_EQ(aborts, 0u);
     coordinator->shutdown();
+}
+
+TEST(LoadAsyncContextTest, ThrowingDoneCallbacksDoNotInterruptOtherSubscribers) {
+    for (bool success : {false, true}) {
+        SCOPED_TRACE(success);
+        size_t             commits     = 0;
+        size_t             aborts      = 0;
+        auto               coordinator = makeCoordinator(commits, aborts);
+        TransferDescriptor descriptor;
+        descriptor.source_tier = Tier::HOST;
+        auto context           = coordinator->create({descriptor}, {false}, {}, 1);
+        ASSERT_NE(context, nullptr);
+        size_t notifications = 0;
+        auto   observe       = [&](ErrorInfo error) {
+            EXPECT_EQ(error.ok(), success);
+            EXPECT_TRUE(context->done());
+            ++notifications;
+        };
+        auto throw_exception = [](ErrorInfo) { throw std::runtime_error("onDone failed"); };
+        auto throw_unknown   = [](ErrorInfo) { throw 1; };
+        context->onDone(throw_exception);
+        context->onDone(observe);
+        context->onDone(throw_unknown);
+        context->onDone(observe);
+        ASSERT_TRUE(context->commit());
+        EXPECT_NO_THROW(EXPECT_TRUE(context->completeTransfers(1, success)));
+        EXPECT_EQ(notifications, 2u);
+        EXPECT_NO_THROW(context->onDone(throw_exception));
+        EXPECT_NO_THROW(context->onDone(throw_unknown));
+        context->onDone(observe);
+        EXPECT_EQ(notifications, 3u);
+        EXPECT_EQ(context->success(), success);
+        coordinator->shutdown();
+    }
+}
+
+TEST(LoadAsyncContextTest, EmptyAndDeviceOnlyContextsHaveNoNewLoads) {
+    auto coordinator = std::make_shared<LoadContextCoordinator>([](const auto&) { return true; }, [](auto&) {});
+    auto empty       = coordinator->create({}, {}, {}, 0);
+    EXPECT_TRUE(empty->newLoadIndices().empty());
+    TransferDescriptor device_desc;
+    device_desc.source_tier = Tier::DEVICE;
+    auto device_only        = coordinator->create({device_desc}, {false}, {}, 1, 1, 1);
+    EXPECT_TRUE(device_only->newLoadIndices().empty());
+}
+
+TEST(LoadAsyncContextTest, NewLoadIndicesExcludeJoinedLoadsAndSurviveTheirCompletion) {
+    auto coordinator = std::make_shared<LoadContextCoordinator>([](const auto&) { return true; }, [](auto&) {});
+    auto joined      = block_tree_cache_test::makeLoadOperationForTest();
+    TransferDescriptor device_desc;
+    device_desc.source_tier = Tier::DEVICE;
+    auto context            = coordinator->create({device_desc,
+                                                   joined->descriptor(),
+                                                   TransferDescriptor::hostToDevice(0, 2, {}),
+                                                   TransferDescriptor::diskToDevice(0, 3, {})},
+                                                  {false, true, false, false},
+                                                  {nullptr, joined},
+                                       4,
+                                       1,
+                                       3);
+    EXPECT_EQ(context->newLoadIndices(), (std::vector<size_t>{2, 3}));
+    auto join_only = coordinator->create({joined->descriptor()}, {true}, {joined}, 1);
+    EXPECT_TRUE(join_only->newLoadIndices().empty());
+    joined->complete(true);
+    context->setTargetBlocks(2, {4});
+    EXPECT_EQ(context->newLoadIndices(), (std::vector<size_t>{2, 3}));
+    EXPECT_FALSE(context->done());
 }
 
 TEST(LoadAsyncContextTest, JoinWaitCompletesOnLastJoinedDependency) {
@@ -303,21 +387,16 @@ TEST(LoadAsyncContextTest, JoinWaitCompletesOnLastJoinedDependency) {
     TransferDescriptor                      first;
     first.source_tier = Tier::HOST;
     TransferDescriptor second;
-    second.source_tier                        = Tier::HOST;
-    std::shared_ptr<LoadAsyncContext> context = coordinator->create({first, second}, {true, true}, 1);
+    second.source_tier = Tier::HOST;
+    auto first_load    = block_tree_cache_test::makeLoadOperationForTest(first.source_tier, 1);
+    auto second_load   = block_tree_cache_test::makeLoadOperationForTest(second.source_tier, 2);
+    auto context       = coordinator->create({first, second}, {true, true}, {first_load, second_load}, 1);
     ASSERT_NE(context, nullptr);
-    ASSERT_TRUE(coordinator->registerContext(context));
-    context->startJoinWait(1);
     ASSERT_TRUE(context->commit());
 
-    bool    join_completed       = false;
-    int64_t join_wait_latency_us = 0;
-    ASSERT_TRUE(context->completeJoinedOne(true, join_completed, join_wait_latency_us));
-    EXPECT_FALSE(join_completed);
-    EXPECT_EQ(join_wait_latency_us, 0);
-    ASSERT_TRUE(context->completeJoinedOne(true, join_completed, join_wait_latency_us));
-    EXPECT_TRUE(join_completed);
-    EXPECT_GT(join_wait_latency_us, 0);
+    first_load->complete(true);
+    EXPECT_FALSE(context->done());
+    second_load->complete(true);
     EXPECT_TRUE(context->success());
     coordinator->shutdown();
 }
@@ -337,8 +416,8 @@ TEST(LoadAsyncContextTest, SettlementBarrierDefersTerminalNotificationUntilSettl
         [](LoadAsyncContext&) {});
     TransferDescriptor descriptor;
     descriptor.source_tier = Tier::HOST;
-    auto context           = coordinator->create({descriptor}, {false}, 1);
-    ASSERT_TRUE(coordinator->registerContext(context));
+    auto context           = coordinator->create({descriptor}, {false}, {}, 1);
+    ASSERT_NE(context, nullptr);
     context->onDone([&](ErrorInfo error) {
         EXPECT_TRUE(error.ok());
         ++callback_count;
@@ -361,6 +440,42 @@ TEST(LoadAsyncContextTest, SettlementBarrierDefersTerminalNotificationUntilSettl
     coordinator->shutdown();
 }
 
+TEST(LoadAsyncContextTest, CompletionBeforeSettlementRegistrationWaitsForCommit) {
+    for (bool success : {false, true}) {
+        SCOPED_TRACE(success);
+        size_t ready_count    = 0;
+        size_t callback_count = 0;
+        auto   coordinator    = std::make_shared<LoadContextCoordinator>(
+            [&](const std::shared_ptr<LoadAsyncContext>& context) {
+                EXPECT_TRUE(context->completeTransfers(1, success));
+                EXPECT_FALSE(context->done());
+                EXPECT_EQ(callback_count, 0u);
+                context->setSettlementReadyCallback([&](const auto& ready) {
+                    ++ready_count;
+                    EXPECT_TRUE(ready->settle(success));
+                });
+                EXPECT_EQ(ready_count, 0u);
+                return true;
+            },
+            [](LoadAsyncContext&) {});
+        TransferDescriptor descriptor;
+        descriptor.source_tier = Tier::HOST;
+        auto context           = coordinator->create({descriptor}, {false}, {}, 1);
+        context->onDone([&](ErrorInfo error) {
+            EXPECT_EQ(error.ok(), success);
+            ++callback_count;
+        });
+
+        ASSERT_TRUE(context->commit());
+        EXPECT_TRUE(context->done());
+        EXPECT_EQ(context->success(), success);
+        EXPECT_EQ(ready_count, 1u);
+        EXPECT_EQ(callback_count, 1u);
+        EXPECT_FALSE(context->settle(success));
+        coordinator->shutdown();
+    }
+}
+
 TEST(LoadAsyncContextTest, BatchTransferCompletionReachesSettlementBarrierOnce) {
     size_t ready_count = 0;
     auto   coordinator = std::make_shared<LoadContextCoordinator>(
@@ -373,8 +488,8 @@ TEST(LoadAsyncContextTest, BatchTransferCompletionReachesSettlementBarrierOnce) 
     first.source_tier = Tier::HOST;
     TransferDescriptor second;
     second.source_tier = Tier::DISK;
-    auto context       = coordinator->create({first, second}, {false, false}, 1);
-    ASSERT_TRUE(coordinator->registerContext(context));
+    auto context       = coordinator->create({first, second}, {false, false}, {}, 1);
+    ASSERT_NE(context, nullptr);
 
     ASSERT_TRUE(context->commit());
     EXPECT_FALSE(context->completeTransfers(3, true));
@@ -390,31 +505,41 @@ TEST(LoadAsyncContextTest, BatchTransferCompletionReachesSettlementBarrierOnce) 
     coordinator->shutdown();
 }
 
-TEST(LoadAsyncContextTest, BackendMatchFailureAbortsWithoutRunningAllocatorCallback) {
+TEST(LoadAsyncContextTest, BackendMatchFailureRunsDeferredAllocationAndKeepsLocalPrefix) {
     size_t commits     = 0;
     size_t aborts      = 0;
     auto   coordinator = makeCoordinator(commits, aborts);
     auto   backend     = std::make_shared<ManualBackend>();
     auto   pool        = std::make_shared<TestBlockPool>();
     initBackend(*backend, pool);
-    auto context = coordinator->create({}, {}, 0, backend, makeRequest(1));
-    ASSERT_TRUE(coordinator->registerContext(context));
+    TransferDescriptor local;
+    local.source_tier                = Tier::HOST;
+    auto request                     = makeRequest(2);
+    request.local_matched_blocks_num = 1;
+    auto context = coordinator->create({local}, {false}, {}, 1, 0, 0, {}, backend, std::move(request));
+    ASSERT_NE(context, nullptr);
     size_t callbacks = 0;
-    context->setMatchCallback([&](LoadAsyncContext&, size_t) {
+    context->setMatchCallback([&](LoadAsyncContext& current, size_t matched) {
         ++callbacks;
-        return true;
+        EXPECT_EQ(matched, 1u);
+        return current.commit();
     });
 
     backend->failNextMatch();
     context->startBackendMatch();
-    backend->completeMatch(1);
+    backend->completeMatch(2);
 
+    EXPECT_FALSE(backend->readPending());
+    EXPECT_FALSE(context->done());
+    EXPECT_TRUE(context->completeTransfers(1, true, Tier::HOST));
     EXPECT_TRUE(context->done());
-    EXPECT_FALSE(context->success());
-    EXPECT_EQ(context->mallocStatus(), MallocStatus::INTERNAL_ERROR);
-    EXPECT_EQ(callbacks, 0u);
-    EXPECT_EQ(commits, 0u);
-    EXPECT_EQ(aborts, 1u);
+    EXPECT_TRUE(context->success());
+    EXPECT_TRUE(context->errorInfo().ok());
+    EXPECT_EQ(context->mallocStatus(), MallocStatus::NONE);
+    EXPECT_EQ(context->matchedBlocks(), 1u);
+    EXPECT_EQ(callbacks, 1u);
+    EXPECT_EQ(commits, 1u);
+    EXPECT_EQ(aborts, 0u);
     coordinator->shutdown();
 }
 
@@ -425,8 +550,8 @@ TEST(LoadAsyncContextTest, AllocatorCallbackPreservesRetryableCapacityStatus) {
     auto   backend     = std::make_shared<ManualBackend>();
     auto   pool        = std::make_shared<TestBlockPool>();
     initBackend(*backend, pool);
-    auto context = coordinator->create({}, {}, 0, backend, makeRequest(1));
-    ASSERT_TRUE(coordinator->registerContext(context));
+    auto context = coordinator->create({}, {}, {}, 0, 0, 0, {}, backend, makeRequest(1));
+    ASSERT_NE(context, nullptr);
     context->setMatchCallback(
         [](LoadAsyncContext&, size_t) { return LoadMatchResult{false, MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED}; });
 
@@ -441,19 +566,39 @@ TEST(LoadAsyncContextTest, AllocatorCallbackPreservesRetryableCapacityStatus) {
     coordinator->shutdown();
 }
 
-TEST(LoadAsyncContextTest, CoordinatorCommitFailurePublishesInternalStatusBeforeTerminalState) {
-    size_t aborts      = 0;
-    auto   coordinator = std::make_shared<LoadContextCoordinator>(
-        [](const std::shared_ptr<LoadAsyncContext>&) { return false; }, [&](LoadAsyncContext&) { ++aborts; });
-    auto context = coordinator->create({}, {}, 0);
-    ASSERT_TRUE(coordinator->registerContext(context));
+TEST(LoadAsyncContextTest, CommitFailureNotifiesWithoutCallingAbort) {
+    size_t aborts        = 0;
+    size_t notifications = 0;
+    auto   coordinator   = std::make_shared<LoadContextCoordinator>(
+        [](const std::shared_ptr<LoadAsyncContext>& context) {
+            context->setSettlementReadyCallback([context](const auto&) {
+                ADD_FAILURE() << "failed commit must not settle context " << context->contextId();
+            });
+            return false;
+        },
+        [&](LoadAsyncContext& context) {
+            EXPECT_FALSE(context.done());
+            ++aborts;
+        });
+    auto                            context = coordinator->create({}, {}, {}, 0);
+    std::weak_ptr<LoadAsyncContext> weak    = context;
+    context->onDone([&](ErrorInfo error) {
+        EXPECT_EQ(aborts, 0u);
+        EXPECT_FALSE(error.ok());
+        EXPECT_EQ(context->mallocStatus(), MallocStatus::INTERNAL_ERROR);
+        ++notifications;
+    });
 
     EXPECT_FALSE(context->commit());
     EXPECT_TRUE(context->done());
     EXPECT_FALSE(context->success());
-    EXPECT_EQ(context->mallocStatus(), MallocStatus::INTERNAL_ERROR);
+    EXPECT_FALSE(context->abortPending());
     EXPECT_EQ(aborts, 0u);
+    EXPECT_EQ(notifications, 1u);
+    context.reset();
+    EXPECT_TRUE(weak.expired());
     coordinator->shutdown();
+    EXPECT_EQ(aborts, 0u);
 }
 
 TEST(LoadAsyncContextTest, ConcurrentCommitRunsCoordinatorCallbackOnceAndKeepsWinnerState) {
@@ -481,9 +626,10 @@ TEST(LoadAsyncContextTest, ConcurrentCommitRunsCoordinatorCallbackOnceAndKeepsWi
                              /*path_index=*/0,
                              Tier::HOST,
                              Tier::DEVICE,
-                             BlockIndicesType{1});
-    std::shared_ptr<LoadAsyncContext> context = coordinator->create(std::move(descriptors), {false}, 1);
-    ASSERT_TRUE(coordinator->registerContext(context));
+                             BlockIndicesType{1},
+                             /*initial_owner=*/false);
+    std::shared_ptr<LoadAsyncContext> context = coordinator->create(std::move(descriptors), {false}, {}, 1);
+    ASSERT_NE(context, nullptr);
 
     std::future<bool> winner;
     std::future<bool> loser;
@@ -530,9 +676,10 @@ TEST(LoadAsyncContextTest, ImmediateTransferFailureAfterSuccessfulCommitKeepsFal
                              /*path_index=*/0,
                              Tier::HOST,
                              Tier::DEVICE,
-                             BlockIndicesType{1});
-    auto context = coordinator->create(std::move(descriptors), {false}, 1);
-    ASSERT_TRUE(coordinator->registerContext(context));
+                             BlockIndicesType{1},
+                             /*initial_owner=*/false);
+    auto context = coordinator->create(std::move(descriptors), {false}, {}, 1);
+    ASSERT_NE(context, nullptr);
 
     EXPECT_TRUE(context->commit());
     EXPECT_TRUE(context->done());
@@ -551,9 +698,9 @@ TEST(LoadAsyncContextTest, BackendMatchClipsInvalidPrefixBeforeMaterialization) 
     auto   block       = pool->malloc().value();
     pool->incRef(block);
     initBackend(*backend, pool);
-    auto context = coordinator->create({}, {}, 0, backend, makeRequest(3));
-    ASSERT_TRUE(coordinator->registerContext(context));
-    context->setValidPrefix([](size_t blocks) { return blocks <= 1 || blocks >= 4; });
+    auto context = coordinator->create(
+        {}, {}, {}, 0, 0, 0, [](size_t blocks) { return blocks <= 1 || blocks >= 4; }, backend, makeRequest(3));
+    ASSERT_NE(context, nullptr);
     context->setMatchCallback([&](LoadAsyncContext& current, size_t matched) {
         EXPECT_EQ(matched, 1u);
         EXPECT_EQ(current.backendHandles().size(), 1u);
@@ -581,8 +728,8 @@ TEST(LoadAsyncContextTest, BackendReadFailureMarksCommittedContextFailedAndRelea
     auto   block       = pool->malloc().value();
     pool->incRef(block);
     initBackend(*backend, pool);
-    auto context = coordinator->create({}, {}, 0, backend, makeRequest(1));
-    ASSERT_TRUE(coordinator->registerContext(context));
+    auto context = coordinator->create({}, {}, {}, 0, 0, 0, {}, backend, makeRequest(1));
+    ASSERT_NE(context, nullptr);
     context->setMatchCallback([&](LoadAsyncContext& current, size_t) {
         current.setBackendTargetBlock(0, 0, block);
         return current.commit();
@@ -618,8 +765,8 @@ TEST(LoadAsyncContextTest, BackendTimeoutSurvivesLocalTransferFailureAndSettleme
         initBackend(*backend, pool);
         TransferDescriptor local;
         local.source_tier = Tier::HOST;
-        auto context      = coordinator->create({local}, {false}, 0, backend, makeRequest(1));
-        ASSERT_TRUE(coordinator->registerContext(context));
+        auto context      = coordinator->create({local}, {false}, {}, 0, 0, 0, {}, backend, makeRequest(1));
+        ASSERT_NE(context, nullptr);
         context->setMatchCallback([&](LoadAsyncContext& current, size_t) {
             current.setBackendTargetBlock(0, 0, block);
             return current.commit();
@@ -678,8 +825,8 @@ TEST(LoadAsyncContextTest, DuplicateHandleTagIsRejectedBeforeMatch) {
     initBackend(*backend, pool);
     StorageRequest request{std::make_shared<CacheKeysType>(CacheKeysType{1, 2}),
                            {{{"group_0", NULL_BLOCK_IDX}, {"group_0", NULL_BLOCK_IDX}}, {{"group_0", NULL_BLOCK_IDX}}}};
-    auto           context = coordinator->create({}, {}, 0, backend, std::move(request));
-    ASSERT_TRUE(coordinator->registerContext(context));
+    auto           context = coordinator->create({}, {}, {}, 0, 0, 0, {}, backend, std::move(request));
+    ASSERT_NE(context, nullptr);
     context->setMatchCallback([&](LoadAsyncContext& current, size_t matched) {
         EXPECT_EQ(matched, 1u);
         EXPECT_EQ(current.backendHandles().size(), 1u);
@@ -721,8 +868,8 @@ TEST(LoadAsyncContextTest, MatchedKeysKeepReuseShapeAndForwardDerivedMatchMeta) 
     for (auto& handles : request.handles) {
         handles = {{"group_0", NULL_BLOCK_IDX}, {"group_1", NULL_BLOCK_IDX}, {"group_2", NULL_BLOCK_IDX}};
     }
-    auto context = coordinator->create({}, {}, 0, backend, std::move(request));
-    ASSERT_TRUE(coordinator->registerContext(context));
+    auto context = coordinator->create({}, {}, {}, 0, 0, 0, {}, backend, std::move(request));
+    ASSERT_NE(context, nullptr);
     context->setMatchCallback([&](LoadAsyncContext& current, size_t matched) {
         EXPECT_EQ(matched, 4u);
         const auto& handles = current.backendHandles();
@@ -776,8 +923,8 @@ TEST(LoadAsyncContextTest, FullKeyMatchKeepsLocalPrefixVisibleAndReadsOnlyRemote
     StorageRequest request{std::make_shared<CacheKeysType>(CacheKeysType{10, 20, 30, 40}),
                            std::vector<std::vector<StorageBlockHandle>>(4, {{"group_0", NULL_BLOCK_IDX}}),
                            /*local_matched_blocks_num=*/2};
-    auto           context = coordinator->create({}, {}, 2, backend, std::move(request));
-    ASSERT_TRUE(coordinator->registerContext(context));
+    auto           context = coordinator->create({}, {}, {}, 2, 0, 0, {}, backend, std::move(request));
+    ASSERT_NE(context, nullptr);
     context->setMatchCallback([&](LoadAsyncContext& current, size_t matched) {
         EXPECT_EQ(matched, 4u);
         const auto& handles = current.backendHandles();
@@ -820,8 +967,8 @@ TEST(LoadAsyncContextTest, LocalAndStorageReadsMustBothComplete) {
 
     TransferDescriptor local;
     local.source_tier = Tier::HOST;
-    auto context      = coordinator->create({local}, {false}, 0, backend, makeRequest(1));
-    ASSERT_TRUE(coordinator->registerContext(context));
+    auto context      = coordinator->create({local}, {false}, {}, 0, 0, 0, {}, backend, makeRequest(1));
+    ASSERT_NE(context, nullptr);
     context->setMatchCallback([&](LoadAsyncContext& current, size_t matched) {
         EXPECT_EQ(matched, 1u);
         current.setBackendTargetBlock(0, 0, block);
@@ -843,6 +990,134 @@ TEST(LoadAsyncContextTest, LocalAndStorageReadsMustBothComplete) {
     coordinator->shutdown();
 }
 
+TEST(LoadAsyncContextTest, QueuedMatchExpirationSkipsAllocationAndNotifiesOnce) {
+    size_t commits     = 0;
+    size_t aborts      = 0;
+    auto   coordinator = makeCoordinator(commits, aborts);
+    auto   backend     = std::make_shared<ManualBackend>(std::chrono::milliseconds(100));
+    auto   pool        = std::make_shared<TestBlockPool>();
+    initBackend(*backend, pool);
+    auto context = coordinator->create({}, {}, {}, 0, 0, 0, {}, backend, makeRequest(1));
+    ASSERT_NE(context, nullptr);
+    size_t allocations = 0;
+    context->setMatchCallback([&](LoadAsyncContext&, size_t) {
+        ++allocations;
+        return true;
+    });
+    size_t notifications = 0;
+    context->onDone([&](ErrorInfo error) {
+        ++notifications;
+        EXPECT_EQ(error.code(), ErrorCode::DEADLINE_EXCEEDED);
+    });
+    context->startBackendMatch();
+    ASSERT_TRUE(backend->readPending());
+    std::this_thread::sleep_for(std::chrono::milliseconds(110));
+    EXPECT_TRUE(context->done());
+    backend->completeMatch(1);
+    EXPECT_FALSE(context->success());
+    EXPECT_EQ(context->errorInfo().code(), ErrorCode::DEADLINE_EXCEEDED);
+    EXPECT_EQ(allocations, 0u);
+    EXPECT_EQ(aborts, 1u);
+    EXPECT_EQ(notifications, 1u);
+    coordinator->shutdown();
+}
+
+TEST(LoadAsyncContextTest, WaitDoneExitsAtDeadlineBeforeQueuedReadRetires) {
+    size_t     commits     = 0;
+    size_t     aborts      = 0;
+    auto       coordinator = makeCoordinator(commits, aborts);
+    auto       backend     = std::make_shared<ManualBackend>(std::chrono::milliseconds(100));
+    auto       pool        = std::make_shared<TestBlockPool>();
+    const auto block       = pool->malloc().value();
+    pool->incRef(block);
+    initBackend(*backend, pool);
+    auto context = coordinator->create({}, {}, {}, 0, 0, 0, {}, backend, makeRequest(1));
+    ASSERT_NE(context, nullptr);
+    context->setMatchCallback([&](LoadAsyncContext& current, size_t) {
+        current.setBackendTargetBlock(0, 0, block);
+        return current.commit();
+    });
+    size_t notifications = 0;
+    context->onDone([&](ErrorInfo error) {
+        ++notifications;
+        EXPECT_EQ(error.code(), ErrorCode::DEADLINE_EXCEEDED);
+        EXPECT_FALSE(context->success());
+        EXPECT_TRUE(context->deadlineExceeded());
+    });
+    context->startBackendMatch();
+    backend->completeMatch(1);
+    ASSERT_TRUE(backend->readPending());
+    block_tree_cache_test::BoundedThread<void> waiter([context] { context->waitDone(); });
+    ASSERT_EQ(waiter.waitFor(std::chrono::seconds(5)), std::future_status::ready);
+    waiter.get();
+    EXPECT_TRUE(context->done());
+    EXPECT_FALSE(context->success());
+    EXPECT_TRUE(context->deadlineExceeded());
+    EXPECT_TRUE(backend->readPending());
+    EXPECT_EQ(pool->refCount(block), 2u);
+    size_t timeout_observations = 0;
+    context->onDone([&](ErrorInfo error) {
+        ++timeout_observations;
+        EXPECT_EQ(error.code(), ErrorCode::DEADLINE_EXCEEDED);
+    });
+    EXPECT_EQ(timeout_observations, 1u);
+    backend->completeRead();
+    EXPECT_TRUE(backend->readKeys().empty());
+    EXPECT_FALSE(context->success());
+    EXPECT_EQ(context->errorInfo().code(), ErrorCode::DEADLINE_EXCEEDED);
+    EXPECT_EQ(notifications, 1u);
+    EXPECT_EQ(timeout_observations, 1u);
+    EXPECT_EQ(pool->refCount(block), 1u);
+    EXPECT_FALSE(pool->isFrozen(block));
+    pool->decRef(block);
+    coordinator->shutdown();
+}
+
+TEST(LoadAsyncContextTest, TimelyRemoteReadDoesNotExpireIndependentHostDiskAndJoin) {
+    size_t     commits     = 0;
+    size_t     aborts      = 0;
+    auto       coordinator = makeCoordinator(commits, aborts);
+    auto       backend     = std::make_shared<ManualBackend>(std::chrono::milliseconds(100));
+    auto       pool        = std::make_shared<TestBlockPool>();
+    const auto block       = pool->malloc().value();
+    pool->incRef(block);
+    initBackend(*backend, pool);
+    TransferDescriptor host;
+    host.source_tier = Tier::HOST;
+    TransferDescriptor disk;
+    disk.source_tier = Tier::DISK;
+    auto joined_load = block_tree_cache_test::makeLoadOperationForTest(disk.source_tier, 1);
+    auto context =
+        coordinator->create({host, disk}, {false, true}, {nullptr, joined_load}, 0, 0, 0, {}, backend, makeRequest(1));
+    ASSERT_NE(context, nullptr);
+    context->setMatchCallback([&](LoadAsyncContext& current, size_t) {
+        current.setBackendTargetBlock(0, 0, block);
+        return current.commit();
+    });
+    size_t notifications = 0;
+    context->onDone([&](ErrorInfo error) {
+        ++notifications;
+        EXPECT_TRUE(error.ok());
+        EXPECT_TRUE(context->success());
+    });
+    context->startBackendMatch();
+    backend->completeMatch(1);
+    backend->completeRead();
+    EXPECT_EQ(backend->matchDeadline(), backend->readDeadline());
+    ASSERT_FALSE(context->done());
+    std::this_thread::sleep_until(backend->readDeadline() + std::chrono::milliseconds(1));
+    EXPECT_FALSE(context->done());
+    EXPECT_TRUE(context->completeTransfers(1, true));
+    joined_load->complete(true);
+    EXPECT_TRUE(context->success());
+    EXPECT_TRUE(context->errorInfo().ok());
+    EXPECT_EQ(notifications, 1u);
+    EXPECT_TRUE(context->done());
+    EXPECT_EQ(pool->refCount(block), 1u);
+    pool->decRef(block);
+    coordinator->shutdown();
+}
+
 TEST(LoadAsyncContextTest, BackendFailureWaitsForLocalTransferBeforePublishingFailure) {
     size_t commits     = 0;
     size_t aborts      = 0;
@@ -855,8 +1130,8 @@ TEST(LoadAsyncContextTest, BackendFailureWaitsForLocalTransferBeforePublishingFa
 
     TransferDescriptor local;
     local.source_tier = Tier::HOST;
-    auto context      = coordinator->create({local}, {false}, 0, backend, makeRequest(1));
-    ASSERT_TRUE(coordinator->registerContext(context));
+    auto context      = coordinator->create({local}, {false}, {}, 0, 0, 0, {}, backend, makeRequest(1));
+    ASSERT_NE(context, nullptr);
     context->setMatchCallback([&](LoadAsyncContext& current, size_t matched) {
         EXPECT_EQ(matched, 1u);
         current.setBackendTargetBlock(0, 0, block);
@@ -878,13 +1153,134 @@ TEST(LoadAsyncContextTest, BackendFailureWaitsForLocalTransferBeforePublishingFa
     coordinator->shutdown();
 }
 
+TEST(LoadAsyncContextTest, RemoteTimeoutPreservesOnlySettledLocalReuse) {
+    for (bool remote_first : {false, true}) {
+        for (bool local_success : {false, true}) {
+            for (bool settlement_success : {false, true}) {
+                SCOPED_TRACE(testing::Message() << remote_first << ":" << local_success << ":" << settlement_success);
+                size_t     commits     = 0;
+                size_t     aborts      = 0;
+                auto       coordinator = makeCoordinator(commits, aborts);
+                auto       backend     = std::make_shared<ManualBackend>();
+                auto       pool        = std::make_shared<TestBlockPool>();
+                const auto block       = pool->malloc().value();
+                pool->incRef(block);
+                initBackend(*backend, pool);
+                TransferDescriptor host;
+                host.source_tier = Tier::HOST;
+                host.path_index  = 1;
+                TransferDescriptor disk;
+                disk.source_tier                 = Tier::DISK;
+                disk.path_index                  = 2;
+                auto request                     = makeRequest(4);
+                request.local_matched_blocks_num = 3;
+                auto joined_load                 = block_tree_cache_test::makeLoadOperationForTest(disk.source_tier, 1);
+                auto context                     = coordinator->create(
+                    {host, disk}, {false, true}, {nullptr, joined_load}, 3, 0, 0, {}, backend, std::move(request));
+                ASSERT_NE(context, nullptr);
+                context->setMatchCallback([&](LoadAsyncContext& current, size_t matched) {
+                    EXPECT_EQ(matched, 4u);
+                    current.setBackendTargetBlock(3, 0, block);
+                    return current.commit();
+                });
+                size_t settlements = 0;
+                context->setSettlementReadyCallback([&](const auto& current) {
+                    ++settlements;
+                    EXPECT_FALSE(current->aggregateSuccess());
+                    EXPECT_EQ(current->localTransfersSucceeded(), local_success);
+                    EXPECT_FALSE(current->localLoadSucceeded());
+                    EXPECT_TRUE(current->settle(current->localTransfersSucceeded() && settlement_success));
+                });
+                context->startBackendMatch();
+                backend->completeMatch(4);
+                backend->timeoutNextRead();
+                const auto finish_local = [&] {
+                    EXPECT_TRUE(context->completeTransfers(1, true));
+                    joined_load->complete(local_success);
+                };
+                if (remote_first) {
+                    backend->completeRead();
+                    EXPECT_FALSE(context->done());
+                    EXPECT_FALSE(context->localLoadSucceeded());
+                    finish_local();
+                } else {
+                    finish_local();
+                    EXPECT_FALSE(context->done());
+                    EXPECT_FALSE(context->localLoadSucceeded());
+                    backend->completeRead();
+                }
+                EXPECT_EQ(settlements, 1u);
+                EXPECT_TRUE(context->done());
+                EXPECT_FALSE(context->success());
+                EXPECT_TRUE(context->backendTimedOut());
+                EXPECT_EQ(context->localLoadSucceeded(), local_success && settlement_success);
+                EXPECT_EQ(context->errorInfo().code(), ErrorCode::DEADLINE_EXCEEDED);
+                EXPECT_EQ(context->localMatchedBlocks(), 3u);
+                EXPECT_EQ(context->matchedBlocks(Tier::HOST), 1u);
+                EXPECT_EQ(context->matchedBlocks(Tier::DISK), 1u);
+                EXPECT_TRUE(pool->isFrozen(block));
+                pool->decRef(block);
+                coordinator->shutdown();
+            }
+        }
+    }
+}
+
+TEST(LoadAsyncContextTest, RemoteTimeoutDoesNotFailLocalJoiners) {
+    size_t     commits     = 0;
+    size_t     aborts      = 0;
+    auto       coordinator = makeCoordinator(commits, aborts);
+    auto       backend     = std::make_shared<ManualBackend>();
+    auto       pool        = std::make_shared<TestBlockPool>();
+    const auto block       = pool->malloc().value();
+    pool->incRef(block);
+    initBackend(*backend, pool);
+    TransferDescriptor host;
+    host.source_tier                 = Tier::HOST;
+    auto request                     = makeRequest(2);
+    request.local_matched_blocks_num = 1;
+    auto owner = coordinator->create({host}, {false}, {}, 1, 0, 0, {}, backend, std::move(request));
+    ASSERT_NE(owner, nullptr);
+    owner->setMatchCallback([&](LoadAsyncContext& current, size_t) {
+        current.setBackendTargetBlock(1, 0, block);
+        return current.commit();
+    });
+    auto shared_load = block_tree_cache_test::makeLoadOperationForTest(host.source_tier, 1);
+    std::vector<std::shared_ptr<LoadAsyncContext>> joiners;
+    for (int i = 0; i < 2; ++i) {
+        auto joined = coordinator->create({host}, {true}, {shared_load}, 1);
+        ASSERT_NE(joined, nullptr);
+        ASSERT_TRUE(joined->commit());
+        joiners.push_back(joined);
+    }
+    owner->setSettlementReadyCallback([&](const auto& current) {
+        const bool local_success = current->localTransfersSucceeded();
+        shared_load->complete(local_success);
+        EXPECT_TRUE(current->settle(local_success));
+    });
+    owner->startBackendMatch();
+    backend->completeMatch(2);
+    ASSERT_TRUE(owner->completeTransfers(1, true));
+    backend->timeoutNextRead();
+    backend->completeRead();
+    EXPECT_FALSE(owner->success());
+    EXPECT_TRUE(owner->localLoadSucceeded());
+    for (const auto& joined : joiners) {
+        EXPECT_TRUE(joined->success());
+        EXPECT_TRUE(joined->localLoadSucceeded());
+        EXPECT_TRUE(joined->errorInfo().ok());
+    }
+    pool->decRef(block);
+    coordinator->shutdown();
+}
+
 TEST(LoadAsyncContextTest, PendingContextAbortsOnDestruction) {
     size_t commits     = 0;
     size_t aborts      = 0;
     auto   coordinator = makeCoordinator(commits, aborts);
     {
-        auto context = coordinator->create({TransferDescriptor{}}, {false}, 1);
-        ASSERT_TRUE(coordinator->registerContext(context));
+        auto context = coordinator->create({TransferDescriptor{}}, {false}, {}, 1);
+        ASSERT_NE(context, nullptr);
     }
     EXPECT_EQ(commits, 0u);
     EXPECT_EQ(aborts, 1u);
@@ -901,8 +1297,8 @@ TEST(LoadAsyncContextTest, AbortWaitsForDeferredAllocatorCallbackAndLosesAfterCo
     auto   block       = pool->malloc().value();
     pool->incRef(block);
     initBackend(*backend, pool);
-    auto context = coordinator->create({}, {}, 0, backend, makeRequest(1));
-    ASSERT_TRUE(coordinator->registerContext(context));
+    auto context = coordinator->create({}, {}, {}, 0, 0, 0, {}, backend, makeRequest(1));
+    ASSERT_NE(context, nullptr);
 
     std::mutex              mutex;
     std::condition_variable cv;
@@ -948,8 +1344,8 @@ TEST(LoadAsyncContextTest, AbortBeforeDeferredAllocatorCallbackPreventsCommit) {
     std::shared_ptr<ManualBackend>          backend     = std::make_shared<ManualBackend>();
     std::shared_ptr<TestBlockPool>          pool        = std::make_shared<TestBlockPool>();
     initBackend(*backend, pool);
-    std::shared_ptr<LoadAsyncContext> context = coordinator->create({}, {}, 0, backend, makeRequest(1));
-    ASSERT_TRUE(coordinator->registerContext(context));
+    std::shared_ptr<LoadAsyncContext> context = coordinator->create({}, {}, {}, 0, 0, 0, {}, backend, makeRequest(1));
+    ASSERT_NE(context, nullptr);
     size_t callbacks = 0;
     context->setMatchCallback([&](LoadAsyncContext& current, size_t) {
         ++callbacks;
@@ -976,8 +1372,8 @@ TEST(LoadAsyncContextTest, CoordinatorShutdownWaitsForDeferredAllocatorCallback)
     auto   backend     = std::make_shared<ManualBackend>();
     auto   pool        = std::make_shared<TestBlockPool>();
     initBackend(*backend, pool);
-    auto context = coordinator->create({}, {}, 0, backend, makeRequest(1));
-    ASSERT_TRUE(coordinator->registerContext(context));
+    auto context = coordinator->create({}, {}, {}, 0, 0, 0, {}, backend, makeRequest(1));
+    ASSERT_NE(context, nullptr);
 
     std::mutex              mutex;
     std::condition_variable cv;
@@ -1022,18 +1418,18 @@ TEST(LoadAsyncContextTest, FailureWaitsForBackendAndPropagatesToTwoJoiners) {
     initBackend(*backend, pool);
     TransferDescriptor local;
     local.source_tier = Tier::HOST;
-    auto owner        = coordinator->create({local, local}, {false, false}, 0, backend, makeRequest(1));
-    ASSERT_TRUE(coordinator->registerContext(owner));
+    auto owner        = coordinator->create({local, local}, {false, false}, {}, 0, 0, 0, {}, backend, makeRequest(1));
+    ASSERT_NE(owner, nullptr);
     owner->setMatchCallback([&](LoadAsyncContext& current, size_t) {
         current.setBackendTargetBlock(0, 0, block);
         return current.commit();
     });
+    auto shared_load = block_tree_cache_test::makeLoadOperationForTest(local.source_tier, 1);
     std::vector<std::shared_ptr<LoadAsyncContext>> joiners;
     size_t                                         joined_callbacks = 0;
     for (int i = 0; i < 2; ++i) {
-        auto joined = coordinator->create({local}, {true}, 0);
-        ASSERT_TRUE(coordinator->registerContext(joined));
-        joined->startJoinWait(1);
+        auto joined = coordinator->create({local}, {true}, {shared_load}, 0);
+        ASSERT_NE(joined, nullptr);
         ASSERT_TRUE(joined->commit());
         joined->onDone([&](ErrorInfo error) {
             EXPECT_EQ(error.code(), ErrorCode::EXECUTION_EXCEPTION);
@@ -1046,12 +1442,7 @@ TEST(LoadAsyncContextTest, FailureWaitsForBackendAndPropagatesToTwoJoiners) {
         ++settlements;
         EXPECT_FALSE(backend->readPending());
         EXPECT_EQ(pool->refCount(block), 1u);
-        for (const auto& joined : joiners) {
-            bool    complete = false;
-            int64_t latency  = 0;
-            EXPECT_TRUE(joined->completeJoinedOne(current->aggregateSuccess(), complete, latency));
-            EXPECT_TRUE(complete);
-        }
+        shared_load->complete(current->aggregateSuccess());
         EXPECT_TRUE(current->settle(false));
     });
     owner->startBackendMatch();
@@ -1092,8 +1483,8 @@ TEST(LoadAsyncContextTest, LoadFailureWaitsForOtherTransfers) {
     auto               coordinator = makeCoordinator(commits, aborts);
     TransferDescriptor local;
     local.source_tier = Tier::HOST;
-    auto context      = coordinator->create({local, local}, {false, false}, 0);
-    ASSERT_TRUE(coordinator->registerContext(context));
+    auto context      = coordinator->create({local, local}, {false, false}, {}, 0);
+    ASSERT_NE(context, nullptr);
     ASSERT_TRUE(context->commit());
     EXPECT_TRUE(context->completeTransfers(1, false));
     EXPECT_FALSE(context->done());
@@ -1112,8 +1503,8 @@ TEST(LoadAsyncContextTest, BackendFailureBeforeCommitIsPreserved) {
     const auto block       = pool->malloc().value();
     pool->incRef(block);
     initBackend(*backend, pool);
-    auto context = coordinator->create({}, {}, 0, backend, makeRequest(1));
-    ASSERT_TRUE(coordinator->registerContext(context));
+    auto context = coordinator->create({}, {}, {}, 0, 0, 0, {}, backend, makeRequest(1));
+    ASSERT_NE(context, nullptr);
     context->setMatchCallback([&](LoadAsyncContext& current, size_t) {
         current.setBackendTargetBlock(0, 0, block);
         return true;  // Deliberately postpone commit until after backend completion.
@@ -1135,13 +1526,137 @@ TEST(LoadAsyncContextTest, SettlementFailurePublishesError) {
     size_t commits     = 0;
     size_t aborts      = 0;
     auto   coordinator = makeCoordinator(commits, aborts);
-    auto   context     = coordinator->create({}, {}, 0);
+    auto   context     = coordinator->create({}, {}, {}, 0);
     context->setSettlementReadyCallback([](const auto& ready) { EXPECT_TRUE(ready->settle(false)); });
-    ASSERT_TRUE(coordinator->registerContext(context));
+    ASSERT_NE(context, nullptr);
     ASSERT_TRUE(context->commit());
     EXPECT_EQ(context->errorInfo().code(), ErrorCode::EXECUTION_EXCEPTION);
     context->onDone([](ErrorInfo error) { EXPECT_EQ(error.code(), ErrorCode::EXECUTION_EXCEPTION); });
     coordinator->shutdown();
+}
+
+TEST(LoadAsyncContextTest, CancelledCommitKeepsDevicePrefixBeforeJoinFailureNotification) {
+    for (const bool explicit_settlement : {false, true}) {
+        for (const bool join_notified_first : {false, true}) {
+            SCOPED_TRACE(explicit_settlement);
+            SCOPED_TRACE(join_notified_first);
+            auto coordinator = std::make_shared<LoadContextCoordinator>(
+                [explicit_settlement](const auto& context) {
+                    if (explicit_settlement) {
+                        context->setSettlementReadyCallback([](const auto& ready) {
+                            EXPECT_FALSE(ready->hostTransfersSucceeded());
+                            EXPECT_TRUE(
+                                ready->settle(ready->localTransfersSucceeded(), ready->hostTransfersSucceeded()));
+                        });
+                    }
+                    context->cancelUnsubmittedTransfers();
+                    return true;
+                },
+                [](LoadAsyncContext&) {});
+            TransferDescriptor device, joined_host, pending_host;
+            device.source_tier      = Tier::DEVICE;
+            joined_host.source_tier = pending_host.source_tier = Tier::HOST;
+            auto joined_load = block_tree_cache_test::makeLoadOperationForTest(joined_host.source_tier, 1);
+            auto context     = coordinator->create(
+                {device, joined_host, pending_host}, {false, true, false}, {nullptr, joined_load, nullptr}, 3, 1, 3);
+            ASSERT_NE(context, nullptr);
+            if (join_notified_first) {
+                joined_load->complete(false);
+            }
+            ASSERT_TRUE(context->commit());
+            ASSERT_TRUE(context->done());
+            EXPECT_FALSE(context->success());
+            EXPECT_FALSE(context->localLoadSucceeded());
+            EXPECT_EQ(context->deviceReadyBlocks(), 1u);
+            if (!join_notified_first) {
+                joined_load->complete(false);
+                EXPECT_EQ(context->deviceReadyBlocks(), 1u);
+            }
+            coordinator->shutdown();
+        }
+    }
+}
+
+TEST(LoadAsyncContextTest, CancelledCommitRollsBackOnceAndStillWaitsForBackend) {
+    size_t aborts        = 0;
+    size_t notifications = 0;
+    auto   coordinator   = std::make_shared<LoadContextCoordinator>(
+        [&](const auto& context) {
+            context->setSettlementReadyCallback([&](const auto& ready) {
+                EXPECT_EQ(aborts, 1u);
+                EXPECT_TRUE(ready->settle(ready->localTransfersSucceeded(), ready->hostTransfersSucceeded()));
+            });
+            context->cancelUnsubmittedTransfers();
+            return true;
+        },
+        [&](LoadAsyncContext& context) {
+            EXPECT_FALSE(context.done());
+            ++aborts;
+        });
+    auto backend = std::make_shared<ManualBackend>();
+    auto pool    = std::make_shared<TestBlockPool>();
+    initBackend(*backend, pool);
+    const auto block = pool->malloc().value();
+    pool->incRef(block);
+    TransferDescriptor local;
+    local.source_tier                = Tier::HOST;
+    auto request                     = makeRequest(2);
+    request.local_matched_blocks_num = 1;
+    auto context = coordinator->create({local}, {false}, {}, 1, 0, 0, {}, backend, std::move(request));
+    context->setMatchCallback([&](LoadAsyncContext& current, size_t) {
+        current.setBackendTargetBlock(1, 0, block);
+        return current.commit();
+    });
+    context->onDone([&](ErrorInfo error) {
+        EXPECT_FALSE(error.ok());
+        EXPECT_EQ(aborts, 1u);
+        ++notifications;
+    });
+    context->startBackendMatch();
+    backend->completeMatch(2);
+
+    EXPECT_EQ(aborts, 1u);
+    EXPECT_EQ(notifications, 0u);
+    EXPECT_FALSE(context->done());
+    EXPECT_FALSE(context->abortPending());
+    ASSERT_TRUE(backend->readPending());
+    backend->completeRead();
+    EXPECT_TRUE(context->done());
+    EXPECT_FALSE(context->success());
+    EXPECT_EQ(context->mallocStatus(), MallocStatus::NONE);
+    EXPECT_EQ(notifications, 1u);
+    context.reset();
+    coordinator->shutdown();
+    EXPECT_EQ(aborts, 1u);
+    pool->decRef(block);
+}
+
+TEST(LoadAsyncContextTest, ShutdownWaitsForFailedCommitBeforeClearingCallbacks) {
+    using namespace std::chrono_literals;
+    auto              barrier     = std::make_shared<block_tree_cache_test::CallbackBarrier>();
+    auto              coordinator = std::make_shared<LoadContextCoordinator>(
+        [barrier](const auto&) {
+            barrier->enterAndWait();
+            return false;
+        },
+        [](LoadAsyncContext&) { ADD_FAILURE() << "failed commit must already be rolled back"; });
+    auto              context     = coordinator->create({}, {}, {}, 0);
+    std::future<bool> commit;
+    std::future<void> shutdown;
+    block_tree_cache_detail::ScopeRollback release([&] { barrier->release(); });
+    commit = std::async(std::launch::async, [&] { return context->commit(); });
+    ASSERT_TRUE(barrier->waitUntilEnteredFor(1, 5s));
+    EXPECT_FALSE(context->done());
+    shutdown = std::async(std::launch::async, [&] { coordinator->shutdown(); });
+    EXPECT_EQ(shutdown.wait_for(50ms), std::future_status::timeout);
+    release.run();
+    ASSERT_EQ(commit.wait_for(5s), std::future_status::ready);
+    EXPECT_FALSE(commit.get());
+    ASSERT_EQ(shutdown.wait_for(5s), std::future_status::ready);
+    shutdown.get();
+    EXPECT_TRUE(context->done());
+    EXPECT_EQ(context->mallocStatus(), MallocStatus::INTERNAL_ERROR);
+    context.reset();
 }
 
 TEST(LoadAsyncContextTest, CommitRejectsPendingContextDuringAbort) {
@@ -1157,8 +1672,8 @@ TEST(LoadAsyncContextTest, CommitRejectsPendingContextDuringAbort) {
             entered.set_value();
             released.wait();
         });
-    auto context = coordinator->create({}, {}, 0);
-    ASSERT_TRUE(coordinator->registerContext(context));
+    auto context = coordinator->create({}, {}, {}, 0);
+    ASSERT_NE(context, nullptr);
     auto abort = std::async(std::launch::async, [&] { return context->abortPending(); });
     entered.get_future().wait();
     EXPECT_FALSE(context->commit());
@@ -1176,8 +1691,8 @@ TEST(LoadAsyncContextTest, ShutdownRejectsCommitOfAbortedPendingContext) {
     size_t commits     = 0;
     size_t aborts      = 0;
     auto   coordinator = makeCoordinator(commits, aborts);
-    auto   context     = coordinator->create({}, {}, 0);
-    ASSERT_TRUE(coordinator->registerContext(context));
+    auto   context     = coordinator->create({}, {}, {}, 0);
+    ASSERT_NE(context, nullptr);
 
     coordinator->shutdown();
 
@@ -1194,10 +1709,10 @@ TEST(LoadAsyncContextTest, AbortedContextRejectsCommitWhetherCoordinatorIsOpenOr
     size_t commits        = 0;
     size_t aborts         = 0;
     auto   coordinator    = makeCoordinator(commits, aborts);
-    auto   live_context   = coordinator->create({}, {}, 0);
-    auto   closed_context = coordinator->create({}, {}, 0);
-    ASSERT_TRUE(coordinator->registerContext(live_context));
-    ASSERT_TRUE(coordinator->registerContext(closed_context));
+    auto   live_context   = coordinator->create({}, {}, {}, 0);
+    auto   closed_context = coordinator->create({}, {}, {}, 0);
+    ASSERT_NE(live_context, nullptr);
+    ASSERT_NE(closed_context, nullptr);
     ASSERT_TRUE(live_context->abortPending());
     ASSERT_TRUE(closed_context->abortPending());
 
@@ -1230,8 +1745,8 @@ TEST(LoadAsyncContextTest, ShutdownRejectsCommitBeforeAbortCleanupFinishes) {
             entered.set_value();
             released.wait();
         });
-    auto context = coordinator->create({}, {}, 0);
-    ASSERT_TRUE(coordinator->registerContext(context));
+    auto context = coordinator->create({}, {}, {}, 0);
+    ASSERT_NE(context, nullptr);
 
     std::future<void>                      shutdown;
     block_tree_cache_detail::ScopeRollback release_guard([&] { release.set_value(); });

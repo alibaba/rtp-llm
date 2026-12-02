@@ -1657,7 +1657,7 @@ class MasterBatchEndToEndPerformanceTest extends FlexLBMockTestBase {
     private static Path findOnlineLogsDirectory() throws IOException {
         Path current = Path.of("").toAbsolutePath();
         for (int depth = 0; depth < 6 && current != null; depth++) {
-            Path candidate = current.resolve("tools/online_eval/data/online_logs");
+            Path candidate = current.resolve("flexlb-api/src/test/resources/performance");
             if (Files.isRegularFile(candidate.resolve("sample_access.json"))
                     && Files.isRegularFile(candidate.resolve("trace_30min.jsonl"))) {
                 return candidate;
@@ -1665,7 +1665,7 @@ class MasterBatchEndToEndPerformanceTest extends FlexLBMockTestBase {
             current = current.getParent();
         }
         throw new IOException(
-                "Cannot locate tools/online_eval/data/online_logs from "
+                "Cannot locate flexlb-api/src/test/resources/performance from "
                         + Path.of("").toAbsolutePath());
     }
 
@@ -1800,14 +1800,16 @@ class MasterBatchEndToEndPerformanceTest extends FlexLBMockTestBase {
                             ? loggedGenerateConfig
                                     .path("max_new_tokens")
                                     .asInt(Math.max(1, shape.outputLength()))
-                            : Math.max(1, shape.outputLength());
+                            : shape.outputLength();
+            // The measured path is admission by the Master batch dispatcher.
+            maxNewTokens = Math.max(2, maxNewTokens);
 
             EngineRpcService.GenerateConfigPB.Builder generateConfig =
                     EngineRpcService.GenerateConfigPB.newBuilder()
                             .setMaxNewTokens(maxNewTokens)
                             .setNumBeams(1)
-                            .setNumReturnSequences(
-                                    loggedGenerateConfig.path("num_return_sequences").asInt(1))
+                            .setNumReturnSequences(1)
+                            .setCanUsePdSeparation(true)
                             .setMinNewTokens(loggedGenerateConfig.path("min_new_tokens").asInt())
                             .setTopP((float) loggedGenerateConfig.path("top_p").asDouble(1.0))
                             .setTopK(loggedGenerateConfig.path("top_k").asInt())

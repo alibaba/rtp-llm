@@ -17,6 +17,7 @@ from pydantic import BaseModel
 
 from rtp_llm.config.engine_config import EngineConfig
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
+from rtp_llm.server.misc import format_exception
 from rtp_llm.config.generate_config import GenerateConfig
 from rtp_llm.distribute.distributed_server import get_dp_rpc_addresses
 from rtp_llm.frontend.tokenizer_factory.tokenizer_factory import TokenizerFactory
@@ -54,8 +55,12 @@ class MultiSequencesPipelineResponse(BaseModel):
     custom_output: Optional[List[Optional[CustomOutput]]] = None
 
 
+class BatchItemError(BaseModel):
+    error: Dict[str, Any]
+
+
 class BatchPipelineResponse(BaseModel):
-    response_batch: List[Union[PipelineResponse, MultiSequencesPipelineResponse]]
+    response_batch: List[Union[PipelineResponse, MultiSequencesPipelineResponse, BatchItemError]]
 
 
 class TokenizerEncodeResponse(BaseModel):
@@ -133,13 +138,23 @@ class FrontendWorker:
         return token_ids, tokens
 
     async def batch_infer(
-        self, prompts: List[str], request_id: int, generate_config: dict
+        self,
+        prompts: List[str],
+        request_id: int,
+        generate_config: dict,
+        frontend_metric_tags=None,
+        frontend_metric_observer=None,
+        *,
+        request_ids: Optional[List[int]] = None,
     ) -> BatchPipelineResponse:
         responses = await self.pipeline.batch_infer(
             prompts=prompts,
             base_request_id=request_id,
+            request_ids=request_ids,
             generate_config_json=generate_config,
             generate_env_config=self.generate_env_config,
+            frontend_metric_tags=frontend_metric_tags,
+            frontend_metric_observer=frontend_metric_observer,
         )
         # Reconstruct GenerateConfig to check flags (aux_info, calculate_loss, etc.)
         gc = self.pipeline.create_generate_config(
@@ -151,6 +166,9 @@ class FrontendWorker:
         )
         pipeline_responses = []
         for gen_response in responses:
+            if isinstance(gen_response, FtRuntimeException):
+                pipeline_responses.append(BatchItemError(error=format_exception(gen_response)))
+                continue
             out = gen_response.generate_outputs.generate_outputs[0]
             generate_texts = gen_response.generate_texts
             aux_info_dict: Dict[str, Any] = {}
@@ -232,6 +250,8 @@ class FrontendWorker:
             for i, (text, urls, generate_config) in enumerate(
                 zip(request.input_texts, request.input_urls, request.generate_configs)
             ):
+                unit_kwargs = dict(kwargs)
+                unit_kwargs["frontend_metric_unit_id"] = i
                 generators.append(
                     self._yield_generate(
                         request.request_id + i * 10000,
@@ -240,7 +260,7 @@ class FrontendWorker:
                         generate_config=generate_config,
                         group_size=group_size,
                         group_id=group_id,
-                        **kwargs,
+                        **unit_kwargs,
                     )
                 )
             return self._parallel_batch_async_generators(
@@ -249,12 +269,14 @@ class FrontendWorker:
                 request.batch_infer,
             )
         else:
+            unit_kwargs = dict(kwargs)
+            unit_kwargs["frontend_metric_unit_id"] = 0
             return self._yield_generate(
                 request.request_id,
                 request.input_texts[0],
                 request.input_urls[0],
                 generate_config=request.generate_configs[0],
-                **kwargs,
+                **unit_kwargs,
             )
 
     def _format_response(

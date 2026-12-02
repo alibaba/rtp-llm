@@ -26,6 +26,7 @@
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/SingleTypeCacheManager.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferDispatcher.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferBatchAsyncContext.h"
 #include "rtp_llm/cpp/cache/test/BlockPoolTestHelper.h"
@@ -43,18 +44,18 @@ using block_tree_cache_test::ScriptedPerRankBlockTransferEngine;
 inline constexpr int                  kDsv4GroupCount = 7;
 inline constexpr std::chrono::seconds kTransferWaitTimeout{30};
 inline const std::vector<std::string> kDsv4Tags = {
-    "swa_kv", "csa_kv", "indexer_kv", "indexer_state", "csa_state", "hca_kv", "hca_state"};
+    "csa_kv", "csa_state", "hca_kv", "hca_state", "indexer_kv", "indexer_state", "swa_kv"};
 inline const std::vector<CacheGroupType> kDsv4Types = {
-    CacheGroupType::SWA,
-    CacheGroupType::FULL,
     CacheGroupType::FULL,
     CacheGroupType::SWA,
+    CacheGroupType::FULL,
     CacheGroupType::SWA,
     CacheGroupType::FULL,
+    CacheGroupType::SWA,
     CacheGroupType::SWA,
 };
-inline const std::vector<std::string> kDsv4SwaGroupTags  = {"swa_kv", "indexer_state", "csa_state"};
-inline const std::vector<std::string> kDsv4FullGroupTags = {"csa_kv", "indexer_kv", "hca_kv"};
+inline const std::vector<std::string> kDsv4SwaGroupTags  = {"csa_state", "indexer_state", "swa_kv"};
+inline const std::vector<std::string> kDsv4FullGroupTags = {"csa_kv", "hca_kv", "indexer_kv"};
 
 enum class TierLayout {
     HOST_ONLY,
@@ -168,10 +169,18 @@ class PausableRecordingTransferEngine: public PerRankBlockTransferEngine {
 public:
     explicit PausableRecordingTransferEngine(const std::vector<GroupSetPtr>& groups,
                                              bool                            enable_disk_cache,
-                                             size_t                          device_disk_staging_block_count = 4):
-        PerRankBlockTransferEngine(groups, enable_disk_cache, {}, device_disk_staging_block_count) {}
+                                             size_t                          device_disk_staging_block_count = 8):
+        PerRankBlockTransferEngine(groups,
+                                   enable_disk_cache,
+                                   device_disk_staging_block_count,
+                                   enable_disk_cache ? 2 : 8,
+                                   4,
+                                   10000,
+                                   nullptr,
+                                   0,
+                                   4) {}
 
-    std::shared_ptr<TransferAsyncContext> execute(TransferTask task) override {
+    std::shared_ptr<TransferAsyncContext> executeBatch(TransferTask task) override {
         const auto& descriptors      = task.descriptors();
         bool        scripted_success = true;
         {
@@ -184,7 +193,8 @@ public:
             }
             if (pause_armed_) {
                 ++phase_entered_;
-                auto context = std::make_shared<TransferBatchAsyncContext>();
+                auto context =
+                    std::make_shared<TransferBatchAsyncContext>(descriptors.size(), nullptr, task.completionProof());
                 pending_.push_back({std::move(task), scripted_success, context});
                 cv_.notify_all();
                 return context;
@@ -192,9 +202,11 @@ public:
         }
         if (!scripted_success) {
             return std::make_shared<CompletedTransferAsyncContext>(
-                ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "scripted transfer failure"));
+                TransferResult::executionException(true, "scripted transfer failure"),
+                descriptors.size(),
+                task.completionProof());
         }
-        return PerRankBlockTransferEngine::execute(std::move(task));
+        return PerRankBlockTransferEngine::executeBatch(std::move(task));
     }
 
     void enqueueResult(bool success) {
@@ -244,10 +256,10 @@ public:
         }
         for (auto& submit : pending) {
             if (!submit.success) {
-                submit.context->complete(ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "scripted transfer failure"));
+                submit.context->complete(TransferResult::executionException(true, "scripted transfer failure"));
                 continue;
             }
-            auto context = PerRankBlockTransferEngine::execute(std::move(submit.task));
+            auto context = PerRankBlockTransferEngine::executeBatch(std::move(submit.task));
             context->waitDone();
             submit.context->complete(context->result());
         }
@@ -363,7 +375,7 @@ inline CacheConfig makeCompactDsv4CacheConfig(uint32_t block_num, int cp_size = 
     parallelism.role_type                          = RoleType::PREFILL;
     parallelism.tp_size                            = cp_size;
     parallelism.prefill_cp_config.kv_cache_sharded = cp_size > 1;
-    auto              config = CacheConfigCreator::createWarmupConfig(makeCompactDsv4ModelConfig(), parallelism, 0);
+    auto config = CacheConfigCreator::createWarmupConfig(makeCompactDsv4ModelConfig(), parallelism, 0);
     config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
     config.finalizeBlockNums(block_num, RuntimeConfig{});
     return config;
@@ -376,14 +388,18 @@ inline KVCacheConfig makeTierConfig(TierLayout layout, const std::string& disk_p
     config.enable_device_cache            = true;
     config.enable_memory_cache            = true;
     config.memory_cache_size_mb           = lower_cache_size_mb;
-    config.memory_cache_sync_timeout_ms   = 5000;
+    config.device_host_timeout_ms         = 5000;
     config.enable_disk_cache              = layout == TierLayout::HOST_DISK;
     config.disk_cache_paths               = layout == TierLayout::HOST_DISK ? disk_path : "";
     config.disk_cache_size_mb             = layout == TierLayout::HOST_DISK ? lower_cache_size_mb : 0;
     config.disk_cache_buffered_io         = true;
-    config.disk_cache_sync_timeout_ms     = 5000;
-    config.disk_cache_staging_block_count = 2;
+    config.disk_to_device_timeout_ms      = 5000;
+    config.disk_cache_staging_block_count = 8;
+    config.enable_crc                     = true;
     config.reuse_cache_tail_blocks        = std::numeric_limits<int>::max();
+    if (config.enable_disk_cache) {
+        config.memory_cache_max_descriptors_per_transfer_batch = 4;
+    }
     return config;
 }
 
@@ -453,7 +469,7 @@ inline PoolSnapshot snapshotPool(const std::shared_ptr<IBlockPool>& pool) {
         pool->usedBlocksNum(),
         0,
         pool->referencedBlocksNum(BlockTreeRefType::CACHE),
-        pool->referencedBlocksNum(BlockTreeRefType::EVICTION),
+        pool->referencedBlocksNum(BlockTreeRefType::EVICT),
     };
 }
 
@@ -798,7 +814,7 @@ inline void expectFullTierPathUnchanged(const BlockTreeCache&                   
         EXPECT_EQ(pool->freeBlocksNum(), 0u) << pool->poolName();
         EXPECT_EQ(pool->usedBlocksNum(), capacity) << pool->poolName();
         EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::CACHE), capacity) << pool->poolName();
-        EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::EVICTION), 0u) << pool->poolName();
+        EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::EVICT), 0u) << pool->poolName();
     }
 }
 
@@ -1346,7 +1362,7 @@ inline void reclaimAndExpectInitialPools(const std::shared_ptr<KVCacheManager>& 
     ASSERT_NE(cache, nullptr);
     block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
     for (const Tier tier : {Tier::DEVICE, Tier::HOST, Tier::DISK}) {
-        BlockTreeCacheTestPeer::reclaimBlocksForTest(*cache, /*num_blocks=*/4096, tier);
+        BlockTreeCacheTestPeer::dropBlocksForTest(*cache, /*num_blocks=*/4096, tier);
         block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
     }
     const auto stats = cache->getStats();
@@ -1379,6 +1395,8 @@ protected:
         EXPECT_EQ(errno, ENOENT);
     }
 
+    void verifyDiskPrefixReuseAfterWatermarkEviction();
+
     void initManager(uint32_t device_blocks, int64_t lower_cache_size_mb = 8, int cp_size = 1) {
         ASSERT_FALSE(disk_dir_.path().empty());
         cache_config_ = makeCompactDsv4CacheConfig(device_blocks, cp_size);
@@ -1390,6 +1408,7 @@ protected:
         ASSERT_TRUE(manager_->init());
         ASSERT_NE(manager_->blockTreeCache(), nullptr);
         auto cache = manager_->blockTreeCache();
+
         ASSERT_TRUE(cache->isHostCacheEnabled());
         ASSERT_EQ(cache->isDiskCacheEnabled(), GetParam() == TierLayout::HOST_DISK);
         ASSERT_NO_FATAL_FAILURE(expectDsv4TierTopology(manager_, cache_config_, GetParam()));
@@ -1399,6 +1418,7 @@ protected:
         BlockTreeCacheTestPeer::setTierWatermarkForTest(*cache, Tier::DISK, 0.0);
         transfer_engine_ =
             std::make_shared<ScriptedPerRankBlockTransferEngine>(cache->groupSets(), true, cache->isDiskCacheEnabled());
+
         BlockTreeCacheTestPeer::setPerRankBlockTransferEngineForTest(*cache, transfer_engine_);
     }
 
@@ -1479,11 +1499,11 @@ protected:
                 size_t target_used = 0;
                 for (const std::shared_ptr<IBlockPool>& pool : current_source_pools) {
                     source_used += pool->usedBlocksNum();
-                    EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::EVICTION), 0u) << "round=" << round;
+                    EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::EVICT), 0u) << "round=" << round;
                 }
                 for (const std::shared_ptr<IBlockPool>& pool : current_target_pools) {
                     target_used += pool->usedBlocksNum();
-                    EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::EVICTION), 0u) << "round=" << round;
+                    EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::EVICT), 0u) << "round=" << round;
                 }
                 EXPECT_LE(source_used, source_used_before[group_set_id]) << "round=" << round;
                 EXPECT_GE(target_used, target_used_before[group_set_id]) << "round=" << round;
@@ -1699,13 +1719,15 @@ protected:
             ASSERT_EQ(pool->write(bad_block, record.data(), pool->strideBytes()), BlockIOStatus::OK);
         }
 
+        const auto original_path = cache->tree()->findNode(seed.cache_keys);
+        ASSERT_EQ(original_path.size(), seed.cache_keys.size());
         if (pending_child) {
             ASSERT_TRUE(engine->armPause());
         }
         ScopedTransferRelease pending_release(engine);
-        const int    block_size     = static_cast<int>(cache_config_.seq_size_per_block);
+        const int             block_size      = static_cast<int>(cache_config_.seq_size_per_block);
         auto                  failed_resource = makeResource(cache_config_);
-        auto         tokens         = makeTokenIds(0, 2 * block_size, 2 * block_size, block_size);
+        auto                  tokens          = makeTokenIds(0, 2 * block_size, 2 * block_size, block_size);
         MallocInfo            failed_info{failed_resource, tokens};
         const auto            failed = manager_->malloc(failed_info);
         ASSERT_TRUE(failed.success);
@@ -1732,10 +1754,10 @@ protected:
             EXPECT_TRUE(cache->tree()->findNode(seed.cache_keys).empty());
             EXPECT_EQ(cache->tree()->pending_node_pool_.size(), pending_child ? 1u : 0u);
             if (pending_child) {
-                const auto pending_node = cache->tree()->pending_node_pool_.find(seed.cache_keys.back());
-                ASSERT_NE(pending_node, cache->tree()->pending_node_pool_.end());
-                EXPECT_EQ(pending_node->second->parent, nullptr);
-                for (const auto& resource : pending_node->second->group_set_resources) {
+                auto* child = original_path.back();
+                ASSERT_EQ(cache->tree()->pending_node_pool_.count(child), 1u);
+                EXPECT_EQ(child->parent, nullptr);
+                for (const auto& resource : child->group_set_resources) {
                     EXPECT_TRUE(resource.transfer_detached);
                     EXPECT_EQ(resource.transfer_state, GroupSetTransferState::LOAD_PENDING);
                 }
@@ -1743,8 +1765,8 @@ protected:
         }
         if (waiting_child) {
             EXPECT_FALSE(waiting_child->done());
-            const size_t submits_before = engine->submittedDescriptorCount();
-            size_t                                                   expected_submits = 0;
+            const size_t submits_before   = engine->submittedDescriptorCount();
+            size_t       expected_submits = 0;
             std::vector<std::pair<DeviceBlockPoolPtr, BlockIdxType>> child_targets;
             if (corrupt_type == CacheGroupType::SWA) {
                 for (size_t i = 0; i < waiting_child->loadDescs().size(); ++i) {

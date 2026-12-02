@@ -1,10 +1,14 @@
 #pragma once
 
+#include "rtp_llm/cpp/cache/metrics/CachePoolMetrics.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,6 +22,7 @@
 #include "rtp_llm/cpp/cache/LinearCacheManager.h"
 #include "rtp_llm/cpp/cache/SWACacheManager.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
+#include "rtp_llm/cpp/utils/ErrorCode.h"
 #include "rtp_llm/models_py/bindings/core/GpuBlockCopy.h"
 
 namespace rtp_llm {
@@ -25,6 +30,7 @@ namespace rtp_llm {
 class CPSlotMapper;
 class LoadAsyncContext;
 class BlockTreeCache;
+struct BlockTreeMatchResult;
 using BlockTreeCachePtr = std::shared_ptr<BlockTreeCache>;
 class SingleTypeCacheManager;
 using SingleTypeCacheManagerPtr = std::shared_ptr<SingleTypeCacheManager>;
@@ -33,23 +39,10 @@ struct KVCacheTokenCapacity {
     size_t available_tokens = 0;
 };
 
-struct KVCachePoolMetricsSnapshot {
-    size_t      pool_index                 = 0;
-    std::string pool_name                  = "unnamed";
-    size_t      block_size_bytes           = 0;
-    size_t      free_blocks                = 0;
-    size_t      used_blocks                = 0;
-    size_t      active_blocks              = 0;
-    size_t      available_blocks           = 0;
-    size_t      total_blocks               = 0;
-    size_t      reserve_blocks             = 0;
-    size_t      request_ref_blocks         = 0;
-    size_t      block_cache_ref_blocks     = 0;
-    size_t      load_ref_blocks            = 0;
-    size_t      eviction_target_ref_blocks = 0;
-    size_t      store_ref_blocks           = 0;
-    size_t      frozen_ref_blocks          = 0;
-    float       used_ratio                 = 0.0f;
+struct KVCachePoolCapacity {
+    std::string tag;
+    size_t      available_blocks = 0;
+    size_t      reserve_blocks   = 0;
 };
 
 class CoordinatorCacheManager: public std::enable_shared_from_this<CoordinatorCacheManager> {
@@ -69,6 +62,7 @@ public:
 
     bool                           init();
     virtual void                   free(const FreeInfo& free_info);
+    void reclaimLinearHistory(const BatchKVCacheResourcePtr& resource, int committed_tokens, bool reuse_cache);
     virtual void                   insertIntoCache(const InsertInfo& insert_info, size_t& resident_prefix_length);
     virtual BlockAddrInfo          convertIndexToAddr(int layer_id, int block_id) const;
     virtual std::vector<BlockInfo> convertIndexToBuffer(int layer_id, int block_id) const;
@@ -95,11 +89,21 @@ public:
                                     int                            remaining_tokens,
                                     int                            reserve_step,
                                     bool                           enable_reuse_cache,
-                                    int                            target_batch_size) const;
+                                    int                            target_batch_size,
+                                    LinearCachePolicy  linear_cache_policy = LinearCachePolicy::KEEP_HISTORY,
+                                    const std::string& pool_tag            = {}) const;
 
     MallocResult malloc(const MallocInfo& malloc_info);
     bool         abortPendingLoad(const std::shared_ptr<AsyncContext>& context);
     bool         detachSharedBlocksForRecompute(const BatchKVCacheResourcePtr& resource, int device_ready_reuse_length);
+    ErrorInfo    admitWriteBackDecodeCache(const CacheKeysType&               cache_keys,
+                                           size_t                             required_prefix_blocks,
+                                           KVCacheResourcePtr&                resource,
+                                           size_t&                            start_block,
+                                           std::shared_ptr<LoadAsyncContext>& load_context,
+                                           bool                               require_device_prefix = true,
+                                           std::optional<double>              max_kv_ratio          = std::nullopt);
+    ErrorInfo    commitWriteBackDecodeCache(const KVCacheResource& resource, size_t start_block, int64_t deadline_ms);
     virtual void blockCopy(int src_block_index, int dest_block_index);
     virtual void blockBatchCopy(const std::vector<BlockIdPair>& copy_mapping);
     virtual void blockBatchCopy(const BlockIdPair* copy_mapping_begin, const BlockIdPair* copy_mapping_end);
@@ -133,6 +137,10 @@ public:
         use_device_malloc_block_pool_ = use_device_malloc_block_pool;
     }
 
+    void setSkipRemoteReusedWrite(bool skip_remote_reused_write) {
+        skip_remote_reused_write_ = skip_remote_reused_write;
+    }
+
     void setCPSlotMapper(std::shared_ptr<CPSlotMapper> cp_slot_mapper) {
         cp_slot_mapper_ = std::move(cp_slot_mapper);
     }
@@ -158,12 +166,19 @@ public:
     virtual size_t               totalBlocksNum() const;
     virtual size_t               maxAvailableTokensNum() const;
     virtual KVCacheTokenCapacity tokenCapacity(size_t default_seq_size_per_block) const;
-    virtual std::vector<KVCachePoolMetricsSnapshot> poolMetricsSnapshots() const;
+    virtual std::vector<CachePoolMetrics>          poolMetrics() const;
+    std::vector<KVCachePoolCapacity>                poolCapacities() const;
     /// Returns global layer id; std::numeric_limits<uint32_t>::max() indicates invalid (caller must check).
     uint32_t convertToGlobalLayerId(size_t model_id, int local_layer_id) const;
 
 protected:
-    // Which capacity snapshots evaluateInitCapacity() is allowed to consult.
+    ErrorInfo populateMatchedBlocks(const BlockTreeMatchResult& match_result, KVCacheResource& resource) const;
+    void      releaseMatchedBlockReferences(const BlockTreeMatchResult& match_result) const;
+    ErrorInfo mallocAndBindLoadTargets(KVCacheResource&                         resource,
+                                      LoadAsyncContext*                        load_context,
+                                      std::optional<double>                    max_kv_ratio,
+                                      const std::map<DeviceBlockPool*, size_t>& available) const;
+    // Which capacity metrics_list evaluateInitCapacity() is allowed to consult.
     // TOTAL_ONLY answers "can this request ever fit"; TOTAL_AND_AVAILABLE also
     // answers "can it fit right now".
     enum class InitCapacityMode {
@@ -195,21 +210,29 @@ protected:
     static size_t heldRequestBlocks(const MallocInfo& malloc_info, std::string_view tag);
     // Reuse-aware interpretation of planner output: reuse planners report
     // additional demand; no-reuse planners report the full footprint.
-    static InitBlockDemand initBlockDemand(const MallocInfo& malloc_info, size_t planned_blocks, std::string_view tag);
+    static InitBlockDemand
+    initBlockDemand(const MallocInfo& malloc_info, size_t planned_blocks, std::string_view tag, bool reuse_enabled);
+    // Shared runtime/forecast guard. Request-specific ownership and execution checks remain in the stream.
+    bool canReclaimLinearHistory(int batch_size, bool reuse_cache) const;
     // Estimate peak additional blocks for one sequence resource.
-    virtual int   estimatePeakNeedBlocks(const KVCacheResource& kv_cache_resource,
-                                         int                    seq_len,
-                                         int                    remaining_tokens,
-                                         int                    reserve_step,
-                                         bool                   enable_reuse_cache) const;
-    virtual int   estimateInitialBatchPeakNeedBlocks(int  seq_len,
-                                                     int  common_seq_len,
-                                                     int  remaining_tokens,
-                                                     int  reserve_step,
-                                                     bool enable_reuse_cache,
-                                                     int  target_batch_size) const;
+    virtual int estimatePeakNeedBlocks(const KVCacheResource& kv_cache_resource,
+                                       int                    seq_len,
+                                       int                    remaining_tokens,
+                                       int                    reserve_step,
+                                       bool                   enable_reuse_cache,
+                                       LinearCachePolicy      linear_cache_policy = LinearCachePolicy::KEEP_HISTORY,
+                                       int                    writeback_alignment_tokens = 0) const;
+    virtual int
+                  estimateInitialBatchPeakNeedBlocks(int               seq_len,
+                                                     int               common_seq_len,
+                                                     int               remaining_tokens,
+                                                     int               reserve_step,
+                                                     bool              enable_reuse_cache,
+                                                     int               target_batch_size,
+                                                     LinearCachePolicy linear_cache_policy = LinearCachePolicy::KEEP_HISTORY,
+                                                     int               writeback_alignment_tokens = 0) const;
     virtual void  checkCPShardedMallocResult(const MallocInfo&) const;
-    virtual void  decrKVCacheRef(const KVCacheResource& kvcache_resource);
+    void          decrKVCacheRef(const KVCacheResource& kvcache_resource, DeviceBlockRefType ref_type);
     size_t        logicalSeqSizePerBlockForCapacity(const std::string& tag) const;
     int           deviceCacheMetricTokensPerBlock() const;
     static size_t maxReusableMatchKeys(int seq_len, int reuse_unit_tokens) {
@@ -238,6 +261,7 @@ protected:
     std::mutex malloc_mutex_;
 
     struct PreparedKVCache {
+        ReuseAccounting                reuse_accounting;
         size_t                         matched_device_blocks = 0;
         size_t                         total_logical_blocks  = 0;
         std::vector<RequiredPositions> required_positions;
@@ -250,7 +274,10 @@ protected:
                                                      BatchKVCacheResource&                kv_resource,
                                                      const std::shared_ptr<CPSlotMapper>& cp_mapper,
                                                      PreparedKVCache&                     prepared,
-                                                     const std::function<bool(size_t)>&   valid_prefix = {});
+                                                     const std::function<bool(size_t)>&   valid_prefix           = {},
+                                                     bool                                 enable_storage_backend = true,
+                                                     std::optional<int64_t>               request_id             = {},
+                                                     bool                                 skip_linear            = false);
     bool                              materializeInitialBlocks(const MallocInfo& malloc_info,
                                                                PreparedKVCache&  prepared,
                                                                LoadAsyncContext* context,
@@ -297,11 +324,30 @@ protected:
     size_t                                 reserveBlocksForPool(size_t group_id) const;
     std::vector<DeviceBlockPoolPtr>        group_block_pools_;
     RoleType                               role_type_{RoleType::PDFUSION};
+    bool                                   skip_remote_reused_write_{false};
     // Drain pending copies before releasing the cache groups and pools.
     std::unique_ptr<GpuBlockCopy> gpu_block_copy_;
 
 private:
-    size_t groupIdForTag(std::string_view tag) const;
+    struct WritebackHeldState {
+        struct PoolState {
+            std::vector<uint32_t> refs;
+            size_t                held = 0;
+        };
+        using OwnedBlocks = std::vector<std::pair<DeviceBlockPool*, std::vector<BlockIdxType>>>;
+
+        std::mutex                            mutex;
+        std::map<DeviceBlockPool*, PoolState> pools;
+
+        void        ensurePoolLocked(DeviceBlockPool* pool);
+        OwnedBlocks buildOwned(const std::vector<SingleTypeCacheManagerPtr>& groups,
+                               const KVCacheResource&                        resource) const;
+        void        commitLocked(const OwnedBlocks& owned) noexcept;
+        void        releaseLocked(const OwnedBlocks& owned) noexcept;
+    };
+
+    size_t                              groupIdForTag(std::string_view tag) const;
+    std::shared_ptr<WritebackHeldState> writeback_held_state_ = std::make_shared<WritebackHeldState>();
 };
 
 using CoordinatorCacheManagerPtr = std::shared_ptr<CoordinatorCacheManager>;

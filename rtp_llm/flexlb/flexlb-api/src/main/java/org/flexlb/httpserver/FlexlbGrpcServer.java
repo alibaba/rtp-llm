@@ -124,7 +124,7 @@ public class FlexlbGrpcServer {
         reportExecutorMetrics();
 
         server =
-                NettyServerBuilder.forPort(port)
+                createServerBuilder(port)
                         .channelType(NioServerSocketChannel.class)
                         .bossEventLoopGroup(bossGroup)
                         .workerEventLoopGroup(grpcServerEventLoopGroup)
@@ -139,6 +139,7 @@ public class FlexlbGrpcServer {
                                         grpcQosHeaderInterceptor))
                         .maxInboundMessageSize(org.flexlb.constant.GrpcConstants.MAX_MESSAGE_SIZE)
                         .flowControlWindow(4 * 1024 * 1024)
+                        .permitKeepAliveTime(30, TimeUnit.SECONDS)
                         .build()
                         .start();
 
@@ -210,6 +211,10 @@ public class FlexlbGrpcServer {
                 Thread.currentThread().interrupt();
             }
         }
+    }
+
+    protected NettyServerBuilder createServerBuilder(int port) {
+        return NettyServerBuilder.forPort(port);
     }
 
     private void registerMetrics() {

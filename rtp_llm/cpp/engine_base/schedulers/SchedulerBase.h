@@ -36,10 +36,23 @@ public:
     virtual absl::StatusOr<ScheduleOutput> scheduleConservative(int /*propose_step*/) {
         return schedule();
     }
-    virtual absl::Status stop()             = 0;
-    virtual bool         empty()            = 0;
-    virtual int64_t      lastScheduleTime() = 0;
-    virtual int64_t      onflightStreams()  = 0;
+    // Wake the engine loop while its current step may still own resources.
+    virtual absl::Status requestStop() {
+        return stop();
+    }
+    virtual absl::Status stop() = 0;
+
+    // Complete requests cancelled by stop() after the executor has drained.
+    virtual void finalizeCancelledStreams() {}
+
+    // Invoked after the engine thread and executor-owned workers have exited.
+    // Schedulers that retain in-flight stream resources during stop release them here.
+    virtual absl::Status finalizeStop() {
+        return absl::OkStatus();
+    }
+    virtual bool    empty()            = 0;
+    virtual int64_t lastScheduleTime() = 0;
+    virtual int64_t onflightStreams()  = 0;
 
     virtual std::vector<EngineScheduleInfo::TaskInfo> waitingTaskList() {
         return {};
@@ -47,7 +60,9 @@ public:
     virtual std::vector<EngineScheduleInfo::TaskInfo> runningTaskList() {
         return {};
     }
-    virtual void updateSchedulerInfo(const std::string& scheduler_info) {}
+    virtual absl::Status updateSchedulerInfo(const std::string& scheduler_info) {
+        return absl::OkStatus();
+    }
 };
 
 }  // namespace rtp_llm

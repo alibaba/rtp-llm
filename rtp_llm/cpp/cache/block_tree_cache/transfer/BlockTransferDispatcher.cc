@@ -1,7 +1,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferDispatcher.h"
 
-#include <algorithm>
-#include <exception>
+#include <atomic>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -9,6 +9,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferAsyncContext.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/MultiRankBlockTransferEngine.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/PerRankBlockTransferEngine.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferBatchAsyncContext.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferStageState.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
@@ -16,146 +17,254 @@
 
 namespace rtp_llm {
 
+class BlockTransferDispatcher::InflightTicket {
+public:
+    explicit InflightTicket(const BlockTransferDispatcher& dispatcher): dispatcher_(dispatcher) {
+        std::lock_guard<std::mutex> lock(dispatcher_.inflight_mutex_);
+        RTP_LLM_CHECK(dispatcher_.inflight_count_ < std::numeric_limits<size_t>::max());
+        ++dispatcher_.inflight_count_;
+    }
+    ~InflightTicket() noexcept {
+        std::lock_guard<std::mutex> lock(dispatcher_.inflight_mutex_);
+        RTP_LLM_CHECK(dispatcher_.inflight_count_ != 0);
+        if (--dispatcher_.inflight_count_ == 0) {
+            dispatcher_.inflight_cv_.notify_all();
+        }
+    }
+    InflightTicket(const InflightTicket&)            = delete;
+    InflightTicket& operator=(const InflightTicket&) = delete;
+
+private:
+    const BlockTransferDispatcher& dispatcher_;
+};
+
+struct BlockTransferDispatcher::TargetBlockSafetyHandler {
+    TargetBlockSafetyHandler(std::shared_ptr<BlockTreeReclaimer> reclaimer,
+                             TransferCompletionKey key,
+                         TransferDoneCallback           done):
+        reclaimer(std::move(reclaimer)), key(std::move(key)), done(std::move(done)) {}
+
+    void complete(TransferResult result) {
+        if (claimed.exchange(true))
+            return;
+        if (result.checkNeedFreeze())
+            reclaimer->freezeTargetBlocksWithTraceIDAndStillIOWorkerID(key, result.still_io_worker_ids);
+        else
+            reclaimer->unregisterTask(key);
+        auto       notify  = std::move(done);
+        const bool unknown = result.status.code() == ErrorCode::TRANSFER_COMPLETION_UNKNOWN;
+        try {
+            notify(std::move(result));
+        } catch (...) {
+            if (unknown) {
+                std::fputs("unknown transfer business completion could not be delivered safely\n", stderr);
+                std::fflush(stderr);
+                std::abort();
+            }
+            {
+                std::lock_guard<std::mutex> lock(consumer_exception_mutex);
+                consumer_exception = std::current_exception();
+            }
+            throw;
+        }
+    }
+
+    std::shared_ptr<BlockTreeReclaimer> reclaimer;
+    TransferCompletionKey key;
+    TransferDoneCallback                   done;
+    std::atomic<bool>                      claimed{false};
+    std::mutex                             consumer_exception_mutex;
+    std::exception_ptr                     consumer_exception;
+};
+
+std::shared_ptr<BlockTransferDispatcher::InflightTicket> BlockTransferDispatcher::trackTransfer() const {
+    return std::make_shared<InflightTicket>(*this);
+}
+
 BlockTransferDispatcher::BlockTransferDispatcher(std::shared_ptr<PerRankBlockTransferEngine>   per_rank_engine,
-                                                 std::shared_ptr<MultiRankBlockTransferEngine> multi_rank_engine,
-                                                 size_t max_descriptors_per_batch):
+                                                 std::shared_ptr<BlockTreeReclaimer>           reclaimer,
+                                                 std::shared_ptr<MultiRankBlockTransferEngine> multi_rank_engine):
     per_rank_engine_(std::move(per_rank_engine)),
     multi_rank_engine_(std::move(multi_rank_engine)),
-    max_descriptors_per_batch_(max_descriptors_per_batch) {
-    RTP_LLM_CHECK(max_descriptors_per_batch_ > 0);
-}
+    reclaimer_(std::move(reclaimer)) {}
 
 BlockTransferDispatcher::~BlockTransferDispatcher() {
-    drainTransfers();
+    shutdown();
 }
 
-void BlockTransferDispatcher::drainTransfers() const {
-    bool observed = false;
-    for (;;) {
-        std::vector<std::shared_future<void>> completions;
-        {
-            std::lock_guard<std::mutex> lock(completion_mutex_);
-            completions.swap(transfer_completions_);
-        }
-        if (completions.empty()) {
-            return;
-        }
-        if (!observed && drain_observer_for_test_) {
-            observed = true;
-            drain_observer_for_test_();
-        }
-        for (const auto& completion : completions) {
-            completion.wait();
-        }
-        // A callback may have submitted another transfer before returning.
+void BlockTransferDispatcher::shutdown() const {
+    if (per_rank_engine_)
+        per_rank_engine_->shutdown();
+    waitForTransfers();
+}
+
+void BlockTransferDispatcher::waitForTransfers() const {
+    std::unique_lock<std::mutex> lock(inflight_mutex_);
+    if (inflight_count_ != 0 && drain_observer_for_test_) {
+        lock.unlock();
+        drain_observer_for_test_();
+        lock.lock();
     }
+    inflight_cv_.wait(lock, [this] { return inflight_count_ == 0; });
 }
 
 std::shared_ptr<TransferAsyncContext> BlockTransferDispatcher::executePerRank(TransferTask task) const {
-    if (task.expired()) {
-        return std::make_shared<CompletedTransferAsyncContext>(
-            TransferResult(ErrorInfo(ErrorCode::DEADLINE_EXCEEDED, "transfer deadline exceeded before TE submission"),
-                           CacheCopyError::NOT_EXECUTED),
-            task.descriptors().size());
+    const auto numeric_trace_id = task.traceId();
+    const auto trace_id         = std::to_string(numeric_trace_id);
+    RTP_LLM_LOG_DEBUG("transfer_lifecycle event=worker_execute_enter trace=%s request=%ld",
+                      trace_id.c_str(), task.requestId().value_or(-1));
+    // Allocate the owner and its completion path before registering execution.
+    // The safety callback owns the registry, not the dispatcher's business lifetime.
+    const auto ticket  = trackTransfer();
+    auto       context = std::make_shared<TransferBatchAsyncContext>(task.descriptors().size());
+    auto safety = std::make_shared<TransferBufferSafetyTracker>([registry = reclaimer_, trace_id] {
+        registry->ioFinishedOnWorkerWithTraceID(trace_id);
+    });
+    if (numeric_trace_id == 0 || !reclaimer_->registerOnWorkerTaskWithTraceID(trace_id)) {
+        const auto* reason = numeric_trace_id == 0 ? "empty transfer trace" : "duplicate transfer trace";
+        RTP_LLM_LOG_WARNING("%s: trace=%s", reason, trace_id.c_str());
+        TransferResult result(ErrorInfo(ErrorCode::INVALID_PARAMS, std::string(reason) + ": " + trace_id),
+                              CacheCopyError::NOT_EXECUTED);
+        // This input never reaches I/O. Do not finish or overwrite the existing trace.
+        result.buffer_safe = true;
+        return std::make_shared<CompletedTransferAsyncContext>(std::move(result), task.descriptors().size());
     }
-    return per_rank_engine_->execute(std::move(task));
+    block_tree_cache_detail::ScopeRollback close_submission([safety] {
+        safety->finishSubmitting();
+    });
+    if (task.expired()) {
+        TransferResult result(
+            ErrorInfo(ErrorCode::DEADLINE_EXCEEDED, "transfer deadline exceeded before TE submission"),
+            CacheCopyError::NOT_EXECUTED);
+        result.buffer_safe = true;  // No batch was submitted.
+        close_submission.run();
+        context->complete(std::move(result));
+        return context;
+    }
+    TransferAsyncContext::DoneCallback complete =
+        [ticket, context](TransferResult result) { context->complete(std::move(result)); };
+    TransferResult observation_failure(ErrorInfo(
+        ErrorCode::TRANSFER_COMPLETION_UNKNOWN, "failed to observe submitted local transfer completion"));
+    close_submission.dismiss();
+    auto child = per_rank_engine_->execute(std::move(task), std::move(safety));
+    if (!child) {
+        context->complete(ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "transfer engine returned a null context"));
+    } else {
+        try {
+            child->onDone(complete);
+        } catch (...) {
+            // The producer still owns its proof even when business observation fails.
+            try {
+                if (child->done()) {
+                    complete(child->result());
+                    return context;
+                }
+            } catch (...) {}
+            complete(std::move(observation_failure));
+        }
+    }
+    return context;
 }
 
-std::shared_ptr<TransferAsyncContext> BlockTransferDispatcher::executeMultiRank(TransferTask task) const {
+std::shared_ptr<TransferAsyncContext>
+BlockTransferDispatcher::executeMultiRank(TransferTask task, const char* completion_operation) const {
     if (multi_rank_engine_ != nullptr) {
-        return multi_rank_engine_->execute(std::move(task));
+        return multi_rank_engine_->execute(std::move(task), completion_operation);
     }
     return executePerRank(std::move(task));
 }
 
-void BlockTransferDispatcher::runTransfer(TransferTask task, TransferDoneCallback callback) const {
-    auto completion = std::make_shared<std::promise<void>>();
-    {
-        std::lock_guard<std::mutex> lock(completion_mutex_);
-        transfer_completions_.erase(
-            std::remove_if(transfer_completions_.begin(), transfer_completions_.end(), [](const auto& future) {
-                return future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-            }),
-            transfer_completions_.end());
-        transfer_completions_.push_back(completion->get_future().share());
-    }
-    callback =
-        [completion, block_count = task.descriptors().size(), done = std::move(callback)](TransferResult result) {
-            result.expandBlockErrors(block_count);
-            // Context readiness can precede callback execution. Drain only after
-            // the callback has submitted settlement (also on an exception).
-            block_tree_cache_detail::ScopeRollback completed([&] { completion->set_value(); });
-            if (!result.ok()) {
-                RTP_LLM_LOG_ERROR("block transfer failed: descriptor_count=%zu, error_type=%s, error_code=%d, details=%s",
-                                  block_count,
-                                  cacheCopyErrorName(result.copy_error),
-                                  static_cast<int>(result.status.code()),
-                                  result.status.ToString().c_str());
-            }
-            done(std::move(result));
-        };
-    const auto& descriptors = task.descriptors();
-    if (descriptors.empty()) {
-        callback(ErrorInfo(ErrorCode::INVALID_PARAMS, "transfer task contains no descriptors"));
-        return;
-    }
-    if (task.expired()) {
-        callback(TransferResult(ErrorInfo(ErrorCode::DEADLINE_EXCEEDED, "transfer deadline exceeded before dispatch"),
-                                CacheCopyError::NOT_EXECUTED));
-        return;
-    }
-
-    struct DescriptorGroup {
-        Tier                            source{Tier::NONE};
-        Tier                            target{Tier::NONE};
-        size_t                          group_set_id{0};
-        std::vector<TransferDescriptor> descriptors;
-        std::vector<size_t>             indices;
-    };
-
-    std::vector<DescriptorGroup> groups;
-    for (size_t index = 0; index < descriptors.size(); ++index) {
-        const auto& descriptor = descriptors[index];
-        const auto  group      = std::find_if(groups.begin(), groups.end(), [&descriptor](const DescriptorGroup& item) {
-            return item.source == descriptor.source_tier && item.target == descriptor.target_tier
-                   && item.group_set_id == descriptor.group_set_id;
-        });
-        if (group != groups.end()) {
-            group->descriptors.push_back(descriptor);
-            group->indices.push_back(index);
-        } else {
-            groups.push_back(DescriptorGroup{
-                descriptor.source_tier, descriptor.target_tier, descriptor.group_set_id, {descriptor}, {index}});
-        }
-    }
-
-    auto stage_state = std::make_shared<TransferStageState>(std::move(callback), descriptors.size());
-    for (const auto& group : groups) {
-        const size_t batch_limit = max_descriptors_per_batch_;
-        for (size_t begin = 0; begin < group.descriptors.size(); begin += batch_limit) {
-            const size_t                    end = std::min(begin + batch_limit, group.descriptors.size());
-            std::vector<TransferDescriptor> batch(group.descriptors.begin() + begin, group.descriptors.begin() + end);
-            std::vector<size_t>             indices(group.indices.begin() + begin, group.indices.begin() + end);
-            stage_state->addBatch();
-            try {
-                auto context = executeMultiRank(task.subtask(std::move(batch)));
-                if (context == nullptr) {
-                    stage_state->completeBatch(
-                        ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "transfer engine returned a null context"), indices);
-                    continue;
+std::vector<TransferTargetBlock> BlockTransferDispatcher::resolveTargetBlockRefs(const TransferTask& task) const {
+    std::vector<TransferTargetBlock> targets;
+    const auto& groups       = multi_rank_engine_ ? multi_rank_engine_->groupSets() : per_rank_engine_->groupSets();
+    for (const auto& descriptor : task.descriptors()) {
+        const GroupSet* group = descriptor.group_set_id < groups.size() ? groups[descriptor.group_set_id].get() : nullptr;
+        for (size_t member = 0; member < descriptor.target_blocks.size(); ++member) {
+                std::shared_ptr<IBlockPool> pool;
+                if (group) {
+                if (descriptor.target_tier == Tier::DEVICE && member < group->devicePools().size())
+                        pool = group->devicePools()[member];
+                else if (descriptor.target_tier == Tier::HOST)
+                        pool = group->hostPool();
+                else if (descriptor.target_tier == Tier::DISK)
+                        pool = group->diskPool();
                 }
-                context->onDone([stage_state, indices](TransferResult result) {
-                    stage_state->completeBatch(std::move(result), indices);
-                });
-            } catch (const std::exception& error) {
-                stage_state->completeBatch(ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, error.what()), indices);
+            targets.push_back({std::move(pool), descriptor.target_blocks[member]});
+            }
+    }
+    return targets;
+}
+
+void BlockTransferDispatcher::registerTargetsAndSubmitTransfer(TransferTask task,
+                                                TransferDoneCallback done,
+                                                const char*          completion_operation) const {
+    auto safety_handler = std::make_shared<TargetBlockSafetyHandler>(reclaimer_, task.traceId(), std::move(done));
+    // Construct the subscription before starting any I/O. The child's callback
+    // vector may still reject it; that path also passes through this finalizer.
+    TransferAsyncContext::DoneCallback complete =
+        [safety_handler](TransferResult result) { safety_handler->complete(std::move(result)); };
+    TransferResult observation_failure(
+        ErrorInfo(ErrorCode::TRANSFER_COMPLETION_UNKNOWN, "failed to observe submitted transfer completion"));
+    std::shared_ptr<TransferAsyncContext> context;
+    const bool remote = multi_rank_engine_ != nullptr;
+    const auto ranks = remote ? multi_rank_engine_->workerCount() : 1;
+    if (ranks && !reclaimer_->registerTask(safety_handler->key, {remote, ranks}, resolveTargetBlockRefs(task))) {
+        TransferResult duplicate(ErrorInfo(ErrorCode::INVALID_PARAMS, "duplicate or empty transfer trace"),
+                                 CacheCopyError::NOT_EXECUTED);
+        duplicate.buffer_safe = true;
+        safety_handler->done(std::move(duplicate));
+        return;
+    }
+    try {
+        context = executeMultiRank(std::move(task), completion_operation);
+        if (!context) {
+            safety_handler->complete(ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "transfer engine returned a null context"));
+            return;
+        }
+        context->onDone(std::move(complete));
+    } catch (...) {
+        {
+            std::lock_guard<std::mutex> lock(safety_handler->consumer_exception_mutex);
+            if (safety_handler->consumer_exception == std::current_exception())
+                throw;
+        }
+        if (!context) {
+            reclaimer_->unregisterTask(safety_handler->key);
+            throw;
+        }
+        auto result = std::move(observation_failure);
+        try {
+            if (context && context->done()) {
+                result = context->result();
+            }
+        } catch (...) {
+            // A failed observation cannot prove a submitted execution safe.
+        }
+        safety_handler->complete(std::move(result));
+        }
+}
+
+void BlockTransferDispatcher::runTransfer(TransferTask         task,
+                                          TransferDoneCallback callback,
+                                          const char*          completion_operation) const {
+    // Keep a local owner even if the final callback completes synchronously.
+    const auto ticket = trackTransfer();
+    callback = [ticket, block_count = task.descriptors().size(), done = std::move(callback)](TransferResult result) {
+        if (!result.ok()) {
+            try {
+                RTP_LLM_LOG_ERROR(
+                    "block transfer failed: descriptor_count=%zu, error_type=%s, error_code=%d, details=%s",
+                    block_count,
+                    cacheCopyErrorName(result.copy_error),
+                    static_cast<int>(result.status.code()),
+                    result.status.ToString().c_str());
             } catch (...) {
-                stage_state->completeBatch(
-                    ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "unknown transfer submission exception"), indices);
+                // Optional diagnostics cannot prevent mandatory business completion.
             }
         }
-    }
-    stage_state->finishSubmitting();
+        done(std::move(result));
+    };
+    registerTargetsAndSubmitTransfer(std::move(task), std::move(callback), completion_operation);
 }
 
 void BlockTransferDispatcher::cancelPendingStagingTransfers() const {

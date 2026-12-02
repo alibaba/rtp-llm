@@ -51,6 +51,12 @@ struct GptModelDescription {
     MoeConfig moe_runtime_config;
 };
 
+enum class MtpIndexerRole : int32_t {
+    NORMAL = 0,
+    SEED   = 1,
+    REUSE  = 2,
+};
+
 struct GptModelInitParams {
     const rtp_llm::Weights                       weights;
     const GptModelDescription                    description;
@@ -87,6 +93,7 @@ enum GptModelInputIndex : size_t {
     sequenceLengths,
     prefixLengths,
     cacheStorePublishStartTokens,
+    p2pFinalPrefill,
     maxKernelBlocksPerBatch,
     maxBlocksPerBatch,
     cacheKeysWidth,
@@ -110,6 +117,8 @@ enum GptModelInputIndex : size_t {
     skipRun,
     gptModelRequestLength,  // length of request id & pd_separation
     isFakeStream,
+    linearReplayBatch,
+    linearReplayGroups,
     // last_hidden_states can have a different row count from combo_tokens for
     // DSpARK prefill seeding, so transmit its leading dimension explicitly.
     mtpHiddenStatesRows,
@@ -130,6 +139,7 @@ enum GptModelInputIndex : size_t {
     // [group, batch, blocks].
     kvCacheKernelBlockIdRank,
     kvCacheBlockIdRank,
+    requestDeadlineMsLength,
     // Root-owned execution flags used by target-prefill and hidden-state capture.
     // Keep these at the end so existing shape-hint indices remain unchanged.
     skipLmHead,
@@ -139,6 +149,7 @@ enum GptModelInputIndex : size_t {
     engramTokenWindowWidth,
     kvCacheCopyTokenLengths,
     recordExecutionId,
+    p2pDeadlineSourceTimeMs,
     gptModelInputLength,
 };
 
@@ -165,6 +176,7 @@ enum GptModelInputDeviceBit : uint32_t {
     kDeviceBitComboPositionIds    = 1u << 12,
     kDeviceBitTextTokensMask      = 1u << 13,
     kDeviceBitMmFeaturesLocs      = 1u << 14,
+    kDeviceBitRequestDeadlineMs   = 1u << 17,
     kDeviceBitEngramWindows       = 1u << 15,
     kDeviceBitMmFeaturesSpans     = 1u << 16,
 };
@@ -178,9 +190,10 @@ enum GptModelInputControlFlag : uint32_t {
     kControlFakeStream          = 1u << 5,
     kControlTargetVerify        = 1u << 6,
     kControlPdSeparation        = 1u << 7,
-    kControlDecodeEntrance      = 1u << 8,
     kControlOpaqueKvCacheStore  = 1u << 9,
     kControlShutdown            = 1u << 10,
+    kControlMiddleChunkOnly     = 1u << 11,
+    kControlDraftExtend         = 1u << 12,
 };
 
 GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs);
@@ -277,6 +290,10 @@ public:
     // Prefill CP cannot recover the full target hidden sequence from its
     // last-hidden output, so initialization must know whether this rank-local
     // hand-off exists before admitting CPRR execution.
+    virtual void          loadMtpIndexerTopk(const torch::Tensor&) {}
+    virtual torch::Tensor snapshotMtpIndexerTopk(int64_t) {
+        return {};
+    }
     virtual bool hasMtpTargetHiddenBuffer() const {
         return false;
     }

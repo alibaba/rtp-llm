@@ -1,4 +1,5 @@
 #pragma once
+#include "rtp_llm/cpp/normal_engine/speculative/MtpTargetLogprobs.h"
 
 #include "rtp_llm/cpp/normal_engine/NormalBatchStreamProcessor.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
@@ -21,13 +22,9 @@ public:
         NormalBatchStreamProcessor(model_config, pd_sep_config, profiling_debug_logging_config, cache_config, warm_up),
         propose_step_(sp_config.gen_num_per_cycle),
         vocab_size_(model_config.vocab_size),
-        is_dspark_(sp_config.type == SP_TYPE_DSPARK),
+        is_block_draft_(isBlockDraftType(sp_config.type)),
         dspark_mask_token_id_(static_cast<int32_t>(sp_config.sp_dspark_mask_token_id)),
         dspark_sample_from_anchor_(sp_config.sp_dspark_sample_from_anchor) {}
-
-    size_t positionIdLenFactor() const {
-        return model_input_gatherer_config_.position_id_len_factor;
-    }
 
     mtp::DraftInputLayout draftInputLayout() const;
 
@@ -47,8 +44,28 @@ public:
                                 const speculative::SpeculativeSamplerOutput& spec_decode_output,
                                 const MergedOutput&                          draft_prefill_output) const;
 
+    absl::Status dispatchPrefill(const StreamGroups&      stream_groups,
+                                 const MergedOutput&      prefill_output,
+                                 const MergedOutput&      propose_output,
+                                 const torch::Tensor&     draft_last_hidden_states,
+                                 const MtpTargetLogprobs& target_logprobs) const;
+
+    absl::Status dispatchDecode(const StreamGroups&                          stream_groups,
+                                const speculative::SpeculativeSamplerOutput& spec_decode_output,
+                                const MergedOutput&                          draft_prefill_output,
+                                MtpTargetLogprobs                            target_logprobs) const;
+
+    void finalizeDecodeTargetLogprobs(const StreamGroups&                          stream_groups,
+                                      const speculative::SpeculativeSamplerOutput& spec_decode_output,
+                                      MtpTargetLogprobs&                           target_logprobs) const;
+
     absl::StatusOr<GptModelInputs> gatherDecodeModelInput(const StreamGroups& stream_groups,
                                                           TensorHolder&       host_holder) const;
+    absl::Status                   gatherLinearReplayInputs(const StreamGroups&                             stream_groups,
+                                                            const CacheConfig&                              cache_config,
+                                                            GptModelInputs&                                 model_input,
+                                                            TensorHolder&                                   host_holder,
+                                                            std::vector<GenerateStream::LinearReplayRound>& rounds) const;
 
     // Produce the next round's immutable page table by applying the exact
     // linear-cache permutation used by GenerateStream::specUpdate.  FULL/SWA
@@ -59,6 +76,11 @@ public:
                                                       const torch::Tensor&               accept_lengths,
                                                       const std::vector<CacheGroupType>& group_types,
                                                       int64_t                            seq_size_per_block);
+    static torch::Tensor advanceLinearCacheBlockTable(const torch::Tensor&               current_table,
+                                                      const torch::Tensor&               previous_seq_lengths,
+                                                      const torch::Tensor&               accept_lengths,
+                                                      const std::vector<CacheGroupType>& group_types,
+                                                      const std::vector<int64_t>&        group_spans);
 
     absl::StatusOr<SamplerInputs> gatherSpecSamplerInput(const StreamGroups&                         stream_groups,
                                                          const GptModelOutputs&                      model_output,
@@ -154,12 +176,14 @@ protected:
                                       const MergedOutput&                prefill_output,
                                       const MergedOutput&                propose_output,
                                       const torch::Tensor&               draft_last_hidden_states,
+                                      const MtpTargetLogprobs&           target_logprobs,
                                       const torch::Tensor&               new_tokens_all,
                                       std::vector<StreamSpecUpdateInfo>& spec_update_infos) const;
 
     void prepareDecodeSpecUpdateInfo(const StreamGroups&                          stream_groups,
                                      const speculative::SpeculativeSamplerOutput& spec_decode_output,
                                      const MergedOutput&                          draft_prefill_output,
+                                     MtpTargetLogprobs&                           target_logprobs,
                                      std::vector<StreamSpecUpdateInfo>&           spec_update_infos) const;
 
     void gatherHiddenStates(const StreamGroups& stream_groups, GptModelInputs& model_input) const;
@@ -170,10 +194,10 @@ protected:
     }
 
     int     propose_step_;
-    size_t  vocab_size_                = 0;
-    bool    is_dspark_                 = false;
-    int32_t dspark_mask_token_id_      = -1;
-    bool    dspark_sample_from_anchor_ = true;
+    size_t  vocab_size_                   = 0;
+    bool    is_block_draft_                = false;
+    int32_t dspark_mask_token_id_         = -1;
+    bool    dspark_sample_from_anchor_     = true;
 
     // DSpARK proposal constants are grow-only device buffers. Keeping them on
     // device is required by RTP_LLM_STREAM_ASYNC: no accept-length D2H is

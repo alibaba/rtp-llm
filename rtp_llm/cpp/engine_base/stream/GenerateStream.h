@@ -1,4 +1,7 @@
 #pragma once
+#include "rtp_llm/cpp/engine_base/stream/FrontendMetricsStep.h"
+
+#include "rtp_llm/cpp/utils/AsyncProfilingScope.h"
 
 #include "absl/status/statusor.h"
 #include "autil/TimeUtility.h"
@@ -21,7 +24,9 @@
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <limits>
 #include <mutex>
+#include <functional>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -54,6 +59,11 @@ struct StreamUpdateInfo {
         GenerationPrefillCudaGraphStatus::NOT_REQUESTED};
     // Appended to preserve existing aggregate initializers. CPU context rows.
     const torch::Tensor custom_output{};
+    const torch::Tensor token_logprobs{};
+    const torch::Tensor top_logprob_token_ids{};
+    const torch::Tensor top_logprobs{};
+    int32_t             logprobs_offset = 0;
+    int                 kv_ready_token_count = -1;
 };
 
 struct StreamSpecUpdateInfo {
@@ -76,9 +86,14 @@ struct StreamSpecUpdateInfo {
 
     // Rejection-sampling result for this speculative decode round. Prefill
     // updates leave speculative_propose_step at zero and are not counted.
-    int  speculative_propose_step       = 0;
-    int  accepted_draft_tokens          = 0;
-    bool draft_token_ids_are_point_mass = false;
+    int           speculative_propose_step = 0;
+    int           accepted_draft_tokens    = 0;
+    torch::Tensor token_logprobs;
+    torch::Tensor top_logprob_token_ids;
+    torch::Tensor top_logprobs;
+    int32_t       logprobs_offset = 0;
+    int           kv_ready_token_count = -1;
+    bool          draft_token_ids_are_point_mass = false;
 };
 
 struct SpeculativeExecutorStreamOutput {
@@ -166,6 +181,16 @@ public:
     // A positive wait_timeout_ms bounds only the consumer condition-variable
     // wait. Zero waits without a caller interval; a request deadline, when
     // configured, remains authoritative.
+    virtual bool beginFrontendMetricsStep() {
+        return false;
+    }
+    virtual void endFrontendMetricsStep() {}
+    virtual bool hasPendingFrontendMetrics() const {
+        return false;
+    }
+    virtual bool publishFrontendMetrics(const FrontendMetricUpdate&) {
+        return false;
+    }
     virtual ErrorResult<GenerateOutputs> nextOutput(int64_t wait_timeout_ms = 0) = 0;
     // RPC consumers can serialize a compact terminal result without materializing
     // per-beam tensors. Other stream implementations retain their existing path.
@@ -189,6 +214,13 @@ public:
                     RecordedTokenTiming*        timings          = nullptr,
                     size_t                      timing_count     = 0);
     bool updateKvCacheBlocks(const torch::Tensor& src_batch_indices);
+    void updateWithoutLock(const StreamUpdateInfo& update_info,
+                           bool                    update_processor = true,
+                           RecordedTokenTiming*    timings = nullptr,
+                           size_t                  timing_count = 0);
+    int  writebackKVReadyTokenCount() const {
+        return writeback_kv_ready_token_count_;
+    }
 
     virtual size_t scoreLen() const {
         return score_len_ == 0 ? 1 : score_len_;
@@ -204,9 +236,17 @@ public:
     virtual absl::Status initKVBlock();
     virtual absl::Status incrKVBlock();
     virtual void         releaseResource();
+    void                 setKVCacheWriteProgress(uint64_t step, const std::shared_ptr<torch::Event>& event = {});
+    // Observe Engine release and Connector lease completion during cancellation.
+    bool hasPendingLocalCleanup() const;
+    // Callbacks may run on the Engine or transport thread and should only enqueue work.
+    void                 onLocalCleanupProgress(std::function<void()> callback);
     int                  nextNeedBlockNums(int reserve_step) const;
-    int                  estimateInitialNeedBlocks() const;
-    int                  estimatePeakNeedBlocks(int remaining_tokens) const;
+    int                  estimateInitialNeedBlocks(const std::string& pool_tag = {}) const;
+    int                  estimatePeakNeedBlocks(int remaining_tokens, const std::string& pool_tag = {}) const;
+    // Scheduler boundary: commit pending output work, then expose reclaimed
+    // history through the allocator's real available-block count for admission.
+    void                 drainLinearHistoryForAdmission();
     void                 setNeedReleaseResource(bool need_release_resource);
     bool                 hasCacheKeys() const;
     const CacheKeysType& cacheKeys(int32_t batch_id = 0) const;
@@ -250,14 +290,19 @@ public:
     int    seqLength() const;
     // NOTE: In generatestream, set seq len must use setSeqLength api, we need to save start_check_seq_length_
     // for checking EOS and stop words
-    void    setSeqLength(int seq_length);
-    int     seqSizePerBlock() const;
-    int     contextLength() const;
-    int     prefixLength() const;
-    int     reuseLength() const;
-    int     initialReuseLength() const;
-    size_t  maxTokenNum() const;
-    size_t  nextStepSeqLengthLimit() const;
+    void   setSeqLength(int seq_length);
+    int    seqSizePerBlock() const;
+    int    contextLength() const;
+    int    prefixLength() const;
+    int    reuseLength() const;
+    int    initialReuseLength() const;
+    size_t maxTokenNum() const;
+    size_t nextStepSeqLengthLimit() const;
+    // Prefill produces the first output token. Only a later token needs Decode KV.
+    bool needsDecodeAfterPrefill() const {
+        return maxTokenNum() > static_cast<size_t>(inputLength()) + 1;
+    }
+
     void    setReuseLength(int reuse_length);
     void    setLocalReuseLength(int length);
     void    setDeviceReuseLength(int length);
@@ -270,15 +315,27 @@ public:
     void    setDiskReuseLength(int length);
     int     diskReuseLength() const;
     void    setInitialReuseLength(int initial_reuse_length);
+    void    setWritebackFirstUseLength(int length);
+    int     writebackFirstUseLength() const;
     void    incLastOutputPos();
-    void    setPrefillReuseLength(int64_t total, int64_t local, int64_t remote, int64_t memory);
+    void    setPrefillReuseLength(int64_t total,
+                                  int64_t local,
+                                  int64_t remote,
+                                  int64_t memory,
+                                  int64_t disk,
+                                  bool    independent_pools,
+                                  int     writeback_first_use_len = 0);
+    int     prefillWritebackFirstUseLength() const;
     int64_t prefillTotalReuseLen() const;
     int64_t prefillLocalReuseLen() const;
     int64_t prefillRemoteReuseLen() const;
     int64_t prefillMemoryReuseLen() const;
+    int64_t prefillDiskReuseLen() const;
+    bool    prefillUsesIndependentBlockPools() const;
 
     // ---- chunked prefill (PREFILL / PDFUSION roles) ----
-    // reuse_length_ is the current chunk start, and advances after each middle chunk.
+    // reuse_length_ is the current chunk start. Ordinary result handling advances middle chunks;
+    // PP advances every submitted context chunk, including the final chunk, before the next schedule.
     // When useChunkWindow() is true, contextLength() returns the current chunk length.
     // initial_reuse_length_ stays frozen for cache-hit metrics.
     void setChunkSize(int chunk_size) {
@@ -295,9 +352,10 @@ public:
         warmup_chunk_window_ = true;
     }
     bool useChunkWindow() const;   // enabled + RUNNING/warmup + context -> window funcs return chunk view
-    int  currentChunkLen() const;  // tokens to compute in the current chunk
+    int  currentChunkLen() const;  // current chunk length, or all remaining prefill tokens when chunking is disabled
     bool isLastChunk() const;      // current chunk reaches seqLength()
     bool isMiddleChunk() const;    // chunked + context + !last → no sample / no output row
+    bool hasPendingChunk() const;  // remaining context window, read consistently with result updates
     void advanceChunk();           // reuse_length_ += currentChunkLen()
     bool hasAdvancedChunk() const {
         return chunk_advanced_;
@@ -322,6 +380,23 @@ public:
 
     void step();
     void spStep();
+    void addFrontendContextExecuteMetrics(int64_t execute_time_us,
+                                          int64_t context_token_num,
+                                          int64_t context_token_num_with_cache);
+    void addFrontendGenerateExecuteMetrics(int64_t execute_time_us, int64_t generate_token_num);
+    void mergePrefillFrontendContextMetrics(int64_t tokens,
+                                            int64_t tokens_with_cache,
+                                            int64_t execute_us,
+                                            int64_t execute_with_cache_us);
+    // Cache-load completion already owns the stream mutex.
+    void    mergePrefillFrontendContextMetricsWithoutLock(int64_t tokens,
+                                                          int64_t tokens_with_cache,
+                                                          int64_t execute_us,
+                                                          int64_t execute_with_cache_us);
+    int64_t frontendContextTokenNum() const;
+    int64_t frontendContextTokenNumWithCache() const;
+    int64_t frontendContextExecuteTimeUs() const;
+    int64_t frontendContextExecuteTimeWithCacheUs() const;
 
     // Raw multimodal accessors — return the full per-image vectors/tensor unfiltered.
     // Stream is a pure data holder; NormalModelInputGatherer omits fully reused images
@@ -341,7 +416,13 @@ public:
     void    recordCanRunTime();
     void    recordLoadingCacheStartTime();
     void    recordLoadingCacheDoneTime();
+    void    recordKvReadyTime(int64_t time_us);
     void    recordRunningTime();
+    void    recordPrefillPreviousReleaseTime(int64_t time_us);
+    void    recordPrefillDispatchTime(int64_t time_us);
+    void    recordPrefillForwardTime(int64_t time_us);
+    void    startCacheExposedWait(int64_t time_us);
+    void    endCacheExposedWait(int64_t time_us);
 
     // 统一的事件上报接口，替代原先所有 reportXX 方法。
     // 外部线程调用时自动加锁保护 error_info 和 events_ 的一致性。
@@ -367,7 +448,7 @@ public:
             generation_done_time_us_ = autil::TimeUtility::currentTimeInMicroSeconds();
         }
         if (event == StreamEvents::Error || event == StreamEvents::GenerateDone
-            || event == StreamEvents::NeedRemoteGenerate) {
+            || event == StreamEvents::PrefillHandoffReady) {
             consumer_cv_->notify_all();
         }
     }
@@ -382,11 +463,12 @@ public:
     void reportErrorWithoutLock(ErrorCode error_code, const std::string& error_msg) {
         reportEventWithoutLock(StreamEvents::Error, error_code, error_msg);
     }
-    bool         hasEvent(StreamEvents::EventType event) const;
-    void         clearCanRun();
-    virtual bool hasError() const;
-    ErrorInfo    statusInfo();
-    std::string  stopReason();
+    bool                 hasEvent(StreamEvents::EventType event) const;
+    void                 clearCanRun();
+    virtual bool         hasError() const;
+    ErrorInfo            statusInfo();
+    FirstError::Snapshot firstError();
+    std::string          stopReason();
 
     void   setReserveStep(size_t reserve_step);
     size_t reserveStep() const {
@@ -394,8 +476,8 @@ public:
     }
     StreamState moveToNext();
 
-    /** A PP stream stays inflight until dispatch has committed or discarded its returned result.
-     * The release/acquire pair publishes that update before the stream can be rescheduled. */
+    /** Each submitted PP execution holds one inflight reference until result dispatch commits or discards it.
+     * The release/acquire pair publishes that update before terminal cleanup can reclaim the stream. */
     void setPPInflight();
     void clearPPInflight();
     bool isPPInflight() const;
@@ -421,12 +503,22 @@ public:
         return speculative_accepted_tokens_per_pos_;
     }
 
-    const ResourceContext&      resourceContext() const;
-    void                        setKVCache(const BatchKVCacheResource& kv_cache_resource);
-    void                        setLoss(const torch::Tensor& loss);
-    void                        setSoftmaxProbs(const torch::Tensor& softmax_probs,
-                                                int                  start_pos,
-                                                const torch::Tensor& src_batch_indices = torch::Tensor());
+    void setLogProbs(const torch::Tensor& token_logprobs,
+                     const torch::Tensor& top_logprob_token_ids,
+                     const torch::Tensor& top_logprobs,
+                     const torch::Tensor& src_batch_indices,
+                     int                  start_pos);
+    bool hasLogprobsContentStarted() const;
+    bool shouldComputeLogprobs() const {
+        return generate_input_->generate_config->return_logprobs && hasLogprobsContentStarted();
+    }
+    int32_t                logprobsContentOffset(const torch::Tensor& candidate_tokens, int32_t num_new_tokens) const;
+    const ResourceContext& resourceContext() const;
+    void                   setKVCache(const BatchKVCacheResource& kv_cache_resource);
+    void                   setLoss(const torch::Tensor& loss);
+    void                   setSoftmaxProbs(const torch::Tensor& softmax_probs,
+                                           int                  start_pos,
+                                           const torch::Tensor& src_batch_indices = torch::Tensor());
     const BatchKVCacheResource& kvCache() const;
     BatchKVCacheResource&       kvCacheMutable();
     BatchKVCacheResourcePtr     kvCachePtr();
@@ -511,9 +603,6 @@ public:
     bool needReturnHiddenStates() {
         return return_all_hidden_states_;
     }
-
-    void holdKVCacheForPDSep();
-    void releaseKVCacheForPDSep();
 
     std::vector<int> getLatestTokens(size_t token_num);
 
@@ -653,7 +742,16 @@ public:
     bool hasPendingAsyncBookkeeping() const;
     void waitPendingAsyncBookkeeping();
     void markDeferredRelease();
+    bool deferResourceReleaseIfBusy();
     bool isDeferredReleasePending() const;
+
+    using LinearReplayWindow = rtp_llm::LinearReplayWindow;
+    using LinearReplayRound  = rtp_llm::LinearReplayRound;
+
+    absl::StatusOr<LinearReplayRound> prepareLinearReplayRound();
+    void publishLinearReplayWindow(std::shared_ptr<const LinearReplayWindow> window);
+    std::shared_ptr<LinearReplayBlockHold> linearReplayStateBlockHold() const;
+    void clearLinearReplayWindow();
 
     // Per-stream CUDA state used to prepare the next MTP decode step while host
     // bookkeeping may still be in flight. It carries accept_len/tokens,
@@ -663,7 +761,7 @@ public:
         torch::Tensor accept_len_gpu;
         torch::Tensor accept_tokens_gpu;
         torch::Tensor next_seq_len_gpu;
-        // Position tuple of the next round's newest committed token.  DSpARK
+        // Position tuple of the next round's newest committed token. MTP
         // carries this beside next_seq_len so MRoPE target-verify graphs can
         // be prepared without consulting worker-owned host bookkeeping.
         torch::Tensor next_position_ids_gpu;
@@ -683,6 +781,7 @@ public:
         torch::Tensor last_hidden_states_gpu;
         torch::Tensor draft_all_probs_gpu;
         bool          draft_token_ids_are_point_mass = false;
+        torch::Tensor mtp_indexer_topk_gpu;
         // Upper bound for the sequence length represented by the previous
         // round. It equals host seqLength when no worker is pending; otherwise
         // it chains from the prior published bound so multiple overlapped
@@ -698,6 +797,9 @@ public:
     };
 
     uint64_t setMtpAsyncDeviceState(MtpAsyncDeviceState state) {
+        RTP_LLM_CHECK_WITH_INFO(!state.propose_tokens_gpu.defined()
+                                    || state.propose_tokens_gpu.scalar_type() == torch::kInt32,
+                                "MTP device-state proposal token IDs must be int32");
         std::lock_guard<std::mutex> lock(*mtp_async_state_mutex_);
         state.epoch      = ++mtp_async_epoch_counter_;
         mtp_async_state_ = std::move(state);
@@ -818,6 +920,9 @@ public:
         // scheduler can drive incrKVBlock without racing the async worker.
         // -1 = unset (first iter / cleared).
         int next_real_seq_len = -1;
+        // Read the mapping before launching dispatch, never while the worker
+        // clears it. Only fixed, non-beam streams with no remapping may overlap.
+        bool kv_cache_update_pending = false;
     };
 
     uint64_t setNormalAsyncDeviceState(NormalAsyncDeviceState state) {
@@ -884,8 +989,17 @@ public:
     }
 
     int64_t deadlineMs() const {
-        auto deadline_ms = generate_input_->generate_config->timeout_ms + begin_time_us_ / 1000;
-        return deadline_ms;
+        if (generate_input_->request_deadline_ms > 0) {
+            if (generate_input_->request_deadline_is_handoff_only && p2p_handoff_completed_.load()) {
+                return std::numeric_limits<int64_t>::max();
+            }
+            return generate_input_->request_deadline_ms;
+        }
+        const int timeout_ms = generate_input_->generate_config->timeout_ms;
+        if (timeout_ms <= 0) {
+            return std::numeric_limits<int64_t>::max();
+        }
+        return static_cast<int64_t>(timeout_ms) + begin_time_us_ / 1000;
     }
 
     std::pair<std::string, uint32_t> prefillAddr() const;
@@ -899,27 +1013,57 @@ public:
     void setPrefillTpSize(int prefill_tp_size) {
         prefill_tp_size_ = prefill_tp_size;
     }
+    int getPrefillCpSize() const {
+        return prefill_cp_size_;
+    }
+    void setPrefillCpSize(int prefill_cp_size) {
+        prefill_cp_size_ = prefill_cp_size;
+    }
+    const std::string& prefillPipelineLayout() const {
+        return prefill_pipeline_layout_;
+    }
+    void setPrefillPipelineLayout(std::string layout) {
+        prefill_pipeline_layout_ = std::move(layout);
+    }
 
 public:
     struct TimeInfo {
-        int64_t begin_time_us           = 0;
-        int64_t wait_time_us            = 0;  // legacy metric/metadata field
-        bool    running_started         = false;
-        int64_t running_started_time_us = 0;
-        bool    first_token_committed   = false;
-        int64_t first_token_time_us     = 0;
-        int64_t first_token_rt_us       = 0;
-        bool    generation_done         = false;
-        int64_t generation_done_time_us = 0;
+        int64_t begin_time_us               = 0;
+        int64_t wait_time_us                = 0;  // legacy metric/metadata field
+        bool    running_started             = false;
+        int64_t running_started_time_us     = 0;
+        bool    first_token_committed       = false;
+        int64_t first_token_time_us         = 0;
+        int64_t first_token_rt_us           = 0;
+        bool    generation_done             = false;
+        int64_t generation_done_time_us     = 0;
+        int64_t scheduler_enqueue_time_us   = 0;
+        int64_t can_run_time_us             = 0;
+        int64_t kv_ready_time_us            = 0;
+        int64_t prefill_previous_release_us = 0;
+        int64_t prefill_dispatch_time_us    = 0;
+        int64_t prefill_forward_time_us     = 0;
+        int64_t cache_exposed_wait_us       = 0;
+        int64_t initial_kv_allocation_rt_us = 0;
+        int64_t loading_cache_start_time_us = 0;
+        int64_t loading_cache_done_time_us  = 0;
+        bool    loading_cache_succeeded     = false;
     };
     TimeInfo getTimeInfo();
     bool     queryPdSep() const;
+    int64_t  p2pHandoffReadyTimeUs() const {
+        return p2p_handoff_ready_time_us_.load();
+    }
 
 protected:
     // moveToNext() runs under mutex_, while the async MTP worker needs the
-    // same mutex to commit accepted tokens/cache swaps.  Decide whether a
-    // capacity-boundary join is needed before taking mutex_.
-    bool needsAsyncBookkeepingJoinForKvReservation() const;
+    // same mutex to commit accepted tokens/cache swaps. Reserve under that
+    // mutex; return false if the caller must join outside it before proceeding.
+    bool prepareMtpCacheForNextStep();
+
+    void                               notifyLocalCleanupProgress();
+    std::mutex                         cleanup_observers_mutex_;
+    std::vector<std::function<void()>> cleanup_observers_;
 
     // Consumer-visible state is read and written under mutex_. Public readers
     // acquire the lock; already-locked engine paths use these helpers.
@@ -931,15 +1075,18 @@ protected:
     bool         consumerFinishedWithoutLock() const;
     virtual bool consumerReadyWithoutLock() const;
 
-    int  estimateKVNeedBlocks(int remaining_tokens, int target_batch_size) const;
-    bool reportUpdateErrorWithoutLock(const std::optional<ErrorInfo>& error_info);
+    int estimateKVNeedBlocks(int remaining_tokens, int target_batch_size, const std::string& pool_tag = {}) const;
+    bool                     reportUpdateErrorWithoutLock(const std::optional<ErrorInfo>& error_info);
     bool prepareUpdateWithoutLock(const std::optional<ErrorInfo>& error_info, bool force_update_info);
     std::optional<ErrorInfo> updateNormalLogitProcessorStatus(const StreamUpdateInfo& update_info);
     std::optional<ErrorInfo> updateLogitProcessorStatus(const torch::Tensor& new_tokens, int32_t num_new_tokens);
     void                     updateLogitProcessorMultiSeqStatus(const torch::Tensor& src_batch_indices);
     std::optional<ErrorInfo> validateLogitsProcessorState();
+    void                     markSubGenerateFinished(size_t batch_id);
     void                     fillSubGenerateStatus(StreamState state);
     void                     resizeSubGenerateStatus(size_t new_size);
+
+    int64_t subGenerateOutputLength(size_t batch_id) const;
 
     void reportStreamMetrics();
     void reportMetricOnce();
@@ -948,26 +1095,45 @@ protected:
     uint64_t                              stream_magic_ = STREAM_MAGIC;
     std::shared_ptr<GenerateInput>        generate_input_;
     std::shared_ptr<GenerateStateMachine> generate_status_;
-    std::atomic<bool>                     pp_inflight_{false};
+    std::atomic<size_t>                   pp_inflight_{0};
     std::vector<StreamState>              sub_generate_status_;
+    std::atomic<bool>                     p2p_handoff_completed_{false};
+    std::atomic<int64_t>                  p2p_handoff_ready_time_us_{0};
+    std::vector<int64_t>                  sub_generate_output_lengths_;
+    int64_t                               frontend_context_token_num_                  = 0;
+    int64_t                               frontend_context_token_num_with_cache_       = 0;
+    int64_t                               frontend_context_execute_time_us_            = 0;
+    int64_t                               frontend_context_execute_time_with_cache_us_ = 0;
+    int64_t                               frontend_generate_token_num_                 = 0;
+    int64_t                               frontend_generate_execute_time_us_           = 0;
+    size_t                                last_frontend_metric_output_pos_             = 0;
+    int64_t                               speculative_proposed_draft_tokens_           = 0;
     int                                   max_seq_len_;
     int64_t                               vocab_size_;
     size_t                                output_vocab_size_;
     std::shared_ptr<CompleteTokenIds>     complete_token_ids_;
     int64_t                               begin_time_us_;
-    int64_t                               wait_time_us_                = 0;
-    bool                                  metrics_reported_            = false;
-    int64_t                               scheduler_enqueue_time_us_   = 0;
-    int64_t                               can_run_time_us_             = 0;
-    int64_t                               loading_cache_start_time_us_ = 0;
-    int64_t                               loading_cache_done_time_us_  = 0;
-    int64_t                               first_running_time_us_       = 0;
-    int64_t                               loading_cache_latency_us_    = 0;
-    int64_t                               load_done_to_running_us_     = 0;
-    bool                                  running_started_             = false;
-    int64_t                               running_started_time_us_     = 0;
-    bool                                  generation_done_             = false;
-    int64_t                               generation_done_time_us_     = 0;
+    int64_t                               wait_time_us_                      = 0;
+    bool                                  metrics_reported_                  = false;
+    int64_t                               scheduler_enqueue_time_us_         = 0;
+    int64_t                               can_run_time_us_                   = 0;
+    int64_t                               kv_ready_time_us_                  = 0;
+    int64_t                               prefill_previous_release_us_       = 0;
+    bool                                  prefill_previous_release_recorded_ = false;
+    int64_t                               loading_cache_start_time_us_       = 0;
+    int64_t                               loading_cache_done_time_us_        = 0;
+    int64_t                               first_running_time_us_             = 0;
+    int64_t                               prefill_dispatch_time_us_          = 0;
+    int64_t                               prefill_forward_time_us_           = 0;
+    int64_t                               cache_exposed_wait_start_us_       = 0;
+    int64_t                               cache_exposed_wait_us_             = 0;
+    int64_t                               loading_cache_latency_us_          = 0;
+    int64_t                               load_done_to_running_us_           = 0;
+    bool                                  running_started_                   = false;
+    int64_t                               running_started_time_us_           = 0;
+    bool                                  generation_done_                   = false;
+    int64_t                               generation_done_time_us_           = 0;
+    bool                                  loading_cache_succeeded_           = false;
     std::shared_ptr<StreamCacheResource>  stream_cache_resource_;
     // Prefill-to-decode transition is committed by the output/bookkeeping
     // worker and observed by the scheduler thread. Keep this flag atomic; the
@@ -978,6 +1144,7 @@ protected:
     std::vector<int32_t>               speculative_accepted_tokens_per_pos_;
     size_t                             last_output_pos_      = 0;
     int                                initial_reuse_length_ = 0;
+    int                                writeback_first_use_length_ = 0;
     int                                reuse_length_         = 0;
     int                                local_reuse_length_   = 0;
     int                                device_reuse_length_  = 0;
@@ -991,10 +1158,13 @@ protected:
     bool chunk_advanced_      = false;
     bool warmup_chunk_window_ = false;
     // prefill reuse info (PD-sep); read/write only under output_mutex_
+    bool    prefill_independent_block_pools_ = false;
+    int     prefill_writeback_first_use_length_ = 0;
     int64_t prefill_total_reuse_len_  = 0;
     int64_t prefill_local_reuse_len_  = 0;
     int64_t prefill_remote_reuse_len_ = 0;
     int64_t prefill_memory_reuse_len_ = 0;
+    int64_t prefill_disk_reuse_len_   = 0;
     // TOOD(xinfei.sxf) fix state
     bool done_                  = false;
     bool released_              = false;
@@ -1017,6 +1187,12 @@ protected:
     // shared_ptr; neither resource nor state machine points back here, so no
     // ownership cycle is created.
 
+    torch::Tensor                            token_logprobs_;
+    torch::Tensor                            top_logprob_token_ids_;
+    torch::Tensor                            top_logprobs_;
+    int64_t                                  logprobs_history_size_    = 0;
+    std::shared_ptr<std::atomic<bool>>       logprobs_content_started_ = std::make_shared<std::atomic<bool>>(false);
+    void                                     updateLogprobsContentStarted(int old_seq_length);
     torch::Tensor                            loss_;
     torch::Tensor                            last_hidden_states_;
     torch::Tensor                            custom_output_;
@@ -1071,11 +1247,19 @@ protected:
     // just for bool test
     bool perf_test_ = false;
     friend class StreamCacheResource;
+    void                             endCacheExposedWaitWithoutLock(int64_t time_us);
     bool                             is_fake_stream_ = false;
     std::shared_ptr<RecordedRequest> recorded_request_;
 
     // prefill TP size queried from prefill server (used for asymmetric TP)
     int prefill_tp_size_ = -1;
+    int writeback_kv_ready_token_count_ = 0;
+    // Effective Prefill KV-cache CP size; independent from TP size.
+    int         prefill_cp_size_ = -1;
+    std::string prefill_pipeline_layout_;
+
+private:
+    AsyncProfileRequest request_profile_;
 };
 
 typedef std::shared_ptr<GenerateStream> GenerateStreamPtr;

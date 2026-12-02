@@ -236,6 +236,7 @@ cc_library(
 
 cc_library(
     name = "block_tree_cache_allocator_test_helper",
+    visibility = ["//rtp_llm/cpp/cache:__subpackages__"],
     hdrs = [
         "BlockTreeCacheAllocatorTestHelper.h",
     ],
@@ -341,9 +342,13 @@ cc_test(
     data = [],
     copts = test_copts,
     deps = test_deps + [
+        "//rtp_llm/cpp/cache/connector/p2p/test:mock_generate_stream",
         ":block_pool_test_helper",
+        "//rtp_llm/cpp/cache/block_tree_cache",
         "//rtp_llm/cpp/cache/block_tree_cache/test:block_tree_cache_test_utils",
+        "//rtp_llm/cpp/cache/events:kv_cache_event_publisher",
         "//rtp_llm/cpp/testing:device_test_utils",
+        "@rapidjson//:rapidjson",
     ],
     env = {},
     exec_properties = {"gpu": "L20_CU13"},

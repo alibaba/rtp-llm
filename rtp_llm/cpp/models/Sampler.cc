@@ -123,10 +123,10 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
         torch::empty({(int64_t)inputs.batch_size}, torch::TensorOptions().dtype(torch::kBool).device(torch::kCUDA));
     auto all_beam_indices =
         has_num_beams ? torch::empty({(int64_t)inputs.batch_size_out}, torch::kInt32) : torch::Tensor();
-#if USING_ROCM
+#if USING_ROCM || (defined(USE_PPU) && USE_PPU)
     // ROCm: hipMemcpyAsync from pageable memory is truly async, and
-    // Tensor::record_stream() rejects at::hip streams (aborts with a device
-    // type check), so keep the blocking transfer here.
+    // Tensor::record_stream() rejects at::hip streams.
+    // PPU can reject the asynchronous token ID copy on the dedicated stream.
     auto inputs_token_ids_cuda = inputs.token_ids.to(torch::kCUDA);
 #else
     torch::Tensor inputs_token_ids_cuda;
@@ -318,12 +318,15 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
         from_batch_idx_out = to_batch_idx_out;
     }
 
-    return SamplerOutput({std::move(all_token_ids_out),
-                          std::move(all_cum_log_probs_out),
-                          std::move(inputs.all_probs),
-                          std::move(all_beam_indices),
-                          std::move(all_success),
-                          std::move(processor_errors)});
+    auto output                     = SamplerOutput({std::move(all_token_ids_out),
+                                                     std::move(all_cum_log_probs_out),
+                                                     std::move(inputs.all_probs),
+                                                     std::move(all_beam_indices),
+                                                     std::move(all_success),
+                                                     std::move(processor_errors)});
+    output.raw_logprobs_logits      = inputs.raw_logprobs_logits;
+    output.raw_logprobs_row_indices = inputs.raw_logprobs_row_indices;
+    return output;
 }
 
 std::vector<std::optional<ErrorInfo>> Sampler::preprocessLogits(const SamplerInputs& inputs) {

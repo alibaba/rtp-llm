@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/metrics/ServiceStatus.h"
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_runner.h"
 #include "rtp_llm/cpp/cache/CacheTopology.h"
 #include "rtp_llm/cpp/cuda_graph/combo_position_ids_validation.h"
@@ -24,6 +25,15 @@ using namespace torch_ext;
 namespace rtp_llm {
 
 namespace {
+class ScopedCudaGraphWarmupForwardFlag {
+public:
+    ScopedCudaGraphWarmupForwardFlag() {
+        pushCudaGraphWarmupForwardFlag();
+    }
+    ~ScopedCudaGraphWarmupForwardFlag() {
+        popCudaGraphWarmupForwardFlag();
+    }
+};
 int64_t expandedCaptureBlockTableWidth(const GroupBase& group, size_t physical) {
     const size_t expansion =
         group.policy.group_type == CacheGroupType::FULL ? std::max<size_t>(1, group.kernelBlocksPerKvBlock()) : 1;
@@ -518,6 +528,17 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
     // Collect a strided 2D D2D copy: copies src[0..rows, 0..cols] into dst[0..rows, 0..cols]
     // where src and dst may have different column strides (copySmallerIntoLarger semantics).
     // For 1D tensors, falls back to a contiguous D2D copy to avoid silent data loss.
+    // Every captured seed row is consumed by index_select, including dummy
+    // requests. A smaller prefill graph can have fewer TopK rows than the
+    // previous replay, so stale tail indices are not necessarily in bounds.
+    auto& seed_rows = py_model_inputs_.attention_inputs.mtp_indexer_seed_rows;
+    if (has_padded_rows && seed_rows.defined() && seed_rows.numel() > 0) {
+        seed_rows.slice(0, state.current_batch_size, selected_graph_batch_size).zero_();
+    }
+    tryAddD2DCopy(inputs.attention_inputs.mtp_indexer_seed_rows,
+                  py_model_inputs_.attention_inputs.mtp_indexer_seed_rows,
+                  state.current_batch_size * sizeof(int32_t));
+
     auto tryAddStridedD2DCopy = [&strided_d2d_copies, &d2d_copies](const torch::Tensor& src, torch::Tensor& dst) {
         if (!src.defined() || src.numel() <= 0)
             return;
@@ -649,6 +670,12 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
     {
         RTP_LLM_PROFILE_SCOPE("cuda_graph.prepareAttentionInputs(fused_fill)");
         CudaGraphPrepareFillParams fill_params;
+        if (py_model_inputs_.attention_inputs.linear_replay) {
+            auto& replay = *py_model_inputs_.attention_inputs.linear_replay;
+            // The replay metadata copy below overwrites the live request slots.
+            addCudaGraphPrepareFillRegion(
+                fill_params, replay.slot_ids, state.current_batch_size, replay.slot_ids.numel(), -1);
+        }
         if (!has_tagged_cache) {
             addCudaGraphPrepareFillRegion(fill_params,
                                           py_model_inputs_.attention_inputs.kv_cache_kernel_block_id_device,
@@ -816,6 +843,28 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
         // Strided 2D D2D copy for the flat kernel block table.
         tryAddStridedD2DCopy(inputs.attention_inputs.kv_cache_kernel_block_id_device,
                              py_model_inputs_.attention_inputs.kv_cache_kernel_block_id_device);
+    }
+
+    if (inputs.attention_inputs.linear_replay) {
+        const auto& source              = *inputs.attention_inputs.linear_replay;
+        auto source_tensors      = source.tensors();
+        auto destination_tensors = py_model_inputs_.attention_inputs.linear_replay->tensors();
+        RTP_LLM_CHECK_WITH_INFO(source.slot_ids.numel() == state.current_batch_size,
+                                "LINEAR replay request count does not match CUDA graph batch");
+        for (size_t i = 0; i < source_tensors.size(); ++i) {
+            const auto& src = *source_tensors[i];
+            auto&       dst = *destination_tensors[i];
+            RTP_LLM_CHECK_WITH_INFO(src.defined() && src.is_cuda() && src.scalar_type() == dst.scalar_type()
+                                        && src.dim() == dst.dim() && src.stride(src.dim() - 1) == 1,
+                                    "LINEAR replay graph input has invalid dtype, device or stride");
+            if (src.dim() == 2) {
+                RTP_LLM_CHECK_WITH_INFO(src.size(0) == dst.size(0) && src.size(1) <= dst.size(1),
+                                        "LINEAR replay group table exceeds graph capacity");
+            } else {
+                RTP_LLM_CHECK_WITH_INFO(src.numel() <= dst.numel(), "LINEAR replay input exceeds graph capacity");
+            }
+            tryAddStridedD2DCopy(src, dst);
+        }
     }
 
     if (position_id_len_factor_ > 0) {
@@ -1302,12 +1351,24 @@ bool CudaGraphRunner::tryGetRealGraphPrefillSeqLen(const PyModelInputs& inputs,
     // Request-lane draft graphs retain num_tokens_per_bs_ lanes per request
     // even when acceptance leaves fewer packed tokens.
     int required_capacity = state.current_seq_len;
+    const auto request_rows = inputs.attention_inputs.input_lengths.numel();
     if (usesFixedCapacityMtpDraftPrefillCudaGraph()) {
-        const auto requests = inputs.attention_inputs.input_lengths.numel();
-        if (requests <= 0 || requests > static_cast<int64_t>(max_bs_)) {
+        if (request_rows <= 0 || request_rows > static_cast<int64_t>(max_bs_)) {
             return false;
         }
-        required_capacity = std::max(required_capacity, static_cast<int>(requests) * num_tokens_per_bs_);
+        required_capacity = std::max(required_capacity, static_cast<int>(request_rows) * num_tokens_per_bs_);
+    } else if (!isGenerationPrefillCudaGraph() && request_rows > static_cast<int64_t>(max_bs_)) {
+        // Ordinary draft/embedding prefill graphs capture exactly max_bs_
+        // request rows. max_generate_batch_size can admit decode batches past
+        // concurrency_limit, and their packed tokens can still fit a captured
+        // bucket, so reject wider batches here and run them eager instead of
+        // failing the block-table row check during graph preparation.
+        if (observe_fallback) {
+            RTP_LLM_LOG_WARNING("prefill cuda graph: %ld requests exceed captured rows %zu, fallback to normal run",
+                                static_cast<long>(request_rows),
+                                max_bs_);
+        }
+        return false;
     }
     auto it = std::lower_bound(capture_range_.begin(), capture_range_.end(), required_capacity);
     // No captured graph for seq_len >= current (all captures smaller than requested)
@@ -1475,6 +1536,10 @@ bool CudaGraphRunner::canReplaySelectedGraph(const PyModelInputs&  inputs,
         return false;
     }
     const auto& captured_inputs = graph_it->second.mem_hold_.py_model_inputs_;
+    if (inputs.attention_inputs.linear_replay.has_value()
+        != captured_inputs.attention_inputs.linear_replay.has_value()) {
+        return false;
+    }
     if (isGenerationPrefillCudaGraph()) {
         const auto table_fits = [](const PyAttentionInputs& source, const PyAttentionInputs& destination) {
             return source.kv_cache_kernel_block_id.defined() && destination.kv_cache_kernel_block_id.defined()
@@ -1726,17 +1791,24 @@ int CudaGraphRunner::getCurrentRealGraphSize(const CudaGraphState& state) const 
 
 void CudaGraphRunner::initCaptureAttentionInputs(PyModelInputs& inputs, int max_bs, int num_tokens_per_bs) {
     inputs.attention_inputs.is_target_verify = is_target_verify_;
+    inputs.attention_inputs.is_draft_extend  = role_ == CudaGraphRole::MTP_DRAFT_PREFILL;
     inputs.attention_inputs.is_prefill       = is_prefill_cuda_graph_mode_ || is_target_verify_;
     // GraphRunner owns the captured input object.  The Python FMHA factory
     // prepares only attention tags and cannot mark PLE/QSA side regions.
     // Set the mode here so refreshTaggedAttentionInputs propagates it to every
     // region before the first warmup forward and all subsequent graph copies.
     inputs.attention_inputs.is_cuda_graph = true;
+    if (is_target_verify_ && linear_replay_group_count_ > 0) {
+        // Capture against the real pools without touching a request's state.
+        inputs.attention_inputs.linear_replay =
+            LinearReplayInputs::allocateInactive(max_bs_, linear_replay_group_count_);
+    }
 
     // input_lengths [batch_size, int32] (decode only)
-    inputs.attention_inputs.input_lengths        = torch::full({int(max_bs_)}, num_tokens_per_bs_, options_cpu_int32_);
-    inputs.attention_inputs.input_lengths        = inputs.attention_inputs.input_lengths.pin_memory();
-    inputs.attention_inputs.input_lengths_device = inputs.attention_inputs.input_lengths.cuda();
+    inputs.attention_inputs.input_lengths         = torch::full({int(max_bs_)}, num_tokens_per_bs_, options_cpu_int32_);
+    inputs.attention_inputs.input_lengths         = inputs.attention_inputs.input_lengths.pin_memory();
+    inputs.attention_inputs.input_lengths_device  = inputs.attention_inputs.input_lengths.cuda();
+    inputs.attention_inputs.mtp_indexer_seed_rows = torch::zeros({int(max_bs_)}, options_cuda_int32_);
     // sequence_lengths [batch_size, int32] (decode only)
     // sequence_length should in pinned memory
     inputs.attention_inputs.sequence_lengths = torch::ones({int(max_bs_)}, options_cpu_int32_);
@@ -2000,7 +2072,8 @@ void CudaGraphRunner::initCapture() {
             // Distributed model implementations may rendezvous during this
             // eager warmup forward. The flag is scoped so real graph capture
             // and replay never contain that synchronization.
-            ScopedEnvFlag cuda_graph_warmup("RTP_LLM_CUDA_GRAPH_WARMUP_FORWARD", "1");
+            ScopedEnvFlag                    cuda_graph_warmup("RTP_LLM_CUDA_GRAPH_WARMUP_FORWARD", "1");
+            ScopedCudaGraphWarmupForwardFlag forward_phase;
             initial_outputs = py_forward_method_(capture_mem_hold_.py_model_inputs_, attn_pyobj).cast<PyModelOutputs>();
             if (!py_after_warmup_method_.is_none()) {
                 py_after_warmup_method_(capture_mem_hold_.py_model_inputs_);
@@ -2055,8 +2128,8 @@ void CudaGraphRunner::replayGraph(int key) {
                                     is_target_verify_,
                                     exception.what());
                 if (metrics_reporter_) {
-                    metrics_reporter_->report(
-                        1, "rtp_llm_cuda_graph_replay_oom_retry_qps", kmonitor::MetricType::QPS, nullptr, true);
+                    reportKmonMetric(
+                        metrics_reporter_, 1, "rtp_llm_cuda_graph_replay_oom_retry_qps", kmonitor::MetricType::QPS);
                 }
                 cuda_graph::graphEmptyCache();
             });
@@ -2153,7 +2226,8 @@ void CudaGraphRunner::captureOneGraphInstance(int key, const char* key_type) {
         // Run the same backend that will be captured for this exact key.  In
         // particular, static torch.compile/Triton specializations must be
         // materialized before graphCaptureBegin rather than during capture.
-        ScopedEnvFlag cuda_graph_warmup("RTP_LLM_CUDA_GRAPH_WARMUP_FORWARD", "1");
+        ScopedEnvFlag                    cuda_graph_warmup("RTP_LLM_CUDA_GRAPH_WARMUP_FORWARD", "1");
+        ScopedCudaGraphWarmupForwardFlag forward_phase;
         runCaptureForward(key);
         if (!py_after_warmup_method_.is_none()) {
             py_after_warmup_method_(inputs);
@@ -2255,6 +2329,7 @@ void CudaGraphRunner::prepareCaptureInputs(PyModelInputs& inputs, int batch_size
     // Common slice operations for input_ids and padding_offset
     inputs.attention_inputs.is_prefill       = is_prefill_cuda_graph_mode_ || is_target_verify_;
     inputs.attention_inputs.is_target_verify = is_target_verify_;
+    inputs.attention_inputs.is_draft_extend  = role_ == CudaGraphRole::MTP_DRAFT_PREFILL;
     inputs.attention_inputs.is_cuda_graph    = true;
     // Request-lane MTP draft prefill has fixed lanes per captured request,
     // while each graph key captures only its own request capacity.
@@ -2274,6 +2349,12 @@ void CudaGraphRunner::prepareCaptureInputs(PyModelInputs& inputs, int batch_size
     }
     inputs.attention_inputs.input_lengths =
         capture_mem_hold_.py_model_inputs_.attention_inputs.input_lengths.slice(0, 0, batch_size);
+    inputs.attention_inputs.mtp_indexer_seed_rows =
+        capture_mem_hold_.py_model_inputs_.attention_inputs.mtp_indexer_seed_rows.slice(0, 0, batch_size);
+    if (capture_mem_hold_.py_model_inputs_.attention_inputs.linear_replay) {
+        inputs.attention_inputs.linear_replay =
+            capture_mem_hold_.py_model_inputs_.attention_inputs.linear_replay->slice(0, batch_size);
+    }
     inputs.attention_inputs.input_lengths_device =
         capture_mem_hold_.py_model_inputs_.attention_inputs.input_lengths_device.slice(0, 0, batch_size);
     inputs.attention_inputs.padding_offset =

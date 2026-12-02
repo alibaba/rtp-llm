@@ -7,12 +7,10 @@ from typing import Any
 
 import torch
 
-from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer import (
-    apply_partial_rope,
-    build_qsa_rope_from_logical_positions,
-)
+from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer import apply_partial_rope
 
 from .qsa_selection import select_qsa_paged_tokens
+from .step_metadata import cached_text_rope
 
 
 def select_target_verify_tokens(
@@ -85,7 +83,7 @@ def select_target_verify_tokens(
     rotated_q = None
     prepared = None
     position_state = self.positions(ratio)
-    if raw_query and target_writer and position_state is None:
+    if raw_query and target_writer:
         from rtp_llm.models_py.modules.qwen4_exp.qsa.target_prepare import (
             try_prepare_target_window,
         )
@@ -107,6 +105,7 @@ def select_target_verify_tokens(
             plan.state_table,
             rope_config=rope_config,
             norm_eps=float(indexer.norm_eps),
+            position_state=position_state,
         )
     if prepared is not None:
         rotated_q, undo = prepared
@@ -117,21 +116,23 @@ def select_target_verify_tokens(
             current_cos, current_sin = position_state.rope(rope_config)
             position_state.stage()
         else:
-            rope_cos, rope_sin = build_qsa_rope_from_logical_positions(
+            rope_cos, rope_sin = cached_text_rope(
+                self,
                 block_starts,
                 rope_config,
+                indexer,
                 token_count=token_count,
                 dtype=raw_keys.dtype,
                 device=raw_keys.device,
-                inv_freq=frequency,
             )
-            current_cos, current_sin = build_qsa_rope_from_logical_positions(
+            current_cos, current_sin = cached_text_rope(
+                self,
                 flat_query_positions,
                 rope_config,
+                indexer,
                 token_count=token_count,
                 dtype=raw_keys.dtype,
                 device=raw_keys.device,
-                inv_freq=frequency,
             )
         if target_writer:
             from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_decode import (

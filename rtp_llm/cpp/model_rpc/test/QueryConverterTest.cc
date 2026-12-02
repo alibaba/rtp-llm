@@ -21,6 +21,43 @@ namespace rtp_llm {
 
 class QueryConverterTest: public DeviceTestBase {};
 
+TEST_F(QueryConverterTest, RejectInvalidCompactLogprobsBeforeStreamCreation) {
+    for (const int invalid_case : {0, 1, 2, 3}) {
+        GenerateInputPB input;
+        input.add_token_ids(1);
+        auto* config = input.mutable_generate_config();
+        config->set_max_new_tokens(8);
+        config->set_num_beams(1);
+        config->set_return_logprobs(true);
+        if (invalid_case == 0) {
+            config->add_variable_num_beams(2);
+        } else if (invalid_case == 1) {
+            config->set_top_logprobs(21);
+        } else if (invalid_case == 2) {
+            config->set_num_return_sequences(2);
+        } else {
+            config->set_max_new_tokens(0);
+            config->set_prefill_only(true);
+        }
+        EXPECT_THROW(QueryConverter::transQuery(&input), std::invalid_argument);
+    }
+}
+
+TEST_F(QueryConverterTest, MainPrefillWireFieldsKeepTheirMeaningWithCompactLogprobs) {
+    const char      wire[] = {'\xda', '\x04', '\x02', '\x08', '\x00', '\xe0', '\x04', '\x01'};
+    GenerateInputPB input;
+    input.add_token_ids(0);
+    auto* config_pb = input.mutable_generate_config();
+    ASSERT_TRUE(config_pb->ParseFromArray(wire, sizeof(wire)));
+    ASSERT_TRUE(config_pb->has_aux_info());
+    EXPECT_FALSE(config_pb->aux_info().value());
+    EXPECT_TRUE(config_pb->prefill_only());
+    EXPECT_FALSE(config_pb->return_logprobs());
+    const auto config = QueryConverter::transQuery(&input)->generate_config;
+    EXPECT_TRUE(config->isPrefillOnly());
+    EXPECT_FALSE(config->aux_info);
+}
+
 TEST_F(QueryConverterTest, PrefillOnlyFlagWithZeroMaxNewTokensMeansPrefillOnly) {
     for (const bool enable_disk_cache : {false, true}) {
         SCOPED_TRACE(enable_disk_cache);
@@ -192,6 +229,24 @@ TEST_F(QueryConverterTest, NegativeMaxNewTokensIsRejected) {
     }
 }
 
+TEST_F(QueryConverterTest, MultimodalInputPreservesUrlWithEmptyTensor) {
+    GenerateInputPB input;
+    input.add_token_ids(1);
+    auto* url_input = input.add_multimodal_inputs();
+    url_input->set_multimodal_url("data:image/png;base64,iVBORw0KGgo=");
+    url_input->set_multimodal_type(1);
+
+    auto converted = QueryConverter::transQuery(&input);
+    ASSERT_TRUE(converted->multimodal_inputs.has_value());
+    ASSERT_EQ(converted->multimodal_inputs->size(), 1);
+    const auto& url_result = converted->multimodal_inputs->at(0);
+    EXPECT_EQ(url_result.url, url_input->multimodal_url());
+    EXPECT_EQ(url_result.tensor.numel(), 0);
+    TensorPB forwarded_tensor;
+    QueryConverter::transTensorPB(&forwarded_tensor, url_result.tensor);
+    EXPECT_EQ(QueryConverter::transTensor(forwarded_tensor).numel(), 0);
+}
+
 TEST_F(QueryConverterTest, testTransInput) {
     ASSERT_TRUE(GenerateConfig().enable_disk_cache);
 
@@ -225,6 +280,8 @@ TEST_F(QueryConverterTest, testTransInput) {
     generate_config_pb->set_calculate_loss(1);
     generate_config_pb->set_return_hidden_states(true);
     generate_config_pb->set_thinking_mode(GenerateConfigPB::THINKING_MODE_ADAPTIVE);
+    generate_config_pb->set_unique_key("decode_entrance_unique_key");
+    generate_config_pb->set_frontend_metric_streaming(true);
     for (int i = 0; i < 2; ++i) {
         auto* stop_words = generate_config_pb->mutable_stop_words_list()->add_rows();
         for (int j = 0; j < 3; ++j) {
@@ -260,6 +317,8 @@ TEST_F(QueryConverterTest, testTransInput) {
     ASSERT_EQ(generate_config->task_id.value(), "8");
     ASSERT_EQ(generate_config->calculate_loss, 1);
     ASSERT_TRUE(generate_config->return_hidden_states);
+    ASSERT_EQ(generate_config->unique_key, "decode_entrance_unique_key");
+    ASSERT_TRUE(generate_config->frontend_metric_streaming);
     ASSERT_FALSE(generate_config->return_logits);
     ASSERT_EQ(generate_config->thinking_mode, ThinkingMode::ADAPTIVE);
     ASSERT_EQ(generate_config->stop_words_list.size(), 2);
@@ -277,6 +336,24 @@ TEST_F(QueryConverterTest, EnableDiskCacheIsPreservedWhenExplicitlyEnabled) {
     auto generate_input = QueryConverter::transQuery(&input);
 
     ASSERT_TRUE(generate_input->generate_config->enable_disk_cache);
+}
+
+TEST_F(QueryConverterTest, RequestLevelP2PWritebackPreservesPresenceAndLegacyDefault) {
+    EXPECT_FALSE(GenerateConfig().enable_p2p_writeback.has_value());
+
+    for (const int wire_value : {-1, 0, 1}) {
+        SCOPED_TRACE(wire_value);
+        GenerateConfigPB config;
+        if (wire_value >= 0) {
+            config.mutable_enable_p2p_writeback()->set_value(wire_value == 1);
+        }
+
+        const auto converted = QueryConverter::transGenerateConfig(&config);
+        EXPECT_EQ(converted->enable_p2p_writeback.has_value(), wire_value >= 0);
+        if (wire_value >= 0) {
+            EXPECT_EQ(converted->enable_p2p_writeback.value(), wire_value == 1);
+        }
+    }
 }
 
 TEST_F(QueryConverterTest, EnableMemoryCacheIsPreservedFromProto) {
@@ -443,18 +520,32 @@ TEST_F(QueryConverterTest, testTransOutput) {
     }
     GenerateOutputs outputs;
     GenerateOutput  res;
-    res.custom_output                                 = torch::tensor({{2147483647, -16777217}}, torch::kInt32);
-    res.output_ids                                    = output_token_ids;
-    res.finished                                      = true;
-    res.aux_info.cost_time_us                         = 1000;
-    res.aux_info.iter_count                           = 9;
-    res.aux_info.input_len                            = 8;
-    res.aux_info.output_len                           = 7;
-    res.aux_info.speculative_draft_rounds             = 4;
-    res.aux_info.speculative_accepted_tokens_per_pos  = {3, 2, 1};
-    res.aux_info.generation_prefill_cuda_graph_status = "replayed";
-    auto hidden_states_tensor                         = torch::empty({3, 2}, torch::kFloat32);
-    auto hidden_states_data                           = hidden_states_tensor.data_ptr<float>();
+    res.custom_output                                   = torch::tensor({{2147483647, -16777217}}, torch::kInt32);
+    res.output_ids                                      = output_token_ids;
+    res.finished                                        = true;
+    res.aux_info.cost_time_us                           = 1000;
+    res.aux_info.iter_count                             = 9;
+    res.aux_info.input_len                              = 8;
+    res.aux_info.output_len                             = 7;
+    res.aux_info.speculative_draft_rounds               = 4;
+    res.aux_info.speculative_accepted_tokens_per_pos    = {3, 2, 1};
+    res.aux_info.generation_prefill_cuda_graph_status   = "replayed";
+    auto hidden_states_tensor                           = torch::empty({3, 2}, torch::kFloat32);
+    auto hidden_states_data                             = hidden_states_tensor.data_ptr<float>();
+    outputs.frontend_metric_only                        = true;
+    outputs.frontend_input_len                          = 19;
+    outputs.frontend_output_len                         = 23;
+    outputs.frontend_context_token_num                  = 11;
+    outputs.frontend_context_token_num_with_cache       = 13;
+    outputs.frontend_context_execute_time_us            = 101;
+    outputs.frontend_context_execute_time_with_cache_us = 81;
+    outputs.frontend_generate_token_num                 = 17;
+    outputs.frontend_generate_execute_time_us           = 201;
+    outputs.frontend_speculative_verify_rounds          = 3;
+    outputs.frontend_speculative_accepted_token_num     = 9;
+    outputs.frontend_speculative_proposed_draft_tokens  = 12;
+    res.aux_info.reuse_len = 4;
+    res.aux_info.writeback_first_use_len = 2;
     for (int i = 0; i < 6; ++i) {
         hidden_states_data[i] = i;
     }
@@ -469,6 +560,8 @@ TEST_F(QueryConverterTest, testTransOutput) {
     EXPECT_EQ(aux_info_pb.cost_time_us(), 1000);
     EXPECT_EQ(aux_info_pb.iter_count(), 9);
     EXPECT_EQ(aux_info_pb.input_len(), 8);
+    EXPECT_EQ(aux_info_pb.total_reuse_len(), 4);
+    EXPECT_EQ(aux_info_pb.writeback_first_use_len(), 2);
     EXPECT_EQ(aux_info_pb.output_len(), 7);
     EXPECT_EQ(aux_info_pb.speculative_draft_rounds(), 4);
     EXPECT_EQ(aux_info_pb.speculative_accepted_tokens_per_pos_size(), 3);
@@ -476,6 +569,29 @@ TEST_F(QueryConverterTest, testTransOutput) {
     EXPECT_EQ(aux_info_pb.speculative_accepted_tokens_per_pos(1), 2);
     EXPECT_EQ(aux_info_pb.speculative_accepted_tokens_per_pos(2), 1);
     EXPECT_EQ(aux_info_pb.generation_prefill_cuda_graph_status(), "replayed");
+    EXPECT_TRUE(outputs_pb.frontend_metric_only());
+    ASSERT_TRUE(outputs_pb.has_frontend_input_len());
+    EXPECT_EQ(outputs_pb.frontend_input_len().value(), 19);
+    ASSERT_TRUE(outputs_pb.has_frontend_output_len());
+    EXPECT_EQ(outputs_pb.frontend_output_len().value(), 23);
+    ASSERT_TRUE(outputs_pb.has_frontend_context_token_num());
+    EXPECT_EQ(outputs_pb.frontend_context_token_num().value(), 11);
+    ASSERT_TRUE(outputs_pb.has_frontend_context_token_num_with_cache());
+    EXPECT_EQ(outputs_pb.frontend_context_token_num_with_cache().value(), 13);
+    ASSERT_TRUE(outputs_pb.has_frontend_context_execute_time_us());
+    EXPECT_EQ(outputs_pb.frontend_context_execute_time_us().value(), 101);
+    ASSERT_TRUE(outputs_pb.has_frontend_context_execute_time_with_cache_us());
+    EXPECT_EQ(outputs_pb.frontend_context_execute_time_with_cache_us().value(), 81);
+    ASSERT_TRUE(outputs_pb.has_frontend_generate_token_num());
+    EXPECT_EQ(outputs_pb.frontend_generate_token_num().value(), 17);
+    ASSERT_TRUE(outputs_pb.has_frontend_generate_execute_time_us());
+    EXPECT_EQ(outputs_pb.frontend_generate_execute_time_us().value(), 201);
+    ASSERT_TRUE(outputs_pb.has_frontend_speculative_verify_rounds());
+    EXPECT_EQ(outputs_pb.frontend_speculative_verify_rounds().value(), 3);
+    ASSERT_TRUE(outputs_pb.has_frontend_speculative_accepted_token_num());
+    EXPECT_EQ(outputs_pb.frontend_speculative_accepted_token_num().value(), 9);
+    ASSERT_TRUE(outputs_pb.has_frontend_speculative_proposed_draft_tokens());
+    EXPECT_EQ(outputs_pb.frontend_speculative_proposed_draft_tokens().value(), 12);
     auto output_ids_pb = output_pb.output_ids();
     ASSERT_EQ(output_ids_pb.data_type(), TensorPB_DataType::TensorPB_DataType_INT32);
     ASSERT_EQ(output_ids_pb.shape_size(), 3);
@@ -524,6 +640,23 @@ TEST_F(QueryConverterTest, TransResponsePreservesPrefillOnlyEmptyOutputIdsShape)
     EXPECT_EQ(output_ids_pb.shape(1), 1);
     EXPECT_EQ(output_ids_pb.shape(2), 0);
     EXPECT_TRUE(output_ids_pb.int32_data().empty());
+}
+
+TEST_F(QueryConverterTest, MetricOnlyEnvelopePreservesEmptyPayloadAndCompletedSamples) {
+    GenerateOutputs outputs;
+    outputs.request_id                  = 12;
+    outputs.frontend_metric_only        = true;
+    outputs.frontend_generate_token_num = 7;
+    outputs.frontend_sp_tpot_samples    = {{1, 12345.5}, {2, 2000.0}};
+    GenerateOutputsPB outputs_pb;
+    QueryConverter::transResponse(&outputs_pb, &outputs, true, "", 10000);
+    EXPECT_TRUE(outputs_pb.frontend_metric_only());
+    EXPECT_EQ(outputs_pb.frontend_generate_token_num().value(), 7);
+    EXPECT_EQ(outputs_pb.flatten_output().finished_size(), 0);
+    ASSERT_EQ(outputs_pb.frontend_sp_tpot_samples_size(), 2);
+    EXPECT_EQ(outputs_pb.frontend_sp_tpot_samples(0).sequence_id(), 1);
+    EXPECT_DOUBLE_EQ(outputs_pb.frontend_sp_tpot_samples(0).tpot_us(), 12345.5);
+    EXPECT_EQ(outputs_pb.frontend_sp_tpot_samples(1).sequence_id(), 2);
 }
 
 TEST_F(QueryConverterTest, TransTensorPB_FP32) {

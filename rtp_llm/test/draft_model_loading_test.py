@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 
 from rtp_llm.config.layer_partition import local_layer_range
 from rtp_llm.config.model_args import ModelArgs
+from rtp_llm.config.py_config_modules import ResidentWeightsConfig
 from rtp_llm.model_factory import ModelFactory
 from rtp_llm.models.base_model import BaseModel
 from rtp_llm.ops import RoleType, SpeculativeType, TaskType
@@ -32,6 +33,7 @@ def make_engine_config(sp_type, pp_size, pp_rank):
             loader_recycle_handles=False,
             moe_pure_tp_preshard=False,
             force_cpu_load_weights=False,
+            resident_weights_config=ResidentWeightsConfig(),
         ),
         pd_sep_config=SimpleNamespace(role_type=RoleType.PDFUSION),
         hw_kernel_config=MagicMock(),
@@ -164,23 +166,32 @@ class DraftModelLoadingTest(unittest.TestCase):
             SpeculativeType.EAGLE,
             SpeculativeType.DSPARK,
         ):
-            for pp_size, pp_rank, load_method, expected_method in (
-                (1, 0, "auto", "auto"),
-                (1, 0, "fastsafetensors", "fastsafetensors"),
-                (1, 0, "scratch", "scratch"),
-                (3, 0, "fastsafetensors", None),
-                (3, 1, "fastsafetensors", None),
-                (3, 2, "auto", "scratch"),
-                (3, 2, "fastsafetensors", "scratch"),
-                (3, 2, "scratch", "scratch"),
+            for pp_size, pp_rank, load_method, expected_method, verify in (
+                (1, 0, "auto", "auto", False),
+                (1, 0, "fastsafetensors", "fastsafetensors", False),
+                (1, 0, "scratch", "scratch", False),
+                (3, 0, "fastsafetensors", None, False),
+                (3, 1, "fastsafetensors", None, False),
+                (3, 2, "auto", "scratch", False),
+                (3, 2, "fastsafetensors", "scratch", False),
+                (3, 2, "scratch", "scratch", False),
+                (1, 0, "auto", "auto", True),
+                (3, 1, "auto", None, True),
+                (3, 2, "auto", "scratch", True),
             ):
                 with self.subTest(
                     sp_type=sp_type,
                     pp_size=pp_size,
                     pp_rank=pp_rank,
                     load_method=load_method,
+                    verify=verify,
                 ):
                     engine_config = make_engine_config(sp_type, pp_size, pp_rank)
+                    engine_config.load_config.resident_weights_config = (
+                        ResidentWeightsConfig(
+                            mode="dev" if verify else "none", verify=verify
+                        )
+                    )
                     engine_config.load_config.load_method = load_method
                     target_config = SimpleNamespace(
                         max_seq_len=128, gen_num_per_cycle=2
@@ -193,7 +204,9 @@ class DraftModelLoadingTest(unittest.TestCase):
                         ModelFactory, "get_model_cls", return_value=model_cls
                     ), patch("rtp_llm.model_factory.configure_warmup"):
                         propose = ModelFactory.get_sp_model(
-                            target_config, draft_config, engine_config
+                            target_config,
+                            draft_config,
+                            engine_config,
                         )
                     self.assertEqual(engine_config.sp_config.type, sp_type)
                     self.assertEqual(engine_config.sp_config.gen_num_per_cycle, 2)
@@ -207,6 +220,7 @@ class DraftModelLoadingTest(unittest.TestCase):
                     self.assertEqual(propose.sp_type, sp_type)
                     self.assertEqual(propose.gen_num_per_circle, 2)
                     args = model_cls.from_config.call_args.kwargs
+                    self.assertEqual(args["resident_weights_config"].verify, verify)
                     self.assertEqual(args["load_method"], expected_method)
                     self.assertIs(args["model_config"], draft_config)
                     self.assertEqual(
@@ -304,10 +318,36 @@ class DraftModelLoadingTest(unittest.TestCase):
                         )
                         with self.assertRaisesRegex(Exception, expected):
                             model.load()
-                        if reject:
-                            loader.assert_not_called()
-                        else:
-                            loader.assert_called_once_with()
+    def test_dflash_rejects_pp_gt_1_before_weight_loading(self):
+        from rtp_llm.models.qwen_3_dflash import Qwen3DFlash
+
+        target_config = SimpleNamespace(
+            hidden_size=64,
+            vocab_size=128,
+            data_type="bf16",
+            enable_fp32_lm_head=False,
+            normalize_lm_head_weight=True,
+            enable_output_vocab_pruning=False,
+            output_vocab_ids=None,
+        )
+        draft_config = SimpleNamespace(**vars(target_config))
+        target = SimpleNamespace(
+            model_config=target_config,
+            parallelism_config=SimpleNamespace(pp_size=1),
+        )
+        self.assertEqual(
+            Qwen3DFlash.speculative_weight_alias_names(target, draft_config),
+            ("embedding", "lm_head"),
+        )
+        pipelined = SimpleNamespace(
+            model_config=target_config,
+            parallelism_config=SimpleNamespace(pp_size=2),
+        )
+        # W.embedding only lives on PP stage 0; the last-stage owner cannot
+        # serve the alias, so the borrow must fail at config time with an
+        # actionable message instead of a bare KeyError during weight loading.
+        with self.assertRaisesRegex(ValueError, "pp_size=1 only"):
+            Qwen3DFlash.speculative_weight_alias_names(pipelined, draft_config)
 
 
 if __name__ == "__main__":

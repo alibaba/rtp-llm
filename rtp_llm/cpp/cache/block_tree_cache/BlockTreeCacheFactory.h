@@ -10,6 +10,7 @@
 #include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/CacheCapacityNegotiator.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCache.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCacheLayout.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/GroupSet.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
@@ -21,10 +22,12 @@ class StorageBackend;
 
 /** Group-set packing plan, built once before PP negotiation and then consumed read-only by the factory. */
 struct BlockTreeCacheLayout {
-    std::vector<std::vector<std::string>> group_members;
-    std::vector<BackingLayout>            backing_layouts;
-    BlockTreeCacheSizing                   sizing;
-    std::optional<BlockTreeCacheBlockNums> block_nums;
+    std::vector<std::vector<std::string>>      group_members;
+    std::vector<BackingLayout>                 backing_layouts;
+    BlockTreeCacheSizing                       sizing;
+    std::optional<BlockTreeCacheBlockNums>     block_nums;
+    BlockTreeCrcWorkspacePlan                  crc_workspaces;
+    std::unordered_map<CacheGroupType, size_t> eviction_block_bytes;
 };
 
 using BlockTreeCacheLayoutPtr = std::shared_ptr<BlockTreeCacheLayout>;
@@ -32,6 +35,8 @@ using BlockTreeCacheLayoutPtr = std::shared_ptr<BlockTreeCacheLayout>;
 BlockTreeCacheLayoutPtr planBlockTreeCacheLayout(const CacheConfig& cache_config, const KVCacheConfig& kv_cache_config);
 
 std::string resolveDiskMountPath(const std::string& disk_paths_csv, int64_t local_world_size, int64_t local_rank);
+
+size_t blockTreeCrcWorkspaceBytes(const CacheConfig& cache_config, const KVCacheConfig& kv_cache_config);
 
 BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                              cache_config,
                                        const KVCacheConfig&                            kv_cache_config,

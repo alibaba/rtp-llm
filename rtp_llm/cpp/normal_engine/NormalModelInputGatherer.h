@@ -26,7 +26,6 @@ struct NormalModelInputGathererConfig {
     PositionIdsStyle            mm_position_ids_style{};
     size_t                      position_id_len_factor{};
     RoleType                    role_type{};
-    bool                        decode_entrance{};
     size_t                      block_stride_bytes{};
     size_t                      scale_stride_bytes{};
     size_t                      seq_size_per_block{};
@@ -44,6 +43,10 @@ struct NormalModelInputGathererConfig {
 class NormalModelInputGatherer {
 public:
     explicit NormalModelInputGatherer(const NormalModelInputGathererConfig& config);
+
+    // All-or-none batch plan. Empty means the caller must join bookkeeping
+    // before constructing StreamGroups or gathering from host stream state.
+    StreamGroups::NormalDeviceStates prepareDeviceStateInputs(const std::list<GenerateStreamPtr>& streams) const;
 
     absl::StatusOr<GptModelInputs>
     gather(const StreamGroups& stream_groups, TensorHolder& host_holder, bool record_lengths = false) const;

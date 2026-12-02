@@ -25,6 +25,10 @@ message IntMatrix {
     repeated IntVector rows = 1;
 }
 
+// PD release contract: Frontend, FlexLB master, Prefill and Decode must be
+// deployed as one matching release bundle. Mixed old/new PD control protocols
+// are unsupported; there is no automatic version negotiation or legacy shim.
+// See docs/backend/pd_entrance_transpose.md for group switch and rollback steps.
 // KV-cache protocol compatibility contract:
 // Grouped topology and independent block pools change block addressing and
 // payload structures. Prefill, decode, P2P, remote-cache, and host-cache
@@ -36,11 +40,6 @@ message GroupBlockPB {
     int32 deprecated_group_id = 1;
     int32 block_id = 2;
     string tag = 3;
-}
-
-message TaggedBlockIdsPB {
-    string tag = 1;
-    repeated int32 block_ids = 2;
 }
 
 enum RoleTypePB {
@@ -138,6 +137,7 @@ message GenerateConfigPB {
     bool enable_remote_cache = 53;
     string unique_key = 54;
     reserved 55;
+    reserved "response_format";
     google.protobuf.Int32Value group_timeout = 56;
     string profile_trace_name = 57;
     // 生成式推荐：组合 token 粒度去重与曝光过滤
@@ -167,6 +167,12 @@ message GenerateConfigPB {
     // Explicit target-prefill assertion. true requires max_new_tokens == 0 and cannot be combined with
     // return_prompt_logits. false/omitted does not change the legacy bare-zero behavior above.
     bool prefill_only = 76;
+    bool frontend_metric_streaming = 77;
+    google.protobuf.Int32Value logits_index = 78;
+    uint32 top_logprobs = 79;
+    bool return_logprobs = 80;
+    // Missing on legacy clients: preserve the service-level writeback behavior.
+    google.protobuf.BoolValue enable_p2p_writeback = 81;
 }
 
 message MMPreprocessConfigPB {
@@ -316,6 +322,8 @@ message GenerateInputPB {
     // token_ids are already expanded when this field is present.
     MultimodalTokenLayoutPB multimodal_token_layout = 11;
     V41RequestInputsPB v41_inputs = 12;
+    // Master has already admitted this request to the selected Prefill.
+    bool enqueued_by_master = 13;
 }
 
 message AuxInfoPB {
@@ -351,6 +359,7 @@ message AuxInfoPB {
     int32 disk_reuse_len = 31;
     int32 prefill_disk_reuse_len = 32;
     int32 decode_disk_reuse_len = 33;
+    int32 writeback_first_use_len = 34;
 }
 
 message PromptLogitsOutputPB {
@@ -373,6 +382,11 @@ message FlattenOutputPB {
     PromptLogitsOutputPB prompt_logits = 9;
     // Output of the deployment-registered post-layers CustomHandler.
     TensorPB custom_output = 10;
+    TensorPB token_logprobs = 11;
+    TensorPB top_logprob_token_ids = 12;
+    TensorPB top_logprobs = 13;
+    repeated int32 logprobs_offsets = 14;
+    repeated int32 logprobs_counts = 15;
 }
 
 message GenerateOutputsPB {
@@ -387,6 +401,24 @@ message GenerateOutputsPB {
     RpcErrorPB error_info = 9;
     // Advertised only by the Decode ALLOCATE response.
     bool supports_prefill_completion = 10;
+    bool frontend_metric_only = 11;
+    google.protobuf.Int64Value frontend_generate_token_num = 12;
+    google.protobuf.Int64Value frontend_context_token_num = 13;
+    google.protobuf.Int64Value frontend_context_token_num_with_cache = 14;
+    google.protobuf.Int64Value frontend_context_execute_time_us = 15;
+    google.protobuf.Int64Value frontend_context_execute_time_with_cache_us = 16;
+    google.protobuf.Int64Value frontend_generate_execute_time_us = 17;
+    google.protobuf.Int64Value frontend_input_len = 18;
+    google.protobuf.Int64Value frontend_output_len = 19;
+    google.protobuf.Int64Value frontend_speculative_verify_rounds = 20;
+    google.protobuf.Int64Value frontend_speculative_accepted_token_num = 21;
+    google.protobuf.Int64Value frontend_speculative_proposed_draft_tokens = 22;
+    repeated FrontendSpTpotSamplePB frontend_sp_tpot_samples = 23;
+}
+
+message FrontendSpTpotSamplePB {
+    uint64 sequence_id = 1;
+    double tpot_us = 2;
 }
 
 // return to python client
@@ -422,8 +454,53 @@ enum ErrorCodePB {
     P2P_CONNECTOR_WORKER_READ_CANCELED = 23;
     P2P_CONNECTOR_WORKER_READ_TIMEOUT = 24;
     P2P_CONNECTOR_WORKER_READ_TRANSFER_NOT_DONE = 25;
+    CONCURRENCY_LIMIT_ERROR = 409;
+    LONG_PROMPT_ERROR = 511;
+    MALLOC_FAILED = 602;
+    GENERATE_TIMEOUT = 603;
+    ERROR_GENERATE_CONFIG_FORMAT = 604;
+    // Stable protobuf wire IDs; internal ErrorCode uses explicit conversion.
     INVALID_PARAMS = 26;
     EXECUTION_EXCEPTION = 27;
+    EXCEEDS_KV_CACHE_MAX_LEN = 607;
+    MM_LONG_PROMPT_ERROR = 901;
+    MM_WRONG_FORMAT_ERROR = 902;
+    MM_PROCESS_ERROR = 903;
+    MM_EMPTY_ENGINE_ERROR = 904;
+    MM_NOT_SUPPORTED_ERROR = 905;
+    MM_DOWNLOAD_FAILED = 906;
+    OUT_OF_VOCAB_RANGE = 8101;
+    OUTPUT_QUEUE_FULL = 8102;
+    OUTPUT_QUEUE_IS_EMPTY = 8103;
+    FINISHED = 8104;
+    GET_HOST_FAILED = 8200;
+    GET_CONNECTION_FAILED = 8201;
+    CONNECT_FAILED = 8202;
+    CONNECT_TIMEOUT = 8203;
+    DEADLINE_EXCEEDED = 8204;
+    CONNECTION_RESET_BY_PEER = 8205;
+    REMOTE_ALLOCATE_RESOURCE_WRITE_FAILED = 8206;
+    REMOTE_ALLOCATE_RESOURCE_READ_FAILED = 8207;
+    REMOTE_LOAD_KV_CACHE_FAILED = 8208;
+    REMOTE_GENERATE_FAILED = 8209;
+    RPC_FINISH_FAILED = 8210;
+    DECODE_MALLOC_FAILED = 8211;
+    LOAD_KV_CACHE_FAILED = 8212;
+    WAIT_TO_RUN_TIMEOUT = 8213;
+    KEEP_ALIVE_TIMEOUT = 8214;
+    CACHE_STORE_PUSH_ITEM_FAILED = 8301;
+    CACHE_STORE_LOAD_UNKNOWN_ERROR = 8308;
+    CACHE_STORE_STORE_FAILED = 8309;
+    P2P_CONNECTOR_TRANSFER_BUILD_REQUEST_FAILED = 8326;
+    P2P_CONNECTOR_TRANSFER_CONNECTION_FAILED = 8327;
+    P2P_CONNECTOR_TRANSFER_RPC_FAILED = 8328;
+    P2P_CONNECTOR_TRANSFER_NOT_INITIALIZED = 8329;
+    P2P_CONNECTOR_TRANSFER_QUEUE_REJECTED = 8330;
+    P2P_CONNECTOR_TRANSFER_COPY_FAILED = 8331;
+    P2P_CONNECTOR_TRANSFER_CONTEXT_DESTROYED = 8332;
+    GET_PART_NODE_STATUS_FAILED = 8400;
+    GET_ALL_NODE_STATUS_FAILED = 8401;
+    PRIORITY_PREEMPTED = 8429;
 }
 
 // transfer between prefill and decode
@@ -433,122 +510,6 @@ message RpcErrorPB {
 }
 
 message EmptyPB {}
-
-enum RemoteStage {
-    ALLOCATE = 0;
-    LOAD = 1;
-    GENERATE = 2;
-    // Prefill completed locally after LOAD; no Decode execution is required.
-    PREFILL_COMPLETE = 3;
-}
-
-// One PP stage's main-model layer range and the peer subset serving it.
-// Populated by prefill only when pp_size > 1; empty means pp_P=1 (flat peer_addrs).
-message StagePeerGroupPB {
-    uint32 layer_begin = 1;
-    uint32 layer_count = 2;
-    repeated string peer_addrs = 3;
-    bool is_last_stage = 4;
-}
-
-message GenerateRequestPB {
-    RemoteStage stage = 1;
-    int64 request_id = 2;
-    string client_id = 3;
-    int64 start_time = 4;
-    int32 first_generate_token_id = 5;
-    GenerateInputPB input = 6;
-    repeated string peer_addrs = 7;
-    repeated int32 propose_token_ids = 8;
-    repeated int32 position_ids = 9;
-    TensorPB propose_probs = 10;
-    TensorPB propose_hidden = 11;
-    repeated StagePeerGroupPB stage_peer_groups = 12;
-    // Ordinary MTP top-1 q is a point mass at each mapped proposal token.
-    // When true, propose_probs is omitted.
-    bool propose_token_ids_are_point_mass = 13;
-}
-
-// In the TP case, the decode master broadcasts to decode workers.
-// This request uses the tagged grouped-cache layout. Legacy group-addressing
-// field numbers stay reserved even though mixed-version KV-cache deployment is
-// outside the supported protocol contract documented above.
-message BroadcastLoadRequestPB {
-    int64 request_id = 1;
-    string request_key = 2;
-    repeated string peer_addrs = 3;
-    repeated int64 cache_keys = 4;
-    reserved 5;
-    reserved "block_ids";
-    int64 block_num = 6;
-    int64 reuse_block_size = 7;
-    int64 timeout_ms = 8;
-    int64 dp_rank = 9;
-    int32 partition_count = 10;
-    int32 partition_id = 11;
-    reserved 12;
-    reserved "group_block_ids";
-    int32 prefill_cp_size = 13;
-    repeated TaggedBlockIdsPB tagged_group_block_ids = 14;
-    repeated StagePeerGroupPB stage_peer_groups = 15;
-
-}
-
-message BroadcastLoadResponsePB {
-    RpcErrorPB error_info = 1;
-    int64 done_time_us = 2;
-    int64 loaded_cache_block_count = 3;
-}
-
-message RemoteFinishRequestPB {
-    int64 request_id = 1;
-}
-
-message RemoteGenerateRequestPBNew {
-    GenerateInputPB input = 1;
-    string client_id = 2;
-    int64 start_time_us = 3;
-    repeated string addrs = 4;
-    repeated int32 block_ids = 5;
-    int64 reuse_block_size = 6;
-    string mtp_hidden_states_key = 7;
-    bool use_mla = 8;
-    int32 layer_num = 9;
-    int64 deadline_us = 10;
-}
-
-message RemoteGenerateResponsePBNew {
-    ErrorDetailsPB error_info = 1;
-    GenerateOutputsPB output = 2;
-    int32 first_generate_token_id = 3;
-    int64 first_token_rt_us = 4;
-    bool finished = 5;
-}
-
-message RemoteStorePartition {
-    string remote_addr = 1;
-    int32 remote_partition_id = 2;
-    int32 remote_partition_count = 3;
-    int32 local_partition_id = 4;
-    int32 local_partition_count = 5;
-}
-
-message RemoteStoreRequestPB {
-    int64 dp_rank = 1;
-    int64 request_id = 2;
-    string request_key = 3;
-    repeated int32 decode_block_ids = 4;
-    repeated int32 prefill_block_ids = 5;
-    int64 reuse_block_size = 6;
-    repeated RemoteStorePartition partition_infos = 7;
-    int64 deadline_us = 8;
-    string client_id = 9;
-}
-
-message RemoteStoreResponsePB {
-    RpcErrorPB error_info = 1;
-    int64 done_time_us = 2;
-}
 
 message StatusVersionPB {
     int64 latest_cache_version = 1;
@@ -811,6 +772,12 @@ message MemoryOperationRequestPB {
     repeated CopyItem copy_items = 1;
     CopyDirection copy_direction = 2;
     int64 timeout_ms = 3;
+    uint64 transfer_trace_id = 4;
+    int64 transfer_request_id = 5;
+    bool has_transfer_request_id = 6;
+    // Optional diagnostics. Older peers omit these and retain task-local grouping.
+    uint64 transfer_workflow_id = 7;
+    uint64 transfer_parent_id = 8;
 }
 
 message MemoryOperationResponsePB {
@@ -820,7 +787,6 @@ message MemoryOperationResponsePB {
         COPY_FAILED = 1;
         INVALID_REQUEST = 2;
         IO_FAILED = 3;
-        CRC_COMPUTE_FAILED = 4;
         CRC_MISMATCH = 5;
         NOT_EXECUTED = 6;
     }
@@ -829,6 +795,7 @@ message MemoryOperationResponsePB {
     repeated Code block_errors = 2;
     // The worker's error code and all failure messages, including transfer stage and descriptor context.
     ErrorDetailsPB error_info = 3;
+    bool buffer_safe = 4;
 }
 
 message TPWorkerInfoPB {
@@ -848,6 +815,105 @@ enum P2PConnectorBroadcastType {
     HANDLE_READ = 1;
     CANCEL_READ = 2;
     CANCEL_HANDLE_READ = 3;
+    QUERY_LEASE_STATUS = 4;
+    HANDLE_READ_NO_TRANSFER = 5;
+    WRITE = 6;
+    HANDLE_WRITE = 7;
+    CANCEL_WRITE = 8;
+    CANCEL_HANDLE_WRITE = 9;
+    HANDLE_WRITE_READY = 10;
+}
+
+// One transfer route as minted by KVCacheTransferPlanner, projected onto the side that
+// receives it. rank0 sends each worker only that worker's own routes, and only that
+// worker's own partition/slice — the peer's half never crosses this wire.
+//
+// A route is layer-independent: it expands at execution time into one transfer unit per
+// layer owned by cache_tag, keyed by <unique_key>_<layer_id>_<cache_tag>_r<route_id>.
+message TransferRoutePB {
+    // Orchestrator-minted id. This is the ONLY thing that names the transfer key, so both
+    // sides agree without any independent partition arithmetic.
+    int32 route_id = 1;
+    string cache_tag = 2;
+
+    // Prefill direction: index into peer_workers identifying the decode target.
+    // Decode direction: unused (this route's blocks are carried inline below).
+    int32 peer_index = 3;
+
+    // This side's head-dimension partition, fed to LayerBlockConverter.
+    int32 partition_count = 4;
+    int32 partition_id = 5;
+
+    // This side's CP byte slice, fed to CPSlotMapper::sliceBlockForPeer.
+    // slice_mode mirrors CpBlockSliceMode: 0=NONE, 1=EQUAL_BYTES, 2=PAYLOAD_BYTES.
+    int32 slice_mode = 6;
+    int32 slice_count = 7;
+    int32 slice_index = 8;
+
+    // Decode direction: the concrete (cache_key, block_id) pairs this route covers, per
+    // layer. rank0 resolves the key rule itself, so decode workers stay pure executors and
+    // never re-derive a key set. Empty in the Prefill direction: the caller must
+    // select the route's keys using its cache group's projection rules.
+    repeated LayerCacheBlockPB layer_blocks = 9;
+    // Prefill's stage-local layers for this PP route. Empty for the TP-only path.
+    repeated uint32 prefill_layer_ids = 10;
+    uint64 slice_payload_bytes = 11;
+    bool linear_qkv_segments = 12;
+    // Prefill direction: exact keys requested on a PageRR fan-out route.
+    repeated int64 prefill_cache_keys = 13;
+}
+
+message P2PShardLayoutPB {
+    message Group {
+        string tag = 1;
+        int32 group_type = 2;
+        int32 spec_type = 3;
+        int32 cp_mapping = 4;
+        int32 cp_slice = 5;
+        uint32 active_tail_blocks = 6;
+        uint64 kv_block_stride_bytes = 7;
+        uint64 kv_scale_stride_bytes = 8;
+        uint64 k_block_payload_bytes = 9;
+        uint64 seq_size_per_block = 10;
+        bool pre_sliced = 11;
+        uint32 global_kv_heads = 12;
+        uint64 linear_q_row_bytes = 13;
+        uint64 linear_k_row_bytes = 14;
+        uint64 linear_v_row_bytes = 15;
+        uint32 linear_history_rows = 16;
+    }
+    int32 tp_size = 1;
+    int32 cp_method = 2;
+    bool kv_cache_sharded = 3;
+    int32 prefill_cp_size = 4;
+    uint64 cache_key_tokens_per_block = 5;
+    bool use_group_cache_transfer_policy = 6;
+    bool use_mla = 7;
+    repeated Group groups = 8;
+    bool local_full_page_rr = 9;
+    bool preserve_tp_layout = 10;
+}
+
+message P2PPipelineLayoutPB {
+    message Stage {
+        message Layer {
+            repeated string tags = 1;
+        }
+        int32 main_layer_begin = 1;
+        int32 main_layer_count = 2;
+        repeated Layer layers = 3;
+        repeated int32 worker_indices = 4;
+        P2PShardLayoutPB main_shards = 5;
+        P2PShardLayoutPB draft_shards = 6;
+    }
+    repeated Stage stages = 1;
+    uint32 worker_count = 2;
+}
+
+// Exchanged within an engine at startup. Only the layout is used by peer RPCs.
+message P2PStageStartupPB {
+    P2PPipelineLayoutPB.Stage layout = 1;
+    map<string, uint64> decode_block_bytes = 2;  // Per-rank physical bytes per block ID, also used by PP Prefill writeback.
 }
 
 message P2PConnectorBroadcastTpRequestPB {
@@ -857,29 +923,134 @@ message P2PConnectorBroadcastTpRequestPB {
     int64 request_id = 4;
     int64 deadline_ms = 5;
     P2PConnectorBroadcastType type = 6;
-    // TP size of the remote side (prefill_tp_size for decode, decode_tp_size for prefill)
-    int32 remote_tp_size = 8;
+    // Removed: remote_tp_size (8) - its only consumer was
+    // P2PWorkerDecodeRead::calculateRecvPartitionCount, which the transfer plan replaced.
+    // Removed: allow_empty_projection (10) - an empty `routes` list is now the authoritative
+    // "this worker has nothing to do" signal.
+    reserved 8, 10;
+    reserved "remote_tp_size", "allow_empty_projection";
+    // Original user-request deadline. deadline_ms remains the physical
+    // transfer deadline used by this broadcast and its worker operation.
+    int64 request_deadline_ms = 9;
+
+    // This worker's slice of the transfer plan. Empty means no work for this worker.
+    // Additive for now: carried alongside the legacy fields so the plan can be shadow-
+    // compared (P1) before it drives execution (P2).
+    repeated TransferRoutePB routes = 11;
+    // Stable hash of the whole plan, appended to every transfer key so that two sides whose
+    // plans diverged (config drift) fail as "no matching recv task within deadline" rather
+    // than silently copying into the wrong byte range.
+    uint64 plan_digest = 12;
+    // READ/HANDLE_READ/HANDLE_READ_NO_TRANSFER budget at submission. The receiver reanchors this
+    // duration to its own clock; the two source deadlines remain identity/validation
+    // fields and must not be compared to the receiver's wall clock.
+    int64 transfer_timeout_ms = 13;
+    // CANCEL_READ only: remaining request lifetime for an early-cancel fence.
+    // This is a retention budget, never evidence that a physical read has stopped.
+    int64 cancel_retention_ms = 14;
+    // Per-send transport budget. Zero uses the legacy worker deadline.
+    int64 communication_timeout_ms = 15;
+    P2PConnectorBroadcastType lease_operation = 16;
+    int32 worker_rank = 17;
+    uint64 writeback_kv_step = 18;  // WRITE only: local Decode compute must reach this step.
 }
 
-// GetPeerInfo: Decode calls this on Prefill to exchange TP size before recv registration
+// GetPeerInfo: Decode queries the selected Prefill for its TP/CP layout before recv registration.
 message GetPeerInfoRequestPB {
     string requester_ip = 1;
     int32  requester_tp_size = 2;
+    int32  requester_pp_size = 3;
 }
 
 message GetPeerInfoResponsePB {
-    int32  tp_size = 1;
+    int32  tp_size                = 1;
+    reserved 2, 3;
+    reserved "dp_size", "dp_grpc_addrs";
+    // Effective KV-cache context-parallel size. This is 1 when TP is enabled
+    // but Prefill CP KV-cache sharding is disabled.
+    int32  cp_size                = 4;
+    bytes pipeline_layout = 5;  // Serialized P2PPipelineLayoutPB.
 }
 
 message P2PConnectorBroadcastTpResponsePB {
     ErrorCodePB error_code = 1;
     string error_message = 2;
+    // Populated for lease queries and cancellation acknowledgements.
+    LeaseStatusResponsePB lease_status = 3;
+    // Worker wall-clock timestamp for successful READ with transfer tasks.
+    int64 kv_complete_time_us = 4;
+}
+
+message LeaseStatusResponsePB {
+    bool sealed = 1;       // no_more_new_ops
+    int32 started_ops = 2;
+    int32 finished_ops = 3;
+    bool stopped = 4;      // sealed && started_ops == finished_ops
+}
+
+message PrefillRouteKeysPB {
+    int32 route_id = 1;
+    repeated int64 cache_keys = 2;
+}
+
+message P2PConnectorWriteSourcePB {
+    string worker_addr = 1;
+    repeated TransferRoutePB routes = 2;
+}
+
+message P2PConnectorStartWriteBackRequestPB {
+    int64 request_id = 1;
+    string unique_key = 2;
+    int64 timeout_ms = 3;
+    repeated int64 cache_keys = 4;
+    int32 decode_tp_size = 5;
+    repeated int32 token_ids = 6;
+    int32 input_length = 7;
+    int64 deadline_ms = 8;
+    repeated P2PConnectorWriteSourcePB decode_workers = 9;
+    uint64 plan_digest = 10;
+    bytes decode_pipeline_layout = 11;  // Serialized P2PPipelineLayoutPB from startup.
+    uint64 writeback_kv_step = 12;
+}
+
+message P2PConnectorStartWriteBackResponsePB {
+    int32 error_code = 1;
+    string error_message = 2;
+    int32 accepted_block_count = 3;
+    bool stopped = 4;
+}
+
+message P2PConnectorCancelWriteBackRequestPB {
+    string unique_key = 1;
+    int64 deadline_ms = 2;
 }
 
 message P2PConnectorStartLoadRequestPB {
     string unique_key = 1;
     repeated TPWorkerInfoPB workers = 2;
-    int64 deadline_ms = 3;
+    // Per-send communication budget when handoff_timeout_ms is present.
+    // Legacy peers interpret this as the entire StartLoad budget.
+    int64 timeout_ms = 3;
+    // Decode already has all matched KV blocks locally. Prefill should still
+    // complete the StartLoad lifecycle and return side-channel data, but must
+    // not dispatch a data transfer.
+    bool no_transfer = 4;
+    // Request timeout is carried only by GenerateStream.
+    reserved 5;
+    reserved "request_timeout_ms";
+    // Digest of the Decode-side transfer plan. Prefill computes its mirror
+    // plan before resource wait and rejects a mismatch immediately.
+    uint64 plan_digest = 6;
+    // Route ids that remain after Decode projects the static transfer plan onto
+    // this request's concrete key range. Prefill uses the same ids to avoid
+    // dispatching routes whose key set is empty for short/windowed requests.
+    repeated int32 active_route_ids = 7;
+    // Remaining Decode request lifetime at submission, relative to the receiver clock.
+    int64 handoff_timeout_ms = 8;
+    // Decode TP width. The worker list can also include other pipeline stages.
+    int32 decode_tp_size = 9;
+    bytes decode_pipeline_layout = 10;  // Serialized P2PPipelineLayoutPB.
+    repeated PrefillRouteKeysPB prefill_route_keys = 11;
 }
 
 // Side-channel tensor blob: carries named tensor data between prefill and decode
@@ -897,6 +1068,25 @@ message SideChannelPayloadPB {
     int32  local_reuse_len         = 4;
     int32  remote_reuse_len        = 5;
     int32  memory_reuse_len        = 6;
+    bool   has_first_generate_token = 7;
+    int32  disk_reuse_len          = 8;
+    // GenerationPrefillCudaGraphStatus value; zero means NOT_REQUESTED.
+    uint32 generation_prefill_cuda_graph_status = 9;
+    bool prefill_use_independent_block_pools = 10;
+    // Post-Prefill request-local CUDA RNG position; seed is in GenerateConfigPB.
+    bool has_rng_state = 11;
+    uint64 rng_offset = 12;
+    // Prefill owns embedding-derived media lengths; Decode has no embedding.
+    map<int32, int32> multimodal_lengths = 13;
+    PromptLogitsOutputPB prompt_logits = 14;
+    int64 frontend_context_token_num = 15;
+    int64 frontend_context_token_num_with_cache = 16;
+    int64 frontend_context_execute_time_us = 17;
+    int64 frontend_context_execute_time_with_cache_us = 18;
+    int64 first_token_time_us = 19;
+    int32 writeback_first_use_len = 20;
+    // Ordinary MTP top-1 proposals have unit mass at each draft token. No probability tensor is sent.
+    bool propose_token_ids_are_point_mass = 21;
 }
 
 message P2PConnectorStartLoadResponsePB {
@@ -918,6 +1108,9 @@ enum RemoteOpType {
     REMOTE_OPERATION_UNSPECIFIED = 0;
     REMOTE_OPERATION_READ = 1;
     REMOTE_OPERATION_WRITE = 2;
+    REMOTE_OPERATION_REMOVE_CACHE = 3;
+    REMOTE_OPERATION_GET_LOCATIONS_BY_BACKEND = 4;
+    REMOTE_OPERATION_GET_HOST_CACHE_STATE = 5;
 }
 
 message RemoteBoolMasksTypePB { repeated bool values = 1; }
@@ -928,11 +1121,71 @@ message RemoteBlockMaskPB {
     }
 }
 
+// Query existing worker evidence without admitting, cancelling or replaying I/O.
+message TransferCompletionKeyPB {
+    oneof trace {
+        uint64 transfer_trace_id = 1;
+        string kvcm_trace_id = 2;
+    }
+    string trace_id = 3;
+}
+
+enum TransferCompletionStatePB {
+    TRANSFER_COMPLETION_UNKNOWN = 0;
+    TRANSFER_COMPLETION_RUNNING = 1;
+    TRANSFER_COMPLETION_BUFFER_SAFE = 2;
+}
+
+message TransferCompletionQueryRequestPB {
+    repeated TransferCompletionKeyPB keys = 1;
+}
+
+message TransferCompletionEntryPB {
+    TransferCompletionKeyPB key = 1;
+    TransferCompletionStatePB state = 2;
+    bool admission_closed = 3;
+}
+
+message TransferCompletionQueryResponsePB {
+    oneof worker {
+        uint32 rank = 1;
+    }
+    repeated TransferCompletionEntryPB entries = 2;
+}
+
+enum TransferCompletionForgetStatusPB {
+    TRANSFER_FORGET_FAILED = 0;
+    TRANSFER_FORGET_DONE = 1;
+    TRANSFER_FORGET_RUNNING = 2;
+    TRANSFER_FORGET_INVALID = 3;
+}
+
+message TransferCompletionForgetRequestPB {
+    repeated TransferCompletionKeyPB keys = 1;
+    // The coordinator has released the FrozenTask holds for these KVCM reads.
+    bool kvcm_read_released = 2;
+    bool transfer_released = 3;
+}
+
+message TransferCompletionForgetEntryPB {
+    TransferCompletionKeyPB key = 1;
+    TransferCompletionForgetStatusPB status = 2;
+}
+
+message TransferCompletionForgetResponsePB {
+    oneof worker {
+        uint32 rank = 1;
+    }
+    repeated TransferCompletionForgetEntryPB entries = 2;
+}
+
 message FunctionRequestPB {
     oneof request {
         MemoryOperationRequestPB mem_request = 1;
         RemoteOperationRequestPB remote_request = 2;
         P2PConnectorBroadcastTpRequestPB p2p_request = 3;
+        TransferCompletionQueryRequestPB completion_query = 5;
+        TransferCompletionForgetRequestPB completion_forget = 6;
     }
 }
 
@@ -947,6 +1200,54 @@ message RemoteOperationRequestPB {
     repeated int32 block_ids = 4;
     repeated string uris = 5;
     repeated string group_tags = 6;
+    // Metadata operations are served by TP rank 0 for this backend's instance.
+    RemoteMetadataRequestPB metadata = 7;
+    // Remaining task budget for READ/WRITE; metadata operations keep their own policy.
+    int64 timeout_ms = 8;
+    // Empty preserves one block per URI. Otherwise each positive count gives
+    // the number of consecutive physical group_tags/block_ids for that URI.
+    repeated uint32 uri_block_counts = 9;
+}
+
+message RemoteMetadataRequestPB {
+    // KVCM QueryType: 0=instance default, 1=batch, 2=prefix, 4=Mamba.
+    int32 query_type = 1;
+    repeated int64 block_keys = 2;
+    repeated int64 token_ids = 3;
+    RemoteBlockMaskPB block_mask = 4;
+    int32 backend_type = 5; // KVCM StorageType; one backend per request
+    repeated string location_spec_names = 6;
+    repeated string medium = 7;
+    // P2P-only host selection; newer KVCM SDKs use top_k_host_count plus L2.
+    int32 p2p_host_count = 8;
+}
+
+message RemoteLocationSpecPB {
+    string name = 1;
+    string uri = 2;
+}
+
+message RemoteCacheLocationPB {
+    repeated RemoteLocationSpecPB specs = 1;
+    int32 backend_type = 2;
+    int32 spec_size = 3;
+}
+
+message RemoteBackendKeyLocationsPB {
+    repeated RemoteCacheLocationPB locations = 1;
+}
+
+message RemoteHostCacheMatchPB {
+    string host_ip_port = 1;
+    int64 local = 2;
+    // Legacy SDK details. New SDKs do not provide or reconstruct these values.
+    int64 p2p_1_fetch = 3;
+    int64 p2p_1_total_match = 4;
+    // Presence distinguishes an unsupported global estimate from a real zero.
+    // This is the SDK's union-prefix estimate, not either legacy P2P metric.
+    oneof global_match {
+        int64 global = 5;
+    }
 }
 
 enum RemoteTransferStatusPB {
@@ -961,6 +1262,15 @@ message RemoteOperationResponsePB {
     repeated string actual_uris = 2; // only for write
     // Legacy workers return UNSPECIFIED on RPC success.
     RemoteTransferStatusPB transfer_status = 3;
+    repeated RemoteBackendKeyLocationsPB backend_locations = 4;
+    repeated RemoteHostCacheMatchPB hosts = 5;
+    // True only when this worker's READ or WRITE can no longer access payload buffers.
+    // Every READ/WRITE reports its own proof, independently of publication; absent/false proves nothing.
+    bool payload_buffer_safe = 6;
+    // Absent means unknown, not SDK success. This is not a buffer-safety proof.
+    oneof sdk_result {
+        bool sdk_failed = 7;
+    }
 }
 
 message FunctionResponsePB {
@@ -968,6 +1278,8 @@ message FunctionResponsePB {
         MemoryOperationResponsePB mem_response = 1;
         RemoteOperationResponsePB remote_response = 2;
         P2PConnectorBroadcastTpResponsePB p2p_response = 3;
+        TransferCompletionQueryResponsePB completion_query = 5;
+        TransferCompletionForgetResponsePB completion_forget = 6;
     }
 }
 
@@ -1033,16 +1345,24 @@ message FetchRequestPB {
 
 message CancelRequestPB {
     int64 request_id = 1;
+    // Selected Prefill endpoint, needed when Cancel precedes Decode admission.
+    string prefill_address = 2;
+    // Zero means an explicit FlexLB priority preemption; cleanup forwards its exact ErrorCode.
+    int64 cancel_error_code = 3;
+    string cancel_error_message = 4;
 }
 
 enum CancelStatusPB {
     CANCEL_STATUS_UNSPECIFIED = 0;
-    // The original Prefill atomically installed the priority-preemption
-    // latch/intent and triggered current-or-future P-to-D cancellation. This
+    // The receiving endpoint atomically installed the priority-preemption
+    // latch/intent. Decode forwards cancellation to Prefill. This
     // is not a resource-release acknowledgement.
     CANCEL_STATUS_ACCEPTED = 1;
+    // No priority intent was installed: the request completed or an earlier
+    // ordinary cancellation/execution outcome won. Reconcile WorkerStatus;
+    // this reply alone does not prove resource release.
     CANCEL_STATUS_NOT_FOUND = 2;
-    // No active request was visible, so Prefill installed (or found) a
+    // No active request was visible, so the endpoint installed (or found) a
     // short-lived request-id tombstone. A later Enqueue for the same id is
     // rejected with 8429 before it can reach the Engine scheduler.
     CANCEL_STATUS_TOMBSTONED = 3;
@@ -1057,10 +1377,6 @@ service RpcService {
     rpc GetCacheStatus(CacheVersionPB) returns (CacheStatusPB);
     rpc GenerateStreamCall(GenerateInputPB) returns (stream GenerateOutputsPB);
     rpc BatchGenerateCall(BatchGenerateInputPB) returns (BatchGenerateOutputsPB);
-    rpc RemoteLoad(BroadcastLoadRequestPB) returns (BroadcastLoadResponsePB);
-    rpc RemoteGenerate(stream GenerateRequestPB) returns (stream GenerateOutputsPB);
-    rpc RemoteFinish(RemoteFinishRequestPB) returns (EmptyPB);
-    rpc RemoteFinishNew(RemoteFinishRequestPB) returns (EmptyPB);
 
     rpc CheckHealth(EmptyPB) returns (CheckHealthResponsePB);
     rpc UpdateEplbConfig(UpdateEplbConfigRequestPB) returns (EmptyPB);
@@ -1074,19 +1390,19 @@ service RpcService {
     rpc UpdateSchedulerInfo(UpdateSchedulerInfoRequestPB) returns (EmptyPB);
 
     rpc UpdateWeights(UpdateWeightsRequestPB) returns (EmptyPB);
-    rpc RemoteGenerateNew(RemoteGenerateRequestPBNew) returns (RemoteGenerateResponsePBNew);
-    rpc RemoteStore(RemoteStoreRequestPB) returns (RemoteStoreResponsePB);
 
     rpc ExecuteFunction(FunctionRequestPB) returns (FunctionResponsePB);
     rpc StartLoad(P2PConnectorStartLoadRequestPB) returns (P2PConnectorStartLoadResponsePB);
+    rpc StartWriteBack(P2PConnectorStartWriteBackRequestPB) returns (P2PConnectorStartWriteBackResponsePB);
+    rpc CancelWriteBack(P2PConnectorCancelWriteBackRequestPB) returns (P2PConnectorStartWriteBackResponsePB);
     rpc GetPeerInfo(GetPeerInfoRequestPB) returns (GetPeerInfoResponsePB);
     rpc EnqueueBatch(EnqueueBatchRequestPB) returns (EnqueueBatchResponsePB);
     rpc EnqueueGroup(EnqueueGroupRequestPB) returns (EnqueueBatchResponsePB);
     rpc FetchResponse(FetchRequestPB) returns (stream GenerateOutputsPB);
-    // AutoTPM priority-preemption Cancel targets the original Prefill role.
-    // Prefill triggers the existing Prefill->Decode stream cancellation;
-    // Decode does not implement this RPC. Completion is reported separately
-    // by Prefill WorkerStatus as priority_preemption_progress=CANCELED with
+    // AutoTPM priority-preemption Cancel targets the selected Decode role.
+    // Decode forwards Cancel to Prefill, including cancel-before-attach fences.
+    // Prefill cancels only local work. Completion is reported separately
+    // by Decode WorkerStatus after both endpoints release resources, as priority_preemption_progress=CANCELED with
     // error code 8429. The original Enqueue/Fetch path also returns 8429.
     rpc Cancel(CancelRequestPB) returns (CancelResponsePB);
 }

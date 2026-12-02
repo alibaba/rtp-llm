@@ -5,6 +5,8 @@
 #include "rtp_llm/cpp/normal_engine/NormalEngine.h"
 #include "rtp_llm/cpp/normal_engine/pipeline/PPExecutor.h"
 #include "rtp_llm/cpp/normal_engine/pipeline/PPTransport.h"
+#include "rtp_llm/cpp/normal_engine/accuracy/AccuracyChecker.h"
+#include "rtp_llm/cpp/normal_engine/accuracy/AttentionAccuracyCheckResourceRelease.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 #include "rtp_llm/cpp/utils/StatusUtil.h"
 #include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
@@ -12,6 +14,7 @@
 #include "rtp_llm/cpp/engine_base/schedulers/PDFusionRatioScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/BatchDecodeScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
+#include "rtp_llm/cpp/telemetry/TelemetryRuntime.h"
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
 #include "rtp_llm/cpp/cache/PPTopologyValidator.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCacheFactory.h"
@@ -42,6 +45,7 @@
 
 #if USING_CUDA
 #include "c10/cuda/CUDACachingAllocator.h"
+#include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
 
 #include "c10/cuda/CUDAGuard.h"
@@ -68,16 +72,20 @@ void releaseHostMemoryCache() {
 #endif
 }
 
-bool shouldUseDeviceMallocKVCacheBacking(const PDSepConfig& pd_sep_config, const CacheStoreConfig& cache_store_config) {
-    // Only PD cache-store RDMA registers KV cache as user MR.  Keep the
-    // raw device allocation backing out of direct KVCacheManager users and non-RDMA
-    // paths so PyTorch allocator behavior is unchanged elsewhere.
+bool shouldUseDeviceMallocKVCacheBacking(const PDSepConfig&      pd_sep_config,
+                                         const CacheStoreConfig& cache_store_config,
+                                         const KVCacheConfig&    kv_cache_config) {
+    const bool remote_cache_gdr = kv_cache_config.enable_remote_cache;
+    // Raw device allocation is required by PD cache-store RDMA and by the
+    // KVCM RemoteCache GDR backend. Keep the PyTorch allocator for deployments
+    // where neither registered-memory path is active.
     const bool pd_role = pd_sep_config.role_type == RoleType::PREFILL || pd_sep_config.role_type == RoleType::DECODE;
     const bool has_cache_store_server = pd_sep_config.cache_store_listen_port > 0
                                         || pd_sep_config.cache_store_rdma_listen_port > 0
                                         || pd_sep_config.remote_rpc_server_port > 0;
-    return pd_role && pd_sep_config.cache_store_rdma_mode
-           && (cache_store_config.cache_store_rdma_mode || has_cache_store_server);
+    const bool cache_store_rdma = pd_role && pd_sep_config.cache_store_rdma_mode
+                                  && (cache_store_config.cache_store_rdma_mode || has_cache_store_server);
+    return cache_store_rdma || remote_cache_gdr;
 }
 
 // Must keep the same parsing semantics as NormalExecutor::useDeviceInput()
@@ -283,6 +291,7 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
                          runtime_config.fifo_scheduler_config.max_context_batch_size,
                          model_config_.max_seq_len,
                          int(runtime_config.warm_up_with_loss));
+        ScopedKmonMetricsSuppression suppress_warmup_metrics;
         warm_up_result = warmUp(params);
         RTP_LLM_LOG_INFO(
             "warm up done, max runtime used memory: %ld bytes (%ld MiB), device reserved memory: %ld bytes (%ld MiB)",
@@ -296,6 +305,13 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
 #else
     RTP_LLM_LOG_INFO("skip warm up on non-CUDA platform.");
 #endif
+    if (params.hw_kernel_config.enable_dynamic_decode_backend) {
+        auto gate_result = runAttentionAccuracyCheck(params);
+        if (!gate_result.ok()) {
+            RTP_LLM_FAIL("dynamic decode precision gate failed: %s", gate_result.status().ToString().c_str());
+        }
+        dynamic_decode_gate_enabled_ = gate_result.value();
+    }
     initCacheManager(warm_up_result);
     RTP_LLM_LOG_INFO("create cache manager done");
 
@@ -335,7 +351,10 @@ void NormalEngine::initExecutor(const EngineInitParams& params) {
             false,
             0,
             [this]() { step_profiler_.startStep(); },
-            [this]() { step_profiler_.finishStep(); }));
+            [this]() { step_profiler_.finishStep(); },
+            true,
+            false,
+            dynamic_decode_gate_enabled_));
     }
 }
 
@@ -359,7 +378,7 @@ void NormalEngine::initScheduler() {
                                          resource_context_.cache_manager,
                                          metrics_reporter_));
         RTP_LLM_LOG_INFO("create pipeline parallel scheduler done");
-    } else if (runtime_config.use_batch_decode_scheduler) {
+    } else if (runtime_config.use_batch_decode_scheduler && pd_sep_config.role_type != RoleType::DECODE) {
         scheduler_.reset(new BatchDecodeScheduler(
             runtime_config, resource_context_.cache_manager, metrics_reporter_, parallelism_config.dp_rank));
         RTP_LLM_LOG_INFO("create batch decode scheduler done");
@@ -448,6 +467,10 @@ absl::StatusOr<GenerateStreamPtr> NormalEngine::preRun(const std::shared_ptr<Gen
     ScheduleOutput schedule_output{{stream}};
     if (parallelism_config.pp_size > 1) {
         auto* pp_executor = static_cast<PPExecutor*>(executor_.get());
+        if (mode == preRunMode::build_system_prompt) {
+            /** This direct execution bypasses PPScheduler, so it owns the corresponding PP inflight reference. */
+            stream->setPPInflight();
+        }
         THROW_IF_STATUS_ERROR(pp_executor->process(schedule_output));
         if (mode == preRunMode::build_system_prompt) {
             pp_executor->drainPendingResults();
@@ -606,7 +629,7 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
 #else
     const int64_t token_budget = runtime_config.fifo_scheduler_config.prefill_chunk_size;
     const bool    use_global_budget_warmup =
-        token_budget > 0 && !runtime_config.warm_up_with_loss && parallelism_config.pp_size == 1;
+        token_budget > 0 && !runtime_config.warm_up_with_loss;
     const int64_t token_heavy_seq_len = std::max<int64_t>(1, static_cast<int64_t>(getWarmUpInputLength()));
 
     auto fake_input = makeFakeInput(static_cast<size_t>(token_heavy_seq_len));
@@ -693,7 +716,11 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
         // The temporary paged cache is warmup infrastructure, not runtime activation memory.
         // Create it before tracing and destroy it before sampling production cache capacity.
         auto memory_tracker = std::make_unique<WarmupMemoryTracker>();
-        executor_.reset(new NormalExecutor(params, warmup_cache_manager, true, false, 0));
+        if (parallelism_config.pp_size > 1) {
+            executor_.reset(new PPExecutor(params, warmup_cache_manager, true));
+        } else {
+            executor_.reset(new NormalExecutor(params, warmup_cache_manager, true, false, 0));
+        }
         auto token_heavy_result = runPrefillWarmupShape(fake_input, warmup_resource_context, 0, token_budget);
         THROW_IF_STATUSOR_ERROR(token_heavy_result);
         max_consumed = memory_tracker->maxConsumedBytes();
@@ -701,15 +728,15 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
 
         const int64_t block_size = model_config_.attn_config.tokens_per_block;
         const int64_t row_count  = std::min(token_budget, runtime_config.fifo_scheduler_config.max_context_batch_size);
-        const int64_t row_heavy_tokens = std::min(token_budget, token_heavy_seq_len);
+        RTP_LLM_CHECK_WITH_INFO(row_count > 0, "chunked prefill warmup requires max_context_batch_size > 0");
+        const int64_t row_heavy_tokens = std::min(token_budget / row_count, token_heavy_seq_len);
         const int64_t row_heavy_reuse  = (token_heavy_seq_len - row_heavy_tokens) / block_size * block_size;
         auto          row_heavy_input  = makeFakeInput(static_cast<size_t>(row_heavy_reuse + row_heavy_tokens));
         row_heavy_input->generate_config->num_return_sequences = static_cast<int>(row_count);
 
-        // Conservatively combine multiple rows with a full chunk per row and a long prefix.
-        // Run once without splitting by the scheduler's global token budget.
-        auto row_heavy_result =
-            runPrefillWarmupShape(row_heavy_input, warmup_resource_context, static_cast<int>(row_heavy_reuse), 0);
+        // Warm up multiple rows with a long prefix while sharing the scheduler's token budget.
+        auto row_heavy_result = runPrefillWarmupShape(
+            row_heavy_input, warmup_resource_context, static_cast<int>(row_heavy_reuse), token_budget);
         THROW_IF_STATUSOR_ERROR(row_heavy_result);
         max_consumed = std::max(max_consumed, memory_tracker->maxConsumedBytes());
         row_heavy_result.value().reset();
@@ -837,25 +864,210 @@ void NormalEngine::initializeAndPublishCacheManager(ResourceContext&            
     resource_context.role_type     = role_type;
 }
 
+#if USING_CUDA
+std::vector<AccuracyScenario> NormalEngine::accuracyScenariosForStartup(const ModelConfig& model_config,
+                                                                      const RuntimeConfig& runtime_config,
+                                                                      const KVCacheConfig& cache_config,
+                                                                      size_t block_size,
+                                                                      size_t temporary_block_num) {
+    const auto executable = [&](const AccuracyScenario& scenario) {
+        size_t max_plain = 0, max_seq = 0;
+        for (const auto& seq : scenario.seqs) {
+            max_plain = std::max(max_plain, seq.prefix_len + seq.chunk_len);
+            max_seq = std::max(max_seq, seq.prefix_len + seq.chunk_len + seq.decode_steps);
+        }
+        // Match runCheck(), including its strict token-budget comparison.
+        const auto token_budget = runtime_config.fifo_scheduler_config.max_batch_tokens_size;
+        return !scenario.seqs.empty()
+               && scenario.seqs.size() <= static_cast<size_t>(runtime_config.max_generate_batch_size)
+               && (token_budget == 0 || max_plain * scenario.seqs.size() < static_cast<size_t>(token_budget))
+               && max_seq <= static_cast<size_t>(model_config.max_seq_len) && max_seq <= 65536
+               && AccuracyChecker::computeTemporaryBlockNum(block_size, cache_config, {scenario}) <= temporary_block_num;
+    };
+    std::vector<AccuracyScenario> scenarios;
+    bool has_decode = false;
+    for (const auto& scenario : AccuracyChecker::defaultScenarios()) {
+        if (executable(scenario)) {
+            scenarios.push_back(scenario);
+            has_decode |= std::any_of(scenario.seqs.begin(), scenario.seqs.end(),
+                                      [](const auto& seq) { return seq.decode_steps > 0; });
+        }
+    }
+    if (!has_decode) {
+        AccuracyScenario minimal{{{0, 1, 1}}};
+        RTP_LLM_CHECK_WITH_INFO(executable(minimal),
+                               "accuracy check requires capacity for batch 1, one prompt token and one decode step");
+        scenarios.push_back(std::move(minimal));
+    }
+    return scenarios;
+}
+#endif
+
+absl::StatusOr<bool> NormalEngine::runAttentionAccuracyCheck(const EngineInitParams& params) {
+#if !USING_CUDA
+    RTP_LLM_LOG_WARNING("dynamic decode disabled, falling back to static path: attention accuracy check requires CUDA");
+    return false;
+#else
+    if (params.moe_config.use_deepep_moe && params.moe_config.use_deepep_low_latency) {
+        RTP_LLM_LOG_WARNING("dynamic decode disabled, falling back to static path: "
+                            "attention accuracy check does not support DeepEP low-latency");
+        return false;
+    }
+    if (params.py_model.is_none() || propose_params_ || sp_config.type != SP_TYPE_NONE
+        || model_config_.mm_model_config.is_multimodal || model_config_.attn_config.use_mla
+        || model_config_.data_type != DataType::TYPE_BF16 || parallelism_config.pp_size != 1
+        || parallelism_config.prefill_cp_config.is_enabled()
+        || parallelism_config.prefill_cp_config.is_prefill_enabled() || !params.hw_kernel_config.enable_cuda_graph) {
+        RTP_LLM_LOG_WARNING("dynamic decode disabled, falling back to static path: "
+                            "attention accuracy check requires a Python BF16 MHA model without speculation, "
+                            "multimodal or CP/PP, with CUDA Graph enabled");
+        return false;
+    }
+    {
+        py::gil_scoped_acquire gil;
+        if (!py::getattr(params.py_model.attr("config"), "headwise_config", py::none()).is_none()) {
+            RTP_LLM_LOG_WARNING("dynamic decode disabled, falling back to static path: "
+                                "attention accuracy check does not qualify headwise attention");
+            return false;
+        }
+    }
+    auto check_config                = kv_cache_config;
+    check_config.reuse_cache         = false;
+    check_config.enable_device_cache = false;
+    check_config.enable_memory_cache = false;
+    check_config.enable_disk_cache   = false;
+    check_config.enable_remote_cache = false;
+    auto cache_config = CacheConfigCreator::createConfig(model_config_, parallelism_config, check_config);
+    if (cache_config.groupNums() != 1
+        || cache_config.topology().groups().front().policy.group_type != CacheGroupType::FULL) {
+        RTP_LLM_LOG_WARNING("dynamic decode disabled, falling back to static path: "
+                            "attention accuracy check requires one FULL KV cache group");
+        return false;
+    }
+    auto accuracy_scenarios = accuracyScenariosForStartup(
+        model_config_, runtime_config, check_config, cache_config.seq_size_per_block, std::numeric_limits<size_t>::max());
+    cache_config.finalizeBlockNums(
+        AccuracyChecker::computeTemporaryBlockNum(cache_config.seq_size_per_block, check_config, accuracy_scenarios),
+        runtime_config);
+    accuracy_scenarios = accuracyScenariosForStartup(
+        model_config_, runtime_config, check_config, cache_config.seq_size_per_block,
+        cache_config.topology().groups().front().block_num);
+    ResourceContext check_context;
+    check_context.initCacheConfig(check_config);
+    check_context.role_type  = pd_sep_config.role_type;
+    absl::Status status      = absl::OkStatus();
+    bool         cache_ready = false;
+    try {
+        check_context.cache_manager = std::make_shared<KVCacheManager>(
+            cache_config, false, nullptr, check_config, parallelism_config, runtime_config);
+        cache_ready = check_context.cache_manager->init();
+        cudaSyncAndCheck();
+    } catch (const std::exception& e) {
+        RTP_LLM_LOG_ERROR("accuracy temporary cache setup failed: %s", e.what());
+    } catch (...) {
+        RTP_LLM_LOG_ERROR("accuracy temporary cache setup failed: unknown");
+    }
+    if (parallelism_config.world_size > 1) {
+        auto ready  = torch::tensor({cache_ready ? 1 : 0}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+        ready       = execAllReduce({ready, ReduceOp::Min, ParallelMode::WORLD}).buffer;
+        cache_ready = ready.item<int>() != 0;
+    }
+    if (!cache_ready) {
+        return absl::InternalError("accuracy temporary cache setup failed on at least one rank");
+    }
+    std::unique_ptr<NormalExecutor> check_executor;
+    bool                            executor_ready = true;
+    try {
+        check_executor = std::make_unique<NormalExecutor>(
+            params, check_context.cache_manager, false, false, 0, nullptr, nullptr, false, true);
+    } catch (const std::exception& e) {
+        executor_ready = false;
+        RTP_LLM_LOG_ERROR("accuracy check executor construction failed: %s", e.what());
+    } catch (...) {
+        executor_ready = false;
+        RTP_LLM_LOG_ERROR("accuracy check executor construction failed: unknown");
+    }
+    if (parallelism_config.world_size > 1) {
+        auto ready     = torch::tensor({executor_ready ? 1 : 0}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+        ready          = execAllReduce({ready, ReduceOp::Min, ParallelMode::WORLD}).buffer;
+        executor_ready = ready.item<int>() != 0;
+    }
+    if (!executor_ready) {
+        status = absl::InternalError("accuracy check executor construction failed on at least one rank");
+    } else {
+        try {
+            auto check_runtime                                     = runtime_config;
+            check_runtime.fifo_scheduler_config.prefill_chunk_size = 0;
+            AccuracyChecker checker(model_config_, check_runtime, parallelism_config);
+            status = checker.runAll(check_executor.get(), check_context, accuracy_scenarios);
+        } catch (const std::exception& e) {
+            status = absl::InternalError(e.what());
+        } catch (...) {
+            status = absl::InternalError("attention accuracy check failed with an unknown exception");
+        }
+    }
+    bool reset_ready = true;
+    {
+        py::gil_scoped_acquire gil;
+        try {
+            params.py_model.attr("initialize")(torch_ext::PyModelInitResources{});
+        } catch (const std::exception& e) {
+            RTP_LLM_LOG_ERROR("accuracy check empty-model initialize failed: %s", e.what());
+            reset_ready = false;
+        } catch (...) {
+            RTP_LLM_LOG_ERROR("accuracy check empty-model initialize failed: unknown");
+            reset_ready = false;
+        }
+    }
+    if (parallelism_config.world_size > 1) {
+        auto ready  = torch::tensor({reset_ready ? 1 : 0}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+        ready       = execAllReduce({ready, ReduceOp::Min, ParallelMode::WORLD}).buffer;
+        reset_ready = ready.item<int>() != 0;
+    }
+    if (!reset_ready) {
+        status = absl::InternalError("accuracy check empty-model initialize failed on at least one rank");
+    }
+    attention_accuracy_check::releaseResources(
+        check_executor,
+        check_context.cache_manager,
+        []() { cudaSyncAndCheck(); },
+        []() { c10::cuda::CUDACachingAllocator::emptyCache(); });
+    if (!status.ok()) {
+        return status;
+    }
+    return true;
+#endif
+}
+
 void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) {
     normalizeSystemPromptCacheConfig();
-    const bool use_device_malloc_block_pool = shouldUseDeviceMallocKVCacheBacking(pd_sep_config, cache_store_config);
+    const bool use_device_malloc_block_pool =
+        shouldUseDeviceMallocKVCacheBacking(pd_sep_config, cache_store_config, kv_cache_config);
     const ModelConfig* draft_model_config   = propose_params_ && propose_params_->draftModel() ?
                                                   &propose_params_->getEngineInitParams().model_config_ :
                                                   nullptr;
     auto               config               = CacheConfigCreator::createConfig(
         model_config_, parallelism_config, kv_cache_config, sp_config, draft_model_config, isMTPEagle(), isEagle());
+    CacheConfigCreator::configureLinearReplay(
+        config, model_config_, parallelism_config, runtime_config, sp_config, isMTPEagle());
     auto block_tree_layout = planBlockTreeCacheLayout(config, kv_cache_config);
     RTP_LLM_CHECK_WITH_INFO(block_tree_layout != nullptr, "failed to plan BlockTreeCache layout");
-    const auto local_block_num = CacheConfigCreator::computeLocalBlockNum(
-        config, model_config_, runtime_config, kv_cache_config, parallelism_config, warm_up_result, sp_config);
-    const auto confirmed_block_num = CacheConfigCreator::synchronizeBlockNum(local_block_num, parallelism_config);
+    const auto local_block_num     = CacheConfigCreator::computeLocalBlockNum(config,
+                                                                          model_config_,
+                                                                          runtime_config,
+                                                                          kv_cache_config,
+                                                                          parallelism_config,
+                                                                          warm_up_result,
+                                                                          sp_config,
+                                                                          &block_tree_layout->crc_workspaces);
+    const auto confirmed_block_num = CacheConfigCreator::synchronizeBlockNum(local_block_num, parallelism_config, config);
     if (parallelism_config.pp_size > 1) {
         PPCacheCapacityNegotiator negotiator(parallelism_config.pp_size);
         const auto                capacity =
             negotiator.negotiate(config, confirmed_block_num, block_tree_layout->sizing, runtime_config);
         config.finalizeBlockNums(capacity.paged_block_num, runtime_config, &capacity.block_num_overrides);
         block_tree_layout->block_nums = capacity.block_tree;
+        block_tree_layout->eviction_block_bytes = capacity.eviction_block_bytes;
     } else {
         config.finalizeBlockNums(confirmed_block_num, runtime_config);
     }
@@ -916,18 +1128,31 @@ absl::Status NormalEngine::stop() {
     }
     RTP_LLM_LOG_INFO("stop normal engine");
     running_ = false;
-    const auto scheduler_status = scheduler_->stop();
+    const auto scheduler_status = scheduler_->requestStop();
     // Ask rank 0 to stop at a step boundary. Receivers must finish all model
     // collectives for inputs that rank 0 has already published before exiting.
     CpuTpBroadcaster::instance().requestStop();
     loop_thread_->join();
+    loop_thread_.reset();
+    // The loop has stopped using FIFO resources. Batch Decode releases its
+    // streams later in finalizeStop(), after the executor has drained.
+    const auto release_status = scheduler_->stop();
+    scheduler_->finalizeCancelledStreams();
     // Join the async dispatch runner and release the dispatcher-owned worker pool.
     executor_.reset();
+    const auto finalize_status = scheduler_->finalizeStop();
+    if (!finalize_status.ok()) {
+        RTP_LLM_LOG_ERROR("scheduler stop finalization failed: %s", finalize_status.ToString().c_str());
+    }
+    resource_context_.cache_manager->stopP2PConnector();
     resource_context_.cache_manager->stopMetricsReporter();
-    return scheduler_status;
+    if (!scheduler_status.ok()) {
+        return scheduler_status;
+    }
+    return release_status.ok() ? finalize_status : release_status;
 }
 
-void NormalEngine::loop() {
+void NormalEngine::loop() try {
     RTP_LLM_PROFILE_FUNCTION();
     RTP_LLM_LOG_INFO("loop begin");
     c10::InferenceMode inference_guard(true);
@@ -951,6 +1176,11 @@ void NormalEngine::loop() {
     // for the receivers and subsequent model teardown collectives.
     THROW_IF_STATUS_ERROR(executor_->finish());
     tp_broadcaster.finish();
+} catch (const CpuTpPeerClosed& error) {
+    if (running_) {
+        throw;
+    }
+    RTP_LLM_LOG_INFO("CPU TP peer closed during engine shutdown: %s", error.what());
 }
 
 absl::Status NormalEngine::trySaveStepError() const {
@@ -959,6 +1189,16 @@ absl::Status NormalEngine::trySaveStepError() const {
 
 bool NormalEngine::validateStreamForScheduling(const GenerateStreamPtr& stream) const {
     if (stream->hasError()) {
+        return false;
+    }
+    if (parallelism_config.pp_size > 1 && stream->generateConfig()->return_logprobs) {
+        stream->reportError(ErrorCode::INVALID_PARAMS, "compact logprobs is unsupported with pipeline parallelism");
+        return false;
+    }
+    if (parallelism_config.pp_size <= 1 && sp_config.type != SP_TYPE_NONE && !stream->generateInput()->fake_query
+        && stream->maxBatchSize() > 1) {
+        stream->reportError(ErrorCode::INVALID_PARAMS,
+                            "speculative decoding does not support num_return_sequences > 1 or num_beams > 1");
         return false;
     }
     if (pd_sep_config.role_type != RoleType::DECODE || !stream->generateConfig()->isPrefillOnly()) {
@@ -1016,7 +1256,6 @@ std::shared_ptr<GenerateStream> NormalEngine::createStream(const std::shared_ptr
 
 std::shared_ptr<GenerateStream> NormalEngine::makeStream(const std::shared_ptr<GenerateInput>& input) {
     auto stream = createStream(input);
-    // DecodeRpcServer allocates the destination KV table before enqueue/P-D handoff.
     stream->setReserveStep(reserveStepForStream(stream->generateConfig()->isPrefillOnly()));
     (void)validateStreamForScheduling(stream);
     return stream;
@@ -1025,9 +1264,14 @@ std::shared_ptr<GenerateStream> NormalEngine::makeStream(const std::shared_ptr<G
 void NormalEngine::enqueue(std::shared_ptr<GenerateStream>& stream) {
     stream->setReserveStep(reserveStepForStream(stream->generateConfig()->isPrefillOnly()));
     if (!validateStreamForScheduling(stream)) {
+        stream->finishWithoutGenerate();
         return;
     }
-    (void)scheduler_->enqueue(stream);
+    const auto status = scheduler_->enqueue(stream);
+    if (!status.ok()) {
+        stream->reportError(ErrorCode::EXECUTION_EXCEPTION, status.ToString());
+        stream->finishWithoutGenerate();
+    }
 }
 
 std::shared_ptr<GenerateStream> NormalEngine::enqueue(const std::shared_ptr<GenerateInput>& input) {
@@ -1082,6 +1326,13 @@ NormalEngine::enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>&
     return {std::move(enqueue_successes), std::move(streams)};
 }
 
+std::vector<GenerateStreamPtr> NormalEngine::batchEnqueue(const std::vector<GenerateStreamPtr>& streams) {
+    for (const auto& stream : streams) {
+        stream->setReserveStep(reserve_step_);
+    }
+    return scheduler_->enqueueGroup(streams).second;
+}
+
 absl::Status NormalEngine::step() try {
     RTP_LLM_PROFILE_SCOPE("engine.normal.step_work");
     while (pause_) {
@@ -1107,7 +1358,18 @@ absl::Status NormalEngine::step() try {
         }
     }
 
+    if (telemetry::TelemetryRuntime::isActive()) {
+        const auto dispatch_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
+        for (const auto& stream : streams) {
+            if (stream->isContextStream()) {
+                stream->recordPrefillDispatchTime(dispatch_time_us);
+                stream->recordPrefillPreviousReleaseTime(previous_execution_release_us_);
+            }
+        }
+    }
+
     RTP_LLM_LOG_DEBUG(__PRETTY_FUNCTION__);
+    const bool   report_metrics     = isKmonMetricReportingEnabled();
     int64_t      step_begin_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
     absl::Status status             = absl::OkStatus();
 
@@ -1131,11 +1393,15 @@ absl::Status NormalEngine::step() try {
         status = executor_->process(schedule_output, tps_schedule_time_us);
     }
 
+    if (!streams.empty()) {
+        previous_execution_release_us_ = autil::TimeUtility::currentTimeInMicroSeconds();
+    }
+
     // report step metrics
     // loop() is a no-sleep tight loop and with TP>1 every iteration enters
     // process() to drive the collective tpSync even with empty streams —
     // without this gate the gauge gets diluted to ~0 by idle iterations.
-    if (parallelism_config.tp_rank == 0 && !streams.empty()) {
+    if (parallelism_config.tp_rank == 0 && !streams.empty() && report_metrics) {
         RTP_LLM_PROFILE_SCOPE("engine.normal.report_metrics_work");
         auto step_latency = autil::TimeUtility::currentTimeInMicroSeconds() - step_begin_time_us;
         reportMetrics({step_latency});
@@ -1218,7 +1484,11 @@ void NormalEngine::startTimelineProfiling(const std::string& trace_name, int sta
 }
 
 bool NormalEngine::isMTPEagle() {
-    return sp_config.type == SP_TYPE_MTP || sp_config.type == SP_TYPE_EAGLE || sp_config.type == SP_TYPE_DSPARK;
+    // These queries describe the configured algorithm, independently of local
+    // draft ownership (EngineBase contract): a PP decode instance admits
+    // requests on its first stage, where no local draft model exists, so they
+    // must read the global sp_config instead of propose_params_.
+    return sp_config.type == SP_TYPE_MTP || sp_config.type == SP_TYPE_EAGLE || isBlockDraftType(sp_config.type);
 }
 
 bool NormalEngine::isEagle() {
@@ -1226,7 +1496,7 @@ bool NormalEngine::isEagle() {
 }
 
 bool NormalEngine::isDSpark() {
-    return sp_config.type == SP_TYPE_DSPARK;
+    return isBlockDraftType(sp_config.type);
 }
 
 size_t NormalEngine::reserveStepForStream(bool is_prefill_only) const {

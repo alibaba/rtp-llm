@@ -3,7 +3,7 @@ import itertools
 import json
 import logging
 from functools import partial
-from typing import Any, AsyncGenerator, List, Optional
+from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Tuple, Union
 
 from fastapi import Request
 
@@ -51,7 +51,9 @@ from rtp_llm.openai.renderers.custom_renderer import (
 )
 from rtp_llm.ops import SpecialTokens
 from rtp_llm.server.backend_rpc_server_visitor import BackendRPCServerVisitor
+from rtp_llm.server.misc import format_exception
 from rtp_llm.server.request_headers import extract_request_headers
+from rtp_llm.utils.base_model_datatypes import FrontendMetricFrame
 from rtp_llm.utils.complete_response_async_generator import (
     CompleteResponseAsyncGenerator,
 )
@@ -241,6 +243,32 @@ class OpenaiEndpoint(object):
                     stop_word_ids.append(list(token_ids))
         return stop_word_ids
 
+    @staticmethod
+    def _split_request_stop(
+        stop: Optional[Union[str, List[Union[str, int]]]],
+    ) -> Tuple[List[str], List[List[int]]]:
+        if stop is None:
+            return [], []
+        items = [stop] if isinstance(stop, str) else list(stop)
+        stop_words: List[str] = []
+        stop_token_ids: List[List[int]] = []
+        for item in items:
+            if isinstance(item, str):
+                stop_words.append(item)
+            elif isinstance(item, int) and not isinstance(item, bool):
+                if item < 0:
+                    raise FtRuntimeException(
+                        ExceptionType.ERROR_INPUT_FORMAT_ERROR,
+                        f"stop token id must be >= 0, got {item}",
+                    )
+                stop_token_ids.append([item])
+            else:
+                raise FtRuntimeException(
+                    ExceptionType.ERROR_INPUT_FORMAT_ERROR,
+                    f"stop items must be strings or integers, got {type(item).__name__}",
+                )
+        return stop_words, stop_token_ids
+
     def _extract_generation_config(
         self,
         request: ChatCompletionRequest,
@@ -275,43 +303,71 @@ class OpenaiEndpoint(object):
         if request.top_p != None:
             config.top_p = request.top_p
         if request.top_k != None:
-            config.top_k = request.top_k
+            config.top_k = min(request.top_k, INT32_MAX)
+        if request.presence_penalty != None:
+            config.presence_penalty = request.presence_penalty
+        if request.frequency_penalty != None:
+            config.frequency_penalty = request.frequency_penalty
+        if request.repetition_penalty != None:
+            config.repetition_penalty = request.repetition_penalty
         if request.n != None:
             config.num_return_sequences = request.n
-        request_stop_words_list = request.stop if request.stop != None else []
-        if isinstance(request_stop_words_list, str):
-            request_stop_words_list = [request_stop_words_list]
-        else:
-            request_stop_words_list = list(request_stop_words_list)
+        request_stop_words_list, request_stop_token_ids = self._split_request_stop(
+            request.stop
+        )
+        decoded_stop_token_strs: List[str] = []
+        if hasattr(self.tokenizer, "decode"):
+            for stop_ids in request_stop_token_ids:
+                decoded = self.tokenizer.decode(stop_ids)
+                if decoded:
+                    decoded_stop_token_strs.append(decoded)
         if getattr(renderer, "parses_user_stop_sequences", False):
             # Recipe applies user stops after parsing reasoning/tool framing.
             # Sending them to the engine would truncate protocol state early.
             request_stop_words_list = []
+            decoded_stop_token_strs = []
             # Even non-streaming HTTP responses need incremental backend
             # output so the recipe parser can stop generation promptly.
             config.is_streaming = True
         request_stop_words_list.extend(config.stop_words_str)
         config.stop_words_str = list(
-            set(self.stop_words_str_list + request_stop_words_list)
+            set(
+                self.stop_words_str_list
+                + request_stop_words_list
+                + decoded_stop_token_strs
+            )
         )
         config.stop_words_list = self._dedup_stop_words_list(
             self.stop_words_id_list
             + self.chat_renderer.tokenize_words(self.stop_words_str_list)
             + self._tokenize_request_stop_words(request_stop_words_list)
+            + request_stop_token_ids
             + config.stop_words_list
         )
         if request.chat_id != None:
             config.chat_id = request.chat_id
         if request.seed != None:
             config.random_seed = request.seed
-        if request.logprobs != None:
+        if request.logprobs is not None:
+            config.return_logprobs = (
+                bool(request.logprobs)
+                and request.logprobs_mode != "default"
+                and config.return_all_probs == ReturnAllProbsMode.NONE
+                and not config.has_num_beams()
+                and config.num_return_sequences <= 1
+                and renderer.resolve_thinking_mode(request) != ThinkingMode.ADAPTIVE
+            )
+            config.top_logprobs = (
+                (request.top_logprobs or 0) if config.return_logprobs else 0
+            )
             if not request.logprobs:
                 config.return_all_probs = ReturnAllProbsMode.NONE
-            # Priority: if extra_configs.return_all_probs is already set to
-            # something non-NONE (typically ORIGINAL), honor that — caller has
-            # explicitly opted into a specific mode. Only fall through to
-            # logprobs_mode when no extra_configs override is present.
-            elif config.return_all_probs == ReturnAllProbsMode.NONE:
+            # Compact logprobs need no full-vocabulary probabilities. Keep
+            # explicit legacy requests and unsupported compact cases intact.
+            elif (
+                not config.return_logprobs
+                and config.return_all_probs == ReturnAllProbsMode.NONE
+            ):
                 if request.logprobs_mode == "original":
                     config.return_all_probs = ReturnAllProbsMode.ORIGINAL
                 else:
@@ -347,14 +403,11 @@ class OpenaiEndpoint(object):
         if config.thinking_mode == ThinkingMode.DISABLED:
             config.max_thinking_tokens = 0
         max_completion_tokens = _positive_int_or_none(request.max_completion_tokens)
-        max_tokens_cap = _positive_int_or_none(request.max_tokens)
         if max_completion_tokens is not None:
-            backend_max_new_tokens = max_completion_tokens
-            if max_tokens_cap is not None:
-                backend_max_new_tokens = min(backend_max_new_tokens, max_tokens_cap)
-            config.max_new_tokens = backend_max_new_tokens
+            config.max_new_tokens = max_completion_tokens
         elif request.max_tokens != None:
             config.max_new_tokens = request.max_tokens
+        self._apply_renderer_chat_constraints(renderer, request, config)
         config.add_thinking_params(
             self.tokenizer,
             self.generate_env_config,
@@ -478,6 +531,7 @@ class OpenaiEndpoint(object):
                             ),
                             finish_reason=choice.finish_reason,
                             logprobs=choice.logprobs,
+                            matched_stop_sequence=choice.matched_stop_sequence,
                         )
                         for i, choice in enumerate(response.choices)
                     ]
@@ -520,6 +574,10 @@ class OpenaiEndpoint(object):
                     all_choices[i].finish_reason = (
                         response.choices[i].finish_reason
                         or all_choices[i].finish_reason
+                    )
+                    all_choices[i].matched_stop_sequence = (
+                        response.choices[i].matched_stop_sequence
+                        or all_choices[i].matched_stop_sequence
                     )
                     if all_choices[i].logprobs != None:
                         if response.choices[i].logprobs != None:
@@ -647,6 +705,14 @@ class OpenaiEndpoint(object):
         renderer = (
             self.template_renderer if chat_request.user_template else self.chat_renderer
         )
+        is_partial = bool(chat_request.partial) or (
+            len(chat_request.messages) > 0 and bool(chat_request.messages[-1].partial)
+        )
+        if is_partial and renderer.in_think_mode(chat_request):
+            raise FtRuntimeException(
+                ExceptionType.INVALID_PARAMS,
+                "Partial mode is not supported when enable_thinking is true",
+            )
         prepopulate_str = ""
         if len(chat_request.messages) > 0 and chat_request.messages[-1].partial:
             prepopulate_str = str(chat_request.messages[-1].content)
@@ -681,23 +747,49 @@ class OpenaiEndpoint(object):
         return self.render_chat(chat_request)
 
     async def chat_completion_async(
-        self, request_id: int, chat_request: ChatCompletionRequest, raw_request: Request
+        self,
+        request_id: int,
+        chat_request: ChatCompletionRequest,
+        raw_request: Request,
+        frontend_metric_tags: Optional[Dict[str, str]] = None,
+        frontend_metric_observer: Optional[Callable[[Any], None]] = None,
     ) -> CompleteResponseAsyncGenerator:
         rendered_input = await self.render_chat_async(chat_request)
         return self._chat_completion_from_inputs(
-            request_id, chat_request, raw_request, rendered_input
+            request_id,
+            chat_request,
+            raw_request,
+            rendered_input,
+            frontend_metric_tags,
+            frontend_metric_observer,
         )
 
     def chat_completion(
-        self, request_id: int, chat_request: ChatCompletionRequest, raw_request: Request
+        self,
+        request_id: int,
+        chat_request: ChatCompletionRequest,
+        raw_request: Request,
+        frontend_metric_tags: Optional[Dict[str, str]] = None,
+        frontend_metric_observer: Optional[Callable[[Any], None]] = None,
     ) -> CompleteResponseAsyncGenerator:
         rendered_input = self.render_chat(chat_request)
         return self._chat_completion_from_inputs(
-            request_id, chat_request, raw_request, rendered_input
+            request_id,
+            chat_request,
+            raw_request,
+            rendered_input,
+            frontend_metric_tags,
+            frontend_metric_observer,
         )
 
     def _chat_completion_from_inputs(
-        self, request_id, chat_request, raw_request, rendered_input
+        self,
+        request_id,
+        chat_request,
+        raw_request,
+        rendered_input,
+        frontend_metric_tags=None,
+        frontend_metric_observer=None,
     ):
         renderer = (
             self.template_renderer if chat_request.user_template else self.chat_renderer
@@ -711,7 +803,6 @@ class OpenaiEndpoint(object):
         parse_and_fill_banned_combo(
             rendered_input.rendered_prompt, generate_config, self.tokenizer
         )
-        self._apply_renderer_chat_constraints(renderer, chat_request, generate_config)
 
         mm_inputs = rendered_input.multimodal_inputs
 
@@ -762,6 +853,8 @@ class OpenaiEndpoint(object):
                 if rendered_input.v41_inputs is not None
                 else {}
             ),
+            frontend_metric_tags=frontend_metric_tags,
+            frontend_metric_observer=frontend_metric_observer,
         )
 
         return self._complete_stream_response(
@@ -839,7 +932,15 @@ class OpenaiEndpoint(object):
             resp.prompt_logprobs = prompt_logits_data
         return resp
 
-    async def batch_chat_completion(self, base_request_id: int, batch_request) -> list:
+    async def batch_chat_completion(
+        self,
+        base_request_id: int,
+        batch_request,
+        frontend_metric_tags=None,
+        frontend_metric_observer=None,
+        *,
+        request_ids: Optional[List[int]] = None,
+    ) -> list:
         inputs = []
         all_configs = []
         for i, chat_request in enumerate(batch_request.requests):
@@ -849,9 +950,35 @@ class OpenaiEndpoint(object):
                 )
             chat_request.stream = False
             gen_input, generate_config = self._prepare_chat_input(
-                base_request_id + i, chat_request
+                request_ids[i] if request_ids is not None else base_request_id + i,
+                chat_request,
             )
             generate_config.is_streaming = False
+            if frontend_metric_observer is not None:
+                # Keep aux-free terminal batches on the native zero-copy path.
+                gen_input.generate_config = generate_config.model_copy(
+                    update={"frontend_metric_streaming": True}
+                )
+                context_batch_size = (
+                    1
+                    if generate_config.has_num_beams()
+                    else max(generate_config.num_return_sequences, 1)
+                )
+
+                def raw_metric_observer(
+                    output, attempt, unit_id=i, context_size=context_batch_size
+                ):
+                    frontend_metric_observer(
+                        FrontendMetricFrame.from_output(
+                            output,
+                            attempt=attempt,
+                            context_batch_size=context_size,
+                            unit_id=unit_id,
+                        )
+                    )
+
+                gen_input.frontend_metric_observer = raw_metric_observer
+            gen_input.frontend_metric_tags = dict(frontend_metric_tags or {})
             inputs.append(gen_input)
             all_configs.append(generate_config)
 
@@ -859,6 +986,9 @@ class OpenaiEndpoint(object):
 
         responses = []
         for i, outputs in enumerate(batch_outputs):
+            if isinstance(outputs, FtRuntimeException):
+                responses.append({"error": format_exception(outputs)})
+                continue
             complete_response = await self._render_single_output(
                 outputs, batch_request.requests[i], all_configs[i]
             )
@@ -874,6 +1004,5 @@ class OpenaiEndpoint(object):
         generate_config = self._extract_generation_config(
             chat_request, rendered_input.input_ids, renderer
         )
-        self._apply_renderer_chat_constraints(renderer, chat_request, generate_config)
         debug_info = self._get_debug_info(renderer, rendered_input, generate_config)
         return debug_info

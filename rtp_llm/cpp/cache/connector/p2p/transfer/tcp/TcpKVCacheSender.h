@@ -19,7 +19,6 @@ namespace tcp {
 class TcpKVCacheSender: public transfer::IKVCacheSender {
 public:
     explicit TcpKVCacheSender(const kmonitor::MetricsReporterPtr& metrics_reporter = nullptr);
-    ~TcpKVCacheSender() = default;
 
 public:
     /// @brief 初始化 TCP client；idle_ttl_ms 为 0 时关闭 idle 淘汰，sweep_interval_calls 为 0 时仅 miss 路径清扫
@@ -48,7 +47,8 @@ private:
                       uint32_t                                                             port,
                       const std::shared_ptr<::tcp_transfer::TcpLayerBlockTransferRequest>& transfer_request,
                       std::function<void(TransferErrorCode, const std::string&)>           callback,
-                      int64_t                                                              deadline_ms);
+                      int64_t                                                              deadline_ms,
+                      const std::function<bool()>&                                         is_cancelled = {});
 
 private:
     std::shared_ptr<transfer::TcpClient> tcp_client_;

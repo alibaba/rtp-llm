@@ -11,6 +11,7 @@ import torch
 from rtp_llm.cpp.cuda_graph.tests.libtest_cuda_graph_runner import (
     CudaGraphRunner,
     DirtyCudaGraphCaptureError,
+    cuda_graph_warmup_forward_enabled,
 )
 from rtp_llm.models_py.model_desc.block_map import get_primary_attention_inputs
 from rtp_llm.models_py.model_desc.qwen4_exp_runtime.state_cache_inputs import (
@@ -21,6 +22,7 @@ from rtp_llm.models_py.modules.factory.attention.attn_factory import (
 )
 from rtp_llm.ops.compute_ops import (
     BertEmbeddingInputs,
+    LinearReplayInputs,
     PyAttentionInputs,
     PyModelInputs,
     PyModelOutputs,
@@ -213,6 +215,37 @@ class HostPartitionModel(TaggedSequenceLengthModel):
         return self.impls
 
 
+class LinearReplayMetadataModel:
+    """Expose all live Verify rows and any stale graph bucket tail."""
+
+    def prepare_fmha_impl(self, inputs: PyModelInputs, is_cuda_graph: bool = False):
+        return None
+
+    def forward(self, inputs: PyModelInputs, fmha_impl=None) -> PyModelOutputs:
+        replay = inputs.attention_inputs["full"].linear_replay
+        valid = replay.slot_ids >= 0
+        signature = (
+            torch.where(valid, replay.slot_ids, 0).sum()
+            + 10 * torch.where(valid, replay.active_block_ids[1], 0).sum()
+            + 100 * torch.where(valid, replay.history_valid_lengths, 0).sum()
+            + 1000 * torch.where(valid, replay.history_log_banks, 0).sum()
+            + torch.where(valid, replay.prev_accept_lengths, 0).sum()
+        )
+        # Separate columns keep small metadata values exact in BF16.
+        rows = torch.stack(
+            (
+                signature.expand_as(replay.slot_ids),
+                replay.state_read_block_ids[0],
+                replay.state_read_block_ids[1],
+                replay.init_kinds,
+            ),
+            dim=1,
+        )
+        query_len = inputs.input_hiddens.size(0) // replay.slot_ids.numel()
+        signature = rows.repeat_interleave(query_len, dim=0)
+        return PyModelOutputs(inputs.input_hiddens + signature.to(torch.bfloat16))
+
+
 class TaggedDecodePaddingModel:
     """Expose metadata that must describe rounded decode rows as safe dummies."""
 
@@ -241,6 +274,17 @@ class StaticInputTailModel:
     def forward(self, inputs: PyModelInputs, fmha_impl=None) -> PyModelOutputs:
         tail_signature = inputs.input_hiddens[-1].sum()
         return PyModelOutputs(inputs.input_hiddens + tail_signature)
+
+
+class MtpSeedRowsModel:
+    """Expose every captured seed row without poisoning CUDA on stale indices."""
+
+    def prepare_fmha_impl(self, inputs: PyModelInputs, is_cuda_graph: bool = False):
+        return None
+
+    def forward(self, inputs: PyModelInputs, fmha_impl=None) -> PyModelOutputs:
+        rows = inputs.attention_inputs["full"].mtp_indexer_seed_rows
+        return PyModelOutputs(inputs.input_hiddens + rows.sum())
 
 
 class StaticTokenMetadataTailModel:
@@ -734,6 +778,135 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                         GROUP_TAGS,
                         max_context_batch_size=8,
                     )
+
+    def test_graph_phase_flags_are_scoped_to_forward(self):
+        phases = []
+
+        class PhaseModel(TaggedBlockTableModel):
+            def forward(self, inputs, fmha_impl=None):
+                phases.append(
+                    (
+                        cuda_graph_warmup_forward_enabled(),
+                        torch.cuda.is_current_stream_capturing(),
+                    )
+                )
+                return super().forward(inputs, fmha_impl)
+
+        runner = CudaGraphRunner()
+        runner.init_decode(
+            PhaseModel(),
+            HIDDEN_SIZE,
+            TOKENS_PER_BLOCK,
+            KERNEL_BLOCK_TABLE_WIDTH,
+            [2],
+            GROUP_TAGS,
+        )
+        self.assertIn((True, False), phases)
+        self.assertIn((False, True), phases)
+        self.assertNotIn((True, True), phases)
+        self.assertFalse(cuda_graph_warmup_forward_enabled())
+        self.assertFalse(torch.cuda.is_current_stream_capturing())
+
+    def test_warmup_exception_restores_phase_flags(self):
+        class FailingWarmupModel(TaggedBlockTableModel):
+            def forward(self, inputs, fmha_impl=None):
+                if cuda_graph_warmup_forward_enabled():
+                    raise RuntimeError("injected warmup failure")
+                return super().forward(inputs, fmha_impl)
+
+        runner = CudaGraphRunner()
+        with self.assertRaisesRegex(RuntimeError, "injected warmup failure"):
+            runner.init_decode(
+                FailingWarmupModel(),
+                HIDDEN_SIZE,
+                TOKENS_PER_BLOCK,
+                KERNEL_BLOCK_TABLE_WIDTH,
+                [2],
+                GROUP_TAGS,
+            )
+        self.assertFalse(cuda_graph_warmup_forward_enabled())
+        self.assertFalse(torch.cuda.is_current_stream_capturing())
+
+    def test_target_linear_replay_metadata_tracks_growing_and_shrinking_batches(self):
+        runner = CudaGraphRunner()
+        runner.init_decode(
+            LinearReplayMetadataModel(),
+            HIDDEN_SIZE,
+            64,
+            KERNEL_BLOCK_TABLE_WIDTH,
+            [4],
+            GROUP_TAGS,
+            is_target_verify=True,
+            num_tokens_per_bs=2,
+            max_context_batch_size=4,
+            linear_replay_group_count=2,
+        )
+        for batch, first_block, history_length in ((4, 10, 1), (2, 20, 2), (3, 30, 3)):
+            with self.subTest(batch=batch):
+                inputs = _build_target_verify_inputs(
+                    GROUP_TAGS,
+                    {"full": 2, "aux": 1},
+                    batch_size=batch,
+                    query_len=2,
+                    prefix_len=1,
+                )
+                replay = LinearReplayInputs()
+                device = "cuda"
+                replay.slot_ids = torch.arange(
+                    1, batch + 1, dtype=torch.int32, device=device
+                )
+                replay.active_block_ids = torch.zeros(
+                    (2, batch), dtype=torch.int32, device=device
+                )
+                replay.active_block_ids[1] = torch.arange(
+                    first_block, first_block + batch, dtype=torch.int32, device=device
+                )
+                replay.prev_accept_lengths = torch.ones(
+                    batch, dtype=torch.int32, device=device
+                )
+                replay.history_valid_lengths = torch.full(
+                    (batch,), history_length, dtype=torch.int32, device=device
+                )
+                replay.history_log_banks = torch.full(
+                    (batch,), history_length % 2, dtype=torch.int32, device=device
+                )
+                replay.init_kinds = (replay.slot_ids + history_length) % 3
+                replay.state_read_block_ids = torch.stack(
+                    (first_block + replay.slot_ids, 2 * first_block + replay.slot_ids)
+                )
+                replay.anchor_processed_lengths = torch.zeros(
+                    batch, dtype=torch.int32, device=device
+                )
+                tagged_inputs = inputs.attention_inputs
+                for tag_inputs in tagged_inputs.values():
+                    tag_inputs.linear_replay = replay
+                inputs.attention_inputs = tagged_inputs
+
+                self.assertTrue(runner.canRun(inputs))
+                result = runner.forward(inputs)
+                expected_signature = (
+                    batch * (batch + 1) // 2
+                    + 10 * (batch * first_block + batch * (batch - 1) // 2)
+                    + 100 * batch * history_length
+                    + 1000 * batch * (history_length % 2)
+                    + batch
+                )
+                expected = torch.stack(
+                    (
+                        torch.full_like(replay.slot_ids, expected_signature),
+                        replay.state_read_block_ids[0],
+                        replay.state_read_block_ids[1],
+                        replay.init_kinds,
+                    ),
+                    dim=1,
+                ).repeat_interleave(2, dim=0)
+                torch.cuda.synchronize()
+                torch.testing.assert_close(
+                    result.hidden_states,
+                    expected.to(result.hidden_states.dtype),
+                    rtol=0,
+                    atol=0,
+                )
 
     def test_draft_placeholder_map_preserves_eager_graph_contract(self):
         tags = ["unused", "draft", "other"]
@@ -2150,6 +2323,33 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
             output.hidden_states,
             expected_signature.unsqueeze(0).expand_as(output.hidden_states),
         )
+
+    def test_prefill_clears_mtp_seed_rows_after_graph_shrink(self) -> None:
+        runner = CudaGraphRunner()
+        runner.init_prefill(
+            MtpSeedRowsModel(),
+            4,
+            24,
+            KERNEL_BLOCK_TABLE_WIDTH,
+            [6, 24],
+            HIDDEN_SIZE,
+            GROUP_TAGS,
+        )
+        for lengths, expected in (([6, 6, 6, 6], 56), ([6], 5)):
+            inputs = _build_prefill_inputs(
+                GROUP_TAGS, {"full": 2, "aux": 1}, seq_len=lengths
+            )
+            tagged = inputs.attention_inputs
+            rows = (
+                torch.tensor(lengths, dtype=torch.int32, device="cuda").cumsum(
+                    0, dtype=torch.int32
+                )
+                - 1
+            )
+            for attention in tagged.values():
+                attention.mtp_indexer_seed_rows = rows
+            inputs.attention_inputs = tagged
+            self._assert_replay_signature(runner, inputs, expected)
 
     def test_decode_clears_hidden_rows_after_batch_shrink(self) -> None:
         runner = CudaGraphRunner()

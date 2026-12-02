@@ -34,15 +34,14 @@ const std::string& IBlockPool::poolName() const {
 std::string IBlockPool::debugString() const {
     std::lock_guard<std::mutex> lock(mutex_);
     std::ostringstream          oss;
-    const size_t                free_blocks = availableFreeBlocksNoLock();
-    const size_t                used_blocks = totalBlocksNumNoLock() - free_blocks;
+    const size_t free_blocks = availableFreeBlocksNoLock();
+    const size_t used_blocks = totalBlocksNumNoLock() - free_blocks;
     oss << "IBlockPool{name=" << config_->pool_name << ", total=" << totalBlocksNumNoLock() << ", used=" << used_blocks
         << ", free=" << free_blocks << ", available=" << available_blocks_num_
         << ", cache_ref_blocks=" << tree_referenced_block_counts_[treeRefTypeIndex(BlockTreeRefType::CACHE)]
         << ", load_ref_blocks=" << tree_referenced_block_counts_[treeRefTypeIndex(BlockTreeRefType::LOAD)]
-        << ", eviction_target_ref_blocks="
-        << tree_referenced_block_counts_[treeRefTypeIndex(BlockTreeRefType::EVICTION)]
-        << ", store_ref_blocks=" << tree_referenced_block_counts_[treeRefTypeIndex(BlockTreeRefType::STORE)]
+        << ", eviction_ref_blocks="
+        << tree_referenced_block_counts_[treeRefTypeIndex(BlockTreeRefType::EVICT)]
         << ", frozen_ref_blocks=" << tree_referenced_block_counts_[treeRefTypeIndex(BlockTreeRefType::FROZEN)] << "}";
     return oss.str();
 }
@@ -126,9 +125,6 @@ void IBlockPool::freezeBlock(BlockIdxType block) noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     checkInitializedNoLock();
     checkAllocatedNoLock(block);
-    if (treeRefCountNoLock(block, BlockTreeRefType::FROZEN) != 0) {
-        return;
-    }
     incTreeRefNoLock(block, treeRefTypeIndex(BlockTreeRefType::FROZEN));
 }
 
@@ -137,6 +133,43 @@ bool IBlockPool::isFrozen(BlockIdxType block) const {
     checkInitializedNoLock();
     RTP_LLM_CHECK(validBlockNoLock(block));
     return treeRefCountNoLock(block, BlockTreeRefType::FROZEN) != 0;
+}
+
+std::function<void()> IBlockPool::prepareFrozenReferenceRelease(BlockIdList blocks) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    checkInitializedNoLock();
+    checkUniqueBlocksNoLock(blocks);
+    for (const auto block : blocks) {
+        checkAllocatedNoLock(block);
+    }
+    reserveAllReleasedBlocksNoLock();
+    auto notify = capacity_change_callback_;
+    return [this, blocks = std::move(blocks), notify = std::move(notify)]() noexcept {
+        releaseFrozenReferences(blocks, notify);
+    };
+}
+
+void IBlockPool::releaseFrozenReferences(const BlockIdList& blocks, const std::function<void()>& notify) noexcept {
+    bool capacity_grew = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto                  type = treeRefTypeIndex(BlockTreeRefType::FROZEN);
+        for (const auto block : blocks) {
+            checkAllocatedNoLock(block);
+            RTP_LLM_CHECK(tree_refcounts_by_type_[type][block] > 0);
+        }
+        const auto free_before      = availableFreeBlocksNoLock();
+        const auto available_before = available_blocks_num_;
+        for (const auto block : blocks) {
+            decTreeRefNoLock(block, type);
+        }
+        capacity_grew = availableFreeBlocksNoLock() > free_before || available_blocks_num_ > available_before;
+    }
+    if (capacity_grew && notify) {
+        try {
+            notify();
+        } catch (...) {}
+    }
 }
 
 void IBlockPool::decTreeRef(BlockIdxType block, BlockTreeRefType ref_type) {
@@ -156,6 +189,11 @@ void IBlockPool::decTreeRef(const BlockIdList& blocks, BlockTreeRefType ref_type
                                     ref_type_index);
         },
         [this, ref_type_index](BlockIdxType block) {
+            decTreeRefNoLock(block, ref_type_index);
+        });
+}
+
+void IBlockPool::decTreeRefNoLock(BlockIdxType block, size_t ref_type_index) {
             const bool was_active     = isActiveNoLock(block);
             const bool was_available  = isAvailableNoLock(block);
             uint32_t&  typed_refcount = tree_refcounts_by_type_[ref_type_index][block];
@@ -172,7 +210,6 @@ void IBlockPool::decTreeRef(const BlockIdList& blocks, BlockTreeRefType ref_type
             }
             updateActiveBlocksNumNoLock(block, was_active);
             updateAvailableBlocksNumNoLock(block, was_available);
-        });
 }
 
 uint32_t IBlockPool::treeRefCount(BlockIdxType block) const {
@@ -180,6 +217,14 @@ uint32_t IBlockPool::treeRefCount(BlockIdxType block) const {
     checkInitializedNoLock();
     checkAllocatedNoLock(block);
     return tree_refcounts_[block];
+}
+
+bool IBlockPool::canReclaimCacheBlock(BlockIdxType block) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    checkInitializedNoLock();
+    checkAllocatedNoLock(block);
+    return tree_refcounts_[block] == 1 && treeRefCountNoLock(block, BlockTreeRefType::CACHE) == 1
+           && !hasExternalRefNoLock(block);
 }
 
 size_t IBlockPool::referencedBlocksNum(BlockTreeRefType ref_type) const {
@@ -253,6 +298,9 @@ void IBlockPool::checkAllocatedNoLock(BlockIdxType block) const {
 }
 
 void IBlockPool::checkUniqueBlocksNoLock(const BlockIdList& blocks) const {
+    if (blocks.size() < 2) {
+        return;
+    }
     BlockIdList sorted_blocks(blocks.begin(), blocks.end());
     std::sort(sorted_blocks.begin(), sorted_blocks.end());
     RTP_LLM_CHECK_WITH_INFO(std::adjacent_find(sorted_blocks.begin(), sorted_blocks.end()) == sorted_blocks.end(),
@@ -276,6 +324,16 @@ size_t IBlockPool::availableFreeBlocksNoLock() const {
     const size_t available_blocks = free_blocks_.size() - free_head_ + released_blocks_.size();
     RTP_LLM_CHECK(available_blocks <= totalBlocksNumNoLock());
     return available_blocks;
+}
+
+IBlockPool::TreeReferenceStats IBlockPool::treeReferenceStatsNoLock() const {
+    checkInitializedNoLock();
+    const size_t free_blocks = availableFreeBlocksNoLock();
+    return {totalBlocksNumNoLock(),
+            free_blocks,
+            available_blocks_num_ - free_blocks,
+            active_blocks_num_,
+            tree_referenced_block_counts_};
 }
 
 void IBlockPool::refillAscendingFreeBlocksNoLock() {
