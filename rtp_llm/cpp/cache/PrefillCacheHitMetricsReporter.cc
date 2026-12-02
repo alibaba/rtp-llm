@@ -113,6 +113,7 @@ CacheKeysType buildPrefillTheoryWindowKeys(const BatchKVCacheResource&          
         if (!resource.lastBlockAligned() && !full_keys.empty()) {
             full_keys.pop_back();
         }
+        full_keys.resize(std::min(full_keys.size(), resource.shared_prefix_block_limit));
 
         if (cp_size <= 1) {
             theory_keys.insert(theory_keys.end(), full_keys.begin(), full_keys.end());

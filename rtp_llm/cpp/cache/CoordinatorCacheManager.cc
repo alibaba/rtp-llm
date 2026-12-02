@@ -58,8 +58,14 @@ int writebackExtraTailBlocks(int alignment_tokens, const SingleTypeCacheManager&
 }
 
 // CP shard helpers: when mapper is null/passthrough, all helpers no-op.
-inline CacheKeysType cpCanonicalCacheKeys(const std::shared_ptr<CPSlotMapper>& mapper, const CacheKeysType& full) {
-    return (mapper && mapper->isSharded()) ? mapper->canonicalCacheKeys(full) : full;
+inline CacheKeysType
+sharedTreeKeys(const BatchKVCacheResource& resource, int batch, const std::shared_ptr<CPSlotMapper>& mapper) {
+    if (!mapper || !mapper->isSharded()) {
+        return resource.sharedPrefixKeys(batch);
+    }
+    auto keys = mapper->canonicalCacheKeys(resource.cacheKeys(batch));
+    keys.resize(std::min(keys.size(), resource.shared_prefix_block_limit / mapper->cpSize()));
+    return keys;
 }
 
 inline bool
@@ -1136,7 +1142,6 @@ MallocResult CoordinatorCacheManager::initMallocForCommonLen(const MallocInfo& m
     const auto& cp_mapper         = cp_slot_mapper_;
     const int   reuse_unit_tokens = cp_mapper ? cp_mapper->reuseBlockTokens(config_) : seqSizePerBlock();
 
-    const CacheKeysType& cache_keys         = kv_resource->cacheKeys(0);
     int64_t              match_cost_time_us = 0;
     int64_t              match_end_time_us  = 0;
     PreparedKVCache      prepared;
@@ -1145,7 +1150,7 @@ MallocResult CoordinatorCacheManager::initMallocForCommonLen(const MallocInfo& m
     std::shared_ptr<LoadAsyncContext> load_context;
 
     if (malloc_info.enable_cache_lookup) {
-        CacheKeysType match_keys = cpCanonicalCacheKeys(cp_mapper, cache_keys);
+        CacheKeysType match_keys = sharedTreeKeys(*kv_resource, 0, cp_mapper);
         const size_t  max_keys   = static_cast<size_t>(config_.maxPrefixReuseTokens(seq_len))
                                 / static_cast<size_t>(std::max(1, reuse_unit_tokens));
         match_keys.resize(std::min(match_keys.size(), max_keys));
@@ -1661,6 +1666,7 @@ void CoordinatorCacheManager::reclaimLinearHistory(const BatchKVCacheResourcePtr
     if (!advanced) {
         return;
     }
+    publish_end = std::min(publish_end, resource->shared_prefix_block_limit);
     if (reuse_cache && publish_end > 0) {
         auto snapshot = std::make_shared<BatchKVCacheResource>();
         snapshot->resetBatchSize(1);
@@ -1671,8 +1677,8 @@ void CoordinatorCacheManager::reclaimLinearHistory(const BatchKVCacheResourcePtr
             const auto& source = resource->blocks(0, group->tag());
             // FULL data is immutable; only retired LINEAR states may be
             // published. Other bounded state groups retain their own lifecycle.
-            const size_t count =
-                group->policy().group_type == CacheGroupType::FULL ? std::min(publish_end, source.size()) : ends[i];
+            const size_t count = std::min(publish_end, group->policy().group_type == CacheGroupType::FULL ?
+                                                          source.size() : ends[i]);
             snapshot->mutableBlockIds(0, group->tag()).assign(BlockIndicesType(source.begin(), source.begin() + count));
         }
         size_t resident_prefix = 0;
@@ -1703,11 +1709,7 @@ void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, siz
         config_.groupNums() == 1 ? std::min(1, kv_cache_resource->batchSize()) : kv_cache_resource->batchSize();
 
     for (int batch_id = 0; batch_id < batch_size; ++batch_id) {
-        const auto& full_keys = kv_cache_resource->cacheKeys(batch_id);
-        if (full_keys.empty()) {
-            continue;
-        }
-        CacheKeysType insert_keys = cp_active ? cpCanonicalCacheKeys(cp_mapper, full_keys) : full_keys;
+        CacheKeysType insert_keys = sharedTreeKeys(*kv_cache_resource, batch_id, cp_mapper);
         if (insert_keys.empty()) {
             continue;
         }
@@ -1982,6 +1984,7 @@ bool CoordinatorCacheManager::updateKVBlock(const BatchKVCacheResourcePtr&  batc
         }
 
         BatchKVCacheResource staged_resource;
+        staged_resource.shared_prefix_block_limit = batch_kv_cache_resource->shared_prefix_block_limit;
         staged_resource.resetBatchSize(new_batch_size);
         std::vector<TaggedBlockIdPair>            staged_mapping;
         std::vector<std::pair<BlockIds*, size_t>> replacement_slots;

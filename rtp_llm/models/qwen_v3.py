@@ -44,5 +44,5 @@ class QwenV3(QWenV2):
         return super()._init_custom_module()
 
 
-register_model("qwen_3", QwenV3, ["Qwen3ForCausalLM"])
-register_model("qwen_3_tool", QwenV3)
+register_model("qwen_3", QwenV3, ["Qwen3ForCausalLM"], supports_input_embeddings=True)
+register_model("qwen_3_tool", QwenV3, supports_input_embeddings=True)

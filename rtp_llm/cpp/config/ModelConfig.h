@@ -155,6 +155,7 @@ public:
     std::string extra_data_path       = "";
     std::string local_extra_data_path = "";
     std::string model_type            = "";
+    bool        supports_input_embeddings = false;
     std::string ptuning_path          = "";
 
     ModelConfig() = default;

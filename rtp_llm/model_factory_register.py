@@ -13,6 +13,7 @@ CUR_PATH = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(os.path.join(str(CUR_PATH), ".."))
 
 _model_factory: Dict[str, Type[Any]] = {}
+_input_embeddings_models: set[str] = set()
 _model_registry_lock = threading.RLock()
 _lazy_model_registry = LazyModuleRegistry("model")
 _model_type_to_module = _lazy_model_registry.name_to_module
@@ -27,6 +28,8 @@ def register_model(
     model_type: Any,
     support_architectures: Optional[List[str]] = None,
     support_hf_repos: Optional[List[str]] = None,
+    *,
+    supports_input_embeddings: bool = False,
 ):
     global _model_factory
     with _model_registry_lock:
@@ -35,12 +38,21 @@ def register_model(
                 f"try register model {name} with type {_model_factory[name]} and {model_type}, confict!"
             )
         _model_factory[name] = model_type
+        if supports_input_embeddings:
+            _input_embeddings_models.add(name)
+        else:
+            _input_embeddings_models.discard(name)
 
     for architecture in support_architectures or []:
         register_hf_architecture(architecture, name)
 
     for repo in support_hf_repos or []:
         register_hf_repo(repo, name)
+
+
+def model_supports_input_embeddings(name: str) -> bool:
+    with _model_registry_lock:
+        return name in _input_embeddings_models
 
 
 _hf_architecture_2_ft = {}

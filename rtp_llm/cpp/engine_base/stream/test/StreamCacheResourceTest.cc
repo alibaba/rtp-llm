@@ -300,14 +300,15 @@ protected:
         ASSERT_TRUE(stream_->streamCacheResource().loadCacheDone());
     }
 
-    void prepareP2PRegistrationResource(bool query_pd, const std::string& key, bool hybrid = false) {
+    void prepareP2PRegistrationResource(bool query_pd, const std::string& key, bool hybrid = false,
+                                        bool input_embeddings = false) {
         PDSepConfig pd_config;
         pd_config.role_type             = RoleType::PREFILL;
         pd_config.cache_store_rdma_mode = false;
         const auto cache_config =
             hybrid ? test::makeSimpleHybridMhaCacheConfig(4, 9, 2, DataType::TYPE_FP16, 2) : init_config();
-        ASSERT_NO_FATAL_FAILURE(prepareResourceWithCacheConfig(
-            cache_config, {1, 2, 3, 4, 5, 6}, true, RoleType::PREFILL, {}, 2, std::nullopt, pd_config));
+        ASSERT_NO_FATAL_FAILURE(prepareResourceWithCacheConfig(cache_config, {1, 2, 3, 4, 5, 6}, true,
+            RoleType::PREFILL, {}, 2, std::nullopt, pd_config, input_embeddings ? 3 : -1));
         stream_->generateConfig()->pd_separation      = query_pd;
         stream_->generateConfig()->unique_key         = key;
         stream_->generateInput()->request_deadline_ms = currentTimeMs() + 30000;
@@ -354,7 +355,8 @@ protected:
                                         const KVCacheConfig&    kv_cache_config      = {},
                                         int                     num_return_sequences = 2,
                                         std::optional<int>      max_new_tokens       = std::nullopt,
-                                        PDSepConfig             pd_sep_config        = {}) {
+                                        PDSepConfig             pd_sep_config        = {},
+                                        int                     first_embedding_loc  = -1) {
         pd_sep_config.role_type = role_type;
         // This fixture exercises allocation and reuse, not RDMA admission. Role
         // configuration still reaches the real coordinator's reuse policy.
@@ -394,6 +396,10 @@ protected:
         generate_input->input_ids =
             torch::tensor(std::vector<int32_t>(input_tokens.begin(), input_tokens.end()), torch::kInt32);
         generate_input->generate_config = generate_config;
+        if (first_embedding_loc >= 0) {
+            generate_input->input_embeddings      = std::vector<torch::Tensor>{torch::ones({1, 4})};
+            generate_input->input_embeddings_locs = std::vector<int32_t>{first_embedding_loc};
+        }
         ModelConfig model_config;
         model_config.attn_config.tokens_per_block = 2;
         model_config.vocab_size                   = 1024;
@@ -409,7 +415,8 @@ protected:
                                   bool                      seed_host     = false,
                                   RoleType                  role_type     = RoleType::PDFUSION,
                                   bool                      seed_resident = false,
-                                  std::chrono::milliseconds timeout       = std::chrono::seconds(10)) {
+                                  std::chrono::milliseconds timeout       = std::chrono::seconds(10),
+                                  int                       first_embedding_loc = -1) {
         KVCacheConfig kv_cache_config;
         kv_cache_config.enable_remote_cache   = true;
         kv_cache_config.enable_memory_cache   = seed_host;
@@ -418,8 +425,8 @@ protected:
         // The manager must not construct a real KVCM client before this test
         // replaces its BlockTreeCache with the controllable fake backend.
         manager_kv_cache_config.enable_remote_cache = false;
-        prepareResourceWithCacheConfig(
-            init_config(), {1, 2, 3, 4, 5, 6}, /*reuse_cache=*/true, role_type, manager_kv_cache_config);
+        prepareResourceWithCacheConfig(init_config(), {1, 2, 3, 4, 5, 6}, /*reuse_cache=*/true, role_type,
+                                       manager_kv_cache_config, 2, std::nullopt, {}, first_embedding_loc);
 
         auto backend = std::make_shared<StreamReadStorageBackend>(timeout);
         if (block_matches) {
@@ -2041,6 +2048,57 @@ TEST_F(StreamCacheResourceTest, PDRequestStillRegistersPrefillResource) {
     EXPECT_FALSE(stream_->hasError());
 }
 
+TEST_F(StreamCacheResourceTest, ExternalEmbeddingsStillRegisterPrefillKVForDecode) {
+    ASSERT_NO_FATAL_FAILURE(prepareP2PRegistrationResource(
+        /*query_pd=*/true, "embedding-handoff", /*hybrid=*/false, /*input_embeddings=*/true));
+    auto& resource = stream_->streamCacheResource();
+    ASSERT_TRUE(resource.reuseCache());
+    EXPECT_EQ(resource.kvCache().sharedPrefixKeys(0).size(), 1u);
+    EXPECT_EQ(resource.cacheKeys(0).size(), 3u);
+    ASSERT_TRUE(resource.asyncLoadCache());
+    EXPECT_EQ(cache_manager_->p2p_connector_->streamStore()->resource_map_.count("embedding-handoff"), 1u);
+    EXPECT_TRUE(resource.loadCacheDone());
+    EXPECT_FALSE(stream_->hasError());
+}
+
+TEST_F(StreamCacheResourceTest, CrossRequestEmbeddingLookupAndPublicationStopAtFirstEmbeddingBlock) {
+    const std::vector<int> tokens{1, 2, 3, 4, 5, 6, 7, 8};
+    for (const int first_loc : {0, 1, 2, 3, 4}) {
+        SCOPED_TRACE(first_loc);
+        prepareResourceWithInputTokens(tokens, true);
+        ModelConfig model;
+        model.max_seq_len = 128;
+        model.vocab_size = 1024;
+        model.attn_config.tokens_per_block = 2;
+        const auto run = [&](int loc, float value, bool finish, int expected_reuse) {
+            auto input = std::make_shared<GenerateInput>();
+            input->input_ids = torch::tensor(tokens, torch::kInt32);
+            input->generate_config = std::make_shared<GenerateConfig>();
+            if (loc >= 0) {
+                input->input_embeddings = std::vector<torch::Tensor>{torch::full({1, 4}, value), torch::ones({1, 4})};
+                input->input_embeddings_locs = std::vector<int32_t>{loc, 6};
+            }
+            auto request = std::make_shared<NormalGenerateStream>(
+                input, model, RuntimeConfig{}, stream_->resourceContext(), nullptr);
+            auto& resource = request->streamCacheResource();
+            ASSERT_TRUE(resource.initKVBlock().ok());
+            EXPECT_EQ(resource.kvCache().cacheResource(0).deviceReuseBlockNum(), static_cast<size_t>(expected_reuse / 2));
+            EXPECT_EQ(request->reuseLength(), expected_reuse);
+            EXPECT_EQ(resource.cacheKeys(0).size(), 4u);
+            if (finish) {
+                request->generate_status_->status = StreamState::FINISHED;
+            }
+            request->releaseResource();
+        };
+        const int prefix = first_loc / 2 * 2;
+        // Publish an embedding request; a pure-token reader detects any unsafe suffix insertion.
+        ASSERT_NO_FATAL_FAILURE(run(first_loc, 1, true, 0));
+        ASSERT_NO_FATAL_FAILURE(run(-1, 0, true, prefix));
+        // Now a longer pure-token prefix exists. An embedding reader must still stop at its own boundary.
+        ASSERT_NO_FATAL_FAILURE(run(first_loc, 2, false, prefix));
+    }
+}
+
 TEST_F(StreamCacheResourceTest, P2PRegistrationWaitsForAllocatorMaterialization) {
     ASSERT_NO_FATAL_FAILURE(prepareP2PRegistrationResource(/*query_pd=*/true, "materialized-handoff"));
     auto& resource = stream_->streamCacheResource();
@@ -2476,6 +2534,21 @@ TEST_F(StreamCacheResourceTest, StorageMatchDefersReusePublicationUntilReadCompl
     EXPECT_EQ(resource.kvCache().cacheResource(0).memoryReuseBlockNum(), 0u);
     EXPECT_EQ(resource.kvCache().cacheResource(0).diskReuseBlockNum(), 0u);
     EXPECT_EQ(resource.kvCache().cacheResource(0).storageBackendReuseBlockNum(), 2u);
+}
+
+TEST_F(StreamCacheResourceTest, StorageLookupAndWriteUseOnlyCompleteBlocksBeforeEmbedding) {
+    auto backend = prepareStorageBackendResource(false, false, RoleType::PDFUSION, false,
+                                                 std::chrono::seconds(10), /*first_embedding_loc=*/3);
+    auto& resource = stream_->streamCacheResource();
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    ASSERT_TRUE(resource.waitForAllocatorLoad().ok());
+    EXPECT_EQ(stream_->remoteReuseLength(), 2);
+    ASSERT_EQ(resource.cacheKeys(0).size(), 3u);
+    const CacheKeysType expected{resource.cacheKeys(0).front()};
+    stream_->generate_status_->status = StreamState::FINISHED;
+    stream_->releaseResource();
+    backend->shutdown();
+    EXPECT_EQ(backend->writtenKeyValues(), expected);
 }
 
 TEST_F(StreamCacheResourceTest, RequestFinishFiltersRemoteReuseOnlyForPrefill) {

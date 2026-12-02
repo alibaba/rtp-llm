@@ -1111,6 +1111,7 @@ class ModelConfig:
     max_seq_len: int
     mm_model_config: MMModelConfig
     model_type: str
+    supports_input_embeddings: bool
     moe_k: int
     moe_layer_index: list[int]
     moe_n_group: int

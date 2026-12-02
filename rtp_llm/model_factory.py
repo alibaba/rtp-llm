@@ -23,7 +23,11 @@ from rtp_llm.config.py_config_modules import (
     VitConfig,
 )
 from rtp_llm.device.device_type import is_hip
-from rtp_llm.model_factory_register import _model_factory, ensure_model_registered
+from rtp_llm.model_factory_register import (
+    _model_factory,
+    ensure_model_registered,
+    model_supports_input_embeddings,
+)
 from rtp_llm.ops import (
     DataType,
     KvCacheDataType,
@@ -391,6 +395,9 @@ class ModelFactory:
         """
         model_cls = ModelFactory.get_model_cls(model_args.model_type)
         model_config = model_cls._create_config(model_args.ckpt_path)
+        model_config.supports_input_embeddings = model_supports_input_embeddings(
+            model_args.model_type
+        )
         build_model_config(
             model_config=model_config,
             model_args=model_args,

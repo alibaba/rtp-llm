@@ -270,5 +270,9 @@ class QWen2_VL(QWen_VL):
         return QWen2VLWeightInfo
 
 
-register_model("qwen2_vl", QWen2_VL, ["Qwen2VLForConditionalGeneration"])
-register_model("qwen2_5_vl", QWen2_VL, ["Qwen2_5_VLForConditionalGeneration"])
+register_model(
+    "qwen2_vl", QWen2_VL, ["Qwen2VLForConditionalGeneration"], supports_input_embeddings=True
+)
+register_model(
+    "qwen2_5_vl", QWen2_VL, ["Qwen2_5_VLForConditionalGeneration"], supports_input_embeddings=True
+)

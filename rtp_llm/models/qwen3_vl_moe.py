@@ -141,4 +141,6 @@ class QWen3_VL_MOE(Qwen3Moe):
         return config
 
 
-register_model("qwen3_vl_moe", QWen3_VL_MOE, ["Qwen3VLMoeForConditionalGeneration"])
+register_model(
+    "qwen3_vl_moe", QWen3_VL_MOE, ["Qwen3VLMoeForConditionalGeneration"], supports_input_embeddings=True
+)

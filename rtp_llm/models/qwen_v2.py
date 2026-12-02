@@ -553,8 +553,8 @@ class QwenV2MTP(QWenV2):
         return QwenV2MTPWeight
 
 
-register_model("qwen_2", QWenV2, ["Qwen2ForCausalLM"])
-register_model("qwen_agent", QWenV2)
-register_model("qwen_2_embedding", QWenV2Embedding)
-register_model("qwen_tool", QWenV2)
+register_model("qwen_2", QWenV2, ["Qwen2ForCausalLM"], supports_input_embeddings=True)
+register_model("qwen_agent", QWenV2, supports_input_embeddings=True)
+register_model("qwen_2_embedding", QWenV2Embedding, supports_input_embeddings=True)
+register_model("qwen_tool", QWenV2, supports_input_embeddings=True)
 register_model("qwen_2-mtp", QwenV2MTP)

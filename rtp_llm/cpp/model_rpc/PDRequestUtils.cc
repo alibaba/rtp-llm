@@ -10,6 +10,34 @@
 
 namespace rtp_llm {
 
+void writeExpandedPDLayout(const GenerateInput& input, GenerateInputPB& prefill_request) {
+    if (!prefill_request.enqueued_by_master() && !prefill_request.has_multimodal_token_layout() && !prefill_request.has_v41_inputs()
+        && input.multimodal_features && input.mm_locs) {
+        // Local ViT has already expanded the tokens used to register Decode's KV.
+        // Prefill validates the same spans against its fetched embeddings.
+        const auto* token_ids = input.input_ids.data_ptr<int32_t>();
+        auto* wire_tokens = prefill_request.mutable_token_ids();
+        wire_tokens->Clear();
+        wire_tokens->Reserve(input.input_ids.numel());
+        for (int64_t i = 0; i < input.input_ids.numel(); ++i) {
+            wire_tokens->Add(token_ids[i]);
+        }
+        if (input.input_embeddings_locs.has_value()) {
+            auto* embeddings = prefill_request.mutable_input_embeddings();
+            embeddings->clear_embedding_locs();
+            for (int32_t loc : *input.input_embeddings_locs) {
+                embeddings->add_embedding_locs(loc);
+            }
+        }
+        auto* layout = prefill_request.mutable_multimodal_token_layout();
+        for (size_t i = 0; i < input.multimodal_features->size(); ++i) {
+            auto* span = layout->add_spans();
+            span->set_offset(input.mm_locs->data_ptr<int32_t>()[i]);
+            span->set_length(input.multimodal_features->at(i).size(0));
+        }
+    }
+}
+
 ErrorInfo updateMultimodalFeaturesWithTrace(
     MultimodalProcessor& processor,
     std::shared_ptr<GenerateInput>& input,

@@ -2,7 +2,9 @@ import ast
 import unittest
 from pathlib import Path
 from typing import Iterable, Set
+from unittest.mock import patch
 
+import rtp_llm.model_factory_register as registry
 from rtp_llm.model_factory_register import ModelDict, _model_type_to_module
 from rtp_llm.openai.renderer_factory_register import _renderer_type_to_module
 
@@ -38,6 +40,16 @@ def _find_literal_registration_names(
 
 
 class LazyRegistryTest(unittest.TestCase):
+    def test_input_embeddings_require_opt_in_for_each_registration_name(self):
+        with patch.dict(registry._model_factory, {}), patch.object(
+            registry, "_input_embeddings_models", set()
+        ):
+            registry.register_model("supported", object, supports_input_embeddings=True)
+            registry.register_model("alias", object)
+            self.assertTrue(registry.model_supports_input_embeddings("supported"))
+            self.assertFalse(registry.model_supports_input_embeddings("alias"))
+            self.assertFalse(registry.model_supports_input_embeddings("unknown"))
+
     def test_lazy_model_registry_covers_source_registrations(self):
         source_names = _find_literal_registration_names(
             (REPO_ROOT / "rtp_llm" / "models",),

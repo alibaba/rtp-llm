@@ -287,6 +287,13 @@ std::shared_ptr<const CacheTopology> warmupCacheTopology() {
 
 void StreamCacheResource::init(int batch_size) {
     batch_kv_cache_resource_->resetBatchSize(batch_size);
+    if (stream_ && stream_->hasInputEmbeddings()) {
+        const auto& locs = stream_->inputEmbeddingsLocs();
+        // RPC validation orders the spans. Only complete blocks before the first
+        // span can be identified by token IDs alone.
+        batch_kv_cache_resource_->shared_prefix_block_limit =
+            resource_context_.cache_manager && !locs.empty() ? std::max(0, locs.front()) / seqSizePerBlock() : 0;
+    }
     // cache manager is null when warmup
     const auto topology = resource_context_.cache_manager ?
                               resource_context_.cache_manager->cacheConfig().topologyPtr() :
@@ -793,6 +800,7 @@ bool StreamCacheResource::deferAllocatorLoadRelease() {
         return false;
     }
     auto replacement = std::make_shared<BatchKVCacheResource>();
+    replacement->shared_prefix_block_limit = batch_kv_cache_resource_->shared_prefix_block_limit;
     replacement->resetBatchSize(batch_kv_cache_resource_->batchSize());
     replacement->initGroups(resource_context_.cache_manager->cacheConfig().topologyPtr());
     context->deferRelease(batch_kv_cache_resource_);
@@ -1276,7 +1284,8 @@ void StreamCacheResource::reportMallocRetry() const {
 bool StreamCacheResource::reuseCache() const {
     // AND logic: global REUSE_CACHE=1 AND per-request reuse_cache both must be true.
     // Per-request field flows frontend → FlexLB → engine via protobuf.
-    return !stream_->generateConfig()->isPrefillOnly() && resource_context_.reuse_cache
+    return batch_kv_cache_resource_->shared_prefix_block_limit > 0 && !stream_->generateConfig()->isPrefillOnly()
+           && resource_context_.reuse_cache
            && (resource_context_.ignore_request_cache_switches || stream_->reuseCache());
 }
 
@@ -1287,8 +1296,9 @@ bool StreamCacheResource::resolveWritebackEnabled(bool                       dep
 
 bool StreamCacheResource::writebackEligible() const {
     // The HTTP API uses 0 for its default single-sequence response format.
-    if (!stream_ || stream_->isFakeStream() || stream_->hasNumBeams() || stream_->numReturnSequences() > 1
-        || !stream_->needsDecodeAfterPrefill()) {
+    // Writeback keys use token IDs and cannot identify caller-provided embedding values.
+    if (!stream_ || stream_->hasInputEmbeddings() || stream_->isFakeStream() || stream_->hasNumBeams()
+        || stream_->numReturnSequences() > 1 || !stream_->needsDecodeAfterPrefill()) {
         return false;
     }
     const auto& generate_config = stream_->generateConfig();
