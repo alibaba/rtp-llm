@@ -684,7 +684,7 @@ index 0000000..9caafbe
 +    )
 diff --git a/atom/model_ops/qwen4_exp/gdn_verify_input.py b/atom/model_ops/qwen4_exp/gdn_verify_input.py
 new file mode 100644
-index 0000000..1070287
+index 0000000..ef72c95
 --- /dev/null
 +++ b/atom/model_ops/qwen4_exp/gdn_verify_input.py
 @@ -0,0 +1,33 @@
@@ -718,7 +718,7 @@ index 0000000..1070287
 +    q = torch.empty_like(x, dtype=torch.float8_e4m3fnuz)
 +    scale = x.new_empty((rows, 1), dtype=torch.float32)
 +    ba = x.new_empty((rows, 48))
-+    block, warps = (1, 8) if rows == 4 else (2, 4)
++    block, warps = (1, 8) if rows in (3, 4, 6) else (2, 4)
 +    _quant_and_ba_kernel[(48 // block + 1, rows)](x, weight, q, scale, ba, block, num_warps=warps)
 +    return (q, scale), ba
 diff --git a/atom/model_ops/qwen4_exp/hc_verify.hip b/atom/model_ops/qwen4_exp/hc_verify.hip
@@ -872,7 +872,7 @@ index 0000000..c6126f1
 +    tl.store(G+row*320+n,z*tl.sigmoid(z),n<320)
 +    tl.store(R+row*4+(n-320),d,(n>=320)&(n<324))
 diff --git a/atom/model_ops/qwen4_exp/hyperconnection.py b/atom/model_ops/qwen4_exp/hyperconnection.py
-index 4a3d534..b54f17b 100644
+index 4a3d534..a02605d 100644
 --- a/atom/model_ops/qwen4_exp/hyperconnection.py
 +++ b/atom/model_ops/qwen4_exp/hyperconnection.py
 @@ -19,6 +19,8 @@ checkpoint's `block_inject_weight` for that module is skipped at load.
@@ -899,7 +899,7 @@ index 4a3d534..b54f17b 100644
          self.hidden_size = hidden_size
          self.hc_count = hc_count
          self.hc_dim = hc_count * hidden_size
-@@ -152,6 +162,16 @@ class Qwen4ExpHyperConnection(nn.Module):
+@@ -152,6 +162,17 @@ class Qwen4ExpHyperConnection(nn.Module):
              self.block_inject_weight.weight.data = fused[rank:]
          self.fused_w_cat = fused
          self.fused_rank = rank
@@ -907,6 +907,7 @@ index 4a3d534..b54f17b 100644
 +        from atom.utils import is_mi308x
 +        weight = self.input_mix_weight_up.weight
 +        if (self._verify_project is not None and self.block_inject_weight is not None
++                and getattr(self.input_mix_weight_up, "bias", None) is None
 +                and os.getenv("ROLE_TYPE", "").upper() != "PREFILL"
 +                and weight.shape == (10240, 320) and weight.dtype == torch.bfloat16
 +                and is_mi308x(weight.device)):
@@ -916,7 +917,7 @@ index 4a3d534..b54f17b 100644
  
      def mix_fused(
          self,
-@@ -243,8 +263,21 @@ class Qwen4ExpHyperConnection(nn.Module):
+@@ -243,8 +264,21 @@ class Qwen4ExpHyperConnection(nn.Module):
              h_out=h_out,
          )
          rank = self.fused_rank
@@ -940,7 +941,7 @@ index 4a3d534..b54f17b 100644
          up = tgemm.mm(gate, w_up, otype=gate.dtype)
          quantized = None
          if quant_dtype is None:
-@@ -254,7 +287,6 @@ class Qwen4ExpHyperConnection(nn.Module):
+@@ -254,7 +288,6 @@ class Qwen4ExpHyperConnection(nn.Module):
                  normed, up, self.hc_count, quant_dtype
              )
              quantized = (mixed_q, mixed_scale)
@@ -1117,7 +1118,7 @@ index e316148..4db9a64 100644
              block_out if combine else h,
              raw if combine else h,
 diff --git a/atom/model_ops/qwen4_exp/ops/ple.py b/atom/model_ops/qwen4_exp/ops/ple.py
-index f45d811..38efd79 100644
+index f45d811..be0dea0 100644
 --- a/atom/model_ops/qwen4_exp/ops/ple.py
 +++ b/atom/model_ops/qwen4_exp/ops/ple.py
 @@ -484,6 +484,7 @@ def _conv(
@@ -1128,6 +1129,17 @@ index f45d811..38efd79 100644
      IS: tl.constexpr,
      OS: tl.constexpr,
      SPEC: tl.constexpr,
+@@ -503,8 +504,8 @@ def _conv(
+     req = lo
+     valid_req = req < R
+     start = tl.load(Starts + req, valid_req, 0)
+-    src = tl.load(In + req * IS, valid_req, -1)
+-    dst = tl.load(Out + req * OS, valid_req, -1)
++    src = tl.load(In + req * IS, valid_req, -1).to(tl.int64)
++    dst = tl.load(Out + req * OS, valid_req, -1).to(tl.int64)
+     offset = tl.load(Accepted + req, valid_req, 1) - 1 if SPEC else 0
+     has = tl.load(Has + req, valid_req, False) & (src >= 0)
+     valid = valid_req & (dst >= 0) & (c < C)
 @@ -514,7 +515,7 @@ def _conv(
          x = tl.load(X + pos * C + c, valid & (pos >= start), 0).to(tl.float32)
          s_pos = (K - 1) * D + pos - start
@@ -1145,6 +1157,15 @@ index f45d811..38efd79 100644
      IS: tl.constexpr,
      OS: tl.constexpr,
      SPEC: tl.constexpr,
+@@ -550,7 +552,7 @@ def _update(
+     c = tl.program_id(1) * B + tl.arange(0, B)
+     j = tl.arange(0, BL)
+     start, end = tl.load(Starts + req), tl.load(Starts + req + 1)
+-    src, dst = tl.load(In + req * IS), tl.load(Out + req * OS)
++    src, dst = tl.load(In + req * IS).to(tl.int64), tl.load(Out + req * OS).to(tl.int64)
+     offset = tl.load(Accepted + req) - 1 if SPEC else 0
+     has = tl.load(Has + req) & (src >= 0)
+     valid = (dst >= 0) & (end > start) & (c[:, None] < C) & (j[None, :] < CAPACITY)
 @@ -558,14 +560,14 @@ def _update(
      x = tl.load(X + pos * C + c[:, None], valid & (pos >= start) & (pos < end), 0)
      old_pos = L + pos - start
@@ -2117,7 +2138,7 @@ index b73c532..7c9d3c7 100644
          names = (
              "k_cache",
 diff --git a/atom/models/qwen4_exp.py b/atom/models/qwen4_exp.py
-index 5525266..e665e36 100644
+index 5525266..f71101f 100644
 --- a/atom/models/qwen4_exp.py
 +++ b/atom/models/qwen4_exp.py
 @@ -7,6 +7,8 @@ import re
@@ -2173,15 +2194,16 @@ index 5525266..e665e36 100644
          if quant_config is not None:
              qkv, z, b, a = (
                  quant_config.get_layer_quant_config(f"{prefix}.in_proj_{projection}")
-@@ -717,6 +740,15 @@ class Qwen4ExpLinearAttention(nn.Module):
+@@ -717,6 +740,16 @@ class Qwen4ExpLinearAttention(nn.Module):
              allow_aiter_flydsl=True,
          )
  
 +    def joint_ba_verify(self, rows):
-+        if not self._try_joint_ba or rows not in (4, 8) or not self.quantized_inputs:
++        if not self._try_joint_ba or rows not in (3, 4, 6, 8) or not self.quantized_inputs:
 +            return False
 +        from atom.model_ops.qwen38_moe_dispatch import rtp_single_verify
-+        return (rtp_single_verify.get() and self.in_proj_ba.weight.shape == (48, 2560)
++        return (rtp_single_verify.get() and getattr(self.in_proj_ba, "bias", None) is None
++                and self.in_proj_ba.weight.shape == (48, 2560)
 +                and self.in_proj_ba.weight.dtype == torch.bfloat16
 +                and self.in_proj_ba.weight.is_contiguous()
 +                and self.in_proj_qkvz.params_dtype == torch.float8_e4m3fnuz)
@@ -2189,7 +2211,7 @@ index 5525266..e665e36 100644
      def forward(
          self,
          hidden_states: torch.Tensor,
-@@ -727,6 +759,10 @@ class Qwen4ExpLinearAttention(nn.Module):
+@@ -727,6 +760,10 @@ class Qwen4ExpLinearAttention(nn.Module):
          num_tokens = hidden_states.shape[0]
          v_heads = self.num_v_heads // self.tp_size
          if self.quantized_inputs:
@@ -2200,7 +2222,7 @@ index 5525266..e665e36 100644
              qkvz = (
                  self.in_proj_qkvz(hidden_states)
                  if quantized is None
-@@ -735,7 +771,9 @@ class Qwen4ExpLinearAttention(nn.Module):
+@@ -735,7 +772,9 @@ class Qwen4ExpLinearAttention(nn.Module):
              mixed_qkv, z = qkvz.split(
                  [self.conv_dim // self.tp_size, self.value_dim // self.tp_size], dim=-1
              )
@@ -2211,7 +2233,7 @@ index 5525266..e665e36 100644
          else:
              projected = self.in_proj_qkvzba(hidden_states)
              mixed_qkv, z, b, a = projected.split(
-@@ -793,6 +831,16 @@ class _SequenceParallel:
+@@ -793,6 +832,16 @@ class _SequenceParallel:
          self.sdma = sdma if sdma is not None and sdma.fits(self.chunk) else None
          if self.sdma is not None:
              self.sdma_chunks = chunk_count(self.chunk)
@@ -2228,7 +2250,7 @@ index 5525266..e665e36 100644
  
      def shard(self, x: torch.Tensor) -> torch.Tensor:
          """Replicated `[T, ...]` -> this rank's rows (a view unless padded).
-@@ -803,7 +851,12 @@ class _SequenceParallel:
+@@ -803,7 +852,12 @@ class _SequenceParallel:
  
      def gather(self, x: torch.Tensor) -> torch.Tensor:
          """This rank's rows -> all `[T, ...]` rows."""
@@ -2242,7 +2264,7 @@ index 5525266..e665e36 100644
          return out[: self.num_tokens] if self.pad else out
  
      def scatter(self, x: torch.Tensor) -> "torch.Tensor | PendingReduceScatter":
-@@ -811,9 +864,21 @@ class _SequenceParallel:
+@@ -811,9 +865,21 @@ class _SequenceParallel:
          over SDMA a `PendingReduceScatter`, consumed by `mix_gather`."""
          if self.sdma is not None:
              return self.sdma.reduce_scatter(x, self.chunk, self.sdma_chunks)
@@ -2267,7 +2289,7 @@ index 5525266..e665e36 100644
  
      @staticmethod
      def resolve(pending):
-@@ -988,6 +1053,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
+@@ -988,6 +1054,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
          # `Qwen4ExpModel._sequence_parallel`) the consumer quantizes the
          # gathered rows itself, as the unsharded path does at that size.
          quant_dtype = None if sp is not None else self._attn_input_quant_dtype()
@@ -2277,7 +2299,7 @@ index 5525266..e665e36 100644
          if sp is not None:
              mixed, (hidden_states, raw) = sp.mix_gather(
                  self.attn_hyper_connection, hidden_states, pending
-@@ -1127,6 +1195,7 @@ class Qwen4ExpModel(nn.Module):
+@@ -1127,6 +1196,7 @@ class Qwen4ExpModel(nn.Module):
          self.config = config
          self.hc_count = int(config.hc_count)
          self.return_hc_state = atom_config.speculative_config is not None
@@ -2285,7 +2307,7 @@ index 5525266..e665e36 100644
  
          self.embed_tokens = VocabParallelEmbedding(
              config.vocab_size, config.hidden_size
-@@ -1181,7 +1250,11 @@ class Qwen4ExpModel(nn.Module):
+@@ -1181,7 +1251,11 @@ class Qwen4ExpModel(nn.Module):
          only does above `HC_QUANT_ROWS_MAX`. Sharding only above it keeps the
          two paths on the same quantization, whatever the env threshold. With
          no layer after the last PLE layer there is nothing to shard."""
@@ -2460,7 +2482,7 @@ index 467fc05..581ca4c 100644
          )
          logger.info("Created ATOM qwen3.5-moe runtime for rtp-llm plugin mode")
 diff --git a/atom/plugin/rtpllm/models/qwen4_exp.py b/atom/plugin/rtpllm/models/qwen4_exp.py
-index 661cc08..ad26e2d 100644
+index 661cc08..35292cf 100644
 --- a/atom/plugin/rtpllm/models/qwen4_exp.py
 +++ b/atom/plugin/rtpllm/models/qwen4_exp.py
 @@ -6,12 +6,19 @@ import inspect
@@ -2742,7 +2764,7 @@ index 661cc08..ad26e2d 100644
 +                    if (
 +                        torch.version.hip
 +                        and not model_config.is_mtp
-+                        and os.getenv("ROLE_TYPE", "PDFUSION") in ("PREFILL", "DECODE", "PDFUSION")
++                        and os.getenv("ROLE_TYPE", "PDFUSION").upper() in ("PREFILL", "DECODE", "PDFUSION")
 +                    ):
 +                        desc.linear_state_layout = LinearStateLayout.SPLIT_EXPORT
 +                    tail = desc.tail or CacheTailPolicyDesc()
@@ -2886,7 +2908,7 @@ index 661cc08..ad26e2d 100644
          )
          logger.info("Created ATOM Qwen4Exp MTP runtime for RTP plugin mode")
 diff --git a/atom/plugin/rtpllm/models/qwen4_exp_mtp_hooks.py b/atom/plugin/rtpllm/models/qwen4_exp_mtp_hooks.py
-index 8642f1091a..8ac08893bf 100644
+index 8642f10..8ac0889 100644
 --- a/atom/plugin/rtpllm/models/qwen4_exp_mtp_hooks.py
 +++ b/atom/plugin/rtpllm/models/qwen4_exp_mtp_hooks.py
 @@ -57,6 +57,7 @@ def _write_ple_conv_candidates(
@@ -3400,7 +3422,7 @@ index 0000000..ee312f8
 +        metadata.rtp_ssm_non_spec_indices = reads
 +        runtime._linear_db_transaction.clear()
 diff --git a/atom/plugin/rtpllm/utils/qwen4_exp_context.py b/atom/plugin/rtpllm/utils/qwen4_exp_context.py
-index 27056ec..9a2a048 100644
+index 27056ec..5ec2ee4 100644
 --- a/atom/plugin/rtpllm/utils/qwen4_exp_context.py
 +++ b/atom/plugin/rtpllm/utils/qwen4_exp_context.py
 @@ -6,6 +6,8 @@ from collections.abc import Iterator
@@ -3412,7 +3434,7 @@ index 27056ec..9a2a048 100644
  import torch
  import triton
  import triton.language as tl
-@@ -28,6 +30,7 @@ from atom.plugin.rtpllm.utils.forward_context import (
+@@ -28,9 +30,39 @@ from atom.plugin.rtpllm.utils.forward_context import (
      RTPForwardQwen35HybridContext,
      _target_verify_state_slots_graph_kernel,
  )
@@ -3420,7 +3442,39 @@ index 27056ec..9a2a048 100644
  from atom.utils.forward_context import get_forward_context
  
  
-@@ -43,6 +46,7 @@ def _qsa_graph_slots_kernel(
++def _stage_pinned_i64_to_device(runtime: Any, array: np.ndarray, device: torch.device) -> torch.Tensor:
++    ring = getattr(runtime, "_qsa_pinned_staging", None)
++    if ring is None:
++        ring = []
++        runtime._qsa_pinned_staging = ring
++    stream = torch.cuda.current_stream(device)
++    reusable = None
++    for idx, (event, buf) in enumerate(ring):
++        if event.query():
++            reusable = idx
++            break
++    needed = int(array.size)
++    flat = torch.from_numpy(np.ascontiguousarray(array, dtype=np.int64).reshape(-1))
++    if reusable is not None and ring[reusable][1].numel() >= needed:
++        event, buf = ring[reusable]
++    else:
++        event = torch.cuda.Event()
++        buf = torch.empty(max(needed, 16384), dtype=torch.int64, pin_memory=True)
++        if reusable is not None:
++            ring[reusable] = (event, buf)
++        else:
++            ring.append((event, buf))
++    view = buf[:needed].view(array.shape)
++    view.copy_(flat.view(array.shape), non_blocking=False)
++    out = view.to(device, non_blocking=True)
++    event.record(stream)
++    return out
++
++
+ @triton.jit
+ def _qsa_graph_slots_kernel(
+     block_table,
+@@ -43,6 +75,7 @@ def _qsa_graph_slots_kernel(
      table_stride_col,
      table_cols: tl.constexpr,
      block_size: tl.constexpr,
@@ -3428,7 +3482,7 @@ index 27056ec..9a2a048 100644
      ratio: tl.constexpr,
      tile: tl.constexpr,
  ):
-@@ -56,7 +60,7 @@ def _qsa_graph_slots_kernel(
+@@ -56,7 +89,7 @@ def _qsa_graph_slots_kernel(
          live & (position >= 0),
          -1,
      )
@@ -3437,7 +3491,7 @@ index 27056ec..9a2a048 100644
      compressed = tl.where(
          (slot >= 0) & ((position + 1) % ratio == 0), slot // ratio, -1
      )
-@@ -204,6 +208,7 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
+@@ -204,6 +237,7 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
          if seq_lens is None or seq_lens.numel() != batch_size:
              raise ValueError("invalid Qwen4Exp MTP target-verify sequence lengths")
          in_capture = torch.cuda.is_current_stream_capturing()
@@ -3445,7 +3499,7 @@ index 27056ec..9a2a048 100644
          if in_capture:
              if (
                  triton is None
-@@ -239,21 +244,27 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
+@@ -239,21 +273,27 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
                  raise RuntimeError(
                      "Qwen4Exp MTP target Graph requires device prefix lengths"
                  )
@@ -3487,7 +3541,7 @@ index 27056ec..9a2a048 100644
              # The index kernel overwrites every active tile's flag on each
              # replay. A bad live row must fail before GDN touches block 0.
              valid_slots = (
-@@ -334,6 +345,8 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
+@@ -334,6 +374,8 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
          metadata.rtp_target_verify_block_map = block_table
          metadata.rtp_target_verify_sequence_lengths = seq_lens.to(torch.int32)
          metadata.rtp_seq_size_per_block = seq_size_per_block
@@ -3496,7 +3550,7 @@ index 27056ec..9a2a048 100644
          return metadata
  
      @staticmethod
-@@ -344,18 +357,27 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
+@@ -344,18 +386,27 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
                  full[int(module.layer_num)] = module
          return gdn, full, mla
  
@@ -3529,7 +3583,7 @@ index 27056ec..9a2a048 100644
                  base = raw.reshape(raw.shape[0], -1)
                  if base.dtype != torch.bfloat16 or not base.is_contiguous():
                      raise ValueError(
-@@ -389,10 +411,12 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
+@@ -389,10 +440,12 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
          # AITER decode expects physical VK storage exposed as a logical KV
          # view. Bind that view before the first state write; the prefill path
          # and Triton decode fallback both honor its inner strides. MTP target
@@ -3546,7 +3600,7 @@ index 27056ec..9a2a048 100644
              for layer_num, layer in layer_maps[0].items():
                  state = caches[f"layer_{layer_num}"].v_cache
                  k_dim, v_dim = state.shape[-2:]
-@@ -493,26 +517,89 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
+@@ -493,26 +546,89 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
              raise ValueError("Qwen4Exp full-attention physical block table is empty")
          return table
  
@@ -3640,7 +3694,7 @@ index 27056ec..9a2a048 100644
              if getattr(module, "_rtp_qsa_cache_signature", None) == signature:
                  continue
              # The QSA module is already TP-sharded; RTP allocates this layer's
-@@ -537,46 +624,31 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
+@@ -537,46 +653,31 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
              )
              key = token_major[:, 0]
              value = token_major[:, 1]
@@ -3662,7 +3716,9 @@ index 27056ec..9a2a048 100644
 -                    (num_blocks, block_size, 1, index_dim),
 -                    device=device,
 -                    dtype=raw.dtype,
--                ),
++                raw_base[:, :state_rows * index_dim].reshape(
++                    raw_base.shape[0], state_rows, 1, index_dim
+                 ),
 -                torch.zeros(
 -                    (
 -                        num_blocks,
@@ -3672,12 +3728,8 @@ index 27056ec..9a2a048 100644
 -                    ),
 -                    device=device,
 -                    dtype=raw.dtype,
-+                raw_base[:, :state_rows * index_dim].reshape(
-+                    raw_base.shape[0], state_rows, 1, index_dim
-                 ),
-+                index_base[:, :compressed_bytes]
-+                .view(torch.bfloat16).reshape(index_blocks, block_size // ratio, 1, index_dim),
-             )
+-                ),
+-            )
 -            model_config = getattr(runtime, "_rtp_model_config", None)
 -            has_vision = bool(
 -                getattr(
@@ -3685,7 +3737,9 @@ index 27056ec..9a2a048 100644
 -                    "is_multimodal",
 -                    False,
 -                )
--            )
++                index_base[:, :compressed_bytes]
++                .view(torch.bfloat16).reshape(index_blocks, block_size // ratio, 1, index_dim),
+             )
 -            rope_positions = (
 -                torch.zeros(
 -                    (num_blocks, block_size, 1, 3),
@@ -3706,7 +3760,7 @@ index 27056ec..9a2a048 100644
              module._rtp_qsa_cache_signature = signature
  
      @staticmethod
-@@ -591,41 +663,62 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
+@@ -591,41 +692,62 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
          ple = ple_layers[0]
          if not gdn_layers:
              raise ValueError("PLE requires a GDN layer cache")
@@ -3787,7 +3841,7 @@ index 27056ec..9a2a048 100644
          spec_indices = (
              gdn.spec_state_indices_tensor
              if getattr(gdn, "rtp_target_verify_block_map", None) is not None
-@@ -634,9 +727,13 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
+@@ -634,9 +756,13 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
          if spec_indices is not None:
              indices = spec_indices[:, -1]
              input_indices = gdn.spec_state_indices_in_tensor[:, 0]
@@ -3801,7 +3855,7 @@ index 27056ec..9a2a048 100644
          has_initial = gdn.has_initial_state
          if has_initial is None:
              if torch.cuda.is_current_stream_capturing():
-@@ -659,10 +756,15 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
+@@ -659,10 +785,15 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
              state_indices_out=indices,
              has_initial_state=has_initial,
              conv_state=runtime._rtp_ple_conv,
@@ -3817,7 +3871,7 @@ index 27056ec..9a2a048 100644
          return metadata
  
      @classmethod
-@@ -679,7 +781,8 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
+@@ -679,7 +810,8 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
          cg_bufs: dict | None = None,
      ) -> Iterator[None]:
          resolved_layer_maps = layer_maps or cls.collect_layer_maps(model)
@@ -3827,7 +3881,7 @@ index 27056ec..9a2a048 100644
              model=model,
              runtime=runtime,
              inputs=inputs,
-@@ -709,6 +812,33 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
+@@ -709,6 +841,33 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
                  gdn_metadata.ssm_conv_state_len = (
                      int(model.config.linear_conv_kernel_dim) - 1
                  )
@@ -3861,7 +3915,7 @@ index 27056ec..9a2a048 100644
              cls._configure_gdn_backends(
                  metadata.gdn_metadata,
                  resolved_layer_maps[0],
-@@ -744,6 +874,23 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
+@@ -744,6 +903,23 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
              full_blocks = cls._resolve_qsa_block_table(
                  full_inputs, full_block_size, kernel_block_size, graph_buffers
              )
@@ -3885,7 +3939,7 @@ index 27056ec..9a2a048 100644
              if in_capture:
                  if graph_buffers is None:
                      raise RuntimeError("Qwen4Exp Graph requires prewarmed QSA buffers")
-@@ -760,6 +907,24 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
+@@ -760,6 +936,24 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
                      full_blocks.stride(1),
                      full_blocks.shape[1],
                      full_block_size,
@@ -3910,7 +3964,7 @@ index 27056ec..9a2a048 100644
                      ratio,
                      128,
                  )
-@@ -780,6 +945,52 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
+@@ -780,6 +974,53 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
                      ratio,
                      compressed,
                  )
@@ -3956,14 +4010,15 @@ index 27056ec..9a2a048 100644
 +                        tokens = np.arange(len(requests), dtype=np.int64) - np.repeat(
 +                            np.cumsum(lengths) - lengths, lengths
 +                        )
-+                        host = torch.from_numpy(np.stack((requests, tokens))).pin_memory()
-+                        requests, tokens = host.to(full_blocks.device, non_blocking=True)
++                        requests, tokens = _stage_pinned_i64_to_device(
++                            runtime, np.stack((requests, tokens)), full_blocks.device
++                        )
 +                        pages = full_blocks[requests, tokens // full_block_size].to(torch.int64)
 +                        context_slots = pages * full_block_size + tokens % full_block_size
              metadata.qsa_metadata = Qwen4ExpQSAMetadata(
                  block_tables=full_blocks,
                  slot_mapping=slots,
-@@ -793,12 +1004,111 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
+@@ -793,12 +1034,111 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
                  logical_positions=logical,
                  seq_lens=metadata.context_lens,
                  max_seq_len=int(metadata.max_seqlen_k),
@@ -3992,7 +4047,7 @@ index 27056ec..9a2a048 100644
 +                     or (role == "PDFUSION" and gdn_metadata.num_spec_decodes in (4, 8, 16)))
 +                and (
 +                    gdn_metadata.num_spec_decode_tokens == 4 * gdn_metadata.num_spec_decodes
-+                    or (role == "PDFUSION" and gdn_metadata.num_spec_decodes in (4, 8, 16)
++                    or (role == "PDFUSION" and gdn_metadata.num_spec_decodes in (1, 2, 4, 8, 16)
 +                        and gdn_metadata.num_spec_decode_tokens in (
 +                            2 * gdn_metadata.num_spec_decodes, 3 * gdn_metadata.num_spec_decodes
 +                        ))
@@ -4081,7 +4136,7 @@ index 27056ec..9a2a048 100644
 +            finally:
 +                rtp_single_verify.reset(token)
 diff --git a/atom/plugin/rtpllm/utils/qwen4_exp_prefix_cache.py b/atom/plugin/rtpllm/utils/qwen4_exp_prefix_cache.py
-index db73537..01fde85 100644
+index db73537..7e921b0 100644
 --- a/atom/plugin/rtpllm/utils/qwen4_exp_prefix_cache.py
 +++ b/atom/plugin/rtpllm/utils/qwen4_exp_prefix_cache.py
 @@ -21,9 +21,12 @@ def _write_ple_checkpoints_kernel(
@@ -4117,7 +4172,7 @@ index db73537..01fde85 100644
 -    if channel_block == 0:
 +    if channel_block == 0 and target < N_NGRAM:
 +        ngram_row = tl.load(ngram_rows + target)
-+        ngram_slot = tl.load(ngram_slots + target)
++        ngram_slot = tl.load(ngram_slots + target).to(tl.int64)
 +        ngram_end = tl.load(starts + ngram_row) + tl.load(ngram_offsets + target)
          positions = tl.arange(0, WINDOW)
          tokens = tl.load(
@@ -4149,7 +4204,7 @@ index db73537..01fde85 100644
 -    )
 +    if target < N_CONV:
 +        conv_row = tl.load(conv_rows + target)
-+        conv_slot = tl.load(conv_slots + target)
++        conv_slot = tl.load(conv_slots + target).to(tl.int64)
 +        conv_end = tl.load(starts + conv_row) + tl.load(conv_offsets + target)
 +        channels = channel_block * BLOCK + tl.arange(0, BLOCK)
 +        history = tl.arange(0, WINDOW)
@@ -4223,10 +4278,10 @@ index db73537..01fde85 100644
      )
 diff --git a/atom/plugin/rtpllm/utils/qwen4_verify_route.hip b/atom/plugin/rtpllm/utils/qwen4_verify_route.hip
 new file mode 100644
-index 0000000..490912f
+index 0000000..4fef8b9
 --- /dev/null
 +++ b/atom/plugin/rtpllm/utils/qwen4_verify_route.hip
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,263 @@
 +#include <hip/hip_bfloat16.h>
 +#include <hip/hip_runtime.h>
 +#include <math.h>
@@ -4282,6 +4337,7 @@ index 0000000..490912f
 +#endif
 +  constexpr int T = M * 64;
 +  int t = threadIdx.x, row = t / 64, lane = t % 64;
++  int live_rows = valid_rows ? *valid_rows : M;
 +  if (blockIdx.x) {
 +    int i = (blockIdx.x - 1) * T + t;
 +    if (i < M * 2560)
@@ -4344,7 +4400,7 @@ index 0000000..490912f
 +    if (k == 0)
 +      first = x;
 +    if (lane == k) {
-+      route_id[row][k] = (!valid_rows || row < *valid_rows) ? expert : -1;
++      route_id[row][k] = (row < live_rows) ? expert : -1;
 +      route_w[row][k] = __expf(x - first);
 +    }
 +  }
@@ -4355,10 +4411,12 @@ index 0000000..490912f
 +  if (lane < 10)
 +    route_w[row][lane] /= w;
 +  if (lane == 10 || lane == 11) {
-+    route_id[row][lane] = shared_ids[row * 12 + lane];
++    bool active_row = row < live_rows;
++    route_id[row][lane] = active_row ? shared_ids[row * 12 + lane] : -1;
 +    route_w[row][lane] =
-+        lane == 10 ? 1.f / (1.f + __expf(-float(logits[row * 513 + 512])))
-+                   : 1.f;
++        !active_row ? 0.f
++        : (lane == 10 ? 1.f / (1.f + __expf(-float(logits[row * 513 + 512])))
++                      : 1.f);
 +  }
 +  __syncthreads();
 +  if (lane < 12) {
@@ -4404,7 +4462,7 @@ index 0000000..490912f
 +    }
 +    total = tile;
 +    sizes[0] = tile * 16;
-+    sizes[1] = M;
++    sizes[1] = live_rows;
 +  }
 +  __syncthreads();
 +  // Cooperatively initialize padded slots, then scatter valid routes.
@@ -4467,7 +4525,7 @@ index 0000000..490912f
 +  }
 +  if (t == 0) {
 +    sizes[0] = total * 16;
-+    sizes[1] = M;
++    sizes[1] = live_rows;
 +  }
 +  // Within each expert, increasing row order matches Opus. High bits encode the
 +  // TopK slot.
@@ -4704,10 +4762,10 @@ index 0000000..32dfc5d
 +    )
 diff --git a/atom/plugin/rtpllm/utils/split_ssm_storage.py b/atom/plugin/rtpllm/utils/split_ssm_storage.py
 new file mode 100644
-index 0000000..0b26732
+index 0000000..5fb9e36
 --- /dev/null
 +++ b/atom/plugin/rtpllm/utils/split_ssm_storage.py
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,264 @@
 +"""ROCm ATOM PD split SSM/conv storage with one live decode state."""
 +import os
 +import torch
@@ -4720,6 +4778,8 @@ index 0000000..0b26732
 +
 +
 +def configure_request_capacity(model_config, max_batch):
++    if not enabled():
++        return
 +    role = os.getenv("ROLE_TYPE", "")
 +    mtp = (getattr(model_config, "atom_qwen4_exp_mtp_target", False)
 +           or getattr(model_config, "is_mtp", False))

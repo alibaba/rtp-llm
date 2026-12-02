@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import importlib.metadata
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -79,6 +80,44 @@ def apply(root=None, verify_only=False):
         print(
             f"Qwen4 {name} patch verified ({'applied' if needed else 'present'})"
         )
+    if root is None:
+        atom_site = Path(importlib.metadata.distribution("atom").locate_file(""))
+        aiter_site = Path(importlib.metadata.distribution("amd-aiter").locate_file(""))
+        hsaco_targets = (
+            (
+                atom_site / "atom/plugin/rtpllm/utils/qwen4_verify_route.hip",
+                atom_site / "atom/plugin/rtpllm/utils/qwen4_verify_route.hsaco",
+                (),
+            ),
+            (
+                atom_site / "atom/plugin/rtpllm/utils/qwen4_verify_route.hip",
+                atom_site / "atom/plugin/rtpllm/utils/qwen4_verify_route_m8.hsaco",
+                ("-DQWEN4_VERIFY_EIGHT_ROWS",),
+            ),
+            (
+                atom_site / "atom/model_ops/qwen4_exp/hc_verify.hip",
+                atom_site / "atom/model_ops/qwen4_exp/hc_verify.hsaco",
+                (),
+            ),
+            (
+                aiter_site / "aiter/qwen4_pack.hip",
+                aiter_site / "aiter/qwen4_pack.hsaco",
+                (),
+            ),
+        )
+        hipcc = Path(os.environ.get("ROCM_PATH", "/opt/rocm")) / "bin/hipcc"
+        for src, dst, extra_flags in hsaco_targets:
+            fresh = dst.is_file() and dst.stat().st_size > 0 and dst.stat().st_mtime_ns >= src.stat().st_mtime_ns
+            if verify_only:
+                if not fresh:
+                    raise RuntimeError(f"Missing or stale compiled kernel {dst.name}; rebuild ROCm overlay code objects")
+            elif not fresh:
+                if not hipcc.is_file():
+                    raise RuntimeError(f"Cannot compile {dst.name}: hipcc not found at {hipcc}")
+                subprocess.run(
+                    [str(hipcc), "--genco", "-O3", "--offload-arch=gfx942", *extra_flags, str(src), "-o", str(dst)],
+                    check=True,
+                )
 
 
 if __name__ == "__main__":

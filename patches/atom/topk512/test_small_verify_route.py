@@ -37,7 +37,7 @@ def test_qwen4_verify_routes(rows):
                 logits[:, :12] = 8  # Ties at the routing cutoff.
                 graph.replay()
                 run(logits, weights, ids, valid)
-                reference = moe_sorting(ids, weights, 514, 2560, torch.bfloat16, 16, mask)
+                reference = moe_sorting(ids, weights, 514, 2560, torch.bfloat16, 16, mask, valid)
                 padded = int(reference[3][0])
-                for x, y, length in zip(fused, reference, (padded, padded, padded // 16, 2, rows)):
+                for x, y, length in zip(fused, reference, (padded, padded, padded // 16, 2, live)):
                     torch.testing.assert_close(x[:length], y[:length], rtol=2e-6, atol=1e-7)

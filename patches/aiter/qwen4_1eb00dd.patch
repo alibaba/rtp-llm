@@ -530,7 +530,7 @@ index ce343ef..275115d 100644
      do_not_specialize=["M"],
 diff --git a/aiter/qwen4_pack.hip b/aiter/qwen4_pack.hip
 new file mode 100644
-index 0000000..8dad691
+index 0000000..c06724d
 --- /dev/null
 +++ b/aiter/qwen4_pack.hip
 @@ -0,0 +1,90 @@
@@ -610,7 +610,7 @@ index 0000000..8dad691
 +    sizes[1] = valid_rows;
 +  }
 +  for (int i = thread; i < tile_count * block_size; i += 256) {
-+    sorted_ids[i] = (12 << 24) | valid_rows;
++    sorted_ids[i] = (12 << 24) | rows;
 +    sorted_weights[i] = 0;
 +  }
 +  __syncthreads();
