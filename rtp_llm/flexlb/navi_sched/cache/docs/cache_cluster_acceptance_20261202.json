@@ -3732,5 +3732,32 @@
       "min_per_pod_sampled_peak_GiB": 30.4644,
       "max_per_pod_sampled_peak_GiB": 31.8125
     }
+  },
+  "real_video_timeout_and_cleanup_retest": {
+    "real_video_successes": 1,
+    "real_video_failures": 0,
+    "cross_site": true,
+    "image_id": 2102,
+    "steps": 4,
+    "independent_reader_recovered_step": 3,
+    "verified_prefix_bytes": 521092603,
+    "fresh_client_native_get_ms": 3884.14,
+    "base_and_state_verified_against_commit_reference": true,
+    "previous_reference_video_digest_and_length_match": true,
+    "cleanup_grace_seconds": 30,
+    "cleanup_overdue_ms": 0.1,
+    "cleanup_wall_ms": 3260.1,
+    "catalog_nodes_before_and_after": 10,
+    "catalog_replicated_records_seen_before": 812,
+    "catalog_replicated_records_after": 0,
+    "application_and_host_filter_series_counts": {
+      "all": 1,
+      "worker": 1,
+      "both": 1,
+      "wrong_host": 0,
+      "wrong_app": 0
+    },
+    "no_injected_fault": true,
+    "cross_site_latency_percentiles_available": false
   }
 }
