@@ -4846,6 +4846,145 @@
       "prior_pod_deletion": "2026-12-02T16:28:42Z",
       "replacement_pod_created": "2026-12-02T16:26:38Z",
       "same_server_image_digest": true
+    },
+    "active_business_cross_site_sample": {
+      "load": {
+        "job": 6259751,
+        "observed": "2026-12-03T01:02:45.943417+08:00",
+        "dataset_start": 1796229443.481863,
+        "scoped_window_unix": [
+          1796230340,
+          1796230840
+        ],
+        "dashboard_version": 125,
+        "requested_workers": 1500,
+        "worker_pods": 488,
+        "ready_workers": 330,
+        "registered_gpu_raylets": 323,
+        "dataset_progress": 116,
+        "active_cache_nodes": 10,
+        "on_ten_storage_nodes": {
+          "samples_covering_every_node": 25,
+          "first_and_last_aligned_buckets": [
+            1796230340,
+            1796230840
+          ],
+          "max_sampled_single_pod_GiB": 59.262,
+          "minimum_pod_headroom_GiB": 60.738,
+          "total_cache_at_last_aligned_sample_GiB": 222.376
+        },
+        "traffic": {
+          "app_client_write_MiB_s_peak": 203.492,
+          "client_read_MiB_s_peak": 1359.133,
+          "append_qps_peak": 4.04,
+          "successful_key_reads_qps_peak": 3.397,
+          "client_read_failure_qps_peak": 0.0,
+          "client_write_failure_qps_peak": 0.0,
+          "client_write_latency_highest_reported_ms": 4204.311,
+          "client_read_latency_highest_reported_ms": 3712.431,
+          "read_chunks_highest_reported": 572.0,
+          "server_chunk_write_MiB_s_peak": 235.572,
+          "server_chunk_qps_peak": 243.4,
+          "server_chunk_write_failure_qps_peak": null,
+          "server_eviction_qps_peak": null,
+          "client_read_miss_qps_peak": 4.807,
+          "client_read_rpc_batch_highest_reported_ms": 552.023,
+          "client_write_rpc_batch_highest_reported_ms": 470.67
+        },
+        "scope": "Excluded the final 100 seconds while KMon buckets settle. Client counters select the current H3 app. Storage counters cover all clients and replicas. Reported latency gauges are sampled bucket values, with no per-request percentile implied. Missing series are null. Pod-ready and Ray counts are sampled independently of KMon."
+      },
+      "physical_node_specs": {
+        "verified": 10,
+        "cpu_per_node": 16,
+        "memory_per_node_GiB": 120,
+        "cache_budget_per_node_GiB": 115,
+        "reserve_per_node_GiB": 5,
+        "resident_peak_high_water_max_GiB": 58.958
+      },
+      "fresh_storage_side_subscription": {
+        "init_ms": 865.8,
+        "matched_platform_endpoints": 10,
+        "query_budget_actual_ms": 5000,
+        "catalog_ms": [
+          2.22,
+          0.86,
+          0.62
+        ],
+        "replies_per_round": 10,
+        "scope": "A fresh client inside one current CPU storage pod using its installed wheel. This older server wheel has no first-snapshot-wait configuration field. Production GPU image 2104 includes that setting."
+      },
+      "site_business_samples": {
+        "window_ms": [
+          1796230000000,
+          1796230600000
+        ],
+        "physical_worker_pools": 5,
+        "pools_with_positive_reads": 4,
+        "pods_with_positive_reads": 96,
+        "pods_with_positive_appends": 92,
+        "pods_with_explicit_read_failure_gauge": 99,
+        "pods_with_positive_read_failure": 0,
+        "pods_with_positive_write_failure": 0,
+        "highest_read_latency_gauge_ms": 4892.144499,
+        "highest_read_rpc_batch_latency_gauge_ms": 1073.1225393258428,
+        "scope": "Sampled real worker pod IPs joined to the application on KMon. Gauges are bucket values. Worker telemetry shows traffic, not the count of subscribed endpoints on every worker. A positive verified-prefix read may still be shorter than a full recoverable H3 step."
+      },
+      "selector_tests": {
+        "dashboard_version": 125,
+        "positive_panels": 6,
+        "each_tested_actual_hosts": 2,
+        "nonadditive_aligned_buckets": 0,
+        "wrong_host_or_app_returned_data": false
+      },
+      "verified_deliveries": {
+        "sample": {
+          "checkpoint_writer": {
+            "video_bytes": 3227061,
+            "full_sha256_matches_marker_receipt_and_winning_video": true,
+            "matching_handoff": true,
+            "checkpoint": {
+              "total_steps": 4,
+              "executed_steps": 4,
+              "restored_steps": 0,
+              "bytes_written": 229732714,
+              "read_seconds": 0.0,
+              "resumed": false
+            }
+          },
+          "checkpoint_resume": {
+            "video_bytes": 11395773,
+            "full_sha256_matches_marker_receipt_and_winning_video": true,
+            "matching_handoff": true,
+            "checkpoint": {
+              "total_steps": 4,
+              "executed_steps": 0,
+              "restored_steps": 4,
+              "read_seconds": 21.297,
+              "resumed": true
+            }
+          }
+        },
+        "storage_nodes": 10,
+        "independent_metadata_replies": 20,
+        "retained_chunks": 0,
+        "physical_read_at": "2026-12-02T17:00:20.124537+00:00"
+      },
+      "positive_step_recovery_log": {
+        "distinct_lineage_step_time": 7,
+        "read_seconds_min_max": [
+          15.41,
+          25.982
+        ]
+      },
+      "business_result_sample": {
+        "time": "2026-12-02T17:00:28.783323+00:00",
+        "examined": 91,
+        "statuses": {
+          "error": 78,
+          "success": 13
+        },
+        "input_frame_gap_rows": 78
+      }
     }
   }
 }
