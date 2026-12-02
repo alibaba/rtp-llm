@@ -47,6 +47,13 @@ private:
         return source_.substr(start, pos_ - start);
     }
 
+    // Math.pow returns NaN for a unit base and a non-finite exponent.
+    static double power(double base, double exponent) {
+        if (std::abs(base) == 1.0 && !std::isfinite(exponent))
+            return std::numeric_limits<double>::quiet_NaN();
+        return std::pow(base, exponent);
+    }
+
     Expression expression(int min_precedence, unsigned depth, bool in_sum) {
         if (depth > 256)
             throw std::invalid_argument("expression nested too deeply");
@@ -85,7 +92,7 @@ private:
                     case '/':
                         return x / y;
                     default:
-                        return std::pow(x, y);
+                        return power(x, y);
                 }
             };
         }
@@ -160,9 +167,19 @@ private:
             return [fn = it->second, arg = std::move(left)](const Batch& b, const Item* i) { return fn(arg(b, i)); };
         }
         static const std::unordered_map<std::string, double (*)(double, double)> binary = {
-            {"pow", std::pow},
-            {"min", [](double a, double b) { return std::isnan(a) || std::isnan(b) ? NAN : std::fmin(a, b); }},
-            {"max", [](double a, double b) { return std::isnan(a) || std::isnan(b) ? NAN : std::fmax(a, b); }},
+            {"pow", power},
+            {"min",
+             [](double a, double b) {
+                 if (std::isnan(a) || std::isnan(b))
+                     return std::numeric_limits<double>::quiet_NaN();
+                 return a == b && std::signbit(b) ? b : std::min(a, b);
+             }},
+            {"max",
+             [](double a, double b) {
+                 if (std::isnan(a) || std::isnan(b))
+                     return std::numeric_limits<double>::quiet_NaN();
+                 return a == b && std::signbit(a) ? b : std::max(a, b);
+             }},
         };
         auto op = binary.find(name);
         if (op == binary.end())

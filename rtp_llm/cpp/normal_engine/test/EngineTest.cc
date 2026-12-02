@@ -4,7 +4,9 @@
 #include "autil/EnvUtil.h"
 #include "torch/all.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <fstream>
 
 #define private public
 #define protected public
@@ -43,20 +45,32 @@ class NormalEngineTest: public DeviceTestBase {
 public:
 };
 
-TEST(PrefillTimeFormulaTest, CompilesRawExpressionWithBatchAndItemScopes) {
+TEST(PrefillTimeFormulaTest, MatchesFlexlbBatchFormulaCases) {
     const std::vector<PrefillTimeFormula::Item> items{{1100, 100}, {2200, 200}};
-    for (const auto& [expression, expected] : std::vector<std::pair<std::string, double>>{
-             {"0.00855*sum(computeTokens) + 1.89e-7*sum(computeTokens)*sum(computeTokens)", 27.351},
-             {"sum(computeTokens^2)", 5'000'000},
-             {"param(base, 1+2)*batchSize + maxComputeTokens", 2006},
-             {"-2^2 + 2^3^2 + min(abs(-2), sqrt(9))", 518},
-             {"sum(sum(computeTokens))", 3000}}) {
-        auto formula = PrefillTimeFormula::parse(expression);
-        ASSERT_TRUE(formula) << expression;
-        EXPECT_DOUBLE_EQ(formula->predictMs(items), expected) << expression;
-    }
-    for (const char* invalid : {"1+", "pow(2)", "sum(batchSize)", "unknown", "param(x,1)+param(x,2)"}) {
-        EXPECT_FALSE(PrefillTimeFormula::parse(invalid)) << invalid;
+    std::ifstream cases("rtp_llm/flexlb/flexlb-sync/src/test/resources/prediction/prefill-batch-parity.tsv");
+    ASSERT_TRUE(cases.is_open());
+    std::string row;
+    while (std::getline(cases, row)) {
+        SCOPED_TRACE(row);
+        const auto tab = row.find('\t');
+        ASSERT_NE(tab, std::string::npos);
+        const auto expected = row.substr(0, tab);
+        const auto formula  = PrefillTimeFormula::parse(row.substr(tab + 1));
+        if (expected == "invalid") {
+            EXPECT_FALSE(formula);
+            continue;
+        }
+        ASSERT_TRUE(formula);
+        const double actual = formula->predictMs(items);
+        const double value  = std::stod(expected);
+        if (std::isnan(value)) {
+            EXPECT_TRUE(std::isnan(actual));
+        } else {
+            EXPECT_DOUBLE_EQ(actual, value);
+            if (value == 0.0) {
+                EXPECT_EQ(std::signbit(actual), std::signbit(value));
+            }
+        }
     }
 }
 
@@ -1051,19 +1065,19 @@ TEST_F(NormalEngineTest, testPrefillTimelineFromActualForward) {
 
     auto                   parent = telemetry::TelemetryRuntime::tracer()->StartSpan("prefill_actual_forward");
     telemetry::PhaseTiming timing;
-    timing.begin_time_us               = times.begin_time_us;
-    timing.running_started             = times.running_started;
-    timing.running_started_time_us     = times.running_started_time_us;
-    timing.generation_done             = times.generation_done;
-    timing.generation_done_time_us     = times.generation_done_time_us;
-    timing.synthesis_end_time_us       = autil::TimeUtility::currentTimeInMicroSeconds();
-    timing.scheduler_enqueue_time_us   = times.scheduler_enqueue_time_us;
-    timing.can_run_time_us             = times.can_run_time_us;
+    timing.begin_time_us                 = times.begin_time_us;
+    timing.running_started               = times.running_started;
+    timing.running_started_time_us       = times.running_started_time_us;
+    timing.generation_done               = times.generation_done;
+    timing.generation_done_time_us       = times.generation_done_time_us;
+    timing.synthesis_end_time_us         = autil::TimeUtility::currentTimeInMicroSeconds();
+    timing.scheduler_enqueue_time_us     = times.scheduler_enqueue_time_us;
+    timing.can_run_time_us               = times.can_run_time_us;
     timing.kv_ready_time_us              = times.kv_ready_time_us;
     timing.prefill_early_prepare_done_us = times.prefill_early_prepare_done_us;
     timing.prefill_previous_release_us   = times.prefill_previous_release_us;
-    timing.prefill_dispatch_time_us    = times.prefill_dispatch_time_us;
-    timing.prefill_forward_time_us     = times.prefill_forward_time_us;
+    timing.prefill_dispatch_time_us      = times.prefill_dispatch_time_us;
+    timing.prefill_forward_time_us       = times.prefill_forward_time_us;
     EXPECT_LE(times.prefill_forward_time_us, timing.synthesis_end_time_us);
     EXPECT_TRUE(telemetry::TelemetryRuntime::isActive());
     telemetry::synthesizePhaseSpans(parent, timing, telemetry::PhaseRole::Prefill, request_ok);

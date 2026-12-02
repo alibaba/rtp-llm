@@ -1,0 +1,26 @@
+27.351000000000003	0.00855*sum(computeTokens) + 1.89e-7*sum(computeTokens)*sum(computeTokens)
+5000000	sum(computeTokens^2)
+2006	param(base, 1+2)*batchSize + maxComputeTokens
+518	-2^2 + 2^3^2 + min(abs(-2), sqrt(9))
+3000	sum(sum(computeTokens))
+0	inputTokens + computeTokens + hitCacheTokens + hasHitCache
+3300	totalInputTokens
+300	totalHitCacheTokens
+3000	totalComputeTokens
+2200	maxInputTokens
+3302	sum(inputTokens + hasHitCache)
+2	log(exp(2))
+NaN	1^(1/0)
+NaN	pow(-1,1/0)
+NaN	pow(1,0/0)
+1	pow(0/0,0)
+-0.0	min(-0,0)
+-0.0	min(0,-0)
+0.0	max(-0,0)
+0.0	max(0,-0)
+NaN	max(0,sqrt(-1))
+invalid	1+
+invalid	pow(2)
+invalid	sum(batchSize)
+invalid	unknown
+invalid	param(x,1)+param(x,2)

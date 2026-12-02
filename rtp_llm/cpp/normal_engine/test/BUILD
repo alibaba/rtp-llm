@@ -89,7 +89,7 @@ cc_test(
     srcs = glob([
         "EngineTest.cc",
     ]),
-    data = [],
+    data = ["//rtp_llm:flexlb/flexlb-sync/src/test/resources/prediction/prefill-batch-parity.tsv"],
     copts = test_copts,
     deps = [
         ":mock_engine",
