@@ -1,7 +1,7 @@
 {
   "schema": "navisched-cache-cluster-acceptance/v2",
   "status": "IN_PROGRESS",
-  "updated_at_unix": 1796241488,
+  "updated_at_unix": 1796242896,
   "requirements": {
     "site": "na61",
     "same_site_as_h3": true,
@@ -6665,5 +6665,161 @@
       ],
       "scope": "Root completion-marker lookup lines from the Ray driver, matched by SHA-256 of the full input ID against the exact ordinal in the immutable input snapshot. A probe does not generate or deliver a video."
     }
+  },
+  "query_deadlines_with_stalled_storage_and_cross_site_list": {
+    "isolated_processes": {
+      "storage_nodes": 10,
+      "independent_client_processes": 128,
+      "established_tcp_per_server": [
+        128,
+        128,
+        128,
+        128,
+        128,
+        128,
+        128,
+        128,
+        128,
+        128
+      ],
+      "client_wheel": "H3 worker image 2104",
+      "storage_wheel": "running server release",
+      "key_bytes": 262144,
+      "replicas": 2,
+      "successful_key_read_write_delete_cycles": 1024,
+      "max_round_p95_ms": {
+        "all_list": 31.581,
+        "append": 75.277,
+        "get": 35.776,
+        "delete": 17.625
+      },
+      "control_get_ms": {
+        "p50": 17.828,
+        "p95": 23.918,
+        "p99": 25.386,
+        "max": 25.636
+      },
+      "one_stalled_server_get_ms_by_rpc_budget_ms": {
+        "1500": {
+          "p50": 508.891,
+          "p95": 513.727,
+          "p99": 515.123,
+          "max": 515.155
+        },
+        "5000": {
+          "p50": 1672.559,
+          "p95": 1676.848,
+          "p99": 1678.898,
+          "max": 1679.757
+        },
+        "10000": {
+          "p50": 3340.389,
+          "p95": 3345.107,
+          "p99": 3345.982,
+          "max": 3345.997
+        }
+      },
+      "all_servers_stalled_at_default_budget": {
+        "metadata_query_errors": 128,
+        "error_latency_ms": {
+          "p50": 1666.229,
+          "p95": 1666.316,
+          "p99": 1666.325,
+          "max": 1666.349
+        }
+      },
+      "all_servers_resumed_get_ms": {
+        "p50": 16.06,
+        "p95": 20.918,
+        "p99": 21.454,
+        "max": 22.315
+      },
+      "fault_test_byte_checks": 768,
+      "confirmed_post_delete_misses": 128,
+      "scope": "Single development host, diagnostic addresses, production wheels. Each reader verified its own 256 KiB key. A stopped storage process kept its port and membership. This isolates a slow member from an unavailable registry. Worker and storage processes all exited after each fixture."
+    },
+    "production_metadata_list": {
+      "omega_job": 6259751,
+      "kmon_dashboard_version": 128,
+      "window_epoch_ms": [
+        1796230000000,
+        1796230600000
+      ],
+      "hosts_with_success_series": 99,
+      "physical_worker_pools": {
+        "asi_wlcb_ai-infra_egs_01": {
+          "list_ok_ms": {
+            "hosts_with_series": 31,
+            "highest_host_bucket": 24.287
+          },
+          "list_no_reply_qps": {
+            "hosts_with_series": 31,
+            "highest_host_bucket": 0
+          },
+          "list_ok_qps": {
+            "hosts_with_series": 31,
+            "highest_host_bucket": 10
+          }
+        },
+        "asi_bj_ai_infra_egs_01": {
+          "list_ok_ms": {
+            "hosts_with_series": 23,
+            "highest_host_bucket": 36.321
+          },
+          "list_no_reply_qps": {
+            "hosts_with_series": 23,
+            "highest_host_bucket": 0
+          },
+          "list_ok_qps": {
+            "hosts_with_series": 23,
+            "highest_host_bucket": 4.5
+          }
+        },
+        "asi_zjk_hhpai_na61_05": {
+          "list_ok_ms": {
+            "hosts_with_series": 21,
+            "highest_host_bucket": 292.794
+          },
+          "list_no_reply_qps": {
+            "hosts_with_series": 21,
+            "highest_host_bucket": 0
+          },
+          "list_ok_qps": {
+            "hosts_with_series": 21,
+            "highest_host_bucket": 4.285714285714286
+          }
+        },
+        "asi_bj_ai_infra_egs_02": {
+          "list_ok_ms": {
+            "hosts_with_series": 23,
+            "highest_host_bucket": 29.98
+          },
+          "list_no_reply_qps": {
+            "hosts_with_series": 23,
+            "highest_host_bucket": 0
+          },
+          "list_ok_qps": {
+            "hosts_with_series": 23,
+            "highest_host_bucket": 10
+          }
+        },
+        "asi_zjk_hhpai_na175_05": {
+          "list_ok_ms": {
+            "hosts_with_series": 1,
+            "highest_host_bucket": 2.316
+          },
+          "list_no_reply_qps": {
+            "hosts_with_series": 1,
+            "highest_host_bucket": 0
+          },
+          "list_ok_qps": {
+            "hosts_with_series": 1,
+            "highest_host_bucket": 2
+          }
+        }
+      },
+      "scope": "Application and container-IP filtered, 20-second KMon host-bucket averages. Native latency covers submit and wait for the entire batch, reported on its component operations. Missing hosts were excluded. Values are not per-request maxima or percentiles."
+    },
+    "decision": "Retain the running 15000 ms empty-snapshot wait and 5000 ms data RPC budget. Doubling the shared budget also doubled recovery delay when a listed node stopped replying. The multi-site single-request tail and a 1500-worker load remain unverified. A separate LIST cap would need multi-site per-request data, including slow valid responses."
   }
 }
