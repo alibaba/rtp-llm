@@ -2,6 +2,7 @@ import argparse
 
 from rtp_llm.config.py_config_modules import (
     GRAMMAR_ADMISSION_DEFAULT_CACHE_BYTES,
+    GRAMMAR_ADMISSION_DEFAULT_POOL_SIZE,
     GRAMMAR_ADMISSION_MEMORY_HEADROOM_MB,
 )
 from rtp_llm.server.server_args.util import str2bool
@@ -122,8 +123,8 @@ def init_grammar_group_args(parser, grammar_config, grammar_admission_config):
         env_name="GRAMMAR_ADMISSION_SANDBOX_POOL_SIZE",
         bind_to=(grammar_admission_config, "sandbox_pool_size"),
         type=int,
-        default=0,
-        help="Grammar sandbox worker count; 0 selects an automatic size.",
+        default=GRAMMAR_ADMISSION_DEFAULT_POOL_SIZE,
+        help="Sandbox workers per Dash-SC frontend process (default 1). Set to 0 for automatic sizing.",
     )
     grammar_group.add_argument(
         "--grammar_admission_sandbox_process_memory_limit_mb",

@@ -2353,6 +2353,7 @@ class ServerArgsGrammarConfigTest(TestCase):
         g.update_timeout_ms = 1
         g.compiler_cache_bytes = 1
         admission = cfgs.grammar_admission_config
+        admission.sandbox_pool_size = 0
         admission.sandbox_process_memory_limit_mb = 1
         admission.compiler_cache_bytes = 1
 
@@ -2369,6 +2370,7 @@ class ServerArgsGrammarConfigTest(TestCase):
         self.assertEqual(g.compile_queue_size, 2)
         self.assertEqual(g.update_timeout_ms, 10)
         self.assertEqual(g.compiler_cache_bytes, 2 * 1024 * 1024 * 1024)
+        self.assertEqual(admission.sandbox_pool_size, 1)
         self.assertEqual(admission.sandbox_process_memory_limit_mb, 10240)
         self.assertEqual(admission.compiler_cache_bytes, 1 << 30)
 
@@ -2392,9 +2394,12 @@ class ServerArgsGrammarConfigTest(TestCase):
             "25",
             "--grammar_compiler_cache_bytes",
             "67108864",
+            "--grammar_admission_sandbox_pool_size",
+            "3",
         ]
 
         cfgs = self._setup()
+        self.assertEqual(cfgs.grammar_admission_config.sandbox_pool_size, 3)
         g = cfgs.grammar_config
         self.assertEqual(g.constrained_json_disable_any_whitespace, True)
         self.assertEqual(g.terminate_without_stop_token, True)
@@ -2414,10 +2419,13 @@ class ServerArgsGrammarConfigTest(TestCase):
                 "GRAMMAR_COMPILE_QUEUE_SIZE": "6",
                 "GRAMMAR_UPDATE_TIMEOUT_MS": "35",
                 "GRAMMAR_COMPILER_CACHE_BYTES": "33554432",
+                "GRAMMAR_ADMISSION_SANDBOX_POOL_SIZE": "0",
             }
         )
 
-        g = self._setup().grammar_config
+        cfgs = self._setup()
+        self.assertEqual(cfgs.grammar_admission_config.sandbox_pool_size, 0)
+        g = cfgs.grammar_config
         self.assertEqual(g.num_workers, 9)
         self.assertEqual(g.compile_timeout_ms, 3456)
         self.assertEqual(g.compile_concurrency, 4)

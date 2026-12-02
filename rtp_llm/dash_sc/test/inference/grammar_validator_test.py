@@ -161,19 +161,19 @@ class CompileExceptionReplyTest(unittest.TestCase):
                         cache_limit_bytes=effective,
                     )
 
-    def test_auto_pool_accounts_for_sandbox_and_engine_threads(self) -> None:
+    def test_sandbox_pool_size(self) -> None:
         config = GrammarConfig()
         with patch.object(GrammarValidator, "_build_backend"), patch.object(
             GrammarValidator, "_ensure_pool"
         ), patch.object(os, "sched_getaffinity", return_value=set(range(64))):
-            for engine_threads, pool_size, expected in (
-                (1, 0, 4),
-                (32, 0, 1),
-                (32, 3, 3),
+            for engine_threads, admission, expected in (
+                (1, GrammarAdmissionConfig(), 1),
+                (1, GrammarAdmissionConfig(sandbox_pool_size=0), 4),
+                (32, GrammarAdmissionConfig(sandbox_pool_size=0), 1),
+                (32, GrammarAdmissionConfig(sandbox_pool_size=3), 3),
             ):
-                with self.subTest(engine_threads=engine_threads, pool_size=pool_size):
+                with self.subTest(engine_threads=engine_threads, admission=admission):
                     config.num_workers = engine_threads
-                    admission = GrammarAdmissionConfig(sandbox_pool_size=pool_size)
                     validator = GrammarValidator("{}", config, admission)
                     self.addCleanup(validator.close)
                     self.assertEqual(validator._pool_target, expected)
