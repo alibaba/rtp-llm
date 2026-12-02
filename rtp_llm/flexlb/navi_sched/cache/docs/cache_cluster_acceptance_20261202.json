@@ -5234,5 +5234,62 @@
       "janitor_tests": 13,
       "scope": "The running driver had accepted two error rows after OSS timed out on publication. The original winning MP4 and receipt were conditionally restored in both cases. The updated driver withholds commit-stage errors until direct reconciliation before passing a definitive result to delivery and cleanup. The running instance still uses its original code."
     }
+  },
+  "base_checkpoint_write_failure_during_ramp": {
+    "receipt_sample": {
+      "delivered": 825,
+      "restored": 63,
+      "restored_steps": {
+        "4": 52,
+        "3": 5,
+        "1": 5,
+        "2": 1
+      },
+      "read_seconds": {
+        "p50": 22.4017,
+        "p95": 28.1347,
+        "p99": 29.7607,
+        "max": 29.7607,
+        "n": 63
+      },
+      "cutoff_unix": 1796232884
+    },
+    "base_write_errors": {
+      "found_rows": 12,
+      "rows_inspected": 12,
+      "receipt_error_sessions": 2,
+      "matched_errors": [
+        {
+          "error_type": "CheckpointNotFoundError",
+          "retryable": "None",
+          "count": 10
+        },
+        {
+          "error_type": "CheckpointStorageError",
+          "retryable": "True",
+          "count": 2
+        }
+      ],
+      "reported_errors": [
+        {
+          "error_type": "CheckpointNotFoundError",
+          "retryable": "None",
+          "count": 10
+        },
+        {
+          "error_type": "CheckpointStorageError",
+          "retryable": "True",
+          "count": 2
+        }
+      ]
+    },
+    "impact": "Two independently delivered videos had no recoverable checkpoint in this run. The two retryable base errors were followed by ten missing-manifest errors from the same two lineages. The original exception did not distinguish network deadline from channel loss.",
+    "implementation": {
+      "source": "3b42e98cdd25fbc5dfef313887fc290825fff64b",
+      "future_template_verified": true,
+      "running_instance_updated": false,
+      "checkpoint_tests": 20,
+      "behavior": "One additional asynchronous base commit on a retryable SPI exception while the session is open. A conditional bundle attempt gets an immutable name if its previous ACK was lost. The existing manifest wins. No retry on permanent errors or after observing shutdown."
+    }
   }
 }
