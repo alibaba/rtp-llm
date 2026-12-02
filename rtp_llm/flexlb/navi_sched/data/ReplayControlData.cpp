@@ -93,6 +93,7 @@ void ReplayControlCommandData::serialize(autil::DataBuffer &buffer) const
     buffer.write(pacingClientCount);
     buffer.write(pacingEpochUs);
     buffer.write(pacingClockOffsetUs);
+    buffer.write(drainInFlight);
 }
 
 void ReplayControlCommandData::deserialize(autil::DataBuffer &buffer)
@@ -126,6 +127,10 @@ void ReplayControlCommandData::deserialize(autil::DataBuffer &buffer)
     }
     if (buffer.getDataLen() > 0) {
         buffer.read(pacingClockOffsetUs);
+    }
+    drainInFlight = false;
+    if (buffer.getDataLen() > 0) {
+        buffer.read(drainInFlight);
     }
 }
 

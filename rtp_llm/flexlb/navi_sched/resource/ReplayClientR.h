@@ -37,6 +37,8 @@ public:
                                 int32_t clientCount, const std::string &legacyDirectory);
     void setScheduleCallback(ScheduleCallback callback);
     void setStopCallback(StopCallback callback);
+    void setDrainPredicate(std::function<bool()> drained);
+    void notifyRequestsDrained();
     bool recordNormalQuery(const NaviSchedScheduleRequest &request,
                            int64_t eventTimeUs);
     void enqueueNormalQuery(const ClientRequestToMasterDataConstPtr &request,
@@ -58,6 +60,7 @@ public:
     static const std::string RESOURCE_ID;
 
 private:
+    void stopReplay(bool abortInFlight);
     void runHistoryWriter();
     void stopHistoryWriter();
     static size_t historyRequestBytes(const ClientRequestToMasterData &request);
@@ -96,6 +99,7 @@ private:
     std::vector<std::weak_ptr<navi::AsyncPipe>> _historyQueryResponseSubscribers;
     ScheduleCallback _scheduleCallback;
     StopCallback _stopCallback;
+    std::function<bool()> _requestsDrained;
     std::thread _replayThread;
     uint64_t _replayGeneration = 0;
     uint64_t _lastAppliedCommandGeneration = 0;

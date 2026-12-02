@@ -287,9 +287,14 @@ void NaviSchedClient::scheduleReplayRequest(
     const auto beginTimeUs = autil::TimeUtility::monotonicTimeUs();
     auto complete = [this, request, masterBizName,
                      beginTimeUs](ClientGraphRunResult result) mutable {
+        bool drained;
         {
             std::lock_guard<std::mutex> lock(_replayRequestsMutex);
-            _activeReplayRequestIds.erase(request->requestId);
+            drained = _activeReplayRequestIds.erase(request->requestId) &&
+                      _activeReplayRequestIds.empty();
+        }
+        if (drained) {
+            _replayClientR->notifyRequestsDrained();
         }
         const auto latencyUs = result.masterRequestLatencyUs > 0
                                    ? result.masterRequestLatencyUs
@@ -421,6 +426,10 @@ bool NaviSchedClient::init()
         stop();
         return false;
     }
+    _replayClientR->setDrainPredicate([this] {
+        std::lock_guard<std::mutex> lock(_replayRequestsMutex);
+        return _activeReplayRequestIds.empty();
+    });
     _replayClientR->setStopCallback([this]() { abortReplayRequests(); });
     _replayClientR->setScheduleCallback([this](const NaviSchedScheduleRequest &request) {
         auto replay = std::make_shared<ClientRequestToMasterData>();

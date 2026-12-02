@@ -706,6 +706,7 @@ TEST_F(ReplayControlRTest, testMasterStopsAfterAllClientsCompleteSelection)
         std::dynamic_pointer_cast<ReplayControlCommandData>(clientA->dataItems.back());
     ASSERT_TRUE(command);
     EXPECT_EQ(ReplayAction::STOP, command->action);
+    EXPECT_TRUE(command->drainInFlight);
     EXPECT_EQ(0u, command->selectionGeneration);
 }
 
@@ -2051,6 +2052,7 @@ TEST_F(ReplayControlRTest, testDurationExpiryStopsMasterAndLateClient)
         std::dynamic_pointer_cast<ReplayControlCommandData>(commandA->dataItems.back());
     ASSERT_TRUE(command);
     EXPECT_EQ(ReplayAction::STOP, command->action);
+    EXPECT_TRUE(command->drainInFlight);
     EXPECT_EQ(0u, command->selectionGeneration);
 
     auto commandB = std::make_shared<CaptureAsyncPipe>();
@@ -2061,6 +2063,7 @@ TEST_F(ReplayControlRTest, testDurationExpiryStopsMasterAndLateClient)
         std::dynamic_pointer_cast<ReplayControlCommandData>(commandB->dataItems.back());
     ASSERT_TRUE(command);
     EXPECT_EQ(ReplayAction::STOP, command->action);
+    EXPECT_TRUE(command->drainInFlight);
     EXPECT_TRUE(queryB->dataItems.empty());
 
     ReplayControlR::Request update;
@@ -2269,6 +2272,47 @@ TEST_F(ReplayControlRTest, testCompletedSelectionIsNotRestartedByReallocation)
         EXPECT_EQ(1, callbackCount.load(std::memory_order_relaxed));
         resource.stopReplay();
     }
+}
+
+TEST_F(ReplayControlRTest, testNaturalEndDrainsDetachedRequestAndExplicitStopAborts)
+{
+    std::atomic<bool> sent{false};
+    std::atomic<bool> drained{false};
+    std::atomic<int> aborts{0};
+    ReplayClientR client;
+    client.setClientId("client-a");
+    const auto now = autil::TimeUtility::currentTimeInMicroSeconds();
+    ASSERT_TRUE(client.recordNormalQuery(makeRequest(1), now));
+    client.setScheduleCallback([&](const auto &) { sent = true; });
+    client.setDrainPredicate([&] { return drained.load(); });
+    client.setStopCallback([&] { ++aborts; });
+    auto start = makeStart(ReplayMode::FIXED_QPS, now, now + 1, 1, 0, 1000.0);
+    start->generation = 1;
+    start->selectionGeneration = 1;
+    ASSERT_TRUE(client.applyCommand(*start));
+    for (int i = 0; i < 200 && !sent; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(sent);
+    ASSERT_TRUE(client.replaying());
+    EXPECT_EQ(0u, client.getSummary().completedSelectionGeneration);
+    drained = true;
+    client.notifyRequestsDrained();
+    for (int i = 0; i < 200 && client.replaying(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_FALSE(client.replaying());
+    EXPECT_EQ(1u, client.getSummary().completedSelectionGeneration);
+    const auto beforeStop = aborts.load();
+    ReplayControlCommandData stop;
+    stop.generation = 2;
+    stop.drainInFlight = true;
+    ASSERT_TRUE(client.applyCommand(stop));
+    EXPECT_EQ(beforeStop, aborts.load());
+    stop.generation = 3;
+    stop.drainInFlight = false;
+    ASSERT_TRUE(client.applyCommand(stop));
+    EXPECT_EQ(beforeStop + 1, aborts.load());
 }
 
 TEST_F(ReplayControlRTest, testStopCallbackRunsAfterReplayThreadStops)

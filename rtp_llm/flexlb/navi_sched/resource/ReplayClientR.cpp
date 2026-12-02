@@ -213,6 +213,18 @@ void ReplayClientR::setStopCallback(StopCallback callback)
     _stopCallback = std::move(callback);
 }
 
+void ReplayClientR::setDrainPredicate(std::function<bool()> drained)
+{
+    std::lock_guard<std::mutex> lock(_mutex);
+    _requestsDrained = std::move(drained);
+}
+
+void ReplayClientR::notifyRequestsDrained()
+{
+    std::lock_guard<std::mutex> lock(_mutex);
+    _condition.notify_all();
+}
+
 bool ReplayClientR::validEventTime(int64_t eventTimeUs)
 {
     return eventTimeUs > 0;
@@ -456,7 +468,7 @@ bool ReplayClientR::applyCommand(const ReplayControlCommandData &command)
               "generation [%lu], selection generation [%lu]",
               clientId.c_str(), static_cast<int>(command.action),
               command.generation, command.selectionGeneration);
-    stopReplay();
+    stopReplay(command.action != ReplayAction::STOP || !command.drainInFlight);
     if (command.action == ReplayAction::STOP) {
         if (command.selectionGeneration != 0) {
             std::lock_guard<std::mutex> lock(_mutex);
@@ -532,7 +544,11 @@ bool ReplayClientR::applyCommand(const ReplayControlCommandData &command)
                     runReplay(*commandCopy, std::move(samples));
                     bool completed = false;
                     {
-                        std::lock_guard<std::mutex> lock(_mutex);
+                        std::unique_lock<std::mutex> lock(_mutex);
+                        _condition.wait(lock, [this, generation] {
+                            return _replayGeneration != generation || !_requestsDrained ||
+                                   _requestsDrained();
+                        });
                         if (_replayGeneration == generation) {
                             completed = !_stopRequested;
                             _activeSelectionCompleted = completed;
@@ -799,7 +815,9 @@ void ReplayClientR::runReplay(const ReplayControlCommandData &command,
     }
 }
 
-void ReplayClientR::stopReplay()
+void ReplayClientR::stopReplay() { stopReplay(true); }
+
+void ReplayClientR::stopReplay(bool abortInFlight)
 {
     std::thread thread;
     StopCallback stopCallback;
@@ -819,7 +837,7 @@ void ReplayClientR::stopReplay()
     if (thread.joinable()) {
         thread.join();
     }
-    if (stopCallback) {
+    if (abortInFlight && stopCallback) {
         stopCallback();
     }
     std::lock_guard<std::mutex> lock(_mutex);
