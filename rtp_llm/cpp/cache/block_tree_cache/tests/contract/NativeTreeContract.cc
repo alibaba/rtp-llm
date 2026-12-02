@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCache.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeReclaimer.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferDispatcher.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/HostBlockPool.h"
@@ -207,9 +208,14 @@ void deferred_match_reports_device_pages_and_closes_its_context() {
     const std::vector<GroupSetPtr> groups{group};
     auto tree = std::make_unique<BlockTree>(groups, 1);
     tree->insertNode(BlockTreeKeys{keys.front()}, rows, false, false);
+    TransferTransport transport;
+    transport.execute_local = [](TransferTask) -> TransferTransport::Context {
+        throw std::logic_error("a pending match must not submit an unbound transfer");
+    };
+    auto reclaimer = std::make_shared<BlockTreeReclaimer>();
     BlockTreeCache cache(std::move(tree), config, nullptr,
-                         std::make_unique<BlockTransferDispatcher>(groups, TransferTransport{}),
-                         std::make_unique<BlockTreeTaskPool>(1, 0, "match_test"), nullptr);
+                         std::make_unique<BlockTransferDispatcher>(groups, std::move(transport), reclaimer),
+                         std::make_unique<BlockTreeTaskPool>(1, 0, "match_test"), nullptr, reclaimer);
     check(cache.init(), "initialize native cache");
 
     unsigned lookups = 0;
