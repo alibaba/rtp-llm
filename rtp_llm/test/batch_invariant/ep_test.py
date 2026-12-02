@@ -40,7 +40,7 @@ def expert_weights(rank, fp8):
     return weights
 
 
-def check_experts(parallel, rank, fp8):
+def check_experts(parallel, rank, tp, fp8):
     model = ModelConfig()
     model.model_type = "qwen35_moe"
     model.data_type = "bf16"
@@ -55,9 +55,9 @@ def check_experts(parallel, rank, fp8):
     moe.use_deepep_moe = False
     if fp8:
         model.quant_config = Fp8BlockWiseQuantConfig()
-        moe.moe_strategy = "fp8_per_block_pure_dp"
+        moe.moe_strategy = "fp8_per_block_no_dp" if tp else "fp8_per_block_pure_dp"
     else:
-        moe.moe_strategy = "no_quant_pure_dp"
+        moe.moe_strategy = "no_quant_cpp" if tp else "no_quant_pure_dp"
     config = MoEConfigAdapter(model, parallel, moe, batch_invariant=True)
     layer = FusedMoeFactory().create_fused_moe(config, expert_weights(rank, fp8))
     assert (config.local_expert_start, config.local_expert_end) == (
@@ -66,16 +66,24 @@ def check_experts(parallel, rank, fp8):
     )
 
     cases = (
-        ((1, 0, 3, 7), 0, 0),
-        ((256, 2, 0, 255), 0, 255),
-        ((256, 2, 0, 257), 3, 0),
+        (
+            ((1, 1, 1, 1), 0, 0),
+            ((256, 256, 256, 256), 0, 255),
+            ((257, 257, 257, 257), 0, 0),
+        )
+        if tp
+        else (
+            ((1, 0, 3, 7), 0, 0),
+            ((256, 2, 0, 255), 0, 255),
+            ((256, 2, 0, 257), 3, 0),
+        )
     )
     selected = [1, 2, 5, 6]
     for lengths, owner, target_row in cases:
         n = lengths[rank]
         x = torch.zeros((n, model.hidden_size), device="cuda", dtype=torch.bfloat16)
         x[:, 0] = 2
-        if rank == owner:
+        if tp or rank == owner:
             x[target_row, 0] = 1
         ids = (
             torch.tensor(selected, device=x.device, dtype=layer.topk_ids_dtype)
@@ -86,7 +94,7 @@ def check_experts(parallel, rank, fp8):
             ids.shape, 0.25, device=x.device, dtype=torch.float32
         )
         payload = layer.router.prepare(x, None, None, probabilities, ids)
-        global_row = owner * max(lengths) + target_row
+        global_row = target_row if tp else owner * max(lengths) + target_row
         if fp8:
             expected_ids = [e - 2 * rank if e // 2 == rank else -1 for e in selected]
             assert payload.expert_topk_ids[global_row].tolist() == expected_ids
@@ -134,6 +142,9 @@ def check_rank_order(rank, legacy):
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--tp", action="store_true", help="Use TP4/DP1 instead of TP1/DP4"
+    )
     parser.add_argument("--fp8", action="store_true")
     parser.add_argument("--legacy-reduce", action="store_true")
     args = parser.parse_args()
@@ -142,11 +153,11 @@ def main():
     torch.cuda.set_device(rank)
     parallel = ParallelismConfig()
     parallel.world_size = parallel.local_world_size = parallel.ep_size = 4
-    parallel.tp_size = parallel.ffn_tp_size = 1
-    parallel.dp_size = 4
+    parallel.tp_size = parallel.ffn_tp_size = 4 if args.tp else 1
+    parallel.dp_size = 1 if args.tp else 4
     parallel.world_rank = parallel.local_rank = parallel.ep_rank = rank
-    parallel.tp_rank = 0
-    parallel.dp_rank = rank
+    parallel.tp_rank = rank if args.tp else 0
+    parallel.dp_rank = 0 if args.tp else rank
     collective.init_distributed_environment(
         parallel,
         NcclCommConfig(nccl_ip=os.environ["MASTER_ADDR"]),
@@ -154,9 +165,10 @@ def main():
         collective_config=CollectiveConfig(batch_invariant=True),
     )
     try:
-        check_rank_order(rank, args.legacy_reduce)
+        if not args.tp:
+            check_rank_order(rank, args.legacy_reduce)
         if not args.legacy_reduce:
-            check_experts(parallel, rank, args.fp8)
+            check_experts(parallel, rank, args.tp, args.fp8)
     finally:
         collective.destroy_distributed_environment()
 

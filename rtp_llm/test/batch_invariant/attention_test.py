@@ -252,7 +252,8 @@ class BatchInvariantAttentionTest(unittest.TestCase):
     @torch.inference_mode()
     def test_prefill_across_reordered_kv_pages_with_prefix(self):
         for page_size in (32, 64, 128, 256):
-            for q_heads, kv_heads, dim in ((32, 8, 128), (16, 2, 256)):
+            # Per-rank heads for Qwen3-8B TP1, Qwen3.6-35B TP1 and Qwen3.5-397B TP4.
+            for q_heads, kv_heads, dim in ((32, 8, 128), (16, 2, 256), (8, 1, 256)):
                 with self.subTest(
                     page_size=page_size, q_heads=q_heads, kv_heads=kv_heads, dim=dim
                 ):

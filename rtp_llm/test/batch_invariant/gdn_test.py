@@ -186,8 +186,9 @@ def check_qk_norm(batch_invariant):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report-only", action="store_true")
+    parser.add_argument("--tp4-397b", action="store_true")
     args = parser.parse_args()
-    heads = (16, 32)
+    heads = (4, 16) if args.tp4_397b else (16, 32)
     fixture = GdnFixture(*heads, batch_invariant=not args.report_only)
     check_qk_norm(fixture.batch_invariant)
     failures = 0

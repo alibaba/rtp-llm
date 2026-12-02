@@ -99,8 +99,12 @@ def compare(reference, actual, name, *, require_equal):
         assert not differences, differences
 
 
-def check_linear(require_equal):
-    dims = ((2048, 12288), (2048, 8192), (4096, 2048), (2048, 512), (512, 2048))
+def check_linear(tp4, require_equal):
+    dims = (
+        ((4096, 5120), (4096, 3072), (2048, 4096), (4096, 256), (256, 4096))
+        if tp4
+        else ((2048, 12288), (2048, 8192), (4096, 2048), (2048, 512), (512, 2048))
+    )
     hw = HWKernelConfig()
     hw.batch_invariant = require_equal
     for k, n in dims:
@@ -282,16 +286,16 @@ def check_graph_replay(router, executor, width, experts, topk, size=3):
         assert torch.equal(output.view(torch.int16), expected.view(torch.int16))
 
 
-def make_moe_case(*, contiguous=False, batch_invariant=True):
-    k, e, i, topk = (2048, 256, 512, 8)
+def make_moe_case(*, tp4_397b=False, contiguous=False, batch_invariant=True):
+    k, e, i, topk = (4096, 512, 256, 10) if tp4_397b else (2048, 256, 512, 8)
     cfg = ModelConfig()
     cfg.model_type = "qwen35_moe"
     cfg.data_type = "bf16"
     cfg.hidden_size, cfg.expert_num, cfg.moe_k = k, e, topk
-    cfg.moe_inter_size = i
+    cfg.moe_inter_size = i * (4 if tp4_397b else 1)
     cfg.has_moe_norm = True
     parallel = ParallelismConfig()
-    parallel.tp_size = parallel.ffn_tp_size = 1
+    parallel.tp_size = parallel.ffn_tp_size = 4 if tp4_397b else 1
     moe_config = MoeConfig()
     if contiguous:
         moe_config.masked_max_token_num = 0
@@ -313,7 +317,7 @@ def make_moe_case(*, contiguous=False, batch_invariant=True):
 
 def check_moe(args):
     cfg, weights, router, executor = make_moe_case(
-        contiguous=args.contiguous, batch_invariant=not args.legacy
+        tp4_397b=args.tp4_397b, contiguous=args.contiguous, batch_invariant=not args.legacy
     )
     k, e, topk = cfg.hidden_size, cfg.expert_num, cfg.moe_k
     hw = HWKernelConfig()
@@ -385,10 +389,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--legacy", action="store_true")
     parser.add_argument("--contiguous", action="store_true")
+    parser.add_argument("--tp4-397b", action="store_true")
     args = parser.parse_args()
     torch.manual_seed(42)
     torch.backends.cuda.matmul.allow_tf32 = False
-    check_linear(require_equal=not args.legacy)
+    check_linear(args.tp4_397b, require_equal=not args.legacy)
     check_moe(args)
 
 

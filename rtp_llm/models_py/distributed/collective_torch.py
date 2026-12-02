@@ -634,10 +634,12 @@ def _register_process_groups_to_cpp():
             target.copy_(tensor)
         device_id = torch.cuda.current_device()
         gpu_t, was_cpu = _ensure_cuda(target, device_id)
-        all_reduce_comm = _get_all_reduce_module().get_all_reduce()
-        if (
-            op == 0
-            and mode == _CPP_PARALLEL_MODE_TP
+        tp_sum = op == 0 and mode == _CPP_PARALLEL_MODE_TP
+        reduce_sum = get_batch_invariant_sum(gpu_t) if tp_sum else None
+        if reduce_sum is not None:
+            reduce_sum(gpu_t, pg, inplace=True)
+        elif (
+            tp_sum
             and not was_cpu
             and _canonical_p2p is not None
             and pg is _canonical_p2p.group
@@ -645,8 +647,7 @@ def _register_process_groups_to_cpp():
         ):
             _canonical_p2p.all_reduce(gpu_t)
         elif (
-            op == 0
-            and mode == _CPP_PARALLEL_MODE_TP
+            tp_sum
             and not was_cpu
             and all_reduce_comm is not None
             and pg is all_reduce_comm.group

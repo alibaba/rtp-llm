@@ -137,6 +137,8 @@ if __name__ == "__main__":
     for shape in (
         ("qwen_3_moe", 128, 768, 2048, 8, 1),
         ("qwen35_moe", 256, 512, 2048, 8, 1),
+        ("qwen35_moe", 512, 256, 4096, 10, 1),
+        ("qwen35_moe", 128, 1024, 4096, 10, 4),
     ):
         measure(*shape, prefill=args.prefill)
     if args.prefill:

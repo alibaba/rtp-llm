@@ -61,9 +61,11 @@ def _supported_topologies(
         return None
     if shape == ("qwen35_moe", 40, 2048, 16, 2, 256, (512, 256, 8, 512)):
         return ((1, 1, 1), (1, 4, 4))
+    if shape == ("qwen35_moe", 60, 4096, 32, 2, 256, (1024, 512, 10, 1024)):
+        return ((4, 1, 1), (4, 1, 4))
     raise ValueError(
-        "RTP_BATCH_INVARIANT=1 requires Qwen3-8B Dense, Qwen3-30B-A3B or "
-        "Qwen3.6-35B-A3B"
+        "RTP_BATCH_INVARIANT=1 requires Qwen3-8B Dense, Qwen3-30B-A3B, "
+        "Qwen3.6-35B-A3B or Qwen3.5-397B-A17B"
     )
 
 
