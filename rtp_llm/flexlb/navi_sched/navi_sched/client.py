@@ -30,6 +30,8 @@ class NaviSchedClient(RoleFacade):
         expect_agent_response_stream: bool = True,
         name: str = DEFAULT_CLIENT_RUNTIME_NAME,
         enable_sample_collection: bool = True,
+        local_agent_biz_name: str = "",
+        local_agent_address: str = "",
         **options,
     ):
         configureNaviSchedAlog()
@@ -44,6 +46,8 @@ class NaviSchedClient(RoleFacade):
         )
         config.service = service_config
         config.master_biz_name = str(master_biz_name)
+        config.local_agent_biz_name = str(local_agent_biz_name)
+        config.local_agent_address = str(local_agent_address)
         config.enable_sample_collection = bool(enable_sample_collection)
         config.enable_agent_forward = bool(enable_agent_forward)
         config.expect_agent_response_stream = bool(expect_agent_response_stream)
@@ -157,10 +161,20 @@ class NaviSchedClient(RoleFacade):
     def notification_fd(self):
         return int(self._service.notification_fd())
 
-    def schedule_flexlb(self, request_id: int, address: str, payload: bytes, timeout_ms: int,
-                        metadata=()):
+    def schedule_flexlb(
+        self,
+        request_id: int,
+        address: str,
+        payload: bytes,
+        timeout_ms: int,
+        metadata=(),
+    ):
         status, response, details = self._service.schedule_flexlb(
-            int(request_id), str(address), bytes(payload), int(timeout_ms), list(metadata)
+            int(request_id),
+            str(address),
+            bytes(payload),
+            int(timeout_ms),
+            list(metadata),
         )
         if status:
             raise FlexlbScheduleRpcError(status, details)

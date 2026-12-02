@@ -3,6 +3,7 @@
 #include "aios/navi_sched/data/AgentUpdateToMasterData.h"
 #include "aios/navi_sched/common/NaviSchedScheduleData.h"
 #include "aios/navi_sched/resource/AgentCacheR.h"
+#include "aios/navi_sched/resource/AgentInstanceR.h"
 #include "aios/navi_sched/resource/AgentPendingCacheR.h"
 #include "aios/navi_sched/resource/RequestLatencyTracker.h"
 #include "aios/navi_sched/resource/AgentSchedulerConfigR.h"
@@ -273,6 +274,7 @@ private:
     RESOURCE_DEPEND_DECLARE();
 
 private:
+    RESOURCE_DEPEND_ON(AgentInstanceR, _agentInstanceR);
     RESOURCE_DEPEND_ON(AgentCacheR, _agentCacheR);
     RESOURCE_DEPEND_ON(AgentPendingCacheR, _agentPendingCacheR);
     RESOURCE_DEPEND_ON(AgentReportBridgeR, _agentReportBridgeR);

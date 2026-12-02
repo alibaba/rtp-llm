@@ -32,7 +32,8 @@ public:
     ClientGraphRunResult scheduleDetached(
         const ClientRequestToMasterDataConstPtr &request,
         const std::string &masterBizName, int64_t timeoutMs,
-        DecisionCallback decisionCallback, bool expectResponseStream = false);
+        DecisionCallback decisionCallback, bool expectResponseStream = false,
+        const std::string &masterAddress = "");
     void setClientBizName(const std::string &clientBizName);
 
 private:

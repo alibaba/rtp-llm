@@ -14,6 +14,8 @@ public:
 
 public:
     std::string masterBizName;
+    bool replayRunning = false;
+    size_t activeReplayRequestCount = 0;
     uint64_t requestReceivedCount = 0;
     uint64_t invalidRequestCount = 0;
     uint64_t stoppedRequestCount = 0;

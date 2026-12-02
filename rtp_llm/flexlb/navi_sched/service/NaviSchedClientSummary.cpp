@@ -6,6 +6,8 @@ void NaviSchedClientSummary::Jsonize(JsonWrapper &json)
 {
     NaviSchedRoleSummary::Jsonize(json);
     json.Jsonize("master_biz_name", masterBizName);
+    json.Jsonize("replay_running", replayRunning);
+    json.Jsonize("active_replay_request_count", activeReplayRequestCount);
     json.Jsonize("request_received_count", requestReceivedCount);
     json.Jsonize("invalid_request_count", invalidRequestCount);
     json.Jsonize("stopped_request_count", stoppedRequestCount);
@@ -23,7 +25,9 @@ void NaviSchedClientSummary::Jsonize(JsonWrapper &json)
 std::string NaviSchedClientSummary::format() const
 {
     return NaviSchedRoleSummary::format() +
-           "\n\nClient\n"
+           "\n\nClient\n  replay_running: " + std::to_string(replayRunning) +
+           "\n  active_replay_request_count: " + std::to_string(activeReplayRequestCount) +
+           "\n"
            "  master_biz_name: " +
            masterBizName +
            "\n"
