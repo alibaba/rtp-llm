@@ -678,6 +678,9 @@ protected:
         const auto                                 group = cache->groupSets().front();
         const size_t                               count = fully_cached ? keys_.size() : keys_.size() - 1;
         std::vector<std::vector<GroupSetResource>> slots(count, std::vector<GroupSetResource>(1));
+        load_engine_ = std::make_shared<block_tree_cache_test::ControlledPerRankBlockTransferEngine>(
+            cache->groupSets(), block_tree_cache_test::TransferCopyAction::Succeed);
+        cache->transfer_dispatcher_->per_rank_engine_ = load_engine_;
         for (size_t i = 1; i < count; ++i) {
             slots[i][0].host_block = group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
             ASSERT_NE(slots[i][0].host_block, NULL_BLOCK_IDX);
@@ -709,11 +712,14 @@ protected:
             return commit(load);
         };
         load_barrier_ = std::make_shared<block_tree_cache_test::CallbackBarrier>();
-        load_engine_  = std::make_shared<block_tree_cache_test::ControlledPerRankBlockTransferEngine>(
-            cache->groupSets(), action, load_barrier_);
-        cache->transfer_dispatcher_->per_rank_engine_ = load_engine_;
+        seed_batches_ = load_engine_->submittedBatchCount();
+        load_engine_->setCopyBehavior(action, load_barrier_);
         prefill_ = std::make_unique<P2PSchedulerPrefillWrite>(prefill_config_, allocator_, nullptr, prefill_client_);
         ASSERT_TRUE(prefill_->init());
+    }
+
+    size_t loadBatchCount() const {
+        return load_engine_->submittedBatchCount() - seed_batches_;
     }
 
     std::shared_ptr<P2PSchedulerPrefillWrite::PrefillWriteRequest> receiveContext() {
@@ -772,7 +778,7 @@ protected:
     bool awaitDecodeAndLoad(int starts = 1, size_t loads = 1) {
         return await([&]() {
             return decode_workers_[0].starts == starts && decode_workers_[1].starts == starts
-                   && load_engine_->submittedBatchCount() == loads;
+                   && loadBatchCount() == loads;
         });
     }
 
@@ -842,6 +848,7 @@ protected:
     std::unique_ptr<P2PSchedulerDecodeWrite>                decode_;
     std::shared_ptr<block_tree_cache_test::CallbackBarrier> load_barrier_;
     std::shared_ptr<block_tree_cache_test::ControlledPerRankBlockTransferEngine> load_engine_;
+    size_t seed_batches_{0};
 };
 
 TEST_F(P2PConnectorWriteSchedulerTest, MirroredRoutesAndAllRanksRequiredBeforePublicationAndSourceRelease) {
@@ -1377,7 +1384,7 @@ TEST_F(P2PConnectorWriteSchedulerTest, FullyLocalHandshakeCancellationAbortsUnsu
     const auto free     = allocator_->freeBlocksNum();
     const auto response = handleWriteWhileAdmissionBlocked(/*expire=*/false);
     EXPECT_EQ(response.error_code(), transErrorCodeToRPC(ErrorCode::CANCELLED));
-    EXPECT_EQ(load_engine_->submittedBatchCount(), 0u);
+    EXPECT_EQ(loadBatchCount(), 0u);
     EXPECT_EQ(prefill_->inflightContextCount(), 0u);
     EXPECT_EQ(allocator_->freeBlocksNum(), free);
     EXPECT_EQ(allocator_->devicePrefixBlocksForTest(keys_), 1u);
@@ -1438,7 +1445,7 @@ TEST_F(P2PConnectorWriteSchedulerTest, StrictPolicyRejectsHostPromptBeforeStarti
     ASSERT_TRUE(await([&]() { return context->done() && !context->resourceHoldPending(); }));
     EXPECT_FALSE(context->success());
     EXPECT_NE(context->errorInfo().ToString().find("prefix_evicted_or_demoted"), std::string::npos);
-    EXPECT_EQ(load_engine_->submittedBatchCount(), 0u);
+    EXPECT_EQ(loadBatchCount(), 0u);
     EXPECT_EQ(prefill_workers_[0].starts, 0);
     EXPECT_EQ(decode_workers_[0].starts, 0);
     EXPECT_EQ(allocator_->devicePrefixBlocksForTest(keys_), 1u);
@@ -1546,7 +1553,7 @@ TEST_F(P2PConnectorWriteSchedulerTest, CancellationKeepsResourceUntilLocalLoadAl
 TEST_F(P2PConnectorWriteSchedulerTest, FullyLocalSuffixSkipsWorkersButWaitsForLoad) {
     prepareLocalLoad(block_tree_cache_test::TransferCopyAction::Succeed, true);
     auto context = asyncWrite(source());
-    ASSERT_TRUE(await([&]() { return load_engine_->submittedBatchCount() == 1; }));
+    ASSERT_TRUE(await([&]() { return loadBatchCount() == 1; }));
     EXPECT_FALSE(context->done());
     EXPECT_EQ(prefill_workers_[0].starts, 0);
     EXPECT_EQ(decode_workers_[0].starts, 0);
@@ -1578,7 +1585,7 @@ TEST_F(P2PConnectorWriteSchedulerTest, ConcurrentWritesJoinLocalLoadAndPublishId
     EXPECT_EQ(first_blocks[0], second_blocks[0]);
     EXPECT_EQ(first_blocks[1], second_blocks[1]);
     EXPECT_NE(first_blocks[2], second_blocks[2]);
-    EXPECT_EQ(load_engine_->submittedBatchCount(), 1u);
+    EXPECT_EQ(loadBatchCount(), 1u);
     const auto pool = allocator_->groupBlockPools().front();
     EXPECT_EQ(pool->refCount(first_blocks[0]), 3u);
     EXPECT_EQ(pool->refCount(first_blocks[1]), 3u);

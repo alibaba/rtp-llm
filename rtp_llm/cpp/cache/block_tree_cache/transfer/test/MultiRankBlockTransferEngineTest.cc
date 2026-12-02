@@ -744,12 +744,18 @@ TEST_F(MultiRankBlockTransferEngineTest, DispatcherPreservesTaskWireIdentityAcro
     ASSERT_EQ(second_done.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     const auto first_result  = done.get();
     const auto second_result = second_done.get();
-    EXPECT_TRUE(first_result.ok());
-    EXPECT_TRUE(second_result.ok());
-    // These mocks omit the optional safety proof, as older workers do.
-    // Even successful RPCs from every rank must not grant it implicitly.
-    EXPECT_FALSE(first_result.buffer_safe);
-    EXPECT_FALSE(second_result.buffer_safe);
+    for (const auto* result : {&first_result, &second_result}) {
+        EXPECT_EQ(result->status.code(), ErrorCode::TRANSFER_COMPLETION_UNKNOWN);
+        EXPECT_FALSE(result->buffer_safe);
+        ASSERT_NE(result->execution_diagnostics, nullptr);
+        ASSERT_EQ(result->execution_diagnostics->ranks.size(), 2u);
+        for (const auto& rank : result->execution_diagnostics->ranks) {
+            EXPECT_TRUE(rank.response_valid);
+            EXPECT_EQ(rank.worker_error_code, static_cast<int64_t>(ErrorCode::NONE_ERROR));
+            EXPECT_EQ(rank.worker_copy_error, CacheCopyError::NONE);
+            EXPECT_EQ(rank.buffer_safe, false);
+        }
+    }
     EXPECT_TRUE(cache->reclaimer().forceRelease(first_trace));
     EXPECT_TRUE(cache->reclaimer().forceRelease(second_trace));
     dispatcher.waitForTransfers();
