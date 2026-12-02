@@ -80,8 +80,8 @@ def configure_cache_observability(original):
             ("Chunk 大小", "chunk_write_bytes", "bytes", "global_avg", {"operation": "0", "status": "0"}),
             ("Chunk 写入失败 QPS", "failure_qps", "ops", "sum", {"operation": "0", "status": "*"}),
             ("Chunk 读取未命中 QPS", "operation_qps", "ops", "sum", {"operation": "2", "status": "1"}),
-            ("删除 Key 请求 QPS", "operation_qps", "ops", "sum", {"operation": "3", "status": "0"}),
-            ("删除 Key 服务端处理延迟", "operation_latency_ms", "ms", "global_avg", {"operation": "3", "status": "0"}),
+            ("删除 Key 请求 QPS", "operation_qps", "ops", "sum", {"operation": "3"}),
+            ("删除 Key 服务端处理延迟", "operation_latency_ms", "ms", "global_avg", {"operation": "3"}),
             ("回收记录 QPS", "reclaim_qps", "ops", "sum", {"reason": "delete", "record_type": "*"}),
             ("淘汰记录 QPS", "reclaim_qps", "ops", "sum", {"reason": "eviction", "record_type": "*"}),
             ("回收字节吞吐", "reclaimed_bytes_per_second", "Bps", "sum", {"reason": "delete", "record_type": "*"}),
@@ -108,8 +108,8 @@ def configure_cache_observability(original):
             ("Chunk 读取 QPS", "operation_qps", "ops", "sum", {"operation": "2", "status": "0"}),
             ("Chunk 写入 RPC 批次延迟", "operation_latency_ms", "ms", "global_avg", {"operation": "0", "status": "0"}),
             ("Chunk 读取 RPC 批次延迟", "operation_latency_ms", "ms", "global_avg", {"operation": "2", "status": "0"}),
-            ("回收 Key 请求 QPS", "client_operation_qps", "ops", "sum", {"operation": "3", "status": "0"}),
-            ("回收 Key 端到端延迟", "client_operation_latency_ms", "ms", "global_avg", {"operation": "3", "status": "0"})]}
+            ("回收 Key 请求 QPS", "client_operation_qps", "ops", "sum", {"operation": "3"}),
+            ("回收 Key 端到端延迟", "client_operation_latency_ms", "ms", "global_avg", {"operation": "3"})]}
     y = None
     for row in dashboard["panels"]:
         if row.get("description") != "navi_sched_cache":

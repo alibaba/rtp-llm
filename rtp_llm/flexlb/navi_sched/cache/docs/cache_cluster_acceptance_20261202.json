@@ -4559,5 +4559,62 @@
       },
       "comparison_scope": "605 completed cases with positive reported checkpoint bytes. Most frames were near one megapixel. The 10 to 12 second group below 0.9 MP has a single case. These measurements describe this job and do not isolate a causal resolution effect or extrapolate to hour-long output videos."
     }
+  },
+  "cleanup_requests_dashboard_125": {
+    "source": "Saved KMon dashboard via actual datasource conversion, 20s samples",
+    "start_ms": 1796225520000,
+    "end_ms": 1796226120000,
+    "version": 125,
+    "omega_job": 6259751,
+    "checks": [
+      {
+        "panel": "回收 Key 请求 QPS",
+        "buckets": 28,
+        "positive_buckets": 22,
+        "measured_statuses": [
+          "0",
+          "1",
+          "100"
+        ],
+        "all_outcomes_peak": 1.1,
+        "exact_and_multi_host_match": true,
+        "wrong_app_or_host_empty": true
+      },
+      {
+        "panel": "回收 Key 端到端延迟",
+        "buckets": 59,
+        "positive_buckets": 59,
+        "measured_statuses": [
+          "0",
+          "1"
+        ],
+        "all_outcomes_peak": 9.95362922755,
+        "exact_and_multi_host_match": true,
+        "wrong_app_or_host_empty": true
+      },
+      {
+        "panel": "删除 Key 请求 QPS",
+        "buckets": 2,
+        "positive_buckets": 1,
+        "measured_statuses": [
+          "0"
+        ],
+        "all_outcomes_peak": 0.7142857142857141,
+        "exact_and_multi_host_match": true,
+        "wrong_app_or_host_empty": true
+      },
+      {
+        "panel": "删除 Key 服务端处理延迟",
+        "buckets": 1,
+        "positive_buckets": 1,
+        "measured_statuses": [
+          "0"
+        ],
+        "all_outcomes_peak": 2.3964000000000003,
+        "exact_and_multi_host_match": true,
+        "wrong_app_or_host_empty": true
+      }
+    ],
+    "qps_sum_check": "Every displayed client/server QPS bucket equals the sum of its underlying status buckets."
   }
 }

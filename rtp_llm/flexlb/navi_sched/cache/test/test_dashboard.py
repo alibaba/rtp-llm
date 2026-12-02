@@ -126,6 +126,18 @@ class DashboardTest(unittest.TestCase):
         self.assertTrue(variables['app']['multi'])
         self.assertEqual('*', variables['master_pod_role']['allValue'])
 
+    def test_delete_requests_include_absent_keys_and_failures(self):
+        result = module.extend_dashboard(dashboard())
+        panels = {panel['title']: panel for row in result['panels'] if row.get('description') == 'navi_sched_cache'
+                  for panel in row['panels']}
+        for name in ('回收 Key 请求 QPS', '回收 Key 端到端延迟', '删除 Key 请求 QPS', '删除 Key 服务端处理延迟'):
+            with self.subTest(panel=name):
+                target, = panels[name]['targets']
+                self.assertEqual('3', target['tags']['operation'])
+                self.assertNotIn('status', target['tags'])
+                self.assertNotIn('status', [f['tagk'] for f in target['filters']])
+                self.assertEqual({'operation': '3'}, target['cache_fixed_tags'])
+
     def test_rejects_missing_shared_selectors_instead_of_creating_more(self):
         original = dashboard()
         original['templating']['list'] = [v for v in original['templating']['list'] if v['name'] != 'host']
