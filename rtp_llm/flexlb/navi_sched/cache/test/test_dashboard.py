@@ -32,7 +32,7 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(before, original)
         self.assertEqual(before['panels'], result['panels'][:1])
         self.assertEqual(118, result['version'])
-        self.assertEqual([v['name'] for v in before['templating']['list']],
+        self.assertEqual([v['name'] for v in before['templating']['list'] if v['name'] != 'client_host'],
                          [v['name'] for v in result['templating']['list']])
         self.assertEqual(['缓存服务端', '缓存客户端'], [p['title'] for p in result['panels'][1:]])
         ids = [p['id'] for row in result['panels'][1:] for p in [row, *row['panels']]]
@@ -60,9 +60,11 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(original['panels'][0], result['panels'][0])
         self.assertEqual(118, result['version'])
         variables = {v['name']: v for v in result['templating']['list']}
-        self.assertEqual({v['name'] for v in original['templating']['list']}, set(variables))
+        self.assertEqual({v['name'] for v in original['templating']['list'] if v['name'] != 'client_host'}, set(variables))
         for variable in original['templating']['list']:
             name = variable['name']
+            if name == 'client_host':
+                continue
             for field in ('current', 'options', 'multi', 'includeAll'):
                 if name == 'app' and field == 'multi':
                     self.assertTrue(variables[name][field])
@@ -72,11 +74,10 @@ class DashboardTest(unittest.TestCase):
                     self.assertEqual(variable[field], variables[name][field])
             if name in ('deployment', 'bucket', 'residual_bucket'):
                 self.assertEqual(variable, variables[name])
-        for name in ('master_deployment', 'client_deployment', 'host', 'client_host'):
+        for name in ('master_deployment', 'client_deployment', 'host'):
             self.assertIn('navi_sched.role.alive', variables[name]['query'])
             self.assertIn('hippo_app=[[app]]', variables[name]['query'])
             self.assertNotIn('role=', variables[name]['query'])
-        self.assertIn('deployment_name=[[client_deployment]]', variables['client_host']['query'])
         self.assertNotIn('deployment_name=[[deployment]]', variables['host']['query'])
         for row in result['panels'][1:]:
             for panel in row['panels']:
@@ -85,7 +86,7 @@ class DashboardTest(unittest.TestCase):
                     server = tags['role'] == 'cache_server'
                     self.assertEqual('[[app]]', tags['hippo_app'])
                     self.assertEqual('[[master_deployment]]' if server else '[[client_deployment]]', tags['deployment_name'])
-                    self.assertEqual('[[host]]' if server else '[[client_host]]', tags['host_ip'])
+                    self.assertEqual('[[host]]', tags['host_ip'])
                     self.assertEqual('[[master_pod_role]]', tags['hippo_role'])
                     self.assertEqual('[[master_pod_ip]]', tags['container_ip'])
                     self.assertNotIn('physical_host_ip', tags)
@@ -127,9 +128,18 @@ class DashboardTest(unittest.TestCase):
 
     def test_rejects_missing_shared_selectors_instead_of_creating_more(self):
         original = dashboard()
-        original['templating']['list'] = [v for v in original['templating']['list'] if v['name'] != 'client_host']
-        with self.assertRaisesRegex(ValueError, 'missing shared NaviSched selectors: client_host'):
+        original['templating']['list'] = [v for v in original['templating']['list'] if v['name'] != 'host']
+        with self.assertRaisesRegex(ValueError, 'missing shared NaviSched selectors: host'):
             module.extend_dashboard(original)
+
+    def test_replaces_client_host_references_in_non_cache_panels_and_queries(self):
+        original = dashboard()
+        original['panels'][0]['panels'][0]['targets'][0]['tags']['host_ip'] = '[[client_host]]'
+        original['links'] = [{'url': '?var-host=${client_host}&x=$client_host'}]
+        result = module.extend_dashboard(original)
+        self.assertEqual('[[host]]', result['panels'][0]['panels'][0]['targets'][0]['tags']['host_ip'])
+        self.assertEqual('?var-host=${host}&x=$host', result['links'][0]['url'])
+        self.assertNotIn('client_host', str(result))
 
     def test_rejects_other_dashboard(self):
         with self.assertRaisesRegex(ValueError, 'NaviSched'):

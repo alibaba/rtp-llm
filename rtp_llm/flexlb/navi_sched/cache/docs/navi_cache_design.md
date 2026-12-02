@@ -22,7 +22,7 @@ KMonitor 使用已有原生机制；没有额外采集线程池或网络客户�
 - 客户端／读取成功 QPS、读取成功 Chunk 数、读取成功 Key 总大小：`client_read_success_qps`、`client_read_success_chunks`、`client_read_success_bytes`。每次成功取得经过内容 hash 和链关系校验的非空前缀都统计，包含换机读取、重复读取和 append 的初始已有前缀加载；不要求进程重启，也不按首次恢复去重。chunk 数与字节数是本次交付前缀，不能包含损坏或缺失块之后的尾部。
 - 客户端／回收 Key 请求 QPS：`client_operation_qps` 的 `operation=3`，`status=0` 表示观察到 generation 并完成删除，`1` 表示未发现 generation，`100` 表示失败。服务端／回收记录与淘汰记录 QPS：`reclaim_qps` 的 `reason=delete/eviction`，`record_type=chunk/metadata`；字节吞吐使用 `reclaimed_bytes_per_second`。记录真正释放时由 autil deleter 通知；重复 erase、幂等写入、元数据替换和进程关闭不计为容量淘汰。`session_failed` 与 `quota_expired` 单独区分未提交 quota 清理。
 
-大盘继续使用原有 10 个变量，不添加 cache 专用变量。App 支持多选，容器角色 All 必须匹配 worker。H3 与存储服务的真实 Hippo App 不同，当前查看两端需要 App All 或同时选择两个 App；按缓存服务自动关联客户端仍待实现，不能声称已自动完成。所有容量和吞吐汇总使用 OpenTSDB `filters` 明确 `groupBy=false`，仅操作、状态、回收原因等可读维度参与分组；固定 20 秒采样窗口，避免不同节点错开的状态上报被当成同一瞬时集群总量。版本 122 已发布该查询修正并保留其他会话新增的网络面板。实际数据源插件验证返回两条不同名称的集群容量曲线，预算 1150 GiB；不能只用独立 API 查询代替浏览器的数据源转换验收。新增原生指标已通过本地及 133 测试，服务端 60634482 镜像已完成 DADI 转换并提交 Whale 发布，仍需完成实际进程与客户端升级验收。
+大盘复用原有变量，全页删除 client_host 并统一使用 host，共保留 9 个变量，不添加 cache 专用变量。App 支持多选，容器角色 All 必须匹配 worker。H3 与存储服务的真实 Hippo App 不同，当前查看两端需要 App All 或同时选择两个 App；按缓存服务自动关联客户端仍待实现，不能声称已自动完成。所有容量和吞吐汇总使用 OpenTSDB `filters` 明确 `groupBy=false`，仅操作、状态、回收原因等可读维度参与分组；空闲 QPS 计数器初始化为零；没有真实采样的延迟和大小保持缺失，不能伪造零值。监控上报失败不改变缓存读写结果。固定 20 秒采样窗口，避免不同节点错开的状态上报被当成同一瞬时集群总量。版本 122 已发布该查询修正并保留其他会话新增的网络面板。实际数据源插件验证返回两条不同名称的集群容量曲线，预算 1150 GiB；不能只用独立 API 查询代替浏览器的数据源转换验收。新增原生指标已通过本地及 133 测试，服务端 60634482 镜像已完成 DADI 转换并提交 Whale 发布，仍需完成实际进程与客户端升级验收。
 
 当前部署为 HA3 / flink-search-porsche，NA61 单部署、10 台 × 16 CPU / 120 GiB，每台预留至少 5 GiB。服务发布由 Whale/Carbon 管理。
 

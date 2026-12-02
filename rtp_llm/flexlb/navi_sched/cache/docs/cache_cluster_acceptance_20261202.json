@@ -1,7 +1,7 @@
 {
   "schema": "navisched-cache-cluster-acceptance/v2",
   "status": "IN_PROGRESS",
-  "updated_at_unix": 1796203866,
+  "updated_at_unix": 1796204574,
   "requirements": {
     "site": "na61",
     "same_site_as_h3": true,
@@ -2953,8 +2953,8 @@
     "checkpoint_gc_grace_seconds": 30
   },
   "current_cache_observability": {
-    "dashboard_version": 123,
-    "shared_variables": 10,
+    "dashboard_version": 124,
+    "shared_variables": 9,
     "new_cache_variables": 0,
     "app_multi_select": true,
     "container_role_all": "*",
@@ -3177,6 +3177,163 @@
       "native_build_directory": "build-1796203696260983219",
       "packaged_python_tests_passed": true,
       "wheel_sha256": "3743e56c8580a180ac3721df10032bb440fc66525ef4548e52d7d5a0e80edbd4"
+    },
+    "removed_variable": "client_host",
+    "unified_host_datasource_checks": {
+      "unified_host_verified": true,
+      "status": "PASS",
+      "dashboard_version": 124,
+      "host_count": 10,
+      "checks": {
+        "all": {
+          "names": [
+            "可用预算",
+            "剩余容量"
+          ],
+          "series": [
+            {
+              "metric": "navi_sched.cache.budget_bytes",
+              "tags": {},
+              "points": 16,
+              "last": 1234803097600
+            },
+            {
+              "metric": "navi_sched.cache.remaining_bytes",
+              "tags": {},
+              "points": 16,
+              "last": 1197121888204
+            }
+          ]
+        },
+        "single": {
+          "names": [
+            "可用预算",
+            "剩余容量"
+          ],
+          "series": [
+            {
+              "metric": "navi_sched.cache.budget_bytes",
+              "tags": {},
+              "points": 16,
+              "last": 123480309760
+            },
+            {
+              "metric": "navi_sched.cache.remaining_bytes",
+              "tags": {},
+              "points": 16,
+              "last": 119706295990
+            }
+          ]
+        },
+        "multi": {
+          "names": [
+            "可用预算",
+            "剩余容量"
+          ],
+          "series": [
+            {
+              "metric": "navi_sched.cache.budget_bytes",
+              "tags": {},
+              "points": 16,
+              "last": 246960619520
+            },
+            {
+              "metric": "navi_sched.cache.remaining_bytes",
+              "tags": {},
+              "points": 16,
+              "last": 239505343566
+            }
+          ]
+        },
+        "container_ip": {
+          "names": [
+            "可用预算",
+            "剩余容量"
+          ],
+          "series": [
+            {
+              "metric": "navi_sched.cache.budget_bytes",
+              "tags": {},
+              "points": 16,
+              "last": 123480309760
+            },
+            {
+              "metric": "navi_sched.cache.remaining_bytes",
+              "tags": {},
+              "points": 16,
+              "last": 119706295990
+            }
+          ]
+        },
+        "wildcard": {
+          "names": [
+            "可用预算",
+            "剩余容量"
+          ],
+          "series": [
+            {
+              "metric": "navi_sched.cache.budget_bytes",
+              "tags": {},
+              "points": 16,
+              "last": 1234803097600
+            },
+            {
+              "metric": "navi_sched.cache.remaining_bytes",
+              "tags": {},
+              "points": 16,
+              "last": 1197121888204
+            }
+          ]
+        },
+        "wrong_app": {
+          "names": [],
+          "series": []
+        },
+        "client": {
+          "names": [
+            "Chunk 写入 QPS"
+          ],
+          "series": [
+            {
+              "metric": "navi_sched.cache.operation_qps",
+              "tags": {
+                "operation": "0",
+                "status": "0"
+              },
+              "points": 16,
+              "last": 0
+            }
+          ]
+        },
+        "client_wrong_master_role": {
+          "names": [],
+          "series": []
+        },
+        "client_and_server_apps": {
+          "names": [
+            "Chunk 写入 QPS"
+          ],
+          "series": [
+            {
+              "metric": "navi_sched.cache.operation_qps",
+              "tags": {
+                "operation": "0",
+                "status": "0"
+              },
+              "points": 16,
+              "last": 0
+            }
+          ]
+        }
+      }
+    },
+    "final_metrics_validation": {
+      "native_build_directory": "build-1796204207101968845",
+      "native_tests_passed": 19,
+      "packaged_python_tests_passed": true,
+      "wheel_sha256": "396c88d0c409d3b573b3fa5353367ad8756c08d022b0a17b9d82953c80312539",
+      "idle_qps_seeded_with_zero": true,
+      "telemetry_failure_preserves_io": true
     }
   },
   "current_h3_final_image_conversion": {

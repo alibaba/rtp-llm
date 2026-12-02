@@ -63,6 +63,40 @@ kmonitor::MetricsReporterPtr createMetrics(const std::string &role) {
     // Share NaviSched's application-discovery metric. STATUS retains the tag
     // series while an idle process is running, without a new timer or thread.
     reporter->report(1, "role.alive", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
+    // Register counters with zero so idle and never-failed paths show zero QPS.
+    // Durations and sizes remain absent until there is an actual sample.
+    for (uint32_t action : {0, 1, 2, 3, 4, 5}) {
+        for (uint32_t status : {0, 1, 2, 3, 4, 100}) {
+            const kmonitor::MetricsTags operationTags(std::map<std::string, std::string>{
+                {"operation", std::to_string(action)}, {"status", std::to_string(status)}});
+            reporter->report(0, "cache.operation_qps", kmonitor::MetricType::QPS, &operationTags, kmonitor::MetricLevel::FATAL);
+            if (status == 0) {
+                reporter->report(0, "cache.payload_bytes_per_second", kmonitor::MetricType::QPS, &operationTags, kmonitor::MetricLevel::FATAL);
+            } else {
+                reporter->report(0, "cache.failure_qps", kmonitor::MetricType::QPS, &operationTags, kmonitor::MetricLevel::FATAL);
+            }
+            if (role == "cache_client" && (action == 0 || action == 2 || action == 3)
+                && (status == 0 || status == 1 || status == 100)) {
+                reporter->report(0, "cache.client_operation_qps", kmonitor::MetricType::QPS, &operationTags, kmonitor::MetricLevel::FATAL);
+                if (status == 0) {
+                    reporter->report(0, "cache.client_payload_bytes_per_second", kmonitor::MetricType::QPS, &operationTags, kmonitor::MetricLevel::FATAL);
+                }
+            }
+        }
+    }
+    if (role == "cache_client") {
+        for (const auto *name : {"cache.client_read_success_qps", "cache.client_new_key_qps"}) {
+            reporter->report(0, name, kmonitor::MetricType::QPS, nullptr, kmonitor::MetricLevel::FATAL);
+        }
+    } else {
+        for (const auto *reason : {"delete", "eviction", "quota_expired", "session_failed"}) {
+            for (const auto *type : {"chunk", "metadata"}) {
+                const kmonitor::MetricsTags removalTags(std::map<std::string, std::string>{{"reason", reason}, {"record_type", type}});
+                reporter->report(0, "cache.reclaim_qps", kmonitor::MetricType::QPS, &removalTags, kmonitor::MetricLevel::FATAL);
+                reporter->report(0, "cache.reclaimed_bytes_per_second", kmonitor::MetricType::QPS, &removalTags, kmonitor::MetricLevel::FATAL);
+            }
+        }
+    }
     return reporter;
 }
 

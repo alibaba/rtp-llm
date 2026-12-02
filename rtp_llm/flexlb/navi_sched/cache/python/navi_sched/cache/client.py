@@ -33,9 +33,9 @@ class NaviSchedCacheClient:
         self._runtime = core._Runtime()
         self._runtime.start("navi_sched_cache_client", "navi_sched.cache.client",
                             runtime_config(config), 0)
-        self._report_client_operation = self._runtime.report_client_operation
-        self._report_client_keys = self._runtime.report_client_keys
-        self._report_client_read_success = self._runtime.report_client_read_success
+        self._report_client_operation = self._best_effort(self._runtime.report_client_operation)
+        self._report_client_keys = self._best_effort(self._runtime.report_client_keys)
+        self._report_client_read_success = self._best_effort(self._runtime.report_client_read_success)
         self._written_keys = {}
         self._written_bytes = 0
         self._positions = {}
@@ -46,6 +46,16 @@ class NaviSchedCacheClient:
         self._closed = False
         self._runtime.nodes(config.server_biz)
         self._report_client_keys(0, 0, 0, False)
+
+    @staticmethod
+    def _best_effort(report):
+        def wrapped(*values):
+            try:
+                report(*values)
+            except Exception:
+                # Telemetry must not change append acknowledgements or verified reads.
+                pass
+        return wrapped
 
     def _nodes(self):
         if self._closed:

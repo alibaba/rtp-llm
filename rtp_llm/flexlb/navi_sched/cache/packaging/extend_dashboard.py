@@ -3,6 +3,7 @@
 import argparse
 import copy
 import json
+import re
 from pathlib import Path
 
 
@@ -144,15 +145,32 @@ def configure_cache_observability(original):
     return dashboard
 
 
+def unify_host_selector(original):
+    """Use the existing Host selector throughout the entire dashboard."""
+    def replace(value):
+        if isinstance(value, str):
+            value = value.replace("[[client_host]]", "[[host]]").replace("${client_host}", "${host}")
+            return re.sub(r"\$client_host\b", "$host", value)
+        if isinstance(value, list):
+            return [replace(v) for v in value]
+        if isinstance(value, dict):
+            return {key: replace(v) for key, v in value.items()}
+        return value
+    dashboard = replace(original)
+    variables = dashboard.setdefault("templating", {}).setdefault("list", [])
+    variables[:] = [v for v in variables if v["name"] != "client_host"]
+    return dashboard
+
+
 def configure_cache_filters(original):
     """Bind cache panels to existing NaviSched selectors without adding variables."""
-    dashboard = configure_cache_observability(original)
+    dashboard = configure_cache_observability(unify_host_selector(original))
     if dashboard.get("uid") != "navi-sched-online":
         raise ValueError("expected the NaviSched dashboard")
     variables = dashboard.setdefault("templating", {}).setdefault("list", [])
     variables[:] = [v for v in variables if not v["name"].startswith(("cache_server_", "cache_client_"))]
     shared = {v["name"]: v for v in variables}
-    required = {"app", "master_deployment", "client_deployment", "host", "client_host",
+    required = {"app", "master_deployment", "client_deployment", "host",
                 "master_pod_role", "master_pod_ip"}
     if required - shared.keys():
         raise ValueError("missing shared NaviSched selectors: " + ", ".join(sorted(required - shared.keys())))
@@ -161,8 +179,7 @@ def configure_cache_filters(original):
     for name, tag, scopes in [
             ("master_deployment", "deployment_name", "hippo_app=[[app]]"),
             ("client_deployment", "deployment_name", "hippo_app=[[app]]"),
-            ("host", "host_ip", "hippo_app=[[app]]"),
-            ("client_host", "host_ip", "hippo_app=[[app]],deployment_name=[[client_deployment]]")]:
+            ("host", "host_ip", "hippo_app=[[app]]")]:
         query = "suggest_tagv(navi_sched.role.alive," + tag + "," + scopes + ")(5m-ago)(default)"
         shared[name]["query"] = query
         shared[name]["definition"] = query
@@ -185,7 +202,7 @@ def configure_cache_filters(original):
                     continue
                 tags = {"role": role, "hippo_app": "[[app]]",
                         "deployment_name": "[[master_deployment]]" if role == "cache_server" else "[[client_deployment]]",
-                        "host_ip": "[[host]]" if role == "cache_server" else "[[client_host]]",
+                        "host_ip": "[[host]]",
                         "hippo_role": "[[master_pod_role]]", "container_ip": "[[master_pod_ip]]"}
                 fixed = target.get("cache_fixed_tags")
                 if fixed is not None:

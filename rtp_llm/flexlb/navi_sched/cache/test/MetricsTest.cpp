@@ -108,6 +108,14 @@ TEST_F(CacheRuntimeMetricsTest, SharedApplicationIndexKeepsIdentityWhileIdle) {
             {"host_ip", "10.0.0.2"}, {"container_ip", "10.0.0.2"}, {"role", name}});
         ASSERT_EQ(expected.Hashcode(), reporter->_tags.Hashcode());
         kmonitor::MetricsTestUtil::checkMetricWithValue(reporter.get(), "navi_sched.role.alive", nullptr, 1);
+        const kmonitor::MetricsTags idleWriteTags(std::map<std::string, std::string>{{"operation", "0"}, {"status", "0"}});
+        kmonitor::MetricsTestUtil::checkMetricWithValue(reporter.get(), "navi_sched.cache.operation_qps", &idleWriteTags, 0);
+        if (std::string(name) == "cache_client") {
+            kmonitor::MetricsTestUtil::checkMetricWithValue(reporter.get(), "navi_sched.cache.client_read_success_qps", nullptr, 0);
+        } else {
+            const kmonitor::MetricsTags idleEvictionTags(std::map<std::string, std::string>{{"reason", "eviction"}, {"record_type", "chunk"}});
+            kmonitor::MetricsTestUtil::checkMetricWithValue(reporter.get(), "navi_sched.cache.reclaim_qps", &idleEvictionTags, 0);
+        }
         kmonitor::MetricsData *data = nullptr;
         kmonitor::MetricsTestUtil::getMetricsData(reporter.get(), "navi_sched.role.alive", data);
         ASSERT_NE(nullptr, data);

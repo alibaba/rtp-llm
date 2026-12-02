@@ -238,6 +238,19 @@ class MemorySpecTest(unittest.TestCase):
 
 
 class NativeClusterTest(unittest.TestCase):
+    def test_metric_report_failure_preserves_successful_append_read_and_delete(self):
+        key = _key("metric-failure")
+        def fail(*args):
+            raise RuntimeError("metric sink failure")
+        with NaviSchedCacheClient(self.config()) as client:
+            client._report_client_operation = client._best_effort(fail)
+            client._report_client_keys = client._best_effort(fail)
+            client._report_client_read_success = client._best_effort(fail)
+            self.assertEqual(3, client.append(key, b"abc"))
+            self.assertEqual(b"abc", client.get(key))
+            client.delete(key)
+            self.assertIsNone(client.get(key))
+
     def test_every_successful_read_reports_verified_chunk_count_and_bytes(self):
         key = _key("recovery-metrics")
         with NaviSchedCacheClient(self.config()) as writer:
