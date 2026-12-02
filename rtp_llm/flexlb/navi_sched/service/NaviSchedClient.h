@@ -119,7 +119,7 @@ private:
 
 private:
     std::string _defaultMasterBizName;
-    NaviSchedRuntimeConfig _clientConfig;
+    NaviSchedClientConfig _clientConfig;
     std::string _localAgentBizName;
     std::string _localAgentAddress;
     bool _enableAgentForward = false;
