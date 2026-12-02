@@ -185,9 +185,10 @@ struct RequestState {
             if (!workflow && !cancelled) {
                 cache.event(request, success ? BTC_EVENT_READY : BTC_EVENT_RECOMPUTE, tokens);
             }
-            completed = true;
         }
         if (workflow) workflow->resolved(tokens / cache.key_tokens, success);
+        // Reuse of this request id must follow publication of its terminal event.
+        completed = true;
     }
 
     void releaseRefs() {

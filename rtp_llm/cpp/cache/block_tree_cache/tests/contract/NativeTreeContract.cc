@@ -247,7 +247,7 @@ void deferred_match_reports_device_pages_and_closes_its_context() {
     context->onDone([&](ErrorInfo error) { check(!error.ok(), "shutdown cancels pending work"); ++terminal; });
     cache.shutdownLoads();
     context->waitDone();
-    check(context->done() && !context->success() && terminal == 1 && !context->abortPending() && waiting.expired(),
+    check(context->done() && !context->planReady() && !context->success() && terminal == 1 && !context->abortPending() && waiting.expired(),
           "the request has one terminal result across shutdown and cancellation");
 }
 

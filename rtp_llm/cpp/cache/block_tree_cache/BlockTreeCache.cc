@@ -370,7 +370,7 @@ void HostMatchContext::attach(std::shared_ptr<HostMatchRead> read, bool allow_pr
 
 bool HostMatchContext::planReady() const {
     std::lock_guard lock(submission_mutex_);
-    return !read_ || !read_->pending(allow_preview_);
+    return !done() && (!read_ || !read_->pending(allow_preview_));
 }
 
 std::optional<StagedHostAdmission> HostMatchContext::plan(BlockTreeCache& cache, bool local_only) {

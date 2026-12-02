@@ -149,7 +149,7 @@ bool LoadAsyncContext::hostTransfersSucceeded() const {
 }
 
 bool LoadAsyncContext::planReady() const {
-    return !need_backend_match_ || backend_plan_ready_.load(std::memory_order_acquire);
+    return !done() && (!need_backend_match_ || backend_plan_ready_.load(std::memory_order_acquire));
 }
 
 bool LoadAsyncContext::needBackendMatch() const {
