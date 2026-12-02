@@ -533,6 +533,7 @@ class V41KernelJitWarmupTest(unittest.TestCase):
             "_release_cuda_cache",
             "warmup_prefill_cp_metadata_jit",
             "warmup_dense_gemm_jit",
+            "warmup_bf16_mega_gate_jit",
         ):
             calls[name] = self.stack.enter_context(
                 mock.patch.object(warmup.common, name)
@@ -610,6 +611,9 @@ class V41KernelJitWarmupTest(unittest.TestCase):
         calls["warmup_v41_shared_expert_jit"].assert_called_with(
             model, max_m=131080, device=torch.device("cuda:0")
         )
+        calls["warmup_bf16_mega_gate_jit"].assert_called_with(
+            model, max_m=131080, device=torch.device("cuda:0")
+        )
         self.assertEqual(
             calls["warmup_dense_gemm_jit"].call_args.args, (calls["legacy_shapes"],)
         )
@@ -649,6 +653,7 @@ class V41KernelJitWarmupTest(unittest.TestCase):
             "warmup_v41_shared_expert_jit",
             "warmup_v41_engram_jit",
             "warmup_v41_mega_jit",
+            "warmup_bf16_mega_gate_jit",
             "hc",
             "attention",
         ):
@@ -960,6 +965,7 @@ class V41KernelJitWarmupTest(unittest.TestCase):
             "warmup_v41_dense_jit",
             "warmup_v41_shared_expert_jit",
             "warmup_v41_mega_jit",
+            "warmup_bf16_mega_gate_jit",
             "hc",
             "query",
         ):

@@ -5,7 +5,6 @@ twice — once for Attention and once for MoE FFN.
 """
 
 import logging
-import os
 from contextlib import nullcontext
 from typing import Callable, Dict, Optional, Tuple
 
@@ -13,6 +12,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from rtp_llm.models_py.distributed import collective_torch
 from rtp_llm.models_py.modules import RMSNorm
 from rtp_llm.models_py.modules.dsv41.fp8.attention import (
     AttentionFP8,
@@ -43,6 +43,8 @@ def _has_v41_attention(attn):
 
 
 class Block(nn.Module):
+    _cp_sync_after_attn_done: bool = False
+    _cp_sync_after_attn_enabled: bool = False
 
     def __init__(
         self,
@@ -150,6 +152,7 @@ class Block(nn.Module):
             **attn_extra,
         )
         self._cp_sync_after_attn_done = False
+        self._cp_sync_after_attn_enabled = False
         if commit_only:
             # The prefill DSpARK worker only projects target features into the
             # draft SWA pools.  It never executes residual/mHC or MoE, so do
@@ -227,9 +230,9 @@ class Block(nn.Module):
         self._prefill_fast_hc_impls_cached = self._resolve_prefill_fast_hc_impls()
 
     def _sync_after_first_cp_prefill_attention(self) -> None:
-        if self._cp_sync_after_attn_done:
+        if self._cp_sync_after_attn_done or not self._cp_sync_after_attn_enabled:
             return
-        if os.environ.get("DSV4_CP_SYNC_AFTER_ATTN_ONCE", "0") == "0":
+        if self.ffn is None:
             return
         try:
             strategy_name = self.ffn._strategy.name
@@ -243,15 +246,20 @@ class Block(nn.Module):
         import torch.distributed as dist
 
         if not (
-            dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+            dist.is_available()
+            and dist.is_initialized()
+            and collective_torch._initialized
         ):
+            return
+        tp_group = collective_torch._get_group(collective_torch.Group.TP)
+        if tp_group is None or dist.get_world_size(tp_group) <= 1:
             return
 
         torch.cuda.synchronize()
         try:
-            dist.barrier(device_ids=[torch.cuda.current_device()])
+            dist.barrier(group=tp_group, device_ids=[torch.cuda.current_device()])
         except TypeError:
-            dist.barrier()
+            dist.barrier(group=tp_group)
         self._cp_sync_after_attn_done = True
         logging.info(
             "[DeepSeekV4Block] CP first-prefill sync after attention done layer=%d",

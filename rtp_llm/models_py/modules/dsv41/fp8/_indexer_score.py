@@ -25,10 +25,8 @@ Caller is responsible for FP8 quantizing Q via
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Optional
 
 import torch
 
@@ -193,15 +191,17 @@ def fp8_fp4_mqa_indexer_score(
     )
 
 
-_sched_cache: Optional[torch.Tensor] = None
-_num_sms_cache: int = 0
+_num_sms_cache: dict[int, int] = {}
 
 
 def _get_num_sms(device: torch.device) -> int:
-    global _num_sms_cache
-    if _num_sms_cache == 0:
-        _num_sms_cache = torch.cuda.get_device_properties(device).multi_processor_count
-    return _num_sms_cache
+    idx = torch.device(device).index
+    dev_idx = idx if idx is not None else torch.cuda.current_device()
+    if dev_idx not in _num_sms_cache:
+        _num_sms_cache[dev_idx] = torch.cuda.get_device_properties(
+            dev_idx
+        ).multi_processor_count
+    return _num_sms_cache[dev_idx]
 
 
 # ---------------------------------------------------------------------------

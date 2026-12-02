@@ -284,6 +284,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
             # tables; no host metadata values are consumed during replay.
             cuda_graph_uses_device_metadata=True,
             cuda_graph_preparation_in_graph=True,
+            requires_host_attention_inputs=lambda: False,
         )
 
     def _load_extra_weights(self, weights: ModelWeights) -> None:
