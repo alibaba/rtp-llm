@@ -95,9 +95,9 @@ ROLE_TYPE=VIT HIP_VISIBLE_DEVICES=4 python -m rtp_llm.start_server \
   --vit_cpp_streams 2 --mm_preprocess_max_workers 2
 ```
 
-The MI308X ROCm release wheel includes the external-weight, dynamic image graph, runner bridge
-and preprocessing extension for Qwen3.8-Flash-Next-PTPC-FP8 on the validated
-MI308X runtime. The worker matches the checkpoint configuration, ATOM tower
+An MI308X ROCm deployment can include the external-weight, dynamic image
+graph, runner bridge and preprocessing extension for Qwen3.8-Flash-Next-PTPC-FP8.
+The worker matches the checkpoint configuration, ATOM tower
 class, dtype, GPU target and framework build versions. A matching deployment
 needs no artifact paths, compiler or writable Torch extension cache for ViT.
 With no stream count configured it uses one native lane. Set
@@ -106,30 +106,32 @@ scheduler. Without a matching bundle the default is the standard scheduler.
 Explicit model and bridge paths together with a positive stream count still
 override discovery.
 
-Build the ROCm wheel on a local MI308X with the serving versions of ROCm,
-PyTorch, torchvision, ATOM and AITER installed:
+After installing the ROCm wheel and the serving versions of PyTorch,
+torchvision, ATOM and AITER, run the installed release script on MI308X:
 
 ```bash
-bazelisk build --config=rocm -c opt //rtp_llm:rtp_llm
+python=/opt/conda310/bin/python
+native_vit=$("$python" -I -c 'from pathlib import Path; import rtp_llm; print(Path(rtp_llm.__file__).parent / "multimodal" / "native_vit")')
+bash "$native_vit/build_release_bundle.sh" "$python"
 ```
 
-The ViT build reads the checked-in
+The ViT build reads the packaged
 `rtp_llm/multimodal/native_vit/configs/qwen38_flash_next_ptpc_fp8/config.json`
 and builds with temporary BF16 tensors. Checkpoint weights are loaded by the
-serving model at runtime. Set `RTP_VIT_RELEASE_PYTHON` to use a release Python
-other than `/opt/conda310/bin/python`.
+serving model at runtime.
 
-The wheel target packages the graph, its weight manifest, the runner bridge
-and the preprocessing extension from the Bazel output directory. The MI308X
-bundle is specific to the default ROCm wheel for gfx942. To add a new vision
-architecture, add a compatible export and forward adapter and validate it
-against the serving tower before adding its bundle.
+The release script installs the graph, its weight manifest, the runner bridge
+and the preprocessing extension under the package's
+`multimodal/native_vit/precompiled/qwen38_flash_next_mi308x/` directory.
+The wheel build packages the config and source files used by this step.
+To add a new vision architecture, add a compatible export and forward adapter
+and validate it against the serving tower before adding its bundle.
 
 ### JPEG support when building outside the ROCm images
 
-The image build supplies a JPEG-enabled torchvision. For a standalone Bazel
-build, install a compatible JPEG-enabled torchvision in the Python environment
-used by `RTP_VIT_RELEASE_PYTHON` and by the serving process. The RTP-LLM wheel
+The image build supplies a JPEG-enabled torchvision. For a standalone
+deployment, install a compatible JPEG-enabled torchvision in the Python
+environment used by the release script and the serving process. The RTP-LLM wheel
 contains the C++ resize implementation. When torchvision lacks libjpeg support,
 the native worker logs a warning on its first JPEG fallback and the Python
 preprocessor handles those images.

@@ -1,24 +1,34 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-source "${1:?Bazel release environment file is required}"
-model_config=${2:?Bazel model config is required}
-destination=${3:?Bazel bundle output directory is required}
-release_python=${RTP_VIT_RELEASE_PYTHON:-/opt/conda310/bin/python}
+if (( $# > 1 )); then
+    printf 'Usage: bash build_release_bundle.sh [PYTHON]\n' >&2
+    exit 2
+fi
+release_python=$(command -v -- "${1:-python3}")
 
 scratch=$(mktemp -d)
 trap 'rm -r -- "$scratch"' EXIT
 export HOME="$scratch"
-export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
-export PYTHONPATH="$PWD"
 # TorchInductor also asks for a login name on numeric-UID build containers.
 export LOGNAME="${LOGNAME:-${USER:-$(id -u)}}"
 export PATH="$(dirname -- "$release_python"):$PATH"
 export TORCHINDUCTOR_CACHE_DIR="$scratch/inductor"
 export TORCH_EXTENSIONS_DIR="$scratch/extensions"
+export AITER_JIT_DIR="$scratch/aiter"
 
-"$release_python" -m rtp_llm.multimodal.native_vit.precompile \
-    --model-config "$model_config" --output "$scratch/bundle"
+aiter_jit=$("$release_python" -I -B -c '
+from importlib.util import find_spec
+from pathlib import Path
 
-mkdir -p -- "$destination"
-cp -p -- "$scratch/bundle/"* "$destination/"
+spec = find_spec("aiter")
+if spec is None:
+    raise SystemExit("The ViT release build requires AITER in the installed runtime")
+print(Path(spec.origin).parent / "jit")
+')
+mkdir -p -- "$AITER_JIT_DIR"
+for module in "$aiter_jit"/*.so; do
+    [[ -f "$module" ]] && ln -s -- "$module" "$AITER_JIT_DIR/"
+done
+
+"$release_python" -I -B -m rtp_llm.multimodal.native_vit.precompile --install
