@@ -4123,5 +4123,166 @@
       }
     ],
     "scope": "One controlled run. No production VIP membership changes."
+  },
+  "h3_full_job_recovery_loads": {
+    "job": 6255595,
+    "timestamp": "2026-12-02T22:27:11.295017+08:00",
+    "stage_log_search_exhausted": true,
+    "matching_stage_rows_returned": 6,
+    "distinct_state_loaded_lines": 6,
+    "event_time_utc_range": [
+      "2026-12-02 11:14:29",
+      "2026-12-02 12:10:31"
+    ],
+    "distinct_lineages": 5,
+    "self_reported_hostname_suffix": {
+      "nt205": {
+        "n": 2,
+        "min_s": 15.98,
+        "median_s": 17.216,
+        "max_s": 18.452
+      },
+      "na130": {
+        "n": 3,
+        "min_s": 16.812,
+        "median_s": 21.331,
+        "max_s": 21.375
+      },
+      "no_site_suffix": {
+        "n": 1,
+        "min_s": 18.198,
+        "median_s": 18.198,
+        "max_s": 18.198
+      }
+    },
+    "by_worker_site": {
+      "unknown": {
+        "n": 6,
+        "min_s": 15.98,
+        "median_s": 18.325,
+        "max_s": 21.375
+      }
+    }
+  },
+  "short_lived_writer_2104": {
+    "original_cloud_job": 6258698,
+    "original_cloud_observation": "Known successful writes followed by writer close before sampling produced only zero write QPS. A separate reader stayed alive for 180 seconds.",
+    "cloud_job": {
+      "workflow": 6259153,
+      "job": 6259158,
+      "image_id": 2104,
+      "app": "omega-ai-1221325-6259158-20261202223007",
+      "omega_status": "SUCCESS",
+      "idle_start_epoch_s": 1796222625,
+      "peak": {
+        "写入失败 QPS": 0,
+        "读取失败 QPS": 0,
+        "写入 QPS": 0.11764705882352941,
+        "读取成功 QPS": 0.058823529411764705,
+        "新增写入 Key QPS": 0.058823529411764705,
+        "有效写入吞吐": 1863.1176470588234,
+        "写入端到端延迟": 2.212114632
+      },
+      "verified_idle_buckets": {
+        "写入失败 QPS": 8,
+        "读取失败 QPS": 8,
+        "写入 QPS": 8,
+        "读取成功 QPS": 8
+      }
+    },
+    "spi": [
+      {
+        "event": "checkpoint_spi_preflight",
+        "status": "PASS",
+        "idle_seconds_observed": 180.0,
+        "native_tensor_io": true,
+        "cold_session_cleanup_verified": true,
+        "bytes_verified": 25600,
+        "tensors_verified": 2
+      }
+    ],
+    "host_filter_series_counts": {
+      "all": 1,
+      "worker": 1,
+      "both": 1,
+      "wrong_host": 0,
+      "wrong_app": 0
+    },
+    "native_regression": {
+      "old": {
+        "exit_code": 3,
+        "assertion_failed": true,
+        "regression_lines": [
+          "[  FAILED  ] CacheRuntimeMetricsTest.CompletedWriterIsVisibleAtNextCollection",
+          "FAILED  CacheRuntimeMetricsTest.CompletedWriterIsVisibleAtNextCollection (0.0s)"
+        ]
+      },
+      "final-native": {
+        "exit_code": 0,
+        "assertion_failed": false,
+        "regression_lines": [
+          "PASSED  CacheRuntimeMetricsTest.ClosedWritersRemainObservableThroughTheNextSample (0.0s)"
+        ]
+      },
+      "reverse-old": {
+        "exit_code": 3,
+        "assertion_failed": true,
+        "regression_lines": [
+          "[  FAILED  ] CacheRuntimeMetricsTest.CompletedWriterIsVisibleAtNextCollection",
+          "FAILED  CacheRuntimeMetricsTest.CompletedWriterIsVisibleAtNextCollection (0.0s)"
+        ]
+      },
+      "reverse-fixed": {
+        "exit_code": 0,
+        "assertion_failed": false,
+        "regression_lines": [
+          "PASSED  CacheRuntimeMetricsTest.ClosedWritersRemainObservableThroughTheNextSample (0.0s)"
+        ]
+      }
+    },
+    "images": {
+      "cpu": {
+        "source": "8b8c309228967bd15f64968902074d63d61f0310",
+        "wheel_sha256": "58c94e798585e3a9843fc8169a0b729d57f33c19b9df063747c67f8ff1041f7c",
+        "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:5ecfa12fbbd8b6bc543c88ef10818a6917d95224b1088fa8e531198a7117f35e"
+      },
+      "worker": {
+        "source": "8b8c309228967bd15f64968902074d63d61f0310",
+        "wheel_sha256": "58c94e798585e3a9843fc8169a0b729d57f33c19b9df063747c67f8ff1041f7c",
+        "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache_h3@sha256:734db2b70c31032bfe5ba10f4a313094e6705ae70c67ed314c4757458c927ecc",
+        "online_bootstrap_preserved": true,
+        "base_environment_and_entrypoint_preserved": true
+      }
+    },
+    "omega_conversion": {
+      "job": 154556144,
+      "run": 96999758,
+      "omega_image_center_id": 2104,
+      "accelerated_tag": "hub.docker.alibaba-inc.com/aone-base/aios-docker-hub-online_52682:h3_navicache_metrics_20261202_r7_20261202221736_accelerated",
+      "status": "SUCCESS"
+    },
+    "cpu_conversion": {
+      "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:df348226f63cdbea8591141d528440f431bad234f1a2d2dd12665bdc42302d74",
+      "conversion_run": 96996870,
+      "input_image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache:8b8c30922896_client_events_cpu",
+      "tag": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache:8b8c30922896_client_events_cpu_accelerated",
+      "source_commit": "8b8c309228967bd15f64968902074d63d61f0310"
+    },
+    "cloud_runtime": {
+      "declared_image_tag": "h3_navicache_metrics_20261202_r7_20261202221736",
+      "image_digest": "sha256:8b0f5d0cc737346d45d31c3354466be73775a784dc9560d87f959aa92de6a3e8"
+    },
+    "future_business_template": {
+      "phase": "verified",
+      "template": 1217262,
+      "workflow": 1217263,
+      "image_id": 2104,
+      "source": "f51ff6af30b3b079a4e009c750389969a12105b0",
+      "requested_workers": 1500,
+      "original_parameters_preserved": true,
+      "started_full_instance": false
+    },
+    "full_instance_6255595_image_center": 2098,
+    "live_storage_rollout": false
   }
 }
