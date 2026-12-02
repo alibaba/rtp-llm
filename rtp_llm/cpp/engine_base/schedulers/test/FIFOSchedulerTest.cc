@@ -1896,10 +1896,11 @@ TEST_F(FIFOSchedulerTest, testCaptureAdmissionSurvivesAsyncReadmission) {
                 ASSERT_TRUE(scheduler->enqueue(peer).ok());
             }
             ASSERT_TRUE(context->settle(true));
-            // Ordinary completion rejoins WAITING behind the peer; a prepared
-            // explicit group retains its boundary ahead of its residual peer.
-            auto first = path == 2 ? loaded : peer;
-            auto second = path == 2 ? peer : loaded;
+            // FIFOScheduler prioritizes completed loads ahead of un-admitted waiters
+            // (and prepared explicit groups retain their boundary ahead of residual peers);
+            // PDFusionRatioScheduler keeps the base tail requeue behind the peer.
+            auto first  = path == 1 ? peer : loaded;
+            auto second = path == 1 ? loaded : peer;
             ASSERT_NO_FATAL_FAILURE(verifyOnlyScheduledStream(*scheduler, first));
             EXPECT_TRUE(required->hasHiddenStateCaptureReservation());
             EXPECT_FALSE(loaded->hasError());
@@ -2647,9 +2648,8 @@ TEST_F(FIFOSchedulerTest, testFIFOAsyncLoadAdmissionStillSelectsExecutionMode) {
     auto        load_context = setupPendingCacheLoad(cache_manager);
     PDSepConfig pd_sep_config;
     pd_sep_config.role_type = RoleType::PREFILL;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto generation = makeStream({1, 2}, model_config, runtime_config, resource_context, /*max_new_tokens=*/1);
     generation->generateConfig()->reuse_cache         = true;
@@ -2665,23 +2665,26 @@ TEST_F(FIFOSchedulerTest, testFIFOAsyncLoadAdmissionStillSelectsExecutionMode) {
     EXPECT_FALSE(prefill_only->hasEvent(StreamEvents::CanRun));
     EXPECT_EQ(prefill_only->curBlocksNum(), 0);
 
-    // Successful load admission owns the first round's mode, not the next round's queue order.
+    // Completed cache-loaded streams are prioritized ahead of un-admitted waiters while
+    // still re-entering normal execution-mode admission.
     ASSERT_TRUE(load_context->settle(true));
-    auto prefill = scheduler.schedule();
-    ASSERT_TRUE(prefill.ok());
-    ASSERT_EQ(prefill->streams.size(), 1);
-    EXPECT_EQ(prefill->streams.front(), prefill_only);
-    EXPECT_EQ(generation->getStatus(), StreamState::WAITING);
-    ASSERT_EQ(scheduler.waiting_streams_.size(), 1);
-    EXPECT_EQ(scheduler.waiting_streams_.front(), generation);
-
-    prefill_only->reportEvent(StreamEvents::GenerateDone);
     auto loaded = scheduler.schedule();
     ASSERT_TRUE(loaded.ok());
     ASSERT_EQ(loaded->streams.size(), 1);
     EXPECT_EQ(loaded->streams.front(), generation);
     EXPECT_EQ(generation->getStatus(), StreamState::RUNNING);
     EXPECT_FALSE(generation->hasError());
+    EXPECT_EQ(prefill_only->getStatus(), StreamState::WAITING);
+    ASSERT_EQ(scheduler.waiting_streams_.size(), 1);
+    EXPECT_EQ(scheduler.waiting_streams_.front(), prefill_only);
+
+    generation->reportEvent(StreamEvents::GenerateDone);
+    auto prefill = scheduler.schedule();
+    ASSERT_TRUE(prefill.ok());
+    ASSERT_EQ(prefill->streams.size(), 1);
+    EXPECT_EQ(prefill->streams.front(), prefill_only);
+    EXPECT_EQ(prefill_only->getStatus(), StreamState::RUNNING);
+    EXPECT_FALSE(prefill_only->hasError());
     EXPECT_EQ(scheduler.waitingStreamsSize(), 0);
 }
 

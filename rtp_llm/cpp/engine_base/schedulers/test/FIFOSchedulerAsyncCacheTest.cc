@@ -644,13 +644,13 @@ TEST_F(FIFOSchedulerAsyncCacheTest, testEvaluateLoadingCache_AllocatorPending_St
     EXPECT_EQ(free_calls_, 0);
 }
 
-TEST_F(FIFOSchedulerAsyncCacheTest, testScheduleOrdering_LoadDoneRejoinsWaitingTail) {
+TEST_F(FIFOSchedulerAsyncCacheTest, testScheduleOrdering_LoadDonePrioritizedAtWaitingHead) {
     auto scheduler        = createScheduler(/*max_generate_batch_size=*/1);
     auto completed_stream = createStream({1, 2}, /*reuse_cache=*/true);
-    auto older_waiter     = createStream({3, 4}, /*reuse_cache=*/false);
+    auto later_waiter     = createStream({3, 4}, /*reuse_cache=*/false);
     auto context          = makeControlledAllocatorContext();
     ASSERT_TRUE(scheduler->enqueue(completed_stream).ok());
-    ASSERT_TRUE(scheduler->enqueue(older_waiter).ok());
+    ASSERT_TRUE(scheduler->enqueue(later_waiter).ok());
     installReadinessAllocator([context, completed_stream](const MallocInfo& info) {
         return info.request_id == completed_stream->streamId() ? context : nullptr;
     });
@@ -663,14 +663,152 @@ TEST_F(FIFOSchedulerAsyncCacheTest, testScheduleOrdering_LoadDoneRejoinsWaitingT
     auto second = scheduler->schedule();
     ASSERT_TRUE(second.ok());
     ASSERT_EQ(second.value().streams.size(), 1);
-    EXPECT_EQ(second.value().streams.front(), older_waiter);
-    EXPECT_EQ(older_waiter->getStatus(), StreamState::RUNNING);
-    EXPECT_EQ(completed_stream->getStatus(), StreamState::WAITING);
+    EXPECT_EQ(second.value().streams.front(), completed_stream);
+    EXPECT_EQ(completed_stream->getStatus(), StreamState::RUNNING);
+    EXPECT_EQ(later_waiter->getStatus(), StreamState::WAITING);
     EXPECT_EQ(completed_stream->streamCacheResource().allocator_load_context_, nullptr);
     ASSERT_EQ(scheduler->waiting_streams_.size(), 1);
-    EXPECT_EQ(scheduler->waiting_streams_.front(), completed_stream);
+    EXPECT_EQ(scheduler->waiting_streams_.front(), later_waiter);
     EXPECT_EQ(scheduler->loading_cache_streams_.size(), 0);
     EXPECT_EQ(scheduler->runningStreamsSize(), 1);
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, testScheduleOrdering_LoadDonePreservesCrossRoundFifoAheadOfWaiters) {
+    auto scheduler      = createScheduler(/*max_generate_batch_size=*/3);
+    auto running_stream = createStream({1, 2}, /*reuse_cache=*/false);
+    auto first_loaded   = createStream({3, 4}, /*reuse_cache=*/true);
+    auto second_loaded  = createStream({5, 6}, /*reuse_cache=*/true);
+    auto later_waiter   = createStream({7, 8}, /*reuse_cache=*/false);
+    auto first_ctx      = makeControlledAllocatorContext();
+    auto second_ctx     = makeControlledAllocatorContext();
+
+    ASSERT_TRUE(scheduler->enqueue(running_stream).ok());
+    ASSERT_TRUE(scheduler->enqueue(first_loaded).ok());
+    ASSERT_TRUE(scheduler->enqueue(second_loaded).ok());
+    ASSERT_TRUE(scheduler->enqueue(later_waiter).ok());
+    installReadinessAllocator(
+        [first_ctx, second_ctx, first_loaded, second_loaded](const MallocInfo& info) -> std::shared_ptr<AsyncContext> {
+            if (info.request_id == first_loaded->streamId()) {
+                return first_ctx;
+            }
+            if (info.request_id == second_loaded->streamId()) {
+                return second_ctx;
+            }
+            return nullptr;
+        });
+
+    // Round 1: running_stream enters RUNNING, both cache-hit streams enter LOADING_CACHE,
+    // and later_waiter stays in waiting_streams_.
+    auto round1 = scheduler->schedule();
+    ASSERT_TRUE(round1.ok());
+    ASSERT_EQ(round1.value().streams.size(), 1);
+    EXPECT_EQ(round1.value().streams.front(), running_stream);
+    ASSERT_EQ(first_loaded->getStatus(), StreamState::LOADING_CACHE);
+    ASSERT_EQ(second_loaded->getStatus(), StreamState::LOADING_CACHE);
+    ASSERT_EQ(scheduler->waiting_streams_.size(), 1);
+    EXPECT_EQ(scheduler->waiting_streams_.front(), later_waiter);
+
+    // Round 2: first_loaded completes while running_stream still occupies the running batch.
+    ASSERT_TRUE(first_ctx->completeTransfers(1, true));
+    auto round2 = scheduler->schedule();
+    ASSERT_TRUE(round2.ok());
+    ASSERT_EQ(round2.value().streams.size(), 1);
+    EXPECT_EQ(round2.value().streams.front(), running_stream);
+    ASSERT_EQ(scheduler->waiting_streams_.size(), 2);
+    {
+        std::vector<GenerateStreamPtr> order(scheduler->waiting_streams_.begin(), scheduler->waiting_streams_.end());
+        EXPECT_EQ(order, (std::vector<GenerateStreamPtr>{first_loaded, later_waiter}));
+    }
+
+    // Round 3: second_loaded completes in a later round; it must stay behind first_loaded
+    // (preserving cross-round FIFO among loaded streams) while still ahead of later_waiter.
+    ASSERT_TRUE(second_ctx->completeTransfers(1, true));
+    auto round3 = scheduler->schedule();
+    ASSERT_TRUE(round3.ok());
+    ASSERT_EQ(round3.value().streams.size(), 1);
+    EXPECT_EQ(round3.value().streams.front(), running_stream);
+    ASSERT_EQ(scheduler->waiting_streams_.size(), 3);
+    {
+        std::vector<GenerateStreamPtr> order(scheduler->waiting_streams_.begin(), scheduler->waiting_streams_.end());
+        EXPECT_EQ(order, (std::vector<GenerateStreamPtr>{first_loaded, second_loaded, later_waiter}));
+    }
+
+    // Round 4: once running_stream finishes, admission consumes them in exact FIFO order.
+    running_stream->reportEvent(StreamEvents::GenerateDone);
+    auto round4 = scheduler->schedule();
+    ASSERT_TRUE(round4.ok());
+    std::vector<GenerateStreamPtr> scheduled(round4.value().streams.begin(), round4.value().streams.end());
+    EXPECT_EQ(scheduled, (std::vector<GenerateStreamPtr>{first_loaded, second_loaded, later_waiter}));
+    EXPECT_EQ(scheduler->waitingStreamsSize(), 0);
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, testScheduleOrdering_OppositeModeWaiterNotStarvedByContinuousAsyncLoads) {
+    auto scheduler = createScheduler(/*max_generate_batch_size=*/2);
+    auto gen_a     = createStream({1, 2}, /*reuse_cache=*/true, /*enable_memory_cache=*/true, /*max_new_tokens=*/1);
+    auto prefill_b = createStream({3, 4}, /*reuse_cache=*/false, /*enable_memory_cache=*/false, /*max_new_tokens=*/0);
+    auto gen_c     = createStream({5, 6}, /*reuse_cache=*/true, /*enable_memory_cache=*/true, /*max_new_tokens=*/1);
+    auto ctx_a     = makeControlledAllocatorContext();
+    auto ctx_c     = makeControlledAllocatorContext();
+
+    ASSERT_TRUE(scheduler->enqueue(gen_a).ok());
+    ASSERT_TRUE(scheduler->enqueue(prefill_b).ok());
+    installReadinessAllocator([ctx_a, ctx_c, gen_a, gen_c](const MallocInfo& info) -> std::shared_ptr<AsyncContext> {
+        if (info.request_id == gen_a->streamId()) {
+            return ctx_a;
+        }
+        if (info.request_id == gen_c->streamId()) {
+            return ctx_c;
+        }
+        return nullptr;
+    });
+
+    // Round 1: gen_a starts loading and pins this round to generation; prefill_b waits.
+    auto round1 = scheduler->schedule();
+    ASSERT_TRUE(round1.ok());
+    ASSERT_TRUE(round1.value().streams.empty());
+    ASSERT_EQ(gen_a->getStatus(), StreamState::LOADING_CACHE);
+    ASSERT_EQ(prefill_b->getStatus(), StreamState::WAITING);
+
+    // Enqueue a later same-mode generation request behind prefill_b, and finish gen_a's load.
+    ASSERT_TRUE(scheduler->enqueue(gen_c).ok());
+    ASSERT_TRUE(ctx_a->completeTransfers(1, true));
+
+    // Round 2: gen_a requeues ahead of prefill_b and enters RUNNING. Even though a second
+    // batch slot is available, gen_c behind prefill_b must not leapfrog prefill_b to start
+    // an async cache load.
+    auto round2 = scheduler->schedule();
+    ASSERT_TRUE(round2.ok());
+    ASSERT_EQ(round2.value().streams.size(), 1);
+    EXPECT_EQ(round2.value().streams.front(), gen_a);
+    EXPECT_EQ(gen_a->getStatus(), StreamState::RUNNING);
+    EXPECT_EQ(prefill_b->getStatus(), StreamState::WAITING);
+    EXPECT_EQ(gen_c->getStatus(), StreamState::WAITING);
+    EXPECT_FALSE(gen_c->hasEvent(StreamEvents::LoadInitiated));
+    EXPECT_TRUE(scheduler->loading_cache_streams_.empty());
+
+    // Round 3: once gen_a completes, prefill_b is at the queue head and gets scheduled
+    // deterministically instead of being starved by gen_c.
+    gen_a->reportEvent(StreamEvents::GenerateDone);
+    auto round3 = scheduler->schedule();
+    ASSERT_TRUE(round3.ok());
+    ASSERT_EQ(round3.value().streams.size(), 1);
+    EXPECT_EQ(round3.value().streams.front(), prefill_b);
+    EXPECT_EQ(prefill_b->getStatus(), StreamState::RUNNING);
+    EXPECT_EQ(gen_c->getStatus(), StreamState::WAITING);
+    EXPECT_FALSE(gen_c->hasEvent(StreamEvents::LoadInitiated));
+
+    // Round 4: once prefill_b completes, gen_c proceeds to load and run normally.
+    prefill_b->reportEvent(StreamEvents::GenerateDone);
+    auto round4 = scheduler->schedule();
+    ASSERT_TRUE(round4.ok());
+    EXPECT_TRUE(round4.value().streams.empty());
+    EXPECT_EQ(gen_c->getStatus(), StreamState::LOADING_CACHE);
+    ASSERT_TRUE(ctx_c->completeTransfers(1, true));
+    auto round5 = scheduler->schedule();
+    ASSERT_TRUE(round5.ok());
+    ASSERT_EQ(round5.value().streams.size(), 1);
+    EXPECT_EQ(round5.value().streams.front(), gen_c);
+    EXPECT_EQ(gen_c->getStatus(), StreamState::RUNNING);
 }
 
 TEST_F(FIFOSchedulerAsyncCacheTest, testLoadingGroupDoesNotBlockOrdinaryWaitingStreams) {
