@@ -250,6 +250,7 @@ class PyAttentionInputs:
     kv_cache_kernel_block_id_device: torch.Tensor
     kv_cache_block_id: torch.Tensor
     kv_cache_block_id_device: torch.Tensor
+    exact_prefill_continuation: bool
     cache_save_positions: torch.Tensor
     cache_save_block_ids: torch.Tensor
     @property

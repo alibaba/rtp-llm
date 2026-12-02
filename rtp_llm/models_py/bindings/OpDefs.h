@@ -290,6 +290,7 @@ struct PyAttentionInputs {
     // Shape: [batch, max_blocks].
     torch::Tensor    kv_cache_block_id;
     torch::Tensor    kv_cache_block_id_device;
+    bool             exact_prefill_continuation{false};
     torch::Tensor    cache_save_positions;  // int64 [context, sparse points], absolute token ends
     torch::Tensor    cache_save_block_ids;  // int32 [context, sparse points] for this tag
     caffe2::TypeMeta dtype;

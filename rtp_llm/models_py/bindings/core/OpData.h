@@ -90,6 +90,7 @@ struct GptModelInputs {
     bool   decode_entrance           = false;
     bool   use_opaque_kv_cache_store = false;
     bool   require_complete_cache_copy = false;
+    bool   resume_cache_copy           = false;
 
     bool need_all_logits = false;
     // Set when any stream requests return_all_hidden_states. Gates whether the

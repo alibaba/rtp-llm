@@ -206,6 +206,10 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
     cudaProfilerBegin();
 }
 
+bool NormalExecutor::supportsPrefillCheckpointSave() const {
+    return model_->supportsSparseCacheSave();
+}
+
 absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& scheduled_streams, int64_t schedule_time_us) {
     const bool publication_frame = remoteCacheDecodePublicationEnabled() && role_type_ == RoleType::DECODE && !warm_up_ && !is_propose_;
     struct SubmissionFrame {
@@ -292,9 +296,8 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& schedul
     {
         RTP_LLM_PROFILE_SCOPE("executor.gather_model_input");
         int64_t start_time_us      = autil::TimeUtility::currentTimeInMicroSeconds();
-        if (tp_rank_ == 0)
-            checkpoint_round =
-                preparePrefillCheckpoints(stream_groups, [&] { return model_->supportsSparseCacheSave(); });
+        if (prefillCheckpointSaveEnabled())
+            checkpoint_round = collectPreparedPrefillCheckpoints(stream_groups);
         auto    model_input_status = batch_stream_processor_->gatherModelInput(stream_groups, buffer_holder_);
         RETURN_IF_STATUS_OR_ERROR(model_input_status);
         model_input = std::move(model_input_status.value());

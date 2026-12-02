@@ -1465,7 +1465,17 @@ TEST_F(MtpBatchStreamProcessorTest, testPrefillDispatch) {
     draft_output.sampler_output.all_probs =
         torch::tensor({0.2f, 0.1f, 0.3f, 0.5f, 0.3f, 0.1f, 0.4f, 0.2f}, torch::kFloat32).reshape({2, 4});
 
+    auto marker = cuda_graph::makeGraphEvent();
+    marker.record(cuda_graph::graphGetCurrentStream());
+    int completions                            = 0;
+    target_output.complete_prefill_checkpoints = [&] {
+        EXPECT_TRUE(marker.query());
+        EXPECT_EQ(stream1->seqLength(), 1);
+        EXPECT_EQ(stream2->seqLength(), 2);
+        ++completions;
+    };
     auto status = processor.dispatchPrefill(stream_groups, std::move(target_output), std::move(draft_output));
+    EXPECT_EQ(completions, 1);
     EXPECT_TRUE(status.ok());
 
     checkOutput(stream1, {2, 1}, {1, 2}, {0.2, 0.1, 0.3, 0.5}, {0.3, 0.4});
@@ -2293,6 +2303,40 @@ TEST_F(MtpBatchStreamProcessorTest, DraftCacheWritesRemainContiguousAcrossPrepar
             stream->setMtpAsyncDeviceState({});
         }
     }
+}
+
+TEST_F(MtpBatchStreamProcessorTest, ExactResumeUsesShiftedDraftSuffixAlongsideCanonicalPeer) {
+    ModelConfig config;
+    config.max_seq_len                  = 2048;
+    config.attn_config.tokens_per_block = 256;
+    std::vector<int> prompt(1300, 1);
+    prompt.insert(prompt.end(), {41, 42});
+    auto first  = createContextStream(config, RuntimeConfig{}, ResourceContext{}, prompt, 1);
+    auto second = createContextStream(config, RuntimeConfig{}, ResourceContext{}, {8, 9}, 2);
+    MtpBatchStreamProcessor processor(config,
+                                      PDSepConfig{},
+                                      ProfilingDebugLoggingConfig{},
+                                      makeProcessorCacheConfig(),
+                                      SpeculativeExecutionConfig{},
+                                      false);
+    GptModelInputs inputs;
+    inputs.resume_cache_copy = true;
+    inputs.prefix_lengths    = torch::tensor({1300, 0}, torch::kInt32);
+    inputs.input_lengths     = torch::tensor({2, 2}, torch::kInt32);
+    inputs.combo_tokens      = torch::tensor({41, 42, 8, 9}, torch::kInt32);
+    inputs.lm_output_indexes = torch::tensor({1, 3}, torch::kInt32);
+
+    GptModelOutputs target;
+    target.all_hidden_states = torch::tensor({{21}, {22}, {31}, {32}}, torch::kFloat32);
+    SamplerOutput sampled;
+    sampled.token_ids = torch::tensor({{50}, {60}}, torch::kInt32);
+    TensorHolder holder;
+    processor.updatePrefillPostDraftModelInput(StreamGroups({first, second}), inputs, target, sampled, holder);
+    EXPECT_EQ(toVec<int>(inputs.prefix_lengths), (vector<int>{1300, 0}));
+    EXPECT_EQ(toVec<int>(inputs.input_lengths), (vector<int>{2, 2}));
+    EXPECT_EQ(toVec<int>(inputs.combo_tokens), (vector<int>{42, 50, 9, 60}));
+    EXPECT_EQ(toVec<int>(inputs.lm_output_indexes), (vector<int>{1, 3}));
+    EXPECT_TRUE(torch::equal(inputs.last_hidden_states, target.all_hidden_states));
 }
 
 TEST_F(MtpBatchStreamProcessorTest, testDSparkRuntimeGammaThreePrefillInputShapes) {

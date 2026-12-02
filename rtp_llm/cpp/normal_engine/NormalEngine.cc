@@ -299,6 +299,9 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     releaseHostMemoryCache();
 
     initScheduler(isDSpark() ? fractionalDSparkBatchLimit(params) : std::nullopt);
+    executor_->configurePrefillCheckpointSave(pd_sep_config.role_type == RoleType::PREFILL
+                                              && parallelism_config.tp_rank == 0
+                                              && kv_cache_config.enablePrefillPreciseReuse());
     step_profiler_.configureFromConfig(profiling_debug_logging_config);
     if (start_loop) {
         THROW_IF_STATUS_ERROR(startLoop());
@@ -443,6 +446,9 @@ absl::StatusOr<GenerateStreamPtr> NormalEngine::preRun(const std::shared_ptr<Gen
         THROW_IF_STATUS_ERROR(stream->streamCacheResource().waitForAllocatorLoad());
     };
     std::list<GenerateStreamPtr> streams{stream};
+    if (mode == preRunMode::build_system_prompt && executor_->prefillCheckpointSaveEnabled()) {
+        scheduler_->preparePrefillCheckpoints(streams);
+    }
     THROW_IF_STATUS_ERROR(executor_->process(streams));
 #if USING_CUDA
     if (mode == preRunMode::build_system_prompt) {
@@ -1032,6 +1038,9 @@ absl::Status NormalEngine::step() try {
                 }
             } else {
                 CHECK_AND_ASSIGN(streams, scheduler_->schedule());
+            }
+            if (executor_->prefillCheckpointSaveEnabled()) {
+                scheduler_->preparePrefillCheckpoints(streams);
             }
         }
         if (parallelism_config.dp_size > 1) {

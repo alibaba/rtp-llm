@@ -327,6 +327,8 @@ TEST_F(NormalEngineTest, testExecutorDecodesCopyRowsUsingPayloadTags) {
             inputs.kv_cache_kernel_block_id = inputs.kv_cache_kernel_block_id.flip({0});
             inputs.kv_cache_group_types     = inputs.kv_cache_group_types.flip({0});
             inputs.kv_cache_update_mapping  = mapping_;
+            inputs.resume_cache_copy        = groups.contextStreams().front()->preparedPrefillCheckpointEnd().has_value();
+            inputs.require_complete_cache_copy = inputs.resume_cache_copy;
             return result;
         }
 
@@ -403,7 +405,16 @@ TEST_F(NormalEngineTest, testExecutorDecodesCopyRowsUsingPayloadTags) {
         resource.mutableBlockIds(0, "second").assign({1, 2});
         stream->setKVCache(resource);
         if (invalid_row) {
-            EXPECT_ANY_THROW((void)executor.process({stream}));
+            auto& resource = stream->streamCacheResource();
+            resource.prepared_prefill_checkpoint_end_ = 3;
+            try {
+                (void)executor.process({stream});
+                FAIL() << "invalid checkpoint copy returned normally";
+            } catch (const std::exception& e) {
+                EXPECT_NE(std::string(e.what()).find("cache update mapping payload row is out of range"), std::string::npos);
+            }
+            EXPECT_EQ(stream->preparedPrefillCheckpointEnd(), 3u);
+            EXPECT_FALSE(stream->hasError());
             EXPECT_FALSE(reached_model);
         } else {
             EXPECT_THROW((void)executor.process({stream}), StopBeforeSampling);

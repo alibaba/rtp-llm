@@ -18,6 +18,18 @@ public:
     Executor() {};
     virtual absl::Status process(const std::list<GenerateStreamPtr>& streams, int64_t schedule_time_us = 0) = 0;
 
+    virtual bool supportsPrefillCheckpointSave() const {
+        return false;
+    }
+
+    void configurePrefillCheckpointSave(bool enabled) {
+        prefill_checkpoint_save_enabled_ = enabled && supportsPrefillCheckpointSave();
+    }
+
+    bool prefillCheckpointSaveEnabled() const {
+        return prefill_checkpoint_save_enabled_;
+    }
+
     static GptModelDescription genModelDescription(const ModelConfig&       model_config,
                                                    const ParallelismConfig& parallelism_config,
                                                    const EPLBConfig&        eplb_config,
@@ -84,6 +96,9 @@ public:
     }
 
     virtual ~Executor() {};
+
+private:
+    bool prefill_checkpoint_save_enabled_ = false;
 };
 
 }  // namespace rtp_llm

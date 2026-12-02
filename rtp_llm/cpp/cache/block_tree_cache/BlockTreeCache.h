@@ -153,6 +153,12 @@ public:
                                const std::function<bool(size_t)>& valid_prefix           = {},
                                bool                               enable_storage_backend = true,
                                std::optional<int64_t>             request_id             = {});
+    std::shared_ptr<const PrefillDeviceCheckpoint>
+                         matchPrefillCheckpoint(const CacheKeysType&                             canonical_path,
+                                                const std::vector<int>&                          tokens,
+                                                size_t                                           stride,
+                                                const std::vector<std::string>&                  required_tags,
+                                                const std::function<bool(size_t, CacheKeyType)>& eligible);
     PrefixMatchProbe     probePrefix(const CacheKeysType&             canonical_keys,
                                      const std::vector<int>&          request_tokens,
                                      size_t                           canonical_stride,
@@ -172,6 +178,9 @@ public:
     // Directly reclaim up to num_blocks device blocks belonging to one group set
     // (target_tier = NONE, content dropped). Returns the number actually freed.
     // Skips plans containing device blocks that would remain referenced after dropping.
+    std::shared_ptr<const PrefillDeviceCheckpoint>
+    pinPrefillCheckpoint(const std::weak_ptr<const PrefillDeviceCheckpoint>& candidate) const;
+
     bool publishPrefillCheckpoint(std::shared_ptr<PrefillDeviceCheckpoint> checkpoint,
                                   const std::vector<std::string>&          required_tags);
     int evictForGroup(std::string_view group_tag, size_t num_blocks);

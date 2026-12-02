@@ -367,3 +367,44 @@ test_suite(
     tests = [":dsv4_registration_" + case[0] for case in _REGISTRATION_CASES],
     tags = ["manual"],
 )
+
+_DEVICE_RESUME_CASES = [
+    ("dsv4_device_resume_mask_" + mask, "ordinary", 1, mask, "matrix", 0)
+    for mask in ["000", "100", "010", "001", "110", "101", "011", "111"]
+] + [
+    ("deepseek_v4_tail_reuse_4layer_pd_sm103", "ordinary", 1, "100", "tail", 1320),
+    ("deepseek_v4_common_prefix_f800_cp2_pd_sm103", "ordinary", 2, "010", "fork", 2000),
+    ("deepseek_v4_tail_reuse_4layer_cp4_1300_prefill_sm103", "ordinary", 4, "100", "tail", 2000),
+    ("deepseek_v4_tail_reuse_4layer_mtp_cp2_1300_to_1320_pd_sm103", "mtp", 2, "110", "tail", 1320),
+    ("deepseek_v4_tail_reuse_dspark_cp2_1300_to_2000_pd_sm103", "dspark", 2, "100", "tail", 2000),
+]
+
+[
+    custom_smoke_test(
+        name = name,
+        main = "dsv4_device_resume_smoke.py",
+        args = ["--mode", mode, "--cp", str(cp), "--mask", mask, "--case", case, "--length", str(length)],
+        smoke_args = "--world_size %d --tp_size 1 --fp8_kv_cache 1" % (4 if cp == 4 else cp + 1),
+        gpu_type = ["SM103_CU13"],
+        data = [
+            "//rtp_llm:sdk",
+            "device_resume_attention.py",
+            "device_resume_compress.py",
+            "device_resume_probe.py",
+            "device_resume_draft.py",
+            "dsv4_precise_registration_smoke.py",
+            "registration_inputs.py",
+            "registration_lifecycle.py",
+            "registration_writer_probe.py",
+            "registration_tree_gdb.py",
+            "registration_tree_capture.py",
+        ],
+    )
+    for name, mode, cp, mask, case, length in _DEVICE_RESUME_CASES
+]
+
+test_suite(
+    name = "dsv4_precise_toggle_matrix_smoke",
+    tests = [":dsv4_device_resume_mask_" + mask for mask in ["000", "100", "010", "001", "110", "101", "011", "111"]] + [":dsv4_registration_cancel_fallback_cp2"],
+    tags = ["manual"],
+)

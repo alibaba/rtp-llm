@@ -179,6 +179,16 @@ BlockTreeMatchResult BlockTreeCache::match(const CacheKeysType&               ca
     return result;
 }
 
+std::shared_ptr<const PrefillDeviceCheckpoint>
+BlockTreeCache::matchPrefillCheckpoint(const CacheKeysType&                             canonical_path,
+                                       const std::vector<int>&                          tokens,
+                                       size_t                                           stride,
+                                       const std::vector<std::string>&                  required_tags,
+                                       const std::function<bool(size_t, CacheKeyType)>& eligible) {
+    CacheLockGuard lock(mutex_, *metrics_reporter_, "match");
+    return loader_.matchPrefillCheckpointLocked(canonical_path, tokens, stride, required_tags, eligible);
+}
+
 PrefixMatchProbe BlockTreeCache::probePrefix(const CacheKeysType&             canonical_keys,
                                              const std::vector<int>&          request_tokens,
                                              size_t                           canonical_stride,
@@ -224,6 +234,13 @@ size_t BlockTreeCache::insert(const CacheKeysType&                              
         storage_backend_->write(std::move(storage_write));
     }
     return resident_prefix_length;
+}
+
+std::shared_ptr<const PrefillDeviceCheckpoint>
+BlockTreeCache::pinPrefillCheckpoint(const std::weak_ptr<const PrefillDeviceCheckpoint>& candidate) const {
+    // Serialize the weak reference promotion with the reclaim use-count check.
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return candidate.lock();
 }
 
 bool BlockTreeCache::publishPrefillCheckpoint(std::shared_ptr<PrefillDeviceCheckpoint> checkpoint,

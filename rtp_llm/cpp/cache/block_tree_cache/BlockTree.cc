@@ -148,6 +148,8 @@ bool BlockTree::insertPrefillCheckpoint(std::shared_ptr<PrefillDeviceCheckpoint>
         return false;
     for (auto& page : checkpoint->pages)
         page.promote();
+    for (auto& entry : checkpoint->history_pages)
+        entry.second.promote();
     auto* node = createNode(checkpoint->key, parent);
     parent->children.emplace(checkpoint->key, node);
     node->token_ids          = checkpoint->edge_tokens;
@@ -161,7 +163,8 @@ size_t BlockTree::reclaimPrefillCheckpoints(std::string_view tag, size_t count) 
     for (auto it = prefill_checkpoints_.begin(); released < count && it != prefill_checkpoints_.end();) {
         auto*       node  = *it;
         const auto& pages = node->prefill_checkpoint->pages;
-        if (std::none_of(pages.begin(), pages.end(), [tag](const auto& page) { return page.tag == tag; })) {
+        if (node->prefill_checkpoint.use_count() > 1
+            || std::none_of(pages.begin(), pages.end(), [tag](const auto& page) { return page.tag == tag; })) {
             ++it;
             continue;
         }

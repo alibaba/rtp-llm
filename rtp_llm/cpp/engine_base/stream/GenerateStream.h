@@ -680,6 +680,8 @@ public:
     void retainUnknownDecodePublication(const std::shared_ptr<GenerateStream>& owner);
     void incPendingAsyncBookkeeping();
     bool tryHoldPrefillResources();
+    void                  preparePrefillCheckpointRound();
+    std::optional<size_t> preparedPrefillCheckpointEnd() const;
     void finishPrefillCheckpoints(size_t executed_end);
     void decPendingAsyncBookkeepingAndMaybeRelease();
     bool hasPendingAsyncBookkeeping() const;

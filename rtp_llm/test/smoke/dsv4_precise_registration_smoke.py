@@ -47,6 +47,9 @@ def service_tool_path():
 
 
 class RegistrationService(unittest.TestCase):
+    probe_file = "registration_writer_probe.py"
+    local_prefill = False
+
     def configure_hooks(self, hooks):
         if self.settings.case == "normal" and self.settings.mask == "111":
             for hook in hooks:
@@ -109,7 +112,7 @@ class RegistrationService(unittest.TestCase):
     def start_servers(self):
         cp = self.settings.cp
         cards = list(get_gpu_ids())
-        self.assertGreaterEqual(len(cards), cp + 1)
+        self.assertGreaterEqual(len(cards), cp + int(not self.local_prefill))
         ports = [MagaServerManager.get_free_port() for _ in range(2)]
 
         def endpoint(port):
@@ -220,7 +223,7 @@ class RegistrationService(unittest.TestCase):
         cfg.write_text(
             json.dumps(
                 dict(
-                    hook_file=str(Path(__file__).with_name("registration_writer_probe.py")),
+                    hook_file=str(Path(__file__).with_name(self.probe_file)),
                     evidence=str(self.out),
                     function_hooks=self.configure_hooks(hooks),
                     cp=cp,
@@ -237,7 +240,7 @@ class RegistrationService(unittest.TestCase):
                 "RTP_HOT_HOOK": "1",
                 "RTP_HOT_HOOK_CONFIG": str(cfg),
                 "RTP_HOT_HOOK_FILE": str(
-                    Path(__file__).with_name("registration_writer_probe.py").resolve()
+                    Path(__file__).with_name(self.probe_file).resolve()
                 ),
             },
             port=ports[0],
@@ -250,23 +253,26 @@ class RegistrationService(unittest.TestCase):
                 + controls
             ),
         )
-        self.decode = MagaServerManager(
-            env_args={
-                **env,
-                "WORLD_SIZE": "1",
-                "REMOTE_SERVER_PORT": ports[0],
-                "MOE_STRATEGY": "auto",
-            },
-            port=ports[1],
-            role_name="registration_decode",
-            device_ids=cards[cp : cp + 1],
-            smoke_args_str=(
-                "--world_size 1 --tp_size 1 --ep_size 1 --dp_size 1 --role_type DECODE"
-                + (" --cp_rotate_method PREFILL_CP" if cp > 1 else "")
-                + common
-            ),
-        )
-        for role in (self.prefill, self.decode):
+        roles = [self.prefill]
+        if not self.local_prefill:
+            self.decode = MagaServerManager(
+                env_args={
+                    **env,
+                    "WORLD_SIZE": "1",
+                    "REMOTE_SERVER_PORT": ports[0],
+                    "MOE_STRATEGY": "auto",
+                },
+                port=ports[1],
+                role_name="registration_decode",
+                device_ids=cards[cp : cp + 1],
+                smoke_args_str=(
+                    "--world_size 1 --tp_size 1 --ep_size 1 --dp_size 1 --role_type DECODE"
+                    + (" --cp_rotate_method PREFILL_CP" if cp > 1 else "")
+                    + common
+                ),
+            )
+            roles.append(self.decode)
+        for role in roles:
             self.addCleanup(role.stop_server)
         with ThreadPoolExecutor(2) as pool:
             startup = [
@@ -324,10 +330,14 @@ class RegistrationService(unittest.TestCase):
         )
         return set(keys)
 
-    def generate(self, name, prompt, *, reuse=True):
+    def generate(self, name, prompt, *, reuse=True, single_local=False):
         (self.out / "active_request").write_text(name)
         options_for_request = {
-            "max_new_tokens": 8 if self.settings.mode != "ordinary" else 2,
+            "max_new_tokens": (
+                1
+                if self.local_prefill or single_local
+                else (8 if self.settings.mode != "ordinary" else 2)
+            ),
             "ignore_eos": True,
             "top_k": 1,
             "top_p": 1.0,
@@ -348,11 +358,13 @@ class RegistrationService(unittest.TestCase):
         self.assertEqual(code, 200, actual)
         self.assertIs(actual["finished"], True)
         self.assertEqual(actual["input_ids"][0], self.encode(prompt))
-        self.assertIs(actual["aux_info"]["pd_sep"], True)
+        self.assertIs(
+            actual["aux_info"]["pd_sep"], not (self.local_prefill or single_local)
+        )
         self.assertEqual(
             len(actual["output_ids"][0]), options_for_request["max_new_tokens"]
         )
-        if self.settings.mode != "ordinary":
+        if self.settings.mode != "ordinary" and not single_local:
             self.assertGreater(actual["aux_info"]["speculative_draft_rounds"], 0)
         return actual
 
@@ -483,6 +495,20 @@ class RegistrationService(unittest.TestCase):
         stride = 256 * self.settings.cp
         if self.settings.case == "normal" and self.settings.mask == "111":
             registration_lifecycle.prefill_only(self, branch, after_a, exact_a)
+            if self.settings.mode == "dspark":
+                # max_new_tokens=1 runs the final DSpARK commit locally on P,
+                # without a PD status exchange. The original endpoint is 1300.
+                local_prompt = source + " record" * 20
+                local_ids = self.encode(local_prompt)
+                self.assertEqual(
+                    (len(local_ids), local_ids[:1300]), (1320, a["input_ids"][0])
+                )
+                local = self.generate("local-commit", local_prompt, single_local=True)
+                self.assertEqual(local["aux_info"]["local_reuse_len"], 1300)
+                self.bind_pages("local-commit", local, {1320})
+                self.assertEqual(self.snapshot("local-commit"), after_a)
+                exact_a = {**exact_a, **self.endpoint_keys(local_ids, {1320})}
+                self.expected_trees["local-commit"] = exact_a
         if self.settings.case == "cancel":
             registration_lifecycle.canceled_writer(self, branch, after_a, exact_a)
         # The canceled source left no branch checkpoint; the verified parent remains usable.
@@ -501,7 +527,7 @@ class RegistrationService(unittest.TestCase):
         c = self.generate("extension", extension)
         self.assertEqual(
             c["aux_info"]["prefill_total_reuse_len"],
-            1555 // stride * stride,
+            1555 if self.settings.mask[0] == "1" else 1555 // stride * stride,
         )
 
         self.check_native_trees()

@@ -1408,6 +1408,11 @@ void MtpExecutor::collectPrefillMetrics(const StreamGroups&  stream_groups,
  * @param streams
  * @return absl::Status
  */
+bool MtpExecutor::supportsPrefillCheckpointSave() const {
+    const auto* draft = is_dspark_ ? sp_prefill_draft_model_.get() : draft_model_.get();
+    return model_->supportsSparseCacheSave() && draft && draft->supportsSparseCacheSave();
+}
+
 absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& streams,
                                       MtpMetricsCollector&                metrics_collector,
                                       int64_t                             schedule_time_us) {
@@ -1433,13 +1438,7 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
 
     StreamGroups      stream_groups(streams);
     const auto        checkpoint_round =
-        isTpRank0() ? preparePrefillCheckpoints(
-                          stream_groups,
-                          [&] {
-                              const auto* draft = is_dspark_ ? sp_prefill_draft_model_.get() : draft_model_.get();
-                              return model_->supportsSparseCacheSave() && draft && draft->supportsSparseCacheSave();
-                          }) :
-                             PrefillCheckpointRound{};
+        prefillCheckpointSaveEnabled() ? collectPreparedPrefillCheckpoints(stream_groups) : PrefillCheckpointRound{};
     GptModelInputs    model_input;
     GptModelOutputs   model_output;
     SamplerOutput     sampler_output;

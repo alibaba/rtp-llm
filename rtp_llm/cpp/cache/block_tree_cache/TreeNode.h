@@ -31,6 +31,8 @@ struct PrefillDeviceCheckpoint {
     CacheKeyType                   key{0};
     std::vector<int>               edge_tokens;
     std::vector<Page>              pages;
+    // Completed slots preceding the private terminal page that still fall inside a fixed group's read window.
+    std::vector<std::pair<size_t, Page>> history_pages;
     std::vector<TaggedBlockIdPair> history_copies;
 };
 

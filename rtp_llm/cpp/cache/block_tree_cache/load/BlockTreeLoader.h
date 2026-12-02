@@ -53,6 +53,12 @@ public:
                                      const std::function<bool(size_t)>& valid_prefix           = {},
                                      bool                               enable_storage_backend = true,
                                      std::optional<int64_t>             request_id             = {});
+    std::shared_ptr<const PrefillDeviceCheckpoint>
+                         matchPrefillCheckpointLocked(const CacheKeysType&                             canonical_path,
+                                                      const std::vector<int>&                          tokens,
+                                                      size_t                                           stride,
+                                                      const std::vector<std::string>&                  required_tags,
+                                                      const std::function<bool(size_t, CacheKeyType)>& eligible);
     BlockIndicesType     matchedBlocksForGroup(std::string_view                      group_tag,
                                                const std::vector<MultiNodeResource>& matched_resources) const;
     bool                 abortPendingLoad(const std::shared_ptr<AsyncContext>& context);

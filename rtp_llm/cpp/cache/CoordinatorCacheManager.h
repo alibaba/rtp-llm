@@ -89,7 +89,9 @@ public:
                                     bool                           enable_reuse_cache,
                                     int                            target_batch_size) const;
 
-    MallocResult malloc(const MallocInfo& malloc_info);
+    // Runs synchronously after the canonical lookup and before allocating request pages.
+    using PrefillMatchObserver = std::function<void(size_t canonical_prefix, bool pending_load)>;
+    MallocResult malloc(const MallocInfo& malloc_info, const PrefillMatchObserver& on_prefill_match = {});
     bool         abortPendingLoad(const std::shared_ptr<AsyncContext>& context);
     bool         detachSharedBlocksForRecompute(const BatchKVCacheResourcePtr& resource, int device_ready_reuse_length);
     virtual void blockCopy(int src_block_index, int dest_block_index);
@@ -169,7 +171,7 @@ protected:
     virtual bool   doInit();
     virtual size_t reserveBlocksForPoolMetrics(size_t pool_index) const;
     virtual size_t reservableFreeBlocksNum() const;
-    MallocResult   initMalloc(const MallocInfo& malloc_info);
+    MallocResult   initMalloc(const MallocInfo& malloc_info, const PrefillMatchObserver& on_prefill_match);
     // Classifies an init-malloc shortfall: a total-capacity shortfall is
     // PERMANENT (the request can never fit), an available-capacity shortfall is
     // RETRYABLE (the pools are momentarily full) so the stream stays WAITING
@@ -178,6 +180,8 @@ protected:
     evaluateInitCapacity(const MallocInfo& malloc_info, size_t reserve_blocks, InitCapacityMode mode) const;
     virtual MallocResult incrMalloc(const MallocInfo& malloc_info);
     virtual MallocResult initMallocForCommonLen(const MallocInfo& malloc_info);
+    MallocResult         matchAndMaterializeInitialBlocks(const MallocInfo&           malloc_info,
+                                                          const PrefillMatchObserver& on_prefill_match);
     virtual int          getNeedBlocks(const MallocInfo& malloc_info) const;
     struct InitBlockDemand {
         // Added to the planner's result when checking the request's complete

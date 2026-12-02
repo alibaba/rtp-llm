@@ -417,6 +417,7 @@ cc_test(
         ":block_pool_test_helper",
         ":block_tree_cache_allocator_test_helper",
         "//rtp_llm/cpp/normal_engine",
+        "//rtp_llm/cpp/engine_base/schedulers",
         "//rtp_llm/cpp/cache:kv_cache_transfer_planner",
         "//rtp_llm/cpp/distribute/context_parallel:cp_transfer_page",
         "//rtp_llm/cpp/distribute/context_parallel:cp_manager",

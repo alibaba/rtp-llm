@@ -49,13 +49,31 @@ def read_nodes(tree, result, failed_pages):
             }
             for p in elements(checkpoint["pages"])
         ]
+        history = [
+            {
+                "slot": int(entry["first"]),
+                "tag": entry["second"]["tag"]["_M_dataplus"]["_M_p"].string(),
+                "id": int(entry["second"]["id"]),
+                "in_tree": bool(entry["second"]["in_tree"]),
+                "pool": bool(int(entry["second"]["pool"]["_M_ptr"])),
+            }
+            for entry in elements(checkpoint["history_pages"])
+        ]
         nodes.append(
             {
                 "key": int(node["cache_key"]),
                 "checkpoint_key": int(checkpoint["key"]),
+                "checkpoint_address": str(checkpoint.address),
+                "checkpoint_edge": [
+                    int(t) for t in elements(checkpoint["edge_tokens"])
+                ],
+                "canonical_path": [
+                    int(k) for k in elements(checkpoint["canonical_path"])
+                ],
                 "endpoint": int(checkpoint["endpoint"]),
                 "edge": [int(t) for t in elements(node["token_ids"])],
                 "pages": pages,
+                "history": history,
             }
         )
         ptr += 1

@@ -19,6 +19,8 @@
 #include "rtp_llm/cpp/cache/KVCacheSpecDesc.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 #include "rtp_llm/cpp/normal_engine/PrefillCheckpoints.h"
+#include "rtp_llm/models_py/bindings/core/ExecOps.h"
+#include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
 #include "rtp_llm/cpp/cache/test/BlockTreeCacheAllocatorTestHelper.h"
 #include "rtp_llm/cpp/cache/test/BlockPoolTestHelper.h"
@@ -2954,6 +2956,130 @@ TEST_F(DSV4AllocatorTest, FlashMallocAndFree) {
 // Prefix cache: insertIntoCache skips HCA_STATE but keeps other groups reusable.
 // ============================================================
 
+TEST_F(DSV4AllocatorTest, ExactResumeClonesEveryGroupAndRetainsVerifiedParentOnMissingState) {
+    auto          config = makeDSV4AllocatorConfig();
+    KVCacheConfig options;
+    options.reuse_cache                       = true;
+    options.enable_prefill_partial_tail_reuse = true;
+    PDSepConfig pd;
+    pd.role_type = RoleType::PREFILL;
+    auto manager = std::make_shared<KVCacheManager>(
+        config, false, nullptr, options, ParallelismConfig{}, RuntimeConfig{}, SpeculativeExecutionConfig{}, pd);
+    ASSERT_TRUE(manager->init());
+    ResourceContext context;
+    context.role_type     = RoleType::PREFILL;
+    context.reuse_cache   = true;
+    context.cache_manager = manager;
+    ModelConfig model;
+    model.attn_config.tokens_per_block = config.seq_size_per_block;
+    model.max_seq_len                  = 2048;
+    FIFOScheduler scheduler(RuntimeConfig{}, model, pd, ParallelismConfig{}, ModelSpecificConfig{}, manager);
+    auto          make_stream = [&](int len) {
+        auto input             = std::make_shared<GenerateInput>();
+        input->input_ids       = torch::arange(len, torch::kInt32);
+        input->generate_config = std::make_shared<GenerateConfig>();
+        auto stream = std::make_shared<NormalGenerateStream>(input, model, RuntimeConfig{}, context, nullptr);
+        stream->generate_status_->status = StreamState::RUNNING;
+        return stream;
+    };
+    auto bytes = [&](const std::string& tag, BlockIdxType id) {
+        const auto buffer = manager->convertIndexToBuffer(config.layerIdsForGroup(tag).front(), tag, id).at(0);
+        const auto device =
+            buffer.is_cuda ? torch::Device(torch::kCUDA, buffer.device_index) : torch::Device(torch::kCPU);
+        return torch::from_blob(buffer.addr,
+                                {static_cast<int64_t>(buffer.size_bytes)},
+                                torch::TensorOptions().dtype(torch::kUInt8).device(device));
+    };
+    const int parent   = config.seq_size_per_block;
+    const int end      = parent + 1;
+    {
+        // An unwound forward never invokes the output callback. Its source leases
+        // and private endpoint stay request-owned until normal resource teardown.
+        auto interrupted = make_stream(end);
+        auto& resource = interrupted->streamCacheResource();
+        ASSERT_TRUE(resource.initKVBlock().ok());
+        scheduler.preparePrefillCheckpoints({interrupted});
+        auto round = collectPreparedPrefillCheckpoints(StreamGroups({interrupted}));
+        ASSERT_EQ(round.size(), 1u);
+        ASSERT_EQ(resource.roundPrefillCheckpoints().size(), 1u);
+        std::weak_ptr<PrefillDeviceCheckpoint> checkpoint = resource.roundPrefillCheckpoints().front();
+        EXPECT_EQ(interrupted->getStatus(), StreamState::RUNNING);
+        interrupted->releaseResource();
+        EXPECT_TRUE(checkpoint.expired());
+        EXPECT_TRUE(manager->blockTreeCache()->tree()->root()->children.empty());
+    }
+    auto      producer = make_stream(end);
+    auto&     owner    = producer->streamCacheResource();
+    ASSERT_TRUE(owner.initKVBlock().ok());
+    std::weak_ptr<PrefillDeviceCheckpoint> weak;
+    {
+        const StreamGroups launch({producer});
+        EXPECT_TRUE(collectPreparedPrefillCheckpoints(launch).empty());
+        EXPECT_TRUE(owner.roundPrefillCheckpoints().empty());
+        scheduler.preparePrefillCheckpoints({producer});
+        scheduler.preparePrefillCheckpoints({producer});
+        const auto round = collectPreparedPrefillCheckpoints(launch);
+        ASSERT_EQ(round.size(), 1u);
+        EXPECT_EQ(round.front().second, end);
+        EXPECT_FALSE(producer->hasPendingAsyncBookkeeping());
+        ASSERT_EQ(owner.roundPrefillCheckpoints().size(), 1u);
+        const auto& checkpoint = owner.roundPrefillCheckpoints().front();
+        weak                   = checkpoint;
+        ASSERT_FALSE(checkpoint->history_pages.empty());
+        int marker = 10;
+        for (const auto& page : checkpoint->pages)
+            bytes(page.tag, page.id).fill_(marker++);
+        for (const auto& [slot, page] : checkpoint->history_pages)
+            bytes(page.tag, page.id).fill_(marker++);
+        cudaSyncAndCheck();
+        completePrefillCheckpoints(round);
+        EXPECT_TRUE(collectPreparedPrefillCheckpoints(launch).empty());
+    }
+    producer->generate_status_->status = StreamState::FINISHED;
+    producer->releaseResource();
+    ASSERT_FALSE(weak.expired());
+    auto release_reader = [](const auto& reader) {
+        reader->reportError(ErrorCode::EXECUTION_EXCEPTION, "test complete");
+        reader->releaseResource();
+    };
+    for (int round = 0; round < 2; ++round) {
+        auto  reader   = make_stream(end + 23);
+        auto& resource = reader->streamCacheResource();
+        ASSERT_TRUE(resource.initKVBlock().ok());
+        ASSERT_EQ(reader->reuseLength(), end);
+        const auto& copies = resource.prefillResumeCopies();
+        ASSERT_EQ(copies.size(), config.groupTags().size() + weak.lock()->history_pages.size());
+        manager->blockBatchCopyByGroup(copies);
+        int marker = 10;
+        for (const auto& copy : copies) {
+            EXPECT_NE(copy.src, copy.dst);
+            auto src = bytes(copy.tag, copy.src);
+            auto dst = bytes(copy.tag, copy.dst);
+            EXPECT_TRUE(dst.eq(marker).all().item<bool>()) << copy.tag;
+            dst.fill_(201);
+            EXPECT_TRUE(src.eq(marker).all().item<bool>()) << copy.tag;
+            ++marker;
+        }
+        release_reader(reader);
+    }
+    auto damaged = weak.lock();
+    ASSERT_TRUE(damaged);
+    auto history = std::move(damaged->history_pages.back());
+    damaged->history_pages.pop_back();
+    auto missing_history = make_stream(end + 23);
+    ASSERT_TRUE(missing_history->streamCacheResource().initKVBlock().ok());
+    EXPECT_EQ(missing_history->reuseLength(), parent);
+    EXPECT_TRUE(missing_history->streamCacheResource().prefillResumeCopies().empty());
+    release_reader(missing_history);
+    damaged->history_pages.emplace_back(std::move(history));
+    damaged->pages.pop_back();
+    auto missing_tag = make_stream(end + 23);
+    ASSERT_TRUE(missing_tag->streamCacheResource().initKVBlock().ok());
+    EXPECT_EQ(missing_tag->reuseLength(), parent);
+    EXPECT_TRUE(missing_tag->streamCacheResource().prefillResumeCopies().empty());
+    release_reader(missing_tag);
+}
+
 TEST_F(DSV4AllocatorTest, CanceledPrefillReleasesPrivatePagesForEveryGroup) {
     auto          config = makeDSV4AllocatorConfig();
     KVCacheConfig options;
@@ -2989,7 +3115,8 @@ TEST_F(DSV4AllocatorTest, CanceledPrefillReleasesPrivatePagesForEveryGroup) {
     const auto                before_writer = inventories();
     std::vector<BlockIdxType> private_ids;
     {
-        const auto round = preparePrefillCheckpoints(StreamGroups({stream}), [] { return true; });
+        stream->preparePrefillCheckpointRound();
+        const auto round = collectPreparedPrefillCheckpoints(StreamGroups({stream}));
         ASSERT_FALSE(stream->hasPendingAsyncBookkeeping());
         ASSERT_EQ(round.size(), 1u);
         ASSERT_EQ(resource.roundPrefillCheckpoints().size(), 1u);

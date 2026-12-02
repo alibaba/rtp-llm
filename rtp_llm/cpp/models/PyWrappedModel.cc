@@ -315,6 +315,7 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
     py_attn_inputs.prefix_lengths   = normalize_i32(inputs.prefix_lengths);
     py_attn_inputs.sequence_lengths = normalize_i32(inputs.sequence_lengths);
     py_attn_inputs.input_lengths    = normalize_i32(inputs.input_lengths);
+    py_attn_inputs.exact_prefill_continuation = inputs.resume_cache_copy;
     py_attn_inputs.cache_save_positions = inputs.cache_save_positions;
 #if !USING_CUDA
     // Non-CUDA platforms only support the host metadata pipeline (the device
@@ -1146,6 +1147,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
     } flag_guard{prepared_attention_inputs_};
     const bool has_sparse_saves = hasSparseCacheSaves(inputs);
     RTP_LLM_CHECK_WITH_INFO(!has_sparse_saves || supportsSparseCacheSave(), "rank has no prefill checkpoint writer");
+    const bool eager_checkpoint = has_sparse_saves || inputs.resume_cache_copy;
 
     if (hidden_state_capture_publisher_) {
         hidden_state_capture_publisher_->beginForward();
@@ -1158,7 +1160,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
     const bool has_context_request = inputs.input_lengths.size(0) != inputs.sequence_lengths.size(0);
     // Packed hidden-state collection is eager, not a generation-prefill graph attempt.
     GenerationPrefillCudaGraphStatus generation_prefill_cuda_graph_status =
-        !has_sparse_saves && !capture_hidden_states && owns_generation_prefill_cuda_graph_
+        !eager_checkpoint && !capture_hidden_states && owns_generation_prefill_cuda_graph_
                 && !is_prefill_cuda_graph_mode_ && has_context_request ?
             generation_prefill_cuda_graph_init_status_ :
             GenerationPrefillCudaGraphStatus::NOT_REQUESTED;
@@ -1178,7 +1180,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
         // the regular path rather than passing full-batch metadata to a slice.
         const bool has_multimodal_features =
             inputs.multimodal_features.has_value() && !inputs.multimodal_features->empty();
-        if (!has_sparse_saves && int(device_props_.enable_layer_micro_batch) && supports_micro_batch_
+        if (!eager_checkpoint && int(device_props_.enable_layer_micro_batch) && supports_micro_batch_
             && !has_multimodal_features) {
             return finalize_outputs(forwardMicroBatched(inputs, capture_hidden_states));
         }
@@ -1301,11 +1303,11 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
         auto&      graph_state  = selectGraphState(py_model_inputs.attention_inputs);
         const bool is_generation_prefill_runner =
             graph_runner != nullptr && graph_runner == generation_prefill_graph_runner_.get();
-        if (!has_sparse_saves && !capture_hidden_states && owns_generation_prefill_cuda_graph_ && has_context_request
+        if (!eager_checkpoint && !capture_hidden_states && owns_generation_prefill_cuda_graph_ && has_context_request
             && generation_prefill_graph_runner_ != nullptr && !is_generation_prefill_runner) {
             generation_prefill_cuda_graph_status = GenerationPrefillCudaGraphStatus::MIXED_PREFILL_DECODE_NOT_SUPPORTED;
         }
-        const bool can_run_graph = !has_sparse_saves && !capture_hidden_states && enable_cuda_graph_
+        const bool can_run_graph = !eager_checkpoint && !capture_hidden_states && enable_cuda_graph_
                                    && graph_runner != nullptr && graph_runner->canRun(py_model_inputs, graph_state);
         if (!capture_hidden_states && !inputs.warmup && !dspark_graph_budgets_.empty()
             && py_model_inputs.attention_inputs.is_target_verify) {
@@ -1320,7 +1322,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 py_model_inputs.attention_inputs.input_lengths.size(0),
                 py_model_inputs.input_ids.numel());
         }
-        if (!has_sparse_saves && !capture_hidden_states && is_generation_prefill_runner && !can_run_graph) {
+        if (!eager_checkpoint && !capture_hidden_states && is_generation_prefill_runner && !can_run_graph) {
             generation_prefill_cuda_graph_status =
                 graph_state.generation_prefill_status == GenerationPrefillCudaGraphStatus::NOT_REQUESTED ?
                     GenerationPrefillCudaGraphStatus::GRAPH_INPUT_SHAPE_MISMATCH :

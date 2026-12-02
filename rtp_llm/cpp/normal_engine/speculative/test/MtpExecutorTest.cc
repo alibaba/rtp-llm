@@ -1783,6 +1783,53 @@ void MtpExecutorTest::runSingleBatchPrefillScenario(bool simulate_cp_mutation, b
     }
 }
 
+TEST_F(MtpExecutorTest, ResumeCopyFailureEscapesBeforeTargetForward) {
+    class InvalidCopyProcessor final: public MtpBatchStreamProcessor {
+    public:
+        using MtpBatchStreamProcessor::MtpBatchStreamProcessor;
+        absl::StatusOr<GptModelInputs> gatherModelInput(const StreamGroups& groups, TensorHolder& holder) const override {
+            auto input = MtpBatchStreamProcessor::gatherModelInput(groups, holder);
+            if (input.ok()) {
+                input->kv_cache_update_mapping = torch::zeros({1, 2}, torch::kInt32);
+                input->resume_cache_copy = true;
+                input->require_complete_cache_copy = true;
+            }
+            return input;
+        }
+    };
+    for (const auto type : {SP_TYPE_MTP, SP_TYPE_DSPARK}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        MtpExecutorTestConfig config;
+        config.role_type = RoleType::PREFILL;
+        config.sp_type = type;
+        config.dspark_mask_token_id = 0;
+        auto components = createMtpExecutorComponents(config);
+        auto& executor = *components.executor;
+        auto* target = components.fake_target_model.get();
+        executor.setTargetModel(std::move(components.fake_target_model));
+        PDSepConfig pd;
+        pd.role_type = config.role_type;
+        SpeculativeExecutionConfig spec;
+        spec.type = type;
+        spec.gen_num_per_cycle = config.gen_num_per_cycle;
+        executor.setBatchProcessor(std::make_unique<InvalidCopyProcessor>(
+            components.model_config, pd, ProfilingDebugLoggingConfig{}, executor.cache_manager_->cacheConfig(), spec, false));
+        auto stream = createContextStream(components.model_config, components.runtime_config,
+                                          components.resource_context, {0, 1, 2, 3});
+        stream->streamCacheResource().prepared_prefill_checkpoint_end_ = 4;
+        MtpMetricsCollector metrics{};
+        try {
+            (void)executor.prefillStep({stream}, metrics, 0);
+            FAIL() << "invalid checkpoint copy returned normally";
+        } catch (const std::exception& e) {
+            EXPECT_NE(std::string(e.what()).find("cache update mapping must be a contiguous CPU int32"), std::string::npos);
+        }
+        EXPECT_EQ(target->forwardCount(), 0u);
+        EXPECT_FALSE(stream->hasError());
+        EXPECT_EQ(stream->preparedPrefillCheckpointEnd(), 4u);
+    }
+}
+
 TEST_F(MtpExecutorTest, testSingleBatchPrefill) {
     runSingleBatchPrefillScenario(/*simulate_cp_mutation=*/false);
 }

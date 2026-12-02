@@ -457,6 +457,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
         gathered_positions: Optional[torch.Tensor] = None,
         cp_ctx: Any = None,
         sparse_save_targets: Optional[SparseSaveTargets] = None,
+        preserve_history: bool = False,
     ) -> None:
         """Insert committed target features through one layer's own
         wkv/kv_norm/RoPE pipeline. Rows superseded by newer SWA ring
@@ -535,6 +536,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
                     cp_rank=int(attn._cp_ctx.cp_rank),
                     cp_size=int(attn._cp_ctx.cp_size),
                     compaction=compaction,
+                    preserve_history=preserve_history,
                 )
             else:
                 decode_write_swa_fp8(
@@ -701,6 +703,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
                     gathered_positions=gathered_positions,
                     cp_ctx=commit_ctx,
                     sparse_save_targets=sparse_save_targets,
+                    preserve_history=bool(getattr(swa_attention_inputs, "exact_prefill_continuation", False)),
                 )
                 if sparse_save_targets is not None:
                     sparse_save_targets.finish_layer(layer_idx, SWA_KV)

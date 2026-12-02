@@ -259,6 +259,9 @@ struct CompressedKVCacheSpec: public OpaqueKVCacheSpec {
 };
 
 struct FixedStateCacheSpec: public OpaqueKVCacheSpec {
+    // Scoring a compressed state reads the current compression group and any overlap groups.
+    uint32_t state_compression_ratio{0};
+    uint32_t state_overlap_groups{0};
     FixedStateCacheSpec(std::string tag                       = {},
                         uint32_t    seq_size_per_block        = 1,
                         uint32_t    kernel_seq_size_per_block = 1,
@@ -280,6 +283,10 @@ struct FixedStateCacheSpec: public OpaqueKVCacheSpec {
         const auto kernel      = SpecBuilder::kernelSeqSizePerBlock(desc, ctx, seq);
         auto       spec        = std::make_shared<FixedStateCacheSpec>(desc.tag, seq, kernel, 1);
         spec->entry_dtype_     = desc.entry_dtype;
+        if (desc.entry_count_mode == OpaqueBlockEntryCountMode::STATE_RING) {
+            spec->state_compression_ratio = desc.compression_ratio;
+            spec->state_overlap_groups    = desc.state_ring_overlap;
+        }
         const uint32_t entries = entryCount(desc, ctx, geometry);
         const size_t   payload = payloadBytes(desc.entry_elems, entries, desc.entry_dtype);
         const size_t   stride  = fixedStateBlockStrideBytes(desc, payload, entries, geometry);

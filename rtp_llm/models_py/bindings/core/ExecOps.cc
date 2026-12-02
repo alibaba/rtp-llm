@@ -308,21 +308,21 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
                                 layer_kv.tag.c_str(),
                                 key_blocks_per_group_block,
                                 cp_size);
-        const int prefix_length = prefix_lengths_host[context_index];
-        RTP_LLM_CHECK_WITH_INFO(prefix_length % static_cast<int>(base_seq_size_per_block) == 0,
-                                "cache-store tag=%s prefix_length=%d is not aligned to base "
-                                "tokens_per_block=%zu",
-                                layer_kv.tag.c_str(),
-                                prefix_length,
-                                base_seq_size_per_block);
-
-        const auto   input_index  = static_cast<int64_t>(decoder_batch_size + batch_id);
-        const int    input_length = input_lengths_host[input_index];
+        const int  prefix_length = prefix_lengths_host[context_index];
+        const auto input_index   = static_cast<int64_t>(decoder_batch_size + batch_id);
+        const int  input_length  = input_lengths_host[input_index];
+        RTP_LLM_CHECK_WITH_INFO(cp_size > 0, "producer cache-store requires a positive CP size");
+        RTP_LLM_CHECK_WITH_INFO(input_length >= 0 && prefix_length >= 0,
+                                "cache-store requires nonnegative input and prefix lengths");
+        const size_t total_tokens = static_cast<size_t>(prefix_length) + static_cast<size_t>(input_length);
         const size_t request_cache_key_count =
-            std::min(cache_keys_per_batch,
-                     static_cast<size_t>((input_length + static_cast<int>(base_seq_size_per_block) - 1)
-                                             / static_cast<int>(base_seq_size_per_block)
-                                         + prefix_length / static_cast<int>(base_seq_size_per_block)));
+            total_tokens / base_seq_size_per_block + (total_tokens % base_seq_size_per_block != 0);
+        RTP_LLM_CHECK_WITH_INFO(request_cache_key_count <= cache_keys_per_batch,
+                                "cache-store requires %zu base keys for prefix=%d input=%d but has width=%zu",
+                                request_cache_key_count,
+                                prefix_length,
+                                input_length,
+                                cache_keys_per_batch);
         if (request_cache_key_count == 0) {
             continue;
         }

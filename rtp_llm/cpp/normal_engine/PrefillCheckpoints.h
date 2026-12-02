@@ -6,18 +6,12 @@ namespace rtp_llm {
 
 using PrefillCheckpointRound = std::vector<std::pair<GenerateStreamPtr, size_t>>;
 
-template<class Supports>
-PrefillCheckpointRound preparePrefillCheckpoints(const StreamGroups& groups, Supports supports) {
+inline PrefillCheckpointRound collectPreparedPrefillCheckpoints(const StreamGroups& groups) {
     PrefillCheckpointRound round;
     for (const auto& stream : groups.contextStreams()) {
-        auto& resource = stream->streamCacheResource();
-        if (stream->hasError() || !resource.hasPrefillCheckpoints())
-            continue;
-        if (round.empty() && !supports())
-            break;
-        const size_t end = stream->prefixLength() + stream->contextLength();
-        resource.preparePrefillCheckpoints(end);
-        round.emplace_back(stream, end);
+        if (const auto end = stream->preparedPrefillCheckpointEnd()) {
+            round.emplace_back(stream, *end);
+        }
     }
     return round;
 }

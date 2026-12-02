@@ -946,6 +946,54 @@ TEST_F(NormalBatchStreamProcessorTest, gatherExecutionModesPreserveFlagsAndError
     }
 }
 
+TEST_F(NormalBatchStreamProcessorTest, EmitsOnlyCompletePdRowsAndPreservesZeroHash) {
+    ResourceContext context;
+    ModelConfig     model;
+    model.max_seq_len = 2048;
+    model.vocab_size  = 2048;
+    model.num_layers  = 1;
+    PDSepConfig pd;
+    pd.role_type = RoleType::PREFILL;
+    CacheConfig cache;
+    initFullCacheConfig(cache, model.num_layers);
+    cache.seq_size_per_block = 256;
+    const CacheKeysType seven{101, 102, 103, 104, 105, 106, 0};
+    auto                streamWithKeys = [&](bool publish, const std::vector<CacheKeysType>& keys) {
+        auto input                                   = make_shared<GenerateInput>();
+        input->input_ids                             = torch::arange(1544, torch::kInt32);
+        input->generate_config                       = make_shared<GenerateConfig>();
+        input->generate_config->pd_separation        = publish;
+        input->generate_config->num_return_sequences = keys.size();
+        auto stream = make_shared<NormalGenerateStream>(input, model, RuntimeConfig{}, context, nullptr);
+        BatchKVCacheResource resource;
+        resource.resetBatchSize(keys.size());
+        resource.initGroups(cache.topologyPtr());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            resource.setBatchBlocks(i, "default", {1, 2, 3, 4, 5, 6, 7});
+            resource.setBatchCacheKeys(i, keys[i]);
+        }
+        stream->setKVCache(resource);
+        stream->generate_status_->status = StreamState::RUNNING;
+        stream->setReuseLength(1300);
+        return stream;
+    };
+    auto short_row = seven;
+    short_row.pop_back();
+    auto                       damaged = streamWithKeys(true, {seven, short_row});
+    auto                       healthy = streamWithKeys(true, {seven});
+    auto                       local   = streamWithKeys(false, {short_row});
+    NormalBatchStreamProcessor processor(model, pd, ProfilingDebugLoggingConfig{}, cache, false);
+    TensorHolder               holder;
+    auto                       inputs = processor.gatherModelInput(StreamGroups({damaged, healthy, local}), holder);
+    ASSERT_TRUE(inputs.ok());
+    EXPECT_TRUE(damaged->hasError());
+    EXPECT_FALSE(healthy->hasError());
+    EXPECT_FALSE(local->hasError());
+    EXPECT_TRUE(
+        torch::equal(inputs->request_pd_separation.cpu(), torch::tensor({false, false, true, false}, torch::kBool)));
+    EXPECT_EQ(inputs->cache_keys[2][6].item<int64_t>(), 0);
+}
+
 TEST_F(NormalBatchStreamProcessorTest, testCacheKeyWidthIndependentOfBlockTable) {
     ResourceContext resource_context;
     ModelConfig     model_config;

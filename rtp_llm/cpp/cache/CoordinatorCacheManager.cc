@@ -97,7 +97,8 @@ bool CoordinatorCacheManager::init() {
     return true;
 }
 
-MallocResult CoordinatorCacheManager::initMalloc(const MallocInfo& malloc_info) {
+MallocResult CoordinatorCacheManager::initMalloc(const MallocInfo&           malloc_info,
+                                                 const PrefillMatchObserver& on_prefill_match) {
     auto finalize_init_failure = [this, &malloc_info](MallocResult result) {
         // Cache matching can satisfy part of a request from lower tiers, so
         // classify capacity only after materialization fails. Use the
@@ -113,7 +114,8 @@ MallocResult CoordinatorCacheManager::initMalloc(const MallocInfo& malloc_info) 
         return result;
     };
 
-    auto init_result = initMallocForCommonLen(malloc_info);
+    auto init_result = on_prefill_match ? matchAndMaterializeInitialBlocks(malloc_info, on_prefill_match) :
+                                          initMallocForCommonLen(malloc_info);
     if (malloc_info.batch_kv_cache_resource != nullptr) {
         const CacheKeysType& cache_keys = malloc_info.batch_kv_cache_resource->cacheKeys(0);
         init_result.device_input_length = static_cast<int64_t>(cache_keys.size()) * config_.seq_size_per_block;
@@ -187,7 +189,8 @@ CoordinatorCacheManager::initBlockDemand(const MallocInfo& malloc_info, size_t p
                                           InitBlockDemand{0, planned_blocks - held_blocks};
 }
 
-MallocResult CoordinatorCacheManager::malloc(const MallocInfo& malloc_info) {
+MallocResult CoordinatorCacheManager::malloc(const MallocInfo&           malloc_info,
+                                             const PrefillMatchObserver& on_prefill_match) {
     // Keep capacity classification and the physical allocations it authorizes
     // in one transaction.  Decode-side P/D admission invokes this entry point
     // from concurrent RPC threads, while running streams can allocate from the
@@ -205,7 +208,7 @@ MallocResult CoordinatorCacheManager::malloc(const MallocInfo& malloc_info) {
     }
 
     if (malloc_info.batch_kv_cache_resource->curBlocksNum() == 0) {
-        auto result = initMalloc(malloc_info);
+        auto result = initMalloc(malloc_info, on_prefill_match);
         lock.unlock();
         auto context = std::dynamic_pointer_cast<LoadAsyncContext>(result.async_context);
         if (result.success && context && context->needBackendMatch()) {
@@ -512,6 +515,11 @@ CoordinatorCacheManager::prepareKVCache(const CacheKeysType&                 cac
 }
 
 MallocResult CoordinatorCacheManager::initMallocForCommonLen(const MallocInfo& malloc_info) {
+    return matchAndMaterializeInitialBlocks(malloc_info, {});
+}
+
+MallocResult CoordinatorCacheManager::matchAndMaterializeInitialBlocks(const MallocInfo&           malloc_info,
+                                                                       const PrefillMatchObserver& on_prefill_match) {
     auto&       kv_resource       = malloc_info.batch_kv_cache_resource;
     const int   seq_len           = malloc_info.complete_token_ids->seqLength();
     const auto  projection        = cacheProjection();
@@ -564,6 +572,16 @@ MallocResult CoordinatorCacheManager::initMallocForCommonLen(const MallocInfo& m
         }
         return result;
     };
+
+    if (on_prefill_match) {
+        try {
+            on_prefill_match(CpManager::reuseTokens(prepared.matched_device_blocks, reuse_unit_tokens),
+                             load_context != nullptr);
+        } catch (...) {
+            rollback();
+            throw;
+        }
+    }
 
     if (load_context && load_context->needBackendMatch()) {
         auto deferred_prepared = std::make_shared<PreparedKVCache>(std::move(prepared));

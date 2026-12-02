@@ -439,6 +439,7 @@ GptModelInputs NormalModelInputGatherer::allocateModelInputBuffers(const StreamG
     size_t       save_points              = 0;
     for (const auto& stream : stream_groups.contextStreams()) {
         const auto& checkpoints = stream->streamCacheResource().roundPrefillCheckpoints();
+        total_block_copy_num += stream->streamCacheResource().prefillResumeCopies().size();
         save_points             = std::max(save_points, checkpoints.size());
         for (const auto& checkpoint : checkpoints)
             total_block_copy_num += checkpoint->history_copies.size();
@@ -716,6 +717,8 @@ absl::Status NormalModelInputGatherer::processContextStreams(GptModelInputs&    
             RTP_LLM_LOG_TRACE("context stream: %s", stream->debugString().c_str());
         }
 
+        bool       publish_pd   = stream->queryPdSep();
+        const auto first_pd_row = ctx.batch_idx - ctx.total_decode_batch_size;
         for (auto i = 0; i < current_batch_size; ++i) {
             const auto prefill_batch_idx = ctx.batch_idx - ctx.total_decode_batch_size;
             model_input.trace_ids.push_back(stream->traceId());
@@ -772,6 +775,22 @@ absl::Status NormalModelInputGatherer::processContextStreams(GptModelInputs&    
 
             copyKvCacheBlocksToModelInput(model_input, stream, i, ctx.batch_idx);
 
+            // A short row is indistinguishable from valid zero hashes once packed into the padded matrix.
+            if (publish_pd && config_.role_type == RoleType::PREFILL && !model_input.is_fake_stream
+                && !model_input.warmup) {
+                const size_t base = config_.seq_size_per_block;
+                RTP_LLM_CHECK_WITH_INFO(base > 0, "PD cache key stride must be positive");
+                const size_t end      = static_cast<size_t>(stream->prefixLength()) + input_tokens.size();
+                const size_t required = end / base + (end % base != 0);
+                if (required
+                    && (!ctx.max_blocks_num || !stream->hasCacheKeys() || stream->cacheKeys(i).size() < required)) {
+                    publish_pd = false;
+                    if (!stream->hasError()) {
+                        stream->reportError(ErrorCode::EXECUTION_EXCEPTION,
+                                            "PD cache keys do not cover the computed token range");
+                    }
+                }
+            }
             if (ctx.max_blocks_num && config_.role_type == RoleType::PREFILL && stream->hasCacheKeys()) {
                 RTP_LLM_CHECK_WITH_INFO(static_cast<int64_t>(stream->cacheKeys(i).size())
                                             <= model_input.cache_keys.size(1),
@@ -785,16 +804,22 @@ absl::Status NormalModelInputGatherer::processContextStreams(GptModelInputs&    
             }
 
             *(model_input.request_id.data_ptr<int64_t>() + prefill_batch_idx) = stream->streamId();
-            *(reinterpret_cast<bool*>(model_input.request_pd_separation.data_ptr()) + prefill_batch_idx) =
-                stream->queryPdSep();
 
             ctx.batch_idx += 1;
             ctx.token_idx += input_tokens.size();
         }
+        // A request with several output rows is published only when every row is complete.
+        std::fill_n(model_input.request_pd_separation.data_ptr<bool>() + first_pd_row, current_batch_size, publish_pd);
 
         addCacheUpdateCopy(
             ctx, stream->streamCacheResource().getKVBlockUpdateMapping(), model_input.kv_cache_group_tags);
         const auto& checkpoints = stream->streamCacheResource().roundPrefillCheckpoints();
+        const auto& resume      = stream->streamCacheResource().prefillResumeCopies();
+        if (!resume.empty()) {
+            addCacheUpdateCopy(ctx, resume, model_input.kv_cache_group_tags);
+            model_input.resume_cache_copy           = true;
+            model_input.require_complete_cache_copy = true;
+        }
         if (!checkpoints.empty()) {
             const auto row       = ctx.batch_idx - stream_groups.totalDecodeBatchSize() - 1;
             auto       positions = model_input.cache_save_positions.accessor<int64_t, 2>();

@@ -46,6 +46,10 @@ std::shared_ptr<const CacheTopology> warmupCacheTopology() {
 }  // namespace
 
 void StreamCacheResource::preparePrefillCheckpoints(size_t executed_end) {
+    if (prepared_prefill_checkpoint_end_)
+        return;
+    if (!resume_copies_.empty())
+        prepared_prefill_checkpoint_end_ = executed_end;
     if (!hasPrefillCheckpoints() || stream_->currentBatchSize() != 1) {
         return;
     }
@@ -57,12 +61,25 @@ void StreamCacheResource::preparePrefillCheckpoints(size_t executed_end) {
         auto checkpoint = resource_context_.cache_manager->preparePrefillCheckpoint(
             *prefill_endpoint_candidates_, *stream_->completeTokenIdsPtr(), *batch_kv_cache_resource_, prefix, point);
         if (checkpoint) {
+            // Both copies run in the same batch. Seed a new checkpoint straight from the pinned
+            // source when its history would otherwise depend on an unfinished continuation copy.
+            for (auto& history : checkpoint->history_copies) {
+                for (const auto& resume : resume_copies_) {
+                    if (history.tag == resume.tag && history.src == resume.dst)
+                        history.src = resume.src;
+                }
+            }
             round_checkpoints_.push_back(std::move(checkpoint));
+            prepared_prefill_checkpoint_end_ = executed_end;
         }
     }
 }
 
 void StreamCacheResource::finishPrefillCheckpoints(size_t executed_end) {
+    RTP_LLM_CHECK(prepared_prefill_checkpoint_end_ == executed_end);
+    prepared_prefill_checkpoint_end_.reset();
+    resume_copies_.clear();
+    resume_source_.reset();
     for (auto& checkpoint : round_checkpoints_) {
         RTP_LLM_CHECK(checkpoint->endpoint <= executed_end);
         checkpoint->history_copies.clear();
@@ -72,6 +89,9 @@ void StreamCacheResource::finishPrefillCheckpoints(size_t executed_end) {
 }
 
 void StreamCacheResource::init(int batch_size) {
+    prepared_prefill_checkpoint_end_.reset();
+    resume_source_.reset();
+    resume_copies_.clear();
     prefill_endpoint_candidates_.reset();
     completed_checkpoints_.clear();
     round_checkpoints_.clear();
@@ -230,6 +250,9 @@ int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
         }
 
         completed_checkpoints_.clear();
+        prepared_prefill_checkpoint_end_.reset();
+        resume_source_.reset();
+        resume_copies_.clear();
         round_checkpoints_.clear();
         resource_context_.cache_manager->free(free_info);
     }
@@ -293,7 +316,22 @@ absl::Status StreamCacheResource::initKVBlock() {
     malloc_info.enable_remove_skipped_blocks = false;
     malloc_info.enable_storage_backend       = !skip_remote_cache_;
 
-    MallocResult result = resource_context_.cache_manager->malloc(malloc_info);
+    auto&                                         manager = *resource_context_.cache_manager;
+    std::weak_ptr<const PrefillDeviceCheckpoint>  resume_candidate;
+    std::optional<PrefillEndpointCandidates>      candidates;
+    CoordinatorCacheManager::PrefillMatchObserver on_prefill_match;
+    if (is_first_malloc && !prefill_endpoint_candidates_ && resource_context_.role_type == RoleType::PREFILL
+        && malloc_info.reuse_cache && (enableDeviceCache() || enableMemoryCache() || enableDiskCache())
+        && stream_->isContextStream() && stream_->seqLength() == stream_->inputLength()
+        && manager.supportsPrefillCheckpoints()) {
+        on_prefill_match = [&](size_t canonical_prefix, bool pending_load) {
+            // Ordinary request allocation can reclaim a prospective checkpoint under pressure.
+            if (enableDeviceCache() && !pending_load)
+                resume_candidate = manager.matchPrefillResume(malloc_info, canonical_prefix);
+            candidates = manager.identifyPrefillEndpoints(malloc_info);
+        };
+    }
+    MallocResult result = manager.malloc(malloc_info, on_prefill_match);
     recordCacheReuseMallocResult(result);
     if (!result.success) {
         malloc_failed_times_++;
@@ -315,10 +353,11 @@ absl::Status StreamCacheResource::initKVBlock() {
         return absl::InternalError("malloc failed with unknown status");
     }
 
-    if (is_first_malloc && !prefill_endpoint_candidates_ && resource_context_.role_type == RoleType::PREFILL
-        && malloc_info.reuse_cache && (enableDeviceCache() || enableMemoryCache() || enableDiskCache())
-        && stream_->isContextStream() && stream_->seqLength() == stream_->inputLength()) {
-        prefill_endpoint_candidates_ = resource_context_.cache_manager->identifyPrefillEndpoints(malloc_info);
+    if (candidates) {
+        prefill_endpoint_candidates_ = std::move(candidates);
+        resume_source_ = manager.bindPrefillResume(*batch_kv_cache_resource_, resume_candidate, resume_copies_);
+        if (resume_source_)
+            result.reuse_len = resume_source_->endpoint;
     }
 
     // HOST/DISK reuse is published after the asynchronous load completes.

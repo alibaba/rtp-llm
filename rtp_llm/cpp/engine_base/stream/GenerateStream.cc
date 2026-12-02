@@ -363,6 +363,22 @@ void GenerateStream::endDecodePublicationSubmission() {
     if (release) tryReleaseResourceAfterBookkeeping();
 }
 
+void GenerateStream::preparePrefillCheckpointRound() {
+    std::lock_guard<std::mutex> lock(*mutex_);
+    auto&                       resource = *stream_cache_resource_;
+    if (!hasErrorWithoutLock() && !resource.isResourceReleased() && isContextStream()
+        && (resource.hasPrefillCheckpoints() || !resource.prefillResumeCopies().empty())) {
+        resource.preparePrefillCheckpoints(prefixLength() + contextLength());
+    }
+}
+
+std::optional<size_t> GenerateStream::preparedPrefillCheckpointEnd() const {
+    std::lock_guard<std::mutex> lock(*mutex_);
+    if (hasErrorWithoutLock() || stream_cache_resource_->isResourceReleased())
+        return std::nullopt;
+    return stream_cache_resource_->preparedPrefillCheckpointEnd();
+}
+
 void GenerateStream::finishPrefillCheckpoints(size_t executed_end) {
     std::lock_guard<std::mutex> lock(*mutex_);
     if (!hasErrorWithoutLock() && !stream_cache_resource_->isResourceReleased())

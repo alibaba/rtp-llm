@@ -36,6 +36,12 @@ public:
     bool hasPrefillCheckpoints() const {
         return prefill_endpoint_candidates_ && !prefill_endpoint_candidates_->token_ends.empty();
     }
+    const auto& prefillResumeCopies() const {
+        return resume_copies_;
+    }
+    std::optional<size_t> preparedPrefillCheckpointEnd() const {
+        return prepared_prefill_checkpoint_end_;
+    }
     void        preparePrefillCheckpoints(size_t executed_end);
     void        finishPrefillCheckpoints(size_t executed_end);
     const auto& roundPrefillCheckpoints() const {
@@ -163,6 +169,9 @@ private:
     GenerateStream*                stream_;
     BatchKVCacheResourcePtr        batch_kv_cache_resource_;
     ResourceContext                resource_context_;
+    std::shared_ptr<const PrefillDeviceCheckpoint>        resume_source_;
+    std::vector<TaggedBlockIdPair>                        resume_copies_;
+    std::optional<size_t>                                 prepared_prefill_checkpoint_end_;
     std::vector<std::shared_ptr<PrefillDeviceCheckpoint>> round_checkpoints_;
     std::vector<std::shared_ptr<PrefillDeviceCheckpoint>> completed_checkpoints_;
     std::optional<PrefillEndpointCandidates> prefill_endpoint_candidates_;

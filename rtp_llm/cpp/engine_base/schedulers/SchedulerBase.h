@@ -23,6 +23,15 @@ public:
     enqueueGroup(const std::vector<GenerateStreamPtr>& streams)     = 0;
     virtual absl::StatusOr<std::list<GenerateStreamPtr>> schedule() = 0;
 
+    // Called by the TP owner after the final batch is selected, including any
+    // refresh or pruning of an asynchronously prepared batch.
+    void preparePrefillCheckpoints(const std::list<GenerateStreamPtr>& streams) {
+        for (const auto& stream : streams) {
+            if (stream->isContextStream())
+                stream->preparePrefillCheckpointRound();
+        }
+    }
+
     // Conservative-KV scheduling variant for async execution. The async path
     // schedules step N+1 before step N's specUpdate has run, so seq_len is not
     // yet authoritative. Conservative variants reserve the maximum possible

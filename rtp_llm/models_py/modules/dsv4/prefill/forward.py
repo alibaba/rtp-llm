@@ -459,6 +459,7 @@ def forward_layers(
     cache_store_source = (
         attention_inputs if attention_inputs is not None else attn_inputs
     )
+    protect_short_prefix = bool(getattr(attn_inputs, "exact_prefill_continuation", False))
     write_cache_store_impl = None
     write_cache_store_impl_by_tag = None
     sparse_save_by_tag: Dict[str, SparseSaveTargets] = {}
@@ -666,6 +667,8 @@ def forward_layers(
                 else v4.layers
             )
             for layer_idx, layer_call in enumerate(layer_calls):
+                if protect_short_prefix:
+                    v4.layers[layer_idx].attn._protect_short_prefix = True
                 if sparse_save_by_tag:
                     v4.layers[layer_idx].attn._sparse_save_targets = sparse_save_by_tag
                 with layer_forward_range(layer_idx):
@@ -746,6 +749,9 @@ def forward_layers(
                             )
                         _rt.record(f"layer{layer_idx:02d}_last", layer_last)
     finally:
+        if protect_short_prefix:
+            for layer in v4.layers:
+                layer.attn._protect_short_prefix = False
         if sparse_save_by_tag:
             for layer in v4.layers:
                 layer.attn._sparse_save_targets = None

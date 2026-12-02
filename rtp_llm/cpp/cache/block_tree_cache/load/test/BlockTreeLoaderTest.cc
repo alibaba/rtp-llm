@@ -102,6 +102,56 @@ protected:
     void writeImpl(const StorageRequest&) override {}
 };
 
+TEST(BlockTreeLoaderTest, ExactDeviceLeafRequiresContiguousFullParentTokensAndIdentity) {
+    if (!cudaAvailable())
+        GTEST_SKIP() << "CUDA not available";
+    FullSWAEnvironmentOptions options;
+    options.path_length = 1;
+    options.enable_disk = false;
+    auto env            = FullSWAEnvironment::create(options);
+    ASSERT_TRUE(env);
+    env->insertRequestPath();
+    env->cache->insert(env->keys, {env->resourcesForPathNode(0)}, Tier::DEVICE, false, {}, 0, 0, {{1, 2}});
+    env->releaseRequestRefs();
+    auto leaf            = std::make_shared<PrefillDeviceCheckpoint>();
+    leaf->endpoint       = 3;
+    leaf->key            = 71;
+    leaf->canonical_path = env->keys;
+    leaf->edge_tokens    = {3};
+    std::vector<std::string> tags;
+    for (const auto& group : env->groups) {
+        for (size_t i = 0; i < group->groupTags().size(); ++i) {
+            const auto& pool = group->devicePools()[i];
+            const auto  id   = pool->malloc();
+            ASSERT_TRUE(id);
+            tags.push_back(group->groupTags()[i]);
+            leaf->pages.emplace_back(tags.back(), *id, pool);
+        }
+    }
+    ASSERT_TRUE(env->cache->publishPrefillCheckpoint(std::move(leaf), tags));
+    auto find = [&](const std::vector<int>& tokens, CacheKeyType key) {
+        return env->cache->matchPrefillCheckpoint(
+            env->keys, tokens, 2, tags, [key](size_t end, CacheKeyType stored) { return end == 3 && key == stored; });
+    };
+    EXPECT_FALSE(find({7, 2, 3, 4}, 71));
+    EXPECT_FALSE(find({1, 2, 5, 4}, 71));
+    EXPECT_FALSE(find({1, 2, 3, 4}, 70));
+    EXPECT_FALSE(find({1, 2, 3}, 71));
+    auto pin = find({1, 2, 3, 4}, 71);
+    ASSERT_TRUE(pin);
+    const auto id   = pin->pages.front().id;
+    const auto pool = pin->pages.front().pool;
+    // Precise reclamation cannot invalidate the pinned page, even under pressure.
+    env->cache->evictForGroup(tags.front(), 1);
+    EXPECT_TRUE(pool->isAllocated(id));
+    EXPECT_EQ(pin->pages.front().id, id);
+    env->evictAll(Tier::DEVICE);
+    EXPECT_FALSE(find({1, 2, 3, 4}, 71));
+    pin.reset();
+    env->cache->evictForGroup(tags.front(), 1);
+    EXPECT_FALSE(pool->isAllocated(id));
+}
+
 TEST(BlockTreeLoaderTest, TokenProbeDoesNotStartLowerTierLoad) {
     if (!cudaAvailable()) {
         GTEST_SKIP() << "CUDA not available";

@@ -109,7 +109,15 @@ public:
     const CacheConfig& getMTPModuleCacheConfig(int mtp_module_id) const;
 
     // 显存管理和缓存分配
-    MallocResult malloc(const MallocInfo& malloc_info);
+    MallocResult                                   malloc(const MallocInfo&                                    malloc_info,
+                                                          const CoordinatorCacheManager::PrefillMatchObserver& on_prefill_match = {});
+    bool                                           supportsPrefillCheckpoints() const;
+    std::shared_ptr<const PrefillDeviceCheckpoint> matchPrefillResume(const MallocInfo& request,
+                                                                      size_t            canonical_prefix) const;
+    std::shared_ptr<const PrefillDeviceCheckpoint>
+                                             bindPrefillResume(BatchKVCacheResource&                               runtime,
+                                                               const std::weak_ptr<const PrefillDeviceCheckpoint>& candidate,
+                                                               std::vector<TaggedBlockIdPair>&                     copies) const;
     std::shared_ptr<PrefillDeviceCheckpoint> preparePrefillCheckpoint(const PrefillEndpointCandidates& candidates,
                                                                       const CompleteTokenIds&          tokens,
                                                                       const BatchKVCacheResource&      runtime,

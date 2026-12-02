@@ -63,14 +63,14 @@ def create_view(base, mode, view):
     return view
 
 
-def make_inputs(encode, collision=False):
+def make_inputs(encode, collision=False, stem="Cache registration sample:"):
     def pad(prompt, size):
         result = prompt + " record" * (size - len(encode(prompt)))
         if len(encode(result)) != size:
             raise ValueError(f"unexpected tokenization at {size}")
         return result
 
-    prefix = pad("Cache registration sample:", 800)
+    prefix = pad(stem, 800)
     source = pad(prefix + " red", 1300)
     branch = prefix + " blue"
     cut = pad(branch, 1091)
@@ -108,7 +108,7 @@ def make_inputs(encode, collision=False):
 def required_writers(mode, compress_ratios, target_layers, cp):
     swa = (
         "quantize_and_insert_k_cache_cp_byte_sliced"
-        if cp == 2
+        if cp > 1
         else "quantize_and_insert_k_cache"
     )
     state, compressed = "run_save_partial_states", "run_fused_compress_kv_write"

@@ -105,6 +105,56 @@ bool BlockTreeLoader::validMatch(std::vector<TreeNode*>&            path,
     return valid_block_count > 0;
 }
 
+std::shared_ptr<const PrefillDeviceCheckpoint>
+BlockTreeLoader::matchPrefillCheckpointLocked(const CacheKeysType&                             canonical_path,
+                                              const std::vector<int>&                          tokens,
+                                              size_t                                           stride,
+                                              const std::vector<std::string>&                  required_tags,
+                                              const std::function<bool(size_t, CacheKeyType)>& eligible) {
+    if (!enable_device_cache_ || stride == 0 || required_tags.empty() || !eligible)
+        return {};
+    const TreeNode* parent = tree_->root();
+    size_t          begin  = 0;
+    for (auto key : canonical_path) {
+        const auto child = parent->children.find(key);
+        if (child == parent->children.end() || child->second->prefill_checkpoint || tokens.size() - begin < stride)
+            return {};
+        parent = child->second;
+        for (const auto& group : tree_->groupSets()) {
+            if (group->groupType() != CacheGroupType::FULL)
+                continue;
+            const auto& resource = parent->group_set_resources[group->groupSetId()];
+            if (resource.transfer_state != GroupSetTransferState::IDLE || !resource.hasCompleteDeviceValue())
+                return {};
+        }
+        const auto& edge = parent->token_ids;
+        if (edge.size() != stride || !std::equal(edge.begin(), edge.end(), tokens.begin() + begin))
+            return {};
+        begin += stride;
+    }
+    std::shared_ptr<const PrefillDeviceCheckpoint> best;
+    for (const auto& [key, child] : parent->children) {
+        const auto& source = child->prefill_checkpoint;
+        if (!source || source->endpoint <= begin || source->endpoint >= tokens.size()
+            || source->endpoint - begin > stride || source->endpoint - begin != child->token_ids.size()
+            || (best && source->endpoint <= best->endpoint) || source->pages.size() != required_tags.size()
+            || !std::equal(child->token_ids.begin(), child->token_ids.end(), tokens.begin() + begin)
+            || !eligible(source->endpoint, key))
+            continue;
+        bool complete = true;
+        for (size_t i = 0; i < required_tags.size(); ++i) {
+            const auto& page = source->pages[i];
+            if (page.tag != required_tags[i] || !page.in_tree || !page.pool || isNullBlockIdx(page.id)) {
+                complete = false;
+                break;
+            }
+        }
+        if (complete)
+            best = source;
+    }
+    return best;
+}
+
 BlockIndicesType BlockTreeLoader::matchedBlocksForGroup(std::string_view                      group_tag,
                                                         const std::vector<MultiNodeResource>& matched_resources) const {
     const ReusableGroupLocation* location = tree_->reusableGroupLocation(group_tag);

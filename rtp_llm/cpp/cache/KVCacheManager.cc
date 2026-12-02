@@ -39,6 +39,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/StorageCompletionAdmission.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferRequestConverter.h"
 #include "rtp_llm/cpp/cache/KVCacheHashUtil.h"
+#include "rtp_llm/cpp/cache/OpaqueKVCacheSpec.h"
 #include "rtp_llm/cpp/cache/metrics/CachePoolMetrics.h"
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 #include "rtp_llm/cpp/metrics/RpcFailureMetrics.h"
@@ -69,6 +70,23 @@ public:
 };
 
 namespace {
+
+size_t firstPrefillHistorySlot(const GroupBase& group, size_t end, size_t span) {
+    const auto& policy = group.policy;
+    if (policy.group_type != CacheGroupType::SWA || policy.sliding_window_size <= 0)
+        return (end - 1) / span;
+    // DSV4's non-reusable HCA scratch advances at compression boundaries. A preceding
+    // SWA page is not required when the next HCA compression group starts in the terminal slot.
+    if (!policy.enable_prefix_reuse) {
+        const auto* state = dynamic_cast<const FixedStateCacheSpec*>(group.spec.get());
+        if (state && state->state_compression_ratio > 0) {
+            const size_t ratio      = state->state_compression_ratio;
+            const size_t next_group = end / ratio;
+            return (next_group - std::min<size_t>(next_group, state->state_overlap_groups)) * ratio / span;
+        }
+    }
+    return (end - std::min<size_t>(end, policy.sliding_window_size)) / span;
+}
 
 using DecodeFrozenPages = std::unordered_map<DeviceBlockPool*, std::unordered_set<BlockIdxType>>;
 
@@ -599,6 +617,117 @@ const CacheConfig& KVCacheManager::getMTPModuleCacheConfig(int mtp_module_id) co
     return *config_.mtp_sub_configs[mtp_module_id];
 }
 
+bool KVCacheManager::supportsPrefillCheckpoints() const {
+    return kv_cache_config_.enablePrefillPreciseReuse() && isAllocatorOwner() && block_tree_cache_
+           && cacheProjection().supportsPrecisePrefixReuse();
+}
+
+std::shared_ptr<const PrefillDeviceCheckpoint> KVCacheManager::matchPrefillResume(const MallocInfo& request,
+                                                                                  size_t canonical_prefix) const {
+    if (!supportsPrefillCheckpoints() || !block_tree_cache_->isDeviceCacheEnabled() || !request.enable_cache_lookup
+        || !request.reuse_cache || !request.complete_token_ids || !request.batch_kv_cache_resource
+        || request.batch_kv_cache_resource->batchSize() != 1)
+        return {};
+    auto&        runtime  = *request.batch_kv_cache_resource;
+    const auto   geometry = cacheProjection();
+    const size_t stride   = geometry.canonicalTokenStride();
+    if (!stride || canonical_prefix % stride)
+        return {};
+    auto&       ids    = *request.complete_token_ids;
+    const auto& keys   = runtime.cacheKeys(0);
+    const auto  tokens = ids.completeTokenIdsVec(0);
+    if (canonical_prefix >= tokens.size())
+        return {};
+    auto path = geometry.prefixKeys(keys, canonical_prefix);
+    if (path.size() != canonical_prefix / stride)
+        return {};
+    const auto& tags = config_.groupTags();
+    auto        source =
+        block_tree_cache_->matchPrefillCheckpoint(path, tokens, stride, tags, [&](size_t end, CacheKeyType key) {
+            return end <= static_cast<size_t>(config_.maxPrefixReuseTokens(ids.seqLength()))
+                   && ids.isValidPrefillEndpoint(end) && ids.isValidReuseLength(end, config_.cache_min_replay_tokens)
+                   && key
+                          == cacheKeyAtEndpoint(
+                              ids, tokens, keys, end, config_.seq_size_per_block, config_.cache_key_hash_seed);
+        });
+    if (!source)
+        return {};
+    // The terminal tag set alone does not prove that all fixed-window rows preceding G are present.
+    size_t history_index = 0;
+    for (const auto& tag : tags) {
+        const auto& policy = config_.group(tag).policy;
+        if (policy.group_type != CacheGroupType::SWA || policy.sliding_window_size <= 0)
+            continue;
+        const size_t end   = source->endpoint;
+        const size_t span  = geometry.groupLogicalPageTokens(tag);
+        const size_t first = firstPrefillHistorySlot(config_.group(tag), end, span);
+        for (size_t slot = first; slot < (end - 1) / span; ++slot) {
+            if (history_index == source->history_pages.size())
+                return {};
+            const auto& [stored_slot, page] = source->history_pages[history_index++];
+            if (stored_slot != slot || page.tag != tag || !page.in_tree || !page.pool || isNullBlockIdx(page.id))
+                return {};
+        }
+    }
+    if (history_index != source->history_pages.size())
+        return {};
+    return source;
+}
+
+std::shared_ptr<const PrefillDeviceCheckpoint>
+KVCacheManager::bindPrefillResume(BatchKVCacheResource&                               runtime,
+                                  const std::weak_ptr<const PrefillDeviceCheckpoint>& candidate,
+                                  std::vector<TaggedBlockIdPair>&                     copies) const {
+    if (candidate.expired())
+        return {};
+    auto source = block_tree_cache_->pinPrefillCheckpoint(candidate);
+    if (!source)
+        return {};
+    const auto geometry = cacheProjection();
+    // Reserve all replacements before changing the parent match. A failed group leaves the canonical
+    // page tables and their request references intact. An exclusively owned destination needs no extra allocation.
+    std::vector<std::pair<size_t, PrefillDeviceCheckpoint::Page>> replacements;
+    std::vector<TaggedBlockIdPair>                                mappings;
+    const size_t count = source->pages.size() + source->history_pages.size();
+    replacements.reserve(count);
+    mappings.reserve(count);
+    auto prepare = [&](const PrefillDeviceCheckpoint::Page& page, size_t slot) {
+        if (!page.pool || !page.in_tree || isNullBlockIdx(page.id))
+            return false;
+        const auto& blocks = runtime.blocks(0, page.tag);
+        if (slot >= blocks.size())
+            return false;
+        auto dst = blocks[slot];
+        if (isNullBlockIdx(dst) || !page.pool->isExclusiveRequestBlock(dst)) {
+            auto block = page.pool->malloc();
+            if (!block)
+                return false;
+            replacements.emplace_back(slot, PrefillDeviceCheckpoint::Page(page.tag, *block, page.pool));
+            dst = *block;
+        }
+        mappings.push_back({page.tag, page.id, dst});
+        return true;
+    };
+    for (const auto& page : source->pages) {
+        if (!prepare(page, (source->endpoint - 1) / geometry.groupLogicalPageTokens(page.tag)))
+            return {};
+    }
+    for (const auto& [slot, page] : source->history_pages) {
+        if (!prepare(page, slot))
+            return {};
+    }
+    for (auto& [slot, replacement] : replacements) {
+        auto&      ids      = runtime.mutableBlockIds(0, replacement.tag);
+        const auto previous = ids.blocks()[slot];
+        ids.setAt(slot, replacement.id);
+        if (!isNullBlockIdx(previous))
+            replacement.pool->decRef(previous);
+        replacement.pool.reset();  // The page table now owns this request reference.
+    }
+    copies = std::move(mappings);
+    return source;
+}
+
 std::shared_ptr<PrefillDeviceCheckpoint>
 KVCacheManager::preparePrefillCheckpoint(const PrefillEndpointCandidates& candidates,
                                          const CompleteTokenIds&          tokens,
@@ -642,7 +771,16 @@ KVCacheManager::preparePrefillCheckpoint(const PrefillEndpointCandidates& candid
         if (!block) {
             return {};
         }
-        checkpoint->pages.emplace_back(std::move(tag), *block, pool);
+        checkpoint->pages.emplace_back(tag, *block, pool);
+        const auto& policy = config_.group(tag).policy;
+        if (policy.group_type == CacheGroupType::SWA && policy.sliding_window_size > 0) {
+            const size_t first = firstPrefillHistorySlot(config_.group(tag), end, span);
+            for (size_t i = first; i < slot; ++i) {
+                if (i >= blocks.size() || isNullBlockIdx(blocks[i]))
+                    return {};
+                checkpoint->history_pages.emplace_back(i, PrefillDeviceCheckpoint::Page(tag, blocks[i], pool));
+            }
+        }
         if (needs_history) {
             checkpoint->history_copies.push_back({group->tag(), blocks[slot], *block});
         }
@@ -651,8 +789,7 @@ KVCacheManager::preparePrefillCheckpoint(const PrefillEndpointCandidates& candid
 }
 
 std::optional<PrefillEndpointCandidates> KVCacheManager::identifyPrefillEndpoints(const MallocInfo& request) const {
-    if (!kv_cache_config_.enablePrefillPreciseReuse() || !block_tree_cache_
-        || !cacheProjection().supportsPrecisePrefixReuse()) {
+    if (!supportsPrefillCheckpoints()) {
         return std::nullopt;
     }
 
@@ -702,7 +839,8 @@ std::optional<PrefillEndpointCandidates> KVCacheManager::identifyPrefillEndpoint
 }
 
 // 显存管理和缓存分配
-MallocResult KVCacheManager::malloc(const MallocInfo& malloc_info) {
+MallocResult KVCacheManager::malloc(const MallocInfo&                                    malloc_info,
+                                    const CoordinatorCacheManager::PrefillMatchObserver& on_prefill_match) {
     RTP_LLM_PROFILE_FUNCTION();
     const int64_t malloc_begin_time_us = currentTimeUs();
     RTP_LLM_CHECK(malloc_info.batch_kv_cache_resource && malloc_info.complete_token_ids);
@@ -735,7 +873,7 @@ MallocResult KVCacheManager::malloc(const MallocInfo& malloc_info) {
     }
     reportPrefillCacheHitMetrics(malloc_info, keys_initialized_now);
 
-    MallocResult  result             = coordinator_manager_->malloc(malloc_info);
+    MallocResult  result             = coordinator_manager_->malloc(malloc_info, on_prefill_match);
     const int64_t malloc_end_time_us = currentTimeUs();
     result.malloc_begin_time_us      = malloc_begin_time_us;
     if (result.load_attempted) {

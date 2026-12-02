@@ -155,6 +155,70 @@ def _select_cp_state_read_tail_blocks(
     )
 
 
+def _select_unaligned_state_read_tail_blocks(
+    state_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    *,
+    seq_start_per_req: torch.Tensor,
+    token_count: int,
+    state_tokens_per_block: int,
+) -> Optional[_CPStateReadSelection]:
+    if (
+        token_count <= 1
+        or state_tokens_per_block <= 0
+        or block_table.dim() != 2
+        or int(block_table.shape[1]) <= 0
+    ):
+        return None
+
+    bt = block_table.to(device=state_cache.device, dtype=torch.long).contiguous()
+    B = min(int(bt.shape[0]), int(seq_start_per_req.numel()))
+    max_blocks = int(bt.shape[1])
+    read_bt = torch.zeros_like(bt)
+    if B <= 0:
+        return _CPStateReadSelection(
+            block_ids=torch.empty((0,), device=bt.device, dtype=torch.long),
+            read_block_table=read_bt.to(dtype=block_table.dtype),
+        )
+
+    suffix_len = int(token_count) - 1
+    block_tokens = int(state_tokens_per_block)
+    # A short reuse point can place the required history across two physical
+    # blocks (e.g. CP2 G1025 needs CSA/indexer rows 1020..1024). Build the
+    # fixed maximum number of candidate columns entirely on-device so all CP
+    # ranks enter the same collective with the same tensor shape.
+    starts = seq_start_per_req[:B].to(device=bt.device, dtype=torch.long).reshape(B)
+    candidates = (suffix_len + block_tokens - 1) // block_tokens + 1
+    last_block = (starts - 1).clamp_min(0) // block_tokens
+    offsets = torch.arange(candidates - 1, -1, -1, device=bt.device)
+    raw_blocks = last_block[:, None] - offsets[None, :]
+    first_pos = (starts - suffix_len).clamp_min(0)
+    slot_valid = (starts[:, None] > 0) & (
+        raw_blocks >= first_pos[:, None] // block_tokens
+    )
+    slot_valid = slot_valid & (raw_blocks >= 0)
+    cols = raw_blocks.clamp_min(0) % max_blocks
+    block_ids = bt[:B].gather(1, cols)
+    slot_valid = slot_valid & (block_ids > 0)
+    block_ids = (
+        torch.where(slot_valid, block_ids, torch.zeros_like(block_ids))
+        .reshape(-1)
+        .contiguous()
+    )
+
+    slot_ids = torch.arange(
+        1, B * candidates + 1, device=bt.device, dtype=torch.long
+    ).view(B, candidates)
+    slot_ids = torch.where(slot_valid, slot_ids, torch.zeros_like(slot_ids))
+    read_bt[:B].scatter_reduce_(
+        1, cols, slot_ids.to(dtype=read_bt.dtype), reduce="amax", include_self=True
+    )
+    return _CPStateReadSelection(
+        block_ids=block_ids,
+        read_block_table=read_bt.to(dtype=block_table.dtype),
+    )
+
+
 def _select_cp_state_read_blocks(
     state_cache: torch.Tensor,
     block_table: torch.Tensor,
@@ -162,9 +226,11 @@ def _select_cp_state_read_blocks(
     seq_start_per_req: Optional[torch.Tensor],
     token_count: int,
     state_tokens_per_block: int,
+    exact: bool = False,
 ) -> _CPStateReadSelection:
     if seq_start_per_req is not None:
-        selection = _select_cp_state_read_tail_blocks(
+        select = _select_unaligned_state_read_tail_blocks if exact else _select_cp_state_read_tail_blocks
+        selection = select(
             state_cache,
             block_table,
             seq_start_per_req=seq_start_per_req,
@@ -236,6 +302,7 @@ def _build_cp_full_state_read_cache(
     token_count: int = 0,
     state_tokens_per_block: int = 0,
     selection_cache_key: Optional[Any] = None,
+    exact: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Gather CP-sliced fixed-state blocks into a compact full-ring read cache.
 
@@ -265,7 +332,7 @@ def _build_cp_full_state_read_cache(
     local_eb = int(state_cache.shape[1])
     hidden = int(state_cache.shape[2])
     selection: Optional[_CPStateReadSelection] = None
-    if selection_cache_key is not None:
+    if selection_cache_key is not None and not exact:
         selection = _CP_STATE_READ_SELECTION_CACHE.get(selection_cache_key)
     if selection is None:
         selection = _select_cp_state_read_blocks(
@@ -274,8 +341,9 @@ def _build_cp_full_state_read_cache(
             seq_start_per_req=seq_start_per_req,
             token_count=token_count,
             state_tokens_per_block=state_tokens_per_block,
+            exact=exact,
         )
-        if selection_cache_key is not None:
+        if selection_cache_key is not None and not exact:
             try:
                 _CP_STATE_READ_SELECTION_CACHE[selection_cache_key] = selection
             except TypeError:
@@ -301,6 +369,28 @@ def _build_cp_full_state_read_cache(
         read_cache, gathered, cp_size, num_blocks, local_eb, hidden
     )
     return read_cache, selection.read_block_table
+
+
+def _build_local_state_read_cache(
+    state_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    *,
+    seq_start_per_req: torch.Tensor,
+    token_count: int,
+    state_tokens_per_block: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Capture only prefix-history blocks before runtime ring writes."""
+    selection = _select_cp_state_read_blocks(
+        state_cache,
+        block_table,
+        seq_start_per_req=seq_start_per_req,
+        token_count=token_count,
+        state_tokens_per_block=state_tokens_per_block,
+        exact=True,
+    )
+    empty = torch.zeros_like(state_cache[:1])
+    selected = state_cache.index_select(0, selection.block_ids)
+    return torch.cat((empty, selected), dim=0), selection.read_block_table
 
 
 def _cp_sliced_state_read_needed(
@@ -859,17 +949,6 @@ class CompressorFP8(PoolBackedModule):
         cos_sin_cache = self._cos_sin_cache
         assert cos_sin_cache is not None
 
-        with record_function_range("dsv4.fp8.compressor.launch.save_partial_states"):
-            run_save_partial_states(
-                kv_flat,
-                score_flat,
-                self.ape,
-                meta.positions,
-                self._state_pool_3d,
-                meta.state_slots,
-                compress_ratio=self.compress_ratio,
-            )
-
         # Decode path passes seq_start=None: disable the raw branch so the
         # kernel only reads state_cache. seq_start value is then irrelevant.
         # Phase-3a part 4c: when meta carries per-request raw windows, the
@@ -883,26 +962,57 @@ class CompressorFP8(PoolBackedModule):
         raw_disabled = (seq_start is None) and not use_varlen_raw
         state_cache_for_read = self._state_pool_3d
         state_block_table_for_read = self._state_block_table
-        if _cp_sliced_state_read_needed(meta, self._cp_ctx, raw_disabled):
-            with record_function_range(
-                "dsv4.fp8.compressor.launch.cp_gather_state_read_cache"
-            ):
-                state_cache_for_read, state_block_table_for_read = (
-                    _build_cp_full_state_read_cache(
+        cp_state_read = _cp_sliced_state_read_needed(meta, self._cp_ctx, raw_disabled)
+        exact = getattr(self, "_protect_short_prefix", False)
+
+        def save_runtime_states():
+            with record_function_range("dsv4.fp8.compressor.launch.save_partial_states"):
+                run_save_partial_states(
+                    kv_flat,
+                    score_flat,
+                    self.ape,
+                    meta.positions,
+                    self._state_pool_3d,
+                    meta.state_slots,
+                    compress_ratio=self.compress_ratio,
+                )
+
+        if not exact:
+            save_runtime_states()
+        if cp_state_read or (exact and meta.has_prefix and not raw_disabled):
+            starts = meta.seq_start_per_req if use_varlen_raw else None
+            if exact and starts is None:
+                assert seq_start is not None
+                starts = torch.full(
+                    (int(self._state_block_table.shape[0]),),
+                    int(seq_start),
+                    device=meta.positions.device,
+                    dtype=torch.long,
+                )
+            state_window = (1 + int(self.overlap)) * self.compress_ratio
+            if cp_state_read:
+                with record_function_range("dsv4.fp8.compressor.launch.cp_gather_state_read_cache"):
+                    state_cache_for_read, state_block_table_for_read = _build_cp_full_state_read_cache(
                         self._state_pool_3d,
                         self._state_block_table,
                         int(self._cp_ctx.cp_size),
-                        seq_start_per_req=(
-                            meta.seq_start_per_req if use_varlen_raw else None
-                        ),
-                        token_count=(1 + int(self.overlap)) * self.compress_ratio,
+                        seq_start_per_req=starts,
+                        token_count=state_window,
                         state_tokens_per_block=self._state_tokens_per_block,
-                        # All layers of the same attention-type share this
-                        # meta object per forward, so layer 1 builds the
-                        # selection and layers 2..N reuse it.
                         selection_cache_key=meta,
+                        exact=exact,
                     )
-                )
+            else:
+                with record_function_range("dsv4.fp8.compressor.launch.local_state_read_cache"):
+                    state_cache_for_read, state_block_table_for_read = _build_local_state_read_cache(
+                        self._state_pool_3d,
+                        self._state_block_table,
+                        seq_start_per_req=starts,
+                        token_count=state_window,
+                        state_tokens_per_block=self._state_tokens_per_block,
+                    )
+        if exact:
+            save_runtime_states()
 
         sparse_targets = getattr(self, "_sparse_save_targets_by_tag", None)
         state_tag = getattr(self, "_sparse_state_tag", None)
