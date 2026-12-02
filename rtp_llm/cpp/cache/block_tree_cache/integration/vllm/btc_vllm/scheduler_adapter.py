@@ -39,6 +39,10 @@ class BtcSchedulerAdapter:
     ) -> None:
         self._scheduler = scheduler
         self._connector = connector
+        self._early = connector.early_receipts
+        if self._early is not None:
+            self._original_schedule = scheduler.schedule
+            scheduler.schedule = self._schedule
         self._committing: dict[str, Request] | None = None
         self._original_update = scheduler.update_from_output
         self._original_handle_stopped = scheduler._handle_stopped_request
@@ -49,6 +53,11 @@ class BtcSchedulerAdapter:
         scheduler._handle_stopped_request = self._handle_stopped_request
         scheduler._handle_invalid_blocks = self._handle_invalid_blocks
         scheduler._update_waiting_for_remote_kv = self._update_waiting_for_remote_kv
+
+    def _schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        assert self._early is not None
+        self._early.drain()
+        return self._original_schedule(throttle_prefills)
 
     def _get_local_prefix_cache_hit(
         self, request: Request, max_cache_hit_length: int | None = None
@@ -93,6 +102,8 @@ class BtcSchedulerAdapter:
                 if requests.get(req_id) is request and not request.is_finished():
                     self._publish(request)
             self._connector.balance_device(protected)
+            if self._early is not None:
+                self._early.retire(scheduler_output)
             return outputs
         finally:
             self._committing = None

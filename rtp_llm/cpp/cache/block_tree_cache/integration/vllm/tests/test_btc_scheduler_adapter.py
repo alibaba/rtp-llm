@@ -84,6 +84,7 @@ def test_btc_output_publication_respects_committed_pages_and_stop_order():
         _update_waiting_for_remote_kv=lambda _: None,
     )
     connector = SimpleNamespace(
+        early_receipts=None,
         prepare_scheduler_output=prepare,
         publish_computed_gpu_blocks=lambda req, end: events.append(
             (req.request_id, end)
@@ -120,6 +121,7 @@ def test_btc_load_publication_uses_cached_frontier_before_replay_trim():
         failed_recving_kv_req_ids=set(),
     )
     connector = SimpleNamespace(
+        early_receipts=None,
         finish_waiting_load=lambda _: True,
         publish_computed_gpu_blocks=lambda _req, end: publications.append(end),
     )
@@ -152,6 +154,7 @@ def test_invalidated_split_uses_vllm_failed_receive_path():
         failed_recving_kv_req_ids=failures,
     )
     connector = SimpleNamespace(
+        early_receipts=None,
         finish_waiting_load=reject_split,
         publish_computed_gpu_blocks=lambda _req, end: publications.append(end),
     )
@@ -527,15 +530,12 @@ def test_rank_receipt_keeps_failed_copy_live_until_safe():
     work = SimpleNamespace(id=op, kind=WorkKind.HOST_TO_DEVICE, participants=(0, 1, 2), pages=())
     completed = []
     published = []
-    scheduler = SimpleNamespace(
-        _device_work={op: work},
-        _device_receipts={op: {}},
-        _finished=set(),
-        _failed=set(),
-        native=SimpleNamespace(complete=completed.extend),
-        _advance=lambda: None,
-        _publish_loaded=published.append,
-    )
+    scheduler = _admission_scheduler()
+    scheduler._device_work = {op: work}
+    scheduler._device_receipts = {op: {}}
+    scheduler._native = SimpleNamespace(complete=completed.extend)
+    scheduler._advance = lambda: None
+    scheduler._publish_loaded = published.append
     early = BtcRankReceipts({op: {1: RankResult(False, False)}})
     late = BtcRankReceipts({op: {1: RankResult(True, True)}})
     assert early.aggregate(late).jobs == late.aggregate(early).jobs == {
@@ -571,6 +571,7 @@ def test_device_balance_uses_physical_capacity_and_protected_holds():
     )
     scheduler = BtcScheduler.__new__(BtcScheduler)
     scheduler._native = native
+    scheduler.early_receipts = None
     scheduler._holds = {page.slot: page for page in (idle, active, watched, copying, zeroed, handed_off)}
     scheduler.pool = pool
     scheduler._admissions = {}
@@ -600,6 +601,7 @@ def test_demote_rechecks_before_dispatch_and_delivers_real_inflight_receipts():
                            pages=(SimpleNamespace(source=(page,)),))
     scheduler = BtcScheduler.__new__(BtcScheduler)
     scheduler._native = native = Mock()
+    scheduler.early_receipts = None
     native.device_balance_needed.return_value = True
     scheduler.pool = SimpleNamespace(num_gpu_blocks=3, get_num_free_blocks=lambda: 0,
                                      blocks=[None, SimpleNamespace(ref_cnt=1)], _reuse_watchers={})
@@ -649,3 +651,140 @@ def test_publish_loaded_requires_exact_native_target_installation():
     scheduler.cache.register_loaded_block.assert_called_once_with(
         make_block_hash_with_group_id(b"prefix", 0), scheduler.pool.blocks[1], 8,
     )
+
+
+@pytest.mark.parametrize("enabled,protection,fallback", [
+    (False, None, None), (True, None, None),
+    (True, "handoff", None), (True, "copy", None), (True, "zero", None),
+    (True, None, "full"), (True, None, "disconnect"),
+])
+def test_early_eviction_allows_allocation_before_output(enabled, protection, fallback):
+    from contextlib import ExitStack
+    from queue import Full
+    from block_tree_cache import Binding, Group, Operation, Position, Rule, Status
+    from btc_vllm.connector import BtcHostHandshakeMetadata
+    from btc_vllm.scheduler import BtcScheduler
+    from btc_vllm.torchtpu.rank_transfers import RankResult, RankTransfers
+    from btc_vllm.torchtpu.worker import BtcHostGeometry
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+
+    extra = {"btc_early_device_evict_receipts": True} if enabled else {}
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_role="kv_both", kv_connector_extra_config=extra,
+                                           get_from_extra_config=extra.get),
+        model_config=SimpleNamespace(model="test"),
+        cache_config=SimpleNamespace(cache_dtype="auto", enable_prefix_caching=True),
+    )
+    geometry = BtcHostGeometry("test", 2, 8, 4096, 1)
+    workers = []
+
+    def init(conn, config, role, _):
+        if role is KVConnectorRole.SCHEDULER:
+            conn.scheduler = BtcScheduler(config, geometry)
+            return
+        rank = len(workers)
+        jobs = RankTransfers(Mock(wait=Mock(return_value=(True, True))), rank)
+        conn.worker = SimpleNamespace(
+            rank=rank, submit=jobs.submit, wait=jobs.wait, finished_result=jobs.finished_result,
+            get_finished=jobs.get_finished, close=jobs.close,
+            handshake=lambda endpoint: BtcHostHandshakeMetadata(rank, (1, 2, 4096), geometry, None, endpoint),
+        )
+        workers.append(conn)
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(BtcTpuConnector, "_init_btc", init))
+        cache_config = SimpleNamespace(hisparse_host_num_blocks=None)
+        connector = BtcTpuConnector(config, KVConnectorRole.SCHEDULER, cache_config)
+        btc = connector.scheduler
+        btc.pool = BlockPool(2, enable_caching=True, hash_block_size=8)
+        btc.step, btc.group_sizes, btc.last_checkpoint = 8, (8,), (False,)
+        btc._groups = (Group(0, Rule.FULL, 8, member_pools=(0,)),)
+        btc.cache = Mock()
+        for _ in range(2):
+            worker = BtcTpuConnector(config, KVConnectorRole.WORKER, cache_config)
+            stack.callback(worker.shutdown)
+        stack.callback(connector.shutdown)
+        if fallback == "disconnect":
+            stack.enter_context(patch("btc_vllm.torchtpu.rank_rpc.RankClient.call",
+                                      side_effect=ConnectionError("test disconnect")))
+        elif fallback == "full":
+            stack.enter_context(patch.object(workers[1].receipt_publisher._queue,
+                                             "put_nowait", side_effect=Full))
+        connector.set_xfer_handshake_metadata_pp_aware({
+            (0, w.worker.rank): w.get_handshake_metadata() for w in workers
+        })
+        core = Mock(requests={}, schedule=lambda throttle_prefills=False: btc.pool.get_num_free_blocks())
+        BtcSchedulerAdapter(core, connector)
+        page = btc._hold(1)
+        assert btc.native.publish((b"K",), 8, [Binding(Position(0, 8), (page,))]) is Status.OK
+        batch = SchedulerOutput.make_empty()
+        metadata = connector.build_connector_meta(batch)
+        op, = metadata.jobs
+        guard = SchedulerOutput.make_empty()
+        if protection == "handoff":
+            guard.kv_connector_block_state = SimpleNamespace(boundary_state_offloads={"x": [(0, page.slot, 8)]})
+        elif protection == "copy":
+            guard.kv_cache_block_copies = [KVCacheBlockCopy(page.slot, 7)]
+        elif protection == "zero":
+            guard.new_block_ids_to_zero = [page.slot]
+        connector.build_connector_meta(guard)
+        guard.kv_connector_block_state = None
+        for rank, worker in enumerate(workers):
+            worker.flush_stores_before_update(metadata)
+            if enabled and fallback != "disconnect" and (fallback != "full" or rank == 0):
+                queue = connector.early_receipts._queue
+                record = queue.get(timeout=5)
+                assert record == (op, rank, RankResult(True, True))
+                queue.put_nowait((Operation(op.instance + 1, op.operation), rank, RankResult(True, True)))
+                queue.put_nowait(record)
+            assert core.schedule() == int(enabled and rank == 1 and not protection and not fallback)
+        output = workers[0].build_connector_worker_meta().aggregate(workers[1].build_connector_worker_meta())
+        assert output.jobs == {op: {0: RankResult(True, True), 1: RankResult(True, True)}}
+        model = ModelRunnerOutput([], {}, kv_connector_output=KVConnectorOutput(kv_connector_worker_meta=output))
+        core.update_from_output(batch, model)
+        assert btc.pool.get_num_free_blocks() == int(protection is None)
+        if protection is None:
+            block, = btc.pool.get_new_blocks(1)
+            assert block.block_id == page.slot and block.ref_cnt == 1
+            btc.pool.free_blocks([block])
+        else:
+            assert connector.early_receipts.protected_slots()
+            core.update_from_output(guard, ModelRunnerOutput([], {}))
+            assert not connector.early_receipts.protected_slots()
+
+
+def test_qwen4_multi_connector_registers_receipt_routes_by_global_rank():
+    from btc_vllm.multi_connector import BtcProducerMultiConnector
+    from btc_vllm.torchtpu.layout import BtcRankLayout, BtcTopology
+    from vllm_torchtpu.models.vllm.qwen4_exp.btc_connector import (
+        PaceRankStorage, Qwen4BtcTpuConnector,
+    )
+
+    topology = BtcTopology(pp_size=2, pcp_size=1, tp_size=1, local_world_size=1, num_nodes=2)
+    cache = object.__new__(Qwen4BtcTpuConnector)
+    cache._topology, cache._group_count, cache._layout = topology, 2, None
+    cache._config = SimpleNamespace(model_config=SimpleNamespace(model="qwen4"),
+                                    cache_config=SimpleNamespace(cache_dtype="auto"))
+    cache.scheduler = Mock(step=8, remote_config={"instance_id": "test"})
+    parent = object.__new__(BtcProducerMultiConnector)
+    raiden = Mock()
+    raiden.get_handshake_metadata.return_value = None
+    parent.cache = cache
+    parent._connectors = [raiden, cache]
+    metadata, endpoints = {}, {}
+    for stage in (1, 0):
+        rank = topology.rank(stage, 0, 0, stage)
+        payload = (16, 0) if stage == 0 else (0, 16)
+        cache.worker = Mock(num_slots=4)
+        cache.worker.describe.return_value = BtcRankLayout(rank, str(stage), payload)
+        cache._server = SimpleNamespace(endpoint=("worker", 100 + stage, "storage"))
+        endpoints[stage] = ("worker", 200 + stage, "receipts")
+        cache.receipt_publisher = SimpleNamespace(endpoint=endpoints[stage])
+        metadata[stage, 0] = parent.get_handshake_metadata()
+        assert metadata[stage, 0].transfer_rank == stage
+    with patch.object(PaceRankStorage, "sharded"):
+        parent.set_xfer_handshake_metadata_pp_aware(metadata)
+    parent.early_receipts.start.assert_called_once_with(endpoints, 2)
+    raiden.set_xfer_handshake_metadata_pp_aware.assert_not_called()

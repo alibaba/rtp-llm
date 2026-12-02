@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from btc_vllm.torchtpu.rank_transfers import RankResult
@@ -47,6 +47,7 @@ class BtcHostHandshakeMetadata(KVConnectorHandshakeMetadata):
     backing: tuple[int, int, int]
     geometry: BtcHostGeometry
     endpoint: RankEndpoint | None
+    receipt_endpoint: RankEndpoint | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -78,7 +79,29 @@ class BtcTpuConnector(KVConnectorBase_V1, SupportsHMA):
         if kv_cache_config.hisparse_host_num_blocks is not None:
             raise ValueError("BTC TPU requires exclusive Host page ownership")
         self._rank_ops: dict[int, Operation] = {}
+        self.receipt_publisher = None
+        early = self._kv_transfer_config.get_from_extra_config("btc_early_device_evict_receipts", False)
+        if type(early) is not bool:
+            raise ValueError("btc_early_device_evict_receipts must be a boolean")
         self._init_btc(vllm_config, role, kv_cache_config)
+        if early:
+            from btc_vllm.torchtpu.eviction_receipts import ReceiptPublisher, ReceiptReceiver
+
+            if role is KVConnectorRole.SCHEDULER:
+                self.scheduler.early_receipts = ReceiptReceiver(self.scheduler)
+            else:
+                self.receipt_publisher = ReceiptPublisher(self._rank_address(), self.worker.rank)
+
+    def _rank_address(self) -> str:
+        return "127.0.0.1"
+
+    @property
+    def early_receipts(self):
+        return self.scheduler.early_receipts
+
+    @property
+    def receipt_endpoint(self):
+        return self.receipt_publisher.endpoint if self.receipt_publisher is not None else None
 
     def _init_btc(self, vllm_config, role, kv_cache_config):
         if vllm_config.speculative_config is not None:
@@ -165,7 +188,7 @@ class BtcTpuConnector(KVConnectorBase_V1, SupportsHMA):
         self.worker.register_kv_caches(kv_caches)
 
     def get_handshake_metadata(self) -> BtcHostHandshakeMetadata:
-        return self.worker.handshake()
+        return self.worker.handshake(self.receipt_endpoint)
 
     def set_xfer_handshake_metadata_pp_aware(self, metadata):
         self.scheduler.finish_host_attachment(metadata)
@@ -201,6 +224,10 @@ class BtcTpuConnector(KVConnectorBase_V1, SupportsHMA):
         # Stores must finish before CoW or zeroing can modify the carriers.
         # Loads run after CoW/zeroing, before forward can read or donate a pool.
         self.worker.wait(submitted)
+        if not load and submitted and self.receipt_publisher is not None:
+            self.receipt_publisher.publish(
+                (self._rank_ops[job], self.worker.finished_result(job)) for job in submitted
+            )
 
     def wait_for_layer_load(self, layer_name):
         pass
@@ -224,4 +251,8 @@ class BtcTpuConnector(KVConnectorBase_V1, SupportsHMA):
         if self.role is KVConnectorRole.SCHEDULER:
             self.scheduler.close()
         else:
-            self.worker.close()
+            try:
+                if self.receipt_publisher is not None:
+                    self.receipt_publisher.close()
+            finally:
+                self.worker.close()

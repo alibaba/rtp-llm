@@ -178,12 +178,13 @@ class BtcTpuWorker:
     def rank(self) -> int:
         return self._rank
 
-    def handshake(self):
+    def handshake(self, receipt_endpoint=None):
         from btc_vllm.connector import BtcHostHandshakeMetadata
 
         assert self._region is not None, "BTC TPU buffers have not been registered"
         return BtcHostHandshakeMetadata(self.rank, self._region.backing_identity(), self._geometry,
-                                        self._storage_worker.endpoint if self._storage_worker is not None else None)
+                                        self._storage_worker.endpoint if self._storage_worker is not None else None,
+                                        receipt_endpoint)
 
     def register_kv_caches(self, kv_caches: dict[str, Any]) -> None:
         from _btc_tpu_transfer import RankTransfer
@@ -281,6 +282,10 @@ class BtcTpuWorker:
     def get_finished(self) -> list[tuple[int, RankResult]]:
         assert self._jobs is not None
         return self._jobs.get_finished()
+
+    def finished_result(self, job: int) -> RankResult:
+        assert self._jobs is not None
+        return self._jobs.finished_result(job)
 
     def transfer_stats(self) -> tuple[int, int, int]:
         assert self._jobs is not None

@@ -55,6 +55,7 @@ if TYPE_CHECKING:
 
     from btc_kvcm import PaceRankStorage
     from btc_vllm.connector import BtcHostHandshakeMetadata
+    from btc_vllm.torchtpu.eviction_receipts import ReceiptReceiver
     from btc_vllm.torchtpu.worker import BtcHostGeometry
 
 _DEVICE_POOL = 0
@@ -115,6 +116,7 @@ class BtcScheduler:
         self._device_receipts: dict[Operation, dict[int, RankResult]] = {}
         self._finished: set[str] = set()
         self._failed: set[str] = set()
+        self.early_receipts: ReceiptReceiver | None = None
 
     @property
     def native(self) -> Cache:
@@ -181,6 +183,8 @@ class BtcScheduler:
             storage = PaceRankStorage.whole_rows(self.remote_config, geometry, self.last_checkpoint,
                                                  self.step, RankClient(endpoint, 0))
             self.configure_remote(storage, layout)
+        if self.early_receipts is not None:
+            self.early_receipts.start({item.rank: item.receipt_endpoint for item in reports}, geometry.num_ranks)
 
     def configure_host(self, num_ranks: int, capacity: int) -> None:
         assert self._native is None, "BTC Host layout was already registered"
@@ -280,6 +284,8 @@ class BtcScheduler:
 
     def _eligible_device_pages(self, protected: set[int]) -> list[Page]:
         protected = protected | self._selected_device_slots()
+        if self.early_receipts is not None:
+            protected.update(self.early_receipts.protected_slots())
         return [page for page in self._holds.values() if self._device_page_is_idle(page, protected)]
 
     def _selected_device_slots(self) -> set[int]:
@@ -509,6 +515,9 @@ class BtcScheduler:
 
     def dispatch(self, step: SchedulerOutput) -> dict[Operation, Work]:
         protected = step_device_slots(step)
+        if self.early_receipts is not None:
+            self.early_receipts.track(step, protected)
+            protected.update(self.early_receipts.protected_slots())
         batch = {}
         self.balance_device(protected)
         protected.update(self._selected_device_slots())
@@ -539,6 +548,14 @@ class BtcScheduler:
     def settle(
         self, receipts: dict[Operation, dict[int, RankResult]], protected: set[int],
     ) -> tuple[set[str], set[str]]:
+        self.settle_device(receipts, protected)
+        finished, failed = self._finished, self._failed
+        self._finished, self._failed = set(), set()
+        return finished, failed
+
+    def settle_device(
+        self, receipts: dict[Operation, dict[int, RankResult]], protected: set[int],
+    ) -> None:
         completed = []
         settled = []
         if any((work := self._device_work.get(op)) is not None
@@ -577,9 +594,6 @@ class BtcScheduler:
                 for item in work.pages:
                     for page in item.target:
                         self._load_keys.pop(page.hold, None)
-        finished, failed = self._finished, self._failed
-        self._finished, self._failed = set(), set()
-        return finished, failed
 
     def _publish_loaded(self, work: Work) -> None:
         pending: dict[int, tuple[tuple[bytes, ...], list[Binding]]] = {}
@@ -661,6 +675,8 @@ class BtcScheduler:
         )
 
     def close(self) -> None:
+        if self.early_receipts is not None:
+            self.early_receipts.close()
         if self._native is None:
             # Startup or reset may have left an executor without a cache handle.
             if self._remote is not None:

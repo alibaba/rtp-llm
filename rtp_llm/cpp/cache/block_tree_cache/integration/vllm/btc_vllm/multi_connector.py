@@ -60,6 +60,10 @@ class BtcProducerMultiConnector(TPUMultiConnector):
         self.cache = self._connectors[1]
         assert isinstance(self.cache, BtcTpuConnector)
 
+    @property
+    def early_receipts(self):
+        return self.cache.early_receipts
+
     def try_joint_prefix_match(self, request, max_cache_hit_length):
         return self.cache.try_joint_prefix_match(request, max_cache_hit_length)
 

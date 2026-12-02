@@ -50,6 +50,9 @@ class RankTransfers:
             success &= self._finished[job].ok
         return success
 
+    def finished_result(self, job: int) -> RankResult:
+        return self._finished[job]
+
     def get_finished(self) -> list[tuple[int, RankResult]]:
         for job, reported in tuple(self._pending.items()):
             raw = self._runtime.poll(job)
