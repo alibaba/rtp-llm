@@ -114,9 +114,8 @@ TEST(HostBlockPoolTest, BlockBufferRejectsValidBlockWithoutLocalBacking) {
     auto config              = makeConfig(4, 0, 0);
     config->allocate_storage = false;
     HostBlockPool pool(config);
-    ASSERT_TRUE(pool.init());
     ASSERT_TRUE(pool.validBlock(1));
-    EXPECT_THROW(pool.blockBuffer(1), std::runtime_error);
+    EXPECT_THROW(pool.blockBuffer(1), std::invalid_argument);
 }
 
 TEST(HostBlockPoolTest, InitAllocatesPinnedMemory) {

@@ -357,6 +357,27 @@ TEST(LoadTaskRunnerTest, SettlementCallbackRetainsTaskWhileWaitingForJoinedLoad)
     EXPECT_TRUE(weak_task.expired());
 }
 
+TEST(LoadTaskRunnerTest, HostLoadWithoutBufferSafetyDoesNotPublish) {
+    const std::vector<GroupSetPtr> groups{makeTaskRunnerTestGroupSet()};
+    auto engine = std::make_shared<PendingPerRankEngine>();
+    BlockTransferDispatcher dispatcher(engine, std::make_shared<BlockTreeReclaimer>());
+    BlockTreeCacheMetricsReporter reporter{nullptr};
+    BlockTreeTaskPool pool(1, 8, "UnsafeLoad");
+    LoadTaskRunner runner(groups, &dispatcher, pool, reporter);
+    ASSERT_TRUE(pool.start());
+    auto coordinator = std::make_shared<LoadContextCoordinator>(
+        [&](const auto& context) { return runner.submit(LoadTask::create(context, 30'000, 30'000)); },
+        [](auto&) {});
+    auto context = coordinator->create({TransferDescriptor::hostToDevice(0, 1, {1})}, {false}, {}, 1);
+    block_tree_cache_detail::ScopeRollback drain([&] { engine->completeAll(); });
+    ASSERT_TRUE(context->commit());
+    pool.waitForIdle();
+    ASSERT_EQ(engine->contextCount(), 1u);
+    engine->contexts_.front()->complete(TransferResult{});
+    EXPECT_FALSE(context->localTransfersSucceeded());
+    EXPECT_FALSE(context->hostTransfersSucceeded());
+}
+
 TEST(LoadTaskRunnerTest, InlineHostAndDiskCompletionSucceeds) {
     GroupSetPtr                    group = makeTaskRunnerTestGroupSet();
     const std::vector<GroupSetPtr> group_sets{group};

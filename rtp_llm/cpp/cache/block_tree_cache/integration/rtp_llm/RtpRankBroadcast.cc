@@ -97,11 +97,6 @@ public:
                     try {
                         rank_result =
                             BlockTransferRequestConverter::decodeTransferResult(memory_response, block_count_);
-                        if (rank_result.ok() && !rank_result.buffer_safe) {
-                            rank_result.status = ErrorInfo(ErrorCode::TRANSFER_COMPLETION_UNKNOWN,
-                                                           "worker success has no buffer-safety proof");
-                            rank_result.copy_error = CacheCopyError::RPC_FAILED;
-                        }
                         rank_snapshot.block_errors   = rank_result.block_errors;
                         rank_snapshot.buffer_safe    = rank_result.buffer_safe;
                         rank_snapshot.response_valid = true;

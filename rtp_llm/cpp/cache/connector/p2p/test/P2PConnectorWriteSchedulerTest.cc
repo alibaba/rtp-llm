@@ -634,16 +634,18 @@ protected:
         }
         P2PConnectorStartWriteBackResponsePB response;
         std::atomic<bool>                    cancelled{false};
-        std::promise<void>                   before_admission;
+        std::promise<int64_t>                before_admission;
         auto                                 reached_admission = before_admission.get_future();
         std::unique_lock<std::mutex>         tree_lock(allocator_->blockTreeCacheOwner()->mutex_);
         auto                                 handling = std::async(std::launch::async, [&]() {
-            int checks = 0;
+            bool signalled = false;
             prefill_->handleWrite(input, response, [&]() {
-                // Keep the pre-admission check successful while the tree lock delays admission.
-                if (++checks == 2) {
-                    before_admission.set_value();
-                    return false;
+                if (!signalled) {
+                    if (const auto state = prefill_->findRequest(input.unique_key())) {
+                        signalled = true;
+                        before_admission.set_value(state->stop_at_ms);
+                        return false;
+                    }
                 }
                 return cancelled.load();
             });
@@ -652,8 +654,8 @@ protected:
         EXPECT_EQ(reached, std::future_status::ready);
         if (reached == std::future_status::ready) {
             if (expire) {
-                const auto deadline_ms = currentTimeMs() + input.timeout_ms();
-                EXPECT_TRUE(await([&]() { return currentTimeMs() >= deadline_ms; }));
+                const auto deadline_ms = reached_admission.get();
+                EXPECT_TRUE(await([&]() { return P2PNotification::nowMs() >= deadline_ms; }));
             } else {
                 cancelled = true;
             }

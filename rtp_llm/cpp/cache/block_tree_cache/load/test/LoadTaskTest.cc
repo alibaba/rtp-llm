@@ -1,5 +1,6 @@
 #include <cstdlib>
 #include <new>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -48,7 +49,7 @@ namespace {
 
 TEST(LoadTaskTest, DeadlinesStartAfterLastDescriptorIsAssembled) {
     auto coordinator = std::make_shared<LoadContextCoordinator>([](const auto&) { return true; }, [](auto&) {});
-    const BlockIdList last_blocks(257, 2);
+    const std::vector<BlockIdxType> last_blocks(257, 2);
     auto              context = coordinator->create(
         {TransferDescriptor::hostToDevice(0, 1, {1}), TransferDescriptor::diskToDevice(0, 2, last_blocks)},
         {false, false},

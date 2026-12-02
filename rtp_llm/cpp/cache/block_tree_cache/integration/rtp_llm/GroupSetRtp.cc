@@ -34,7 +34,7 @@ void GroupSet::initialize(size_t group_set_id, std::shared_ptr<const CacheTopolo
             backing_layout.payload_bytes += bytes;
         }
     }
-    if (!backing_layout.pool_stride) {
+    if (backing_layout.payload_bytes && !backing_layout.pool_stride) {
         backing_layout.pool_stride = disk_pool_ ? disk_pool_->strideBytes()
                                                   : pools_.host ? pools_.host->strideBytes() : 0;
     }

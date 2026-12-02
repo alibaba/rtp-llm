@@ -76,7 +76,7 @@ const char* transferCopyActionName(TransferCopyAction action) {
 ControlledPerRankBlockTransferEngine::ControlledPerRankBlockTransferEngine(const std::vector<GroupSetPtr>&  groups,
                                                                            TransferCopyAction               action,
                                                                            std::shared_ptr<CallbackBarrier> barrier):
-    PerRankBlockTransferEngine(workLoopTestGroups(groups),
+    PerRankBlockTransferEngine(groups,
                                std::any_of(groups.begin(),
                                            groups.end(),
                                            [](const GroupSetPtr& group) { return group->diskPool() != nullptr; }),

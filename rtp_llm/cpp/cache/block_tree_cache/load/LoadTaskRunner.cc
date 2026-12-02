@@ -55,7 +55,7 @@ bool LoadTaskRunner::submit(std::shared_ptr<LoadTask> task) const {
                                    tier == Tier::HOST ? task->host_to_device_task : task->disk_to_device_task;
                                const auto&  result  = tier == Tier::HOST ? task->host_result : task->disk_result;
                                const size_t count   = transfer.descriptors().size();
-                               const bool   success = result.ok() && !result.block_errors.empty();
+                               const bool   success = result.confirmedCopy(count);
                                if (count != 0 && !task->context->completeTransfers(count, success, tier)) {
                                    BTC_LOG_WARNING("failed to record load copy completion, descriptor_count=%zu",
                                                        count);
