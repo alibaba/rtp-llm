@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "navi-sched-cache"
+version = "0.1.0"
+description = "Navi distributed volatile inference cache"
+requires-python = ">=3.10"
+
+[project.scripts]
+navi-sched-cache-server = "navi_sched.cache.server:main"
+
+[project.entry-points."whitemodel.checkpoint_backends"]
+navicache = "navi_sched.cache.checkpoint:NaviSchedCacheCheckpointBackend"
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["navi_sched.cache*"]
+namespaces = true
+
+[tool.setuptools.package-data]
+"navi_sched.cache" = ["*.so", "*.so.*"]

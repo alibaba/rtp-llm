@@ -1,0 +1,53 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "autil/Lock.h"
+#include "common/Metrics.h"
+#include "data/OperationData.h"
+
+namespace multi_call { class GigRpcServer; class SearchService; }
+namespace navi { class Navi; }
+namespace navi_sched {
+namespace cache {
+struct Node {
+    std::string host;
+    int32_t port = 0;
+    std::string biz;
+    int64_t availableBytes = -1;
+};
+
+class ChannelR;
+
+class Runtime {
+public:
+    Runtime();
+    ~Runtime();
+    void start(const std::string &name, const std::string &biz, const std::string &config,
+               int32_t port, int32_t httpPort = 0);
+    void stop();
+    int32_t port() const;
+    std::vector<Node> nodes(const std::string &biz) const;
+    // Called on the Python/application caller thread, never from a Kernel or callback.
+    std::vector<std::shared_ptr<OperationData>> call(
+        const std::vector<Node> &nodes, const std::vector<std::shared_ptr<OperationData>> &requests,
+        int64_t timeoutMs);
+    std::map<std::string, uint64_t> connectionStats() const;
+    std::map<std::string, int64_t> discoveryStats(const std::string &domain,
+                                                const std::string &jmenvDomain) const;
+
+private:
+    mutable autil::ThreadMutex _stateLock;
+    std::string _biz;
+    std::shared_ptr<navi::Navi> _navi;
+    std::shared_ptr<multi_call::GigRpcServer> _server;
+    std::shared_ptr<multi_call::SearchService> _search;
+    std::shared_ptr<ChannelR> _channels;
+    kmonitor::MetricsReporterPtr _metrics;
+};
+} // namespace cache
+} // namespace navi_sched

@@ -1,0 +1,19 @@
+# Cache 子模块开发边界
+
+- 本目录是 NaviSched 的视频生成抢占恢复缓存子模块。需求与协议见 docs/navi_cache_design.md。
+- 遵循 [Navi 分布式应用开发规范](https://github.com/alibaba/rtp-llm/blob/flexlb_adapt/rtp_llm/flexlb/navi_sched/docs/distributed_application_development.md)。用户最新要求优先。
+- 所有 cache 专有逻辑、binding、Python 包、打包、测试和应用文档放在本目录。cache 可以依赖外部公共功能；外部模块不能依赖 cache。双方需要的功能提取到 NaviSched 公共层，禁止隐式反向导入。
+- 对外名称沿用 NaviSchedCache 前缀；内部组件用职责简名，Resource 为 XxxR，Kernel 为 XxxKernel。
+- 无 master、选举或持久化。VIPServer 发布、GIG 全节点订阅、同 value 分块分散、最长正确连续前缀恢复是已确认约束。
+- 允许 miss，禁止交付未经逐块内容 hash 和前后链关系校验的数据。SDK 不解释模型内部状态，SGLang 适配选择完整可恢复的状态边界。
+- Resource 管配置、存储及 GIG 等共享能力，Kernel 处理图内操作。不得在 compute 或回调中阻塞等待网络，也不额外增加线程池、后台轮询或服务角色。
+- test/VipEndpointFixture.cpp 仅用于隔离协议测试，不能进入生产 wheel 或服务依赖。
+- H3 仅通过已有 checkpoint SPI 和后端标识接入；VIP/GIG、分块、副本、发布日志及重试细节封装在 cache 内，其部署配置不进入 H3 的业务配置或源码。
+- 测试使用独立进程和开发目录，不改动现有推理压测集群。正式 SGLang 集成等待用户指定分支。
+- 认证自主处理：使用 133 home 下最新 match_dashboard.sh 在本机执行并同步回 133，自行排查认证与同步失败；不再向用户提出手动登录、点击认证、TouchID／设备密码或 Token 请求，不输出凭据。
+
+- 用户指定缓存存储节点的部署角色名称为 `navi_sched_cache`，不得命名为 `master` 或 `master_part`。部署模板、平台角色和 HIPPO_ROLE 标签必须一致；旧部署的实际状态与历史验收记录不得伪装成已完成改名。
+
+- 生产缓存节点至少预留 5 GiB 运行内存；当前目标为 NA61 的 flink-search-porsche 资源账号、10 台、每台 16 CPU / 120 GiB，缓存预算最多每台 115 GiB。部署环境变量 NAVI_SCHED_CACHE_EXECUTION_RESERVE_BYTES 不得小于 5368709120。小内存隔离测试的显式规格不代表生产配置。
+
+- Navi 应用不自行注册、发布或注销服务；服务发布统一由 Whale/Carbon 等部署平台负责。应用仅启动监听、提供健康检查，客户端通过 GIG 订阅。禁止添加 PublisherR、自注册开关或应用内 VIP 发布凭据。

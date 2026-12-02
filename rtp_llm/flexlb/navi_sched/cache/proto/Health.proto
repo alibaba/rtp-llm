@@ -1,0 +1,12 @@
+syntax = "proto3";
+import "arpc/proto/rpc_extensions.proto";
+package navi_sched.cache;
+option cc_generic_services = true;
+message HealthRequest {}
+message HealthResponse { bool accepted = 1; }
+service HealthService {
+    option (arpc.global_service_id) = 6200;
+    rpc health(HealthRequest) returns (HealthResponse) {
+        option (arpc.local_method_id) = 6201;
+    }
+}

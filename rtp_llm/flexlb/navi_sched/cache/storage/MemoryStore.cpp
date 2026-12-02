@@ -1,0 +1,196 @@
+#include <stdexcept>
+
+#include "common/NaviSchedCacheKey.h"
+#include "storage/MemoryStore.h"
+
+namespace navi_sched {
+namespace cache {
+
+MemoryStore::MemoryStore(size_t capacityBytes)
+    : _cache(autil::NewLRUCache(capacityBytes, 0, true)) {}
+
+MemoryStore::~MemoryStore() {
+    while (!_leases.empty()) { releaseLease(_leases.begin()); }
+}
+
+void MemoryStore::releaseLease(Leases::iterator lease) {
+    auto owner = _sessionLeases.find(lease->second.session);
+    if (owner != _sessionLeases.end()) {
+        owner->second.erase(lease->first);
+        if (owner->second.empty()) { _sessionLeases.erase(owner); }
+    }
+    _cache->Erase(lease->first);
+    _cache->Release(lease->second.handle);
+    _deadlines.erase(lease->second.expiry);
+    _leases.erase(lease);
+}
+
+void MemoryStore::releaseSession(uint64_t session) {
+    autil::ScopedLock lock(_writeLock);
+    auto owner = _sessionLeases.find(session);
+    while (owner != _sessionLeases.end()) {
+        releaseLease(_leases.find(*owner->second.begin()));
+        owner = _sessionLeases.find(session);
+    }
+}
+
+void MemoryStore::expireLeases(int64_t nowUs) {
+    while (!_deadlines.empty() && _deadlines.begin()->first <= nowUs) {
+        releaseLease(_leases.find(_deadlines.begin()->second));
+    }
+}
+
+StoreResult MemoryStore::reserve(const std::string &reservationId, const std::string &dataId,
+                                 const std::string &expectedHash, size_t bytes,
+                                 int64_t nowUs, int64_t expiresAtUs, uint64_t session) {
+    if (reservationId.empty() || dataId.empty() || expectedHash.size() != 64 ||
+        bytes == 0 || expiresAtUs <= nowUs) { return StoreResult::CORRUPT; }
+    autil::ScopedLock lock(_writeLock);
+    expireLeases(nowUs);
+    auto found = _leases.find(reservationId);
+    if (found != _leases.end()) {
+        const auto &lease = found->second;
+        return lease.dataId == dataId && lease.hash == expectedHash && lease.bytes == bytes && lease.session == session
+                   ? StoreResult::OK : StoreResult::CONFLICT;
+    }
+    auto *existing = _cache->Lookup(dataId);
+    if (existing) {
+        const auto *value = static_cast<const Entry *>(_cache->Value(existing));
+        const bool same = value->expiresAtUs > nowUs && value->hash == expectedHash && value->bytes.size() == bytes;
+        _cache->Release(existing);
+        if (same) { return StoreResult::OK; }
+    }
+    // Include both bounded lease indexes and catalog growth in the reservation
+    // charge. Pinned handles keep accepted capacity until commit or expiry.
+    const size_t overhead = 4096 + reservationId.size() * 3 + dataId.size() + expectedHash.size();
+    if (bytes > _cache->GetCapacity() || overhead > _cache->GetCapacity() - bytes) {
+        return StoreResult::FULL;
+    }
+    auto entry = std::make_unique<Entry>();
+    entry->expiresAtUs = expiresAtUs;
+    autil::CacheBase::Handle *handle = nullptr;
+    if (!_cache->Insert(reservationId, entry.get(), bytes + overhead, &MemoryStore::destroy, &handle)) {
+        return StoreResult::FULL;
+    }
+    entry.release();
+    auto expiry = _deadlines.end();
+    try {
+        expiry = _deadlines.emplace(expiresAtUs, reservationId);
+        _sessionLeases[session].insert(reservationId);
+        _leases.emplace(reservationId, Lease{handle, dataId, expectedHash, bytes, expiry, session});
+    } catch (...) {
+        auto owner = _sessionLeases.find(session);
+        if (owner != _sessionLeases.end()) {
+            owner->second.erase(reservationId);
+            if (owner->second.empty()) { _sessionLeases.erase(owner); }
+        }
+        if (expiry != _deadlines.end()) { _deadlines.erase(expiry); }
+        _cache->Erase(reservationId);
+        _cache->Release(handle);
+        throw;
+    }
+    return StoreResult::OK;
+}
+
+void MemoryStore::destroy(const autil::StringView &, void *value, const autil::CacheAllocatorPtr &) {
+    delete static_cast<Entry *>(value);
+}
+
+StoreResult MemoryStore::put(const std::string &id, const std::string &bytes,
+                             const std::string &expectedHash, int64_t expiresAtUs, bool replace,
+                             const std::string &reservationId, int64_t nowUs) {
+    if (id.empty() || expiresAtUs <= 0 || sha256(bytes) != expectedHash) {
+        return StoreResult::CORRUPT;
+    }
+    // Stage the value outside the publication lock. These bounded in-flight
+    // allocations belong to execution reserve until the cache accepts them.
+    if (bytes.size() > _cache->GetCapacity()) { return StoreResult::FULL; }
+    auto entry = std::make_unique<Entry>();
+    entry->bytes = bytes;
+    entry->hash = expectedHash;
+    entry->expiresAtUs = expiresAtUs;
+    const size_t charge = sizeof(Entry) + entry->bytes.capacity() + entry->hash.capacity() + 2 + 2 * sizeof(void *);
+    // Serialize immutable publication with erase, never across network calls.
+    autil::ScopedLock lock(_writeLock);
+    expireLeases(nowUs);
+    auto *existing = _cache->Lookup(id);
+    if (existing) {
+        const auto *entry = static_cast<const Entry *>(_cache->Value(existing));
+        const bool same = entry->hash == expectedHash && entry->bytes == bytes;
+        const bool expired = nowUs > 0 && entry->expiresAtUs <= nowUs;
+        _cache->Release(existing);
+        if (!expired && (same || !replace)) {
+            if (same) {
+                auto lease = _leases.find(reservationId);
+                if (lease != _leases.end()) { releaseLease(lease); }
+            }
+            return same ? StoreResult::OK : StoreResult::CONFLICT;
+        }
+        _cache->Erase(id);
+    }
+    if (!reservationId.empty()) {
+        auto lease = _leases.find(reservationId);
+        if (lease == _leases.end()) { return StoreResult::FULL; }
+        if (lease->second.dataId != id || lease->second.hash != expectedHash || lease->second.bytes != bytes.size()) {
+            return StoreResult::CONFLICT;
+        }
+        releaseLease(lease);
+    }
+    // With no output handle autil may immediately discard an oversized entry
+    // and still return true. Request a handle so strict admission failure is
+    // observable; on that failure ownership remains with this unique_ptr.
+    autil::CacheBase::Handle *handle = nullptr;
+    if (!_cache->Insert(id, entry.get(), charge, &MemoryStore::destroy, &handle)) {
+        return StoreResult::FULL;
+    }
+    entry.release();
+    _cache->Release(handle);
+    return StoreResult::OK;
+}
+
+StoreResult MemoryStore::get(const std::string &id, const std::string &expectedHash,
+                             int64_t nowUs, std::string &bytes) {
+    bytes.clear();
+    auto *handle = _cache->Lookup(id);
+    if (!handle) {
+        return StoreResult::MISS;
+    }
+    const auto *entry = static_cast<const Entry *>(_cache->Value(handle));
+    StoreResult result = StoreResult::MISS;
+    try {
+        if (entry->expiresAtUs > nowUs) {
+            if ((!expectedHash.empty() && entry->hash != expectedHash) || sha256(entry->bytes) != entry->hash) {
+                result = StoreResult::CORRUPT;
+            } else {
+                bytes = entry->bytes;
+                result = StoreResult::OK;
+            }
+        }
+    } catch (...) {
+        _cache->Release(handle);
+        throw;
+    }
+    // An entry remains charged while its handle is pinned, even after erase.
+    _cache->Release(handle);
+    return result;
+}
+
+void MemoryStore::erase(const std::string &id) {
+    autil::ScopedLock lock(_writeLock);
+    _cache->Erase(id);
+}
+
+void MemoryStore::setCapacity(size_t capacityBytes) {
+    autil::ScopedLock lock(_writeLock);
+    while (!_leases.empty()) { releaseLease(_leases.begin()); }
+    _cache->SetCapacity(capacityBytes);
+}
+
+size_t MemoryStore::usedBytes() const { return _cache->GetUsage(); }
+size_t MemoryStore::remainingBytes() const {
+    const auto capacity = _cache->GetCapacity();
+    const auto usage = _cache->GetUsage();
+    return usage < capacity ? capacity - usage : 0;
+}
+} // namespace cache
+} // namespace navi_sched

@@ -1,0 +1,291 @@
+# NaviSched Cache：视频生成抢占恢复
+
+更新：2026-12-02。目标是独立模块整体跑通；用户指定 H3 分支 codex/h3-checkpoint-step2-preemption-20261201，线上任务为 dt_spot_flow / 15454。
+
+## Whale 部署与监控
+
+CPU 存储进程的 Whale cmd 填 `/opt/navi-cache/whale_start.sh`，args 为空；cmd 不包含 shell 参数。数据端口由 `NAVI_SCHED_CACHE_PORT` 指定（默认 7003），Navi 自带 `/navi` 状态接口由 `NAVI_SCHED_CACHE_HTTP_PORT` 指定（默认 7001）。健康检查使用后者；缓存 VIP 必须发布数据端口，不得混用 HTTP 状态端口。服务注册、发布地址、健康检查和注销统一由 Whale/Carbon 配置，应用不实现 VIP 自注册。
+
+`packaging/build_cpu_image.py` 接收固定摘要的原始 OCI CPU 基础镜像、已验证 wheel 和可迁移 CPython 3.12；发布前验证迁移后的原生导入，发布后核对基础镜像层不变。迁移目录导入不等于容器启动验证。脚本拒绝含 dadi.image.layer.v1.digest 注解的已加速基础镜像；必须先在原始基础镜像上添加完整运行时，再将完整产物转换为 DADI。现场采用已加速基础追加层的产物未通过启动文件可见性检查，不能仅凭 manifest 校验或转换任务成功就发布。构建记录包含源码提交、wheel SHA256 和镜像摘要。上线代码必须已推送至 flexlb_adapt。
+
+H3 驱动和实际 GPU worker 可以使用不同镜像，插件必须进入执行 checkpoint 的 worker。`packaging/build_worker_image.py` 将已验证的 cp312 wheel 安装到固定摘要的原有 worker 原始 OCI 镜像中。构建时用重复的 `--python-site-packages` 明确每个 Python 3.12 运行环境的安装目录；当前 H3 基础使用 `/opt/omega/lib/python3.12/site-packages` 和 `/opt/sglang/lib/python3.12/site-packages`。不依赖 PYTHONPATH 暴露插件，因为 Omega 会将其覆盖为业务源码目录。保留原解释器、推理依赖、基础层、启动命令和其它环境配置。重复的 `--env NAME=VALUE` 接受非秘密 NAVI_SCHED_CACHE_* 部署配置及 SDK 公开选项 VIPCLIENT_SET_SERVERLIST_PATH（仅允许 serverlist 路径和可选 nofix=1）；VIP 订阅域、单写者约束和 KMon 开关由镜像配置，不进入 H3 业务源码。与 CPU 构建相同，拒绝已加速基础，添加插件后再转换完整产物。构建验证配置和层的保留，真实 worker 的原生导入及 checkpoint 读写仍需部署后验证，构建记录明确标为未验证。
+
+KMonitor 使用已有原生机制；没有额外采集线程池或网络客户端。`NAVI_SCHED_CACHE_KMON_ENABLE=1` 开启，Whale 包装器默认开启；客户端部署需显式设置。`NAVI_SCHED_CACHE_KMON_SINK_ADDRESS` 默认为 HIPPO_SLAVE_IP，`NAVI_SCHED_CACHE_KMON_PORT` 默认 4141，`NAVI_SCHED_CACHE_KMON_TENANT` 默认 default，`NAVI_SCHED_CACHE_KMON_SERVICE` 默认 navi_sched。`NAVI_SCHED_CACHE_DEPLOYMENT_NAME` 可指定部署标签，默认读取 DEPLOYMENT_NAME 或 HIPPO_ROLE。标签仅包含角色、部署和机器信息，不包含 key 或租户请求内容。 缓存两端同时以 STATUS 上报公共 `navi_sched.role.alive`，接入现有 Hippo App 下拉框；空闲时依靠 KMonitor 自身快照保留应用索引，不增加线程或定时任务。缓存面板共用顶部 App，服务端、客户端各自支持 Deployment、Host、容器角色、容器 IP、物理机 IP、操作和状态的级联筛选，Host 等支持多选和 All。容量指标不带操作/状态标签，操作/状态筛选仅作用于操作类面板。Whale 原生进程没有 Hippo 环境变量时，部署配置注入实际 Carbon App 和角色；容器地址、物理机地址分别使用 KMonitor 原生的主机地址发现与 `/etc/hostinfo` 获取，禁止将物理机当成容器地址。调度执行桶和预测残差桶不属于缓存语义，不伪造该类标签。`packaging/extend_dashboard.py` 可以升级已存在的缓存面板，保留其他面板、变量及用户选择。
+
+缓存服务端／缓存容量 → 可用预算、剩余容量，对应 cache.budget_bytes、cache.remaining_bytes；缓存服务端与缓存客户端／操作 QPS、传输吞吐、非成功操作 QPS、执行延迟或 RPC 批次完成延迟，分别对应 cache.operation_qps、cache.payload_bytes_per_second、cache.failure_qps、cache.operation_latency_ms。完整指标前缀为 navi_sched。客户端延迟记录一次批次等待完成的时间，不代表批次内每条 RPC 的独立完成时间。非成功操作按协议 status 拆分，100 表示客户端等待超时；MISS 也属于非成功，不能等同于服务异常。吞吐统计成功操作的传输载荷，包含写副本；不等于模型有效保存速度。
+
+`packaging/extend_dashboard.py` 只给导出的 navi-sched-online 大盘追加“缓存服务端”和“缓存客户端”分组及独立选择器，保留已有面板和版本。发布时必须使用在线当前版本做并发校验；已有缓存分组时拒绝盲目覆盖。当前批准的部署资源账号为 HA3 / flink-search-porsche，标准规格为 10 台 × 16 CPU / 120 GiB；历史 mainse_default 测试与当前验收分别记录。大盘 navi-sched-online 的缓存分组发布版本为 116，新增两个缓存分组及四个独立选择器；保留发布前的 22 个顶层面板和既有变量。2026-12-02 回读版本 117，确认原有 226 张指标图的标题、类型和查询及新增 9 张缓存图均保留；发布后的其他布局调整保持原样。2026-12-01 已在真实三节点读写后查到客户端、服务端 QPS、有效载荷吞吐、延迟以及服务端容量数据。
+
+## 场景和约束
+
+一个视频生成请求对应一个结构化 key。生成过程中持续 append 可恢复的临时状态；GPU 客户端被抢占或 core 后，新客户端从缓存取得最长正确前缀，恢复生成进度；最终结果可靠交付后删除缓存。
+
+服务端对等，无 master、leader、选举和磁盘持久化。value 分为不可变 chunk，同一 value 尽量均匀分散到不同节点，支持并行读写及配置化内存副本。允许 miss，但交付的数据必须正确。服务端发布到 VIPServer，客户端通过 GIG 订阅完整拓扑，由 GIG 管理全节点连接；普通路径不使用固定地址。固定节点仅用于显式测试。
+
+## 目录、依赖和 Navi 范式
+
+全部代码、Python binding、打包、测试及应用文档位于 NaviSched 的 cache/ 下。依赖只允许 cache 指向 NaviSched/框架公共能力，现有外部模块不依赖 cache；双方需要的组件提取到外部公共层再分别引用。
+
+遵循已发布的 [Navi 开发规范](https://github.com/alibaba/rtp-llm/blob/flexlb_adapt/rtp_llm/flexlb/navi_sched/docs/distributed_application_development.md)。对外类型加 NaviSchedCache 前缀，内部使用简名、XxxR 和 XxxKernel；注册名为 navi_sched.cache.*。
+
+- common/：结构化 key、规范编码、chunk hash 链、最长前缀重组。
+- storage/：复用 autil::CacheBase 的有界内存 LRU，计入 payload 及记录元数据。
+- data/：OperationData 与注册的 Type，跨进程版本和字段契约。
+- resource/：StoreR 管理 biz 共享存储及本地元数据。
+- kernel/：OperationKernel 消费请求并输出结果，不等待网络。
+- graph/：Runtime 使用 Navi/GIG 建图，分节点并行执行，故障按子图 EOF 隔离。
+- bindings/、python/：独立原生扩展及 Python API/服务端入口。
+- packaging/、test/：构建安装产物和开发环境测试。
+
+无新增业务 RPC 服务、线程池或后台轮询器。网络传输复用 Navi 的现有 graph stream；订阅由 navi::GigClientR 管理。独立 runtime 启用 Navi 内置控制服务要求的现有 GIG 传输，不在传输层加入缓存业务协议。
+
+只有客户端通过 GIG 订阅缓存节点。服务注册、发布和注销由 Whale/Carbon 统一负责；cache 服务端只提供监听和 HTTP 健康检查，不读取 VIP 发布凭据，不执行发布或注销操作。
+
+客户端向每个服务端主动建立一张常驻双向 Navi 图，跨 key 复用。客户端通过图发送 quota 申请、数据写入、查询和删除，服务端通过同一张图返回 ACK 并主动推送剩余容量；首次握手不依赖业务请求。容量变化通知合并发送，每次响应也携带最新容量。客户端在本地读取容量快照用于选点，quota 申请结果是实际容量准入依据。断开后由 Navi 异步管道和一次性重试定时器自动重建图，GIG 拓扑变更驱动增删连接，不另设轮询线程。同步 Python API 只在调用线程等待响应，等待时释放 GIL；Kernel 和通信回调不阻塞等待。
+
+本地 CommandData 包含请求和调用方 closure，经 AsyncPipe 进入 SourceKernel；跨网络只发送 OperationData，不序列化 closure。收到回复后按全局单调 requestId 和连接 generation 关联原调用，通过本地 ReplyData 交给 ChannelDispatchKernel 调用 closure。同步 API 的等待属于外层 Runtime::call 创建的调用 closure，Resource 内不放条件变量等待。不同调用即使查询相同 key，也有独立 closure、返回槽位及重组器；超时移除本调用的 tickets，不为取消一次调用中断共享常驻图。迟到或旧连接 generation 的回复不能唤醒其他调用。并发测试用同一 client 的 8 个调用线程完成 64 次同 key/不同 key 加载；测试线程仅模拟调用方，不进入生产实现。
+
+## 结构化 key
+
+C++ 和 Python 都提供 NaviSchedCacheKey：
+- version（当前 1）。
+- tenantId / Python tenant_id。
+- namespaceName / Python namespace_name。
+- key。
+- attributes：可扩展的有序字符串映射，例如模型/输入版本、分辨率、采样参数和恢复 schema。
+
+调用方不手工拼接或 hash。内部编码绑定域标识和版本，整数固定为大端 uint64，变长字段带长度，attributes 排序；SHA-256 产生 lookup hash。拒绝不支持的版本。每次 API 入口复制 key 成不可变快照，不缓存可变对象的旧 hash。租户字段提供身份隔离，不替代认证。
+
+generation 标识同 key 的一轮缓存生命周期，由 SDK 生成 UUID；恢复沿用原 generation。attemptId 标识写入客户端；新客户端可以明确沿已验证链继续追加。没有全局唯一写入者保证，并发分支按链关系区分，不能按序号随意混拼。
+
+## chunk 与 hash 链
+
+Chunk 保存 version、keyHash、generation、attemptId、index、offset、length、previousHash、contentHash 和 chainHash。
+
+contentHash = SHA256(chunk 原始字节)。
+rootHash = H(固定根标识、keyHash、generation)。
+chainHash = H(固定块标识、keyHash、generation、attemptId、index、offset、length、previousHash、contentHash)。
+
+第 0 块的 index/offset 必须为 0，previousHash 必须为该 generation 的 rootHash。后续块的 index、offset 必须连续，previousHash 必须等于前块 chainHash。所有字段使用规范编码，绑定长度和顺序，不能直接拼接可歧义文本。
+
+最后一个 chunk 的 chainHash 就是整个前缀的最终校验 key。没有额外的完整 value hash 或全量扫描；复用已经计算的 block hash。读取仍须重新验证实际收到的 block 字节及前后链，不能只信任尾块自报的摘要。链式校验不提供恶意参与者身份认证。
+
+## append、全节点查询与最长前缀
+
+append 将输入切块，优先在所选节点池中轮转放置；副本放不同节点。先对本次 append 的全部块申请 quota，全部预留成功后才发送数据，避免后续申请空间时淘汰本次尚未完成的前缀。quota 绑定 key、generation、块身份和长度，使用有时限的内存预留；重复申请和重复写入幂等。明确返回容量不足时向池外节点申请，网络结果不确定则保留待确认身份供重试。申请和写入均通过常驻图并行发送，分批在途数有上限，共享原请求截止时间。成功表示所要求的内存副本已验证并接收，不表示持久化。
+
+quota 还绑定服务端本地的常驻图会话身份，不由客户端声明。收到完整且 hash 校验通过的 chunk 后才原子发布内容；未收完整的网络缓冲由 Navi/GIG 随图失败回收，不进入 cache。图销毁立即释放该会话所有尚未提交的 quota，并推送回收后的剩余容量，不等待预留 TTL；其他会话的预留和已经完整提交的 chunk 均保留。新连接重新申请 quota，已提交块的相同内容重试仍幂等。故障测试在成功前缀之后预留 3 MiB，强杀客户端，要求五秒内回收全部未用 quota，同时原前缀仍可恢复；旧实现保留同断言失败反例。
+
+服务端先写不可变数据块，再更新同 key 的本地 chunk 目录；目录与数据共享内存预算。数据成功、目录未发布时允许形成孤儿；它只会导致 miss。目录为有界候选集合，TTL/淘汰可能使目录或块消失。
+
+本地目录按 chunk 链 hash 分为 64 个固定桶，每桶最多 256 条候选；避免与 SDK 按序号轮转放置节点产生相关性。一次 append 只更新所属小桶，避免重写整个历史目录。LIST 汇总各桶，DELETE 按 generation 清理各桶。大块内容校验和复制不持有目录锁；发布目录前检查删除标记，处理与删除并发的迟到写入。
+
+get 每次向当前订阅快照的所有服务端查询该 key 的 chunk 信息，按 generation 和 chunk 链 hash 合并副本并去重节点。每轮每个 chunk 只从一个副本读取，优先分配给本轮已分配读取字节数较少的节点；不同 chunk 并行。超时、MISS、身份不符或内容/头部 hash 校验失败，才读取该 chunk 的下一个副本，不重复拉取已经校验成功的块。各轮共享总 deadline，首轮按剩余候选数预留重试时间。PrefixCollector 保存校验后的不可变 C++ 快照，组链时不重复计算内容 hash，也不接收 Python 提供的“已校验”标志。本地重组时：
+1. 校验 key 身份、块内容、头部 hash、位置和长度。
+2. 按 index 处理候选，按 previousHash 建立连续路径，处理副本重复与乱序。
+3. 不跨 generation 混拼；不同 attempt 只有显式链接到前块才能续接。
+4. 选择可校验路径中累计长度最大的前缀；平局按链 hash 确定性选择。
+5. 缺块或坏块截断其后的路径；没有有效第 0 块则 miss。不能把未验证数据交付上层。
+
+元数据阶段只使用总 deadline 的一部分，给健康副本的数据拉取保留时间。少数节点失败时尽力恢复其余节点上的连续前缀；全部元数据请求失败返回不可用，不能伪装成已校验命中。整体超时可导致 miss 或较短前缀。
+
+失败 append 保留相同操作的块及身份，支持相同数据的幂等重试；原 append 未解决时不接受不同数据覆盖。进程崩溃后的结果未知，通过 get 重新发现已存在的最长链。
+
+待确认 append 存在时，get 只返回校验后的观察结果，不能清除待重试操作或改写其写入位置，否则 ACK 丢失后的“读回再重试”会重复追加。客户端及服务端均在初始化时复制配置，调用方修改原配置对象不影响正在运行的实例。
+
+待确认操作重试时保持块身份不变，但依据最新 GIG 节点快照重新放置副本，不能永久复用已离开集群的旧地址。同 generation 的写入与删除还覆盖了 8 轮双写入者竞态验证。
+
+## 内存与删除
+
+可用预算 = 容器内存规格 - 执行预留。复用 autil::MemUtil::getMachineTotalMem() 读取平台容器视角的 /proc/meminfo（与 free 的总内存来源一致），不自行解析 cgroup 布局。生产部署必须验证 MemTotal 与容器规格一致；未虚拟化该文件的裸机环境不属于此启动契约。读取失败或不大于运行预留时拒绝启动。执行预留覆盖 Navi/GIG、线程栈、在途收发、容器内其他开销及 allocator 峰值。缓存逐渐使用预算，不在启动时分配全部内存。
+
+复用 autil LRU 的严格容量和引用记账，记录 charge 包含 payload、字符串及 entry 元数据，底层另计 key 和 LRU handle。正在读取的 handle 未释放前不能当作已经回收。目录、块和删除标记共用同一个 cache；没有另建无界 key 索引。
+
+内存不足允许淘汰或拒绝新写入；TTL 懒检查与 LRU 回收均不需要后台扫描线程。目录过期、丢块、副本全部重启均可导致 miss。当前容器预算在初始化时读取；在线缩容与实时容器占用保护尚需独立实现及验证，不宣称已经支持。
+
+delete 操作指定 generation，向所有已订阅节点发送请求，清理该轮已索引数据并保留有界删除标记。旧客户端不能无条件删除新 generation。删除标记可被淘汰，迟到写入可能留下旧 generation 的孤儿；纯内存无主模式不承诺永久的全局删除屏障。
+
+## Python 接口及启动程序
+
+从 navi_sched.cache 导入 NaviSchedCacheKey、NaviSchedCacheClient 和 NaviSchedCacheClientConfig。客户端提供初始化、append(key, bytes)、get(key)、delete(key)、close 和上下文管理。
+
+get 返回最长已验证的 bytes 前缀；miss 返回 None。单实例支持并发读取，每次调用有独立的 collector、请求身份和完成 closure；同一查询的写入仍要求调用方串行化。append 返回追加后的累计字节数。key 的 Python 字段采用 snake_case，类型名沿用 C++ 命名。
+
+独立安装入口为 navi-sched-cache-server，也支持 python -m navi_sched.cache.server。配置逐项读取环境变量。NaviSchedCacheServer 负责配置、容器规格、native runtime 生命周期、就绪后 VIPServer 发布及退出前撤销发布；Python 不承担块传输与 hash。SIGINT/SIGTERM 使用 sigwait 等待，不增加轮询线程。SIGUSR1 迁移流程按用户要求暂缓。
+
+配置包括 VIPServer 域、jmenv、发布地址、凭据环境变量名、监听端口、执行预留、TTL；不增加固定缓存容量。客户端配置含副本数、块大小、超时和批次上限。缺少生产发现配置时明确失败，不自动切换固定 IP。
+
+packaging/build_wheel.py 使用已经验证的原生构建及显式运行依赖生成平台 wheel；不在用户安装时重新编译整套 Navi。运行依赖与 ABI/平台须由安装产物测试验证。
+
+## 视频生成的 value 和后续 SGLang 适配
+
+只读参考了 133 的 /home/zq103303/sglang-alibaba-adapt，分支 navi_sched、提交 e2bb53194d5daf0e1a1b89da4be6d7d008735695；不是用户尚未指定的最终集成分支。
+
+实际代码中 Req 有 generator、latents、audio_latents、timesteps、step_index、scheduler 等状态；普通去噪在 DenoisingStage 中调用 scheduler.step 并更新 latent；causal 路径还持有 KV/cross-attention cache、current_start_frame 和 chunk_idx。
+
+后续适配应在完整生成步骤边界保存必要的 latent、步号/timestep、scheduler 内部历史、随机状态以及模型所需的时序状态；多卡状态还需一致的步号和布局。并非所有模型都需要缓存同一组字段，需在指定分支逐模型核对。
+
+缓存层提供字节前缀；适配层必须对恢复记录做长度/schema/完成边界检查，从最后一个完整状态继续，不能把半个 latent 或只通过字节校验的部分状态直接交给模型。不得把原始像素帧缓存或文本 KV cache 自动等同于完整视频生成恢复状态。正式模型接入和真实 GPU 结果对照尚未完成。
+
+若字节前缀包含未完成的上层状态记录，不能直接在其后追加一个新记录并假装旧记录已经结束。后续适配需明确补齐原记录，或在获得完整恢复状态后删除旧轮并写入新轮；删除与重写之间允许 miss。当前 cache API 不解析模型记录，也不提供隐式 truncate。
+
+## Checkpoint storage SPI 适配核对（2026-12-01）
+
+用户随后指定分支 codex/h3-checkpoint-step2-preemption-20261201，已拉取提交 505ce6879311039efddd931202b1f1c61a6c853a，并在该实际源码上执行适配回归。H3 适配分支为 codex/h3-navisched-cache-20261201，测试故障标记独立放在具备原子条件写能力的 OSS 后端；NaviCache 保持非原子、纯内存能力声明。参考任务 dt_spot_flow / 15454（发布工作流 1209030）保持原定义，验证使用独立 canary 15471（发布工作流 1209698）。
+
+已通过 Git SSH 读取 HO_MiniMax_H3 的 feat/checkpoint-storage-spi 分支，核对提交 85c421eeab26454e15e712647852be177183457d 的 deploy/README.checkpoint-spi.md、spi.py、protocol.py 和 conformance.py。H3 已有两阶段协议，实际临时值为静态 conditioning safetensors、每步 FP32 video_target_rows（约 21–42 MiB）、commit JSON、确定性步指针与 latest 提示；无需将模型状态重新定义为另一套记录格式。
+
+适配代码继续放在 cache 子目录内，通过应用配置的插件入口接入。不得为接入修改 NaviSched 其他模块，使其反向依赖 cache。缓存后端保存序列化状态，模型层仍负责确定完整的恢复状态、序列化格式及多卡一致性。
+
+实现位于 python/navi_sched/cache/checkpoint.py，类型 NaviSchedCacheCheckpointBackend，安装包注册 whitemodel.checkpoint_backends 的 navicache Entry Point。H3 继续使用原有 resolve_checkpoint_backend 和两阶段协议，适配分支仅增加独立故障标记后端配置及运行镜像入口；不引入 cache 实现依赖。仅导入这个可选适配模块时才依赖 H3 和 torch；普通 cache 客户端及服务启动不增加这些依赖。
+
+同一查询的 case/lineage 映射为一个结构化 cache key；静态张量、每步张量、commit 和指针均追加到这一条 hash 链，不为每步或每个 tensor 创建独立 cache key。每次 put/put_tensors 形成一条具有对象名、版本、长度、片序号和总片数的记录。每一片恰好占一个原生 chunk，通过同一批 Navi 图并行追加，避免逐块同步往返。
+
+get/head 拉取查询的最长有效字节前缀，在本地重组完整记录并建立对象视图，只交付同一版本所有片均完整且长度匹配的对象。core 后留下的未完成记录可以被明确识别；新进程从完整 chunk 边界开始追加新的记录，解析器丢弃上一条未完成记录，不将两次写入的片混拼。这里不依赖补齐旧 tensor 或隐式 truncate。单对象覆盖和部分删除分别表达为新版本记录和删除记录；会话成功后 on_session_complete 删除整个查询的 cache key。存在并发写者或删除标记丢失时仍受纯内存缓存原有保证边界约束。
+
+能力声明为 atomic_if_absent=False、supports_list_prefix=False、supports_native_tensor_io=True、zero_copy_host_buffers=False。必须显式设置 NAVI_SCHED_CACHE_SINGLE_WRITER=1，表示部署方已在同一会话上串行化写者，不表示缓存获得了分布式锁；不支持的 IF_ABSENT 明确报永久错误。H3 根据能力使用 OVERWRITE，按确定性步指针恢复，无需 LIST。
+
+Tier 1 的 put/get 用于字节对象及 JSON 控制记录；Tier 2 直接接收连续 CPU/Pinned 张量视图，保存名称、dtype、shape、JSON header 和各 tensor 原始字节，不调用基类 safetensors 打包，也不先构造一份完整 tensor bundle 副本再切分。每片转为传输缓冲时仍有复制，因此不声明端到端零拷贝或 RDMA。恢复的 CPU tensor 持有自己的缓冲，backend 关闭后仍有效，覆盖零长度和标量 tensor。SPI 要求的完整存储表示 SHA-256 以流式方式计算和核对；底层 append 校验仍复用各块内容 hash 与 hash 链，没有替换为整 value 重算。ObjectMeta.sha256 保持可选，不将调用方元数据当作已验证摘要。
+
+本适配使用可丢失的恢复缓存语义，不能将 conformance PASS 解读为严格强一致 KV 的证明。丢失发布日志尾部时，原有最长前缀读取可能观察到较早的完整发布；H3 对旧步/滞后 latest 的回退和不可变 attempt blob 可以复用这一行为，但它不满足任意业务对象在任意故障下的严格最新值保证。若部署要求严格的整对象覆盖新鲜度或永久删除屏障，仍须另外设计发布协议及保留保证；当前无主纯内存实现不宣称具备这些能力。
+
+H3 只配置后端标识和对象命名空间，不导入 cache 类型，也不接触 VIP/GIG、分块、副本、hash、发布或重试逻辑：
+
+```bash
+export WM_DENOISE_CHECKPOINT=1
+export WM_CHECKPOINT_BACKEND=auto
+export WM_CHECKPOINT_URI=navicache://video-tenant/h3/checkpoints
+python -m whitemodel.checkpoint.conformance --backend auto --uri "$WM_CHECKPOINT_URI" --reopen
+```
+
+cache 配置逐项读取环境变量，不使用 JSON 配置文件或把整包配置放在某个变量中。客户端变量为 NAVI_SCHED_CACHE_VIP_DOMAIN、NAVI_SCHED_CACHE_JMENV_DOMAIN、NAVI_SCHED_CACHE_SERVICE_KEY、NAVI_SCHED_CACHE_TIMEOUT_MS、NAVI_SCHED_CACHE_BLOCK_BYTES、NAVI_SCHED_CACHE_REPLICAS、NAVI_SCHED_CACHE_MAX_FANOUT、NAVI_SCHED_CACHE_MAX_NODES_PER_KEY。服务端使用 NAVI_SCHED_CACHE_VIP_DOMAIN 作为服务 biz 标识，以及 NAVI_SCHED_CACHE_PORT、NAVI_SCHED_CACHE_HTTP_PORT、NAVI_SCHED_CACHE_EXECUTION_RESERVE_BYTES、NAVI_SCHED_CACHE_TTL_SECONDS；不读取服务发布凭据。这些设置不进入 WM_CHECKPOINT_OPTIONS，也不会随 H3 的 CheckpointConfig.to_payload 传给业务请求。配置在实例初始化时固定；无效数字、命名空间、缺失发现配置或未声明单写均明确失败。
+
+NAVI_SCHED_CACHE_MAX_NODES_PER_KEY 默认 3，仅限制优先写入节点池，不限制连接数；0 表示不限，非零值至少等于副本数。客户端全连接全部服务端，按服务端推送的剩余容量从大到小选择前三台写入；只有容量相同时才优先保留已有节点或随机打散，未知容量排在已知容量之后。池内 chunk 轮转分散。节点 quota 不足时继续尝试池外有空间的节点，直到全部 tensor 块写入成功或本次请求失败。客户端向全部发现节点查询元数据；历史块通过全节点查询发现，不要求整个 key 永远局限在三台服务器。
+
+生产配置保持 VIP/GIG 发现；diagnostic_nodes 只在隔离测试使用。H3 actor、worker 和 janitor 安装同一 Linux/CPython 3.12 cache wheel，使用相同 URI 及对应环境变量。该适配要求 block_bytes 至少 4 KiB，记录头上限 64 KiB。网络错误有限重试，权限和配置错误作为 retryable=False 抛出，不会转成 miss。
+
+集成生命周期验证还覆盖 H3 的 CheckpointConfig 环境变量解析及 worker descriptor 往返、实际 SGLang checkpoint worker hook 的 CPU 恢复/后台续写/排空后关闭客户端，以及实际 AsyncCheckpointJanitor 在独立客户端完成通知和清理。这里使用 H3 真实代码及 Navi 服务，CPU staging 不等于 CUDA D2H、DiT 或视频结果验证。
+
+## Whale 集群验证（2026-12-01）
+
+纯 CPU 部署位于 HA3 / 3413_mainse_default、na61，配置为 3 台、每台 8 CPU / 32 GiB、GPU 0。服务为 NaviSchedCache-H3，部署为 na61_navi_cache；部署页为 https://whale.online.alibaba-inc.com/inference/online/deployment/operate/6b0e80f1cba97b58196ddafe/operation 。VIP 域名为 com.aicheng.whale.prod.navischedcache-h3.master.na61_navi_cache，jmenv 为 jmenv.tbsite.net。该部署显式配置数据端口 7001、Navi HTTP 7003 /navi，与包装器默认值不同。AI Infra 域使用 GIG 连接与 Whale 就绪状态，关闭跨环境 TCP 主动探测；原发布域保留，详见云上 SPI 串通验证。用户指定存储部署角色名称为 `navi_sched_cache`。上述旧部署的 master/master_part 命名需要迁移，模板角色与 HIPPO_ROLE 必须一致；当前会话认证阻塞，尚未完成线上改名。
+
+实际 VIP/GIG 三节点、双副本环境已验证：写入 42 MiB 后 SIGKILL 客户端，新进程逐字节恢复、继续追加并删除；单个存储进程 SIGKILL 后，该节点已提交块从 28 降到 0，其余副本恢复 42 MiB 并继续追加、删除。另一个测试在获得 6 MiB quota、未发送 chunk payload 时强杀客户端，约 2.4 ms 后预留全部释放，先前提交前缀仍可读取。容量依据全节点 LIST 回复核验；普通小幅容量变化会合并推送，不能把观察者尚未收到小幅更新误判为 quota 泄漏。
+
+一次真实集群 42 MiB 恢复读取为 0.363 秒，约 116 MiB/s；这是单次验证结果，不是持续吞吐基准。基础验证为 14 项 C++、36 项安装产物 Python/CLI/VIP、3 项压力测试。SPI 另有 19 项通过及 1 项严格新鲜度缺口刻画，不能把后者计作严格强一致契约通过。
+
+三节点当前运行服务版本 6，镜像摘要为 24bd0ae2502bed9dfc625d03eb827b7be3f6f8fe3ab7457854de12ec48451099，原生源码 834b7a19d6c69f4db0955a90d3d1a41718453b09；Whale 返回三节点 WT_READY / SVT_AVAILABLE。该版本向 Navi ResourceMap 注入原生 MetricsReporterR，解决 StoreR 获取不到 reporter 而不发送服务端指标的问题。真实读写探针完成 10 轮、合计 10 MiB 逐字节校验并清理全部测试 key；服务端、客户端 QPS/吞吐/延迟均有正值，配置预算为 99,857,989,632 字节，即每节点 32 GiB 减去 1 GiB 执行预留。冷启动后立即查询不存在的 key 也正常返回 miss，无需探针预先轮询节点。
+
+容量指标进一步改用 KMonitor STATUS：GAUGE 在没有新请求的采集周期不输出数据，会造成跨节点求和漏算空闲节点；STATUS 持续输出最后一次容量。回归覆盖连续三个无更新采集周期及剩余容量变成零后的连续采集，执行旧逻辑失败、修复通过、恢复旧逻辑失败、最终修复通过。该修复已随版本 6 滚动发布，三节点均为 WT_READY / SVT_AVAILABLE；空闲期间持续收到容量采集点。
+
+H3 最初 canary 使用实际解释器 site-packages 安装插件的 h3_navicache_sites_cp312_20261201 镜像；原始 worker 基础与推理依赖保持不变。运行入口为仓库内相对路径 omega_sglang_h3_odps.py，不能包含仓库名前缀。工作流实例 6239591 / job 6239600 成功执行原输入、完整 4 次模型调用并写入 1 条 ODPS 结果，但记录了 probe_unavailable 降级，只用作不中断成片对照，不能计作缓存恢复通过。早期 133 和云上默认 VIP 引导请求失败；不能把容器内发现成功推广到其他网络环境，也不能用固定数据节点绕过生产发现。后续云上 VIP/GIG 串通及真实 H3 恢复结果见对应章节。
+
+| 待核对的 SPI 契约 | cache 已有行为 | 适配要求 |
+| --- | --- | --- |
+| checkpoint 身份、模型及输入身份 | 结构化 key 含租户、namespace、业务 key、attributes | 将影响恢复正确性的身份纳入规范 key；不能仅凭同一请求字符串复用不同模型或输入状态 |
+| 写入完成与发布 | append 可能部分写入，失败后允许发现有效块前缀 | 定义完整 checkpoint 记录边界；只有全部必要状态及完成标记可校验时才能交付该 checkpoint |
+| 恢复及版本选择 | get 按链返回最长正确字节前缀，不理解训练步或生成步 | 解析并选择完整、身份匹配、schema 匹配的恢复状态；字节更长不自动等于业务步骤更新 |
+| 多文件或多 rank 状态 | cache 不提供跨 key 原子事务 | 如果 SPI 状态分散在多个对象，需完整集合及一致版本的校验；缺任一必要部分则回退或 miss，不能混拼 |
+| core 后继续写入 | get 记录已返回字节末尾；没有 truncate API | 遇到半个上层记录，必须采用明确的补齐或重建策略；不能先忽略残缺尾部，再沿尾部直接追加新记录 |
+| 重试、并发及删除 | 同数据 append 重试保留块身份；删除针对 generation；无全局写者仲裁 | 对齐 SPI 重试和写者生命周期；不能声称缓存提供唯一写者、最新版本仲裁或永久删除屏障 |
+| 丢失与失败策略 | 纯内存、TTL/LRU、副本同时丢失均允许 miss | 如果 SPI 强制要求持久性或成功写入永不丢失，当前后端不能直接满足，须由上层明确接受可丢失的恢复缓存语义 |
+
+验收必须使用实际 SPI 的调用入口，而不只单独调用 cache client：正常生成与恢复后继续生成的完整状态及最终结果对照；写入每个记录边界前后强杀写者；尾记录不完整时回退；重启后再次保存、再次强杀并恢复；缺块/坏块/乱序/副本差异；多 rank 部分完成与身份不一致；丢 ACK 后重试；TTL/淘汰/节点重启；最终结果成功后删除；错误模型、输入、schema 和租户均不得命中。仅模拟 CPU 状态的已有测试不能充当真实模型集成验收。
+
+## 测试与当前交付范围
+
+已增加结构化 key 编码、hash 链、最长前缀、内存淘汰/缩容、非默认字段编解码的 C++ 测试；以及 Python 容器规格、key 快照、多进程抢占恢复、租户隔离、继续追加、删除、中间块缺失和损坏响应测试。
+
+开发环境已跑通实际 VIP SDK + GIG 订阅 fixture、独立安装入口/信号退出、客户端 core 后恢复、服务端单节点故障及反向校验测试。视频生成状态的 CPU recurrence fixture 仅验证断点状态契约，不能代替真实 SGLang 模型验证。物理千节点规模带宽尚未压测；单机逻辑连接与元数据派发范围见下文，不承诺未测性能。
+
+VIP 测试用独立的本地协议 fixture；test/VipEndpointFixture.cpp 仅把 SDK 固定的测试回环端口映射到非特权临时端口，保留实际 SDK 编解码和 GIG 订阅路径，不修改系统权限、不进入生产 wheel。CLI 测试通过容器规格 fixture 验证已安装程序，不把 133 的无限制开发容器误当作生产内存规格。
+
+## 使用和验证入口
+
+133 的 NVIDIA H20（GPU 1）已通过两项真实 CUDA 测试，使用隔离的 PyTorch 2.8.0+cu129 和已安装的 cache wheel，不改动现有推理服务。test/test_checkpoint_cuda.py 使用 H3 的 LayerwiseSafeAsyncStager 和 AsyncCheckpointCoordinator，将 42 MiB FP32 GPU 状态经两个 pinned CPU 槽位写入三节点 cache；第 3 步保存后 SIGKILL 写者，新进程恢复并保存第 6 步，再重新打开后计算到第 8 步，结果与不中断 GPU 计算逐位相同。它使用合成状态，不是 H3 模型推理。
+
+test/test_public_video_cuda.py 加载公开 hf-internal-testing/tiny-cogvideox-pipe，固定 revision=2b019731f25da96b76c262904d2ccd2f29975053（来源：https://huggingface.co/hf-internal-testing/tiny-cogvideox-pipe）。真实 CogVideoX 去噪网络执行总计 6 步，第 2 步通过原生 Tier 2 保存 latent、prompt embedding、RNG 状态及完整 timestep schedule，然后 SIGKILL。新进程仅执行剩余 4 步，VAE 解码后的 9 帧 16×16 视频与完整运行逐位一致，并导出 MP4。本测试选用一阶 eta=0 的 CogVideoXDDIMScheduler，保留原始完整步长而仅执行 schedule 后缀，不适用于未经验证的多步 scheduler。tiny 权重用于测试链路，不评估画质；这也不等同于私有 H3 权重或正式 SGLang 分支集成。模型路径和固定版本由测试变量 NAVI_CACHE_TEST_VIDEO_MODEL、NAVI_CACHE_TEST_VIDEO_REVISION 提供。两项 GPU 测试明确拒绝将无 CUDA 的 skip 记录当作验收通过；三节点容器内存仍使用隔离测试规格，不是生产受限容器认证。
+
+扩展回归包括 ACK 丢失后读回再重试、配置对象修改、4 个进程并行执行 256 次追加并校验/删除、200 组随机缺块/坏块/重复/乱序组合、同地址节点重启、节点视图缩小及恢复。发现的重复追加和配置漂移问题保留了修复前失败记录；这轮仍不等同于千节点或真实视频模型的生产验收。
+
+test/test_pressure.py 额外覆盖真实服务进程中的容量淘汰、TTL 过期后创建新 generation，以及超容量写入拒绝后继续处理小写入。8 MiB 缓存连续接收 512 MiB 数据，所有读回结果必须为对应数据的正确前缀，并同时出现命中和淘汰 miss；分 16 轮采集进程 RSS，检查后 8 轮波动不超过 16 MiB，但不将 allocator/框架 RSS 等同于缓存记账，也不能替代真实受限容器验证。
+
+容量边界测试发现底层 autil LRU 的空输出 handle 调用可能在立即丢弃记录后仍返回 true。MemoryStore 改为请求写入 handle，使严格容量拒绝显式返回 FULL，成功后释放 handle；独立反例恢复旧实现，保持相同断言，必须复现 AdmissionIncludesMetadataAndRecoversAfterRejection 失败。
+
+在框架源码映射下构建 //aios/navi_sched/cache:python/navi_sched/cache/_navi_sched_cache_core.so；C++ 测试为 cache_protocol_test、cache_storage_test、cache_operation_test，所有 Bazel 命令按仓库规范指定 ABI。开发容器验证使用既有受控 GCC/release/new_abi/py312 配置及共享构建锁，没有发布现有集群。
+
+packaging/build_wheel.py 接收 --native、可重复的 --runtime-lib 和 --output，生成 Linux CPython 3.12 平台 wheel。Python 专项入口为 test/test_python.py、test/test_vip.py、test/test_cli.py；后者从实际安装产物执行命令行和模块入口。
+
+安装后设置上述逐项环境变量，用 navi-sched-cache-server 独立运行。客户端可直接 NaviSchedCacheClient() 从环境初始化；程序化配置对象保留给 cache 自己的嵌入与测试。H3 只使用其 SPI、后端名称和命名空间 URI。
+
+Python key 使用 NaviSchedCacheKey，设置 tenant_id、namespace_name、key 及 attributes，再调用 client.get(key)、client.append(key, serialized_bytes)、client.delete(key)。上层只在最终结果可靠交付后删除，不能在客户端退出或 core 路径自动删除。
+
+## VIP 发现失败诊断
+
+GIG 视图为空时，客户端通过现有 VIP SDK 查询注册中心状态，只向 SPI 错误附加白名单内的整数：registry_ok、registry_error、registry_nodes、registry_valid、gig_nodes。若注册中心查询失败，还会读取 SDK 已有日志 vipclient-logs/vip-client 的最后 64 KiB，按当前进程 PID 和配置的 jmenv 精确匹配，将最近一条 bootstrap curl 错误码作为 registry_log_curl_error 附加。日志目录遵循 SDK 的 VIPCLIENT_SET_LOG_PATH，未设置时使用当前目录。
+
+日志字段是历史辅助证据，不代替本次 SDK 状态；日志尚未刷新、文件不存在或没有匹配记录时不输出该字段。诊断不建立新连接、不启动线程、不返回原始日志、URL 或凭据。test/test_discovery.py 验证读取上限、进程和环境隔离、无效记录和敏感信息屏蔽；SPI 测试还验证只传递整数白名单。
+
+独立部署排查入口为 test/diagnose_discovery.py，使用已安装插件和系统 curl，对 SDK 日志中的引导 URL 分别做 1 秒、5 秒 HTTP 检查。GET_TEMP_DATA_PATH 指定独立工作目录，SDK 元数据和临时响应写入该目录。报告只输出状态码、地址、计数和摘要；URL 经 stdin 传给 curl，不输出 URL、响应正文或原始 SDK 日志。该入口和配套脱敏测试都不进入生产 wheel；诊断任务完成不等于 SPI 预检或 H3 抢占恢复通过。
+
+HTTP 对照还包括去除 labels、固定同一引导 IP 的“原始／编码／原始／编码”四次请求，以及 Whale 现有 na61 云环境的引导路径。报告中的响应特征、服务端类型和正文词汇都来自固定白名单，不返回响应正文或 Cookie。每次请求独立使用临时文件，连接失败时不复用之前的响应。
+
+## 云上 SPI 串通验证（2026-12-02）
+
+Omega 实际环境中，默认 `/vipserver/serverlist` 返回 HTTP 400 / `no hosts for vipserver`；原始和编码后的 labels 请求均失败。现有 AI Infra 引导路径 `/vipserver/serverlist-ai-infra-zb?nofix=1` 返回 HTTP 200。缓存客户端镜像通过 SDK 公开环境变量 `VIPCLIENT_SET_SERVERLIST_PATH` 选择该路径；保留 `jmenv.tbsite.net`，不固定数据节点地址。存储部署保留原 VIP 发布，同时向 AI Infra 环境发布同一个缓存域。实例 6244345 / job 6244358 的实际 SDK 和 GIG 均发现三台节点。
+
+H3 适配提交 `9623c73077c49bf8fe58489b4d4b6a008d76d78b` 只更新缓存 worker 基础镜像引用，业务侧仍只使用 checkpoint SPI。Omega 运行镜像 `h3_navicache_cloud_sdk_20261202` 的实例 6244574 / job 6244585 已成功完成字节和张量 SPI 预检：跨客户端读取并校验 25,600 字节、两个张量，再验证删除。独立 CPU 探测实例 6244547 / job 6244560 还通过三个节点的原生元数据请求、两次 append、跨客户端精确读取 50,176 字节和删除。后者显式使用测试地址，不能代替前者的真实服务发现验证；上述结果均不能代替真实 H3 推理被杀后的恢复验收。
+
+服务发布和注销仅由 Whale/Carbon 负责。当前集群使用标准线上 VIP 环境，VIPServer 对容器地址的 7001 数据端口进行 TCP 主动探测；不得用宿主机地址代替容器地址，不通过强制置绿或关闭健康检查掩盖发布问题。应用通过 Navi 原生 RPC 图提供 `/health`：检查存储初始化、内存预算及容量状态，成功返回 `accepted=true`；缓存满仍属健康，不依赖其他节点或客户端连接。`/navi` 是框架状态接口，不作为业务健康检查。
+
+`test/test_vip.py` 增加原生 SDK 的“原路径失败／修正成功／恢复原路径失败／再次修正成功”隔离验证。每阶段使用独立进程和空的 SDK 元数据目录，保持三节点发现、两次 append、跨客户端读取和删除的同一组断言；失败阶段必须得到 `registry_error=-30002, gig_nodes=0`。该测试和原发布／撤回测试、H3 官方 SPI 一致性测试均在 133 的 Linux CPython 3.12 环境通过。`test/diagnose_discovery.py` 的可选 `NAVI_SCHED_CACHE_PROBE_NODES` 仅接受显式的一到三个测试 IP／端口对，用于独立检查数据连接，不进入生产配置或自动降级路径。
+
+
+## 全节点元数据查询的超时隔离
+
+读取 key 的 LIST 元数据请求在原生 Navi 常驻图上向本次节点快照全部提交，然后在同一个元数据截止时间内等待。`NAVI_SCHED_CACHE_MAX_FANOUT` 继续限制数据读写批次，不分割 LIST 派发。原实现把 LIST 也按该参数串行分批；首批任一节点停顿即可耗尽元数据预算，使后续健康节点根本没有收到请求，最终误报全部元数据请求失败。此前默认 64、测试集群三到五台，未跨越批次边界，因而没有触发这一条件。
+
+回归在三个独立 Navi 测试服务上将批次上限设为 1，写入双副本后暂停快照中的首个服务，要求查询全部三台并从其余副本精确恢复完整 value。相同断言及测试文件完成“旧逻辑失败／修复通过／恢复旧逻辑失败／最终修复通过”；负例只暂停独立测试进程，不操作 Whale 节点。修改不增加线程池、网络连接或后台任务；元数据等待及每块只读一个副本的回退策略保持原有总截止时间。这验证批次边界下的故障隔离，不代表千节点吞吐或连接规模验收。
+
+该修改还通过 Linux CPython 3.12 的六项受影响测试文件，共 66 个测试方法（客户端 36、SPI 20、VIP 2、H3 VIP SPI 1、安装入口 1、发现诊断 6）。其中 SPI 仍含一项严格覆盖新鲜度缺口的刻画测试，不能计作强一致契约验收。仅修改 Python 控制层，复用已验证的原生扩展，未重新构建 C++。
+
+
+## 冷客户端删除及不完整前缀清理
+
+冷客户端没有本地 generation 时，删除先从全部已发现节点读取 LIST 元数据，收集属于该 key 的 generation，再发送原有 DELETE_GENERATION 请求；不读取 value payload。已有本地位置或未确认写入身份时，继续删除对应的已知 generation。元数据请求失败、key 不匹配或 generation 无效时明确失败，允许调用方重试；不会将元数据不完整解释为删除成功。新 generation 仍由现有协议识别，此修改不增加永久删除屏障。
+
+旧实现先调用 get 获取 generation。首块丢失而后面的块仍存在时，get 正确返回 miss，却也丢失了删除所需的身份，随后 delete 直接返回，留下尾部分块；健康 value 的冷删除则会多传输整份 payload。此前多数删除检查发生在读取之后，或只检查删除结果，未覆盖冷客户端缺失首块及禁止下载 payload 的条件。
+
+两个独立三节点 Navi 回归分别验证：健康 value 冷删除不发送 GET 且不影响另一租户；删除首块所在节点的该 generation 后，新客户端读到 miss，但仍能删除其余四个尾块。原断言完成旧逻辑失败、修复通过、恢复旧逻辑失败、最终修复通过。六项受影响 Python 测试文件共 68 个方法通过，包含客户端 38、SPI 20、VIP 2、H3 VIP SPI 1、安装入口 1、发现诊断 6；SPI 仍包含一项严格覆盖新鲜度缺口的刻画，不能计为强一致保证。生产 C++ 与 Navi 常驻图机制保持复用。
+
+
+## 真实 H3 恢复及完成清理验证（2026-12-02）
+
+H3 适配分支为 `codex/h3-navisched-cache-20261201`。缓存客户端源码 `24f05d98aa0b60c6fbea10cea80733ba606803ed` 的 cp312 wheel SHA256 为 `bc75709fcf270b00bb3154e5400cad5c9557beed9d0fdc0e33e392779ca88440`，复用已验证的原生扩展 `c7ff5509d3877f0a1d6a3b54870de0082f821ea3`。worker 原始 OCI 摘要为 `52cec99dcd0fcb723f5479e553450c9039245f0240eb532e7d26b04a0c776c73`，保留原推理基础 `d0246140976cf0799fbddfad40d3bb152b53c142fedb2196df935adea965a7e0`；Omega 转换镜像为 `h3_navicache_cleanup_20261202`（ImageCenter 2094）。H3 业务代码仍仅使用通用 SPI，发现和分块配置封装在插件镜像内。
+
+真实私有 H3 权重的同步诊断实例 6245610 / job 6245628 已成功：第 2 步注入一次 SIGKILL，actor PID 从 318 变为 3365，native PID 从 876 变为 3593；新进程实际恢复 step 2，只执行剩余 2 次模型调用。故障标记记录触发时 saved step 1、后台上传尚未结束，后台可能在标记上传期间推进；恢复步以新进程日志及最终 receipt 为准。该注入杀死测试推理进程，不等同于整 Pod 或物理节点被调度器回收。
+
+最终 MP4 为 10,359,175 字节，SHA256 为 `f8c37ac85c338034c29a0616a22b8c71d0620138bd0f15b0b0cbad01e4d517ad`，与不中断基线 job 6239600 逐字节一致；ODPS 完成写入 1 条、pending 为 0。双方 receipt 未提供 adapter_sha256，不能据此声称完整权重摘要认证。此轮显式设置 CUDA_LAUNCH_BLOCKING=1、清理宽限期 86400 秒，只证明该诊断模式下的真实恢复和交付，不能替代正常异步执行及成功后及时清理验收。
+
+H3 提交 `45029ae08f4264db90f889488af1977f39d2b1f5` 将 ODPS 清理队列持有者移到 driver；成功结果写入持久交付记录后，按实际 source version、seed、lineage ID 和总步数核对身份，再由既有异步 janitor 排队。原 actor 内的 daemon 队列可能在宽限期到期前随 actor 退出丢失；此前测试让 janitor 一直存活至清理结束，未覆盖该生命周期。相同 driver 清理断言完成原逻辑失败、修复通过、恢复原逻辑失败、最终通过。关闭时最多等待 60 秒，不提前越过宽限期；超时或清理异常不改写视频成功结果。GC 配置仍要求至少 30 秒；默认 300 秒超过退出等待时可能延迟至后端 TTL 或显式 reaper。
+
+受影响的 H3 CPU 协议、清理和 SPI 预检共 33 项及 6 个子用例通过。实际 Omega 镜像运行实例 6246996 / job 6247007 的 28 项 unittest 全部通过，失败、错误、跳过均为 0，解释器 Python 3.12.16、Ray 2.58.0.4。实际 VIP/GIG SPI 预检实例 6246992 / job 6247004 跨客户端校验 25,600 字节及两个张量，并让第三个全新客户端对仍存在的对象发送整会话完成通知，确认删除，输出 cold_session_cleanup_verified=true；不是先读完整 payload 或先逐对象删除再声称冷清理成功。
+
+正常异步验收实例 6247177 / job 6247184 已正式 SUCCESS。使用同一模型、输入、精度及资源配置、H3 提交 45029ae 和上述镜像，不设置 CUDA_LAUNCH_BLOCKING，GC 宽限期 30 秒；提交前由实际 CheckpointConfig.from_env 校验配置。第 2 步 SIGKILL 的 actor/native PID 分别为 313/886；新进程为 3549/3805，实际恢复 step 1，只执行剩余 3 次模型调用并继续保存 step 2、3、4。Ray 记录该 actor 重启 1 次。此轮恢复步不是 2，不能把故障触发步或前一轮同步诊断结果当作本轮恢复步。
+
+只读读取最终视频、receipt、完成标记及 ODPS 交付记录后，确认 MP4 仍为上述 10,359,175 字节及相同 SHA256，与不中断基线逐字节一致；ODPS 新写入 1 条，already_present 和 pending 均为 0。UTC 22:01:01.704 记录 driver 完成清理，比完成标记的 committed_at 晚约 31.169 秒，遵守 30 秒宽限期。独立只读核验实例 6247751 / job 6247768 正式 SUCCESS，经 VIP/GIG 从全部三个节点获得成功且 key hash 匹配的 LIST 回复，目标 key 块数为 [0, 0, 0]；payload GET 和数据修改均为 0。核验 key hash 已与实际 SPI 的结构化 key 工厂独立比对一致。
+
+初始“应有数据”观察实例 6247488 / job 6247499 在清理完成约 204 秒后才执行，原断言因此失败；保留失败记录并显式停止该过时探针，不计为通过。随后使用同一已推送工具、同一 key 身份做上述独立“应为空”核验，未修改原断言或业务数据。较早 GC=0 的尝试 6246367 / job 6246374 在模型执行前被配置检查拒绝并停止，也不计为恢复验收。完整非秘密验收记录见 [h3_acceptance_20261202.json](h3_acceptance_20261202.json)。
+
+同步诊断中，缓存客户端／操作 QPS → QPS、缓存客户端／传输吞吐 → 有效载荷、缓存客户端／RPC 批次完成延迟 → 延迟，以及缓存服务端／传输吞吐 → 有效载荷、缓存服务端／缓存容量 → 可用预算和剩余容量均取得实际数据。吞吐包含副本，KMon 采集桶峰值不作为持续带宽基准。物理千节点吞吐、多 GPU H3 恢复尚未进行真实规模验收；允许缓存 miss、严格覆盖新鲜度及永久删除屏障等边界保持前文能力声明。
+
+
+只读核验入口 `test/inspect_key.py` 在 GET_TEMP_DATA_PATH 下建立独立运行目录，SDK 日志和元数据不写入源码树；使用已安装客户端和 VIP/GIG 全节点视图，仅发送 LIST，不读取 payload、不写入或删除 key。逐项设置 `NAVI_SCHED_CACHE_INSPECT_TENANT_ID`、`NAVI_SCHED_CACHE_INSPECT_NAMESPACE`、`NAVI_SCHED_CACHE_INSPECT_KEY`；需要 root 属性时设置 `NAVI_SCHED_CACHE_INSPECT_ATTRIBUTE_ROOT`。`NAVI_SCHED_CACHE_INSPECT_EXPECTED_NODES` 指定完整节点数，`NAVI_SCHED_CACHE_INSPECT_EXPECT` 为 `present` 或 `empty`。完整节点视图、成功响应及 key hash 均必须匹配；存在孤立尾块、丢失响应或错误 key 均不能报告清空。输出只包含 key hash、各节点块数及操作计数，不输出原始 key 和属性。该工具和六项专项测试不进入生产 wheel。其中一项启动三个真实 Navi 服务进程，验证写入后元数据存在、只读检查不改变 payload、冷客户端删除后各节点块数为零，并保留两种错误状态断言失败。
+
+
+`test/test_fanout_scale.py` 已在 Linux CPython 3.12 原生产物上通过：一个隔离 Navi 服务进程监听回环地址，客户端通过 1,000 个不同端点建立原生 GIG 常驻连接；将 max_fanout 设为 1 后，实际 client.get 对不存在的 key 仍在同一批中向全部 1,000 个端点派发 LIST，收到全部成功且 key hash 匹配的回复，再返回 miss。建立客户端及查询合计约 0.63 秒，关闭连接后回收测试进程。没有 Python 网络池或模拟 RPC 响应。该结果覆盖逻辑连接和派发规模，不代表 VIPServer 千节点发布发现、物理千机故障隔离或数据吞吐验收；物理服务进程数明确为 1。
+
+
+正常异步恢复窗口内，客户端和服务端的有效载荷、QPS、延迟均取得正值，服务端预算持续为 99,857,989,632 字节。最终回读大盘版本 117，原有 226 张指标图的查询、标题和类型与发布前一致，新增 9 张缓存图仍在。Whale 最终回读三节点均为 WT_READY / SVT_AVAILABLE、ready_for_cur_version=true、offline=false，运行服务版本 6；资源模板为每节点 8 CPU / 32 GiB、无 GPU，maxInstancePerHost=1。
+
+当前生产目标：在与 H3 相同的 NA61 机房，仅保留 `na61_navi_cache` 一个部署，资源账号为 `flink-search-porsche`（Themis 节点 4694）。标准规格为 10 台 × 16 CPU / 120 GiB，每台至少预留 5 GiB 运行内存，`NAVI_SCHED_CACHE_EXECUTION_RESERVE_BYTES=5368709120`，缓存预算上限单台 115 GiB、总计 1150 GiB。内存读取仍使用 autil 的容器规格，无需在应用内硬编码 120 GiB。EA119、EA120 部署已删除；其历史 96 GiB 压测记录不能作为当前 NA61 标准规格验收。平台配置、实际容器内存、VIP/GIG 连接及本机房恢复与压测均须逐项核验。

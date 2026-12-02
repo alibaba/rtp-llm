@@ -1,0 +1,1842 @@
+{
+  "schema": "navisched-cache-cluster-acceptance/v2",
+  "status": "IN_PROGRESS",
+  "updated_at_unix": 1796197133,
+  "requirements": {
+    "site": "na61",
+    "same_site_as_h3": true,
+    "single_deployment": true,
+    "project": "HA3",
+    "quota": "flink-search-porsche",
+    "themis_node_id": 4694,
+    "cpu_nodes": 10,
+    "cpu_per_node": 16,
+    "memory_gib_per_node": 120,
+    "execution_reserve_gib_per_node": 5,
+    "cache_budget_gib_per_node": 115,
+    "publication_owner": "Whale/Carbon"
+  },
+  "deployment": {
+    "id": "6b0e80f1cba97b58196ddafe",
+    "name": "na61_navi_cache",
+    "quota_change_published": true,
+    "platform_summary": {
+      "deployment_id": "6b0e80f1cba97b58196ddafe",
+      "deployment_name": "na61_navi_cache",
+      "biz_version": 8,
+      "zone_status": [
+        {
+          "zone_name": "master",
+          "zone_type": "PY_MASTER",
+          "group_id": "NaviSchedCache-H3_na61_navi_cache_g00",
+          "min_health_capacity": 30,
+          "resource_tag": {
+            "priority": "ONLINE",
+            "tp_size": 1,
+            "pp_size": 1,
+            "dp_size": 1,
+            "gpu_amount": 0,
+            "partition": 1
+          },
+          "row_count": 10,
+          "adjusted_row_count": 10,
+          "allocate_row_count": 10,
+          "partition": 1,
+          "total_node_count": 10,
+          "ready_node_count": 0,
+          "avaliable_node_count": 8,
+          "allocate_node_count": 10,
+          "warmup_node_count": 0,
+          "gpu_amount": 0,
+          "resource_name": "TP=1 PP=1 DP=1 GPU=0 PART=1 ONLINE",
+          "quota_group_id": "flink-search-porsche"
+        }
+      ],
+      "deployment_status": "PUBLISHING",
+      "is_pd_separate": false,
+      "is_cloud_env": false,
+      "min_health_capacity": 30,
+      "multi_c2_group": true
+    },
+    "deleted_unused_deployments": [
+      "6b0fa471f731292063a3de6b",
+      "6b0fac085e95451d537b614c"
+    ]
+  },
+  "code_validation": {
+    "branch": "flexlb_adapt",
+    "full_maven_reactor_spotless": "PASS",
+    "dashboard_unit_tests": 3,
+    "dashboard_live_bindings": {
+      "status": "PASS",
+      "version": 118
+    },
+    "runtime_sources_unchanged_from_tested_health_commit": "0bd83b69f600181626e3fedd9a23327ada996c3e"
+  },
+  "client_configuration": {
+    "status": "CONFIGURED_NOT_RUN",
+    "job_id": 1217262,
+    "workflow_id": 1217263,
+    "image_center_id": 2098,
+    "image_name": "h3_navicache_cpu10_20261202",
+    "h3_commit": "a541653dee139ffbe87597195a7fa64feafef602"
+  },
+  "pending": [
+    "ten current-spec NA61 nodes ready with actual 120 GiB memory, 5 GiB reserve, native health and no application publication",
+    "ten-node current NA61 VIP/GIG recovery and correctness",
+    "current NA61 synthetic load, latency and memory measurements",
+    "current H3 video checkpoint client fault and recovery on the final cluster",
+    "current final-cluster KMon filters"
+  ],
+  "historical_evidence": {
+    "scope": "Superseded EA119/EA120 ten-node 8 CPU / 96 GiB tests; deployments were deleted. These results do not prove current NA61 16 CPU / 120 GiB acceptance.",
+    "record": {
+      "schema": "navisched-cache-cluster-acceptance/v1",
+      "status": "IN_PROGRESS",
+      "serving_commit_at_load_test": "634824f030caf171e27a8127a7754a0820fc2705",
+      "health_commit": "0bd83b69f600181626e3fedd9a23327ada996c3e",
+      "deployment": {
+        "project": "HA3",
+        "approved_quota": "3413_mainse_default",
+        "cpu_nodes": 10,
+        "cpu_per_node": 8,
+        "memory_gib_per_node": 96,
+        "execution_reserve_gib_per_node": 5,
+        "cache_budget_gib_total": 910,
+        "ea120_deployment": "6b0fa471f731292063a3de6b",
+        "ea119_deployment": "6b0fac085e95451d537b614c",
+        "publication_owner": "Whale/Carbon",
+        "vip_environment": "taobao"
+      },
+      "memory_and_runtime": [
+        {
+          "ip": "33.119.9.198",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:124d2506e4a41677e4ed504a21b653929e2b3f07fd27ea7ba8b46fb37af948ea",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "33.112.99.204",
+          "source_commit": "634824f030caf171e27a8127a7754a0820fc2705",
+          "memory_bytes": 103079215104,
+          "execution_reserve_bytes": 5368709120,
+          "publication_interface_present": false,
+          "publication_credential_present": false,
+          "pid": 21059,
+          "rss_kib": 52168,
+          "health": {
+            "127.0.0.1": {
+              "tcp7001": true,
+              "http7003_navi": 200
+            },
+            "33.112.99.204": {
+              "tcp7001": false,
+              "http7003_navi": "URLError"
+            }
+          }
+        },
+        {
+          "ip": "33.200.110.163",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:124d2506e4a41677e4ed504a21b653929e2b3f07fd27ea7ba8b46fb37af948ea",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "33.112.65.205",
+          "source_commit": "634824f030caf171e27a8127a7754a0820fc2705",
+          "memory_bytes": 103079215104,
+          "execution_reserve_bytes": 5368709120,
+          "publication_interface_present": false,
+          "publication_credential_present": false,
+          "pid": 15516,
+          "rss_kib": 72568,
+          "health": {
+            "127.0.0.1": {
+              "tcp7001": true,
+              "http7003_navi": 200
+            },
+            "33.112.65.205": {
+              "tcp7001": false,
+              "http7003_navi": "URLError"
+            }
+          }
+        },
+        {
+          "ip": "11.24.149.181",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:124d2506e4a41677e4ed504a21b653929e2b3f07fd27ea7ba8b46fb37af948ea",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "11.134.124.20",
+          "source_commit": "634824f030caf171e27a8127a7754a0820fc2705",
+          "memory_bytes": 103079215104,
+          "execution_reserve_bytes": 5368709120,
+          "publication_interface_present": false,
+          "publication_credential_present": false,
+          "pid": 21536,
+          "rss_kib": 51184,
+          "health": {
+            "127.0.0.1": {
+              "tcp7001": true,
+              "http7003_navi": 200
+            },
+            "11.134.124.20": {
+              "tcp7001": false,
+              "http7003_navi": "URLError"
+            }
+          }
+        },
+        {
+          "ip": "33.88.137.69",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:124d2506e4a41677e4ed504a21b653929e2b3f07fd27ea7ba8b46fb37af948ea",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "11.17.178.76",
+          "source_commit": "634824f030caf171e27a8127a7754a0820fc2705",
+          "memory_bytes": 103079215104,
+          "execution_reserve_bytes": 5368709120,
+          "publication_interface_present": false,
+          "publication_credential_present": false,
+          "pid": 18130,
+          "rss_kib": 51868,
+          "health": {
+            "127.0.0.1": {
+              "tcp7001": true,
+              "http7003_navi": 200
+            },
+            "11.17.178.76": {
+              "tcp7001": false,
+              "http7003_navi": "URLError"
+            }
+          }
+        },
+        {
+          "ip": "11.28.152.81",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:124d2506e4a41677e4ed504a21b653929e2b3f07fd27ea7ba8b46fb37af948ea",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "11.133.12.104",
+          "source_commit": "634824f030caf171e27a8127a7754a0820fc2705",
+          "memory_bytes": 103079215104,
+          "execution_reserve_bytes": 5368709120,
+          "publication_interface_present": false,
+          "publication_credential_present": false,
+          "pid": 20723,
+          "rss_kib": 116700,
+          "health": {
+            "127.0.0.1": {
+              "tcp7001": true,
+              "http7003_navi": 200
+            },
+            "11.133.12.104": {
+              "tcp7001": false,
+              "http7003_navi": "URLError"
+            }
+          }
+        },
+        {
+          "ip": "33.118.222.200",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:124d2506e4a41677e4ed504a21b653929e2b3f07fd27ea7ba8b46fb37af948ea",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "33.112.46.10",
+          "source_commit": "634824f030caf171e27a8127a7754a0820fc2705",
+          "memory_bytes": 103079215104,
+          "execution_reserve_bytes": 5368709120,
+          "publication_interface_present": false,
+          "publication_credential_present": false,
+          "pid": 20152,
+          "rss_kib": 114408,
+          "health": {
+            "127.0.0.1": {
+              "tcp7001": true,
+              "http7003_navi": 200
+            },
+            "33.112.46.10": {
+              "tcp7001": false,
+              "http7003_navi": "URLError"
+            }
+          }
+        },
+        {
+          "ip": "33.118.65.91",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:124d2506e4a41677e4ed504a21b653929e2b3f07fd27ea7ba8b46fb37af948ea",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "33.112.77.79",
+          "source_commit": "634824f030caf171e27a8127a7754a0820fc2705",
+          "memory_bytes": 103079215104,
+          "execution_reserve_bytes": 5368709120,
+          "publication_interface_present": false,
+          "publication_credential_present": false,
+          "pid": 39773,
+          "rss_kib": 113452,
+          "health": {
+            "127.0.0.1": {
+              "tcp7001": true,
+              "http7003_navi": 200
+            },
+            "33.112.77.79": {
+              "tcp7001": false,
+              "http7003_navi": "URLError"
+            }
+          }
+        },
+        {
+          "ip": "33.40.94.254",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:124d2506e4a41677e4ed504a21b653929e2b3f07fd27ea7ba8b46fb37af948ea",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fac085e95451d537b614c",
+          "host_ip": "11.226.205.255",
+          "source_commit": "634824f030caf171e27a8127a7754a0820fc2705",
+          "memory_bytes": 103079215104,
+          "execution_reserve_bytes": 5368709120,
+          "publication_interface_present": false,
+          "publication_credential_present": false,
+          "pid": 11806,
+          "rss_kib": 69036,
+          "health": {
+            "127.0.0.1": {
+              "tcp7001": true,
+              "http7003_navi": 200
+            },
+            "11.226.205.255": {
+              "tcp7001": false,
+              "http7003_navi": "URLError"
+            }
+          }
+        },
+        {
+          "ip": "33.40.7.79",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:124d2506e4a41677e4ed504a21b653929e2b3f07fd27ea7ba8b46fb37af948ea",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fac085e95451d537b614c",
+          "host_ip": "33.71.220.119",
+          "source_commit": "634824f030caf171e27a8127a7754a0820fc2705",
+          "memory_bytes": 103079215104,
+          "execution_reserve_bytes": 5368709120,
+          "publication_interface_present": false,
+          "publication_credential_present": false,
+          "pid": 9933,
+          "rss_kib": 75452,
+          "health": {
+            "127.0.0.1": {
+              "tcp7001": true,
+              "http7003_navi": 200
+            },
+            "33.71.220.119": {
+              "tcp7001": false,
+              "http7003_navi": "URLError"
+            }
+          }
+        },
+        {
+          "ip": "33.24.163.127",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:124d2506e4a41677e4ed504a21b653929e2b3f07fd27ea7ba8b46fb37af948ea",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fac085e95451d537b614c",
+          "host_ip": "33.71.230.31",
+          "source_commit": "634824f030caf171e27a8127a7754a0820fc2705",
+          "memory_bytes": 103079215104,
+          "execution_reserve_bytes": 5368709120,
+          "publication_interface_present": false,
+          "publication_credential_present": false,
+          "pid": 12487,
+          "rss_kib": 72788,
+          "health": {
+            "127.0.0.1": {
+              "tcp7001": true,
+              "http7003_navi": 200
+            },
+            "33.71.230.31": {
+              "tcp7001": false,
+              "http7003_navi": "URLError"
+            }
+          }
+        }
+      ],
+      "recovery_smoke": {
+        "key": "live-170aa3ed9df348148e96f7aeb93daae9",
+        "started": 1796192150.2713938,
+        "vip": "com.aicheng.whale.prod.navischedcache-h3.master.ea120_navi_sched_cache",
+        "discovery": "real VIP / GIG",
+        "nodes": [
+          {
+            "host": "11.24.149.181",
+            "port": 7001
+          },
+          {
+            "host": "11.28.152.81",
+            "port": 7001
+          },
+          {
+            "host": "33.118.222.200",
+            "port": 7001
+          },
+          {
+            "host": "33.118.65.91",
+            "port": 7001
+          },
+          {
+            "host": "33.119.9.198",
+            "port": 7001
+          },
+          {
+            "host": "33.200.110.163",
+            "port": 7001
+          },
+          {
+            "host": "33.24.163.127",
+            "port": 7001
+          },
+          {
+            "host": "33.40.7.79",
+            "port": 7001
+          },
+          {
+            "host": "33.40.94.254",
+            "port": 7001
+          },
+          {
+            "host": "33.88.137.69",
+            "port": 7001
+          }
+        ],
+        "capacity_bytes": [
+          97710505984,
+          97710505984,
+          97710505984,
+          97710505984,
+          97710505984,
+          97710505984,
+          97710505984,
+          97710505984,
+          97710505984,
+          97710505984
+        ],
+        "write_and_kill_seconds": 1.564563825726509,
+        "read_seconds": 0.3571074903011322,
+        "verified_bytes": 44040192,
+        "read_mib_per_second": 117.61164674698743,
+        "killed_writer_recovery": true,
+        "continued_append_and_delete": true,
+        "finished": 1796192176.4330127
+      },
+      "synthetic_load": {
+        "status": "PASS",
+        "queries": 50000,
+        "results": [
+          {
+            "run": "pressure-762c6077fb8f4f12be49e9985ad349f4",
+            "discovery": "VIPServer / GIG",
+            "concurrency": 1,
+            "requested": 500,
+            "completed": 500,
+            "payload_bytes": 262144,
+            "replicas": 2,
+            "wall_seconds": 9.795888550579548,
+            "queries_per_second": 51.041822027509575,
+            "write_payload_MiB_s": 12.760455506877394,
+            "read_payload_MiB_s": 12.760455506877394,
+            "errors": [],
+            "latency_ms": {
+              "append": {
+                "p50": 8.136928081512451,
+                "p95": 11.549092829227448,
+                "p99": 13.685986399650574
+              },
+              "read": {
+                "p50": 4.767365753650665,
+                "p95": 7.008075714111328,
+                "p99": 10.202765464782715
+              },
+              "delete": {
+                "p50": 2.786993980407715,
+                "p95": 4.863947629928589,
+                "p99": 8.08369368314743
+              },
+              "query": {
+                "p50": 15.93993604183197,
+                "p95": 23.244164884090424,
+                "p99": 29.25582230091095
+              }
+            },
+            "worker_peak_rss_kib": 72820,
+            "load_topology": "CPU client processes colocated on one of ten storage containers; all ten nodes discovered through GIG",
+            "includes_discovery_and_startup": true,
+            "checks": [
+              "two acknowledged incremental appends",
+              "independent reader exact bytes",
+              "delete then miss"
+            ]
+          },
+          {
+            "run": "pressure-91785bd3f0bc42209821f5451cff04f9",
+            "discovery": "VIPServer / GIG",
+            "concurrency": 4,
+            "requested": 1500,
+            "completed": 1500,
+            "payload_bytes": 262144,
+            "replicas": 2,
+            "wall_seconds": 8.680508010089397,
+            "queries_per_second": 172.80094647185885,
+            "write_payload_MiB_s": 43.20023661796471,
+            "read_payload_MiB_s": 43.20023661796471,
+            "errors": [],
+            "latency_ms": {
+              "append": {
+                "p50": 9.17169451713562,
+                "p95": 12.772254645824432,
+                "p99": 15.621602535247803
+              },
+              "read": {
+                "p50": 5.538493394851685,
+                "p95": 8.093774318695068,
+                "p99": 11.323079466819763
+              },
+              "delete": {
+                "p50": 3.311954438686371,
+                "p95": 5.366168916225433,
+                "p99": 8.447229862213135
+              },
+              "query": {
+                "p50": 18.160216510295868,
+                "p95": 25.62585473060608,
+                "p99": 32.18242526054382
+              }
+            },
+            "worker_peak_rss_kib": 75964,
+            "load_topology": "CPU client processes colocated on one of ten storage containers; all ten nodes discovered through GIG",
+            "includes_discovery_and_startup": true,
+            "checks": [
+              "two acknowledged incremental appends",
+              "independent reader exact bytes",
+              "delete then miss"
+            ]
+          },
+          {
+            "run": "pressure-fd3431f9bc5a464aad504216218bff6a",
+            "discovery": "VIPServer / GIG",
+            "concurrency": 8,
+            "requested": 8000,
+            "completed": 8000,
+            "payload_bytes": 262144,
+            "replicas": 2,
+            "wall_seconds": 29.08675068616867,
+            "queries_per_second": 275.03931553977804,
+            "write_payload_MiB_s": 68.75982888494451,
+            "read_payload_MiB_s": 68.75982888494451,
+            "errors": [],
+            "latency_ms": {
+              "append": {
+                "p50": 12.520253658294678,
+                "p95": 18.476001918315887,
+                "p99": 22.249512374401093
+              },
+              "read": {
+                "p50": 7.510900497436523,
+                "p95": 11.570245027542114,
+                "p99": 14.675743877887726
+              },
+              "delete": {
+                "p50": 5.310505628585815,
+                "p95": 9.024716913700104,
+                "p99": 12.66370713710785
+              },
+              "query": {
+                "p50": 25.58378130197525,
+                "p95": 36.849796772003174,
+                "p99": 43.649740517139435
+              }
+            },
+            "worker_peak_rss_kib": 75204,
+            "load_topology": "CPU client processes colocated on one of ten storage containers; all ten nodes discovered through GIG",
+            "includes_discovery_and_startup": true,
+            "checks": [
+              "two acknowledged incremental appends",
+              "independent reader exact bytes",
+              "delete then miss"
+            ]
+          },
+          {
+            "run": "pressure-770a8f5e36114ba4bf269d80a249b6f7",
+            "discovery": "VIPServer / GIG",
+            "concurrency": 16,
+            "requested": 20000,
+            "completed": 20000,
+            "payload_bytes": 262144,
+            "replicas": 2,
+            "wall_seconds": 68.52376653254032,
+            "queries_per_second": 291.8695368343839,
+            "write_payload_MiB_s": 72.96738420859597,
+            "read_payload_MiB_s": 72.96738420859597,
+            "errors": [],
+            "latency_ms": {
+              "append": {
+                "p50": 24.540729820728302,
+                "p95": 38.86972367763519,
+                "p99": 48.32524061203003
+              },
+              "read": {
+                "p50": 13.158358633518219,
+                "p95": 22.82772958278656,
+                "p99": 29.150791466236115
+              },
+              "delete": {
+                "p50": 11.172011494636536,
+                "p95": 20.810790359973907,
+                "p99": 27.840949594974518
+              },
+              "query": {
+                "p50": 50.29154568910599,
+                "p95": 73.4945684671402,
+                "p99": 86.26269549131393
+              }
+            },
+            "worker_peak_rss_kib": 76532,
+            "load_topology": "CPU client processes colocated on one of ten storage containers; all ten nodes discovered through GIG",
+            "includes_discovery_and_startup": true,
+            "checks": [
+              "two acknowledged incremental appends",
+              "independent reader exact bytes",
+              "delete then miss"
+            ]
+          },
+          {
+            "run": "pressure-d233ec2dc9e746f29c4f2b8497a93b29",
+            "discovery": "VIPServer / GIG",
+            "concurrency": 32,
+            "requested": 20000,
+            "completed": 20000,
+            "payload_bytes": 262144,
+            "replicas": 2,
+            "wall_seconds": 79.2506612315774,
+            "queries_per_second": 252.3638249724913,
+            "write_payload_MiB_s": 63.090956243122825,
+            "read_payload_MiB_s": 63.090956243122825,
+            "errors": [],
+            "latency_ms": {
+              "append": {
+                "p50": 47.92581498622894,
+                "p95": 102.42270678281784,
+                "p99": 141.32501184940338
+              },
+              "read": {
+                "p50": 27.240417897701263,
+                "p95": 65.83886593580246,
+                "p99": 99.42690283060074
+              },
+              "delete": {
+                "p50": 24.319864809513092,
+                "p95": 69.68911737203598,
+                "p99": 112.92203515768051
+              },
+              "query": {
+                "p50": 108.08909684419632,
+                "p95": 191.72201305627823,
+                "p99": 257.48103111982346
+              }
+            },
+            "worker_peak_rss_kib": 77536,
+            "load_topology": "CPU client processes colocated on one of ten storage containers; all ten nodes discovered through GIG",
+            "includes_discovery_and_startup": true,
+            "checks": [
+              "two acknowledged incremental appends",
+              "independent reader exact bytes",
+              "delete then miss"
+            ]
+          }
+        ],
+        "output": "/tmp/navi-cache-pressure-oks3tctp/cache-pressure-f27f7931c0124cd3a49f26f2e4daf729"
+      },
+      "post_load_server_memory": [
+        {
+          "ip": "33.119.9.198",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:124d2506e4a41677e4ed504a21b653929e2b3f07fd27ea7ba8b46fb37af948ea",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "33.112.99.204",
+          "pid": 21059,
+          "rss_kib": 98644,
+          "peak_rss_kib": 101636,
+          "threads": 73
+        },
+        {
+          "ip": "33.200.110.163",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:124d2506e4a41677e4ed504a21b653929e2b3f07fd27ea7ba8b46fb37af948ea",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "33.112.65.205",
+          "pid": 15516,
+          "rss_kib": 121500,
+          "peak_rss_kib": 122184,
+          "threads": 72
+        },
+        {
+          "ip": "11.24.149.181",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:124d2506e4a41677e4ed504a21b653929e2b3f07fd27ea7ba8b46fb37af948ea",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "11.134.124.20",
+          "pid": 21536,
+          "rss_kib": 100208,
+          "peak_rss_kib": 103044,
+          "threads": 73
+        },
+        {
+          "ip": "33.88.137.69",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:124d2506e4a41677e4ed504a21b653929e2b3f07fd27ea7ba8b46fb37af948ea",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "11.17.178.76",
+          "pid": 18130,
+          "rss_kib": 100860,
+          "peak_rss_kib": 102664,
+          "threads": 75
+        },
+        {
+          "ip": "11.28.152.81",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:124d2506e4a41677e4ed504a21b653929e2b3f07fd27ea7ba8b46fb37af948ea",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "11.133.12.104",
+          "pid": 20723,
+          "rss_kib": 104952,
+          "peak_rss_kib": 123488,
+          "threads": 76
+        },
+        {
+          "ip": "33.118.222.200",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:124d2506e4a41677e4ed504a21b653929e2b3f07fd27ea7ba8b46fb37af948ea",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "33.112.46.10",
+          "pid": 20152,
+          "rss_kib": 121284,
+          "peak_rss_kib": 121284,
+          "threads": 71
+        },
+        {
+          "ip": "33.118.65.91",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:124d2506e4a41677e4ed504a21b653929e2b3f07fd27ea7ba8b46fb37af948ea",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "33.112.77.79",
+          "pid": 39773,
+          "rss_kib": 118408,
+          "peak_rss_kib": 124056,
+          "threads": 77
+        },
+        {
+          "ip": "33.40.94.254",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:124d2506e4a41677e4ed504a21b653929e2b3f07fd27ea7ba8b46fb37af948ea",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fac085e95451d537b614c",
+          "host_ip": "11.226.205.255",
+          "pid": 11806,
+          "rss_kib": 115380,
+          "peak_rss_kib": 116748,
+          "threads": 70
+        },
+        {
+          "ip": "33.40.7.79",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:124d2506e4a41677e4ed504a21b653929e2b3f07fd27ea7ba8b46fb37af948ea",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fac085e95451d537b614c",
+          "host_ip": "33.71.220.119",
+          "pid": 9933,
+          "rss_kib": 117208,
+          "peak_rss_kib": 120812,
+          "threads": 75
+        },
+        {
+          "ip": "33.24.163.127",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:124d2506e4a41677e4ed504a21b653929e2b3f07fd27ea7ba8b46fb37af948ea",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fac085e95451d537b614c",
+          "host_ip": "33.71.230.31",
+          "pid": 12487,
+          "rss_kib": 115720,
+          "peak_rss_kib": 118856,
+          "threads": 72
+        }
+      ],
+      "kmon_filters": {
+        "shared_apps": [
+          "whale_prod_NaviSchedCache-H3",
+          "whale_prod_Omega-Qwen3-VL-235B-A22B-Instruct-FP8_navi-sched",
+          "whale_prod_Omega-Qwen3-VL-235B-A22B-Thinking-FP8",
+          "whale_prod_Omega-Qwen38-27B-FP8_navi_clone",
+          "whale_prod_Omega_Qwen3_8-Flash-Next_navi_sched",
+          "whale_prod_Qwen3-235B-A22B-Instruct-2507_for_omega_64K",
+          "whale_prod_Qwen3-235B-A22B-Thinking-2507_for_omega_navi_sched",
+          "whale_prod_omega_llm_1049339_6216161_qwen35_dense",
+          "wister.zwz-zhang7-qwen3.7-plus-L20G7-test",
+          "xiaohao_pp_test_for_7sheng"
+        ],
+        "roles": {
+          "cache_server": {
+            "app": "whale_prod_NaviSchedCache-H3",
+            "identities": {
+              "deployment_name": [
+                "ea119_navi_sched_cache",
+                "ea120_navi_sched_cache"
+              ],
+              "host_ip": [
+                "33.24.163.127",
+                "33.40.94.254",
+                "33.119.9.198",
+                "33.200.110.163",
+                "33.40.7.79",
+                "33.118.65.91",
+                "11.24.149.181",
+                "11.28.152.81",
+                "33.118.222.200",
+                "33.88.137.69"
+              ],
+              "hippo_role": [
+                "master_part",
+                "navi_sched_cache_part"
+              ],
+              "container_ip": [
+                "33.24.163.127",
+                "33.40.94.254",
+                "33.119.9.198",
+                "33.200.110.163",
+                "33.40.7.79",
+                "33.118.65.91",
+                "11.24.149.181",
+                "11.28.152.81",
+                "33.118.222.200",
+                "33.88.137.69"
+              ],
+              "physical_host_ip": [
+                "11.133.12.104",
+                "33.112.99.204",
+                "33.112.46.10",
+                "33.71.220.119",
+                "33.112.77.79",
+                "33.112.65.205",
+                "33.71.230.31",
+                "11.226.205.255",
+                "11.134.124.20",
+                "11.17.178.76"
+              ]
+            },
+            "operations": [
+              "4",
+              "2",
+              "5",
+              "3",
+              "1",
+              "0"
+            ],
+            "statuses": [
+              "2",
+              "0"
+            ]
+          },
+          "cache_client": {
+            "app": "whale_prod_NaviSchedCache-H3",
+            "identities": {
+              "deployment_name": [
+                "cache_pressure_cpu"
+              ],
+              "host_ip": [
+                "33.118.65.91"
+              ],
+              "hippo_role": [
+                "master_part"
+              ],
+              "container_ip": [
+                "33.118.65.91"
+              ],
+              "physical_host_ip": [
+                "33.112.77.79"
+              ]
+            },
+            "operations": [
+              "4",
+              "2",
+              "3",
+              "1",
+              "0"
+            ],
+            "statuses": [
+              "2",
+              "0"
+            ]
+          }
+        },
+        "checks": [
+          "all_expected_nodes_capacity",
+          "single_node_capacity",
+          "two_node_multiselect_capacity",
+          "wrong_host_empty",
+          "cache_server:shared_app",
+          "cache_server:identity_cascade",
+          "cache_server:four_operation_metrics",
+          "cache_server:status_filter",
+          "cache_server:wrong_app_empty",
+          "cache_client:shared_app",
+          "cache_client:identity_cascade",
+          "cache_client:four_operation_metrics",
+          "cache_client:status_filter",
+          "cache_client:wrong_app_empty"
+        ],
+        "status": "PASS",
+        "scope": "ten-node final cache server/client filter acceptance",
+        "expected_nodes": 10
+      },
+      "health_tests": {
+        "status": "PASS",
+        "native": 17,
+        "python": 38,
+        "discovery": 6,
+        "dashboard": 3,
+        "installed_entry_points": 1,
+        "pressure": 3,
+        "vip": 2,
+        "h3_spi": 20,
+        "h3_spi_via_vip": 1,
+        "total": 91,
+        "h3_test_source_commit": "2357548b09e636434d23baa5b0b7cbf4e98418d2"
+      },
+      "pending": [
+        "run current H3 checkpoint client against ten-node cluster",
+        "retire superseded NA61 deployment after final cutover"
+      ],
+      "limits": [
+        "50000 queries are synthetic cache operations, not a replay of business queries.",
+        "Load client shares one storage container; throughput is not a NIC or cluster capacity ceiling.",
+        "RSS high-water marks cover server processes since start, not whole-container or GPU memory.",
+        "Historical H3 full-video recovery evidence is in h3_acceptance_20261202.json and used the prior three-node cluster."
+      ],
+      "server_processes_unchanged_during_load": true,
+      "server_peak_rss_mib_max": 121.1484375,
+      "health_runtime": [
+        {
+          "ip": "11.24.149.181",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:25dad5067e89743e628ae894332474cf09e7c8bf2ccf96b040f359b49241da2d",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "11.134.124.20",
+          "source_commit": "0bd83b69f600181626e3fedd9a23327ada996c3e",
+          "memory_bytes": 103079215104,
+          "execution_reserve_bytes": 5368709120,
+          "publication_interface_present": false,
+          "publication_credential_present": false,
+          "pid": 27117,
+          "rss_kib": 52108,
+          "health": {
+            "127.0.0.1": {
+              "tcp7001": true,
+              "http7003_health": {
+                "status": 200,
+                "accepted": true
+              }
+            },
+            "11.134.124.20": {
+              "tcp7001": false,
+              "http7003_health": "URLError"
+            }
+          }
+        },
+        {
+          "ip": "33.88.137.69",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:25dad5067e89743e628ae894332474cf09e7c8bf2ccf96b040f359b49241da2d",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "11.17.178.76",
+          "source_commit": "0bd83b69f600181626e3fedd9a23327ada996c3e",
+          "memory_bytes": 103079215104,
+          "execution_reserve_bytes": 5368709120,
+          "publication_interface_present": false,
+          "publication_credential_present": false,
+          "pid": 26094,
+          "rss_kib": 52720,
+          "health": {
+            "127.0.0.1": {
+              "tcp7001": true,
+              "http7003_health": {
+                "status": 200,
+                "accepted": true
+              }
+            },
+            "11.17.178.76": {
+              "tcp7001": false,
+              "http7003_health": "URLError"
+            }
+          }
+        },
+        {
+          "ip": "11.28.152.81",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:25dad5067e89743e628ae894332474cf09e7c8bf2ccf96b040f359b49241da2d",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "11.133.12.104",
+          "source_commit": "0bd83b69f600181626e3fedd9a23327ada996c3e",
+          "memory_bytes": 103079215104,
+          "execution_reserve_bytes": 5368709120,
+          "publication_interface_present": false,
+          "publication_credential_present": false,
+          "pid": 26480,
+          "rss_kib": 52744,
+          "health": {
+            "127.0.0.1": {
+              "tcp7001": true,
+              "http7003_health": {
+                "status": 200,
+                "accepted": true
+              }
+            },
+            "11.133.12.104": {
+              "tcp7001": false,
+              "http7003_health": "URLError"
+            }
+          }
+        },
+        {
+          "ip": "33.118.222.200",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:25dad5067e89743e628ae894332474cf09e7c8bf2ccf96b040f359b49241da2d",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "33.112.46.10",
+          "source_commit": "0bd83b69f600181626e3fedd9a23327ada996c3e",
+          "memory_bytes": 103079215104,
+          "execution_reserve_bytes": 5368709120,
+          "publication_interface_present": false,
+          "publication_credential_present": false,
+          "pid": 25476,
+          "rss_kib": 52772,
+          "health": {
+            "127.0.0.1": {
+              "tcp7001": true,
+              "http7003_health": {
+                "status": 200,
+                "accepted": true
+              }
+            },
+            "33.112.46.10": {
+              "tcp7001": false,
+              "http7003_health": "URLError"
+            }
+          }
+        },
+        {
+          "ip": "33.118.65.91",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:25dad5067e89743e628ae894332474cf09e7c8bf2ccf96b040f359b49241da2d",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "33.112.77.79",
+          "source_commit": "0bd83b69f600181626e3fedd9a23327ada996c3e",
+          "memory_bytes": 103079215104,
+          "execution_reserve_bytes": 5368709120,
+          "publication_interface_present": false,
+          "publication_credential_present": false,
+          "pid": 55311,
+          "rss_kib": 52540,
+          "health": {
+            "127.0.0.1": {
+              "tcp7001": true,
+              "http7003_health": {
+                "status": 200,
+                "accepted": true
+              }
+            },
+            "33.112.77.79": {
+              "tcp7001": false,
+              "http7003_health": "URLError"
+            }
+          }
+        },
+        {
+          "ip": "33.119.9.198",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:25dad5067e89743e628ae894332474cf09e7c8bf2ccf96b040f359b49241da2d",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "33.112.99.204",
+          "source_commit": "0bd83b69f600181626e3fedd9a23327ada996c3e",
+          "memory_bytes": 103079215104,
+          "execution_reserve_bytes": 5368709120,
+          "publication_interface_present": false,
+          "publication_credential_present": false,
+          "pid": 26647,
+          "rss_kib": 52588,
+          "health": {
+            "127.0.0.1": {
+              "tcp7001": true,
+              "http7003_health": {
+                "status": 200,
+                "accepted": true
+              }
+            },
+            "33.112.99.204": {
+              "tcp7001": false,
+              "http7003_health": "URLError"
+            }
+          }
+        },
+        {
+          "ip": "33.200.110.163",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:25dad5067e89743e628ae894332474cf09e7c8bf2ccf96b040f359b49241da2d",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "40Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fa471f731292063a3de6b",
+          "host_ip": "33.112.65.205",
+          "source_commit": "0bd83b69f600181626e3fedd9a23327ada996c3e",
+          "memory_bytes": 103079215104,
+          "execution_reserve_bytes": 5368709120,
+          "publication_interface_present": false,
+          "publication_credential_present": false,
+          "pid": 23622,
+          "rss_kib": 74664,
+          "health": {
+            "127.0.0.1": {
+              "tcp7001": true,
+              "http7003_health": {
+                "status": 200,
+                "accepted": true
+              }
+            },
+            "33.112.65.205": {
+              "tcp7001": false,
+              "http7003_health": "URLError"
+            }
+          }
+        },
+        {
+          "ip": "33.24.163.127",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:25dad5067e89743e628ae894332474cf09e7c8bf2ccf96b040f359b49241da2d",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fac085e95451d537b614c",
+          "host_ip": "33.71.230.31",
+          "source_commit": "0bd83b69f600181626e3fedd9a23327ada996c3e",
+          "memory_bytes": 103079215104,
+          "execution_reserve_bytes": 5368709120,
+          "publication_interface_present": false,
+          "publication_credential_present": false,
+          "pid": 19520,
+          "rss_kib": 72468,
+          "health": {
+            "127.0.0.1": {
+              "tcp7001": true,
+              "http7003_health": {
+                "status": 200,
+                "accepted": true
+              }
+            },
+            "33.71.230.31": {
+              "tcp7001": false,
+              "http7003_health": "URLError"
+            }
+          }
+        },
+        {
+          "ip": "33.40.94.254",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:25dad5067e89743e628ae894332474cf09e7c8bf2ccf96b040f359b49241da2d",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fac085e95451d537b614c",
+          "host_ip": "11.226.205.255",
+          "source_commit": "0bd83b69f600181626e3fedd9a23327ada996c3e",
+          "memory_bytes": 103079215104,
+          "execution_reserve_bytes": 5368709120,
+          "publication_interface_present": false,
+          "publication_credential_present": false,
+          "pid": 18799,
+          "rss_kib": 73324,
+          "health": {
+            "127.0.0.1": {
+              "tcp7001": true,
+              "http7003_health": {
+                "status": 200,
+                "accepted": true
+              }
+            },
+            "11.226.205.255": {
+              "tcp7001": false,
+              "http7003_health": "URLError"
+            }
+          }
+        },
+        {
+          "ip": "33.40.7.79",
+          "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:25dad5067e89743e628ae894332474cf09e7c8bf2ccf96b040f359b49241da2d",
+          "resources": {
+            "limits": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            },
+            "requests": {
+              "alibabacloud.com/prefer-pov": "1",
+              "cpu": "8",
+              "ephemeral-storage": "50Gi",
+              "memory": "96Gi",
+              "sigma/eni": "1"
+            }
+          },
+          "deployment": "6b0fac085e95451d537b614c",
+          "host_ip": "33.71.220.119",
+          "source_commit": "0bd83b69f600181626e3fedd9a23327ada996c3e",
+          "memory_bytes": 103079215104,
+          "execution_reserve_bytes": 5368709120,
+          "publication_interface_present": false,
+          "publication_credential_present": false,
+          "pid": 18443,
+          "rss_kib": 72624,
+          "health": {
+            "127.0.0.1": {
+              "tcp7001": true,
+              "http7003_health": {
+                "status": 200,
+                "accepted": true
+              }
+            },
+            "33.71.220.119": {
+              "tcp7001": false,
+              "http7003_health": "URLError"
+            }
+          }
+        }
+      ],
+      "post_health_recovery_smoke": {
+        "key": "live-feb4221ce4f041f7b1663c87150cd013",
+        "started": 1796193949.6768715,
+        "vip": "com.aicheng.whale.prod.navischedcache-h3.master.ea120_navi_sched_cache",
+        "discovery": "real VIP / GIG",
+        "nodes": [
+          {
+            "host": "11.24.149.181",
+            "port": 7001
+          },
+          {
+            "host": "11.28.152.81",
+            "port": 7001
+          },
+          {
+            "host": "33.118.222.200",
+            "port": 7001
+          },
+          {
+            "host": "33.118.65.91",
+            "port": 7001
+          },
+          {
+            "host": "33.119.9.198",
+            "port": 7001
+          },
+          {
+            "host": "33.200.110.163",
+            "port": 7001
+          },
+          {
+            "host": "33.24.163.127",
+            "port": 7001
+          },
+          {
+            "host": "33.40.7.79",
+            "port": 7001
+          },
+          {
+            "host": "33.40.94.254",
+            "port": 7001
+          },
+          {
+            "host": "33.88.137.69",
+            "port": 7001
+          }
+        ],
+        "capacity_bytes": [
+          97710505984,
+          97710505984,
+          97710505984,
+          97710505984,
+          97710505984,
+          97710505984,
+          97710505984,
+          97710505984,
+          97710505984,
+          97710505984
+        ],
+        "write_and_kill_seconds": 1.1513586714863777,
+        "read_seconds": 0.33518748730421066,
+        "verified_bytes": 44040192,
+        "read_mib_per_second": 125.30300679715258,
+        "killed_writer_recovery": true,
+        "continued_append_and_delete": true,
+        "finished": 1796193952.1211429
+      },
+      "platform_health_path": "/health",
+      "post_health_kmon_filters": {
+        "shared_apps": [
+          "whale_prod_NaviSchedCache-H3",
+          "whale_prod_Omega-Qwen3-VL-235B-A22B-Instruct-FP8_navi-sched",
+          "whale_prod_Omega-Qwen3-VL-235B-A22B-Thinking-FP8",
+          "whale_prod_Omega-Qwen38-27B-FP8_navi_clone",
+          "whale_prod_Omega_Qwen3_8-Flash-Next_navi_sched",
+          "whale_prod_Qwen3-235B-A22B-Instruct-2507_for_omega_64K",
+          "whale_prod_Qwen3-235B-A22B-Thinking-2507_for_omega_navi_sched",
+          "whale_prod_omega_llm_1049339_6216161_qwen35_dense",
+          "wister.zwz-zhang7-qwen3.7-plus-L20G7-test",
+          "xiaohao_pp_test_for_7sheng"
+        ],
+        "roles": {
+          "cache_server": {
+            "app": "whale_prod_NaviSchedCache-H3",
+            "identities": {
+              "deployment_name": [
+                "ea119_navi_sched_cache",
+                "ea120_navi_sched_cache"
+              ],
+              "host_ip": [
+                "33.24.163.127",
+                "33.40.94.254",
+                "33.119.9.198",
+                "33.200.110.163",
+                "33.40.7.79",
+                "33.118.65.91",
+                "11.24.149.181",
+                "11.28.152.81",
+                "33.118.222.200",
+                "33.88.137.69"
+              ],
+              "hippo_role": [
+                "master_part",
+                "navi_sched_cache_part"
+              ],
+              "container_ip": [
+                "33.24.163.127",
+                "33.40.94.254",
+                "33.119.9.198",
+                "33.200.110.163",
+                "33.40.7.79",
+                "33.118.65.91",
+                "11.24.149.181",
+                "11.28.152.81",
+                "33.118.222.200",
+                "33.88.137.69"
+              ],
+              "physical_host_ip": [
+                "11.133.12.104",
+                "33.112.99.204",
+                "33.112.46.10",
+                "33.71.220.119",
+                "33.112.77.79",
+                "33.112.65.205",
+                "33.71.230.31",
+                "11.226.205.255",
+                "11.134.124.20",
+                "11.17.178.76"
+              ]
+            },
+            "operations": [
+              "4",
+              "2",
+              "5",
+              "3",
+              "1",
+              "0"
+            ],
+            "statuses": [
+              "2",
+              "0"
+            ]
+          },
+          "cache_client": {
+            "app": "whale_prod_NaviSchedCache-H3",
+            "identities": {
+              "deployment_name": [
+                "cache_pressure_cpu"
+              ],
+              "host_ip": [
+                "33.118.65.91"
+              ],
+              "hippo_role": [
+                "master_part"
+              ],
+              "container_ip": [
+                "33.118.65.91"
+              ],
+              "physical_host_ip": [
+                "33.112.77.79"
+              ]
+            },
+            "operations": [
+              "4",
+              "2",
+              "3",
+              "1",
+              "0"
+            ],
+            "statuses": [
+              "2",
+              "0"
+            ]
+          }
+        },
+        "checks": [
+          "all_expected_nodes_capacity",
+          "single_node_capacity",
+          "two_node_multiselect_capacity",
+          "wrong_host_empty",
+          "cache_server:shared_app",
+          "cache_server:identity_cascade",
+          "cache_server:four_operation_metrics",
+          "cache_server:status_filter",
+          "cache_server:wrong_app_empty",
+          "cache_client:shared_app",
+          "cache_client:identity_cascade",
+          "cache_client:four_operation_metrics",
+          "cache_client:status_filter",
+          "cache_client:wrong_app_empty"
+        ],
+        "status": "PASS",
+        "scope": "ten-node final cache server/client filter acceptance",
+        "expected_nodes": 10
+      },
+      "kmon_observation": {
+        "end_delay_seconds": 90,
+        "complete_bucket_only": true,
+        "aggregate_across_returned_deployments": true
+      },
+      "client_cutover": {
+        "status": "PENDING",
+        "h3_packaging_commit": "a541653dee139ffbe87597195a7fa64feafef602",
+        "omega_image_center_id": 2098,
+        "image_name": "h3_navicache_cpu10_20261202"
+      }
+    }
+  }
+}

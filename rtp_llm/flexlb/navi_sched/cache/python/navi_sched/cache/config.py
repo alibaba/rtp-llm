@@ -1,0 +1,129 @@
+"""One structured configuration source for the cache runtime."""
+
+from dataclasses import dataclass, field
+import json
+import os
+
+
+def _settings(fields):
+    return {name: convert(os.environ.get("NAVI_SCHED_CACHE_" + variable, default))
+            for name, (variable, convert, default) in fields.items()}
+
+
+@dataclass
+class NaviSchedCacheClientConfig:
+    vip_domain: str = ""
+    jmenv_domain: str = ""
+    service_key: str = ""
+    timeout_ms: int = 5000
+    block_bytes: int = 1024 * 1024
+    replicas: int = 2
+    max_fanout: int = 64
+    max_nodes_per_key: int = 3
+    # Explicit test-only discovery; never an automatic fallback from VIPServer.
+    diagnostic_nodes: list = field(default_factory=list)
+
+    @classmethod
+    def from_env(cls):
+        return cls(**_settings({
+            "vip_domain": ("VIP_DOMAIN", str, ""),
+            "jmenv_domain": ("JMENV_DOMAIN", str, ""),
+            "service_key": ("SERVICE_KEY", str, ""),
+            "timeout_ms": ("TIMEOUT_MS", int, 5000),
+            "block_bytes": ("BLOCK_BYTES", int, 1048576),
+            "replicas": ("REPLICAS", int, 2),
+            "max_fanout": ("MAX_FANOUT", int, 64),
+            "max_nodes_per_key": ("MAX_NODES_PER_KEY", int, 3),
+        }))
+
+    @property
+    def server_biz(self):
+        return self.vip_domain or "navi_sched.cache.server"
+
+    def validate(self):
+        if not self.diagnostic_nodes and not (self.vip_domain and self.jmenv_domain):
+            raise ValueError("VIPServer domain and jmenv_domain are required")
+        if not (0 < self.block_bytes <= 8 * 1024 * 1024):
+            raise ValueError("block_bytes must be in (0, 8 MiB]")
+        if self.timeout_ms <= 0 or self.replicas <= 0 or self.max_fanout <= 0:
+            raise ValueError("timeout, replicas and max_fanout must be positive")
+        if self.max_nodes_per_key < 0 or (self.max_nodes_per_key and self.max_nodes_per_key < self.replicas):
+            raise ValueError("max_nodes_per_key must be zero or at least replicas")
+
+
+@dataclass
+class NaviSchedCacheServerConfig:
+    vip_domain: str = ""
+    port: int = 0
+    http_port: int = 0
+    execution_reserve_bytes: int = 5 * 1024 * 1024 * 1024
+    ttl_seconds: int = 86400
+
+    @classmethod
+    def from_env(cls):
+        return cls(**_settings({
+            "vip_domain": ("VIP_DOMAIN", str, ""),
+            "port": ("PORT", int, 0),
+            "http_port": ("HTTP_PORT", int, 0),
+            "execution_reserve_bytes": ("EXECUTION_RESERVE_BYTES", int, 5 * 1024 * 1024 * 1024),
+            "ttl_seconds": ("TTL_SECONDS", int, 86400),
+        }))
+
+    @property
+    def server_biz(self):
+        return self.vip_domain or "navi_sched.cache.server"
+
+    def validate(self):
+        if self.execution_reserve_bytes <= 0 or not (0 < self.ttl_seconds <= 31536000):
+            raise ValueError("invalid execution reserve or TTL")
+        if not (0 <= self.port < 65536 and 0 <= self.http_port < 65536):
+            raise ValueError("invalid listen port")
+
+
+def runtime_config(config, *, server=False, container_bytes=0):
+    biz = config.server_biz if server else "navi_sched.cache.client"
+    subscriptions = {"local": []}
+    if config.vip_domain and not server:
+        subscriptions["vip"] = {
+            "jmenv_dom": config.jmenv_domain,
+            "services": [config.vip_domain],
+            "service_key": getattr(config, "service_key", ""),
+            "grpc_port_diff": 0,
+            "support_heartbeat": True,
+            "query_full_api": True,
+        }
+    for node in getattr(config, "diagnostic_nodes", []):
+        host, port = node
+        subscriptions["local"].append({
+            "biz_name": config.server_biz, "part_count": 1, "part_id": 0,
+            "version": 0, "weight": 100, "ip": host, "grpc_port": port,
+            "support_heartbeat": True,
+        })
+    resource_configs = []
+    resources = []
+    if server:
+        resources.append("navi_sched.cache.store_r")
+        resource_configs.append({
+            "name": "navi_sched.cache.store_r",
+            "config": {
+                "container_bytes": container_bytes,
+                "execution_reserve_bytes": config.execution_reserve_bytes,
+                "ttl_us": config.ttl_seconds * 1000000,
+            },
+        })
+    return json.dumps({
+        "version": 0, "config_path": ".", "gig_smooth_interval_us": 0,
+        "engine_config": {"disable_perf": True, "disable_symbol_table": True,
+                          "builtin_task_queue": {"thread_num": 4, "queue_size": 1024,
+                                                 "processing_size": 1024}},
+        "biz_config": {biz: {
+            "part_count": 1, "part_ids": [0],
+            "kernel_list": ["navi_sched.cache.stream_k", "navi_sched.cache.health_k"] if server else [
+                "navi_sched.cache.channel_manager_k", "navi_sched.cache.channel_source_k",
+                "navi_sched.cache.channel_sink_k", "navi_sched.cache.channel_dispatch_k"],
+            "resource_list": resources,
+            "resource_config": resource_configs,
+        }},
+        "resource_config": [{"name": "navi.buildin.gig_client",
+                             "config": {"init_config": {"subscribe_config": subscriptions}}}],
+    })

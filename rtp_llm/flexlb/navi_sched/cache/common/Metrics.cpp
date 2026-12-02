@@ -1,0 +1,87 @@
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <stdexcept>
+
+#include "common/Metrics.h"
+#include "autil/EnvUtil.h"
+#include "kmonitor/client/KMonitorFactory.h"
+#include "kmonitor/client/common/Util.h"
+#include "kmonitor/client/core/MetricsConfig.h"
+
+namespace navi_sched {
+namespace cache {
+namespace {
+std::string setting(const char *name, const std::string &fallback = {}) {
+    return autil::EnvUtil::getEnv(name, fallback);
+}
+void stopOwnedMetrics() { kmonitor::KMonitorFactory::Shutdown(); }
+} // namespace
+
+kmonitor::MetricsReporterPtr createMetrics(const std::string &role) {
+    if (!autil::EnvUtil::getEnv("NAVI_SCHED_CACHE_KMON_ENABLE", false)) { return {}; }
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto service = setting("NAVI_SCHED_CACHE_KMON_SERVICE", "navi_sched");
+    if (!kmonitor::KMonitorFactory::IsStarted()) {
+        auto host = setting("NAVI_SCHED_CACHE_KMON_SINK_ADDRESS", setting("HIPPO_SLAVE_IP"));
+        if (host.empty()) { host = kmonitor::Util::GetParentHostIPV4(); }
+        if (host.empty()) { throw std::invalid_argument("cache KMonitor sink address is required"); }
+        kmonitor::MetricsConfig config;
+        config.set_tenant_name(setting("NAVI_SCHED_CACHE_KMON_TENANT", "default"));
+        config.set_service_name(service);
+        config.set_sink_address(host + ":" + setting("NAVI_SCHED_CACHE_KMON_PORT", "4141"));
+        config.set_inited(true);
+        if (!kmonitor::KMonitorFactory::Init(config)) {
+            throw std::runtime_error("cache KMonitor initialization failed");
+        }
+        kmonitor::KMonitorFactory::Start();
+        if (!kmonitor::KMonitorFactory::IsStarted() || std::atexit(stopOwnedMetrics) != 0) {
+            kmonitor::KMonitorFactory::Shutdown();
+            throw std::runtime_error("cache KMonitor startup failed");
+        }
+    }
+    std::map<std::string, std::string> tags{{"role", role}};
+    for (const auto &[env, tag] : std::map<std::string, std::string>{
+            {"HIPPO_APP", "hippo_app"}, {"HIPPO_ROLE", "hippo_role"}}) {
+        const auto value = setting(env.c_str());
+        if (!value.empty()) { tags[tag] = value; }
+    }
+    // Standalone Whale containers do not always export Hippo identity envs.
+    // Use KMonitor's existing host discovery, keeping container and parent
+    // addresses separate. In particular, a missing POD_IP must not turn the
+    // physical host into the container's identity.
+    auto host = setting("POD_IP");
+    if (host.empty()) { kmonitor::Util::GetHostIP(host); }
+    if (!host.empty()) { tags["host_ip"] = host; tags["container_ip"] = host; }
+    const auto physical = setting("HIPPO_SLAVE_IP", kmonitor::Util::GetParentHostIPV4());
+    if (!physical.empty()) { tags["physical_host_ip"] = physical; }
+    const auto deployment = setting("NAVI_SCHED_CACHE_DEPLOYMENT_NAME", setting("DEPLOYMENT_NAME", setting("HIPPO_ROLE")));
+    if (!deployment.empty()) { tags["deployment_name"] = deployment; }
+    auto reporter = std::make_shared<kmonitor::MetricsReporter>(service, "", kmonitor::MetricsTags(tags), "");
+    // Share NaviSched's application-discovery metric. STATUS retains the tag
+    // series while an idle process is running, without a new timer or thread.
+    reporter->report(1, "role.alive", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
+    return reporter;
+}
+
+void reportOperation(const kmonitor::MetricsReporterPtr &reporter, uint32_t action,
+                     uint32_t status, size_t bytes, double latencyMs) {
+    if (!reporter) { return; }
+    const kmonitor::MetricsTags tags(std::map<std::string, std::string>{
+        {"operation", std::to_string(action)}, {"status", std::to_string(status)}});
+    reporter->report(1, "cache.operation_qps", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
+    reporter->report(bytes, "cache.payload_bytes_per_second", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
+    reporter->report(latencyMs, "cache.operation_latency_ms", kmonitor::MetricType::GAUGE, &tags, kmonitor::MetricLevel::FATAL);
+    if (status) {
+        reporter->report(1, "cache.failure_qps", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
+    }
+}
+
+void reportCapacity(const kmonitor::MetricsReporterPtr &reporter, size_t budget, size_t remaining) {
+    if (!reporter) { return; }
+    reporter->report(budget, "cache.budget_bytes", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
+    reporter->report(remaining, "cache.remaining_bytes", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
+}
+} // namespace cache
+} // namespace navi_sched

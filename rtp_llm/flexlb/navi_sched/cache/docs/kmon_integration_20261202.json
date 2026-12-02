@@ -1,0 +1,171 @@
+{
+  "status": "INCOMPLETE_LIVE_ACCEPTANCE",
+  "source_commit": "46410547409dcb79600254561858ecd4ed0b8091",
+  "h3_source_commit": "551dbc553d6a6722a5bf551bf229a96ae4ba946e",
+  "dashboard": {
+    "uid": "navi-sched-online",
+    "version": 118,
+    "unrelated_sections_preserved": 22,
+    "original_variables_preserved": true,
+    "cache_selectors": [
+      "cache_server_deployment_name",
+      "cache_client_deployment_name",
+      "cache_server_host_ip",
+      "cache_server_hippo_role",
+      "cache_server_container_ip",
+      "cache_server_physical_host_ip",
+      "cache_server_operation",
+      "cache_server_status",
+      "cache_client_host_ip",
+      "cache_client_hippo_role",
+      "cache_client_container_ip",
+      "cache_client_physical_host_ip",
+      "cache_client_operation",
+      "cache_client_status"
+    ],
+    "cache_graphs": 9
+  },
+  "tests": {
+    "shared_app_index_phases": [
+      {
+        "phase": "negative-before",
+        "exit_code": 3,
+        "log": "/home/zq103303/navi_sched_tpu_zhang7/task_runtime/rtp_flexlb_recovery_20261103/test-tmp/navisched-cache-protocol-20261130/build-1796178404514282123"
+      },
+      {
+        "phase": "positive",
+        "exit_code": 0,
+        "log": "/home/zq103303/navi_sched_tpu_zhang7/task_runtime/rtp_flexlb_recovery_20261103/test-tmp/navisched-cache-protocol-20261130/build-1796178415557477764"
+      },
+      {
+        "phase": "negative-restored",
+        "exit_code": 3,
+        "log": "/home/zq103303/navi_sched_tpu_zhang7/task_runtime/rtp_flexlb_recovery_20261103/test-tmp/navisched-cache-protocol-20261130/build-1796178432708787777"
+      },
+      {
+        "phase": "positive-final",
+        "exit_code": 0,
+        "log": "/home/zq103303/navi_sched_tpu_zhang7/task_runtime/rtp_flexlb_recovery_20261103/test-tmp/navisched-cache-protocol-20261130/build-1796178443448603788"
+      }
+    ],
+    "container_identity_phases": [
+      {
+        "phase": "negative-before",
+        "exit_code": 3,
+        "log": "/home/zq103303/navi_sched_tpu_zhang7/task_runtime/rtp_flexlb_recovery_20261103/test-tmp/navisched-cache-protocol-20261130/build-1796179013319994861"
+      },
+      {
+        "phase": "positive",
+        "exit_code": 0,
+        "log": "/home/zq103303/navi_sched_tpu_zhang7/task_runtime/rtp_flexlb_recovery_20261103/test-tmp/navisched-cache-protocol-20261130/build-1796179030368734736"
+      },
+      {
+        "phase": "negative-restored",
+        "exit_code": 3,
+        "log": "/home/zq103303/navi_sched_tpu_zhang7/task_runtime/rtp_flexlb_recovery_20261103/test-tmp/navisched-cache-protocol-20261130/build-1796179056179087710"
+      },
+      {
+        "phase": "positive-final",
+        "exit_code": 0,
+        "log": "/home/zq103303/navi_sched_tpu_zhang7/task_runtime/rtp_flexlb_recovery_20261103/test-tmp/navisched-cache-protocol-20261130/build-1796179066666009568"
+      }
+    ],
+    "native_test_case_passes": 16,
+    "python_test_suites": [
+      [
+        "38",
+        "8.295"
+      ],
+      [
+        "6",
+        "0.004"
+      ],
+      [
+        "3",
+        "0.003"
+      ]
+    ],
+    "wheel": {
+      "wheel": "/home/zq103303/navi_sched_tpu_zhang7/task_runtime/rtp_flexlb_recovery_20261103/test-tmp/navisched-cache-protocol-20261130/kmon-identity-release/wheels/navi_sched_cache-0.1.0-cp312-cp312-linux_x86_64.whl",
+      "wheel_sha256": "7d880661bb3c63a43452f77756be51eb2edd127890db97976129e6a7c026ba29",
+      "source": "/home/zq103303/navi_sched_tpu_zhang7/task_runtime/rtp_flexlb_recovery_20261103/test-tmp/navisched-cache-protocol-20261130/build-1796179066666009568/source",
+      "native": "/home/zq103303/navi_sched_tpu_zhang7/task_runtime/rtp_flexlb_recovery_20261103/test-tmp/navisched-cache-protocol-20261130/build-1796179066666009568/runtime/navi_sched/cache/_navi_sched_cache_core.so",
+      "all_python_discovery_dashboard_tests_passed": true
+    }
+  },
+  "whale_pod_snapshot": {
+    "checked_at": 1796181492.9495,
+    "nodes": [
+      {
+        "ip": "33.119.231.220",
+        "uid": "d3e5378e-2d75-459e-817f-79189f46eb9b",
+        "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:24bd0ae2502bed9dfc625d03eb827b7be3f6f8fe3ab7457854de12ec48451099",
+        "phase": "Running",
+        "ready": true,
+        "started_at": "2026-12-01T12:31:48Z",
+        "pod_ready": true,
+        "naming_registered": true,
+        "restart_count": 28
+      },
+      {
+        "ip": "33.125.120.14",
+        "uid": "7153b0b9-7b48-443d-ba16-9af4a1a9ed4b",
+        "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:a385dfea2a6afdb9b93fc4a2d34f3a62bd3a37ba817f65c94ee0960d725c459a",
+        "phase": "Running",
+        "ready": true,
+        "started_at": "2026-12-02T02:47:30Z",
+        "pod_ready": true,
+        "naming_registered": true,
+        "restart_count": 30
+      },
+      {
+        "ip": "11.168.173.134",
+        "uid": "04c053b0-eb7f-4c04-96e7-ca9ef15dcb1a",
+        "image": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:a385dfea2a6afdb9b93fc4a2d34f3a62bd3a37ba817f65c94ee0960d725c459a",
+        "phase": "Running",
+        "ready": true,
+        "started_at": "2026-12-02T03:15:01Z",
+        "pod_ready": true,
+        "naming_registered": true,
+        "restart_count": 29
+      }
+    ]
+  },
+  "h3_workflow": {
+    "editor_id": 15504,
+    "published_id": 1217263,
+    "job_id": 1217262,
+    "image_id": 2096,
+    "image_name": "h3_navicache_identity_20261202",
+    "source_updated_and_republished": true,
+    "resources_and_inference_config_preserved": true,
+    "new_gpu_run_started": false
+  },
+  "live_probe": {
+    "workflow_instance_id": 6251322,
+    "job_instance_id": 6251328,
+    "status": "FAILED",
+    "sdk_pass_event_observed": false,
+    "stages_observed": [
+      "任务执行:失败",
+      "DataSet添加:失败"
+    ],
+    "counted_as_pass": false
+  },
+  "vip_reconciliation": {
+    "ready_node": "33.125.120.14",
+    "valid_restored": true,
+    "temporary_marks_cleared": true,
+    "automatic_lifecycle_fix_implemented": false
+  },
+  "blockers": [
+    "Whale and KMon normal SSO refresh waits for mandatory device verification; latest approved match script timed out. No authentication question was sent and no verification was bypassed.",
+    "VIP session later expired; subsequent guarded reconciliation stopped before mutation.",
+    "Cloud probe failed without an SDK PASS event; further diagnostic logs and a successful rerun remain necessary."
+  ],
+  "pending": [
+    "Complete rollout of all three storage nodes and verify VIP validity.",
+    "Verify live selector cascades, app isolation, single host, multiple hosts and All against the published dashboard.",
+    "Complete a successful real H3-client monitoring probe with the unchanged assertions."
+  ]
+}

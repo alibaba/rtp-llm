@@ -1,0 +1,113 @@
+{
+  "schema": "navisched-cache-h3-acceptance/v1",
+  "verified_at": "2026-12-01T22:24:24.658540+00:00",
+  "code": {
+    "cache_branch": "navi_sched_tpu",
+    "cache_runtime_commit": "24f05d98aa0b60c6fbea10cea80733ba606803ed",
+    "native_commit": "c7ff5509d3877f0a1d6a3b54870de0082f821ea3",
+    "h3_branch": "codex/h3-navisched-cache-20261201",
+    "h3_commit": "45029ae08f4264db90f889488af1977f39d2b1f5",
+    "worker_image_center_id": 2094,
+    "worker_image": "h3_navicache_cleanup_20261202"
+  },
+  "deployment": {
+    "project": "HA3",
+    "approved_quota": "3413_mainse_default",
+    "deployment_id": "6b0e80f1cba97b58196ddafe",
+    "nodes": 3,
+    "cpu_per_node": 8,
+    "memory_gib_per_node": 32,
+    "gpu_per_node": 0,
+    "version": 6,
+    "all_nodes_ready": true,
+    "vip_gig_discovery_verified": true
+  },
+  "normal_async": {
+    "workflow_instance_id": 6247177,
+    "job_instance_id": 6247184,
+    "status": "SUCCESS",
+    "cuda_launch_blocking": false,
+    "signal": "SIGKILL",
+    "kill_after_step": 2,
+    "actor_pid_before": 313,
+    "native_pid_before": 886,
+    "actor_pid_after": 3549,
+    "native_pid_after": 3805,
+    "restored_steps": 1,
+    "executed_steps": 3,
+    "total_steps": 4,
+    "video_bytes": 10359175,
+    "video_sha256": "f8c37ac85c338034c29a0616a22b8c71d0620138bd0f15b0b0cbad01e4d517ad",
+    "uninterrupted_reference_job": 6239600,
+    "video_matches_reference": true,
+    "odps_written": 1,
+    "odps_pending": 0
+  },
+  "cleanup": {
+    "grace_seconds": 30,
+    "completion_marker_timestamp": 1796162430.5345392,
+    "cleanup_log_timestamp": 1796162461.704,
+    "seconds_after_marker": 31.169,
+    "inspection_workflow_instance_id": 6247751,
+    "inspection_job_instance_id": 6247768,
+    "inspection_job_status": "SUCCESS",
+    "event": "cache_key_inspection",
+    "status": "PASS",
+    "key_hash": "5730761de08fd0884a58cf8e9d6ebc7208437b021a15953deffe164888bf5d0d",
+    "node_count": 3,
+    "chunks_per_node": [
+      0,
+      0,
+      0
+    ],
+    "expected_state": "empty",
+    "payload_get_requests": 0,
+    "mutations": 0
+  },
+  "tests": {
+    "affected_cache_methods": 68,
+    "cache_count_includes_one_strict_freshness_gap_characterization": true,
+    "h3_affected_cpu_tests": 33,
+    "h3_subtests": 6,
+    "runtime_image_tests": 28,
+    "runtime_skips": 0,
+    "key_inspection_tests": 6,
+    "key_inspection_includes_real_three_node_before_after": true,
+    "native_logical_fanout": {
+      "event": "cache_logical_fanout_scale",
+      "logical_endpoints": 1000,
+      "physical_server_processes": 1,
+      "metadata_responses": 1000,
+      "dispatch_batches": 1,
+      "seconds": 0.6301355180330575,
+      "passed": true
+    }
+  },
+  "monitoring": {
+    "dashboard_uid": "navi-sched-online",
+    "current_version": 117,
+    "preserved_metric_graphs": 226,
+    "cache_graphs": 9,
+    "client_and_server_payload_positive": true,
+    "window_start_ms": 1796161579679,
+    "window_end_ms": 1796162179679
+  },
+  "retained_non_passing_runs": [
+    {
+      "job_instance_id": 6246374,
+      "status": "STOPPED",
+      "reason": "GC grace 0 rejected before model execution; not a recovery result"
+    },
+    {
+      "job_instance_id": 6247499,
+      "status": "STOPPED",
+      "reason": "Presence expectation executed after cleanup; original assertion retained. Independent post-cleanup empty-state inspection passed."
+    }
+  ],
+  "limits": [
+    "Physical cluster tested at three nodes; 1000-endpoint test uses one loopback server and does not prove physical-thousand-node discovery or throughput.",
+    "No full adapter checksum attestation: both compared receipts omit adapter_sha256. Video files were read and hashed in full.",
+    "Cache can expose an earlier valid prefix after loss; strict latest-value consensus and a permanent deletion barrier are not claimed.",
+    "Multi-GPU H3 recovery and node migration are outside this validated run."
+  ]
+}

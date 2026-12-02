@@ -1,0 +1,116 @@
+#include "common/NaviSchedCacheKey.h"
+#include "storage/MemoryStore.h"
+#include "unittest/unittest.h"
+
+namespace navi_sched {
+namespace cache {
+TEST(MemoryStoreTest, ImmutableCheckedRecords) {
+    MemoryStore store(16384);
+    std::string output;
+    EXPECT_EQ(StoreResult::CORRUPT, store.put("a", "abc", sha256("abd"), 100));
+    EXPECT_EQ(StoreResult::MISS, store.get("a", sha256("abc"), 1, output));
+    ASSERT_EQ(StoreResult::OK, store.put("a", "abc", sha256("abc"), 100));
+    EXPECT_GT(store.usedBytes(), 3);
+    EXPECT_EQ(StoreResult::OK, store.put("a", "abc", sha256("abc"), 100));
+    EXPECT_EQ(StoreResult::CONFLICT, store.put("a", "abd", sha256("abd"), 100));
+    EXPECT_EQ(StoreResult::OK, store.get("a", sha256("abc"), 1, output));
+    EXPECT_EQ("abc", output);
+    EXPECT_EQ(StoreResult::CORRUPT, store.get("a", sha256("abd"), 1, output));
+    EXPECT_TRUE(output.empty());
+    EXPECT_EQ(StoreResult::MISS, store.get("a", sha256("abc"), 100, output));
+    EXPECT_TRUE(output.empty());
+    store.erase("a");
+    EXPECT_EQ(0, store.usedBytes());
+}
+
+TEST(MemoryStoreTest, EvictionAndShrink) {
+    MemoryStore store(2048);
+    const std::string value(1000, 'x');
+    const auto hash = sha256(value);
+    ASSERT_EQ(StoreResult::OK, store.put("a", value, hash, 100));
+    ASSERT_EQ(StoreResult::OK, store.put("b", value, hash, 100));
+    EXPECT_LE(store.usedBytes(), 2048);
+    std::string output;
+    EXPECT_EQ(StoreResult::MISS, store.get("a", hash, 1, output));
+    EXPECT_EQ(StoreResult::OK, store.get("b", hash, 1, output));
+    store.setCapacity(0);
+    EXPECT_EQ(0, store.usedBytes());
+    EXPECT_EQ(StoreResult::MISS, store.get("b", hash, 1, output));
+    EXPECT_EQ(StoreResult::FULL, store.put("c", value, hash, 100));
+}
+
+TEST(MemoryStoreTest, AdmissionIncludesMetadataAndRecoversAfterRejection) {
+    MemoryStore store(4096);
+    // Payload alone fits exactly, but entry/key/LRU metadata must fit too.
+    const std::string value(4096, 'x');
+    EXPECT_EQ(StoreResult::FULL, store.put("large", value, sha256(value), 100));
+    EXPECT_EQ(0, store.usedBytes());
+    std::string output;
+    EXPECT_EQ(StoreResult::MISS, store.get("large", sha256(value), 1, output));
+    EXPECT_TRUE(output.empty());
+    ASSERT_EQ(StoreResult::OK, store.put("small", "small", sha256("small"), 100));
+    EXPECT_EQ(StoreResult::OK, store.get("small", sha256("small"), 1, output));
+    EXPECT_EQ("small", output);
+    EXPECT_LE(store.usedBytes(), 4096);
+}
+
+TEST(MemoryStoreTest, ReservationPinsCapacityAndCommitConsumesIt) {
+    MemoryStore store(16384);
+    const std::string value(8000, 'v');
+    const auto hash = sha256(value);
+    ASSERT_EQ(StoreResult::OK, store.reserve("lease-1", "data-1", hash, value.size(), 1, 100));
+    const auto reserved = store.usedBytes();
+    EXPECT_GT(reserved, value.size());
+    EXPECT_EQ(StoreResult::OK, store.reserve("lease-1", "data-1", hash, value.size(), 2, 100));
+    EXPECT_EQ(reserved, store.usedBytes());
+    EXPECT_EQ(StoreResult::CONFLICT, store.reserve("lease-1", "other", hash, value.size(), 2, 100));
+    EXPECT_EQ(StoreResult::FULL, store.reserve("lease-2", "data-2", hash, value.size(), 2, 100));
+    ASSERT_EQ(StoreResult::OK, store.put("data-1", value, hash, 200, false, "lease-1", 3));
+    EXPECT_LT(store.usedBytes(), reserved);
+    std::string output;
+    EXPECT_EQ(StoreResult::OK, store.get("data-1", hash, 4, output));
+    EXPECT_EQ(value, output);
+    EXPECT_EQ(StoreResult::OK, store.put("data-1", value, hash, 200, false, "lease-1", 5));
+    EXPECT_EQ(StoreResult::FULL, store.put("data-2", value, hash, 200, false, "unknown-lease", 5));
+}
+
+TEST(MemoryStoreTest, ReservationExpiryAndShrinkReleasePinnedCapacity) {
+    MemoryStore store(16384);
+    const std::string value(8000, 'v');
+    const auto hash = sha256(value);
+    ASSERT_EQ(StoreResult::OK, store.reserve("expired", "data", hash, value.size(), 1, 10));
+    EXPECT_EQ(StoreResult::FULL, store.put("data", value, hash, 100, false, "expired", 10));
+    EXPECT_EQ(0, store.usedBytes());
+    ASSERT_EQ(StoreResult::OK, store.reserve("live", "data", hash, value.size(), 11, 100));
+    store.setCapacity(0);
+    EXPECT_EQ(0, store.usedBytes());
+    EXPECT_EQ(StoreResult::FULL, store.reserve("live", "data", hash, value.size(), 11, 100));
+}
+
+TEST(MemoryStoreTest, FailedSessionReleasesOnlyItsUncommittedReservations) {
+    MemoryStore store(65536);
+    const std::string value(8000, 'v');
+    const auto hash = sha256(value);
+    ASSERT_EQ(StoreResult::OK, store.reserve("done", "committed", hash, value.size(), 1, 100, 1));
+    ASSERT_EQ(StoreResult::OK, store.put("committed", value, hash, 200, false, "done", 2));
+    const auto committed = store.usedBytes();
+    ASSERT_EQ(StoreResult::OK, store.reserve("half", "partial", hash, value.size(), 3, 100, 1));
+    ASSERT_EQ(StoreResult::OK, store.reserve("other", "other-data", hash, value.size(), 3, 100, 2));
+    EXPECT_EQ(StoreResult::CONFLICT, store.reserve("half", "partial", hash, value.size(), 3, 100, 2));
+    store.releaseSession(1);
+    EXPECT_GT(store.usedBytes(), committed);
+    EXPECT_EQ(StoreResult::FULL, store.put("partial", value, hash, 200, false, "half", 4));
+    std::string output;
+    ASSERT_EQ(StoreResult::OK, store.get("committed", hash, 4, output));
+    EXPECT_EQ(value, output);
+    ASSERT_EQ(StoreResult::OK, store.put("other-data", value, hash, 200, false, "other", 4));
+    const auto both = store.usedBytes();
+    store.releaseSession(1);
+    store.releaseSession(2);
+    EXPECT_EQ(both, store.usedBytes());
+    EXPECT_EQ(StoreResult::OK, store.reserve("remaining", "new", hash, value.size(), 5, 100, 3));
+    store.releaseSession(3);
+    EXPECT_EQ(both, store.usedBytes());
+}
+} // namespace cache
+} // namespace navi_sched
