@@ -521,10 +521,39 @@ grpc::Status LocalRpcServer::GetMultimodalLengths(grpc::ServerContext*   context
         }
         return grpc::Status::OK;
     } catch (const py::error_already_set& error) {
-        py::gil_scoped_acquire gil;
-        return grpc::Status(error.matches(PyExc_NotImplementedError) ? grpc::StatusCode::UNIMPLEMENTED :
-                                                                      grpc::StatusCode::INVALID_ARGUMENT,
-                            error.what());
+        std::string              error_msg = error.what();
+        std::optional<ErrorInfo> mapped_error;
+        bool                     is_not_implemented = false;
+        {
+            py::gil_scoped_acquire gil;
+            if (error.matches(PyExc_NotImplementedError)) {
+                is_not_implemented = true;
+            } else {
+                try {
+                    py::object exc = py::reinterpret_borrow<py::object>(error.value());
+                    if (exc && py::hasattr(exc, "exception_type")) {
+                        const auto exception_type = exc.attr("exception_type").cast<int>();
+                        const auto message = py::hasattr(exc, "message") ? exc.attr("message").cast<std::string>() :
+                                                                           py::str(exc).cast<std::string>();
+                        if (auto error_code = parseMultimodalErrorCode(exception_type)) {
+                            mapped_error = ErrorInfo(*error_code, message);
+                        }
+                    }
+                } catch (...) {
+                    // Fall through to legacy error parsing / INVALID_ARGUMENT.
+                }
+            }
+        }
+        if (is_not_implemented) {
+            return grpc::Status(grpc::StatusCode::UNIMPLEMENTED, error_msg);
+        }
+        if (!mapped_error.has_value()) {
+            mapped_error = parseMultimodalErrorMessage(error_msg);
+        }
+        if (mapped_error.has_value()) {
+            return serializeErrorMsg(std::to_string(request ? request->request_id() : 0), *mapped_error);
+        }
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, error_msg);
     } catch (const std::exception& error) {
         return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, error.what());
     }

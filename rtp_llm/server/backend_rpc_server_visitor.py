@@ -127,7 +127,9 @@ class BackendRPCServerVisitor:
             os.environ.get("RTP_LLM_LOCAL_MM_LATE_PREFILL", "1") == "1"
             and vit_separation == VitSeparation.VIT_SEPARATION_LOCAL
             and mm_model_config is not None
-            and not pd_sep_config.decode_entrance
+            and getattr(pd_sep_config, "role_type", None)
+            in (RoleType.PDFUSION, RoleType.FRONTEND)
+            and not getattr(pd_sep_config, "decode_entrance", False)
         )
         if self.local_mm_late_prefill:
             logging.info(
@@ -1281,6 +1283,7 @@ class BackendRPCServerVisitor:
                         generate_config=input.generate_config.model_copy(
                             update={"role_addrs": []}
                         ),
+                        mm_token_expansion=None,
                         enqueued_by_master=False,
                     )
                     route_logger.warning(

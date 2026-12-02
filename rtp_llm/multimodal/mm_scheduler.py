@@ -277,6 +277,7 @@ class MMScheduler:
         self._preparation_limit = min(max_queue_size, max_batch_size)
         self._preparation_admitted = 0
         self._preparing = 0
+        self._preparation_waiters = 0
 
         # Startup handshake: the executor binds the device before signaling ready,
         # so a bad device fails construction fast instead of stranding every
@@ -310,9 +311,12 @@ class MMScheduler:
         return self._waiting.qsize() + int(self._pending is not None)
 
     def _report_queue_depth(self) -> None:
-        kmonitor.report(
-            GaugeMetrics.VIT_EMBEDDING_QUEUE_SIZE_METRIC, self._queue_depth()
-        )
+        try:
+            kmonitor.report(
+                GaugeMetrics.VIT_EMBEDDING_QUEUE_SIZE_METRIC, self._queue_depth()
+            )
+        except Exception:  # noqa: BLE001 - monitoring must not break scheduling
+            logging.debug("MMScheduler: failed to report queue depth", exc_info=True)
 
     def _enqueue_chunk(self, chunk: _EmbeddingChunk) -> None:
         """Put a chunk into the waiting queue and stamp its queue-entry time."""
@@ -528,7 +532,10 @@ class MMScheduler:
     def _check_queue_capacity(self) -> None:
         if self._stopped.is_set():
             raise RuntimeError("MMScheduler is closed, request rejected")
-        if self._waiting.qsize() + self._preparing >= self._max_queue_size:
+        if (
+            self._waiting.qsize() + self._preparing + self._preparation_waiters
+            >= self._max_queue_size
+        ):
             kmonitor.report(AccMetrics.VIT_EMBEDDING_OVERLOAD_QPS_METRIC, 1)
             raise MMSchedulerOverloadError(
                 f"MMScheduler queue full (max_queue_size={self._max_queue_size}), request rejected"
@@ -537,17 +544,22 @@ class MMScheduler:
     def _reserve_preparation(self, chunk: _EmbeddingChunk, deadline: float) -> None:
         with self._preparation:
             self._check_queue_capacity()
-            while self._preparation_admitted >= self._preparation_limit:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise MMSchedulerTimeoutError(
-                        "MMScheduler timed out waiting for input preparation"
-                    )
-                self._preparation.wait(timeout=remaining)
-                self._check_queue_capacity()
-            self._preparation_admitted += 1
-            self._preparing += 1
-            chunk.preparation_reserved = True
+            self._preparation_waiters += 1
+            try:
+                while self._preparation_admitted >= self._preparation_limit:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise MMSchedulerTimeoutError(
+                            "MMScheduler timed out waiting for input preparation"
+                        )
+                    self._preparation.wait(timeout=remaining)
+                    if self._stopped.is_set():
+                        raise RuntimeError("MMScheduler is closed, request rejected")
+                self._preparation_admitted += 1
+                self._preparing += 1
+                chunk.preparation_reserved = True
+            finally:
+                self._preparation_waiters -= 1
 
     def _release_preparation_locked(self, chunk: _EmbeddingChunk) -> None:
         if chunk.preparation_reserved:
@@ -784,7 +796,10 @@ class MMScheduler:
                     # before the future was resolved. Fail any unresolved request so
                     # its caller gets the error now; the loop keeps running.
                     if batch:
-                        for req in (chunk.request for chunk in batch):
+                        for chunk in batch:
+                            with self._preparation:
+                                self._release_preparation_locked(chunk)
+                            req = chunk.request
                             # done() skips resolved/cancelled; the try guards the
                             # TOCTOU where a caller cancels a still-PENDING request.
                             if not req.future.done():
@@ -859,38 +874,55 @@ class MMScheduler:
 
         deadline = time.monotonic() + self._batch_wait_ms / 1000.0
 
-        while len(batch) < self._max_batch_size and n_images < self._max_batch_images:
-            if self._stopped.is_set():
-                break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            try:
-                chunk = self._waiting.get(timeout=min(remaining, _STOP_POLL_INTERVAL_S))
-            except queue.Empty:
-                continue
-            self._report_queue_depth()
-            if chunk.request.cancelled.is_set():
+        try:
+            while (
+                len(batch) < self._max_batch_size and n_images < self._max_batch_images
+            ):
+                if self._stopped.is_set():
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    chunk = self._waiting.get(
+                        timeout=min(remaining, _STOP_POLL_INTERVAL_S)
+                    )
+                except queue.Empty:
+                    continue
+                self._report_queue_depth()
+                if chunk.request.cancelled.is_set():
+                    with self._preparation:
+                        self._release_preparation_locked(chunk)
+                    chunk.request.chunks = []
+                    chunk.request.work_items = []
+                    continue  # caller already timed out; don't spend budget on it
+
+                image_overflow = n_images + chunk.n_images > self._max_batch_images
+                work_overflow = self._would_exceed_work_budget(
+                    batch_work, chunk.work_estimate
+                )
+                if image_overflow or work_overflow:
+                    self._pending = chunk
+                    self._report_queue_depth()
+                    break
+                batch.append(chunk)
+                n_images += chunk.n_images
+                if batch_work is None or chunk.work_estimate is None:
+                    batch_work = None
+                else:
+                    batch_work = batch_work + chunk.work_estimate
+        except BaseException as exc:
+            source_type, source_message, is_oom = self._failure_details(exc)
+            for chunk in batch:
                 with self._preparation:
                     self._release_preparation_locked(chunk)
-                chunk.request.chunks = []
-                chunk.request.work_items = []
-                continue  # caller already timed out; don't spend budget on it
-
-            image_overflow = n_images + chunk.n_images > self._max_batch_images
-            work_overflow = self._would_exceed_work_budget(
-                batch_work, chunk.work_estimate
-            )
-            if image_overflow or work_overflow:
-                self._pending = chunk
-                self._report_queue_depth()
-                break
-            batch.append(chunk)
-            n_images += chunk.n_images
-            if batch_work is None or chunk.work_estimate is None:
-                batch_work = None
-            else:
-                batch_work = batch_work + chunk.work_estimate
+                req = chunk.request
+                if not req.future.done():
+                    try:
+                        self._fail(req, source_type, source_message, is_oom)
+                    except InvalidStateError:
+                        pass
+            raise
 
         return batch
 

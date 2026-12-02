@@ -72,14 +72,14 @@ def _flash_attention_backends():
         from flash_attn.cute import flash_attn_varlen_func
 
         fa4 = flash_attn_varlen_func
-    except ImportError as error:
+    except (ImportError, OSError, RuntimeError) as error:
         logging.info("Qwen3.5 ViT FA4 unavailable: %s", error)
     try:
         from flash_attn import flash_attn_varlen_func
 
         fa2 = flash_attn_varlen_func
-    except ImportError:
-        pass
+    except (ImportError, OSError, RuntimeError) as error:
+        logging.info("Qwen3.5 ViT FA2 unavailable: %s", error)
     return fa4, fa2
 
 
@@ -95,6 +95,8 @@ def _dense_flash_attention_backend():
 def _use_dense_fa4(query, lengths):
     return (
         query.is_cuda
+        and torch.version.hip is None
+        and bool(lengths)
         and query.dtype == torch.bfloat16
         and query.shape[-2] == 16
         and query.shape[-1] == 72
@@ -150,6 +152,7 @@ def _select_attention_backend(tensor, requested="auto"):
     fa4, fa2 = _flash_attention_backends()
     if (
         requested in ("auto", "fa4")
+        and torch.version.hip is None
         and fa4 is not None
         and capability in ((9, 0), (10, 0), (10, 3), (11, 0))
     ):
@@ -228,8 +231,6 @@ try:
     HAS_TRITON = True
 except ImportError:
     HAS_TRITON = False
-
-PIN_MEMORY = torch.cuda.is_available()
 
 if HAS_TRITON:
 
@@ -335,18 +336,19 @@ if HAS_TRITON:
 
         BLOCK_D = triton.next_power_of_2(hidden_dim)
 
-        _bilinear_pos_embed_kernel[(total_out,)](
-            embed_weight,
-            output,
-            h,
-            w,
-            h_scale,
-            w_scale,
-            num_grid_per_side,
-            m_size,
-            hidden_dim,
-            BLOCK_D,
-        )
+        with torch.cuda.device(embed_weight.device):
+            _bilinear_pos_embed_kernel[(total_out,)](
+                embed_weight,
+                output,
+                h,
+                w,
+                h_scale,
+                w_scale,
+                num_grid_per_side,
+                m_size,
+                hidden_dim,
+                BLOCK_D,
+            )
         return output
 
 
@@ -448,16 +450,18 @@ class Conv3dLayer(nn.Conv3d):
 
 class ApplyRotaryEmb(nn.Module):
     def forward(self, x, cos, sin):
-        if x.is_cuda:
+        if HAS_TRITON and x.is_cuda:
             from .vision_kernels import apply_rotary
 
             return apply_rotary(x, cos, sin, interleaved=False, inplace=False)
-        # CPU reference for the same non-interleaved rotation.
+        # Reference non-interleaved rotation (keep fp32 precision during trig multiply).
         rotary_dim = 2 * cos.shape[-1]
-        x1, x2 = x[..., :rotary_dim].chunk(2, dim=-1)
-        c, s = cos[None, :, None, :], sin[None, :, None, :]
-        output = torch.cat((x1 * c - x2 * s, x2 * c + x1 * s, x[..., rotary_dim:]), -1)
-        return output
+        x_rot = x[..., :rotary_dim].float()
+        x1, x2 = x_rot.chunk(2, dim=-1)
+        c = cos[None, :, None, :].float()
+        s = sin[None, :, None, :].float()
+        rotated = torch.cat((x1 * c - x2 * s, x2 * c + x1 * s), -1).to(x.dtype)
+        return torch.cat((rotated, x[..., rotary_dim:]), -1)
 
 
 class VisionAttention(nn.Module):
@@ -592,8 +596,8 @@ class Qwen3_5MoeVisionPatchEmbed(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         L, C = x.shape
-        x = x.view(L, -1, self.temporal_patch_size, self.patch_size, self.patch_size)
-        x = self.proj(x).view(L, self.hidden_size)
+        x = x.reshape(L, -1, self.temporal_patch_size, self.patch_size, self.patch_size)
+        x = self.proj(x).reshape(L, self.hidden_size)
         return x
 
 
@@ -1073,13 +1077,14 @@ class Qwen3_5MoeVisionModel(PreTrainedModel):
             for t, h, w in grid_thw
         ]
         num_pos = sum(p.shape[0] for p in pos_ids)
+        use_pin_memory = self.device.type == "cuda"
         pinned = torch.empty(
             (num_pos, pos_ids[0].shape[1]),
             dtype=pos_ids[0].dtype,
-            pin_memory=PIN_MEMORY,
+            pin_memory=use_pin_memory,
         )
         pos_ids = torch.cat(pos_ids, dim=0, out=pinned).to(
-            self.device, non_blocking=True
+            self.device, non_blocking=use_pin_memory
         )
 
         # Use pre-computed cos_sin_cache from RotaryEmbedding
@@ -1109,6 +1114,8 @@ class Qwen3_5MoeVisionModel(PreTrainedModel):
                     self.dtype,
                 )
             )
+        if len(outputs) == 1:
+            return outputs[0]
         return torch.cat(outputs, dim=0)
 
     def prepare_encoder_metadata(

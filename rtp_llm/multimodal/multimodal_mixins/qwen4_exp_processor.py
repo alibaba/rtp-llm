@@ -8,6 +8,7 @@ from PIL import Image, ImageOps
 from rtp_llm.multimodal.multimodal_mixins.qwen3_5_moe.gpu_video import (
     GpuVideoInput,
     PreparedGpuVideo,
+    is_nvdec_available,
     prepare_cpu_video,
     prepare_gpu_video,
 )
@@ -158,15 +159,32 @@ def preprocess_qwen4(mm_inputs, vit_config, processor, video_backend="cpu"):
             vit_config.mm_video_total_max_pixels,
             vit_config.mm_video_max_pixels_per_frame,
         )
-        prepare = prepare_gpu_video if video_backend == "nvdec" else prepare_cpu_video
-        pixels, grid = prepare(
-            content.getvalue(),
-            config,
-            vp,
-            vp.patch_size * vp.merge_size,
-            size=size,
-            vit_config=vit_config,
+        use_nvdec = video_backend == "nvdec" or (
+            video_backend == "auto" and is_nvdec_available()
         )
+        pixels = grid = None
+        if use_nvdec:
+            try:
+                pixels, grid = prepare_gpu_video(
+                    content.getvalue(),
+                    config,
+                    vp,
+                    vp.patch_size * vp.merge_size,
+                    size=size,
+                    vit_config=vit_config,
+                )
+            except ValueError as exc:
+                if video_backend != "auto" or not str(exc).startswith("NVDEC "):
+                    raise
+        if pixels is None:
+            pixels, grid = prepare_cpu_video(
+                content.getvalue(),
+                config,
+                vp,
+                vp.patch_size * vp.merge_size,
+                size=size,
+                vit_config=vit_config,
+            )
         timestamps = video_timestamps(
             pixels.frame_indices, pixels.source_fps, vp.temporal_patch_size
         )

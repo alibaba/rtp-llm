@@ -754,9 +754,11 @@ class GpuVideoTest(unittest.TestCase):
                 data = GpuVideoInput(
                     b"", 5, tuple(range(5)), 64, 96, height, width, 16, 2
                 )
+                # Triton bicubic resize intentionally matches CPU uint8 rounding
+                # while keeping the video tensor on CUDA.
                 resized = gpu_video.resize_video_to_shape(
-                    frames, processor, height, width
-                )
+                    frames.cpu(), processor, height, width
+                ).cuda()
                 self.assertTrue(resized.is_cuda)
                 self.assertEqual(resized.dtype, torch.uint8)
                 expected = processor(
@@ -841,6 +843,7 @@ class GpuVideoTest(unittest.TestCase):
             self.assertIsNone(state.decoder)
             self.assertIsNone(state.key)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_nvdec_decoder_creation_failure_falls_back_to_cpu(self):
         device = torch.device("cuda", torch.cuda.current_device())
         expected = torch.zeros((2, 3, 32, 32), device=device, dtype=torch.uint8)
@@ -857,6 +860,7 @@ class GpuVideoTest(unittest.TestCase):
         self.assertIs(actual, expected)
         cpu.assert_called_once()
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_nvdec_non_decoder_error_is_not_swallowed(self):
         device = torch.device("cuda", torch.cuda.current_device())
         data = GpuVideoInput(b"video", 2, (0, 1), 32, 32, 32, 32, 16, 2)

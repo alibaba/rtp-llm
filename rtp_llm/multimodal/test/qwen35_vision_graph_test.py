@@ -334,8 +334,12 @@ class VisionGraphTest(unittest.TestCase):
         from rtp_llm.multimodal.multimodal_mixins.qwen3_5_moe.qwen3_5_moe_vit import (
             Qwen3_5MoeVisionConfig,
             Qwen3_5MoeVisionModel,
+            _select_attention_backend,
         )
 
+        pixels = torch.randn(16, 3 * 2 * 16 * 16, device="cuda", dtype=torch.bfloat16)
+        if _select_attention_backend(pixels, "auto") not in ("fa4", "flash_attention_2"):
+            self.skipTest("requires FA2 or FA4 backend for Qwen3.5 vision CUDA graph capture")
         config = Qwen3_5MoeVisionConfig(
             depth=2,
             hidden_size=128,
@@ -347,7 +351,7 @@ class VisionGraphTest(unittest.TestCase):
             temporal_patch_size=2,
             spatial_merge_size=2,
         )
-        config.vit_attention_backend = "fa4"
+        config.vit_attention_backend = "auto"
         torch.manual_seed(12)
         from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
             Qwen3_5MoeVisionModel as HFVisionModel,
@@ -357,7 +361,6 @@ class VisionGraphTest(unittest.TestCase):
         vision.load_weights(HFVisionModel(copy.deepcopy(config)).state_dict().items())
         vision = vision.to(device="cuda", dtype=torch.bfloat16)
         cache = VisionGraphCache(vision, max_entries=1)
-        pixels = torch.randn(16, 3 * 2 * 16 * 16, device="cuda", dtype=torch.bfloat16)
         grid = torch.tensor([[1, 4, 4]])
         with torch.inference_mode():
             expected = vision(pixels, grid).pooler_output

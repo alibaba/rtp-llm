@@ -15,6 +15,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Optional, Tuple
 
 import _imp
@@ -297,6 +298,14 @@ def prepare_gpu_video(
         color_range = int(context.color_range)
         # 2 == JPEG/full range; 0/1 are unspecified/limited.
         full_range = color_range == 2
+        if context.format is None:
+            raise ValueError(
+                "NVDEC video preprocessing requires a known pixel format; use the cpu backend for this input"
+            )
+        if height <= 0 or width <= 0 or (height % 2) != 0 or (width % 2) != 0:
+            raise ValueError(
+                f"NVDEC YUV420 preprocessing requires positive even dimensions, got {width}x{height}"
+            )
         fmt = context.format.name
         # av >= 16 removed VideoCodecContext.bits_per_raw_sample; the accepted
         # pixel-format whitelist below already determines the bit depth.
@@ -402,6 +411,18 @@ def prepare_cpu_video(
         dtype=torch.int64,
     )
     return data, grid
+
+
+@lru_cache(maxsize=1)
+def is_nvdec_available() -> bool:
+    """Return True when CUDA (non-ROCm) and PyNvVideoCodec are available."""
+    if not torch.cuda.is_available() or torch.version.hip is not None:
+        return False
+    try:
+        _load_nvcodec()
+        return True
+    except (ImportError, OSError, RuntimeError):
+        return False
 
 
 def _load_nvcodec():
@@ -511,7 +532,8 @@ def decode_video_cuda(data: GpuVideoInput, device):
                 video, _ = decode_video(
                     io.BytesIO(data.encoded), None, frame_indices=data.frame_indices
                 )
-                return video.to(device=device)
+                with torch.cuda.stream(consumer_stream):
+                    return video.to(device=device)
 
 
 def _is_nvdec_decoder_creation_error(exc):
@@ -526,10 +548,10 @@ def _is_nvdec_decoder_creation_error(exc):
 
 
 def _get_video_decoder(data, device, nvc, stream, codec):
-    # Inputs are validated as 8-bit YUV420. A session can change resolution
-    # while keeping its device, stream and codec. Reserve a 2K window for
-    # landscape/portrait HD; grow it only when a larger input requires it.
-    key = (device.index, stream.cuda_stream, codec)
+    # Inputs are validated as 8/10-bit YUV420. A session can change resolution
+    # while keeping its device, stream, codec and bit depth. Reserve a 2K window
+    # for landscape/portrait HD; grow it only when a larger input requires it.
+    key = (device.index, stream.cuda_stream, codec, getattr(data, "bit_depth", 8))
     dimensions = (data.width, data.height)
     same_session = getattr(_decode_state, "key", None) == key
     capacity = getattr(_decode_state, "capacity", (0, 0)) if same_session else (0, 0)
@@ -663,12 +685,16 @@ def _decode_on_stream(data, device, nvc, stream, consumer_stream):
             if data.bit_depth > 8:
                 # P016 stores 10-bit samples in 16-bit words. NVIDIA surfaces are
                 # left-aligned (>> 8); some builds right-align (>> depth-8). Pick
-                # the shift from the observed sample range so both are correct.
-                max_sample = int(sampled.max())
-                shift = (
-                    8 if max_sample > (1 << data.bit_depth) - 1 else data.bit_depth - 8
-                )
-                sampled = (sampled >> shift).to(torch.uint8)
+                # the shift on GPU to avoid a host synchronization stall.
+                if sampled.numel():
+                    shift = torch.where(
+                        sampled.amax() > ((1 << data.bit_depth) - 1),
+                        8,
+                        data.bit_depth - 8,
+                    )
+                    sampled = (sampled >> shift).to(torch.uint8)
+                else:
+                    sampled = sampled.to(torch.uint8)
             with _cuda_video_timer(
                 GaugeMetrics.VIT_IMAGE_DECODE_RT_US_METRIC,
                 "decode",
@@ -708,6 +734,8 @@ class VideoDecodePool:
     @contextmanager
     def decode(self, inputs, device):
         device = torch.device(device)
+        if device.type != "cuda":
+            raise ValueError("VideoDecodePool.decode requires a CUDA device")
         if device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
         with self._map(_decode_video_ready, inputs, device) as results:

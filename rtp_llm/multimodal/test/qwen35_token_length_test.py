@@ -209,6 +209,7 @@ class Qwen35TokenLengthTest(unittest.TestCase):
     def test_engine_length_query_does_not_submit_or_read_embedding(self):
         engine = object.__new__(MMProcessEngine)
         engine.vit_config = self.vit
+        engine._greennet_provider = None
         calls = []
         engine.mm_part = SimpleNamespace(
             validate_inputs=lambda inputs: calls.append("validate"),

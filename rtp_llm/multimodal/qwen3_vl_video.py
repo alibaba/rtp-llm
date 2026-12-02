@@ -127,7 +127,7 @@ def video_resize_shape(
         max_pixels=max_pixels,
     )
     if frame_limit := size.get("max_pixels_per_frame"):
-        frame_limit = min(frame_limit, size["longest_edge"] // num_frames)
+        frame_limit = min(frame_limit, max_pixels // num_frames)
         if out_h * out_w > frame_limit:
             # Fit the original aspect ratio to the patch grid. A short video can
             # hit this limit even when HF upscales it to meet its total minimum.
@@ -178,17 +178,31 @@ def read_video_metadata(video_data):
         from decord import VideoReader, cpu
     except ImportError:
         return _pyav_video_info(video_data)
-    import av
 
-    _rewind_video(video_data)
-    with av.open(video_data) as container:
-        if not container.streams.video:
-            raise ValueError("video input has no video stream")
-        stream = container.streams.video[0]
-        height, width = stream.height, stream.width
+    height = width = 0
+    try:
+        import av
+    except ImportError:
+        av = None
+    if av is not None:
+        _rewind_video(video_data)
+        with av.open(video_data) as container:
+            if not container.streams.video:
+                raise ValueError("video input has no video stream")
+            stream = container.streams.video[0]
+            height, width = stream.height, stream.width
     _rewind_video(video_data)
     reader = VideoReader(video_data, ctx=cpu(0), num_threads=1)
-    return len(reader), reader.get_avg_fps(), height, width
+    total = len(reader)
+    fps = float(reader.get_avg_fps())
+    if total <= 0 or not math.isfinite(fps) or fps <= 0:
+        raise ValueError("video input has no decodable frames or invalid FPS")
+    if height <= 0 or width <= 0:
+        first_frame = reader[0]
+        height, width = int(first_frame.shape[0]), int(first_frame.shape[1])
+    if height <= 0 or width <= 0:
+        raise ValueError("video input has invalid frame dimensions")
+    return total, fps, height, width
 
 
 def _decode_video_pyav(video_data, configs, vit_config, frame_indices=None):
@@ -200,19 +214,23 @@ def _decode_video_pyav(video_data, configs, vit_config, frame_indices=None):
         if frame_indices is not None
         else sample_frame_indices(total, fps, configs, vit_config=vit_config)
     )
+    if not indices:
+        raise ValueError("video sampling produced no frame indices")
     wanted = set(indices)
-    frames = []
+    max_index = max(indices)
+    decoded_by_idx = {}
     with av.open(video_data) as container:
         stream = container.streams.video[0]
         stream.thread_type = "NONE"
         stream.codec_context.thread_count = 1
         for index, frame in enumerate(container.decode(stream)):
             if index in wanted:
-                frames.append(frame.to_ndarray(format="rgb24"))
-            if index >= indices[-1]:
+                decoded_by_idx[index] = frame.to_ndarray(format="rgb24")
+            if index >= max_index:
                 break
-    if len(frames) != len(indices):
+    if len(decoded_by_idx) != len(wanted):
         raise ValueError("decoded video frame count does not match metadata")
+    frames = [decoded_by_idx[i] for i in indices]
     video = torch.from_numpy(np.stack(frames)).permute(0, 3, 1, 2)
     return video, VideoMetadata(
         total_num_frames=total, fps=fps, duration=total / fps, frames_indices=indices

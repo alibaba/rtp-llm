@@ -3,6 +3,7 @@ load("@arch_config//:arch_select.bzl", get_triton_deps = "triton_deps", "interna
 py_test(
     name = "mm_length_routing_test",
     srcs = ["mm_length_routing_test.py"],
+    data = ["//:th_transformer_config"],
     deps = ["//rtp_llm:testlib", "//rtp_llm/cpp/model_rpc:model_rpc_client", "//rtp_llm/server:server"],
 )
 

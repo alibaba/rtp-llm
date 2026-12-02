@@ -10,6 +10,9 @@ public:
     using MultimodalProcessor::MultimodalProcessor;
     std::vector<int32_t> tokenLengths(const std::vector<MultimodalInput>& inputs) {
         py::gil_scoped_acquire gil;
+        if (mm_process_engine_.is_none()) {
+            throw std::runtime_error("no mm process engine!");
+        }
         return mm_process_engine_.attr("token_lengths")(inputs).cast<std::vector<int32_t>>();
     }
 
@@ -32,34 +35,59 @@ public:
         if (indices.empty()) {
             return results;
         }
-        // Python waits release the GIL. All request jobs are submitted before
-        // waiting; the existing bounded executor feeds one GPU scheduler.
-        py::gil_scoped_acquire gil;
-        try {
-            auto outputs = mm_process_engine_.attr("mm_embedding_batch_cpp")(media, request_ids).cast<py::list>();
-            if (outputs.size() != indices.size()) {
-                throw std::runtime_error("local multimodal batch returned the wrong result count");
+        // Hold the GIL only for the Python batch call and object extraction;
+        // release it before applyMultimodalOutput() performs cudaStreamSynchronize
+        // and pinned-memory copies.
+        std::vector<std::optional<MultimodalOutput>> converted(indices.size());
+        {
+            py::gil_scoped_acquire gil;
+            if (mm_process_engine_.is_none()) {
+                for (auto i : indices) {
+                    results[i] = ErrorInfo(ErrorCode::MM_NOT_SUPPORTED_ERROR, "no mm process engine!");
+                }
+                return results;
             }
-            for (size_t j = 0; j < indices.size(); ++j) {
-                const auto i      = indices[j];
-                auto       output = outputs[j].cast<py::tuple>();
-                if (output[0].is_none()) {
-                    const auto message = output[2].cast<std::string>();
-                    auto       code    = parseMultimodalErrorCode(output[1].cast<int>());
-                    auto       legacy  = parseMultimodalErrorMessage(message);
-                    results[i]         = code   ? ErrorInfo(*code, message) :
-                                         legacy ? *legacy :
-                                                  ErrorInfo(ErrorCode::MM_PROCESS_ERROR, message);
-                } else {
+            try {
+                auto outputs = mm_process_engine_.attr("mm_embedding_batch_cpp")(media, request_ids).cast<py::list>();
+                if (outputs.size() != indices.size()) {
+                    throw std::runtime_error("local multimodal batch returned the wrong result count");
+                }
+                for (size_t j = 0; j < indices.size(); ++j) {
+                    const auto i = indices[j];
                     try {
-                        results[i] = applyMultimodalOutput(inputs[i], convertResult(output[0]));
+                        auto output = outputs[j].cast<py::tuple>();
+                        if (output.size() != 3) {
+                            throw std::runtime_error("local multimodal batch item tuple must have 3 elements");
+                        }
+                        if (output[0].is_none()) {
+                            const auto message = output[2].cast<std::string>();
+                            auto       code    = parseMultimodalErrorCode(output[1].cast<int>());
+                            auto       legacy  = parseMultimodalErrorMessage(message);
+                            results[i]         = code   ? ErrorInfo(*code, message) :
+                                                 legacy ? *legacy :
+                                                          ErrorInfo(ErrorCode::MM_PROCESS_ERROR, message);
+                        } else {
+                            converted[j] = convertResult(output[0]);
+                        }
                     } catch (const std::exception& error) {
                         results[i] = ErrorInfo(ErrorCode::MM_PROCESS_ERROR, error.what());
                     }
                 }
+            } catch (const std::exception& error) {
+                for (auto i : indices) {
+                    results[i] = ErrorInfo(ErrorCode::MM_PROCESS_ERROR, error.what());
+                }
+                return results;
             }
-        } catch (const std::exception& error) {
-            for (auto i : indices) {
+        }
+        for (size_t j = 0; j < indices.size(); ++j) {
+            if (!converted[j].has_value()) {
+                continue;
+            }
+            const auto i = indices[j];
+            try {
+                results[i] = applyMultimodalOutput(inputs[i], std::move(*converted[j]));
+            } catch (const std::exception& error) {
                 results[i] = ErrorInfo(ErrorCode::MM_PROCESS_ERROR, error.what());
             }
         }

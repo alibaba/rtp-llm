@@ -14,16 +14,17 @@ def _packed_qk_rotary_kernel(
     COS,
     SIN,
     OUT,
-    SEQLEN: tl.constexpr,
+    SEQLEN,
     NHEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Rotate packed Q/K together, sharing factors without padding half-heads."""
     # Packed QKV offsets exceed int32 for large video batches.
+    seqlen64 = tl.zeros((), dtype=tl.int64) + SEQLEN
     index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     half_dim = HEAD_DIM // 2
-    mask = index < SEQLEN * NHEADS * half_dim
+    mask = index < seqlen64 * NHEADS * half_dim
     token = index // (NHEADS * half_dim)
     head = (index // half_dim) % NHEADS
     dim = index % half_dim
@@ -38,7 +39,7 @@ def _packed_qk_rotary_kernel(
         tl.float32
     )
     output_offset = token * NHEADS * HEAD_DIM + head * HEAD_DIM + dim
-    key_offset = output_offset + SEQLEN * NHEADS * HEAD_DIM
+    key_offset = output_offset + seqlen64 * NHEADS * HEAD_DIM
     tl.store(OUT + output_offset, q0 * cos - q1 * sin, mask)
     tl.store(OUT + output_offset + half_dim, q0 * sin + q1 * cos, mask)
     tl.store(OUT + key_offset, k0 * cos - k1 * sin, mask)
@@ -289,9 +290,9 @@ def apply_rotary(
 def _nv12_rgb_kernel(
     video,
     output,
-    count: tl.constexpr,
-    height: tl.constexpr,
-    width: tl.constexpr,
+    count,
+    height,
+    width,
     cy: tl.constexpr,
     y_off: tl.constexpr,
     cr: tl.constexpr,
@@ -300,25 +301,31 @@ def _nv12_rgb_kernel(
     cgv: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    mask = i < count * height * width
-    frame = i // (height * width)
-    pixel = i % (height * width)
-    y = pixel // width
-    x = pixel % width
-    base = frame * (height * 3 // 2) * width
+    # Use 64-bit offsets so high-resolution/long videos never overflow int32.
+    zero64 = tl.zeros((), dtype=tl.int64)
+    count64 = zero64 + count
+    height64 = zero64 + height
+    width64 = zero64 + width
+    plane = height64 * width64
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = i < count64 * plane
+    frame = i // plane
+    pixel = i % plane
+    y = pixel // width64
+    x = pixel % width64
+    base = frame * (height64 * 3 // 2) * width64
     luma = tl.load(video + base + pixel, mask, other=y_off).to(tl.int32)
-    chroma = base + height * width + (y // 2) * width + (x // 2) * 2
+    chroma = base + plane + (y // 2) * width64 + (x // 2) * 2
     u = tl.load(video + chroma, mask, other=128).to(tl.int32) - 128
     v = tl.load(video + chroma + 1, mask, other=128).to(tl.int32) - 128
     luma = ((luma - y_off) * cy) >> 13
     r = tl.minimum(255, tl.maximum(0, luma + ((v * cr) >> 13)))
     g = tl.minimum(255, tl.maximum(0, luma + ((u * cgu) >> 13) + ((v * cgv) >> 13)))
     b = tl.minimum(255, tl.maximum(0, luma + ((u * cu) >> 13)))
-    dst = frame * 3 * height * width + pixel
+    dst = frame * 3 * plane + pixel
     tl.store(output + dst, r, mask)
-    tl.store(output + dst + height * width, g, mask)
-    tl.store(output + dst + 2 * height * width, b, mask)
+    tl.store(output + dst + plane, g, mask)
+    tl.store(output + dst + 2 * plane, b, mask)
 
 
 def nv12_rgb(video, height, color_space, full_range=False):

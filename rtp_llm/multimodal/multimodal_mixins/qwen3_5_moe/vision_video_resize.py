@@ -157,35 +157,42 @@ def _resize_axis(
     START,
     LENGTH,
     WEIGHTS,
-    COUNT: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
+    COUNT,
+    IH,
+    IW,
+    OH,
+    OW,
     VERTICAL: tl.constexpr,
-    K: tl.constexpr,
-    PRECISION: tl.constexpr,
+    K,
+    PRECISION,
     BLOCK: tl.constexpr,
 ):
+    zero64 = tl.zeros((), dtype=tl.int64)
+    count64 = zero64 + COUNT
+    ih64 = zero64 + IH
+    iw64 = zero64 + IW
+    oh64 = zero64 + OH
+    ow64 = zero64 + OW
+    k64 = zero64 + K
     i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    valid = i < COUNT
-    x = i % OW
-    y = (i // OW) % OH
-    plane = i // (OH * OW)
+    valid = i < count64
+    x = i % ow64
+    y = (i // ow64) % oh64
+    plane = i // (oh64 * ow64)
     pos = y if VERTICAL else x
     # Widen before row-stride multiplication, not after a possible overflow.
     start = tl.load(START + pos, valid, other=0).to(tl.int64)
     length = tl.load(LENGTH + pos, valid, other=0)
-    acc = tl.full((BLOCK,), 1 << (PRECISION - 1), tl.int32)
+    acc = tl.zeros((BLOCK,), dtype=tl.int32) + (1 << (PRECISION - 1))
     for j in range(K):
         mask = valid & (j < length)
-        offset = plane * IH * IW
+        offset = plane * ih64 * iw64
         if VERTICAL:
-            offset += (start + j) * IW + x
+            offset += (start + j) * iw64 + x
         else:
-            offset += y * IW + start + j
+            offset += y * iw64 + start + j
         value = tl.load(SRC + offset, mask, other=0).to(tl.int32)
-        weight = tl.load(WEIGHTS + pos * K + j, mask, other=0).to(tl.int32)
+        weight = tl.load(WEIGHTS + pos * k64 + j, mask, other=0).to(tl.int32)
         acc += value * weight
     result = tl.minimum(255, tl.maximum(0, acc >> PRECISION))
     tl.store(DST + i, result, valid)
@@ -201,6 +208,10 @@ def resize_bicubic_uint8(video, height, width):
         raise ValueError("Expected CUDA uint8 NCHW RGB video")
     if min(height, width, *video.shape[-2:]) <= 0:
         raise ValueError("Resize dimensions must be positive")
+    if video.shape[0] == 0:
+        return torch.empty(
+            (0, 3, height, width), dtype=torch.uint8, device=video.device
+        )
     if tuple(video.shape[-2:]) == (height, width):
         return video
     result = video.contiguous()

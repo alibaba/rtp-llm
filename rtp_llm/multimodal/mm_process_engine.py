@@ -1011,7 +1011,10 @@ class MMProcessEngine:
         # Effective enablement (internal source present AND runtime flag on).
         # When off, every greennet path is skipped so behavior is identical to
         # the pre-greennet engine — no asyncio loop, no rewrite, no inspect.
-        return self._greennet_provider.is_enabled()
+        return bool(
+            self._greennet_provider is not None
+            and self._greennet_provider.is_enabled()
+        )
 
     def _ensure_greennet_loop(self) -> asyncio.AbstractEventLoop:
         """Lazily start the dedicated asyncio loop that hosts greennet inspect
@@ -1557,16 +1560,18 @@ class MMProcessEngine:
         for index, (mm_inputs, request_id) in enumerate(zip(requests, request_ids)):
             accepted, _ = self._try_reserve_async_slots(1)
             if not accepted:
-                results[index] = failure(
-                    FtRuntimeException(
-                        ExceptionType.CONCURRENCY_LIMIT_ERROR,
-                        "ViT local batch exceeds async admission capacity",
-                    )
+                error = FtRuntimeException(
+                    ExceptionType.CONCURRENCY_LIMIT_ERROR,
+                    "ViT local batch exceeds async admission capacity",
                 )
+                self.report_vit_error(error)
+                results[index] = failure(error)
                 continue
             if self._stopped:
                 self._release_async_slots()
-                results[index] = failure(RuntimeError("MMProcessEngine is stopped"))
+                error = RuntimeError("MMProcessEngine is stopped")
+                self.report_vit_error(error)
+                results[index] = failure(error)
                 continue
             jobs.append((index, mm_inputs, request_id))
 
@@ -1587,6 +1592,7 @@ class MMProcessEngine:
                 futures.append((index, future))
             except Exception as error:
                 self._release_async_slots()
+                self.report_vit_error(error)
                 results[index] = failure(error)
 
         # All submissions precede the first wait. Keep each logical request's
@@ -1600,17 +1606,29 @@ class MMProcessEngine:
 
     def _run_local_batch_request(self, mm_inputs, request_id):
         try:
-            context = (
-                torch.cuda.device(self.device)
-                if str(self.device).startswith("cuda")
-                else nullcontext()
-            )
+            context = nullcontext()
+            if torch.cuda.is_available() and self.device is not None:
+                device = torch.device(self.device)
+                if device.type == "cuda":
+                    device_index = (
+                        device.index
+                        if device.index is not None
+                        else torch.cuda.current_device()
+                    )
+                    context = torch.cuda.device(device_index)
             with context, torch.inference_mode():
                 result = self._embed_with_greennet_sync(
                     mm_inputs, request_id=request_id
                 )
-                with cuda_graph_gate.operation():
-                    result.position_ids = [pos.cpu() for pos in result.position_ids]
+                if result.position_ids is not None:
+                    try:
+                        with cuda_graph_gate.operation():
+                            result.position_ids = [
+                                pos.cpu() for pos in result.position_ids
+                            ]
+                    except Exception as error:
+                        self.report_vit_error(error)
+                        raise
                 return result
         finally:
             self._release_async_slots()

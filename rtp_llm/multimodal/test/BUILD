@@ -239,12 +239,31 @@ py_test(
         deps = ["//rtp_llm:testlib"],
     )
     for name in [
-        "qwen35_gpu_video_test",
-    "qwen35_late_vit_acceptance_test",
-    "qwen35_token_length_test",
-        "qwen35_vision_graph_test",
-        "qwen35_vision_kernels_test",
-        "qwen35_vit_test",
+        "qwen35_token_length_test",
         "qwen3_video_preprocess_test",
     ]
 ]
+
+[
+    py_test(
+        name = name,
+        srcs = [name + ".py"],
+        deps = ["//rtp_llm:testlib"],
+        tags = ["L20_CU13"],
+        exec_properties = {"gpu": "L20_CU13"},
+    )
+    for name in [
+        "qwen35_gpu_video_test",
+        "qwen35_vision_graph_test",
+        "qwen35_vision_kernels_test",
+        "qwen35_vit_test",
+    ]
+]
+
+py_test(
+    name = "qwen35_late_vit_acceptance_test",
+    srcs = ["qwen35_late_vit_acceptance_test.py"],
+    deps = ["//rtp_llm:testlib"],
+    tags = ["manual", "L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+)

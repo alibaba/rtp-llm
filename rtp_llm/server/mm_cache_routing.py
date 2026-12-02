@@ -65,15 +65,25 @@ def multimodal_length_tokens(
 ):
     """Expand complete media spans without assigning any KV-cache identity."""
     from libth_transformer_config import get_multimodal_token_spans
+    from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 
     spans = get_multimodal_token_spans(token_ids, separators, include_separators)
     if len(spans) != len(lengths) or not spans:
-        raise ValueError("one metadata length is required per media placeholder")
+        raise FtRuntimeException(
+            ExceptionType.MM_WRONG_FORMAT_ERROR,
+            "one metadata length is required per media placeholder",
+        )
     if any(type(n) is not int or not 0 < n < (1 << 31) for n in lengths):
-        raise ValueError("invalid multimodal token length")
+        raise FtRuntimeException(
+            ExceptionType.MM_WRONG_FORMAT_ERROR,
+            "invalid multimodal token length",
+        )
     total = len(token_ids) + sum(lengths) - sum(end - begin for begin, end in spans)
     if total >= max_seq_len:
-        raise ValueError("expanded multimodal input exceeds max_seq_len")
+        raise FtRuntimeException(
+            ExceptionType.MM_LONG_PROMPT_ERROR,
+            f"expanded multimodal input length {total} >= max_seq_len({max_seq_len})",
+        )
     output, expanded, cursor = array("i"), [], 0
     for (begin, end), length in zip(spans, lengths):
         output.extend(token_ids[cursor:begin])

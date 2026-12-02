@@ -533,12 +533,22 @@ void GenerateStream::finishLateMultimodal(const std::shared_ptr<GenerateInput>& 
         for (int row = 0; row < complete_token_ids_->batchSize(); ++row) {
             ids[row].narrow(0, 0, prepared->inputLength()).copy_(prepared->input_ids);
         }
-        prepared->multimodal_token_layout->length_only = false;
-        prepared->prepare_multimodal                   = {};
-        prepared->prepare_multimodal_batch.reset();
-        prepared->multimodal_prepared_late = true;
-        *generate_input_                   = *prepared;
-        sampling_state_.logits_processors  = std::move(processors.value());
+        // Only update the multimodal-prepared fields in place under *mutex_;
+        // avoid overwriting immutable request metadata (request_info, request_id,
+        // generate_config) that concurrent RPC threads may read without *mutex_.
+        generate_input_->input_ids             = std::move(prepared->input_ids);
+        generate_input_->multimodal_features   = std::move(prepared->multimodal_features);
+        generate_input_->text_tokens_mask      = std::move(prepared->text_tokens_mask);
+        generate_input_->mm_locs               = std::move(prepared->mm_locs);
+        generate_input_->mm_position_ids       = std::move(prepared->mm_position_ids);
+        generate_input_->mm_extra_input        = std::move(prepared->mm_extra_input);
+        if (generate_input_->multimodal_token_layout) {
+            generate_input_->multimodal_token_layout->length_only = false;
+        }
+        generate_input_->prepare_multimodal = {};
+        generate_input_->prepare_multimodal_batch.reset();
+        generate_input_->multimodal_prepared_late = true;
+        sampling_state_.logits_processors         = std::move(processors.value());
     } catch (const std::exception& error) {
         reportError(ErrorCode::MM_PROCESS_ERROR, error.what());
     }

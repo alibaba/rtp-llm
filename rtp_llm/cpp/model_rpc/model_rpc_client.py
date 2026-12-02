@@ -1471,13 +1471,17 @@ class ModelRpcClient(object):
             for role in roles
         ):
             return
+        existing_pdfusion = None
         addresses = self._addresses
         for role in roles:
             if role.role == RoleType.PDFUSION and role.ip:
-                addresses = [f"{role.ip}:{role.grpc_port}"]
+                existing_pdfusion = role
+                addresses = [_format_host_port(role.ip, role.grpc_port)]
                 break
         if not addresses:
-            raise ValueError("no local multimodal DP endpoint")
+            raise FtRuntimeException(
+                ExceptionType.INVALID_PARAMS, "no local multimodal DP endpoint"
+            )
         address = addresses[input_py.request_id % len(addresses)]
         input_py.mm_token_expansion = None
         request = trans_input(input_py)
@@ -1495,7 +1499,9 @@ class ModelRpcClient(object):
                 grpc.StatusCode.FAILED_PRECONDITION,
             ):
                 return
-            raise
+            self._handle_grpc_error(
+                error, "GetMultimodalLengths", target_address=address
+            )
         tokens, spans = multimodal_length_tokens(
             list(request.token_ids),
             mm_model_config.mm_sep_tokens,
@@ -1506,12 +1512,25 @@ class ModelRpcClient(object):
         input_py.mm_token_expansion = MultimodalTokenExpansion(
             tokens, spans, length_only=True
         )
-        host, port = address.rsplit(":", 1)
-        input_py.generate_config.role_addrs = [
-            role for role in roles if role.role != RoleType.PDFUSION
-        ] + [
-            RoleAddr(role=RoleType.PDFUSION, ip=host, http_port=0, grpc_port=int(port))
+        host, port = _split_host_port(address)
+        http_port = (
+            existing_pdfusion.http_port
+            if existing_pdfusion is not None
+            and existing_pdfusion.ip == host
+            and int(existing_pdfusion.grpc_port) == port
+            else 0
+        )
+        updated_roles = [role for role in roles if role.role != RoleType.PDFUSION] + [
+            RoleAddr(
+                role=RoleType.PDFUSION,
+                ip=host,
+                http_port=http_port,
+                grpc_port=port,
+            )
         ]
+        input_py.generate_config = input_py.generate_config.model_copy(
+            update={"role_addrs": updated_roles}
+        )
 
     async def close(self) -> None:
         await self._channel_pool.close()

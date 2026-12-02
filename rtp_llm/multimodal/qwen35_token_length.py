@@ -42,7 +42,7 @@ def video_output_length(grid, frame_indices, source_fps, processor):
     return visual + sum(len(tokens) + 2 for tokens in timestamps)
 
 
-def token_length(mm_input, vit_config, processor, factor, video_backend="nvdec"):
+def token_length(mm_input, vit_config, processor, factor, video_backend="auto"):
     config = mm_input.mm_preprocess_config
     if not mm_input.url:
         raise ValueError("metadata sizing requires a media URL")
@@ -73,20 +73,31 @@ def token_length(mm_input, vit_config, processor, factor, video_backend="nvdec")
             vit_config.mm_video_total_max_pixels,
             vit_config.mm_video_max_pixels_per_frame,
         )
-        if video_backend == "nvdec":
+        if video_backend not in ("auto", "cpu", "nvdec"):
+            raise ValueError("unknown Qwen3.5 video backend")
+        if video_backend in ("auto", "nvdec"):
             from rtp_llm.multimodal.multimodal_mixins.qwen3_5_moe.gpu_video import (
+                is_nvdec_available,
                 prepare_gpu_video,
             )
 
-            # Existing production metadata planner: no CUDA context or decoded frames.
-            plan, grid = prepare_gpu_video(
-                data.getvalue(), config, vp, factor, size=size, vit_config=vit_config
-            )
-            return video_output_length(
-                grid, plan.frame_indices, plan.source_fps, processor
-            )
-        if video_backend != "cpu":
-            raise ValueError("unknown Qwen3.5 video backend")
+            if video_backend == "nvdec" or is_nvdec_available():
+                try:
+                    # Existing production metadata planner: no CUDA context or decoded frames.
+                    plan, grid = prepare_gpu_video(
+                        data.getvalue(),
+                        config,
+                        vp,
+                        factor,
+                        size=size,
+                        vit_config=vit_config,
+                    )
+                    return video_output_length(
+                        grid, plan.frame_indices, plan.source_fps, processor
+                    )
+                except ValueError as exc:
+                    if video_backend != "auto" or not str(exc).startswith("NVDEC "):
+                        raise
         total, fps, height, width = read_video_metadata(data)
         indices = sample_frame_indices(total, fps, config, vit_config=vit_config)
         height, width = video_resize_shape(

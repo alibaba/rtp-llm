@@ -20,6 +20,7 @@ from rtp_llm.multimodal.multimodal_mixins.qwen3_5_moe.gpu_video import (
     GpuVideoInput,
     PreparedGpuVideo,
     VideoDecodePool,
+    is_nvdec_available,
     prepare_cpu_video,
     prepare_gpu_video,
 )
@@ -56,9 +57,9 @@ class Qwen3_5MoeImageEmbedding(Qwen3_VLImageEmbedding):
         )
         if self.video_decode_workers < 1:
             raise ValueError("QWEN35_VIDEO_DECODE_WORKERS must be positive")
-        self.video_backend = os.environ.get("QWEN35_VIDEO_BACKEND", "nvdec")
-        if self.video_backend not in ("cpu", "nvdec"):
-            raise ValueError("QWEN35_VIDEO_BACKEND must be cpu or nvdec")
+        self.video_backend = os.environ.get("QWEN35_VIDEO_BACKEND", "auto")
+        if self.video_backend not in ("auto", "cpu", "nvdec"):
+            raise ValueError("QWEN35_VIDEO_BACKEND must be auto, cpu, or nvdec")
         logging.info(
             "Qwen3.5 video preprocessing backend: %s, decode workers: %d",
             self.video_backend,
@@ -115,7 +116,7 @@ class Qwen3_5MoeImageEmbedding(Qwen3_VLImageEmbedding):
 
     @staticmethod
     def preprocess_input(
-        mm_inputs, vit_config, processor, factor=32, video_backend="nvdec"
+        mm_inputs, vit_config, processor, factor=32, video_backend="auto"
     ):
         if len(mm_inputs) == 1 and mm_inputs[0].mm_type == MMUrlType.VIDEO:
             item = mm_inputs[0]
@@ -134,16 +135,28 @@ class Qwen3_5MoeImageEmbedding(Qwen3_VLImageEmbedding):
                 vit_config.mm_video_total_max_pixels,
                 vit_config.mm_video_max_pixels_per_frame,
             )
-            if video_backend == "nvdec":
-                data, grid = prepare_gpu_video(
-                    source.getvalue(),
-                    item.mm_preprocess_config,
-                    processor.video_processor,
-                    factor,
-                    size=size,
-                    vit_config=vit_config,
-                )
-            else:
+            use_nvdec = video_backend == "nvdec" or (
+                video_backend == "auto" and is_nvdec_available()
+            )
+            data = grid = None
+            if use_nvdec:
+                try:
+                    data, grid = prepare_gpu_video(
+                        source.getvalue(),
+                        item.mm_preprocess_config,
+                        processor.video_processor,
+                        factor,
+                        size=size,
+                        vit_config=vit_config,
+                    )
+                except ValueError as exc:
+                    if video_backend != "auto" or not str(exc).startswith("NVDEC "):
+                        raise
+                    logging.info(
+                        "Falling back to CPU video preprocessing for unsupported NVDEC input: %s",
+                        exc,
+                    )
+            if data is None:
                 # The CPU backend differs from NVDEC only in this decode/cut
                 # step; resize, normalization, and patchify run on the GPU.
                 with vit_preprocess_timer(
