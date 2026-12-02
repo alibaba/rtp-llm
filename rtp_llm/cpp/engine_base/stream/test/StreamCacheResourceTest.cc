@@ -151,13 +151,24 @@ public:
 
     bool allow_decode_preparation{false};
     size_t decode_reservations{0};
+    size_t last_reserved_bytes{0};
+    std::shared_ptr<StorageCompletionAdmission> next_decode_admission;
+    std::function<bool(const BatchKVCacheResource&, size_t, DecodePublicationPrepare)> on_enqueue_completed_decode;
     bool canStartDecodePublication(const BatchKVCacheResource&) const override {
         return allow_decode_preparation;
     }
     std::shared_ptr<StorageCompletionAdmission> reserveDecodePublication(size_t bytes) override {
         EXPECT_GT(bytes, 0u);
         ++decode_reservations;
-        return {};
+        last_reserved_bytes = bytes;
+        return next_decode_admission;
+    }
+    bool enqueueCompletedDecode(const BatchKVCacheResource& resource, size_t computed_end,
+                                DecodePublicationPrepare prepare_source) override {
+        if (on_enqueue_completed_decode) {
+            return on_enqueue_completed_decode(resource, computed_end, std::move(prepare_source));
+        }
+        return StorageBackend::enqueueCompletedDecode(resource, computed_end, std::move(prepare_source));
     }
 
     void blockMatches() {
@@ -522,6 +533,9 @@ protected:
         cache_manager_ = std::make_shared<KVCacheManager>(config, false, nullptr, settings, parallel,
                                                          RuntimeConfig{}, speculation, pd);
         ASSERT_TRUE(cache_manager_->init());
+        cache_manager_->stopFrozenTaskRecovery();
+        cache_manager_->stopMissingCleanup();
+        cache_manager_->stopMetricsReporter();
         backend_ = std::make_shared<StreamReadStorageBackend>();
         backend_->is_decode_backend = role == RoleType::DECODE;
         cache_manager_->coordinator_manager_->block_tree_cache_.reset();
@@ -812,6 +826,223 @@ TEST_F(PublicationCallPointTest, DSparkRemoteRejectionKeepsOriginalOpaqueLocalIn
             }
         }, [&] { cleanup(); TearDown(); });
     }
+}
+
+TEST_F(PublicationCallPointTest, DSparkDeferSkipsNoNewCheckpointAndReleasesNonReusableImmediately) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    test::withDecodePublicationStartup([&] {
+        // 1) prefillComputedEnd() already covers aligned checkpoint -> skip before reserving.
+        prepare(true);
+        ASSERT_FALSE(HasFatalFailure());
+        cache_manager_->initDSparkPublicationHandoff();
+        {
+            auto& resource = stream_->streamCacheResource();
+            auto& kv = resource.kvCacheMutable();
+            kv.dspark_decode_publication_unit = 256;
+            finish(true, false);
+            ASSERT_FALSE(HasFatalFailure());
+            kv.recordPrefillComputedEnd(256);
+            kv.dspark_release_computed_end = 257;
+            backend_->allow_decode_preparation = true;
+            EXPECT_EQ(stream_->moveToNext(), StreamState::FINISHED);
+            EXPECT_EQ(backend_->decode_reservations, 0u);
+            EXPECT_EQ(backend_->writeCalls(), 0u);
+            EXPECT_TRUE(resource.isResourceReleased());
+        }
+        cleanup();
+
+        // 2) Mixed reusable (csa_kv) and non-reusable (swa_kv with enable_prefix_reuse=false):
+        // rollback on enqueue failure preserves free(), and enqueue success charges only reusable
+        // bytes and releases non-reusable blocks immediately before prepare_source runs.
+        ModelConfig model;
+        model.model_type = "deepseek_v41";
+        model.num_layers = 2;
+        model.max_seq_len = 2048;
+        model.vocab_size = 1000;
+        model.special_tokens.eos_token_id = 999;
+        model.data_type = DataType::TYPE_BF16;
+        model.attn_config.head_num = model.attn_config.kv_head_num = 1;
+        model.attn_config.size_per_head = 512;
+        model.attn_config.use_mla = true;
+        model.attn_config.tokens_per_block = 256;
+        model.attn_config.kernel_tokens_per_block = 128;
+        model.attn_config.sliding_window = 128;
+        model.hybrid_attention_config.hybrid_attention_types.assign(2, HybridAttentionType::NONE);
+        model.cache_key_hash_seed = 0x4453563431494631LL;
+        auto full = test::makeDsv4Desc("csa_kv", "compressed_kv", 288, DataType::TYPE_UINT8, 2);
+        full.block_stride_bytes_alignment = 4608;
+        auto swa_nonreuse = test::makeDsv4Desc("swa_kv", "sliding_window_kv", 528, DataType::TYPE_UINT8);
+        swa_nonreuse.block_stride_bytes_alignment = 16896;
+        swa_nonreuse.reuse->enable_prefix_reuse = false;
+        model.kv_cache_spec_descs = {{full}, {swa_nonreuse}};
+        SpeculativeExecutionConfig speculation;
+        speculation.type = SP_TYPE_DSPARK;
+        speculation.gen_num_per_cycle = 5;
+        ParallelismConfig parallel;
+        parallel.role_type = RoleType::DECODE;
+        parallel.prefill_cp_config.prefill_cp_size = 1;
+        KVCacheConfig settings;
+        auto config = CacheConfigCreator::createConfig(model, parallel, settings, speculation, nullptr);
+        config.finalizeBlockNums(8, RuntimeConfig{});
+        ASSERT_TRUE(config.topology().group("csa_kv").policy.enable_prefix_reuse);
+        ASSERT_FALSE(config.topology().group("swa_kv").policy.enable_prefix_reuse);
+        kmonitor::MetricsTags tags;
+        auto reporter = std::make_shared<kmonitor::MetricsReporter>("", "", tags);
+        auto* op_metrics = reporter->getMetricsGroup<RtpLLMCacheOperationMetrics>();
+        ASSERT_NE(op_metrics, nullptr);
+        ASSERT_NE(op_metrics->free_qps_metric, nullptr);
+        auto expect_free_qps = [&](double expected) {
+            auto* series = op_metrics->free_qps_metric->DeclareMetric(&tags);
+            ASSERT_NE(series, nullptr);
+            kmonitor::MetricsRecord record(nullptr, nullptr, 0);
+            series->Snapshot(&record, 1000);
+            EXPECT_TRUE(op_metrics->free_qps_metric->UndeclareMetric(series));
+            ASSERT_EQ(record.Values().size(), 1u);
+            EXPECT_DOUBLE_EQ(std::stod(record.Values().front()->Value()), expected);
+        };
+        cache_manager_ = std::make_shared<KVCacheManager>(config, false, reporter, settings, parallel,
+                                                          RuntimeConfig{}, speculation, PDSepConfig{});
+        ASSERT_TRUE(cache_manager_->init());
+        cache_manager_->stopFrozenTaskRecovery();
+        cache_manager_->stopMissingCleanup();
+        cache_manager_->stopMetricsReporter();
+        cache_manager_->initDSparkPublicationHandoff();
+        backend_ = std::make_shared<StreamReadStorageBackend>();
+        backend_->is_decode_backend = true;
+        backend_->allow_decode_preparation = true;
+        backend_->next_decode_admission = std::make_shared<StorageCompletionAdmission>();
+        cache_manager_->coordinator_manager_->block_tree_cache_.reset();
+        cache_manager_->block_tree_cache_.reset();
+        settings.enable_remote_cache = true;
+        auto cache = createBlockTreeCache(config, settings, cache_manager_->coordinator_manager_, parallel, backend_);
+        ASSERT_NE(cache, nullptr);
+        cache_manager_->block_tree_cache_ = cache;
+        cache_manager_->coordinator_manager_->attachBlockTreeCache(cache);
+
+        const auto& tags_list = cache_manager_->cacheConfig().groupTags();
+        const auto& pools = cache_manager_->coordinator_manager_->groupBlockPools();
+        const size_t full_idx = static_cast<size_t>(std::find(tags_list.begin(), tags_list.end(), "csa_kv") - tags_list.begin());
+        const size_t swa_idx = static_cast<size_t>(std::find(tags_list.begin(), tags_list.end(), "swa_kv") - tags_list.begin());
+        ASSERT_LT(full_idx, pools.size());
+        ASSERT_LT(swa_idx, pools.size());
+
+        enum class EnqueueMode {
+            Reject,
+            Throw,
+            AcceptedThenDiscarded,
+            DeferPrepare,
+            PrepareBeforeImmediateRelease,
+        };
+        auto run_case = [&](EnqueueMode mode) {
+            SCOPED_TRACE(static_cast<int>(mode));
+            ASSERT_NO_FATAL_FAILURE(expect_free_qps(0.0));
+            ResourceContext context;
+            context.cache_manager = cache_manager_;
+            context.role_type = RoleType::DECODE;
+            context.reuse_cache = true;
+            context.enable_device_cache = false;
+            auto input = std::make_shared<GenerateInput>();
+            input->input_ids = torch::ones({255}, torch::kInt32);
+            input->generate_config = std::make_shared<GenerateConfig>();
+            input->generate_config->num_return_sequences = 1;
+            input->generate_config->max_new_tokens = 3;
+            stream_ = std::make_shared<NormalGenerateStream>(input, model, RuntimeConfig{}, context, nullptr);
+            stream_->generate_status_->status = StreamState::RUNNING;
+            observations_ = std::make_shared<PublicationObservations>();
+            auto& resource = stream_->streamCacheResource();
+            ASSERT_TRUE(resource.initKVBlock().ok());
+            ASSERT_TRUE(resource.waitForAllocatorLoad().ok());
+            finish(true, false);
+            ASSERT_FALSE(HasFatalFailure());
+            auto& kv = resource.kvCacheMutable();
+            kv.dspark_decode_publication_unit = 256;
+            kv.dspark_release_computed_end = 257;
+            const size_t full_blocks = kv.blocks(0, "csa_kv").size();
+            ASSERT_EQ(full_blocks, 2u);
+            ASSERT_GT(kv.blocks(0, "swa_kv").size(), 0u);
+
+            StorageBackend::DecodePublicationPrepare pending_prepare;
+            std::shared_ptr<const BatchKVCacheResource> prepared_inline;
+            backend_->on_enqueue_completed_decode = [&](const BatchKVCacheResource&, size_t,
+                                                        StorageBackend::DecodePublicationPrepare prepare_fn) {
+                switch (mode) {
+                case EnqueueMode::Reject:
+                    return false;
+                case EnqueueMode::Throw:
+                    throw std::runtime_error("simulated enqueue failure");
+                case EnqueueMode::AcceptedThenDiscarded:
+                    pending_prepare = std::move(prepare_fn);
+                    return true;
+                case EnqueueMode::DeferPrepare:
+                    pending_prepare = std::move(prepare_fn);
+                    return true;
+                case EnqueueMode::PrepareBeforeImmediateRelease:
+                    prepared_inline = prepare_fn();
+                    expect_free_qps(0.0);
+                    return true;
+                }
+                return false;
+            };
+            EXPECT_EQ(stream_->moveToNext(), StreamState::FINISHED);
+            ASSERT_FALSE(HasFatalFailure());
+            EXPECT_TRUE(resource.isResourceReleased());
+            EXPECT_EQ(backend_->last_reserved_bytes, full_blocks * pools[full_idx]->blockSizeBytes());
+            if (mode == EnqueueMode::Reject || mode == EnqueueMode::Throw) {
+                EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REQUEST), 0u);
+                EXPECT_EQ(pools[swa_idx]->referencedBlocksNum(DeviceBlockRefType::REQUEST), 0u);
+                EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
+                ASSERT_NO_FATAL_FAILURE(expect_free_qps(1.0));
+            } else if (mode == EnqueueMode::AcceptedThenDiscarded) {
+                // Non-reusable SWA blocks were released immediately; FULL blocks stay held until callback is discarded.
+                EXPECT_EQ(pools[swa_idx]->referencedBlocksNum(DeviceBlockRefType::REQUEST), 0u);
+                EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REQUEST), full_blocks);
+                EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
+                ASSERT_NO_FATAL_FAILURE(expect_free_qps(0.0));
+                pending_prepare = {};
+                EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REQUEST), 0u);
+                EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
+                ASSERT_NO_FATAL_FAILURE(expect_free_qps(1.0));
+            } else if (mode == EnqueueMode::DeferPrepare) {
+                // Non-reusable SWA blocks were released immediately; FULL blocks await prepare_source.
+                EXPECT_EQ(pools[swa_idx]->referencedBlocksNum(DeviceBlockRefType::REQUEST), 0u);
+                EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REQUEST), full_blocks);
+                ASSERT_NO_FATAL_FAILURE(expect_free_qps(0.0));
+                ASSERT_TRUE(pending_prepare);
+                auto prepared = pending_prepare();
+                ASSERT_NE(prepared, nullptr);
+                ASSERT_NE(prepared->decode_endpoint, nullptr);
+                EXPECT_EQ(prepared->decode_endpoint->end, 256u);
+                EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REQUEST), 0u);
+                EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 1u);
+                ASSERT_NO_FATAL_FAILURE(expect_free_qps(1.0));
+                prepared.reset();
+                pending_prepare = {};
+                EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
+                ASSERT_NO_FATAL_FAILURE(expect_free_qps(0.0));
+            } else {
+                // Prepare completed synchronously before immediate SWA release; FREE still emits once.
+                ASSERT_NE(prepared_inline, nullptr);
+                ASSERT_NE(prepared_inline->decode_endpoint, nullptr);
+                EXPECT_EQ(prepared_inline->decode_endpoint->end, 256u);
+                EXPECT_EQ(pools[swa_idx]->referencedBlocksNum(DeviceBlockRefType::REQUEST), 0u);
+                EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REQUEST), 0u);
+                EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 1u);
+                ASSERT_NO_FATAL_FAILURE(expect_free_qps(1.0));
+                prepared_inline.reset();
+                EXPECT_EQ(pools[full_idx]->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
+                ASSERT_NO_FATAL_FAILURE(expect_free_qps(0.0));
+            }
+            backend_->on_enqueue_completed_decode = {};
+            stream_.reset();
+            observations_.reset();
+        };
+
+        run_case(EnqueueMode::Reject);
+        run_case(EnqueueMode::Throw);
+        run_case(EnqueueMode::AcceptedThenDiscarded);
+        run_case(EnqueueMode::DeferPrepare);
+        run_case(EnqueueMode::PrepareBeforeImmediateRelease);
+    }, [&] { if (cache_manager_) cache_manager_->stopMetricsReporter(); cleanup(); TearDown(); });
 }
 
 TEST_F(PublicationCallPointTest, FinalSampledTokenDoesNotAddALocalCacheBlock) {

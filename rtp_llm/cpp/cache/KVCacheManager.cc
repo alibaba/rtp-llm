@@ -268,9 +268,28 @@ struct DSparkPublicationWork {
     std::shared_ptr<KVCacheAllocationWaitState> allocation_wait_state;
     kmonitor::MetricsReporterPtr metrics_reporter;
     std::atomic<bool> owns_request_pages{false};
+    std::atomic<int64_t> free_latency_us{0};
+    std::atomic<int> pending_free_phases{1};
 
     ~DSparkPublicationWork() {
         releaseRequestPages();
+    }
+
+    void recordFreePhase(int64_t elapsed_us) noexcept {
+        free_latency_us.fetch_add(elapsed_us, std::memory_order_acq_rel);
+        if (pending_free_phases.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            const int64_t total_us = free_latency_us.load(std::memory_order_acquire);
+            try {
+                if (metrics_reporter != nullptr) {
+                    RtpLLMCacheOperationMetricsCollector collector;
+                    collector.operation_type = RtpLLMCacheOperationMetricsCollector::OpType::FREE;
+                    collector.latency_us     = total_us;
+                    metrics_reporter->report<RtpLLMCacheOperationMetrics, RtpLLMCacheOperationMetricsCollector>(nullptr, &collector);
+                }
+            } catch (...) {
+                // Metrics must not interfere with retiring the detached references.
+            }
+        }
     }
 
     void releaseRequestPages() noexcept {
@@ -283,11 +302,8 @@ struct DSparkPublicationWork {
         if (capacity_grew) {
             notifyAllocationChangeState(allocation_wait_state);
         }
-        try {
-            reportCacheOperation(metrics_reporter, RtpLLMCacheOperationMetricsCollector::OpType::FREE, begin_time_us);
-        } catch (...) {
-            // Metrics must not interfere with retiring the detached references.
-        }
+        const int64_t elapsed_us = metrics_reporter == nullptr ? 0 : (currentTimeUs() - begin_time_us);
+        recordFreePhase(elapsed_us);
     }
 };
 
@@ -1163,25 +1179,39 @@ bool KVCacheManager::tryDeferDSparkPublication(const FreeInfo& free_info, bool a
         || source.dspark_release_provenance_lost) {
         return false;
     }
+    const auto aligned_end = computed_end / unit * unit;
+    if (const auto& handoff = source.prefillComputedEnd();
+        handoff && *handoff >= 0 && static_cast<size_t>(*handoff) <= computed_end
+        && aligned_end <= static_cast<size_t>(*handoff)) {
+        return false;
+    }
     const auto backend = block_tree_cache_->storageBackend();
     if (!backend || !backend->canStartDecodePublication(source)) return false;
 
-    // Charge all still-owned slots, including draft pages and holes, without
-    // walking any page IDs. The same budget applies in the storage queue.
+    // Charge only prefix-reusable pools retained for publication planning;
+    // release non-reusable pools (e.g., decoder_swa_kv) immediately once queued.
     size_t queued_bytes = 0;
     const auto& tags = config_.groupTags();
     const auto& pools = coordinator_manager_->groupBlockPools();
     auto work = std::make_shared<DSparkPublicationWork>();
     work->rows.reserve(tags.size());
+    std::vector<size_t> non_reusable_groups;
+    non_reusable_groups.reserve(tags.size());
     for (size_t group = 0; group < tags.size(); ++group) {
-        // Resolve tags before detaching. The row owners move with the resource
-        // and cleanup can use these rows without allocating.
+        const auto& spec = config_.topology().group(tags[group]);
         const auto& row = source.blocks(0, tags[group]);
+        if (!spec.policy.enable_prefix_reuse) {
+            if (!row.empty()) {
+                non_reusable_groups.push_back(group);
+            }
+            continue;
+        }
         work->rows.push_back({pools[group], &row});
         const auto bytes = pools[group]->blockSizeBytes();
         if (bytes && row.size() > (std::numeric_limits<size_t>::max() - queued_bytes) / bytes) return false;
         queued_bytes += row.size() * bytes;
     }
+    if (work->rows.empty()) return false;
     work->admission = backend->reserveDecodePublication(queued_bytes);
     if (!work->admission) {
         RTP_LLM_LOG_DEBUG("DTOP_GPU preparation admission=rejected queued_bytes=%zu", queued_bytes);
@@ -1200,10 +1230,29 @@ bool KVCacheManager::tryDeferDSparkPublication(const FreeInfo& free_info, bool a
     work->metrics_reporter = metrics_reporter_;
 
     auto& detached = *work->resource;
-    source.swap(detached);
+    struct ImmediateRow {
+        size_t group;
+        BlockIds* detached_ids;
+        BlockIds extracted;
+    };
+    std::vector<ImmediateRow> immediate_rows;
+    immediate_rows.reserve(non_reusable_groups.size());
+    for (size_t group : non_reusable_groups) {
+        auto& src_ids = source.cacheResource(0).mutableBlockIds(tags[group]);
+        immediate_rows.push_back({group, &src_ids, BlockIds(src_ids.kernelBlocksPerKvBlock())});
+    }
+    work->pending_free_phases.store(immediate_rows.empty() ? 1 : 2, std::memory_order_relaxed);
     work->owns_request_pages.store(true);
+    source.swap(detached);
+    for (auto& imm : immediate_rows) {
+        std::swap(*imm.detached_ids, imm.extracted);
+    }
     block_tree_cache_detail::ScopeRollback restore([&] {
         work->owns_request_pages.store(false);
+        work->pending_free_phases.store(0, std::memory_order_relaxed);
+        for (auto& imm : immediate_rows) {
+            std::swap(*imm.detached_ids, imm.extracted);
+        }
         source.swap(detached);
     });
     const bool queued = backend->enqueueCompletedDecode(
@@ -1236,6 +1285,18 @@ bool KVCacheManager::tryDeferDSparkPublication(const FreeInfo& free_info, bool a
             return work->resource;
         });
     if (queued) restore.dismiss();
+    if (queued && !immediate_rows.empty()) {
+        const int64_t begin_time_us = metrics_reporter_ == nullptr ? 0 : currentTimeUs();
+        bool capacity_grew = false;
+        for (const auto& imm : immediate_rows) {
+            capacity_grew |= pools[imm.group]->releaseDeferredRequestReferences(imm.extracted.blocks());
+        }
+        if (capacity_grew) {
+            notifyAllocationChangeState(allocation_wait_state_);
+        }
+        const int64_t elapsed_us = metrics_reporter_ == nullptr ? 0 : (currentTimeUs() - begin_time_us);
+        work->recordFreePhase(elapsed_us);
+    }
     return queued;
 }
 
