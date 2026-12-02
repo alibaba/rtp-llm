@@ -1439,7 +1439,8 @@ TEST_F(MtpExecutorTest, LinearReplayAsyncDispatchPreservesAcceptedWindowAndPageT
     accepted.accept_tokens_cpu = accepted.accept_tokens.to(torch::kCPU, true);
     accepted.transfer_done_event->record(cuda_graph::graphGetCurrentStream());
     MergedOutput draft_output;
-    draft_output.sampler_output.token_ids       = torch::tensor({3}, cuda_i32).reshape({1, 1});
+    // Match the token indices returned by the sharded top-1 draft sampler.
+    draft_output.sampler_output.token_ids       = torch::tensor({3}, cuda_i32.dtype(torch::kInt64)).reshape({1, 1});
     draft_output.sampler_output.all_probs       = torch::ones({1, 4}, table.options().dtype(torch::kFloat32));
     draft_output.model_output.all_hidden_states = torch::zeros({4, 2}, draft_output.sampler_output.all_probs.options());
     auto ready                                  = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
@@ -1480,6 +1481,10 @@ TEST_F(MtpExecutorTest, LinearReplayAsyncDispatchPreservesAcceptedWindowAndPageT
                         .ok());
     }
 
+    const auto proposal = stream->getMtpAsyncDeviceState().propose_tokens_gpu;
+    ASSERT_TRUE(proposal.defined());
+    EXPECT_EQ(proposal.scalar_type(), torch::kInt32);
+    EXPECT_EQ(proposal.item<int32_t>(), 3);
     EXPECT_FALSE(stream->getNextPositionIdsGpu().defined());
     auto next_round = stream->prepareLinearReplayRound();
     ASSERT_TRUE(next_round.ok());
