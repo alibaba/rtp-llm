@@ -2,6 +2,7 @@ import asyncio
 import itertools
 import json
 import logging
+from copy import copy
 from functools import partial
 from typing import Any, AsyncGenerator, Callable, Dict, List, Optional
 
@@ -67,6 +68,7 @@ def _positive_int_or_none(value: Optional[int]) -> Optional[int]:
 
 
 class OpenaiEndpoint(object):
+    default_generate_config: Optional[GenerateConfig] = None
     def __init__(
         self,
         model_config: ModelConfig,
@@ -74,7 +76,9 @@ class OpenaiEndpoint(object):
         vit_config: VitConfig,
         tokenizer: BaseTokenizer,
         backend_rpc_server_visitor: BackendRPCServerVisitor,
+        default_generate_config: Optional[GenerateConfig] = None,
     ):
+        self.default_generate_config = default_generate_config
         # Get values from model_config
         self.generate_env_config = model_config.generate_env_config
         self.max_seq_len = model_config.max_seq_len
@@ -176,6 +180,20 @@ class OpenaiEndpoint(object):
             f"stop_words_id_list [{self.stop_words_id_list}]"
         )
 
+    def _response_renderer(self, renderer, config: GenerateConfig):
+        if config.eos_token_id is None:
+            return renderer
+        # Streaming trimming and finish reasons must use the same stop IDs as
+        # the backend. The shared renderer is used by concurrent requests.
+        local = copy(renderer)
+        local.stop_words_id_list = config.stop_words_list
+        local.stop_words_str_list = config.stop_words_str
+        local.extra_stop_word_ids_list = []
+        local.extra_stop_words = []
+        if config.ignore_eos:
+            local.eos_token_id = -1
+        return local
+
     async def list_models(self):
         model_card = ModelCard(id=self.model_name)
         return ModelList(data=[model_card])
@@ -251,11 +269,25 @@ class OpenaiEndpoint(object):
     ) -> GenerateConfig:
         # TODO(wangyin): implement this
         renderer = renderer or self.chat_renderer
-        config = (
-            request.extra_configs.model_copy(deep=True)
-            if request.extra_configs is not None
-            else GenerateConfig()
-        )
+        defaults = self.default_generate_config
+        extra = request.extra_configs
+        if defaults is None or not defaults.model_fields_set:
+            config = extra.model_copy(deep=True) if extra is not None else GenerateConfig()
+        elif extra is None:
+            config = defaults.model_copy(deep=True)
+        else:
+            values = defaults.model_dump(exclude_unset=True)
+            values.update(extra.model_dump(exclude_unset=True))
+            config = GenerateConfig.model_validate(values)
+        # OpenAI schema defaults still apply when neither the checkpoint nor an
+        # explicit nested option supplied this field.
+        for key in ("temperature", "top_p", "top_k", "do_sample",
+                    "eos_token_id", "bos_token_id", "pad_token_id"):
+            value = getattr(request, key)
+            if value is not None and (
+                key in request.model_fields_set or key not in config.model_fields_set
+            ):
+                setattr(config, key, value)
         if request.extra_configs is not None and (
             config.response_format is not None
             or GrammarConstraint.collect_from_config(config)
@@ -272,12 +304,6 @@ class OpenaiEndpoint(object):
             config.trace_id = request.trace_id
         if request.stream == True:
             config.is_streaming = True
-        if request.temperature != None:
-            config.temperature = request.temperature
-        if request.top_p != None:
-            config.top_p = request.top_p
-        if request.top_k != None:
-            config.top_k = request.top_k
         if request.n != None:
             config.num_return_sequences = request.n
         request_stop_words_list = request.stop if request.stop != None else []
@@ -302,6 +328,8 @@ class OpenaiEndpoint(object):
             + self._tokenize_request_stop_words(request_stop_words_list)
             + config.stop_words_list
         )
+        if config.eos_token_id is not None:
+            config.apply_eos_stops(self.eos_token_id, self.tokenizer)
         if request.chat_id != None:
             config.chat_id = request.chat_id
         if request.seed != None:
@@ -349,6 +377,7 @@ class OpenaiEndpoint(object):
 
         if (
             request.extra_configs
+            and "max_thinking_tokens" in request.extra_configs.model_fields_set
             and request.extra_configs.max_thinking_tokens is not None
             and isinstance(request.extra_configs.max_thinking_tokens, int)
         ):
@@ -651,8 +680,8 @@ class OpenaiEndpoint(object):
             tokenizer_info=str(self.tokenizer),
             max_seq_len=self.max_seq_len,
             eos_token_id=self.eos_token_id,
-            stop_word_ids_list=self.stop_words_id_list,
-            stop_words_list=self.stop_words_str_list,
+            stop_word_ids_list=gen_config.stop_words_list,
+            stop_words_list=gen_config.stop_words_str,
             renderer_info=renderer.get_renderer_info(),
             generate_config=gen_config,
         )
@@ -789,6 +818,7 @@ class OpenaiEndpoint(object):
             except (TypeError, ValueError):
                 pass
 
+        renderer = self._response_renderer(renderer, generate_config)
         choice_generator = renderer.generate_choice(
             request_id,
             rendered_input.input_ids,
@@ -857,6 +887,8 @@ class OpenaiEndpoint(object):
         renderer = (
             self.template_renderer if chat_request.user_template else self.chat_renderer
         )
+
+        renderer = self._response_renderer(renderer, generate_config)
 
         async def _single_output_gen(out):
             yield out

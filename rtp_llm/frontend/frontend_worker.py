@@ -21,7 +21,7 @@ from rtp_llm.server.misc import format_exception
 from rtp_llm.config.generate_config import GenerateConfig
 from rtp_llm.distribute.distributed_server import get_dp_rpc_addresses
 from rtp_llm.frontend.tokenizer_factory.tokenizer_factory import TokenizerFactory
-from rtp_llm.ops import ParallelismConfig, SpecialTokens, VitSeparation
+from rtp_llm.ops import ParallelismConfig, SpecialTokens, TaskType, VitSeparation
 from rtp_llm.pipeline.pipeline import Pipeline
 from rtp_llm.structure.request_extractor import Request, RequestExtractor
 from rtp_llm.utils.base_model_datatypes import (
@@ -71,6 +71,8 @@ class TokenizerEncodeResponse(BaseModel):
 
 
 class FrontendWorker:
+    default_generate_config = GenerateConfig()
+
     def __init__(
         self,
         py_env_configs,
@@ -78,6 +80,10 @@ class FrontendWorker:
         special_tokens,
     ) -> None:
         logging.info("starting frontend worker")
+        if model_config.task_type == TaskType.LANGUAGE_MODEL:
+            self.default_generate_config = GenerateConfig.frontend_defaults(
+                model_config.ckpt_path, py_env_configs.generate_env_config.generation_config_path
+            )
 
         self.tokenizer = TokenizerFactory.create(
             model_config.ckpt_path, model_config.tokenizer_path, model_config.model_type
@@ -147,6 +153,10 @@ class FrontendWorker:
         *,
         request_ids: Optional[List[int]] = None,
     ) -> BatchPipelineResponse:
+        generate_config = {
+            **self.default_generate_config.model_dump(exclude_unset=True),
+            **(generate_config or {}),
+        }
         responses = await self.pipeline.batch_infer(
             prompts=prompts,
             base_request_id=request_id,
@@ -213,8 +223,7 @@ class FrontendWorker:
         return BatchPipelineResponse(response_batch=pipeline_responses)
 
     def inference(self, **kwargs: Any) -> CompleteResponseAsyncGenerator:
-        default_generate_config = GenerateConfig()
-        request_extractor = RequestExtractor(default_generate_config)
+        request_extractor = RequestExtractor(self.default_generate_config)
         request, kwargs = request_extractor.extract_request(kwargs)
 
         if request.is_streaming is False and request.incremental:

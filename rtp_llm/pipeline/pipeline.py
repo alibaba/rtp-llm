@@ -132,11 +132,12 @@ class Pipeline(object):
             config = GenerateConfig.create_generate_config(generate_config, **kwargs)
         else:
             # 认为是从frontend_worker传递进来的，不需要再处理一遍
-            config = generate_config
+            config = generate_config.model_copy(deep=True)
         config.add_special_tokens(special_tokens)
         config.convert_select_tokens(vocab_size, tokenizer)
         config.add_thinking_params(tokenizer, generate_env_config)
         config.add_stop_ids_from_str(tokenizer)
+        config.apply_eos_stops(special_tokens.eos_token_id, tokenizer)
         return config
 
     def __call__(

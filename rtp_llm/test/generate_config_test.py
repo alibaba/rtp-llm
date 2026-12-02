@@ -1,5 +1,8 @@
 import copy
+import json
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Union
 from unittest import TestCase, main
@@ -60,6 +63,34 @@ class GenerateConfigTest(TestCase):
             "top_p": 0.5,
             "max_new_tokens": 20,
         }
+
+    def test_frontend_checkpoint_defaults_and_eos(self):
+        with TemporaryDirectory() as directory:
+            self.assertIsNone(GenerateConfig.frontend_defaults(directory).eos_token_id)
+            path = Path(directory) / "generation_config.json"
+            path.write_text(json.dumps({
+                "temperature": 0.6, "eos_token_id": [2, 3],
+                "max_new_tokens": None, "transformers_version": "unused",
+            }))
+            defaults = GenerateConfig.frontend_defaults(directory)
+        self.assertEqual(defaults.temperature, 0.6)
+        self.assertNotIn("max_new_tokens", defaults.model_fields_set)
+        class Tokenizer:
+            def __len__(self):
+                return 10
+            def decode(self, ids):
+                return str(ids)
+        for selected, ignored, expected in (([2, 3], False, [[2], [3]]),
+                                           (3, False, [[3]]), ([2, 3], True, [])):
+            with self.subTest(selected=selected, ignore_eos=ignored):
+                config = defaults.model_copy(deep=True)
+                config.eos_token_id = selected
+                config.ignore_eos = ignored
+                config.stop_words_list = [[2]]
+                config.apply_eos_stops(2, Tokenizer())
+                self.assertEqual(config.stop_words_list, expected)
+                self.assertEqual(config.ignore_eos, [2] not in expected)
+        self.assertEqual(defaults.stop_words_list, [])
 
     def test_simple(self):
         special_tokens = SpecialTokens()
@@ -369,6 +400,7 @@ class OpenaiGenerateConfigTest(TestCase):
         self,
         request: ChatCompletionRequest,
         generate_env_config: Optional[GenerateEnvConfig] = None,
+        defaults: Optional[GenerateConfig] = None,
     ):
         model_config = ModelConfig()
         model_config.generate_env_config = generate_env_config or GenerateEnvConfig()
@@ -381,12 +413,29 @@ class OpenaiGenerateConfigTest(TestCase):
 
         openai_endpoint = OpenaiEndpoint(
             model_config=model_config,
+            default_generate_config=defaults,
             misc_config=PyMiscellaneousConfig(),
             vit_config=VitConfig(),
             tokenizer=self.tokenizer,
             backend_rpc_server_visitor=None,
         )
         return openai_endpoint._extract_generation_config(request)
+
+    def test_explicit_sampling_overrides_checkpoint_defaults(self):
+        defaults = GenerateConfig(temperature=0.6, top_k=20, top_p=0.95)
+        explicit = ChatCompletionRequest(
+            messages=[], temperature=0.0, do_sample=False, top_k=0,
+            extra_configs=GenerateConfig(top_k=7, top_p=1.0),
+        )
+        config = self._extract_openai_generation_config(explicit, defaults=defaults)
+        self.assertEqual((config.temperature, config.top_k, config.top_p, config.do_sample),
+                         (0.0, 0, 1.0, False))
+        empty = ChatCompletionRequest(messages=[])
+        inherited = self._extract_openai_generation_config(empty, defaults=defaults)
+        self.assertEqual((inherited.temperature, inherited.top_k, inherited.top_p),
+                         (0.6, 20, 0.95))
+        legacy = self._extract_openai_generation_config(empty)
+        self.assertEqual((legacy.temperature, legacy.top_k, legacy.top_p), (0.7, 0, 1.0))
 
     def _assert_reasoning_envelope_wraps_json_object(self, config: GenerateConfig):
         """in_think_mode moves the final constraint inside the reasoning tag."""

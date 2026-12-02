@@ -179,6 +179,10 @@ class ChatCompletionRequest(BaseModel):
     temperature: Optional[float] = 0.7
     top_p: Optional[float] = 1.0
     top_k: Optional[int] = None
+    do_sample: Optional[bool] = None
+    eos_token_id: Optional[Union[int, List[int]]] = None
+    bos_token_id: Optional[int] = None
+    pad_token_id: Optional[int] = None
     max_tokens: Optional[int] = None
     max_completion_tokens: Optional[int] = None
     thinking_budget: Optional[int] = None

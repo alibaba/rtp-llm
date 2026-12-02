@@ -1,8 +1,10 @@
 import copy
 import hashlib
+import json
 import logging
 import time
 from enum import IntEnum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 from pydantic import (
@@ -708,6 +710,57 @@ class GenerateConfig(BaseModel):
                 ExceptionType.ERROR_INPUT_FORMAT_ERROR,
                 f"token_id in select_tokens_id {self.select_tokens_id} should be less than vocab_size {vocab_size}, and shoud not be negative",
             )
+
+    @classmethod
+    def frontend_defaults(
+        cls, ckpt_path: str, config_dir: Optional[str] = None
+    ) -> "GenerateConfig":
+        directory = config_dir or ckpt_path
+        if not directory:
+            return cls()
+        path = Path(directory) / "generation_config.json"
+        try:
+            with path.open(encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            if config_dir:
+                raise
+            return cls()
+        if not isinstance(data, dict):
+            raise ValueError(f"{path} must contain a JSON object")
+        # HF metadata and null (unspecified) values do not override RTP defaults.
+        defaults = cls.model_validate(
+            {k: v for k, v in data.items() if k in cls.model_fields and v is not None}
+        )
+        logging.info("Loaded frontend generation defaults from %s", path.name)
+        return defaults
+
+    def apply_eos_stops(self, primary_eos: Optional[int], tokenizer) -> None:
+        if self.eos_token_id is None:
+            return
+        eos_ids = self.eos_token_id
+        if isinstance(eos_ids, int):
+            eos_ids = [eos_ids]
+        if any(token < 0 or token >= len(tokenizer) for token in eos_ids):
+            raise FtRuntimeException(
+                ExceptionType.ERROR_INPUT_FORMAT_ERROR, "EOS token ID outside tokenizer vocabulary"
+            )
+        active = [] if self.ignore_eos else eos_ids
+        # The engine has one model EOS and supports additional IDs via stop rows.
+        ignored = set(eos_ids).difference(active)
+        if primary_eos is not None and primary_eos not in active:
+            ignored.add(primary_eos)
+            self.ignore_eos = True
+        if ignored:
+            self.stop_words_list = [
+                row for row in self.stop_words_list
+                if len(row) != 1 or row[0] not in ignored
+            ]
+            ignored_text = {tokenizer.decode([token]) for token in ignored}
+            self.stop_words_str = [s for s in self.stop_words_str if s not in ignored_text]
+        for token in active:
+            if [token] not in self.stop_words_list:
+                self.stop_words_list.append([token])
 
     def add_special_tokens(self, special_tokens: Any):
         # 这里假设外部传进来的stop_word_list和stop_word_str都不包含batch维度

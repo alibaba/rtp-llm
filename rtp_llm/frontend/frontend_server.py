@@ -282,6 +282,7 @@ class FrontendServer(object):
             model_config.template_type = None
 
             self._openai_endpoint = OpenaiEndpoint(
+                default_generate_config=self._frontend_worker.default_generate_config,
                 model_config=model_config,
                 misc_config=self.py_env_configs.misc_config,
                 vit_config=self.py_env_configs.vit_config,
