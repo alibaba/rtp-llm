@@ -35,6 +35,9 @@ class Qwen4MoeLayer(GenericMoeLayer):
         from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.pure_tp_router import (
             PureTpRouterNvfp4Cutlass,
         )
+        from rtp_llm.models_py.modules.factory.linear.impl.cuda.f16_linear import (
+            CudaF16Linear,
+        )
         from rtp_llm.models_py.modules.qwen4_exp.dense_mlp import (
             Qwen4DenseMLP as DenseMLP,
         )
@@ -58,7 +61,7 @@ class Qwen4MoeLayer(GenericMoeLayer):
             and type(self.fused_moe.fused_experts) is CutlassNvfp4Executor
             and type(shared.up_proj) is Fp8Linear
             and type(shared.down_proj) is Fp8Linear
-            and type(self.shared_expert_gate) is Fp8Linear
+            and type(self.shared_expert_gate) in (Fp8Linear, CudaF16Linear)
             and tuple(shared.up_proj.weight.shape) == (1280, 2560)
             and tuple(shared.down_proj.weight.shape) == (2560, 640)
             and tuple(self.shared_expert_gate.weight.shape) == (1, 2560)
@@ -87,6 +90,7 @@ class Qwen4MoeLayer(GenericMoeLayer):
             stream = self._reused_shared_stream
         if not (
             stream is not None
+            and not torch.are_deterministic_algorithms_enabled()
             and hidden_states.is_cuda
             and hidden_states.device == stream.device
             and hidden_states.dtype == torch.bfloat16
