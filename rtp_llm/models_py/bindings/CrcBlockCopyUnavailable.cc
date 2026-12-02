@@ -20,7 +20,8 @@ size_t CrcCopyWorkspace::hostMemoryBytes() const {
     return 0;
 }
 
-CrcCopyWorkspace::CrcCopyWorkspace(int, size_t, size_t, size_t, std::shared_ptr<CrcDumpWriter>) {
+CrcCopyWorkspace::CrcCopyWorkspace(
+    int, size_t, size_t, size_t, std::shared_ptr<CrcDumpWriter>, DeviceCopyBackend, bool) {
     throw std::runtime_error("CRC block copy requires CUDA 13 x86 or ARM");
 }
 

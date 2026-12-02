@@ -3539,6 +3539,38 @@ size_t crcDeviceBytes(const BlockTreeCachePtr& cache) {
 
 }  // namespace
 
+TEST_F(BlockTreeCacheFactoryTest, ExplicitCopyBackendUsesWorkspaceWithOrWithoutCrc) {
+    if (!CrcCopyWorkspace::available())
+        GTEST_SKIP() << "requires CUDA 13";
+    const auto config = makeSingleConfig();
+    for (const auto backend : {"staged", "3d"}) {
+        for (const bool crc : {false, true}) {
+            for (const bool async : {false, true}) {
+                KVCacheConfig options;
+                options.enable_memory_cache       = true;
+                options.memory_cache_size_mb      = 1;
+                options.btc_crc_slot_count        = 1;
+                options.enable_crc                = crc;
+                options.btc_device_copy_backend   = backend;
+                options.btc_transfer_engine_async = async;
+                auto allocator                    = initAllocator<CoordinatorCacheManager>(config);
+                auto cache                        = createBlockTreeCache(config, options, allocator);
+                ASSERT_NE(cache, nullptr);
+                ASSERT_FALSE(cache->groupSets().empty());
+                const auto& group = *cache->groupSets().front();
+                EXPECT_TRUE(group.usesCopyWorkspace());
+                EXPECT_EQ(group.copyBackend(), parseDeviceCopyBackend(backend));
+                EXPECT_EQ(group.crcEnabled(), crc);
+                EXPECT_EQ(group.storageBytes(),
+                          crc ? CrcCopyWorkspace::encodedBytes(group.payloadBytes()) : group.payloadBytes());
+                EXPECT_EQ(cache->transfer_dispatcher_->per_rank_engine_->asyncEnabled(), async);
+                EXPECT_GT(crcDeviceBytes(cache), 0u);
+                EXPECT_EQ(crcDeviceBytes(cache), blockTreeTransferDeviceMemory(config, options));
+            }
+        }
+    }
+}
+
 TEST_F(BlockTreeCacheFactoryTest, TransferMemoryBudgetMatchesActualCrcServices) {
     if (!CrcCopyWorkspace::available())
         GTEST_SKIP() << "CRC requires CUDA13";

@@ -137,6 +137,8 @@ public:
     std::vector<BlockInfo>
     convertIndexToBuffer(int layer_id, BlockIdxType block, int partition_count, int partition_id) const;
 
+    const DeviceBlockPoolConfig& config() const;
+
     void* getBaseAddress() const {
         return cache_base_ptr_;
     }
@@ -165,7 +167,6 @@ private:
     void incrementRefNoLock(BlockIdxType block, size_t type);
     bool                         hasRequestRefNoLock(BlockIdxType block) const;
     bool                         isExclusiveRequestBlockNoLock(BlockIdxType block) const;
-    const DeviceBlockPoolConfig& config() const;
     // global_layer_id -> {layout_index, local_layer_id}
     std::pair<int, int> mapGlobalLayerIdToLocal(int global_layer_id) const;
     void                checkLayoutValidity(int layout_id) const;

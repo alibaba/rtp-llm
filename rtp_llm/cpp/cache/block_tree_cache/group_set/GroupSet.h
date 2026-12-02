@@ -67,6 +67,12 @@ public:
     size_t storageBytes() const {
         return storage_bytes_;
     }
+    bool usesCopyWorkspace() const {
+        return enable_crc_ || copy_backend_ != DeviceCopyBackend::Auto;
+    }
+    DeviceCopyBackend copyBackend() const {
+        return copy_backend_;
+    }
     bool crcEnabled() const {
         return enable_crc_;
     }
@@ -106,6 +112,7 @@ private:
     std::vector<std::string>                group_tags_;
     size_t                                  payload_bytes_{0};
     size_t                                  storage_bytes_{0};
+    DeviceCopyBackend                       copy_backend_{DeviceCopyBackend::Auto};
     bool                                    enable_crc_{false};
     bool                                    uses_physical_payload_geometry_{false};
 };

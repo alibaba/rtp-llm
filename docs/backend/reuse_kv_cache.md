@@ -200,3 +200,16 @@ MULTI_TASK_PROMPT is served out of L1. When configured, it automatically enables
 and `ENABLE_DEVICE_CACHE`, preserving the existing behavior.
 When a task ID is specified, the system prompt of the task_id is used to concatenate the request, and the longest matching historical request is found in the KV cache to reuse the KV cache.
 When no task ID is specified, the user's prompt is used to find the longest matching historical request in the KV cache to reuse the KV cache.
+
+### Local BTC device transfers on CUDA 13
+
+Select the copy implementation at startup with `BTC_DEVICE_COPY_BACKEND` (CLI `--btc_device_copy_backend`). The default `auto` preserves the branch's existing routing. Explicit backends use the configured transfer workers and CRC workspace slots in both directions.
+
+| BTC_DEVICE_COPY_BACKEND | ENABLE_CRC | Payload transfer | HOST/DISK record |
+|---|---|---|---|
+| `3d` | `1` | Batched 3D DMA | Payload, alignment padding and CRC32C footer |
+| `3d` | `0` | Batched 3D DMA | Payload only |
+| `staged` | `1` | Existing gather/scatter and staging copy | Payload, alignment padding and CRC32C footer |
+| `staged` | `0` | Same staged payload route with checksum disabled | Payload only |
+
+With 3D + CRC the GPU checks the device source on eviction and the device destination on load. A successful completion covers the payload transfer and the checksum. For persistent cache reuse, use the same checksum setting that wrote the records.

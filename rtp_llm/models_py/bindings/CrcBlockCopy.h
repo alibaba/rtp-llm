@@ -13,12 +13,19 @@
 namespace rtp_llm {
 
 class CrcDumpWriter;
+enum class DeviceCopyBackend {
+    Auto,
+    Staged,
+    Copy3D
+};
 using CrcCopyMetadata = std::map<std::string, std::string>;
 
 struct CrcCopyTile {
     void*  device{nullptr};
     size_t offset{0};
     size_t bytes{0};
+    // Equal non-null tags identify tiles in the same device allocation for pitched DMA.
+    const void* allocation{nullptr};
 };
 
 struct CrcCopyItem {
@@ -97,7 +104,9 @@ public:
                      size_t                         max_items,
                      size_t                         max_payload_bytes,
                      size_t                         max_tiles,
-                     std::shared_ptr<CrcDumpWriter> dump_writer = nullptr);
+                     std::shared_ptr<CrcDumpWriter> dump_writer = nullptr,
+                     DeviceCopyBackend              backend     = DeviceCopyBackend::Auto,
+                     bool                           checksum    = true);
     ~CrcCopyWorkspace();
     CrcCopyWorkspace(const CrcCopyWorkspace&)            = delete;
     CrcCopyWorkspace& operator=(const CrcCopyWorkspace&) = delete;

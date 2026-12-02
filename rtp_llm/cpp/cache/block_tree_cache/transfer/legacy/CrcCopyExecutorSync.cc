@@ -67,7 +67,7 @@ TransferResult CrcCopyExecutor::copy(const std::vector<HostBufferView>&  hosts,
     items.reserve(hosts.size());
     for (size_t i = 0; i < hosts.size(); ++i) {
         const auto& group = groups_.at(groups[i]);
-        if (!group->crcEnabled() || (descriptors[i].source_tier == Tier::DEVICE) != store
+        if (!group->usesCopyWorkspace() || (descriptors[i].source_tier == Tier::DEVICE) != store
             || !validCopyBuffers(hosts[i], descriptors[i], *group))
             return rejectedWithoutIo();
         items.push_back(makeItem(hosts[i], descriptors[i], group));

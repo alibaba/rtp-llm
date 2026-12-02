@@ -89,6 +89,7 @@ void GroupSet::initialize(size_t                               group_set_id,
     topology_      = std::move(topology);
     group_tags_    = std::move(group_tags);
     payload_bytes_ = physical_payload_bytes;
+    copy_backend_  = backing_layout.copy_backend;
     enable_crc_    = backing_layout.crc_enabled;
     storage_bytes_ = backing_layout.storage_bytes == 0 ? physical_payload_bytes : backing_layout.storage_bytes;
 }

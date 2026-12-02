@@ -91,10 +91,21 @@ private:
         std::optional<Operation> operation;
     };
     // Construct metadata from the caller's resolved descriptor and GroupSet owner.
-    static CrcCopyItem makeItem(const HostBufferView&     host,
-                                const TransferDescriptor& descriptor,
-                                const GroupSetPtr&        group,
-                                bool                      borrow_descriptor = false);
+    // Precompute regular 3D regions once for each physical GroupSet.
+    struct DeviceHostCopyTemplate {
+        size_t member_index;
+        void*  device_base;
+        size_t host_offset;
+        size_t width_bytes;
+        size_t layer_count;
+        size_t device_pitch;
+    };
+    static std::vector<DeviceHostCopyTemplate> initializeCopy3DTemplates(const GroupSet& group);
+
+    CrcCopyItem makeItem(const HostBufferView&     host,
+                         const TransferDescriptor& descriptor,
+                         const GroupSetPtr&        group,
+                         bool                      borrow_descriptor = false);
     // TODO(legacy removal): remove this synchronous slot execution helper.
     TransferResult
     execute(int device, const std::vector<CrcCopyItem>& items, CrcCopyDirection direction, DescriptorView descriptors);
@@ -109,6 +120,7 @@ private:
     const CrcCopyDirection                 direction_;
     std::map<int, std::vector<Slot>>       slots_;
     std::map<const GroupSet*, GroupSetPtr> groups_;
+    std::map<const GroupSet*, std::vector<DeviceHostCopyTemplate>> templates_;
     // TODO(legacy removal): remove mutex_/cv_; only legacy workers use them.
     std::mutex              mutex_;
     std::condition_variable cv_;

@@ -191,6 +191,7 @@ struct KVCacheConfig {
     int64_t disk_cache_staging_block_count                  = 128;
     int64_t memory_cache_max_descriptors_per_transfer_batch = 32;
     // Prefer WorkLoop for supported final layouts; legal legacy layouts fall back at creation.
+    std::string btc_device_copy_backend   = "auto";
     bool btc_transfer_engine_async = true;
     // Slots per device in each WorkLoop's private async CRC service.
     int64_t btc_crc_slot_count                 = 8;

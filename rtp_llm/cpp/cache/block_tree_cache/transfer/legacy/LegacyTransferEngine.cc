@@ -17,7 +17,7 @@ LegacyTransferEngine::LegacyTransferEngine(std::vector<GroupSetPtr> groups,
     group_sets_(std::move(groups)) {
     std::shared_ptr<CrcCopyExecutor> load_crc_executor, evict_crc_executor;
     if (std::any_of(group_sets_.begin(), group_sets_.end(), [enable_disk_cache](const GroupSetPtr& group) {
-            return group->crcEnabled() && !group->devicePools().empty()
+            return group->usesCopyWorkspace() && !group->devicePools().empty()
                    && (group->hostPool() || (enable_disk_cache && group->diskPool()));
         })) {
         const auto crc_groups = crcTransferGroups(group_sets_, enable_disk_cache);

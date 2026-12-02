@@ -273,6 +273,54 @@ protected:
     std::vector<CrcCopyFailure> failures_;
 };
 
+TEST_F(CrcBatchTest, CopyBackendAndChecksumAreIndependentInBothDirections) {
+    for (auto backend : {DeviceCopyBackend::Staged, DeviceCopyBackend::Copy3D}) {
+        for (bool checksum : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "backend=" << int(backend) << " checksum=" << checksum);
+            Block            block(769);
+            CrcCopyWorkspace copy(0, 1, block.bytes, 4, nullptr, backend, checksum);
+            auto             item = block.item();
+            // Chronologically ordered host rows come from permuted, pitched device tiles.
+            item.tiles          = {{block.device, 0, 192, block.device},
+                                   {block.device + 384, 192, 192, block.device},
+                                   {block.device + 192, 384, 192, block.device},
+                                   {block.device + 576, 576, 193, block.device}};
+            item.capacity_bytes = checksum ? block.encoded : block.bytes;
+            std::vector<uint8_t> expected;
+            for (const auto& tile : item.tiles) {
+                const auto off = static_cast<uint8_t*>(tile.device) - block.device;
+                expected.insert(
+                    expected.end(), block.expected.begin() + off, block.expected.begin() + off + tile.bytes);
+            }
+            std::vector<CrcCopyFailure> failures;
+            cudaCheck(cudaDeviceSynchronize());
+            ASSERT_EQ(copy.trySubmit({item}, CrcCopyDirection::EVICT), CrcCopyState::PENDING);
+            while (copy.poll() == CrcCopyState::PENDING)
+                std::this_thread::yield();
+            ASSERT_EQ(copy.finish(), CrcCopyState::OK);
+            EXPECT_TRUE(std::equal(expected.begin(), expected.end(), block.host));
+            if (checksum)
+                EXPECT_EQ(crc32c(expected.data(), expected.size()), block.footer());
+            else
+                EXPECT_TRUE(std::all_of(
+                    block.host + block.bytes, block.host + block.encoded, [](auto b) { return b == 0x6b; }));
+            cudaCheck(cudaMemset(block.device, 0, block.bytes));
+            cudaCheck(cudaDeviceSynchronize());
+            ASSERT_EQ(copy.load({item}, failures), CrcCopyState::OK);
+            EXPECT_EQ(block.readDevice(), block.expected);
+            block.host[13] ^= 1;
+            ASSERT_EQ(copy.load({item}, failures), checksum ? CrcCopyState::CRC_MISMATCH : CrcCopyState::OK);
+            if (checksum) {
+                ASSERT_EQ(failures.size(), 1u);
+                EXPECT_EQ(failures.front().expected, block.footer());
+                EXPECT_EQ(failures.front().actual, crc32c(block.host, block.bytes));
+            } else {
+                EXPECT_EQ(block.readDevice()[13], uint8_t(block.expected[13] ^ 1));
+            }
+        }
+    }
+}
+
 TEST(CrcBlockCopyLayoutTest, EncodedSizeIsCheckedAndAligned) {
     EXPECT_EQ(CrcCopyWorkspace::encodedBytes(4080), 4096u);
     EXPECT_EQ(CrcCopyWorkspace::encodedBytes(4096), 4112u);

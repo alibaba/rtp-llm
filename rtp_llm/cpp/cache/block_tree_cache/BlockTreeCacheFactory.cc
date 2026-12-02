@@ -64,7 +64,7 @@ std::string workLoopCompatibility(const std::vector<GroupSetPtr>& groups, bool e
             throw std::invalid_argument("invalid transfer member pools");
         if (!hasDeviceRoute(*group, enable_disk_cache))
             continue;
-        if (!group->crcEnabled()) {
+        if (!group->usesCopyWorkspace()) {
             reason = "Device route has no CRC layout";
             continue;
         }
@@ -490,7 +490,10 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
                           disk_enabled);
         return nullptr;
     }
-    if (!kv_cache_config.enable_crc && (host_enabled || disk_enabled)) {
+    const auto backend = parseDeviceCopyBackend(kv_cache_config.btc_device_copy_backend);
+    if (backend != DeviceCopyBackend::Auto && (host_enabled || disk_enabled) && !CrcCopyWorkspace::available())
+        throw std::invalid_argument("explicit BTC copy backend requires a CUDA13 workspace");
+    if (!kv_cache_config.enable_crc && backend == DeviceCopyBackend::Auto && (host_enabled || disk_enabled)) {
         RTP_LLM_LOG_WARNING(
             "CRC32C KV cache protection disabled by KVCacheConfig.enable_crc; host/disk transfers use plain copies");
     }
@@ -561,7 +564,8 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
     std::vector<size_t> device_block_counts;
     std::vector<size_t> pool_strides;
     for (const std::vector<std::string>& members : group_members) {
-        const auto layout = computeBlockTreeBackingLayout(cache_config, members, crc_backend_available, pool_alignment);
+        const auto layout =
+            computeBlockTreeBackingLayout(cache_config, members, crc_backend_available, pool_alignment, backend);
         device_block_counts.push_back(
             poolForTag(cache_config.topology(), group_pools, members.front())->totalBlocksNum() + 1);
         pool_strides.push_back(layout.pool_stride);
