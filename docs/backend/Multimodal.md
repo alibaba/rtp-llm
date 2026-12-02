@@ -125,6 +125,66 @@ bundle is specific to the default ROCm wheel for gfx942. To add a new vision
 architecture, add a compatible export and forward adapter and validate it
 against the serving tower before adding its bundle.
 
+### JPEG support when building outside the ROCm images
+
+The image build supplies a JPEG-enabled torchvision. For a standalone Bazel
+build, install a compatible JPEG-enabled torchvision in the Python environment
+used by `RTP_VIT_RELEASE_PYTHON` and by the serving process. The RTP-LLM wheel
+contains the C++ resize implementation. When torchvision lacks libjpeg support,
+the native worker logs a warning on its first JPEG fallback and the Python
+preprocessor handles those images.
+
+On MI308X with ROCm 7.2 and PyTorch `2.9.1+git7e1940d`, the following source
+build uses torchvision commit `b919bd0c56abbb3c5ca056a3a458af9fd1cabf52`.
+Activate the matching Python 3.10 environment with PyTorch, NumPy, Pillow,
+setuptools and wheel installed. The build also needs GCC/G++ 12, Ninja, and
+the system JPEG and PNG development headers (`libjpeg-turbo-devel` and
+`libpng-devel` on ALinux 3).
+
+```bash
+git clone https://github.com/pytorch/vision.git
+cd vision
+git checkout --detach b919bd0c56abbb3c5ca056a3a458af9fd1cabf52
+
+python - <<'PY'
+from pathlib import Path
+
+setup = Path("setup.py")
+source = setup.read_text()
+old = 'define_macros += [("WITH_HIP", None)]\n            nvcc_flags = []'
+assert source.count(old) == 1
+flags = '["--offload-arch=gfx942", "-fno-gpu-rdc"]'
+setup.write_text(source.replace(old, old.replace("[]", flags)))
+PY
+
+export ROCM_HOME=/opt/rocm FORCE_CUDA=1 MAX_JOBS=4
+export TORCHVISION_USE_JPEG=1 TORCHVISION_USE_PNG=1 TORCHVISION_USE_NVJPEG=0
+export BUILD_VERSION=0.24.0+rocm7.2.0.gitb919bd0c.jpeg1
+export PYTORCH_VERSION="$(python -c 'import torch; print(torch.__version__)')"
+python setup.py bdist_wheel
+python -m pip install --no-deps --force-reinstall dist/torchvision-*.whl
+cd ..
+```
+
+Confirm that the installed package can actually decode a JPEG before building
+or running RTP-LLM.
+
+```bash
+python - <<'PY'
+from io import BytesIO
+from PIL import Image
+import torch
+from torchvision.io import decode_jpeg
+
+image = BytesIO()
+Image.new("RGB", (8, 6)).save(image, format="JPEG")
+data = torch.frombuffer(bytearray(image.getvalue()), dtype=torch.uint8)
+assert tuple(decode_jpeg(data).shape) == (3, 6, 8)
+PY
+```
+
+### Compiled vision execution
+
 The graph binds its read-only inputs to the loaded ATOM tower at startup. Each
 C++ lane dequeues tensors, submits the graph on its HIP stream and records an
 event. RTP publishes embeddings to the cache and completes requests after that

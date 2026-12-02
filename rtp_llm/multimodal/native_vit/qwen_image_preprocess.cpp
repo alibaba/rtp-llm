@@ -202,7 +202,15 @@ public:
         const auto [height, width] = smart_resize(
             rgb.size(1), rgb.size(2), patch_ * merge_, min_pixels_, max_pixels_);
         if (height != rgb.size(1) || width != rgb.size(2)) {
-            rgb = at::_upsample_bicubic2d_aa(rgb.unsqueeze(0), {height, width}, false).squeeze(0);
+            auto input = rgb.unsqueeze(0);
+            // Match torchvision v2 so ATen allocates a channels-last output
+            // and can write the resized RGB pixels without repacking them.
+            if (input.is_contiguous(at::MemoryFormat::ChannelsLast) && input.stride(0) != input.numel()) {
+                auto strides = input.strides().vec();
+                strides[0] = input.numel();
+                input = input.as_strided(input.sizes(), strides);
+            }
+            rgb = at::_upsample_bicubic2d_aa(input, {height, width}, false).squeeze(0);
         }
         auto pixels = rgb.to(at::kFloat).sub_(mean_).div_(std_);
         const auto grid_h = height / patch_;

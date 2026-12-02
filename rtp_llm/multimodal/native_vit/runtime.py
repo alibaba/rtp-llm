@@ -6,6 +6,7 @@ from concurrent.futures import InvalidStateError
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
+from threading import Lock
 
 import torch
 
@@ -27,6 +28,8 @@ class RtpImagePreprocess:
             raise ValueError("mm_preprocess_max_workers must be positive")
         self.fallback = fallback
         self.config = config
+        self._jpeg_warning_lock = Lock()
+        self._jpeg_fallback_warned = False
         self.extension = load_extension()
         self.pool = create_worker_pool(
             params["processor"].image_processor,
@@ -98,9 +101,17 @@ class RtpImagePreprocess:
             return self.fallback.get_result(work_item)
         try:
             prepared = job.pending.get(timeout=work_item.remaining_timeout_s())
-        except self.extension.UnsupportedImage:
-            # The stock decoder handles the media formats outside the native
-            # JPEG, PNG and WebP path. This still runs in the serving process.
+        except self.extension.UnsupportedImage as exc:
+            if "not compiled with libjpeg support" in str(exc):
+                with self._jpeg_warning_lock:
+                    if not self._jpeg_fallback_warned:
+                        self._jpeg_fallback_warned = True
+                        logging.warning(
+                            "Native ViT JPEG preprocessing is falling back to Python because "
+                            "torchvision was built without libjpeg. Install a torchvision wheel "
+                            "built with JPEG support to enable native JPEG preprocessing."
+                        )
+            # The stock decoder runs in the serving process for unsupported images.
             work_item.remaining_timeout_s()
             self.fallback.submit(work_item)
             return self.fallback.get_result(work_item)
