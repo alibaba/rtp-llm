@@ -79,6 +79,7 @@ struct StreamUpdateInfo {
     const torch::Tensor top_logprob_token_ids{};
     const torch::Tensor top_logprobs{};
     int32_t             logprobs_offset = 0;
+    int                 kv_ready_token_count = -1;
 };
 
 struct StreamSpecUpdateInfo {
@@ -107,6 +108,7 @@ struct StreamSpecUpdateInfo {
     torch::Tensor top_logprob_token_ids;
     torch::Tensor top_logprobs;
     int32_t       logprobs_offset = 0;
+    int           kv_ready_token_count = -1;
 };
 
 struct SpeculativeExecutorStreamOutput {
@@ -228,8 +230,11 @@ public:
     bool updateKvCacheBlocks(const torch::Tensor& src_batch_indices);
     void updateWithoutLock(const StreamUpdateInfo& update_info,
                            bool                    update_processor = true,
-                           RecordedTokenTiming*    timings          = nullptr,
-                           size_t                  timing_count     = 0);
+                           RecordedTokenTiming*    timings = nullptr,
+                           size_t                  timing_count = 0);
+    int  writebackKVReadyTokenCount() const {
+        return writeback_kv_ready_token_count_;
+    }
 
     virtual size_t scoreLen() const {
         return score_len_ == 0 ? 1 : score_len_;
@@ -245,6 +250,7 @@ public:
     virtual absl::Status initKVBlock();
     virtual absl::Status incrKVBlock();
     virtual void         releaseResource();
+    void                 setKVCacheWriteProgress(uint64_t step, const std::shared_ptr<torch::Event>& event = {});
     // Observe Engine release and Connector lease completion during cancellation.
     bool hasPendingLocalCleanup() const;
     // Callbacks may run on the Engine or transport thread and should only enqueue work.
@@ -311,21 +317,29 @@ public:
         return maxTokenNum() > static_cast<size_t>(inputLength()) + 1;
     }
 
-    void setReuseLength(int reuse_length);
-    void setLocalReuseLength(int length);
-    void setDeviceReuseLength(int length);
-    void setRemoteReuseLength(int length);
-    int  localReuseLength() const;
-    int  deviceReuseLength() const;
-    int  remoteReuseLength() const;
-    void setHostReuseLength(int length);
-    int  hostReuseLength() const;
-    void setDiskReuseLength(int length);
-    int  diskReuseLength() const;
-    void setInitialReuseLength(int initial_reuse_length);
-    void incLastOutputPos();
-    void setPrefillReuseLength(
-        int64_t total, int64_t local, int64_t remote, int64_t memory, int64_t disk, bool independent_pools);
+    void    setReuseLength(int reuse_length);
+    void    setLocalReuseLength(int length);
+    void    setDeviceReuseLength(int length);
+    void    setRemoteReuseLength(int length);
+    int     localReuseLength() const;
+    int     deviceReuseLength() const;
+    int     remoteReuseLength() const;
+    void    setHostReuseLength(int length);
+    int     hostReuseLength() const;
+    void    setDiskReuseLength(int length);
+    int     diskReuseLength() const;
+    void    setInitialReuseLength(int initial_reuse_length);
+    void    setWritebackFirstUseLength(int length);
+    int     writebackFirstUseLength() const;
+    void    incLastOutputPos();
+    void    setPrefillReuseLength(int64_t total,
+                                  int64_t local,
+                                  int64_t remote,
+                                  int64_t memory,
+                                  int64_t disk,
+                                  bool    independent_pools,
+                                  int     writeback_first_use_len = 0);
+    int     prefillWritebackFirstUseLength() const;
     int64_t prefillTotalReuseLen() const;
     int64_t prefillLocalReuseLen() const;
     int64_t prefillRemoteReuseLen() const;
@@ -763,6 +777,14 @@ public:
     bool deferResourceReleaseIfBusy();
     bool isDeferredReleasePending() const;
 
+    using LinearReplayWindow = rtp_llm::LinearReplayWindow;
+    using LinearReplayRound  = rtp_llm::LinearReplayRound;
+
+    absl::StatusOr<LinearReplayRound> prepareLinearReplayRound();
+    void publishLinearReplayWindow(std::shared_ptr<const LinearReplayWindow> window);
+    std::shared_ptr<LinearReplayBlockHold> linearReplayStateBlockHold() const;
+    void clearLinearReplayWindow();
+
     // Per-stream CUDA state used to prepare the next MTP decode step while host
     // bookkeeping may still be in flight. It carries accept_len/tokens,
     // next_seq_len, propose_tokens; epoch guards stale clears in tests.
@@ -771,8 +793,9 @@ public:
         torch::Tensor accept_len_gpu;
         torch::Tensor accept_tokens_gpu;
         torch::Tensor next_seq_len_gpu;
-        // Position tuple of the next round's newest committed token. Draft
-        // and DSpARK verify preparation use this without reading host history.
+        // Position tuple of the next round's newest committed token. MTP
+        // carries this beside next_seq_len so draft and MRoPE/DSpARK target-verify
+        // graphs can be prepared without consulting worker-owned host bookkeeping.
         torch::Tensor next_position_ids_gpu;
         torch::Tensor engram_token_window_gpu;
         torch::Tensor propose_tokens_gpu;
@@ -806,9 +829,13 @@ public:
     };
 
     uint64_t setMtpAsyncDeviceState(MtpAsyncDeviceState state) {
+        RTP_LLM_CHECK_WITH_INFO(!state.propose_tokens_gpu.defined()
+                                    || state.propose_tokens_gpu.scalar_type() == torch::kInt32,
+                                "MTP device-state proposal token IDs must be int32");
         std::lock_guard<std::mutex> lock(*mtp_async_state_mutex_);
-        state.epoch      = ++mtp_async_epoch_counter_;
-        mtp_async_state_ = std::move(state);
+        state.epoch                              = ++mtp_async_epoch_counter_;
+        mtp_async_state_                         = std::move(state);
+        mtp_cache_snapshot_needs_host_regather_ = false;
         return mtp_async_state_.epoch;
     }
     void setEngramTokenWindowGpu(torch::Tensor history) {
@@ -826,7 +853,8 @@ public:
         if (mtp_async_state_.epoch != epoch) {
             return false;
         }
-        mtp_async_state_ = MtpAsyncDeviceState{};
+        mtp_async_state_                        = MtpAsyncDeviceState{};
+        mtp_cache_snapshot_needs_host_regather_ = false;
         return true;
     }
 
@@ -883,6 +911,10 @@ public:
         std::lock_guard<std::mutex> lock(*mtp_async_state_mutex_);
         return hasMtpCacheSnapshot(mtp_async_state_);
     }
+    bool mtpCacheSnapshotNeedsHostRegather() const {
+        std::lock_guard<std::mutex> lock(*mtp_async_state_mutex_);
+        return mtp_cache_snapshot_needs_host_regather_;
+    }
     std::shared_ptr<const MtpDecodeBatchState> getMtpContinuationBatch(int64_t row, bool& has_cache_snapshot) const {
         std::lock_guard<std::mutex> lock(*mtp_async_state_mutex_);
         if (!mtp_async_state_.batch || mtp_async_state_.batch_row != row) {
@@ -897,6 +929,7 @@ public:
         std::lock_guard<std::mutex> lock(*mtp_async_state_mutex_);
         mtp_async_state_.next_kv_cache_block_id_gpu        = torch::Tensor();
         mtp_async_state_.next_kv_cache_kernel_block_id_gpu = torch::Tensor();
+        mtp_cache_snapshot_needs_host_regather_            = false;
         if (!retain_batch) {
             mtp_async_state_.batch.reset();
             mtp_async_state_.batch_row = -1;
@@ -910,7 +943,8 @@ public:
         // Unconditional legacy/testing escape hatch. Active MTP decode paths
         // should publish/overwrite MtpAsyncDeviceState instead of clearing it.
         std::lock_guard<std::mutex> lock(*mtp_async_state_mutex_);
-        mtp_async_state_ = MtpAsyncDeviceState{};
+        mtp_async_state_                        = MtpAsyncDeviceState{};
+        mtp_cache_snapshot_needs_host_regather_ = false;
     }
 
     // Normal decode async device state. Unlike MTP, normal decode accepts one
@@ -1064,6 +1098,10 @@ public:
     }
 
 protected:
+    // moveToNext() runs under mutex_, while the async MTP worker needs the
+    // same mutex to commit accepted tokens/cache swaps. Reserve under that
+    // mutex; return false if the caller must join outside it before proceeding.
+    bool prepareMtpCacheForNextStep();
 
     void                               notifyLocalCleanupProgress();
     std::mutex                         cleanup_observers_mutex_;
@@ -1148,6 +1186,7 @@ protected:
     std::vector<int32_t>               speculative_accepted_tokens_per_pos_;
     size_t                             last_output_pos_      = 0;
     int                                initial_reuse_length_ = 0;
+    int                                writeback_first_use_length_ = 0;
     int                                reuse_length_         = 0;
     int                                local_reuse_length_   = 0;
     int                                device_reuse_length_  = 0;
@@ -1162,11 +1201,12 @@ protected:
     bool warmup_chunk_window_ = false;
     // prefill reuse info (PD-sep); read/write only under output_mutex_
     bool    prefill_independent_block_pools_ = false;
-    int64_t prefill_total_reuse_len_         = 0;
-    int64_t prefill_local_reuse_len_         = 0;
-    int64_t prefill_remote_reuse_len_        = 0;
-    int64_t prefill_memory_reuse_len_        = 0;
-    int64_t prefill_disk_reuse_len_          = 0;
+    int     prefill_writeback_first_use_length_ = 0;
+    int64_t prefill_total_reuse_len_  = 0;
+    int64_t prefill_local_reuse_len_  = 0;
+    int64_t prefill_remote_reuse_len_ = 0;
+    int64_t prefill_memory_reuse_len_ = 0;
+    int64_t prefill_disk_reuse_len_   = 0;
     // TOOD(xinfei.sxf) fix state
     bool done_                  = false;
     bool released_              = false;
@@ -1233,6 +1273,7 @@ protected:
     // their corresponding async/sync publisher installs a usable state.
     std::shared_ptr<std::mutex>        mtp_async_state_mutex_ = std::make_shared<std::mutex>();
     MtpAsyncDeviceState                mtp_async_state_;
+    bool                               mtp_cache_snapshot_needs_host_regather_ = false;
     uint64_t                           mtp_async_epoch_counter_ = 0;
     NormalAsyncDeviceState             normal_async_state_;
     uint64_t                           normal_async_epoch_counter_       = 0;
@@ -1255,6 +1296,7 @@ protected:
 
     // prefill TP size queried from prefill server (used for asymmetric TP)
     int prefill_tp_size_ = -1;
+    int writeback_kv_ready_token_count_ = 0;
     // Effective Prefill KV-cache CP size; independent from TP size.
     int         prefill_cp_size_ = -1;
     std::string prefill_pipeline_layout_;

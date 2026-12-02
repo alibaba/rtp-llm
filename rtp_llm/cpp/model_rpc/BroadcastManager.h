@@ -122,6 +122,14 @@ public:
         return rank < rpc_succeeded_.size() && rpc_succeeded_[rank];
     }
 
+    std::optional<ResponsePB> responseIfSucceeded(size_t index, std::chrono::steady_clock::time_point deadline) const {
+        const auto deadline_us = std::chrono::duration_cast<std::chrono::microseconds>(deadline.time_since_epoch()).count();
+        std::lock_guard<std::mutex> lock(wait_done_mutex_);
+        if (index >= rpc_succeeded_.size() || !rpc_succeeded_[index] || completion_times_us_[index] > deadline_us)
+            return std::nullopt;
+        return worker_contexts_[index]->response;
+    }
+
     bool deadlineExceeded() const {
         std::lock_guard<std::mutex> lock(wait_done_mutex_);
         for (size_t rank = 0; rank < worker_contexts_.size(); ++rank) {
@@ -137,6 +145,13 @@ public:
     std::string failureSummary() const {
         std::lock_guard<std::mutex> lock(wait_done_mutex_);
         return failureSummaryNoLock();
+    }
+
+    grpc::StatusCode rpcStatusCode(size_t rank) const {
+        std::lock_guard<std::mutex> lock(wait_done_mutex_);
+        return done() && rank < worker_contexts_.size() && worker_contexts_[rank] ?
+                   worker_contexts_[rank]->status.error_code() :
+                   grpc::StatusCode::UNKNOWN;
     }
 
     void onDone(DoneCallback callback) {
@@ -248,6 +263,12 @@ public:
     std::vector<int64_t> completionWallTimesUs() const {
         std::lock_guard<std::mutex> lock(wait_done_mutex_);
         return completion_wall_times_us_;
+    }
+
+    bool rpcSuccess() const {
+        std::lock_guard<std::mutex> lock(wait_done_mutex_);
+        return already_done_.load(std::memory_order_acquire)
+               && std::all_of(rpc_succeeded_.begin(), rpc_succeeded_.end(), [](bool ok) { return ok; });
     }
 
     void finishRank(size_t rank, bool cq_event_ok) {
@@ -371,6 +392,13 @@ private:
                         } else if (ctx->response.p2p_response().error_code() != ErrorCodePB::NONE_ERROR) {
                             error.setErrorCode(ErrorCode::UNKNOWN_ERROR);
                         }
+                    }
+                } else if constexpr (std::is_same_v<RequestPB, P2PConnectorStartWriteBackRequestPB>
+                                     && std::is_same_v<ResponsePB, P2PConnectorStartWriteBackResponsePB>) {
+                    if (ctx->response.error_code() != ErrorCodePB::NONE_ERROR) {
+                        error = ErrorInfo(transRPCErrorCode(static_cast<ErrorCodePB>(ctx->response.error_code())),
+                                          "StartWriteBack peer=" + ctx->server_addr + " key="
+                                              + ctx->request.unique_key() + ": " + ctx->response.error_message());
                     }
                 }
                 grpc_status_failure_seen_ = grpc_status_failure_seen_ || !error.ok();
@@ -664,6 +692,16 @@ public:
                                                     fatal_on_error);
     }
 
+    template<typename RequestPB, typename ResponsePB, typename RpcCall>
+    std::shared_ptr<BroadcastResult<RequestPB, ResponsePB>> broadcastToRanks(
+        const std::vector<size_t>& ranks, const RequestPB& request, int timeout_ms, const RpcCall& rpc_call,
+        std::optional<int64_t> request_id, std::string direction) const {
+        if (ranks.empty() || std::any_of(ranks.begin(), ranks.end(), [this](size_t rank) { return rank >= workerNum(); }))
+            return nullptr;
+        return broadcastImpl<RequestPB, ResponsePB>([&request](size_t) -> const RequestPB& { return request; },
+                                                    timeout_ms, rpc_call, request_id, std::move(direction), false, {}, DispatchFailurePolicy::kContinue, &ranks);
+    }
+
 private:
     template<typename RequestPB, typename ResponsePB, typename RequestAt, typename RpcCall>
     std::shared_ptr<BroadcastResult<RequestPB, ResponsePB>>
@@ -674,10 +712,11 @@ private:
                   std::string                                    direction,
                   bool                                           fatal_on_error,
                   const std::function<grpc::Status(RequestPB&)>& before_dispatch = {},
-                  DispatchFailurePolicy                          failure_policy  = DispatchFailurePolicy::kStop) const {
+                  DispatchFailurePolicy                          failure_policy  = DispatchFailurePolicy::kStop,
+                  const std::vector<size_t>* ranks = nullptr) const {
         const auto rpc_tag =
             "request_id=" + (request_id ? std::to_string(*request_id) : "none") + " direction=" + direction;
-        const auto worker_size = worker_addrs_.size();
+        const auto worker_size = ranks ? ranks->size() : worker_addrs_.size();
         if (!rpc_pool_ || !completion_queue_) {
             RTP_LLM_LOG_WARNING("broadcast failed, manager is not initialized");
             return nullptr;
@@ -689,7 +728,7 @@ private:
         const auto deadline = std::chrono::system_clock::now() + std::chrono::milliseconds(timeout_ms);
 
         for (int rank = 0; rank < worker_size; ++rank) {
-            const auto& addr        = worker_addrs_[rank];
+            const auto& addr        = worker_addrs_[ranks ? ranks->at(rank) : rank];
             auto        conn_status = rpc_pool_->getConnection(addr);
             if (!conn_status.ok() && failure_policy != DispatchFailurePolicy::kContinue) {
                 RTP_LLM_LOG_WARNING("broadcast: getConnection failed rank=%d addr=%s error=%s %s",

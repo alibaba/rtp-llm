@@ -72,9 +72,10 @@ void GenerateStateMachine::handleWaiting() {
     if (!events_.has(StreamEvents::CanRun)) {
         return;
     }
+    const auto role_type = stream_cache_resource_->resourceContext().role_type;
+    auto*      stream    = stream_cache_resource_->stream();
     // LoadInitiated 未设置时，必须先执行 initKVBlock 和 asyncLoadCache
     if (!events_.has(StreamEvents::LoadInitiated)) {
-        auto stream = stream_cache_resource_->stream();
         if (stream != nullptr) {
             stream->recordWaitLatency();
         }
@@ -82,7 +83,6 @@ void GenerateStateMachine::handleWaiting() {
         auto result = stream_cache_resource_->initKVBlock();
         initial_kv_allocation_rt_us = currentTimeUs() - allocation_start_us;
         if (!result.ok()) {
-            const auto role_type              = stream_cache_resource_->resourceContext().role_type;
             const bool retryable_context_init = (role_type == RoleType::PDFUSION || role_type == RoleType::PREFILL)
                                                 && stream_cache_resource_->isContextStream();
             const bool retryable_handoff_init = role_type == RoleType::DECODE && stream && stream->queryPdSep();
@@ -109,11 +109,19 @@ void GenerateStateMachine::handleWaiting() {
                 stream->recordLoadingCacheStartTime();
             }
             status.store(StreamState::LOADING_CACHE, std::memory_order_release);
-        } else if (stream_cache_resource_->resourceContext().role_type != RoleType::DECODE) {
-            // Loading cache 失败或不需要loading，直接触发重计算
-            // 当前decodeRpcServer会调用moveToNext，判断role type避免decodeRpcServer在enqueue前提早走到running状态
+        } else if (role_type != RoleType::DECODE) {
+            // Prefill can compute locally when there is no asynchronous load.
             transitionToRunning();
         }
+        return;
+    }
+
+    if (role_type == RoleType::DECODE && stream && stream->queryPdSep() && stream->isContextStream()) {
+        reportEvent(StreamEvents::Error,
+                    ErrorCode::P2P_CONNECTOR_LOAD_FROM_PREFILL_FAILED,
+                    "Decode handoff did not provide a first token");
+        status.store(StreamState::FINISHED, std::memory_order_release);
+        releaseResource();
         return;
     }
 
@@ -122,8 +130,7 @@ void GenerateStateMachine::handleWaiting() {
     // the same role can continue into decode after GenerateStream::update()
     // flips isContextStream() to false; from that point block tables must grow
     // exactly like a decode stream.
-    if (stream_cache_resource_->resourceContext().role_type == RoleType::PREFILL
-        && stream_cache_resource_->isContextStream()) {
+    if (role_type == RoleType::PREFILL && stream_cache_resource_->isContextStream()) {
         transitionToRunning();
         return;
     }
@@ -183,12 +190,13 @@ void GenerateStateMachine::handleRunning(bool coalesce_mtp_lookahead) {
     GenerateStream* stream           = stream_cache_resource_->stream();
     std::optional<CacheBlockLayout> committed_cache_layout;
     if (stream != nullptr) {
-        const bool  pending   = stream->hasPendingAsyncBookkeeping();
-        const auto  mtp_state = stream->getMtpAsyncDeviceState();
+        const bool  pending        = stream->hasPendingAsyncBookkeeping();
+        const bool  snapshot_stale = stream->mtpCacheSnapshotNeedsHostRegather();
+        const auto  mtp_state      = stream->getMtpAsyncDeviceState();
         const int   reservation_seq_len = pending ? mtp_state.next_seq_len_upper_bound : stream->seqLength();
         int64_t     coalesced_target_len = -1;
-        if (coalesce_mtp_lookahead && !pending && GenerateStream::hasMtpCacheSnapshot(mtp_state) && mtp_state.batch
-            && reserve_step_ > 1) {
+        if (coalesce_mtp_lookahead && !pending && !snapshot_stale && GenerateStream::hasMtpCacheSnapshot(mtp_state)
+            && mtp_state.batch && reserve_step_ > 1) {
             const int64_t committed = stream->seqLength();
             const int64_t block_sz  = static_cast<int64_t>(stream->seqSizePerBlock());
             const int64_t reserve   = static_cast<int64_t>(reserve_step_);
@@ -206,7 +214,7 @@ void GenerateStateMachine::handleRunning(bool coalesce_mtp_lookahead) {
                 }
             }
         }
-        if (GenerateStream::hasMtpCacheSnapshot(mtp_state) && reservation_seq_len > 0
+        if (!snapshot_stale && GenerateStream::hasMtpCacheSnapshot(mtp_state) && reservation_seq_len > 0
             && stream_cache_resource_->singleBatchNeedBlocks(reservation_seq_len, static_cast<int>(reserve_step_))
                    == 0) {
             if (coalesced_target_len < 0
@@ -221,7 +229,7 @@ void GenerateStateMachine::handleRunning(bool coalesce_mtp_lookahead) {
         // committed layout as the device snapshot. Allocation/reclamation may
         // still change it; retain the cached mappings only if neither table
         // changes. Value copies are required because BlockIds owners alias.
-        if (!pending && GenerateStream::hasMtpCacheSnapshot(mtp_state)) {
+        if (!pending && !snapshot_stale && GenerateStream::hasMtpCacheSnapshot(mtp_state)) {
             committed_cache_layout = cacheBlockLayout(stream_cache_resource_->kvCache());
             if (mtp_state.batch && reserve_step_ > 1) {
                 // Host commit can lag one speculative round. Reserve the next

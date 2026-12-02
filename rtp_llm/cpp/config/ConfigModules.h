@@ -49,6 +49,9 @@ struct PrefillCPConfig {
     bool kv_cache_sharded = false;
     // Explicit prefill CP size for decode-side fixed/SWA ring sizing; 0 = unset.
     int64_t prefill_cp_size = 0;
+    // Hybrid attention retains TP-sharded linear weights/state while CP owns
+    // token rows. Individual attention implementations bind their head layout.
+    bool preserve_tp_layout = false;
     bool    is_enabled() const {
         return method != CPRotateMethod::DISABLED && method != CPRotateMethod::UNKNOWN
                && method != CPRotateMethod::PREFILL_CP;
@@ -88,16 +91,16 @@ struct ParallelismConfig {
     PrefillCPConfig prefill_cp_config;
 
     int64_t get_attn_tp_size() const {
-        return prefill_cp_config.is_enabled() ? 1 : tp_size;
+        return prefill_cp_config.is_enabled() && !prefill_cp_config.preserve_tp_layout ? 1 : tp_size;
     }
     int64_t get_attn_tp_rank() const {
-        return prefill_cp_config.is_enabled() ? 0 : tp_rank;
+        return prefill_cp_config.is_enabled() && !prefill_cp_config.preserve_tp_layout ? 0 : tp_rank;
     }
     int64_t get_ffn_tp_size() const {
-        return prefill_cp_config.is_enabled() ? 1 : ffn_tp_size;
+        return prefill_cp_config.is_enabled() && !prefill_cp_config.preserve_tp_layout ? 1 : ffn_tp_size;
     }
     int64_t get_ffn_tp_rank() const {
-        return prefill_cp_config.is_enabled() ? 0 : ffn_tp_rank;
+        return prefill_cp_config.is_enabled() && !prefill_cp_config.preserve_tp_layout ? 0 : ffn_tp_rank;
     }
     std::string to_string() const;
 };
@@ -164,20 +167,22 @@ struct KVCacheConfig {
     std::string                             multi_task_prompt     = "";
     std::string                             multi_task_prompt_str = "";
     std::map<std::string, std::vector<int>> multi_task_prompt_tokens;
-    int64_t                                 reserve_block_ratio           = 5;
-    int64_t                                 memory_cache_size_mb          = 0;
-    int64_t                                 memory_cache_sync_timeout_ms  = 10000;
-    std::string                             disk_cache_paths              = "";
-    int64_t                                 disk_cache_size_mb            = 0;
-    bool                                    disk_cache_buffered_io        = true;
-    int64_t                                 disk_cache_sync_timeout_ms    = 3000;
-    // Evict/store override; -1 inherits the load timeout above.
-    int64_t disk_cache_evict_timeout_ms                     = 3000;
-    int64_t disk_cache_evict_max_pending_bytes              = 100 * 1024 * 1024;
-    int64_t disk_cache_staging_block_count                  = 128;
-    int64_t memory_cache_max_descriptors_per_transfer_batch = 32;
-    int     block_tree_task_pool_size          = 4;
-    int64_t block_tree_transfer_worker_count   = 2;
+    int64_t                                 reserve_block_ratio       = 5;
+    int64_t                                 memory_cache_size_mb      = 0;
+    int64_t                                 device_host_timeout_ms    = 10000;
+    std::string                             disk_cache_paths          = "";
+    int64_t                                 disk_cache_size_mb        = 0;
+    bool                                    disk_cache_buffered_io    = true;
+    int64_t                                 disk_to_device_timeout_ms = 3000;
+    int64_t                                 host_to_disk_timeout_ms   = 3000;
+
+    std::string block_tree_last_tier_evict_strategy               = "on_demand";
+    int64_t     device_cache_evict_max_pending_bytes              = 0;
+    int64_t     memory_cache_max_descriptors_per_transfer_batch   = 32;
+    int64_t     host_cache_evict_max_pending_bytes                = 100 * 1024 * 1024;
+    int64_t     disk_cache_staging_block_count                    = 128;
+    int         block_tree_task_pool_size                         = 4;
+    int64_t     block_tree_transfer_worker_count                  = 2;
     int64_t block_tree_business_queue_max_size = 10000;
     int64_t block_tree_transfer_queue_max_size = 10000;
     int64_t block_tree_frozen_force_release_timeout_ms   = 300000;
@@ -428,6 +433,10 @@ struct VitConfig {
 };
 
 struct CacheStoreConfig {
+    bool    p2p_writeback_enable                = false;
+    bool    p2p_writeback_require_device_prefix = true;
+    double  p2p_writeback_max_kv_ratio          = 0.3;
+
     bool    cache_store_rdma_mode               = false;
     int     thread_count                        = 32;
     int     rdma_connect_timeout_ms             = 250;
@@ -529,6 +538,7 @@ struct RuntimeConfig {
     bool    warm_up                = false;
     bool    warm_up_with_loss      = false;
     bool    model_warm_up          = true;
+    bool    enable_linear_replay   = true;
 
     int output_dispatcher_worker_count = 0;
 
@@ -719,6 +729,9 @@ struct LinearAttentionConfig {
     // Execution accepts null historical checkpoint slots. Active and speculative
     // rollback state slots must still be retained by the cache manager.
     bool        supports_history_state_reclaim = false;
+    // The gate is per key channel for some LINEAR implementations and scalar
+    // per value head for others. Replay uses this model property, not a model name.
+    bool        replay_vector_gate = false;
     std::string to_string() const;
 };
 

@@ -400,6 +400,9 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
                                                                     bool                  defer_device_context_kv_sum) {
     RTP_LLM_PROFILE_SCOPE("py_model.buildPyAttentionInputs");
     torch_ext::PyAttentionInputs py_attn_inputs;
+    if (const auto* replay = inputs.targetLinearReplay()) {
+        py_attn_inputs.linear_replay = *replay;
+    }
 
     auto normalize_i32 = [this](const torch::Tensor& tensor) -> torch::Tensor {
         if (!tensor.defined()) {

@@ -27,7 +27,11 @@ from rtp_llm.utils.base_model_datatypes import GenerateInput
 from rtp_llm.utils.complete_response_async_generator import (
     CompleteResponseAsyncGenerator,
 )
-from rtp_llm.utils.concurrency_controller import init_controller, set_global_controller
+from rtp_llm.utils.concurrency_controller import (
+    ConcurrencyException,
+    init_controller,
+    set_global_controller,
+)
 
 
 class FakePipelinResponse(BaseModel):
@@ -91,18 +95,21 @@ class FrontendServerTest(TestCase):
     def test_invalid_token_budget_is_client_error(self):
         from rtp_llm.structure.request_constants import request_id_field_name
 
-        config = GenerateConfig(max_new_tokens=-1)
+        config = GenerateConfig()
+        config.max_new_tokens = -1
         with self.assertRaises(FtRuntimeException) as raised:
             config.validate()
         with patch("rtp_llm.frontend.frontend_server.kmonitor"):
             response = self.frontend_server._handle_exception(
-                {request_id_field_name: 1}, raised.exception
+                {request_id_field_name: 1},
+                raised.exception,
+                use_http_status_mapping=True,
             )
         self.assertEqual(response.status_code, 400)
         body = json.loads(response.body)
         self.assertEqual(body["error_code"], 507)
         self.assertEqual(body["error_code_str"], "507_ERROR_INPUT_FORMAT_ERROR")
-        self.assertEqual(body["message"], raised.exception.message)
+        self.assertEqual(body["message"], "ERROR_INPUT_FORMAT_ERROR")
 
     def test_long_prompt_is_client_error_and_internal_error_stays_500(self):
         from rtp_llm.structure.request_constants import request_id_field_name
@@ -113,13 +120,17 @@ class FrontendServerTest(TestCase):
         )
         long_prompt.aux_info = {"input_len": 10252, "output_len": 0}
         with patch("rtp_llm.frontend.frontend_server.kmonitor"):
-            response = self.frontend_server._handle_exception(request, long_prompt)
+            response = self.frontend_server._handle_exception(
+                request, long_prompt, use_http_status_mapping=True
+            )
             self.assertEqual(response.status_code, 400)
             body = json.loads(response.body)
             self.assertEqual(body["error_code"], 511)
             self.assertEqual(body["aux_info"], long_prompt.aux_info)
             response = self.frontend_server._handle_exception(
-                request, RuntimeError("backend failed")
+                request,
+                RuntimeError("backend failed"),
+                use_http_status_mapping=True,
             )
             self.assertEqual(response.status_code, 500)
 
@@ -133,12 +144,14 @@ class FrontendServerTest(TestCase):
         )
         invalid.aux_info = {"input_len": 25, "output_len": 0}
         with patch("rtp_llm.frontend.frontend_server.kmonitor"):
-            response = self.frontend_server._handle_exception(request, invalid)
+            response = self.frontend_server._handle_exception(
+                request, invalid, use_http_status_mapping=True
+            )
             self.assertEqual(response.status_code, 400)
             body = json.loads(response.body)
             self.assertEqual(body["error_code"], 605)
             self.assertEqual(body["error_code_str"], "605_INVALID_PARAMS")
-            self.assertEqual(body["message"], invalid.message)
+            self.assertEqual(body["message"], "INVALID_PARAMS")
             self.assertEqual(body["aux_info"], invalid.aux_info)
             for error_type in (
                 ExceptionType.GRAMMAR_VERIFY_EXCEPTION,
@@ -147,7 +160,9 @@ class FrontendServerTest(TestCase):
             ):
                 with self.subTest(error_type=error_type):
                     response = self.frontend_server._handle_exception(
-                        request, FtRuntimeException(error_type, "backend failed")
+                        request,
+                        FtRuntimeException(error_type, "backend failed"),
+                        use_http_status_mapping=True,
                     )
                     self.assertEqual(response.status_code, 500)
 
@@ -320,14 +335,19 @@ class FrontendServerTest(TestCase):
         worker.batch_infer = AsyncMock(return_value=FakePipelinResponse(res="batch"))
         self.frontend_server._frontend_worker = worker
         controller = self.frontend_server._global_controller
-        with patch("rtp_llm.utils.concurrency_controller.time.time_ns", return_value=1_800_000_000_000_000_000):
+        with patch(
+            "rtp_llm.utils.concurrency_controller.time.time_ns",
+            return_value=1_800_000_000_000_000_000,
+        ):
             for count in (4097, 2):
                 asyncio.run(
                     self.frontend_server.batch_infer(
                         {"prompt_batch": ["hello"] * count}, FakeRawRequest()
                     )
                 )
-            single_id = self.frontend_server._request_id_for_slot(controller.increment())
+            single_id = self.frontend_server._request_id_for_slot(
+                controller.increment()
+            )
             controller.decrement()
         ids = [
             request_id
@@ -1858,11 +1878,13 @@ class FrontendServerTest(TestCase):
             num_return_sequences=1,
             can_use_pd_separation=True,
         )
-        self.assertIs(_selected_pd_separation(RoleType.PREFILL, pd_config, False), False)
-        self.assertIs(_selected_pd_separation(RoleType.PDFUSION, pd_config, False), False)
         self.assertIs(
-            _selected_pd_separation(RoleType.DECODE, pd_config, False), True
+            _selected_pd_separation(RoleType.PREFILL, pd_config, False), False
         )
+        self.assertIs(
+            _selected_pd_separation(RoleType.PDFUSION, pd_config, False), False
+        )
+        self.assertIs(_selected_pd_separation(RoleType.DECODE, pd_config, False), True)
         self.assertIsNone(_selected_pd_separation(None, pd_config, False))
 
         fallback_updates = (
@@ -1972,6 +1994,111 @@ class FrontendServerTest(TestCase):
             self.assertNotIn("rtp_llm.request_id", client_span.attributes)
             self.assertEqual(client_span.status.status_code, StatusCode.ERROR)
             self.assertEqual(client_span.attributes["error.type"], "RuntimeError")
+
+    def test_chat_completion_maps_runtime_exceptions_to_http_status(self):
+        original_impl = self.frontend_server._infer_impl
+        original_endpoint = self.frontend_server._openai_endpoint
+        self.frontend_server._openai_endpoint = SimpleNamespace(model_name="test-model")
+
+        cases = [
+            (
+                FtRuntimeException(
+                    ExceptionType.INVALID_PARAMS, "secret/internal/path.py"
+                ),
+                400,
+                "INVALID_PARAMS",
+            ),
+            (
+                FtRuntimeException(
+                    ExceptionType.ERROR_INPUT_FORMAT_ERROR, "secret input"
+                ),
+                400,
+                "ERROR_INPUT_FORMAT_ERROR",
+            ),
+            (
+                FtRuntimeException(ExceptionType.LONG_PROMPT_ERROR, "too long"),
+                400,
+                "LONG_PROMPT_ERROR",
+            ),
+            (
+                FtRuntimeException(ExceptionType.UNSUPPORTED_OPERATION, "unsupported"),
+                400,
+                "UNSUPPORTED_OPERATION",
+            ),
+            (
+                FtRuntimeException(ExceptionType.CONCURRENCY_LIMIT_ERROR, "busy"),
+                429,
+                "CONCURRENCY_LIMIT_ERROR",
+            ),
+            (
+                ConcurrencyException("too many concurrent requests"),
+                429,
+                "CONCURRENCY_LIMIT_ERROR",
+            ),
+            (
+                FtRuntimeException(
+                    ExceptionType.EXECUTION_EXCEPTION, "secret/engine/traceback"
+                ),
+                500,
+                "EXECUTION_EXCEPTION",
+            ),
+            (RuntimeError("secret/crash"), 500, "UNKNOWN_ERROR"),
+        ]
+
+        try:
+            for exc, expected_status, expected_code in cases:
+
+                async def _raise(req, raw_request, generate_call, error=exc):
+                    raise error
+
+                self.frontend_server._infer_impl = _raise
+                request = ChatCompletionRequest(
+                    messages=[{"role": "user", "content": "hello"}],
+                )
+                with self.subTest(
+                    exc=type(exc).__name__, expected_status=expected_status
+                ):
+                    response = asyncio.run(
+                        self.frontend_server.chat_completion(request, FakeRawRequest())
+                    )
+                    self.assertEqual(response.status_code, expected_status)
+                    body = json.loads(response.body)
+                    self.assertEqual(body["message"], expected_code)
+                    self.assertTrue(
+                        body["error_code_str"].endswith(f"_{expected_code}")
+                    )
+                    self.assertNotIn("secret", response.body.decode())
+        finally:
+            self.frontend_server._infer_impl = original_impl
+            self.frontend_server._openai_endpoint = original_endpoint
+
+    def test_legacy_inference_preserves_http_500_for_bad_request_and_concurrency(self):
+        original_impl = self.frontend_server._infer_impl
+        try:
+            for exc in (
+                FtRuntimeException(ExceptionType.INVALID_PARAMS, "bad param"),
+                ConcurrencyException("too many requests"),
+            ):
+
+                async def _raise(req, raw_request, generate_call, error=exc):
+                    raise error
+
+                self.frontend_server._infer_impl = _raise
+                with self.subTest(exc=type(exc).__name__):
+                    response = asyncio.run(
+                        self.frontend_server.inference(
+                            req={"prompt": "hi"}, raw_request=FakeRawRequest()
+                        )
+                    )
+                    self.assertEqual(response.status_code, 500)
+                    direct = asyncio.run(
+                        self.frontend_server._infer_wrap(
+                            {request_id_field_name: 1}, FakeRawRequest(), None
+                        )
+                    )
+                    self.assertEqual(direct.status_code, 500)
+        finally:
+            self.frontend_server._infer_impl = original_impl
 
 
 if __name__ == "__main__":

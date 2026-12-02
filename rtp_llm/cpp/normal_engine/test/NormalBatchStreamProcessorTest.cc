@@ -1036,8 +1036,9 @@ TEST_F(NormalBatchStreamProcessorTest, testMixedGroupBlockWidthsGatherCompleteRo
             cache_config.layer_num = 2;
             auto      full         = std::make_shared<MHAKVCacheSpec>("full", 128, 128 / full_bpk, 1);
             auto      swa          = std::make_shared<MHAKVCacheSpec>("swa", 128, 128, 1);
-            const int full_gid     = full_first ? 0 : 1;
-            const int swa_gid      = 1 - full_gid;
+            // Topology and payload tags are canonical for either input order.
+            const int full_gid     = 0;
+            const int swa_gid      = 1;
             if (full_first) {
                 cache_config.fromGroupedSpecs(
                     {full, swa}, {{0}, {1}}, {CacheGroupType::FULL, CacheGroupType::SWA}, {"full", "swa"});
@@ -3792,6 +3793,27 @@ TEST_F(ChunkedPrefillBatchStreamProcessorTest, testMiddleChunkPreservesNormalDev
     const auto& plain_state = plain_stream->getNormalAsyncDeviceState();
     EXPECT_EQ(plain_state.next_real_seq_len, 4);
     EXPECT_EQ(toVec<int32_t>(plain_state.last_sample_token_gpu), (vector<int32_t>{43}));
+}
+
+TEST_F(NormalBatchStreamProcessorTest, WritebackReadinessExcludesSampledToken) {
+    ModelConfig model;
+    model.max_seq_len = 64;
+    model.vocab_size  = 4;
+    model.num_layers  = 2;
+    CacheConfig cache;
+    initFullCacheConfig(cache, model.num_layers);
+    auto input             = std::make_shared<GenerateInput>();
+    input->input_ids       = hostIntBuffer({1, 2});
+    input->generate_config = std::make_shared<GenerateConfig>();
+    auto stream = std::make_shared<NormalGenerateStream>(input, model, RuntimeConfig{}, ResourceContext{}, nullptr);
+    stream->generate_status_->status = StreamState::RUNNING;
+    NormalBatchStreamProcessor processor(model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache, false);
+    StreamGroups               streams({stream});
+    MergedOutput               output;
+    output.sampler_output.token_ids = torch::tensor({1, 2, 3}, torch::kInt32).reshape({1, 3});
+    ASSERT_TRUE(processor.dispatch(streams, output).ok());
+    EXPECT_EQ(stream->seqLength(), 3);
+    EXPECT_EQ(stream->writebackKVReadyTokenCount(), 2);
 }
 
 }  // namespace rtp_llm

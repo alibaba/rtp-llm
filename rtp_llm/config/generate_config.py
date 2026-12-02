@@ -286,6 +286,9 @@ class GenerateConfig(BaseModel):
 
     # Protocol compatibility: BlockTreeCache DEVICE uploads follow deployment backend configuration.
     enable_remote_cache: bool = True
+    # Optional per-request opt-out. Missing preserves the service-level behavior.
+    enable_p2p_writeback: Optional[bool] = None
+
     group_timeout: Optional[int] = None  # ms
 
     unique_key: str = ""
@@ -779,7 +782,9 @@ class GenerateConfig(BaseModel):
 
             if reasoning_format is None:
                 base_format = ReasoningFormat.from_generate_env_config(
-                    generate_env_config
+                    generate_env_config,
+                    end_think_token_ids=self.end_think_token_ids or None,
+                    tokenizer=tokenizer,
                 )
                 reasoning_format = ReasoningFormat(
                     tag_begin=normalize_think_tag(generate_env_config.think_start_tag),
@@ -820,7 +825,9 @@ class GenerateConfig(BaseModel):
 
         if self.in_think_mode and reasoning_format is None:
             reasoning_format = ReasoningFormat.from_generate_env_config(
-                generate_env_config
+                generate_env_config,
+                end_think_token_ids=self.end_think_token_ids or None,
+                tokenizer=tokenizer,
             )
         return self.finalize_response_format(
             reasoning_format=reasoning_format if self.in_think_mode else None

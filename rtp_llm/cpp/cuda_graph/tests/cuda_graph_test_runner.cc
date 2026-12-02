@@ -144,7 +144,7 @@ public:
                      int64_t                  num_tokens_per_bs,
                      int64_t                  position_id_len_factor,
                      int64_t                  max_context_batch_size,
-
+                     int64_t                  linear_replay_group_count,
                      int64_t                  draft_decode_steps) {
         reset_runner();
         GraphParams params;
@@ -162,6 +162,7 @@ public:
         params.kv_cache_group_tags        = std::move(group_tags);
         params.is_target_verify           = is_target_verify;
         params.position_id_len_factor     = static_cast<int>(position_id_len_factor);
+        params.linear_replay_group_count  = static_cast<int>(linear_replay_group_count);
         params.kernel_block_table_width   = kernel_block_table_width;
 
         auto runner = std::make_unique<CudaGraphRunner>(params, std::move(py_instance));
@@ -315,9 +316,9 @@ PYBIND11_MODULE(libtest_cuda_graph_runner, m) {
              py::arg("is_target_verify")       = false,
              py::arg("num_tokens_per_bs")      = 1,
              py::arg("position_id_len_factor") = 0,
-             py::arg("max_context_batch_size") = 128,
-
-             py::arg("draft_decode_steps")     = 0)
+             py::arg("max_context_batch_size")    = 128,
+             py::arg("linear_replay_group_count") = 0,
+             py::arg("draft_decode_steps")        = 0)
         .def("init_generation_prefill",
              &CudaGraphTestRunner::init_generation_prefill,
              py::arg("py_instance"),

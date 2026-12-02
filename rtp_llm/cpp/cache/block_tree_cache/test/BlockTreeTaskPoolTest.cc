@@ -141,30 +141,34 @@ TEST(BlockTreeTaskPoolTest, ExpiredAbsoluteDeadlineRunsTimeoutInsteadOfTask) {
     EXPECT_TRUE(timeout_ran.load());
 }
 
-TEST(BlockTreeTaskPoolTest, ExpiredTaskCaptureCanSubmitWhenReleased) {
-    BlockTreeTaskPool pool(1, 8, "BlockTreeTaskPoolTest");
+TEST(BlockTreeTaskPoolTest, RepeatedCapacityChecksYieldToQueuedLoadAndBackgroundWork) {
+    BlockTreeTaskPool pool(1, 2, "capacity_check_fairness");
     ASSERT_TRUE(pool.start());
-    std::promise<void> unblock;
-    auto gate = unblock.get_future().share();
-    ASSERT_TRUE(pool.submit(BlockTreeTaskClass::LOAD, [gate] { gate.wait(); }));
-    std::atomic<bool> timeout_ran{false};
-    std::atomic<bool> followup_ran{false};
-    auto lease = std::shared_ptr<int>(new int(0), [&](int* value) {
-        delete value;
-        EXPECT_TRUE(pool.submit(BlockTreeTaskClass::LOAD, [&] { followup_ran.store(true); }));
-    });
-    EXPECT_TRUE(pool.submit(BlockTreeTaskClass::LOAD, [lease] { ADD_FAILURE() << "expired task ran"; },
-                            BlockTreeTaskPool::Clock::now() + std::chrono::hours(1),
-                            [&] { timeout_ran.store(true); }));
-    lease.reset();
-    {
-        std::lock_guard<std::mutex> lock(pool.lifecycle_mutex_);
-        pool.load_queue_.back().deadline = BlockTreeTaskPool::Clock::now() - std::chrono::seconds(1);
+    std::promise<void> started;
+    std::promise<void> release;
+    auto               gate = release.get_future();
+    ASSERT_TRUE(pool.submit(BlockTreeTaskClass::LOAD, [&] {
+        started.set_value();
+        gate.wait();
+    }));
+    started.get_future().wait();
+    std::vector<char>     order;
+    std::function<void()> capacity_check = [&] {
+        order.push_back('C');
+        if (order.size() < 6) {
+            EXPECT_TRUE(pool.submit(BlockTreeTaskClass::CAPACITY_CHECK, capacity_check));
+        }
+    };
+    EXPECT_TRUE(pool.submit(BlockTreeTaskClass::CAPACITY_CHECK, capacity_check));
+    EXPECT_TRUE(pool.submit(BlockTreeTaskClass::BACKGROUND, [&] { order.push_back('B'); }));
+    EXPECT_TRUE(pool.submit(BlockTreeTaskClass::LOAD, [&] { order.push_back('L'); }));
+    for (size_t i = 0; i < 16; ++i) {
+        EXPECT_TRUE(pool.submit(BlockTreeTaskClass::CAPACITY_CHECK, capacity_check));
     }
-    unblock.set_value();
+    EXPECT_EQ(pool.queueSizes().background, 2u);
+    release.set_value();
     pool.waitForIdle();
-    EXPECT_TRUE(timeout_ran.load());
-    EXPECT_TRUE(followup_ran.load());
+    EXPECT_EQ(order, (std::vector<char>{'L', 'C', 'B', 'C', 'C', 'C'}));
 }
 
 TEST(BlockTreeTaskPoolTest, ShutdownRejectsNewTasksAndIsIdempotent) {

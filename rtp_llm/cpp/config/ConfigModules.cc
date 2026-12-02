@@ -48,7 +48,8 @@ std::string PrefillCPConfig::to_string() const {
     oss << "\n all_gather_impl: " << (all_gather_impl == CPAllGatherImpl::FUSED ? "FUSED" : "LEGACY") << "\n"
         << " comm_buffer_size: " << comm_buffer_size << "\n"
         << " kv_cache_sharded: " << kv_cache_sharded << "\n"
-        << " prefill_cp_size: " << prefill_cp_size << "\n";
+        << " prefill_cp_size: " << prefill_cp_size << "\n"
+        << " preserve_tp_layout: " << preserve_tp_layout << "\n";
     return oss.str();
 }
 
@@ -127,13 +128,15 @@ std::string KVCacheConfig::to_string() const {
         << "reserve_block_ratio: " << reserve_block_ratio << "\n"
         << "memory_cache_size_mb: " << memory_cache_size_mb << "\n"
         << "memory_cache_swa_block_ratio: " << memory_cache_swa_block_ratio << "\n"
-        << "memory_cache_sync_timeout_ms: " << memory_cache_sync_timeout_ms << "\n"
+        << "device_host_timeout_ms: " << device_host_timeout_ms << "\n"
         << "disk_cache_paths: " << disk_cache_paths << "\n"
         << "disk_cache_size_mb: " << disk_cache_size_mb << "\n"
         << "disk_cache_buffered_io: " << disk_cache_buffered_io << "\n"
-        << "disk_cache_sync_timeout_ms: " << disk_cache_sync_timeout_ms << "\n"
-        << "disk_cache_evict_timeout_ms: " << disk_cache_evict_timeout_ms << "\n"
-        << "disk_cache_evict_max_pending_bytes: " << disk_cache_evict_max_pending_bytes << "\n"
+        << "disk_to_device_timeout_ms: " << disk_to_device_timeout_ms << "\n"
+        << "host_to_disk_timeout_ms: " << host_to_disk_timeout_ms << "\n"
+        << "block_tree_last_tier_evict_strategy: " << block_tree_last_tier_evict_strategy << "\n"
+        << "device_cache_evict_max_pending_bytes: " << device_cache_evict_max_pending_bytes << "\n"
+        << "host_cache_evict_max_pending_bytes: " << host_cache_evict_max_pending_bytes << "\n"
         << "disk_cache_staging_block_count: " << disk_cache_staging_block_count << "\n"
         << "memory_cache_max_descriptors_per_transfer_batch: " << memory_cache_max_descriptors_per_transfer_batch
         << "\n"
@@ -215,7 +218,8 @@ std::string LinearAttentionConfig::to_string() const {
         << "linear_value_head_dim: " << linear_value_head_dim << "\n"
         << "ssm_state_dtype: " << getDataTypeStr(ssm_state_dtype) << "\n"
         << "conv_state_dtype: " << getDataTypeStr(conv_state_dtype) << "\n"
-        << "supports_history_state_reclaim: " << supports_history_state_reclaim;
+        << "supports_history_state_reclaim: " << supports_history_state_reclaim << "\n"
+        << "replay_vector_gate: " << replay_vector_gate;
     return oss.str();
 }
 // HybridAttentionConfig
@@ -386,7 +390,10 @@ std::string CacheStoreConfig::to_string() const {
         << "p2p_rdma_enable_h2d_copy: " << p2p_rdma_enable_h2d_copy << "\n"
         << "p2p_rdma_staging_total_bytes: " << p2p_rdma_staging_total_bytes << "\n"
         << "p2p_prefill_sender_thread_count: " << p2p_prefill_sender_thread_count << "\n"
-        << "p2p_prefill_sender_queue_size: " << p2p_prefill_sender_queue_size << "\n";
+        << "p2p_prefill_sender_queue_size: " << p2p_prefill_sender_queue_size << "\n"
+        << "p2p_writeback_enable: " << p2p_writeback_enable << "\n"
+        << "p2p_writeback_require_device_prefix: " << p2p_writeback_require_device_prefix << "\n"
+        << "p2p_writeback_max_kv_ratio: " << p2p_writeback_max_kv_ratio << "\n";
     return oss.str();
 }
 
@@ -454,6 +461,7 @@ std::string RuntimeConfig::to_string() const {
         << "warm_up: " << warm_up << "\n"
         << "warm_up_with_loss: " << warm_up_with_loss << "\n"
         << "model_warm_up: " << model_warm_up << "\n"
+        << "enable_linear_replay: " << enable_linear_replay << "\n"
         << "output_dispatcher_worker_count: " << output_dispatcher_worker_count << "\n"
         << "use_batch_decode_scheduler: " << use_batch_decode_scheduler << "\n"
         << "batch_decode_scheduler_config: {\n"

@@ -30,6 +30,7 @@ cc_library(
         "//rtp_llm/cpp/cache:cp_slot_mapper",
         "//rtp_llm/cpp/utils:core_utils",
         "//rtp_llm/cpp/cache:batch_kv_cache_resource",
+        "//rtp_llm/cpp/cache:tp_cache_transfer_layout",
         "//rtp_llm/cpp/cache/connector/p2p/plan:transfer_plan",
         "//rtp_llm/cpp/cache/connector/p2p/transfer:basic_types",
         "@havenask//aios/autil:thread",
@@ -66,8 +67,21 @@ cc_library(
     ],
     deps = [
         "//rtp_llm/cpp/metrics:metrics",
+        "//rtp_llm/cpp/utils:error_code",
         "//rtp_llm/cpp/utils:time_util",
     ]
+)
+
+cc_library(
+    name = "asymmetric_tp_util",
+    srcs = ["AsymmetricTpUtil.cc"],
+    hdrs = ["AsymmetricTpUtil.h"],
+    copts = copts(),
+    deps = ["//rtp_llm/cpp/utils:core_utils"],
+    visibility = [
+        "//rtp_llm/cpp/cache/connector/p2p/test:__pkg__",
+        "//rtp_llm/cpp/model_rpc:__pkg__",
+    ],
 )
 
 cc_library(
@@ -75,6 +89,7 @@ cc_library(
     srcs = [
         "P2PBroadcastClient.cc",
         "DecodeLoadHelper.cc",
+        "DecodeWriteHelper.cc",
         "ComputedLayerCacheBuffer.cc",
         "P2PConnectorResourceStore.cc",
         "PrefillResultStore.cc",
@@ -84,6 +99,8 @@ cc_library(
         "P2PBroadcastClient.h",
         "P2PNotification.h",
         "DecodeLoadHelper.h",
+        "DecodeWriteHelper.h",
+        "P2PWriteRpcUtil.h",
         "ComputedLayerCacheBuffer.h",
         "P2PConnectorResourceStore.h",
         "PrefillResultStore.h",
@@ -116,8 +133,15 @@ cc_library(
         "P2PConnectorAsyncContext.cc",
         "P2PSchedulerPrefillRead.cc",
         "P2PSchedulerDecodeRead.cc",
+        "P2PSchedulerDecodeWrite.cc",
+        "P2PSchedulerPrefillWrite.cc",
         "P2PWorkerPrefillRead.cc",
         "P2PWorkerDecodeRead.cc",
+        "P2PWorkerDecodeWrite.cc",
+        "P2PWorkerPrefillWrite.cc",
+        "P2PWriteWorkerUtil.cc",
+        "P2PWritebackPlanner.cc",
+        "P2PWritebackResourceUtil.cc",
         "P2PConnectorBackend.cc",
         "P2PConnector.cc",
         "P2PConnectorPrefill.cc",
@@ -132,8 +156,15 @@ cc_library(
         "P2PConnectorPrefill.h",
         "P2PSchedulerPrefillRead.h",
         "P2PSchedulerDecodeRead.h",
+        "P2PSchedulerDecodeWrite.h",
+        "P2PSchedulerPrefillWrite.h",
         "P2PWorkerPrefillRead.h",
         "P2PWorkerDecodeRead.h",
+        "P2PWorkerDecodeWrite.h",
+        "P2PWorkerPrefillWrite.h",
+        "P2PWriteWorkerUtil.h",
+        "P2PWritebackPlanner.h",
+        "P2PWritebackResourceUtil.h",
         "P2PWorkerRoute.h",
         "P2PConnector.h",
     ],
@@ -149,6 +180,9 @@ cc_library(
         "//rtp_llm/cpp/cache/connector/p2p/plan:transfer_plan_glue",
         "//rtp_llm/cpp/cache:cache_async_context",
         "//rtp_llm/cpp/cache:batch_kv_cache_resource",
+        "//rtp_llm/cpp/cache:cache_core",
+        "//rtp_llm/cpp/cache/block_tree_cache:block_tree_cache",
+        "//rtp_llm/cpp/utils:grpc_address_util",
         "//rtp_llm/cpp/cache/connector:connector_base",
         "//rtp_llm/cpp/model_rpc:rpc_error_code",
         "//rtp_llm/cpp/model_rpc:tensor_pb_convert",

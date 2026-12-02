@@ -44,18 +44,18 @@ using block_tree_cache_test::ScriptedPerRankBlockTransferEngine;
 inline constexpr int                  kDsv4GroupCount = 7;
 inline constexpr std::chrono::seconds kTransferWaitTimeout{30};
 inline const std::vector<std::string> kDsv4Tags = {
-    "swa_kv", "csa_kv", "indexer_kv", "indexer_state", "csa_state", "hca_kv", "hca_state"};
+    "csa_kv", "csa_state", "hca_kv", "hca_state", "indexer_kv", "indexer_state", "swa_kv"};
 inline const std::vector<CacheGroupType> kDsv4Types = {
-    CacheGroupType::SWA,
-    CacheGroupType::FULL,
     CacheGroupType::FULL,
     CacheGroupType::SWA,
+    CacheGroupType::FULL,
     CacheGroupType::SWA,
     CacheGroupType::FULL,
+    CacheGroupType::SWA,
     CacheGroupType::SWA,
 };
-inline const std::vector<std::string> kDsv4SwaGroupTags  = {"swa_kv", "indexer_state", "csa_state"};
-inline const std::vector<std::string> kDsv4FullGroupTags = {"csa_kv", "indexer_kv", "hca_kv"};
+inline const std::vector<std::string> kDsv4SwaGroupTags  = {"csa_state", "indexer_state", "swa_kv"};
+inline const std::vector<std::string> kDsv4FullGroupTags = {"csa_kv", "hca_kv", "indexer_kv"};
 
 enum class TierLayout {
     HOST_ONLY,
@@ -193,7 +193,8 @@ public:
             }
             if (pause_armed_) {
                 ++phase_entered_;
-                auto context = std::make_shared<TransferBatchAsyncContext>();
+                auto context =
+                    std::make_shared<TransferBatchAsyncContext>(descriptors.size(), nullptr, task.completionProof());
                 pending_.push_back({std::move(task), scripted_success, context});
                 cv_.notify_all();
                 return context;
@@ -201,7 +202,9 @@ public:
         }
         if (!scripted_success) {
             return std::make_shared<CompletedTransferAsyncContext>(
-                ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "scripted transfer failure"));
+                TransferResult::executionException(true, "scripted transfer failure"),
+                descriptors.size(),
+                task.completionProof());
         }
         return PerRankBlockTransferEngine::executeBatch(std::move(task));
     }
@@ -253,7 +256,7 @@ public:
         }
         for (auto& submit : pending) {
             if (!submit.success) {
-                submit.context->complete(ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "scripted transfer failure"));
+                submit.context->complete(TransferResult::executionException(true, "scripted transfer failure"));
                 continue;
             }
             auto context = PerRankBlockTransferEngine::executeBatch(std::move(submit.task));
@@ -385,12 +388,12 @@ inline KVCacheConfig makeTierConfig(TierLayout layout, const std::string& disk_p
     config.enable_device_cache            = true;
     config.enable_memory_cache            = true;
     config.memory_cache_size_mb           = lower_cache_size_mb;
-    config.memory_cache_sync_timeout_ms   = 5000;
+    config.device_host_timeout_ms         = 5000;
     config.enable_disk_cache              = layout == TierLayout::HOST_DISK;
     config.disk_cache_paths               = layout == TierLayout::HOST_DISK ? disk_path : "";
     config.disk_cache_size_mb             = layout == TierLayout::HOST_DISK ? lower_cache_size_mb : 0;
     config.disk_cache_buffered_io         = true;
-    config.disk_cache_sync_timeout_ms     = 5000;
+    config.disk_to_device_timeout_ms      = 5000;
     config.disk_cache_staging_block_count = 8;
     config.enable_crc                     = true;
     config.reuse_cache_tail_blocks        = std::numeric_limits<int>::max();
@@ -1359,7 +1362,7 @@ inline void reclaimAndExpectInitialPools(const std::shared_ptr<KVCacheManager>& 
     ASSERT_NE(cache, nullptr);
     block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
     for (const Tier tier : {Tier::DEVICE, Tier::HOST, Tier::DISK}) {
-        BlockTreeCacheTestPeer::reclaimBlocksForTest(*cache, /*num_blocks=*/4096, tier);
+        BlockTreeCacheTestPeer::dropBlocksForTest(*cache, /*num_blocks=*/4096, tier);
         block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
     }
     const auto stats = cache->getStats();

@@ -65,6 +65,7 @@ from rtp_llm.models_py.triton_kernels.fla.fused_recurrent import (
     fused_recurrent_gated_delta_rule,
 )
 from rtp_llm.models_py.triton_kernels.fla.gdn_gating import fused_gdn_gating
+from rtp_llm.models_py.triton_kernels.linear_replay import LinearReplay
 from rtp_llm.models_py.utils.typed_storage_view import LinearCacheConverter
 from rtp_llm.ops import (
     AttentionConfigs,
@@ -490,6 +491,7 @@ class Qwen3NextGatedDeltaNetBase(torch.nn.Module):
         self.conv_weights = weights[W.linear_attn_conv1d_w].squeeze(1)
         self.dt_bias = weights[W.linear_attn_dt_b]
         self.alog = weights[W.linear_attn_alog]
+        self._linear_replay: Optional[LinearReplay] = None
 
     def forward(
         self,
@@ -1098,6 +1100,19 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
             kv_cache.kv_cache_base.shape[0], -1
         )
         is_target_verify = self._is_target_verify(attn_inputs, attn_meta)
+        if is_target_verify and getattr(kv_cache, "linear_replay", None) is not None:
+            if attn_inputs.linear_replay is None:
+                raise RuntimeError("target LINEAR replay requires round metadata")
+            if ba_ready_stream is not None:
+                torch.cuda.current_stream(mixed_qkv.device).wait_stream(ba_ready_stream)
+            self._linear_replay = LinearReplay.bind(
+                self._linear_replay,
+                self,
+                kv_cache,
+                vector_gate=False,
+                state_v_first=True,
+            )
+            return self._linear_replay(mixed_qkv, a, b, attn_inputs.linear_replay)
         conv_gate = getattr(self, "_decode_conv_gate", None)
         if (
             conv_gate is not None
@@ -1718,7 +1733,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         overlap_ba = not is_prefill and hidden_states.shape[0] <= 512
         fp8_packed_decode = (
             overlap_ba
-            and self._fp8_input_project_pair is not None
+            and getattr(self, "_fp8_input_project_pair", None) is not None
             and getattr(self.decode_gdn, "_packed_decode", None) is not None
         )
         defer_ba_wait = fp8_packed_decode and torch.cuda.is_current_stream_capturing()

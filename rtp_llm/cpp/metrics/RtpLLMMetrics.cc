@@ -724,6 +724,14 @@ void RtpLLMCachePoolMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMCac
     RTP_REPORT_MUTABLE_METRIC(eviction_ref_blocks_metric, collector->eviction_ref_blocks);
     if (collector->report_frozen_ref_blocks) {
         RTP_REPORT_MUTABLE_METRIC(frozen_ref_blocks_metric, collector->frozen_ref_blocks);
+        for (const char* backend : {"local", "kvcm"}) {
+            for (const char* forced : {"false", "true"}) {
+                kmonitor::MetricsTags unfreeze_tags = tags ? *tags : kmonitor::MetricsTags{};
+                unfreeze_tags.AddTag("backend", backend);
+                unfreeze_tags.AddTag("forced", forced);
+                reportKmonMetric(unfreeze_blocks_qps_metric, &unfreeze_tags, 0);
+            }
+        }
     }
     RTP_REPORT_MUTABLE_METRIC(used_ratio_metric, collector->used_ratio);
     if (collector->read_bytes.has_value()) {
@@ -1011,6 +1019,7 @@ void RtpLLMRemoteCacheSDKMetrics::report(const kmonitor::MetricsTags*          t
 
 bool RtpLLMCacheReuseMetrics::init(kmonitor::MetricsGroupManager* manager) {
     REGISTER_GAUGE_MUTABLE_METRIC(device_input_length_metric, "rtp_llm_device_input_length");
+    REGISTER_GAUGE_MUTABLE_METRIC(writeback_reuse_len_metric, "rtp_llm_writeback_reuse_len");
     REGISTER_GAUGE_MUTABLE_METRIC(kv_cache_reuse_length_metric, "rtp_llm_kv_cache_reuse_length");
     REGISTER_GAUGE_MUTABLE_METRIC(stream_cache_device_reuse_length_metric, "rtp_llm_stream_cache_device_reuse_length");
     REGISTER_GAUGE_MUTABLE_METRIC(stream_cache_memory_reuse_length_metric, "rtp_llm_stream_cache_memory_reuse_length");
@@ -1032,6 +1041,11 @@ bool RtpLLMCacheReuseMetrics::init(kmonitor::MetricsGroupManager* manager) {
 }
 
 void RtpLLMCacheReuseMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMCacheReuseMetricsCollector* collector) {
+    if (collector->report_reuse_lengths && collector->writeback_reuse_len >= 0) {
+        kmonitor::MetricsTags reuse_tags = tags ? *tags : kmonitor::MetricsTags{};
+        reuse_tags.AddTag("side", "prefill");
+        reportKmonMetric(writeback_reuse_len_metric, &reuse_tags, collector->writeback_reuse_len);
+    }
     if (collector->report_reuse_metrics) {
         RTP_REPORT_MUTABLE_METRIC(device_input_length_metric, collector->device_input_length);
         RTP_REPORT_MUTABLE_METRIC(kv_cache_reuse_length_metric, collector->kv_cache_reuse_length);

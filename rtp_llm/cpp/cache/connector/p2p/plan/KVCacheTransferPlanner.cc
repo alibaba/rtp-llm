@@ -24,6 +24,50 @@ std::string sideName(bool is_src) {
     return is_src ? "src" : "dst";
 }
 
+bool supportsAsymmetricPageRR(const ShardLayout& src, const ShardLayout& dst, const std::string& tag) {
+    const auto src_cp = src.routeCpSize(tag);
+    const auto dst_cp = dst.routeCpSize(tag);
+    return src.local_full_page_rr && dst.local_full_page_rr && src_cp > 0 && dst_cp > 0
+           && src.effectiveMapping(tag) == CpBlockMappingMode::BLOCK_ROUND_ROBIN
+           && dst.effectiveMapping(tag) == CpBlockMappingMode::BLOCK_ROUND_ROBIN
+           && src.group(tag).policy.active_tail_blocks == 0 && std::max(src_cp, dst_cp) % std::min(src_cp, dst_cp) == 0;
+}
+
+bool validLinearQkvPayload(const ShardLayout::GroupLayout& group) {
+    if (group.kv_scale_stride_bytes != 0 || group.pre_sliced || group.linear_history_rows == 0
+        || group.k_block_payload_bytes == 0 || group.k_block_payload_bytes >= group.kv_block_stride_bytes) {
+        return false;
+    }
+    const auto conv_bytes = group.kv_block_stride_bytes - group.k_block_payload_bytes;
+    const auto row_bytes  = conv_bytes / group.linear_history_rows;
+    return conv_bytes % group.linear_history_rows == 0 && group.linear_q_row_bytes > 0 && group.linear_k_row_bytes > 0
+           && group.linear_v_row_bytes > 0 && group.linear_q_row_bytes <= row_bytes
+           && group.linear_k_row_bytes <= row_bytes - group.linear_q_row_bytes
+           && group.linear_v_row_bytes == row_bytes - group.linear_q_row_bytes - group.linear_k_row_bytes;
+}
+
+bool compatibleLinearQkvLayouts(const ShardLayout& src, const ShardLayout& dst, const std::string& tag) {
+    const auto& sg = src.group(tag);
+    const auto& dg = dst.group(tag);
+    const auto  sh = src.headShardCount(tag);
+    const auto  dh = dst.headShardCount(tag);
+    if (sh <= 0 || dh <= 0 || !validLinearQkvPayload(sg) || !validLinearQkvPayload(dg)
+        || sg.linear_history_rows != dg.linear_history_rows || std::max(sh, dh) % std::min(sh, dh) != 0) {
+        return false;
+    }
+
+    // The side with fewer head shards owns a larger local block. Verify each
+    // transferred component, not just the total byte count.
+    const auto& large   = sh < dh ? sg : dg;
+    const auto& small   = sh < dh ? dg : sg;
+    const auto  ratio   = static_cast<size_t>(std::max(sh, dh) / std::min(sh, dh));
+    const auto  matches = [ratio](size_t wide, size_t narrow) { return wide % ratio == 0 && wide / ratio == narrow; };
+    return matches(large.k_block_payload_bytes, small.k_block_payload_bytes)
+           && matches(large.linear_q_row_bytes, small.linear_q_row_bytes)
+           && matches(large.linear_k_row_bytes, small.linear_k_row_bytes)
+           && matches(large.linear_v_row_bytes, small.linear_v_row_bytes);
+}
+
 // Sub-block count produced by MemoryLayoutStrategy for one block:
 //  - head 不分片的 spec（MLA / Opaque）走 createBasicBlockInfo -> 1 个子块（+scale）
 //  - head 分片的 spec 走 createPartitionedBlockInfo -> K/V 两个子块（+scale 两个）
@@ -101,7 +145,7 @@ std::vector<size_t> KVCacheTransferPlanner::resolveKeys(const KeyShardSpec& spec
 
 bool KVCacheTransferPlanner::ownsPosition(
     const ShardLayout& side, const std::string& tag, size_t pos, size_t count, int cp_rank) {
-    const int cp_size = side.cpSize();
+    const int cp_size = side.routeCpSize(tag);
     if (cp_size <= 0 || cp_rank < 0 || cp_rank >= cp_size) {
         return false;
     }
@@ -158,12 +202,20 @@ KVCacheTransferPlanner::validateTag(const ShardLayout& src, const ShardLayout& d
                          + "': src=" + KVCacheSpecTypeToString(sg.spec_type)
                          + " dst=" + KVCacheSpecTypeToString(dg.spec_type));
     }
+    if (sg.global_kv_heads != dg.global_kv_heads) {
+        return planError("global KV head count mismatch for tag '" + tag + "'");
+    }
 
-    // Linear state is [ssm][conv], not equally sized K/V regions. The
-    // execution converter cannot repartition it across unequal head shards.
-    if (sg.spec_type == KVCacheSpecType::LinearAttention
-        && src.headShardCount(tag) != dst.headShardCount(tag)) {
-        return planError("LinearAttention asymmetric head sharding is unsupported for tag '" + tag + "'");
+    if (sg.spec_type == KVCacheSpecType::LinearAttention) {
+        // Asymmetric routes use explicit per-history-row Q/K/V subspans.
+        // Legacy LINEAR layouts continue to require equal head shards.
+        if (sg.linear_history_rows != 0 || dg.linear_history_rows != 0) {
+            if (!compatibleLinearQkvLayouts(src, dst, tag)) {
+                return planError("incompatible LINEAR_QKV layout for tag '" + tag + "'");
+            }
+        } else if (src.headShardCount(tag) != dst.headShardCount(tag)) {
+            return planError("LinearAttention asymmetric head sharding is unsupported for tag '" + tag + "'");
+        }
     }
     // The side with fewer shards must partition each larger block. Even an
     // MHA spec uses whole-block conversion in a model configured for MLA.
@@ -219,16 +271,12 @@ KVCacheTransferPlanner::validateTag(const ShardLayout& src, const ShardLayout& d
         return planError("sub block count mismatch for tag '" + tag + "'");
     }
 
-    // (b0) CP 形态白名单：只允许 dst 不分片（prefill CP N -> decode CP 1）或两侧完全相等
-    // （今天 §2.1 唯一允许的对称形态）。两侧都分片且不相等（如 p cp=2 -> d cp=4）不予支持：
-    // 那需要「模 lcm(src,dst) 的剩余类 + CRT 求 residue」整套机制，而 vLLM
-    // (_validate_remote_parallel_config) 与 SGLang (common/conn.py 的 assert) 同样禁止
-    // 两侧 CP 并存。挡在这里之后 modulus 恒等于 src.cpSize()，residue 恒等于 src_cp。
-    if (dst.cpSize() != 1 && dst.cpSize() != src.cpSize()) {
+    const int src_cp = src.routeCpSize(tag);
+    const int dst_cp = dst.routeCpSize(tag);
+    if (src_cp != 1 && dst_cp != 1 && dst_cp != src_cp && !supportsAsymmetricPageRR(src, dst, tag)) {
         std::ostringstream oss;
-        oss << "unsupported CP topology for tag '" << tag << "': src cp_size=" << src.cpSize()
-            << " dst cp_size=" << dst.cpSize()
-            << "; dst must be either unsharded (1) or exactly match src";
+        oss << "unsupported CP topology for tag '" << tag << "': src cp_size=" << src_cp << " dst cp_size=" << dst_cp
+            << "; one side must be unsharded, both must match, or local FULL PageRR widths must be divisible";
         return planError(oss.str());
     }
 
@@ -358,10 +406,24 @@ ErrorInfo KVCacheTransferPlanner::buildCpPairs(const ShardLayout&   src,
                                                const std::string&   tag,
                                                std::vector<CpPair>& out) {
     out.clear();
-    const int src_cp_size = src.cpSize();
-    const int dst_cp_size = dst.cpSize();
+    const int src_cp_size = src.routeCpSize(tag);
+    const int dst_cp_size = dst.routeCpSize(tag);
     if (src_cp_size <= 0 || dst_cp_size <= 0) {
         return planError("invalid cp size for tag '" + tag + "'");
+    }
+    if (src_cp_size != dst_cp_size && dst_cp_size > 1 && supportsAsymmetricPageRR(src, dst, tag)) {
+        // Divisible widths keep the joint period bounded by the larger side.
+        const int modulus = std::max(src_cp_size, dst_cp_size);
+        for (int residue = 0; residue < modulus; ++residue) {
+            CpPair pair;
+            pair.src_cp       = residue % src_cp_size;
+            pair.dst_cp       = residue % dst_cp_size;
+            pair.keys.modulus = modulus;
+            pair.keys.residue = residue;
+            pair.filter_prefill_keys = src_cp_size < dst_cp_size;
+            out.push_back(pair);
+        }
+        return ErrorInfo::OkStatus();
     }
 
     // FULL key ownership follows CP; state/SWA endpoint spacing follows group span.
@@ -369,7 +431,7 @@ ErrorInfo KVCacheTransferPlanner::buildCpPairs(const ShardLayout&   src,
     // Transport CP controls ranks/byte slices; state/SWA key spacing follows
     // the physical group's token coverage, including on a single-rank Decode.
     const int  modulus    = is_full_group ?
-                                src_cp_size :
+                                std::max(src_cp_size, dst_cp_size) :
                                 static_cast<int>(src.group(tag).seq_size_per_block / src.cache_key_tokens_per_block);
     const bool src_sliced = src.effectiveSlice(tag) != CpBlockSliceMode::NONE;
     const bool is_compact = !is_full_group && modulus > 1;
@@ -558,14 +620,14 @@ PlanResult KVCacheTransferPlanner::plan(const ShardLayout&              src,
         using Coord = std::pair<int, int>;
         std::map<Coord, std::vector<int>> source_ranks;
         for (int rank = 0; rank < src.rankCount(); ++rank) {
-            source_ranks[{src.cpRank(rank), src.headShard(rank, tag)}].push_back(rank);
+            source_ranks[{src.routeCpRank(rank, tag), src.headShard(rank, tag)}].push_back(rank);
         }
         std::map<Coord, size_t> destination_counts;
         std::vector<size_t>     destination_indices(dst.rankCount());
         for (int rank = 0; rank < dst.rankCount(); ++rank) {
-            destination_indices[rank] = destination_counts[{dst.cpRank(rank), dst.headShard(rank, tag)}]++;
+            destination_indices[rank] = destination_counts[{dst.routeCpRank(rank, tag), dst.headShard(rank, tag)}]++;
         }
-        std::vector<std::vector<const CpPair*>> cp_by_destination(dst.cpSize());
+        std::vector<std::vector<const CpPair*>> cp_by_destination(dst.routeCpSize(tag));
         for (const auto& pair : cp_pairs) {
             cp_by_destination[pair.dst_cp].push_back(&pair);
         }
@@ -575,7 +637,7 @@ PlanResult KVCacheTransferPlanner::plan(const ShardLayout&              src,
         }
 
         for (int dst_rank = 0; dst_rank < dst.rankCount(); ++dst_rank) {
-            const int    dst_cp         = dst.cpRank(dst_rank);
+            const int    dst_cp         = dst.routeCpRank(dst_rank, tag);
             const int    dst_head       = dst.headShard(dst_rank, tag);
             const size_t dst_index      = destination_indices[dst_rank];
             const size_t dst_class_size = destination_counts.at({dst_cp, dst_head});
@@ -606,8 +668,11 @@ PlanResult KVCacheTransferPlanner::plan(const ShardLayout&              src,
                     route.dst_rank      = dst_rank;
                     route.cache_tag     = tag;
                     route.src_keys      = cp_pair.keys;
+                    route.filter_prefill_keys = cp_pair.filter_prefill_keys;
                     route.src_partition = head_pair.src_partition;
                     route.dst_partition = head_pair.dst_partition;
+                    route.linear_qkv_segments =
+                        src.group(tag).linear_history_rows != 0 && src.headShardCount(tag) != dst.headShardCount(tag);
                     assignSlices(src, dst, tag, cp_pair, route.src_slice, route.dst_slice);
 
                     route.src_bytes = viewBytes(src.group(tag), route.src_partition, route.src_slice);
@@ -713,6 +778,12 @@ ErrorInfo validatePipeline(const PipelineTransferLayout& side, int& main_layers,
                 digest.mix(group.pre_sliced);
                 digest.mix(group.global_kv_heads);
                 digest.mix(heads);
+                if (group.linear_history_rows != 0) {
+                    digest.mix(group.linear_history_rows);
+                    digest.mix(group.linear_q_row_bytes);
+                    digest.mix(group.linear_k_row_bytes);
+                    digest.mix(group.linear_v_row_bytes);
+                }
                 digest.mix(shards->physicalCpSize(tag));
             }
         }
@@ -743,37 +814,38 @@ ErrorInfo validatePipeline(const PipelineTransferLayout& side, int& main_layers,
 
 }  // namespace
 
-PlanResult KVCacheTransferPlanner::planStages(const PipelineTransferLayout& prefill,
-                                              const PipelineTransferLayout& decode,
-                                              const std::string&            unique_key) {
+PlanResult KVCacheTransferPlanner::planStages(const PipelineTransferLayout&   source,
+                                              const PipelineTransferLayout&   target,
+                                              const std::string&              unique_key,
+                                              const std::vector<std::string>& excluded_tags) {
     PlanDigest layout_digest;
-    int        prefill_main = 0, decode_main = 0;
-    auto       error = validatePipeline(prefill, prefill_main, layout_digest);
+    int        source_main = 0, target_main = 0;
+    auto       error = validatePipeline(source, source_main, layout_digest);
     if (error.ok()) {
-        error = validatePipeline(decode, decode_main, layout_digest);
+        error = validatePipeline(target, target_main, layout_digest);
     }
     if (!error.ok()) {
         return {{}, std::move(error)};
     }
-    if (prefill_main != decode_main) {
-        return {{}, planError("Prefill and Decode cover different main-model layers")};
+    if (source_main != target_main) {
+        return {{}, planError("PP source and target cover different main-model layers")};
     }
     const auto draftCount = [](const auto& stage) {
         return static_cast<int>(stage.layer_tags.size()) - stage.main_layer_count;
     };
-    const int draft_layers         = draftCount(decode.stages.back());
-    const int prefill_draft_layers = draftCount(prefill.stages.back());
-    if (prefill_draft_layers < draft_layers) {
+    const int draft_layers        = draftCount(target.stages.back());
+    const int source_draft_layers = draftCount(source.stages.back());
+    if (source_draft_layers < draft_layers) {
         return {{},
-                planError("Prefill is missing draft layers required by Decode: Prefill="
-                          + std::to_string(prefill_draft_layers) + " Decode=" + std::to_string(draft_layers))};
+                planError("PP source is missing draft layers required by target: source="
+                          + std::to_string(source_draft_layers) + " target=" + std::to_string(draft_layers))};
     }
 
     TransferPlan result;
     result.layout_digest = layout_digest.hash;
-    for (size_t s = 0, d = 0; s < prefill.stages.size() && d < decode.stages.size();) {
-        const auto& src     = prefill.stages[s];
-        const auto& dst     = decode.stages[d];
+    for (size_t s = 0, d = 0; s < source.stages.size() && d < target.stages.size();) {
+        const auto& src     = source.stages[s];
+        const auto& dst     = target.stages[d];
         const int   src_end = src.main_layer_begin + src.main_layer_count;
         const int   dst_end = dst.main_layer_begin + dst.main_layer_count;
         const auto  append_routes =
@@ -783,8 +855,11 @@ PlanResult KVCacheTransferPlanner::planStages(const PipelineTransferLayout& pref
             for (int layer = begin; layer < end; ++layer) {
                 const auto& src_tags = src.layer_tags[layer - src.main_layer_begin];
                 for (const auto& tag : dst.layer_tags[layer - dst.main_layer_begin]) {
+                    if (std::find(excluded_tags.begin(), excluded_tags.end(), tag) != excluded_tags.end()) {
+                        continue;
+                    }
                     if (std::find(src_tags.begin(), src_tags.end(), tag) == src_tags.end()) {
-                        return planError("Prefill is missing global layer " + std::to_string(layer) + " tag=" + tag);
+                        return planError("PP source is missing global layer " + std::to_string(layer) + " tag=" + tag);
                     }
                     layers_by_tag[tag].push_back(layer);
                 }
@@ -815,9 +890,9 @@ PlanResult KVCacheTransferPlanner::planStages(const PipelineTransferLayout& pref
                     if (result.routes.size() >= static_cast<size_t>(std::numeric_limits<int>::max())) {
                         return planError("PP transfer has too many routes");
                     }
-                    route.route_id = static_cast<int>(result.routes.size());
-                    route.src_rank = src.worker_indices[route.src_rank];
-                    route.dst_rank = dst.worker_indices[route.dst_rank];
+                    route.route_id                = static_cast<int>(result.routes.size());
+                    route.src_rank                = src.worker_indices[route.src_rank];
+                    route.dst_rank                = dst.worker_indices[route.dst_rank];
                     route.src_slice_payload_bytes = src_shards.group(tag).k_block_payload_bytes;
                     route.dst_slice_payload_bytes = dst_shards.group(tag).k_block_payload_bytes;
                     for (int layer : layers) {
@@ -836,8 +911,8 @@ PlanResult KVCacheTransferPlanner::planStages(const PipelineTransferLayout& pref
                               std::min(src_end, dst_end),
                               src.main_shards,
                               dst.main_shards);
-        if (error.ok() && src_end == prefill_main && dst_end == decode_main && draft_layers > 0) {
-            error = append_routes(prefill_main, prefill_main + draft_layers, src.draft_shards, dst.draft_shards);
+        if (error.ok() && src_end == source_main && dst_end == target_main && draft_layers > 0) {
+            error = append_routes(source_main, source_main + draft_layers, src.draft_shards, dst.draft_shards);
         }
         if (!error.ok()) {
             return {{}, std::move(error)};
@@ -891,6 +966,9 @@ uint64_t TransferPlan::digest() const {
         mix(static_cast<uint64_t>(r.dst_bytes));
         mix(static_cast<uint64_t>(r.cache_key_tokens_per_block));
         mix(static_cast<uint64_t>(r.group_tokens_per_block));
+        if (r.linear_qkv_segments) {
+            mix(1);
+        }
     }
     return digest.hash;
 }

@@ -13,7 +13,7 @@ from unittest.mock import patch
 from rtp_llm.config.collective_config import CollectiveConfig
 from rtp_llm.config.engine_config import EngineConfig
 from rtp_llm.config.test.kv_cache_event_test_values import KV_CACHE_EVENT_ENV_CASES
-from rtp_llm.ops import CPAllGatherImpl, HWKernelConfig, RoleType, TaskType
+from rtp_llm.ops import CPAllGatherImpl, HWKernelConfig, RoleType, RuntimeConfig, TaskType
 from rtp_llm.server.server_args.util import str2_cp_all_gather_impl
 from rtp_llm.utils import backend_registry
 from rtp_llm.utils.backend_registry import register_backend_hook
@@ -536,6 +536,103 @@ class KVCacheControlArgumentsTest(TestCase):
             )
 
 
+class EnvArgumentParserTest(TestCase):
+    def test_environment_mappings_do_not_leak_between_parsers(self):
+        from rtp_llm.server.server_args.server_args import EnvArgumentParser
+
+        first_parser = EnvArgumentParser()
+        first_parser.add_argument("--value", type=int, default=1)
+        second_parser = EnvArgumentParser()
+        second_parser.add_argument(
+            "--value", env_name="OTHER_VALUE", type=int, default=2
+        )
+        with patch.dict(os.environ, {"VALUE": "3", "OTHER_VALUE": "4"}, clear=True):
+            self.assertEqual(first_parser.parse_args([]).value, 3)
+            self.assertEqual(second_parser.parse_args([]).value, 4)
+
+
+class LinearReplayArgumentsTest(TestCase):
+    def test_default_is_enabled(self):
+        from rtp_llm.server.server_args import server_args
+
+        self.assertTrue(RuntimeConfig().enable_linear_replay)
+        with patch.dict(os.environ, {}, clear=True):
+            configs = server_args.setup_args([])
+        self.assertTrue(configs.runtime_config.enable_linear_replay)
+
+    def test_environment_configures_linear_replay(self):
+        from rtp_llm.server.server_args import server_args
+
+        for value, expected in (("1", True), ("0", False)):
+            for args in (None, []):
+                with self.subTest(value=value, args=args):
+                    with (
+                        patch.dict(
+                            os.environ,
+                            {"ENABLE_LINEAR_REPLAY": value},
+                            clear=True,
+                        ),
+                        patch.object(sys, "argv", ["prog"]),
+                    ):
+                        configs = server_args.setup_args(args)
+                    self.assertIs(configs.runtime_config.enable_linear_replay, expected)
+
+    def test_cli_overrides_environment(self):
+        from rtp_llm.server.server_args import server_args
+
+        for env_value, cli_value, expected in (
+            ("1", "0", False),
+            ("0", "1", True),
+        ):
+            with self.subTest(env_value=env_value, cli_value=cli_value):
+                with patch.dict(
+                    os.environ,
+                    {"ENABLE_LINEAR_REPLAY": env_value},
+                    clear=True,
+                ):
+                    configs = server_args.setup_args(
+                        ["--enable_linear_replay", cli_value]
+                    )
+                self.assertIs(configs.runtime_config.enable_linear_replay, expected)
+
+    def test_runtime_config_pickle_round_trip(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                config = RuntimeConfig()
+                config.enable_linear_replay = enabled
+                config.max_generate_batch_size = 17
+                config.model_warm_up = False
+                config.output_dispatcher_worker_count = 3
+
+                restored = pickle.loads(pickle.dumps(config))
+                self.assertIs(restored.enable_linear_replay, enabled)
+                self.assertEqual(restored.max_generate_batch_size, 17)
+                self.assertFalse(restored.model_warm_up)
+                self.assertEqual(restored.output_dispatcher_worker_count, 3)
+
+    def test_legacy_runtime_config_pickle_uses_default_replay(self):
+        config = RuntimeConfig()
+        config.enable_linear_replay = True
+        config.max_generate_batch_size = 17
+        config.model_name = "linear-replay-test"
+        config.model_warm_up = False
+        config.output_dispatcher_worker_count = 3
+        state = config.__getstate__()
+        self.assertEqual(len(state), 15)
+
+        for size in (12, 13, 14):
+            with self.subTest(size=size):
+                restored = RuntimeConfig.__new__(RuntimeConfig)
+                restored.__setstate__(state[:size])
+                self.assertTrue(restored.enable_linear_replay)
+                self.assertEqual(restored.max_generate_batch_size, 17)
+                self.assertEqual(restored.model_name, "linear-replay-test")
+                self.assertIs(restored.model_warm_up, size < 13)
+                self.assertEqual(
+                    restored.output_dispatcher_worker_count, 3 if size >= 14 else 0
+                )
+
+
 class CacheConfigArgumentsTest(TestCase):
     def test_pool_block_weights_default_env_and_cli_precedence(self):
         from_env = '{"full":8,"linear":1}'
@@ -600,7 +697,7 @@ class CacheConfigArgumentsTest(TestCase):
         "enable_memory_cache": ("enable_host_cache", True),
         "enable_disk_cache": ("enable_memory_cache_disk", True),
         "memory_cache_size_mb": ("host_cache_size_mb", 1024),
-        "memory_cache_sync_timeout_ms": ("host_cache_sync_timeout_ms", 1234),
+        "device_host_timeout_ms": ("host_cache_sync_timeout_ms", 1234),
         "block_tree_memory_evict_low_watermark_ratio": (
             "block_tree_host_evict_low_watermark_ratio",
             0.72,
@@ -612,7 +709,7 @@ class CacheConfigArgumentsTest(TestCase):
         "disk_cache_paths": ("memory_cache_disk_paths", "/tmp/cache-args-test"),
         "disk_cache_size_mb": ("memory_cache_disk_size_mb", 2048),
         "disk_cache_buffered_io": ("memory_cache_disk_buffered_io", False),
-        "disk_cache_sync_timeout_ms": ("memory_cache_disk_sync_timeout_ms", 2345),
+        "disk_to_device_timeout_ms": ("memory_cache_disk_sync_timeout_ms", 2345),
     }
 
     @classmethod
@@ -660,36 +757,28 @@ class CacheConfigArgumentsTest(TestCase):
     def test_disk_timeouts_support_independent_env_and_cli_overrides(self):
         cases = (
             ([], {}, (3000, 3000)),
-            ([], {"DISK_CACHE_SYNC_TIMEOUT_MS": "4321"}, (4321, 3000)),
+            ([], {"DISK_TO_DEVICE_TIMEOUT_MS": "4321"}, (4321, 3000)),
             (
                 [],
                 {
-                    "DISK_CACHE_SYNC_TIMEOUT_MS": "4321",
-                    "DISK_CACHE_EVICT_TIMEOUT_MS": "-1",
-                },
-                (4321, -1),
-            ),
-            (
-                [],
-                {
-                    "DISK_CACHE_SYNC_TIMEOUT_MS": "200",
-                    "DISK_CACHE_EVICT_TIMEOUT_MS": "45000",
+                    "DISK_TO_DEVICE_TIMEOUT_MS": "200",
+                    "HOST_TO_DISK_TIMEOUT_MS": "45000",
                 },
                 (200, 45000),
             ),
             (
-                ["--disk_cache_sync_timeout_ms", "100"],
+                ["--disk_to_device_timeout_ms", "100"],
                 {
-                    "DISK_CACHE_SYNC_TIMEOUT_MS": "200",
-                    "DISK_CACHE_EVICT_TIMEOUT_MS": "45000",
+                    "DISK_TO_DEVICE_TIMEOUT_MS": "200",
+                    "HOST_TO_DISK_TIMEOUT_MS": "45000",
                 },
                 (100, 45000),
             ),
             (
-                ["--disk_cache_evict_timeout_ms", "60000"],
+                ["--host_to_disk_timeout_ms", "60000"],
                 {
-                    "DISK_CACHE_SYNC_TIMEOUT_MS": "200",
-                    "DISK_CACHE_EVICT_TIMEOUT_MS": "45000",
+                    "DISK_TO_DEVICE_TIMEOUT_MS": "200",
+                    "HOST_TO_DISK_TIMEOUT_MS": "45000",
                 },
                 (200, 60000),
             ),
@@ -700,8 +789,8 @@ class CacheConfigArgumentsTest(TestCase):
                 config = pickle.loads(pickle.dumps(config))
                 self.assertEqual(
                     (
-                        config.disk_cache_sync_timeout_ms,
-                        config.disk_cache_evict_timeout_ms,
+                        config.disk_to_device_timeout_ms,
+                        config.host_to_disk_timeout_ms,
                     ),
                     expected,
                 )
@@ -720,8 +809,8 @@ class CacheConfigArgumentsTest(TestCase):
             with self.subTest(args=args, env=env):
                 config = self.parse_cache_config(args, env)
                 self.assertEqual(config.kvcm_task_timeout_ms, expected)
-                self.assertEqual(config.memory_cache_sync_timeout_ms, 10000)
-                self.assertEqual(config.disk_cache_sync_timeout_ms, 3000)
+                self.assertEqual(config.device_host_timeout_ms, 10000)
+                self.assertEqual(config.disk_to_device_timeout_ms, 3000)
                 self.assertEqual(config.kvcm_get_timeout_ms, 12000)
                 self.assertEqual(config.kvcm_put_timeout_ms, 12000)
 
@@ -734,6 +823,9 @@ class CacheConfigArgumentsTest(TestCase):
             ("btc_crc_slot_count", "3"),
             ("disk_cache_read_thread_count", "4"),
             ("disk_cache_write_thread_count", "6"),
+            ("memory_cache_sync_timeout_ms", "1234"),
+            ("disk_cache_sync_timeout_ms", "2345"),
+            ("disk_cache_evict_timeout_ms", "45000"),
             ("block_tree_frozen_recovery_interval_ms", "0"),
             ("block_tree_frozen_recovery_query_timeout_ms", "750"),
             ("block_pool_frozen_abort_lower_ratio", "0.35"),
@@ -2483,6 +2575,24 @@ class ServerArgsSetTest(TestCase):
         parser.parse_args(["--gpu_batch_wait_ms", "500", "--gpu_max_batch_size", "8"])
         self.assertEqual(cfg.vit_config.gpu_max_batch_size, 8)
         self.assertEqual(cfg.vit_config.gpu_batch_wait_ms, 500)
+
+    def test_oss_endpoint_rewrite_environment_and_cli(self):
+        from rtp_llm.config.py_config_modules import VitConfig
+        from rtp_llm.server.server_args.server_args import EnvArgumentParser
+        from rtp_llm.server.server_args.vit_group_args import init_vit_group_args
+
+        config = VitConfig()
+        parser = EnvArgumentParser()
+        parser.set_root_config(config)
+        init_vit_group_args(parser, config)
+        with patch.dict(os.environ, {"ENABLE_OSS_INTERNAL_ENDPOINT_REWRITE": "0"}):
+            parser.parse_args([])
+            self.assertFalse(config.enable_oss_internal_endpoint_rewrite)
+            self.assertFalse(
+                pickle.loads(pickle.dumps(config)).enable_oss_internal_endpoint_rewrite
+            )
+            parser.parse_args(["--enable_oss_internal_endpoint_rewrite", "1"])
+            self.assertTrue(config.enable_oss_internal_endpoint_rewrite)
 
     def test_repetition_detection_config(self):
         """Test that repetition detection args bind to PyEnvConfigs."""

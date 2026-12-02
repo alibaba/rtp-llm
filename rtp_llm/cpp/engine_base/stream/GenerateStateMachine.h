@@ -92,7 +92,7 @@ public:
 private:
     void handleWaiting();
     void handleLoading();
-    void handleRunning(bool coalesce_mtp_lookahead);
+    void handleRunning(bool coalesce_mtp_lookahead = false);
     void transitionToRunning();
     void releaseResource();
 

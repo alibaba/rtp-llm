@@ -87,7 +87,9 @@ class GdnCompositionTest(unittest.TestCase):
                 meta = SimpleNamespace(
                     is_target_verify=steps > 1, is_cp_linear_attn=False
                 )
-                cache = SimpleNamespace(kv_cache_base=state, seq_size_per_block=128)
+                cache = SimpleNamespace(
+                    kv_cache_base=state, seq_size_per_block=128, linear_replay=None
+                )
 
                 def recurrence(*args):
                     g, beta = fused_gdn_gating(a_log, a, b, dt)
@@ -295,7 +297,9 @@ class GdnDecodeConvGateSM90Test(unittest.TestCase):
 
     @staticmethod
     def run_decode(layer, hidden, packed, inputs, meta):
-        cache = SimpleNamespace(kv_cache_base=packed, seq_size_per_block=64)
+        cache = SimpleNamespace(
+            kv_cache_base=packed, seq_size_per_block=64, linear_replay=None
+        )
         return layer(hidden, None, cache, inputs, meta)
 
     def assert_exact_decode(self, expected, actual, ref_state, state, initial):

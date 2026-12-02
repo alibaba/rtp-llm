@@ -1,9 +1,11 @@
 #pragma once
+#include "rtp_llm/cpp/cache/connector/Meta.h"
 
 #include <atomic>
 #include <cassert>
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -14,9 +16,10 @@
 #include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/AsyncContext.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
+#include "rtp_llm/cpp/cache/LinearReplayPool.h"
+#include "rtp_llm/models_py/bindings/LinearReplay.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCache.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorResourceStore.h"
-#include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferCompletionQuery.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
 #include "rtp_llm/cpp/model_rpc/proto/model_rpc_service.grpc.pb.h"
 #include "kmonitor/client/MetricsReporter.h"
@@ -31,10 +34,10 @@ using BlockTreeCacheLayoutConstPtr = std::shared_ptr<const BlockTreeCacheLayout>
 class PrefillCacheHitMetricsReporter;
 class KVCacheAllocationWaitState;
 class P2PConnector;
+class WritebackSourceBudget;
+class WritebackStepTracker;
 class Meta;
 class KVCacheEventReporter;
-class FrozenTaskRecovery;
-class TransferCompletionCleanup;
 
 class KVCacheManager {
 public:
@@ -131,6 +134,20 @@ public:
     // for mtp module
     GroupedCacheLayerLayout getMTPModuleGroupedCacheLayerLayout(int mtp_module_id) const;
 
+    const std::map<std::string, std::vector<std::optional<torch_ext::LinearReplayLayerCache>>>&
+    linearReplayByTag() const {
+        return linear_replay_by_tag_;
+    }
+    std::shared_ptr<LinearReplayLease> acquireLinearReplaySlot();
+    // A nonnegative token position retains exactly its canonical state block
+    // per group; -1 retains the complete active tail.
+    std::shared_ptr<LinearReplayBlockHold> holdLinearReplayBlocks(const BatchKVCacheResourcePtr& resource,
+                                                                  int state_token_position = -1);
+    bool makeLinearReplayTailsPrivate(const BatchKVCacheResourcePtr& resource,
+                                      int                            min_processed_length                      = -1,
+                                      const std::vector<std::shared_ptr<LinearReplayBlockHold>>& request_holds = {});
+    void markLinearReplayStarted(const BatchKVCacheResourcePtr& resource, int processed_length);
+
     // 资源统计和信息查询
     size_t      freeBlocksNum() const;
     size_t      availableBlocksNum() const;
@@ -142,6 +159,7 @@ public:
 
     // 系统资源管理
     void regUserMr(size_t model_id, std::shared_ptr<CacheStore> cache_store = nullptr);
+    void stopP2PConnector();
     void stopMetricsReporter();
 
     // CacheStore ownership, read during model forward
@@ -192,17 +210,6 @@ public:
                        int64_t                              deadline_ms,
                        int64_t                              deadline_clock_offset_ms,
                        int                                  chunk_id = 0);
-    // One observation of the original execution; does not release frozen references.
-    TransferCompletionQueryResult queryTransferCompletion(const FrozenTask::ExecutionInfo& execution,
-                                                          int                              timeout_ms) const;
-
-    TransferCompletionForgetResult forgetTransferCompletion(const TransferCompletionTarget&            target,
-                                                            const std::vector<TransferExecutionTrace>& traces,
-                                                            int timeout_ms) const;
-
-    // Snapshot both existing owners; taking a snapshot does not transfer custody.
-    std::vector<std::shared_ptr<FrozenTask>> frozenTasks() const;
-
     BlockTreeCachePtr blockTreeCache() const {
         return block_tree_cache_;
     }
@@ -218,22 +225,40 @@ public:
         return cp_slot_mapper_;
     }
 
+    bool writebackEnabled() const;
+    // Call once per non-skipped Decode model step, from the executor on each TP/PP rank.
+    uint64_t beginWritebackStep();
+    void     publishWritebackStep(uint64_t step, const std::shared_ptr<torch::Event>& event = {});
+
+    std::shared_ptr<AsyncContext> asyncWriteBack(const BatchKVCacheResourcePtr& resource,
+                                                 const CompleteTokenIdsPtr&     tokens,
+                                                 int                            input_length,
+                                                 int                            kv_ready_token_count,
+                                                 const Meta&                    meta) noexcept;
+
+    void handleWrite(const P2PConnectorStartWriteBackRequestPB& request,
+                     P2PConnectorStartWriteBackResponsePB&      response,
+                     std::function<bool()>                      is_cancelled = nullptr);
+
+    void cancelP2PWrite(const P2PConnectorCancelWriteBackRequestPB& request,
+                        P2PConnectorStartWriteBackResponsePB&       response);
+
+    bool hasP2PWriteback() const;
+    void stopWriteback(int64_t steady_deadline_ms = 0);
+
 private:
+    void                              initLinearReplayPool();
     std::function<void()>             allocationChangeCallback() const;
     void                              reportMetricsLoop();
-    void                              missingCleanupLoop();
-    void                              stopMissingCleanup();
     void                              reportPrefillCacheHitMetrics(const MallocInfo& malloc_info, bool is_first_malloc);
     bool                              initP2PConnector();
     std::shared_ptr<BroadcastManager> createMultiRankBlockTransferManager() const;
-    TransferTaskRegistry::State       localTransferCompletion(const TransferExecutionTrace& trace_id) const;
-    TransferTaskRegistry::ForgetResult localForgetTransferCompletion(const TransferExecutionTrace& trace_id) const;
-    bool                               startFrozenTaskRecovery();
-    void                               stopFrozenTaskRecovery() noexcept;
-
     // 成员变量
     CacheConfig                config_;
     CoordinatorCacheManagerPtr coordinator_manager_;
+    std::map<std::string, std::vector<std::optional<torch_ext::LinearReplayLayerCache>>> linear_replay_by_tag_;
+    std::shared_ptr<LinearReplaySlotPool>        linear_replay_slots_;
+    std::shared_ptr<LinearReplayRetirementQueue> linear_replay_retirement_;
 
     const kmonitor::MetricsReporterPtr metrics_reporter_;
     const KVCacheConfig                kv_cache_config_;
@@ -242,6 +267,8 @@ private:
     const SpeculativeExecutionConfig   sp_config_;
     const PDSepConfig                  pd_sep_config_;
     const CacheStoreConfig             cache_store_config_;
+    uint64_t                                            writeback_step_ = 0;
+    std::shared_ptr<WritebackStepTracker> writeback_step_tracker_;
     const bool                         use_device_malloc_block_pool_;
     const bool                         warmup_;
     const BlockTreeCacheLayoutConstPtr block_tree_layout_;
@@ -255,20 +282,14 @@ private:
     std::atomic<bool> stop_{false};
     std::thread       metrics_reporter_thread_;
 
-    std::mutex              missing_cleanup_mutex_;
-    std::condition_variable missing_cleanup_cv_;
-    bool                    missing_cleanup_stopped_{false};
-    std::thread             missing_cleanup_thread_;
 
     BlockTreeCachePtr                           block_tree_cache_;
-    std::shared_ptr<BroadcastManager>           transfer_broadcast_manager_;
-    std::unique_ptr<FrozenTaskRecovery>         frozen_task_recovery_;
-    std::shared_ptr<TransferCompletionCleanup>  completion_cleanup_;
     std::shared_ptr<KVCacheAllocationWaitState> allocation_wait_state_;
 
     mutable std::mutex                 cache_status_snapshot_mutex_;
     std::shared_ptr<const KVCacheInfo> cache_status_snapshot_;
     std::shared_ptr<P2PConnector>      p2p_connector_;
+    std::shared_ptr<WritebackSourceBudget> writeback_source_budget_;
     std::string                        p2p_pipeline_layout_;
 
     mutable std::mutex          cache_store_mutex_;

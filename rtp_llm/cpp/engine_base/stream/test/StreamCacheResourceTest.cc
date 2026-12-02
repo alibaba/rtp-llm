@@ -28,6 +28,7 @@
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorAsyncContext.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnector.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorPrefill.h"
+#include "rtp_llm/cpp/cache/connector/p2p/PrefillResultStore.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorResourceStore.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BoundedThreadTestUtils.h"
@@ -108,8 +109,11 @@ private:
     std::function<void()> observer_;
 };
 
-std::shared_ptr<LoadAsyncContext>
-makeAllocatorLoadContext(size_t matched_blocks, const std::vector<Tier>& source_tiers, bool commit = true) {
+std::shared_ptr<LoadAsyncContext> makeAllocatorLoadContext(size_t                   local_matched_blocks,
+                                                           const std::vector<Tier>& source_tiers,
+                                                           bool                     commit                     = true,
+                                                           size_t                   matched_device_blocks      = 0,
+                                                           size_t                   matched_device_host_blocks = 0) {
     auto coordinator = std::make_shared<LoadContextCoordinator>(
         [](const std::shared_ptr<LoadAsyncContext>&) { return true; }, [](LoadAsyncContext&) {});
     std::vector<TransferDescriptor> descriptors;
@@ -123,9 +127,13 @@ makeAllocatorLoadContext(size_t matched_blocks, const std::vector<Tier>& source_
                                  BlockIndicesType{1},
                                  /*initial_owner=*/false);
     }
-    auto context =
-        coordinator->create(std::move(descriptors), std::vector<bool>(source_tiers.size(), false), matched_blocks);
-    EXPECT_TRUE(coordinator->registerContext(context));
+    auto context = coordinator->create(std::move(descriptors),
+                                       std::vector<bool>(source_tiers.size(), false),
+                                       {},
+                                       local_matched_blocks,
+                                       matched_device_blocks,
+                                       matched_device_host_blocks);
+    EXPECT_NE(context, nullptr);
     if (commit) {
         EXPECT_TRUE(context->commit());
     }
@@ -388,8 +396,8 @@ protected:
         generate_input->generate_config = generate_config;
         ModelConfig model_config;
         model_config.attn_config.tokens_per_block = 2;
+        model_config.vocab_size                   = 1024;
         RuntimeConfig runtime_config;
-        model_config.vocab_size  = 1024;
         model_config.max_seq_len = 2048;
         stream_                  = std::make_shared<NormalGenerateStream>(
             generate_input, model_config, runtime_config, resource_context, nullptr);
@@ -460,7 +468,7 @@ protected:
                         {resource.batch_kv_cache_resource_->cacheKeys(0).front()}, resources, false, seed_resident)
                     .accepted_resource_count
                 == 1);
-            group->releaseSingleBlock(Tier::HOST, block, BlockTreeRefType::CACHE);
+            group->unreferenceBlocks(Tier::HOST, {block}, BlockTreeRefType::CACHE);
         }
 
         auto& resource                                                 = stream_->streamCacheResource();
@@ -1246,16 +1254,16 @@ TEST_F(StreamCacheResourceTest, LinearHistoryAsyncReservationJoinsOnlyAtPhysical
         // Missing publication must not silently allocate against an unknown
         // committed watermark. The stale-block-table guard applies with or
         // without the reclaim forecast policy.
-        EXPECT_TRUE(stream_->needsAsyncBookkeepingJoinForKvReservation());
+        EXPECT_FALSE(stream_->prepareMtpCacheForNextStep());
         GenerateStream::NormalAsyncDeviceState state;
         state.next_real_seq_len = 14;
         stream_->setNormalAsyncDeviceState(state);
         EXPECT_EQ(resource.singleBatchNeedBlocks(14, 0), 0);
-        EXPECT_FALSE(stream_->needsAsyncBookkeepingJoinForKvReservation());
+        EXPECT_TRUE(stream_->prepareMtpCacheForNextStep());
         state.next_real_seq_len = 15;
         stream_->setNormalAsyncDeviceState(state);
         EXPECT_GT(resource.singleBatchNeedBlocks(15, 0), 0);
-        EXPECT_EQ(stream_->needsAsyncBookkeepingJoinForKvReservation(), enabled);
+        EXPECT_EQ(stream_->prepareMtpCacheForNextStep(), !enabled);
         stream_->decPendingAsyncBookkeepingAndMaybeRelease();
     }
 }
@@ -1273,13 +1281,40 @@ TEST_F(StreamCacheResourceTest, LinearHistoryAsyncReservationKeepsBaseJoinGuardW
         commitLinearHistoryToken();
         ASSERT_TRUE(stream_->streamCacheResource().incrKVBlock().ok());
         stream_->incPendingAsyncBookkeeping();
-        EXPECT_TRUE(stream_->needsAsyncBookkeepingJoinForKvReservation());
+        EXPECT_FALSE(stream_->prepareMtpCacheForNextStep());
         GenerateStream::NormalAsyncDeviceState state;
         state.next_real_seq_len = 14;
         stream_->setNormalAsyncDeviceState(state);
         // Once published, the base policy allocates from the published length.
-        EXPECT_FALSE(stream_->needsAsyncBookkeepingJoinForKvReservation());
+        EXPECT_TRUE(stream_->prepareMtpCacheForNextStep());
         stream_->decPendingAsyncBookkeepingAndMaybeRelease();
+    }
+}
+
+TEST_F(StreamCacheResourceTest, LinearHistoryReclaimRequiresLegacyGroupWhenReplayIsEnabled) {
+    for (const bool has_legacy_group : {false, true}) {
+        SCOPED_TRACE(has_legacy_group);
+        auto config                        = test::makeSimpleHybridMhaCacheConfig(4, 16, 2, DataType::TYPE_FP16, 2);
+        config.enable_linear_cache_reclaim = true;
+        if (has_legacy_group) {
+            auto groups = config.groups();
+            auto layers = config.topology().layers();
+            auto legacy = config.group("linear");
+            legacy.tag  = "legacy_linear";
+            legacy.spec = test::makeLinearSpec(
+                legacy.tag, config.seq_size_per_block, config.dtype, /*local_head_num_kv=*/1, /*size_per_head=*/1);
+            const auto layer_ids = config.layerIdsForGroup("linear");
+            ASSERT_GT(layer_ids.size(), 1u);
+            layers.at(static_cast<size_t>(layer_ids.back())).group_tags = {legacy.tag};
+            groups.push_back(std::move(legacy));
+            config.setTopology(std::move(groups), std::move(layers));
+        }
+        const auto replay_group = static_cast<int>(config.topology().groupIdForTag("linear"));
+        config.linear_replay =
+            LinearReplayPlan::create({replay_group}, 1, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
+        prepareResourceWithCacheConfig(config, {1, 2, 3, 4}, false, RoleType::PDFUSION, {}, 1);
+
+        EXPECT_EQ(stream_->streamCacheResource().canReclaimLinearHistory(1), has_legacy_group);
     }
 }
 
@@ -1319,6 +1354,230 @@ TEST_F(StreamCacheResourceTest, testWarmUpFakeInitUsesTaggedTopology) {
 
     stream_->fakeInitKVBlock(2);
     EXPECT_EQ(resource.kvCache().blocks(0, "__warmup__").size(), 2);
+}
+
+TEST_F(StreamCacheResourceTest, LinearReplayLeaseFollowsExecutorConfigAcrossRequestFlags) {
+    auto config = test::makeSimpleHybridMhaCacheConfig(4, 16, 2, DataType::TYPE_FP16, 2);
+    const auto linear_group = static_cast<int>(config.topology().groupIdForTag("linear"));
+    config.linear_replay =
+        LinearReplayPlan::create({linear_group}, 2, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
+    prepareResourceWithCacheConfig(config, {1, 2, 3, 4, 5, 6}, false, RoleType::DECODE);
+
+    auto& resource = stream_->streamCacheResource();
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    stream_->setSeqLength(7);
+    stream_->setIsContextStream(false);
+    stream_->generate_input_->generate_config->force_disable_sp_run = true;
+
+    ASSERT_TRUE(resource.incrKVBlock().ok());
+    ASSERT_NE(resource.linearReplayLease(), nullptr);
+    EXPECT_TRUE(stream_->prepareLinearReplayRound().ok());
+}
+
+TEST_F(StreamCacheResourceTest, CancelledReplayRoundRetainsLeaseUntilBookkeepingFinishes) {
+    auto       config       = test::makeSimpleHybridMhaCacheConfig(4, 16, 2, DataType::TYPE_FP16, 2);
+    const auto linear_group = static_cast<int>(config.topology().groupIdForTag("linear"));
+    config.linear_replay =
+        LinearReplayPlan::create({linear_group}, 1, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
+    prepareResourceWithCacheConfig(config, {1, 2, 3, 4, 5, 6}, false, RoleType::DECODE);
+
+    auto& resource = stream_->streamCacheResource();
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    EXPECT_FALSE(stream_->prepareLinearReplayRound().ok());
+    stream_->setSeqLength(7);
+    stream_->setIsContextStream(false);
+    ASSERT_TRUE(resource.incrKVBlock().ok());
+
+    stream_->incPendingAsyncBookkeeping();
+    auto pending_guard = std::shared_ptr<void>(
+        nullptr, [stream = stream_](void*) { stream->decPendingAsyncBookkeepingAndMaybeRelease(); });
+    // Reproduce an RPC cancellation after scheduling but before replay gather.
+    std::thread cancel([stream = stream_] { stream->reportError(ErrorCode::CANCELLED, "cancel after admission"); });
+    cancel.join();
+    ASSERT_FALSE(stream_->isActive());
+    auto round = stream_->prepareLinearReplayRound();
+    ASSERT_TRUE(round.ok()) << round.status();
+    ASSERT_NE(round->state_block_hold, nullptr);
+    const auto slot                                 = round->lease->slot_id;
+    auto       late_window                          = std::make_shared<GenerateStream::LinearReplayWindow>();
+    late_window->lease                              = round->lease;
+    std::weak_ptr<LinearReplayLease> previous_lease = round->lease;
+
+    ASSERT_TRUE(stream_->prepareMtpCacheForNextStep());
+    EXPECT_EQ(stream_->moveToNext(), StreamState::FINISHED);
+    EXPECT_FALSE(resource.isResourceReleased());
+    EXPECT_TRUE(stream_->isDeferredReleasePending());
+    pending_guard.reset();
+    EXPECT_TRUE(resource.isResourceReleased());
+    EXPECT_FALSE(stream_->prepareLinearReplayRound().ok());
+    stream_->publishLinearReplayWindow(late_window);
+    EXPECT_EQ(resource.linear_replay_.window, nullptr);
+    EXPECT_EQ(cache_manager_->acquireLinearReplaySlot(), nullptr);
+
+    round            = absl::FailedPreconditionError("round ownership released");
+    EXPECT_EQ(cache_manager_->acquireLinearReplaySlot(), nullptr);
+    late_window.reset();
+    EXPECT_TRUE(previous_lease.expired());
+    auto replacement = cache_manager_->acquireLinearReplaySlot();
+    ASSERT_NE(replacement, nullptr);
+    EXPECT_EQ(replacement->slot_id, slot);
+}
+
+TEST_F(StreamCacheResourceTest, ReplayWindowRequiresTheCurrentRequestLease) {
+    auto       config       = test::makeSimpleHybridMhaCacheConfig(4, 16, 2, DataType::TYPE_FP16, 2);
+    const auto linear_group = static_cast<int>(config.topology().groupIdForTag("linear"));
+    config.linear_replay =
+        LinearReplayPlan::create({linear_group}, 2, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
+    prepareResourceWithCacheConfig(config, {1, 2, 3, 4, 5, 6}, false, RoleType::DECODE);
+    auto& resource = stream_->streamCacheResource();
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    stream_->setSeqLength(7);
+    stream_->setIsContextStream(false);
+    ASSERT_TRUE(resource.incrKVBlock().ok());
+
+    auto other = cache_manager_->acquireLinearReplaySlot();
+    ASSERT_NE(other, nullptr);
+    auto window   = std::make_shared<GenerateStream::LinearReplayWindow>();
+    window->lease = other;
+    stream_->publishLinearReplayWindow(window);
+    EXPECT_EQ(resource.linear_replay_.window, nullptr);
+
+    window->lease = resource.linearReplayLease();
+    stream_->publishLinearReplayWindow(window);
+    EXPECT_EQ(resource.linear_replay_.window, window);
+    auto round = stream_->prepareLinearReplayRound();
+    ASSERT_TRUE(round.ok()) << round.status();
+    EXPECT_EQ(round->previous_window, window);
+}
+
+TEST_F(StreamCacheResourceTest, ReplayBankAdvancesOnlyWithPublishedWindows) {
+    auto       config       = test::makeSimpleHybridMhaCacheConfig(4, 16, 2, DataType::TYPE_FP16, 2);
+    const auto linear_group = static_cast<int>(config.topology().groupIdForTag("linear"));
+    config.linear_replay = LinearReplayPlan::create({linear_group}, 1, 4, {1, 1}, {1, 1}, true, DataType::TYPE_FP16, 1);
+    prepareResourceWithCacheConfig(config, {1, 2, 3, 4, 5, 6}, false, RoleType::DECODE);
+    auto& resource = stream_->streamCacheResource();
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    stream_->setSeqLength(7);
+    stream_->setIsContextStream(false);
+    ASSERT_TRUE(resource.incrKVBlock().ok());
+
+    auto first = stream_->prepareLinearReplayRound();
+    ASSERT_TRUE(first.ok()) << first.status();
+    EXPECT_EQ(first->historyLogBank(), 0);
+    auto unpublished = stream_->prepareLinearReplayRound();
+    ASSERT_TRUE(unpublished.ok()) << unpublished.status();
+    EXPECT_EQ(unpublished->historyLogBank(), 0);
+
+    auto window               = std::make_shared<GenerateStream::LinearReplayWindow>();
+    window->lease             = first->lease;
+    window->produced_log_bank = 1 - first->historyLogBank();
+    stream_->publishLinearReplayWindow(std::move(window));
+    auto second = stream_->prepareLinearReplayRound();
+    ASSERT_TRUE(second.ok()) << second.status();
+    EXPECT_EQ(second->historyLogBank(), 1);
+    auto next_window               = std::make_shared<GenerateStream::LinearReplayWindow>();
+    next_window->lease             = second->lease;
+    next_window->produced_log_bank = 1 - second->historyLogBank();
+    stream_->publishLinearReplayWindow(std::move(next_window));
+
+    // An in-flight round retains its immutable window after a later publication.
+    EXPECT_EQ(second->historyLogBank(), 1);
+    auto third = stream_->prepareLinearReplayRound();
+    ASSERT_TRUE(third.ok()) << third.status();
+    EXPECT_EQ(third->historyLogBank(), 0);
+}
+
+TEST_F(StreamCacheResourceTest, PendingReplayBookkeepingRetainsFutureDestinationPages) {
+    auto       config       = test::makeSimpleHybridMhaCacheConfig(4, 16, 2, DataType::TYPE_FP16, 2);
+    const auto linear_group = static_cast<int>(config.topology().groupIdForTag("linear"));
+    config.linear_replay =
+        LinearReplayPlan::create({linear_group}, 2, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
+    prepareResourceWithCacheConfig(config, {1, 2, 3, 4, 5, 6}, false, RoleType::DECODE);
+
+    auto& resource = stream_->streamCacheResource();
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    stream_->setSeqLength(7);
+    stream_->setIsContextStream(false);
+    ASSERT_TRUE(resource.incrKVBlock().ok());
+    ASSERT_TRUE(resource.incrKVBlock(/*seq_len_override=*/9, /*preserve_inflight=*/true).ok());
+    const auto&  group            = cache_manager_->cacheConfig().group("linear");
+    const auto&  blocks           = resource.kvCache().blocks(0, group.tag);
+    const size_t host_destination = 6 / group.seqSizePerBlock();
+    ASSERT_GT(blocks.size(), host_destination + 1);
+    ASSERT_FALSE(isNullBlockIdx(blocks[host_destination]));
+    ASSERT_FALSE(isNullBlockIdx(blocks[host_destination + 1]));
+    const auto& pool = cache_manager_->coordinator_manager_->groupBlockPools().at(static_cast<size_t>(linear_group));
+
+    auto exact = resource.holdLinearReplayBlocks();
+    EXPECT_TRUE(exact->contains(pool.get(), blocks[host_destination]));
+    EXPECT_FALSE(exact->contains(pool.get(), blocks[host_destination + 1]));
+    stream_->incPendingAsyncBookkeeping();
+    auto pending = resource.holdLinearReplayBlocks();
+    stream_->decPendingAsyncBookkeepingAndMaybeRelease();
+    EXPECT_TRUE(pending->contains(pool.get(), blocks[host_destination]));
+    EXPECT_TRUE(pending->contains(pool.get(), blocks[host_destination + 1]));
+}
+
+TEST_F(StreamCacheResourceTest, InflightReplayReservationPrunesAtCommittedSnapshot) {
+    auto              config   = test::makeSimpleHybridMhaCacheConfig(4, 32, 2, DataType::TYPE_FP16, 2);
+    const std::string tag      = "linear";
+    const int         group_id = static_cast<int>(config.topology().groupIdForTag(tag));
+    ASSERT_EQ(config.topology().group(tag).policy.group_type, CacheGroupType::LINEAR);
+    config.linear_replay = LinearReplayPlan::create({group_id}, 2, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
+    prepareResourceWithCacheConfig(config, {1, 2, 3, 4, 5, 6}, false, RoleType::DECODE);
+
+    auto& resource = stream_->streamCacheResource();
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    stream_->setSeqLength(7);
+    stream_->setIsContextStream(false);
+    ASSERT_TRUE(resource.incrKVBlock().ok());
+    const auto lease    = resource.linearReplayLease();
+    const auto original = resource.kvCache().blocks(0, tag);
+    ASSERT_EQ(original.size(), 4u);
+
+    // Keep the old destination alive as an in-flight consumer would. Growing
+    // capacity must neither COW nor prune the committed tail or future pages.
+    auto hold = resource.holdLinearReplayBlocks();
+    ASSERT_NE(hold, nullptr);
+    ASSERT_TRUE(resource.incrKVBlock(/*seq_len_override=*/15, /*preserve_inflight=*/true).ok());
+    EXPECT_EQ(resource.linearReplayLease(), lease);
+    const auto reserved = resource.kvCache().blocks(0, tag);
+    ASSERT_EQ(reserved.size(), 8u);
+    for (size_t position = 0; position < original.size(); ++position) {
+        EXPECT_EQ(reserved[position], original[position]);
+    }
+    for (size_t position = original.size(); position < reserved.size(); ++position) {
+        EXPECT_FALSE(isNullBlockIdx(reserved[position]));
+    }
+
+    // A later allocation sees the commit at token 9, but reserves through 17.
+    // Its GC frontier follows the host snapshot rather than the new table end.
+    stream_->setSeqLength(9);
+    ASSERT_TRUE(resource.incrKVBlock(/*seq_len_override=*/17, /*preserve_inflight=*/true).ok());
+    const auto partial = resource.kvCache().blocks(0, tag);
+    ASSERT_EQ(partial.size(), 9u);
+    for (size_t position = 0; position < 3; ++position) {
+        EXPECT_TRUE(isNullBlockIdx(partial[position]));
+    }
+    for (size_t position = 3; position < reserved.size(); ++position) {
+        EXPECT_EQ(partial[position], reserved[position]);
+    }
+    EXPECT_FALSE(isNullBlockIdx(partial[8]));
+    EXPECT_EQ(resource.kvCache().cacheResource().linearReplayActiveBegin(tag, partial.size()), 3u);
+
+    stream_->setSeqLength(15);
+    EXPECT_EQ(resource.kvCache().blocks(0, tag), partial) << "host commit alone does not prune";
+    ASSERT_TRUE(resource.incrKVBlock(/*seq_len_override=*/23, /*preserve_inflight=*/true).ok());
+    const auto& finished = resource.kvCache().blocks(0, tag);
+    ASSERT_EQ(finished.size(), 12u);
+    for (size_t position = 0; position < 6; ++position) {
+        EXPECT_TRUE(isNullBlockIdx(finished[position]));
+    }
+    EXPECT_EQ(finished[6], reserved[6]);
+    EXPECT_EQ(finished[7], reserved[7]);
+    for (size_t position = 8; position < finished.size(); ++position) {
+        EXPECT_FALSE(isNullBlockIdx(finished[position]));
+    }
 }
 
 TEST_F(StreamCacheResourceTest, SwapLinearBlocksUsesPolicyAndTagAfterGroupReordering) {
@@ -1391,7 +1650,7 @@ TEST_F(StreamCacheResourceTest, PrefillIncrementAfterHostLoadPreservesLinearReus
                       .accepted_resource_count,
                   cache->groupSets().size());
         for (const auto& group : cache->groupSets()) {
-            group->releaseSingleBlock(Tier::HOST, slots[0][group->groupSetId()].host_block, BlockTreeRefType::CACHE);
+            group->unreferenceBlocks(Tier::HOST, {slots[0][group->groupSetId()].host_block}, BlockTreeRefType::CACHE);
         }
 
         ASSERT_TRUE(resource.initKVBlock().ok());
@@ -1475,6 +1734,37 @@ TEST_F(StreamCacheResourceTest, BeamForkCapturesWrittenKvLengthBeforeNextDecode)
     EXPECT_TRUE(resource.getKVBlockUpdateMapping().empty());
     EXPECT_EQ(frozen[0].valid_tokens, 5);
     EXPECT_EQ(frozen[1].valid_tokens, 5);
+}
+
+TEST_F(StreamCacheResourceTest, SpeculativeLinearSwapSkipsReplayGroupsAcrossCheckpointBoundary) {
+    auto config = test::makeSimpleHybridMhaCacheConfig(4, 9, 2, DataType::TYPE_FP16, 2);
+    auto groups = config.topology().groups();
+    const auto layers = config.topology().layers();
+    for (size_t group_id = 0; group_id < groups.size(); ++group_id) {
+        auto& group = groups[group_id];
+        if (group.policy.group_type == CacheGroupType::LINEAR) {
+            auto spec = group.spec->clone();
+            spec->seq_size_per_block = 32768;
+            group.spec = std::move(spec);
+            config.linear_replay.group_ids.push_back(static_cast<int>(group_id));
+        }
+    }
+    ASSERT_EQ(config.linear_replay.group_ids.size(), 1);
+    config.setTopology(std::move(groups), layers);
+    ResourceContext context;
+    context.cache_manager = std::make_shared<KVCacheManager>(config);
+    StreamCacheResource resource(nullptr, context, /*need_release_resource=*/false);
+    resource.init(1);
+    auto& batch = resource.kvCacheMutable();
+    for (const auto& group : config.topology().groups()) {
+        batch.mutableBlockIds(0, group.tag).assign({0, 1, 2, 3, 4});
+    }
+
+    // Replay groups publish accepted state separately and skip legacy swaps.
+    resource.swapLinearBlocks(0, 2, 3);
+    for (const auto& group : config.topology().groups()) {
+        EXPECT_EQ(batch.blocks(0, group.tag), (BlockIndicesType{0, 1, 2, 3, 4}));
+    }
 }
 
 TEST_F(StreamCacheResourceTest, testAllocateResource) {
@@ -1649,52 +1939,146 @@ TEST_F(StreamCacheResourceTest, testStreamCacheResourceReuseCacheMethod) {
     ASSERT_FALSE(resource.reuseCache());
 }
 
+TEST_F(StreamCacheResourceTest, RequestWritebackIsIntersectedWithDeploymentCapability) {
+    for (const bool deployment_enabled : {false, true}) {
+        for (const int request_mode : {-1, 0, 1}) {
+            SCOPED_TRACE("deployment=" + std::to_string(deployment_enabled)
+                         + " request_mode=" + std::to_string(request_mode));
+            const std::optional<bool> request_enabled =
+                request_mode < 0 ? std::nullopt : std::optional<bool>(request_mode == 1);
+            EXPECT_EQ(StreamCacheResource::resolveWritebackEnabled(deployment_enabled, request_enabled),
+                      deployment_enabled && request_mode != 0);
+        }
+    }
+}
+
 TEST_F(StreamCacheResourceTest, testPrefillOnlyDisablesPrefixAndDeviceCacheReuseForAllocation) {
     for (const bool ignore_request_switches : {false, true}) {
-        SCOPED_TRACE(ignore_request_switches);
-        prepareResource(/*reuse_cache=*/true);
-        auto& resource = stream_->streamCacheResource();
+        for (const int chunk_size : {0, 4}) {
+            SCOPED_TRACE(testing::Message() << "ignore_request_switches=" << ignore_request_switches
+                                           << ", chunk_size=" << chunk_size);
+            prepareResource(/*reuse_cache=*/true);
+            auto& resource = stream_->streamCacheResource();
+            stream_->setChunkSize(chunk_size);
 
-        stream_->generateConfig()->max_new_tokens                = 0;
-        stream_->generateConfig()->num_return_sequences          = 1;
-        stream_->generateConfig()->reuse_cache                   = true;
-        resource.resource_context_.ignore_request_cache_switches = ignore_request_switches;
-        resource.resource_context_.enable_device_cache           = true;
-        resource.resource_context_.enable_memory_cache           = true;
-        resource.resource_context_.enable_disk_cache             = true;
-        resource.resource_context_.enable_remote_cache           = true;
+            stream_->generateConfig()->max_new_tokens                = 0;
+            stream_->generateConfig()->num_return_sequences          = 1;
+            stream_->generateConfig()->reuse_cache                   = true;
+            resource.resource_context_.ignore_request_cache_switches = ignore_request_switches;
+            resource.resource_context_.enable_device_cache           = true;
+            resource.resource_context_.enable_memory_cache           = true;
+            resource.resource_context_.enable_disk_cache             = true;
+            resource.resource_context_.enable_remote_cache           = true;
 
-        const auto real_allocator = cache_manager_->coordinator_manager_;
-        auto allocator = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(cache_manager_->config_);
-        cache_manager_->coordinator_manager_ = allocator;
-        EXPECT_CALL(*allocator, initMallocForCommonLen(testing::_))
-            .WillOnce(testing::Invoke([real_allocator](const MallocInfo& info) {
-                EXPECT_FALSE(info.reuse_cache);
-                EXPECT_FALSE(info.enable_cache_lookup);
-                return real_allocator->initMallocForCommonLen(info);
-            }));
-        EXPECT_CALL(*allocator, incrMalloc(testing::_))
-            .Times(2)
-            .WillRepeatedly(testing::Invoke([real_allocator](const MallocInfo& info) {
-                EXPECT_FALSE(info.reuse_cache);
-                EXPECT_FALSE(info.enable_cache_lookup);
-                return real_allocator->incrMalloc(info);
-            }));
+            const auto real_allocator = cache_manager_->coordinator_manager_;
+            auto allocator = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(cache_manager_->config_);
+            cache_manager_->coordinator_manager_ = allocator;
+            EXPECT_CALL(*allocator, initMallocForCommonLen(testing::_))
+                .WillOnce(testing::Invoke([real_allocator](const MallocInfo& info) {
+                    EXPECT_FALSE(info.reuse_cache);
+                    EXPECT_FALSE(info.enable_cache_lookup);
+                    return real_allocator->initMallocForCommonLen(info);
+                }));
+            EXPECT_CALL(*allocator, incrMalloc(testing::_))
+                .Times(2)
+                .WillRepeatedly(testing::Invoke([real_allocator](const MallocInfo& info) {
+                    EXPECT_FALSE(info.reuse_cache);
+                    EXPECT_FALSE(info.enable_cache_lookup);
+                    return real_allocator->incrMalloc(info);
+                }));
 
-        const auto init_status = resource.initKVBlock();
-        EXPECT_TRUE(init_status.ok()) << init_status;
-        EXPECT_GT(resource.curBlocksNum(), 0);
-        EXPECT_TRUE(resource.incrKVBlock().ok());
-        EXPECT_FALSE(resource.asyncLoadCache());
-        EXPECT_TRUE(resource.waitForAllocatorLoad().ok());
-        EXPECT_EQ(resource.allocator_load_context_, nullptr);
-        EXPECT_EQ(stream_->reuseLength(), 0);
-        EXPECT_EQ(resource.insertTarget(), Tier::NONE);
-        EXPECT_TRUE(stream_->generateConfig()->reuse_cache);
-        cache_manager_->coordinator_manager_ = real_allocator;
-        stream_->releaseResource();
-        EXPECT_EQ(cache_manager_->freeBlocksNum(), 8u);
+            const auto init_status = resource.initKVBlock();
+            EXPECT_TRUE(init_status.ok()) << init_status;
+            EXPECT_GT(resource.curBlocksNum(), 0);
+            EXPECT_TRUE(resource.incrKVBlock().ok());
+            EXPECT_FALSE(resource.asyncLoadCache());
+            EXPECT_TRUE(resource.waitForAllocatorLoad().ok());
+            EXPECT_EQ(resource.allocator_load_context_, nullptr);
+            EXPECT_EQ(stream_->reuseLength(), 0);
+            EXPECT_EQ(resource.insertTarget(), Tier::NONE);
+            EXPECT_TRUE(stream_->generateConfig()->reuse_cache);
+            cache_manager_->coordinator_manager_ = real_allocator;
+            stream_->releaseResource();
+            EXPECT_EQ(cache_manager_->freeBlocksNum(), 8u);
+        }
     }
+}
+
+TEST_F(StreamCacheResourceTest, ReviewRegressionPrefillPublishesBeforeReplayPruning) {
+    for (const bool speculative : {false, true}) {
+        for (const int length : {5, 6}) {
+            auto       config       = test::makeSimpleHybridMhaCacheConfig(4, 32, 2, DataType::TYPE_FP16, 2);
+            const auto linear_group = static_cast<int>(config.topology().groupIdForTag("linear"));
+            config.linear_replay =
+                LinearReplayPlan::create({linear_group}, 2, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
+            prepareResourceWithCacheConfig(config, {1, 2, 3, 4, 5, 6}, true, RoleType::PDFUSION);
+            ModelConfig model;
+            model.max_seq_len                  = 128;
+            model.vocab_size                   = 1000;
+            model.special_tokens.eos_token_id  = 999;
+            model.attn_config.tokens_per_block = 2;
+            const auto context                 = stream_->resourceContext();
+            const auto make_stream             = [&](const std::vector<int>& tokens) {
+                auto input             = std::make_shared<GenerateInput>();
+                input->input_ids       = torch::tensor(tokens, torch::kInt32);
+                input->generate_config = std::make_shared<GenerateConfig>();
+                auto result = std::make_shared<NormalGenerateStream>(input, model, RuntimeConfig{}, context, nullptr);
+                result->generate_status_->status = StreamState::RUNNING;
+                return result;
+            };
+            std::vector<int> prompt{1, 2, 3, 4, 5, 6};
+            prompt.resize(length);
+            auto first = make_stream(prompt);
+            ASSERT_TRUE(first->streamCacheResource().initKVBlock().ok());
+            if (speculative) {
+                auto buffer          = std::make_shared<SpeculativeExecutorStreamOutput>();
+                buffer->propose_step = 0;
+                buffer->tokens       = torch::zeros({1, 2}, torch::kInt32);
+                first->setSPOutputBuffer(buffer);
+            }
+            const auto update_stream = [&](int token) {
+                if (speculative) {
+                    first->specUpdate(StreamSpecUpdateInfo{torch::tensor({{token}}, torch::kInt32), 1, {}, {}, {}});
+                } else {
+                    first->update(StreamUpdateInfo{torch::tensor({{token}}, torch::kInt32), 1});
+                }
+            };
+            update_stream(7);
+            ASSERT_FALSE(first->isContextStream());
+            ASSERT_TRUE(first->streamCacheResource().incrKVBlock().ok());
+            for (int token : {8, 9, 10}) {
+                update_stream(token);
+                ASSERT_TRUE(first->streamCacheResource().incrKVBlock().ok());
+            }
+            EXPECT_TRUE(isNullBlockIdx(first->kvCache().blocks(0, "linear")[length / 2 - 1]));
+            prompt.push_back(42);
+            auto next = make_stream(prompt);
+            ASSERT_TRUE(next->streamCacheResource().initKVBlock().ok());
+            EXPECT_EQ(next->reuseLength(), length / 2 * 2);
+        }
+    }
+}
+
+TEST_F(StreamCacheResourceTest, testLateChunkEnableKeepsFullPromptLinearMapping) {
+    prepareHybridResource(/*reuse_cache=*/false);
+    auto& resource = stream_->streamCacheResource();
+    ASSERT_FALSE(stream_->chunkedPrefillEnabled());
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    const auto ordinary = resource.kvCache().kernelBlocks(0, "linear");
+    ASSERT_EQ(ordinary.size(), 3u);
+    EXPECT_EQ(ordinary[0], NULL_BLOCK_IDX);
+    EXPECT_EQ(ordinary[1], NULL_BLOCK_IDX);
+    ASSERT_GT(ordinary[2], 0);
+
+    // Scheduling can enable chunking after allocation for a prompt that fits in one round.
+    stream_->setChunkSize(stream_->seqLength());
+    ASSERT_TRUE(stream_->useChunkWindow());
+    ASSERT_EQ(stream_->prefixLength(), 0);
+    ASSERT_FALSE(stream_->isMiddleChunk());
+    auto table = ordinary;
+    EXPECT_FALSE(resource.copyChunkKernelBlocks(0, "linear", table.data()));
+    EXPECT_EQ(table, ordinary);
+    EXPECT_EQ(resource.kvCache().kernelBlocks(0, "linear"), ordinary);
 }
 
 TEST_F(StreamCacheResourceTest, testReuseCacheIgnoresPerRequestSwitchWhenConfigured) {
@@ -1932,7 +2316,7 @@ TEST_F(StreamCacheResourceTest, testAsyncLoadCache_WithoutAllocatorContext_Retur
 }
 
 TEST_F(StreamCacheResourceTest, NonPDRequestSkipsRegistrationWithEmptyOrBusinessKey) {
-    for (const std::string key : {std::string{}, std::string{"business-key"}}) {
+    for (const std::string& key : {std::string{}, std::string{"business-key"}}) {
         SCOPED_TRACE(key);
         ASSERT_NO_FATAL_FAILURE(prepareP2PRegistrationResource(/*query_pd=*/false, key));
         auto& resource = stream_->streamCacheResource();
@@ -2133,11 +2517,49 @@ TEST_F(StreamCacheResourceTest, CacheReuseMetricsReportWithoutCacheManager) {
     EXPECT_EQ(metrics.stream_cache_remote_reuse_length, 8);
 }
 
+TEST_F(StreamCacheResourceTest, CacheReuseMetricsReportWritebackBenefitBeforePrefillAccounting) {
+    prepareResourceWithInputTokens(std::vector<int>(32, 1), true, RoleType::PREFILL);
+    auto& resource = stream_->streamCacheResource();
+    stream_->setMetricsReporter(std::make_shared<kmonitor::MetricsReporter>("", "", kmonitor::MetricsTags()));
+    stream_->setInitialReuseLength(20);
+    stream_->setWritebackFirstUseLength(8);
+    resource.reportCacheReuseMetrics();
+    EXPECT_EQ(resource.cache_reuse_metrics_.kv_cache_reuse_length, 20);
+    EXPECT_EQ(resource.cache_reuse_metrics_.writeback_reuse_len, 8);
+    stream_->setWritebackFirstUseLength(0);
+    resource.reportCacheReuseMetrics();
+    EXPECT_EQ(resource.cache_reuse_metrics_.writeback_reuse_len, 0);
+    stream_->setWritebackFirstUseLength(40);
+    resource.reportCacheReuseMetrics();
+    EXPECT_EQ(resource.cache_reuse_metrics_.writeback_reuse_len, 20);
+}
+
+TEST_F(StreamCacheResourceTest, CacheReuseMetricsDecodeDoesNotDuplicateWritebackBenefit) {
+    prepareResourceWithInputTokens(std::vector<int>(32, 1), true, RoleType::DECODE);
+    auto& resource = stream_->streamCacheResource();
+    stream_->setMetricsReporter(std::make_shared<kmonitor::MetricsReporter>("", "", kmonitor::MetricsTags()));
+    stream_->setInitialReuseLength(28);
+    stream_->setWritebackFirstUseLength(16);
+    stream_->setPrefillReuseLength(20, 20, 0, 0, 0, false, 8);
+    resource.reportCacheReuseMetrics();
+    EXPECT_EQ(resource.cache_reuse_metrics_.writeback_reuse_len, -1);
+    EXPECT_EQ(resource.cache_reuse_metrics_.kv_cache_reuse_length, 28);
+}
+
+TEST_F(StreamCacheResourceTest, CacheReuseMetricsReportZeroLengthsWhenCacheReuseIsDisabled) {
+    prepareResourceWithInputTokens(std::vector<int>(32, 1), false, RoleType::PREFILL);
+    auto& resource = stream_->streamCacheResource();
+    stream_->setMetricsReporter(std::make_shared<kmonitor::MetricsReporter>("", "", kmonitor::MetricsTags()));
+    resource.reportCacheReuseMetrics();
+    EXPECT_EQ(resource.cache_reuse_metrics_.writeback_reuse_len, 0);
+    EXPECT_FALSE(resource.cache_reuse_metrics_.report_reuse_metrics);
+}
+
 TEST_F(StreamCacheResourceTest, AllocatorReuseRejectsInvalidCountsBeforePublishing) {
     prepareResource(/*reuse_cache=*/true);
     auto& resource = stream_->streamCacheResource();
     for (const size_t total : {size_t{0}, static_cast<size_t>(std::numeric_limits<int>::max())}) {
-        auto context = makeAllocatorLoadContext(/*matched_blocks=*/1, {Tier::DEVICE});
+        auto context = makeAllocatorLoadContext(1, {Tier::DEVICE});
         ASSERT_TRUE(context->success());
         context->matched_blocks_         = total;
         resource.allocator_load_context_ = context;
@@ -2182,7 +2604,7 @@ TEST_F(StreamCacheResourceTest, testCacheLoadLatencySegmentsCoverMatchToReady) {
     EXPECT_FALSE(resource.cache_reuse_metrics_.report_match_to_ready_latency);
     EXPECT_EQ(resource.cache_reuse_metrics_.load_wait_latency_us, 0);
     EXPECT_EQ(resource.cache_reuse_metrics_.match_to_ready_latency_us, 0);
-    resource.allocator_load_context_ = makeAllocatorLoadContext(/*matched_blocks=*/1, {Tier::DEVICE});
+    resource.allocator_load_context_ = makeAllocatorLoadContext(1, {Tier::DEVICE});
     ASSERT_TRUE(resource.loadCacheDone());
 
     const RtpLLMCacheReuseMetricsCollector& metrics = resource.cache_reuse_metrics_;
@@ -2278,7 +2700,7 @@ TEST_F(StreamCacheResourceTest, testCacheLoadFailureKeepsDeviceReuseMetrics) {
     resource.load_wait_begin_time_us_                 = currentTimeUs();
     resource.malloc_begin_time_us_                    = resource.load_wait_begin_time_us_;
 
-    auto load_context = makeAllocatorLoadContext(/*matched_blocks=*/1, {Tier::HOST});
+    auto load_context = makeAllocatorLoadContext(1, {Tier::HOST});
     stream_->recordLoadingCacheStartTime();
     const auto exposed_start_us = currentTimeUs();
     stream_->startCacheExposedWait(exposed_start_us);
@@ -2771,7 +3193,7 @@ TEST_F(StreamCacheResourceTest, testLoadCacheDone_CompletedAllocatorLoad_ClearsC
     prepareResource(/*reuse_cache=*/true);
     auto& resource = stream_->streamCacheResource();
 
-    resource.allocator_load_context_ = makeAllocatorLoadContext(/*matched_blocks=*/0, {});
+    resource.allocator_load_context_ = makeAllocatorLoadContext(0, {});
     EXPECT_TRUE(resource.asyncLoadCache());
     EXPECT_TRUE(resource.loadCacheDone());
     EXPECT_EQ(resource.allocator_load_context_, nullptr);
@@ -2782,7 +3204,7 @@ TEST_F(StreamCacheResourceTest, testAllocatorLoadContextGatesReadinessUntilDone)
     prepareResource(/*reuse_cache=*/true);
     auto& resource = stream_->streamCacheResource();
 
-    auto load_context                = makeAllocatorLoadContext(/*matched_blocks=*/1, {Tier::HOST});
+    auto load_context                = makeAllocatorLoadContext(1, {Tier::HOST});
     resource.allocator_load_context_ = load_context;
 
     EXPECT_TRUE(resource.asyncLoadCache());
@@ -2804,22 +3226,113 @@ TEST_F(StreamCacheResourceTest, testAllocatorLoadContextGatesReadinessUntilDone)
     EXPECT_FALSE(stream_->hasError());
 }
 
+TEST_F(StreamCacheResourceTest, WritebackAccountingWaitsForSuccessfulAllocationAndPersistsPerRequest) {
+    prepareResource(true, RoleType::PREFILL);
+    auto&        resource = stream_->streamCacheResource();
+    MallocResult matched{true, 4};
+    matched.reuse_accounting.unaccounted_blocks = {{1, 1}};
+    auto allocator = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(cache_manager_->config_);
+    cache_manager_->coordinator_manager_ = allocator;
+    EXPECT_CALL(*allocator, initMallocForCommonLen(testing::_)).WillRepeatedly(testing::Return(matched));
+    EXPECT_CALL(*allocator, incrMalloc(testing::_))
+        .WillOnce(testing::Return(MallocResult{false, 0, 0, MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED}))
+        .WillOnce(testing::Return(MallocResult{true, 0}));
+    EXPECT_CALL(*allocator, free(testing::_)).Times(1);
+
+    EXPECT_FALSE(resource.initKVBlock().ok());
+    EXPECT_EQ(stream_->writebackFirstUseLength(), 0);
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    EXPECT_EQ(stream_->initialReuseLength(), 4);
+    EXPECT_EQ(stream_->reuseLength(), 4);
+    EXPECT_EQ(stream_->writebackFirstUseLength(), 2);
+    resource.finalizeReuseAccounting();
+    EXPECT_EQ(stream_->writebackFirstUseLength(), 2);
+    auto next_request = matched.reuse_accounting;
+    EXPECT_EQ(next_request.unaccountedBlocks(2), 1u);
+}
+
+TEST_F(StreamCacheResourceTest, WritebackAccountingIsRecomputedAfterClearingAnAttempt) {
+    prepareResource(true, RoleType::PREFILL);
+    auto& resource = stream_->streamCacheResource();
+    stream_->setInitialReuseLength(4);
+    resource.reuse_accounting_.unaccounted_blocks = {{0, 0}, {1, 1}};
+    resource.finalizeReuseAccounting();
+    ASSERT_EQ(stream_->writebackFirstUseLength(), 4);
+
+    resource.clearCacheReuseState();
+    EXPECT_EQ(stream_->writebackFirstUseLength(), 0);
+    stream_->setInitialReuseLength(4);
+    resource.reuse_accounting_.unaccounted_blocks = {{1, 1}};
+    resource.finalizeReuseAccounting();
+    EXPECT_EQ(stream_->writebackFirstUseLength(), 2);
+}
+
+TEST_F(StreamCacheResourceTest, WritebackAccountingUsesCanonicalCpBlocks) {
+    prepareResource(true, RoleType::PREFILL);
+    auto& resource                  = stream_->streamCacheResource();
+    cache_manager_->cp_slot_mapper_ = std::make_shared<CPSlotMapper>(0, 2, 2);
+    ASSERT_EQ(resource.reuseBlockTokens(), 4);
+    stream_->setInitialReuseLength(4);
+    resource.reuse_accounting_.unaccounted_blocks = {{0, 0}};
+    resource.finalizeReuseAccounting();
+    EXPECT_EQ(stream_->writebackFirstUseLength(), 4);
+    EXPECT_EQ(stream_->initialReuseLength(), 4);
+}
+
+TEST_F(StreamCacheResourceTest, SuccessfulReleaseCommitsCacheForPrefillAndDecode) {
+    for (const auto role : {RoleType::PREFILL, RoleType::DECODE}) {
+        prepareResource(true, role);
+        auto& resource = stream_->streamCacheResource();
+        ASSERT_TRUE(resource.initKVBlock().ok());
+        const auto actual_allocator = cache_manager_->coordinator_manager_;
+        auto allocator = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(cache_manager_->config_);
+        EXPECT_CALL(*allocator, insertIntoCache(testing::_, testing::_))
+            .WillOnce(testing::Invoke([&](const InsertInfo& info, size_t& resident_prefix_length) {
+                actual_allocator->insertIntoCache(info, resident_prefix_length);
+            }));
+        EXPECT_CALL(*allocator, free(testing::_)).WillOnce(testing::Invoke([&](const FreeInfo& info) {
+            actual_allocator->free(info);
+        }));
+        cache_manager_->coordinator_manager_ = allocator;
+        stream_->generate_status_->status    = StreamState::FINISHED;
+        resource.releaseResource();
+        cache_manager_->coordinator_manager_ = actual_allocator;
+    }
+}
+
+TEST_F(StreamCacheResourceTest, WritebackAccountingLoadFailureOnlyCountsSurvivingDevicePrefix) {
+    prepareResource(true, RoleType::PREFILL);
+    auto& resource = stream_->streamCacheResource();
+    stream_->setInitialReuseLength(2);
+    resource.reuse_accounting_.unaccounted_blocks = {{0, 0}, {1, 1}};
+    auto context                                         = makeAllocatorLoadContext(2, {Tier::DEVICE, Tier::HOST});
+    resource.allocator_load_context_                     = context;
+    EXPECT_FALSE(resource.loadCacheDone());
+    EXPECT_EQ(stream_->writebackFirstUseLength(), 0);
+    ASSERT_TRUE(context->completeTransfers(1, false));
+    ASSERT_TRUE(resource.loadCacheDone());
+    EXPECT_EQ(stream_->writebackFirstUseLength(), 2);
+    EXPECT_EQ(resource.reuse_accounting_.unaccounted_blocks.size(), 1u);
+}
+
 TEST_F(StreamCacheResourceTest, testAllocatorLoadSuccessCommitsCompleteReuse) {
     prepareResource(/*reuse_cache=*/true, RoleType::PREFILL);
     auto& resource = stream_->streamCacheResource();
 
-    auto load_context =
-        makeAllocatorLoadContext(/*matched_blocks=*/3, {Tier::DEVICE, Tier::HOST, Tier::DISK}, /*commit=*/false);
+    auto load_context = makeAllocatorLoadContext(3, {Tier::DEVICE, Tier::HOST, Tier::DISK}, /*commit=*/false);
     auto allocator = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(cache_manager_->config_);
     cache_manager_->coordinator_manager_ = allocator;
-    EXPECT_CALL(*allocator, initMallocForCommonLen(testing::_))
-        .WillOnce(testing::Return(MallocResult{true, /*reuse_len=*/2, 0, load_context}));
+    MallocResult matched{true, 2, 0, load_context};
+    matched.reuse_accounting.unaccounted_blocks = {{1, 1}, {2, 2}};
+    EXPECT_CALL(*allocator, initMallocForCommonLen(testing::_)).WillOnce(testing::Return(matched));
     EXPECT_CALL(*allocator, incrMalloc(testing::_)).WillOnce(testing::Return(MallocResult{true, 0}));
 
     ASSERT_TRUE(resource.initKVBlock().ok());
     EXPECT_EQ(stream_->reuseLength(), 2);
     EXPECT_EQ(stream_->hostReuseLength(), 0);
     EXPECT_EQ(stream_->diskReuseLength(), 0);
+
+    EXPECT_EQ(stream_->writebackFirstUseLength(), 0);
 
     EXPECT_TRUE(load_context->completeTransfers(1, true));
     EXPECT_TRUE(load_context->completeTransfers(1, true));
@@ -2830,6 +3343,8 @@ TEST_F(StreamCacheResourceTest, testAllocatorLoadSuccessCommitsCompleteReuse) {
     EXPECT_EQ(stream_->hostReuseLength(), 2);
     EXPECT_EQ(stream_->diskReuseLength(), 2);
     EXPECT_EQ(stream_->deviceReuseLength(), 2);
+    EXPECT_EQ(stream_->writebackFirstUseLength(), 4);
+    EXPECT_EQ(resource.reuse_accounting_.unaccounted_blocks.size(), 2u);
 }
 
 TEST_F(StreamCacheResourceTest, testInitRejectsSuccessfulNonLoadAllocatorContext) {
@@ -2861,7 +3376,7 @@ TEST_F(StreamCacheResourceTest, testAllocatorLoadSuccessUsesCpGroupPolicyReuseUn
     auto& resource = stream_->streamCacheResource();
 
     cache_manager_->cp_slot_mapper_ = std::make_shared<CPSlotMapper>(/*cp_rank=*/0, /*cp_size=*/2, /*block_size=*/2);
-    auto load_context = makeAllocatorLoadContext(/*matched_blocks=*/2, {Tier::DEVICE, Tier::HOST}, /*commit=*/false);
+    auto load_context               = makeAllocatorLoadContext(2, {Tier::DEVICE, Tier::HOST}, /*commit=*/false);
     auto allocator    = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(cache_manager_->config_);
     cache_manager_->coordinator_manager_ = allocator;
     EXPECT_CALL(*allocator, initMallocForCommonLen(testing::_))
@@ -2879,6 +3394,37 @@ TEST_F(StreamCacheResourceTest, testAllocatorLoadSuccessUsesCpGroupPolicyReuseUn
     EXPECT_EQ(stream_->deviceReuseLength(), 2);
 }
 
+TEST_F(StreamCacheResourceTest, PrefillPublicationKeepsAllCompletedLogicalKeysUnderCp) {
+    auto                          config = test::makeSimpleHybridMhaCacheConfig(4, 9, 2, DataType::TYPE_FP16);
+    std::vector<CacheGroupPolicy> policies;
+    for (const auto& group : config.groups()) {
+        auto policy = group.policy;
+        if (policy.group_type == CacheGroupType::FULL) {
+            policy.cp_mapping = CpBlockMappingMode::BLOCK_ROUND_ROBIN;
+        }
+        policies.push_back(policy);
+    }
+    test::setTestGroupPolicies(config, policies);
+    prepareResourceWithCacheConfig(config, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, true, RoleType::PREFILL);
+    const auto linear_group = static_cast<int>(config.topology().groupIdForTag("linear"));
+    cache_manager_->config_.linear_replay =
+        LinearReplayPlan::create({linear_group}, 1, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
+    const auto mapper               = std::make_shared<CPSlotMapper>(0, 2, 2);
+    cache_manager_->cp_slot_mapper_ = mapper;
+    auto&               resource    = stream_->streamCacheResource();
+    const CacheKeysType keys{101, 102, 103, 104, 105};
+    resource.kvCacheMutable().setBatchCacheKeys(0, keys);
+    auto allocator = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(cache_manager_->config_);
+    cache_manager_->coordinator_manager_ = allocator;
+    EXPECT_CALL(*allocator, insertIntoCache(testing::_, testing::_)).WillOnce([&](const InsertInfo& info, size_t&) {
+        EXPECT_EQ(info.batch_kv_cache_resource->cacheKeys(0), (CacheKeysType{101, 102, 103, 104}));
+        EXPECT_EQ(mapper->canonicalCacheKeys(info.batch_kv_cache_resource->cacheKeys(0)), (CacheKeysType{102, 104}));
+    });
+
+    resource.publishPrefillCache(9);
+    EXPECT_EQ(resource.cacheKeys(0), keys);
+}
+
 TEST_F(StreamCacheResourceTest, testAllocatorLoadPendingPublishesZeroDeviceReadyReuse) {
     prepareResource(/*reuse_cache=*/true, RoleType::PREFILL);
     auto& resource = stream_->streamCacheResource();
@@ -2889,7 +3435,7 @@ TEST_F(StreamCacheResourceTest, testAllocatorLoadPendingPublishesZeroDeviceReady
     stream_->setHostReuseLength(2);
     stream_->setDiskReuseLength(2);
 
-    auto load_context = makeAllocatorLoadContext(/*matched_blocks=*/1, {Tier::HOST}, /*commit=*/false);
+    auto load_context = makeAllocatorLoadContext(1, {Tier::HOST}, /*commit=*/false);
     auto allocator    = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(cache_manager_->config_);
     cache_manager_->coordinator_manager_ = allocator;
     EXPECT_CALL(*allocator, initMallocForCommonLen(testing::_))
@@ -2924,6 +3470,55 @@ TEST_F(StreamCacheResourceTest, testPrefillAllocatorLoadFailureKeepsDeviceReadyR
     EXPECT_EQ(stream_->hostReuseLength(), 0);
     EXPECT_EQ(stream_->diskReuseLength(), 0);
     EXPECT_FALSE(stream_->hasError());
+}
+
+TEST_F(StreamCacheResourceTest, ChunkedPrefillLoadFailureRejectsOnlyForLinearSuffixHole) {
+    auto config                    = test::makeSimpleHybridMhaCacheConfig(4, 16, 2, DataType::TYPE_FP16);
+    config.reuse_cache_tail_blocks = 6;
+    // The ready prefix ends at slot 1. Slot 0 can be sparse, but slot 2 is the next checkpoint.
+    for (const size_t pos : {0u, 2u}) {
+        SCOPED_TRACE(pos);
+        prepareResourceWithCacheConfig(config, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, true, RoleType::PREFILL);
+        auto& resource = stream_->streamCacheResource();
+        stream_->setChunkSize(2);
+        ASSERT_TRUE(resource.initKVBlock().ok());
+        auto&       batch = resource.kvCacheMutable();
+        const auto& pool =
+            cache_manager_->coordinator_manager_->groupBlockPools()[config.topology().groupIdForTag("linear")];
+        for (int row = 0; row < batch.batchSize(); ++row) {
+            auto& ids = batch.mutableBlockIds(row, "linear");
+            ASSERT_EQ(ids.blocks().size(), 6u);
+            const auto block = ids.blocks()[pos];
+            ASSERT_GT(block, 0);
+            ids.setAt(pos, NULL_BLOCK_IDX);
+            pool->decRef(block);
+        }
+        const auto original = batch.blocks(0, "linear");
+
+        auto context = makeAllocatorLoadContext(4, {Tier::DEVICE, Tier::DEVICE, Tier::HOST, Tier::HOST}, false, 2, 4);
+        ASSERT_TRUE(context->commit());
+        ASSERT_TRUE(context->completeTransfers(2, false, Tier::HOST));
+        resource.allocator_load_context_ = context;
+        stream_->reportEvent(StreamEvents::CanRun);
+        stream_->reportEvent(StreamEvents::LoadInitiated);
+        stream_->generate_status_->status = StreamState::LOADING_CACHE;
+
+        ASSERT_EQ(stream_->moveToNext(), StreamState::WAITING);
+        EXPECT_TRUE(resource.reuseCache());
+        EXPECT_TRUE(stream_->hasEvent(StreamEvents::LoadInitiated));
+        if (pos == 0) {
+            ASSERT_FALSE(stream_->hasError());
+            EXPECT_EQ(stream_->reuseLength(), 4);
+            EXPECT_EQ(batch.blocks(0, "linear"), original);
+            EXPECT_EQ(stream_->moveToNext(), StreamState::RUNNING);
+            stream_->releaseResource();
+        } else {
+            ASSERT_TRUE(stream_->hasError());
+            EXPECT_EQ(stream_->statusInfo().code(), ErrorCode::MALLOC_FAILED);
+            EXPECT_EQ(stream_->moveToNext(), StreamState::FINISHED);
+            EXPECT_EQ(resource.curBlocksNum(), 0);
+        }
+    }
 }
 
 TEST_F(StreamCacheResourceTest, testPrefillLoadTimeoutDetachesFrozenSuffixAndRecomputes) {
@@ -3011,8 +3606,7 @@ TEST_F(StreamCacheResourceTest, HostSuccessDiskFailureKeepsJointPrefixAndDetache
     stream_->setReuseLength(2);
     stream_->setInitialReuseLength(2);
     stream_->setLocalReuseLength(2);
-    auto context = makeAllocatorLoadContext(4, {Tier::DEVICE, Tier::HOST, Tier::DISK, Tier::HOST}, false);
-    context->setLocalMatchLengths(1, 2);
+    auto context = makeAllocatorLoadContext(4, {Tier::DEVICE, Tier::HOST, Tier::DISK, Tier::HOST}, false, 1, 2);
     ASSERT_TRUE(context->commit());
     ASSERT_TRUE(context->completeTransfers(2, true, Tier::HOST));
     EXPECT_FALSE(context->done());
@@ -3045,8 +3639,7 @@ TEST_F(StreamCacheResourceTest, HostSuccessDiskFailureUsesJointPrefixWithCpReuse
     auto&     resource              = stream_->streamCacheResource();
     const int unit                  = resource.reuseBlockTokens();
     stream_->setReuseLength(unit);
-    auto context = makeAllocatorLoadContext(4, {Tier::DEVICE, Tier::HOST, Tier::DISK, Tier::HOST}, false);
-    context->setLocalMatchLengths(1, 2);
+    auto context = makeAllocatorLoadContext(4, {Tier::DEVICE, Tier::HOST, Tier::DISK, Tier::HOST}, false, 1, 2);
     ASSERT_TRUE(context->commit());
     ASSERT_TRUE(context->completeTransfers(1, false, Tier::DISK));
     EXPECT_FALSE(context->done());
@@ -3133,8 +3726,8 @@ TEST_F(StreamCacheResourceTest, testPrefillMaterializationShortfallRearmsAllocat
         },
         [counts](LoadAsyncContext&) { ++counts->aborts; });
     StorageRequest request{std::make_shared<CacheKeysType>(CacheKeysType{1234}), {{{"default", NULL_BLOCK_IDX}}}};
-    auto           context = coordinator->create({}, {}, /*matched_blocks=*/0, backend, std::move(request));
-    ASSERT_TRUE(coordinator->registerContext(context));
+    auto           context = coordinator->create({}, {}, {}, 0, 0, 0, {}, backend, std::move(request));
+    ASSERT_NE(context, nullptr);
     context->setMatchCallback(
         [](LoadAsyncContext&, size_t) { return LoadMatchResult{false, MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED}; });
 
@@ -3196,8 +3789,8 @@ TEST_F(StreamCacheResourceTest, testPrefillPermanentMaterializationOrCommitFailu
             [commit_failure](const std::shared_ptr<LoadAsyncContext>&) { return !commit_failure; },
             [](LoadAsyncContext&) {});
         StorageRequest request{std::make_shared<CacheKeysType>(CacheKeysType{5678}), {{{"default", NULL_BLOCK_IDX}}}};
-        auto           context = coordinator->create({}, {}, /*matched_blocks=*/0, backend, std::move(request));
-        ASSERT_TRUE(coordinator->registerContext(context));
+        auto           context = coordinator->create({}, {}, {}, 0, 0, 0, {}, backend, std::move(request));
+        ASSERT_NE(context, nullptr);
         if (commit_failure) {
             context->setMatchCallback([](LoadAsyncContext& current, size_t) { return current.commit(); });
         } else {
@@ -3616,8 +4209,8 @@ TEST_F(StreamCacheResourceTest, testP2PSeededHandoffRejectsMissingOrInvalidRngOf
 
 TEST_F(StreamCacheResourceTest, testP2PFirstTokenFinishesSingleTokenRequestAfterLoad) {
     prepareResource(/*reuse_cache=*/true, RoleType::DECODE);
+    auto& resource = stream_->streamCacheResource();
     stream_->generateConfig()->pd_separation  = true;
-    auto& resource                            = stream_->streamCacheResource();
     stream_->generateConfig()->max_new_tokens = 1;
     stream_->generateConfig()->reuse_cache    = true;
     ASSERT_TRUE(resource.initKVBlock().ok());
@@ -3742,15 +4335,17 @@ TEST_F(StreamCacheResourceTest, testP2PFirstTokenAllowsAbsentPromptScoresForEmpt
 
 TEST_F(StreamCacheResourceTest, testP2PFirstTokenOutputsRoundTripThroughStartLoad) {
     autil::EnvGuard real_outputs("PERF_TEST", "0");
-    for (const auto& [requested, hybrid, prompt_scores] : {std::tuple{false, false, false},
-                                                           std::tuple{true, false, false},
-                                                           std::tuple{false, true, false},
-                                                           std::tuple{true, true, false},
-                                                           std::tuple{true, false, true},
-                                                           std::tuple{true, true, true}}) {
+    for (const auto& [requested, hybrid, prompt_scores, speculative] : {std::tuple{false, false, false, false},
+                                                                        std::tuple{true, false, false, false},
+                                                                        std::tuple{false, true, false, false},
+                                                                        std::tuple{false, true, false, true},
+                                                                        std::tuple{true, true, false, false},
+                                                                        std::tuple{true, false, true, false},
+                                                                        std::tuple{true, true, true, false}}) {
         for (bool eos : {false, true}) {
-            SCOPED_TRACE(::testing::Message() << "requested=" << requested << ", hybrid=" << hybrid << ", eos=" << eos
-                                              << ", prompt_scores=" << prompt_scores);
+            SCOPED_TRACE(::testing::Message()
+                         << "requested=" << requested << ", hybrid=" << hybrid << ", eos=" << eos
+                         << ", prompt_scores=" << prompt_scores << ", speculative=" << speculative);
             const bool compact = hybrid && !requested;
             const std::string key = "first-token-outputs";
             ASSERT_NO_FATAL_FAILURE(prepareP2PRegistrationResource(true, key, hybrid));
@@ -3778,7 +4373,7 @@ TEST_F(StreamCacheResourceTest, testP2PFirstTokenOutputsRoundTripThroughStartLoa
                 config.calculate_loss           = requested ? 2 : 0;
                 config.return_prompt_logits     = prompt_scores;
                 config.return_logprobs          = compact;
-                config.top_logprobs             = compact ? 1 : 0;
+                config.top_logprobs             = compact && !speculative ? 1 : 0;
                 ModelConfig model;
                 model.max_seq_len                  = 32;
                 model.vocab_size                   = 16;
@@ -3813,23 +4408,39 @@ TEST_F(StreamCacheResourceTest, testP2PFirstTokenOutputsRoundTripThroughStartLoa
                 scores.target_logprobs = torch::arange(3, torch::kFloat32);
             scores.start_pos        = 1;
             scores.end_pos          = 4;
-            const auto graph_status = eos ? GenerationPrefillCudaGraphStatus::REPLAYED :
-                                            GenerationPrefillCudaGraphStatus::CAPTURE_UNAVAILABLE;
+            const auto             graph_status = speculative ? GenerationPrefillCudaGraphStatus::NOT_REQUESTED :
+                                                                (eos ? GenerationPrefillCudaGraphStatus::REPLAYED :
+                                                                       GenerationPrefillCudaGraphStatus::CAPTURE_UNAVAILABLE);
+            const auto             top_count    = prefill->generateConfig()->top_logprobs;
+            const StreamUpdateInfo first_update{
+                .new_tokens                           = torch::tensor({{7}}, torch::kInt32),
+                .num_new_tokens                       = 1,
+                .hidden_states                        = hidden,
+                .logits                               = logits,
+                .softmax_probs                        = torch::full({1, 1}, 0.75f),
+                .cum_log_probs                        = torch::full({1}, -0.5f),
+                .all_probs                            = probs,
+                .loss                                 = requested ? loss : torch::Tensor{},
+                .all_hidden_states                    = all_hidden,
+                .prompt_logits                        = prompt_scores ? std::make_optional(scores) : std::nullopt,
+                .generation_prefill_cuda_graph_status = graph_status,
+                .token_logprobs                       = compact ? torch::full({1, 1}, -0.5f) : torch::Tensor{},
+                .top_logprob_token_ids = compact ? torch::full({1, 1, top_count}, 7, torch::kInt32) : torch::Tensor{},
+                .top_logprobs          = compact ? torch::full({1, 1, top_count}, -0.5f) : torch::Tensor{},
+            };
             prefill->step();
-            prefill->update({.new_tokens        = torch::tensor({7}, torch::kInt32).reshape({1, 1}),
-                             .num_new_tokens    = 1,
-                             .hidden_states     = hidden,
-                             .logits            = logits,
-                             .softmax_probs     = torch::full({1, 1}, 0.75f),
-                             .cum_log_probs     = torch::full({1}, -0.5f),
-                             .all_probs         = probs,
-                             .loss              = requested ? loss : torch::Tensor{},
-                             .all_hidden_states = all_hidden,
-                             .prompt_logits     = prompt_scores ? std::make_optional(scores) : std::nullopt,
-                             .generation_prefill_cuda_graph_status = graph_status,
-                             .token_logprobs        = compact ? torch::full({1, 1}, -0.5f) : torch::Tensor{},
-                             .top_logprob_token_ids = compact ? torch::full({1, 1, 1}, 7, torch::kInt32) : torch::Tensor{},
-                             .top_logprobs          = compact ? torch::full({1, 1, 1}, -0.5f) : torch::Tensor{}});
+            if (speculative) {
+                auto buffer    = std::make_shared<SpeculativeExecutorStreamOutput>();
+                buffer->tokens = torch::zeros({1, 2}, torch::kInt32);
+                prefill->setSPOutputBuffer(buffer);
+                prefill->specUpdate({.new_tokens            = first_update.new_tokens,
+                                     .num_new_tokens        = first_update.num_new_tokens,
+                                     .token_logprobs        = first_update.token_logprobs,
+                                     .top_logprob_token_ids = first_update.top_logprob_token_ids,
+                                     .top_logprobs          = first_update.top_logprobs});
+            } else {
+                prefill->update(first_update);
+            }
             ASSERT_FALSE(prefill->hasError());
             PrefillResultStore::SideChannelData published;
             ASSERT_TRUE(prefill_connector.stream_store_->takePrefillPayload(key, published));
@@ -3879,8 +4490,13 @@ TEST_F(StreamCacheResourceTest, testP2PFirstTokenOutputsRoundTripThroughStartLoa
             ASSERT_EQ(output.top_logprobs.has_value(), compact);
             if (compact) {
                 EXPECT_FLOAT_EQ(output.token_logprobs->item<float>(), -0.5f);
-                EXPECT_EQ(output.top_logprob_token_ids->item<int32_t>(), 7);
-                EXPECT_FLOAT_EQ(output.top_logprobs->item<float>(), -0.5f);
+                if (speculative) {
+                    EXPECT_EQ(output.top_logprob_token_ids->numel(), 0);
+                    EXPECT_EQ(output.top_logprobs->numel(), 0);
+                } else {
+                    EXPECT_EQ(output.top_logprob_token_ids->item<int32_t>(), 7);
+                    EXPECT_FLOAT_EQ(output.top_logprobs->item<float>(), -0.5f);
+                }
             }
             EXPECT_EQ(decode->generateInput()->multimodalLengths(), published.multimodal_lengths);
             // A handoff must retain existing cache hits without counting newly transferred KV.
@@ -3996,8 +4612,8 @@ TEST_F(StreamCacheResourceTest, PollAllocatorLoadPreservesRetryableMaterializati
     auto  coordinator = std::make_shared<LoadContextCoordinator>(
         [](const std::shared_ptr<LoadAsyncContext>&) { return true; }, [](LoadAsyncContext&) {});
     StorageRequest request{std::make_shared<CacheKeysType>(CacheKeysType{1234}), {{{"default", NULL_BLOCK_IDX}}}};
-    auto           context = coordinator->create({}, {}, 0, backend, std::move(request));
-    ASSERT_TRUE(coordinator->registerContext(context));
+    auto           context = coordinator->create({}, {}, {}, 0, 0, 0, {}, backend, std::move(request));
+    ASSERT_NE(context, nullptr);
     context->setMatchCallback(
         [](LoadAsyncContext&, size_t) { return LoadMatchResult{false, MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED}; });
     resource.allocator_load_context_ = context;

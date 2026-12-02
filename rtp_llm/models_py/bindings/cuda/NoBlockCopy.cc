@@ -76,6 +76,7 @@ cudaError_t copyCudaResult(const char* phase, cudaError_t result) {
     std::abort();
 }
 
+#if CUDART_VERSION >= 12080
 [[noreturn]] void failCopyStreams(const DeviceHostCopyExecutionContext& context,
                                   const char*                           phase,
                                   size_t                                tile_num,
@@ -87,6 +88,7 @@ cudaError_t copyCudaResult(const char* phase, cudaError_t result) {
                     tile_num,
                     error);
 }
+#endif
 
 class CudaDeviceHostCopyStreams final: public DeviceHostCopyStreams {
 public:
@@ -605,8 +607,8 @@ bool execStagedMemoryCopy(const StagedMemoryCopyParams& params, StagedMemoryCopy
         return true;
     }
 
-    check_cuda_value(cudaSetDevice(params.device_index));
-    auto stream = getNoBlockCopyStream(params.device_index).stream();
+    c10::cuda::CUDAGuard device_guard(params.device_index);
+    auto                 stream = getNoBlockCopyStream(params.device_index).stream();
 
     StagedMemoryCopyScratch local_scratch;
     auto*                   work_scratch          = scratch != nullptr ? scratch : &local_scratch;
