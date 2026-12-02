@@ -867,7 +867,11 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
     for (const auto route : checkpoint_routes) {
         checkpoint_groups.push_back(group_sets.at(route));
     }
-    group_sets.resize(canonical_groups);
+    std::vector<GroupSetPtr> transfer_groups;
+    if (canonical_groups != group_sets.size()) {
+        transfer_groups = group_sets;
+        group_sets.resize(canonical_groups);
+    }
     auto tree = std::make_unique<BlockTree>(std::move(group_sets));
 
     auto result = std::make_shared<BlockTreeCache>(std::move(tree),
@@ -876,7 +880,8 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
                                                    std::move(transfer_dispatcher),
                                                    std::move(task_pool),
                                                    std::move(cache_metrics_reporter),
-                                                   std::move(checkpoint_groups));
+                                                   std::move(checkpoint_groups),
+                                                   std::move(transfer_groups));
     if (result->isRemoteCacheEnabled()) {
         const std::shared_ptr<const CacheTopology> storage_topology = cache_topology;
         const CacheConfig                          storage_config   = cache_config;

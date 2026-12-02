@@ -51,6 +51,10 @@ def configure_v41(model, model_config) -> None:
 
 
 class DeepSeekV41Model(DeepSeekV4Model):
+    @property
+    def supports_sparse_cache_save(self) -> bool:
+        return self.fp8_kv_cache
+
     def __init__(
         self, model_config, *args, engram_runtime: EngramRuntime | None = None, **kwargs
     ) -> None:

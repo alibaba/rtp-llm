@@ -38,6 +38,7 @@ from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_loader.model_weight_info import ModelWeights
 from rtp_llm.models_py.model_desc.deepseek_v41_base_model import DeepSeekV4Model
 from rtp_llm.models_py.modules import RMSNorm
+from rtp_llm.models_py.modules.dsv4.fp8.sparse_save import SparseSaveTargets
 from rtp_llm.models_py.modules.dsv41 import _profiler
 from rtp_llm.models_py.modules.dsv41._cp_collectives import (
     SUPPORTED_CP_SIZES,
@@ -66,6 +67,7 @@ from rtp_llm.models_py.modules.dsv41.fp8.decode.decode_attn_metadata import (
 )
 from rtp_llm.models_py.modules.dsv41.fp8.decode.output_proj import decode_output_proj
 from rtp_llm.models_py.modules.dsv41.fp8.decode.write_swa import decode_write_swa_fp8
+from rtp_llm.models_py.modules.dsv41.fp8.prefill_checkpoints import write_swa_checkpoint
 from rtp_llm.models_py.modules.dsv41.kv_cache_utils import (
     as_tagged_attention_inputs,
     build_block_tables_batched,
@@ -627,6 +629,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
         metadata_by_geometry: Optional[dict] = None,
         host_block_table: Optional[torch.Tensor] = None,
         projected_kv: Optional[torch.Tensor] = None,
+        sparse_targets: Optional[SparseSaveTargets] = None,
     ) -> None:
         """Insert committed target features through one layer's own
         wkv/kv_norm/RoPE pipeline. Rows superseded by newer SWA ring
@@ -734,6 +737,17 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
                     head_dim=int(attn.head_dim),
                 )
 
+            if sparse_targets is not None:
+                write_swa_checkpoint(
+                    attn,
+                    sparse_targets,
+                    context_kv.reshape(-1, attn.head_dim).to(torch.bfloat16),
+                    write_positions,
+                    write_req_ids,
+                    entries_per_block,
+                    tokens_per_block,
+                )
+
     def map_commit_rows(
         self,
         starts: torch.Tensor,
@@ -807,10 +821,14 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
             return
         attention_inputs = as_tagged_attention_inputs(inputs.attention_inputs)
         block_table = self._swa_block_table(attention_inputs, batch_size)
+        swa_tag = cached_swa_region(self, self.kv_cache, 0)
+        sparse_targets = SparseSaveTargets.from_inputs(
+            attention_inputs.get(swa_tag)
+            if isinstance(attention_inputs, dict)
+            else attention_inputs
+        )
         tokens_per_block = int(
-            require_pool_tokens_per_block(
-                self.kv_cache, region=cached_swa_region(self, self.kv_cache, 0)
-            )
+            require_pool_tokens_per_block(self.kv_cache, region=swa_tag)
         )
         write_cache_store_impl = create_tagged_cache_store_writer(
             self.kv_cache, attention_inputs
@@ -837,7 +855,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
             host_block_table = host_block_table_for_tag(
                 self.kv_cache,
                 attention_inputs,
-                cached_swa_region(self, self.kv_cache, 0),
+                swa_tag,
             )
         projection = getattr(self, "_commit_wkv_projection", None)
         projected = None
@@ -857,6 +875,7 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
                     block_table,
                     tokens_per_block,
                     batch_size,
+                    sparse_targets=sparse_targets,
                     gathered_req_ids=gathered_req_ids,
                     gathered_positions=gathered_positions,
                     cp_ctx=commit_ctx,
@@ -868,6 +887,8 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
                 # cache from the commit call: the published range is exactly
                 # the committed rows, so proposal rows never enter the store's
                 # block plan.
+                if sparse_targets is not None:
+                    sparse_targets.finish_layer(layer_idx, swa_tag)
                 if write_cache_store_impl is not None:
                     write_cache_store_impl(layer_idx)
 

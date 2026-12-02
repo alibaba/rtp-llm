@@ -144,7 +144,8 @@ public:
                    std::unique_ptr<BlockTransferDispatcher>       transfer_dispatcher,
                    std::unique_ptr<BlockTreeTaskPool>             task_pool,
                    std::shared_ptr<BlockTreeCacheMetricsReporter> metrics_reporter,
-                   std::vector<GroupSetPtr>                       checkpoint_groups = {});
+                   std::vector<GroupSetPtr>                       checkpoint_groups = {},
+                   std::vector<GroupSetPtr>                       transfer_groups = {});
 
     ~BlockTreeCache();
     bool init();
@@ -219,6 +220,10 @@ public:
     const std::vector<GroupSetPtr>& groupSets() const {
         return tree_->groupSets();
     }
+    // Includes the per-tag transfer routes in addition to canonical block-tree groups.
+    const std::vector<GroupSetPtr>& transferGroupSets() const {
+        return transfer_groups_.empty() ? groupSets() : transfer_groups_;
+    }
     const std::vector<GroupSetPtr>& prefillCheckpointGroups() const {
         return checkpoint_groups_;
     }
@@ -257,6 +262,7 @@ private:
     BlockTreeCacheConfig                           config_;
     std::unique_ptr<BlockTree>                     tree_;
     std::vector<GroupSetPtr>                       checkpoint_groups_;
+    std::vector<GroupSetPtr>                       transfer_groups_;
     bool                                           checkpoint_demotion_pending_{false};
     std::map<std::pair<size_t, Tier>, bool>        checkpoint_watermarks_;
     std::shared_ptr<StorageBackend>                storage_backend_;

@@ -7,6 +7,10 @@ from rtp_llm.models_py.model_desc.deepseek_v41_model import configure_v41
 
 
 class DeepSeekV41DSparkModel(DeepSeekV4DSparkModel):
+    @property
+    def supports_sparse_cache_save(self) -> bool:
+        return self.fp8_kv_cache and self._commit_only_prefill
+
     def __init__(self, model_config, *args, **kwargs) -> None:
         super().__init__(model_config, *args, **kwargs)
         configure_v41(self, model_config)

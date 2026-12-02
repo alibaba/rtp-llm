@@ -25,10 +25,12 @@ BlockTreeCache::BlockTreeCache(std::unique_ptr<BlockTree>                     tr
                                std::unique_ptr<BlockTransferDispatcher>       transfer_dispatcher,
                                std::unique_ptr<BlockTreeTaskPool>             task_pool,
                                std::shared_ptr<BlockTreeCacheMetricsReporter> metrics_reporter,
-                               std::vector<GroupSetPtr>                       checkpoint_groups):
+                               std::vector<GroupSetPtr>                       checkpoint_groups,
+                               std::vector<GroupSetPtr>                       transfer_groups):
     config_(std::move(config)),
     tree_(std::move(tree)),
     checkpoint_groups_(std::move(checkpoint_groups)),
+    transfer_groups_(std::move(transfer_groups)),
     storage_backend_(std::move(storage_backend)),
     transfer_dispatcher_(std::move(transfer_dispatcher)),
     task_pool_(std::move(task_pool)),

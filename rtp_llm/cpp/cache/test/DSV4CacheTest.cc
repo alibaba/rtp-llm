@@ -21,6 +21,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferDispatcher.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferRequestConverter.h"
 #include "rtp_llm/cpp/cache/DeviceBlockPoolConfigHelper.h"
 #include "rtp_llm/cpp/distribute/context_parallel/CpTransferPage.h"
 #include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
@@ -3575,6 +3576,43 @@ void PreciseTierCase::mixed() {
     const size_t disk_route = route_index("csa_state");
     ASSERT_LT(host_route, cache->prefillCheckpointGroups().size());
     ASSERT_LT(disk_route, cache->prefillCheckpointGroups().size());
+    // Exercise the same protobuf/addressing boundary as a peer rank. The canonical
+    // SWA group is packed, whereas this checkpoint transfers only the swa_kv tag.
+    {
+        const auto& route = cache->prefillCheckpointGroups().at(host_route);
+        const auto  id    = route->groupSetId();
+        ASSERT_GE(id, cache->groupSets().size());
+        const auto& source = node->prefill_checkpoint->pages.at(host_route);
+        const auto  block  = source.pool->malloc();
+        ASSERT_TRUE(block.has_value());
+        PrefillDeviceCheckpoint::Page    destination(source.tag, *block, source.pool);
+        PrefillDeviceCheckpoint::Backing host(route, Tier::HOST);
+        PrefillDeviceCheckpoint::Backing disk(route, Tier::DISK);
+        ASSERT_FALSE(isNullBlockIdx(host.block));
+        ASSERT_FALSE(isNullBlockIdx(disk.block));
+        const auto transfer = [&](TransferDescriptor descriptor) {
+            FunctionRequestPB request;
+            ASSERT_TRUE(BlockTransferRequestConverter::encodeTransfer(
+                *request.mutable_mem_request(),
+                TransferTask({std::move(descriptor)}, std::chrono::seconds(30)),
+                cache->transferGroupSets()));
+            FunctionResponsePB response;
+            ASSERT_TRUE(manager->executeFunction(request, response));
+            ASSERT_EQ(response.mem_response().code(), MemoryOperationResponsePB::OK);
+        };
+        transfer(TransferDescriptor::deviceToHost(id, {source.id}, host.block));
+        transfer(TransferDescriptor::hostToDisk(id, host.block, disk.block));
+        const auto original = bytes(source.tag, source.id);
+        auto       restored = bytes(source.tag, destination.id);
+        restored.zero_();
+        cudaSyncAndCheck();
+        transfer(TransferDescriptor::hostToDevice(id, host.block, {destination.id}));
+        EXPECT_TRUE(torch::equal(original, restored));
+        restored.zero_();
+        cudaSyncAndCheck();
+        transfer(TransferDescriptor::diskToDevice(id, disk.block, {destination.id}));
+        EXPECT_TRUE(torch::equal(original, restored));
+    }
     const auto demote = [&](size_t route, Tier target) {
         {
             const std::lock_guard<std::mutex> lock(cache->mutex_);

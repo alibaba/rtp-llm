@@ -1976,7 +1976,7 @@ bool KVCacheManager::executeFunction(const FunctionRequestPB& request,
     }
     std::vector<TransferDescriptor> descriptors;
     if (!BlockTransferRequestConverter::decodeTransfer(
-            request.mem_request(), descriptors, block_tree_cache_->groupSets())) {
+            request.mem_request(), descriptors, block_tree_cache_->transferGroupSets())) {
         RTP_LLM_LOG_WARNING("KVCacheManager::executeFunction: invalid grouped transfer request");
         return true;
     }

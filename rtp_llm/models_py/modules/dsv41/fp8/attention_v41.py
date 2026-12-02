@@ -18,6 +18,7 @@ from rtp_llm.models_py.modules.dsv4.fp8._cp_slot_mapping import (
     cp_kv_slot_mapping,
     cp_state_slot_mapping,
 )
+from rtp_llm.models_py.modules.dsv4.fp8.sparse_save import iter_sparse_save_slots
 from rtp_llm.models_py.modules.dsv41._cp_collectives import (
     SUPPORTED_CP_SIZES,
     try_all_gather_into,
@@ -80,6 +81,10 @@ from rtp_llm.models_py.modules.dsv41.fp8.attention import (
     _CACHE_TAG_BY_NAME,
     AttentionFP8,
     _get_cp_comm_stream,
+)
+from rtp_llm.models_py.modules.dsv41.fp8.prefill_checkpoints import (
+    copy_global_checkpoint,
+    write_swa_checkpoint,
 )
 from rtp_llm.models_py.modules.dsv41.kv_cache_utils import indexer_region_for_ratio
 from rtp_llm.models_py.modules.dsv41.rope import apply_rotary_emb, precompute_freqs_cis
@@ -945,10 +950,30 @@ class AttentionV41FP8(AttentionFP8):
     def _prefill_write_swa_fp8_paged(self, common, kv_full):
         from rtp_llm.models_py.modules.dsv41.cp import cp_swa_replay_starts
 
+        targets = getattr(self, "_sparse_save_targets", None)
         meta = common.swa_meta
-        if meta is None or meta.slot_mapping is None:
+        if not targets and (meta is None or meta.slot_mapping is None):
             return
         kv = kv_full.reshape(-1, self.head_dim).to(torch.bfloat16)
+        if targets:
+            tag = getattr(self, "_swa_cache_region", SWA_KV)
+            if common.cp_on:
+                positions, requests, _, _ = build_cp_full_prefill_positions(
+                    common.cp_ctx, kv.device
+                )
+            else:
+                positions, requests = common.position_ids, common.req_id_per_token
+            write_swa_checkpoint(
+                self,
+                targets[tag],
+                kv,
+                positions,
+                requests,
+                self._swa_entries_per_block(),
+                require_pool_tokens_per_block(self._kv_cache, region=tag),
+            )
+        if meta is None or meta.slot_mapping is None:
+            return
         slots, compaction = meta.slot_mapping, meta.slot_compaction
         replay_start = getattr(common.cp_ctx, "swa_replay_start", None)
         if (
@@ -1535,6 +1560,26 @@ class AttentionV41FP8(AttentionFP8):
             idx = slots.clamp_min(0)
             pool[idx] = torch.where((slots >= 0)[:, None], data, pool[idx])
 
+    def _write_checkpoint_states(self, targets, values, scores, positions, requests):
+        pool = self._source_pool(CSA_STATE)
+        cp = self._cp_ctx
+        sharded = cp is not None and cp.kv_cache_sharded
+        with targets.writer():
+            for _, slots in iter_sparse_save_slots(
+                targets,
+                positions,
+                requests,
+                entries_per_block=self._source_entries(CSA_STATE, pool),
+                tokens_per_block=require_pool_tokens_per_block(
+                    self._kv_cache, region=CSA_STATE
+                ),
+                cp_size=cp.cp_size if sharded else 1,
+                cp_rank=cp.cp_rank if sharded else 0,
+            ):
+                self._write_states(
+                    values, scores, positions, requests, None, slots=slots
+                )
+
     def _produce_global(
         self,
         x_full,
@@ -1695,6 +1740,7 @@ class AttentionV41FP8(AttentionFP8):
         carry = None
         carry_storage = None
         carry_generation = 0
+        targets = getattr(self, "_sparse_save_targets", None)
         tiles = projected_tiles
         if tiles is None:
             tiles = (
@@ -1907,6 +1953,10 @@ class AttentionV41FP8(AttentionFP8):
                     else (values[-1:].clone(), scores[-1:].clone())
                 )
                 carry_generation += 1
+                if targets:
+                    self._write_checkpoint_states(
+                        targets[CSA_STATE], values, scores, pos_tile, req_tile
+                    )
             projected_index = F.linear(latent, owner.index_wk)
             index_stored = (
                 prefill
@@ -1953,6 +2003,23 @@ class AttentionV41FP8(AttentionFP8):
             # The independent carry clones survive this storage's lifetime.
             if projected_tiles is not None:
                 del x_tile, values, scores
+        if targets:
+            sharded = cp is not None and cp.kv_cache_sharded
+            index_tag = indexer_region_for_ratio(self._kv_cache, ratio)
+            for region, tag, pool in (
+                (self._global_region(), self._global_region(), main_pool),
+                (INDEXER_KV, index_tag, index_pool),
+            ):
+                copy_global_checkpoint(
+                    targets[tag],
+                    pool,
+                    self._block_tables_by_type[region],
+                    self._kv_cache.get_seq_size_per_block(tag),
+                    require_pool_tokens_per_block(self._kv_cache, region=tag),
+                    ratio,
+                    cp.cp_size if sharded else 1,
+                    cp.cp_rank if sharded else 0,
+                )
         if tile_metadata:
             assert next(tile_plan, None) is None
         if producer_meta is not None and producer_meta.key_counts is not None:
@@ -2463,7 +2530,8 @@ class AttentionV41FP8(AttentionFP8):
     def _prepare_swa_fresh_store(self, qkv, common):
         meta = common.swa_meta
         if (
-            self.compress_ratio not in (1, 2)
+            getattr(self, "_sparse_save_targets", None)
+            or self.compress_ratio not in (1, 2)
             or self.swa_bounded_replay
             or not common.any_cont
             or not common.cp_on
@@ -2760,7 +2828,9 @@ class AttentionV41FP8(AttentionFP8):
         projected_tiles = None
         source_cohorts = None
         stream_metadata = (
-            common.cp_on
+            # Sparse state writers consume projections in restored token order.
+            not getattr(self, "_sparse_save_targets", None)
+            and common.cp_on
             and common.cp_ctx.kv_cache_sharded
             and prefill_global._enabled(x)
             and self._source_pool(self._global_region()) is not None

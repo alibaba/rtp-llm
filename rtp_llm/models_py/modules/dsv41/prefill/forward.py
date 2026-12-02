@@ -102,6 +102,7 @@ import torch
 
 from rtp_llm.models_py.modules.dsv4 import _forward_tensor_debug as _fwd_dbg
 from rtp_llm.models_py.modules.dsv4 import _record_tensor as _rt
+from rtp_llm.models_py.modules.dsv4.fp8.sparse_save import SparseSaveTargets
 from rtp_llm.models_py.modules.dsv41 import _profiler
 from rtp_llm.models_py.modules.dsv41._prefill_stream import prefill_stream_is_capturing
 from rtp_llm.models_py.modules.dsv41.cp import (
@@ -114,6 +115,7 @@ from rtp_llm.models_py.modules.dsv41.fp8.prefill_meta import (
     release_v41_prefill_shared,
 )
 from rtp_llm.models_py.modules.dsv41.kv_cache_utils import (
+    as_attention_inputs_by_tag,
     as_tagged_attention_inputs,
     build_block_tables_batched,
     create_tagged_cache_store_writer,
@@ -575,9 +577,22 @@ def forward_layers(
     )
     # CED rebuilds tail metadata at L21. Its plan is first consumed at L20,
     # so build it after the preceding layers have queued their GPU work.
+    sparse_targets = {}
+    positions_to_save = getattr(attn_inputs, "cache_save_positions", None)
+    if positions_to_save is not None and positions_to_save.numel():
+        for tag, group in as_attention_inputs_by_tag(attn_inputs, kv_cache).items():
+            targets = SparseSaveTargets.from_inputs(group)
+            if targets is None:
+                raise RuntimeError(f"missing V4.1 checkpoint destinations for {tag}")
+            sparse_targets[tag] = targets
+        if not sparse_targets:
+            raise RuntimeError("missing V4.1 prefill checkpoint destinations")
+
     ced_tail = None
     ced_requested = (
         allow_ced
+        # CED can drop rows needed by an interior checkpoint at later layers.
+        and not sparse_targets
         and _env_flag("DSV41_CED")
         and shared_prefill is not None
         and not _rt_on
@@ -699,6 +714,8 @@ def forward_layers(
             )
             engram_prefetch = getattr(v4, "_engram_lookup_prefetch", None)
             for layer_idx, layer_call in enumerate(layer_calls):
+                if sparse_targets:
+                    v4.layers[layer_idx].attn._sparse_save_targets = sparse_targets
                 if layer_idx == 19 and ced_requested:
                     ced_tail = CEDPlan.create(
                         v4,
@@ -846,6 +863,10 @@ def forward_layers(
                                 **call_kwargs,
                                 expert_load=expert_load,
                             )  # [T, hc, dim]
+                    if sparse_targets:
+                        for group in kv_cache.get_layer_cache_groups(layer_idx):
+                            tag = str(group.tag)
+                            sparse_targets[tag].finish_layer(layer_idx, tag)
                     if shared_prefill is not None:
                         release_v41_prefill_shared(shared_prefill, layer_idx)
                     if _rt_on:
@@ -885,6 +906,9 @@ def forward_layers(
                             )
                         _rt.record(f"layer{layer_idx:02d}_last", layer_last)
     finally:
+        if sparse_targets:
+            for layer in v4.layers:
+                layer.attn._sparse_save_targets = None
         prefill_write_by_region = None
         # Always drop the per-layer ``common.workspace`` references, even if a
         # layer raises mid-prefill (e.g. a CUDA OOM under memory pressure —

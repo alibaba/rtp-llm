@@ -291,10 +291,12 @@ custom_smoke_test(
     data = ["//rtp_llm:sdk"],
 )
 
+_V41_PRECISE_ARGS = "--tp_size 2 --ep_size 2 --dp_size 1 --world_size 4 --act_type BF16 --fp8_kv_cache 1 --seq_size_per_block 256 --kernel_seq_size_per_block 128 --max_seq_len 4096 --max_context_batch_size 1 --concurrency_limit 4 --reuse_cache 1 --load_method fastsafetensors --reserver_runtime_mem_mb 32768 --cache_store_rdma_mode 0 --use_local 1 --load_cache_timeout_ms 120000 --prefill_cp_kv_cache_sharded 1 --prefill_cp_size 2"
+
 custom_smoke_test(
     name = "deepseek_v41_flash_ced_bounded_pd_cp2_tp2_sm100_arm",
     main = "deepseek_v41_pd_contract_test.py",
-    smoke_args = "--tp_size 2 --ep_size 2 --dp_size 1 --world_size 4 --act_type BF16 --fp8_kv_cache 1 --seq_size_per_block 256 --kernel_seq_size_per_block 128 --max_seq_len 4096 --max_context_batch_size 1 --concurrency_limit 4 --reuse_cache 1 --load_method fastsafetensors --reserver_runtime_mem_mb 32768 --cache_store_rdma_mode 0 --use_local 1 --load_cache_timeout_ms 120000 --prefill_cp_kv_cache_sharded 1 --prefill_cp_size 2",
+    smoke_args = _V41_PRECISE_ARGS,
     gpu_type = ["SM100_ARM_CU13"],
     tags = ["dsv41_cuda13", "model_contract", "pd_contract"],
     data = ["//rtp_llm:sdk", "cache_timing_checks.py", "deepseek_v41_contract_test.py"],
@@ -334,6 +336,43 @@ custom_smoke_test(
     gpu_type = [cuda13_x86_test_gpu()],
     tags = ["dsv41_cuda13", "model_contract", "no_dspark_control"],
     data = ["//rtp_llm:sdk", "deepseek_v41_contract_test.py"],
+)
+
+_V41_MASKS = ["000", "100", "010", "001", "110", "101", "011", "111"]
+
+[
+    custom_smoke_test(
+        name = "dsv41_precise_" + tier + "_" + mask + platform_suffix,
+        main = "dsv41_precise_smoke.py",
+        args = ["--mask", mask, "--tier", tier],
+        smoke_args = _V41_PRECISE_ARGS,
+        gpu_type = [gpu],
+        tags = ["dsv41_cuda13", "model_contract", "pd_contract"],
+        data = [
+            "//rtp_llm:sdk",
+            "cache_timing_checks.py",
+            "deepseek_v41_contract_test.py",
+            "deepseek_v41_pd_contract_test.py",
+            "dsv41_precise_probe.py",
+            "registration_inputs.py",
+            "registration_tree_capture.py",
+            "registration_tree_gdb.py",
+        ],
+    )
+    for platform_suffix, gpu in [("", "SM100_ARM_CU13"), ("_sm103_x86", cuda13_x86_test_gpu())]
+    for tier, mask in [("device", mask) for mask in _V41_MASKS] + [("host", "100"), ("disk", "100")]
+]
+
+test_suite(
+    name = "dsv41_precise_toggle_matrix_smoke",
+    tests = [":dsv41_precise_device_" + mask for mask in _V41_MASKS],
+    tags = ["manual"],
+)
+
+test_suite(
+    name = "dsv41_precise_tier_restore_smoke",
+    tests = [":dsv41_precise_device_100", ":dsv41_precise_host_100", ":dsv41_precise_disk_100"],
+    tags = ["manual"],
 )
 
 # The suite gives independent services their own GPU locks, output archives and timeouts.

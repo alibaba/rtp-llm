@@ -24,6 +24,17 @@ def pool_counter(pool, field, block):
     return int((start + block).dereference())
 
 
+def backing_location(page):
+    backing = page["backing"]["_M_ptr"]
+    if not int(backing):
+        return {"tier": "device", "storage_id": int(page["id"])}
+    location = backing.dereference()
+    return {
+        "tier": str(location["medium"]).split("::")[-1].lower(),
+        "storage_id": int(location["block"]),
+    }
+
+
 def read_nodes(tree, result, failed_pages):
     pools = {}
     # Read the libstdc++ deque/vector layout without calling C++ in the inferior.
@@ -42,6 +53,7 @@ def read_nodes(tree, result, failed_pages):
             pools[tag] = physical["pool"]["_M_ptr"]
         pages = [
             {
+                **backing_location(p),
                 "tag": p["tag"]["_M_dataplus"]["_M_p"].string(),
                 "id": int(p["id"]),
                 "in_tree": bool(p["in_tree"]),
@@ -51,6 +63,7 @@ def read_nodes(tree, result, failed_pages):
         ]
         history = [
             {
+                **backing_location(entry["second"]),
                 "slot": int(entry["first"]),
                 "tag": entry["second"]["tag"]["_M_dataplus"]["_M_p"].string(),
                 "id": int(entry["second"]["id"]),
