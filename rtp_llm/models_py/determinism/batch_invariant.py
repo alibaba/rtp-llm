@@ -50,7 +50,7 @@ def _linear(
     ks = tl.arange(0, BK)
     acc = tl.full((BM, BN), 0, tl.float32)
 
-    # Each output element is owned by one CTA. M only changes grid size and masks.
+    # Every output element traverses K in the same order for all M/N tiles.
     for start in range(0, K, BK):
         inner = start + ks
         a = tl.load(
@@ -88,10 +88,10 @@ def _persistent_mlp_linear(
     SMS: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     LARGE: tl.constexpr,
+    bm: tl.constexpr,
+    bn: tl.constexpr,
 ):
     # Qwen3's TP-local gate/up and down widths are multiples of 128.
-    bm: tl.constexpr = 128
-    bn: tl.constexpr = 128
     bk: tl.constexpr = 64
     group_m: tl.constexpr = 8
     row_tiles = tl.cdiv(M, bm)
@@ -157,30 +157,58 @@ def batch_invariant_linear(
     m = rows.size(0)
     if (
         mlp_num_sms > 0
-        and m >= 256
+        and m >= 64
         and n % 128 == 0
         and k % 64 == 0
         and weight.is_contiguous()
     ):
-        # Preserve the small-M path for decode. Both kernels use one FP32
-        # accumulator per output and visit the same 64-wide K tiles in order.
-        grid = (min(mlp_num_sms, triton.cdiv(m, 128) * (n // 128)),)
-        _persistent_mlp_linear[grid](
-            rows,
-            weight,
-            bias,
-            output,
-            m,
-            n,
-            k,
-            mlp_num_sms,
-            bias is not None,
-            max(rows.numel(), weight.numel(), output.numel()) > 2**31,
-            num_warps=8,
-            num_stages=3,
+        # The Qwen3-8B TP1 gate/up and down projections stream large BF16
+        # weights. Tune only independent output tiles; K stays fixed at 64.
+        tuned = (n, k) in ((24576, 4096), (4096, 12288)) and (
+            torch.cuda.get_device_capability(weight.device) == (10, 3)
         )
-        return output
+        if tuned or m >= 256:
+            bm, bn, stages = 128, 128, 3
+            if tuned:
+                # The narrow down projection needs more CTAs in decode.
+                bm, bn = (64, 64) if n == 4096 and m <= 128 else (128, 256)
+                stages = 4
+            grid = (min(mlp_num_sms, triton.cdiv(m, bm) * (n // bn)),)
+            _persistent_mlp_linear[grid](
+                rows,
+                weight,
+                bias,
+                output,
+                m,
+                n,
+                k,
+                mlp_num_sms,
+                bias is not None,
+                max(rows.numel(), weight.numel(), output.numel()) > 2**31,
+                bm,
+                bn,
+                num_warps=8,
+                num_stages=stages,
+            )
+            return output
     bm, bn, bk = 16, 16 if n <= 16 else 64, 64
+    warps = 4
+    if m >= 512 and n >= 2048 and weight.stride() == (1, n) and k % 64 == 0:
+        # Prefill projections use the loader's [K, N] storage. Each CTA reuses
+        # both operand tiles across more output elements in a large batch.
+        bm, bn, warps = 128, 128, 8
+    elif (
+        output_fp32
+        and m >= 32
+        and n >= 32768
+        and weight.is_contiguous()
+        and k % 64 == 0
+    ):
+        # The vocabulary projection streams the same weights for many tokens.
+        # Share each weight tile across more rows, keeping its K traversal fixed.
+        bm = 128 if m >= 128 else (64 if m >= 64 else 32)
+        bn = 128
+        warps = 8 if bm == 128 else 4
     _linear[(triton.cdiv(m, bm), triton.cdiv(n, bn))](
         rows,
         weight,
@@ -194,7 +222,7 @@ def batch_invariant_linear(
         bn,
         bk,
         bias is not None,
-        num_warps=4,
+        num_warps=warps,
         num_stages=3,
     )
     return output
@@ -268,13 +296,13 @@ def _kv_step(
             other=0,
         ).to(tl.int64)
     offset = page * PAGE_STRIDE + kv_head * HEAD_STRIDE + (n % PAGE_SIZE) * TOKEN_STRIDE
-    offset = offset[:, None] + d[None, :] * DIM_STRIDE
+    k_offset = offset[:, None] + d[None, :] * DIM_STRIDE
     if BOUNDARY:
-        k = tl.load(key + offset, mask=(n < length)[:, None], other=0)
-        v = tl.load(value + offset, mask=(n < length)[:, None], other=0)
+        k = tl.load(key + k_offset, mask=(n < length)[:, None], other=0)
+        v = tl.load(value + k_offset, mask=(n < length)[:, None], other=0)
     else:
-        k = tl.load(key + offset)
-        v = tl.load(value + offset)
+        k = tl.load(key + k_offset)
+        v = tl.load(value + k_offset)
 
     scores = tl.dot(q, tl.trans(k))
     if BOUNDARY:
@@ -283,7 +311,13 @@ def _kv_step(
     safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
     alpha = tl.exp2((maximum - safe_max) * SCALE_LOG2)
     p = tl.exp2(tl.fma(scores, SCALE_LOG2, -safe_max[:, None] * SCALE_LOG2))
-    total = total * alpha + tl.sum(p, axis=1)
+    if D == 128 and q.shape[0] == 2 * N:
+        # The ungrouped SM103 MMA sums two contiguous 32-key fragments
+        # independently. Preserve those additions when packing two heads.
+        block_sum = tl.sum(tl.sum(p.reshape((q.shape[0], 2, N // 2)), axis=2), axis=1)
+    else:
+        block_sum = tl.sum(p, axis=1)
+    total = total * alpha + block_sum
     acc = tl.dot(p.to(tl.bfloat16), v, acc * alpha[:, None])
     return new_max, total, acc
 
@@ -297,6 +331,7 @@ def _tiled_attention(
     CU_STRIDE: tl.constexpr, LENGTH_STRIDE: tl.constexpr, PAGE_SIZE: tl.constexpr,
     Q_HEADS: tl.constexpr, GROUP: tl.constexpr, D: tl.constexpr,
     SCALE_LOG2: tl.constexpr, DECODE: tl.constexpr, M: tl.constexpr, N: tl.constexpr,
+    HEADS_PER_TILE: tl.constexpr,
 ):
     tile = tl.program_id(0)
     head = tl.program_id(1)
@@ -321,14 +356,14 @@ def _tiled_attention(
         # Absolute positions keep the row and KV tile of a query independent
         # of where the scheduler cuts a prefix or packs another request.
         prefix = length - q_len
-        start = (prefix // M + tile) * M
+        start = (prefix // N + tile) * N
         if start >= length:
             return
-        positions = start + row
+        positions = start + row // HEADS_PER_TILE
         packed_rows = first_q + positions - prefix
         valid = (positions >= prefix) & (positions < length)
-        kv_head = head // GROUP
-        heads = head + tl.full((M,), 0, tl.int32)
+        heads = head * HEADS_PER_TILE + row % HEADS_PER_TILE
+        kv_head = head * HEADS_PER_TILE // GROUP
         last_block = start // N
 
     q_offsets = packed_rows.to(tl.int64) * Q_ROW + heads * Q_HEAD
@@ -397,13 +432,25 @@ def tiled_paged_attention(
     tile = 64
     # An unaligned prefix can require one more tile than ceil(q_len / tile).
     q_tiles = 1 if decode else triton.cdiv(max_seqlen_q + tile - 1, tile)
-    grid = (q_tiles, kv_heads if decode else q_heads, batch)
+    # Large prefill grids can share each K/V tile between adjacent Q heads.
+    pack = 1
+    warps, stages = 4, 2
+    if (
+        not decode
+        and dim == 128
+        and group % 2 == 0
+        and max_seqlen_q >= 1024
+        and tokens * q_heads >= 256 * tile
+    ):
+        pack = 2
+        warps, stages = 4, 3
+    grid = (q_tiles, kv_heads if decode else q_heads // pack, batch)
     _tiled_attention[grid](
         q, cache[:, 0], cache[:, 1], output, block_table, cu_seqlens_q, seqused_k,
         *q.stride(), cache.stride(0), cache.stride(2), cache.stride(3), cache.stride(4),
         *block_table.stride(), cu_seqlens_q.stride(0), seqused_k.stride(0),
         page_size, q_heads, group, dim, dim**-0.5 * 1.4426950408889634,
-        decode, tile, tile, num_warps=4, num_stages=2,
+        decode, tile * pack, tile, pack, num_warps=warps, num_stages=stages,
     )
     return output
 

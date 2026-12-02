@@ -125,7 +125,7 @@ class Qwen3BatchInvariantMLPTest(unittest.TestCase):
                 original = bi.BatchInvariantLinear(randn(k, n))
                 projection = bi.BatchInvariantMLPLinear(original)
                 batch = randn(513, k)
-                rows = [0, 1, 127, 255, 256, 511, 512]
+                rows = [0, 1, 63, 64, 127, 128, 255, 256, 511, 512]
                 batch[rows] = batch[0].expand(len(rows), -1).clone()
                 expected = bi.batch_invariant_linear(
                     batch[:1], original.weight, output_fp32=True
@@ -137,7 +137,8 @@ class Qwen3BatchInvariantMLPTest(unittest.TestCase):
                 persistent = bi._persistent_mlp_linear
                 with patch.object(bi, "_persistent_mlp_linear") as kernel:
                     kernel.__getitem__.side_effect = persistent.__getitem__
-                    for m in (1, 255, 256, 257, 513):
+                    for m in (1, 63, 64, 127, 128, 129, 255, 256, 257, 513):
+                        launch_count = kernel.__getitem__.call_count
                         selected = [r for r in rows if r < m]
                         result = bi.batch_invariant_linear(
                             batch[:m],
@@ -150,7 +151,9 @@ class Qwen3BatchInvariantMLPTest(unittest.TestCase):
                                 result[selected], expected.expand(len(selected), -1)
                             )
                         )
-                    self.assertEqual(kernel.__getitem__.call_count, 3)
+                        self.assertEqual(
+                            kernel.__getitem__.call_count - launch_count, int(m >= 64)
+                        )
                 x = batch[:4].clone()
                 projection(x)
                 graph = torch.cuda.CUDAGraph()

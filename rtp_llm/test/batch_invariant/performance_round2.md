@@ -1,0 +1,45 @@
+# Batch invariant 第二轮性能对照
+
+本轮基线是上一轮优化完成后的实现。所有服务的两侧均设置 `RTP_BATCH_INVARIANT=1`、开启纯 decode CUDA Graph、关闭前缀复用。使用同一开发容器中的 SM103 L20D、同一原生 wheel（`915aecf2e1`）、checkpoint、卡组和服务配置。表中的吞吐增幅均相对于这次重新实测的基线。[上一轮测量](performance.md)
+
+## 真实模型服务
+
+同一行的两个版本依次使用同一组 GPU。客户端使用种子 911，同时发送一批独立的 gRPC 请求，每条固定生成 256 个 token，逐请求核对输入和输出 token ID 的 SHA-256。吞吐按全部输出 token 除以整批墙钟时间计算，包含 prefill。TTFT、TPOT 为客户端请求中位数，TPOT 包含同批其他请求 prefill 引起的等待。最大实际 decode batch 来自调度日志，剔除 CUDA Graph 的填充行。各组在同一原生 wheel 上加载各自模型所调用的工作区改动。
+
+### 2048 / 4096 输入
+
+每侧先预热，再测三轮，表中取三轮中位数。所有模型的 prefill 都在 eager 下运行。
+
+| 模型 | TP/EP | 并发 × 输入 / 输出 | 最大实际 decode batch 前 / 后 | 输出 tok/s 前 → 后 | 吞吐增益 | TTFT P50，ms 前 → 后 | TPOT P50，ms 前 → 后 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3-8B | 1/1 | 128 × 2048 / 256 | 127 / 127 | 2149.01 → 2865.57 | +33.34% | 5962 → 4634 | 35.96 → 26.41 |
+
+Qwen3-8B 只应用 GQA 优化时测得 2160.51 tok/s，加入 dense MLP 调优后达到 2865.57 tok/s。
+
+## 算子测量
+
+基线和候选在同一卡使用相同输入交替重放 CUDA Graph。耗时取多轮中位数。以下为本卡算子耗时，TP/EP 服务的实际吞吐见上表。
+
+### Qwen3-8B 的 dense MLP
+
+8B 的 gate/up 和 down 投影分别是 4096 → 24576 和 12288 → 4096。按行数和投影宽度选择 persistent GEMM 的 M/N 分块、warp 数及流水线级数。每个输出仍以相同顺序累加 64 元素的 K 分块。128 行时，两次投影分别从 144.86 降到 44.82 µs、从 98.44 降到 63.94 µs。2048 行时分别为 663.62 → 309.43 µs、388.53 → 162.76 µs。三个随机种子的完整 FP32 和 BF16 输出均逐位相同，覆盖 1–2049 行、偏置、单行与混批以及 CUDA Graph 更新输入。[Triton persistent matmul](https://triton-lang.org/main/getting-started/tutorials/09-persistent-matmul.html)
+
+### Qwen 的 paged GQA
+
+大块 prefill 将共享一个 KV 头的相邻 Q 头打包，每次加载 K/V 后供两个头复用。128 维头显式保留原来先对两个连续 32-key 分片分别求和、再相加的 FP32 顺序。计时为 7 轮，每轮 4 次重放。
+
+| 本卡几何与阶段 | 64K，ms 前 → 后 | 128K，ms 前 → 后 |
+| --- | ---: | ---: |
+| Qwen3-8B，TP1，2048 行 prefill | 5.65 → 3.33 | 11.42 → 6.71 |
+
+Qwen3-8B checkpoint 的原始上下文上限为 40,960。表中数据按实际头数构造长 KV 缓存，用于测量算子本身。实际服务负载见整模表。用同目录的 `qwen_attention_benchmark.py --baseline <旧 batch_invariant.py> --candidate <新 batch_invariant.py>` 可复现此表。`attention_test.py` 另外覆盖 1024 行 prefill 与短分块，以及 1、16、17 请求 decode 分发边界的逐位对照。
+
+## 复现算子对照
+
+在同一 CUDA 环境中，`OLD_GQA` 指向上一轮的 `determinism/batch_invariant.py`。从仓库根目录运行以下命令。
+
+```bash
+tests=rtp_llm/test/batch_invariant
+python -m rtp_llm.test.batch_invariant.qwen_linear_benchmark --baseline "$OLD_GQA" --mlp-only
+python "$tests/qwen_attention_benchmark.py" --baseline "$OLD_GQA" --candidate rtp_llm/models_py/determinism/batch_invariant.py
+```

@@ -12,6 +12,10 @@ be a positive multiple of the kernel page size. Leave speculative decoding
 and prefix reuse disabled.
 An unset switch or `0` selects the regular execution path.
 
+The L20D reports include operator timings, end-to-end throughput and observed
+decode batch sizes. See the [64K/128K and operator measurements](performance_round2.md)
+and the [first round of optimizations](performance.md).
+
 RTP uses its native tiled Triton attention for both prefill and decode.
 Prefill groups query tokens by their absolute positions and visits KV tiles
 in a fixed order across chunk boundaries. Decode groups the query heads
@@ -19,8 +23,9 @@ that share a KV head. Each decode graph replay reads the current sequence
 lengths and page table.
 
 On Qwen3-8B, the dense MLP's fused gate/up and down projections pack their
-BF16 weights once at load time. For 256 or more input rows they use a
-persistent GEMM with the same K-reduction order as the small-batch kernel.
+BF16 weights once at load time. The TP1 shapes can use a persistent GEMM from
+64 input rows. Larger prefill tiles reuse weights across rows while preserving
+the small-batch kernel’s 64-element K-reduction order.
 Resident weight slots retain their published layout and use the original
 projection path.
 

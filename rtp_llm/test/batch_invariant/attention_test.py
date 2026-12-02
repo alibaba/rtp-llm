@@ -4,7 +4,7 @@ import unittest
 from copy import copy
 from itertools import accumulate
 from types import SimpleNamespace
-from unittest.mock import patch, sentinel
+from unittest.mock import Mock, patch, sentinel
 
 import torch
 
@@ -16,11 +16,11 @@ _SM103 = (
 requires_sm103 = unittest.skipUnless(_SM103, "requires an SM103 CUDA GPU")
 
 
-def qwen3_attention_config(max_seq_len, page_size=64):
+def qwen3_attention_config(max_seq_len, page_size=64, q_heads=32, kv_heads=8, dim=128):
     from rtp_llm.ops import AttentionConfigs, KvCacheDataType
 
     config = AttentionConfigs()
-    config.head_num, config.kv_head_num, config.size_per_head = 32, 8, 128
+    config.head_num, config.kv_head_num, config.size_per_head = q_heads, kv_heads, dim
     config.dtype = torch.bfloat16
     config.tokens_per_block = config.kernel_tokens_per_block = page_size
     config.max_seq_len = max_seq_len
@@ -144,6 +144,28 @@ class BatchInvariantAttentionTest(unittest.TestCase):
                 select_attention(config, inputs, decode_cascade_max_requests=2)
             self.assertFalse(inputs.is_cuda_graph)
 
+    def test_decode_graph_refreshes_captured_rope_offsets(self):
+        from rtp_llm.models_py.determinism.batch_invariant import (
+            BatchInvariantAttention,
+        )
+
+        captured = torch.zeros(2, 3, dtype=torch.int32)
+        new_offsets = torch.tensor([[7, 1, 2], [4, 5, 3]], dtype=torch.int32)
+        impl = object.__new__(BatchInvariantAttention)
+        impl.is_prefill = False
+        impl.rope_params = SimpleNamespace(kv_cache_offset=captured)
+        impl.rope = Mock()
+        impl.rope.prepare.return_value = SimpleNamespace(kv_cache_offset=new_offsets)
+        self.assertTrue(impl.support_cuda_graph())
+        impl.prepare_cuda_graph(sentinel.inputs)
+        impl.rope.prepare.assert_called_once_with(
+            sentinel.inputs, forbid_reallocation=True
+        )
+        self.assertIs(impl.rope_params.kv_cache_offset, captured)
+        torch.testing.assert_close(captured, new_offsets)
+        impl.is_prefill = True
+        self.assertFalse(impl.support_cuda_graph())
+
     @requires_sm103
     @torch.inference_mode()
     def test_decode_graph_refreshes_kv_pages_and_sequence_lengths(self):
@@ -230,20 +252,20 @@ class BatchInvariantAttentionTest(unittest.TestCase):
     @torch.inference_mode()
     def test_prefill_across_reordered_kv_pages_with_prefix(self):
         for page_size in (32, 64, 128, 256):
-            with self.subTest(page_size=page_size):
-                self._check_prefill_across_reordered_kv_pages(page_size)
+            for q_heads, kv_heads, dim in ((32, 8, 128),):
+                with self.subTest(
+                    page_size=page_size, q_heads=q_heads, kv_heads=kv_heads, dim=dim
+                ):
+                    self._check_paged_prefill(page_size, q_heads, kv_heads, dim)
 
-    def _check_prefill_across_reordered_kv_pages(self, page_size):
+    def _check_paged_prefill(self, page_size, q_heads, kv_heads, dim):
         from rtp_llm.ops import RopeStyle
         from rtp_llm.ops.compute_ops import LayerKVCache, get_typemeta
 
         prefix_len, q_len = 2 * page_size - 2, 7
         total_len = prefix_len + q_len
-        config = qwen3_attention_config(total_len, page_size)
+        config = qwen3_attention_config(total_len, page_size, q_heads, kv_heads, dim)
         config.rope_config.style = RopeStyle.No
-        q_heads = config.head_num
-        kv_heads = config.kv_head_num
-        dim = config.size_per_head
         pages = [4, 1, 6]
         generator = torch.Generator(device="cuda").manual_seed(157)
 
@@ -297,6 +319,59 @@ class BatchInvariantAttentionTest(unittest.TestCase):
         torch.testing.assert_close(
             actual.float().cpu(), causal_gqa_reference(q, k, v), rtol=0.008, atol=0.006
         )
+
+    @requires_sm103
+    @torch.inference_mode()
+    def test_packed_heads_match_short_chunks_and_decode_graph_buckets(self):
+        from rtp_llm.models_py.determinism.batch_invariant import tiled_paged_attention
+
+        device_int = {"device": "cuda", "dtype": torch.int32}
+        torch.manual_seed(61)
+        for dim, page_size in ((128, 32), (128, 64), (128, 128)):
+            length, rows, heads, kv_heads = 1193, 1024, 16, 2
+            pages = (length + page_size - 1) // page_size
+            q = torch.randn(rows, heads + 1, dim, device="cuda", dtype=torch.bfloat16)[
+                :, :heads
+            ]
+            cache = torch.randn(
+                pages, 2, kv_heads, page_size, dim, device="cuda", dtype=q.dtype
+            )
+            table = torch.randperm(pages, **device_int)[None, :]
+
+            def prefill(queries, end):
+                return tiled_paged_attention(
+                    queries,
+                    cache,
+                    table,
+                    torch.tensor([0, len(queries)], **device_int),
+                    torch.tensor([end], **device_int),
+                    len(queries),
+                )
+
+            full = prefill(q, length)
+            split = 513
+            chunks = torch.cat(
+                (prefill(q[:split], length - rows + split), prefill(q[split:], length))
+            )
+            self.assertTrue(
+                torch.equal(chunks.view(torch.int16), full.view(torch.int16))
+            )
+            for batch in (1, 16, 17):
+                decoded = tiled_paged_attention(
+                    q[-1:].expand(batch, -1, -1).contiguous(),
+                    cache,
+                    table.expand(batch, -1).contiguous(),
+                    torch.arange(batch + 1, **device_int),
+                    torch.full((batch,), length, **device_int),
+                    1,
+                    decode=True,
+                )
+                self.assertTrue(
+                    torch.equal(
+                        decoded.view(torch.int16),
+                        full[-1:].expand_as(decoded).view(torch.int16),
+                    )
+                )
 
     @requires_sm103
     @torch.inference_mode()
