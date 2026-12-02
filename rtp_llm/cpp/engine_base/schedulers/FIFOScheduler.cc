@@ -66,6 +66,16 @@ void FIFOScheduler::cancelExtraStreams() {
     queued_captures_.clear();
 }
 
+void FIFOScheduler::requeueLoadedStreams(std::list<GenerateStreamPtr>& load_done_streams) {
+    // Prioritize cache-loaded streams ahead of un-admitted waiters while preserving
+    // FIFO order across rounds among already-loaded streams so pinned GPU KV blocks
+    // are consumed promptly in completion order.
+    auto insert_pos = std::find_if_not(waiting_streams_.begin(), waiting_streams_.end(), [](const auto& stream) {
+        return stream && stream->hasEvent(StreamEvents::LoadInitiated);
+    });
+    waiting_streams_.splice(insert_pos, load_done_streams);
+}
+
 int64_t FIFOScheduler::extraOnflightStreams() const {
     return groupQueueStreamsSize(waiting_group_queue_) + groupQueueStreamsSize(loading_cache_group_queue_)
            + pending_decode_streams_.size();
@@ -409,6 +419,7 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
     // they must not delay or isolate ordinary FIFO admission.
 
     GenerateStreamPtr scheduling_stream;
+    bool              seen_incompatible_waiter = false;
     const auto capture_execution_mode  = [&](const list<GenerateStreamPtr>& streams) {
         if (scheduling_stream) {
             return;
@@ -456,6 +467,20 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
         }
 
         if (scheduling_stream && !areStreamsBatchCompatible(scheduling_stream, stream)) {
+            // Remember that an earlier non-errored incompatible waiter (e.g., opposite execution
+            // mode or capture batch mode) is deferred by this round's mode lock so later
+            // un-admitted streams cannot keep leapfrogging it.
+            seen_incompatible_waiter = true;
+            continue;
+        }
+
+        // Prevent continuous compatible traffic behind an earlier incompatible waiter from
+        // starting new async cache loads that would requeue ahead of that waiter via
+        // requeueLoadedStreams() and starve it indefinitely. Synchronous same-mode streams
+        // that cannot initiate async loading still batch normally; already-loaded streams
+        // (LoadInitiated) still drain normally; and the loop keeps scanning errored streams.
+        if (seen_incompatible_waiter && !stream->hasEvent(StreamEvents::LoadInitiated)
+            && (stream->streamCacheResource().reuseCache() || stream->queryPdSep())) {
             continue;
         }
 
