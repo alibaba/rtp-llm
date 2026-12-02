@@ -12,8 +12,10 @@
 - 测试使用独立进程和开发目录，不改动现有推理压测集群。正式 SGLang 集成等待用户指定分支。
 - 认证自主处理：使用 133 home 下最新 match_dashboard.sh 在本机执行并同步回 133，自行排查认证与同步失败；不再向用户提出手动登录、点击认证、TouchID／设备密码或 Token 请求，不输出凭据。
 
-- 用户指定缓存存储节点的部署角色名称为 `navi_sched_cache`，不得命名为 `master` 或 `master_part`。部署模板、平台角色和 HIPPO_ROLE 标签必须一致；旧部署的实际状态与历史验收记录不得伪装成已完成改名。
+- 新建缓存部署的角色名称使用 `navi_sched_cache`，不得命名为 `master` 或 `master_part`。部署模板、平台角色和 HIPPO_ROLE 标签必须一致。用户允许无法原地改名的旧部署在后续新建时改名；当前 NA61 旧角色仍为 `master_part`，实际状态与历史验收记录不得伪装成已完成改名。
 
 - 生产缓存节点至少预留 5 GiB 运行内存；当前目标为 NA61 的 flink-search-porsche 资源账号、10 台、每台 16 CPU / 120 GiB，缓存预算最多每台 115 GiB。部署环境变量 NAVI_SCHED_CACHE_EXECUTION_RESERVE_BYTES 不得小于 5368709120。小内存隔离测试的显式规格不代表生产配置。
 
 - Navi 应用不自行注册、发布或注销服务；服务发布统一由 Whale/Carbon 等部署平台负责。应用仅启动监听、提供健康检查，客户端通过 GIG 订阅。禁止添加 PublisherR、自注册开关或应用内 VIP 发布凭据。
+
+- 当前线上 H3 验收先跑全量输入、观察真实持续写入。用户明确要求暂不杀 H3；保持 `WM_CHECKPOINT_FAULT_AFTER_STEP=0`，不得主动触发抢占、SIGKILL 或重启演练。`WM_INPUT_LIMIT=0` 表示不限制输入记录数；GPU 资源与并发沿用任务现有设置，不能把全量输入表述成增加了 GPU 并发。
