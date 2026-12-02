@@ -5538,6 +5538,89 @@ TEST_F(MtpExecutorTest, testDSparkFakeDecodeStartsWithoutProposalState) {
     EXPECT_EQ((std::vector<int32_t>{1, 1, 0}), stream->speculativeAcceptedTokensPerPos());
 }
 
+TEST_F(MtpExecutorTest, testDSparkPackedFakeBudgetRequiresPureFakeDecodeAndIgnoresConfidence) {
+    constexpr int64_t batch = 2, gamma = 3, vocab = 4;
+    struct Scenario {
+        const char* name;
+        int64_t     budget;
+        bool        first_fake;
+        bool        second_fake;
+        bool        packed;
+        RoleType    role;
+        const char* mode;
+        bool        expect_lengths;
+    };
+    const std::vector<Scenario> scenarios = {
+        {"zero", 0, true, true, true, RoleType::DECODE, "bounded", true},
+        {"uniform_not_confidence_ranked", 1, true, true, true, RoleType::DECODE, "bounded", true},
+        {"full_width", gamma, true, true, true, RoleType::DECODE, "bounded", false},
+        {"unconfigured", -1, true, true, true, RoleType::DECODE, "bounded", false},
+        {"fake_then_real", 1, true, false, true, RoleType::DECODE, "bounded", false},
+        {"real_then_fake", 1, false, true, true, RoleType::DECODE, "bounded", false},
+        {"dense", 1, true, true, false, RoleType::DECODE, "bounded", false},
+        {"fusion", 1, true, true, true, RoleType::PDFUSION, "bounded", false},
+        {"off", 1, true, true, true, RoleType::DECODE, "off", false},
+        {"real_off", 1, false, false, true, RoleType::DECODE, "off", false},
+        {"observe", 1, true, true, true, RoleType::DECODE, "observe", false},
+    };
+    for (const auto& scenario : scenarios) {
+        SCOPED_TRACE(scenario.name);
+        MtpExecutorTestConfig config;
+        config.vocab_size                = vocab;
+        config.vocab_size_override       = vocab;
+        config.sp_type                   = SP_TYPE_DSPARK;
+        config.dspark_mask_token_id      = 0;
+        config.gen_num_per_cycle         = gamma;
+        config.role_type                 = RoleType::DECODE;
+        auto       components            = createMtpExecutorComponents(config);
+        auto&      executor              = *components.executor;
+        const auto f32                   = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+        const auto i32                   = f32.dtype(torch::kInt32);
+        executor.dspark_confidence_mode_ = scenario.mode;
+        executor.dspark_verify_budget_   = scenario.budget;
+        executor.dspark_confidence_head_ = torch::zeros({1, 2}, f32);
+        executor.dspark_packed_verify_   = scenario.packed;
+        executor.role_type_              = scenario.role;
+        std::list<GenerateStreamPtr> streams;
+        for (bool fake : {scenario.first_fake, scenario.second_fake}) {
+            auto stream = createContextStream(
+                components.model_config, components.runtime_config, components.resource_context, {0, 1});
+            stream->setIsFakeStream(fake);
+            stream->generateConfig()->do_sample = false;
+            streams.push_back(std::move(stream));
+        }
+        StreamGroups    groups(streams);
+        GptModelOutputs proposal;
+        proposal.logits = torch::tensor({0.f, 10.f, 0.f, 0.f}, f32).repeat({batch * gamma, 1});
+        // Confidence ranking would assign [2,0], whereas pure fake geometry
+        // must use [1,1] and remain independent of dummy scores/identities.
+        proposal.dspark_confidence_hidden_logits =
+            torch::tensor({60.f, 60.f, 60.f, -60.f, -60.f, -60.f}, f32).reshape({batch * gamma, 1});
+        components.fake_draft_model->setSkipInputCheck(true);
+        components.fake_draft_model->setOutputs({proposal});
+        executor.setDraftModel(std::move(components.fake_draft_model));
+        GptModelInputs input;
+        input.combo_tokens   = torch::zeros({batch * gamma}, i32);
+        input.input_lengths  = torch::full({batch}, gamma, i32);
+        input.prefix_lengths = torch::full({batch}, 1, i32);
+        input.is_fake_stream = scenario.first_fake || scenario.second_fake;
+        DSparkRoundState round;
+        round.anchors = torch::zeros({batch}, i32);
+        SamplerOutput draft;
+        int64_t       forward_us = 0;
+        executor.runDSparkProposal(input, groups, round, draft, forward_us);
+        const bool pure_fake = scenario.first_fake && scenario.second_fake;
+        checkTensorEqual(draft.token_ids, torch::full({batch, gamma}, pure_fake ? 0 : 1, i32));
+        ASSERT_EQ(draft.valid_draft_lengths.defined(), scenario.expect_lengths);
+        if (scenario.expect_lengths) {
+            EXPECT_TRUE(draft.valid_draft_lengths.is_cuda());
+            EXPECT_EQ(draft.valid_draft_lengths.scalar_type(), torch::kInt32);
+            EXPECT_TRUE(draft.valid_draft_lengths.is_contiguous());
+            checkTensorEqual(draft.valid_draft_lengths, torch::full({batch}, scenario.budget, i32));
+        }
+    }
+}
+
 TEST_F(MtpExecutorTest, testFakeDecodeUsesHyperConnectionInputHiddenSize) {
     constexpr int32_t gamma      = 3;
     constexpr int32_t vocab_size = 16;
