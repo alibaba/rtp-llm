@@ -1359,10 +1359,15 @@ torch::Tensor PyWrappedModel::computeLogits(const torch::Tensor& hidden) {
             {
 #if USING_ROCM
                 if (verify_head_packed_.defined() && hidden.dim() == 2 && hidden.is_contiguous()
-                    && hidden.scalar_type() == torch::kBFloat16 && (hidden.size(0) == 4 || hidden.size(0) == 8)) {
+                    && hidden.scalar_type() == torch::kBFloat16 && (hidden.size(0) == 4 || hidden.size(0) == 8)
+                    && hidden.size(1) == verify_head_packed_.size(1) * verify_head_packed_.size(3)) {
                     py::gil_scoped_acquire gil;
-                    logits = py::module_::import("rtp_llm.models_py.kernels.rocm.bf16_verify_head")
-                                 .attr("project_bf16_verify_head")(hidden, verify_head_packed_).cast<torch::Tensor>();
+                    static py::handle      project_fn =
+                        py::object(py::module_::import("rtp_llm.models_py.kernels.rocm.bf16_verify_head")
+                                       .attr("project_bf16_verify_head"))
+                            .inc_ref();
+                    logits = py::reinterpret_borrow<py::object>(project_fn)(hidden, verify_head_packed_)
+                                 .cast<torch::Tensor>();
                 } else
 #endif
                 {

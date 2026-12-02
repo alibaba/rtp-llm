@@ -157,7 +157,7 @@ def prepare_draft_lm_head(weight):
     from aiter.ops.quant import per_token_quant_hip
     from aiter.ops.shuffle import shuffle_weight
 
-    if torch.cuda.get_device_properties(weight.device).gcnArchName.split(":")[0] != "gfx942":
+    if "MI308X" not in torch.cuda.get_device_properties(weight.device).name:
         return None
     q, scale = per_token_quant_hip(weight.contiguous(), quant_dtype=torch.float8_e4m3fnuz)
     return shuffle_weight(q), scale

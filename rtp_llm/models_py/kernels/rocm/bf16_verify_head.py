@@ -22,7 +22,7 @@ def _bf16_verify_head(hidden, weight, output, rows: tl.constexpr, vocab: tl.cons
 
 
 def pack_bf16_verify_head(weight):
-    if torch.cuda.get_device_properties(weight.device).gcnArchName.split(":")[0] != "gfx942":
+    if "MI308X" not in torch.cuda.get_device_properties(weight.device).name:
         return None
     vocab, width = weight.shape
     # Each MFMA tile reads its weights consecutively along K.

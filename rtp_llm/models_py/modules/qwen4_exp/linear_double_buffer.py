@@ -309,7 +309,7 @@ def replay_partial_acceptance(stage: LinearDoubleBufferStage, accept: torch.Tens
         and len(stage.states) == 36
         and state.shape[1] == 24
         and torch.version.hip is not None
-        and torch.cuda.get_device_properties(state.device).gcnArchName.split(":")[0] == "gfx942"
+        and "MI308X" in torch.cuda.get_device_properties(state.device).name
     )
     tile_v = 8 if head_first else 32
     grid = (layer_heads, rows, 128 // tile_v) if head_first else (rows, layer_heads, 128 // tile_v)

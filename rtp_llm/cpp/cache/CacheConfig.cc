@@ -28,6 +28,7 @@ std::string cacheGroupPolicySummary(const CacheGroupPolicy& policy) {
        << ", memory_placement=" << static_cast<int>(policy.memory_placement)
        << ", active_tail_blocks=" << policy.active_tail_blocks << ", shared_chunk_state=" << policy.shared_chunk_state
        << ", validate_tail_blocks=" << policy.validate_tail_blocks
+       << ", prefix_checkpoint_stride_blocks=" << policy.prefix_checkpoint_stride_blocks
        << ", cp_mapping=" << static_cast<int>(policy.cp_mapping) << ", cp_slice=" << static_cast<int>(policy.cp_slice)
        << ", linear_state_layout=" << static_cast<int>(policy.linear_state_layout)
        << ", request_state_slots=" << policy.request_state_slots << '}';

@@ -61,7 +61,7 @@ RdmaClientHostConnections::getConnection(const std::shared_ptr<::accl::barex::XC
             return nullptr;
         }
     }
-    if (auto recycled = getRdmaConnectionFromConnectionPool(available_connections_, false)) {
+    if (auto recycled = getRdmaConnectionFromConnectionPool(available_connections_, true)) {
         return recycled;
     }
 #endif

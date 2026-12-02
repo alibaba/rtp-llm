@@ -88,9 +88,16 @@ def _configure_atom_ssm_replay(model_config: ModelConfig, engine_config: EngineC
 
     if replay_mode() == "1":
         cache.linear_ssm_replay = True
+        expected_slots = engine_config.runtime_config.max_generate_batch_size + 1
         if not cache.linear_pool_blocks:
-            cache.linear_pool_blocks = (
-                engine_config.runtime_config.max_generate_batch_size + 1
+            cache.linear_pool_blocks = expected_slots
+        elif cache.linear_pool_blocks > expected_slots:
+            logging.warning(
+                "ATOM MTP single SSM replay uses linear_pool_blocks=%d as request-state slots "
+                "(max_generate_batch_size=%d only requires %d slots; excess slots reserve extra HBM)",
+                cache.linear_pool_blocks,
+                engine_config.runtime_config.max_generate_batch_size,
+                expected_slots,
             )
         logging.info("ATOM MTP single SSM replay pool: %d slots", cache.linear_pool_blocks)
 

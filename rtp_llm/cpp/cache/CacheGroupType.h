@@ -100,7 +100,7 @@ struct CacheGroupPolicy {
         oss << static_cast<int>(group_type) << ':' << (enable_prefix_reuse ? 1 : 0) << ':' << (reservable ? 1 : 0)
             << ':' << explicit_block_num << ':' << (charge_to_paged_budget ? 1 : 0) << ':'
             << static_cast<int>(memory_placement) << ':' << active_tail_blocks << ':' << (validate_tail_blocks ? 1 : 0)
-            << ':' << static_cast<int>(cp_mapping) << ':' << static_cast<int>(cp_slice) << ':' << sliding_window_size
+            << ':' << prefix_checkpoint_stride_blocks << ':' << static_cast<int>(cp_mapping) << ':' << static_cast<int>(cp_slice) << ':' << sliding_window_size
             << ':' << (shared_chunk_state ? 1 : 0) << ':' << static_cast<int>(linear_state_layout) << ':' << request_state_slots;
         return oss.str();
     }

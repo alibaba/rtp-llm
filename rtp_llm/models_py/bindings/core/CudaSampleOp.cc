@@ -627,6 +627,48 @@ void invokeMappingDraft2Target(IdType*     tokens,
 
 namespace rtp_llm {  // reopen
 
+namespace {
+
+struct PinnedFloatStagingSlot {
+    hipEvent_t    ready = nullptr;
+    torch::Tensor host;
+};
+
+torch::Tensor stagePinnedFloatToDevice(const torch::Tensor& src,
+                                       int64_t              count,
+                                       const torch::Device& device,
+                                       hipStream_t          stream) {
+    if (src.is_pinned()) {
+        return src.narrow(0, 0, count).to(device, /*non_blocking=*/true);
+    }
+    thread_local std::vector<PinnedFloatStagingSlot> pool;
+    PinnedFloatStagingSlot*                          selected = nullptr;
+    for (auto& slot : pool) {
+        if (hipEventQuery(slot.ready) == hipSuccess) {
+            selected = &slot;
+            break;
+        }
+    }
+    if (!selected) {
+        pool.push_back({});
+        selected = &pool.back();
+        TORCH_CHECK(hipEventCreateWithFlags(&selected->ready, hipEventDisableTiming) == hipSuccess,
+                    "failed to create HIP pinned staging event");
+    }
+    if (!selected->host.defined() || selected->host.numel() < count) {
+        selected->host = torch::empty({std::max<int64_t>(count, 64)},
+                                      torch::TensorOptions().dtype(torch::kFloat32).pinned_memory(true));
+    }
+    auto slice = selected->host.narrow(0, 0, count);
+    std::memcpy(slice.data_ptr<float>(), src.data_ptr<float>(), static_cast<size_t>(count) * sizeof(float));
+    auto dst = slice.to(device, /*non_blocking=*/true);
+    TORCH_CHECK(hipEventRecord(selected->ready, stream) == hipSuccess,
+                "failed to record HIP pinned staging event");
+    return dst;
+}
+
+}  // namespace
+
 GreedyOutput sampleGreedy(const GreedyParams& params) {
     const auto batch_size         = params.logits.size(0);
     const auto vocab_size_padded  = params.logits.size(1);
@@ -637,7 +679,7 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
     // [batch_size, step + 1] — clone to GPU
     // On ROCm, hipMemcpyAsync from pageable memory is truly async (unlike CUDA where it
     // falls back to sync). Use blocking transfer to avoid memory access faults.
-    auto device_tokens = params.token_ids.to(torch::kCUDA);
+    auto device_tokens = params.token_ids.to(params.logits.device());
     // [step + 1, batch_size]
     auto transposed_tokens = device_tokens.transpose(0, 1).contiguous();
 
@@ -646,11 +688,10 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
                     params.temperature.data_ptr<float>() + batch_size,
                     [&](auto t) { return t != 1.0f; })) {
         // A blocking 24-byte H2D copy can synchronize behind the entire
-        // target forward on ROCm. Stage this small vector in pinned
-        // storage and enqueue it on the current HIP stream.
-        auto pinned_temperature = params.temperature.is_pinned() ? params.temperature
-                                                                : params.temperature.pin_memory();
-        auto temperature_gpu = pinned_temperature.to(torch::kCUDA, /*non_blocking=*/true);
+        // target forward on ROCm. Stage this small vector in event-guarded
+        // pinned storage and enqueue it on the current HIP stream.
+        auto temperature_gpu =
+            stagePinnedFloatToDevice(params.temperature, batch_size, params.logits.device(), cur_stream);
         invokeBatchApplyTemperaturePenalty(params.logits.data_ptr<float>(),
                                            (float*)nullptr,  // embedding_bias
                                            temperature_gpu.data_ptr<float>(),
