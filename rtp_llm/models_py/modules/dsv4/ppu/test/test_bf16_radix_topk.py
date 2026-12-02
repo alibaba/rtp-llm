@@ -5,6 +5,31 @@ from rtp_llm.models_py.kernels.ppu.attention.ppu_bf16_radix_topk import bf16_rad
 
 @unittest.skipUnless(torch.cuda.is_available(), 'requires PPU/CUDA')
 class RadixTopKTest(unittest.TestCase):
+    def test_invariant_prefill_compact_selection(self):
+        from rtp_llm.models_py.kernels.ppu.attention.batch_invariant_topk import (
+            bounded_indices, compact_topk,
+        )
+
+        k = 512
+        for width in (0, 511, 512, 513, 1024, 1025, 2048):
+            starts = torch.tensor([0, 3, 11, 1], device="cuda", dtype=torch.int32)
+            ends = torch.tensor([width, min(17, width), 0, width], device="cuda", dtype=torch.int32)
+            scores = torch.arange(4 * (width + 1), device="cuda").reshape(4, -1)[:, :width]
+            scores = (scores % 23 - 11).to(torch.bfloat16)
+            backing = torch.full((4, k + 1), -99, device="cuda", dtype=torch.int32)
+            out = backing[:, :k]
+            if width <= k:
+                bounded_indices[(4,)](starts, ends, out, out.stride(0), width, k)
+            else:
+                compact_topk[(4,)](scores, starts, ends, out, scores.stride(0),
+                                   out.stride(0), width, k, 1 << (width - 1).bit_length())
+            expected = torch.full((4, k), -1, dtype=torch.int32)
+            for row, (lo, hi) in enumerate(zip(starts.tolist(), ends.tolist())):
+                selected = scores[row, lo:hi].cpu().argsort(descending=True, stable=True)[:k]
+                expected[row, :selected.numel()] = selected.sort().values + lo
+            self.assertTrue(torch.equal(out.cpu(), expected), width)
+            self.assertTrue(torch.all(backing[:, -1] == -99).item())
+
     def test_invariant_decode_prefers_lowest_index_at_wide_cutoff(self):
         from rtp_llm.models_py.kernels.ppu.jit.ppu_fp4_indexer import topk_decode
 

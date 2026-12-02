@@ -35,3 +35,5 @@ selection counters, with RTP radix fallback for unsupported rows or tie overflow
 
 compat/batch_invariant_attention.cuh implements RTP fixed-order sparse attention
 and M890P SWA cache IO.
+compat/batch_invariant_sparse_attention.cuh reuses the cache layout and adds
+the batch-invariant attention forward kernel. Its digest is scoped to that entry point.

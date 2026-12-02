@@ -174,6 +174,10 @@ class PpuFP4Indexer(IndexerFP8):
         return F.linear(x, self.weights_proj)
 
     def _prefill_invariant_topk(self, query, key, weights, starts, ends, out):
+        from rtp_llm.models_py.kernels.ppu.attention.batch_invariant_topk import (
+            bounded_indices,
+            compact_topk,
+        )
         from rtp_llm.models_py.kernels.ppu.attention.ppu_bf16_radix_topk import (
             bf16_radix_topk,
             canonicalize_topk_indices,
@@ -181,14 +185,18 @@ class PpuFP4Indexer(IndexerFP8):
         from rtp_llm.models_py.kernels.ppu.batch_invariant import pad_token_rows
 
         rows, width = out.size(0), key[0].size(0)
-        if not width:
-            out.fill_(-1)
+        k = out.size(1)
+        if width <= k:
+            # Every visible key survives selection, in ascending logical order.
+            bounded_indices[(rows,)](starts, ends, out, out.stride(0), width, k)
             return
 
         query = tuple(pad_token_rows(t, self._invariant_rows) for t in query)
         weights = pad_token_rows(weights, self._invariant_rows)
-        scores = out.new_empty((rows, width), dtype=torch.bfloat16)
         keys_per_launch = 1024
+        scores = None
+        if width > keys_per_launch:
+            scores = out.new_empty((rows, width), dtype=torch.bfloat16)
         # Keep both dimensions of DeepGEMM's per-head score reduction fixed.
         # The bounds below describe logical columns within each key tile.
         for offset in range(0, width, keys_per_launch):
@@ -200,7 +208,17 @@ class PpuFP4Indexer(IndexerFP8):
                 query, padded_key, weights, tile_starts, tile_ends,
                 clean_logits=False, logits_dtype=torch.bfloat16,
             )
-            scores[:, offset:stop].copy_(tile[:rows, : stop - offset])
+            if width <= keys_per_launch:
+                scores = tile[:rows, :width]
+            else:
+                scores[:, offset:stop].copy_(tile[:rows, : stop - offset])
+        if width <= 2048:
+            # Small rows fit in one program; wider rows use partitioned histograms.
+            compact_topk[(rows,)](
+                scores, starts, ends, out, scores.stride(0), out.stride(0), width,
+                k, 1 << (width - 1).bit_length(),
+            )
+            return
         bf16_radix_topk(scores, starts, ends, out)
         canonicalize_topk_indices(out)
 

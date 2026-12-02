@@ -201,12 +201,16 @@ class PpuWoAFp8Linear(nn.Module):
         if self.invariant_rows:
             from rtp_llm.models_py.kernels.ppu.batch_invariant import pad_token_rows
 
+            aligned_output = m >= self.invariant_rows and output.data_ptr() % 256 == 0
             for start in range(0, m, self.invariant_rows):
                 end = min(start + self.invariant_rows, m)
                 padded = pad_token_rows(x_3d[start:end], self.invariant_rows)
-                tile = output.new_empty((self.invariant_rows, self.groups, self.rank))
-                self._project(padded, tile)
-                output_3d[start:end].copy_(tile[: end - start])
+                if aligned_output and end - start == self.invariant_rows:
+                    self._project(padded, output_3d[start:end])
+                else:
+                    tile = output.new_empty((self.invariant_rows, self.groups, self.rank))
+                    self._project(padded, tile)
+                    output_3d[start:end].copy_(tile[: end - start])
         else:
             self._project(x_3d, output_3d)
         return output

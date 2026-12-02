@@ -1,6 +1,8 @@
 """Numerical gate for the runtime-selected PPU sparse attention wheel."""
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 from rtp_llm.device.device_type import is_ppu
@@ -10,6 +12,42 @@ from rtp_llm.device.device_type import is_ppu
     "requires a PPU",
 )
 class FlashMlaRuntimeTest(unittest.TestCase):
+    def test_swa_decode_selects_invariant_sparse_attention_only_when_enabled(self):
+        from rtp_llm.models_py.kernels.ppu.attention import batch_invariant
+        from rtp_llm.models_py.modules.dsv4.kv_cache_utils import SWA_KV
+        from rtp_llm.models_py.modules.dsv4.ppu.attention.fp8.attention import AttentionFP8
+        from rtp_llm.models_py.modules.dsv4.ppu.attention.fp8.decode import (
+            attention_kernels, decode_attn_metadata,
+        )
+
+        layer = AttentionFP8.__new__(AttentionFP8)
+        torch.nn.Module.__init__(layer)
+        layer.window_size = layer.n_heads = 1
+        layer.attn_sink = torch.zeros(1)
+        layer.softmax_scale = 512**-0.5
+        layer._platform_provider = None
+        layer._pool_view_3d_fp8 = Mock(return_value=torch.empty(1, 1, 584, dtype=torch.uint8))
+        layer._get_fp8_decode_op = Mock()
+        slots = torch.zeros(1, 1, dtype=torch.int32)
+        metadata = SimpleNamespace(
+            pool_block_tables={SWA_KV: slots}, swa_abs_idx=slots, swa_global_slots=slots,
+            swa_topk_length=torch.ones(1, dtype=torch.int32),
+        )
+        q = torch.zeros(1, 1, 1, 512, dtype=torch.bfloat16)
+        for enabled in (False, True):
+            with (
+                self.subTest(enabled=enabled),
+                patch.object(batch_invariant, "sparse_attention") as fixed,
+                patch.object(attention_kernels, "attn_fp8_swa_paged") as flash,
+                patch.object(decode_attn_metadata, "get_or_build_sched_meta"),
+            ):
+                layer._batch_invariant = enabled
+                result = layer._forward_decode_swa_only(q, 1, 1, metadata)
+                selected, unused = (fixed, flash) if enabled else (flash, fixed)
+                selected.assert_called_once()
+                unused.assert_not_called()
+                self.assertIs(result, selected.return_value)
+
     def test_sparse_prefill_with_sink_and_masked_indices(self):
         from flash_mla import flash_mla_sparse_fwd
 

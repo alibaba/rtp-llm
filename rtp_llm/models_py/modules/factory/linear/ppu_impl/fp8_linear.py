@@ -423,6 +423,9 @@ class PpuFp8Linear(nn.Module):
         if self.invariant_rows:
             from rtp_llm.models_py.kernels.ppu.batch_invariant import pad_token_rows
 
+            # A caller may provide a contiguous view at an unaligned offset.
+            # Such outputs retain the allocator-aligned temporary GEMM tile.
+            aligned_output = x_fp8.size(0) >= self.invariant_rows and output.data_ptr() % 256 == 0
             for start in range(0, x_fp8.size(0), self.invariant_rows):
                 end = min(start + self.invariant_rows, x_fp8.size(0))
                 payload = pad_token_rows(x_fp8[start:end], self.invariant_rows)
@@ -432,9 +435,12 @@ class PpuFp8Linear(nn.Module):
                     if self.quantization == "v2_column"
                     else scales.contiguous()
                 )
-                tile = output.new_empty((self.invariant_rows, self.n))
-                self._native_gemm(payload, scales, tile)
-                output[start:end].copy_(tile[: end - start])
+                if aligned_output and end - start == self.invariant_rows:
+                    self._native_gemm(payload, scales, output[start:end])
+                else:
+                    tile = output.new_empty((self.invariant_rows, self.n))
+                    self._native_gemm(payload, scales, tile)
+                    output[start:end].copy_(tile[: end - start])
             return
         if self._decode_attention_gemm:
             from rtp_llm.models_py.kernels.ppu.attention.ppu_attention_gemm import (

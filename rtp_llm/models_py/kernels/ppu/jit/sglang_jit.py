@@ -14,18 +14,22 @@ from threading import Lock
 _build_lock = Lock()
 
 
+def _read_frozen_source(root, name, expected):
+    data = (root / name).read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise RuntimeError(f"Modified frozen SGLang source: {name}")
+    return data
+
+
 @lru_cache(maxsize=1)
 def _source_bundle():
     root = Path(__file__).with_name("dsv4_ppu") / "fp4_indexer"
     manifest = json.loads((root / "source-manifest.json").read_text())
     digest = hashlib.sha256()
     for name, expected in sorted(manifest["sources"].items()):
-        data = (root / name).read_bytes()
-        if hashlib.sha256(data).hexdigest() != expected:
-            raise RuntimeError(f"Modified frozen SGLang source: {name}")
         digest.update(name.encode())
-        digest.update(data)
-    return root, digest.hexdigest()[:16]
+        digest.update(_read_frozen_source(root, name, expected))
+    return root, digest.hexdigest()[:16], manifest.get("isolated_sources", {})
 
 
 @lru_cache(maxsize=None)
@@ -33,7 +37,7 @@ def load_sglang_kernel(name, header, symbol, arch, extra_cuda_cflags=()):
     """Build one explicit entry point. Warm it up before graph capture."""
     from tvm_ffi.cpp import load_inline
 
-    root, source_digest = _source_bundle()
+    root, source_digest, isolated_sources = _source_bundle()
     source = root / header
     flags = [
         f"-DSGL_CUDA_ARCH={arch[0] * 100 + arch[1] * 10}",
@@ -42,9 +46,12 @@ def load_sglang_kernel(name, header, symbol, arch, extra_cuda_cflags=()):
         "--expt-relaxed-constexpr",
         *extra_cuda_cflags,
     ]
-    signature = hashlib.sha256(
-        json.dumps([header, symbol, flags]).encode()
-    ).hexdigest()[:12]
+    signature_inputs = [header, symbol, flags]
+    if header in isolated_sources:
+        checksum = isolated_sources[header]
+        _read_frozen_source(root, header, checksum)
+        signature_inputs.append(checksum)
+    signature = hashlib.sha256(json.dumps(signature_inputs).encode()).hexdigest()[:12]
     # TVM FFI otherwise invokes nvidia-smi, which is absent on PPU hosts.
     with _build_lock:
         previous = os.environ.get("TVM_FFI_CUDA_ARCH_LIST")

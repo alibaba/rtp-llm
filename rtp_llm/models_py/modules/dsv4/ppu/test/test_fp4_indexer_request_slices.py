@@ -104,8 +104,8 @@ class PpuFP4IndexerRequestSlicesTest(unittest.TestCase):
             return out
 
         indexer._score = fake_score
-        with patch(
-            "rtp_llm.models_py.modules.dsv4.ppu.attention.ppu_fp4_indexer.F.linear",
+        with patch.object(
+            indexer, "_project_weights",
             return_value=torch.zeros((5, 2), dtype=torch.bfloat16),
         ), patch(
             "rtp_llm.models_py.modules.dsv4.ppu.attention.ppu_fp4_indexer.quantize_q",
@@ -120,10 +120,21 @@ class PpuFP4IndexerRequestSlicesTest(unittest.TestCase):
         ) as gather, patch(
             "rtp_llm.models_py.modules.dsv4.ppu.attention.ppu_fp4_indexer.topk_bf16",
             side_effect=fake_topk,
-        ):
+        ), patch.object(indexer, "_prefill_invariant_topk") as invariant_topk:
             result = indexer.forward(x, qr, meta, workspace=object())
+            invariant_topk.assert_not_called()
+            gather.assert_called_once()
+            indexer._clear_nested_pool.assert_called_once()
 
-        gather.assert_called_once()
+            # The same request slices use fixed-row scoring and selection when BI is enabled.
+            indexer._invariant_rows = 128
+            indexer.forward(x, qr, meta, workspace=object())
+            slice_shapes = [
+                (query[0].shape[0], key[0].shape[0])
+                for (query, key, *_), _ in invariant_topk.call_args_list
+            ]
+            self.assertEqual(slice_shapes, [(2, 4), (3, 5)])
+
         self.assertEqual(result.shape, (5, 2))
         self.assertEqual([call["width"] for call in score_calls], [4, 5])
         self.assertEqual([call["rows"] for call in score_calls], [2, 3])
@@ -132,7 +143,6 @@ class PpuFP4IndexerRequestSlicesTest(unittest.TestCase):
         self.assertTrue(torch.equal(score_calls[1]["starts"], torch.tensor([0, 0, 0])))
         self.assertTrue(torch.equal(score_calls[1]["ends"], torch.tensor([1, 3, 5])))
         self.assertEqual([shape for shape, _, _ in topk_calls], [(2, 4), (3, 5)])
-        indexer._clear_nested_pool.assert_called_once()
 
 
 if __name__ == "__main__":

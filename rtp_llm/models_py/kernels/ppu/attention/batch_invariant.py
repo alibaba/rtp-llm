@@ -9,12 +9,14 @@ from rtp_llm.models_py.kernels.ppu.jit.sglang_jit import load_sglang_kernel
 
 @lru_cache(maxsize=None)
 def _kernel(operation, arch):
+    if operation == "forward":
+        header = "compat/batch_invariant_sparse_attention.cuh"
+        symbol = "invariant_sparse_attention::forward"
+    else:
+        header = "compat/batch_invariant_attention.cuh"
+        symbol = f"InvariantAttentionKernels::{operation}"
     return load_sglang_kernel(
-        f"invariant_attention_{operation}",
-        "compat/batch_invariant_attention.cuh",
-        f"InvariantAttentionKernels::{operation}",
-        arch,
-        ("--fmad=false",),
+        f"invariant_attention_{operation}", header, symbol, arch, ("--fmad=false",)
     ).forward
 
 

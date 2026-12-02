@@ -29,12 +29,23 @@ def linear(
         (rows.size(0), weight.size(0)), device=x.device, dtype=output_dtype
     )
     matrix = weight.t()
+    mm_options = {"out_dtype": torch.float32} if output_dtype == torch.float32 else {}
+    # Out variants bypass autocast and autograd, so use them only where they
+    # have the same contract as the ordinary inference GEMM.
+    direct = (
+        rows.size(0) >= rows_per_launch
+        and (rows_per_launch * result.stride(0) * result.element_size()) % 256 == 0
+        and output_dtype in (torch.bfloat16, torch.float32)
+        and not torch.is_autocast_enabled(x.device.type)
+        and not (torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad))
+    )
     for start in range(0, rows.size(0), rows_per_launch):
         live = rows[start : start + rows_per_launch]
         padded = pad_token_rows(live, rows_per_launch)
-        if output_dtype == torch.float32:
-            tile = torch.mm(padded, matrix, out_dtype=torch.float32)
+        dst = result[start : start + live.size(0)]
+        if direct and live.size(0) == rows_per_launch:
+            torch.mm(padded, matrix, out=dst, **mm_options)
         else:
-            tile = torch.mm(padded, matrix)
-        result[start : start + live.size(0)].copy_(tile[: live.size(0)])
+            tile = torch.mm(padded, matrix, **mm_options)
+            dst.copy_(tile[: live.size(0)])
     return result.view(*x.shape[:-1], weight.size(0))

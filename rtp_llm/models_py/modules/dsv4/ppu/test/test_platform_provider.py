@@ -63,6 +63,30 @@ class PlatformProviderTest(unittest.TestCase):
             with self.assertRaises(TypeError):
                 provider.build_attention(None, platform_provider=object())
 
+    def test_batch_invariant_selects_fixed_row_gemm_per_pd_role(self):
+        x, weight = Mock(), Mock()
+        for cls, options, tile_rows in (
+            (self.module.PpuModuleProvider, {}, 128),
+            (self.decode.PpuDecodeProvider, self.manifest.DECODE_EXECUTION_OPTIONS, 16),
+        ):
+            for enabled in (False, True):
+                with self.subTest(role=cls.__name__, enabled=enabled):
+                    provider = cls(options, batch_invariant=enabled)
+                    self.assertEqual(provider.invariant_gemm_rows, tile_rows if enabled else 0)
+                    fixed = Mock()
+                    with patch.dict(sys.modules, {
+                        "rtp_llm.models_py.kernels.ppu.batch_invariant": SimpleNamespace(linear=fixed),
+                    }), patch.object(self.module.torch, "mm", create=True) as mm:
+                        result = provider.run_bf16_fp32_linear(None, x, weight)
+                    if enabled:
+                        fixed.assert_called_once_with(x, weight, rows_per_launch=tile_rows)
+                        mm.assert_not_called()
+                        self.assertIs(result, fixed.return_value)
+                    else:
+                        mm.assert_called_once_with(x, weight.t(), out_dtype=self.module.torch.float32)
+                        fixed.assert_not_called()
+                        self.assertIs(result, mm.return_value)
+
     def test_prefill_and_decode_keep_metadata_and_optional_fusion_contracts(self):
         prefill = self.module.PpuModuleProvider({})
         decode = self.decode.PpuDecodeProvider(self.manifest.DECODE_EXECUTION_OPTIONS)
