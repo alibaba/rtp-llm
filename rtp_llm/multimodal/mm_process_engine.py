@@ -1196,6 +1196,7 @@ class MMProcessEngine:
                     )
 
                 with torch.profiler.record_function("preprocess"):
+                    inspect_sources = isinstance(inspection_handle, SourceInspection)
                     work_items = self._create_work_items(
                         mm_inputs,
                         cache_claim=cache_claim,
@@ -1204,15 +1205,20 @@ class MMProcessEngine:
                         defer_cache_complete=defer_cache_complete,
                         defer_feature_hashes=defer_feature_hashes,
                         deadline=deadline,
-                        capture_inspection_sources=isinstance(
-                            inspection_handle, SourceInspection
-                        ),
+                        capture_inspection_sources=inspect_sources,
                         inspection_handle=inspection_handle,
                         region=region,
                     )
+                    native_inspection = (
+                        inspect_sources
+                        and inspection_handle.supply_native_downloads(work_items)
+                    )
                     self._wait_for_preprocessing(work_items, scheduled, deadline)
-                    if isinstance(inspection_handle, SourceInspection):
-                        inspection_handle.supply_work_items(work_items)
+                    if inspect_sources:
+                        if not native_inspection:
+                            inspection_handle.supply_work_items(work_items)
+                        for item in work_items:
+                            item.inspection_sources = None
 
                 with torch.profiler.record_function("compute_embeddings"):
                     emb_res, pos_res, extra_input_res = self._compute_embeddings(

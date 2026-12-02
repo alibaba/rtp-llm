@@ -22,6 +22,7 @@ from rtp_llm.multimodal.greennet_hook import (
     inspection_fields,
     verdict_scope,
 )
+from rtp_llm.multimodal.media_network import image_result
 from rtp_llm.multimodal.mm_embedding_cache import MMEmbeddingCacheEntry
 from rtp_llm.multimodal.mm_inspection_tickets import InspectionTickets
 from rtp_llm.multimodal.mm_work_item import _input_has_url
@@ -47,7 +48,7 @@ class InspectionTimeoutError(concurrent.futures.TimeoutError):
 
 
 class SourceInspection:
-    """One-shot ownership handoff from CPU workers to the background loop."""
+    """Hand off original media from native downloads or workers to the audit loop."""
 
     def __init__(self, request=None):
         self.request = request
@@ -83,6 +84,48 @@ class SourceInspection:
                 raise concurrent.futures.CancelledError("Inspection already ended")
             future.set_result((mm_inputs, sources, cached_entries, worker_futures))
 
+    def supply_native_downloads(self, work_items):
+        """Bind a complete group of original HTTP bodies before CPU preprocessing."""
+        media, downloads = [], []
+        for item in work_items:
+            batch = item.source_download
+            if (
+                not item.capture_inspection_sources
+                or batch is None
+                or not batch.v41
+                or any(job is None for job in batch.jobs)
+            ):
+                return False
+            media.extend(item.mm_inputs)
+            downloads.extend(batch.jobs)
+        if not downloads:
+            return False
+        remaining = len(downloads)
+        sources = [None] * remaining
+
+        def deliver(done, index):
+            nonlocal remaining
+            try:
+                body = image_result(done.result())
+            except Exception:
+                # Preprocessing propagates the typed download error and cancels
+                # this handoff. An incomplete batch cannot be inspected.
+                return
+            with self._lock:
+                future = self.sources
+                if future is None or future.done() or self._cancelled:
+                    return
+                sources[index] = body
+                remaining -= 1
+                if remaining == 0:
+                    future.set_result((media, sources, (), ()))
+
+        # A completion callback only hands off a reference. All provider I/O
+        # stays on the existing request-scoped inspection loop.
+        for index, job in enumerate(downloads):
+            job.add_done_callback(lambda done, i=index: deliver(done, i))
+        return True
+
     def supply_work_items(self, work_items):
         """Bind the audit to the bytes that produced each embedding."""
         source_inputs, sources, cached_entries = [], [], []
@@ -115,8 +158,6 @@ class SourceInspection:
             else:
                 raise RuntimeError("Missing CPU inspection sources")
         self.supply(source_inputs, sources, cached_entries, worker_futures)
-        for item in work_items:
-            item.inspection_sources = None
 
     def cancel(self):
         with self._lock:
@@ -271,8 +312,8 @@ class MMInspectionCoordinator:
     ]:
         """Return inference inputs, the verdict future and cancellation handle.
 
-        Supporting CPU workers supply original encoded bytes after preprocessing;
-        this path does not rewrite or download inference URLs here. Legacy media
+        Native downloads and supporting CPU workers supply original encoded bytes.
+        This path does not rewrite or download inference URLs here. Legacy media
         adapters retain their existing download/frame-extraction rewrite contract.
         Inspection runs independently on the GreenNet loop in both cases.
 

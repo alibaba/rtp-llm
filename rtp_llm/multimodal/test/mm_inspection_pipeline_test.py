@@ -21,6 +21,7 @@ from rtp_llm.multimodal.greennet_hook import (
     GreenNetProvider,
     GreenNetVerdict,
 )
+from rtp_llm.multimodal.media_network import accepts_source_bytes
 from rtp_llm.multimodal.mm_async_result import continue_after
 from rtp_llm.multimodal.mm_preprocess import (
     MultiprocessPreprocessExecutor,
@@ -313,6 +314,72 @@ class WorkerInspectionTest(TestCase):
 class InspectionPipelineTest(TestCase):
     _make_engine = helpers.MMProcessEngineGreenNetTest._make_engine
     _make_input = helpers.MMProcessEngineGreenNetTest._make_input
+
+    def test_native_downloads_reach_inspection_while_cpu_is_blocked(self):
+        cpu_started, release_cpu, audit_started = (threading.Event() for _ in range(3))
+        decoded = []
+
+        class Model(SourceModel):
+            @staticmethod
+            @accepts_source_bytes
+            def preprocess_input(mm_inputs, vit_config, *, prepared_sources, **kwargs):
+                decoded.extend(prepared_sources)
+                cpu_started.set()
+                if not release_cpu.wait(5):
+                    raise TimeoutError("CPU was not released")
+                return MMPreprocessResult(
+                    [m.url for m in mm_inputs], [None] * len(mm_inputs)
+                )
+
+        class Provider(SourceProvider):
+            async def submit_sources(self, request, mm_inputs, sources):
+                handle = await super().submit_sources(request, mm_inputs, sources)
+                audit_started.set()
+                return handle
+
+        with patch.dict(os.environ, MM_NATIVE_MEDIA_NETWORK="0"):
+            engine = self._make_engine(Model())
+        provider = Provider(passed=False)
+        engine._inspection._greennet_provider = provider
+        engine.mm_preprocess_batch_size = 1
+        network = engine._media_network = MagicMock(config=engine.vit_config)
+        media = [self._make_input(f"https://example.com/{i}.jpg") for i in range(2)]
+        bodies = [b"first encoded image", b"second encoded image"]
+        downloads = [concurrent.futures.Future() for _ in media]
+        network.image.side_effect = downloads
+
+        def finish_download(i):
+            downloads[i].set_result((200, "", bodies[i], False, 0, (0, 0, 0), 0.0))
+
+        try:
+            finish_download(0)
+            with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                call = pool.submit(engine._embed_with_greennet_sync, media)
+                try:
+                    self.assertTrue(cpu_started.wait(2))
+                    self.assertFalse(audit_started.is_set())
+                    finish_download(1)
+                    self.assertTrue(audit_started.wait(2), "audit waited for CPU")
+                    self.assertEqual(len(provider.calls), 1)
+                    urls, sources = provider.calls[0]
+                    self.assertEqual(urls, [m.url for m in media])
+                    for source, body in zip(sources, bodies):
+                        self.assertIs(source, body)
+                finally:
+                    release_cpu.set()
+                with self.assertRaises(FtRuntimeException) as raised:
+                    call.result(timeout=3)
+            self.assertEqual(
+                raised.exception.exception_type, ExceptionType.UNSAFE_INPUT_CONTENT
+            )
+            self.assertEqual(network.image.call_count, len(media))
+            self.assertEqual(len(provider.calls), 1)
+            self.assertEqual(len(decoded), len(bodies))
+            for source, body in zip(decoded, bodies):
+                self.assertIs(source, body)
+        finally:
+            release_cpu.set()
+            engine.stop()
 
     def _enable_access_log(self, engine):
         engine.vit_config.disable_access_log = False
