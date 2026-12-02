@@ -95,7 +95,7 @@ ROLE_TYPE=VIT HIP_VISIBLE_DEVICES=4 python -m rtp_llm.start_server \
   --vit_cpp_streams 2 --mm_preprocess_max_workers 2
 ```
 
-The ROCm wheel includes the external-weight, dynamic image graph, runner bridge
+The MI308X ROCm release wheel includes the external-weight, dynamic image graph, runner bridge
 and preprocessing extension for Qwen3.8-Flash-Next-PTPC-FP8 on the validated
 MI308X runtime. The worker matches the checkpoint configuration, ATOM tower
 class, dtype, GPU target and framework build versions. A matching deployment
@@ -106,21 +106,22 @@ scheduler. Without a matching bundle the default is the standard scheduler.
 Explicit model and bridge paths together with a positive stream count still
 override discovery.
 
-For a release, precompile on the target ROCm stack before building the wheel.
-For another checkpoint supported by the current Qwen tower adapter, use a new
-directory name and validate outputs against the serving tower before release:
+Build the release wheel on a local MI308X with the serving versions of ROCm,
+PyTorch, torchvision, ATOM and AITER installed. Provide the model checkpoint
+to the build and select the release configuration:
 
 ```bash
-python -m rtp_llm.multimodal.native_vit.precompile \
-  --checkpoint "$CHECKPOINT" \
-  --output rtp_llm/multimodal/native_vit/precompiled/"$BUNDLE_NAME"
+export RTP_VIT_RELEASE_CHECKPOINT=/path/to/Qwen3.8-Flash-Next-PTPC-FP8
+export RTP_VIT_RELEASE_PYTHON=/opt/conda310/bin/python
+bazelisk build --config=rocm_release -c opt //rtp_llm:rtp_llm_whl
 ```
 
-Use a Python identifier as the directory name. Each directory contains the
-graph, its weight manifest, bridge, preprocessing extension and matching
-metadata. The ROCm wheel target collects those files automatically. A different
-vision architecture needs an exporter and compatible input/forward adapter
-before adding its first bundle. Compilation only runs in the release build.
+The wheel target compiles and packages the graph, its weight manifest, the
+runner bridge and the preprocessing extension. Bazel writes these files to
+its output directory. The normal `--config=rocm` developer build works without
+a checkpoint or a GPU and omits the bundle. To add a new vision architecture,
+add a compatible export and forward adapter and validate it against the
+serving tower before adding its release bundle.
 
 The graph binds its read-only inputs to the loaded ATOM tower at startup. Each
 C++ lane dequeues tensors, submits the graph on its HIP stream and records an

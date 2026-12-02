@@ -273,6 +273,42 @@ py_library(
     ],
 )
 
+config_setting(
+    name = "rocm_release_vit",
+    define_values = {
+        "using_rocm": "true",
+        "rtp_vit_precompile": "true",
+    },
+)
+
+_QWEN38_VIT_RELEASE_DIR = "multimodal/native_vit/precompiled/qwen38_flash_next_mi308x"
+
+genrule(
+    name = "qwen38_flash_next_mi308x_vit_bundle",
+    srcs = ["__init__.py", "@rtp_vit_release_env//:build_env.sh"] + glob([
+        "multimodal/native_vit/*.py",
+        "multimodal/native_vit/*.cpp",
+        "multimodal/native_vit/*.h",
+        "multimodal/native_vit/build_encoder_bridge.sh",
+    ]),
+    outs = [
+        _QWEN38_VIT_RELEASE_DIR + "/" + name
+        for name in [
+            "bridge.so",
+            "bundle.json",
+            "mi308x_qwen_image_preprocess.so",
+            "vit-dynamic.inputs.json",
+            "vit-dynamic.so",
+        ]
+    ],
+    cmd = "bash $(location multimodal/native_vit/build_release_bundle.sh) " +
+          "$(location @rtp_vit_release_env//:build_env.sh) " +
+          '"$(RULEDIR)/' + _QWEN38_VIT_RELEASE_DIR + '"',
+    local = True,
+    tags = ["manual", "no-cache"],
+    tools = ["multimodal/native_vit/build_release_bundle.sh"],
+)
+
 py_library(
     name = "multimodal",
     srcs = glob([
@@ -284,10 +320,7 @@ py_library(
         "multimodal/native_vit/*.h",
         "multimodal/native_vit/*.sh",
     ]) + select({
-        "@//:using_rocm": glob([
-            "multimodal/native_vit/precompiled/*/*.json",
-            "multimodal/native_vit/precompiled/*/*.so",
-        ]),
+        ":rocm_release_vit": [":qwen38_flash_next_mi308x_vit_bundle"],
         "//conditions:default": [],
     }) + ["//rtp_llm/cpp/model_rpc/proto:model_rpc_service.proto"],
     deps = [

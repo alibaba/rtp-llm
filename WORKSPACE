@@ -127,3 +127,7 @@ pip_gpu_rocm_torch_install_deps()
 
 load("//:def.bzl", "read_release_version")
 read_release_version(name = "release_version")
+
+load("//bazel:rocm_vit_release.bzl", "rocm_vit_release_env")
+
+rocm_vit_release_env(name = "rtp_vit_release_env")
