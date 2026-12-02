@@ -4673,7 +4673,7 @@
           "total_steps": 4
         }
       ],
-      "configuration_decision": "Retain the current discovery and data budgets for now. Same-site measurements and historical business loads do not establish cross-site tail latency at 1,500 concurrent workers."
+      "configuration_decision": "The five-second shared deadline is tight for cross-site append tails. Keep the active job configuration, measure a separate longer upload budget on comparable workers before changing the fleet. Current same-site paired reads do not establish a cross-site optimal read deadline."
     },
     "inference": {
       "case_s": 5400,
@@ -5005,7 +5005,84 @@
         "same_pod_buckets_with_failed_key_reads": 0,
         "same_pod_buckets_with_key_misses": 11,
         "scope": "Native GET status 100 denotes no reply. Finishing the batch wait at its deadline and delivery of a null closure on disconnect both report this code. The per-pod rates sum to the app rate in every bucket. A key can return a verified prefix or miss. Bucket correlation cannot attribute an individual GET to a retried or complete key."
-      }
+      },
+      "upload_deadline_evidence": {
+        "window_ms": [
+          1796230760000,
+          1796231360000
+        ],
+        "no_reply_peak_qps": {
+          "GET": 8.741228070175438,
+          "PUT": 3.5,
+          "LIST": 0.05263157894736842,
+          "RESERVE": 0
+        },
+        "pods_with_unanswered_puts": 5,
+        "pod_buckets_with_unanswered_put_and_append_error": 6,
+        "failed_append_gauge_min_max_ms": [
+          5004.09,
+          5766.98
+        ],
+        "unanswered_put_batch_gauge_min_max_ms": [
+          34.05,
+          347.05
+        ],
+        "interpretation": "The same pod and time bucket reported an append failure in each case. Values are consistent with the shared five-second quota and upload deadline being exhausted with little time left in a batch. Runtime status 100 combines deadline expiration and channel termination; samples lack a per-request causal ID. The backend retries a ConnectionError once with the identical append."
+      },
+      "same_site_comparison_5s_vs_10s": [
+        {
+          "outcomes_by_budget": {
+            "5000": {
+              "cold_get_ms": 1838.56,
+              "committed_step": 1,
+              "validated_prefix_bytes": 211309114
+            },
+            "10000": {
+              "cold_get_ms": 1821.25,
+              "committed_step": 1,
+              "validated_prefix_bytes": 211309114
+            }
+          },
+          "verified_equal_bytes": true,
+          "delivery": {
+            "completed": false
+          }
+        },
+        {
+          "outcomes_by_budget": {
+            "10000": {
+              "miss": true
+            },
+            "5000": {
+              "miss": true
+            }
+          },
+          "verified_equal_bytes": false,
+          "delivery": {
+            "completed": true,
+            "resumed": true,
+            "restored_steps": 4,
+            "read_seconds": 24.5985
+          }
+        },
+        {
+          "outcomes_by_budget": {
+            "5000": {
+              "miss": true
+            },
+            "10000": {
+              "miss": true
+            }
+          },
+          "verified_equal_bytes": false,
+          "delivery": {
+            "completed": true,
+            "resumed": true,
+            "restored_steps": 4,
+            "read_seconds": 21.297
+          }
+        }
+      ]
     }
   }
 }
