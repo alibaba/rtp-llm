@@ -60,6 +60,18 @@ class SoftmaxGatePackTest(unittest.TestCase):
                 self._run(x, logits, outputs)
                 self._check(x, logits, outputs)
 
+    def test_same_rows_across_token_buckets(self):
+        x, logits, outputs = self._buffers(2049, dim=128)
+        self._run(x, logits, outputs)
+        for tokens in (64, 2048):
+            with self.subTest(tokens=tokens):
+                actual = tuple(torch.empty_like(out[:tokens]) for out in outputs)
+                self._run(x[:tokens], logits[:tokens], actual)
+                for ref, got in zip(outputs, actual):
+                    self.assertTrue(
+                        torch.equal(ref[:tokens].view(torch.uint8), got.view(torch.uint8))
+                    )
+
     def test_ties_zero_and_empty(self):
         for tokens in (0, 4):
             x, logits, outputs = self._buffers(tokens)

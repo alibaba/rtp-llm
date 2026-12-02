@@ -133,14 +133,15 @@ def fused_pack_mega_moe_softmax_inputs(
     if tokens == 0 or dim == 0:
         return
 
-    # M11: spread decode rows over small CTAs, then use larger quantization
-    # tiles to keep CTA overhead from dominating long prefill chunks.
+    # Tune the quantization tile independently of the softmax reduction.
+    block_n = 512
     if tokens <= 64:
-        block_m, block_n, num_warps = 1, 128, 1
+        block_m = 2
     elif tokens <= 2048:
-        block_m, block_n, num_warps = 4, 256, 2
+        block_m = 4
     else:
-        block_m, block_n, num_warps = 16, 512, 4
+        block_m = 16
+    # Keep the legacy four-warp softmax reduction order for every token count.
     grid = (tokens + triton.cdiv(tokens, block_m) * triton.cdiv(dim, block_n),)
     _mega_moe_softmax_gate_pack_kernel[grid](
         hidden,
@@ -163,5 +164,5 @@ def fused_pack_mega_moe_softmax_inputs(
         BLOCK_N=block_n,
         BLOCK_E=triton.next_power_of_2(experts),
         BLOCK_K=triton.next_power_of_2(topk),
-        num_warps=num_warps,
+        num_warps=4,
     )
