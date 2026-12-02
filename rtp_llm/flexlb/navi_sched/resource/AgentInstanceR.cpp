@@ -18,14 +18,15 @@ struct AgentMasterAddressState {
         std::vector<std::weak_ptr<navi::AsyncPipe>> subscribers;
     };
     std::mutex mutex;
+    bool stopping = false;
     std::map<std::string, Biz> bizs;
 
-    static std::string latest(Biz &biz)
+    static std::shared_ptr<const std::string> latest(Biz &biz)
     {
         while (!biz.registrations.empty()) {
             auto registration = biz.registrations.back().lock();
             if (registration) {
-                return *registration;
+                return registration;
             }
             biz.registrations.pop_back();
         }
@@ -36,10 +37,12 @@ struct AgentMasterAddressState {
     {
         std::vector<navi::AsyncPipePtr> pipes;
         auto data = std::make_shared<MasterAddressData>();
+        std::shared_ptr<const std::string> current;
         {
             std::lock_guard<std::mutex> lock(mutex);
             auto &biz = bizs[name];
-            auto address = latest(biz);
+            current = latest(biz);
+            const auto address = current ? *current : std::string();
             if (address == biz.address) {
                 return;
             }
@@ -57,10 +60,7 @@ struct AgentMasterAddressState {
             }
         }
         for (const auto &pipe : pipes) {
-            if (pipe->setData(data) != navi::EC_NONE) {
-                // A closed graph no longer receives address changes.
-                continue;
-            }
+            pipe->setData(data);
         }
     }
 };
@@ -113,10 +113,15 @@ bool AgentInstanceR::subscribeMasterAddress(const std::string &masterBizName,
     auto data = std::make_shared<MasterAddressData>();
     {
         std::lock_guard<std::mutex> lock(_masterAddresses->mutex);
-        auto &biz = _masterAddresses->bizs[masterBizName];
-        biz.subscribers.emplace_back(pipe);
-        data->version = biz.version;
-        data->address = biz.address;
+        if (!_masterAddresses->stopping) {
+            auto &biz = _masterAddresses->bizs[masterBizName];
+            biz.subscribers.emplace_back(pipe);
+            data->version = biz.version;
+            data->address = biz.address;
+        }
+    }
+    if (!data->version) {
+        return pipe->setEof() == navi::EC_NONE;
     }
     return pipe->setData(data) == navi::EC_NONE;
 }
@@ -135,6 +140,26 @@ void AgentInstanceR::unsubscribeMasterAddress(const std::string &masterBizName,
                                          auto subscriber = item.lock();
                                          return !subscriber || subscriber == pipe;
                                      }), subscribers.end());
+}
+
+void AgentInstanceR::finishMasterAddressStreams()
+{
+    std::vector<navi::AsyncPipePtr> pipes;
+    {
+        std::lock_guard<std::mutex> lock(_masterAddresses->mutex);
+        _masterAddresses->stopping = true;
+        for (auto &entry : _masterAddresses->bizs) {
+            for (const auto &subscriber : entry.second.subscribers) {
+                if (auto pipe = subscriber.lock()) {
+                    pipes.emplace_back(std::move(pipe));
+                }
+            }
+            entry.second.subscribers.clear();
+        }
+    }
+    for (const auto &pipe : pipes) {
+        pipe->setEof();
+    }
 }
 
 const std::string AgentInstanceR::RESOURCE_ID = "navi_sched.agent_instance_r";

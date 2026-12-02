@@ -25,6 +25,7 @@ public:
     std::string getMasterAddress(const std::string &masterBizName) const;
     bool subscribeMasterAddress(const std::string &masterBizName,
                                 const navi::AsyncPipePtr &pipe);
+    void finishMasterAddressStreams();
     void unsubscribeMasterAddress(const std::string &masterBizName,
                                    const navi::AsyncPipePtr &pipe);
 

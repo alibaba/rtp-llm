@@ -1399,6 +1399,9 @@ AgentReportR::WorkloadOwnershipStats AgentReportR::getWorkloadOwnershipStats() c
 
 void AgentReportR::finishAll()
 {
+    if (_agentInstanceR) {
+        _agentInstanceR->finishMasterAddressStreams();
+    }
     std::map<std::string, SubscriberPtr> subscribers;
     {
         autil::ScopedLock lock(_mutex);
