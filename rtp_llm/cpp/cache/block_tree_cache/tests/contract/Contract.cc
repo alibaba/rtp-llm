@@ -621,6 +621,38 @@ void remote_warm_and_shared_timeout() {
     cache.close();
 }
 
+void explicit_host_writeback_preserves_each_requested_group() {
+    const uint32_t owner = 0;
+    std::vector<btc_group> groups;
+    std::array<btc_page, 4> devices;
+    std::vector<btc_binding> bindings;
+    for (uint32_t group = 0; group < devices.size(); ++group) {
+        groups.push_back({group, BTC_FULL, 8, 0, 1, nullptr, 0, 0});
+        devices[group] = {group + 1, 7, 1, group + 1};
+        bindings.push_back({{group, 8}, &devices[group], 1});
+    }
+    Cache cache(groups, 12, 0, {{BTC_WORK_HOST_TO_DEVICE, &owner, 1}, {BTC_WORK_DEVICE_TO_HOST, &owner, 1},
+                                {BTC_WORK_HOST_TO_REMOTE, &owner, 1}});
+    cache.publish(Keys{"shared-prefix"}, bindings);
+    for (const auto& device : devices) {
+        cache.demote(device);
+        cache.finish(work(cache.poll(), BTC_WORK_DEVICE_TO_HOST, 1));
+        cache.finish_releases();
+    }
+    std::vector<Batch> pending;
+    for (const uint32_t group : {3u, 2u, 1u, 0u}) {
+        check(btc_reclaim_local(cache.handle, BTC_HOST_POOL, group, 1) == BTC_OK, "request Host writeback");
+        pending.push_back(cache.poll());
+        const auto& spill = work(pending.back(), BTC_WORK_HOST_TO_REMOTE, 1);
+        check(spill.pages[0].position.group == group, "write back the requested group");
+    }
+    for (const auto& batch : pending) {
+        cache.finish(work(batch, BTC_WORK_HOST_TO_REMOTE, 1));
+    }
+    cache.finish_releases();
+    cache.close();
+}
+
 void host_spill_failure_can_retry_after_access() {
     const uint32_t owner[]{0};
     Cache cache({{0, BTC_FULL, 8, 0, 1, nullptr, 0, 0}}, 1, 0,
@@ -1193,6 +1225,7 @@ void external_host_regions_use_native_slots() {
 }  // namespace
 
 int main() {
+    explicit_host_writeback_preserves_each_requested_group();
     scan_live_full_edges();
     geometry_and_holds();
     reentrant_catalog_with_aliased_pages();

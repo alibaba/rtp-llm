@@ -1727,11 +1727,17 @@ size_t BlockTreeEvictor::pendingHostReleases(const HostBlockPool& pool) const {
 
 size_t BlockTreeEvictor::scheduleHostReleaseLocked(const HostBlockPool& pool, size_t deficit,
                                                    const HostVictimPredicate& eligible) {
-    size_t scheduled = pendingHostReleases(pool);
-    if (deficit <= scheduled || watermarkTargetTier(Tier::HOST) != Tier::REMOTE) {
-        return scheduled;
+    const size_t pending = pendingHostReleases(pool);
+    if (deficit <= pending || watermarkTargetTier(Tier::HOST) != Tier::REMOTE) {
+        return pending;
     }
-    const auto batch_limit = std::min(deficit - scheduled, config_.max_descriptors_per_transfer_batch);
+    return pending + scheduleHostWritebacksLocked(pool, deficit - pending, eligible);
+}
+
+size_t BlockTreeEvictor::scheduleHostWritebacksLocked(const HostBlockPool& pool, size_t count,
+                                                      const HostVictimPredicate& eligible) {
+    size_t scheduled = 0;
+    const auto batch_limit = std::min(count, config_.max_descriptors_per_transfer_batch);
     std::vector<TransferDescriptor> descriptors;
     std::vector<EvictionTimingMetrics> timings;
     const auto submit = [&] {
@@ -1745,7 +1751,7 @@ size_t BlockTreeEvictor::scheduleHostReleaseLocked(const HostBlockPool& pool, si
         scheduled += accepted ? count : 0;
         return accepted;
     };
-    while (scheduled + descriptors.size() < deficit) {
+    while (scheduled + descriptors.size() < count) {
         const auto victim = bestHostVictimLocked(pool, eligible);
         if (!victim) {
             break;
@@ -1998,7 +2004,12 @@ size_t BlockTreeEvictor::reclaimLocalPagesLocked(Tier tier, size_t group_id, siz
     }
     if (watermarkTargetTier(tier) == Tier::REMOTE) {
         const auto& pool = tree_->groupSets()[group_id]->pools().host;
-        return pool ? scheduleHostReleaseLocked(*pool, pressure) : 0;
+        if (!pool) {
+            return 0;
+        }
+        return scheduleHostWritebacksLocked(*pool, pressure, [group_id](size_t candidate_group, TreeNode*) {
+            return candidate_group == group_id;
+        });
     }
     if (watermarkTargetTier(tier) != Tier::NONE)
         return batchEvictLocked(group_id, tier, pressure);

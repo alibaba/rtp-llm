@@ -207,6 +207,7 @@ private:
     EvictionDropTask createDropTask(TransferDescriptor    eviction_desc,
                                     EvictionBatchContext* eviction_batch_context = nullptr,
                                     DropScope             scope                  = DropScope::CASCADE);
+    size_t scheduleHostWritebacksLocked(const HostBlockPool& pool, size_t count, const HostVictimPredicate& eligible);
     size_t submitHostCopiesLocked(size_t group_set_id, const std::vector<TreeNode*>& nodes, bool retain_source);
     void relieveHostPressureLocked(size_t group_set_id, size_t needed);
     EvictionTimingMetrics prepareEvictionSource(const TransferDescriptor& desc);
