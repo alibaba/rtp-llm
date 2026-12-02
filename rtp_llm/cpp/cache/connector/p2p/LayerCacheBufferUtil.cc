@@ -9,6 +9,32 @@
 #include <utility>
 
 namespace rtp_llm {
+ErrorInfo LayerCacheBufferUtil::slicePackedLinearState(transfer::KeyBlockInfoMap& blocks,
+                                                     const KVCacheSpec* spec,
+                                                     const std::string& wire_tag) {
+    const auto fail = [](const char* message) {
+        return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED, message);
+    };
+    if (!spec || spec->type != KVCacheSpecType::LinearAttention
+        || (wire_tag != "linear.conv" && wire_tag != "linear.ssm")) {
+        return fail("invalid split LINEAR checkpoint route");
+    }
+    const bool conv = wire_tag == "linear.conv";
+    const size_t offset = conv ? spec->k_block_size_bytes() : 0;
+    const size_t bytes = conv ? spec->v_block_size_bytes() : spec->k_block_size_bytes();
+    for (auto& [key, info] : blocks) {
+        if (info->blocks.size() != 1 || !bytes || offset > info->blocks[0].size_bytes
+            || bytes > info->blocks[0].size_bytes - offset) {
+            return fail("packed LINEAR checkpoint has incompatible byte geometry");
+        }
+        auto sliced = std::make_shared<transfer::KeyBlockInfo>(*info);
+        sliced->blocks[0].addr = static_cast<char*>(sliced->blocks[0].addr) + offset;
+        sliced->blocks[0].size_bytes = bytes;
+        info = std::move(sliced);
+    }
+    return ErrorInfo::OkStatus();
+}
+
 namespace {
 ErrorInfo conversionError(const std::string& message) {
     return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,

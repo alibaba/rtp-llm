@@ -78,6 +78,11 @@ public:
                        int                                         partition_count = 1,
                        int                                         partition_id    = 0);
 
+    // Packed LINEAR storage exposes two independent wire routes.
+    [[nodiscard]] static ErrorInfo slicePackedLinearState(transfer::KeyBlockInfoMap& blocks,
+                                                          const KVCacheSpec* spec,
+                                                          const std::string& wire_tag);
+
     // Repartition LINEAR state and each Q/K/V history row into matching subspans.
     [[nodiscard]] static ErrorResult<transfer::KeyBlockInfoMap>
     buildKeyBlockInfosLinearQkv(const std::shared_ptr<LayerBlockConverter>& converter,

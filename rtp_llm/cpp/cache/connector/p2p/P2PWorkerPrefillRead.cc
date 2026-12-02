@@ -488,26 +488,16 @@ int P2PWorkerPrefillRead::sendLayerToPartitions(const std::shared_ptr<LayerCache
                                                                                   route.slice,
                                                                                   payload_bytes);
         if (key_block_infos.ok() && route.cache_tag != layer_cache_buffer->cacheTag()) {
-            if (!spec || spec->type != KVCacheSpecType::LinearAttention || route.partition.count != 1
-                || route.slice.count != 1 || (route.cache_tag != "linear.conv" && route.cache_tag != "linear.ssm")) {
+            if (route.partition.count != 1 || route.slice.count != 1) {
                 mark_dispatch_failure(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED,
                                       "invalid split LINEAR checkpoint route");
                 return count;
             }
-            const bool conv = route.cache_tag == "linear.conv";
-            const size_t offset = conv ? spec->k_block_size_bytes() : 0;
-            const size_t bytes = conv ? spec->v_block_size_bytes() : spec->k_block_size_bytes();
-            for (auto& [key, info] : key_block_infos.value()) {
-                if (info->blocks.size() != 1 || !bytes || offset > info->blocks[0].size_bytes
-                    || bytes > info->blocks[0].size_bytes - offset) {
-                    mark_dispatch_failure(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED,
-                                          "packed LINEAR checkpoint has incompatible byte geometry");
-                    return count;
-                }
-                auto sliced = std::make_shared<transfer::KeyBlockInfo>(*info);
-                sliced->blocks[0].addr = static_cast<char*>(sliced->blocks[0].addr) + offset;
-                sliced->blocks[0].size_bytes = bytes;
-                info = std::move(sliced);
+            const auto status =
+                LayerCacheBufferUtil::slicePackedLinearState(key_block_infos.value(), spec, route.cache_tag);
+            if (status.hasError()) {
+                mark_dispatch_failure(status.code(), status.ToString());
+                return count;
             }
         }
         if (!key_block_infos.ok() || key_block_infos.value().empty()

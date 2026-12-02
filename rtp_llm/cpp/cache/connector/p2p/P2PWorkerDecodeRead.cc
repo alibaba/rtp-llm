@@ -128,6 +128,16 @@ ErrorInfo P2PWorkerDecodeRead::buildRecvTasks(const P2PWorkerRoutePlan&         
                                                                                       route.partition.id,
                                                                                       route.slice,
                                                                                       payload_bytes);
+            if (key_block_infos.ok() && route.cache_tag != local_tag) {
+                if (route.partition.count != 1 || route.slice.count != 1) {
+                    return fail_registration("invalid split LINEAR checkpoint route");
+                }
+                const auto status =
+                    LayerCacheBufferUtil::slicePackedLinearState(key_block_infos.value(), spec, route.cache_tag);
+                if (status.hasError()) {
+                    return fail_registration(status.ToString(), status.code());
+                }
+            }
             if (!key_block_infos.ok() || key_block_infos.value().empty()
                 || key_block_infos.value().size() != layer_cache_buffer->blockIdMap().size()) {
                 const std::string conversion_message =
