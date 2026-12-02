@@ -558,7 +558,12 @@ class SparseMlaImpl(MlaImplBase):
             import deep_gemm
         except Exception:
             return
-        if not hasattr(deep_gemm, "get_paged_mqa_logits_metadata"):
+        from rtp_llm.models_py.utils import arm_legacy_mqa
+
+        if not (
+            hasattr(deep_gemm, "get_paged_mqa_logits_metadata")
+            or arm_legacy_mqa.has_restored_api(deep_gemm)
+        ):
             return
 
         if _is_multi_token_decode(attn_inputs):
@@ -574,6 +579,9 @@ class SparseMlaImpl(MlaImplBase):
         new_schedule = _get_paged_mqa_logits_metadata_compat(
             lengths, self.seq_size_per_block, deep_gemm.get_num_sms()
         )
+
+        if new_schedule is None:
+            return
 
         current = getattr(self.fmha_params, "schedule_metadata", None)
         has_current = False

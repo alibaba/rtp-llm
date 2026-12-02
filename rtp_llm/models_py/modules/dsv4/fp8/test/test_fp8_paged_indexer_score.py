@@ -91,14 +91,16 @@ def _count_paged_dispatch():
         _legacy_fallback_mod.legacy_fp8_paged_mqa_logits = original_fallback
 
 
-def _assert_paged_path(counted, fallback, block_size: int) -> None:
+def _assert_paged_path(counted, fallback, block_size: int, num_heads: int = 64) -> None:
     """DeepGEMM-path assertion: the dispatch must match the shared predicate.
 
     Predicate true → the numeric assertions ran on DeepGEMM and the entry
     point was called exactly once; predicate false → they ran on the Triton
     fallback and DeepGEMM was not called at all.
     """
-    expects_deepgemm = supports_paged_mqa_logits(torch.device("cuda"), block_size)
+    expects_deepgemm = supports_paged_mqa_logits(
+        torch.device("cuda"), block_size, num_heads
+    )
     expected_deepgemm = 1 if expects_deepgemm else 0
     expected_fallback = 0 if expects_deepgemm else 1
     assert counted.paged == expected_deepgemm, (
