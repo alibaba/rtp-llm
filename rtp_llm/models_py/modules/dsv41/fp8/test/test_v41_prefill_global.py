@@ -223,26 +223,31 @@ class PrefillGlobalGateTest(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class PrefillGlobalCudaTest(unittest.TestCase):
-    def test_mapped_compress_and_state_single_launch(self):
-        for rows, batch, offset in (
-            (1, 1, 0),
-            (97, 3, 17),
-            (8192, 9, 17),
-            (65536, 1, 0),
+    def test_compress_and_state_single_launch(self):
+        for rows, batch, offset, mapped in (
+            (1, 1, 0, True),
+            (97, 3, 17, True),
+            (8192, 9, 17, True),
+            (65536, 1, 0, True),
+            (1, 1, 0, False),
+            (97, 3, 17, False),
         ):
-            with self.subTest(rows=rows, batch=batch, offset=offset):
+            with self.subTest(rows=rows, batch=batch, offset=offset, mapped=mapped):
                 ref = _case(rows, 2, strided=True, batch=batch, tile_offset=offset)
                 got = _case(rows, 2, strided=True, batch=batch, tile_offset=offset)
                 if rows == 1:
                     ref.carry = got.carry = None
-                padded = triton.cdiv(rows, 4) * 4
-                order = torch.randperm(padded, device="cuda")[:rows]
-                projected = torch.empty((padded, 1024), device="cuda")
-                projected[order, :512] = got.values
-                projected[order, 512:] = got.scores
-                restore = torch.zeros(11 + rows, device="cuda", dtype=torch.long)
-                restore[11:] = order
-                source_map = (restore, 11, 0, padded, padded)
+                projected = torch.cat((got.values, got.scores), dim=-1)
+                source_map = None
+                if mapped:
+                    padded = triton.cdiv(rows, 4) * 4
+                    order = torch.randperm(padded, device="cuda")[:rows]
+                    rank_order = torch.empty((padded, 1024), device="cuda")
+                    rank_order[order] = projected
+                    projected = rank_order
+                    restore = torch.zeros(11 + rows, device="cuda", dtype=torch.long)
+                    restore[11:] = order
+                    source_map = (restore, 11, 0, padded, padded)
                 expected = _compress(ref)
                 self.assertTrue(
                     fused.store_states(

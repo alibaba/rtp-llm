@@ -88,6 +88,7 @@ from rtp_llm.models_py.utils.memory import dispose_tensor
 
 # Bound one source AllGather receive independently of total Prefill rows.
 _CP_SOURCE_RECEIVE_BYTES = 320 * 1024**2
+_CP_SOURCE_BROADCAST_BYTES = 128 * 1024**2
 
 
 def _prefill_x_cohort_plan(cp_ctx, projected_row_bytes):
@@ -125,17 +126,20 @@ def _prefill_x_cohort_plan(cp_ctx, projected_row_bytes):
     for length, chunk in zip(lengths, chunks):
         if chunk > limit:
             if local > first_local:
-                cohorts.append((first_local, local, first_global, global_row))
+                cohorts.append((first_local, local, first_global, global_row, None))
             half = chunk // 2
             if half <= limit:
                 front = min(length, cp_size * half)
-                cohorts.append((local, local + half, global_row, global_row + front))
+                cohorts.append(
+                    (local, local + half, global_row, global_row + front, None)
+                )
                 cohorts.append(
                     (
                         local + half,
                         local + chunk,
                         global_row + front,
                         global_row + length,
+                        None,
                     )
                 )
             else:
@@ -143,6 +147,7 @@ def _prefill_x_cohort_plan(cp_ctx, projected_row_bytes):
                 # global segment per rank. Stream those segments in global
                 # order without retaining a full half in the AG buffer.
                 for segment in range(2 * cp_size):
+                    owner = min(segment, 2 * cp_size - 1 - segment)
                     begin = segment * half
                     real_end = min(length, begin + half)
                     for offset in range(0, max(0, real_end - begin), limit):
@@ -157,6 +162,7 @@ def _prefill_x_cohort_plan(cp_ctx, projected_row_bytes):
                                 local_begin + count,
                                 global_begin,
                                 global_begin + count,
+                                owner,
                             )
                         )
             local += chunk
@@ -164,20 +170,60 @@ def _prefill_x_cohort_plan(cp_ctx, projected_row_bytes):
             first_local, first_global = local, global_row
         else:
             if local - first_local + chunk > limit:
-                cohorts.append((first_local, local, first_global, global_row))
+                cohorts.append((first_local, local, first_global, global_row, None))
                 first_local, first_global = local, global_row
             local += chunk
             global_row += length
     if local > first_local:
-        cohorts.append((first_local, local, first_global, global_row))
+        cohorts.append((first_local, local, first_global, global_row, None))
     return tuple(cohorts)
 
 
 def _prefill_source_tile_ranges(cohorts):
     """Split communication cohorts only when the compressor consumes them."""
-    for _, _, begin, end in cohorts:
+    for _, _, begin, end, _ in cohorts:
         for start in range(begin, end, _PRODUCE_GLOBAL_TILE_ROWS):
             yield start, min(start + _PRODUCE_GLOBAL_TILE_ROWS, end)
+
+
+def _prefill_source_groups(cohorts, max_local_rows, broadcast_row_bytes):
+    """Group cohort ranges, retaining separate GEMM ranges only for broadcasts."""
+    groups = []
+    broadcast_projections = None
+    first = 0
+    while first < len(cohorts):
+        owner = cohorts[first][4] if broadcast_row_bytes is not None else None
+        stop = first + 1
+        while (
+            stop < len(cohorts)
+            and cohorts[stop][0] == cohorts[stop - 1][1]
+            and cohorts[stop][1] - cohorts[first][0] <= max_local_rows
+        ):
+            if cohorts[stop][4] != owner:
+                owner = None
+            stop += 1
+        if owner is not None:
+            if broadcast_projections is None:
+                broadcast_projections = {}
+                max_broadcast_rows = max(
+                    max_local_rows, _CP_SOURCE_BROADCAST_BYTES // broadcast_row_bytes
+                )
+            if (
+                groups
+                and owner == groups[-1][2]
+                and cohorts[first][0] == cohorts[first - 1][1]
+                and cohorts[stop - 1][1] - cohorts[groups[-1][0]][0]
+                <= max_broadcast_rows
+            ):
+                # Keep the original GEMM shapes within the merged exchange.
+                broadcast_projections[len(groups) - 1].append((first, stop))
+                groups[-1] = (groups[-1][0], stop, owner)
+                first = stop
+                continue
+            broadcast_projections[len(groups)] = [(first, stop)]
+        groups.append((first, stop, owner))
+        first = stop
+    return groups, broadcast_projections
 
 
 def _prefill_projected_x_cohorts(
@@ -198,24 +244,24 @@ def _prefill_projected_x_cohorts(
         raise ValueError("CP source projection requires contiguous BF16 local rows")
     width = weights[0].shape[0] * len(weights)
     projected_dtype = torch.bfloat16 if len(weights) == 1 else torch.float32
-    max_local_rows = _CP_SOURCE_RECEIVE_BYTES // (
-        cp_ctx.cp_size * width * projected_dtype.itemsize
+    projected_row_bytes = width * projected_dtype.itemsize
+    max_local_rows = _CP_SOURCE_RECEIVE_BYTES // (cp_ctx.cp_size * projected_row_bytes)
+    asynchronous = not prefill_stream_is_capturing()
+    groups, broadcast_projections = _prefill_source_groups(
+        cohorts,
+        max_local_rows,
+        projected_row_bytes if asynchronous and cp_ctx.cp_size > 1 else None,
     )
-    groups = []
-    first = 0
-    while first < len(cohorts):
-        stop = first + 1
-        while (
-            stop < len(cohorts)
-            and cohorts[stop][0] == cohorts[stop - 1][1]
-            and cohorts[stop][1] - cohorts[first][0] <= max_local_rows
-        ):
-            stop += 1
-        groups.append((first, stop))
-        first = stop
+
+    def project_into(local_start, local_end, send):
+        local_x = x[local_start:local_end]
+        if projected_dtype == torch.bfloat16:
+            torch.mm(local_x, weights[0].T, out=send)
+        else:
+            rtp_llm_ops.cublas_gemm_bf16_bf16_fp32_packed(local_x, weights, send)
 
     def project(group, out=None):
-        first, stop = group
+        first, stop, _ = group
         local_start = cohorts[first][0]
         local_rows = cohorts[stop - 1][1] - local_start
         shape = (cp_ctx.cp_size * local_rows, width)
@@ -225,12 +271,7 @@ def _prefill_projected_x_cohorts(
             else out.view(shape)
         )
         send = gathered[cp_ctx.cp_rank * local_rows : (cp_ctx.cp_rank + 1) * local_rows]
-        if projected_dtype == torch.bfloat16:
-            torch.mm(x[local_start : local_start + local_rows], weights[0].T, out=send)
-        else:
-            rtp_llm_ops.cublas_gemm_bf16_bf16_fp32_packed(
-                x[local_start : local_start + local_rows], weights, send
-            )
+        project_into(local_start, local_start + local_rows, send)
         return send, gathered
 
     def gather(group):
@@ -238,15 +279,62 @@ def _prefill_projected_x_cohorts(
         _gather_prefill_x_cohort(send, cp_ctx, gathered)
         return gathered
 
+    if broadcast_projections is not None:
+        from rtp_llm.models_py.distributed.collective_torch import Group, _get_group
+
+        broadcast_rows = [0, 0]
+        for group_index in broadcast_projections:
+            first, stop, _ = groups[group_index]
+            rows = cohorts[stop - 1][1] - cohorts[first][0]
+            slot = group_index % 2
+            broadcast_rows[slot] = max(broadcast_rows[slot], rows)
+
+        process_group = _get_group(Group.TP)
+        global_ranks = torch.distributed.get_process_group_ranks(process_group)
+        broadcast_buffers = [
+            (
+                torch.empty((rows, width), device=x.device, dtype=projected_dtype)
+                if rows
+                else None
+            )
+            for rows in broadcast_rows
+        ]
+        consumed = [None, None]
+
+        def start_broadcast(index):
+            first, stop, owner = groups[index]
+            slot = index % 2
+            buffer = broadcast_buffers[slot]
+            local_start = cohorts[first][0]
+            local_end = cohorts[stop - 1][1]
+            packed = buffer[: local_end - local_start]
+
+            def broadcast():
+                stream = torch.cuda.current_stream(x.device)
+                if consumed[slot] is not None:
+                    stream.wait_event(consumed[slot])
+                if cp_ctx.cp_rank == owner:
+                    for begin, end in broadcast_projections[index]:
+                        begin, end = cohorts[begin][0], cohorts[end - 1][1]
+                        project_into(
+                            begin, end, packed[begin - local_start : end - local_start]
+                        )
+                torch.distributed.broadcast(
+                    packed, src=global_ranks[owner], group=process_group
+                )
+                return packed
+
+            return launch(x.device, broadcast, inputs=(packed, x, *weights))
+
     # Project the first group on the compute stream, then overlap its
     # AllGather with QKV/SWA. Later groups overlap current-group compression.
-    asynchronous = not prefill_stream_is_capturing()
     borrowed = None
     if (
         asynchronous
         and resources is not None
         and cp_ctx.cp_size in SUPPORTED_CP_SIZES
         and len(groups) == 1
+        and broadcast_projections is None
     ):
         from rtp_llm.models_py.distributed.collective_torch import Group
         from rtp_llm.models_py.modules.dsv41._cp_collectives import (
@@ -254,7 +342,7 @@ def _prefill_projected_x_cohorts(
             projected_gather_buffer,
         )
 
-        first, stop = groups[0]
+        first, stop, _ = groups[0]
         local_rows = cohorts[stop - 1][1] - cohorts[first][0]
         borrowed = resources.enter_context(
             projected_gather_buffer(
@@ -264,7 +352,11 @@ def _prefill_projected_x_cohorts(
                 dtype=projected_dtype,
             )
         )
-    if asynchronous:
+    if groups[0][2] is not None:
+        initial = start_broadcast(0)
+        if resources is not None:
+            resources.callback(initial.wait)
+    elif asynchronous:
         first_send, first_gathered = project(groups[0], out=borrowed)
         if borrowed is not None:
             borrowed = first_gathered
@@ -292,43 +384,58 @@ def _prefill_projected_x_cohorts(
             gathered = pending.wait() if pending is not None else gather(group)
             if borrowed is not None:
                 gathered = borrowed
-            pending = (
-                launch(
-                    x.device,
-                    lambda g=groups[index + 1]: gather(g),
-                    inputs=(x, *weights),
+            pending = None
+            if asynchronous and index + 1 < len(groups):
+                next_group = groups[index + 1]
+                pending = (
+                    start_broadcast(index + 1)
+                    if next_group[2] is not None
+                    else launch(
+                        x.device, lambda g=next_group: gather(g), inputs=(x, *weights)
+                    )
                 )
-                if asynchronous and index + 1 < len(groups)
-                else None
-            )
-            first, stop = group
+            first, stop, owner = group
             local_start = cohorts[first][0]
             local_rows = cohorts[stop - 1][1] - local_start
-            for global_start, global_end in _prefill_source_tile_ranges(
-                cohorts[first:stop]
-            ):
-                rows = global_end - global_start
-                if direct_map:
-                    source_map = (
-                        cp_ctx.unpad_restore,
-                        global_start,
-                        local_start,
-                        cp_ctx.chunk_length,
-                        local_rows,
-                    )
-                    yield global_start, gathered, rows, source_map
-                else:
-                    restored = restore_projected_cohort(
-                        gathered,
-                        cp_ctx.unpad_restore,
-                        global_start,
-                        local_start,
-                        cp_ctx.chunk_length,
-                        local_rows,
-                        rows,
-                    )
-                    yield global_start, restored, rows, None
-                    del restored
+            try:
+                for global_start, global_end in _prefill_source_tile_ranges(
+                    cohorts[first:stop]
+                ):
+                    rows = global_end - global_start
+                    if owner is not None:
+                        begin = global_start - cohorts[first][2]
+                        yield global_start, gathered[begin : begin + rows], rows, None
+                    elif direct_map:
+                        source_map = (
+                            cp_ctx.unpad_restore,
+                            global_start,
+                            local_start,
+                            cp_ctx.chunk_length,
+                            local_rows,
+                        )
+                        yield global_start, gathered, rows, source_map
+                    else:
+                        restored = restore_projected_cohort(
+                            gathered,
+                            cp_ctx.unpad_restore,
+                            global_start,
+                            local_start,
+                            cp_ctx.chunk_length,
+                            local_rows,
+                            rows,
+                        )
+                        yield global_start, restored, rows, None
+                        del restored
+            except BaseException:
+                if pending is not None:
+                    pending.wait()
+                raise
+            if owner is not None:
+                # Python releasing a view does not complete its GPU reads.
+                slot = index % 2
+                if consumed[slot] is None:
+                    consumed[slot] = torch.cuda.Event()
+                consumed[slot].record(torch.cuda.current_stream(x.device))
             del gathered
 
     return tiles(initial, borrowed)
@@ -1687,7 +1794,7 @@ class AttentionV41FP8(AttentionFP8):
                     else None
                 )
             next_carry = None
-            if ratio == 2 and source_map is not None:
+            if ratio == 2 and tile_metadata:
                 if carry_storage is None:
                     # Compression reads the preceding tile while state CTAs
                     # publish the next carry in the same launch.
@@ -1796,7 +1903,7 @@ class AttentionV41FP8(AttentionFP8):
                     )
                 carry = (
                     (next_carry[:1], next_carry[1:])
-                    if source_map is not None
+                    if tile_metadata
                     else (values[-1:].clone(), scores[-1:].clone())
                 )
                 carry_generation += 1
