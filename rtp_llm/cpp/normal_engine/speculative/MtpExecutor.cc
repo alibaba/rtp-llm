@@ -4009,10 +4009,12 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
     // The next verify may reuse the sampler's output storage. Replay windows
     // must own this round's accepted length until their log is rebuilt.
     auto accept_len_gpu_all = linear_replay ? spec_decode_output.accept_len.clone() : spec_decode_output.accept_len;
-    const auto& accept_tokens_gpu_all  = spec_decode_output.accept_tokens;
-    const auto& propose_tokens_gpu_all = draft_prefill_output.sampler_output.token_ids;
-    const auto& draft_all_hidden_full  = draft_prefill_output.model_output.all_hidden_states;
-    const auto& draft_all_probs_full   = draft_prefill_output.sampler_output.all_probs;
+    const auto& accept_tokens_gpu_all = spec_decode_output.accept_tokens;
+    // Sharded top-1 returns int64 indices. The next device round consumes int32 token IDs.
+    const auto propose_tokens_gpu_all =
+        toCudaInt32WithHostHold(draft_prefill_output.sampler_output.token_ids, buffer_holder_);
+    const auto& draft_all_hidden_full = draft_prefill_output.model_output.all_hidden_states;
+    const auto& draft_all_probs_full  = draft_prefill_output.sampler_output.all_probs;
 
     auto       all_streams = stream_groups.allStreams();
     const auto batch_size  = static_cast<int64_t>(all_streams.size());
