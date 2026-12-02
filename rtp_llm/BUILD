@@ -282,10 +282,15 @@ config_setting(
 )
 
 _QWEN38_VIT_RELEASE_DIR = "multimodal/native_vit/precompiled/qwen38_flash_next_mi308x"
+_QWEN38_VIT_BUILD_CONFIG = "multimodal/native_vit/configs/qwen38_flash_next_ptpc_fp8/config.json"
 
 genrule(
     name = "qwen38_flash_next_mi308x_vit_bundle",
-    srcs = ["__init__.py", "@rtp_vit_release_env//:build_env.sh"] + glob([
+    srcs = [
+        "__init__.py",
+        _QWEN38_VIT_BUILD_CONFIG,
+        "@rtp_vit_release_env//:build_env.sh",
+    ] + glob([
         "multimodal/native_vit/*.py",
         "multimodal/native_vit/*.cpp",
         "multimodal/native_vit/*.h",
@@ -303,6 +308,7 @@ genrule(
     ],
     cmd = "bash $(location multimodal/native_vit/build_release_bundle.sh) " +
           "$(location @rtp_vit_release_env//:build_env.sh) " +
+          '"$(location ' + _QWEN38_VIT_BUILD_CONFIG + ')" ' +
           '"$(RULEDIR)/' + _QWEN38_VIT_RELEASE_DIR + '"',
     local = True,
     tags = ["manual", "no-cache"],

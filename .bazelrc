@@ -309,7 +309,6 @@ build:rocm --@io_opentelemetry_cpp//api:with_cxx_stdlib=2017
 # MI308X release wheel. The bundle action runs on the local ROCm build host.
 build:rocm_release --config=rocm
 build:rocm_release --define=rtp_vit_precompile=true
-build:rocm_release --repo_env=RTP_VIT_RELEASE_CHECKPOINT
 build:rocm_release --repo_env=RTP_VIT_RELEASE_PYTHON
 build:rocm_release --repo_env=HIP_VISIBLE_DEVICES
 build:rocm_release --repo_env=ROCR_VISIBLE_DEVICES

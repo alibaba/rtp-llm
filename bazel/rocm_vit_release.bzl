@@ -1,7 +1,6 @@
 """Deliver local release inputs to the ViT action without changing C++ action environments."""
 
 _RELEASE_ENV = [
-    "RTP_VIT_RELEASE_CHECKPOINT",
     "RTP_VIT_RELEASE_PYTHON",
     "HIP_VISIBLE_DEVICES",
     "ROCR_VISIBLE_DEVICES",

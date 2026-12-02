@@ -17,8 +17,8 @@ ARTIFACTS = (
 )
 
 
-def config_digest(checkpoint):
-    config = json.loads((Path(checkpoint) / "config.json").read_text())
+def config_digest(config_path):
+    config = json.loads(Path(config_path).read_text())
     return hashlib.sha256(
         json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -62,7 +62,7 @@ def select_bundle(model_config, mm_part, device):
     checkpoint = model_config.ckpt_path
     if not checkpoint or not (Path(checkpoint) / "config.json").is_file():
         return None
-    digest = config_digest(checkpoint)
+    digest = config_digest(Path(checkpoint) / "config.json")
     try:
         target = runtime_target(device)
     except metadata.PackageNotFoundError:

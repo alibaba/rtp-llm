@@ -691,7 +691,7 @@ class MMProcessEngineGpuBatchTest(TestCase):
                 "tower_class": "torch.nn.modules.linear.Linear",
                 "dtype": "torch.bfloat16",
                 "target": {"arch": "gfx942"},
-                "checkpoint_config_sha256": bundles.config_digest(root),
+                "checkpoint_config_sha256": bundles.config_digest(root / "config.json"),
                 "sha256": {},
             }
             for name in bundles.ARTIFACTS:

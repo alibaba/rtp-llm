@@ -9,18 +9,34 @@ from types import SimpleNamespace
 import zipfile
 
 import torch
-from safetensors import safe_open
 from torch.export.graph_signature import InputKind
 from atom.models.qwen3_5_vl import Qwen3VisionTransformer
 
 
-def load_model(checkpoint):
-    conf = json.loads((checkpoint / "config.json").read_text())
+def _new_tower(config_path):
+    config = json.loads(config_path.read_text())
     with torch.device("meta"):
-        tower = Qwen3VisionTransformer(
-            SimpleNamespace(**conf["vision_config"]),
-            norm_eps=conf["text_config"]["rms_norm_eps"],
+        return Qwen3VisionTransformer(
+            SimpleNamespace(**config["vision_config"]),
+            norm_eps=config["text_config"]["rms_norm_eps"],
         )
+
+
+@torch.no_grad()
+def make_placeholder_tower(config_path):
+    tower = _new_tower(config_path).to(dtype=torch.bfloat16)
+    if tuple(tower.buffers()):
+        raise ValueError("Config-only ViT export requires explicit buffer initialization")
+    tower = tower.to_empty(device="cuda").eval()
+    for parameter in tower.parameters():
+        parameter.zero_()
+    return tower
+
+
+def load_model(checkpoint):
+    from safetensors import safe_open
+
+    tower = _new_tower(checkpoint / "config.json")
     index = json.loads((checkpoint / "model.safetensors.index.json").read_text())[
         "weight_map"
     ]
@@ -62,9 +78,12 @@ class Encoder(DynamicEncoder):
         return super().forward(pixels, self.position, self.cos, self.sin)
 
 
-@torch.no_grad()
 def export(checkpoint, output, dynamic=False):
-    tower = load_model(checkpoint)
+    export_tower(load_model(checkpoint), output, dynamic=dynamic)
+
+
+@torch.no_grad()
+def export_tower(tower, output, dynamic=False):
     grid = [[1, 40, 18]]
     pixels = torch.zeros(720, 1536, device="cuda", dtype=torch.bfloat16)
     inputs = (pixels,)

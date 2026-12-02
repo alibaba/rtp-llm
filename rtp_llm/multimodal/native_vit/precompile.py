@@ -1,4 +1,4 @@
-"""Build the supported ATOM Qwen image tower on the release target before packaging."""
+"""Build the supported ATOM Qwen image tower using only its model configuration."""
 import argparse
 import hashlib
 import json
@@ -10,7 +10,7 @@ import tempfile
 from .bundles import ARTIFACTS, config_digest, runtime_target
 
 
-def write_manifest(directory, checkpoint, device):
+def write_manifest(directory, model_config, device):
     hashes = {
         name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
         for name in ARTIFACTS
@@ -25,7 +25,7 @@ def write_manifest(directory, checkpoint, device):
         "model_types": ["qwen4_exp", "atom_qwen4_exp"],
         "embedding_class": "atom.plugin.rtpllm.models.qwen4_exp_vision_impl.Qwen4ExpImageEmbedding",
         "tower_class": "atom.models.qwen3_5_vl.Qwen3VisionTransformer",
-        "checkpoint_config_sha256": config_digest(checkpoint),
+        "checkpoint_config_sha256": config_digest(model_config),
         "dtype": "torch.bfloat16",
         "target": runtime_target(device),
         "sha256": hashes,
@@ -34,11 +34,11 @@ def write_manifest(directory, checkpoint, device):
 
 
 def main():
-    from .export import export
+    from .export import export_tower, make_placeholder_tower
     from .qwen_image_preprocess import load_extension
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--model-config", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     directory = args.output.resolve()
@@ -47,14 +47,14 @@ def main():
     directory.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=directory.parent) as temporary:
         work = Path(temporary)
-        export(args.checkpoint, work, dynamic=True)
+        export_tower(make_placeholder_tower(args.model_config), work, dynamic=True)
         subprocess.run(
             ["bash", str(Path(__file__).with_name("build_encoder_bridge.sh")), str(work / "bridge.so")],
             check=True,
         )
         shutil.copyfile(load_extension().__file__, work / "mi308x_qwen_image_preprocess.so")
         (work / "vit.pt2").unlink()
-        write_manifest(work, args.checkpoint, "cuda")
+        write_manifest(work, args.model_config, "cuda")
         work.rename(directory)
 
 

@@ -107,19 +107,21 @@ Explicit model and bridge paths together with a positive stream count still
 override discovery.
 
 Build the release wheel on a local MI308X with the serving versions of ROCm,
-PyTorch, torchvision, ATOM and AITER installed. Provide the model checkpoint
-to the build and select the release configuration:
+PyTorch, torchvision, ATOM and AITER installed:
 
 ```bash
-export RTP_VIT_RELEASE_CHECKPOINT=/path/to/Qwen3.8-Flash-Next-PTPC-FP8
-export RTP_VIT_RELEASE_PYTHON=/opt/conda310/bin/python
 bazelisk build --config=rocm_release -c opt //rtp_llm:rtp_llm_whl
 ```
 
-The wheel target compiles and packages the graph, its weight manifest, the
-runner bridge and the preprocessing extension. Bazel writes these files to
-its output directory. The normal `--config=rocm` developer build works without
-a checkpoint or a GPU and omits the bundle. To add a new vision architecture,
+The release target reads the checked-in
+`rtp_llm/multimodal/native_vit/configs/qwen38_flash_next_ptpc_fp8/config.json`
+and builds with temporary BF16 tensors. Checkpoint weights are loaded by the
+serving model at runtime. Set `RTP_VIT_RELEASE_PYTHON` to use a release Python
+other than `/opt/conda310/bin/python`.
+
+The wheel target packages the graph, its weight manifest, the runner bridge
+and the preprocessing extension from the Bazel output directory. The normal
+`--config=rocm` developer build works without a GPU and omits the bundle. To add a new vision architecture,
 add a compatible export and forward adapter and validate it against the
 serving tower before adding its release bundle.
 
