@@ -21,6 +21,7 @@ private:
 
 private:
     KERNEL_DEPEND_ON(AgentReportR, _agentReportR);
+    KERNEL_DEPEND_ON(AgentInstanceR, _agentInstanceR);
     std::string _collectorId;
     std::string _masterBizName;
     std::string _masterAddress;
@@ -72,7 +73,7 @@ navi::ErrorCode AgentReportSourceKernel::init(navi::KernelInitContext &ctx)
         return navi::EC_ABORT;
     }
     _masterAddressRegistration =
-        AgentInstanceR::registerMasterAddress(_masterBizName, _masterAddress);
+        _agentInstanceR->registerMasterAddress(_masterBizName, _masterAddress);
     return navi::EC_NONE;
 }
 

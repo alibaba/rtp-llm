@@ -1,5 +1,6 @@
 #include "aios/navi_sched/service/NaviSchedClient.h"
-#include "aios/navi_sched/resource/AgentInstanceR.h"
+#include "aios/navi_sched/resource/ClientMasterAddressR.h"
+#include "aios/navi_sched/graph/ClientMasterAddressGraph.h"
 #include "aios/navi_sched/config/NaviSchedConfigBuilder.h"
 #include "aios/navi_sched/data/ClientRequestToMasterData.h"
 #include "aios/navi_sched/graph/ClientGraphRunner.h"
@@ -209,7 +210,7 @@ NaviSchedScheduleResult NaviSchedClient::scheduleRequest(
     }
     auto effectiveMasterAddress = masterAddress;
     if (effectiveMasterAddress.empty() && !hasDiscoveredMasterBiz(masterBizName)) {
-        effectiveMasterAddress = AgentInstanceR::getMasterAddress(masterBizName);
+        effectiveMasterAddress = getAgentMasterAddress(masterBizName);
     }
     auto result = _runner->schedule(request, masterBizName, timeoutMs,
                                     expectResponseStream, effectiveMasterAddress,
@@ -270,6 +271,12 @@ void NaviSchedClient::scheduleReplayRequest(
     const std::shared_ptr<const ClientRequestToMasterData> &request,
     const std::string &masterBizName, int64_t timeoutMs)
 {
+    const auto discovered = hasDiscoveredMasterBiz(masterBizName);
+    const auto masterAddress = discovered ? std::string() : getAgentMasterAddress(masterBizName);
+    if (!discovered && masterAddress.empty()) {
+        _stoppedRequestCount.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     uint64_t abortGeneration;
     {
         std::lock_guard<std::mutex> lock(_replayRequestsMutex);
@@ -292,7 +299,8 @@ void NaviSchedClient::scheduleReplayRequest(
     ClientGraphRunResult launchResult;
     if (_runner) {
         launchResult =
-            _runner->scheduleDetached(request, masterBizName, timeoutMs, complete, false);
+            _runner->scheduleDetached(request, masterBizName, timeoutMs, complete, false,
+                                      masterAddress);
     } else {
         launchResult.errorCode = navi::EC_ABORT;
         launchResult.errorMessage = "navi sched client is stopped";
@@ -369,6 +377,8 @@ NaviSchedClient::NaviSchedClient(const NaviSchedClientConfig &config)
     : NaviSchedRole(config.service)
     , _defaultMasterBizName(config.masterBizName)
     , _clientConfig(config.runtime)
+    , _localAgentBizName(config.localAgentBizName)
+    , _localAgentAddress(config.localAgentAddress)
     , _enableAgentForward(config.enableAgentForward)
     , _enableSampleCollection(config.enableSampleCollection)
     , _responseR(std::make_shared<ClientResponseR>())
@@ -376,6 +386,7 @@ NaviSchedClient::NaviSchedClient(const NaviSchedClientConfig &config)
     , _runner(std::make_shared<ClientGraphRunner>(getNavi(), config.service.enableVis,
                                                   _responseR,
                                                   config.expectAgentResponseStream))
+    , _masterAddressR(std::make_shared<ClientMasterAddressR>())
 {
 }
 
@@ -425,6 +436,7 @@ bool NaviSchedClient::init()
     });
     NaviSchedConfigBuilder::NamedConfigs kernelConfigs;
     std::vector<std::string> kernels = {"navi_sched.replay_client_control_k",
+                                        "navi_sched.client_master_address_k",
                                         "navi_sched.client_flexlb_k"};
     if (_enableAgentForward) {
         kernels.emplace_back("^navi_sched\\.client_.*_k$");
@@ -436,7 +448,8 @@ bool NaviSchedClient::init()
     auto configStr = NaviSchedConfigBuilder::build(config, kernels, true, kernelConfigs);
     auto resourceMap = std::make_shared<navi::ResourceMap>();
     if ((_enableAgentForward && !resourceMap->addResource(_responseR)) ||
-        !resourceMap->addResource(_replayClientR) || configStr.empty() ||
+        !resourceMap->addResource(_replayClientR) ||
+        !resourceMap->addResource(_masterAddressR) || configStr.empty() ||
         !update(configStr, resourceMap)) {
         stop();
         return false;
@@ -466,8 +479,35 @@ bool NaviSchedClient::init()
         _flexlbGraph = std::make_shared<FlexlbScheduleGraph>(getNavi(), config.bizName);
     }
     _runner->setClientBizName(_enableAgentForward ? config.bizName : "");
+    if (!_localAgentAddress.empty() && !_localAgentBizName.empty()) {
+        _masterAddressGraph = std::make_shared<ClientMasterAddressGraph>(
+            getNavi(), _masterAddressR, config.bizName, _defaultMasterBizName,
+            _localAgentBizName, _localAgentAddress);
+        if (!_masterAddressGraph->valid()) {
+            stop();
+            return false;
+        }
+        _masterAddressGraph->ensureStarted();
+    }
+    auto resolver = [this](std::string &address) {
+        if (_masterAddressGraph) {
+            _masterAddressGraph->ensureStarted();
+        }
+        if (hasDiscoveredMasterBiz(_defaultMasterBizName)) {
+            address.clear();
+            return true;
+        }
+        address = getAgentMasterAddress(_defaultMasterBizName);
+        return !address.empty();
+    };
     _replayControlGraph = std::make_shared<ReplayControlGraph>(
-        getNavi(), _replayClientR, config.bizName, _defaultMasterBizName);
+        getNavi(), _replayClientR, config.bizName, _defaultMasterBizName, resolver);
+    std::weak_ptr<ReplayControlGraph> replayGraph = _replayControlGraph;
+    _masterAddressR->setOnAddressChanged([replayGraph]() {
+        if (auto graph = replayGraph.lock()) {
+            graph->reconnect();
+        }
+    });
     if (!_replayControlGraph->start()) {
         AUTIL_LOG(WARN,
                   "start NaviSched replay control graph failed; normal scheduling "
@@ -529,7 +569,14 @@ bool NaviSchedClient::hasMasterBiz(const std::string &masterBizName) const
     const auto &effectiveMasterBizName =
         masterBizName.empty() ? _defaultMasterBizName : masterBizName;
     return hasDiscoveredMasterBiz(effectiveMasterBizName) ||
-           !AgentInstanceR::getMasterAddress(effectiveMasterBizName).empty();
+           !getAgentMasterAddress(effectiveMasterBizName).empty();
+}
+
+std::string NaviSchedClient::getAgentMasterAddress(const std::string &masterBizName) const
+{
+    const auto &bizName = masterBizName.empty() ? _defaultMasterBizName : masterBizName;
+    return bizName == _defaultMasterBizName && _masterAddressR
+               ? _masterAddressR->getAddress() : std::string();
 }
 
 bool NaviSchedClient::hasDiscoveredMasterBiz(const std::string &masterBizName) const
@@ -627,10 +674,14 @@ void NaviSchedClient::stop()
         flexlb->stop();
     }
     stopSnapshot();
+    if (_masterAddressGraph) {
+        _masterAddressGraph->stop();
+    }
     if (_replayControlGraph) {
         _replayControlGraph->stop();
         _replayControlGraph.reset();
     }
+    _masterAddressGraph.reset();
     if (_replayClientR) {
         _replayClientR->stopReplay();
     }
@@ -659,6 +710,11 @@ std::string NaviSchedClient::makeSnapshot() const
     static_cast<NaviSchedRoleSummary &>(summary) = *makeSnapshotSummary();
     summary.role = "client";
     summary.masterBizName = _defaultMasterBizName;
+    summary.replayRunning = _replayClientR && _replayClientR->replaying();
+    {
+        std::lock_guard<std::mutex> lock(_replayRequestsMutex);
+        summary.activeReplayRequestCount = _activeReplayRequestIds.size();
+    }
     summary.requestReceivedCount = _requestReceivedCount.load(std::memory_order_relaxed);
     summary.invalidRequestCount = _invalidRequestCount.load(std::memory_order_relaxed);
     summary.stoppedRequestCount = _stoppedRequestCount.load(std::memory_order_relaxed);
@@ -709,6 +765,14 @@ void NaviSchedClient::reportMetrics() const
             }
         }
     }
+    reportMetric("client.replay_running",
+                 _replayClientR && _replayClientR->replaying() ? 1.0 : 0.0);
+    size_t activeReplayRequestCount;
+    {
+        std::lock_guard<std::mutex> lock(_replayRequestsMutex);
+        activeReplayRequestCount = _activeReplayRequestIds.size();
+    }
+    reportMetric("client.replay_active_request_count", activeReplayRequestCount);
     reportMetric("client.schedule_total", scheduleCount);
     reportMetric("client.schedule_success_total", successCount);
     reportMetric("client.schedule_error_total", errorCount);

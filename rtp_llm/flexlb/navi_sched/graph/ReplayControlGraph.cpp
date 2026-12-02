@@ -8,6 +8,7 @@
 #include "navi/engine/NaviUserResult.h"
 
 #include <chrono>
+#include "autil/StringUtil.h"
 #include <exception>
 
 namespace navi_sched {
@@ -15,15 +16,29 @@ namespace navi_sched {
 AUTIL_LOG_SETUP(navi_sched, ReplayControlGraph);
 
 std::unique_ptr<navi::GraphDef> ReplayControlGraph::buildGraph(
-    const std::string &clientBizName, const std::string &masterBizName)
+    const std::string &clientBizName, const std::string &masterBizName,
+    const std::string &masterAddress)
 {
     auto graphDef = std::make_unique<navi::GraphDef>();
     navi::GraphBuilder builder(graphDef.get());
     const auto masterGraphId = builder.newSubGraph(masterBizName);
     const auto clientGraphId = builder.newSubGraph(clientBizName);
-    builder.subGraph(masterGraphId)
-        .location(masterBizName, 1, 0)
-        .subGraphAttr("navi.gig.enable_biz_stat", "false");
+    if (masterAddress.empty()) {
+        builder.subGraph(masterGraphId).location(masterBizName, 1, 0);
+    } else {
+        auto separator = masterAddress.rfind(':');
+        int32_t port = 0;
+        if (separator == std::string::npos || separator == 0 ||
+            masterAddress.find(':') != separator ||
+            !autil::StringUtil::fromString(masterAddress.substr(separator + 1), port) ||
+            port <= 0 || port > 65535) {
+            return nullptr;
+        }
+        builder.subGraph(masterGraphId).directLocation(
+            masterBizName, masterAddress.substr(0, separator), port);
+    }
+    builder.subGraph(masterGraphId).gigProbe(false);
+    builder.subGraph(masterGraphId).subGraphAttr("navi.gig.enable_biz_stat", "false");
     builder.subGraph(clientGraphId).location(clientBizName, 1, 0);
     auto master = builder.node(masterGraphId, "replay_master_control")
                       .kernel(ReplayMasterControlKernel::KERNEL_ID);
@@ -45,11 +60,13 @@ std::unique_ptr<navi::GraphDef> ReplayControlGraph::buildGraph(
 ReplayControlGraph::ReplayControlGraph(const navi::NaviPtr &navi,
                                        const ReplayClientRPtr &clientResource,
                                        const std::string &clientBizName,
-                                       const std::string &masterBizName)
+                                       const std::string &masterBizName,
+                                       std::function<bool(std::string &)> masterAddressResolver)
     : _navi(navi)
     , _clientResource(clientResource)
     , _clientBizName(clientBizName)
     , _masterBizName(masterBizName)
+    , _masterAddressResolver(std::move(masterAddressResolver))
     , _state(std::make_shared<State>())
 {
 }
@@ -81,7 +98,17 @@ void ReplayControlGraph::supervise()
 {
     constexpr auto RETRY_DELAY = std::chrono::seconds(1);
     while (!_state->stopping.load(std::memory_order_acquire)) {
-        auto graph = buildGraph(_clientBizName, _masterBizName);
+        const auto revision = _state->addressRevision.load();
+        const auto interrupted = [this, revision] {
+            return _state->stopping.load() || _state->addressRevision.load() != revision;
+        };
+        std::string masterAddress;
+        if (_masterAddressResolver && !_masterAddressResolver(masterAddress)) {
+            std::unique_lock<std::mutex> lock(_state->mutex);
+            _state->condition.wait_for(lock, RETRY_DELAY, interrupted);
+            continue;
+        }
+        auto graph = buildGraph(_clientBizName, _masterBizName, masterAddress);
         if (!graph) {
             AUTIL_LOG(ERROR, "build replay control graph failed, retrying");
         } else {
@@ -104,11 +131,12 @@ void ReplayControlGraph::supervise()
                 } else {
                     bool eof = false;
                     while (!eof) {
-                        if (_state->stopping.load(std::memory_order_acquire)) {
+                        if (interrupted()) {
                             userResult->abort(navi::EC_ABORT);
+                            break;
                         }
                         navi::NaviUserData data;
-                        if (userResult->nextData(data, eof) && data.data) {
+                        if (userResult->nextData(data, eof) && data.data && !interrupted()) {
                             auto command = std::dynamic_pointer_cast<
                                 ReplayControlCommandData>(data.data);
                             auto historyQuery = std::dynamic_pointer_cast<
@@ -134,9 +162,7 @@ void ReplayControlGraph::supervise()
                             }
                         }
                     }
-                    const bool stopping = _state->stopping.load(
-                        std::memory_order_acquire);
-                    if (!stopping) {
+                    if (!interrupted()) {
                         auto result = userResult->getNaviResult();
                         AUTIL_LOG(WARN,
                                   "replay control graph exited; restarting%s%s",
@@ -144,8 +170,6 @@ void ReplayControlGraph::supervise()
                                   result && result->hasError()
                                       ? result->getErrorMessage().c_str()
                                       : "");
-                    } else {
-                        userResult->abort(navi::EC_ABORT);
                     }
                 }
                 {
@@ -158,11 +182,23 @@ void ReplayControlGraph::supervise()
             break;
         }
         std::unique_lock<std::mutex> lock(_state->mutex);
-        _state->condition.wait_for(lock, RETRY_DELAY, [this] {
-            return _state->stopping.load(std::memory_order_acquire);
-        });
+        _state->condition.wait_for(lock, RETRY_DELAY, interrupted);
     }
     _state->running.store(false, std::memory_order_release);
+    _state->condition.notify_all();
+}
+
+void ReplayControlGraph::reconnect()
+{
+    navi::NaviUserResultPtr result;
+    {
+        std::lock_guard<std::mutex> lock(_state->mutex);
+        ++_state->addressRevision;
+        result = _userResult;
+    }
+    if (result) {
+        result->abort(navi::EC_ABORT);
+    }
     _state->condition.notify_all();
 }
 

@@ -1,6 +1,8 @@
 #include "aios/navi_sched/resource/AgentInstanceR.h"
 #include <autil/TimeUtility.h>
 #include <atomic>
+#include <algorithm>
+#include "aios/navi_sched/data/MasterAddressData.h"
 #include <map>
 #include <iterator>
 #include <mutex>
@@ -8,9 +10,64 @@
 
 namespace navi_sched {
 static std::atomic<uint64_t> AGENT_INSTANCE_SEQUENCE{0};
-namespace {
-std::mutex MASTER_ADDRESSES_MUTEX;
-std::map<std::string, std::vector<std::weak_ptr<const std::string>>> MASTER_ADDRESSES;
+struct AgentMasterAddressState {
+    struct Biz {
+        uint64_t version = 1;
+        std::string address;
+        std::vector<std::weak_ptr<const std::string>> registrations;
+        std::vector<std::weak_ptr<navi::AsyncPipe>> subscribers;
+    };
+    std::mutex mutex;
+    std::map<std::string, Biz> bizs;
+
+    static std::string latest(Biz &biz)
+    {
+        while (!biz.registrations.empty()) {
+            auto registration = biz.registrations.back().lock();
+            if (registration) {
+                return *registration;
+            }
+            biz.registrations.pop_back();
+        }
+        return {};
+    }
+
+    void publish(const std::string &name)
+    {
+        std::vector<navi::AsyncPipePtr> pipes;
+        auto data = std::make_shared<MasterAddressData>();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            auto &biz = bizs[name];
+            auto address = latest(biz);
+            if (address == biz.address) {
+                return;
+            }
+            biz.address = address;
+            data->address = address;
+            data->version = ++biz.version;
+            for (auto it = biz.subscribers.begin(); it != biz.subscribers.end();) {
+                auto pipe = it->lock();
+                if (!pipe) {
+                    it = biz.subscribers.erase(it);
+                } else {
+                    pipes.emplace_back(std::move(pipe));
+                    ++it;
+                }
+            }
+        }
+        for (const auto &pipe : pipes) {
+            if (pipe->setData(data) != navi::EC_NONE) {
+                // A closed graph no longer receives address changes.
+                continue;
+            }
+        }
+    }
+};
+
+AgentInstanceR::AgentInstanceR()
+    : _masterAddresses(std::make_shared<AgentMasterAddressState>())
+{
 }
 
 std::shared_ptr<const std::string> AgentInstanceR::registerMasterAddress(
@@ -19,33 +76,65 @@ std::shared_ptr<const std::string> AgentInstanceR::registerMasterAddress(
     if (masterBizName.empty() || address.empty()) {
         return nullptr;
     }
-    auto registration = std::make_shared<const std::string>(address);
-    std::lock_guard<std::mutex> lock(MASTER_ADDRESSES_MUTEX);
-    auto &addresses = MASTER_ADDRESSES[masterBizName];
-    for (auto it = addresses.begin(); it != addresses.end();) {
-        it = it->expired() ? addresses.erase(it) : std::next(it);
+    auto state = _masterAddresses;
+    std::weak_ptr<AgentMasterAddressState> weakState = state;
+    auto registration = std::shared_ptr<const std::string>(
+        new std::string(address), [weakState, masterBizName](const std::string *value) {
+            delete value;
+            if (auto state = weakState.lock()) {
+                state->publish(masterBizName);
+            }
+        });
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        auto &registrations = state->bizs[masterBizName].registrations;
+        registrations.erase(std::remove_if(registrations.begin(), registrations.end(),
+                                           [](const auto &item) { return item.expired(); }),
+                            registrations.end());
+        registrations.emplace_back(registration);
     }
-    addresses.emplace_back(registration);
+    state->publish(masterBizName);
     return registration;
 }
 
-std::string AgentInstanceR::getMasterAddress(const std::string &masterBizName)
+std::string AgentInstanceR::getMasterAddress(const std::string &masterBizName) const
 {
-    std::lock_guard<std::mutex> lock(MASTER_ADDRESSES_MUTEX);
-    auto it = MASTER_ADDRESSES.find(masterBizName);
-    if (it == MASTER_ADDRESSES.end()) {
-        return {};
+    std::lock_guard<std::mutex> lock(_masterAddresses->mutex);
+    auto it = _masterAddresses->bizs.find(masterBizName);
+    return it == _masterAddresses->bizs.end() ? std::string() : it->second.address;
+}
+
+bool AgentInstanceR::subscribeMasterAddress(const std::string &masterBizName,
+                                            const navi::AsyncPipePtr &pipe)
+{
+    if (masterBizName.empty() || !pipe) {
+        return false;
     }
-    auto &addresses = it->second;
-    while (!addresses.empty()) {
-        auto address = addresses.back().lock();
-        if (address) {
-            return *address;
-        }
-        addresses.pop_back();
+    auto data = std::make_shared<MasterAddressData>();
+    {
+        std::lock_guard<std::mutex> lock(_masterAddresses->mutex);
+        auto &biz = _masterAddresses->bizs[masterBizName];
+        biz.subscribers.emplace_back(pipe);
+        data->version = biz.version;
+        data->address = biz.address;
     }
-    MASTER_ADDRESSES.erase(it);
-    return {};
+    return pipe->setData(data) == navi::EC_NONE;
+}
+
+void AgentInstanceR::unsubscribeMasterAddress(const std::string &masterBizName,
+                                               const navi::AsyncPipePtr &pipe)
+{
+    std::lock_guard<std::mutex> lock(_masterAddresses->mutex);
+    auto it = _masterAddresses->bizs.find(masterBizName);
+    if (it == _masterAddresses->bizs.end()) {
+        return;
+    }
+    auto &subscribers = it->second.subscribers;
+    subscribers.erase(std::remove_if(subscribers.begin(), subscribers.end(),
+                                     [&](const auto &item) {
+                                         auto subscriber = item.lock();
+                                         return !subscriber || subscriber == pipe;
+                                     }), subscribers.end());
 }
 
 const std::string AgentInstanceR::RESOURCE_ID = "navi_sched.agent_instance_r";

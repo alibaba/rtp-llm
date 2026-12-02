@@ -1936,6 +1936,8 @@ void bindNaviSchedData(py::module_ &m)
         .def_readwrite("service", &NaviSchedClientConfig::service)
         .def_readwrite("runtime", &NaviSchedClientConfig::runtime)
         .def_readwrite("master_biz_name", &NaviSchedClientConfig::masterBizName)
+        .def_readwrite("local_agent_biz_name", &NaviSchedClientConfig::localAgentBizName)
+        .def_readwrite("local_agent_address", &NaviSchedClientConfig::localAgentAddress)
         .def_readwrite("enable_sample_collection",
                        &NaviSchedClientConfig::enableSampleCollection)
         .def_readwrite("enable_agent_forward", &NaviSchedClientConfig::enableAgentForward)

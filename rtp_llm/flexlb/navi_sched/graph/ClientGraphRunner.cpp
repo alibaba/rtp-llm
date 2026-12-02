@@ -217,7 +217,8 @@ ClientGraphRunResult ClientGraphRunner::schedule(
 
 ClientGraphRunResult ClientGraphRunner::scheduleDetached(
     const ClientRequestToMasterDataConstPtr &request, const std::string &masterBizName,
-    int64_t timeoutMs, DecisionCallback decisionCallback, bool expectResponseStream)
+    int64_t timeoutMs, DecisionCallback decisionCallback, bool expectResponseStream,
+    const std::string &masterAddress)
 {
     ClientGraphRunResult result;
     if (!_navi || !request || 0 == request->requestId || request->bizName.empty() ||
@@ -228,7 +229,7 @@ ClientGraphRunResult ClientGraphRunner::scheduleDetached(
         return result;
     }
     return runRequest(request, masterBizName, timeoutMs, expectResponseStream,
-                      std::move(decisionCallback));
+                      std::move(decisionCallback), masterAddress);
 }
 
 ClientGraphRunResult ClientGraphRunner::runRequest(

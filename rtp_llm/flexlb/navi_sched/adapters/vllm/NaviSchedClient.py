@@ -1,3 +1,5 @@
+import os
+
 from navi_sched.util import DEFAULT_CLIENT_RUNTIME_NAME
 
 from navi_sched import NaviSchedClient as CoreNaviSchedClient
@@ -43,6 +45,16 @@ class NaviSchedClient:
                     "service_id": config.master_spectrum_service_id,
                     "grpc_port_diff": 1,
                 }
+            local_agent_options = {}
+            agent_port = int(os.environ.get("VLLM_NAVI_SCHED_AGENT_GIG_PORT", "0"))
+            if not 0 <= agent_port <= 65535:
+                raise ValueError("VLLM_NAVI_SCHED_AGENT_GIG_PORT is out of range")
+            if agent_port > 0:
+                local_agent_options = {
+                    "local_agent_biz_name": os.environ.get("VLLM_NAVI_SCHED_BIZ_NAME")
+                    or config.target_biz_name,
+                    "local_agent_address": "127.0.0.1:" + str(agent_port),
+                }
             self._client = CoreNaviSchedClient(
                 config.client_biz_name,
                 config.master_biz_name,
@@ -55,6 +67,7 @@ class NaviSchedClient:
                     make_kmon_tags("client") if kmon_tags is None else kmon_tags
                 ),
                 wait_no_query=False,
+                **local_agent_options,
                 **role_options,
             )
             self._client.init()

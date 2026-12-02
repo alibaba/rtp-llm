@@ -324,6 +324,8 @@ struct NaviSchedClientConfig {
     NaviSchedConfig service;
     NaviSchedRuntimeConfig runtime;
     std::string masterBizName;
+    std::string localAgentBizName;
+    std::string localAgentAddress;
     bool enableSampleCollection = true;
     bool enableAgentForward = false;
     bool expectAgentResponseStream = true;

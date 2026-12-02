@@ -23,6 +23,8 @@ class SearchService;
 namespace navi_sched {
 
 class ClientGraphRunner;
+class ClientMasterAddressR;
+class ClientMasterAddressGraph;
 class FlexlbScheduleGraph;
 class ReplayControlGraph;
 class ClientResponseR;
@@ -78,6 +80,7 @@ private:
         FailureType failureType = FailureType::OTHER;
     };
 
+    std::string getAgentMasterAddress(const std::string &masterBizName) const;
     bool hasDiscoveredMasterBiz(const std::string &masterBizName) const;
     NaviSchedScheduleResult scheduleRequest(
         const std::shared_ptr<const ClientRequestToMasterData> &request,
@@ -117,6 +120,8 @@ private:
 private:
     std::string _defaultMasterBizName;
     NaviSchedRuntimeConfig _clientConfig;
+    std::string _localAgentBizName;
+    std::string _localAgentAddress;
     bool _enableAgentForward = false;
     bool _enableSampleCollection = true;
     std::shared_ptr<ClientResponseR> _responseR;
@@ -132,6 +137,8 @@ private:
     std::mutex _flexlbGraphMutex;
     std::shared_ptr<FlexlbScheduleGraph> _flexlbGraph;
     std::shared_ptr<ReplayControlGraph> _replayControlGraph;
+    std::shared_ptr<ClientMasterAddressR> _masterAddressR;
+    std::shared_ptr<ClientMasterAddressGraph> _masterAddressGraph;
     mutable std::mutex _masterSearchServiceMutex;
     std::shared_ptr<multi_call::SearchService> _masterSearchService;
     mutable std::mutex _replayRequestsMutex;
