@@ -4396,6 +4396,168 @@
       "full_input": true,
       "same_runtime_args": true
     },
-    "interpretation": "Timeout classification covers the returned row errors. Separate worker log events can include non-fatal cache discovery or cleanup failures. Requested worker count is not observed concurrency."
+    "interpretation": "Timeout classification covers the returned row errors. Separate worker log events can include non-fatal cache discovery or cleanup failures. Requested worker count is not observed concurrency.",
+    "video_geometry": {
+      "sampling": "All successful receipts with positive logical checkpoint bytes in the finished 10021-row H3 evaluation. Each output MP4 was matched on scoped receipt path and exact object length. Track geometry and duration were decoded from the movie header with PyAV. Three evenly spaced source records were independently checked against the entire MP4 SHA-256 and decoded again.",
+      "sample": 605,
+      "distinct_dimensions": 17,
+      "duration_s_range": [
+        5.24,
+        14.92
+      ],
+      "geometry_groups": 471,
+      "matched_1344x768_by_duration": {
+        "[5,8)": {
+          "n": 69,
+          "checkpoint_MiB": {
+            "min": 232.44,
+            "p50": 295.285,
+            "p95": 306.36,
+            "max": 314.481
+          },
+          "mp4_MiB": {
+            "min": 2.446,
+            "p50": 3.834,
+            "p95": 5.079,
+            "max": 5.849
+          },
+          "ratio": {
+            "min": 49.193,
+            "p50": 73.673,
+            "p95": 95.585,
+            "max": 120.706
+          }
+        },
+        "[8,10)": {
+          "n": 78,
+          "checkpoint_MiB": {
+            "min": 337.782,
+            "p50": 369.205,
+            "p95": 400.65,
+            "max": 400.654
+          },
+          "mp4_MiB": {
+            "min": 3.468,
+            "p50": 5.471,
+            "p95": 6.877,
+            "max": 7.184
+          },
+          "ratio": {
+            "min": 51.579,
+            "p50": 67.1,
+            "p95": 91.201,
+            "max": 106.471
+          }
+        },
+        "[10,12)": {
+          "n": 113,
+          "checkpoint_MiB": {
+            "min": 400.651,
+            "p50": 443.165,
+            "p95": 474.61,
+            "max": 474.615
+          },
+          "mp4_MiB": {
+            "min": 4.878,
+            "p50": 6.581,
+            "p95": 8.277,
+            "max": 9.664
+          },
+          "ratio": {
+            "min": 41.459,
+            "p50": 66.983,
+            "p95": 83.831,
+            "max": 94.577
+          }
+        },
+        "[12,15)": {
+          "n": 182,
+          "checkpoint_MiB": {
+            "min": 462.77,
+            "p50": 475.068,
+            "p95": 505.989,
+            "max": 505.994
+          },
+          "mp4_MiB": {
+            "min": 4.45,
+            "p50": 7.6,
+            "p95": 9.548,
+            "max": 10.857
+          },
+          "ratio": {
+            "min": 45.768,
+            "p50": 62.751,
+            "p95": 83.638,
+            "max": 104.0
+          }
+        }
+      },
+      "matched_10_to_12s_by_area": {
+        "[0,900000)": {
+          "n": 1,
+          "checkpoint_MiB": {
+            "min": 322.06,
+            "p50": 322.06,
+            "p95": 322.06,
+            "max": 322.06
+          },
+          "mp4_MiB": {
+            "min": 4.749,
+            "p50": 4.749,
+            "p95": 4.749,
+            "max": 4.749
+          },
+          "ratio": {
+            "min": 67.81,
+            "p50": 67.81,
+            "p95": 67.81,
+            "max": 67.81
+          }
+        },
+        "[900000,1020000)": {
+          "n": 8,
+          "checkpoint_MiB": {
+            "min": 403.543,
+            "p50": 435.178,
+            "p95": 466.479,
+            "max": 466.479
+          },
+          "mp4_MiB": {
+            "min": 5.555,
+            "p50": 6.689,
+            "p95": 7.503,
+            "max": 7.503
+          },
+          "ratio": {
+            "min": 58.003,
+            "p50": 66.55,
+            "p95": 78.417,
+            "max": 78.417
+          }
+        },
+        "[1020000,1100000)": {
+          "n": 140,
+          "checkpoint_MiB": {
+            "min": 400.648,
+            "p50": 443.165,
+            "p95": 474.61,
+            "max": 476.413
+          },
+          "mp4_MiB": {
+            "min": 4.878,
+            "p50": 6.546,
+            "p95": 8.144,
+            "max": 9.664
+          },
+          "ratio": {
+            "min": 41.459,
+            "p50": 67.312,
+            "p95": 83.831,
+            "max": 94.577
+          }
+        }
+      },
+      "comparison_scope": "605 completed cases with positive reported checkpoint bytes. Most frames were near one megapixel. The 10 to 12 second group below 0.9 MP has a single case. These measurements describe this job and do not isolate a causal resolution effect or extrapolate to hour-long output videos."
+    }
   }
 }
