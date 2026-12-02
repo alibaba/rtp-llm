@@ -790,6 +790,7 @@ public:
     void              runDSparkSpecLogitsScenario(std::optional<int64_t> bounded_budget);
     void              runMainThreadWaitScenario(int gamma, bool with_processor, bool bookkeeping_already_done = false);
     void              runDSparkPackedCommitScenario(bool adaptive);
+    void              runPackedDSparkDecodeCases(const std::vector<std::pair<bool, int64_t>>& cases);
     GenerateStreamPtr createContextStream(const ModelConfig&     model_config,
                                           const RuntimeConfig&   runtime_config,
                                           const ResourceContext& resource_context,
@@ -3870,6 +3871,83 @@ TEST_F(MtpExecutorTest, DecodeEndpointSkipsFakeAndUnsampledRoundsBeforeWaitingOn
     });
 }
 
+TEST_F(MtpExecutorTest, PureFakeDecodeSkipsPublicationAdmissionAndStillDrainsOnError) {
+    autil::EnvGuard enabled("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    test::withDecodePublicationStartup([&] {
+        runPackedDSparkDecodeCases({{true, 1}});
+        MtpExecutorTestConfig config;
+        config.role_type                      = RoleType::DECODE;
+        config.sp_type                        = SP_TYPE_DSPARK;
+        config.dspark_mask_token_id           = 0;
+        auto  components                      = createMtpExecutorComponents(config);
+        auto& executor                        = *components.executor;
+        auto  resources                       = components.resource_context;
+        resources.cache_manager               = executor.cache_manager_;
+        executor.v41_async_cache_reservation_ = true;
+        auto* draft                           = components.fake_draft_model.get();
+        draft->setSkipInputCheck(true);
+        setupFakeModels(&executor,
+                        std::move(components.fake_target_model),
+                        std::move(components.fake_draft_model),
+                        std::move(components.fake_fast_topk_sampler),
+                        std::move(components.fake_speculative_sampler),
+                        std::move(components.fake_sampler),
+                        std::move(components.fake_draft_prefill_model));
+
+        for (bool mixed : {false, true}) {
+            SCOPED_TRACE(mixed ? "mixed real and fake" : "pure fake");
+            auto                         fake = MtpExecutor::createMinFakeDecodeStream(config.gen_num_per_cycle,
+                                                               components.model_config,
+                                                               components.runtime_config,
+                                                               resources,
+                                                               components.model_config.vocab_size,
+                                                               true);
+            std::list<GenerateStreamPtr> streams{fake};
+            ASSERT_TRUE(fake->isActiveFakeDecodeStream());
+            if (mixed) {
+                streams.push_back(createDecodeStream(components.model_config,
+                                                     components.runtime_config,
+                                                     resources,
+                                                     {0, 1},
+                                                     {torch::tensor({{2}}, torch::kInt32), 1, -1, {}, {}}));
+            }
+            bool entered_forward = false;
+            draft->setForwardObserver([&] {
+                entered_forward = true;
+                for (const auto& stream : streams) {
+                    EXPECT_EQ(stream->async_bookkeeping_->submissions.load(), mixed ? 1u : 0u);
+                }
+                if (!mixed) {
+                    // A failed preparer leaves completion unknown. Unwinding the
+                    // fake round must still join it and retain its tensor owner.
+                    executor.spec_logits_verify_async_runner_.launch(
+                        [] { throw std::runtime_error("prepare failed"); });
+                }
+                throw std::runtime_error("proposal failed");
+            });
+            EXPECT_THROW(executor.process(streams), std::runtime_error);
+            ASSERT_TRUE(entered_forward);
+            EXPECT_NO_THROW(executor.spec_logits_verify_async_runner_.sync(cuda_graph::graphGetCurrentStream()));
+            for (const auto& stream : streams) {
+                EXPECT_EQ(stream->async_bookkeeping_->submissions.load(), 0u);
+            }
+            if (!mixed) {
+                std::weak_ptr<GenerateStream> retained = fake;
+                streams.clear();
+                fake.reset();
+                auto owner = retained.lock();
+                ASSERT_TRUE(owner);
+                EXPECT_EQ(owner->unknown_decode_publication_.get(), owner.get());
+                EXPECT_FALSE(owner->isActiveFakeDecodeStream());
+                MtpMetricsCollector metrics;
+                EXPECT_TRUE(executor.decodeStep({owner}, metrics).ok());
+                EXPECT_EQ(draft->forwardCount(), 1u);
+                owner->unknown_decode_publication_.reset();  // The injected failure submitted no GPU writer.
+            }
+        }
+    });
+}
+
 TEST_F(MtpExecutorTest, DecodeEndpointCapturePinsPendingPagesWithoutWaitingForFinalWriter) {
     autil::EnvGuard enabled("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
     test::withDecodePublicationStartup([&] {
@@ -5389,10 +5467,9 @@ TEST_F(MtpExecutorTest, testDSparkFakeDecodeStartsWithoutProposalState) {
     EXPECT_EQ((std::vector<int32_t>{1, 1, 0}), stream->speculativeAcceptedTokensPerPos());
 }
 
-TEST_F(MtpExecutorTest, testDSparkPackedFakeTargetAndCommitKeepRowsAndSeededRealKeepsBoundedRows) {
+void MtpExecutorTest::runPackedDSparkDecodeCases(const std::vector<std::pair<bool, int64_t>>& cases) {
     constexpr int64_t gamma = 5, vocab = 4, aux_width = 6;
-    for (const auto& scenario : std::vector<std::pair<bool, int64_t>>{
-             {true, 0}, {true, 1}, {true, 3}, {true, gamma}, {false, 1}, {false, 3}}) {
+    for (const auto& scenario : cases) {
         const bool    fake   = scenario.first;
         const int64_t budget = scenario.second;
         SCOPED_TRACE(::testing::Message() << "fake=" << fake << " budget=" << budget);
@@ -5510,6 +5587,9 @@ TEST_F(MtpExecutorTest, testDSparkPackedFakeTargetAndCommitKeepRowsAndSeededReal
         auto* commit_model = components.fake_draft_prefill_model.get();
         auto* sampler      = components.fake_sampler.get();
         auto* verifier     = components.fake_speculative_sampler.get();
+        if (fake) {
+            target_model->setForwardObserver([&] { EXPECT_EQ(stream->async_bookkeeping_->submissions.load(), 0u); });
+        }
         setupFakeModels(&executor,
                         std::move(components.fake_target_model),
                         std::move(components.fake_draft_model),
@@ -5526,6 +5606,7 @@ TEST_F(MtpExecutorTest, testDSparkPackedFakeTargetAndCommitKeepRowsAndSeededReal
         EXPECT_EQ(sampler->forwardCount(), fake ? 0u : 1u);
         EXPECT_EQ(verifier->forwardCount(), fake ? 0u : 1u);
         if (fake) {
+            EXPECT_EQ(stream->async_bookkeeping_->submissions.load(), 0u);
             const auto after = stream->getMtpAsyncDeviceState();
             EXPECT_EQ(after.epoch, initial_state.epoch);
             checkTensorEqual(after.next_seq_len_gpu, initial_state.next_seq_len_gpu);
@@ -5536,6 +5617,10 @@ TEST_F(MtpExecutorTest, testDSparkPackedFakeTargetAndCommitKeepRowsAndSeededReal
             EXPECT_EQ(stream->getCompleteTokenIds()->completeTokenIdsVec(0), (std::vector<int>{0, 1, 2, 3}));
         }
     }
+}
+
+TEST_F(MtpExecutorTest, testDSparkPackedFakeTargetAndCommitKeepRowsAndSeededRealKeepsBoundedRows) {
+    runPackedDSparkDecodeCases({{true, 0}, {true, 1}, {true, 3}, {true, 5}, {false, 1}, {false, 3}});
 }
 
 TEST_F(MtpExecutorTest, testDSparkPackedFakeBudgetRequiresPureFakeDecodeAndIgnoresConfidence) {
