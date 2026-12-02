@@ -1,9 +1,13 @@
 """Adapt a validated PLE transaction stage to tensor preparation."""
 
+from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import PLE_NGRAM_CTX_TAG, PLE_STATE_TAG
 from rtp_llm.models_py.kernels.cuda.qwen4_ple.commit_prepare import (
     commit_pair_values as _commit_pair_values,
     prepare_boundary_metadata as _prepare_boundary_metadata,
     prepare_commit_values as _prepare_commit_values,
+)
+from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_cache_views import (
+    PLECacheViews,
 )
 
 
@@ -22,12 +26,8 @@ def prepare_commit_values(stage, accepted, state_blocks, ctx_blocks):
 
 
 def prepare_boundary_metadata(stage, accepted, state_blocks, ctx_blocks, offset):
-    state_table = getattr(stage.state_inputs, "kv_cache_block_id_device", None)
-    if state_table is None:
-        state_table = getattr(stage.state_inputs, "kv_cache_block_id", None)
-    ctx_table = getattr(stage.ctx_inputs, "kv_cache_block_id_device", None)
-    if ctx_table is None:
-        ctx_table = getattr(stage.ctx_inputs, "kv_cache_block_id", None)
+    state_table = PLECacheViews._resolve_block_table(stage.state_inputs, PLE_STATE_TAG)
+    ctx_table = PLECacheViews._resolve_block_table(stage.ctx_inputs, PLE_NGRAM_CTX_TAG)
     return _prepare_boundary_metadata(
         stage.prefixes,
         accepted,

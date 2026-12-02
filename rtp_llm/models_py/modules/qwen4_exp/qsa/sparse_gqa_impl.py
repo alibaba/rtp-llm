@@ -372,8 +372,9 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             offset = self.rope_kvcache_impl.prepare_kv_cache_offset(attn_inputs)
         else:
             # Decode also refreshes its stable sequence-length buffer on device when supported.
-            if getattr(
-                self.rope_kvcache_impl, "supports_device_plus_1_refresh", False
+            if (
+                isinstance(self.rope_kvcache_impl, FusedRopeKVCacheDecodeOp)
+                and self.rope_kvcache_impl.supports_device_plus_1_refresh
             ):
                 offset = self.rope_kvcache_impl.prepare(
                     attn_inputs, forbid_reallocation=True, use_device_plus_1=True

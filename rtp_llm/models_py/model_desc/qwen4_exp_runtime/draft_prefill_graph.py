@@ -163,15 +163,14 @@ class DraftPrefillGraphReplay(Mapping):
             raise RuntimeError("QSA draft graph transported position capacity changed")
         n_pos = len(positions)
         pos_key = (n_pos, transported.dtype, transported.is_cuda)
-        pos_host = self._host_pos_cache.get(pos_key)
-        if pos_host is None:
-            pos_host = torch.empty(
+        if pos_key not in self._host_pos_cache:
+            self._host_pos_cache[pos_key] = torch.empty(
                 n_pos,
                 dtype=transported.dtype,
                 device="cpu",
                 pin_memory=transported.is_cuda,
             )
-            self._host_pos_cache[pos_key] = pos_host
+        pos_host = self._host_pos_cache[pos_key]
         if n_pos:
             pos_np = np.asarray(positions, dtype=pos_host.numpy().dtype)
             pos_host.numpy()[:] = pos_np
@@ -184,15 +183,14 @@ class DraftPrefillGraphReplay(Mapping):
             transported.dtype,
             transported.is_cuda,
         )
-        canonical_host = self._host_canonical_cache.get(can_key)
-        if canonical_host is None:
-            canonical_host = torch.empty(
+        if can_key not in self._host_canonical_cache:
+            self._host_canonical_cache[can_key] = torch.empty(
                 (self.token_capacity, self.position_factor),
                 dtype=transported.dtype,
                 device="cpu",
                 pin_memory=transported.is_cuda,
             )
-            self._host_canonical_cache[can_key] = canonical_host
+        canonical_host = self._host_canonical_cache[can_key]
         can_np = canonical_host.numpy()
         if n_pos < self.token_capacity:
             can_np[n_pos:].fill(0)
@@ -201,12 +199,11 @@ class DraftPrefillGraphReplay(Mapping):
 
         if transported.is_cuda:
             dev_pos_key = (n_pos, transported.dtype, transported.device)
-            expected_positions = self._dev_pos_cache.get(dev_pos_key)
-            if expected_positions is None:
-                expected_positions = torch.empty(
+            if dev_pos_key not in self._dev_pos_cache:
+                self._dev_pos_cache[dev_pos_key] = torch.empty(
                     n_pos, dtype=transported.dtype, device=transported.device
                 )
-                self._dev_pos_cache[dev_pos_key] = expected_positions
+            expected_positions = self._dev_pos_cache[dev_pos_key]
             if n_pos:
                 expected_positions.copy_(pos_host, non_blocking=True)
         else:
@@ -279,12 +276,11 @@ class DraftPrefillGraphReplay(Mapping):
             ]
             invalid_positions = (actual != expected_positions.unsqueeze(1)).any()
             cu_key = (len(expected), cu.dtype, cu.is_cuda)
-            cu_host = self._host_cu_cache.get(cu_key)
-            if cu_host is None:
-                cu_host = torch.empty(
+            if cu_key not in self._host_cu_cache:
+                self._host_cu_cache[cu_key] = torch.empty(
                     len(expected), dtype=cu.dtype, device="cpu", pin_memory=cu.is_cuda
                 )
-                self._host_cu_cache[cu_key] = cu_host
+            cu_host = self._host_cu_cache[cu_key]
             cu_host.numpy()[:] = np.asarray(expected, dtype=cu_host.numpy().dtype)
             expected_cu = (
                 cu_host.to(device=cu.device, non_blocking=True) if cu.is_cuda else cu_host

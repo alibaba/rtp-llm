@@ -20,11 +20,9 @@ _COUNTERS_CACHE = {}
 
 def get_persistent_counters(device: torch.device) -> torch.Tensor:
     """Return per-device zeroed 3-int barrier counters (pre-allocated before capture)."""
-    buf = _COUNTERS_CACHE.get(device)
-    if buf is None:
-        buf = torch.zeros(3, dtype=torch.int32, device=device)
-        _COUNTERS_CACHE[device] = buf
-    return buf
+    if device not in _COUNTERS_CACHE:
+        _COUNTERS_CACHE[device] = torch.zeros(3, dtype=torch.int32, device=device)
+    return _COUNTERS_CACHE[device]
 
 
 @triton.jit
