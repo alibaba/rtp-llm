@@ -84,6 +84,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             else FusedRopeKVCacheDecodeOp
         )
         self.rope_kvcache_impl = rope_writer_cls(attn_configs)
+        if not self.is_prefill:
+            self.rope_kvcache_impl.use_device_plus_1 = True
         self.rope_params = self.rope_kvcache_impl.prepare(attn_inputs)
         self.write_cache_store_impl = common.create_write_cache_store_impl(attn_inputs)
 
@@ -373,7 +375,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         else:
             # Decode also refreshes its stable sequence-length buffer on device.
             offset = self.rope_kvcache_impl.prepare(
-                attn_inputs, forbid_reallocation=True, use_device_plus_1=True
+                attn_inputs, forbid_reallocation=True
             ).kv_cache_offset
         captured_offset = self.rope_params.kv_cache_offset
         if (

@@ -267,6 +267,7 @@ class FusedRopeKVCacheDecodeOp:
         self.attn_configs = attn_configs
         self._dummy_scale: Optional[torch.Tensor] = None
         self._sequence_lengths_device: Optional[torch.Tensor] = None
+        self.use_device_plus_1: bool = False
 
     def _get_kv_scale(self, kv_cache: LayerKVCache) -> Optional[torch.Tensor]:
         # FP8 KV cache uses direct cast (no dynamic scaling), so the kernel always writes
@@ -295,7 +296,6 @@ class FusedRopeKVCacheDecodeOp:
         device: Optional[torch.device] = None,
         *,
         forbid_reallocation: bool = False,
-        use_device_plus_1: bool = False,
     ) -> torch.Tensor:
         """Refresh the stable CUDA buffer consumed by decode RoPE.
 
@@ -309,7 +309,7 @@ class FusedRopeKVCacheDecodeOp:
         as the subsequent graph replay.
         """
         if (
-            use_device_plus_1
+            self.use_device_plus_1
             and forbid_reallocation
             and attn_inputs.is_cuda_graph
             and self._sequence_lengths_device is not None
@@ -466,7 +466,6 @@ class FusedRopeKVCacheDecodeOp:
         attn_inputs: PyAttentionInputs,
         *,
         forbid_reallocation: bool = False,
-        use_device_plus_1: bool = False,
     ) -> FusedRopeAttnParams:
         assert (
             attn_inputs.kv_cache_kernel_block_id_device is not None
@@ -481,7 +480,6 @@ class FusedRopeKVCacheDecodeOp:
                 attn_inputs,
                 kv_cache_offset.device,
                 forbid_reallocation=forbid_reallocation,
-                use_device_plus_1=use_device_plus_1,
             )
         else:
             # The params object is retained by attention implementations even
