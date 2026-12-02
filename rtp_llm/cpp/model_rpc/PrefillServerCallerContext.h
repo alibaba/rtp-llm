@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 
@@ -43,6 +44,8 @@ public:
 
     // Kick off an initial CQ poll without creating a per-request background thread.
     void startPolling();
+
+    std::optional<PrefillMultimodalPromptPB> takeMultimodalPrompt();
 
     // Check if complete
     bool done() {
@@ -109,6 +112,8 @@ private:
     // Request/Response
     ErrorInfo         error_info_;
     FirstError        first_error_;
+    std::optional<PrefillMultimodalPromptPB> multimodal_prompt_;
+    bool                                     multimodal_prompt_received_ = false;
 
     // State
     bool              finished_          = false;

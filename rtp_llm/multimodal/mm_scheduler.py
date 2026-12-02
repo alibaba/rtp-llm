@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Callable, List, Optional
 import torch
 import torch.profiler
 
+from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.config.py_config_modules import VitConfig
 from rtp_llm.metrics import kmonitor
 from rtp_llm.metrics.kmonitor_metric_reporter import AccMetrics, GaugeMetrics
@@ -519,7 +520,10 @@ class MMScheduler:
         request.next_chunk_index = 1
 
     def submit_and_wait(
-        self, work_items: List[MMWorkItem], deadline: Optional[float] = None
+        self,
+        work_items: List[MMWorkItem],
+        deadline: Optional[float] = None,
+        is_cancelled: Optional[Callable[[], bool]] = None,
     ) -> None:
         req = _EmbeddingRequest(work_items)
         self._build_chunks(req)
@@ -547,6 +551,10 @@ class MMScheduler:
         with self._lock:
             if self._stopped.is_set():
                 raise RuntimeError("MMScheduler is closed, request rejected")
+            if is_cancelled and is_cancelled():
+                raise FtRuntimeException(
+                    ExceptionType.CANCELLED, "ViT request cancelled"
+                )
             if self._waiting.qsize() >= self._max_queue_size:
                 kmonitor.report(AccMetrics.VIT_EMBEDDING_OVERLOAD_QPS_METRIC, 1)
                 raise MMSchedulerOverloadError(
@@ -557,7 +565,27 @@ class MMScheduler:
         try:
             # Blocks until the executor resolves the future; re-raises the
             # per-request lightweight wrapper on failure.
-            req.future.result(timeout=timeout_s)
+            if is_cancelled is None:
+                req.future.result(timeout=timeout_s)
+            else:
+                wait_deadline = time.monotonic() + timeout_s
+                while True:
+                    if is_cancelled():
+                        req.cancelled.set()
+                        req.future.cancel()
+                        raise FtRuntimeException(
+                            ExceptionType.CANCELLED, "ViT request cancelled"
+                        )
+                    remaining = wait_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise FutureTimeoutError()
+                    try:
+                        req.future.result(timeout=min(remaining, 0.025))
+                        break
+                    except FutureTimeoutError:
+                        if req.future.done():
+                            req.future.result()
+                            break
         except MMSchedulerExecutionError:
             # Future.result() adds this frame to the stored exception traceback.
             # Detach request inputs so retaining the public exception cannot retain

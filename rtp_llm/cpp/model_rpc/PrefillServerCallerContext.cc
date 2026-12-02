@@ -111,9 +111,15 @@ void PrefillServerCallerContext::startPolling() {
     checkDone();
 }
 
+std::optional<PrefillMultimodalPromptPB> PrefillServerCallerContext::takeMultimodalPrompt() {
+    std::unique_lock<std::shared_mutex> lock(state_mutex_);
+    auto                                prompt = std::move(multimodal_prompt_);
+    multimodal_prompt_.reset();
+    return prompt;
+}
+
 void PrefillServerCallerContext::handleReadChunkLocked(const GenerateOutputsPB& response) {
     auto async_state = async_state_;
-    response_received_ = true;
     if (response.has_error_info() && response.error_info().error_code() != ErrorCodePB::NONE_ERROR) {
         error_info_ = ErrorInfo(
             transRPCErrorCode(response.error_info().error_code()),
@@ -123,26 +129,33 @@ void PrefillServerCallerContext::handleReadChunkLocked(const GenerateOutputsPB& 
                 + " request_id=" + (async_state ? std::to_string(async_state->request.request_id()) : "unavailable")
                 + " key=" + unique_key_
                 + " wire_code=" + std::to_string(static_cast<int>(response.error_info().error_code())) + "]");
-        first_error_.record(error_info_);
-        if (async_state) {
-            async_state->status = grpc::Status(grpc::StatusCode::INTERNAL, error_info_.ToString());
+    } else if (response.has_prefill_multimodal_prompt()) {
+        if (async_state->request.return_prefill_multimodal_prompt() && !multimodal_prompt_received_
+            && !response_received_ && !response.has_flatten_output()
+            && response.request_id() == async_state->request.request_id()) {
+            multimodal_prompt_          = response.prefill_multimodal_prompt();
+            multimodal_prompt_received_ = true;
+            return;
         }
-        if (!cancel_requested_) {
-            cancel_requested_ = true;
-        }
-        if (async_state && async_state->client_context) {
-            async_state->client_context->TryCancel();
-        }
-        if (!finish_started_ && async_state && async_state->reader) {
-            async_state->reader->Finish(&async_state->status, reinterpret_cast<void*>(2));
-            finish_started_ = true;
-        }
-        RTP_LLM_LOG_WARNING(
-            "PrefillServerCallerContext::checkDone: prefill response error, unique_key: %s, error_code: %s, error_message: %s",
-            unique_key_.c_str(),
-            ErrorCodeToString(transRPCErrorCode(response.error_info().error_code())).c_str(),
-            response.error_info().error_message().c_str());
+        error_info_ = {ErrorCode::MM_WRONG_FORMAT_ERROR, "unexpected Prefill multimodal prompt frame"};
+    } else if (async_state->request.return_prefill_multimodal_prompt() && !multimodal_prompt_received_) {
+        error_info_ = {ErrorCode::MM_WRONG_FORMAT_ERROR, "Prefill output preceded the multimodal prompt"};
+    } else {
+        response_received_ = true;
+        return;
     }
+    first_error_.record(error_info_);
+    async_state->status = grpc::Status(grpc::StatusCode::INTERNAL, error_info_.ToString());
+    cancel_requested_   = true;
+    if (async_state->client_context) {
+        async_state->client_context->TryCancel();
+    }
+    if (!finish_started_ && async_state->reader) {
+        async_state->reader->Finish(&async_state->status, reinterpret_cast<void*>(2));
+        finish_started_ = true;
+    }
+    RTP_LLM_LOG_WARNING(
+        "Prefill response error, unique_key: %s, error: %s", unique_key_.c_str(), error_info_.ToString().c_str());
 }
 
 void PrefillServerCallerContext::checkDone() {

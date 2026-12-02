@@ -39,14 +39,15 @@ class LanguageCppEngine(BaseEngine):
             engine_config.parallelism_config.pp_size <= 1
             or engine_config.parallelism_config.pp_rank == 0
         )
+        role = engine_config.pd_sep_config.role_type
         if (
             self.model.is_multimodal()
             and self.model.vit_config.vit_separation
             == VitSeparation.VIT_SEPARATION_LOCAL
             and engine_config.parallelism_config.tp_rank == 0
             and is_pp_stage_root
-            and engine_config.pd_sep_config.role_type
-            in (RoleType.PREFILL, RoleType.DECODE, RoleType.PDFUSION)
+            and role in (RoleType.PREFILL, RoleType.DECODE, RoleType.PDFUSION)
+            and not (role == RoleType.DECODE and self.config.model_type == "qwen4_exp")
         ):
             self.mm_process_engine = (
                 MultimodalMixinFactory.create_multimodal_process_engine(

@@ -79,6 +79,7 @@ public:
         kErrorChunkThenWaitForCancel,
         kReturnErrorWithoutChunk,
         kCaptureForwardedRequest,
+        kMultimodalPrompt,
     };
 
 public:
@@ -191,7 +192,16 @@ public:
             return grpc::Status::OK;
         }
 
-        if (mode_ == Mode::kCaptureForwardedRequest) {
+        if (mode_ == Mode::kMultimodalPrompt) {
+            GenerateOutputsPB frame;
+            frame.set_request_id(request->request_id());
+            frame.mutable_prefill_multimodal_prompt()->set_handoff_key(request->generate_config().unique_key());
+            frame.mutable_prefill_multimodal_prompt()->add_token_ids(17);
+            if (!writer->Write(frame)) {
+                return grpc::Status(grpc::StatusCode::CANCELLED, "prompt frame was not delivered");
+            }
+        }
+        if (mode_ == Mode::kCaptureForwardedRequest || mode_ == Mode::kMultimodalPrompt) {
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 captured_request_.CopyFrom(*request);
@@ -425,6 +435,32 @@ TEST_F(PrefillServerCallerTest, AsyncClientTracePropagatesAndWaitsForRpcTerminal
     }
     EXPECT_EQ(calls, 3u);
     EXPECT_EQ(errors, 2u);
+}
+
+TEST_F(PrefillServerCallerTest, LocalVitPromptMustPrecedePrefillOutput) {
+    using Mode = FakePrefillRpcService::Mode;
+    for (auto mode : {Mode::kMultimodalPrompt, Mode::kCaptureForwardedRequest}) {
+        FakePrefillRpcServer server(std::make_unique<FakePrefillRpcService>(mode));
+        ASSERT_TRUE(server.start());
+        auto request = makeSyncRequest(server, 42, 5000);
+        request.set_return_prefill_multimodal_prompt(true);
+        auto result =
+            caller_.callPrefill(&request, "127.0.0.1", server.port(), "qwen4-prompt", currentTimeMs() + 5000, {});
+        ASSERT_TRUE(result.ok());
+        auto context = result.value();
+        ASSERT_TRUE(waitDone(context));
+        auto prompt = context->takeMultimodalPrompt();
+        if (mode == Mode::kMultimodalPrompt) {
+            ASSERT_TRUE(prompt);
+            EXPECT_EQ(prompt->handoff_key(), "qwen4-prompt");
+            EXPECT_EQ(prompt->token_ids(0), 17);
+            EXPECT_FALSE(context->takeMultimodalPrompt());
+            EXPECT_TRUE(context->success());
+        } else {
+            EXPECT_FALSE(prompt);
+            EXPECT_EQ(context->errorInfo().code(), ErrorCode::MM_WRONG_FORMAT_ERROR);
+        }
+    }
 }
 
 TEST_F(PrefillServerCallerTest, ErrorChunkPreservesFailureAndSettlesRpc) {

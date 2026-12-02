@@ -116,6 +116,17 @@ bool p2pLoadSafeToRelease(const std::shared_ptr<AsyncContext>& context) {
 }
 
 void applyP2PSideChannel(const P2PSideChannelPayload& payload, GenerateStream* stream) {
+    const bool needs_multimodal_positions = stream->generateInput()->prefill_owned_multimodal_prompt;
+    if (needs_multimodal_positions && payload.position_ids.size() != 3 * static_cast<size_t>(stream->inputLength())) {
+        stream->reportErrorWithoutLock(ErrorCode::P2P_CONNECTOR_LOAD_FROM_PREFILL_FAILED,
+                                       "missing or malformed Qwen4Exp multimodal prompt positions");
+        return;
+    }
+    if (!payload.position_ids.empty()) {
+        stream->setContextPositionIds(
+            torch::tensor(payload.position_ids, torch::dtype(torch::kInt32).device(torch::kCPU)));
+    }
+
 #if defined(USING_CUDA)
     auto generator = stream->getGenerator();
     if (stream->generateConfig()->random_seed.has_value() || payload.has_rng_state) {
@@ -241,11 +252,6 @@ void applyP2PSideChannel(const P2PSideChannelPayload& payload, GenerateStream* s
             output->tensors_holder.emplace_back(std::move(hidden));
             stream->setSPOutputBuffer(output);
         }
-    }
-
-    if (!payload.position_ids.empty()) {
-        stream->setContextPositionIds(
-            torch::tensor(payload.position_ids, torch::dtype(torch::kInt32).device(torch::kCPU)));
     }
 }
 

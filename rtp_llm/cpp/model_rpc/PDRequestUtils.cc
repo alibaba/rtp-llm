@@ -84,6 +84,41 @@ ErrorInfo validatePDHandoff(const GenerateInputPB& request) {
     return ErrorInfo::OkStatus();
 }
 
+ErrorInfo serializePrefillMultimodalPrompt(const GenerateInput& input, PrefillMultimodalPromptPB& prompt) {
+    if (!input.multimodal_features || input.multimodal_features->empty() || !input.mm_locs
+        || input.mm_locs->numel() != static_cast<int64_t>(input.multimodal_features->size())) {
+        return {ErrorCode::MM_PROCESS_ERROR, "Prefill did not produce a multimodal prompt"};
+    }
+    prompt.set_handoff_key(input.generate_config->unique_key);
+    const auto* ids = input.input_ids.data_ptr<int32_t>();
+    prompt.mutable_token_ids()->Reserve(input.input_ids.numel());
+    for (int64_t i = 0; i < input.input_ids.numel(); ++i) {
+        prompt.add_token_ids(ids[i]);
+    }
+    const auto* locs = input.mm_locs->data_ptr<int32_t>();
+    for (size_t i = 0; i < input.multimodal_features->size(); ++i) {
+        auto* span = prompt.mutable_layout()->add_spans();
+        span->set_offset(locs[i]);
+        span->set_length(input.multimodal_features->at(i).size(0));
+    }
+    return ErrorInfo::OkStatus();
+}
+
+ErrorInfo
+applyPrefillMultimodalPrompt(const PrefillMultimodalPromptPB& prompt, int64_t max_seq_len, GenerateInputPB& request) {
+    if (prompt.handoff_key().empty() || prompt.handoff_key() != request.generate_config().unique_key()
+        || prompt.token_ids_size() == 0 || !prompt.has_layout() || prompt.layout().spans().empty()) {
+        return {ErrorCode::MM_WRONG_FORMAT_ERROR, "invalid Prefill multimodal prompt"};
+    }
+    if (prompt.token_ids_size() >= max_seq_len) {
+        return {ErrorCode::MM_LONG_PROMPT_ERROR, "expanded Prefill prompt exceeds Decode sequence length"};
+    }
+    // preprocessForPD validates span bounds after conversion to GenerateInput.
+    request.mutable_token_ids()->CopyFrom(prompt.token_ids());
+    request.mutable_multimodal_token_layout()->CopyFrom(prompt.layout());
+    return ErrorInfo::OkStatus();
+}
+
 ErrorInfo preprocessForPD(std::shared_ptr<GenerateInput>& input,
                           MultimodalProcessor*            processor,
                           bool                            is_mtp_eagle,
@@ -93,8 +128,9 @@ ErrorInfo preprocessForPD(std::shared_ptr<GenerateInput>& input,
     input->generate_config->pd_separation        = true;
     input->generate_config->force_disable_sp_run = !is_mtp_eagle;
     if (role == RoleType::DECODE) {
-        // Remote ViT uses the frontend layout. With LOCAL ViT, both engines
-        // expand the original request independently before using its KV keys.
+        // Consume a layout produced by the Frontend (remote ViT) or the
+        // selected Prefill (Qwen4Exp local ViT). Other local models can
+        // expand the input using their own processor.
         if (input->multimodal_token_layout) {
             const auto& ids   = input->input_ids;
             const auto& spans = input->multimodal_token_layout->spans;
@@ -150,7 +186,8 @@ ErrorInfo preprocessPrefillWithRetry(const GenerateInputPB&                     
     const auto request_deadline_ms = input->request_deadline_ms;
     const auto begin_time_us       = input->begin_time_us;
     const auto retry_start         = std::chrono::steady_clock::now();
-    const auto retries             = std::max<int64_t>(0, config.prefill_retry_times);
+    const auto retries =
+        request.return_prefill_multimodal_prompt() ? 0 : std::max<int64_t>(0, config.prefill_retry_times);
     const auto stopped             = [&]() -> ErrorInfo {
         if (cancellation) {
             auto status = cancellation();

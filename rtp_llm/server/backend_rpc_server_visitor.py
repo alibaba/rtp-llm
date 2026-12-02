@@ -13,6 +13,7 @@ from rtp_llm.config.generate_config import RoleAddr, RoleType
 from rtp_llm.config.model_config import ModelConfig as PyModelConfig
 from rtp_llm.cpp.model_rpc.model_rpc_client import (
     ModelRpcClient,
+    _selected_pd_separation,
     _split_host_port,
     multimodal_cache_keys,
     trans_input,
@@ -122,6 +123,10 @@ class BackendRPCServerVisitor:
             get_v41_cache_key_seed(model_config) if model_config is not None else 0
         )
         self.remote_vit = vit_separation == VitSeparation.VIT_SEPARATION_REMOTE
+        self._local_qwen4_vit = (
+            vit_separation == VitSeparation.VIT_SEPARATION_LOCAL
+            and getattr(model_config, "model_type", None) == "qwen4_exp"
+        )
         self.max_seq_len = max_seq_len
         self.seq_size_per_block = seq_size_per_block
         self.pd_sep_config = pd_sep_config
@@ -1153,11 +1158,6 @@ class BackendRPCServerVisitor:
             except Exception:
                 route_logger.exception("failed to collect frontend cache keys")
 
-        async def route_and_enqueue(attempt_input: GenerateInput):
-            if self.host_service.service_available:
-                await self.route_ips(attempt_input)
-            return self.model_rpc_client.enqueue(attempt_input)
-
         async def stream_with_aux_info():
             attempt = 0
             attempt_input = input
@@ -1181,9 +1181,33 @@ class BackendRPCServerVisitor:
 
             while True:
                 yielded_output = False
+                submitted_local_vit_pd = False
                 stream = None
                 try:
-                    stream = await route_and_enqueue(attempt_input)
+                    if self.host_service.service_available:
+                        await self.route_ips(attempt_input)
+                    if (
+                        getattr(self, "_local_qwen4_vit", False)
+                        and attempt_input.mm_inputs
+                    ):
+                        target = self.model_rpc_client._get_explicit_target(
+                            attempt_input
+                        )
+                        role = (
+                            target.role
+                            if target is not None
+                            else self.pd_sep_config.role_type
+                        )
+                        # Once the RPC starts, an unavailable response cannot prove that
+                        # Prefill did not already run the encoder.
+                        submitted_local_vit_pd = bool(
+                            _selected_pd_separation(
+                                role,
+                                attempt_input.generate_config,
+                                attempt_input.enqueued_by_master,
+                            )
+                        )
+                    stream = self.model_rpc_client.enqueue(attempt_input)
                     try:
                         if is_streaming:
                             async for output in stream:
@@ -1232,6 +1256,7 @@ class BackendRPCServerVisitor:
                         first_exc = e
                     if (
                         yielded_output
+                        or submitted_local_vit_pd
                         or attempt >= self.pd_route_retry_on_unavailable
                         or not self._is_retryable_route_rpc_error(e)
                     ):

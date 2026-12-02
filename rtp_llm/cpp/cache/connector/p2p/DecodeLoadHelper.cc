@@ -8,6 +8,7 @@
 #include "rtp_llm/cpp/model_rpc/RpcErrorCode.h"
 #include <grpc++/grpc++.h>
 #include <chrono>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <utility>
@@ -309,10 +310,10 @@ void DecodeLoadHelper::Result::parseSideChannelPayload(P2PSideChannelPayload& si
         auto it_pos = payload.tensors().find("position_ids");
         if (it_pos != payload.tensors().end() && it_pos->second.has_tensor()) {
             const auto& tensor_pb = it_pos->second.tensor();
-            if (tensor_pb.data_type() == TensorPB::INT32 && !tensor_pb.int32_data().empty()) {
-                const auto* data  = reinterpret_cast<const int32_t*>(tensor_pb.int32_data().data());
-                size_t      count = tensor_pb.int32_data().size() / sizeof(int32_t);
-                side_channel_payload.position_ids.assign(data, data + count);
+            const auto& bytes     = tensor_pb.int32_data();
+            if (tensor_pb.data_type() == TensorPB::INT32 && !bytes.empty() && bytes.size() % sizeof(int32_t) == 0) {
+                side_channel_payload.position_ids.resize(bytes.size() / sizeof(int32_t));
+                std::memcpy(side_channel_payload.position_ids.data(), bytes.data(), bytes.size());
             }
         }
     }

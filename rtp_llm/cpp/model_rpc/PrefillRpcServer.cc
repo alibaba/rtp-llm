@@ -5,6 +5,7 @@
 #include "rtp_llm/cpp/config/ConfigModules.h"
 #include "rtp_llm/cpp/engine_base/Host.h"
 #include "rtp_llm/cpp/multimodal_processor/MultimodalError.h"
+#include "rtp_llm/cpp/multimodal_processor/MMProcessorConfig.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include "rtp_llm/cpp/telemetry/PhaseSpanSynthesizer.h"
 #include <algorithm>
@@ -419,6 +420,15 @@ grpc::Status PrefillRpcServer::GenerateStreamCall(grpc::ServerContext*          
         request_logger_->log(*request);
     }
     const bool pd_separation = checkPDSupport(*request).supported;
+    const bool return_multimodal_prompt = request->return_prefill_multimodal_prompt();
+    if (return_multimodal_prompt
+        && (!pd_separation || request->enqueued_by_master() || request->has_v41_inputs()
+            || request->has_multimodal_token_layout() || request->multimodal_inputs_size() == 0 || !mm_processor_
+            || !usesPrefillOwnedLocalVit(maga_init_params_.model_config_.model_type,
+                                         maga_init_params_.vit_config.vit_separation))) {
+        return serializeErrorMsg(std::to_string(request->request_id()),
+                                 {ErrorCode::INVALID_PARAMS, "invalid local-ViT Prefill prompt request"});
+    }
     if (!pd_separation) {
         RTP_LLM_LOG_INFO("pd separation is disabled, call local rpc server");
         if (!cancel_registry_) {
@@ -547,11 +557,38 @@ grpc::Status PrefillRpcServer::GenerateStreamCall(grpc::ServerContext*          
                 std::to_string(request_id), generate_context.request_info, generate_context.error_info);
             return generate_context.error_status;
         }
+        GenerateOutputsPB prompt_frame;
+        if (return_multimodal_prompt) {
+            input->prefill_owned_multimodal_prompt = true;
+            prompt_frame.set_request_id(request_id);
+            const auto status =
+                serializePrefillMultimodalPrompt(*input, *prompt_frame.mutable_prefill_multimodal_prompt());
+            if (!status.ok()) {
+                generate_context.error_status =
+                    serializeErrorMsg(generate_context.request_key, generate_context.request_info, status);
+                return generate_context.error_status;
+            }
+        }
         phase_start     = currentTimeUs();
         auto stream     = engine_->enqueue(input);
         enqueue_cost_us = currentTimeUs() - phase_start;
         generate_context.setStream(stream);
         cancel_registry_->attach(cancel_handle, stream);
+        if (return_multimodal_prompt && !stream->hasError()) {
+            const auto& staged = *stream->generateInput();
+            const auto* ids    = staged.input_ids.data_ptr<int32_t>();
+            auto*       prefix = prompt_frame.mutable_prefill_multimodal_prompt()->mutable_system_prefix();
+            prefix->Reserve(staged.prefix_length);
+            for (int i = 0; i < staged.prefix_length; ++i) {
+                prefix->Add(ids[i]);
+            }
+            if (!response_writer->Write(prompt_frame)) {
+                stream->reportError(ErrorCode::CANCELLED, "Decode stopped waiting for the Prefill prompt");
+                generate_context.error_status =
+                    grpc::Status(grpc::StatusCode::CANCELLED, "Decode stopped waiting for the Prefill prompt");
+                return generate_context.error_status;
+            }
+        }
 
         // [HANG-DIAG] step 3/4: engine_->enqueue returned (NormalGenerateStream
         // constructed and pushed to FIFOScheduler). If this log is missing, the
@@ -728,7 +765,8 @@ grpc::Status PrefillRpcServer::EnqueueBatch(grpc::ServerContext*         context
                 continue;
             }
             const auto request_id = external_input.input().request_id();
-            if (external_input.input().multimodal_inputs_size() != 0 || external_input.input().has_v41_inputs()
+            if (external_input.input().return_prefill_multimodal_prompt()
+                || external_input.input().multimodal_inputs_size() != 0 || external_input.input().has_v41_inputs()
                 || external_input.input().has_multimodal_token_layout()) {
                 addBatchError(
                     response, request_id, ErrorCode::INVALID_PARAMS, "EnqueueBatch does not support multimodal inputs");

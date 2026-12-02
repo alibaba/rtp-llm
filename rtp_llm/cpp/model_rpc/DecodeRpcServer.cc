@@ -29,6 +29,7 @@
 #include "rtp_llm/cpp/utils/RpcCompletionQueue.h"
 #include "rtp_llm/cpp/model_rpc/RpcErrorCode.h"
 #include "rtp_llm/cpp/model_rpc/PDRequestUtils.h"
+#include "rtp_llm/cpp/multimodal_processor/MMProcessorConfig.h"
 #include "rtp_llm/cpp/model_rpc/QueryConverter.h"
 #include "rtp_llm/cpp/utils/DebugUtils.h"
 #include "rtp_llm/cpp/engine_base/Host.h"
@@ -380,6 +381,8 @@ grpc::Status DecodeRpcServer::BatchGenerateCall(grpc::ServerContext*        cont
     int64_t                     batch_deadline_ms = entry_ms;
     BatchGenerateInputPB        effective;
     for (const auto& item : request->inputs()) {
+        if (item.return_prefill_multimodal_prompt())
+            return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Prefill prompt option is internal to PD");
         const bool multimodal =
             item.multimodal_inputs_size() != 0 || item.has_v41_inputs() || item.has_multimodal_token_layout();
         if (item.request_id() <= 0 || !request_ids.insert(item.request_id()).second)
@@ -720,36 +723,27 @@ grpc::Status DecodeRpcServer::preparePDRequest(const GenerateInputPB&          r
                                                GenerateInputPB&                prefill_request,
                                                std::optional<PrefillPeerInfo>& peer_info,
                                                grpc::ServerContext*            server_context) {
-    input                      = QueryConverter::transQuery(&request);
-    input->request_deadline_ms = deadline_ms;
     const auto support         = checkPDSupport(request);
     if (!support.supported) {
         return serializeErrorMsg(std::to_string(request.request_id()), {ErrorCode::INVALID_PARAMS, support.reason});
     }
-    // Preserve the configured duration on the wire; D keeps its own deadline.
-    input->generate_config->timeout_ms = request.generate_config().timeout_ms();
-    auto status = preprocessForPD(
-        input, mm_processor_.get(), engine_->isMTPEagle(), RoleType::DECODE, server_context, {});
-    if (!status.ok())
-        return serializeErrorMsg(std::to_string(request.request_id()), status);
     prefill_request.CopyFrom(request);
-    prefill_request.mutable_generate_config()->set_timeout_ms(input->generate_config->timeout_ms);
-    if (!request.enqueued_by_master() && !request.has_multimodal_token_layout() && !request.has_v41_inputs()
-        && input->multimodal_features && input->mm_locs) {
-        // Local ViT has already expanded the tokens used to register Decode's KV.
-        // Prefill validates the same spans against its fetched embeddings.
-        const auto* token_ids = input->input_ids.data_ptr<int32_t>();
-        auto* wire_tokens = prefill_request.mutable_token_ids();
-        wire_tokens->Clear();
-        wire_tokens->Reserve(input->input_ids.numel());
-        for (int64_t i = 0; i < input->input_ids.numel(); ++i) {
-            wire_tokens->Add(token_ids[i]);
-        }
-        auto* layout = prefill_request.mutable_multimodal_token_layout();
-        for (size_t i = 0; i < input->multimodal_features->size(); ++i) {
-            auto* span = layout->add_spans();
-            span->set_offset(input->mm_locs->data_ptr<int32_t>()[i]);
-            span->set_length(input->multimodal_features->at(i).size(0));
+    if (!request.return_prefill_multimodal_prompt()) {
+        input                              = QueryConverter::transQuery(&request);
+        input->request_deadline_ms         = deadline_ms;
+        input->generate_config->timeout_ms = request.generate_config().timeout_ms();
+        auto status =
+            preprocessForPD(input, mm_processor_.get(), engine_->isMTPEagle(), RoleType::DECODE, server_context, {});
+        if (!status.ok())
+            return serializeErrorMsg(std::to_string(request.request_id()), status);
+        if (!request.enqueued_by_master() && !request.has_multimodal_token_layout() && !request.has_v41_inputs()
+            && input->multimodal_features && input->mm_locs) {
+            PrefillMultimodalPromptPB prompt;
+            status = serializePrefillMultimodalPrompt(*input, prompt);
+            if (!status.ok())
+                return serializeErrorMsg(std::to_string(request.request_id()), status);
+            prefill_request.mutable_token_ids()->Swap(prompt.mutable_token_ids());
+            prefill_request.mutable_multimodal_token_layout()->Swap(prompt.mutable_layout());
         }
     }
     const auto remaining = deadline_ms - currentTimeMs();
@@ -781,6 +775,10 @@ grpc::Status DecodeRpcServer::GenerateStreamCall(grpc::ServerContext*           
     if (!request) {
         return serializeErrorMsg("unknown", ErrorInfo(ErrorCode::INVALID_PARAMS, "null generate request"));
     }
+    if (request->return_prefill_multimodal_prompt()) {
+        return serializeErrorMsg(std::to_string(request->request_id()),
+                                 {ErrorCode::INVALID_PARAMS, "Prefill prompt option is internal to PD"});
+    }
     AtomicGuard request_guard(onflight_requests_);
     struct PrefillContextGuard {
         std::shared_ptr<PrefillServerCallerContext> context;
@@ -804,7 +802,8 @@ grpc::Status DecodeRpcServer::GenerateStreamCall(grpc::ServerContext*           
         }
     };
 
-    const int64_t request_entry_ms          = currentTimeMs();
+    const int64_t request_entry_us          = currentTimeUs();
+    const int64_t request_entry_ms          = request_entry_us / 1000;
     const auto    configured_timeout_ms     = clampRpcTimeoutMsToInt32(configuredRpcTimeoutMs(
         request->generate_config().timeout_ms(), maga_init_params_.pd_sep_config.max_rpc_timeout_ms));
     const auto    handoff_timeout_ms        = configured_timeout_ms > 0 ? configured_timeout_ms : kDefaultRpcTimeoutMs;
@@ -818,8 +817,17 @@ grpc::Status DecodeRpcServer::GenerateStreamCall(grpc::ServerContext*           
     // Check if pd separation should be used
     // A successful Master batch admission is authoritative: Prefill has
     // already entered the P2P path, so Decode must attach to that handoff.
+    const bool prefill_owns_vit = request->multimodal_inputs_size() > 0
+                                  && usesPrefillOwnedLocalVit(maga_init_params_.model_config_.model_type,
+                                                              maga_init_params_.vit_config.vit_separation);
+    if (prefill_owns_vit
+        && (request->enqueued_by_master() || request->has_v41_inputs() || request->has_multimodal_token_layout())) {
+        return serializeErrorMsg(std::to_string(request->request_id()),
+                                 {ErrorCode::INVALID_PARAMS, "local-ViT Prefill requires the original media prompt"});
+    }
     const bool needs_prefill_multimodal_processing = request->multimodal_inputs_size() > 0 && !request->has_v41_inputs()
-                                                     && !request->has_multimodal_token_layout() && !mm_processor_;
+                                                     && !request->has_multimodal_token_layout() && !mm_processor_
+                                                     && !prefill_owns_vit;
     const bool pd_separation =
         request->enqueued_by_master() || (checkPDSupport(*request).supported && !needs_prefill_multimodal_processing);
     if (pd_separation) {
@@ -832,6 +840,7 @@ grpc::Status DecodeRpcServer::GenerateStreamCall(grpc::ServerContext*           
         }
         request_with_handoff_key = makeDecodeEntranceHandoffRequest(*request, handoff_unique_key);
         request_with_handoff_key.mutable_generate_config()->set_timeout_ms(handoff_timeout_ms);
+        request_with_handoff_key.set_return_prefill_multimodal_prompt(prefill_owns_vit);
         effective_request = &request_with_handoff_key;
     }
     if (!pd_separation) {
@@ -983,6 +992,100 @@ grpc::Status DecodeRpcServer::GenerateStreamCall(grpc::ServerContext*           
             generate_context.error_status = serializeErrorMsg(std::to_string(request_id), generate_context.request_info, generate_context.error_info);
             return generate_context.error_status;
         }
+        std::shared_ptr<PrefillServerCallerContext> prefill_caller_ctx;
+        PrefillContextGuard                         prefill_context_guard;
+        const auto                                  request_deadline_ms = request_entry_ms + handoff_timeout_ms;
+        const auto                                  fail_handoff = [&](const char* stage, const ErrorInfo& error) {
+            generate_context.error_info = error;
+            generate_context.error_status =
+                serializeErrorMsg(generate_context.request_key, generate_context.request_info, error);
+            log_pd_error(stage, generate_context.error_status);
+            return generate_context.error_status;
+        };
+        const auto handoff_stopped = [&]() -> ErrorInfo {
+            if (cancel_handle->canceled.load())
+                return cancel_handle->cancel_reason;
+            if (server_context && server_context->IsCancelled())
+                return {ErrorCode::CANCELLED, "Decode request cancelled before Prefill handoff"};
+            if (currentTimeMs() >= request_deadline_ms)
+                return {ErrorCode::GENERATE_TIMEOUT, "PD handoff deadline exceeded"};
+            return ErrorInfo::OkStatus();
+        };
+        const auto start_prefill = [&]() -> ErrorInfo {
+            const auto stopped = handoff_stopped();
+            if (!stopped.ok())
+                return stopped;
+            // The frontend owns Prefill selection. Use the same endpoint as the peer-info probe.
+            std::string target_ip;
+            uint32_t    target_port  = 0;
+            auto        parse_status = parsePrefillDpAddr(prefillAddress(prefill_request), &target_ip, &target_port);
+            if (!parse_status.ok())
+                return errorInfoFromGrpcStatus(parse_status);
+            const auto prefill_call_start_us = currentTimeUs();
+            auto       started               = prefill_server_caller_->callPrefill(
+                &prefill_request,
+                target_ip,
+                target_port,
+                prefill_request.generate_config().unique_key(),
+                request_deadline_ms,
+                generate_context.trace_span_guard ? generate_context.trace_span_guard->sharedSpan() :
+                                                                        opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>{},
+                prefill_owns_vit ? server_context : nullptr);
+            {
+                RpcMetricsCollector collector;
+                collector.min_response_done_time_us = 0;
+                collector.remote_generate_rt_us     = currentTimeUs() - prefill_call_start_us;
+                generate_context.reportMetrics(collector);
+            }
+            if (!started.ok())
+                return started.status();
+            prefill_caller_ctx            = std::move(started.value());
+            prefill_context_guard.context = prefill_caller_ctx;
+            return ErrorInfo::OkStatus();
+        };
+
+        std::optional<PrefillMultimodalPromptPB> prompt;
+        if (prefill_owns_vit) {
+            auto status = start_prefill();
+            if (!status.ok())
+                return fail_handoff("call_prefill", status);
+
+            // Poll the existing CQ on this RPC thread. The language-model scheduler has no
+            // stream or KV allocation for this request until the canonical prompt arrives.
+            while (!prompt) {
+                status = handoff_stopped();
+                if (!status.ok())
+                    return fail_handoff("wait_prefill_prompt", status);
+                const bool done = prefill_caller_ctx->done();
+                prompt          = prefill_caller_ctx->takeMultimodalPrompt();
+                if (!prompt || done) {
+                    const auto error = prefill_caller_ctx->errorInfo();
+                    if (!error.ok())
+                        return fail_handoff("wait_prefill_prompt", error);
+                }
+                if (done && !prompt)
+                    return fail_handoff(
+                        "wait_prefill_prompt",
+                        {ErrorCode::MM_WRONG_FORMAT_ERROR, "Prefill did not return the multimodal prompt"});
+            }
+            status = handoff_stopped();
+            if (!status.ok())
+                return fail_handoff("wait_prefill_prompt", status);
+            // Convert a metadata-only local request. The raw media has already been sent to Prefill.
+            prefill_request.clear_multimodal_inputs();
+            status =
+                applyPrefillMultimodalPrompt(*prompt, maga_init_params_.model_config_.max_seq_len, prefill_request);
+            if (!status.ok())
+                return fail_handoff("apply_prefill_prompt", status);
+            input                                  = QueryConverter::transQuery(&prefill_request);
+            input->begin_time_us                   = request_entry_us;
+            input->request_deadline_ms             = request_deadline_ms;
+            input->prefill_owned_multimodal_prompt = true;
+            status = preprocessForPD(input, nullptr, engine_->isMTPEagle(), RoleType::DECODE, server_context, {});
+            if (!status.ok())
+                return fail_handoff("apply_prefill_prompt", status);
+        }
+
         input->request_deadline_is_handoff_only = configured_timeout_ms == 0;
         input->generate_config->timeout_ms      = configured_timeout_ms;
         auto stream = engine_->makeStream(input);
@@ -998,56 +1101,29 @@ grpc::Status DecodeRpcServer::GenerateStreamCall(grpc::ServerContext*           
                 }
             }
         } unenqueued_guard{stream};
+        if (prompt && !stream->hasError()) {
+            const auto& prefix = prompt->system_prefix();
+            const auto& staged = *stream->generateInput();
+            if (prefix.size() != staged.prefix_length
+                || !std::equal(prefix.begin(), prefix.end(), staged.input_ids.data_ptr<int32_t>())) {
+                return fail_handoff("apply_prefill_prompt",
+                                    {ErrorCode::MM_WRONG_FORMAT_ERROR, "Prefill and Decode system prefixes differ"});
+            }
+        }
         stream->setPrefillTpSize(peer_info->tp_size);
         stream->setPrefillCpSize(peer_info->cp_size);
         stream->setPrefillPipelineLayout(std::move(peer_info->pipeline_layout));
         generate_context.setStream(stream);
         cancel_registry_->attach(cancel_handle, stream);
-
-        std::shared_ptr<PrefillServerCallerContext> prefill_caller_ctx;
-        PrefillContextGuard                         prefill_context_guard;
-        if (!request->enqueued_by_master()) {
-            if (cancel_handle->canceled.load()) {
-                // NormalEngine settles rejected canceled streams without scheduler ownership.
-                engine_->enqueue(stream);
-                unenqueued_guard.submitted = true;
-                generate_context.error_info   = cancel_handle->cancel_reason;
-                generate_context.error_status = serializeErrorMsg(std::to_string(request_id), generate_context.request_info, generate_context.error_info);
-                return generate_context.error_status;
-            }
-            const auto& unique_key          = input->generate_config->unique_key;
-            const auto  request_deadline_ms = input->request_deadline_ms;
-            // The frontend owns Prefill selection. Use the same endpoint as the peer-info probe.
-            std::string target_ip;
-            uint32_t    target_port  = 0;
-            auto        parse_status = parsePrefillDpAddr(prefillAddress(prefill_request), &target_ip, &target_port);
-            if (!parse_status.ok()) {
-                generate_context.error_info = errorInfoFromGrpcStatus(parse_status);
-                generate_context.error_status = serializeErrorMsg(
-                    generate_context.request_key, generate_context.request_info, generate_context.error_info);
-                log_pd_error("prefill_address", generate_context.error_status);
-                return generate_context.error_status;
-            }
-            const auto prefill_call_start_us = currentTimeUs();
-            auto       started               = prefill_server_caller_->callPrefill(
-                &prefill_request, target_ip, target_port, unique_key, request_deadline_ms,
-                generate_context.trace_span_guard ? generate_context.trace_span_guard->sharedSpan() :
-                    opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>{});
-            {
-                RpcMetricsCollector collector;
-                collector.min_response_done_time_us = 0;
-                collector.remote_generate_rt_us     = currentTimeUs() - prefill_call_start_us;
-                generate_context.reportMetrics(collector);
-            }
-            if (!started.ok()) {
-                generate_context.error_info = started.status();
-                generate_context.error_status =
-                    serializeErrorMsg(generate_context.request_key, generate_context.request_info, generate_context.error_info);
-                log_pd_error("call_prefill", generate_context.error_status);
-                return generate_context.error_status;
-            }
-            prefill_caller_ctx            = std::move(started.value());
-            prefill_context_guard.context = prefill_caller_ctx;
+        if (!request->enqueued_by_master() && !prefill_owns_vit) {
+            const auto status = start_prefill();
+            if (!status.ok())
+                return fail_handoff("call_prefill", status);
+        }
+        if (prefill_owns_vit) {
+            const auto status = handoff_stopped();
+            if (!status.ok())
+                return fail_handoff("enqueue_decode", status);
         }
 
         engine_->enqueue(stream);

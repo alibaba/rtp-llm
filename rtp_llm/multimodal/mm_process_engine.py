@@ -1164,6 +1164,8 @@ class MMProcessEngine:
         request_id: int = 0,
         user_id: str = "",
         service_name: str = "",
+        request_deadline: Optional[float] = None,
+        is_cancelled: Optional[Callable[[], bool]] = None,
     ) -> MMEmbeddingRes:
         """Run one synchronous request and account for every failure boundary."""
         try:
@@ -1172,6 +1174,8 @@ class MMProcessEngine:
                 request_id=request_id,
                 user_id=user_id,
                 service_name=service_name,
+                request_deadline=request_deadline,
+                is_cancelled=is_cancelled,
             )
         except Exception as error:
             self.report_vit_error(error)
@@ -1183,12 +1187,16 @@ class MMProcessEngine:
         request_id: int = 0,
         user_id: str = "",
         service_name: str = "",
+        request_deadline: Optional[float] = None,
+        is_cancelled: Optional[Callable[[], bool]] = None,
     ) -> MMEmbeddingRes:
         """Synchronous embedding path with greennet (used by the in-process /
         cpp / rpc entrypoints). Preprocess + inspect run, ViT runs concurrently
         with inspect, then the verdict gates the result. Raises
         FtRuntimeException(UNSAFE_INPUT_CONTENT) on a non-passing verdict."""
         deadline = time.monotonic() + self._greennet_timeout_s
+        if request_deadline is not None:
+            deadline = min(deadline, request_deadline)
         if len(mm_inputs) != 1 or mm_inputs[0].url == "":
             rewritten, verdict_future, handle = self._begin_greennet(
                 mm_inputs,
@@ -1204,6 +1212,8 @@ class MMProcessEngine:
                     defer_cache_complete=True,
                     request_id=request_id,
                     report_vit_error=False,
+                    deadline=request_deadline,
+                    is_cancelled=is_cancelled,
                 )
                 verdict = GreenNetVerdict(passed=True)
                 if verdict_future is not None:
@@ -1264,6 +1274,8 @@ class MMProcessEngine:
                 defer_cache_complete=state == "miss",
                 request_id=request_id,
                 report_vit_error=False,
+                deadline=request_deadline,
+                is_cancelled=is_cancelled,
             )
 
             if state == "miss":
@@ -1461,6 +1473,8 @@ class MMProcessEngine:
         request_id: int = 0,
         user_id: str = "",
         service_name: str = "",
+        timeout_ms: int = 0,
+        is_cancelled: Optional[Callable[[], bool]] = None,
     ) -> MMEmbeddingRes:
         """Process multimodal inputs from C++ interface."""
         try:
@@ -1476,7 +1490,14 @@ class MMProcessEngine:
             self.report_vit_error(error)
             raise
         res = self._embed_with_greennet_sync(
-            mm_inputs, request_id=request_id, user_id=user_id, service_name=service_name
+            mm_inputs,
+            request_id=request_id,
+            user_id=user_id,
+            service_name=service_name,
+            request_deadline=(
+                time.monotonic() + timeout_ms / 1000.0 if timeout_ms > 0 else None
+            ),
+            is_cancelled=is_cancelled,
         )
         try:
             with cuda_graph_gate.operation():
@@ -1504,6 +1525,7 @@ class MMProcessEngine:
         report_vit_error: bool = True,
         defer_feature_hashes: bool = False,
         deadline: Optional[float] = None,
+        is_cancelled: Optional[Callable[[], bool]] = None,
     ) -> Tuple[MMEmbeddingRes, List[MMWorkItem]]:
         """Internal implementation that also exposes canonical work-item values.
 
@@ -1531,6 +1553,10 @@ class MMProcessEngine:
                     self._access_logger.log_query_access(mm_inputs, request_id)
 
                 with torch.profiler.record_function("preprocess"):
+                    if is_cancelled and is_cancelled():
+                        raise FtRuntimeException(
+                            ExceptionType.CANCELLED, "ViT request cancelled"
+                        )
                     work_items = self._create_work_items(
                         mm_inputs,
                         cache_claim=cache_claim,
@@ -1542,7 +1568,7 @@ class MMProcessEngine:
 
                 with torch.profiler.record_function("compute_embeddings"):
                     emb_res, pos_res, extra_input_res = self._compute_embeddings(
-                        work_items, deadline=deadline
+                        work_items, deadline=deadline, is_cancelled=is_cancelled
                     )
                     if report_embedding_length:
                         kmonitor.report(
@@ -1683,7 +1709,10 @@ class MMProcessEngine:
                 work_item.work_estimate = estimate
 
     def _compute_embeddings(
-        self, work_items: List[MMWorkItem], deadline: Optional[float] = None
+        self,
+        work_items: List[MMWorkItem],
+        deadline: Optional[float] = None,
+        is_cancelled: Optional[Callable[[], bool]] = None,
     ) -> Tuple[List[Any], List[Any], List[Any]]:
         """Compute embeddings for all work items."""
         pending_items = [
@@ -1692,8 +1721,12 @@ class MMProcessEngine:
             if wi.embedding_result is None and not wi.waiting_for_cache
         ]
 
+        if is_cancelled and is_cancelled():
+            raise FtRuntimeException(ExceptionType.CANCELLED, "ViT request cancelled")
         if pending_items:
-            self._scheduler.submit_and_wait(pending_items, deadline=deadline)
+            self._scheduler.submit_and_wait(
+                pending_items, deadline=deadline, is_cancelled=is_cancelled
+            )
 
         emb_res, pos_res, tensor_res = [], [], []
         local_producers = {

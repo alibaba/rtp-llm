@@ -673,6 +673,9 @@ void NormalGenerateStream::updateOutput(const StreamUpdateInfo& update_info) {
                                  hidden_bytes + probs_bytes);
             }
             auto pos_ids = getContextPositionIds();
+            if (!pos_ids.defined() && generate_input_->prefill_owned_multimodal_prompt) {
+                pos_ids = generateContextPositionIds();
+            }
             if (pos_ids.defined() && pos_ids.numel() > 0) {
                 auto pos_cpu = pos_ids.to(torch::kCPU).contiguous();
                 side_data.position_ids.assign(pos_cpu.data_ptr<int32_t>(),
