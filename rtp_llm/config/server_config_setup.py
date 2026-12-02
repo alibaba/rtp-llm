@@ -421,8 +421,8 @@ def setup_default_args(py_env_configs):
         )
 
     if (
-        py_env_configs.model_args.model_type == "qwen35_moe"
-        and py_env_configs.py_hw_kernel_config.batch_invariant is True
+        py_env_configs.model_args.model_type in ("qwen35_moe", "glm_5")
+        and getattr(py_env_configs.py_hw_kernel_config, "batch_invariant", False) is True
         and py_env_configs.model_args.act_type is None
     ):
         py_env_configs.model_args.act_type = "bf16"

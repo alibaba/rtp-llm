@@ -136,7 +136,7 @@ class Glm5MoeLayer(GenericMoeLayer):
             _select_routes_with_nonfinite_fallback,
         )
 
-        # GLM-5.3 uses one sigmoid group. The correction bias changes only
+        # GLM-5 uses one sigmoid group. The correction bias changes only
         # expert selection. Route weights use the original FP32 scores.
         scores = linear(
             hidden_states, self.gate.weight, out_dtype=torch.float32

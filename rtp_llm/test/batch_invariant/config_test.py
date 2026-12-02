@@ -211,22 +211,26 @@ class BatchInvariantConfigTest(unittest.TestCase):
         configure_batch_invariant_model(self.engine, self.model)
         self.assertEqual(self.engine.moe_config.moe_strategy, "auto")
 
-    def test_glm_checkpoint_dtype_fallback_is_local_to_batch_invariant(self):
+    def _set_glm(self):
         self._set_qwen3_moe()
         model = self.model
         model.model_type = "glm_5"
         model.num_layers, model.hidden_size = 78, 6144
         model.expert_num, model.moe_k, model.moe_inter_size = 256, 8, 2048
         model.moe_n_group = model.moe_topk_group = model.scoring_func = 1
-        model.config_dtype = None
-        model.ckpt_path = "/glm-checkpoint"
-        model.expert_weight_dtype = "fp8"
-        model.quant_config = Fp8BlockWiseQuantConfig(is_quanted=True)
+        model.expert_weight_dtype = None
         attn = model.attn_config
         attn.use_mla = attn.is_sparse = True
         attn.head_num, attn.q_lora_rank, attn.kv_lora_rank = 64, 2048, 512
         attn.nope_head_dim, attn.rope_head_dim, attn.v_head_dim = 192, 64, 256
         attn.indexer_head_num, attn.indexer_head_dim, attn.indexer_topk = 32, 128, 2048
+
+    def test_glm_checkpoint_dtype_fallback_is_local_to_batch_invariant(self):
+        self._set_glm()
+        model = self.model
+        model.config_dtype = None
+        model.ckpt_path = "/glm-checkpoint"
+        model.quant_config = Fp8BlockWiseQuantConfig(is_quanted=True)
         with patch.object(
             bi, "get_config_from_path", return_value={"dtype": "bfloat16"}
         ) as read:
@@ -239,6 +243,59 @@ class BatchInvariantConfigTest(unittest.TestCase):
             read.assert_called_once_with(model.ckpt_path)
             self.assertEqual(self.engine.moe_config.moe_strategy, "fp8_per_block_no_dp")
             self.assertIsNone(model.config_dtype)
+
+    def test_glm_native_weights_select_tp_and_dp_expert_strategies(self):
+        self._set_glm()
+        self.hw.enable_cuda_graph = True
+        fp8 = Fp8BlockWiseQuantConfig(is_quanted=True)
+        fp4 = Fp8BlockWiseQuantConfig(is_quanted=True, scale_fmt="ue8m0")
+        for quant, experts, tp_strategy, dp_strategy in (
+            (None, None, "no_quant_cpp", "no_quant_pure_dp"),
+            (fp8, None, "fp8_per_block_no_dp", "fp8_per_block_pure_dp"),
+            (fp4, "fp4", "batch_invariant_mxfp4", "batch_invariant_mxfp4_pure_dp"),
+        ):
+            self.model.quant_config = quant
+            self.model.expert_weight_dtype = experts
+            for tp, dp, expected in ((4, 1, tp_strategy), (1, 4, dp_strategy)):
+                with self.subTest(strategy=expected):
+                    self._set_tp_size(tp)
+                    self.parallel.dp_size = dp
+                    self.parallel.ep_size = 4
+                    self.parallel.world_size = self.parallel.local_world_size = 4
+                    moe = self.engine.moe_config
+                    moe.moe_strategy = "auto"
+                    moe.use_all_gather = False
+                    moe.use_deepep_moe = True
+                    configure_batch_invariant_model(self.engine, self.model)
+                    self.assertEqual(moe.moe_strategy, expected)
+                    self.assertTrue(moe.use_all_gather)
+                    self.assertFalse(moe.use_deepep_moe)
+                    self.assertTrue(self.hw.enable_cuda_graph)
+
+    def test_glm_incompatible_expert_formats_are_rejected(self):
+        self._set_glm()
+        fp8 = Fp8BlockWiseQuantConfig(is_quanted=True)
+        for quant, experts, strategy, reason in (
+            (None, "fp4", "auto", "requires BF16 experts"),
+            (None, None, "fp8_per_block_no_dp", "requires the GLM-5 no_quant_cpp"),
+            (Fp8BlockWiseQuantConfig(), None, "auto", "native block-128 FP8"),
+            (
+                Fp8BlockWiseQuantConfig(group_size=64, is_quanted=True),
+                None,
+                "auto",
+                "native block-128 FP8",
+            ),
+            (fp8, "bf16", "auto", "requires FP8 or packed FP4"),
+            (fp8, "fp4", "auto", "requires UE8M0 scales"),
+        ):
+            with self.subTest(experts=experts, strategy=strategy, reason=reason):
+                self.model.quant_config = quant
+                self.model.expert_weight_dtype = experts
+                self.engine.moe_config.moe_strategy = strategy
+                with self.assertRaisesRegex(ValueError, reason):
+                    configure_batch_invariant_model(self.engine, self.model)
+                self.assertEqual(self.engine.moe_config.moe_strategy, strategy)
+                self.assertTrue(self.hw.enable_dynamic_decode_backend)
 
     def test_qwen3_moe_requires_30b_expert_shape(self):
         self._set_qwen3_moe()
@@ -416,11 +473,14 @@ class BatchInvariantConfigTest(unittest.TestCase):
         )
         self._set_tp_size(tp)
 
-    def test_hybrid_activation_default_is_opt_in(self):
+    def test_bf16_activation_default_is_opt_in(self):
         for enabled, model_type, explicit, expected in (
             (True, "qwen35_moe", None, "bf16"),
             (True, "qwen35_moe", "fp16", "fp16"),
             (False, "qwen35_moe", None, None),
+            (True, "glm_5", None, "bf16"),
+            (True, "glm_5", "fp16", "fp16"),
+            (False, "glm_5", None, None),
             (True, "qwen_3", None, None),
         ):
             with self.subTest(

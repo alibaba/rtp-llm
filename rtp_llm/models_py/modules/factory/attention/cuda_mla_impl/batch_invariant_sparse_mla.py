@@ -1,4 +1,4 @@
-"""Fixed-order absorbed sparse MLA for the GLM-5.3 paged KV layout."""
+"""Fixed-order absorbed sparse MLA for the GLM-5 paged KV layout."""
 
 import torch
 import triton
@@ -62,7 +62,7 @@ def _project_heads(x, weight, out):
         or weight.dtype != x.dtype
     ):
         raise ValueError(
-            "GLM-5.3 absorbed MLA requires per-head BF16 projection weights"
+            "GLM-5 absorbed MLA requires per-head BF16 projection weights"
         )
     if rows:
         _head_bmm[(triton.cdiv(rows, 16), triton.cdiv(out.size(-1), 64), heads)](
@@ -240,7 +240,7 @@ class _PagedSparseMlaOp(SparseMlaOp):
             or cache.size(1) != self.token_per_block
             or cache.size(2) not in (656, 1152)
         ):
-            raise ValueError("incompatible GLM-5.3 MLA query or paged KV cache")
+            raise ValueError("incompatible GLM-5 MLA query or paged KV cache")
         output = q.new_empty((rows, heads, 512))
         if rows:
             slots = self._convert_topk_indices_to_global(topk_indices).contiguous()

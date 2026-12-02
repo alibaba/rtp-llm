@@ -63,7 +63,7 @@ def _supported_topologies(
             == (1, 1, 1)
         ):
             raise ValueError(
-                "RTP_BATCH_INVARIANT=1 requires the GLM-5.3 DSA checkpoint"
+                "RTP_BATCH_INVARIANT=1 requires a supported GLM-5 DSA checkpoint"
             )
         return (
             (1, 1, 1),
@@ -127,7 +127,8 @@ def _supported_topologies(
         return ((4, 1, 1), (4, 1, 4))
     raise ValueError(
         "RTP_BATCH_INVARIANT=1 requires Qwen3-8B Dense, Qwen3-30B-A3B, "
-        "Qwen3.6-35B-A3B, Qwen3.5-397B-A17B, DeepSeek-V4-Flash, DeepSeek-V4.1-Flash or GLM-5.3"
+        "Qwen3.6-35B-A3B, Qwen3.5-397B-A17B, DeepSeek-V4-Flash, DeepSeek-V4.1-Flash, "
+        "GLM-5.1, GLM-5.2 or GLM-5.3"
     )
 
 
@@ -171,7 +172,7 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
         )
     dtype = model.config_dtype
     if glm and dtype is None:
-        # GLM-5.3 publishes the checkpoint dtype under the HF "dtype" key.
+        # The GLM-5 checkpoints publish the activation dtype under the HF "dtype" key.
         dtype = (get_config_from_path(model.ckpt_path) or {}).get("dtype")
     if hybrid:
         # The official multimodal checkpoints declare the text dtype separately.
@@ -212,14 +213,19 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
             )
     elif glm:
         expert_dtype = model.expert_weight_dtype
-        if not valid_dtype or not fp8_block or not quant.is_quanted():
+        if not valid_dtype:
+            conflicts.append("requires GLM-5 BF16 activations")
+        if quant is None:
+            if expert_dtype not in (None, "", "bf16", "bfloat16"):
+                conflicts.append("requires BF16 experts for unquantized GLM-5 weights")
+        elif not fp8_block or not quant.is_quanted():
             conflicts.append(
-                "requires GLM-5.3 FP8 block-128 weights and BF16 activations"
+                "requires native block-128 FP8 for quantized GLM-5 weights"
             )
-        if expert_dtype not in (None, "", "fp8", "fp4"):
-            conflicts.append("requires FP8 or packed FP4 GLM-5.3 experts")
-        if expert_dtype == "fp4" and getattr(quant, "scale_fmt", None) != "ue8m0":
-            conflicts.append("requires UE8M0 scales for GLM-5.3 FP4 experts")
+        elif expert_dtype not in (None, "", "fp8", "fp4"):
+            conflicts.append("requires FP8 or packed FP4 experts for block-FP8 GLM-5")
+        elif expert_dtype == "fp4" and getattr(quant, "scale_fmt", None) != "ue8m0":
+            conflicts.append("requires UE8M0 scales for GLM-5 FP4 experts")
     elif hybrid:
         if not valid_dtype:
             conflicts.append("requires a BF16 text checkpoint and BF16 activations")
@@ -283,7 +289,11 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
                     "requires native DeepSeek MoE with --moe_strategy auto"
                 )
         elif glm:
-            if model.expert_weight_dtype == "fp4":
+            if quant is None:
+                strategy = (
+                    "no_quant_pure_dp" if parallel.dp_size > 1 else "no_quant_cpp"
+                )
+            elif model.expert_weight_dtype == "fp4":
                 strategy = (
                     "batch_invariant_mxfp4_pure_dp"
                     if parallel.dp_size > 1
@@ -296,7 +306,7 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
                     else "fp8_per_block_no_dp"
                 )
             if moe.moe_strategy not in ("auto", strategy) or moe.use_mori_ep:
-                conflicts.append(f"requires the GLM-5.3 {strategy} MoE strategy")
+                conflicts.append(f"requires the GLM-5 {strategy} MoE strategy")
         elif parallel.dp_size > 1 and hybrid:
             # The DP/EP router gathers rows and combines expert outputs in rank order.
             strategy, alias = (

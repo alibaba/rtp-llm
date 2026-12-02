@@ -65,6 +65,27 @@ class Glm5KVCacheTest(TestCase):
         with self.assertRaisesRegex(ValueError, "layer 0"):
             self.tags(config)
 
+    def test_glm51_and_glm52_checkpoint_indexer_layouts(self):
+        layers = range(78)
+        glm52_full = [0, 1, *range(2, 78, 4)]
+        glm52_types = ["full" if i in glm52_full else "shared" for i in layers]
+        for version, metadata, expected in (
+            ("5.1", {}, list(layers)),
+            ("5.2", {"indexer_types": glm52_types}, glm52_full),
+        ):
+            with self.subTest(
+                version=version
+            ), tempfile.TemporaryDirectory() as directory:
+                Path(directory, "config.json").write_text(json.dumps(metadata))
+                base = self.config()
+                base.num_layers = len(layers)
+                with patch.object(DeepSeekV2, "_create_config", return_value=base):
+                    config = Glm5._create_config(directory)
+                self.assertEqual(
+                    [i for i, tags in enumerate(self.tags(config)) if "indexer_kv" in tags],
+                    expected,
+                )
+
     def test_pd_topology_contains_only_written_indexer_keys(self):
         config = self.config()
         expected = [
