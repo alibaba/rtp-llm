@@ -7083,5 +7083,54 @@
         "confirmed": true
       }
     ]
+  },
+  "concurrent_subscription_and_membership_flap": {
+    "subscription": {
+      "clients": 24,
+      "storage_nodes": 10,
+      "vip": "isolated local deployment fixture",
+      "discovery_ms": 15000,
+      "rpc_ms": 5000,
+      "cold_with_first_list_ms": {
+        "p50": 229.95,
+        "p95": 7054.4,
+        "max": 7054.61
+      },
+      "cold_list_ms": {
+        "p50": 1.37,
+        "p95": 12.61,
+        "max": 13.14
+      },
+      "withdraw_visibility_ms": {
+        "p50": 1128.37,
+        "p95": 1955.8,
+        "max": 1955.81
+      },
+      "withheld_after_all_empty_s": 8,
+      "blocked_read_with_republish_and_list_ms": {
+        "p50": 9181.47,
+        "p95": 10008.57,
+        "max": 10008.8
+      },
+      "recovered_list_ms": {
+        "p50": 1.35,
+        "p95": 1.99,
+        "max": 2.03
+      },
+      "verified_replies": 480
+    },
+    "delete_during_withdrawal": {
+      "nodes": 3,
+      "replicas": 2,
+      "withdrawn_running_replicas": 1,
+      "delete_ack_members": 2,
+      "missing_on_visible_members": true,
+      "withdraw_ms": 2005.68,
+      "republish_ms": 1854.69,
+      "after_rejoin_nodes_with_records": 1,
+      "after_rejoin_read": "original_verified_bytes",
+      "post_rejoin_delete_verified": true,
+      "scope": "One isolated process temporarily depublished and republished without a restart. All writes used test key and isolated test registry."
+    }
   }
 }
