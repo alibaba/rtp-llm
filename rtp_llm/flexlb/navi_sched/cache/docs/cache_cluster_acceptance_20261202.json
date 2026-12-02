@@ -3930,5 +3930,68 @@
       "client_type": "NaviSchedCacheClient"
     },
     "trace_scope": "List and fetch calls timed together; add_reply includes integrity and copying; finish joins prefix. Other SDK work is included only in total. Each probe measured get on this host, not H3 whole-session or cross-site latency."
+  },
+  "idle_rates_2103_acceptance": {
+    "native_abab": [
+      "original regression failed",
+      "fixed passed",
+      "original regression failed",
+      "fixed passed"
+    ],
+    "native_targets": 3,
+    "native_cases": 19,
+    "installed_python_test_counts": [
+      41,
+      6,
+      6
+    ],
+    "local_clock_idle_seconds": 150,
+    "local_store_post_idle_read_and_delete_miss": {
+      "baseline": true,
+      "fixed": true
+    },
+    "developer_host_remote_dashboard_series_observed": 0,
+    "packaging_canary": {
+      "6258428": {
+        "status": "SUCCESS",
+        "stages": [
+          [
+            "Ray Inference",
+            "Initializing"
+          ]
+        ],
+        "events": [
+          {
+            "event": "checkpoint_spi_preflight",
+            "status": "PASS",
+            "native_tensor_io": true,
+            "cold_session_cleanup_verified": true,
+            "bytes_verified": 25600,
+            "tensors_verified": 2
+          }
+        ]
+      },
+      "observed_at": "2026-12-02T21:22:57.419914+08:00"
+    },
+    "published_business_template": {
+      "phase": "verified",
+      "template": 1217262,
+      "workflow": 1217263,
+      "image_id": 2103,
+      "source": "27489274e5d9b05475700961ad730984d4ef3633",
+      "requested_workers": 1500,
+      "original_parameters_preserved": true,
+      "started_full_instance": false
+    },
+    "full_instance_restarted": false,
+    "storage_rolled": false,
+    "cache_commit": "1542575ede9435fa1270a2ad15ce43dd3a8f391e",
+    "wheel_sha256": "5fa38caf9f5169b30de7fb7f3235634c0bd83979a60230989886b0582ae49151",
+    "cpu_dadi_digest": "sha256:eaeb491d30c540ec5eed4cb16e11e0f0979b3f6e847fca70343672f129a9b20c",
+    "cpu_dadi_run": 96964722,
+    "omega_dadi_run": 96970574,
+    "omega_dadi_job": 154503422,
+    "omega_canary_image_digest": "sha256:cac2222da5a8b4e4a64e8dca169974b88c0b5c9f1b252ae7e0dcea13c1e7efca",
+    "limits": "Collector tests covered 30 idle collection intervals and periodic Navi activation. Dashboard continuity for the new rate series on a long-lived cloud runtime is pending. The live business job remains on image 2098."
   }
 }
