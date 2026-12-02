@@ -2036,7 +2036,9 @@ bool MtpExecutor::mustWaitBeforeStreamPreparation(bool stream_async,
 }
 
 void MtpExecutor::launchTargetVerifyPrepareAsync(const GptModelInputs& model_input, size_t batch_size) {
-    if (!useAsyncPrepare()) {
+    // Ordinary multi-step draft decode expands and broadcasts explicit target
+    // positions later. Let target forward prepare from those final inputs.
+    if (!useAsyncPrepare() || (!is_block_draft_ && propose_step_ > 1 && model_input.combo_position_ids.defined())) {
         return;
     }
     const auto& cache_cfg = cache_manager_->cacheConfig();

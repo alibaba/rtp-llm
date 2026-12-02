@@ -1386,10 +1386,15 @@ TEST_F(MtpExecutorTest, LinearReplayAsyncDispatchPreservesAcceptedWindowAndPageT
         });
         executor->setTargetModel(std::move(components.fake_target_model));
         executor->launchTargetVerifyPrepareAsync(prepare_input, 1);
+        executor->target_verify_prepare_runner_.sync(cuda_graph::graphGetCurrentStream());
+        EXPECT_FALSE(saw_prepare);
+        EXPECT_EQ(prepare_input.combo_position_ids.item<int32_t>(), 7);
+
+        prepare_input.combo_position_ids = torch::Tensor();
+        executor->launchTargetVerifyPrepareAsync(prepare_input, 1);
         prepare_input.linear_replay.reset();
         executor->target_verify_prepare_runner_.sync(cuda_graph::graphGetCurrentStream());
         EXPECT_TRUE(saw_prepare);
-        EXPECT_EQ(prepare_input.combo_position_ids.item<int32_t>(), 7);
         target_model->setInputObserver({});
     }
     executor->spec_bookkeeping_runner_.sync(cuda_graph::graphGetCurrentStream());
