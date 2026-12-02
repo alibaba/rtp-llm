@@ -192,7 +192,7 @@ def whl_deps():
         "@rtp_llm//:using_cuda13_arm": [
             "flash-attn-4[cu13]==4.0.0b39",
             "quack-kernels[cu13]==0.6.5",
-            "pynvvideocodec @ https://mirrors.aliyun.com/pypi/packages/fb/3f/15eedb920e5852161ea51939a72e5717d946e44226f9456a7bf95f68f46f/pynvvideocodec-2.2.2-cp310-cp310-manylinux_2_28_aarch64.whl",
+            "pynvvideocodec @ https://artlab.alibaba-inc.com/1/PYPI/simple/pynvvideocodec/%252Fartlab-pypi-central-proxy%252Fpackages%252Ffb%252F3f%252F15eedb920e5852161ea51939a72e5717d946e44226f9456a7bf95f68f46f/pynvvideocodec-2.2.2-cp310-cp310-manylinux_2_28_aarch64.whl#sha256=6c653a236bb61e98fd787601bfa8095150888a8e6cabf604306fa8ebbeb696dc",
             "av==16.1.0",
             "torch==2.11.0+cu130",
             "torchvision==0.26.0+cu130",
