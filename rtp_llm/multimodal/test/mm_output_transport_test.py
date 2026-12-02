@@ -128,7 +128,9 @@ class MMOutputTransportFactoryTest(TestCase):
 
         with _tensors_look_cuda():
             receipt = transport.transfer(_rdma_request(), result)
-            self.assertEqual(receipt.output_rdma_slots[0].rdma_descriptor.lease_id, "one")
+            self.assertEqual(
+                receipt.output_rdma_slots[0].rdma_descriptor.lease_id, "one"
+            )
             exporter.export_embedding.side_effect = RuntimeError("export failed")
             with self.assertRaisesRegex(RuntimeError, "export failed"):
                 transport.transfer(_rdma_request(), result)
@@ -150,8 +152,26 @@ class RdmaOutputBackendTest(TestCase):
     def setUp(self):
         # The RDMA output exporter is the one boundary that needs hardware, so it stays a mock;
         # everything on this side of it runs for real.
-        self.exporter = MagicMock()
+        self.exporter = MagicMock(
+            spec=["export_embedding", "release", "offer", "claim"]
+        )
         self.backend = RdmaOutputBackend(self.exporter)
+
+    def test_vector_export_preserves_image_order_without_concatenating(self):
+        exporter = MagicMock(spec=["export_embedding", "export_embeddings"])
+        exporter.export_embeddings.return_value = [_serialized_desc("one")]
+        inputs = [_rows(1), _rows(2)]
+        with patch.dict(
+            "os.environ", {"VIT_RDMA_EXPORT_NO_CONCAT": "1"}
+        ), _tensors_look_cuda():
+            RdmaOutputBackend(exporter).transfer(
+                _rdma_request(), MMEmbeddingRes(inputs)
+            )
+        received = exporter.export_embeddings.call_args.args[0]
+        self.assertEqual(
+            [t.data_ptr() for t in received], [t.data_ptr() for t in inputs]
+        )
+        exporter.export_embedding.assert_not_called()
 
     def test_worker_propagates_native_release_failure(self):
         from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import ReleaseLeasePB
@@ -267,8 +287,12 @@ class GrpcInlineOutputBackendTest(TestCase):
         self.assertEqual(result.payload_embedding_bytes, embedding.nbytes)
         self.assertEqual(result.payload_pos_bytes, position_ids.nbytes)
         self.assertEqual(result.payload_extra_bytes, extra.nbytes)
-        torch.testing.assert_close(trans_tensor(result.receipt.multimodal_embedding), embedding)
-        torch.testing.assert_close(trans_tensor(result.receipt.multimodal_pos_id), position_ids)
+        torch.testing.assert_close(
+            trans_tensor(result.receipt.multimodal_embedding), embedding
+        )
+        torch.testing.assert_close(
+            trans_tensor(result.receipt.multimodal_pos_id), position_ids
+        )
         torch.testing.assert_close(
             trans_tensor(result.receipt.multimodal_extra_input[0]), extra
         )
@@ -328,7 +352,9 @@ class MMOutputTransportTest(TestCase):
 
     @patch("rtp_llm.multimodal.transport.base.kmonitor.report")
     def test_rdma_output_metrics_use_descriptor_payload_sizes(self, report):
-        self.exporter = MagicMock()
+        self.exporter = MagicMock(
+            spec=["export_embedding", "release", "offer", "claim"]
+        )
         self.exporter.export_embedding.return_value = [
             _serialized_desc("one", nbytes=24),
         ]
@@ -348,6 +374,7 @@ class MMOutputTransportTest(TestCase):
         self.assertEqual(
             samples[GaugeMetrics.VIT_RPC_RESPONSE_BYTES_METRIC], len(payload)
         )
+
 
 if __name__ == "__main__":
     main()

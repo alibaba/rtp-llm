@@ -25,6 +25,11 @@ class RdmaOutputBackend(MMTransportBackend):
 
     def __init__(self, exporter: "MMRdmaExporter"):
         self._exporter = exporter
+        self._export_many = (
+            getattr(exporter, "export_embeddings", None)
+            if os.environ.get("VIT_RDMA_EXPORT_NO_CONCAT", "1") != "0"
+            else None
+        )
 
     @classmethod
     def create(cls, rdma_config, local_device_id: int = 0) -> "RdmaOutputBackend":
@@ -52,19 +57,35 @@ class RdmaOutputBackend(MMTransportBackend):
         if not res.embeddings[0].is_cuda:
             raise RuntimeError("RDMA transport requires CUDA multimodal embeddings")
 
-        emb = torch.concat(res.embeddings).contiguous()
+        first = res.embeddings[0]
         pos = None
         if res.position_ids is not None and len(res.position_ids) > 0:
-            pos = torch.concat(res.position_ids).to(device=emb.device).contiguous()
+            pos = torch.concat(res.position_ids).to(device=first.device).contiguous()
         extras = []
         if res.extra_input is not None and len(res.extra_input) > 0:
-            extras = [e.to(device=emb.device).contiguous() for e in res.extra_input]
-        desc_bytes_list = self._exporter.export_embedding(emb, pos, extras)
+            extras = [e.to(device=first.device).contiguous() for e in res.extra_input]
+        if len(res.embeddings) == 1 and first.ndim > 0:
+            desc_bytes_list = self._exporter.export_embedding(
+                first.contiguous(), pos, extras
+            )
+        elif self._export_many is not None and all(
+            e.dtype == first.dtype
+            and e.device == first.device
+            and e.ndim > 0
+            and e.shape[1:] == first.shape[1:]
+            and e.numel() > 0
+            for e in res.embeddings
+        ):
+            desc_bytes_list = self._export_many(res.embeddings, pos, extras)
+        else:
+            merged = torch.cat(res.embeddings).contiguous()
+            desc_bytes_list = self._exporter.export_embedding(merged, pos, extras)
 
         if not desc_bytes_list:
+            emb_bytes = sum(e.numel() * e.element_size() for e in res.embeddings)
             raise RuntimeError(
                 "RDMA output export returned no descriptors "
-                f"(embedding_bytes={emb.numel() * emb.element_size()}, "
+                f"(embedding_bytes={emb_bytes}, "
                 f"pos={pos is not None}, extra_count={len(extras)})"
             )
 

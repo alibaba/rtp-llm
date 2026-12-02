@@ -32,6 +32,9 @@ public:
     std::vector<py::bytes> exportEmbedding(torch::Tensor                embedding,
                                            std::optional<torch::Tensor> pos_id,
                                            std::vector<torch::Tensor>   extra_inputs);
+    std::vector<py::bytes> exportEmbeddings(std::vector<torch::Tensor>   embeddings,
+                                            std::optional<torch::Tensor> pos_id,
+                                            std::vector<torch::Tensor>   extra_inputs);
     bool                   offer(const std::vector<std::string>& handles);
     bool                   claim(const std::vector<std::string>& handles);
     void                   release(const std::vector<std::string>& handles);
@@ -41,6 +44,11 @@ private:
         exporter_(std::move(exporter)), max_slot_bytes_(max_slot_bytes) {}
 
     bool exportSlots(const torch::Tensor&                embedding,
+                     const std::optional<torch::Tensor>& pos_id,
+                     const std::vector<torch::Tensor>&   extra_inputs,
+                     std::vector<MMRdmaSlotPB>*          slots);
+
+    bool exportSlots(const std::vector<torch::Tensor>&   embeddings,
                      const std::optional<torch::Tensor>& pos_id,
                      const std::vector<torch::Tensor>&   extra_inputs,
                      std::vector<MMRdmaSlotPB>*          slots);

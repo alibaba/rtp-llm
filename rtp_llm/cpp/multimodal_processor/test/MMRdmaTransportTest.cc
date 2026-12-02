@@ -188,6 +188,31 @@ TEST_F(MMRdmaTransportTest, rowSplitsAndRoundTripsInOrder) {
     EXPECT_TRUE(torch::equal(torch::cat(chunks, 0), embedding));
 }
 
+TEST_F(MMRdmaTransportTest, roundTripsDistinctEmbeddingsAcrossSlotBoundaries) {
+    auto adapter = makeAdapter(300);
+    const std::vector<torch::Tensor> images{rowMarkedTensor(3, 25), rowMarkedTensor(2, 25) + 500};
+    std::vector<MMRdmaSlotPB> slots;
+    ASSERT_TRUE(adapter.exportSlots(images, std::nullopt, {}, &slots));
+    std::vector<torch::Tensor> tensors;
+    std::vector<MMRdmaSlotPB::Role> roles;
+    for (const auto& slot : slots) {
+        ASSERT_TRUE(exporter->read(slot.rdma_descriptor(), &tensors));
+        for (int i = 0; i < slot.roles_size(); ++i) {
+            roles.push_back(slot.roles(i));
+        }
+    }
+    MultimodalOutputPB receipt;
+    for (const auto& image : images) {
+        receipt.add_split_size(image.size(0));
+    }
+    MultimodalOutput output;
+    ASSERT_TRUE(assembleMMRdmaOutput(tensors, roles, &receipt, &output));
+    ASSERT_EQ(output.mm_features.size(), images.size());
+    for (size_t i = 0; i < images.size(); ++i) {
+        EXPECT_TRUE(torch::equal(output.mm_features[i], images[i]));
+    }
+}
+
 TEST_F(MMRdmaTransportTest, rejectsEmbeddingRowLargerThanSlot) {
     auto adapter = makeAdapter(256);
     std::vector<MMRdmaSlotPB> slots;

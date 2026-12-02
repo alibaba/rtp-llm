@@ -22,6 +22,41 @@ uint64_t slotFootprint(const torch::Tensor& tensor) {
     return alignUp(tensorBytes(tensor), rdma_transport::kRdmaSlotAlign);
 }
 
+// Append one embedding with the EMBEDDING role, row-splitting it when its
+// footprint exceeds the slot limit (unchanged shipped behavior). Returns
+// false when the tensor cannot be row-split within the limit.
+bool appendEmbedding(const torch::Tensor&                embedding,
+                     uint64_t                            max_slot,
+                     uint64_t                            max_slot_aligned,
+                     std::vector<torch::Tensor>*         tensors,
+                     std::vector<MMRdmaSlotPB::Role>*    roles) {
+    if (slotFootprint(embedding) <= max_slot) {
+        tensors->push_back(embedding);
+        roles->push_back(MMRdmaSlotPB::EMBEDDING);
+        return true;
+    }
+    const int64_t rows = embedding.dim() >= 1 ? embedding.size(0) : 0;
+    if (rows <= 0) {
+        RTP_LLM_LOG_WARNING("mm rdma chunk: embedding not row-splittable (dim=%ld)",
+                            static_cast<long>(embedding.dim()));
+        return false;
+    }
+    const uint64_t row_bytes = tensorBytes(embedding) / static_cast<uint64_t>(rows);
+    if (row_bytes == 0 || alignUp(row_bytes, rdma_transport::kRdmaSlotAlign) > max_slot) {
+        RTP_LLM_LOG_WARNING(
+            "mm rdma chunk: single embedding row (%lu B) exceeds max_slot (%lu)", row_bytes, max_slot);
+        return false;
+    }
+    int64_t rows_per_chunk = static_cast<int64_t>(max_slot_aligned / std::max<uint64_t>(row_bytes, 1));
+    rows_per_chunk         = std::max<int64_t>(rows_per_chunk, 1);
+    for (int64_t start = 0; start < rows; start += rows_per_chunk) {
+        const int64_t len = std::min<int64_t>(rows_per_chunk, rows - start);
+        tensors->push_back(embedding.narrow(0, start, len));
+        roles->push_back(MMRdmaSlotPB::EMBEDDING);
+    }
+    return true;
+}
+
 }  // namespace
 
 MMRdmaExporter::MMRdmaExporter(const py::object& rdma_config): MMRdmaExporter(extractRdmaConfig(rdma_config), -1) {}
@@ -44,7 +79,14 @@ bool MMRdmaExporter::exportSlots(const torch::Tensor&                embedding,
                                  const std::optional<torch::Tensor>& pos_id,
                                  const std::vector<torch::Tensor>&   extra_inputs,
                                  std::vector<MMRdmaSlotPB>*          slots) {
-    if (exporter_ == nullptr) {
+    return exportSlots(std::vector<torch::Tensor>{embedding}, pos_id, extra_inputs, slots);
+}
+
+bool MMRdmaExporter::exportSlots(const std::vector<torch::Tensor>&   embeddings,
+                                 const std::optional<torch::Tensor>& pos_id,
+                                 const std::vector<torch::Tensor>&   extra_inputs,
+                                 std::vector<MMRdmaSlotPB>*          slots) {
+    if (embeddings.empty() || exporter_ == nullptr) {
         return false;
     }
     std::lock_guard<std::mutex> provider_lock(provider_mutex_);
@@ -55,28 +97,13 @@ bool MMRdmaExporter::exportSlots(const torch::Tensor&                embedding,
 
     std::vector<torch::Tensor>      tensors;
     std::vector<MMRdmaSlotPB::Role> roles;
-    if (slotFootprint(embedding) <= max_slot) {
-        tensors.push_back(embedding);
-        roles.push_back(MMRdmaSlotPB::EMBEDDING);
-    } else {
-        const int64_t rows = embedding.dim() >= 1 ? embedding.size(0) : 0;
-        if (rows <= 0) {
-            RTP_LLM_LOG_WARNING("mm rdma chunk: embedding not row-splittable (dim=%ld)",
-                                static_cast<long>(embedding.dim()));
+    // Concat-free: each embedding is exported as its own tensor (row-split
+    // only when it exceeds the slot limit). The reader concatenates EMBEDDING
+    // chunks in order and splits by receipt split_size, so the wire format is
+    // identical to the shipped single-tensor/row-split forms.
+    for (const auto& embedding : embeddings) {
+        if (!appendEmbedding(embedding, max_slot, max_slot_aligned, &tensors, &roles)) {
             return false;
-        }
-        const uint64_t row_bytes = tensorBytes(embedding) / static_cast<uint64_t>(rows);
-        if (row_bytes == 0 || alignUp(row_bytes, rdma_transport::kRdmaSlotAlign) > max_slot) {
-            RTP_LLM_LOG_WARNING(
-                "mm rdma chunk: single embedding row (%lu B) exceeds max_slot (%lu)", row_bytes, max_slot);
-            return false;
-        }
-        int64_t rows_per_chunk = static_cast<int64_t>(max_slot_aligned / std::max<uint64_t>(row_bytes, 1));
-        rows_per_chunk         = std::max<int64_t>(rows_per_chunk, 1);
-        for (int64_t start = 0; start < rows; start += rows_per_chunk) {
-            const int64_t len = std::min<int64_t>(rows_per_chunk, rows - start);
-            tensors.push_back(embedding.narrow(0, start, len));
-            roles.push_back(MMRdmaSlotPB::EMBEDDING);
         }
     }
 
@@ -105,7 +132,7 @@ bool MMRdmaExporter::exportSlots(const torch::Tensor&                embedding,
         std::vector<torch::Tensor>      group;
         std::vector<MMRdmaSlotPB::Role> group_role;
         uint64_t                        group_bytes = 0;
-        while (index < tensors.size()) {
+        while (index < tensors.size() && group.size() < rdma_transport::kMaxRdmaTensorsPerSlot) {
             const uint64_t footprint = slotFootprint(tensors[index]);
             if (!group.empty() && group_bytes + footprint > max_slot) {
                 break;
@@ -147,11 +174,17 @@ bool MMRdmaExporter::exportSlots(const torch::Tensor&                embedding,
 std::vector<py::bytes> MMRdmaExporter::exportEmbedding(torch::Tensor                embedding,
                                                        std::optional<torch::Tensor> pos_id,
                                                        std::vector<torch::Tensor>   extra_inputs) {
+    return exportEmbeddings({std::move(embedding)}, std::move(pos_id), std::move(extra_inputs));
+}
+
+std::vector<py::bytes> MMRdmaExporter::exportEmbeddings(std::vector<torch::Tensor>   embeddings,
+                                                        std::optional<torch::Tensor> pos_id,
+                                                        std::vector<torch::Tensor>   extra_inputs) {
     std::vector<MMRdmaSlotPB> slots;
     bool                      exported = false;
     {
         py::gil_scoped_release release;
-        exported = exportSlots(embedding, pos_id, extra_inputs, &slots);
+        exported = exportSlots(embeddings, pos_id, extra_inputs, &slots);
     }
 
     std::vector<py::bytes> output;
@@ -203,6 +236,11 @@ void registerMMRdmaExporter(py::module& module) {
         .def("export_embedding",
              &MMRdmaExporter::exportEmbedding,
              py::arg("embedding"),
+             py::arg("pos_id"),
+             py::arg("extra_inputs"))
+        .def("export_embeddings",
+             &MMRdmaExporter::exportEmbeddings,
+             py::arg("embeddings"),
              py::arg("pos_id"),
              py::arg("extra_inputs"))
         .def("offer", &MMRdmaExporter::offer)
