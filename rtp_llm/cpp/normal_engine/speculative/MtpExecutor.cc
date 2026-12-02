@@ -3052,23 +3052,6 @@ MtpExecutor::DSparkVerifyPlan MtpExecutor::runDSparkProposal(GptModelInputs&    
 
     auto verify_plan =
         isTpRank0() && !proposal_input.is_fake_stream ? prepareDSparkVerifyPlan(stream_groups) : DSparkVerifyPlan{};
-    // An idle DP rank still participates in proposal/target/commit collectives.
-    // Give only a purely fake decode batch the captured packed geometry. Its
-    // lengths are fixed before proposal and do not depend on fake confidence;
-    // real requests keep their planner, including seeded ones.
-    const int64_t fake_draft_budget = [&]() -> int64_t {
-        if (!isTpRank0() || !dspark_packed_verify_ || dspark_confidence_mode_ != "bounded"
-            || role_type_ != RoleType::DECODE || !proposal_input.is_fake_stream || dspark_verify_budget_ < 0
-            || dspark_verify_budget_ >= static_cast<int64_t>(propose_step_)) {
-            return -1;
-        }
-        const auto streams = stream_groups.allStreams();
-        return !streams.empty()
-                       && std::all_of(
-                           streams.begin(), streams.end(), [](const auto& stream) { return stream->isFakeStream(); }) ?
-                   dspark_verify_budget_ :
-                   -1;
-    }();
 
     const auto& draft_cache_cfg = cache_manager_->getMTPModuleCacheConfig(0);
     applyCacheStrideToModelInput(proposal_input, draft_cache_cfg);
@@ -3091,10 +3074,21 @@ MtpExecutor::DSparkVerifyPlan MtpExecutor::runDSparkProposal(GptModelInputs&    
             propose_output.logits,
             round_state.anchors,
             dspark_confidence_mode_ != "off" ? propose_output.dspark_confidence_hidden_logits : torch::Tensor());
-        if (fake_draft_budget >= 0) {
-            verify_plan.draft_budget                 = proposal_input.input_lengths.size(0) * fake_draft_budget;
+        const bool all_fake = proposal_input.is_fake_stream && [&stream_groups]() {
+            const auto streams = stream_groups.allStreams();
+            return !streams.empty() && std::all_of(streams.begin(), streams.end(), [](const auto& stream) {
+                return stream->isFakeStream();
+            });
+        }();
+        if (all_fake) {
+            draft_sampler_output.token_ids.zero_();
+        }
+        if (all_fake && dspark_packed_verify_ && dspark_confidence_mode_ == "bounded" && role_type_ == RoleType::DECODE
+            && dspark_verify_budget_ >= 0 && dspark_verify_budget_ < static_cast<int64_t>(propose_step_)) {
+            // Idle decode uses the captured packed geometry regardless of proposal confidence.
+            verify_plan.draft_budget                 = proposal_input.input_lengths.size(0) * dspark_verify_budget_;
             draft_sampler_output.valid_draft_lengths = torch::full({proposal_input.input_lengths.size(0)},
-                                                                   fake_draft_budget,
+                                                                   dspark_verify_budget_,
                                                                    round_state.anchors.options().dtype(torch::kInt32));
         } else if (verify_plan.draft_budget >= 0 && !dspark_packed_verify_) {
             // Packed verification plans prefixes together with its final

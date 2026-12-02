@@ -1058,6 +1058,14 @@ TEST(DSparkConfidenceSamplerTest, CapturedProposalKeepsCurrentConfidenceAndBorro
         EXPECT_TRUE(torch::allclose(actual.confidence_rates, expected.confidence_rates, 1.0e-6, 1.0e-6));
         previous_rates          = actual.confidence_rates;
         previous_rates_snapshot = actual.confidence_rates.clone();
+        if (round == 1) {
+            // Simulate an idle round clearing the borrowed IDs. Draft ID 2 maps to target ID 0,
+            // so suppress it for the next replay to make a stale zero visible in every slot.
+            actual.token_ids.zero_();
+            input.logits.select(1, 2).fill_(-100.0f);
+        } else if (round == 2) {
+            EXPECT_TRUE(expected.token_ids.ne(0).all().item<bool>());
+        }
     }
 }
 #endif
