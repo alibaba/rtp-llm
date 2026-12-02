@@ -4060,5 +4060,68 @@
       311,
       311
     ]
+  },
+  "idle_subscription_membership_change": {
+    "fixture": "Three real Navi cache server processes and a native GIG/VIPServer subscriber with an isolated simulated registry. Endpoints stayed alive while platform membership changed. Only the passive connection counter was polled until convergence.",
+    "source": "8b8c309228967bd15f64968902074d63d61f0310",
+    "samples": [
+      {
+        "phase": "initial",
+        "expected": 3,
+        "passive_channels": 3,
+        "elapsed_s": 0.0,
+        "diagnostics": {
+          "gig_nodes": 3,
+          "registry_error": 0,
+          "registry_nodes": 3,
+          "registry_ok": 1,
+          "registry_valid": 3
+        }
+      },
+      {
+        "phase": "withdraw_one",
+        "expected": 2,
+        "passive_channels": 2,
+        "elapsed_s": 2.008,
+        "diagnostics": {
+          "gig_nodes": 2,
+          "registry_error": 0,
+          "registry_nodes": 2,
+          "registry_ok": 1,
+          "registry_valid": 2
+        }
+      },
+      {
+        "phase": "withdraw_all",
+        "expected": 0,
+        "passive_channels": 0,
+        "elapsed_s": 2.012,
+        "diagnostics": {
+          "gig_nodes": 0,
+          "registry_error": -30005,
+          "registry_nodes": 0,
+          "registry_ok": 0,
+          "registry_valid": 0
+        },
+        "read": "unavailable",
+        "get_elapsed_s": 15.002
+      },
+      {
+        "phase": "republish_all",
+        "expected": 3,
+        "passive_channels": 3,
+        "elapsed_s": 1.017,
+        "diagnostics": {
+          "gig_nodes": 3,
+          "registry_error": 0,
+          "registry_nodes": 3,
+          "registry_ok": 1,
+          "registry_valid": 3
+        },
+        "exact_bytes": true,
+        "miss_after_delete": true
+      }
+    ],
+    "scope": "One controlled run. No production VIP membership changes."
   }
 }
