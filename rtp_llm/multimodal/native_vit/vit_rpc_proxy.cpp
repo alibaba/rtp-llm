@@ -1,4 +1,4 @@
-#include "model_rpc_service.pb.h"
+#include "image_shards.h"
 
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/impl/proto_utils.h>
@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <csignal>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -55,7 +56,7 @@ void forward_metadata(const Metadata& metadata, Append append) {
 
 struct Backend {
     explicit Backend(std::string target)
-        : address(std::move(target)), channel(create_channel(address)), stub(channel), status(channel) {}
+        : address(std::move(target)), channel(create_channel(address)), stub(channel), status(channel), image_stub(channel) {}
 
     static std::shared_ptr<grpc::Channel> create_channel(const std::string& address) {
         grpc::ChannelArguments settings;
@@ -68,6 +69,7 @@ struct Backend {
     const std::shared_ptr<grpc::Channel> channel;
     grpc::GenericStub stub;
     grpc::TemplatedGenericStub<StatusVersionPB, WorkerStatusPB> status;
+    grpc::TemplatedGenericStub<MultimodalInputsPB, MultimodalOutputPB> image_stub;
     // Accessed under the pool mutex. A value is the latest successful probe.
     std::optional<grpc::ByteBuffer> healthy_status;
     std::atomic<uint64_t> active{0}, forwarded{0}, embeddings{0}, errors{0};
@@ -76,12 +78,14 @@ struct Backend {
 struct Route {
     Backend* backend = nullptr;
     std::optional<grpc::ByteBuffer> local_reply;
+    std::function<Backend*()> reserve_peer;
 };
 
 class ForwardCall final : public grpc::ServerGenericBidiReactor {
 public:
     ForwardCall(grpc::GenericCallbackServerContext* server, Route route)
-        : server_(server), backend_(route.backend), local_reply_(std::move(route.local_reply)) {
+        : server_(server), backend_(route.backend), local_reply_(std::move(route.local_reply)),
+          reserve_peer_(std::move(route.reserve_peer)) {
         const std::string& method = server_->method();
         if (std::find(methods.begin(), methods.end(), method) == methods.end()) {
             Finish(grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "unknown ViT RPC"));
@@ -103,34 +107,115 @@ public:
             StartWriteAndFinish(&*local_reply_, grpc::WriteOptions{}, grpc::Status::OK);
             return;
         }
-        client_.set_deadline(server_->deadline());
-        forward_metadata(server_->client_metadata(), [this](auto key, auto value) {
-            client_.AddMetadata(key, value);
-        });
+        if (reserve_peer_ && start_split()) return;
+        configure(client_);
         ++backend_->forwarded;
         if (server_->method() == "/MultimodalRpcService/RemoteMultimodalEmbedding") ++backend_->embeddings;
         backend_->stub.UnaryCall(&client_, server_->method(), grpc::StubOptions{}, &request_, &reply_,
                           [this](grpc::Status status) { on_reply(std::move(status)); });
     }
 
-    void OnCancel() override { client_.TryCancel(); }
+    void OnCancel() override { client_.TryCancel(); peer_client_.TryCancel(); }
     void OnDone() override {
         if (backend_) --backend_->active;
+        if (peer_) --peer_->active;
         delete this;
     }
 
 private:
+    void configure(grpc::ClientContext& client) {
+        client.set_deadline(server_->deadline());
+        forward_metadata(server_->client_metadata(), [&client](auto key, auto value) {
+            client.AddMetadata(key, value);
+        });
+    }
+
+    struct Shard {
+        MultimodalInputsPB request;
+        MultimodalOutputPB output;
+        grpc::Status status;
+    };
+
+    bool start_split() {
+        // Deserialize a reference-counted copy so the ordinary route can
+        // still forward the original bytes when another request wins the race.
+        grpc::ByteBuffer copy(request_);
+        MultimodalInputsPB input;
+        if (!grpc::SerializationTraits<MultimodalInputsPB>::Deserialize(&copy, &input).ok() ||
+            !image_shards::eligible(input)) return false;
+        peer_ = reserve_peer_();
+        if (!peer_) return false;
+
+        shards_ = std::make_unique<std::array<Shard, 2>>();
+        auto& first = (*shards_)[0].request;
+        auto& second = (*shards_)[1].request;
+        first.Swap(&input);
+        second.set_request_id(first.request_id());
+        second.set_timeout_ms(first.timeout_ms());
+        const int cut = (first.multimodal_inputs_size() + 1) / 2;
+        for (int i = cut; i < first.multimodal_inputs_size(); ++i)
+            second.add_multimodal_inputs()->Swap(first.mutable_multimodal_inputs(i));
+        first.mutable_multimodal_inputs()->DeleteSubrange(cut, second.multimodal_inputs_size());
+        dispatch(0, *backend_, client_);
+        dispatch(1, *peer_, peer_client_);
+        return true;
+    }
+
+    void dispatch(int index, Backend& worker, grpc::ClientContext& client) {
+        configure(client);
+        ++worker.forwarded;
+        ++worker.embeddings;
+        auto& shard = (*shards_)[index];
+        worker.image_stub.UnaryCall(&client, server_->method(), grpc::StubOptions{}, &shard.request, &shard.output,
+            [this, index, &worker](grpc::Status status) {
+                (*shards_)[index].status = std::move(status);
+                if (!(*shards_)[index].status.ok()) {
+                    ++worker.errors;
+                    (index == 0 ? peer_client_ : client_).TryCancel();
+                }
+                if (remaining_.fetch_sub(1) == 1) finish_split();
+            });
+    }
+
+    void finish_split() {
+        auto& a = (*shards_)[0];
+        auto& b = (*shards_)[1];
+        if (!a.status.ok() || !b.status.ok()) {
+            const bool use_second = a.status.ok() ||
+                (a.status.error_code() == grpc::StatusCode::CANCELLED && !b.status.ok());
+            finish_from(use_second ? peer_client_ : client_, use_second ? b.status : a.status);
+            return;
+        }
+        if (!image_shards::merge(a.output, b.output, a.request.multimodal_inputs_size(),
+                                 b.request.multimodal_inputs_size())) {
+            Finish(grpc::Status(grpc::StatusCode::INTERNAL, "incompatible ViT image shard outputs"));
+            return;
+        }
+        bool owned = false;
+        if (a.output.ByteSizeLong() > message_limit) {
+            Finish(grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "merged ViT response exceeds message limit"));
+            return;
+        }
+        auto status = grpc::SerializationTraits<MultimodalOutputPB>::Serialize(a.output, &reply_, &owned);
+        shards_.reset();
+        finish_from(client_, std::move(status));
+    }
+
     void on_reply(grpc::Status status) {
-        forward_metadata(client_.GetServerInitialMetadata(), [this](auto key, auto value) {
+        if (!status.ok()) ++backend_->errors;
+        finish_from(client_, std::move(status));
+    }
+
+    void finish_from(grpc::ClientContext& client, grpc::Status status) {
+        forward_metadata(client.GetServerInitialMetadata(), [this](auto key, auto value) {
             server_->AddInitialMetadata(key, value);
         });
-        forward_metadata(client_.GetServerTrailingMetadata(), [this](auto key, auto value) {
+        forward_metadata(client.GetServerTrailingMetadata(), [this](auto key, auto value) {
             server_->AddTrailingMetadata(key, value);
         });
         if (status.ok()) {
             StartWriteAndFinish(&reply_, grpc::WriteOptions{}, std::move(status));
         } else {
-            ++backend_->errors;
             Finish(std::move(status));
         }
     }
@@ -138,14 +223,18 @@ private:
     grpc::GenericCallbackServerContext* server_;
     Backend* backend_;
     std::optional<grpc::ByteBuffer> local_reply_;
-    grpc::ClientContext client_;
+    std::function<Backend*()> reserve_peer_;
+    Backend* peer_ = nullptr;
+    std::unique_ptr<std::array<Shard, 2>> shards_;
+    std::atomic<int> remaining_{2};
+    grpc::ClientContext client_, peer_client_;
     grpc::ByteBuffer request_, reply_;
 };
 
 class VitProxy final : public grpc::CallbackGenericService {
 public:
-    VitProxy(char** first, char** last, size_t minimum, bool least_connections)
-        : minimum_(minimum), least_connections_(least_connections) {
+    VitProxy(char** first, char** last, size_t minimum, bool least_connections, bool split_idle)
+        : minimum_(minimum), least_connections_(least_connections), split_idle_(split_idle) {
         for (; first != last; ++first) workers_.push_back(std::make_unique<Backend>(*first));
     }
 
@@ -160,6 +249,7 @@ public:
         }
         wake_.notify_all();
         for (auto& probe : probes_) probe.join();
+        if (split_idle_) std::cerr << "split_requests=" << split_requests_ << '\n';
         for (const auto& worker : workers_)
             std::cerr << worker->address << " forwarded=" << worker->forwarded << " embeddings=" << worker->embeddings
                       << " errors=" << worker->errors << '\n';
@@ -169,11 +259,11 @@ public:
         const auto& method = context->method();
         const bool cache = method == "/MultimodalRpcService/GetCacheStatus";
         const bool status = method == worker_status || cache;
-        return new ForwardCall(context, select(status, cache));
+        return new ForwardCall(context, select(status, cache, method == methods[2]));
     }
 
 private:
-    Route select(bool status, bool cache) {
+    Route select(bool status, bool cache, bool embedding) {
         std::lock_guard lock(mutex_);
         size_t healthy = 0;
         size_t best = workers_.size();
@@ -195,8 +285,23 @@ private:
             return {nullptr, grpc::ByteBuffer(&empty, 1)};
         }
         if (!status) cursor_ = (best + 1) % workers_.size();
-        ++workers_[best]->active;
-        return {workers_[best].get(), std::nullopt};
+        auto* primary = workers_[best].get();
+        Route route{primary, std::nullopt};
+        if (embedding && split_idle_ && workers_.size() == 2 && primary->active == 0) {
+            auto* peer = workers_[1 - best].get();
+            if (peer->healthy_status && peer->active == 0) {
+                route.reserve_peer = [this, primary, peer]() -> Backend* {
+                    std::lock_guard lock(mutex_);
+                    if (!primary->healthy_status || primary->active != 1 || !peer->healthy_status || peer->active != 0)
+                        return nullptr;
+                    ++peer->active;
+                    ++split_requests_;
+                    return peer;
+                };
+            }
+        }
+        ++primary->active;
+        return route;
     }
 
     void probe_loop(Backend& worker) {
@@ -232,7 +337,8 @@ private:
     }
 
     const size_t minimum_;
-    const bool least_connections_;
+    const bool least_connections_, split_idle_;
+    uint64_t split_requests_ = 0;
     size_t cursor_ = 0;
     std::vector<std::unique_ptr<Backend>> workers_;
     std::vector<std::thread> probes_;
@@ -245,13 +351,15 @@ private:
 int main(int argc, char** argv) {
     int first = 2;
     size_t minimum = 1;
-    bool least_connections = false;
+    bool least_connections = false, split_idle = false;
     if (argc > 4 && std::string_view(argv[2]) == "--pool") {
         const std::string_view count(argv[3]), strategy(argv[4]);
         auto parsed = std::from_chars(count.begin(), count.end(), minimum);
         if (parsed.ec != std::errc{} || parsed.ptr != count.end() || !minimum ||
-            (strategy != "round_robin" && strategy != "least_connections")) return 2;
-        least_connections = strategy == "least_connections";
+            (strategy != "round_robin" && strategy != "least_connections" && strategy != "split_idle")) return 2;
+        split_idle = strategy == "split_idle";
+        least_connections = split_idle || strategy == "least_connections";
+        if (split_idle && argc - 5 != 2) return 2;
         first = 5;
     }
     if (argc <= first || minimum > static_cast<size_t>(argc - first)) {
@@ -267,7 +375,7 @@ int main(int argc, char** argv) {
         std::cerr << "failed to configure shutdown signals\n";
         return 1;
     }
-    VitProxy proxy(argv + first, argv + argc, minimum, least_connections);
+    VitProxy proxy(argv + first, argv + argc, minimum, least_connections, split_idle);
     proxy.start();
     grpc::ServerBuilder builder;
     builder.SetMaxSendMessageSize(message_limit);

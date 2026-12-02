@@ -15,9 +15,9 @@ def create_mm_output_transport(
     if transport_config is None or transport_config.mode == MM_TRANSPORT_MODE_GRPC:
         logging.info("[VIT] mm transport mode grpc: RDMA backend disabled")
         if native_inline:
-            from rtp_llm.multimodal.native_vit.inline import pack_tensor
+            from rtp_llm.multimodal.native_vit.inline import pack_tensor_into
 
-            backend = GrpcInlineOutputBackend(pack_tensor)
+            backend = GrpcInlineOutputBackend(pack_into=pack_tensor_into)
         else:
             backend = GrpcInlineOutputBackend()
     elif transport_config.mode == MM_TRANSPORT_MODE_RDMA:

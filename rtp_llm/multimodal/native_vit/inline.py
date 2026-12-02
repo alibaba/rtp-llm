@@ -13,10 +13,19 @@ _FIELDS = {
 }
 
 
-def pack_tensor(tensor):
+def pack_tensor_into(out, tensor):
     if tensor is None:
-        return TensorPB()
+        return 0
     dtype, field = _FIELDS[tensor.dtype]
     with cuda_graph_gate.operation():
         payload = load_extension().inline_tensor_payload(tensor)
-    return TensorPB(data_type=dtype, shape=list(tensor.shape), **{field: payload})
+    out.data_type = dtype
+    out.shape.extend(tensor.shape)
+    setattr(out, field, payload)
+    return len(payload)
+
+
+def pack_tensor(tensor):
+    out = TensorPB()
+    pack_tensor_into(out, tensor)
+    return out

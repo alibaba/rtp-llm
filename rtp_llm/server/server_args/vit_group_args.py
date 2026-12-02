@@ -286,7 +286,7 @@ def init_vit_group_args(parser, vit_config):
         bind_to=(vit_config, "vit_proxy_load_balance_strategy"),
         type=str,
         default="round_robin",
-        help="VIT代理服务器的负载均衡策略，可选值: 'round_robin' 或 'least_connections'",
+        help="VIT代理服务器的负载均衡策略，可选 round_robin、least_connections，双卡 C++ proxy 也可用 split_idle 在两卡空闲时分摊多图请求",
     )
     vit_group.add_argument(
         "--vit_proxy_min_healthy_workers",

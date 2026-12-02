@@ -156,6 +156,14 @@ For two independent MI308X replicas behind the same C++ proxy, set
 ordinals 0 and 1 in order. Each worker loads its own weights on its assigned
 GPU and shares its cache and weights between that worker's two forward threads.
 
+To divide a multi-image request between two idle replicas, set
+`--vit_proxy_load_balance_strategy split_idle`. On the inline URL-image path
+the proxy reserves both workers, sends contiguous groups in parallel, and
+returns one response in the original image order. Idle means that the proxy
+has no outstanding calls to either worker. When either worker is busy, or the
+request contains a single image, it sends the whole request to the healthy
+worker with the fewest outstanding calls. It rotates between tied workers.
+
 With public gRPC port B, worker i uses gRPC B+2i+1 and HTTP B+2i+2 (i starts at
 zero). Reserve these ports as well as the public HTTP port. An HTTP management
 process serves aggregate health and fans profiling requests out to all workers.

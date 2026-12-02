@@ -468,6 +468,9 @@ def _start_vit_server_impl(
     load_gpu_nic_affinity()
 
     cpp_proxy = py_env_configs.vit_config.vit_cpp_proxy_bin
+    strategy = py_env_configs.vit_config.vit_proxy_load_balance_strategy
+    if strategy == "split_idle" and (not cpp_proxy or vit_server_count != 2):
+        raise ValueError("split_idle requires a C++ proxy with two ViT worker processes")
     if cpp_proxy:
         if py_env_configs.vit_config.output_transport.mode != "grpc":
             raise ValueError("vit_cpp_proxy_bin requires inline gRPC transport")
@@ -478,8 +481,7 @@ def _start_vit_server_impl(
                     f"{vit_server_count} C++ proxy ViT workers need distinct GPUs, "
                     f"but only {device_count} are visible"
                 )
-            strategy = py_env_configs.vit_config.vit_proxy_load_balance_strategy
-            if strategy not in ("round_robin", "least_connections"):
+            if strategy not in ("round_robin", "least_connections", "split_idle"):
                 raise ValueError(f"Unsupported ViT routing strategy: {strategy}")
         if not os.path.isfile(cpp_proxy) or not os.access(cpp_proxy, os.X_OK):
             raise ValueError(

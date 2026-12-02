@@ -38,9 +38,20 @@ class RtpImagePreprocess:
             config.mm_preprocess_max_workers,
         )
 
-    def supports(self, item):
+    @staticmethod
+    def supports(item):
         if item.mm_type not in (MMUrlType.DEFAULT, MMUrlType.IMAGE):
             return False
+        tensor = item.tensor
+        # QueryConverter::transQuery supplies torch::empty(1) for URL images.
+        # Its contents are uninitialized. Only its metadata identifies this case.
+        legacy_url_image = (
+            item.mm_type == MMUrlType.IMAGE
+            and bool(item.url)
+            and tensor.device.type == "cpu"
+            and tensor.dtype == torch.float32
+            and tensor.shape == (1,)
+        )
         options = item.mm_preprocess_config
         return (
             max(
@@ -52,7 +63,7 @@ class RtpImagePreprocess:
             )
             <= 0
             and not getattr(options, "crop_positions", ())
-            and not item.tensor.numel()
+            and (tensor.numel() == 0 or legacy_url_image)
         )
 
     def submit(self, work_item):

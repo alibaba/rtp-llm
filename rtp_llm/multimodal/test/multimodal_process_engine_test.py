@@ -634,6 +634,25 @@ class MMProcessEngineGpuBatchTest(TestCase):
             [list(_DEFAULT_CONFIG) for _ in range(n)],
         )
 
+    def test_native_preprocess_accepts_prefill_url_image_placeholder(self):
+        from rtp_llm.multimodal.native_vit.runtime import RtpImagePreprocess
+
+        url = "https://example.test/image.webp"
+        for source, kind, tensor, width, expected in (
+            (url, MMUrlType.IMAGE, torch.empty(0), -1, True),
+            (url, MMUrlType.IMAGE, torch.empty(1), -1, True),
+            ("", MMUrlType.IMAGE, torch.empty(1), -1, False),
+            (url, MMUrlType.TENSOR, torch.empty(1), -1, False),
+            (url, MMUrlType.IMAGE, torch.empty(1, 1), -1, False),
+            (url, MMUrlType.IMAGE, torch.empty(1, dtype=torch.int32), -1, False),
+            (url, MMUrlType.IMAGE, torch.empty(1), 224, False),
+        ):
+            with self.subTest(kind=kind, source=source, tensor=tensor.shape, width=width):
+                options = MMPreprocessConfig()
+                options.width = width
+                item = MultimodalInput(source, kind, tensor, options)
+                self.assertEqual(RtpImagePreprocess.supports(item), expected)
+
     def test_native_workers_selected_by_engine_config(self):
         config = VitConfig()
         config.vit_cpp_streams = 2
