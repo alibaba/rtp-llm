@@ -1,7 +1,7 @@
 {
   "schema": "navisched-cache-cluster-acceptance/v2",
   "status": "IN_PROGRESS",
-  "updated_at_unix": 1796219102,
+  "updated_at_unix": 1796228847,
   "requirements": {
     "site": "na61",
     "same_site_as_h3": true,
@@ -98,9 +98,8 @@
     "per_worker_resource_configuration_preserved": true
   },
   "pending": [
-    "verify 1,500 concurrently ready H3 GPU workers with full production input",
-    "verify the new idle QPS series in a long-lived cloud client and, after rollout, in the storage service",
-    "apply the new images to the active full workload and storage nodes at an authorized transition, then verify the production error trends"
+    "Observe full-input worker allocation, sustained write traffic and verified recovery at the requested 1,500-worker concurrency.",
+    "Verify the new storage-side idle QPS series after the in-memory storage service transitions to the prepared image."
   ],
   "historical_evidence": {
     "scope": "Superseded EA119/EA120 ten-node 8 CPU / 96 GiB tests; deployments were deleted. These results do not prove current NA61 16 CPU / 120 GiB acceptance.",
@@ -4616,5 +4615,178 @@
       }
     ],
     "qps_sum_check": "Every displayed client/server QPS bucket equals the sum of its underlying status buckets."
+  },
+  "h3_2104_timeout_review": {
+    "workflow_instance": 6259724,
+    "job": 6259751,
+    "client_image": 2104,
+    "gig_subscription": {
+      "bootstrap_http_s": 1,
+      "sdk_timer_s": 5,
+      "bootstrap_refresh_after_success_s": 300,
+      "gig_refresh_s": 2,
+      "gig_domain_query_timeout_s": 10,
+      "empty_snapshot_wait_ms": 15000,
+      "diagnostic_query_on_empty_ms": 1000,
+      "channel_reconnect_backoff_ms": 250,
+      "routes": {
+        "healthy_business_image": "/vipserver/serverlist-sh?nofix=1",
+        "provider": "Whale/Carbon",
+        "subscriber": "GIG"
+      },
+      "observations": "A 10s bootstrap outage recovered in 12s on the first blocked query. An idle native client saw membership changes in 1.0 to 2.1s in the test registry. A real image-2104 cloud client verified its data and cold-session cleanup after 180s idle."
+    },
+    "cache_data": {
+      "rpc_budget_ms": 5000,
+      "get_list_max_ms": 1667,
+      "scope": "The read budget starts after node discovery. LIST queries all nodes at once. GET selects one replica per chunk and shares remaining time across attempts. Validation between batches consumes elapsed budget, and already received replies and final assembly can complete after it. Fresh append can perform a separate initial read. Cold delete shares one budget between metadata and deletion.",
+      "cold_get_512MiB_same_site_verified": 100,
+      "cold_get_512MiB_p99_s": 4.1127,
+      "cold_get_1GiB_s": 7.837,
+      "cold_get_1GiB_profile_ms": {
+        "list_get_batches": 1378.74,
+        "validate_and_collect": 4608.7,
+        "assemble": 772.25
+      },
+      "real_worker_checkpoint_loads_s": [
+        15.98,
+        21.375
+      ],
+      "real_worker_checkpoint_load_event_count": 6,
+      "current_real_cold_reads": [
+        {
+          "validated_prefix_bytes": 211309114,
+          "cold_get_ms": 1777.1,
+          "committed_step": 1,
+          "total_steps": 4
+        },
+        {
+          "validated_prefix_bytes": 535929501,
+          "cold_get_ms": 4623.97,
+          "committed_step": 4,
+          "total_steps": 4
+        },
+        {
+          "validated_prefix_bytes": 572240073,
+          "cold_get_ms": 4027.98,
+          "committed_step": 4,
+          "total_steps": 4
+        }
+      ],
+      "configuration_decision": "Retain the current discovery and data budgets for now. Same-site measurements and historical business loads do not establish cross-site tail latency at 1,500 concurrent workers."
+    },
+    "inference": {
+      "case_s": 5400,
+      "scheduler_rpc_s": 5370,
+      "model_init_s": 3600,
+      "model_init_attempts": 2,
+      "actor_setup_s": 600,
+      "actor_task_default_s": 13231,
+      "ray_no_progress_default_s": 13831,
+      "gpu_idle_without_task_s": 120,
+      "resource_wait_has_deadline": false
+    },
+    "cleanup": {
+      "grace_s": 30,
+      "queue_limit": 64,
+      "retryable_attempts_per_stage": 2,
+      "retry_pause_s": 0.25,
+      "shutdown_drain_s": 60,
+      "observed_at": "2026-12-03T00:27:14.613927+08:00",
+      "current_attempt_log": {
+        "samples": 295,
+        "distinct_prefixes": 295,
+        "after_grace_queue_delay_ms": {
+          "n": 295,
+          "median": 0.1,
+          "p95": 0.1,
+          "max": 2062.3
+        },
+        "cleanup_work_ms": {
+          "n": 295,
+          "median": 8.4,
+          "p95": 29.9,
+          "max": 3304.2
+        },
+        "grace_plus_queue_and_cleanup_s": {
+          "n": 295,
+          "median": 30.01,
+          "p95": 30.03,
+          "max": 33.3
+        },
+        "deferred_events": 0,
+        "retry_events": 0,
+        "queue_full_events": 0
+      },
+      "first_key_sample": {
+        "keys": 64,
+        "nodes": 10,
+        "empty_and_acknowledged": 38,
+        "nonempty_without_ack": 26,
+        "physical_records": 24288,
+        "unique_chunks": 12144,
+        "unique_GiB": 11.202
+      },
+      "interrupted_control": {
+        "sampled_keys_without_completion_marker": 32,
+        "keys_with_chunks": 30,
+        "unique_GiB": 12.961
+      }
+    },
+    "artifact_recovery": {
+      "prior_full_job": 6255595,
+      "recorded_30s_oss_timeouts": 150,
+      "commit": 94,
+      "input": 56,
+      "first_attempt_final_failure": "OSS CopyObject hit a 30s socket read timeout during canonical MP4 repair. The earlier exception that caused the driver to enter its final recovery pass was not in the captured traceback.",
+      "copy_socket_budget_s": 90,
+      "conditional_copy_seconds": [
+        29.54,
+        24.26,
+        32.43
+      ],
+      "verified_winning_video_bytes": [
+        12433012,
+        10074131,
+        12286674
+      ],
+      "verification": "Validated each full SHA-256, byte count, byte-identical receipt and unchanged completion marker. The second full listing found 6121/6121 canonical videos and receipts.",
+      "future_template": {
+        "phase": "verified",
+        "template": 1217262,
+        "workflow": 1217263,
+        "image_id": 2104,
+        "source": "99fd4477d2acde024c7760b8de14ce48123f2bd3",
+        "requested_workers": 1500,
+        "original_parameters_preserved": true,
+        "started_full_instance": false
+      },
+      "focused_tests_133": 51,
+      "running_instance_source_changed": false
+    },
+    "storage_window": {
+      "omega_job": 6259751,
+      "current_deployment_id": "6b0e80f1cba97b58196ddafe",
+      "nodes": 10,
+      "aligned_20s_buckets": 87,
+      "incomplete_buckets_excluded": 1,
+      "window": [
+        "2026-12-02T23:22:00+08:00",
+        "2026-12-02T23:51:00+08:00"
+      ],
+      "node_quota_GiB": 120,
+      "node_cache_budget_GiB": 115,
+      "node_execution_reserve_GiB": 5,
+      "node_cache_min_max_GiB_at_end": [
+        52.764,
+        53.822
+      ],
+      "cache_total_GiB_at_end": 532.434,
+      "peak_sampled_pod_memory_GiB": 59.546,
+      "min_observed_pod_headroom_GiB": 60.454,
+      "minimum_node_remaining_cache_GiB": 56.863,
+      "max_budget_identity_error_MiB": 0.0,
+      "scope": "Each intersection timestamp covers ten verified storage pod IPs, all cache clients and existing cached data. Memory is the sampled platform pod gauge, distinct from cache charge. This window precedes GPU registration for job 6259751."
+    }
   }
 }
