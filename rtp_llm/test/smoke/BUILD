@@ -344,5 +344,10 @@ custom_smoke_test(
     smoke_args = "--tp_size 4 --ep_size 4 --dp_size 1 --world_size 4 --act_type BF16 --fp8_kv_cache 1 --seq_size_per_block 128 --max_seq_len 4096 --max_context_batch_size 1 --concurrency_limit 4 --enable_cuda_graph 1 --reuse_cache 1 --load_method fastsafetensors --reserver_runtime_mem_mb 32768 --sp_type dspark --sp_model_type deepseek_v41_dspark --sp_act_type BF16 --gen_num_per_cycle 3 --decode_capture_config 1,2,4",
     gpu_type = ["SM100_ARM_CU13"],
     tags = ["dsv41_cuda13", "model_contract", "dspark_contract"],
-    data = ["//rtp_llm:sdk", "deepseek_v41_contract_test.py"],
+    test_envs = {"REDUNDANT_EXPERT": "64"},
+    data = [
+        "//rtp_llm:sdk",
+        "data/model/deepseek_v41/dspark_ep4_responses.json",
+        "deepseek_v41_contract_test.py",
+    ],
 )

@@ -141,26 +141,23 @@ class MoeConfigPropagationTest(unittest.TestCase):
                 )
                 self.assertEqual(adapter.moe_w1_layout, layout)
 
-    def test_physical_experts_must_partition_evenly_across_ep_ranks(self):
+    def test_physical_experts_are_padded_to_partition_evenly_across_ep_ranks(self):
         config = ModelConfig()
         config.expert_num = 64
         parallelism = ParallelismConfig()
         parallelism.ep_size = 8
-        for redundant in (0, 5, 8):
+        for redundant, physical in ((0, 64), (5, 72), (8, 72)):
             with self.subTest(redundant=redundant):
                 config.eplb_config.redundant_expert = redundant
-                if redundant == 5:
-                    with self.assertRaisesRegex(ValueError, "69.*divisible.*8"):
-                        MoEConfigAdapter(config, parallelism, MoeConfig())
-                else:
-                    ranges = []
-                    for rank in range(8):
-                        parallelism.ep_rank = rank
-                        adapter = MoEConfigAdapter(config, parallelism, MoeConfig())
-                        ranges.extend(
-                            range(adapter.local_expert_start, adapter.local_expert_end)
-                        )
-                    self.assertEqual(ranges, list(range(64 + redundant)))
+                ranges = []
+                for rank in range(8):
+                    parallelism.ep_rank = rank
+                    adapter = MoEConfigAdapter(config, parallelism, MoeConfig())
+                    ranges.extend(
+                        range(adapter.local_expert_start, adapter.local_expert_end)
+                    )
+                self.assertEqual(ranges, list(range(physical)))
+                self.assertEqual(config.eplb_config.redundant_expert, redundant)
 
     def _assert_independently_sized_qwen_shared_expert(
         self, config, model_cls, shared_width, routed_width, *, stacked=False

@@ -241,6 +241,7 @@ class DSparkRuntimeConfigTest(unittest.TestCase):
                 target_config.eplb_config.eplb_metrics_snapshot_max_files = 5
                 draft_config.eplb_config = EPLBConfig()
                 target_config.capture_aux_hidden_layer_ids = None
+                draft_config.expert_num = 128 if should_setup_dspark else 0
                 draft_config.tokenizer_path = ""
                 draft_config.ckpt_path = ""
                 draft_config.max_seq_len = 0

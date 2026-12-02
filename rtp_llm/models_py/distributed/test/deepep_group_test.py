@@ -1,8 +1,8 @@
-"""DeepEP initialization contracts; buffer allocation is mocked."""
+"""EP wrapper initialization contracts with native communication mocked."""
 
 from types import SimpleNamespace
 from unittest import TestCase, main
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch.distributed as dist
 
@@ -12,6 +12,10 @@ from rtp_llm.models_py.distributed.deepep_wrapper import (
     DeepEPMode,
     DeepEPWrapper,
     init_deepep_wrapper,
+)
+from rtp_llm.models_py.distributed.moriep_wrapper import (
+    MoriEPWrapper,
+    init_moriep_wrapper,
 )
 from rtp_llm.ops import MoeConfig, ParallelismConfig
 
@@ -57,6 +61,31 @@ class DeepEPGroupTest(TestCase):
             init_deepep_wrapper(self.engine, self.model)
             init_buffer.assert_called_once_with(world)
             lookup.assert_not_called()
+
+    def test_ep_wrappers_size_buffers_before_weight_loading(self):
+        self.model.expert_num = 384
+        self.parallel.world_size = 28
+        self.parallel.dp_size = 28
+        self.parallel.ep_size = 28
+        self.parallel.local_world_size = 4
+        for replicas, total, per_rank in ((0, 392, 14), (64, 448, 16)):
+            with self.subTest(replicas=replicas):
+                self.model.eplb_config.redundant_expert = replicas
+                with (
+                    patch.object(DeepEPWrapper, "supported", return_value=True),
+                    patch.object(DeepEPWrapper, "create") as create_deepep,
+                    patch.object(dist, "is_initialized", return_value=True),
+                    patch.object(dist, "group", SimpleNamespace(WORLD=object())),
+                    patch("torch._C._distributed_c10d._register_process_group"),
+                    patch.dict("sys.modules", {"mori": Mock()}),
+                    patch.object(MoriEPWrapper, "_create") as create_moriep,
+                ):
+                    init_deepep_wrapper(self.engine, self.model)
+                    init_moriep_wrapper(self.engine, self.model)
+                self.assertEqual(create_deepep.call_args.args[0].expert_num, total)
+                self.assertEqual(
+                    create_moriep.call_args.args[0].num_experts_per_rank, per_rank
+                )
 
     def test_pp_init_uses_stage_group(self):
         self.parallel.pp_size = 2

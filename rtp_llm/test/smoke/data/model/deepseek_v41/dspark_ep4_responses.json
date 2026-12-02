@@ -1,0 +1,26 @@
+{
+  "short_uncached": {
+    "output_ids": [[11111, 603, 671, 6102, 294, 8760, 344, 11111, 603, 671, 6102, 294, 8760, 344, 11111, 603, 671, 6102, 294, 8760, 344, 11111, 603, 671]],
+    "response": " Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe"
+  },
+  "prefill_reference_0": {
+    "output_ids": [[11111]],
+    "response": " Paris"
+  },
+  "prefill_reference_1": {
+    "output_ids": [[603]],
+    "response": ".\n"
+  },
+  "prefill_reference_2": {
+    "output_ids": [[1]],
+    "response": ""
+  },
+  "long_uncached": {
+    "output_ids": [[1606, 305, 270, 41273, 515, 3530, 294, 8331, 16, 1]],
+    "response": " long and the archive was full of stories."
+  },
+  "long_cache_hit": {
+    "output_ids": [[1606, 305, 270, 41273, 515, 3530, 16, 1]],
+    "response": " long and the archive was full."
+  }
+}

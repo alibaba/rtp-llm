@@ -389,6 +389,8 @@ class ModelFactory:
         """
         model_cls = ModelFactory.get_model_cls(model_args.model_type)
         model_config = model_cls._create_config(model_args.ckpt_path)
+        if eplb_config is not None:
+            model_config.eplb_config = eplb_config
         build_model_config(
             model_config=model_config,
             model_args=model_args,
@@ -419,10 +421,6 @@ class ModelFactory:
         model_config.render_config = (
             render_config if render_config is not None else RenderConfig()
         )
-
-        # Set eplb_config
-        if eplb_config is not None:
-            model_config.eplb_config = eplb_config
 
         logging.info("model_config: %s", model_config.to_string())
 
@@ -529,7 +527,10 @@ class ModelFactory:
             f"ckpt_path: {propose_model_config.ckpt_path}, quantization: {propose_model_config.quantization}"
         )
 
-        if sp_config.type == SpeculativeType.DSPARK:
+        if (
+            sp_config.type == SpeculativeType.DSPARK
+            and propose_model_config.expert_num > 0
+        ):
             propose_model_config.eplb_config = model_config.eplb_config
 
         # Build propose model config (no finalize_scheduler_config for propose model)

@@ -19,6 +19,10 @@ from typing import Dict, Optional
 
 import torch
 
+from rtp_llm.models_py.kernels.cuda.quant_layouts import (
+    transform_fp4_mega_weights_in_batches,
+)
+
 from ..._profiler import record_function_range
 from ...quant_layouts import FP4_BLOCK, prepare_fp4_weight_scale_for_deepgemm
 from ..input_packer import get_mega_moe_input_packer
@@ -350,8 +354,11 @@ class MegaMoEStrategy(RoutedExpertsStrategy):
         s2_int = prepare_fp4_weight_scale_for_deepgemm(s2_raw, D, inter, E)
         del s2_raw
         torch.cuda.empty_cache()
-        (l1_w, l1_sf), (l2_w, l2_sf) = deep_gemm.transform_weights_for_mega_moe(
-            (w13, s13_int), (w2, s2_int)
+        (l1_w, l1_sf), (l2_w, l2_sf) = transform_fp4_mega_weights_in_batches(
+            (w13, s13_int),
+            (w2, s2_int),
+            reuse_inputs=True,
+            transform_batch=deep_gemm.transform_weights_for_mega_moe,
         )
         self._mega_l1_w = l1_w
         self._mega_l1_sf = l1_sf

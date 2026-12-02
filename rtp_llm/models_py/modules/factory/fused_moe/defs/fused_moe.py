@@ -209,6 +209,7 @@ class FusedMoeDataRouter(ABC):
 
 
 class FusedMoeExpertExecutor(ABC):
+    supports_eplb_gate_pack = False
     includes_shared_expert = False
     execute_empty_inputs = False
 
@@ -347,9 +348,9 @@ class FusedMoe(torch.nn.Module):
     @property
     def supports_gate_pack(self) -> bool:
         return bool(
-            self.eplb_layer is None
-            and self.router.supports_gate_pack
+            self.router.supports_gate_pack
             and self.fused_experts.supports_gate_pack
+            and (self.eplb_layer is None or self.fused_experts.supports_eplb_gate_pack)
         )
 
     def forward_gate_pack(

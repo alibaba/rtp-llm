@@ -300,29 +300,29 @@ class MegaMoeFusedBackend(MegaMoeExecutor):
     """Adapter for the legacy fused kernel's separate shared-workspace ABI."""
 
     includes_shared_expert = True
+    _fp4_layout_key = "transform_weights_for_mega_moe_fused"
     _defer_jit_until_shared_weights = True
 
     @classmethod
     def check_conditions(cls, checker, config) -> None:
         super().check_conditions(checker, config)
         try:
-            from deep_gemm import (
-                transform_shared_expert_weights_for_mega_moe_fused,
-                transform_weights_for_mega_moe_fused,
-            )
+            import deep_gemm
         except ImportError:
             checker.check(False)
             return
-        checker.check(callable(transform_weights_for_mega_moe_fused))
-        checker.check(callable(transform_shared_expert_weights_for_mega_moe_fused))
-
-    def _routed_transform(self):
-        import deep_gemm
-
-        return deep_gemm.transform_weights_for_mega_moe_fused
+        checker.check(
+            hasattr(deep_gemm, "transform_shared_expert_weights_for_mega_moe_fused")
+        )
 
     def _allocate_mega_buffer(self):
         return get_or_create_mega_buf_fused(**self._buffer_kwargs())
+
+    @staticmethod
+    def _transform_fp4_batch(l1, l2):
+        import deep_gemm
+
+        return deep_gemm.transform_weights_for_mega_moe_fused(l1, l2)
 
     def setup_shared_expert_from_fp8(
         self,

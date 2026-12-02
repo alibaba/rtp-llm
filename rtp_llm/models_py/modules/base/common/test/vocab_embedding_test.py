@@ -180,7 +180,7 @@ class WeightResidencyContractTest(unittest.TestCase):
         sentinel = object()
         loader._load_from_ft_style = lambda device: sentinel
         loader._load_dynamic_weights = lambda *args: None
-        loader._init_eplb_weight = lambda *args: None
+        loader._init_expert_routing_tables = lambda *args: None
         embedding = torch.randn(7, 8, dtype=torch.bfloat16)
         head = torch.randn(7, 8, dtype=torch.bfloat16, device="cuda")
         self.assertIs(

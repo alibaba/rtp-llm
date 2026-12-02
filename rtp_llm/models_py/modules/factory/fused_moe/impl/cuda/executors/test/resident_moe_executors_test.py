@@ -407,8 +407,7 @@ def _mega_cfg() -> SimpleNamespace:
     """The configuration fields MegaMoE's two weight transforms read.
 
     Everything EP-related belongs to the second half of ``setup_weights``, which allocates the
-    symmetric buffer and needs more than one GPU; the transforms below take ``deep_gemm`` as an
-    argument and touch no distributed state at all.
+    symmetric buffer and needs more than one GPU. The weight transforms run on a single GPU.
     """
     return SimpleNamespace(
         dim=_MEGA_DIM,
@@ -416,6 +415,7 @@ def _mega_cfg() -> SimpleNamespace:
         moe_w1_layout="gate_up",
         n_local_experts=_MEGA_EXPERTS,
         n_routed_experts=_MEGA_EXPERTS,
+        physical_expert_num=_MEGA_EXPERTS,
         n_activated_experts=2,
         ep_size=1,
         n_shared_experts=1,
@@ -486,7 +486,7 @@ def _run_mega_transforms(executor, layer_weights, deep_gemm, inter: int) -> list
     adapt_split_moe_weights(
         layer_weights, _MEGA_INTER, executor.cfg.n_shared_experts, _CHECKPOINT_NAMES
     )
-    executor._transform_routed_weights(layer_weights, deep_gemm, inter)
+    executor._transform_routed_weights(layer_weights, inter)
     executor._setup_shared_expert_weights(layer_weights, deep_gemm, _MEGA_DIM, inter)
     return [
         executor._mega_l1_w,
@@ -525,7 +525,7 @@ class MegaMoeSEResidentTest(_ResidentCase):
             for source_inter in (480, 512):
                 cfg = _mega_cfg()
                 cfg.moe_inter_dim = source_inter
-                _mega_executor(cfg)._transform_routed_weights({}, None, 512)
+                _mega_executor(cfg)._transform_routed_weights({}, 512)
         keys = [call.kwargs["transform_key"] for call in record.call_args_list]
         self.assertNotEqual(keys[0], keys[1])
 

@@ -9,7 +9,13 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 import torch
 
 from rtp_llm.config.layer_partition import local_layer_range
-from rtp_llm.config.mega_moe import has_fused_shared_experts, is_fp4_mega_moe_strategy
+from rtp_llm.config.mega_moe import (
+    FP4_MEGA_MOE_STRATEGIES,
+    FUSED_SHARED_STRATEGIES,
+    has_fused_shared_experts,
+    is_fp4_mega_moe_strategy,
+)
+from rtp_llm.config.model_config import get_padded_expert_num
 from rtp_llm.config.quant_config import (
     Fp8PerTensorQuantConfig,
     ModelOptFp4Config,
@@ -337,18 +343,17 @@ class ModelDeployWeightInfo:
         self.dp_rank = parallelism_config.dp_rank
         self.pp_size = parallelism_config.pp_size
         self.pp_rank = parallelism_config.pp_rank
-        local_world_size = parallelism_config.local_world_size
+        self.local_world_size = parallelism_config.local_world_size
+        group_base = parallelism_config.world_rank - self.ep_rank
+        self.ep_world_ranks = range(group_base, group_base + self.ep_size)
         if self.pp_size > 1:
-            # An EP group is ep_size contiguous world ranks starting at
-            # world_rank - ep_rank; count the machines it actually spans.
-            group_base = parallelism_config.world_rank - self.ep_rank
             num_nodes = (
-                (group_base + self.ep_size - 1) // local_world_size
-                - group_base // local_world_size
+                self.ep_world_ranks[-1] // self.local_world_size
+                - group_base // self.local_world_size
                 + 1
             )
         else:
-            num_nodes = parallelism_config.world_size // local_world_size
+            num_nodes = parallelism_config.world_size // self.local_world_size
         self.num_nodes = num_nodes
         self.ffn_tp_rank = parallelism_config.get_ffn_tp_rank()
         self.ffn_tp_size = parallelism_config.get_ffn_tp_size()
@@ -394,10 +399,10 @@ class ModelDeployWeightInfo:
         self._is_gated_activation = model_config.isGatedActivation()
         self.expert_num_ = model_config.expert_num
         self.moe_n_group_ = model_config.moe_n_group
-        self.enable_eplb_ = model_config.eplb_config.enable_eplb()
-        self.phy_exp_num_ = model_config.eplb_config.phy_exp_num(
-            model_config.expert_num
-        )
+        eplb = model_config.eplb_config
+        self.enable_eplb_ = eplb.enable_eplb()
+        self.phy_exp_num_ = get_padded_expert_num(model_config, self.ep_size)
+        eplb.redundant_expert = self.phy_exp_num_ - self.expert_num_
         self.moe_k_ = model_config.moe_k
         self.moe_layer_index_ = model_config.moe_layer_index
         self.moe_style_ = model_config.moe_style

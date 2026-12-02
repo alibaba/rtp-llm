@@ -29,12 +29,14 @@ def _config(
     strategy="auto",
     world_size=None,
     has_shared_expert_gate=False,
+    physical_expert_num=None,
 ):
     return Fp8Fp4MoeRuntimeConfig(
         layer_id=0,
         hidden_size=512,
         moe_inter_dim=256,
         expert_num=16,
+        physical_expert_num=physical_expert_num,
         moe_k=4,
         n_shared_experts=n_shared_experts,
         swiglu_limit=10.0,
@@ -84,9 +86,12 @@ class Fp8Fp4StrategySelectionTest(unittest.TestCase):
         return_value=True,
     )
     def test_auto_uses_mega_without_shared_experts(self, _):
-        self.assertIsInstance(
-            _registry().get_strategy(_config(ep_size=2)), CudaMegaMoeStrategy
-        )
+        for physical_experts in (16, 24):
+            with self.subTest(physical_experts=physical_experts):
+                config = _config(ep_size=2, physical_expert_num=physical_experts)
+                self.assertIsInstance(
+                    _registry().get_strategy(config), CudaMegaMoeStrategy
+                )
 
     @patch(
         "rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.mega_moe._mega_moe_available",

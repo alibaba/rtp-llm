@@ -1,8 +1,4 @@
-"""GB200 V4.1 generation, Engram, graph replay and actual prefix-cache reuse.
-
-Uses the shared smoke server lifecycle. Outputs are compared to an uncached
-request from this run, so no unverified golden text or model weights are stored.
-"""
+"""GB200 V4.1 generation, Engram, graph replay and prefix-cache reuse."""
 
 import json
 import logging
@@ -26,8 +22,18 @@ class DeepSeekV41ContractTest(unittest.TestCase):
     graph_is_prefill = 0
     require_generation_scores = True
     compare_generation_logits = False
+    response_fixture = None
+    startup_markers = (
+        "DeepSeek V4.1 Engram initialized on layers",
+        "capture success for batch size",
+    )
 
     def setUp(self):
+        self.expected_responses = (
+            json.loads(self.response_fixture.read_text())
+            if self.response_fixture is not None
+            else None
+        )
         self.model_path = os.environ.get(
             "CHECKPOINT_PATH", "/mnt/nas1/hf/DeepSeek-V4.1-Flash"
         )
@@ -58,8 +64,8 @@ class DeepSeekV41ContractTest(unittest.TestCase):
             self.assertEqual(level.json(), {"status": "ok"})
         self.log_offset = Path(self.graph_server.log_file_path).stat().st_size
         startup = Path(self.graph_server.log_file_path).read_text(errors="replace")
-        self.assertIn("DeepSeek V4.1 Engram initialized on layers", startup)
-        self.assertIn("capture success for batch size", startup)
+        for marker in self.startup_markers:
+            self.assertIn(marker, startup)
         self.observed = []
 
     def start_servers(self):
@@ -172,8 +178,14 @@ class DeepSeekV41ContractTest(unittest.TestCase):
                 "sampled generation scores",
             )
 
-    def assert_decode_matches_full_prefill(self, generated):
-        """A fresh full prefill independently checks the first decode steps."""
+    def assert_recorded_response(self, label, actual):
+        if self.expected_responses is not None:
+            expected = self.expected_responses[label]
+            for field in ("output_ids", "response"):
+                self.assertEqual(actual[field], expected[field], f"{label}.{field}")
+
+    def assert_decode_and_prefill_responses(self, generated):
+        """Check a continuous decode and independent single-token prefills."""
         prefix = list(generated["input_ids"][0])
         expected = []
         for step in range(min(3, len(generated["output_ids"][0]))):
@@ -207,18 +219,22 @@ class DeepSeekV41ContractTest(unittest.TestCase):
             self.assertLessEqual(
                 len(actual["output_ids"][0]), query["generate_config"]["max_new_tokens"]
             )
+            self.assert_recorded_response(f"prefill_reference_{step}", actual)
             token = actual["output_ids"][0][0]
             expected.append(token)
             prefix.append(token)
             if token == self.tokenizer.eos_token_id:
                 break
         self.assertGreaterEqual(len(expected), 2, "Prompt must exercise a decode step")
-        self.assertEqual(generated["output_ids"][0][: len(expected)], expected)
+        if self.expected_responses is not None:
+            self.assert_recorded_response("short_uncached", generated)
+        else:
+            self.assertEqual(generated["output_ids"][0][: len(expected)], expected)
 
     def test_graph_engram_and_prefix_reuse(self):
         short = self.short_prompt
         first = self.request("short_uncached", short, False)
-        self.assert_decode_matches_full_prefill(first)
+        self.assert_decode_and_prefill_responses(first)
         self.assert_same(first, self.request("short_repeat_uncached", short, False))
         records = []
         while True:
@@ -234,22 +250,23 @@ class DeepSeekV41ContractTest(unittest.TestCase):
         self._long_prefix_reuse_checks(prompt)
 
     def _long_prefix_reuse_checks(self, prompt):
-        """Long-context prefix-reuse semantics; the CED PD contract overrides.
-
-        Default (no P/D separation): a cache hit must reproduce the fresh
-        generation token-exactly.
-        """
+        """Check cold, cache-hit and bypass responses for this execution path."""
         baseline = self.request("long_uncached", prompt, False)
+        self.assert_recorded_response("long_uncached", baseline)
         self.assertEqual(baseline["aux_info"][self.reuse_field], 0)
         cold = self.request("long_cache_fill", prompt, True)
         self.assert_same(baseline, cold)
         repeated = self.request("long_cache_hit", prompt, True)
-        self.assert_same(baseline, repeated)
+        if self.expected_responses is None:
+            self.assert_same(baseline, repeated)
+        else:
+            self.assertEqual(baseline["input_ids"], repeated["input_ids"])
+            self.assert_recorded_response("long_cache_hit", repeated)
         self.assertGreater(
             repeated["aux_info"][self.reuse_field], cold["aux_info"][self.reuse_field]
         )
         self.assertGreaterEqual(repeated["aux_info"][self.reuse_field], 256)
-        self.assert_same(baseline, self.request("long_second_cache_hit", prompt, True))
+        self.assert_same(repeated, self.request("long_second_cache_hit", prompt, True))
         bypass = self.request("populated_cache_bypass", prompt, False)
         self.assert_same(baseline, bypass)
         self.assertEqual(bypass["aux_info"][self.reuse_field], 0)

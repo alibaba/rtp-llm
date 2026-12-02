@@ -109,16 +109,12 @@ class EplbLayer:
 
     def map_ids(self, ids: torch.Tensor) -> torch.Tensor:
         """Map [..., top_k] IDs without host synchronization; preserve -1."""
-        logical = ids.clamp_min(0).long()
-        position = torch.arange(ids.numel(), device=ids.device).reshape(ids.shape)
-        if ids.ndim > 1:
-            position = position // ids.size(-1)
-        # DeepGEMM's gate uses uint32(input_rank + token_index * 23333).
-        # The top-k column does not participate in replica selection.
-        rotation = (self.replica_offset + position * 23333) & 0xFFFFFFFF
-        replica = rotation % self.logical_count[logical]
-        physical = self.logical_to_physical[logical, replica]
-        return torch.where(ids >= 0, physical, -1).to(ids.dtype)
+        assert ids.is_cuda, "map_ids requires CUDA expert IDs"
+        from rtp_llm.models_py.triton_kernels.moe.expert_replica import map_route_ids
+
+        return map_route_ids(
+            ids, self.logical_to_physical, self.logical_count, self.replica_offset
+        )
 
 
 class _ExpertLayoutGroup:

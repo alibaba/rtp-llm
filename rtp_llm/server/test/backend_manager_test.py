@@ -7,7 +7,7 @@ from rtp_llm.config.collective_config import CollectiveConfig
 from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.config.server_config_setup import set_parallelism_config
 from rtp_llm.distribute.worker_info import HostInfo, WorldInfo
-from rtp_llm.ops import RoleType, SpeculativeType, TaskType
+from rtp_llm.ops import EPLBConfig, RoleType, SpeculativeType, TaskType
 from rtp_llm.server import backend_manager
 from rtp_llm.server.backend_manager import BackendManager
 
@@ -291,7 +291,7 @@ class BackendManagerServiceStartTest(unittest.TestCase):
             embedding_config=object(),
             quantization_config=object(),
             render_config=object(),
-            eplb_config=object(),
+            eplb_config=EPLBConfig(),
             vit_config=object(),
             py_hw_kernel_config=SimpleNamespace(glm5_cp_opt=False),
         )
