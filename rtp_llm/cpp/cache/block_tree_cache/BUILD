@@ -100,7 +100,7 @@ cc_test(
 cc_library(
     name = "block_tree_cache_layout",
     srcs = ["BlockTreeCacheLayout.cc"],
-    hdrs = ["BlockTreeCacheLayout.h"],
+    hdrs = ["BackingLayout.h", "BlockTreeCacheLayout.h"],
     copts = copts(),
     visibility = ["//visibility:public"],
     deps = [

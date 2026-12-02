@@ -46,13 +46,13 @@ BTC_NATIVE_SOURCES = [
 ]
 
 BTC_NATIVE_HEADERS = [
+    "BackingLayout.h",
     "BlockTree.h",
     "BlockTreeCache.h",
     "BlockTreeCacheCInternal.h",
     "BlockTreeCacheCOverlap.h",
     "BlockTreeCacheCStatus.h",
     "BlockTreeCacheConfig.h",
-    "BlockTreeCacheLayout.h",
     "BlockTreeKey.h",
     "BlockTreeReclaimer.h",
     "BlockTreeTaskPool.h",

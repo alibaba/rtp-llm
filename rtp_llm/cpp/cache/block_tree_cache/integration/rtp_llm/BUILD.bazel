@@ -4,6 +4,13 @@ py_library(
     visibility = ["//rtp_llm/server:__pkg__"],
 )
 
+cc_library(
+    name = "rtp_btc_config",
+    hdrs = ["RtpBlockTreeCacheConfig.h"],
+    visibility = ["//rtp_llm/cpp/config:__pkg__"],
+    deps = ["//rtp_llm/cpp/cache/block_tree_cache:tier_watermark"],
+)
+
 filegroup(
     name = "engine_sources",
     srcs = ["BlockTreeCacheFactory.cc", "RtpBlockTransferTransport.cc", "RtpBlockTreeCache.cc", "RtpBlockTreeReclaimer.cc", "RtpRankBroadcast.cc"],

@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <vector>
 
-#include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCacheLayout.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/BackingLayout.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/DiskIOExecutor.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferAsyncContext.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferWorkLoop.h"

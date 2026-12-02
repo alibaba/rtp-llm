@@ -801,8 +801,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 if (version >= 20) {
                     c.block_tree_frozen_force_release_timeout_ms =
                         field(compact_state ? 79 + retired_abort_slots : 95).cast<int64_t>();
-                    if (c.block_tree_frozen_force_release_timeout_ms < 0
-                        || c.block_tree_frozen_force_release_timeout_ms > std::numeric_limits<int>::max()) {
+                    if (!c.hasValidFrozenForceReleaseTimeout()) {
                         throw std::runtime_error(
                             "invalid KVCacheConfig frozen recovery timing: expected force release timeout in [0, INT_MAX]");
                     }

@@ -134,6 +134,7 @@ cc_library(
         "//rtp_llm/cpp/cache:cache_async_context",
         "//rtp_llm/cpp/cache:cache_types",
         "//rtp_llm/cpp/cache/block_tree_cache",
+        "//rtp_llm/cpp/cache/block_tree_cache:block_tree_cache_layout",
         "//rtp_llm/cpp/cache/block_tree_cache:device_block_pool",
         "//rtp_llm/cpp/utils:core_utils",
     ] + select({

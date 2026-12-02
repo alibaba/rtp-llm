@@ -39,7 +39,7 @@ def register_btc_args(group, config, str2bool):
         env_name="ENABLE_MEMORY_CACHE",
         bind_to=(config, "enable_memory_cache"),
         type=str2bool,
-        default=False,
+        default=config.enable_memory_cache,
         help="主机内存 KV cache（L2）开关。开启时必须启用 ENABLE_DEVICE_CACHE，并设置 MEMORY_CACHE_SIZE_MB。",
     )
     group.add_argument(
@@ -47,7 +47,7 @@ def register_btc_args(group, config, str2bool):
         env_name="ENABLE_DISK_CACHE",
         bind_to=(config, "enable_disk_cache"),
         type=str2bool,
-        default=False,
+        default=config.enable_disk_cache,
         help="磁盘 KV cache（L3）开关。开启时必须启用 L1 和 L2，并设置 DISK_CACHE_SIZE_MB 和 DISK_CACHE_PATHS。",
     )
     group.add_argument(
@@ -55,7 +55,7 @@ def register_btc_args(group, config, str2bool):
         env_name="MEMORY_CACHE_SIZE_MB",
         bind_to=(config, "memory_cache_size_mb"),
         type=int,
-        default=0,
+        default=config.memory_cache_size_mb,
         help="单个 rank 的 Memory KVCache 容量，单位 MB",
     )
     group.add_argument(
@@ -63,7 +63,7 @@ def register_btc_args(group, config, str2bool):
         env_name="MEMORY_CACHE_SWA_BLOCK_RATIO",
         bind_to=(config, "memory_cache_swa_block_ratio"),
         type=_positive_finite_ratio,
-        default=1.0,
+        default=config.memory_cache_swa_block_ratio,
         help="HOST SWA/full 可用 block 数比例，默认 1.0；仅同时存在 FULL/SWA 时生效，不改变检查点间隔。",
     )
     group.add_argument(
@@ -71,7 +71,7 @@ def register_btc_args(group, config, str2bool):
         env_name="DEVICE_HOST_TIMEOUT_MS",
         bind_to=(config, "device_host_timeout_ms"),
         type=int,
-        default=10000,
+        default=config.device_host_timeout_ms,
         help="DEVICE→HOST evict 和 HOST→DEVICE load 共用的传输超时，包含排队时间，默认 10000 毫秒。",
     )
     group.add_argument(
@@ -79,7 +79,7 @@ def register_btc_args(group, config, str2bool):
         env_name="DISK_CACHE_PATHS",
         bind_to=(config, "disk_cache_paths"),
         type=str,
-        default="",
+        default=config.disk_cache_paths,
         help="磁盘 KV cache 路径；多个路径的格式由磁盘 cache 实现解析。",
     )
     group.add_argument(
@@ -87,7 +87,7 @@ def register_btc_args(group, config, str2bool):
         env_name="DISK_CACHE_SIZE_MB",
         bind_to=(config, "disk_cache_size_mb"),
         type=int,
-        default=0,
+        default=config.disk_cache_size_mb,
         help="单个 rank 的磁盘 KV cache 容量，单位 MB。",
     )
     group.add_argument(
@@ -95,7 +95,7 @@ def register_btc_args(group, config, str2bool):
         env_name="DISK_CACHE_BUFFERED_IO",
         bind_to=(config, "disk_cache_buffered_io"),
         type=str2bool,
-        default=True,
+        default=config.disk_cache_buffered_io,
         help="磁盘 KV cache 是否使用 buffered I/O。默认开启。",
     )
     group.add_argument(
@@ -103,7 +103,7 @@ def register_btc_args(group, config, str2bool):
         env_name="DISK_TO_DEVICE_TIMEOUT_MS",
         bind_to=(config, "disk_to_device_timeout_ms"),
         type=int,
-        default=3000,
+        default=config.disk_to_device_timeout_ms,
         help="DISK→DEVICE load 传输超时，包含排队时间，默认 3000 毫秒。",
     )
     group.add_argument(
@@ -111,7 +111,7 @@ def register_btc_args(group, config, str2bool):
         env_name="HOST_TO_DISK_TIMEOUT_MS",
         bind_to=(config, "host_to_disk_timeout_ms"),
         type=int,
-        default=3000,
+        default=config.host_to_disk_timeout_ms,
         help="HOST→DISK evict 传输超时，包含排队时间，默认 3000 毫秒。",
     )
     group.add_argument(
@@ -119,7 +119,7 @@ def register_btc_args(group, config, str2bool):
         env_name="DISK_CACHE_STAGING_BLOCK_COUNT",
         bind_to=(config, "disk_cache_staging_block_count"),
         type=int,
-        default=128,
+        default=config.disk_cache_staging_block_count,
         help=(
             "每 rank 的磁盘 staging 参考块数 B，必须为不小于 2 的偶数。"
             "异步模式以 SWA 块为参考，load worker 数为 W。"
@@ -172,7 +172,7 @@ def register_btc_args(group, config, str2bool):
         env_name="BLOCK_TREE_FROZEN_FORCE_RELEASE_TIMEOUT_MS",
         bind_to=(config, "block_tree_frozen_force_release_timeout_ms"),
         type=_frozen_force_release_timeout_ms,
-        default=300000,
+        default=config.block_tree_frozen_force_release_timeout_ms,
         help="冻结任务强制解冻超时，单位毫秒，默认 300000（5 分钟）；0 关闭超时兜底，范围 [0, 2147483647]。"
         "启用恢复轮询时生效；超时后即使缺少 buffer safe 证明也释放冻结引用，不会取消底层 I/O。",
     )
@@ -181,7 +181,7 @@ def register_btc_args(group, config, str2bool):
         env_name="BLOCK_TREE_TASK_POOL_SIZE",
         bind_to=(config, "block_tree_task_pool_size"),
         type=int,
-        default=4,
+        default=config.block_tree_task_pool_size,
         help="BlockTreeCache 共享业务任务池的线程数，默认 4，必须大于 0。",
     )
     group.add_argument(
@@ -189,7 +189,7 @@ def register_btc_args(group, config, str2bool):
         env_name="BLOCK_TREE_TRANSFER_WORKER_COUNT",
         bind_to=(config, "block_tree_transfer_worker_count"),
         type=int,
-        default=2,
+        default=config.block_tree_transfer_worker_count,
         help="每 rank 每方向的 TransferEngine 执行线程数；异步模式为 WorkLoop 数，legacy 为 worker 数，默认 2。",
     )
     group.add_argument(
@@ -197,7 +197,7 @@ def register_btc_args(group, config, str2bool):
         env_name="BLOCK_TREE_BUSINESS_QUEUE_MAX_SIZE",
         bind_to=(config, "block_tree_business_queue_max_size"),
         type=int,
-        default=10000,
+        default=config.block_tree_business_queue_max_size,
         help="BlockTreeCache 上层业务任务队列容量上限。",
     )
     group.add_argument(
@@ -205,25 +205,25 @@ def register_btc_args(group, config, str2bool):
         env_name="BLOCK_TREE_TRANSFER_QUEUE_MAX_SIZE",
         bind_to=(config, "block_tree_transfer_queue_max_size"),
         type=int,
-        default=10000,
+        default=config.block_tree_transfer_queue_max_size,
         help=(
             "每方向传输总容量：旧模式限制排队任务；异步按 worker 数静态分配驻留 batch 额度，"
             "要求 Q >= worker_count。配额不能跨 loop 借用。"
         ),
     )
-    for tier, low, high, usage in (
-        ("device", 0.82, 0.90, "启用 HOST 或末层选择 watermark 时生效。"),
-        ("memory", 0.90, 0.94, "启用 DISK 或末层选择 watermark 时生效。"),
-        ("disk", 0.92, 0.97, "末层选择 watermark 时生效。"),
+    for tier, usage in (
+        ("device", "启用 HOST 或末层选择 watermark 时生效。"),
+        ("memory", "启用 DISK 或末层选择 watermark 时生效。"),
+        ("disk", "末层选择 watermark 时生效。"),
     ):
-        for boundary, default in (("low", low), ("high", high)):
+        for boundary in ("low", "high"):
             name = f"block_tree_{tier}_evict_{boundary}_watermark_ratio"
             group.add_argument(
                 f"--{name}",
                 env_name=name.upper(),
                 bind_to=(config, name),
                 type=float,
-                default=default,
+                default=getattr(config, name),
                 help=f"BlockTreeCache {tier} 淘汰水位 {boundary} 比例。{usage}",
             )
 
@@ -232,7 +232,7 @@ def register_btc_args(group, config, str2bool):
         env_name="BLOCK_TREE_FULL_PREFIX_SCAN_INTERVAL_MS",
         bind_to=(config, "block_tree_full_prefix_scan_interval_ms"),
         type=int,
-        default=30000,
+        default=config.block_tree_full_prefix_scan_interval_ms,
         help="BlockTreeCache FULL 前缀异常扫描批次间隔，单位毫秒；默认 30000（30 秒），"
         "0 表示关闭且不创建线程，非 0 时必须不小于 1000。仅非 FFN 服务的 TP rank 0 执行扫描。"
         "单批扫描节点数和单轮明细上限由 scanner 内部常量固定，不可配置。",

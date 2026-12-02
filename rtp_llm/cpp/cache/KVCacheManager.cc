@@ -318,8 +318,7 @@ bool KVCacheManager::init() {
                           parallelism_config_.pp_size);
         return false;
     }
-    if (kv_cache_config_.block_tree_frozen_force_release_timeout_ms < 0
-        || kv_cache_config_.block_tree_frozen_force_release_timeout_ms > std::numeric_limits<int>::max()) {
+    if (!kv_cache_config_.hasValidFrozenForceReleaseTimeout()) {
         RTP_LLM_LOG_ERROR("frozen force release timeout must be in [0, INT_MAX]");
         return false;
     }
