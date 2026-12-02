@@ -55,12 +55,29 @@ def _packed_rotary(attention, q, k, cos, sin):
 
 
 def _packed_attention(
-    q, k, v, grids, lengths, *, qk_bhsd=None, backend="sdpa", cu_seqlens=None
+    q,
+    k,
+    v,
+    grids,
+    lengths,
+    *,
+    qk_bhsd=None,
+    backend="sdpa",
+    cu_seqlens=None,
+    tune_dyn_cross=True,
 ):
     if backend == "fa4":
         if qk_bhsd is not None:
             raise ValueError("FA4 consumes native BSHD rotary output, not BHSD")
-        result = _packed_fa4_attention(q, k, v, grids, lengths, cu_seqlens=cu_seqlens)
+        result = _packed_fa4_attention(
+            q,
+            k,
+            v,
+            grids,
+            lengths,
+            cu_seqlens=cu_seqlens,
+            tune_dyn_cross=tune_dyn_cross,
+        )
         if result is not None:
             return result
     elif backend != "sdpa":
@@ -116,7 +133,9 @@ def prepare_fa4_cu_seqlens(grids, device):
     return torch.tensor(offsets, dtype=torch.int32, device=device)
 
 
-def _packed_fa4_attention(q, k, v, grids, lengths, *, cu_seqlens=None):
+def _packed_fa4_attention(
+    q, k, v, grids, lengths, *, cu_seqlens=None, tune_dyn_cross=True
+):
     from rtp_llm.models_py.modules.dsv41.vision_attention import (
         apply_vision_fa4,
         apply_vision_fa4_varlen,
@@ -128,7 +147,9 @@ def _packed_fa4_attention(q, k, v, grids, lengths, *, cu_seqlens=None):
     else:
         if cu_seqlens is None:
             cu_seqlens = prepare_fa4_cu_seqlens(grids, q.device)
-        attended = apply_vision_fa4_varlen(q, k, v, cu_seqlens, max(lengths))
+        attended = apply_vision_fa4_varlen(
+            q, k, v, cu_seqlens, max(lengths), tune_dyn_cross=tune_dyn_cross
+        )
     return None if attended is None else attended.reshape(q.shape[0], -1)
 
 
@@ -190,6 +211,10 @@ def forward_packed_vit(
     )
     if backend == "fa4" and cu_seqlens is None:
         cu_seqlens = prepare_fa4_cu_seqlens(grids, patches[0].device)
+    min_tokens = getattr(vision, "fa4_dyn_cross_min_tokens", 0)
+    tune_dyn_cross = min_tokens == 0 or (
+        min_tokens is not None and sum(lengths) >= min_tokens
+    )
     use_bhsd = (
         backend == "sdpa"
         and rope_bhsd
@@ -232,7 +257,14 @@ def forward_packed_vit(
         if qk_bhsd is None:
             q, k = _packed_rotary(block.attn, q, k, cos, sin)
             attention = _packed_attention(
-                q, k, v, grids, lengths, backend=backend, cu_seqlens=cu_seqlens
+                q,
+                k,
+                v,
+                grids,
+                lengths,
+                backend=backend,
+                cu_seqlens=cu_seqlens,
+                tune_dyn_cross=tune_dyn_cross,
             )
         else:
             attention = _packed_attention(q, k, v, grids, lengths, qk_bhsd=qk_bhsd)

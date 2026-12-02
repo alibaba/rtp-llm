@@ -39,6 +39,90 @@ class FixedPolicyTest(unittest.TestCase):
             v._DecodedImage(torch.zeros(8, 8, 3, dtype=torch.uint8)) for _ in range(3)
         ]
 
+    def test_fa4_varlen_threshold_on_packed_query_rows(self):
+        from rtp_llm.models_py.modules.dsv41 import vision_attention
+        from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.packed_vision import (
+            forward_packed_vit,
+        )
+
+        grids = [(2, 2), (2, 3)]
+        patches = [torch.zeros(h * w, 3, 2, 2, dtype=torch.bfloat16) for h, w in grids]
+        for block in self.model.vision.blocks:
+            block.attn._attention_backend = "fa4"
+        with (
+            torch.inference_mode(),
+            mock.patch.object(
+                vision_attention,
+                "apply_vision_fa4_varlen",
+                side_effect=lambda q, *_args, **_kwargs: q,
+            ) as launch,
+        ):
+            for floor, expected in [(None, False), (11, False), (10, True), (0, True)]:
+                with self.subTest(floor=floor):
+                    launch.reset_mock()
+                    self.model.vision.fa4_dyn_cross_min_tokens = floor
+                    forward_packed_vit(self.model.vision, patches, grids)
+                    self.assertEqual(
+                        [c.kwargs["tune_dyn_cross"] for c in launch.call_args_list],
+                        [expected] * len(self.model.vision.blocks),
+                    )
+
+    def test_fa4_varlen_policy_is_owned_by_each_gpu_model(self):
+        from rtp_llm.models_py.modules.dsv41.vision_attention import (
+            fa4_dyn_cross_min_tokens,
+        )
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "V41_VISION_FA4_DYN_CROSS": "1",
+                "V41_VISION_FA4_DYN_CROSS_MIN_TOKENS": "64",
+            },
+        ):
+            shared = v.DeepSeekV41VisionEmbedding(
+                Config(), device="cpu", gpu_shared=True
+            )
+            dedicated = v.DeepSeekV41VisionEmbedding(
+                Config(), device="cpu", gpu_shared=False
+            )
+            self.assertIsNone(shared.vision.fa4_dyn_cross_min_tokens)
+            self.assertEqual(dedicated.vision.fa4_dyn_cross_min_tokens, 64)
+            self.assertTrue(shared._iso_spec["ctor_kwargs"]["gpu_shared"])
+            self.assertFalse(dedicated._iso_spec["ctor_kwargs"]["gpu_shared"])
+            for value in ("-1", "invalid"):
+                with mock.patch.dict(
+                    os.environ, {"V41_VISION_FA4_DYN_CROSS_MIN_TOKENS": value}
+                ):
+                    self.assertEqual(fa4_dyn_cross_min_tokens(False), 0)
+            with mock.patch.dict(os.environ, {"V41_VISION_FA4_DYN_CROSS": "0"}):
+                self.assertIsNone(fa4_dyn_cross_min_tokens(False))
+
+    def test_isolated_patch_input_matches_cpu_preprocess_output(self):
+        from PIL import Image
+        from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor import (
+            preprocess_image,
+        )
+
+        rgb = self.images[0]
+        patches, h, w, _, _ = preprocess_image(
+            Image.new("RGB", (8, 8)), self.model.processor_config
+        )
+        runtime = v._RuntimeImage(patches, h, w)
+        self.model._isolated_executor = executor = mock.Mock()
+        groups = [[rgb, runtime], [runtime]]
+        prepared = self.model._prepare_isolated_batch(
+            groups, [v.MMUrlType.IMAGE] * len(groups)
+        )
+        self.assertIs(prepared, executor.prepare.return_value)
+        payload, out_bytes = executor.prepare.call_args.args
+        self.assertEqual(list(map(len, payload)), [2, 1])
+        self.assertIs(payload[0][0][0], rgb.rgb)
+        for matrix, grid in (payload[0][1], payload[1][0]):
+            self.assertEqual(grid, (h, w))
+            self.assertTrue(torch.equal(matrix, patches.flatten(1)))
+        tokens = sum(self.model.estimate_work(g).output_tokens for g in groups)
+        self.assertEqual(out_bytes, tokens * self.model.image_start.numel() * 2)
+
     def test_partition_preserves_images_and_order(self):
         self.assertEqual(
             [v._balsq_chunk_count(n) for n in [1, 7, 8, 41, 50]], [1, 1, 2, 2, 3]
@@ -194,12 +278,16 @@ class SharedMemoryOwnershipTest(unittest.TestCase):
         client = IsolatedVisionExecutor.__new__(IsolatedVisionExecutor)
         client._state_lock = threading.Lock()
         client._control_lock = threading.Lock()
+        client._execute_lock = threading.Lock()
+        client._executing_batch = None
+        client._release_after_execution = False
         client._buffers = {}
         client._free_buffers = []
         client._releasing = set()
         client._preparing = 0
         client._shm_allocations = 0
         client._closed = False
+        client._failed = False
         client._timeout = 1
         client._control = mock.Mock()
         client._execution = mock.Mock()
@@ -228,6 +316,121 @@ class SharedMemoryOwnershipTest(unittest.TestCase):
         for name in names:
             with self.assertRaises(FileNotFoundError):
                 shared_memory.SharedMemory(name=name)
+
+    def test_mixed_rgb_and_patch_pack_survives_short_writes(self):
+        from rtp_llm.multimodal.multimodal_mixins.deepseek_v41 import (
+            vision_executor_isolation as isolation,
+        )
+
+        client = self.make_client()
+        rgb = torch.arange(9, dtype=torch.uint8).reshape(1, 3, 3)
+        patches = torch.arange(12, dtype=torch.bfloat16).reshape(4, 3).T
+        groups = [[(rgb, (2, 2))], [(patches, (1, 3))]]
+        real_pwrite = os.pwrite
+        for mode in ("pwrite", "pwritev"):
+
+            def writev(fd, chunks, offset):
+                return real_pwrite(fd, b"".join(chunks)[:5], offset)
+
+            def write(fd, chunk, offset):
+                return real_pwrite(fd, chunk[:5], offset)
+
+            with (
+                mock.patch.dict(os.environ, V41_VISION_IPC_PACK=mode),
+                mock.patch.object(isolation.os, "pwrite", side_effect=write),
+                mock.patch.object(isolation.os, "pwritev", side_effect=writev),
+            ):
+                batch = client.prepare(groups, 64)
+            message = client._control.send.call_args.args[0]
+            inp = client._buffers[batch.batch_id][0]
+            self.assertEqual(message["sizes"], [1, 1])
+            self.assertEqual(
+                message["layout"],
+                [("rgb", 0, (1, 3, 3), (2, 2)), ("patch", 10, (3, 4), (1, 3))],
+            )
+            self.assertEqual(inp.buf[:9].tobytes(), rgb.numpy().tobytes())
+            self.assertEqual(
+                inp.buf[10:34].tobytes(),
+                patches.contiguous().view(torch.uint8).numpy().tobytes(),
+            )
+            batch.close()
+
+    def test_import_rejects_failed_generation_and_accepts_replacement(self):
+        client = self.make_client()
+        stored = object()
+        with mock.patch(
+            "torch.multiprocessing.reductions.rebuild_cuda_tensor",
+            side_effect=[stored, RuntimeError("IPC disabled")],
+        ):
+            client._accept_output_offer(dict(output_offer=(1,), generation=1))
+            self.assertIs(client._ipc_buffer, stored)
+            client._execution.send.assert_called_with(dict(generation=1, accepted=True))
+            client._accept_output_offer(dict(output_offer=(2,), generation=2))
+        self.assertIsNone(client._ipc_buffer)
+        client._execution.send.assert_called_with(dict(generation=2, accepted=False))
+
+    def test_reused_output_has_independent_request_storage_and_order(self):
+        client = self.make_client()
+        source = torch.arange(12, dtype=torch.bfloat16)
+        client._ipc_buffer = source.view(torch.uint8)
+        client._ipc_generation = 1
+        item = (torch.zeros(1, 1, 3, dtype=torch.uint8), (2, 2))
+        batch = client.prepare([[item, item], [item]], 32)
+        reply = dict(
+            mode="cuda",
+            generation=1,
+            dtype="bfloat16",
+            nbytes=24,
+            shapes=[(1, 2), (2, 2), (3, 2)],
+            compute_ms=1,
+            dtoh_ms=0,
+            d2d_ms=1,
+            pid=42,
+            stats={},
+            peak_allocated_bytes=0,
+            peak_reserved_bytes=0,
+        )
+        client._receive.return_value = reply
+        with (
+            mock.patch("torch.cuda.device", return_value=nullcontext()),
+            mock.patch("torch.cuda.current_stream"),
+        ):
+            groups, stats = client.embed_prepared(batch, [1, 0], "cpu")
+        source.fill_(-1)
+        self.assertEqual(stats["mode"], "cuda")
+        self.assertTrue(torch.equal(groups[0][0], torch.tensor([[0, 1]])))
+        self.assertTrue(torch.equal(groups[1][1], torch.arange(6, 12).reshape(3, 2)))
+        batch.close()
+
+    def test_release_defers_reuse_until_consumer_finishes(self):
+        client = self.make_client()
+        batch = client.prepare(
+            [[(torch.zeros(1, 1, 3, dtype=torch.uint8), (2, 2))]], 64
+        )
+
+        def consume(*args):
+            batch.close()
+            self.assertEqual(client.buffer_stats()["active"], 1)
+            return 123
+
+        with mock.patch.object(client, "_embed_owned", side_effect=consume):
+            self.assertEqual(client.embed_prepared(batch, [0], "cpu"), 123)
+        self.assertEqual(client.buffer_stats()["cached"], 1)
+
+    def test_execution_error_is_propagated_and_channel_cannot_be_reused(self):
+        client = self.make_client()
+        item = (torch.zeros(1, 1, 3, dtype=torch.uint8), (2, 2))
+        a = client.prepare([[item]], 32)
+        b = client.prepare([[item]], 32)
+        client._receive.side_effect = RuntimeError("forward or copy failed")
+        with self.assertRaisesRegex(RuntimeError, "forward or copy failed"):
+            client.embed_prepared(a, [0], "cpu")
+        with self.assertRaisesRegex(RuntimeError, "no longer available"):
+            client.embed_prepared(b, [0], "cpu")
+        self.assertEqual(client._execution.send.call_count, 1)
+        a.close()
+        b.close()
+        self.assertEqual(client.buffer_stats()["cached"], 0)
 
     def test_prepare_failure_unlinks_owned_segments(self):
         from multiprocessing import shared_memory

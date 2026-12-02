@@ -49,6 +49,7 @@ class DeepSeekV41Mixin(BaseMultiModalMixin):
             config,
             max_batch_images=vit_config.embedding_scheduler_args()["max_batch_images"],
             batch_max_bytes=vit_config.gpu_batch_max_bytes,
+            gpu_shared=vit_config.vit_separation == VitSeparation.VIT_SEPARATION_LOCAL,
             # Integrated LLM producers do not yet participate in this gate.
             # Do not reserve otherwise unusable graph memory in that topology.
             graph_max_entries=(

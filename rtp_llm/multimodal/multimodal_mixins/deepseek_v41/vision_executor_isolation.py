@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import atexit
 import logging
+import math
 import os
 import threading
 import time
@@ -19,6 +20,100 @@ from multiprocessing import shared_memory
 from typing import Any
 
 import numpy as np
+
+
+def _pack_inputs(groups):
+    """Build views into the CPU inputs and a compact per-image layout."""
+    import torch
+
+    chunks, layout = [], []
+    offset = 0
+    for group in groups:
+        for tensor, target in group:
+            if tensor.device.type != "cpu":
+                raise ValueError("executor inputs must be on CPU")
+            if tensor.dtype == torch.bfloat16 and tensor.ndim == 2:
+                kind = "patch"
+                if offset % 2:
+                    chunks.append(memoryview(b"\0"))
+                    offset += 1
+            elif (
+                tensor.dtype == torch.uint8
+                and tensor.ndim == 3
+                and tensor.shape[2] == 3
+            ):
+                kind = "rgb"
+            else:
+                raise ValueError("executor requires CPU uint8 RGB or bf16 patch rows")
+            data = tensor.contiguous().view(torch.uint8).numpy()
+            chunk = memoryview(data).cast("B")
+            layout.append((kind, offset, tuple(tensor.shape), tuple(target)))
+            chunks.append(chunk)
+            offset += len(chunk)
+    return chunks, layout, offset
+
+
+def _write_inputs(shm, chunks, mode):
+    """Write resident shm outside the GIL, including short and oversized iovecs."""
+    from collections import deque
+
+    fd = getattr(shm, "_fd", -1)
+    pending = deque(chunk for chunk in chunks if len(chunk))
+    offset = 0
+    if fd < 0 or not hasattr(os, "pwrite"):
+        for chunk in pending:
+            shm.buf[offset : offset + len(chunk)] = chunk
+            offset += len(chunk)
+        return
+    vectored = mode == "pwritev" and hasattr(os, "pwritev")
+    if vectored:
+        from itertools import islice
+
+        limit = max(1, os.sysconf("SC_IOV_MAX"))
+    while pending:
+        if vectored:
+            written = os.pwritev(fd, list(islice(pending, limit)), offset)
+        else:
+            written = os.pwrite(fd, pending[0], offset)
+        if written <= 0:
+            raise OSError("shm write made no progress")
+        offset += written
+        while pending and written >= len(pending[0]):
+            written -= len(pending.popleft())
+        if written:
+            pending[0] = pending[0][written:]
+
+
+def _export_cuda_buffer(nbytes, device):
+    import torch
+    from torch.multiprocessing.reductions import reduce_tensor
+
+    from rtp_llm.utils.cuda_graph_gate import cuda_graph_gate
+
+    # Legacy CUDA IPC handles can cross the container boundary without
+    # pidfd_getfd permissions. Only the exported allocation needs this policy.
+    config = os.environ.get(
+        "PYTORCH_ALLOC_CONF", os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
+    )
+    legacy = (
+        os.environ.get("V41_VISION_IPC_ALLOC", "legacy").strip().lower() == "legacy"
+    )
+    toggle = legacy and "expandable_segments:true" in config.replace(" ", "").lower()
+    with torch.inference_mode(False), cuda_graph_gate.capture():
+        set_allocator = getattr(
+            torch._C,
+            "_accelerator_setAllocatorSettings",
+            torch.cuda.memory._set_allocator_settings,
+        )
+        if toggle:
+            set_allocator(config + ",expandable_segments:False")
+        try:
+            buffer = torch.empty(nbytes, dtype=torch.uint8, device=device)
+        finally:
+            if toggle:
+                set_allocator(config)
+        _, share = reduce_tensor(buffer)
+    return buffer, share
 
 
 class _ChildModelConfig:
@@ -47,6 +142,11 @@ def _child_main(control, execution, spec):
     state_lock = threading.Lock()
     stopped = threading.Event()
     pinned = None
+    ipc_buffer = None
+    generation = 0
+    mode = os.environ.get("V41_VISION_IPC_MODE", "auto").strip().lower()
+    use_cuda = mode not in ("shm_map", "shm_copy")
+    host_mode = "shm_copy" if mode == "shm_copy" else "shm_map"
     try:
         torch.cuda.set_device(device)
         torch.set_num_threads(spec["num_threads"])
@@ -82,16 +182,22 @@ def _child_main(control, execution, spec):
         try:
             entry["input"] = shared_memory.SharedMemory(name=msg["input"])
             entry["output"] = shared_memory.SharedMemory(name=msg["output"])
-            flat = np.frombuffer(entry["input"].buf, dtype=np.uint8)
-            images, offset = [], 0
-            for shape, target in zip(msg["shapes"], msg["targets"]):
-                count = int(np.prod(shape))
-                rgb = torch.from_numpy(flat[offset : offset + count].reshape(shape))
-                tables = prepare_resize_tables(
-                    shape[:2], target, patch_size=spec["processor"]["patch_size"]
+            images = []
+            for kind, offset, shape, target in msg["layout"]:
+                dtype = np.uint16 if kind == "patch" else np.uint8
+                array = np.ndarray(
+                    shape, dtype=dtype, buffer=entry["input"].buf, offset=offset
                 )
-                images.append(vision._DecodedImage(rgb, tables))
-                offset += count
+                tensor = torch.from_numpy(array)
+                if kind == "patch":
+                    images.append(
+                        vision._RuntimeImage(tensor.view(torch.bfloat16), *target)
+                    )
+                else:
+                    tables = prepare_resize_tables(
+                        shape[:2], target, patch_size=spec["processor"]["patch_size"]
+                    )
+                    images.append(vision._DecodedImage(tensor, tables))
             groups, offset = [], 0
             for size in msg["sizes"]:
                 groups.append(images[offset : offset + size])
@@ -105,7 +211,7 @@ def _child_main(control, execution, spec):
                 pending[msg["id"]] = entry
             return {"ok": True}
         except BaseException:
-            flat = rgb = images = groups = tables = None
+            array = tensor = images = groups = tables = None
             dispose(entry)
             raise
 
@@ -170,32 +276,70 @@ def _child_main(control, execution, spec):
                     for result, _, _ in outputs
                     for span in (result if isinstance(result, list) else [result])
                 ]
-                flat = torch.cat([span.reshape(-1) for span in spans])
                 ready = torch.cuda.Event()
                 ready.record()
                 ready.synchronize()
                 compute_ms = (time.perf_counter() - started) * 1000
                 started = time.perf_counter()
-                nbytes = flat.numel() * flat.element_size()
+                dtype = spans[0].dtype
+                nbytes = sum(s.numel() * s.element_size() for s in spans)
                 if nbytes > entry["output"].size:
                     raise RuntimeError("embedding exceeded reserved shared memory")
+                if use_cuda and (ipc_buffer is None or ipc_buffer.numel() < nbytes):
+                    try:
+                        candidate, share = _export_cuda_buffer(
+                            entry["output"].size, device
+                        )
+                    except (OSError, RuntimeError) as error:
+                        logging.warning(
+                            "ViT CUDA IPC export unavailable; using host shared memory: %s",
+                            error,
+                        )
+                        use_cuda = False
+                    else:
+                        execution.send(
+                            dict(ok=True, output_offer=share, generation=generation + 1)
+                        )
+                        ack = execution.recv()
+                        if ack.get("generation") != generation + 1:
+                            raise RuntimeError("ViT CUDA IPC generation mismatch")
+                        use_cuda = ack["accepted"]
+                        generation += 1
+                        ipc_buffer = candidate if use_cuda else None
+                        del candidate
+                    if not use_cuda:
+                        ipc_buffer = None
                 with cuda_graph_gate.operation():
-                    if pinned is None or pinned.numel() < nbytes:
-                        pinned = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
-                    pinned[:nbytes].view(flat.dtype).copy_(flat, non_blocking=True)
+                    tensors = [span.reshape(-1) for span in spans]
+                    if use_cuda:
+                        flat = ipc_buffer[:nbytes].view(dtype)
+                        torch.cat(tensors, out=flat)
+                    else:
+                        flat = torch.cat(tensors)
+                        if pinned is None or pinned.numel() < nbytes:
+                            pinned = torch.empty(
+                                nbytes, dtype=torch.uint8, pin_memory=True
+                            )
+                        pinned[:nbytes].view(dtype).copy_(flat, non_blocking=True)
                     copied = torch.cuda.Event()
                     copied.record()
                     copied.synchronize()
-                np.frombuffer(entry["output"].buf, dtype=np.uint8)[:nbytes] = pinned[
-                    :nbytes
-                ].numpy()
+                del tensors
+                if not use_cuda:
+                    np.frombuffer(entry["output"].buf, dtype=np.uint8)[:nbytes] = (
+                        pinned[:nbytes].numpy()
+                    )
+                transfer_ms = (time.perf_counter() - started) * 1000
                 reply = dict(
                     ok=True,
                     shapes=[tuple(s.shape) for s in spans],
                     dtype=str(flat.dtype).split(".")[-1],
                     nbytes=nbytes,
                     compute_ms=compute_ms,
-                    dtoh_ms=(time.perf_counter() - started) * 1000,
+                    dtoh_ms=0.0 if use_cuda else transfer_ms,
+                    d2d_ms=transfer_ms if use_cuda else 0.0,
+                    mode="cuda" if use_cuda else host_mode,
+                    generation=generation,
                     stats=model.executor_stats(),
                     pid=os.getpid(),
                     peak_allocated_bytes=torch.cuda.max_memory_allocated(),
@@ -240,10 +384,15 @@ class IsolatedVisionExecutor:
         self._buffers = {}
         self._free_buffers = []
         self._releasing = set()
+        self._executing_batch = None
+        self._release_after_execution = False
         self._preparing = 0
         self._shm_allocations = 0
         self._closed = False
+        self._failed = False
         self._pinned = None
+        self._ipc_buffer = None
+        self._ipc_generation = 0
         self._timeout = float(os.environ.get("V41_VISION_EXECUTOR_TIMEOUT_S", "60"))
         startup = float(os.environ.get("V41_VISION_EXECUTOR_STARTUP_S", "180"))
         ctx = mp.get_context("spawn")
@@ -281,32 +430,20 @@ class IsolatedVisionExecutor:
 
     def prepare(self, groups, output_bytes):
         started = time.perf_counter()
-        shapes = []
-        targets = []
-        sizes = []
-        rgb_tensors = []
-        for group in groups:
-            sizes.append(len(group))
-            for rgb, target in group:
-                if (
-                    rgb.device.type != "cpu"
-                    or str(rgb.dtype) != "torch.uint8"
-                    or rgb.ndim != 3
-                    or rgb.shape[2] != 3
-                ):
-                    raise ValueError("executor requires CPU uint8 RGB")
-                shapes.append(tuple(rgb.shape))
-                targets.append(tuple(target))
-                rgb_tensors.append(rgb)
+        sizes = [len(group) for group in groups]
+        chunks, layout, input_bytes = _pack_inputs(groups)
         batch_id = uuid.uuid4().hex
-        required = [max(1, sum(t.numel() for t in rgb_tensors)), max(1, output_bytes)]
+        required = [max(1, input_bytes), max(1, output_bytes)]
         with self._state_lock:
-            if self._closed or len(self._buffers) + self._preparing >= 2:
+            if (
+                self._closed
+                or self._failed
+                or len(self._buffers) + self._preparing >= 2
+            ):
                 raise RuntimeError("executor closed or lookahead full")
             self._preparing += 1
             owned = self._free_buffers.pop() if self._free_buffers else [None, None]
         reserved = True
-        target = None
         try:
             for i, size in enumerate(required):
                 if owned[i] is None or owned[i].size < size:
@@ -314,15 +451,10 @@ class IsolatedVisionExecutor:
                     owned[i] = None
                     owned[i] = shared_memory.SharedMemory(create=True, size=size)
                     self._shm_allocations += 1
-            target = np.frombuffer(owned[0].buf, dtype=np.uint8)
-            offset = 0
-            for rgb in rgb_tensors:
-                count = rgb.numel()
-                target[offset : offset + count] = rgb.numpy().reshape(-1)
-                offset += count
-            target = None
+            pack_mode = os.environ.get("V41_VISION_IPC_PACK", "pwritev").strip().lower()
+            _write_inputs(owned[0], chunks, pack_mode)
             with self._state_lock:
-                if self._closed:
+                if self._closed or self._failed:
                     raise RuntimeError("executor closed")
                 self._preparing -= 1
                 reserved = False
@@ -334,8 +466,7 @@ class IsolatedVisionExecutor:
                         id=batch_id,
                         input=owned[0].name,
                         output=owned[1].name,
-                        shapes=shapes,
-                        targets=targets,
+                        layout=layout,
                         sizes=sizes,
                     )
                 )
@@ -347,7 +478,6 @@ class IsolatedVisionExecutor:
                 (time.perf_counter() - started) * 1000,
             )
         except BaseException:
-            target = None
             with self._state_lock:
                 if reserved:
                     self._preparing -= 1
@@ -375,58 +505,131 @@ class IsolatedVisionExecutor:
                 allocations=self._shm_allocations,
             )
 
-    def embed_prepared(self, batch, indices, device):
-        import torch
+    def _accept_output_offer(self, reply):
+        from torch.multiprocessing.reductions import rebuild_cuda_tensor
+        from rtp_llm.utils.cuda_graph_gate import cuda_graph_gate
 
+        try:
+            with cuda_graph_gate.operation():
+                buffer = rebuild_cuda_tensor(*reply["output_offer"])
+        except (OSError, RuntimeError) as error:
+            logging.warning(
+                "ViT CUDA IPC import unavailable; using host shared memory: %s", error
+            )
+            buffer = None
+        self._ipc_buffer = buffer
+        self._ipc_generation = reply["generation"]
+        self._execution.send(
+            dict(generation=self._ipc_generation, accepted=buffer is not None)
+        )
+
+    def embed_prepared(self, batch, indices, device):
         started = time.perf_counter()
         with self._execute_lock:
-            self._execution.send(dict(id=batch.batch_id, indices=indices))
-            reply = self._receive(self._execution, self._timeout)
-            ipc = dict(
-                prepare_ms=batch.prepare_ms,
-                roundtrip_ms=(time.perf_counter() - started) * 1000,
-                child_compute_ms=reply["compute_ms"],
-                child_dtoh_ms=reply["dtoh_ms"],
-                child_pid=reply["pid"],
-                child_stats=reply["stats"],
-                child_peak_allocated_bytes=reply["peak_allocated_bytes"],
-                child_peak_reserved_bytes=reply["peak_reserved_bytes"],
-            )
-            started = time.perf_counter()
             with self._state_lock:
-                out = self._buffers[batch.batch_id][1]
-            nbytes = reply["nbytes"]
-            dtype = getattr(torch, reply["dtype"])
-            if self._pinned is None or self._pinned.numel() < nbytes:
-                self._pinned = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
-            self._pinned[:nbytes].numpy()[:] = np.frombuffer(out.buf, dtype=np.uint8)[
-                :nbytes
-            ]
-            with torch.cuda.device(device):
-                flat = self._pinned[:nbytes].view(dtype).to(device, non_blocking=True)
-                ready = torch.cuda.Event()
-                ready.record()
-                ready.synchronize()
-            shapes = reply["shapes"]
-            counts = [int(np.prod(shape)) for shape in shapes]
+                if (
+                    self._closed
+                    or self._failed
+                    or batch.batch_id not in self._buffers
+                    or batch.batch_id in self._releasing
+                ):
+                    raise RuntimeError("prepared ViT batch is no longer available")
+                self._executing_batch = batch.batch_id
+            try:
+                return self._embed_owned(batch, indices, device, started)
+            except BaseException:
+                # A timed-out reply or failed copy may leave unread messages or
+                # an IPC view in use. Never send another execution on this pipe.
+                with self._state_lock:
+                    self._failed = True
+                raise
+            finally:
+                with self._state_lock:
+                    self._executing_batch = None
+                    release = self._release_after_execution
+                    self._release_after_execution = False
+                if release:
+                    self.release(batch.batch_id)
+
+    def _embed_owned(self, batch, indices, device, started):
+        import torch
+
+        from rtp_llm.utils.cuda_graph_gate import cuda_graph_gate
+
+        self._execution.send(dict(id=batch.batch_id, indices=indices))
+        reply = self._receive(self._execution, self._timeout)
+        if "output_offer" in reply:
+            self._accept_output_offer(reply)
+            reply = self._receive(self._execution, self._timeout)
+        ipc = dict(
+            mode=reply["mode"],
+            child_d2d_ms=reply["d2d_ms"],
+            prepare_ms=batch.prepare_ms,
+            roundtrip_ms=(time.perf_counter() - started) * 1000,
+            child_compute_ms=reply["compute_ms"],
+            child_dtoh_ms=reply["dtoh_ms"],
+            child_pid=reply["pid"],
+            child_stats=reply["stats"],
+            child_peak_allocated_bytes=reply["peak_allocated_bytes"],
+            child_peak_reserved_bytes=reply["peak_reserved_bytes"],
+        )
+        started = time.perf_counter()
+        nbytes = reply["nbytes"]
+        dtype = getattr(torch, reply["dtype"])
+        with torch.cuda.device(device), cuda_graph_gate.operation():
+            if reply["mode"] == "cuda":
+                if (
+                    self._ipc_buffer is None
+                    or self._ipc_generation != reply["generation"]
+                ):
+                    raise RuntimeError("ViT CUDA IPC output is not mapped")
+                # The child reuses this allocation on its next execution.
+                # Keep only independently owned storage in the request/cache.
+                flat = self._ipc_buffer[:nbytes].view(dtype).clone()
+            else:
+                with self._state_lock:
+                    out = self._buffers[batch.batch_id][1]
+                self._ipc_buffer = None
+                if reply["mode"] == "shm_map":
+                    # The batch owns the mapping until the copy stream completes.
+                    host = torch.frombuffer(out.buf, dtype=torch.uint8, count=nbytes)
+                else:
+                    if self._pinned is None or self._pinned.numel() < nbytes:
+                        self._pinned = torch.empty(
+                            nbytes, dtype=torch.uint8, pin_memory=True
+                        )
+                    host = self._pinned[:nbytes]
+                    host.numpy()[:] = np.frombuffer(
+                        out.buf, dtype=np.uint8, count=nbytes
+                    )
+                flat = host.view(dtype).to(device, non_blocking=True)
+            # Wait on the copy stream before letting the child overwrite
+            # the IPC buffer (or the next request reuse the pinned buffer).
+            torch.cuda.current_stream(device).synchronize()
+        shapes = reply["shapes"]
+        if all(len(shape) == 2 and shape[1] == shapes[0][1] for shape in shapes):
+            spans = flat.view(-1, shapes[0][1]).split([shape[0] for shape in shapes])
+        else:
+            counts = [math.prod(shape) for shape in shapes]
             spans = [
                 part.view(shape) for part, shape in zip(flat.split(counts), shapes)
             ]
-            groups = []
-            offset = 0
-            for index in indices:
-                count = batch.sizes[index]
-                groups.append(spans[offset : offset + count])
-                offset += count
-            ipc["shared_memory"] = self.buffer_stats()
-            ipc["unpack_out_ms"] = (time.perf_counter() - started) * 1000
-            ipc["total_ms"] = (
-                ipc["prepare_ms"] + ipc["roundtrip_ms"] + ipc["unpack_out_ms"]
-            )
-            return groups, ipc
+        groups = []
+        offset = 0
+        for index in indices:
+            count = batch.sizes[index]
+            groups.append(spans[offset : offset + count])
+            offset += count
+        ipc["shared_memory"] = self.buffer_stats()
+        ipc["unpack_out_ms"] = (time.perf_counter() - started) * 1000
+        ipc["total_ms"] = ipc["prepare_ms"] + ipc["roundtrip_ms"] + ipc["unpack_out_ms"]
+        return groups, ipc
 
     def release(self, batch_id):
         with self._state_lock:
+            if batch_id == self._executing_batch:
+                self._release_after_execution = True
+                return
             if batch_id in self._releasing:
                 return
             buffers = self._buffers.get(batch_id)
@@ -436,7 +639,7 @@ class IsolatedVisionExecutor:
             return
         reusable = False
         try:
-            if not self._closed:
+            if not self._closed and not self._failed:
                 with self._control_lock:
                     self._control.send(dict(op="drop", id=batch_id))
                     self._receive(self._control, self._timeout)
@@ -445,7 +648,7 @@ class IsolatedVisionExecutor:
             with self._state_lock:
                 self._buffers.pop(batch_id, None)
                 self._releasing.discard(batch_id)
-                if reusable and not self._closed:
+                if reusable and not self._closed and not self._failed:
                     self._free_buffers.append(buffers)
                     buffers = []
             for shm in buffers:
@@ -457,6 +660,8 @@ class IsolatedVisionExecutor:
                 return
             self._closed = True
         atexit.unregister(self.close)
+        with self._execute_lock:
+            self._ipc_buffer = None
         proc = self._proc
         if proc.pid is not None:
             if proc.is_alive():

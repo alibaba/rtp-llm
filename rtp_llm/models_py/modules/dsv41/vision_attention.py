@@ -5,12 +5,23 @@ supported launch fails. FA4 is the model default and requires its Python package
 to be importable. The attention selector can explicitly choose SDPA instead.
 """
 
+import os
 from contextvars import ContextVar
 from functools import lru_cache
 
 import torch
 
 _tune_vision_attention = ContextVar("tune_vision_attention", default=False)
+
+
+def fa4_dyn_cross_min_tokens(gpu_shared):
+    """Read before warmup so eager and captured kernels use the same policy."""
+    if gpu_shared or os.environ.get("V41_VISION_FA4_DYN_CROSS") == "0":
+        return None
+    try:
+        return max(0, int(os.environ.get("V41_VISION_FA4_DYN_CROSS_MIN_TOKENS", "0")))
+    except ValueError:
+        return 0
 
 
 def _supported(q, k, v):
@@ -104,11 +115,11 @@ def _install_fa4_dyn_cross():
     return stats
 
 
-@lru_cache(maxsize=1)
-def _fa4_varlen_forward():
+@lru_cache(maxsize=2)
+def _fa4_varlen_forward(tune_dyn_cross):
     from flash_attn.cute import flash_attn_varlen_func
 
-    if _install_fa4_dyn_cross() is None:
+    if not tune_dyn_cross or _install_fa4_dyn_cross() is None:
         return flash_attn_varlen_func
 
     def vision_varlen_forward(*args, **kwargs):
@@ -121,7 +132,7 @@ def _fa4_varlen_forward():
     return vision_varlen_forward
 
 
-def apply_vision_fa4_varlen(q, k, v, cu_seqlens, max_seqlen):
+def apply_vision_fa4_varlen(q, k, v, cu_seqlens, max_seqlen, *, tune_dyn_cross=True):
     """Attend within each image in packed THD storage, without regrouping copies.
 
     The caller owns the cumulative image boundaries and their stream readiness.
@@ -139,7 +150,7 @@ def apply_vision_fa4_varlen(q, k, v, cu_seqlens, max_seqlen):
     ):
         raise ValueError("invalid packed vision attention boundaries")
     with torch.cuda.device(q.device):
-        output, _ = _fa4_varlen_forward()(
+        output, _ = _fa4_varlen_forward(tune_dyn_cross)(
             q,
             k,
             v,
@@ -154,7 +165,7 @@ def apply_vision_fa4_varlen(q, k, v, cu_seqlens, max_seqlen):
 
 
 @torch.inference_mode()
-def warmup_vision_fa4_varlen(device):
+def warmup_vision_fa4_varlen(device, *, dyn_cross_min_tokens=0):
     """Compile the short/long sequence variants using native producer strides."""
     with torch.cuda.device(device):
         for length in (8, 512):
@@ -163,4 +174,11 @@ def warmup_vision_fa4_varlen(device):
             qkv = torch.zeros(rows, 3072, device=device, dtype=torch.bfloat16)
             v = qkv[:, 2048:].view(rows, 16, 64)
             cu = torch.tensor([0, length, rows], device=device, dtype=torch.int32)
-            apply_vision_fa4_varlen(qk[:, :16], qk[:, 16:], v, cu, length)
+            # A positive floor allows both dispatch modes for either specialization.
+            modes = (
+                (False, True) if dyn_cross_min_tokens else (dyn_cross_min_tokens == 0,)
+            )
+            for tune in modes:
+                apply_vision_fa4_varlen(
+                    qk[:, :16], qk[:, 16:], v, cu, length, tune_dyn_cross=tune
+                )

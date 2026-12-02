@@ -20,6 +20,7 @@ from torch import nn
 
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.metrics import AccMetrics, GaugeMetrics
+from rtp_llm.models_py.modules.dsv41.vision_attention import fa4_dyn_cross_min_tokens
 from rtp_llm.models_py.modules.dsv41.vision_preprocess_tables import (
     ResizeTables,
     is_supported_shape,
@@ -267,6 +268,7 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
         graph_max_entries=4,
         graph_max_bytes=0,
         cache_reserved_bytes=2 * 1024**3,
+        gpu_shared=False,
     ):
         super().__init__()
         self.processor_config = V41ImageProcessorConfig.from_model_config(config)
@@ -315,6 +317,7 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
             max_bytes=graph_max_bytes,
         )
         self.vision = ViT(config.vision_parameters(), attention_cls=V41VisionAttention)
+        self.vision.fa4_dyn_cross_min_tokens = fa4_dyn_cross_min_tokens(gpu_shared)
         self.aligner = Aligner(config.vision_parameters())
         hidden_size = config.text["hidden_size"]
         self.image_start = nn.Parameter(torch.empty(hidden_size))
@@ -347,6 +350,7 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
                 graph_max_entries=graph_max_entries,
                 graph_max_bytes=graph_max_bytes,
                 cache_reserved_bytes=cache_reserved_bytes,
+                gpu_shared=gpu_shared,
             ),
         )
 
@@ -484,7 +488,10 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
                     warmup_vision_fa4_varlen,
                 )
 
-                warmup_vision_fa4_varlen(self._device)
+                warmup_vision_fa4_varlen(
+                    self._device,
+                    dyn_cross_min_tokens=self.vision.fa4_dyn_cross_min_tokens,
+                )
             torch.cuda.current_stream().synchronize()
 
     def _resolve_resource_budget(self):
@@ -1712,18 +1719,24 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
         for group in groups:
             items = []
             for image in group:
-                if not isinstance(image, (_DecodedImage, UploadedImage)):
-                    return None
-                rgb = image.rgb
-                if rgb.device.type != "cpu" or rgb.dtype != torch.uint8:
-                    return None
-                if image.resize_tables is not None:
-                    target = tuple(image.resize_tables.target_hw)
+                if isinstance(image, _RuntimeImage):
+                    patches = image.patches
+                    if patches.device.type != "cpu" or patches.dtype != torch.bfloat16:
+                        return None
+                    items.append((patches.flatten(1), (image.n_vit_h, image.n_vit_w)))
+                elif isinstance(image, (_DecodedImage, UploadedImage)):
+                    rgb = image.rgb
+                    if rgb.device.type != "cpu" or rgb.dtype != torch.uint8:
+                        return None
+                    if image.resize_tables is not None:
+                        target = tuple(image.resize_tables.target_hw)
+                    else:
+                        h, w = rgb.shape[:2]
+                        target = tuple(plan_image_grid(w, h, self.processor_config)[2:])
+                    items.append((rgb, target))
                 else:
-                    h, w = rgb.shape[:2]
-                    target = tuple(plan_image_grid(w, h, self.processor_config)[2:])
+                    return None
                 output_tokens += self.estimate_work(image).output_tokens
-                items.append((rgb, target))
             payload.append(items)
         try:
             with self._iso_start_lock:
