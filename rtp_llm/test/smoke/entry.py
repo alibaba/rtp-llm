@@ -25,6 +25,7 @@ from smoke.multi_inst_case_runner import (
     VitSeperationCaseRunner,
 )
 from smoke.task_info import TaskInfo
+from smoke.tpu_support import is_tpu_card, stage_tpu_task_model
 from smoke.utils import resolve_prompt_refs
 
 from rtp_llm.utils.util import str_to_bool
@@ -116,6 +117,9 @@ if __name__ == "__main__":
             smoke_args = smoke_args[1:-1]
 
     kvcm_config = _parse_kv_list(args.kvcm_envs)
+    is_tpu = is_tpu_card(args.gpu_card)
+    if is_tpu:
+        smoke_args = stage_tpu_task_model(task_info, smoke_args)
 
     runner_class = get_runner_type(env_args)
     logging.info("runner_class: %s", str(runner_class))
@@ -134,13 +138,13 @@ if __name__ == "__main__":
 
     runner = runner_class(**runner_params)
 
-    dmesg_baseline = snapshot_dmesg()
+    dmesg_baseline = 0 if is_tpu else snapshot_dmesg()
 
     try:
         task_states = runner.run()
     except Exception as e:
         exc_type = classify_exception(e)
-        if exc_type != ExceptionType.NOT_GPU_ERROR:
+        if exc_type != ExceptionType.NOT_GPU_ERROR and not is_tpu:
             output_dir = os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR", os.getcwd())
             dump_gpu_state(
                 exc=e,

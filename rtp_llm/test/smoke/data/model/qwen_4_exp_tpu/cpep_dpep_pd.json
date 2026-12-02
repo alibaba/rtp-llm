@@ -1,0 +1,120 @@
+{
+  "tokenizer_path": "/models/Qwen3.8-Flash-Next",
+  "model_type": "qwen_4_exp_tpu",
+  "model_path": "/models/Qwen3.8-Flash-Next",
+  "tpu_case": {
+    "description": "qwen_4_exp_tpu PD Trio (CP+EP -> DP+EP + cudagraph + async + MTP) E2E smoke case.",
+    "model_name": "qwen3.8-flash-next",
+    "kw_ratio": 0.5,
+    "min_stream_chunks": 2
+  },
+  "query_result": [
+    {
+      "query": {
+        "generate_config": {
+          "max_new_tokens": 32,
+          "top_k": 1,
+          "top_p": 0,
+          "temperature": 0.0
+        },
+        "prompt": "用一句话介绍你自己。"
+      },
+      "result": {},
+      "tpu": {
+        "scenario": "a_prefill_short",
+        "label": "p1"
+      }
+    },
+    {
+      "query": {
+        "generate_config": {
+          "max_new_tokens": 32,
+          "top_k": 1,
+          "top_p": 0,
+          "temperature": 0.0
+        },
+        "prompt": "List the three primary colors in one short sentence."
+      },
+      "result": {},
+      "tpu": {
+        "scenario": "c_stream",
+        "label": "s1",
+        "stream": true
+      }
+    },
+    {
+      "query": {
+        "generate_config": {
+          "max_new_tokens": 32,
+          "top_k": 1,
+          "top_p": 0,
+          "temperature": 0.0
+        },
+        "prompt": "请记住这个词：苹果。请用一句话复述你记住的词。"
+      },
+      "result": {},
+      "tpu": {
+        "scenario": "d_concurrent2",
+        "label": "ra",
+        "mode": "concurrent",
+        "exclusive": true,
+        "marker": "苹果"
+      }
+    },
+    {
+      "query": {
+        "generate_config": {
+          "max_new_tokens": 32,
+          "top_k": 1,
+          "top_p": 0,
+          "temperature": 0.0
+        },
+        "prompt": "请记住这个词：香蕉。请用一句话复述你记住的词。"
+      },
+      "result": {},
+      "tpu": {
+        "scenario": "d_concurrent2",
+        "label": "rb",
+        "mode": "concurrent",
+        "exclusive": true,
+        "marker": "香蕉"
+      }
+    },
+    {
+      "query": {
+        "generate_config": {
+          "max_new_tokens": 32,
+          "top_k": 1,
+          "top_p": 0,
+          "temperature": 0.0
+        },
+        "prompt": "用一句话解释什么是递归。"
+      },
+      "result": {},
+      "tpu": {
+        "scenario": "d_determinism",
+        "label": "r1",
+        "exclusive": true,
+        "determinism_group": "g_qwen38_pd_trio"
+      }
+    },
+    {
+      "query": {
+        "generate_config": {
+          "max_new_tokens": 32,
+          "top_k": 1,
+          "top_p": 0,
+          "temperature": 0.0
+        },
+        "prompt": "用一句话解释什么是递归。"
+      },
+      "result": {},
+      "tpu": {
+        "scenario": "d_determinism",
+        "label": "r2",
+        "exclusive": true,
+        "determinism_group": "g_qwen38_pd_trio"
+      }
+    }
+  ]
+}

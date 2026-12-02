@@ -1536,6 +1536,8 @@ class BackendTest(JitCacheTestBase):
     def test_cpu_path_forwards_pipe_writer_and_skips_jit(self):
         controller, configs, pipe_writer = mock.Mock(), mock.Mock(), mock.Mock()
         configs.parallelism_config.world_rank = 3
+        configs.parallelism_config.world_size = 1
+        configs.model_args.model_type = ""
         with self.patched_backend(cuda=False), mock.patch.object(
             backend, "local_rank_start", return_value="served"
         ) as rank_start, mock.patch.object(jit, "start_from_config") as jit_start:

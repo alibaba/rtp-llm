@@ -375,13 +375,15 @@ class EndpointAsyncPreparationTest(unittest.IsolatedAsyncioTestCase):
                     return [chunk async for chunk in sse.body_iterator]
 
                 chunks.extend(await asyncio.wait_for(drain_sse(), timeout=5))
-                final_chunk = json.loads(chunks[-1].removeprefix("data: "))
+                self.assertEqual(chunks[-1], "data: [DONE]\r\n\r\n")
+                data_chunks = chunks[:-1]
+                final_chunk = json.loads(data_chunks[-1].removeprefix("data: "))
                 self.assertEqual(final_chunk["choices"][0]["finish_reason"], "stop")
                 content = "".join(
                     json.loads(chunk.removeprefix("data: "))["choices"][0]["delta"].get(
                         "content", ""
                     )
-                    for chunk in chunks
+                    for chunk in data_chunks
                 )
                 self.assertEqual(content, "first second")
                 self.assertFalse(image_task.done())

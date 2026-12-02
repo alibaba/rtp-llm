@@ -1,0 +1,146 @@
+{
+  "tokenizer_path": "/models/Qwen3.8-Flash-Next",
+  "model_type": "qwen_4_exp_tpu",
+  "model_path": "/models/Qwen3.8-Flash-Next",
+  "tpu_case": {
+    "description": "qwen_4_exp_tpu E/P/D Trio (ViT + CP+EP Prefill -> DP+EP Decode + reuse_cache + MTP p=5) multimodal E2E smoke case.",
+    "model_name": "qwen3.8-flash-next",
+    "kw_ratio": 0.5,
+    "min_stream_chunks": 2
+  },
+  "query_result": [
+    {
+      "query": {
+        "generate_config": {
+          "max_new_tokens": 32,
+          "top_k": 1,
+          "top_p": 0,
+          "temperature": 0.0
+        },
+        "prompt": "用一句话介绍你自己。"
+      },
+      "result": {},
+      "tpu": {
+        "scenario": "a_prefill_short",
+        "label": "p1"
+      }
+    },
+    {
+      "query": {
+        "generate_config": {
+          "max_new_tokens": 48,
+          "top_k": 1,
+          "top_p": 0,
+          "temperature": 0.0
+        },
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "rtp_llm/test/smoke/data/model/qwen_vl/1.jpeg"
+                }
+              },
+              {
+                "type": "text",
+                "text": "Describe the main object and scene in this image concisely."
+              }
+            ]
+          }
+        ]
+      },
+      "result": {},
+      "tpu": {
+        "scenario": "b_vision_epd",
+        "label": "v1"
+      }
+    },
+    {
+      "query": {
+        "generate_config": {
+          "max_new_tokens": 32,
+          "top_k": 1,
+          "top_p": 0,
+          "temperature": 0.0
+        },
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "rtp_llm/test/smoke/data/model/qwen_vl/1.jpeg"
+                }
+              },
+              {
+                "type": "text",
+                "text": "What animal appears in this image and where is it located? Answer briefly."
+              }
+            ]
+          }
+        ]
+      },
+      "result": {},
+      "tpu": {
+        "scenario": "b_vision_epd",
+        "label": "v2"
+      }
+    },
+    {
+      "query": {
+        "generate_config": {
+          "max_new_tokens": 32,
+          "top_k": 1,
+          "top_p": 0,
+          "temperature": 0.0
+        },
+        "prompt": "List the three primary colors in one short sentence."
+      },
+      "result": {},
+      "tpu": {
+        "scenario": "c_stream",
+        "label": "s1",
+        "stream": true
+      }
+    },
+    {
+      "query": {
+        "generate_config": {
+          "max_new_tokens": 32,
+          "top_k": 1,
+          "top_p": 0,
+          "temperature": 0.0
+        },
+        "prompt": "用一句话解释什么是递归。"
+      },
+      "result": {},
+      "tpu": {
+        "scenario": "d_determinism",
+        "label": "r1",
+        "exclusive": true,
+        "determinism_group": "g_qwen38_epd_trio"
+      }
+    },
+    {
+      "query": {
+        "generate_config": {
+          "max_new_tokens": 32,
+          "top_k": 1,
+          "top_p": 0,
+          "temperature": 0.0
+        },
+        "prompt": "用一句话解释什么是递归。"
+      },
+      "result": {},
+      "tpu": {
+        "scenario": "d_determinism",
+        "label": "r2",
+        "exclusive": true,
+        "determinism_group": "g_qwen38_epd_trio"
+      }
+    }
+  ]
+}

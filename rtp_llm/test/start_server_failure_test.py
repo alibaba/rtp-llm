@@ -549,5 +549,47 @@ class BackendServiceDrainingTest(unittest.TestCase):
         self.assertTrue(_backend_service_draining(instance, manager, True).is_set())
 
 
+class NonCudaMultiRankStartupTest(unittest.TestCase):
+    def test_get_local_world_size_without_cuda_uses_parallelism_config(self):
+        from rtp_llm.start_backend_server import _get_local_world_size
+
+        configs = PyEnvConfigs()
+        configs.parallelism_config.world_size = 4
+        configs.parallelism_config.local_world_size = 1
+
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch("rtp_llm.start_backend_server.torch.cuda.is_available", return_value=False),
+            patch("rtp_llm.start_backend_server.torch.cuda.device_count", return_value=0),
+        ):
+            os.environ.pop("LOCAL_WORLD_SIZE", None)
+            self.assertEqual(_get_local_world_size(configs), 4)
+            os.environ.pop("LOCAL_WORLD_SIZE", None)
+            configs.parallelism_config.local_world_size = 2
+            self.assertEqual(_get_local_world_size(configs), 2)
+            os.environ["LOCAL_WORLD_SIZE"] = "0"
+            with self.assertRaises(ValueError):
+                _get_local_world_size(configs)
+
+    def test_multi_rank_start_rejects_zero_spawned_processes(self):
+        from rtp_llm.start_backend_server import multi_rank_start
+
+        configs = PyEnvConfigs()
+        configs.parallelism_config.world_size = 2
+        pipe_reader, pipe_writer = multiprocessing.Pipe(duplex=False)
+        try:
+            with patch(
+                "rtp_llm.start_backend_server._create_rank_processes",
+                return_value=2,
+            ):
+                with self.assertRaisesRegex(Exception, "spawned 0 processes"):
+                    multi_rank_start(None, configs, pipe_writer)
+            self.assertTrue(pipe_reader.poll(1))
+            msg = pipe_reader.recv()
+            self.assertEqual(msg["status"], "failed")
+        finally:
+            pipe_reader.close()
+
+
 if __name__ == "__main__":
     unittest.main()

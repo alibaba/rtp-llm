@@ -161,10 +161,14 @@ def custom_smoke_test(name, main, smoke_args="", args=[], gpu_type=[], tags=[], 
     )
     return name
 
+def _json_escape(value):
+    return value.replace("\\", "\\\\").replace("\"", "\\\"")
+
 def smoke_test(name, task_info, tags=[], envs=[], gpu_type=[], data=[], smoke_args="",
                kvcm_envs=[], sleep_time_qr=0, kill_remote=False, concurrency_test=False,
-               test_envs={}, env_inherit=[]):
+               test_envs={}, env_inherit=[], exec_gpu_count=None):
     gpu = _require_single_gpu_type("smoke_test", name, gpu_type)
+    is_tpu = gpu == "Tv7x" or gpu.startswith("TPU")
     path = '/'.join(task_info.split('/')[:-1])
     data = data + native.glob([path + '/*.pt',
                                path + '/*.jpg',
@@ -183,7 +187,7 @@ def smoke_test(name, task_info, tags=[], envs=[], gpu_type=[], data=[], smoke_ar
             v = v + ['WORLD_SIZE=' + str(world_size)]
             if k != "frontend":
                 gpu_count += world_size
-            part_env_list.append("\"" + k + "\": " + "[" + ",".join(["\"" + x + "\"" for x in v]) +  "]")
+            part_env_list.append("\"" + k + "\": " + "[" + ",".join(["\"" + _json_escape(x) + "\"" for x in v]) +  "]")
             data.extend(extract_data(v))
         env_str = "'{" + ','.join(part_env_list) + "}'"
     else:
@@ -191,7 +195,7 @@ def smoke_test(name, task_info, tags=[], envs=[], gpu_type=[], data=[], smoke_ar
         world_size = get_world_size_from_smoke_args(smoke_args)
         envs_list = envs_list + ['WORLD_SIZE=' + str(world_size)]
         gpu_count += world_size
-        env_str = "[" + ",".join(["\\\"" + x + "\\\"" for x in envs_list]) +  "]"
+        env_str = "[" + ",".join(["\\\"" + _json_escape(x) + "\\\"" for x in envs_list]) +  "]"
         data.extend(extract_data(envs_list))
 
     if type(smoke_args) == 'string':
@@ -199,7 +203,7 @@ def smoke_test(name, task_info, tags=[], envs=[], gpu_type=[], data=[], smoke_ar
     elif type(smoke_args) == 'dict':
         part_args_list = []
         for k, v in smoke_args.items():
-            part_args_list.append("\"" + k + "\": " + "\"" + v + "\"")
+            part_args_list.append("\"" + k + "\": " + "\"" + _json_escape(v) + "\"")
         smoke_args_str = "'{" + ','.join(part_args_list) + "}'"
     elif type(smoke_args) == 'list':
         smoke_args_str = "\"" + " ".join(smoke_args) + "\""
@@ -213,13 +217,14 @@ def smoke_test(name, task_info, tags=[], envs=[], gpu_type=[], data=[], smoke_ar
     if has_entry:
         all_srcs = local_srcs
         entry_main = "entry.py"
-        extra_deps = []
+        extra_deps = ["//rtp_llm/tpu:engine"] if is_tpu else []
     else:
         all_srcs = local_srcs + ["//rtp_llm/test/smoke:entry.py"]
         entry_main = "//rtp_llm/test/smoke:entry.py"
-        extra_deps = []
+        extra_deps = ["//rtp_llm/tpu:engine"] if is_tpu else []
         data = data + ["//rtp_llm/test/smoke:smoke_framework_srcs"]
 
+    eff_exec_gpu_count = exec_gpu_count if exec_gpu_count != None else (4 if is_tpu else gpu_count)
     test_env = {"GPU_COUNT": str(gpu_count)}
     test_env.update(test_envs)
 
@@ -252,7 +257,7 @@ def smoke_test(name, task_info, tags=[], envs=[], gpu_type=[], data=[], smoke_ar
         ],
         exec_properties = {
             'gpu':gpu,
-            'gpu_count': str(gpu_count),
+            'gpu_count': str(eff_exec_gpu_count),
         },
         env_inherit = env_inherit,
         env = test_env,

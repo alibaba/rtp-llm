@@ -1673,6 +1673,39 @@ class FrontendServerTest(TestCase):
         self.assertTrue(response_closed.is_set())
         controller.decrement.assert_called_once_with()
 
+    def test_stream_terminator_matches_protocol(self):
+        # OpenAI SSE (request carries "stream": true) terminates with the
+        # spec's "data: [DONE]" sentinel; the native protocol keeps its
+        # lowercase "data:[done]" terminator and "data:" prefix.
+        async def _response():
+            yield FakePipelinResponse(res="first")
+            yield FakePipelinResponse(res="second")
+
+        async def _run(req: dict):
+            response = CompleteResponseAsyncGenerator(
+                _response(), CompleteResponseAsyncGenerator.get_last_value
+            )
+            return [chunk async for chunk in self.frontend_server.stream_response(req, response)]
+
+        original_logger = self.frontend_server._access_logger
+        self.frontend_server._access_logger = MagicMock()
+        try:
+            openai_chunks = asyncio.run(_run({"stream": True}))
+            native_chunks = asyncio.run(_run({}))
+        finally:
+            self.frontend_server._access_logger = original_logger
+
+        self.assertEqual(openai_chunks[-1], "data: [DONE]\r\n\r\n")
+        self.assertEqual(
+            openai_chunks[:-1],
+            ['data: {"res":"first"}\r\n\r\n', 'data: {"res":"second"}\r\n\r\n'],
+        )
+        self.assertEqual(native_chunks[-1], "data:[done]\r\n\r\n")
+        self.assertEqual(
+            native_chunks[:-1],
+            ['data:{"res":"first"}\r\n\r\n', 'data:{"res":"second"}\r\n\r\n'],
+        )
+
     def test_chat_failure_has_initial_llm_attributes_and_model_priority(self):
         try:
             from opentelemetry.sdk.trace.export.in_memory_span_exporter import (

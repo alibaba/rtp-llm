@@ -48,6 +48,7 @@ from smoke.reranker_comparer import RerankerComparer
 from smoke.similarity_comparer import SimilarityComparer
 from smoke.task_info import TaskInfo, TaskStates
 from smoke.tau2_bench_comparer import Tau2BenchComparer
+from smoke.tpu_support import is_tpu_card
 from smoke.worker_status_comparer import WorkerStatusComparer
 
 from rtp_llm.test.utils.coredump_util import summarize_and_cleanup_coredumps
@@ -153,7 +154,7 @@ class CaseRunner(object):
                 )
 
     def _run_impl(self):
-        self._dmesg_baseline = snapshot_dmesg()
+        self._dmesg_baseline = 0 if is_tpu_card(self.gpu_card) else snapshot_dmesg()
         env_dict = self.create_env_from_args(self.env_args)
         enable_remote_cache = self._extract_bool_arg(
             self.smoke_args_str, "--enable_remote_cache"
@@ -673,7 +674,7 @@ class CaseRunner(object):
                     )
                 except Exception as e:
                     exc_type = classify_exception(e)
-                    if exc_type != ExceptionType.NOT_GPU_ERROR:
+                    if exc_type != ExceptionType.NOT_GPU_ERROR and not is_tpu_card(self.gpu_card):
                         output_dir = os.environ.get(
                             "TEST_UNDECLARED_OUTPUTS_DIR", os.getcwd()
                         )
@@ -821,7 +822,7 @@ class CaseRunner(object):
                 task_states.ret = False
             if exc is not None:
                 exc_type = classify_exception(exc)
-                if exc_type != ExceptionType.NOT_GPU_ERROR:
+                if exc_type != ExceptionType.NOT_GPU_ERROR and not is_tpu_card(self.gpu_card):
                     output_dir = os.environ.get(
                         "TEST_UNDECLARED_OUTPUTS_DIR", os.getcwd()
                     )
@@ -960,6 +961,8 @@ class CaseRunner(object):
                     log_errors
                 )
 
+            if is_tpu_card(self.gpu_card):
+                return None
             output_dir = os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR", os.getcwd())
             dump_gpu_state(
                 exc=None,

@@ -4375,4 +4375,545 @@ TEST_F(StreamCacheResourceTest, testFailedP2PLoadRetainsPhysicalLeaseProof) {
     EXPECT_FALSE(stream_->streamCacheResource().p2pReleasePending());
 }
 
+TEST_F(StreamCacheResourceTest, testExternalKvImportSkippedOnNoTransferAndEmptyBlocks) {
+    prepareResource(/*reuse_cache=*/false);
+    auto& resource                        = stream_->streamCacheResource();
+    resource.resource_context_.role_type  = RoleType::DECODE;
+    int import_calls                      = 0;
+    resource.resource_context_.external_kv_import =
+        [&import_calls](int64_t,
+                        const std::map<std::string, std::set<int32_t>>&,
+                        int64_t,
+                        std::shared_ptr<void>) -> std::shared_ptr<AsyncContext> {
+        ++import_calls;
+        return std::make_shared<CompletedAsyncContext>(
+            ErrorInfo(ErrorCode::LOAD_KV_CACHE_FAILED, "must not be invoked for empty blocks"));
+    };
+
+    // Case 1: explicit no_transfer=true (e.g. single-token result-only handoff)
+    {
+        auto context = std::make_shared<P2PConnectorAsyncReadContext>(
+            std::make_shared<KVCacheResource>(),
+            "no-transfer-key",
+            nullptr,
+            /*lease_query_timeout_ms=*/1000,
+            /*no_transfer=*/true,
+            /*request_deadline_ms=*/currentTimeMs() + 5000);
+        context->done_    = true;
+        context->success_ = true;
+        resource.p2p_load_context_ = context;
+        EXPECT_TRUE(resource.loadCacheDone());
+        EXPECT_FALSE(stream_->hasError());
+        EXPECT_EQ(import_calls, 0);
+        EXPECT_EQ(resource.p2p_load_context_, nullptr);
+    }
+
+    // Case 2: empty block sets per tag
+    {
+        auto context = std::make_shared<P2PConnectorAsyncReadContext>(
+            std::make_shared<KVCacheResource>(),
+            "empty-blocks-key",
+            nullptr,
+            /*lease_query_timeout_ms=*/1000,
+            /*no_transfer=*/false,
+            /*request_deadline_ms=*/currentTimeMs() + 5000);
+        context->setImportedBlocksByTag({{"full", {}}});
+        context->done_    = true;
+        context->success_ = true;
+        resource.p2p_load_context_ = context;
+        EXPECT_TRUE(resource.loadCacheDone());
+        EXPECT_FALSE(stream_->hasError());
+        EXPECT_EQ(import_calls, 0);
+        EXPECT_EQ(resource.p2p_load_context_, nullptr);
+    }
+}
+
+TEST_F(StreamCacheResourceTest, testExternalKvImportPollsAsyncCompletionAndFailure) {
+    prepareResource(/*reuse_cache=*/false);
+    auto& resource                       = stream_->streamCacheResource();
+    resource.resource_context_.role_type = RoleType::DECODE;
+
+    auto pending_import = std::make_shared<ImmediateAllocatorContext>(/*success=*/true, /*done=*/false);
+    int  import_calls   = 0;
+    std::shared_ptr<void> captured_pin;
+    resource.resource_context_.external_kv_import =
+        [&](int64_t,
+            const std::map<std::string, std::set<int32_t>>& blocks,
+            int64_t,
+            std::shared_ptr<void> pin) -> std::shared_ptr<AsyncContext> {
+        ++import_calls;
+        EXPECT_EQ(blocks.at("full"), (std::set<int32_t>{1, 2}));
+        captured_pin = std::move(pin);
+        return pending_import;
+    };
+
+    auto context = std::make_shared<P2PConnectorAsyncReadContext>(
+        std::make_shared<KVCacheResource>(),
+        "async-import-key",
+        nullptr,
+        /*lease_query_timeout_ms=*/1000,
+        /*no_transfer=*/false,
+        /*request_deadline_ms=*/currentTimeMs() + 5000);
+    context->setImportedBlocksByTag({{"full", {1, 2}}});
+    context->done_             = true;
+    context->success_          = true;
+    resource.p2p_load_context_ = context;
+
+    // First poll submits once and returns false without blocking.
+    EXPECT_FALSE(resource.loadCacheDone());
+    EXPECT_EQ(import_calls, 1);
+    EXPECT_TRUE(resource.p2pReleasePending());
+    EXPECT_EQ(captured_pin.get(), context.get());
+
+    // Second poll while still pending does not re-submit.
+    EXPECT_FALSE(resource.loadCacheDone());
+    EXPECT_EQ(import_calls, 1);
+
+    // Completing the async import lets loadCacheDone() finish cleanly.
+    pending_import->setDone(true);
+    EXPECT_TRUE(resource.loadCacheDone());
+    EXPECT_FALSE(stream_->hasError());
+    EXPECT_FALSE(resource.p2pReleasePending());
+    EXPECT_EQ(resource.p2p_load_context_, nullptr);
+
+    // Failed async import reports error and clears contexts.
+    auto failed_import = std::make_shared<ImmediateAllocatorContext>(/*success=*/false, /*done=*/true);
+    resource.resource_context_.external_kv_import =
+        [failed_import](int64_t,
+                        const std::map<std::string, std::set<int32_t>>&,
+                        int64_t,
+                        std::shared_ptr<void>) -> std::shared_ptr<AsyncContext> { return failed_import; };
+    auto context2 = std::make_shared<P2PConnectorAsyncReadContext>(
+        std::make_shared<KVCacheResource>(),
+        "async-import-fail",
+        nullptr,
+        /*lease_query_timeout_ms=*/1000,
+        /*no_transfer=*/false,
+        /*request_deadline_ms=*/currentTimeMs() + 5000);
+    context2->setImportedBlocksByTag({{"full", {3}}});
+    context2->done_            = true;
+    context2->success_         = true;
+    resource.p2p_load_context_ = context2;
+    EXPECT_TRUE(resource.loadCacheDone());
+    EXPECT_TRUE(stream_->hasError());
+    EXPECT_EQ(resource.p2p_load_context_, nullptr);
+}
+
+TEST_F(StreamCacheResourceTest, testExternalKvImportAfterMemoryAndDiskAllocatorLoad) {
+    // 1. PREFILL: device_reuse=1, host_reuse=1, disk_reuse=1 -> import HOST/DISK target blocks from loadDescs().
+    prepareResource(/*reuse_cache=*/true);
+    auto& resource = stream_->streamCacheResource();
+    resource.resource_context_.role_type = RoleType::PREFILL;
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    const auto tag    = resource.batch_kv_cache_resource_->cacheResource(0).groupTags().at(0);
+    const auto blocks = resource.batch_kv_cache_resource_->cacheResource(0).blocks(tag);
+    ASSERT_GE(blocks.size(), 3u);
+
+    auto pending_import = std::make_shared<ImmediateAllocatorContext>(/*success=*/true, /*done=*/false);
+    int  import_calls   = 0;
+    std::map<std::string, std::set<int32_t>> captured_blocks;
+    std::shared_ptr<void>                    captured_pin;
+    resource.resource_context_.external_kv_import =
+        [&](int64_t,
+            const std::map<std::string, std::set<int32_t>>& imported,
+            int64_t,
+            std::shared_ptr<void> pin) -> std::shared_ptr<AsyncContext> {
+        ++import_calls;
+        captured_blocks = imported;
+        captured_pin    = std::move(pin);
+        return pending_import;
+    };
+
+    auto alloc_ctx = makeAllocatorLoadContext(
+        /*local_matched_blocks=*/3,
+        {Tier::HOST, Tier::DISK},
+        /*commit=*/true,
+        /*matched_device_blocks=*/1,
+        /*matched_device_host_blocks=*/2);
+    alloc_ctx->setTargetBlocks(0, {blocks[1]});
+    alloc_ctx->setTargetBlocks(1, {blocks[2]});
+    ASSERT_TRUE(alloc_ctx->completeTransfers(2, true));
+    resource.allocator_load_context_ = alloc_ctx;
+
+    // First poll finalizes allocator load, submits ref-pinned external_kv_import for HOST+DISK blocks, stays pending.
+    EXPECT_FALSE(resource.loadCacheDone());
+    EXPECT_EQ(resource.allocator_load_context_, nullptr);
+    EXPECT_EQ(import_calls, 1);
+    EXPECT_EQ(captured_blocks.at(tag), (std::set<int32_t>{blocks[1], blocks[2]}));
+    EXPECT_NE(captured_pin, nullptr);
+    EXPECT_TRUE(resource.p2pReleasePending());
+
+    // Second poll while import is in flight does not re-submit.
+    EXPECT_FALSE(resource.loadCacheDone());
+    EXPECT_EQ(import_calls, 1);
+
+    // Completing the async import finishes loadCacheDone() cleanly.
+    captured_pin.reset();
+    pending_import->setDone(true);
+    EXPECT_TRUE(resource.loadCacheDone());
+    EXPECT_FALSE(stream_->hasError());
+    EXPECT_FALSE(resource.p2pReleasePending());
+
+    // 2. Device-only reuse (no HOST/DISK descriptors) must NOT invoke external_kv_import.
+    auto dev_only_ctx = makeAllocatorLoadContext(
+        /*local_matched_blocks=*/2,
+        {},
+        /*commit=*/true,
+        /*matched_device_blocks=*/2,
+        /*matched_device_host_blocks=*/2);
+    resource.allocator_load_context_ = dev_only_ctx;
+    EXPECT_TRUE(resource.loadCacheDone());
+    EXPECT_EQ(import_calls, 1);
+    EXPECT_FALSE(stream_->hasError());
+
+    // 3. DECODE role with Memory restore also invokes external_kv_import and propagates failures.
+    resource.resource_context_.role_type = RoleType::DECODE;
+    auto failed_import = std::make_shared<ImmediateAllocatorContext>(/*success=*/false, /*done=*/true);
+    resource.resource_context_.external_kv_import =
+        [&](int64_t,
+            const std::map<std::string, std::set<int32_t>>& imported,
+            int64_t,
+            std::shared_ptr<void>) -> std::shared_ptr<AsyncContext> {
+        ++import_calls;
+        captured_blocks = imported;
+        return failed_import;
+    };
+    auto decode_alloc_ctx = makeAllocatorLoadContext(
+        /*local_matched_blocks=*/2,
+        {Tier::HOST},
+        /*commit=*/true,
+        /*matched_device_blocks=*/1,
+        /*matched_device_host_blocks=*/2);
+    decode_alloc_ctx->setTargetBlocks(0, {blocks[1]});
+    ASSERT_TRUE(decode_alloc_ctx->completeTransfers(1, true));
+    resource.allocator_load_context_ = decode_alloc_ctx;
+    EXPECT_TRUE(resource.loadCacheDone());
+    EXPECT_EQ(import_calls, 2);
+    EXPECT_EQ(captured_blocks.at(tag), (std::set<int32_t>{blocks[1]}));
+    EXPECT_TRUE(stream_->hasError());
+}
+
+TEST_F(StreamCacheResourceTest, testExternalKvImportDefersP2PAndBlocksOnFailure) {
+    // Success path: P2P asyncLoadCache() must stay deferred while external_kv_import_context_ is in flight,
+    // and start immediately once local-tier import finishes.
+    ASSERT_NO_FATAL_FAILURE(prepareP2PRegistrationResource(/*query_pd=*/true, "ext-import-p2p-ok"));
+    auto&      resource = stream_->streamCacheResource();
+    const auto tag      = resource.batch_kv_cache_resource_->cacheResource(0).groupTags().at(0);
+    const auto blocks   = resource.batch_kv_cache_resource_->cacheResource(0).blocks(tag);
+    ASSERT_FALSE(blocks.empty());
+    auto store = cache_manager_->p2p_connector_->streamStore();
+
+    auto pending_import = std::make_shared<ImmediateAllocatorContext>(/*success=*/true, /*done=*/false);
+    int  import_calls   = 0;
+    std::shared_ptr<void> captured_pin;
+    resource.resource_context_.external_kv_import =
+        [&](int64_t,
+            const std::map<std::string, std::set<int32_t>>&,
+            int64_t,
+            std::shared_ptr<void> pin) -> std::shared_ptr<AsyncContext> {
+        ++import_calls;
+        captured_pin = std::move(pin);
+        return pending_import;
+    };
+
+    auto alloc_ctx = makeAllocatorLoadContext(/*local_matched_blocks=*/1, {Tier::HOST});
+    alloc_ctx->setTargetBlocks(0, {blocks[0]});
+    ASSERT_TRUE(alloc_ctx->completeTransfers(1, true));
+    resource.allocator_load_context_ = alloc_ctx;
+
+    EXPECT_FALSE(resource.loadCacheDone());
+    EXPECT_EQ(import_calls, 1);
+    EXPECT_EQ(resource.p2p_load_context_, nullptr);
+    EXPECT_TRUE(store->resource_map_.empty());
+
+    // Calling asyncLoadCache() while external_kv_import_context_ is pending must keep P2P deferred (P1-5).
+    EXPECT_TRUE(resource.asyncLoadCache());
+    EXPECT_EQ(resource.p2p_load_context_, nullptr);
+    EXPECT_TRUE(store->resource_map_.empty());
+
+    // Completing local-tier import resumes deferred P2P registration cleanly.
+    captured_pin.reset();
+    pending_import->setDone(true);
+    EXPECT_TRUE(resource.loadCacheDone());
+    EXPECT_FALSE(stream_->hasError());
+    EXPECT_EQ(store->resource_map_.count("ext-import-p2p-ok"), 1u);
+    resource.releaseResource();
+
+    // Failure path: failed local-tier import reports error and must NOT start deferred P2P.
+    ASSERT_NO_FATAL_FAILURE(prepareP2PRegistrationResource(/*query_pd=*/true, "ext-import-p2p-fail"));
+    auto&      fail_resource = stream_->streamCacheResource();
+    const auto fail_tag      = fail_resource.batch_kv_cache_resource_->cacheResource(0).groupTags().at(0);
+    const auto fail_blocks   = fail_resource.batch_kv_cache_resource_->cacheResource(0).blocks(fail_tag);
+    ASSERT_FALSE(fail_blocks.empty());
+    auto fail_store = cache_manager_->p2p_connector_->streamStore();
+
+    auto failed_import = std::make_shared<ImmediateAllocatorContext>(/*success=*/false, /*done=*/true);
+    fail_resource.resource_context_.external_kv_import =
+        [failed_import](int64_t,
+                        const std::map<std::string, std::set<int32_t>>&,
+                        int64_t,
+                        std::shared_ptr<void>) -> std::shared_ptr<AsyncContext> { return failed_import; };
+    auto fail_alloc_ctx = makeAllocatorLoadContext(/*local_matched_blocks=*/1, {Tier::DISK});
+    fail_alloc_ctx->setTargetBlocks(0, {fail_blocks[0]});
+    ASSERT_TRUE(fail_alloc_ctx->completeTransfers(1, true));
+    fail_resource.allocator_load_context_ = fail_alloc_ctx;
+
+    EXPECT_TRUE(fail_resource.loadCacheDone());
+    EXPECT_TRUE(stream_->hasError());
+    EXPECT_EQ(fail_resource.p2p_load_context_, nullptr);
+    EXPECT_TRUE(fail_store->resource_map_.empty());
+}
+
+TEST_F(StreamCacheResourceTest, testExternalKvImportMidImportReleaseKeepsBlocksRefPinned) {
+    prepareResource(/*reuse_cache=*/true);
+    auto& resource = stream_->streamCacheResource();
+    resource.resource_context_.role_type = RoleType::PREFILL;
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    const auto tag    = resource.batch_kv_cache_resource_->cacheResource(0).groupTags().at(0);
+    const auto blocks = resource.batch_kv_cache_resource_->cacheResource(0).blocks(tag);
+    ASSERT_GE(blocks.size(), 2u);
+    const auto pool = cache_manager_->blockTreeCache()->groupSets().front()->devicePools().front();
+    ASSERT_NE(pool, nullptr);
+
+    auto                  pending_import = std::make_shared<ImmediateAllocatorContext>(/*success=*/true, /*done=*/false);
+    std::shared_ptr<void> captured_pin;
+    resource.resource_context_.external_kv_import =
+        [&](int64_t,
+            const std::map<std::string, std::set<int32_t>>&,
+            int64_t,
+            std::shared_ptr<void> pin) -> std::shared_ptr<AsyncContext> {
+        captured_pin = std::move(pin);
+        return pending_import;
+    };
+
+    const BlockIdxType pinned_b0 = blocks[0];
+    const BlockIdxType pinned_b1 = blocks[1];
+    const uint32_t     ref_before = pool->refCount(pinned_b0);
+    ASSERT_GE(ref_before, 1u);
+
+    auto alloc_ctx = makeAllocatorLoadContext(/*local_matched_blocks=*/2, {Tier::HOST, Tier::DISK});
+    alloc_ctx->setTargetBlocks(0, {pinned_b0});
+    alloc_ctx->setTargetBlocks(1, {pinned_b1});
+    ASSERT_TRUE(alloc_ctx->completeTransfers(2, true));
+    resource.allocator_load_context_ = alloc_ctx;
+
+    EXPECT_FALSE(resource.loadCacheDone());
+    ASSERT_NE(captured_pin, nullptr);
+    EXPECT_EQ(pool->refCount(pinned_b0), ref_before + 1);
+    EXPECT_EQ(pool->refCount(pinned_b1), ref_before + 1);
+    EXPECT_TRUE(resource.p2pReleasePending());
+
+    // Mid-import releaseResource() frees the stream's request refs, but the KVCacheManager pin keeps
+    // physical blocks referenced (no UAF / cross-request reuse while ExternalKvImportWorker runs).
+    resource.releaseResource();
+    EXPECT_TRUE(resource.p2pReleasePending());
+    EXPECT_EQ(pool->refCount(pinned_b0), 1u);
+    EXPECT_EQ(pool->refCount(pinned_b1), 1u);
+    const size_t free_while_pinned = cache_manager_->freeBlocksNum();
+
+    // Once the worker completes and drops the pin, both pinned blocks return to the free pool.
+    captured_pin.reset();
+    pending_import->setDone(true);
+    EXPECT_FALSE(resource.p2pReleasePending());
+    EXPECT_EQ(cache_manager_->freeBlocksNum(), free_while_pinned + 2);
+}
+
+TEST_F(StreamCacheResourceTest, testExternalKvImportMultiGroupNonMonotonicLoadDescs) {
+    // Hybrid multi-group cache with 2 group sets: verify loadDescs() handles non-monotonic tiers
+    // and sparse/CP-like path indices across independent group sets without assuming contiguous indices.
+    prepareHybridResource(/*reuse_cache=*/true, RoleType::PREFILL);
+    auto& resource = stream_->streamCacheResource();
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    const auto& group_sets = cache_manager_->blockTreeCache()->groupSets();
+    ASSERT_GE(group_sets.size(), 2u);
+    const std::string tag0 = group_sets[0]->groupTags().front();
+    const std::string tag1 = group_sets[1]->groupTags().front();
+    const auto        b0   = resource.batch_kv_cache_resource_->cacheResource(0).blocks(tag0);
+    const auto        b1   = resource.batch_kv_cache_resource_->cacheResource(0).blocks(tag1);
+    ASSERT_GE(b0.size(), 3u);
+    ASSERT_FALSE(b1.empty());
+    // LINEAR group allocates its active tail block (earlier slots are NULL_BLOCK_IDX).
+    const BlockIdxType linear_block = b1.back();
+    ASSERT_GT(linear_block, 0);
+
+    auto coordinator = std::make_shared<LoadContextCoordinator>(
+        [](const std::shared_ptr<LoadAsyncContext>&) { return true; }, [](LoadAsyncContext&) {});
+    // Non-monotonic tiers & CP-strided path indices:
+    // - group_set 0: path 0=DEVICE (ignored), path 2=HOST -> b0[1], path 4=DISK -> b0[2]
+    // - group_set 1: path 0=DISK -> linear_block, path 3=DEVICE (ignored)
+    std::vector<TransferDescriptor> descs;
+    descs.emplace_back(nullptr, 0, 0, Tier::DEVICE, Tier::DEVICE, BlockIndicesType{b0[0]}, false);
+    descs.emplace_back(nullptr, 0, 2, Tier::HOST, Tier::DEVICE, BlockIndicesType{1}, false);
+    descs.emplace_back(nullptr, 0, 4, Tier::DISK, Tier::DEVICE, BlockIndicesType{1}, false);
+    descs.emplace_back(nullptr, 1, 0, Tier::DISK, Tier::DEVICE, BlockIndicesType{1}, false);
+    descs.emplace_back(nullptr, 1, 3, Tier::DEVICE, Tier::DEVICE, BlockIndicesType{linear_block}, false);
+
+    auto alloc_ctx = coordinator->create(std::move(descs),
+                                         std::vector<bool>(5, false),
+                                         {},
+                                         /*local_matched_blocks=*/3,
+                                         /*matched_device_blocks=*/1,
+                                         /*matched_device_host_blocks=*/2);
+    ASSERT_NE(alloc_ctx, nullptr);
+    alloc_ctx->setTargetBlocks(0, {b0[0]});
+    alloc_ctx->setTargetBlocks(1, {b0[1]});
+    alloc_ctx->setTargetBlocks(2, {b0[2]});
+    alloc_ctx->setTargetBlocks(3, {linear_block});
+    alloc_ctx->setTargetBlocks(4, {linear_block});
+    ASSERT_TRUE(alloc_ctx->commit());
+    ASSERT_TRUE(alloc_ctx->completeTransfers(3, true));
+
+    std::map<std::string, std::set<int32_t>> captured_blocks;
+    int                                      import_calls = 0;
+    resource.resource_context_.external_kv_import =
+        [&](int64_t,
+            const std::map<std::string, std::set<int32_t>>& imported,
+            int64_t,
+            std::shared_ptr<void> pin) -> std::shared_ptr<AsyncContext> {
+        ++import_calls;
+        captured_blocks = imported;
+        EXPECT_NE(pin, nullptr);
+        return std::make_shared<ImmediateAllocatorContext>(/*success=*/true, /*done=*/true);
+    };
+
+    resource.allocator_load_context_ = alloc_ctx;
+    EXPECT_TRUE(resource.loadCacheDone());
+    EXPECT_FALSE(stream_->hasError());
+    EXPECT_EQ(import_calls, 1);
+    EXPECT_EQ(captured_blocks.size(), 2u);
+    EXPECT_EQ(captured_blocks.at(tag0), (std::set<int32_t>{b0[1], b0[2]}));
+    EXPECT_EQ(captured_blocks.at(tag1), (std::set<int32_t>{linear_block}));
+}
+
+TEST_F(StreamCacheResourceTest, testExternalKvImportFiltersNullBlocksAndEmptyTags) {
+    prepareHybridResource(/*reuse_cache=*/true, RoleType::PREFILL);
+    auto& resource = stream_->streamCacheResource();
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    const auto& group_sets = cache_manager_->blockTreeCache()->groupSets();
+    ASSERT_GE(group_sets.size(), 2u);
+    const std::string tag0 = group_sets[0]->groupTags().front();
+    const std::string tag1 = group_sets[1]->groupTags().front();
+    const auto        b1   = resource.batch_kv_cache_resource_->cacheResource(0).blocks(tag1);
+    ASSERT_FALSE(b1.empty());
+    const BlockIdxType linear_block = b1.back();
+    ASSERT_GT(linear_block, 0);
+
+    int                                      import_calls = 0;
+    std::map<std::string, std::set<int32_t>> captured_blocks;
+    resource.resource_context_.external_kv_import =
+        [&](int64_t,
+            const std::map<std::string, std::set<int32_t>>& imported,
+            int64_t,
+            std::shared_ptr<void>) -> std::shared_ptr<AsyncContext> {
+        ++import_calls;
+        captured_blocks = imported;
+        return std::make_shared<ImmediateAllocatorContext>(/*success=*/true, /*done=*/true);
+    };
+
+    // Case 1: Only null (-1) and reserved (0) block IDs -> empty tags erased, import skipped.
+    auto null_only_ctx = makeAllocatorLoadContext(/*local_matched_blocks=*/2, {Tier::HOST, Tier::DISK});
+    null_only_ctx->setTargetBlocks(0, {NULL_BLOCK_IDX});
+    null_only_ctx->setTargetBlocks(1, {0});
+    ASSERT_TRUE(null_only_ctx->completeTransfers(2, true));
+    resource.allocator_load_context_ = null_only_ctx;
+    EXPECT_TRUE(resource.loadCacheDone());
+    EXPECT_EQ(import_calls, 0);
+    EXPECT_FALSE(stream_->hasError());
+
+    // Case 2: group_set 0 has -1 (erased), group_set 1 has valid block -> only tag1 imported.
+    auto coordinator = std::make_shared<LoadContextCoordinator>(
+        [](const std::shared_ptr<LoadAsyncContext>&) { return true; }, [](LoadAsyncContext&) {});
+    std::vector<TransferDescriptor> descs;
+    descs.emplace_back(nullptr, 0, 0, Tier::HOST, Tier::DEVICE, BlockIndicesType{1}, false);
+    descs.emplace_back(nullptr, 1, 0, Tier::DISK, Tier::DEVICE, BlockIndicesType{1}, false);
+    auto mixed_ctx = coordinator->create(std::move(descs), std::vector<bool>(2, false), {}, 1, 0, 1);
+    mixed_ctx->setTargetBlocks(0, {NULL_BLOCK_IDX});
+    mixed_ctx->setTargetBlocks(1, {linear_block});
+    ASSERT_TRUE(mixed_ctx->commit());
+    ASSERT_TRUE(mixed_ctx->completeTransfers(2, true));
+    resource.allocator_load_context_ = mixed_ctx;
+    EXPECT_TRUE(resource.loadCacheDone());
+    EXPECT_EQ(import_calls, 1);
+    EXPECT_EQ(captured_blocks.count(tag0), 0u);
+    EXPECT_EQ(captured_blocks.at(tag1), (std::set<int32_t>{linear_block}));
+}
+
+TEST_F(StreamCacheResourceTest, testExternalKvImportPdfusionCudaNoopAndAsyncExport) {
+    // 1. PDFUSION role with external_kv_import imports restored HOST/DISK blocks.
+    prepareResource(/*reuse_cache=*/true);
+    auto& resource = stream_->streamCacheResource();
+    resource.resource_context_.role_type = RoleType::PDFUSION;
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    const auto tag    = resource.batch_kv_cache_resource_->cacheResource(0).groupTags().at(0);
+    const auto blocks = resource.batch_kv_cache_resource_->cacheResource(0).blocks(tag);
+    ASSERT_FALSE(blocks.empty());
+
+    int                                      import_calls = 0;
+    std::map<std::string, std::set<int32_t>> captured_import;
+    resource.resource_context_.external_kv_import =
+        [&](int64_t,
+            const std::map<std::string, std::set<int32_t>>& imported,
+            int64_t,
+            std::shared_ptr<void> pin) -> std::shared_ptr<AsyncContext> {
+        ++import_calls;
+        captured_import = imported;
+        EXPECT_NE(pin, nullptr);
+        return std::make_shared<ImmediateAllocatorContext>(/*success=*/true, /*done=*/true);
+    };
+    auto pdfusion_ctx = makeAllocatorLoadContext(/*local_matched_blocks=*/1, {Tier::DISK});
+    pdfusion_ctx->setTargetBlocks(0, {blocks[0]});
+    ASSERT_TRUE(pdfusion_ctx->completeTransfers(1, true));
+    resource.allocator_load_context_ = pdfusion_ctx;
+    EXPECT_TRUE(resource.loadCacheDone());
+    EXPECT_EQ(import_calls, 1);
+    EXPECT_EQ(captured_import.at(tag), (std::set<int32_t>{blocks[0]}));
+    EXPECT_FALSE(stream_->hasError());
+
+    // 2. Null external_kv_import (CUDA/GPU path) is a clean no-op.
+    resource.resource_context_.external_kv_import = nullptr;
+    auto cuda_ctx = makeAllocatorLoadContext(/*local_matched_blocks=*/1, {Tier::HOST});
+    cuda_ctx->setTargetBlocks(0, {blocks[0]});
+    ASSERT_TRUE(cuda_ctx->completeTransfers(1, true));
+    resource.allocator_load_context_ = cuda_ctx;
+    EXPECT_TRUE(resource.loadCacheDone());
+    EXPECT_FALSE(stream_->hasError());
+
+    // 3. Async external_kv_export on tryReleaseKVBlock() with memory cache pins blocks and defers
+    // BlockTreeCache admission until export succeeds (fail-closed if on_exported is never called).
+    resource.resource_context_.enable_memory_cache = true;
+    const auto pool = cache_manager_->blockTreeCache()->groupSets().front()->devicePools().front();
+    int                                      export_calls = 0;
+    std::map<std::string, std::set<int32_t>> captured_export;
+    std::shared_ptr<void>                    export_pin;
+    std::function<void()>                    export_on_done;
+    resource.resource_context_.external_kv_export =
+        [&](int64_t,
+            const std::map<std::string, std::set<int32_t>>& exported,
+            int64_t,
+            std::shared_ptr<void> pin,
+            std::function<void()> on_exported) -> std::shared_ptr<AsyncContext> {
+        ++export_calls;
+        captured_export = exported;
+        export_pin      = std::move(pin);
+        export_on_done  = std::move(on_exported);
+        return std::make_shared<ImmediateAllocatorContext>(/*success=*/true, /*done=*/false);
+    };
+
+    const size_t tree_nodes_before = cache_manager_->blockTreeCache()->getStats().tree_node_count;
+    stream_->generate_status_->status = StreamState::FINISHED;
+    resource.releaseResource();
+    EXPECT_EQ(export_calls, 1);
+    ASSERT_NE(export_pin, nullptr);
+    ASSERT_TRUE(static_cast<bool>(export_on_done));
+    EXPECT_EQ(captured_export.at(tag), (std::set<int32_t>(blocks.begin(), blocks.end())));
+    // Physical blocks remain ref-pinned after stream free(), and cache tree has not admitted them yet.
+    EXPECT_GE(pool->refCount(blocks[0]), 1u);
+    EXPECT_EQ(cache_manager_->blockTreeCache()->getStats().tree_node_count, tree_nodes_before);
+
+    // Invoking on_exported admits blocks into BlockTreeCache; releasing pin drops PD_CONNECTOR refcount.
+    export_on_done();
+    EXPECT_GT(cache_manager_->blockTreeCache()->getStats().tree_node_count, tree_nodes_before);
+    export_pin.reset();
+}
+
 }  // namespace rtp_llm

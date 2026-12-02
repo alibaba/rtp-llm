@@ -105,6 +105,26 @@ class Qwen35PrefixDetectionTest(unittest.TestCase):
         )
         self.assertEqual("model.visual.", vit_weight._ckpt_prefix)
 
+    def test_detects_qwen4_exp_hyper_connection_anchor(self):
+        """qwen4_exp multimodal wrapper: no plain per-layer layernorm, so the
+        text-tower prefix anchors on the layer-0 attention hyper-connection
+        norm; mtp draft mirrors are skipped and vision/mtp keys are counted
+        (logged) rather than crashing the meta scan."""
+        llm_weight = object.__new__(Qwen35MoeWeight)
+        llm_weight._has_stacked_ckpt = False
+        llm_weight._process_meta(
+            {},
+            {
+                "mtp.layers.0.attn_hyper_connection.hc_norm.weight",
+                "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight",
+                "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+                "model.visual.blocks.0.attn.qkv.weight",
+                "model.visual.patch_embed.proj.weight",
+            },
+        )
+        self.assertEqual("model.language_model.", llm_weight.prefix)
+        self.assertFalse(llm_weight._has_stacked_ckpt)
+
     def test_detects_transformers_540_converted_checkpoint_prefixes(self):
         llm_weight = object.__new__(Qwen35MoeWeight)
         llm_weight._has_stacked_ckpt = False
