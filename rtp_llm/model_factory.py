@@ -23,7 +23,7 @@ from rtp_llm.config.py_config_modules import (
     VitConfig,
 )
 from rtp_llm.device.device_type import is_hip
-from rtp_llm.device.rocm.common import rocm_model_type
+from rtp_llm.device.rocm.common import is_atom_model_type, rocm_model_type
 from rtp_llm.device.rocm.utils import configure_ssm_replay
 from rtp_llm.model_factory_register import _model_factory, ensure_model_registered
 from rtp_llm.ops import (
@@ -321,14 +321,13 @@ class ModelFactory:
         # Set gen_num_per_cycle on model_config so it flows to AttentionConfigs
         # for RoPE cache sizing in speculative decoding
         model_config.gen_num_per_cycle = engine_config.sp_config.gen_num_per_cycle
-        if rocm_model_type(model_config.model_type) != model_config.model_type:
+        if is_atom_model_type(model_config.model_type):
             # The ATOM target must export its complete hybrid-cache state for
             # the drafter; ordinary requests keep the mixed-only path.
             model_config.atom_qwen4_exp_mtp_target = (
                 engine_config.sp_config.type == SpeculativeType.MTP
                 and propose_model_config is not None
-                and rocm_model_type(propose_model_config.model_type)
-                != propose_model_config.model_type
+                and is_atom_model_type(propose_model_config.model_type)
             )
             if model_config.atom_qwen4_exp_mtp_target:
                 configure_ssm_replay(model_config, engine_config)
@@ -412,6 +411,7 @@ class ModelFactory:
         Returns:
             ModelConfig instance for the main model
         """
+        model_args.model_type = rocm_model_type(model_args.model_type)
         model_cls = ModelFactory.get_model_cls(model_args.model_type)
         model_config = model_cls._create_config(model_args.ckpt_path)
         build_model_config(
@@ -528,6 +528,11 @@ class ModelFactory:
                 "Speculative engine only supports MTP, EAGLE, DSpARK and DFlash, but got %s"
                 % sp_config.type.name
             )
+
+        # Route the draft through the AMD vendor table before it is copied into
+        # the per-draft ModelArgs, so build_model_config propagates the same
+        # ATOM name the C++ draft path and MTP executor key off.
+        sp_config.model_type = rocm_model_type(sp_config.model_type)
 
         # Create ModelArgs for propose model (reuse main model args, but override ckpt_path)
         propose_model_args = ModelArgs()

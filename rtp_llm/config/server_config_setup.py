@@ -398,6 +398,37 @@ def _infer_model_type(ckpt_path: str) -> Optional[str]:
         return None
 
 
+def _route_rocm_model_types(py_env_configs: PyEnvConfigs) -> None:
+    """Route ``model_type`` through the AMD vendor table, in place.
+
+    The routed name is written back into the configs so that every consumer --
+    this process, the pickled worker configs, the C++ engine and the renderers
+    -- sees a single ATOM predicate name (``atom_qwen4_exp``) instead of the
+    native one. Resolving it here, before the backend process is spawned, keeps
+    the routing to a single pass and keeps the configs self-consistent.
+
+    ``model_type`` is unchanged on non-AMD hosts and for models the table does
+    not route.
+    """
+    from rtp_llm.device.rocm.common import rocm_model_type
+
+    model_args = py_env_configs.model_args
+    routed = rocm_model_type(model_args.model_type)
+    if routed != model_args.model_type:
+        logging.getLogger(__name__).info(
+            "ROCm backend table: target %s -> %s", model_args.model_type, routed
+        )
+        model_args.model_type = routed
+
+    sp_config = py_env_configs.sp_config
+    routed_draft = rocm_model_type(sp_config.model_type)
+    if routed_draft != sp_config.model_type:
+        logging.getLogger(__name__).info(
+            "ROCm backend table: draft %s -> %s", sp_config.model_type, routed_draft
+        )
+        sp_config.model_type = routed_draft
+
+
 def setup_default_args(py_env_configs):
     set_parallelism_config(
         py_env_configs.parallelism_config,
@@ -419,6 +450,7 @@ def setup_default_args(py_env_configs):
         raise ValueError(
             f"model_type is not set and could not be inferred from checkpoint path: {py_env_configs.model_args.ckpt_path}. Please provide --model_type or MODEL_TYPE environment variable."
         )
+    _route_rocm_model_types(py_env_configs)
 
     if (
         os.path.exists("/dev/kfd")

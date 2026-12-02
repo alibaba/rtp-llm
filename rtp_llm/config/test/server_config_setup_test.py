@@ -208,6 +208,59 @@ class W8A8OnlineQuantConfigTest(TestCase):
             )
 
 
+class RocmBackendRoutingTest(TestCase):
+    """Routing must write the resolved ATOM name back into the configs.
+
+    C++ (``CacheConfigCreator``, ``NormalEngine``, ``MtpExecutor``,
+    ``MtpBatchStreamProcessor``, ``PDFusionRatioScheduler``) and the Qwen3.5
+    renderer all detect ATOM from the ``atom_`` prefix on ``model_type``.
+    Routing that only swaps the instantiated class leaves those consumers on
+    the native path, so these tests drive ``setup_default_args`` with a real
+    native ``model_type`` and assert the routed name propagates.
+    """
+
+    def _setup_default_args(self, model_type, draft_type, hip=True):
+        configs = PyEnvConfigs()
+        configs.model_args.model_type = model_type
+        configs.model_args.ckpt_path = "/unused/qwen4_exp"
+        configs.sp_config.model_type = draft_type
+        with (
+            patch("rtp_llm.config.server_config_setup.set_parallelism_config"),
+            patch("rtp_llm.device.rocm.common.is_hip", return_value=hip),
+            patch("rtp_llm.device.rocm.atom.load_atom", return_value=True),
+            patch(
+                "rtp_llm.config.server_config_setup.torch.cuda.is_available",
+                return_value=False,
+            ),
+        ):
+            setup_default_args(configs)
+        return configs
+
+    def test_routes_target_and_draft_to_atom_on_rocm(self):
+        configs = self._setup_default_args("qwen4_exp", "qwen4_exp_mtp")
+
+        self.assertEqual(configs.model_args.model_type, "atom_qwen4_exp")
+        self.assertEqual(configs.sp_config.model_type, "atom_qwen4_exp_mtp")
+
+    def test_non_rocm_keeps_both_native_names(self):
+        configs = self._setup_default_args("qwen4_exp", "qwen4_exp_mtp", hip=False)
+
+        self.assertEqual(configs.model_args.model_type, "qwen4_exp")
+        self.assertEqual(configs.sp_config.model_type, "qwen4_exp_mtp")
+
+    def test_unrouted_models_keep_their_native_names(self):
+        configs = self._setup_default_args("qwen35_moe", "qwen4_exp_mtp")
+
+        self.assertEqual(configs.model_args.model_type, "qwen35_moe")
+        self.assertEqual(configs.sp_config.model_type, "atom_qwen4_exp_mtp")
+
+    def test_routing_is_idempotent_for_already_routed_names(self):
+        configs = self._setup_default_args("atom_qwen4_exp", "atom_qwen4_exp_mtp")
+
+        self.assertEqual(configs.model_args.model_type, "atom_qwen4_exp")
+        self.assertEqual(configs.sp_config.model_type, "atom_qwen4_exp_mtp")
+
+
 class ServerConfigPortLayoutTest(TestCase):
     def test_dash_sc_rejects_legacy_stride_eight(self):
         config = ServerConfig()
