@@ -1,5 +1,4 @@
 import unittest
-from unittest import mock
 
 import torch
 
@@ -183,24 +182,23 @@ class M3ProIndexerTest(unittest.TestCase):
         q_payload, q_scales = quantize_index_q(
             torch.ones(batch_ids.numel(), 4, 128, dtype=torch.bfloat16, device=device)
         )
-        baseline = torch.empty((batch_ids.numel(), blocks), device=device)
-        candidate = torch.full_like(baseline, float("nan"))
-        for complete_store, scores in ((False, baseline), (True, candidate)):
-            with mock.patch(
-                "rtp_llm.models_py.modules.minimax_m3pro.indexer._PREFILL_COMPLETE_SCORE_STORE",
-                complete_store,
-            ):
-                index_block_scores_out(
-                    q_payload,
-                    q_scales,
-                    cache,
-                    block_table,
-                    batch_ids,
-                    positions,
-                    lengths,
-                    scores,
-                    native_prefill=True,
-                )
+        # A padded row stride exercises the initialized fallback.
+        baseline = torch.empty((batch_ids.numel(), blocks + 1), device=device)[:, :blocks]
+        candidate = torch.full(
+            (batch_ids.numel(), blocks), float("nan"), device=device
+        )
+        for scores in (baseline, candidate):
+            index_block_scores_out(
+                q_payload,
+                q_scales,
+                cache,
+                block_table,
+                batch_ids,
+                positions,
+                lengths,
+                scores,
+                native_prefill=True,
+            )
         self.assertTrue(
             torch.equal(candidate.view(torch.int32), baseline.view(torch.int32))
         )
@@ -213,7 +211,9 @@ class M3ProIndexerTest(unittest.TestCase):
             expected_values = torch.empty_like(values)
             indices = torch.empty_like(values, dtype=torch.int32)
             expected_indices = torch.empty_like(indices)
-            _rtp_llm_ops.topk_v3_k128(baseline, expected_indices, expected_values, blocks)
+            _rtp_llm_ops.topk_v3_k128(
+                baseline.contiguous(), expected_indices, expected_values, blocks
+            )
             _rtp_llm_ops.topk_v3_k128(candidate, indices, values, blocks)
             self.assertTrue(torch.equal(indices, expected_indices))
             self.assertTrue(torch.equal(values, expected_values))

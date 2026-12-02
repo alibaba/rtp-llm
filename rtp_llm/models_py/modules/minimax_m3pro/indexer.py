@@ -25,25 +25,18 @@ from rtp_llm.models_py.modules.minimax_m3pro.lookahead import (
     reduce_centroid_block_scores,
 )
 
-_DECODE_VERIFY_SCORE = os.environ.get("M3PRO_DECODE_VERIFY_SCORE", "")
-if _DECODE_VERIFY_SCORE not in ("", "fp16", "nvfp4"):
+_DECODE_VERIFY_SCORE = os.environ.get("M3PRO_DECODE_VERIFY_SCORE")
+if _DECODE_VERIFY_SCORE not in (None, "", "fp16", "nvfp4"):
     raise ValueError("M3PRO_DECODE_VERIFY_SCORE must be fp16 or nvfp4")
-if _DECODE_VERIFY_SCORE == "nvfp4":
-    from .quad_query_native import quad_query_scores_out
-elif _DECODE_VERIFY_SCORE:
-    from .quad_query import quad_query_scores_out
 
-_PREFILL_COMPLETE_SCORE_STORE = (
-    os.environ.get("M3PRO_PREFILL_COMPLETE_SCORE_STORE") == "1"
-)
-_SMALL_DECODE_TOPK = os.environ.get("M3PRO_DECODE_SMALL_TOPK") == "1"
+_SMALL_DECODE_TOPK_MIN_SCORE_WIDTH = 256
 _SMALL_DECODE_TOPK_MAX_SCORE_WIDTH = 16384
 
 _reported_decode_score_shapes = set()
 _DECODE_SHARED_SCORE = (
-    _DECODE_VERIFY_SCORE == "nvfp4"
-    and os.environ.get("M3PRO_DECODE_SHARED_SCORE", "0") == "1"
-    and os.environ.get("M3PRO_ROLE", "").strip().lower() == "decode"
+    _DECODE_VERIFY_SCORE in (None, "nvfp4")
+    and os.environ.get("M3PRO_DECODE_SHARED_SCORE", "1") == "1"
+    and os.environ.get("M3PRO_ROLE", "decode").strip().lower() == "decode"
     and os.environ.get("RTP_LLM_DSPARK_TARGET_VERIFY_WIDTH") == "5"
 )
 
@@ -581,7 +574,7 @@ def index_block_scores_out(
     if native_prefill:
         from .quad_query_native import quad_query_scores_out as score_prefill
 
-        complete_store = _PREFILL_COMPLETE_SCORE_STORE and out.is_contiguous()
+        complete_store = out.is_contiguous()
         return score_prefill(
             q_payload,
             q_scales,
@@ -602,8 +595,9 @@ def index_block_scores_out(
             native_nvfp4=True,
             complete_shared_store=complete_store,
         )
+    quad_score_mode = "nvfp4" if decode_shared_output else _DECODE_VERIFY_SCORE
     if (
-        _DECODE_VERIFY_SCORE
+        quad_score_mode
         and query_heads == INDEX_CENTROIDS
         and (decode_shared_output or queries in (80, 120))
     ):
@@ -619,15 +613,19 @@ def index_block_scores_out(
         geometry = (queries, table_shape, tuple(block_table.stride()), capability, use_quad)
         if geometry not in _reported_decode_score_shapes:
             _reported_decode_score_shapes.add(geometry)
-            mode = _DECODE_VERIFY_SCORE if use_quad else "legacy"
+            mode = quad_score_mode if use_quad else "legacy"
             print(f"M3PRO_DECODE_SCORE queries={queries} pages={table_shape} "
                   f"stride={tuple(block_table.stride())} capability={capability} mode={mode}", flush=True)
         if use_quad:
-            native = _DECODE_VERIFY_SCORE == "nvfp4"
+            native = quad_score_mode == "nvfp4"
+            if native:
+                from .quad_query_native import quad_query_scores_out as score_quad
+            else:
+                from .quad_query import quad_query_scores_out as score_quad
             options = {"native_nvfp4": True, "single_owner_fast_path": True} if native else {}
             if decode_shared_output:
                 options["complete_shared_store"] = True
-            return quad_query_scores_out(
+            return score_quad(
                 q_payload,
                 q_scales,
                 index_cache,
@@ -930,13 +928,17 @@ def index_score_topk_shared(
             (scores.shape[0], topk), dtype=torch.int32, device=scores.device
         )
         use_small_decode_topk = (
-            _SMALL_DECODE_TOPK
-            and is_decode
+            is_decode
             and 0 < scores.shape[0] <= 8
-            # Bound the single-CTA scan even when every score is visible.
-            and scores.shape[1] <= _SMALL_DECODE_TOPK_MAX_SCORE_WIDTH
+            # Keep the single-CTA scan within the measured width range.
+            and (
+                _SMALL_DECODE_TOPK_MIN_SCORE_WIDTH
+                <= scores.shape[1]
+                <= _SMALL_DECODE_TOPK_MAX_SCORE_WIDTH
+            )
             and query_batch_ids.dtype == query_positions.dtype == sequence_lengths.dtype == torch.int32
             and hasattr(_rtp_llm_ops, "topk_v3_k128_small_decode")
+            and torch.cuda.get_device_capability(scores.device) == (10, 3)
         )
         if use_small_decode_topk:
             _rtp_llm_ops.topk_v3_k128_small_decode(

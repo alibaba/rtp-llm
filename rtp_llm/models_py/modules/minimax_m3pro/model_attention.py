@@ -74,13 +74,11 @@ if TYPE_CHECKING:
 
 _CP_FUSED_MAIN_Q = os.environ.get("M3PRO_CP_FUSED_MAIN_Q") == "1"
 _CP_PREFILL_PAIR_QUERY_ORDER = os.environ.get("M3PRO_CP_PREFILL_PAIR_QUERY_ORDER") == "1"
-_CP_NATIVE_INDEX_SCORE = os.environ.get("M3PRO_CP_NATIVE_INDEX_SCORE") == "1"
+_CP_NATIVE_INDEX_SCORE = os.environ.get("M3PRO_CP_NATIVE_INDEX_SCORE")
 _CP_PACKED_KV = os.environ.get("M3PRO_CP_PACKED_KV") == "1"
-_CP_FUSED_KV_PACK = os.environ.get("M3PRO_CP_FUSED_KV_PACK") == "1"
 _FUSED_INDEX_POOL_QUANTIZE = os.environ.get("RTP_LLM_M3PRO_FUSED_INDEX_POOL_Q4") == "1"
 _DECODE_FUSED_MAIN_Q = os.environ.get("RTP_LLM_M3PRO_DECODE_FUSED_MAIN_Q") == "1"
 _DECODE_FUSED_MAIN_K = os.environ.get("RTP_LLM_M3PRO_DECODE_FUSED_MAIN_K") == "1"
-_DECODE_FUSED_INDEX_K = os.environ.get("RTP_LLM_M3PRO_DECODE_FUSED_INDEX_K") == "1"
 _DECODE_HEAD_TILE_16_ENABLED = os.environ.get("RTP_LLM_M3PRO_DECODE_HEAD_TILE_16") == "1"
 _DECODE_PREFETCH_PAGE_IDS = os.environ.get("RTP_LLM_M3PRO_DECODE_PREFETCH_PAGE_IDS") == "1"
 _DECODE_SHARED_ATTN_QUANT = os.environ.get("RTP_LLM_M3PRO_DECODE_SHARED_ATTN_QUANT") == "1"
@@ -221,7 +219,6 @@ class M3ProModelAttention(nn.Module):
             _DECODE_FUSED_QKK_GEMM
             and _DECODE_FUSED_MAIN_Q
             and _DECODE_FUSED_MAIN_K
-            and _DECODE_FUSED_INDEX_K
             and _merge_qkk_checkpoint_weights(weights)
         )
         self.register_buffer("_packed_qkk_scale", None, persistent=False)
@@ -347,10 +344,13 @@ class M3ProModelAttention(nn.Module):
             local_blocks=self.local_blocks,
             is_decode=meta.is_decode,
             native_prefill=(
-                _CP_NATIVE_INDEX_SCORE
-                and not meta.is_decode
+                not meta.is_decode
                 and meta.cp_context is not None
                 and meta.cp_context.cp_size == 8
+                and (
+                    _CP_NATIVE_INDEX_SCORE == "1"
+                    or (_CP_NATIVE_INDEX_SCORE is None and meta.sharded_cache is not None)
+                )
             ),
         ).block_indices
 
@@ -521,8 +521,8 @@ class M3ProModelAttention(nn.Module):
             and torch.cuda.get_device_capability(k.device) == (10, 3)
         )
         fuse_kv_pack = (
-            _CP_FUSED_KV_PACK
-            and sharded is not None
+            sharded is not None
+            and 0 < tokens <= 16384
             and self.rotary_dim == 64
             and rope_freqs is not None
             and isinstance(self.k_norm, M3ProGemmaRMSNorm)
@@ -534,10 +534,9 @@ class M3ProModelAttention(nn.Module):
             and torch.cuda.get_device_capability(k.device) == (10, 3)
         )
         fuse_index_k = fused_qkk is not None or (
-            _DECODE_FUSED_INDEX_K
-            and meta.is_decode
+            meta.is_decode
             and cp is None
-            and tokens > 0
+            and 0 < tokens <= 160
             and rope_freqs is not None
             and isinstance(self.index_k_norm, M3ProGemmaRMSNorm)
             and can_prepare_index_k(index_k[:, 0], self.index_k_norm.raw_weight, rope_freqs)

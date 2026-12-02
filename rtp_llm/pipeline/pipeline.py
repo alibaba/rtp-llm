@@ -1,7 +1,6 @@
 import asyncio
 import copy
 import logging
-import os
 import queue
 import threading
 from dataclasses import asdict
@@ -73,8 +72,10 @@ class Pipeline(object):
         master_config=None,
         parallelism_config=None,
         prefill_cp_config=None,
+        model_type: str = "",
     ):
         self.pd_sep_config = pd_sep_config
+        self._model_type = model_type
         self.tokenizer = tokenizer
         self._special_tokens: SpecialTokens = special_tokens
         self._mm_token: str = ""
@@ -690,7 +691,7 @@ class Pipeline(object):
 
         batch_token_ids = None
         if (
-            os.environ.get("RTP_LLM_PREFILL_BATCH_TOKENIZE") == "1"
+            self._model_type == "minimax_m3pro"
             and self.pd_sep_config.role_type == RoleType.PREFILL
             and isinstance(self.tokenizer, BaseTokenizer)
             and isinstance(prompts, list)
