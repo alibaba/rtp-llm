@@ -183,6 +183,7 @@ py_library(
         "utils/**/*.py",
     ], exclude = _JIT_CACHE_SRCS + _JIT_CACHE_ENV_SRCS + [
         "utils/warmup.py",
+        "utils/torch_extension_lock.py",
         "utils/scr/__init__.py",
         "utils/scr/lifecycle.py",
         "utils/test/*.py",
@@ -194,6 +195,7 @@ py_library(
     deps = [
         ":request_id_generator",
         ":jit_cache_env",
+        ":torch_extension_lock",
         ":scr_lifecycle",
         ":torch",
         ":safetensors",
@@ -209,6 +211,12 @@ py_library(
 py_library(
     name = "warmup",
     srcs = ["utils/warmup.py"],
+)
+
+py_library(
+    name = "torch_extension_lock",
+    srcs = ["utils/torch_extension_lock.py"],
+    visibility = ["//visibility:public"],
 )
 
 py_library(
