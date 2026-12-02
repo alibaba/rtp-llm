@@ -22,6 +22,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -359,6 +360,96 @@ class ConstraintTreeMappedE2ETest {
             Files.deleteIfExists(manifest);
             Files.deleteIfExists(otherManifest);
         }
+    }
+
+    @Test
+    void diskCsrChunksActivateAndRejectCorruptionWithoutReplacingActiveTree(@org.junit.jupiter.api.io.TempDir Path temp) throws Exception {
+        String binary = System.getenv("CONSTRAINT_TREE_CPP_WORKER_BINARY");
+        assumeTrue(binary != null && Files.isExecutable(Path.of(binary)), "requires compiled C++ test Worker");
+        var mapping = PackedSidPipelineTest.mapping();
+        Path manifest = temp.resolve("mapping.json");
+        Files.writeString(manifest, JSON.writeValueAsString(mapping));
+        ExternalSidStore.Source source;
+        try (var store = new ExternalSidStore(temp.resolve("scan"), "id", new PackedSidCodec(mapping), 1, 1, 1)) {
+            store.add(PackedSidPipelineTest.A); store.add(PackedSidPipelineTest.B); store.add(PackedSidPipelineTest.A);
+            store.checkpoint(new BucketSidReader.Progress(1, 1, 3, -1, 3, 0, 0, 0, "", 1));
+            source = store.detach(store.finish(mapping.fingerprint(), () -> true));
+        }
+        var artifact = new DiskConstraintTreeBuilder().build(100, "gul_item", mapping, source, temp.resolve("tree"), () -> true);
+        int port = freePort();
+        Process process = worker(binary, port, manifest);
+        try (var channel = java.nio.channels.FileChannel.open(artifact.file())) {
+            byte[] first = ConstraintTreeChunks.read(channel, artifact, 0, 41);
+            assertEquals(41, postChunk(port, first, 200).path("received_bytes").asLong());
+            assertEquals(41, postChunk(port, first, 200).path("received_bytes").asLong(), "duplicate chunk must be idempotent");
+            byte[] corrupt = first.clone(); corrupt[corrupt.length - 1] ^= 1;
+            assertEquals("invalid_request", postChunk(port, corrupt, 400).path("status").asText());
+            long offset = 41;
+            while (offset < artifact.metadata().serializedSizeBytes()) {
+                var response = postChunk(port, ConstraintTreeChunks.read(channel, artifact, offset, 41), 200);
+                offset = response.path("received_bytes").asLong();
+            }
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (get(port, "/constraint_tree_status").path("version").asLong() != 100 && System.nanoTime() < deadline) { Thread.sleep(20); }
+            var status = get(port, "/constraint_tree_status");
+            assertEquals(100, status.path("version").asLong());
+            assertEquals(mapping.fingerprint(), status.path("mapping_fingerprint").asText());
+            assertEquals(source.contentSha256(), status.path("content_sha256").asText());
+            assertEquals("already_current", postChunk(port, first, 200).path("status").asText());
+            // A fully uploaded, structurally invalid newer tree must leave version 100 active.
+            Path badFile = temp.resolve("bad");
+            byte[] bad = Files.readAllBytes(artifact.file());
+            ByteBuffer.wrap(bad).order(java.nio.ByteOrder.LITTLE_ENDIAN).putLong(16, 101).putInt(176, 1);
+            Files.write(badFile, bad);
+            var badArtifact = new ConstraintTreeModels.SerializedArtifact(new ConstraintTreeModels.ArtifactMetadata(
+                    101, "gul_item", mapping.startTokenId(), mapping.endTokenId(), 2, 2,
+                    artifact.metadata().prefixCount(), artifact.metadata().edgeCount(), 1, bad.length),
+                    null, mapping.fingerprint(), source.contentSha256(), badFile);
+            try (var badChannel = java.nio.channels.FileChannel.open(badFile)) {
+                postChunk(port, ConstraintTreeChunks.read(badChannel, badArtifact, 0, 4096), 200);
+            }
+            deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!get(port, "/constraint_tree_status").path("status").asText().equals("failed") && System.nanoTime() < deadline) { Thread.sleep(20); }
+            assertEquals("failed", get(port, "/constraint_tree_status").path("status").asText());
+            assertEquals(100, get(port, "/constraint_tree_status").path("version").asLong());
+            var addresses = mock(WorkerAddressService.class);
+            var host = new WorkerHost("127.0.0.1", port - 5, port - 4, port, "local", "default");
+            when(addresses.getAllEngineWorkerList("gul_item", RoleType.DECODE)).thenReturn(List.of());
+            when(addresses.getAllEngineWorkerList("gul_item", RoleType.PDFUSION)).thenReturn(List.of(host));
+            var transport = new GeneralHttpNettyService(new HttpNettyConfig().createNettyClientHandler());
+            var publisher = new WhaleConstraintTreePublisher(addresses, transport, 1, Duration.ofSeconds(5));
+            var builds = new ConstraintTreeBuildService(new ConstraintTreeBuilder(), Executors.newSingleThreadExecutor(), publisher);
+            DisposableServer master = null;
+            try {
+                assertEquals(ConstraintTreeModels.SubmissionState.ACCEPTED,
+                        builds.submitPacked(102, "gul_item", mapping, source, temp).state());
+                awaitState(builds, ConstraintTreeModels.BuildState.READY);
+                assertEquals(102, get(port, "/constraint_tree_status").path("version").asLong());
+                assertNotNull(builds.getCurrentArtifact().orElseThrow().file());
+                assertNull(builds.getCurrentArtifact().orElseThrow().payload());
+                builds.reconcileCurrent();
+                assertEquals(ConstraintTreeModels.BuildState.READY, builds.getStatus().state());
+                var leader = mock(LBStatusConsistencyService.class); when(leader.isMaster()).thenReturn(true);
+                var routes = new ConstraintTreeServer(builds, leader, transport).constraintTreeRoutes();
+                master = HttpServer.create().host("127.0.0.1").port(0)
+                        .handle(new ReactorHttpHandlerAdapter(RouterFunctions.toHttpHandler(routes))).bindNow();
+                var downloaded = http.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + master.port()
+                        + "/rtp_llm/constraint_tree/artifact")).header("Range", "bytes=0-3,8-11")
+                        .GET().build(), HttpResponse.BodyHandlers.ofByteArray());
+                assertEquals(200, downloaded.statusCode());
+                assertArrayEquals(Files.readAllBytes(builds.getCurrentArtifact().orElseThrow().file()), downloaded.body());
+            } finally {
+                if (master != null) { master.disposeNow(); }
+                builds.destroy(); publisher.destroy();
+            }
+        } finally { stop(process); }
+    }
+
+    private JsonNode postChunk(int port, byte[] body, int expected) throws Exception {
+        var response = http.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/update_constraint_tree_chunk"))
+                .timeout(Duration.ofSeconds(10)).POST(HttpRequest.BodyPublishers.ofByteArray(body)).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(expected, response.statusCode(), response.body());
+        return JSON.readTree(response.body());
     }
 
     private JsonNode post(int port, String path, String body, int expected) throws Exception {

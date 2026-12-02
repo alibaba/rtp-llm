@@ -4,7 +4,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.flexlb.consistency.LBStatusConsistencyService;
 import org.flexlb.constraint.ConstraintTreeBuildService;
 import org.flexlb.constraint.ConstraintTreeModels.BuildRequest;
-import org.flexlb.constraint.ConstraintTreeModels.SerializedArtifact;
 import org.flexlb.constraint.ConstraintTreeModels.Submission;
 import org.flexlb.constraint.ConstraintTreeModels.SubmissionState;
 import org.flexlb.constraint.ConstraintTreeModels.RetryRequest;
@@ -21,7 +20,6 @@ import reactor.core.scheduler.Schedulers;
 
 import java.net.URI;
 import java.time.Duration;
-import java.util.Optional;
 
 import static org.springframework.web.reactive.function.server.RequestPredicates.accept;
 import static org.springframework.web.reactive.function.server.RouterFunctions.route;
@@ -111,19 +109,16 @@ public class ConstraintTreeServer {
             return redirectToMaster(ARTIFACT_PATH);
         }
         boolean backup = request.queryParam("slot").map("backup"::equalsIgnoreCase).orElse(false);
-        Optional<SerializedArtifact> artifact = backup
-                ? buildService.getBackupArtifact()
-                : buildService.getCurrentArtifact();
-        return artifact
-                .map(this::artifactResponse)
+        return buildService.acquireDownload(backup)
+                .map(download -> ServerResponse.ok().contentType(MediaType.APPLICATION_OCTET_STREAM)
+                        .header("X-Constraint-Tree-Version", Long.toString(download.version()))
+                        .contentLength(download.size())
+                        // Preserve the original full-file contract. A resource
+                        // writer could reopen one lease for multipart ranges.
+                        .body(org.springframework.web.reactive.function.BodyInserters.fromDataBuffers(
+                                org.springframework.core.io.buffer.DataBufferUtils.read(download.resource(),
+                                        new org.springframework.core.io.buffer.DefaultDataBufferFactory(), 64 * 1024))))
                 .orElseGet(() -> ServerResponse.notFound().build());
-    }
-
-    private Mono<ServerResponse> artifactResponse(SerializedArtifact artifact) {
-        return ServerResponse.ok()
-                .contentType(MediaType.APPLICATION_OCTET_STREAM)
-                .header("X-Constraint-Tree-Version", Long.toString(artifact.version()))
-                .bodyValue(artifact.payload());
     }
 
     private Mono<ServerResponse> forwardToMaster(BuildRequest request) {

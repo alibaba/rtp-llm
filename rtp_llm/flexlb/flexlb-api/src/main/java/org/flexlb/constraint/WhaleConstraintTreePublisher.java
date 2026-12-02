@@ -155,7 +155,7 @@ public class WhaleConstraintTreePublisher implements ConstraintTreePublisher {
 
         int published = (int) results.stream().filter(WorkerPublication::success).count();
         log.info("constraint tree publication completed model={}, version={}, workers={}/{}, bytes={}",
-                artifact.metadata().model(), artifact.version(), published, targets.size(), artifact.payload().length);
+                artifact.metadata().model(), artifact.version(), published, targets.size(), artifact.metadata().serializedSizeBytes());
         return new PublicationResult(targets.size(), published, List.copyOf(results));
     }
 
@@ -182,10 +182,7 @@ public class WhaleConstraintTreePublisher implements ConstraintTreePublisher {
             if (current != null) {
                 return current;
             }
-            WorkerUpdateResponse response = httpService
-                    .requestRawBytes(artifact.payload(), uri, UPDATE_PATH, WorkerUpdateResponse.class)
-                    .timeout(publishTimeout)
-                    .block();
+            WorkerUpdateResponse response = deliver(uri, artifact);
             if (response == null) {
                 return new WorkerPublication(worker, false, 0, "worker returned an empty response");
             }
@@ -209,6 +206,33 @@ public class WhaleConstraintTreePublisher implements ConstraintTreePublisher {
                     worker, artifact.version(), rootMessage(e));
             return new WorkerPublication(worker, false, 0, rootMessage(e));
         }
+    }
+
+    private WorkerUpdateResponse deliver(URI uri, SerializedArtifact artifact) throws java.io.IOException {
+        if (artifact.file() == null) {
+            return httpService.requestRawBytes(artifact.payload(), uri, UPDATE_PATH, WorkerUpdateResponse.class)
+                    .timeout(publishTimeout).block();
+        }
+        int chunkBytes = configuredPositiveInt("CONSTRAINT_TREE_UPLOAD_CHUNK_BYTES", 8 * 1024 * 1024);
+        if (chunkBytes > ConstraintTreeChunks.MAX_CHUNK) {
+            throw new IllegalArgumentException("CSR upload chunk size exceeds 16 MiB");
+        }
+        long offset = 0;
+        WorkerUpdateResponse response = null;
+        try (var file = java.nio.channels.FileChannel.open(artifact.file(), java.nio.file.StandardOpenOption.READ)) {
+            while (offset < artifact.metadata().serializedSizeBytes()) {
+                if (Thread.currentThread().isInterrupted()) { throw new java.io.IOException("CSR upload cancelled"); }
+                byte[] block = ConstraintTreeChunks.read(file, artifact, offset, chunkBytes);
+                response = httpService.requestRawBytes(block, uri, "/update_constraint_tree_chunk", WorkerUpdateResponse.class)
+                        .timeout(publishTimeout).block();
+                if (response == null || response.receivedBytes() <= offset
+                        || response.receivedBytes() > artifact.metadata().serializedSizeBytes()) {
+                    throw new java.io.IOException("Worker returned invalid CSR upload progress");
+                }
+                offset = response.receivedBytes();
+            }
+        }
+        return response;
     }
 
     private WorkerPublication checkCurrent(String worker, URI uri, SerializedArtifact artifact) {

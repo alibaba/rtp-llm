@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <istream>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -10,7 +11,6 @@
 #include <torch/all.h>
 
 namespace rtp_llm {
-
 
 // Immutable CSR snapshot pinned by a generation request for its entire lifetime.
 class ConstraintTreeCsrSnapshot {
@@ -126,11 +126,21 @@ public:
                                                      std::string*       mapping_fingerprint = nullptr,
                                                      std::string*       content_sha256      = nullptr);
     ConstraintTreeCsrUpdateResult        updateFromBinary(const std::string& artifact,
-                                                          int                device_id = -1,
+                                                          int                device_id                    = -1,
                                                           const std::string& expected_mapping_fingerprint = "");
+    static ConstraintTreeCsrUpdateResult peekFile(const std::string& path,
+                                                  uint64_t&          version,
+                                                  std::string*       mapping_fingerprint = nullptr,
+                                                  std::string*       content_sha256      = nullptr);
+    ConstraintTreeCsrUpdateResult
+    updateFromFile(const std::string& path, int device_id = -1, const std::string& expected_mapping_fingerprint = "");
 
 private:
-    ConstraintTreeCsrManager()                                           = default;
+    ConstraintTreeCsrManager() = default;
+    ConstraintTreeCsrUpdateResult updateFromStream(std::istream&      input,
+                                                   uint64_t           length,
+                                                   int                device_id,
+                                                   const std::string& expected_mapping_fingerprint);
     ConstraintTreeCsrManager(const ConstraintTreeCsrManager&)            = delete;
     ConstraintTreeCsrManager(ConstraintTreeCsrManager&&)                 = delete;
     ConstraintTreeCsrManager& operator=(const ConstraintTreeCsrManager&) = delete;

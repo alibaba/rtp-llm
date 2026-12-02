@@ -41,6 +41,8 @@ public class IgraphConstraintTreePoller {
     private final long intervalSeconds;
     private long initialDelaySeconds;
     private int totalBuckets;
+    private BucketSidReader diskReader;
+    private Environment sourceEnvironment;
     private final Clock clock;
     private final AtomicBoolean running = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -81,6 +83,8 @@ public class IgraphConstraintTreePoller {
         if (initialDelaySeconds < 0) { throw new IllegalArgumentException("initial delay must not be negative"); }
         totalBuckets = "KV".equals(env.getProperty("constraint.tree.igraph.table.type"))
                 ? 0 : number(env, "bucket.count", 4096);
+        sourceEnvironment = env;
+        if (totalBuckets > 0) { diskReader = createBucketReader(client, env); }
     }
 
     private static Reader createReader(SidBucketClient client, Environment env) {
@@ -93,17 +97,21 @@ public class IgraphConstraintTreePoller {
                     BucketSidReader.EmptySidPolicy.valueOf(env.getProperty(
                             "constraint.tree.igraph.empty.sid.policy", "REJECT"))))::read;
         }
+        return createBucketReader(client, env)::read;
+    }
+
+    private static BucketSidReader createBucketReader(SidBucketClient client, Environment env) {
         return new BucketSidReader(client, new BucketSidReader.Settings(
                         requiredPrefix(env), number(env, "bucket.count", 4096),
                         number(env, "concurrency", 16), number(env, "max.rows.per.bucket", 2000),
-                        Duration.ofMillis(number(env, "query.timeout.ms", 5000)),
+                        Duration.ofMillis(number(env, "query.timeout.ms", 30000)),
                         Duration.ofSeconds(number(env, "round.timeout.seconds", 300)),
-                        number(env, "retries", 1),
+                        number(env, "retries", 2),
                         BucketSidReader.BucketAlgorithm.valueOf(env.getProperty(
                                 "constraint.tree.igraph.bucket.algorithm", "CRC32")),
                         number(env, "source.row.limit", 0),
                         BucketSidReader.EmptySidPolicy.valueOf(env.getProperty(
-                                "constraint.tree.igraph.empty.sid.policy", "REJECT"))))::read;
+                                "constraint.tree.igraph.empty.sid.policy", "REJECT"))));
     }
 
     IgraphConstraintTreePoller(BucketSidReader reader, ConstraintTreeBuildService builds, BooleanSupplier leader,
@@ -200,6 +208,10 @@ public class IgraphConstraintTreePoller {
             var mapping = builds.sourceMapping(model);
             if (mapping == null) { throw new IllegalStateException("Worker SID mapping is unavailable"); }
             SidCodebook codebook = mapping.resolvedCodebook();
+            if (useDisk(mapping)) {
+                readPacked(started, mapping);
+                return;
+            }
             boolean verified = true;
             status = scanStatus("READING", started, 0, 0, "reading configured iGraph source", empty, verified, codebook);
             var result = reader.read(() -> !closed.get() && leader.getAsBoolean(),
@@ -241,6 +253,69 @@ public class IgraphConstraintTreePoller {
             log.error("iGraph tree refresh failed; existing tree retained", e);
         } finally {
             running.set(false);
+        }
+    }
+
+    private boolean useDisk(ConstraintTreeSidMapping mapping) {
+        if (diskReader == null) { return false; }
+        String mode = sourceEnvironment.getProperty("constraint.tree.igraph.storage.mode", "MEMORY");
+        if ("MEMORY".equals(mode)) { return false; }
+        if (!"AUTO".equals(mode) && !"PACKED_DISK".equals(mode)) {
+            throw new IllegalArgumentException("storage.mode must be AUTO, PACKED_DISK or MEMORY");
+        }
+        try { new PackedSidCodec(mapping); return true; }
+        catch (IllegalArgumentException e) { if ("PACKED_DISK".equals(mode)) { throw e; } return false; }
+    }
+
+    private void readPacked(long started, ConstraintTreeSidMapping mapping) throws Exception {
+        var codec = new PackedSidCodec(mapping);
+        Path root = Path.of(sourceEnvironment.getProperty("constraint.tree.work.dir",
+                Path.of(System.getProperty("java.io.tmpdir"), "rtp-constraint-tree").toString()));
+        var sourceIdentity = new java.util.TreeMap<String, String>();
+        for (String key : new String[]{"model", "table", "table.type", "search.domain", "update.domain", "cluster",
+                "src", "pkey.field", "item.field", "sid.field", "query.entity", "key.prefix", "bucket.count",
+                "bucket.algorithm", "max.rows.per.bucket", "source.row.limit", "empty.sid.policy", "source.epoch"}) {
+            sourceIdentity.put(key, sourceEnvironment.getProperty("constraint.tree.igraph." + key, ""));
+        }
+        var digest = ConstraintTreeSidMapping.newDigest();
+        ConstraintTreeSidMapping.update(digest, "packed-scan-v1\n" + sourceIdentity + "\n" + mapping.fingerprint());
+        String identity = java.util.HexFormat.of().formatHex(digest.digest());
+        try (var store = new ExternalSidStore(root.resolve(identity), identity, codec,
+                number(sourceEnvironment, "buffer.entries", 2_000_000),
+                number(sourceEnvironment, "checkpoint.buckets", 1024), totalBuckets)) {
+            var empty = store.resume();
+            status = scanStatus("READING", started, 0, 0,
+                    "packed disk scan; uniqueSids=-1 until exact merge; resuming bucket " + empty.buckets(),
+                    empty, true, mapping.resolvedCodebook());
+            var read = diskReader.scan(() -> !closed.get() && leader.getAsBoolean(),
+                    progress -> status = scanStatus("READING", started, 0, 0,
+                            "packed disk scan; global SID dedup pending (uniqueSids=-1)", progress, true,
+                            mapping.resolvedCodebook()), sid -> { }, store);
+            status = scanStatus("MERGING", started, 0, 0, "exact external SID merge/deduplication", read,
+                    true, mapping.resolvedCodebook());
+            var source = store.finish(mapping.fingerprint(), () -> !closed.get() && leader.getAsBoolean());
+            var complete = new BucketSidReader.Progress(read.buckets(), totalBuckets, read.items(), source.count(),
+                    read.maxBucketRows(), read.skippedEmptySids(), read.cappedBuckets(), read.misplacedItems(), "", read.elapsedMillis());
+            if (!eligible()) { throw new IllegalStateException("no longer eligible to submit tree"); }
+            if (dryRun) {
+                store.reset();
+                status = scanStatus("VALIDATED_NO_PUBLISH", started, clock.millis(), 0,
+                        "dry run; exact packed SID merge completed; mappingVerified=true; maxBucketRows=" + read.maxBucketRows()
+                                + "; readMs=" + read.elapsedMillis()
+                                + "; source completeness and snapshot consistency NOT verified; no tree submitted",
+                        complete, true, mapping.resolvedCodebook());
+            } else {
+                long version = Math.max(clock.millis(), Math.addExact(builds.getStatus().requestedVersion(), 1));
+                var detached = store.detach(source);
+                var submitted = builds.submitPacked(version, model, mapping, detached, root);
+                if (submitted.state() != ConstraintTreeModels.SubmissionState.ACCEPTED) {
+                    java.nio.file.Files.deleteIfExists(detached.file());
+                    throw new IllegalStateException("packed tree submission rejected: " + submitted.state());
+                }
+                status = scanStatus("SUBMITTED", started, clock.millis(), version,
+                        "disk CSR build submitted; check constraint_tree/status for activation", complete, true,
+                        mapping.resolvedCodebook());
+            }
         }
     }
 

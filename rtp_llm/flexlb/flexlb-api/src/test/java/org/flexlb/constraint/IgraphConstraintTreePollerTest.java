@@ -416,6 +416,9 @@ class IgraphConstraintTreePollerTest {
     @Test
     void springEnvironmentVariablesActivateAndConfigurePoller() {
         var builds = builds();
+        when(builds.submitPacked(anyLong(), eq("gul_item"), any(), any(), any())).thenAnswer(invocation ->
+                new ConstraintTreeModels.Submission(ConstraintTreeModels.SubmissionState.ACCEPTED,
+                        invocation.getArgument(0), invocation.getArgument(0), "disk build accepted"));
         var leader = mock(org.flexlb.consistency.LBStatusConsistencyService.class);
         when(leader.isMaster()).thenReturn(true);
         var runner = new org.springframework.boot.test.context.runner.ApplicationContextRunner()

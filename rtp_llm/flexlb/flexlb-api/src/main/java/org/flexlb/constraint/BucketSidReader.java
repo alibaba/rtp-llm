@@ -67,6 +67,13 @@ public final class BucketSidReader {
                            long skippedEmptySids, int cappedBuckets, long misplacedItems,
                            String currentBucket, long elapsedMillis) { }
 
+    interface Sink {
+        void add(String sid) throws Exception;
+        long uniqueCount();
+        Progress resume();
+        default void checkpoint(Progress progress) throws Exception { }
+    }
+
     public BucketSidReader(SidBucketClient client, Settings settings) {
         this.client = client;
         this.settings = settings;
@@ -78,18 +85,30 @@ public final class BucketSidReader {
 
     public Result read(BooleanSupplier mayContinue, Consumer<Progress> progress,
                        Consumer<String> validateSid) throws Exception {
+        var values = new HashSet<String>();
+        Progress result = scan(mayContinue, progress, validateSid, new Sink() {
+            public void add(String sid) { values.add(sid); }
+            public long uniqueCount() { return values.size(); }
+            public Progress resume() { return new Progress(0, settings.bucketCount(), 0, 0, 0, 0, 0, 0, "", 0); }
+        });
+        return new Result(List.copyOf(values), result.items(), result.buckets(), result.elapsedMillis(),
+                result.maxBucketRows(), result.skippedEmptySids(), result.cappedBuckets(), result.misplacedItems());
+    }
+
+    Progress scan(BooleanSupplier mayContinue, Consumer<Progress> progress,
+                  Consumer<String> validateSid, Sink sids) throws Exception {
         long started = System.nanoTime();
         long deadline = started + settings.roundTimeout().toNanos();
-        var sids = new HashSet<String>();
-        long items = 0;
-        long skippedEmptySids = 0;
-        int maxBucketRows = 0;
-        long misplacedItems = 0;
-        int cappedBuckets = 0;
-        int completedBuckets = 0;
+        Progress resumed = sids.resume();
+        long items = resumed.items();
+        long skippedEmptySids = resumed.skippedEmptySids();
+        int maxBucketRows = resumed.maxBucketRows();
+        long misplacedItems = resumed.misplacedItems();
+        int cappedBuckets = resumed.cappedBuckets();
+        int completedBuckets = resumed.buckets();
         var cappedBucketSample = new ArrayList<String>();
         // Only one window is live at a time. Parsing/merging happens on the caller's background thread.
-        for (int first = 0; first < settings.bucketCount(); first += settings.concurrency()) {
+        for (int first = completedBuckets; first < settings.bucketCount(); first += settings.concurrency()) {
             check(mayContinue, deadline);
             List<CompletableFuture<List<SidBucketClient.Row>>> pending = new ArrayList<>();
             try {
@@ -99,9 +118,9 @@ public final class BucketSidReader {
                 }
                 for (int i = 0; i < pending.size(); i++) {
                     String key = settings.key(first + i);
-                    progress.accept(new Progress(completedBuckets, settings.bucketCount(), items, sids.size(),
+                    progress.accept(new Progress(completedBuckets, settings.bucketCount(), items, sids.uniqueCount(),
                             maxBucketRows, skippedEmptySids, cappedBuckets, misplacedItems, key,
-                            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)));
+                            resumed.elapsedMillis() + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)));
                     try {
                         List<SidBucketClient.Row> rows = await(pending.get(i), key, mayContinue, deadline);
                         if (rows == null || rows.size() > settings.maxRowsPerBucket() + 1) {
@@ -145,11 +164,14 @@ public final class BucketSidReader {
                         }
                         completedBuckets++;
                     } finally {
-                        progress.accept(new Progress(completedBuckets, settings.bucketCount(), items, sids.size(),
+                        progress.accept(new Progress(completedBuckets, settings.bucketCount(), items, sids.uniqueCount(),
                                 maxBucketRows, skippedEmptySids, cappedBuckets, misplacedItems, key,
-                                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)));
+                                resumed.elapsedMillis() + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)));
                     }
                 }
+                sids.checkpoint(new Progress(completedBuckets, settings.bucketCount(), items, sids.uniqueCount(),
+                        maxBucketRows, skippedEmptySids, cappedBuckets, misplacedItems, "",
+                        resumed.elapsedMillis() + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)));
             } finally {
                 pending.forEach(future -> future.cancel(true));
             }
@@ -159,15 +181,15 @@ public final class BucketSidReader {
             LOG.warn("iGraph bucket read continued best-effort: cappedBuckets={}, cappedBucketSample={}, "
                             + "misplacedItems={}, items={}, uniqueSids={}, skippedEmptySids={}; "
                             + "source completeness/freshness NOT verified; SID dedup cannot recover truncated data",
-                    cappedBuckets, cappedBucketSample, misplacedItems, items, sids.size(), skippedEmptySids);
+                    cappedBuckets, cappedBucketSample, misplacedItems, items, sids.uniqueCount(), skippedEmptySids);
         }
-        if (sids.isEmpty()) {
+        if (sids.uniqueCount() == 0 || items == skippedEmptySids) {
             throw new IllegalStateException("empty source; retaining existing tree (empty-tree publication unsupported); "
                     + "items=" + items + "; skippedEmptySids=" + skippedEmptySids);
         }
-        return new Result(List.copyOf(sids), items, settings.bucketCount(),
-                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), maxBucketRows, skippedEmptySids,
-                cappedBuckets, misplacedItems);
+        return new Progress(completedBuckets, settings.bucketCount(), items, sids.uniqueCount(), maxBucketRows,
+                skippedEmptySids, cappedBuckets, misplacedItems, "",
+                resumed.elapsedMillis() + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
     }
 
     private CompletableFuture<List<SidBucketClient.Row>> start(String key) {

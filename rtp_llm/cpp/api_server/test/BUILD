@@ -147,6 +147,14 @@ cc_binary(
         "//rtp_llm/cpp/api_server/common:common_service",
     ] + cuda13_torch_link_deps,
 )
+py_test(
+    name = "constraint_tree_chunk_test",
+    srcs = ["constraint_tree_chunk_test.py"],
+    args = ["$(location :constraint_tree_test_server)"],
+    data = [":constraint_tree_test_server"],
+    exec_properties = {"gpu": "A10"},
+    timeout = "short",
+)
 cc_binary(
     name = "tokenizer_sid_mapping_test_lib.so",
     srcs = ["TokenizerSidMappingTestBinding.cc"],

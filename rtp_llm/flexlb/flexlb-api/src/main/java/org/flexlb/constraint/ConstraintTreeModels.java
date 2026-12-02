@@ -92,11 +92,35 @@ public final class ConstraintTreeModels {
             @JsonProperty("serialized_size_bytes") long serializedSizeBytes) {
     }
 
-    public record SerializedArtifact(ArtifactMetadata metadata, byte[] payload,
-                                     String mappingFingerprint, String contentSha256) {
+    public static final class SerializedArtifact {
+        private final ArtifactMetadata metadata;
+        private final byte[] payload;
+        private final String mappingFingerprint;
+        private final String contentSha256;
+        private final java.nio.file.Path file;
+        private final ConstraintTreeArtifactFile fileLifetime;
+
+        public SerializedArtifact(ArtifactMetadata metadata, byte[] payload, String mappingFingerprint,
+                                  String contentSha256, java.nio.file.Path file) {
+            this.metadata = metadata;
+            this.payload = payload;
+            this.mappingFingerprint = mappingFingerprint;
+            this.contentSha256 = contentSha256;
+            this.file = file;
+            this.fileLifetime = file == null ? null : new ConstraintTreeArtifactFile(file);
+        }
+        public SerializedArtifact(ArtifactMetadata metadata, byte[] payload, String mappingFingerprint, String contentSha256) {
+            this(metadata, payload, mappingFingerprint, contentSha256, null);
+        }
         public SerializedArtifact(ArtifactMetadata metadata, byte[] payload) {
             this(metadata, payload, "", "");
         }
+        public ArtifactMetadata metadata() { return metadata; }
+        public byte[] payload() { return payload; }
+        public String mappingFingerprint() { return mappingFingerprint; }
+        public String contentSha256() { return contentSha256; }
+        public java.nio.file.Path file() { return file; }
+        ConstraintTreeArtifactFile fileLifetime() { return fileLifetime; }
         public long version() {
             return metadata.version();
         }
@@ -156,10 +180,17 @@ public final class ConstraintTreeModels {
             @JsonProperty("prefix_count") long prefixCount,
             @JsonProperty("edge_count") long edgeCount,
             @JsonProperty("mapping_fingerprint") String mappingFingerprint,
-            @JsonProperty("content_sha256") String contentSha256) {
+            @JsonProperty("content_sha256") String contentSha256,
+            @JsonProperty("received_bytes") long receivedBytes) {
+        public WorkerUpdateResponse(String status, long version, long requestedVersion, String message,
+                                    boolean initialized, long prefixCount, long edgeCount,
+                                    String mappingFingerprint, String contentSha256) {
+            this(status, version, requestedVersion, message, initialized, prefixCount, edgeCount,
+                    mappingFingerprint, contentSha256, 0);
+        }
         public WorkerUpdateResponse(String status, long version, long requestedVersion, String message,
                                     boolean initialized, long prefixCount, long edgeCount) {
-            this(status, version, requestedVersion, message, initialized, prefixCount, edgeCount, "", "");
+            this(status, version, requestedVersion, message, initialized, prefixCount, edgeCount, "", "", 0);
         }
     }
 

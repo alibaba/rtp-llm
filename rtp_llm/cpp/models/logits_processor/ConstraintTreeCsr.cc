@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <fstream>
+#include <array>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -106,11 +108,44 @@ bool parseHeader(std::string_view artifact, WireHeader& header, std::string& err
     return true;
 }
 
-void readVector(std::string_view artifact, size_t& offset, std::vector<int32_t>& values) {
-    for (auto& value : values) {
-        value = readI32(artifact.data() + offset);
-        offset += sizeof(int32_t);
+void readVector(std::istream& input, std::vector<int32_t>& values) {
+    std::array<char, 64 * 1024> block;
+    for (size_t offset = 0; offset < values.size();) {
+        const size_t count = std::min(values.size() - offset, block.size() / sizeof(int32_t));
+        if (!input.read(block.data(), count * sizeof(int32_t))) {
+            throw std::runtime_error("truncated CSR array");
+        }
+        for (size_t i = 0; i < count; ++i) {
+            values[offset + i] = readI32(block.data() + i * sizeof(int32_t));
+        }
+        offset += count;
     }
+}
+
+bool readHeader(std::istream& input, uint64_t length, WireHeader& header, std::string& error) {
+    std::array<char, 176> bytes;
+    if (!input.read(bytes.data(), kHeaderSize)) {
+        error = "truncated CSR header";
+        return false;
+    }
+    uint32_t header_size = readU32(bytes.data() + 12);
+    if (header_size != kHeaderSize && header_size != bytes.size()) {
+        error = "unsupported CSR header size";
+        return false;
+    }
+    if (header_size > kHeaderSize && !input.read(bytes.data() + kHeaderSize, header_size - kHeaderSize)) {
+        error = "truncated CSR header";
+        return false;
+    }
+    if (!parseHeader(std::string_view(bytes.data(), header_size), header, error, false)) {
+        return false;
+    }
+    uint64_t expected = header_size + 4ULL * (static_cast<uint64_t>(header.state_count) + 1 + 2ULL * header.edge_count);
+    if (expected != length) {
+        error = "CSR artifact length does not match its header";
+        return false;
+    }
+    return true;
 }
 
 std::string validateSnapshot(const ConstraintTreeCsrSnapshot& snapshot) {
@@ -157,8 +192,8 @@ std::string validateSnapshot(const ConstraintTreeCsrSnapshot& snapshot) {
 }
 
 torch::Tensor upload(const std::vector<int32_t>& values, int device_id) {
-    auto host = torch::from_blob(const_cast<int32_t*>(values.data()),
-                                 {static_cast<int64_t>(values.size())}, torch::kInt32);
+    auto host =
+        torch::from_blob(const_cast<int32_t*>(values.data()), {static_cast<int64_t>(values.size())}, torch::kInt32);
     return host.to(torch::Device(torch::kCUDA, device_id));
 }
 
@@ -230,9 +265,64 @@ ConstraintTreeCsrUpdateResult ConstraintTreeCsrManager::peekVersion(const std::s
 
 ConstraintTreeCsrUpdateResult ConstraintTreeCsrManager::updateFromBinary(
     const std::string& artifact, int device_id, const std::string& expected_mapping_fingerprint) {
+    class ViewBuffer: public std::streambuf {
+    public:
+        explicit ViewBuffer(const std::string& value) {
+            auto* begin = const_cast<char*>(value.data());
+            setg(begin, begin, begin + value.size());
+        }
+    } buffer(artifact);
+    std::istream input(&buffer);
+    return updateFromStream(input, artifact.size(), device_id, expected_mapping_fingerprint);
+}
+
+ConstraintTreeCsrUpdateResult ConstraintTreeCsrManager::peekFile(const std::string& path,
+                                                                 uint64_t&          version,
+                                                                 std::string*       mapping_fingerprint,
+                                                                 std::string*       content_sha256) {
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input) {
+        return {ConstraintTreeCsrUpdateCode::INVALID_ARTIFACT, 0, "cannot open CSR file"};
+    }
+    auto length = input.tellg();
+    if (length < 0) {
+        return {ConstraintTreeCsrUpdateCode::INVALID_ARTIFACT, 0, "cannot size CSR file"};
+    }
+    input.seekg(0);
     WireHeader  header{};
     std::string error;
-    if (!parseHeader(artifact, header, error, true)) {
+    if (!readHeader(input, static_cast<uint64_t>(length), header, error)) {
+        return {ConstraintTreeCsrUpdateCode::INVALID_ARTIFACT, 0, error};
+    }
+    version = header.version;
+    if (mapping_fingerprint) {
+        *mapping_fingerprint = header.mapping_fingerprint;
+    }
+    if (content_sha256) {
+        *content_sha256 = header.content_sha256;
+    }
+    return {ConstraintTreeCsrUpdateCode::UPDATED, version, "CSR file header is valid"};
+}
+
+ConstraintTreeCsrUpdateResult ConstraintTreeCsrManager::updateFromFile(
+    const std::string& path, int device_id, const std::string& expected_mapping_fingerprint) {
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input) {
+        return {ConstraintTreeCsrUpdateCode::INVALID_ARTIFACT, currentVersion(), "cannot open CSR file"};
+    }
+    auto length = input.tellg();
+    if (length < 0) {
+        return {ConstraintTreeCsrUpdateCode::INVALID_ARTIFACT, currentVersion(), "cannot size CSR file"};
+    }
+    input.seekg(0);
+    return updateFromStream(input, static_cast<uint64_t>(length), device_id, expected_mapping_fingerprint);
+}
+
+ConstraintTreeCsrUpdateResult ConstraintTreeCsrManager::updateFromStream(
+    std::istream& input, uint64_t length, int device_id, const std::string& expected_mapping_fingerprint) {
+    WireHeader  header{};
+    std::string error;
+    if (!readHeader(input, length, header, error)) {
         return {ConstraintTreeCsrUpdateCode::INVALID_ARTIFACT, currentVersion(), std::move(error)};
     }
     if (header.mapping_fingerprint != expected_mapping_fingerprint) {
@@ -266,13 +356,14 @@ ConstraintTreeCsrUpdateResult ConstraintTreeCsrManager::updateFromBinary(
         next->row_ptr_.resize(static_cast<size_t>(header.state_count) + 1);
         next->col_idx_.resize(header.edge_count);
         next->next_state_.resize(header.edge_count);
-        size_t offset = header.header_size;
-        readVector(artifact, offset, next->row_ptr_);
-        readVector(artifact, offset, next->col_idx_);
-        readVector(artifact, offset, next->next_state_);
+        readVector(input, next->row_ptr_);
+        readVector(input, next->col_idx_);
+        readVector(input, next->next_state_);
     } catch (const std::bad_alloc&) {
         return {
             ConstraintTreeCsrUpdateCode::RESOURCE_ERROR, currentVersion(), "insufficient host memory for CSR snapshot"};
+    } catch (const std::exception& e) {
+        return {ConstraintTreeCsrUpdateCode::INVALID_ARTIFACT, currentVersion(), e.what()};
     }
 
     error = validateSnapshot(*next);

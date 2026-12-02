@@ -32,5 +32,5 @@ cd "$repo_dir/internal_source/java"
     -Dtest=IgraphSidBucketClientTest -Dsurefire.failIfNoSpecifiedTests=false install
 cd "$flexlb_dir"
 "$maven_cmd" "${maven_args[@]}" -pl flexlb-api -am \
-    -Dtest=BucketSidReaderTest,IgraphConstraintTreePollerTest,IgraphConstraintTreeServerTest,ConstraintTreeMappedE2ETest,ConstraintTreeCrossLanguageE2ETest,ConstraintTreeScaleTest,ConstraintTreeBuilderTest,ConstraintTreeBuildServiceTest,ConstraintTreeSidMappingTest,WhaleConstraintTreePublisherTest,ConstraintTreeServerTest,ConstraintTreeDiscoveryTest \
+    -Dtest=BucketSidReaderTest,PackedSidPipelineTest,IgraphConstraintTreePollerTest,IgraphConstraintTreeServerTest,ConstraintTreeMappedE2ETest,ConstraintTreeCrossLanguageE2ETest,ConstraintTreeScaleTest,ConstraintTreeBuilderTest,ConstraintTreeBuildServiceTest,ConstraintTreeSidMappingTest,WhaleConstraintTreePublisherTest,ConstraintTreeServerTest,ConstraintTreeDiscoveryTest \
     -Dsurefire.failIfNoSpecifiedTests=false -DargLine=-Xmx4g test

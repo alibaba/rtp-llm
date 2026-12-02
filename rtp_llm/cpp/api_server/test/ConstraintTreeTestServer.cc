@@ -46,6 +46,11 @@ int main(int argc, char** argv) {
             [service](std::unique_ptr<http_server::HttpResponseWriter> writer,
                       const http_server::HttpRequest& request) { service->updateConstraintTree(writer, request); })
         || !server->RegisterRoute(
+            "POST",
+            "/update_constraint_tree_chunk",
+            [service](std::unique_ptr<http_server::HttpResponseWriter> writer,
+                      const http_server::HttpRequest& request) { service->updateConstraintTreeChunk(writer, request); })
+        || !server->RegisterRoute(
             "GET",
             "/constraint_tree_status",
             [service](std::unique_ptr<http_server::HttpResponseWriter> writer,

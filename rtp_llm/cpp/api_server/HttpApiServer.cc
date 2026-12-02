@@ -107,7 +107,9 @@ bool HttpApiServer::registerServices() {
 
     // add uri:
     // POST: /chat/completions /v1/chat/completions /chat/render /v1/chat/render
-    if (!is_embedding_ && !registerConstraintTreeService()) { return false; }
+    if (!is_embedding_ && !registerConstraintTreeService()) {
+        return false;
+    }
 
     if (!registerChatService()) {
         RTP_LLM_LOG_WARNING("HttpApiServer register chat service failed.");
@@ -143,7 +145,9 @@ bool HttpApiServer::registerHealthService() {
                               || params_.pd_sep_config.role_type == RoleType::PDFUSION)
                           && autil::EnvUtil::getEnv("CONSTRAINT_TREE_REQUIRED", false);
     health_service_.reset(new HealthService([required] {
-        if (!required) { return true; }
+        if (!required) {
+            return true;
+        }
         const auto snapshot = ConstraintTreeCsrManager::instance()->snapshot();
 #if USING_CUDA || USING_ROCM
         return snapshot && snapshot->deviceReady();
@@ -253,7 +257,12 @@ bool HttpApiServer::registerConstraintTreeService() {
                                              const http_server::HttpRequest&) {
             service->constraintTreeMapping(writer, false);
         };
+    auto chunk_callback = [service = constraint_tree_service_](std::unique_ptr<http_server::HttpResponseWriter> writer,
+                                                               const http_server::HttpRequest& request) {
+        service->updateConstraintTreeChunk(writer, request);
+    };
     return http_server_->RegisterRoute("POST", "/update_constraint_tree", update_callback)
+           && http_server_->RegisterRoute("POST", "/update_constraint_tree_chunk", chunk_callback)
            && http_server_->RegisterRoute("GET", "/constraint_tree_status", status_callback)
            && http_server_->RegisterRoute("GET", "/constraint_tree_mapping", mapping_callback)
            && http_server_->RegisterRoute("GET", "/constraint_tree_mapping_status", mapping_status_callback);
