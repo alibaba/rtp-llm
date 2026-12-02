@@ -8,6 +8,22 @@ def clean_dep(dep):
     return str(Label(dep))
 
 def http_deps():
+    # Use only the stable-ABI V3.2 reader and its license. Installing the wheel
+    # as a Python dependency would shadow the existing flash_mla package.
+    http_archive(
+        name = "glm54_flashmla_v32_cuda13_x86",
+        urls = [
+            "https://files.pythonhosted.org/packages/36/5e/4d6f856b64dd3063bbd9bd9355c35270c67700693b65f751989e27767989/sgl_flash_mla-1.0.5-cp310-abi3-manylinux2014_x86_64.whl",
+        ],
+        sha256 = "f6513d46ad005283063f5fe9af7acab098ed77fee3e6d88423a687a6a811a84f",
+        type = "zip",
+        build_file_content = """
+exports_files([
+    "flash_mla/_C_legacy.abi3.so",
+    "sgl_flash_mla-1.0.5.dist-info/licenses/LICENSE",
+], visibility = ["//visibility:public"])
+""",
+    )
     http_archive(
         name = "torch_2.11_py312_ppu",
         sha256 = "34ec402766652465f13482025b8ebc35fe7a0921a5325c6b7d308fe31976d7ff",

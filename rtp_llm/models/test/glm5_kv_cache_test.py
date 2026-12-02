@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 from pathlib import Path
 from unittest import TestCase, main
@@ -50,6 +51,7 @@ class Glm5KVCacheTest(TestCase):
 
         loader = Glm5Weight.__new__(Glm5Weight)
         loader.model_config = self.config()
+        loader.tp_size = 1
         loader.model_config.indexer_types = ["full"] * loader.model_config.num_layers
         loader._quant_config = Fp8BlockWiseQuantConfig(is_quanted=True)
         source_gate = AtomicWeight(
@@ -132,11 +134,11 @@ class Glm5KVCacheTest(TestCase):
                     }
                 )
             )
-            with patch.object(DeepSeekV2, "_create_config", return_value=self.config()):
+            with patch.object(DeepSeekV2, "_from_hf", return_value=None):
                 config = Glm5._create_config(directory)
             self.assertEqual(config.index_topk_pattern, "FFSSFS")
             self.assertEqual(config.swiglu_limit, 7.0)
-            with patch.object(DeepSeekV2, "_create_config", return_value=self.config()):
+            with patch.object(DeepSeekV2, "_from_hf", return_value=None):
                 mtp = Glm5Mtp._create_config(directory)
             self.assertEqual(mtp.mtp_layer_offset, 78)
             self.assertEqual(mtp.num_layers, 1)
@@ -265,6 +267,153 @@ class Glm5KVCacheTest(TestCase):
                         seeds.append(config.effective_cache_key_hash_seed)
                     self.assertEqual(seeds[0], seeds[1])
                     self.assertNotEqual(seeds[0], 91)
+
+    def test_formal_fp8_cache_contract_is_shared_by_cpu_frontend_and_workers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "config.json").write_text(
+                json.dumps(
+                    {
+                        "quantization_config": {
+                            "quant_method": "fp8",
+                            "weight_block_size": [128, 128],
+                        }
+                    }
+                )
+            )
+            args = ModelArgs()
+            args.model_type = "glm_5"
+            args.ckpt_path = args.tokenizer_path = directory
+
+            def config_for(
+                cuda_version, fp8, enabled, formal=True, unit=False, packed=False,
+                source_linear=False,
+            ):
+                config = self.config()
+                config._glm_loop_checkpoint = formal
+                config.attn_config.kv_lora_rank = 512
+                config.attn_config.rope_head_dim = 64
+                config.cache_key_hash_seed = 91
+                settings = KVCacheConfig()
+                settings.fp8_kv_cache = fp8
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "GLM54_MLA_V32_CACHE": enabled,
+                            "GLM54_MLA_UNIT_FP8": "1" if unit else "0",
+                            "GLM54_MLA_PACKED_SPARSE": "1" if packed else "0",
+                            "GLM54_SOURCE_FP32_LINEAR": "1" if source_linear else "0",
+                        },
+                    ),
+                    patch("rtp_llm.config.model_config.torch.version.cuda", cuda_version),
+                ):
+                    build_model_config(
+                        config, args, settings, ProfilingDebugLoggingConfig()
+                    )
+                return config
+
+            frontend = config_for(None, False, "1")
+            prefill = config_for("13.0", True, "1")
+            decode = config_for("13.0", True, "1")
+            self.assertEqual(frontend.attn_config.kv_cache_dtype, KvCacheDataType.BASE)
+            for config in (prefill, decode):
+                self.assertEqual(config.attn_config.kv_cache_dtype, KvCacheDataType.FP8)
+            for config in (frontend, prefill, decode):
+                self.assertFalse(config.attn_config.mla_fp8_glm54_packed_sparse)
+                self.assertTrue(config.attn_config.mla_fp8_glm54_v32_scales)
+                self.assertFalse(config.attn_config.mla_fp8_glm54_unit_scales)
+                self.assertFalse(config.attn_config.mla_fp8_power_of_two_scales)
+                self.assertEqual(
+                    config.effective_cache_key_hash_seed,
+                    prefill.effective_cache_key_hash_seed,
+                )
+
+            compatibility = (
+                config_for(None, False, "0"),
+                config_for("12.9", True, "0"),
+                config_for("13.0", True, "0"),
+                config_for("13.0", True, "1", formal=False, unit=True, packed=True),
+            )
+            for config in compatibility:
+                self.assertFalse(config.attn_config.mla_fp8_glm54_packed_sparse)
+                self.assertFalse(config.attn_config.mla_fp8_glm54_v32_scales)
+                self.assertFalse(config.attn_config.mla_fp8_glm54_unit_scales)
+                self.assertTrue(config.attn_config.mla_fp8_power_of_two_scales)
+                self.assertEqual(
+                    config.effective_cache_key_hash_seed,
+                    compatibility[0].effective_cache_key_hash_seed,
+                )
+                self.assertNotEqual(
+                    config.effective_cache_key_hash_seed,
+                    prefill.effective_cache_key_hash_seed,
+                )
+
+            unit_frontend = config_for(None, False, "0", unit=True)
+            unit_prefill = config_for("13.0", True, "0", unit=True)
+            unit_decode = config_for("13.0", True, "1", unit=True)
+            for config in (unit_frontend, unit_prefill, unit_decode):
+                self.assertFalse(config.attn_config.mla_fp8_glm54_packed_sparse)
+                self.assertTrue(config.attn_config.mla_fp8_glm54_v32_scales)
+                self.assertTrue(config.attn_config.mla_fp8_glm54_unit_scales)
+                self.assertFalse(config.attn_config.mla_fp8_power_of_two_scales)
+                self.assertEqual(
+                    config.effective_cache_key_hash_seed,
+                    unit_prefill.effective_cache_key_hash_seed,
+                )
+                self.assertNotEqual(
+                    config.effective_cache_key_hash_seed,
+                    prefill.effective_cache_key_hash_seed,
+                )
+                self.assertNotEqual(
+                    config.effective_cache_key_hash_seed,
+                    compatibility[0].effective_cache_key_hash_seed,
+                )
+
+            packed_frontend = config_for(None, False, "0", packed=True)
+            packed_prefill = config_for("13.0", True, "0", packed=True)
+            packed_decode = config_for("13.0", True, "0", packed=True)
+            self.assertEqual(
+                packed_frontend.attn_config.kv_cache_dtype, KvCacheDataType.BASE
+            )
+            for config in (packed_prefill, packed_decode):
+                self.assertEqual(config.attn_config.kv_cache_dtype, KvCacheDataType.FP8)
+            for config in (packed_frontend, packed_prefill, packed_decode):
+                self.assertTrue(config.attn_config.mla_fp8_glm54_packed_sparse)
+                self.assertFalse(config.attn_config.mla_fp8_glm54_v32_scales)
+                self.assertFalse(config.attn_config.mla_fp8_glm54_unit_scales)
+                self.assertFalse(config.attn_config.mla_fp8_power_of_two_scales)
+                self.assertEqual(
+                    config.effective_cache_key_hash_seed,
+                    packed_prefill.effective_cache_key_hash_seed,
+                )
+                for other in (prefill, unit_prefill, compatibility[0]):
+                    self.assertNotEqual(
+                        config.effective_cache_key_hash_seed,
+                        other.effective_cache_key_hash_seed,
+                    )
+
+            source_frontend = config_for(None, False, "0", packed=True, source_linear=True)
+            source_worker = config_for("13.0", True, "0", packed=True, source_linear=True)
+            for config in (source_frontend, source_worker):
+                self.assertTrue(config.attn_config.glm54_source_fp32_linear)
+                self.assertTrue(config.quant_config.glm54_source_fp32_linear)
+            self.assertEqual(
+                source_frontend.effective_cache_key_hash_seed,
+                source_worker.effective_cache_key_hash_seed,
+            )
+            self.assertNotEqual(
+                source_worker.effective_cache_key_hash_seed,
+                packed_prefill.effective_cache_key_hash_seed,
+            )
+            old_model = config_for("13.0", True, "0", formal=False, source_linear=True)
+            self.assertFalse(old_model.attn_config.glm54_source_fp32_linear)
+            self.assertFalse(old_model.quant_config.glm54_source_fp32_linear)
+
+            for enabled, unit in (("1", False), ("0", True)):
+                with self.assertRaisesRegex(
+                    ValueError, "GLM54_MLA_PACKED_SPARSE cannot be combined"
+                ):
+                    config_for(None, False, enabled, unit=unit, packed=True)
 
     def test_ordinary_glm5_keeps_automatic_prefill_host_placement(self):
         settings = KVCacheConfig()

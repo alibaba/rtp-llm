@@ -6,6 +6,7 @@ identical results to deep_gemm's get_mn_major_tma_aligned_packed_ue8m0_tensor.
 """
 
 from unittest import SkipTest, TestCase, main
+from unittest.mock import patch
 
 import torch
 
@@ -665,6 +666,90 @@ class TestDeepGemmIntegration(TestCase):
         # Should be exactly equal since inputs are identical
         self.assertLess(max_diff, 1e-5, f"GEMM output max diff: {max_diff}")
         self.assertLess(mean_diff, 1e-6, f"GEMM output mean diff: {mean_diff}")
+
+
+class TestRequantWeightUe8m0(TestCase):
+    def setUp(self) -> None:
+        if not torch.cuda.is_available():
+            raise SkipTest("CUDA is not available")
+
+    def _inputs(self, shape):
+        generator = torch.Generator(device="cuda").manual_seed(42)
+        weight = torch.randn(
+            shape, device="cuda", dtype=torch.bfloat16, generator=generator
+        ).to(torch.float8_e4m3fn)
+        n, k = shape[-2:]
+        scale_shape = (*shape[:-2], (n + 127) // 128, (k + 127) // 128)
+        scale = (
+            torch.rand(scale_shape, device="cuda", generator=generator) * 0.004
+            + 0.00003
+        )
+        scale.flatten()[0] = 0.0
+        scale.flatten()[-1] = 0.0003443
+        return weight, scale
+
+    def _assert_matches_unchunked(self, weight, scale, chunk_size, dequant_rows):
+        from rtp_llm.models_py.kernels.cuda.fp8_kernel import fp8_kernel
+
+        expected_weight, expected_scale = fp8_kernel.requant_weight_ue8m0(
+            weight, scale
+        )
+        with patch.object(
+            fp8_kernel, "block_quant_dequant", wraps=fp8_kernel.block_quant_dequant
+        ) as dequant:
+            actual_weight, actual_scale = fp8_kernel.requant_weight_ue8m0(
+                weight, scale, row_chunk_size=chunk_size
+            )
+        self.assertEqual(
+            [call.args[0].shape[-2] for call in dequant.call_args_list], dequant_rows
+        )
+        self.assertEqual(actual_weight.dtype, torch.float8_e4m3fn)
+        self.assertEqual(actual_scale.dtype, torch.int32)
+        self.assertEqual(actual_scale.stride(), expected_scale.stride())
+        self.assertTrue(
+            torch.equal(
+                actual_weight.view(torch.uint8), expected_weight.view(torch.uint8)
+            )
+        )
+        self.assertTrue(torch.equal(actual_scale, expected_scale))
+
+    def test_chunked_requant_matches_fp8_bytes_and_packed_scales(self):
+        # A 256-row chunk crosses a 384-row expert boundary and leaves a
+        # final 128-row chunk. Both boundaries remain quantization-block aligned.
+        weight, scale = self._inputs((3, 384, 512))
+        strided_scale = scale.transpose(-2, -1).contiguous().transpose(-2, -1)
+        self.assertFalse(strided_scale.is_contiguous())
+        for source_scales in (scale, strided_scale):
+            with self.subTest(contiguous=source_scales.is_contiguous()):
+                self._assert_matches_unchunked(
+                    weight, source_scales, 256, [256, 256, 256, 256, 128]
+                )
+
+    def test_unaligned_tails_keep_the_unchunked_result(self):
+        for shape in ((130, 512), (256, 257)):
+            with self.subTest(shape=shape):
+                weight, scale = self._inputs(shape)
+                self._assert_matches_unchunked(weight, scale, 128, [shape[0]])
+
+    def test_non_native_dtypes_keep_fp8_and_packed_scale_output(self):
+        weight, scale = self._inputs((256, 512))
+        self._assert_matches_unchunked(weight.bfloat16(), scale, 128, [256])
+        self._assert_matches_unchunked(weight, scale.double(), 128, [256])
+
+    def test_strided_weight_keeps_the_unchunked_result(self):
+        weight, scale = self._inputs((256, 512))
+        weight = weight.transpose(-2, -1).contiguous().transpose(-2, -1)
+        self.assertFalse(weight.is_contiguous())
+        self._assert_matches_unchunked(weight, scale, 128, [256])
+
+    def test_invalid_chunk_size_is_rejected(self):
+        from rtp_llm.models_py.kernels.cuda.fp8_kernel import requant_weight_ue8m0
+
+        weight, scale = self._inputs((128, 128))
+        for chunk_size in (True, 128.0, -128, 0, 127):
+            with self.subTest(chunk_size=chunk_size):
+                with self.assertRaisesRegex(ValueError, "integer multiples of 128"):
+                    requant_weight_ue8m0(weight, scale, row_chunk_size=chunk_size)
 
 
 # ============================================================================

@@ -171,6 +171,8 @@ message GenerateConfigPB {
     google.protobuf.Int32Value logits_index = 78;
     uint32 top_logprobs = 79;
     bool return_logprobs = 80;
+    // Include reasoning tokens in compact scores for raw-logprob responses.
+    bool logprobs_include_reasoning = 81;
 }
 
 message MMPreprocessConfigPB {

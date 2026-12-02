@@ -235,6 +235,7 @@ class GenerateConfig(BaseModel):
     return_cum_log_probs: bool = False
     return_all_probs: int = ReturnAllProbsMode.NONE
     return_logprobs: bool = False
+    logprobs_include_reasoning: bool = False
     top_logprobs: int = Field(default=0, strict=True)
     return_softmax_probs: bool = False
     aux_info: bool = True

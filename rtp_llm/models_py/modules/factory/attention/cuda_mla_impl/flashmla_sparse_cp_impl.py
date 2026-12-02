@@ -41,6 +41,7 @@ from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.triton_kv_scatter
     prepare_kv_scatter_indices,
     triton_kv_scatter,
 )
+from rtp_llm.models_py.utils.flash_mla_v32 import run_v32_sparse_decode
 from rtp_llm.ops import AttentionConfigs, FMHAConfig, FMHAType, ParallelismConfig
 from rtp_llm.ops.compute_ops import (
     KVCache,
@@ -49,6 +50,8 @@ from rtp_llm.ops.compute_ops import (
     rtp_llm_ops,
 )
 from rtp_llm.utils.model_weight import W
+from .glm54_packed_attention import SELECTED_QUERY_TILE, attend_bf16_banks
+
 
 from .cp_topk_offsets_triton import offset_cp_topk
 from .flashmla_sparse_impl import (
@@ -463,14 +466,17 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
             self._fp8_kernel_metadata_q0_key = key
             return
 
-        tile_sched_q0, num_splits_q0 = get_mla_metadata(  # type: ignore
-            cache_seqlens=None,
-            num_q_tokens_per_head_k=key[0],
-            topk=self.top_k,
-            num_heads_q=self.num_heads,
-            num_heads_k=1,
-            is_fp8_kvcache=True,
-        )
+        if self.glm54_v32_decode is not None:
+            tile_sched_q0, num_splits_q0 = None, None
+        else:
+            tile_sched_q0, num_splits_q0 = get_mla_metadata(  # type: ignore
+                cache_seqlens=None,
+                num_q_tokens_per_head_k=key[0],
+                topk=self.top_k,
+                num_heads_q=self.num_heads,
+                num_heads_k=1,
+                is_fp8_kvcache=True,
+            )
         self._fp8_kernel_metadata_q0 = SparseMlaFp8DecodeParams(
             tile_sched_q0, num_splits_q0
         )
@@ -507,6 +513,16 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
                 ptr = indptr[: actual.numel() + 1]
                 attn_inputs = copy.copy(attn_inputs)
                 attn_inputs.prefix_lengths = ptr[1:] - ptr[:-1] - actual
+        if self.glm54_packed_attention is not None:
+            from rtp_llm.config.cuda_graph import (
+                GenerationPrefillCudaGraphUnsupportedBackend,
+            )
+
+            if self.use_cuda_graph:
+                raise GenerationPrefillCudaGraphUnsupportedBackend(
+                    "GLM5.4 packed CP attention requires eager execution"
+                )
+            self.glm54_fresh_prefill = not bool(attn_inputs.prefix_lengths.any())
         self.attn_inputs = attn_inputs
         self.cp_info = attn_inputs.context_parallel_info
         assert self.cp_info is not None, "context_parallel_info required for CP"
@@ -887,9 +903,12 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
         """CP prefill: all-gather → restore → write to kv_cache → attend on q tokens
         owned by this rank (q[total_local_ids]). Returns [total_q_len, H, kv_lora_rank]
         with non-owned positions zero (scattered later by total_local_ids)."""
+        packed_reader = self.glm54_packed_attention
+        fresh_kv = None
         fused_kv = None
         if prepared_kv is None:
-            if cp_opt_enabled() and compressed_kv.dtype == k_pe.dtype:
+            packed_gather = cp_opt_enabled() and compressed_kv.dtype == k_pe.dtype
+            if packed_gather:
                 packed = torch.cat((compressed_kv, k_pe), dim=-1)
                 gathered = all_gather(packed, group=Group.TP, role="mla_ckv")
                 gathered_ckv, gathered_k_pe = gathered.reshape(
@@ -903,7 +922,22 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
                     k_pe.contiguous(), group=Group.TP, role="mla_kpe"
                 ).reshape(-1, k_pe.size(-1))
             self.write_gathered_kv(gathered_ckv, gathered_k_pe, kv_cache)
+            if packed_reader is not None:
+                if self.glm54_fresh_prefill:
+                    restore = self.kv_restore_unpad_indices
+                    fresh_kv = (
+                        gathered[restore].unsqueeze(1)
+                        if packed_gather
+                        else torch.cat(
+                            (gathered_ckv[restore], gathered_k_pe[restore]), dim=-1
+                        ).unsqueeze(1)
+                    )
+                del gathered_ckv, gathered_k_pe
+                if packed_gather:
+                    del packed, gathered
         else:
+            if packed_reader is not None:
+                raise RuntimeError("GLM5.4 packed CP cannot use a dense KV prefetch")
             fused_kv, ready, publish = prepared_kv
             compute = torch.cuda.current_stream(q.device)
             compute.wait_event(ready)
@@ -923,8 +957,17 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
             or self.total_local_ids.numel() == 0
         )
         if no_q_work:
-            if (
+            if packed_reader is not None and self.kv_cache_sharded and fresh_kv is None:
+                self._attend_glm54_selected_global(
+                    q[:0],
+                    kv_cache,
+                    q.new_empty((0, self.top_k), dtype=torch.int32),
+                    min(q.size(0) if original_q_len is None else original_q_len,
+                        self.kv_restore_unpad_indices.numel()),
+                )
+            elif (
                 prepared_kv is None
+                and packed_reader is None
                 and self.kv_cache_sharded
                 and self._gather is not None
             ):
@@ -945,7 +988,29 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
             q0 = q if q.is_contiguous() else q.contiguous()
         else:
             q0 = q[self.total_local_ids].contiguous()
-        if self._gather is not None:
+        if packed_reader is not None:
+            if fresh_kv is not None:
+                # CP restored fresh rows are already in request-major order.
+                offsets = self.mla_params.prefill_ragged_kv_len_indptr_d[
+                    self.precomputed_req_ids
+                ]
+                indices = offset_cp_topk(
+                    _topk_2d(topk), offsets, None, fresh_kv.size(0)
+                )
+                out0 = attend_bf16_banks(q0, fresh_kv, indices, self.scale)
+            elif self.kv_cache_sharded:
+                out0 = self._attend_glm54_selected_global(
+                    q0,
+                    kv_cache,
+                    _topk_2d(topk),
+                    min(total_q_len, self.kv_restore_unpad_indices.numel()),
+                )
+            else:
+                physical = self._convert_topk_indices_to_global(topk).squeeze(1)
+                out0 = packed_reader.attend(
+                    q0, kv_cache.kv_cache_base, physical, self.scale, decode_phase=False
+                )
+        elif self._gather is not None:
             out0 = self._attend_gather(q0, kv_cache, topk, fused_kv)
         else:
             out0 = self._attend_with_kvcache(q0, kv_cache, topk, layer_id)
@@ -964,6 +1029,56 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
             reverse_indices=reverse,
         )
 
+    def _attend_glm54_selected_global(self, query, kv_cache, topk, query_bound):
+        # The same padded query bound on all ranks keeps the collective order
+        # identical, including ranks with an empty query tile.
+        local_history = self.sharded_total_local_kv_len
+        total_history = self.prefill_cp_size * local_history
+        indices = (
+            offset_cp_topk(
+                topk, self.precomputed_kv_offsets,
+                self.sharded_kv_restore_indices, total_history,
+            )
+            if topk.size(0)
+            else topk
+        )
+        packed = _as_uint8(kv_cache.kv_cache_base)
+        if packed.ndim == 4:
+            packed = packed.squeeze(2)
+        group = _get_group(Group.TP)
+        result = query.new_empty((query.size(0), query.size(1), self.kv_lora_rank))
+        row_bytes = packed.size(-1)
+        width = self.kv_lora_rank + self.qk_rope_head_dim
+        capacity = selected_g_workspace_rows(total_history, 2 * width)
+        begin = 0
+        tile_rows = SELECTED_QUERY_TILE
+        while begin < query_bound:
+            end = min(begin + tile_rows, query_bound)
+            selection = prepare_cp_kv_selection(indices[begin:end], local_history, group)
+            if not selected_cp_tile_fits(
+                selection, (end - begin) * self.top_k, capacity, row_bytes, 2 * width
+            ):
+                if end - begin == 1:
+                    raise RuntimeError("One query exceeds the GLM5.4 selected CP KV budget")
+                tile_rows = (end - begin) // 2
+                continue
+            exchange = prepare_cp_kv_exchange(selection, local_history, group)
+            selected = exchange_selected_cp_kv(
+                exchange, packed, self.block_table, self.sharded_workspace_starts, group
+            )
+            if exchange.indices.size(0):
+                # Keep one inert row for an all-masked tile. No physical slot
+                # is substituted for a masked index.
+                rows = query.new_zeros((max(1, selected.size(0)), width))
+                if selected.size(0):
+                    upconvert_contiguous_mla_rows(selected.unsqueeze(0), rows)
+                out = attend_bf16_banks(
+                    query[begin:end], rows.unsqueeze(1), exchange.indices, self.scale
+                )
+                result[begin:end].copy_(out)
+            begin = end
+        return result
+
     def _write_gathered_kv(self, gathered_ckv, gathered_k_pe, kv_cache):
         slots = self.rank_major_slot_mapping
         if slots is None:
@@ -975,6 +1090,7 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
             if (
                 cp_opt_enabled()
                 and self.kv_cache_write_op.kv_cache_type == "fp8_ds_mla"
+                and self.kv_restore_unpad_indices is not None
             ):
                 from rtp_llm.models_py.triton_kernels.sparse_mla.cp_cache_fusion import (
                     try_indexed_cache_write,
@@ -987,6 +1103,7 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
                     slots,
                     _as_uint8(kv_cache.kv_cache_base),
                     power_of_two_scales=self.kv_cache_write_op.power_of_two_scales,
+                    unit_fp8_scales=self.kv_cache_write_op.unit_fp8_scales,
                 ):
                     return
             gathered_ckv = gathered_ckv[self.kv_restore_unpad_indices]
@@ -1140,6 +1257,16 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
             kv_cache_flat = kv_cache_flat.unsqueeze(-2)
         global_topk = self._convert_topk_indices_to_global(topk).squeeze(1).unsqueeze(0)
         meta = self._fp8_kernel_metadata_q0
+        if self.glm54_v32_decode is not None:
+            return run_v32_sparse_decode(
+                self.glm54_v32_decode,
+                q0.unsqueeze(0),
+                kv_cache_flat,
+                global_topk,
+                meta,
+                self.kv_lora_rank,
+                self.scale,
+            ).squeeze(0)
         attn_out, _ = flash_mla_with_kvcache(
             q=q0.unsqueeze(0),
             k_cache=kv_cache_flat,
@@ -1282,6 +1409,7 @@ class SparseMlaCpImpl(SparseMlaImpl):
             and self._cp_size > 1
             and self.attn_configs.q_lora_rank > 0
             and self.fmha_impl._gather is not None
+            and getattr(self.fmha_impl, "glm54_packed_attention", None) is None
             and not self.fmha_impl.use_cuda_graph
         )
 
@@ -1770,7 +1898,8 @@ class SparseMlaCpImpl(SparseMlaImpl):
         ) * bf16_row_bytes
         dense_remote = (op.prefill_cp_size - 1) * dense_g_rows * bf16_row_bytes
         topk = global_indices.size(1)
-        tile_rows = MAX_SELECTED_QUERY_ROWS
+        packed_reader = getattr(op, "glm54_packed_attention", None)
+        tile_rows = SELECTED_QUERY_TILE if packed_reader is not None else MAX_SELECTED_QUERY_ROWS
         begin = 0
         while begin < query_bound:
             end = min(begin + tile_rows, query_bound)
@@ -1778,7 +1907,7 @@ class SparseMlaCpImpl(SparseMlaImpl):
             selection = prepare_cp_kv_selection(
                 global_indices[begin:end], local_history, group
             )
-            if begin == 0 and choose_dense_cp_kv(
+            if packed_reader is None and begin == 0 and choose_dense_cp_kv(
                 selection,
                 query_bound,
                 queries,
@@ -1994,7 +2123,21 @@ class SparseMlaCpImpl(SparseMlaImpl):
     def _attend_loop_cp_bf16(
         self, q, local_ids, fused, global_indices, swa_indices, swa_offset, layer_id
     ) -> torch.Tensor:
-        """The sparse kernel sees both banks as one TopK row per query."""
+        """Read the two banks for each query's supplied sparse selections."""
+        if getattr(self.fmha_impl, "glm54_packed_attention", None) is not None:
+            query = self._apply_input_bmm(q[local_ids], layer_id)
+            global_kv = fused[:swa_offset].unsqueeze(1)
+            if not swa_offset:
+                global_kv = fused.new_zeros((1, 1, fused.size(-1)))
+            out = attend_bf16_banks(
+                query,
+                global_kv,
+                global_indices,
+                self.fmha_impl.scale,
+                fused[swa_offset:].unsqueeze(1),
+                swa_indices,
+            )
+            return self._apply_output_bmm(out, layer_id)
         kv = fused.unsqueeze(1)
         outputs = []
         for begin in range(0, local_ids.numel(), 128):

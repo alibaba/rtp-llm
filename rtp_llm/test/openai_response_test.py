@@ -561,6 +561,7 @@ class OpenaiResponseTest(IsolatedAsyncioTestCase):
                     request, input_ids=[1], renderer=renderer
                 )
                 self.assertEqual(config.return_logprobs, compact)
+                self.assertFalse(config.logprobs_include_reasoning)
                 self.assertEqual(config.top_logprobs, 3 if compact else 0)
                 self.assertEqual(config.return_all_probs, legacy)
 
@@ -3792,13 +3793,19 @@ class GlmLoopEndpointInputTest(IsolatedAsyncioTestCase):
 
 
 class GlmLoopToolRendererTest(IsolatedAsyncioTestCase):
-    def _make_endpoint(self, checkpoint, multimodal=False, token_text=None):
-        from unittest.mock import Mock
+    def _make_endpoint(
+        self, checkpoint, multimodal=False, token_text=None, native_text=False
+    ):
+        from unittest.mock import MagicMock, Mock
 
         token_text = token_text or {}
-        tokenizer = Mock(
+        tokenizer = MagicMock(
             eos_token_id=0,
-            chat_template="{{ messages[-1].content }}<think>",
+            chat_template=(
+                "{{ messages[-1].content }}{% if add_generation_prompt %}"
+                + ("<|assistant|><think>" if multimodal or native_text else "<think>")
+                + "{% endif %}"
+            ),
             special_tokens_map={},
         )
         tokenizer.encode.side_effect = lambda text, **_: [ord(char) for char in text]
@@ -3806,6 +3813,7 @@ class GlmLoopToolRendererTest(IsolatedAsyncioTestCase):
             token_text.get(token, chr(token)) for token in ids
         )
         tokenizer.convert_tokens_to_ids.return_value = None
+        tokenizer.__len__.return_value = 160000
 
         model_config = ModelConfig()
         model_config.model_type = "glm_5"
@@ -3881,6 +3889,287 @@ class GlmLoopToolRendererTest(IsolatedAsyncioTestCase):
         self.assertEqual(
             parser.parse_stream_chunk("check the tool</think>ready"),
             ("check the tool", "ready"),
+        )
+
+    def test_native_thinking_follows_the_generation_prompt(self):
+        endpoint = self._make_endpoint(True, multimodal=True)
+        renderer = endpoint.chat_renderer
+        for kwargs in (
+            {},
+            {"enable_thinking": False},
+            {"chat_template_kwargs": {"enable_thinking": False}},
+        ):
+            with self.subTest(kwargs=kwargs):
+                request = ChatCompletionRequest(
+                    messages=[ChatMessage(role=RoleEnum.user, content="question")],
+                    **kwargs,
+                )
+                inputs = endpoint.render_chat(request)
+                config = endpoint._extract_generation_config(request, inputs.input_ids)
+                self.assertTrue(inputs.rendered_prompt.endswith("<think>"))
+                self.assertEqual(config.thinking_mode, ThinkingMode.ENABLED)
+                self.assertTrue(config.in_think_mode)
+                self.assertEqual(
+                    renderer._create_reasoning_parser(request).parse_non_stream(
+                        "notes</think>answer"
+                    ),
+                    ("notes", "answer"),
+                )
+        request.chat_template_kwargs = {"add_generation_prompt": False}
+        inputs = endpoint.render_chat(request)
+        self.assertEqual(inputs.rendered_prompt, "question")
+        self.assertEqual(
+            endpoint._extract_generation_config(request, inputs.input_ids).thinking_mode,
+            ThinkingMode.DISABLED,
+        )
+        self.assertIsNone(renderer._create_reasoning_parser(request))
+
+        request.chat_template_kwargs = {"add_generation_prompt": True}
+        request.extra_configs = GenerateConfig(
+            chat_template_kwargs={"add_generation_prompt": False}
+        )
+        inputs = endpoint.render_chat(request)
+        self.assertEqual(inputs.rendered_prompt, "question")
+        self.assertEqual(renderer.resolve_thinking_mode(request), ThinkingMode.DISABLED)
+
+        request.extra_configs = None
+        request.chat_template_kwargs = {"thinking_mode": "bogus"}
+        with self.assertRaisesRegex(ValueError, "thinking_mode must be one of"):
+            renderer.resolve_thinking_mode(request)
+
+    async def test_native_reasoning_and_model_split_for_both_chat_modes(self):
+        from unittest.mock import Mock, patch
+
+        chunks = ("notes", "</think>", "answer")
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                token_text = dict(enumerate(chunks, start=1024))
+                endpoint = self._make_endpoint(True, multimodal=True, token_text=token_text)
+                renderer = endpoint.chat_renderer
+                request = ChatCompletionRequest(
+                    model="request-model-alias",
+                    messages=[ChatMessage(role=RoleEnum.user, content="question")],
+                    chat_template_kwargs={"enable_thinking": False},
+                    stream=streaming,
+                )
+                rendered = endpoint.render_chat(request)
+                config = endpoint._extract_generation_config(request, rendered.input_ids)
+                outputs = (fake_output_generator if streaming else fake_output_generator_once)(
+                    list(token_text), 128, 0, len(rendered.input_ids)
+                )
+                choices = renderer.render_response_stream(outputs, request, config)
+                with patch.object(renderer, "generate_choice", return_value=choices):
+                    response = endpoint.chat_completion(1, request, Mock(headers={}))
+                events = [event async for event in response]
+                self.assertTrue(events)
+                self.assertTrue(all(event.model == request.model for event in events))
+                if streaming:
+                    message = merge_stream_responses(events).choices[0].delta
+                else:
+                    result = await response.gen_complete_response_once()
+                    self.assertEqual(result.model, request.model)
+                    message = result.choices[0].message
+                self.assertEqual(message.reasoning_content, "notes")
+                self.assertEqual(message.content, "answer")
+
+    async def test_native_initial_reasoning_for_partial_continuations(self):
+        endpoint = self._make_endpoint(True, multimodal=True)
+        renderer = endpoint.chat_renderer
+        for prefix, thinking in (
+            ("start of reasoning", True),
+            ("done</think>start of answer", False),
+            ("done<tool_call>weather", False),
+            ([{"type": "text", "text": "first"}, {"type": "text", "text": "second"}], True),
+        ):
+            with self.subTest(prefix=prefix):
+                request = ChatCompletionRequest.model_validate(
+                    {
+                        "messages": [
+                            {"role": "user", "content": "q"},
+                            {"role": "assistant", "content": prefix, "partial": True},
+                        ],
+                        "enable_thinking": False,
+                    }
+                )
+                expected = prefix if isinstance(prefix, str) else "firstsecond"
+                before = request.model_dump()
+                rendered = endpoint.render_chat(request)
+                self.assertEqual(
+                    rendered.rendered_prompt, "q<|assistant|><think>" + expected
+                )
+                self.assertEqual(request.model_dump(), before)
+                config = endpoint._extract_generation_config(request, rendered.input_ids)
+                self.assertEqual(config.in_think_mode, thinking)
+                state, = await renderer._create_status_list(1, request)
+                if thinking:
+                    self.assertEqual(
+                        state.reasoning_parser.parse_non_stream("more</think>answer"),
+                        ("more", "answer"),
+                    )
+                else:
+                    self.assertIsNone(renderer._create_reasoning_parser(request))
+
+    def test_native_user_template_keeps_generic_partial_handling(self):
+        endpoint = self._make_endpoint(True, multimodal=True)
+        request = ChatCompletionRequest.model_validate(
+            {
+                "user_template": "{{ messages|length }}",
+                "messages": [
+                    {"role": "user", "content": "question"},
+                    {"role": "assistant", "content": "PREFIX", "partial": True},
+                ],
+            }
+        )
+        self.assertEqual(endpoint.render_chat(request).rendered_prompt, "1PREFIX")
+
+    async def test_native_reasoning_before_tool_call_and_raw_logprobs(self):
+        pieces = ("checking", "</think>", "<tool_call>weather</tool_call>")
+        token_text = dict(enumerate(pieces, start=1024))
+        endpoint = self._make_endpoint(True, multimodal=True, token_text=token_text)
+        renderer = endpoint.chat_renderer
+        request = self._tool_request()
+        request.enable_thinking = False
+        inputs = endpoint.render_chat(request)
+        config = endpoint._extract_generation_config(request, inputs.input_ids)
+        outputs = fake_output_generator(list(token_text), 128, 0, len(inputs.input_ids))
+        stream = renderer.render_response_stream(outputs, request, config)
+        response = await endpoint._collect_complete_response(stream, None)
+        message = response.choices[0].message
+        self.assertEqual(message.reasoning_content, "checking")
+        self.assertEqual(message.tool_calls[0].function.name, "weather")
+        self.assertEqual(response.choices[0].finish_reason, FinisheReason.tool_calls)
+
+        request.tools = None
+        request.logprobs = True
+        config = endpoint._extract_generation_config(request, inputs.input_ids)
+        self.assertTrue(config.return_logprobs)
+        self.assertTrue(config.logprobs_include_reasoning)
+        self.assertTrue(config.in_think_mode)
+        state, = await renderer._create_status_list(1, request)
+        self.assertIs(type(state), custom_renderer.StreamStatus)
+
+        request.logprobs_mode = "default"
+        config = endpoint._extract_generation_config(request, inputs.input_ids)
+        self.assertFalse(config.return_logprobs)
+        self.assertFalse(config.logprobs_include_reasoning)
+
+    def test_text_only_formal_template_uses_native_reasoning_policy(self):
+        endpoint = self._make_endpoint(True, native_text=True)
+        renderer = endpoint.chat_renderer
+        request = ChatCompletionRequest(
+            messages=[ChatMessage(role=RoleEnum.user, content="question")],
+            enable_thinking=False,
+        )
+        inputs = endpoint.render_chat(request)
+        self.assertTrue(inputs.rendered_prompt.endswith("<|assistant|><think>"))
+        config = endpoint._extract_generation_config(request, inputs.input_ids)
+        self.assertEqual(config.thinking_mode, ThinkingMode.ENABLED)
+        request.logprobs = True
+        config = endpoint._extract_generation_config(request, inputs.input_ids)
+        self.assertTrue(config.logprobs_include_reasoning)
+        request.logprobs = None
+        request.messages.append(
+            ChatMessage(
+                role=RoleEnum.assistant, content="notes</think>prefix", partial=True
+            )
+        )
+        inputs = endpoint.render_chat(request)
+        self.assertTrue(inputs.rendered_prompt.endswith("<think>notes</think>prefix"))
+        config = endpoint._extract_generation_config(request, inputs.input_ids)
+        self.assertEqual(config.thinking_mode, ThinkingMode.DISABLED)
+
+    async def test_glm54_tool_start_ends_thinking_without_an_end_tag(self):
+        for multimodal in (False, True):
+            for streaming, pieces in (
+                (False, ("notes<tool_call>weather</tool_call>",)),
+                (True, ("notes<tool_", "call>weather", "</tool_call>")),
+            ):
+                with self.subTest(multimodal=multimodal, streaming=streaming):
+                    token_text = dict(enumerate(pieces, start=1024))
+                    endpoint = self._make_endpoint(
+                        True, multimodal, token_text=token_text, native_text=True
+                    )
+                    renderer = endpoint.chat_renderer
+                    request = self._tool_request()
+                    request.stream = streaming
+                    request.enable_thinking = False
+                    inputs = endpoint.render_chat(request)
+                    config = endpoint._extract_generation_config(
+                        request, inputs.input_ids
+                    )
+                    generator = (
+                        fake_output_generator if streaming else fake_output_generator_once
+                    )
+                    outputs = generator(list(token_text), 128, 0, len(inputs.input_ids))
+                    responses = renderer.render_response_stream(outputs, request, config)
+                    response = await endpoint._collect_complete_response(responses, None)
+                    message = response.choices[0].message
+                    self.assertEqual(message.reasoning_content, "notes")
+                    self.assertFalse(message.content)
+                    self.assertEqual(message.tool_calls[0].function.name, "weather")
+
+    async def test_glm54_incomplete_reasoning_marker_is_flushed_at_eof(self):
+        for suffix in ("<tool_", "</thi"):
+            with self.subTest(suffix=suffix):
+                token_text = {1024: "notes" + suffix}
+                endpoint = self._make_endpoint(True, multimodal=True, token_text=token_text)
+                renderer = endpoint.chat_renderer
+                request = ChatCompletionRequest(
+                    messages=[ChatMessage(role=RoleEnum.user, content="question")],
+                    stream=True,
+                )
+                config = endpoint._extract_generation_config(request)
+                outputs = fake_output_generator([1024], 128, 0, 4)
+                responses = renderer.render_response_stream(outputs, request, config)
+                result = await endpoint._collect_complete_response(responses, None)
+                self.assertEqual(result.choices[0].message.reasoning_content, "notes" + suffix)
+                self.assertFalse(result.choices[0].message.content)
+
+    def test_native_reasoning_grammar_for_tools_and_structured_answers(self):
+        from rtp_llm.config.response_format import ResponseFormat
+
+        endpoint = self._make_endpoint(True, multimodal=True)
+        request = self._tool_request()
+        request.thinking_budget = 1
+        for tools, choice, response_format, expected in (
+            (request.tools, "auto", None, ["</think>", "<tool_call>"]),
+            (request.tools, "none", None, "</think>"),
+            (request.tools, "auto", ResponseFormat(type="json_object"), "</think>"),
+            (None, "none", None, "</think>"),
+        ):
+            with self.subTest(choice=choice, response_format=response_format):
+                candidate = request.model_copy(
+                    update={
+                        "tools": tools,
+                        "tool_choice": choice,
+                        "response_format": response_format,
+                    }
+                )
+                inputs = endpoint.render_chat(candidate)
+                config = endpoint._extract_generation_config(candidate, inputs.input_ids)
+                reasoning_format = endpoint._reasoning_format_for_prompt(
+                    config, endpoint.chat_renderer, inputs.input_ids, request=candidate
+                )
+                self.assertEqual(config.max_thinking_tokens, 1)
+                self.assertEqual(reasoning_format.tag_end, expected)
+
+        hidden_grammar = request.model_copy(
+            update={"extra_configs": GenerateConfig(regex="[a-z]+")}
+        )
+        with self.assertRaisesRegex(
+            FtRuntimeException, "structured output must use top-level response_format"
+        ):
+            endpoint._extract_generation_config(hidden_grammar)
+
+    def test_native_tool_choice_none_keeps_tool_parser_disabled(self):
+        renderer = self._make_endpoint(True, multimodal=True).chat_renderer
+        request = self._tool_request()
+        request.tool_choice = "none"
+        self.assertIsNone(renderer._create_detector(request))
+        parser = renderer._create_reasoning_parser(request)
+        self.assertEqual(
+            parser.parse_non_stream("notes<tool_call>literal</tool_call>"),
+            ("notes", "<tool_call>literal</tool_call>"),
         )
 
     async def _stream_choices(self, chunks, stop_word, *, request=None, eos=False):

@@ -896,6 +896,33 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
         # need reshape for kernel weight
         processed_res = super()._postprocess(tensor, device, load_config)
         kernel_weight = processed_res[self.kernel.name]
+        if (
+            getattr(self.quant_config, "glm54_source_fp32_linear", False)
+            and self.scale is not None
+            and self.kernel.name not in (W.moe_w1, W.moe_w2)
+        ):
+            scales = processed_res[self.scale.name]
+            if (
+                kernel_weight.ndim != 2
+                or kernel_weight.dtype != torch.float8_e4m3fn
+                or scales.dtype != torch.float32
+                or scales.shape
+                != tuple(
+                    (size + self.group_size - 1) // self.group_size
+                    for size in kernel_weight.shape
+                )
+            ):
+                raise ValueError(
+                    f"GLM5.4 source-scale linear needs an E4M3 matrix and FP32 "
+                    f"block scales for {self.kernel.name}, got "
+                    f"{kernel_weight.shape} {kernel_weight.dtype} and "
+                    f"{scales.shape} {scales.dtype}"
+                )
+            # The loader already split the matching K/N block grids. Triton
+            # consumes them directly, before device swizzling/requantization.
+            processed_res[self.kernel.name] = kernel_weight.contiguous()
+            processed_res[self.scale.name] = scales.contiguous()
+            return processed_res
 
         # e8m0 not reshape, weight scale need be non contiguous
         # TODO: rm reshape all time

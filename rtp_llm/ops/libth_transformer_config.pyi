@@ -93,6 +93,10 @@ class AttentionConfigs:
     is_sparse: bool
     kv_cache_dtype: KvCacheDataType
     mla_fp8_power_of_two_scales: bool
+    mla_fp8_glm54_v32_scales: bool
+    mla_fp8_glm54_unit_scales: bool
+    mla_fp8_glm54_packed_sparse: bool
+    glm54_source_fp32_linear: bool
     kv_head_num: int
     kv_lora_rank: int
     max_seq_len: int

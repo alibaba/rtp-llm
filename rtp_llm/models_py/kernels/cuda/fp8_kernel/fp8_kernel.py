@@ -494,8 +494,58 @@ def quant_weight_ue8m0_packed(
 def requant_weight_ue8m0(
     weight: torch.Tensor,
     weight_scale_inv: torch.Tensor,
+    *,
+    row_chunk_size: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     weight_block_size = [128, 128]
+    n, k = weight.shape[-2:]
+    block = weight_block_size[0]
+    if row_chunk_size is not None:
+        if (
+            type(row_chunk_size) is not int
+            or row_chunk_size <= 0
+            or row_chunk_size % block
+        ):
+            raise ValueError(
+                "UE8M0 requantization chunks must be integer multiples of 128 rows"
+            )
+        if (
+            weight.is_cuda
+            and weight.dtype == fp8_dtype
+            and weight_scale_inv.dtype == torch.float32
+            and weight.is_contiguous()
+            and n > 0
+            and k > 0
+            and n % block == 0
+            and k % block == 0
+            and weight_scale_inv.shape == (*weight.shape[:-2], n // block, k // block)
+        ):
+            rows = weight.numel() // k
+            if rows > row_chunk_size:
+                # Both expert and chunk boundaries are aligned to quantization
+                # blocks, so flattening the stack preserves every block.
+                flat_weight = weight.reshape(rows, k)
+                flat_scale = weight_scale_inv.reshape(rows // block, k // block)
+                out_w = torch.empty_like(flat_weight)
+                out_s = torch.empty_like(flat_scale)
+                for start in range(0, rows, row_chunk_size):
+                    stop = min(start + row_chunk_size, rows)
+                    scale_rows = slice(start // block, stop // block)
+                    weight_dequant = block_quant_dequant(
+                        flat_weight[start:stop],
+                        flat_scale[scale_rows],
+                        weight_block_size,
+                        torch.bfloat16,
+                    )
+                    chunk_w, chunk_s = quant_weight_ue8m0(
+                        weight_dequant, weight_block_size
+                    )
+                    out_w[start:stop].copy_(chunk_w)
+                    out_s[scale_rows].copy_(chunk_s)
+                    del weight_dequant, chunk_w, chunk_s
+                return out_w.view_as(weight), _transform_scale_ue8m0(
+                    out_s.view_as(weight_scale_inv), mn=n
+                )
 
     weight_dequant = block_quant_dequant(
         weight,

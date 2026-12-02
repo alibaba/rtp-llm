@@ -8,7 +8,7 @@ from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_loader.model_weight_info import ModelWeights
 from rtp_llm.models_py.kernels.cuda.mtp_frontend import native, try_mtp_frontend
 from rtp_llm.models_py.model_desc.block_map import get_primary_attention_inputs
-from rtp_llm.models_py.model_desc.glm5 import Glm5ModelBase
+from rtp_llm.models_py.model_desc.glm5 import Glm54ResidualRMSNorm, Glm5ModelBase
 from rtp_llm.models_py.model_desc.module_base import GptModelBase
 from rtp_llm.models_py.modules import LinearFactory, RMSNorm, RMSResNorm
 from rtp_llm.models_py.modules.base.common.multimodal_embedding import (
@@ -91,7 +91,12 @@ class GenericMoeMTPModel(Glm5ModelBase):
         )
 
         self._initialize_decoder_layers()
-        self.norm = RMSResNorm(
+        residual_norm = (
+            Glm54ResidualRMSNorm
+            if getattr(model_config, "_glm_loop_checkpoint", False)
+            else RMSResNorm
+        )
+        self.norm = residual_norm(
             weights.global_weights[W.multi_tokens_predict_final_ln_gamma],
             eps=model_config.layernorm_eps,
         )

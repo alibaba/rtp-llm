@@ -132,7 +132,8 @@ def transform_fp8_mega_weights(
         s13 = torch.cat([w1_scale, w3_scale], dim=1).contiguous()
     del w1_fp8, w1_scale, w3_fp8, w3_scale
 
-    if s13.dtype == torch.float32 or w2_scale.dtype == torch.float32:
+    needs_requant = s13.dtype == torch.float32 or w2_scale.dtype == torch.float32
+    if needs_requant:
         if s13.dtype != torch.float32 or w2_scale.dtype != torch.float32:
             raise TypeError(
                 "mega_moe_fp8 requires both FP8 MoE scales to be raw "
@@ -145,23 +146,26 @@ def transform_fp8_mega_weights(
             "[GLM5 MegaMoE FP8] requantizing FP8 weights to UE8M0 scales: " "layer=%d",
             cfg.layer_id,
         )
-        w13_fp8, s13_int = requant_weight_ue8m0(w13_fp8, s13)
+        # Reuse bounded scratch across L1/L2. The prepared executor releases
+        # cached memory after the routed and shared weights are installed.
+        w13_fp8, s13_int = requant_weight_ue8m0(w13_fp8, s13, row_chunk_size=4096)
         del s13
-        torch.cuda.empty_cache()
-        w2_fp8, s2_int = requant_weight_ue8m0(w2_fp8.contiguous(), w2_scale)
+        w2_fp8, s2_int = requant_weight_ue8m0(
+            w2_fp8.contiguous(), w2_scale, row_chunk_size=4096
+        )
         del w2_scale
-        torch.cuda.empty_cache()
     else:
         s13_int = prepare_fp8_weight_scale_for_deepgemm(s13, 2 * inter, D, E)
         s2_int = prepare_fp8_weight_scale_for_deepgemm(w2_scale, D, inter, E)
         del s13, w2_scale
-    torch.cuda.empty_cache()
+        torch.cuda.empty_cache()
 
     (l1_w, l1_sf), (l2_w, l2_sf) = deep_gemm.transform_weights_for_mega_moe_fp8(
         (w13_fp8, s13_int),
         (w2_fp8.contiguous(), s2_int),
     )
     del w13_fp8, s13_int, w2_fp8, s2_int
-    torch.cuda.empty_cache()
+    if not needs_requant:
+        torch.cuda.empty_cache()
 
     return (l1_w, l1_sf), (l2_w, l2_sf)

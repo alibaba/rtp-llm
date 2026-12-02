@@ -3,6 +3,7 @@ import unittest
 import torch
 
 from rtp_llm.models_py.kernels.cuda.fp8_kernel import sgl_per_token_group_quant_fp8
+from rtp_llm.models_py.model_desc.glm5 import Glm54ResidualRMSNorm
 from rtp_llm.models_py.triton_kernels.common.activation import (
     silu_and_mul_per_token_group_fp8_quant_dense_packed_fwd,
 )
@@ -76,6 +77,110 @@ class Glm5FusedQuantTest(unittest.TestCase):
                             if dual:
                                 torch.testing.assert_close(result[0], normed)
                             self.check_quant(result[-2], result[-1], normed, packed)
+
+    def test_glm54_rounds_residual_before_fused_and_fallback_norm(self):
+        for width in (6144, 12288):
+            # BF16 halfway values make the retained FP32 sum observably different.
+            hidden = torch.tensor(
+                [0.00390625, 0.001953125, 0.0009765625, -0.001953125],
+                device="cuda",
+                dtype=torch.bfloat16,
+            ).repeat(3, width // 4)
+            residual = torch.tensor(
+                [1.0, -0.5, 0.25, -0.5], device="cuda", dtype=torch.bfloat16
+            ).repeat(3, width // 4)
+            weight = torch.ones(width, device="cuda", dtype=torch.bfloat16)
+            summed = residual.float() + hidden.float()
+            rounded = summed.bfloat16()
+            rounded_float = rounded.float()
+            expected = (
+                rounded_float
+                * torch.rsqrt(rounded_float.square().mean(-1, keepdim=True) + 1e-6)
+            ).bfloat16()
+
+            norm_input, norm_residual = hidden.clone(), residual.clone()
+            norm, written = Glm54ResidualRMSNorm(weight)(norm_input, norm_residual)
+            self.assertIs(norm, norm_input)
+            self.assertIs(written, norm_residual)
+            torch.testing.assert_close(norm, expected, atol=0, rtol=0)
+            torch.testing.assert_close(written, rounded, atol=0, rtol=0)
+
+            for packed in (False, True):
+                with self.subTest(width=width, packed=packed):
+                    for function in (
+                        fused_add_rmsnorm_fp8_quant,
+                        fused_add_rmsnorm_fp8_quant_with_bf16_output,
+                    ):
+                        working = residual.clone()
+                        result = function(
+                            hidden, working, weight,
+                            scale_ue8m0=packed, round_residual=True,
+                        )
+                        torch.testing.assert_close(working, rounded, atol=0, rtol=0)
+                        if len(result) == 3:
+                            torch.testing.assert_close(result[0], expected, atol=0, rtol=0)
+                        self.check_quant(result[-2], result[-1], expected, packed)
+
+            if width == 6144:
+                legacy, _, _ = fused_add_rmsnorm_fp8_quant_with_bf16_output(
+                    hidden, residual.clone(), weight
+                )
+                self.assertFalse(torch.equal(legacy, expected))
+
+    def test_glm54_rounded_norm_replays_with_updated_cuda_graph_inputs(self):
+        width = 6144
+        norm_input = torch.zeros(1, width, device="cuda", dtype=torch.bfloat16)
+        norm_residual = torch.zeros_like(norm_input)
+        quant_input = torch.zeros_like(norm_input)
+        quant_residual = torch.zeros_like(norm_residual)
+        weight = torch.ones_like(norm_input[0])
+        norm = Glm54ResidualRMSNorm(weight)
+
+        def run():
+            norm(norm_input, norm_residual)
+            return fused_add_rmsnorm_fp8_quant_with_bf16_output(
+                quant_input, quant_residual, weight,
+                scale_ue8m0=True, round_residual=True,
+            )
+
+        warmup = torch.cuda.Stream()
+        warmup.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(warmup):
+            run()
+        torch.cuda.current_stream().wait_stream(warmup)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = run()
+        hidden_ptr, residual_ptr = norm_input.data_ptr(), norm_residual.data_ptr()
+
+        for scale in (1, -2):
+            hidden = torch.tensor(
+                [0.00390625, 0.001953125, 0.0009765625, -0.001953125],
+                device="cuda",
+                dtype=torch.bfloat16,
+            ).repeat(1, width // 4) * scale
+            residual = torch.tensor(
+                [1.0, -0.5, 0.25, -0.5], device="cuda", dtype=torch.bfloat16
+            ).repeat(1, width // 4) * scale
+            norm_input.copy_(hidden)
+            quant_input.copy_(hidden)
+            norm_residual.copy_(residual)
+            quant_residual.copy_(residual)
+            expected_residual = (hidden.float() + residual.float()).bfloat16()
+            summed = expected_residual.float()
+            expected = (
+                summed * torch.rsqrt(summed.square().mean(-1, keepdim=True) + 1e-6)
+            ).bfloat16()
+
+            graph.replay()
+
+            self.assertEqual(norm_input.data_ptr(), hidden_ptr)
+            self.assertEqual(norm_residual.data_ptr(), residual_ptr)
+            torch.testing.assert_close(norm_input, expected, atol=0, rtol=0)
+            torch.testing.assert_close(norm_residual, expected_residual, atol=0, rtol=0)
+            torch.testing.assert_close(quant_residual, expected_residual, atol=0, rtol=0)
+            torch.testing.assert_close(result[0], expected, atol=0, rtol=0)
+            self.check_quant(result[1], result[2], expected, True)
 
     def test_strided_norm_quant(self):
         torch.manual_seed(19)

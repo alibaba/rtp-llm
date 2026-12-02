@@ -1469,6 +1469,24 @@ TEST(PlannerGroupD, SparseMlaFp8RequiresMatchingAdvertisedStorageFormat) {
     ASSERT_TRUE(decodeP2PShardLayout(advertised_prefill, RoleType::PREFILL, legacy_prefill));
     EXPECT_EQ(legacy_prefill.group(kFullTag).storage_format_version, 0u);
     reject(legacy_prefill, decode);
+
+    // Versions 2, 3, and 4 share the same page geometry, but the scale and
+    // attention semantics are part of the contract.
+    // Source-scale linear math also isolates caches at a fixed row width.
+    for (const auto& [src_version, dst_version] :
+         {std::pair{2u, 3u}, std::pair{3u, 2u}, std::pair{4u, 2u}, std::pair{4u, 260u}, std::pair{260u, 4u}}) {
+        prefill.groups.at(kFullTag).storage_format_version = src_version;
+        decode.groups.at(kFullTag).storage_format_version  = dst_version;
+        P2PShardLayoutPB advertised;
+        encodeP2PShardLayout(prefill, &advertised);
+        ShardLayout remote;
+        ASSERT_TRUE(decodeP2PShardLayout(advertised, RoleType::PREFILL, remote));
+        EXPECT_EQ(remote.group(kFullTag).storage_format_version, src_version);
+        reject(remote, decode);
+
+        decode.groups.at(kFullTag).storage_format_version = src_version;
+        EXPECT_TRUE(KVCacheTransferPlanner::plan(remote, decode, {kFullTag}).ok());
+    }
 }
 
 TEST(PlannerGroupD, RejectsFullGroupsCoveringMultipleCacheKeys) {

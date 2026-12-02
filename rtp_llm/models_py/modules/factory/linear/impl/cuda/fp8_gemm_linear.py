@@ -36,7 +36,7 @@ class CudaFp8GEMMLinear(LinearBase):
             return False
         method = quant_config.get_method()
         if method == "FP8_PER_BLOCK":
-            return True
+            return not getattr(quant_config, "glm54_source_fp32_linear", False)
         # MODELOPT_FP4 hybrid: attention/non-MoE atomic weights are stored as FP8
         # per-block; FP4-only weights have weight_scale_2/input_scale set, so they
         # still go to the FP4 dispatch path.

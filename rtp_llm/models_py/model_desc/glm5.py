@@ -85,6 +85,40 @@ except ImportError:
     fused_add_rmsnorm_fp8_quant_with_bf16_output = None
 
 
+class Glm54ResidualRMSNorm(RMSResNorm):
+    """Normalize the rounded residual sum used by the GLM5.4 checkpoint."""
+
+    def forward(
+        self, hidden_states: torch.Tensor, residual: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if hidden_states.numel() == 0:
+            return hidden_states, residual
+        residual.add_(hidden_states)
+        if (
+            hidden_states.is_cuda
+            and torch.version.cuda is not None
+            and hidden_states.dim() == 2
+        ):
+            import flashinfer
+
+            flashinfer.norm.rmsnorm(
+                residual,
+                self.weight.data,
+                eps=self.variance_epsilon,
+                out=hidden_states,
+            )
+        else:
+            hidden_states.copy_(
+                F.rms_norm(
+                    residual,
+                    (residual.shape[-1],),
+                    self.weight.data,
+                    self.variance_epsilon,
+                )
+            )
+        return hidden_states, residual
+
+
 class Glm5LoopDampGate(nn.Module):
     """Apply one learned, scalar-per-token residual update after a loop pass."""
 
@@ -439,11 +473,15 @@ class Glm5MoeDecoderLayer(nn.Module):
                 hw_kernel_config=hw_kernel_config,
             )
 
-        # 使用 RMSResNorm 来 fuse residual add 和 layernorm
-        self.input_layernorm = RMSResNorm(
+        residual_norm = (
+            Glm54ResidualRMSNorm
+            if getattr(config, "_glm_loop_checkpoint", False)
+            else RMSResNorm
+        )
+        self.input_layernorm = residual_norm(
             weights[W.pre_ln_gamma], eps=config.layernorm_eps
         )
-        self.post_attention_layernorm = RMSResNorm(
+        self.post_attention_layernorm = residual_norm(
             weights[W.post_ln_gamma], eps=config.layernorm_eps
         )
         self.cmp = (
@@ -598,6 +636,9 @@ class Glm5MoeDecoderLayer(nn.Module):
                 self.post_attention_layernorm.variance_epsilon,
                 group_size=128,
                 scale_ue8m0=self.mlp.up_proj.scale_ue8m0,
+                round_residual=isinstance(
+                    self.post_attention_layernorm, Glm54ResidualRMSNorm
+                ),
             )
             hidden_states = self.mlp(hidden_states, x_fp8=fp8_hs, x_scale=scale)
         # MoE: keep BF16 for routing/routed experts and FP8 for the shared expert.
@@ -609,6 +650,9 @@ class Glm5MoeDecoderLayer(nn.Module):
                 self.post_attention_layernorm.variance_epsilon,
                 group_size=128,
                 scale_ue8m0=self.mlp.shared_expert.up_proj.scale_ue8m0,
+                round_residual=isinstance(
+                    self.post_attention_layernorm, Glm54ResidualRMSNorm
+                ),
             )
             hidden_states = self.mlp(bf16_hs, x_fp8=fp8_hs, x_scale=scale)
         # Fallback: use the standard norm path and let MLP/MoE prepare its inputs.
@@ -724,6 +768,7 @@ class Glm5MoeDecoderLayer(nn.Module):
                 self.input_layernorm.variance_epsilon,
                 group_size=128,
                 scale_ue8m0=self._fuse_input_scale_ue8m0,
+                round_residual=isinstance(self.input_layernorm, Glm54ResidualRMSNorm),
             )
             quantized_input = {"x_fp8": fp8_hs, "x_scale": scale}
         else:
@@ -1242,7 +1287,12 @@ class Glm5MoeModel(Glm5ModelBase):
                     Glm5LoopDampGate(norm, proj, model_config.layernorm_eps)
                     for norm, proj in zip(loop_norm, loop_projection)
                 )
-        self.norm = RMSResNorm(
+        residual_norm = (
+            Glm54ResidualRMSNorm
+            if getattr(model_config, "_glm_loop_checkpoint", False)
+            else RMSResNorm
+        )
+        self.norm = residual_norm(
             weights.get_global_weight(W.final_ln_gamma), eps=model_config.layernorm_eps
         )
         self.multimodal_embedding_injector = (

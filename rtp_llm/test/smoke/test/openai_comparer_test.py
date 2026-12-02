@@ -226,6 +226,38 @@ class OpenaiComparerTest(unittest.TestCase):
                     ):
                         self.comparer.compare_result(expected, self._parse(payload))
 
+    def test_health_checks_video_tokens_independently_of_image_tokens(self):
+        expected = self._parse(self.golden)
+        self.comparer.qr_info["compare_config"] = {
+            "skip_usage": True,
+            "output_health_check": {
+                "expected_image_tokens": 0,
+                "expected_video_tokens": 24,
+            },
+        }
+        payload = copy.deepcopy(self.golden)
+        details = {"image_tokens": 24}
+        payload["usage"]["prompt_tokens_details"] = details
+        with self.assertRaisesRegex(SmokeException, "health video token count"):
+            self.comparer.compare_result(expected, self._parse(payload))
+
+        details.clear()
+        details["video_tokens"] = 24
+        self.comparer.compare_result(expected, self._parse(payload))
+
+    def test_checks_exact_completion_tokens_with_other_usage_checks_disabled(self):
+        expected = self._parse(self.golden)
+        self.comparer.qr_info["compare_config"] = {
+            "skip_usage": True,
+            "output_health_check": {"expected_completion_tokens": 8},
+        }
+        payload = copy.deepcopy(self.golden)
+        payload["usage"]["completion_tokens"] = 8
+        self.comparer.compare_result(expected, self._parse(payload))
+        payload["usage"]["completion_tokens"] = 7
+        with self.assertRaisesRegex(SmokeException, "health completion token count"):
+            self.comparer.compare_result(expected, self._parse(payload))
+
 
 class TaskInfoCheckpointPathTest(unittest.TestCase):
     def test_resolves_exact_environment_placeholder(self):

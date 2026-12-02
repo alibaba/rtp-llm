@@ -9,16 +9,22 @@ import torch
 from safetensors.torch import save_file
 
 from rtp_llm.config.kv_cache_config import KVCacheConfig
+from rtp_llm.config.quant_config import Fp8BlockWiseQuantConfig
+from rtp_llm.model_loader.attn_weight import MlaConfig
 from rtp_llm.model_factory_register import ModelDict
 from rtp_llm.model_loader.model_weight_info import ModelWeightInfo
+from rtp_llm.model_loader.per_block_fp8_quant_weight import PerBlockFp8Weight
 from rtp_llm.model_loader.tensor_source import DatabaseTensorSource
-from rtp_llm.model_loader.weight_module import AtomicWeight
+from rtp_llm.model_loader.weight_module import AtomicWeight, CompositeWeight
 from rtp_llm.models.deepseek_v2 import DeepSeekV2Weight
 from rtp_llm.models.glm5 import (
     Glm5,
     Glm5Mtp,
     Glm5MtpWeight,
     Glm5Weight,
+    Glm54Fp8KvBWeight,
+    Glm54KvBAtomicWeight,
+    _uses_glm54_fp8_kv_b,
 )
 from rtp_llm.ops import HWKernelConfig, ParallelismConfig
 from rtp_llm.utils.database import CkptDatabase
@@ -110,6 +116,122 @@ def _loop_text():
         "mlp_layer_types": ["dense"] * 3 + ["sparse"] * 75,
         "rope_scaling": {"rope_type": "default", "mrope_section": [8, 12, 12]},
     }
+
+
+class Glm54AbsorbedKvBWeightTest(TestCase):
+    def test_source_fp32_projection_bypasses_device_repacking_and_derives_kv(self):
+        quant = Fp8BlockWiseQuantConfig(is_quanted=True)
+        quant.glm54_source_fp32_linear = True
+        attn = MlaConfig(
+            head_num=2, nope_head_dim=192, v_head_dim=256,
+            kv_lora_rank=512, use_mla=True,
+        )
+        config = SimpleNamespace(
+            _glm_loop_checkpoint=True, quant_config=quant, attn_config=attn
+        )
+        self.assertTrue(_uses_glm54_fp8_kv_b(config, 1))
+        with self.assertRaisesRegex(ValueError, "aligned TP"):
+            _uses_glm54_fp8_kv_b(config, 2)
+
+        descriptor = Glm54KvBAtomicWeight(
+            W.mla_kv_b_w,
+            [CkptWeightInfo("model.layers.{i}.self_attn.kv_b_proj.weight")],
+            config=attn,
+        )
+        projection = descriptor.create(descriptor, quant)
+        values = (torch.arange(896 * 512).reshape(896, 512) % 13 - 6)
+        weight = values.to(torch.float8_e4m3fn)
+        scales = torch.arange(1, 29, dtype=torch.float32).reshape(7, 4) / 237
+        with (
+            patch.object(
+                CompositeWeight,
+                "_postprocess",
+                return_value={W.mla_kv_b_w: weight, W.mla_kv_b_s: scales},
+            ),
+            patch(
+                "rtp_llm.models_py.kernels.cuda.deepgemm_wrapper.is_deep_gemm_e8m0_used",
+                side_effect=AssertionError("source scales must bypass DeepGEMM layout"),
+            ),
+        ):
+            output = projection._postprocess(
+                {}, "cpu", SimpleNamespace(compute_dtype=torch.bfloat16)
+            )
+        self.assertIs(output[W.mla_kv_b_w], weight)
+        self.assertIs(output[W.mla_kv_b_s], scales)
+        reference = (
+            values.float().reshape(7, 128, 4, 128) * scales[:, None, :, None]
+        ).reshape(2, 448, 512).bfloat16()
+        torch.testing.assert_close(output[W.mla_kc], reference[:, :192], atol=0, rtol=0)
+        torch.testing.assert_close(
+            output[W.mla_vc], reference[:, 192:].transpose(1, 2), atol=0, rtol=0
+        )
+
+    def test_gates_postprocessed_projection_to_aligned_formal_fp8(self):
+        quant = Fp8BlockWiseQuantConfig(is_quanted=True)
+        config = SimpleNamespace(
+            _glm_loop_checkpoint=True,
+            quant_config=quant,
+            attn_config=MlaConfig(
+                head_num=64, nope_head_dim=192, v_head_dim=256,
+                kv_lora_rank=512, use_mla=True,
+            ),
+        )
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch(
+                "rtp_llm.models_py.kernels.cuda.deepgemm_wrapper.is_deep_gemm_e8m0_used",
+                return_value=True,
+            ),
+        ):
+            for tp in (1, 4, 8, 32):
+                self.assertTrue(_uses_glm54_fp8_kv_b(config, tp))
+            self.assertFalse(_uses_glm54_fp8_kv_b(config, 64))
+            config._glm_loop_checkpoint = False
+            self.assertFalse(_uses_glm54_fp8_kv_b(config, 1))
+            config._glm_loop_checkpoint = True
+            config.quant_config = Fp8BlockWiseQuantConfig(is_quanted=False)
+            self.assertFalse(_uses_glm54_fp8_kv_b(config, 1))
+
+    def test_absorbs_local_head_weights_from_already_packed_final_projection(self):
+        quant = Fp8BlockWiseQuantConfig(is_quanted=True)
+        descriptor = Glm54KvBAtomicWeight(
+            W.mla_kv_b_w,
+            [CkptWeightInfo("model.layers.{i}.self_attn.kv_b_proj.weight")],
+            config=MlaConfig(
+                head_num=8, nope_head_dim=192, v_head_dim=256,
+                kv_lora_rank=512, use_mla=True,
+            ),
+        )
+        projection = descriptor.create(descriptor, quant)
+        self.assertIsInstance(projection, Glm54Fp8KvBWeight)
+        # One local shard contains two heads. K/V splits cross scale tiles,
+        # and the singleton packed scale axis has DeepGEMM's non-unit stride.
+        heads, head_width, cols = 2, 448, 512
+        row_count = heads * head_width
+        values = (torch.arange(row_count * cols).reshape(row_count, cols) % 13 - 6)
+        w_fp8 = values.to(torch.float8_e4m3fn)
+        exp = torch.arange(28, dtype=torch.int32).reshape(7, 4) % 12 + 116
+        packed_tiles = (
+            exp[:, 0] | (exp[:, 1] << 8) | (exp[:, 2] << 16) | (exp[:, 3] << 24)
+        )
+        # Transposing the entire [1, N] storage records stride N on the last axis.
+        packed = packed_tiles.repeat_interleave(128)[None].T
+        self.assertEqual(packed.stride(), (1, row_count))
+        with patch.object(
+            PerBlockFp8Weight,
+            "_postprocess",
+            return_value={W.mla_kv_b_w: w_fp8, W.mla_kv_b_s: packed},
+        ):
+            output = projection._postprocess(
+                {}, "cpu", SimpleNamespace(compute_dtype=torch.bfloat16)
+            )
+        self.assertIs(output[W.mla_kv_b_w], w_fp8)
+        self.assertIs(output[W.mla_kv_b_s], packed)
+        reference = values.float().reshape(7, 128, 4, 128)
+        reference = (reference * torch.exp2(exp.float() - 127)[:, None, :, None])
+        reference = reference.reshape(heads, head_width, cols).bfloat16()
+        self.assertTrue(torch.equal(output[W.mla_kc], reference[:, :192]))
+        self.assertTrue(torch.equal(output[W.mla_vc], reference[:, 192:].transpose(1, 2)))
 
 
 class GlmLoopCheckpointTest(TestCase):

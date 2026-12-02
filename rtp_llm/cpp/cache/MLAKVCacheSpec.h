@@ -47,11 +47,31 @@ struct MLAKVCacheSpec: public KVCacheSpec {
         spec->nope_per_token  = no_pe;
         spec->rope_per_token  = rope;
         spec->elems_per_token = is_fp8 ? no_pe + no_pe / 128 * 4 + rope * 2 : no_pe + rope;
-        if (is_fp8 && attn.mla_fp8_power_of_two_scales) {
+        if (is_fp8 && attn.mla_fp8_glm54_packed_sparse) {
+            RTP_LLM_CHECK_WITH_INFO(spec->dtype_ == DataType::TYPE_FP8_E4M3 && attn.use_mla
+                                        && attn.is_sparse && !attn.use_sparse_gqa_fmha && no_pe == 512 && rope == 64
+                                        && !attn.mla_fp8_power_of_two_scales && !attn.mla_fp8_glm54_v32_scales
+                                        && !attn.mla_fp8_glm54_unit_scales,
+                                    "GLM5.4 packed sparse MLA requires E4M3, 512+64 dimensions, and FP32 tile scales");
+            // The 656-byte V3.2 row is unchanged. The packed sparse reader
+            // changes attention arithmetic and therefore the cache contract.
+            spec->storage_format_version = 4;
+        } else if (is_fp8 && attn.mla_fp8_glm54_unit_scales) {
+            // The V3.2 row keeps FP32 ones and stores the FP8-rounded RoPE in BF16.
+            spec->storage_format_version = 3;
+        } else if (is_fp8 && attn.mla_fp8_glm54_v32_scales) {
+            // Version 2 uses GLM5.4's V3.2 reader and arbitrary FP32 tile scales.
+            spec->storage_format_version = 2;
+        } else if (is_fp8 && attn.mla_fp8_power_of_two_scales) {
             // Version 1 packs E4M3 values quantized using power-of-two FP32 scales.
             spec->storage_format_version = 1;
         }
 
+        // The payload layout is unchanged by the linear backend, but
+        // activations feeding future cache rows have different arithmetic.
+        if (attn.glm54_source_fp32_linear) {
+            spec->storage_format_version |= 1u << 8;
+        }
         return spec;
     }
 

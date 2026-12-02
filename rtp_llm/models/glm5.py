@@ -8,12 +8,24 @@ import torch
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.quant_config import Fp8BlockWiseQuantConfig
 from rtp_llm.model_factory_register import register_model
+from rtp_llm.model_loader.attn_weight import MlaAttnAtomicWeight
 from rtp_llm.model_loader.model_weight_info import ModelWeightInfo
-from rtp_llm.model_loader.per_block_fp8_quant_weight import PerBlockFp8Weight
+from rtp_llm.model_loader.per_block_fp8_quant_weight import (
+    PerBlockFp8Weight,
+    _unpack_ue8m0_scale_bytes,
+)
 from rtp_llm.model_loader.weight_module import AtomicWeight, WeightModule
 from rtp_llm.models.deepseek_v2 import DeepSeekV2, DeepSeekV2Weight
 from rtp_llm.utils.dsa_indexing import dsa_layer_has_indexer
-from rtp_llm.utils.model_weight import CkptWeightInfo, W, identity, transpose, zeros
+from rtp_llm.utils.model_weight import (
+    CkptWeightInfo,
+    W,
+    identity,
+    transpose,
+    transpose_slice_k,
+    transpose_slice_v,
+    zeros,
+)
 
 
 def dequantize_indexer_key(tensors, block_size):
@@ -36,6 +48,100 @@ class Bf16IndexerKeyWeight(AtomicWeight):
     def _load_raw_tensor(self, tensor_source, layer_id, device, load_config):
         weights = super()._load_raw_tensor(tensor_source, layer_id, device, load_config)
         return {self.name: weights[self.name].to(torch.bfloat16)}
+
+
+def _uses_glm54_fp8_kv_b(config, tp_size):
+    quant = getattr(config, "quant_config", None)
+    if not (
+        getattr(config, "_glm_loop_checkpoint", False)
+        and type(quant) is Fp8BlockWiseQuantConfig
+        and quant.is_quanted()
+        and quant.group_size() == 128
+        and quant.scale_fmt in (None, "float32")
+    ):
+        return False
+    attn = config.attn_config
+    head_width = attn.nope_head_dim + attn.v_head_dim
+    # The final FP8 pair is split along N. A supported absorbed shard must
+    # contain complete original 128-row scale tiles.
+    use_source_scales = getattr(quant, "glm54_source_fp32_linear", False)
+    aligned = (
+        attn.use_mla
+        and tp_size > 0
+        and attn.head_num % tp_size == 0
+        and (attn.head_num // tp_size) * head_width % 128 == 0
+        and attn.kv_lora_rank % 128 == 0
+    )
+    if use_source_scales:
+        if not aligned:
+            raise ValueError("GLM5.4 source-scale KV-B requires aligned TP block boundaries")
+        return True
+    if not aligned or not torch.cuda.is_available():
+        return False
+
+    from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import (
+        is_deep_gemm_e8m0_used,
+    )
+
+    return is_deep_gemm_e8m0_used()
+
+
+class Glm54Fp8KvBWeight(PerBlockFp8Weight):
+    @classmethod
+    def support(cls, quant_config, src_weight_info):
+        # Selected by Glm5Weight rather than by the generic quant registry.
+        return False
+
+    def _postprocess(self, tensor, device, load_config):
+        from rtp_llm.models_py.kernels.cuda.fp8_kernel.fp8_kernel import (
+            block_quant_dequant,
+        )
+
+        result = super()._postprocess(tensor, device, load_config)
+        weight = result[W.mla_kv_b_w]
+        scales = result[W.mla_kv_b_s]
+        config = self.kernel.config
+        head_width = config.nope_head_dim + config.v_head_dim
+        rows, cols = weight.shape
+        source_fp32 = getattr(
+            getattr(self, "quant_config", None), "glm54_source_fp32_linear", False
+        )
+        scale_shape = (
+            (rows // 128, (cols + 127) // 128)
+            if source_fp32
+            else (rows, (cols + 511) // 512)
+        )
+        if (
+            weight.dtype != torch.float8_e4m3fn
+            or scales.dtype != (torch.float32 if source_fp32 else torch.int32)
+            or scales.shape != scale_shape
+            or rows % head_width
+            or rows % 128
+            or cols != config.kv_lora_rank
+        ):
+            raise ValueError(
+                "GLM5.4 absorbed MLA requires aligned, postprocessed KV-B FP8 "
+                f"weights and matching scales, got {weight.shape} {weight.dtype} "
+                f"and {scales.shape} {scales.dtype}"
+            )
+        block_scales = scales
+        if not source_fp32:
+            # Packed UE8M0 repeats every tile's scales over its 128 rows.
+            exponents = _unpack_ue8m0_scale_bytes(scales[::128], cols, 128)
+            block_scales = exponents.to(torch.uint8).view(torch.float8_e8m0fnu).float()
+        dense = block_quant_dequant(
+            weight, block_scales, [128, 128], load_config.compute_dtype
+        )
+        args = (rows // head_width, config.nope_head_dim, config.v_head_dim, cols)
+        result[W.mla_kc] = transpose_slice_k([dense], *args)
+        result[W.mla_vc] = transpose_slice_v([dense], *args)
+        return result
+
+
+class Glm54KvBAtomicWeight(MlaAttnAtomicWeight):
+    @classmethod
+    def create(cls, weight_info, quant_config=None):
+        return Glm54Fp8KvBWeight(weight_info, quant_config, name=weight_info.name)
 
 
 _GLM_LOOP_TARGET_ARCHS = (
@@ -306,6 +412,24 @@ class Glm5Weight(DeepSeekV2Weight):
 
     def _get_hf_layer_weight_info(self, layer_id):
         weights = super()._get_hf_layer_weight_info(layer_id)
+        if _uses_glm54_fp8_kv_b(self.model_config, self.tp_size):
+            # Load the projection once. Its postprocess adds the local
+            # absorbed K/V from the representation used by its backend.
+            kv_b = next(weight for weight in weights if weight.name == W.mla_kv_b_w)
+            weights = [
+                weight
+                for weight in weights
+                if weight.name not in (W.mla_kv_b_w, W.mla_kc, W.mla_vc)
+            ]
+            weights.append(
+                Glm54KvBAtomicWeight(
+                    kv_b.name,
+                    kv_b.weights,
+                    kv_b.process_fun,
+                    data_type=kv_b.data_type,
+                    config=kv_b.config,
+                )
+            )
         if dsa_layer_has_indexer(self.model_config, layer_id):
             if (
                 self.model_config.indexer_types
@@ -346,6 +470,19 @@ class Glm5Weight(DeepSeekV2Weight):
 
 
 class Glm5(DeepSeekV2):
+    def _resident_fingerprint(self):
+        identity = super()._resident_fingerprint()
+        if _uses_glm54_fp8_kv_b(
+            self.model_config, self.parallelism_config.get_attn_tp_size()
+        ):
+            source_fp32 = getattr(
+                self.model_config.quant_config, "glm54_source_fp32_linear", False
+            )
+            identity["glm54_absorbed_kv_b"] = (
+                "source_fp32_v1" if source_fp32 else "postprocessed_ue8m0_v1"
+            )
+        return identity
+
     @classmethod
     def _from_hf(cls, config: ModelConfig, ckpt_path: str):
         root, architecture = _read_glm5_checkpoint_config(ckpt_path)

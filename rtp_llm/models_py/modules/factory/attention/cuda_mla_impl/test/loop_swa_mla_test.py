@@ -1,3 +1,4 @@
+import platform
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -194,6 +195,12 @@ class LoopSwaNativeTest(unittest.TestCase):
             )
 
     def test_prefill_quantizes_once_and_publishes_identical_resident_rows(self):
+        self._check_prefill_quantizes_once_and_publishes_identical_resident_rows(unit_fp8_scales=False)
+
+    def test_prefill_quantizes_once_and_publishes_identical_resident_rows_unit_fp8(self):
+        self._check_prefill_quantizes_once_and_publishes_identical_resident_rows(unit_fp8_scales=True)
+
+    def _check_prefill_quantizes_once_and_publishes_identical_resident_rows(self, *, unit_fp8_scales):
         from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.flashmla_sparse_impl import (
             SparseMlaImpl,
         )
@@ -209,7 +216,9 @@ class LoopSwaNativeTest(unittest.TestCase):
             qo_indptr_d=i32([0, tokens], "cuda"),
             kvlen_d=i32([tokens], "cuda"),
         )
-        writer = MlaKVCacheWriteOp(KvCacheDataType.FP8)
+        writer = MlaKVCacheWriteOp(
+            KvCacheDataType.FP8, unit_fp8_scales=unit_fp8_scales
+        )
         impl = object.__new__(SparseMlaImpl)
         impl.__dict__.update(
             fmha_params=params,
@@ -242,6 +251,19 @@ class LoopSwaNativeTest(unittest.TestCase):
         torch.testing.assert_close(
             resident.kv_cache_base.view(-1, 656), expected, rtol=0, atol=0
         )
+        if unit_fp8_scales:
+            written = resident.kv_cache_base.view(-1, 656)[64:130]
+            torch.testing.assert_close(
+                written[:, :512], values[64:].to(torch.float8_e4m3fn).view(torch.uint8)
+            )
+            torch.testing.assert_close(
+                written[:, 512:528].view(torch.float32),
+                torch.ones_like(written[:, 512:528].view(torch.float32)),
+            )
+            torch.testing.assert_close(
+                written[:, 528:].view(torch.bfloat16),
+                rope[64:].to(torch.float8_e4m3fn).to(torch.bfloat16),
+            )
         self.assertEqual(plan.write_slots[:64].tolist(), [-1] * 64)
         self.assertEqual(published, [resident])
 
@@ -564,6 +586,16 @@ class LoopSwaNativeTest(unittest.TestCase):
                 )
 
     def test_cross_page_target_verify_rejection_matches_accepted_only_decode(self):
+        self._check_cross_page_target_verify_rejection_matches_accepted_only_decode(unit_fp8_scales=False)
+
+    @unittest.skipUnless(
+        platform.machine() == "x86_64" and (torch.version.cuda or "").startswith("13."),
+        "requires CUDA13 x86 for GLM5.4 V32 FlashMLA",
+    )
+    def test_cross_page_target_verify_rejection_matches_accepted_only_decode_unit_fp8(self):
+        self._check_cross_page_target_verify_rejection_matches_accepted_only_decode(unit_fp8_scales=True)
+
+    def _check_cross_page_target_verify_rejection_matches_accepted_only_decode(self, *, unit_fp8_scales):
         from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.flashmla_sparse_impl import (
             SparseMlaFp8Op,
             SparseMlaImpl,
@@ -581,8 +613,14 @@ class LoopSwaNativeTest(unittest.TestCase):
         # Only the tail is resident. Physical pages do not follow logical order.
         window_table = i32([-1] * 13 + [4, 1, 5, 2], device)
         tables = (global_table, window_table)
-        write = MlaKVCacheWriteOp(KvCacheDataType.FP8)
+        write = MlaKVCacheWriteOp(
+            KvCacheDataType.FP8, unit_fp8_scales=unit_fp8_scales
+        )
         attn_op = SparseMlaFp8Op(64, 512, 64, 128, page_size, 1.0, topk)
+        if unit_fp8_scales:
+            from rtp_llm.models_py.utils.flash_mla_v32 import load_v32_sparse_decode
+
+            attn_op.glm54_v32_decode = load_v32_sparse_decode(64)
         impl = object.__new__(SparseMlaImpl)
         impl.__dict__.update(
             fmha_impl=attn_op,

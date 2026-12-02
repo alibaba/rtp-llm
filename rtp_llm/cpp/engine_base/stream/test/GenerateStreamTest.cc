@@ -347,14 +347,55 @@ TEST_F(GenerateStreamTest, CompactLogprobsAcceptDefaultAndExplicitSingleSequence
     }
 }
 
+TEST_F(GenerateStreamTest, CompactLogprobsIncludeFirstReasoningToken) {
+    ModelConfig model_config;
+    model_config.max_seq_len = 8;
+    model_config.vocab_size  = 10;
+    RuntimeConfig   runtime_config;
+    ResourceContext resource_context;
+    resource_context.cache_manager = std::make_shared<KVCacheManager>(GenerateStreamBuilder().init_config());
+    resource_context.cache_manager->init();
+    auto input                                  = std::make_shared<GenerateInput>();
+    input->input_ids                            = torch::tensor({2}, torch::kInt32);
+    input->generate_config                      = std::make_shared<GenerateConfig>();
+    auto& config                                = *input->generate_config;
+    config.return_logprobs                      = true;
+    config.logprobs_include_reasoning           = true;
+    config.in_think_mode                        = true;
+    config.end_think_token_ids                  = {4};
+    config.max_new_tokens                      = 1;
+    auto stream =
+        std::make_shared<NormalGenerateStream>(input, model_config, runtime_config, resource_context, nullptr);
+    EXPECT_TRUE(stream->shouldComputeLogprobs());
+    const auto token = torch::tensor({{3}}, torch::kInt32);
+    EXPECT_EQ(stream->logprobsContentOffset(token, 1), 0);
+    stream->generate_status_->status = StreamState::RUNNING;
+    stream->update({.new_tokens            = token,
+                    .num_new_tokens        = 1,
+                    .token_logprobs        = torch::tensor({{-0.25f}}),
+                    .top_logprob_token_ids = torch::empty({1, 1, 0}, torch::kInt32),
+                    .top_logprobs          = torch::empty({1, 1, 0}, torch::kFloat32)});
+    auto result = stream->nextOutput(100);
+    ASSERT_TRUE(result.ok());
+    const auto& output = result.value().generate_outputs.at(0);
+    EXPECT_TRUE(torch::equal(output.output_ids, token));
+    EXPECT_EQ(output.logprobs_offset, 0);
+    EXPECT_EQ(output.logprobs_count, 1);
+    ASSERT_TRUE(output.token_logprobs.has_value());
+    EXPECT_TRUE(torch::equal(output.token_logprobs.value(), torch::tensor({-0.25f})));
+}
+
 TEST_F(GenerateStreamTest, CompactLogprobsFollowAcceptedBatchTermination) {
+    using ReasoningCase = std::pair<bool, bool>;
     for (const bool speculative : {false, true}) {
-        for (const bool thinking_prefix : {false, true}) {
+        for (const auto& [thinking_prefix, include_reasoning] :
+             {ReasoningCase{false, false}, ReasoningCase{true, false}, ReasoningCase{true, true}}) {
             for (const bool streaming : {false, true}) {
                 for (const std::string termination : {"eos", "stop", "max_tokens"}) {
                     SCOPED_TRACE(::testing::Message()
                                  << "speculative=" << speculative << " thinking_prefix=" << thinking_prefix
-                                 << " streaming=" << streaming << " termination=" << termination);
+                                 << " include_reasoning=" << include_reasoning << " streaming=" << streaming
+                                 << " termination=" << termination);
                     ModelConfig model_config;
                     model_config.max_seq_len                 = 32;
                     model_config.vocab_size                  = 10;
@@ -373,6 +414,7 @@ TEST_F(GenerateStreamTest, CompactLogprobsFollowAcceptedBatchTermination) {
                     config.is_streaming        = streaming;
                     config.max_new_tokens      = termination == "max_tokens" ? 2 + int(thinking_prefix) : 12;
                     config.in_think_mode       = thinking_prefix;
+                    config.logprobs_include_reasoning = include_reasoning;
                     config.end_think_token_ids = {4};
                     if (termination == "stop") {
                         config.stop_words_list = {{5, 6}};
@@ -382,8 +424,13 @@ TEST_F(GenerateStreamTest, CompactLogprobsFollowAcceptedBatchTermination) {
                     stream->generate_status_->status = StreamState::RUNNING;
                     const auto tokens                = thinking_prefix ? torch::tensor({{4, 5, 6, 7}}, torch::kInt32) :
                                                                          torch::tensor({{5, 6, 7}}, torch::kInt32);
-                    const auto logprobs              = torch::tensor({{-0.1f, -0.2f, -0.3f}}, torch::kFloat32);
-                    const auto top_ids               = torch::tensor({5, 6, 7}, torch::kInt32).reshape({1, 3, 1});
+                    const auto candidate_count = static_cast<int32_t>(tokens.size(1));
+                    const auto offset          = stream->logprobsContentOffset(tokens, candidate_count);
+                    EXPECT_EQ(offset, int(thinking_prefix && !include_reasoning));
+                    EXPECT_EQ(stream->shouldComputeLogprobs(), !thinking_prefix || include_reasoning);
+                    const auto logprobs = torch::tensor({{-0.1f, -0.2f, -0.3f, -0.4f}})
+                                              .narrow(1, 0, candidate_count - offset);
+                    const auto top_ids  = tokens.narrow(1, offset, candidate_count - offset).unsqueeze(2);
                     if (speculative) {
                         auto buffer    = std::make_shared<SpeculativeExecutorStreamOutput>();
                         buffer->tokens = torch::zeros({1, 2}, torch::kInt32);
@@ -398,7 +445,7 @@ TEST_F(GenerateStreamTest, CompactLogprobsFollowAcceptedBatchTermination) {
                         update_info.token_logprobs        = logprobs;
                         update_info.top_logprob_token_ids = top_ids;
                         update_info.top_logprobs          = logprobs.unsqueeze(2);
-                        update_info.logprobs_offset       = int(thinking_prefix);
+                        update_info.logprobs_offset       = offset;
                         stream->specUpdate(update_info);
                     } else {
                         StreamUpdateInfo update_info{
@@ -407,7 +454,7 @@ TEST_F(GenerateStreamTest, CompactLogprobsFollowAcceptedBatchTermination) {
                             .token_logprobs        = logprobs,
                             .top_logprob_token_ids = top_ids,
                             .top_logprobs          = logprobs.unsqueeze(2),
-                            .logprobs_offset       = int(thinking_prefix),
+                            .logprobs_offset       = offset,
                         };
                         stream->update(update_info);
                     }
@@ -420,14 +467,16 @@ TEST_F(GenerateStreamTest, CompactLogprobsFollowAcceptedBatchTermination) {
                                                                    torch::tensor({{5, 6}}, torch::kInt32);
                     EXPECT_TRUE(torch::equal(output.output_ids, expected_tokens));
                     EXPECT_EQ(stream->seqLength(), input->inputLength() + expected_tokens.size(1));
-                    EXPECT_EQ(output.logprobs_offset, int(thinking_prefix));
-                    ASSERT_EQ(output.logprobs_count, 2);
+                    EXPECT_EQ(output.logprobs_offset, offset);
+                    const auto count = expected_tokens.size(1) - offset;
+                    ASSERT_EQ(output.logprobs_count, count);
                     ASSERT_TRUE(output.token_logprobs.has_value());
                     ASSERT_TRUE(output.top_logprob_token_ids.has_value());
                     ASSERT_TRUE(output.top_logprobs.has_value());
-                    EXPECT_TRUE(torch::equal(output.token_logprobs.value(), logprobs[0].narrow(0, 0, 2)));
-                    EXPECT_TRUE(torch::equal(output.top_logprob_token_ids.value(), top_ids[0].narrow(0, 0, 2)));
-                    EXPECT_TRUE(torch::equal(output.top_logprobs.value(), logprobs[0].narrow(0, 0, 2).unsqueeze(1)));
+                    EXPECT_TRUE(torch::equal(output.token_logprobs.value(), logprobs[0].narrow(0, 0, count)));
+                    EXPECT_TRUE(torch::equal(output.top_logprob_token_ids.value(), top_ids[0].narrow(0, 0, count)));
+                    EXPECT_TRUE(torch::equal(output.top_logprobs.value(),
+                                             logprobs[0].narrow(0, 0, count).unsqueeze(1)));
                 }
             }
         }

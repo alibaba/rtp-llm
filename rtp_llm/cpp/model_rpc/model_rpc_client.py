@@ -882,6 +882,9 @@ def trans_input(input_py: GenerateInput):
     generate_config_pb.return_all_probs = _rapm != ReturnAllProbsMode.NONE
     generate_config_pb.return_all_probs_mode = _rapm + 1
     generate_config_pb.return_logprobs = input_py.generate_config.return_logprobs
+    generate_config_pb.logprobs_include_reasoning = (
+        input_py.generate_config.logprobs_include_reasoning
+    )
     generate_config_pb.top_logprobs = input_py.generate_config.top_logprobs
     generate_config_pb.return_softmax_probs = (
         input_py.generate_config.return_softmax_probs

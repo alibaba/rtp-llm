@@ -99,6 +99,7 @@ public:
     bool                          force_sp_accept           = false;
     ReturnAllProbsMode            return_all_probs          = ReturnAllProbsMode::NONE;
     bool                          return_logprobs           = false;
+    bool                          logprobs_include_reasoning = false;
     int                           top_logprobs              = 0;
     bool                          return_softmax_probs      = false;
     bool                          aux_info                  = true;

@@ -53,9 +53,27 @@ TEST_F(QueryConverterTest, MainPrefillWireFieldsKeepTheirMeaningWithCompactLogpr
     EXPECT_FALSE(config_pb->aux_info().value());
     EXPECT_TRUE(config_pb->prefill_only());
     EXPECT_FALSE(config_pb->return_logprobs());
+    EXPECT_FALSE(config_pb->logprobs_include_reasoning());
     const auto config = QueryConverter::transQuery(&input)->generate_config;
+    EXPECT_FALSE(config->logprobs_include_reasoning);
     EXPECT_TRUE(config->isPrefillOnly());
     EXPECT_FALSE(config->aux_info);
+}
+
+TEST_F(QueryConverterTest, CompactReasoningLogprobsSurviveWireDecode) {
+    GenerateInputPB input;
+    input.add_token_ids(1);
+    auto* config_pb = input.mutable_generate_config();
+    // Field 80 enables compact logprobs; field 81 opts in to reasoning scores.
+    const char wire[] = {'\x80', '\x05', '\x01', '\x88', '\x05', '\x01'};
+    ASSERT_TRUE(config_pb->ParseFromArray(wire, sizeof(wire)));
+    config_pb->set_max_new_tokens(8);
+    config_pb->set_num_beams(1);
+    config_pb->set_thinking_mode(GenerateConfigPB::THINKING_MODE_ENABLED);
+    const auto config = QueryConverter::transQuery(&input)->generate_config;
+    EXPECT_TRUE(config->return_logprobs);
+    EXPECT_TRUE(config->logprobs_include_reasoning);
+    EXPECT_TRUE(config->in_think_mode);
 }
 
 TEST_F(QueryConverterTest, PrefillOnlyFlagWithZeroMaxNewTokensMeansPrefillOnly) {

@@ -542,6 +542,9 @@ class Fp8BlockWiseQuantConfig(QuantizationConfig):
         super().__init__(bits=bits, group_size=group_size, is_quanted=is_quanted)
         self.skip_moe = skip_moe
         self.scale_fmt = kwargs.get("scale_fmt", None)
+        # The formal GLM5.4 deployment config can select the source-scale
+        # backend. The checkpoint's scale_fmt continues to describe its bytes.
+        self.glm54_source_fp32_linear = False
 
     @classmethod
     def get_method(cls) -> str:

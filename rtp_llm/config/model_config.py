@@ -2,6 +2,7 @@ import json
 import logging
 import math
 import os
+from copy import copy
 from typing import Any, Dict, Optional
 
 import torch
@@ -1319,12 +1320,56 @@ def build_model_config(
     attn_config = model_config.attn_config
     # This identifies the V3.2 FP8 writer contract even on Frontend where
     # no language KV is allocated and the configured dtype can be BASE.
-    attn_config.mla_fp8_power_of_two_scales = (
+    sparse_mla_v32 = (
         attn_config.use_mla
         and attn_config.is_sparse
         and not attn_config.use_sparse_gqa_fmha
         and attn_config.kv_lora_rank == 512
         and attn_config.rope_head_dim == 64
+    )
+    # This setting is shared by the frontend, Prefill and Decode processes.
+    # Choose the cache format independently of worker hardware or CUDA availability.
+    glm54_sparse_mla = sparse_mla_v32 and getattr(
+        model_config, "_glm_loop_checkpoint", False
+    )
+    glm54_packed_sparse = (
+        glm54_sparse_mla and os.environ.get("GLM54_MLA_PACKED_SPARSE") == "1"
+    )
+    glm54_unit_scales = (
+        glm54_sparse_mla and os.environ.get("GLM54_MLA_UNIT_FP8") == "1"
+    )
+    glm54_v32_scales = glm54_sparse_mla and (
+        glm54_unit_scales or os.environ.get("GLM54_MLA_V32_CACHE") == "1"
+    )
+    if glm54_packed_sparse and glm54_v32_scales:
+        raise ValueError(
+            "GLM54_MLA_PACKED_SPARSE cannot be combined with "
+            "GLM54_MLA_V32_CACHE or GLM54_MLA_UNIT_FP8"
+        )
+    glm54_source_fp32_linear = (
+        glm54_sparse_mla and os.environ.get("GLM54_SOURCE_FP32_LINEAR") == "1"
+    )
+    if glm54_source_fp32_linear:
+        quant = model_config.quant_config
+        if not (
+            type(quant) is Fp8BlockWiseQuantConfig
+            and quant.is_quanted()
+            and quant.group_size() == 128
+            and quant.scale_fmt in (None, "float32")
+        ):
+            raise ValueError(
+                "GLM54_SOURCE_FP32_LINEAR requires an offline 128x128 FP8 "
+                "checkpoint with FP32 block scales"
+            )
+        # Configs may share the child quantization object during model setup.
+        model_config.quant_config = copy(quant)
+        model_config.quant_config.glm54_source_fp32_linear = True
+    attn_config.glm54_source_fp32_linear = glm54_source_fp32_linear
+    attn_config.mla_fp8_glm54_packed_sparse = glm54_packed_sparse
+    attn_config.mla_fp8_glm54_unit_scales = glm54_unit_scales
+    attn_config.mla_fp8_glm54_v32_scales = glm54_v32_scales
+    attn_config.mla_fp8_power_of_two_scales = (
+        sparse_mla_v32 and not (glm54_packed_sparse or glm54_v32_scales)
     )
     model_config.attn_config.tokens_per_block = kv_cache_config.seq_size_per_block
     model_config.attn_config.kernel_tokens_per_block = (

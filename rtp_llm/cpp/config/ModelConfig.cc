@@ -209,11 +209,27 @@ AttentionConfigs ModelConfig::getAttentionConfigs(int64_t tp_size) const {
 }
 
 int64_t ModelConfig::effectiveCacheKeyHashSeed() const {
-    // The legacy V3.2 rows have the same size but use arbitrary FP32 scales.
-    // Keep new engine and frontend keys in one namespace, across PD and PP roles.
-    constexpr int64_t kSparseMlaFp8Pow2CacheKeyNamespace = 0x4753504f57325631LL;
-    return attn_config.mla_fp8_power_of_two_scales ? cache_key_hash_seed ^ kSparseMlaFp8Pow2CacheKeyNamespace :
-                                                     cache_key_hash_seed;
+    // These formats share a row size, but require separate namespaces for
+    // their quantization and attention semantics across all service roles.
+    constexpr int64_t kSparseMlaFp8Pow2CacheKeyNamespace  = 0x4753504f57325631LL;
+    constexpr int64_t kGlm54V32Fp8CacheKeyNamespace       = 0x474c4d3534563332LL;
+    constexpr int64_t kGlm54UnitFp8CacheKeyNamespace      = 0x474c4d3534554e31LL;
+    constexpr int64_t kGlm54PackedSparseCacheKeyNamespace = 0x474c4d3534504b34LL;
+    constexpr int64_t kGlm54SourceFp32CacheKeyNamespace  = 0x474c4d3546503332LL;
+    const auto base_seed = attn_config.glm54_source_fp32_linear
+                               ? cache_key_hash_seed ^ kGlm54SourceFp32CacheKeyNamespace
+                               : cache_key_hash_seed;
+    if (attn_config.mla_fp8_glm54_packed_sparse) {
+        return base_seed ^ kGlm54PackedSparseCacheKeyNamespace;
+    }
+    if (attn_config.mla_fp8_glm54_unit_scales) {
+        return base_seed ^ kGlm54UnitFp8CacheKeyNamespace;
+    }
+    if (attn_config.mla_fp8_glm54_v32_scales) {
+        return base_seed ^ kGlm54V32Fp8CacheKeyNamespace;
+    }
+    return attn_config.mla_fp8_power_of_two_scales ? base_seed ^ kSparseMlaFp8Pow2CacheKeyNamespace :
+                                                     base_seed;
 }
 
 std::string ModelConfig::to_string() const {

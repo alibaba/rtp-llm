@@ -449,18 +449,27 @@ class OpenaiComparer(BaseComparer):
             )
 
         usage = getattr(actual_result, "usage", None)
-        if "expected_image_tokens" in health_config:
+        for modality in ("image", "video"):
+            field = f"{modality}_tokens"
+            expected_key = f"expected_{field}"
+            if expected_key not in health_config:
+                continue
             details = getattr(usage, "prompt_tokens_details", None)
-            image_tokens = (
-                getattr(details, "image_tokens", None) or 0
-                if usage is not None
-                else None
-            )
-            expected = health_config["expected_image_tokens"]
-            if image_tokens != expected:
+            actual = (getattr(details, field, None) or 0) if usage is not None else None
+            expected = health_config[expected_key]
+            if actual != expected:
                 diffs.append(
                     self._format_expect_actual(
-                        "health image token count", expected, image_tokens
+                        f"health {modality} token count", expected, actual
+                    )
+                )
+        if "expected_completion_tokens" in health_config:
+            actual = getattr(usage, "completion_tokens", None)
+            expected = health_config["expected_completion_tokens"]
+            if actual != expected:
+                diffs.append(
+                    self._format_expect_actual(
+                        "health completion token count", expected, actual
                     )
                 )
         for field in ("prompt_tokens", "completion_tokens", "total_tokens"):

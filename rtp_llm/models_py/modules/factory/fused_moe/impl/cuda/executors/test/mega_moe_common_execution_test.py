@@ -338,6 +338,38 @@ class CommonMegaMoeExecutionTest(unittest.TestCase):
             executor.setup_weights(weights)
         self.assertEqual(len(scale_calls), 2)
 
+    def test_fp8_buffer_releases_scratch_only_before_collective_cache_miss(self):
+        from rtp_llm.models_py.modules.factory.fused_moe.utils.mega_moe import (
+            fp8_buffer,
+        )
+
+        events = []
+
+        def allocate(**kwargs):
+            events.append(("allocate", kwargs["num_max_tokens_per_rank"]))
+            return object()
+
+        group = object()
+        config = dict(num_experts=8, num_topk=2, hidden=256, intermediate_hidden=128)
+        deep_gemm = SimpleNamespace(get_symm_buffer_for_mega_moe_fp8=allocate)
+        with (
+            patch.dict("sys.modules", {"deep_gemm": deep_gemm}),
+            patch.object(fp8_buffer, "_MEGA_FP8_BUF_CACHE", {}),
+            patch("torch.cuda.empty_cache", side_effect=lambda: events.append("flush")),
+        ):
+            first = fp8_buffer.get_or_create_mega_buf_fp8(
+                group, num_max_tokens_per_rank=16, **config
+            )
+            hit = fp8_buffer.get_or_create_mega_buf_fp8(
+                group, num_max_tokens_per_rank=16, **config
+            )
+            second = fp8_buffer.get_or_create_mega_buf_fp8(
+                group, num_max_tokens_per_rank=32, **config
+            )
+        self.assertIs(first, hit)
+        self.assertIsNot(first, second)
+        self.assertEqual(events, ["flush", ("allocate", 16), "flush", ("allocate", 32)])
+
     def test_native_shared_weights_keep_the_strict_ue8m0_contract(self):
         w1 = torch.empty(1024, 128, dtype=torch.float8_e4m3fn)
         w2 = torch.empty(128, 512, dtype=torch.float8_e4m3fn)

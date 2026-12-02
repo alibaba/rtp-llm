@@ -16,6 +16,7 @@ LinearFactory.register(CudaF16Linear)
 
 if is_cuda():
     from .fp8_gemm_linear import CudaFp8GEMMLinear
+    from .glm54_source_fp32_linear import CudaGlm54SourceFp32Linear
     from .fp8_per_tensor_linear import CudaFp8PerTensorLinear
 
     major, minor = get_sm()
@@ -29,3 +30,4 @@ if is_cuda():
 
     LinearFactory.register(CudaFp8PerTensorLinear)
     LinearFactory.register(CudaFp8GEMMLinear)
+    LinearFactory.register(CudaGlm54SourceFp32Linear)

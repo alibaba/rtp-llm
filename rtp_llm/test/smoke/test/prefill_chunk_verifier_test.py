@@ -53,7 +53,9 @@ class PrefillChunkVerifierTest(unittest.TestCase):
                     "request": {
                         "generate_config": {"trace_id": trace},
                         "token_ids": list(range(11)),
-                        "multimodal_token_layout": {"spans": [span]},
+                        "multimodal_token_layout": {
+                            "spans": span if isinstance(span, list) else [span]
+                        },
                     }
                 }
             )
@@ -136,6 +138,52 @@ class PrefillChunkVerifierTest(unittest.TestCase):
             verify_prefill_chunks(
                 self.output, [_case("cold", [0])], [_response(0, 4)], 4
             )
+
+    def test_verifies_video_frame_grids_offsets_and_warm_coverage(self):
+        grid = {"height": 1, "width": 2}
+        spans = [
+            {"offset": 0, "length": 2, "position_grid": grid},
+            {"offset": 4, "length": 2, "position_grid": grid},
+        ]
+        case = _case("video", [])
+        case["query"]["messages"][0]["content"] = [{"type": "video_url"}]
+        checks = case["compare_config"]
+        checks["prefill_chunk_video_spans"] = spans
+
+        def verify(reuse, actual_spans, video_tokens=4):
+            self._write_requests(["video"], actual_spans)
+            (self.logs / "process.log").write_text(
+                "".join(
+                    _logged_chunk(index, "video", min(4, 11 - start))
+                    for index, start in enumerate(range(reuse, 11, 4))
+                )
+            )
+            response = _response(reuse, 0)
+            response.usage.prompt_tokens_details.video_tokens = video_tokens
+            verify_prefill_chunks(self.output, [case], [response], 4)
+            return json.loads(
+                (self.output / "prefill-chunk-verification.json").read_text()
+            )[0]
+
+        checks["prefill_chunk_video_prefix_reused"] = False
+        cold = verify(0, spans)
+        self.assertEqual(cold["video_tokens"], 4)
+        self.assertEqual(cold["video_spans"], spans)
+        self.assertEqual(cold["reused_video_frames"], [False, False])
+        checks["prefill_chunk_video_prefix_reused"] = True
+        self.assertEqual(verify(6, spans)["reused_video_frames"], [True, True])
+        with self.assertRaisesRegex(AssertionError, "video frame coverage"):
+            verify(5, spans)
+        with self.assertRaisesRegex(AssertionError, "video frame spans"):
+            verify(6, spans[:1])
+        with self.assertRaisesRegex(AssertionError, "video frame spans"):
+            verify(6, [spans[0], {**spans[1], "offset": 5}])
+        with self.assertRaisesRegex(AssertionError, "video frame spans"):
+            verify(
+                6, [spans[0], {**spans[1], "position_grid": {"height": 2, "width": 1}}]
+            )
+        with self.assertRaisesRegex(AssertionError, "video token count"):
+            verify(6, spans, video_tokens=0)
 
 
 if __name__ == "__main__":

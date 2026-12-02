@@ -30,7 +30,13 @@ try:
 except (ImportError, AttributeError, ValueError) as e:
     logging.warning(f"flash_mla not available: {e}. Requires CUDA >= 12.9")
 
+from rtp_llm.config.cuda_graph import GenerationPrefillCudaGraphUnsupportedBackend
 from rtp_llm.models_py.modules.factory.attention import common
+from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.glm54_packed_attention import (
+    Glm54PackedAttention,
+    flashmla_bf16_bank,
+    fresh_mla_indices,
+)
 from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.loop_swa_copy import (
     copy_staged_swa_rows,
 )
@@ -52,8 +58,13 @@ from rtp_llm.models_py.triton_kernels.sparse_mla.block_index_to_global import (
 )
 from rtp_llm.models_py.triton_kernels.sparse_mla.fused_qk_rope_cat_cache_mla import (
     fused_qk_rope_cat_cache_mla,
+    round_mla_query_to_unit_fp8_,
 )
 from rtp_llm.models_py.utils.arch import is_sm10x
+from rtp_llm.models_py.utils.flash_mla_v32 import (
+    load_v32_sparse_decode,
+    run_v32_sparse_decode,
+)
 from rtp_llm.models_py.utils.fuse_config import fuse_kernels_enabled
 from rtp_llm.ops import (
     AttentionConfigs,
@@ -225,6 +236,9 @@ class SparseMlaFp8Op(SparseMlaOp):
     """FP8 sparse MLA. See module docstring for path selection."""
 
     expects_paged_kv = True
+    glm54_v32_decode = None
+    glm54_packed_attention = None
+    glm54_fresh_prefill = False
 
     def __init__(self, *args, **kwargs):
         self.use_cuda_graph = bool(kwargs.pop("use_cuda_graph", False))
@@ -291,6 +305,16 @@ class SparseMlaFp8Op(SparseMlaOp):
             or _is_multi_token_decode(attn_inputs)
         )
 
+        if self.glm54_packed_attention is not None:
+            self.glm54_fresh_prefill = False
+            if not self._decode_phase:
+                if self.use_cuda_graph:
+                    raise GenerationPrefillCudaGraphUnsupportedBackend(
+                        "GLM5.4 packed attention uses eager ordinary Prefill"
+                    )
+                self.glm54_fresh_prefill = not bool(attn_inputs.prefix_lengths.any())
+            return
+
         # get_mla_metadata returns an empty FlashMLASchedMeta; the kernel fills
         # it on first call, then reuses it for the rest of the forward.
         self._reset_sched_meta(int(mla_params.batch_indice_h.shape[0]) * self.num_heads)
@@ -328,6 +352,15 @@ class SparseMlaFp8Op(SparseMlaOp):
         layer_id: int = 0,
         physical_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if self.glm54_packed_attention is not None:
+            slots = (
+                self._convert_topk_indices_to_global(topk_indices)
+                if physical_indices is None
+                else physical_indices
+            )
+            return self.glm54_packed_attention.attend(
+                q, kv, _topk_2d(slots), self.scale, decode_phase=self._decode_phase
+            )
         if self._gather is not None:
             if physical_indices is not None:
                 raise RuntimeError("decode working set cannot use the prefill gather")
@@ -439,18 +472,31 @@ class SparseMlaFp8Op(SparseMlaOp):
                 if size not in self._chunk_sched_meta:
                     self._chunk_sched_meta[size] = get_mla_metadata()[0]
                 meta = self._chunk_sched_meta[size]
-            output, _ = flash_mla_with_kvcache(
-                q=q[begin:end].unsqueeze(0),
-                k_cache=kv_cache,
-                block_table=self.block_table,
-                head_dim_v=self.kv_lora_rank,
-                cache_seqlens=None,
-                tile_scheduler_metadata=meta,
-                num_splits=None,
-                is_fp8_kvcache=True,
-                indices=global_indices[:, begin:end],
-                softmax_scale=self.scale,
-            )
+            q_chunk = q[begin:end].unsqueeze(0)
+            indices = global_indices[:, begin:end]
+            if self.glm54_v32_decode is not None:
+                output = run_v32_sparse_decode(
+                    self.glm54_v32_decode,
+                    q_chunk,
+                    kv_cache,
+                    indices,
+                    meta,
+                    self.kv_lora_rank,
+                    self.scale,
+                )
+            else:
+                output, _ = flash_mla_with_kvcache(
+                    q=q_chunk,
+                    k_cache=kv_cache,
+                    block_table=self.block_table,
+                    head_dim_v=self.kv_lora_rank,
+                    cache_seqlens=None,
+                    tile_scheduler_metadata=meta,
+                    num_splits=None,
+                    is_fp8_kvcache=True,
+                    indices=indices,
+                    softmax_scale=self.scale,
+                )
             outputs.append(output.squeeze(0))
         return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
 
@@ -526,7 +572,20 @@ class SparseMlaImpl(MlaImplBase):
             attn_configs.indexer_topk,
             **op_kwargs,
         )
+        if (
+            isinstance(self.fmha_impl, SparseMlaFp8Op)
+            and getattr(attn_configs, "mla_fp8_glm54_v32_scales", False)
+        ):
+            self.fmha_impl.glm54_v32_decode = load_v32_sparse_decode(
+                self.num_heads
+            )
 
+        if getattr(attn_configs, "mla_fp8_glm54_packed_sparse", False):
+            if not isinstance(self.fmha_impl, SparseMlaFp8Op):
+                raise ValueError("GLM5.4 packed attention requires FP8 MLA KV on workers")
+            if not is_sm10x() or self.num_heads != 64 or attn_configs.indexer_topk != 2048:
+                raise ValueError("GLM5.4 packed attention requires SM10x, 64 local heads and TopK 2048")
+            self.fmha_impl.glm54_packed_attention = Glm54PackedAttention()
         self.rope_impl = NewMlaRotaryEmbeddingOp(
             cos_sin_cache=cos_sin_cache,
             is_neox_style=self.attn_configs.rope_config.is_neox_style,
@@ -534,6 +593,7 @@ class SparseMlaImpl(MlaImplBase):
         self.kv_cache_write_op = MlaKVCacheWriteOp(
             kv_cache_dtype=attn_configs.kv_cache_dtype,
             power_of_two_scales=attn_configs.mla_fp8_power_of_two_scales,
+            unit_fp8_scales=attn_configs.mla_fp8_glm54_unit_scales,
         )
 
         self._fuse_qk_rope_cat_cache_mla = fuse_kernels_enabled()
@@ -837,6 +897,8 @@ class SparseMlaImpl(MlaImplBase):
             k_weight = self.weights[layer_id][W.mla_kc]
             out_nope = q_transformed[..., : self.kv_lora_rank].transpose(0, 1)
             torch.bmm(q_nope.transpose(0, 1), k_weight, out=out_nope)  # type: ignore
+        if getattr(self.attn_configs, "mla_fp8_glm54_unit_scales", False):
+            round_mla_query_to_unit_fp8_(q_transformed)
         return q_transformed
 
     def _apply_output_bmm(
@@ -959,6 +1021,17 @@ class SparseMlaImpl(MlaImplBase):
             raise RuntimeError("GLM loop needs two paged 656-byte MLA cache banks")
         if not prefix.is_cuda:
             raise RuntimeError("GLM loop two-bank attention requires resident CUDA KV")
+        packed_attention = getattr(self.fmha_impl, "glm54_packed_attention", None)
+        if packed_attention is not None:
+            return packed_attention.attend(
+                q,
+                prefix,
+                global_indices,
+                self.fmha_impl.scale,
+                decode_phase=self.fmha_impl._decode_phase,
+                window_cache=extra_cache,
+                window_slots=local_indices,
+            )
         # Metadata belongs to this distinct two-bank geometry. The regular
         # single-bank FlashMLA plan cannot be reused. Bound per-call query
         # width for prefill without materializing a dense attention matrix.
@@ -974,19 +1047,36 @@ class SparseMlaImpl(MlaImplBase):
             key = (width, prefix.shape[1], extra_cache.shape[1])
             if key not in self._loop_bank_sched_meta:
                 self._loop_bank_sched_meta[key] = get_mla_metadata()[0]
-            result, _ = flash_mla_with_kvcache(
-                q=q[begin:end].unsqueeze(0),
-                k_cache=prefix.unsqueeze(-2),
-                block_table=None,
-                cache_seqlens=None,
-                head_dim_v=self.kv_lora_rank,
-                tile_scheduler_metadata=self._loop_bank_sched_meta[key],
-                softmax_scale=self.fmha_impl.scale,
-                is_fp8_kvcache=True,
-                indices=global_indices[begin:end].unsqueeze(0),
-                extra_k_cache=extra_cache.unsqueeze(-2),
-                extra_indices_in_kvcache=local_indices[begin:end].unsqueeze(0),
-            )
+            q_chunk = q[begin:end].unsqueeze(0)
+            prefix_indices = global_indices[begin:end].unsqueeze(0)
+            extra_indices = local_indices[begin:end].unsqueeze(0)
+            meta = self._loop_bank_sched_meta[key]
+            if self.fmha_impl.glm54_v32_decode is not None:
+                result = run_v32_sparse_decode(
+                    self.fmha_impl.glm54_v32_decode,
+                    q_chunk,
+                    prefix.unsqueeze(-2),
+                    prefix_indices,
+                    meta,
+                    self.kv_lora_rank,
+                    self.fmha_impl.scale,
+                    extra_cache.unsqueeze(-2),
+                    extra_indices,
+                )
+            else:
+                result, _ = flash_mla_with_kvcache(
+                    q=q_chunk,
+                    k_cache=prefix.unsqueeze(-2),
+                    block_table=None,
+                    cache_seqlens=None,
+                    head_dim_v=self.kv_lora_rank,
+                    tile_scheduler_metadata=meta,
+                    softmax_scale=self.fmha_impl.scale,
+                    is_fp8_kvcache=True,
+                    indices=prefix_indices,
+                    extra_k_cache=extra_cache.unsqueeze(-2),
+                    extra_indices_in_kvcache=extra_indices,
+                )
             outputs.append(result.squeeze(0))
         return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
 
@@ -1110,6 +1200,7 @@ class SparseMlaImpl(MlaImplBase):
                 is_neox_style=self._is_neox_style,
                 kv_cache_type=self._kv_cache_type,
                 power_of_two_scales=self.kv_cache_write_op.power_of_two_scales,
+                unit_fp8_scales=self.kv_cache_write_op.unit_fp8_scales,
             )
         else:
             self.rope_impl.forward(q_pe, k_pe, self.rope_params)
@@ -1140,6 +1231,15 @@ class SparseMlaImpl(MlaImplBase):
             if entry is None
             else working.layer_cache(group_layer)
         )
+        if entry is None and getattr(self.fmha_impl, "glm54_fresh_prefill", False):
+            slots = fresh_mla_indices(
+                _topk_2d(topk_indices),
+                self.fmha_params.batch_indice_d,
+                self.fmha_params.qo_indptr_d,
+            )
+            fresh_kv = torch.cat((compressed_kv, k_pe), dim=-1).unsqueeze(1)
+            out, _ = flashmla_bf16_bank(q_transformed, fresh_kv, slots, self.fmha_impl.scale)
+            return self._apply_output_bmm(out, layer_id)
         if not self.fmha_impl.expects_paged_kv:
             kv_input = kv_input.view(-1, 1, kv_input.size(-1))
         attention_kwargs = (

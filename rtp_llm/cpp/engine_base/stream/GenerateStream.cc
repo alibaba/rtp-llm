@@ -104,7 +104,9 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
     request_profile_.begin(input->request_id, input->begin_time_us, input->generate_config->global_request_id);
     stream_async_reserve_ = useStreamAsyncReserveTokens();
     generate_input_->generate_config->validateLogprobs();
-    logprobs_content_started_->store(!generate_input_->generate_config->in_think_mode, std::memory_order_relaxed);
+    const auto& config = *generate_input_->generate_config;
+    logprobs_content_started_->store(!config.in_think_mode || config.logprobs_include_reasoning,
+                                     std::memory_order_relaxed);
     generate_input_->generate_config->validatePrefillOnly();
     const bool glm_loop = isGlmLoopModel(model_config);
     const bool has_mrope_media = mm_position_ids_style_ == PositionIdsStyle::MROPE && input->mm_position_ids

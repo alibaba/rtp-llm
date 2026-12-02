@@ -493,6 +493,17 @@ class CompactLogprobsTransportTest(TestCase):
         flat.top_logprobs.data_type = TensorPB.FP32
         flat.top_logprobs.shape.extend([1, 2, 0])
 
+    def test_compact_reasoning_scope_is_opt_in_on_the_wire(self):
+        default_request = trans_input(self.input)
+        self.assertFalse(default_request.generate_config.logprobs_include_reasoning)
+        self.input.generate_config.logprobs_include_reasoning = True
+        configured_request = trans_input(self.input)
+        roundtrip = type(configured_request).FromString(
+            configured_request.SerializeToString()
+        )
+        self.assertTrue(roundtrip.generate_config.return_logprobs)
+        self.assertTrue(roundtrip.generate_config.logprobs_include_reasoning)
+
     def test_zero_topk_preserves_compact_placement_and_empty_tensor_shapes(self):
         request_pb = trans_input(self.input)
         self.assertTrue(request_pb.generate_config.return_logprobs)

@@ -74,10 +74,34 @@ def _image_count(case: dict) -> int:
     )
 
 
+def _verify_video_spans(trace, spans, expected, response, reuse, prefix_reused):
+    actual = [dict(span, offset=span.get("offset", 0)) for span in spans]
+    if not expected or actual != expected:
+        raise AssertionError(
+            f"{trace}: Prefill video frame spans do not match the fixture: {actual}"
+        )
+    details = response.usage.prompt_tokens_details
+    video_tokens = getattr(details, "video_tokens", None) or 0
+    if video_tokens != sum(span["length"] for span in actual):
+        raise AssertionError(
+            f"{trace}: Prefill video spans do not match video token count"
+        )
+    reused = [span["offset"] + span["length"] <= reuse for span in actual]
+    if any(frame_reused != prefix_reused for frame_reused in reused):
+        raise AssertionError(
+            f"{trace}: Prefill reuse did not match video frame coverage: {reused}"
+        )
+    return {
+        "video_tokens": video_tokens,
+        "video_spans": actual,
+        "reused_video_frames": reused,
+    }
+
+
 def verify_prefill_chunks(
     output_dir: Path, cases: list[dict], responses: list, chunk_size: int
 ) -> None:
-    """Check each prompt's forwarded suffix and requested image boundary crossings."""
+    """Check the forwarded suffix and the fixture's media spans."""
     trace_ids = [case["query"]["trace_id"] for case in cases]
     if not trace_ids or len(set(trace_ids)) != len(trace_ids):
         raise ValueError("Sequential Prefill verification requires unique trace IDs")
@@ -120,12 +144,27 @@ def verify_prefill_chunks(
             start += size
 
         spans = requests[trace].get("multimodal_token_layout", {}).get("spans", [])
-        if (
-            len(spans) != _image_count(case)
-            or sum(span["length"] for span in spans) != image_tokens
-        ):
-            raise AssertionError(
-                f"{trace}: Prefill image spans do not match response image count"
+        compare = case["compare_config"]
+        expected_video_spans = compare.get("prefill_chunk_video_spans")
+        if expected_video_spans is None:
+            if (
+                len(spans) != _image_count(case)
+                or sum(span["length"] for span in spans) != image_tokens
+            ):
+                raise AssertionError(
+                    f"{trace}: Prefill image spans do not match response image count"
+                )
+            video_evidence = {}
+        else:
+            if _image_count(case) or image_tokens:
+                raise AssertionError(f"{trace}: expected a video-only fixture")
+            video_evidence = _verify_video_spans(
+                trace,
+                spans,
+                expected_video_spans,
+                response,
+                reuse,
+                compare["prefill_chunk_video_prefix_reused"],
             )
         crossed = []
         for span in spans:
@@ -146,8 +185,9 @@ def verify_prefill_chunks(
                 "prefill_local_reuse_len": reuse,
                 "image_tokens": image_tokens,
                 "chunks": chunks,
-                "image_spans": spans,
-                "crossed_image_spans": crossed,
+                "image_spans": spans if expected_video_spans is None else [],
+                "crossed_image_spans": crossed if expected_video_spans is None else [],
+                **video_evidence,
             }
         )
         logging.info(

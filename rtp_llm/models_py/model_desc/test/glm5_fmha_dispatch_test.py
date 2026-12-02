@@ -860,6 +860,30 @@ class Glm5CmpCallContractTest(unittest.TestCase):
             ),
         )
 
+    def test_native_glm54_target_and_draft_do_not_initialize_cmp(self):
+        for model_type in ("glm_5", "glm_5_mtp"):
+            self.cmp.config.model_type = model_type
+            self.assertIsNone(self.cmp._static_disabled_reason())
+            self.cmp.config._glm_loop_checkpoint = True
+            for unit_scales in (False, True):
+                with self.subTest(model_type=model_type, unit_scales=unit_scales):
+                    self.cmp.config.attn_config.mla_fp8_glm54_unit_scales = unit_scales
+                    self.cmp._disabled_reason = self.cmp._static_disabled_reason()
+                    self.assertIn("GLM5.4 residual", self.cmp._disabled_reason)
+                    with patch(
+                        "rtp_llm.models_py.modules.hybrid.glm5_cmp._load_ops"
+                    ) as load_ops:
+                        selected = should_enable_glm5_cmp(
+                            [SimpleNamespace(cmp=self.cmp)],
+                            1,
+                            torch.empty(2, 6144, dtype=torch.bfloat16),
+                            self.inputs(2),
+                            None,
+                        )
+                    self.assertFalse(selected)
+                    load_ops.assert_not_called()
+            self.cmp.config._glm_loop_checkpoint = False
+
     def test_non_fp8_projections_disable_cmp_before_loading_operators(self):
         for projection in ("fused_qkv_a_proj", "q_b_proj", "o_proj", "wk", "wq_b"):
             for missing_scale in (False, True):

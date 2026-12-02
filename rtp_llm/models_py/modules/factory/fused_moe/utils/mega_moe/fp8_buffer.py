@@ -49,6 +49,7 @@ def get_or_create_mega_buf_fp8(
 ):
     """Get or create the shared symmetric memory buffer for FP8xFP8 Mega MoE."""
     import deep_gemm
+    import torch
 
     key = (
         group,
@@ -83,6 +84,9 @@ def get_or_create_mega_buf_fp8(
             else None
         )
 
+        # The symmetric-memory pool cannot reclaim ordinary allocator scratch
+        # left by weight conversion. Release it before this first allocation.
+        torch.cuda.empty_cache()
         buf = deep_gemm.get_symm_buffer_for_mega_moe_fp8(
             group=group,
             num_experts=num_experts,

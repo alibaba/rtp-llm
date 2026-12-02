@@ -38,6 +38,14 @@ class LinearRegistrationTest(unittest.TestCase):
         plain_fp4 = ModelOptFp4Config(bits=4, group_size=16, is_quanted=True)
         self.assertFalse(CudaFp8GEMMLinear.can_handle(plain_fp4, weight, scales))
 
+    def test_glm54_source_fp32_opt_in_excludes_deepgemm_strategy(self):
+        weight = torch.zeros(128, 128).to(torch.float8_e4m3fn)
+        scales = torch.ones(1, 1)
+        config = Fp8BlockWiseQuantConfig(is_quanted=True, scale_fmt="float32")
+        self.assertTrue(CudaFp8GEMMLinear.can_handle(config, weight, scales))
+        config.glm54_source_fp32_linear = True
+        self.assertFalse(CudaFp8GEMMLinear.can_handle(config, weight, scales))
+
     def test_unscaled_fp32_projection_keeps_nonquantized_backend(self):
         self.assertIn(CudaF16Linear, LinearFactory._strategies)
         weight = torch.arange(12, dtype=torch.float32).view(4, 3)

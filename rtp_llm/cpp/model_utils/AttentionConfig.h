@@ -46,6 +46,10 @@ struct AttentionConfigs {
     size_t rope_head_dim;
     size_t v_head_dim;
     bool   mla_fp8_power_of_two_scales = false;
+    bool   mla_fp8_glm54_v32_scales    = false;
+    bool   mla_fp8_glm54_unit_scales   = false;
+    bool   mla_fp8_glm54_packed_sparse = false;
+    bool   glm54_source_fp32_linear    = false;
 
     // softmax config
     float           softmax_extra_scale = 1.0f;

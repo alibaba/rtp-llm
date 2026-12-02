@@ -35,6 +35,7 @@ class Glm54NativeRenderer(ChatGlm54TextRenderer):
             self.media_tokens[kind] = marker
 
     def render_chat(self, request):
+        request, prefix = self._split_native_partial(request)
         request = copy.deepcopy(request)
         marker_prefix = "__RTP_GLM_MEDIA_" + uuid4().hex + "_"
         pending = {}
@@ -89,13 +90,14 @@ class Glm54NativeRenderer(ChatGlm54TextRenderer):
         prompt = re.sub(re.escape(marker_prefix) + r"[0-9]+__", restore, prompt)
         if pending:
             raise ValueError("GLM chat template dropped a media placeholder")
-        return RenderedInputs(
+        rendered = RenderedInputs(
             input_ids=self.tokenizer.encode(prompt),
             rendered_prompt=prompt,
             input_urls=urls,
             input_urls_type=kinds,
             preprocess_configs=configs,
         )
+        return self._append_native_partial(rendered, prefix)
 
 
 register_renderer("glm5_4_loop_vit", Glm54NativeRenderer)

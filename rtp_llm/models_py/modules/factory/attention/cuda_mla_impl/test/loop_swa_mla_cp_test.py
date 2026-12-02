@@ -99,7 +99,14 @@ def _selected_cp_worker(rank, world_size, rendezvous):
         dist.destroy_process_group()
 
 
-def _selected_cp_native_worker(rank, world_size, rendezvous, all_queries_valid=False):
+def _selected_cp_native_worker(
+    rank,
+    world_size,
+    rendezvous,
+    all_queries_valid=False,
+    unit_fp8_scales=False,
+    provider_packed=False,
+):
     from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl import (
         flashmla_sparse_cp_impl as cp,
     )
@@ -136,7 +143,9 @@ def _selected_cp_native_worker(rank, world_size, rendezvous, all_queries_valid=F
         rope = torch.randn(
             full_slots.numel(), 64, generator=rng, device=device, dtype=dtype
         )
-        writer = MlaKVCacheWriteOp(KvCacheDataType.FP8)
+        writer = MlaKVCacheWriteOp(
+            KvCacheDataType.FP8, unit_fp8_scales=unit_fp8_scales
+        )
 
         def pack(num_pages, slots, values, pos):
             cache = LayerKVCache()
@@ -156,7 +165,8 @@ def _selected_cp_native_worker(rank, world_size, rendezvous, all_queries_valid=F
         )
         local_values = slice(rank * offsets.numel(), (rank + 1) * offsets.numel())
         local_cache = pack(4, local_slots, ckv[local_values], rope[local_values])
-        dense_cache = pack(2 * world_size, full_slots, ckv, rope)
+        if not unit_fp8_scales:
+            dense_cache = pack(2 * world_size, full_slots, ckv, rope)
         swa_slots = torch.arange(6, device=device)
         swa = pack(1, swa_slots, ckv[:6] * 0.125, rope[:6]).kv_cache_base
 
@@ -190,6 +200,8 @@ def _selected_cp_native_worker(rank, world_size, rendezvous, all_queries_valid=F
             (padded_queries, 64, width), generator=rng, device=device, dtype=dtype
         )
 
+        if unit_fp8_scales:
+            q = q.to(torch.float8_e4m3fn).to(dtype)
         impl = object.__new__(cp.SparseMlaCpImpl)
         impl.kv_lora_rank = 512
         impl.rope_head_dim = 64
@@ -208,6 +220,28 @@ def _selected_cp_native_worker(rank, world_size, rendezvous, all_queries_valid=F
             kv_cache_sharded=True,
             use_cuda_graph=False,
         )
+        if provider_packed:
+            from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.glm54_packed_attention import (
+                Glm54PackedAttention,
+                attend_bf16_banks,
+            )
+
+            op = impl.fmha_impl
+            op.glm54_packed_attention = Glm54PackedAttention()
+            op.precomputed_kv_offsets = torch.zeros(
+                local_ids.numel(), device=device, dtype=torch.int32
+            )
+            # The fixture's indices already encode rank-major logical rows.
+            op.sharded_kv_restore_indices = torch.arange(
+                global_rows, device=device, dtype=torch.int32
+            )
+            op.kv_lora_rank = 512
+            op.qk_rope_head_dim = 64
+            op.top_k = 2048
+            with patch.object(cp, "_get_group", return_value=dist.group.WORLD):
+                global_out = cp.SparseMlaFp8CPOp._attend_glm54_selected_global(
+                    op, q[local_ids], local_cache, topk, padded_queries
+                )
         impl._apply_input_bmm = lambda q, _: q
         impl._apply_output_bmm = lambda output, _: output
         args = (
@@ -224,7 +258,15 @@ def _selected_cp_native_worker(rank, world_size, rendezvous, all_queries_valid=F
         with (
             patch.object(cp, "_get_group", return_value=dist.group.WORLD),
             patch.object(cp, "MAX_SELECTED_QUERY_ROWS", 16),
-            patch.object(cp, "choose_dense_cp_kv", return_value=False),
+            patch.object(
+                cp,
+                "choose_dense_cp_kv",
+                side_effect=(
+                    AssertionError("provider attention used a dense history gather")
+                    if provider_packed else None
+                ),
+                return_value=False,
+            ),
         ):
             selected = impl._attend_loop_cp_selected_bf16(*args, selection_source=topk)
             assert len(impl._loop_cp_selection_plan.tiles) == 2
@@ -239,8 +281,23 @@ def _selected_cp_native_worker(rank, world_size, rendezvous, all_queries_valid=F
             return
 
         dense = torch.empty((global_rows + 6, width), device=device, dtype=dtype)
-        upconvert_contiguous_mla_rows(dense_cache.kv_cache_base, dense[:global_rows])
-        upconvert_contiguous_mla_rows(swa, dense[global_rows:])
+        if unit_fp8_scales:
+            # Build the reference without the cache writer, row exchange or
+            # cache upconverter. Unselected holes in the last page stay zero.
+            dense.zero_()
+            dense[full_slots, :512] = ckv.to(torch.float8_e4m3fn).to(dtype)
+            dense[full_slots, 512:] = rope.to(torch.float8_e4m3fn).to(dtype)
+            dense[global_rows:, :512] = (ckv[:6] * 0.125).to(torch.float8_e4m3fn).to(dtype)
+            dense[global_rows:, 512:] = rope[:6].to(torch.float8_e4m3fn).to(dtype)
+        else:
+            upconvert_contiguous_mla_rows(dense_cache.kv_cache_base, dense[:global_rows])
+            upconvert_contiguous_mla_rows(swa, dense[global_rows:])
+        if provider_packed:
+            expected_global = attend_bf16_banks(
+                q[local_ids], dense[:global_rows].unsqueeze(1), topk,
+                impl.fmha_impl.scale,
+            )
+            torch.testing.assert_close(global_out, expected_global, rtol=0, atol=0)
         expected = impl._attend_loop_cp_bf16(
             q, local_ids, dense, topk, window, global_rows, 54
         )
@@ -524,6 +581,42 @@ class LoopSwaCpEightRankNativeTest(unittest.TestCase):
 
     def test_idle_ranks_and_padded_query_rows(self):
         self._check_selected_rows(all_queries_valid=False)
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available()
+    and torch.cuda.device_count() >= 2
+    and all(torch.cuda.get_device_capability(rank)[0] == 10 for rank in range(2)),
+    "requires two SM10x GPUs for native unit-FP8 CP sparse KV exchange",
+)
+class LoopSwaCpUnitFp8Test(unittest.TestCase):
+    def test_partial_pages_and_empty_query_rank_match_direct_cast(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "shared"
+            mp.spawn(
+                _selected_cp_native_worker,
+                args=(2, path.as_uri(), False, True),
+                nprocs=2,
+                join=True,
+            )
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available()
+    and torch.cuda.device_count() >= 2
+    and all(torch.cuda.get_device_capability(rank) == (10, 3) for rank in range(2)),
+    "requires two SM103 GPUs for provider packed CP sparse exchange",
+)
+class Glm54ProviderPackedCpTest(unittest.TestCase):
+    def test_global_and_loop_read_selected_partial_pages_with_empty_rank(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "shared"
+            mp.spawn(
+                _selected_cp_native_worker,
+                args=(2, path.as_uri(), False, False, True),
+                nprocs=2,
+                join=True,
+            )
 
 
 if __name__ == "__main__":

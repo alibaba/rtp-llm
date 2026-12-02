@@ -20,7 +20,13 @@ class MlaKVCacheWriteOp:
         kv_cache_dtype: KvCacheDataType,
         *,
         power_of_two_scales: bool = False,
+        unit_fp8_scales: bool = False,
     ) -> None:
+        if unit_fp8_scales and (
+            power_of_two_scales or kv_cache_dtype != KvCacheDataType.FP8
+        ):
+            raise ValueError("GLM5.4 unit scales require packed FP8 MLA KV")
+        self.unit_fp8_scales = unit_fp8_scales
         self.kv_cache_type = (
             "fp8_ds_mla" if kv_cache_dtype == KvCacheDataType.FP8 else "auto"
         )
@@ -56,6 +62,21 @@ class MlaKVCacheWriteOp:
                 slot_mapping = fmha_params.slot_mapping[total_global_ids]
             else:
                 slot_mapping = fmha_params.slot_mapping
+            if self.unit_fp8_scales:
+                from rtp_llm.models_py.triton_kernels.sparse_mla.cp_cache_fusion import (
+                    try_indexed_cache_write,
+                )
+
+                if not try_indexed_cache_write(
+                    append_ckv_t,
+                    key_pe,
+                    None,
+                    slot_mapping.contiguous(),
+                    kv_cache.kv_cache_base.view(torch.uint8),
+                    unit_fp8_scales=True,
+                ):
+                    raise ValueError("Unsupported KV tensor layout for GLM5.4 unit scales")
+                return
             compute_ops.concat_and_cache_mla(
                 append_ckv_t,
                 key_pe,

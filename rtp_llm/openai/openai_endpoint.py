@@ -207,6 +207,7 @@ class OpenaiEndpoint(object):
         config: GenerateConfig,
         renderer: CustomChatRenderer,
         input_ids: Optional[List[int]],
+        request: Optional[ChatCompletionRequest] = None,
     ) -> Optional[ReasoningFormat]:
         if config.thinking_mode not in (
             ThinkingMode.ENABLED,
@@ -214,7 +215,12 @@ class OpenaiEndpoint(object):
         ):
             return None
 
-        base_format = renderer.get_reasoning_format()
+        if request is not None and getattr(
+            renderer, "uses_native_reasoning_prompt", False
+        ) is True:
+            base_format = renderer.get_reasoning_format_for_request(request)
+        else:
+            base_format = renderer.get_reasoning_format()
         if config.thinking_mode == ThinkingMode.ENABLED:
             return base_format
         think_start_tag = normalize_think_tag(self.generate_env_config.think_start_tag)
@@ -332,6 +338,13 @@ class OpenaiEndpoint(object):
                 and config.num_return_sequences <= 1
                 and renderer.resolve_thinking_mode(request) != ThinkingMode.ADAPTIVE
             )
+            # GLM5.4 logprobs responses use the raw token renderer. Keep
+            # compact scores for its reasoning tokens as well.
+            config.logprobs_include_reasoning = (
+                config.return_logprobs
+                and getattr(self, "_glm_loop_checkpoint", False)
+                and getattr(renderer, "uses_native_reasoning_prompt", False) is True
+            )
             config.top_logprobs = (
                 (request.top_logprobs or 0) if config.return_logprobs else 0
             )
@@ -395,7 +408,7 @@ class OpenaiEndpoint(object):
                 else config.thinking_mode == ThinkingMode.ENABLED
             ),
             reasoning_format=self._reasoning_format_for_prompt(
-                config, renderer, input_ids
+                config, renderer, input_ids, request=request
             ),
         )
         if request.debug_info:
@@ -490,6 +503,8 @@ class OpenaiEndpoint(object):
         choice_generator: Optional[AsyncGenerator[StreamResponseObject, None]],
         debug_info: Optional[DebugInfo],
         tokenizer: Optional[Any] = None,
+        *,
+        model: Optional[str] = None,
     ) -> ChatCompletionResponse:
         all_choices = []
         usage = None
@@ -593,7 +608,7 @@ class OpenaiEndpoint(object):
             choices=all_choices,
             usage=usage,
             aux_info=aux_info,
-            model="",
+            model=model or "",
             debug_info=debug_info,
             extra_outputs=extra_outputs,
         )
@@ -603,6 +618,8 @@ class OpenaiEndpoint(object):
         choice_generator: AsyncGenerator[StreamResponseObject, None],
         debug_info: Optional[DebugInfo],
         tokenizer: Optional[Any] = None,
+        *,
+        model: Optional[str] = None,
     ) -> CompleteResponseAsyncGenerator:
         # prompt_logits is attached by renderer.generate_choice on the last StreamResponseObject;
         # capture it here so collect_with_prompt_logits can attach it to the final ChatCompletionResponse.
@@ -632,6 +649,7 @@ class OpenaiEndpoint(object):
                     choices=response.choices,
                     usage=response.usage,
                     aux_info=response.aux_info,
+                    model=model,
                     debug_info=debug_info if not debug_info_responded else output,
                     extra_outputs=response.extra_outputs,
                 )
@@ -639,7 +657,7 @@ class OpenaiEndpoint(object):
 
         async def collect_with_prompt_logits(generator):
             resp = await OpenaiEndpoint._collect_complete_response(
-                generator, debug_info=debug_info, tokenizer=tokenizer
+                generator, debug_info=debug_info, tokenizer=tokenizer, model=model
             )
             if "data" in captured_prompt_logits:
                 resp.prompt_logprobs = captured_prompt_logits["data"]
@@ -733,7 +751,15 @@ class OpenaiEndpoint(object):
                 "GLM Loop partial messages must contain text only; media cannot be used as an output prefix.",
             )
         prepopulate_str = ""
-        if len(chat_request.messages) > 0 and chat_request.messages[-1].partial:
+        native_partial = (
+            not chat_request.user_template
+            and getattr(renderer, "uses_native_reasoning_prompt", False) is True
+        )
+        if (
+            chat_request.messages
+            and chat_request.messages[-1].partial
+            and not native_partial
+        ):
             prepopulate_str = str(chat_request.messages[-1].content)
             chat_request.messages.pop()
         from rtp_llm.openai.reasoning_effort import validate_reasoning_effort_for_model
@@ -878,7 +904,10 @@ class OpenaiEndpoint(object):
         )
 
         return self._complete_stream_response(
-            choice_generator, debug_info, self.tokenizer
+            choice_generator,
+            debug_info,
+            self.tokenizer,
+            model=chat_request.model or self.model_name,
         )
 
     def _prepare_chat_input(self, request_id: int, chat_request):
@@ -946,7 +975,10 @@ class OpenaiEndpoint(object):
             merged_gen, chat_request, generate_config
         )
         resp = await self._collect_complete_response(
-            choice_generator, None, self.tokenizer
+            choice_generator,
+            None,
+            self.tokenizer,
+            model=chat_request.model or self.model_name,
         )
         if prompt_logits_data is not None:
             resp.prompt_logprobs = prompt_logits_data

@@ -55,6 +55,28 @@ def _ceil_positive_normal_to_pow2(scale):
     return ((bits + 0x007FFFFF) & 0x7F800000).to(tl.float32, bitcast=True)
 
 
+@triton.jit
+def _round_glm54_unit_fp8(x):
+    return x.to(tl.float32).to(tl.float8e4nv).to(tl.float32).to(tl.bfloat16)
+
+
+@triton.jit
+def _round_mla_query_kernel(Q, N, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    values = tl.load(Q + offsets, mask=offsets < N, other=0)
+    tl.store(Q + offsets, _round_glm54_unit_fp8(values), mask=offsets < N)
+
+
+def round_mla_query_to_unit_fp8_(query: torch.Tensor) -> None:
+    """Apply the unit E4M3 conversion to an already absorbed, rotated query."""
+    if query.numel():
+        assert query.is_cuda and query.dtype == torch.bfloat16 and query.is_contiguous()
+        block = 256
+        _round_mla_query_kernel[(triton.cdiv(query.numel(), block),)](
+            query, query.numel(), BLOCK=block
+        )
+
+
 # ---- BF16 KV cache path ("auto") ------------------------------------------
 @triton.jit
 def _fused_qk_rope_cat_cache_mla_bf16_kernel(
@@ -204,6 +226,7 @@ def _fused_qk_rope_cat_cache_mla_fp8_kernel(
     H_TILES: tl.constexpr,
     NUM_K_BLOCKS: tl.constexpr,
     POWER_OF_TWO_SCALES: tl.constexpr,
+    UNIT_FP8_SCALES: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
     h_blk = tl.program_id(1)
@@ -269,13 +292,16 @@ def _fused_qk_rope_cat_cache_mla_fp8_kernel(
         tile_off = tile_id * QUANT_BLOCK
         elem_off = tl.arange(0, QUANT_BLOCK)
         ck_tile = tl.load(COMPRESSED_KV + ck_base + tile_off + elem_off).to(tl.float32)
-        max_abs = tl.max(tl.abs(ck_tile))
-        tile_scale = tl.maximum(max_abs / 448.0, scale_min)
-        if POWER_OF_TWO_SCALES:
-            # Match concat_and_cache_ds_mla_kernel. The scale is positive and
-            # normal, so discarding the mantissa after adding its mask rounds up.
-            tile_scale = _ceil_positive_normal_to_pow2(tile_scale)
-        fp8_vals = (ck_tile / tile_scale).to(tl.float8e4nv)
+        if UNIT_FP8_SCALES:
+            tile_scale = 1.0
+            fp8_vals = ck_tile.to(tl.float8e4nv)
+        else:
+            max_abs = tl.max(tl.abs(ck_tile))
+            tile_scale = tl.maximum(max_abs / 448.0, scale_min)
+            if POWER_OF_TWO_SCALES:
+                # Match concat_and_cache_ds_mla_kernel's upward rounding.
+                tile_scale = _ceil_positive_normal_to_pow2(tile_scale)
+            fp8_vals = (ck_tile / tile_scale).to(tl.float8e4nv)
         tl.store(KV_CACHE_FP8 + kvc_base + tile_off + elem_off, fp8_vals)
         tl.store(KV_CACHE_FP32 + scale_base + tile_id, tile_scale)
 
@@ -306,6 +332,9 @@ def _fused_qk_rope_cat_cache_mla_fp8_kernel(
             k_y2_bf = k_y2.to(tl.bfloat16)
             tl.store(K_PE + kpe_off + rh, k_y1_bf)
             tl.store(K_PE + kpe_off + HALF_ROPE + rh, k_y2_bf)
+            if UNIT_FP8_SCALES:
+                k_y1_bf = _round_glm54_unit_fp8(k_y1_bf)
+                k_y2_bf = _round_glm54_unit_fp8(k_y2_bf)
             tl.store(KV_CACHE_BF16 + rope_bf16_base + rh, k_y1_bf, mask=slot_valid)
             tl.store(
                 KV_CACHE_BF16 + rope_bf16_base + HALF_ROPE + rh,
@@ -321,6 +350,9 @@ def _fused_qk_rope_cat_cache_mla_fp8_kernel(
             k_yo_bf = k_yo.to(tl.bfloat16)
             tl.store(K_PE + kpe_off + 2 * rh, k_ye_bf)
             tl.store(K_PE + kpe_off + 2 * rh + 1, k_yo_bf)
+            if UNIT_FP8_SCALES:
+                k_ye_bf = _round_glm54_unit_fp8(k_ye_bf)
+                k_yo_bf = _round_glm54_unit_fp8(k_yo_bf)
             tl.store(KV_CACHE_BF16 + rope_bf16_base + 2 * rh, k_ye_bf, mask=slot_valid)
             tl.store(
                 KV_CACHE_BF16 + rope_bf16_base + 2 * rh + 1,
@@ -343,6 +375,7 @@ def fused_qk_rope_cat_cache_mla(
     kv_cache_type: str = "auto",
     *,
     power_of_two_scales: bool = False,
+    unit_fp8_scales: bool = False,
 ) -> None:
     """Fused RoPE + paged KV cache write for sparse MLA.
 
@@ -361,7 +394,10 @@ def fused_qk_rope_cat_cache_mla(
         is_neox_style: True for NEOX rotation
         kv_cache_type: "auto" or "fp8_ds_mla"
         power_of_two_scales: Use E8M0-representable FP32 scales for sparse FP8 MLA.
+        unit_fp8_scales: Store unit-scale FP8 latent and FP8-rounded BF16 RoPE.
     """
+    if unit_fp8_scales and (power_of_two_scales or kv_cache_type != "fp8_ds_mla"):
+        raise ValueError("Unit FP8 scales require the packed FP8 MLA cache")
     assert q.dim() == 3 and q.dtype == torch.bfloat16
     assert compressed_kv.dim() == 2 and compressed_kv.dtype == torch.bfloat16
     assert k_pe.dim() == 2 and k_pe.dtype == torch.bfloat16
@@ -457,6 +493,7 @@ def fused_qk_rope_cat_cache_mla(
             H_TILES=h_tiles,
             NUM_K_BLOCKS=_NUM_FP8_K_BLOCKS,
             POWER_OF_TWO_SCALES=power_of_two_scales,
+            UNIT_FP8_SCALES=unit_fp8_scales,
             num_warps=2,
             num_stages=2,
         )

@@ -67,6 +67,12 @@ py_test(
     exec_properties = {"gpu": "RTX_5000_PRO_CU13", "gpu_count": "1"},
 )
 
+models_py_test(
+    name = "glm54_fp8_linear_test",
+    src = "glm54_fp8_linear_test.py",
+    gpu = "SM103_CU13",
+)
+
 py_library(
     testonly = True,
     name = "vocab_gather_test_support",

@@ -162,6 +162,8 @@ class Glm5Cmp:
             return reason
         if str(getattr(self.config, "model_type", "")) not in _SUPPORTED_MODEL_TYPES:
             return "unsupported model type"
+        if getattr(self.config, "_glm_loop_checkpoint", False):
+            return "GLM5 CMP does not support GLM5.4 residual and MLA cache semantics"
         attn = self.config.attn_config
         if not bool(getattr(attn, "use_mla", False)):
             return "attention is not MLA"

@@ -197,6 +197,66 @@ TEST(PPStageCacheConfigTest, SparseMlaFp8VersionChangesKeysWithoutChangingCacheG
     EXPECT_EQ(old_spec.block_size_bytes(), 4 * 656u);
     EXPECT_EQ(new_spec.block_size_bytes(), old_spec.block_size_bytes());
     EXPECT_NE(new_spec.fingerprint(), old_spec.fingerprint());
+
+    model.attn_config.mla_fp8_power_of_two_scales = false;
+    model.attn_config.mla_fp8_glm54_v32_scales   = true;
+    const auto native_prefill = CacheConfigCreator::createConfig(model, prefill_layout, KVCacheConfig{});
+    const auto native_decode  = CacheConfigCreator::createConfig(model, decode_layout, KVCacheConfig{});
+    const auto& native_spec = *native_prefill.topology().groups().front().spec;
+    EXPECT_EQ(native_spec.storage_format_version, 2u);
+    EXPECT_EQ(native_decode.topology().groups().front().spec->storage_format_version, 2u);
+    EXPECT_EQ(native_spec.block_size_bytes(), old_spec.block_size_bytes());
+    EXPECT_NE(native_spec.fingerprint(), old_spec.fingerprint());
+    EXPECT_NE(native_spec.fingerprint(), new_spec.fingerprint());
+    EXPECT_NE(native_prefill.cache_key_hash_seed, legacy.cache_key_hash_seed);
+    EXPECT_NE(native_prefill.cache_key_hash_seed, prefill.cache_key_hash_seed);
+    EXPECT_EQ(native_prefill.cache_key_hash_seed, native_decode.cache_key_hash_seed);
+
+    model.attn_config.mla_fp8_glm54_unit_scales = true;
+    const auto unit_prefill = CacheConfigCreator::createConfig(model, prefill_layout, KVCacheConfig{});
+    const auto unit_decode  = CacheConfigCreator::createConfig(model, decode_layout, KVCacheConfig{});
+    const auto& unit_spec = *unit_prefill.topology().groups().front().spec;
+    EXPECT_EQ(unit_spec.storage_format_version, 3u);
+    EXPECT_EQ(unit_decode.topology().groups().front().spec->storage_format_version, 3u);
+    EXPECT_EQ(unit_spec.block_size_bytes(), native_spec.block_size_bytes());
+    EXPECT_NE(unit_spec.fingerprint(), native_spec.fingerprint());
+    EXPECT_NE(unit_prefill.cache_key_hash_seed, legacy.cache_key_hash_seed);
+    EXPECT_NE(unit_prefill.cache_key_hash_seed, prefill.cache_key_hash_seed);
+    EXPECT_NE(unit_prefill.cache_key_hash_seed, native_prefill.cache_key_hash_seed);
+    EXPECT_EQ(unit_prefill.cache_key_hash_seed, unit_decode.cache_key_hash_seed);
+
+    model.attn_config.mla_fp8_glm54_v32_scales    = false;
+    model.attn_config.mla_fp8_glm54_unit_scales   = false;
+    model.attn_config.mla_fp8_glm54_packed_sparse = true;
+    const auto  packed_prefill = CacheConfigCreator::createConfig(model, prefill_layout, KVCacheConfig{});
+    const auto  packed_decode  = CacheConfigCreator::createConfig(model, decode_layout, KVCacheConfig{});
+    const auto& packed_spec    = *packed_prefill.topology().groups().front().spec;
+    EXPECT_EQ(packed_spec.storage_format_version, 4u);
+    EXPECT_EQ(packed_decode.topology().groups().front().spec->storage_format_version, 4u);
+    EXPECT_EQ(packed_spec.block_size_bytes(), old_spec.block_size_bytes());
+    EXPECT_EQ(packed_spec.scale_block_size_bytes(), 0u);
+    EXPECT_NE(packed_spec.fingerprint(), native_spec.fingerprint());
+    EXPECT_NE(packed_spec.fingerprint(), unit_spec.fingerprint());
+    EXPECT_NE(packed_prefill.cache_key_hash_seed, legacy.cache_key_hash_seed);
+    EXPECT_NE(packed_prefill.cache_key_hash_seed, prefill.cache_key_hash_seed);
+    EXPECT_NE(packed_prefill.cache_key_hash_seed, native_prefill.cache_key_hash_seed);
+    EXPECT_NE(packed_prefill.cache_key_hash_seed, unit_prefill.cache_key_hash_seed);
+    EXPECT_EQ(packed_prefill.cache_key_hash_seed, packed_decode.cache_key_hash_seed);
+
+    // Linear projections can change future KV bytes even at the same width.
+    model.attn_config.glm54_source_fp32_linear = true;
+    const auto source_prefill = CacheConfigCreator::createConfig(model, prefill_layout, KVCacheConfig{});
+    const auto source_decode  = CacheConfigCreator::createConfig(model, decode_layout, KVCacheConfig{});
+    const auto& source_spec   = *source_prefill.topology().groups().front().spec;
+    EXPECT_EQ(source_spec.storage_format_version, 260u);
+    EXPECT_EQ(source_decode.topology().groups().front().spec->storage_format_version, 260u);
+    EXPECT_EQ(source_spec.block_size_bytes(), packed_spec.block_size_bytes());
+    EXPECT_NE(source_spec.fingerprint(), packed_spec.fingerprint());
+    EXPECT_NE(source_prefill.cache_key_hash_seed, packed_prefill.cache_key_hash_seed);
+    EXPECT_EQ(source_prefill.cache_key_hash_seed, source_decode.cache_key_hash_seed);
+
+    model.attn_config.mla_fp8_glm54_v32_scales = true;
+    EXPECT_THROW(CacheConfigCreator::createConfig(model, prefill_layout, KVCacheConfig{}), std::exception);
 }
 
 TEST(PPStageCacheConfigTest, WarmupUsesStageLocalTopologyAndSmallFinalizedPools) {

@@ -80,6 +80,7 @@ def _fused_add_rmsnorm_fp8_quant_singlepass_kernel(
     BLOCK_N: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     SCALE_UE8M0: tl.constexpr,
+    ROUND_RESIDUAL: tl.constexpr,
 ):
     """Single-pass: load whole row → r_new in registers → reuse for normalize+quant.
 
@@ -95,17 +96,15 @@ def _fused_add_rmsnorm_fp8_quant_singlepass_kernel(
     r = tl.load(residual_ptr + token_id * stride_r_t + offs, mask=mask, other=0.0).to(
         tl.float32
     )
-    # Match production ``RMSResNorm`` (= ``rtp_llm_ops.fused_add_rmsnorm`` =
-    # flashinfer single-pass): r + h is computed in fp32 and used DIRECTLY
-    # for the rmsnorm reduction WITHOUT a bf16 round-trip. Only the residual
-    # store rounds to bf16. A round-trip on r_new introduces a ~6e-2 max
-    # bf16 diff vs production and causes per-layer cascading divergence.
     r_new = r + h
+    rounded_residual = r_new.to(tl.bfloat16)
     tl.store(
         residual_ptr + token_id * stride_r_t + offs,
-        r_new.to(tl.bfloat16),
+        rounded_residual,
         mask=mask,
     )
+    if ROUND_RESIDUAL:
+        r_new = rounded_residual.to(tl.float32)
     sq_sum = tl.sum(r_new * r_new)
     rsqrt_val = tl.rsqrt(sq_sum / H + eps)
 
@@ -204,6 +203,7 @@ def _fused_add_rmsnorm_fp8_quant_dual_output_singlepass_kernel(
     BLOCK_N: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     SCALE_UE8M0: tl.constexpr,
+    ROUND_RESIDUAL: tl.constexpr,
 ):
     """Single-pass dual-output: also stores bf16 normed alongside fp8.
 
@@ -219,19 +219,15 @@ def _fused_add_rmsnorm_fp8_quant_dual_output_singlepass_kernel(
     r = tl.load(residual_ptr + token_id * stride_r_t + offs, mask=mask, other=0.0).to(
         tl.float32
     )
-    # Precision-alignment with baseline: baseline performs bf16 in-place add
-    # then re-reads the bf16 residual for rmsnorm. We round-trip r_new through
-    # bf16 here to match exactly (otherwise the fp32 r_new used directly for
-    # sq_sum produces 1-ULP-different normed output, which is bit-different
-    # from baseline and accumulates across all transformer layers).
-    # Match production single-pass fused_add_rmsnorm: r + h stays in fp32
-    # for the rmsnorm reduction; only the residual store rounds to bf16.
     r_new = r + h
+    rounded_residual = r_new.to(tl.bfloat16)
     tl.store(
         residual_ptr + token_id * stride_r_t + offs,
-        r_new.to(tl.bfloat16),
+        rounded_residual,
         mask=mask,
     )
+    if ROUND_RESIDUAL:
+        r_new = rounded_residual.to(tl.float32)
     sq_sum = tl.sum(r_new * r_new)
     rsqrt_val = tl.rsqrt(sq_sum / H + eps)
 
@@ -381,6 +377,8 @@ def fused_add_rmsnorm_fp8_quant_with_bf16_output(
     eps: float = 1e-6,
     group_size: int = 128,
     scale_ue8m0: bool = False,
+    *,
+    round_residual: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Same as ``fused_add_rmsnorm_fp8_quant`` but also returns bf16 normed."""
     assert hidden_states.dim() == 2, "hidden_states must be 2-D"
@@ -437,6 +435,7 @@ def fused_add_rmsnorm_fp8_quant_with_bf16_output(
         BLOCK_N=block_n,
         GROUP_SIZE=group_size,
         SCALE_UE8M0=scale_ue8m0,
+        ROUND_RESIDUAL=round_residual,
         num_warps=_select_num_warps(H),
     )
     return bf16_out, fp8_out, scale_out
@@ -449,10 +448,13 @@ def fused_add_rmsnorm_fp8_quant(
     eps: float = 1e-6,
     group_size: int = 128,
     scale_ue8m0: bool = False,
+    *,
+    round_residual: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused add-residual + RMSNorm + per-token-group FP8 quant.
 
     Modifies ``residual`` in-place (``residual += hidden_states``).
+    With ``round_residual``, RMSNorm reads the same BF16 sum stored in residual.
     Returns ``(fp8_output, scale)`` matching DeepGEMM's expected layout.
     """
     assert hidden_states.dim() == 2, "hidden_states must be 2-D"
@@ -506,6 +508,7 @@ def fused_add_rmsnorm_fp8_quant(
         BLOCK_N=block_n,
         GROUP_SIZE=group_size,
         SCALE_UE8M0=scale_ue8m0,
+        ROUND_RESIDUAL=round_residual,
         num_warps=_select_num_warps(H),
     )
     return fp8_out, scale_out

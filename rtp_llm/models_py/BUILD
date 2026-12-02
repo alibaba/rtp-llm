@@ -6,11 +6,29 @@ exports_files(
     visibility = ["//rtp_llm/models_py/modules/factory/linear/test:__pkg__"],
 )
 
+genrule(
+    name = "glm54_flashmla_v32_runtime",
+    srcs = [
+        "@glm54_flashmla_v32_cuda13_x86//:flash_mla/_C_legacy.abi3.so",
+        "@glm54_flashmla_v32_cuda13_x86//:sgl_flash_mla-1.0.5.dist-info/licenses/LICENSE",
+    ],
+    outs = [
+        "utils/_glm54_flashmla_v32.so",
+        "utils/GLM54_FLASHMLA_LICENSE",
+    ],
+    cmd = "cp $(location @glm54_flashmla_v32_cuda13_x86//:flash_mla/_C_legacy.abi3.so) $(location utils/_glm54_flashmla_v32.so)" +
+          " && cp $(location @glm54_flashmla_v32_cuda13_x86//:sgl_flash_mla-1.0.5.dist-info/licenses/LICENSE) $(location utils/GLM54_FLASHMLA_LICENSE)",
+)
+
 py_library(
     name = "utils",
     srcs = glob([
         "utils/*.py",
     ]),
+    data = select({
+        "@//:using_cuda13_x86": [":glm54_flashmla_v32_runtime"],
+        "//conditions:default": [],
+    }),
     visibility = ["//visibility:public"],
     deps = ["//rtp_llm:torch"],
 )

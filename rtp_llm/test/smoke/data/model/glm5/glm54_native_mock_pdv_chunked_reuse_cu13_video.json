@@ -1,0 +1,161 @@
+{
+    "model_type": "glm_5",
+    "model_path": "${GLM54_NATIVE_MOCK_CHECKPOINT}",
+    "endpoint": "/v1/chat/completions",
+    "query_result": [
+        {
+            "query": {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "video_url",
+                                "video_url": {
+                                    "url": "data:video/mp4;base64,AAAAHGZ0eXBpc29tAAACAGlzb21pc28ybXA0MQAAAAhmcmVlAAAFQm1kYXQAAAGzABAHAAABthMCjBStsDWC+Ntv422/jbb+Ntv422/jbb9/AACOJGClbYGsF8bbfxtt/G238bbfxtt/G237AACcJGClbYGsF8bbfxtt/G238bbfxtt/G237AACqJGClbYGsF8bbfxtt/G238bbfxtt/G237AAC4JGClbYGsF8bbfxtt/G238bbfxtt/G237AADGJGClbYGsF8bbfxtt/G238bbfxtt/G237AAABswAQBwAAAbYXBIwVjbA0yo22/jbb+Ntv422/jbb+Ntv3AACORGCsbYGmVG238bbfxtt/G238bbfxtt+/AACcRGCsbYGmVG238bbfxtt/G238bbfxtt+/AACqRGCsbYGmVG238bbfxtt/G238bbfxtt+/AAC4RGCsbYGmVG238bbfxtt/G238bbfxtt+/AADGRGCsbYGmVG238bbfxtt/G238bbfxtt+/AAABswAQBwAAAbYbB4wptsDANjbb+Ntv422/jbb+Ntv422/fAACOdGFNtgYBsbbfxtt/G238bbfxtt/G234AAJx0YU22BgGxtt/G238bbfxtt/G238bbfgAAqnRhTbYGAbG238bbfxtt/G238bbfxtt+AAC4dGFNtgYBsbbfxtt/G238bbfxtt/G234AAMZ0YU22BgGxtt/G238bbfxtt/G238bbfgAAAbMAEAcAAAG2HwqML7bB3HI22/jbb+Ntv422/jbb+Ntv3wAAjqRhfbYO45G238bbfxtt/G238bbfxtt+AACcpGF9tg7jkbbfxtt/G238bbfxtt/G234AAKqkYX22DuORtt/G238bbfxtt/G238bbfgAAuKRhfbYO45G238bbfxtt/G238bbfxtt+AADGpGF9tg7jkbbfxtt/G238bbfxtt/G234AAAGzABBHAAABthMNjEzbBsDGNtv422/jbb+Ntv422/jbb98AAI7UYmbYNYYxtt/G238bbfxtt/G238bbfgAAnNRiZtg1hjG238bbfxtt/G238bbfxtt+AACq1GJm2DWGMbbfxtt/G238bbfxtt/G234AALjUYmbYNYYxtt/G238bbfxtt/G238bbfgAAxtRiZtg2BjG238bbfxtt/G238bbfxtt+AAABswAQRwAAAbYXEIxW2wZw2jbb+Ntv422/jbb+Ntv422/fAACPBGK22DOG0bbfxtt/G238bbfxtt/G234AAJ0EYrbYM4bRtt/G238bbfxtt/G238bbfgAAqwRittgzhtG238bbfxtt/G238bbfxtt+AAC5BGK22DOG0bbfxtt/G238bbfxtt/G234AAMcEYrbYM4bRtt/G238bbfxtt/G238bbfgAAAbMAEEcAAAG2GxOMg2wYA5jbb+Ntv422/jbb+Ntv422/fwAAjzRkG2DAHMbbfxtt/G238bbfxtt/G237AACdNGQbYMAcxtt/G238bbfxtt/G238bbfsAAKs0ZBtgwBzG238bbfxtt/G238bbfxtt+wAAuTRkG2DAHMbbfxtt/G238bbfxtt/G237AADHNGQbYMAcxtt/G238bbfxtt/G238bbfsAAAGzABBHAAABth8WjJtsPA9jbb+Ntv422/jbb+Ntv422/QAAj2Rk22Hgextt/G238bbfxtt/G238bbfvAACdZGTbYeB7G238bbfxtt/G238bbfxtt+8AAKtkZNth4Hsbbfxtt/G238bbfxtt/G237wAAuWRk22Hgextt/G238bbfxtt/G238bbfvAADHZGTbYeB7G238bbfxtt/G238bbfxtt+8AAANQbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAB9AAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAnt0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAB9AAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAHAAAABUAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAfQAAAAAAABAAAAAAHzbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAAAgABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABnm1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAV5zdGJsAAAA2nN0c2QAAAAAAAAAAQAAAMptcDR2AAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAHAAVABIAAAASAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAAYGVzZHMAAAAAA4CAgE8AAQAEgICAQSARAAAAAAAU6AAAAAAFgICALwAAAbABAAABtYkTAAABAAAAASAAxI2IACUDhAqUQwAAAbJMYXZjNjIuMTEuMTAwBoCAgAECAAAAFGJ0cnQAAAAAAAAU6AAAAAAAAAAYc3R0cwAAAAAAAAABAAAACAAAEAAAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAgAAAABAAAANHN0c3oAAAAAAAAAAAAAAAgAAACsAAAAqwAAAKYAAACmAAAApgAAAKYAAACmAAAApQAAABRzdGNvAAAAAAAAAAEAAAAsAAAAYXVkdGEAAABZbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAsaWxzdAAAACSpdG9vAAAAHGRhdGEAAAABAAAAAExhdmY2Mi4zLjEwMA=="
+                                }
+                            },
+                            {
+                                "type": "text",
+                                "text": "Observe the video timestamps. tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall Now describe the video briefly."
+                            }
+                        ]
+                    }
+                ],
+                "enable_thinking": false,
+                "max_tokens": 8,
+                "temperature": 1.0,
+                "stream": false,
+                "aux_info": true,
+                "top_k": 0,
+                "seed": 17,
+                "debug_info": true,
+                "trace_id": "glm54-native-video-cold",
+                "extra_configs": {
+                    "do_sample": false,
+                    "return_all_probs": 0
+                }
+            },
+            "result": {},
+            "compare_config": {
+                "skip_choices": true,
+                "skip_usage": true,
+                "output_health_check": {
+                    "min_prompt_tokens": 128,
+                    "expected_image_tokens": 0,
+                    "min_content_chars": 0,
+                    "required_finish_reason": "length",
+                    "forbidden_substrings": [
+                        "</think>"
+                    ],
+                    "expected_video_tokens": 24,
+                    "expected_completion_tokens": 8
+                },
+                "aux_info_health_check": {
+                    "required_pd_sep": true,
+                    "max_prefill_local_reuse_len": 0
+                },
+                "output_ids_health_check": {
+                    "vocab_size": 154856
+                },
+                "preserve_media_path": true,
+                "prefill_chunk_video_spans": [
+                    {
+                        "offset": 12,
+                        "length": 12,
+                        "position_grid": {
+                            "height": 3,
+                            "width": 4
+                        }
+                    },
+                    {
+                        "offset": 30,
+                        "length": 12,
+                        "position_grid": {
+                            "height": 3,
+                            "width": 4
+                        }
+                    }
+                ],
+                "prefill_chunk_video_prefix_reused": false
+            }
+        },
+        {
+            "query": {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "video_url",
+                                "video_url": {
+                                    "url": "data:video/mp4;base64,AAAAHGZ0eXBpc29tAAACAGlzb21pc28ybXA0MQAAAAhmcmVlAAAFQm1kYXQAAAGzABAHAAABthMCjBStsDWC+Ntv422/jbb+Ntv422/jbb9/AACOJGClbYGsF8bbfxtt/G238bbfxtt/G237AACcJGClbYGsF8bbfxtt/G238bbfxtt/G237AACqJGClbYGsF8bbfxtt/G238bbfxtt/G237AAC4JGClbYGsF8bbfxtt/G238bbfxtt/G237AADGJGClbYGsF8bbfxtt/G238bbfxtt/G237AAABswAQBwAAAbYXBIwVjbA0yo22/jbb+Ntv422/jbb+Ntv3AACORGCsbYGmVG238bbfxtt/G238bbfxtt+/AACcRGCsbYGmVG238bbfxtt/G238bbfxtt+/AACqRGCsbYGmVG238bbfxtt/G238bbfxtt+/AAC4RGCsbYGmVG238bbfxtt/G238bbfxtt+/AADGRGCsbYGmVG238bbfxtt/G238bbfxtt+/AAABswAQBwAAAbYbB4wptsDANjbb+Ntv422/jbb+Ntv422/fAACOdGFNtgYBsbbfxtt/G238bbfxtt/G234AAJx0YU22BgGxtt/G238bbfxtt/G238bbfgAAqnRhTbYGAbG238bbfxtt/G238bbfxtt+AAC4dGFNtgYBsbbfxtt/G238bbfxtt/G234AAMZ0YU22BgGxtt/G238bbfxtt/G238bbfgAAAbMAEAcAAAG2HwqML7bB3HI22/jbb+Ntv422/jbb+Ntv3wAAjqRhfbYO45G238bbfxtt/G238bbfxtt+AACcpGF9tg7jkbbfxtt/G238bbfxtt/G234AAKqkYX22DuORtt/G238bbfxtt/G238bbfgAAuKRhfbYO45G238bbfxtt/G238bbfxtt+AADGpGF9tg7jkbbfxtt/G238bbfxtt/G234AAAGzABBHAAABthMNjEzbBsDGNtv422/jbb+Ntv422/jbb98AAI7UYmbYNYYxtt/G238bbfxtt/G238bbfgAAnNRiZtg1hjG238bbfxtt/G238bbfxtt+AACq1GJm2DWGMbbfxtt/G238bbfxtt/G234AALjUYmbYNYYxtt/G238bbfxtt/G238bbfgAAxtRiZtg2BjG238bbfxtt/G238bbfxtt+AAABswAQRwAAAbYXEIxW2wZw2jbb+Ntv422/jbb+Ntv422/fAACPBGK22DOG0bbfxtt/G238bbfxtt/G234AAJ0EYrbYM4bRtt/G238bbfxtt/G238bbfgAAqwRittgzhtG238bbfxtt/G238bbfxtt+AAC5BGK22DOG0bbfxtt/G238bbfxtt/G234AAMcEYrbYM4bRtt/G238bbfxtt/G238bbfgAAAbMAEEcAAAG2GxOMg2wYA5jbb+Ntv422/jbb+Ntv422/fwAAjzRkG2DAHMbbfxtt/G238bbfxtt/G237AACdNGQbYMAcxtt/G238bbfxtt/G238bbfsAAKs0ZBtgwBzG238bbfxtt/G238bbfxtt+wAAuTRkG2DAHMbbfxtt/G238bbfxtt/G237AADHNGQbYMAcxtt/G238bbfxtt/G238bbfsAAAGzABBHAAABth8WjJtsPA9jbb+Ntv422/jbb+Ntv422/QAAj2Rk22Hgextt/G238bbfxtt/G238bbfvAACdZGTbYeB7G238bbfxtt/G238bbfxtt+8AAKtkZNth4Hsbbfxtt/G238bbfxtt/G237wAAuWRk22Hgextt/G238bbfxtt/G238bbfvAADHZGTbYeB7G238bbfxtt/G238bbfxtt+8AAANQbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAB9AAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAnt0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAB9AAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAHAAAABUAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAfQAAAAAAABAAAAAAHzbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAAAgABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABnm1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAV5zdGJsAAAA2nN0c2QAAAAAAAAAAQAAAMptcDR2AAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAHAAVABIAAAASAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAAYGVzZHMAAAAAA4CAgE8AAQAEgICAQSARAAAAAAAU6AAAAAAFgICALwAAAbABAAABtYkTAAABAAAAASAAxI2IACUDhAqUQwAAAbJMYXZjNjIuMTEuMTAwBoCAgAECAAAAFGJ0cnQAAAAAAAAU6AAAAAAAAAAYc3R0cwAAAAAAAAABAAAACAAAEAAAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAgAAAABAAAANHN0c3oAAAAAAAAAAAAAAAgAAACsAAAAqwAAAKYAAACmAAAApgAAAKYAAACmAAAApQAAABRzdGNvAAAAAAAAAAEAAAAsAAAAYXVkdGEAAABZbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAsaWxzdAAAACSpdG9vAAAAHGRhdGEAAAABAAAAAExhdmY2Mi4zLjEwMA=="
+                                }
+                            },
+                            {
+                                "type": "text",
+                                "text": "Observe the video timestamps. tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall tall Now describe the video briefly."
+                            }
+                        ]
+                    }
+                ],
+                "enable_thinking": false,
+                "max_tokens": 8,
+                "temperature": 1.0,
+                "stream": false,
+                "aux_info": true,
+                "top_k": 0,
+                "seed": 17,
+                "debug_info": true,
+                "trace_id": "glm54-native-video-warm",
+                "extra_configs": {
+                    "do_sample": false,
+                    "return_all_probs": 0
+                }
+            },
+            "result": {},
+            "compare_config": {
+                "skip_choices": true,
+                "skip_usage": true,
+                "output_health_check": {
+                    "min_prompt_tokens": 128,
+                    "expected_image_tokens": 0,
+                    "min_content_chars": 0,
+                    "required_finish_reason": "length",
+                    "forbidden_substrings": [
+                        "</think>"
+                    ],
+                    "expected_video_tokens": 24,
+                    "expected_completion_tokens": 8
+                },
+                "aux_info_health_check": {
+                    "required_pd_sep": true,
+                    "min_prefill_local_reuse_len": 64
+                },
+                "output_ids_health_check": {
+                    "vocab_size": 154856
+                },
+                "preserve_media_path": true,
+                "prefill_chunk_video_spans": [
+                    {
+                        "offset": 12,
+                        "length": 12,
+                        "position_grid": {
+                            "height": 3,
+                            "width": 4
+                        }
+                    },
+                    {
+                        "offset": 30,
+                        "length": 12,
+                        "position_grid": {
+                            "height": 3,
+                            "width": 4
+                        }
+                    }
+                ],
+                "prefill_chunk_video_prefix_reused": true
+            }
+        }
+    ]
+}

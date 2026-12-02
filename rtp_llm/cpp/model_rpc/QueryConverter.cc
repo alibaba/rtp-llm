@@ -162,6 +162,7 @@ std::shared_ptr<GenerateConfig> QueryConverter::transGenerateConfig(const Genera
     generate_config->profile_trace_name    = config_proto->profile_trace_name();
     generate_config->ignore_eos            = config_proto->ignore_eos();
     generate_config->return_logprobs       = config_proto->return_logprobs();
+    generate_config->logprobs_include_reasoning = config_proto->logprobs_include_reasoning();
     generate_config->top_logprobs          = static_cast<int>(config_proto->top_logprobs());
     generate_config->select_tokens_id.resize(config_proto->select_tokens_id_size());
     memcpy(generate_config->select_tokens_id.data(),
