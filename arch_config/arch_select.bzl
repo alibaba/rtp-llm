@@ -203,13 +203,14 @@ def whl_deps():
             "deep-ep==2.1.0+a56d615",
             "flashinfer-python[cu13]@https://rtp-opensource.oss-cn-hangzhou.aliyuncs.com/rtp_llm/cu130/flashinfer_python-0.7.5%2B57f949b8.cu132-py3-none-any.whl#sha256=ff88497cd323676e592780f8f681ffafa4663b63588ab3784b658f776d56476c",
             "flashinfer-cubin@https://rtp-opensource.oss-cn-hangzhou.aliyuncs.com/rtp_llm/cu130/flashinfer_cubin-0.7.5%2B57f949b8.cu132-py3-none-any.whl#sha256=2fa84c29f933f6086512d3426b19456ea4e4cf3ed7120003b0e7f3d9a93c73c2",
+            # FlashInfer PrimTS uses the Task API removed in CuTe DSL 4.9.
+            "nvidia-cutlass-dsl[cu13]==4.8.1",
             "rtp-kernel==0.1.0+94fd20eb.cu132",
             "fast-safetensors==0.7.3+torch2.11.cu130",
             "fastsafetensors==0.1.20+ali",
             "tilelang==0.1.15+cuda.gita35f8ddf",
             "apache-tvm-ffi==0.1.12",
-            # flash_attn / flash_attn_3 / fast_hadamard / nvidia_cutlass_dsl
-            # remain deferred.
+            # flash_attn / flash_attn_3 / fast_hadamard remain deferred.
         ],
         "@rtp_llm//:using_cuda12_9_x86": [
             # torch 2.8.0+cu129: the upstream wheel (http.bzl torch_2.8_py310_cuda
