@@ -8,6 +8,29 @@ from grpc import aio
 
 GrpcChannelOption = Tuple[str, Union[str, int]]
 
+MIN_RECONNECT_BACKOFF_KEY = "grpc.min_reconnect_backoff_ms"
+MAX_RECONNECT_BACKOFF_KEY = "grpc.max_reconnect_backoff_ms"
+
+
+def with_capped_reconnect_backoff(
+    options: Optional[List[GrpcChannelOption]], max_backoff_ms: int
+) -> List[GrpcChannelOption]:
+    """Return ``options`` with the channel's reconnect backoff capped.
+
+    gRPC backs off exponentially between connection attempts, up to 120 s by
+    default. A client that starts before its peer is listening (frontends are
+    launched before the embedding backend finishes loading its model) therefore
+    stays in TRANSIENT_FAILURE for tens of seconds after the peer is already
+    up, and RPCs on that channel keep failing fast with the previous connect
+    error. Capping the backoff bounds that blind window to ``max_backoff_ms``.
+    Backoff options passed by the caller take precedence.
+    """
+    capped = list(options or [])
+    for key in (MIN_RECONNECT_BACKOFF_KEY, MAX_RECONNECT_BACKOFF_KEY):
+        if not any(option_key == key for option_key, _ in capped):
+            capped.append((key, max_backoff_ms))
+    return capped
+
 
 class GrpcHostChannel:
     __slots__ = ("host", "channel", "last_used_at", "transient_failure_since")

@@ -16,7 +16,10 @@ from rtp_llm.frontend.tokenizer_factory.tokenizers import BaseTokenizer
 from rtp_llm.models.downstream_modules.utils import create_custom_module
 from rtp_llm.ops import RoleType
 from rtp_llm.server.host_service import HostService, HostServiceArgs
-from rtp_llm.utils.grpc_host_channel_pool import GrpcHostChannelPool
+from rtp_llm.utils.grpc_host_channel_pool import (
+    GrpcHostChannelPool,
+    with_capped_reconnect_backoff,
+)
 from rtp_llm.utils.grpc_util import trans_from_tensor
 
 
@@ -66,6 +69,10 @@ class EmbeddingEndpoint(object):
         if client_config is not None:
             for key, value in client_config.items():
                 self.options.append((key, value))
+        # The backend binds its gRPC port only after the model is loaded. Without
+        # a cap, frontends started earlier stay in gRPC's exponential backoff
+        # (up to 120 s) and keep failing fast for a while after the backend is up.
+        self.options = with_capped_reconnect_backoff(self.options, 1000)
         host_args = HostServiceArgs.create_from_env()
         self.host_service = HostService(host_args)
         logging.info(f"embedding endpoint grpc options: {self.options}")
@@ -80,7 +87,13 @@ class EmbeddingEndpoint(object):
         try:
             channel = await self._channel_pool.get(self.address)
             stub = pb2_grpc.EmbeddingRpcServiceStub(channel)
-            await stub.health(pb2.EmbeddingHealthRequestPB(request_id=0), timeout=3)
+            # Wait for the channel instead of failing fast: the backend may
+            # already be up while this channel's next connect attempt is pending.
+            await stub.health(
+                pb2.EmbeddingHealthRequestPB(request_id=0),
+                timeout=3,
+                wait_for_ready=True,
+            )
             return True
         except Exception as e:
             logging.warning("embedding backend health check failed: %s", e)
