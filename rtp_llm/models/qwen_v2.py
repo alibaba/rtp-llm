@@ -8,6 +8,7 @@ import torch
 from transformers import AutoTokenizer
 
 from rtp_llm.config.model_config import ModelConfig, VitParameters
+from rtp_llm.device.device_type import is_hip, is_ppu
 from rtp_llm.model_factory_register import register_model
 from rtp_llm.model_loader.attn_weight import AttnAtomicWeight, AttnConfig
 from rtp_llm.model_loader.ffn_weight import FfnAtomicWeight, FfnConfig, FfnWeight
@@ -357,6 +358,7 @@ class QWenV2(QWen):
         config.special_tokens.eos_token_id = 151643
         # <|im_start|> and <|im_end|>
         config.special_tokens.stop_words_id_list = [[151645], [151644]]
+        config.attn_config.per_token_scale = is_hip() or is_ppu()
 
         cls._from_config_json(config, config_json)
         assert (

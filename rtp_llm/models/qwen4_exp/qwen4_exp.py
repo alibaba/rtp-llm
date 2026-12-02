@@ -209,6 +209,7 @@ class Qwen4Exp(Qwen35Moe):
                 )
             config.attn_config.is_sparse = True
             config.attn_config.use_sparse_gqa_fmha = True
+            config.attn_config.per_token_scale = True
             config.attn_config.indexer_head_dim = head_dim
             config.attn_config.indexer_head_num = int(config_json["indexer_n_heads"])
             config.attn_config.indexer_topk = config._qwen4_indexer_budget // ratio

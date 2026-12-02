@@ -25,6 +25,7 @@ from rtp_llm.config.kv_cache_config import KVCacheConfig
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.output_vocab_config import load_output_vocab_ids
 from rtp_llm.config.py_config_modules import ResidentWeightsConfig, VitConfig
+from rtp_llm.device.device_type import is_hip, is_ppu
 from rtp_llm.frontend.tokenizer_factory.tokenizer_factory import (
     BaseTokenizer,
     TokenizerFactory,
@@ -456,6 +457,8 @@ class BaseModel(object):
 
     @classmethod
     def _post_build_model_config(cls, model_config: ModelConfig) -> None:
+        if is_hip() or is_ppu():
+            model_config.attn_config.per_token_scale = True
         if model_config.kv_cache_spec_descs:
             return
 

@@ -191,10 +191,12 @@ class Qwen4ExpTest(unittest.TestCase):
         self.assertTrue(self.config.enable_qwen4_qsa)
         self.assertTrue(self.config.attn_config.is_sparse)
         self.assertTrue(self.config.attn_config.use_sparse_gqa_fmha)
+        self.assertTrue(self.config.attn_config.per_token_scale)
         for field in ("enable_qwen4_ple", "enable_qwen4_qsa", "qwen4_ple_cpu_offload"):
             with self.assertRaises(AttributeError):
                 setattr(self.config, field, False)
         self.assertTrue(self.config.getAttentionConfigs(8).use_sparse_gqa_fmha)
+        self.assertTrue(self.config.getAttentionConfigs(8).per_token_scale)
 
     def test_incomplete_model_is_rejected_before_loading(self):
         for changes in (dict(enable_qwen4_qsa=False), dict(enable_qwen4_ple=False)):
@@ -246,6 +248,24 @@ class Qwen4ExpTest(unittest.TestCase):
             model.model_config.attn_config.kv_cache_dtype = kind
             with mock.patch.object(Qwen35Moe, "load", return_value="loaded"):
                 self.assertEqual(model.load(), "loaded")
+
+    def test_per_token_scale_defaults_by_model_and_device(self):
+        from rtp_llm.device.device_type import DeviceType
+        from rtp_llm.models.base_model import BaseModel
+
+        t, d, j = (
+            "rtp_llm.device.device_type.get_device_type",
+            self._temp_dir.name,
+            self._config(),
+        )
+        for dev, exp in ((DeviceType.Cuda, False), (DeviceType.ROCm, True)):
+            with mock.patch(t, return_value=dev):
+                c = Qwen35Moe._create_config_from_json(d, j)
+                self.assertEqual(c.attn_config.per_token_scale, exp)
+                b = ModelConfig()
+                b.num_layers = 1
+                BaseModel._post_build_model_config(b)
+                self.assertEqual(b.attn_config.per_token_scale, exp)
 
     def test_qsa_bounds_and_context_parallelism_still_fail_before_load(self):
         model = self._loaded_model(gen_num_per_cycle=4)

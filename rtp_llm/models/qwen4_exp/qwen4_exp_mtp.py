@@ -271,6 +271,7 @@ class Qwen4ExpMTP(Qwen4Exp):
         # validation refuses a silent dense fallback.
         config.attn_config.is_sparse = config.enable_qwen4_qsa
         config.attn_config.use_sparse_gqa_fmha = config.enable_qwen4_qsa
+        config.attn_config.per_token_scale = config.enable_qwen4_qsa
         # The draft consumes text ids and aliases only the target vocabulary
         # matrices.  Leaving the target's multimodal flag set would make generic
         # sizing/loading code look up a non-existent qwen4_exp_mtp vision mixin.

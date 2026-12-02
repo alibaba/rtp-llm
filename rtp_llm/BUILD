@@ -337,6 +337,7 @@ py_library(
         ":einops",
         ":utils",
         ":ops",
+        ":device",
         ":timm",
         ":onnx",
         #":decord",

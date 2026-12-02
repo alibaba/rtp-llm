@@ -151,6 +151,8 @@ class Qwen4ExpMTPComponentTest(unittest.TestCase):
         self.assertTrue(self.config.enable_qwen4_qsa)
         self.assertTrue(self.config.attn_config.is_sparse)
         self.assertTrue(self.config.attn_config.use_sparse_gqa_fmha)
+        self.assertTrue(self.config.attn_config.per_token_scale)
+        self.assertTrue(self.config.getAttentionConfigs(8).per_token_scale)
         self.assertFalse(self.config.mm_model_config.is_multimodal)
         self.assertEqual(self.config.attn_config.rope_config.style, RopeStyle.Base)
         self.assertEqual(self.config.attn_config.rope_config.base, 10_000_000)

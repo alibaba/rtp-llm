@@ -1076,6 +1076,8 @@ class ModelConfig(CppModelConfig):
                 "Setting attn_config.kv_cache_dtype to FP8 based on quant_config.get_method().lower() == 'fp8'"
             )
 
+        if self.attn_config.kv_cache_dtype != KvCacheDataType.FP8:
+            self.attn_config.per_token_scale = False
         # Validate configuration with quant_config
         if quant_config:
             kv_cache_torch_dtype = kv_cache_dtype_to_torch_dtype(
