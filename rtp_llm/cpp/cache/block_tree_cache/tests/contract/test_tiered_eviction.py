@@ -1,5 +1,6 @@
 """Exercise the physical allocator/evictor boundary through the installed C ABI."""
 
+import time
 import unittest
 
 from block_tree_cache import Binding, Cache, Group, Limits, Page, Position, Receipt, Result, Rule, Status, WorkKind
@@ -131,13 +132,25 @@ class TieredEvictionTest(unittest.TestCase):
             page = Page(0, i, 1, i + 1)
             cache.publish([bytes([65 + i])], 1, [Binding(Position(i % 2, 1), (page,))])
             cache.demote(0, 1, [page])
-            copy, = cache.poll().work
-            settle(cache, copy)
+            # Reserving the last Host slot can queue a writeback before the copy settles.
+            batch = cache.poll().work
+            self.assertTrue(
+                all(work.kind in (WorkKind.DEVICE_TO_HOST, WorkKind.HOST_TO_REMOTE) for work in batch)
+            )
+            copies = [work for work in batch if work.kind == WorkKind.DEVICE_TO_HOST]
+            self.assertEqual(len(copies), 1)
+            settle(cache, copies[0])
             for work in cache.poll().work:
                 if work.kind == WorkKind.RELEASE:
                     settle(cache, work)
+        # Unsettled writebacks are replayed by poll. Allow the background eviction
+        # task to publish its work if it has not yet done so.
+        deadline = time.monotonic() + 2.0
         writes = cache.poll().work
-        self.assertEqual(len(writes), 1)
+        while not writes and time.monotonic() < deadline:
+            time.sleep(0.001)
+            writes = cache.poll().work
+        self.assertEqual(len(writes), 1, "expected one writeback from the shared Host pool")
         self.assertEqual(writes[0].kind, WorkKind.HOST_TO_REMOTE)
         self.assertEqual(len(writes[0].pages), 1)
         self.assertEqual(cache.host_capacity(1), (6, 0))
