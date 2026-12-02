@@ -25,14 +25,19 @@ class NormalExecutor: public Executor {
 public:
     explicit NormalExecutor(const EngineInitParams&                params,
                             const std::shared_ptr<KVCacheManager>& cache_manager,
-                            bool                                   warm_up             = false,
-                            bool                                   is_propose          = false,
-                            int                                    propose_model_index = 0,
-                            MlaOpsType                             mla_ops_type        = MlaOpsType::AUTO,
-                            std::function<void()>                  profile_step_start  = nullptr,
-                            std::function<void()>                  profile_step_finish = nullptr);
+                            bool                                   warm_up                = false,
+                            bool                                   is_propose             = false,
+                            int                                    propose_model_index    = 0,
+                            std::function<void()>                  profile_step_start     = nullptr,
+                            std::function<void()>                  profile_step_finish    = nullptr,
+                            bool                                   allow_cuda_graph       = true,
+                            bool                                   accuracy_check_mode    = false,
+                            bool                                   dynamic_decode_enabled = false);
     ~NormalExecutor();
-    absl::Status process(const std::list<GenerateStreamPtr>& streams, int64_t schedule_time_us = 0) override;
+    ModelBase* getModel() {
+        return model_.get();
+    }
+    absl::Status process(const ScheduleOutput& schedule_output, int64_t schedule_time_us = 0) override;
     void         reportMetrics(const StreamGroups&                        stream_groups,
                                RtpLLMExecutorMetricsCollector&            executor_collector,
                                RtpLLMTokenPSMetricsCollector&             tps_collector,
@@ -60,8 +65,8 @@ protected:
     bool useStreamAsync() const;
 
     // Skip the front-loaded previous-worker sync when DROP_BROAD_SYNC=1.
-    // Host stream state may still be mutating; NormalAsyncDeviceState only
-    // covers sampled token and seq_len for batch-1 decode.
+    // Host stream state may still be mutating; eligible decode streams use
+    // one published token/length epoch through grouping and model gather.
     bool useDropBroadSync() const;
 
     // Stream-async dispatch. Records sampler_event on the main stream after
@@ -71,16 +76,12 @@ protected:
                                      GptModelOutputs               model_output,
                                      SamplerOutput                 sampler_output,
                                      std::shared_ptr<torch::Event> sampler_event,
-                                     std::function<void()>         profile_step_finish = nullptr);
+                                     std::function<void()>          profile_step_finish = nullptr,
+                                     std::shared_ptr<RecordedBatch> recorded_batch      = nullptr);
 
     bool has_engram_ = false;
     void publishNormalDeviceState(const StreamGroups& stream_groups, const SamplerOutput& sampler_output);
-    void prepareGrpcNormalDeviceState(const StreamGroups& stream_groups);
-
-    // Mirror the use_normal_device_state condition in processDecodeStreams.
-    // When false, gather falls back to host accessors still mutated by the
-    // worker, so callers must sync before gather.
-    bool gatherCanUseDeviceState(const StreamGroups& stream_groups) const;
+    void prepareGrpcNormalDeviceState(const std::list<GenerateStreamPtr>& streams);
 
     // Env-gated path that moves metadata tensors to CUDA before tpSyncModelInputs.
     // This routes them through one GPU packed-buffer broadcast instead of CPU
@@ -98,11 +99,11 @@ private:
     std::shared_ptr<ModelInputsLogger>                                       model_inputs_logger_;
     std::shared_ptr<ExpertBalancer>                                          expert_balancer_;
     bool                                                                     warm_up_;
+    bool                                                                     accuracy_check_mode_;
     bool                                                                     use_all_gather_;
     kmonitor::MetricsReporterPtr                                             metrics_reporter_ = nullptr;
     MetricsLoopReporter<RtpLLMTokenPSMetrics, RtpLLMTokenPSMetricsCollector> tps_reporter_;
     WallClockMetricsLoopReporter<RtpLLMWallClockTokenPSMetrics, RtpLLMTokenPSMetricsCollector> wall_tps_reporter_;
-    bool enable_ffn_disaggregate_ = false;
     bool enable_detail_log_       = false;
 
     bool                  is_propose_          = false;

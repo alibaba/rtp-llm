@@ -3,6 +3,7 @@
 
 #include "rtp_llm/cpp/testing/TestBase.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
+#include "rtp_llm/cpp/utils/TimeUtil.h"
 #include "rtp_llm/cpp/models/GenerationPrefillCudaGraphEligibility.h"
 #include "rtp_llm/cpp/models/PyWrappedModel.h"
 #include "rtp_llm/cpp/models/Sampler.h"
@@ -98,11 +99,23 @@ TEST_F(ModelDataTest, testTensorHolderReleasesOnThirdRound) {
 TEST_F(ModelDataTest, testPrefillCPExecutionFollowsRoleConfig) {
     ParallelismConfig prefill_config;
     prefill_config.prefill_cp_config.method = CPRotateMethod::ALL_GATHER;
-    EXPECT_TRUE(buildExecProperties(prefill_config, DeviceResourceConfig{}).enable_prefill_cp);
+    EXPECT_TRUE(buildExecProperties(prefill_config).enable_prefill_cp);
 
     ParallelismConfig decode_config;
     decode_config.prefill_cp_config.method = CPRotateMethod::PREFILL_CP;
-    EXPECT_FALSE(buildExecProperties(decode_config, DeviceResourceConfig{}).enable_prefill_cp);
+    EXPECT_FALSE(buildExecProperties(decode_config).enable_prefill_cp);
+}
+
+TEST_F(ModelDataTest, P2PDeadlineClockAnchorDoesNotRewriteRequestIdentity) {
+    GptModelInputs inputs;
+    inputs.request_deadline_ms = torch::tensor({int64_t{123456}}, torch::kInt64);
+    const auto before_ms       = currentTimeMs();
+    const auto hints           = getModelInputShapeHints(inputs);
+    const auto after_ms        = currentTimeMs();
+    EXPECT_GE(hints[GptModelInputIndex::p2pDeadlineSourceTimeMs], before_ms);
+    EXPECT_LE(hints[GptModelInputIndex::p2pDeadlineSourceTimeMs], after_ms);
+    EXPECT_EQ(inputs.request_deadline_ms.item<int64_t>(), 123456);
+    EXPECT_EQ(inputs.p2p_deadline_clock_offset_ms, 0);
 }
 
 TEST_F(ModelDataTest, testDSparkLongPrefillShapeHintsStayInt64) {
@@ -140,18 +153,18 @@ TEST_F(ModelDataTest, testMtpHiddenShapeRejectsInvalidMetadataBeforeAllocation) 
 
 TEST_F(ModelDataTest, testShapeHintsCarryExactPackedBroadcastPlacement) {
     GptModelInputs inputs;
-    inputs.combo_tokens             = torch::zeros({8}, torch::kInt32).cuda();
-    inputs.input_lengths            = torch::zeros({1}, torch::kInt32).cuda();
-    inputs.sequence_lengths         = torch::zeros({1}, torch::kInt32).cuda();
-    inputs.prefix_lengths           = torch::zeros({1}, torch::kInt32).cuda();
+    inputs.combo_tokens                     = torch::zeros({8}, torch::kInt32).cuda();
+    inputs.input_lengths                    = torch::zeros({1}, torch::kInt32).cuda();
+    inputs.sequence_lengths                 = torch::zeros({1}, torch::kInt32).cuda();
+    inputs.prefix_lengths                   = torch::zeros({1}, torch::kInt32).cuda();
     inputs.cache_store_publish_start_tokens = torch::tensor({4}, torch::kInt32);
-    inputs.kv_cache_kernel_block_id = torch::zeros({4, 1, 93}, torch::kInt32).cuda();
-    inputs.kv_cache_block_id        = torch::zeros({4, 1, 93}, torch::kInt32);
-    inputs.kv_cache_group_types     = torch::zeros({4}, torch::kInt32);
-    inputs.kv_cache_update_mapping  = torch::zeros({2, 3}, torch::kInt32).cuda();
-    inputs.request_id               = torch::zeros({1}, torch::kInt64);
-    inputs.request_pd_separation    = torch::zeros({1}, torch::kBool);
-    inputs.lm_output_indexes        = torch::zeros({7}, torch::kInt32).cuda();
+    inputs.kv_cache_kernel_block_id         = torch::zeros({4, 1, 93}, torch::kInt32).cuda();
+    inputs.kv_cache_block_id                = torch::zeros({4, 1, 93}, torch::kInt32);
+    inputs.kv_cache_group_types             = torch::zeros({4}, torch::kInt32);
+    inputs.kv_cache_update_mapping          = torch::zeros({2, 3}, torch::kInt32).cuda();
+    inputs.request_id                       = torch::zeros({1}, torch::kInt64);
+    inputs.request_pd_separation            = torch::zeros({1}, torch::kBool);
+    inputs.lm_output_indexes                = torch::zeros({7}, torch::kInt32).cuda();
     // This is the exact mixed-device DSpARK TP2 case that previously made
     // rank 0 send 1504 CPU bytes while rank 1 waited for 1600.
     inputs.combo_position_ids = torch::zeros({24}, torch::kInt32).cuda();
@@ -226,15 +239,17 @@ TEST_F(ModelDataTest, testShapeHintsCarryTpControlPlaneAndCacheGeometry) {
     inputs.need_moe_gating           = true;
     inputs.warmup                    = true;
     inputs.skip_run                  = true;
+    inputs.shutdown                  = true;
     inputs.is_fake_stream            = true;
     inputs.is_target_verify          = true;
+    inputs.is_draft_extend           = true;
     inputs.pd_separation             = true;
-    inputs.decode_entrance           = true;
     inputs.use_opaque_kv_cache_store = true;
     inputs.kv_block_stride_bytes     = 4096;
     inputs.kv_scale_stride_bytes     = 256;
     inputs.seq_size_per_block        = 64;
     inputs.kernel_seq_size_per_block = 16;
+    inputs.is_middle_chunk_only      = true;
 
     const auto hints = getModelInputShapeHints(inputs);
     const auto flags = static_cast<uint32_t>(hints[GptModelInputIndex::modelControlFlags]);
@@ -245,15 +260,35 @@ TEST_F(ModelDataTest, testShapeHintsCarryTpControlPlaneAndCacheGeometry) {
     EXPECT_TRUE(has(GptModelInputControlFlag::kControlNeedMoeGating));
     EXPECT_TRUE(has(GptModelInputControlFlag::kControlWarmup));
     EXPECT_TRUE(has(GptModelInputControlFlag::kControlSkipRun));
+    EXPECT_TRUE(has(GptModelInputControlFlag::kControlShutdown));
     EXPECT_TRUE(has(GptModelInputControlFlag::kControlFakeStream));
     EXPECT_TRUE(has(GptModelInputControlFlag::kControlTargetVerify));
+    EXPECT_TRUE(has(GptModelInputControlFlag::kControlDraftExtend));
     EXPECT_TRUE(has(GptModelInputControlFlag::kControlPdSeparation));
-    EXPECT_TRUE(has(GptModelInputControlFlag::kControlDecodeEntrance));
+    // All current control flags are set; the removed decode-entrance bit 8 stays clear.
+    EXPECT_EQ(flags,
+              ((1u << 8) - 1u) | kControlOpaqueKvCacheStore | kControlShutdown | kControlMiddleChunkOnly
+                  | kControlDraftExtend);
     EXPECT_TRUE(has(GptModelInputControlFlag::kControlOpaqueKvCacheStore));
     EXPECT_EQ(hints[GptModelInputIndex::kvBlockStrideBytes], 4096);
     EXPECT_EQ(hints[GptModelInputIndex::kvScaleStrideBytes], 256);
     EXPECT_EQ(hints[GptModelInputIndex::seqSizePerBlock], 64);
     EXPECT_EQ(hints[GptModelInputIndex::kernelSeqSizePerBlock], 16);
+    EXPECT_TRUE(has(GptModelInputControlFlag::kControlMiddleChunkOnly));
+}
+
+TEST_F(ModelDataTest, testDraftExtendAndMiddleChunkFlagsAreIndependent) {
+    for (const bool draft_extend : {false, true}) {
+        for (const bool middle_chunk : {false, true}) {
+            GptModelInputs inputs;
+            inputs.is_draft_extend      = draft_extend;
+            inputs.is_middle_chunk_only = middle_chunk;
+            const auto hints            = getModelInputShapeHints(inputs);
+            const auto flags            = static_cast<uint32_t>(hints[GptModelInputIndex::modelControlFlags]);
+            EXPECT_EQ((flags & GptModelInputControlFlag::kControlDraftExtend) != 0, draft_extend);
+            EXPECT_EQ((flags & GptModelInputControlFlag::kControlMiddleChunkOnly) != 0, middle_chunk);
+        }
+    }
 }
 
 namespace {
@@ -292,14 +327,19 @@ void checkGroupedTpRound(GptModelInputs&                 inputs,
     }
     inputs.kv_cache_group_tags = local_tags;
     if (rank == 0) {
-        inputs.combo_tokens             = torch::tensor({7, 8}, torch::kInt32);
-        inputs.input_lengths            = torch::tensor({1, 1}, torch::kInt32);
-        inputs.sequence_lengths         = torch::tensor({4, 5}, torch::kInt32);
-        inputs.kv_cache_block_id        = physical.clone();
-        inputs.kv_cache_kernel_block_id = kernel.clone();
-        inputs.kv_cache_group_types     = types.clone();
-        inputs.kv_cache_update_mapping  = copies.clone();
+        inputs.combo_tokens                = torch::tensor({7, 8}, torch::kInt32);
+        inputs.input_lengths               = torch::tensor({1, 1}, torch::kInt32);
+        inputs.sequence_lengths            = torch::tensor({4, 5}, torch::kInt32);
+        inputs.kv_cache_block_id           = physical.clone();
+        inputs.kv_cache_kernel_block_id    = kernel.clone();
+        inputs.kv_cache_group_types        = types.clone();
+        inputs.kv_cache_update_mapping     = copies.clone();
+        inputs.kv_cache_copy_token_lengths = empty_tables ? torch::Tensor() : torch::tensor({3, 0, 7}, torch::kInt32);
         inputs.cache_store_publish_start_tokens = torch::tensor({0, 8}, torch::kInt32);
+        // Exercise both setting and clearing the flag on the reused non-root inputs.
+        inputs.is_middle_chunk_only              = !empty_tables;
+        inputs.p2p_final_prefill = torch::tensor({false, true}, torch::kBool);
+        inputs.request_deadline_ms = torch::tensor({123456, 123457}, torch::kInt64);
     }
     const auto        original_physical = inputs.kv_cache_block_id;
     const auto        original_kernel   = inputs.kv_cache_kernel_block_id;
@@ -334,8 +374,20 @@ void checkGroupedTpRound(GptModelInputs&                 inputs,
     } else {
         expectIntTensor(inputs.kv_cache_update_mapping, expected_copies.to(inputs.kv_cache_update_mapping.device()));
     }
+    if (empty_tables) {
+        EXPECT_FALSE(inputs.kv_cache_copy_token_lengths.defined());
+    } else {
+        expectIntTensor(inputs.kv_cache_copy_token_lengths, torch::tensor({3, 0, 7}, torch::kInt32));
+    }
     expectIntTensor(inputs.combo_tokens, torch::tensor({7, 8}, torch::kInt32));
     expectIntTensor(inputs.cache_store_publish_start_tokens, torch::tensor({0, 8}, torch::kInt32));
+    EXPECT_EQ(inputs.is_middle_chunk_only, !empty_tables);
+    ASSERT_TRUE(inputs.p2p_final_prefill.defined());
+    EXPECT_TRUE(torch::equal(inputs.p2p_final_prefill, torch::tensor({false, true}, torch::kBool)));
+    expectIntTensor(inputs.request_deadline_ms, torch::tensor({int64_t{123456}, int64_t{123457}}, torch::kInt64));
+    if (rank == 0) {
+        EXPECT_EQ(inputs.p2p_deadline_clock_offset_ms, 0);
+    }
     if (rank == 0) {
         EXPECT_TRUE(inputs.kv_cache_block_id.is_same(original_physical));
         EXPECT_TRUE(inputs.kv_cache_kernel_block_id.is_same(original_kernel));
@@ -402,6 +454,16 @@ TEST(ModelInputTpSyncChild, DISABLED_RunRank) {
     EXPECT_TRUE(!inputs.kv_cache_group_types.defined() || inputs.kv_cache_group_types.numel() == 0);
     EXPECT_TRUE(!inputs.kv_cache_update_mapping.defined() || inputs.kv_cache_update_mapping.numel() == 0);
 
+    /** Shutdown must reach TP peers before the empty-batch return, including clearing a previous terminal flag. */
+    for (bool shutdown : {false, true, false}) {
+        inputs          = GptModelInputs{};
+        inputs.skip_run = rank == 0;
+        inputs.shutdown = rank == 0 ? shutdown : !shutdown;
+        tpSyncModelInputs(inputs, config);
+        EXPECT_TRUE(inputs.skip_run);
+        EXPECT_EQ(inputs.shutdown, shutdown);
+    }
+
     // Both children exercise sender-side rejection, so malformed metadata cannot strand a peer in a collective.
     config.tp_rank = 0;
     GptModelInputs invalid;
@@ -414,9 +476,9 @@ TEST(ModelInputTpSyncChild, DISABLED_RunRank) {
     EXPECT_THROW(tpSyncModelInputs(invalid, config), RTPException);
     invalid.kv_cache_group_tags.clear();
     EXPECT_THROW(tpSyncModelInputs(invalid, config), RTPException);
-    invalid.kv_cache_group_tags      = {"first", "second"};
-    invalid.kv_cache_block_id        = torch::zeros({2, 1, 1}, torch::kInt32);
-    invalid.kv_cache_update_mapping  = torch::tensor({2, 1, 2}, torch::kInt32).reshape({1, 3});
+    invalid.kv_cache_group_tags     = {"first", "second"};
+    invalid.kv_cache_block_id       = torch::zeros({2, 1, 1}, torch::kInt32);
+    invalid.kv_cache_update_mapping = torch::tensor({2, 1, 2}, torch::kInt32).reshape({1, 3});
     EXPECT_THROW(tpSyncModelInputs(invalid, config), RTPException);
     broadcaster.reset();
     ::alarm(0);
@@ -629,12 +691,9 @@ TEST_F(ModelDataTest, testGenerationPrefillCudaGraphRequiresSingleDeviceParallel
     expect_rejected([](auto& c) { c.dp_size = 2; });
     expect_rejected([](auto& c) { c.ep_size = 2; });
     expect_rejected([](auto& c) { c.pp_size = 2; });
-    expect_rejected([](auto& c) { c.ffn_sp_size = 2; });
     expect_rejected([](auto& c) { c.ffn_tp_size = 2; });
-    expect_rejected([](auto& c) { c.enable_sp = true; });
     expect_rejected([](auto& c) { c.prefill_cp_config.method = CPRotateMethod::ALL_GATHER; });
     expect_rejected([](auto& c) { c.prefill_cp_config.method = CPRotateMethod::PREFILL_CP; });
-    expect_rejected([](auto& c) { c.ffn_disaggregate_config.enable_ffn_disaggregate = true; });
 }
 
 TEST_F(ModelDataTest, testGenerationPrefillCudaGraphRejectsAutoMoeStrategy) {

@@ -30,7 +30,6 @@ cc_library(
     hdrs = [
         "AssertUtils.h",
         "Logger.h",
-        "RemoteCacheConfig.h",
         "StringUtil.h",
         "StatusUtil.h",
         "Exception.h",
@@ -39,7 +38,6 @@ cc_library(
     srcs = [
         "AssertUtils.cc",
         "Logger.cc",
-        "RemoteCacheConfig.cc",
         "Exception.cc"
     ],
     deps = [
@@ -47,9 +45,6 @@ cc_library(
         "@havenask//aios/autil:env_util",
         "@havenask//aios/autil:time",
         "@havenask//aios/autil:net",
-    ],
-    implementation_deps = [
-        "//rtp_llm/cpp/config:static_config",
     ],
     copts = copts(),
     visibility = ["//visibility:public"],
@@ -73,6 +68,22 @@ cc_library(
         ],
         "//conditions:default": [],
     }),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "async_profile_trace",
+    srcs = ["AsyncProfileTrace.cc", "AsyncProfileTimeline.cc"],
+    hdrs = ["AsyncProfileTrace.h"],
+    deps = [":async_profiling_scope"],
+    copts = copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "async_profiling_scope",
+    hdrs = ["AsyncProfilingScope.h"],
+    copts = copts(),
     visibility = ["//visibility:public"],
 )
 
@@ -168,6 +179,36 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
+cc_library(
+    name = "rpc_completion_queue",
+    hdrs = ["RpcCompletionQueue.h"],
+    deps = ["@grpc//:grpc++"],
+    copts = copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "deferred_completion_queue_drainer",
+    hdrs = [
+        "DeferredCompletionQueueDrainer.h",
+    ],
+    deps = [
+        ":core_utils",
+        "@grpc//:grpc++",
+    ],
+    copts = copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "grpc_address_util",
+    hdrs = [
+        "GrpcAddressUtil.h",
+    ],
+    copts = copts(),
+    visibility = ["//visibility:public"],
+)
+
 # LRU Cache implementation
 cc_library(
     name = "lru_cache",
@@ -247,20 +288,6 @@ cc_library(
         "//:using_cuda": ["//rtp_llm/models_py/bindings/cuda/ops:gpu_base"],
         "//conditions:default": [],
     }),
-    copts = copts(),
-    visibility = ["//visibility:public"],
-)
-
-# Device performance wrapper (migrated from devices/utils/)
-cc_library(
-    name = "device_perf_wrapper",
-    hdrs = [
-        "DevicePerfWrapper.h",
-    ],
-    deps = [
-        "//rtp_llm/models_py/bindings/cuda/ops:exec_ctx_fwd",
-        "//rtp_llm/cpp/utils:core_utils",
-    ],
     copts = copts(),
     visibility = ["//visibility:public"],
 )

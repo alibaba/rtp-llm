@@ -1,7 +1,9 @@
 #include "c10/util/intrusive_ptr.h"
+#include "autil/TimeUtility.h"
 #include "torch/all.h"
 #include <algorithm>
 #include <cstdlib>
+#include <future>
 #include <limits>
 
 #define private public
@@ -13,9 +15,15 @@
 #include "rtp_llm/cpp/testing/TestBase.h"
 #include "rtp_llm/cpp/models/models_weight/W.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
+#include "rtp_llm/cpp/normal_engine/pipeline/PPExecutor.h"
+#include "rtp_llm/cpp/normal_engine/speculative/MtpExecutor.h"
 #include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
+#include "rtp_llm/cpp/engine_base/schedulers/PPScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
 #include "rtp_llm/cpp/normal_engine/test/MockEngine.h"
+#include "rtp_llm/cpp/telemetry/PhaseSpanSynthesizer.h"
+#include "rtp_llm/cpp/telemetry/TelemetryRuntime.h"
+#include "opentelemetry/exporters/memory/in_memory_span_exporter_factory.h"
 #include "gmock/gmock-actions.h"
 #include "gmock/gmock-function-mocker.h"
 #include "gtest/gtest.h"
@@ -34,6 +42,125 @@ class NormalEngineTest: public DeviceTestBase {
 public:
 };
 
+TEST_F(NormalEngineTest, StopRetainsScheduledResourcesUntilForwardFinishes) {
+    autil::EnvGuard async("RTP_LLM_STREAM_ASYNC", "0");
+    ModelConfig     model_config;
+    RuntimeConfig   runtime_config;
+    KVCacheConfig   kv_cache_config;
+    auto            params = createEngineInitParams(CustomConfig{}, model_config, runtime_config, kv_cache_config);
+    params.runtime_config.warm_up = false;
+    std::promise<void> entered, resume;
+    auto               entered_future  = entered.get_future();
+    auto               resume_future   = resume.get_future();
+    NormalExecutor::test_model_factory = [&](const GptModelInitParams&) {
+        return std::make_unique<MockModel>(model_config.vocab_size, [&](const GptModelInputs&) {
+            entered.set_value();
+            EXPECT_EQ(resume_future.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+        });
+    };
+    struct FactoryResetGuard {
+        ~FactoryResetGuard() {
+            NormalExecutor::test_model_factory = nullptr;
+        }
+    } factory_reset;
+    auto engine                            = std::make_shared<NormalEngine>(params, nullptr);
+    auto input                             = std::make_shared<GenerateInput>();
+    input->input_ids                       = torch::tensor({1, 2}, torch::kInt32);
+    input->generate_config                 = std::make_shared<GenerateConfig>();
+    input->generate_config->max_new_tokens = 4;
+    auto stream                            = engine->enqueue(input);
+    ASSERT_EQ(entered_future.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    auto  stopped             = std::async(std::launch::async, [&] { return engine->stop(); });
+    auto* scheduler           = static_cast<FIFOScheduler*>(engine->scheduler_.get());
+    bool  released_in_forward = false;
+    {
+        std::unique_lock<std::mutex> lock(scheduler->lock_);
+        EXPECT_TRUE(scheduler->cond_.wait_for(lock, std::chrono::seconds(5), [&] { return scheduler->stop_.load(); }));
+        released_in_forward = stream->streamCacheResource().isResourceReleased();
+    }
+    resume.set_value();
+    ASSERT_EQ(stopped.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    EXPECT_TRUE(stopped.get().ok());
+    EXPECT_FALSE(released_in_forward);
+    EXPECT_TRUE(stream->streamCacheResource().isResourceReleased());
+}
+
+namespace {
+
+/** Exercise real speculative initialization without loading a checkpoint or submitting model work. */
+std::unique_ptr<ProposeModelEngineInitParams> makeLocalProposalParams(const EngineInitParams& params) {
+    auto modules    = std::make_unique<std::vector<std::unique_ptr<EngineInitParams>>>();
+    auto draft      = std::make_unique<EngineInitParams>(params);
+    draft->model_id = params.model_id + 1;
+    if (params.sp_config.type == SP_TYPE_DSPARK) {
+        const auto options                  = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+        draft->gpt_weights.dspark_markov_w1 = torch::zeros({params.model_config_.vocab_size, 1}, options);
+        draft->gpt_weights.dspark_markov_w2 = torch::zeros({params.model_config_.vocab_size, 1}, options);
+    }
+    modules->push_back(std::move(draft));
+    return std::make_unique<ProposeModelEngineInitParams>(
+        params.sp_config.type, params.sp_config.gen_num_per_cycle, std::move(modules));
+}
+
+}  // namespace
+
+#if USING_CUDA
+namespace {
+
+struct PPWarmupObserved {};
+struct UnexpectedWarmupExecutor {};
+
+/** Stop inside the real constructor's warmup before cache negotiation or the engine loop starts. */
+class PPWarmupProbeModel: public ModelBase {
+public:
+    using Observer = std::function<void(const GptModelInputs&)>;
+
+    PPWarmupProbeModel(int stage, Observer observer, size_t forward_count = 1):
+        stage_(stage), observer_(std::move(observer)), remaining_forwards_(forward_count) {}
+
+    GptModelOutputs forward(const GptModelInputs& input) override {
+        EXPECT_EQ(input.pp_intermediates.empty(), stage_ == 0);
+        if (stage_ != 0) {
+            EXPECT_TRUE(torch::equal(input.pp_intermediates.at("hidden_states"),
+                                     torch::zeros({input.combo_tokens.numel(), 4})));
+        }
+        observer_(input);
+        if (--remaining_forwards_ == 0) {
+            throw PPWarmupObserved{};
+        }
+        return {};
+    }
+
+    PPIntermediateTensors makePPWarmUpInputTensors(const GptModelInputs& input, bool) override {
+        return {{{"hidden_states", torch::zeros({input.combo_tokens.numel(), 4})}}};
+    }
+
+private:
+    int      stage_;
+    Observer observer_;
+    size_t   remaining_forwards_;
+};
+
+struct PPWarmupFactoryGuard {
+    NormalExecutor::ModelFactory normal_factory = std::move(NormalExecutor::test_model_factory);
+    PPExecutor::ModelFactory     pp_factory     = std::move(PPExecutor::test_model_factory);
+
+    PPWarmupFactoryGuard() {
+        NormalExecutor::test_model_factory = [](const GptModelInitParams&) -> std::unique_ptr<ModelBase> {
+            ADD_FAILURE() << "NormalEngine selected NormalExecutor for PP warmup";
+            throw UnexpectedWarmupExecutor{};
+        };
+    }
+
+    ~PPWarmupFactoryGuard() {
+        NormalExecutor::test_model_factory = std::move(normal_factory);
+        PPExecutor::test_model_factory     = std::move(pp_factory);
+    }
+};
+
+}  // namespace
+#endif
+
 TEST_F(NormalEngineTest, testExecutorDecodesCopyRowsUsingPayloadTags) {
     class CopyPayloadProcessor: public NormalBatchStreamProcessor {
     public:
@@ -41,9 +168,9 @@ TEST_F(NormalEngineTest, testExecutorDecodesCopyRowsUsingPayloadTags) {
             NormalBatchStreamProcessor(model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, config, false),
             mapping_(std::move(mapping)) {}
 
-        absl::StatusOr<GptModelInputs> gatherModelInput(const StreamGroups& groups,
-                                                        TensorHolder&       holder) const override {
-            auto result = NormalBatchStreamProcessor::gatherModelInput(groups, holder);
+        absl::StatusOr<GptModelInputs>
+        gatherModelInput(const StreamGroups& groups, TensorHolder& holder, bool record_lengths) const override {
+            auto result = NormalBatchStreamProcessor::gatherModelInput(groups, holder, record_lengths);
             if (!result.ok()) {
                 return result.status();
             }
@@ -129,10 +256,10 @@ TEST_F(NormalEngineTest, testExecutorDecodesCopyRowsUsingPayloadTags) {
         resource.mutableBlockIds(0, "second").assign({1, 2});
         stream->setKVCache(resource);
         if (invalid_row) {
-            EXPECT_ANY_THROW((void)executor.process({stream}));
+            EXPECT_ANY_THROW((void)executor.process(ScheduleOutput{{stream}}));
             EXPECT_FALSE(reached_model);
         } else {
-            EXPECT_THROW((void)executor.process({stream}), StopBeforeSampling);
+            EXPECT_THROW((void)executor.process(ScheduleOutput{{stream}}), StopBeforeSampling);
             EXPECT_TRUE(reached_model);
         }
         runtimeSyncAndCheck();
@@ -140,6 +267,33 @@ TEST_F(NormalEngineTest, testExecutorDecodesCopyRowsUsingPayloadTags) {
         EXPECT_TRUE(second_src.cpu().eq(22).all().item<bool>());
         EXPECT_TRUE(first_dst.cpu().eq(33).all().item<bool>());
         EXPECT_TRUE(second_dst.cpu().eq(invalid_row ? 44 : 22).all().item<bool>());
+    }
+}
+
+
+TEST_F(NormalEngineTest, testEnqueueMultiplePreservesSpeculativeReserve) {
+    auto engine = createMockEngine(CustomConfig{});
+    // Exercise admission without model execution racing the assertions.
+    ASSERT_TRUE(engine->stop().ok());
+    for (const int reserve : {3, 9}) {
+        engine->reserve_step_ = reserve;
+        std::vector<std::shared_ptr<GenerateInput>> inputs;
+        for (int i = 0; i < 2; ++i) {
+            auto input = std::make_shared<GenerateInput>();
+            input->request_id = i;
+            input->input_ids = torch::tensor({1, 2}, torch::kInt32);
+            input->generate_config = std::make_shared<GenerateConfig>();
+            input->generate_config->max_new_tokens = 2;
+            inputs.push_back(input);
+        }
+        const auto [accepted, streams] = engine->enqueueMultiple(inputs);
+        ASSERT_EQ(streams.size(), inputs.size());
+        ASSERT_EQ(accepted.size(), inputs.size());
+        for (size_t i = 0; i < streams.size(); ++i) {
+            EXPECT_TRUE(accepted[i]);
+            EXPECT_EQ(streams[i]->reserveStep(), reserve);
+            EXPECT_EQ(streams[i]->getCompleteTokenIds()->totalSeqLength(), streams[i]->seqLength() + reserve);
+        }
     }
 }
 
@@ -167,10 +321,273 @@ TEST(NormalEnginePolicyTest, testBatchDecodeSchedulerCannotSuppressMultiDpMtpFak
         /*has_prefill=*/false, /*use_batch_decode_scheduler=*/false, /*dp_size=*/1));
 }
 
-TEST(NormalEnginePolicyTest, testPrefillOnlyStreamDoesNotReserveSpeculativeSteps) {
-    EXPECT_EQ(NormalEngine::reserveStepForStream(/*configured_reserve_step=*/4, /*is_prefill_only=*/true), 0);
-    EXPECT_EQ(NormalEngine::reserveStepForStream(/*configured_reserve_step=*/4, /*is_prefill_only=*/false), 4);
-    EXPECT_EQ(NormalEngine::reserveStepForStream(/*configured_reserve_step=*/0, /*is_prefill_only=*/true), 0);
+TEST_F(NormalEngineTest, testMultiDpSpeculativeFakeStreamsPreserveBothPhases) {
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+    /** Exercise padding on a stopped engine without starting distributed model communication. */
+    engine->parallelism_config.dp_size   = 2;
+    engine->parallelism_config.role_type = RoleType::PDFUSION;
+    engine->pd_sep_config.role_type      = RoleType::PDFUSION;
+    engine->sp_config.gen_num_per_cycle  = 3;
+    EngineInitParams proposal_params;
+    proposal_params.model_id      = 0;
+    proposal_params.model_config_ = engine->model_config_;
+
+    for (const auto type : {SP_TYPE_MTP, SP_TYPE_EAGLE, SP_TYPE_DSPARK}) {
+        engine->sp_config.type    = type;
+        proposal_params.sp_config = engine->sp_config;
+        engine->propose_params_   = makeLocalProposalParams(proposal_params);
+        for (const bool batch_decode : {false, true}) {
+            engine->runtime_config.use_batch_decode_scheduler = batch_decode;
+            for (const int phases : {0, 1, 2, 3}) {
+                SCOPED_TRACE(::testing::Message() << "type=" << static_cast<int>(type)
+                                                  << " batch_decode=" << batch_decode << " phases=" << phases);
+                const bool                   has_prefill = (phases & 1) != 0;
+                const bool                   has_decode  = (phases & 2) != 0;
+                std::list<GenerateStreamPtr> streams;
+                for (const bool context : {true, false}) {
+                    if (context ? !has_prefill : !has_decode) {
+                        continue;
+                    }
+                    auto query                             = std::make_shared<GenerateInput>();
+                    query->input_ids                       = torch::tensor({1, 2}, torch::kInt32);
+                    query->generate_config                 = std::make_shared<GenerateConfig>();
+                    query->generate_config->max_new_tokens = 2;
+                    auto stream                            = engine->makeStream(query);
+                    ASSERT_FALSE(stream->hasError());
+                    stream->setIsContextStream(context);
+                    streams.push_back(stream);
+                }
+                const auto original_streams = streams;
+                engine->mayAddFakeStream(streams);
+                ASSERT_EQ(streams.size(), 2u);
+                auto next = streams.begin();
+                for (const auto& stream : original_streams) {
+                    EXPECT_EQ(*next++, stream);
+                }
+                if (!has_prefill) {
+                    EXPECT_TRUE((*next)->isFakeStream());
+                    EXPECT_TRUE((*next)->isContextStream());
+                    ++next;
+                }
+                if (!has_decode) {
+                    EXPECT_TRUE((*next)->isFakeStream());
+                    EXPECT_FALSE((*next)->isContextStream());
+                    ASSERT_NE((*next)->getSPOutputBuffer(), nullptr);
+                    EXPECT_EQ((*next)->getSPOutputBuffer()->propose_step, 3);
+                    ++next;
+                }
+                EXPECT_EQ(next, streams.end());
+                const auto padded_streams = streams;
+                engine->mayAddFakeStream(streams);
+                EXPECT_EQ(streams, padded_streams);
+            }
+        }
+    }
+}
+
+TEST_F(NormalEngineTest, testPpFakeStreamsOnlyFillEmptyBatchWithoutLocalProposal) {
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+    /** Model execution is stopped before selecting a PP stage that does not own the proposer. */
+    engine->parallelism_config.pp_size  = 3;
+    engine->parallelism_config.pp_rank  = 0;
+    engine->parallelism_config.dp_size  = 2;
+    engine->sp_config.gen_num_per_cycle = 3;
+    ASSERT_EQ(engine->propose_params_, nullptr);
+
+    for (const auto type : {SP_TYPE_NONE, SP_TYPE_MTP, SP_TYPE_EAGLE, SP_TYPE_DSPARK}) {
+        engine->sp_config.type = type;
+        for (const auto role : {RoleType::PREFILL, RoleType::DECODE, RoleType::PDFUSION}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "type=" << static_cast<int>(type) << " role=" << static_cast<int>(role));
+            engine->parallelism_config.role_type = role;
+            engine->pd_sep_config.role_type      = role;
+            std::list<GenerateStreamPtr> empty_batch;
+            engine->mayAddFakeStream(empty_batch);
+            ASSERT_EQ(empty_batch.size(), 1u);
+            EXPECT_TRUE(empty_batch.front()->isFakeStream());
+            EXPECT_EQ(empty_batch.front()->isContextStream(), role != RoleType::DECODE);
+            if (role == RoleType::DECODE && type != SP_TYPE_NONE) {
+                ASSERT_NE(empty_batch.front()->getSPOutputBuffer(), nullptr);
+                EXPECT_EQ(empty_batch.front()->getSPOutputBuffer()->propose_step, 3);
+            }
+
+            for (const bool context : {true, false}) {
+                if ((role == RoleType::PREFILL && !context) || (role == RoleType::DECODE && context)) {
+                    continue;
+                }
+                auto query                             = std::make_shared<GenerateInput>();
+                query->input_ids                       = torch::tensor({1, 2}, torch::kInt32);
+                query->generate_config                 = std::make_shared<GenerateConfig>();
+                query->generate_config->max_new_tokens = 2;
+                auto stream                            = engine->makeStream(query);
+                ASSERT_FALSE(stream->hasError());
+                stream->setIsContextStream(context);
+                std::list<GenerateStreamPtr> real_batch{stream};
+                engine->mayAddFakeStream(real_batch);
+                ASSERT_EQ(real_batch.size(), 1u);
+                EXPECT_EQ(real_batch.front(), stream);
+                EXPECT_FALSE(real_batch.front()->isFakeStream());
+            }
+        }
+    }
+}
+
+TEST_F(NormalEngineTest, testPpStepRejectsBeforeFakePaddingAndDefersRetirementToScheduler) {
+    /** Record the real pp_step output without launching PP communication or model work. */
+    class RecordingExecutor: public Executor {
+    public:
+        absl::Status process(const ScheduleOutput& output, int64_t) override {
+            calls.push_back(output);
+            return absl::OkStatus();
+        }
+
+        std::vector<ScheduleOutput> calls;
+    };
+
+    for (const int dp_size : {1, 2}) {
+        for (const auto type : {SP_TYPE_NONE, SP_TYPE_MTP}) {
+            SCOPED_TRACE(::testing::Message() << "dp_size=" << dp_size << " type=" << static_cast<int>(type));
+            auto engine = createMockEngine(CustomConfig{});
+            ASSERT_TRUE(engine->stop().ok());
+            engine->parallelism_config.pp_size    = 2;
+            engine->parallelism_config.pp_rank    = 0;
+            engine->parallelism_config.dp_size    = dp_size;
+            engine->parallelism_config.world_size = 2 * dp_size;
+
+            engine->sp_config.type              = type;
+            engine->sp_config.gen_num_per_cycle = 3;
+            engine->scheduler_ = std::make_unique<PPScheduler>(
+                engine->runtime_config,
+                engine->model_config_,
+                engine->pd_sep_config,
+                engine->parallelism_config,
+                engine->sp_config,
+                engine->resource_context_.cache_manager);
+            auto  executor = std::make_unique<RecordingExecutor>();
+            auto* recorded = executor.get();
+            engine->executor_ = std::move(executor);
+
+            auto query                             = std::make_shared<GenerateInput>();
+            query->request_id                      = 101;
+            query->input_ids                       = torch::tensor({1, 2}, torch::kInt32);
+            query->generate_config                 = std::make_shared<GenerateConfig>();
+            query->generate_config->max_new_tokens = 2;
+            query->generate_config->calculate_loss = 1;
+            auto rejected                          = engine->makeStream(query);
+            ASSERT_FALSE(rejected->hasError());
+            ASSERT_TRUE(engine->scheduler_->enqueue(rejected).ok());
+
+            ASSERT_TRUE(engine->pp_step().ok());
+            ASSERT_EQ(recorded->calls.size(), 1u);
+            const auto& first = recorded->calls[0];
+            EXPECT_TRUE(first.finished_request_ids.empty());
+            if (dp_size > 1) {
+                ASSERT_EQ(first.streams.size(), 1u);
+                EXPECT_TRUE(first.streams.front()->isFakeStream());
+                EXPECT_TRUE(first.streams.front()->isContextStream());
+                EXPECT_NE(first.streams.front(), rejected);
+            } else {
+                EXPECT_TRUE(first.streams.empty());
+            }
+            ASSERT_EQ(rejected->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+            EXPECT_FALSE(rejected->isPPInflight());
+            EXPECT_FALSE(rejected->nextOutput().ok());
+            EXPECT_EQ(rejected->getStatus(), StreamState::RUNNING);
+            EXPECT_GT(rejected->curBlocksNum(), 0u);
+            EXPECT_FALSE(rejected->streamCacheResource().isResourceReleased());
+
+            /** The next real scheduling round owns KV release and downstream state retirement. */
+            ASSERT_TRUE(engine->pp_step().ok());
+            ASSERT_EQ(recorded->calls.size(), 2u);
+            EXPECT_EQ(recorded->calls[1].finished_request_ids, std::vector<int64_t>{101});
+            EXPECT_EQ(rejected->getStatus(), StreamState::FINISHED);
+            EXPECT_TRUE(rejected->streamCacheResource().isResourceReleased());
+            EXPECT_TRUE(engine->scheduler_->empty());
+
+            auto healthy_query                            = std::make_shared<GenerateInput>();
+            healthy_query->request_id                      = 202;
+            healthy_query->input_ids                       = torch::tensor({3, 4}, torch::kInt32);
+            healthy_query->generate_config                 = std::make_shared<GenerateConfig>();
+            healthy_query->generate_config->max_new_tokens = 2;
+            auto healthy                                  = engine->makeStream(healthy_query);
+            ASSERT_TRUE(engine->scheduler_->enqueue(healthy).ok());
+            ASSERT_TRUE(engine->pp_step().ok());
+            ASSERT_EQ(recorded->calls.size(), 3u);
+            EXPECT_EQ(recorded->calls[2].streams, std::list<GenerateStreamPtr>{healthy});
+            EXPECT_TRUE(recorded->calls[2].finished_request_ids.empty());
+            EXPECT_FALSE(healthy->hasError());
+            EXPECT_TRUE(healthy->isPPInflight());
+
+            healthy->reportEvent(StreamEvents::GenerateDone);
+            healthy->clearPPInflight();
+            ASSERT_TRUE(engine->scheduler_->schedule().ok());
+            engine->executor_.reset();
+        }
+    }
+}
+
+TEST_F(NormalEngineTest, testPrefillOnlyReservesRealKvForPpDraftAlignment) {
+    struct ReserveCase {
+        int             pp_size;
+        int             dp_size;
+        SpeculativeType sp_type;
+        size_t          prefill_reserve;
+        size_t          fusion_reserve;
+    };
+    const ReserveCase cases[] = {
+        {1, 2, SP_TYPE_MTP, 0, 0},
+        {1, 2, SP_TYPE_EAGLE, 0, 0},
+        {1, 2, SP_TYPE_DSPARK, 0, 0},
+        {3, 1, SP_TYPE_MTP, 0, 0},
+        {3, 1, SP_TYPE_EAGLE, 0, 0},
+        {3, 1, SP_TYPE_DSPARK, 0, 0},
+        {3, 2, SP_TYPE_NONE, 0, 0},
+        {3, 2, SP_TYPE_MTP, 7, 7},
+        {3, 2, SP_TYPE_EAGLE, 7, 7},
+        {3, 2, SP_TYPE_DSPARK, 9, 9},
+    };
+    for (const auto role : {RoleType::PREFILL, RoleType::PDFUSION}) {
+        CustomConfig config;
+        config.role_type        = role;
+        config.tokens_per_block = 8;
+        auto engine             = createMockEngine(config);
+        ASSERT_TRUE(engine->stop().ok());
+        ASSERT_EQ(engine->propose_params_, nullptr);
+        for (const auto& test_case : cases) {
+            SCOPED_TRACE(testing::Message() << "role=" << role << ", PP=" << test_case.pp_size
+                                            << ", DP=" << test_case.dp_size << ", type=" << test_case.sp_type);
+            /** Stage 0 must reserve from global SP config even though it has no local proposer. */
+            EngineInitParams params;
+            params.parallelism_config.pp_size  = test_case.pp_size;
+            params.parallelism_config.dp_size  = test_case.dp_size;
+            params.pd_sep_config.role_type     = role;
+            params.sp_config.type              = test_case.sp_type;
+            params.sp_config.gen_num_per_cycle = 3;
+            engine->parallelism_config         = params.parallelism_config;
+            engine->sp_config                  = params.sp_config;
+            engine->reserve_step_              = NormalEngine::calculateReserveStep(params);
+            const auto expected_reserve =
+                role == RoleType::PREFILL ? test_case.prefill_reserve : test_case.fusion_reserve;
+            EXPECT_EQ(engine->reserveStepForStream(false), engine->reserve_step_);
+            for (int extra : {0, 1}) {
+                /** Test exactly at a block boundary and one token beyond it. */
+                const int prompt_length                = 8 - static_cast<int>(expected_reserve % 8) + extra;
+                auto      query                        = std::make_shared<GenerateInput>();
+                query->input_ids                       = torch::arange(1, prompt_length + 1, torch::kInt32);
+                query->generate_config                 = std::make_shared<GenerateConfig>();
+                query->generate_config->max_new_tokens = 0;
+                auto stream                            = engine->makeStream(query);
+                ASSERT_FALSE(stream->hasError());
+                EXPECT_EQ(stream->reserveStep(), expected_reserve);
+                EXPECT_EQ(stream->completeTokenIdsPtr()->getReserveStep(), expected_reserve);
+                const auto status = stream->streamCacheResource().initKVBlock();
+                ASSERT_TRUE(status.ok()) << status.ToString();
+                EXPECT_EQ(stream->curBlocksNum(), expected_reserve / 8 + 1 + extra);
+            }
+        }
+    }
 }
 
 TEST_F(NormalEngineTest, testMakeStreamReservesKVBeforeEnqueue) {
@@ -234,13 +651,11 @@ TEST_F(NormalEngineTest, testMakeStreamReservesKVBeforeEnqueue) {
 
 TEST(NormalEnginePolicyTest, testEmptyBatchEarlyReturnPreservesRequiredAlignment) {
     EXPECT_TRUE(NormalEngine::shouldEarlyReturnEmptyBatch(
-        /*streams_empty=*/true, /*tp_size=*/1, /*enable_ffn_disaggregate=*/false));
+        /*streams_empty=*/true, /*tp_size=*/1));
     EXPECT_FALSE(NormalEngine::shouldEarlyReturnEmptyBatch(
-        /*streams_empty=*/true, /*tp_size=*/1, /*enable_ffn_disaggregate=*/true));
+        /*streams_empty=*/true, /*tp_size=*/2));
     EXPECT_FALSE(NormalEngine::shouldEarlyReturnEmptyBatch(
-        /*streams_empty=*/true, /*tp_size=*/2, /*enable_ffn_disaggregate=*/false));
-    EXPECT_FALSE(NormalEngine::shouldEarlyReturnEmptyBatch(
-        /*streams_empty=*/false, /*tp_size=*/1, /*enable_ffn_disaggregate=*/false));
+        /*streams_empty=*/false, /*tp_size=*/1));
 }
 
 TEST_F(NormalEngineTest, testWarmUpInputLengthAccountsForReserve) {
@@ -257,7 +672,7 @@ TEST_F(NormalEngineTest, testDecodeWarmupUsesWarmupCacheTopology) {
     ModelConfig   model_config;
     RuntimeConfig runtime_config;
     KVCacheConfig kv_cache_config;
-    auto params                    = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
+    auto          params           = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
     params.pd_sep_config.role_type = RoleType::DECODE;
 
     bool saw_decode_warmup             = false;
@@ -287,14 +702,14 @@ TEST_F(NormalEngineTest, testDecodeWarmupUsesWarmupCacheTopology) {
 
 TEST_F(NormalEngineTest, testCacheManagerInitFailureDoesNotPublishPartialState) {
     ModelConfig model;
-    model.num_layers                   = 1;
-    model.attn_config.head_num         = 1;
-    model.attn_config.kv_head_num      = 1;
-    model.attn_config.size_per_head    = 1;
+    model.num_layers                          = 1;
+    model.attn_config.head_num                = 1;
+    model.attn_config.kv_head_num             = 1;
+    model.attn_config.size_per_head           = 1;
     model.attn_config.tokens_per_block        = 1;
     model.attn_config.kernel_tokens_per_block = 1;
-    model.kv_cache_spec_descs          = {{{"default", KVCacheSpecType::MultiHeadAttention}}};
-    const auto config                  = CacheConfigCreator::createWarmupConfig(model, {});
+    model.kv_cache_spec_descs                 = {{{"default", KVCacheSpecType::MultiHeadAttention}}};
+    const auto config                         = CacheConfigCreator::createWarmupConfig(model, {});
 
     auto            previous  = std::make_shared<KVCacheManager>(config, /*warmup=*/true);
     auto            candidate = std::make_shared<KVCacheManager>(config, /*warmup=*/true);
@@ -380,10 +795,10 @@ TEST_F(NormalEngineTest, testPdRolesIgnoreGenerationPrefillWithOrWithoutSpeculat
     params.hw_kernel_config.enable_cuda_graph                        = true;
     params.hw_kernel_config.generation_prefill_capture_token_buckets = {8, 16};
     params.runtime_config.warm_up                                    = false;
+    params.sp_config.gen_num_per_cycle                               = 3;
+    params.sp_config.sp_dspark_mask_token_id                         = model_config.vocab_size - 1;
 
-    // Keep the real NormalEngine constructor and its configuration checks.
-    // Only model execution is mocked; no draft model is needed to exercise the
-    // retained speculative configuration that previously failed at startup.
+    /** Keep the real constructor and complete local proposal parameters; no requests are submitted. */
     NormalExecutor::test_model_factory = [vocab = model_config.vocab_size](const GptModelInitParams&) {
         return std::make_unique<MockModel>(vocab);
     };
@@ -400,7 +815,28 @@ TEST_F(NormalEngineTest, testPdRolesIgnoreGenerationPrefillWithOrWithoutSpeculat
             params.parallelism_config.role_type = role_type;
             params.pd_sep_config.role_type      = role_type;
             params.sp_config.type               = speculative_type;
-            EXPECT_NO_THROW({ NormalEngine engine(params, nullptr); });
+            auto         proposal = speculative_type == SP_TYPE_NONE ? nullptr : makeLocalProposalParams(params);
+            NormalEngine engine(params, std::move(proposal));
+            if (speculative_type == SP_TYPE_NONE) {
+                ASSERT_NE(dynamic_cast<NormalExecutor*>(engine.executor_.get()), nullptr);
+            } else {
+                ASSERT_NE(dynamic_cast<MtpExecutor*>(engine.executor_.get()), nullptr);
+            }
+            const int expected_reserve = speculative_type == SP_TYPE_NONE   ? 0 :
+                                         speculative_type == SP_TYPE_DSPARK ? 9 :
+                                                                              4;
+            EXPECT_EQ(engine.reserve_step_, expected_reserve);
+
+            std::list<GenerateStreamPtr> streams;
+            engine.mayAddFakeStream(streams);
+            ASSERT_EQ(streams.size(), 1u);
+            EXPECT_TRUE(streams.front()->isFakeStream());
+            EXPECT_EQ(streams.front()->isContextStream(), role_type == RoleType::PREFILL);
+            if (role_type == RoleType::DECODE && speculative_type != SP_TYPE_NONE) {
+                const auto& buffer = streams.front()->getSPOutputBuffer();
+                ASSERT_NE(buffer, nullptr);
+                EXPECT_EQ(buffer->propose_step, 3);
+            }
         }
     }
 }
@@ -412,7 +848,7 @@ TEST_F(NormalEngineTest, testPrefillWarmUpUsesCachelessSingleInput) {
     ModelConfig   model_config;
     RuntimeConfig runtime_config;
     KVCacheConfig kv_cache_config;
-    auto params            = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
+    auto          params = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
 
     const KVCacheSpecDesc default_desc{"default", KVCacheSpecType::MultiHeadAttention};
     KVCacheSpecDesc       indexer_desc{"indexer_kv", KVCacheSpecType::OpaqueKV};
@@ -448,6 +884,212 @@ TEST_F(NormalEngineTest, testPrefillWarmUpUsesCachelessSingleInput) {
 
     EXPECT_TRUE(saw_cacheless_warmup);
 }
+
+#if USING_CUDA
+TEST_F(NormalEngineTest, testPpPrefillWarmupStaysCachelessWithGenerationGraphBuckets) {
+    autil::EnvGuard stream_async("RTP_LLM_STREAM_ASYNC", "0");
+    autil::EnvGuard device_input("RTP_LLM_DEVICE_INPUT", "0");
+    ModelConfig     model_config;
+    RuntimeConfig   runtime_config;
+    KVCacheConfig   kv_cache_config;
+    auto            params = createEngineInitParams(CustomConfig{}, model_config, runtime_config, kv_cache_config);
+    params.runtime_config.warm_up                                      = true;
+    params.runtime_config.fifo_scheduler_config.max_context_batch_size = 2;
+    params.parallelism_config.pp_size                                  = 2;
+    params.parallelism_config.world_size                               = 2;
+    params.parallelism_config.pp_stage_layer_counts                    = {1, 1};
+    params.parallelism_config.role_type                                = RoleType::PDFUSION;
+    params.pd_sep_config.role_type                                     = RoleType::PDFUSION;
+    params.hw_kernel_config.enable_cuda_graph                          = true;
+    params.hw_kernel_config.generation_prefill_capture_token_buckets   = {8, 16};
+
+    for (int stage : {0, 1}) {
+        SCOPED_TRACE(stage);
+        params.parallelism_config.pp_rank    = stage;
+        params.parallelism_config.world_rank = stage;
+        PPWarmupFactoryGuard factories;
+        bool                 saw_warmup = false;
+        PPExecutor::test_model_factory  = [&](const GptModelInitParams& init) {
+            EXPECT_EQ(init.cache_manager, nullptr);
+            EXPECT_FALSE(init.kv_cache_layer_layout.has_value());
+            return std::make_unique<PPWarmupProbeModel>(stage, [&](const GptModelInputs& input) {
+                saw_warmup = true;
+                EXPECT_TRUE(input.warmup);
+                EXPECT_TRUE(input.kv_cache_group_tags.empty());
+                EXPECT_FALSE(input.kv_cache_block_id.defined());
+                EXPECT_FALSE(input.kv_cache_kernel_block_id.defined());
+                EXPECT_EQ(input.sequence_lengths.numel(), 0);
+                EXPECT_TRUE(input.input_lengths.eq(19).all().item<bool>());
+            });
+        };
+        EXPECT_THROW((void)std::make_unique<NormalEngine>(params, nullptr), PPWarmupObserved);
+        EXPECT_TRUE(saw_warmup);
+        runtimeSyncAndCheck();
+    }
+}
+
+TEST_F(NormalEngineTest, testPpChunkedPrefillWarmupUsesStageCacheAndChunkShapes) {
+    autil::EnvGuard stream_async("RTP_LLM_STREAM_ASYNC", "0");
+    autil::EnvGuard device_input("RTP_LLM_DEVICE_INPUT", "0");
+    struct WarmupCase {
+        int                       budget;
+        SpeculativeType           type;
+        RoleType                  role;
+        std::vector<ForwardShape> shapes;
+    };
+    // Row-heavy shapes share the global chunk budget across all three rows.
+    const WarmupCase cases[] = {
+        {4, SP_TYPE_NONE, RoleType::PDFUSION,
+         {{4, 0, 1}, {4, 4, 1}, {4, 8, 1}, {4, 12, 1}, {3, 16, 1}, {3, 18, 3}, {7, 0, 1}}},
+        {5, SP_TYPE_MTP, RoleType::PDFUSION,
+         {{4, 0, 1}, {4, 4, 1}, {4, 8, 1}, {4, 12, 1}, {3, 16, 1}, {3, 18, 3}, {7, 0, 1}}},
+        {5, SP_TYPE_MTP, RoleType::PREFILL,
+         {{4, 0, 1}, {4, 4, 1}, {4, 8, 1}, {4, 12, 1}, {3, 16, 1}, {3, 18, 3}, {7, 0, 1}}},
+        {std::numeric_limits<int>::max(), SP_TYPE_NONE, RoleType::PREFILL,
+         {{19, 0, 1}, {57, 0, 3}, {7, 0, 1}}},
+    };
+    const std::vector<std::string> expected_tags{"first", "last"};
+    for (const auto& test_case : cases) {
+        CustomConfig config;
+        config.warm_up                  = true;
+        config.prefill_chunk_size       = test_case.budget;
+        config.max_context_batch_size   = 3;
+        config.role_type                = test_case.role;
+        config.multi_task_prompt_tokens = {{"system", {1, 2, 3, 4, 5, 6, 7}}};
+        ModelConfig   model_config;
+        RuntimeConfig runtime_config;
+        KVCacheConfig kv_cache_config;
+        auto params = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
+        params.parallelism_config.pp_size               = 2;
+        params.parallelism_config.world_size            = 2;
+        params.parallelism_config.pp_stage_layer_counts = {1, 1};
+        params.parallelism_config.role_type             = test_case.role;
+        params.sp_config.type                           = test_case.type;
+        params.sp_config.gen_num_per_cycle              = 3;
+        params.model_config_.max_seq_len = 19 + std::max(1, NormalEngine::calculateReserveStep(params));
+        params.model_config_.kv_cache_spec_descs = {
+            {{"first", KVCacheSpecType::MultiHeadAttention}},
+            {{"last", KVCacheSpecType::MultiHeadAttention}},
+        };
+        for (int stage : {0, 1}) {
+            SCOPED_TRACE(::testing::Message() << "budget=" << test_case.budget << ", type=" << test_case.type
+                                            << ", role=" << test_case.role << ", stage=" << stage);
+            params.parallelism_config.pp_rank    = stage;
+            params.parallelism_config.world_rank = stage;
+            auto proposal = stage == 1 && test_case.type != SP_TYPE_NONE ? makeLocalProposalParams(params) : nullptr;
+            PPWarmupFactoryGuard      factories;
+            std::vector<ForwardShape> shapes;
+            PPExecutor::test_model_factory = [&](const GptModelInitParams& init) {
+                EXPECT_NE(init.cache_manager, nullptr);
+                EXPECT_TRUE(init.kv_cache_layer_layout.has_value());
+                if (init.cache_manager) {
+                    const auto& cache = init.cache_manager->cacheConfig();
+                    EXPECT_EQ(cache.layer_num, 1u);
+                    EXPECT_EQ(cache.global_layer_begin, static_cast<uint32_t>(stage));
+                    EXPECT_EQ(cache.groupTags(), expected_tags);
+                    EXPECT_EQ(cache.layerIdsForGroup(expected_tags[stage]), std::vector<int>{0});
+                    EXPECT_TRUE(cache.layerIdsForGroup(expected_tags[1 - stage]).empty());
+                    EXPECT_EQ(cache.group(expected_tags[stage]).block_num, 2u);
+                }
+                // Stop on the final system-prompt shape, after the real chunk loop and row-heavy shape.
+                return std::make_unique<PPWarmupProbeModel>(
+                    stage,
+                    [&](const GptModelInputs& input) {
+                        shapes.push_back({input.combo_tokens.numel(),
+                                          input.prefix_lengths.data_ptr<int32_t>()[0],
+                                          input.input_lengths.numel()});
+                        EXPECT_TRUE(input.warmup);
+                        EXPECT_TRUE(input.is_fake_stream);
+                        EXPECT_EQ(input.sequence_lengths.numel(), 0);
+                        EXPECT_EQ(input.kv_cache_group_tags, expected_tags);
+                        EXPECT_TRUE(input.kv_cache_block_id.eq(0).all().item<bool>());
+                        EXPECT_TRUE(input.kv_cache_kernel_block_id.eq(0).all().item<bool>());
+                    },
+                    test_case.shapes.size());
+            };
+            EXPECT_THROW((void)std::make_unique<NormalEngine>(params, std::move(proposal)), PPWarmupObserved);
+            EXPECT_EQ(shapes, test_case.shapes);
+            runtimeSyncAndCheck();
+        }
+    }
+}
+
+TEST_F(NormalEngineTest, testPpDecodeWarmupUsesStageCacheAndSpeculativeHeadroom) {
+    autil::EnvGuard stream_async("RTP_LLM_STREAM_ASYNC", "0");
+    autil::EnvGuard device_input("RTP_LLM_DEVICE_INPUT", "0");
+    ModelConfig     model_config;
+    RuntimeConfig   runtime_config;
+    KVCacheConfig   kv_cache_config;
+    auto            params = createEngineInitParams(CustomConfig{}, model_config, runtime_config, kv_cache_config);
+    params.runtime_config.warm_up                 = true;
+    params.runtime_config.max_generate_batch_size = 2;
+    params.model_config_.max_seq_len              = 64;
+    params.model_config_.kv_cache_spec_descs      = {
+        {{"first", KVCacheSpecType::MultiHeadAttention}},
+        {{"last", KVCacheSpecType::MultiHeadAttention}},
+    };
+    params.parallelism_config.pp_size               = 2;
+    params.parallelism_config.world_size            = 2;
+    params.parallelism_config.pp_stage_layer_counts = {1, 1};
+    params.parallelism_config.role_type             = RoleType::DECODE;
+    params.pd_sep_config.role_type                  = RoleType::DECODE;
+    params.sp_config.gen_num_per_cycle              = 3;
+    params.sp_config.sp_dspark_mask_token_id        = 99;
+
+    const std::vector<std::string> expected_tags{"first", "last"};
+    for (auto type : {SP_TYPE_NONE, SP_TYPE_MTP, SP_TYPE_EAGLE, SP_TYPE_DSPARK}) {
+        for (int stage : {0, 1}) {
+            SCOPED_TRACE(::testing::Message() << "type=" << type << ", stage=" << stage);
+            params.sp_config.type                = type;
+            params.parallelism_config.pp_rank    = stage;
+            params.parallelism_config.world_rank = stage;
+            const int warmup_length              = type == SP_TYPE_NONE ? 63 : type == SP_TYPE_DSPARK ? 55 : 57;
+            std::unique_ptr<ProposeModelEngineInitParams> proposal;
+            if (stage == 1 && type != SP_TYPE_NONE) {
+                auto modules = std::make_unique<std::vector<std::unique_ptr<EngineInitParams>>>();
+                modules->push_back(std::make_unique<EngineInitParams>(params));
+                proposal = std::make_unique<ProposeModelEngineInitParams>(type, 3, std::move(modules));
+            }
+
+            PPWarmupFactoryGuard factories;
+            bool                 saw_warmup = false;
+            PPExecutor::test_model_factory  = [&](const GptModelInitParams& init) {
+                EXPECT_NE(init.cache_manager, nullptr);
+                EXPECT_TRUE(init.kv_cache_layer_layout.has_value());
+                if (init.cache_manager) {
+                    const auto& cache = init.cache_manager->cacheConfig();
+                    EXPECT_EQ(cache.layer_num, 1u);
+                    EXPECT_EQ(cache.global_layer_begin, static_cast<uint32_t>(stage));
+                    EXPECT_EQ(cache.groupTags(), expected_tags);
+                    EXPECT_EQ(cache.layerIdsForGroup(expected_tags[stage]), std::vector<int>{0});
+                    EXPECT_TRUE(cache.layerIdsForGroup(expected_tags[1 - stage]).empty());
+                    EXPECT_EQ(cache.group(expected_tags[stage]).block_num, 2u);
+                }
+                return std::make_unique<PPWarmupProbeModel>(stage, [&](const GptModelInputs& input) {
+                    saw_warmup = true;
+                    EXPECT_TRUE(input.warmup);
+                    EXPECT_EQ(input.kv_cache_group_tags, expected_tags);
+                    ASSERT_GT(input.sequence_lengths.numel(), 0);
+                    EXPECT_TRUE(input.input_lengths.eq(warmup_length).all().item<bool>());
+                    EXPECT_TRUE(input.sequence_lengths.eq(warmup_length - 1).all().item<bool>());
+                    ASSERT_TRUE(input.kv_cache_block_id.defined());
+                    ASSERT_TRUE(input.kv_cache_kernel_block_id.defined());
+                    EXPECT_EQ(input.kv_cache_block_id.sizes().vec(),
+                              (std::vector<int64_t>{static_cast<int64_t>(expected_tags.size()),
+                                                    input.input_lengths.numel(),
+                                                    32}));
+                    EXPECT_EQ(input.kv_cache_kernel_block_id.sizes().vec(), input.kv_cache_block_id.sizes().vec());
+                    EXPECT_TRUE(input.kv_cache_block_id.eq(0).all().item<bool>());
+                    EXPECT_TRUE(input.kv_cache_kernel_block_id.eq(0).all().item<bool>());
+                });
+            };
+            EXPECT_THROW((void)std::make_unique<NormalEngine>(params, std::move(proposal)), PPWarmupObserved);
+            EXPECT_TRUE(saw_warmup);
+            runtimeSyncAndCheck();
+        }
+    }
+}
+#endif
 
 TEST_F(NormalEngineTest, testFp8KVCache) {
     CustomConfig config;
@@ -496,6 +1138,113 @@ TEST_F(NormalEngineTest, testPrefillOnlyReturnsOneEmptyOutput) {
     EXPECT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
 }
 
+TEST_F(NormalEngineTest, testPrefillTimelineFromActualForward) {
+    namespace memory_exporter = opentelemetry::exporter::memory;
+    telemetry::TelemetryRuntime::shutdown(5000);
+    std::shared_ptr<memory_exporter::InMemorySpanData> span_data;
+    auto                       exporter = memory_exporter::InMemorySpanExporterFactory::Create(span_data);
+    telemetry::TelemetryConfig trace_config;
+    trace_config.enabled = true;
+    trace_config.role    = "prefill";
+    ASSERT_TRUE(telemetry::TelemetryRuntime::initWithExporter(std::move(exporter), trace_config));
+
+    GenerateStream::TimeInfo times;
+    bool                     request_ok = false;
+    {
+        CustomConfig config;
+        config.role_type                       = RoleType::PREFILL;
+        auto engine                            = createMockEngine(config);
+        auto query                             = std::make_shared<GenerateInput>();
+        query->begin_time_us                   = autil::TimeUtility::currentTimeInMicroSeconds();
+        query->input_ids                       = torch::tensor({1, 2, 3, 4}, torch::kInt32);
+        query->generate_config                 = std::make_shared<GenerateConfig>();
+        query->generate_config->max_new_tokens = 0;
+        auto stream                            = engine->enqueue(query);
+        auto output                            = stream->nextOutput();
+        request_ok =
+            output.ok() && output.value().generate_outputs.size() == 1 && output.value().generate_outputs[0].finished;
+        const auto first_times = stream->getTimeInfo();
+        ASSERT_EQ(first_times.prefill_previous_release_us, 0);
+        stream->recordPrefillPreviousReleaseTime(first_times.prefill_forward_time_us + 1);
+        times = stream->getTimeInfo();
+        EXPECT_EQ(times.prefill_previous_release_us, 0);
+    }
+
+    EXPECT_TRUE(request_ok);
+    EXPECT_GT(times.begin_time_us, 0);
+    EXPECT_TRUE(times.running_started);
+    EXPECT_GE(times.scheduler_enqueue_time_us, times.begin_time_us);
+    EXPECT_LE(times.scheduler_enqueue_time_us, times.can_run_time_us);
+    EXPECT_LE(times.can_run_time_us, times.kv_ready_time_us);
+    EXPECT_LE(times.kv_ready_time_us, times.prefill_dispatch_time_us);
+    EXPECT_LE(times.prefill_dispatch_time_us, times.prefill_forward_time_us);
+    EXPECT_GT(times.prefill_forward_time_us, 0);
+    EXPECT_LE(times.prefill_previous_release_us, times.prefill_dispatch_time_us);
+
+    auto                   parent = telemetry::TelemetryRuntime::tracer()->StartSpan("prefill_actual_forward");
+    telemetry::PhaseTiming timing;
+    timing.begin_time_us               = times.begin_time_us;
+    timing.running_started             = times.running_started;
+    timing.running_started_time_us     = times.running_started_time_us;
+    timing.generation_done             = times.generation_done;
+    timing.generation_done_time_us     = times.generation_done_time_us;
+    timing.synthesis_end_time_us       = autil::TimeUtility::currentTimeInMicroSeconds();
+    timing.scheduler_enqueue_time_us   = times.scheduler_enqueue_time_us;
+    timing.can_run_time_us             = times.can_run_time_us;
+    timing.kv_ready_time_us            = times.kv_ready_time_us;
+    timing.prefill_previous_release_us = times.prefill_previous_release_us;
+    timing.prefill_dispatch_time_us    = times.prefill_dispatch_time_us;
+    timing.prefill_forward_time_us     = times.prefill_forward_time_us;
+    EXPECT_LE(times.prefill_forward_time_us, timing.synthesis_end_time_us);
+    EXPECT_TRUE(telemetry::TelemetryRuntime::isActive());
+    telemetry::synthesizePhaseSpans(parent, timing, telemetry::PhaseRole::Prefill, request_ok);
+    parent->End();
+    EXPECT_TRUE(telemetry::TelemetryRuntime::shutdown(5000));
+
+    const auto                                 spans           = span_data->GetSpans();
+    const opentelemetry::sdk::trace::SpanData* exported_parent = nullptr;
+    for (const auto& span : spans) {
+        if (span->GetName() == "prefill_actual_forward") {
+            exported_parent = span.get();
+        }
+    }
+    ASSERT_NE(exported_parent, nullptr);
+    const auto& attrs = exported_parent->GetAttributes();
+    const auto  value = [&](const char* key) {
+        auto it = attrs.find(key);
+        return it == attrs.end() ? int64_t{-1} : opentelemetry::nostd::get<int64_t>(it->second);
+    };
+    const int64_t admission = value(telemetry::kAttrRtpLlmPrefillAdmissionQueueWaitUs);
+    const int64_t acquire   = value(telemetry::kAttrRtpLlmPrefillKvCacheAcquireWallUs);
+    const int64_t early     = value(telemetry::kAttrRtpLlmPrefillEarlyBatchPrepareWallUs);
+    const int64_t previous  = value(telemetry::kAttrRtpLlmPrefillPreviousBatchWaitUs);
+    const int64_t final     = value(telemetry::kAttrRtpLlmPrefillFinalPrepareWallUs);
+    EXPECT_GE(admission, 0);
+    EXPECT_GE(acquire, 0);
+    EXPECT_EQ(early, 0);
+    EXPECT_GE(previous, 0);
+    EXPECT_GE(final, 0);
+    EXPECT_EQ(admission + acquire + early + previous + final,
+              times.prefill_forward_time_us - times.scheduler_enqueue_time_us);
+}
+
+TEST_F(NormalEngineTest, testPipelineParallelismRejectsCompactLogprobsBeforeScheduling) {
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+    engine->parallelism_config.pp_size = 2;
+    auto query                              = make_shared<GenerateInput>();
+    query->input_ids                        = torch::tensor({1, 2}, torch::kInt32);
+    query->generate_config                  = make_shared<GenerateConfig>();
+    query->generate_config->return_logprobs = true;
+
+    auto stream = engine->makeStream(query);
+    EXPECT_EQ(stream->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+    query->generate_config->return_logprobs  = false;
+    query->generate_config->return_all_probs = ReturnAllProbsMode::DEFAULT;
+    EXPECT_FALSE(engine->makeStream(query)->hasError());
+}
+
 TEST_F(NormalEngineTest, testDecodeRoleRejectsPrefillOnlyBeforeScheduling) {
     CustomConfig config;
     config.role_type = RoleType::DECODE;
@@ -522,6 +1271,62 @@ TEST_F(NormalEngineTest, testDecodeRoleRejectsPrefillOnlyBeforeScheduling) {
     ASSERT_NE(positive_stream, nullptr);
     EXPECT_FALSE(positive_stream->hasError());
     EXPECT_EQ(positive_stream->curBlocksNum(), 0);
+}
+
+TEST_F(NormalEngineTest, testSpeculativeAdmissionRejectsMultiSequenceEvenWhenDraftIsDisabled) {
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+
+    auto make_query = [](int mode, bool disabled) {
+        auto query                                   = make_shared<GenerateInput>();
+        query->input_ids                             = torch::tensor({1, 2, 3, 4}, torch::kInt32);
+        query->generate_config                       = make_shared<GenerateConfig>();
+        query->generate_config->max_new_tokens       = 1;
+        query->generate_config->force_disable_sp_run = disabled;
+        query->generate_config->return_all_probs     = ReturnAllProbsMode::ORIGINAL;
+        query->generate_config->num_return_sequences = mode == 0 ? 2 : 1;
+        query->generate_config->num_beams            = mode == 1 ? 2 : 1;
+        query->generate_config->variable_num_beams   = mode == 2 ? std::vector<int>{1, 2} : std::vector<int>{};
+        return query;
+    };
+    for (auto type : {SP_TYPE_MTP, SP_TYPE_EAGLE, SP_TYPE_DSPARK}) {
+        engine->sp_config.type = type;
+        for (int mode = 0; mode < 3; ++mode) {
+            for (bool disabled : {false, true}) {
+                SCOPED_TRACE(::testing::Message() << "type=" << type << ", mode=" << mode << ", disabled=" << disabled);
+                auto query  = make_query(mode, disabled);
+                auto stream = engine->makeStream(query);
+                EXPECT_TRUE(stream->hasError());
+                EXPECT_EQ(stream->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+                EXPECT_EQ(stream->curBlocksNum(), 0);
+
+                auto [accepted, streams] = engine->enqueueMultiple({query});
+                EXPECT_EQ(accepted, std::vector<bool>{false});
+                ASSERT_EQ(streams.size(), 1);
+                EXPECT_EQ(streams[0]->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+                EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+                EXPECT_EQ(query->generate_config->force_disable_sp_run, disabled);
+                EXPECT_EQ(query->generate_config->return_all_probs, ReturnAllProbsMode::ORIGINAL);
+            }
+        }
+    }
+    auto fake        = make_query(0, true);
+    fake->fake_query = true;
+    EXPECT_FALSE(engine->makeStream(fake)->hasError());
+
+    auto single                                   = make_query(0, true);
+    single->generate_config->num_return_sequences = 1;
+    EXPECT_FALSE(engine->makeStream(single)->hasError());
+
+    engine->parallelism_config.pp_size          = 2;
+    engine->sp_config.type                      = SP_TYPE_EAGLE;
+    auto pp_query                               = make_query(0, true);
+    pp_query->generate_config->return_all_probs = ReturnAllProbsMode::NONE;
+    EXPECT_FALSE(engine->makeStream(pp_query)->hasError());
+
+    engine->parallelism_config.pp_size = 1;
+    engine->sp_config.type             = SP_TYPE_NONE;
+    EXPECT_FALSE(engine->makeStream(make_query(1, true))->hasError());
 }
 
 TEST_F(NormalEngineTest, testDirectEngineEntriesConvertPrefillValidationErrorsToStreamErrors) {
@@ -831,6 +1636,90 @@ TEST_F(NormalEngineTest, testSimple) {
         auto output2 = stream->nextOutput();
         ASSERT_TRUE(!output2.ok());
     }
+
+    startKmonServiceStatus(nullptr);
+    setKmonServiceServing(true);
+    struct StopFrontendTestMetrics {
+        ~StopFrontendTestMetrics() {
+            stopKmonServiceStatus();
+        }
+    } stop_frontend_test_metrics;
+
+    // test non-streaming query with AuxInfo-only frontend metric progress
+    {
+        std::shared_ptr<GenerateInput> query              = make_shared<GenerateInput>();
+        query->input_ids                                  = torch::tensor({1, 2, 3, 4, 5, 6, 7}, torch::kInt32);
+        query->generate_config                            = make_shared<GenerateConfig>();
+        query->generate_config->max_new_tokens            = 5;
+        query->generate_config->is_streaming              = false;
+        query->generate_config->frontend_metric_streaming = true;
+
+        shared_ptr<GenerateStream> stream = engine->enqueue(query);
+        ASSERT_TRUE(stream != nullptr);
+
+        GenerateOutputs final_output;
+        int             previous_output_len     = 0;
+        int64_t         previous_generate_count = 0;
+        while (true) {
+            auto output = stream->nextOutput();
+            ASSERT_TRUE(output.ok());
+            if (!output.value().frontend_metric_only) {
+                final_output = std::move(output.value());
+                break;
+            }
+            const auto& generated = output.value().generate_outputs[0];
+            ASSERT_FALSE(generated.output_ids.defined());
+            ASSERT_GE(generated.aux_info.step_output_len, 0);
+            ASSERT_GE(generated.aux_info.output_len, previous_output_len);
+            ASSERT_LE(generated.aux_info.output_len, 5);
+            previous_output_len = generated.aux_info.output_len;
+            if (output.value().frontend_generate_token_num.has_value()) {
+                ASSERT_GE(output.value().frontend_generate_token_num.value(), previous_generate_count);
+                previous_generate_count = output.value().frontend_generate_token_num.value();
+                ASSERT_TRUE(output.value().frontend_generate_execute_time_us.has_value());
+            }
+        }
+
+        ASSERT_FALSE(final_output.frontend_metric_only);
+        const auto& generated = final_output.generate_outputs[0];
+        ASSERT_TRUE(generated.output_ids.defined());
+        ASSERT_EQ(generated.output_ids.numel(), 5);
+        ASSERT_EQ(generated.aux_info.output_len, 5);
+        ASSERT_TRUE(final_output.frontend_generate_token_num.has_value());
+        ASSERT_EQ(final_output.frontend_generate_token_num.value(), 4);
+        ASSERT_TRUE(final_output.frontend_context_token_num.has_value());
+        ASSERT_EQ(final_output.frontend_context_token_num.value(), 7);
+        ASSERT_TRUE(final_output.frontend_generate_execute_time_us.has_value());
+        ASSERT_GT(final_output.frontend_generate_execute_time_us.value(), 0);
+
+        auto exhausted = stream->nextOutput();
+        ASSERT_FALSE(exhausted.ok());
+    }
+
+    // A one-token request has no later decode frame. Its terminal response must
+    // therefore carry the prefill counters from the same engine step.
+    {
+        std::shared_ptr<GenerateInput> query              = make_shared<GenerateInput>();
+        query->input_ids                                  = torch::tensor({1, 2, 3, 4, 5, 6, 7}, torch::kInt32);
+        query->generate_config                            = make_shared<GenerateConfig>();
+        query->generate_config->max_new_tokens            = 1;
+        query->generate_config->is_streaming              = false;
+        query->generate_config->frontend_metric_streaming = true;
+
+        shared_ptr<GenerateStream> stream = engine->enqueue(query);
+        ASSERT_TRUE(stream != nullptr);
+
+        auto final_output = stream->nextOutput();
+        ASSERT_TRUE(final_output.ok());
+        ASSERT_FALSE(final_output.value().frontend_metric_only);
+        ASSERT_TRUE(final_output.value().frontend_context_token_num.has_value());
+        ASSERT_EQ(final_output.value().frontend_context_token_num.value(), 7);
+        ASSERT_TRUE(final_output.value().frontend_context_execute_time_us.has_value());
+        ASSERT_GT(final_output.value().frontend_context_execute_time_us.value(), 0);
+
+        auto exhausted = stream->nextOutput();
+        ASSERT_FALSE(exhausted.ok());
+    }
 }
 
 TEST_F(NormalEngineTest, testParallelDispatchMultipleRequests) {
@@ -872,8 +1761,8 @@ TEST_F(NormalEngineTest, testChunkedPrefillWarmupStartup) {
     auto engine                     = createMockEngine(config);
 
     // Token-heavy: one row walks the 19-token prompt in budget-4 chunks. Row-heavy: four rows
-    // each execute four tokens after a block-aligned 14-token synthetic prefix. The 7-token
-    // whole-segment shape runs once during warmup and once while constructing the system prompt.
+    // share the budget, each executing one token after a block-aligned 18-token synthetic prefix.
+    // The 7-token whole-segment shape runs once during warmup and once for the system prompt.
     ASSERT_EQ(*config.forward_shapes,
               (std::vector<ForwardShape>{
                   {4, 0, 1},
@@ -881,7 +1770,7 @@ TEST_F(NormalEngineTest, testChunkedPrefillWarmupStartup) {
                   {4, 8, 1},
                   {4, 12, 1},
                   {3, 16, 1},
-                  {16, 14, 4},
+                  {4, 18, 4},
                   {7, 0, 1},
                   {7, 0, 1}}));
     const auto& cache_config = engine->resourceContext().cache_manager->cacheConfig();
@@ -912,7 +1801,7 @@ TEST_F(NormalEngineTest, testChunkedPrefillWarmupAlignsPrefixWithOddBudget) {
     config.forward_shapes     = std::make_shared<std::vector<ForwardShape>>();
     (void)createMockEngine(config);
 
-    // Middle chunks align to two-token blocks; the five-token row-heavy query keeps prefix 14.
+    // Middle chunks align to two-token blocks; five row-heavy rows share the budget after prefix 18.
     ASSERT_EQ(*config.forward_shapes,
               (std::vector<ForwardShape>{
                   {4, 0, 1},
@@ -920,7 +1809,7 @@ TEST_F(NormalEngineTest, testChunkedPrefillWarmupAlignsPrefixWithOddBudget) {
                   {4, 8, 1},
                   {4, 12, 1},
                   {3, 16, 1},
-                  {25, 14, 5},
+                  {5, 18, 5},
               }));
 }
 
@@ -933,12 +1822,12 @@ TEST_F(NormalEngineTest, testChunkedPrefillGenerationGraphWarmupUsesChunkShapes)
     ModelConfig   model_config;
     RuntimeConfig runtime_config;
     KVCacheConfig kv_cache_config;
-    auto params = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
-    params.parallelism_config.role_type                             = RoleType::PDFUSION;
-    params.hw_kernel_config.enable_cuda_graph                       = true;
+    auto          params                = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
+    params.parallelism_config.role_type = RoleType::PDFUSION;
+    params.hw_kernel_config.enable_cuda_graph                        = true;
     params.hw_kernel_config.generation_prefill_capture_token_buckets = {4, 8};
 
-    auto forward_shapes = std::make_shared<std::vector<ForwardShape>>();
+    auto forward_shapes                = std::make_shared<std::vector<ForwardShape>>();
     NormalExecutor::test_model_factory = [vocab = model_config.vocab_size, forward_shapes](const GptModelInitParams&) {
         return std::make_unique<MockModel>(vocab, forward_shapes);
     };
@@ -957,19 +1846,36 @@ TEST_F(NormalEngineTest, testChunkedPrefillGenerationGraphWarmupUsesChunkShapes)
                   {4, 8, 1},
                   {4, 12, 1},
                   {3, 16, 1},
-                  {16, 14, 4},
+                  {4, 18, 4},
               }));
 }
 
 TEST_F(NormalEngineTest, testChunkedPrefillLossWarmupUsesWholeSegment) {
     CustomConfig config;
-    config.warm_up             = true;
-    config.warm_up_with_loss   = true;
-    config.prefill_chunk_size  = 4;
-    config.forward_shapes      = std::make_shared<std::vector<ForwardShape>>();
+    config.warm_up            = true;
+    config.warm_up_with_loss  = true;
+    config.prefill_chunk_size = 4;
+    config.forward_shapes     = std::make_shared<std::vector<ForwardShape>>();
     (void)createMockEngine(config);
 
     ASSERT_EQ(*config.forward_shapes, (std::vector<ForwardShape>{{19 * 128, 0, 128}}));
+}
+
+TEST_F(NormalEngineTest, testPpReserveCoversTwoWindowsWithoutAddingToMainDSparkReserve) {
+    EngineInitParams params;
+    for (const auto type : {SP_TYPE_MTP, SP_TYPE_DSPARK}) {
+        params.sp_config.type              = type;
+        params.sp_config.gen_num_per_cycle = 3;
+        params.parallelism_config.pp_size  = 1;
+        params.pd_sep_config.role_type     = RoleType::PDFUSION;
+        EXPECT_EQ(NormalEngine::calculateReserveStep(params), type == SP_TYPE_DSPARK ? 9 : 4);
+        params.parallelism_config.pp_size = 2;
+        EXPECT_EQ(NormalEngine::calculateReserveStep(params), type == SP_TYPE_DSPARK ? 9 : 7);
+        params.pd_sep_config.role_type = RoleType::PREFILL;
+        EXPECT_EQ(NormalEngine::calculateReserveStep(params), type == SP_TYPE_DSPARK ? 9 : 7);
+    }
+    params.sp_config.type = SP_TYPE_NONE;
+    EXPECT_EQ(NormalEngine::calculateReserveStep(params), 0);
 }
 
 TEST_F(NormalEngineTest, testSystemPrompt) {
@@ -1278,10 +2184,17 @@ TEST_F(NormalEngineTest, testRejectInvalidOutputVocabIds) {
 
 TEST_F(NormalEngineTest, testAllowsUnsupportedCombosWithoutOutputVocab) {
     CustomConfig config;
-    config.prefill_cp_enabled  = true;
     config.speculative_enabled = true;
+    config.prefill_cp_enabled  = true;
     config.warm_up_with_loss   = true;
-    EXPECT_NO_THROW(createMockEngine(config));
+    ModelConfig   model_config;
+    RuntimeConfig runtime_config;
+    KVCacheConfig kv_cache_config;
+    auto          params  = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
+    params.sp_config.type = SP_TYPE_MTP;
+    auto         proposal = makeLocalProposalParams(params);
+    NormalEngine engine(params, std::move(proposal));
+    EXPECT_NE(dynamic_cast<MtpExecutor*>(engine.executor_.get()), nullptr);
 }
 
 }  // namespace rtp_llm

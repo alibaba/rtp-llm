@@ -4,8 +4,8 @@ import typing
 
 import torch
 
-__all__: list[str] = ['ALLTOALL', 'ALL_GATHER', 'ALL_GATHER_WITH_OVERLAP', 'ActivationType', 'ArpcConfig', 'AttentionConfigs', 'BatchDecodeSchedulerConfig', 'CPRotateMethod', 'CacheStoreConfig', 'ConcurrencyConfig', 'DISABLED', 'DataType', 'DeviceResourceConfig', 'EPLBConfig', 'EplbMode', 'FIFOSchedulerConfig', 'FMHAConfig', 'FMHAType', 'FfnDisAggregateConfig', 'GrammarConfig', 'GrpcConfig', 'HWKernelConfig', 'HiddenStateCaptureDtype', 'HybridAttentionConfig', 'HybridAttentionType', 'KVCacheConfig', 'KvCacheDataType', 'LayerNormType', 'LinearAttentionConfig', 'MMModelConfig',
-                      'MiscellaneousConfig', 'MlaOpsType', 'ModelConfig', 'ModelSpecificConfig', 'MoeConfig', 'NcclCommConfig', 'NormType', 'PDSepConfig', 'PREFILL_CP', 'ParallelismConfig', 'PrefillCPConfig', 'ProfilingDebugLoggingConfig', 'QuantAlgo', 'QuantMethod', 'RoleSpecialTokens', 'RoleType', 'RopeCache', 'RopeConfig', 'RopeStyle', 'RuntimeConfig', 'SpecialTokens', 'SpeculativeExecutionConfig', 'SpeculativeType', 'TaskType', 'UNKNOWN', 'VitConfig', 'VitSeparation', 'check_rope_cache', 'get_block_cache_keys', 'get_rope_cache', 'get_rope_cache_once']
+__all__: list[str] = ['ALLTOALL', 'ALL_GATHER', 'ALL_GATHER_WITH_OVERLAP', 'ActivationType', 'ArpcConfig', 'AttentionConfigs', 'BatchDecodeSchedulerConfig', 'CPAllGatherImpl', 'CPRotateMethod', 'CacheStoreConfig', 'ConcurrencyConfig', 'DISABLED', 'DataType', 'EPLBConfig', 'EplbMode', 'FIFOSchedulerConfig', 'FMHAConfig', 'FMHAType', 'FUSED', 'GrammarConfig', 'GrpcConfig', 'HWKernelConfig', 'HiddenStateCaptureDtype', 'HybridAttentionConfig', 'HybridAttentionType', 'KVCacheConfig', 'KvCacheDataType', 'LEGACY', 'LayerNormType', 'LinearAttentionConfig', 'MMModelConfig',
+                      'MiscellaneousConfig', 'ModelConfig', 'MoeConfig', 'NcclCommConfig', 'NormType', 'PDSepConfig', 'PREFILL_CP', 'ParallelismConfig', 'PrefillCPConfig', 'ProfilingDebugLoggingConfig', 'QuantAlgo', 'QuantMethod', 'RoleSpecialTokens', 'RoleType', 'RopeCache', 'RopeConfig', 'RopeStyle', 'RuntimeConfig', 'SpecialTokens', 'SpeculativeExecutionConfig', 'SpeculativeType', 'TaskType', 'UNKNOWN', 'VitConfig', 'VitSeparation', 'check_rope_cache', 'get_block_cache_keys', 'get_rope_cache', 'get_rope_cache_once']
 
 
 class ActivationType:
@@ -107,6 +107,7 @@ class AttentionConfigs:
     kernel_tokens_per_block: int
     use_logn_attn: bool
     use_mla: bool
+    use_sparse_gqa_fmha: bool
     v_head_dim: int
     def __init__(self) -> None:
         ...
@@ -120,6 +121,39 @@ class BatchDecodeSchedulerConfig:
     def __setstate__(self, arg0: tuple) -> None:
         ...
     def to_string(self) -> str:
+        ...
+class CPAllGatherImpl:
+    """
+    Members:
+
+      LEGACY
+
+      FUSED
+    """
+    FUSED: typing.ClassVar[CPAllGatherImpl]  # value = <CPAllGatherImpl.FUSED: 1>
+    LEGACY: typing.ClassVar[CPAllGatherImpl]  # value = <CPAllGatherImpl.LEGACY: 0>
+    __members__: typing.ClassVar[dict[str, CPAllGatherImpl]]  # value = {'LEGACY': <CPAllGatherImpl.LEGACY: 0>, 'FUSED': <CPAllGatherImpl.FUSED: 1>}
+    def __eq__(self, other: typing.Any) -> bool:
+        ...
+    def __getstate__(self) -> int:
+        ...
+    def __hash__(self) -> int:
+        ...
+    def __index__(self) -> int:
+        ...
+    def __init__(self, value: int) -> None:
+        ...
+    def __init__(self) -> None:
+        ...
+    def __setstate__(self, state: int) -> None:
+        ...
+    def __str__(self) -> str:
+        ...
+    @property
+    def name(self) -> str:
+        ...
+    @property
+    def value(self) -> int:
         ...
 class CPRotateMethod:
     """
@@ -172,8 +206,6 @@ class CPRotateMethod:
         ...
 class CacheStoreConfig:
     cache_store_rdma_mode: bool
-    wrr_available_ratio: int
-    rank_factor: int
     thread_count: int
     rdma_connect_timeout_ms: int
     rdma_qp_count_per_connection: int
@@ -181,16 +213,23 @@ class CacheStoreConfig:
     rdma_worker_thread_count: int
     messager_io_thread_count: int
     messager_worker_thread_count: int
-    rdma_transfer_wait_timeout_ms: int
     rdma_max_block_pairs_per_connection: int
-    p2p_read_steal_before_deadline_ms: int
-    p2p_read_return_before_deadline_ms: int
     p2p_transfer_not_done_resource_hold_ms: int
-    p2p_resource_store_timeout_check_interval_ms: int
-    p2p_layer_cache_buffer_store_timeout_ms: int
+    p2p_lease_query_timeout_ms: int
     p2p_cancel_broadcast_timeout_ms: int
+    p2p_cancelled_keys_ttl_ms: int
     cache_store_tcp_anet_rpc_thread_num: int
     cache_store_tcp_anet_rpc_queue_num: int
+    cache_store_tcp_worker_queue_size: int
+    rdma_transfer_worker_thread_count: int
+    rdma_transfer_worker_queue_size: int
+    p2p_rdma_enable_h2d_copy: bool
+    p2p_rdma_staging_total_bytes: int
+    p2p_prefill_sender_thread_count: int
+    p2p_prefill_sender_queue_size: int
+    p2p_writeback_enable: bool
+    p2p_writeback_require_device_prefix: bool
+    p2p_writeback_max_kv_ratio: float
 
     def __getstate__(self) -> tuple:
         ...
@@ -308,20 +347,7 @@ class DataType:
     @property
     def value(self) -> int:
         ...
-class DeviceResourceConfig:
-    enable_comm_overlap: bool
-    enable_layer_micro_batch: int
-    m_split: int
-    overlap_comm_type: int
-    overlap_math_sm_count: int
-    def __getstate__(self) -> tuple:
-        ...
-    def __init__(self) -> None:
-        ...
-    def __setstate__(self, arg0: tuple) -> None:
-        ...
-    def to_string(self) -> str:
-        ...
+
 class EPLBConfig:
     balance_method: str
     eplb_balance_layer_per_step: int
@@ -438,14 +464,13 @@ class GrammarConfig:
 
 class FMHAConfig:
     absorb_opt_len: int
+    deterministic_gemm: bool
     disable_flashinfer_hybrid_prefill: bool
     disable_flashinfer_native: bool
     enable_flashinfer_trtllm_gen: bool
     enable_flashinfer_trt_fmha_v2: bool
-    enable_fmha: bool
     enable_open_source_fmha: bool
     enable_paged_flashinfer_trt_fmha_v2: bool
-    enable_paged_open_source_fmha: bool
     enable_xqa: bool
     use_aiter_pa: bool
     use_asm_pa: bool
@@ -555,23 +580,6 @@ class FMHAType:
     @property
     def value(self) -> int:
         ...
-class FfnDisAggregateConfig:
-    attention_dp_size: int
-    attention_tp_size: int
-    enable_ffn_disaggregate: bool
-    ffn_dp_size: int
-    ffn_tp_size: int
-    is_ffn_rank: bool
-    def __getstate__(self) -> tuple:
-        ...
-    def __init__(self) -> None:
-        ...
-    def __setstate__(self, arg0: tuple) -> None:
-        ...
-    def is_ffn_service(self) -> bool:
-        ...
-    def to_string(self) -> str:
-        ...
 class GrammarConfig:
     compile_concurrency: int
     compile_queue_size: int
@@ -611,27 +619,23 @@ class GrpcConfig:
     def to_string(self) -> str:
         ...
 class HWKernelConfig:
+    enable_dynamic_decode_backend: bool
+    dyn_decode_gate_thresholds: typing.Optional[str]
     generation_prefill_cuda_graph_max_capture_buckets: typing.ClassVar[int]
     generation_prefill_cuda_graph_max_capture_tokens: typing.ClassVar[int]
     generation_prefill_cuda_graph_max_requests_limit: typing.ClassVar[int]
-    arm_gemm_use_kai: bool
     decode_capture_batch_sizes: list[int]
-    deep_gemm_num_sm: int
+    enable_decode_cascade_attention: bool
     deterministic_attn: bool
-    deterministic_gemm: bool
-    disable_dpc_random: bool
     enable_cuda_graph: bool
     enable_cuda_graph_debug_mode: bool
-    enable_multi_block_mode: bool
-    enable_native_cuda_graph: bool
+    enable_fuse_kernels: bool
+    enable_glm5_cmp: bool
     enable_stable_scatter_add: bool
-    ft_disable_custom_ar: bool
-    num_native_cuda_graph: int
+    glm5_cp_opt: bool
     prefill_capture_seq_lens: list[int]
     generation_prefill_capture_token_buckets: list[int]
     generation_prefill_cuda_graph_max_requests: int
-    rocm_disable_custom_ag: bool
-    rocm_hipblaslt_config: str
     use_swizzleA: bool
     def __getstate__(self) -> tuple:
         ...
@@ -740,11 +744,12 @@ class KVCacheConfig:
     disk_eviction_policy: str
     dsv4_fixed_pool_blocks: int
     dsv4_hca_state_pool_blocks: int
-    dsv4_fixed_pool_use_memory: bool
     block_tree_full_prefix_scan_interval_ms: int
+    block_tree_task_pool_size: int
     block_tree_transfer_worker_count: int
     block_tree_business_queue_max_size: int
     block_tree_transfer_queue_max_size: int
+    block_tree_frozen_force_release_timeout_ms: int
     block_tree_device_evict_low_watermark_ratio: float
     block_tree_device_evict_high_watermark_ratio: float
     block_tree_memory_evict_low_watermark_ratio: float
@@ -753,18 +758,31 @@ class KVCacheConfig:
     block_tree_disk_evict_high_watermark_ratio: float
     fp8_kv_cache: int
     kv_cache_mem_mb: int
+    target_initialize_gpu_growth_bytes: int
+    draft_initialize_gpu_growth_bytes: int
     reuse_cache_tail_blocks: int
     linear_pool_blocks: int
     swa_pool_blocks: int
+    enable_linear_cache_reclaim: bool
+    kv_cache_pool_block_weights: str
     max_block_size_per_item: int
     memory_cache_size_mb: int
-    memory_cache_sync_timeout_ms: int
+    memory_cache_swa_block_ratio: float
+    dsv41_decoder_swa_pool_blocks: int
+    device_host_timeout_ms: int
     disk_cache_paths: str
     disk_cache_size_mb: int
     disk_cache_buffered_io: bool
-    disk_cache_sync_timeout_ms: int
-    disk_cache_staging_block_count: int
+    disk_to_device_timeout_ms: int
+    host_to_disk_timeout_ms: int
+    block_tree_last_tier_evict_strategy: str
+    device_cache_evict_max_pending_bytes: int
     memory_cache_max_descriptors_per_transfer_batch: int
+    host_cache_evict_max_pending_bytes: int
+    disk_cache_staging_block_count: int
+    disk_cache_full_staging_block_count: int | None
+    disk_cache_swa_staging_block_count: int | None
+    disk_cache_linear_staging_block_count: int | None
     multi_task_prompt: str
     multi_task_prompt_str: str
     multi_task_prompt_tokens: dict[str, list[int]]
@@ -787,6 +805,7 @@ class KVCacheConfig:
     kvcm_server_address: str
     kvcm_storage_queue_size: int
     kvcm_storage_thread_num: int
+    kvcm_task_timeout_ms: int
     kvcm_vipserver_domain: str
     # Legacy aliases of the canonical KVCM members.
     reco_asyncwrapper_queue_size: int
@@ -818,9 +837,9 @@ class KVCacheConfig:
     kv_cache_event_instance_group: str
     kv_cache_event_instance_id: str
     kv_cache_event_host_ip_port: str
+    kv_cache_event_snapshot_interval_ms: int
     ssm_state_dtype: str
     test_block_num: int
-    use_block_cache: int
     def __getstate__(self) -> tuple:
         ...
     def __init__(self) -> None:
@@ -916,8 +935,10 @@ class LinearAttentionConfig:
     linear_value_head_dim: int
     ssm_state_dtype: DataType
     conv_state_dtype: DataType
+    supports_history_state_reclaim: bool
+    replay_vector_gate: bool
 
-    def __init__(self, linear_conv_kernel_dim: int = 0, linear_key_head_dim: int = 0, linear_num_key_heads: int = 0, linear_num_value_heads: int = 0, linear_value_head_dim: int = 0, ssm_state_dtype: DataType = DataType.TYPE_BF16, conv_state_dtype: DataType = DataType.TYPE_BF16) -> None:
+    def __init__(self, linear_conv_kernel_dim: int = 0, linear_key_head_dim: int = 0, linear_num_key_heads: int = 0, linear_num_value_heads: int = 0, linear_value_head_dim: int = 0, ssm_state_dtype: DataType = DataType.TYPE_BF16, conv_state_dtype: DataType = DataType.TYPE_BF16, supports_history_state_reclaim: bool = False) -> None:
         ...
     def to_string(self) -> str:
         ...
@@ -950,7 +971,6 @@ class MMPreprocessConfig:
         ...
 class MiscellaneousConfig:
     aux_string: str
-    disable_pdl: bool
     def __getstate__(self) -> tuple:
         ...
     def __init__(self) -> None:
@@ -958,49 +978,6 @@ class MiscellaneousConfig:
     def __setstate__(self, arg0: tuple) -> None:
         ...
     def to_string(self) -> str:
-        ...
-class MlaOpsType:
-    """
-    Members:
-    
-      AUTO
-    
-      MHA
-    
-      FLASH_INFER
-    
-      FLASH_MLA
-    """
-    AUTO: typing.ClassVar[MlaOpsType]  # value = <MlaOpsType.AUTO: 0>
-    FLASH_INFER: typing.ClassVar[MlaOpsType]  # value = <MlaOpsType.FLASH_INFER: 2>
-    FLASH_MLA: typing.ClassVar[MlaOpsType]  # value = <MlaOpsType.FLASH_MLA: 3>
-    MHA: typing.ClassVar[MlaOpsType]  # value = <MlaOpsType.MHA: 1>
-    __members__: typing.ClassVar[dict[str, MlaOpsType]]  # value = {'AUTO': <MlaOpsType.AUTO: 0>, 'MHA': <MlaOpsType.MHA: 1>, 'FLASH_INFER': <MlaOpsType.FLASH_INFER: 2>, 'FLASH_MLA': <MlaOpsType.FLASH_MLA: 3>}
-    def __eq__(self, other: typing.Any) -> bool:
-        ...
-    def __getstate__(self) -> int:
-        ...
-    def __hash__(self) -> int:
-        ...
-    def __index__(self) -> int:
-        ...
-    def __init__(self, value: int) -> None:
-        ...
-    def __int__(self) -> int:
-        ...
-    def __ne__(self, other: typing.Any) -> bool:
-        ...
-    def __repr__(self) -> str:
-        ...
-    def __setstate__(self, state: int) -> None:
-        ...
-    def __str__(self) -> str:
-        ...
-    @property
-    def name(self) -> str:
-        ...
-    @property
-    def value(self) -> int:
         ...
 class KVCacheSpecType:
     MHA: typing.ClassVar[KVCacheSpecType]
@@ -1038,6 +1015,12 @@ class OpaqueBlockEntryCountMode:
     KERNEL_BLOCK_COMPRESSED: typing.ClassVar[OpaqueBlockEntryCountMode]
     STATE_RING: typing.ClassVar[OpaqueBlockEntryCountMode]
 
+class TpCacheTransferMode:
+    LEGACY: typing.ClassVar[TpCacheTransferMode]
+    REPLICATED: typing.ClassVar[TpCacheTransferMode]
+    MHA_HEADS: typing.ClassVar[TpCacheTransferMode]
+    LINEAR_QKV: typing.ClassVar[TpCacheTransferMode]
+
 class CpPrefillSliceLayout:
     NONE: typing.ClassVar[CpPrefillSliceLayout]
     PAYLOAD: typing.ClassVar[CpPrefillSliceLayout]
@@ -1071,6 +1054,7 @@ class CacheCpPolicyDesc:
     def __init__(self) -> None: ...
 
 class KVCacheSpecDesc:
+    tp_transfer_mode: TpCacheTransferMode
     tag: str
     cache_type: KVCacheSpecType
     dtype: DataType
@@ -1103,6 +1087,7 @@ class ModelConfig:
     embedding_size: int
     eplb_config: EPLBConfig
     kv_cache_spec_descs: list[list[KVCacheSpecDesc]]
+    use_page_rr_kv_cache: bool
     cache_min_replay_tokens: int
     cache_key_hash_seed: int
     expert_num: int
@@ -1164,6 +1149,8 @@ class ModelConfig:
         ...
     def getAttentionConfigs(self, arg0: int) -> AttentionConfigs:
         ...
+    def getMtpInputHiddenSize(self) -> int:
+        ...
     def isGatedActivation(self) -> bool:
         ...
     def isKvCacheQuant(self) -> bool:
@@ -1189,12 +1176,6 @@ class ModelConfig:
     def layernorm_type(self, arg1: str) -> None:
         ...
     @property
-    def mla_ops_type(self) -> MlaOpsType:
-        ...
-    @mla_ops_type.setter
-    def mla_ops_type(self, arg1: str) -> None:
-        ...
-    @property
     def norm_type(self) -> NormType:
         ...
     @norm_type.setter
@@ -1205,16 +1186,6 @@ class ModelConfig:
         ...
     @task_type.setter
     def task_type(self, arg1: typing.Any) -> None:
-        ...
-class ModelSpecificConfig:
-    max_lora_model_size: int
-    def __getstate__(self) -> tuple:
-        ...
-    def __init__(self) -> None:
-        ...
-    def __setstate__(self, arg0: tuple) -> None:
-        ...
-    def to_string(self) -> str:
         ...
 class MoeConfig:
     deep_ep_num_sm: int
@@ -1310,25 +1281,16 @@ class NormType:
     def value(self) -> int:
         ...
 class PDSepConfig:
+    decode_linear_tail_only: bool
     cache_store_connect_port: int
     cache_store_listen_port: int
     cache_store_rdma_connect_port: int
     cache_store_rdma_listen_port: int
     cache_store_rdma_mode: bool
-    decode_entrance: bool
-    decode_polling_call_prefill_ms: int
-    decode_polling_kv_cache_step_ms: int
-    decode_retry_interval_ms: int
-    decode_retry_timeout_ms: int
-    decode_retry_times: int
     load_cache_timeout_ms: int
     max_rpc_timeout_ms: int
-    prefill_max_wait_timeout_ms: int
-    prefill_prepare_resource_pool_size: int
-    prefill_retry_timeout_ms: int
     prefill_retry_times: int
-    prefill_stop_stream_wait_timeout_ms: int
-    rdma_connect_retry_times: int
+    prefill_retry_timeout_ms: int
     remote_rpc_server_port: int
     role_type: RoleType
     worker_port_offset: int
@@ -1343,17 +1305,15 @@ class PDSepConfig:
 class ParallelismConfig:
     dp_rank: int
     dp_size: int
-    enable_sp: bool
     ep_rank: int
     ep_size: int
-    ffn_disaggregate_config: FfnDisAggregateConfig
-    ffn_sp_size: int
     ffn_tp_rank: int
     ffn_tp_size: int
     local_rank: int
     local_world_size: int
     pp_size: int
     prefill_cp_config: ...
+    use_ub_comm: bool
     role_type: RoleType
     tp_rank: int
     tp_size: int
@@ -1376,10 +1336,12 @@ class ParallelismConfig:
     def to_string(self) -> str:
         ...
 class PrefillCPConfig:
+    all_gather_impl: CPAllGatherImpl
     comm_buffer_size: int
     kv_cache_sharded: bool
     method: CPRotateMethod
     prefill_cp_size: int
+    preserve_tp_layout: bool
     def __getstate__(self) -> tuple:
         ...
     def __init__(self) -> None:
@@ -1397,10 +1359,8 @@ class ProfilingDebugLoggingConfig:
     debug_load_server: bool
     debug_start_fake_process: bool
     enable_detail_log: bool
-    enable_device_perf: bool
     enable_model_inputs_log: bool
     ft_alog_conf_path: str
-    ft_core_dump_on_exception: bool
     gen_timeline_sync: bool
     hack_layer_num: int
     log_file_backup_count: int
@@ -1408,7 +1368,6 @@ class ProfilingDebugLoggingConfig:
     timeline_start_step: int
     timeline_trace_name: str
     torch_cuda_profiler_dir: str
-    trace_memory: bool
     def __getstate__(self) -> tuple:
         ...
     def __init__(self) -> None:
@@ -1678,6 +1637,7 @@ class RopeStyle:
     def value(self) -> int:
         ...
 class RuntimeConfig:
+    enable_linear_replay: bool
     output_dispatcher_worker_count: int
     max_block_size_per_item: int
     max_generate_batch_size: int
@@ -1718,13 +1678,9 @@ class SpecialTokens:
         ...
 class SpeculativeExecutionConfig:
     checkpoint_path: str
-    force_score_context_attention: bool
-    force_stream_sample: bool
     gen_num_per_cycle: int
     model_type: str
     quantization: str
-    sp_max_token_match: int
-    sp_min_token_match: int
     tree_decode_config: str
     def __getstate__(self) -> tuple:
         ...
@@ -1915,6 +1871,8 @@ ALLTOALL: CPRotateMethod  # value = <CPRotateMethod.ALLTOALL: 3>
 ALL_GATHER: CPRotateMethod  # value = <CPRotateMethod.ALL_GATHER: 1>
 ALL_GATHER_WITH_OVERLAP: CPRotateMethod  # value = <CPRotateMethod.ALL_GATHER_WITH_OVERLAP: 2>
 DISABLED: CPRotateMethod  # value = <CPRotateMethod.DISABLED: 0>
+FUSED: CPAllGatherImpl  # value = <CPAllGatherImpl.FUSED: 1>
+LEGACY: CPAllGatherImpl  # value = <CPAllGatherImpl.LEGACY: 0>
 PREFILL_CP: CPRotateMethod  # value = <CPRotateMethod.PREFILL_CP: 4>
 UNKNOWN: CPRotateMethod  # value = <CPRotateMethod.UNKNOWN: 5>
 

@@ -1,6 +1,5 @@
 #pragma once
 
-#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -27,9 +26,11 @@ enum class ModelInputsModelRole;
 class ModelInputsLogger;
 
 struct MtpMetricsCollector {
-    RtpLLMExecutorMetricsCollector          executor_collector;
-    RtpLLMTokenPSMetricsCollector           tps_collector;
-    RtpLLMSpeculativeEngineMetricsCollector sp_engine_collector;
+    std::unique_ptr<FrontendMetricsStep<GenerateStreamPtr>> frontend_prefill_step;
+    std::unique_ptr<FrontendMetricsStep<GenerateStreamPtr>> frontend_decode_step;
+    RtpLLMExecutorMetricsCollector                          executor_collector;
+    RtpLLMTokenPSMetricsCollector                           tps_collector;
+    RtpLLMSpeculativeEngineMetricsCollector                 sp_engine_collector;
 
     // Accepted decode tokens bucketed by stream priority; the bucket sums add
     // up exactly to sp_engine_collector.total_accepted_token_num.
@@ -43,12 +44,16 @@ public:
     explicit MtpExecutor(const EngineInitParams&                        params,
                          std::unique_ptr<ProposeModelEngineInitParams>& propose_params,
                          const std::shared_ptr<KVCacheManager>&         cache_manager,
-                         MlaOpsType                                     mla_ops_type       = MlaOpsType::AUTO,
                          int32_t                                        kv_cache_group_num = 1,
                          bool                                           warm_up            = false);
 
-    absl::Status process(const std::list<GenerateStreamPtr>& streams, int64_t schedule_time_us = 0) override;
+    absl::Status process(const ScheduleOutput& schedule_output, int64_t schedule_time_us = 0) override;
     bool         updateEplbConfig(const EPLBConfig& config) override;
+
+    void setModelForwardCallbacks(std::function<void()> before, std::function<void()> after) {
+        before_model_forward_ = std::move(before);
+        after_model_forward_  = std::move(after);
+    }
 
     void setTargetModel(std::unique_ptr<ModelBase> model) {
         model_ = std::move(model);
@@ -93,10 +98,17 @@ public:
                                                              bool drop_broad_sync,
                                                              bool linear_attention,
                                                              bool cache_snapshot_ready = false);
-    static int selectMtpPreviousSeqLenUpperBound(bool pending, int previous_next_bound, int host_seq_len);
+    static int               selectMtpPreviousSeqLenUpperBound(bool pending, int previous_next_bound, int host_seq_len);
+
+    static bool              hasLinearCacheSnapshotCapacity(const std::list<GenerateStreamPtr>& streams,
+                                                            const CacheConfig&                  cache_config,
+                                                            const std::vector<CacheGroupType>&  group_types,
+                                                            int64_t                             physical_width,
+                                                            int64_t                             kernel_width,
+                                                            int64_t                             max_accept_length);
 
 protected:
-    static bool dsparkPrefillCPRoleIsValid(const PrefillCPConfig& prefill_cp_config, RoleType role_type);
+    static bool speculativePrefillCPRoleIsValid(const PrefillCPConfig& prefill_cp_config, RoleType role_type);
     static bool dsparkDraftGraphAllowed(bool is_dspark, RoleType role_type);
     struct AcceptLenMetricsSnapshot {
         int64_t total_accept_len        = 0;
@@ -109,22 +121,22 @@ protected:
     };
 
     bool isTpRank0() const;
-    bool reduceDSparkCacheStoreStatus(bool local_ok);
     bool finishDSparkPrefillCachePublication(const GptModelInputs&               model_input,
                                              const std::list<GenerateStreamPtr>& streams);
 
-    void maybeOverrideLastHiddenWithMtpBuffer(GptModelInputs& model_input,
-                                              ModelBase&      source,
-                                              bool            request_actual_rows = false);
-    // Normalize the model's optional pre-output-projection MTP buffer into the
-    // forward result. Callers then use the regular all_hidden_states ->
-    // last_hidden_states hand-off. hidden_rows == 0 means "use the tensor's own
-    // row count"; target verify passes the explicit combo row count because a
-    // graph replay does not advance the Python-side row counter.
-    void
-    maybeOverrideLastHiddenWithMtpBuffer(GptModelOutputs& model_output, ModelBase& source, int64_t hidden_rows = 0);
+    bool                reduceSpeculativeTargetPrepareStatus(bool local_ok);
+    static bool         asyncPrepareAllowed(bool requested, bool target_commit_hooks);
+    static absl::Status validateSpeculativeTargetExecutionPolicy(bool target_commit_hooks, bool eplb_enabled);
+    bool                speculativeTargetTransactionsEnabled() const;
+    absl::Status        rendezvousSpeculativeTargetPhaseStatus(const absl::Status& local_status, const char* phase);
+    absl::Status        rendezvousSpeculativeTargetSamplingStatus(const absl::Status& local_status);
+    absl::Status
+    prepareAndCommitSpeculativeTargetState(torch::Tensor& accept_len, size_t batch_size, bool is_fake_stream = false);
+    void                rollbackSpeculativeTargetStateOrFailStop(const char* phase);
+    void                rollbackSpeculativeTargetStateBestEffort(const char* phase) noexcept;
 
     void maybePrintModelInput(const GptModelInputs& model_input, const std::string& prefix) const;
+    void beginProfiledWork();
 
     absl::Status prefillStep(const std::list<GenerateStreamPtr>& streams,
                              MtpMetricsCollector&                metrics_collector,
@@ -134,14 +146,24 @@ protected:
                             MtpMetricsCollector&                metrics_collector,
                             DecodeWindowTraceKey                trace_key);
 
+    // Phase-2 speculative recording: build the sp_verify record rows (one per
+    // request slot, decode streams first then context streams to match
+    // updateStreams timing slices). q_len is the verify width constant;
+    // kv_len/accept_len are backfilled at dispatch via RecordedTokenTiming.
+    // Must run after waitPreviousBookkeepingBeforeStreamPreparation (stream
+    // state stable). Throws on stream-state anomalies; caller contains it.
+    std::shared_ptr<RecordedBatch> buildSpVerifyRecord(int64_t record_id, const StreamGroups& groups) const;
+
     // decodeStep helpers — extracted to keep decodeStep readable. Each helper
     // owns a single phase (prepare, forward, broadcast, dispatch) and
     // preserves the original PROFILE_SCOPE labels.
-    void            waitPreviousBookkeepingBeforeStreamPreparation(const std::list<GenerateStreamPtr>& streams);
-    void            launchTargetVerifyPrepareAsync(const GptModelInputs& model_input, size_t batch_size);
-    void            launchDraftPrefillPrepareAsync(const GptModelInputs& model_input);
+    void waitPreviousBookkeepingBeforeStreamPreparation(const std::list<GenerateStreamPtr>& streams);
+    void launchTargetVerifyPrepareAsync(const GptModelInputs& model_input, size_t batch_size);
+    // post_rejection=true forks with the final post-commit input, which is
+    // safe under speculative target hooks; the default pre-rejection fork
+    // keeps its historical useAsyncPrepare() gate.
+    void            launchDraftPrefillPrepareAsync(const GptModelInputs& model_input, bool post_rejection = false);
     GptModelOutputs runTargetVerifyForward(GptModelInputs& model_input, const StreamGroups& stream_groups);
-    absl::Status    runDecodeAlignmentOnly(GptModelInputs& model_input);
     void            debugCheckLinearBlockMapAtKernelRead(const GptModelInputs& model_input,
                                                          const StreamGroups&   stream_groups) const;
     void            broadcastPostRejectionInputs(GptModelInputs& model_input);
@@ -149,21 +171,28 @@ protected:
     SamplerOutput   sampleDSparkDraft(const StreamGroups&  stream_groups,
                                       const torch::Tensor& base_logits,
                                       const torch::Tensor& anchors);
-    void            runDSparkProposal(GptModelInputs&                                  proposal_input,
-                                      const StreamGroups&                              stream_groups,
-                                      const MtpBatchStreamProcessor::DSparkRoundState& round_state,
-                                      SamplerOutput&                                   draft_sampler_output,
-                                      int64_t&                                         model_forward_us);
+    void            runDSparkProposal(GptModelInputs&              proposal_input,
+                                      const StreamGroups&          stream_groups,
+                                      const mtp::DSparkRoundState& round_state,
+                                      SamplerOutput&               draft_sampler_output,
+                                      int64_t&                     model_forward_us);
     GptModelOutputs runDraftPrefillForward(GptModelInputs& model_input);
     SpecLogitsVerifyRunner::LaunchResult
-                 buildSpecLogitsVerifyInline(const std::list<GenerateStreamPtr>& streams,
-                                             const torch::Tensor&                draft_tokens,
-                                             std::shared_ptr<torch::Event>       draft_tokens_ready_event);
-    void         collectDecodeMetrics(const StreamGroups&                          stream_groups,
-                                      torch::Event&                                accept_len_ready_event,
-                                      const speculative::SpeculativeSamplerOutput& speculative_sampler_output,
-                                      MtpMetricsCollector&                         metrics_collector,
-                                      int64_t                                      model_forward_us);
+         buildSpecLogitsVerifyInline(const std::list<GenerateStreamPtr>& streams,
+                                     const torch::Tensor&                draft_tokens,
+                                     std::shared_ptr<torch::Event>       draft_tokens_ready_event);
+    void collectDecodeMetrics(const StreamGroups&                          stream_groups,
+                              torch::Event&                                accept_len_ready_event,
+                              const speculative::SpeculativeSamplerOutput& speculative_sampler_output,
+                              MtpMetricsCollector&                         metrics_collector,
+                              int64_t                                      model_forward_us);
+    std::shared_ptr<MtpTargetLogprobs>
+                 launchEarlyMtpTargetLogprobsFinalize(const StreamGroups&                          stream_groups,
+                                                      const speculative::SpeculativeSamplerOutput& speculative_sampler_output,
+                                                      MtpTargetLogprobs                            target_logprobs,
+                                                      std::shared_ptr<torch::Event>                rejection_event);
+    void         finishEarlyMtpTargetLogprobsFinalize(std::shared_ptr<MtpTargetLogprobs>& early_finalize_state,
+                                                      MtpTargetLogprobs&                  target_logprobs);
     absl::Status dispatchDecodeOutput(const StreamGroups&                          stream_groups,
                                       const std::list<GenerateStreamPtr>&          streams,
                                       const speculative::SpeculativeSamplerOutput& speculative_sampler_output,
@@ -172,9 +201,18 @@ protected:
                                       const torch::Tensor&                         kv_cache_kernel_block_id,
                                       GptModelOutputs                              draft_prefill_model_output,
                                       SamplerOutput                                draft_prefill_sampler_output,
+                                      const std::optional<LinearReplayInputs>&     linear_replay,
+                                      const std::vector<GenerateStream::LinearReplayRound>& replay_rounds,
                                       std::shared_ptr<torch::Event>                rejection_event,
                                       std::shared_ptr<torch::Event>                draft_event,
-                                      DecodeWindowTraceKey                        trace_key);
+                                      std::shared_ptr<RecordedBatch>               recorded_batch,
+                                      MtpTargetLogprobs                            target_logprobs,
+                                      DecodeWindowTraceKey                         trace_key);
+
+    torch::Tensor gatherPreviousTargetTokens(const StreamGroups& stream_groups,
+                                             int64_t             batch_size,
+                                             bool                use_device_state,
+                                             bool&               from_device_state);
 
     void draftModelDecode(GptModelInputs&             model_input,
                           const StreamGroups&         stream_groups,
@@ -206,6 +244,18 @@ protected:
     bool useAsyncDeviceState() const;
 
     bool useAsyncPrepare() const;
+    void recordLinearReplayLastUse(const std::vector<GenerateStream::LinearReplayRound>& rounds);
+    void publishLinearReplayWindows(const StreamGroups&                                   stream_groups,
+                                    const LinearReplayInputs&                             replay,
+                                    const std::vector<GenerateStream::LinearReplayRound>& rounds,
+                                    const torch::Tensor&                                  accept_lengths);
+
+    // Opt-in gate for the post-rejection draft-prefill prepare fork. The
+    // forked input is final (post-commit), so the hooks-mode restriction of
+    // useAsyncPrepare() does not apply. Keep synchronous preparation by default
+    // until the shared speculative path is qualified; read once at first use.
+    // Enable with RTP_LLM_MTP_ASYNC_DRAFT_PREPARE_POST_REJECTION=1.
+    bool useAsyncDraftPreparePostRejection() const;
 
     // Opt-in gate to skip the broad sync at decodeStep start.
     // Device state, epoch-guarded clears, and single-slotted workers preserve
@@ -221,9 +271,12 @@ protected:
                                      const torch::Tensor&                         kv_cache_block_id,
                                      const torch::Tensor&                         kv_cache_kernel_block_id,
                                      MergedOutput                                 draft_prefill_output,
+                                     const std::optional<LinearReplayInputs>&              linear_replay,
+                                     const std::vector<GenerateStream::LinearReplayRound>& replay_rounds,
                                      std::shared_ptr<torch::Event>                rejection_event,
                                      std::shared_ptr<torch::Event>                draft_event,
-                                     DecodeWindowTraceKey                        trace_key);
+                                     MtpTargetLogprobs                            target_logprobs,
+                                     DecodeWindowTraceKey                         trace_key);
 
     // Synchronous dispatch also publishes the same per-stream device state as
     // the async path, using the host seqLength after specUpdate as truth.
@@ -242,9 +295,8 @@ protected:
 private:
     static torch::Tensor snapshotMutableHostInputToCuda(const torch::Tensor& tensor, TensorHolder& holder);
 
-    static bool canEarlyReturnTargetOnlyPrefill(int64_t dp_size, bool enable_ffn_disaggregate);
-    static bool shouldSkipEmptyDecode(bool streams_empty, bool enable_ffn_disaggregate);
-    static bool shouldSyncDecodeInputOnRank0(bool alignment_only);
+    static bool canEarlyReturnTargetOnlyPrefill(int64_t dp_size);
+    static bool shouldSkipEmptyDecode(bool streams_empty);
 
     void collectPrefillMetrics(const StreamGroups&  stream_groups,
                                MtpMetricsCollector& metrics_collector,
@@ -258,9 +310,8 @@ private:
     std::unique_ptr<MtpBatchStreamProcessor>                                 batch_stream_processor_;
     std::shared_ptr<KVCacheManager>                                          cache_manager_;
     std::shared_ptr<ModelInputsLogger>                                       model_inputs_logger_;
-    bool                                                                     enable_ffn_disaggregate_ = false;
-    bool                                                                     enable_detail_log_       = false;
-    int                                                                      tp_rank_                 = 0;
+    bool                                                                     enable_detail_log_ = false;
+    int                                                                      tp_rank_           = 0;
     ParallelismConfig                                                        parallelism_config_;
     kmonitor::MetricsReporterPtr                                             metrics_reporter_ = nullptr;
     MetricsLoopReporter<RtpLLMTokenPSMetrics, RtpLLMTokenPSMetricsCollector> tps_reporter_;
@@ -270,12 +321,13 @@ private:
 
     // for mtp
     DataType data_type_;
-    size_t   hidden_size_;
+    size_t   mtp_input_hidden_size_;
     size_t   propose_step_;
     size_t   target_verify_width_;
     // Fixed-width block diffusion: one draft forward emits gamma proposals;
     // unlike MTP there is no autoregressive draft loop or hidden-state chain.
-    bool is_dspark_ = false;
+    bool is_block_draft_ = false;
+    bool is_dflash_      = false;
     // Dedicated PREFILL workers only seed DSpARK's draft feature KV and must
     // not construct proposal wrappers or require proposal-only Markov weights.
     bool          dspark_prefill_commit_only_ = false;
@@ -286,6 +338,9 @@ private:
     // post-verify prefill roles; DSpARK supplies propose and commit construction
     // parameters to the same two slots.
     std::shared_ptr<ModelBase>                       draft_model_;
+    std::shared_ptr<ModelBase>                       seed_decode_draft_model_;
+    bool                                             mtp_indexer_share_enabled_ = false;
+    int64_t                                          mtp_indexer_topk_          = 0;
     std::shared_ptr<ModelBase>                       sp_prefill_draft_model_;
     std::unique_ptr<speculative::SpeculativeSampler> speculative_sampler_;
     std::unique_ptr<speculative::SpeculativeSampler> target_verify_sampler_;
@@ -317,6 +372,10 @@ private:
 
     AsyncRunner target_verify_prepare_runner_;
     AsyncRunner draft_prefill_prepare_runner_;
+    // True between the post-rejection prepare fork and runDraftPrefillForward:
+    // the forked worker already prepared the final input, so the hooks-mode
+    // synchronous rebuild inside the forward is skipped for that call only.
+    bool draft_prefill_prepare_forked_ = false;
     // Declare the worker after its target so destruction joins the worker first.
     std::unique_ptr<SpecLogitsVerifyRunner> spec_logits_verify_runner_;
     AsyncRunner                             spec_logits_verify_async_runner_;
@@ -325,8 +384,14 @@ private:
     // stream + thread and runs D2H/specUpdate/KV release off the main thread.
     AsyncRunner spec_bookkeeping_runner_;
 
-    torch::Stream dspark_cache_store_sync_stream_;
-    torch::Tensor dspark_cache_store_status_;
+    torch::Stream             dspark_cache_store_sync_stream_;
+    torch::Tensor             dspark_cache_store_status_;
     std::function<bool(bool)> dspark_cache_store_status_reducer_for_test_;
+
+    // Test seam for the host transaction control transport.
+    std::function<bool(bool)> speculative_target_status_reducer_for_test_;
+    std::function<void()>     before_model_forward_;
+    std::function<void()>     after_model_forward_;
+    bool                      profile_work_started_ = false;
 };
 }  // namespace rtp_llm

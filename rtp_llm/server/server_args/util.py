@@ -1,6 +1,6 @@
 import argparse
 
-from rtp_llm.ops import CPRotateMethod
+from rtp_llm.ops import CPAllGatherImpl, CPRotateMethod
 
 
 def str2bool(v):
@@ -13,6 +13,24 @@ def str2bool(v):
     if v.lower() in ("no", "false", "f", "0", "off"):
         return False
     raise argparse.ArgumentTypeError("Boolean value expected.")
+
+
+def str2ratio(v):
+    """Parse a float restricted to [0.0, 1.0] (rejects nan/inf/out-of-range)."""
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        try:
+            value = float(v)
+        except (TypeError, ValueError):
+            raise argparse.ArgumentTypeError(f"Float value expected, got: {v!r}")
+    else:
+        value = float(v)
+    if not 0.0 <= value <= 1.0:
+        raise argparse.ArgumentTypeError(
+            f"Value must be within [0.0, 1.0], got: {value}"
+        )
+    return value
 
 
 def str2_cp_rotate_method(value):
@@ -35,3 +53,17 @@ def str2_cp_rotate_method(value):
             f"Invalid cp_rotate_method: {value}. "
             f"Must be one of: ALL_GATHER, ALL_GATHER_WITH_OVERLAP, ALLTOALL, PREFILL_CP"
         )
+
+
+def str2_cp_all_gather_impl(value):
+    """Convert a string to the configured all-gather CP implementation."""
+    if isinstance(value, CPAllGatherImpl):
+        return value
+    value_upper = value.upper()
+    if value_upper == "LEGACY":
+        return CPAllGatherImpl.LEGACY
+    if value_upper == "FUSED":
+        return CPAllGatherImpl.FUSED
+    raise argparse.ArgumentTypeError(
+        f"Invalid cp_all_gather_impl: {value}. Must be one of: LEGACY, FUSED"
+    )

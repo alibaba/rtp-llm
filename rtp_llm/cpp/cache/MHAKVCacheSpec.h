@@ -43,8 +43,9 @@ struct MHAKVCacheSpec: public KVCacheSpec {
         const auto     attn_tp        = std::max<int64_t>(1, ctx.parallelism_config->get_attn_tp_size());
         const uint32_t tp             = static_cast<uint32_t>(attn_tp);
         const uint32_t kv             = static_cast<uint32_t>(attn.kv_head_num);
-        const uint32_t local_kv_heads = (kv % tp == 0) ? kv / tp : kv / std::gcd(kv, tp);
+        const uint32_t local_kv_heads = kv / std::gcd(kv, tp);
         auto           spec           = std::make_shared<MHAKVCacheSpec>(desc.tag, seq, kernel, local_kv_heads);
+        spec->global_kv_head_num_     = kv;
         spec->dtype_                  = desc.dtype != DataType::TYPE_INVALID ? desc.dtype : ctx.dtype;
         RTP_LLM_CHECK_WITH_INFO(spec->dtype_ != DataType::TYPE_INVALID,
                                 "KVCacheSpecDesc tag=%s cache_type=%d requires valid dtype",
@@ -52,6 +53,7 @@ struct MHAKVCacheSpec: public KVCacheSpec {
                                 static_cast<int>(desc.cache_type));
 
         spec->per_token_k_elems = static_cast<size_t>(local_kv_heads) * attn.size_per_head;
+        spec->head_dim_         = attn.size_per_head;
         if (spec->dtype_ == DataType::TYPE_INT8 || spec->dtype_ == DataType::TYPE_FP8_E4M3) {
             spec->per_token_k_scale_bytes = static_cast<size_t>(local_kv_heads) * sizeof(float);
         }
@@ -60,6 +62,18 @@ struct MHAKVCacheSpec: public KVCacheSpec {
 
     size_t block_size() const override {
         return k_block_size() + v_block_size();
+    }
+
+    uint32_t localKvHeads() const {
+        return local_kv_head_num;
+    }
+
+    uint32_t globalKvHeads() const {
+        return global_kv_head_num_;
+    }
+    // Zero denotes an unspecified layout, which requires whole-block copies.
+    uint32_t headDim() const {
+        return head_dim_;
     }
 
     size_t k_block_size() const override {
@@ -113,8 +127,10 @@ struct MHAKVCacheSpec: public KVCacheSpec {
 private:
     DataType dtype_ = DataType::TYPE_INVALID;
 
-    size_t per_token_k_elems       = 0;
-    size_t per_token_k_scale_bytes = 0;
+    size_t   per_token_k_elems       = 0;
+    size_t   per_token_k_scale_bytes = 0;
+    uint32_t head_dim_               = 0;
+    uint32_t global_kv_head_num_     = 0;
 };
 
 }  // namespace rtp_llm

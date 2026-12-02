@@ -3,8 +3,19 @@ import copy
 import logging
 import queue
 import threading
+from contextlib import aclosing
 from dataclasses import asdict
-from typing import Any, AsyncGenerator, Dict, Iterator, List, Optional, Tuple, Union
+from typing import (
+    Any,
+    AsyncGenerator,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import torch
 
@@ -33,6 +44,7 @@ from rtp_llm.server.backend_rpc_server_visitor import (
 from rtp_llm.server.request_headers import normalize_request_headers
 from rtp_llm.utils.base_model_datatypes import (
     BatchedTerminalOutputs,
+    FrontendMetricFrame,
     GenerateInput,
     GenerateOutput,
     GenerateOutputs,
@@ -360,7 +372,15 @@ class Pipeline(object):
                 else torch.cat([go.output_ids for go in outputs], dim=0)
             )
             all_output_ids_np = all_output_ids.cpu().numpy()
-            if not generate_config.ignore_eos:
+            if batched:
+                # Convert the matrix once instead of allocating a NumPy view
+                # per beam before converting each view to a Python list.
+                tokens_lists_for_decode_input = all_output_ids_np.tolist()
+                if not generate_config.ignore_eos and all_output_ids_np.shape[1]:
+                    eos_mask = all_output_ids_np == self._special_tokens.eos_token_id
+                    for i in eos_mask.any(axis=1).nonzero()[0]:
+                        del tokens_lists_for_decode_input[i][eos_mask[i].argmax() :]
+            elif not generate_config.ignore_eos:
                 processed_tokens_np_list = batch_remove_padding_eos(
                     all_output_ids_np, self._special_tokens.eos_token_id
                 )
@@ -534,6 +554,25 @@ class Pipeline(object):
     ) -> AsyncGenerator[GenerateResponse, None]:
         token_type_ids = []
         request_headers = normalize_request_headers(kwargs.pop("headers", None))
+        frontend_metric_observer: Optional[Callable[[Any], None]] = kwargs.pop(
+            "frontend_metric_observer", None
+        )
+        frontend_metric_unit_id = int(kwargs.pop("frontend_metric_unit_id", 0))
+        frontend_metric_side_channel = frontend_metric_observer is not None
+
+        # Preserve the public streaming/retry contract while asking the backend
+        # for private counter frames used by the frontend TPS accumulator.
+        backend_generate_config = generate_config
+        if frontend_metric_side_channel:
+            backend_generate_config = generate_config.model_copy(
+                update={"frontend_metric_streaming": True, "aux_info": True},
+                deep=True,
+            )
+        context_batch_size = (
+            1
+            if generate_config.has_num_beams()
+            else max(generate_config.num_return_sequences, 1)
+        )
 
         prepared = kwargs.pop("v41_inputs", None)
         if prepared is not None:
@@ -545,17 +584,32 @@ class Pipeline(object):
             token_ids = list(prepared.token_ids)
         token_ids = torch.tensor(token_ids, dtype=torch.int)
 
+        raw_metric_observer = None
+        if frontend_metric_observer is not None:
+
+            def raw_metric_observer(output: GenerateOutputs, attempt: int) -> None:
+                frontend_metric_observer(
+                    FrontendMetricFrame.from_output(
+                        output,
+                        attempt=attempt,
+                        context_batch_size=context_batch_size,
+                        unit_id=frontend_metric_unit_id,
+                    )
+                )
+
         input = GenerateInput(
             request_id=request_id,
             token_ids=token_ids,
             mm_inputs=mm_inputs,
-            generate_config=generate_config,
+            generate_config=backend_generate_config,
             tokenizer=self.tokenizer,
             token_type_ids=token_type_ids,
             v41_inputs=prepared,
             group_size=kwargs.get("group_size", 1),
             group_id=kwargs.get("group_id", -1),
             headers=request_headers,
+            frontend_metric_tags=dict(kwargs.get("frontend_metric_tags", {})),
+            frontend_metric_observer=raw_metric_observer,
         )
 
         stop_word_strs = generate_config.stop_words_str
@@ -569,6 +623,7 @@ class Pipeline(object):
         generate_outputs_cache = GenerateOutputs()
 
         async def backend_stream():
+            stream = None
             try:
                 stream: AsyncGenerator[GenerateOutputs, None] = (
                     await self.backend_rpc_server_visitor.enqueue(input)
@@ -595,80 +650,87 @@ class Pipeline(object):
                     )
                 e.aux_info = aux_info_dict
                 raise
+            finally:
+                close = getattr(stream, "aclose", None)
+                if callable(close):
+                    await close()
 
         # TODO(xinfei.sxf) add batch and stop test
-        async for generate_outputs in backend_stream():
-            if not generate_outputs_cache.generate_outputs:
-                generate_outputs_cache.generate_outputs = (
+        async with aclosing(backend_stream()) as stream:
+            async for generate_outputs in stream:
+                if not generate_outputs_cache.generate_outputs:
+                    generate_outputs_cache.generate_outputs = (
+                        generate_outputs.generate_outputs
+                    )
+                else:
+                    generate_outputs_cache.generate_outputs = [
+                        out if out.finished else generate_outputs.generate_outputs[i]
+                        for i, out in enumerate(generate_outputs_cache.generate_outputs)
+                    ]
+                assert len(generate_outputs_cache.generate_outputs) == len(
                     generate_outputs.generate_outputs
                 )
-            else:
-                generate_outputs_cache.generate_outputs = [
-                    out if out.finished else generate_outputs.generate_outputs[i]
-                    for i, out in enumerate(generate_outputs_cache.generate_outputs)
-                ]
-            assert len(generate_outputs_cache.generate_outputs) == len(
-                generate_outputs.generate_outputs
-            )
-            begin_time = current_time_ms()
-            is_incremental = (
-                not generate_config.has_num_beams() and generate_config.is_streaming
-            )
-            if is_incremental:
-                (
-                    generate_texts,
-                    output_lens,
-                    decoding_states,
-                    token_buffers,
-                    ouput_tokens_list,
-                ) = self.decode_incremental_tokens(
-                    generate_config,
-                    generate_outputs_cache,
-                    stop_word_strs,
-                    stop_word_str_slices,
-                    stop_word_ids,
-                    stop_word_id_slices,
-                    decoding_states,
-                    token_buffers,
-                    ouput_tokens_list,
-                    **kwargs,
+                begin_time = current_time_ms()
+                is_incremental = (
+                    not generate_config.has_num_beams() and generate_config.is_streaming
                 )
-            else:
-                (
-                    generate_texts,
-                    output_lens,
-                    ouput_tokens_list,
-                ) = self.decode_non_incremental_tokens(
-                    generate_config,
-                    generate_outputs_cache,
-                    stop_word_strs,
-                    stop_word_str_slices,
-                    stop_word_ids,
-                    stop_word_id_slices,
-                    ouput_tokens_list,
-                    **kwargs,
-                )
-
-            kmonitor.report(
-                GaugeMetrics.POST_PIPELINE_RT_METRIC, current_time_ms() - begin_time
-            )
-
-            yield GenerateResponse(
-                generate_outputs=generate_outputs_cache, generate_texts=generate_texts
-            )
-            if generate_config.aux_info and all(
-                output.finished for output in generate_outputs_cache.generate_outputs
-            ):
-                kmonitor.report(
-                    GaugeMetrics.FT_ITERATE_COUNT_METRIC,
-                    generate_outputs_cache.generate_outputs[0].aux_info.iter_count,
-                )
-                if len(output_lens) > 0:
-                    kmonitor.report(
-                        GaugeMetrics.OUTPUT_TOKEN_SIZE_METRIC,
-                        sum(output_lens) / len(output_lens),
+                if is_incremental:
+                    (
+                        generate_texts,
+                        output_lens,
+                        decoding_states,
+                        token_buffers,
+                        ouput_tokens_list,
+                    ) = self.decode_incremental_tokens(
+                        generate_config,
+                        generate_outputs_cache,
+                        stop_word_strs,
+                        stop_word_str_slices,
+                        stop_word_ids,
+                        stop_word_id_slices,
+                        decoding_states,
+                        token_buffers,
+                        ouput_tokens_list,
+                        **kwargs,
                     )
-                break
+                else:
+                    (
+                        generate_texts,
+                        output_lens,
+                        ouput_tokens_list,
+                    ) = self.decode_non_incremental_tokens(
+                        generate_config,
+                        generate_outputs_cache,
+                        stop_word_strs,
+                        stop_word_str_slices,
+                        stop_word_ids,
+                        stop_word_id_slices,
+                        ouput_tokens_list,
+                        **kwargs,
+                    )
+
+                kmonitor.report(
+                    GaugeMetrics.POST_PIPELINE_RT_METRIC, current_time_ms() - begin_time
+                )
+
+                yield GenerateResponse(
+                    generate_outputs=generate_outputs_cache,
+                    generate_texts=generate_texts,
+                )
+                if generate_config.aux_info and all(
+                    output.finished
+                    for output in generate_outputs_cache.generate_outputs
+                ):
+                    kmonitor.report(
+                        GaugeMetrics.FT_ITERATE_COUNT_METRIC,
+                        generate_outputs_cache.generate_outputs[0].aux_info.iter_count,
+                    )
+                    if len(output_lens) > 0:
+                        kmonitor.report(
+                            GaugeMetrics.OUTPUT_TOKEN_SIZE_METRIC,
+                            sum(output_lens) / len(output_lens),
+                        )
+                    break
 
     @torch.inference_mode()
     async def batch_infer(
@@ -677,8 +739,11 @@ class Pipeline(object):
         base_request_id: int,
         generate_config_json: dict,
         generate_env_config=None,
+        request_ids: Optional[List[int]] = None,
         **kwargs: Any,
-    ) -> List[GenerateResponse]:
+    ) -> List[Union[GenerateResponse, FtRuntimeException]]:
+        frontend_metric_observer = kwargs.pop("frontend_metric_observer", None)
+        frontend_metric_tags = dict(kwargs.pop("frontend_metric_tags", None) or {})
         generate_config = self.create_generate_config(
             generate_config_json,
             len(self.tokenizer),
@@ -688,6 +753,15 @@ class Pipeline(object):
             **kwargs,
         )
         generate_config.is_streaming = False
+        if frontend_metric_observer is not None:
+            generate_config = generate_config.model_copy(
+                update={"frontend_metric_streaming": True}
+            )
+        context_batch_size = (
+            1
+            if generate_config.has_num_beams()
+            else max(generate_config.num_return_sequences, 1)
+        )
 
         batch_token_ids = None
         if (
@@ -732,15 +806,32 @@ class Pipeline(object):
                 )
 
             input_tensor = torch.tensor(token_ids, dtype=torch.int)
+            raw_metric_observer = None
+            if frontend_metric_observer is not None:
+
+                def raw_metric_observer(output, attempt, unit_id=i):
+                    frontend_metric_observer(
+                        FrontendMetricFrame.from_output(
+                            output,
+                            attempt=attempt,
+                            context_batch_size=context_batch_size,
+                            unit_id=unit_id,
+                        )
+                    )
+
             # Shallow copy is enough: GenerateConfig is treated as immutable from here on,
             # and at the RPC layer it is converted to a per-request protobuf so any brief
             # list aliasing across siblings is dropped before it reaches the engine.
             gen_input = GenerateInput(
-                request_id=base_request_id + i,
+                request_id=(
+                    request_ids[i] if request_ids is not None else base_request_id + i
+                ),
                 token_ids=input_tensor,
                 mm_inputs=[],
                 generate_config=copy.copy(generate_config),
                 tokenizer=self.tokenizer,
+                frontend_metric_tags=frontend_metric_tags,
+                frontend_metric_observer=raw_metric_observer,
             )
             inputs.append(gen_input)
 
@@ -752,7 +843,10 @@ class Pipeline(object):
         stop_word_id_slices = get_stop_word_slices(stop_word_ids)
 
         responses = []
-        for i, outputs in enumerate(batch_outputs):
+        for outputs in batch_outputs:
+            if isinstance(outputs, FtRuntimeException):
+                responses.append(outputs)
+                continue
             (
                 generate_texts,
                 output_lens,

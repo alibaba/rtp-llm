@@ -2,12 +2,98 @@
 
 #include <chrono>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferTypes.h"
 
 namespace rtp_llm {
 namespace {
+
+TransferDescriptor removedDiskToHost(size_t group, BlockIdxType disk, BlockIdxType host) {
+    auto desc = TransferDescriptor::hostToDisk(group, host, disk);
+    std::swap(desc.source_tier, desc.target_tier);
+    std::swap(desc.source_blocks, desc.target_blocks);
+    return desc;
+}
+
+TransferDescriptor removedDeviceToDisk(size_t group, std::vector<BlockIdxType> device, BlockIdxType disk) {
+    auto desc        = TransferDescriptor::deviceToHost(group, std::move(device), disk);
+    desc.target_tier = Tier::DISK;
+    return desc;
+}
+
+TEST(TransferTaskTest, SubtasksPreserveQueryIdAndDeadline) {
+    TransferTask task({TransferDescriptor::hostToDevice(0, 1, {2})}, std::chrono::seconds(10), 73);
+    auto         child      = task.subtask(0, task.descriptors().size());
+    auto         grandchild = child.subtask(0, child.descriptors().size());
+    EXPECT_EQ(child.deadline(), task.deadline());
+    EXPECT_EQ(grandchild.deadline(), task.deadline());
+    EXPECT_EQ(grandchild.requestId(), 73);
+}
+
+TEST(TransferTaskTest, SubtaskSharesDescriptorsWithoutChangingParent) {
+    TransferTask task({TransferDescriptor::hostToDevice(0, 1, {2, 3})}, std::chrono::seconds(10), 73);
+    const auto   proof = std::make_shared<TransferBufferSafety>([] {});
+    task.setCompletionProof(proof);
+    const auto rpc = task.subtask(0, task.descriptors().size());
+
+    EXPECT_EQ(task.completionProof(), proof);
+    EXPECT_EQ(rpc.descriptors().data(), task.descriptors().data());
+    EXPECT_EQ(rpc.deadline(), task.deadline());
+    EXPECT_EQ(rpc.requestId(), task.requestId());
+    EXPECT_EQ(rpc.workflowId(), task.workflowId());
+    EXPECT_EQ(rpc.parentTraceId(), task.parentTraceId());
+    EXPECT_EQ(rpc.traceId(), task.traceId());
+    EXPECT_EQ(rpc.completionProof(), nullptr);
+}
+
+TEST(TransferTaskTest, CopiesAndNestedRangesShareDescriptorsAfterParentDestruction) {
+    const TransferDescriptor* original        = nullptr;
+    const BlockIdxType*       original_blocks = nullptr;
+    const auto                proof           = std::make_shared<TransferBufferSafety>([] {});
+    auto                      child           = [&] {
+        TransferTask task({TransferDescriptor::hostToDevice(0, 1, {2}),
+                           TransferDescriptor::hostToDevice(0, 3, {4}),
+                           TransferDescriptor::hostToDevice(0, 5, {6, 7})},
+                          std::chrono::seconds(10),
+                          73);
+        original        = &task.descriptors()[2];
+        original_blocks = original->target_blocks.data();
+        auto copy       = task;
+        EXPECT_EQ(copy.descriptors().data(), task.descriptors().data());
+        const auto range = copy.subtask(1, 3);
+        EXPECT_EQ(range.descriptors().data(), task.descriptors().data() + 1);
+        EXPECT_EQ(range.descriptors().size(), 2u);
+        const auto nested = range.subtask(1, 2, proof);
+        EXPECT_EQ(nested.deadline(), task.deadline());
+        EXPECT_EQ(nested.traceId(), task.traceId());
+        EXPECT_EQ(nested.requestId(), task.requestId());
+        EXPECT_EQ(range.completionProof(), nullptr);
+        return nested;
+    }();
+    ASSERT_EQ(child.descriptors().size(), 1u);
+    EXPECT_EQ(child.descriptors().data(), original);
+    EXPECT_EQ(child.descriptors().front().target_blocks.data(), original_blocks);
+    EXPECT_EQ(child.descriptors().front().target_blocks, (std::vector<BlockIdxType>{6, 7}));
+    EXPECT_EQ(child.completionProof(), proof);
+    auto assigned = child.subtask(0, 0);
+    EXPECT_TRUE(assigned.descriptors().empty());
+    assigned = child;
+    EXPECT_EQ(assigned.descriptors().data(), original);
+}
+
+TEST(TransferTaskTest, SanityCheckAcceptsProducerGroupedRequests) {
+    TransferTask task({TransferDescriptor::hostToDevice(0, 1, {2}),
+                       TransferDescriptor::hostToDevice(0, 3, {4}),
+                       TransferDescriptor::hostToDevice(1, 5, {6})},
+                      std::chrono::seconds(10));
+    EXPECT_TRUE(task.sanityCheck());
+    EXPECT_TRUE(task.subtask(1, 3).sanityCheck());
+    auto moved = std::move(task);
+    EXPECT_TRUE(task.descriptors().empty());
+    EXPECT_EQ(moved.descriptors().size(), 3u);
+}
 
 TEST(TransferResultTest, MergePreservesMessagesAndHighestPriorityCode) {
     for (bool crc_first : {false, true}) {
@@ -39,9 +125,35 @@ TEST(TransferDescriptorTest, FactoriesBuildExecutableDescriptors) {
     EXPECT_TRUE(TransferDescriptor::deviceToHost(0, {1, 2}, 3).isExecutable());
     EXPECT_TRUE(TransferDescriptor::hostToDevice(0, 3, {1, 2}).isExecutable());
     EXPECT_TRUE(TransferDescriptor::hostToDisk(0, 1, 2).isExecutable());
-    EXPECT_TRUE(TransferDescriptor::diskToHost(0, 1, 2).isExecutable());
-    EXPECT_TRUE(TransferDescriptor::deviceToDisk(0, {1, 2}, 3).isExecutable());
+    EXPECT_FALSE(removedDiskToHost(0, 1, 2).isExecutable());
+    EXPECT_FALSE(removedDeviceToDisk(0, {1, 2}, 3).isExecutable());
     EXPECT_TRUE(TransferDescriptor::diskToDevice(0, 3, {1, 2}).isExecutable());
+}
+
+TEST(TransferDescriptorTest, OwnershipTracksGenerationForLoadEvictAndDrop) {
+    for (const auto& direction : {std::make_pair(Tier::HOST, Tier::DEVICE),
+                                  std::make_pair(Tier::DISK, Tier::DEVICE),
+                                  std::make_pair(Tier::DEVICE, Tier::HOST),
+                                  std::make_pair(Tier::HOST, Tier::DISK),
+                                  std::make_pair(Tier::DEVICE, Tier::NONE)}) {
+        SCOPED_TRACE(tierName(direction.first));
+        SCOPED_TRACE(tierName(direction.second));
+        TreeNode node;
+        node.group_set_resources.resize(2);
+        TransferDescriptor owner(&node, 1, 0, direction.first, direction.second, {1}, /*initial_owner=*/true);
+        TransferDescriptor non_owner(&node, 1, 0, direction.first, direction.second, {1}, /*initial_owner=*/false);
+        EXPECT_TRUE(owner.isCurrentOwner());
+        EXPECT_FALSE(non_owner.isCurrentOwner());
+
+        ++node.group_set_resources[0].generation;
+        EXPECT_TRUE(owner.isCurrentOwner());
+        ++node.group_set_resources[1].generation;
+        EXPECT_TRUE(owner.initial_owner);
+        EXPECT_FALSE(owner.isCurrentOwner());
+        TransferDescriptor next_owner(&node, 1, 0, direction.first, direction.second, {1}, /*initial_owner=*/true);
+        EXPECT_TRUE(next_owner.isCurrentOwner());
+    }
+    EXPECT_FALSE(TransferDescriptor{}.isCurrentOwner());
 }
 
 TEST(TransferDescriptorTest, IsExecutableRequiresResolvedLocalEndpoints) {

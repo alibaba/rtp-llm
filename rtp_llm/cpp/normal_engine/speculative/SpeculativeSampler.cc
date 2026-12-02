@@ -1,8 +1,10 @@
 #include "rtp_llm/cpp/normal_engine/speculative/SpeculativeSampler.h"
 #include <algorithm>
+#include <cmath>
 #include <vector>
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include "rtp_llm/cpp/utils/DebugUtils.h"
+#include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 
 namespace rtp_llm {
@@ -22,6 +24,7 @@ FastTopKSamplerOutput FastTopKSampler::forward(const torch::Tensor& logits, int 
 
     int batch_size = output.token_ids.size(0);
     execMappingDraft2Target({output.token_ids, d2t_map_, batch_size, 0, 1});
+    output.token_ids = output.token_ids.to(torch::kInt32);
 
     return output;
 }
@@ -93,26 +96,150 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraft(const torch::Tensor& base_lo
     return output;
 }
 
-SpeculativeSamplerOutput SpeculativeSampler::forward(const std::list<GenerateStreamPtr>& streams,
-                                                     SamplerOutput&                      draft_sampler_output,
-                                                     SamplerOutput&                      target_sampler_output) {
+torch::Tensor dflashDraftProbabilities(const torch::Tensor& logits, const GenerateConfig& config) {
+    TORCH_CHECK(logits.dim() == 2 && logits.size(1) > 0, "DFlash logits must be [tokens,vocab]");
+    auto scores = logits.to(torch::kFloat32);
+    // Greedy requests never read the sampling parameters, so settle them first:
+    // the repo's own smoke load sends {temperature: 0, top_p: 0} and admission
+    // accepts it (see case_runner.py).
+    if (!config.stochastic() || config.temperature == 0.0f) {
+        return torch::zeros_like(scores).scatter_(-1, scores.argmax(-1, true), 1.0);
+    }
+    // Admission lets unusable sampling parameters through: the OpenAI endpoint
+    // passes top_p = 0 / > 1 through unchanged and is_positive_number accepts
+    // inf temperatures. This function runs inside the engine loop thread, so
+    // instead of failing the whole engine, normalize admission-tolerant values
+    // the same way MtpExecutor::decodeStep sanitizes DSpARK temperatures: an
+    // invalid temperature or top_p falls back to 1.0 (no temperature skew, no
+    // nucleus cut) and a non-positive top_k means "no top-k filtering".
+    constexpr float kMinDraftTemperature = 1.0e-6f;
+    auto temperature =
+        std::isfinite(config.temperature) && config.temperature > 0.0f ? config.temperature : 1.0f;
+    // Tiny positive temperatures (e.g. denormals) survive the normalization
+    // above but overflow scores/temperature to inf, which turns softmax into
+    // NaN; multinomial on NaN then fails in the engine loop thread or samples
+    // a garbage token. Apply the same floor as the DSpARK sanitize.
+    temperature = std::max(temperature, kMinDraftTemperature);
+    const auto top_k      = config.top_k > 0 ? config.top_k : 0;
+    const auto top_p      = std::isfinite(config.top_p) && config.top_p > 0.0f && config.top_p <= 1.0f ? config.top_p : 1.0f;
+    scores                = scores / temperature;
+    torch::Tensor indices;
+    if (top_k > 0 && top_k < scores.size(1)) {
+        auto top = scores.topk(top_k, -1);
+        scores   = std::get<0>(top);
+        indices  = std::get<1>(top);
+    }
+    auto probabilities = torch::softmax(scores, -1);
+    if (top_p < 1.0f) {
+        auto sorted               = probabilities.sort(-1, /*descending=*/true);
+        auto sorted_probabilities = std::get<0>(sorted);
+        // Keep the token crossing the nucleus threshold, as in the reference.
+        auto keep            = sorted_probabilities.cumsum(-1) - sorted_probabilities < config.top_p;
+        sorted_probabilities = sorted_probabilities * keep;
+        probabilities        = torch::zeros_like(probabilities).scatter_(-1, std::get<1>(sorted), sorted_probabilities);
+        probabilities        = probabilities / probabilities.sum(-1, true);
+    }
+    if (indices.defined()) {
+        probabilities = torch::zeros_like(logits, probabilities.options()).scatter_(-1, indices, probabilities);
+    }
+    return probabilities;
+}
+
+SamplerOutput SpeculativeSampler::sampleDFlashDraft(const torch::Tensor&                base_logits,
+                                                    const std::list<GenerateStreamPtr>& streams,
+                                                    size_t                              draft_vocab_size) const {
+    RTP_LLM_PROFILE_SCOPE("speculative_sampler.sample_dflash_draft");
+    const auto batch_size = static_cast<int64_t>(streams.size());
+    TORCH_CHECK(!d2t_map_.defined(), "DFlash samples in the full target vocabulary");
+    TORCH_CHECK(batch_size > 0 && propose_step_ > 0 && base_logits.dim() == 2
+                    && base_logits.size(0) == batch_size * static_cast<int64_t>(propose_step_)
+                    && base_logits.size(1) >= static_cast<int64_t>(draft_vocab_size),
+                "DFlash logits must contain only mask rows: [B*gamma,vocab_padded]");
+    auto logits =
+        base_logits.narrow(1, 0, draft_vocab_size)
+            .reshape({batch_size, static_cast<int64_t>(propose_step_), static_cast<int64_t>(draft_vocab_size)});
+    std::vector<torch::Tensor> probability_rows;
+    std::vector<torch::Tensor> token_rows;
+    probability_rows.reserve(batch_size);
+    token_rows.reserve(batch_size);
+    bool    all_greedy = true;
+    int64_t row        = 0;
+    for (const auto& stream : streams) {
+        TORCH_CHECK(stream->maxBatchSize() == 1 && !stream->hasNumBeams(),
+                    "DFlash does not support tiled or beam sampling");
+        const auto config = stream->generateConfig();
+        // Greedy requests short-circuit inside dflashDraftProbabilities and
+        // never read the sampling parameters, so only stochastic requests need
+        // the admission-tolerant sanitize; mirror MtpExecutor::decodeStep's
+        // DSpARK handling and log the substitution so a misconfigured client
+        // stays visible to operators instead of failing silently.
+        if (config->stochastic() && config->temperature != 0.0f) {
+            if (!std::isfinite(config->temperature) || config->temperature < 0.0f) {
+                RTP_LLM_LOG_WARNING("DFlash received invalid sampling temperature=%g for stream=%ld; using 1.0",
+                                    config->temperature,
+                                    stream->streamId());
+                config->temperature = 1.0f;
+            }
+            if (config->top_k < 0) {
+                RTP_LLM_LOG_WARNING("DFlash received invalid top_k=%d for stream=%ld; using 0",
+                                    config->top_k,
+                                    stream->streamId());
+                config->top_k = 0;
+            }
+            if (!std::isfinite(config->top_p) || config->top_p <= 0.0f || config->top_p > 1.0f) {
+                RTP_LLM_LOG_WARNING("DFlash received invalid top_p=%g for stream=%ld; using 1.0",
+                                    config->top_p,
+                                    stream->streamId());
+                config->top_p = 1.0f;
+            }
+        }
+        auto       probabilities = dflashDraftProbabilities(logits[row++], *config);
+        const bool greedy       = !config->stochastic() || config->temperature == 0.0f;
+        all_greedy                = all_greedy && greedy;
+        torch::Tensor tokens;
+        if (greedy) {
+            tokens = probabilities.argmax(-1);
+        } else {
+            auto generator = stream->getGenerator();
+            tokens         = torch::multinomial(probabilities,
+                                        1,
+                                        false,
+                                        generator.defined() ? std::optional<at::Generator>(generator) : std::nullopt)
+                         .squeeze(-1);
+        }
+        token_rows.push_back(tokens.to(torch::kInt32));
+        probability_rows.push_back(std::move(probabilities));
+    }
+    SamplerOutput output;
+    output.token_ids                = torch::stack(token_rows).contiguous();
+    output.token_ids_are_point_mass = all_greedy;
+    if (!all_greedy) {
+        // Mixed batches retain explicit one-hot q for their greedy rows.
+        output.all_probs = torch::stack(probability_rows).contiguous();
+    }
+    return output;
+}
+
+SpeculativeSamplerOutput SpeculativeSampler::forward(const SpeculativeSamplingParams& params,
+                                                     SamplerOutput&                   draft_sampler_output,
+                                                     SamplerOutput&                   target_sampler_output) {
     // TensorHolder release point (SpeculativeSampler): advances host tensors
     // staged for rejection sampling H2D in the previous forward.
     buffer_holder_.release();
     SpeculativeSamplerOutput sample_output;
-    batchSample(sample_output, streams, draft_sampler_output, target_sampler_output);
+    batchSample(sample_output, params, draft_sampler_output, target_sampler_output);
 
     return sample_output;
 }
 
-void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_output,
-                                     const std::list<GenerateStreamPtr>& streams,
-                                     SamplerOutput&                      draft_sampler_output,
-                                     SamplerOutput&                      target_sampler_output) const {
+void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&        sample_output,
+                                     const SpeculativeSamplingParams& params,
+                                     SamplerOutput&                   draft_sampler_output,
+                                     SamplerOutput&                   target_sampler_output) const {
     RTP_LLM_PROFILE_SCOPE("speculative_sampler.batchSample");
     torch::Device target_device = getTorchCudaDevice();
 
-    int batch_size = streams.size();
+    const int batch_size = params.do_sample.size(0);
 
     auto draft_token_ids  = draft_sampler_output.token_ids;
     auto target_token_ids = target_sampler_output.token_ids;
@@ -130,21 +257,9 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
         target_token_ids_d_t = target_token_ids_d_t.to(target_device, true);
     }
 
-    auto stream_flags =
-        torch::empty({2, batch_size}, torch::TensorOptions().dtype(torch::kBool).pinned_memory(true));
-    auto* do_sample = stream_flags.data_ptr<bool>();
-    auto* force_sp_accept = do_sample + batch_size;
-    bool has_force = false;
-    int stream_idx = 0;
-    for (const GenerateStreamPtr& stream : streams) {
-        do_sample[stream_idx] = stream->generateConfig()->stochastic();
-        force_sp_accept[stream_idx] = stream->forceSpAccept();
-        has_force |= force_sp_accept[stream_idx];
-        stream_idx++;
-    }
-    buffer_holder_.hold_host(stream_flags);
-    auto stream_flags_d = stream_flags.to(target_device, /*non_blocking=*/true);
-    auto do_sample_d = stream_flags_d.select(0, 0);
+    const auto& do_sample = params.do_sample;
+    buffer_holder_.hold_host(do_sample);
+    auto do_sample_d = do_sample.to(target_device, true);
 
     auto          rand_options      = torch::TensorOptions().device(target_device).dtype(torch::kFloat);
     torch::Tensor uniform_samples_d = torch::rand({(long)batch_size, (long)propose_step_ + 1}, rand_options);
@@ -153,8 +268,7 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
     // ensuring deterministic acceptance for reproducible iter_count.
     {
         int idx = 0;
-        for (const auto& stream : streams) {
-            auto gen = stream->getGenerator();
+        for (const auto& gen : params.generators) {
             if (gen.defined()) {
                 uniform_samples_d[idx] = torch::rand({(long)propose_step_ + 1}, gen, std::nullopt, rand_options);
             }
@@ -197,8 +311,16 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
 
         auto draft_probs_padding = draft_probs_padding_buffer_.narrow(0, 0, (int64_t)batch_size).narrow(1, 0, num_spec);
         draft_probs_padding.zero_();
-        draft_probs_padding.index_put_({torch::indexing::Slice(), torch::indexing::Slice(), d2t_map_},
-                                       draft_token_probs_d_t);
+        if (d2t_map_.defined()) {
+            draft_probs_padding.index_put_({torch::indexing::Slice(), torch::indexing::Slice(), d2t_map_},
+                                           draft_token_probs_d_t);
+        } else {
+            // Full-vocabulary DFlash omits synthetic lm-head padding from q.
+            // The target sampler retains padded columns, each with zero mass.
+            RTP_LLM_CHECK_WITH_INFO(draft_token_probs_d_t.size(2) <= target_vocab_size,
+                                    "draft vocabulary exceeds target vocabulary without a d2t map");
+            draft_probs_padding.narrow(2, 0, draft_token_probs_d_t.size(2)).copy_(draft_token_probs_d_t);
+        }
         draft_token_probs_d_t = draft_probs_padding;
     }
 
@@ -221,23 +343,26 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
 
     // forceSpAccept: override rejection sampling results for streams that requested
     // forced acceptance — accept all draft tokens plus the target bonus token.
-    if (has_force) {
-        RTP_LLM_PROFILE_SCOPE("speculative_sampler.batchSample.post_rejection_sampling.forceSpAccept");
-        auto force_mask = stream_flags_d.select(0, 1);
-        // target_token_ids_d_t layout: [batch_size * (propose_step+1), token_stride]
-        // Extract the bonus token at position propose_step for each batch item.
-        int64_t token_stride = target_token_ids_d_t.size(1);
-        auto    target_bonus_t =
-            target_token_ids_d_t.reshape({(long)batch_size, (long)(propose_step_ + 1), token_stride});
-        auto target_bonus = target_bonus_t.select(1, propose_step_).select(1, token_stride - 1).unsqueeze(1);
-        // forced_tokens: draft tokens [0..propose_step-1] + target bonus
-        auto forced_tokens = torch::cat({draft_token_ids_d_t, target_bonus}, 1);
-        auto force_mask_2d = force_mask.unsqueeze(1).expand_as(output_token_ids_d);
-        output_token_ids_d = torch::where(force_mask_2d, forced_tokens, output_token_ids_d);
-        output_accepted_token_num_d =
-            torch::where(force_mask,
-                         torch::full_like(output_accepted_token_num_d, (int32_t)(propose_step_ + 1)),
-                         output_accepted_token_num_d);
+    {
+        auto force_mask = params.force_accept.to(target_device).to(torch::kBool);
+        bool has_force  = force_mask.any().item<bool>();
+        if (has_force) {
+            RTP_LLM_PROFILE_SCOPE("speculative_sampler.batchSample.post_rejection_sampling.forceSpAccept");
+            // target_token_ids_d_t layout: [batch_size * (propose_step+1), token_stride]
+            // Extract the bonus token at position propose_step for each batch item.
+            int64_t token_stride = target_token_ids_d_t.size(1);
+            auto    target_bonus_t =
+                target_token_ids_d_t.reshape({(long)batch_size, (long)(propose_step_ + 1), token_stride});
+            auto target_bonus = target_bonus_t.select(1, propose_step_).select(1, token_stride - 1).unsqueeze(1);
+            // forced_tokens: draft tokens [0..propose_step-1] + target bonus
+            auto forced_tokens = torch::cat({draft_token_ids_d_t, target_bonus}, 1);
+            auto force_mask_2d = force_mask.unsqueeze(1).expand_as(output_token_ids_d);
+            output_token_ids_d = torch::where(force_mask_2d, forced_tokens, output_token_ids_d);
+            output_accepted_token_num_d =
+                torch::where(force_mask,
+                             torch::full_like(output_accepted_token_num_d, (int32_t)(propose_step_ + 1)),
+                             output_accepted_token_num_d);
+        }
     }
 
     // use async sample here, we assume accept all tokens
@@ -245,16 +370,7 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
     output_token_ids_d.index_put_({output_token_ids_d == -1}, 0);
     sample_output.accept_tokens = output_token_ids_d;
     sample_output.accept_len    = output_accepted_token_num_d;
-
-    sample_output.accept_tokens_cpu = sample_output.accept_tokens.to(torch::kCPU, true);
-    sample_output.accept_len_cpu    = sample_output.accept_len.to(torch::kCPU, true);
-    sample_output.transfer_done_event->record(cuda_graph::graphGetCurrentStream());
 }
-
-void SpeculativeSampler::streamSample(SpeculativeSamplerOutput&           sample_output,
-                                      const std::list<GenerateStreamPtr>& streams,
-                                      SamplerOutput&                      draft_sampler_output,
-                                      SamplerOutput&                      target_sampler_output) const {}
 
 }  // namespace speculative
 }  // namespace rtp_llm

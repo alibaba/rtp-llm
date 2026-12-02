@@ -29,7 +29,7 @@ from rtp_llm.openai.api_datatype import (
 from rtp_llm.openai.renderer_factory import ChatRendererFactory, RendererParams
 from rtp_llm.openai.renderer_factory_register import _renderer_factory
 from rtp_llm.openai.renderers.basic_renderer import BasicRenderer
-from rtp_llm.openai.renderers.qwen35_renderer import Qwen35Renderer
+from rtp_llm.openai.renderers.qwen35_renderer import Qwen4Renderer, Qwen35Renderer
 from rtp_llm.openai.renderers.qwen_agent_renderer import QwenAgentRenderer
 from rtp_llm.openai.renderers.qwen_agent_tool_renderer import QwenAgentToolRenderer
 from rtp_llm.openai.renderers.qwen_renderer import QwenRenderer
@@ -355,6 +355,68 @@ class TemplateTest(TestCase):
             rendered_prompt == "get_current_temperature:location=San Francisco, CA, USA"
         )
 
+    def test_qwen35_removes_only_legacy_inherited_extra_stop_ids(self):
+        user_stop_ids = [[248044], [248045], [248046], [900001, 900002]]
+        renderer = Qwen35Renderer(
+            _Qwen35ItemsTemplateTokenizer(),
+            RendererParams(
+                model_type="qwen35_dense",
+                max_seq_len=1024,
+                eos_token_id=0,
+                stop_word_ids_list=user_stop_ids,
+            ),
+            GenerateEnvConfig(),
+            RenderConfig(),
+        )
+
+        # Qwen3.5 must retain service/user stop IDs while removing only the
+        # QwenRenderer legacy extras that decode as ordinary Qwen3.5 text.
+        self.assertEqual(renderer.stop_words_id_list, user_stop_ids)
+        self.assertEqual(renderer.get_all_extra_stop_word_ids_list(), [])
+        self.assertEqual(
+            renderer._remove_stop_word_ids([1, 37763, 367, 25, 2], []),
+            [1, 37763, 367, 25, 2],
+        )
+        self.assertEqual(
+            renderer._remove_stop_word_ids([1, 151643, 2], []), [1, 151643, 2]
+        )
+        self.assertEqual(renderer._remove_stop_word_ids([1, 248044, 2], []), [1])
+        self.assertEqual(renderer._remove_stop_word_ids([1, 248045, 2], []), [1])
+        self.assertEqual(renderer._remove_stop_word_ids([1, 248046, 2], []), [1])
+        self.assertEqual(renderer._remove_stop_word_ids([1, 900001, 900002], []), [1])
+
+    def test_qwen35_preserves_explicit_legacy_id_stop(self):
+        renderer = Qwen35Renderer(
+            _Qwen35ItemsTemplateTokenizer(),
+            RendererParams(
+                model_type="qwen35_moe",
+                max_seq_len=1024,
+                eos_token_id=0,
+                stop_word_ids_list=[[151643], [37763, 367, 25]],
+            ),
+            GenerateEnvConfig(),
+            RenderConfig(),
+        )
+        self.assertEqual(renderer._remove_stop_word_ids([1, 151643, 2], []), [1])
+        self.assertEqual(
+            renderer._remove_stop_word_ids([1, 37763, 367, 25, 2], []), [1]
+        )
+
+    def test_legacy_qwen_still_adds_its_default_stop_ids(self):
+        renderer = QwenRenderer(
+            _Qwen35ItemsTemplateTokenizer(),
+            RendererParams(
+                model_type="qwen",
+                max_seq_len=1024,
+                eos_token_id=0,
+                stop_word_ids_list=[],
+            ),
+            GenerateEnvConfig(),
+            RenderConfig(),
+        )
+        self.assertIn([151643], renderer.get_all_extra_stop_word_ids_list())
+        self.assertIn([37763, 367, 25], renderer.get_all_extra_stop_word_ids_list())
+
     def test_qwen35_moe_mtp_uses_qwen35_renderer(self):
         assert _renderer_factory["qwen35_moe_mtp"] is Qwen35Renderer
 
@@ -385,6 +447,78 @@ class TemplateTest(TestCase):
             "<|im_start|>user\nhello<|im_end|>\n"
             "<|im_start|>assistant\n<think>\n\n</think>\n\n"
         )
+
+    def test_qwen35_and_qwen4_pass_top_level_thinking_to_template(self):
+        for model_type, renderer_cls in (
+            ("qwen35_dense", Qwen35Renderer),
+            ("qwen35_moe", Qwen35Renderer),
+            ("qwen4_exp", Qwen4Renderer),
+        ):
+            renderer = renderer_cls(
+                _Qwen35DefaultTemplateTokenizer(),
+                RendererParams(
+                    model_type=model_type,
+                    max_seq_len=1024,
+                    eos_token_id=0,
+                    stop_word_ids_list=[],
+                ),
+                GenerateEnvConfig(),
+                RenderConfig(),
+            )
+            messages = [ChatMessage(role=RoleEnum.user, content="hello")]
+            for top_level, kwargs, disabled in (
+                (False, {"enable_thinking": True}, True),
+                (True, {"enable_thinking": False}, True),
+                (None, {"enable_thinking": False}, True),
+                (None, {"thinking_mode": "disabled"}, True),
+                (True, {}, False),
+                (None, {}, renderer_cls is Qwen4Renderer),
+            ):
+                with self.subTest(
+                    model_type=model_type, top_level=top_level, kwargs=kwargs
+                ):
+                    prompt = renderer.render_chat(
+                        ChatCompletionRequest(
+                            messages=messages,
+                            enable_thinking=top_level,
+                            chat_template_kwargs=kwargs,
+                        )
+                    ).rendered_prompt
+                    self.assertTrue(
+                        prompt.endswith(
+                            "<think>\n\n</think>\n\n" if disabled else "<think>\n"
+                        )
+                    )
+
+    def test_qwen4_template_uses_resolved_service_thinking_mode(self):
+        for default_mode in ("disabled", "enabled", "adaptive"):
+            config = GenerateEnvConfig()
+            config.think_mode = default_mode
+            renderer = Qwen4Renderer(
+                _Qwen35DefaultTemplateTokenizer(),
+                RendererParams(
+                    model_type="qwen4_exp",
+                    max_seq_len=1024,
+                    eos_token_id=0,
+                    stop_word_ids_list=[],
+                ),
+                config,
+                RenderConfig(),
+            )
+            for explicit in (None, False, True):
+                with self.subTest(default_mode=default_mode, explicit=explicit):
+                    request = ChatCompletionRequest(
+                        messages=[ChatMessage(role=RoleEnum.user, content="hello")],
+                        enable_thinking=explicit,
+                    )
+                    disabled = (
+                        default_mode == "disabled" if explicit is None else not explicit
+                    )
+                    self.assertTrue(
+                        renderer.render_chat(request).rendered_prompt.endswith(
+                            "<think>\n\n</think>\n\n" if disabled else "<think>\n"
+                        )
+                    )
 
     def test_basic_renderer_preserves_template_thinking_default(self):
         generate_env_config = GenerateEnvConfig()

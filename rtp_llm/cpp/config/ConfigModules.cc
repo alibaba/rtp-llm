@@ -45,9 +45,11 @@ std::string PrefillCPConfig::to_string() const {
             oss << "UNKNOWN";
             break;
     }
-    oss << "\n comm_buffer_size: " << comm_buffer_size << "\n"
+    oss << "\n all_gather_impl: " << (all_gather_impl == CPAllGatherImpl::FUSED ? "FUSED" : "LEGACY") << "\n"
+        << " comm_buffer_size: " << comm_buffer_size << "\n"
         << " kv_cache_sharded: " << kv_cache_sharded << "\n"
-        << " prefill_cp_size: " << prefill_cp_size << "\n";
+        << " prefill_cp_size: " << prefill_cp_size << "\n"
+        << " preserve_tp_layout: " << preserve_tp_layout << "\n";
     return oss.str();
 }
 
@@ -60,18 +62,23 @@ std::string ParallelismConfig::to_string() const {
         << "world_size: " << world_size << "\n"
         << "world_rank: " << world_rank << "\n"
         << "pp_size: " << pp_size << "\n"
+        << "pp_rank: " << pp_rank << "\n"
+        << "pp_stage_layer_counts: [";
+    for (size_t i = 0; i < pp_stage_layer_counts.size(); ++i) {
+        if (i != 0) {
+            oss << ", ";
+        }
+        oss << pp_stage_layer_counts[i];
+    }
+    oss << "]\n"
         << "local_world_size: " << local_world_size << "\n"
         << "local_rank: " << local_rank << "\n"
-        << "ffn_sp_size: " << ffn_sp_size << "\n"
         << "tp_rank: " << tp_rank << "\n"
         << "ep_rank: " << ep_rank << "\n"
         << "dp_rank: " << dp_rank << "\n"
         << "ffn_tp_size: " << ffn_tp_size << "\n"
         << "ffn_tp_rank: " << ffn_tp_rank << "\n"
-        << "enable_sp: " << enable_sp << "\n"
         << "role_type: " << roleTypeToString(role_type) << "\n"
-        << "ffn_disaggregate_config: {\n"
-        << ffn_disaggregate_config.to_string() << "\n}\n"
         << "prefill_cp_config: {\n"
         << prefill_cp_config.to_string() << "}\n";
     return oss.str();
@@ -88,19 +95,18 @@ std::string ConcurrencyConfig::to_string() const {
 // FMHAConfig
 std::string FMHAConfig::to_string() const {
     std::ostringstream oss;
-    oss << "enable_fmha: " << enable_fmha << "\n"
-        << "enable_flashinfer_trtllm_gen: " << enable_flashinfer_trtllm_gen << "\n"
+    oss << "enable_flashinfer_trtllm_gen: " << enable_flashinfer_trtllm_gen << "\n"
         << "enable_flashinfer_trt_fmha_v2: " << enable_flashinfer_trt_fmha_v2 << "\n"
         << "enable_paged_flashinfer_trt_fmha_v2: " << enable_paged_flashinfer_trt_fmha_v2 << "\n"
         << "enable_open_source_fmha: " << enable_open_source_fmha << "\n"
-        << "enable_paged_open_source_fmha: " << enable_paged_open_source_fmha << "\n"
         << "disable_flashinfer_native: " << disable_flashinfer_native << "\n"
         << "disable_flashinfer_hybrid_prefill: " << disable_flashinfer_hybrid_prefill << "\n"
         << "enable_xqa: " << enable_xqa << "\n"
         << "use_aiter_pa: " << use_aiter_pa << "\n"
         << "use_asm_pa: " << use_asm_pa << "\n"
         << "use_triton_pa: " << use_triton_pa << "\n"
-        << "absorb_opt_len: " << absorb_opt_len << "\n";
+        << "absorb_opt_len: " << absorb_opt_len << "\n"
+        << "deterministic_gemm: " << deterministic_gemm << "\n";
     return oss.str();
 }
 
@@ -120,19 +126,28 @@ std::string KVCacheConfig::to_string() const {
         << "multi_task_prompt_str: " << multi_task_prompt_str << "\n"
         << "multi_task_prompt_tokens: " << (multi_task_prompt_tokens.empty() ? "empty" : "non-empty") << "\n"
         << "reserve_block_ratio: " << reserve_block_ratio << "\n"
-        << "max_block_size_per_item: " << max_block_size_per_item << "\n"
         << "memory_cache_size_mb: " << memory_cache_size_mb << "\n"
-        << "memory_cache_sync_timeout_ms: " << memory_cache_sync_timeout_ms << "\n"
+        << "memory_cache_swa_block_ratio: " << memory_cache_swa_block_ratio << "\n"
+        << "device_host_timeout_ms: " << device_host_timeout_ms << "\n"
         << "disk_cache_paths: " << disk_cache_paths << "\n"
         << "disk_cache_size_mb: " << disk_cache_size_mb << "\n"
         << "disk_cache_buffered_io: " << disk_cache_buffered_io << "\n"
-        << "disk_cache_sync_timeout_ms: " << disk_cache_sync_timeout_ms << "\n"
+        << "disk_to_device_timeout_ms: " << disk_to_device_timeout_ms << "\n"
+        << "host_to_disk_timeout_ms: " << host_to_disk_timeout_ms << "\n"
+        << "block_tree_last_tier_evict_strategy: " << block_tree_last_tier_evict_strategy << "\n"
+        << "device_cache_evict_max_pending_bytes: " << device_cache_evict_max_pending_bytes << "\n"
+        << "host_cache_evict_max_pending_bytes: " << host_cache_evict_max_pending_bytes << "\n"
         << "disk_cache_staging_block_count: " << disk_cache_staging_block_count << "\n"
+        << "disk_cache_full_staging_block_count: " << disk_cache_full_staging_block_count.value_or(disk_cache_staging_block_count) << "\n"
+        << "disk_cache_swa_staging_block_count: " << disk_cache_swa_staging_block_count.value_or(disk_cache_staging_block_count) << "\n"
+        << "disk_cache_linear_staging_block_count: " << disk_cache_linear_staging_block_count.value_or(disk_cache_staging_block_count) << "\n"
         << "memory_cache_max_descriptors_per_transfer_batch: " << memory_cache_max_descriptors_per_transfer_batch
         << "\n"
+        << "block_tree_task_pool_size: " << block_tree_task_pool_size << "\n"
         << "block_tree_transfer_worker_count: " << block_tree_transfer_worker_count << "\n"
         << "block_tree_business_queue_max_size: " << block_tree_business_queue_max_size << "\n"
         << "block_tree_transfer_queue_max_size: " << block_tree_transfer_queue_max_size << "\n"
+        << "block_tree_frozen_force_release_timeout_ms: " << block_tree_frozen_force_release_timeout_ms << "\n"
         << "block_tree_device_evict_low_watermark_ratio: " << block_tree_device_evict_low_watermark_ratio << "\n"
         << "block_tree_device_evict_high_watermark_ratio: " << block_tree_device_evict_high_watermark_ratio << "\n"
         << "block_tree_memory_evict_low_watermark_ratio: " << block_tree_memory_evict_low_watermark_ratio << "\n"
@@ -142,13 +157,15 @@ std::string KVCacheConfig::to_string() const {
         << "reuse_cache_tail_blocks: " << reuse_cache_tail_blocks << "\n"
         << "linear_pool_blocks: " << linear_pool_blocks << "\n"
         << "swa_pool_blocks: " << swa_pool_blocks << "\n"
+        << "enable_linear_cache_reclaim: " << enable_linear_cache_reclaim << "\n"
+        << "kv_cache_pool_block_weights: " << kv_cache_pool_block_weights << "\n"
         << "fp8_kv_cache: " << fp8_kv_cache << "\n"
         << "ssm_state_dtype: " << ssm_state_dtype << "\n"
         << "kv_cache_mem_mb: " << kv_cache_mem_mb << "\n"
         << "seq_size_per_block: " << seq_size_per_block << "\n"
         << "kernel_seq_size_per_block: " << kernel_seq_size_per_block << "\n"
         << "test_block_num: " << test_block_num << "\n"
-        << "use_block_cache: " << use_block_cache << "\n"
+
         << "enable_device_cache: " << enable_device_cache << "\n"
         << "enable_memory_cache: " << enable_memory_cache << "\n"
         << "enable_disk_cache: " << enable_disk_cache << "\n"
@@ -158,13 +175,16 @@ std::string KVCacheConfig::to_string() const {
         << "memory_eviction_policy: " << memory_eviction_policy << "\n"
         << "disk_eviction_policy: " << disk_eviction_policy << "\n"
         << "dsv4_fixed_pool_blocks: " << dsv4_fixed_pool_blocks << "\n"
+        << "dsv41_decoder_swa_pool_blocks: " << dsv41_decoder_swa_pool_blocks << "\n"
         << "dsv4_hca_state_pool_blocks: " << dsv4_hca_state_pool_blocks << "\n"
-        << "dsv4_fixed_pool_use_memory: " << dsv4_fixed_pool_use_memory << "\n"
         << "kv_cache_event_publisher_type: " << kv_cache_event_publisher_type << "\n"
         << "kv_cache_event_manager_endpoint: " << kv_cache_event_manager_endpoint << "\n"
         << "kv_cache_event_instance_group: " << kv_cache_event_instance_group << "\n"
         << "kv_cache_event_instance_id: " << kv_cache_event_instance_id << "\n"
         << "kv_cache_event_host_ip_port: " << kv_cache_event_host_ip_port << "\n"
+        << "kv_cache_event_snapshot_interval_ms: " << kv_cache_event_snapshot_interval_ms << "\n"
+        << "kvcm_asyncwrapper_thread_num: " << kvcm_asyncwrapper_thread_num << "\n"
+        << "kvcm_asyncwrapper_queue_size: " << kvcm_asyncwrapper_queue_size << "\n"
         << "block_tree_full_prefix_scan_interval_ms: " << block_tree_full_prefix_scan_interval_ms << "\n";
     return oss.str();
 }
@@ -172,10 +192,7 @@ std::string KVCacheConfig::to_string() const {
 // ProfilingDebugLoggingConfig
 std::string ProfilingDebugLoggingConfig::to_string() const {
     std::ostringstream oss;
-    oss << "trace_memory: " << trace_memory << "\n"
-        << "enable_device_perf: " << enable_device_perf << "\n"
-        << "ft_core_dump_on_exception: " << ft_core_dump_on_exception << "\n"
-        << "ft_alog_conf_path: " << ft_alog_conf_path << "\n"
+    oss << "ft_alog_conf_path: " << ft_alog_conf_path << "\n"
         << "gen_timeline_sync: " << gen_timeline_sync << "\n"
         << "timeline_start_step: " << timeline_start_step << "\n"
         << "timeline_num_steps: " << timeline_num_steps << "\n"
@@ -187,7 +204,10 @@ std::string ProfilingDebugLoggingConfig::to_string() const {
         << "debug_start_fake_process: " << debug_start_fake_process << "\n"
         << "enable_detail_log: " << enable_detail_log << "\n"
         << "check_nan: " << check_nan << "\n"
-        << "enable_model_inputs_log: " << enable_model_inputs_log << "\n";
+        << "enable_model_inputs_log: " << enable_model_inputs_log << "\n"
+        << "enable_batch_record: " << enable_batch_record << "\n"
+        << "record_queue_size: " << record_queue_size << "\n"
+        << "record_decode_sample_rate: " << record_decode_sample_rate << "\n";
     return oss.str();
 }
 
@@ -200,7 +220,9 @@ std::string LinearAttentionConfig::to_string() const {
         << "linear_num_value_heads: " << linear_num_value_heads << "\n"
         << "linear_value_head_dim: " << linear_value_head_dim << "\n"
         << "ssm_state_dtype: " << getDataTypeStr(ssm_state_dtype) << "\n"
-        << "conv_state_dtype: " << getDataTypeStr(conv_state_dtype);
+        << "conv_state_dtype: " << getDataTypeStr(conv_state_dtype) << "\n"
+        << "supports_history_state_reclaim: " << supports_history_state_reclaim << "\n"
+        << "replay_vector_gate: " << replay_vector_gate;
     return oss.str();
 }
 // HybridAttentionConfig
@@ -213,33 +235,20 @@ std::string HybridAttentionConfig::to_string() const {
 // HWKernelConfig
 std::string HWKernelConfig::to_string() const {
     std::ostringstream oss;
-    oss << "deep_gemm_num_sm: " << deep_gemm_num_sm << "\n"
-        << "arm_gemm_use_kai: " << arm_gemm_use_kai << "\n"
-        << "enable_multi_block_mode: " << enable_multi_block_mode << "\n"
-        << "ft_disable_custom_ar: " << ft_disable_custom_ar << "\n"
-        << "rocm_hipblaslt_config: " << rocm_hipblaslt_config << "\n"
-        << "use_swizzleA: " << use_swizzleA << "\n"
+    oss << "use_swizzleA: " << use_swizzleA << "\n"
         << "enable_cuda_graph: " << enable_cuda_graph << "\n"
+        << "enable_dynamic_decode_backend: " << enable_dynamic_decode_backend << "\n"
+        << "dyn_decode_gate_thresholds: " << dyn_decode_gate_thresholds.value_or("") << "\n"
         << "enable_cuda_graph_debug_mode: " << enable_cuda_graph_debug_mode << "\n"
         << "generation_prefill_cuda_graph_max_requests: " << generation_prefill_cuda_graph_max_requests << "\n"
         << "generation_prefill_capture_token_buckets size: " << generation_prefill_capture_token_buckets.size() << "\n"
-        << "enable_native_cuda_graph: " << enable_native_cuda_graph << "\n"
-        << "num_native_cuda_graph: " << num_native_cuda_graph << "\n"
         << "prefill_capture_seq_lens size: " << prefill_capture_seq_lens.size() << "\n"
         << "decode_capture_batch_sizes size: " << decode_capture_batch_sizes.size() << "\n"
+        << "enable_decode_cascade_attention: " << enable_decode_cascade_attention << "\n"
         << "disable_dpc_random: " << disable_dpc_random << "\n"
-        << "rocm_disable_custom_ag: " << rocm_disable_custom_ag;
-    return oss.str();
-}
-
-// DeviceResourceConfig
-std::string DeviceResourceConfig::to_string() const {
-    std::ostringstream oss;
-    oss << "overlap_math_sm_count: " << overlap_math_sm_count << "\n"
-        << "overlap_comm_type: " << overlap_comm_type << "\n"
-        << "m_split: " << m_split << "\n"
-        << "enable_comm_overlap: " << enable_comm_overlap << "\n"
-        << "enable_layer_micro_batch: " << enable_layer_micro_batch;
+        << "rocm_disable_custom_ag: " << rocm_disable_custom_ag << "\n"
+        << "enable_fuse_kernels: " << enable_fuse_kernels << ", glm5_cp_opt: " << glm5_cp_opt
+        << ", enable_glm5_cmp: " << enable_glm5_cmp;
     return oss.str();
 }
 
@@ -262,13 +271,6 @@ std::string MoeConfig::to_string() const {
     return oss.str();
 }
 
-// ModelSpecificConfig
-std::string ModelSpecificConfig::to_string() const {
-    std::ostringstream oss;
-    // Empty struct — no fields remaining.
-    return oss.str();
-}
-
 // SpeculativeExecutionConfig
 size_t SpeculativeExecutionConfig::speculativeReserveStep() const {
     if (type == SP_TYPE_NONE) {
@@ -277,8 +279,10 @@ size_t SpeculativeExecutionConfig::speculativeReserveStep() const {
     const int64_t gamma = gen_num_per_cycle;
     const int64_t limit = std::numeric_limits<int>::max();
     RTP_LLM_CHECK_WITH_INFO(gamma >= 0, "speculative gen_num_per_cycle must be non-negative: %ld", gamma);
-    if (type == SP_TYPE_DSPARK) {
-        RTP_LLM_CHECK_WITH_INFO(gamma <= limit / 3, "DSpARK gen_num_per_cycle is too large: %ld", gamma);
+    // Block-draft models (DSpARK/DFlash) can expose one extra accepted window
+    // before host bookkeeping catches up, then seed the next gamma-wide block.
+    if (isBlockDraftType(type)) {
+        RTP_LLM_CHECK_WITH_INFO(gamma <= limit / 3, "block draft gen_num_per_cycle is too large: %ld", gamma);
         return static_cast<size_t>(3 * gamma);
     }
     RTP_LLM_CHECK_WITH_INFO(gamma < limit, "gen_num_per_cycle is too large: %ld", gamma);
@@ -300,6 +304,8 @@ SpeculativeType SpeculativeExecutionConfig::from_string(const std::string& str) 
         return SP_TYPE_DETERMINISTIC;
     } else if (str == "dspark") {
         return SP_TYPE_DSPARK;
+    } else if (str == "dflash") {
+        return SP_TYPE_DFLASH;
     } else {
         return SP_TYPE_NONE;  // Default to NONE for unknown values
     }
@@ -321,6 +327,8 @@ std::string SpeculativeExecutionConfig::to_string(SpeculativeType type) {
             return "deterministic";
         case SP_TYPE_DSPARK:
             return "dspark";
+        case SP_TYPE_DFLASH:
+            return "dflash";
         default:
             return "none";
     }
@@ -330,12 +338,8 @@ std::string SpeculativeExecutionConfig::to_string() const {
     std::ostringstream oss;
     oss << "model_type: " << model_type << "\n"
         << "type: " << SpeculativeExecutionConfig::to_string(type) << "\n"
-        << "sp_min_token_match: " << sp_min_token_match << "\n"
-        << "sp_max_token_match: " << sp_max_token_match << "\n"
         << "tree_decode_config: " << tree_decode_config << "\n"
         << "gen_num_per_cycle: " << gen_num_per_cycle << "\n"
-        << "force_stream_sample: " << force_stream_sample << "\n"
-        << "force_score_context_attention: " << force_score_context_attention << "\n"
         << "quantization: " << quantization << "\n"
         << "checkpoint_path: " << checkpoint_path << "\n"
         << "sp_dspark_mask_token_id: " << sp_dspark_mask_token_id << ", "
@@ -369,8 +373,6 @@ std::string VitConfig::to_string() const {
 std::string CacheStoreConfig::to_string() const {
     std::ostringstream oss;
     oss << "cache_store_rdma_mode: " << cache_store_rdma_mode << "\n"
-        << "wrr_available_ratio: " << wrr_available_ratio << "\n"
-        << "rank_factor: " << rank_factor << "\n"
         << "thread_count: " << thread_count << "\n"
         << "rdma_connect_timeout_ms: " << rdma_connect_timeout_ms << "\n"
         << "rdma_qp_count_per_connection: " << rdma_qp_count_per_connection << "\n"
@@ -379,23 +381,29 @@ std::string CacheStoreConfig::to_string() const {
         << "messager_io_thread_count: " << messager_io_thread_count << "\n"
         << "messager_worker_thread_count: " << messager_worker_thread_count << "\n"
         << "rdma_max_block_pairs_per_connection: " << rdma_max_block_pairs_per_connection << "\n"
-        << "rdma_transfer_wait_timeout_ms: " << rdma_transfer_wait_timeout_ms << "\n"
-        << "p2p_read_steal_before_deadline_ms: " << p2p_read_steal_before_deadline_ms << "\n"
-        << "p2p_read_return_before_deadline_ms: " << p2p_read_return_before_deadline_ms << "\n"
         << "p2p_transfer_not_done_resource_hold_ms: " << p2p_transfer_not_done_resource_hold_ms << "\n"
-        << "p2p_resource_store_timeout_check_interval_ms: " << p2p_resource_store_timeout_check_interval_ms << "\n"
-        << "p2p_layer_cache_buffer_store_timeout_ms: " << p2p_layer_cache_buffer_store_timeout_ms << "\n"
+        << "p2p_lease_query_timeout_ms: " << p2p_lease_query_timeout_ms << "\n"
         << "p2p_cancel_broadcast_timeout_ms: " << p2p_cancel_broadcast_timeout_ms << "\n"
+        << "p2p_cancelled_keys_ttl_ms: " << p2p_cancelled_keys_ttl_ms << "\n"
         << "cache_store_tcp_anet_rpc_thread_num: " << cache_store_tcp_anet_rpc_thread_num << "\n"
-        << "cache_store_tcp_anet_rpc_queue_num: " << cache_store_tcp_anet_rpc_queue_num << "\n";
+        << "cache_store_tcp_anet_rpc_queue_num: " << cache_store_tcp_anet_rpc_queue_num << "\n"
+        << "cache_store_tcp_worker_queue_size: " << cache_store_tcp_worker_queue_size << "\n"
+        << "rdma_transfer_worker_thread_count: " << rdma_transfer_worker_thread_count << "\n"
+        << "rdma_transfer_worker_queue_size: " << rdma_transfer_worker_queue_size << "\n"
+        << "p2p_rdma_enable_h2d_copy: " << p2p_rdma_enable_h2d_copy << "\n"
+        << "p2p_rdma_staging_total_bytes: " << p2p_rdma_staging_total_bytes << "\n"
+        << "p2p_prefill_sender_thread_count: " << p2p_prefill_sender_thread_count << "\n"
+        << "p2p_prefill_sender_queue_size: " << p2p_prefill_sender_queue_size << "\n"
+        << "p2p_writeback_enable: " << p2p_writeback_enable << "\n"
+        << "p2p_writeback_require_device_prefix: " << p2p_writeback_require_device_prefix << "\n"
+        << "p2p_writeback_max_kv_ratio: " << p2p_writeback_max_kv_ratio << "\n";
     return oss.str();
 }
 
 // MiscellaneousConfig
 std::string MiscellaneousConfig::to_string() const {
     std::ostringstream oss;
-    oss << "disable_pdl: " << disable_pdl << "\n"
-        << "aux_string: " << aux_string << "\n";
+    oss << "aux_string: " << aux_string << "\n";
     return oss.str();
 }
 
@@ -424,7 +432,9 @@ std::string FIFOSchedulerConfig::to_string() const {
         << "max_batch_tokens_size: " << max_batch_tokens_size << "\n"
         << "pdfusion_scheduler_mode: " << pdfusion_scheduler_mode << "\n"
         << "decode_prefill_ratio: " << decode_prefill_ratio << "\n"
+        << "max_batch_kv_len: " << max_batch_kv_len << "\n"
         << "cp_force_single_prefill: " << cp_force_single_prefill << "\n"
+        << "force_single_prefill: " << force_single_prefill << "\n"
         << "max_inited_kv_cache_streams: " << max_inited_kv_cache_streams << "\n"
         << "max_batch_tokens_without_cache: " << max_batch_tokens_without_cache << "\n"
         << "prefill_chunk_size: " << prefill_chunk_size;
@@ -454,6 +464,7 @@ std::string RuntimeConfig::to_string() const {
         << "warm_up: " << warm_up << "\n"
         << "warm_up_with_loss: " << warm_up_with_loss << "\n"
         << "model_warm_up: " << model_warm_up << "\n"
+        << "enable_linear_replay: " << enable_linear_replay << "\n"
         << "output_dispatcher_worker_count: " << output_dispatcher_worker_count << "\n"
         << "use_batch_decode_scheduler: " << use_batch_decode_scheduler << "\n"
         << "batch_decode_scheduler_config: {\n"
@@ -578,7 +589,6 @@ DashScGrpcConfig::DashScGrpcConfig(const std::string& json_str) {
 std::string DashScGrpcConfig::to_string() const {
     std::ostringstream oss;
     append_grpc_maps_to_stream(oss, *this);
-    oss << "max_server_workers: " << max_server_workers << "\n";
     return oss.str();
 }
 
@@ -588,22 +598,7 @@ void DashScGrpcConfig::from_json(const std::string& json_str) {
     }
     client_config.clear();
     server_config.clear();
-    max_server_workers = 4;
     parse_grpc_client_server_maps_json(json_str, client_config, server_config);
-    int mw             = parse_optional_root_int_json(json_str, "max_server_workers", 4);
-    max_server_workers = mw > 0 ? mw : 4;
-}
-
-// FfnDisAggregateConfig
-std::string FfnDisAggregateConfig::to_string() const {
-    std::ostringstream oss;
-    oss << "enable_ffn_disaggregate: " << enable_ffn_disaggregate << "\n";
-    if (enable_ffn_disaggregate) {
-        oss << "attention_tp_size: " << attention_tp_size << " attention_dp_size: " << attention_dp_size << "\n"
-            << "ffn_tp_size: " << ffn_tp_size << " ffn_dp_size: " << ffn_dp_size << "\n"
-            << "is_ffn_rank: " << is_ffn_rank;
-    }
-    return oss.str();
 }
 
 // PDSepConfig
@@ -618,19 +613,10 @@ std::string PDSepConfig::to_string() const {
         << "remote_rpc_server_port: " << remote_rpc_server_port << "\n"
         << "prefill_retry_times: " << prefill_retry_times << "\n"
         << "prefill_retry_timeout_ms: " << prefill_retry_timeout_ms << "\n"
-        << "prefill_max_wait_timeout_ms: " << prefill_max_wait_timeout_ms << "\n"
-        << "decode_retry_times: " << decode_retry_times << "\n"
-        << "decode_retry_timeout_ms: " << decode_retry_timeout_ms << "\n"
-        << "decode_retry_interval_ms: " << decode_retry_interval_ms << "\n"
-        << "decode_polling_kv_cache_step_ms: " << decode_polling_kv_cache_step_ms << "\n"
-        << "decode_polling_call_prefill_ms: " << decode_polling_call_prefill_ms << "\n"
-        << "rdma_connect_retry_times: " << rdma_connect_retry_times << "\n"
         << "load_cache_timeout_ms: " << load_cache_timeout_ms << "\n"
         << "max_rpc_timeout_ms: " << max_rpc_timeout_ms << "\n"
         << "worker_port_offset: " << worker_port_offset << "\n"
-        << "decode_entrance: " << decode_entrance << "\n"
-        << "prefill_prepare_resource_pool_size: " << prefill_prepare_resource_pool_size << "\n"
-        << "prefill_stop_stream_wait_timeout_ms: " << prefill_stop_stream_wait_timeout_ms;
+        << "decode_linear_tail_only: " << decode_linear_tail_only << "\n";
     return oss.str();
 }
 

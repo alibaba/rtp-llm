@@ -12,6 +12,8 @@ __all__: list[str] = [
     "CacheGroupType",
     "CacheStoreWriter",
     "LayerKVCache",
+    "LinearReplayInputs",
+    "LinearReplayLayerCache",
     "KVCache",
     "ParamsBase",
     "PyAttentionInputs",
@@ -25,7 +27,6 @@ __all__: list[str] = [
     "PyPrefillCudaGaphCopyParams",
     "TypeMeta",
     "get_device_id",
-    "preprocess_gemm_weight_by_key",
     "preprocess_weight_scale",
     "get_scalar_type",
     "get_typemeta",
@@ -120,6 +121,24 @@ class CacheGroupType:
     @property
     def value(self) -> int: ...
 
+class LinearReplayInputs:
+    def __init__(self) -> None: ...
+    slot_ids: torch.Tensor
+    active_block_ids: torch.Tensor
+    prev_accept_lengths: torch.Tensor
+    history_valid_lengths: torch.Tensor
+    history_log_banks: torch.Tensor
+    init_kinds: torch.Tensor
+    state_read_block_ids: torch.Tensor
+    anchor_processed_lengths: torch.Tensor
+
+class LinearReplayLayerCache:
+    def __init__(self) -> None: ...
+    k: torch.Tensor
+    u: torch.Tensor
+    g: torch.Tensor
+    conv_inputs: torch.Tensor
+
 class LayerKVCache:
     """Per-layer KV cache view. Returned by KVCache.get_layer_cache()."""
 
@@ -150,10 +169,15 @@ class LayerKVCache:
 
     @kv_scale_base.setter
     def kv_scale_base(self, arg0: torch.Tensor) -> None: ...
+    linear_replay: LinearReplayLayerCache | None
+    @property
+    def group_id(self) -> int:
+        """Physical cache group index, or -1 for a standalone view."""
+
     @property
     def layer_id(self) -> int:
         """
-        Global layer id
+        Model-local (stage-local) layer id
         """
 
     @property
@@ -238,6 +262,9 @@ class PyAttentionInputs:
     is_prefill: bool
     is_s_padded: bool
     is_target_verify: bool
+    is_draft_extend: bool
+    mtp_indexer_seed_rows: torch.Tensor
+    linear_replay: LinearReplayInputs | None
     padding_offset: torch.Tensor
     prefill_cuda_graph_copy_params: PyPrefillCudaGaphCopyParams | None
     prefix_lengths: torch.Tensor
@@ -388,6 +415,11 @@ class PyModelInputs:
     @multimodal_inputs.setter
     def multimodal_inputs(self, arg0: PyMultimodalInputs) -> None: ...
 
+    @property
+    def pp_intermediates(self) -> dict[str, torch.Tensor]: ...
+    @pp_intermediates.setter
+    def pp_intermediates(self, arg0: dict[str, torch.Tensor]) -> None: ...
+
 class PyModelOutputs:
     @typing.overload
     def __init__(self) -> None:
@@ -429,6 +461,11 @@ class PyModelOutputs:
     @mtp_target_hidden_states.setter
     def mtp_target_hidden_states(self, arg0: torch.Tensor | None) -> None: ...
 
+    @property
+    def pp_intermediates(self) -> dict[str, torch.Tensor]: ...
+    @pp_intermediates.setter
+    def pp_intermediates(self, arg0: dict[str, torch.Tensor]) -> None: ...
+
 class PyMultimodalInputs:
     mm_features_spans: torch.Tensor
     def __init__(self) -> None: ...
@@ -468,7 +505,6 @@ class TypeMeta:
     def __init__(self) -> None: ...
 
 def get_device_id() -> int: ...
-def preprocess_gemm_weight_by_key(key: str, weight: torch.Tensor, user_arm_gemm_use_kai: bool) -> torch.Tensor: ...
 def preprocess_weight_scale(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor: ...
 def get_scalar_type(arg0: TypeMeta) -> torch.dtype:
     """
@@ -482,12 +518,15 @@ def get_typemeta(arg0: torch.Tensor) -> TypeMeta:
 
 def init_exec_ctx(
     device_id: int,
-    trace_memory: bool,
-    enable_comm_overlap: bool,
-    mla_ops_type: int,
 ) -> None: ...
 
-def register_comm_ops(broadcast_fn: typing.Callable, allreduce_fn: typing.Callable, allgather_fn: typing.Callable) -> None:
+def register_comm_ops(
+    broadcast_fn: typing.Callable,
+    allreduce_fn: typing.Callable,
+    allgather_fn: typing.Callable,
+    isend_fn: typing.Callable[[torch.Tensor, int, str], typing.Any],
+    irecv_fn: typing.Callable[[torch.Tensor, int, str], typing.Any],
+) -> None:
     """
     Register Python callbacks for C++ communication ops.
     """

@@ -7,6 +7,7 @@
 #include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/CacheTopology.h"
 #include "rtp_llm/cpp/cache/MHAKVCacheSpec.h"
+#include "rtp_llm/cpp/cache/LinearKVCacheSpec.h"
 
 namespace rtp_llm {
 namespace {
@@ -65,6 +66,53 @@ TEST(CacheTopologyTest, SpecConstructorValidatesGeometryAndHeadCount) {
     EXPECT_ANY_THROW(MHAKVCacheSpec("full", 8, 2, 0));
 }
 
+TEST(CacheTopologyTest, ResolvesLinearTransferFromLocalGeometryAndPreservesItOnClone) {
+    ParallelismConfig parallelism;
+    parallelism.tp_size = 2;
+    LinearAttentionConfig linear;
+    linear.linear_num_key_heads   = 4;
+    linear.linear_num_value_heads = 8;
+    linear.linear_key_head_dim    = 16;
+    linear.linear_value_head_dim  = 16;
+    linear.linear_conv_kernel_dim = 4;
+    linear.ssm_state_dtype        = DataType::TYPE_FP32;
+    linear.conv_state_dtype       = DataType::TYPE_BF16;
+    SpecBuildContext context;
+    context.parallelism_config      = &parallelism;
+    context.linear_attention_config = &linear;
+    KVCacheSpecDesc desc;
+    desc.tag              = "arbitrary_state_tag";
+    desc.cache_type       = KVCacheSpecType::LinearAttention;
+    desc.dtype            = DataType::TYPE_BF16;
+    desc.tp_transfer_mode = TpCacheTransferMode::LINEAR_QKV;
+    const auto  spec      = SpecBuilder::build(desc, context);
+    const auto& layout    = spec->tp_transfer;
+    EXPECT_EQ(layout.key_heads, 2u);
+    EXPECT_EQ(layout.value_heads, 4u);
+    EXPECT_EQ(layout.q_row_bytes, 64u);
+    EXPECT_EQ(layout.k_row_bytes, 64u);
+    EXPECT_EQ(layout.v_row_bytes, 128u);
+    EXPECT_EQ(layout.history_rows, 3u);
+    EXPECT_EQ(spec->k_block_size_bytes(), 4096u);
+    EXPECT_EQ(spec->v_block_size_bytes(), 768u);
+    auto plan = layout.plan(spec->k_block_size_bytes(), spec->v_block_size_bytes(), 4, {2, 2, 1, 1}, 1);
+    plan.validateSlices();
+    EXPECT_EQ(plan.source_bytes, 2432u);
+    EXPECT_EQ(plan.destination_bytes, 4864u);
+    const auto clone = spec->clone();
+    EXPECT_EQ(clone->tp_transfer.mode, TpCacheTransferMode::LINEAR_QKV);
+    EXPECT_EQ(clone->fingerprint(), spec->fingerprint());
+    clone->tp_transfer.mode = TpCacheTransferMode::LEGACY;
+    EXPECT_NE(clone->fingerprint(), spec->fingerprint());
+    desc.tp_transfer_mode = TpCacheTransferMode::LEGACY;
+    const auto legacy     = SpecBuilder::build(desc, context);
+    EXPECT_EQ(legacy->tp_transfer.q_row_bytes, 0u);
+    desc.tp_transfer_mode = TpCacheTransferMode::MHA_HEADS;
+    EXPECT_ANY_THROW(SpecBuilder::build(desc, context));
+    desc.tp_transfer_mode = TpCacheTransferMode::REPLICATED;
+    EXPECT_ANY_THROW(SpecBuilder::build(desc, context));
+}
+
 TEST(CacheTopologyTest, MaximumKernelExpansionDoesNotDependOnGroupOrder) {
     auto full     = makeGroup("full");
     auto swa      = makeGroup("swa", CacheGroupType::SWA);
@@ -100,14 +148,16 @@ TEST(CacheTopologyTest, GroupPropertiesAndLayerMembershipUseCanonicalIdentity) {
     EXPECT_EQ(&topology->groupForLayer(0, "linear"), &topology->group("linear"));
 }
 
-TEST(CacheTopologyTest, TagIdentityDoesNotDependOnNumericGroupOrder) {
+TEST(CacheTopologyTest, GroupOrderIsCanonicalRegardlessOfConstructionOrder) {
     auto first    = CacheTopology::create({makeGroup("full"), makeGroup("linear", CacheGroupType::LINEAR)},
                                           {{0, {"full", "linear"}}});
     auto reversed = CacheTopology::create({makeGroup("linear", CacheGroupType::LINEAR), makeGroup("full")},
                                           {{0, {"full", "linear"}}});
 
     EXPECT_EQ(first->groupTags(), (std::vector<std::string>{"full", "linear"}));
-    EXPECT_EQ(reversed->groupTags(), (std::vector<std::string>{"linear", "full"}));
+    EXPECT_EQ(reversed->groupTags(), first->groupTags());
+    EXPECT_EQ(reversed->groupIdForTag("full"), 0u);
+    EXPECT_EQ(reversed->groupIdForTag("linear"), 1u);
     EXPECT_ANY_THROW(first->group("missing"));
     EXPECT_EQ(first->group("full").policy.group_type, reversed->group("full").policy.group_type);
     EXPECT_EQ(first->group("linear").policy.group_type, reversed->group("linear").policy.group_type);
@@ -175,16 +225,38 @@ TEST(CacheTopologyTest, M3ProDSpARKWindowRequiresSlidingWindowPolicy) {
     EXPECT_EQ(target.topologyPtr(), original);
 }
 
-TEST(CacheTopologyTest, GroupTagsKeepConstructionOrderAndStableStorage) {
-    auto        topology = CacheTopology::create({makeGroup("zeta"), makeGroup("alpha")}, {{0, {"alpha", "zeta"}}});
+TEST(CacheTopologyTest, GroupTagsUseCanonicalOrderAndStableStorage) {
+    auto        topology = CacheTopology::create({makeGroup("zeta"), makeGroup("alpha")}, {{0, {"zeta", "alpha"}}});
     const auto& tags     = topology->groupTags();
-    EXPECT_EQ(tags, (std::vector<std::string>{"zeta", "alpha"}));
+    EXPECT_EQ(tags, (std::vector<std::string>{"alpha", "zeta"}));
+    EXPECT_EQ(topology->layer(0).group_tags, (std::vector<std::string>{"zeta", "alpha"}));
     EXPECT_EQ(&tags, &topology->groupTags());
     EXPECT_EQ(tags.data(), topology->groupTags().data());
     for (size_t row = 0; row < tags.size(); ++row) {
         EXPECT_EQ(tags[row], topology->groups()[row].tag);
     }
     EXPECT_ANY_THROW(CacheTopology::create({makeGroup("alpha"), makeGroup("alpha")}, {{0, {"alpha"}}}));
+}
+
+TEST(CacheTopologyTest, GroupedSpecsKeepGeometryPoliciesAndMembershipWithCanonicalTags) {
+    const auto  zeta  = makeLayoutGroup("zeta", 2);
+    const auto  alpha = makeLayoutGroup("alpha", 3);
+    CacheConfig config;
+    config.layer_num = 2;
+    config.fromGroupedSpecs({zeta.spec->clone(), alpha.spec->clone()},
+                            {{1}, {0}},
+                            {CacheGroupType::SWA, CacheGroupType::FULL},
+                            {"zeta", "alpha"});
+
+    EXPECT_EQ(config.groupTags(), (std::vector<std::string>{"alpha", "zeta"}));
+    EXPECT_EQ(config.topology().groupIdForTag("alpha"), 0u);
+    EXPECT_EQ(config.topology().groupIdForTag("zeta"), 1u);
+    EXPECT_EQ(config.group("alpha").policy.group_type, CacheGroupType::FULL);
+    EXPECT_EQ(config.group("zeta").policy.group_type, CacheGroupType::SWA);
+    EXPECT_EQ(config.group("alpha").kvBlockStrideBytes(), alpha.kvBlockStrideBytes());
+    EXPECT_EQ(config.group("zeta").kvBlockStrideBytes(), zeta.kvBlockStrideBytes());
+    EXPECT_EQ(config.groupForLayer(0, "alpha").tag, "alpha");
+    EXPECT_EQ(config.groupForLayer(1, "zeta").tag, "zeta");
 }
 
 TEST(CacheTopologyTest, TaggedLayoutPreservesOrderAndRetainedTopology) {
@@ -197,16 +269,16 @@ TEST(CacheTopologyTest, TaggedLayoutPreservesOrderAndRetainedTopology) {
     const auto& retained_tags = retained->groupTags();
     EXPECT_EQ(&config.groupTags(), &retained_tags);
 
-    config.setGroupBlockLayout({"alpha", "zeta"},
-                               {23, 31},
-                               {second.kvBlockStrideBytes(), first.kvBlockStrideBytes()},
-                               {second.kvScaleStrideBytes(), first.kvScaleStrideBytes()});
-    EXPECT_EQ(config.groupTags(), (std::vector<std::string>{"zeta", "alpha"}));
+    config.setGroupBlockLayout({"zeta", "alpha"},
+                               {31, 23},
+                               {first.kvBlockStrideBytes(), second.kvBlockStrideBytes()},
+                               {first.kvScaleStrideBytes(), second.kvScaleStrideBytes()});
+    EXPECT_EQ(config.groupTags(), (std::vector<std::string>{"alpha", "zeta"}));
     EXPECT_EQ(config.group("alpha").block_num, 23u);
     EXPECT_EQ(config.group("zeta").block_num, 31u);
     EXPECT_EQ(config.group("alpha").kvBlockStrideBytes(), second.kvBlockStrideBytes());
     EXPECT_EQ(retained->group("alpha").block_num, 16u);
-    EXPECT_EQ(retained_tags, (std::vector<std::string>{"zeta", "alpha"}));
+    EXPECT_EQ(retained_tags, (std::vector<std::string>{"alpha", "zeta"}));
     EXPECT_EQ(&retained_tags, &retained->groupTags());
     EXPECT_NE(config.topologyPtr(), retained);
 }
@@ -266,6 +338,63 @@ TEST(CacheTopologyTest, DerivesReverseMembershipFromLayers) {
     EXPECT_ANY_THROW(CacheTopology::create({makeGroup("full")}, {{0, {"missing"}}}));
     EXPECT_ANY_THROW(CacheTopology::create({makeGroup("full")}, {{0, {"full", "full"}}}));
     EXPECT_ANY_THROW(CacheTopology::create({makeGroup("full"), makeGroup("full")}, {{0, {"full"}}}));
+}
+
+TEST(CacheTopologyTest, ActiveModelTopologyWithoutDraftPreservesAllocation) {
+    CacheConfig config;
+    config.layer_num = 2;
+    config.setTopology({makeGroup("full")}, {{0, {"full"}}, {1, {"full"}}});
+    EXPECT_EQ(config.activeModelTopologyPtr(), config.topologyPtr());
+}
+
+TEST(CacheTopologyTest, ActiveModelTopologyExcludesUnusedMtpModules) {
+    CacheConfig config;
+    config.layer_num          = 2;
+    auto full_group           = makeGroup("full");
+    auto swa_group            = makeGroup("swa", CacheGroupType::SWA);
+    swa_group.policy.cp_slice = CpBlockSliceMode::EQUAL_BYTES;
+    config.setTopology({full_group, swa_group},
+                       {{0, {"full", "swa"}}, {1, {"full", "swa"}}, {2, {"swa"}}, {3, {"swa"}}, {4, {"swa"}}});
+    for (size_t module_index = 0; module_index < 3; ++module_index) {
+        auto module_config       = std::make_shared<CacheConfig>();
+        module_config->layer_num = 1;
+        config.mtp_sub_configs.push_back(std::move(module_config));
+    }
+
+    const auto active = config.activeModelTopologyPtr();
+    ASSERT_EQ(active->layers().size(), 3u);
+    EXPECT_EQ(active->layerIdsForGroup("full"), (std::vector<int>{0, 1}));
+    EXPECT_EQ(active->layerIdsForGroup("swa"), (std::vector<int>{0, 1, 2}));
+    EXPECT_EQ(active->groupTags(), config.topology().groupTags());
+    EXPECT_EQ(active->group("swa").spec, config.group("swa").spec);
+    EXPECT_EQ(active->group("swa").kvBlockStrideBytes(), config.group("swa").kvBlockStrideBytes());
+    EXPECT_EQ(active->group("swa").policy.cp_slice, CpBlockSliceMode::EQUAL_BYTES);
+    EXPECT_EQ(active->groupForLayer(2, "swa").tag, "swa");
+    EXPECT_EQ(config.topology().layers().size(), 5u);
+    EXPECT_EQ(config.topology().layerIdsForGroup("swa"), (std::vector<int>{0, 1, 2, 3, 4}));
+}
+
+TEST(CacheTopologyTest, ActiveModelTopologyPreservesMultiLayerDraftModule) {
+    CacheConfig config;
+    config.layer_num = 2;
+    config.setTopology({makeGroup("full")},
+                       {{0, {"full"}}, {1, {"full"}}, {2, {"full"}}, {3, {"full"}}, {4, {"full"}}});
+    auto module_config       = std::make_shared<CacheConfig>();
+    module_config->layer_num = 3;
+    config.mtp_sub_configs.push_back(std::move(module_config));
+    EXPECT_EQ(config.activeModelTopologyPtr(), config.topologyPtr());
+}
+
+TEST(CacheTopologyTest, ActiveModelTopologyRejectsInvalidDraftConfig) {
+    CacheConfig config;
+    config.layer_num = 1;
+    config.setTopology({makeGroup("full")}, {{0, {"full"}}});
+    config.mtp_sub_configs.push_back(nullptr);
+    EXPECT_ANY_THROW(config.activeModelTopologyPtr());
+    config.mtp_sub_configs.front() = std::make_shared<CacheConfig>();
+    EXPECT_ANY_THROW(config.activeModelTopologyPtr());
+    config.mtp_sub_configs.front()->layer_num = 1;
+    EXPECT_ANY_THROW(config.activeModelTopologyPtr());
 }
 
 }  // namespace

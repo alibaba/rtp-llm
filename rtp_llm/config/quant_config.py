@@ -8,6 +8,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
+QWEN4_FP8_NVFP4_RECIPE = "qwen4_fp8_nvfp4"
+
 
 def _validate_compressed_targets(group_name: str, group_config: Dict[str, Any]) -> None:
     targets = group_config.get("targets")
@@ -236,9 +238,7 @@ class QuantizationConfig(ABC):
                 group_size = weight_block[0]
                 quant_method = Fp8BlockWiseQuantConfig.get_method()
         if quant_method == "compressed-tensors":
-            group_name, group_config = _pick_config_group(
-                quant_config["config_groups"]
-            )
+            group_name, group_config = _pick_config_group(quant_config["config_groups"])
             weights_config = group_config["weights"]
             # Absent or explicitly null when the checkpoint quantizes weights
             # only. Legacy FP8 per-channel checkpoints accept that shape, while
@@ -248,11 +248,7 @@ class QuantizationConfig(ABC):
             weight_type = weights_config.get("type")
             weight_strategy = weights_config.get("strategy")
             weight_dynamic = weights_config.get("dynamic", False)
-            if (
-                weight_type == "float"
-                and bits == 8
-                and weight_strategy == "channel"
-            ):
+            if weight_type == "float" and bits == 8 and weight_strategy == "channel":
                 if activation_config is None:
                     logging.getLogger(__name__).warning(
                         "compressed-tensors group %s has no input_activations; "
@@ -311,17 +307,11 @@ class QuantizationConfig(ABC):
                         "ignore_patterns": ignore_patterns,
                     }
                 )
-            elif (
-                weight_type == "int"
-                and bits == 4
-                and weight_strategy == "group"
-            ):
+            elif weight_type == "int" and bits == 4 and weight_strategy == "group":
                 # Kimi-K2.5 routed-expert MoE: int4 g32 symmetric, dyn fp8 act.
                 group_size = int(weights_config.get("group_size", 32))
                 ignore_patterns = quant_config.get("ignore", [])
-                quant_method = (
-                    CompressedW4A8Int4PerChannelQuantConfig.get_method()
-                )
+                quant_method = CompressedW4A8Int4PerChannelQuantConfig.get_method()
                 return CompressedW4A8Int4PerChannelQuantConfig.from_config(
                     {
                         "bits": bits,
@@ -395,6 +385,7 @@ class QuantizationConfig(ABC):
                             "is_quanted": True,
                             "mixed_attention": mixed_attention,
                             "exclude_modules": exclude_modules,
+                            "scale_fmt": quant_config.get("scale_fmt", None),
                         }
                     )
             else:
@@ -423,18 +414,19 @@ class QuantizationConfig(ABC):
                         "is_quanted": True,
                         "mixed_attention": mixed_attention,
                         "exclude_modules": exclude_modules,
+                        "scale_fmt": quant_config.get("scale_fmt", None),
                     }
                 )
 
-
-        result = cls.from_config(
-            {
-                "bits": bits,
-                "method": quant_method,
-                "group_size": group_size,
-                "is_quanted": True,
-            }
-        )
+        normalized_config = {
+            "bits": bits,
+            "method": quant_method,
+            "group_size": group_size,
+            "is_quanted": True,
+        }
+        if quant_config.get("scale_fmt") is not None:
+            normalized_config["scale_fmt"] = quant_config["scale_fmt"]
+        result = cls.from_config(normalized_config)
         if quant_config and "exclude" in quant_config:
             result.exclude_modules = set(quant_config["exclude"])
         return result
@@ -551,6 +543,7 @@ class Fp8BlockWiseQuantConfig(QuantizationConfig):
         **kwargs: Any,
     ):
         super().__init__(bits=bits, group_size=group_size, is_quanted=is_quanted)
+        self.scale_fmt = kwargs.get("scale_fmt", None)
 
     @classmethod
     def get_method(cls) -> str:
@@ -678,7 +671,11 @@ class Fp8PerChannelCompressedQuantConfig(CompressedTensorsQuantConfig):
 
 class QuarkQuantConfig(QuantizationConfig):
     def __init__(
-        self, bits: int = 0, group_size: int = 0, is_quanted: bool = False, **kwargs: Any
+        self,
+        bits: int = 0,
+        group_size: int = 0,
+        is_quanted: bool = False,
+        **kwargs: Any,
     ):
         super().__init__(bits=bits, group_size=group_size, is_quanted=is_quanted)
 
@@ -722,6 +719,7 @@ class Fp8PerChannelQuarkQuantConfig(QuarkQuantConfig):
     @classmethod
     def _from_config(cls, config: Dict[str, Any]) -> "QuantizationConfig":
         return Fp8PerChannelQuarkQuantConfig(**config)
+
 
 class MXFp4QuarkQuantConfig(QuarkQuantConfig):
     def __init__(
@@ -874,11 +872,54 @@ class GPTQConfig(QuantizationConfig):
 
 
 class ModelOptFp4Config(QuantizationConfig):
-    """Config class for FP4."""
+    """Config class for FP4.
+
+    ``hybrid_attn_quant_method`` (default ``None``) lets the user request a
+    secondary quantization scheme for the *non-MoE* atomic weights (attention,
+    norms, etc.) while MoE w1/w2 still go through NVFP4 online quantization.
+    Supported values:
+      - ``None``                : default, non-MoE weights stay in compute dtype
+      - ``"FP8_PER_BLOCK"``     : online FP8 per-block (group_size=128) for
+                                  attention/non-MoE weights, like
+                                  ``--quantization FP8_PER_BLOCK``
+    """
+
+    SUPPORTED_HYBRID_ATTN_METHODS = ("FP8_PER_BLOCK",)
 
     def __init__(self, bits: int, group_size: int, is_quanted: bool, **kwargs: Any):
         super().__init__(bits=bits, group_size=group_size, is_quanted=is_quanted)
-        self.mixed_attention = kwargs.get('mixed_attention', False)
+        self.model_recipe = kwargs.get("model_recipe", None)
+        self.dense_storage = kwargs.get("dense_storage", "fp8")
+        self.mtp_dense_storage = kwargs.get("mtp_dense_storage", "inherit")
+        qwen4_recipe = self.model_recipe == QWEN4_FP8_NVFP4_RECIPE
+        if self.model_recipe is not None and not qwen4_recipe:
+            raise ValueError(f"Unsupported modelopt_fp4 recipe: {self.model_recipe}")
+        self.supported_model_types = (
+            ("qwen4_exp", "qwen4_exp_mtp") if qwen4_recipe else None
+        )
+        self.mixed_attention = kwargs.get("mixed_attention", False)
+        self.activation_amax = kwargs.get(
+            "activation_amax", 32.0 if qwen4_recipe else None
+        )
+        self.online_cache_dir = kwargs.get("online_cache_dir", None)
+        self.source_fp8_block_size = kwargs.get(
+            "source_fp8_block_size", 128 if qwen4_recipe else None
+        )
+        self.require_contiguous_experts = kwargs.get(
+            "require_contiguous_experts", qwen4_recipe
+        )
+        self.scale_fmt = kwargs.get("scale_fmt", None)
+        hybrid_attn_quant_method = kwargs.get("hybrid_attn_quant_method", None)
+        if hybrid_attn_quant_method is not None:
+            method_norm = str(hybrid_attn_quant_method).upper()
+            if method_norm not in self.SUPPORTED_HYBRID_ATTN_METHODS:
+                raise ValueError(
+                    f"hybrid_attn_quant_method={hybrid_attn_quant_method} is not "
+                    f"supported. Supported: {self.SUPPORTED_HYBRID_ATTN_METHODS}"
+                )
+            self.hybrid_attn_quant_method = method_norm
+        else:
+            self.hybrid_attn_quant_method = None
         self.exclude_modules = set(kwargs.get("exclude_modules", []))
 
     @classmethod
@@ -994,7 +1035,7 @@ class CompressedW4A8Int4PerChannelQuantConfig(QuantizationConfig):
 
 
 class CompressedW8A8Int8PerChannelQuantConfig(QuantizationConfig):
-    """Pre-quantized compressed-tensors W8A8 INT8 configuration.
+    """Compressed-tensors W8A8 INT8 configuration.
 
     Weights are static symmetric INT8 per output channel and activations are
     dynamically quantized to symmetric INT8 per token.
@@ -1006,6 +1047,7 @@ class CompressedW8A8Int8PerChannelQuantConfig(QuantizationConfig):
         group_size: int = 0,
         is_quanted: bool = True,
         ignore_patterns: Optional[Sequence[str]] = None,
+        load_chunk_rows: int = 1024,
     ):
         assert (
             bits == 8 and group_size == 0
@@ -1014,6 +1056,7 @@ class CompressedW8A8Int8PerChannelQuantConfig(QuantizationConfig):
         # Every parameter is named and there is no kwargs sink, so a misspelled
         # key raises instead of silently leaving the exclude set empty.
         self._ignore_patterns: List[str] = list(ignore_patterns or [])
+        self.load_chunk_rows = load_chunk_rows
         # WeightModule support checks use exclude_modules for checkpoint paths and
         # {i}-templated model weight definitions. Concrete layer entries are
         # allowed here because compressed-tensors checkpoints also list ignored
@@ -1022,11 +1065,22 @@ class CompressedW8A8Int8PerChannelQuantConfig(QuantizationConfig):
         # fast when it intersects a quantizable template.
         self.exclude_modules = set(self._ignore_patterns)
 
+    @property
+    def load_chunk_rows(self) -> int:
+        return self._load_chunk_rows
+
+    @load_chunk_rows.setter
+    def load_chunk_rows(self, value: int) -> None:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(
+                f"load_chunk_rows must be a positive integer, got {value!r}"
+            )
+        self._load_chunk_rows = value
+
     @classmethod
     def get_method(cls) -> str:
-        # Not registered in preset_quant_config: this scheme is recognised from
-        # the checkpoint's own quantization_config, not selected by hand through
-        # --quantization.
+        # Keep the runtime identifier shared by checkpoint and load-time
+        # weights. W8A8_INT8_PER_CHANNEL is the user-facing online alias.
         return "W8A8_INT8_PER_CHANNEL_COMPRESSED"
 
     @classmethod
@@ -1056,6 +1110,7 @@ class CompressedW8A8Int8PerChannelQuantConfig(QuantizationConfig):
             "group_size",
             "is_quanted",
             "ignore_patterns",
+            "load_chunk_rows",
         }
         unknown_keys = set(config) - allowed_keys
         if unknown_keys:
@@ -1067,6 +1122,7 @@ class CompressedW8A8Int8PerChannelQuantConfig(QuantizationConfig):
             group_size=config.get("group_size", 0),
             is_quanted=config.get("is_quanted", True),
             ignore_patterns=config.get("ignore_patterns"),
+            load_chunk_rows=config.get("load_chunk_rows", 1024),
         )
 
 
@@ -1087,15 +1143,31 @@ DEFAULT_QUARK_MXFP4_QUANT_CONFIG = MXFp4QuarkQuantConfig(
 DEFAULT_MODELOPT_FP4_QUANT_CONFIG = ModelOptFp4Config(
     bits=4, group_size=16, is_quanted=False
 )
+DEFAULT_MODELOPT_FP4_HYBRID_FP8_PER_BLOCK_QUANT_CONFIG = ModelOptFp4Config(
+    bits=4,
+    group_size=16,
+    is_quanted=False,
+    hybrid_attn_quant_method="FP8_PER_BLOCK",
+)
 
 DEFAULT_W4A8_INT4_PER_CHANNEL_QUANT_CONFIG = W4a8Int4PerChannelQuantConfig(
-    bits=4,
-    group_size=128,
-    is_quanted=False
+    bits=4, group_size=128, is_quanted=False
 )
 
 DEFAULT_COMPRESSED_W4A8_INT4_PER_CHANNEL_QUANT_CONFIG = (
     CompressedW4A8Int4PerChannelQuantConfig(bits=4, group_size=32, is_quanted=True)
+)
+
+# Complete Qwen4 recipe: official FP8 source, dense FP8 and routed NVFP4.
+# Resource overrides use the same ModelOptFp4Config JSON entry (online_cache_dir).
+DEFAULT_QWEN4_FP8_NVFP4_QUANT_CONFIG = ModelOptFp4Config(
+    bits=4,
+    group_size=16,
+    is_quanted=False,
+    activation_amax=32.0,
+    source_fp8_block_size=128,
+    require_contiguous_experts=True,
+    model_recipe=QWEN4_FP8_NVFP4_RECIPE,
 )
 
 preset_quant_config = {
@@ -1107,6 +1179,10 @@ preset_quant_config = {
     "FP8_PER_CHANNEL_QUARK": DEFAULT_FP8_PER_CHANNEL_QUARK_QUANT_CONFIG,
     "QUARKMXFP4": DEFAULT_QUARK_MXFP4_QUANT_CONFIG,
     "MODELOPT_FP4": DEFAULT_MODELOPT_FP4_QUANT_CONFIG,
+    "QWEN4_FP8_NVFP4": DEFAULT_QWEN4_FP8_NVFP4_QUANT_CONFIG,
+    "MODELOPT_FP4_HYBRID_FP8_PER_BLOCK": (
+        DEFAULT_MODELOPT_FP4_HYBRID_FP8_PER_BLOCK_QUANT_CONFIG
+    ),
     "W4A8_INT4_PER_CHANNEL": DEFAULT_W4A8_INT4_PER_CHANNEL_QUANT_CONFIG,
     "W4A8_INT4_PER_CHANNEL_COMPRESSED": (
         DEFAULT_COMPRESSED_W4A8_INT4_PER_CHANNEL_QUANT_CONFIG
@@ -1115,6 +1191,11 @@ preset_quant_config = {
 
 
 def init_quant_config(quantization: str):
+    if quantization.upper() == "W8A8_INT8_PER_CHANNEL":
+        # This is deliberately constructed per request. Quantization configs
+        # carry mutable loader state, so an online preset must not share a
+        # process-wide instance with another model startup.
+        return CompressedW8A8Int8PerChannelQuantConfig(is_quanted=False)
     try:
         quant_config_dict = json.loads(quantization)
         quant_config: QuantizationConfig = QuantizationConfig.from_config(

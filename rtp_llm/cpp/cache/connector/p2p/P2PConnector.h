@@ -1,63 +1,68 @@
 #pragma once
 
-#include "rtp_llm/cpp/cache/connector/p2p/support/KVCacheConnector.h"
+#include "rtp_llm/cpp/cache/AsyncContext.h"
+#include "rtp_llm/cpp/cache/KVCacheResource.h"
+#include "rtp_llm/cpp/cache/connector/Meta.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorConfig.h"
 #include "rtp_llm/cpp/cache/connector/p2p/LayerBlockConverter.h"
 #include <c10/core/Event.h>
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 #include "rtp_llm/cpp/model_rpc/proto/model_rpc_service.pb.h"
+#include "rtp_llm/cpp/utils/ErrorCode.h"
 #include <grpc++/grpc++.h>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace rtp_llm {
 
-class P2PConnectorScheduler;
-class P2PConnectorWorker;
+class Meta;
+class ErrorInfo;
+class P2PConnectorPrefill;
+class P2PConnectorDecode;
 class P2PConnectorResourceStore;
-struct P2PConnectorResourceEntry;
+class CoordinatorCacheManager;
 
 /**
  * Q: 如何保证kvcache不被写坏
- * A: scheduler 应该在 worker 执行完成之前都持有kv_cache资源, 如果在worker执行过程中, scheduler 因为等待 worker 超时 /
- * RPC失败等原因退出等待，释放worker资源，那么应该abort 目前这部分是在 scheduler 对 worker
- * 的调用中实现，如果调用超时或rpc失败，则scheduler会abort进程
+ * A: Prefill rank 0 的 processRead 在所有 worker 执行完成之前持有请求级 kv_cache 资源。如果等待 worker 超时或
+ * RPC 失败，应先终止仍可能访问源地址的传输，再释放该请求级资源。
  * Q: 超时处理
  * A:
  * 每个stream都会有自己的超时，worker的实现逻辑中会尽量保证在超时后尽快终止后续的可能操作，以尽快完成资源释放，但是不保证一定能在deadline之前完成操作.
  */
-class P2PConnector: public KVCacheConnector {
+class P2PConnector {
 public:
     P2PConnector(P2PConnectorConfig                          config,
                  const std::shared_ptr<LayerBlockConverter>& layer_block_converter,
-                 const kmonitor::MetricsReporterPtr&         metrics_reporter);
-    ~P2PConnector() override;
+                 const kmonitor::MetricsReporterPtr&         metrics_reporter,
+                 std::shared_ptr<CoordinatorCacheManager>    coordinator_manager = nullptr);
+    ~P2PConnector();
 
 public:
     bool init();
+    void stop();
 
-    // Expose stream_store_ for testing
-    std::shared_ptr<P2PConnectorResourceStore> streamStore() const {
-        return stream_store_;
-    }
+    // Expose the Prefill resource store for integration and testing.
+    std::shared_ptr<P2PConnectorResourceStore> streamStore() const;
 
 public:
-    std::shared_ptr<AsyncMatchContext> asyncMatch(const KVCacheResourcePtr&    resource,
-                                                  const std::shared_ptr<Meta>& meta) override;
+    std::shared_ptr<AsyncContext> asyncRead(const KVCacheResourcePtr&    resource,
+                                            const std::shared_ptr<Meta>& meta,
+                                            int                          start_read_block_index,
+                                            int                          read_block_num);
 
-    std::shared_ptr<::rtp_llm::legacy::p2p::AsyncContext>
-    asyncRead(const KVCacheResourcePtr&                 resource,
-              const std::shared_ptr<Meta>&              meta,
-              const std::shared_ptr<AsyncMatchContext>& match_context,
-              int                                       start_read_block_index,
-              int                                       read_block_num) override;
-
-    std::shared_ptr<::rtp_llm::legacy::p2p::AsyncContext> asyncWrite(const KVCacheResourcePtr&    resource,
-                                                                     const std::shared_ptr<Meta>& meta) override;
-
-    std::shared_ptr<::rtp_llm::legacy::p2p::AsyncContext>
-    asyncWriteByLayer(int layer_id, const std::shared_ptr<KVCacheConnectorLayerContext>& layer_context) override;
+    void finishP2PPublication(int64_t request_id, int64_t deadline_ms, int64_t clock_offset_ms);
+    bool rejectLayer(int64_t request_id, int64_t deadline_ms, int64_t clock_offset_ms, const ErrorInfo& error);
+    bool writeByLayerTag(int                                layer_id,
+                         const std::string&                 tag,
+                         const KVCacheResourcePtr&          resource,
+                         int64_t                            request_id,
+                         const std::shared_ptr<c10::Event>& event,
+                         int64_t                            deadline_ms,
+                         int64_t                            deadline_clock_offset_ms,
+                         int                                  chunk_id = 0);
 
 public:
     void handleRead(const P2PConnectorStartLoadRequestPB& request,
@@ -65,44 +70,44 @@ public:
                     std::function<bool()>                 is_cancelled = nullptr);
 
     bool executeFunction(const FunctionRequestPB& request, FunctionResponsePB& response);
+    void cancelRead(const std::shared_ptr<AsyncContext>& context);
 
-private:
-    grpc::Status waitForResourceEntry(const std::string&                          unique_key,
-                                      int64_t                                     deadline_ms,
-                                      std::function<bool()>                       is_cancelled,
-                                      std::shared_ptr<P2PConnectorResourceEntry>& resource_entry);
+public:
+    ErrorInfo selectWriteSource(KVCacheResource&               resource,
+                                int                            input_length,
+                                size_t                         kv_ready_token_count,
+                                const Meta::P2PRoutingContext& routing);
 
-    void waitAndFillResponse(const std::shared_ptr<P2PConnectorResourceEntry>& resource_entry,
-                             P2PConnectorStartLoadResponsePB&                  response,
-                             std::function<bool()>                             is_cancelled = nullptr);
+    std::shared_ptr<AsyncContext> asyncWrite(KVCacheResourcePtr      resource,
+                                             std::vector<int>        token_ids,
+                                             int                     input_length,
+                                             size_t                  kv_ready_token_count,
+                                             Meta::P2PRoutingContext routing);
 
-    grpc::Status fillResponseWithStreamInfo(const std::shared_ptr<P2PConnectorResourceEntry>& resource_entry,
-                                            P2PConnectorStartLoadResponsePB&                  response);
+    void cancelWrite(const std::shared_ptr<AsyncContext>& context);
 
-    bool executeHandleRead(int64_t                                 request_id,
-                           const std::string&                      unique_key,
-                           int64_t                                 deadline_ms,
-                           const P2PConnectorBroadcastTpRequestPB& p2p_request,
-                           FunctionResponsePB&                     response);
+    void handleWrite(const P2PConnectorStartWriteBackRequestPB& request,
+                     P2PConnectorStartWriteBackResponsePB&      response,
+                     std::function<bool()>                      is_cancelled = nullptr);
 
-    bool executeRead(int64_t                                 request_id,
-                     const std::string&                      unique_key,
-                     int64_t                                 deadline_ms,
-                     const P2PConnectorBroadcastTpRequestPB& p2p_request,
-                     FunctionResponsePB&                     response);
+    void handleCancelWrite(const P2PConnectorCancelWriteBackRequestPB& request,
+                           P2PConnectorStartWriteBackResponsePB&       response);
 
-    bool executeCancelRead(const std::string& unique_key, FunctionResponsePB& response);
+    bool writebackEnabled() const {
+        return config_.p2p_writeback_enable;
+    }
+    void stopWriteback(int64_t steady_deadline_ms = 0);
 
-    bool executeCancelHandleRead(const std::string& unique_key, FunctionResponsePB& response);
+    static void setP2PResponse(FunctionResponsePB& response, const ErrorInfo& error_info = ErrorInfo::OkStatus());
 
 private:
     const P2PConnectorConfig             config_;
     std::shared_ptr<LayerBlockConverter> layer_block_converter_;
     kmonitor::MetricsReporterPtr         metrics_reporter_;
+    std::shared_ptr<CoordinatorCacheManager> coordinator_manager_;
 
-    std::shared_ptr<P2PConnectorScheduler>     scheduler_;
-    std::shared_ptr<P2PConnectorWorker>        worker_;
-    std::shared_ptr<P2PConnectorResourceStore> stream_store_;
+    std::unique_ptr<P2PConnectorPrefill> prefill_;
+    std::unique_ptr<P2PConnectorDecode>  decode_;
 };
 
 }  // namespace rtp_llm

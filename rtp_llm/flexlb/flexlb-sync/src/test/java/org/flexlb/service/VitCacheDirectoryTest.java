@@ -48,10 +48,15 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+/**
+ * Checks ViT cache residency ranking and invalidation when worker generations change.
+ */
 class VitCacheDirectoryTest {
     private VitCacheDirectory directory;
     private VitCacheSelector selector;
+
     private final Map<String, WorkerStatus> live = new HashMap<>();
+
     private WorkerStatus a;
     private WorkerStatus b;
     private EngineGrpcClient grpc;
@@ -61,8 +66,8 @@ class VitCacheDirectoryTest {
     void setUp() {
         a = worker("10.0.0.1", "one");
         b = worker("10.0.0.2", "two");
-        live.put(a.getIpPort(), a);
-        live.put(b.getIpPort(), b);
+        live.put(a.routingAddress(), a);
+        live.put(b.routingAddress(), b);
         var workers = mock(WorkerDirectory.class);
         when(workers.statusSnapshot(RoleType.VIT)).thenAnswer(call -> Map.copyOf(live));
         when(workers.endpointAddressSnapshot(RoleType.VIT))
@@ -86,39 +91,31 @@ class VitCacheDirectoryTest {
         directory.stop();
     }
 
-    private WorkerStatus worker(String ip, String group) {
-        return WorkerStatus.createDiscovered(RoleType.VIT, group, ip, 8000, 8001, "");
-    }
-
-    private BalanceContext context(String... keys) {
-        Request request = new Request();
-        request.setRequestId("123");
-        request.setCacheAffinityKeys(List.of(keys));
-        request.setGenerateTimeout(30000);
-        BalanceContext context = new BalanceContext(new FlexlbConfig());
-        context.setRequest(request);
-        return context;
-    }
-
-    private void snapshot(WorkerStatus worker, String epoch, String... keys) {
-        directory.replace(
-                worker,
-                MultimodalCacheStatusPB.newBuilder()
-                        .setWorkerInstance(epoch)
-                        .addAllKeys(List.of(keys))
-                        .build());
-    }
-
-    private void tierSnapshot(
-            WorkerStatus worker, List<String> hashes, List<String> gpu, List<String> cpu) {
-        directory.replace(
-                worker,
-                MultimodalCacheStatusPB.newBuilder()
-                        .setWorkerInstance("instance")
-                        .addAllKeys(hashes)
-                        .addAllGpuEmbeddingKeys(gpu)
-                        .addAllCpuEmbeddingKeys(cpu)
-                        .build());
+    @Test
+    void selectedWorkerIsRevalidatedByAddressAndGeneration() throws Exception {
+        b = worker(b.getIp(), "one");
+        live.put(b.getIpPort(), b);
+        snapshot(a, "a1", "zero");
+        snapshot(b, "b1", "one");
+        assertEquals(a.getIp(), selector.select(context("zero"), "one").getServerIp());
+        var ctx = context("one");
+        var selected = selector.select(ctx, "one");
+        assertEquals(b.getIp(), selected.getServerIp());
+        assertEquals(b.getPort(), selected.getHttpPort());
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        ctx.getRequest()
+                .setSelectedVit(
+                        mapper.readValue(
+                                mapper.writeValueAsBytes(selected),
+                                org.flexlb.dao.loadbalance.ServerStatus.class));
+        try (var pinned = selector.selectPinned(ctx, "one")) {
+            org.junit.jupiter.api.Assertions.assertNotNull(pinned);
+            assertEquals(b.getIp(), pinned.serverStatus().getServerIp());
+            assertEquals(b.getPort(), pinned.serverStatus().getHttpPort());
+            assertEquals(b.getGenerationId(), pinned.serverStatus().getWorkerGeneration());
+        }
+        live.put(b.getIpPort(), worker(b.getIp(), "one"));
+        assertFalse(selector.validate(ctx, "one").isSuccess());
     }
 
     @Test
@@ -169,7 +166,7 @@ class VitCacheDirectoryTest {
         assertEquals(
                 pendingWorker.getIp(),
                 selector.select(context("cold"), pendingWorker.getGroup()).getServerIp());
-        live.remove(other.getIpPort());
+        live.remove(other.routingAddress());
         assertEquals(pendingWorker.getIp(), selector.select(context("cold"), null).getServerIp());
     }
 
@@ -345,9 +342,9 @@ class VitCacheDirectoryTest {
     void cacheAffinityNeverOverridesGroupOrHealth() {
         snapshot(a, "a1", "image");
         assertEquals(b.getIp(), selector.select(context("image"), "two").getServerIp());
-        live.remove(a.getIpPort());
+        live.remove(a.routingAddress());
         assertEquals(b.getIp(), selector.select(context("image"), null).getServerIp());
-        live.remove(b.getIpPort());
+        live.remove(b.routingAddress());
         assertFalse(selector.select(context("image"), null).isSuccess());
     }
 
@@ -377,10 +374,22 @@ class VitCacheDirectoryTest {
     }
 
     @Test
+    void selectedVitRejectsAnEngineIndexOutsideTheRegisteredEndpoint() {
+        var ctx = context("image");
+        var selected = selector.select(ctx, "one");
+        assertEquals(a.getPhysicalIpPort(), selected.getPhysicalIpPort());
+        ctx.getRequest().setSelectedVit(selected);
+        assertTrue(selector.validate(ctx, "one").isSuccess());
+
+        selected.setEngineIndex(1);
+        assertFalse(selector.validate(ctx, "one").isSuccess());
+    }
+
+    @Test
     void rejectsStaleSnapshotAndInvalidSelectedWorker() {
         snapshot(a, "a1", "image");
         WorkerStatus replacement = worker(a.getIp(), "one");
-        live.put(a.getIpPort(), replacement);
+        live.put(a.routingAddress(), replacement);
         snapshot(a, "old", "image");
         snapshot(b, "b1", "image");
         assertEquals(b.getIp(), selector.select(context("image"), null).getServerIp());
@@ -389,7 +398,7 @@ class VitCacheDirectoryTest {
         ctx.getRequest().setSelectedVit(selected);
         assertTrue(selector.validate(ctx, "two").isSuccess());
         assertFalse(selector.validate(ctx, "one").isSuccess());
-        live.remove(b.getIpPort());
+        live.remove(b.routingAddress());
         assertFalse(selector.validate(ctx, null).isSuccess());
     }
 
@@ -437,8 +446,43 @@ class VitCacheDirectoryTest {
             org.junit.jupiter.api.Assertions.assertNotNull(pinned);
             assertEquals(a.getGenerationId(), pinned.serverStatus().getWorkerGeneration());
         }
-        live.put(a.getIpPort(), worker(a.getIp(), "one"));
+        live.put(a.routingAddress(), worker(a.getIp(), "one"));
         assertFalse(selector.validate(ctx, "one").isSuccess());
         org.junit.jupiter.api.Assertions.assertNull(selector.selectPinned(ctx, "one"));
+    }
+
+    private WorkerStatus worker(String ip, String group) {
+        return WorkerStatus.createDiscovered(RoleType.VIT, group, ip, 8000, 8001, "");
+    }
+
+    private BalanceContext context(String... keys) {
+        Request request = new Request();
+        request.setRequestId("123");
+        request.setCacheAffinityKeys(List.of(keys));
+        request.setGenerateTimeout(30000);
+        BalanceContext context = new BalanceContext(new FlexlbConfig());
+        context.setRequest(request);
+        return context;
+    }
+
+    private void snapshot(WorkerStatus worker, String epoch, String... keys) {
+        directory.replace(
+                worker,
+                MultimodalCacheStatusPB.newBuilder()
+                        .setWorkerInstance(epoch)
+                        .addAllKeys(List.of(keys))
+                        .build());
+    }
+
+    private void tierSnapshot(
+            WorkerStatus worker, List<String> hashes, List<String> gpu, List<String> cpu) {
+        directory.replace(
+                worker,
+                MultimodalCacheStatusPB.newBuilder()
+                        .setWorkerInstance("instance")
+                        .addAllKeys(hashes)
+                        .addAllGpuEmbeddingKeys(gpu)
+                        .addAllCpuEmbeddingKeys(cpu)
+                        .build());
     }
 }

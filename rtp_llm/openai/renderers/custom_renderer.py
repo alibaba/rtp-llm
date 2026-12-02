@@ -5,7 +5,7 @@ import logging
 import os
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, Union
+from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 
@@ -44,6 +44,7 @@ from rtp_llm.server.request_headers import normalize_request_headers
 from rtp_llm.telemetry import CURRENT_TRACE_STATE
 from rtp_llm.utils.base_model_datatypes import (
     AuxInfo,
+    FrontendMetricFrame,
     GenerateInput,
     GenerateOutput,
     GenerateOutputs,
@@ -81,6 +82,34 @@ def _build_prompt_tokens_details(
     return None
 
 
+def _make_frontend_metric_observer(
+    observer: Callable[[Any], None],
+    context_batch_size: int = 1,
+) -> Callable[[GenerateOutputs, int], None]:
+    """Build the visitor-local private counter projector used for TPS windows."""
+
+    def observe(output: GenerateOutputs, attempt: int) -> None:
+        observer(
+            FrontendMetricFrame.from_output(
+                output, attempt=attempt, context_batch_size=context_batch_size
+            )
+        )
+
+    return observe
+
+
+def _make_frontend_metric_generate_config(
+    generate_config: GenerateConfig,
+    enabled: bool,
+) -> GenerateConfig:
+    if not enabled:
+        return generate_config
+    return generate_config.model_copy(
+        update={"frontend_metric_streaming": True, "aux_info": True},
+        deep=True,
+    )
+
+
 def _get_think_config(generate_env_config):
     """Get thinking configuration from generate_env_config.
 
@@ -109,11 +138,21 @@ class StreamStatus:
     responded_string = ""
     delta_output_string = ""
     has_real_aux_info: bool = True
+    matched_stop_sequence: Optional[str] = None
 
     def __init__(self, request: ChatCompletionRequest):
         self.request = request
+        self.pending_logprobs = []
+        self.pending_logprob_positions = []
+        self.compact_logprobs = False
+        self.seen_logprob_positions = set()
         self.has_real_aux_info = True
         self._fallback_aux_info: Optional[AuxInfo] = None
+        self.reasoning_logprob_text: str = ""
+        self.reasoning_logprob_ready_text: str = ""
+        self.reasoning_logprob_context_ids: List[int] = []
+        self.reasoning_logprob_stopped: bool = False
+        self.matched_stop_sequence: Optional[str] = None
 
     def update_output(
         self,
@@ -196,9 +235,11 @@ class StreamStatusSync:
     tokenizer = None
     responded_string = ""
     delta_output_string = ""
+    matched_stop_sequence: Optional[str] = None
 
     def __init__(self, request: ChatCompletionRequest):
         self.request = request
+        self.matched_stop_sequence: Optional[str] = None
 
     def update_output_sync(
         self,
@@ -208,7 +249,7 @@ class StreamStatusSync:
         remove_stop_word_ids_func,
     ):
         self.index += 1
-        delta_output_ids = output.output_ids.cpu().flatten().tolist()
+        delta_output_ids = output_ids.cpu().flatten().tolist()
         self.output_ids_list = copy.deepcopy(self.output_ids_list + delta_output_ids)
         self.finish_reason = check_finish_func(self.output_ids_list, input_len)
         self.output_ids = remove_stop_word_ids_func(
@@ -266,13 +307,16 @@ class RendererParams:
 @dataclass
 class OutputDelta:
     output_str: Union[str, DeltaMessage]
-    logprobs: Optional[ChatCompletionTokenLogprob]
+    logprobs: Optional[
+        Union[ChatCompletionTokenLogprob, List[ChatCompletionTokenLogprob]]
+    ]
     input_length: int
     output_length: int
     reuse_length: int
     multimodal_lengths: Optional[Dict[int, int]] = None
     extra_outputs: Optional[ChatCompletionExtraOutputs] = None
     output_ids: List[int] = field(default_factory=list)
+    think_tokens: Optional[int] = None
 
 
 @dataclass
@@ -327,6 +371,10 @@ class RenderedInputs:
 
 
 class CustomChatRenderer:
+    tokenizer: Optional[BaseTokenizer] = None
+    think_mode: Union[bool, int] = False
+    default_thinking_mode: ThinkingMode = ThinkingMode.DISABLED
+
     def __init__(
         self,
         tokenizer: BaseTokenizer,
@@ -398,7 +446,10 @@ class CustomChatRenderer:
         )
 
     def get_reasoning_format(self) -> ReasoningFormat:
-        return ReasoningFormat.from_generate_env_config(self.generate_env_config)
+        return ReasoningFormat.from_generate_env_config(
+            self.generate_env_config,
+            tokenizer=self.tokenizer,
+        )
 
     def add_extra_stop_words(self, extra_stop_words: List[str]):
         self.extra_stop_words.extend(extra_stop_words)
@@ -478,10 +529,31 @@ class CustomChatRenderer:
         request: ChatCompletionRequest,
         headers: Optional[Dict[str, str]] = None,
         v41_inputs=None,
+        frontend_metric_tags: Optional[Dict[str, str]] = None,
+        frontend_metric_observer: Optional[Callable[[Any], None]] = None,
     ) -> AsyncGenerator[StreamResponseObject, None]:
 
         token_type_ids = []
         input_id_tensor = torch.Tensor(input_ids).int().unsqueeze(0)
+        # Ask the backend for private counter progress frames while preserving the
+        # public is_streaming flag, retry behavior, and renderer semantics.
+        backend_generate_config = _make_frontend_metric_generate_config(
+            generate_config,
+            frontend_metric_observer is not None,
+        )
+
+        raw_metric_observer = None
+        if frontend_metric_observer is not None:
+            context_batch_size = (
+                1
+                if generate_config.has_num_beams()
+                else max(generate_config.num_return_sequences, 1)
+            )
+            raw_metric_observer = _make_frontend_metric_observer(
+                frontend_metric_observer,
+                context_batch_size,
+            )
+
         output_generator: AsyncGenerator[GenerateOutputs, None] = (
             await backend_rpc_server_visitor.enqueue(
                 GenerateInput(
@@ -489,41 +561,51 @@ class CustomChatRenderer:
                     token_ids=input_id_tensor,
                     mm_inputs=mm_inputs,
                     v41_inputs=v41_inputs,
-                    generate_config=generate_config,
+                    generate_config=backend_generate_config,
                     tokenizer=self.tokenizer,
                     token_type_ids=token_type_ids,
                     headers=normalize_request_headers(headers),
+                    frontend_metric_tags=dict(frontend_metric_tags or {}),
+                    frontend_metric_observer=raw_metric_observer,
                 )
             )
         )
 
-        prompt_logits_data = None
-        if generate_config.return_prompt_logits:
-            output_generator, prompt_logits_data = await self._extract_prompt_logits(
-                output_generator
-            )
+        backend_output_generator = output_generator
+        try:
+            prompt_logits_data = None
+            if generate_config.return_prompt_logits:
+                output_generator, prompt_logits_data = (
+                    await self._extract_prompt_logits(output_generator)
+                )
 
-        # 处理非流式请求的合并逻辑
-        if not generate_config.is_streaming:
-            output_generator = await self._merge_non_streaming_outputs(output_generator)
+            # 处理非流式请求的合并逻辑
+            if not generate_config.is_streaming:
+                output_generator = await self._merge_non_streaming_outputs(
+                    output_generator
+                )
 
-        if generate_config.return_prompt_logits:
-            last_response = None
-            async for response in self.render_response_stream(
-                output_generator, request, generate_config
-            ):
+            if generate_config.return_prompt_logits:
+                last_response = None
+                async for response in self.render_response_stream(
+                    output_generator, request, generate_config
+                ):
+                    if last_response is not None:
+                        yield last_response
+                    last_response = response
                 if last_response is not None:
+                    if prompt_logits_data is not None:
+                        last_response.prompt_logits = prompt_logits_data
                     yield last_response
-                last_response = response
-            if last_response is not None:
-                if prompt_logits_data is not None:
-                    last_response.prompt_logits = prompt_logits_data
-                yield last_response
-        else:
-            async for response in self.render_response_stream(
-                output_generator, request, generate_config
-            ):
-                yield response
+            else:
+                async for response in self.render_response_stream(
+                    output_generator, request, generate_config
+                ):
+                    yield response
+        finally:
+            close = getattr(backend_output_generator, "aclose", None)
+            if callable(close):
+                await close()
 
     async def _extract_prompt_logits(
         self, output_generator: AsyncGenerator[GenerateOutputs, None]
@@ -615,6 +697,45 @@ class CustomChatRenderer:
             merged_output = copy.deepcopy(final_output)
             merged_output.output_ids = merged_output_ids
 
+            chunks = [
+                outputs.generate_outputs[i]
+                for outputs in collected_outputs_list
+                if i < len(outputs.generate_outputs)
+            ]
+            if all(chunk.logprobs_count is None for chunk in chunks):
+                # Absent compact metadata preserves the legacy response contract.
+                merged_generate_outputs.append(merged_output)
+                continue
+            cursor = 0
+            first_offset = None
+            for chunk in chunks:
+                if (chunk.logprobs_count or 0) > 0 and first_offset is None:
+                    first_offset = cursor + chunk.logprobs_offset
+                cursor += chunk.output_ids.numel()
+            if first_offset is not None:
+                merged_output.logprobs_offset = first_offset
+                merged_output.logprobs_count = sum(
+                    (chunk.logprobs_count or 0) for chunk in chunks
+                )
+                payload_chunks = [
+                    chunk for chunk in chunks if (chunk.logprobs_count or 0) > 0
+                ]
+                merged_output.token_logprobs = torch.cat(
+                    [chunk.token_logprobs for chunk in payload_chunks], dim=0
+                )
+                merged_output.top_logprob_token_ids = torch.cat(
+                    [chunk.top_logprob_token_ids for chunk in payload_chunks], dim=0
+                )
+                merged_output.top_logprobs = torch.cat(
+                    [chunk.top_logprobs for chunk in payload_chunks], dim=0
+                )
+            else:
+                merged_output.logprobs_offset = (
+                    sum(chunk.output_ids.numel() for chunk in chunks)
+                    if any(chunk.logprobs_offset for chunk in chunks)
+                    else 0
+                )
+                merged_output.logprobs_count = 0
             merged_generate_outputs.append(merged_output)
 
         return GenerateOutputs(generate_outputs=merged_generate_outputs)
@@ -629,12 +750,272 @@ class CustomChatRenderer:
             multimodal_lengths=aux_info.multimodal_lengths,
         )
 
+    def _generate_log_probs_from_tensors(
+        self,
+        request: ChatCompletionRequest,
+        output_ids: Optional[torch.Tensor],
+        token_logprobs: Optional[torch.Tensor],
+        top_logprob_token_ids: Optional[torch.Tensor],
+        top_logprobs: Optional[torch.Tensor],
+        token_count: Optional[int] = None,
+    ) -> Optional[List[ChatCompletionTokenLogprob]]:
+        if not request.logprobs:
+            return None
+        if output_ids is None:
+            return None
+        if token_logprobs is None:
+            raise RuntimeError(
+                "token_logprobs is None when logprobs is true; this is an internal bug"
+            )
+
+        if output_ids.dtype == torch.bool or output_ids.is_floating_point():
+            raise RuntimeError("output_ids must use an integer dtype")
+        if not token_logprobs.is_floating_point():
+            raise RuntimeError("token_logprobs must use a floating-point dtype")
+
+        output_id_values = output_ids.detach().cpu().reshape(-1)
+        raw_token_count = output_id_values.numel()
+        if token_count is not None:
+            if token_count < 0 or token_count > raw_token_count:
+                raise RuntimeError(
+                    f"invalid logprob token_count={token_count}, output token count={raw_token_count}"
+                )
+            output_id_values = output_id_values[:token_count]
+
+        num_tokens = output_id_values.numel()
+        if num_tokens == 0:
+            return None
+
+        token_logprob_values = token_logprobs.detach().cpu().reshape(-1)
+        if token_logprob_values.numel() != raw_token_count:
+            raise RuntimeError(
+                "token_logprobs must align one-to-one with output_ids: "
+                f"got {token_logprob_values.numel()} values for {raw_token_count} tokens"
+            )
+        token_logprob_values = token_logprob_values[:num_tokens]
+
+        requested_k = request.top_logprobs if request.top_logprobs is not None else 0
+        actual_k = 0
+        top_token_values: Optional[torch.Tensor] = None
+        top_logprob_values: Optional[torch.Tensor] = None
+        if requested_k > 0:
+            if top_logprob_token_ids is None or top_logprobs is None:
+                raise RuntimeError(
+                    "top-logprob tensors are missing when top_logprobs is positive"
+                )
+            if (
+                top_logprob_token_ids.dtype == torch.bool
+                or top_logprob_token_ids.is_floating_point()
+            ):
+                raise RuntimeError("top_logprob_token_ids must use an integer dtype")
+            if not top_logprobs.is_floating_point():
+                raise RuntimeError("top_logprobs must use a floating-point dtype")
+            if top_logprob_token_ids.shape != top_logprobs.shape:
+                raise RuntimeError(
+                    "top-logprob token ids and values must have the same shape"
+                )
+            if top_logprob_token_ids.dim() < 2:
+                raise RuntimeError(
+                    "top-logprob tensors must have shape [num_output_tokens, top_logprobs]"
+                )
+            actual_k = top_logprob_token_ids.shape[-1]
+            if actual_k > requested_k:
+                raise RuntimeError(
+                    f"backend returned top_logprobs={actual_k}, exceeding requested {requested_k}"
+                )
+            leading_token_count = top_logprob_token_ids.numel() // max(actual_k, 1)
+            if actual_k == 0:
+                leading_token_count = 1
+                for dimension in top_logprob_token_ids.shape[:-1]:
+                    leading_token_count *= dimension
+            if leading_token_count != raw_token_count:
+                raise RuntimeError(
+                    "top-logprob tensors must align with the output token dimension"
+                )
+            top_token_values = (
+                top_logprob_token_ids.detach()
+                .cpu()
+                .reshape(raw_token_count, actual_k)[:num_tokens]
+            )
+            top_logprob_values = (
+                top_logprobs.detach()
+                .cpu()
+                .reshape(raw_token_count, actual_k)[:num_tokens]
+            )
+
+        result: List[ChatCompletionTokenLogprob] = []
+        for token_index, (token_id_tensor, token_logprob_tensor) in enumerate(
+            zip(output_id_values, token_logprob_values)
+        ):
+            token_id = token_id_tensor.item()
+            token = self.tokenizer.decode([token_id])
+            token_result = ChatCompletionTokenLogprob(
+                token=token,
+                bytes=list(token.encode("utf-8", errors="replace")),
+                logprob=token_logprob_tensor.item(),
+                top_logprobs=[],
+            )
+            if actual_k > 0:
+                assert top_token_values is not None
+                assert top_logprob_values is not None
+                for top_token_id, top_logprob in zip(
+                    top_token_values[token_index], top_logprob_values[token_index]
+                ):
+                    top_token = self.tokenizer.decode([top_token_id.item()])
+                    token_result.top_logprobs.append(
+                        TopLogprob(
+                            token=top_token,
+                            logprob=top_logprob.item(),
+                            bytes=list(top_token.encode("utf-8", errors="replace")),
+                        )
+                    )
+            result.append(token_result)
+
+        logging.debug("chat_logprobs: %s", result)
+        return result
+
+    @staticmethod
+    def _prepare_decoded_string_for_emit(
+        status: StreamStatus,
+        decoded_string: str,
+        is_streaming: bool,
+        is_final: bool = False,
+    ) -> Tuple[Optional[str], bool]:
+        """Handle an incomplete decoded UTF-8 suffix before emitting a chunk.
+
+        Without logprobs, preserve the renderer's historical behavior: streaming
+        waits for a trailing replacement character, while non-streaming removes
+        it and emits the valid prefix.  With logprobs, tokens must stay pending
+        until they either become decodable or generation ends.  At termination,
+        emit the valid prefix and report that the invisible suffix was removed so
+        its pending logprob records can be trimmed as well.
+
+        Returns ``(None, False)`` when the caller should keep buffering.  The
+        boolean is true only when a terminal invisible suffix was removed.
+        """
+        if not status.request.logprobs:
+            if is_streaming and decoded_string.endswith("\ufffd"):
+                return None, False
+            if not is_streaming:
+                decoded_string = decoded_string.rstrip("\ufffd")
+            return decoded_string, False
+
+        has_uncommitted_tokens = len(status.output_ids) > len(status.last_output_ids)
+        if not has_uncommitted_tokens:
+            return decoded_string, False
+
+        has_incomplete_suffix = not decoded_string or decoded_string.endswith("\ufffd")
+        if not has_incomplete_suffix:
+            return decoded_string, False
+        if is_streaming and not is_final and status.finish_reason is None:
+            return None, False
+        return decoded_string.rstrip("\ufffd"), True
+
+    def _accumulate_compact_logprobs(self, status, output_ids, payload):
+        if not status.request.logprobs or payload is None:
+            return
+        token_logprobs, top_ids, top_values, offset, count = payload
+        status.compact_logprobs = True
+        total = output_ids.numel()
+        if offset < 0 or count < 0 or offset + count != total:
+            raise RuntimeError(
+                "compact logprobs must cover a suffix of the output chunk"
+            )
+        # Reasoning-only chunks intentionally have no probability tensors.
+        if count == 0:
+            return
+        compact_ids = output_ids.reshape(-1)[offset:]
+        records = (
+            self._generate_log_probs_from_tensors(
+                status.request, compact_ids, token_logprobs, top_ids, top_values
+            )
+            or []
+        )
+        chunk_start = len(status.output_ids_list) - total
+        for index, record in enumerate(records):
+            position = chunk_start + offset + index
+            if (
+                position < len(status.output_ids)
+                and position not in status.seen_logprob_positions
+            ):
+                status.pending_logprobs.append(record)
+                status.pending_logprob_positions.append(position)
+                status.seen_logprob_positions.add(position)
+        retained = len(status.output_ids)
+        kept = [
+            (p, r)
+            for p, r in zip(status.pending_logprob_positions, status.pending_logprobs)
+            if p < retained
+        ]
+        status.pending_logprob_positions = [p for p, _ in kept]
+        status.pending_logprobs = [r for _, r in kept]
+
+    def _trim_compact_logprobs(self, status, visible_delta, *, decode=None):
+        if not status.compact_logprobs or not status.pending_logprobs:
+            return
+        context = list(status.last_output_ids)
+        suffix = status.output_ids[len(context) :]
+        decode = self.tokenizer.decode if decode is None else decode
+        context_text = decode(context)
+        token_limit = len(context)
+        if visible_delta:
+            stable = False
+            for count in range(1, len(suffix) + 1):
+                decoded = decode(context + suffix[:count])
+                if not decoded.startswith(context_text):
+                    continue
+                stable = True
+                delta = decoded[len(context_text) :]
+                if delta == visible_delta or delta.startswith(visible_delta):
+                    token_limit = len(context) + count
+                    break
+                if visible_delta.startswith(delta):
+                    token_limit = len(context) + count
+            if not stable:
+                return
+        kept = [
+            (p, r)
+            for p, r in zip(status.pending_logprob_positions, status.pending_logprobs)
+            if p < token_limit
+        ]
+        status.pending_logprob_positions = [p for p, _ in kept]
+        status.pending_logprobs = [r for _, r in kept]
+
+    @staticmethod
+    def _take_compact_logprobs(status):
+        records = status.pending_logprobs
+        status.pending_logprobs = []
+        status.pending_logprob_positions = []
+        return records or None
+
+    @staticmethod
+    def _compact_payload(output):
+        if output.logprobs_count is None and output.logprobs_offset is None:
+            return None
+        if output.logprobs_count is None or output.logprobs_offset is None:
+            raise RuntimeError("compact logprobs require both offset and count")
+        if (
+            output.token_logprobs is None
+            and output.logprobs_count == 0
+            and output.logprobs_offset == 0
+        ):
+            return None
+        return (
+            output.token_logprobs,
+            output.top_logprob_token_ids,
+            output.top_logprobs,
+            output.logprobs_offset,
+            output.logprobs_count,
+        )
+
     async def _generate_log_probs(
         self, status: StreamStatus, output: Optional[GenerateOutput]
-    ) -> Optional[ChatCompletionTokenLogprob]:
+    ) -> Optional[Union[ChatCompletionTokenLogprob, List[ChatCompletionTokenLogprob]]]:
         assert output is not None
         if not status.request.logprobs:
             return None
+        if status.compact_logprobs:
+            return self._take_compact_logprobs(status)
         prob_return_num = status.request.top_logprobs or 1
         all_probs = output.all_probs
         output_id = output.output_ids
@@ -707,6 +1088,50 @@ class CustomChatRenderer:
 
         return final_result
 
+    @staticmethod
+    def _match_user_stop_sequence(
+        request: ChatCompletionRequest, text: str, truncated_len: int
+    ) -> Optional[str]:
+        if truncated_len >= len(text):
+            return None
+        raw_stop = request.stop
+        if isinstance(raw_stop, str):
+            user_stops = [raw_stop] if raw_stop else []
+        elif isinstance(raw_stop, list):
+            user_stops = [seq for seq in raw_stop if isinstance(seq, str) and seq]
+        else:
+            user_stops = []
+        for seq in user_stops:
+            if text.startswith(seq, truncated_len):
+                return seq
+        return None
+
+    def _record_truncated_user_stop_sequence(
+        self, status: Union[StreamStatus, StreamStatusSync]
+    ) -> None:
+        if (
+            self.tokenizer is None
+            or status.matched_stop_sequence is not None
+            or len(status.output_ids) >= len(status.output_ids_list)
+        ):
+            return
+        raw_stop = status.request.stop
+        if not isinstance(raw_stop, (str, list)) or not raw_stop:
+            return
+        full_text = self.tokenizer.decode(status.output_ids_list)
+        kept_text = self.tokenizer.decode(status.output_ids)
+        if full_text.startswith(kept_text):
+            matched = self._match_user_stop_sequence(
+                status.request, full_text, len(kept_text)
+            )
+        else:
+            removed_text = self.tokenizer.decode(
+                status.output_ids_list[len(status.output_ids) :]
+            ).lstrip("\ufffd")
+            matched = self._match_user_stop_sequence(status.request, removed_text, 0)
+        if matched is not None:
+            status.matched_stop_sequence = matched
+
     def _process_stop_words(
         self,
         delta_string: str,
@@ -759,6 +1184,10 @@ class CustomChatRenderer:
             )
             if len(truncated) < len(delta_string):
                 status.finish_reason = FinisheReason.stop
+                if status.matched_stop_sequence is None:
+                    status.matched_stop_sequence = self._match_user_stop_sequence(
+                        status.request, delta_string, len(truncated)
+                    )
 
         # Check if should buffer (only if didn't truncate at complete stop word)
         # In non-streaming mode, never buffer since all tokens arrive at once
@@ -769,6 +1198,15 @@ class CustomChatRenderer:
         )
 
         return truncated, should_buffer
+
+    def _update_status_output(
+        self, status, output, check_finish_func, remove_stop_word_ids_func
+    ):
+        status.update_output(output, check_finish_func, remove_stop_word_ids_func)
+        self._record_truncated_user_stop_sequence(status)
+        self._accumulate_compact_logprobs(
+            status, output.output_ids, self._compact_payload(output)
+        )
 
     async def _update_single_status(
         self,
@@ -781,20 +1219,19 @@ class CustomChatRenderer:
     ) -> OutputDelta:
         if status.finish_reason != None:
             return await self._create_empty_delta(status.output.aux_info)
-        status.update_output(
+        self._update_status_output(
+            status,
             output,
             functools.partial(self._check_finish_reason, max_new_tokens=max_new_tokens),
             self._remove_stop_word_ids,
         )
         decoded_prev_token = self.tokenizer.decode(status.prev_token_id)
         decoded_string = self.tokenizer.decode(status.tokens_to_decode)
-        # For some tokenizers (e.g. ChatGLM), decode a single token differs from decode a list of tokens.
-        if is_streaming:
-            if len(decoded_string) > 0 and "\ufffd" == decoded_string[-1]:
-                return await self._create_empty_delta(output.aux_info)
-        else:
-            while (len(decoded_string) > 0) and ("\ufffd" == decoded_string[-1]):
-                decoded_string = decoded_string[:-1]
+        decoded_string, _ = self._prepare_decoded_string_for_emit(
+            status, decoded_string, is_streaming, is_final=output.finished
+        )
+        if decoded_string is None:
+            return await self._create_empty_delta(output.aux_info)
         status.delta_output_string = decoded_string[len(decoded_prev_token) :]
 
         # Process stop words: truncate complete stop words, detect partial stop words
@@ -806,6 +1243,8 @@ class CustomChatRenderer:
             status,
         )
 
+        if not should_buffer:
+            self._trim_compact_logprobs(status, status.delta_output_string)
         if should_buffer:
             return await self._create_empty_delta(output.aux_info)
 
@@ -815,7 +1254,11 @@ class CustomChatRenderer:
             status.update_result()
             delta = OutputDelta(
                 output_str=status.delta_output_string,
-                logprobs=await self._generate_log_probs(status, output),
+                logprobs=(
+                    self._take_compact_logprobs(status)
+                    if status.compact_logprobs
+                    else await self._generate_log_probs(status, output)
+                ),
                 input_length=output.aux_info.input_len,
                 output_length=output.aux_info.output_len,
                 reuse_length=output.aux_info.reuse_len,
@@ -839,6 +1282,20 @@ class CustomChatRenderer:
                 for i in range(n)
             ]
         )
+
+    def _count_tokens(self, text: str) -> int:
+        if not text:
+            return 0
+        encode = getattr(self.tokenizer, "encode", None)
+        if callable(encode):
+            try:
+                return len(encode(text, add_special_tokens=False))
+            except TypeError:
+                return len(encode(text))
+        tokenize = getattr(self.tokenizer, "tokenize", None)
+        if callable(tokenize):
+            return len(tokenize(text))
+        return 0
 
     def _split_reasoning_text_and_content(
         self, item: OutputDelta, think_status: ThinkStatus
@@ -880,6 +1337,8 @@ class CustomChatRenderer:
                 think_status.decision_token_ids = []
 
             if output_len == 0:
+                if think_status.enable_think_mode and item.think_tokens is not None:
+                    think_status.think_tokens = item.think_tokens
                 return DeltaMessage(content="")
             update_think_tokens = think_status.in_think_mode
             while processing_index < output_len:
@@ -916,9 +1375,21 @@ class CustomChatRenderer:
                     think_status.think_buffer = ""
 
             if think_status.enable_think_mode and update_think_tokens:
-                if not think_status.is_streaming:
-                    think_status.think_tokens = item.output_length - len(
-                        self.tokenizer.tokenize(content or "")
+                if item.think_tokens is not None:
+                    think_status.think_tokens = item.think_tokens
+                elif not think_status.in_think_mode:
+                    end_and_content_tokens = self._count_tokens(
+                        self.think_end_tag + (content or "")
+                    )
+                    think_status.think_tokens = max(
+                        think_status.think_tokens,
+                        item.output_length - end_and_content_tokens,
+                    )
+                elif think_status.is_streaming:
+                    pending_tokens = self._count_tokens(think_status.think_buffer)
+                    think_status.think_tokens = max(
+                        think_status.think_tokens,
+                        item.output_length - pending_tokens,
                     )
                 else:
                     think_status.think_tokens = item.output_length
@@ -928,6 +1399,7 @@ class CustomChatRenderer:
 
         elif isinstance(item.output_str, DeltaMessage):
             message = item.output_str
+            ran_adaptive_split = False
             if (
                 think_status.thinking_mode == ThinkingMode.ADAPTIVE
                 and message.reasoning_content is None
@@ -937,6 +1409,7 @@ class CustomChatRenderer:
                 # A tool detector may wrap otherwise unparsed text in a
                 # DeltaMessage. Run that text through the same adaptive state
                 # machine while preserving any parsed tool calls.
+                ran_adaptive_split = True
                 item.output_str = message.content
                 try:
                     split_message = self._split_reasoning_text_and_content(
@@ -963,15 +1436,18 @@ class CustomChatRenderer:
                 think_status.decision_made = True
                 think_status.in_think_mode = False
 
-            if not think_status.is_streaming:
-                think_status.think_tokens = len(
-                    self.tokenizer.tokenize(message.reasoning_content or "")
-                )
-            else:
-                has_content_or_tool_calls = message.content or message.tool_calls
-                has_reasoning = message.reasoning_content
-                if has_reasoning and not has_content_or_tool_calls:
-                    think_status.think_tokens = item.output_length
+            if not ran_adaptive_split:
+                if not think_status.is_streaming:
+                    think_status.think_tokens = self._count_tokens(
+                        message.reasoning_content or ""
+                    )
+                elif item.think_tokens is not None:
+                    think_status.think_tokens = item.think_tokens
+                else:
+                    has_content_or_tool_calls = message.content or message.tool_calls
+                    has_reasoning = message.reasoning_content
+                    if has_reasoning and not has_content_or_tool_calls:
+                        think_status.think_tokens = item.output_length
             return message
 
         else:
@@ -994,7 +1470,15 @@ class CustomChatRenderer:
                     delta=delta,
                     logprobs=(
                         ChoiceLogprobs(
-                            content=[item.logprobs] if item.logprobs != None else None,
+                            content=(
+                                (
+                                    item.logprobs
+                                    if isinstance(item.logprobs, list)
+                                    else [item.logprobs]
+                                )
+                                if item.logprobs is not None
+                                else None
+                            ),
                             refusal=None,
                         )
                         if item.logprobs != None
@@ -1044,6 +1528,20 @@ class CustomChatRenderer:
                 raise Exception("last output should not be None")
             aux_info = buffer.output.aux_info
             pending_output = buffer.delta_output_string
+            if (
+                buffer.request.logprobs
+                and not pending_output
+                and len(buffer.output_ids) > len(buffer.last_output_ids)
+            ):
+                decoded_string, _ = self._prepare_decoded_string_for_emit(
+                    buffer,
+                    self.tokenizer.decode(buffer.tokens_to_decode),
+                    is_streaming,
+                    is_final=True,
+                )
+                pending_output = decoded_string[
+                    len(self.tokenizer.decode(buffer.prev_token_id)) :
+                ]
             if not think_status.decision_made:
                 pending_output = think_status.think_buffer + pending_output
                 think_status.decision_made = True
@@ -1053,10 +1551,29 @@ class CustomChatRenderer:
             trunc_string = truncate_response_with_stop_words(
                 pending_output, stop_words_str, is_streaming
             )
+            self._trim_compact_logprobs(buffer, trunc_string)
+            if (
+                len(trunc_string) < len(pending_output)
+                and buffer.matched_stop_sequence is None
+            ):
+                buffer.matched_stop_sequence = self._match_user_stop_sequence(
+                    buffer.request, pending_output, len(trunc_string)
+                )
+            # Attach the last token's logprob only when pending text is being
+            # flushed; with empty pending text the entry would duplicate the
+            # last one already emitted (empty-delta chunk with a stale logprob).
             output_items.append(
                 OutputDelta(
                     trunc_string,
-                    await self._generate_log_probs(buffer, buffer.output),
+                    (
+                        self._take_compact_logprobs(buffer)
+                        if buffer.compact_logprobs
+                        else (
+                            await self._generate_log_probs(buffer, buffer.output)
+                            if trunc_string
+                            else None
+                        )
+                    ),
                     aux_info.input_len,
                     aux_info.output_len,
                     aux_info.reuse_len,
@@ -1112,6 +1629,7 @@ class CustomChatRenderer:
                         content="",
                     ),
                     finish_reason=buffer.finish_reason,
+                    matched_stop_sequence=buffer.matched_stop_sequence,
                 )
                 for i, buffer in enumerate(buffer_list)
             ],
@@ -1325,6 +1843,7 @@ class CustomChatRenderer:
             functools.partial(self._check_finish_reason, max_new_tokens=max_new_tokens),
             self._remove_stop_word_ids,
         )
+        self._record_truncated_user_stop_sequence(status)
         decoded_prev_token = self.tokenizer.decode(status.prev_token_id)
         decoded_string = self.tokenizer.decode(status.tokens_to_decode)
         # For some tokenizers (e.g. ChatGLM), decode a single token differs from decode a list of tokens.
@@ -1440,10 +1959,21 @@ class CustomChatRenderer:
             trunc_string = truncate_response_with_stop_words(
                 buffer.delta_output_string, stop_words_str, is_streaming
             )
+            if (
+                len(trunc_string) < len(buffer.delta_output_string)
+                and buffer.matched_stop_sequence is None
+            ):
+                buffer.matched_stop_sequence = self._match_user_stop_sequence(
+                    buffer.request, buffer.delta_output_string, len(trunc_string)
+                )
             output_items.append(
                 OutputDelta(
                     trunc_string,
-                    self._generate_log_probs_sync(buffer, all_probs, output_ids),
+                    (
+                        self._generate_log_probs_sync(buffer, all_probs, output_ids)
+                        if trunc_string
+                        else None
+                    ),
                     input_len,
                     output_len,
                     reuse_len,
@@ -1481,6 +2011,7 @@ class CustomChatRenderer:
                         content="",
                     ),
                     finish_reason=buffer.finish_reason,
+                    matched_stop_sequence=buffer.matched_stop_sequence,
                 )
                 for i, buffer in enumerate(buffer_list)
             ],
@@ -1767,7 +2298,7 @@ class CustomChatRenderer:
             extra_outputs = response.extra_outputs or extra_outputs
 
         if usage == None:
-            logging.warning(f"No usage returned from stream response. use empty value.")
+            logging.warning("No usage returned from stream response. use empty value.")
             usage = UsageInfo(prompt_tokens=0, total_tokens=0, completion_tokens=0)
         chat_response = ChatCompletionResponse(
             choices=all_choices,

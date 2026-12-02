@@ -5,6 +5,7 @@ from typing import Any, Optional
 import torch
 from torch import nn
 
+from rtp_llm.config.layer_partition import local_layer_range
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.device.device_type import DeviceType, get_device_type
 from rtp_llm.model_loader.model_weight_info import ModelWeights
@@ -18,7 +19,6 @@ from rtp_llm.models_py.model_desc.hidden_state_capture import (
 )
 from rtp_llm.models_py.modules import AttnImplFactory
 from rtp_llm.models_py.modules.factory.attention.attn_factory import AttentionImpl
-from rtp_llm.ops import DeviceResourceConfig
 from rtp_llm.ops.compute_ops import (
     KVCache,
     PyModelInitResources,
@@ -37,9 +37,6 @@ class GptModelBase(nn.Module):
         max_generate_batch_size: int,
         fmha_config=None,  # Optional FMHAConfig
         py_hw_kernel_config=None,  # Optional HWKernelConfig
-        device_resource_config: Optional[
-            DeviceResourceConfig
-        ] = None,  # Optional DeviceResourceConfig
     ) -> None:
         super().__init__()
         self.config = config
@@ -47,11 +44,11 @@ class GptModelBase(nn.Module):
         self.weight = weight
         self.fmha_config = fmha_config
         self.py_hw_kernel_config = py_hw_kernel_config
-        self.micro_batch_size: int = (
-            1
-            if device_resource_config
-            and device_resource_config.enable_layer_micro_batch == 0
-            else 2
+        self.decode_cascade_max_requests = (
+            max_generate_batch_size
+            if py_hw_kernel_config
+            and getattr(py_hw_kernel_config, "enable_decode_cascade_attention", False)
+            else 0
         )
         self.layer_num: int = config.num_layers
         self.vocab_size: int = config.vocab_size
@@ -61,17 +58,47 @@ class GptModelBase(nn.Module):
         self._mtp_aux_capture_layer_ids = tuple(
             config.capture_aux_hidden_layer_ids or ()
         )
-        self._mtp_aux_capture_layer_id_set = frozenset(
-            self._mtp_aux_capture_layer_ids
-        )
+        self._mtp_aux_capture_layer_id_set = frozenset(self._mtp_aux_capture_layer_ids)
         self._mtp_target_hidden_states: Optional[torch.Tensor] = None
         self._mtp_target_graph_buffer: Optional[torch.Tensor] = None
         self._mtp_target_prompt_buffer: Optional[torch.Tensor] = None
         self._mtp_aux_capture_buffer: Optional[torch.Tensor] = None
         self._mtp_aux_capture_rows = 0
         self._mtp_aux_capture_index = 0
+        self._mtp_aux_capture_expected_parts = 0
 
         self._capture_context = CaptureContext.unsupported()
+        self._decode_gate = None
+        self._dynamic_decode_enabled = False
+        self.decode_backend_plan = {}
+
+    def set_decode_backend_gate(self, names) -> None:
+        from rtp_llm.models_py.modules.factory.attention.attn_factory import (
+            DECODE_MHA_IMPS,
+        )
+
+        self.decode_backend_plan.clear()
+        if names is None:
+            self._decode_gate = None
+            return
+        registry = {cls.__name__: cls for cls in DECODE_MHA_IMPS}
+        if not names or any(name not in registry for name in names):
+            raise ValueError("decode gate contains no backend or an unknown backend")
+        self._decode_gate = frozenset(registry[name] for name in names)
+
+    def configure_dynamic_decode(self, enabled: bool) -> None:
+        if enabled and not self._decode_gate:
+            raise RuntimeError(
+                "dynamic decode cannot start before precision qualification"
+            )
+        if enabled and getattr(self.config, "headwise_config", None) is not None:
+            logging.warning(
+                "dynamic decode disabled, falling back to static path: "
+                "precision gate does not qualify headwise attention"
+            )
+            enabled = False
+        self._dynamic_decode_enabled = enabled
+        self.decode_backend_plan.clear()
 
     def _init_capture_context(
         self,
@@ -96,6 +123,14 @@ class GptModelBase(nn.Module):
 
     def capture_context(self, requested: bool) -> CaptureContext:
         return self._capture_context.for_forward(requested)
+
+    def layer_ids(self) -> range:
+        """Global layer IDs constructed and executed by this model instance."""
+        return local_layer_range(self.config, self.parallelism_config)
+
+    def make_empty_intermediate_tensors(self, hidden_template: Any) -> dict[str, Any]:
+        """Build this model's stage-boundary inputs for stage-local PP warmup."""
+        return {"hidden_states": hidden_template}
 
     def initialize(self, init_resource: PyModelInitResources) -> bool:
         self.kv_cache = init_resource.kv_cache
@@ -124,6 +159,50 @@ class GptModelBase(nn.Module):
         cuda_graph_selection_mode: Optional[str] = None,
     ) -> AttentionImpl | dict[str, AttentionImpl]:
         attention_inputs = get_attention_inputs_value(inputs)
+        if getattr(self, "_dynamic_decode_enabled", False) and is_cuda_graph:
+            from rtp_llm.config.cuda_graph import CudaGraphSelectionMode
+            from rtp_llm.models_py.modules.factory.attention.dispatch.backend_selector import (
+                instantiate_decode_backend,
+                select_decode_backend,
+            )
+
+            mode = CudaGraphSelectionMode(
+                cuda_graph_selection_mode or CudaGraphSelectionMode.DECODE_GRAPH
+            )
+            primary = (
+                next(iter(attention_inputs.values()))
+                if isinstance(attention_inputs, Mapping)
+                else attention_inputs
+            )
+            if mode == CudaGraphSelectionMode.DECODE_GRAPH and not primary.is_prefill:
+                if isinstance(attention_inputs, Mapping) and len(attention_inputs) != 1:
+                    raise RuntimeError(
+                        "dynamic decode does not support multiple cache groups"
+                    )
+                primary.headwise_config = getattr(self.config, "headwise_config", None)
+                primary.is_cuda_graph = True
+                batch = primary.input_lengths.numel()
+                if batch not in self.decode_backend_plan:
+                    selected = select_decode_backend(self, primary, self._decode_gate)
+                    if selected is not None:
+                        self.decode_backend_plan[batch] = selected
+                    else:
+                        logging.warning(
+                            "dynamic decode static fallback batch=%d: no eligible "
+                            "backend for this CUDA Graph bucket",
+                            batch,
+                        )
+                if batch in self.decode_backend_plan:
+                    cls = self.decode_backend_plan[batch]
+                    instance = instantiate_decode_backend(self, primary, cls)
+                    logging.info(
+                        "dynamic decode capture batch=%d backend=%s",
+                        batch,
+                        cls.__name__,
+                    )
+                    if isinstance(attention_inputs, Mapping):
+                        return {next(iter(attention_inputs)): instance}
+                    return instance
         if isinstance(attention_inputs, Mapping):
             fmha_group_tags = self._get_fmha_group_tags()
             selected_group_inputs = (
@@ -141,8 +220,12 @@ class GptModelBase(nn.Module):
                     weight=self.weight,
                     attn_inputs=group_inputs,
                     fmha_config=self.fmha_config,
+                    hw_kernel_config=self.py_hw_kernel_config,
                     is_cuda_graph=is_cuda_graph,
                     cuda_graph_selection_mode=cuda_graph_selection_mode,
+                    decode_cascade_max_requests=getattr(
+                        self, "decode_cascade_max_requests", 0
+                    ),
                 )
                 for tag, group_inputs in selected_group_inputs
             }
@@ -152,33 +235,54 @@ class GptModelBase(nn.Module):
             weight=self.weight,
             attn_inputs=attention_inputs,
             fmha_config=self.fmha_config,
+            hw_kernel_config=self.py_hw_kernel_config,
             is_cuda_graph=is_cuda_graph,
             cuda_graph_selection_mode=cuda_graph_selection_mode,
+            decode_cascade_max_requests=getattr(self, "decode_cascade_max_requests", 0),
         )
 
     def _get_fmha_group_tags(self) -> Optional[list[str]]:
         """Model hook: None means every attention-input tag requires FMHA."""
         return None
 
-    def begin_aux_hidden_capture(
-        self, hidden_states: torch.Tensor, is_target_verify: bool
-    ) -> None:
-        """Start one target auxiliary-hidden capture.
+    def _aux_hidden_capture_parts(self) -> tuple[int, int]:
+        """Count configured boundaries before and through this model's layers."""
+        if not self._mtp_aux_capture_layer_ids:
+            return 0, 0
+        layer_ids = self.layer_ids()
+        previous_parts = sum(
+            layer_id < layer_ids[0] for layer_id in self._mtp_aux_capture_layer_ids
+        )
+        expected_parts = sum(
+            layer_id <= layer_ids[-1] for layer_id in self._mtp_aux_capture_layer_ids
+        )
+        return previous_parts, expected_parts
 
-        Decode graphs keep one grow-only buffer so every captured batch bucket
-        writes to a stable address. Prompt prefill owns a separate grow-only
-        buffer because its token count can exceed the decode graph capacity.
+    def begin_aux_hidden_capture(
+        self,
+        hidden_states: torch.Tensor,
+        is_target_verify: bool,
+        upstream_hidden: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Capture this model's configured layers after any upstream prefix.
+
+        Prompt and verify use separate grow-only buffers so prompt growth does
+        not change the addresses used by decode graphs. The executor snapshots
+        PP outputs before another forward can reuse these buffers.
         """
         self._mtp_target_hidden_states = None
         self._mtp_aux_capture_buffer = None
         self._mtp_aux_capture_rows = int(hidden_states.shape[0])
-        self._mtp_aux_capture_index = 0
+        previous_parts, expected_parts = self._aux_hidden_capture_parts()
+        # Local captures append after the slots supplied by upstream stages.
+        self._mtp_aux_capture_index = previous_parts
+        self._mtp_aux_capture_expected_parts = expected_parts
 
-        layer_ids = self._mtp_aux_capture_layer_ids
-        if not layer_ids:
+        if expected_parts == 0:
             return
 
-        width = len(layer_ids) * int(hidden_states.shape[-1])
+        hidden_width = int(hidden_states.shape[-1])
+        width = expected_parts * hidden_width
         buffer = (
             self._mtp_target_graph_buffer
             if is_target_verify
@@ -200,7 +304,10 @@ class GptModelBase(nn.Module):
                 self._mtp_target_graph_buffer = buffer
             else:
                 self._mtp_target_prompt_buffer = buffer
-        self._mtp_aux_capture_buffer = buffer
+        self._mtp_aux_capture_buffer = buffer[: self._mtp_aux_capture_rows]
+        if previous_parts:
+            prefix_width = previous_parts * hidden_width
+            self._mtp_aux_capture_buffer[:, :prefix_width].copy_(upstream_hidden)
 
     def capture_aux_hidden(
         self,
@@ -229,7 +336,8 @@ class GptModelBase(nn.Module):
         self._mtp_aux_capture_index += 1
 
     def finish_aux_hidden_capture(self) -> None:
-        expected_parts = len(self._mtp_aux_capture_layer_ids)
+        """Validate this stage's prefix; only a complete target publishes it."""
+        expected_parts = self._mtp_aux_capture_expected_parts
         if expected_parts == 0:
             return
         if self._mtp_aux_capture_index != expected_parts:
@@ -239,13 +347,10 @@ class GptModelBase(nn.Module):
             )
         if self._mtp_aux_capture_buffer is None:
             raise RuntimeError("auxiliary hidden capture buffer is unavailable")
-        self._mtp_target_hidden_states = self._mtp_aux_capture_buffer[
-            : self._mtp_aux_capture_rows
-        ]
+        if self.layer_num - 1 in self.layer_ids():
+            self._mtp_target_hidden_states = self._mtp_aux_capture_buffer
 
-    def get_mtp_target_hidden_states(
-        self, num_tokens: int
-    ) -> Optional[torch.Tensor]:
+    def get_mtp_target_hidden_states(self, num_tokens: int) -> Optional[torch.Tensor]:
         hidden = self._mtp_target_hidden_states
         if hidden is None:
             return None

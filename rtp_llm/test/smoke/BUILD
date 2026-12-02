@@ -20,22 +20,31 @@ py_test(
     ),
     main = "disk_path_preparation_test.py",
     imports = [".."],
-    deps = [
-        "//rtp_llm/test/utils:device_resource",
-        "//rtp_llm/test/utils:maga_server_manager",
-        "//rtp_llm/test/utils:test_util",
-        "//rtp_llm:dashscope",
-        "//rtp_llm:fastapi",
-        "//rtp_llm:jieba",
-        "//rtp_llm:json5",
-        "//rtp_llm:openai",
-        "//rtp_llm:partial_json_parser",
-        "//rtp_llm:psutil",
-        "//rtp_llm:pydantic",
-        "//rtp_llm:testlib",
-        "//rtp_llm:tiktoken",
-        "//rtp_llm:uvicorn",
-    ],
+    deps = SMOKE_FRAMEWORK_DEPS,
+)
+
+
+py_test(
+    name = "openai_comparer_test",
+    srcs = glob(
+        ["*.py", "test/openai_comparer_test.py"],
+        exclude = ["entry.py"],
+    ),
+    main = "test/openai_comparer_test.py",
+    imports = [".."],
+    deps = SMOKE_FRAMEWORK_DEPS,
+)
+
+py_test(
+    name = "anthropic_comparer_test",
+    srcs = glob(
+        ["*.py", "test/anthropic_comparer_test.py"],
+        exclude = ["entry.py"],
+    ),
+    main = "test/anthropic_comparer_test.py",
+    imports = [".."],
+    env = {"GPU_COUNT": "0"},
+    deps = SMOKE_FRAMEWORK_DEPS,
 )
 
 py_test(
@@ -63,10 +72,42 @@ py_test(
     ],
 )
 
+py_test(
+    name = "writeback_acceptance_test",
+    srcs = [
+        "writeback_acceptance.py",
+        "writeback_acceptance_test.py",
+    ],
+)
+
 exports_files([
     "entry.py",
     "data/prompt_candidates.json",
 ])
+
+py_test(
+    name = "writeback_smoke_test",
+    srcs = glob(["*.py"], exclude = ["entry.py"]),
+    main = "writeback_smoke_test.py",
+    imports = [".."],
+    data = ["data/model/qwen25/q_r_dp_sep_p2p_writeback.json"],
+    deps = [
+        "//rtp_llm/test/utils:device_resource",
+        "//rtp_llm/test/utils:maga_server_manager",
+        "//rtp_llm/test/utils:test_util",
+        "//rtp_llm:dashscope",
+        "//rtp_llm:fastapi",
+        "//rtp_llm:jieba",
+        "//rtp_llm:json5",
+        "//rtp_llm:openai",
+        "//rtp_llm:partial_json_parser",
+        "//rtp_llm:psutil",
+        "//rtp_llm:pydantic",
+        "//rtp_llm:testlib",
+        "//rtp_llm:tiktoken",
+        "//rtp_llm:uvicorn",
+    ],
+)
 
 filegroup(
     name = "smoke_model_configs",
@@ -94,7 +135,9 @@ load("//rtp_llm/test/smoke:suites_sm100.bzl", "sm100_suites")
 load("//rtp_llm/test/smoke:suites_sm120.bzl", "sm120_suites")
 load("//rtp_llm/test/smoke:suites_rocm_oss.bzl", "rocm_oss_suites")
 load("//rtp_llm/test/smoke:suites_remote_cache.bzl", "remote_cache_suites")
+load("//rtp_llm/test/smoke:suites_pp.bzl", "pp_suites")
 load("//rtp_llm/test/smoke:suites_ppu.bzl", "ppu_suites")
+
 
 h20_oss_suites()
 cuda13_suites()
@@ -103,6 +146,7 @@ sm100_suites()
 sm120_suites()
 rocm_oss_suites()
 remote_cache_suites()
+pp_suites(gpu_type = ["H20_CU13"])
 ppu_suites()
 
 # ============================================================================
@@ -126,6 +170,7 @@ test_suite(
         ":smoke_h20_mla",
         ":smoke_h20_moe",
         ":smoke_h20_next",
+        ":smoke_pp_ci",
         ":smoke_h20_kimi_linear",
         ":smoke_h20_grammar_heavy",
         ":smoke_cuda_remote_cache",
@@ -142,11 +187,32 @@ test_suite(
         ":smoke_sm100_moe",
         ":smoke_sm120_dense",
         ":smoke_sm120_moe",
+        ":smoke_sm120_qwen4_exp",
         ":smoke_ppu_pd",
         ":smoke_ppu_qwen35_basic",
         ":smoke_ppu_qwen35_func",
     ],
 )
+
+# Supply QWEN4_EXP_CHECKPOINT for an expert-only ModelOpt NVFP4 checkpoint.
+# These profiles reuse the generation, golden, QSA and cache assertions.
+[
+    custom_smoke_test(
+        name = name,
+        main = "qwen4_exp_smoke_test.py",
+        smoke_args = "--load_method scratch --act_type BF16 --tp_size %d --ep_size %d --world_size %d --moe_strategy nvfp4_marlin --fp4_moe_op marlin --use_deepep_moe 0 --enable_fp32_lm_head 0 --reserver_runtime_mem_mb 4096 --max_seq_len 32768 --seq_size_per_block 128 --kernel_seq_size_per_block 128 --enable_cuda_graph 0 --reuse_cache 1" % (world_size, world_size, world_size) + speculative_args,
+        gpu_type = [gpu],
+        test_envs = {"QWEN4_REQUIRE_NVFP4": "1"},
+        data = ["//rtp_llm:sdk", ":smoke_framework_srcs", "data/model/qwen4_exp/q_r_qwen4_exp_fp8_full.json"],
+        deps = ["//rtp_llm:transformers"],
+    )
+    for name, speculative_args, gpu, world_size in [
+        ("qwen4_exp_nvfp4_source_tp2", "", "H20", 2),
+        ("qwen4_exp_nvfp4_source_tp2_mtp", " --sp_type mtp --sp_model_type qwen4_exp_mtp --sp_act_type BF16 --gen_num_per_cycle 3", "H20", 2),
+        ("qwen4_exp_nvfp4_source_tp8_sm120", "", "RTX_5000_PRO_CU13", 8),
+        ("qwen4_exp_nvfp4_source_tp8_mtp_sm120", " --sp_type mtp --sp_model_type qwen4_exp_mtp --sp_act_type BF16 --gen_num_per_cycle 3", "RTX_5000_PRO_CU13", 8),
+    ]
+]
 
 # Frontend, a real FlexLB master, separate prefill/decode, and two ViT workers.
 # Five real requests with the same image check that FlexLB keeps sending
@@ -165,9 +231,7 @@ smoke_test(
         "vit_0": ["MM_CACHE_GPU_MAX_BYTES=2147483648", "MM_CACHE_CPU_MAX_BYTES=2147483648"],
         "vit_1": ["MM_CACHE_GPU_MAX_BYTES=2147483648", "MM_CACHE_CPU_MAX_BYTES=2147483648"],
     },
-    data = [
-        ":flexlb_runtime_bundle",
-    ],
+    data = ["//rtp_llm/flexlb:flexlb_jar", "//rtp_llm/flexlb:smoke_java_runtime"],
     gpu_type = ["SM103_CU13"],
     sleep_time_qr = 2,
     test_envs = {
@@ -180,10 +244,15 @@ smoke_test(
 custom_smoke_test(
     name = "deepseek_v41_flash_ced_dspark_pd_cp2_dp2_sm100_arm",
     main = "deepseek_v41_full_contract_test.py",
-    smoke_args = "--tp_size 2 --ep_size 2 --dp_size 1 --world_size 4 --act_type BF16 --fp8_kv_cache 1 --seq_size_per_block 256 --kernel_seq_size_per_block 128 --max_seq_len 4096 --max_context_batch_size 1 --concurrency_limit 4 --reuse_cache 1 --load_method fastsafetensors --reserver_runtime_mem_mb 24576 --cache_store_rdma_mode 0 --use_local 1 --load_cache_timeout_ms 120000 --prefill_cp_kv_cache_sharded 1 --prefill_cp_size 2 --sp_type dspark --sp_model_type deepseek_v41_dspark --sp_act_type BF16 --gen_num_per_cycle 3",
+    smoke_args = "--tp_size 2 --ep_size 2 --dp_size 1 --world_size 4 --act_type BF16 --fp8_kv_cache 1 --seq_size_per_block 256 --kernel_seq_size_per_block 128 --max_seq_len 4096 --max_context_batch_size 1 --concurrency_limit 4 --reuse_cache 1 --load_method fastsafetensors --reserver_runtime_mem_mb 24576 --cache_store_rdma_mode 0 --use_local 1 --load_cache_timeout_ms 120000 --prefill_cp_kv_cache_sharded 1 --prefill_cp_size 2 --sp_type dspark --sp_model_type deepseek_v41_dspark --sp_act_type BF16 --gen_num_per_cycle 3 --resident_weights_mode dev",
     gpu_type = ["SM100_ARM_CU13"],
     tags = ["dsv41_cuda13", "model_contract", "pd_contract", "dspark_contract"],
-    test_envs = {"RTP_TEST_WATCHDOG_SECONDS": "3600"},
+    # Cold-path budget: the two ~94 GiB engram shards stage under NAS
+    # contention from the concurrent lane tests (the 0731 case loads the
+    # same 476 GB checkpoint in parallel), which stretches the measured
+    # solo cold run (~1777s) past 3600s; same cold-NAS-variance reason
+    # v4_pro carries 3600 over the 1800 default.
+    test_envs = {"RTP_TEST_WATCHDOG_SECONDS": "5400"},
     data = [
         "//rtp_llm:sdk",
         "data/model/deepseek_v41/full_feature_cp2_dp2.json",
@@ -191,6 +260,7 @@ custom_smoke_test(
         "deepseek_v41_pd_contract_test.py",
         "deepseek_v41_dspark_contract_test.py",
     ],
+    deps = ["//rtp_llm/resident_weights"],
 )
 
 custom_smoke_test(

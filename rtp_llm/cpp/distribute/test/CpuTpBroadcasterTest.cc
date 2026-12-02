@@ -100,7 +100,7 @@ int connectWithRetry(const std::string& path) {
             return -1;
         }
 
-        struct sockaddr_un addr {};
+        struct sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
         std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
         if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0) {
@@ -123,7 +123,7 @@ int fakePeerSendRank(const std::string& base, int peer_rank) {
     return rc;
 }
 
-int fakeServerWrongProbe(const std::string& base) {
+int fakeServer(const std::string& base, char probe, const std::function<int(int)>& send_frames = {}) {
     const std::string path = socketPath(base);
     ::unlink(path.c_str());
 
@@ -133,7 +133,7 @@ int fakeServerWrongProbe(const std::string& base) {
         return 1;
     }
 
-    struct sockaddr_un addr {};
+    struct sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
     if (::bind(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
@@ -160,9 +160,11 @@ int fakeServerWrongProbe(const std::string& base) {
     if (readAllRaw(fd, &peer_rank, sizeof(peer_rank)) != static_cast<ssize_t>(sizeof(peer_rank))) {
         rc = 1;
     }
-    const char wrong_probe = 0x13;
-    if (writeAllRaw(fd, &wrong_probe, sizeof(wrong_probe)) != static_cast<ssize_t>(sizeof(wrong_probe))) {
+    if (writeAllRaw(fd, &probe, sizeof(probe)) != static_cast<ssize_t>(sizeof(probe))) {
         rc = 1;
+    }
+    if (rc == 0 && send_frames) {
+        rc = send_frames(fd);
     }
     ::close(fd);
     ::close(listen_fd);
@@ -289,6 +291,181 @@ void runHappyPath(int tp_size) {
     cleanupTempBase(base, tp_size);
 }
 
+// A stop can arrive after root checked the step boundary, including before a
+// receiver consumes already-published inputs. Every frame and later model
+// collective of that step must still complete on every rank.
+void runStopDuringStep(int tp_size) {
+    const auto base = makeTempBase();
+    int        requested[2];
+    ASSERT_EQ(::pipe(requested), 0);
+    std::vector<pid_t> pids;
+    for (int rank = 0; rank < tp_size; ++rank) {
+        pids.push_back(spawnChild([=] {
+            auto& bcast = CpuTpBroadcaster::instance();
+            bcast.reset();
+            bcast.initialize(rank, tp_size, base);
+            constexpr size_t  kBytes = 8 * 1024 * 1024;
+            std::vector<char> payload(kBytes, rank == 0 ? 42 : 0);
+            if (rank == 0) {
+                ::close(requested[1]);
+                char ack = 0;
+                if (readAllRaw(requested[0], &ack, 1) != 1 || ack != 1)
+                    return 1;
+                // Simulate root having entered the step before the request.
+                bcast.broadcast(payload.data(), payload.size(), 0);
+                int next_phase = 19;
+                bcast.broadcast(&next_phase, sizeof(next_phase), 0);
+                if (!bcast.shouldStop(false))
+                    return 1;
+                bcast.finish();
+                bcast.finish();
+                ::close(requested[0]);
+            } else {
+                ::close(requested[0]);
+                if (rank == tp_size - 1) {
+                    bcast.requestStop();
+                    bcast.requestStop();
+                    if (bcast.shouldStop(true))
+                        return 1;
+                    const char ack = 1;
+                    if (::write(requested[1], &ack, 1) != 1)
+                        return 1;
+                }
+                ::close(requested[1]);
+                bcast.broadcast(payload.data(), payload.size(), 0);
+                for (char value : payload) {
+                    if (value != 42)
+                        return 1;
+                }
+                int next_phase = 0;
+                bcast.broadcast(&next_phase, sizeof(next_phase), 0);
+                if (next_phase != 19)
+                    return 1;
+                if (expectThrowContains([&] { bcast.broadcast(&next_phase, sizeof(next_phase), 0); }, "step boundary"))
+                    return 1;
+                // Repeated receives fail locally after the terminal frame.
+                if (expectThrowContains([&] { bcast.broadcast(&next_phase, sizeof(next_phase), 0); }, "step boundary"))
+                    return 1;
+            }
+            bcast.reset();
+            return 0;
+        }));
+    }
+    ::close(requested[0]);
+    ::close(requested[1]);
+    expectChildrenOk(pids);
+    cleanupTempBase(base, tp_size);
+}
+
+TEST(CpuTpBroadcasterTest, StopRequestPreservesInFlightStepTp2) {
+    runStopDuringStep(2);
+}
+
+TEST(CpuTpBroadcasterTest, StopRequestPreservesWholeFanoutTp4) {
+    runStopDuringStep(4);
+}
+
+TEST(CpuTpBroadcasterTest, RootStopWakesIdleReceiverBeforeTeardown) {
+    const auto         base = makeTempBase();
+    std::vector<pid_t> pids;
+    pids.push_back(spawnChild([=] {
+        auto& bcast = CpuTpBroadcaster::instance();
+        bcast.reset();
+        bcast.initialize(0, 2, base);
+        if (!bcast.shouldStop(true))
+            return 1;
+        bcast.finish();
+        bcast.reset();
+        return 0;
+    }));
+    pids.push_back(spawnChild([=] {
+        auto& bcast = CpuTpBroadcaster::instance();
+        bcast.reset();
+        bcast.initialize(1, 2, base);
+        int       value = 0;
+        const int rc    = expectThrowContains([&] { bcast.broadcast(&value, sizeof(value), 0); }, "step boundary");
+        bcast.reset();
+        return rc;
+    }));
+    expectChildrenOk(pids);
+    cleanupTempBase(base, 2);
+}
+
+TEST(CpuTpBroadcasterTest, LateLocalStopAfterRootClosedStillCompletes) {
+    const auto base = makeTempBase();
+    int        closed[2];
+    ASSERT_EQ(::pipe(closed), 0);
+    std::vector<pid_t> pids;
+    for (int rank = 0; rank < 2; ++rank) {
+        pids.push_back(spawnChild([=] {
+            auto& bcast = CpuTpBroadcaster::instance();
+            bcast.reset();
+            bcast.initialize(rank, 2, base);
+            if (rank == 0) {
+                ::close(closed[0]);
+                bcast.finish();
+                bcast.reset();
+                const char ack = 1;
+                return ::write(closed[1], &ack, 1) == 1 ? 0 : 1;
+            }
+            ::close(closed[1]);
+            int value = 0;
+            if (expectThrowContains([&] { bcast.broadcast(&value, sizeof(value), 0); }, "step boundary"))
+                return 1;
+            char ack = 0;
+            if (readAllRaw(closed[0], &ack, 1) != 1 || ack != 1)
+                return 1;
+            bcast.requestStop();
+            bcast.requestStop();
+            bcast.reset();
+            return 0;
+        }));
+    }
+    ::close(closed[0]);
+    ::close(closed[1]);
+    expectChildrenOk(pids);
+    cleanupTempBase(base, 2);
+}
+
+TEST(CpuTpBroadcasterTest, DepartedPeerDoesNotPreventStopFanout) {
+    const auto base = makeTempBase();
+    int        closed[2];
+    ASSERT_EQ(::pipe(closed), 0);
+    std::vector<pid_t> pids;
+    for (int rank = 0; rank < 3; ++rank) {
+        pids.push_back(spawnChild([=] {
+            auto& bcast = CpuTpBroadcaster::instance();
+            bcast.reset();
+            bcast.initialize(rank, 3, base);
+            if (rank == 1) {
+                ::close(closed[0]);
+                bcast.reset();
+                const char ack = 1;
+                return ::write(closed[1], &ack, 1) == 1 ? 0 : 1;
+            }
+            ::close(closed[1]);
+            if (rank == 0) {
+                char ack = 0;
+                if (readAllRaw(closed[0], &ack, 1) != 1 || ack != 1)
+                    return 1;
+                bcast.finish();
+                bcast.finish();
+            } else {
+                int value = 0;
+                if (expectThrowContains([&] { bcast.broadcast(&value, sizeof(value), 0); }, "step boundary"))
+                    return 1;
+            }
+            ::close(closed[0]);
+            bcast.reset();
+            return 0;
+        }));
+    }
+    ::close(closed[0]);
+    ::close(closed[1]);
+    expectChildrenOk(pids);
+    cleanupTempBase(base, 3);
+}
+
 TEST(CpuTpBroadcasterTest, BroadcastHappyPathTp2) {
     runHappyPath(2);
 }
@@ -339,7 +516,7 @@ TEST(CpuTpBroadcasterTest, Rank0RejectsDuplicatePeerRank) {
 TEST(CpuTpBroadcasterTest, NonRootRejectsBadLinkProbe) {
     const std::string  base = makeTempBase();
     std::vector<pid_t> pids;
-    pids.push_back(spawnChild([=] { return fakeServerWrongProbe(base); }));
+    pids.push_back(spawnChild([=] { return fakeServer(base, 0x13); }));
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     pids.push_back(spawnChild([=] {
         auto& bcast = CpuTpBroadcaster::instance();
@@ -367,6 +544,63 @@ TEST(CpuTpBroadcasterTest, ResetAllowsNewBasePath) {
 
     cleanupTempBase(base1);
     cleanupTempBase(base2);
+}
+
+void runPeerCloseCase(const std::function<int(int)>& send_frames, const std::string& expected_error) {
+    const std::string  base = makeTempBase();
+    std::vector<pid_t> pids;
+    pids.push_back(spawnChild([&] { return fakeServer(base, 0x5a, send_frames); }));
+    pids.push_back(spawnChild([&] {
+        auto& bcast = CpuTpBroadcaster::instance();
+        bcast.reset();
+        bcast.initialize(1, 2, base);
+        int value = 0;
+        int rc    = 1;
+        try {
+            bcast.broadcast(&value, sizeof(value), 0);
+        } catch (const CpuTpPeerClosed&) {
+            rc = expected_error.empty() ? 0 : 1;
+        } catch (const std::exception& error) {
+            rc = !expected_error.empty() && std::string(error.what()).find(expected_error) != std::string::npos ? 0 : 1;
+        }
+        bcast.reset();
+        return rc;
+    }));
+    expectChildrenOk(pids);
+    cleanupTempBase(base, 2);
+}
+
+TEST(CpuTpBroadcasterTest, CleanPeerCloseHasDedicatedException) {
+    runPeerCloseCase({}, "");
+}
+
+TEST(CpuTpBroadcasterTest, TruncatedHeaderIsNotCleanPeerClose) {
+    runPeerCloseCase(
+        [](int fd) {
+            const char byte = 0;
+            return writeAllRaw(fd, &byte, sizeof(byte)) == static_cast<ssize_t>(sizeof(byte)) ? 0 : 1;
+        },
+        "frame-header read");
+}
+
+TEST(CpuTpBroadcasterTest, TruncatedPayloadIsNotCleanPeerClose) {
+    runPeerCloseCase(
+        [](int fd) {
+            struct Header {
+                uint32_t magic         = 0x52545042;
+                uint16_t version       = 1;
+                uint16_t header_bytes  = sizeof(Header);
+                uint64_t sequence      = 0;
+                uint64_t payload_bytes = sizeof(int);
+            } header;
+            static_assert(sizeof(Header) == 24);
+            const char byte = 0;
+            return writeAllRaw(fd, &header, sizeof(header)) == static_cast<ssize_t>(sizeof(header))
+                           && writeAllRaw(fd, &byte, sizeof(byte)) == static_cast<ssize_t>(sizeof(byte)) ?
+                       0 :
+                       1;
+        },
+        "payload read");
 }
 
 }  // namespace

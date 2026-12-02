@@ -1,3 +1,5 @@
+load("//rtp_llm/models_py/test:defs.bzl", "models_py_test")
+
 load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
 load("//rtp_llm/models_py/modules/dsv4/test:defs.bzl", "dsv4_sm100_py_test")
 
@@ -333,4 +335,69 @@ dsv4_sm100_py_test(
         "//rtp_llm/models_py:modules",
     ],
     visibility = ["//visibility:public"],
+)
+
+py_test(
+    name = "cutlass_nvfp4_executor_test",
+    srcs = ["cutlass_nvfp4_executor_test.py"],
+    deps = ["//rtp_llm/models_py/standalone:auto_model"],
+    env = {"GPU_COUNT": "1"},
+    tags = ["RTX_5000_PRO_CU13"],
+    exec_properties = {"gpu": "RTX_5000_PRO_CU13", "gpu_count": "1"},
+)
+
+models_py_test(
+    name = "small_moe_gemv_test",
+    src = "small_moe_gemv_test.py",
+    gpu = "RTX_5000_PRO_CU13",
+    deps = [
+        "//rtp_llm/models_py/triton_kernels/moe/test:small_moe_test_support",
+    ],
+)
+
+py_test(
+    name = "mega_moe_backend_lifecycle_test",
+    srcs = ["mega_moe_backend_lifecycle_test.py"],
+    deps = ["//rtp_llm:testlib"],
+)
+
+py_test(
+    name = "mega_moe_common_execution_test",
+    srcs = ["mega_moe_common_execution_test.py"],
+    deps = ["//rtp_llm:testlib"],
+)
+
+cuda13_sm100_py_test(
+    name = "mega_moe_input_pack_policy_test",
+    srcs = ["mega_moe_input_pack_policy_test.py"],
+    deps = [
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py:modules",
+    ],
+)
+
+# Constructor synchronization is a CPU-only contract; exercise it in normal UT.
+py_test(
+    name = "trtllm_fp4_initialization_test",
+    srcs = ["trtllm_fp4_initialization_test.py"],
+    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py:modules"],
+    target_compatible_with = select({
+        "//:using_cuda13_x86": [],
+        "//:using_cuda13_arm": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+cuda13_sm100_py_test(
+    name = "resident_moe_executors_test",
+    srcs = [
+        "grouped_moe_equivalence_test.py",
+        "resident_moe_executors_test.py",
+    ],
+    deps = [
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py:modules",
+        "//rtp_llm/resident_weights",
+    ],
+    timeout = "long",
 )

@@ -1,6 +1,23 @@
 import argparse
+import math
 
 from rtp_llm.server.server_args.util import str2bool
+
+
+def _frozen_recovery_ms(value, minimum, name):
+    try:
+        duration = int(value)
+    except (TypeError, ValueError) as error:
+        raise argparse.ArgumentTypeError(
+            f"{name} must be an integer in [{minimum}, 2147483647]"
+        ) from error
+    if not minimum <= duration <= 2147483647:
+        raise argparse.ArgumentTypeError(f"{name} must be in [{minimum}, 2147483647]")
+    return duration
+
+
+def _frozen_force_release_timeout_ms(value):
+    return _frozen_recovery_ms(value, 0, "block_tree_frozen_force_release_timeout_ms")
 
 
 def _reuse_tail_blocks(value):
@@ -29,6 +46,62 @@ def _pool_blocks(value):
     return count
 
 
+def _positive_finite_ratio(value):
+    try:
+        ratio = float(value)
+    except (TypeError, ValueError) as error:
+        raise argparse.ArgumentTypeError(
+            "SWA/full block ratio must be finite and positive"
+        ) from error
+    if not math.isfinite(ratio) or ratio <= 0:
+        raise argparse.ArgumentTypeError(
+            "SWA/full block ratio must be finite and positive"
+        )
+    return ratio
+
+
+def _decoder_pool_blocks(value):
+    try:
+        count = int(value)
+    except (TypeError, ValueError) as error:
+        raise argparse.ArgumentTypeError(
+            "decoder SWA pool blocks must be an integer"
+        ) from error
+    if count != 0 and not 2 <= count <= 2**31 - 1:
+        raise argparse.ArgumentTypeError(
+            "decoder SWA pool blocks must be 0 or in [2, 2**31-1], including block zero"
+        )
+    return count
+
+
+def _snapshot_interval_ms(value):
+    try:
+        interval = int(value)
+    except (TypeError, ValueError) as error:
+        raise argparse.ArgumentTypeError(
+            "snapshot interval must be an integer in milliseconds"
+        ) from error
+    if not 1 <= interval <= 2**31 - 1:
+        raise argparse.ArgumentTypeError(
+            "snapshot interval must be in [1, 2**31-1] milliseconds"
+        )
+    return interval
+
+
+def _snapshot_interval_ms(value):
+    try:
+        interval = int(value)
+    except (TypeError, ValueError) as error:
+        raise argparse.ArgumentTypeError(
+            "snapshot interval must be an integer in milliseconds"
+        ) from error
+    if not -(2**31) <= interval <= 2**31 - 1:
+        raise argparse.ArgumentTypeError(
+            "snapshot interval must fit in a signed 32-bit integer"
+        )
+    return interval
+
+
 def init_kv_cache_group_args(parser, kv_cache_config):
     ##############################################################################################################
     # KV Cache 相关配置
@@ -40,7 +113,7 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         bind_to=(kv_cache_config, "enable_crc"),
         type=str2bool,
         default=True,
-        help="启用本地 HOST/DISK KV cache 传输的 CRC 校验，默认开启；仅在支持 CRC 的构建中生效。启动时配置。",
+        help="本地 HOST/DISK KV cache 默认使用 CUDA13 CRC 校验。当前构建不支持 CRC 或关闭时，使用普通拷贝。",
     )
     kv_cache_group.add_argument(
         "--reuse_cache",
@@ -56,7 +129,7 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         bind_to=(kv_cache_config, "enable_device_cache"),
         type=str2bool,
         default=True,
-        help="控制是否启用显存Cache的重用机制, 默认开启。设置为 True 启用 , False 关闭",
+        help="控制是否启用显存 KV cache（L1），默认开启。启用 L2 或 L3 时必须开启 L1。",
     )
     kv_cache_group.add_argument(
         "--reserve_block_ratio",
@@ -81,23 +154,15 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         type=str,
         choices=["none", "kvcm"],
         default="none",
-        help="HBM KV cache 事件输出：none 关闭，kvcm 直连 KVCM。",
+        help="HBM KV cache 事件输出：none 关闭数据上报，kvcm 直连 KVCM；remote backend 的注册与心跳不受此项控制。",
     )
     kv_cache_group.add_argument(
-        "--kv_cache_event_manager_endpoint",
-        env_name="KV_CACHE_EVENT_MANAGER_ENDPOINT",
-        bind_to=(kv_cache_config, "kv_cache_event_manager_endpoint"),
-        type=str,
-        default="",
-        help="KVCM Meta HTTP endpoint，例如 http://127.0.0.1:56020。",
-    )
-    kv_cache_group.add_argument(
-        "--kv_cache_event_instance_group",
-        env_name="KV_CACHE_EVENT_INSTANCE_GROUP",
-        bind_to=(kv_cache_config, "kv_cache_event_instance_group"),
-        type=str,
-        default="",
-        help="KVCM instance group；为空时复用 kvcm_instance_group。",
+        "--kv_cache_event_snapshot_interval_ms",
+        env_name="KV_CACHE_EVENT_SNAPSHOT_INTERVAL_MS",
+        bind_to=(kv_cache_config, "kv_cache_event_snapshot_interval_ms"),
+        type=_snapshot_interval_ms,
+        default=300000,
+        help="KVCM 全量快照采集间隔（毫秒），默认 300000（5 分钟）；非正数禁用数据上报，保留 remote 控制心跳；未启用 remote 时必须为正数。",
     )
     kv_cache_group.add_argument(
         "--kv_cache_event_instance_id",
@@ -105,19 +170,7 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         bind_to=(kv_cache_config, "kv_cache_event_instance_id"),
         type=str,
         default="",
-        help="稳定的 KVCM instance id，不能使用进程 PID。",
-    )
-    kv_cache_group.add_argument(
-        "--kv_cache_event_host_ip_port",
-        env_name="KV_CACHE_EVENT_HOST_IP_PORT",
-        bind_to=(kv_cache_config, "kv_cache_event_host_ip_port"),
-        type=str,
-        default="",
-        help=(
-            "当前 DP replica 的 tp_rank=0 Cache 协调端点；dp_size>1 时每个 DP replica 必须唯一。"
-            "为空时按 server_ip:(start_port + rank_id * worker_info_port_num) 自动派生；"
-            "pp_size>1 时该功能禁用。"
-        ),
+        help="稳定的 KVCM 事件实例 ID，默认取 SPECTRUM_DEPLOYMENT_NAME 或 DEPLOYMENT_NAME。",
     )
     kv_cache_group.add_argument(
         "--multi_task_prompt",
@@ -199,6 +252,32 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         help="每个 SWA 独立池的物理 block 总数（含 block 0）；0 表示自动计算，模型专用配置优先。",
     )
     kv_cache_group.add_argument(
+        "--enable_linear_cache_reclaim",
+        env_name="ENABLE_LINEAR_CACHE_RECLAIM",
+        bind_to=(kv_cache_config, "enable_linear_cache_reclaim"),
+        type=str2bool,
+        default=False,
+        help=(
+            "回收运行中请求不再读取的历史 Linear Attention state，默认关闭；"
+            "首版用于声明该能力模型的单序列、非 PD 请求；保留活动状态和推测回滚所需状态。"
+            "开启后符合条件的请求在 decode 期间保留整段 Linear 历史并按已提交水位退役"
+            "（未开启或不符合条件的请求与基线一致，按 active tail 折叠）。"
+        ),
+    )
+    kv_cache_group.add_argument(
+        "--kv_cache_pool_block_weights",
+        env_name="KV_CACHE_POOL_BLOCK_WEIGHTS",
+        bind_to=(kv_cache_config, "kv_cache_pool_block_weights"),
+        type=str,
+        default="",
+        help=(
+            "按 cache group tag 设置 pool block 数量权重的 JSON 对象，权重为正整数；"
+            "例如 {\"full\":8,\"linear\":1}。权重表示 block 数量比例而非显存比例，"
+            "PP>1 时各 stage 只需包含本 stage 拥有的 tag，其余 tag 自动忽略；"
+            "空字符串保持默认分配策略。"
+        ),
+    )
+    kv_cache_group.add_argument(
         "--ssm_state_dtype",
         env_name="SSM_STATE_DTYPE",
         bind_to=(kv_cache_config, "ssm_state_dtype"),
@@ -224,7 +303,7 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         bind_to=(kv_cache_config, "enable_memory_cache"),
         type=str2bool,
         default=False,
-        help="Memory KVCache 开关。开启时必须通过 MEMORY_CACHE_SIZE_MB 设置容量",
+        help="主机内存 KV cache（L2）开关。开启时必须启用 ENABLE_DEVICE_CACHE，并设置 MEMORY_CACHE_SIZE_MB。",
     )
     kv_cache_group.add_argument(
         "--enable_disk_cache",
@@ -232,8 +311,7 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         bind_to=(kv_cache_config, "enable_disk_cache"),
         type=str2bool,
         default=False,
-        help="磁盘 KVCache (L3) 开关。开启时必须配置 DISK_CACHE_SIZE_MB 和 "
-        "DISK_CACHE_PATHS。",
+        help="磁盘 KV cache（L3）开关。开启时必须启用 L1 和 L2，并设置 DISK_CACHE_SIZE_MB 和 DISK_CACHE_PATHS。",
     )
     kv_cache_group.add_argument(
         "--memory_cache_size_mb",
@@ -244,12 +322,20 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         help="单个 rank 的 Memory KVCache 容量，单位 MB",
     )
     kv_cache_group.add_argument(
-        "--memory_cache_sync_timeout_ms",
-        env_name="MEMORY_CACHE_SYNC_TIMEOUT_MS",
-        bind_to=(kv_cache_config, "memory_cache_sync_timeout_ms"),
+        "--memory_cache_swa_block_ratio",
+        env_name="MEMORY_CACHE_SWA_BLOCK_RATIO",
+        bind_to=(kv_cache_config, "memory_cache_swa_block_ratio"),
+        type=_positive_finite_ratio,
+        default=1.0,
+        help="HOST SWA/full 可用 block 数比例，默认 1.0；仅同时存在 FULL/SWA 时生效，不改变检查点间隔。",
+    )
+    kv_cache_group.add_argument(
+        "--device_host_timeout_ms",
+        env_name="DEVICE_HOST_TIMEOUT_MS",
+        bind_to=(kv_cache_config, "device_host_timeout_ms"),
         type=int,
         default=10000,
-        help="Memory KVCache 多 TP 同步超时，单位毫秒",
+        help="DEVICE→HOST evict 和 HOST→DEVICE load 共用的传输超时，包含排队时间，默认 10000 毫秒。",
     )
     kv_cache_group.add_argument(
         "--disk_cache_paths",
@@ -276,12 +362,20 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         help="磁盘 KV cache 是否使用 buffered I/O。默认开启。",
     )
     kv_cache_group.add_argument(
-        "--disk_cache_sync_timeout_ms",
-        env_name="DISK_CACHE_SYNC_TIMEOUT_MS",
-        bind_to=(kv_cache_config, "disk_cache_sync_timeout_ms"),
+        "--disk_to_device_timeout_ms",
+        env_name="DISK_TO_DEVICE_TIMEOUT_MS",
+        bind_to=(kv_cache_config, "disk_to_device_timeout_ms"),
         type=int,
-        default=30000,
-        help="磁盘 KV cache 同步超时，单位毫秒。",
+        default=3000,
+        help="DISK→DEVICE load 传输超时，包含排队时间，默认 3000 毫秒。",
+    )
+    kv_cache_group.add_argument(
+        "--host_to_disk_timeout_ms",
+        env_name="HOST_TO_DISK_TIMEOUT_MS",
+        bind_to=(kv_cache_config, "host_to_disk_timeout_ms"),
+        type=int,
+        default=3000,
+        help="HOST→DISK evict 传输超时，包含排队时间，默认 3000 毫秒。",
     )
     kv_cache_group.add_argument(
         "--disk_cache_staging_block_count",
@@ -289,23 +383,81 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         bind_to=(kv_cache_config, "disk_cache_staging_block_count"),
         type=int,
         default=128,
-        help="单个 rank Device<->Disk 的 staging 总预算（按最大块大小计），Full/SWA 各占一半；默认各至少容纳 64 块。",
+        help="每个 rank 每种磁盘读回暂存池的默认块数，须为不小于 2 的偶数。块数均分给读 worker，余数分给前几个 worker。",
+    )
+    for group_type in ("full", "swa", "linear"):
+        name = f"disk_cache_{group_type}_staging_block_count"
+        kv_cache_group.add_argument(
+            f"--{name}",
+            env_name=name.upper(),
+            bind_to=(kv_cache_config, name),
+            type=int,
+            default=None,
+            help=(
+                f"每个 rank 的 {group_type.upper()} 磁盘读回暂存块数，须为正数，默认继承 DISK_CACHE_STAGING_BLOCK_COUNT。"
+                "仅为参与读回的类型建池，各池使用自己的最大对齐 stride。每个读 worker 的池须能容纳一个完整传输批次。"
+            ),
+        )
+    kv_cache_group.add_argument(
+        "--block_tree_last_tier_evict_strategy",
+        env_name="BLOCK_TREE_LAST_TIER_EVICT_STRATEGY",
+        bind_to=(kv_cache_config, "block_tree_last_tier_evict_strategy"),
+        choices=("on_demand", "watermark"),
+        default=kv_cache_config.block_tree_last_tier_evict_strategy,
+        help="末层 evict 策略。on_demand 在需要空间时 evict，watermark 按水位分批 evict。",
+    )
+    kv_cache_group.add_argument(
+        "--device_cache_evict_max_pending_bytes",
+        env_name="DEVICE_CACHE_EVICT_MAX_PENDING_BYTES",
+        bind_to=(kv_cache_config, "device_cache_evict_max_pending_bytes"),
+        type=int,
+        default=kv_cache_config.device_cache_evict_max_pending_bytes,
+        help="DEVICE→HOST evict 的未完成字节上限，按 HOST 块 stride 计费（PP 取有本组数据的 stage 的平均值），同一源层各组共享。0 关闭字节限制。超大单块可独占提交。",
     )
     kv_cache_group.add_argument(
         "--memory_cache_max_descriptors_per_transfer_batch",
         env_name="MEMORY_CACHE_MAX_DESCRIPTORS_PER_TRANSFER_BATCH",
         bind_to=(kv_cache_config, "memory_cache_max_descriptors_per_transfer_batch"),
         type=int,
-        default=8,
-        help="各传输方向共用的最大 descriptor 批大小；Disk->Device 还受 staging 容量限制，Device->Disk 保留单项提交。",
+        default=kv_cache_config.memory_cache_max_descriptors_per_transfer_batch,
+        help="各层水位 evict 和本地传输共用的每批 descriptor 上限。必须大于 0，CRC 工作区容量可降低该 rank 的实际批次上限。",
+    )
+    kv_cache_group.add_argument(
+        "--host_cache_evict_max_pending_bytes",
+        env_name="HOST_CACHE_EVICT_MAX_PENDING_BYTES",
+        bind_to=(kv_cache_config, "host_cache_evict_max_pending_bytes"),
+        type=int,
+        default=kv_cache_config.host_cache_evict_max_pending_bytes,
+        help=(
+            "HOST->DISK 水位淘汰共享的未结算字节上限。PP=1 按本地落盘 stride 计费，"
+            "PP>1 按该组实际写盘的 stage 的平均落盘 stride 计费，向上取整到字节；"
+            "0 关闭字节限制，超大单块允许独占提交。"
+        ),
+    )
+    kv_cache_group.add_argument(
+        "--block_tree_frozen_force_release_timeout_ms",
+        env_name="BLOCK_TREE_FROZEN_FORCE_RELEASE_TIMEOUT_MS",
+        bind_to=(kv_cache_config, "block_tree_frozen_force_release_timeout_ms"),
+        type=_frozen_force_release_timeout_ms,
+        default=300000,
+        help="冻结任务强制解冻超时，单位毫秒，默认 300000（5 分钟）；0 关闭超时兜底，范围 [0, 2147483647]。"
+        "启用恢复轮询时生效；超时后即使缺少 buffer safe 证明也释放冻结引用，不会取消底层 I/O。",
+    )
+    kv_cache_group.add_argument(
+        "--block_tree_task_pool_size",
+        env_name="BLOCK_TREE_TASK_POOL_SIZE",
+        bind_to=(kv_cache_config, "block_tree_task_pool_size"),
+        type=int,
+        default=4,
+        help="BlockTreeCache 共享业务任务池的线程数，默认 4，必须大于 0。",
     )
     kv_cache_group.add_argument(
         "--block_tree_transfer_worker_count",
         env_name="BLOCK_TREE_TRANSFER_WORKER_COUNT",
         bind_to=(kv_cache_config, "block_tree_transfer_worker_count"),
         type=int,
-        default=4,
-        help="BlockTreeCache 每 rank 每个方向的 TransferEngine worker 数；入 GPU 和后台传输各建一个线程池。",
+        default=2,
+        help="每 rank 每方向的 TransferEngine 执行线程数；异步模式为 WorkLoop 数，legacy 为 worker 数，默认 2。",
     )
     kv_cache_group.add_argument(
         "--block_tree_business_queue_max_size",
@@ -321,12 +473,15 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         bind_to=(kv_cache_config, "block_tree_transfer_queue_max_size"),
         type=int,
         default=10000,
-        help="BlockTreeCache 下层传输任务队列容量上限。",
+        help=(
+            "每方向传输总容量：旧模式限制排队任务；异步按 worker 数静态分配驻留 batch 额度，"
+            "要求 Q >= worker_count。配额不能跨 loop 借用。"
+        ),
     )
-    for tier, low, high in (
-        ("device", 0.82, 0.90),
-        ("memory", 0.90, 0.94),
-        ("disk", 0.92, 0.97),
+    for tier, low, high, usage in (
+        ("device", 0.82, 0.90, "启用 HOST 或末层选择 watermark 时生效。"),
+        ("memory", 0.90, 0.94, "启用 DISK 或末层选择 watermark 时生效。"),
+        ("disk", 0.92, 0.97, "末层选择 watermark 时生效。"),
     ):
         for boundary, default in (("low", low), ("high", high)):
             name = f"block_tree_{tier}_evict_{boundary}_watermark_ratio"
@@ -336,7 +491,7 @@ def init_kv_cache_group_args(parser, kv_cache_config):
                 bind_to=(kv_cache_config, name),
                 type=float,
                 default=default,
-                help=f"BlockTreeCache {tier} 淘汰水位 {boundary} 比例。",
+                help=f"BlockTreeCache {tier} 淘汰水位 {boundary} 比例。{usage}",
             )
 
     kv_cache_group.add_argument(
@@ -344,35 +499,20 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         env_name="BLOCK_TREE_FULL_PREFIX_SCAN_INTERVAL_MS",
         bind_to=(kv_cache_config, "block_tree_full_prefix_scan_interval_ms"),
         type=int,
-        default=0,
-        help="BlockTreeCache FULL 前缀异常扫描周期，单位毫秒；0 表示关闭且不创建线程，非 0 时必须不小于 1000。"
-        "单轮扫描节点数和单 cycle 明细上限由 scanner 内部常量固定，不可配置。",
+        default=30000,
+        help="BlockTreeCache FULL 前缀异常扫描批次间隔，单位毫秒；默认 30000（30 秒），"
+        "0 表示关闭且不创建线程，非 0 时必须不小于 1000。仅非 FFN 服务的 TP rank 0 执行扫描。"
+        "单批扫描节点数和单轮明细上限由 scanner 内部常量固定，不可配置。",
     )
 
     # KVCM storage backend configuration arguments
-    kv_cache_group.add_argument(
-        "--kvcm_enable_vipserver",
-        env_name="RECO_ENABLE_VIPSERVER",
-        bind_to=(kv_cache_config, "kvcm_enable_vipserver"),
-        type=str2bool,
-        default=False,
-        help="是否启用kvcm的VIPServer",
-    )
-    kv_cache_group.add_argument(
-        "--kvcm_vipserver_domain",
-        env_name="RECO_VIPSERVER_DOMAIN",
-        bind_to=(kv_cache_config, "kvcm_vipserver_domain"),
-        type=str,
-        default="",
-        help="kvcm VIPServer域名",
-    )
     kv_cache_group.add_argument(
         "--kvcm_server_address",
         env_name="RECO_SERVER_ADDRESS",
         bind_to=(kv_cache_config, "kvcm_server_address"),
         type=str,
         default="",
-        help="kvcm server地址",
+        help="KVCM Meta 地址。支持 host:RPC端口、vipserver://域名或裸 .vipserver 域名。",
     )
     kv_cache_group.add_argument(
         "--kvcm_instance_group",
@@ -381,6 +521,14 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         type=str,
         default="default",
         help="instance_group名称",
+    )
+    kv_cache_group.add_argument(
+        "--kvcm_task_timeout_ms",
+        env_name="KVCM_TASK_TIMEOUT_MS",
+        bind_to=(kv_cache_config, "kvcm_task_timeout_ms"),
+        type=int,
+        default=5000,
+        help="Remote Cache 读写整体任务超时预算，包含排队，默认 5000 毫秒。",
     )
     kv_cache_group.add_argument(
         "--kvcm_meta_channel_retry_time",
@@ -412,7 +560,7 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         bind_to=(kv_cache_config, "kvcm_storage_thread_num"),
         type=int,
         default=4,
-        help="kvcm SdkWrapper中任务处理线程数量",
+        help="KVCM SDK 任务池线程数。多 rank 普通 remote 搬运在每个 rank 使用独立的 RTP 读池和写池，各用此线程数。",
     )
     kv_cache_group.add_argument(
         "--kvcm_storage_queue_size",
@@ -476,15 +624,15 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         bind_to=(kv_cache_config, "kvcm_asyncwrapper_thread_num"),
         type=int,
         default=16,
-        help="异步包装器线程数量",
+        help="Remote Cache 读写共用的业务线程数，独立于 BTC。单 rank 本地搬运池使用相同的线程数。",
     )
     kv_cache_group.add_argument(
         "--kvcm_asyncwrapper_queue_size",
         env_name="RECO_ASYNCWRAPPER_QUEUE_SIZE",
         bind_to=(kv_cache_config, "kvcm_asyncwrapper_queue_size"),
         type=int,
-        default=1000,
-        help="异步包装器队列大小",
+        default=10000,
+        help="Remote Cache 业务队列容量，另为读任务预留 64 个位置。各 RTP 搬运池也用此值配置队列容量。0 表示不限长度。",
     )
     kv_cache_group.add_argument(
         "--kvcm_get_broadcast_timeout",
@@ -492,7 +640,7 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         bind_to=(kv_cache_config, "kvcm_get_broadcast_timeout"),
         type=int,
         default=15000,
-        help="GET广播超时时间（毫秒）",
+        help="兼容旧参数；BTC remote GET广播使用整体任务剩余预算",
     )
     kv_cache_group.add_argument(
         "--kvcm_put_broadcast_timeout",
@@ -500,7 +648,7 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         bind_to=(kv_cache_config, "kvcm_put_broadcast_timeout"),
         type=int,
         default=15000,
-        help="PUT广播超时时间（毫秒）",
+        help="兼容旧参数；BTC remote PUT广播使用整体任务剩余预算",
     )
     kv_cache_group.add_argument(
         "--kvcm_client_config",
@@ -519,6 +667,14 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         "不配置或配置为 0 时，这四个 pool 使用通用池配置或自动计算 block 数，并保持一致。",
     )
     kv_cache_group.add_argument(
+        "--dsv41_decoder_swa_pool_blocks",
+        env_name="DSV41_DECODER_SWA_POOL_BLOCKS",
+        bind_to=(kv_cache_config, "dsv41_decoder_swa_pool_blocks"),
+        type=_decoder_pool_blocks,
+        default=0,
+        help="V4.1 decoder_swa_kv 物理 block 数（含 block 0）；0 不覆盖，正值优先于 DSV4_FIXED_POOL_BLOCKS。",
+    )
+    kv_cache_group.add_argument(
         "--dsv4_hca_state_pool_blocks",
         env_name="DSV4_HCA_STATE_POOL_BLOCKS",
         bind_to=(kv_cache_config, "dsv4_hca_state_pool_blocks"),
@@ -526,12 +682,4 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         default=0,
         help="DSV4 HCA_STATE pool 单独 block 数。>0 时仅覆盖 HCA_STATE；"
         "不配置或配置为 0 时，HCA_STATE 跟随 DSV4_FIXED_POOL_BLOCKS 或通用池配置/自动计算 block 数。",
-    )
-    kv_cache_group.add_argument(
-        "--dsv4_fixed_pool_use_memory",
-        env_name="DSV4_FIXED_POOL_USE_MEMORY",
-        bind_to=(kv_cache_config, "dsv4_fixed_pool_use_memory"),
-        type=str2bool,
-        default=False,
-        help="DSV4 固定池（INDEXER_STATE/CSA_STATE/HCA_STATE/SWA_KV）是否使用 pinned CPU memory。False 表示继续使用 GPU memory。",
     )

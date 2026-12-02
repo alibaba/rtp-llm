@@ -4,6 +4,7 @@
 #include "rtp_llm/cpp/model_utils/activation_types.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
 #include "rtp_llm/models_py/bindings/core/torch_utils/TypeConvert.h"
+#include <limits>
 #include <sstream>
 #include <string>
 
@@ -32,21 +33,6 @@ static std::string taskTypeToString(TaskType task_type) {
             return "BGE_M3";
         default:
             return "UNKNOWN(" + std::to_string(static_cast<int>(task_type)) + ")";
-    }
-}
-
-static std::string mlaOpsTypeToString(MlaOpsType mla_ops_type) {
-    switch (mla_ops_type) {
-        case MlaOpsType::AUTO:
-            return "AUTO";
-        case MlaOpsType::MHA:
-            return "MHA";
-        case MlaOpsType::FLASH_INFER:
-            return "FLASH_INFER";
-        case MlaOpsType::FLASH_MLA:
-            return "FLASH_MLA";
-        default:
-            return "UNKNOWN(" + std::to_string(static_cast<int>(mla_ops_type)) + ")";
     }
 }
 
@@ -149,16 +135,24 @@ void ModelConfig::set_data_type(std::string data_type_str) {
     }
 }
 
-void ModelConfig::set_mla_ops_type(std::string mla_ops_type_str) {
-    try {
-        mla_ops_type = getMlaOpsType(mla_ops_type_str);
-    } catch (...) {
-        throw std::runtime_error("Invalid mla_ops_type: " + mla_ops_type_str);
-    }
-}
-
 bool ModelConfig::isGatedActivation() const {
     return rtp_llm::isGatedActivation(activation_type);
+}
+
+int64_t resolveMtpInputHiddenSize(int64_t hidden_size, int64_t hc_mult) {
+    if (hidden_size <= 0 || hc_mult <= 0) {
+        throw std::runtime_error("cannot resolve mtp_input_hidden_size from hidden_size=" + std::to_string(hidden_size)
+                                 + " and hc_mult=" + std::to_string(hc_mult));
+    }
+    if (hidden_size > std::numeric_limits<int64_t>::max() / hc_mult) {
+        throw std::runtime_error("mtp_input_hidden_size overflows int64_t for hidden_size="
+                                 + std::to_string(hidden_size) + " and hc_mult=" + std::to_string(hc_mult));
+    }
+    return hidden_size * hc_mult;
+}
+
+int64_t ModelConfig::getMtpInputHiddenSize() const {
+    return resolveMtpInputHiddenSize(hidden_size, hc_mult);
 }
 
 bool ModelConfig::isKvCacheQuant() const {
@@ -231,7 +225,6 @@ std::string ModelConfig::to_string() const {
         << "hidden_state_capture_dtype: " << hiddenStateCaptureDtypeToString(hidden_state_capture_dtype) << "\n"
         << "attn_config: {\n"
         << attn_config.DebugAttentionConfigStr() << "\n}\n"
-        << "mla_ops_type: " << mlaOpsTypeToString(mla_ops_type) << "\n"
         << "deepseek_rope_mscale: " << deepseek_rope_mscale << "\n"
         << "deepseek_mscale_all_dim: " << deepseek_mscale_all_dim << "\n"
         << "moe_n_group: " << moe_n_group << "\n"

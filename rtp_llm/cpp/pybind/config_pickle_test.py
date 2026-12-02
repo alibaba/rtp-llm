@@ -11,6 +11,41 @@ from rtp_llm.ops import (
 )
 
 
+class DecodeGraphConfigPickleTest(unittest.TestCase):
+    def test_capture_config_and_explicit_prefill_capacity_round_trip(self):
+        config = HWKernelConfig()
+        config.decode_capture_batch_sizes = [128, 2048, 256]
+        config.generation_prefill_cuda_graph_max_requests = 3
+        config.enable_decode_cascade_attention = True
+        result = pickle.loads(pickle.dumps(config))
+        self.assertEqual(result.decode_capture_batch_sizes, [128, 2048, 256])
+        self.assertEqual(result.generation_prefill_cuda_graph_max_requests, 3)
+        self.assertTrue(result.enable_decode_cascade_attention)
+
+    def test_previous_layouts_keep_defaults(self):
+        state = HWKernelConfig().__getstate__()
+        for legacy in (
+            state[:5],
+            state[:7],
+            state[:8],
+            state[:9],
+            state[:10],
+            state[:11],
+        ):
+            result = HWKernelConfig.__new__(HWKernelConfig)
+            result.__setstate__(legacy)
+            self.assertFalse(result.enable_decode_cascade_attention)
+            self.assertEqual(result.decode_capture_batch_sizes, [])
+            self.assertEqual(result.generation_prefill_cuda_graph_max_requests, 1)
+        # The retired independent decode capacity is ignored when reading an
+        # older in-flight bootstrap; the Cascade flag still round-trips.
+        previous = state[:8] + (4096, True)
+        result = HWKernelConfig.__new__(HWKernelConfig)
+        result.__setstate__(previous)
+        self.assertTrue(result.enable_decode_cascade_attention)
+        self.assertEqual(result.decode_capture_batch_sizes, [])
+
+
 def _new_grammar_config():
     return GrammarConfig.__new__(GrammarConfig)
 
@@ -44,20 +79,11 @@ class _PreviousSixTupleGrammarConfig:
 class _LegacyHWKernelConfig:
     def __reduce__(self):
         legacy_state = (
-            11,
-            True,
-            False,
-            False,
-            "legacy.csv",
             True,
             True,
             True,
-            True,
-            37,
             [64, 128],
             [1, 8],
-            True,
-            True,
         )
         return _new_hw_kernel_config, (), legacy_state
 
@@ -89,15 +115,22 @@ class _MalformedPDSepConfig:
         return _new_config, (PDSepConfig,), (RoleType.PDFUSION,) * self.size
 
 
+class _PDSepState:
+    def __init__(self, state):
+        self.state = state
+
+    def __reduce__(self):
+        return _new_config, (PDSepConfig,), tuple(self.state)
+
+
 class _InvalidTypePDSepConfig:
     def __reduce__(self):
         state = [
             RoleType.PDFUSION,
             True,
             "not-an-int",
-        ] + [0] * 19
+        ] + [0] * 16
         return _new_config, (PDSepConfig,), tuple(state)
-
 
 
 class MoeConfigPickleTest(unittest.TestCase):
@@ -119,21 +152,53 @@ class MoeConfigPickleTest(unittest.TestCase):
 class PDSepConfigPickleTest(unittest.TestCase):
     def test_current_format_round_trip(self):
         config = PDSepConfig()
-        config.prefill_stop_stream_wait_timeout_ms = 118
-        config.prefill_prepare_resource_pool_size = 119
+        config.load_cache_timeout_ms = 118
+        config.max_rpc_timeout_ms = 119
 
         restored = pickle.loads(pickle.dumps(config))
 
-        self.assertEqual(restored.prefill_stop_stream_wait_timeout_ms, 118)
-        self.assertEqual(restored.prefill_prepare_resource_pool_size, 119)
+        self.assertEqual(restored.load_cache_timeout_ms, 118)
+        self.assertEqual(restored.max_rpc_timeout_ms, 119)
 
+    def test_previous_nineteen_field_layout_preserves_active_fields(self):
+        config = PDSepConfig()
+        config.load_cache_timeout_ms = 118
+        config.max_rpc_timeout_ms = 119
+        config.worker_port_offset = 120
+        state = config.__getstate__()
+        self.assertEqual(len(state), 13)
+        state = state[:12]
+        previous = state[:9] + (True, 4096, False, 7) + state[9:] + (False, 8, True)
+        self.assertEqual(len(previous), 19)
+        restored = _new_config(PDSepConfig)
+        restored.__setstate__(previous)
+        self.assertEqual(restored.load_cache_timeout_ms, 118)
+        self.assertEqual(restored.max_rpc_timeout_ms, 119)
+        self.assertEqual(restored.worker_port_offset, 120)
 
     def test_rejects_invalid_state_length(self):
-        for size in (20, 21, 23):
+        for size in (9, 10, 11, 14, 17, 18, 21, 22):
             with self.subTest(size=size), self.assertRaisesRegex(
-                RuntimeError, "expected 22 fields"
+                RuntimeError, "expected 12, 13, 19 or 20 fields"
             ):
                 pickle.loads(pickle.dumps(_MalformedPDSepConfig(size)))
+
+    def test_legacy_and_current_state_lengths_round_trip(self):
+        # The setstate gate accepts both the 19-element legacy layout (before
+        # decode_linear_tail_only) and the 20-element current layout; pin both
+        # so the length gate cannot silently drop either state generation.
+        legacy = (RoleType.PDFUSION, False) + tuple(range(2, 16)) + (True, 118, 119)
+        self.assertEqual(len(legacy), 19)
+        restored = pickle.loads(pickle.dumps(_PDSepState(legacy)))
+        self.assertEqual(restored.load_cache_timeout_ms, 13)
+        self.assertEqual(restored.max_rpc_timeout_ms, 14)
+        self.assertEqual(restored.worker_port_offset, 15)
+        self.assertFalse(restored.decode_linear_tail_only)
+
+        current = legacy + (True,)
+        self.assertEqual(len(current), 20)
+        restored = pickle.loads(pickle.dumps(_PDSepState(current)))
+        self.assertTrue(restored.decode_linear_tail_only)
 
     def test_rejects_invalid_state_type_with_context(self):
         with self.assertRaisesRegex(RuntimeError, "PDSepConfig unpickle error"):
@@ -216,30 +281,21 @@ class GrammarConfigPickleTest(unittest.TestCase):
 class HWKernelConfigPickleTest(unittest.TestCase):
     def test_current_format_round_trip(self):
         config = HWKernelConfig()
-        config.deep_gemm_num_sm = 7
-        config.arm_gemm_use_kai = True
-        config.enable_multi_block_mode = False
-        config.ft_disable_custom_ar = False
-        config.rocm_hipblaslt_config = "current.csv"
         config.use_swizzleA = True
         config.enable_cuda_graph = True
         config.enable_cuda_graph_debug_mode = True
         config.generation_prefill_cuda_graph_max_requests = 5
         config.generation_prefill_capture_token_buckets = [32, 64, 96]
-        config.enable_native_cuda_graph = True
-        config.num_native_cuda_graph = 41
         config.prefill_capture_seq_lens = [17, 23]
         config.decode_capture_batch_sizes = [2, 7]
-        config.disable_dpc_random = True
-        config.rocm_disable_custom_ag = True
+        config.enable_dynamic_decode_backend = True
+        config.dyn_decode_gate_thresholds = '{"calibration_id":"round-trip"}'
+        config.enable_fuse_kernels = False
+        config.glm5_cp_opt = False
+        config.enable_glm5_cmp = True
 
         restored = pickle.loads(pickle.dumps(config))
 
-        self.assertEqual(restored.deep_gemm_num_sm, 7)
-        self.assertTrue(restored.arm_gemm_use_kai)
-        self.assertFalse(restored.enable_multi_block_mode)
-        self.assertFalse(restored.ft_disable_custom_ar)
-        self.assertEqual(restored.rocm_hipblaslt_config, "current.csv")
         self.assertTrue(restored.use_swizzleA)
         self.assertTrue(restored.enable_cuda_graph)
         self.assertTrue(restored.enable_cuda_graph_debug_mode)
@@ -247,27 +303,84 @@ class HWKernelConfigPickleTest(unittest.TestCase):
         self.assertEqual(
             restored.generation_prefill_capture_token_buckets, [32, 64, 96]
         )
-        self.assertTrue(restored.enable_native_cuda_graph)
-        self.assertEqual(restored.num_native_cuda_graph, 41)
         self.assertEqual(restored.prefill_capture_seq_lens, [17, 23])
         self.assertEqual(restored.decode_capture_batch_sizes, [2, 7])
-        self.assertTrue(restored.disable_dpc_random)
-        self.assertTrue(restored.rocm_disable_custom_ag)
+        self.assertFalse(restored.enable_fuse_kernels)
+        self.assertFalse(restored.glm5_cp_opt)
+        self.assertTrue(restored.enable_glm5_cmp)
+        self.assertTrue(restored.enable_dynamic_decode_backend)
+        self.assertEqual(
+            restored.dyn_decode_gate_thresholds, config.dyn_decode_gate_thresholds
+        )
 
-    def test_legacy_14_tuple_uses_generation_prefill_cuda_graph_defaults(self):
+    def test_threshold_defaults_and_explicit_empty_survive_pickle(self):
+        config = HWKernelConfig()
+        for value in (None, ""):
+            config.dyn_decode_gate_thresholds = value
+            self.assertEqual(
+                pickle.loads(pickle.dumps(config)).dyn_decode_gate_thresholds, value
+            )
+        state = config.__getstate__()
+        for size in (5, 7, 8, 9, 10, 11):
+            restored = _new_hw_kernel_config()
+            restored.__setstate__(state[:size])
+            self.assertIsNone(restored.dyn_decode_gate_thresholds)
+
+    def test_pre_rebase_glm5_fields_do_not_enable_dynamic_decode(self):
+        base = HWKernelConfig().__getstate__()[:10]
+        for fields in ((False,), (True,), (False, False, True)):
+            with self.subTest(fields=fields):
+                restored = _new_hw_kernel_config()
+                restored.__setstate__(base + fields)
+                self.assertFalse(restored.enable_dynamic_decode_backend)
+                self.assertIsNone(restored.dyn_decode_gate_thresholds)
+                self.assertEqual(restored.enable_fuse_kernels, fields[0])
+                self.assertFalse(restored.glm5_cp_opt)
+                self.assertEqual(restored.enable_glm5_cmp, len(fields) == 3)
+
+    def test_main_dynamic_decode_fields_do_not_disable_fusion(self):
+        base = HWKernelConfig().__getstate__()[:10]
+        restored = _new_hw_kernel_config()
+        restored.__setstate__(base + (True, ""))
+        self.assertTrue(restored.enable_dynamic_decode_backend)
+        self.assertEqual(restored.dyn_decode_gate_thresholds, "")
+        self.assertTrue(restored.enable_fuse_kernels)
+
+    def test_core_only_tuple_uses_generation_prefill_cuda_graph_defaults(self):
         restored = pickle.loads(pickle.dumps(_LegacyHWKernelConfig()))
 
+        self.assertTrue(restored.use_swizzleA)
         self.assertEqual(restored.generation_prefill_cuda_graph_max_requests, 1)
         self.assertEqual(restored.prefill_capture_seq_lens, [64, 128])
         self.assertEqual(restored.decode_capture_batch_sizes, [1, 8])
-        self.assertEqual(restored.num_native_cuda_graph, 37)
+        self.assertFalse(restored.enable_dynamic_decode_backend)
         self.assertEqual(
             restored.generation_prefill_capture_token_buckets,
             HWKernelConfig().generation_prefill_capture_token_buckets,
         )
 
+    def test_previous_7_tuple_defaults_dynamic_decode_to_off(self):
+        state = _LegacyHWKernelConfig().__reduce__()[2] + (5, [32, 64, 96])
+        restored = _new_hw_kernel_config()
+        restored.__setstate__(state)
+
+        self.assertEqual(restored.generation_prefill_cuda_graph_max_requests, 5)
+        self.assertEqual(
+            restored.generation_prefill_capture_token_buckets, [32, 64, 96]
+        )
+        self.assertFalse(restored.enable_dynamic_decode_backend)
+
+    def test_legacy_cascade_layouts_do_not_enable_dynamic_decode(self):
+        base = _LegacyHWKernelConfig().__reduce__()[2] + (5, [32, 64, 96])
+        for state in (base + (True,), base + (True, 4096), base + (False, 4096, True)):
+            with self.subTest(state=state):
+                restored = _new_hw_kernel_config()
+                restored.__setstate__(state)
+                self.assertTrue(restored.enable_decode_cascade_attention)
+                self.assertFalse(restored.enable_dynamic_decode_backend)
+
     def test_unsupported_tuple_sizes_are_rejected(self):
-        for size in (15, 17, 18):
+        for size in (6, 14, 16, 19, 20):
             with self.subTest(size=size), self.assertRaisesRegex(
                 RuntimeError, "Invalid state"
             ):
@@ -276,22 +389,14 @@ class HWKernelConfigPickleTest(unittest.TestCase):
 
     def test_current_layout_rejects_wrong_field_type(self):
         malformed_state = (
-            11,
-            True,
-            False,
-            False,
-            "legacy.csv",
             True,
             True,
             True,
-            True,
-            37,
             [64, 128],
             [1, 8],
-            True,
-            True,
             "not-an-integer",
             [32, 64],
+            True,
         )
         with self.assertRaisesRegex(RuntimeError, "HWKernelConfig unpickle error"):
             config = _new_hw_kernel_config()

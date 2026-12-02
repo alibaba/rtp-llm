@@ -6,7 +6,6 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/FullGroupSet.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/DeviceHostCopyGeometry.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/test/PerRankBlockTransferEngineTestUtils.h"
-#include "rtp_llm/cpp/config/StaticConfig.h"
 
 namespace rtp_llm {
 namespace {
@@ -46,28 +45,48 @@ TEST(GroupSetTest, StoresOrderedTagMembershipAndLogicalPayload) {
 TEST(GroupSetTest, UsesPlannedBackingLayoutWithoutRecomputingStorage) {
     const auto topology = makeTestTopology({makeGroupBase({0, 1})});
     auto       group    = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{}, nullptr, nullptr);
-    group->initialize(0, topology, {"group0"}, BackingLayout{4096, 4112, 8192, true});
+    group->initialize(0, topology, {"group0"}, BackingLayout{4096, 4112, 8192, true}, 0);
     EXPECT_TRUE(group->usesPhysicalPayloadGeometry());
     EXPECT_TRUE(group->crcEnabled());
     EXPECT_EQ(group->payloadBytes(), 4096u);
     EXPECT_EQ(group->storageBytes(), 4112u);
+    EXPECT_EQ(group->evictionBlockBytes(), 0u);
 
-    group->initialize(0, topology, {"group0"}, BackingLayout{0, 176, 4096, true});
+    group->initialize(0, topology, {"group0"}, BackingLayout{0, 176, 4096, true}, 8192);
     EXPECT_FALSE(group->usesPhysicalPayloadGeometry());
     EXPECT_TRUE(group->crcEnabled());
     EXPECT_EQ(group->payloadBytes(), 160u);
     EXPECT_EQ(group->storageBytes(), 176u);
+    EXPECT_EQ(group->evictionBlockBytes(), 8192u);
 
-    group->initialize(0, topology, {"group0"});
+    group->initialize(0, topology, {"group0"}, {}, 0);
     EXPECT_FALSE(group->usesPhysicalPayloadGeometry());
     EXPECT_FALSE(group->crcEnabled());
     EXPECT_EQ(group->payloadBytes(), 160u);
     EXPECT_EQ(group->storageBytes(), 160u);
 
-    group->initialize(0, topology, {"group0"}, BackingLayout{4096, 4096, 4096, false});
+    group->initialize(0, topology, {"group0"}, BackingLayout{4096, 4096, 4096, false}, 0);
     EXPECT_TRUE(group->usesPhysicalPayloadGeometry());
     EXPECT_FALSE(group->crcEnabled());
     EXPECT_EQ(group->storageBytes(), 4096u);
+}
+
+TEST(GroupSetTest, DeviceIndexSkipsPoolsWithoutLocalLayers) {
+    const auto model_topology = makeTestTopology({makeGroupBase({1}), makeGroupBase({0})});
+    const auto stage_topology = CacheTopology::create(model_topology->groups(), {model_topology->layer(0)});
+
+    auto config                  = std::make_shared<DeviceBlockPoolConfig>();
+    config->physical_block_count = stage_topology->group("group0").block_num;
+    config->allocate_storage     = false;
+    const auto unbacked_pool     = std::make_shared<DeviceBlockPool>(config);
+    ASSERT_TRUE(unbacked_pool->init());
+    const auto unbacked_group = makeTestGroupSet(0, stage_topology, {"group0"}, {unbacked_pool});
+    EXPECT_EQ(getLocalDeviceIndex(*unbacked_group), -1);
+
+    const auto local_pool  = makeTestDevicePool({{64, 16}}, stage_topology->group("group1").block_num - 1, "local");
+    const auto mixed_group = makeTestGroupSet(0, stage_topology, {"group0", "group1"}, {unbacked_pool, local_pool});
+    EXPECT_EQ(getLocalDeviceIndex(*mixed_group), local_pool->deviceIndex());
+    EXPECT_TRUE(isPlainDeviceTransferGroup(*mixed_group));
 }
 
 TEST(GroupSetTest, CopyGeometryPreservesFullLogicalBlocksAndPhysicalLayers) {
@@ -141,17 +160,93 @@ TEST(GroupSetTest, ForwardsTreeReferencesToDevicePools) {
     EXPECT_FALSE(pool_b->isAllocated(*block_b));
 }
 
+TEST(GroupSetTest, BatchTreeReferencesGroupResourcesAndNotifyEachPoolOnce) {
+    using namespace block_transfer_engine_test;
+    const auto                               topology = makeTestTopology({makeGroupBase({0}), makeGroupBase({1})});
+    std::vector<GroupSetPtr>                 groups;
+    std::vector<std::shared_ptr<IBlockPool>> pools;
+    std::vector<MultiNodeResource>           resources;
+    for (size_t group_id = 0; group_id < 2; ++group_id) {
+        auto first  = makeTestDevicePool({{64, 16}}, 3, "batch_first");
+        auto second = makeTestDevicePool({{64, 16}}, 3, "batch_second");
+        auto host   = makeHostPool(160, 3);
+        auto disk   = makeDiskPool(160, 3, "/tmp", std::make_unique<StatusDiskBlockIO>(DiskBlockIOStatus::OK));
+        groups.push_back(makeTestGroupSet(group_id, topology, {"group0", "group1"}, {first, second}, host, disk));
+        pools.insert(pools.end(), {first, second, host, disk});
+        const auto first_blocks  = first->malloc(3).value();
+        const auto second_blocks = second->malloc(3).value();
+        const auto host_blocks   = host->malloc(3).value();
+        const auto disk_blocks   = disk->malloc(3).value();
+        for (size_t i = 0; i < 3; ++i) {
+            appendBlocks(resources, group_id, Tier::HOST, {host_blocks[i]});
+            appendBlocks(resources, group_id, Tier::DEVICE, {first_blocks[i], second_blocks[i]});
+            appendBlocks(resources, group_id, Tier::DISK, {disk_blocks[i]});
+        }
+    }
+    referenceBlocks(groups, resources, BlockTreeRefType::LOAD);
+    std::vector<size_t> notifications(pools.size(), 0);
+    for (size_t i = 0; i < pools.size(); ++i) {
+        EXPECT_EQ(pools[i]->referencedBlocksNum(BlockTreeRefType::LOAD), 3u);
+        pools[i]->setCapacityChangeCallback([&, i] { ++notifications[i]; });
+    }
+    unreferenceBlocks(groups, resources, BlockTreeRefType::LOAD);
+    for (size_t i = 0; i < pools.size(); ++i) {
+        EXPECT_EQ(pools[i]->referencedBlocksNum(BlockTreeRefType::LOAD), 0u);
+        EXPECT_EQ(notifications[i], 1u);
+        pools[i]->setCapacityChangeCallback({});
+    }
+}
+
+TEST(GroupSetTest, BatchReferencesPreserveRepeatedBlocksInEachPool) {
+    for (bool tree_refs : {false, true}) {
+        const auto topology = makeTestTopology({makeGroupBase({0}), makeGroupBase({1})});
+        auto       first    = makeTestDevicePool({{64, 16}}, 2, "repeated_first");
+        auto       second   = makeTestDevicePool({{64, 16}}, 3, "repeated_second");
+        auto       host     = makeHostPool(160, 2);
+        auto       group    = makeTestGroupSet(0, topology, {"group0", "group1"}, {first, second}, host);
+        const auto a        = first->malloc(2).value();
+        const auto b        = second->malloc(3).value();
+        const auto h        = tree_refs ? host->malloc(2).value() : BlockIdList{};
+        std::vector<MultiNodeResource> resources;
+        appendBlocks(resources, 0, Tier::DEVICE, {a[0], b[0]});
+        appendBlocks(resources, 0, Tier::DEVICE, {a[1], b[1]});
+        appendBlocks(resources, 0, Tier::DEVICE, {a[0], b[2]});
+        if (tree_refs) {
+            appendBlocks(resources, 0, Tier::HOST, {h[0]});
+            appendBlocks(resources, 0, Tier::HOST, {h[1]});
+            appendBlocks(resources, 0, Tier::HOST, {h[0]});
+            referenceBlocks({group}, resources, BlockTreeRefType::LOAD);
+            EXPECT_EQ(first->treeRefCount(a[0]), 2u);
+            EXPECT_EQ(first->treeRefCount(a[1]), 1u);
+            EXPECT_EQ(host->treeRefCount(h[0]), 2u);
+            EXPECT_EQ(host->treeRefCount(h[1]), 1u);
+            unreferenceBlocks({group}, resources, BlockTreeRefType::LOAD);
+            EXPECT_FALSE(host->isAllocated(h[0]));
+            EXPECT_FALSE(host->isAllocated(h[1]));
+        } else {
+            referenceBlocks({group}, resources);
+            EXPECT_EQ(first->refCount(a[0]), 2u);
+            EXPECT_EQ(first->refCount(a[1]), 1u);
+            unreferenceBlocks({group}, resources);
+        }
+        for (auto block : a)
+            EXPECT_FALSE(first->isAllocated(block));
+        for (auto block : b)
+            EXPECT_FALSE(second->isAllocated(block));
+    }
+}
+
 TEST(GroupSetTest, RejectsUnknownDuplicateAndMisalignedTagsBeforeInitialization) {
     const auto topology = makeTestTopology({makeGroupBase({0}), makeGroupBase({1})});
     const auto pool_a   = makeTestDevicePool({{64, 16}}, 4, "group_set_validate_a");
     const auto pool_b   = makeTestDevicePool({{64, 16}}, 4, "group_set_validate_b");
 
     EXPECT_ANY_THROW(std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pool_a}, nullptr, nullptr)
-                         ->initialize(0, topology, {"missing"}));
+                         ->initialize(0, topology, {"missing"}, {}, 0));
     EXPECT_ANY_THROW(std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pool_a, pool_b}, nullptr, nullptr)
-                         ->initialize(0, topology, {"group0", "group0"}));
+                         ->initialize(0, topology, {"group0", "group0"}, {}, 0));
     EXPECT_ANY_THROW(std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pool_a}, nullptr, nullptr)
-                         ->initialize(0, topology, topology->groupTags()));
+                         ->initialize(0, topology, topology->groupTags(), {}, 0));
 }
 
 TEST(GroupSetTest, ReleasesLowerTierTreeReferencesInBatch) {
@@ -159,15 +254,15 @@ TEST(GroupSetTest, ReleasesLowerTierTreeReferencesInBatch) {
     const auto device_pool = makeTestDevicePool({{64, 16}}, 2, "group_set_batch_release_device");
     const auto host_pool   = makeHostPool(/*payload_bytes=*/80, /*usable_count=*/2);
     const auto group       = makeTestGroupSet(0, topology, {"group0"}, {device_pool}, host_pool);
-    const auto blocks      = group->allocateBlocks(2, Tier::HOST, BlockTreeRefType::EVICTION);
+    const auto blocks      = group->allocateBlocks(2, Tier::HOST, BlockTreeRefType::EVICT);
     ASSERT_TRUE(blocks.has_value());
     ASSERT_EQ(blocks->size(), 2u);
-    ASSERT_EQ(host_pool->referencedBlocksNum(BlockTreeRefType::EVICTION), 2u);
+    ASSERT_EQ(host_pool->referencedBlocksNum(BlockTreeRefType::EVICT), 2u);
 
-    group->releaseBlocks(Tier::HOST, *blocks, BlockTreeRefType::EVICTION);
+    group->unreferenceBlocks(Tier::HOST, *blocks, BlockTreeRefType::EVICT);
 
     EXPECT_EQ(host_pool->freeBlocksNum(), 2u);
-    EXPECT_EQ(host_pool->referencedBlocksNum(BlockTreeRefType::EVICTION), 0u);
+    EXPECT_EQ(host_pool->referencedBlocksNum(BlockTreeRefType::EVICT), 0u);
 }
 
 TEST(GroupSetTest, BatchOuterReferenceRejectsInvalidTailWithoutMutatingPrefix) {
@@ -179,10 +274,7 @@ TEST(GroupSetTest, BatchOuterReferenceRejectsInvalidTailWithoutMutatingPrefix) {
     pool->incRef(blocks->back());
     pool->decRef(blocks->back());
 
-    const bool old_core_dump                     = StaticConfig::user_ft_core_dump_on_exception;
-    StaticConfig::user_ft_core_dump_on_exception = false;
     EXPECT_ANY_THROW(group->referenceBlocks(makeTwoNodeDeviceResource(blocks->front(), blocks->back())));
-    StaticConfig::user_ft_core_dump_on_exception = old_core_dump;
 
     EXPECT_EQ(pool->refCount(blocks->front()), 0u);
     EXPECT_EQ(pool->referencedBlocksNum(), 0u);
@@ -202,10 +294,7 @@ TEST(GroupSetTest, BatchOuterUnreferenceRejectsInvalidTailWithoutMutatingPrefix)
     ASSERT_TRUE(blocks.has_value());
     pool->incRef(blocks->front());
 
-    const bool old_core_dump                     = StaticConfig::user_ft_core_dump_on_exception;
-    StaticConfig::user_ft_core_dump_on_exception = false;
     EXPECT_ANY_THROW(group->unreferenceBlocks(makeTwoNodeDeviceResource(blocks->front(), blocks->back())));
-    StaticConfig::user_ft_core_dump_on_exception = old_core_dump;
 
     EXPECT_TRUE(pool->isAllocated(blocks->front()));
     if (pool->isAllocated(blocks->front())) {
@@ -225,11 +314,8 @@ TEST(GroupSetTest, BatchTreeReferenceRejectsInvalidTailWithoutMutatingPrefix) {
     pool->incRef(blocks->back());
     pool->decRef(blocks->back());
 
-    const bool old_core_dump                     = StaticConfig::user_ft_core_dump_on_exception;
-    StaticConfig::user_ft_core_dump_on_exception = false;
     EXPECT_ANY_THROW(
         group->referenceBlocks(makeTwoNodeDeviceResource(blocks->front(), blocks->back()), BlockTreeRefType::CACHE));
-    StaticConfig::user_ft_core_dump_on_exception = old_core_dump;
 
     EXPECT_EQ(pool->refCount(blocks->front()), 0u);
     EXPECT_EQ(pool->treeRefCount(blocks->front()), 0u);
@@ -250,11 +336,8 @@ TEST(GroupSetTest, BatchTreeUnreferenceRejectsInvalidTailWithoutMutatingPrefix) 
     pool->incTreeRef(blocks->front(), BlockTreeRefType::CACHE);
     pool->incTreeRef(blocks->back(), BlockTreeRefType::LOAD);
 
-    const bool old_core_dump                     = StaticConfig::user_ft_core_dump_on_exception;
-    StaticConfig::user_ft_core_dump_on_exception = false;
     EXPECT_ANY_THROW(
         group->unreferenceBlocks(makeTwoNodeDeviceResource(blocks->front(), blocks->back()), BlockTreeRefType::CACHE));
-    StaticConfig::user_ft_core_dump_on_exception = old_core_dump;
 
     EXPECT_TRUE(pool->isAllocated(blocks->front()));
     if (pool->isAllocated(blocks->front())) {

@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <array>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -23,7 +25,6 @@
 #include "rtp_llm/cpp/engine_base/stream/CompleteTokenIds.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
 #include "rtp_llm/cpp/config/ModelConfig.h"
-#include "rtp_llm/cpp/config/StaticConfig.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 
 namespace rtp_llm {
@@ -42,10 +43,8 @@ constexpr uint32_t             kDsv4Fp8KvEntryBytes        = 584;
 constexpr uint32_t             kDsv4IndexerStateEntryBytes = 512 * 4;
 constexpr uint32_t             kDsv4CsaStateEntryBytes     = 2048 * 4;
 constexpr uint32_t             kDsv4HcaStateEntryBytes     = 1024 * 4;
-const std::vector<std::string> kDsv4FlashFirstSeenTags     = {
-    "swa_kv", "csa_kv", "indexer_kv", "indexer_state", "csa_state", "hca_kv", "hca_state"};
-const std::vector<std::string> kDsv4ProFirstSeenTags = {
-    "hca_kv", "hca_state", "swa_kv", "csa_kv", "indexer_kv", "indexer_state", "csa_state"};
+const std::vector<std::string> kDsv4Tags                   = {
+    "csa_kv", "csa_state", "hca_kv", "hca_state", "indexer_kv", "indexer_state", "swa_kv"};
 
 bool containsReusableGroup(const BlockTreeCache& cache, std::string_view tag) {
     return std::any_of(cache.groupSets().begin(), cache.groupSets().end(), [tag](const GroupSetPtr& group_set) {
@@ -157,23 +156,6 @@ buildSwaStorePlan(size_t total_logical_blocks, size_t reuse_block_size, bool use
     return mapper.buildStorePlan(config, spec->tag, total_logical_blocks, reuse_block_size, use_hybrid);
 }
 
-class DSV4CacheTestEnvironment: public ::testing::Environment {
-public:
-    void SetUp() override {
-        old_core_dump_on_exception_                  = StaticConfig::user_ft_core_dump_on_exception;
-        StaticConfig::user_ft_core_dump_on_exception = false;
-    }
-
-    void TearDown() override {
-        StaticConfig::user_ft_core_dump_on_exception = old_core_dump_on_exception_;
-    }
-
-private:
-    bool old_core_dump_on_exception_{false};
-};
-
-[[maybe_unused]] auto* const dsv4_cache_test_env = ::testing::AddGlobalTestEnvironment(new DSV4CacheTestEnvironment());
-
 }  // namespace
 
 static void setGroupBlockNumsForTest(CacheConfig&                    config,
@@ -199,31 +181,6 @@ static void initDsv4BatchGroups(BatchKVCacheResource& batch_res, const CacheConf
 static const std::vector<std::string>& dsv4StateSwaTags() {
     static const std::vector<std::string> kTags = {"indexer_state", "csa_state", "hca_state", "swa_kv"};
     return kTags;
-}
-
-// DEV expressed "put the fixed pools in pinned host memory" with a single global
-// KVCacheConfig::dsv4_fixed_pool_use_memory flag.  MAIN drives residency per pool through the
-// spec desc; a host-resident pool must also opt out of the paged HBM budget, otherwise
-// checkGroupResidencyBudget() rejects the topology.
-static void
-setDsv4PoolMemoryPlacement(ModelConfig& model_config, const std::string& tag, CacheMemoryPlacement placement) {
-    for (auto& descs : model_config.kv_cache_spec_descs) {
-        for (auto& desc : descs) {
-            if (desc.tag != tag) {
-                continue;
-            }
-            if (!desc.memory.has_value()) {
-                desc.memory = CacheMemoryPolicyDesc{};
-            }
-            desc.memory->placement = placement;
-            if (placement != CacheMemoryPlacement::DEVICE) {
-                if (!desc.capacity.has_value()) {
-                    desc.capacity = CacheCapacityPolicyDesc{};
-                }
-                desc.capacity->charge_to_paged_budget = false;
-            }
-        }
-    }
 }
 
 static std::vector<int> makeProLayerCompressRatios() {
@@ -316,7 +273,7 @@ TEST(CacheConfigCreatorTest, ProLayerClassification) {
     ParallelismConfig pc;
     auto              config = CacheConfigCreator::createWarmupConfig(makeProModelConfig(), pc, 0);
     EXPECT_EQ(config.layer_num, 61u);
-    EXPECT_EQ(publishedGroupTags(config.topology()), kDsv4ProFirstSeenTags);
+    EXPECT_EQ(publishedGroupTags(config.topology()), kDsv4Tags);
     EXPECT_EQ(config.layerIdsForGroup("csa_kv").size(), 30u);
     EXPECT_EQ(config.layerIdsForGroup("hca_kv").size(), 31u);
     EXPECT_EQ(config.layerIdsForGroup("swa_kv").size(), 61u);
@@ -326,7 +283,7 @@ TEST(CacheConfigCreatorTest, FlashLayerClassification) {
     ParallelismConfig pc;
     auto              config = CacheConfigCreator::createWarmupConfig(makeFlashModelConfig(), pc, 0);
     EXPECT_EQ(config.layer_num, 43u);
-    EXPECT_EQ(publishedGroupTags(config.topology()), kDsv4FlashFirstSeenTags);
+    EXPECT_EQ(publishedGroupTags(config.topology()), kDsv4Tags);
     EXPECT_EQ(config.layerIdsForGroup("csa_kv").size(), 21u);
     EXPECT_EQ(config.layerIdsForGroup("hca_kv").size(), 20u);
     EXPECT_EQ(config.layerIdsForGroup("swa_kv").size(), 43u);
@@ -364,7 +321,7 @@ TEST(CacheConfigCreatorTest, MtpSwaOnlyLayerIsNotStripped) {
     EXPECT_EQ(config.groupForLayer(0, "swa_kv").tag, "swa_kv");
 }
 
-TEST(CacheConfigCreatorTest, Dsv4SpecOrderControlsFirstSeenGroupOrder) {
+TEST(CacheConfigCreatorTest, Dsv4SpecOrderDoesNotChangeCanonicalGroupOrder) {
     auto mc = makeFlashModelConfig();
     for (auto& layer_descs : mc.kv_cache_spec_descs) {
         std::reverse(layer_descs.begin(), layer_descs.end());
@@ -373,8 +330,7 @@ TEST(CacheConfigCreatorTest, Dsv4SpecOrderControlsFirstSeenGroupOrder) {
     ParallelismConfig pc;
     auto              config = CacheConfigCreator::createWarmupConfig(mc, pc, 0);
 
-    const std::vector<std::string> expected_tags = {
-        "swa_kv", "csa_state", "indexer_state", "indexer_kv", "csa_kv", "hca_state", "hca_kv"};
+    const auto& expected_tags = kDsv4Tags;
     EXPECT_EQ(publishedGroupTags(config.topology()), expected_tags);
 
     ASSERT_EQ(static_cast<size_t>(config.groupNums()), expected_tags.size());
@@ -427,7 +383,9 @@ TEST(CacheConfigCreatorTest, SparseIndexerUsesIndependentNaturalStridePool) {
         const auto pool_config = DeviceBlockPoolConfigHelper::createConfigForGroup(config, group);
         ASSERT_FALSE(pool_config.memory_layouts.empty());
         for (const auto& layout : pool_config.memory_layouts) {
-            EXPECT_FALSE(layout.enable_hybrid_attention);
+            const auto expected_type =
+                group.tag == "default" ? KVCacheSpecType::MultiHeadLatentAttention : KVCacheSpecType::OpaqueKV;
+            EXPECT_EQ(layout.cache_type, expected_type) << "tag=" << group.tag;
         }
     }
     ASSERT_EQ(config.groupNums(), 2);
@@ -452,6 +410,167 @@ static GroupBase makeTestGroup(const KVCacheSpecPtr& spec, CacheGroupType type, 
     group.spec   = spec;
     group.policy = defaultCacheGroupPolicy(type);
     return group;
+}
+
+TEST(LinearReplayPlanTest, InvalidGeometryAndOverflowAreRejected) {
+    EXPECT_THROW(LinearReplayPlan::create({0}, 0, 4, {1, 2}, {1, 2}, false, DataType::TYPE_BF16, 1),
+                 std::invalid_argument);
+    EXPECT_THROW(LinearReplayPlan::create({0}, 1, 0, {1, 2}, {1, 2}, false, DataType::TYPE_BF16, 1),
+                 std::invalid_argument);
+    EXPECT_THROW(LinearReplayPlan::create({0}, 1, 4, {0, 2}, {1, 2}, false, DataType::TYPE_BF16, 1),
+                 std::invalid_argument);
+    EXPECT_THROW(LinearReplayPlan::create({0}, 1, 4, {1, 2}, {1, 2}, false, DataType::TYPE_INVALID, 1),
+                 std::invalid_argument);
+    EXPECT_THROW(LinearReplayPlan::create(
+                     {0}, std::numeric_limits<int64_t>::max(), 4, {1, 2}, {1, 2}, false, DataType::TYPE_BF16, 1),
+                 std::overflow_error);
+    EXPECT_THROW(LinearReplayPlan::create(
+                     {0}, 1, 4, {std::numeric_limits<int64_t>::max(), 4}, {1, 2}, false, DataType::TYPE_BF16, 1),
+                 std::overflow_error);
+}
+
+TEST(CacheConfigCreatorTest, LinearReplayCanBeExplicitlyDisabled) {
+    auto linear = makeTestGroup(std::make_shared<LinearKVCacheSpec>("linear", 16, 16, 1), CacheGroupType::LINEAR, {0});
+    CacheConfig config;
+    config.layer_num = 1;
+    config.setTopology({linear}, {{0, {"linear"}}});
+    ModelConfig       model;
+    ParallelismConfig parallelism;
+    parallelism.role_type = RoleType::DECODE;
+    RuntimeConfig runtime;
+    EXPECT_TRUE(runtime.enable_linear_replay);
+    runtime.enable_linear_replay = false;
+    runtime.max_generate_batch_size = 7;
+    SpeculativeExecutionConfig speculative;
+    speculative.type              = SP_TYPE_MTP;
+    speculative.gen_num_per_cycle = 3;
+
+    EXPECT_FALSE(runtime.enable_linear_replay);
+    CacheConfigCreator::configureLinearReplay(config, model, parallelism, runtime, speculative, true);
+
+    EXPECT_FALSE(config.isLinearReplayGroup(0));
+    EXPECT_TRUE(config.isLegacyLinearGroup(0));
+    EXPECT_TRUE(config.linear_replay.group_ids.empty());
+    EXPECT_EQ(config.linear_replay.slotCount(), 0);
+    EXPECT_EQ(config.linear_replay.maxSteps(), 0);
+    EXPECT_EQ(config.linear_replay.reserve_bytes, 0u);
+}
+
+TEST(CacheConfigCreatorTest, LinearReplayReservesLogBytesIndependentlyOfLinearPoolSizing) {
+    auto model = makeHybridAttentionModelConfig();
+    model.linear_attention_config.conv_state_dtype = DataType::TYPE_BF16;
+    ParallelismConfig parallelism;
+    parallelism.role_type = RoleType::DECODE;
+    RuntimeConfig runtime;
+    runtime.enable_linear_replay = true;
+    runtime.max_generate_batch_size = 5;
+    SpeculativeExecutionConfig speculative;
+    speculative.type = SP_TYPE_MTP;
+    speculative.gen_num_per_cycle = 3;
+    KVCacheConfig options;
+    options.kv_cache_mem_mb = 1;
+
+    for (const uint32_t linear_pool_blocks : {0u, 7u}) {
+        SCOPED_TRACE(linear_pool_blocks);
+        options.linear_pool_blocks = linear_pool_blocks;
+        auto config = CacheConfigCreator::createConfig(model, parallelism, options);
+#if !USING_CUDA || USE_PPU
+        EXPECT_NO_THROW(
+            CacheConfigCreator::configureLinearReplay(config, model, parallelism, runtime, speculative, true));
+        EXPECT_FALSE(config.linear_replay.enabled());
+        continue;
+#endif
+        CacheConfigCreator::configureLinearReplay(config, model, parallelism, runtime, speculative, true);
+        ASSERT_TRUE(config.linear_replay.enabled());
+
+        constexpr size_t budget_bytes       = 1u << 20;
+        const size_t     linear_block_bytes = config.blockSizeBytesForGroup("linear");
+        const size_t     reserved_bytes = linear_pool_blocks * linear_block_bytes + config.linear_replay.reserve_bytes;
+        ASSERT_LT(reserved_bytes, budget_bytes);
+        size_t baseline_block_bytes = config.blockSizeBytesForGroup("full");
+        if (linear_pool_blocks == 0) {
+            baseline_block_bytes += linear_block_bytes;
+        }
+
+        const auto baseline = CacheConfigCreator::computeLocalBlockNum(config, model, runtime, options, parallelism);
+        EXPECT_EQ(baseline, (budget_bytes - reserved_bytes) / baseline_block_bytes);
+        config.finalizeBlockNums(baseline, runtime);
+        EXPECT_EQ(config.group("linear").block_num, linear_pool_blocks == 0 ? baseline : linear_pool_blocks);
+        EXPECT_EQ(config.group("full").block_num, baseline);
+    }
+}
+
+TEST(CacheConfigCreatorTest, ReplayRequiresCudaAndSelectsTargetLinearGroups) {
+    auto target =
+        makeTestGroup(std::make_shared<LinearKVCacheSpec>("target_linear_a", 16, 16, 1), CacheGroupType::LINEAR, {0});
+    auto second_target =
+        makeTestGroup(std::make_shared<LinearKVCacheSpec>("target_linear_b", 16, 16, 1), CacheGroupType::LINEAR, {1});
+    auto draft =
+        makeTestGroup(std::make_shared<LinearKVCacheSpec>("draft_linear", 16, 16, 1), CacheGroupType::LINEAR, {3});
+    auto full =
+        makeTestGroup(test::makeResolvedMhaSpec(DataType::TYPE_BF16, 1, 4, 16, "full"), CacheGroupType::FULL, {2});
+    ModelConfig model;
+    auto& linear = model.linear_attention_config;
+    linear.linear_num_key_heads   = 8;
+    linear.linear_num_value_heads = 16;
+    linear.linear_key_head_dim    = 128;
+    linear.linear_value_head_dim  = 128;
+    linear.linear_conv_kernel_dim = 4;
+    linear.conv_state_dtype = DataType::TYPE_BF16;
+    ParallelismConfig parallelism;
+    parallelism.role_type = RoleType::DECODE;
+    RuntimeConfig runtime;
+    runtime.enable_linear_replay    = true;
+    runtime.max_generate_batch_size = 5;
+    SpeculativeExecutionConfig speculative;
+    speculative.type = SP_TYPE_MTP;
+    speculative.gen_num_per_cycle = 3;
+    for (const int64_t tp_size : {2, 4}) {
+        parallelism.tp_size = tp_size;
+        for (const bool vector_gate : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "tp_size=" << tp_size << ", vector_gate=" << vector_gate);
+            linear.replay_vector_gate = vector_gate;
+            CacheConfig config;
+            config.layer_num = 3;
+            config.setTopology(
+                {target, draft, full, second_target},
+                {{0, {"target_linear_a"}}, {1, {"target_linear_b"}}, {2, {"full"}}, {3, {"draft_linear"}}});
+#if !USING_CUDA || USE_PPU
+            EXPECT_NO_THROW(
+                CacheConfigCreator::configureLinearReplay(config, model, parallelism, runtime, speculative, true));
+            EXPECT_FALSE(config.linear_replay.enabled());
+            continue;
+#endif
+            CacheConfigCreator::configureLinearReplay(config, model, parallelism, runtime, speculative, true);
+            const auto&   plan        = config.linear_replay;
+            const int64_t key_heads   = 8 / tp_size;
+            const int64_t value_heads = 16 / tp_size;
+            const int64_t gate_dim    = vector_gate ? 128 : 1;
+            const int64_t channels    = 2 * key_heads * 128 + value_heads * 128;
+            EXPECT_EQ(plan.group_ids,
+                      (std::vector<int>{static_cast<int>(config.topology().groupIdForTag("target_linear_a")),
+                                        static_cast<int>(config.topology().groupIdForTag("target_linear_b"))}));
+            for (const auto& group : config.groups()) {
+                const auto group_id = static_cast<int>(config.topology().groupIdForTag(group.tag));
+                const bool replay   = group.tag == "target_linear_a" || group.tag == "target_linear_b";
+                EXPECT_EQ(config.isLinearReplayGroup(group_id), replay);
+                EXPECT_EQ(config.isLegacyLinearGroup(group_id), group.tag == "draft_linear");
+            }
+            EXPECT_EQ(plan.slotCount(), 5);
+            EXPECT_EQ(plan.maxSteps(), 4);
+            const int64_t kg_slots = vector_gate ? 10 : 5;
+            EXPECT_EQ(plan.k_shape, (std::array<int64_t, 4>{kg_slots, 4, key_heads, 128}));
+            EXPECT_EQ(plan.u_shape, (std::array<int64_t, 4>{5, 4, value_heads, 128}));
+            EXPECT_EQ(plan.g_shape, (std::array<int64_t, 4>{kg_slots, 4, value_heads, gate_dim}));
+            EXPECT_EQ(plan.conv_input_shape, (std::array<int64_t, 3>{5, 4, channels}));
+            EXPECT_EQ(plan.conv_dtype, DataType::TYPE_BF16);
+            // Both target LINEAR layers need logs; FULL and draft layers do not.
+            const size_t kg_banks        = vector_gate ? 2 : 1;
+            const size_t values_per_step = kg_banks * (key_heads * 128 + value_heads * gate_dim) + value_heads * 128;
+            EXPECT_EQ(plan.reserve_bytes,
+                      5u * 2u * 4u * (values_per_step * sizeof(float) + channels * sizeof(uint16_t)));
+        }
+    }
 }
 
 TEST(CacheConfigTest, GroupIdentityQueriesPreserveGeometryAcrossTopologyOrders) {
@@ -489,7 +608,7 @@ TEST(CacheConfigTest, SetTopologyInstallsTagAndGroupTopology) {
         {makeTestGroup(swa_spec, CacheGroupType::SWA, {0, 1, 2}), makeTestGroup(csa_spec, CacheGroupType::FULL, {1})},
         std::move(layers));
 
-    EXPECT_EQ(publishedGroupTags(config.topology()), std::vector<std::string>({"swa", "csa"}));
+    EXPECT_EQ(publishedGroupTags(config.topology()), std::vector<std::string>({"csa", "swa"}));
     EXPECT_EQ(config.groupForLayer(1, "swa").tag, "swa");
     EXPECT_EQ(config.groupForLayer(1, "csa").tag, "csa");
     EXPECT_THROW((void)config.soleGroupForLayer(1), std::exception);
@@ -987,7 +1106,7 @@ TEST(CacheConfigCreatorTest, FlashCacheConfig) {
     EXPECT_EQ(config.layerIdsForGroup("csa_kv").size(), 21u);
 }
 
-TEST(CacheConfigCreatorTest, HybridAttentionIndependentPoolUsesHybridPoolConfig) {
+TEST(CacheConfigCreatorTest, HybridAttentionIndependentPoolsKeepGroupCacheTypes) {
     ParallelismConfig pc;
     auto              config = CacheConfigCreator::createWarmupConfig(makeHybridAttentionModelConfig(), pc, 0);
 
@@ -996,7 +1115,9 @@ TEST(CacheConfigCreatorTest, HybridAttentionIndependentPoolUsesHybridPoolConfig)
         const auto pool_config = DeviceBlockPoolConfigHelper::createConfigForGroup(config, group);
         ASSERT_FALSE(pool_config.memory_layouts.empty());
         for (const auto& layout : pool_config.memory_layouts) {
-            EXPECT_FALSE(layout.enable_hybrid_attention);
+            const auto expected_type =
+                group.tag == "full" ? KVCacheSpecType::MultiHeadAttention : KVCacheSpecType::LinearAttention;
+            EXPECT_EQ(layout.cache_type, expected_type) << "tag=" << group.tag;
         }
     }
     ASSERT_EQ(config.groupNums(), 2);
@@ -1007,7 +1128,7 @@ TEST(CacheConfigCreatorTest, HybridAttentionIndependentPoolUsesHybridPoolConfig)
     EXPECT_GT(config.group("linear").spec->block_size_bytes(), 0u);
     EXPECT_NE(config.group("full").spec->block_size_bytes(), config.group("linear").spec->block_size_bytes());
     EXPECT_EQ(config.topology().groups().size(), 2u);
-    EXPECT_EQ(publishedGroupTags(config.topology()), std::vector<std::string>({"linear", "full"}));
+    EXPECT_EQ(publishedGroupTags(config.topology()), std::vector<std::string>({"full", "linear"}));
 
     EXPECT_EQ(config.totalGroupBlockSizeBytes(),
               config.blockSizeBytesForGroup("linear") + config.blockSizeBytesForGroup("full"));
@@ -1034,7 +1155,7 @@ TEST(CacheConfigCreatorTest, HybridAttentionIndependentPoolSplitsFullAndSwaSpecs
     EXPECT_EQ(config.group("full").policy.group_type, CacheGroupType::FULL);
     EXPECT_EQ(config.group("swa").policy.group_type, CacheGroupType::SWA);
     EXPECT_EQ(config.group("linear").policy.group_type, CacheGroupType::LINEAR);
-    EXPECT_EQ(publishedGroupTags(config.topology()), std::vector<std::string>({"full", "swa", "linear"}));
+    EXPECT_EQ(publishedGroupTags(config.topology()), std::vector<std::string>({"full", "linear", "swa"}));
     ASSERT_EQ(static_cast<size_t>(config.groupNums()), 3u);
     EXPECT_NE(config.group("full").spec.get(), config.group("swa").spec.get());
     EXPECT_EQ(config.layerIdsForGroup("full"), std::vector<int>({0}));
@@ -1098,6 +1219,100 @@ TEST(CacheConfigCreatorTest, HybridAttentionIndependentPoolBackingFitsBudgetExac
     EXPECT_GT(backing_bytes(block_num + 1u), budget_bytes);
 }
 
+TEST(CacheConfigCreatorTest, LinearCacheReclaimDefaultsOffRegardlessOfModelCapability) {
+    ParallelismConfig pc;
+    KVCacheConfig     options;
+    // The sizing knob carried alongside reclaim switched to main #1574's
+    // reuse_cache_tail_blocks when the legacy linear_step field retired.
+    options.reuse_cache_tail_blocks = 3;
+    for (bool supported : {false, true}) {
+        auto mc                                                   = makeHybridAttentionModelConfig();
+        mc.linear_attention_config.supports_history_state_reclaim = supported;
+        const auto config                                         = CacheConfigCreator::createConfig(mc, pc, options);
+        EXPECT_FALSE(config.enable_linear_cache_reclaim);
+        EXPECT_EQ(config.reuse_cache_tail_blocks, 3);
+        EXPECT_EQ(config.group("linear").spec->cacheKeyTokenStride(), config.seq_size_per_block);
+    }
+}
+
+TEST(CacheConfigCreatorTest, LinearCacheReclaimRequiresOptInAndModelCapability) {
+    auto mc                                                   = makeHybridAttentionModelConfig();
+    mc.model_type                                             = "test_recurrent_model";
+    mc.linear_attention_config.supports_history_state_reclaim = true;
+    ParallelismConfig pc;
+    KVCacheConfig     options;
+    options.enable_linear_cache_reclaim = true;
+
+    EXPECT_TRUE(CacheConfigCreator::createConfig(mc, pc, options).enable_linear_cache_reclaim);
+    EXPECT_TRUE(CacheConfigCreator::createWarmupConfig(mc, pc, options, 0).enable_linear_cache_reclaim);
+
+    mc.linear_attention_config.supports_history_state_reclaim = false;
+    EXPECT_THROW((void)CacheConfigCreator::createConfig(mc, pc, options), std::exception);
+}
+
+TEST(CacheConfigCreatorTest, LinearCacheReclaimIsInactiveForFullOnlyDraft) {
+    auto mc = makeHybridAttentionModelConfig();
+    mc.hybrid_attention_config.hybrid_attention_types.assign(mc.num_layers, HybridAttentionType::NONE);
+    mc.linear_attention_config.supports_history_state_reclaim = false;
+    setHybridAttentionKvCacheSpecs(mc);
+    ParallelismConfig pc;
+    pc.tp_size                            = 2;
+    pc.prefill_cp_config.kv_cache_sharded = true;
+    KVCacheConfig options;
+    options.enable_linear_cache_reclaim = true;
+
+    const auto config = CacheConfigCreator::createConfig(mc, pc, options);
+    EXPECT_FALSE(config.enable_linear_cache_reclaim);
+    ASSERT_EQ(config.groupNums(), 1);
+    EXPECT_EQ(config.group("full").policy.group_type, CacheGroupType::FULL);
+}
+
+TEST(CacheConfigCreatorTest, LinearCacheReclaimRejectsCpShardingOnlyWhenEnabled) {
+    auto mc                                                   = makeHybridAttentionModelConfig();
+    mc.linear_attention_config.supports_history_state_reclaim = true;
+    ParallelismConfig pc;
+    pc.tp_size                            = 2;
+    pc.prefill_cp_config.kv_cache_sharded = true;
+    KVCacheConfig options;
+
+    EXPECT_FALSE(CacheConfigCreator::createConfig(mc, pc, options).enable_linear_cache_reclaim);
+    options.enable_linear_cache_reclaim = true;
+    EXPECT_THROW((void)CacheConfigCreator::createConfig(mc, pc, options), std::exception);
+}
+
+TEST(CacheConfigCreatorTest, LinearCacheReclaimRejectsProjectedKeySpan) {
+    ModelConfig mc;
+    mc.num_layers                                             = 1;
+    mc.attn_config.tokens_per_block                           = 8;
+    mc.linear_attention_config.supports_history_state_reclaim = true;
+    KVCacheSpecDesc desc;
+    desc.tag                  = "projected_state";
+    desc.cache_type           = KVCacheSpecType::OpaqueState;
+    desc.group_type           = CacheGroupType::LINEAR;
+    desc.entry_elems          = 4;
+    desc.entry_dtype          = DataType::TYPE_FP32;
+    desc.explicit_entry_count = 1;
+    desc.cp                   = CacheCpPolicyDesc{};
+    desc.cp->scale_seq_size   = true;
+    mc.kv_cache_spec_descs    = {{desc}};
+    ParallelismConfig pc;
+    pc.tp_size                            = 2;
+    pc.role_type                          = RoleType::PREFILL;
+    pc.prefill_cp_config.kv_cache_sharded = true;
+    KVCacheConfig options;
+
+    const auto original = CacheConfigCreator::createConfig(mc, pc, options);
+    EXPECT_FALSE(original.enable_linear_cache_reclaim);
+    ASSERT_EQ(original.group("projected_state").spec->cacheKeyTokenStride(), 2 * original.seq_size_per_block);
+    options.enable_linear_cache_reclaim = true;
+    try {
+        (void)CacheConfigCreator::createConfig(mc, pc, options);
+        FAIL() << "reclaim accepted a LINEAR group with a different cache-key span";
+    } catch (const std::exception& error) {
+        EXPECT_NE(std::string(error.what()).find("cache-key span"), std::string::npos);
+    }
+}
+
 TEST(CacheConfigCreatorTest, LinearValueHeadsMustDivideAttentionTp) {
     auto mc                                           = makeHybridAttentionModelConfig();
     mc.linear_attention_config.linear_num_value_heads = 3;
@@ -1119,7 +1334,7 @@ TEST(CacheConfigCreatorTest, HybridAttentionUsesIndependentPerGroupBlockCounts) 
     ASSERT_EQ(config.groupNums(), 2);
     EXPECT_EQ(config.group("linear").block_num, 2u);
     EXPECT_EQ(config.group("full").block_num, 2u);
-    EXPECT_EQ(publishedGroupTags(config.topology()), std::vector<std::string>({"linear", "full"}));
+    EXPECT_EQ(publishedGroupTags(config.topology()), std::vector<std::string>({"full", "linear"}));
     EXPECT_EQ(config.groupForLayer(0, "linear").tag, "linear");
     EXPECT_EQ(config.groupForLayer(1, "full").tag, "full");
 }
@@ -2144,109 +2359,6 @@ TEST(CacheConfigTest, DSV4StateSwaPoolsWithoutExplicitBlocksFollowBaseline) {
 }
 
 // Ported from DEV CacheConfigTest.DSV4PinnedFixedPoolFallbackIsExcludedFromGpuBudget.
-// DEV flipped every fixed pool to pinned host memory with KVCacheConfig::dsv4_fixed_pool_use_memory
-// and asserted the device pool grew because those pools stopped charging the GPU budget.  On MAIN
-// budget exclusion is `charge_to_paged_budget = false`, which blockBudgetForConfig() only honours
-// for explicitly-sized pools (non-explicit pools always contribute marginal bytes regardless of
-// residency), so the pinned pools are sized explicitly here.
-TEST(CacheConfigTest, DSV4PinnedFixedPoolFallbackIsExcludedFromGpuBudget) {
-    ParallelismConfig pc;
-    RuntimeConfig     runtime_config;
-    runtime_config.max_generate_batch_size                      = 4;
-    runtime_config.fifo_scheduler_config.max_context_batch_size = 2;
-
-    constexpr uint32_t kFixedPoolBlocks = 64;
-
-    auto make_kv_config = [] {
-        KVCacheConfig kv_cache_config;
-        kv_cache_config.seq_size_per_block = 128;
-        kv_cache_config.kv_cache_mem_mb    = 65536;
-        kv_cache_config.reuse_cache_tail_blocks = 4;
-        return kv_cache_config;
-    };
-
-    auto gpu_fixed_mc = makeProModelConfig();
-    for (const auto& tag : dsv4StateSwaTags()) {
-        setDsv4ExplicitPoolBlocks(gpu_fixed_mc, tag, kFixedPoolBlocks);
-    }
-    auto pinned_fixed_mc = gpu_fixed_mc;
-    for (const auto& tag : dsv4StateSwaTags()) {
-        setDsv4PoolMemoryPlacement(pinned_fixed_mc, tag, CacheMemoryPlacement::HOST_PINNED);
-    }
-
-    auto           created_gpu_fixed = CacheConfigCreator::createConfig(gpu_fixed_mc, pc, make_kv_config());
-    const uint32_t gpu_fixed_candidate_block_num =
-        CacheConfigCreator::computeLocalBlockNum(created_gpu_fixed, gpu_fixed_mc, runtime_config, make_kv_config(), pc);
-    auto gpu_fixed = rtp_llm::test::finalizeCacheConfig(created_gpu_fixed, gpu_fixed_candidate_block_num);
-
-    auto           created_pinned_fixed = CacheConfigCreator::createConfig(pinned_fixed_mc, pc, make_kv_config());
-    const uint32_t pinned_fixed_candidate_block_num = CacheConfigCreator::computeLocalBlockNum(
-        created_pinned_fixed, pinned_fixed_mc, runtime_config, make_kv_config(), pc);
-    auto pinned_fixed = rtp_llm::test::finalizeCacheConfig(created_pinned_fixed, pinned_fixed_candidate_block_num);
-
-    // Device-resident fixed pools reserve HBM; pinned ones do not, so the paged pool is larger.
-    EXPECT_GT(test::explicitPoolReserveBytes(gpu_fixed), 0u);
-    EXPECT_EQ(test::explicitPoolReserveBytes(pinned_fixed), 0u);
-    EXPECT_GT(pinned_fixed_candidate_block_num, gpu_fixed_candidate_block_num);
-
-    for (const auto& group : pinned_fixed.groups()) {
-        const auto tag = group.tag;
-        if (group.policy.group_type != CacheGroupType::SWA) {
-            continue;
-        }
-        EXPECT_EQ(group.block_num, kFixedPoolBlocks) << "tag=" << tag;
-        EXPECT_EQ(group.policy.memory_placement, CacheMemoryPlacement::HOST_PINNED) << "tag=" << tag;
-        EXPECT_EQ(gpu_fixed.group(tag).block_num, kFixedPoolBlocks) << "tag=" << tag;
-    }
-}
-
-// Automatic pools use the same baseline regardless of memory placement.
-TEST(CacheConfigTest, DSV4PinnedFixedPoolFallbackFollowsFullPoolBaseline) {
-    ParallelismConfig pc;
-    RuntimeConfig     runtime_config;
-    runtime_config.max_generate_batch_size                      = 4;
-    runtime_config.fifo_scheduler_config.max_context_batch_size = 2;
-
-    auto make_kv_config = [] {
-        KVCacheConfig kv_cache_config;
-        kv_cache_config.seq_size_per_block = 128;
-        kv_cache_config.kv_cache_mem_mb    = 65536;
-        kv_cache_config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
-        return kv_cache_config;
-    };
-
-    auto gpu_fixed_mc = makeProModelConfig();
-    for (const auto& tag : dsv4StateSwaTags()) {
-        setDsv4ExplicitPoolBlocks(gpu_fixed_mc, tag, 0);
-    }
-    auto pinned_fixed_mc = gpu_fixed_mc;
-    for (const auto& tag : dsv4StateSwaTags()) {
-        setDsv4PoolMemoryPlacement(pinned_fixed_mc, tag, CacheMemoryPlacement::HOST_PINNED);
-    }
-
-    auto           created_gpu_fixed = CacheConfigCreator::createConfig(gpu_fixed_mc, pc, make_kv_config());
-    const uint32_t gpu_fixed_candidate_block_num =
-        CacheConfigCreator::computeLocalBlockNum(created_gpu_fixed, gpu_fixed_mc, runtime_config, make_kv_config(), pc);
-    auto gpu_fixed = rtp_llm::test::finalizeCacheConfig(created_gpu_fixed, gpu_fixed_candidate_block_num);
-
-    auto           created_pinned_fixed = CacheConfigCreator::createConfig(pinned_fixed_mc, pc, make_kv_config());
-    const uint32_t pinned_fixed_candidate_block_num = CacheConfigCreator::computeLocalBlockNum(
-        created_pinned_fixed, pinned_fixed_mc, runtime_config, make_kv_config(), pc);
-    auto pinned_fixed = rtp_llm::test::finalizeCacheConfig(created_pinned_fixed, pinned_fixed_candidate_block_num);
-
-    EXPECT_EQ(test::explicitPoolReserveBytes(gpu_fixed), 0u);
-    EXPECT_EQ(test::explicitPoolReserveBytes(pinned_fixed), 0u);
-    EXPECT_EQ(pinned_fixed_candidate_block_num, gpu_fixed_candidate_block_num);
-
-    ASSERT_EQ(gpu_fixed.topology().groups().size(), static_cast<size_t>(kDsv4PoolNum));
-    ASSERT_EQ(pinned_fixed.topology().groups().size(), static_cast<size_t>(kDsv4PoolNum));
-    for (const auto& group : pinned_fixed.groups()) {
-        EXPECT_EQ(gpu_fixed.group(group.tag).block_num, static_cast<uint32_t>(gpu_fixed_candidate_block_num))
-            << "tag=" << group.tag;
-        EXPECT_EQ(group.block_num, static_cast<uint32_t>(pinned_fixed_candidate_block_num)) << "tag=" << group.tag;
-    }
-}
-
 TEST(CacheConfigTest, DSV4MtpKeepsProposeLayerInSwaPool) {
     auto score_model_config                                  = makeFlashModelConfig();
     auto propose_model_config                                = makeFlashMtpModelConfig();
@@ -2394,6 +2506,8 @@ TEST(CacheConfigTest, DSV4MtpJointBudgetIncludesScoreAndProposeSwaBacking) {
         EXPECT_EQ(sub_config->group("swa_kv").block_num, block_num);
     }
 }
+
+
 
 TEST(CacheConfigCreatorTest, MtpGenNum2RingEntriesMatch) {
     // gen_num_per_cycle=2 -> CSA/INDEXER R=10, HCA R=130, SWA R=130.
@@ -2741,10 +2855,10 @@ TEST_F(DSV4AllocatorTest, ChunkMallocSharesCommonSparseBanksAndKeepsPrivateTail)
         }
         config.setTopology(std::move(groups), config.topology().layers());
         setGroupBlockNumsForTest(
-            config, config.groupTags(), {static_cast<uint32_t>(test_case.physical_blocks + 1), 10});
+            config, {"linear", "full1"}, {static_cast<uint32_t>(test_case.physical_blocks + 1), 10});
         auto allocator = std::make_shared<TestDSV4HybridTypeAllocator>(config, AllocationType::DEVICE);
         ASSERT_TRUE(allocator->init());
-        const auto sparse_group = allocator->cacheGroups().front();
+        const auto sparse_group = allocator->cacheGroups().at(config.topology().groupIdForTag("linear"));
         ASSERT_EQ(sparse_group->tag(), "linear");
         const auto pool        = sparse_group->blockPool();
         const auto free_before = pool->availableBlocksNum();
@@ -3847,6 +3961,331 @@ TEST(CacheConfigCreatorTest, LayoutAndBudgetCalculationLeaveGroupCapacityUnresol
     EXPECT_EQ(config.group("full").spec, spec);
     EXPECT_EQ(config.layerIdsForGroup("full"), std::vector<int>({0}));
     EXPECT_ANY_THROW(config.finalizeBlockNums(0, {}));
+}
+
+TEST(CacheConfigCreatorTest, PoolBlockWeightsScaleUnroundedGroupRuleBlocks) {
+    auto model        = makeCreationModel();
+    auto window       = model.kv_cache_spec_descs[0][0];
+    window.tag        = "window";
+    window.group_type = CacheGroupType::SWA;
+    model.kv_cache_spec_descs[0].push_back(window);
+    KVCacheConfig options;
+    options.test_block_num              = 9;
+    options.kv_cache_pool_block_weights = R"({"full":4,"window":2})";
+    auto       config                   = CacheConfigCreator::createConfig(model, {}, options);
+    const auto baseline                 = CacheConfigCreator::computeLocalBlockNum(config, model, {}, options, {});
+    EXPECT_EQ(baseline, 9u);
+    config.finalizeBlockNums(baseline, {});
+    EXPECT_EQ(config.group("full").block_num, 36u);
+    // Since #1574 SWA pools follow the unrounded baseline share.
+    EXPECT_EQ(config.group("window").block_num, 18u);
+    EXPECT_EQ(config.pool_block_weights.at("full"), 4u);
+    EXPECT_EQ(config.group("full").policy.explicit_block_num, 0u);
+    EXPECT_TRUE(config.group("full").policy.reservable);
+}
+
+TEST(CacheConfigCreatorTest, PoolBlockWeightsPreserveOmittedAndUnitDefaults) {
+    auto          model = makeHybridAttentionModelConfig();
+    KVCacheConfig options;
+    options.kv_cache_mem_mb    = 1;
+    const auto legacy          = CacheConfigCreator::createConfig(model, {}, options);
+    const auto legacy_baseline = CacheConfigCreator::computeLocalBlockNum(legacy, model, {}, options, {});
+    for (const std::string json : {"", "{}", R"({"full":1,"linear":1})"}) {
+        SCOPED_TRACE(json);
+        options.kv_cache_pool_block_weights = json;
+        auto config                         = CacheConfigCreator::createConfig(model, {}, options);
+        EXPECT_EQ(CacheConfigCreator::computeLocalBlockNum(config, model, {}, options, {}), legacy_baseline);
+        config.finalizeBlockNums(13, {});
+        EXPECT_EQ(config.group("full").block_num, 13u);
+        EXPECT_EQ(config.group("linear").block_num, 13u);
+    }
+    options.kv_cache_pool_block_weights = R"({"full":4})";
+    auto config                         = CacheConfigCreator::createConfig(model, {}, options);
+    config.finalizeBlockNums(13, {});
+    EXPECT_EQ(config.group("full").block_num, 52u);
+    EXPECT_EQ(config.group("linear").block_num, 13u);
+}
+
+TEST(CacheConfigCreatorTest, PoolBlockWeightsRejectInvalidJsonAndNonPositiveIntegerValues) {
+    const auto model = makeCreationModel();
+    for (const std::string json : {" ",
+                                   "null",
+                                   "[]",
+                                   "1",
+                                   "{",
+                                   R"({"full":0})",
+                                   R"({"full":-1})",
+                                   R"({"full":true})",
+                                   R"({"full":"2"})",
+                                   R"({"full":2.0})",
+                                   R"({"full":2e0})",
+                                   R"({"full":null})",
+                                   R"({"full":{}})",
+                                   R"({"full":NaN})",
+                                   R"({"full":4294967296})",
+                                   R"({"full":2} garbage)",
+                                   R"({"full":2,"full":3})",
+                                   R"({"full":2,"\u0066ull":3})"}) {
+        SCOPED_TRACE(json);
+        KVCacheConfig options;
+        options.kv_cache_pool_block_weights = json;
+        EXPECT_ANY_THROW(CacheConfigCreator::createConfig(model, {}, options));
+    }
+}
+
+TEST(CacheConfigCreatorTest, PoolBlockWeightsRejectUnknownExplicitAndHostPoolTargets) {
+    for (const bool host : {false, true}) {
+        auto model = makeCreationModel();
+        addCreationFixedPool(model, host);
+        for (const std::string json : {R"({"typo":2})", R"({"state":1})", R"({"state":2})"}) {
+            SCOPED_TRACE(json);
+            KVCacheConfig options;
+            options.kv_cache_pool_block_weights = json;
+            EXPECT_ANY_THROW(CacheConfigCreator::createConfig(model, {}, options));
+        }
+        KVCacheConfig options;
+        options.kv_cache_pool_block_weights = R"({"full":4})";
+        auto config                         = CacheConfigCreator::createConfig(model, {}, options);
+        config.finalizeBlockNums(9, {});
+        EXPECT_EQ(config.group("full").block_num, 36u);
+        EXPECT_EQ(config.group("state").block_num, 7u);
+    }
+    auto  host_model                      = makeCreationModel();
+    auto& desc                            = host_model.kv_cache_spec_descs[0][0];
+    desc.memory                           = CacheMemoryPolicyDesc{};
+    desc.memory->placement                = CacheMemoryPlacement::HOST_PINNED;
+    desc.capacity                         = CacheCapacityPolicyDesc{};
+    desc.capacity->charge_to_paged_budget = false;
+    KVCacheConfig options;
+    options.kv_cache_pool_block_weights = R"({"full":1})";
+    EXPECT_ANY_THROW(CacheConfigCreator::createConfig(host_model, {}, options));
+}
+
+TEST(CacheConfigCreatorTest, PoolBlockWeightsValidateMergedTargetAndPropagateToDraftViews) {
+    auto target                                          = makeHybridAttentionModelConfig();
+    auto draft                                           = target;
+    draft.num_layers                                     = 1;
+    draft.hybrid_attention_config.hybrid_attention_types = {HybridAttentionType::NONE};
+    setHybridAttentionKvCacheSpecs(draft);
+    KVCacheConfig options;
+    options.kv_cache_pool_block_weights = R"({"linear":2,"full":4})";
+    SpeculativeExecutionConfig sp;
+    sp.type              = SP_TYPE_MTP;
+    sp.gen_num_per_cycle = 2;
+    auto config          = CacheConfigCreator::createConfig(target, {}, options, sp, &draft, true);
+    config.finalizeBlockNums(9, {});
+    EXPECT_EQ(config.group("linear").block_num, 18u);
+    EXPECT_EQ(config.group("full").block_num, 36u);
+    ASSERT_EQ(config.mtp_sub_configs.size(), 2u);
+    for (const auto& sub : config.mtp_sub_configs) {
+        EXPECT_TRUE(sub->layerIdsForGroup("linear").empty());
+        EXPECT_EQ(sub->pool_block_weights, config.pool_block_weights);
+        EXPECT_EQ(sub->group("linear").block_num, 18u);
+        EXPECT_EQ(sub->group("full").block_num, 36u);
+    }
+}
+
+TEST(CacheConfigCreatorTest, PoolBlockWeightsBudgetIncludesScalesDraftSegmentsAndFixedResidency) {
+    for (const bool host : {false, true}) {
+        auto target                       = makeCreationModel(2, 2);
+        auto draft                        = makeCreationModel(2, 4);
+        target.attn_config.kv_cache_dtype = KvCacheDataType::FP8;
+        draft.attn_config.kv_cache_dtype  = KvCacheDataType::FP8;
+        addCreationFixedPool(target, host);
+        KVCacheConfig options;
+        options.kv_cache_mem_mb             = 1;
+        options.kv_cache_pool_block_weights = R"({"full":4})";
+        SpeculativeExecutionConfig sp;
+        sp.type              = SP_TYPE_MTP;
+        sp.gen_num_per_cycle = 2;
+        auto       config    = CacheConfigCreator::createConfig(target, {}, options, sp, &draft, true);
+        const auto baseline =
+            CacheConfigCreator::computeLocalBlockNum(config, target, {}, options, {}, std::nullopt, sp);
+        config.finalizeBlockNums(baseline, {});
+        ASSERT_EQ(config.group("full").block_num, 4u * baseline);
+        const auto pool = DeviceBlockPoolConfigHelper::createConfigForGroup(config, config.group("full"));
+        ASSERT_EQ(pool.memory_layouts.size(), 3u);
+        EXPECT_GT(pool.memory_layouts[0].kv_scale_stride_bytes, 0u);
+        EXPECT_GT(pool.memory_layouts[1].kv_block_stride_bytes, pool.memory_layouts[0].kv_block_stride_bytes);
+        const auto charged_bytes = [](const CacheConfig& candidate) {
+            size_t bytes = 0;
+            for (const auto& group : candidate.groups()) {
+                if (group.policy.explicit_block_num == 0 || group.policy.charge_to_paged_budget) {
+                    bytes += DeviceBlockPoolConfigHelper::createConfigForGroup(candidate, group).total_size_bytes;
+                }
+            }
+            return bytes;
+        };
+        EXPECT_LE(charged_bytes(config), 1024u * 1024u);
+        config.finalizeBlockNums(baseline + 1, {});
+        EXPECT_GT(charged_bytes(config), 1024u * 1024u);
+    }
+}
+
+TEST(CacheConfigCreatorTest, PoolBlockWeightsWarmupStaysSmallAndBlockIdOverflowIsRejected) {
+    const auto    model = makeCreationModel();
+    KVCacheConfig options;
+    options.kv_cache_pool_block_weights = R"({"full":2147483647})";
+    const auto warmup                   = CacheConfigCreator::createWarmupConfig(model, {}, options);
+    EXPECT_EQ(warmup.group("full").block_num, 2u);
+    auto config = CacheConfigCreator::createConfig(model, {}, options);
+    EXPECT_ANY_THROW(config.finalizeBlockNums(2, {}));
+    // The existing FFN sentinel-only baseline remains a legal sizing input.
+    options.kv_cache_pool_block_weights = R"({"full":1})";
+    config                              = CacheConfigCreator::createConfig(model, {}, options);
+    config.finalizeBlockNums(1, {});
+    EXPECT_EQ(config.group("full").block_num, 1u);
+}
+
+TEST(CacheConfigCreatorTest, PoolBlockWeightsBudgetRespectsWeightedPoolsAndIntegerCapacityLimit) {
+    auto model        = makeCreationModel();
+    auto window       = model.kv_cache_spec_descs[0][0];
+    window.tag        = "window";
+    window.group_type = CacheGroupType::SWA;
+    model.kv_cache_spec_descs[0].push_back(window);
+    KVCacheConfig options;
+    options.kv_cache_mem_mb             = 1;
+    options.kv_cache_pool_block_weights = R"({"full":4,"window":3})";
+    auto       config                   = CacheConfigCreator::createConfig(model, {}, options);
+    const auto baseline                 = CacheConfigCreator::computeLocalBlockNum(config, model, {}, options, {});
+    const auto actual_bytes             = [](const CacheConfig& candidate) {
+        size_t bytes = 0;
+        for (const auto& group : candidate.groups()) {
+            bytes += DeviceBlockPoolConfigHelper::createConfigForGroup(candidate, group).total_size_bytes;
+        }
+        return bytes;
+    };
+    config.finalizeBlockNums(baseline, {});
+    EXPECT_EQ(config.group("window").block_num, baseline * 3u);
+    EXPECT_LE(actual_bytes(config), 1024u * 1024u);
+    config.finalizeBlockNums(baseline + 1, {});
+    EXPECT_GT(actual_bytes(config), 1024u * 1024u);
+
+    // Huge memory budgets may be bounded by block IDs rather than bytes.
+    options.kv_cache_mem_mb             = std::numeric_limits<int32_t>::max();
+    options.kv_cache_pool_block_weights = R"({"full":4})";
+    config                              = CacheConfigCreator::createConfig(makeCreationModel(), {}, options);
+    const auto bounded = CacheConfigCreator::computeLocalBlockNum(config, makeCreationModel(), {}, options, {});
+    EXPECT_EQ(bounded, static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) / 4);
+    config.finalizeBlockNums(bounded, {});
+    EXPECT_ANY_THROW(config.finalizeBlockNums(bounded + 1, {}));
+    options.test_block_num = std::numeric_limits<int32_t>::max();
+    EXPECT_ANY_THROW(CacheConfigCreator::computeLocalBlockNum(config, makeCreationModel(), {}, options, {}));
+}
+
+TEST(CacheConfigCreatorTest, PoolBlockWeightsRankSignaturesUseCanonicalDefaultsAndRejectMismatches) {
+    const auto    model = makeHybridAttentionModelConfig();
+    KVCacheConfig options;
+    auto          config                = CacheConfigCreator::createConfig(model, {}, options);
+    const auto    defaults              = CacheConfigCreator::sizingSignature(config);
+    options.kv_cache_pool_block_weights = R"({"linear":1,"full":1})";
+    config                              = CacheConfigCreator::createConfig(model, {}, options);
+    EXPECT_EQ(CacheConfigCreator::sizingSignature(config), defaults);
+    options.kv_cache_pool_block_weights = R"({"full":4,"linear":2})";
+    config                              = CacheConfigCreator::createConfig(model, {}, options);
+    const auto weighted                 = CacheConfigCreator::sizingSignature(config);
+    options.kv_cache_pool_block_weights = R"({"linear":2,"full":4})";
+    auto reordered                      = CacheConfigCreator::createConfig(model, {}, options);
+    EXPECT_EQ(CacheConfigCreator::sizingSignature(reordered), weighted);
+    EXPECT_NE(weighted, defaults);
+    std::vector<int32_t> ranks(weighted.begin(), weighted.end());
+    ranks.insert(ranks.end(), weighted.begin(), weighted.end());
+    EXPECT_NO_THROW(CacheConfigCreator::validateSizingSignatures(ranks.data(), 2));
+    std::copy(defaults.begin(), defaults.end(), ranks.begin() + weighted.size());
+    EXPECT_ANY_THROW(CacheConfigCreator::validateSizingSignatures(ranks.data(), 2));
+    EXPECT_ANY_THROW(CacheConfigCreator::validateSizingSignatures(nullptr, 0));
+    EXPECT_NE(CacheConfigCreator::sizingSignature(config, 13), CacheConfigCreator::sizingSignature(config, 12));
+    reordered.reuse_cache_tail_blocks = 13;
+    EXPECT_NE(CacheConfigCreator::sizingSignature(reordered), weighted);
+    auto groups                         = config.groups();
+    groups[0].policy.explicit_block_num = 7;
+    config.setTopology(std::move(groups), config.topology().layers());
+    EXPECT_NE(CacheConfigCreator::sizingSignature(config), weighted);
+}
+
+TEST(CacheConfigCreatorTest, PoolBlockWeightsRankAgreementPreservesFfnDisaggregationCohorts) {
+    const auto attention          = CacheConfigCreator::createConfig(makeHybridAttentionModelConfig(), {}, {});
+    const auto ffn                = CacheConfigCreator::createConfig(makeCreationModel(), {}, {});
+    const int  candidates[]       = {13, 21, 99};
+    const auto attention_baseline = CacheConfigCreator::selectConfirmedBlockNum(candidates, 3, false);
+    const auto ffn_baseline       = CacheConfigCreator::selectConfirmedBlockNum(candidates, 3, true);
+    ASSERT_EQ(attention_baseline, 13u);
+    ASSERT_EQ(ffn_baseline, 1u);
+    const auto attention_signature = CacheConfigCreator::sizingSignature(attention, attention_baseline, false);
+    const auto ffn_signature       = CacheConfigCreator::sizingSignature(ffn, ffn_baseline, true);
+    const auto validate            = [](std::initializer_list<CacheConfigCreator::SizingSignature> signatures) {
+        std::vector<int32_t> ranks;
+        for (const auto& signature : signatures) {
+            ranks.insert(ranks.end(), signature.begin(), signature.end());
+        }
+        CacheConfigCreator::validateSizingSignatures(ranks.data(), signatures.size());
+    };
+    // WORLD includes both roles. One role may contain zero, one or many ranks.
+    EXPECT_NO_THROW(validate({attention_signature, attention_signature, ffn_signature}));
+    EXPECT_NO_THROW(validate({ffn_signature, attention_signature, ffn_signature}));
+    EXPECT_NO_THROW(validate({attention_signature}));
+    EXPECT_NO_THROW(validate({ffn_signature, ffn_signature}));
+    EXPECT_NO_THROW(validate({attention_signature, attention_signature}));
+    const auto mismatched_attention = CacheConfigCreator::sizingSignature(attention, 12, false);
+    const auto mismatched_ffn       = CacheConfigCreator::sizingSignature(ffn, 2, true);
+    EXPECT_ANY_THROW(validate({attention_signature, ffn_signature, mismatched_attention}));
+    EXPECT_ANY_THROW(validate({ffn_signature, attention_signature, mismatched_ffn}));
+    auto invalid = attention_signature;
+    invalid[0]   = 2;
+    EXPECT_ANY_THROW(validate({invalid}));
+    invalid[0] = -1;
+    EXPECT_ANY_THROW(validate({attention_signature, invalid}));
+}
+
+TEST(CacheConfigCreatorTest, PoolBlockWeightsWarmupDefersJsonValidationUntilMergedRuntimeConfig) {
+    const auto model = makeCreationModel();
+    for (const std::string json : {"", "{}", R"({"full":1})", R"({"unknown":1})", "not-json"}) {
+        SCOPED_TRACE(json);
+        KVCacheConfig options;
+        options.kv_cache_pool_block_weights = json;
+        const auto warmup                   = CacheConfigCreator::createWarmupConfig(model, {}, options);
+        EXPECT_EQ(warmup.group("full").block_num, 2u);
+        EXPECT_TRUE(warmup.pool_block_weights.empty());
+    }
+    KVCacheConfig options;
+    options.kv_cache_pool_block_weights = R"({"unknown":1})";
+    EXPECT_ANY_THROW(CacheConfigCreator::createConfig(model, {}, options));
+    options.kv_cache_pool_block_weights = "not-json";
+    EXPECT_ANY_THROW(CacheConfigCreator::createConfig(model, {}, options));
+}
+
+TEST(CacheConfigCreatorTest, PoolBlockWeightsSolverMatchesDiscreteBudgetOracleAndSwaOnlyIdBounds) {
+    // Since #1574 the budget fit no longer rounds SWA blocks down by a step,
+    // so the oracle charges every baseline block at its full SWA share.
+    for (const size_t fixed : {0u, 11u}) {
+        for (const size_t paged : {0u, 3u, 12u}) {
+            const KVCacheBlockBudget budget{fixed, paged, 5u, 31u};
+            for (size_t bytes = 0; bytes <= 300; ++bytes) {
+                uint32_t expected = 0;
+                for (uint32_t next = 1; next <= budget.max_baseline_block_num; ++next) {
+                    if (fixed + next * paged + next * 5u <= bytes) {
+                        expected = next;
+                    }
+                }
+                EXPECT_EQ(maxKVCacheBlockNumForBudget(bytes, budget), expected)
+                    << " fixed=" << fixed << " paged=" << paged << " bytes=" << bytes;
+            }
+        }
+    }
+    const KVCacheBlockBudget overflow_budget{1u, std::numeric_limits<size_t>::max() - 1, 0u};
+    EXPECT_EQ(maxKVCacheBlockNumForBudget(std::numeric_limits<size_t>::max(), overflow_budget), 1u);
+
+    // N is an abstract baseline; only physical block IDs require int32. Since
+    // #1574 SWA pools keep the unrounded baseline, their baseline range is the
+    // plain int32 bound instead of the legacy step-compensated slack.
+    auto model                                 = makeCreationModel();
+    model.kv_cache_spec_descs[0][0].group_type = CacheGroupType::SWA;
+    KVCacheConfig options;
+    auto config    = CacheConfigCreator::createConfig(model, {}, options);
+    const auto bound = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+    EXPECT_EQ(config.maxBaselineBlockNum(), bound);
+    config.finalizeBlockNums(bound, {});
+    EXPECT_EQ(config.group("full").block_num, bound);
 }
 
 TEST(CacheConfigCreatorTest, WarmupUsesMinimalCapacityAndPreservesExplicitPoolPolicy) {

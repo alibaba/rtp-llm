@@ -18,6 +18,7 @@ class CudaFp8GEMMLinear(LinearBase):
     """CUDA FP8 GEMM wrapper."""
 
     FLASHINFER_M_THRESHOLD = CudaFp8FlashinferLinear.FLASHINFER_M_THRESHOLD
+    supports_fused_silu_quant = True
 
     @classmethod
     def can_handle(
@@ -33,7 +34,21 @@ class CudaFp8GEMMLinear(LinearBase):
             return False
         if weight.dtype not in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
             return False
-        return quant_config.get_method() == "FP8_PER_BLOCK"
+        method = quant_config.get_method()
+        if method == "FP8_PER_BLOCK":
+            return True
+        # MODELOPT_FP4 hybrid: attention/non-MoE atomic weights are stored as FP8
+        # per-block; FP4-only weights have weight_scale_2/input_scale set, so they
+        # still go to the FP4 dispatch path.
+        if (
+            method == "modelopt_fp4"
+            and getattr(quant_config, "hybrid_attn_quant_method", None)
+            == "FP8_PER_BLOCK"
+            and weight_scale_2 is None
+            and input_scale is None
+        ):
+            return True
+        return False
 
     @torch.inference_mode()
     def __init__(
@@ -131,12 +146,26 @@ class CudaFp8GEMMLinear(LinearBase):
         return False
 
     def forward(
-        self, input: torch.Tensor, out: Optional[torch.Tensor] = None
+        self,
+        input: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
+        input_scales: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         # DeepGEMM supports caller-provided output buffers; the small-M
         # FlashInfer path currently does not.
-        if out is not None:
-            return self._deepgemm_linear(input, out=out)
+        if out is not None or input_scales is not None:
+            return self._deepgemm_linear(input, out=out, input_scales=input_scales)
         if not self._should_use_flashinfer(input):
             return self._deepgemm_linear(input)
         return self._flashinfer_linear(input)
+
+    def forward_silu_and_mul_quantized(
+        self, gate_up: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        if gate_up.dim() != 2 or gate_up.shape[1] != 2 * self.K:
+            return None
+        # Dispatch sees the activation's [M, K] shape, not the producer's
+        # [M, 2K] shape. Preserve the existing small-M FlashInfer route.
+        if self._should_use_flashinfer(gate_up[:, : self.K]):
+            return None
+        return self._deepgemm_linear.forward_silu_and_mul_quantized(gate_up)

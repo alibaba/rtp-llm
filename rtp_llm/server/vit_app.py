@@ -305,11 +305,15 @@ class VitEndpointServer:
         if self.mm_process_engine is None:
             return
 
-        self.rpc_server.add_insecure_port(f"0.0.0.0:{grpc_port}")
+        address = f"0.0.0.0:{grpc_port}"
+        if self.rpc_server.add_insecure_port(address) == 0:
+            raise RuntimeError(f"Failed to bind VIT worker gRPC server: {address}")
         self.rpc_server.start()
+        kmonitor.start_serving_when_ready()
         logging.info(f"Vit Server started on grpc port {grpc_port} (bind=0.0.0.0)")
 
     def stop(self):
+        kmonitor.set_serving(False)
         if self.rpc_server is not None:
             self.rpc_server.stop(grace=None)
         if self.mm_rpc_server is not None:

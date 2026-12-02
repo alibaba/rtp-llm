@@ -1,9 +1,11 @@
 import copy
 import os
+import re
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Union
 from unittest import TestCase, main
 
+from pydantic import ValidationError
 from transformers import AutoTokenizer
 
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
@@ -21,7 +23,7 @@ from rtp_llm.config.response_format_compiler import (
     restore_final_constraint,
     validate_engine_ready,
 )
-from rtp_llm.config.thinking_mode import normalize_think_mode
+from rtp_llm.config.thinking_mode import INT32_MAX, normalize_think_mode
 from rtp_llm.frontend.tokenizer_factory.tokenizers.base_tokenizer import BaseTokenizer
 from rtp_llm.frontend.tokenizer_factory.tokenizers.tokenization_qwen import (
     QWenTokenizer,
@@ -369,6 +371,7 @@ class OpenaiGenerateConfigTest(TestCase):
         self,
         request: ChatCompletionRequest,
         generate_env_config: Optional[GenerateEnvConfig] = None,
+        renderer: Optional[CustomChatRenderer] = None,
     ):
         model_config = ModelConfig()
         model_config.generate_env_config = generate_env_config or GenerateEnvConfig()
@@ -386,7 +389,7 @@ class OpenaiGenerateConfigTest(TestCase):
             tokenizer=self.tokenizer,
             backend_rpc_server_visitor=None,
         )
-        return openai_endpoint._extract_generation_config(request)
+        return openai_endpoint._extract_generation_config(request, renderer=renderer)
 
     def _assert_reasoning_envelope_wraps_json_object(self, config: GenerateConfig):
         """in_think_mode moves the final constraint inside the reasoning tag."""
@@ -408,7 +411,7 @@ class OpenaiGenerateConfigTest(TestCase):
         model_stop_word_list: Optional[List[str]] = None,
         env_stop_word_str: Optional[str] = None,
         env_stop_word_list: Optional[str] = None,
-        req_stop: Optional[Union[str, List[str]]] = None,
+        req_stop: Optional[Union[str, List[Union[str, int]]]] = None,
         req_config_stop_word_str: Optional[List[str]] = None,
         req_config_stop_word_list: Optional[List[List[int]]] = None,
         response_format: Optional[Union[str, Dict[str, Any]]] = None,
@@ -566,22 +569,31 @@ class OpenaiGenerateConfigTest(TestCase):
         self.assertEqual(config.max_thinking_tokens, 10)
         self.assertTrue(config.in_think_mode)
 
-    def test_openai_max_completion_tokens_respects_max_tokens_total_cap(self):
+    def test_openai_max_completion_tokens_precedence_over_max_tokens(self):
         generate_env_config = GenerateEnvConfig()
         generate_env_config.think_mode = 1
         generate_env_config.think_end_token_id = 102
-        request = ChatCompletionRequest(
-            messages=[],
-            max_tokens=105,
-            max_completion_tokens=100,
-            thinking_budget=10,
-            enable_thinking=True,
-        )
+        for max_tokens, max_completion_tokens, expected in (
+            (105, 100, 100),
+            (50, 100, 100),
+        ):
+            with self.subTest(
+                max_tokens=max_tokens, max_completion_tokens=max_completion_tokens
+            ):
+                request = ChatCompletionRequest(
+                    messages=[],
+                    max_tokens=max_tokens,
+                    max_completion_tokens=max_completion_tokens,
+                    thinking_budget=10,
+                    enable_thinking=True,
+                )
 
-        config = self._extract_openai_generation_config(request, generate_env_config)
+                config = self._extract_openai_generation_config(
+                    request, generate_env_config
+                )
 
-        self.assertEqual(config.max_new_tokens, 100)
-        self.assertEqual(config.max_thinking_tokens, 10)
+                self.assertEqual(config.max_new_tokens, expected)
+                self.assertEqual(config.max_thinking_tokens, 10)
 
     def test_openai_max_completion_tokens_does_not_add_default_thinking_budget(self):
         generate_env_config = GenerateEnvConfig()
@@ -599,18 +611,24 @@ class OpenaiGenerateConfigTest(TestCase):
         self.assertEqual(config.max_thinking_tokens, 32000)
         self.assertTrue(config.in_think_mode)
 
-    def test_openai_max_completion_tokens_non_positive_is_unset(self):
-        request = ChatCompletionRequest(
-            messages=[],
-            max_tokens=64,
-            max_completion_tokens=0,
-        )
-        config = self._extract_openai_generation_config(request)
-        self.assertEqual(config.max_new_tokens, 64)
+    def test_openai_max_completion_tokens_non_positive_is_rejected(self):
+        for bad_value in (0, -1, True, 1.5):
+            with self.subTest(max_completion_tokens=bad_value):
+                with self.assertRaises(ValidationError):
+                    ChatCompletionRequest(
+                        messages=[],
+                        max_tokens=64,
+                        max_completion_tokens=bad_value,
+                    )
 
-        request = ChatCompletionRequest(messages=[], max_completion_tokens=-1)
-        config = self._extract_openai_generation_config(request)
-        self.assertEqual(config.max_new_tokens, 32000)
+    def test_openai_max_completion_tokens_upper_bound_enforced(self):
+        valid = ChatCompletionRequest(messages=[], max_completion_tokens=131072)
+        self.assertEqual(valid.max_completion_tokens, 131072)
+        with self.assertRaisesRegex(
+            ValidationError,
+            re.escape("Range of max_completion_tokens should be [1, 131072]"),
+        ):
+            ChatCompletionRequest(messages=[], max_completion_tokens=131073)
 
     def test_request_level_thinking_adds_think_end_tokens_when_env_mode_off(self):
         generate_env_config = GenerateEnvConfig()
@@ -742,6 +760,89 @@ class OpenaiGenerateConfigTest(TestCase):
                 ),
                 GenerateConfig(),
             )
+
+    def test_deepseekv4_forced_tool_choice_compiles_with_and_without_thinking(self):
+        from rtp_llm.openai.renderers.deepseekv4_renderer import DeepseekV4Renderer
+
+        env = GenerateEnvConfig()
+        env.think_mode, env.think_end_token_id = 1, 102
+        dsv4 = DeepseekV4Renderer.__new__(DeepseekV4Renderer)
+        dsv4.tokenizer, dsv4.generate_env_config, dsv4.default_thinking_mode = (
+            self.tokenizer,
+            env,
+            ThinkingMode.ENABLED,
+        )
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": n,
+                    "description": d,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {p: {"type": "string"}},
+                    },
+                },
+            }
+            for n, d, p in (
+                ("get_weather", "Get current weather", "city"),
+                ("search", "Search docs", "q"),
+            )
+        ]
+
+        # 1. Thinking enabled + forced tool_choice ("required" and named)
+        for tool_choice, exp_stop_first in (
+            ("required", False),
+            ({"type": "function", "function": {"name": "search"}}, True),
+        ):
+            with self.subTest(thinking=True, tool_choice=tool_choice):
+                cfg = self._extract_openai_generation_config(
+                    ChatCompletionRequest(
+                        messages=[],
+                        tools=tools,
+                        tool_choice=tool_choice,
+                        enable_thinking=True,
+                    ),
+                    generate_env_config=env,
+                    renderer=dsv4,
+                )
+                validate_engine_ready(cfg)
+                self.assertEqual(cfg.structural_tag["type"], "structural_tag")
+                elems = cfg.structural_tag["format"]["elements"]
+                self.assertEqual(
+                    (len(elems), elems[0]["type"], elems[1]["type"]), (2, "tag", "tag")
+                )
+                self.assertEqual(elems[1]["begin"], "<｜DSML｜tool_calls>\n")
+                self.assertIs(elems[1]["content"]["stop_after_first"], exp_stop_first)
+
+        # 2. Thinking disabled + forced tool_choice
+        cfg_nt = self._extract_openai_generation_config(
+            ChatCompletionRequest(
+                messages=[], tools=tools, tool_choice="required", enable_thinking=False
+            ),
+            generate_env_config=env,
+            renderer=dsv4,
+        )
+        validate_engine_ready(cfg_nt)
+        self.assertEqual(cfg_nt.structural_tag["type"], "structural_tag")
+        self.assertEqual(
+            cfg_nt.structural_tag["format"]["begin"], "<｜DSML｜tool_calls>\n"
+        )
+
+        # 3. Conflict with explicit response_format still raises INVALID_PARAMS
+        with self.assertRaises(FtRuntimeException) as ctx:
+            self._extract_openai_generation_config(
+                ChatCompletionRequest(
+                    messages=[],
+                    tools=tools,
+                    tool_choice="required",
+                    response_format={"type": "json_object"},
+                ),
+                generate_env_config=env,
+                renderer=dsv4,
+            )
+        self.assertEqual(ctx.exception.exception_type, ExceptionType.INVALID_PARAMS)
+        self.assertIn("conflicts with existing grammar", ctx.exception.message)
 
     def test_text_response_format_is_finalized_before_generation(self):
         config = self._generate_config_with_stop_word(response_format={"type": "text"})
@@ -1213,6 +1314,223 @@ class OpenaiGenerateConfigTest(TestCase):
             ids = OpenaiEndpoint._tokenize_request_stop_words(endpoint, ["ab"])
         self.assertEqual(ids, [[97, 98], [32, 97, 98]])
 
+    def test_openai_request_parameter_validation(self):
+        valid = ChatCompletionRequest(
+            messages=[],
+            temperature=0.0,
+            top_p=0.0,
+            top_k=0,
+            presence_penalty=-2.0,
+            frequency_penalty=2.0,
+            repetition_penalty=0.5,
+            seed=9223372036854775807,
+            max_tokens=1,
+            max_completion_tokens=131072,
+            n=50,
+            thinking_budget=-1,
+            clear_thinking=True,
+            partial=False,
+        )
+        self.assertEqual(
+            (
+                valid.top_p,
+                valid.n,
+                valid.seed,
+                valid.clear_thinking,
+                valid.partial,
+                valid.thinking_budget,
+            ),
+            (0.0, 50, 9223372036854775807, True, False, -1),
+        )
+        thinking_valid = ChatCompletionRequest(
+            messages=[], enable_thinking=True, thinking_budget=-1
+        )
+        self.assertEqual(
+            self._extract_openai_generation_config(thinking_valid).max_thinking_tokens,
+            INT32_MAX,
+        )
+
+        invalid_cases = [
+            ("temperature", -0.1, "Temperature should be in [0.0, 2.0]"),
+            ("temperature", 2.1, "Temperature should be in [0.0, 2.0]"),
+            ("temperature", True, "'temperature' must be Float"),
+            ("temperature", "a", "Input should be a valid number"),
+            ("top_p", -0.1, "Range of top_p should be [0.0, 1.0]"),
+            ("top_p", 1.1, "Range of top_p should be [0.0, 1.0]"),
+            ("top_p", False, "'top_p' must be Float"),
+            ("top_p", "a", "Input should be a valid number"),
+            ("top_k", -1, "Range of top_k should be >= 0"),
+            ("top_k", True, "'top_k' must be Integer"),
+            ("top_k", 1.5, "Input should be a valid integer"),
+            (
+                "presence_penalty",
+                -2.1,
+                "Range of presence_penalty should be [-2.0, 2.0]",
+            ),
+            (
+                "presence_penalty",
+                2.1,
+                "Range of presence_penalty should be [-2.0, 2.0]",
+            ),
+            ("presence_penalty", "a", "Input should be a valid number"),
+            (
+                "frequency_penalty",
+                -2.1,
+                "Range of frequency_penalty should be [-2.0, 2.0]",
+            ),
+            (
+                "frequency_penalty",
+                2.1,
+                "Range of frequency_penalty should be [-2.0, 2.0]",
+            ),
+            (
+                "repetition_penalty",
+                0.0,
+                "Range of repetition_penalty should be (0.0, +inf)",
+            ),
+            (
+                "repetition_penalty",
+                -1.0,
+                "Range of repetition_penalty should be (0.0, +inf)",
+            ),
+            (
+                "repetition_penalty",
+                float("inf"),
+                "Range of repetition_penalty should be (0.0, +inf)",
+            ),
+            ("seed", -1, "'seed' must be Integer in [0, 9223372036854775807]"),
+            (
+                "seed",
+                9223372036854775808,
+                "'seed' must be Integer in [0, 9223372036854775807]",
+            ),
+            ("seed", True, "'seed' must be Integer in [0, 9223372036854775807]"),
+            ("seed", 1.5, "Input should be a valid integer"),
+            ("max_tokens", 0, "Range of max_tokens should be [1, +inf)"),
+            ("max_tokens", 10.9999, "Input should be a valid integer"),
+            ("max_tokens", "a", "Input should be a valid integer"),
+            ("max_tokens", True, "'max_tokens' must be Integer"),
+            ("n", 0, "Range of n should be >= 1"),
+            ("n", -1, "Range of n should be >= 1"),
+            ("n", True, "'n' must be Integer"),
+        ]
+        for field, value, expected_msg in invalid_cases:
+            with self.subTest(field=field, value=value):
+                with self.assertRaisesRegex(ValidationError, re.escape(expected_msg)):
+                    ChatCompletionRequest(messages=[], **{field: value})
+
+    def test_openai_cache_control_validation(self):
+        from rtp_llm.openai.api_datatype import ChatMessage, ContentPart
+
+        def _part(cc):
+            return {"type": "text", "text": "hello", "cache_control": cc}
+
+        req = ChatCompletionRequest.model_validate(
+            {"messages": [{"role": "user", "content": [_part({"type": "ephemeral"})]}]}
+        )
+        self.assertEqual(len(req.messages), 1)
+        self.assertEqual(ContentPart(**_part({"type": "ephemeral"})).text, "hello")
+
+        err = "If cache_control is provided, type is required and must be ephemeral"
+        for bad_cc in ({}, {"type": "persistent"}, None, "ephemeral"):
+            with self.subTest(bad_cc=bad_cc):
+                p = _part(bad_cc)
+                for fn in (
+                    lambda: ChatCompletionRequest.model_validate(
+                        {"messages": [{"role": "user", "content": [p]}]}
+                    ),
+                    lambda: ChatMessage(role="user", content=[p]),
+                    lambda: ContentPart(**p),
+                ):
+                    with self.assertRaisesRegex(ValidationError, err):
+                        fn()
+
+    def test_openai_sampling_penalties_and_top_k_clamp(self):
+        cfg = self._extract_openai_generation_config(
+            ChatCompletionRequest(
+                messages=[],
+                top_k=9999999999999,
+                presence_penalty=0.5,
+                frequency_penalty=-0.25,
+                repetition_penalty=1.2,
+                seed=42,
+            )
+        )
+        self.assertEqual(
+            (
+                cfg.top_k,
+                cfg.presence_penalty,
+                cfg.frequency_penalty,
+                cfg.repetition_penalty,
+                cfg.random_seed,
+            ),
+            (INT32_MAX, 0.5, -0.25, 1.2, 42),
+        )
+
+    def test_request_stop_token_ids_and_mixed_stop(self):
+        cfg = self._generate_config_with_stop_word(req_stop=[30594])
+        self.assertIn([30594], cfg.stop_words_list)
+        decoded = self.tokenizer.decode([30594])
+        if decoded:
+            self.assertIn(decoded, cfg.stop_words_str)
+
+        mixed = self._generate_config_with_stop_word(req_stop=["req stop word", 30594])
+        self.assertIn([30594], mixed.stop_words_list)
+        self.assertIn([2958, 2936, 3409], mixed.stop_words_list)
+        self.assertIn("req stop word", mixed.stop_words_str)
+
+        for bad_stop in ([True], [-1]):
+            with self.subTest(bad_stop=bad_stop):
+                with self.assertRaises(ValidationError):
+                    ChatCompletionRequest(messages=[], stop=bad_stop)
+
+    def test_render_chat_rejects_partial_mode_when_thinking_enabled(self):
+        from rtp_llm.openai.api_datatype import ChatMessage, RoleEnum
+
+        mc = ModelConfig()
+        mc.generate_env_config = GenerateEnvConfig()
+        mc.generate_env_config.think_mode = 1
+        mc.render_config, mc.special_tokens, mc.max_seq_len = (
+            RenderConfig(),
+            SpecialTokens(),
+            1024,
+        )
+        mc.template_type, mc.model_name, mc.ckpt_path = None, "", ""
+        endpoint = OpenaiEndpoint(
+            model_config=mc,
+            misc_config=PyMiscellaneousConfig(),
+            vit_config=VitConfig(),
+            tokenizer=self.tokenizer,
+            backend_rpc_server_visitor=None,
+        )
+        u_msg = ChatMessage(role=RoleEnum.user, content="hello")
+        p_msg = ChatMessage(role=RoleEnum.assistant, content="prefix", partial=True)
+
+        msg_partial_req = ChatCompletionRequest(
+            messages=[u_msg, p_msg], enable_thinking=True
+        )
+        with self.assertRaises(FtRuntimeException) as ctx:
+            endpoint.render_chat(msg_partial_req)
+        self.assertEqual(ctx.exception.exception_type, ExceptionType.INVALID_PARAMS)
+        self.assertIn(
+            "Partial mode is not supported when enable_thinking is true",
+            ctx.exception.message,
+        )
+        self.assertEqual(len(msg_partial_req.messages), 2)
+
+        with self.assertRaises(FtRuntimeException) as top_ctx:
+            endpoint.render_chat(
+                ChatCompletionRequest(
+                    messages=[u_msg], enable_thinking=True, partial=True
+                )
+            )
+        self.assertEqual(top_ctx.exception.exception_type, ExceptionType.INVALID_PARAMS)
+
+        rendered = endpoint.render_chat(
+            ChatCompletionRequest(messages=[u_msg, p_msg], enable_thinking=False)
+        )
+        self.assertTrue(rendered.rendered_prompt.endswith("prefix"))
+
 
 class GrammarMultiSequenceConfigTest(TestCase):
     """Grammar and thinking requests reject multi-sequence/beam configuration."""
@@ -1527,6 +1845,166 @@ class ResponseFormatProjectionTest(TestCase):
         structural_tag = cfg.structural_tag
         elements = structural_tag["format"]["elements"]
         self.assertEqual(elements[0]["end"], {"type": "token", "token": 123})
+        self.assertEqual(
+            elements[0]["content"], {"type": "any_tokens", "max_tokens": 16}
+        )
+
+    @staticmethod
+    def _make_think_env(end_tag="</think>", start_tag="<think>"):
+        env = GenerateEnvConfig()
+        env.think_mode, env.think_end_token_id = 1, -1
+        env.think_start_tag, env.think_end_tag = start_tag, end_tag
+        return env
+
+    @staticmethod
+    def _map_tok(mapping):
+        return SimpleNamespace(
+            encode=lambda text, add_special_tokens=False: list(mapping[text])
+        )
+
+    def test_reasoning_uses_token_end_and_any_tokens_for_single_token_tag(self):
+        tok = self._map_tok({"<think>": [128821], "</think>": [128822]})
+        cfg = GenerateConfig(
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"schema": {"type": "object"}},
+            },
+            max_thinking_tokens=10,
+        )
+        cfg.add_thinking_params(tok, self._make_think_env())
+        self.assertEqual(cfg.end_think_token_ids, [128822])
+        elems = cfg.structural_tag["format"]["elements"]
+        self.assertEqual(
+            (len(elems), elems[0]["end"], elems[0]["content"], elems[1]["type"]),
+            (
+                2,
+                {"type": "token", "token": 128822},
+                {"type": "any_tokens", "max_tokens": 10},
+                "json_schema",
+            ),
+        )
+
+    def test_reasoning_splits_multi_token_end_tag_with_trailing_whitespace(self):
+        tok = self._map_tok(
+            {
+                "</think>": [128822],
+                "</think>\n\n": [128822, 271],
+                "\n</think>\n\n": [198, 128822, 271],
+                "\n</think>": [198, 128822],
+                "END_THINK": [10, 20],
+            }
+        )
+        cfg = GenerateConfig(
+            response_format={"type": "json_object"}, max_thinking_tokens=20
+        )
+        cfg.add_thinking_params(tok, self._make_think_env("</think>\\n\\n"))
+        self.assertEqual(cfg.end_think_token_ids, [128822, 271])
+        elems = cfg.structural_tag["format"]["elements"]
+        self.assertEqual(
+            (
+                len(elems),
+                elems[0]["end"],
+                elems[0]["content"],
+                elems[1],
+                elems[2]["type"],
+            ),
+            (
+                3,
+                {"type": "token", "token": 128822},
+                {"type": "any_tokens", "max_tokens": 20},
+                {"type": "const_string", "value": "\n\n"},
+                "json_schema",
+            ),
+        )
+        for raw_tag, expected_tag in (
+            ("\\n</think>\\n\\n", "\n</think>\n\n"),
+            ("END_THINK", "END_THINK"),
+        ):
+            with self.subTest(raw_tag=raw_tag):
+                fb_cfg = GenerateConfig(max_thinking_tokens=12)
+                fb_cfg.add_thinking_params(tok, self._make_think_env(raw_tag))
+                fb_elems = fb_cfg.structural_tag["format"]["elements"]
+                self.assertEqual(
+                    (len(fb_elems), fb_elems[0]["end"], fb_elems[0]["content"]),
+                    (2, expected_tag, {"type": "any_text", "max_tokens": 12}),
+                )
+
+    def test_reasoning_zero_budget_and_adaptive_use_any_tokens_with_token_end(self):
+        tok = self._map_tok({"<think>": [128821], "</think>": [128822]})
+        env = self._make_think_env()
+
+        zero_cfg = GenerateConfig(max_thinking_tokens=0)
+        zero_cfg.add_thinking_params(tok, env)
+        zero_tag = zero_cfg.structural_tag["format"]["elements"][0]
+        self.assertEqual(
+            (zero_tag["end"], zero_tag["content"]),
+            (
+                {"type": "token", "token": 128822},
+                {"type": "any_tokens", "max_tokens": 0},
+            ),
+        )
+
+        adaptive_cfg = GenerateConfig(
+            thinking_mode=ThinkingMode.ADAPTIVE, max_thinking_tokens=10
+        )
+        adaptive_cfg.add_thinking_params(tok, env)
+        think_b, no_think_b = adaptive_cfg.structural_tag["format"]["elements"]
+        self.assertEqual(
+            (
+                think_b["elements"][0]["end"],
+                think_b["elements"][0]["content"],
+                no_think_b["type"],
+                no_think_b["excludes"],
+            ),
+            (
+                {"type": "token", "token": 128822},
+                {"type": "any_tokens", "max_tokens": 10},
+                "any_text",
+                ["<think>", "</think>"],
+            ),
+        )
+
+    def test_openai_endpoint_resolves_single_token_think_end_to_token_format(self):
+        tokenizer = BaseTokenizer(
+            os.path.join(
+                os.getcwd(),
+                "rtp_llm/test/model_test/fake_test/testdata",
+                "deepseek_r1_qwen_14b_tokenizer",
+            )
+        )
+        mc = ModelConfig()
+        mc.generate_env_config = self._make_think_env()
+        mc.render_config, mc.special_tokens, mc.max_seq_len = (
+            RenderConfig(),
+            SpecialTokens(),
+            1024,
+        )
+        mc.template_type, mc.model_name, mc.ckpt_path = None, "", ""
+        endpoint = OpenaiEndpoint(
+            model_config=mc,
+            misc_config=PyMiscellaneousConfig(),
+            vit_config=VitConfig(),
+            tokenizer=tokenizer,
+            backend_rpc_server_visitor=None,
+        )
+        cfg = endpoint._extract_generation_config(
+            ChatCompletionRequest(
+                messages=[],
+                enable_thinking=True,
+                thinking_budget=10,
+                response_format={"type": "json_object"},
+            )
+        )
+        elems = cfg.structural_tag["format"]["elements"]
+        self.assertEqual(
+            (len(elems), elems[0]["end"], elems[0]["content"], elems[1]["type"]),
+            (
+                2,
+                {"type": "token", "token": 151649},
+                {"type": "any_tokens", "max_tokens": 10},
+                "json_schema",
+            ),
+        )
 
     def test_reasoning_without_grammar_wraps_any_text_structural_tag(self):
         cfg = GenerateConfig(response_format={"type": "text"})

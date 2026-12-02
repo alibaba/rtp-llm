@@ -38,9 +38,7 @@ void RtpEmbeddingOp::init(py::object model,
         auto profiling_debug_logging_config =
             engine_config.attr("profiling_debug_logging_config").cast<ProfilingDebugLoggingConfig>();
         auto hw_kernel_config       = engine_config.attr("hw_kernel_config").cast<HWKernelConfig>();
-        auto device_resource_config = engine_config.attr("device_resource_config").cast<DeviceResourceConfig>();
         auto moe_config             = engine_config.attr("moe_config").cast<MoeConfig>();
-        auto model_specific_config  = engine_config.attr("model_specific_config").cast<ModelSpecificConfig>();
         auto sp_config              = engine_config.attr("sp_config").cast<SpeculativeExecutionConfig>();
         auto cache_store_config     = engine_config.attr("cache_store_config").cast<CacheStoreConfig>();
         auto misc_config            = engine_config.attr("misc_config").cast<MiscellaneousConfig>();
@@ -70,21 +68,17 @@ void RtpEmbeddingOp::init(py::object model,
                                 kv_cache_config,
                                 profiling_debug_logging_config,
                                 hw_kernel_config,
-                                device_resource_config,
                                 moe_config,
-                                model_specific_config,
                                 sp_config,
                                 cache_store_config,
                                 misc_config,
                                 arpc_config,
                                 grpc_config,
-                                parallelism_config.ffn_disaggregate_config,
                                 vit_config_cpp,
                                 std::move(*gpt_weight),
                                 py_model);
         params.nccl_comm_config      = engine_config.attr("nccl_comm_config").cast<NcclCommConfig>();
         params.server_config         = engine_config.attr("server_config");
-        py::object custom_module     = model.attr("custom_module");
         py::object py_render         = model.attr("custom_module").attr("renderer");
         py::object py_tokenizer      = model.attr("tokenizer");
         py::object py_handler        = model.attr("custom_module").attr("handler");
@@ -96,6 +90,7 @@ void RtpEmbeddingOp::init(py::object model,
             auto kmon_tags = kmonitor::MetricsTags();
             kmon_tags.AddTag("dp_rank", std::to_string(parallelism_config.dp_rank));
             params.metrics_reporter.reset(new kmonitor::MetricsReporter("", "", kmon_tags));
+            startKmonServiceStatus(params.metrics_reporter);
         }
         embedding_engine_.reset(new EmbeddingEngine(params, py_handler));
         if (!mm_process_engine.is_none()) {
@@ -118,7 +113,6 @@ void RtpEmbeddingOp::init(py::object model,
                        py_tokenizer,
                        params.metrics_reporter,
                        mm_processor_);
-        startHttpServer(embedding_engine_, mm_processor_, params, custom_module);
         grpc_server_thread_ = std::thread(&RtpEmbeddingOp::initGrpcServer,
                                           this,
                                           embedding_rpc_port,
@@ -172,13 +166,10 @@ void RtpEmbeddingOp::initGrpcServer(int64_t                              embeddi
 }
 
 void RtpEmbeddingOp::stop() {
+    setKmonServiceServing(false);
     if (embedding_rpc_service_) {
         embedding_rpc_service_->stop();
         embedding_rpc_service_.reset();
-    }
-    if (http_server_) {
-        http_server_->stop();
-        http_server_.reset();
     }
     if (!is_server_shutdown_ && embedding_engine_) {
         (void)embedding_engine_->stop();
@@ -193,18 +184,8 @@ void RtpEmbeddingOp::stop() {
     stopKmonitorFactory();
 }
 
-void RtpEmbeddingOp::startHttpServer(std::shared_ptr<EmbeddingEngine>     embedding_engine,
-                                     std::shared_ptr<MultimodalProcessor> mm_processor,
-                                     const EngineInitParams&              params,
-                                     py::object                           custom_module) {
-    http_server_.reset(new HttpApiServer(embedding_engine, mm_processor, params, custom_module));
-    int64_t     http_port = params.server_config.attr("http_port").cast<int64_t>();
-    std::string http_server_address("tcp:0.0.0.0:" + std::to_string(http_port));
-    if (http_server_->start(http_server_address)) {
-        RTP_LLM_LOG_INFO("embedding HTTP Server listening on %s", http_server_address.c_str());
-    } else {
-        throw std::runtime_error("embedding HTTP Server start fail.");
-    }
+void RtpEmbeddingOp::setServing(bool serving) {
+    setKmonServiceServing(serving);
 }
 
 void RtpEmbeddingOp::startRpcServer(int64_t                              model_rpc_port,
@@ -276,6 +257,7 @@ void registerRtpEmbeddingOp(const py::module& m) {
              py::arg("vit_config"),
              py::arg("mm_process_engine"))
         .def("stop", &RtpEmbeddingOp::stop)
+        .def("set_serving", &RtpEmbeddingOp::setServing)
         .def("decode",
              &RtpEmbeddingOp::decode,
              py::call_guard<py::gil_scoped_release>(),

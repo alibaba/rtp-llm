@@ -17,6 +17,7 @@ import org.flexlb.dao.loadbalance.ServerStatus;
 import org.flexlb.dao.loadbalance.StrategyErrorType;
 import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.route.RoleType;
+import org.flexlb.engine.grpc.EngineRpcService;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -55,7 +56,73 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+/**
+ * Checks request scheduling priority, capacity waiting and progress across blocked placements.
+ */
 class RequestSchedulerTest {
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "prefill-only",
+                "one-token",
+                "beam",
+                "variable-beam",
+                "multiple-sequences",
+                "pd-disabled",
+                "prompt-logits",
+                "multimodal"
+            })
+    void requestsThatCannotUseBatchAdmissionRetainQueueAdmission(String kind) {
+        FlexlbConfig config = SchedulingTestConfig.batchConfig();
+        ConfigService service = mock(ConfigService.class);
+        when(service.loadBalanceConfig()).thenReturn(config);
+        DefaultRouter router = mockRouter();
+        RequestRegistry lifecycle = mock(RequestRegistry.class);
+        BalanceContext context = RequestLifecycleTestSupport.context(config, 919L);
+        var input = EngineRpcService.GenerateInputPB.newBuilder();
+        var generation =
+                input.getGenerateConfigBuilder()
+                        .setCanUsePdSeparation(true)
+                        .setMaxNewTokens(8)
+                        .setNumBeams(1)
+                        .setNumReturnSequences(1);
+        switch (kind) {
+            case "prefill-only" -> generation.setMaxNewTokens(0).setPrefillOnly(true);
+            case "one-token" -> generation.setMaxNewTokens(1);
+            case "beam" -> generation.setNumBeams(2);
+            case "variable-beam" -> generation.addVariableNumBeams(1).addVariableNumBeams(2);
+            case "multiple-sequences" -> generation.setNumReturnSequences(2);
+            case "pd-disabled" -> generation.setCanUsePdSeparation(false);
+            case "prompt-logits" -> generation.setReturnPromptLogits(true);
+            case "multimodal" -> input.getMultimodalTokenLayoutBuilder();
+            default -> throw new AssertionError(kind);
+        }
+        context.setGenerateInputPb(input.build().toByteString());
+        context.getRequest().setMaxNewTokens(generation.getMaxNewTokens());
+        context.getRequest().setNumBeams(generation.getNumBeams());
+        var future = new CompletableFuture<Response>();
+        when(lifecycle.register(context)).thenReturn(future);
+        when(router.select(context))
+                .thenReturn(PlacementResult.blocked(new PlacementKey(RoleType.PREFILL, null)));
+        var scheduler =
+                new RequestScheduler(
+                        service,
+                        router,
+                        mock(EndpointRegistry.class),
+                        mock(BatchSchedulerReporter.class),
+                        mock(EvictionManager.class),
+                        lifecycle,
+                        new PlacementAvailability());
+        try {
+            assertSame(future, scheduler.submit(context));
+            verify(router, never()).select(context);
+            assertTrue(BatchDeliveryStrategy.requiresClientRoute(context));
+            assertFalse(future.isDone());
+            assertEquals(1, scheduler.getQueuedRequestCount());
+        } finally {
+            scheduler.closePlacement();
+        }
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
@@ -113,11 +180,6 @@ class RequestSchedulerTest {
         } finally {
             scheduler.closePlacement();
         }
-    }
-
-    private static DefaultRouter mockRouter() {
-        DefaultRouter router = mock(DefaultRouter.class);
-        return router;
     }
 
     @ParameterizedTest
@@ -765,18 +827,6 @@ class RequestSchedulerTest {
         }
     }
 
-    private void assertReleasedCapacityAdmitsWaiters(
-            int initiallyReleasedSlots, int slotsReleasedDuringPublication) throws Exception {
-        try (CapacityFixture fixture = new CapacityFixture(slotsReleasedDuringPublication, false)) {
-            fixture.submitBlockedRequests();
-            fixture.releaseSlots(initiallyReleasedSlots);
-            fixture.awaitAllPublished();
-
-            assertEquals(List.of("820", "821", "822"), fixture.admitted);
-            assertEquals(0, fixture.availableSlots.get());
-        }
-    }
-
     @Test
     void staleEndpointConflictReplansWithoutFixedRetryBudget() {
         FlexlbConfig config = SchedulingTestConfig.batchConfig();
@@ -903,6 +953,23 @@ class RequestSchedulerTest {
         fixture.scheduler.closePlacement();
     }
 
+    private static DefaultRouter mockRouter() {
+        DefaultRouter router = mock(DefaultRouter.class);
+        return router;
+    }
+
+    private void assertReleasedCapacityAdmitsWaiters(
+            int initiallyReleasedSlots, int slotsReleasedDuringPublication) throws Exception {
+        try (CapacityFixture fixture = new CapacityFixture(slotsReleasedDuringPublication, false)) {
+            fixture.submitBlockedRequests();
+            fixture.releaseSlots(initiallyReleasedSlots);
+            fixture.awaitAllPublished();
+
+            assertEquals(List.of("820", "821", "822"), fixture.admitted);
+            assertEquals(0, fixture.availableSlots.get());
+        }
+    }
+
     private static PrefillEndpoint mockPrefillEndpoint(String ip, int port) {
         PrefillEndpoint endpoint = mock(PrefillEndpoint.class);
         WorkerStatus status =
@@ -928,7 +995,9 @@ class RequestSchedulerTest {
         return context;
     }
 
-    /** Real ordered scheduler with an exact endpoint whose free slots are explicitly controlled. */
+    /**
+     * Real ordered scheduler with an exact endpoint whose free slots are explicitly controlled.
+     */
     private static final class CapacityFixture implements AutoCloseable {
         private final ConcurrentMap<String, CapacityRequest> requestsById =
                 new ConcurrentHashMap<>();
@@ -946,11 +1015,14 @@ class RequestSchedulerTest {
         private final CountDownLatch allPublished = new CountDownLatch(3);
         private final CountDownLatch headRetryStarted = new CountDownLatch(1);
         private final CountDownLatch allowHeadRetry = new CountDownLatch(1);
+
         private final int slotsReleasedDuringPublication;
         private final boolean pauseHeadRetry;
+
         private final CompletableFuture<Response> headFuture;
         private final RequestScheduler scheduler;
         private final FlexlbConfig config;
+
         private long nextIndependentId = 830L;
 
         private CapacityFixture(int slotsReleasedDuringPublication, boolean pauseHeadRetry) {
@@ -1034,6 +1106,37 @@ class RequestSchedulerTest {
                             availability);
         }
 
+        @Override
+        public void close() {
+            allowHeadRetry.countDown();
+            scheduler.closePlacement();
+        }
+
+        private void submitBlockedRequests() throws InterruptedException {
+            for (CapacityRequest request : requests) {
+                scheduler.submit(request.context);
+            }
+            RequestLifecycleTestSupport.awaitGlobalCapacityWaiters(scheduler, requests.size());
+        }
+
+        private void awaitAllPublished() throws InterruptedException {
+            assertTrue(
+                    allPublished.await(5, TimeUnit.SECONDS),
+                    () ->
+                            "released slots must be consumed without another event; admitted="
+                                    + admitted
+                                    + ", freeSlots="
+                                    + availableSlots.get());
+        }
+
+        private void awaitIndependentCommit() throws Exception {
+            long requestId = nextIndependentId++;
+            PrefillEndpoint independent = mockPrefillEndpoint("independent-" + requestId, 8080);
+            CapacityRequest request = createRequest(requestId, independent);
+            scheduler.submit(request.context);
+            request.future.get(5, TimeUnit.SECONDS);
+        }
+
         private CapacityRequest createRequest(long requestId, PrefillEndpoint target) {
             CapacityRequest request =
                     new CapacityRequest(
@@ -1083,43 +1186,15 @@ class RequestSchedulerTest {
             return request;
         }
 
-        private void submitBlockedRequests() throws InterruptedException {
-            for (CapacityRequest request : requests) {
-                scheduler.submit(request.context);
-            }
-            RequestLifecycleTestSupport.awaitGlobalCapacityWaiters(scheduler, requests.size());
-        }
-
         private void releaseSlots(int count) {
             availableSlots.addAndGet(count);
             availability.capacityChanged(key);
         }
-
-        private void awaitAllPublished() throws InterruptedException {
-            assertTrue(
-                    allPublished.await(5, TimeUnit.SECONDS),
-                    () ->
-                            "released slots must be consumed without another event; admitted="
-                                    + admitted
-                                    + ", freeSlots="
-                                    + availableSlots.get());
-        }
-
-        private void awaitIndependentCommit() throws Exception {
-            long requestId = nextIndependentId++;
-            PrefillEndpoint independent = mockPrefillEndpoint("independent-" + requestId, 8080);
-            CapacityRequest request = createRequest(requestId, independent);
-            scheduler.submit(request.context);
-            request.future.get(5, TimeUnit.SECONDS);
-        }
-
-        @Override
-        public void close() {
-            allowHeadRetry.countDown();
-            scheduler.closePlacement();
-        }
     }
 
+    /**
+     * Constructs a request with controlled capacity requirements for scheduler tests.
+     */
     private static final class CapacityRequest {
         private final AtomicInteger plans = new AtomicInteger();
         private final BalanceContext context;
@@ -1142,6 +1217,9 @@ class RequestSchedulerTest {
         }
     }
 
+    /**
+     * Provides scheduler dependencies for request-capacity scenarios.
+     */
     private static final class Fixture {
         private final long requestId = 701L;
         private final FlexlbConfig config = SchedulingTestConfig.batchConfig();

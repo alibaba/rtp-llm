@@ -58,7 +58,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4DevicePrefixHitKeepsLowerTiersUntouc
     ASSERT_NO_FATAL_FAILURE(reclaimAndExpectInitialPools(manager_, initial_device, initial_lower, GetParam()));
 }
 
-TEST_P(KVCacheManagerWithTierCacheTest, DSV4AllocatorPressureUsesDirectDropNotDemotion) {
+TEST_P(KVCacheManagerWithTierCacheTest, DSV4AllocatorPressureUsesDirectDropWithoutTransfer) {
     // Eleven physical blocks leave ten usable device blocks per independent
     // pool: three 3-block cached prefixes coexist, while the next 3-block
     // request must evict exactly part of the old cache.
@@ -248,9 +248,11 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4ReuseCacheFalsePressureDoesNotDistur
         EXPECT_GT(pool.used_blocks, 0u) << pool.pool->poolName();
     }
     ASSERT_EQ(cache_config_.group("swa_kv").policy.group_type, CacheGroupType::SWA);
-    ASSERT_GE(device_before_second[0].free_blocks, 1u) << "the second request must first allocate in group0 SWA";
+    const auto swa_id = cache_config_.topology().groupIdForTag("swa_kv");
+    ASSERT_GE(device_before_second[swa_id].free_blocks, 1u);
     ASSERT_EQ(cache_config_.group("csa_kv").policy.group_type, CacheGroupType::FULL);
-    ASSERT_EQ(device_before_second[1].free_blocks, 0u) << "the second request must fail after reaching group1 FULL";
+    const auto full_id = cache_config_.topology().groupIdForTag("csa_kv");
+    ASSERT_EQ(device_before_second[full_id].free_blocks, 0u);
     const size_t submits_before_second = pausable_engine->submittedDescriptorCount();
 
     auto second_resource  = makeResource(cache_config_);

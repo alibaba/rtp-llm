@@ -11,6 +11,7 @@ py_library(
         "//rtp_llm:openai_api",
         "//rtp_llm:structure",
         "//rtp_llm:utils",
+        "//rtp_llm/models_py/distributed:rank_layout",
         "//rtp_llm/server",
         "//rtp_llm/tools:model_assistant_api",
     ],
@@ -30,4 +31,17 @@ py_test(
     ],
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
+)
+
+py_test(
+    name = "qwen3_dspark_convert_test",
+    srcs = [
+        "qwen3_dspark_convert.py",
+        "qwen3_dspark_convert_test.py",
+    ],
+    deps = [
+        "//rtp_llm:numpy",
+        "//rtp_llm:safetensors",
+        "//rtp_llm:torch",
+    ],
 )

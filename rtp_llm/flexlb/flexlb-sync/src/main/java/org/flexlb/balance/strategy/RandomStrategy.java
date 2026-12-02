@@ -14,7 +14,9 @@ import org.springframework.stereotype.Component;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 
-/** Random selection for the stateless VIT role. */
+/**
+ * Random selection for the stateless VIT role.
+ */
 @Component
 public final class RandomStrategy {
     private static final Logger LOGGER = LoggerFactory.getLogger(RandomStrategy.class);
@@ -80,7 +82,6 @@ public final class RandomStrategy {
             result.setHttpPort(topology.port());
             result.setGrpcPort(CommonUtils.toGrpcPort(topology.port()));
             result.setDpRank(engine.dpRank());
-            result.setSelectedEngineIndex(topology.engineIndex(), topology.multiEngineNum());
 
             WorkerEndpoint.GenerationPin owned = pin;
             pin = null;

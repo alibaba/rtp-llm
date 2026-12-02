@@ -15,6 +15,7 @@ from unittest.mock import DEFAULT, Mock, patch
 
 import torch
 
+from rtp_llm.models_py.distributed.collective_torch import Group
 from rtp_llm.models_py.modules.factory.attention.cuda_cp_impl.prefill_mha.alltoall_cp_impl import (
     PCPAll2AllAttnOp,
 )
@@ -81,10 +82,11 @@ class TestPCPAll2AllAttnOp(unittest.TestCase):
     # ---- mock builders ----
 
     @staticmethod
-    def _make_mocks(all_shuffle, all_kv_buffers):
+    def _make_mocks(all_shuffle, all_kv_buffers, local_rank):
         """Return (mock_all_gather, mock_send, mock_recv) with μs delays."""
 
         def mock_all_gather(tensor, group=None):
+            torch.testing.assert_close(tensor.cpu(), all_shuffle[local_rank].cpu())
             _sleep_us()
             return torch.cat(all_shuffle, dim=0)
 
@@ -100,14 +102,22 @@ class TestPCPAll2AllAttnOp(unittest.TestCase):
     def _run_with_mocks(
         self, attn_cfg, par_cfg, attn_inputs, qkv, kv_cache, all_shuffle, all_kv_buffers
     ):
+        peer_base = (
+            par_cfg.pp_rank * par_cfg.dp_size + par_cfg.dp_rank
+        ) * par_cfg.tp_size
         mock_ag, mock_send, mock_recv = self._make_mocks(
             all_shuffle,
-            all_kv_buffers,
+            {peer_base + rank: buffer for rank, buffer in all_kv_buffers.items()},
+            par_cfg.tp_rank,
         )
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch(f"{_A2A_MODULE}.all_gather", side_effect=mock_ag))
-            stack.enter_context(patch(f"{_A2A_MODULE}.send", side_effect=mock_send))
-            stack.enter_context(patch(f"{_A2A_MODULE}.recv", side_effect=mock_recv))
+            send_mock = stack.enter_context(
+                patch(f"{_A2A_MODULE}.send", side_effect=mock_send)
+            )
+            recv_mock = stack.enter_context(
+                patch(f"{_A2A_MODULE}.recv", side_effect=mock_recv)
+            )
             stack.enter_context(
                 patch(
                     f"{_A2A_MODULE}.get_user_buffers_communicator",
@@ -116,7 +126,28 @@ class TestPCPAll2AllAttnOp(unittest.TestCase):
             )
             op = PCPAll2AllAttnOp(attn_cfg, attn_inputs, par_cfg)
             params = op.prepare(attn_inputs)
-            return op.forward(qkv, kv_cache, params)
+            output = op.forward(qkv, kv_cache, params)
+            self.assertEqual(
+                [
+                    (call.kwargs["dst"], call.kwargs["group"])
+                    for call in send_mock.call_args_list
+                ],
+                [
+                    (peer_base + (par_cfg.tp_rank + step) % par_cfg.tp_size, Group.TP)
+                    for step in range(1, par_cfg.tp_size)
+                ],
+            )
+            self.assertEqual(
+                [
+                    (call.kwargs["src"], call.kwargs["group"])
+                    for call in recv_mock.call_args_list
+                ],
+                [
+                    (peer_base + (par_cfg.tp_rank - step) % par_cfg.tp_size, Group.TP)
+                    for step in range(1, par_cfg.tp_size)
+                ],
+            )
+            return output
 
     # ---- no-prefix driver ----
 
@@ -130,6 +161,10 @@ class TestPCPAll2AllAttnOp(unittest.TestCase):
         kv_head_num: int = 2,
         head_dim: int = 64,
         tokens_per_block: int = 16,
+        pp_size: int = 1,
+        pp_rank: int = 0,
+        dp_size: int = 1,
+        dp_rank: int = 0,
     ):
         assert all(sl % cp_size == 0 for sl in sequence_lengths)
         cp_chunk_lengths = [sl // cp_size for sl in sequence_lengths]
@@ -143,6 +178,12 @@ class TestPCPAll2AllAttnOp(unittest.TestCase):
             cp_size=cp_size,
             cp_rank=cp_rank,
         )
+        par_cfg.pp_size = pp_size
+        par_cfg.pp_rank = pp_rank
+        par_cfg.dp_size = dp_size
+        par_cfg.dp_rank = dp_rank
+        par_cfg.world_size = pp_size * dp_size * cp_size
+        par_cfg.world_rank = (pp_rank * dp_size + dp_rank) * cp_size + cp_rank
 
         total_tokens = sum(sequence_lengths)
         q_full = torch.randn(
@@ -376,6 +417,10 @@ class TestPCPAll2AllAttnOp(unittest.TestCase):
             tokens_per_block,
         )
 
+        original_indices = (
+            attn_inputs.context_parallel_info.prefill_shuffle_indices.clone()
+        )
+
         output = self._run_with_mocks(
             attn_cfg,
             par_cfg,
@@ -384,6 +429,12 @@ class TestPCPAll2AllAttnOp(unittest.TestCase):
             kv_cache,
             all_shuffle,
             all_kv_buffers,
+        )
+        self.assertTrue(
+            torch.equal(
+                attn_inputs.context_parallel_info.prefill_shuffle_indices,
+                original_indices,
+            )
         )
         self._assert_close(output, ref_output[rank_idx])
 
@@ -416,6 +467,21 @@ class TestPCPAll2AllAttnOp(unittest.TestCase):
     # ==================================================================
     # Case 1: No-prefix cp_size=4 (all ranks)
     # ==================================================================
+
+    def test_no_prefix_nonzero_pp_stage_peers(self):
+        for dp_size, dp_rank in ((1, 0), (2, 1)):
+            for cp_rank in range(2):
+                with self.subTest(dp_size=dp_size, dp_rank=dp_rank, cp_rank=cp_rank):
+                    self.run_no_prefix(
+                        batch_size=1,
+                        sequence_lengths=[32],
+                        cp_size=2,
+                        cp_rank=cp_rank,
+                        pp_size=2,
+                        pp_rank=1,
+                        dp_size=dp_size,
+                        dp_rank=dp_rank,
+                    )
 
     def test_no_prefix_cp4_rank0(self):
         self.run_no_prefix(batch_size=1, sequence_lengths=[64], cp_rank=0)
@@ -511,6 +577,18 @@ class TestPCPAll2AllAttnOp(unittest.TestCase):
             cp_rank=1,
             tokens_per_block=16,
         )
+
+    def test_mixed_prefix_cp2_all_ranks(self):
+        for rank in range(2):
+            with self.subTest(rank=rank):
+                self.run_with_prefix(
+                    batch_size=3,
+                    new_lengths=[16, 32, 24],
+                    prefix_lengths=[0, 16, 48],
+                    cp_size=2,
+                    cp_rank=rank,
+                    tokens_per_block=16,
+                )
 
     # ==================================================================
     # Case 3: Irregular seq_len (non-power-of-2, partial pages)

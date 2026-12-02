@@ -10,39 +10,586 @@ from pathlib import Path
 from unittest import TestCase, main
 from unittest.mock import patch
 
+from rtp_llm.config.collective_config import CollectiveConfig
+from rtp_llm.config.engine_config import EngineConfig
 from rtp_llm.config.test.kv_cache_event_test_values import KV_CACHE_EVENT_ENV_CASES
-from rtp_llm.ops import HWKernelConfig, RoleType, TaskType
+from rtp_llm.ops import CPAllGatherImpl, HWKernelConfig, RoleType, RuntimeConfig, TaskType
+from rtp_llm.server.server_args.util import str2_cp_all_gather_impl
 from rtp_llm.utils import backend_registry
 from rtp_llm.utils.backend_registry import register_backend_hook
 
 
-class CustomAllReduceArgumentsTest(TestCase):
-    def test_explicit_cli_value_is_preserved_for_python_collectives(self):
+class Glm5EnvironmentArgumentsTest(TestCase):
+    def test_registered_flags_cli_override_env_and_survive_pickle(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        env = {
+            "RTP_LLM_FRONTEND_METRICS_ENABLE": "1",
+            "ENABLE_FUSE_KERNELS": "0",
+            "GLM5_CP_OPT": "1",
+            "RTP_LLM_GLM5_CMP": "1",
+            "DETERMINISTIC_GEMM": "1",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            config = setup_args([])
+            self.assertTrue(
+                pickle.loads(pickle.dumps(config.fmha_config)).deterministic_gemm
+            )
+            self.assertTrue(config.server_config.frontend_metrics_enable)
+            restored = pickle.loads(pickle.dumps(config.py_hw_kernel_config))
+            self.assertFalse(restored.enable_fuse_kernels)
+            self.assertTrue(restored.glm5_cp_opt)
+            self.assertTrue(restored.enable_glm5_cmp)
+            config = setup_args(
+                [
+                    "--deterministic_gemm",
+                    "0",
+                    "--frontend_metrics_enable",
+                    "0",
+                    "--glm5_cp_opt",
+                    "0",
+                    "--enable_glm5_cmp",
+                    "0",
+                    "--enable_fuse_kernels",
+                    "1",
+                ]
+            )
+            self.assertFalse(config.fmha_config.deterministic_gemm)
+            self.assertFalse(config.server_config.frontend_metrics_enable)
+            self.assertTrue(config.py_hw_kernel_config.enable_fuse_kernels)
+            self.assertFalse(config.py_hw_kernel_config.glm5_cp_opt)
+            self.assertFalse(config.py_hw_kernel_config.enable_glm5_cmp)
+
+    def test_old_worker_config_state_defaults_new_options_off(self):
+        from rtp_llm.ops import FMHAConfig
+
+        for config_type, fields in (
+            (FMHAConfig, ("deterministic_gemm",)),
+            (HWKernelConfig, ("glm5_cp_opt", "enable_glm5_cmp")),
+        ):
+            config = config_type()
+            for field in fields:
+                setattr(config, field, True)
+            restored = config_type.__new__(config_type)
+            restored.__setstate__(config.__getstate__()[:11])
+            for field in fields:
+                self.assertFalse(getattr(restored, field))
+
+    def test_loader_path_after_default_database_load(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+        from rtp_llm.utils import fastsafetensors_config as loader_config
+
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("os.path.isfile", return_value=False),
+        ):
+            setup_args([])
+            loader_config.ensure_fastsafetensors_configured()
+            config = setup_args(["--fastsafetensors_config", "custom.json"])
+            self.assertIsNone(config.load_config.fastsafetensors_config_json)
+            self.assertNotIn("FASTSAFETENSORS_CONFIG_JSON", os.environ)
+            self.assertEqual(os.environ["FASTSAFETENSORS_CONFIG"], "custom.json")
+
+    def test_loader_cli_overrides_environment_and_is_published(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        with patch.dict(
+            os.environ,
+            {"FASTSAFETENSORS_CONFIG_JSON": "{}", "FASTSAFETENSORS_CONFIG": "old.json"},
+            clear=True,
+        ):
+            config = setup_args(
+                [
+                    "--fastsafetensors_config_json",
+                    '{"num_readers": 2}',
+                    "--fastsafetensors_config",
+                    "new.json",
+                ]
+            )
+            self.assertEqual(
+                config.load_config.fastsafetensors_config_json, '{"num_readers": 2}'
+            )
+            self.assertEqual(config.load_config.fastsafetensors_config, "new.json")
+            self.assertEqual(
+                os.environ["FASTSAFETENSORS_CONFIG_JSON"],
+                config.load_config.fastsafetensors_config_json,
+            )
+            self.assertEqual(os.environ["FASTSAFETENSORS_CONFIG"], "new.json")
+
+
+class AllReduceArgumentsTest(TestCase):
+    def test_default_auto_and_retired_environment(self):
+        from rtp_llm.server.server_args import server_args
+
+        for value in (None, "0", "1"):
+            env = {} if value is None else {"FT_DISABLE_CUSTOM_AR": value}
+            with self.subTest(value=value), patch.dict(os.environ, env, clear=True):
+                configs = server_args.setup_args([])
+                self.assertEqual(configs.all_reduce_backend, "auto")
+                self.assertIsNone(configs.all_reduce_large_prefill)
+                self.assertFalse(hasattr(configs, "ft_disable_custom_ar_override"))
+
+    def test_retired_cli_is_rejected(self):
+        from rtp_llm.server.server_args import server_args
+
+        for option, value in (
+            ("--ft_disable_custom_ar", "1"),
+            ("--ffn_sp_size", "1"),
+            ("--qwen4_all_reduce_backend", "nccl"),
+            ("--qwen4_all_reduce_large_prefill", "1"),
+        ):
+            with self.subTest(option=option), patch.dict(os.environ, {}, clear=True):
+                with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                    server_args.setup_args([option, value])
+
+    def test_backend_and_large_prefill_cli_override_environment(self):
+        from rtp_llm.server.server_args import server_args
+
+        env = {
+            "RTP_LLM_ALL_REDUCE_BACKEND": "sm120_ipc",
+            "RTP_LLM_ALL_REDUCE_LARGE_PREFILL": "1",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            configs = server_args.setup_args([])
+            self.assertEqual(configs.all_reduce_backend, "sm120_ipc")
+            self.assertTrue(configs.all_reduce_large_prefill)
+            configs = server_args.setup_args(
+                [
+                    "--all_reduce_backend",
+                    "nccl",
+                    "--all_reduce_large_prefill",
+                    "0",
+                ]
+            )
+            self.assertEqual(configs.all_reduce_backend, "nccl")
+            self.assertFalse(configs.all_reduce_large_prefill)
+            environment = dict(os.environ)
+            policy = EngineConfig.create(configs).collective_config
+            self.assertEqual(policy, CollectiveConfig("nccl", False))
+            self.assertEqual(pickle.loads(pickle.dumps(policy)), policy)
+            self.assertEqual(dict(os.environ), environment)
+
+    def test_invalid_backend_is_rejected(self):
+        from rtp_llm.server.server_args import server_args
+
+        with patch.dict(os.environ, {}, clear=True), patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(SystemExit):
+                server_args.setup_args(["--all_reduce_backend", "invalid"])
+
+
+class PipelinePartitionArgumentsTest(TestCase):
+    def test_partition_binds_to_parallel_config(self):
+        from rtp_llm.server.server_args import server_args
+
+        for args, env, expected in (
+            ([], {}, []),
+            (["--pp_stage_layer_counts", "[2, 3, 2]"], {}, [2, 3, 2]),
+            ([], {"PP_STAGE_LAYER_COUNTS": "[3, 4]"}, [3, 4]),
+        ):
+            with (
+                self.subTest(args=args, env=env),
+                patch.dict(os.environ, env, clear=True),
+            ):
+                configs = server_args.setup_args(args)
+                self.assertEqual(
+                    configs.parallelism_config.pp_stage_layer_counts, expected
+                )
+
+    def test_partition_rejects_invalid_environment_value_with_cli_args(self):
+        from rtp_llm.server.server_args import server_args
+
+        for raw_value in (
+            "[2, 3",
+            "null",
+            "3",
+            '"2,3"',
+            '{"stage0": 2}',
+            "[1.5, 2.5]",
+            "[true, 2]",
+            "[0, 2]",
+            "[-1, 3]",
+        ):
+            with (
+                self.subTest(raw_value=raw_value),
+                patch.dict(
+                    os.environ,
+                    {"PP_STAGE_LAYER_COUNTS": raw_value},
+                    clear=True,
+                ),
+            ):
+                with self.assertRaises(SystemExit):
+                    server_args.setup_args(["--tp_size", "1"])
+
+
+class PrefillMultimodalRetryArgumentsTest(TestCase):
+    def test_retry_environment_and_cli_precedence(self):
+        from rtp_llm.server.server_args import server_args
+
+        with patch.dict(
+            os.environ,
+            {"PREFILL_RETRY_TIMES": "2", "PREFILL_RETRY_TIMEOUT_MS": "75"},
+            clear=True,
+        ):
+            environment = server_args.setup_args([]).pd_separation_config
+            explicit = server_args.setup_args(
+                ["--prefill_retry_times", "3", "--prefill_retry_timeout_ms", "100"]
+            ).pd_separation_config
+        self.assertEqual(environment.prefill_retry_times, 2)
+        self.assertEqual(environment.prefill_retry_timeout_ms, 75)
+        self.assertEqual(explicit.prefill_retry_times, 3)
+        self.assertEqual(explicit.prefill_retry_timeout_ms, 100)
+
+    def test_retry_is_disabled_by_default(self):
         from rtp_llm.server.server_args import server_args
 
         with patch.dict(os.environ, {}, clear=True):
-            disabled = server_args.setup_args(["--ft_disable_custom_ar", "1"])
-            enabled = server_args.setup_args(["--ft_disable_custom_ar", "0"])
-            unspecified = server_args.setup_args([])
+            config = server_args.setup_args([]).pd_separation_config
+        self.assertEqual(config.prefill_retry_times, 0)
 
-        self.assertIs(disabled.ft_disable_custom_ar_override, True)
-        self.assertIs(enabled.ft_disable_custom_ar_override, False)
-        self.assertIsNone(unspecified.ft_disable_custom_ar_override)
 
-    def test_environment_value_is_preserved_for_python_collectives(self):
+class PDLinearTailArgumentsTest(TestCase):
+    def test_default_env_cli_and_pickle(self):
         from rtp_llm.server.server_args import server_args
 
-        with patch.dict(os.environ, {"FT_DISABLE_CUSTOM_AR": "1"}, clear=True):
-            configs = server_args.setup_args([])
+        with patch.dict(os.environ, {}, clear=True):
+            default = server_args.setup_args([]).pd_separation_config
+            self.assertFalse(default.decode_linear_tail_only)
+            enabled = server_args.setup_args(
+                ["--decode_linear_tail_only", "true"]
+            ).pd_separation_config
+            self.assertTrue(enabled.decode_linear_tail_only)
+            self.assertTrue(pickle.loads(pickle.dumps(enabled)).decode_linear_tail_only)
+            config_type = type(enabled)
+            legacy = config_type.__new__(config_type)
+            legacy.__setstate__(enabled.__getstate__()[:12])
+            self.assertFalse(legacy.decode_linear_tail_only)
+            self.assertEqual(legacy.role_type, enabled.role_type)
 
-        self.assertIs(configs.ft_disable_custom_ar_override, True)
+        with patch.dict(os.environ, {"DECODE_LINEAR_TAIL_ONLY": "1"}, clear=True):
+            from_env = server_args.setup_args([]).pd_separation_config
+            overridden = server_args.setup_args(
+                ["--decode_linear_tail_only", "false"]
+            ).pd_separation_config
+            self.assertTrue(from_env.decode_linear_tail_only)
+            self.assertFalse(overridden.decode_linear_tail_only)
+
+
+class DynamicDecodeArgumentsTest(TestCase):
+    def test_dynamic_decode_backend_parser_and_default(self):
+        from rtp_llm.server.server_args import server_args
+
+        enabled = server_args.setup_args(["--enable_dynamic_decode_backend", "1"])
+        disabled = server_args.setup_args([])
+        self.assertTrue(enabled.py_hw_kernel_config.enable_dynamic_decode_backend)
+        self.assertFalse(disabled.py_hw_kernel_config.enable_dynamic_decode_backend)
+
+    def test_gate_threshold_registration_precedence_and_lazy_parsing(self):
+        from rtp_llm.server.server_args import server_args
+
+        with patch.dict(os.environ, {}, clear=True):
+            config = server_args.setup_args([]).py_hw_kernel_config
+            self.assertIsNone(config.dyn_decode_gate_thresholds)
+        with patch.dict(
+            os.environ,
+            {
+                "DYN_DECODE_GATE_THRESHOLDS": "invalid-json",
+                "ENABLE_DYNAMIC_DECODE_BACKEND": "0",
+            },
+            clear=True,
+        ):
+            config = server_args.setup_args([]).py_hw_kernel_config
+            self.assertFalse(config.enable_dynamic_decode_backend)
+            self.assertEqual(config.dyn_decode_gate_thresholds, "invalid-json")
+            restored = pickle.loads(pickle.dumps(config))
+            self.assertEqual(restored.dyn_decode_gate_thresholds, "invalid-json")
+            config = server_args.setup_args(
+                ["--dyn_decode_gate_thresholds", "cli-json"]
+            ).py_hw_kernel_config
+            self.assertEqual(config.dyn_decode_gate_thresholds, "cli-json")
+        with patch.dict(os.environ, {"DYN_DECODE_GATE_THRESHOLDS": ""}, clear=True):
+            self.assertEqual(
+                server_args.setup_args(
+                    []
+                ).py_hw_kernel_config.dyn_decode_gate_thresholds,
+                "",
+            )
+
+
+class KVCacheControlArgumentsTest(TestCase):
+    def test_kvcm_address_selects_connection_mode(self):
+        from rtp_llm.server.server_args import server_args
+
+        cases = (
+            (
+                {"RECO_SERVER_ADDRESS": "10.0.0.8:19001"},
+                "10.0.0.8:19001",
+                "",
+            ),
+            ({"RECO_SERVER_ADDRESS": "vipserver://kvcm.example"}, "", "kvcm.example"),
+            (
+                {"RECO_SERVER_ADDRESS": "kvcm.example.vipserver"},
+                "",
+                "kvcm.example.vipserver",
+            ),
+            (
+                {"RECO_SERVER_ADDRESS": "kvcm.example.vipserver:19001"},
+                "kvcm.example.vipserver:19001",
+                "",
+            ),
+            (
+                {
+                    "RECO_VIPSERVER_DOMAIN": "legacy.example",
+                    "RECO_SERVER_ADDRESS": "vipserver://other.example",
+                    "RECO_ENABLE_VIPSERVER": "0",
+                },
+                "",
+                "other.example",
+            ),
+            ({"RECO_ENABLE_VIPSERVER": "1"}, "", ""),
+        )
+        for environ, expected_address, expected_domain in cases:
+            with (
+                self.subTest(environ=environ),
+                patch.dict(os.environ, environ, clear=True),
+            ):
+                config = server_args.setup_args([]).kv_cache_config
+                self.assertEqual(config.kvcm_server_address, expected_address)
+                self.assertEqual(config.kvcm_vipserver_domain, expected_domain)
+                self.assertIs(config.kvcm_enable_vipserver, bool(expected_domain))
+
+    def test_event_instance_id_falls_back_to_deployment_name(self):
+        from rtp_llm.server.server_args import server_args
+
+        cases = (
+            ({"DEPLOYMENT_NAME": "whale-deploy"}, "whale-deploy"),
+            (
+                {
+                    "SPECTRUM_DEPLOYMENT_NAME": " spectrum-deploy ",
+                    "DEPLOYMENT_NAME": "whale-deploy",
+                },
+                "spectrum-deploy",
+            ),
+            (
+                {"DEPLOYMENT_NAME": "whale-deploy", "KV_CACHE_EVENT_INSTANCE_ID": ""},
+                "whale-deploy",
+            ),
+            (
+                {
+                    "SPECTRUM_DEPLOYMENT_NAME": "spectrum-deploy",
+                    "KV_CACHE_EVENT_INSTANCE_ID": "configured-id",
+                },
+                "configured-id",
+            ),
+            ({"BIZ_NAME": "example-biz"}, ""),
+        )
+        for environ, expected in cases:
+            with (
+                self.subTest(environ=environ),
+                patch.dict(
+                    os.environ,
+                    {"KV_CACHE_EVENT_PUBLISHER_TYPE": "kvcm", **environ},
+                    clear=True,
+                ),
+            ):
+                config = server_args.setup_args([]).kv_cache_config
+                self.assertEqual(config.kv_cache_event_instance_id, expected)
+
+    def test_remote_control_accepts_unused_nonpositive_snapshot_interval(self):
+        from rtp_llm.server.server_args import server_args
+
+        for publisher in ("none", "kvcm"):
+            for interval in ("0", "-1"):
+                with self.subTest(publisher=publisher, interval=interval):
+                    with patch.dict(os.environ, {}, clear=True):
+                        configs = server_args.setup_args(
+                            [
+                                "--kv_cache_event_snapshot_interval_ms",
+                                interval,
+                                "--kv_cache_event_publisher_type",
+                                publisher,
+                                "--enable_remote_cache",
+                                "true",
+                            ]
+                        )
+                    self.assertTrue(configs.kv_cache_config.enable_remote_cache)
+                    self.assertEqual(
+                        configs.kv_cache_config.kv_cache_event_snapshot_interval_ms,
+                        int(interval),
+                    )
+
+    def test_remote_control_env_accepts_unused_snapshot_interval(self):
+        from rtp_llm.server.server_args import server_args
+
+        with patch.dict(
+            os.environ,
+            {
+                "ENABLE_REMOTE_CACHE": "1",
+                "KV_CACHE_EVENT_PUBLISHER_TYPE": "none",
+                "KV_CACHE_EVENT_SNAPSHOT_INTERVAL_MS": "0",
+            },
+            clear=True,
+        ):
+            configs = server_args.setup_args([])
+        self.assertTrue(configs.kv_cache_config.enable_remote_cache)
+        self.assertEqual(configs.kv_cache_config.kv_cache_event_snapshot_interval_ms, 0)
+
+    def test_nonpositive_snapshot_interval_without_remote_is_rejected(self):
+        from rtp_llm.server.server_args import server_args
+
+        with patch.dict(os.environ, {}, clear=True), self.assertRaises(SystemExit):
+            server_args.setup_args(["--kv_cache_event_snapshot_interval_ms", "0"])
+
+    def test_snapshot_interval_still_requires_int32(self):
+        from rtp_llm.server.server_args import server_args
+
+        with patch.dict(os.environ, {}, clear=True), self.assertRaises(SystemExit):
+            server_args.setup_args(
+                [
+                    "--enable_remote_cache",
+                    "true",
+                    "--kv_cache_event_snapshot_interval_ms",
+                    str(2**31),
+                ]
+            )
+
+
+class EnvArgumentParserTest(TestCase):
+    def test_environment_mappings_do_not_leak_between_parsers(self):
+        from rtp_llm.server.server_args.server_args import EnvArgumentParser
+
+        first_parser = EnvArgumentParser()
+        first_parser.add_argument("--value", type=int, default=1)
+        second_parser = EnvArgumentParser()
+        second_parser.add_argument(
+            "--value", env_name="OTHER_VALUE", type=int, default=2
+        )
+        with patch.dict(os.environ, {"VALUE": "3", "OTHER_VALUE": "4"}, clear=True):
+            self.assertEqual(first_parser.parse_args([]).value, 3)
+            self.assertEqual(second_parser.parse_args([]).value, 4)
+
+
+class LinearReplayArgumentsTest(TestCase):
+    def test_default_is_enabled(self):
+        from rtp_llm.server.server_args import server_args
+
+        self.assertTrue(RuntimeConfig().enable_linear_replay)
+        with patch.dict(os.environ, {}, clear=True):
+            configs = server_args.setup_args([])
+        self.assertTrue(configs.runtime_config.enable_linear_replay)
+
+    def test_environment_configures_linear_replay(self):
+        from rtp_llm.server.server_args import server_args
+
+        for value, expected in (("1", True), ("0", False)):
+            for args in (None, []):
+                with self.subTest(value=value, args=args):
+                    with (
+                        patch.dict(
+                            os.environ,
+                            {"ENABLE_LINEAR_REPLAY": value},
+                            clear=True,
+                        ),
+                        patch.object(sys, "argv", ["prog"]),
+                    ):
+                        configs = server_args.setup_args(args)
+                    self.assertIs(configs.runtime_config.enable_linear_replay, expected)
+
+    def test_cli_overrides_environment(self):
+        from rtp_llm.server.server_args import server_args
+
+        for env_value, cli_value, expected in (
+            ("1", "0", False),
+            ("0", "1", True),
+        ):
+            with self.subTest(env_value=env_value, cli_value=cli_value):
+                with patch.dict(
+                    os.environ,
+                    {"ENABLE_LINEAR_REPLAY": env_value},
+                    clear=True,
+                ):
+                    configs = server_args.setup_args(
+                        ["--enable_linear_replay", cli_value]
+                    )
+                self.assertIs(configs.runtime_config.enable_linear_replay, expected)
+
+    def test_runtime_config_pickle_round_trip(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                config = RuntimeConfig()
+                config.enable_linear_replay = enabled
+                config.max_generate_batch_size = 17
+                config.model_warm_up = False
+                config.output_dispatcher_worker_count = 3
+
+                restored = pickle.loads(pickle.dumps(config))
+                self.assertIs(restored.enable_linear_replay, enabled)
+                self.assertEqual(restored.max_generate_batch_size, 17)
+                self.assertFalse(restored.model_warm_up)
+                self.assertEqual(restored.output_dispatcher_worker_count, 3)
+
+    def test_legacy_runtime_config_pickle_uses_default_replay(self):
+        config = RuntimeConfig()
+        config.enable_linear_replay = True
+        config.max_generate_batch_size = 17
+        config.model_name = "linear-replay-test"
+        config.model_warm_up = False
+        config.output_dispatcher_worker_count = 3
+        state = config.__getstate__()
+        self.assertEqual(len(state), 15)
+
+        for size in (12, 13, 14):
+            with self.subTest(size=size):
+                restored = RuntimeConfig.__new__(RuntimeConfig)
+                restored.__setstate__(state[:size])
+                self.assertTrue(restored.enable_linear_replay)
+                self.assertEqual(restored.max_generate_batch_size, 17)
+                self.assertEqual(restored.model_name, "linear-replay-test")
+                self.assertIs(restored.model_warm_up, size < 13)
+                self.assertEqual(
+                    restored.output_dispatcher_worker_count, 3 if size >= 14 else 0
+                )
 
 
 class CacheConfigArgumentsTest(TestCase):
+    def test_pool_block_weights_default_env_and_cli_precedence(self):
+        from_env = '{"full":8,"linear":1}'
+        from_cli = '{"full": 5, "linear": 2, "draft-linear": 1}'
+        for args, env, expected in (
+            ([], {}, ""),
+            (["--kv_cache_pool_block_weights", from_cli], {}, from_cli),
+            ([], {"KV_CACHE_POOL_BLOCK_WEIGHTS": from_env}, from_env),
+            (
+                ["--kv_cache_pool_block_weights", from_cli],
+                {"KV_CACHE_POOL_BLOCK_WEIGHTS": from_env},
+                from_cli,
+            ),
+            (
+                ["--kv_cache_pool_block_weights", ""],
+                {"KV_CACHE_POOL_BLOCK_WEIGHTS": from_env},
+                "",
+            ),
+        ):
+            with self.subTest(args=args, env=env):
+                config = self.parse_cache_config(args, env)
+                self.assertEqual(config.kv_cache_pool_block_weights, expected)
+
+    def test_linear_cache_reclaim_is_opt_in_and_cli_overrides_environment(self):
+        for args, env, expected in (
+            ([], {}, False),
+            (["--enable_linear_cache_reclaim", "1"], {}, True),
+            ([], {"ENABLE_LINEAR_CACHE_RECLAIM": "1"}, True),
+            (
+                ["--enable_linear_cache_reclaim", "0"],
+                {"ENABLE_LINEAR_CACHE_RECLAIM": "1"},
+                False,
+            ),
+        ):
+            with self.subTest(args=args, env=env):
+                config = self.parse_cache_config(args, env)
+                self.assertEqual(config.enable_linear_cache_reclaim, expected)
+
     # Keep the supported startup fields explicit, independently of parser registration.
     samples = {
-        "enable_vipserver": True,
-        "vipserver_domain": "vip.example",
         "server_address": "127.0.0.1:1234",
         "instance_group": "legacy-group",
         "meta_channel_retry_time": 7,
@@ -67,7 +614,7 @@ class CacheConfigArgumentsTest(TestCase):
         "enable_memory_cache": ("enable_host_cache", True),
         "enable_disk_cache": ("enable_memory_cache_disk", True),
         "memory_cache_size_mb": ("host_cache_size_mb", 1024),
-        "memory_cache_sync_timeout_ms": ("host_cache_sync_timeout_ms", 1234),
+        "device_host_timeout_ms": ("host_cache_sync_timeout_ms", 1234),
         "block_tree_memory_evict_low_watermark_ratio": (
             "block_tree_host_evict_low_watermark_ratio",
             0.72,
@@ -79,7 +626,7 @@ class CacheConfigArgumentsTest(TestCase):
         "disk_cache_paths": ("memory_cache_disk_paths", "/tmp/cache-args-test"),
         "disk_cache_size_mb": ("memory_cache_disk_size_mb", 2048),
         "disk_cache_buffered_io": ("memory_cache_disk_buffered_io", False),
-        "disk_cache_sync_timeout_ms": ("memory_cache_disk_sync_timeout_ms", 2345),
+        "disk_to_device_timeout_ms": ("memory_cache_disk_sync_timeout_ms", 2345),
     }
 
     @classmethod
@@ -124,6 +671,136 @@ class CacheConfigArgumentsTest(TestCase):
             parser.parse_args(None if use_sys_argv else args)
         return config
 
+    def test_disk_timeouts_support_independent_env_and_cli_overrides(self):
+        cases = (
+            ([], {}, (3000, 3000)),
+            ([], {"DISK_TO_DEVICE_TIMEOUT_MS": "4321"}, (4321, 3000)),
+            (
+                [],
+                {
+                    "DISK_TO_DEVICE_TIMEOUT_MS": "200",
+                    "HOST_TO_DISK_TIMEOUT_MS": "45000",
+                },
+                (200, 45000),
+            ),
+            (
+                ["--disk_to_device_timeout_ms", "100"],
+                {
+                    "DISK_TO_DEVICE_TIMEOUT_MS": "200",
+                    "HOST_TO_DISK_TIMEOUT_MS": "45000",
+                },
+                (100, 45000),
+            ),
+            (
+                ["--host_to_disk_timeout_ms", "60000"],
+                {
+                    "DISK_TO_DEVICE_TIMEOUT_MS": "200",
+                    "HOST_TO_DISK_TIMEOUT_MS": "45000",
+                },
+                (200, 60000),
+            ),
+        )
+        for args, env, expected in cases:
+            with self.subTest(args=args, env=env):
+                config = self.parse_cache_config(args, env)
+                config = pickle.loads(pickle.dumps(config))
+                self.assertEqual(
+                    (
+                        config.disk_to_device_timeout_ms,
+                        config.host_to_disk_timeout_ms,
+                    ),
+                    expected,
+                )
+
+    def test_remote_task_budget_is_independent_of_host_and_sdk(self):
+        cases = (
+            ([], {}, 5000),
+            ([], {"KVCM_TASK_TIMEOUT_MS": "23000"}, 23000),
+            (
+                ["--kvcm_task_timeout_ms", "24000"],
+                {"KVCM_TASK_TIMEOUT_MS": "23000"},
+                24000,
+            ),
+        )
+        for args, env, expected in cases:
+            with self.subTest(args=args, env=env):
+                config = self.parse_cache_config(args, env)
+                self.assertEqual(config.kvcm_task_timeout_ms, expected)
+                self.assertEqual(config.device_host_timeout_ms, 10000)
+                self.assertEqual(config.disk_to_device_timeout_ms, 3000)
+                self.assertEqual(config.kvcm_get_timeout_ms, 12000)
+                self.assertEqual(config.kvcm_put_timeout_ms, 12000)
+
+    def test_retired_cache_options_are_absent_at_startup_and_in_workers(self):
+        options = (
+            ("kvcm_read_backend_type", "3"),
+            ("kvcm_min_replica_count", "4"),
+            ("btc_transfer_engine_async", "false"),
+            ("dsv4_fixed_pool_use_memory", "true"),
+            ("btc_crc_slot_count", "3"),
+            ("disk_cache_read_thread_count", "4"),
+            ("disk_cache_write_thread_count", "6"),
+            ("memory_cache_sync_timeout_ms", "1234"),
+            ("disk_cache_sync_timeout_ms", "2345"),
+            ("disk_cache_evict_timeout_ms", "45000"),
+            ("block_tree_frozen_recovery_interval_ms", "0"),
+            ("block_tree_frozen_recovery_query_timeout_ms", "750"),
+            ("block_pool_frozen_abort_lower_ratio", "0.35"),
+            ("block_pool_frozen_abort_upper_ratio", "0.45"),
+            ("block_tree_full_device_evict_low_watermark_ratio", "0.90"),
+            ("block_tree_full_device_evict_high_watermark_ratio", "0.95"),
+            ("block_tree_full_memory_evict_low_watermark_ratio", "0.94"),
+            ("block_tree_full_memory_evict_high_watermark_ratio", "0.97"),
+            ("block_tree_full_disk_evict_low_watermark_ratio", "0.96"),
+            ("block_tree_full_disk_evict_high_watermark_ratio", "0.98"),
+        )
+        env = {name.upper(): value for name, value in options}
+        for args in (None, []):
+            config = self.parse_cache_config(args, env)
+            restored = pickle.loads(pickle.dumps(config))
+            for name, _ in options:
+                with self.subTest(name=name, args=args):
+                    self.assertFalse(hasattr(config, name))
+                    self.assertFalse(hasattr(restored, name))
+
+        for name, value in options:
+            with self.subTest(name=name), self.assertRaises(SystemExit):
+                self.parse_cache_config([f"--{name}={value}"], {})
+
+    def test_frozen_force_release_timeout_cli_environment_and_worker_pickle(self):
+        name = "block_tree_frozen_force_release_timeout_ms"
+        env_name = name.upper()
+        for args, env, expected in (
+            ([], {}, 300000),
+            (None, {}, 300000),
+            ([], {env_name: "120000"}, 120000),
+            (None, {env_name: "1200000"}, 1200000),
+            ([f"--{name}", "0"], {env_name: "120000"}, 0),
+            ([f"--{name}", "1"], {}, 1),
+            ([], {env_name: "0"}, 0),
+            ([f"--{name}", str(2**31 - 1)], {}, 2**31 - 1),
+        ):
+            with self.subTest(args=args, env=env):
+                config = self.parse_cache_config(args, env)
+                self.assertEqual(getattr(config, name), expected)
+                restored = pickle.loads(pickle.dumps(config))
+                self.assertEqual(getattr(restored, name), expected)
+
+    def test_frozen_force_release_timeout_rejects_invalid_cli_and_environment(self):
+        name = "block_tree_frozen_force_release_timeout_ms"
+        for value in ("-1", str(2**31), "1.5", "invalid"):
+            with (
+                self.subTest(value=value, source="cli"),
+                self.assertRaises(SystemExit),
+            ):
+                self.parse_cache_config([f"--{name}", value], {})
+            for args in (None, []):
+                with (
+                    self.subTest(value=value, source="env", args=args),
+                    self.assertRaises(SystemExit),
+                ):
+                    self.parse_cache_config(args, {name.upper(): value})
+
     def test_crc_default_and_environment(self):
         for args in (None, []):
             for env, expected in (
@@ -151,9 +828,10 @@ class CacheConfigArgumentsTest(TestCase):
             ([], {"ENABLE_CRC": "invalid"}),
             (["--enable_crc", "invalid"], {}),
         ):
-            with self.subTest(args=args, env=env), patch(
-                "sys.stderr", new_callable=io.StringIO
-            ) as stderr:
+            with (
+                self.subTest(args=args, env=env),
+                patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            ):
                 with self.assertRaises(SystemExit) as raised:
                     self.parse_cache_config(args, env)
                 self.assertEqual(raised.exception.code, 2)
@@ -206,9 +884,10 @@ class CacheConfigArgumentsTest(TestCase):
     def test_removed_cli_names_are_rejected(self):
         samples = self.startup_samples()
         for name, old_name in self.removed_names().items():
-            with self.subTest(old_name=old_name), patch(
-                "sys.stderr", new_callable=io.StringIO
-            ) as stderr:
+            with (
+                self.subTest(old_name=old_name),
+                patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            ):
                 with self.assertRaises(SystemExit) as raised:
                     self.parse_cache_config([f"--{old_name}", str(samples[name])], {})
                 self.assertEqual(raised.exception.code, 2)
@@ -234,6 +913,47 @@ class CacheConfigArgumentsTest(TestCase):
             for name in samples:
                 with self.subTest(name=name, args=args):
                     self.assertEqual(getattr(config, name), getattr(defaults, name))
+
+    def test_retired_kvcm_settings_have_no_startup_override(self):
+        retired_options = (
+            (
+                "kv_cache_event_manager_endpoint",
+                "KV_CACHE_EVENT_MANAGER_ENDPOINT",
+                "http://127.0.0.1:18000",
+            ),
+            (
+                "kv_cache_event_instance_group",
+                "KV_CACHE_EVENT_INSTANCE_GROUP",
+                "old-group",
+            ),
+            (
+                "kv_cache_event_host_ip_port",
+                "KV_CACHE_EVENT_HOST_IP_PORT",
+                "127.0.0.1:18000",
+            ),
+            ("kvcm_enable_vipserver", "RECO_ENABLE_VIPSERVER", "1"),
+            ("kvcm_vipserver_domain", "RECO_VIPSERVER_DOMAIN", "legacy.example"),
+        )
+        defaults = self.parse_cache_config([], {})
+        environ = {env_name: value for _, env_name, value in retired_options}
+        for args in (None, []):
+            with self.subTest(args=args):
+                config = self.parse_cache_config(args, environ)
+                for field_name, _, _ in retired_options:
+                    self.assertEqual(
+                        getattr(config, field_name), getattr(defaults, field_name)
+                    )
+
+        for field_name, _, value in retired_options:
+            flag = f"--{field_name}"
+            with (
+                self.subTest(flag=flag),
+                patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            ):
+                with self.assertRaises(SystemExit) as raised:
+                    self.parse_cache_config([flag, value], {})
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn(f"unrecognized arguments: {flag}", stderr.getvalue())
 
     def test_removed_sm_copy_cli_is_rejected(self):
         # This copy optimization was removed with the old connector. It is
@@ -299,8 +1019,117 @@ class CacheConfigArgumentsTest(TestCase):
                 self.assertEqual(getattr(restored, f"reco_{name}"), type(value)())
 
 
+class DecodeGraphCapacityArgumentsTest(TestCase):
+    @staticmethod
+    def create_engine(args=(), env=None):
+        from rtp_llm.config.engine_config import EngineConfig
+        from rtp_llm.server.server_args import server_args
+
+        with patch.dict(os.environ, env or {}, clear=True):
+            return EngineConfig.create(server_args.setup_args(list(args)))
+
+    def test_capture_buckets_do_not_resize_runtime_capacity(self):
+        for buckets in ("1,4", "2048,128,256,128"):
+            config = self.create_engine(
+                env={
+                    "CONCURRENCY_LIMIT": "8",
+                    "DECODE_CAPTURE_CONFIG": buckets,
+                }
+            )
+            self.assertEqual(config.runtime_config.max_generate_batch_size, 8)
+            self.assertEqual(config.concurrency_config.concurrency_limit, 8)
+            self.assertEqual(
+                config.hw_kernel_config.decode_capture_batch_sizes,
+                sorted(set(map(int, buckets.split(",")))),
+            )
+
+    def test_prefill_capacity_is_explicit_and_defaults_to_one(self):
+        limits = {"CONCURRENCY_LIMIT": "2048", "MAX_CONTEXT_BATCH_SIZE": "12"}
+        config = self.create_engine(env=limits)
+        self.assertEqual(
+            config.hw_kernel_config.generation_prefill_cuda_graph_max_requests, 1
+        )
+        config = self.create_engine(
+            env={**limits, "GENERATION_PREFILL_CUDA_GRAPH_MAX_REQUESTS": "3"}
+        )
+        self.assertEqual(
+            config.hw_kernel_config.generation_prefill_cuda_graph_max_requests, 3
+        )
+        config = self.create_engine(
+            ["--generation_prefill_cuda_graph_max_requests", "2"],
+            {**limits, "GENERATION_PREFILL_CUDA_GRAPH_MAX_REQUESTS": "3"},
+        )
+        self.assertEqual(
+            config.hw_kernel_config.generation_prefill_cuda_graph_max_requests, 2
+        )
+        self.assertEqual(config.runtime_config.max_generate_batch_size, 2048)
+
+    def test_cascade_is_opt_in_and_cli_overrides_environment(self):
+        self.assertFalse(
+            self.create_engine().hw_kernel_config.enable_decode_cascade_attention
+        )
+        self.assertTrue(
+            self.create_engine(
+                env={"ENABLE_DECODE_CASCADE_ATTENTION": "1"}
+            ).hw_kernel_config.enable_decode_cascade_attention
+        )
+        self.assertFalse(
+            self.create_engine(
+                ["--enable_decode_cascade_attention", "0"],
+                {"ENABLE_DECODE_CASCADE_ATTENTION": "1"},
+            ).hw_kernel_config.enable_decode_cascade_attention
+        )
+
+    def test_invalid_buckets_are_rejected(self):
+        for value in ("0", "1,-1", "1,0", "abc", "1,", "2147483647"):
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                self.create_engine(["--decode_capture_config", value])
+
+    def test_decode_capacity_option_remains_removed(self):
+        with self.assertRaises(SystemExit):
+            self.create_engine(["--decode_cuda_graph_max_batch_size", "8"])
+
+
 class ServerArgsPyEnvConfigsTest(TestCase):
     """Test that environment variables and command line arguments are correctly set to py_env_configs structure."""
+
+    def test_vit_proxy_health_threshold_default_environment_and_cli(self):
+        from rtp_llm.server.server_args import server_args
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                server_args.setup_args([]).vit_config.vit_proxy_min_healthy_workers, 0
+            )
+        with patch.dict(os.environ, {"VIT_PROXY_MIN_HEALTHY_WORKERS": "3"}, clear=True):
+            self.assertEqual(
+                server_args.setup_args([]).vit_config.vit_proxy_min_healthy_workers, 3
+            )
+            config = server_args.setup_args(["--vit_proxy_min_healthy_workers", "4"])
+            self.assertEqual(config.vit_config.vit_proxy_min_healthy_workers, 4)
+            self.assertIn(
+                "vit_proxy_min_healthy_workers: 4", config.vit_config.to_string()
+            )
+
+    def test_vit_proxy_health_threshold_rejects_invalid_cli_and_environment(self):
+        from rtp_llm.server.server_args import server_args
+
+        for value in ("-1", "1.5", "nan", "abc"):
+            with (
+                self.subTest(value=value),
+                patch.dict(os.environ, {}, clear=True),
+                patch("sys.stderr", new_callable=io.StringIO),
+            ):
+                with self.assertRaises(SystemExit):
+                    server_args.setup_args(["--vit_proxy_min_healthy_workers", value])
+            with (
+                self.subTest(env=value),
+                patch.dict(
+                    os.environ, {"VIT_PROXY_MIN_HEALTHY_WORKERS": value}, clear=True
+                ),
+                patch("sys.stderr", new_callable=io.StringIO),
+            ):
+                with self.assertRaises(SystemExit):
+                    server_args.setup_args([])
 
     def test_dsv4_mega_moe_public_choices(self):
         from rtp_llm.server.server_args import server_args
@@ -319,9 +1148,11 @@ class ServerArgsPyEnvConfigsTest(TestCase):
         from rtp_llm.server.server_args import server_args
 
         for strategy in ("grouped_fp4", "local_loop"):
-            with self.subTest(strategy=strategy), patch.dict(
-                os.environ, {"MOE_STRATEGY": strategy}, clear=True
-            ), patch.object(sys, "argv", ["rtp_llm_server"]):
+            with (
+                self.subTest(strategy=strategy),
+                patch.dict(os.environ, {"MOE_STRATEGY": strategy}, clear=True),
+                patch.object(sys, "argv", ["rtp_llm_server"]),
+            ):
                 configs = server_args.setup_args()
                 self.assertEqual(configs.moe_config.moe_strategy, strategy)
 
@@ -337,9 +1168,11 @@ class ServerArgsPyEnvConfigsTest(TestCase):
         self.assertEqual(rocm_configs.moe_config.moe_strategy, "rocm_ep_low_latency")
 
         for unsupported in ("no_auant_cpp",):
-            with self.subTest(unsupported=unsupported), patch.dict(
-                os.environ, {}, clear=True
-            ), patch("sys.stderr", new_callable=io.StringIO):
+            with (
+                self.subTest(unsupported=unsupported),
+                patch.dict(os.environ, {}, clear=True),
+                patch("sys.stderr", new_callable=io.StringIO),
+            ):
                 with self.assertRaises(SystemExit):
                     server_args.setup_args(["--moe_strategy", unsupported])
 
@@ -350,10 +1183,11 @@ class ServerArgsPyEnvConfigsTest(TestCase):
             ["rtp_llm_server"],
             ["rtp_llm_server", "--tp_size", "1"],
         ):
-            with self.subTest(argv=argv), patch.dict(
-                os.environ, {"MOE_STRATEGY": "not_a_strategy"}, clear=True
-            ), patch.object(sys, "argv", argv), patch(
-                "sys.stderr", new_callable=io.StringIO
+            with (
+                self.subTest(argv=argv),
+                patch.dict(os.environ, {"MOE_STRATEGY": "not_a_strategy"}, clear=True),
+                patch.object(sys, "argv", argv),
+                patch("sys.stderr", new_callable=io.StringIO),
             ):
                 with self.assertRaises(SystemExit):
                     server_args.setup_args()
@@ -362,8 +1196,9 @@ class ServerArgsPyEnvConfigsTest(TestCase):
         from rtp_llm.server.server_args import server_args
 
         for env_value in ("mega_moe", "not_a_strategy"):
-            with self.subTest(env_value=env_value), patch.dict(
-                os.environ, {"MOE_STRATEGY": env_value}, clear=True
+            with (
+                self.subTest(env_value=env_value),
+                patch.dict(os.environ, {"MOE_STRATEGY": env_value}, clear=True),
             ):
                 configs = server_args.setup_args(["--moe_strategy=local_loop"])
                 self.assertEqual(configs.moe_config.moe_strategy, "local_loop")
@@ -449,8 +1284,9 @@ class ServerArgsSetTest(TestCase):
         config.torch_allocator_dump_auth_token = "secret"
         for cooldown in (-1.0, float("nan"), float("inf"), float("-inf")):
             config.torch_allocator_dump_cooldown_seconds = cooldown
-            with self.subTest(cooldown=cooldown), self.assertRaisesRegex(
-                ValueError, "finite and non-negative"
+            with (
+                self.subTest(cooldown=cooldown),
+                self.assertRaisesRegex(ValueError, "finite and non-negative"),
             ):
                 config.validate_allocator_dump_config()
 
@@ -474,19 +1310,22 @@ class ServerArgsSetTest(TestCase):
             }
         )
         for dtype_name in ("bf16", "fp8_e4m3"):
-            with self.subTest(dtype=dtype_name), patch.dict(
-                os.environ,
-                {
-                    CONFIG_ENV: trace_json,
-                    "JSON_MODEL_OVERRIDE_ARGS": json.dumps(
-                        {
-                            "hidden_state_capture_layer_ids": [1],
-                            "hidden_state_capture_dtype": (
-                                "fp8_e4m3" if dtype_name == "bf16" else "bf16"
-                            ),
-                        }
-                    ),
-                },
+            with (
+                self.subTest(dtype=dtype_name),
+                patch.dict(
+                    os.environ,
+                    {
+                        CONFIG_ENV: trace_json,
+                        "JSON_MODEL_OVERRIDE_ARGS": json.dumps(
+                            {
+                                "hidden_state_capture_layer_ids": [1],
+                                "hidden_state_capture_dtype": (
+                                    "fp8_e4m3" if dtype_name == "bf16" else "bf16"
+                                ),
+                            }
+                        ),
+                    },
+                ),
             ):
                 configs = server_args.setup_args(
                     [
@@ -538,6 +1377,10 @@ class ServerArgsSetTest(TestCase):
                 self.assertTrue(trace_config.enabled)
                 self.assertEqual(trace_config.sampler_ratio, 0.25)
 
+    def test_invalid_cp_all_gather_impl_is_rejected(self):
+        with self.assertRaises(argparse.ArgumentTypeError):
+            str2_cp_all_gather_impl("fuse")
+
     def test_env_vars_set_to_py_env_configs(self):
         """Test that environment variables are correctly set to py_env_configs."""
         # Set environment variables
@@ -548,9 +1391,9 @@ class ServerArgsSetTest(TestCase):
         os.environ["DP_SIZE"] = "2"
         os.environ["WORLD_SIZE"] = "8"
         os.environ["CONCURRENCY_LIMIT"] = "64"
-        os.environ["PREFILL_PREPARE_RESOURCE_POOL_SIZE"] = "256"
         os.environ["MAX_CONTEXT_BATCH_SIZE"] = "32"
         os.environ["MAX_BATCH_TOKENS_WITHOUT_CACHE"] = "2048"
+        os.environ["MAX_BATCH_KV_LEN"] = "16384"
         os.environ["CP_FORCE_SINGLE_PREFILL"] = "0"
         os.environ["PREFILL_CHUNK_SIZE"] = "256"
         os.environ["WARM_UP"] = "1"
@@ -564,6 +1407,7 @@ class ServerArgsSetTest(TestCase):
         os.environ["RTP_LLM_TORCH_ALLOCATOR_DUMP_COOLDOWN_SECONDS"] = "30"
         os.environ["LOADER_RECYCLE_HANDLES"] = "false"
         os.environ["MOE_PURE_TP_PRESHARD"] = "true"
+        os.environ["RTP_CP_IMPL"] = "FUSED"
         os.environ["MM_IMAGE_MAX_FILE_SIZE_KB"] = "2048"
         os.environ["MM_VIDEO_MAX_FILE_SIZE_KB"] = "4096"
         os.environ["THINK_MODE"] = "adaptive"
@@ -590,19 +1434,20 @@ class ServerArgsSetTest(TestCase):
         self.assertEqual(py_env_configs.parallelism_config.tp_size, 4)
         self.assertEqual(py_env_configs.parallelism_config.dp_size, 2)
         self.assertEqual(py_env_configs.parallelism_config.world_size, 8)
+        self.assertEqual(
+            py_env_configs.prefill_cp_config.all_gather_impl, CPAllGatherImpl.FUSED
+        )
 
         # Verify concurrency_config
         self.assertEqual(py_env_configs.concurrency_config.concurrency_limit, 64)
 
-        # Verify prefill thread-pool configuration
-        self.assertEqual(
-            py_env_configs.pd_separation_config.prefill_prepare_resource_pool_size,
-            256,
-        )
         restored_pd_config = pickle.loads(
             pickle.dumps(py_env_configs.pd_separation_config)
         )
-        self.assertEqual(restored_pd_config.prefill_prepare_resource_pool_size, 256)
+        self.assertEqual(
+            restored_pd_config.__getstate__(),
+            py_env_configs.pd_separation_config.__getstate__(),
+        )
 
         # Verify fifo_scheduler_config
         self.assertEqual(
@@ -626,6 +1471,11 @@ class ServerArgsSetTest(TestCase):
         )
         self.assertEqual(restored_fifo_config.max_batch_tokens_without_cache, 2048)
         self.assertEqual(restored_fifo_config.prefill_chunk_size, 256)
+        self.assertEqual(
+            py_env_configs.runtime_config.fifo_scheduler_config.max_batch_kv_len,
+            16384,
+        )
+        self.assertEqual(restored_fifo_config.max_batch_kv_len, 16384)
         # Old pickles carry only the two original slots; every field added later
         # must fall back to its default instead of raising.
         fifo_config_type = type(py_env_configs.runtime_config.fifo_scheduler_config)
@@ -636,11 +1486,38 @@ class ServerArgsSetTest(TestCase):
         self.assertEqual(legacy_fifo_config.max_inited_kv_cache_streams, 0)
         self.assertEqual(legacy_fifo_config.max_batch_tokens_without_cache, 0)
         seven_slot_fifo_config = fifo_config_type.__new__(fifo_config_type)
-        seven_slot_fifo_config.__setstate__(
-            (32, 8192, "ratio", "2", False, 16, 2048)
-        )
+        seven_slot_fifo_config.__setstate__((32, 8192, "ratio", "2", False, 16, 2048))
         self.assertEqual(seven_slot_fifo_config.max_batch_tokens_without_cache, 2048)
         self.assertEqual(seven_slot_fifo_config.prefill_chunk_size, 0)
+        self.assertEqual(seven_slot_fifo_config.max_batch_kv_len, 0)
+        eight_slot_fifo_config = fifo_config_type.__new__(fifo_config_type)
+        eight_slot_fifo_config.__setstate__(
+            (32, 8192, "ratio", "2", False, 16, 2048, 256)
+        )
+        self.assertEqual(eight_slot_fifo_config.prefill_chunk_size, 256)
+        self.assertEqual(eight_slot_fifo_config.max_batch_kv_len, 0)
+
+        for single_prefill in (False, True):
+            current_fifo_config = fifo_config_type()
+            current_fifo_config.force_single_prefill = single_prefill
+            current_fifo_config.max_batch_kv_len = 16384
+            restored = pickle.loads(pickle.dumps(current_fifo_config))
+            self.assertEqual(restored.force_single_prefill, single_prefill)
+            self.assertEqual(restored.max_batch_kv_len, 16384)
+        for slot, single_prefill, kv_limit in (
+            (False, False, 0),
+            (True, True, 0),
+            (0, False, 0),
+            (1, False, 1),
+            (16384, False, 16384),
+        ):
+            with self.subTest(legacy_fifo_slot=slot):
+                restored = fifo_config_type.__new__(fifo_config_type)
+                restored.__setstate__(
+                    (32, 8192, "ratio", "2", False, 16, 2048, 256, slot)
+                )
+                self.assertEqual(restored.force_single_prefill, single_prefill)
+                self.assertEqual(restored.max_batch_kv_len, kv_limit)
 
         # Verify frontend and DashSc pre-stop windows are configured independently.
         self.assertEqual(
@@ -716,12 +1593,12 @@ class ServerArgsSetTest(TestCase):
             "32",
             "--concurrency_limit",
             "128",
-            "--prefill_prepare_resource_pool_size",
-            "384",
             "--max_context_batch_size",
             "64",
             "--max_batch_tokens_without_cache",
             "4096",
+            "--max_batch_kv_len",
+            "32768",
             "--prefill_chunk_size",
             "512",
             "--cp_force_single_prefill",
@@ -746,6 +1623,8 @@ class ServerArgsSetTest(TestCase):
             "true",
             "--output_dispatcher_worker_count",
             "4",
+            "--cp_all_gather_impl",
+            "legacy",
             # Note: max_seq_len is in ModelConfig, not ModelArgs
             # It will be set when ModelConfig is created from model_args
         ]
@@ -767,15 +1646,13 @@ class ServerArgsSetTest(TestCase):
         self.assertEqual(py_env_configs.parallelism_config.tp_size, 8)
         self.assertEqual(py_env_configs.parallelism_config.dp_size, 4)
         self.assertEqual(py_env_configs.parallelism_config.world_size, 32)
+        self.assertEqual(
+            py_env_configs.prefill_cp_config.all_gather_impl, CPAllGatherImpl.LEGACY
+        )
 
         # Verify concurrency_config
         self.assertEqual(py_env_configs.concurrency_config.concurrency_limit, 128)
 
-        # Verify prefill thread-pool configuration
-        self.assertEqual(
-            py_env_configs.pd_separation_config.prefill_prepare_resource_pool_size,
-            384,
-        )
         # Verify fifo_scheduler_config
         self.assertEqual(
             py_env_configs.runtime_config.fifo_scheduler_config.max_context_batch_size,
@@ -798,6 +1675,10 @@ class ServerArgsSetTest(TestCase):
             16,
         )
 
+        self.assertEqual(
+            py_env_configs.runtime_config.fifo_scheduler_config.max_batch_kv_len,
+            32768,
+        )
         # Verify runtime_config (warm_up is now in RuntimeConfig)
         self.assertEqual(py_env_configs.runtime_config.warm_up, False)  # bool in C++
         self.assertEqual(py_env_configs.runtime_config.warm_up_with_loss, False)
@@ -1298,8 +2179,9 @@ class ServerArgsSetTest(TestCase):
                     )
                     if source == "env_only":
                         args = None
-                    with patch.dict(os.environ, env, clear=True), patch.object(
-                        sys, "argv", ["prog"]
+                    with (
+                        patch.dict(os.environ, env, clear=True),
+                        patch.object(sys, "argv", ["prog"]),
                     ):
                         if value in ("0", "2"):
                             configs = server_args.setup_args(args)
@@ -1611,6 +2493,24 @@ class ServerArgsSetTest(TestCase):
         self.assertEqual(cfg.vit_config.gpu_max_batch_size, 8)
         self.assertEqual(cfg.vit_config.gpu_batch_wait_ms, 500)
 
+    def test_oss_endpoint_rewrite_environment_and_cli(self):
+        from rtp_llm.config.py_config_modules import VitConfig
+        from rtp_llm.server.server_args.server_args import EnvArgumentParser
+        from rtp_llm.server.server_args.vit_group_args import init_vit_group_args
+
+        config = VitConfig()
+        parser = EnvArgumentParser()
+        parser.set_root_config(config)
+        init_vit_group_args(parser, config)
+        with patch.dict(os.environ, {"ENABLE_OSS_INTERNAL_ENDPOINT_REWRITE": "0"}):
+            parser.parse_args([])
+            self.assertFalse(config.enable_oss_internal_endpoint_rewrite)
+            self.assertFalse(
+                pickle.loads(pickle.dumps(config)).enable_oss_internal_endpoint_rewrite
+            )
+            parser.parse_args(["--enable_oss_internal_endpoint_rewrite", "1"])
+            self.assertTrue(config.enable_oss_internal_endpoint_rewrite)
+
     def test_repetition_detection_config(self):
         """Test that repetition detection args bind to PyEnvConfigs."""
         sys.argv = [
@@ -1807,6 +2707,59 @@ class ServerArgsGrammarConfigTest(TestCase):
                     self._setup()
 
 
+class MaxGenerateBatchSizeArgumentsTest(TestCase):
+    """--max_generate_batch_size: scheduler-side decode running-batch cap.
+
+    The arg is a tri-state override (None = not provided) stored on
+    PyEnvConfigs; EngineConfig.create derives max_generate_batch_size from
+    concurrency_limit first, then applies the explicit override.
+    """
+
+    def _create_engine_config(self, args):
+        from rtp_llm.config.engine_config import EngineConfig
+        from rtp_llm.server.server_args import server_args
+
+        with patch.dict(os.environ, {}, clear=True):
+            configs = server_args.setup_args(args)
+        return configs, EngineConfig.create(configs)
+
+    def test_unspecified_value_keeps_concurrency_limit_derivation(self):
+        configs, engine_config = self._create_engine_config(
+            ["--concurrency_limit", "16"]
+        )
+        self.assertIsNone(configs.max_generate_batch_size_override)
+        self.assertEqual(engine_config.runtime_config.max_generate_batch_size, 16)
+
+    def test_explicit_cli_value_overrides_derivation(self):
+        configs, engine_config = self._create_engine_config(
+            ["--concurrency_limit", "32", "--max_generate_batch_size", "8"]
+        )
+        self.assertEqual(configs.max_generate_batch_size_override, 8)
+        self.assertEqual(engine_config.runtime_config.max_generate_batch_size, 8)
+
+    def test_explicit_env_value_overrides_derivation(self):
+        from rtp_llm.server.server_args import server_args
+
+        with patch.dict(
+            os.environ,
+            {"CONCURRENCY_LIMIT": "32", "MAX_GENERATE_BATCH_SIZE": "8"},
+            clear=True,
+        ):
+            configs = server_args.setup_args([])
+
+        self.assertEqual(configs.max_generate_batch_size_override, 8)
+
+    def test_non_positive_value_is_rejected(self):
+        from rtp_llm.config.engine_config import EngineConfig
+        from rtp_llm.server.server_args import server_args
+
+        with patch.dict(os.environ, {}, clear=True):
+            configs = server_args.setup_args(["--max_generate_batch_size", "0"])
+
+        with self.assertRaises(ValueError):
+            EngineConfig.create(configs)
+
+
 class GenerateArgsFromEnvTest(TestCase):
     def test_str2bool_environment_value_is_not_dropped(self):
         from rtp_llm.server.server_args.generate_args_from_env_clean import (
@@ -1818,15 +2771,310 @@ class GenerateArgsFromEnvTest(TestCase):
         with patch.dict(os.environ, {"ENABLE_CRC": "0"}, clear=True):
             value = read_env_value("ENABLE_CRC", True, str2bool)
         self.assertIs(value, False)
-        self.assertEqual(format_argument_pair("--enable_crc", value), ["--enable_crc", "0"])
+        self.assertEqual(
+            format_argument_pair("--enable_crc", value), ["--enable_crc", "0"]
+        )
 
     def test_invalid_str2bool_environment_value_is_rejected(self):
-        from rtp_llm.server.server_args.generate_args_from_env_clean import read_env_value
+        from rtp_llm.server.server_args.generate_args_from_env_clean import (
+            read_env_value,
+        )
         from rtp_llm.server.server_args.util import str2bool
 
         with patch.dict(os.environ, {"ENABLE_CRC": "not-a-bool"}, clear=True):
             with self.assertRaises(argparse.ArgumentTypeError):
                 read_env_value("ENABLE_CRC", True, str2bool)
+
+
+class BatchRecordArgsTest(TestCase):
+    ENV_BY_FIELD = {
+        "enable_batch_record": "RTP_LLM_ENABLE_BATCH_RECORD",
+        "record_queue_size": "RTP_LLM_RECORD_QUEUE_SIZE",
+        "record_decode_sample_rate": "RTP_LLM_RECORD_DECODE_SAMPLE_RATE",
+    }
+    DEFAULTS = {
+        "enable_batch_record": True,
+        "record_queue_size": 4096,
+        "record_decode_sample_rate": 0.1,
+    }
+    SAMPLES = {
+        "enable_batch_record": False,
+        "record_queue_size": 8192,
+        "record_decode_sample_rate": 0.25,
+    }
+
+    def parse_profile_config(self, args, env, use_sys_argv=False):
+        from rtp_llm.config.py_config_modules import HotHookConfig
+        from rtp_llm.ops import ProfilingDebugLoggingConfig
+        from rtp_llm.server.server_args.profile_debug_logging_group_args import (
+            init_profile_debug_logging_group_args,
+        )
+        from rtp_llm.server.server_args.server_args import EnvArgumentParser
+
+        config = ProfilingDebugLoggingConfig()
+        parser = EnvArgumentParser()
+        parser.set_root_config(config)
+        init_profile_debug_logging_group_args(parser, config, HotHookConfig())
+        argv = ["server", *args] if use_sys_argv else ["server"]
+        with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", argv):
+            parser.parse_args(None if use_sys_argv else args)
+        return config
+
+    def test_defaults(self):
+        for args in (None, []):
+            with self.subTest(args=args):
+                config = self.parse_profile_config(args, {})
+                for name, value in self.DEFAULTS.items():
+                    self.assertEqual(getattr(config, name), value, name)
+                # Byte budget removed: alog rotation (256MB x 160) is the cap.
+                self.assertFalse(hasattr(config, "record_total_bytes"))
+                # Decode follows enable_batch_record directly; only the
+                # sampling rate remains as a decode-side knob.
+                self.assertFalse(hasattr(config, "record_decode"))
+
+    def test_removed_record_total_bytes_is_rejected(self):
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            with self.assertRaises(SystemExit) as raised:
+                self.parse_profile_config(["--record_total_bytes", "1024"], {})
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(
+                "unrecognized arguments: --record_total_bytes", stderr.getvalue()
+            )
+
+    def test_env_values_applied(self):
+        env = {
+            self.ENV_BY_FIELD[name]: str(value) for name, value in self.SAMPLES.items()
+        }
+        for args in (None, []):
+            with self.subTest(args=args):
+                config = self.parse_profile_config(args, env)
+                for name, value in self.SAMPLES.items():
+                    self.assertEqual(getattr(config, name), value, name)
+
+    def test_cli_overrides_environment(self):
+        env = {
+            self.ENV_BY_FIELD[name]: str(not value if isinstance(value, bool) else 0)
+            for name, value in self.SAMPLES.items()
+        }
+        for equals in (False, True):
+            args = []
+            for name, value in self.SAMPLES.items():
+                flag = f"--{name}"
+                args.extend([f"{flag}={value}"] if equals else [flag, str(value)])
+            for use_sys_argv in (False, True):
+                with self.subTest(equals=equals, use_sys_argv=use_sys_argv):
+                    config = self.parse_profile_config(args, env, use_sys_argv)
+                    for name, value in self.SAMPLES.items():
+                        self.assertEqual(getattr(config, name), value, name)
+
+    def test_invalid_bool_rejected(self):
+        for env_name in ("RTP_LLM_ENABLE_BATCH_RECORD",):
+            with (
+                self.subTest(env_name=env_name),
+                patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            ):
+                with self.assertRaises(SystemExit) as raised:
+                    self.parse_profile_config([], {env_name: "not-a-bool"})
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("Boolean value expected", stderr.getvalue())
+
+    def test_invalid_sample_rate_rejected(self):
+        for bad in ("1.5", "-0.1", "2", "nan", "inf", "not-a-ratio"):
+            with (
+                self.subTest(bad=bad),
+                patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            ):
+                with self.assertRaises(SystemExit) as raised:
+                    self.parse_profile_config(
+                        [], {"RTP_LLM_RECORD_DECODE_SAMPLE_RATE": bad}
+                    )
+                self.assertEqual(raised.exception.code, 2)
+                stderr_text = stderr.getvalue()
+                self.assertIn(
+                    "record_decode_sample_rate",
+                    stderr_text,
+                    f"missing field name for {bad}: {stderr_text}",
+                )
+                self.assertTrue(
+                    "Value must be within [0.0, 1.0]" in stderr_text
+                    or "Float value expected" in stderr_text,
+                    f"missing range/float error for {bad}: {stderr_text}",
+                )
+
+    def test_sample_rate_boundary_values_accepted(self):
+        for good in ("0.0", "1.0", "0.5"):
+            with self.subTest(good=good):
+                config = self.parse_profile_config(
+                    [], {"RTP_LLM_RECORD_DECODE_SAMPLE_RATE": good}
+                )
+                self.assertEqual(config.record_decode_sample_rate, float(good))
+
+
+class CacheStoreArgumentsTest(TestCase):
+    def parse_config(self, args, env):
+        from rtp_llm.ops import CacheStoreConfig
+        from rtp_llm.server.server_args.cache_store_group_args import (
+            init_cache_store_group_args,
+        )
+        from rtp_llm.server.server_args.server_args import EnvArgumentParser
+
+        config = CacheStoreConfig()
+        parser = EnvArgumentParser()
+        parser.set_root_config(config)
+        init_cache_store_group_args(parser, config)
+        with patch.dict(os.environ, env, clear=True):
+            parser.parse_args(args)
+        return config
+
+    def test_retired_transfer_options_are_ignored_in_env(self):
+        config = self.parse_config(
+            [],
+            {
+                "CACHE_STORE_RDMA_TRANSFER_WAIT_TIMEOUT_MS": "invalid",
+                "P2P_KV_FORCE_RELEASE_TIMEOUT_MS": "invalid",
+            },
+        )
+        self.assertFalse(hasattr(config, "rdma_transfer_wait_timeout_ms"))
+        self.assertFalse(hasattr(config, "p2p_kv_force_release_timeout_ms"))
+        self.assertEqual(config.p2p_transfer_not_done_resource_hold_ms, 10000)
+        self.assertEqual(config.p2p_lease_query_timeout_ms, 500)
+
+
+class ResidentWeightsArgsTest(TestCase):
+    """--resident_weights_mode / --verify_resident_weights bind to the nested
+    ResidentWeightsConfig, not to LoadConfig itself."""
+
+    def parse_load_config(self, args, env):
+        from rtp_llm.config.py_config_modules import PyEnvConfigs
+        from rtp_llm.server.server_args.load_group_args import init_load_group_args
+        from rtp_llm.server.server_args.server_args import EnvArgumentParser
+
+        cfgs = PyEnvConfigs()
+        parser = EnvArgumentParser()
+        parser.set_root_config(cfgs)
+        init_load_group_args(parser, cfgs.load_config, cfgs.model_args)
+        with patch.dict(os.environ, env, clear=True):
+            parser.parse_args(args)
+        return cfgs.load_config
+
+    def test_defaults_keep_the_feature_off(self):
+        resident = self.parse_load_config([], {}).resident_weights_config
+        self.assertEqual(resident.mode, "none")
+        self.assertFalse(resident.enable)
+        self.assertFalse(resident.verify)
+        self.assertEqual(resident.role, "target")
+
+    def test_cli_sets_the_nested_fields(self):
+        for mode in ("dev", "prod"):
+            with self.subTest(mode=mode):
+                resident = self.parse_load_config(
+                    [
+                        "--resident_weights_mode",
+                        mode,
+                        "--verify_resident_weights",
+                        "true",
+                    ],
+                    {},
+                ).resident_weights_config
+                self.assertEqual(resident.mode, mode)
+                self.assertTrue(resident.enable)
+                self.assertTrue(resident.verify)
+
+    def test_env_sets_the_nested_fields(self):
+        resident = self.parse_load_config(
+            [],
+            {
+                "RESIDENT_WEIGHTS_MODE": "prod",
+                "VERIFY_RESIDENT_WEIGHTS": "true",
+            },
+        ).resident_weights_config
+        self.assertEqual(resident.mode, "prod")
+        self.assertTrue(resident.verify)
+
+    def test_an_unknown_mode_is_rejected(self):
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            with self.assertRaises(SystemExit):
+                self.parse_load_config(["--resident_weights_mode", "true"], {})
+            self.assertIn("--resident_weights_mode", stderr.getvalue())
+
+    def test_the_old_flag_names_are_gone(self):
+        """Retired names must fail, not resolve to an abbreviation of another flag.
+
+        This is why the verify switch is --verify_resident_weights: with a
+        --resident_weights_verify spelling, argparse accepts the retired
+        --resident_weights as its unambiguous prefix and silently turns verify on.
+        """
+        for flag in ("--resident_weights", "--enable_resident_weights"):
+            with self.subTest(flag=flag):
+                with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                    with self.assertRaises(SystemExit):
+                        self.parse_load_config([flag, "true"], {})
+                    self.assertIn(flag, stderr.getvalue())
+
+    def test_to_string_reports_every_field(self):
+        load_config = self.parse_load_config(["--resident_weights_mode", "dev"], {})
+        text = load_config.to_string()
+        self.assertIn("resident_weights_mode: dev", text)
+        self.assertIn("resident_weights_verify: False", text)
+        self.assertIn("resident_weights_role: target", text)
+
+    def test_with_role_leaves_the_original_alone(self):
+        resident = self.parse_load_config(
+            ["--resident_weights_mode", "dev"], {}
+        ).resident_weights_config
+        draft = resident.with_role("draft")
+        self.assertEqual(draft.role, "draft")
+        self.assertEqual(draft.mode, "dev")
+        self.assertEqual(resident.role, "target")
+
+    def test_idle_timers_and_host_reserve_defaults_and_validation(self):
+        dev = self.parse_load_config(
+            ["--resident_weights_mode", "dev"], {}
+        ).resident_weights_config
+        self.assertEqual(dev.store_timers(), (600.0, 3600.0))
+        self.assertEqual(dev.store_host_reserve(), (0.2, 0.0))
+
+        prod = self.parse_load_config(
+            ["--resident_weights_mode", "prod"], {}
+        ).resident_weights_config
+        self.assertEqual(prod.store_timers(), (-1.0, -1.0))
+
+        disabled = self.parse_load_config(
+            [],
+            {
+                "RESIDENT_WEIGHTS_MODE": "dev",
+                "RESIDENT_WEIGHTS_OFFLOAD_AFTER_S": "-1",
+                "RESIDENT_WEIGHTS_IDLE_TTL_S": "-1",
+                "RESIDENT_WEIGHTS_OFFLOAD_HOST_RESERVE_RATIO": "0.15",
+                "RESIDENT_WEIGHTS_OFFLOAD_HOST_RESERVE_MIN_GB": "32",
+            },
+        ).resident_weights_config
+        self.assertEqual(disabled.store_timers(), (-1.0, -1.0))
+        self.assertEqual(disabled.store_host_reserve(), (0.15, 32.0))
+
+        for bad in ("0", "-2"):
+            with self.subTest(bad=bad):
+                cfg = self.parse_load_config(
+                    [
+                        "--resident_weights_mode",
+                        "dev",
+                        "--resident_weights_offload_after_s",
+                        bad,
+                    ],
+                    {},
+                ).resident_weights_config
+                with self.assertRaises(ValueError):
+                    cfg.store_timers()
+        bad_ratio = self.parse_load_config(
+            ["--resident_weights_offload_host_reserve_ratio", "1.0"], {}
+        ).resident_weights_config
+        with self.assertRaises(ValueError):
+            bad_ratio.store_host_reserve()
+        bad_min_gb = self.parse_load_config(
+            ["--resident_weights_offload_host_reserve_min_gb", "-1"], {}
+        ).resident_weights_config
+        with self.assertRaises(ValueError):
+            bad_min_gb.store_host_reserve()
 
 
 if __name__ == "__main__":

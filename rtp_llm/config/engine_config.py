@@ -1,31 +1,30 @@
 import json
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
 import torch
 
+from rtp_llm.config.collective_config import CollectiveConfig
 from rtp_llm.config.kv_cache_config import KVCacheConfig
 from rtp_llm.config.py_config_modules import (
     MIN_WORKER_INFO_PORT_NUM,
     LoadConfig,
     PyEnvConfigs,
     ServerConfig,
+    resolve_max_generate_batch_size,
 )
 from rtp_llm.ops import (
     ArpcConfig,
     CacheStoreConfig,
     ConcurrencyConfig,
     DashScGrpcConfig,
-    DeviceResourceConfig,
-    FfnDisAggregateConfig,
     FMHAConfig,
     GrammarConfig,
     GrpcConfig,
     HWKernelConfig,
     MiscellaneousConfig,
-    ModelSpecificConfig,
     MoeConfig,
     NcclCommConfig,
     ParallelismConfig,
@@ -51,7 +50,7 @@ class EngineConfig:
     runtime_config: RuntimeConfig
     # C++ uses this for NCCL ip/ports
     nccl_comm_config: NcclCommConfig
-    # C++ reads rpc_server_port, embedding_rpc_server_port, http_port from this
+    # C++ reads rpc_server_port, embedding_rpc_server_port from this
     server_config: ServerConfig
 
     # Specialized configs from py_env_configs
@@ -61,9 +60,7 @@ class EngineConfig:
     kv_cache_config: KVCacheConfig
     profiling_debug_logging_config: ProfilingDebugLoggingConfig
     hw_kernel_config: HWKernelConfig
-    device_resource_config: DeviceResourceConfig
     moe_config: MoeConfig
-    model_specific_config: ModelSpecificConfig
     sp_config: SpeculativeExecutionConfig
     cache_store_config: CacheStoreConfig
     misc_config: MiscellaneousConfig
@@ -72,6 +69,7 @@ class EngineConfig:
     dash_sc_grpc_config: DashScGrpcConfig
     grammar_config: GrammarConfig
     load_config: LoadConfig
+    collective_config: CollectiveConfig = field(default_factory=CollectiveConfig)
 
     def to_string(self) -> str:
         """Return a formatted string representation of EngineConfig for debugging.
@@ -87,6 +85,9 @@ class EngineConfig:
         # Parallelism and runtime configs
         lines.append("\n[ParallelismConfig]")
         lines.append(self.parallelism_config.to_string())
+
+        lines.append("\n[CollectiveConfig]")
+        lines.append(self.collective_config.to_string())
 
         lines.append("\n[RuntimeConfig]")
         lines.append(self.runtime_config.to_string())
@@ -110,14 +111,8 @@ class EngineConfig:
         lines.append("\n[HWKernelConfig]")
         lines.append(self.hw_kernel_config.to_string())
 
-        lines.append("\n[DeviceResourceConfig]")
-        lines.append(self.device_resource_config.to_string())
-
         lines.append("\n[MoeConfig]")
         lines.append(self.moe_config.to_string())
-
-        lines.append("\n[ModelSpecificConfig]")
-        lines.append(self.model_specific_config.to_string())
 
         lines.append("\n[SpeculativeExecutionConfig]")
         lines.append(self.sp_config.to_string())
@@ -181,8 +176,6 @@ class EngineConfig:
         kv_cache_config = py_env_configs.kv_cache_config
         profiling_debug_logging_config = py_env_configs.profiling_debug_logging_config
         hw_kernel_config = py_env_configs.py_hw_kernel_config
-        device_resource_config = py_env_configs.device_resource_config
-        model_specific_config = py_env_configs.model_specific_config
         misc_config = py_env_configs.misc_config.misc_config
         moe_config = py_env_configs.moe_config
         sp_config = py_env_configs.sp_config
@@ -192,6 +185,13 @@ class EngineConfig:
         dash_sc_grpc_config = py_env_configs.dash_sc_grpc_config
         grammar_config = py_env_configs.grammar_config
         load_config = py_env_configs.load_config
+
+        collective_config = CollectiveConfig(
+            all_reduce_backend=py_env_configs.all_reduce_backend,
+            large_prefill=py_env_configs.all_reduce_large_prefill,
+        )
+        # Also validate single-rank servers, which do not initialize Torch groups.
+        collective_config.validate_topology(parallelism_config)
 
         derive_grammar_compile_threads(grammar_config, parallelism_config)
 
@@ -231,9 +231,7 @@ class EngineConfig:
             kv_cache_config=kv_cache_config,
             profiling_debug_logging_config=profiling_debug_logging_config,
             hw_kernel_config=hw_kernel_config,
-            device_resource_config=device_resource_config,
             moe_config=moe_config,
-            model_specific_config=model_specific_config,
             sp_config=sp_config,
             cache_store_config=cache_store_config,
             misc_config=misc_config,
@@ -242,9 +240,19 @@ class EngineConfig:
             dash_sc_grpc_config=dash_sc_grpc_config,
             grammar_config=grammar_config,
             load_config=load_config,
+            collective_config=collective_config,
         )
 
-        runtime_config.max_generate_batch_size = concurrency_config.concurrency_limit
+        # Legacy default: the decode running-batch cap follows concurrency_limit.
+        # An explicit --max_generate_batch_size overrides it as a scheduler-side
+        # cap: excess streams queue in the scheduler instead of being rejected
+        # at the HTTP frontend. The resolution helper is shared with
+        # setup_and_configure_server so the DeepEP ll_num_max_token derived
+        # there stays identical to this value: DeepepWrapperConfig.equal
+        # compares both derivations and would fail at startup on any drift.
+        runtime_config.max_generate_batch_size = resolve_max_generate_batch_size(
+            py_env_configs
+        )
 
         # Setup PD separation config
         setup_pd_sep_config(
@@ -263,9 +271,18 @@ class EngineConfig:
 
 
 def update_worker_addrs(
-    runtime_config: RuntimeConfig, parallelism_config: ParallelismConfig, world_info
+    runtime_config: RuntimeConfig,
+    parallelism_config: ParallelismConfig,
+    world_info,
+    role_type: RoleType = RoleType.PDFUSION,
 ) -> None:
-    """Update worker addresses in runtime_config based on gang info."""
+    """Update worker addresses in runtime_config based on gang info.
+
+    PD workers publish `ip:p2p_transfer_port:grpc_port`. Other roles keep the
+    CacheStore address format. The P2P transfer port uses the reserved slot
+    `cache_store_listen_port + 1` and is validated before publishing.
+    """
+    p2p_enabled = role_type in (RoleType.PREFILL, RoleType.DECODE)
     if world_info is None:
         # For standalone mode, skip worker address updates
         logging.warning(
@@ -274,8 +291,26 @@ def update_worker_addrs(
         return
     worker_addrs = []
     worker_grpc_addrs = []
+    p2p_transfer_ports_by_ip = {}
     local_rank = parallelism_config.local_rank
-    for member in world_info.members:
+    # P2P rank0 builds CP-local plans by worker_grpc_addrs index. Canonicalize
+    # the address lists so index order is the world-rank order regardless of
+    # gang discovery/refresh ordering.
+    for member in sorted(world_info.members, key=lambda item: item.world_rank):
+        p2p_transfer_port = (
+            member.cache_store_listen_port + 1
+            if member.cache_store_listen_port > 0
+            else member.cache_store_listen_port
+        )
+        if p2p_enabled:
+            _validate_p2p_transfer_port(member, p2p_transfer_port)
+            p2p_transfer_ports = p2p_transfer_ports_by_ip.setdefault(member.ip, set())
+            if p2p_transfer_port in p2p_transfer_ports:
+                raise ValueError(
+                    f"duplicate p2p_transfer_port={p2p_transfer_port} on ip={member.ip}"
+                )
+            p2p_transfer_ports.add(p2p_transfer_port)
+        p2p_worker_addr = f"{member.ip}:{p2p_transfer_port}:{member.rpc_server_port}"
         if (
             int(
                 (member.world_rank / parallelism_config.tp_size)
@@ -283,17 +318,61 @@ def update_worker_addrs(
             )
             == parallelism_config.dp_rank
         ):
-            worker_addrs.append(
-                f"{member.ip}:{member.cache_store_listen_port}:{member.cache_store_rdma_listen_port}"
+            worker_addr = (
+                p2p_worker_addr
+                if p2p_enabled
+                else (
+                    f"{member.ip}:{member.cache_store_listen_port}:"
+                    f"{member.cache_store_rdma_listen_port}"
+                )
             )
+            worker_addrs.append(worker_addr)
             worker_grpc_addrs.append(f"{member.ip}:{member.rpc_server_port}")
             logging.info(
                 f"append member for pd sep "
-                f"{member.ip}:{member.rpc_server_port}, {member.cache_store_listen_port}, "
-                f"{member.cache_store_rdma_listen_port} to local rank {local_rank}, world rank {member.world_rank}"
+                f"{member.ip}:{member.rpc_server_port}, worker_addr={worker_addr}, "
+                f"p2p_transfer_port={p2p_transfer_port}, cache_store_port={member.cache_store_listen_port}, "
+                f"cache_store_rdma_port={member.cache_store_rdma_listen_port} "
+                f"to local rank {local_rank}, world rank {member.world_rank}"
             )
     runtime_config.worker_grpc_addrs = worker_grpc_addrs
     runtime_config.worker_addrs = worker_addrs
+
+
+def _valid_tcp_port(port: int) -> bool:
+    return 1 <= port <= 65535
+
+
+def _validate_p2p_transfer_port(member, p2p_transfer_port: int) -> None:
+    if not _valid_tcp_port(p2p_transfer_port):
+        raise ValueError(
+            f"invalid p2p_transfer_port={p2p_transfer_port} for member {member}"
+        )
+
+    reserved_start = getattr(member, "server_port", None)
+    worker_info_port_num = getattr(member, "_worker_info_port_num", 0)
+    if reserved_start is not None and worker_info_port_num > 0:
+        reserved_end = reserved_start + worker_info_port_num
+        if not reserved_start <= p2p_transfer_port < reserved_end:
+            raise ValueError(
+                f"p2p_transfer_port={p2p_transfer_port} for member {member} "
+                f"is outside worker reserved port block [{reserved_start}, {reserved_end})"
+            )
+
+    occupied_ports = {
+        "server_port": getattr(member, "server_port", None),
+        "rpc_server_port": getattr(member, "rpc_server_port", None),
+        "cache_store_listen_port": getattr(member, "cache_store_listen_port", None),
+        "cache_store_rdma_listen_port": getattr(
+            member, "cache_store_rdma_listen_port", None
+        ),
+    }
+    for port_name, port in occupied_ports.items():
+        if port is not None and port > 0 and port == p2p_transfer_port:
+            raise ValueError(
+                f"p2p_transfer_port={p2p_transfer_port} for member {member} "
+                f"conflicts with {port_name}"
+            )
 
 
 def setup_pd_sep_config(
@@ -315,9 +394,9 @@ def setup_pd_sep_config(
     pd_sep_config.remote_rpc_server_port = distribute_config.remote_rpc_server_port
     pd_sep_config.worker_port_offset = server_config.worker_info_port_num
 
-    # Override with values from other sources
-    if pd_sep_config.role_type in [RoleType.PREFILL, RoleType.DECODE]:
+    if pd_sep_config.role_type in (RoleType.PREFILL, RoleType.DECODE):
         pd_sep_config.cache_store_rdma_mode = cache_store_config.cache_store_rdma_mode
+
 
 
 GRAMMAR_MIN_COMPILE_THREADS = 8

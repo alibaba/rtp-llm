@@ -6,11 +6,19 @@ py_test(
 )
 
 py_test(
+    name = "kernel_tuning_group_args_test",
+    srcs = ["kernel_tuning_group_args_test.py"],
+    data = ["//rtp_llm:sdk"],
+    deps = ["//rtp_llm:testlib"],
+)
+
+py_test(
     name = "server_config_setup_test",
     srcs = [
         "server_config_setup_test.py",
     ],
     data = [
+        "//:th_transformer_config",
         "//rtp_llm:ops/libth_transformer_config.pyi",
         "//rtp_llm:sdk",
         "//rtp_llm/test/model_test/fake_test/testdata",
@@ -20,6 +28,19 @@ py_test(
     ],
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
+)
+
+py_test(
+    name = "layer_partition_test",
+    srcs = ["layer_partition_test.py"],
+    deps = ["//rtp_llm:config"],
+)
+
+py_test(
+    name = "parallelism_config_pickle_test",
+    srcs = ["parallelism_config_pickle_test.py"],
+    data = ["//:th_transformer_config"],
+    deps = ["//rtp_llm:config_ops"],
 )
 
 py_library(
@@ -102,4 +123,11 @@ py_test(
     deps = [
         "//rtp_llm:config_ops",
     ],
+)
+
+py_test(
+    name = "moe_config_pickle_test",
+    srcs = ["moe_config_pickle_test.py"],
+    data = ["//:th_transformer_config"],
+    deps = ["//rtp_llm:ops"],
 )

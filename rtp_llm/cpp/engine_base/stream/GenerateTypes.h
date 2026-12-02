@@ -1,6 +1,7 @@
 #pragma once
 #include "rtp_llm/cpp/multimodal_processor/V41Input.h"
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -43,6 +44,9 @@ public:
     }
 
     std::map<int, int> multimodalLengths() const {
+        if (handoff_multimodal_lengths.has_value()) {
+            return *handoff_multimodal_lengths;
+        }
         std::map<int, int> lengths;
         if (v41_inputs && multimodal_features) {
             for (const auto& feature : *multimodal_features) {
@@ -95,6 +99,7 @@ public:
     bool                            need_release_resource = true;
     bool                            fake_query            = false;
     // For multi-modality models
+    std::optional<std::map<int, int>> handoff_multimodal_lengths;
     std::optional<std::vector<MultimodalInput>> multimodal_inputs;
     std::shared_ptr<const V41RequestInputs>     v41_inputs;
     std::optional<std::vector<torch::Tensor>>   multimodal_features;
@@ -111,6 +116,8 @@ public:
     // Auto-TPM QoS priority (task40): 30/40/50/60/70; 0 = not set. TPS metrics
     // tagging only — never used for engine-side scheduling decisions.
     int32_t priority = 0;
+    int64_t request_deadline_ms = 0;  // Local P2P deadline.
+    bool    request_deadline_is_handoff_only = false;
 
     // Selected position in input_ids; -1 means no custom output.
     int custom_output_token_position = -1;
@@ -130,6 +137,7 @@ struct AuxInfo {
     int32_t                      input_len                = 0;
     int32_t                      total_reuse_len          = 0;
     int32_t                      reuse_len                = 0;
+    int32_t                      writeback_first_use_len  = 0;
     int32_t                      prefix_len               = 0;
     int32_t                      output_len               = 0;
     int32_t                      step_output_len          = 0;
@@ -181,12 +189,44 @@ public:
     std::optional<PromptLogitsOutput> prompt_logits;
     // Output of the deployment-registered post-layers CustomHandler.
     std::optional<torch::Tensor> custom_output;
+    int32_t                      logprobs_offset = 0;
+    int32_t                      logprobs_count  = 0;
+    std::optional<torch::Tensor> token_logprobs;
+    std::optional<torch::Tensor> top_logprob_token_ids;
+    std::optional<torch::Tensor> top_logprobs;
+};
+
+// Immutable, self-contained terminal result for the tokens/scores-only path.
+// Owns compact CPU storage, never a stream, KV resource, or mutable token history.
+// Published through the stream queue after all device copies have completed.
+struct BatchedGenerateOutput {
+    torch::Tensor output_ids;     // [beam, 1, output_length], contiguous CPU int32
+    torch::Tensor cum_log_probs;  // optional, CPU float32, original per-beam shape
+    AuxInfo       aux_info;       // common metadata captured at publication
 };
 
 class GenerateOutputs {
 public:
     std::vector<GenerateOutput> generate_outputs;
-    int64_t                     request_id;
+    int64_t                     request_id{0};
+    // Only nextOutputForRpc() may return the compact representation. nextOutput()
+    // continues to return the existing per-beam representation to other consumers.
+    std::shared_ptr<const BatchedGenerateOutput> batched_output;
+    bool                                         frontend_metric_only = false;
+    // Internal queue boundary, never serialized or exposed in public AuxInfo.
+    bool                                     frontend_metrics_terminal = false;
+    std::vector<std::pair<uint64_t, double>> frontend_sp_tpot_samples;
+    std::optional<int64_t>                   frontend_input_len;
+    std::optional<int64_t>                   frontend_output_len;
+    std::optional<int64_t>                   frontend_context_token_num;
+    std::optional<int64_t>                   frontend_context_token_num_with_cache;
+    std::optional<int64_t>                   frontend_context_execute_time_us;
+    std::optional<int64_t>                   frontend_context_execute_time_with_cache_us;
+    std::optional<int64_t>                   frontend_generate_token_num;
+    std::optional<int64_t>                   frontend_generate_execute_time_us;
+    std::optional<int64_t>                   frontend_speculative_verify_rounds;
+    std::optional<int64_t>                   frontend_speculative_accepted_token_num;
+    std::optional<int64_t>                   frontend_speculative_proposed_draft_tokens;
 };
 
 enum class StreamState {
@@ -222,8 +262,8 @@ public:
         CanRun             = 1 << 1,  // 调度器允许运行
         GenerateDone       = 1 << 2,  // 本地生成完成（RUNNING -> FINISHED）
         Error              = 1 << 3,  // 出错，任何状态 -> FINISHED
-        NeedRemoteGenerate = 1 << 4,  // 需要远程生成
-        CachePrepared      = 1 << 5,  // KV allocation/cache load completed by the enqueue-time worker
+        PrefillHandoffReady = 1 << 4,  // Prefill output is ready for Decode handoff
+        CachePrepared = 1 << 5,  // KV allocation/cache load completed by the enqueue-time worker
     };
 
     void append(EventType event) {

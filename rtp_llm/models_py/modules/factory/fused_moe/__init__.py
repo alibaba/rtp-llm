@@ -85,11 +85,15 @@ else:
         CudaFp8PerTensorNoDPStrategy,
         CudaGroupedFp4Strategy,
         CudaLocalLoopStrategy,
+        CudaMegaMoeFp8SEStrategy,
+        CudaMegaMoeFp8Strategy,
+        CudaMegaMoeFusedStrategy,
         CudaMegaMoeSEStrategy,
         CudaMegaMoeStrategy,
         CudaNoQuantCppStrategy,
         CudaNoQuantDpNormalStrategy,
         CudaNoQuantEpLowLatencyStrategy,
+        CudaNvfp4MarlinStrategy,
         CudaW4a8Int4PerChannelEpLowLatencyStrategy,
         CudaW4a8Int4PerChannelEpNormalStrategy,
         CudaW4a8Int4PerChannelNoDPStrategy,
@@ -100,6 +104,9 @@ else:
     # FP8/FP4 EP models. ``mega_moe`` remains an explicit rollback path.
     registry.register(CudaMegaMoeSEStrategy())
     registry.register(CudaMegaMoeStrategy())
+    registry.register(CudaMegaMoeFp8Strategy())
+    registry.register(CudaMegaMoeFp8SEStrategy())
+    registry.register(CudaMegaMoeFusedStrategy())
     registry.register(CudaGroupedFp4Strategy())
     registry.register(CudaLocalLoopStrategy())
     registry.register(CudaFp8PerTensorEpLowLatencyStrategy())
@@ -118,17 +125,21 @@ else:
     registry.register(CudaW4a8Int4PerChannelEpLowLatencyStrategy())
     registry.register(CudaW4a8Int4PerChannelEpNormalStrategy())
     registry.register(CudaW4a8Int4PerChannelNoDPStrategy())
-    # Only register FP4 strategies on SM_100+ (and only if CUDA GPU is available)
+    if torch.cuda.is_available() and is_cuda() and get_sm()[0] in (9, 12):
+        registry.register(CudaNvfp4MarlinStrategy())
+    # Hardware-native FP4 strategies require SM100+.
     if torch.cuda.is_available() and is_cuda() and get_sm()[0] >= 10:
         from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.strategy import (
             CudaFp4EpLowLatencyStrategy,
             CudaFp4EpNormalStrategy,
             CudaFp4NoDPStrategy,
+            CudaNvfp4CutlassStrategy,
         )
 
         registry.register(CudaFp4EpLowLatencyStrategy())
         registry.register(CudaFp4EpNormalStrategy())
         registry.register(CudaFp4NoDPStrategy())
+        registry.register(CudaNvfp4CutlassStrategy())
     FusedMoeFactory.set_registry(registry)
 
 # Out-of-tree backends registered a hook before this module existed. Runs for

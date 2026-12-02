@@ -11,6 +11,9 @@
 #include "rtp_llm/cpp/multimodal_processor/MultimodalTokenUtils.h"
 #include "rtp_llm/cpp/pybind/PyUtils.h"
 #include "rtp_llm/cpp/multimodal_processor/MultimodalProcessor.h"
+#if USING_CUDA
+#include <c10/cuda/CUDAStream.h>
+#endif
 
 namespace py = pybind11;
 
@@ -26,10 +29,16 @@ ErrorInfo pinMultimodalTensors(std::vector<torch::Tensor>& tensors, const char* 
                 continue;
             }
             if (tensor.is_cuda()) {
-                auto options =
-                    torch::TensorOptions().dtype(tensor.scalar_type()).device(torch::kCPU).pinned_memory(true);
-                // Downstream TP serialization can read the host tensor immediately.
-                tensor = tensor.to(options, /*non_blocking=*/false);
+                const auto memory_format = tensor.is_non_overlapping_and_dense() ? torch::MemoryFormat::Preserve :
+                                                                                  torch::MemoryFormat::Contiguous;
+                // ATen's nonblocking CUDA-to-CPU copy selects pinned storage.
+                // Wait before publishing it to host readers, including hashes.
+                auto cpu = tensor.to(torch::TensorOptions().device(torch::kCPU),
+                                     /*non_blocking=*/true,
+                                     /*copy=*/false,
+                                     memory_format);
+                c10::cuda::getCurrentCUDAStream(tensor.get_device()).synchronize();
+                tensor = std::move(cpu);
             } else {
                 tensor = tensor.pin_memory();
             }
@@ -238,6 +247,9 @@ MultimodalProcessor::useExpandedTokenLayout(const GenerateInput&                
             hashes_changed = true;
         }
         verified_hashes.push_back(std::move(hashes));
+    }
+    if (hashes_changed && input.generate_config && input.generate_config->pd_separation) {
+        return ErrorInfo(ErrorCode::MM_PROCESS_ERROR, "Prefill ViT feature hashes differ from the PD handoff tokens");
     }
     // Recomputed embeddings can differ after cache eviction. Preserve all text
     // and offsets, but make actual KV-cache keys describe the fetched values.

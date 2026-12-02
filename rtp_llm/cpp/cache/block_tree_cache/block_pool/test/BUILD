@@ -26,7 +26,6 @@ pool_test_deps = [
     "//rtp_llm/cpp/cache/test:cache_config_test_utils",
     "//rtp_llm/cpp/config:config_modules",
     "//rtp_llm/cpp/config:model_config",
-    "//rtp_llm/cpp/config:static_config",
     "//rtp_llm/cpp/utils:core_utils",
     "@com_google_googletest//:gtest",
     "@com_google_googletest//:gtest_main",
@@ -60,6 +59,18 @@ cc_test(
     deps = pool_test_deps,
     env = {},
     tags = ["L20_CU13"],
+)
+
+cc_test(
+    name = "disk_io_executor_test",
+    srcs = ["DiskIOExecutorTest.cc"],
+    copts = copts(),
+    env = {"GPU_COUNT": "0"},
+    deps = [
+        "//rtp_llm/cpp/cache/block_tree_cache:disk_io_executor",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
 )
 
 cc_test(

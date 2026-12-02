@@ -38,25 +38,29 @@ struct CudaGraphState {
 };
 
 struct GraphParams {
-    bool             enable_cuda_graph                  = false;
-    bool             enable_cuda_graph_debug_mode       = false;
-    bool             is_prefill_cuda_graph_mode         = false;
-    bool             is_target_verify                   = false;
-    CudaGraphRole    role                               = CudaGraphRole::AUTO;
-    int              max_seq_len                        = 0;
-    int              num_tokens_per_bs      = 1;  // Number of tokens per batch (1 for decode, max_seq_len for prefill)
-    size_t           max_context_batch_size = 128;
-    std::size_t      hidden_size            = 0;
-    c10::ScalarType  model_data_type        = c10::ScalarType::Float;
+    bool          enable_cuda_graph            = false;
+    bool          enable_cuda_graph_debug_mode = false;
+    bool          is_prefill_cuda_graph_mode   = false;
+    bool          is_target_verify             = false;
+    CudaGraphRole role                         = CudaGraphRole::AUTO;
+    int           max_seq_len                  = 0;
+    // Generation prefill may capture a longer discarded scratch sequence.
+    // Zero keeps the existing per-request bound equal to max_seq_len.
+    int    request_max_seq_len    = 0;
+    int    num_tokens_per_bs      = 1;  // Number of tokens per batch (1 for decode, max_seq_len for prefill)
+    size_t max_context_batch_size = 128;
+    std::size_t      hidden_size           = 0;
+    c10::ScalarType  model_data_type       = c10::ScalarType::Float;
     std::vector<int> prefill_capture_seq_lens;
     std::vector<int> decode_capture_batch_sizes;
-    int64_t          hc_mult                                    = 1;
     int              generation_prefill_cuda_graph_max_requests = 0;
     int              generation_prefill_cuda_graph_pad_token_id = 0;
     // Golden cache-group identity for CUDA graph capture/replay. A one-group
     // topology keeps the direct AttentionInputs fast path; multiple groups
     // require an exact tag -> AttentionInputs mapping at replay time.
     std::vector<std::string> kv_cache_group_tags;
+    // Physical cache-group count for target LINEAR replay metadata.
+    int linear_replay_group_count = 0;
     // Final kernel block-table width, in kernel block IDs per row. Callers
     // compute it from model topology and actual reserve/fake bounds before
     // constructing the graph; this struct never re-derives page geometry.
@@ -74,7 +78,6 @@ struct GraphParams {
     // setting them after capture leaves the graph bound to undefined tensors.
     torch::Tensor position_encoding;
     torch::Tensor token_type_embedding;
-
 };
 
 class GraphBase {

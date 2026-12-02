@@ -42,8 +42,10 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+/**
+ * Checks Decode preemption claims and cancellation evidence before victim capacity is committed.
+ */
 class DecodePreemptionCoordinatorTest {
-
     @Test
     void commitsOnlyAfterEveryExactVictimIsTerminal() throws Exception {
         Fixture fixture = fixture();
@@ -89,8 +91,16 @@ class DecodePreemptionCoordinatorTest {
         secondTerminal.complete(new VictimTerminal("12"));
 
         assertTrue(result.get(1, TimeUnit.SECONDS).committed());
-        verify(cancelChannel).cancel(eq(new CancelTarget("10.0.0.1", 9090)), eq("11"), anyLong());
-        verify(cancelChannel).cancel(eq(new CancelTarget("10.0.0.1", 9090)), eq("12"), anyLong());
+        verify(cancelChannel)
+                .cancel(
+                        eq(new CancelTarget("10.0.0.2", 9091, "10.0.0.1:9090")),
+                        eq("11"),
+                        anyLong());
+        verify(cancelChannel)
+                .cancel(
+                        eq(new CancelTarget("10.0.0.2", 9091, "10.0.0.1:9090")),
+                        eq("12"),
+                        anyLong());
         verify(endpoint).finishPreemption(1L, DecodeEndpoint.PreemptionDecision.COMMIT);
         verify(endpoint, never())
                 .finishPreemption(anyLong(), eq(DecodeEndpoint.PreemptionDecision.ABORT));
@@ -206,13 +216,6 @@ class DecodePreemptionCoordinatorTest {
                     .reportPreemptionTargetInvalid(returnInstructions ? "return" : "rpc", reason);
             verifyNoMoreInteractions(fixture.reporter());
         }
-    }
-
-    private static Stream<Arguments> beginResults() {
-        return Stream.of(DecodeEndpoint.PreemptionBeginResult.values())
-                .flatMap(
-                        result ->
-                                Stream.of(Arguments.of(true, result), Arguments.of(false, result)));
     }
 
     @ParameterizedTest
@@ -336,6 +339,13 @@ class DecodePreemptionCoordinatorTest {
         verifyNoInteractions(fixture.reporter());
     }
 
+    private static Stream<Arguments> beginResults() {
+        return Stream.of(DecodeEndpoint.PreemptionBeginResult.values())
+                .flatMap(
+                        result ->
+                                Stream.of(Arguments.of(true, result), Arguments.of(false, result)));
+    }
+
     private static DecodePreemptionCoordinator.PreemptionCommand command(
             DecodeEndpoint endpoint, List<DecodeRequestView> victims) {
         return new DecodePreemptionCoordinator.PreemptionCommand(
@@ -394,12 +404,9 @@ class DecodePreemptionCoordinatorTest {
         when(endpoint.finishPreemption(anyLong(), eq(DecodeEndpoint.PreemptionDecision.COMMIT)))
                 .thenReturn(true);
         when(requests.findCancelTarget(anyString(), anyLong()))
-                .thenReturn(Optional.of(new CancelTarget("10.0.0.1", 9090)));
+                .thenReturn(Optional.of(new CancelTarget("10.0.0.2", 9091, "10.0.0.1:9090")));
         return new Fixture(requests, endpoint, mock(RequestSchedulerReporter.class));
     }
-
-    private record Fixture(
-            RequestRegistry requests, DecodeEndpoint endpoint, RequestSchedulerReporter reporter) {}
 
     private static PreemptionRegistration claim(
             long requestId, CompletableFuture<VictimTerminal> terminal) {
@@ -423,4 +430,7 @@ class DecodePreemptionCoordinatorTest {
                 false,
                 false);
     }
+
+    private record Fixture(
+            RequestRegistry requests, DecodeEndpoint endpoint, RequestSchedulerReporter reporter) {}
 }

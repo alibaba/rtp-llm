@@ -27,6 +27,7 @@ from typing import (
     Iterable,
     Optional,
     Protocol,
+    Sequence,
 )
 from urllib.parse import urlsplit
 
@@ -100,6 +101,7 @@ from rtp_llm.dash_sc.inference.grammar_validator import (
 )
 from rtp_llm.dash_sc.proto import predict_v2_pb2, predict_v2_pb2_grpc
 from rtp_llm.dash_sc.repetition_monitor import RequestRepetitionMonitorConfig
+from rtp_llm.frontend.frontend_request_metrics import FrontendRequestMetrics
 from rtp_llm.frontend.request_id_generator import generate_request_id
 from rtp_llm.metrics import AccMetrics, kmonitor
 from rtp_llm.server.request_headers import (
@@ -113,6 +115,7 @@ from rtp_llm.telemetry.tracing import (
     select_valid_server_trace_carrier,
 )
 from rtp_llm.utils.base_model_datatypes import (
+    FrontendMetricFrame,
     GenerateInput,
     GenerateOutputs,
     RequestInfo,
@@ -364,7 +367,7 @@ def _parse_valid_qos_level(value: Any) -> Optional[int]:
 
 
 def _request_qos_level(
-    request_controls: DashScRequestControls,
+    request_controls: Optional[DashScRequestControls],
     invocation_metadata: Optional[Any],
 ) -> Optional[int]:
     """Return valid metadata QoS, otherwise valid parsed request-header QoS."""
@@ -374,6 +377,8 @@ def _request_qos_level(
     metadata_qos = _parse_valid_qos_level(metadata_value)
     if metadata_qos is not None:
         return metadata_qos
+    if request_controls is None:
+        return None
     request_headers = {
         str(key).lower(): value
         for key, value in request_controls.request_headers.items()
@@ -522,16 +527,23 @@ def _uses_dash_sc_empty_think_phase2(model_type: Optional[str]) -> bool:
 
 
 def _matched_echo_prefix_ids(
-    input_ids_list: list[int], echo_prefix_ids: Optional[list[int]]
+    input_ids_list: Sequence[int], echo_prefix_ids: Optional[Sequence[int]]
 ) -> list[int]:
     """Return the exact think-BOS ids already present at the input tail."""
     prefix_ids = list(echo_prefix_ids) if echo_prefix_ids else []
     if not prefix_ids:
         return []
-    if input_ids_list[-len(prefix_ids) :] == prefix_ids:
+    if len(input_ids_list) >= len(prefix_ids) and all(
+        input_ids_list[len(input_ids_list) - len(prefix_ids) + index] == token_id
+        for index, token_id in enumerate(prefix_ids)
+    ):
         return prefix_ids
     # Some tokenizers collapse the think-BOS prefix to its first token.
-    if len(prefix_ids) > 1 and input_ids_list[-1:] == prefix_ids[:1]:
+    if (
+        len(prefix_ids) > 1
+        and len(input_ids_list) > 0
+        and input_ids_list[-1] == prefix_ids[0]
+    ):
         return prefix_ids[:1]
     return []
 
@@ -540,6 +552,8 @@ def _dash_sc_reasoning_format(
     generate_env_config: GenerateEnvConfig,
     *,
     prompt_end_with_think: bool,
+    think_runtime: Optional[_ThinkRuntime] = None,
+    tokenizer: BaseTokenizer | None = None,
 ) -> ReasoningFormat:
     """Build the Dash-SC-local reasoning grammar envelope.
 
@@ -547,7 +561,19 @@ def _dash_sc_reasoning_format(
     grammar must generate the think begin tag. The OpenAI path makes the same
     decision after rendering its prompt.
     """
-    base_format = ReasoningFormat.from_generate_env_config(generate_env_config)
+    base_format = (
+        think_runtime.base_reasoning_format
+        if think_runtime is not None and think_runtime.base_reasoning_format is not None
+        else ReasoningFormat.from_generate_env_config(
+            generate_env_config,
+            end_think_token_ids=(
+                think_runtime.eos_tokens
+                if think_runtime is not None and think_runtime.eos_tokens
+                else None
+            ),
+            tokenizer=_hf_tokenizer(tokenizer),
+        )
+    )
     tag_begin = ""
     if not prompt_end_with_think:
         tag_begin = _decode_env_tag(generate_env_config.think_start_tag)
@@ -592,6 +618,9 @@ class _ThinkRuntime:
                              ``stop_token_id`` response param
       ``max_token_id``       ``len(tokenizer) - 1``; written to dashllm
                              ``max_token_id`` response param
+      ``base_reasoning_format`` pre-resolved ``ReasoningFormat`` end-tag syntax
+                             so per-request grammar construction avoids repeated
+                             ``tokenizer.encode`` lookups.
     """
 
     bos_tokens: tuple[int, ...] = ()
@@ -602,6 +631,7 @@ class _ThinkRuntime:
     phase2_enabled: bool = False
     eos_token_id: Optional[int] = None
     max_token_id: Optional[int] = None
+    base_reasoning_format: Optional[ReasoningFormat] = None
 
 
 def build_think_runtime(
@@ -652,6 +682,16 @@ def build_think_runtime(
     )
     close_token_id = int(eos_tokens[0]) if eos_tokens else None
     phase2_enabled = _uses_dash_sc_empty_think_phase2(model_type) and bool(empty_tokens)
+    base_reasoning_format: Optional[ReasoningFormat] = None
+    if (
+        getattr(generate_env_config, "think_end_token_id", -1) not in (None, -1)
+        or getattr(generate_env_config, "think_end_tag", None) is not None
+    ):
+        base_reasoning_format = ReasoningFormat.from_generate_env_config(
+            generate_env_config,
+            end_think_token_ids=eos_tokens or None,
+            tokenizer=_hf_tokenizer(tokenizer),
+        )
     return _ThinkRuntime(
         bos_tokens=bos_tokens,
         eos_tokens=eos_tokens,
@@ -661,6 +701,7 @@ def build_think_runtime(
         phase2_enabled=phase2_enabled,
         eos_token_id=eos_tid,
         max_token_id=max_tid,
+        base_reasoning_format=base_reasoning_format,
     )
 
 
@@ -823,6 +864,8 @@ def _make_generate_input(
     mm_inputs: Optional[list] = None,
     input_ids_tensor: Optional[torch.Tensor] = None,
     v41_inputs=None,
+    frontend_metric_tags: Optional[dict[str, str]] = None,
+    frontend_metric_observer: Optional[Callable[[Any, int], None]] = None,
 ) -> GenerateInput:
     headers = dict(request_headers or {})
     headers.update(_headers_from_invocation_metadata(invocation_metadata))
@@ -835,13 +878,21 @@ def _make_generate_input(
         if input_ids_tensor is not None
         else torch.tensor(input_ids_list, dtype=torch.int)
     )
+    backend_generate_config = generate_config
+    if frontend_metric_observer is not None:
+        backend_generate_config = generate_config.model_copy(
+            update={"frontend_metric_streaming": True, "aux_info": True},
+            deep=True,
+        )
     return GenerateInput(
         request_id=request_id,
         token_ids=token_ids,
         v41_inputs=v41_inputs,
         mm_inputs=list(mm_inputs) if mm_inputs else [],
-        generate_config=generate_config,
+        generate_config=backend_generate_config,
         headers=headers,
+        frontend_metric_tags=dict(frontend_metric_tags or {}),
+        frontend_metric_observer=frontend_metric_observer,
         request_info=RequestInfo(
             trace_id=trace_id,
             request_id=extract_correlation_request_id(headers) or trace_id,
@@ -850,11 +901,39 @@ def _make_generate_input(
     )
 
 
-async def _close_async_stream_if_possible(stream: object, tag: str) -> None:
-    try:
-        close = stream.aclose
-    except AttributeError:
-        return
+def _make_frontend_metric_observer(
+    metric_state: Any,
+    generate_config: GenerateConfig,
+    unit_id: int,
+    access_record: Optional[GrpcAccessRecord] = None,
+) -> Optional[Callable[[Any, int], None]]:
+    if metric_state is None or not metric_state.enabled:
+        return None
+    context_batch_size = (
+        1
+        if generate_config.has_num_beams()
+        else max(int(generate_config.num_return_sequences), 1)
+    )
+
+    def observe(output: Any, attempt: int) -> None:
+        if access_record is not None:
+            access_record.record_frontend_backend_output(
+                output, phase=f"phase{unit_id + 1}"
+            )
+        metric_state.observe_tps(
+            FrontendMetricFrame.from_output(
+                output,
+                attempt=attempt,
+                context_batch_size=context_batch_size,
+                unit_id=unit_id,
+            )
+        )
+
+    return observe
+
+
+async def _close_async_stream_if_possible(stream: Any, tag: str) -> None:
+    close = getattr(stream, "aclose", None)
     if not callable(close):
         return
     try:
@@ -897,6 +976,7 @@ def _apply_dash_sc_controls_to_generate_config(
     default_thinking_mode: ThinkingMode,
 ) -> None:
     """Apply DashSC request controls over the deployment THINK_MODE default."""
+    generate_config.force_sp_accept = bool(request_controls.force_sp_accept)
     request_max_think = sampling.max_new_think_tokens
     if request_max_think is None:
         request_max_think = request_controls.max_new_think_tokens
@@ -996,6 +1076,7 @@ async def iter_real_model_stream_infer(
     v41_inputs=None,
     v41_processor_config=None,
     max_seq_len: Optional[int] = None,
+    frontend_metric_tags: Optional[dict[str, str]] = None,
 ) -> AsyncIterator[predict_v2_pb2.ModelStreamInferResponse]:
     """Run enqueue on ``backend_visitor`` and yield one proto per chunk as the backend streams.
 
@@ -1110,6 +1191,8 @@ async def iter_real_model_stream_infer(
             reasoning_format = _dash_sc_reasoning_format(
                 generate_env_config,
                 prompt_end_with_think=bool(matched_think_bos_ids),
+                think_runtime=runtime,
+                tokenizer=tokenizer,
             )
         if extra_stop_word_ids:
             existing = generate_config.stop_words_list
@@ -1168,6 +1251,13 @@ async def iter_real_model_stream_infer(
             mm_inputs=mm_inputs,
             input_ids_tensor=input_ids_tensor,
             v41_inputs=v41_inputs,
+            frontend_metric_tags=frontend_metric_tags,
+            frontend_metric_observer=_make_frontend_metric_observer(
+                getattr(access_agg, "frontend_metric_state", None),
+                generate_config,
+                0,
+                access_agg,
+            ),
         )
         is_streaming = bool(generate_config.is_streaming)
         logging.debug(
@@ -1216,7 +1306,12 @@ async def iter_real_model_stream_infer(
                     and generated_ids[0] == generate_config.begin_think_token_ids[0]
                 )
                 adaptive_phase2_pending = False
-            aux_info = out_py.aux_info
+            aux_info = getattr(out_py, "aux_info", None)
+            if access_agg is not None:
+                access_agg.record_frontend_backend_output(
+                    go,
+                    phase="phase1",
+                )
             prompt_token_num = (
                 int(aux_info.input_len) if aux_info is not None else prompt_length
             )
@@ -1498,6 +1593,13 @@ async def iter_real_model_stream_infer(
                 request_headers=request_controls.request_headers,
                 mm_inputs=mm_inputs,
                 v41_inputs=phase2_v41_inputs,
+                frontend_metric_tags=frontend_metric_tags,
+                frontend_metric_observer=_make_frontend_metric_observer(
+                    getattr(access_agg, "frontend_metric_state", None),
+                    phase2_config,
+                    1,
+                    access_agg,
+                ),
             )
             logging.debug(
                 "[DashScGrpc] [%s] phase-2 generate_input: %s",
@@ -1547,7 +1649,12 @@ async def iter_real_model_stream_infer(
                         else LLMFinishReason.STREAMING
                     )
                 )
-                aux_info = resp_out.aux_info
+                aux_info = getattr(resp_out, "aux_info", None)
+                if access_agg is not None:
+                    access_agg.record_frontend_backend_output(
+                        resp_go,
+                        phase="phase2",
+                    )
                 prompt_token_num = (
                     int(aux_info.input_len)
                     if aux_info is not None
@@ -1674,6 +1781,8 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
         grammar_validator: Optional[GrammarValidator] = None,
         v41_processor_config=None,
         max_seq_len: Optional[int] = None,
+        monitor_interval_s: Optional[float] = None,
+        request_metrics: Optional[FrontendRequestMetrics] = None,
     ):
         if backend_visitor is None:
             raise ValueError("backend_visitor is required for DashScInferenceServicer")
@@ -1683,6 +1792,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
         # Raw snowflake string seed for ``generate_request_id`` (request_id
         # generation needs the original string, not the log int below).
         self._snowflake_server_id = server_id
+        self._metric_server_id = str(server_id)
         self._echo_prefix_ids = list(echo_prefix_ids) if echo_prefix_ids else []
         self._extra_stop_word_ids = (
             [list(w) for w in extra_stop_word_ids] if extra_stop_word_ids else []
@@ -1716,6 +1826,9 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
         self._grammar_validator = grammar_validator
         self._v41_processor_config = v41_processor_config
         self._max_seq_len = max_seq_len
+        self._request_metrics = request_metrics or FrontendRequestMetrics(
+            concurrency_report_interval_s=monitor_interval_s
+        )
 
     async def _validate_request_grammar(
         self, sampling: SamplingParams, request_id: str
@@ -1769,6 +1882,19 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
             DASH_ERROR_BAD_REQUEST,
             f"invalid {field_name}: grammar validation or compilation failed",
         )
+
+    def start_metrics(self) -> None:
+        self._request_metrics.start()
+
+    def _frontend_metric_tags(self, priority: str = "0") -> dict[str, str]:
+        """Tags propagated to cache-key metrics inside the shared backend visitor."""
+        return {
+            "rank_id": str(self._rank_id) if self._rank_id is not None else "",
+            "server_id": self._metric_server_id,
+            "source": "dash_sc",
+            "protocol": "dash_sc_grpc",
+            "priority": priority,
+        }
 
     def _record_and_report_chunk(
         self,
@@ -1824,6 +1950,43 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
             is_first=is_first,
             now=now,
         )
+        metric_state = record.frontend_metric_state
+        if metric_state is not None:
+            input_len = (
+                record.backend_input_len
+                if record.backend_input_len is not None
+                else record.input_len
+            )
+            aux_info = {
+                "input_len": input_len,
+                "output_len": record.output_len,
+            }
+            if record.prompt_cached_token_num is not None:
+                aux_info["reuse_len"] = record.prompt_cached_token_num
+            (
+                aux_info["speculative_verify_rounds"],
+                aux_info["speculative_accepted_token_num"],
+                aux_info["speculative_proposed_draft_tokens"],
+                aux_info["context_execute_time_us"],
+                aux_info["context_execute_time_with_cache_us"],
+                aux_info["generate_execute_time_us"],
+                context_tokens_with_cache,
+                context_reuse_tokens,
+                aux_info["generate_token_num"],
+            ) = record.frontend_combined_metric_counters
+            aux_info["context_token_num_with_cache"] = context_tokens_with_cache
+            aux_info["context_token_num"] = max(
+                context_tokens_with_cache - context_reuse_tokens,
+                0,
+            )
+            metric_state.observe(
+                {
+                    # DashSC already decoded the outward token delta. An empty
+                    # frame must not become TTFT or the streaming first payload.
+                    "response": "tokens" if delta_len else "",
+                    "aux_info": aux_info,
+                }
+            )
 
     async def close(self) -> None:
         """Release resources owned by the servicer.
@@ -1831,10 +1994,15 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
         The backend visitor remains caller-owned. Clear the validator reference before
         closing it so repeated or concurrent shutdown requests cannot close it twice.
         """
-        validator = getattr(self, "_grammar_validator", None)
-        self._grammar_validator = None
-        if validator is not None:
-            await asyncio.to_thread(validator.close)
+        try:
+            validator = getattr(self, "_grammar_validator", None)
+            self._grammar_validator = None
+            if validator is not None:
+                await asyncio.to_thread(validator.close)
+        finally:
+            request_metrics = getattr(self, "_request_metrics", None)
+            if request_metrics is not None:
+                await asyncio.to_thread(request_metrics.close)
 
     def _next_rtp_llm_request_id(self) -> int:
         sequence = self._seq_counter.increment() % 4096  # 12 bits
@@ -1894,6 +2062,18 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                     )
             return trace_state
 
+        record.frontend_metric_state = self._request_metrics.begin(
+            rank_id=str(self._rank_id) if self._rank_id is not None else "",
+            server_id=self._metric_server_id,
+            source="dash_sc",
+            streaming=True,
+            priority=str(
+                _parse_valid_qos_level(
+                    metadata_headers.get("x-dashscope-inner-qos-level")
+                )
+                or 0
+            ),
+        )
         exc: Optional[BaseException] = None
         try:
             emit_query_log(record, rank_id=self._rank_id, server_id=self._server_id)
@@ -1923,6 +2103,12 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                                 if self._v41_processor_config is not None
                                 else None
                             ),
+                        )
+                    )
+                    record.frontend_metric_state.set_priority(
+                        str(
+                            _request_qos_level(request_controls, invocation_metadata)
+                            or 0
                         )
                     )
                     mm_inputs = (
@@ -1987,7 +2173,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                     )
                     yield resp
                     return
-                input_ids_list = parsed_input_ids.values
+                input_ids_list = parsed_input_ids.sequence
                 record.log_input_output = request_controls.log_input_output
                 if first_request:
                     # Hand the record the payload we just parsed so it does not
@@ -2081,6 +2267,18 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                     max_seq_len=self._max_seq_len,
                     yield_access_stats=True,
                     mm_inputs=mm_inputs,
+                    frontend_metric_tags=(
+                        self._frontend_metric_tags(
+                            str(
+                                _request_qos_level(
+                                    request_controls, invocation_metadata
+                                )
+                                or 0
+                            )
+                        )
+                        if self._request_metrics.enabled
+                        else {}
+                    ),
                 )
                 try:
                     async for resp, stats in response_iter:
@@ -2119,9 +2317,9 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
             record.record_aux_info(getattr(e, "aux_info", None), overwrite=False)
             raise
         finally:
-            _ensure_span()
-            end_ts = record.resolve_status(context, exc)
             try:
+                _ensure_span()
+                end_ts = record.resolve_status(context, exc)
                 # Log first, metrics second — a kmonitor hiccup must never delay or
                 # drop the access record (user-mandated ordering).
                 emit_access_log(
@@ -2137,4 +2335,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                     status=record.status,
                 )
             finally:
-                _finish_server_trace(trace_state, record, exc)
+                try:
+                    record.frontend_metric_state.finish()
+                finally:
+                    _finish_server_trace(trace_state, record, exc)

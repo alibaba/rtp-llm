@@ -8,7 +8,6 @@ and only fuses the final add+cast when possible.
 
 from __future__ import annotations
 
-import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
@@ -16,16 +15,12 @@ import torch
 import torch.nn as nn
 
 from rtp_llm.models_py.modules.factory.fused_moe.utils.config import (
-    shared_expert_mode,
     strict_fused_moe_enabled,
-)
-from rtp_llm.models_py.modules.factory.fused_moe.utils.mega_moe.warmup_sync import (
-    cuda_graph_warmup_forward_enabled,
 )
 from rtp_llm.models_py.utils.profiler import record_function_range
 
 from .expert import require_silu_mul_split
-from .quantized_linear import create_fp8_linear
+from .quantized_linear import Mxfp8Linear, create_fp8_linear
 
 
 @dataclass(frozen=True)
@@ -52,67 +47,6 @@ class _SharedExpertWorkspace:
 
 
 _SHARED_EXPERT_WORKSPACE_CACHE: dict[tuple, _SharedExpertWorkspace] = {}
-_SHARED_EXPERT_STREAM_CACHE: dict[int, torch.cuda.Stream] = {}
-
-
-def _normalize_cuda_device(device: torch.device) -> torch.device | None:
-    if not torch.cuda.is_available() or device.type != "cuda":
-        return None
-    device_index = device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
-    return torch.device("cuda", device_index)
-
-
-def _ensure_shared_expert_stream(device: torch.device) -> torch.cuda.Stream | None:
-    device = _normalize_cuda_device(device)
-    if device is None:
-        return None
-    device_index = device.index
-    assert device_index is not None
-    stream = _SHARED_EXPERT_STREAM_CACHE.get(device_index)
-    if stream is None:
-        stream = torch.cuda.Stream(device=device)
-        _SHARED_EXPERT_STREAM_CACHE[device_index] = stream
-    return stream
-
-
-def _get_shared_expert_stream(
-    device: torch.device,
-    *,
-    allow_create: bool,
-) -> torch.cuda.Stream:
-    device = _normalize_cuda_device(device)
-    if device is None:
-        raise RuntimeError(f"shared expert overlap requires CUDA device, got {device}")
-    device_index = device.index
-    assert device_index is not None
-    stream = _SHARED_EXPERT_STREAM_CACHE.get(device_index)
-    if stream is not None:
-        return stream
-    if not allow_create:
-        raise RuntimeError(
-            "shared expert overlap stream was not created before CUDA graph "
-            f"capture for device cuda:{device_index}"
-        )
-    stream = torch.cuda.Stream(device=device)
-    _SHARED_EXPERT_STREAM_CACHE[device_index] = stream
-    return stream
-
-
-def _find_module_cuda_device(module: nn.Module) -> torch.device | None:
-    for tensor in list(module.parameters(recurse=True)) + list(
-        module.buffers(recurse=True)
-    ):
-        if tensor.is_cuda:
-            return tensor.device
-
-    for submodule in module.modules():
-        for attr in ("weight", "weight_scales", "bias"):
-            tensor = getattr(submodule, attr, None)
-            if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
-                return tensor.device
-    return None
 
 
 class W13SharedExpert(nn.Module):
@@ -152,6 +86,8 @@ class W13SharedExpert(nn.Module):
     def forward(
         self, x: torch.Tensor, weights: torch.Tensor | None = None
     ) -> torch.Tensor:
+        if weights is None and self._can_run_mxfp8_fused_silu(x):
+            return self._forward_mxfp8_fused_silu(x)
         dtype = x.dtype
         with record_function_range("moe.shared_expert.w13"):
             gate_up = self._apply_layer(self.w13, x).float()
@@ -166,6 +102,36 @@ class W13SharedExpert(nn.Module):
             hidden = weights * hidden
         with record_function_range("moe.shared_expert.w2"):
             return self._apply_layer(self.w2, hidden.to(dtype))
+
+    def _can_run_mxfp8_fused_silu(self, x: torch.Tensor) -> bool:
+        """Fuse SwiGLU with the group-32 quantizer for MXFP8 linears.
+
+        The fused kernel reads the merged BF16 gate_up halves in place, so the
+        ``.float()`` cast, the two ``.contiguous()`` copies of the chunk halves
+        and the ``hidden.to(dtype)`` cast disappear while keeping the FP32
+        accumulate contract and the single FP32->BF16 rounding step.
+        """
+        return (
+            x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+            and isinstance(self.w13, Mxfp8Linear)
+            and isinstance(self.w2, Mxfp8Linear)
+        )
+
+    def _forward_mxfp8_fused_silu(self, x: torch.Tensor) -> torch.Tensor:
+        from rtp_llm.models_py.triton_kernels.moe.silu_mul_fp8_quant import (
+            silu_mul_fp8_quant_packed_g32,
+        )
+
+        with record_function_range("moe.shared_expert.w13"):
+            gate_up = self.w13(x)
+        with record_function_range("moe.shared_expert.silu_mul"):
+            hidden_q, hidden_s = silu_mul_fp8_quant_packed_g32(
+                gate_up, clamp_limit=self.swiglu_limit
+            )
+        with record_function_range("moe.shared_expert.w2"):
+            return self.w2.forward_quantized(hidden_q, hidden_s)
 
 
 class FusedSharedExpertFastPath:
@@ -207,7 +173,14 @@ class FusedSharedExpertFastPath:
     def can_run(shared_experts: nn.Module, x: torch.Tensor) -> bool:
         if not (x.is_cuda and x.dtype == torch.bfloat16 and x.dim() == 2):
             return False
-        return all(hasattr(shared_experts, name) for name in ("w13", "w2"))
+        if not all(hasattr(shared_experts, name) for name in ("w13", "w2")):
+            return False
+        # The workspace quantizes with block-128 scales; MXFP8 checkpoints need
+        # group-32 scales and run W13SharedExpert.forward's fused path instead.
+        return not any(
+            isinstance(layer, Mxfp8Linear)
+            for layer in (shared_experts.w13, shared_experts.w2)
+        )
 
     @classmethod
     def has_merged_w13(cls, shared_experts: nn.Module) -> bool:
@@ -480,84 +453,24 @@ class SequentialSharedExpertExecutor(SharedExpertExecutor):
         return out
 
 
-class OverlapSharedExpertExecutor(SharedExpertExecutor):
-    """Run shared expert on an aux stream while routed MoE runs on current stream."""
+class MXFP8SharedExpertExecutor(SequentialSharedExpertExecutor):
+    """Native group-32 GEMMs through MXFP8 shared-expert linears.
 
-    name = "overlap"
+    This is a distinct supported quantization recipe: the shared expert owns
+    block-32 weights, so the block-128 workspace path does not apply. The BF16
+    return skips the standalone FP32 cast because the consumer
+    (``fused_moe_epilogue``) loads and adds in FP32, matching the old
+    ``.float()`` value bit-for-bit.
+    """
 
-    def __init__(
-        self,
-        fast_path: FusedSharedExpertFastPath | None = None,
-    ) -> None:
-        self._active_stream: torch.cuda.Stream | None = None
-        self._producer_stream: torch.cuda.Stream | None = None
-        self._input: torch.Tensor | None = None
-        self._out: torch.Tensor | None = None
-        self._fast_path = fast_path
-
-    def prepare(self, shared_experts: nn.Module) -> None:
-        if self._fast_path is not None:
-            self._fast_path.prepare(shared_experts)
-        device = _find_module_cuda_device(shared_experts)
-        if device is not None:
-            _ensure_shared_expert_stream(device)
-
-    def _can_overlap(self, x: torch.Tensor) -> bool:
-        if not (x.is_cuda and torch.cuda.is_available()):
-            return False
-        threshold = int(
-            os.environ.get("MOE_SHARED_EXPERT_STREAM_TOKEN_THRESHOLD", "4096")
-        )
-        if x.shape[0] > threshold:
-            return False
-        if torch.cuda.is_current_stream_capturing():
-            return False
-        if cuda_graph_warmup_forward_enabled():
-            return False
-        if os.environ.get("MOEDBG", "0") != "0":
-            return False
-        return True
+    name = "mxfp8"
 
     def start(self, shared_experts: nn.Module, x: torch.Tensor) -> None:
-        if not self._can_overlap(x):
-            self._active_stream = None
-            self._producer_stream = None
-            self._input = None
-            with record_function_range("moe.shared_expert"):
-                self._out = _run_shared_expert(shared_experts, x, self._fast_path)
+        if x.shape[0] == 0:
+            self._out = torch.empty_like(x, dtype=torch.float32)
             return
-        stream = _get_shared_expert_stream(x.device, allow_create=True)
-        producer_stream = torch.cuda.current_stream(x.device)
-        stream.wait_stream(producer_stream)
-        self._active_stream = stream
-        self._producer_stream = producer_stream
-        self._input = x
-        try:
-            with torch.cuda.stream(stream):
-                with record_function_range("moe.shared_expert"):
-                    self._out = _run_shared_expert(shared_experts, x, self._fast_path)
-        except Exception:
-            producer_stream.wait_stream(stream)
-            self._active_stream = None
-            self._producer_stream = None
-            self._input = None
-            raise
-
-    def finish(self) -> torch.Tensor:
-        assert self._out is not None
-        if self._active_stream is not None:
-            current_stream = torch.cuda.current_stream(self._out.device)
-            current_stream.wait_stream(self._active_stream)
-            producer_stream = self._producer_stream
-            assert producer_stream is not None
-            if producer_stream != current_stream:
-                producer_stream.wait_stream(self._active_stream)
-        out = self._out
-        self._input = None
-        self._out = None
-        self._active_stream = None
-        self._producer_stream = None
-        return out
+        with record_function_range("moe.shared_expert"):
+            self._out = shared_experts(x)
 
 
 def _run_shared_expert(
@@ -584,21 +497,17 @@ def get_shared_expert_executor(
     dim: int | None = None,
     inter_dim: int | None = None,
     swiglu_limit: float = 0.0,
+    native_mxfp8: bool = False,
 ) -> SharedExpertExecutor:
-    mode = shared_expert_mode()
+    if native_mxfp8:
+        return MXFP8SharedExpertExecutor()
     fast_path = FusedSharedExpertExecutor(
         max_tokens_per_rank=max_tokens_per_rank,
         dim=dim,
         inter_dim=inter_dim,
         swiglu_limit=swiglu_limit,
     )
-    if mode == "sequential":
-        return SequentialSharedExpertExecutor(fast_path)
-    if mode in ("auto", "overlap"):
-        return OverlapSharedExpertExecutor(fast_path)
-    raise ValueError(
-        f"invalid MOE_SHARED_EXPERT_MODE={mode!r}; expected auto|sequential|overlap"
-    )
+    return SequentialSharedExpertExecutor(fast_path)
 
 
 def combine_routed_and_shared(
@@ -617,16 +526,6 @@ def combine_routed_and_shared(
             raise ValueError(
                 "combined MoE output must use the requested dtype and routed device"
             )
-
-    if os.environ.get("MOE_SHARED_EXPERT_BF16_ADD", "0") == "1":
-        if strict_fused_moe_enabled():
-            raise RuntimeError(
-                "MOE_STRICT_FUSED=1 forbids MOE_SHARED_EXPERT_BF16_ADD=1"
-            )
-        if out is None:
-            return (routed.to(out_dtype) + shared.to(out_dtype)).to(out_dtype)
-        torch.add(routed.to(out_dtype), shared.to(out_dtype), out=out)
-        return out
 
     try:
         from rtp_llm.models_py.triton_kernels.moe.shared_expert import (

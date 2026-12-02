@@ -4,7 +4,7 @@ import logging
 import os
 import time
 from dataclasses import replace
-from typing import TYPE_CHECKING, AsyncGenerator, Callable, List, Optional, Set
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Callable, List, Optional, Set
 
 import torch
 
@@ -13,6 +13,7 @@ from rtp_llm.config.generate_config import RoleAddr, RoleType
 from rtp_llm.config.model_config import ModelConfig as PyModelConfig
 from rtp_llm.cpp.model_rpc.model_rpc_client import (
     ModelRpcClient,
+    _split_host_port,
     multimodal_cache_keys,
     trans_input,
 )
@@ -31,6 +32,7 @@ from rtp_llm.server.master_client import (
     MasterClient,
 )
 from rtp_llm.server.misc import format_exception
+from rtp_llm.server.mm_cache_metadata import MAX_METADATA_KEYS
 from rtp_llm.server.mm_cache_routing import multimodal_routing_tokens
 from rtp_llm.server.recent_cache_key_window import RecentCacheKeyWindow
 from rtp_llm.server.request_headers import (
@@ -123,20 +125,22 @@ class BackendRPCServerVisitor:
         self.max_seq_len = max_seq_len
         self.seq_size_per_block = seq_size_per_block
         self.pd_sep_config = pd_sep_config
+        self._local_prefill_addresses = (
+            list(addresses) if pd_sep_config.role_type == RoleType.PREFILL else []
+        )
         self.sp_config = sp_config
         self.source_role = source_role
         self.mm_model_config = mm_model_config
         self._mm_cache_routing = (
             vit_separation == VitSeparation.VIT_SEPARATION_REMOTE
-            and getattr(pd_sep_config, "role_type", None) == RoleType.FRONTEND
+            and getattr(pd_sep_config, "role_type", None)
+            in (RoleType.FRONTEND, RoleType.PREFILL)
             and mm_model_config is not None
         )
         self.source_ip = str(getattr(server_config, "ip", "") or "")
         assert self.max_seq_len > 0
 
-        # Get max_rpc_timeout_ms and decode_entrance from pd_sep_config
         max_rpc_timeout_ms = pd_sep_config.max_rpc_timeout_ms
-        decode_entrance = pd_sep_config.decode_entrance
 
         # Get client_config from grpc_config if provided, otherwise use empty dict
         if grpc_config is not None:
@@ -148,10 +152,11 @@ class BackendRPCServerVisitor:
             addresses=addresses,
             client_config=client_config,
             max_rpc_timeout_ms=max_rpc_timeout_ms,
-            decode_entrance=decode_entrance,
+            role_type=pd_sep_config.role_type,
         )
 
         host_args = HostServiceArgs.create_from_env()
+        self._prefill_has_decode_routing = bool(host_args.decode_domain or host_args.master_domain)
         self.backend_role_list = self.get_backend_role_list(
             self.pd_sep_config, host_args, vit_separation
         )
@@ -181,6 +186,7 @@ class BackendRPCServerVisitor:
             master_config=master_config,
         )
         self.recent_cache_key_window = RecentCacheKeyWindow()
+        self.frontend_recent_cache_key_window = RecentCacheKeyWindow()
         self.pd_route_retry_on_unavailable = self._pd_route_retry_on_unavailable()
         self.request_id_factory: Optional[Callable[[], int]] = None
 
@@ -248,13 +254,19 @@ class BackendRPCServerVisitor:
 
         config_role_type = pd_sep_config.role_type
 
-        if config_role_type == RoleType.PREFILL and not pd_sep_config.decode_entrance:
+        if config_role_type == RoleType.PREFILL:
             role_list.append(RoleType.DECODE)
-            logging.info("Added DECODE role for PREFILL type")
-        elif config_role_type == RoleType.DECODE and pd_sep_config.decode_entrance:
+        elif config_role_type == RoleType.DECODE:
             role_list.append(RoleType.PREFILL)
-            logging.info("Added PREFILL role for DECODE type")
         elif config_role_type == RoleType.FRONTEND:
+            if host_args.prefill_domain and not (
+                host_args.master_domain
+                or host_args.decode_domain
+                or host_args.pdfusion_domain
+            ):
+                raise ValueError(
+                    "FRONTEND with a Prefill domain requires a Master, Decode, or PDFUSION domain"
+                )
             logging.info(
                 f"Checking FRONTEND roles: decode_domain={host_args.decode_domain}, prefill_domain={host_args.prefill_domain}, pdfusion_domain={host_args.pdfusion_domain}"
             )
@@ -272,6 +284,22 @@ class BackendRPCServerVisitor:
         return role_list
 
     async def get_master_route_addrs(
+        self, input: GenerateInput
+    ) -> Optional[FlexlbResponse]:
+        try:
+            route_result = await self._get_master_route_addrs(input)
+        except BaseException as error:
+            metric_tags = dict(getattr(input, "frontend_metric_tags", {}) or {})
+            metric_tags["error_code"] = format_exception(error).get(
+                "error_code_str", ""
+            )
+            kmonitor.report(AccMetrics.MASTER_ROUTE_ERROR_QPS_METRIC, 1, metric_tags)
+            raise
+        if route_result is not None:
+            self._report_master_route_failure(input, route_result)
+        return route_result
+
+    async def _get_master_route_addrs(
         self, input: GenerateInput
     ) -> Optional[FlexlbResponse]:
         """
@@ -430,6 +458,11 @@ class BackendRPCServerVisitor:
         )
         block_cache_keys = self._route_cache_keys(full_block_cache_keys)
         self._report_recent_cache_key_metrics(block_cache_keys)
+        if getattr(input, "_frontend_batch_cache_probe", False):
+            # Native batch metrics reuse the actual routing hashes, including
+            # resolved MM metadata, without repeating hashing or route RPCs.
+            input._frontend_batch_cache_probe = False
+            self._report_frontend_cache_key_metrics(input, [block_cache_keys])
         del token_ids, full_block_cache_keys
 
         try:
@@ -534,14 +567,8 @@ class BackendRPCServerVisitor:
                     input_pb=trans_input(input),
                     **route_args,
                 )
-        except BaseException as e:
+        except BaseException:
             input.mm_token_expansion = None
-            exception_json = format_exception(e)
-            kmonitor.report(
-                AccMetrics.MASTER_ROUTE_ERROR_QPS_METRIC,
-                1,
-                {"error_code": exception_json.get("error_code_str", "")},
-            )
             raise
 
         if route_result.is_ok:
@@ -571,6 +598,38 @@ class BackendRPCServerVisitor:
         input.mm_token_expansion = None
         return route_result
 
+    def _report_master_route_failure(
+        self, input: GenerateInput, route_result: FlexlbResponse
+    ) -> None:
+        if route_result.connection_failed:
+            route_error = FtRuntimeException(
+                ExceptionType.GET_CONNECTION_FAILED,
+                "FlexLB master and slave connections failed",
+            )
+            error_code = format_exception(route_error)["error_code_str"]
+        elif route_result.error_code is not None:
+            try:
+                route_error = FtRuntimeException(
+                    ExceptionType(route_result.error_code),
+                    route_result.error_message or "master route failed",
+                )
+                error_code = format_exception(route_error)["error_code_str"]
+            except ValueError:
+                error_code = str(route_result.error_code)
+        else:
+            route_error = FtRuntimeException(
+                ExceptionType.ROUTE_ERROR,
+                route_result.error_message or "master route failed",
+            )
+            error_code = format_exception(route_error)["error_code_str"]
+        metric_tags = dict(getattr(input, "frontend_metric_tags", {}) or {})
+        metric_tags["error_code"] = error_code
+        kmonitor.report(
+            AccMetrics.MASTER_ROUTE_ERROR_QPS_METRIC,
+            1,
+            metric_tags,
+        )
+
     def _report_recent_cache_key_metrics(self, block_cache_keys: List[int]) -> None:
         try:
             snapshot = self.recent_cache_key_window.record(block_cache_keys)
@@ -598,6 +657,79 @@ class BackendRPCServerVisitor:
         except Exception:
             route_logger.exception("failed to report recent cache key metrics")
 
+    def _frontend_route_cache_keys(self, input: GenerateInput) -> List[List[int]]:
+        token_ids = input.token_ids.tolist()
+        prompts = token_ids if len(input.token_ids.shape) == 2 else [token_ids]
+        if getattr(self, "_mm_cache_routing", False) and input.mm_inputs:
+            # Until ViT resolves media hashes, only the text prefix is safe to
+            # compare. Keep metrics independent of the routing RPC and deadline.
+            keys = multimodal_cache_keys(input)
+            prompts = [
+                multimodal_routing_tokens(
+                    prompt,
+                    self.mm_model_config.mm_sep_tokens,
+                    self.mm_model_config.include_sep_tokens,
+                    keys,
+                    None,
+                    self.max_seq_len,
+                    compact=True,
+                )[0]
+                for prompt in prompts
+            ]
+        return [
+            self._route_cache_keys(
+                get_block_cache_keys(
+                    prompt_token_ids,
+                    self.seq_size_per_block,
+                    v41_inputs=getattr(input, "v41_inputs", None),
+                    cache_key_seed=self.cache_key_seed,
+                )
+            )
+            for prompt_token_ids in prompts
+        ]
+
+    def _report_frontend_cache_key_metrics(
+        self, input: GenerateInput, prompt_cache_keys: List[List[int]]
+    ) -> None:
+        try:
+            tags = dict(input.frontend_metric_tags)
+            for block_cache_keys in prompt_cache_keys:
+                snapshot = self.frontend_recent_cache_key_window.record(
+                    block_cache_keys
+                )
+                kmonitor.report(
+                    AccMetrics.FRONTEND_RECENT_CACHE_KEY_REQUEST_COUNT_METRIC,
+                    1,
+                    tags,
+                )
+                if snapshot.request_occurrences <= 0:
+                    kmonitor.report(
+                        AccMetrics.FRONTEND_RECENT_CACHE_KEY_EMPTY_REQUEST_COUNT_METRIC,
+                        1,
+                        tags,
+                    )
+                kmonitor.report(
+                    AccMetrics.FRONTEND_RECENT_CACHE_KEY_HIT_COUNT_METRIC,
+                    snapshot.request_hit_occurrences,
+                    tags,
+                )
+                kmonitor.report(
+                    AccMetrics.FRONTEND_RECENT_CACHE_KEY_TOTAL_COUNT_METRIC,
+                    snapshot.request_occurrences,
+                    tags,
+                )
+                kmonitor.report(
+                    GaugeMetrics.FRONTEND_RECENT_CACHE_KEY_HIT_RATIO_METRIC,
+                    snapshot.request_hit_ratio,
+                    tags,
+                )
+        except Exception:
+            route_logger.exception("failed to report frontend recent cache key metrics")
+
+    @staticmethod
+    def _frontend_cache_metrics_enabled(input: GenerateInput) -> bool:
+        return bool(getattr(input, "frontend_metric_tags", None))
+
     def _route_cache_keys(self, block_cache_keys: List[int]) -> List[int]:
         return route_cache_keys_for_page_rr(
             block_cache_keys, self._page_rr_route_cache_keys, self._page_rr_cp_size
@@ -613,6 +745,8 @@ class BackendRPCServerVisitor:
         missing_roles = [
             role for role in self.backend_role_list if role not in specified_roles
         ]
+        if not missing_roles:
+            return
         role_addrs: List[RoleAddr] = self.host_service.get_backend_role_addrs(
             missing_roles
         )
@@ -633,6 +767,76 @@ class BackendRPCServerVisitor:
                 input.request_id,
                 missing_roles,
             )
+
+    async def _expand_pd_multimodal_tokens(self, input: GenerateInput):
+        # Domain and explicitly supplied routes bypass Master preselection, but
+        # Decode still consumes exactly the frontend-expanded token layout.
+        if (
+            not self._mm_cache_routing
+            or not input.mm_inputs
+            or input.mm_token_expansion is not None
+            or (
+                not input.generate_config.can_use_pd_separation
+                and not input.enqueued_by_master
+            )
+            or next(
+                (
+                    addr.role
+                    for addr in input.generate_config.role_addrs
+                    if addr.ip and addr.role in (RoleType.DECODE, RoleType.PDFUSION)
+                ),
+                None,
+            ) != RoleType.DECODE
+        ):
+            return
+        vit_addrs = [
+            a for a in input.generate_config.role_addrs if a.role == RoleType.VIT
+        ]
+        if len(vit_addrs) != 1:
+            raise FtRuntimeException(
+                ExceptionType.ROUTE_ERROR,
+                "PD multimodal expansion requires one selected ViT",
+            )
+        keys = multimodal_cache_keys(input)
+        metadata = None
+        if (
+            keys
+            and len(keys) <= MAX_METADATA_KEYS
+            and all(0 < len(key) <= 4096 for key in keys)
+        ):
+            metadata = await self.master_client.get_vit_cache_metadata(
+                vit_addrs[0], keys, input=input
+            )
+        if metadata is None:
+            if input.enqueued_by_master:
+                raise FtRuntimeException(
+                    ExceptionType.MM_PROCESS_ERROR,
+                    "ViT routing hashes are unavailable for the admitted request",
+                )
+            # Decode forwards non-PD requests to Prefill, which can compute the
+            # embeddings and expand the original tokens using the regular RPC.
+            input.generate_config.can_use_pd_separation = False
+            return
+        spans = []
+        try:
+            token_ids, full_length = multimodal_routing_tokens(
+                input.token_ids.reshape(-1).tolist(),
+                self.mm_model_config.mm_sep_tokens,
+                self.mm_model_config.include_sep_tokens,
+                keys,
+                metadata,
+                self.max_seq_len,
+                compact=True,
+                expanded_spans=spans,
+            )
+            if full_length is None:
+                raise ValueError("Selected ViT did not return complete routing hashes")
+        except (ValueError, KeyError, TypeError, ImportError, OverflowError) as error:
+            raise FtRuntimeException(
+                ExceptionType.MM_PROCESS_ERROR,
+                f"Cannot expand PD multimodal tokens: {error}",
+            ) from error
+        input.mm_token_expansion = MultimodalTokenExpansion(token_ids, spans)
 
     async def route_ips(self, input: GenerateInput):
         # PD node selection span: master routing is a real RPC round-trip that
@@ -735,7 +939,45 @@ class BackendRPCServerVisitor:
                 route_logger.debug("routing to master done")
 
             kmonitor.report(GaugeMetrics.ROUTE_RT_METRIC, route_timer.cost_ms())
-            if not input.generate_config.role_addrs:
+            final_roles = {
+                addr.role for addr in input.generate_config.role_addrs if addr.ip
+            }
+            if (
+                RoleType.PREFILL not in final_roles
+                and self._local_prefill_addresses
+                and not getattr(input, "enqueued_by_master", False)
+                and (
+                    RoleType.DECODE in final_roles
+                    or not self._prefill_has_decode_routing
+                )
+            ):
+                # This HTTP entry belongs to a real Prefill backend. Preserve an
+                # externally selected Prefill, otherwise advertise the local DP
+                # serving rank for Decode's handoff rather than requiring self
+                # registration in the external routing source. A pre-enqueued
+                # Master route cannot change Prefill: that node may already own
+                # the request, so incomplete reserved routes still fail below.
+                local_address = self._local_prefill_addresses[
+                    input.request_id % len(self._local_prefill_addresses)
+                ]
+                try:
+                    local_ip, local_port = _split_host_port(local_address)
+                except ValueError:
+                    route_logger.warning(
+                        "Invalid local Prefill RPC address: %s", local_address
+                    )
+                    local_ip, local_port = "", 0
+                if local_ip and local_port > 0:
+                    input.generate_config.role_addrs.append(
+                        RoleAddr(
+                            role=RoleType.PREFILL,
+                            ip=local_ip,
+                            http_port=local_port - 1,
+                            grpc_port=local_port,
+                        )
+                    )
+                    final_roles.add(RoleType.PREFILL)
+            if not final_roles:
                 route_error = FtRuntimeException(
                     ExceptionType.ROUTE_ERROR,
                     "request_id=%s no backend role addresses found after routing"
@@ -748,6 +990,7 @@ class BackendRPCServerVisitor:
                 ):
                     route_error.rtp_error_code = master_route_result.error_code
                 raise route_error
+            await self._expand_pd_multimodal_tokens(input)
         except BaseException as e:
             if route_span is not None:
                 route_span.set_attribute(trace_attrs.RTP_LLM_ROUTE_SOURCE, route_source)
@@ -781,7 +1024,7 @@ class BackendRPCServerVisitor:
         # speculative decoding does not support num_return_sequences > 1 or num_beams > 1
         if (
             input.generate_config.num_return_sequences > 1
-            or input.generate_config.num_beams > 1
+            or input.generate_config.has_num_beams()
         ):
             raise FtRuntimeException(
                 ExceptionType.UNSUPPORTED_OPERATION,
@@ -902,6 +1145,14 @@ class BackendRPCServerVisitor:
             set_aux_info(e)
             raise
 
+        # Count each submitted prompt once, independently of route retries.
+        if self._frontend_cache_metrics_enabled(input):
+            try:
+                prompt_cache_keys = self._frontend_route_cache_keys(input)
+                self._report_frontend_cache_key_metrics(input, prompt_cache_keys)
+            except Exception:
+                route_logger.exception("failed to collect frontend cache keys")
+
         async def route_and_enqueue(attempt_input: GenerateInput):
             if self.host_service.service_available:
                 await self.route_ips(attempt_input)
@@ -912,18 +1163,41 @@ class BackendRPCServerVisitor:
             attempt_input = input
             is_streaming = bool(getattr(input.generate_config, "is_streaming", False))
             first_exc: Optional[BaseException] = None
+            observer_failure_logged = False
+
+            def observe_backend_output(output: Any, output_attempt: int) -> None:
+                nonlocal observer_failure_logged
+                observer = getattr(input, "frontend_metric_observer", None)
+                if observer is None:
+                    return
+                try:
+                    observer(output, output_attempt)
+                except Exception:
+                    if not observer_failure_logged:
+                        observer_failure_logged = True
+                        logging.exception(
+                            "failed to observe raw backend frontend metrics"
+                        )
+
             while True:
                 yielded_output = False
+                stream = None
                 try:
                     stream = await route_and_enqueue(attempt_input)
                     try:
                         if is_streaming:
                             async for output in stream:
+                                observe_backend_output(output, attempt)
+                                if getattr(output, "frontend_metric_only", False):
+                                    continue
                                 yielded_output = True
                                 yield output
                         else:
                             buffered_outputs = []
                             async for output in stream:
+                                observe_backend_output(output, attempt)
+                                if getattr(output, "frontend_metric_only", False):
+                                    continue
                                 buffered_outputs.append(output)
                             yielded_output = True
                             for output in buffered_outputs:
@@ -1008,7 +1282,9 @@ class BackendRPCServerVisitor:
         return stream_with_aux_info()
 
     @torch.inference_mode()
-    async def batch_enqueue(self, inputs: list[GenerateInput]) -> list[GenerateOutputs]:
+    async def batch_enqueue(self, inputs: list[GenerateInput]) -> list[GenerateOutputs | FtRuntimeException]:
+        if not inputs:
+            return []
         for input in inputs:
             self.fill_request_info(input)
             input.generate_config.validate()
@@ -1016,11 +1292,86 @@ class BackendRPCServerVisitor:
             self.check_sp_supported(input)
             self.check_prefill_cp_supported(input)
 
-        if self.host_service.service_available:
-            for input in inputs:
-                await self.route_ips(input)
+        for input in inputs:
+            input._frontend_batch_cache_probe = self._frontend_cache_metrics_enabled(
+                input
+            )
+            try:
+                if self.host_service.service_available:
+                    await self.route_ips(input)
+            finally:
+                try:
+                    # Static/direct routes do not compute routing hashes.
+                    if input._frontend_batch_cache_probe:
+                        self._report_frontend_cache_key_metrics(
+                            input, self._frontend_route_cache_keys(input)
+                        )
+                except Exception:
+                    route_logger.exception(
+                        "failed to collect frontend batch cache keys"
+                    )
+                finally:
+                    del input._frontend_batch_cache_probe
 
-        return await self.model_rpc_client.batch_enqueue(inputs)
+        outputs = await self._enqueue_routed_batches(inputs)
+        for input, output in zip(inputs, outputs):
+            if isinstance(output, FtRuntimeException):
+                continue
+            observer = getattr(input, "frontend_metric_observer", None)
+            if observer is not None:
+                try:
+                    # Unary batch RPC has one terminal snapshot per item and
+                    # no visitor retries. Do not replay it through enqueue().
+                    observer(output, 0)
+                except Exception:
+                    logging.exception("failed to observe batch frontend metrics")
+        return outputs
+
+    async def _enqueue_routed_batches(
+        self, inputs: list[GenerateInput]
+    ) -> list[GenerateOutputs | FtRuntimeException]:
+        # Keep each item's route, including any Prefill already selected by Master.
+        # A Decode batch RPC can only attach to one Prefill endpoint.
+        groups = {}
+        for index, input in enumerate(inputs):
+            addresses = input.generate_config.role_addrs
+            target = next(
+                (
+                    (addr.role, addr.ip, addr.grpc_port)
+                    for addr in addresses
+                    if addr.ip and addr.role in (RoleType.DECODE, RoleType.PDFUSION)
+                ),
+                None,
+            )
+            prefill = next(
+                (
+                    (addr.ip, addr.grpc_port)
+                    for addr in addresses
+                    if addr.role == RoleType.PREFILL
+                ),
+                None,
+            )
+            key = (target, prefill, input.enqueued_by_master)
+            groups.setdefault(key, []).append((index, input))
+        if len(groups) == 1:
+            return await self.model_rpc_client.batch_enqueue(inputs)
+
+        async def run_group(group):
+            try:
+                return await self.model_rpc_client.batch_enqueue(
+                    [item for _, item in group]
+                )
+            except FtRuntimeException as error:
+                return [error] * len(group)
+
+        results = await asyncio.gather(*(run_group(group) for group in groups.values()))
+        indexed_outputs = [
+            (index, output)
+            for group, outputs in zip(groups.values(), results)
+            for (index, _), output in zip(group, outputs)
+        ]
+        indexed_outputs.sort(key=lambda item: item[0])
+        return [output for _, output in indexed_outputs]
 
     def is_backend_service_ready(self, refresh: bool = False) -> bool:
         roles: List[RoleAddr] = self.host_service.get_backend_role_addrs(
@@ -1048,21 +1399,10 @@ def create_backend_rpc_server_visitor(
     `attn_config.tokens_per_block`; produce it via `ModelFactory.create_model_config`.
     """
     from rtp_llm.config.engine_config import EngineConfig
-    from rtp_llm.distribute.distributed_server import (
-        get_dp_addrs_from_world_info,
-        get_world_info,
-    )
+    from rtp_llm.distribute.distributed_server import get_dp_rpc_addresses
 
     engine_config = EngineConfig.create(py_env_configs, nccl_comm_config=None)
-    world_info = get_world_info(
-        server_config=py_env_configs.server_config,
-        distribute_config=py_env_configs.distribute_config,
-        parallelism_config=py_env_configs.parallelism_config,
-    )
-    addresses = get_dp_addrs_from_world_info(
-        world_info=world_info,
-        parallelism_config=engine_config.parallelism_config,
-    )
+    addresses = get_dp_rpc_addresses(py_env_configs)
     vit_separation = None
     if py_env_configs.vit_config:
         vit_separation = py_env_configs.vit_config.vit_separation

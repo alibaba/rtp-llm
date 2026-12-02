@@ -7,6 +7,14 @@ def init_server_group_args(parser, server_config, distribute_config):
     ##############################################################################################################
     server_group = parser.add_argument_group("Server Configuration")
     server_group.add_argument(
+        "--frontend_metrics_enable",
+        env_name="RTP_LLM_FRONTEND_METRICS_ENABLE",
+        bind_to=(server_config, "frontend_metrics_enable"),
+        type=str2bool,
+        default=False,
+        help="Enable per-request frontend latency and token metrics.",
+    )
+    server_group.add_argument(
         "--frontend_server_count",
         env_name="FRONTEND_SERVER_COUNT",
         bind_to=(server_config, "frontend_server_count"),
@@ -47,14 +55,6 @@ def init_server_group_args(parser, server_config, distribute_config):
         help="前端服务器序号",
     )
     server_group.add_argument(
-        "--vit_server_id",
-        env_name="VIT_SERVER_ID",
-        bind_to=(server_config, "vit_server_id"),
-        type=int,
-        default=0,
-        help="VIT服务器序号",
-    )
-    server_group.add_argument(
         "--worker_info_port_num",
         env_name="WORKER_INFO_PORT_NUM",
         bind_to=[
@@ -70,8 +70,19 @@ def init_server_group_args(parser, server_config, distribute_config):
         env_name="SHUTDOWN_TIMEOUT",
         bind_to=(server_config, "shutdown_timeout"),
         type=int,
-        default=-1,
-        help="Process manager shutdown timeout in seconds. Non-positive values are accepted for compatibility and bounded to the default timeout.",
+        default=600,
+        help="Shutdown drain budget in seconds; SIGKILL follows once exhausted. "
+        "-1 opts out (unbounded drain); other non-positive values fall back to the default.",
+    )
+    server_group.add_argument(
+        "--startup_health_check_timeout",
+        env_name="STARTUP_HEALTH_CHECK_TIMEOUT",
+        bind_to=(server_config, "startup_health_check_timeout"),
+        type=int,
+        default=3600,
+        help="Total bound for the startup health checks (restores the historical "
+        "one-hour pipe wait; slow cold loads stay well under it). -1 opts out "
+        "(unbounded wait); other non-positive values fall back to the default.",
     )
     server_group.add_argument(
         "--frontend_pre_stop_drain_seconds",
@@ -152,4 +163,23 @@ def init_server_group_args(parser, server_config, distribute_config):
         type=int,
         default=1,
         help="Process manager monitor interval in seconds",
+    )
+    server_group.add_argument(
+        "--engine_restart_limit",
+        env_name="ENGINE_RESTART_LIMIT",
+        bind_to=(server_config, "engine_restart_limit"),
+        type=int,
+        default=-1,
+        help="backend 子树死亡后原地重启的次数上限（连续健康 10 分钟后清零）；"
+        "-1 表示按 resident_weights_mode 取默认（prod 为 3，其余为 0）；0 表示关闭，任何子进程死亡都让 start_server 以 1 退出",
+    )
+    server_group.add_argument(
+        "--engine_restart_heartbeat_timeout_s",
+        env_name="ENGINE_RESTART_HEARTBEAT_TIMEOUT_S",
+        bind_to=(server_config, "engine_restart_heartbeat_timeout_s"),
+        type=float,
+        default=30.0,
+        help="开启原地重启的跨机行里，某台机器的心跳或行协调器超过这么多秒没有响应，"
+        "就认为这一行已经丢失：所有机器以 1 退出，不再原地重启。调小能更快停掉对端整机"
+        "故障后卡住的行，但 start_server 偶尔停顿也更容易被误判",
     )

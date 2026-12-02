@@ -6,7 +6,6 @@
 #include "rtp_llm/cpp/config/RoleTypes.h"
 #include "rtp_llm/cpp/config/SpecialTokens.h"
 #include "rtp_llm/cpp/model_utils/AttentionConfig.h"
-#include "rtp_llm/cpp/model_utils/MlaConfig.h"
 #include "rtp_llm/cpp/model_utils/QuantInfo.h"
 #include "rtp_llm/cpp/model_utils/activation_types.h"
 #include "rtp_llm/cpp/model_utils/layernorm_types.h"
@@ -17,6 +16,7 @@
 #include "pybind11/pybind11.h"
 #include "pybind11/cast.h"
 #include "pybind11/stl.h"
+#include <limits>
 
 namespace py = pybind11;
 using namespace rtp_llm;
@@ -168,6 +168,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .value("KERNEL_BLOCK_COMPRESSED", OpaqueBlockEntryCountMode::KERNEL_BLOCK_COMPRESSED)
         .value("STATE_RING", OpaqueBlockEntryCountMode::STATE_RING);
 
+    py::enum_<TpCacheTransferMode>(m, "TpCacheTransferMode")
+        .value("LEGACY", TpCacheTransferMode::LEGACY)
+        .value("REPLICATED", TpCacheTransferMode::REPLICATED)
+        .value("MHA_HEADS", TpCacheTransferMode::MHA_HEADS)
+        .value("LINEAR_QKV", TpCacheTransferMode::LINEAR_QKV);
+
     py::enum_<CpPrefillSliceLayout>(m, "CpPrefillSliceLayout")
         .value("NONE", CpPrefillSliceLayout::NONE)
         .value("PAYLOAD", CpPrefillSliceLayout::PAYLOAD)
@@ -180,6 +186,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .value("ALLTOALL", CPRotateMethod::ALLTOALL)
         .value("PREFILL_CP", CPRotateMethod::PREFILL_CP)
         .value("UNKNOWN", CPRotateMethod::UNKNOWN)
+        .export_values();
+
+    py::enum_<CPAllGatherImpl>(m, "CPAllGatherImpl")
+        .value("LEGACY", CPAllGatherImpl::LEGACY)
+        .value("FUSED", CPAllGatherImpl::FUSED)
         .export_values();
 
     py::enum_<FMHAType>(m, "FMHAType")
@@ -205,12 +216,6 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .value("SPARSE_FLASHMLA", FMHAType::SPARSE_FLASHMLA)
         .value("CP_SPARSE_FLASHMLA", FMHAType::CP_SPARSE_FLASHMLA)
         .value("HEADWISE", FMHAType::HEADWISE);
-
-    py::enum_<MlaOpsType>(m, "MlaOpsType")
-        .value("AUTO", MlaOpsType::AUTO)
-        .value("MHA", MlaOpsType::MHA)
-        .value("FLASH_INFER", MlaOpsType::FLASH_INFER)
-        .value("FLASH_MLA", MlaOpsType::FLASH_MLA);
 
     // Register LayerNormType enum
     py::enum_<LayerNormType>(m, "LayerNormType")
@@ -340,7 +345,6 @@ PYBIND11_MODULE(libth_transformer_config, m) {
     pybind11::class_<DashScGrpcConfig>(m, "DashScGrpcConfig")
         .def(pybind11::init<>())
         .def(pybind11::init<const std::string&>(), pybind11::arg("json_str"))
-        .def_readwrite("max_server_workers", &DashScGrpcConfig::max_server_workers)
         .def("to_string", &DashScGrpcConfig::to_string)
         .def("from_json", &DashScGrpcConfig::from_json)
         .def("get_client_config", &DashScGrpcConfig::get_client_config)
@@ -355,16 +359,15 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 for (const auto& pair : self.get_server_config()) {
                     server_dict[py::str(pair.first)] = pair.second;
                 }
-                return py::make_tuple(client_dict, server_dict, self.max_server_workers);
+                return py::make_tuple(client_dict, server_dict);
             },
             [](py::tuple t) {
-                if (t.size() != 2 && t.size() != 3)
+                if (t.size() != 2)
                     throw std::runtime_error("Invalid DashScGrpcConfig state!");
                 DashScGrpcConfig c;
                 try {
                     py::dict           client_dict = t[0].cast<py::dict>();
                     py::dict           server_dict = t[1].cast<py::dict>();
-                    int                mw          = (t.size() == 3) ? t[2].cast<int>() : 4;
                     std::ostringstream oss;
                     oss << "{\"client_config\": {";
                     bool first = true;
@@ -382,7 +385,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                         first = false;
                         oss << "\"" << py::str(item.first).cast<std::string>() << "\": " << py::cast<int>(item.second);
                     }
-                    oss << "}, \"max_server_workers\": " << (mw > 0 ? mw : 4) << "}";
+                    oss << "}";
                     c.from_json(oss.str());
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("DashScGrpcConfig unpickle error: ") + e.what());
@@ -416,27 +419,24 @@ PYBIND11_MODULE(libth_transformer_config, m) {
     // Register FMHAConfig
     py::class_<FMHAConfig>(m, "FMHAConfig")
         .def(py::init<>())
-        .def_readwrite("enable_fmha", &FMHAConfig::enable_fmha)
         .def_readwrite("enable_flashinfer_trtllm_gen", &FMHAConfig::enable_flashinfer_trtllm_gen)
         .def_readwrite("enable_flashinfer_trt_fmha_v2", &FMHAConfig::enable_flashinfer_trt_fmha_v2)
         .def_readwrite("enable_paged_flashinfer_trt_fmha_v2", &FMHAConfig::enable_paged_flashinfer_trt_fmha_v2)
         .def_readwrite("enable_open_source_fmha", &FMHAConfig::enable_open_source_fmha)
-        .def_readwrite("enable_paged_open_source_fmha", &FMHAConfig::enable_paged_open_source_fmha)
         .def_readwrite("disable_flashinfer_native", &FMHAConfig::disable_flashinfer_native)
         .def_readwrite("disable_flashinfer_hybrid_prefill", &FMHAConfig::disable_flashinfer_hybrid_prefill)
         .def_readwrite("enable_xqa", &FMHAConfig::enable_xqa)
         .def_readwrite("use_aiter_pa", &FMHAConfig::use_aiter_pa)
         .def_readwrite("use_asm_pa", &FMHAConfig::use_asm_pa)
         .def_readwrite("use_triton_pa", &FMHAConfig::use_triton_pa)
+        .def_readwrite("deterministic_gemm", &FMHAConfig::deterministic_gemm)
         .def_readwrite("absorb_opt_len", &FMHAConfig::absorb_opt_len)
         .def("to_string", &FMHAConfig::to_string)
         .def(py::pickle(
             [](const FMHAConfig& self) {
-                return py::make_tuple(self.enable_fmha,
-                                      self.enable_flashinfer_trt_fmha_v2,
+                return py::make_tuple(self.enable_flashinfer_trt_fmha_v2,
                                       self.enable_paged_flashinfer_trt_fmha_v2,
                                       self.enable_open_source_fmha,
-                                      self.enable_paged_open_source_fmha,
                                       self.disable_flashinfer_native,
                                       self.enable_xqa,
                                       self.use_aiter_pa,
@@ -444,26 +444,28 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.use_triton_pa,
                                       self.absorb_opt_len,
                                       self.enable_flashinfer_trtllm_gen,
-                                      self.disable_flashinfer_hybrid_prefill);
+                                      self.disable_flashinfer_hybrid_prefill,
+                                      self.deterministic_gemm);
             },
             [](py::tuple t) {
-                if (t.size() != 13)
-                    throw std::runtime_error("FMHAConfig: expected 13-element state, got " + std::to_string(t.size()));
+                if (t.size() != 11 && t.size() != 12)
+                    throw std::runtime_error("FMHAConfig: expected 11- or 12-element state, got "
+                                             + std::to_string(t.size()));
                 FMHAConfig c;
                 try {
-                    c.enable_fmha                         = t[0].cast<bool>();
-                    c.enable_flashinfer_trt_fmha_v2       = t[1].cast<bool>();
-                    c.enable_paged_flashinfer_trt_fmha_v2 = t[2].cast<bool>();
-                    c.enable_open_source_fmha             = t[3].cast<bool>();
-                    c.enable_paged_open_source_fmha       = t[4].cast<bool>();
-                    c.disable_flashinfer_native           = t[5].cast<bool>();
-                    c.enable_xqa                          = t[6].cast<bool>();
-                    c.use_aiter_pa                        = t[7].cast<bool>();
-                    c.use_asm_pa                          = t[8].cast<bool>();
-                    c.use_triton_pa                       = t[9].cast<bool>();
-                    c.absorb_opt_len                      = t[10].cast<int64_t>();
-                    c.enable_flashinfer_trtllm_gen        = t[11].cast<bool>();
-                    c.disable_flashinfer_hybrid_prefill   = t[12].cast<bool>();
+                    c.enable_flashinfer_trt_fmha_v2       = t[0].cast<bool>();
+                    c.enable_paged_flashinfer_trt_fmha_v2 = t[1].cast<bool>();
+                    c.enable_open_source_fmha             = t[2].cast<bool>();
+                    c.disable_flashinfer_native           = t[3].cast<bool>();
+                    c.enable_xqa                          = t[4].cast<bool>();
+                    c.use_aiter_pa                        = t[5].cast<bool>();
+                    c.use_asm_pa                          = t[6].cast<bool>();
+                    c.use_triton_pa                       = t[7].cast<bool>();
+                    c.absorb_opt_len                      = t[8].cast<int64_t>();
+                    c.enable_flashinfer_trtllm_gen        = t[9].cast<bool>();
+                    c.disable_flashinfer_hybrid_prefill   = t[10].cast<bool>();
+                    if (t.size() == 12)
+                        c.deterministic_gemm = t[11].cast<bool>();
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("FMHAConfig unpickle error: ") + e.what());
                 }
@@ -481,19 +483,30 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("multi_task_prompt_str", &KVCacheConfig::multi_task_prompt_str)
         .def_readwrite("multi_task_prompt_tokens", &KVCacheConfig::multi_task_prompt_tokens)
         .def_readwrite("reserve_block_ratio", &KVCacheConfig::reserve_block_ratio)
-        .def_readwrite("max_block_size_per_item", &KVCacheConfig::max_block_size_per_item)
         .def_readwrite("memory_cache_size_mb", &KVCacheConfig::memory_cache_size_mb)
-        .def_readwrite("memory_cache_sync_timeout_ms", &KVCacheConfig::memory_cache_sync_timeout_ms)
+        .def_readwrite("memory_cache_swa_block_ratio", &KVCacheConfig::memory_cache_swa_block_ratio)
+        .def_readwrite("dsv41_decoder_swa_pool_blocks", &KVCacheConfig::dsv41_decoder_swa_pool_blocks)
+        .def_readwrite("device_host_timeout_ms", &KVCacheConfig::device_host_timeout_ms)
         .def_readwrite("disk_cache_paths", &KVCacheConfig::disk_cache_paths)
         .def_readwrite("disk_cache_size_mb", &KVCacheConfig::disk_cache_size_mb)
         .def_readwrite("disk_cache_buffered_io", &KVCacheConfig::disk_cache_buffered_io)
-        .def_readwrite("disk_cache_sync_timeout_ms", &KVCacheConfig::disk_cache_sync_timeout_ms)
+        .def_readwrite("disk_to_device_timeout_ms", &KVCacheConfig::disk_to_device_timeout_ms)
+        .def_readwrite("host_to_disk_timeout_ms", &KVCacheConfig::host_to_disk_timeout_ms)
+        .def_readwrite("block_tree_last_tier_evict_strategy", &KVCacheConfig::block_tree_last_tier_evict_strategy)
+        .def_readwrite("device_cache_evict_max_pending_bytes", &KVCacheConfig::device_cache_evict_max_pending_bytes)
+        .def_readwrite("host_cache_evict_max_pending_bytes", &KVCacheConfig::host_cache_evict_max_pending_bytes)
         .def_readwrite("disk_cache_staging_block_count", &KVCacheConfig::disk_cache_staging_block_count)
+        .def_readwrite("disk_cache_full_staging_block_count", &KVCacheConfig::disk_cache_full_staging_block_count)
+        .def_readwrite("disk_cache_swa_staging_block_count", &KVCacheConfig::disk_cache_swa_staging_block_count)
+        .def_readwrite("disk_cache_linear_staging_block_count", &KVCacheConfig::disk_cache_linear_staging_block_count)
         .def_readwrite("memory_cache_max_descriptors_per_transfer_batch",
                        &KVCacheConfig::memory_cache_max_descriptors_per_transfer_batch)
+        .def_readwrite("block_tree_task_pool_size", &KVCacheConfig::block_tree_task_pool_size)
         .def_readwrite("block_tree_transfer_worker_count", &KVCacheConfig::block_tree_transfer_worker_count)
         .def_readwrite("block_tree_business_queue_max_size", &KVCacheConfig::block_tree_business_queue_max_size)
         .def_readwrite("block_tree_transfer_queue_max_size", &KVCacheConfig::block_tree_transfer_queue_max_size)
+        .def_readwrite("block_tree_frozen_force_release_timeout_ms",
+                       &KVCacheConfig::block_tree_frozen_force_release_timeout_ms)
         .def_readwrite("block_tree_device_evict_low_watermark_ratio",
                        &KVCacheConfig::block_tree_device_evict_low_watermark_ratio)
         .def_readwrite("block_tree_device_evict_high_watermark_ratio",
@@ -509,13 +522,16 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("reuse_cache_tail_blocks", &KVCacheConfig::reuse_cache_tail_blocks)
         .def_readwrite("linear_pool_blocks", &KVCacheConfig::linear_pool_blocks)
         .def_readwrite("swa_pool_blocks", &KVCacheConfig::swa_pool_blocks)
+        .def_readwrite("enable_linear_cache_reclaim", &KVCacheConfig::enable_linear_cache_reclaim)
+        .def_readwrite("kv_cache_pool_block_weights", &KVCacheConfig::kv_cache_pool_block_weights)
         .def_readwrite("fp8_kv_cache", &KVCacheConfig::fp8_kv_cache)
         .def_readwrite("ssm_state_dtype", &KVCacheConfig::ssm_state_dtype)
         .def_readwrite("kv_cache_mem_mb", &KVCacheConfig::kv_cache_mem_mb)
+        .def_readwrite("target_initialize_gpu_growth_bytes", &KVCacheConfig::target_initialize_gpu_growth_bytes)
+        .def_readwrite("draft_initialize_gpu_growth_bytes", &KVCacheConfig::draft_initialize_gpu_growth_bytes)
         .def_readwrite("seq_size_per_block", &KVCacheConfig::seq_size_per_block)
         .def_readwrite("kernel_seq_size_per_block", &KVCacheConfig::kernel_seq_size_per_block)
         .def_readwrite("test_block_num", &KVCacheConfig::test_block_num)
-        .def_readwrite("use_block_cache", &KVCacheConfig::use_block_cache)
         .def_readwrite("enable_memory_cache", &KVCacheConfig::enable_memory_cache)
         .def_readwrite("enable_disk_cache", &KVCacheConfig::enable_disk_cache)
         .def_readwrite("device_eviction_policy", &KVCacheConfig::device_eviction_policy)
@@ -523,11 +539,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("disk_eviction_policy", &KVCacheConfig::disk_eviction_policy)
         .def_readwrite("dsv4_fixed_pool_blocks", &KVCacheConfig::dsv4_fixed_pool_blocks)
         .def_readwrite("dsv4_hca_state_pool_blocks", &KVCacheConfig::dsv4_hca_state_pool_blocks)
-        .def_readwrite("dsv4_fixed_pool_use_memory", &KVCacheConfig::dsv4_fixed_pool_use_memory)
         .def_readwrite("kvcm_enable_vipserver", &KVCacheConfig::kvcm_enable_vipserver)
         .def_readwrite("kvcm_vipserver_domain", &KVCacheConfig::kvcm_vipserver_domain)
         .def_readwrite("kvcm_server_address", &KVCacheConfig::kvcm_server_address)
         .def_readwrite("kvcm_instance_group", &KVCacheConfig::kvcm_instance_group)
+        .def_readwrite("kvcm_task_timeout_ms", &KVCacheConfig::kvcm_task_timeout_ms)
         .def_readwrite("kvcm_meta_channel_retry_time", &KVCacheConfig::kvcm_meta_channel_retry_time)
         .def_readwrite("kvcm_meta_channel_connection_timeout", &KVCacheConfig::kvcm_meta_channel_connection_timeout)
         .def_readwrite("kvcm_meta_channel_call_timeout", &KVCacheConfig::kvcm_meta_channel_call_timeout)
@@ -574,18 +590,19 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("kv_cache_event_instance_group", &KVCacheConfig::kv_cache_event_instance_group)
         .def_readwrite("kv_cache_event_instance_id", &KVCacheConfig::kv_cache_event_instance_id)
         .def_readwrite("kv_cache_event_host_ip_port", &KVCacheConfig::kv_cache_event_host_ip_port)
+        .def_readwrite("kv_cache_event_snapshot_interval_ms", &KVCacheConfig::kv_cache_event_snapshot_interval_ms)
         .def(py::pickle(
             [](const KVCacheConfig& self) {
                 return py::make_tuple(std::string("KVCacheConfig"),
-                                      9,
+                                      29,
                                       self.reuse_cache,
                                       self.multi_task_prompt,
                                       self.multi_task_prompt_str,
                                       self.multi_task_prompt_tokens,
                                       self.reserve_block_ratio,
-                                      self.max_block_size_per_item,
+                                      py::int_(16),
                                       self.memory_cache_size_mb,
-                                      self.memory_cache_sync_timeout_ms,
+                                      self.device_host_timeout_ms,
                                       self.reuse_cache_tail_blocks,
                                       self.fp8_kv_cache,
                                       self.ssm_state_dtype,
@@ -593,7 +610,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.seq_size_per_block,
                                       self.kernel_seq_size_per_block,
                                       self.test_block_num,
-                                      self.use_block_cache,
+                                      py::int_(-1),
                                       self.enable_device_cache,
                                       self.enable_memory_cache,
                                       self.enable_disk_cache,
@@ -601,7 +618,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.disk_cache_paths,
                                       self.disk_cache_size_mb,
                                       self.disk_cache_buffered_io,
-                                      self.disk_cache_sync_timeout_ms,
+                                      self.disk_to_device_timeout_ms,
                                       self.disk_cache_staging_block_count,
                                       self.device_eviction_policy,
                                       self.memory_eviction_policy,
@@ -629,7 +646,6 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.memory_cache_max_descriptors_per_transfer_batch,
                                       self.dsv4_fixed_pool_blocks,
                                       self.dsv4_hca_state_pool_blocks,
-                                      self.dsv4_fixed_pool_use_memory,
                                       self.block_tree_full_prefix_scan_interval_ms,
                                       self.block_tree_transfer_worker_count,
                                       self.block_tree_business_queue_max_size,
@@ -647,26 +663,93 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.kv_cache_event_host_ip_port,
                                       self.enable_crc,
                                       self.linear_pool_blocks,
-                                      self.swa_pool_blocks);
+                                      self.swa_pool_blocks,
+                                      self.memory_cache_swa_block_ratio,
+                                      self.dsv41_decoder_swa_pool_blocks,
+                                      self.kvcm_task_timeout_ms,
+                                      self.kv_cache_event_snapshot_interval_ms,
+                                      self.host_to_disk_timeout_ms,
+                                      self.host_cache_evict_max_pending_bytes,
+                                      self.block_tree_task_pool_size,
+                                      self.block_tree_frozen_force_release_timeout_ms,
+                                      // v24 appends the linear history reclaim flag and v25
+                                      // the per-pool block weights at the tail so indices 0-78
+                                      // stay identical to main's v23.
+                                      self.enable_linear_cache_reclaim,
+                                      self.kv_cache_pool_block_weights,
+                                      self.block_tree_last_tier_evict_strategy,
+                                      self.device_cache_evict_max_pending_bytes,
+                                      self.disk_cache_full_staging_block_count,
+                                      self.disk_cache_swa_staging_block_count,
+                                      self.disk_cache_linear_staging_block_count);
             },
             [](py::tuple t) {
-                const py::tuple tail_state = t;
-                const bool has_tail_fields = t.size() == 72 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 9;
-                if (has_tail_fields) {
+                // Pickle version ladder after merging main #1643 (dsv41 btc):
+                // v9  = ours enable_linear_cache_reclaim (size 71);
+                // v10 = ours reclaim + pool weights (size 72) or reclaim +
+                //       main's pool budgets (size 73);
+                // v11 = ours reclaim + weights + main's pool budgets (size 74);
+                // v24 = main's v23 (79 fields) + enable_linear_cache_reclaim appended
+                //       at the tail (size 80), keeping main's indices untouched;
+                // v25 = v24 + kv_cache_pool_block_weights appended at the tail
+                //       (size 81).
+                // Each step strips its tail fields and steps the version down so
+                // both families' older states keep decoding through main's ladder.
+                const py::tuple extended_state = t;
+                const auto extended_version = t.size() > 1 && py::isinstance<py::int_>(t[1]) ? t[1].cast<int>() : -1;
+                // v29 appends staging counts to v28. The earlier staging branch appended them to v25.
+                const bool has_v29_staging = extended_version == 29 && t.size() == 86;
+                const bool has_v26_staging = extended_version == 26 && t.size() == 84;
+                const bool has_eviction_fields = has_v29_staging || (extended_version == 28 && t.size() == 83)
+                                                 || (extended_version == 27 && t.size() == 86)
+                                                 || (extended_version == 26 && t.size() == 85);
+                if (has_eviction_fields || has_v26_staging) {
+                    t    = t[py::slice(0, 81, 1)].cast<py::tuple>();
+                    t[1] = py::int_(25);
+                }
+                const py::tuple pool_weights_v25_state = t;
+                const bool      has_v25_pool_weights_field =
+                    t.size() == 81 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 25;
+                if (has_v25_pool_weights_field) {
+                    // Drop the tail per-pool weights; indices 0-79 become v24.
+                    t    = t[py::slice(0, 80, 1)].cast<py::tuple>();
+                    t[1] = py::int_(24);
+                }
+                const py::tuple reclaim_v24_state = t;
+                const bool      has_v24_reclaim_field =
+                    t.size() == 80 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 24;
+                if (has_v24_reclaim_field) {
+                    // Drop the tail reclaim flag; indices 0-78 become main's v23.
+                    t    = t[py::slice(0, 79, 1)].cast<py::tuple>();
+                    t[1] = py::int_(23);
+                }
+                const py::tuple merged_pool_state = t;
+                const bool      has_merged_pool_fields =
+                    t.size() == 74 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 11;
+                if (has_merged_pool_fields) {
+                    t    = t[py::slice(0, 72, 1)].cast<py::tuple>();
+                    t[1] = py::int_(10);
+                }
+                const py::tuple pool_weights_state = t;
+                const bool      has_pool_weights_field =
+                    t.size() == 72 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 10;
+                if (has_pool_weights_field) {
+                    t    = t[py::slice(0, 71, 1)].cast<py::tuple>();
+                    t[1] = py::int_(9);
+                }
+                const py::tuple reclaim_pool_state = t;
+                const bool      has_reclaim_pool_fields =
+                    t.size() == 73 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 10;
+                if (has_reclaim_pool_fields) {
+                    t    = t[py::slice(0, 71, 1)].cast<py::tuple>();
+                    t[1] = py::int_(9);
+                }
+                const py::tuple reclaim_state = t;
+                const bool      has_reclaim_field =
+                    t.size() == 71 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 9;
+                if (has_reclaim_field) {
                     t    = t[py::slice(0, 70, 1)].cast<py::tuple>();
                     t[1] = py::int_(8);
-                }
-                const py::tuple crc_state = t;
-                const bool has_crc_field  = t.size() == 70 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 8;
-                if (has_crc_field) {
-                    t    = t[py::slice(0, 69, 1)].cast<py::tuple>();
-                    t[1] = py::int_(7);
-                }
-                const py::tuple event_state = t;
-                const bool has_event_fields = t.size() == 69 && py::isinstance<py::int_>(t[1]) && t[1].cast<int>() == 7;
-                if (has_event_fields) {
-                    t    = t[py::slice(0, 64, 1)].cast<py::tuple>();
-                    t[1] = py::int_(6);
                 }
                 constexpr size_t kLegacyFieldCount               = 55;
                 constexpr size_t kQueueConfigFieldCount          = 64;
@@ -674,10 +757,15 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 constexpr size_t kQueueConfigWriteSyncFieldCount = 65;
                 constexpr size_t kPinnedHostFieldCount           = 64;
                 constexpr size_t kReserveRemovedFieldCount       = 63;
-                constexpr size_t kCurrentFieldCount              = 62;
-                if (t.size() < 2 || !py::isinstance<py::str>(t[0]) || !py::isinstance<py::int_>(t[1])) {
+                constexpr size_t kV6FieldCount                   = 62;
+                // Tuple sizes for versions 7 through 23, including the tag and version.
+                constexpr size_t kExtendedStateSizes[] = {
+                    69, 70, 72, 78, 80, 84, 88, 89, 90, 91, 92, 94, 95, 96, 82, 80, 79};
+                if (t.size() < 2 || !py::isinstance<py::str>(t[0]) || !py::isinstance<py::int_>(t[1])
+                    || t[0].cast<std::string>() != "KVCacheConfig") {
                     throw std::runtime_error("invalid KVCacheConfig state");
                 }
+
                 const int  version = t[1].cast<int>();
                 const bool valid_legacy_state =
                     version == 1 && (t.size() == kLegacyFieldCount + 2 || t.size() == kQueueConfigFieldCount + 2);
@@ -686,82 +774,116 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     version == 3 && t.size() == kQueueConfigWriteSyncFieldCount + 2;
                 const bool valid_pinned_host_state     = version == 4 && t.size() == kPinnedHostFieldCount + 2;
                 const bool valid_reserve_removed_state = version == 5 && t.size() == kReserveRemovedFieldCount + 2;
-                const bool valid_current_state         = version == 6 && t.size() == kCurrentFieldCount + 2;
-                if (t[0].cast<std::string>() != "KVCacheConfig"
-                    || (!valid_legacy_state && !valid_write_sync_state && !valid_queue_write_sync_state
-                        && !valid_pinned_host_state && !valid_reserve_removed_state && !valid_current_state)) {
+                const bool valid_v6_state              = version == 6 && t.size() == kV6FieldCount + 2;
+                const bool valid_extended_state =
+                    version >= 7 && version <= 23 && t.size() == kExtendedStateSizes[version - 7];
+                if (!valid_legacy_state && !valid_write_sync_state && !valid_queue_write_sync_state
+                    && !valid_pinned_host_state && !valid_reserve_removed_state && !valid_v6_state
+                    && !valid_extended_state) {
                     throw std::runtime_error("invalid KVCacheConfig state");
                 }
 
                 KVCacheConfig c;
+                // The compact layout starts at version 21. Version 22 drops the abort ratios.
+                const bool   compact_state       = version >= 21;
+                const size_t retired_abort_slots = version == 21 ? 2 : 0;
+                // Version 23 drops the fixed-pool placement flag from slot 53.
+                const auto field = [&](size_t index) { return t[index - (version >= 23 && index > 53 ? 1 : 0)]; };
+                if (version >= 11) {
+                    c.memory_cache_swa_block_ratio  = field(compact_state ? 72 : 78).cast<double>();
+                    c.dsv41_decoder_swa_pool_blocks = field(compact_state ? 73 : 79).cast<uint32_t>();
+                }
+                if (version >= 12) {
+                    c.kvcm_task_timeout_ms                = field(compact_state ? 74 : 80).cast<int>();
+                    c.kv_cache_event_snapshot_interval_ms = field(compact_state ? 75 : 83).cast<int>();
+                }
+                if (version >= 14) {
+                    c.host_to_disk_timeout_ms = field(compact_state ? 76 : 88).cast<int64_t>();
+                }
+                if (version >= 17) {
+                    c.host_cache_evict_max_pending_bytes =
+                        field(compact_state ? 77 + retired_abort_slots : 91).cast<int64_t>();
+                }
+                if (version >= 19) {
+                    c.block_tree_task_pool_size = field(compact_state ? 78 + retired_abort_slots : 94).cast<int>();
+                }
+                if (version >= 20) {
+                    c.block_tree_frozen_force_release_timeout_ms =
+                        field(compact_state ? 79 + retired_abort_slots : 95).cast<int64_t>();
+                    if (c.block_tree_frozen_force_release_timeout_ms < 0
+                        || c.block_tree_frozen_force_release_timeout_ms > std::numeric_limits<int>::max()) {
+                        throw std::runtime_error(
+                            "invalid KVCacheConfig frozen recovery timing: expected force release timeout in [0, INT_MAX]");
+                    }
+                }
+
                 // Legacy indices include host pinning (removed in v4) and the absolute reserve (removed in v5).
                 const auto value = [&](size_t index) {
-                    return t[index + 2 - (version >= 4 && index > 18 ? 1 : 0) - (version >= 5 && index > 49 ? 1 : 0)];
+                    return field(index + 2 - (version >= 4 && index > 18 ? 1 : 0)
+                                 - (version >= 5 && index > 49 ? 1 : 0));
                 };
-                c.reuse_cache                          = value(0).cast<bool>();
-                c.multi_task_prompt                    = value(1).cast<std::string>();
-                c.multi_task_prompt_str                = value(2).cast<std::string>();
-                c.multi_task_prompt_tokens             = value(3).cast<std::map<std::string, std::vector<int>>>();
-                c.reserve_block_ratio                  = value(4).cast<int64_t>();
-                c.max_block_size_per_item              = value(5).cast<int>();
-                c.memory_cache_size_mb                 = value(6).cast<int64_t>();
-                c.memory_cache_sync_timeout_ms         = value(7).cast<int64_t>();
-                if (has_tail_fields) {
-                    c.reuse_cache_tail_blocks = tail_state[10].cast<int>();
-                    c.linear_pool_blocks      = tail_state[70].cast<uint32_t>();
-                    c.swa_pool_blocks         = tail_state[71].cast<uint32_t>();
+                c.reuse_cache              = value(0).cast<bool>();
+                c.multi_task_prompt        = value(1).cast<std::string>();
+                c.multi_task_prompt_str    = value(2).cast<std::string>();
+                c.multi_task_prompt_tokens = value(3).cast<std::map<std::string, std::vector<int>>>();
+                c.reserve_block_ratio      = value(4).cast<int64_t>();
+                c.memory_cache_size_mb     = value(6).cast<int64_t>();
+                c.device_host_timeout_ms   = value(7).cast<int64_t>();
+                if (version >= 9) {
+                    c.reuse_cache_tail_blocks = t[10].cast<int>();
+                    c.linear_pool_blocks      = field(70).cast<uint32_t>();
+                    c.swa_pool_blocks         = field(71).cast<uint32_t>();
                     if (c.reuse_cache_tail_blocks <= 0 || c.linear_pool_blocks == 1 || c.swa_pool_blocks == 1
                         || c.linear_pool_blocks > static_cast<uint32_t>(std::numeric_limits<int>::max())
                         || c.swa_pool_blocks > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
                         throw std::runtime_error("invalid KVCacheConfig tail or pool blocks");
                     }
                 }
-                c.fp8_kv_cache                         = value(9).cast<int>();
-                c.ssm_state_dtype                      = value(10).cast<std::string>();
-                c.kv_cache_mem_mb                      = value(11).cast<int64_t>();
-                c.seq_size_per_block                   = value(12).cast<int>();
-                c.kernel_seq_size_per_block            = value(13).cast<int>();
-                c.test_block_num                       = value(14).cast<int>();
-                c.use_block_cache                      = value(15).cast<int>();
-                c.enable_device_cache                  = value(16).cast<bool>();
-                c.enable_memory_cache                  = value(17).cast<bool>();
-                c.enable_disk_cache                    = value(19).cast<bool>();
-                c.enable_remote_cache                  = value(20).cast<bool>();
-                c.disk_cache_paths                     = value(21).cast<std::string>();
-                c.disk_cache_size_mb                   = value(22).cast<int64_t>();
-                c.disk_cache_buffered_io               = value(23).cast<bool>();
-                c.disk_cache_sync_timeout_ms           = value(24).cast<int64_t>();
-                c.disk_cache_staging_block_count       = value(25).cast<int64_t>();
-                c.device_eviction_policy               = value(26).cast<std::string>();
-                c.memory_eviction_policy               = value(27).cast<std::string>();
-                c.disk_eviction_policy                 = value(28).cast<std::string>();
-                c.kvcm_enable_vipserver                = value(29).cast<bool>();
-                c.kvcm_vipserver_domain                = value(30).cast<std::string>();
-                c.kvcm_server_address                  = value(31).cast<std::string>();
-                c.kvcm_instance_group                  = value(32).cast<std::string>();
-                c.kvcm_meta_channel_retry_time         = value(33).cast<uint32_t>();
-                c.kvcm_meta_channel_connection_timeout = value(34).cast<uint32_t>();
-                c.kvcm_meta_channel_call_timeout       = value(35).cast<uint32_t>();
-                c.kvcm_storage_thread_num              = value(36).cast<uint32_t>();
-                c.kvcm_storage_queue_size              = value(37).cast<uint32_t>();
-                c.kvcm_put_timeout_ms                  = value(38).cast<int>();
-                c.kvcm_get_timeout_ms                  = value(39).cast<int>();
-                c.kvcm_model_sdk_config                = value(40).cast<std::string>();
-                c.kvcm_model_user_data                 = value(41).cast<std::string>();
-                c.kvcm_model_extra_info                = value(42).cast<std::string>();
-                c.kvcm_instance_id_salt                = value(43).cast<std::string>();
-                c.kvcm_asyncwrapper_thread_num         = value(44).cast<size_t>();
-                c.kvcm_asyncwrapper_queue_size         = value(45).cast<size_t>();
-                c.kvcm_get_broadcast_timeout           = value(46).cast<int>();
-                c.kvcm_put_broadcast_timeout           = value(47).cast<int>();
-                c.kvcm_client_config                   = value(48).cast<std::string>();
+                c.fp8_kv_cache                                    = value(9).cast<int>();
+                c.ssm_state_dtype                                 = value(10).cast<std::string>();
+                c.kv_cache_mem_mb                                 = value(11).cast<int64_t>();
+                c.seq_size_per_block                              = value(12).cast<int>();
+                c.kernel_seq_size_per_block                       = value(13).cast<int>();
+                c.test_block_num                                  = value(14).cast<int>();
+                c.enable_device_cache                             = value(16).cast<bool>();
+                c.enable_memory_cache                             = value(17).cast<bool>();
+                c.enable_disk_cache                               = value(19).cast<bool>();
+                c.enable_remote_cache                             = value(20).cast<bool>();
+                c.disk_cache_paths                                = value(21).cast<std::string>();
+                c.disk_cache_size_mb                              = value(22).cast<int64_t>();
+                c.disk_cache_buffered_io                          = value(23).cast<bool>();
+                c.disk_to_device_timeout_ms                       = value(24).cast<int64_t>();
+                c.disk_cache_staging_block_count                  = value(25).cast<int64_t>();
+                c.device_eviction_policy                          = value(26).cast<std::string>();
+                c.memory_eviction_policy                          = value(27).cast<std::string>();
+                c.disk_eviction_policy                            = value(28).cast<std::string>();
+                c.kvcm_enable_vipserver                           = value(29).cast<bool>();
+                c.kvcm_vipserver_domain                           = value(30).cast<std::string>();
+                c.kvcm_server_address                             = value(31).cast<std::string>();
+                c.kvcm_instance_group                             = value(32).cast<std::string>();
+                c.kvcm_meta_channel_retry_time                    = value(33).cast<uint32_t>();
+                c.kvcm_meta_channel_connection_timeout            = value(34).cast<uint32_t>();
+                c.kvcm_meta_channel_call_timeout                  = value(35).cast<uint32_t>();
+                c.kvcm_storage_thread_num                         = value(36).cast<uint32_t>();
+                c.kvcm_storage_queue_size                         = value(37).cast<uint32_t>();
+                c.kvcm_put_timeout_ms                             = value(38).cast<int>();
+                c.kvcm_get_timeout_ms                             = value(39).cast<int>();
+                c.kvcm_model_sdk_config                           = value(40).cast<std::string>();
+                c.kvcm_model_user_data                            = value(41).cast<std::string>();
+                c.kvcm_model_extra_info                           = value(42).cast<std::string>();
+                c.kvcm_instance_id_salt                           = value(43).cast<std::string>();
+                c.kvcm_asyncwrapper_thread_num                    = value(44).cast<size_t>();
+                c.kvcm_asyncwrapper_queue_size                    = value(45).cast<size_t>();
+                c.kvcm_get_broadcast_timeout                      = value(46).cast<int>();
+                c.kvcm_put_broadcast_timeout                      = value(47).cast<int>();
+                c.kvcm_client_config                              = value(48).cast<std::string>();
                 c.memory_cache_max_descriptors_per_transfer_batch = value(50).cast<int64_t>();
                 c.dsv4_fixed_pool_blocks                          = value(51).cast<uint32_t>();
                 c.dsv4_hca_state_pool_blocks                      = value(52).cast<uint32_t>();
-                c.dsv4_fixed_pool_use_memory                      = value(53).cast<bool>();
                 c.block_tree_full_prefix_scan_interval_ms         = value(54).cast<int64_t>();
                 if ((valid_legacy_state && t.size() == kQueueConfigFieldCount + 2) || valid_queue_write_sync_state
-                    || valid_pinned_host_state || valid_reserve_removed_state || valid_current_state) {
+                    || valid_pinned_host_state || valid_reserve_removed_state || valid_v6_state
+                    || valid_extended_state) {
                     c.block_tree_transfer_worker_count             = value(55).cast<int64_t>();
                     c.block_tree_business_queue_max_size           = value(56).cast<int64_t>();
                     c.block_tree_transfer_queue_max_size           = value(57).cast<int64_t>();
@@ -773,15 +895,68 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.block_tree_disk_evict_high_watermark_ratio   = value(63).cast<double>();
                 }
                 // Legacy write-sync fields are intentionally ignored.
-                if (has_event_fields) {
-                    c.kv_cache_event_publisher_type   = event_state[64].cast<std::string>();
-                    c.kv_cache_event_manager_endpoint = event_state[65].cast<std::string>();
-                    c.kv_cache_event_instance_group   = event_state[66].cast<std::string>();
-                    c.kv_cache_event_instance_id      = event_state[67].cast<std::string>();
-                    c.kv_cache_event_host_ip_port     = event_state[68].cast<std::string>();
+                if (version >= 7) {
+                    c.kv_cache_event_publisher_type   = field(64).cast<std::string>();
+                    c.kv_cache_event_manager_endpoint = field(65).cast<std::string>();
+                    c.kv_cache_event_instance_group   = field(66).cast<std::string>();
+                    c.kv_cache_event_instance_id      = field(67).cast<std::string>();
+                    c.kv_cache_event_host_ip_port     = field(68).cast<std::string>();
                 }
-                if (has_crc_field) {
-                    c.enable_crc = crc_state[69].cast<bool>();
+                if (version >= 8) {
+                    c.enable_crc = field(69).cast<bool>();
+                }
+                if (has_reclaim_field) {
+                    c.enable_linear_cache_reclaim = reclaim_state[70].cast<bool>();
+                }
+                if (has_v24_reclaim_field) {
+                    // v24 appended the reclaim flag at index 79 after main's v23 fields.
+                    c.enable_linear_cache_reclaim = reclaim_v24_state[79].cast<bool>();
+                }
+                if (has_v25_pool_weights_field) {
+                    // v25 appended the per-pool weights at index 80 after v24.
+                    c.kv_cache_pool_block_weights = pool_weights_v25_state[80].cast<std::string>();
+                }
+                if (has_eviction_fields) {
+                    c.block_tree_last_tier_evict_strategy  = extended_state[81].cast<std::string>();
+                    c.device_cache_evict_max_pending_bytes = extended_state[82].cast<int64_t>();
+                }
+                if (has_v29_staging || has_v26_staging) {
+                    const size_t offset = has_v29_staging ? 83 : 81;
+                    c.disk_cache_full_staging_block_count   = extended_state[offset].cast<std::optional<int64_t>>();
+                    c.disk_cache_swa_staging_block_count    = extended_state[offset + 1].cast<std::optional<int64_t>>();
+                    c.disk_cache_linear_staging_block_count = extended_state[offset + 2].cast<std::optional<int64_t>>();
+                }
+                if (has_pool_weights_field) {
+                    c.kv_cache_pool_block_weights = pool_weights_state[71].cast<std::string>();
+                }
+                if (has_merged_pool_fields) {
+                    // Merged v11 state: our reclaim fields at 70/71, main's
+                    // per-pool budgets at 72/73; reuse_cache_tail_blocks keeps
+                    // its shared mid-tuple slot (index 10).
+                    c.reuse_cache_tail_blocks     = merged_pool_state[10].cast<int>();
+                    c.enable_linear_cache_reclaim = merged_pool_state[70].cast<bool>();
+                    c.kv_cache_pool_block_weights = merged_pool_state[71].cast<std::string>();
+                    c.linear_pool_blocks          = merged_pool_state[72].cast<uint32_t>();
+                    c.swa_pool_blocks             = merged_pool_state[73].cast<uint32_t>();
+                    if (c.reuse_cache_tail_blocks <= 0 || c.linear_pool_blocks == 1 || c.swa_pool_blocks == 1
+                        || c.linear_pool_blocks > static_cast<uint32_t>(std::numeric_limits<int>::max())
+                        || c.swa_pool_blocks > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+                        throw std::runtime_error("invalid KVCacheConfig tail or pool blocks");
+                    }
+                }
+                if (has_reclaim_pool_fields) {
+                    // Merged v10 state: our reclaim at 70, main's per-pool
+                    // budgets at 71/72; reuse_cache_tail_blocks keeps its
+                    // shared mid-tuple slot (index 10).
+                    c.reuse_cache_tail_blocks     = reclaim_pool_state[10].cast<int>();
+                    c.enable_linear_cache_reclaim = reclaim_pool_state[70].cast<bool>();
+                    c.linear_pool_blocks          = reclaim_pool_state[71].cast<uint32_t>();
+                    c.swa_pool_blocks             = reclaim_pool_state[72].cast<uint32_t>();
+                    if (c.reuse_cache_tail_blocks <= 0 || c.linear_pool_blocks == 1 || c.swa_pool_blocks == 1
+                        || c.linear_pool_blocks > static_cast<uint32_t>(std::numeric_limits<int>::max())
+                        || c.swa_pool_blocks > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+                        throw std::runtime_error("invalid KVCacheConfig tail or pool blocks");
+                    }
                 }
                 return c;
             }));
@@ -789,9 +964,6 @@ PYBIND11_MODULE(libth_transformer_config, m) {
     // Register ProfilingDebugLoggingConfig
     py::class_<ProfilingDebugLoggingConfig>(m, "ProfilingDebugLoggingConfig")
         .def(py::init<>())
-        .def_readwrite("trace_memory", &ProfilingDebugLoggingConfig::trace_memory)
-        .def_readwrite("enable_device_perf", &ProfilingDebugLoggingConfig::enable_device_perf)
-        .def_readwrite("ft_core_dump_on_exception", &ProfilingDebugLoggingConfig::ft_core_dump_on_exception)
         .def_readwrite("ft_alog_conf_path", &ProfilingDebugLoggingConfig::ft_alog_conf_path)
         .def_readwrite("gen_timeline_sync", &ProfilingDebugLoggingConfig::gen_timeline_sync)
         .def_readwrite("timeline_start_step", &ProfilingDebugLoggingConfig::timeline_start_step)
@@ -805,12 +977,18 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("enable_detail_log", &ProfilingDebugLoggingConfig::enable_detail_log)
         .def_readwrite("check_nan", &ProfilingDebugLoggingConfig::check_nan)
         .def_readwrite("enable_model_inputs_log", &ProfilingDebugLoggingConfig::enable_model_inputs_log)
+        .def_readwrite("enable_batch_record", &ProfilingDebugLoggingConfig::enable_batch_record)
+        .def_readwrite("record_queue_size", &ProfilingDebugLoggingConfig::record_queue_size)
+        .def_readwrite("record_decode_sample_rate", &ProfilingDebugLoggingConfig::record_decode_sample_rate)
         .def("to_string", &ProfilingDebugLoggingConfig::to_string)
         .def(py::pickle(
             [](const ProfilingDebugLoggingConfig& self) {
-                return py::make_tuple(self.trace_memory,
-                                      self.enable_device_perf,
-                                      self.ft_core_dump_on_exception,
+                // The first three slots are reserved: trace_memory,
+                // enable_device_perf and ft_core_dump_on_exception were
+                // removed; literals keep the legacy pickle layout.
+                return py::make_tuple(false,
+                                      false,
+                                      false,
                                       self.ft_alog_conf_path,
                                       self.gen_timeline_sync,
                                       self.timeline_start_step,
@@ -823,19 +1001,23 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.debug_start_fake_process,
                                       self.enable_detail_log,
                                       self.check_nan,
-                                      self.enable_model_inputs_log);
+                                      self.enable_model_inputs_log,
+                                      self.enable_batch_record,
+                                      self.record_queue_size,
+                                      self.record_decode_sample_rate);
             },
             [](py::tuple t) {
-                if (t.size() != 12 && t.size() != 13 && t.size() != 15 && t.size() != 16)
+                if (t.size() != 12 && t.size() != 13 && t.size() != 15 && t.size() != 16 && t.size() != 19)
                     throw std::runtime_error("Invalid state!");
 
                 ProfilingDebugLoggingConfig c;
                 try {
-                    c.trace_memory              = t[0].cast<bool>();
-                    c.enable_device_perf        = t[1].cast<bool>();
-                    c.ft_core_dump_on_exception = t[2].cast<bool>();
-                    c.ft_alog_conf_path         = t[3].cast<std::string>();
-                    c.gen_timeline_sync         = t[4].cast<bool>();
+                    // Slots 0-2 are legacy reserved slots (removed fields).
+                    (void)t[0].cast<bool>();
+                    (void)t[1].cast<bool>();
+                    (void)t[2].cast<bool>();
+                    c.ft_alog_conf_path = t[3].cast<std::string>();
+                    c.gen_timeline_sync = t[4].cast<bool>();
                     if (t.size() == 12 || t.size() == 13) {
                         c.torch_cuda_profiler_dir  = t[5].cast<std::string>();
                         c.log_file_backup_count    = t[6].cast<int>();
@@ -858,8 +1040,13 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                         c.debug_start_fake_process = t[12].cast<bool>();
                         c.enable_detail_log        = t[13].cast<bool>();
                         c.check_nan                = t[14].cast<bool>();
-                        if (t.size() == 16) {
+                        if (t.size() >= 16) {
                             c.enable_model_inputs_log = t[15].cast<bool>();
+                        }
+                        if (t.size() >= 19) {
+                            c.enable_batch_record       = t[16].cast<bool>();
+                            c.record_queue_size         = t[17].cast<int64_t>();
+                            c.record_decode_sample_rate = t[18].cast<double>();
                         }
                     }
                 } catch (const std::exception& e) {
@@ -879,102 +1066,85 @@ PYBIND11_MODULE(libth_transformer_config, m) {
             [](py::object) { return HWKernelConfig::kGenerationPrefillCudaGraphMaxCaptureBuckets; })
         .def_property_readonly_static("generation_prefill_cuda_graph_max_requests_limit",
                                       [](py::object) { return HWKernelConfig::kGenerationPrefillCudaGraphMaxRequests; })
-        .def_readwrite("deep_gemm_num_sm", &HWKernelConfig::deep_gemm_num_sm)
-        .def_readwrite("arm_gemm_use_kai", &HWKernelConfig::arm_gemm_use_kai)
-        .def_readwrite("enable_multi_block_mode", &HWKernelConfig::enable_multi_block_mode)
-        .def_readwrite("ft_disable_custom_ar", &HWKernelConfig::ft_disable_custom_ar)
-        .def_readwrite("rocm_hipblaslt_config", &HWKernelConfig::rocm_hipblaslt_config)
         .def_readwrite("use_swizzleA", &HWKernelConfig::use_swizzleA)
         .def_readwrite("enable_cuda_graph", &HWKernelConfig::enable_cuda_graph)
+        .def_readwrite("enable_dynamic_decode_backend", &HWKernelConfig::enable_dynamic_decode_backend)
+        .def_readwrite("dyn_decode_gate_thresholds", &HWKernelConfig::dyn_decode_gate_thresholds)
         .def_readwrite("enable_cuda_graph_debug_mode", &HWKernelConfig::enable_cuda_graph_debug_mode)
         .def_readwrite("generation_prefill_cuda_graph_max_requests",
                        &HWKernelConfig::generation_prefill_cuda_graph_max_requests)
         .def_readwrite("generation_prefill_capture_token_buckets",
                        &HWKernelConfig::generation_prefill_capture_token_buckets)
-        .def_readwrite("enable_native_cuda_graph", &HWKernelConfig::enable_native_cuda_graph)
-        .def_readwrite("num_native_cuda_graph", &HWKernelConfig::num_native_cuda_graph)
         .def_readwrite("prefill_capture_seq_lens", &HWKernelConfig::prefill_capture_seq_lens)
         .def_readwrite("decode_capture_batch_sizes", &HWKernelConfig::decode_capture_batch_sizes)
+        .def_readwrite("enable_decode_cascade_attention", &HWKernelConfig::enable_decode_cascade_attention)
         .def_readwrite("disable_dpc_random", &HWKernelConfig::disable_dpc_random)
         .def_readwrite("rocm_disable_custom_ag", &HWKernelConfig::rocm_disable_custom_ag)
+        .def_readwrite("enable_fuse_kernels", &HWKernelConfig::enable_fuse_kernels)
+        .def_readwrite("glm5_cp_opt", &HWKernelConfig::glm5_cp_opt)
+        .def_readwrite("enable_glm5_cmp", &HWKernelConfig::enable_glm5_cmp)
         .def("to_string", &HWKernelConfig::to_string)
         .def(py::pickle(
             [](const HWKernelConfig& self) {
-                return py::make_tuple(self.deep_gemm_num_sm,
-                                      self.arm_gemm_use_kai,
-                                      self.enable_multi_block_mode,
-                                      self.ft_disable_custom_ar,
-                                      self.rocm_hipblaslt_config,
-                                      self.use_swizzleA,
+                return py::make_tuple(self.use_swizzleA,
                                       self.enable_cuda_graph,
                                       self.enable_cuda_graph_debug_mode,
-                                      self.enable_native_cuda_graph,
-                                      self.num_native_cuda_graph,
                                       self.prefill_capture_seq_lens,
                                       self.decode_capture_batch_sizes,
-                                      self.disable_dpc_random,
-                                      self.rocm_disable_custom_ag,
                                       self.generation_prefill_cuda_graph_max_requests,
-                                      self.generation_prefill_capture_token_buckets);
+                                      self.generation_prefill_capture_token_buckets,
+                                      self.enable_decode_cascade_attention,
+                                      0,  // Reserved retired decode-capacity slot.
+                                      self.enable_decode_cascade_attention,
+                                      self.enable_dynamic_decode_backend,
+                                      self.dyn_decode_gate_thresholds,
+                                      self.enable_fuse_kernels,
+                                      self.glm5_cp_opt,
+                                      self.enable_glm5_cmp);
             },
             [](py::tuple t) {
-                if (t.size() != 14 && t.size() != 16)
+                if (t.size() != 5 && t.size() != 7 && t.size() != 8 && t.size() != 9 && t.size() != 10 && t.size() != 11
+                    && t.size() != 12 && t.size() != 13 && t.size() != 15)
                     throw std::runtime_error("Invalid state!");
                 HWKernelConfig c;
                 try {
-                    c.deep_gemm_num_sm             = t[0].cast<int>();
-                    c.arm_gemm_use_kai             = t[1].cast<bool>();
-                    c.enable_multi_block_mode      = t[2].cast<bool>();
-                    c.ft_disable_custom_ar         = t[3].cast<bool>();
-                    c.rocm_hipblaslt_config        = t[4].cast<std::string>();
-                    c.use_swizzleA                 = t[5].cast<bool>();
-                    c.enable_cuda_graph            = t[6].cast<bool>();
-                    c.enable_cuda_graph_debug_mode = t[7].cast<bool>();
-                    c.enable_native_cuda_graph     = t[8].cast<bool>();
-                    c.num_native_cuda_graph        = t[9].cast<int>();
-                    c.prefill_capture_seq_lens     = t[10].cast<std::vector<int>>();
-                    c.decode_capture_batch_sizes   = t[11].cast<std::vector<int>>();
-                    c.disable_dpc_random           = t[12].cast<bool>();
-                    c.rocm_disable_custom_ag       = t[13].cast<bool>();
-                    if (t.size() == 16) {
-                        c.generation_prefill_cuda_graph_max_requests = t[14].cast<int>();
-                        c.generation_prefill_capture_token_buckets   = t[15].cast<std::vector<int>>();
+                    c.use_swizzleA                 = t[0].cast<bool>();
+                    c.enable_cuda_graph            = t[1].cast<bool>();
+                    c.enable_cuda_graph_debug_mode = t[2].cast<bool>();
+                    c.prefill_capture_seq_lens     = t[3].cast<std::vector<int>>();
+                    c.decode_capture_batch_sizes   = t[4].cast<std::vector<int>>();
+                    if (t.size() >= 7) {
+                        c.generation_prefill_cuda_graph_max_requests = t[5].cast<int>();
+                        c.generation_prefill_capture_token_buckets   = t[6].cast<std::vector<int>>();
+                    }
+                    if (t.size() >= 8) {
+                        c.enable_decode_cascade_attention = t[7].cast<bool>();
+                    }
+                    // Sizes 9/10 carry the retired independent decode capacity
+                    // at t[8] (ignored; capacity is derived from buckets); the
+                    // 10-tuple additionally re-states the cascade flag at t[9].
+                    if (t.size() >= 10) {
+                        c.enable_decode_cascade_attention = t[9].cast<bool>();
+                    }
+                    // GLM5 emitted 11- and 13-tuples before dynamic decode
+                    // landed on main, whose first emitted tuple has 12 fields.
+                    if (t.size() == 11 || t.size() == 13) {
+                        c.enable_fuse_kernels = t[10].cast<bool>();
+                        if (t.size() == 13) {
+                            c.glm5_cp_opt     = t[11].cast<bool>();
+                            c.enable_glm5_cmp = t[12].cast<bool>();
+                        }
+                    } else if (t.size() == 12 || t.size() == 15) {
+                        c.enable_dynamic_decode_backend = t[10].cast<bool>();
+                        c.dyn_decode_gate_thresholds    = t[11].cast<std::optional<std::string>>();
+                        if (t.size() == 15) {
+                            c.enable_fuse_kernels = t[12].cast<bool>();
+                            c.glm5_cp_opt         = t[13].cast<bool>();
+                            c.enable_glm5_cmp     = t[14].cast<bool>();
+                        }
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("HWKernelConfig unpickle error: ") + e.what());
-                }
-                return c;
-            }));
-
-    // Register DeviceResourceConfig
-    py::class_<DeviceResourceConfig>(m, "DeviceResourceConfig")
-        .def(py::init<>())
-        .def_readwrite("overlap_math_sm_count", &DeviceResourceConfig::overlap_math_sm_count)
-        .def_readwrite("overlap_comm_type", &DeviceResourceConfig::overlap_comm_type)
-        .def_readwrite("m_split", &DeviceResourceConfig::m_split)
-        .def_readwrite("enable_comm_overlap", &DeviceResourceConfig::enable_comm_overlap)
-        .def_readwrite("enable_layer_micro_batch", &DeviceResourceConfig::enable_layer_micro_batch)
-        .def("to_string", &DeviceResourceConfig::to_string)
-        .def(py::pickle(
-            [](const DeviceResourceConfig& self) {
-                return py::make_tuple(self.overlap_math_sm_count,
-                                      self.overlap_comm_type,
-                                      self.m_split,
-                                      self.enable_comm_overlap,
-                                      self.enable_layer_micro_batch);
-            },
-            [](py::tuple t) {
-                if (t.size() != 5)
-                    throw std::runtime_error("Invalid state!");
-                DeviceResourceConfig c;
-                try {
-                    c.overlap_math_sm_count    = t[0].cast<int>();
-                    c.overlap_comm_type        = t[1].cast<int>();
-                    c.m_split                  = t[2].cast<int>();
-                    c.enable_comm_overlap      = t[3].cast<bool>();
-                    c.enable_layer_micro_batch = t[4].cast<int>();
-                } catch (const std::exception& e) {
-                    throw std::runtime_error(std::string("DeviceResourceConfig unpickle error: ") + e.what());
                 }
                 return c;
             }));
@@ -1029,23 +1199,14 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.use_all_gather             = t[9].cast<bool>();
                     c.ll_num_max_token           = t[10].cast<int>();
                     c.moe_strategy               = t[11].cast<std::string>();
-                    if (t.size() == 13)
+                    if (t.size() == 13) {
                         c.fp4_moe_op = t[12].cast<std::string>();
+                    }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("MoeConfig unpickle error: ") + e.what());
                 }
                 return c;
             }));
-
-    // Register ModelSpecificConfig
-    py::class_<ModelSpecificConfig>(m, "ModelSpecificConfig", py::dynamic_attr())
-        .def(py::init<>())
-        .def("to_string", &ModelSpecificConfig::to_string)
-        .def(py::pickle([](const ModelSpecificConfig& self) { return py::make_tuple(); },
-                        [](py::tuple t) {
-                            ModelSpecificConfig c;
-                            return c;
-                        }));
 
     // HybridAttentionConfig
     py::enum_<HybridAttentionType>(m, "HybridAttentionType")
@@ -1070,7 +1231,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .value("EAGLE3", SP_TYPE_EAGLE3)
         .value("EAGLE", SP_TYPE_EAGLE)
         .value("DETERMINISTIC", SP_TYPE_DETERMINISTIC)
-        .value("DSPARK", SP_TYPE_DSPARK);
+        .value("DSPARK", SP_TYPE_DSPARK)
+        .value("DFLASH", SP_TYPE_DFLASH);
 
     // Register SpeculativeExecutionConfig
     py::class_<SpeculativeExecutionConfig>(m, "SpeculativeExecutionConfig")
@@ -1088,12 +1250,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     throw py::type_error("type must be a string or SpeculativeType enum");
                 }
             })
-        .def_readwrite("sp_min_token_match", &SpeculativeExecutionConfig::sp_min_token_match)
-        .def_readwrite("sp_max_token_match", &SpeculativeExecutionConfig::sp_max_token_match)
         .def_readwrite("tree_decode_config", &SpeculativeExecutionConfig::tree_decode_config)
         .def_readwrite("gen_num_per_cycle", &SpeculativeExecutionConfig::gen_num_per_cycle)
-        .def_readwrite("force_stream_sample", &SpeculativeExecutionConfig::force_stream_sample)
-        .def_readwrite("force_score_context_attention", &SpeculativeExecutionConfig::force_score_context_attention)
         .def_readwrite("quantization", &SpeculativeExecutionConfig::quantization)
         .def_readwrite("checkpoint_path", &SpeculativeExecutionConfig::checkpoint_path)
         .def_readwrite("sp_dspark_mask_token_id", &SpeculativeExecutionConfig::sp_dspark_mask_token_id)
@@ -1103,38 +1261,30 @@ PYBIND11_MODULE(libth_transformer_config, m) {
             [](const SpeculativeExecutionConfig& self) {
                 return py::make_tuple(self.model_type,
                                       SpeculativeExecutionConfig::to_string(self.type),
-                                      self.sp_min_token_match,
-                                      self.sp_max_token_match,
                                       self.tree_decode_config,
                                       self.gen_num_per_cycle,
-                                      self.force_stream_sample,
-                                      self.force_score_context_attention,
                                       self.quantization,
                                       self.checkpoint_path,
                                       self.sp_dspark_mask_token_id,
                                       self.sp_dspark_sample_from_anchor);
             },
             [](py::tuple t) {
-                if (t.size() != 10 && t.size() != 11 && t.size() != 12)
+                if (t.size() != 6 && t.size() != 7 && t.size() != 8)
                     throw std::runtime_error("Invalid state!");
                 SpeculativeExecutionConfig c;
                 try {
-                    c.model_type                    = t[0].cast<std::string>();
-                    c.type                          = SpeculativeExecutionConfig::from_string(t[1].cast<std::string>());
-                    c.sp_min_token_match            = t[2].cast<int64_t>();
-                    c.sp_max_token_match            = t[3].cast<int64_t>();
-                    c.tree_decode_config            = t[4].cast<std::string>();
-                    c.gen_num_per_cycle             = t[5].cast<int64_t>();
-                    c.force_stream_sample           = t[6].cast<bool>();
-                    c.force_score_context_attention = t[7].cast<bool>();
-                    c.quantization                  = t[8].cast<std::string>();
-                    c.checkpoint_path               = t[9].cast<std::string>();
-                    if (t.size() == 11) {
-                        c.sp_dspark_mask_token_id = t[10].cast<int64_t>();
+                    c.model_type         = t[0].cast<std::string>();
+                    c.type               = SpeculativeExecutionConfig::from_string(t[1].cast<std::string>());
+                    c.tree_decode_config = t[2].cast<std::string>();
+                    c.gen_num_per_cycle  = t[3].cast<int64_t>();
+                    c.quantization       = t[4].cast<std::string>();
+                    c.checkpoint_path    = t[5].cast<std::string>();
+                    if (t.size() == 7) {
+                        c.sp_dspark_mask_token_id = t[6].cast<int64_t>();
                     }
-                    if (t.size() == 12) {
-                        c.sp_dspark_mask_token_id      = t[10].cast<int64_t>();
-                        c.sp_dspark_sample_from_anchor = t[11].cast<bool>();
+                    if (t.size() == 8) {
+                        c.sp_dspark_mask_token_id      = t[6].cast<int64_t>();
+                        c.sp_dspark_sample_from_anchor = t[7].cast<bool>();
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("SpeculativeExecutionConfig unpickle error: ") + e.what());
@@ -1146,8 +1296,6 @@ PYBIND11_MODULE(libth_transformer_config, m) {
     py::class_<CacheStoreConfig>(m, "CacheStoreConfig")
         .def(py::init<>())
         .def_readwrite("cache_store_rdma_mode", &CacheStoreConfig::cache_store_rdma_mode)
-        .def_readwrite("wrr_available_ratio", &CacheStoreConfig::wrr_available_ratio)
-        .def_readwrite("rank_factor", &CacheStoreConfig::rank_factor)
         .def_readwrite("thread_count", &CacheStoreConfig::thread_count)
         .def_readwrite("rdma_connect_timeout_ms", &CacheStoreConfig::rdma_connect_timeout_ms)
         .def_readwrite("rdma_qp_count_per_connection", &CacheStoreConfig::rdma_qp_count_per_connection)
@@ -1155,25 +1303,28 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("rdma_worker_thread_count", &CacheStoreConfig::rdma_worker_thread_count)
         .def_readwrite("messager_io_thread_count", &CacheStoreConfig::messager_io_thread_count)
         .def_readwrite("messager_worker_thread_count", &CacheStoreConfig::messager_worker_thread_count)
-        .def_readwrite("rdma_transfer_wait_timeout_ms", &CacheStoreConfig::rdma_transfer_wait_timeout_ms)
         .def_readwrite("rdma_max_block_pairs_per_connection", &CacheStoreConfig::rdma_max_block_pairs_per_connection)
-        .def_readwrite("p2p_read_steal_before_deadline_ms", &CacheStoreConfig::p2p_read_steal_before_deadline_ms)
-        .def_readwrite("p2p_read_return_before_deadline_ms", &CacheStoreConfig::p2p_read_return_before_deadline_ms)
         .def_readwrite("p2p_transfer_not_done_resource_hold_ms",
                        &CacheStoreConfig::p2p_transfer_not_done_resource_hold_ms)
-        .def_readwrite("p2p_resource_store_timeout_check_interval_ms",
-                       &CacheStoreConfig::p2p_resource_store_timeout_check_interval_ms)
-        .def_readwrite("p2p_layer_cache_buffer_store_timeout_ms",
-                       &CacheStoreConfig::p2p_layer_cache_buffer_store_timeout_ms)
+        .def_readwrite("p2p_lease_query_timeout_ms", &CacheStoreConfig::p2p_lease_query_timeout_ms)
         .def_readwrite("p2p_cancel_broadcast_timeout_ms", &CacheStoreConfig::p2p_cancel_broadcast_timeout_ms)
+        .def_readwrite("p2p_cancelled_keys_ttl_ms", &CacheStoreConfig::p2p_cancelled_keys_ttl_ms)
         .def_readwrite("cache_store_tcp_anet_rpc_thread_num", &CacheStoreConfig::cache_store_tcp_anet_rpc_thread_num)
         .def_readwrite("cache_store_tcp_anet_rpc_queue_num", &CacheStoreConfig::cache_store_tcp_anet_rpc_queue_num)
+        .def_readwrite("cache_store_tcp_worker_queue_size", &CacheStoreConfig::cache_store_tcp_worker_queue_size)
+        .def_readwrite("rdma_transfer_worker_thread_count", &CacheStoreConfig::rdma_transfer_worker_thread_count)
+        .def_readwrite("rdma_transfer_worker_queue_size", &CacheStoreConfig::rdma_transfer_worker_queue_size)
+        .def_readwrite("p2p_rdma_enable_h2d_copy", &CacheStoreConfig::p2p_rdma_enable_h2d_copy)
+        .def_readwrite("p2p_rdma_staging_total_bytes", &CacheStoreConfig::p2p_rdma_staging_total_bytes)
+        .def_readwrite("p2p_prefill_sender_thread_count", &CacheStoreConfig::p2p_prefill_sender_thread_count)
+        .def_readwrite("p2p_prefill_sender_queue_size", &CacheStoreConfig::p2p_prefill_sender_queue_size)
+        .def_readwrite("p2p_writeback_enable", &CacheStoreConfig::p2p_writeback_enable)
+        .def_readwrite("p2p_writeback_require_device_prefix", &CacheStoreConfig::p2p_writeback_require_device_prefix)
+        .def_readwrite("p2p_writeback_max_kv_ratio", &CacheStoreConfig::p2p_writeback_max_kv_ratio)
         .def("to_string", &CacheStoreConfig::to_string)
         .def(py::pickle(
             [](const CacheStoreConfig& self) {
                 return py::make_tuple(self.cache_store_rdma_mode,
-                                      self.wrr_available_ratio,
-                                      self.rank_factor,
                                       self.thread_count,
                                       self.rdma_connect_timeout_ms,
                                       self.rdma_qp_count_per_connection,
@@ -1181,44 +1332,77 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.rdma_worker_thread_count,
                                       self.messager_io_thread_count,
                                       self.messager_worker_thread_count,
-                                      self.rdma_transfer_wait_timeout_ms,
                                       self.rdma_max_block_pairs_per_connection,
-                                      self.p2p_read_steal_before_deadline_ms,
-                                      self.p2p_read_return_before_deadline_ms,
                                       self.p2p_transfer_not_done_resource_hold_ms,
-                                      self.p2p_resource_store_timeout_check_interval_ms,
-                                      self.p2p_layer_cache_buffer_store_timeout_ms,
+                                      self.p2p_lease_query_timeout_ms,
                                       self.p2p_cancel_broadcast_timeout_ms,
+                                      self.p2p_cancelled_keys_ttl_ms,
                                       self.cache_store_tcp_anet_rpc_thread_num,
-                                      self.cache_store_tcp_anet_rpc_queue_num);
+                                      self.cache_store_tcp_anet_rpc_queue_num,
+                                      self.cache_store_tcp_worker_queue_size,
+                                      self.rdma_transfer_worker_thread_count,
+                                      self.rdma_transfer_worker_queue_size,
+                                      self.p2p_rdma_enable_h2d_copy,
+                                      self.p2p_rdma_staging_total_bytes,
+                                      self.p2p_prefill_sender_thread_count,
+                                      self.p2p_prefill_sender_queue_size,
+                                      self.p2p_writeback_enable,
+                                      self.p2p_writeback_max_kv_ratio,
+                                      self.p2p_writeback_require_device_prefix);
             },
             [](py::tuple t) {
-                if (t.size() != 20)
-                    throw std::runtime_error("Invalid state!");
+                if (t.size() == 18) {
+                    CacheStoreConfig c;
+                    try {
+                        c.cache_store_rdma_mode                        = t[0].cast<bool>();
+                        c.thread_count                                 = t[1].cast<int>();
+                        c.rdma_connect_timeout_ms                      = t[2].cast<int>();
+                        c.rdma_qp_count_per_connection                 = t[3].cast<int>();
+                        c.rdma_io_thread_count                         = t[4].cast<int>();
+                        c.rdma_worker_thread_count                     = t[5].cast<int>();
+                        c.messager_io_thread_count                     = t[6].cast<int>();
+                        c.messager_worker_thread_count                 = t[7].cast<int>();
+                        c.rdma_max_block_pairs_per_connection          = t[9].cast<int>();
+                        c.p2p_transfer_not_done_resource_hold_ms       = t[12].cast<int64_t>();
+                        c.p2p_cancel_broadcast_timeout_ms              = t[15].cast<int64_t>();
+                        c.cache_store_tcp_anet_rpc_thread_num          = t[16].cast<int>();
+                        c.cache_store_tcp_anet_rpc_queue_num           = t[17].cast<int>();
+                    } catch (const std::exception& e) {
+                        throw std::runtime_error(std::string("CacheStoreConfig unpickle error: ") + e.what());
+                    }
+                    return c;
+                }
+                // The 27-, 28-, and 29-field layouts append retired values.
+                if (t.size() != 22 && t.size() != 25 && t.size() != 27 && t.size() != 28 && t.size() != 29) {
+                    throw std::runtime_error("Invalid CacheStoreConfig state");
+                }
                 CacheStoreConfig c;
-                try {
-                    c.cache_store_rdma_mode                        = t[0].cast<bool>();
-                    c.wrr_available_ratio                          = t[1].cast<int>();
-                    c.rank_factor                                  = t[2].cast<int>();
-                    c.thread_count                                 = t[3].cast<int>();
-                    c.rdma_connect_timeout_ms                      = t[4].cast<int>();
-                    c.rdma_qp_count_per_connection                 = t[5].cast<int>();
-                    c.rdma_io_thread_count                         = t[6].cast<int>();
-                    c.rdma_worker_thread_count                     = t[7].cast<int>();
-                    c.messager_io_thread_count                     = t[8].cast<int>();
-                    c.messager_worker_thread_count                 = t[9].cast<int>();
-                    c.rdma_transfer_wait_timeout_ms                = t[10].cast<int64_t>();
-                    c.rdma_max_block_pairs_per_connection          = t[11].cast<int>();
-                    c.p2p_read_steal_before_deadline_ms            = t[12].cast<int64_t>();
-                    c.p2p_read_return_before_deadline_ms           = t[13].cast<int64_t>();
-                    c.p2p_transfer_not_done_resource_hold_ms       = t[14].cast<int64_t>();
-                    c.p2p_resource_store_timeout_check_interval_ms = t[15].cast<int>();
-                    c.p2p_layer_cache_buffer_store_timeout_ms      = t[16].cast<int64_t>();
-                    c.p2p_cancel_broadcast_timeout_ms              = t[17].cast<int64_t>();
-                    c.cache_store_tcp_anet_rpc_thread_num          = t[18].cast<int>();
-                    c.cache_store_tcp_anet_rpc_queue_num           = t[19].cast<int>();
-                } catch (const std::exception& e) {
-                    throw std::runtime_error(std::string("CacheStoreConfig unpickle error: ") + e.what());
+                c.cache_store_rdma_mode = t[0].cast<bool>();
+                c.thread_count = t[1].cast<int>();
+                c.rdma_connect_timeout_ms = t[2].cast<int>();
+                c.rdma_qp_count_per_connection = t[3].cast<int>();
+                c.rdma_io_thread_count = t[4].cast<int>();
+                c.rdma_worker_thread_count = t[5].cast<int>();
+                c.messager_io_thread_count = t[6].cast<int>();
+                c.messager_worker_thread_count = t[7].cast<int>();
+                c.rdma_max_block_pairs_per_connection = t[8].cast<int>();
+                c.p2p_transfer_not_done_resource_hold_ms = t[9].cast<int64_t>();
+                c.p2p_lease_query_timeout_ms = t[10].cast<int64_t>();
+                c.p2p_cancel_broadcast_timeout_ms = t[11].cast<int64_t>();
+                c.p2p_cancelled_keys_ttl_ms = t[12].cast<int64_t>();
+                c.cache_store_tcp_anet_rpc_thread_num = t[13].cast<int>();
+                c.cache_store_tcp_anet_rpc_queue_num = t[14].cast<int>();
+                c.cache_store_tcp_worker_queue_size = t[15].cast<int>();
+                c.rdma_transfer_worker_thread_count = t[16].cast<int>();
+                c.rdma_transfer_worker_queue_size = t[17].cast<int>();
+                c.p2p_rdma_enable_h2d_copy = t[18].cast<bool>();
+                c.p2p_rdma_staging_total_bytes = t[19].cast<int64_t>();
+                c.p2p_prefill_sender_thread_count = t[20].cast<int>();
+                c.p2p_prefill_sender_queue_size = t[21].cast<int>();
+                if (t.size() == 25) {
+                    c.p2p_writeback_enable                = t[22].cast<bool>();
+                    c.p2p_writeback_max_kv_ratio          = t[23].cast<double>();
+                    c.p2p_writeback_require_device_prefix = t[24].cast<bool>();
                 }
                 return c;
             }));
@@ -1226,60 +1410,25 @@ PYBIND11_MODULE(libth_transformer_config, m) {
     // Register MiscellaneousConfig
     py::class_<MiscellaneousConfig>(m, "MiscellaneousConfig")
         .def(py::init<>())
-        .def_readwrite("disable_pdl", &MiscellaneousConfig::disable_pdl)
         .def_property(
             "aux_string",
             [](const MiscellaneousConfig& self) { return self.aux_string; },
             [](MiscellaneousConfig& self, const std::string& value) { self.aux_string = value; })
         .def("to_string", &MiscellaneousConfig::to_string)
         .def(py::pickle(
-            [](const MiscellaneousConfig& self) { return py::make_tuple(self.disable_pdl, self.aux_string); },
+            // Slot 0 is reserved: disable_pdl (removed; PDL is now
+            // unconditionally enabled on SM>=9) — literal keeps the
+            // legacy pickle layout.
+            [](const MiscellaneousConfig& self) { return py::make_tuple(true, self.aux_string); },
             [](py::tuple t) {
                 if (t.size() != 2)
                     throw std::runtime_error("Invalid state!");
                 MiscellaneousConfig c;
                 try {
-                    c.disable_pdl = t[0].cast<bool>();
-                    c.aux_string  = t[1].cast<std::string>();
+                    (void)t[0].cast<bool>();  // reserved: removed disable_pdl
+                    c.aux_string = t[1].cast<std::string>();
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("MiscellaneousConfig unpickle error: ") + e.what());
-                }
-                return c;
-            }));
-
-    // Register FfnDisAggregateConfig
-    py::class_<FfnDisAggregateConfig>(m, "FfnDisAggregateConfig")
-        .def(py::init<>())
-        .def_readwrite("enable_ffn_disaggregate", &FfnDisAggregateConfig::enable_ffn_disaggregate)
-        .def_readwrite("attention_tp_size", &FfnDisAggregateConfig::attention_tp_size)
-        .def_readwrite("attention_dp_size", &FfnDisAggregateConfig::attention_dp_size)
-        .def_readwrite("ffn_tp_size", &FfnDisAggregateConfig::ffn_tp_size)
-        .def_readwrite("ffn_dp_size", &FfnDisAggregateConfig::ffn_dp_size)
-        .def_readwrite("is_ffn_rank", &FfnDisAggregateConfig::is_ffn_rank)
-        .def("to_string", &FfnDisAggregateConfig::to_string)
-        .def("is_ffn_service", &FfnDisAggregateConfig::is_ffn_service)
-        .def(py::pickle(
-            [](const FfnDisAggregateConfig& self) {
-                return py::make_tuple(self.enable_ffn_disaggregate,
-                                      self.attention_tp_size,
-                                      self.attention_dp_size,
-                                      self.ffn_tp_size,
-                                      self.ffn_dp_size,
-                                      self.is_ffn_rank);
-            },
-            [](py::tuple t) {
-                if (t.size() != 6)
-                    throw std::runtime_error("Invalid state!");
-                FfnDisAggregateConfig c;
-                try {
-                    c.enable_ffn_disaggregate = t[0].cast<bool>();
-                    c.attention_tp_size       = t[1].cast<int>();
-                    c.attention_dp_size       = t[2].cast<int>();
-                    c.ffn_tp_size             = t[3].cast<int>();
-                    c.ffn_dp_size             = t[4].cast<int>();
-                    c.is_ffn_rank             = t[5].cast<bool>();
-                } catch (const std::exception& e) {
-                    throw std::runtime_error(std::string("FfnDisAggregateConfig unpickle error: ") + e.what());
                 }
                 return c;
             }));
@@ -1377,17 +1526,16 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("world_rank", &ParallelismConfig::world_rank)
         .def_readwrite("local_world_size", &ParallelismConfig::local_world_size)
         .def_readwrite("local_rank", &ParallelismConfig::local_rank)
-        .def_readwrite("ffn_sp_size", &ParallelismConfig::ffn_sp_size)
         .def_readwrite("tp_rank", &ParallelismConfig::tp_rank)
         .def_readwrite("ep_rank", &ParallelismConfig::ep_rank)
         .def_readwrite("dp_rank", &ParallelismConfig::dp_rank)
+        .def_readwrite("pp_rank", &ParallelismConfig::pp_rank)
         .def_readwrite("ffn_tp_size", &ParallelismConfig::ffn_tp_size)
         .def_readwrite("ffn_tp_rank", &ParallelismConfig::ffn_tp_rank)
-        .def_readwrite("enable_sp", &ParallelismConfig::enable_sp)
         .def_readwrite("use_ub_comm", &ParallelismConfig::use_ub_comm)
         .def_readwrite("role_type", &ParallelismConfig::role_type)
-        .def_readwrite("ffn_disaggregate_config", &ParallelismConfig::ffn_disaggregate_config)
         .def_readwrite("prefill_cp_config", &ParallelismConfig::prefill_cp_config)
+        .def_readwrite("pp_stage_layer_counts", &ParallelismConfig::pp_stage_layer_counts)
         .def("to_string", &ParallelismConfig::to_string)
         .def("get_attn_tp_size", &ParallelismConfig::get_attn_tp_size)
         .def("get_attn_tp_rank", &ParallelismConfig::get_attn_tp_rank)
@@ -1402,42 +1550,47 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.world_size,
                                       self.world_rank,
                                       self.local_world_size,
-                                      self.ffn_sp_size,
+                                      int64_t(1),  // reserved: removed ffn_sp_size
                                       self.tp_rank,
                                       self.ep_rank,
                                       self.dp_rank,
                                       self.ffn_tp_size,
                                       self.ffn_tp_rank,
-                                      self.enable_sp,
-                                      self.ffn_disaggregate_config,
+                                      int64_t(0),  // reserved slot: removed ffn_disaggregate_config
                                       self.prefill_cp_config,
                                       self.use_ub_comm,
-                                      self.role_type);
+                                      self.role_type,
+                                      self.pp_rank,
+                                      self.pp_stage_layer_counts);
             },
             [](py::tuple t) {
-                if (t.size() != 17 && t.size() != 18)
+                // Mainline states have 16/17 fields; PP appends rank and layer counts.
+                if (t.size() != 16 && t.size() != 17 && t.size() != 19)
                     throw std::runtime_error("Invalid state!");
                 ParallelismConfig c;
                 try {
-                    c.tp_size                 = t[0].cast<int64_t>();
-                    c.ep_size                 = t[1].cast<int64_t>();
-                    c.dp_size                 = t[2].cast<int64_t>();
-                    c.pp_size                 = t[3].cast<int64_t>();
-                    c.world_size              = t[4].cast<int64_t>();
-                    c.world_rank              = t[5].cast<int64_t>();
-                    c.local_world_size        = t[6].cast<int64_t>();
-                    c.ffn_sp_size             = t[7].cast<int64_t>();
-                    c.tp_rank                 = t[8].cast<int64_t>();
-                    c.ep_rank                 = t[9].cast<int64_t>();
-                    c.dp_rank                 = t[10].cast<int64_t>();
-                    c.ffn_tp_size             = t[11].cast<int64_t>();
-                    c.ffn_tp_rank             = t[12].cast<int64_t>();
-                    c.enable_sp               = t[13].cast<bool>();
-                    c.ffn_disaggregate_config = t[14].cast<FfnDisAggregateConfig>();
-                    c.prefill_cp_config       = t[15].cast<PrefillCPConfig>();
-                    c.use_ub_comm             = t[16].cast<bool>();
-                    if (t.size() >= 18) {
-                        c.role_type = t[17].cast<RoleType>();
+                    c.tp_size          = t[0].cast<int64_t>();
+                    c.ep_size          = t[1].cast<int64_t>();
+                    c.dp_size          = t[2].cast<int64_t>();
+                    c.pp_size          = t[3].cast<int64_t>();
+                    c.world_size       = t[4].cast<int64_t>();
+                    c.world_rank       = t[5].cast<int64_t>();
+                    c.local_world_size = t[6].cast<int64_t>();
+                    (void)t[7].cast<int64_t>();  // reserved: removed ffn_sp_size
+                    c.tp_rank     = t[8].cast<int64_t>();
+                    c.ep_rank     = t[9].cast<int64_t>();
+                    c.dp_rank     = t[10].cast<int64_t>();
+                    c.ffn_tp_size = t[11].cast<int64_t>();
+                    c.ffn_tp_rank = t[12].cast<int64_t>();
+                    (void)t[13].cast<int64_t>();  // reserved slot: removed ffn_disaggregate_config
+                    c.prefill_cp_config = t[14].cast<PrefillCPConfig>();
+                    c.use_ub_comm       = t[15].cast<bool>();
+                    if (t.size() >= 17) {
+                        c.role_type = t[16].cast<RoleType>();
+                    }
+                    if (t.size() == 19) {
+                        c.pp_rank               = t[17].cast<int64_t>();
+                        c.pp_stage_layer_counts = t[18].cast<std::vector<int64_t>>();
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("ParallelismConfig unpickle error: ") + e.what());
@@ -1475,9 +1628,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def(py::init<>())
         .def_readwrite("max_context_batch_size", &FIFOSchedulerConfig::max_context_batch_size)
         .def_readwrite("max_batch_tokens_size", &FIFOSchedulerConfig::max_batch_tokens_size)
+        .def_readwrite("max_batch_kv_len", &FIFOSchedulerConfig::max_batch_kv_len)
         .def_readwrite("pdfusion_scheduler_mode", &FIFOSchedulerConfig::pdfusion_scheduler_mode)
         .def_readwrite("decode_prefill_ratio", &FIFOSchedulerConfig::decode_prefill_ratio)
         .def_readwrite("cp_force_single_prefill", &FIFOSchedulerConfig::cp_force_single_prefill)
+        .def_readwrite("force_single_prefill", &FIFOSchedulerConfig::force_single_prefill)
         .def_readwrite("max_inited_kv_cache_streams", &FIFOSchedulerConfig::max_inited_kv_cache_streams)
         .def_readwrite("max_batch_tokens_without_cache", &FIFOSchedulerConfig::max_batch_tokens_without_cache)
         .def_readwrite("prefill_chunk_size", &FIFOSchedulerConfig::prefill_chunk_size)
@@ -1491,10 +1646,15 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.cp_force_single_prefill,
                                       self.max_inited_kv_cache_streams,
                                       self.max_batch_tokens_without_cache,
-                                      self.prefill_chunk_size);
+                                      self.prefill_chunk_size,
+                                      self.force_single_prefill,
+                                      self.max_batch_kv_len);
             },
             [](py::tuple t) {
-                if (t.size() != 2 && t.size() != 4 && t.size() != 6 && t.size() != 7 && t.size() != 8)
+                // Main's nine-slot state ends in force_single_prefill (bool);
+                // older KV-budget states end in max_batch_kv_len (int).
+                if (t.size() != 2 && t.size() != 4 && t.size() != 6 && t.size() != 7 && t.size() != 8
+                    && t.size() != 9 && t.size() != 10)
                     throw std::runtime_error("Invalid state!");
                 FIFOSchedulerConfig c;
                 try {
@@ -1513,6 +1673,16 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     }
                     if (t.size() >= 8) {
                         c.prefill_chunk_size = t[7].cast<int64_t>();
+                    }
+                    if (t.size() >= 9) {
+                        if (t.size() == 10 || py::isinstance<py::bool_>(t[8])) {
+                            c.force_single_prefill = t[8].cast<bool>();
+                        } else {
+                            c.max_batch_kv_len = t[8].cast<int64_t>();
+                        }
+                    }
+                    if (t.size() == 10) {
+                        c.max_batch_kv_len = t[9].cast<int64_t>();
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("FIFOSchedulerConfig unpickle error: ") + e.what());
@@ -1618,12 +1788,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("warm_up", &RuntimeConfig::warm_up)
         .def_readwrite("warm_up_with_loss", &RuntimeConfig::warm_up_with_loss)
         .def_readwrite("model_warm_up", &RuntimeConfig::model_warm_up)
+        .def_readwrite("enable_linear_replay", &RuntimeConfig::enable_linear_replay)
         .def_readwrite("output_dispatcher_worker_count", &RuntimeConfig::output_dispatcher_worker_count)
         .def_readwrite("use_batch_decode_scheduler", &RuntimeConfig::use_batch_decode_scheduler)
         .def_readwrite("model_name", &RuntimeConfig::model_name)
         .def_readwrite("worker_grpc_addrs", &RuntimeConfig::worker_grpc_addrs)
         .def_readwrite("worker_addrs", &RuntimeConfig::worker_addrs)
-        // Fields merged from PyDeviceResourceConfig
         .def_readwrite("specify_gpu_arch", &RuntimeConfig::specify_gpu_arch)
         // Add sub-configs as properties that return references
         .def_property_readonly(
@@ -1650,10 +1820,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.worker_addrs,
                                       self.specify_gpu_arch,
                                       self.model_warm_up,
-                                      self.output_dispatcher_worker_count);
+                                      self.output_dispatcher_worker_count,
+                                      self.enable_linear_replay);
             },
             [](py::tuple t) {
-                if (t.size() != 12 && t.size() != 13 && t.size() != 14)
+                if (t.size() != 12 && t.size() != 13 && t.size() != 14 && t.size() != 15)
                     throw std::runtime_error("Invalid state!");
                 RuntimeConfig c;
                 try {
@@ -1674,6 +1845,9 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     }
                     if (t.size() >= 14) {
                         c.output_dispatcher_worker_count = t[13].cast<int>();
+                    }
+                    if (t.size() >= 15) {
+                        c.enable_linear_replay = t[14].cast<bool>();
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("RuntimeConfig unpickle error: ") + e.what());
@@ -1708,14 +1882,15 @@ PYBIND11_MODULE(libth_transformer_config, m) {
 
     // LinearAttentionConfig
     pybind11::class_<LinearAttentionConfig>(m, "LinearAttentionConfig")
-        .def(pybind11::init<int, int, int, int, int, DataType, DataType>(),
-             pybind11::arg("linear_conv_kernel_dim") = 0,
-             pybind11::arg("linear_key_head_dim")    = 0,
-             pybind11::arg("linear_num_key_heads")   = 0,
-             pybind11::arg("linear_num_value_heads") = 0,
-             pybind11::arg("linear_value_head_dim")  = 0,
-             pybind11::arg("ssm_state_dtype")        = DataType::TYPE_BF16,
-             pybind11::arg("conv_state_dtype")       = DataType::TYPE_BF16)
+        .def(pybind11::init<int, int, int, int, int, DataType, DataType, bool>(),
+             pybind11::arg("linear_conv_kernel_dim")         = 0,
+             pybind11::arg("linear_key_head_dim")            = 0,
+             pybind11::arg("linear_num_key_heads")           = 0,
+             pybind11::arg("linear_num_value_heads")         = 0,
+             pybind11::arg("linear_value_head_dim")          = 0,
+             pybind11::arg("ssm_state_dtype")                = DataType::TYPE_BF16,
+             pybind11::arg("conv_state_dtype")               = DataType::TYPE_BF16,
+             pybind11::arg("supports_history_state_reclaim") = false)
         .def("to_string", &LinearAttentionConfig::to_string)
         .def_readwrite("linear_conv_kernel_dim", &LinearAttentionConfig::linear_conv_kernel_dim)
         .def_readwrite("linear_key_head_dim", &LinearAttentionConfig::linear_key_head_dim)
@@ -1723,7 +1898,9 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("linear_num_value_heads", &LinearAttentionConfig::linear_num_value_heads)
         .def_readwrite("linear_value_head_dim", &LinearAttentionConfig::linear_value_head_dim)
         .def_readwrite("ssm_state_dtype", &LinearAttentionConfig::ssm_state_dtype)
-        .def_readwrite("conv_state_dtype", &LinearAttentionConfig::conv_state_dtype);
+        .def_readwrite("conv_state_dtype", &LinearAttentionConfig::conv_state_dtype)
+        .def_readwrite("supports_history_state_reclaim", &LinearAttentionConfig::supports_history_state_reclaim)
+        .def_readwrite("replay_vector_gate", &LinearAttentionConfig::replay_vector_gate);
 
     // Register KvCacheDataType enum
     py::enum_<KvCacheDataType>(m, "KvCacheDataType")
@@ -1838,6 +2015,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("kv_cache_dtype", &AttentionConfigs::kv_cache_dtype)
         .def_readwrite("need_rope_kv_cache", &AttentionConfigs::need_rope_kv_cache)
         .def_readwrite("is_sparse", &AttentionConfigs::is_sparse)
+        .def_readwrite("use_sparse_gqa_fmha", &AttentionConfigs::use_sparse_gqa_fmha)
         .def_readwrite("indexer_head_dim", &AttentionConfigs::indexer_head_dim)
         .def_readwrite("indexer_head_num", &AttentionConfigs::indexer_head_num)
         .def_readwrite("indexer_topk", &AttentionConfigs::indexer_topk)
@@ -2011,6 +2189,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("cache_type", &KVCacheSpecDesc::cache_type)
         .def_readwrite("dtype", &KVCacheSpecDesc::dtype)
         .def_readwrite("is_state_cache", &KVCacheSpecDesc::is_state_cache)
+        .def_readwrite("tp_transfer_mode", &KVCacheSpecDesc::tp_transfer_mode)
         .def_readwrite("entry_elems", &KVCacheSpecDesc::entry_elems)
         .def_readwrite("entry_dtype", &KVCacheSpecDesc::entry_dtype)
         .def_readwrite("entry_count_mode", &KVCacheSpecDesc::entry_count_mode)
@@ -2048,11 +2227,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.capacity,
                                       self.memory,
                                       self.tail,
-                                      self.cp);
+                                      self.cp,
+                                      self.tp_transfer_mode);
             },
             [](py::tuple t) {
                 KVCacheSpecDesc c;
-                if (t.size() != 20)
+                if (t.size() != 20 && t.size() != 21)
                     throw std::runtime_error("Invalid KVCacheSpecDesc state!");
                 c.tag                                  = t[0].cast<std::string>();
                 c.cache_type                           = t[1].cast<KVCacheSpecType>();
@@ -2074,6 +2254,9 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 c.memory                               = t[17].cast<std::optional<CacheMemoryPolicyDesc>>();
                 c.tail                                 = t[18].cast<std::optional<CacheTailPolicyDesc>>();
                 c.cp                                   = t[19].cast<std::optional<CacheCpPolicyDesc>>();
+                if (t.size() == 21) {
+                    c.tp_transfer_mode = t[20].cast<TpCacheTransferMode>();
+                }
                 return c;
             }));
 
@@ -2098,6 +2281,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("cache_min_replay_tokens", &ModelConfig::cache_min_replay_tokens)
         .def_readwrite("cache_key_hash_seed", &ModelConfig::cache_key_hash_seed)
         .def_readwrite("kv_cache_spec_descs", &ModelConfig::kv_cache_spec_descs)
+        .def_readwrite("use_page_rr_kv_cache", &ModelConfig::use_page_rr_kv_cache)
         // task_type is defined as property below
         .def_readwrite("ckpt_path", &ModelConfig::ckpt_path)
         .def_readwrite("tokenizer_path", &ModelConfig::tokenizer_path)
@@ -2179,10 +2363,6 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     throw std::runtime_error("task_type must be TaskType enum or string");
                 }
             })
-        .def_property(
-            "mla_ops_type",
-            [](const ModelConfig& self) { return self.mla_ops_type; },
-            [](ModelConfig& self, const std::string& value) { self.set_mla_ops_type(value); })
         // Fields merged from PyModelConfig
         .def_readwrite("extra_data_path", &ModelConfig::extra_data_path)
         .def_readwrite("local_extra_data_path", &ModelConfig::local_extra_data_path)
@@ -2190,6 +2370,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("ptuning_path", &ModelConfig::ptuning_path)
         .def_readwrite("mm_model_config", &ModelConfig::mm_model_config)
         .def("getAttentionConfigs", &ModelConfig::getAttentionConfigs)
+        .def("getMtpInputHiddenSize", &ModelConfig::getMtpInputHiddenSize)
         .def("isGatedActivation", &ModelConfig::isGatedActivation)
         .def("isKvCacheQuant", &ModelConfig::isKvCacheQuant)
         .def("to_string", &ModelConfig::to_string);
@@ -2224,19 +2405,10 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("remote_rpc_server_port", &PDSepConfig::remote_rpc_server_port)
         .def_readwrite("prefill_retry_times", &PDSepConfig::prefill_retry_times)
         .def_readwrite("prefill_retry_timeout_ms", &PDSepConfig::prefill_retry_timeout_ms)
-        .def_readwrite("prefill_max_wait_timeout_ms", &PDSepConfig::prefill_max_wait_timeout_ms)
-        .def_readwrite("decode_retry_times", &PDSepConfig::decode_retry_times)
-        .def_readwrite("decode_retry_timeout_ms", &PDSepConfig::decode_retry_timeout_ms)
-        .def_readwrite("decode_retry_interval_ms", &PDSepConfig::decode_retry_interval_ms)
-        .def_readwrite("decode_polling_kv_cache_step_ms", &PDSepConfig::decode_polling_kv_cache_step_ms)
-        .def_readwrite("decode_polling_call_prefill_ms", &PDSepConfig::decode_polling_call_prefill_ms)
-        .def_readwrite("rdma_connect_retry_times", &PDSepConfig::rdma_connect_retry_times)
         .def_readwrite("load_cache_timeout_ms", &PDSepConfig::load_cache_timeout_ms)
         .def_readwrite("max_rpc_timeout_ms", &PDSepConfig::max_rpc_timeout_ms)
         .def_readwrite("worker_port_offset", &PDSepConfig::worker_port_offset)
-        .def_readwrite("decode_entrance", &PDSepConfig::decode_entrance)
-        .def_readwrite("prefill_prepare_resource_pool_size", &PDSepConfig::prefill_prepare_resource_pool_size)
-        .def_readwrite("prefill_stop_stream_wait_timeout_ms", &PDSepConfig::prefill_stop_stream_wait_timeout_ms)
+        .def_readwrite("decode_linear_tail_only", &PDSepConfig::decode_linear_tail_only)
         .def("to_string", &PDSepConfig::to_string)
         .def(py::pickle(
             [](const PDSepConfig& self) {
@@ -2249,70 +2421,63 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.remote_rpc_server_port,
                                       self.prefill_retry_times,
                                       self.prefill_retry_timeout_ms,
-                                      self.prefill_max_wait_timeout_ms,
-                                      self.decode_retry_times,
-                                      self.decode_retry_timeout_ms,
-                                      self.decode_retry_interval_ms,
-                                      self.decode_polling_kv_cache_step_ms,
-                                      self.decode_polling_call_prefill_ms,
-                                      self.rdma_connect_retry_times,
                                       self.load_cache_timeout_ms,
                                       self.max_rpc_timeout_ms,
                                       self.worker_port_offset,
-                                      self.decode_entrance,
-                                      self.prefill_stop_stream_wait_timeout_ms,
-                                      self.prefill_prepare_resource_pool_size);
+                                      self.decode_linear_tail_only);
             },
             [](py::tuple t) {
-                if (t.size() != 22)
-                    throw std::runtime_error("Invalid PDSepConfig state: expected 22 fields, got "
-                                             + std::to_string(t.size()));
-                PDSepConfig c;
-                try {
-                    c.role_type                           = t[0].cast<RoleType>();
-                    c.cache_store_rdma_mode               = t[1].cast<bool>();
-                    c.cache_store_listen_port             = t[2].cast<int64_t>();
-                    c.cache_store_connect_port            = t[3].cast<int64_t>();
-                    c.cache_store_rdma_listen_port        = t[4].cast<int64_t>();
-                    c.cache_store_rdma_connect_port       = t[5].cast<int64_t>();
-                    c.remote_rpc_server_port              = t[6].cast<int64_t>();
-                    c.prefill_retry_times                 = t[7].cast<int64_t>();
-                    c.prefill_retry_timeout_ms            = t[8].cast<int64_t>();
-                    c.prefill_max_wait_timeout_ms         = t[9].cast<int64_t>();
-                    c.decode_retry_times                  = t[10].cast<int64_t>();
-                    c.decode_retry_timeout_ms             = t[11].cast<int64_t>();
-                    c.decode_retry_interval_ms            = t[12].cast<int64_t>();
-                    c.decode_polling_kv_cache_step_ms     = t[13].cast<int64_t>();
-                    c.decode_polling_call_prefill_ms      = t[14].cast<int64_t>();
-                    c.rdma_connect_retry_times            = t[15].cast<int64_t>();
-                    c.load_cache_timeout_ms               = t[16].cast<int64_t>();
-                    c.max_rpc_timeout_ms                  = t[17].cast<int64_t>();
-                    c.worker_port_offset                  = t[18].cast<int64_t>();
-                    c.decode_entrance                     = t[19].cast<bool>();
-                    c.prefill_stop_stream_wait_timeout_ms = t[20].cast<int64_t>();
-                    c.prefill_prepare_resource_pool_size  = t[21].cast<int64_t>();
-                } catch (const std::exception& e) {
-                    throw std::runtime_error(std::string("PDSepConfig unpickle error: ") + e.what());
+                if (t.size() == 12 || t.size() == 13 || t.size() == 19 || t.size() == 20) {
+                    // The 19-field layout placed four retired fields before these timeouts.
+                    const auto  timeout_index = t.size() >= 19 ? 13 : 9;
+                    PDSepConfig c;
+                    try {
+                        c.role_type                           = t[0].cast<RoleType>();
+                        c.cache_store_rdma_mode               = t[1].cast<bool>();
+                        c.cache_store_listen_port             = t[2].cast<int64_t>();
+                        c.cache_store_connect_port            = t[3].cast<int64_t>();
+                        c.cache_store_rdma_listen_port        = t[4].cast<int64_t>();
+                        c.cache_store_rdma_connect_port       = t[5].cast<int64_t>();
+                        c.remote_rpc_server_port              = t[6].cast<int64_t>();
+                        c.prefill_retry_times                 = t[7].cast<int64_t>();
+                        c.prefill_retry_timeout_ms            = t[8].cast<int64_t>();
+                        c.load_cache_timeout_ms               = t[timeout_index].cast<int64_t>();
+                        c.max_rpc_timeout_ms                  = t[timeout_index + 1].cast<int64_t>();
+                        c.worker_port_offset                  = t[timeout_index + 2].cast<int64_t>();
+                        if (t.size() == 13 || t.size() == 20)
+                            c.decode_linear_tail_only = t[t.size() == 13 ? 12 : 19].cast<bool>();
+                    } catch (const std::exception& e) {
+                        throw std::runtime_error(std::string("PDSepConfig unpickle error: ") + e.what());
+                    }
+                    return c;
                 }
-                return c;
+                throw std::runtime_error("Invalid PDSepConfig state: expected 12, 13, 19 or 20 fields, got "
+                                         + std::to_string(t.size()));
             }));
 
     // Register PrefillCPConfig
     py::class_<PrefillCPConfig>(m, "PrefillCPConfig")
         .def(py::init<>())
         .def_readwrite("method", &PrefillCPConfig::method)
+        .def_readwrite("all_gather_impl", &PrefillCPConfig::all_gather_impl)
         .def_readwrite("comm_buffer_size", &PrefillCPConfig::comm_buffer_size)
         .def_readwrite("kv_cache_sharded", &PrefillCPConfig::kv_cache_sharded)
         .def_readwrite("prefill_cp_size", &PrefillCPConfig::prefill_cp_size)
+        .def_readwrite("preserve_tp_layout", &PrefillCPConfig::preserve_tp_layout)
         .def("to_string", &PrefillCPConfig::to_string)
         .def("is_enabled", &PrefillCPConfig::is_enabled)
         .def("is_prefill_enabled", &PrefillCPConfig::is_prefill_enabled)
         .def(py::pickle(
             [](const PrefillCPConfig& self) {
-                return py::make_tuple(self.method, self.comm_buffer_size, self.kv_cache_sharded, self.prefill_cp_size);
+                return py::make_tuple(self.method,
+                                      self.comm_buffer_size,
+                                      self.kv_cache_sharded,
+                                      self.prefill_cp_size,
+                                      self.all_gather_impl,
+                                      self.preserve_tp_layout);
             },
             [](py::tuple t) {
-                if (t.size() != 2 && t.size() != 4)
+                if (t.size() != 2 && t.size() != 4 && t.size() != 5 && t.size() != 6)
                     throw std::runtime_error("Invalid state!");
                 PrefillCPConfig c;
                 try {
@@ -2321,6 +2486,14 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     if (t.size() >= 4) {
                         c.kv_cache_sharded = t[2].cast<bool>();
                         c.prefill_cp_size  = t[3].cast<int64_t>();
+                    }
+                    if (t.size() == 5 && py::isinstance<py::bool_>(t[4])) {
+                        c.preserve_tp_layout = t[4].cast<bool>();
+                    } else if (t.size() >= 5) {
+                        c.all_gather_impl = t[4].cast<CPAllGatherImpl>();
+                    }
+                    if (t.size() == 6) {
+                        c.preserve_tp_layout = t[5].cast<bool>();
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("PrefillCPConfig unpickle error: ") + e.what());

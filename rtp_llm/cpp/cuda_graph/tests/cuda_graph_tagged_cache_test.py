@@ -4,18 +4,25 @@ import os
 import unittest
 import weakref
 from typing import Optional
+from unittest.mock import MagicMock, patch
 
 import torch
 
 from rtp_llm.cpp.cuda_graph.tests.libtest_cuda_graph_runner import (
     CudaGraphRunner,
     DirtyCudaGraphCaptureError,
+    cuda_graph_warmup_forward_enabled,
+)
+from rtp_llm.models_py.model_desc.block_map import get_primary_attention_inputs
+from rtp_llm.models_py.model_desc.qwen4_exp_runtime.state_cache_inputs import (
+    state_page_table,
 )
 from rtp_llm.models_py.modules.factory.attention.attn_factory import (
     CudaGraphSelectionMode,
 )
 from rtp_llm.ops.compute_ops import (
     BertEmbeddingInputs,
+    LinearReplayInputs,
     PyAttentionInputs,
     PyModelInputs,
     PyModelOutputs,
@@ -45,6 +52,113 @@ class TaggedBlockTableModel:
         aux_id = attention_inputs["aux"].kv_cache_kernel_block_id_device[0, 0]
         signature = (full_id + 16 * aux_id).to(inputs.input_hiddens.dtype)
         return PyModelOutputs(inputs.input_hiddens + signature)
+
+
+class GraphModeTaggedModel(TaggedBlockTableModel):
+    def prepare_fmha_impl(self, inputs: PyModelInputs, is_cuda_graph: bool = False):
+        self.assert_graph_mode(inputs)
+        return None
+
+    @staticmethod
+    def assert_graph_mode(inputs: PyModelInputs) -> None:
+        for tag, attn_inputs in inputs.attention_inputs.items():
+            if not attn_inputs.is_cuda_graph:
+                raise RuntimeError(f"CUDA Graph mode missing for {tag}")
+
+    def forward(self, inputs: PyModelInputs, fmha_impl=None) -> PyModelOutputs:
+        self.assert_graph_mode(inputs)
+        return super().forward(inputs, fmha_impl)
+
+
+class TaggedStateBlockTableModel(TaggedBlockTableModel):
+    """Derive model-owned state pages from the graph's only block tables."""
+
+    def __init__(self, blocks_per_physical=1):
+        self.blocks_per_physical = blocks_per_physical
+
+    def forward(self, inputs: PyModelInputs, fmha_impl=None) -> PyModelOutputs:
+        attention_inputs = inputs.attention_inputs
+        for attention in attention_inputs.values():
+            if attention.kv_cache_block_id_device is not None:
+                raise RuntimeError("graph allocated an extra physical block table")
+        full_id = state_page_table(
+            attention_inputs["full"].kv_cache_kernel_block_id_device,
+            self.blocks_per_physical,
+        )[0, 0]
+        aux_id = state_page_table(
+            attention_inputs["aux"].kv_cache_kernel_block_id_device,
+            self.blocks_per_physical,
+        )[0, 0]
+        signature = (full_id + 16 * aux_id).to(inputs.input_hiddens.dtype)
+        return PyModelOutputs(inputs.input_hiddens + signature)
+
+
+class StateTablePaddingModel(TaggedBlockTableModel):
+    def __init__(self, tags, state_tag):
+        self.tags = tags
+        self.state_tag = state_tag
+
+    def forward(self, inputs, fmha_impl=None):
+        groups = inputs.attention_inputs
+        signature = inputs.input_hiddens.new_zeros(())
+        for tag in self.tags:
+            attention = groups[tag] if isinstance(groups, dict) else groups
+            if attention.kv_cache_block_id_device is not None:
+                raise RuntimeError("graph allocated an extra physical block table")
+            if tag == self.state_tag:
+                table = state_page_table(attention.kv_cache_kernel_block_id_device, 2)
+                signature = signature + table.sum().to(signature.dtype)
+        return PyModelOutputs(inputs.input_hiddens + signature)
+
+
+def _set_state_kernel_table(attention, batch, width, value, factor):
+    row = torch.tensor(
+        [value * factor + j for _ in range(width) for j in range(factor)],
+        dtype=torch.int32,
+    ).repeat(batch, 1)
+    attention.kv_cache_kernel_block_id = row.pin_memory()
+    attention.kv_cache_kernel_block_id_device = row.cuda()
+
+
+class GraphLifecycleModel(TaggedBlockTableModel):
+    requires_cuda_graph_model_input_preparation = True
+
+    def __init__(self):
+        self.events = []
+        self.pending_stage = False
+        self.captured = set()
+
+    def prepare_cuda_graph_model_inputs(self, inputs):
+        raise RuntimeError("obsolete input preparation hook was called")
+
+    def forward(self, inputs, fmha_impl=None):
+        if self.pending_stage:
+            raise RuntimeError("warmup state leaked into another forward")
+        self.pending_stage = True
+        output = super().forward(inputs, fmha_impl).hidden_states
+        return PyModelOutputs(output + inputs.input_ids.to(output.dtype)[:, None])
+
+    def on_cuda_graph_warmup(self, inputs):
+        if not self.pending_stage:
+            raise RuntimeError("warmup callback ran before forward")
+        self.pending_stage = False
+        self.events.append(
+            ("warmup", get_primary_attention_inputs(inputs).input_lengths.numel())
+        )
+
+    def on_cuda_graph_capture(self, key, inputs):
+        if not self.pending_stage:
+            raise RuntimeError("capture callback has no captured stage")
+        if key != get_primary_attention_inputs(inputs).input_lengths.numel():
+            raise RuntimeError("capture callback selected a different bucket")
+        self.pending_stage = False
+        self.captured.add(key)
+        self.events.append(("capture", key))
+
+    def on_cuda_graph_replay(self, key, inputs):
+        if key not in self.captured or self.pending_stage:
+            raise RuntimeError("replay callback has no matching captured stage")
+        self.events.append(("replay", key))
 
 
 class TaggedSequenceLengthModel:
@@ -82,6 +196,66 @@ class DeviceOnlyTaggedSequenceLengthModel(TaggedSequenceLengthModel):
             self.host_prefix = inputs.attention_inputs["full"].prefix_lengths
         return None
 
+class HostPartitionPrepare:
+    """Validate the host partition consumed by attention replay preparation."""
+
+    def __init__(self) -> None:
+        self.snapshots: list[tuple[list[int], list[int]]] = []
+
+    def prepare_cuda_graph(self, inputs: PyAttentionInputs) -> None:
+        lengths = inputs.input_lengths.tolist()
+        starts = inputs.cu_seqlens.tolist()
+        expected = [0]
+        for length in lengths:
+            expected.append(expected[-1] + length)
+        if starts != expected:
+            raise RuntimeError("host cumulative lengths do not match input lengths")
+        self.snapshots.append((lengths, starts))
+
+
+class HostPartitionModel(TaggedSequenceLengthModel):
+    def __init__(self) -> None:
+        self.impls = {tag: HostPartitionPrepare() for tag in GROUP_TAGS}
+
+    def prepare_fmha_impl(
+        self,
+        inputs: PyModelInputs,
+        is_cuda_graph: bool = False,
+        cuda_graph_selection_mode: Optional[str] = None,
+    ):
+        return self.impls
+
+
+class LinearReplayMetadataModel:
+    """Expose all live Verify rows and any stale graph bucket tail."""
+
+    def prepare_fmha_impl(self, inputs: PyModelInputs, is_cuda_graph: bool = False):
+        return None
+
+    def forward(self, inputs: PyModelInputs, fmha_impl=None) -> PyModelOutputs:
+        replay = inputs.attention_inputs["full"].linear_replay
+        valid = replay.slot_ids >= 0
+        signature = (
+            torch.where(valid, replay.slot_ids, 0).sum()
+            + 10 * torch.where(valid, replay.active_block_ids[1], 0).sum()
+            + 100 * torch.where(valid, replay.history_valid_lengths, 0).sum()
+            + 1000 * torch.where(valid, replay.history_log_banks, 0).sum()
+            + torch.where(valid, replay.prev_accept_lengths, 0).sum()
+        )
+        # Separate columns keep small metadata values exact in BF16.
+        rows = torch.stack(
+            (
+                signature.expand_as(replay.slot_ids),
+                replay.state_read_block_ids[0],
+                replay.state_read_block_ids[1],
+                replay.init_kinds,
+            ),
+            dim=1,
+        )
+        query_len = inputs.input_hiddens.size(0) // replay.slot_ids.numel()
+        signature = rows.repeat_interleave(query_len, dim=0)
+        return PyModelOutputs(inputs.input_hiddens + signature.to(torch.bfloat16))
+
 
 class TaggedDecodePaddingModel:
     """Expose metadata that must describe rounded decode rows as safe dummies."""
@@ -111,6 +285,17 @@ class StaticInputTailModel:
     def forward(self, inputs: PyModelInputs, fmha_impl=None) -> PyModelOutputs:
         tail_signature = inputs.input_hiddens[-1].sum()
         return PyModelOutputs(inputs.input_hiddens + tail_signature)
+
+
+class MtpSeedRowsModel:
+    """Expose every captured seed row without poisoning CUDA on stale indices."""
+
+    def prepare_fmha_impl(self, inputs: PyModelInputs, is_cuda_graph: bool = False):
+        return None
+
+    def forward(self, inputs: PyModelInputs, fmha_impl=None) -> PyModelOutputs:
+        rows = inputs.attention_inputs["full"].mtp_indexer_seed_rows
+        return PyModelOutputs(inputs.input_hiddens + rows.sum())
 
 
 class StaticTokenMetadataTailModel:
@@ -519,6 +704,223 @@ def _build_target_verify_inputs(
 
 
 class TestCudaGraphTaggedCache(unittest.TestCase):
+    def test_decode_capacity_rejects_int32_overflow_before_allocation(self):
+        for capacity, max_seq_len, tokens_per_row in (
+            (65536, 65536, 1),  # Padding product exceeds int32.
+            (32768, 1, 65536),  # Captured token product exceeds int32.
+            (2**31, 1, 1),  # Batch size itself exceeds int32.
+            (1, 64, 0),
+        ):
+            with self.subTest(
+                capacity=capacity, max_seq_len=max_seq_len, tokens=tokens_per_row
+            ):
+                runner = CudaGraphRunner()
+                with self.assertRaisesRegex(RuntimeError, "int32 token/padding"):
+                    runner.init_decode(
+                        TaggedBlockTableModel(),
+                        HIDDEN_SIZE,
+                        max_seq_len,
+                        KERNEL_BLOCK_TABLE_WIDTH,
+                        [1],
+                        GROUP_TAGS,
+                        num_tokens_per_bs=tokens_per_row,
+                        max_context_batch_size=capacity,
+                    )
+
+    def test_decode_buckets_stay_within_configured_batch_capacity(self):
+        # Explicit and automatic buckets share the configured batch capacity.
+        # A smaller capture range retains eager fallback above its final bucket.
+        for capacity, buckets, replay_sizes, fallback_size in (
+            (2048, [128, 256, 2048], [128, 200, 2048, 129], 2049),
+            (33, [], [1, 8, 32, 33], 34),
+            (8, [], [1, 7, 8], 9),
+            (2048, [128, 512], [128, 511, 512], 513),
+        ):
+            with self.subTest(capacity=capacity, buckets=buckets):
+                model = TaggedBlockTableModel()
+                runner = CudaGraphRunner()
+                runner.init_decode(
+                    model,
+                    HIDDEN_SIZE,
+                    64,
+                    KERNEL_BLOCK_TABLE_WIDTH,
+                    buckets,
+                    GROUP_TAGS,
+                    max_context_batch_size=capacity,
+                )
+                for batch_size in replay_sizes:
+                    inputs = _build_decode_inputs(
+                        GROUP_TAGS,
+                        {"full": 3, "aux": 5},
+                        batch_size=batch_size,
+                    )
+                    inputs.input_hiddens.copy_(
+                        torch.arange(batch_size, device="cuda", dtype=torch.bfloat16)
+                        .unsqueeze(1)
+                        .expand(-1, HIDDEN_SIZE)
+                    )
+                    self.assertTrue(runner.canRun(inputs))
+                    output = runner.forward(inputs)
+                    torch.cuda.synchronize()
+                    torch.testing.assert_close(
+                        output.hidden_states, model.forward(inputs).hidden_states
+                    )
+                self.assertFalse(
+                    runner.canRun(
+                        _build_decode_inputs(
+                            GROUP_TAGS,
+                            {"full": 3, "aux": 5},
+                            batch_size=fallback_size,
+                        )
+                    )
+                )
+
+    def test_decode_bucket_cannot_expand_batch_capacity(self):
+        for buckets in ([128, 2048], [0], [-1]):
+            with self.subTest(buckets=buckets):
+                runner = CudaGraphRunner()
+                with self.assertRaisesRegex(
+                    RuntimeError, "DECODE_CAPTURE_CONFIG bucket"
+                ):
+                    runner.init_decode(
+                        TaggedBlockTableModel(),
+                        HIDDEN_SIZE,
+                        64,
+                        KERNEL_BLOCK_TABLE_WIDTH,
+                        buckets,
+                        GROUP_TAGS,
+                        max_context_batch_size=8,
+                    )
+
+    def test_graph_phase_flags_are_scoped_to_forward(self):
+        phases = []
+
+        class PhaseModel(TaggedBlockTableModel):
+            def forward(self, inputs, fmha_impl=None):
+                phases.append(
+                    (
+                        cuda_graph_warmup_forward_enabled(),
+                        torch.cuda.is_current_stream_capturing(),
+                    )
+                )
+                return super().forward(inputs, fmha_impl)
+
+        runner = CudaGraphRunner()
+        runner.init_decode(
+            PhaseModel(),
+            HIDDEN_SIZE,
+            TOKENS_PER_BLOCK,
+            KERNEL_BLOCK_TABLE_WIDTH,
+            [2],
+            GROUP_TAGS,
+        )
+        self.assertIn((True, False), phases)
+        self.assertIn((False, True), phases)
+        self.assertNotIn((True, True), phases)
+        self.assertFalse(cuda_graph_warmup_forward_enabled())
+        self.assertFalse(torch.cuda.is_current_stream_capturing())
+
+    def test_warmup_exception_restores_phase_flags(self):
+        class FailingWarmupModel(TaggedBlockTableModel):
+            def forward(self, inputs, fmha_impl=None):
+                if cuda_graph_warmup_forward_enabled():
+                    raise RuntimeError("injected warmup failure")
+                return super().forward(inputs, fmha_impl)
+
+        runner = CudaGraphRunner()
+        with self.assertRaisesRegex(RuntimeError, "injected warmup failure"):
+            runner.init_decode(
+                FailingWarmupModel(),
+                HIDDEN_SIZE,
+                TOKENS_PER_BLOCK,
+                KERNEL_BLOCK_TABLE_WIDTH,
+                [2],
+                GROUP_TAGS,
+            )
+        self.assertFalse(cuda_graph_warmup_forward_enabled())
+        self.assertFalse(torch.cuda.is_current_stream_capturing())
+
+    def test_target_linear_replay_metadata_tracks_growing_and_shrinking_batches(self):
+        runner = CudaGraphRunner()
+        runner.init_decode(
+            LinearReplayMetadataModel(),
+            HIDDEN_SIZE,
+            64,
+            KERNEL_BLOCK_TABLE_WIDTH,
+            [4],
+            GROUP_TAGS,
+            is_target_verify=True,
+            num_tokens_per_bs=2,
+            max_context_batch_size=4,
+            linear_replay_group_count=2,
+        )
+        for batch, first_block, history_length in ((4, 10, 1), (2, 20, 2), (3, 30, 3)):
+            with self.subTest(batch=batch):
+                inputs = _build_target_verify_inputs(
+                    GROUP_TAGS,
+                    {"full": 2, "aux": 1},
+                    batch_size=batch,
+                    query_len=2,
+                    prefix_len=1,
+                )
+                replay = LinearReplayInputs()
+                device = "cuda"
+                replay.slot_ids = torch.arange(
+                    1, batch + 1, dtype=torch.int32, device=device
+                )
+                replay.active_block_ids = torch.zeros(
+                    (2, batch), dtype=torch.int32, device=device
+                )
+                replay.active_block_ids[1] = torch.arange(
+                    first_block, first_block + batch, dtype=torch.int32, device=device
+                )
+                replay.prev_accept_lengths = torch.ones(
+                    batch, dtype=torch.int32, device=device
+                )
+                replay.history_valid_lengths = torch.full(
+                    (batch,), history_length, dtype=torch.int32, device=device
+                )
+                replay.history_log_banks = torch.full(
+                    (batch,), history_length % 2, dtype=torch.int32, device=device
+                )
+                replay.init_kinds = (replay.slot_ids + history_length) % 3
+                replay.state_read_block_ids = torch.stack(
+                    (first_block + replay.slot_ids, 2 * first_block + replay.slot_ids)
+                )
+                replay.anchor_processed_lengths = torch.zeros(
+                    batch, dtype=torch.int32, device=device
+                )
+                tagged_inputs = inputs.attention_inputs
+                for tag_inputs in tagged_inputs.values():
+                    tag_inputs.linear_replay = replay
+                inputs.attention_inputs = tagged_inputs
+
+                self.assertTrue(runner.canRun(inputs))
+                result = runner.forward(inputs)
+                expected_signature = (
+                    batch * (batch + 1) // 2
+                    + 10 * (batch * first_block + batch * (batch - 1) // 2)
+                    + 100 * batch * history_length
+                    + 1000 * batch * (history_length % 2)
+                    + batch
+                )
+                expected = torch.stack(
+                    (
+                        torch.full_like(replay.slot_ids, expected_signature),
+                        replay.state_read_block_ids[0],
+                        replay.state_read_block_ids[1],
+                        replay.init_kinds,
+                    ),
+                    dim=1,
+                ).repeat_interleave(2, dim=0)
+                torch.cuda.synchronize()
+                torch.testing.assert_close(
+                    result.hidden_states,
+                    expected.to(result.hidden_states.dtype),
+                    rtol=0,
+                    atol=0,
+                )
+
     def test_draft_placeholder_map_preserves_eager_graph_contract(self):
         tags = ["unused", "draft", "other"]
         model = DraftBlockTableModel()
@@ -631,6 +1033,22 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                     expected = torch.full_like(output.hidden_states, bpk + 16)
                     torch.testing.assert_close(output.hidden_states, expected)
 
+    def test_graph_mode_metadata_reaches_initial_and_bucket_capture(self) -> None:
+        runner = CudaGraphRunner()
+        runner.init_decode(
+            GraphModeTaggedModel(),
+            HIDDEN_SIZE,
+            TOKENS_PER_BLOCK,
+            KERNEL_BLOCK_TABLE_WIDTH,
+            [1, 4],
+            GROUP_TAGS,
+        )
+        for batch_size in (1, 3, 1):
+            inputs = _build_decode_inputs(
+                GROUP_TAGS, {"full": 2, "aux": 1}, batch_size=batch_size
+            )
+            self._assert_replay_signature(runner, inputs, 18)
+
     def _assert_replay_signature(
         self, runner: CudaGraphRunner, inputs: PyModelInputs, expected: int
     ) -> None:
@@ -639,6 +1057,180 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
         torch.cuda.synchronize()
         expected_output = torch.full_like(output.hidden_states, expected)
         torch.testing.assert_close(output.hidden_states, expected_output)
+
+    def test_tagged_state_tables_refresh_from_kernel_tables_on_replay(self) -> None:
+        for target_verify in (False, True):
+            with self.subTest(target_verify=target_verify):
+                runner = CudaGraphRunner()
+                runner.init_decode(
+                    TaggedStateBlockTableModel(2),
+                    HIDDEN_SIZE,
+                    TOKENS_PER_BLOCK,
+                    KERNEL_BLOCK_TABLE_WIDTH,
+                    [2],
+                    GROUP_TAGS,
+                    target_verify,
+                    2 if target_verify else 1,
+                )
+                for full, aux in ((3, 7), (5, 2)):
+                    inputs = (
+                        _build_target_verify_inputs(
+                            GROUP_TAGS,
+                            {"full": 1, "aux": 1},
+                            batch_size=2,
+                            query_len=2,
+                            prefix_len=1,
+                        )
+                        if target_verify
+                        else _build_decode_inputs(GROUP_TAGS, {"full": 1, "aux": 1})
+                    )
+                    for tag, value in (("full", full), ("aux", aux)):
+                        _set_state_kernel_table(
+                            inputs.attention_inputs[tag], 2, 1, value, 2
+                        )
+                    self._assert_replay_signature(runner, inputs, full + 16 * aux)
+
+    def test_mtp_block_table_update_refreshes_model_state_views(self) -> None:
+        runner = CudaGraphRunner()
+        runner.init_decode(
+            TaggedStateBlockTableModel(2),
+            HIDDEN_SIZE,
+            TOKENS_PER_BLOCK,
+            KERNEL_BLOCK_TABLE_WIDTH,
+            [2],
+            GROUP_TAGS,
+            True,
+            2,
+        )
+        inputs = _build_target_verify_inputs(
+            GROUP_TAGS,
+            {"full": 1, "aux": 1},
+            batch_size=2,
+            query_len=2,
+            prefix_len=1,
+        )
+        for tag in GROUP_TAGS:
+            _set_state_kernel_table(inputs.attention_inputs[tag], 2, 1, 1, 2)
+        self.assertTrue(runner.prepare(inputs))
+        _set_state_kernel_table(inputs.attention_inputs["full"], 2, 1, 4, 2)
+        _set_state_kernel_table(inputs.attention_inputs["aux"], 2, 1, 6, 2)
+        runner.updateBlockTables(inputs)
+        output = runner.forward(inputs)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            output.hidden_states, torch.full_like(output.hidden_states, 100)
+        )
+
+    def test_state_tables_follow_kernel_padding_after_shrink(self):
+        for tags, state_tag in (
+            (GROUP_TAGS, "full"),
+            (GROUP_TAGS, "aux"),
+            (["aux"], "aux"),
+            (GROUP_TAGS, None),
+        ):
+            with self.subTest(tags=tags, state_tag=state_tag):
+                runner = CudaGraphRunner()
+                runner.init_decode(
+                    StateTablePaddingModel(tags, state_tag),
+                    HIDDEN_SIZE,
+                    TOKENS_PER_BLOCK,
+                    KERNEL_BLOCK_TABLE_WIDTH,
+                    [4],
+                    tags,
+                )
+                for batch, width in ((3, 2), (1, 1), (2, 1)):
+                    inputs = _build_decode_inputs(
+                        tags,
+                        dict.fromkeys(tags, 1),
+                        batch_size=batch,
+                        block_count=width,
+                    )
+                    for attention in inputs.attention_inputs.values():
+                        _set_state_kernel_table(attention, batch, width, 7, 2)
+                    if len(tags) == 1:
+                        inputs.attention_inputs = get_primary_attention_inputs(inputs)
+                    self.assertTrue(runner.prepare(inputs))
+                    runner.updateBlockTables(inputs)
+                    output = runner.forward(inputs).hidden_states.clone()
+                    expected = batch * width * 7 if state_tag else 0
+                    torch.testing.assert_close(
+                        output, torch.full_like(output, expected)
+                    )
+
+    def test_native_runner_owns_collective_capture_lifecycle(self):
+        from rtp_llm.models_py.distributed import all_reduce
+
+        communicator = MagicMock()
+        communicator.allow_ipc_capture = False
+        registrations = []
+
+        def register():
+            self.assertFalse(torch.cuda.is_current_stream_capturing())
+            self.assertFalse(communicator.allow_ipc_capture)
+            registrations.append(True)
+
+        communicator.finish_graph_capture.side_effect = register
+        test_case = self
+
+        class Model(TaggedBlockTableModel):
+            def forward(self, inputs, fmha_impl=None):
+                test_case.assertEqual(
+                    communicator.allow_ipc_capture,
+                    torch.cuda.is_current_stream_capturing(),
+                )
+                return super().forward(inputs, fmha_impl)
+
+        with patch.object(all_reduce, "_communicator", communicator):
+            runner = CudaGraphRunner()
+            runner.init_decode(
+                Model(),
+                HIDDEN_SIZE,
+                TOKENS_PER_BLOCK,
+                KERNEL_BLOCK_TABLE_WIDTH,
+                [1, 4],
+                GROUP_TAGS,
+            )
+            self.assertEqual(len(registrations), 2)
+            self.assertFalse(communicator.allow_ipc_capture)
+
+    def test_native_runner_calls_model_lifecycle_for_each_bucket(self):
+        model = GraphLifecycleModel()
+        runner = CudaGraphRunner()
+        runner.init_decode(
+            model,
+            HIDDEN_SIZE,
+            TOKENS_PER_BLOCK,
+            KERNEL_BLOCK_TABLE_WIDTH,
+            [1, 4],
+            GROUP_TAGS,
+            True,
+            2,
+        )
+        self.assertEqual(
+            model.events,
+            [
+                ("warmup", 128),
+                ("warmup", 4),
+                ("warmup", 4),
+                ("capture", 4),
+                ("warmup", 1),
+                ("warmup", 1),
+                ("capture", 1),
+            ],
+        )
+        for batch, token in ((3, 5), (1, 9), (2, 3), (1, 7)):
+            inputs = _build_target_verify_inputs(
+                GROUP_TAGS,
+                {"full": 2, "aux": 1},
+                batch_size=batch,
+                query_len=2,
+                prefix_len=1,
+            )
+            self.assertTrue(runner.prepare(inputs))
+            inputs.input_ids.fill_(token)
+            output = runner.forward(inputs).hidden_states.clone()
+            torch.testing.assert_close(output, torch.full_like(output, 18 + token))
+            self.assertEqual(model.events[-1], ("replay", 1 if batch == 1 else 4))
 
     def test_prepare_sync_policy_is_role_scoped(self) -> None:
         # Run in a fresh process for each async environment: the production
@@ -843,6 +1435,49 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                 snapshot, expected_signature.unsqueeze(0).expand_as(snapshot)
             )
 
+    def test_prefill_device_metadata_refreshes_host_partition(self) -> None:
+        model = HostPartitionModel()
+        runner = CudaGraphRunner()
+        runner.init_prefill(
+            model,
+            2,
+            TOKENS_PER_BLOCK,
+            KERNEL_BLOCK_TABLE_WIDTH,
+            [4],
+            HIDDEN_SIZE,
+            GROUP_TAGS,
+        )
+
+        for seq_lens in ([1, 3], [3, 1], [2, 1], [1]):
+            with self.subTest(lengths=seq_lens):
+                inputs = _build_prefill_inputs(
+                    GROUP_TAGS, {"full": 1, "aux": 2}, seq_len=seq_lens
+                )
+                groups = inputs.attention_inputs
+                for attention in groups.values():
+                    attention.input_lengths = attention.input_lengths.cuda()
+                    attention.prefix_lengths = attention.prefix_lengths.cuda()
+                    # PyWrappedModel's device-input path has no host CU source.
+                    attention.cu_seqlens = torch.empty(0, dtype=torch.int32)
+                # The setter refreshes the canonical anchor as well as the map.
+                inputs.attention_inputs = groups
+                self.assertTrue(runner.prepare(inputs))
+                output = runner.forward(inputs)
+                torch.cuda.synchronize()
+                for impl in model.impls.values():
+                    lengths, starts = impl.snapshots[-1]
+                    self.assertEqual(lengths[: len(seq_lens)], seq_lens)
+                    self.assertEqual(starts[len(seq_lens)], sum(seq_lens))
+                expected = torch.tensor(
+                    [sum(seq_lens), sum(seq_lens), sum(seq_lens), 0],
+                    dtype=output.hidden_states.dtype,
+                    device=output.hidden_states.device,
+                )
+                torch.testing.assert_close(
+                    output.hidden_states,
+                    expected.unsqueeze(0).expand_as(output.hidden_states),
+                )
+
     @unittest.skipUnless(
         torch.version.hip is not None, "ROCm-specific host-pointer ABI"
     )
@@ -938,6 +1573,9 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                     0,
                 )
             self.assertEqual(model.forward_calls, 4)
+            from rtp_llm.models_py.distributed import all_reduce
+
+            self.assertFalse(all_reduce._capture_active)
             return model_ref
 
         retained_model = trigger_dirty_capture()
@@ -1120,6 +1758,38 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
             with self.subTest(rejection=name):
                 self.assertFalse(runner.canRun(rejected_inputs))
                 self.assertEqual(runner.getGenerationPrefillStatus(), expected_status)
+
+    def test_generation_prefill_total_bucket_preserves_real_request_limit(self):
+        runner = CudaGraphRunner()
+        model = TextOnlyMultimodalCapableModel()
+        runner.init_generation_prefill(
+            model,
+            12,
+            6144,
+            6144 // TOKENS_PER_BLOCK,
+            [512, 6144],
+            HIDDEN_SIZE,
+            GROUP_TAGS,
+            0,
+            request_max_seq_len=1024,
+        )
+        for lengths in ([500] * 12, [500], [1024] * 6, [500] * 12):
+            with self.subTest(lengths=lengths):
+                inputs = _build_prefill_inputs(
+                    GROUP_TAGS, {"full": 1, "aux": 2}, lengths
+                )
+                self.assertTrue(runner.canRun(inputs))
+                expected = model.forward(inputs).hidden_states
+                actual = runner.forward(inputs).hidden_states
+                torch.cuda.synchronize()
+                torch.testing.assert_close(actual, expected)
+        oversized_request = _build_prefill_inputs(
+            GROUP_TAGS, {"full": 1, "aux": 2}, [1025]
+        )
+        self.assertFalse(runner.canRun(oversized_request))
+        self.assertEqual(
+            runner.getGenerationPrefillStatus(), "input_tokens_exceed_capture_limit"
+        )
 
     def test_generation_prefill_without_combo_position_ids(self) -> None:
         runner = CudaGraphRunner()
@@ -1558,7 +2228,10 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
         # The shared staging row is wider than the model-local capture row.
         # Upstream replay semantics permit that and copy only the intersection.
         inputs = _build_decode_inputs(
-            GROUP_TAGS, {"full": 5, "aux": 3}, batch_size=3, block_count=KERNEL_BLOCK_TABLE_WIDTH + 2
+            GROUP_TAGS,
+            {"full": 5, "aux": 3},
+            batch_size=3,
+            block_count=KERNEL_BLOCK_TABLE_WIDTH + 2,
         )
         self.assertTrue(runner.canRun(inputs))
         self.assertTrue(runner.canPrepare(inputs))
@@ -1567,18 +2240,34 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
 
     def test_topology_real_and_fake_allocator_bounds(self) -> None:
         # Enum values: LINEAR=0, FULL=1, SWA=2. Only FULL expands physical IDs.
-        self.assertEqual(CudaGraphRunner.topologyWidths([8, 32], [8, 8], [1, 1], 64, 0, 1), [8, 4])
-        self.assertEqual(CudaGraphRunner.topologyWidths([8, 32], [8, 8], [1, 1], 64, 1, 1), [12, 4])
-        self.assertEqual(CudaGraphRunner.topologyWidths([512], [64], [1], 513, 0, 1), [16, 8])
-        self.assertEqual(CudaGraphRunner.topologyWidths([8], [2], [0], 64, 1, 1), [8, 1])
-        self.assertEqual(CudaGraphRunner.topologyWidths([8], [2], [0], 64, 9, 1), [16, 1])
-        self.assertEqual(CudaGraphRunner.topologyWidths([8], [2], [2], 64, 9, 1), [10, 1])
-        self.assertEqual(CudaGraphRunner.topologyWidths([512], [64], [1], 1, 0, 5), [8, 40])
+        self.assertEqual(
+            CudaGraphRunner.topologyWidths([8, 32], [8, 8], [1, 1], 64, 0, 1), [8, 4]
+        )
+        self.assertEqual(
+            CudaGraphRunner.topologyWidths([8, 32], [8, 8], [1, 1], 64, 1, 1), [12, 4]
+        )
+        self.assertEqual(
+            CudaGraphRunner.topologyWidths([512], [64], [1], 513, 0, 1), [16, 8]
+        )
+        self.assertEqual(
+            CudaGraphRunner.topologyWidths([8], [2], [0], 64, 1, 1), [8, 1]
+        )
+        self.assertEqual(
+            CudaGraphRunner.topologyWidths([8], [2], [0], 64, 9, 1), [16, 1]
+        )
+        self.assertEqual(
+            CudaGraphRunner.topologyWidths([8], [2], [2], 64, 9, 1), [10, 1]
+        )
+        self.assertEqual(
+            CudaGraphRunner.topologyWidths([512], [64], [1], 1, 0, 5), [8, 40]
+        )
         self.assertEqual(CudaGraphRunner.topologyWidths([8], [8], [1], 1, 0, 0), [1, 1])
         for sequence, reserve, fake in ((0, 0, 1), (2**63 - 1, 1, 1), (1, 0, 2**63)):
             with self.subTest(sequence=sequence, reserve=reserve, fake=fake):
                 with self.assertRaises(RuntimeError):
-                    CudaGraphRunner.topologyWidths([8], [2], [1], sequence, reserve, fake)
+                    CudaGraphRunner.topologyWidths(
+                        [8], [2], [1], sequence, reserve, fake
+                    )
 
     def test_topology_width_end_to_end_preserves_last_column(self) -> None:
         for tags in (GROUP_TAGS, list(reversed(GROUP_TAGS))):
@@ -1586,7 +2275,12 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                 with self.subTest(tags=tags, reserve=reserve, fake_count=fake_count):
                     spans = {"full": 8, "aux": 32}
                     real_width, fake_width = CudaGraphRunner.topologyWidths(
-                        [spans[tag] for tag in tags], [8, 8], [1, 1], 64, reserve, fake_count
+                        [spans[tag] for tag in tags],
+                        [8, 8],
+                        [1, 1],
+                        64,
+                        reserve,
+                        fake_count,
                     )
                     self.assertEqual(max(real_width, fake_width), width)
                     runner = CudaGraphRunner()
@@ -1610,12 +2304,16 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                 runner.init_decode(
                     TaggedBlockTableModel(), HIDDEN_SIZE, 64, width, [4], GROUP_TAGS
                 )
-                inputs = _build_decode_inputs(GROUP_TAGS, {"full": 5, "aux": 3}, block_count=width)
+                inputs = _build_decode_inputs(
+                    GROUP_TAGS, {"full": 5, "aux": 3}, block_count=width
+                )
                 self._assert_replay_signature(runner, inputs, 53)
 
         with self.assertRaisesRegex(RuntimeError, "positive kernel block table width"):
             runner = CudaGraphRunner()
-            runner.init_decode(TaggedBlockTableModel(), HIDDEN_SIZE, 64, 0, [4], GROUP_TAGS)
+            runner.init_decode(
+                TaggedBlockTableModel(), HIDDEN_SIZE, 64, 0, [4], GROUP_TAGS
+            )
 
     def test_generation_prefill_keeps_host_width_gate(self) -> None:
         runner = CudaGraphRunner()
@@ -1642,7 +2340,9 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
             wide_tags[tag] = attention
         wide.attention_inputs = wide_tags
         self.assertFalse(runner.canRun(wide))
-        self.assertEqual(runner.getGenerationPrefillStatus(), "graph_input_shape_mismatch")
+        self.assertEqual(
+            runner.getGenerationPrefillStatus(), "graph_input_shape_mismatch"
+        )
         self.assertFalse(runner.canPrepare(wide))
 
     def test_decode_clears_rounded_batch_sequence_metadata(self) -> None:
@@ -1678,6 +2378,33 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
             output.hidden_states,
             expected_signature.unsqueeze(0).expand_as(output.hidden_states),
         )
+
+    def test_prefill_clears_mtp_seed_rows_after_graph_shrink(self) -> None:
+        runner = CudaGraphRunner()
+        runner.init_prefill(
+            MtpSeedRowsModel(),
+            4,
+            24,
+            KERNEL_BLOCK_TABLE_WIDTH,
+            [6, 24],
+            HIDDEN_SIZE,
+            GROUP_TAGS,
+        )
+        for lengths, expected in (([6, 6, 6, 6], 56), ([6], 5)):
+            inputs = _build_prefill_inputs(
+                GROUP_TAGS, {"full": 2, "aux": 1}, seq_len=lengths
+            )
+            tagged = inputs.attention_inputs
+            rows = (
+                torch.tensor(lengths, dtype=torch.int32, device="cuda").cumsum(
+                    0, dtype=torch.int32
+                )
+                - 1
+            )
+            for attention in tagged.values():
+                attention.mtp_indexer_seed_rows = rows
+            inputs.attention_inputs = tagged
+            self._assert_replay_signature(runner, inputs, expected)
 
     def test_decode_clears_hidden_rows_after_batch_shrink(self) -> None:
         runner = CudaGraphRunner()

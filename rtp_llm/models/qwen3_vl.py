@@ -23,6 +23,9 @@ if not hasattr(tl, "wrap_triton"):
 
 
 class QWen3_VL(QwenV3):
+    def support_pp(self) -> bool:
+        return False
+
     def _create_python_model(self):
         from rtp_llm.models_py.model_desc.qwen3vl import Qwen3VLModel
 
@@ -39,7 +42,6 @@ class QWen3_VL(QwenV3):
             quant_config=quant_config,
             fmha_config=fmha_config,
             py_hw_kernel_config=py_hw_kernel_config,
-            device_resource_config=self.device_resource_config,
         )
 
     @staticmethod

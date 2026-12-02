@@ -165,6 +165,12 @@ _JIT_CACHE_SRCS = [
 _JIT_CACHE_ENV_SRCS = ["utils/jit_cache_env.py"]
 
 py_library(
+    name = "w8a8_int8_quant",
+    srcs = ["utils/w8a8_int8_quant.py"],
+    deps = [":torch"],
+)
+
+py_library(
     name = "utils",
     srcs = glob([
         "utils/**/*.py",
@@ -175,6 +181,7 @@ py_library(
     ]),
     data = glob(["utils/moe_luts/*"]),
     deps = [
+        ":request_id_generator",
         ":jit_cache_env",
         ":torch",
         ":safetensors",
@@ -329,7 +336,7 @@ py_library(
         # cuda13 tests use the matching cubins from the pip lock.
         # The jit-cache wheel is installed through Requires-Dist in runtime images.
         "@//:using_cuda13_x86": flashinfer + ["flashinfer-cubin", "nvidia-cutlass-dsl", "flash-mla", "fast-hadamard-transform", "tilelang"],
-        "@//:using_cuda13_arm": flashinfer + ["nvidia-cutlass-dsl", "flash-mla", "flash-mla-legacy", "tilelang"],
+        "@//:using_cuda13_arm": flashinfer + ["flashinfer-cubin", "nvidia-cutlass-dsl", "flash-mla", "flash-mla-legacy", "tilelang"],
         "@//:using_cuda12_9_x86": flashinfer_with_cache + flashmla,
         "@//:using_cuda12_arm": flashinfer_with_cache + ["flash-mla", "fast-hadamard-transform"],
         "@//:cuda_pre_12_9": flashinfer,
@@ -388,6 +395,12 @@ py_library(
 )
 
 py_library(
+    name = "collective_config",
+    srcs = ["config/collective_config.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
     name = "config",
     srcs = glob([
         "config/*.py",
@@ -395,6 +408,7 @@ py_library(
     ]),
     deps = [
         "//rtp_llm/distribute:distribute",
+        "//rtp_llm/models_py/distributed:rank_layout",
         ":multimodal"
     ],
     data = [":alog_config"]
@@ -464,6 +478,20 @@ py_library(
 )
 
 py_library(
+    name = "anthropic_api",
+    srcs = glob([
+        "anthropic/*.py",
+    ]),
+    deps = [
+        ":config",
+        ":openai_api",
+        ":orjson",
+        ":pydantic",
+        ":utils",
+    ],
+)
+
+py_library(
     name = "telemetry",
     srcs = glob([
         "telemetry/*.py",
@@ -474,13 +502,20 @@ py_library(
 )
 
 py_library(
+    name = "request_id_generator",
+    srcs = ["frontend/request_id_generator.py"],
+)
+
+py_library(
     name = "frontend",
     srcs = glob([
         "frontend/*.py",
         "frontend/**/*.py",
-    ]),
+    ], exclude = ["frontend/request_id_generator.py"]),
     deps = [
+        ":anthropic_api",
         ":openai_api",
+        ":request_id_generator",
         ":telemetry",
     ]
 )
@@ -499,6 +534,8 @@ py_library(
     ],
     deps = [
         "//rtp_llm/server:server",
+        "//rtp_llm/distribute:distribute",
+        "//rtp_llm/models_py/distributed:rank_layout",
         ":uvicorn",
         ":fastapi",
         ":psutil",
@@ -521,6 +558,7 @@ py_library(
         ":config_ops",
         ":warmup",
         ":jit_cache_manager_lib",
+        "//rtp_llm/models_py/kernel_tuning",
     ],
     data = jit_deps(),
     imports = ["."],
@@ -582,6 +620,7 @@ py_library(
         "//rtp_llm/cpp/model_rpc:model_rpc_client",
         "//rtp_llm/dash_sc:dash_sc_grpc_server",
         ":openai_api",
+        ":anthropic_api",
         ":lora",
         ":sdk",
         ":frontend",
@@ -669,6 +708,14 @@ setuptools_req = select({
     "//conditions:default": ["setuptools==60.5.0"],
 })
 
+# FlashInfer's fabric probe requires the NVML fabric UUID as bytes.
+cuda13_nvml_reqs = ["pynvml==13.0.1", "nvidia-ml-py==13.610.43"]
+nvml_reqs = select({
+    "@//:using_cuda13_x86": cuda13_nvml_reqs,
+    "@//:using_cuda13_arm": cuda13_nvml_reqs,
+    "//conditions:default": ["pynvml"],
+})
+
 whl_reqs = [
     "filelock>=3.20.0",
     "jinja2",
@@ -679,7 +726,6 @@ whl_reqs = [
     "fastapi==0.115.6",
     "uvicorn==0.30.0",
     "dacite",
-    "pynvml",
     "thrift",
     "numpy<2.0a0,>=1.25",
     "psutil",
@@ -724,7 +770,7 @@ whl_reqs = [
     # OTel trace runtime; keep the pinned protobuf compatibility constraint.
     "opentelemetry-sdk==1.44.0",
     "opentelemetry-exporter-otlp-proto-http==1.15.0",
-] + grpcio_tools_req + setuptools_req + whl_deps() + platform_deps() + xft_dep + ml_pin_reqs()
+] + grpcio_tools_req + setuptools_req + nvml_reqs + whl_deps() + platform_deps() + xft_dep + ml_pin_reqs()
 
 # Frontend-only requirement set: the frontend lane is CPU serving (HTTP + gRPC
 # client + tokenizer), so the engine's platform CUDA tree (whl_deps: torch-cuda,
@@ -956,6 +1002,7 @@ py_library(
         ":utils",
         ":ops",
         ":openai_api",
+        ":anthropic_api",
         ":pydantic",
         "//rtp_llm/test/utils:test_util",
         "@rtp_deps//:extension_lib",

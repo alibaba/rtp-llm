@@ -6,13 +6,12 @@
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/CacheGroupType.h"
+#include "rtp_llm/cpp/cache/KVCacheResource.h"
 #include "rtp_llm/cpp/utils/KVCacheUtils.h"
 #include "rtp_llm/cpp/utils/ErrorCode.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/StackTrace.h"
 #include "rtp_llm/cpp/disaggregate/cache_store/ErrorCodeUtil.h"
-#include "autil/StackTracer.h"
-#include "autil/EnvUtil.h"
 #include <algorithm>
 #include <cstdint>
 #include <unistd.h>
@@ -21,10 +20,13 @@
 #include <cstdlib>
 #include <cstdio>
 #include <memory>
+#include <limits>
 #include <mutex>
 #include <atomic>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <limits>
 #include <utility>
 #if USING_CUDA
 #include <c10/cuda/CUDAGuard.h>
@@ -73,9 +75,8 @@ namespace {
 static std::atomic<bool> g_runtime_initialized{false};
 static std::once_flag    g_init_flag;
 
-static bool g_enable_comm_overlap = true;
-
-static int64_t g_device_id = 0;
+static int64_t   g_device_id                       = 0;
+thread_local int g_cuda_graph_warmup_forward_depth = 0;
 }  // anonymous namespace
 
 // ============================================================
@@ -90,8 +91,20 @@ bool isRuntimeInitialized() {
 // Config accessors
 // ============================================================
 
-bool getEnableCommOverlap() {
-    return g_enable_comm_overlap;
+void pushCudaGraphWarmupForwardFlag() {
+    ++g_cuda_graph_warmup_forward_depth;
+}
+
+void popCudaGraphWarmupForwardFlag() {
+    if (g_cuda_graph_warmup_forward_depth > 0) {
+        --g_cuda_graph_warmup_forward_depth;
+    }
+}
+
+bool cudaGraphWarmupForwardEnabled() {
+    const char* value       = std::getenv("RTP_LLM_CUDA_GRAPH_WARMUP_FORWARD");
+    const bool  env_enabled = value && *value && std::string(value) != "0";
+    return env_enabled || g_cuda_graph_warmup_forward_depth > 0;
 }
 
 int64_t getDeviceId() {
@@ -184,7 +197,7 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
     requireHostTensor(param.request_pd_separation, "request_pd_separation", 1, torch::kBool);
     requireHostTensor(param.cache_keys, "cache_keys", 2, torch::kInt64);
 
-    if (!cache_store) {
+    if (!cache_store && !param.p2p_layer_write) {
         RTP_LLM_CHECK_WITH_INFO(!register_store_completion,
                                 "writeCacheStore has tracked publication but cache_store is null; "
                                 "refusing to silently drop the KV transfer");
@@ -192,12 +205,9 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
         return;
     }
 
-    // Wait for the CUDA event before reading pinned-host metadata.
-    // The event was recorded on the main stream AFTER both the async D2H
-    // copies (metadata) and KV cache writes were enqueued, so blocking
-    // here guarantees all pinned buffers are populated.
-    if (pre_created_event) {
-        pre_created_event->synchronize();
+    /** Host metadata needs only its D2H copies; CacheStore separately gates publication on the KV event. */
+    if (param.metadata_ready_event) {
+        param.metadata_ready_event->synchronize();
     }
 
     RTP_LLM_CHECK_WITH_INFO(
@@ -215,7 +225,7 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
     const size_t kv_scale_stride_bytes           = group.kvScaleStrideBytes();
     const size_t kv_block_transfer_bytes         = group.kvBlockStrideBytes();
     const size_t kv_scale_transfer_bytes         = group.kvScaleStrideBytes();
-    const bool   use_group_cache_transfer_policy = cache_config.topology().groups().size() > 1;
+    const bool   use_group_cache_transfer_policy = cache_config.usesGroupCacheTransferPolicy();
 
     RTP_LLM_CHECK_WITH_INFO(
         seq_size_per_block > 0, "cache-store tag=%s has zero tokens_per_block", layer_kv.tag.c_str());
@@ -274,6 +284,15 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
                             param.cache_keys.size(0),
                             context_batch_size);
 
+    if (param.p2p_layer_write) {
+        RTP_LLM_CHECK_WITH_INFO(param.cache_keys.size(1) > 0, "P2P cache keys must not be empty");
+        if (param.request_deadline_ms.defined()) {
+            requireHostTensor(param.request_deadline_ms, "request_deadline_ms", 1, torch::kInt64);
+            RTP_LLM_CHECK_WITH_INFO(param.request_deadline_ms.numel() == static_cast<int64_t>(context_batch_size),
+                                    "P2P deadline count mismatch");
+        }
+    }
+
     const size_t decoder_batch_size = total_batch_size - context_batch_size;
     // cache_keys is laid out [batch, global_max_blocks]; this logical width is INDEPENDENT
     // of `max_blocks_per_batch` (which is per-group offset width and may be smaller
@@ -282,7 +301,7 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
     const auto   host_kv_cache_offset  = param.host_kv_cache_offset.accessor<int32_t, 2>();
     const auto   input_lengths_host    = param.input_lengths_host.accessor<int32_t, 1>();
     const auto   prefix_lengths_host   = param.prefix_lengths_host.accessor<int32_t, 1>();
-    const auto   publish_start_tokens = param.publish_start_tokens.accessor<int32_t, 1>();
+    const auto   publish_start_tokens  = param.publish_start_tokens.accessor<int32_t, 1>();
     const auto   request_ids           = param.request_id.accessor<int64_t, 1>();
     const auto   request_pd_separation = param.request_pd_separation.accessor<bool, 1>();
     const auto   cache_keys            = param.cache_keys.accessor<int64_t, 2>();
@@ -337,16 +356,19 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
                 (request_cache_key_count + key_blocks_per_group_block - 1) / key_blocks_per_group_block;
         const size_t key_blocks_per_logical_block = compact_cp_mapping ? 1 : key_blocks_per_group_block;
 
-        const int64_t request_id       = request_ids[context_index];
-        const int publish_start_token = publish_start_tokens[context_index];
+        const int64_t request_id          = request_ids[context_index];
+        const int     publish_start_token = publish_start_tokens[context_index];
         RTP_LLM_CHECK_WITH_INFO(publish_start_token >= 0 && publish_start_token <= prefix_length,
                                 "cache-store tag=%s invalid publish_start_token=%d for prefix_length=%d",
-                                layer_kv.tag.c_str(), publish_start_token, prefix_length);
+                                layer_kv.tag.c_str(),
+                                publish_start_token,
+                                prefix_length);
         const size_t publish_start_block =
             group.policy.group_type == CacheGroupType::FULL && group.policy.active_tail_blocks == 0 ?
-                static_cast<size_t>(publish_start_token) / seq_size_per_block : 0;
-        auto event          = pre_created_event ? pre_created_event : runtimeCreateEvent();
-        auto request_blocks = std::make_shared<RequestBlockBuffer>(std::to_string(request_id), event);
+                static_cast<size_t>(publish_start_token) / seq_size_per_block :
+                0;
+        auto                 event          = pre_created_event ? pre_created_event : runtimeCreateEvent();
+        auto                 request_blocks = std::make_shared<RequestBlockBuffer>(std::to_string(request_id), event);
         std::vector<int64_t> publication_lease_keys;
         std::vector<int32_t> publication_lease_blocks;
         RTP_LLM_LOG_DEBUG("write cache store, request id is %ld, blocks num is %zu",
@@ -365,7 +387,7 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
             const std::string cache_key = makeCacheKey(
                 cache_model_id,
                 std::to_string(cache_keys[static_cast<int64_t>(batch_id)][static_cast<int64_t>(key_index)]),
-                layer_kv.layer_id,
+                cache_config.cacheKeyLayerId(layer_kv.layer_id),
                 layer_kv.tag);
             const int32_t block_id = host_kv_cache_offset[input_index][static_cast<int64_t>(offset_index)];
             // Host block-offset tables use -1 as the null block sentinel.
@@ -473,7 +495,26 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
             addBlock(pair.key_index, pair.offset_index);
         }
 
-        if (request_blocks->getBlocksCount() > 0) {
+        if (param.p2p_layer_write && request_blocks->getBlocksCount() > 0) {
+            // The block planner above combines the relative input window and its prefix.
+            // Publish the resulting request-global keys and rank-local block IDs.
+            const int64_t deadline_ms = param.request_deadline_ms.defined() ?
+                                            param.request_deadline_ms.data_ptr<int64_t>()[batch_id] :
+                                            std::numeric_limits<int64_t>::max();
+            if (!param.p2p_layer_write(cache_model_id,
+                                       layer_kv.layer_id,
+                                       layer_kv.tag,
+                                       publication_lease_keys,
+                                       publication_lease_blocks,
+                                       request_id,
+                                       event,
+                                       deadline_ms)) {
+                throw std::runtime_error("P2P layer publication failed, request_id=" + std::to_string(request_id)
+                                         + " layer_id=" + std::to_string(layer_kv.layer_id) + " tag=" + layer_kv.tag);
+            }
+        }
+
+        if (cache_store && request_blocks->getBlocksCount() > 0) {
             CacheStoreCompletionCallback store_completion;
             if (register_store_completion) {
                 store_completion =
@@ -528,18 +569,10 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
 // ============================================================
 
 #if USING_CUDA
-torch::Tensor preprocessGemmWeightByKey(const std::string& key, torch::Tensor weight, bool user_arm_gemm_use_kai) {
-    return weight;
-}
-
 torch::Tensor preprocessWeightScale(torch::Tensor weight, torch::Tensor scale) {
     return weight;
 }
 #elif USING_ROCM
-torch::Tensor preprocessGemmWeightByKey(const std::string& key, torch::Tensor weight, bool user_arm_gemm_use_kai) {
-    return weight;
-}
-
 torch::Tensor preprocessWeightScale(torch::Tensor weight, torch::Tensor scale) {
     return weight;
 }
@@ -604,14 +637,6 @@ torch::Device getTorchCudaDevice() {
     return torch::Device(torch::kCUDA);
 }
 
-namespace {
-static bool g_trace_memory = false;
-}
-
-void setTraceMemory(bool trace_memory) {
-    g_trace_memory = trace_memory;
-}
-
 // === Copy ops ===
 
 void execNoBlockCopy(const CopyParams& params) {
@@ -671,11 +696,15 @@ std::mutex g_comm_mutex;
 py::function* g_broadcast_fn = nullptr;
 py::function* g_allreduce_fn = nullptr;
 py::function* g_allgather_fn = nullptr;
+py::function* g_isend_fn     = nullptr;
+py::function* g_irecv_fn     = nullptr;
 
 void clearCommOpsUnlocked() {
     py::function broadcast_fn;
     py::function allreduce_fn;
     py::function allgather_fn;
+    py::function isend_fn;
+    py::function irecv_fn;
     if (g_broadcast_fn != nullptr) {
         broadcast_fn = std::move(*g_broadcast_fn);
         delete g_broadcast_fn;
@@ -691,6 +720,62 @@ void clearCommOpsUnlocked() {
         delete g_allgather_fn;
         g_allgather_fn = nullptr;
     }
+    if (g_isend_fn != nullptr) {
+        isend_fn = std::move(*g_isend_fn);
+        delete g_isend_fn;
+        g_isend_fn = nullptr;
+    }
+    if (g_irecv_fn != nullptr) {
+        irecv_fn = std::move(*g_irecv_fn);
+        delete g_irecv_fn;
+        g_irecv_fn = nullptr;
+    }
+}
+
+class PythonP2PWork final: public P2PWork {
+public:
+    PythonP2PWork(py::object work, torch::Tensor tensor): work_(std::move(work)), tensor_(std::move(tensor)) {}
+
+    ~PythonP2PWork() override {
+        py::gil_scoped_acquire gil;
+        work_ = py::object();
+    }
+
+    void wait() override {
+        py::gil_scoped_acquire gil;
+        /** PyTorch's CUDA caching allocator delays memory reuse until NCCL communication completes. */
+        work_.attr("wait")();
+    }
+
+    bool isCompleted() override {
+        py::gil_scoped_acquire gil;
+        /** NCCL reports GPU completion or an error; wait() is needed to distinguish success.
+         * Gloo P2P updates its completion state only through wait(), so polling cannot replace its cleanup wait. */
+        return work_.attr("is_completed")().cast<bool>();
+    }
+
+private:
+    py::object    work_;
+    torch::Tensor tensor_;
+};
+
+std::unique_ptr<P2PWork> runP2PCallback(const torch::Tensor& tensor,
+                                        int64_t              global_peer,
+                                        const std::string&   group_name,
+                                        py::function**       callback,
+                                        const char*          callback_name) {
+    py::gil_scoped_acquire gil;
+    py::function           fn;
+    {
+        std::lock_guard<std::mutex> lock(g_comm_mutex);
+        if (*callback != nullptr) {
+            fn = **callback;
+        }
+    }
+    RTP_LLM_CHECK_WITH_INFO(
+        static_cast<bool>(fn), "%s called but its callback is not registered via register_comm_ops", callback_name);
+    py::object work = fn(tensor, global_peer, group_name);
+    return std::make_unique<PythonP2PWork>(std::move(work), tensor);
 }
 }  // anonymous namespace
 
@@ -778,6 +863,14 @@ void execAllGather(const AllGatherParams& params) {
     fn(recv_list, static_cast<int>(params.mode), send_list, params.inplace);
 }
 
+std::unique_ptr<P2PWork> execISend(const torch::Tensor& tensor, int64_t global_peer, const std::string& group_name) {
+    return runP2PCallback(tensor, global_peer, group_name, &g_isend_fn, "execISend");
+}
+
+std::unique_ptr<P2PWork> execIRecv(torch::Tensor& tensor, int64_t global_peer, const std::string& group_name) {
+    return runP2PCallback(tensor, global_peer, group_name, &g_irecv_fn, "execIRecv");
+}
+
 void execSyncCommunication(bool timeout) {
     (void)timeout;  // Python ops are synchronous
 }
@@ -791,46 +884,32 @@ void execSyncCommunication(ParallelMode mode, bool timeout) {
 // initRuntime — one-time runtime init (side effects only)
 // ============================================================
 
-MlaOpsType initRuntime(size_t device_id, bool trace_memory, bool enable_comm_overlap, MlaOpsType mla_ops_type) {
-    MlaOpsType resolved_mla_ops_type = mla_ops_type;
-
+void initRuntime(size_t device_id) {
     // Guard against double-init
     if (g_runtime_initialized.load(std::memory_order_acquire)) {
         RTP_LLM_LOG_WARNING("Runtime is already initialized! will do nothing.");
-        return resolved_mla_ops_type;
+        return;
     }
 
     std::call_once(g_init_flag, [&]() {
         setlinebuf(stdout);
 
-        if (trace_memory) {
-            autil::EnvUtil::setEnv("STACK_TRACER_LOG", "true");
-            DECLARE_STACK_TRACER_FILE("rtp_llm_stack.log");
-        }
-
 #if USING_CUDA
         RTP_LLM_LOG_INFO("Initialize runtime. device_id=%zu", device_id);
         check_cuda_value(cudaSetDevice(device_id));
         at::cuda::setCurrentCUDAStream(at::cuda::getDefaultCUDAStream());
-
-        if (resolved_mla_ops_type == MlaOpsType::AUTO) {
-            auto* prop            = at::cuda::getCurrentDeviceProperties();
-            resolved_mla_ops_type = prop->major >= 9 ? MlaOpsType::FLASH_MLA : MlaOpsType::FLASH_INFER;
-        }
 #elif USING_ROCM
         RTP_LLM_LOG_INFO("Initialize runtime (ROCm). device_id=%zu", device_id);
         ROCM_CHECK(hipSetDevice(device_id));
 #endif
 
-        g_enable_comm_overlap = enable_comm_overlap;
-        g_device_id           = device_id;
+        g_device_id = device_id;
 
         g_runtime_initialized.store(true, std::memory_order_release);
         RTP_LLM_LOG_INFO("Runtime init done (communication via c10d ProcessGroup)");
     });
 
     RTP_LLM_LOG_INFO("init devices done");
-    return resolved_mla_ops_type;
 }
 
 // === MOE / EPLB ===
@@ -854,35 +933,31 @@ OverallExpertStats execCreateMoeExpertStates(const ExpertStatsParams& params) {
 
 void registerExecCtxOps(pybind11::module& m) {
     m.def("get_device_id", &getDeviceId);
-    m.def("preprocess_gemm_weight_by_key",
-          &preprocessGemmWeightByKey,
-          py::arg("key"),
-          py::arg("weight"),
-          py::arg("user_arm_gemm_use_kai"));
+    m.def("cuda_graph_warmup_forward_enabled", &cudaGraphWarmupForwardEnabled);
     m.def("preprocess_weight_scale", &preprocessWeightScale, py::arg("weight"), py::arg("scale"));
 
-    m.def(
-        "init_exec_ctx",
-        [](size_t device_id, bool trace_memory, bool enable_comm_overlap, int mla_ops_type) {
-            (void)initRuntime(device_id, trace_memory, enable_comm_overlap, static_cast<MlaOpsType>(mla_ops_type));
-        },
-        py::arg("device_id"),
-        py::arg("trace_memory"),
-        py::arg("enable_comm_overlap"),
-        py::arg("mla_ops_type"));
+    m.def("init_exec_ctx", [](size_t device_id) { initRuntime(device_id); }, py::arg("device_id"));
 
     m.def(
         "register_comm_ops",
-        [](py::function broadcast_fn, py::function allreduce_fn, py::function allgather_fn) {
+        [](py::function broadcast_fn,
+           py::function allreduce_fn,
+           py::function allgather_fn,
+           py::function isend_fn,
+           py::function irecv_fn) {
             std::lock_guard<std::mutex> lock(g_comm_mutex);
             clearCommOpsUnlocked();
             g_broadcast_fn = new py::function(std::move(broadcast_fn));
             g_allreduce_fn = new py::function(std::move(allreduce_fn));
             g_allgather_fn = new py::function(std::move(allgather_fn));
+            g_isend_fn     = new py::function(std::move(isend_fn));
+            g_irecv_fn     = new py::function(std::move(irecv_fn));
         },
         py::arg("broadcast_fn"),
         py::arg("allreduce_fn"),
         py::arg("allgather_fn"),
+        py::arg("isend_fn"),
+        py::arg("irecv_fn"),
         "Register Python callbacks for C++ communication ops.");
 
     m.def(

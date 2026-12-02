@@ -28,15 +28,16 @@ FIFOSchedulerBase::FIFOSchedulerBase(const RuntimeConfig&                   runt
                                      const ModelConfig&                     model_config,
                                      const PDSepConfig&                     pd_sep_config,
                                      const ParallelismConfig&               parallelism_config,
-                                     const ModelSpecificConfig&             model_specific_config,
                                      const std::shared_ptr<KVCacheManager>& cache_manager,
                                      const kmonitor::MetricsReporterPtr     metrics_reporter):
     pd_sep_config_(pd_sep_config),
-    model_specific_config_(model_specific_config),
     cache_manager_(cache_manager),
     max_seq_len_(model_config.max_seq_len),
     max_batch_tokens_size_(runtime_config.fifo_scheduler_config.max_batch_tokens_size),
     max_generate_batch_size_(runtime_config.max_generate_batch_size),
+    force_single_prefill_((parallelism_config.prefill_cp_config.is_enabled()
+                           && runtime_config.fifo_scheduler_config.cp_force_single_prefill)
+                          || runtime_config.fifo_scheduler_config.force_single_prefill),
     max_inited_kv_cache_streams_(
         std::max<int64_t>(runtime_config.fifo_scheduler_config.max_inited_kv_cache_streams, 0)),
     prefill_chunk_size_(runtime_config.fifo_scheduler_config.prefill_chunk_size),
@@ -80,6 +81,15 @@ bool FIFOSchedulerBase::refreshAndReapTerminalStreams(std::list<GenerateStreamPt
         reaped = true;
     }
     return reaped;
+}
+
+absl::Status FIFOSchedulerBase::requestStop() {
+    {
+        lock_guard<mutex> lock(lock_);
+        stop_ = true;
+    }
+    cond_.notify_all();
+    return absl::OkStatus();
 }
 
 absl::Status FIFOSchedulerBase::stop() {

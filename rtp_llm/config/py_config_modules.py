@@ -3,8 +3,8 @@ import os
 import re
 import sys
 import time
-from dataclasses import dataclass
-from typing import Dict, Optional
+from dataclasses import dataclass, replace
+from typing import Dict, Optional, Tuple
 
 from rtp_llm.config.kv_cache_config import KVCacheConfig
 from rtp_llm.config.model_args import ModelArgs
@@ -15,15 +15,12 @@ from rtp_llm.ops import (
     CacheStoreConfig,
     ConcurrencyConfig,
     DashScGrpcConfig,
-    DeviceResourceConfig,
     EPLBConfig,
-    FfnDisAggregateConfig,
     FMHAConfig,
     GrammarConfig,
     GrpcConfig,
     HWKernelConfig,
     MiscellaneousConfig,
-    ModelSpecificConfig,
     MoeConfig,
     ParallelismConfig,
     PDSepConfig,
@@ -49,6 +46,7 @@ class ServerConfig:
     """Port layout: base = start_port + rank_id * worker_info_port_num."""
 
     def __init__(self):
+        self.frontend_metrics_enable = False
         self.frontend_server_count = 4
         self.vit_server_count = 1
         self.start_port = DEFAULT_START_PORT
@@ -59,7 +57,16 @@ class ServerConfig:
         self.ip: str = ""
         self.worker_info_port_num: int = MIN_WORKER_INFO_PORT_NUM
         self.shutdown_timeout: int = 600  # graceful drain budget (seconds)
+        self.startup_health_check_timeout: int = (
+            3600  # startup readiness bound (seconds)
+        )
         self.monitor_interval: int = 1  # Monitor interval in seconds
+        # Restart a dead backend subtree in place up to this many times; -1 uses the
+        # resident_weights_mode default (prod: 3, others: 0) and 0 disables.
+        self.engine_restart_limit: int = -1
+        # With restart on, a multi-machine row stops when a machine's heartbeat or the
+        # row coordinator has not answered for this long.
+        self.engine_restart_heartbeat_timeout_s: float = 30.0
         self.frontend_pre_stop_drain_seconds: float = 120.0
         self.dash_sc_grpc_pre_stop_drain_seconds: float = 120.0
         self.pre_stop_drain_headroom_seconds: float = -1.0
@@ -111,10 +118,6 @@ class ServerConfig:
         return self._server_base() + 4
 
     @property
-    def http_port(self) -> int:
-        return self._server_base() + 5
-
-    @property
     def embedding_rpc_server_port(self) -> int:
         return self._server_base() + 7
 
@@ -152,6 +155,8 @@ class ServerConfig:
             f"worker_info_port_num: {self.worker_info_port_num}\n"
             f"shutdown_timeout: {self.shutdown_timeout}\n"
             f"monitor_interval: {self.monitor_interval}\n"
+            f"engine_restart_limit: {self.engine_restart_limit}\n"
+            f"engine_restart_heartbeat_timeout_s: {self.engine_restart_heartbeat_timeout_s}\n"
             f"frontend_pre_stop_drain_seconds: {self.frontend_pre_stop_drain_seconds}\n"
             f"dash_sc_grpc_pre_stop_drain_seconds: {self.dash_sc_grpc_pre_stop_drain_seconds}\n"
             f"pre_stop_drain_headroom_seconds: {self.pre_stop_drain_headroom_seconds}\n"
@@ -165,7 +170,6 @@ class ServerConfig:
             f"rpc_server_port: {self.rpc_server_port}\n"
             f"cache_store_listen_port: {self.cache_store_listen_port}\n"
             f"cache_store_rdma_listen_port: {self.cache_store_rdma_listen_port}\n"
-            f"http_port: {self.http_port}\n"
             f"embedding_rpc_server_port: {self.embedding_rpc_server_port}\n"
             f"dash_sc_grpc_server_port: {self.dash_sc_grpc_server_port}"
         )
@@ -205,19 +209,129 @@ class LoraConfig:
         return f"lora_info: {self.lora_info}\n" f"merge_lora: {self.merge_lora}\n"
 
 
+def _resolve_resident_timer(
+    name: str, value: Optional[float], mode_default: float
+) -> float:
+    if value is None:
+        return mode_default
+    if value == -1:
+        return -1.0
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be > 0 or -1 (disabled), got {value}")
+    return float(value)
+
+
+def resolve_engine_restart_limit(py_env_configs: "PyEnvConfigs") -> int:
+    """Resolve ENGINE_RESTART_LIMIT: -1 defaults to 3 in prod mode and 0 otherwise."""
+    limit = py_env_configs.server_config.engine_restart_limit
+    if limit == -1:
+        return (
+            3
+            if py_env_configs.load_config.resident_weights_config.mode == "prod"
+            else 0
+        )
+    if limit < -1:
+        raise ValueError(
+            f"engine_restart_limit must be >= 0 or -1 (mode default), got {limit}"
+        )
+    return limit
+
+
+@dataclass(slots=True)
+class ResidentWeightsConfig:
+    """Whether the loaded and transformed weights stay resident in the local store process.
+
+    ``mode`` is ``none`` (off), ``dev`` (the store outlives every exit until the user stops
+    it) or ``prod`` (start_server owns an instance store and stops it on a clean exit).
+    One model role of one engine: the target and its draft each get their own record, so they
+    carry the same switches under a different ``role``.
+    """
+
+    mode: str = "none"
+    verify: bool = False
+    role: str = "target"
+    # Idle timers of the store this start launches, in seconds; None uses the mode's default
+    # (dev: move to host memory after 600 s, drop after 3600 s; prod: both -1), -1 disables.
+    offload_after_s: Optional[float] = None
+    idle_ttl_s: Optional[float] = None
+    # Minimum host memory kept available after an idle offload: max(total * ratio, min_gb GiB).
+    offload_host_reserve_ratio: float = 0.2
+    offload_host_reserve_min_gb: float = 0.0
+
+    @property
+    def enable(self) -> bool:
+        return self.mode != "none"
+
+    def store_timers(self) -> Tuple[float, float]:
+        """(offload_after_s, idle_ttl_s) with the mode defaults filled in (-1: disabled)."""
+        dev = self.mode == "dev"
+        offload = _resolve_resident_timer(
+            "resident_weights_offload_after_s",
+            self.offload_after_s,
+            600.0 if dev else -1.0,
+        )
+        ttl = _resolve_resident_timer(
+            "resident_weights_idle_ttl_s",
+            self.idle_ttl_s,
+            3600.0 if dev else -1.0,
+        )
+        return offload, ttl
+
+    def store_host_reserve(self) -> Tuple[float, float]:
+        """(ratio, min_gb) host memory reserve for idle offload."""
+        ratio = self.offload_host_reserve_ratio
+        min_gb = self.offload_host_reserve_min_gb
+        if not math.isfinite(ratio) or not (0.0 <= ratio < 1.0):
+            raise ValueError(
+                f"resident_weights_offload_host_reserve_ratio must be in [0, 1), got {ratio}"
+            )
+        if not math.isfinite(min_gb) or not (0.0 <= min_gb <= 1e9):
+            raise ValueError(
+                f"resident_weights_offload_host_reserve_min_gb must be in [0, 1e9], got {min_gb}"
+            )
+        return float(ratio), float(min_gb)
+
+    def with_role(self, role: str) -> "ResidentWeightsConfig":
+        return replace(self, role=role)
+
+    def to_string(self):
+        offload, ttl = self.store_timers()
+        ratio, min_gb = self.store_host_reserve()
+        return (
+            f"mode: {self.mode}\n"
+            f"verify: {self.verify}\n"
+            f"role: {self.role}\n"
+            f"offload_after_s: {offload:g}\n"
+            f"idle_ttl_s: {ttl:g}\n"
+            f"offload_host_reserve_ratio: {ratio:g}\n"
+            f"offload_host_reserve_min_gb: {min_gb:g}"
+        )
+
+
 class LoadConfig:
     def __init__(self):
+        self.fastsafetensors_config_json: Optional[str] = None
+        self.fastsafetensors_config: Optional[str] = None
         self.load_method: str = "auto"
         self.force_cpu_load_weights: bool = False
         self.loader_recycle_handles: bool = True
         self.moe_pure_tp_preshard: bool = False
+        self.loader_drop_page_cache: bool = True
+        self.loader_drop_page_cache_threshold_mb: int = 2048
+        self.resident_weights_config: ResidentWeightsConfig = ResidentWeightsConfig()
 
     def to_string(self):
         return (
             f"load_method: {self.load_method}\n"
             f"force_cpu_load_weights: {self.force_cpu_load_weights}\n"
             f"loader_recycle_handles: {self.loader_recycle_handles}\n"
-            f"moe_pure_tp_preshard: {self.moe_pure_tp_preshard}"
+            f"moe_pure_tp_preshard: {self.moe_pure_tp_preshard}\n"
+            f"loader_drop_page_cache: {self.loader_drop_page_cache}\n"
+            f"loader_drop_page_cache_threshold_mb: "
+            f"{self.loader_drop_page_cache_threshold_mb}\n"
+            f"resident_weights_mode: {self.resident_weights_config.mode}\n"
+            f"resident_weights_verify: {self.resident_weights_config.verify}\n"
+            f"resident_weights_role: {self.resident_weights_config.role}"
         )
 
 
@@ -345,6 +459,7 @@ class VitConfig:
         self.trt_cache_enabled: int = 0
         self.trt_cache_path: Optional[str] = None
         self.download_headers: str = ""
+        self.enable_oss_internal_endpoint_rewrite: bool = True
         self.mm_image_max_file_size_kb: int = (
             VitConfig.DEFAULT_MM_IMAGE_MAX_FILE_SIZE_KB
         )
@@ -379,6 +494,7 @@ class VitConfig:
         self.disable_access_log: bool = False
         self.use_local_preprocess: bool = False
         self.vit_proxy_load_balance_strategy: str = "round_robin"
+        self.vit_proxy_min_healthy_workers: int = 0
         self.output_transport = MMTransportConfig()
         # Cross-request GPU batching is inferred from gpu_max_batch_size alone:
         # == 1 -> serial (one request per forward, no wait window); > 1 -> merge
@@ -437,6 +553,8 @@ class VitConfig:
             f"trt_cache_enabled: {self.trt_cache_enabled}\n"
             f"trt_cache_path: {self.trt_cache_path}\n"
             f"download_headers: {self.download_headers}\n"
+            "enable_oss_internal_endpoint_rewrite: "
+            f"{self.enable_oss_internal_endpoint_rewrite}\n"
             f"mm_image_max_file_size_kb: {self.mm_image_max_file_size_kb}\n"
             f"mm_video_max_file_size_kb: {self.mm_video_max_file_size_kb}\n"
             f"mm_cache_item_num: {self.mm_cache_item_num}\n"
@@ -465,6 +583,7 @@ class VitConfig:
             f"disable_access_log: {self.disable_access_log}\n"
             f"use_local_preprocess: {self.use_local_preprocess}\n"
             f"vit_proxy_load_balance_strategy: {self.vit_proxy_load_balance_strategy}\n"
+            f"vit_proxy_min_healthy_workers: {self.vit_proxy_min_healthy_workers}\n"
             f"mm_transport_mode: {transport.mode}\n"
             f"mm_rdma_bind_ip: {rdma.bind_ip}\n"
             f"mm_rdma_port: {rdma.port}\n"
@@ -546,9 +665,14 @@ class QuantizationConfig:
     def __init__(self):
         self.int8_mode: int = 0
         self.quantization: str = ""
+        self.w8a8_quant_chunk_rows: int = 1024
 
     def to_string(self):
-        return f"int8_mode: {self.int8_mode}\n" f"quantization: {self.quantization}"
+        return (
+            f"int8_mode: {self.int8_mode}\n"
+            f"quantization: {self.quantization}\n"
+            f"w8a8_quant_chunk_rows: {self.w8a8_quant_chunk_rows}"
+        )
 
     def get_quantization(self):
         """Get quantization string with compatibility logic.
@@ -557,12 +681,21 @@ class QuantizationConfig:
         or weight_type is INT8 (from environment variable).
         """
         if self.quantization:
+            if self.quantization.upper() == "W8A8_INT8_PER_CHANNEL":
+                weight_type = os.environ.get("WEIGHT_TYPE", "").upper()
+                if self.int8_mode == 1 or weight_type == "INT8":
+                    conflict = (
+                        "INT8_MODE=1" if self.int8_mode == 1 else "WEIGHT_TYPE=INT8"
+                    )
+                    raise ValueError(
+                        "QUANTIZATION=W8A8_INT8_PER_CHANNEL conflicts with "
+                        f"{conflict}; clear the legacy INT8 setting before "
+                        "requesting online W8A8 quantization"
+                    )
             return self.quantization
         if self.int8_mode == 1:
             return "INT8"
         # Check weight_type from environment variable (compatibility logic)
-        import os
-
         weight_type = os.environ.get("WEIGHT_TYPE", "").upper()
         if weight_type == "INT8":
             return "INT8"
@@ -649,6 +782,48 @@ class JITConfig:
         )
 
 
+class KernelTuningConfig:
+    """Kernel-tuning overlays and deterministic ROCm MoE switches.
+
+    Python-only config: consumed by rtp_llm.models_py.kernel_tuning at server
+    startup (registry.configure_kernel_tuning), deliberately outside the C++
+    ConfigModules chain. Registered as paired CLI/env arguments, so the
+    kernel-tuning helpers read the injected config for the whole process
+    lifetime instead of the raw process environment.
+    """
+
+    def __init__(self):
+        self.rocm_fp8_moe_deterministic_reduce: bool = False
+        self.rocm_fp8_moe_deterministic_max_tokens: int = 128
+        # os.pathsep-separated explicit AITER FMoE tuning config paths; empty
+        # means RTP composes the AITER stock configs plus its own overlay.
+        self.aiter_fmoe_config_paths: str = ""
+
+    def to_string(self):
+        return (
+            f"rocm_fp8_moe_deterministic_reduce: {self.rocm_fp8_moe_deterministic_reduce}\n"
+            f"rocm_fp8_moe_deterministic_max_tokens: {self.rocm_fp8_moe_deterministic_max_tokens}\n"
+            f"aiter_fmoe_config_paths: {self.aiter_fmoe_config_paths}"
+        )
+
+
+class HotHookConfig:
+    """RTP hot hook (debug injection runtime) configuration.
+
+    Python-only config: the hot hook is a pure-Python debugging facility, so
+    its switch deliberately avoids the C++ ConfigModules chain. A non-empty
+    ``config_path`` IS the switch — no separate master flag. The JSON it
+    points to carries both the hook spec and the loader-level sub-parameters
+    (hook_file / dump_dir / allow_local_mutation).
+    """
+
+    def __init__(self):
+        self.config_path: Optional[str] = None
+
+    def to_string(self):
+        return f"config_path: {self.config_path}"
+
+
 class DeepEPConfig:
     """
     Configuration for DeepEP / MoriEP settings.
@@ -714,7 +889,6 @@ class PyEnvConfigs:
         self.quantization_config: QuantizationConfig = QuantizationConfig()
         self.eplb_config: EPLBConfig = EPLBConfig()
         self.kv_cache_config: KVCacheConfig = KVCacheConfig()
-        self.device_resource_config: DeviceResourceConfig = DeviceResourceConfig()
         self.runtime_config: RuntimeConfig = RuntimeConfig()
         # EngineConfig has been merged into RuntimeConfig and ModelConfig
         # warm_up, warm_up_with_loss, and model_warm_up are in RuntimeConfig
@@ -723,22 +897,24 @@ class PyEnvConfigs:
         self.role_config: RoleConfig = RoleConfig()
         self.pd_separation_config: PDSepConfig = PDSepConfig()
         self.parallelism_config: ParallelismConfig = ParallelismConfig()
-        self.ffn_disaggregate_config: FfnDisAggregateConfig = FfnDisAggregateConfig()
-        self.model_specific_config = ModelSpecificConfig()
         self.fmha_config = FMHAConfig()
         self.misc_config = PyMiscellaneousConfig()
         self.concurrency_config = ConcurrencyConfig()
         self.moe_config = MoeConfig()
         self.master_config: MasterConfig = MasterConfig()
         self.jit_config = JITConfig()
+        self.hot_hook_config = HotHookConfig()
+        self.kernel_tuning_config = KernelTuningConfig()
         self.py_hw_kernel_config: HWKernelConfig = HWKernelConfig()
-        # Preserve whether FT_DISABLE_CUSTOM_AR was explicitly provided.  The
-        # legacy HWKernelConfig field has a concrete default, while Python
-        # custom-AllReduce implementations intentionally have their own
-        # defaults.  Keeping this value tri-state lets an explicit CLI/env
-        # override reach those implementations without changing the default
-        # behavior of servers that do not configure the switch.
-        self.ft_disable_custom_ar_override: Optional[bool] = None
+        self.all_reduce_backend: str = "auto"
+        self.all_reduce_large_prefill: Optional[bool] = None
+        # Explicit --max_generate_batch_size override (tri-state: None = not
+        # provided, so EngineConfig.create keeps deriving
+        # max_generate_batch_size from concurrency_limit. A positive int = an
+        # explicit scheduler-side decode running-batch cap: excess streams queue
+        # in the scheduler instead of being rejected at the HTTP frontend the
+        # way concurrency_limit does.)
+        self.max_generate_batch_size_override: Optional[int] = None
         self.sp_config = SpeculativeExecutionConfig()
         self.cache_store_config = CacheStoreConfig()
         self.arpc_config = ArpcConfig()
@@ -769,9 +945,6 @@ class PyEnvConfigs:
             "[quantization_config]\n" + self.quantization_config.to_string() + "\n\n"
             "[eplb_config]\n" + self.eplb_config.to_string() + "\n\n"
             "[kv_cache_config]\n" + self.kv_cache_config.to_string() + "\n\n"
-            "[device_resource_config]\n"
-            + self.device_resource_config.to_string()
-            + "\n\n"
             "[sparse_config]\n" + self.sparse_config.to_string() + "\n\n"
             "[embedding_config]\n" + self.embedding_config.to_string() + "\n\n"
             "[role_config]\n" + self.role_config.to_string() + "\n\n"
@@ -779,15 +952,18 @@ class PyEnvConfigs:
             "[parallelism_distributed_config]\n"
             + self.parallelism_distributed_config.to_string()
             + "\n\n"
-            "[model_specific_config]\n"
-            + self.model_specific_config.to_string()
-            + "\n\n"
             "[fmha_config]\n" + self.fmha_config.to_string() + "\n\n"
             "[misc_config]\n" + self.misc_config.to_string() + "\n\n"
             "[concurrency_config]\n" + self.concurrency_config.to_string() + "\n\n"
             "[moe_config]\n" + self.moe_config.to_string() + "\n\n"
             "[master_config]\n" + self.master_config.to_string() + "\n\n"
-            "[jit_config]\n" + self.jit_config.to_string() + "\n\n"
+            "[jit_config]\n"
+            + self.jit_config.to_string()
+            + "\n\n"
+            + "[hot_hook_config]\n"
+            + self.hot_hook_config.to_string()
+            + "\n\n"
+            + "[kernel_tuning_config]\n" + self.kernel_tuning_config.to_string() + "\n\n"
             "[py_hw_kernel_config]\n" + self.py_hw_kernel_config.to_string() + "\n\n"
             "[sp_config]\n" + self.sp_config.to_string() + "\n\n"
             "[sampler_config]\n" + self.sampler_config.to_string() + "\n\n"
@@ -807,3 +983,27 @@ class PyEnvConfigs:
             + "\n\n"
             "[prefill_cp_config]\n" + self.prefill_cp_config.to_string() + "\n\n"
         )
+
+
+def resolve_max_generate_batch_size(py_env_configs: PyEnvConfigs) -> int:
+    """Resolve the scheduler-side decode running-batch cap from PyEnvConfigs.
+
+    Shared by EngineConfig.create (runtime_config.max_generate_batch_size)
+    and setup_and_configure_server (the DeepEP ll_num_max_token basis):
+    DeepEPWrapper's init derives ll_num_max_token from
+    runtime_config.max_generate_batch_size while the low-latency router
+    derives it from moe_config.ll_num_max_token configured from this value,
+    and DeepepWrapperConfig.equal compares both chains, so the two
+    derivations must share one resolution — including the positive-value
+    check, which has to run inside setup_and_configure_server because it
+    executes before EngineConfig.create validates the override.
+    """
+    cap = py_env_configs.concurrency_config.concurrency_limit
+    if py_env_configs.max_generate_batch_size_override is not None:
+        if py_env_configs.max_generate_batch_size_override <= 0:
+            raise ValueError(
+                "--max_generate_batch_size must be positive, got "
+                f"{py_env_configs.max_generate_batch_size_override}"
+            )
+        cap = py_env_configs.max_generate_batch_size_override
+    return cap

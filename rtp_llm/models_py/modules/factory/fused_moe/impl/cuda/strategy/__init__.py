@@ -4,10 +4,15 @@ from .fp4 import (
     CudaFp4EpLowLatencyStrategy,
     CudaFp4EpNormalStrategy,
     CudaFp4NoDPStrategy,
+    CudaNvfp4CutlassStrategy,
+    CudaNvfp4MarlinStrategy,
 )
 from .fp8_fp4 import (
     CudaGroupedFp4Strategy,
     CudaLocalLoopStrategy,
+    CudaMegaMoeFp8SEStrategy,
+    CudaMegaMoeFp8Strategy,
+    CudaMegaMoeFusedStrategy,
     CudaMegaMoeSEStrategy,
     CudaMegaMoeStrategy,
 )
@@ -36,6 +41,8 @@ from .w4a8_int4_per_channel import (
 )
 
 __all__ = [
+    "CudaNvfp4CutlassStrategy",
+    "CudaNvfp4MarlinStrategy",
     # No quantization
     "CudaNoQuantEpLowLatencyStrategy",
     "CudaNoQuantCppStrategy",
@@ -58,6 +65,9 @@ __all__ = [
     "CudaFp4EpLowLatencyStrategy",
     "CudaFp4EpNormalStrategy",
     "CudaFp4NoDPStrategy",
+    "CudaMegaMoeFp8SEStrategy",
+    "CudaMegaMoeFp8Strategy",
+    "CudaMegaMoeFusedStrategy",
     "CudaMegaMoeSEStrategy",
     "CudaMegaMoeStrategy",
     "CudaGroupedFp4Strategy",

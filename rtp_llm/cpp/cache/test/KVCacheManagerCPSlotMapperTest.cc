@@ -15,14 +15,102 @@
 namespace rtp_llm {
 namespace test {
 
-static CacheConfig makeTestConfig(int block_num = 20, int seq_size_per_block = 4) {
-    return makeSimpleMhaCacheConfig(
+static CacheConfig makeTestConfig(int block_num = 20, int seq_size_per_block = 4, bool local_sharding = false) {
+    auto config = makeSimpleMhaCacheConfig(
         /*layer_num=*/2,
         block_num,
         /*tokens_per_block=*/static_cast<size_t>(seq_size_per_block),
         rtp_llm::DataType::TYPE_FP16,
         /*local_head_num_kv=*/1,
         /*size_per_head=*/16);
+    config.local_kv_cache_sharded = local_sharding;
+    return config;
+}
+
+static ModelConfig makePageRrModelConfig() {
+    ModelConfig model;
+    model.num_layers                          = 1;
+    model.data_type                           = DataType::TYPE_BF16;
+    model.attn_config.use_mla                  = true;
+    model.attn_config.kv_lora_rank             = 16;
+    model.attn_config.rope_head_dim            = 8;
+    model.attn_config.tokens_per_block        = 4096;
+    model.attn_config.kernel_tokens_per_block = 128;
+    KVCacheSpecDesc desc;
+    desc.tag                = "full";
+    desc.cache_type         = KVCacheSpecType::MultiHeadLatentAttention;
+    model.kv_cache_spec_descs = {{desc}};
+    return model;
+}
+
+TEST(CacheConfigLocalShardingTest, PageRrShardsWithoutQueryCpAndPreservesLegacyDefaults) {
+    struct Case {
+        RoleType       role;
+        CPRotateMethod method;
+        size_t         tp_size;
+        bool           upstream_sharded;
+        bool           page_rr;
+        bool           expected;
+    };
+    const std::vector<Case> cases = {
+        {RoleType::PREFILL, CPRotateMethod::ALL_GATHER, 8, true, false, true},
+        {RoleType::PREFILL, CPRotateMethod::ALL_GATHER_WITH_OVERLAP, 8, true, false, true},
+        {RoleType::PDFUSION, CPRotateMethod::ALLTOALL, 8, true, false, true},
+        {RoleType::PREFILL, CPRotateMethod::DISABLED, 8, true, false, false},
+        {RoleType::PREFILL, CPRotateMethod::UNKNOWN, 8, true, false, false},
+        {RoleType::DECODE, CPRotateMethod::ALL_GATHER, 4, true, false, false},
+        {RoleType::PREFILL, CPRotateMethod::PREFILL_CP, 4, true, false, true},
+        {RoleType::DECODE, CPRotateMethod::PREFILL_CP, 4, true, false, false},
+        {RoleType::PREFILL, CPRotateMethod::ALL_GATHER, 8, false, false, false},
+        {RoleType::PREFILL, CPRotateMethod::DISABLED, 8, true, true, true},
+        {RoleType::DECODE, CPRotateMethod::DISABLED, 4, true, true, true},
+        {RoleType::PREFILL, CPRotateMethod::DISABLED, 1, true, true, false},
+        {RoleType::PREFILL, CPRotateMethod::ALL_GATHER, 1, true, false, false},
+    };
+    for (size_t i = 0; i < cases.size(); ++i) {
+        SCOPED_TRACE(i);
+        const auto& c     = cases[i];
+        auto        model = makePageRrModelConfig();
+        model.use_page_rr_kv_cache = c.page_rr;
+        ParallelismConfig par;
+        par.role_type                         = c.role;
+        par.tp_size                           = c.tp_size;
+        par.prefill_cp_config.method          = c.method;
+        par.prefill_cp_config.kv_cache_sharded = c.upstream_sharded;
+        par.prefill_cp_config.prefill_cp_size  = 8;
+        const auto config = CacheConfigCreator::createWarmupConfig(model, par, 0);
+        EXPECT_EQ(config.local_kv_cache_sharded, c.expected);
+    }
+}
+
+TEST(CacheConfigLocalShardingTest, ExplicitPageRrRequiresTransportMetadata) {
+    auto model = makePageRrModelConfig();
+    model.use_page_rr_kv_cache = true;
+    ParallelismConfig par;
+    par.tp_size   = 4;
+    par.role_type = RoleType::DECODE;
+    ASSERT_FALSE(par.prefill_cp_config.kv_cache_sharded);
+    EXPECT_ANY_THROW(CacheConfigCreator::createConfig(model, par, {}));
+}
+
+TEST(CacheConfigLocalShardingTest, TargetAndDraftShareOneLocalLayout) {
+    auto target = makePageRrModelConfig();
+    target.use_page_rr_kv_cache = true;
+    auto draft = target;
+    ParallelismConfig par;
+    par.role_type                         = RoleType::DECODE;
+    par.tp_size                           = 4;
+    par.prefill_cp_config.kv_cache_sharded = true;
+    par.prefill_cp_config.prefill_cp_size  = 8;
+    SpeculativeExecutionConfig sp;
+    sp.gen_num_per_cycle = 3;
+    const auto config = CacheConfigCreator::createConfig(target, par, {}, sp, &draft);
+    ASSERT_EQ(config.mtp_sub_configs.size(), 1u);
+    EXPECT_TRUE(config.local_kv_cache_sharded);
+    EXPECT_TRUE(config.mtp_sub_configs[0]->local_kv_cache_sharded);
+
+    draft.use_page_rr_kv_cache = false;
+    EXPECT_ANY_THROW(CacheConfigCreator::createConfig(target, par, {}, sp, &draft));
 }
 
 static CompleteTokenIdsPtr makeTokenIds(int batch_size, int seq_len, int block_size) {
@@ -53,6 +141,45 @@ protected:
     }
 };
 
+TEST_F(KVCacheManagerCPSlotMapperTest, ExplicitCompactPrefillTp8AndDecodeTp4AllocateOwnedPages) {
+    for (const auto role : {RoleType::PREFILL, RoleType::DECODE}) {
+        const size_t tp_size = role == RoleType::PREFILL ? 8 : 4;
+        RuntimeConfig runtime;
+        for (size_t lane = 0; lane < tp_size; ++lane) {
+            runtime.worker_grpc_addrs.push_back("127.0.0.1:" + std::to_string(12345 + lane));
+        }
+        for (size_t rank = 0; rank < tp_size; ++rank) {
+            SCOPED_TRACE(rank);
+            auto model = makePageRrModelConfig();
+            model.use_page_rr_kv_cache = true;
+            ParallelismConfig par;
+            par.role_type                         = role;
+            par.tp_size                           = tp_size;
+            par.tp_rank                           = rank;
+            par.prefill_cp_config.method          = CPRotateMethod::DISABLED;
+            par.prefill_cp_config.kv_cache_sharded = true;
+            par.prefill_cp_config.prefill_cp_size  = 8;
+            auto config = finalizeCacheConfig(CacheConfigCreator::createConfig(model, par, {}), 20);
+            PDSepConfig pd;
+            pd.role_type             = role;
+            pd.cache_store_rdma_mode = false;
+            auto manager             = std::make_shared<KVCacheManager>(
+                config, false, nullptr, KVCacheConfig{}, par, runtime, SpeculativeExecutionConfig{}, pd);
+            ASSERT_TRUE(manager->init());
+            ASSERT_NE(manager->cpSlotMapper(), nullptr);
+            EXPECT_EQ(manager->cpSlotMapper()->cpRank(), rank);
+            EXPECT_EQ(manager->cpSlotMapper()->cpSize(), tp_size);
+            // Thirteen global pages, including a partial last page. The mapper
+            // reserves uniform compact capacity, including safe tail padding.
+            auto resource = makeResource(1, config);
+            auto tokens   = makeTokenIds(1, 13 * 4096 - 17, 4096);
+            ASSERT_TRUE(manager->malloc(MallocInfo{resource, tokens}).success);
+            EXPECT_EQ(resource->blocksNum(0, "full"), role == RoleType::PREFILL ? 2u : 4u);
+            manager->free(FreeInfo{resource, tokens});
+        }
+    }
+}
+
 TEST_F(KVCacheManagerCPSlotMapperTest, DecodeTpReplicatesFullPagesWhilePrefillCpShardsThem) {
     ModelConfig model;
     model.num_layers                          = 1;
@@ -60,7 +187,7 @@ TEST_F(KVCacheManagerCPSlotMapperTest, DecodeTpReplicatesFullPagesWhilePrefillCp
     model.attn_config.kernel_tokens_per_block = 128;
     model.attn_config.sliding_window          = 128;
     KVCacheSpecDesc full;
-    full.tag               = "global_kv_2";
+    full.tag               = "csa_kv";
     full.cache_type        = KVCacheSpecType::OpaqueKV;
     full.entry_dtype       = DataType::TYPE_UINT8;
     full.entry_elems       = 288;
@@ -93,11 +220,14 @@ TEST_F(KVCacheManagerCPSlotMapperTest, DecodeTpReplicatesFullPagesWhilePrefillCp
             par.prefill_cp_config.prefill_cp_size  = 2;
             PDSepConfig pd;
             pd.role_type = role;
+            pd.cache_store_rdma_mode = false;
             auto config  = finalizeCacheConfig(CacheConfigCreator::createConfig(model, par, {}), 20);
             EXPECT_EQ(config.group(full.tag).seqSizePerBlock(), 256u);
             EXPECT_EQ(config.group(swa.tag).seqSizePerBlock(), 512u);
-            auto manager = std::make_shared<KVCacheManager>(
-                config, false, nullptr, KVCacheConfig{}, par, RuntimeConfig{}, SpeculativeExecutionConfig{}, pd);
+            RuntimeConfig runtime;
+            runtime.worker_grpc_addrs = {"127.0.0.1:12345", "127.0.0.1:12346"};
+            auto manager              = std::make_shared<KVCacheManager>(
+                config, false, nullptr, KVCacheConfig{}, par, runtime, SpeculativeExecutionConfig{}, pd);
             ASSERT_TRUE(manager->init());
             EXPECT_EQ(manager->cpSlotMapper() != nullptr, role == RoleType::PREFILL);
             auto       resource = makeResource(1, config);
@@ -156,7 +286,7 @@ TEST_F(KVCacheManagerCPSlotMapperTest, SingleRank_ReturnsNullMapper) {
 // When kv_cache_sharded is true and tp_size > 1, cpSlotMapper() should return a valid mapper.
 TEST_F(KVCacheManagerCPSlotMapperTest, CPShardingEnabled_ReturnsValidMapper) {
     const int seq_size_per_block = 4;
-    auto      config             = makeTestConfig(/*block_num=*/20, seq_size_per_block);
+    auto      config             = makeTestConfig(/*block_num=*/20, seq_size_per_block, /*local_sharding=*/true);
 
     ParallelismConfig par;
     par.role_type                          = RoleType::PREFILL;
@@ -179,9 +309,28 @@ TEST_F(KVCacheManagerCPSlotMapperTest, CPShardingEnabled_ReturnsValidMapper) {
     EXPECT_EQ(mapper->virtualBlockSize(), seq_size_per_block * 2);
 }
 
+TEST_F(KVCacheManagerCPSlotMapperTest, PrefillCPShardingEnabled_ReturnsValidMapper) {
+    auto config = makeTestConfig(/*block_num=*/20, /*seq_size_per_block=*/4, /*local_sharding=*/true);
+
+    ParallelismConfig par;
+    par.role_type                          = RoleType::PREFILL;
+    par.prefill_cp_config.method           = CPRotateMethod::PREFILL_CP;
+    par.prefill_cp_config.kv_cache_sharded = true;
+    par.prefill_cp_config.prefill_cp_size  = 2;
+    par.tp_rank                            = 1;
+    par.tp_size                            = 2;
+
+    auto mgr = std::make_shared<KVCacheManager>(config, /*warmup=*/true, nullptr, KVCacheConfig{}, par);
+    ASSERT_TRUE(mgr->init());
+    const auto mapper = mgr->cpSlotMapper();
+    ASSERT_NE(mapper, nullptr);
+    EXPECT_EQ(mapper->cpRank(), 1);
+    EXPECT_EQ(mapper->cpSize(), 2);
+}
+
 TEST_F(KVCacheManagerCPSlotMapperTest, CPShardingEnabled_CacheInfoReportsVirtualBlockSize) {
     const int seq_size_per_block = 4;
-    auto      config             = makeTestConfig(/*block_num=*/20, seq_size_per_block);
+    auto      config             = makeTestConfig(/*block_num=*/20, seq_size_per_block, /*local_sharding=*/true);
 
     ParallelismConfig par;
     par.role_type                          = RoleType::PREFILL;
@@ -230,13 +379,65 @@ TEST_F(KVCacheManagerCPSlotMapperTest, CPShardedMallocAllowsPartialTailWithoutCa
     EXPECT_EQ(resource->cacheKeys(0).size(), 0);
 }
 
+TEST_F(KVCacheManagerCPSlotMapperTest, WeightedPoolAdmissionCountsCpBeamTailCopiesFromLogicalSequenceLength) {
+    constexpr int block_size = 4;
+    for (const int rank : {0, 1}) {
+        for (const int seq_len : {5, 8}) {
+            SCOPED_TRACE(::testing::Message() << "rank=" << rank << " seq_len=" << seq_len);
+            auto config               = makeTestConfig(/*block_num=*/20, block_size, /*local_sharding=*/true);
+            config.pool_block_weights = {{"default", 2}};
+            config.finalizeBlockNums(20, RuntimeConfig{});
+            ParallelismConfig par;
+            par.role_type                          = RoleType::PREFILL;
+            par.tp_size                            = 2;
+            par.tp_rank                            = rank;
+            par.prefill_cp_config.method           = CPRotateMethod::ALL_GATHER;
+            par.prefill_cp_config.kv_cache_sharded = true;
+            auto manager = std::make_shared<KVCacheManager>(config, /*warmup=*/true, nullptr, KVCacheConfig{}, par);
+            ASSERT_TRUE(manager->init());
+            ASSERT_NE(manager->cpSlotMapper(), nullptr);
+            auto       resource = makeResource(1, config);
+            auto       tokens   = makeTokenIds(1, seq_len, block_size);
+            MallocInfo allocation{resource, tokens};
+            allocation.reuse_cache         = false;
+            allocation.enable_cache_lookup = false;
+            ASSERT_TRUE(manager->malloc(allocation).success);
+            ASSERT_EQ(resource->blocksNum(0, "default"), 1u);
+            ASSERT_EQ(manager->cpSlotMapper()->effectiveSeqLenForAlloc(seq_len), block_size);
+
+            // CP allocation rounds the local token count to a whole block,
+            // but beam forking uses the original logical tail alignment.
+            const int  predicted       = manager->estimatePeakNeedBlocks(resource,
+                                                                  seq_len,
+                                                                  seq_len,
+                                                                  /*remaining_tokens=*/0,
+                                                                  /*reserve_step=*/0,
+                                                                  /*enable_reuse_cache=*/false,
+                                                                  /*target_batch_size=*/2,
+                                                                  LinearCachePolicy::KEEP_HISTORY,
+                                                                  "default");
+            const bool copy_last_block = seq_len % block_size != 0;
+            EXPECT_EQ(predicted, copy_last_block ? 1 : 0);
+            const auto                     available_before = manager->poolCapacities().front().available_blocks;
+            std::vector<TaggedBlockIdPair> copies;
+            ASSERT_TRUE(manager->updateKVBlock(resource, {0, 0}, copy_last_block, copies));
+            const auto available_after = manager->poolCapacities().front().available_blocks;
+            EXPECT_EQ(available_before - available_after, copy_last_block ? 1u : 0u);
+            EXPECT_EQ(predicted, static_cast<int>(available_before - available_after));
+            EXPECT_EQ(copies.size(), copy_last_block ? 1u : 0u);
+            manager->free(FreeInfo{resource, tokens});
+            EXPECT_EQ(manager->poolCapacities().front().available_blocks, config.group("default").block_num - 1);
+        }
+    }
+}
+
 // malloc() should use the manager-level cpSlotMapper.
 // With CP sharding (cp_size=2, block_size=4), virtual_block_size=8.
 // A sequence of 16 tokens needs ceil(16/8)=2 physical blocks per batch (not 4).
 // Keep this pre-existing multi-rank case disabled pending its dedicated harness.
 TEST_F(KVCacheManagerCPSlotMapperTest, DISABLED_MallocAutoInjectReducesBlockCount) {
     const int seq_size_per_block = 4;
-    auto      config             = makeTestConfig(/*block_num=*/20, seq_size_per_block);
+    auto      config             = makeTestConfig(/*block_num=*/20, seq_size_per_block, /*local_sharding=*/true);
 
     ParallelismConfig par;
     par.role_type                          = RoleType::PREFILL;
@@ -297,7 +498,7 @@ TEST_F(KVCacheManagerCPSlotMapperTest, DISABLED_MallocWithoutCPAllocatesFullBloc
 // Keep this pre-existing multi-rank case disabled pending its dedicated harness.
 TEST_F(KVCacheManagerCPSlotMapperTest, DISABLED_AllocatorMapperControlsMalloc) {
     const int seq_size_per_block = 4;
-    auto      config             = makeTestConfig(/*block_num=*/30, seq_size_per_block);
+    auto      config             = makeTestConfig(/*block_num=*/30, seq_size_per_block, /*local_sharding=*/true);
 
     ParallelismConfig par;
     par.role_type                          = RoleType::PREFILL;
@@ -332,7 +533,7 @@ TEST_F(KVCacheManagerCPSlotMapperTest, DISABLED_AllocatorMapperControlsMalloc) {
 // DISABLED: same reason as above (multi-rank harness needed).
 TEST_F(KVCacheManagerCPSlotMapperTest, DISABLED_InsertAutoInjectsMapper) {
     const int seq_size_per_block = 4;
-    auto      config             = makeTestConfig(/*block_num=*/20, seq_size_per_block);
+    auto      config             = makeTestConfig(/*block_num=*/20, seq_size_per_block, /*local_sharding=*/true);
 
     ParallelismConfig par;
     par.role_type                          = RoleType::PREFILL;

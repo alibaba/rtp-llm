@@ -93,6 +93,59 @@ cc_test(
 )
 
 cc_test(
+    name = "pp_topology_validator_test",
+    srcs = ["PPTopologyValidatorTest.cc"],
+    copts = test_copts,
+    deps = [
+        "//rtp_llm/cpp/cache:cache_config",
+        "//rtp_llm/cpp/cache:kv_cache_specs",
+        "//rtp_llm/cpp/cache:pp_topology_validator",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ] + torch_deps() + select({
+        "@//:using_rocm": [
+            "//rtp_llm/models_py/bindings/core:exec_ctx_rocm",
+        ],
+        "//conditions:default": [
+            "//rtp_llm/models_py/bindings/core:exec_ops_test_lib",
+            "//rtp_llm/models_py/bindings/cuda/ops:cuda_impl",
+        ],
+    }) + cuda13_torch_link_deps,
+    env = {},
+    # The Torch/exec_ops link closure requires the CUDA driver at startup.
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)
+
+cc_test(
+    name = "pp_stage_cache_config_test",
+    srcs = ["PPStageCacheConfigTest.cc"],
+    copts = test_copts,
+    deps = [
+        "//rtp_llm/cpp/cache:cache",
+        "//rtp_llm/cpp/cache:cache_config",
+        "//rtp_llm/cpp/cache:cache_core",
+        "//rtp_llm/cpp/cache:kv_cache_specs",
+        "//rtp_llm/cpp/cache:pp_topology_validator",
+        "//rtp_llm/cpp/config:model_config",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ] + torch_deps() + select({
+        "@//:using_rocm": [
+            "//rtp_llm/models_py/bindings/core:exec_ctx_rocm",
+        ],
+        "//conditions:default": [
+            "//rtp_llm/models_py/bindings/core:exec_ops_test_lib",
+            "//rtp_llm/models_py/bindings/cuda/ops:cuda_impl",
+        ],
+    }) + cuda13_torch_link_deps,
+    env = {},
+    # The Torch/exec_ops link closure requires the CUDA driver at startup.
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)
+
+cc_test(
     name = "cache_layer_layout_test",
     srcs = ["CacheLayerLayoutTest.cc"],
     copts = test_copts,
@@ -183,6 +236,7 @@ cc_library(
 
 cc_library(
     name = "block_tree_cache_allocator_test_helper",
+    visibility = ["//rtp_llm/cpp/cache:__subpackages__"],
     hdrs = [
         "BlockTreeCacheAllocatorTestHelper.h",
     ],
@@ -288,9 +342,13 @@ cc_test(
     data = [],
     copts = test_copts,
     deps = test_deps + [
+        "//rtp_llm/cpp/cache/connector/p2p/test:mock_generate_stream",
         ":block_pool_test_helper",
+        "//rtp_llm/cpp/cache/block_tree_cache",
         "//rtp_llm/cpp/cache/block_tree_cache/test:block_tree_cache_test_utils",
+        "//rtp_llm/cpp/cache/events:kv_cache_event_publisher",
         "//rtp_llm/cpp/testing:device_test_utils",
+        "@rapidjson//:rapidjson",
     ],
     env = {},
     exec_properties = {"gpu": "L20_CU13"},
@@ -466,4 +524,15 @@ cc_test(
     },
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
+)
+
+cc_test(
+    name = "tp_cache_transfer_layout_test",
+    srcs = ["TpCacheTransferLayoutTest.cc"],
+    copts = copts(),
+    deps = [
+        "//rtp_llm/cpp/cache:tp_cache_transfer_layout",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
 )

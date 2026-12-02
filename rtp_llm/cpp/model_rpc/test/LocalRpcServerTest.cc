@@ -1,3 +1,5 @@
+#include <ATen/record_function.h>
+#include <functional>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -11,6 +13,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "autil/Scope.h"
 #include "opentelemetry/exporters/memory/in_memory_span_data.h"
 #include "opentelemetry/exporters/memory/in_memory_span_exporter_factory.h"
 #include "opentelemetry/sdk/trace/span_data.h"
@@ -19,6 +22,7 @@
 #include "rtp_llm/cpp/config/ConfigModules.h"
 #include "rtp_llm/cpp/model_rpc/LocalRpcServer.h"
 #include "rtp_llm/cpp/model_rpc/RpcErrorCode.h"
+#include "rtp_llm/cpp/model_rpc/RpcServerRuntimeMeta.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 
 using namespace ::testing;
@@ -49,8 +53,14 @@ public:
         return pollStreamOutput(nullptr, "request", nullptr, stream);
     }
 
-    grpc::Status poll(WriterInterface* writer, std::shared_ptr<GenerateStream>& stream) {
-        return pollStreamOutput(nullptr, "request", writer, stream);
+    grpc::Status poll(WriterInterface*                             writer,
+                      std::shared_ptr<GenerateStream>&             stream,
+                      const std::function<FirstError::Snapshot()>& check_remote = {}) {
+        return pollStreamOutput(nullptr, "request", writer, stream, check_remote);
+    }
+
+    void setModelType(const std::string& model_type) {
+        maga_init_params_.model_config_.model_type = model_type;
     }
 
     ErrorInfo prepare(const GenerateInputPB& input, std::shared_ptr<GenerateInput>& output) {
@@ -62,17 +72,28 @@ public:
         return collectStreamOutput(nullptr, stream, nullptr, last_outputs);
     }
 
+    ErrorInfo collect(std::shared_ptr<GenerateStream>& stream, GenerateOutputs& last_outputs) {
+        return collectStreamOutput(nullptr, stream, nullptr, last_outputs);
+    }
+
     void configureAllocatorDump(bool enabled, std::string auth_token, double cooldown_seconds = 0.0) {
         torch_allocator_dump_enabled_                = enabled;
         torch_allocator_dump_auth_token_             = std::move(auth_token);
         torch_allocator_dump_cooldown_seconds_       = cooldown_seconds;
         maga_init_params_.parallelism_config.tp_rank = 0;
         maga_init_params_.parallelism_config.tp_size = 1;
+        maga_init_params_.parallelism_config.pp_size = 1;
     }
 
-    void configureInternalAllocatorDumpPeer(bool allowed) {
+    void configureInternalAllocatorDumpPeer(bool allowed, int tp_size = 2, int pp_size = 1) {
         internal_allocator_dump_peer_allowed_        = allowed;
-        maga_init_params_.parallelism_config.tp_size = 2;
+        maga_init_params_.parallelism_config.tp_size = tp_size;
+        maga_init_params_.parallelism_config.pp_size = pp_size;
+    }
+
+    bool initAllocatorDumpBroadcaster(const std::vector<std::string>& worker_addrs) {
+        tp_broadcaster_ = std::make_shared<BroadcastManager>(worker_addrs);
+        return tp_broadcaster_->init();
     }
 
     grpc::Status authorizeAllocatorDump(const TorchAllocatorDumpRequestPB& request) const {
@@ -196,14 +217,93 @@ public:
     }
 
     KVCacheInfo getCacheStatusInfo(int64_t, bool) override {
-        return {};
+        return cache_status;
     }
 
     std::vector<GenerateStreamPtr> streams;
+    KVCacheInfo                    cache_status;
 
 private:
     EngineFailureMode mode_;
 };
+
+class WorkerStatusRpcTest: public ::testing::Test {
+protected:
+    void SetUp() override {
+        engine_                                  = std::make_shared<FailingEngine>(EngineFailureMode::REJECT_ALL);
+        engine_->cache_status.available_kv_cache = 80000;
+        engine_->cache_status.total_kv_cache     = 100000;
+        server_.setEngineForTest(engine_);
+        server_.meta_                                        = std::make_shared<RpcServerRuntimeMeta>();
+        server_.maga_init_params_.parallelism_config.pp_size = 1;
+        server_.maga_init_params_.pd_sep_config.role_type    = RoleType::PREFILL;
+    }
+
+    WorkerStatusPB workerStatus() {
+        grpc::ServerContext context;
+        StatusVersionPB     request;
+        WorkerStatusPB      response;
+        EXPECT_TRUE(server_.GetWorkerStatus(&context, &request, &response).ok());
+        return response;
+    }
+
+    TestLocalRpcServer             server_;
+    std::shared_ptr<FailingEngine> engine_;
+};
+
+TEST_F(WorkerStatusRpcTest, ReportsBothFifoBudgetsWithoutClampingPhysicalKv) {
+    struct Budgets {
+        int64_t query;
+        int64_t kv;
+        int64_t reported;
+    };
+    for (const auto& budgets : std::vector<Budgets>{{262144, 16384, 16384},
+                                                    {8192, 16384, 8192},
+                                                    {262144, 0, 262144},
+                                                    {262144, -1, 262144},
+                                                    {0, 16384, 1},
+                                                    {-1, 16384, 16384},
+                                                    {0, 0, 0},
+                                                    {1, 16384, 1},
+                                                    {262144, 1, 1}}) {
+        SCOPED_TRACE(::testing::Message() << "query=" << budgets.query << " kv=" << budgets.kv);
+        auto& config                 = server_.maga_init_params_.runtime_config.fifo_scheduler_config;
+        config.max_batch_tokens_size = budgets.query;
+        config.max_batch_kv_len      = budgets.kv;
+        const auto response          = workerStatus();
+        EXPECT_EQ(response.max_batch_tokens_size(), budgets.reported);
+        EXPECT_EQ(response.available_kv_cache(), 80000);
+        EXPECT_EQ(response.total_kv_cache(), 100000);
+    }
+}
+
+TEST_F(WorkerStatusRpcTest, AppliesKvBudgetOnlyToSelectedFifoScheduler) {
+    struct SchedulerConfig {
+        int         pp_size;
+        bool        batch_decode;
+        RoleType    role;
+        std::string mode;
+        int64_t     reported;
+    };
+    for (const auto& scheduler : std::vector<SchedulerConfig>{{1, false, RoleType::PREFILL, "", 16384},
+                                                              {2, false, RoleType::PREFILL, "", 262144},
+                                                              {1, true, RoleType::PREFILL, "", 262144},
+                                                              {1, false, RoleType::PDFUSION, "ratio", 262144},
+                                                              {1, false, RoleType::PREFILL, "ratio", 16384},
+                                                              {1, false, RoleType::PDFUSION, "unknown", 16384}}) {
+        SCOPED_TRACE(::testing::Message() << "pp=" << scheduler.pp_size << " batch=" << scheduler.batch_decode
+                                          << " role=" << scheduler.role << " mode=" << scheduler.mode);
+        auto& params                                     = server_.maga_init_params_;
+        params.parallelism_config.pp_size                = scheduler.pp_size;
+        params.pd_sep_config.role_type                   = scheduler.role;
+        params.runtime_config.use_batch_decode_scheduler = scheduler.batch_decode;
+        auto& config                                     = params.runtime_config.fifo_scheduler_config;
+        config.pdfusion_scheduler_mode                   = scheduler.mode;
+        config.max_batch_tokens_size                     = 262144;
+        config.max_batch_kv_len                          = 16384;
+        EXPECT_EQ(workerStatus().max_batch_tokens_size(), scheduler.reported);
+    }
+}
 
 class RecordingWriter: public LocalRpcServer::WriterInterface {
 public:
@@ -242,7 +342,7 @@ std::shared_ptr<MockGenerateStream> createMockStream() {
     return std::make_shared<MockGenerateStream>(input, model_config, RuntimeConfig{});
 }
 
-std::shared_ptr<NormalGenerateStream> createNormalStream() {
+std::shared_ptr<NormalGenerateStream> createNormalStream(RoleType role = RoleType::PDFUSION) {
     auto input             = std::make_shared<GenerateInput>();
     input->generate_config = std::make_shared<GenerateConfig>();
     input->begin_time_us   = autil::TimeUtility::currentTimeInMicroSeconds();
@@ -250,7 +350,9 @@ std::shared_ptr<NormalGenerateStream> createNormalStream() {
 
     ModelConfig model_config;
     model_config.max_seq_len = 3;
-    return std::make_shared<NormalGenerateStream>(input, model_config, RuntimeConfig{}, ResourceContext{}, nullptr);
+    ResourceContext resources;
+    resources.role_type = role;
+    return std::make_shared<NormalGenerateStream>(input, model_config, RuntimeConfig{}, resources, nullptr);
 }
 
 ErrorResult<GenerateOutputs> wakeResult(WakeReason reason) {
@@ -633,10 +735,106 @@ TEST(LocalRpcServerTest, DirectAllocatorDumpRpcIsSingleFlight) {
     EXPECT_EQ(dump_calls.load(), 1);
 }
 
-TEST(LocalRpcServerTest, InternalAllocatorDumpRequiresTrustedTpPeer) {
+class AllocatorDumpRpcService: public RpcService::Service {
+public:
+    explicit AllocatorDumpRpcService(LocalRpcServer& server): server_(server) {}
+
+    grpc::Status DumpTorchAllocatorInternal(grpc::ServerContext*               context,
+                                            const TorchAllocatorDumpRequestPB* request,
+                                            TorchAllocatorDumpResultPB*        response) override {
+        return server_.DumpTorchAllocatorInternal(context, request, response);
+    }
+
+private:
+    LocalRpcServer& server_;
+};
+
+TEST(LocalRpcServerTest, AllocatorDumpBroadcastReachesAllTpOrPpRanks) {
+    for (const auto& [tp_size, pp_size] : {std::pair{2, 1}, std::pair{1, 2}}) {
+        SCOPED_TRACE(::testing::Message() << "tp_size=" << tp_size << " pp_size=" << pp_size);
+        std::array<TestLocalRpcServer, 2>                       workers;
+        std::array<std::atomic<int>, 2>                         dump_calls{0, 0};
+        std::array<std::unique_ptr<AllocatorDumpRpcService>, 2> services;
+        std::array<std::unique_ptr<grpc::Server>, 2>            rpc_servers;
+        autil::ScopeGuard shutdown_servers([&] {
+            for (auto& server : rpc_servers) {
+                if (server) {
+                    server->Shutdown();
+                    server->Wait();
+                }
+            }
+        });
+        std::vector<std::string> worker_addrs;
+        for (int rank = 0; rank < 2; ++rank) {
+            auto& worker = workers[rank];
+            worker.configureAllocatorDump(true, "secret");
+            worker.configureInternalAllocatorDumpPeer(true, tp_size, pp_size);
+            worker.setAllocatorDumpCallback([&, rank](const std::string& dump_id) {
+                ++dump_calls[rank];
+                TorchAllocatorDumpResultPB result;
+                result.set_dump_id(dump_id);
+                result.set_world_rank(rank);
+                result.set_success(true);
+                return result;
+            });
+            services[rank] = std::make_unique<AllocatorDumpRpcService>(worker);
+            int                 port = 0;
+            grpc::ServerBuilder builder;
+            builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+            builder.RegisterService(services[rank].get());
+            rpc_servers[rank] = builder.BuildAndStart();
+            ASSERT_NE(rpc_servers[rank], nullptr);
+            ASSERT_GT(port, 0);
+            worker_addrs.push_back("127.0.0.1:" + std::to_string(port));
+        }
+        ASSERT_TRUE(workers[0].initAllocatorDumpBroadcaster(worker_addrs));
+
+        TorchAllocatorDumpRequestPB request;
+        request.set_auth_token("secret");
+        request.set_dump_id("dump-parallel");
+        grpc::ServerContext          context;
+        TorchAllocatorDumpResponsePB response;
+        const auto                   status = workers[0].DumpTorchAllocator(&context, &request, &response);
+
+        ASSERT_TRUE(status.ok()) << status.error_message();
+        ASSERT_EQ(response.results_size(), 2);
+        for (int rank = 0; rank < 2; ++rank) {
+            EXPECT_EQ(dump_calls[rank].load(), 1);
+            EXPECT_EQ(response.results(rank).world_rank(), rank);
+            EXPECT_EQ(response.results(rank).dump_id(), request.dump_id());
+            EXPECT_TRUE(response.results(rank).success());
+        }
+    }
+}
+
+TEST(LocalRpcServerTest, InternalAllocatorDumpRequiresTrustedParallelPeer) {
+    for (const auto& [tp_size, pp_size] : {std::pair{2, 1}, std::pair{1, 2}}) {
+        SCOPED_TRACE(::testing::Message() << "tp_size=" << tp_size << " pp_size=" << pp_size);
+        TestLocalRpcServer server;
+        server.configureAllocatorDump(true, "secret");
+        server.configureInternalAllocatorDumpPeer(false, tp_size, pp_size);
+        TorchAllocatorDumpRequestPB request;
+        request.set_auth_token("secret");
+        request.set_dump_id("dump-internal");
+        grpc::ServerContext        context;
+        TorchAllocatorDumpResultPB response;
+
+        EXPECT_EQ(server.DumpTorchAllocatorInternal(&context, &request, &response).error_code(),
+                  grpc::StatusCode::PERMISSION_DENIED);
+        EXPECT_TRUE(response.dump_id().empty());
+
+        server.configureInternalAllocatorDumpPeer(true, tp_size, pp_size);
+        request.set_auth_token("wrong-secret");
+        EXPECT_EQ(server.DumpTorchAllocatorInternal(&context, &request, &response).error_code(),
+                  grpc::StatusCode::UNAUTHENTICATED);
+        EXPECT_TRUE(response.dump_id().empty());
+    }
+}
+
+TEST(LocalRpcServerTest, SingleRankAllocatorDumpRejectsInternalFanout) {
     TestLocalRpcServer server;
     server.configureAllocatorDump(true, "secret");
-    server.configureInternalAllocatorDumpPeer(false);
+    server.configureInternalAllocatorDumpPeer(true, 1, 1);
     TorchAllocatorDumpRequestPB request;
     request.set_auth_token("secret");
     request.set_dump_id("dump-internal");
@@ -772,6 +970,23 @@ TEST(LocalRpcServerTest, AllocatorDumpAggregationRejectsMismatchedIds) {
     EXPECT_EQ(response.results_size(), 0);
 }
 
+TEST(LocalRpcServerTest, AllowsQwen4MediaPastAdmission) {
+    for (const auto& model_type : {"qwen4_exp", "qwen4_exp_mtp"}) {
+        TestLocalRpcServer server;
+        server.setModelType(model_type);
+        GenerateInputPB input;
+        input.add_token_ids(1);
+        input.mutable_generate_config()->set_max_new_tokens(1);
+        input.add_multimodal_inputs();
+        std::shared_ptr<GenerateInput> output;
+        const auto                     result = server.prepare(input, output);
+        ASSERT_TRUE(result.ok()) << result.ToString();
+        ASSERT_NE(output, nullptr);
+        ASSERT_TRUE(output->multimodal_inputs.has_value());
+        EXPECT_EQ(output->multimodal_inputs->size(), 1);
+    }
+}
+
 TEST(LocalRpcServerTest, PrepareInputReturnsInvalidParamsMappedToInvalidArgument) {
     TestLocalRpcServer server;
     GenerateInputPB    input;
@@ -883,7 +1098,12 @@ TEST(LocalRpcServerTest, GenerateStreamCallRejectsNullWriterBeforeEngineAccess) 
 TEST(RpcErrorCodeTest, InvalidParamsUsesDeclaredRpcEnum) {
     EXPECT_EQ(transErrorCodeToRPC(ErrorCode::INVALID_PARAMS), ErrorCodePB::INVALID_PARAMS);
     EXPECT_EQ(transRPCErrorCode(ErrorCodePB::INVALID_PARAMS), ErrorCode::INVALID_PARAMS);
-    EXPECT_NE(static_cast<int>(ErrorCodePB::INVALID_PARAMS), static_cast<int>(ErrorCode::INVALID_PARAMS));
+    EXPECT_EQ(static_cast<int>(ErrorCodePB::INVALID_PARAMS), 26);
+    EXPECT_EQ(static_cast<int>(ErrorCode::INVALID_PARAMS), 605);
+    EXPECT_EQ(transErrorCodeToRPC(ErrorCode::EXECUTION_EXCEPTION), ErrorCodePB::EXECUTION_EXCEPTION);
+    EXPECT_EQ(transRPCErrorCode(ErrorCodePB::EXECUTION_EXCEPTION), ErrorCode::EXECUTION_EXCEPTION);
+    EXPECT_EQ(static_cast<int>(ErrorCodePB::EXECUTION_EXCEPTION), 27);
+    EXPECT_EQ(static_cast<int>(ErrorCode::EXECUTION_EXCEPTION), 606);
 }
 
 TEST(LocalRpcServerTest, UninitializedServerRejectsValidBatchRequests) {
@@ -1056,6 +1276,56 @@ TEST(LocalRpcServerTest, PollChecksCancellationBeforeHandlingEveryWakeReason) {
     }
 }
 
+TEST(LocalRpcServerTest, PollDrainsPrefillTokenAfterMetricOnlyHandoffMarker) {
+    TestLocalRpcServer server;
+    auto               mock_stream = createMockStream();
+    mock_stream->reportEvent(StreamEvents::PrefillHandoffReady);
+    GenerateOutputs metric;
+    metric.request_id           = 1;
+    metric.frontend_metric_only = true;
+    GenerateOutputs token;
+    token.request_id = 1;
+    token.generate_outputs.emplace_back();
+    token.generate_outputs.back().output_ids = torch::tensor({{7}}, torch::kInt32);
+    EXPECT_CALL(*mock_stream, nextOutput(_))
+        .WillOnce(Return(ErrorResult<GenerateOutputs>(std::move(metric))))
+        .WillOnce(Return(ErrorResult<GenerateOutputs>(std::move(token))));
+    std::shared_ptr<GenerateStream> stream = mock_stream;
+    RecordingWriter                 writer;
+    EXPECT_TRUE(server.poll(&writer, stream).ok());
+    ASSERT_EQ(writer.outputs_.size(), 2);
+    EXPECT_TRUE(writer.outputs_[0].frontend_metric_only());
+    EXPECT_FALSE(writer.outputs_[1].frontend_metric_only());
+    EXPECT_TRUE(writer.outputs_[1].flatten_output().has_output_ids());
+}
+
+TEST(LocalRpcServerTest, CollectPreservesMetricOnlySamplesInBatchTerminalResponse) {
+    TestLocalRpcServer server;
+    auto               mock_stream = createMockStream();
+    GenerateOutputs    metric;
+    metric.frontend_metric_only     = true;
+    metric.frontend_sp_tpot_samples = {{1, 50.0}};
+    GenerateOutputs terminal;
+    terminal.generate_outputs.emplace_back();
+    terminal.generate_outputs.back().finished = true;
+    terminal.frontend_generate_token_num      = 9;
+    terminal.frontend_sp_tpot_samples         = {{2, 75.0}};
+    EXPECT_CALL(*mock_stream, nextOutput(_))
+        .WillOnce(Return(ErrorResult<GenerateOutputs>(std::move(metric))))
+        .WillOnce(Return(ErrorResult<GenerateOutputs>(std::move(terminal))))
+        .WillOnce(Return(ErrorResult<GenerateOutputs>(ErrorCode::FINISHED, "finished")));
+    std::shared_ptr<GenerateStream> stream = mock_stream;
+    GenerateOutputs                 result;
+    EXPECT_TRUE(server.collect(stream, result).ok());
+    ASSERT_EQ(result.generate_outputs.size(), 1);
+    EXPECT_TRUE(result.generate_outputs[0].finished);
+    EXPECT_FALSE(result.frontend_metric_only);
+    EXPECT_EQ(result.frontend_generate_token_num, 9);
+    ASSERT_EQ(result.frontend_sp_tpot_samples.size(), 2);
+    EXPECT_EQ(result.frontend_sp_tpot_samples[0].first, 1);
+    EXPECT_EQ(result.frontend_sp_tpot_samples[1].first, 2);
+}
+
 TEST(LocalRpcServerTest, CollectChecksCancellationBeforeHandlingEveryWakeReason) {
     for (const auto reason :
          std::array{WakeReason::OUTPUT, WakeReason::FINISHED, WakeReason::STREAM_ERROR, WakeReason::TIMEOUT}) {
@@ -1131,6 +1401,153 @@ TEST(LocalRpcServerTest, CollectInterruptsBlockedNextOutputAfterClientCancellati
     EXPECT_EQ(stream->statusInfo().code(), ErrorCode::CANCELLED);
 }
 
+TEST(LocalRpcServerTest, DecodeTerminalResponseStopsPollingCompanionPrefillRpc) {
+    TestLocalRpcServer server;
+    RecordingWriter    writer;
+    auto               normal               = createNormalStream(RoleType::DECODE);
+    normal->generateConfig()->pd_separation = true;
+    GenerateOutputs outputs;
+    GenerateOutput  output;
+    output.finished   = true;
+    output.output_ids = torch::tensor({{42}}, torch::kInt32);
+    outputs.generate_outputs.push_back(std::move(output));
+    normal->enqueueGenerateOutput(std::move(outputs));
+    normal->generate_status_->status.store(StreamState::FINISHED);
+    std::shared_ptr<GenerateStream> stream = normal;
+
+    FirstError late_failure;
+    late_failure.record(ErrorInfo(ErrorCode::CANCELLED, "late Prefill error"));
+    int  polls = 0;
+    auto status =
+        server.poll(&writer, stream, [&] { return ++polls == 1 ? FirstError::Snapshot{} : late_failure.snapshot(); });
+
+    EXPECT_TRUE(status.ok()) << status.error_message();
+    EXPECT_EQ(polls, 1);
+    ASSERT_EQ(writer.outputs_.size(), 1u);
+}
+
+TEST(LocalRpcServerTest, PrefillCompletionWaitHonorsHandoffDeadline) {
+    TestLocalRpcServer server;
+    RecordingWriter    writer;
+    auto               normal                    = createNormalStream(RoleType::PREFILL);
+    normal->generateConfig()->pd_separation      = true;
+    normal->generateInput()->request_deadline_ms = currentTimeMs() - 1;
+    normal->generate_status_->status.store(StreamState::RUNNING);
+    GenerateOutputs outputs;
+    GenerateOutput  output;
+    output.finished   = true;
+    output.output_ids = torch::tensor({{42}}, torch::kInt32);
+    outputs.generate_outputs.push_back(std::move(output));
+    normal->enqueueGenerateOutput(std::move(outputs));
+    normal->reportEvent(StreamEvents::PrefillHandoffReady);
+    std::shared_ptr<GenerateStream> stream = normal;
+
+    const auto status = server.poll(&writer, stream);
+
+    EXPECT_EQ(status.error_code(), grpc::StatusCode::DEADLINE_EXCEEDED);
+    EXPECT_EQ(normal->statusInfo().code(), ErrorCode::GENERATE_TIMEOUT);
+    ASSERT_EQ(writer.outputs_.size(), 1u);
+}
+
+TEST(LocalRpcServerTest, PollCollectsOnlyNonStreamingDecodeHandoffBlocks) {
+    for (const auto role : {RoleType::PDFUSION, RoleType::DECODE}) {
+        for (bool streaming : {false, true}) {
+            SCOPED_TRACE(static_cast<int>(role));
+            SCOPED_TRACE(streaming);
+            TestLocalRpcServer server;
+            RecordingWriter    writer;
+            auto               normal               = createNormalStream(role);
+            normal->generateConfig()->pd_separation = role == RoleType::DECODE;
+            normal->generateConfig()->is_streaming  = streaming;
+            normal->generateConfig()->aux_info      = true;
+            for (int block = 0; block < 2; ++block) {
+                GenerateOutputs outputs;
+                outputs.request_id = 123;
+                GenerateOutput output;
+                output.finished = block == 1;
+                output.output_ids =
+                    block == 0 ? torch::tensor({{7}}, torch::kInt32) : torch::tensor({{8, 9}}, torch::kInt32);
+                output.aux_info.output_len      = block == 0 ? 1 : 3;
+                output.aux_info.step_output_len = block == 0 ? 1 : 2;
+                output.aux_info.reuse_len       = 96;
+                if (block == 0) {
+                    output.logits = torch::ones({1, 4});
+                }
+                outputs.generate_outputs.push_back(std::move(output));
+                normal->enqueueGenerateOutput(std::move(outputs));
+            }
+            normal->generate_status_->status.store(StreamState::FINISHED);
+            std::shared_ptr<GenerateStream> stream = normal;
+            ASSERT_TRUE(server.poll(&writer, stream).ok());
+            const bool collected = role == RoleType::DECODE && !streaming;
+            ASSERT_EQ(writer.outputs_.size(), collected ? 1u : 2u);
+            const auto& final = writer.outputs_.back().flatten_output();
+            ASSERT_EQ(final.aux_info_size(), 1);
+            EXPECT_EQ(final.aux_info(0).step_output_len(), collected ? 3 : 2);
+            EXPECT_EQ(final.aux_info(0).total_reuse_len(), 96);
+            EXPECT_EQ(final.output_ids().shape(2), collected ? 3 : 2);
+            EXPECT_EQ(final.logits().shape_size(), 0);
+        }
+    }
+}
+
+TEST(LocalRpcServerTest, PollKeepsTerminalLogitsWhenSelectionCannotMatch) {
+    for (const bool aux_info : {false, true}) {
+        SCOPED_TRACE(aux_info);
+        auto input                               = std::make_shared<GenerateInput>();
+        input->generate_config                   = std::make_shared<GenerateConfig>();
+        input->begin_time_us                     = autil::TimeUtility::currentTimeInMicroSeconds();
+        input->input_ids                         = torch::tensor({1, 2, 3}, torch::kInt32);
+        input->generate_config->pd_separation    = true;
+        input->generate_config->is_streaming     = false;
+        input->generate_config->max_new_tokens   = 3;
+        input->generate_config->ignore_eos       = true;
+        input->generate_config->return_logits    = true;
+        input->generate_config->logits_index     = 4;
+        input->generate_config->aux_info         = aux_info;
+        input->generate_config->select_tokens_id = {3, 1};
+
+        ModelConfig model;
+        model.max_seq_len = 16;
+        model.vocab_size  = 16;
+        ResourceContext resources;
+        resources.role_type = RoleType::DECODE;
+        auto normal = std::make_shared<NormalGenerateStream>(input, model, RuntimeConfig{}, resources, nullptr);
+        normal->generate_status_->status.store(StreamState::RUNNING);
+
+        const auto logits = torch::zeros({1, 16});
+        for (int step = 1; step <= 3; ++step) {
+            logits.copy_(torch::arange(16, logits.options()) + step * 10);
+            normal->step();
+            normal->update(StreamUpdateInfo{.new_tokens             = torch::tensor({{step + 6}}, torch::kInt32),
+                                            .num_new_tokens         = 1,
+                                            .logits                 = logits,
+                                            .update_remote_generate = step > 1});
+        }
+
+        ASSERT_TRUE(normal->hasEvent(StreamEvents::GenerateDone));
+        TestLocalRpcServer             server;
+        RecordingWriter                writer;
+        std::shared_ptr<GenerateStream> stream = normal;
+        ASSERT_TRUE(server.poll(&writer, stream).ok());
+        ASSERT_EQ(writer.outputs_.size(), 1u);
+        const auto& output = writer.outputs_.front().flatten_output();
+        ASSERT_EQ(output.finished_size(), 1);
+        EXPECT_TRUE(output.finished(0));
+        ASSERT_EQ(output.aux_info_size(), aux_info ? 1 : 0);
+        if (aux_info) {
+            EXPECT_EQ(output.aux_info(0).output_len(), 3);
+        }
+        const auto expected_tokens = torch::tensor({7, 8, 9}, torch::kInt32);
+        EXPECT_EQ(output.output_ids().int32_data(),
+                  std::string(static_cast<const char*>(expected_tokens.data_ptr()), expected_tokens.nbytes()));
+        ASSERT_TRUE(output.has_logits());
+        const auto expected_logits = torch::tensor({33.0f, 31.0f});
+        EXPECT_EQ(output.logits().fp32_data(),
+                  std::string(static_cast<const char*>(expected_logits.data_ptr()), expected_logits.nbytes()));
+    }
+}
+
 TEST(LocalRpcServerTest, PollWritesFinalLocalOutputBeforeRemoteHandoff) {
     TestLocalRpcServer              server;
     RecordingWriter                 writer;
@@ -1144,7 +1561,7 @@ TEST(LocalRpcServerTest, PollWritesFinalLocalOutputBeforeRemoteHandoff) {
         GenerateOutputs             outputs;
         outputs.request_id = 123;
         normal_stream->enqueueGenerateOutput(std::move(outputs));
-        normal_stream->reportEventWithoutLock(StreamEvents::NeedRemoteGenerate);
+        normal_stream->reportEventWithoutLock(StreamEvents::PrefillHandoffReady);
     }
 
     const auto status = server.poll(&writer, stream);
@@ -1152,10 +1569,90 @@ TEST(LocalRpcServerTest, PollWritesFinalLocalOutputBeforeRemoteHandoff) {
     EXPECT_TRUE(status.ok());
     ASSERT_EQ(writer.outputs_.size(), 1);
     EXPECT_EQ(writer.outputs_[0].request_id(), 123);
-    EXPECT_TRUE(stream->hasEvent(StreamEvents::NeedRemoteGenerate));
+    EXPECT_TRUE(stream->hasEvent(StreamEvents::PrefillHandoffReady));
     EXPECT_EQ(stream->getStatus(), StreamState::RUNNING);
     EXPECT_FALSE(normal_stream->stream_cache_resource_->isResourceReleased());
     EXPECT_FALSE(normal_stream->hasOutput());
+}
+
+namespace {
+thread_local std::function<void()>   rpc_terminal_pack_hook;
+std::unique_ptr<at::ObserverContext> observeRpcTerminalPack(const at::RecordFunction& fn) {
+    if (std::string(fn.name()).find("rpc.pack_terminal_result(") == 0 && rpc_terminal_pack_hook) {
+        rpc_terminal_pack_hook();
+    }
+    return nullptr;
+}
+}  // namespace
+
+TEST(LocalRpcServerTest, TerminalRpcPackingIsOutsideStreamLockAndCancellationStopsWrite) {
+    for (bool cancel_during_pack : {false, true}) {
+        TestLocalRpcServer server;
+        auto               input = std::make_shared<GenerateInput>();
+        input->generate_config   = std::make_shared<GenerateConfig>();
+        input->input_ids         = torch::tensor({1, 2, 3}, torch::kInt32);
+        input->begin_time_us     = autil::TimeUtility::currentTimeInMicroSeconds();
+        ModelConfig model;
+        model.max_seq_len = 8;
+        model.vocab_size  = 32;
+        auto normal = std::make_shared<NormalGenerateStream>(input, model, RuntimeConfig{}, ResourceContext{}, nullptr);
+        normal->generateConfig()->max_new_tokens = 1;
+        normal->generateConfig()->min_new_tokens = 1;
+        normal->generateConfig()->ignore_eos     = true;
+        normal->generateConfig()->is_streaming   = false;
+        normal->generate_status_->status.store(StreamState::RUNNING);
+        normal->step();
+        normal->update(StreamUpdateInfo{.new_tokens     = torch::tensor({7}, torch::kInt32).reshape({1, 1}),
+                                        .num_new_tokens = 1,
+                                        .cum_log_probs  = torch::tensor({-0.5f})});
+        ASSERT_TRUE(normal->hasOutput());
+        ASSERT_TRUE(normal->generate_outputs_.front().batched_output);
+        std::shared_ptr<GenerateStream> stream = normal;
+        RecordingWriter                 writer;
+        std::promise<void>              pack_started, resume;
+        auto                            entered = pack_started.get_future();
+        auto                            proceed = resume.get_future().share();
+        auto                            rpc     = std::async(std::launch::async, [&] {
+            rpc_terminal_pack_hook = [&] {
+                pack_started.set_value();
+                proceed.wait();
+            };
+            const auto cb = at::addThreadLocalCallback(at::RecordFunctionCallback(observeRpcTerminalPack));
+            auto       status = server.poll(&writer, stream);
+            at::removeCallback(cb);
+            rpc_terminal_pack_hook = {};
+            return status;
+        });
+        const bool started = entered.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        EXPECT_TRUE(started);
+        if (started) {
+            const bool unlocked = normal->mutex_->try_lock();
+            EXPECT_TRUE(unlocked);
+            if (unlocked) {
+                normal->mutex_->unlock();
+                EXPECT_EQ(normal->moveToNext(), StreamState::FINISHED);
+                EXPECT_FALSE(normal->hasPendingAsyncBookkeeping());
+            }
+            server.cancelled = cancel_during_pack;
+        }
+        resume.set_value();
+        if (rpc.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            normal->reportError(ErrorCode::EXECUTION_EXCEPTION, "test timed out");
+        }
+        const auto status = rpc.get();
+        if (cancel_during_pack) {
+            EXPECT_EQ(status.error_code(), grpc::StatusCode::CANCELLED);
+            EXPECT_TRUE(writer.outputs_.empty());
+        } else {
+            EXPECT_TRUE(status.ok());
+            ASSERT_EQ(writer.outputs_.size(), 1);
+            const auto& output = writer.outputs_[0].flatten_output();
+            EXPECT_EQ(output.finished_size(), 1);
+            EXPECT_TRUE(output.finished(0));
+            EXPECT_EQ(output.output_ids().shape_size(), 3);
+            EXPECT_EQ(output.output_ids().int32_data(), std::string("\x07\0\0\0", 4));
+        }
+    }
 }
 
 }  // namespace rtp_llm

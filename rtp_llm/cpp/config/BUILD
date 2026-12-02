@@ -3,13 +3,6 @@ load("@arch_config//:arch_select.bzl", "torch_deps")
 
 package(default_visibility = ["//:__subpackages__"])
 
-cc_library(
-    name = "static_config",
-    hdrs = ["StaticConfig.h"],
-    srcs = ["StaticConfig.cc"],
-    copts = copts(),
-)
-
 py_test(
     name = "model_config_test",
     srcs = ["model_config_test.py"],
@@ -44,6 +37,27 @@ cc_library(
         "//rtp_llm/models_py/bindings/core:types",
     ],
     copts = copts(),
+)
+
+cc_library(
+    name = "stage_layer_range",
+    hdrs = ["StageLayerRange.h"],
+    copts = copts(),
+    visibility = ["//visibility:public"],
+    deps = [
+        ":config_modules",
+    ],
+)
+
+# Rank topology mirrors rtp_llm/models_py/distributed/rank_layout.py.
+cc_library(
+    name = "rank_layout",
+    hdrs = ["RankLayout.h"],
+    copts = copts(),
+    visibility = ["//visibility:public"],
+    deps = [
+        ":config_modules",
+    ],
 )
 
 cc_library(

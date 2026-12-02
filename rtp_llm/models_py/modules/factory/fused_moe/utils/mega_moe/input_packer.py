@@ -2,13 +2,14 @@
 
 MegaMoE consumes a symmetric-memory dispatch buffer.  The original path builds
 temporary FP8 activation and UE8M0 scale tensors, then copies four tensors into
-that buffer.  This module centralizes the implementation choice so Triton/CUDA
-packers can coexist with the exact torch implementation for explicit debug use.
+that buffer.  The runtime uses the fused packer; the Torch implementation provides
+a reference for tests.
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from functools import partial
 
 import torch
 
@@ -16,7 +17,6 @@ from rtp_llm.models_py.kernels.cuda.quant_layouts import (
     per_token_cast_to_fp8_packed_ue8m0,
 )
 from rtp_llm.models_py.modules.factory.fused_moe.utils.config import (
-    mega_moe_input_packer_mode,
     strict_fused_moe_enabled,
 )
 
@@ -67,6 +67,10 @@ class TorchMegaMoEInputPacker(MegaMoEInputPacker):
 class FusedMegaMoEInputPacker(MegaMoEInputPacker):
     name = "fused"
 
+    def __init__(self, *, pack_inputs=None):
+        # Recipes share validation and slicing while selecting the kernel policy.
+        self.pack_inputs = pack_inputs
+
     def pack(
         self,
         x: torch.Tensor,
@@ -90,7 +94,8 @@ class FusedMegaMoEInputPacker(MegaMoEInputPacker):
             fused_pack_mega_moe_inputs,
         )
 
-        fused_pack_mega_moe_inputs(
+        pack_inputs = self.pack_inputs or fused_pack_mega_moe_inputs
+        pack_inputs(
             x,
             weights,
             indices,
@@ -101,14 +106,18 @@ class FusedMegaMoEInputPacker(MegaMoEInputPacker):
         )
 
 
-def get_mega_moe_input_packer() -> MegaMoEInputPacker:
-    mode = mega_moe_input_packer_mode()
-    if mode == "torch":
-        if strict_fused_moe_enabled():
-            raise RuntimeError("MOE_STRICT_FUSED=1 forbids MEGA_MOE_INPUT_PACKER=torch")
-        return TorchMegaMoEInputPacker()
-    if mode in ("auto", "fused"):
-        return FusedMegaMoEInputPacker()
-    raise ValueError(
-        f"invalid MEGA_MOE_INPUT_PACKER={mode!r}; expected auto|torch|fused"
-    )
+def get_mega_moe_input_packer(*, prepared: bool = False) -> MegaMoEInputPacker:
+    if prepared:
+        from rtp_llm.models_py.triton_kernels.moe.mega_moe_input_pack import (
+            fused_pack_mega_moe_inputs_optimized,
+        )
+
+        # GLM checkpoints allow int32 routing IDs and skip input sanitization.
+        return FusedMegaMoEInputPacker(
+            pack_inputs=partial(
+                fused_pack_mega_moe_inputs_optimized,
+                sanitize_non_finite=False,
+                allow_int32_indices=True,
+            )
+        )
+    return FusedMegaMoEInputPacker()

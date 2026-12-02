@@ -44,10 +44,13 @@ _CLASS_TO_MODULE: Dict[str, str] = {
     "Qwen3Moe": "rtp_llm.models.qwen_v3_moe",
     "Qwen3Next": "rtp_llm.models.qwen3_next.qwen3_next",
     "Qwen3NextMTP": "rtp_llm.models.qwen3_next.qwen3_next_mtp",
+    "Qwen4Exp": "rtp_llm.models.qwen4_exp.qwen4_exp",
+    "Qwen4ExpMTP": "rtp_llm.models.qwen4_exp.qwen4_exp_mtp",
     "QWen3_VL": "rtp_llm.models.qwen3_vl",
     "QWen3_VL_MOE": "rtp_llm.models.qwen3_vl_moe",
     "QwenV3": "rtp_llm.models.qwen_v3",
     "Qwen3DSpark": "rtp_llm.models.qwen_3_dspark",
+    "Qwen3DFlash": "rtp_llm.models.qwen_3_dflash",
     "StarCoder": "rtp_llm.models.starcoder",
     "StarCoder2": "rtp_llm.models.starcoder2",
 }

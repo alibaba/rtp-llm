@@ -19,20 +19,20 @@ EngineBase::enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>& i
     throw std::runtime_error("not implemeted");
 }
 
+std::vector<GenerateStreamPtr> EngineBase::batchEnqueue(const std::vector<GenerateStreamPtr>& streams) {
+    throw std::runtime_error("batch enqueue of prepared streams is not implemented");
+}
+
 std::shared_ptr<GenerateStream> EngineBase::makeStream(const std::shared_ptr<GenerateInput>& input) {
     throw std::runtime_error("not implemeted");
 }
 
 void EngineBase::initRuntime(const EngineInitParams& params) {
-    const auto rank =
-        params.parallelism_config.dp_rank * params.parallelism_config.tp_size + params.parallelism_config.tp_rank;
+    const auto rank = params.parallelism_config.world_rank;
     Logger::getEngineLogger().setRank(rank);
     Logger::getEngineLogger().flush();
     size_t device_id = params.parallelism_config.world_rank % params.parallelism_config.local_world_size;
-    mla_ops_type_    = rtp_llm::initRuntime(device_id,
-                                         params.profiling_debug_logging_config.trace_memory,
-                                         params.device_resource_config.enable_comm_overlap,
-                                         params.model_config_.mla_ops_type);
+    rtp_llm::initRuntime(device_id);
     warmupNoBlockCopy();
 }
 

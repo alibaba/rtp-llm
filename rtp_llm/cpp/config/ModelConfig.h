@@ -4,7 +4,6 @@
 #include "rtp_llm/cpp/model_utils/activation_types.h"
 #include "rtp_llm/cpp/model_utils/quantization.h"
 #include "rtp_llm/cpp/model_utils/RopeConfig.h"
-#include "rtp_llm/cpp/model_utils/MlaConfig.h"
 #include "rtp_llm/cpp/model_utils/QuantInfo.h"
 #include "rtp_llm/cpp/model_utils/AttentionConfig.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
@@ -19,6 +18,8 @@
 namespace rtp_llm {
 
 using LayerKVCacheSpecDescs = std::vector<std::vector<KVCacheSpecDesc>>;
+
+int64_t resolveMtpInputHiddenSize(int64_t hidden_size, int64_t hc_mult);
 
 enum TaskType {
     DENSE_EMBEDDING    = 0,
@@ -55,9 +56,6 @@ public:
     AttentionConfigs      attn_config;
     LinearAttentionConfig linear_attention_config;
     HybridAttentionConfig hybrid_attention_config;
-
-    // mla ops type (not in AttentionConfigs)
-    MlaOpsType mla_ops_type = MlaOpsType::AUTO;
 
     // rope config for deepseek
     double deepseek_rope_mscale    = 1.0;
@@ -106,8 +104,9 @@ public:
     int64_t              scoring_func    = 0;
     std::vector<int64_t> moe_layer_index = {};
 
+    // Hyper-connection residual multiplier. Default 1 (no expansion).
+    int64_t hc_mult = 1;
     // DeepSeek-V4 specific.
-    int64_t hc_mult           = 1;
     int64_t hc_sinkhorn_iters = 0;
     double  hc_eps            = 1e-6;
     double  swiglu_limit      = 0.0;
@@ -129,6 +128,8 @@ public:
 
     bool reverse_e_h_norm = false;
 
+    // Reuse DSA top-k indices within one MTP proposal cycle.
+
     // Model loading and quantization
     std::string   tokenizer_path = "";
     std::string   ckpt_path      = "";
@@ -144,6 +145,8 @@ public:
     // Declarative per-model KV cache layout. C++ cache config consumes this
     // and performs runtime finalization such as block/ring sizing.
     LayerKVCacheSpecDescs kv_cache_spec_descs;
+    // This model uses local Page-RR KV tables even when Query CP is disabled or the role is Decode.
+    bool use_page_rr_kv_cache = false;
     // Model policy for prefix recomputation; live P/D transfers are unaffected.
     int     cache_min_replay_tokens = 1;
     int64_t cache_key_hash_seed     = 0;
@@ -162,8 +165,8 @@ public:
     void             set_task_type(std::string task);
     void             set_activation_type(std::string activation_type_str);
     void             set_data_type(std::string data_type_str);
-    void             set_mla_ops_type(std::string mla_ops_type_str);
     bool             isGatedActivation() const;
+    int64_t          getMtpInputHiddenSize() const;
     AttentionConfigs getAttentionConfigs(int64_t tp_size) const;
     bool             isKvCacheQuant() const;
     std::string      to_string() const;

@@ -112,10 +112,26 @@ def validate_hw_kernel_group_args(
 
 
 def init_hw_kernel_group_args(parser, hw_kernel_config):
+    hw_kernel_group = parser.add_argument_group("硬件/Kernel 特定优化")
+    hw_kernel_group.add_argument(
+        "--enable_dynamic_decode_backend",
+        env_name="ENABLE_DYNAMIC_DECODE_BACKEND",
+        bind_to=(hw_kernel_config, "enable_dynamic_decode_backend"),
+        type=str2bool,
+        default=False,
+        help="Validate and benchmark decode attention backends before graph capture",
+    )
+    hw_kernel_group.add_argument(
+        "--dyn_decode_gate_thresholds",
+        env_name="DYN_DECODE_GATE_THRESHOLDS",
+        bind_to=(hw_kernel_config, "dyn_decode_gate_thresholds"),
+        type=str,
+        default=None,
+        help="Complete inline JSON thresholds, parsed only when the dynamic decode gate runs",
+    )
     ##############################################################################################################
     # 硬件/Kernel 特定优化
     ##############################################################################################################
-    hw_kernel_group = parser.add_argument_group("硬件/Kernel 特定优化")
 
     hw_kernel_group.add_argument(
         "--enable_cuda_graph",
@@ -166,66 +182,20 @@ def init_hw_kernel_group_args(parser, hw_kernel_config):
     )
 
     hw_kernel_group.add_argument(
-        "--enable_native_cuda_graph",
-        env_name="ENABLE_NATIVE_CUDA_GRAPH",
-        bind_to=(hw_kernel_config, "enable_native_cuda_graph"),
-        type=str2bool,
-        default=False,
-        help="系统是否允许在C++后端使用Cuda Graph",
+        "--all_reduce_backend",
+        env_name="RTP_LLM_ALL_REDUCE_BACKEND",
+        bind_to="all_reduce_backend",
+        choices=("auto", "nccl", "sm120_ipc", "sm120_p2p"),
+        default="auto",
+        help="Automatically select a supported TP AllReduce backend, or override it.",
     )
-
     hw_kernel_group.add_argument(
-        "--num_native_cuda_graph",
-        env_name="NUM_NATIVE_CUDA_GRAPH",
-        bind_to=(hw_kernel_config, "num_native_cuda_graph"),
-        type=int,
-        default=200,
-        help="C++后端缓存Cuda Graph数量",
-    )
-
-    hw_kernel_group.add_argument(
-        "--deep_gemm_num_sm",
-        env_name="DEEP_GEMM_NUM_SM",
-        bind_to=(hw_kernel_config, "deep_gemm_num_sm"),
-        type=int,
-        default=None,
-        help="指定 DeepGEMM 使用的 SM (Streaming Multiprocessor) 数量。如果设置，此值将覆盖自动检测的数量。",
-    )
-
-    hw_kernel_group.add_argument(
-        "--arm_gemm_use_kai",
-        env_name="ARM_GEMM_USE_KAI",
-        bind_to=(hw_kernel_config, "arm_gemm_use_kai"),
-        type=str2bool,
-        default=False,
-        help="设置为 `True` 时，为 ARM GEMM 操作启用 KleidiAI 支持。这可能影响权重处理和计算性能。",
-    )
-
-    hw_kernel_group.add_argument(
-        "--enable_multi_block_mode",
-        env_name="ENABLE_MULTI_BLOCK_MODE",
-        bind_to=(hw_kernel_config, "enable_multi_block_mode"),
-        type=str2bool,
-        default=True,
-        help="控制是否为 Multi-Head Attention (MMHA) 启用 multi-block 模式。设置为 'ON' 启用，'OFF' 禁用。",
-    )
-
-    hw_kernel_group.add_argument(
-        "--rocm_hipblaslt_config",
-        env_name="ROCM_HIPBLASLT_CONFIG",
-        bind_to=(hw_kernel_config, "rocm_hipblaslt_config"),
-        type=str,
-        default="gemm_config.csv",
-        help="指定 hipBLASLt GEMM 配置文件的路径。此文件用于优化 ROCm平台上的 GEMM 操作。",
-    )
-
-    hw_kernel_group.add_argument(
-        "--ft_disable_custom_ar",
-        env_name="FT_DISABLE_CUSTOM_AR",
-        bind_to=(hw_kernel_config, "ft_disable_custom_ar"),
+        "--all_reduce_large_prefill",
+        env_name="RTP_LLM_ALL_REDUCE_LARGE_PREFILL",
+        bind_to="all_reduce_large_prefill",
         type=str2bool,
         default=None,
-        help="设置为 `True` 时，禁用自定义的 AllReduce (AR) 实现，可能回退到标准库（如 NCCL）的 AllReduce。",
+        help="Override automatic, memory-budgeted eager large-prefill IPC preparation.",
     )
 
     hw_kernel_group.add_argument(
@@ -253,6 +223,15 @@ def init_hw_kernel_group_args(parser, hw_kernel_config):
     )
 
     hw_kernel_group.add_argument(
+        "--enable_decode_cascade_attention",
+        env_name="ENABLE_DECODE_CASCADE_ATTENTION",
+        type=str2bool,
+        default=False,
+        bind_to=(hw_kernel_config, "enable_decode_cascade_attention"),
+        help="Use shared-prefix Prefill plus private-tail Decode attention for Beam Search. Request slots follow CONCURRENCY_LIMIT; captured decode rows must fit the same limit.",
+    )
+
+    hw_kernel_group.add_argument(
         "--decode_capture_config",
         env_name="DECODE_CAPTURE_CONFIG",
         type=_parse_decode_capture_config,
@@ -261,26 +240,38 @@ def init_hw_kernel_group_args(parser, hw_kernel_config):
         help=(
             "Decode CUDA Graph capture batch sizes configuration. "
             "Supports comma-separated list format, e.g., '1,2,4,8,16,32'. "
-            "If not set, default logic will be used to generate batch sizes."
+            "Buckets must not exceed CONCURRENCY_LIMIT and do not resize decode capacity. "
+            "If unset, buckets are generated up to CONCURRENCY_LIMIT."
         ),
     )
 
     hw_kernel_group.add_argument(
-        "--disable_dpc_random",
-        env_name="DISABLE_DPC_RANDOM",
-        bind_to=(hw_kernel_config, "disable_dpc_random"),
+        "--enable_fuse_kernels",
+        env_name="ENABLE_FUSE_KERNELS",
+        bind_to=(hw_kernel_config, "enable_fuse_kernels"),
         type=str2bool,
-        default=None,
-        help="控制是否禁用 DPC 的随机性",
+        default=True,
+        help=(
+            "Enable optional MLA, Indexer and MLP fusion kernels. "
+            "Required layout kernels (strided slice and output BMM) remain enabled."
+        ),
     )
 
     hw_kernel_group.add_argument(
-        "--rocm_disable_custom_ag",
-        env_name="ROCM_DISABLE_CUSTOM_AG",
-        bind_to=(hw_kernel_config, "rocm_disable_custom_ag"),
+        "--glm5_cp_opt",
+        env_name="GLM5_CP_OPT",
+        bind_to=(hw_kernel_config, "glm5_cp_opt"),
         type=str2bool,
-        default=None,
-        help="设置为 `True` 时，禁用ROCm平台自定义的 AllGather (AG) 实现，可能回退到标准库（如 RCCL）的 AllGather。",
+        default=False,
+        help="Enable direct NCCL and packed GLM5 prefill gathers.",
+    )
+    hw_kernel_group.add_argument(
+        "--enable_glm5_cmp",
+        env_name="RTP_LLM_GLM5_CMP",
+        bind_to=(hw_kernel_config, "enable_glm5_cmp"),
+        type=str2bool,
+        default=False,
+        help="Enable GLM5 CMP when model and hardware support it.",
     )
 
 
@@ -547,8 +538,6 @@ def _parse_decode_capture_config(config: str) -> List[int]:
     Returns:
         List of positive integers (batch sizes), or empty list if config is empty
     """
-    import argparse
-
     if not config:
         # Return empty list to use default logic
         return []
@@ -557,14 +546,8 @@ def _parse_decode_capture_config(config: str) -> List[int]:
     if not config:
         return []
 
-    # Only support comma-separated list format
-    try:
-        return _parse_comma_separated_ints(
-            config,
-            "decode_capture_config",
-            "decode capture batch sizes",
-            raise_on_empty=False,
-        )
-    except ValueError as e:
-        # Convert ValueError to ArgumentTypeError for argparse
-        raise argparse.ArgumentTypeError(str(e))
+    buckets = [
+        _positive_int(item.strip(), "DECODE_CAPTURE_CONFIG bucket")
+        for item in config.split(",")
+    ]
+    return sorted(set(buckets))

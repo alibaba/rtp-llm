@@ -1,12 +1,15 @@
 import functools
 import logging
 import re
+from contextvars import ContextVar
 
 # Forward references for type hints
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import torch
 
+from rtp_llm.config.layer_partition import local_layer_range
+from rtp_llm.config.mega_moe import FP4_MEGA_MOE_STRATEGIES, FUSED_SHARED_STRATEGIES
 from rtp_llm.config.quant_config import (
     Fp8PerTensorQuantConfig,
     ModelOptFp4Config,
@@ -76,6 +79,107 @@ def select_output_vocab_rows(
     return tensor.index_select(0, indices).contiguous()
 
 
+_active_weight_database: ContextVar[Optional[BaseDatabase]] = ContextVar(
+    "active_weight_database", default=None
+)
+
+
+def _apply_mega_moe_fp4_wrappers(
+    weight_info: "ModelWeightInfo",
+    database: Optional[BaseDatabase] = None,
+    quant_config: Optional[QuantizationConfig] = None,
+    moe_strategy: str = "auto",
+) -> "ModelWeightInfo":
+    """Walk ``weight_info`` and replace MoE w1/w2 weights with mega-MoE FP4
+    load-time quantizers when a MegaMoE strategy is selected.
+
+    Three cases are handled:
+      - **Offline FP4 ckpt** (``quantization_config.expert_dtype == "fp4"``,
+        fallback: legacy ``experts.*.weight_scale`` keys): replace with
+        :class:`OfflineMegaMoeFp4MoeWeight` (direct load; scale key is
+        ``.scale`` for UE8M0 or ``.weight_scale`` for float32).
+        ``MOE_STRATEGY=mega_moe_se`` or ``mega_moe_fused`` additionally wraps
+        shared experts as FP8 per-block
+        (:class:`OfflineMegaMoeFp8SharedExpertWeight`);
+        ``MOE_STRATEGY=mega_moe`` leaves shared experts on the normal FFN path.
+      - ``MoeAtomicWeight`` (BF16 ckpt): wrap with
+        :class:`OnlineMegaMoeFp4Weight` (BF16 → FP4).
+      - ``PerBlockFp8Weight`` for moe_w1/moe_w2 (FP8 ckpt under
+        ``Fp8BlockWiseQuantConfig``): replace with
+        :class:`OnlineMegaMoeFp4FromFp8Weight` (FP8 → FP4).
+    """
+    from rtp_llm.model_loader.offline_modelopt_fp4_quant_weight import (
+        is_offline_mega_moe_fp4_ckpt,
+        wrap_for_offline_fp4,
+    )
+    from rtp_llm.model_loader.online_modelopt_fp4_quant_weight import (
+        wrap_moe_for_mega_moe,
+    )
+    from rtp_llm.model_loader.per_block_fp8_quant_weight import PerBlockFp8Weight
+
+    if moe_strategy not in FP4_MEGA_MOE_STRATEGIES:
+        return weight_info
+
+    is_offline = is_offline_mega_moe_fp4_ckpt(database)
+    include_shared_expert = moe_strategy in FUSED_SHARED_STRATEGIES
+    scale_dtype = (
+        PerBlockFp8Weight._get_scale_dtype(getattr(quant_config, "scale_fmt", None))
+        if is_offline
+        else torch.float32
+    )
+    if is_offline:
+        logging.info(
+            "[mega_moe] offline FP4 MoE detected in ckpt; using "
+            "OfflineMegaMoeFp4MoeWeight%s (skip online quantization)",
+            " and OfflineMegaMoeFp8SharedExpertWeight" if include_shared_expert else "",
+        )
+
+    from rtp_llm.model_loader.ffn_weight import FfnWeight, MoeWeight
+
+    def _walk(weight: WeightModule) -> WeightModule:
+        if is_offline:
+            wrapped = wrap_for_offline_fp4(
+                weight,
+                include_shared_expert=include_shared_expert,
+                scale_dtype=scale_dtype,
+            )
+        else:
+            wrapped = wrap_moe_for_mega_moe(weight)
+        if wrapped is not weight:
+            return wrapped
+        if isinstance(weight, MoeWeight):
+            for name, sw in list(weight.sub_weights.items()):
+                weight.sub_weights[name] = _walk(sw)
+            if W.moe_w1 in weight.sub_weights:
+                weight.moe_w1 = weight.sub_weights[W.moe_w1]
+            if W.moe_w2 in weight.sub_weights:
+                weight.moe_w2 = weight.sub_weights[W.moe_w2]
+            return weight
+        if isinstance(weight, FfnWeight):
+            for name, sw in list(weight.sub_weights.items()):
+                weight.sub_weights[name] = _walk(sw)
+            weight.w1 = weight.sub_weights.get(W.ffn_w1)
+            weight.w2 = weight.sub_weights.get(W.ffn_w2)
+            weight.w3 = weight.sub_weights.get(W.ffn_w3)
+            weight.w13 = weight.sub_weights.get(W.ffn_w13)
+            weight.b1 = weight.sub_weights.get(W.ffn_b1)
+            weight.b2 = weight.sub_weights.get(W.ffn_b2)
+            weight.b3 = weight.sub_weights.get(W.ffn_b3)
+            weight.b13 = weight.sub_weights.get(W.ffn_b13)
+            return weight
+        return weight
+
+    if weight_info.layer_weights:
+        new_layer_weights: List[Any] = []
+        for layer in weight_info.layer_weights:
+            if isinstance(layer, list):
+                new_layer_weights.append([_walk(w) for w in layer])
+            else:
+                new_layer_weights.append(_walk(layer))
+        weight_info.layer_weights = new_layer_weights
+    return weight_info
+
+
 class ModelWeightInfo:
     layer_weights: Union[List[WeightModule], List[List[WeightModule]]]
     weights: List[WeightModule]
@@ -131,6 +235,18 @@ class ModelWeightInfo:
 
 
 class ModelDeployWeightInfo:
+
+    # Environment variables read directly by this model's code that change how its weights are
+    # processed (for example the MoE strategy transforming them in initialize()). Resident weights
+    # put their values into the fingerprint. Config fields count only when
+    # BaseModel._resident_fingerprint lists them; to_string() omits Python-only fields.
+    # MOE_MEGA_SHARED_EXPERT: the fused-MoE factory then fuses the shared expert into MegaMoE.
+    # RTP_LLM_FP4_GEMM_BACKEND: CudaImpl.convert_fp4_gemm_weight_params chooses the dense FP4
+    # weight/scale layout (trtllm vs cutlass) during loading.
+    resident_weights_env_vars: Tuple[str, ...] = (
+        "MOE_MEGA_SHARED_EXPERT",
+        "RTP_LLM_FP4_GEMM_BACKEND",
+    )
 
     TRT_ENGINE_LAYER_WEIGHT_MAP = {
         W.pre_ln_beta: "transformer.layers.{i}.input_layernorm.bias",
@@ -192,10 +308,13 @@ class ModelDeployWeightInfo:
         hw_kernel_config: "HWKernelConfig",
         kv_cache_config: "KVCacheConfig",
         merge_lora: bool = False,
+        moe_strategy: str = "auto",
         **kwargs,
     ):
         """Initialize ModelDeployWeightInfo with independent configuration objects."""
         self.model_config = model_config
+        self.layer_range = local_layer_range(model_config, parallelism_config)
+        self.moe_strategy = moe_strategy
         self.merge_lora = merge_lora
         # Model-specific descriptor builders may use the serving role to retain
         # only tensors reachable by a role-specialized execution graph.
@@ -216,9 +335,21 @@ class ModelDeployWeightInfo:
         self.ep_rank = parallelism_config.ep_rank
         self.dp_size = parallelism_config.dp_size
         self.dp_rank = parallelism_config.dp_rank
-        self.num_nodes: int = (
-            parallelism_config.world_size // parallelism_config.local_world_size
-        )
+        self.pp_size = parallelism_config.pp_size
+        self.pp_rank = parallelism_config.pp_rank
+        local_world_size = parallelism_config.local_world_size
+        if self.pp_size > 1:
+            # An EP group is ep_size contiguous world ranks starting at
+            # world_rank - ep_rank; count the machines it actually spans.
+            group_base = parallelism_config.world_rank - self.ep_rank
+            num_nodes = (
+                (group_base + self.ep_size - 1) // local_world_size
+                - group_base // local_world_size
+                + 1
+            )
+        else:
+            num_nodes = parallelism_config.world_size // local_world_size
+        self.num_nodes = num_nodes
         self.ffn_tp_rank = parallelism_config.get_ffn_tp_rank()
         self.ffn_tp_size = parallelism_config.get_ffn_tp_size()
 
@@ -295,15 +426,7 @@ class ModelDeployWeightInfo:
             and not model_config.attn_config.use_mla
         )
 
-        self.is_ffn_service = (
-            parallelism_config.ffn_disaggregate_config.is_ffn_service()
-        )
-
-        # Calculate is_attn_model: True if FFN disaggregate is enabled but this is not an FFN service
-        ffn_config = parallelism_config.ffn_disaggregate_config
-        self.is_attn_model = (
-            ffn_config.enable_ffn_disaggregate and not ffn_config.is_ffn_service()
-        )
+        self.is_attn_model = False
 
         # for global weights: [lm_head]
         self.lm_head_tp_size = parallelism_config.tp_size
@@ -333,7 +456,11 @@ class ModelDeployWeightInfo:
         )
         return ffn_config
 
-    def get_weight_info(self) -> ModelWeightInfo:
+    def get_weight_info(
+        self, database: Optional[BaseDatabase] = None
+    ) -> ModelWeightInfo:
+        if database is None:
+            database = _active_weight_database.get()
         weight_info = self._get_weight_info()
         # avoid circular import
 
@@ -362,6 +489,20 @@ class ModelDeployWeightInfo:
                 weight_info
             )
 
+        is_glm = self.model_config.model_type in {"glm_5", "glm_5_mtp"}
+        # For an online source, select the MoE destination format before the
+        # generic FP8 pass. QuantWeight leaves these prepared descriptors alone,
+        # avoiding a lossy BF16 -> FP8 -> FP4 round trip without a skip_moe flag.
+        online_source = (
+            self._quant_config is None or not self._quant_config.is_quanted()
+        )
+        if is_glm and online_source:
+            weight_info = _apply_mega_moe_fp4_wrappers(
+                weight_info,
+                database=database,
+                quant_config=self._quant_config,
+                moe_strategy=self.moe_strategy,
+            )
         if self._quant_algo is not None and self._quant_algo.isQuant():
             weight_info = weight_info.to_quant_weight_info(self._quant_config)
 
@@ -370,6 +511,16 @@ class ModelDeployWeightInfo:
                 list(weight_info.weights), weight_info.layer_weights
             )
             self._validate_output_vocab_sources(weight_info)
+
+        # Offline FP8 sources first acquire their checkpoint scale descriptors;
+        # the selected FP4 recipe then converts them once during loading.
+        if is_glm and not online_source:
+            weight_info = _apply_mega_moe_fp4_wrappers(
+                weight_info,
+                database=database,
+                quant_config=self._quant_config,
+                moe_strategy=self.moe_strategy,
+            )
 
         if self.tie_word_embeddings:
             logging.info("fix tie_word_embeddings")
@@ -626,7 +777,14 @@ class ModelDeployWeightInfo:
         if isinstance(database, CkptDatabase) and not database.is_ft_style:
             self.process_meta_from_ckpt(database.pretrain_file_list)
             self.process_meta_from_ckpt(database.finetune_file_list)
-            weight_info = self.get_weight_info()
+            # Keep the parameterless virtual API used by DSV4 and multimodal
+            # providers. The base normalization pipeline can still inspect this
+            # checkpoint while selecting GLM's offline quantization wrappers.
+            token = _active_weight_database.set(database)
+            try:
+                weight_info = self.get_weight_info()
+            finally:
+                _active_weight_database.reset(token)
             self._filter_ckpt_files_by_weight_info(database, weight_info)
             return weight_info
         elif database.is_ft_style:
@@ -770,6 +928,7 @@ class ModelDeployWeightInfo:
 
         load_config = LoadConfig(
             database=database,
+            moe_strategy=self.moe_strategy,
             num_layers=self._num_layers,
             hidden_size=self._hidden_size,
             head_num=self._head_num,
@@ -789,6 +948,7 @@ class ModelDeployWeightInfo:
             ep_rank=self.ep_rank,
             dp_size=self.dp_size,
             dp_rank=self.dp_rank,
+            layer_range=self.layer_range,
             lm_head_tp_rank=self.lm_head_tp_rank,
             lm_head_tp_size=self.lm_head_tp_size,
             num_nodes=self.num_nodes,
@@ -811,12 +971,9 @@ class ModelDeployWeightInfo:
 class ModelWeights:
     def __init__(self, num_layers: int, device: str, dtype: torch.dtype):
         self.device = device
-        self.weights: List[Dict[str, torch.Tensor]] = []
+        self.weights: List[Dict[str, torch.Tensor]] = [{} for _ in range(num_layers)]
         self.global_weights: Dict[str, torch.Tensor] = {}
         self._dtype = dtype
-
-        for _ in range(num_layers):
-            self.weights.append({})
 
     def set_layer_weight(self, layer_id: int, name: str, tensor: torch.Tensor):
         self.weights[layer_id][name] = tensor
@@ -847,6 +1004,10 @@ class ModelWeights:
                 "Please check the provided weight 'name'."
             )
         ori_tensor = layer_weight_dict[name]
+        if getattr(ori_tensor, "_rtp_requires_restart_for_update", False):
+            raise PermissionError(
+                f"shared projection {name!r} requires a service restart to update"
+            )
         self.check_data(
             ori_tensor, data
         )  # This will raise errors if shape, device, or dtype mismatch

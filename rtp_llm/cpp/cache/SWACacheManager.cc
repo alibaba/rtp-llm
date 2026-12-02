@@ -117,8 +117,12 @@ int SWACacheManager::estimatePeakNeedBlocks(int                     seq_len,
                                             const BlockIndicesType& current_block_indices,
                                             int                     remaining_tokens,
                                             int                     reserve_step,
-                                            bool                    enable_reuse_cache) const {
-    const int        active_tail_blocks  = activeTailBlockCount();
+                                            bool                    enable_reuse_cache,
+                                            bool /*reclaim_history*/,
+                                            int extra_tail_blocks) const {
+    // SWA pools never adopt committed-history reclaim; the parameter exists
+    // to match the SingleTypeCacheManager virtual signature.
+    const int        active_tail_blocks  = activeTailBlockCount() + std::max(extra_tail_blocks, 0);
     const int        prefill_tail_blocks = prefillTailBlocks(tail_blocks_, enable_reuse_cache);
     std::vector<int> block_costs;
     int              allocated_blocks = 0;
@@ -158,10 +162,14 @@ int SWACacheManager::estimateInitialBatchPeakNeedBlocks(int  seq_len,
                                                         int  remaining_tokens,
                                                         int  reserve_step,
                                                         bool enable_reuse_cache,
-                                                        int  target_batch_size) const {
+                                                        int  target_batch_size,
+                                                        bool /*reclaim_history*/,
+                                                        int extra_tail_blocks) const {
+    // SWA pools never adopt committed-history reclaim; the parameter exists
+    // to match the SingleTypeCacheManager virtual signature.
     const int        prefill_tail_blocks = prefillTailBlocks(tail_blocks_, enable_reuse_cache);
     const int        batch_size          = std::max(target_batch_size, 1);
-    const int        active_tail_blocks  = activeTailBlockCount();
+    const int        active_tail_blocks  = activeTailBlockCount() + std::max(extra_tail_blocks, 0);
     const int        common_slots        = needBlocksNum(std::clamp(common_seq_len, 0, seq_len), 0);
     const int        seq_slots           = needBlocksNum(seq_len, 0);
     const int        total_slots         = seq_slots;
@@ -193,7 +201,10 @@ NeedBlocksInfo SWACacheManager::getNeedBlocks(int                      common_se
                                               int                      reserve_step,
                                               int                      reuse_blocks_len,
                                               bool                     reuse_enabled,
-                                              const RequiredPositions& required_positions) const {
+                                              const RequiredPositions& required_positions,
+                                              size_t /*reclaimed_prefix_blocks*/) const {
+    // SWA pools never adopt committed-history reclaim; the parameter exists
+    // to match the SingleTypeCacheManager virtual signature.
     (void)reserve_step;
     const int      tail_blocks  = prefillTailBlocks(tail_blocks_, reuse_enabled);
     const int      reuse_slots  = reuse_enabled ? reuse_blocks_len : 0;
@@ -235,9 +246,11 @@ bool SWACacheManager::mallocForDecode(BlockIds&            block_ids,
                                       int                  seq_len,
                                       bool                 enable_reuse_cache,
                                       int                  reserve_step,
-                                      std::vector<size_t>* backfilled_positions) {
+                                      std::vector<size_t>* backfilled_positions,
+                                      const RequiredPositions& required_positions) {
     (void)enable_reuse_cache;
-    return mallocImpl(block_ids, seq_len, reserve_step, activeTailBlockCount(), false, backfilled_positions, {});
+    return mallocImpl(block_ids, seq_len, reserve_step, activeTailBlockCount(), false, backfilled_positions,
+                      required_positions);
 }
 
 bool SWACacheManager::mallocImpl(BlockIds&                block_ids,
@@ -329,14 +342,17 @@ bool SWACacheManager::mallocImpl(BlockIds&                block_ids,
     return true;
 }
 
-void SWACacheManager::removeSkippedBlocks(BlockIds& block_ids, bool enable_reuse_cache, int reserve_step) {
+void SWACacheManager::removeSkippedBlocks(BlockIds& block_ids,
+                                          bool      enable_reuse_cache,
+                                          int       reserve_step,
+                                          int       extra_tail_blocks) {
     const auto& block_indices = block_ids.blocks();
     if (block_indices.empty()) {
         checkSWATailBlockIds(block_ids, "SWACacheManager::removeSkippedBlocks");
         return;
     }
     (void)enable_reuse_cache;
-    const int active_tail_blocks = activeTailBlockCount();
+    const int active_tail_blocks = activeTailBlockCount() + std::max(extra_tail_blocks, 0);
     const int block_size         = static_cast<int>(block_indices.size());
 
     BlockIndicesType    blocks_to_free;

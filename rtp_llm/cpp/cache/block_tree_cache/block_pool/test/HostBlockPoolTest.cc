@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 
 #include "gtest/gtest.h"
 
@@ -41,6 +43,12 @@ TEST(HostBlockPoolTest, InitAllocatesHostBuffersAndSkipsBlockZero) {
 
 TEST(HostBlockPoolTest, RejectsSentinelOnlyPhysicalCount) {
     EXPECT_ANY_THROW(HostBlockPool(makeConfig(/*physical_block_count=*/1)));
+}
+
+TEST(HostBlockPoolTest, RejectsBackingSizeMultiplicationOverflow) {
+    const size_t  stride = std::numeric_limits<size_t>::max() / 4 + 1 + 4096;
+    HostBlockPool pool(makeConfig(4, 64, stride));
+    EXPECT_ANY_THROW(pool.init());
 }
 
 TEST(HostBlockPoolTest, InitWithDontDumpKeepsBufferUsable) {
@@ -96,6 +104,15 @@ TEST(HostBlockPoolTest, BlockBufferAcceptsValidUnallocatedBlock) {
     HostBlockBuffer buffer = pool.blockBuffer(1);
     EXPECT_EQ(buffer.block, 1);
     EXPECT_NE(buffer.addr, nullptr);
+}
+
+TEST(HostBlockPoolTest, BlockBufferRejectsValidBlockWithoutLocalBacking) {
+    auto config              = makeConfig(4, 0, 0);
+    config->allocate_storage = false;
+    HostBlockPool pool(config);
+    ASSERT_TRUE(pool.init());
+    ASSERT_TRUE(pool.validBlock(1));
+    EXPECT_THROW(pool.blockBuffer(1), std::runtime_error);
 }
 
 TEST(HostBlockPoolTest, InitAllocatesPinnedMemory) {
@@ -169,9 +186,9 @@ TEST(HostBlockPoolTest, LastTreeRefReleasesBlock) {
     EXPECT_TRUE(pool.isAllocated(*block));
     EXPECT_EQ(pool.treeRefCount(*block), 0u);
 
-    pool.incTreeRef(*block, BlockTreeRefType::STORE);
+    pool.incTreeRef(*block, BlockTreeRefType::EVICT);
     EXPECT_EQ(pool.treeRefCount(*block), 1u);
-    pool.decTreeRef(*block, BlockTreeRefType::STORE);
+    pool.decTreeRef(*block, BlockTreeRefType::EVICT);
     EXPECT_FALSE(pool.isAllocated(*block));
 }
 

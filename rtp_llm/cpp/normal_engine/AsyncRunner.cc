@@ -1,13 +1,29 @@
 #include "rtp_llm/cpp/normal_engine/AsyncRunner.h"
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
+#include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include <ATen/record_function.h>
 #include <thread>
+#include <memory>
 #include <utility>
 
 namespace rtp_llm {
+namespace {
 
-AsyncRunner::AsyncRunner(torch::Stream stream): stream_(stream), event_(stream.device_type()) {
+void logAsyncFailure(const char* context, const std::exception_ptr& exception) noexcept {
+    try {
+        std::rethrow_exception(exception);
+    } catch (const std::exception& e) {
+        RTP_LLM_LOG_ERROR("[AsyncRunner] %s failed: %s", context, e.what());
+    } catch (...) {
+        RTP_LLM_LOG_ERROR("[AsyncRunner] %s failed with unknown exception", context);
+    }
+}
+
+}  // namespace
+
+AsyncRunner::AsyncRunner(torch::Stream stream, bool propagate_thread_local_state):
+    propagate_thread_local_state_(propagate_thread_local_state), stream_(stream), event_(stream.device_type()) {
     thread_ = std::thread([this] {
         cuda_graph::setDevice(static_cast<int>(stream_.device_index()));
         workerLoop();
@@ -15,6 +31,14 @@ AsyncRunner::AsyncRunner(torch::Stream stream): stream_(stream), event_(stream.d
 }
 
 AsyncRunner::~AsyncRunner() {
+    // Finish both CPU work and submitted GPU work before shutting down.
+    try {
+        std::unique_lock<std::mutex> lk(mutex_);
+        cv_done_.wait(lk, [this] { return task_done_; });
+        stream_.synchronize();
+    } catch (...) {
+        logAsyncFailure("shutdown", std::current_exception());
+    }
     {
         std::lock_guard<std::mutex> lk(mutex_);
         shutdown_ = true;
@@ -27,7 +51,9 @@ AsyncRunner::~AsyncRunner() {
 
 void AsyncRunner::launch(std::function<void()> fn) {
     RTP_LLM_PROFILE_SCOPE("async_runner.launch");
-    at::ThreadLocalState tls_state;
+    std::optional<at::ThreadLocalState> tls_state;
+    if (propagate_thread_local_state_)
+        tls_state.emplace();
     {
         std::unique_lock<std::mutex> lk(mutex_);
         cv_done_.wait(lk, [this] { return task_done_; });
@@ -43,7 +69,6 @@ void AsyncRunner::sync(const torch::Stream& wait_stream) {
     std::unique_lock<std::mutex> lk(mutex_);
     cv_done_.wait(lk, [this] { return task_done_; });
     rethrowPendingExceptionIfAny(lk);
-    lk.unlock();
     event_.block(wait_stream);
 }
 
@@ -71,12 +96,14 @@ void AsyncRunner::workerLoop() {
 
         std::exception_ptr exception;
         {
-            at::ThreadLocalStateGuard tls_guard(task.tls_state);
+            std::unique_ptr<at::ThreadLocalStateGuard> tls_guard;
+            if (task.tls_state)
+                tls_guard = std::make_unique<at::ThreadLocalStateGuard>(*task.tls_state);
             // Do not propagate Torch profiler callbacks into this worker: Kineto
             // callbacks are thread-affine and can crash when the main engine thread
             // starts/stops profiling while async bookkeeping still runs ATen ops.
             at::DisableRecordFunctionGuard record_function_guard;
-            cuda_graph::GraphStreamGuard stream_guard(cuda_graph::toGraphStream(stream_));
+            cuda_graph::GraphStreamGuard   stream_guard(cuda_graph::toGraphStream(stream_));
             try {
                 task.fn();
                 event_.record(stream_);
@@ -87,10 +114,15 @@ void AsyncRunner::workerLoop() {
 
         {
             std::lock_guard<std::mutex> lk(mutex_);
+            // Log even when exit cleanup drains the task without a sync().
+            // Keep the original exception for launch()/sync() to rethrow.
+            if (exception) {
+                logAsyncFailure("task", exception);
+            }
             pending_exception_ = exception;
             task_done_         = true;
         }
-        cv_done_.notify_one();
+        cv_done_.notify_all();
     }
 }
 

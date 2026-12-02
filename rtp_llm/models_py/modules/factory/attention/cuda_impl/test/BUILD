@@ -4,6 +4,39 @@ load("@arch_config//:arch_select.bzl", "requirement")
 
 requirement(["filelock"])
 
+CUDA13_X86_ONLY = select({
+    "@//:using_cuda13_x86": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+py_test(
+    name = "generation_prefill_rope_cache_test",
+    srcs = ["generation_prefill_rope_cache_test.py"],
+    data = ["//:th_transformer"],
+    deps = [
+        "//rtp_llm/models_py:modules",
+        "//rtp_llm:testlib",
+        "//rtp_llm:flashinfer-python",
+    ],
+    target_compatible_with = CUDA13_X86_ONLY,
+    tags = ["RTX_5000_PRO_CU13"],
+    exec_properties = {"gpu": "RTX_5000_PRO_CU13"},
+)
+
+py_test(
+    name = "test_beam_search_cascade",
+    srcs = ["test_beam_search_cascade.py"],
+    data = ["//:th_transformer"],
+    deps = [
+        "//rtp_llm/models_py:modules",
+        "//rtp_llm:testlib",
+        "//rtp_llm:flashinfer-python",
+    ],
+    target_compatible_with = CUDA13_X86_ONLY,
+    tags = ["RTX_5000_PRO_CU13"],
+    exec_properties = {"gpu": "RTX_5000_PRO_CU13"},
+)
+
 py_test_deps = [
     "//rtp_llm/models_py/standalone:py_standalone_testlib",
 ]
@@ -14,11 +47,6 @@ flashinfer_deps = [
     "//rtp_llm:flashinfer-python",
     "//rtp_llm:flashinfer-cubin",
 ]
-
-CUDA13_X86_ONLY = select({
-    "@//:using_cuda13_x86": [],
-    "//conditions:default": ["@platforms//:incompatible"],
-})
 
 CUDA13_ARM_ONLY = select({
     "@//:using_cuda13_arm": [],
@@ -58,6 +86,34 @@ flashinfer_test_deps = py_test_deps + select({
     "@//:using_cuda13_x86": flashinfer_deps,
     "//conditions:default": [],
 })
+
+py_test(
+    name = "dynamic_decode_replay_test",
+    srcs = ["dynamic_decode_replay_test.py", "base_attention_test.py"],
+    main = "dynamic_decode_replay_test.py",
+    deps = flashinfer_test_deps,
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+    target_compatible_with = select({
+        "@//:using_cu12_9_or_13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+py_test(
+    name = "dynamic_decode_xqa_test",
+    srcs = ["dynamic_decode_xqa_test.py", "base_attention_test.py"],
+    main = "dynamic_decode_xqa_test.py",
+    deps = py_test_deps + flashinfer_deps,
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+    target_compatible_with = select({
+        "@//:using_cu12_9_or_13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
 
 flashinfer_platforms = [
     {

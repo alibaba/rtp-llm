@@ -105,6 +105,10 @@ def pad(ts: List[torch.Tensor], align_size: int, dim: int):
         raise Exception("unknown padding dim: " + str(dim))
 
     z = torch.zeros(pad_shape, device=ts[0].device).to(ts[0].dtype)
+    if ts[0].dtype == torch.float8_e8m0fnu:
+        return torch.cat((ts[0].view(torch.uint8), z.view(torch.uint8)), dim).view(
+            ts[0].dtype
+        )
     return torch.cat((ts[0], z), dim).to(ts[0].device).contiguous()
 
 
@@ -559,7 +563,7 @@ def get_sp_tensor_blocked(
     _kv_rank = tp_rank // (tp // _kv_tp)
     ks = sp_neg1(t[:, q_hidden : q_hidden + kv_hidden], _kv_tp, _kv_rank)
     vs = sp_neg1(t[:, q_hidden + kv_hidden :], _kv_tp, _kv_rank)
-    return torch.concat([qs, ks, vs], dim=1).contiguous()
+    return concat_1([qs, ks, vs])
 
 
 def sp_head_s_gemm_a8_block(t: torch.Tensor, **kwargs: Any) -> torch.Tensor:
@@ -1053,7 +1057,7 @@ def sp_0_w13(
     w1, w3 = torch.chunk(t, 2, dim=0)
     w1 = sp_0(w1, ffn_tp_size, ffn_tp_rank, **kwargs)
     w3 = sp_0(w3, ffn_tp_size, ffn_tp_rank, **kwargs)
-    return torch.concat([w1, w3], dim=0)
+    return concat_0([w1, w3])
 
 
 def convert_gate_up_proj_(ts: List[torch.Tensor]) -> torch.Tensor:
@@ -1155,6 +1159,7 @@ class W:
     # global
     embedding = "embedding"
     lm_head = "lm_head"
+    lm_head_s = "lm_head.weight_only_quant_scale"
     lm_head_b = "lm_head_b"
     prefix_w = "transformer.prefix_encoder.embedding.weight"
     pre_decoder_ln_gamma = "pre_decoder_layernorm.gamma"
@@ -1277,6 +1282,7 @@ class W:
     moe_b2 = "partial_moe_weights.intermediate_weight2.bias"
     moe_gate = "partial_moe_weights.gate.kernel"
     moe_gate_bias = "partial_moe_weights.gate.bias"
+    moe_gate_bias_vl = "partial_moe_weights.gate.bias_vl"
     moe_gate_tid2eid = "partial_moe_weights.gate.token_id_to_expert_id"
 
     # eplb
@@ -1445,6 +1451,52 @@ class W:
     v4_hc_head_base = "v4.hc.head_base"
     v4_hc_head_fn = "v4.hc.head_fn"
     v4_hc_head_scale = "v4.hc.head_scale"
+
+    # qwen4_exp gated residual (per-layer). A different mechanism from the DSv4
+    # mHC above: no sinkhorn, the mix is a low-rank silu/sigmoid element-wise
+    # gate, and the norm lives inside the unit instead of in the block.
+    qwen4_hc_attn_norm = "qwen4.hc.attn_norm"
+    qwen4_hc_attn_mix_down = "qwen4.hc.attn_mix_down"
+    qwen4_hc_attn_mix_up = "qwen4.hc.attn_mix_up"
+    qwen4_hc_attn_inject = "qwen4.hc.attn_inject"
+    qwen4_hc_mlp_norm = "qwen4.hc.mlp_norm"
+    qwen4_hc_mlp_mix_down = "qwen4.hc.mlp_mix_down"
+    qwen4_hc_mlp_mix_up = "qwen4.hc.mlp_mix_up"
+    qwen4_hc_mlp_inject = "qwen4.hc.mlp_inject"
+    # qwen4_exp gated residual GLOBAL (lives in `weights`, not `layer_weights`).
+    # The mixer is built with use_combine=False, hence no inject tensor.
+    qwen4_hc_mixer_norm = "qwen4.hc.mixer_norm"
+    qwen4_hc_mixer_mix_down = "qwen4.hc.mixer_mix_down"
+    qwen4_hc_mixer_mix_up = "qwen4.hc.mixer_mix_up"
+
+    # qwen4_exp MTP uses two independent hidden-size projections.  Keep these
+    # distinct at runtime: the checkpoint does not contain Qwen3.5's single
+    # concat projection (`mtp.fc.weight`).
+    qwen4_mtp_fc_embedding_w = "qwen4.mtp.fc_embedding.weight"
+    qwen4_mtp_fc_hidden_w = "qwen4.mtp.fc_hidden.weight"
+
+    # qwen4_exp QSA indexer (per full-attention layer). No `plus_one` on the
+    # layernorms -- see qwen4_exp_weight's class docstring on why every plain
+    # RMSNorm in this checkpoint is stored raw.
+    qwen4_indexer_qk_proj_w = "qwen4.indexer.qk_proj.weight"
+    qwen4_indexer_q_ln_gamma = "qwen4.indexer.q_ln.gamma"
+    qwen4_indexer_k_ln_gamma = "qwen4.indexer.k_ln.gamma"
+
+    # qwen4_exp PLE (per PLE layer): n-gram table shards + short conv + gate
+    # projections. `qwen4_ple_ngram_shards` is a descriptor namespace; the
+    # rank-local loader emits one runtime tensor per checkpoint shard as
+    # `qwen4.ple.ngram_shards.<global shard index>` and never stacks the table.
+    qwen4_ple_conv_w = "qwen4.ple.conv.weight"
+    qwen4_ple_key_proj_w = "qwen4.ple.key_proj.weight"
+    qwen4_ple_value_proj_w = "qwen4.ple.value_proj.weight"
+    qwen4_ple_norm_conv_gamma = "qwen4.ple.norm_conv.gamma"
+    qwen4_ple_norm_key_gamma = "qwen4.ple.norm_key.gamma"
+    qwen4_ple_norm_query_gamma = "qwen4.ple.norm_query.gamma"
+    qwen4_ple_multipliers = "qwen4.ple.multipliers"
+    qwen4_ple_ngram_offsets = "qwen4.ple.ngram_offsets"
+    qwen4_ple_ngram_vocab_sizes = "qwen4.ple.ngram_vocab_sizes"
+    qwen4_ple_ngram_shards = "qwen4.ple.ngram_shards"
+    qwen4_ple_ngram_scale = "qwen4.ple.ngram_scale"
 
     # MoE (per-layer)
     v4_ffn_norm = "v4.ffn_norm.weight"
@@ -1651,6 +1703,37 @@ class W:
         v4_hc_head_base: sp_id,
         v4_hc_head_fn: sp_id,
         v4_hc_head_scale: sp_id,
+        # Gates over the whole hc_mult*hidden stream: replicated, never sharded.
+        qwen4_hc_attn_norm: sp_id,
+        qwen4_hc_attn_mix_down: sp_id,
+        qwen4_hc_attn_mix_up: sp_id,
+        qwen4_hc_attn_inject: sp_id,
+        qwen4_hc_mlp_norm: sp_id,
+        qwen4_hc_mlp_mix_down: sp_id,
+        qwen4_hc_mlp_mix_up: sp_id,
+        qwen4_hc_mlp_inject: sp_id,
+        qwen4_hc_mixer_norm: sp_id,
+        qwen4_hc_mixer_mix_down: sp_id,
+        qwen4_hc_mixer_mix_up: sp_id,
+        qwen4_mtp_fc_embedding_w: sp_id,
+        qwen4_mtp_fc_hidden_w: sp_id,
+        # qwen4_exp QSA indexer: replicated per rank (the indexer runs
+        # rank-locally, matching DSv4's indexer strategy above).
+        qwen4_indexer_qk_proj_w: sp_id,
+        qwen4_indexer_q_ln_gamma: sp_id,
+        qwen4_indexer_k_ln_gamma: sp_id,
+        # qwen4_exp PLE projections and hash metadata are small and replicated.
+        # The n-gram table descriptor has its own load-before-split path and does
+        # not use this generic strategy map.
+        qwen4_ple_conv_w: sp_id,
+        qwen4_ple_key_proj_w: sp_id,
+        qwen4_ple_value_proj_w: sp_id,
+        qwen4_ple_norm_conv_gamma: sp_id,
+        qwen4_ple_norm_key_gamma: sp_id,
+        qwen4_ple_norm_query_gamma: sp_id,
+        qwen4_ple_multipliers: sp_id,
+        qwen4_ple_ngram_offsets: sp_id,
+        qwen4_ple_ngram_vocab_sizes: sp_id,
         v4_ffn_norm: sp_id,
         v4_router_w: sp_id,
         v4_router_bias: sp_id,

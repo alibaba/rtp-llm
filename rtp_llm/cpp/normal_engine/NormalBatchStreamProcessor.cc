@@ -19,7 +19,8 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
         static_cast<PositionIdsStyle>(model_config.mm_model_config.mm_position_ids_style);
     model_input_gatherer_config_.position_id_len_factor     = model_config.attn_config.rope_config.index_factor;
     model_input_gatherer_config_.role_type                  = pd_sep_config.role_type;
-    model_input_gatherer_config_.decode_entrance            = pd_sep_config.decode_entrance;
+    model_input_gatherer_config_.block_stride_bytes         = 0;
+    model_input_gatherer_config_.scale_stride_bytes         = 0;
     model_input_gatherer_config_.seq_size_per_block         = cache_config.seq_size_per_block;
     model_input_gatherer_config_.kernel_seq_size_per_block  = cache_config.seq_size_per_block;
     model_input_gatherer_config_.kernel_blocks_per_kv_block = 1;
@@ -81,8 +82,9 @@ absl::Status NormalBatchStreamProcessor::dispatchPrefillOnly(
 }
 
 absl::StatusOr<GptModelInputs> NormalBatchStreamProcessor::gatherModelInput(const StreamGroups& stream_groups,
-                                                                            TensorHolder&       host_holder) const {
-    return model_input_gatherer_->gather(stream_groups, host_holder);
+                                                                            TensorHolder&       host_holder,
+                                                                            bool                record_lengths) const {
+    return model_input_gatherer_->gather(stream_groups, host_holder, record_lengths);
 }
 
 absl::StatusOr<SamplerInputs> NormalBatchStreamProcessor::gatherSamplerInput(

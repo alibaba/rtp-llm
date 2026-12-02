@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <utility>
 
 #include "absl/status/status.h"
@@ -56,6 +57,7 @@ public:
 
     virtual std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
     enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>& inputs);
+    virtual std::vector<GenerateStreamPtr> batchEnqueue(const std::vector<GenerateStreamPtr>& streams);
 
     virtual std::shared_ptr<GenerateStream> makeStream(const std::shared_ptr<GenerateInput>& input);
 
@@ -78,6 +80,7 @@ public:
         return autil::TimeUtility::currentTimeInMilliSeconds();
     }
 
+    /** These queries describe the configured algorithm, independently of local draft ownership. */
     virtual bool isMTPEagle() {
         return false;
     }
@@ -99,10 +102,9 @@ public:
 
 protected:
     ResourceContext                resource_context_;
-    MlaOpsType                     mla_ops_type_       = MlaOpsType::AUTO;
     int32_t                        kv_cache_group_num_ = 1;
     std::unique_ptr<SchedulerBase> scheduler_          = nullptr;
-    bool                           pause_              = false;
+    std::atomic<bool>              pause_{false};
 };
 
 }  // namespace rtp_llm

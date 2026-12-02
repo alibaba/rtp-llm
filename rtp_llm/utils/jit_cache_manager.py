@@ -1,4 +1,5 @@
 import importlib.metadata
+import importlib.util
 import logging
 import os
 import platform
@@ -107,7 +108,7 @@ class Component:
         parts = rel.split("/")
         return ((event_type in events if event_type else bool(events)) and ".." not in parts
                 and (size is None or size > 0 or parts[-1] in self.empty_files)
-                and not any(p == "tmp" or p.startswith("tmp.pid_") for p in parts))
+                and not any(p == "tmp" or p.startswith(("tmp.pid_", ".nvcc.")) for p in parts))
 def rule(events: frozenset[str], *suffixes: str):
     return suffixes, events
 NINJA = (".so", ".o", "build.ninja", ".ninja_log", ".ninja_deps")
@@ -120,6 +121,7 @@ COMPONENTS = (
     Component("trtllm_deep_gemm", "TRTLLM_DG_CACHE_DIR", (rule(CREATED, "nvcc_kernel.cubin"),), ("accelerator", "@flashinfer-python"), CUDA),
     Component("tilelang", "TILELANG_CACHE_DIR", (rule(CLOSED, ".so", ".pkl", ".cu", ".json", ".cubin", ".py"),), ("torch", "@tilelang"), CUDA),
     # rtp_kernel is the only producer here whose outputs are not self-keyed (TIPC content-hashes its subdir).
+    Component("rtp_kernel_glm5", "RTP_KERNEL_GLM5_JIT_CACHE_DIR", (rule(MOVED, ".cubin"),), ("accelerator", "@rtp_kernel"), CUDA),
     Component("torch_extensions", "TORCH_EXTENSIONS_DIR", (rule(CLOSED, *NINJA, ".cpp", ".cu"),), ("torch", "@rtp_kernel")),
     Component("aiter", "AITER_JIT_DIR", (rule(CLOSED, *NINJA, ".cu", ".cpp", ".hip", ".h"),), ("torch", "@aiter"), ROCM),
     Component("flydsl", "FLYDSL_RUNTIME_CACHE_DIR", (rule(MOVED, ".pkl"),), ("accelerator", "@flydsl"), ROCM),
@@ -187,6 +189,13 @@ def resolve_scope(
             ):
                 # Old PPU snapshots contain metadata without the required .hgbin.
                 parts += ("ppu-hgbin-v1",)
+            if item.name == "flashinfer":
+                # Bundled headers enter generated ninja files by absolute path.
+                # Fork snapshots when staging moves them out of Bazel runfiles;
+                # old rules must not survive under the new stable package path.
+                spec = importlib.util.find_spec("flashinfer_cubin")
+                origin = spec.origin if spec is not None else "online-cubins"
+                parts += (sha256(str(origin).encode()).hexdigest()[:16],)
             if item.name == "deep_gemm":
                 try:
                     identity = deep_gemm_build_scope(torch_scope)
@@ -201,6 +210,12 @@ def resolve_scope(
             if parts and all(parts):
                 selected.append(item)
                 keys.append("-".join((item.name, *parts)))
+                # A snapshot produced by older filters can contain metadata but
+                # omit its binary (e.g. PPU hgbin). Never reuse that namespace.
+                rules = tuple(
+                    (suffixes, tuple(sorted(events))) for suffixes, events in item.rules
+                )
+                keys.append(repr((item.name, rules, item.empty_files)))
     if not selected:
         logging.warning("JIT_CACHE_FAIL_OPEN: no managed components")
         return None
@@ -356,13 +371,11 @@ class JitCacheManager(FileSystemEventHandler):
 
     def _start_watch(self) -> bool:
         try:
-            # RTP_JIT_WATCHDOG_DEBUG=1 keeps the raw inotify event DEBUG
-            # stream available for incident diagnosis (event loss /
-            # IN_Q_OVERFLOW blind spots); every enabled component's rules
-            # would still gate the handler, only the log volume returns.
-            if os.environ.get("RTP_JIT_WATCHDOG_DEBUG", "0") != "1":
-                for name in NOISY_WATCHDOG_LOGGERS:
-                    logging.getLogger(name).setLevel(logging.WARNING)
+            # The inotify_buffer DEBUG stream is pure per-event noise in
+            # production; silence it unconditionally (re-enable temporarily on
+            # a debug branch when diagnosing event loss / IN_Q_OVERFLOW).
+            for name in NOISY_WATCHDOG_LOGGERS:
+                logging.getLogger(name).setLevel(logging.WARNING)
             self._observer = Observer()
             for item in self.scope.components:
                 item.local_dir.mkdir(parents=True, exist_ok=True)

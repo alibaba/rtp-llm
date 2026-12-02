@@ -46,7 +46,6 @@ class DeepSeekV4MtpModel(DeepSeekV4Model):
         max_generate_batch_size: int,
         fmha_config=None,
         py_hw_kernel_config=None,
-        device_resource_config=None,
     ):
         super().__init__(
             model_config,
@@ -56,7 +55,6 @@ class DeepSeekV4MtpModel(DeepSeekV4Model):
             max_generate_batch_size=max_generate_batch_size,
             fmha_config=fmha_config,
             py_hw_kernel_config=py_hw_kernel_config,
-            device_resource_config=device_resource_config,
         )
         Dsv4SharedRuntimeBufferStore.enable_mtp_hidden()
         # MTP overrides for V4Args. ``DeepSeekV4Mtp._create_config``
@@ -101,15 +99,15 @@ class DeepSeekV4MtpModel(DeepSeekV4Model):
     # marked ``is_prefill=True`` even though it's functionally a
     # multi-token decode — the parent's default would reject it.
     # Both captures route through ``forward_decode`` + MTP's
-    # ``_prepare_decode_hidden`` (``T = B*q_len``).  This requires
-    # ``prepareCaptureInputs`` to size ``input_ids`` / ``input_hiddens``
-    # and the output buffer to ``max_bs * num_tokens_per_bs`` (full
-    # capacity), NOT the per-capture ``seq_len`` — handled in
-    # ``cuda_graph_runner.cc`` / ``cuda_graph_prefill.cc`` for draft
-    # prefill mode (num_tokens_per_bs != max_seq_len).
+    # ``_prepare_decode_hidden`` (``T = B*q_len``). Draft prefill therefore
+    # reserves fixed token lanes per captured request, with matching input,
+    # metadata and output capacities for each graph key.
     # ------------------------------------------------------------------
 
     def _should_capture_cuda_graph(self, attn, is_target_verify: bool) -> bool:
+        return True
+
+    def cuda_graph_draft_prefill_uses_request_lanes(self) -> bool:
         return True
 
     # ------------------------------------------------------------------

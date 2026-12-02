@@ -26,6 +26,7 @@ class _TensorEncoder(json.JSONEncoder):
 from collections import defaultdict
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
 
+from smoke.anthropic_comparer import AnthropicComparer
 from smoke.cache_status_comparer import CacheStatusComparer
 from smoke.classifier_comparer import ClassifierComparer
 from smoke.common_def import QueryStatus, SmokeException, Tracer
@@ -109,6 +110,7 @@ class CaseRunner(object):
         # parallelism.
         self.parallel_qr = max(1, int(parallel_qr or 1))
         self.remote_kvcm_server: Optional[RemoteKVCMServer] = None
+        self.server_managers: Dict[str, MagaServerManager] = {}
 
     @staticmethod
     def _extract_bool_arg(args_str: str, arg_name: str, default: bool = False) -> bool:
@@ -160,7 +162,7 @@ class CaseRunner(object):
         if enable_remote_cache:
             self.remote_kvcm_server = self._start_remote_kvcm_server()
             assert self.remote_kvcm_server is not None, "remote kvcm shoule not be None"
-            env_dict["RECO_SERVER_ADDRESS"] = self.remote_kvcm_server.address()
+            env_dict.update(self.remote_kvcm_server.client_env())
         task_states = TaskStates()
         logging.info(f"smoke_args_str: {self.smoke_args_str}")
         server_manager = self.start_server(
@@ -174,11 +176,14 @@ class CaseRunner(object):
             return task_states
         if str_to_bool(os.environ.get("SMOKE_KEEP_SERVER_ALIVE", "False")):
             return self._keep_server_alive(server_manager, enable_remote_cache)
-        task_states = self.curl_server(server_manager)
+        assert server_manager is not None, "server manager should not be None"
+        try:
+            task_states = self.curl_server(server_manager)
+        finally:
+            # Reclaim the server on the failure path too; __del__ is not a guaranteed backstop.
+            server_manager.stop_server()
         if task_states.ret != True:
             return task_states
-        assert server_manager is not None, "server manager should not be None"
-        server_manager.stop_server()
         if enable_remote_cache and self.remote_kvcm_server is not None:
             self.remote_kvcm_server.stop_server()
             self.remote_kvcm_server.copy_logs()
@@ -295,6 +300,9 @@ class CaseRunner(object):
             raise FileNotFoundError(
                 "kv_cache_manager_bin is absent from Bazel runfiles"
             )
+        if str_to_bool(self.kvcm_config.get("PACE_REQUIRED", "false")):
+            # PACE startup configuration is stored beside the paired server binary.
+            server_path = os.path.realpath(server_path)
         server_path = os.path.dirname(os.path.dirname(server_path))
         kvcm_src_logs_path = os.path.join(os.environ["TEST_SRCDIR"], "rtp_llm/logs")
         bazel_outputs_dir = os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR", os.getcwd())
@@ -302,7 +310,14 @@ class CaseRunner(object):
         remote_kvcm_server = RemoteKVCMServer(
             server_path, self.kvcm_config, kvcm_src_logs_path, kvcm_dst_logs_path
         )
-        if remote_kvcm_server.start_server():
+        started = False
+        try:
+            started = remote_kvcm_server.start_server()
+        finally:
+            if not started:
+                remote_kvcm_server.stop_server()
+                remote_kvcm_server.copy_logs()
+        if started:
             return remote_kvcm_server
         logging.error("start remote_kvcm_server")
         return None
@@ -561,6 +576,16 @@ class CaseRunner(object):
             return "/batch_infer"
         return task_endpoint or "/"
 
+    def _resolve_server(
+        self, q_r: Dict[str, Any], default_server: MagaServerManager
+    ) -> MagaServerManager:
+        role = q_r.get("server_role")
+        if role is None:
+            return default_server
+        if role not in self.server_managers:
+            raise SmokeException(QueryStatus.VALID_FAILED, f"Unknown server_role: {role}")
+        return self.server_managers[role]
+
     @staticmethod
     def _get_comparer_cls(q_r: Dict[str, Any], request_endpoint: str) -> Type:
         if request_endpoint == DASH_ENDPOINT:
@@ -569,6 +594,9 @@ class CaseRunner(object):
             return DashScGrpcComparer
         if q_r.get("tau2_bench", False):
             return Tau2BenchComparer
+        endpoint_path = request_endpoint.split("?", 1)[0]
+        if endpoint_path == "/v1/messages" or endpoint_path.startswith("/v1/messages/"):
+            return AnthropicComparer
         if "messages" in q_r["query"]:
             return OpenaiComparer
         elif request_endpoint in [
@@ -635,8 +663,9 @@ class CaseRunner(object):
                 request_endpoint = self._resolve_endpoint(q_r, task_endpoint)
                 comparer_cls = self._get_comparer_cls(q_r, request_endpoint)
                 try:
+                    query_server = self._resolve_server(q_r, server_manager)
                     comparer_cls(
-                        server_manager,
+                        query_server,
                         request_endpoint,
                         q_r,
                         Tracer(),
@@ -744,8 +773,9 @@ class CaseRunner(object):
             q_idx, q_r, request_endpoint, cls = item
             tracer = Tracer()
             try:
+                query_server = self._resolve_server(q_r, server_manager)
                 cls(
-                    server_manager, request_endpoint, q_r, tracer, self.batch_infer
+                    query_server, request_endpoint, q_r, tracer, self.batch_infer
                 ).run()
                 return (q_idx, QueryStatus.OK, "", tracer, None, "")
             except SmokeException as e:
@@ -864,6 +894,7 @@ class CaseRunner(object):
         smoke_args_str: Optional[str] = None,
         server_manager_callback: Optional[Callable[[MagaServerManager], None]] = None,
         cancel_event: Optional[threading.Event] = None,
+        health_check_path: str = "/health",
     ) -> Optional[MagaServerManager]:
         # If smoke_args_str is not provided, try to get it from self.smoke_args dict based on role_name
         if smoke_args_str is None:
@@ -878,6 +909,7 @@ class CaseRunner(object):
             port=port,
             role_name=role_name,
             smoke_args_str=smoke_args_str,
+            health_check_path=health_check_path,
         )
         if server_manager_callback is not None:
             server_manager_callback(server_manager)

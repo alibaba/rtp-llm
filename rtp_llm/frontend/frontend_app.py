@@ -20,6 +20,8 @@ from fastapi import Body, FastAPI, HTTPException
 from fastapi import Request
 from fastapi import Request as RawRequest
 from fastapi import status
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware import Middleware
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import ORJSONResponse, StreamingResponse
@@ -27,16 +29,24 @@ from typing_extensions import override
 from uvicorn import Config, Server
 from uvicorn.loops.auto import auto_loop_setup
 
-from rtp_llm.config.engine_config import EngineConfig
+from rtp_llm.anthropic.api_datatype import (
+    AnthropicCountTokensRequest,
+    AnthropicMessagesRequest,
+)
+from rtp_llm.anthropic.errors import (
+    anthropic_error_payload,
+    format_validation_error_message,
+)
 from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.config.uvicorn_config import get_uvicorn_logging_config
 from rtp_llm.distribute.distributed_server import (
-    get_dp_addrs_from_world_info,
-    get_world_info,
+    get_dp_rpc_addresses,
+    get_eplb_stage_root_addresses,
 )
 from rtp_llm.embedding.embedding_type import TYPE_STR, EmbeddingType
 from rtp_llm.frontend.frontend_server import FrontendServer
 from rtp_llm.frontend.shutdown_manager import FrontendShutdownManager
+from rtp_llm.metrics import AccMetrics, kmonitor
 from rtp_llm.openai.api_datatype import (
     BatchChatCompletionRequest,
     ChatCompletionRequest,
@@ -52,7 +62,6 @@ from rtp_llm.utils.shutdown_config import (
     normalize_non_negative_seconds,
     pre_stop_drain_headroom_seconds,
 )
-from rtp_llm.utils.util import async_request_server
 from rtp_llm.utils.version_info import VersionInfo
 
 # make buffer larger to avoid throw exception "RemoteProtocolError Receive buffer too long"
@@ -424,21 +433,19 @@ class FrontendApp(object):
         self.separated_frontend = separated_frontend
 
         # Compute all DP addresses for broadcast operations (e.g. update_scheduler_info)
-        engine_config = EngineConfig.create(py_env_configs, nccl_comm_config=None)
-        world_info = get_world_info(
-            server_config=py_env_configs.server_config,
-            distribute_config=py_env_configs.distribute_config,
-            parallelism_config=py_env_configs.parallelism_config,
-        )
-        dp_addresses = get_dp_addrs_from_world_info(
-            world_info=world_info,
-            parallelism_config=engine_config.parallelism_config,
-        )
+        dp_addresses = get_dp_rpc_addresses(py_env_configs)
         client_config = self.py_env_configs.grpc_config.get_client_config()
+        # Resolve stage roots only on PP EPLB updates, after backend bootstrap.
+        eplb_address_resolver = None
+        if py_env_configs.parallelism_config.pp_size > 1:
+            eplb_address_resolver = lambda: get_eplb_stage_root_addresses(
+                py_env_configs
+            )
         self.grpc_client = GrpcClientWrapper(
             self.server_config.rpc_server_port,
             dp_addresses=dp_addresses,
             client_config=client_config,
+            eplb_address_resolver=eplb_address_resolver,
         )
 
         logging.info(
@@ -535,6 +542,7 @@ class FrontendApp(object):
         except BaseException as e:
             raise e
         finally:
+            kmonitor.set_serving(False)
             # bounded flush; drops remaining spans past the deadline (fail-open)
             shutdown_telemetry()
 
@@ -549,6 +557,21 @@ class FrontendApp(object):
             )
         ]
         app = FastAPI(middleware=middleware)
+
+        @app.exception_handler(RequestValidationError)
+        async def validation_exception_handler(
+            request: Request, exc: RequestValidationError
+        ):
+            if request.url.path.startswith("/v1/messages"):
+                return ORJSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content=anthropic_error_payload(
+                        "invalid_request_error",
+                        format_validation_error_message(list(exc.errors())),
+                    ),
+                )
+            return await request_validation_exception_handler(request, exc)
+
         allocator_dump_enabled = bool(
             getattr(self.server_config, "enable_torch_allocator_dump", False)
         )
@@ -586,13 +609,20 @@ class FrontendApp(object):
                     self.frontend_server._global_controller.max_concurrency * 2
                 )
             )
+            kmonitor.start_serving_when_ready()
 
-        def draining_response():
+        def draining_response(is_anthropic: bool = False):
             reason = (
                 "frontend is draining"
                 if self.shutdown_manager.is_draining()
                 else "frontend is unavailable"
             )
+            if is_anthropic:
+                return ORJSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content=anthropic_error_payload("overloaded_error", reason),
+                    headers={"Retry-After": "1"},
+                )
             return ORJSONResponse(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 content={
@@ -603,20 +633,41 @@ class FrontendApp(object):
                 headers={"Retry-After": "1"},
             )
 
-        async def track_business_request(call):
+        async def track_business_request(call, *, is_anthropic: bool = False):
             if not self.shutdown_manager.try_begin_request():
-                return draining_response()
+                return draining_response(is_anthropic=is_anthropic)
             should_finish = True
             try:
                 response = await call()
                 if isinstance(response, StreamingResponse):
+                    tracking_finished = False
+
+                    def finish_tracking() -> None:
+                        nonlocal tracking_finished
+                        if tracking_finished:
+                            return
+                        tracking_finished = True
+                        self.shutdown_manager.finish_request()
+
                     response.body_iterator = self._track_streaming_response(
-                        response.body_iterator
+                        response.body_iterator, finish_tracking
                     )
+                    add_close_callback = getattr(response, "add_close_callback", None)
+                    if callable(add_close_callback):
+                        add_close_callback(finish_tracking)
                     should_finish = False
                 return response
             except ConcurrencyException as e:
                 # Safety net: never let concurrency-limit overflow surface as 500.
+                kmonitor.report(AccMetrics.CONFLICT_QPS_METRIC, 1)
+                if is_anthropic:
+                    return ORJSONResponse(
+                        anthropic_error_payload(
+                            "overloaded_error",
+                            "Concurrency limit exceeded",
+                        ),
+                        status_code=429,
+                    )
                 return ORJSONResponse(format_exception(e), status_code=429)
             finally:
                 if should_finish:
@@ -683,8 +734,11 @@ class FrontendApp(object):
                 await check_all_health()
                 return "ok"
             if self.frontend_server.is_embedding:
-                return await async_request_server(
-                    "post", self.server_config.http_port, "health_check", {}
+                if await self.frontend_server._embedding_endpoint.health_check():
+                    return "ok"
+                return ORJSONResponse(
+                    status_code=400,
+                    content={"error": f" HTTP health check failed"},
                 )
             response = await self.grpc_client.post_request("health_check", {})
             if response.get("status", "") != "ok":
@@ -900,6 +954,30 @@ class FrontendApp(object):
 
             return await track_business_request(call)
 
+        if not self.frontend_server.is_embedding:
+
+            @app.post("/v1/messages")
+            async def anthropic_messages(
+                request: AnthropicMessagesRequest, raw_request: RawRequest
+            ):
+                async def call():
+                    return await self.frontend_server.anthropic_messages(
+                        request, raw_request
+                    )
+
+                return await track_business_request(call, is_anthropic=True)
+
+            @app.post("/v1/messages/count_tokens")
+            async def anthropic_count_tokens(
+                request: AnthropicCountTokensRequest, raw_request: RawRequest
+            ):
+                async def call():
+                    return await self.frontend_server.anthropic_count_tokens(
+                        request, raw_request
+                    )
+
+                return await track_business_request(call, is_anthropic=True)
+
         @app.post("/v1/batch/chat/completions")
         async def batch_chat_completion(
             request: BatchChatCompletionRequest, raw_request: RawRequest
@@ -989,9 +1067,17 @@ class FrontendApp(object):
 
         return app
 
-    async def _track_streaming_response(self, body_iterator):
+    async def _track_streaming_response(self, body_iterator, finish_callback=None):
+        finish = finish_callback or self.shutdown_manager.finish_request
         try:
             async for chunk in body_iterator:
                 yield chunk
         finally:
-            self.shutdown_manager.finish_request()
+            try:
+                aclose = getattr(body_iterator, "aclose", None)
+                if callable(aclose):
+                    await aclose()
+            except Exception:
+                logging.debug("Failed to close streaming body iterator", exc_info=True)
+            finally:
+                finish()

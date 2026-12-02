@@ -20,6 +20,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/SWAGroupSet.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferDispatcher.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/PerRankBlockTransferEngine.h"
+#include "rtp_llm/cpp/config/ConfigModules.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 
 namespace rtp_llm::benchmark {
@@ -91,6 +92,8 @@ DeviceBlockPoolPtr BenchmarkFixture::createDevicePool(size_t             layer_s
     config->total_size_bytes          = physical_block_count * block_stride_bytes;
 
     MemoryLayoutConfig layout;
+    layout.cache_type = KVCacheSpecType::OpaqueKV;
+
     layout.layer_num                  = static_cast<uint32_t>(layer_num);
     layout.block_num                  = static_cast<uint32_t>(physical_block_count);
     layout.dtype                      = TYPE_INT8;
@@ -109,29 +112,34 @@ DeviceBlockPoolPtr BenchmarkFixture::createDevicePool(size_t             layer_s
     return pool;
 }
 
-std::shared_ptr<HostBlockPool>
-BenchmarkFixture::createHostPool(size_t payload_bytes, size_t usable_count, const std::string& pool_name) {
+std::shared_ptr<HostBlockPool> BenchmarkFixture::createHostPool(size_t             payload_bytes,
+                                                                size_t             usable_count,
+                                                                const std::string& pool_name,
+                                                                bool               enable_crc) {
     auto config                  = std::make_shared<HostBlockPoolConfig>();
     config->pool_type            = BlockPoolType::HOST;
     config->pool_name            = pool_name;
     config->physical_block_count = usable_count + 1;
     config->payload_bytes        = payload_bytes;
-    config->stride_bytes         = alignUp(payload_bytes, kPoolAlignment);
-    config->alignment            = kPoolAlignment;
+    config->stride_bytes =
+        alignUp(enable_crc ? CrcCopyWorkspace::encodedBytes(payload_bytes) : payload_bytes, kPoolAlignment);
+    config->alignment = kPoolAlignment;
 
     auto pool = std::make_shared<HostBlockPool>(config);
     RTP_LLM_CHECK(pool->init());
     return pool;
 }
 
-BlockTreeDiskBlockPoolPtr BenchmarkFixture::createDiskPool(size_t             payload_bytes,
-                                                           size_t             usable_count,
-                                                           const std::string& work_dir,
-                                                           const std::string& pool_name,
-                                                           bool               buffered_io) {
-    const size_t stride_bytes = alignUp(payload_bytes, kPoolAlignment);
+DiskBlockPoolPtr BenchmarkFixture::createDiskPool(size_t             payload_bytes,
+                                                  size_t             usable_count,
+                                                  const std::string& work_dir,
+                                                  const std::string& pool_name,
+                                                  bool               buffered_io,
+                                                  bool               enable_crc) {
+    const size_t stride_bytes =
+        alignUp(enable_crc ? CrcCopyWorkspace::encodedBytes(payload_bytes) : payload_bytes, kPoolAlignment);
 
-    auto config             = std::make_shared<BlockTreeDiskBlockPoolConfig>();
+    auto config             = std::make_shared<DiskBlockPoolConfig>();
     config->pool_type       = BlockPoolType::DISK;
     config->pool_name       = pool_name;
     config->work_dir        = work_dir;
@@ -142,33 +150,51 @@ BlockTreeDiskBlockPoolPtr BenchmarkFixture::createDiskPool(size_t             pa
     config->stride_bytes    = stride_bytes;
     config->buffered_io     = buffered_io;
 
-    auto pool = std::make_shared<BlockTreeDiskBlockPool>(config, nullptr);
+    auto pool = std::make_shared<DiskBlockPool>(config, nullptr);
     RTP_LLM_CHECK(pool->init());
     return pool;
 }
 
 GroupSetPtr BenchmarkFixture::createFullGroupSet(std::vector<DeviceBlockPoolPtr>      device_pools,
                                                  std::shared_ptr<HostBlockPool>       host_pool,
-                                                 BlockTreeDiskBlockPoolPtr            disk_pool,
+                                                 DiskBlockPoolPtr                     disk_pool,
                                                  size_t                               group_set_id,
                                                  std::shared_ptr<const CacheTopology> topology,
-                                                 const std::vector<std::string>&      group_tags) {
-    auto                     group_set = std::make_shared<FullGroupSet>(device_pools, host_pool, disk_pool);
-    group_set->initialize(group_set_id, std::move(topology), group_tags);
+                                                 const std::vector<std::string>&      group_tags,
+                                                 bool                                 enable_crc) {
+    auto   group_set = std::make_shared<FullGroupSet>(device_pools, host_pool, disk_pool);
+    size_t payload   = 0;
+    for (const auto& tag : group_tags)
+        payload += topology->blockSizeBytesForGroup(tag);
+    const auto storage = enable_crc ? CrcCopyWorkspace::encodedBytes(payload) : payload;
+    group_set->initialize(group_set_id,
+                          std::move(topology),
+                          group_tags,
+                          {0, storage, alignUp(storage, kPoolAlignment), enable_crc},
+                          alignUp(storage, kPoolAlignment));
     return group_set;
 }
 
 GroupSetPtr BenchmarkFixture::createSWAGroupSet(std::vector<DeviceBlockPoolPtr>      device_pools,
                                                 std::shared_ptr<HostBlockPool>       host_pool,
-                                                BlockTreeDiskBlockPoolPtr            disk_pool,
+                                                DiskBlockPoolPtr                     disk_pool,
                                                 size_t                               group_set_id,
                                                 std::shared_ptr<const CacheTopology> topology,
                                                 const std::vector<std::string>&      group_tags,
                                                 size_t                               sliding_window_size,
-                                                size_t                               tokens_per_block) {
+                                                size_t                               tokens_per_block,
+                                                bool                                 enable_crc) {
     auto group_set =
         std::make_shared<SWAGroupSet>(sliding_window_size, tokens_per_block, device_pools, host_pool, disk_pool);
-    group_set->initialize(group_set_id, std::move(topology), group_tags);
+    size_t payload = 0;
+    for (const auto& tag : group_tags)
+        payload += topology->blockSizeBytesForGroup(tag);
+    const auto storage = enable_crc ? CrcCopyWorkspace::encodedBytes(payload) : payload;
+    group_set->initialize(group_set_id,
+                          std::move(topology),
+                          group_tags,
+                          {0, storage, alignUp(storage, kPoolAlignment), enable_crc},
+                          alignUp(storage, kPoolAlignment));
     return group_set;
 }
 
@@ -224,30 +250,30 @@ std::unique_ptr<BlockTreeCache> BenchmarkFixture::createCache(std::vector<GroupS
                                                               double                   device_watermark_ratio,
                                                               double                   host_watermark_ratio) {
     BlockTreeCacheConfig config;
-    config.enable_device_cache = true;
-    config.enable_host_cache   = enable_host;
-    config.enable_disk_cache   = enable_disk;
-    config.task_pool_size      = static_cast<int>(task_pool_size);
-    // Event-driven eviction: insert commits trigger checkWatermark, which
-    // demotes overflow down to the per-tier ratio watermark (0.0 = disabled).
+    config.enable_device_cache                = true;
+    config.enable_host_cache                  = enable_host;
+    config.enable_disk_cache                  = enable_disk;
+    config.task_pool_size                     = static_cast<int>(task_pool_size);
+    config.device_watermark                   = {1.0, 1.0};
+    config.host_watermark                     = {1.0, 1.0};
+    config.disk_watermark                     = {1.0, 1.0};
     if (device_watermark_ratio > 0.0) {
-        config.watermark_device = {device_watermark_ratio, std::nextafter(device_watermark_ratio, 1.0)};
+        config.device_watermark = {device_watermark_ratio, std::nextafter(device_watermark_ratio, 1.0)};
     }
     if (host_watermark_ratio > 0.0) {
-        config.watermark_host = {host_watermark_ratio, std::nextafter(host_watermark_ratio, 1.0)};
+        config.host_watermark = {host_watermark_ratio, std::nextafter(host_watermark_ratio, 1.0)};
     }
 
     auto cache_metrics_reporter = std::make_shared<BlockTreeCacheMetricsReporter>(nullptr);
+    auto reclaimer = std::make_shared<BlockTreeReclaimer>(cache_metrics_reporter);
     auto engine                 = std::make_shared<PerRankBlockTransferEngine>(group_sets,
                                                                config.enable_disk_cache,
-                                                               DeviceHostCopyOptions{},
                                                                config.device_disk_staging_block_count,
                                                                config.max_descriptors_per_transfer_batch,
                                                                config.transfer_worker_count,
                                                                config.transfer_queue_max_size,
                                                                cache_metrics_reporter);
-    auto dispatcher =
-        std::make_unique<BlockTransferDispatcher>(engine, nullptr, config.max_descriptors_per_transfer_batch);
+    auto dispatcher = std::make_unique<BlockTransferDispatcher>(engine, reclaimer);
     auto task_pool =
         std::make_unique<BlockTreeTaskPool>(config.task_pool_size, 1000, "BlockTreeCacheBenchmarkTaskPool");
     auto tree = std::make_unique<BlockTree>(group_sets);
@@ -257,7 +283,8 @@ std::unique_ptr<BlockTreeCache> BenchmarkFixture::createCache(std::vector<GroupS
                                                   nullptr,
                                                   std::move(dispatcher),
                                                   std::move(task_pool),
-                                                  std::move(cache_metrics_reporter));
+                                                  std::move(cache_metrics_reporter),
+                                                  std::move(reclaimer));
 
     if (!cache->init()) {
         throw std::runtime_error("Failed to initialize BlockTreeCache");

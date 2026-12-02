@@ -90,6 +90,9 @@ class Qwen3NextMTPMixin:
     _mtp_moe_layer_index = (0,)
     _mtp_use_base_rope = False
 
+    def support_pp(self) -> bool:
+        return False
+
     @classmethod
     def _create_config(cls, ckpt_path: str) -> ModelConfig:
         config = super()._create_config(ckpt_path)
@@ -98,6 +101,9 @@ class Qwen3NextMTPMixin:
         config.hybrid_attention_config.hybrid_attention_types = [
             HybridAttentionType.NONE
         ]
+        # MTP has no recurrent-state pool, even when the target model supports
+        # reclaim. Its shared KV-cache options must not imply that capability.
+        config.linear_attention_config.supports_history_state_reclaim = False
         config.moe_layer_index = list(cls._mtp_moe_layer_index)
         config.num_layers = 1
         config.is_mtp = True
@@ -130,7 +136,6 @@ class Qwen3NextMTPMixin:
             moe_config=moe_config,
             fmha_config=fmha_config,
             py_hw_kernel_config=py_hw_kernel_config,
-            device_resource_config=self.device_resource_config,
         )
 
 

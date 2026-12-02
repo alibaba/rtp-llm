@@ -53,7 +53,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
-/** Real executor, Slot and endpoint ledgers; only the Engine transport is simulated. */
+/**
+ * Real executor, Slot and endpoint ledgers; only the Engine transport is simulated.
+ */
 class QueuedBatchDeliveryTest {
     private static final long TIMEOUT_MS = TimeUnit.HOURS.toMillis(1);
     private final CountDownLatch releaseExecutor = new CountDownLatch(1);
@@ -361,10 +363,17 @@ class QueuedBatchDeliveryTest {
 
     private ScheduledRequest item(long id) {
         var context = RequestLifecycleTestSupport.context(config, id);
+        context.getRequest().setMaxNewTokens(8);
+        context.getRequest().setNumBeams(1);
         context.setGenerateInputPb(
                 EngineRpcService.GenerateInputPB.newBuilder()
                         .setRequestId(id)
-                        .setGenerateConfig(EngineRpcService.GenerateConfigPB.newBuilder())
+                        .setGenerateConfig(
+                                EngineRpcService.GenerateConfigPB.newBuilder()
+                                        .setCanUsePdSeparation(true)
+                                        .setMaxNewTokens(8)
+                                        .setNumBeams(1)
+                                        .setNumReturnSequences(1))
                         .build()
                         .toByteString());
         var future = registry.register(context);

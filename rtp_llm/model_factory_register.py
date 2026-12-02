@@ -199,7 +199,8 @@ def _register_builtin_lazy_models() -> None:
     register_lazy_model(
         "deepseek_v32", "rtp_llm.models.deepseek_v2", ["DeepseekV32ForCausalLM"]
     )
-    register_lazy_model("glm_5", "rtp_llm.models.deepseek_v2", ["GlmMoeDsaForCausalLM"])
+    register_lazy_model("glm_5", "rtp_llm.models.glm5", ["GlmMoeDsaForCausalLM"])
+    register_lazy_model("glm_5_mtp", "rtp_llm.models.glm5", ["GlmMoeDsaMtpForCausalLM"])
     register_lazy_model(
         "deepseek_v41", "rtp_llm.models.deepseek_v41", ["DeepseekV41ForCausalLM"]
     )
@@ -256,6 +257,9 @@ def _register_builtin_lazy_models() -> None:
     register_lazy_model(
         "qwen_3_dspark", "rtp_llm.models.qwen_3_dspark", ["Qwen3DSparkForCausalLM"]
     )
+    register_lazy_model(
+        "qwen_3_dflash", "rtp_llm.models.qwen_3_dflash", ["DFlashDraftModel"]
+    )
     register_lazy_model("qwen_3_tool", "rtp_llm.models.qwen_v3")
     register_lazy_model(
         "qwen_3_moe", "rtp_llm.models.qwen_v3_moe", ["Qwen3MoeForCausalLM"]
@@ -290,6 +294,15 @@ def _register_builtin_lazy_models() -> None:
     register_lazy_model(
         "qwen35_dense_mtp",
         "rtp_llm.models.qwen3_next.qwen3_next_mtp",
+    )
+    register_lazy_model(
+        "qwen4_exp",
+        "rtp_llm.models.qwen4_exp.qwen4_exp",
+        ["Qwen4ExpForConditionalGeneration"],
+    )
+    register_lazy_model(
+        "qwen4_exp_mtp",
+        "rtp_llm.models.qwen4_exp.qwen4_exp_mtp",
     )
     register_lazy_model("qwen_vl", "rtp_llm.models.qwen_vl", ["QWenMLMHeadModel"])
     register_lazy_model(

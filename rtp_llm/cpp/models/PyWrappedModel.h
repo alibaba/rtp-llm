@@ -1,12 +1,14 @@
 
 #pragma once
 #include <algorithm>
+#include <cstdint>
 #include <c10/core/InferenceMode.h>
 #include "rtp_llm/cpp/models/HiddenStateCapturePublisher.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/cpp/models/GenerationPrefillCudaGraphEligibility.h"
 
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
+#include "rtp_llm/cpp/config/ModelConfig.h"
 #include "rtp_llm/models_py/bindings/core/torch_utils/TypeConvert.h"
 #include <limits>
 #include <optional>
@@ -21,6 +23,7 @@
 #include "rtp_llm/models_py/bindings/core/DeviceData.h"
 #include <pybind11/pybind11.h>
 #include <pybind11/embed.h>
+#include <pybind11/stl.h>
 #include "rtp_llm/models_py/bindings/OpDefsUtils.h"
 // cuda_graph_base.h is platform-agnostic (only defines GraphParams/CudaGraphState structs),
 // safe to include unconditionally. cuda_graph_runner.h requires CUDA/ROCm runtime.
@@ -53,7 +56,7 @@ inline void syncCudaGraphCaptureRanks(const ParallelismConfig& parallelism_confi
     py::gil_scoped_acquire gil;
     try {
         auto collective = py::module_::import("rtp_llm.models_py.distributed.collective_torch");
-        auto group      = collective.attr("Group").attr("DP_AND_TP");
+        auto group      = collective.attr("Group").attr("STAGE");
         collective.attr("barrier")(group);
     } catch (const py::error_already_set& e) {
         RTP_LLM_LOG_ERROR("CUDA graph capture rank sync failed at %s:\n%s", phase, e.what());
@@ -81,12 +84,17 @@ public:
                    bool                      use_spec_decoding            = false,
                    DSparkModelRole           dspark_model_role            = DSparkModelRole::NONE,
                    bool                      allow_cuda_graph             = true,
-                   bool                      track_cache_store_completion = false);
+                   bool                      track_cache_store_completion = false,
+                   bool                      enable_cache_store           = true,
+                   MtpIndexerRole            mtp_indexer_role             = MtpIndexerRole::NORMAL);
     ~PyWrappedModel();
 
-    GptModelOutputs            forward(const GptModelInputs& inputs) override;
-    GptModelOutputs            forwardMicroBatched(const GptModelInputs& inputs, bool capture_hidden_states);
-    void                       releaseBuffers() override;
+    GptModelOutputs       forward(const GptModelInputs& inputs) override;
+    PPIntermediateTensors makePPWarmUpInputTensors(const GptModelInputs& inputs, bool enable_cp) override;
+    void                  releaseBuffers() override;
+    py::object&           getPyModel() {
+        return py_model_;
+    }
     torch::Tensor              getMtpTargetHiddenStates(int64_t num_tokens) override;
     torch::Tensor              getMtpLastHiddenStates(int64_t num_tokens) override;
     bool                       hasMtpTargetHiddenBuffer() const override;
@@ -95,6 +103,13 @@ public:
     std::string                waitCacheStorePublication() override;
     HiddenStateCaptureStats    hiddenStateCaptureStats() const;
     std::optional<std::string> takeDeferredHiddenStateCaptureError() override;
+    bool                       hasSpeculativeTargetCommitHooks() const override;
+    std::string                prepareSpeculativeTargetCommit(const torch::Tensor& accept_len) override;
+    std::string                finishSpeculativeTargetCommit(bool commit) override;
+    std::string                finalizeSpeculativeTargetCommit() override;
+    std::optional<bool>        reduceSpeculativeTargetPrepareStatus(bool local_ok) override;
+    void                       loadMtpIndexerTopk(const torch::Tensor& topk) override;
+    torch::Tensor              snapshotMtpIndexerTopk(int64_t batch_size) override;
 
 private:
     friend struct test::PyWrappedModelTestPeer;
@@ -107,6 +122,7 @@ private:
 
 private:
     // Helper functions to reduce code duplication
+    GptModelOutputs                 forwardMicroBatched(const GptModelInputs& inputs, bool capture_hidden_states);
     torch_ext::PyAttentionInputs    buildPyAttentionInputs(const GptModelInputs& inputs);
     torch_ext::PyEmbeddingInputs    buildPyEmbeddingInputs(const GptModelInputs& inputs);
     torch_ext::PyMultimodalInputs   buildPyMultimodalInputs(const GptModelInputs& inputs);
@@ -127,12 +143,12 @@ private:
     bool          shouldCaptureHiddenStates(const GptModelInputs& inputs);
 
     // Methods absorbed from GptModel
+    torch::Tensor   computeLogits(const torch::Tensor& hidden);
     torch::Tensor   tpSyncEmbeddingOrLogits(const torch::Tensor& input);
     GptModelOutputs forwardPostLayers(torch::Tensor         hidden,
                                       const bool            has_context_request,
                                       const bool            need_all_logits,
                                       const torch::Tensor&  lm_output_indexes,
-                                      bool                  enable_sp,
                                       size_t                token_num,
                                       const GptModelInputs& inputs,
                                       torch::Tensor         merged_eagle3_hidden,
@@ -143,9 +159,6 @@ private:
     // CP path's skip_final_layernorm=true) and returns the small [num_lm, hidden]
     // both as hidden_states and all_hidden_states.
     GptModelOutputs forwardPostLayersLastHidden(torch::Tensor hidden, const GptModelInputs& inputs);
-    MicroBatchPlan  planMicroBatches(const GptModelInputs& inputs);
-    std::pair<std::vector<GptModelInputs>, std::vector<TokenSliceInfo>>
-                    splitInputsIntoMicroBatches(const GptModelInputs& inputs, const MicroBatchPlan& micro_batch_plan);
     void            holdInputsHostBuffers(const GptModelInputs& inputs);
     GraphBase*      selectGraphRunner(const torch_ext::PyAttentionInputs& attention_inputs) const;
     CudaGraphState& selectGraphState(const torch_ext::PyAttentionInputs& attention_inputs);
@@ -154,13 +167,18 @@ private:
     // Member variables (formerly inherited from GptModel)
     const rtp_llm::ExecProperties                   device_props_;
     const bool                                      enable_prefill_cp_;
+    const MtpIndexerRole                            mtp_indexer_role_;
     const DSparkModelRole                           dspark_model_role_;
     const bool                                      track_cache_store_completion_;
-    const rtp_llm::MlaOpsType                       mla_ops_type_;
+    const bool                                      owns_py_model_;
     const size_t                                    layer_num_;
+    const int64_t                                   pp_size_;
+    const int64_t                                   hidden_size_;
     const GptModelDescription                       description_;
     std::optional<rtp_llm::GroupedCacheLayerLayout> kv_cache_layer_layout_;
     std::shared_ptr<KVCacheManager>                 cache_manager_;  // For cache_store access
+    torch::Tensor                                   cp_mtp_last_hidden_states_;
+    bool                                            has_py_mtp_last_hidden_getter_ = false;
     torch::Tensor                                   residual_scale_fp32_;
     torch::Tensor                                   residual_scale_;
     TensorHolder                                    buffer_holder_;
@@ -179,9 +197,13 @@ private:
         GenerationPrefillCudaGraphStatus::NOT_REQUESTED};
     bool use_spec_decoding_{false};
     bool has_mtp_hidden_buffer_{false};
+    bool has_speculative_target_commit_hooks_{false};
+    bool has_speculative_target_status_reducer_{false};
     bool supports_micro_batch_{false};
     bool requires_host_context_total_kv_length_{true};
     bool enable_device_perf_{false};
+    bool synchronize_moe_forward_{false};
+    bool moe_forward_allows_graph_{true};
     bool check_nan_{false};
 
     std::unique_ptr<HiddenStateCapturePublisher> hidden_state_capture_publisher_;
@@ -211,8 +233,10 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                                       bool                      use_spec_decoding,
                                       DSparkModelRole           dspark_model_role,
                                       bool                      allow_cuda_graph,
-                                      bool                      track_cache_store_completion):
-    device_props_(buildExecProperties(params.parallelism_config, params.device_resource_config)),
+                                      bool                      track_cache_store_completion,
+                                      bool                      enable_cache_store,
+                                      MtpIndexerRole            mtp_indexer_role):
+    device_props_(buildExecProperties(params.parallelism_config)),
     // Every prefill-shaped forward of a CP-enabled model goes through the
     // standard split/gather path — including the DSpARK draft commit, whose
     // incremental-prefill geometry CP-splits like any prompt while its
@@ -221,10 +245,13 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     // run only on decode roles, where prefill CP is off (colocated CP is
     // rejected at executor construction).
     enable_prefill_cp_(device_props_.enable_prefill_cp),
+    mtp_indexer_role_(mtp_indexer_role),
     dspark_model_role_(dspark_model_role),
     track_cache_store_completion_(track_cache_store_completion),
-    mla_ops_type_(params.mla_ops_type),
+    owns_py_model_(params.owns_py_model),
     layer_num_(params.weights.layers.size()),
+    pp_size_(params.parallelism_config.pp_size),
+    hidden_size_(params.hidden_size),
     description_(params.description),
     cache_manager_(params.cache_manager),
     owns_generation_prefill_cuda_graph_(shouldCreateGenerationPrefillCudaGraph(params.hw_kernel_config,
@@ -232,36 +259,34 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                                                                                is_prefill_cuda_graph_mode,
                                                                                params.parallelism_config.role_type,
                                                                                params.sp_config.type)),
-    enable_cuda_graph_(params.hw_kernel_config.enable_cuda_graph && allow_cuda_graph),
+    enable_cuda_graph_(params.hw_kernel_config.enable_cuda_graph && allow_cuda_graph && pp_size_ == 1),
     is_prefill_cuda_graph_mode_(is_prefill_cuda_graph_mode),
     generation_prefill_cuda_graph_init_status_(owns_generation_prefill_cuda_graph_ ?
                                                    GenerationPrefillCudaGraphStatus::CAPTURE_UNAVAILABLE :
                                                    GenerationPrefillCudaGraphStatus::NOT_REQUESTED),
     use_spec_decoding_(use_spec_decoding),
-    enable_device_perf_(params.profile_debug_logging_config.enable_device_perf),
     check_nan_(params.profile_debug_logging_config.check_nan) {
 
     c10::InferenceMode inference_guard(true);
 
     const auto& generation_prefill_cuda_graph_buckets =
         params.hw_kernel_config.generation_prefill_capture_token_buckets;
+    const int generation_prefill_graph_request_capacity =
+        params.hw_kernel_config.generation_prefill_cuda_graph_max_requests;
     if (owns_generation_prefill_cuda_graph_) {
         const auto& parallelism = params.parallelism_config;
         RTP_LLM_CHECK_WITH_INFO(isSingleDeviceGenerationPrefillCudaGraphConfig(parallelism),
                                 "Generation prefill CUDA graph currently supports only single-device execution: "
-                                "world_size=%ld tp_size=%ld dp_size=%ld ep_size=%ld pp_size=%ld ffn_sp_size=%ld "
-                                "ffn_tp_size=%ld enable_sp=%d prefill_cp=%d ffn_disaggregate=%d",
+                                "world_size=%ld tp_size=%ld dp_size=%ld ep_size=%ld pp_size=%ld "
+                                "ffn_tp_size=%ld prefill_cp=%d",
                                 parallelism.world_size,
                                 parallelism.tp_size,
                                 parallelism.dp_size,
                                 parallelism.ep_size,
                                 parallelism.pp_size,
-                                parallelism.ffn_sp_size,
                                 parallelism.ffn_tp_size,
-                                static_cast<int>(parallelism.enable_sp),
                                 static_cast<int>(parallelism.prefill_cp_config.is_enabled()
-                                                 || parallelism.prefill_cp_config.is_prefill_enabled()),
-                                static_cast<int>(parallelism.ffn_disaggregate_config.enable_ffn_disaggregate));
+                                                 || parallelism.prefill_cp_config.is_prefill_enabled()));
         const auto& buckets = generation_prefill_cuda_graph_buckets;
         RTP_LLM_CHECK_WITH_INFO(!buckets.empty(), "GENERATION_PREFILL_CAPTURE_CONFIG must not be empty");
         RTP_LLM_CHECK_WITH_INFO(
@@ -269,47 +294,51 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
             "GENERATION_PREFILL_CAPTURE_CONFIG must not exceed %d buckets, got %zu",
             HWKernelConfig::kGenerationPrefillCudaGraphMaxCaptureBuckets,
             buckets.size());
-        RTP_LLM_CHECK_WITH_INFO(params.hw_kernel_config.generation_prefill_cuda_graph_max_requests > 0,
+        RTP_LLM_CHECK_WITH_INFO(generation_prefill_graph_request_capacity > 0,
                                 "GENERATION_PREFILL_CUDA_GRAPH_MAX_REQUESTS must be positive, got %d",
-                                params.hw_kernel_config.generation_prefill_cuda_graph_max_requests);
+                                generation_prefill_graph_request_capacity);
         RTP_LLM_CHECK_WITH_INFO(
-            params.hw_kernel_config.generation_prefill_cuda_graph_max_requests
-                <= HWKernelConfig::kGenerationPrefillCudaGraphMaxRequests,
+            generation_prefill_graph_request_capacity <= HWKernelConfig::kGenerationPrefillCudaGraphMaxRequests,
             "GENERATION_PREFILL_CUDA_GRAPH_MAX_REQUESTS must not exceed the backend limit %d, got %d",
             HWKernelConfig::kGenerationPrefillCudaGraphMaxRequests,
-            params.hw_kernel_config.generation_prefill_cuda_graph_max_requests);
+            generation_prefill_graph_request_capacity);
         const int64_t reachable_request_capacity = generationPrefillCudaGraphReachableRequestCapacity(
             params.runtime_config.fifo_scheduler_config.max_context_batch_size,
             params.concurrency_config.concurrency_limit);
         RTP_LLM_CHECK_WITH_INFO(
             generationPrefillCudaGraphMaxRequestsFitsCapacity(
-                params.hw_kernel_config.generation_prefill_cuda_graph_max_requests,
+                generation_prefill_graph_request_capacity,
                 params.runtime_config.fifo_scheduler_config.max_context_batch_size,
                 params.concurrency_config.concurrency_limit),
             "GENERATION_PREFILL_CUDA_GRAPH_MAX_REQUESTS=%d must not exceed the reachable context batch capacity "
             "min(MAX_CONTEXT_BATCH_SIZE=%ld, CONCURRENCY_LIMIT=%d)=%ld",
-            params.hw_kernel_config.generation_prefill_cuda_graph_max_requests,
+            generation_prefill_graph_request_capacity,
             params.runtime_config.fifo_scheduler_config.max_context_batch_size,
             params.concurrency_config.concurrency_limit,
             reachable_request_capacity);
         const auto invalid_bucket = std::find_if(buckets.begin(), buckets.end(), [&](int bucket) {
-            return bucket <= 0 || bucket > params.max_seq_len
-                   || bucket > HWKernelConfig::kGenerationPrefillCudaGraphMaxCaptureTokens;
+            // Buckets count all requests' tokens, while params.max_seq_len is
+            // still the admission bound for each real request. Divide instead
+            // of multiplying user-provided limits to keep this check overflow-safe.
+            const int64_t requests = generation_prefill_graph_request_capacity;
+            return bucket <= 0 || bucket > HWKernelConfig::kGenerationPrefillCudaGraphMaxCaptureTokens
+                   || (static_cast<int64_t>(bucket) + requests - 1) / requests > params.max_seq_len;
         });
         RTP_LLM_CHECK_WITH_INFO(invalid_bucket == buckets.end(),
                                 "Generation prefill CUDA graph buckets must be in "
-                                "[1, min(max_seq_len=%ld, limit=%d)], got %d",
+                                "[1, min(max_seq_len=%ld * max_requests=%d, limit=%d)], got %d",
                                 params.max_seq_len,
+                                generation_prefill_graph_request_capacity,
                                 HWKernelConfig::kGenerationPrefillCudaGraphMaxCaptureTokens,
                                 invalid_bucket == buckets.end() ? 0 : *invalid_bucket);
         const int64_t max_bucket = *std::max_element(buckets.begin(), buckets.end());
         RTP_LLM_CHECK_WITH_INFO(
-            params.hw_kernel_config.generation_prefill_cuda_graph_max_requests < std::numeric_limits<int>::max()
-                && generationPrefillCudaGraphPaddedTokenIndexFitsInt32(
-                    params.hw_kernel_config.generation_prefill_cuda_graph_max_requests, max_bucket),
+            generation_prefill_graph_request_capacity < std::numeric_limits<int>::max()
+                && generationPrefillCudaGraphPaddedTokenIndexFitsInt32(generation_prefill_graph_request_capacity,
+                                                                       max_bucket),
             "Generation prefill CUDA graph padded token index exceeds int32 capacity: max_requests=%d "
             "max_bucket=%ld",
-            params.hw_kernel_config.generation_prefill_cuda_graph_max_requests,
+            generation_prefill_graph_request_capacity,
             max_bucket);
     }
 
@@ -347,6 +376,9 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     if (params.kv_cache_layer_layout.has_value()) {
         // The layout carries the published per-group specs, including page geometry.
         init_resources.kv_cache.emplace(params.kv_cache_layer_layout.value());
+        if (cache_manager_ && !params.mtp_cache_config_index.has_value()) {
+            init_resources.kv_cache->setLinearReplayByTag(cache_manager_->linearReplayByTag());
+        }
     }
     init_resources.is_speculative         = (params.sp_config.type != SP_TYPE_NONE);
     init_resources.is_decode_role         = (params.parallelism_config.role_type == RoleType::DECODE);
@@ -354,14 +386,59 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
 
     py::object py_init_result;
     // Always initialize py_model_ so it can be used as fallback when CUDA graph cannot run
-    py_model_                 = py_instance;
-    supports_micro_batch_     = py::hasattr(py_model_, "forward_micro_batch");
+    py_model_ = py_instance;
+    // MtpExecutor passes use_spec_decoding only to its target wrapper. The
+    // normal and draft wrappers may share the same Python class, but must not
+    // activate target transactions.
+    if (use_spec_decoding_) {
+        const bool has_prepare_speculative_target_commit = py::hasattr(py_model_, "prepare_speculative_target_commit");
+        const bool has_finish_speculative_target_commit  = py::hasattr(py_model_, "finish_speculative_target_commit");
+        const bool has_finalize_speculative_target_commit =
+            py::hasattr(py_model_, "finalize_speculative_target_commit");
+        RTP_LLM_CHECK_WITH_INFO(has_prepare_speculative_target_commit == has_finish_speculative_target_commit
+                                    && has_prepare_speculative_target_commit == has_finalize_speculative_target_commit,
+                                "Python speculative target model must implement prepare_speculative_target_commit and "
+                                "finish_speculative_target_commit as a pair, together with "
+                                "finalize_speculative_target_commit");
+        has_speculative_target_commit_hooks_ =
+            has_prepare_speculative_target_commit
+            && (!py::hasattr(py_model_, "requires_speculative_target_commit")
+                || py_model_.attr("requires_speculative_target_commit")().cast<bool>());
+        if (has_speculative_target_commit_hooks_ && py::hasattr(py_model_, "has_speculative_target_status_reducer")) {
+            has_speculative_target_status_reducer_ =
+                py_model_.attr("has_speculative_target_status_reducer")().cast<bool>();
+            RTP_LLM_CHECK_WITH_INFO(!has_speculative_target_status_reducer_
+                                        || py::hasattr(py_model_, "reduce_speculative_target_prepare_status"),
+                                    "Python target status reducer capability requires its reduce hook");
+        }
+        if (has_speculative_target_commit_hooks_ && enable_cuda_graph_) {
+            RTP_LLM_CHECK_WITH_INFO(py::hasattr(py_model_, "on_cuda_graph_warmup")
+                                        && py::hasattr(py_model_, "on_cuda_graph_capture")
+                                        && py::hasattr(py_model_, "on_cuda_graph_replay"),
+                                    "speculative target CUDA Graph requires capture, save and replay transaction "
+                                    "hooks to preserve side-state across graph instances");
+        }
+        RTP_LLM_CHECK_WITH_INFO(!has_speculative_target_commit_hooks_ || params.parallelism_config.tp_size <= 1
+                                    || has_speculative_target_status_reducer_,
+                                "speculative target transactions require a CPU TP status reducer");
+    }
+
+    supports_micro_batch_ = py::hasattr(py_model_, "forward_micro_batch");
 #if USING_CUDA
     if (params.parallelism_config.role_type == RoleType::DECODE && params.sp_config.type == SP_TYPE_DSPARK
         && py::hasattr(py_model_, "requires_host_context_total_kv_length")) {
         requires_host_context_total_kv_length_ = py_model_.attr("requires_host_context_total_kv_length").cast<bool>();
     }
 #endif
+    synchronize_moe_forward_ =
+        params.sp_config.type == SP_TYPE_NONE && params.parallelism_config.role_type == RoleType::PDFUSION
+        && params.parallelism_config.dp_size > 1 && py::hasattr(py_model_, "prepare_moe_forward");
+    if (mtp_indexer_role_ != MtpIndexerRole::NORMAL) {
+        RTP_LLM_CHECK_WITH_INFO(enable_cuda_graph_ && dspark_model_role_ == DSparkModelRole::NONE,
+                                "MTP index sharing requires a fixed ordinary CUDA graph wrapper");
+        RTP_LLM_CHECK(py::hasattr(py_model_, "set_mtp_indexer_role"));
+        py_model_.attr("set_mtp_indexer_role")(static_cast<int>(mtp_indexer_role_));
+    }
     auto py_initialize_method = py_model_.attr("initialize");
     try {
         py_init_result = py_initialize_method(init_resources);
@@ -398,11 +475,9 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         graph_params.is_prefill_cuda_graph_mode   = is_prefill_cuda_graph_mode;
         graph_params.max_seq_len                  = params.max_seq_len;
         graph_params.hidden_size                  = params.hidden_size;
-        graph_params.hc_mult                      = params.hc_mult;
-        // Default input_hiddens row width for MTP: hc_mult * hidden_size. DSpARK
-        // consumes len(target_layer_ids) * hidden_size instead, which only the
-        // Python model knows.
-        graph_params.input_hidden_size = static_cast<size_t>(params.hidden_size) * static_cast<size_t>(params.hc_mult);
+        // Match eager MTP's hyper-connection input width.
+        graph_params.input_hidden_size =
+            static_cast<size_t>(resolveMtpInputHiddenSize(params.hidden_size, params.hc_mult));
         graph_params.input_embedding_scalar = description_.input_embedding_scalar;
         if (weights_.position_encoding) {
             graph_params.position_encoding = weights_.position_encoding->kernel.cuda();
@@ -410,27 +485,48 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         if (weights_.token_type_embedding) {
             graph_params.token_type_embedding = weights_.token_type_embedding->kernel.cuda();
         }
+        // DSpARK consumes len(target_layer_ids) * hidden_size instead, which
+        // only the Python model knows.
         if (dspark_model_role_ != DSparkModelRole::NONE) {
             auto width = py_instance.attr("cuda_graph_input_hidden_size")().cast<int64_t>();
             RTP_LLM_CHECK_WITH_INFO(width > 0, "DSpARK CUDA graph input hidden width must be positive, got %ld", width);
             graph_params.input_hidden_size = static_cast<size_t>(width);
         }
-        graph_params.model_data_type            = dtype;
-        graph_params.max_context_batch_size     = params.concurrency_config.concurrency_limit;
+        graph_params.model_data_type = dtype;
+        // The decode scheduler caps decode batches at
+        // min(concurrency_limit, max_generate_batch_size); converge the capture
+        // side to the same bound. Decode-role DSV4 models size their MoE
+        // per-rank capacity from the (smaller) override, so capturing buckets
+        // at the raw concurrency limit makes the eager probe forward exceed
+        // max_tokens_per_rank and abort engine startup.
+        graph_params.max_context_batch_size     = std::min<size_t>(
+            static_cast<size_t>(std::max(params.concurrency_config.concurrency_limit, 1)),
+            static_cast<size_t>(std::max(params.runtime_config.max_generate_batch_size, int64_t(1))));
         graph_params.prefill_capture_seq_lens   = params.hw_kernel_config.prefill_capture_seq_lens;
         graph_params.decode_capture_batch_sizes = params.hw_kernel_config.decode_capture_batch_sizes;
         if (params.kv_cache_layer_layout.has_value()) {
             RTP_LLM_CHECK_WITH_INFO(cache_manager_ != nullptr, "cache-backed CUDA graph requires a cache manager");
             graph_params.kv_cache_group_tags = params.kv_cache_layer_layout->topology().groupTags();
         }
-        // Derive combo_position_ids capture-buffer factor from the C++ rope_config:
-        // 0 = model has no combo_position_ids (no buffer allocated, capture skips it);
-        // >0 = factor (Mrope models such as qwen3-vl / qwen35-moe set rope_config.style
-        // = Mrope and rope_config.index_factor accordingly). No Python reflection — the
-        // rope style is intrinsic to the model description and already populated here.
+        if (cache_manager_ && cache_manager_->cacheConfig().linear_replay.enabled()) {
+            graph_params.linear_replay_group_count = static_cast<int>(graph_params.kv_cache_group_tags.size());
+            RTP_LLM_CHECK_WITH_INFO(graph_params.linear_replay_group_count > 0,
+                                    "LINEAR replay CUDA graph requires cache group tags");
+        }
+        // Most models transport explicit positions only for MRoPE. A model
+        // that consumes those positions with Base RoPE (Qwen4 MTP's indexer)
+        // declares the same capture-buffer factor through an explicit hook.
         graph_params.position_id_len_factor = (description_.attention_conf.rope_config.style == RopeStyle::Mrope) ?
                                                   description_.attention_conf.rope_config.index_factor :
                                                   0;
+        if (py::hasattr(py_instance, "cuda_graph_position_id_len_factor")) {
+            const int factor = py_instance.attr("cuda_graph_position_id_len_factor")().cast<int>();
+            RTP_LLM_CHECK_WITH_INFO(factor > 0 && factor == description_.attention_conf.rope_config.index_factor,
+                                    "CUDA graph position factor %d disagrees with model rope index factor %d",
+                                    factor,
+                                    description_.attention_conf.rope_config.index_factor);
+            graph_params.position_id_len_factor = factor;
+        }
 
         // clang-format off
         // Decision table for num_tokens_per_bs:
@@ -496,6 +592,9 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
             // each EP/TP rank. Synchronize immediately before capture so every
             // rank enters graph-held collectives in the same order.
             syncCudaGraphCaptureRanks(params.parallelism_config, "after_initialize_before_initCapture");
+            if (mtp_indexer_role_ != MtpIndexerRole::NORMAL) {
+                py_model_.attr("set_mtp_indexer_role")(static_cast<int>(mtp_indexer_role_));
+            }
             graph_runner_.reset(CudaGraphRunner::initializeCapture(std::move(graph_runner)));
         } catch (const py::error_already_set& e) {
             RTP_LLM_LOG_ERROR("Python model initialize failed (cuda_graph branch):\n%s", e.what());
@@ -512,17 +611,13 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                 description_, params.parallelism_config, description_.moe_runtime_config, masked_moe_backend_supported);
             const bool model_supported = params.sp_config.type == SP_TYPE_NONE
                                          && description_.data_type == DataType::TYPE_BF16
-                                         && !description_.attention_conf.use_mla && supported_moe_config
-                                         && params.device_resource_config.enable_layer_micro_batch == 0;
+                                         && !description_.attention_conf.use_mla && supported_moe_config;
             if (!model_supported) {
                 generation_prefill_cuda_graph_init_status_ =
                     !supported_moe_config && description_.ffn_conf.moe_configs.has_value() ?
                         GenerationPrefillCudaGraphStatus::MOE_CONFIG_NOT_SUPPORTED :
                         GenerationPrefillCudaGraphStatus::MODEL_NOT_SUPPORTED;
-                const char* reason = params.device_resource_config.enable_layer_micro_batch != 0 ?
-                                         "layer_micro_batch_enabled" :
-                                     !supported_moe_config ? "unsupported_moe_config" :
-                                                             "unsupported_model";
+                const char* reason = !supported_moe_config ? "unsupported_moe_config" : "unsupported_model";
                 if (!supported_moe_config && description_.ffn_conf.moe_configs.has_value()) {
                     RTP_LLM_LOG_WARNING("generation prefill CUDA graph disabled reason=%s moe_strategy=%s "
                                         "use_all_gather=%d "
@@ -552,18 +647,30 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                 generation_prefill_cuda_graph_params.is_prefill_cuda_graph_mode = true;
                 generation_prefill_cuda_graph_params.is_target_verify           = false;
                 generation_prefill_cuda_graph_params.num_tokens_per_bs          = 1;
-                generation_prefill_cuda_graph_params.prefill_capture_seq_lens   = generation_prefill_cuda_graph_buckets;
+                generation_prefill_cuda_graph_params.request_max_seq_len        = params.max_seq_len;
+                generation_prefill_cuda_graph_params.max_seq_len =
+                    std::max<int64_t>(params.max_seq_len,
+                                      *std::max_element(generation_prefill_cuda_graph_buckets.begin(),
+                                                        generation_prefill_cuda_graph_buckets.end()));
+                // Capture puts the total token bucket into the scratch slot.
+                // Real request and decode tables retain their original width.
+                generation_prefill_cuda_graph_params.kernel_block_table_width = std::max<int64_t>(
+                    params.kernel_block_table_width,
+                    CudaGraphRunner::captureKernelBlockTableWidth(params.cache_manager->cacheConfig().topology(),
+                                                                  generation_prefill_cuda_graph_params.max_seq_len,
+                                                                  /*max_reserved_step=*/0));
+                generation_prefill_cuda_graph_params.prefill_capture_seq_lens = generation_prefill_cuda_graph_buckets;
                 generation_prefill_cuda_graph_params.max_context_batch_size =
-                    static_cast<size_t>(params.hw_kernel_config.generation_prefill_cuda_graph_max_requests + 1);
+                    static_cast<size_t>(generation_prefill_graph_request_capacity + 1);
                 generation_prefill_cuda_graph_params.generation_prefill_cuda_graph_max_requests =
-                    params.hw_kernel_config.generation_prefill_cuda_graph_max_requests;
+                    generation_prefill_graph_request_capacity;
                 generation_prefill_cuda_graph_params.generation_prefill_cuda_graph_pad_token_id = 0;
                 try {
                     generation_prefill_graph_runner_.reset(CudaGraphRunner::initializeCapture(
                         std::make_unique<CudaGraphRunner>(generation_prefill_cuda_graph_params, py_instance)));
                     generation_prefill_cuda_graph_init_status_ = GenerationPrefillCudaGraphStatus::NOT_REQUESTED;
                     RTP_LLM_LOG_INFO("generation prefill CUDA graph enabled: max_requests=%d moe_strategy=%s",
-                                     params.hw_kernel_config.generation_prefill_cuda_graph_max_requests,
+                                     generation_prefill_graph_request_capacity,
                                      description_.ffn_conf.moe_configs.has_value() ?
                                          description_.moe_runtime_config.moe_strategy.c_str() :
                                          "dense");
@@ -608,15 +715,19 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         throw std::runtime_error("PyWrappedModel constructor: Python model initialization failed.");
     }
 
-    cache_store_async_writer_ =
-        std::make_shared<CacheStoreAsyncWriter>(static_cast<int>(params.parallelism_config.local_rank),
-                                                cache_manager_,
-                                                model_id_,
-                                                params.mtp_cache_config_index);
+    if (enable_cache_store) {
+        cache_store_async_writer_ =
+            std::make_shared<CacheStoreAsyncWriter>(static_cast<int>(params.parallelism_config.local_rank),
+                                                    cache_manager_,
+                                                    model_id_,
+                                                    params.mtp_cache_config_index);
+    }
 
     if (py::hasattr(py_model_, "has_mtp_hidden_buffer")) {
         has_mtp_hidden_buffer_ = py_model_.attr("has_mtp_hidden_buffer")().cast<bool>();
     }
+
+    has_py_mtp_last_hidden_getter_ = py::hasattr(py_model_, "get_mtp_last_hidden_states");
 
     // Speculative prefill CP needs every target rank to retain the complete
     // rank-local hidden sequence for the following draft prefill. The normal
@@ -624,6 +735,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     // configuration while initializing the target model if that hand-off is
     // unavailable.
     if (device_props_.enable_prefill_cp && use_spec_decoding_ && !hasMtpTargetHiddenBuffer()) {
+        RTP_LLM_LOG_ERROR("speculative prefill CP target is missing rank-local MTP hidden handoff");
         throw std::runtime_error(
             "speculative prefill CP requires the target model to provide a rank-local MTP hidden buffer");
     }
@@ -647,9 +759,6 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     }
 
     if (!params.hidden_state_capture_layer_ids.empty()) {
-        RTP_LLM_CHECK_WITH_INFO(
-            !(int(device_props_.enable_layer_micro_batch) && device_props_.enable_prefill_cp),
-            "hidden-state capture does not support context parallel combined with layer micro-batching");
         RTP_LLM_CHECK_WITH_INFO(py::hasattr(py_model_, "supports_hidden_state_capture")
                                     && py_model_.attr("supports_hidden_state_capture").cast<bool>(),
                                 "configured Python model does not support hidden-state capture");
@@ -674,16 +783,14 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                                     "hidden-state capture layer ids must be unique; duplicate id %ld",
                                     layer_id);
         }
-        if (!device_props_.ffn_as_service) {
-            hidden_state_capture_publisher_ = std::make_unique<HiddenStateCapturePublisher>(
-                static_cast<int64_t>(params.hidden_state_capture_layer_ids.size()),
-                params.hidden_size,
-                params.hidden_state_capture_dtype,
-                dataTypeToTorchType(description_.data_type),
-                params.parallelism_config.tp_rank == 0,
-                params.parallelism_config.local_rank,
-                params.metrics_reporter);
-        }
+        hidden_state_capture_publisher_ = std::make_unique<HiddenStateCapturePublisher>(
+            static_cast<int64_t>(params.hidden_state_capture_layer_ids.size()),
+            params.hidden_size,
+            params.hidden_state_capture_dtype,
+            dataTypeToTorchType(description_.data_type),
+            params.parallelism_config.tp_rank == 0,
+            params.parallelism_config.local_rank,
+            params.metrics_reporter);
     }
 
     RTP_LLM_LOG_INFO("PyWrappedModel initialized done.");

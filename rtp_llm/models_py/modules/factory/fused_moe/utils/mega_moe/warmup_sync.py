@@ -10,7 +10,11 @@ _WARMUP_ENV = "RTP_LLM_CUDA_GRAPH_WARMUP_FORWARD"
 
 
 def cuda_graph_warmup_forward_enabled() -> bool:
-    return os.environ.get(_WARMUP_ENV, "0") == "1"
+    try:
+        from rtp_llm.ops.compute_ops import cuda_graph_warmup_forward_enabled as enabled
+    except ImportError:
+        return os.environ.get(_WARMUP_ENV, "0") == "1"
+    return enabled()
 
 
 def sync_cuda_graph_warmup_ranks(
@@ -35,4 +39,4 @@ def sync_cuda_graph_warmup_ranks(
 
     from rtp_llm.models_py.distributed import collective_torch
 
-    collective_torch.barrier(collective_torch.Group.DP_AND_TP)
+    collective_torch.barrier(collective_torch.Group.STAGE)

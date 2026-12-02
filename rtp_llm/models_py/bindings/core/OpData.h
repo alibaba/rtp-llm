@@ -6,8 +6,10 @@
 #include "rtp_llm/cpp/model_utils/AttentionConfig.h"
 #include "rtp_llm/cpp/models/eplb/stats/ExpertStats.h"
 #include "rtp_llm/models_py/bindings/ParamsBase.h"
+#include "rtp_llm/models_py/bindings/LinearReplay.h"
 #include "rtp_llm/models_py/bindings/core/TensorHolder.h"
 #include <cstddef>
+#include <map>
 #include <optional>
 #include <string>
 #include <memory>
@@ -19,20 +21,33 @@
 namespace rtp_llm {
 
 enum class ParallelMode {
-    TP        = 0,
-    DP        = 1,
-    DP_AND_TP = 2,
-    FFN_TP    = 3,
-    EP        = 4,
-    EPLB      = 5,
+    TP = 0,
+    DP = 1,
+    /** Spans all ranks, including every PP stage. */
+    WORLD  = 2,
+    FFN_TP = 3,
+    EP     = 4,
+    EPLB   = 5,
+    /** Spans all TP/DP ranks in the current PP stage; aliases WORLD when pp_size is one. */
+    STAGE = 6,
+    /** Spans PP stages with the same DP/TP coordinates. */
+    PP = 7,
 };
 
 // A batch includes two parts: context batch and decoder batch.
 // context batch is request for initial word, decoder batch is request for incremental word.
 // ids and lengths are int32_t
 struct GptModelInputs {
-    torch::Tensor engram_token_windows;
-    torch::Tensor mm_features_spans;
+    // Input-owner-only snapshot captured while assembling this exact batch.
+    // Not broadcast to TP peers and never read back from CUDA for recording.
+    struct RecordedLengths {
+        std::vector<int32_t> q_tokens;
+        std::vector<int32_t> kv_tokens_before;
+    };
+    std::optional<RecordedLengths> record_lengths;
+    int64_t                        record_execution_id = 0;
+    torch::Tensor                  engram_token_windows;
+    torch::Tensor                  mm_features_spans;
     // input_lengths holds original input length for requests,
     // shape [decoder_batch_size + context_batch_size], int32
     // sequence_lengths holds current sequence length for incremental decoding requests,
@@ -45,11 +60,13 @@ struct GptModelInputs {
     torch::Tensor custom_output_indexes;
     // Kept for ModelInputsLogger/legacy micro-batch consumers; the async
     // scheduling redesign no longer populates it (stays undefined).
-    torch::Tensor lm_output_lengths;        // [total_batch_size]
-    torch::Tensor prefix_lengths;           // [context_batch_size]
+    torch::Tensor lm_output_lengths;  // [total_batch_size]
+    torch::Tensor prefix_lengths;     // [context_batch_size]
     // First token of this request's FULL cache-store write; zero on its first chunk.
+    torch::Tensor p2p_final_prefill;
     torch::Tensor cache_store_publish_start_tokens;  // [context_batch_size], optional
     torch::Tensor sequence_lengths_plus_1;  // optional CUDA mirror for target-verify linear attention
+    std::optional<LinearReplayInputs> linear_replay;
 
     torch::Tensor combo_tokens_type_ids;  // [cumulated_seq_len]
     torch::Tensor combo_position_ids;     // [cumulated_seq_len]
@@ -67,6 +84,7 @@ struct GptModelInputs {
     std::vector<std::string> kv_cache_group_tags;      // Local payload row -> group identity; not transmitted by TP.
     torch::Tensor            kv_cache_group_types;     // [group_num], int32, Convention: 0 -> LINEAR, 1 -> FULL.
     torch::Tensor            kv_cache_update_mapping;  // [block_copy_num, 3]: payload row, src/dst physical block IDs
+    torch::Tensor            kv_cache_copy_token_lengths;  // CPU int32 [copy count]; zero means full copy.
 
     std::optional<std::vector<torch::Tensor>> multimodal_features;  // all features in gathered stream stored here
     torch::Tensor text_tokens_mask;  // text part in multimodal input tokens [cumulated_seq_len]
@@ -78,6 +96,9 @@ struct GptModelInputs {
     torch::Tensor                             input_embeddings_locs;  // input embeddings index
 
     torch::Tensor request_id;             // int64, [context_batch_size]
+    torch::Tensor request_deadline_ms;    // int64, [context_batch_size], absolute deadline in milliseconds
+    // Receiver-local clock offset for P2P layer retention. The tensor remains source identity.
+    int64_t       p2p_deadline_clock_offset_ms = 0;
     torch::Tensor request_pd_separation;  // bool, [context_batch_size]
     torch::Tensor cache_keys;             // [context_batch_size]
     // Bytes/physical block/layer for a single group; zero for multiple groups.
@@ -87,7 +108,6 @@ struct GptModelInputs {
     size_t seq_size_per_block        = 0;  // tokens/base cache-key block
     size_t kernel_seq_size_per_block = 0;  // tokens/kernel page for single group; 0 for multi-group topology
     bool   pd_separation             = false;
-    bool   decode_entrance           = false;
     bool   use_opaque_kv_cache_store = false;
 
     bool need_all_logits = false;
@@ -96,10 +116,13 @@ struct GptModelInputs {
     // (true) or may gather only the last-token rows lm_head needs (false).
     bool need_all_hidden_states = false;
     bool skip_lm_head           = false;
+    // PP batch contains only middle chunks; all TP ranks follow the same sampling/draft path.
+    bool is_middle_chunk_only = false;
     bool capture_hidden_states  = false;
     bool need_moe_gating        = false;
     bool warmup                 = false;
     bool skip_run               = false;
+    bool shutdown               = false;
     bool is_fake_stream         = false;
 
     // Linear attention target verify should write draft tokens mamba states
@@ -108,6 +131,13 @@ struct GptModelInputs {
     // To select correct inference mode, we need to set this flag manually.
     bool is_target_verify = false;
 
+    /** Upstream stage activations; excluded from TP input synchronization. */
+    std::map<std::string, torch::Tensor> pp_intermediates;
+    // MTP draft model state extension after target verification. The outer
+    // input remains prefill-shaped (input_lengths + prefix_lengths), while
+    // MLA/Indexer must execute as flattened multi-token paged decode.
+    bool is_draft_extend = false;
+
     // not sync to other tp rank
     std::vector<std::string> trace_ids;
     // Logging-only full prefill sequences, including cached prefixes; aligned with request_id.
@@ -115,15 +145,24 @@ struct GptModelInputs {
     std::optional<std::vector<bool>>          request_is_multimodal;
 
 public:
+    // Metadata stays with the round; only target verification consumes it.
+    const LinearReplayInputs* targetLinearReplay() const {
+        return is_target_verify && linear_replay ? &*linear_replay : nullptr;
+    }
+
     std::string debugString(bool force = false) const;
 };
 
 struct GptModelOutputs {
     torch::Tensor logits;
+    // Same selected LM output rows as logits, independent of need_all_logits.
     torch::Tensor hidden_states;
     torch::Tensor all_hidden_states;
     torch::Tensor all_logits;
     torch::Tensor softmax_result;
+    // Request-ordered GLM-5.2 MTP indexer seed. It stays on the draft
+    // device and is carried by GenerateStream between decode cycles.
+    torch::Tensor mtp_indexer_topk;
 
     std::vector<torch::Tensor> moe_gating;
 
@@ -141,13 +180,14 @@ struct GptModelOutputs {
     torch::Tensor custom_output;
     // The dispatcher turns handler failures into per-stream execution errors.
     std::string custom_output_error;
+
+    /** Downstream activations from a non-last target stage. */
+    std::map<std::string, torch::Tensor> pp_intermediates;
 };
 
 struct CopyParams {
     const torch::Tensor& dst;
     const torch::Tensor& src;
-    bool                 overlapped = false;
-    bool                 async      = true;
 
     void check() const {
         RTP_LLM_CHECK_WITH_INFO(src.scalar_type() == dst.scalar_type(), "copy dst and src need has same type.");
@@ -181,13 +221,6 @@ struct BatchCopyParams {
     };
 
     BatchCopyBuffers copy_buffers[TYPE_SIZE];
-
-    bool overlapped = false;
-
-    BatchCopyParams& set_overlapped(bool overlapped) {
-        this->overlapped = overlapped;
-        return *this;
-    }
 
     static CopyType  get_copy_type(MemoryType dst_type, MemoryType src_type);
     BatchCopyParams& reserve(CopyType copy_type, size_t size);
@@ -338,8 +371,7 @@ struct BeamSearchOutput {
 struct BroadcastParams {
     const std::vector<torch::Tensor>& buffers;
     const int64_t                     root;
-    ParallelMode                      mode       = ParallelMode::TP;
-    bool                              overlapped = false;
+    ParallelMode                      mode = ParallelMode::TP;
 };
 
 enum class ReduceOp {
@@ -353,8 +385,7 @@ enum class ReduceOp {
 struct AllReduceParams {
     torch::Tensor  buffer;
     const ReduceOp op;
-    bool           overlapped = false;
-    ParallelMode   mode       = ParallelMode::TP;
+    ParallelMode   mode = ParallelMode::TP;
     torch::Tensor  dest;  // undefined = no separate dest
 };
 
@@ -366,8 +397,7 @@ struct AllGatherParams {
     const std::vector<torch::Tensor>& recv_buffers;
     ParallelMode                      mode = ParallelMode::TP;
     std::vector<torch::Tensor>        send_buffers;
-    bool                              inplace    = true;
-    bool                              overlapped = false;
+    bool                              inplace = true;
 };
 
 struct RejectionSamplingParams {
@@ -379,10 +409,22 @@ struct RejectionSamplingParams {
     torch::Tensor output_token_ids_d;
     torch::Tensor output_accepted_token_num_d;
     torch::Tensor do_sample_d;
-    // True when draft_probs_d is a degenerate point mass on draft_token_ids_d
-    // (in-model proposers such as DSpARK emit tokens, not per-vocab probs).
-    // The kernel then treats q(draft) == 1 instead of reading draft_probs_d.
+    /**
+     * True selects an implicit point-mass proposal distribution: q is 1 at
+     * each draft token and 0 elsewhere. The kernel does not read draft_probs_d,
+     * so that tensor may be undefined.
+     * PP uses this for greedy MTP, DSpARK handoff padding and fake streams.
+     * Normal DSpARK proposals carry sampled tokens and dense q; keep this
+     * false so verification uses the actual proposal distribution.
+     */
     bool draft_probs_point_mass = false;
+};
+
+struct RejectionSamplingLaunchConfig {
+    int batch_size;
+    int num_speculative_tokens;
+    int target_vocab_size;
+    int target_token_stride;
 };
 
 struct MappingDraft2TargetParams {

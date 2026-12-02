@@ -1,19 +1,42 @@
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <thread>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <pybind11/embed.h>
+#include <torch/extension.h>
+#include <unistd.h>
 #include "torch/all.h"
 #include "gtest/gtest.h"
+#include "rtp_llm/cpp/distribute/CpuTpBroadcaster.h"
 
+extern char** environ;
+
+// The ROCm compiler wrapper drops -fno-access-control. These existing
+// executor policy fixtures intentionally inspect protected engine/stream state.
+#define protected public
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/cache/test/TestLayoutSpec.h"
+#include "rtp_llm/cpp/observability/ExecutionRecorder.h"
+#include "rtp_llm/cpp/utils/Logger.h"
+#include "alog/Configurator.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
 #include "rtp_llm/cpp/models/logits_processor/BaseLogitsProcessor.h"
 #include "rtp_llm/cpp/models/context_parallel/ZigzagProcessor.h"
@@ -32,6 +55,7 @@
 #include "rtp_llm/cpp/engine_base/ProposeModelEngineInitParams.h"
 #include "rtp_llm/cpp/engine_base/Executor.h"
 #include "rtp_llm/cpp/normal_engine/test/MockEngine.h"
+#undef protected
 #if USING_CUDA
 #include "rtp_llm/models_py/bindings/cuda/kernels/mtp_target_verify_prepare.h"
 #include <ATen/cuda/CUDAContext.h>
@@ -39,24 +63,26 @@
 
 namespace rtp_llm {
 
+void registerExecCtxOps(pybind11::module& m);
+
 using namespace std;
 namespace spec = speculative;
 
-TEST(MtpExecutorPolicyTest, DSparkPrefillCPRequiresPrefillRole) {
+TEST(MtpExecutorPolicyTest, SpeculativePrefillCPRequiresPrefillRole) {
     PrefillCPConfig prefill_cp_config;
     prefill_cp_config.method = CPRotateMethod::ALL_GATHER;
-    EXPECT_TRUE(MtpExecutor::dsparkPrefillCPRoleIsValid(prefill_cp_config, RoleType::PREFILL));
+    EXPECT_TRUE(MtpExecutor::speculativePrefillCPRoleIsValid(prefill_cp_config, RoleType::PREFILL));
 
     PrefillCPConfig decode_cp_config;
     decode_cp_config.method = CPRotateMethod::PREFILL_CP;
     EXPECT_FALSE(decode_cp_config.is_enabled());
-    EXPECT_TRUE(MtpExecutor::dsparkPrefillCPRoleIsValid(decode_cp_config, RoleType::DECODE));
+    EXPECT_TRUE(MtpExecutor::speculativePrefillCPRoleIsValid(decode_cp_config, RoleType::DECODE));
 
     // A split-enabled decode/colocated engine would conflate the two roles:
     // its proposal block would be fed through the prefill CP splitter.
     decode_cp_config.method = CPRotateMethod::ALL_GATHER;
-    EXPECT_FALSE(MtpExecutor::dsparkPrefillCPRoleIsValid(decode_cp_config, RoleType::DECODE));
-    EXPECT_FALSE(MtpExecutor::dsparkPrefillCPRoleIsValid(decode_cp_config, RoleType::PDFUSION));
+    EXPECT_FALSE(MtpExecutor::speculativePrefillCPRoleIsValid(decode_cp_config, RoleType::DECODE));
+    EXPECT_FALSE(MtpExecutor::speculativePrefillCPRoleIsValid(decode_cp_config, RoleType::PDFUSION));
 }
 
 TEST(MtpExecutorPolicyTest, DSparkPrefillRoleDisablesDraftGraphCapture) {
@@ -68,6 +94,21 @@ TEST(MtpExecutorPolicyTest, DSparkPrefillRoleDisablesDraftGraphCapture) {
     EXPECT_TRUE(MtpExecutor::dsparkDraftGraphAllowed(/*is_dspark=*/true, RoleType::PDFUSION));
     EXPECT_TRUE(MtpExecutor::dsparkDraftGraphAllowed(/*is_dspark=*/false, RoleType::PREFILL));
     EXPECT_TRUE(MtpExecutor::dsparkDraftGraphAllowed(/*is_dspark=*/false, RoleType::DECODE));
+}
+
+TEST(MtpExecutorPolicyTest, MtpInputHiddenSizeDerivesCheckedHyperConnectionWidth) {
+    ModelConfig config;
+    config.hidden_size = 8;
+    config.hc_mult     = 4;
+    EXPECT_EQ(config.getMtpInputHiddenSize(), 32);
+
+    config.hidden_size = 0;
+    EXPECT_THROW(config.getMtpInputHiddenSize(), std::runtime_error);
+    config.hidden_size = 8;
+    config.hc_mult     = 0;
+    EXPECT_THROW(config.getMtpInputHiddenSize(), std::runtime_error);
+    config.hc_mult = std::numeric_limits<int64_t>::max();
+    EXPECT_THROW(config.getMtpInputHiddenSize(), std::runtime_error);
 }
 
 TEST(MtpExecutorPolicyTest, CpRestoreSnapshotOwnsMutableHostInput) {
@@ -140,6 +181,37 @@ TEST(MtpExecutorPolicyTest, DSparkPositionStateAdvancesByAcceptedLength) {
     EXPECT_TRUE(next_positions.is_cuda());
 }
 
+TEST(MtpExecutorPolicyTest, TorchSpecDSparkGammaFiveAndSevenAdvanceEveryAcceptedLength) {
+    for (const int32_t gamma: {5, 7}) {
+        SCOPED_TRACE(gamma);
+        constexpr int64_t batch_size      = 2;
+        constexpr int64_t position_factor = 3;
+        const int64_t     verify_width    = gamma + 1;
+        auto verify_positions = torch::arange(0,
+                                              batch_size * verify_width * position_factor,
+                                              torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+        for (int32_t accepted_draft = 0; accepted_draft <= gamma; ++accepted_draft) {
+            // accept_len includes the bonus/replacement target token, hence
+            // every accepted_draft count advances by one through gamma + 1.
+            auto accept_len = torch::tensor({accepted_draft + 1, gamma - accepted_draft + 1},
+                                            torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+            auto next = MtpExecutor::advanceDSparkPositionIds(verify_positions, accept_len, batch_size, verify_width);
+            auto expected = torch::tensor(std::vector<int32_t>{accepted_draft + 1,
+                                             accepted_draft + 2,
+                                             accepted_draft + 3,
+                                             static_cast<int32_t>(verify_width * position_factor + gamma
+                                                                  - accepted_draft + 1),
+                                             static_cast<int32_t>(verify_width * position_factor + gamma
+                                                                  - accepted_draft + 2),
+                                             static_cast<int32_t>(verify_width * position_factor + gamma
+                                                                  - accepted_draft + 3)},
+                                          torch::kInt32);
+            EXPECT_TRUE(torch::equal(next.reshape({-1}).cpu(), expected));
+            EXPECT_TRUE(next.is_cuda());
+        }
+    }
+}
+
 struct MtpExecutorTestConfig {
     size_t  max_seq_len            = 2048;
     size_t  vocab_size             = 4;
@@ -148,10 +220,13 @@ struct MtpExecutorTestConfig {
     size_t  vocab_size_override    = 0;  // 0 means use vocab_size
     int64_t mm_position_ids_style  = 0;
     int     position_id_len_factor = 1;
+    int     tp_size                = 1;
 
-    SpeculativeType sp_type              = SP_TYPE_MTP;
-    int64_t         dspark_mask_token_id = -1;
-    RoleType        role_type            = RoleType::PDFUSION;
+    SpeculativeType sp_type                   = SP_TYPE_MTP;
+    int64_t         dspark_mask_token_id      = -1;
+    RoleType        role_type                 = RoleType::PDFUSION;
+    bool            enable_batch_record       = false;
+    double          record_decode_sample_rate = 1.0;
 };
 
 template<typename T>
@@ -270,6 +345,17 @@ public:
         return output_holder.get();
     }
 
+    void loadMtpIndexerTopk(const torch::Tensor& topk) override {
+        loaded_indexer_seed_ = topk.clone();
+    }
+
+    torch::Tensor snapshotMtpIndexerTopk(int64_t batch_size) override {
+        return indexer_snapshot_.narrow(0, 0, batch_size);
+    }
+
+    torch::Tensor loaded_indexer_seed_;
+    torch::Tensor indexer_snapshot_;
+
     size_t forwardCount() const {
         return forward_count_;
     }
@@ -283,6 +369,95 @@ public:
             std::rethrow_exception(publication_exception_);
         }
         return publication_error_;
+    }
+
+    std::function<std::optional<bool>(bool)> host_status_reducer;
+    std::optional<bool>                      reduceSpeculativeTargetPrepareStatus(bool local_ok) override {
+        return host_status_reducer ? host_status_reducer(local_ok) : std::nullopt;
+    }
+
+    bool hasSpeculativeTargetCommitHooks() const override {
+        return speculative_target_commit_enabled_;
+    }
+
+    std::string prepareSpeculativeTargetCommit(const torch::Tensor& accept_len) override {
+        if (!speculative_target_commit_enabled_) {
+            return {};
+        }
+        recordEvent("prepare_target_commit");
+        prepared_accept_len_ = accept_len.cpu().contiguous();
+        if (speculative_target_prepare_throws_) {
+            throw std::runtime_error("injected prepare exception");
+        }
+        return speculative_target_prepare_error_;
+    }
+
+    std::string finishSpeculativeTargetCommit(bool commit) override {
+        if (!speculative_target_commit_enabled_) {
+            return {};
+        }
+        recordEvent(commit ? "commit_target" : "abort_target");
+        if (commit) {
+            ++speculative_target_commit_count_;
+            speculative_target_state_committed_ = true;
+            speculative_target_undo_retained_   = true;
+            if (speculative_target_commit_throws_) {
+                throw std::runtime_error("injected commit exception");
+            }
+            return {};
+        } else {
+            ++speculative_target_abort_count_;
+            speculative_target_state_committed_ = false;
+            speculative_target_undo_retained_   = false;
+            return {};
+        }
+    }
+
+    std::string finalizeSpeculativeTargetCommit() override {
+        if (!speculative_target_commit_enabled_) {
+            return {};
+        }
+        recordEvent("finalize_target");
+        ++speculative_target_finalize_count_;
+        speculative_target_undo_retained_ = false;
+        return {};
+    }
+
+    void enableSpeculativeTargetCommit(std::string prepare_error = {}) {
+        speculative_target_commit_enabled_ = true;
+        speculative_target_prepare_error_  = std::move(prepare_error);
+    }
+
+    void setSpeculativeTargetPrepareThrows(bool enabled) {
+        speculative_target_prepare_throws_ = enabled;
+    }
+
+    void setSpeculativeTargetCommitThrows(bool enabled) {
+        speculative_target_commit_throws_ = enabled;
+    }
+
+    bool speculativeTargetStateCommitted() const {
+        return speculative_target_state_committed_;
+    }
+
+    bool speculativeTargetUndoRetained() const {
+        return speculative_target_undo_retained_;
+    }
+
+    const torch::Tensor& preparedAcceptLen() const {
+        return prepared_accept_len_;
+    }
+
+    size_t speculativeTargetCommitCount() const {
+        return speculative_target_commit_count_;
+    }
+
+    size_t speculativeTargetAbortCount() const {
+        return speculative_target_abort_count_;
+    }
+
+    size_t speculativeTargetFinalizeCount() const {
+        return speculative_target_finalize_count_;
     }
 
     void setPublicationResult(std::string error) {
@@ -317,6 +492,8 @@ public:
         if (input_observer_) {
             input_observer_(inputs);
         }
+        ++prepare_attention_count_;
+        recordEvent("prepare_attention");
         if (prepare_input_holder.test_data.empty()) {
             return;
         }
@@ -378,12 +555,17 @@ public:
         return !prepare_input_holder.test_data.empty();
     }
 
+    size_t prepareAttentionCount() const {
+        return prepare_attention_count_;
+    }
+
     // Test stand-in for the shared MTP hidden buffer view (CP-local or DSpARK aux rows).
     void setMtpTargetHiddenStates(torch::Tensor rows) {
         mtp_target_hidden_rows_ = std::move(rows);
     }
 
     torch::Tensor getMtpTargetHiddenStates(int64_t num_tokens) override {
+        mtp_hidden_requests.push_back(num_tokens);
         if (!mtp_target_hidden_rows_.defined()) {
             return torch::Tensor();
         }
@@ -443,6 +625,8 @@ public:
         forward_observer_ = std::move(observer);
     }
 
+    std::vector<int64_t> mtp_hidden_requests;
+
 private:
     void recordEvent(const char* event) {
         if (event_log_) {
@@ -471,6 +655,17 @@ private:
     std::function<void(const GptModelInputs&)> input_observer_;
     std::shared_ptr<std::vector<std::string>>  event_log_;
     std::string                                event_name_;
+    size_t                                     prepare_attention_count_            = 0;
+    bool                                       speculative_target_commit_enabled_  = false;
+    bool                                       speculative_target_prepare_throws_  = false;
+    bool                                       speculative_target_commit_throws_   = false;
+    bool                                       speculative_target_state_committed_ = false;
+    bool                                       speculative_target_undo_retained_   = false;
+    std::string                                speculative_target_prepare_error_;
+    torch::Tensor                              prepared_accept_len_;
+    size_t                                     speculative_target_commit_count_   = 0;
+    size_t                                     speculative_target_abort_count_    = 0;
+    size_t                                     speculative_target_finalize_count_ = 0;
 };
 
 class FakeFastTopKSampler: public spec::FastTopKSampler {
@@ -511,12 +706,15 @@ class FakeSpeculativeSampler: public spec::SpeculativeSampler {
 public:
     FakeSpeculativeSampler(size_t propose_step): spec::SpeculativeSampler(torch::Tensor(), propose_step) {}
 
-    spec::SpeculativeSamplerOutput forward(const std::list<GenerateStreamPtr>& streams,
-                                           SamplerOutput&                      draft_sampler_output,
-                                           SamplerOutput&                      target_sampler_output) override {
+    spec::SpeculativeSamplerOutput forward(const spec::SpeculativeSamplingParams& params,
+                                           SamplerOutput&                         draft_sampler_output,
+                                           SamplerOutput&                         target_sampler_output) override {
         ++forward_count_;
+        last_params = params;
         return output_holder.get();
     }
+
+    spec::SpeculativeSamplingParams last_params;
 
     size_t forwardCount() const {
         return forward_count_;
@@ -656,8 +854,40 @@ private:
     std::vector<int32_t> observed_draft_tokens_;
 };
 
+class TestableMtpExecutor: public MtpExecutor {
+public:
+    using MtpExecutor::MtpExecutor;
+    using MtpExecutor::asyncPrepareAllowed;
+    using MtpExecutor::prepareAndCommitSpeculativeTargetState;
+    using MtpExecutor::reduceSpeculativeTargetPrepareStatus;
+    using MtpExecutor::rendezvousSpeculativeTargetPhaseStatus;
+    using MtpExecutor::rendezvousSpeculativeTargetSamplingStatus;
+    using MtpExecutor::runTargetVerifyForward;
+    using MtpExecutor::validateSpeculativeTargetExecutionPolicy;
+};
+
+TEST(MtpExecutorPolicyTest, TargetHooksDisableSpeculativeAsyncPrepare) {
+    EXPECT_TRUE(TestableMtpExecutor::asyncPrepareAllowed(/*requested=*/true, /*target_commit_hooks=*/false));
+    EXPECT_FALSE(TestableMtpExecutor::asyncPrepareAllowed(/*requested=*/true, /*target_commit_hooks=*/true));
+    EXPECT_FALSE(TestableMtpExecutor::asyncPrepareAllowed(/*requested=*/false, /*target_commit_hooks=*/false));
+    EXPECT_FALSE(TestableMtpExecutor::asyncPrepareAllowed(/*requested=*/false, /*target_commit_hooks=*/true));
+}
+
+TEST(MtpExecutorPolicyTest, TargetHooksRejectEplbBeforeForward) {
+    EXPECT_TRUE(TestableMtpExecutor::validateSpeculativeTargetExecutionPolicy(
+                    /*target_commit_hooks=*/false, /*eplb_enabled=*/true)
+                    .ok());
+    EXPECT_TRUE(TestableMtpExecutor::validateSpeculativeTargetExecutionPolicy(
+                    /*target_commit_hooks=*/true, /*eplb_enabled=*/false)
+                    .ok());
+    const auto unsupported = TestableMtpExecutor::validateSpeculativeTargetExecutionPolicy(
+        /*target_commit_hooks=*/true, /*eplb_enabled=*/true);
+    EXPECT_EQ(unsupported.code(), absl::StatusCode::kFailedPrecondition);
+    EXPECT_NE(std::string(unsupported.message()).find("do not yet support EPLB"), std::string::npos);
+}
+
 struct MtpExecutorComponents {
-    std::unique_ptr<MtpExecutor>            executor;
+    std::unique_ptr<TestableMtpExecutor>    executor;
     std::unique_ptr<FakeModel>              fake_target_model;
     std::unique_ptr<FakeModel>              fake_draft_model;
     std::unique_ptr<FakeModel>              fake_draft_prefill_model;
@@ -669,8 +899,31 @@ struct MtpExecutorComponents {
     ResourceContext                         resource_context;
 };
 
+class ScopedMtpMetricsServing {
+public:
+    ScopedMtpMetricsServing() {
+        if (const char* gate = std::getenv("RTP_LLM_STARTUP_WARMUP_HEALTH_GATE_FILE")) {
+            old_gate_ = gate;
+        }
+        ::unsetenv("RTP_LLM_STARTUP_WARMUP_HEALTH_GATE_FILE");
+        startKmonServiceStatus(nullptr);
+        setKmonServiceServing(true);
+    }
+    ~ScopedMtpMetricsServing() {
+        stopKmonServiceStatus();
+        if (old_gate_) {
+            ::setenv("RTP_LLM_STARTUP_WARMUP_HEALTH_GATE_FILE", old_gate_->c_str(), 1);
+        }
+    }
+
+private:
+    std::optional<std::string> old_gate_;
+};
+
 class MtpExecutorTest: public DeviceTestBase {
 public:
+    void runMultiBatchDecode(bool use_mtp_hidden_buffer);
+
     GenerateStreamPtr createContextStream(const ModelConfig&     model_config,
                                           const RuntimeConfig&   runtime_config,
                                           const ResourceContext& resource_context,
@@ -744,6 +997,9 @@ public:
         sp_config.type                                     = test_config.sp_type;
         sp_config.gen_num_per_cycle                        = test_config.gen_num_per_cycle;
         sp_config.sp_dspark_mask_token_id                  = test_config.dspark_mask_token_id;
+        if (test_config.sp_type == SP_TYPE_DFLASH) {
+            sp_config.sp_dspark_sample_from_anchor = false;
+        }
 
         resource_context.cache_manager =
             std::make_shared<KVCacheManager>(test::makeSimpleMhaCacheConfig(/*layer_num=*/1,
@@ -756,11 +1012,15 @@ public:
 
         EngineInitParams params = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
         // createEngineInitParams resets MM defaults; apply the requested style afterwards.
-        model_config.mm_model_config.mm_position_ids_style         = test_config.mm_position_ids_style;
-        params.model_config_.mm_model_config.mm_position_ids_style = test_config.mm_position_ids_style;
-        params.sp_config                                           = sp_config;
-        params.pd_sep_config.role_type                             = test_config.role_type;
-        params.parallelism_config.role_type                        = test_config.role_type;
+        model_config.mm_model_config.mm_position_ids_style              = test_config.mm_position_ids_style;
+        params.model_config_.mm_model_config.mm_position_ids_style      = test_config.mm_position_ids_style;
+        params.sp_config                                                = sp_config;
+        params.pd_sep_config.role_type                                  = test_config.role_type;
+        params.parallelism_config.role_type                             = test_config.role_type;
+        params.parallelism_config.tp_size                               = test_config.tp_size;
+        params.parallelism_config.world_size                            = test_config.tp_size;
+        params.profiling_debug_logging_config.enable_batch_record       = test_config.enable_batch_record;
+        params.profiling_debug_logging_config.record_decode_sample_rate = test_config.record_decode_sample_rate;
         if (test_config.vocab_size_override > 0) {
             params.model_config_.vocab_size = test_config.vocab_size_override;
         }
@@ -778,12 +1038,12 @@ public:
         test_kv_cache_config.kernel_seq_size_per_block = 2;
 
         auto configure_cache_model = [](ModelConfig& cache_model_config) {
-            cache_model_config.data_type                    = rtp_llm::TYPE_INT8;
-            cache_model_config.attn_config.kv_head_num      = 128;
-            cache_model_config.attn_config.size_per_head    = 256;
+            cache_model_config.data_type                           = rtp_llm::TYPE_INT8;
+            cache_model_config.attn_config.kv_head_num             = 128;
+            cache_model_config.attn_config.size_per_head           = 256;
             cache_model_config.attn_config.tokens_per_block        = 2;
             cache_model_config.attn_config.kernel_tokens_per_block = 2;
-            cache_model_config.attn_config.kv_cache_dtype   = KvCacheDataType::BASE;
+            cache_model_config.attn_config.kv_cache_dtype          = KvCacheDataType::BASE;
         };
         configure_cache_model(score_cache_model_config);
         configure_cache_model(propose_cache_model_config);
@@ -831,7 +1091,7 @@ public:
         cache_manager->init();
 
         // Create MtpExecutor
-        auto executor = std::make_unique<MtpExecutor>(params, propose_params, cache_manager);
+        auto executor = std::make_unique<TestableMtpExecutor>(params, propose_params, cache_manager);
 
         // Create fake models
         GptModelInitParams target_model_params(
@@ -890,32 +1150,29 @@ public:
     }
 
     void runTargetOnlyPrefillScenario(RoleType                   role_type,
-                                      bool                       enable_ffn_disaggregate,
                                       bool                       simulate_multi_dp,
                                       bool                       expect_draft_forward,
-                                      bool                       simulate_cp_mutation   = false,
-                                      std::optional<std::string> deferred_capture_error = std::nullopt,
-                                      SpeculativeType            sp_type                = SP_TYPE_MTP,
-                                      bool                       existing_stream_error  = false) {
+                                      bool                       simulate_cp_mutation    = false,
+                                      std::optional<std::string> deferred_capture_error  = std::nullopt,
+                                      SpeculativeType            sp_type                 = SP_TYPE_MTP,
+                                      bool                       existing_stream_error   = false,
+                                      bool                       enable_frontend_metrics = false) {
         MtpExecutorTestConfig test_config;
         test_config.role_type = role_type;
         test_config.sp_type   = sp_type;
         if (sp_type == SP_TYPE_DSPARK) {
             test_config.dspark_mask_token_id = 0;
         }
-        auto components                               = createMtpExecutorComponents(test_config);
-        components.executor->enable_ffn_disaggregate_ = enable_ffn_disaggregate;
+        auto components = createMtpExecutorComponents(test_config);
         if (simulate_multi_dp) {
             ASSERT_EQ(components.executor->parallelism_config_.tp_size, 1);
             components.executor->parallelism_config_.dp_size    = 2;
             components.executor->parallelism_config_.world_size = 2;
         }
-        if (simulate_cp_mutation) {
-            components.executor->parallelism_config_.prefill_cp_config.method = CPRotateMethod::ALL_GATHER;
-        }
-
         auto target_only_stream = createContextStream(
             components.model_config, components.runtime_config, components.resource_context, {0, 1, 2, 3}, 0);
+        target_only_stream->generateConfig()->frontend_metric_streaming = enable_frontend_metrics;
+        const bool expect_frontend_samples = enable_frontend_metrics && isKmonMetricReportingEnabled();
         EXPECT_TRUE(target_only_stream->generateConfig()->isPrefillOnly());
         EXPECT_TRUE(target_only_stream->generateConfig()->reuse_cache);
         EXPECT_FALSE(target_only_stream->reuseCache());
@@ -947,12 +1204,6 @@ public:
         if (deferred_capture_error.has_value()) {
             components.fake_target_model->setDeferredHiddenStateCaptureError(*deferred_capture_error);
         }
-        if (simulate_cp_mutation) {
-            components.fake_target_model->setPostForwardInputMutation(torch::tensor({0, 1}, torch::kInt32),
-                                                                      torch::tensor({2}, torch::kInt32));
-            components.fake_target_model->setMtpTargetHiddenStates(target_output.all_hidden_states.narrow(0, 0, 2));
-            EXPECT_TRUE(components.fake_target_model->hasMtpTargetHiddenBuffer());
-        }
 
         if (expect_draft_forward) {
             auto draft_input                  = GptModelInputs{};
@@ -961,8 +1212,7 @@ public:
             draft_input.input_lengths         = torch::tensor({4}, torch::kInt32);
             draft_input.prefix_lengths        = torch::tensor({0}, torch::kInt32);
             draft_input.lm_output_indexes     = torch::tensor({3}, torch::kInt32);
-            draft_input.last_hidden_states    = simulate_cp_mutation ? target_output.all_hidden_states.narrow(0, 0, 2) :
-                                                                       target_output.all_hidden_states;
+            draft_input.last_hidden_states    = target_output.all_hidden_states;
             draft_input.skip_lm_head          = true;
             draft_input.capture_hidden_states = false;
             draft_forward_model->setInputs({draft_input});
@@ -982,7 +1232,7 @@ public:
                         std::move(components.fake_sampler),
                         std::move(components.fake_draft_prefill_model));
 
-        auto status = components.executor->process({target_only_stream});
+        auto status = components.executor->process(ScheduleOutput{{target_only_stream}});
         ASSERT_TRUE(status.ok());
         if (deferred_capture_error.has_value()) {
             EXPECT_TRUE(target_only_stream->hasError());
@@ -1007,6 +1257,20 @@ public:
             ASSERT_EQ(output.value().generate_outputs.size(), 1);
             EXPECT_TRUE(output.value().generate_outputs[0].finished);
             EXPECT_EQ(output.value().generate_outputs[0].output_ids.sizes(), (torch::IntArrayRef{1, 0}));
+            if (expect_frontend_samples) {
+                EXPECT_EQ(output.value().frontend_context_token_num, 4);
+                EXPECT_EQ(output.value().frontend_context_token_num_with_cache, 4);
+                ASSERT_TRUE(output.value().frontend_context_execute_time_us.has_value());
+                EXPECT_GT(*output.value().frontend_context_execute_time_us, 0);
+                EXPECT_EQ(output.value().frontend_context_execute_time_with_cache_us,
+                          output.value().frontend_context_execute_time_us);
+                EXPECT_EQ(target_only_stream->frontendContextTokenNum(), 4);
+                EXPECT_EQ(target_only_stream->frontendContextExecuteTimeUs(),
+                          *output.value().frontend_context_execute_time_us);
+            } else {
+                EXPECT_FALSE(output.value().frontend_context_token_num.has_value());
+                EXPECT_FALSE(output.value().frontend_context_execute_time_us.has_value());
+            }
             EXPECT_FALSE(target_only_stream->hasOutput());
         }
 
@@ -1028,93 +1292,15 @@ public:
         EXPECT_EQ(target_sampler->forwardCount(), 0);
     }
 
-    void runSingleBatchPrefillScenario(bool simulate_cp_mutation, bool with_cp_hidden_buffers = true);
-    void runSingleBatchDecodeScenario(bool with_prefill_only);
-
-    void setupAlignmentModel(FakeModel*          model,
-                             vector<string>&     forward_trace,
-                             const string&       label,
-                             const vector<bool>& target_verify) {
-        model->setSkipInputCheck(true);
-        model->setExpectedTargetVerify(target_verify);
-        model->setForwardTrace(&forward_trace, label);
-        model->setOutputs(vector<GptModelOutputs>(target_verify.size()));
-    }
-
-    void runEmptyAlignmentScenario(RoleType              role_type,
-                                   SpeculativeType       sp_type,
-                                   size_t                propose_step,
-                                   bool                  is_ffn_rank,
-                                   const vector<string>& expected_trace,
-                                   const vector<size_t>& expected_counts,
-                                   const vector<bool>&   target_verify,
-                                   const vector<bool>&   draft_verify,
-                                   const vector<bool>&   commit_verify = {},
-                                   const string&         commit_label  = "") {
-        ASSERT_EQ(expected_counts.size(), 3);
-        MtpExecutorTestConfig test_config;
-        test_config.role_type         = role_type;
-        test_config.gen_num_per_cycle = propose_step;
-        test_config.sp_type           = sp_type;
-        if (sp_type == SP_TYPE_DSPARK) {
-            test_config.dspark_mask_token_id = 0;
-        }
-        auto components                               = createMtpExecutorComponents(test_config);
-        components.executor->enable_ffn_disaggregate_ = true;
-        components.executor->parallelism_config_.ffn_disaggregate_config.enable_ffn_disaggregate = true;
-        components.executor->parallelism_config_.ffn_disaggregate_config.is_ffn_rank             = is_ffn_rank;
-
-        vector<string> forward_trace;
-        auto*          target_model        = components.fake_target_model.get();
-        auto*          draft_model         = components.fake_draft_model.get();
-        auto*          draft_sampler       = components.fake_fast_topk_sampler.get();
-        auto*          speculative_sampler = components.fake_speculative_sampler.get();
-        auto*          target_sampler      = components.fake_sampler.get();
-        setupAlignmentModel(target_model, forward_trace, "target", target_verify);
-        setupAlignmentModel(
-            draft_model, forward_trace, sp_type == SP_TYPE_DSPARK ? "dspark_propose" : "draft", draft_verify);
-
-        // Exercise both commit installation paths, including the separately owned SP prefill slot.
-        std::shared_ptr<FakeModel> sp_prefill_draft_model;
-        FakeModel*                 commit_model = nullptr;
-        if (commit_label == "sp_prefill_draft") {
-            sp_prefill_draft_model = std::make_shared<FakeModel>();
-            commit_model           = sp_prefill_draft_model.get();
-        } else if (!commit_verify.empty()) {
-            commit_model = components.fake_draft_prefill_model.get();
-        }
-        if (commit_model) {
-            setupAlignmentModel(commit_model, forward_trace, commit_label, commit_verify);
-        }
-        std::unique_ptr<FakeModel> draft_prefill_model;
-        if (commit_model && !sp_prefill_draft_model) {
-            draft_prefill_model = std::move(components.fake_draft_prefill_model);
-        }
-        setupFakeModels(components.executor.get(),
-                        std::move(components.fake_target_model),
-                        std::move(components.fake_draft_model),
-                        std::move(components.fake_fast_topk_sampler),
-                        std::move(components.fake_speculative_sampler),
-                        std::move(components.fake_sampler),
-                        std::move(draft_prefill_model));
-        if (sp_prefill_draft_model) {
-            components.executor->sp_prefill_draft_model_ = sp_prefill_draft_model;
-        }
-
-        ASSERT_TRUE(components.executor->process({}).ok());
-        EXPECT_EQ(forward_trace, expected_trace);
-        EXPECT_EQ(target_model->forwardCount(), expected_counts[0]);
-        EXPECT_EQ(draft_model->forwardCount(), expected_counts[1]);
-        EXPECT_FALSE(target_model->hasPendingTargetVerify());
-        EXPECT_FALSE(draft_model->hasPendingTargetVerify());
-        if (commit_model) {
-            EXPECT_EQ(commit_model->forwardCount(), expected_counts[2]);
-            EXPECT_FALSE(commit_model->hasPendingTargetVerify());
-        }
-        EXPECT_EQ(draft_sampler->forwardCount(), 0);
-        EXPECT_EQ(speculative_sampler->forwardCount(), 0);
-        EXPECT_EQ(target_sampler->forwardCount(), 0);
-    }
+    void runSnapshotFaultScenario(const char* directory);
+    void runSingleBatchPrefillScenario(bool                         simulate_cp_mutation,
+                                       bool                         with_cp_hidden_buffers = true,
+                                       const MtpExecutorTestConfig* config_override        = nullptr,
+                                       MtpExecutorComponents*       out                    = nullptr);
+    void runSingleBatchDecodeScenario(bool                         with_prefill_only,
+                                      const MtpExecutorTestConfig* config_override   = nullptr,
+                                      int64_t*                     out_kv_len_before = nullptr);
+    void runMultiBatchDecodeScenario(int seed_mode, bool use_mtp_hidden_buffer = false);
 
     GptModelOutputs createRandomGptModelOutputs(size_t token_num, size_t vocab_size, size_t hidden_size) {
         auto output              = GptModelOutputs{};
@@ -1123,6 +1309,293 @@ public:
         return output;
     }
 };
+
+#if USING_CUDA
+TEST_F(MtpExecutorTest, LinearReplayGatherPreservesCancelledBatchRows) {
+    auto linear      = test::makeLinearSpec("linear", 16, TYPE_FP16, 1, 1);
+    auto full        = test::makeMhaSpec("full", 16, TYPE_FP16, 1, 1);
+    auto config      = test::makeSingleLayerCacheConfig(linear, CacheGroupType::LINEAR, 16);
+    config.layer_num = 2;
+    config.fromGroupedSpecs(
+        {linear, full}, {{0}, {1}}, {CacheGroupType::LINEAR, CacheGroupType::FULL}, {"linear", "full"});
+    auto draft = test::makeSingleLayerCacheConfig(full, CacheGroupType::FULL, 16);
+    config.mtp_sub_configs.push_back(config.mergeMTPModule(draft, 0, config.layer_num));
+    config.finalizeBlockNums(16, RuntimeConfig{});
+    const auto linear_group_id = static_cast<int>(config.topology().groupIdForTag("linear"));
+    config.linear_replay       = LinearReplayPlan::create({linear_group_id}, 2, 4, {1, 1}, {1, 1}, false, TYPE_FP16, 1);
+
+    MtpExecutorTestConfig test_config;
+    test_config.num_layers                    = 2;
+    test_config.gen_num_per_cycle             = 3;
+    auto  components                          = createMtpExecutorComponents(test_config, &config);
+    auto* executor                            = components.executor.get();
+    components.resource_context.cache_manager = executor->cache_manager_;
+    std::list<GenerateStreamPtr> batch;
+    for (int i = 0; i < 2; ++i) {
+        auto stream = createDecodeStream(
+            components.model_config,
+            components.runtime_config,
+            components.resource_context,
+            {0, 1},
+            {torch::tensor({2}, torch::kInt32).reshape({1, 1}), 1, torch::tensor({3}, torch::kInt32)});
+        stream->generate_status_->status = StreamState::RUNNING;
+        ASSERT_TRUE(stream->initKVBlock().ok());
+        ASSERT_TRUE(stream->streamCacheResource().incrKVBlock().ok());
+        batch.push_back(stream);
+    }
+    StreamGroups streams(batch);
+    const auto   cancelled = batch.front();
+    const auto   active    = batch.back();
+    cancelled->reportError(ErrorCode::CANCELLED, "cancel after batch rows are fixed");
+
+    std::vector<int32_t> ids;
+    for (const auto& group : config.groups()) {
+        for (const auto& stream : batch) {
+            ids.push_back(stream->streamCacheResource().kvCache().blocks(0, group.tag).at(0));
+        }
+    }
+    const auto     cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    TensorHolder   holder;
+    GptModelInputs input;
+    input.kv_cache_group_tags      = config.groupTags();
+    input.kv_cache_kernel_block_id = torch::tensor(ids, cuda_i32).reshape({2, 2, 1});
+    std::vector<GenerateStream::LinearReplayRound> rounds;
+    const auto                                     status =
+        executor->batch_stream_processor_->gatherLinearReplayInputs(streams, config, input, holder, rounds);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(rounds.size(), 2);
+    auto slots = input.linear_replay->slot_ids.cpu();
+    EXPECT_EQ(slots[0].item<int32_t>(), rounds[0].lease->slot_id);
+    EXPECT_EQ(slots[1].item<int32_t>(), rounds[1].lease->slot_id);
+    EXPECT_NE(rounds[0].lease->slot_id, rounds[1].lease->slot_id);
+    EXPECT_EQ(input.linear_replay->history_log_banks.count_nonzero().item<int64_t>(), 0);
+
+    executor->publishLinearReplayWindows(streams, *input.linear_replay, rounds, torch::ones({2}, cuda_i32));
+    EXPECT_EQ(cancelled->streamCacheResource().linear_replay_.window, nullptr);
+    ASSERT_NE(active->streamCacheResource().linear_replay_.window, nullptr);
+    EXPECT_EQ(active->streamCacheResource().linear_replay_.window->lease, rounds[1].lease);
+    EXPECT_EQ(active->streamCacheResource().linear_replay_.window->produced_log_bank, 1);
+
+    const auto                 previous_length = active->seqLength();
+    const StreamSpecUpdateInfo update{
+        torch::tensor({3}, torch::kInt32).reshape({1, 1}), 1, torch::tensor({3}, torch::kInt32)};
+    cancelled->specUpdate(update);
+    active->specUpdate(update);
+    EXPECT_EQ(cancelled->seqLength(), previous_length);
+    EXPECT_EQ(active->seqLength(), previous_length + 1);
+    EXPECT_EQ(cancelled->statusInfo().code(), ErrorCode::CANCELLED);
+}
+
+TEST_F(MtpExecutorTest, LinearReplayAsyncDispatchPreservesAcceptedWindowAndPageTable) {
+    auto linear      = test::makeLinearSpec("linear", 16, TYPE_FP16, 1, 1);
+    auto full        = test::makeMhaSpec("full", 16, TYPE_FP16, 1, 1);
+    auto config      = test::makeSingleLayerCacheConfig(linear, CacheGroupType::LINEAR, 16);
+    config.layer_num = 2;
+    config.fromGroupedSpecs(
+        {linear, full}, {{0}, {1}}, {CacheGroupType::LINEAR, CacheGroupType::FULL}, {"linear", "full"});
+    auto draft = test::makeSingleLayerCacheConfig(full, CacheGroupType::FULL, 16);
+    config.mtp_sub_configs.push_back(config.mergeMTPModule(draft, 0, config.layer_num));
+    config.finalizeBlockNums(16, RuntimeConfig{});
+    const auto linear_group_id = static_cast<int>(config.topology().groupIdForTag("linear"));
+    config.linear_replay       = LinearReplayPlan::create({linear_group_id}, 1, 4, {1, 1}, {1, 1}, false, TYPE_FP16, 1);
+
+    MtpExecutorTestConfig test_config;
+    test_config.num_layers                    = 2;
+    test_config.gen_num_per_cycle             = 3;
+    auto  components                          = createMtpExecutorComponents(test_config, &config);
+    auto* executor                            = components.executor.get();
+    components.resource_context.cache_manager = executor->cache_manager_;
+    auto stream =
+        createDecodeStream(components.model_config,
+                           components.runtime_config,
+                           components.resource_context,
+                           {0, 1},
+                           {torch::tensor({2}, torch::kInt32).reshape({1, 1}), 1, torch::tensor({3}, torch::kInt32)});
+    stream->generate_status_->status = StreamState::RUNNING;
+    stream->setIsContextStream(false);
+    stream->setContextPositionIds(torch::tensor({0, 1}, torch::kInt32));
+    ASSERT_TRUE(stream->initKVBlock().ok());
+    ASSERT_TRUE(stream->streamCacheResource().incrKVBlock().ok());
+
+    const auto           cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    std::vector<int32_t> ids;
+    for (const auto& group : config.groups()) {
+        ids.push_back(stream->streamCacheResource().kvCache().blocks(0, group.tag).at(0));
+    }
+    auto           table = torch::tensor(ids, cuda_i32).reshape({2, 1, 1});
+    StreamGroups   streams({stream});
+    TensorHolder   holder;
+    GptModelInputs input;
+    input.kv_cache_group_tags      = config.groupTags();
+    input.kv_cache_kernel_block_id = table;
+    std::vector<GenerateStream::LinearReplayRound> rounds;
+    ASSERT_TRUE(
+        executor->batch_stream_processor_->gatherLinearReplayInputs(streams, config, input, holder, rounds).ok());
+
+    spec::SpeculativeSamplerOutput accepted;
+    accepted.accept_len        = torch::tensor({3}, cuda_i32);
+    accepted.accept_tokens     = torch::tensor({1, 2, 3, 0}, cuda_i32).reshape({1, 4});
+    accepted.accept_len_cpu    = accepted.accept_len.to(torch::kCPU, true);
+    accepted.accept_tokens_cpu = accepted.accept_tokens.to(torch::kCPU, true);
+    accepted.transfer_done_event->record(cuda_graph::graphGetCurrentStream());
+    MergedOutput draft_output;
+    draft_output.sampler_output.token_ids       = torch::tensor({3}, cuda_i32).reshape({1, 1});
+    draft_output.sampler_output.all_probs       = torch::ones({1, 4}, table.options().dtype(torch::kFloat32));
+    draft_output.model_output.all_hidden_states = torch::zeros({4, 2}, draft_output.sampler_output.all_probs.options());
+    auto ready                                  = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+    ready->record(cuda_graph::graphGetCurrentStream());
+    const auto  verify_positions = torch::arange(2, 6, cuda_i32);
+    const char* stream_async     = std::getenv("RTP_LLM_STREAM_ASYNC");
+    if (stream_async && std::string(stream_async) == "1") {
+        ASSERT_TRUE(executor->useStreamAsync());
+        ASSERT_TRUE(executor
+                        ->dispatchDecodeOutput(streams,
+                                               {stream},
+                                               accepted,
+                                               verify_positions,
+                                               table,
+                                               table,
+                                               draft_output.model_output,
+                                               draft_output.sampler_output,
+                                               input.linear_replay,
+                                               rounds,
+                                               ready,
+                                               ready,
+                                               nullptr,
+                                               {})
+                        .ok());
+    } else {
+        ASSERT_TRUE(executor
+                        ->dispatchDecodeAsync(streams,
+                                              accepted,
+                                              verify_positions,
+                                              table,
+                                              table,
+                                              draft_output,
+                                              input.linear_replay,
+                                              rounds,
+                                              ready,
+                                              ready,
+                                              {})
+                        .ok());
+    }
+
+    EXPECT_FALSE(stream->getNextPositionIdsGpu().defined());
+    auto next_round = stream->prepareLinearReplayRound();
+    ASSERT_TRUE(next_round.ok());
+    ASSERT_NE(next_round->previous_window, nullptr);
+    EXPECT_NE(next_round->previous_window->accept_len_gpu.data_ptr(), accepted.accept_len.data_ptr());
+    EXPECT_EQ(next_round->historyLogBank(), 1);
+    const char* async_prepare = std::getenv("RTP_LLM_MTP_ASYNC_PREPARE");
+    EXPECT_EQ(executor->useAsyncPrepare(), async_prepare != nullptr && std::string(async_prepare) == "1");
+    if (executor->useAsyncPrepare()) {
+        auto prepare_input               = input;
+        prepare_input.combo_tokens       = torch::zeros({1}, cuda_i32);
+        prepare_input.input_lengths      = torch::ones({1}, cuda_i32);
+        prepare_input.prefix_lengths     = torch::full({1}, 2, cuda_i32);
+        prepare_input.sequence_lengths   = torch::full({1}, 3, cuda_i32);
+        prepare_input.combo_position_ids = torch::full({1}, 7, cuda_i32);
+        const auto expected_replay       = *input.linear_replay;
+        bool       saw_prepare           = false;
+        auto*      target_model          = components.fake_target_model.get();
+        components.fake_target_model->setInputObserver([&](const GptModelInputs& prepared) {
+            saw_prepare = true;
+            EXPECT_TRUE(prepared.is_target_verify);
+            ASSERT_TRUE(prepared.linear_replay.has_value());
+            const auto expected = expected_replay.tensors();
+            const auto actual   = prepared.linear_replay->tensors();
+            for (size_t i = 0; i < expected.size(); ++i)
+                EXPECT_EQ(actual[i]->data_ptr(), expected[i]->data_ptr());
+            EXPECT_EQ(prepared.kv_cache_kernel_block_id.data_ptr(), table.data_ptr());
+            EXPECT_EQ(prepared.combo_tokens.numel(), 4);
+        });
+        executor->setTargetModel(std::move(components.fake_target_model));
+        executor->launchTargetVerifyPrepareAsync(prepare_input, 1);
+        prepare_input.linear_replay.reset();
+        executor->target_verify_prepare_runner_.sync(cuda_graph::graphGetCurrentStream());
+        EXPECT_TRUE(saw_prepare);
+        EXPECT_EQ(prepare_input.combo_position_ids.item<int32_t>(), 7);
+        target_model->setInputObserver({});
+    }
+    executor->spec_bookkeeping_runner_.sync(cuda_graph::graphGetCurrentStream());
+    EXPECT_EQ(stream->seqLength(), 6);
+
+    // Simulate the sampler and verify buffers being reused in the next round.
+    accepted.accept_len.fill_(1);
+    input.linear_replay->anchor_processed_lengths.fill_(99);
+    input.linear_replay->active_block_ids.fill_(-1);
+    GptModelInputs next_input;
+    next_input.kv_cache_group_tags      = input.kv_cache_group_tags;
+    next_input.kv_cache_kernel_block_id = table;
+    std::vector<GenerateStream::LinearReplayRound> next_rounds;
+    ASSERT_TRUE(
+        executor->batch_stream_processor_->gatherLinearReplayInputs(streams, config, next_input, holder, next_rounds)
+            .ok());
+    EXPECT_EQ(next_input.linear_replay->prev_accept_lengths.cpu().item<int32_t>(), 3);
+    EXPECT_EQ(next_input.linear_replay->history_log_banks.cpu().item<int32_t>(), 1);
+    EXPECT_EQ(next_input.linear_replay->anchor_processed_lengths.cpu().item<int32_t>(), 5);
+    EXPECT_EQ(next_input.linear_replay->state_read_block_ids.cpu()[linear_group_id][0].item<int32_t>(),
+              ids.at(linear_group_id));
+
+    if (executor->useDeviceInput()) {
+        const auto state = stream->getMtpAsyncDeviceState();
+        ASSERT_TRUE(GenerateStream::hasMtpCacheSnapshot(state));
+        EXPECT_TRUE(torch::equal(state.next_kv_cache_block_id_gpu.cpu(), table.cpu()));
+        EXPECT_TRUE(torch::equal(state.next_kv_cache_kernel_block_id_gpu.cpu(), table.cpu()));
+    }
+}
+
+TEST_F(MtpExecutorTest, LinearReplayTargetAnchorUsesDeviceStateOrHostFallback) {
+    for (const bool has_device_state : {true, false}) {
+        SCOPED_TRACE(has_device_state);
+        MtpExecutorTestConfig config;
+        config.gen_num_per_cycle = 2;
+        auto  components         = createMtpExecutorComponents(config);
+        auto* executor           = components.executor.get();
+        if (!executor->useAsyncPrepare() || (!executor->useStreamAsync() && !executor->useAsyncDeviceState())) {
+            GTEST_SKIP() << "Run with the mtp_linear_replay_async_test environment";
+        }
+        const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+        auto       stream   = createContextStream(
+            components.model_config, components.runtime_config, components.resource_context, {0, 1});
+        auto sp_output    = std::make_shared<SpeculativeExecutorStreamOutput>();
+        sp_output->tokens = torch::tensor({has_device_state ? 99 : 37, 1}, torch::kInt32).reshape({1, 2});
+        stream->setSPOutputBuffer(sp_output);
+        if (has_device_state) {
+            GenerateStream::MtpAsyncDeviceState state;
+            state.accept_tokens_gpu = torch::tensor({11, 37, 41}, cuda_i32).reshape({1, 3});
+            state.accept_len_gpu    = torch::tensor({2}, cuda_i32);
+            stream->setMtpAsyncDeviceState(state);
+        }
+
+        GptModelInputs input;
+        input.combo_tokens      = torch::ones({1}, cuda_i32);
+        input.input_lengths     = torch::ones({1}, cuda_i32);
+        input.sequence_lengths  = torch::full({1}, 3, cuda_i32);
+        input.lm_output_indexes = torch::zeros({1}, cuda_i32);
+        executor->setTargetModel(std::move(components.fake_target_model));
+
+        auto output = createRandomGptModelOutputs(1, 4, 2);
+        components.fake_draft_model->setSkipInputCheck(true);
+        components.fake_draft_model->setOutputs({output});
+        spec::FastTopKSamplerOutput sampled;
+        sampled.token_ids = torch::tensor({2}, cuda_i32).reshape({1, 1});
+        sampled.all_probs = torch::ones({1, 4}, cuda_i32.dtype(torch::kFloat32));
+        components.fake_fast_topk_sampler->setInputs({output.logits});
+        components.fake_fast_topk_sampler->setOutputs({sampled});
+        executor->setDraftModel(std::move(components.fake_draft_model));
+        executor->setFastTopKSampler(std::move(components.fake_fast_topk_sampler));
+
+        executor->launchTargetVerifyPrepareAsync(input, 1);
+        std::vector<torch::Tensor> probabilities;
+        torch::Tensor              tokens;
+        int64_t                    forward_us = 0;
+        executor->draftModelDecode(input, StreamGroups({stream}), probabilities, tokens, forward_us);
+        EXPECT_EQ(toVec<int32_t>(input.combo_tokens), (std::vector<int32_t>{37, 1, 2}));
+        executor->target_verify_prepare_runner_.sync(cuda_graph::graphGetCurrentStream());
+    }
+}
+#endif
 
 class MtpCacheStrideTest: public MtpExecutorTest, public ::testing::WithParamInterface<int> {};
 
@@ -1135,9 +1608,9 @@ TEST_P(MtpCacheStrideTest, ForwardAndPrepareUseSingleGroupStrideOnly) {
         if (with_linear) {
             config.layer_num = single_layer ? 1 : 2;
             config.fromGroupedSpecs({test::makeLinearSpec("linear", 4, TYPE_FP16, 1, 1), full},
-                                    {{0}, {single_layer ? 0 : 1}},
-                                    {CacheGroupType::LINEAR, CacheGroupType::FULL},
-                                    {"linear", "full"});
+                                               {{0}, {single_layer ? 0 : 1}},
+                                               {CacheGroupType::LINEAR, CacheGroupType::FULL},
+                                               {"linear", "full"});
         }
         auto groups = config.topology().groups();
         for (auto& group : groups) {
@@ -1172,6 +1645,9 @@ TEST_P(MtpCacheStrideTest, ForwardAndPrepareUseSingleGroupStrideOnly) {
     });
     components.fake_draft_prefill_model->setInputObserver([&](const GptModelInputs& inputs) {
         saw_draft_prepare = true;
+        EXPECT_TRUE(inputs.is_draft_extend);
+        EXPECT_FALSE(inputs.is_target_verify);
+        EXPECT_FALSE(inputs.linear_replay.has_value());
         EXPECT_EQ(inputs.kv_block_stride_bytes, draft_stride);
         EXPECT_EQ(inputs.kv_scale_stride_bytes, draft_scale);
     });
@@ -1214,15 +1690,246 @@ TEST_P(MtpCacheStrideTest, ForwardAndPrepareUseSingleGroupStrideOnly) {
     input.kv_scale_stride_bytes = 777;
     // A non-root proposal forwards inputs without entering root-only sampling.
     executor->tp_rank_ = 1;
-    StreamGroups                              streams(std::list<GenerateStreamPtr>{});
-    MtpBatchStreamProcessor::DSparkRoundState round;
-    SamplerOutput                             output;
-    int64_t                                   forward_us = 0;
+    StreamGroups          streams(std::list<GenerateStreamPtr>{});
+    mtp::DSparkRoundState round;
+    SamplerOutput         output;
+    int64_t               forward_us = 0;
     executor->runDSparkProposal(input, streams, round, output, forward_us);
     EXPECT_TRUE(saw_proposal);
 }
 
 INSTANTIATE_TEST_SUITE_P(CacheTopology, MtpCacheStrideTest, ::testing::Values(0, 1, 2));
+
+TEST_F(MtpExecutorTest, MixedCacheSnapshotsPrepareTokensLengthsAndPositionsWithoutWaiting) {
+    const char* previous = std::getenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE");
+    struct EnvGuard {
+        std::optional<std::string> previous;
+        ~EnvGuard() {
+            if (previous)
+                setenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE", previous->c_str(), 1);
+            else
+                unsetenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE");
+        }
+    } env_guard{previous ? std::optional<std::string>(previous) : std::nullopt};
+    setenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE", "1", 1);
+    for (int width : {1, 3}) {
+        SCOPED_TRACE(width);
+        MtpExecutorTestConfig config;
+        config.gen_num_per_cycle = width;
+        auto components          = createMtpExecutorComponents(config);
+        auto initial             = StreamSpecUpdateInfo{torch::tensor({{3}}, torch::kInt32),
+                                            1,
+                                            torch::tensor({2}, torch::kInt32),
+                                            torch::ones({1, 2}),
+                                            torch::ones({1, 4})};
+        auto steady              = createDecodeStream(
+            components.model_config, components.runtime_config, components.resource_context, {0, 1, 2}, initial);
+        auto fresh = createDecodeStream(
+            components.model_config, components.runtime_config, components.resource_context, {1, 2}, initial);
+        const auto&                         cache = components.executor->cache_manager_->cacheConfig();
+        GenerateStream::MtpAsyncDeviceState state;
+        state.next_kv_cache_block_id_gpu =
+            torch::ones({cache.groupNums(), 1, 2}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+        state.next_kv_cache_kernel_block_id_gpu = state.next_kv_cache_block_id_gpu.clone();
+        state.accept_tokens_gpu                 = torch::tensor({{1, 3}}, torch::kInt32).cuda();
+        state.accept_len_gpu                    = torch::tensor({2}, torch::kInt32).cuda();
+        state.next_seq_len_gpu                  = torch::tensor({6}, torch::kInt32).cuda();
+        state.propose_tokens_gpu                = torch::tensor({{1}}, torch::kInt32).cuda();
+        state.last_hidden_states_gpu            = torch::ones({1, 2}).cuda();
+        steady->setMtpAsyncDeviceState(std::move(state));
+        steady->incPendingAsyncBookkeeping();
+        struct PendingGuard {
+            GenerateStreamPtr stream;
+            ~PendingGuard() {
+                stream->decPendingAsyncBookkeepingAndMaybeRelease();
+            }
+        } pending{steady};
+        auto model_config                    = components.model_config;
+        model_config.has_positional_encoding = true;
+        SpeculativeExecutionConfig speculative;
+        speculative.gen_num_per_cycle = width;
+        MtpBatchStreamProcessor processor(
+            model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache, speculative, false);
+        TensorHolder holder;
+        // There is no worker to finish this counter: an added fallback wait
+        // would deadlock instead of consuming the immutable snapshot.
+        components.executor->waitPreviousBookkeepingBeforeStreamPreparation({steady, fresh});
+        ASSERT_TRUE(steady->hasPendingAsyncBookkeeping());
+        ASSERT_TRUE(steady->hasMtpCacheSnapshot());
+        auto input = processor.gatherDecodeModelInput(StreamGroups({steady, fresh}), holder);
+        ASSERT_TRUE(input.ok());
+        if (width == 1) {
+            processor.prepareOneStepSpecDecodeModelInput(StreamGroups({steady, fresh}), *input, holder);
+            EXPECT_EQ((std::vector<int>{3, 1, 3, 2}), toVec<int>(input->combo_tokens));
+            EXPECT_EQ((std::vector<int>{5, 6, 2, 3}), toVec<int>(input->combo_position_ids));
+        } else {
+            processor.prepareDecodeDraftModelInput(StreamGroups({steady, fresh}), *input, holder);
+            EXPECT_EQ((std::vector<int>{1, 2}), toVec<int>(input->combo_tokens));
+            EXPECT_EQ((std::vector<int>{5, 2}), toVec<int>(input->combo_position_ids));
+        }
+        EXPECT_EQ((std::vector<int>{5, 2}), toVec<int>(input->prefix_lengths));
+        EXPECT_TRUE(steady->hasPendingAsyncBookkeeping());
+        fresh->incPendingAsyncBookkeeping();
+        EXPECT_THROW(processor.expandTargetVerifyPositionIds(StreamGroups({fresh}), *input), std::runtime_error);
+        fresh->decPendingAsyncBookkeepingAndMaybeRelease();
+    }
+}
+
+TEST_F(MtpExecutorTest, testMtpConstructorRejectsMissingProposal) {
+    EngineInitParams params;
+    params.model_id                    = 0;
+    params.sp_config.gen_num_per_cycle = 3;
+    std::unique_ptr<ProposeModelEngineInitParams> proposal;
+
+    for (const auto role : {RoleType::PREFILL, RoleType::DECODE, RoleType::PDFUSION}) {
+        params.parallelism_config.role_type = role;
+        params.pd_sep_config.role_type      = role;
+        for (const auto type : {SP_TYPE_MTP, SP_TYPE_EAGLE, SP_TYPE_DSPARK}) {
+            params.sp_config.type = type;
+            for (const bool warm_up : {false, true}) {
+                SCOPED_TRACE(::testing::Message() << "role=" << static_cast<int>(role)
+                                                  << " type=" << static_cast<int>(type) << " warm_up=" << warm_up);
+                try {
+                    MtpExecutor executor(params, proposal, nullptr, 1, warm_up);
+                    FAIL() << "MtpExecutor without a proposer must fail construction";
+                } catch (const std::exception& error) {
+                    EXPECT_NE(std::string(error.what()).find("MtpExecutor requires local proposal parameters"),
+                              std::string::npos)
+                        << error.what();
+                }
+            }
+        }
+    }
+}
+
+// The recorder singleton is process-wide: constructing an MtpExecutor without
+// enable_batch_record first would leave it Disabled for the whole binary, so
+// this runs as a death test to own a fresh process (RecordingEngineTest pattern).
+TEST_F(MtpExecutorTest, CtorPublishesSpMetadata) {
+    ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+    ASSERT_EXIT(
+        {
+            char directory[] = "/tmp/rtp-mtp-record-ctor-XXXXXX";
+            ASSERT_NE(mkdtemp(directory), nullptr);
+            setenv("LOG_PATH", directory, 1);
+            MtpExecutorTestConfig test_config;
+            test_config.enable_batch_record = true;
+            test_config.gen_num_per_cycle   = 2;
+            auto components                 = createMtpExecutorComponents(test_config);
+            ExecutionRecorder::instance().close();
+            bool        manifest_found = false;
+            std::string manifest;
+            for (const auto& entry : std::filesystem::directory_iterator(std::string(directory) + "/batch_record")) {
+                if (entry.path().filename().string().rfind("owner-", 0) == 0) {
+                    std::ifstream in(entry.path() / "manifest.json");
+                    std::string   content((std::istreambuf_iterator<char>(in)), {});
+                    if (content.find("\"scope\":\"mtp_executor\"") != std::string::npos) {
+                        manifest_found = true;
+                        manifest       = content;
+                    }
+                }
+            }
+            ASSERT_TRUE(manifest_found) << "no mtp_executor manifest under " << directory;
+            for (const auto* field : {"cache_block_tokens", "cache_groups", "cache_config"}) {
+                EXPECT_NE(manifest.find(std::string("\"") + field + "\":"), std::string::npos) << manifest;
+            }
+            EXPECT_NE(manifest.find("\"sp_type\":\"mtp\""), std::string::npos) << manifest;
+            EXPECT_NE(manifest.find("\"propose_step\":2"), std::string::npos) << manifest;
+            EXPECT_NE(manifest.find("\"is_dspark\":false"), std::string::npos) << manifest;
+            EXPECT_NE(manifest.find("\"decode_filter_policy\":\"sp_verify_step_sampling\""), std::string::npos)
+                << manifest;
+            _exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
+}
+
+// Snapshot-anomaly containment: a gather path that skips the CPU length
+// snapshot must fail the recording only (warning + dropped record), never the
+// serving step — mirroring NormalExecutor's try/catch contract. Runs as a
+// death test for process-wide singleton isolation.
+class SnapshotFaultProcessor: public MtpBatchStreamProcessor {
+public:
+    using MtpBatchStreamProcessor::MtpBatchStreamProcessor;
+    absl::StatusOr<GptModelInputs>
+    gatherModelInput(const StreamGroups& stream_groups, TensorHolder& host_holder, bool record_lengths) const override {
+        (void)record_lengths;  // Drop the flag: simulate a snapshot-less gather.
+        return NormalBatchStreamProcessor::gatherModelInput(stream_groups, host_holder, false);
+    }
+};
+
+void MtpExecutorTest::runSnapshotFaultScenario(const char* directory) {
+    setenv("LOG_PATH", directory, 1);
+    MtpExecutorTestConfig test_config;
+    test_config.enable_batch_record = true;
+    auto components                 = createMtpExecutorComponents(test_config);
+    // Minimal single-request prefill data, mirroring the batch scenario.
+    GenerateStreamPtr stream = createContextStream(
+        components.model_config, components.runtime_config, components.resource_context, {0, 1, 2, 3});
+    auto target_input              = GptModelInputs{};
+    auto target_output             = GptModelOutputs{};
+    target_input.combo_tokens      = torch::tensor({0, 1, 2, 3}, torch::kInt32);
+    target_input.input_lengths     = torch::tensor({4}, torch::kInt32);
+    target_input.prefix_lengths    = torch::tensor({0}, torch::kInt32);
+    target_input.lm_output_indexes = torch::tensor({3}, torch::kInt32);
+    target_output.logits           = torch::tensor({0.1f, 0.2f, 0.3f, 0.4f}).reshape({1, 4});
+    target_output.all_hidden_states =
+        torch::tensor({0.01f, 0.02f, 0.03f, 0.04f, 0.05f, 0.06f, 0.07f, 0.08f}).reshape({4, 2});
+    components.fake_target_model->setInputs({target_input});
+    components.fake_target_model->setOutputs({target_output});
+    auto draft_input               = GptModelInputs{};
+    auto draft_output              = GptModelOutputs{};
+    draft_input.combo_tokens       = torch::tensor({1, 2, 3, 1}, torch::kInt32);
+    draft_input.input_lengths      = torch::tensor({4}, torch::kInt32);
+    draft_input.prefix_lengths     = torch::tensor({0}, torch::kInt32);
+    draft_input.lm_output_indexes  = torch::tensor({3}, torch::kInt32);
+    draft_input.last_hidden_states = target_output.all_hidden_states;
+    draft_output.logits            = torch::tensor({0.5f, 0.6f, 0.7f, 0.8f}).reshape({1, 4});
+    draft_output.all_hidden_states =
+        torch::tensor({0.11f, 0.12f, 0.13f, 0.14f, 0.15f, 0.16f, 0.17f, 0.18f}).reshape({4, 2});
+    components.fake_draft_model->setInputs({draft_input});
+    components.fake_draft_model->setOutputs({draft_output});
+    auto sampler_input  = SamplerInputs{target_output.logits};
+    auto sampler_output = SamplerOutput{torch::tensor({1}, torch::kInt32).reshape({1, 1})};
+    components.fake_sampler->setInputs({sampler_input});
+    components.fake_sampler->setOutputs({sampler_output});
+    const auto topk_probs = torch::tensor({0.0f, 0.0f, 1.0f, 0.0f}).reshape({1, 4});
+    const auto topk_ids   = torch::tensor({2}, torch::kInt32).reshape({1, 1});
+    const auto fast_topk  = spec::FastTopKSamplerOutput{topk_probs, topk_ids};
+    components.fake_fast_topk_sampler->setInputs({draft_output.logits});
+    components.fake_fast_topk_sampler->setOutputs({fast_topk});
+    setupFakeModels(components.executor.get(),
+                    std::move(components.fake_target_model),
+                    std::move(components.fake_draft_model),
+                    std::move(components.fake_fast_topk_sampler),
+                    std::move(components.fake_speculative_sampler),
+                    std::move(components.fake_sampler));
+    components.executor->setBatchProcessor(
+        std::make_unique<SnapshotFaultProcessor>(components.model_config,
+                                                 PDSepConfig{},
+                                                 ProfilingDebugLoggingConfig{},
+                                                 components.resource_context.cache_manager->cacheConfig(),
+                                                 SpeculativeExecutionConfig{},
+                                                 false));
+    bool step_ok = false;
+    try {
+        const auto status = components.executor->process(ScheduleOutput{{stream}});
+        step_ok           = status.ok() && !stream->hasError();
+    } catch (...) {}
+    ExecutionRecorder::instance().close();
+    if (!step_ok) {
+        fprintf(stderr, "snapshot fault must not fail the serving step\n");
+        _exit(1);
+    }
+    _exit(0);
+}
+
+TEST_F(MtpExecutorTest, SnapshotFaultDoesNotFailServingStep) {
+    ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+    char directory[]                        = "/tmp/rtp-mtp-record-fault-XXXXXX";
+    ASSERT_NE(mkdtemp(directory), nullptr);
+    ASSERT_EXIT(runSnapshotFaultScenario(directory), ::testing::ExitedWithCode(0), "");
+}
 
 TEST_F(MtpExecutorTest, testMtpConstructorRejectsZeroProposalWidth) {
     MtpExecutorTestConfig test_config;
@@ -1237,13 +1944,25 @@ TEST_F(MtpExecutorTest, testMtpConstructorRejectsZeroProposalWidth) {
     }
 }
 
-void MtpExecutorTest::runSingleBatchPrefillScenario(bool simulate_cp_mutation, bool with_cp_hidden_buffers) {
+void MtpExecutorTest::runSingleBatchPrefillScenario(bool                         simulate_cp_mutation,
+                                                    bool                         with_cp_hidden_buffers,
+                                                    const MtpExecutorTestConfig* config_override,
+                                                    MtpExecutorComponents*       out) {
     MtpExecutorTestConfig test_config;
+    if (config_override) {
+        test_config = *config_override;
+    }
     test_config.gen_num_per_cycle = 4;
     auto components               = createMtpExecutorComponents(test_config);
     if (simulate_cp_mutation) {
         components.executor->parallelism_config_.prefill_cp_config.method = CPRotateMethod::ALL_GATHER;
     }
+    int profile_starts   = 0;
+    int profile_finishes = 0;
+    components.executor->setModelForwardCallbacks([&]() { ++profile_starts; }, [&]() { ++profile_finishes; });
+    ASSERT_TRUE(components.executor->process({}).ok());
+    EXPECT_EQ(profile_starts, 0);
+    EXPECT_EQ(profile_finishes, 0);
 
     size_t batch_size = 1;
 
@@ -1292,6 +2011,13 @@ void MtpExecutorTest::runSingleBatchPrefillScenario(bool simulate_cp_mutation, b
         EXPECT_EQ(draft_input.last_hidden_states.size(0), 2);
         EXPECT_EQ(draft_output.all_hidden_states.size(0), 2);
     }
+    if (!simulate_cp_mutation) {
+        // Draft prefill uses the output's own row count. The public MTP hidden
+        // tensor must replace the ordinary hidden states without requiring an
+        // explicit row count from the caller.
+        draft_output.mtp_target_hidden_states =
+            torch::tensor({0.21f, 0.22f, 0.23f, 0.24f, 0.25f, 0.26f, 0.27f, 0.28f}).reshape({4, 2});
+    }
 
     components.fake_draft_model->setInputs({draft_input});
     components.fake_draft_model->setOutputs({draft_output});
@@ -1326,24 +2052,35 @@ void MtpExecutorTest::runSingleBatchPrefillScenario(bool simulate_cp_mutation, b
     if (simulate_cp_mutation && !with_cp_hidden_buffers) {
         EXPECT_FALSE(target_model->hasMtpTargetHiddenBuffer());
         try {
-            (void)components.executor->process({stream1});
+            (void)components.executor->process(ScheduleOutput{{stream1}});
             FAIL() << "expected CP prefill to reject a missing draft last-hidden buffer";
         } catch (const std::exception& error) {
             EXPECT_NE(std::string(error.what()).find("CP MTP draft last-hidden buffer must contain per-request rows"),
                       std::string::npos);
         }
+        if (out) {
+            *out = std::move(components);
+        }
         return;
     }
 
     // Verify executor was created successfully
-    auto status = components.executor->process({stream1});
+    auto status = components.executor->process(ScheduleOutput{{stream1}});
     ASSERT_TRUE(status.ok());
     if (simulate_cp_mutation) {
         EXPECT_FALSE(stream1->hasError());
     }
+    // PDFUSION runs prefill followed by an idle decode phase here: count one
+    // real work step, with balanced callbacks, rather than both phases.
+    EXPECT_EQ(profile_starts, 1);
+    EXPECT_EQ(profile_finishes, 1);
 
     // check stream result
-    checkOutput(stream1, {0, 1, 2, 3, 1}, {1, 2}, {0.0, 0.0, 1.0, 0.0}, {0.17, 0.18});
+    checkOutput(stream1,
+                {0, 1, 2, 3, 1},
+                {1, 2},
+                {0.0, 0.0, 1.0, 0.0},
+                simulate_cp_mutation ? std::vector<float>{0.17, 0.18} : std::vector<float>{0.27, 0.28});
     if (simulate_cp_mutation) {
         EXPECT_EQ(target_model->forwardCount(), 1);
         EXPECT_EQ(draft_model->forwardCount(), 1);
@@ -1351,10 +2088,500 @@ void MtpExecutorTest::runSingleBatchPrefillScenario(bool simulate_cp_mutation, b
         EXPECT_EQ(speculative_sampler->forwardCount(), 0);
         EXPECT_EQ(target_sampler->forwardCount(), 1);
     }
+    if (out) {
+        *out = std::move(components);
+    }
+}
+
+// Stop at the first draft forward: the regression concerns the real decodeStep
+// caller's TP input construction, before proposal sampling or target execution.
+struct TpProposalReached {};
+
+TEST_F(MtpExecutorTest, DISABLED_BlockDraftTpReceiver) {
+    const auto rank_env = std::getenv("RTP_MTP_PROPOSAL_TEST_RANK");
+    const auto base_env = std::getenv("RTP_MTP_PROPOSAL_TEST_BASE");
+    ASSERT_NE(rank_env, nullptr);
+    ASSERT_NE(base_env, nullptr);
+    ::alarm(90);
+    const int rank        = std::atoi(rank_env);
+    auto&     broadcaster = CpuTpBroadcaster::instance();
+    broadcaster.initialize(rank, 2, base_env);
+    auto cleanup = std::shared_ptr<void>(nullptr, [&](void*) {
+        broadcaster.reset();
+        ::alarm(0);
+    });
+
+    for (const auto sp_type : {SP_TYPE_DSPARK, SP_TYPE_DFLASH}) {
+        SCOPED_TRACE(static_cast<int>(sp_type));
+        if (rank == 0) {
+            // A CPU-only wire peer exercises the real TP serializer without
+            // requiring NCCL or a second GPU. The wire carries canonical rows,
+            // and the receiver supplies their tags from its local topology.
+            GptModelInputs input;
+            const int      width           = sp_type == SP_TYPE_DFLASH ? 3 : 2;
+            input.combo_tokens             = torch::zeros({width}, torch::kInt32);
+            input.input_lengths            = torch::tensor({width}, torch::kInt32);
+            input.prefix_lengths           = torch::tensor({4}, torch::kInt32);
+            input.sequence_lengths         = torch::empty({0}, torch::kInt32);
+            input.lm_output_indexes        = torch::arange(sp_type == SP_TYPE_DFLASH ? 1 : 0, width, torch::kInt32);
+            input.kv_cache_group_tags      = {"full", "linear"};
+            input.kv_cache_block_id        = torch::tensor({1, 2, 3, 4}, torch::kInt32).reshape({2, 1, 2});
+            input.kv_cache_kernel_block_id = torch::tensor({5, 6, 7, 8, 9, 10}, torch::kInt32).reshape({2, 1, 3});
+            input.kv_cache_group_types     = torch::tensor(
+                {static_cast<int>(CacheGroupType::FULL), static_cast<int>(CacheGroupType::LINEAR)}, torch::kInt32);
+            input.kv_cache_update_mapping = torch::tensor({1, 5, 6}, torch::kInt32).reshape({1, 3});
+            input.is_target_verify        = true;
+            ParallelismConfig parallelism;
+            parallelism.tp_size = 2;
+            parallelism.tp_rank = 0;
+            tpSyncModelInputs(input, parallelism);
+            continue;
+        }
+
+        auto full        = test::makeMhaSpec("full", 4, TYPE_FP16, 1, 2);
+        auto target      = test::makeSingleLayerCacheConfig(full, CacheGroupType::FULL, 8);
+        target.layer_num = 2;
+        target.fromGroupedSpecs({test::makeLinearSpec("linear", 4, TYPE_FP16, 1, 1), full},
+                                {{0}, {1}},
+                                {CacheGroupType::LINEAR, CacheGroupType::FULL},
+                                {"linear", "full"});
+        auto draft = test::makeSingleLayerCacheConfig(full, CacheGroupType::FULL, 8);
+        target.mtp_sub_configs.push_back(target.mergeMTPModule(draft, 0, target.layer_num));
+        target.finalizeBlockNums(8, RuntimeConfig{});
+
+        MtpExecutorTestConfig config;
+        config.sp_type                        = sp_type;
+        config.vocab_size_override            = config.vocab_size;
+        config.gen_num_per_cycle              = 2;
+        config.dspark_mask_token_id           = 0;
+        config.role_type                      = sp_type == SP_TYPE_DFLASH ? RoleType::PDFUSION : RoleType::DECODE;
+        auto  components                      = createMtpExecutorComponents(config, &target);
+        auto* executor                        = components.executor.get();
+        executor->tp_rank_                    = 1;
+        executor->parallelism_config_.tp_rank = 1;
+        executor->parallelism_config_.tp_size = 2;
+        bool reached_proposal                 = false;
+        components.fake_draft_model->setInputObserver([&](const GptModelInputs& input) {
+            reached_proposal = true;
+            EXPECT_EQ(input.kv_cache_group_tags, (std::vector<std::string>{"full", "linear"}));
+            checkTensorEqual(input.kv_cache_block_id, torch::tensor({1, 2, 3, 4}, torch::kInt32).reshape({2, 1, 2}));
+            checkTensorEqual(input.kv_cache_kernel_block_id,
+                             torch::tensor({5, 6, 7, 8, 9, 10}, torch::kInt32).reshape({2, 1, 3}));
+            checkTensorEqual(
+                input.kv_cache_group_types,
+                torch::tensor({static_cast<int>(CacheGroupType::FULL), static_cast<int>(CacheGroupType::LINEAR)},
+                              torch::kInt32));
+            checkTensorEqual(input.kv_cache_update_mapping, torch::tensor({1, 5, 6}, torch::kInt32).reshape({1, 3}));
+            throw TpProposalReached{};
+        });
+        setupFakeModels(executor,
+                        std::move(components.fake_target_model),
+                        std::move(components.fake_draft_model),
+                        std::move(components.fake_fast_topk_sampler),
+                        std::move(components.fake_speculative_sampler),
+                        std::move(components.fake_sampler));
+        MtpMetricsCollector metrics;
+        // Real non-root ranks have no streams; metadata must come from their
+        // local gather configuration and survive proposal-input construction.
+        EXPECT_THROW(executor->decodeStep({}, metrics), TpProposalReached);
+        EXPECT_TRUE(reached_proposal);
+    }
+}
+
+TEST(MtpExecutorTpTest, BlockDraftProposalPreservesReceiverCacheIdentity) {
+    const auto        tmpdir  = std::getenv("TMPDIR");
+    std::string       pattern = std::string(tmpdir ? tmpdir : "/tmp") + "/mtp_proposal.XXXXXX";
+    std::vector<char> temp_path(pattern.begin(), pattern.end());
+    temp_path.push_back('\0');
+    ASSERT_NE(::mkdtemp(temp_path.data()), nullptr);
+    const std::string  base = std::string(temp_path.data()) + "/b";
+    std::vector<pid_t> children;
+    auto               cleanup  = std::shared_ptr<void>(nullptr, [&](void*) {
+        for (const auto pid : children) {
+            if (pid > 0) {
+                ::kill(pid, SIGKILL);
+                while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+            }
+        }
+        ::unlink((base + "_0.sock").c_str());
+        ::rmdir(temp_path.data());
+    });
+    const auto         deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
+    for (int rank = 0; rank < 2; ++rank) {
+        std::vector<std::string> env_strings;
+        for (char** entry = environ; *entry != nullptr; ++entry) {
+            const std::string value(*entry);
+            if (value.rfind("GTEST_", 0) != 0 && value.rfind("TEST_PREMATURE_EXIT_FILE=", 0) != 0
+                && value.rfind("RTP_MTP_PROPOSAL_TEST_", 0) != 0 && value.rfind("RTP_LLM_DEVICE_INPUT", 0) != 0
+                && value.rfind("RTP_LLM_MTP_ASYNC_PREPARE=", 0) != 0 && value.rfind("RTP_LLM_STREAM_ASYNC=", 0) != 0
+                && value.rfind("RTP_LLM_MTP_ASYNC_DEVICE_STATE=", 0) != 0
+                && value.rfind("RTP_LLM_DROP_BROAD_SYNC=", 0) != 0) {
+                env_strings.push_back(value);
+            }
+        }
+        env_strings.insert(env_strings.end(),
+                           {"RTP_MTP_PROPOSAL_TEST_RANK=" + std::to_string(rank),
+                            "RTP_MTP_PROPOSAL_TEST_BASE=" + base,
+                            "RTP_LLM_DEVICE_INPUT=0",
+                            "RTP_LLM_DEVICE_INPUT_CHECK=0",
+                            "RTP_LLM_MTP_ASYNC_PREPARE=0",
+                            "RTP_LLM_STREAM_ASYNC=0",
+                            "RTP_LLM_MTP_ASYNC_DEVICE_STATE=0",
+                            "RTP_LLM_DROP_BROAD_SYNC=0"});
+        std::vector<char*> child_env;
+        for (auto& value : env_strings) {
+            child_env.push_back(value.data());
+        }
+        child_env.push_back(nullptr);
+        // Re-exec avoids forking a CUDA runtime initialized by earlier tests.
+        std::vector<std::string> args = {"/proc/self/exe",
+                                         "--gtest_filter=MtpExecutorTest.DISABLED_BlockDraftTpReceiver",
+                                         "--gtest_also_run_disabled_tests",
+                                         "--gtest_output="};
+        std::vector<char*>       child_args;
+        for (auto& arg : args) {
+            child_args.push_back(arg.data());
+        }
+        child_args.push_back(nullptr);
+        pid_t     pid    = -1;
+        const int result = ::posix_spawn(&pid, "/proc/self/exe", nullptr, nullptr, child_args.data(), child_env.data());
+        ASSERT_EQ(result, 0);
+        children.push_back(pid);
+    }
+    for (auto& pid : children) {
+        int   status = 0;
+        pid_t waited = 0;
+        do {
+            waited = ::waitpid(pid, &status, WNOHANG);
+            if (waited == 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        } while ((waited == 0 || (waited < 0 && errno == EINTR)) && std::chrono::steady_clock::now() < deadline);
+        ASSERT_EQ(waited, pid) << "TP proposal child did not finish before the deadline";
+        pid = -1;  // Reaped: the cleanup guard must not signal a reused PID.
+        EXPECT_TRUE(WIFEXITED(status)) << "TP proposal child failed: " << status;
+        if (WIFEXITED(status)) {
+            EXPECT_EQ(WEXITSTATUS(status), 0);
+        }
+    }
+}
+
+TEST_F(MtpExecutorTest, DFlashInitializesWithoutMarkovWeights) {
+    MtpExecutorTestConfig config;
+    config.sp_type              = SP_TYPE_DFLASH;
+    config.gen_num_per_cycle    = 7;
+    config.dspark_mask_token_id = 3;
+    auto components             = createMtpExecutorComponents(config);
+    EXPECT_TRUE(components.executor->is_block_draft_);
+    EXPECT_TRUE(components.executor->is_dflash_);
+    EXPECT_FALSE(components.executor->dspark_markov_w1_.defined());
+    EXPECT_FALSE(components.executor->dspark_markov_w2_.defined());
+    EXPECT_EQ(components.executor->fast_topk_sampler_, nullptr);
+}
+
+// Build SpeculativeSamplingParams for direct sampler tests the way production
+// gatherSpeculativeSamplingParams does: one stochastic/generator row per stream.
+static spec::SpeculativeSamplingParams makeSpecSamplingParams(const std::list<GenerateStreamPtr>& streams) {
+    spec::SpeculativeSamplingParams params;
+    params.do_sample    = torch::empty({(int64_t)streams.size()}, torch::TensorOptions().dtype(torch::kBool));
+    params.force_accept = torch::zeros({(int64_t)streams.size()}, torch::kBool);
+    for (const auto& stream : streams) {
+        const size_t row                      = params.generators.size();
+        params.do_sample.data_ptr<bool>()[row] = stream->generateConfig()->stochastic();
+        params.generators.push_back(stream->getGenerator());
+    }
+    return params;
+}
+
+TEST_F(MtpExecutorTest, DFlashExecutorRoutesOneBlockForwardToPlainSampler) {
+    MtpExecutorTestConfig config;
+    config.sp_type              = SP_TYPE_DFLASH;
+    config.gen_num_per_cycle    = 7;
+    config.vocab_size_override   = config.vocab_size;
+    config.dspark_mask_token_id = 3;
+    auto components             = createMtpExecutorComponents(config);
+    auto stream =
+        createContextStream(components.model_config, components.runtime_config, components.resource_context, {0, 1});
+    stream->generateConfig()->top_p = 0.001f;
+    StreamGroups streams({stream});
+
+    GptModelInputs input;
+    input.combo_tokens      = torch::tensor({1, 3, 3, 3, 3, 3, 3, 3}, torch::kInt32);
+    input.input_lengths     = torch::tensor({8}, torch::kInt32);
+    input.prefix_lengths    = torch::tensor({2}, torch::kInt32);
+    input.lm_output_indexes = torch::arange(1, 8, torch::kInt32);
+    GptModelOutputs model_output;
+    model_output.logits =
+        torch::tensor({0.0f, 1.0f, 2.0f, 3.0f}, torch::TensorOptions().device(torch::kCUDA)).repeat({7, 1});
+    components.fake_draft_model->setInputs({input});
+    components.fake_draft_model->setOutputs({model_output});
+    auto* model = components.fake_draft_model.get();
+    components.executor->setDraftModel(std::move(components.fake_draft_model));
+    mtp::DSparkRoundState state;
+    state.anchors = torch::tensor({1}, torch::kInt32);
+    SamplerOutput draft;
+    int64_t       forward_us = 0;
+    components.executor->runDSparkProposal(input, streams, state, draft, forward_us);
+
+    EXPECT_EQ(model->forward_count_, 1);
+    EXPECT_TRUE(torch::equal(draft.token_ids.cpu(), torch::full({1, 7}, 3, torch::kInt32)));
+    // Nucleus sampling is stochastic even when q has only one surviving token.
+    // DSpARK's temperature-only/Markov path cannot satisfy this contract.
+    ASSERT_FALSE(draft.token_ids_are_point_mass);
+    EXPECT_TRUE(torch::equal(draft.all_probs.cpu(),
+                             torch::tensor({0.0f, 0.0f, 0.0f, 1.0f}).reshape({1, 1, 4}).repeat({1, 7, 1})));
+}
+
+TEST_F(MtpExecutorTest, DFlashMixedSamplingAndPaddedVocabularyRejection) {
+    MtpExecutorTestConfig config;
+    config.sp_type              = SP_TYPE_DFLASH;
+    config.gen_num_per_cycle    = 7;
+    config.dspark_mask_token_id = 3;
+    auto components             = createMtpExecutorComponents(config);
+    auto greedy =
+        createContextStream(components.model_config, components.runtime_config, components.resource_context, {0, 1});
+    auto stochastic =
+        createContextStream(components.model_config, components.runtime_config, components.resource_context, {2, 3});
+    greedy->generateConfig()->do_sample       = false;
+    stochastic->generateConfig()->top_k       = 2;
+    stochastic->generateConfig()->top_p       = 0.9f;
+    stochastic->generateConfig()->temperature = 0.8f;
+    const std::list<GenerateStreamPtr> streams{greedy, stochastic};
+    auto                               options = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+    // Artificial lm-head padding dominates the logits but must never be sampled.
+    auto logits = torch::full({14, 128}, 1000.0f, options);
+    logits.narrow(1, 0, 4).copy_(torch::tensor({0.0f, 1.0f, 2.0f, 3.0f}, options).expand({14, 4}));
+    spec::SpeculativeSampler sampler({}, 7);
+    auto                     draft = sampler.sampleDFlashDraft(logits, streams, 4);
+    ASSERT_FALSE(draft.token_ids_are_point_mass);
+    EXPECT_EQ(draft.token_ids.size(0), 2);
+    EXPECT_EQ(draft.token_ids.size(1), 7);
+    EXPECT_EQ(draft.token_ids.max().item<int32_t>(), 3);
+    EXPECT_TRUE(torch::equal(draft.all_probs[0], torch::tensor({0.0f, 0.0f, 0.0f, 1.0f}, options).expand({7, 4})));
+    EXPECT_TRUE(torch::allclose(
+        draft.all_probs[1],
+        spec::dflashDraftProbabilities(logits.narrow(0, 7, 7).narrow(1, 0, 4), *stochastic->generateConfig())));
+
+    SamplerOutput target;
+    target.all_probs = torch::zeros({2, 8, 128}, options);
+    target.all_probs.narrow(1, 0, 7).narrow(2, 0, 4).copy_(draft.all_probs);
+    target.all_probs.select(1, 7).select(1, 1).fill_(1.0f);
+    auto target_tokens = torch::ones({2, 8}, options.dtype(torch::kInt32));
+    target_tokens.narrow(1, 0, 7).copy_(draft.token_ids);
+    target.token_ids = target_tokens.reshape({16, 1});
+    // Equal p and q must accept every proposal, including mixed greedy rows.
+    auto result = sampler.forward(makeSpecSamplingParams(streams), draft, target);
+    EXPECT_TRUE(torch::equal(result.accept_len.cpu(), torch::tensor({8, 8}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(result.accept_tokens.cpu(), target_tokens.cpu()));
+
+    stochastic->generateConfig()->do_sample = false;
+    auto point_mass                         = sampler.sampleDFlashDraft(logits, streams, 4);
+    EXPECT_TRUE(point_mass.token_ids_are_point_mass);
+    EXPECT_FALSE(point_mass.all_probs.defined());
+    EXPECT_TRUE(torch::equal(point_mass.token_ids.cpu(), torch::full({2, 7}, 3, torch::kInt32)));
+}
+
+TEST_F(MtpExecutorTest, DFlashSeededDraftSamplingIsReproducible) {
+    MtpExecutorTestConfig config;
+    config.sp_type              = SP_TYPE_DFLASH;
+    config.gen_num_per_cycle    = 7;
+    config.dspark_mask_token_id = 3;
+    auto components             = createMtpExecutorComponents(config);
+    auto make_seeded_stream     = [&]() {
+        auto query                          = std::make_shared<GenerateInput>();
+        query->input_ids                    = torch::tensor({0, 1}, torch::kInt32);
+        query->generate_config              = std::make_shared<GenerateConfig>();
+        query->generate_config->random_seed = 913;
+        return std::make_shared<NormalGenerateStream>(
+            query, components.model_config, components.runtime_config, components.resource_context, nullptr);
+    };
+    auto                     first   = make_seeded_stream();
+    auto                     second  = make_seeded_stream();
+    auto                     options = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+    auto                     logits  = torch::tensor({0.0f, 0.3f, 0.6f, 0.9f}, options).expand({7, 4});
+    spec::SpeculativeSampler sampler({}, 7);
+    auto                     a = sampler.sampleDFlashDraft(logits, {first}, 4);
+    auto                     b = sampler.sampleDFlashDraft(logits, {second}, 4);
+    EXPECT_TRUE(torch::equal(a.token_ids, b.token_ids));
+    EXPECT_TRUE(torch::equal(a.all_probs, b.all_probs));
+}
+
+TEST_F(MtpExecutorTest, DFlashPartialRejectionUsesTargetResidualWithPaddedVocabulary) {
+    MtpExecutorTestConfig config;
+    config.sp_type              = SP_TYPE_DFLASH;
+    config.gen_num_per_cycle    = 7;
+    config.dspark_mask_token_id = 3;
+    auto components             = createMtpExecutorComponents(config);
+    auto stream =
+        createContextStream(components.model_config, components.runtime_config, components.resource_context, {0, 1});
+    // Stochastic request with a nucleus containing one token. It must retain
+    // dense q, then reject against a target assigning that token zero mass.
+    stream->generateConfig()->top_p  = 0.001f;
+    auto                     options = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+    auto                     logits  = torch::tensor({0.0f, 1.0f, 2.0f, 3.0f}, options).expand({7, 4});
+    spec::SpeculativeSampler sampler({}, 7);
+    auto                     draft = sampler.sampleDFlashDraft(logits, {stream}, 4);
+    ASSERT_FALSE(draft.token_ids_are_point_mass);
+    for (int64_t first_rejected : {0, 3, 6}) {
+        SamplerOutput target;
+        target.all_probs = torch::zeros({1, 8, 128}, options);
+        target.all_probs.narrow(1, first_rejected, 8 - first_rejected).select(2, 0).fill_(1.0f);
+        target.all_probs.narrow(1, 0, first_rejected).select(2, 3).fill_(1.0f);
+        target.token_ids = torch::zeros({8, 1}, options.dtype(torch::kInt32));
+        target.token_ids.narrow(0, 0, first_rejected).fill_(3);
+        auto result = sampler.forward(makeSpecSamplingParams({stream}), draft, target);
+        EXPECT_EQ(result.accept_len.cpu()[0].item<int32_t>(), first_rejected + 1);
+        auto tokens = result.accept_tokens.cpu()[0];
+        EXPECT_EQ(tokens[first_rejected].item<int32_t>(), 0);
+        EXPECT_TRUE(torch::equal(tokens.narrow(0, 0, first_rejected), torch::full({first_rejected}, 3, torch::kInt32)));
+    }
 }
 
 TEST_F(MtpExecutorTest, testSingleBatchPrefill) {
     runSingleBatchPrefillScenario(/*simulate_cp_mutation=*/false);
+}
+
+// Phase-1 speculative recording: prefill batches only, request timing via the
+// shared FIFO enqueue path (request_id itself is scheduler-side and asserted
+// by RecordingEngineTest). Death test for singleton isolation.
+TEST_F(MtpExecutorTest, PrefillStepRecordsBatch) {
+    ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+    ASSERT_EXIT(
+        {
+            char directory[] = "/tmp/rtp-mtp-record-prefill-XXXXXX";
+            ASSERT_NE(mkdtemp(directory), nullptr);
+            setenv("LOG_PATH", directory, 1);
+            const auto batch_config =
+                std::string("alog.max_msg_len=0\nalog.logger.batch_schedule=INFO, batchScheduleAppender\n")
+                + "inherit.batch_schedule=false\nalog.appender.batchScheduleAppender=FileAppender\n"
+                  "alog.appender.batchScheduleAppender.fileName="
+                + std::string(directory)
+                + "/batch_schedule.log\n"
+                  "alog.appender.batchScheduleAppender.layout=PatternLayout\n"
+                  "alog.appender.batchScheduleAppender.layout.LogPattern=%%m\n"
+                  "alog.appender.batchScheduleAppender.async_flush=true\n";
+            alog::Configurator::configureLoggerFromString(batch_config.c_str());
+            MtpExecutorTestConfig test_config;
+            test_config.enable_batch_record = true;
+            MtpExecutorComponents components;
+            runSingleBatchPrefillScenario(false, true, &test_config, &components);
+            // Empty alignment round must not record anything new.
+            ASSERT_TRUE(components.executor->process({}).ok());
+            // close() drains the recorder queue before flushing alog; flushing
+            // alog alone cannot wait for records still queued in the recorder.
+            ExecutionRecorder::instance().close();
+            std::ifstream in(std::string(directory) + "/batch_schedule.log");
+            ASSERT_TRUE(in.good());
+            const std::string  batches((std::istreambuf_iterator<char>(in)), {});
+            std::istringstream lines(batches);
+            size_t             batch_count = 0;
+            for (std::string line; std::getline(lines, line);) {
+                if (!line.empty()) {
+                    ++batch_count;
+                }
+            }
+            EXPECT_EQ(batch_count, 1u) << "expected only the prefill batch; empty process() must not record: "
+                                       << batches;
+            EXPECT_NE(batches.find("\"phase\":\"prefill\""), std::string::npos) << batches;
+            EXPECT_NE(batches.find("\"input_len\":4"), std::string::npos) << batches;
+            EXPECT_NE(batches.find("\"q_len\":4"), std::string::npos) << batches;
+            EXPECT_NE(batches.find("\"kv_len\":0"), std::string::npos) << batches;
+            EXPECT_NE(batches.find("\"ttft_us\":"), std::string::npos) << batches;
+            EXPECT_EQ(batches.find("\"ttft_us\":null"), std::string::npos) << batches;
+            {
+                const auto key_pos = batches.find("\"step_duration_us\":");
+                ASSERT_NE(key_pos, std::string::npos) << batches;
+                ASSERT_GT(std::stoull(batches.substr(key_pos + strlen("\"step_duration_us\":"), 12)), 0u) << batches;
+            }
+            _exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
+}
+
+// Phase-2 speculative recording: a decode step records one sp_verify row per
+// request slot with the verify width as q_len, the pre-verify cached length as
+// kv_len, and the accepted token count backfilled at dispatch (same timing
+// pattern as ttft_us). Draft-forward composition stays invisible to replay.
+TEST_F(MtpExecutorTest, DecodeStepRecordsVerifyRows) {
+    ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+    ASSERT_EXIT(
+        {
+            char directory[] = "/tmp/rtp-mtp-record-decode-XXXXXX";
+            ASSERT_NE(mkdtemp(directory), nullptr);
+            setenv("LOG_PATH", directory, 1);
+            const auto batch_config =
+                std::string("alog.max_msg_len=0\nalog.logger.batch_schedule=INFO, batchScheduleAppender\n")
+                + "inherit.batch_schedule=false\nalog.appender.batchScheduleAppender=FileAppender\n"
+                  "alog.appender.batchScheduleAppender.fileName="
+                + std::string(directory)
+                + "/batch_schedule.log\n"
+                  "alog.appender.batchScheduleAppender.layout=PatternLayout\n"
+                  "alog.appender.batchScheduleAppender.layout.LogPattern=%%m\n"
+                  "alog.appender.batchScheduleAppender.async_flush=true\n";
+            alog::Configurator::configureLoggerFromString(batch_config.c_str());
+            MtpExecutorTestConfig test_config;
+            test_config.enable_batch_record = true;
+            int64_t kv_len_before           = -1;
+            runSingleBatchDecodeScenario(false, &test_config, &kv_len_before);
+            ASSERT_GE(kv_len_before, 0);
+            rtp_llm::Logger::getBatchScheduleLogger()->flush();
+            ExecutionRecorder::instance().close();
+            std::ifstream     in(std::string(directory) + "/batch_schedule.log");
+            const std::string batches((std::istreambuf_iterator<char>(in)), {});
+            EXPECT_NE(batches.find("\"phase\":\"sp_verify\""), std::string::npos) << batches;
+            EXPECT_NE(batches.find("\"q_len\":5"), std::string::npos) << batches;
+            EXPECT_NE(batches.find("\"kv_len\":" + std::to_string(kv_len_before)), std::string::npos) << batches;
+            EXPECT_NE(batches.find("\"accept_len\":3"), std::string::npos) << batches;
+            EXPECT_NE(batches.find("\"request_id\":\"r"), std::string::npos) << batches;
+            EXPECT_NE(batches.find("\"ttft_us\":"), std::string::npos) << batches;
+            EXPECT_EQ(batches.find("\"accept_len\":null"), std::string::npos) << batches;
+            EXPECT_EQ(batches.find("\"kv_len\":null"), std::string::npos) << batches;
+            {
+                const auto key_pos = batches.find("\"step_duration_us\":");
+                ASSERT_NE(key_pos, std::string::npos) << batches;
+                ASSERT_GT(std::stoull(batches.substr(key_pos + strlen("\"step_duration_us\":"), 12)), 0u) << batches;
+            }
+            _exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
+}
+
+// The Bresenham decode sampling gate applies to speculative verify steps with
+// the same semantics as the normal engine: rate < 1 thins steps without
+// spending credit on non-recordable (empty/warmup) rounds.
+TEST_F(MtpExecutorTest, DecodeSampleRateThinsSpVerifyRecords) {
+    ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+    ASSERT_EXIT(
+        {
+            char directory[] = "/tmp/rtp-mtp-record-sample-XXXXXX";
+            ASSERT_NE(mkdtemp(directory), nullptr);
+            setenv("LOG_PATH", directory, 1);
+            const auto batch_config =
+                std::string("alog.max_msg_len=0\nalog.logger.batch_schedule=INFO, batchScheduleAppender\n")
+                + "inherit.batch_schedule=false\nalog.appender.batchScheduleAppender=FileAppender\n"
+                  "alog.appender.batchScheduleAppender.fileName="
+                + std::string(directory)
+                + "/batch_schedule.log\n"
+                  "alog.appender.batchScheduleAppender.layout=PatternLayout\n"
+                  "alog.appender.batchScheduleAppender.layout.LogPattern=%%m\n"
+                  "alog.appender.batchScheduleAppender.async_flush=true\n";
+            alog::Configurator::configureLoggerFromString(batch_config.c_str());
+            MtpExecutorTestConfig test_config;
+            test_config.enable_batch_record       = true;
+            test_config.record_decode_sample_rate = 0.5;
+            // First decode step: credit 0.5 < 1.0 -> the step is skipped whole.
+            runSingleBatchDecodeScenario(false, &test_config, nullptr);
+            rtp_llm::Logger::getBatchScheduleLogger()->flush();
+            ExecutionRecorder::instance().close();
+            std::ifstream     in(std::string(directory) + "/batch_schedule.log");
+            const std::string batches((std::istreambuf_iterator<char>(in)), {});
+            EXPECT_EQ(batches.find("\"phase\":\"sp_verify\""), std::string::npos) << batches;
+            _exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
 }
 
 TEST_F(MtpExecutorTest, testSingleBatchPrefillRestoresCpInputBeforeDraftShift) {
@@ -1365,164 +2592,65 @@ TEST_F(MtpExecutorTest, testCpPrefillDoesNotFallBackWithoutHiddenBuffers) {
     runSingleBatchPrefillScenario(/*simulate_cp_mutation=*/true, /*with_cp_hidden_buffers=*/false);
 }
 
-TEST_F(MtpExecutorTest, testTargetOnlyRunsTargetPrefillWithoutDraftOrSampling) {
-    runTargetOnlyPrefillScenario(RoleType::PREFILL, false, false, false);
+TEST_F(MtpExecutorTest, testTargetOnlyFrontendMetricsReachTerminalBeforeEarlyReturn) {
+    ScopedMtpMetricsServing serving;
+    runTargetOnlyPrefillScenario(RoleType::PREFILL, false, false, false, std::nullopt, SP_TYPE_MTP, false, true);
 }
 
-TEST_F(MtpExecutorTest, testTargetOnlyRunsDraftPrefillForFfnAlignmentWithoutSampling) {
-    runTargetOnlyPrefillScenario(RoleType::PREFILL, true, false, true);
+TEST_F(MtpExecutorTest, testTargetOnlyFrontendMetricsReachTerminalAfterAlignment) {
+    ScopedMtpMetricsServing serving;
+    runTargetOnlyPrefillScenario(RoleType::PREFILL, true, true, false, std::nullopt, SP_TYPE_MTP, false, true);
+}
+
+TEST_F(MtpExecutorTest, testTargetOnlyFrontendMetricsAreSuppressedDuringWarmup) {
+    ScopedMtpMetricsServing      serving;
+    ScopedKmonMetricsSuppression warmup;
+    runTargetOnlyPrefillScenario(RoleType::PREFILL, false, false, false, std::nullopt, SP_TYPE_MTP, false, true);
+    runTargetOnlyPrefillScenario(RoleType::PREFILL, true, true, false, std::nullopt, SP_TYPE_MTP, false, true);
+}
+
+TEST_F(MtpExecutorTest, testTargetOnlyRunsTargetPrefillWithoutDraftOrSampling) {
+    runTargetOnlyPrefillScenario(RoleType::PREFILL, false, false);
 }
 
 TEST_F(MtpExecutorTest, testTargetOnlyRunsDraftPrefillForMultiDpAlignmentWithoutSampling) {
-    runTargetOnlyPrefillScenario(RoleType::PREFILL, false, true, true);
-}
-
-TEST_F(MtpExecutorTest, testDeferredCaptureErrorCompletesFfnDraftAlignmentBeforeFailing) {
-    runTargetOnlyPrefillScenario(RoleType::PREFILL, true, false, true, false, "injected capture failure");
+    runTargetOnlyPrefillScenario(RoleType::PREFILL, true, true);
 }
 
 TEST_F(MtpExecutorTest, testDeferredCaptureErrorDoesNotOverwriteExistingStreamError) {
-    runTargetOnlyPrefillScenario(
-        RoleType::PREFILL, false, false, false, false, "injected capture failure", SP_TYPE_MTP, true);
+    runTargetOnlyPrefillScenario(RoleType::PREFILL, false, false, false, "injected capture failure", SP_TYPE_MTP, true);
 }
 
 TEST_F(MtpExecutorTest, testDeferredCaptureErrorCompletesMultiDpDraftAlignmentBeforeFailing) {
-    runTargetOnlyPrefillScenario(RoleType::PREFILL, false, true, true, false, "injected capture failure");
-}
-
-TEST_F(MtpExecutorTest, testTargetOnlyRestoresCpInputBeforeDummyDraftShift) {
-    runTargetOnlyPrefillScenario(RoleType::PREFILL, true, false, true, true);
+    runTargetOnlyPrefillScenario(RoleType::PREFILL, true, true, false, "injected capture failure");
 }
 
 TEST_F(MtpExecutorTest, testDSparkTargetOnlySingleDpRunsCommitBeforeDispatch) {
-    runTargetOnlyPrefillScenario(RoleType::PREFILL, false, false, true, false, std::nullopt, SP_TYPE_DSPARK);
+    runTargetOnlyPrefillScenario(RoleType::PREFILL, false, true, false, std::nullopt, SP_TYPE_DSPARK);
 }
 
 TEST_F(MtpExecutorTest, testDSparkDeferredCaptureErrorSingleDpRunsCommitBeforeFailing) {
     runTargetOnlyPrefillScenario(
-        RoleType::PREFILL, false, false, true, false, "injected dspark capture failure", SP_TYPE_DSPARK);
-}
-
-TEST_F(MtpExecutorTest, testDSparkTargetOnlyFfnAlignmentRunsCommitDraftAfterTargetWithoutSampling) {
-    runTargetOnlyPrefillScenario(RoleType::PREFILL, true, false, true, false, std::nullopt, SP_TYPE_DSPARK);
+        RoleType::PREFILL, false, true, false, "injected dspark capture failure", SP_TYPE_DSPARK);
 }
 
 TEST_F(MtpExecutorTest, testDSparkTargetOnlyMultiDpAlignmentRunsCommitDraftAfterTargetWithoutSampling) {
-    runTargetOnlyPrefillScenario(RoleType::PREFILL, false, true, true, false, std::nullopt, SP_TYPE_DSPARK);
-}
-
-TEST_F(MtpExecutorTest, testDSparkTargetOnlyRestoresCpInputBeforeCommitAlignment) {
-    runTargetOnlyPrefillScenario(RoleType::PREFILL, true, false, true, true, std::nullopt, SP_TYPE_DSPARK);
-}
-
-TEST_F(MtpExecutorTest, testDSparkDeferredCaptureErrorCompletesFfnCommitAlignmentBeforeFailing) {
-    runTargetOnlyPrefillScenario(
-        RoleType::PREFILL, true, false, true, false, "injected dspark capture failure", SP_TYPE_DSPARK);
+    runTargetOnlyPrefillScenario(RoleType::PREFILL, true, true, false, std::nullopt, SP_TYPE_DSPARK);
 }
 
 TEST_F(MtpExecutorTest, testDSparkDeferredCaptureErrorCompletesMultiDpCommitAlignmentBeforeFailing) {
     runTargetOnlyPrefillScenario(
-        RoleType::PREFILL, false, true, true, false, "injected dspark capture failure", SP_TYPE_DSPARK);
+        RoleType::PREFILL, true, true, false, "injected dspark capture failure", SP_TYPE_DSPARK);
 }
 
-TEST_F(MtpExecutorTest, testEmptyFfnPrefillRunsAlignmentForwardsWithoutSampling) {
-    runEmptyAlignmentScenario(
-        RoleType::PREFILL, SP_TYPE_MTP, 4, true, {"target", "draft"}, {1, 1, 0}, {false}, {false});
+TEST_F(MtpExecutorTest, testTargetOnlyEarlyReturnRequiresSingleDpReplica) {
+    EXPECT_TRUE(MtpExecutor::canEarlyReturnTargetOnlyPrefill(1));
+    EXPECT_FALSE(MtpExecutor::canEarlyReturnTargetOnlyPrefill(2));
 }
 
-TEST_F(MtpExecutorTest, testEmptyFfnDecodeRunsAlignmentOrderAndUsesSpPrefillDraft) {
-    runEmptyAlignmentScenario(RoleType::DECODE,
-                              SP_TYPE_MTP,
-                              4,
-                              true,
-                              {"draft", "draft", "draft", "target", "sp_prefill_draft"},
-                              {1, 3, 1},
-                              {true},
-                              {false, false, false},
-                              {false},
-                              "sp_prefill_draft");
-}
-
-TEST_F(MtpExecutorTest, testEmptyFfnDecodeOneStepRunsTargetThenCommitWithoutDraftProposal) {
-    runEmptyAlignmentScenario(
-        RoleType::DECODE, SP_TYPE_MTP, 1, true, {"target", "commit"}, {1, 0, 1}, {true}, {}, {false}, "commit");
-}
-
-TEST_F(MtpExecutorTest, testDSparkEmptyFfnDecodeOneStepRunsProposeTargetCommitAlignment) {
-    runEmptyAlignmentScenario(RoleType::DECODE,
-                              SP_TYPE_DSPARK,
-                              1,
-                              true,
-                              {"dspark_propose", "target", "dspark_commit"},
-                              {1, 1, 1},
-                              {true},
-                              {true},
-                              {true},
-                              "dspark_commit");
-}
-
-TEST_F(MtpExecutorTest, testDSparkEmptyFfnDecodeMultiStepStillRunsOneProposeTargetCommitAlignment) {
-    runEmptyAlignmentScenario(RoleType::DECODE,
-                              SP_TYPE_DSPARK,
-                              4,
-                              true,
-                              {"dspark_propose", "target", "dspark_commit"},
-                              {1, 1, 1},
-                              {true},
-                              {true},
-                              {true},
-                              "dspark_commit");
-}
-
-TEST_F(MtpExecutorTest, testDecodeAlignmentRequiresCacheManager) {
-    MtpExecutorTestConfig test_config;
-    auto                  components = createMtpExecutorComponents(test_config);
-    components.executor->cache_manager_.reset();
-
-    GptModelInputs model_input;
-    try {
-        const auto status = components.executor->runDecodeAlignmentOnly(model_input);
-        FAIL() << "expected decode alignment to reject a null cache manager, got: " << status.ToString();
-    } catch (const std::exception& e) {
-        EXPECT_NE(std::string(e.what()).find("decode alignment requires cache manager"), std::string::npos);
-    }
-}
-
-TEST_F(MtpExecutorTest, testEmptyPdfusionAttentionRunsPrefillAndDecodeAlignmentWithoutSampling) {
-    runEmptyAlignmentScenario(RoleType::PDFUSION,
-                              SP_TYPE_MTP,
-                              4,
-                              false,
-                              {"target", "draft", "draft", "draft", "draft", "target", "draft"},
-                              {2, 5, 0},
-                              {false, true},
-                              {false, false, false, false, false});
-}
-
-TEST_F(MtpExecutorTest, testTargetOnlyEarlyReturnRequiresSingleDpReplicaWithoutFfn) {
-    EXPECT_TRUE(MtpExecutor::canEarlyReturnTargetOnlyPrefill(1, false));
-    EXPECT_FALSE(MtpExecutor::canEarlyReturnTargetOnlyPrefill(2, false));
-    EXPECT_FALSE(MtpExecutor::canEarlyReturnTargetOnlyPrefill(1, true));
-}
-
-TEST_F(MtpExecutorTest, testAlignmentOnlyDecodeSyncsOnceAcrossAllRanks) {
-    // The alignment-only branch is the single collective site for an empty
-    // FFN-disaggregate decode. Rank 0 must not also use the rank-0 pre-sync.
-    const std::vector<std::pair<bool, bool>> cases = {
-        {true, false},  // alignment-only: sync only in the shared branch
-        {false, true},  // normal decode: retain the rank-0 pre-sync
-    };
-    for (const auto& [alignment_only, should_sync_on_rank0] : cases) {
-        EXPECT_EQ(MtpExecutor::shouldSyncDecodeInputOnRank0(alignment_only), should_sync_on_rank0)
-            << "alignment_only=" << alignment_only;
-    }
-}
-
-TEST_F(MtpExecutorTest, testPdfusionEmptyDecodeDoesNotSkipFfnAlignment) {
-    EXPECT_TRUE(MtpExecutor::shouldSkipEmptyDecode(true, false));
-    EXPECT_FALSE(MtpExecutor::shouldSkipEmptyDecode(true, true));
-    EXPECT_FALSE(MtpExecutor::shouldSkipEmptyDecode(false, false));
-    EXPECT_FALSE(MtpExecutor::shouldSkipEmptyDecode(false, true));
+TEST_F(MtpExecutorTest, testEmptyDecodeIsSkipped) {
+    EXPECT_TRUE(MtpExecutor::shouldSkipEmptyDecode(true));
+    EXPECT_FALSE(MtpExecutor::shouldSkipEmptyDecode(false));
 }
 
 TEST_F(MtpExecutorTest, testHiddenStateCapturePolicy) {
@@ -1590,9 +2718,26 @@ TEST_F(MtpExecutorTest, testDpFakeDecodePreservesDecodeWorkContract) {
     EXPECT_FALSE(fake_decode_stream->generateConfig()->isPrefillOnly());
     ASSERT_NE(fake_decode_stream->getSPOutputBuffer(), nullptr);
     EXPECT_EQ(fake_decode_stream->getSPOutputBuffer()->propose_step, propose_step);
+
+    auto* target_model = components.fake_target_model.get();
+    target_model->enableSpeculativeTargetCommit("fake block tables must not be prepared");
+    components.executor->setTargetModel(std::move(components.fake_target_model));
+    size_t reductions                                                = 0;
+    components.executor->speculative_target_status_reducer_for_test_ = [&](bool ok) {
+        ++reductions;
+        return ok;
+    };
+    auto accept_len = torch::tensor({propose_step + 1}, torch::kInt32).to(torch::kCUDA);
+    auto status = components.executor->prepareAndCommitSpeculativeTargetState(accept_len, 1, /*is_fake_stream=*/true);
+    ASSERT_TRUE(status.ok());
+    EXPECT_FALSE(target_model->preparedAcceptLen().defined());
+    EXPECT_EQ(target_model->speculativeTargetCommitCount(), 0u);
+    EXPECT_EQ(target_model->speculativeTargetAbortCount(), 1u);
+    EXPECT_EQ(target_model->speculativeTargetFinalizeCount(), 0u);
+    EXPECT_EQ(reductions, 1u);
 }
 
-TEST_F(MtpExecutorTest, testDecodeRoleRejectsPrefillOnlyWithoutModelWorkWhenFfnDisabled) {
+TEST_F(MtpExecutorTest, testDecodeRoleRejectsPrefillOnlyWithoutModelWork) {
     MtpExecutorTestConfig test_config;
     test_config.role_type = RoleType::DECODE;
     auto components       = createMtpExecutorComponents(test_config);
@@ -1613,7 +2758,7 @@ TEST_F(MtpExecutorTest, testDecodeRoleRejectsPrefillOnlyWithoutModelWorkWhenFfnD
                     std::move(components.fake_speculative_sampler),
                     std::move(components.fake_sampler));
 
-    auto status = components.executor->process({stream});
+    auto status = components.executor->process(ScheduleOutput{{stream}});
     ASSERT_TRUE(status.ok());
     ASSERT_TRUE(stream->hasError());
     EXPECT_EQ(stream->statusInfo().code(), ErrorCode::INVALID_PARAMS);
@@ -1659,21 +2804,21 @@ TEST_F(MtpExecutorTest, testCPChunkedPrefillRestoresGlobalPositionIds) {
     // Use the real CP splitter with fake model forwards and TP collectives.
     for (const bool explicit_position_ids : {false, true}) {
         for (const bool middle_chunk : {false, true}) {
-            SCOPED_TRACE(testing::Message() << "explicit_position_ids=" << explicit_position_ids
-                                           << ", middle_chunk=" << middle_chunk);
+            SCOPED_TRACE(testing::Message()
+                         << "explicit_position_ids=" << explicit_position_ids << ", middle_chunk=" << middle_chunk);
             MtpExecutorTestConfig test_config;
-            test_config.gen_num_per_cycle      = 2;
-            test_config.mm_position_ids_style  = explicit_position_ids ? MROPE : DEFAULT;
-            test_config.position_id_len_factor = explicit_position_ids ? 3 : 1;
-            auto  components = createMtpExecutorComponents(test_config);
-            auto& executor = *components.executor;
+            test_config.gen_num_per_cycle                         = 2;
+            test_config.mm_position_ids_style                     = explicit_position_ids ? MROPE : DEFAULT;
+            test_config.position_id_len_factor                    = explicit_position_ids ? 3 : 1;
+            auto  components                                      = createMtpExecutorComponents(test_config);
+            auto& executor                                        = *components.executor;
             executor.parallelism_config_.prefill_cp_config.method = CPRotateMethod::ALL_GATHER;
             executor.warm_up_ = true;  // Stop after draft forward, before draft sampling.
 
             constexpr int prefix_len = 4;
             constexpr int chunk_len  = 8;
             const int     prompt_len = prefix_len + chunk_len + (middle_chunk ? 2 : 0);
-            vector<int> prompt{0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1};
+            vector<int>   prompt{0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1};
             prompt.resize(prompt_len);
             auto stream = createContextStream(
                 components.model_config, components.runtime_config, components.resource_context, prompt);
@@ -1684,8 +2829,9 @@ TEST_F(MtpExecutorTest, testCPChunkedPrefillRestoresGlobalPositionIds) {
 
             torch::Tensor prompt_positions;
             if (explicit_position_ids) {
-                prompt_positions = (torch::arange(prompt_len, torch::kInt32).unsqueeze(1) * 10
-                                    + torch::arange(3, torch::kInt32)).flatten();
+                prompt_positions =
+                    (torch::arange(prompt_len, torch::kInt32).unsqueeze(1) * 10 + torch::arange(3, torch::kInt32))
+                        .flatten();
                 stream->setContextPositionIds(prompt_positions);
             }
 
@@ -1719,14 +2865,14 @@ TEST_F(MtpExecutorTest, testCPChunkedPrefillRestoresGlobalPositionIds) {
                 input.combo_position_ids = local_positions;
             };
 
-            GptModelInputs draft_input = target_input;
+            GptModelInputs draft_input     = target_input;
             draft_input.combo_tokens       = torch::tensor({1, 2, 3, 0, 1, 2, 3, middle_chunk ? 0 : 2}, torch::kInt32);
             draft_input.last_hidden_states = target_output.all_hidden_states;
             if (explicit_position_ids) {
                 auto tail = middle_chunk ? torch::tensor({120, 121, 122}, torch::kInt32) :
                                            torch::tensor({112, 112, 112}, torch::kInt32);
-                draft_input.combo_position_ids = torch::cat(
-                    {prompt_positions.narrow(0, (prefix_len + 1) * 3, (chunk_len - 1) * 3), tail});
+                draft_input.combo_position_ids =
+                    torch::cat({prompt_positions.narrow(0, (prefix_len + 1) * 3, (chunk_len - 1) * 3), tail});
             }
             components.fake_draft_model->setInputs({draft_input});
             components.fake_draft_model->setOutputs({GptModelOutputs{}});
@@ -1794,7 +2940,7 @@ TEST_F(MtpExecutorTest, testDSparkPrefillCommitDoesNotUseTargetVerifyContract) {
                     std::move(components.fake_sampler),
                     std::move(components.fake_draft_prefill_model));
 
-    auto status = components.executor->process({stream});
+    auto status = components.executor->process(ScheduleOutput{{stream}});
     ASSERT_TRUE(status.ok()) << status.ToString();
     EXPECT_EQ((std::vector<std::string>{
                   "target.forward", "draft.forward", "target.wait_publication", "draft.wait_publication"}),
@@ -1803,8 +2949,88 @@ TEST_F(MtpExecutorTest, testDSparkPrefillCommitDoesNotUseTargetVerifyContract) {
     EXPECT_TRUE(stream->getProposeToken().empty());
 }
 
-TEST_F(MtpExecutorTest, testDSparkPublicationFailurePreventsPrefillDispatch) {
+namespace {
+
+enum class PublicationOutcome {
+    Success,
+    Error,
+    Exception
+};
+
+struct PublicationCase {
+    const char*        name;
+    int                tp_size;
+    PublicationOutcome target;
+    PublicationOutcome draft;
+    bool               peer_ok;
+};
+
+/** Exercise the real TP publication reduction while scripting the collective's peer result. */
+class PublicationCollectives {
+public:
+    explicit PublicationCollectives(std::function<bool(bool)> reduce) {
+        ops_ = py::module_::import("types").attr("ModuleType")("mtp_publication_test").cast<py::module_>();
+        registerExecCtxOps(ops_);
+        ops_.attr("register_comm_ops")(
+            py::cpp_function([](const std::vector<torch::Tensor>&, int64_t root, int mode) {
+                EXPECT_EQ(root, 0);
+                EXPECT_EQ(mode, static_cast<int>(ParallelMode::TP));
+            }),
+            py::cpp_function([reduce](torch::Tensor status, int op, int mode, py::object dest) {
+                EXPECT_EQ(op, static_cast<int>(ReduceOp::Min));
+                EXPECT_EQ(mode, static_cast<int>(ParallelMode::TP));
+                EXPECT_TRUE(dest.is_none());
+                return torch::full_like(status, reduce(status.item<int32_t>() != 0));
+            }),
+            py::cpp_function([](py::args) { ADD_FAILURE() << "unexpected allgather"; }),
+            py::cpp_function([](py::args) { ADD_FAILURE() << "unexpected isend"; }),
+            py::cpp_function([](py::args) { ADD_FAILURE() << "unexpected irecv"; }));
+    }
+
+    ~PublicationCollectives() {
+        ops_.attr("clear_comm_ops")();
+    }
+
+private:
+    py::module_ ops_;
+};
+
+}  // namespace
+
+class MtpExecutorPublicationTest: public MtpExecutorTest, public ::testing::WithParamInterface<PublicationCase> {
+public:
+    static void SetUpTestSuite() {
+        interpreter_ = std::make_unique<py::scoped_interpreter>();
+        /** Resolve Python OpenSSL modules before the executable's linked BoringSSL symbols. */
+        py::exec(R"(
+import os
+import sys
+flags = sys.getdlopenflags()
+try:
+    sys.setdlopenflags(flags | os.RTLD_DEEPBIND)
+    import hashlib
+    import ssl
+finally:
+    sys.setdlopenflags(flags)
+)");
+        py::module_::import("torch");
+    }
+
+    static void TearDownTestSuite() {
+        interpreter_.reset();
+    }
+
+private:
+    inline static std::unique_ptr<py::scoped_interpreter> interpreter_;
+};
+
+TEST_P(MtpExecutorPublicationTest, DispatchesOnlyAfterAllRanksPublishBothModels) {
+    const auto& publication = GetParam();
+    const bool  local_ok =
+        publication.target == PublicationOutcome::Success && publication.draft == PublicationOutcome::Success;
+    const bool            success = local_ok && publication.peer_ok;
     MtpExecutorTestConfig test_config;
+    test_config.tp_size              = publication.tp_size;
     test_config.gen_num_per_cycle    = 3;
     test_config.vocab_size_override  = test_config.vocab_size;
     test_config.sp_type              = SP_TYPE_DSPARK;
@@ -1827,18 +3053,36 @@ TEST_F(MtpExecutorTest, testDSparkPublicationFailurePreventsPrefillDispatch) {
         torch::tensor({0.01f, 0.02f, 0.03f, 0.04f, 0.05f, 0.06f, 0.07f, 0.08f}).reshape({4, 2});
     components.fake_target_model->setInputs({target_input});
     components.fake_target_model->setOutputs({target_output});
-    components.fake_target_model->setPublicationException(
-        std::make_exception_ptr(std::runtime_error("target store wait failed")));
 
-    bool draft_waited = false;
-    components.fake_draft_prefill_model->setPublicationObserver([&draft_waited]() { draft_waited = true; });
-    components.fake_draft_prefill_model->setPublicationResult("draft store failed");
-    size_t reduction_count                                           = 0;
-    components.executor->dspark_cache_store_status_reducer_for_test_ = [&reduction_count](bool local_ok) {
-        ++reduction_count;
-        EXPECT_FALSE(local_ok);
-        return local_ok;
+    int  target_waits          = 0;
+    int  draft_waits           = 0;
+    int  reductions            = 0;
+    auto assert_not_dispatched = [&] {
+        EXPECT_FALSE(stream->hasError());
+        EXPECT_TRUE(stream->isContextStream());
+        EXPECT_EQ((std::vector<int>{0, 1, 2, 3}), stream->getCompleteTokenIds()->completeTokenIdsVec(0));
     };
+    auto configure_publication = [&](FakeModel& model, PublicationOutcome outcome, int& waits) {
+        model.setPublicationObserver([&, counter = &waits] {
+            ++*counter;
+            assert_not_dispatched();
+        });
+        if (outcome == PublicationOutcome::Error) {
+            model.setPublicationResult("store publication failed");
+        } else if (outcome == PublicationOutcome::Exception) {
+            model.setPublicationException(std::make_exception_ptr(std::runtime_error("store wait threw")));
+        }
+    };
+    configure_publication(*components.fake_target_model, publication.target, target_waits);
+    configure_publication(*components.fake_draft_prefill_model, publication.draft, draft_waits);
+    PublicationCollectives collectives([&](bool reported_local_ok) {
+        ++reductions;
+        EXPECT_EQ(target_waits, 1);
+        EXPECT_EQ(draft_waits, 1);
+        EXPECT_EQ(reported_local_ok, local_ok);
+        assert_not_dispatched();
+        return reported_local_ok && publication.peer_ok;
+    });
 
     GptModelInputs commit_input     = target_input;
     commit_input.last_hidden_states = target_output.all_hidden_states;
@@ -1851,7 +3095,9 @@ TEST_F(MtpExecutorTest, testDSparkPublicationFailurePreventsPrefillDispatch) {
     components.fake_sampler->setInputs({sampler_input});
     components.fake_sampler->setOutputs({sampler_output});
 
+    auto* target_model  = components.fake_target_model.get();
     auto* draft_prefill = components.fake_draft_prefill_model.get();
+    auto* draft_model   = components.fake_draft_model.get();
     setupFakeModels(components.executor.get(),
                     std::move(components.fake_target_model),
                     std::move(components.fake_draft_model),
@@ -1860,75 +3106,40 @@ TEST_F(MtpExecutorTest, testDSparkPublicationFailurePreventsPrefillDispatch) {
                     std::move(components.fake_sampler),
                     std::move(components.fake_draft_prefill_model));
 
-    auto status = components.executor->process({stream});
+    auto status = components.executor->process(ScheduleOutput{{stream}});
     ASSERT_TRUE(status.ok()) << status.ToString();
+    EXPECT_EQ(target_model->forwardCount(), 1u);
     EXPECT_EQ(draft_prefill->forwardCount(), 1u);
-    EXPECT_TRUE(draft_waited);
-    EXPECT_EQ(reduction_count, 1u);
-    EXPECT_TRUE(stream->hasError());
-    EXPECT_EQ((std::vector<int>{0, 1, 2, 3}), stream->getCompleteTokenIds()->completeTokenIdsVec(0));
+    EXPECT_EQ(draft_model->forwardCount(), 0u);
+    EXPECT_EQ(target_waits, 1);
+    EXPECT_EQ(draft_waits, 1);
+    EXPECT_EQ(reductions, publication.tp_size > 1 ? 1 : 0);
+    EXPECT_EQ(stream->hasError(), !success);
+    /** specUpdate clears context before checking errors, so unchanged tokens alone cannot exclude dispatch. */
+    EXPECT_EQ(stream->isContextStream(), !success);
+    if (success) {
+        EXPECT_EQ((std::vector<int>{0, 1, 2, 3, 1}), stream->getCompleteTokenIds()->completeTokenIdsVec(0));
+    } else {
+        EXPECT_EQ(stream->statusInfo().code(), ErrorCode::CACHE_STORE_STORE_FAILED);
+        EXPECT_EQ((std::vector<int>{0, 1, 2, 3}), stream->getCompleteTokenIds()->completeTokenIdsVec(0));
+    }
+    EXPECT_TRUE(stream->getProposeToken().empty());
 }
 
-TEST_F(MtpExecutorTest, testDSparkRemoteTpRankFailurePreventsPrefillDispatch) {
-    MtpExecutorTestConfig test_config;
-    test_config.gen_num_per_cycle    = 3;
-    test_config.vocab_size_override  = test_config.vocab_size;
-    test_config.sp_type              = SP_TYPE_DSPARK;
-    test_config.dspark_mask_token_id = 0;
-    test_config.role_type            = RoleType::PREFILL;
-    auto components                  = createMtpExecutorComponents(test_config);
-
-    GenerateStreamPtr stream = createContextStream(
-        components.model_config, components.runtime_config, components.resource_context, {0, 1, 2, 3});
-
-    GptModelInputs target_input;
-    target_input.combo_tokens      = torch::tensor({0, 1, 2, 3}, torch::kInt32);
-    target_input.input_lengths     = torch::tensor({4}, torch::kInt32);
-    target_input.prefix_lengths    = torch::tensor({0}, torch::kInt32);
-    target_input.lm_output_indexes = torch::tensor({3}, torch::kInt32);
-
-    GptModelOutputs target_output;
-    target_output.logits = torch::tensor({0.1f, 0.2f, 0.3f, 0.4f}).reshape({1, 4});
-    target_output.all_hidden_states =
-        torch::tensor({0.01f, 0.02f, 0.03f, 0.04f, 0.05f, 0.06f, 0.07f, 0.08f}).reshape({4, 2});
-    components.fake_target_model->setInputs({target_input});
-    components.fake_target_model->setOutputs({target_output});
-
-    GptModelInputs commit_input     = target_input;
-    commit_input.last_hidden_states = target_output.all_hidden_states;
-    components.fake_draft_prefill_model->setInputs({commit_input});
-    components.fake_draft_prefill_model->setOutputs({GptModelOutputs{}});
-    components.fake_draft_prefill_model->expectTargetVerify(false);
-
-    bool   observed_local_ok                                         = false;
-    size_t reduction_count                                           = 0;
-    components.executor->dspark_cache_store_status_reducer_for_test_ = [&observed_local_ok,
-                                                                        &reduction_count](bool local_ok) {
-        observed_local_ok = local_ok;
-        ++reduction_count;
-        return false;  // Simulate one different TP rank publishing a failure.
-    };
-
-    auto sampler_input  = SamplerInputs{target_output.logits};
-    auto sampler_output = SamplerOutput{torch::tensor({1}, torch::kInt32).reshape({1, 1})};
-    components.fake_sampler->setInputs({sampler_input});
-    components.fake_sampler->setOutputs({sampler_output});
-
-    setupFakeModels(components.executor.get(),
-                    std::move(components.fake_target_model),
-                    std::move(components.fake_draft_model),
-                    std::move(components.fake_fast_topk_sampler),
-                    std::move(components.fake_speculative_sampler),
-                    std::move(components.fake_sampler),
-                    std::move(components.fake_draft_prefill_model));
-
-    auto status = components.executor->process({stream});
-    ASSERT_TRUE(status.ok()) << status.ToString();
-    EXPECT_TRUE(observed_local_ok);
-    EXPECT_EQ(reduction_count, 1u);
-    EXPECT_TRUE(stream->hasError());
-    EXPECT_EQ((std::vector<int>{0, 1, 2, 3}), stream->getCompleteTokenIds()->completeTokenIdsVec(0));
-}
+INSTANTIATE_TEST_SUITE_P(
+    DSpark,
+    MtpExecutorPublicationTest,
+    ::testing::Values(
+        PublicationCase{"SingleRankSuccess", 1, PublicationOutcome::Success, PublicationOutcome::Success, true},
+        PublicationCase{"SingleRankBothFail", 1, PublicationOutcome::Exception, PublicationOutcome::Error, true},
+        PublicationCase{"AllRanksSuccess", 2, PublicationOutcome::Success, PublicationOutcome::Success, true},
+        PublicationCase{"PeerOnlyFailure", 2, PublicationOutcome::Success, PublicationOutcome::Success, false},
+        PublicationCase{"TargetError", 2, PublicationOutcome::Error, PublicationOutcome::Success, true},
+        PublicationCase{"DraftError", 2, PublicationOutcome::Success, PublicationOutcome::Error, true},
+        PublicationCase{"TargetException", 2, PublicationOutcome::Exception, PublicationOutcome::Success, true},
+        PublicationCase{"DraftException", 2, PublicationOutcome::Success, PublicationOutcome::Exception, true},
+        PublicationCase{"BothFail", 2, PublicationOutcome::Exception, PublicationOutcome::Error, true}),
+    [](const ::testing::TestParamInfo<PublicationCase>& info) { return info.param.name; });
 
 TEST_F(MtpExecutorTest, testMultiBatchPrefill) {
     MtpExecutorTestConfig test_config;
@@ -2002,7 +3213,7 @@ TEST_F(MtpExecutorTest, testMultiBatchPrefill) {
                     std::move(components.fake_sampler));
 
     // Verify executor was created successfully
-    auto status = components.executor->process({stream1, stream2});
+    auto status = components.executor->process(ScheduleOutput{{stream1, stream2}});
     ASSERT_TRUE(status.ok());
 
     // check stream result
@@ -2010,7 +3221,9 @@ TEST_F(MtpExecutorTest, testMultiBatchPrefill) {
     checkOutput(stream2, {2, 3, 0}, {0, 1}, {0.0, 0.0, 1.0, 0.0}, {1.13, 1.14});
 }
 
-void MtpExecutorTest::runSingleBatchDecodeScenario(bool with_prefill_only) {
+void MtpExecutorTest::runSingleBatchDecodeScenario(bool                         with_prefill_only,
+                                                   const MtpExecutorTestConfig* config_override,
+                                                   int64_t*                     out_kv_len_before) {
     // test single batch decode accept partial
     // input [0, 1, 2] + [3]
     // darft [3] + [2, 1, 3]
@@ -2023,7 +3236,11 @@ void MtpExecutorTest::runSingleBatchDecodeScenario(bool with_prefill_only) {
     MtpExecutorTestConfig test_config;
     test_config.gen_num_per_cycle   = propose_step;
     test_config.vocab_size_override = 4;
-    auto components                 = createMtpExecutorComponents(test_config);
+    if (config_override) {
+        test_config.enable_batch_record       = config_override->enable_batch_record;
+        test_config.record_decode_sample_rate = config_override->record_decode_sample_rate;
+    }
+    auto components = createMtpExecutorComponents(test_config);
 
     size_t batch_size = 1;
 
@@ -2031,7 +3248,8 @@ void MtpExecutorTest::runSingleBatchDecodeScenario(bool with_prefill_only) {
     auto stream1_hidden_states     = torch::tensor({{0.03f, 0.04f}});
     auto stream1_draft_token_probs = torch::tensor({{0.0f, 0.0f, 1.0f, 0.0f}});
 
-    StreamSpecUpdateInfo spec_update_info1{stream1_new_tokens, 1, 3, stream1_hidden_states, stream1_draft_token_probs};
+    StreamSpecUpdateInfo spec_update_info1{
+        stream1_new_tokens, 1, torch::tensor({3}, torch::kInt32), stream1_hidden_states, stream1_draft_token_probs};
 
     GenerateStreamPtr stream1 = createDecodeStream(
         components.model_config, components.runtime_config, components.resource_context, {0, 1}, spec_update_info1);
@@ -2054,6 +3272,10 @@ void MtpExecutorTest::runSingleBatchDecodeScenario(bool with_prefill_only) {
         prefill_only_input.skip_lm_head          = true;
         prefill_only_input.capture_hidden_states = true;
     }
+
+    /** A disabled sampling request stays greedy even when its configured top_k is not one. */
+    stream1->generateConfig()->do_sample = false;
+    stream1->generateConfig()->top_k     = 4;
 
     // set 3 step draft model outputs
     auto draft_input_1  = GptModelInputs{};
@@ -2113,6 +3335,10 @@ void MtpExecutorTest::runSingleBatchDecodeScenario(bool with_prefill_only) {
     target_output.all_hidden_states =
         torch::tensor({0.01f, 0.02f, 0.03f, 0.04f, 0.05f, 0.06f, 0.07f, 0.08f, 0.09f, 0.10f})
             .reshape({(int64_t)(propose_step + 1), 2});
+    target_output.mtp_target_hidden_states = target_output.all_hidden_states;
+    // Replay returns the current features above even if the model's Python
+    // attribute still refers to rows from graph capture.
+    components.fake_target_model->setMtpTargetHiddenStates(torch::full_like(target_output.all_hidden_states, -1));
 
     next_draft_input.last_hidden_states = target_output.all_hidden_states.narrow(0, 0, 3);
 
@@ -2189,6 +3415,7 @@ void MtpExecutorTest::runSingleBatchDecodeScenario(bool with_prefill_only) {
     auto* active_draft_model       = components.fake_draft_model.get();
     auto* draft_prefill_fake_model = components.fake_draft_prefill_model.get();
     auto* fake_target_model        = components.fake_target_model.get();
+    auto* fake_speculative_sampler = components.fake_speculative_sampler.get();
 
     // Replace models with fake models
     setupFakeModels(components.executor.get(),
@@ -2200,8 +3427,19 @@ void MtpExecutorTest::runSingleBatchDecodeScenario(bool with_prefill_only) {
                     std::move(components.fake_draft_prefill_model));
 
     // Verify executor was created successfully
-    auto status = with_prefill_only ? components.executor->process({prefill_only_stream, stream1}) :
-                                      components.executor->process({stream1});
+    // Mirror the production enqueue path so recorded rows carry request
+    // identity, then capture the pre-step cached length (kv before verify) on
+    // the same thread that builds the record rows: the decode step reads the
+    // same value after waitPreviousBookkeeping, before any update commits new
+    // tokens.
+    if (config_override && config_override->enable_batch_record) {
+        stream1->recordSchedulerEnqueueTime(autil::TimeUtility::currentTimeInMicroSeconds());
+    }
+    if (out_kv_len_before && !with_prefill_only) {
+        *out_kv_len_before = stream1->seqLength() - 1;
+    }
+    auto status = with_prefill_only ? components.executor->process(ScheduleOutput{{prefill_only_stream, stream1}}) :
+                                      components.executor->process(ScheduleOutput{{stream1}});
     ASSERT_TRUE(status.ok());
     if (with_prefill_only) {
         EXPECT_TRUE(prefill_only_stream->hasEvent(StreamEvents::GenerateDone));
@@ -2211,6 +3449,12 @@ void MtpExecutorTest::runSingleBatchDecodeScenario(bool with_prefill_only) {
         EXPECT_TRUE(prefill_output.value().generate_outputs[0].finished);
         EXPECT_EQ(prefill_output.value().generate_outputs[0].output_ids.sizes(), (torch::IntArrayRef{1, 0}));
     }
+    const auto& do_sample = fake_speculative_sampler->last_params.do_sample;
+    ASSERT_TRUE(do_sample.defined());
+    EXPECT_TRUE(do_sample.device().is_cpu());
+    ASSERT_EQ(do_sample.scalar_type(), torch::kBool);
+    ASSERT_EQ(do_sample.sizes().vec(), (std::vector<int64_t>{1}));
+    EXPECT_FALSE(do_sample[0].item<bool>());
     EXPECT_EQ(active_draft_model->forwardCount(), propose_step - 1);
     EXPECT_EQ(draft_prefill_fake_model->forwardCount(), 1u);
     if (with_prefill_only) {
@@ -2244,11 +3488,12 @@ TEST_F(MtpExecutorTest, testDecodeSpecLogitsCapReplacesInvalidDraftWithTargetTok
     auto                 stream_new_tokens        = torch::tensor({{2}}, torch::kInt32);
     auto                 stream_hidden_states     = torch::tensor({{0.03f, 0.04f}});
     auto                 stream_draft_token_probs = torch::tensor({{0.0f, 0.0f, 0.0f, 1.0f}});
-    StreamSpecUpdateInfo spec_update_info{stream_new_tokens, 1, 3, stream_hidden_states, stream_draft_token_probs};
+    StreamSpecUpdateInfo spec_update_info{
+        stream_new_tokens, 1, torch::tensor({3}, torch::kInt32), stream_hidden_states, stream_draft_token_probs};
 
     GenerateStreamPtr stream = createDecodeStream(
         components.model_config, components.runtime_config, components.resource_context, {0, 1}, spec_update_info);
-    stream->logits_processor_list_.push_back(
+    stream->sampling_state_.logits_processors.push_back(
         std::make_shared<RejectDraftTokenSpecProcessor>(3, stream->outputTokenLen()));
 
     auto draft_input_1               = GptModelInputs{};
@@ -2283,9 +3528,19 @@ TEST_F(MtpExecutorTest, testDecodeSpecLogitsCapReplacesInvalidDraftWithTargetTok
     next_draft_output.all_hidden_states = torch::tensor({0.21f, 0.22f}).reshape({1, 2});
 
     components.fake_draft_model->setInputs({draft_input_1, next_draft_input});
+    // Transactional targets disable the speculative early async prepare. The
+    // draft must instead prepare from the final post-rejection ragged input,
+    // after the accept-len cap changed the preliminary 3 to 1.
+    components.fake_draft_model->setPrepareInputs({next_draft_input});
     components.fake_draft_model->setOutputs({draft_output_1, next_draft_output});
     components.fake_target_model->setInputs({target_input});
     components.fake_target_model->setOutputs({target_output});
+    auto  transaction_events = std::make_shared<std::vector<std::string>>();
+    auto* target_model       = components.fake_target_model.get();
+    auto* draft_model        = components.fake_draft_model.get();
+    target_model->enableSpeculativeTargetCommit();
+    target_model->setEventLog(transaction_events, "target");
+    components.fake_draft_model->setEventLog(transaction_events, "draft");
 
     auto draft_sampler_output_1 = spec::FastTopKSamplerOutput{torch::tensor({1.0f, 0.0f, 0.0f, 0.0f}).reshape({1, 4}),
                                                               torch::tensor({0}, torch::kInt32).reshape({1, 1})};
@@ -2306,8 +3561,11 @@ TEST_F(MtpExecutorTest, testDecodeSpecLogitsCapReplacesInvalidDraftWithTargetTok
     auto speculative_sampler_output              = spec::SpeculativeSamplerOutput();
     speculative_sampler_output.accept_tokens_cpu = forced_accept_tokens;
     speculative_sampler_output.accept_tokens     = forced_accept_tokens.to(torch::kCUDA);
-    speculative_sampler_output.accept_len_cpu    = torch::tensor({1}, torch::kInt32);
-    speculative_sampler_output.accept_len        = speculative_sampler_output.accept_len_cpu.to(torch::kCUDA);
+    // The rejection sampler initially accepts all rows; the logits processor
+    // cap lowers the final accepted length to one. The target transaction must
+    // observe the capped value, not this preliminary value.
+    speculative_sampler_output.accept_len_cpu = torch::tensor({3}, torch::kInt32);
+    speculative_sampler_output.accept_len     = speculative_sampler_output.accept_len_cpu.to(torch::kCUDA);
     components.fake_speculative_sampler->setOutputs({speculative_sampler_output});
 
     setupFakeModels(components.executor.get(),
@@ -2317,8 +3575,36 @@ TEST_F(MtpExecutorTest, testDecodeSpecLogitsCapReplacesInvalidDraftWithTargetTok
                     std::move(components.fake_speculative_sampler),
                     std::move(components.fake_sampler));
 
-    auto status = components.executor->process({stream});
+    auto status = components.executor->process(ScheduleOutput{{stream}});
     ASSERT_TRUE(status.ok());
+
+    EXPECT_EQ(toVec<int32_t>(target_model->preparedAcceptLen()), (std::vector<int32_t>{1}));
+    EXPECT_EQ(target_model->speculativeTargetCommitCount(), 1u);
+    EXPECT_EQ(target_model->speculativeTargetAbortCount(), 0u);
+    EXPECT_EQ(target_model->speculativeTargetFinalizeCount(), 1u);
+    EXPECT_FALSE(target_model->speculativeTargetUndoRetained());
+    EXPECT_EQ(target_model->prepareAttentionCount(), 1u);
+    EXPECT_EQ(draft_model->prepareAttentionCount(), 1u);
+    auto target_prepare = std::find(transaction_events->begin(), transaction_events->end(), "target.prepare_attention");
+    auto target_forward = std::find(transaction_events->begin(), transaction_events->end(), "target.forward");
+    auto prepare_commit =
+        std::find(transaction_events->begin(), transaction_events->end(), "target.prepare_target_commit");
+    auto finish_commit   = std::find(transaction_events->begin(), transaction_events->end(), "target.commit_target");
+    auto finalize_commit = std::find(transaction_events->begin(), transaction_events->end(), "target.finalize_target");
+    ASSERT_NE(target_prepare, transaction_events->end());
+    ASSERT_NE(target_forward, transaction_events->end());
+    ASSERT_NE(prepare_commit, transaction_events->end());
+    ASSERT_NE(finish_commit, transaction_events->end());
+    ASSERT_NE(finalize_commit, transaction_events->end());
+    EXPECT_LT(target_prepare, target_forward);
+    EXPECT_LT(target_forward, prepare_commit);
+    EXPECT_LT(prepare_commit, finish_commit);
+    EXPECT_LT(finish_commit, finalize_commit);
+    auto draft_prepare = std::find(finalize_commit + 1, transaction_events->end(), "draft.prepare_attention");
+    auto draft_forward = std::find(finalize_commit + 1, transaction_events->end(), "draft.forward");
+    ASSERT_NE(draft_prepare, transaction_events->end());
+    ASSERT_NE(draft_forward, transaction_events->end());
+    EXPECT_LT(draft_prepare, draft_forward);
 
     checkOutput(stream, {0, 1, 2, 1}, {1, 2}, {0.0, 0.0, 1.0, 0.0}, {0.21, 0.22});
 }
@@ -2376,16 +3662,15 @@ TEST_F(MtpExecutorTest, testDSparkGammaThreeSpecLogitsVerifyRunsOnAsyncWorker) {
     sp_buffer->tokens                     = torch::empty({1, 1}, torch::kInt32);
     stream->setSPOutputBuffer(sp_buffer);
 
-    // Simulate the commit-only prefill handoff: append the first target token
-    // but leave proposal/probability/hidden state empty. The first decode
-    // round must produce its proposal at the round head.
-    StreamSpecUpdateInfo spec_update_info{torch::tensor({{2}}, torch::kInt32), 1, -1, {}, {}};
+    /** PD handoff contains no draft state; decode builds proposals from the committed target anchor. */
+    StreamSpecUpdateInfo spec_update_info{
+        torch::tensor({{2}}, torch::kInt32), 1, torch::Tensor(), torch::Tensor(), torch::Tensor()};
     stream->specUpdate(spec_update_info);
     EXPECT_TRUE(stream->getProposeToken().empty());
     EXPECT_FALSE(stream->getProposeTokensGpu().defined());
 
     auto processor = std::make_shared<RejectDraftTokenSpecProcessor>(3, stream->outputTokenLen());
-    stream->logits_processor_list_.push_back(processor);
+    stream->sampling_state_.logits_processors.push_back(processor);
     const auto main_thread_id = std::this_thread::get_id();
 
     GptModelInputs target_input;
@@ -2428,7 +3713,7 @@ TEST_F(MtpExecutorTest, testDSparkGammaThreeSpecLogitsVerifyRunsOnAsyncWorker) {
     draft_input.prefix_lengths    = torch::tensor({2}, torch::kInt32);
     draft_input.lm_output_indexes = torch::arange(0, gamma, torch::kInt32);
 
-    // Commit call: dense verify rows at the old prefix (accept-independent).
+    /** COMMIT writes dense verify features; the next prefix excludes rejected rows. */
     GptModelInputs commit_input;
     commit_input.combo_tokens       = target_input.combo_tokens;
     commit_input.input_lengths      = torch::tensor({gamma + 1}, torch::kInt32);
@@ -2461,7 +3746,7 @@ TEST_F(MtpExecutorTest, testDSparkGammaThreeSpecLogitsVerifyRunsOnAsyncWorker) {
                     std::move(components.fake_sampler),
                     std::move(components.fake_draft_prefill_model));
 
-    auto status = components.executor->process({stream});
+    auto status = components.executor->process(ScheduleOutput{{stream}});
     ASSERT_TRUE(status.ok()) << status.ToString();
     EXPECT_NE(std::thread::id(), processor->invocationThreadId());
     EXPECT_NE(main_thread_id, processor->invocationThreadId());
@@ -2651,6 +3936,79 @@ TEST_F(MtpExecutorTest, testDSparkDraftUsesDenseSequentialMarkovDistribution) {
     }
 }
 
+TEST_F(MtpExecutorTest, testDSparkBFloat16MarkovUsesPreviousProposalAtGammaFiveAndSeven) {
+    constexpr int32_t batch_size = 2;
+    constexpr int32_t vocab_size = 5;
+    for (const int32_t gamma: {5, 7}) {
+        SCOPED_TRACE(gamma);
+        MtpExecutorTestConfig test_config;
+        test_config.vocab_size           = vocab_size;
+        test_config.gen_num_per_cycle    = gamma;
+        test_config.vocab_size_override  = vocab_size;
+        test_config.sp_type              = SP_TYPE_DSPARK;
+        test_config.dspark_mask_token_id = 0;
+        auto components                  = createMtpExecutorComponents(test_config);
+
+        auto first_stream = createContextStream(
+            components.model_config, components.runtime_config, components.resource_context, {0, 1});
+        first_stream->generateConfig()->do_sample   = true;
+        first_stream->generateConfig()->top_k       = 0;
+        first_stream->generateConfig()->top_p       = 0.4f;
+        first_stream->generateConfig()->temperature = 0.7f;
+        auto second_stream = createContextStream(
+            components.model_config, components.runtime_config, components.resource_context, {1, 2});
+        second_stream->generateConfig()->do_sample   = true;
+        second_stream->generateConfig()->top_k       = 0;
+        second_stream->generateConfig()->top_p       = 0.9f;
+        second_stream->generateConfig()->temperature = 1.7f;
+        StreamGroups stream_groups({first_stream, second_stream});
+
+        auto markov_w1 = torch::tensor({0.0f, 0.3f, 0.6f, 0.9f, 1.2f}, torch::kBFloat16)
+                             .reshape({vocab_size, 1})
+                             .to(torch::kCUDA);
+        auto markov_w2 = torch::tensor({-0.4f, -0.2f, 0.0f, 0.2f, 0.4f}, torch::kBFloat16)
+                             .reshape({vocab_size, 1})
+                             .to(torch::kCUDA);
+        components.executor->dspark_markov_w1_ = markov_w1;
+        components.executor->dspark_markov_w2_ = markov_w2;
+
+        auto base_logits = torch::zeros(
+            {batch_size, gamma, vocab_size}, torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
+        // Make the first proposal a different, effectively deterministic token
+        // for both streams, so step one must not keep conditioning on anchors.
+        base_logits.select(1, 0).select(1, 2).fill_(40.0f);
+        auto anchors = torch::tensor({0, 1}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+
+        auto output = components.executor->sampleDSparkDraft(
+            stream_groups, base_logits.reshape({batch_size * gamma, vocab_size}), anchors);
+
+        ASSERT_EQ((std::vector<int64_t>{batch_size, gamma, vocab_size}), output.all_probs.sizes().vec());
+        EXPECT_EQ((std::vector<int32_t>{2, 2}), toVec<int32_t>(output.token_ids.select(1, 0).cpu()));
+        EXPECT_TRUE(torch::allclose(output.all_probs.sum(-1).cpu(), torch::ones({batch_size, gamma})));
+        EXPECT_EQ(output.all_probs.gt(0).sum().item<int64_t>(), batch_size * gamma * vocab_size);
+
+        auto previous_tokens = anchors.to(torch::kLong);
+        auto temperatures = torch::tensor({0.7f, 1.7f}, torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA))
+                                .unsqueeze(1);
+        for (int64_t step = 0; step < gamma; ++step) {
+            // Preserve BF16 matmul rounding before converting its bias to the
+            // FP32 base-logit domain, exactly as sampleDSparkDraft does.
+            auto markov_bias =
+                torch::mm(markov_w1.index_select(0, previous_tokens), markov_w2.transpose(0, 1)).to(torch::kFloat32);
+            auto expected_q = torch::softmax((base_logits.select(1, step) + markov_bias) / temperatures, -1);
+            EXPECT_TRUE(torch::allclose(output.all_probs.select(1, step), expected_q, 1e-5, 1e-6));
+            if (step == 1) {
+                auto anchor_bias =
+                    torch::mm(markov_w1.index_select(0, anchors.to(torch::kLong)), markov_w2.transpose(0, 1))
+                        .to(torch::kFloat32);
+                auto anchor_q = torch::softmax((base_logits.select(1, step) + anchor_bias) / temperatures, -1);
+                EXPECT_FALSE(torch::allclose(expected_q, anchor_q));
+            }
+            previous_tokens = output.token_ids.select(1, step).to(torch::kLong);
+        }
+    }
+}
+
 TEST_F(MtpExecutorTest, testDSparkReducedVocabFeedsMappedTargetTokenIntoMarkovChain) {
     constexpr int32_t gamma             = 2;
     constexpr int32_t draft_vocab_size  = 3;
@@ -2690,11 +4048,12 @@ TEST_F(MtpExecutorTest, testDecodeOneStepSpecLogitsCapReplacesInvalidDraftWithTa
     auto                 stream_new_tokens        = torch::tensor({{2}}, torch::kInt32);
     auto                 stream_hidden_states     = torch::tensor({{0.03f, 0.04f}});
     auto                 stream_draft_token_probs = torch::tensor({{0.0f, 0.0f, 0.0f, 1.0f}});
-    StreamSpecUpdateInfo spec_update_info{stream_new_tokens, 1, 3, stream_hidden_states, stream_draft_token_probs};
+    StreamSpecUpdateInfo spec_update_info{
+        stream_new_tokens, 1, torch::tensor({3}, torch::kInt32), stream_hidden_states, stream_draft_token_probs};
 
     GenerateStreamPtr stream = createDecodeStream(
         components.model_config, components.runtime_config, components.resource_context, {0, 1}, spec_update_info);
-    stream->logits_processor_list_.push_back(
+    stream->sampling_state_.logits_processors.push_back(
         std::make_shared<RejectDraftTokenSpecProcessor>(3, stream->outputTokenLen()));
 
     auto target_input              = GptModelInputs{};
@@ -2749,13 +4108,54 @@ TEST_F(MtpExecutorTest, testDecodeOneStepSpecLogitsCapReplacesInvalidDraftWithTa
                     std::move(components.fake_speculative_sampler),
                     std::move(components.fake_sampler));
 
-    auto status = components.executor->process({stream});
+    auto status = components.executor->process(ScheduleOutput{{stream}});
     ASSERT_TRUE(status.ok());
 
     checkOutput(stream, {0, 1, 2, 1}, {1, 2}, {0.0, 0.0, 1.0, 0.0}, {});
 }
 
+TEST_F(MtpExecutorTest, testDraftPrefillReadsHiddenFromActualCommitModel) {
+    auto           components   = createMtpExecutorComponents(MtpExecutorTestConfig{});
+    auto*          commit_model = components.fake_target_model.get();
+    auto*          draft_model  = components.fake_draft_model.get();
+    GptModelInputs input;
+    input.combo_tokens      = torch::tensor({11, 12}, torch::kInt32);
+    input.input_lengths     = torch::tensor({2}, torch::kInt32);
+    input.prefix_lengths    = torch::tensor({3}, torch::kInt32);
+    input.sequence_lengths  = torch::empty({0}, torch::kInt32);
+    input.lm_output_indexes = torch::tensor({1}, torch::kInt32);
+    GptModelOutputs output;
+    output.all_hidden_states = torch::zeros({2, 2});
+    auto commit_hidden       = torch::arange(16, torch::kFloat32).reshape({4, 4});
+    commit_model->setInputs({input});
+    commit_model->setOutputs({output});
+    commit_model->setMtpTargetHiddenStates(commit_hidden);
+    draft_model->setMtpTargetHiddenStates(torch::full({4, 4}, -1.0f));
+    components.executor->sp_prefill_draft_model_ = std::move(components.fake_target_model);
+    components.executor->draft_model_            = std::move(components.fake_draft_model);
+
+    auto resolved_output = components.executor->runDraftPrefillForward(input);
+    EXPECT_TRUE(torch::equal(resolved_output.all_hidden_states, commit_hidden.narrow(0, 0, 2)));
+    EXPECT_EQ(resolved_output.all_hidden_states.data_ptr(), commit_hidden.data_ptr());
+    EXPECT_EQ(commit_model->mtp_hidden_requests, (std::vector<int64_t>{2}));
+    EXPECT_EQ(commit_model->forwardCount(), 1);
+    EXPECT_TRUE(draft_model->mtp_hidden_requests.empty());
+    EXPECT_EQ(draft_model->forwardCount(), 0);
+}
+
 TEST_F(MtpExecutorTest, testMultiBatchDecode) {
+    runMultiBatchDecode(false);
+}
+
+TEST_F(MtpExecutorTest, testMultiBatchDecodeCompactsMtpHiddenBuffer) {
+    runMultiBatchDecode(true);
+}
+
+void MtpExecutorTest::runMultiBatchDecode(bool use_mtp_hidden_buffer) {
+    runMultiBatchDecodeScenario(-1, use_mtp_hidden_buffer);
+}
+
+void MtpExecutorTest::runMultiBatchDecodeScenario(int seed_mode, bool use_mtp_hidden_buffer) {
     // test multi batch decode not accept & accept all
     // input s1:[0, 1, 2, 3] + [2] s2:[3, 2, 1] + [3]
     // darft s1:[2]+[1,2,3] s2:[3]+[0,2,2]
@@ -2781,8 +4181,10 @@ TEST_F(MtpExecutorTest, testMultiBatchDecode) {
     auto stream2_hidden_states     = torch::tensor({{2.1f, 2.12f}});
     auto stream2_draft_token_probs = torch::tensor({{0.0f, 0.0f, 0.0f, 1.0f}});
 
-    StreamSpecUpdateInfo spec_update_info1{stream1_new_tokens, 1, 2, stream1_hidden_states, stream1_draft_token_probs};
-    StreamSpecUpdateInfo spec_update_info2{stream2_new_tokens, 1, 3, stream2_hidden_states, stream2_draft_token_probs};
+    StreamSpecUpdateInfo spec_update_info1{
+        stream1_new_tokens, 1, torch::tensor({2}, torch::kInt32), stream1_hidden_states, stream1_draft_token_probs};
+    StreamSpecUpdateInfo spec_update_info2{
+        stream2_new_tokens, 1, torch::tensor({3}, torch::kInt32), stream2_hidden_states, stream2_draft_token_probs};
 
     GenerateStreamPtr stream1 = createDecodeStream(
         components.model_config, components.runtime_config, components.resource_context, {0, 1, 2}, spec_update_info1);
@@ -2850,19 +4252,45 @@ TEST_F(MtpExecutorTest, testMultiBatchDecode) {
                        0.11f, 0.12f, 0.13f, 0.14f, 0.15f, 0.16f, 0.17f, 0.18f, 0.19f, 0.20f})
             .reshape({(int64_t)(batch_size * (propose_step + 1)), 2});
 
-    next_draft_input.last_hidden_states =
-        torch::cat({target_output.all_hidden_states.narrow(0, 0, 1), target_output.all_hidden_states.narrow(0, 5, 5)});
+    auto target_hidden = target_output.all_hidden_states;
+    if (use_mtp_hidden_buffer) {
+        /** Extra capacity and distinct values expose both fallback misuse and a post-COMPACT prefix overwrite. */
+        auto mtp_hidden_buffer = torch::arange(24, torch::kFloat32).reshape({12, 2}) + 100;
+        components.fake_target_model->setMtpTargetHiddenStates(mtp_hidden_buffer);
+        target_hidden = mtp_hidden_buffer.narrow(0, 0, 10);
+    }
+    next_draft_input.last_hidden_states = torch::cat({target_hidden.narrow(0, 0, 1), target_hidden.narrow(0, 5, 5)});
 
-    // PPU must retain the accepted pre-HC rows [0, 5..9]. Other builds retain
-    // their existing raw-prefix override; this fix must not change that path.
-    components.fake_target_model->setMtpTargetHiddenStates(target_output.all_hidden_states);
-#if !USE_PPU
-    next_draft_input.last_hidden_states = target_output.all_hidden_states.narrow(0, 0, 6);
-#endif
-    target_output.all_hidden_states = torch::zeros_like(target_output.all_hidden_states);
-
-    components.fake_draft_model->setInputs({draft_input_1, draft_input_2, draft_input_3, next_draft_input});
-    components.fake_draft_model->setOutputs({draft_output_1, draft_output_2, draft_output_3, next_draft_output});
+    auto*      draft_model    = components.fake_draft_model.get();
+    FakeModel* seed_model     = nullptr;
+    auto       snapshot       = torch::tensor({{11, 12}, {21, 22}}, torch::kInt32).to(torch::kCUDA);
+    auto       previous_seeds = torch::tensor({{31, 32}, {41, 42}}, torch::kInt32).to(torch::kCUDA);
+    if (seed_mode >= 0) {
+        components.executor->mtp_indexer_share_enabled_ = true;
+        components.executor->mtp_indexer_topk_          = 2;
+        draft_model->indexer_snapshot_                  = snapshot;
+        // Request order differs from the previous batch's seed row order.
+        auto state1                 = stream1->getMtpAsyncDeviceState();
+        state1.mtp_indexer_topk_gpu = previous_seeds.narrow(0, 1, 1);
+        stream1->setMtpAsyncDeviceState(state1);
+        if (seed_mode == 1) {
+            auto state2                 = stream2->getMtpAsyncDeviceState();
+            state2.mtp_indexer_topk_gpu = previous_seeds.narrow(0, 0, 1);
+            stream2->setMtpAsyncDeviceState(state2);
+        }
+    }
+    if (seed_mode == 0) {
+        auto seed  = std::make_unique<FakeModel>();
+        seed_model = seed.get();
+        seed->setInputs({draft_input_1});
+        seed->setOutputs({draft_output_1});
+        components.executor->seed_decode_draft_model_ = std::move(seed);
+        draft_model->setInputs({draft_input_2, draft_input_3, next_draft_input});
+        draft_model->setOutputs({draft_output_2, draft_output_3, next_draft_output});
+    } else {
+        draft_model->setInputs({draft_input_1, draft_input_2, draft_input_3, next_draft_input});
+        draft_model->setOutputs({draft_output_1, draft_output_2, draft_output_3, next_draft_output});
+    }
 
     components.fake_target_model->setInputs({target_input});
     components.fake_target_model->setOutputs({target_output});
@@ -2927,6 +4355,8 @@ TEST_F(MtpExecutorTest, testMultiBatchDecode) {
     components.fake_speculative_sampler->setInputs({draft_spec_sample_input, target_spec_sample_input});
     components.fake_speculative_sampler->setOutputs({speculative_sampler_output});
 
+    auto* target_model = components.fake_target_model.get();
+
     // Replace models with fake models
     setupFakeModels(components.executor.get(),
                     std::move(components.fake_target_model),
@@ -2936,12 +4366,34 @@ TEST_F(MtpExecutorTest, testMultiBatchDecode) {
                     std::move(components.fake_sampler));
 
     // Verify executor was created successfully
-    auto status = components.executor->process({stream1, stream2});
+    auto status = components.executor->process(ScheduleOutput{{stream1, stream2}});
     ASSERT_TRUE(status.ok());
+    if (seed_mode >= 0) {
+        if (seed_mode == 1) {
+            EXPECT_TRUE(torch::equal(draft_model->loaded_indexer_seed_, previous_seeds.flip({0})));
+            EXPECT_EQ(draft_model->forwardCount(), 4);
+        } else {
+            EXPECT_FALSE(draft_model->loaded_indexer_seed_.defined());
+            EXPECT_EQ(seed_model->forwardCount(), 1);
+            EXPECT_EQ(draft_model->forwardCount(), 3);
+        }
+        snapshot.zero_();
+        EXPECT_EQ(toVec<int>(stream1->getMtpAsyncDeviceState().mtp_indexer_topk_gpu.cpu()), (vector<int>{11, 12}));
+        EXPECT_EQ(toVec<int>(stream2->getMtpAsyncDeviceState().mtp_indexer_topk_gpu.cpu()), (vector<int>{21, 22}));
+    }
 
     // check stream result
     checkOutput(stream1, {0, 1, 2, 3, 3}, {3, 1}, {0, 1, 0, 0}, {0.1, 0.11});
     checkOutput(stream2, {3, 2, 1, 3, 0, 2, 2, 1}, {1, 2}, {0.0, 1.0, 0.0, 0.0}, {1.5, 1.55});
+    EXPECT_EQ(target_model->mtp_hidden_requests, (std::vector<int64_t>{10}));
+}
+
+TEST_F(MtpExecutorTest, testIndexerSeedsFollowRequestOrderAndSnapshotIsIsolated) {
+    runMultiBatchDecodeScenario(1);
+}
+
+TEST_F(MtpExecutorTest, testMissingIndexerSeedUsesSeedGraphOnlyForFirstProposal) {
+    runMultiBatchDecodeScenario(0);
 }
 
 TEST_F(MtpExecutorTest, testDraftModelDecodeExpandsTargetVerifyPositionIds) {
@@ -3050,6 +4502,19 @@ TEST_F(MtpExecutorTest, testDraftModelDecodeExpandsTargetVerifyPositionIds) {
     EXPECT_EQ((std::vector<int>{5, 5, 5, 6, 6, 6, 7, 7, 7, 8,  8,  8,  9,  9,  9,
                                 7, 7, 7, 8, 8, 8, 9, 9, 9, 10, 10, 10, 11, 11, 11}),
               toVec<int>(model_input.combo_position_ids));
+
+    // Multimodal decode retains a B-row mask; target verification consumes
+    // B * (gamma + 1) generated text rows and must not reuse that mask.
+    model_input.text_tokens_mask = torch::ones({(int64_t)batch_size}, torch::kInt32);
+    components.fake_target_model->setInputs({model_input});
+    components.fake_target_model->setOutputs(
+        {createRandomGptModelOutputs(batch_size * (propose_step + 1), vocab_size, 2)});
+    components.fake_target_model->forward_hook = [](GptModelInputs& inputs) {
+        EXPECT_TRUE(inputs.is_target_verify);
+        EXPECT_FALSE(inputs.text_tokens_mask.defined());
+    };
+    components.executor->setTargetModel(std::move(components.fake_target_model));
+    components.executor->runTargetVerifyForward(model_input, stream_groups);
 }
 
 TEST_F(MtpExecutorTest, testDSparkDraftMasksInvalidTemperatureAndUsesProbabilitySampling) {
@@ -3114,7 +4579,7 @@ TEST_F(MtpExecutorTest, testDSparkFakeDecodeStartsWithoutProposalState) {
     EXPECT_FALSE(stream->getProposeTokensGpu().defined());
 
     StreamSpecUpdateInfo update_info{
-        torch::tensor({7}, torch::kInt32).reshape({1, 1}), 1, -1, torch::Tensor(), torch::Tensor()};
+        torch::tensor({7}, torch::kInt32).reshape({1, 1}), 1, torch::Tensor(), torch::Tensor(), torch::Tensor()};
     update_info.speculative_propose_step = 3;
     update_info.accepted_draft_tokens    = 2;
     stream->specUpdate(update_info);
@@ -3125,8 +4590,322 @@ TEST_F(MtpExecutorTest, testDSparkFakeDecodeStartsWithoutProposalState) {
     EXPECT_EQ((std::vector<int32_t>{1, 1, 0}), stream->speculativeAcceptedTokensPerPos());
 }
 
-TEST_F(MtpExecutorTest, testDispatchStatePrepareKernel) {
-    // Test invokeMtpDispatchStatePrepare correctness
+TEST_F(MtpExecutorTest, testFakeDecodeUsesHyperConnectionInputHiddenSize) {
+    constexpr int32_t gamma      = 3;
+    constexpr int32_t vocab_size = 16;
+
+    ModelConfig     model_config;
+    RuntimeConfig   runtime_config;
+    ResourceContext resource_context;
+    model_config.max_seq_len = 64;
+    model_config.vocab_size  = vocab_size;
+    model_config.hidden_size = 8;
+    model_config.hc_mult     = 4;
+    model_config.data_type   = TYPE_FP16;
+
+    auto stream = MtpExecutor::createMinFakeDecodeStream(
+        gamma, model_config, runtime_config, resource_context, vocab_size, false);
+    auto sp_buffer = stream->getSPOutputBuffer();
+    ASSERT_NE(sp_buffer, nullptr);
+    ASSERT_TRUE(sp_buffer->hidden_states.defined());
+    EXPECT_EQ((std::vector<int64_t>{1, 32}), sp_buffer->hidden_states.sizes().vec());
+}
+
+TEST_F(MtpExecutorTest, MixedPreviousTargetTokensUseDeviceStateWithoutBookkeepingWait) {
+    auto components = createMtpExecutorComponents(MtpExecutorTestConfig{});
+    auto steady =
+        createContextStream(components.model_config, components.runtime_config, components.resource_context, {0, 1});
+    auto fresh =
+        createContextStream(components.model_config, components.runtime_config, components.resource_context, {1, 2});
+    auto stale    = std::make_shared<SpeculativeExecutorStreamOutput>();
+    stale->tokens = torch::tensor({-999}, torch::kInt32);
+    steady->setSPOutputBuffer(stale);
+    auto initial    = std::make_shared<SpeculativeExecutorStreamOutput>();
+    initial->tokens = torch::tensor({20}, torch::kInt32);
+    fresh->setSPOutputBuffer(initial);
+    GenerateStream::MtpAsyncDeviceState state;
+    state.accept_tokens_gpu = torch::tensor({10, 11, 12}, torch::kInt32).cuda();
+    state.accept_len_gpu    = torch::tensor({2}, torch::kInt32).cuda();
+    steady->setMtpAsyncDeviceState(state);
+    steady->incPendingAsyncBookkeeping();
+    bool          from_device = false;
+    torch::Tensor result;
+    try {
+        result = components.executor->gatherPreviousTargetTokens(StreamGroups({steady, fresh}), 2, true, from_device);
+    } catch (...) {
+        steady->decPendingAsyncBookkeepingAndMaybeRelease();
+        throw;
+    }
+    // No worker will finish until the call above returns, so an inserted join
+    // would deadlock. The poisoned host row must never reach the output.
+    EXPECT_TRUE(steady->hasPendingAsyncBookkeeping());
+    steady->decPendingAsyncBookkeepingAndMaybeRelease();
+    EXPECT_TRUE(from_device);
+    EXPECT_EQ((std::vector<int>{11, 20}), toVec<int>(result));
+    initial->tokens.fill_(21);
+    result = components.executor->gatherPreviousTargetTokens(StreamGroups({fresh}), 1, true, from_device);
+    EXPECT_FALSE(from_device);
+    EXPECT_EQ((std::vector<int>{21}), toVec<int>(result));
+}
+
+TEST_F(MtpExecutorTest, HostTargetStatusDoesNotAllocateDeviceStatusAndPropagatesFailure) {
+    auto  components = createMtpExecutorComponents(MtpExecutorTestConfig{});
+    auto* model      = components.fake_target_model.get();
+    model->enableSpeculativeTargetCommit();
+    components.executor->setTargetModel(std::move(components.fake_target_model));
+    components.executor->parallelism_config_.tp_size = 2;
+    std::vector<bool> seen;
+    model->host_status_reducer = [&seen](bool ok) -> std::optional<bool> {
+        seen.push_back(ok);
+        return false;
+    };
+    EXPECT_FALSE(components.executor->reduceSpeculativeTargetPrepareStatus(true));
+    EXPECT_FALSE(components.executor->reduceSpeculativeTargetPrepareStatus(false));
+    EXPECT_EQ(seen, (std::vector<bool>{true, false}));
+    model->host_status_reducer = [](bool ok) -> std::optional<bool> { return ok; };
+    EXPECT_TRUE(components.executor->reduceSpeculativeTargetPrepareStatus(true));
+    model->host_status_reducer = [](bool) -> std::optional<bool> { throw std::runtime_error("poisoned host status"); };
+    EXPECT_THROW(components.executor->reduceSpeculativeTargetPrepareStatus(true), std::runtime_error);
+    model->host_status_reducer = {};
+    EXPECT_THROW(components.executor->reduceSpeculativeTargetPrepareStatus(true), std::runtime_error);
+    // TP1 remains local and never enters the transport, even when configured.
+    components.executor->parallelism_config_.tp_size = 1;
+    EXPECT_TRUE(components.executor->reduceSpeculativeTargetPrepareStatus(true));
+    EXPECT_FALSE(components.executor->reduceSpeculativeTargetPrepareStatus(false));
+}
+
+TEST_F(MtpExecutorTest, testSpeculativeTargetCommitDefaultIsNoop) {
+    MtpExecutorTestConfig test_config;
+    test_config.gen_num_per_cycle = 2;
+    auto components               = createMtpExecutorComponents(test_config);
+
+    auto* target_model = components.fake_target_model.get();
+    components.executor->setTargetModel(std::move(components.fake_target_model));
+    auto accept_len = torch::tensor({2}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+
+    auto status = components.executor->prepareAndCommitSpeculativeTargetState(accept_len, 1);
+    EXPECT_TRUE(status.ok());
+    EXPECT_FALSE(target_model->preparedAcceptLen().defined());
+    EXPECT_EQ(target_model->speculativeTargetCommitCount(), 0u);
+    EXPECT_EQ(target_model->speculativeTargetAbortCount(), 0u);
+}
+
+TEST_F(MtpExecutorTest, testLocalSamplingFailureRendezvousAbortsWithoutCommit) {
+    MtpExecutorTestConfig test_config;
+    test_config.gen_num_per_cycle = 2;
+    auto components               = createMtpExecutorComponents(test_config);
+
+    auto* target_model = components.fake_target_model.get();
+    target_model->enableSpeculativeTargetCommit();
+    components.executor->setTargetModel(std::move(components.fake_target_model));
+    size_t reduction_count                                           = 0;
+    components.executor->speculative_target_status_reducer_for_test_ = [&reduction_count](bool local_ok) {
+        ++reduction_count;
+        return local_ok;
+    };
+
+    auto status = components.executor->rendezvousSpeculativeTargetSamplingStatus(
+        absl::InternalError("injected local sampling failure"));
+    EXPECT_FALSE(status.ok());
+    EXPECT_EQ(status.code(), absl::StatusCode::kInternal);
+    EXPECT_EQ(std::string(status.message()), "speculative target sampling/cap failed on at least one TP rank");
+    EXPECT_EQ(reduction_count, 2u);  // sampling readiness, then rollback consensus
+    EXPECT_EQ(target_model->speculativeTargetCommitCount(), 0u);
+    EXPECT_EQ(target_model->speculativeTargetAbortCount(), 1u);
+    EXPECT_EQ(target_model->speculativeTargetFinalizeCount(), 0u);
+}
+
+TEST_F(MtpExecutorTest, testRemoteSpecLogitsLaunchFailureRendezvousAbortsBeforeTargetForward) {
+    MtpExecutorTestConfig test_config;
+    test_config.gen_num_per_cycle = 2;
+    auto components               = createMtpExecutorComponents(test_config);
+
+    auto* target_model = components.fake_target_model.get();
+    target_model->enableSpeculativeTargetCommit();
+    components.executor->setTargetModel(std::move(components.fake_target_model));
+    size_t reduction_count                                           = 0;
+    components.executor->speculative_target_status_reducer_for_test_ = [&reduction_count](bool local_ok) {
+        ++reduction_count;
+        if (reduction_count == 1) {
+            EXPECT_TRUE(local_ok);
+            return false;  // Simulate rank 0 failing event/check/async launch.
+        }
+        return local_ok;
+    };
+
+    auto status = components.executor->rendezvousSpeculativeTargetPhaseStatus(absl::OkStatus(), "spec-logits launch");
+    EXPECT_FALSE(status.ok());
+    EXPECT_EQ(status.code(), absl::StatusCode::kInternal);
+    EXPECT_EQ(std::string(status.message()), "speculative target spec-logits launch failed on at least one TP rank");
+    EXPECT_EQ(reduction_count, 2u);  // launch readiness, then rollback consensus
+    EXPECT_EQ(target_model->forwardCount(), 0u);
+    EXPECT_EQ(target_model->speculativeTargetCommitCount(), 0u);
+    EXPECT_EQ(target_model->speculativeTargetAbortCount(), 1u);
+    EXPECT_EQ(target_model->speculativeTargetFinalizeCount(), 0u);
+}
+
+TEST_F(MtpExecutorTest, testRemoteSamplingFailureRendezvousAbortsWithoutCommit) {
+    MtpExecutorTestConfig test_config;
+    test_config.gen_num_per_cycle = 2;
+    auto components               = createMtpExecutorComponents(test_config);
+
+    auto* target_model = components.fake_target_model.get();
+    target_model->enableSpeculativeTargetCommit();
+    components.executor->setTargetModel(std::move(components.fake_target_model));
+    size_t reduction_count                                           = 0;
+    components.executor->speculative_target_status_reducer_for_test_ = [&reduction_count](bool local_ok) {
+        ++reduction_count;
+        if (reduction_count == 1) {
+            EXPECT_TRUE(local_ok);
+            return false;  // Simulate another TP rank failing sampling.
+        }
+        return local_ok;
+    };
+
+    auto status = components.executor->rendezvousSpeculativeTargetSamplingStatus(absl::OkStatus());
+    EXPECT_FALSE(status.ok());
+    EXPECT_EQ(status.code(), absl::StatusCode::kInternal);
+    EXPECT_EQ(std::string(status.message()), "speculative target sampling/cap failed on at least one TP rank");
+    EXPECT_EQ(reduction_count, 2u);  // sampling readiness, then rollback consensus
+    EXPECT_EQ(target_model->speculativeTargetCommitCount(), 0u);
+    EXPECT_EQ(target_model->speculativeTargetAbortCount(), 1u);
+    EXPECT_EQ(target_model->speculativeTargetFinalizeCount(), 0u);
+}
+
+TEST_F(MtpExecutorTest, testSamplingFailureWithoutHooksPreservesLocalStatus) {
+    MtpExecutorTestConfig test_config;
+    test_config.gen_num_per_cycle = 2;
+    auto components               = createMtpExecutorComponents(test_config);
+
+    auto* target_model = components.fake_target_model.get();
+    components.executor->setTargetModel(std::move(components.fake_target_model));
+    size_t reduction_count                                           = 0;
+    components.executor->speculative_target_status_reducer_for_test_ = [&reduction_count](bool local_ok) {
+        ++reduction_count;
+        return local_ok;
+    };
+    const auto local_status = absl::InvalidArgumentError("legacy no-hook sampling failure");
+
+    auto status = components.executor->rendezvousSpeculativeTargetSamplingStatus(local_status);
+    EXPECT_EQ(status, local_status);
+    EXPECT_EQ(reduction_count, 0u);
+    EXPECT_EQ(target_model->speculativeTargetCommitCount(), 0u);
+    EXPECT_EQ(target_model->speculativeTargetAbortCount(), 0u);
+}
+
+TEST_F(MtpExecutorTest, testSpeculativeTargetPrepareFailureAbortsBeforeCommit) {
+    MtpExecutorTestConfig test_config;
+    test_config.gen_num_per_cycle = 2;
+    auto components               = createMtpExecutorComponents(test_config);
+
+    auto* target_model = components.fake_target_model.get();
+    target_model->enableSpeculativeTargetCommit("injected prepare failure");
+    components.executor->setTargetModel(std::move(components.fake_target_model));
+    auto accept_len = torch::tensor({2}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+
+    auto status = components.executor->prepareAndCommitSpeculativeTargetState(accept_len, 1);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.ToString().find("injected prepare failure"), std::string::npos);
+    EXPECT_EQ(toVec<int32_t>(target_model->preparedAcceptLen()), (std::vector<int32_t>{2}));
+    EXPECT_EQ(target_model->speculativeTargetCommitCount(), 0u);
+    EXPECT_EQ(target_model->speculativeTargetAbortCount(), 1u);
+}
+
+TEST_F(MtpExecutorTest, testSpeculativeTargetPrepareExceptionBecomesStatusAndAborts) {
+    MtpExecutorTestConfig test_config;
+    test_config.gen_num_per_cycle = 2;
+    auto components               = createMtpExecutorComponents(test_config);
+
+    auto* target_model = components.fake_target_model.get();
+    target_model->enableSpeculativeTargetCommit();
+    target_model->setSpeculativeTargetPrepareThrows(true);
+    components.executor->setTargetModel(std::move(components.fake_target_model));
+    auto accept_len = torch::tensor({2}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+
+    auto status = components.executor->prepareAndCommitSpeculativeTargetState(accept_len, 1);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.ToString().find("injected prepare exception"), std::string::npos);
+    EXPECT_EQ(toVec<int32_t>(target_model->preparedAcceptLen()), (std::vector<int32_t>{2}));
+    EXPECT_EQ(target_model->speculativeTargetCommitCount(), 0u);
+    EXPECT_EQ(target_model->speculativeTargetAbortCount(), 1u);
+}
+
+TEST_F(MtpExecutorTest, testSpeculativeTargetInvalidAcceptLenRendezvousBeforeReturn) {
+    MtpExecutorTestConfig test_config;
+    test_config.gen_num_per_cycle = 2;
+    auto components               = createMtpExecutorComponents(test_config);
+
+    auto* target_model = components.fake_target_model.get();
+    target_model->enableSpeculativeTargetCommit();
+    components.executor->setTargetModel(std::move(components.fake_target_model));
+    size_t reduction_count                                           = 0;
+    components.executor->speculative_target_status_reducer_for_test_ = [&reduction_count](bool local_ok) {
+        ++reduction_count;
+        return local_ok;
+    };
+    auto invalid_accept_len = torch::tensor({2}, torch::kInt32);
+
+    auto status = components.executor->prepareAndCommitSpeculativeTargetState(invalid_accept_len, 1);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.ToString().find("accept_len validation failed"), std::string::npos);
+    EXPECT_EQ(reduction_count, 2u);  // readiness failure, then rollback consensus
+    EXPECT_FALSE(target_model->preparedAcceptLen().defined());
+    EXPECT_EQ(target_model->speculativeTargetCommitCount(), 0u);
+    EXPECT_EQ(target_model->speculativeTargetAbortCount(), 1u);
+}
+
+TEST_F(MtpExecutorTest, testSpeculativeTargetCommitExceptionRollsBack) {
+    MtpExecutorTestConfig test_config;
+    test_config.gen_num_per_cycle = 2;
+    auto components               = createMtpExecutorComponents(test_config);
+
+    auto* target_model = components.fake_target_model.get();
+    target_model->enableSpeculativeTargetCommit();
+    target_model->setSpeculativeTargetCommitThrows(true);
+    components.executor->setTargetModel(std::move(components.fake_target_model));
+    auto accept_len = torch::tensor({2}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+
+    auto status = components.executor->prepareAndCommitSpeculativeTargetState(accept_len, 1);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.ToString().find("injected commit exception"), std::string::npos);
+    EXPECT_EQ(target_model->speculativeTargetCommitCount(), 1u);
+    EXPECT_EQ(target_model->speculativeTargetAbortCount(), 1u);
+    EXPECT_EQ(target_model->speculativeTargetFinalizeCount(), 0u);
+    EXPECT_FALSE(target_model->speculativeTargetStateCommitted());
+    EXPECT_FALSE(target_model->speculativeTargetUndoRetained());
+}
+
+TEST_F(MtpExecutorTest, testSpeculativeTargetPeerCommitFailureRollsBackLocalCommit) {
+    MtpExecutorTestConfig test_config;
+    test_config.gen_num_per_cycle = 2;
+    auto components               = createMtpExecutorComponents(test_config);
+
+    auto* target_model = components.fake_target_model.get();
+    target_model->enableSpeculativeTargetCommit();
+    components.executor->setTargetModel(std::move(components.fake_target_model));
+    size_t reduction_count                                           = 0;
+    components.executor->speculative_target_status_reducer_for_test_ = [&reduction_count](bool local_ok) {
+        ++reduction_count;
+        if (reduction_count == 3) {
+            return false;  // Simulate another TP rank failing tentative commit.
+        }
+        return local_ok;
+    };
+    auto accept_len = torch::tensor({2}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+
+    auto status = components.executor->prepareAndCommitSpeculativeTargetState(accept_len, 1);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.ToString().find("commit failed on at least one TP rank"), std::string::npos);
+    EXPECT_EQ(reduction_count, 4u);  // readiness, prepare, commit, rollback
+    EXPECT_EQ(target_model->speculativeTargetCommitCount(), 1u);
+    EXPECT_EQ(target_model->speculativeTargetAbortCount(), 1u);
+    EXPECT_EQ(target_model->speculativeTargetFinalizeCount(), 0u);
+    EXPECT_FALSE(target_model->speculativeTargetStateCommitted());
+    EXPECT_FALSE(target_model->speculativeTargetUndoRetained());
+}
+
+TEST_F(MtpExecutorTest, DispatchStateUsesAcceptedLengths) {
+    /** Rejected rows must not advance state; derive sequence lengths and hidden indexes from accepted counts. */
     const int64_t batch_size = 8;
     auto          cuda_i32   = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
     auto          cuda_i64   = torch::TensorOptions().dtype(torch::kInt64).device(torch::kCUDA);
@@ -3142,14 +4921,12 @@ TEST_F(MtpExecutorTest, testDispatchStatePrepareKernel) {
     cudaDeviceSynchronize();
 #endif
 
-    // Verify next_seq_len = prev_seq_len + accept_len
     auto expected_next = (prev_seq_len + accept_len).cpu();
     auto actual_next   = next_seq_len.cpu();
     EXPECT_TRUE(torch::equal(actual_next, expected_next)) << "next_seq_len mismatch:\n"
                                                           << actual_next << "\nvs expected:\n"
                                                           << expected_next;
 
-    // Verify hidden_idx = accept_len - 1
     auto expected_idx = (accept_len.to(torch::kInt64) - 1).cpu();
     auto actual_idx   = hidden_idx.cpu();
     EXPECT_TRUE(torch::equal(actual_idx, expected_idx)) << "hidden_idx mismatch:\n"
@@ -3178,7 +4955,9 @@ TEST_F(MtpExecutorTest, testDispatchStatePrepareBenchmark) {
             accept_len, prev_seq_len, next_seq_len, hidden_idx, batch_size, at::cuda::getCurrentCUDAStream().stream());
 #endif
     }
+#if USING_CUDA
     cudaDeviceSynchronize();
+#endif
 
     // Benchmark batched approach (fused kernel)
     auto start_batched = std::chrono::high_resolution_clock::now();
@@ -3188,7 +4967,9 @@ TEST_F(MtpExecutorTest, testDispatchStatePrepareBenchmark) {
             accept_len, prev_seq_len, next_seq_len, hidden_idx, batch_size, at::cuda::getCurrentCUDAStream().stream());
 #endif
     }
+#if USING_CUDA
     cudaDeviceSynchronize();
+#endif
     auto end_batched = std::chrono::high_resolution_clock::now();
     auto us_batched  = std::chrono::duration_cast<std::chrono::microseconds>(end_batched - start_batched).count();
 
@@ -3204,7 +4985,9 @@ TEST_F(MtpExecutorTest, testDispatchStatePrepareBenchmark) {
             (void)hidden_slice;
         }
     }
+#if USING_CUDA
     cudaDeviceSynchronize();
+#endif
     auto end_scalar = std::chrono::high_resolution_clock::now();
     auto us_scalar  = std::chrono::duration_cast<std::chrono::microseconds>(end_scalar - start_scalar).count();
 
@@ -3216,8 +4999,7 @@ TEST_F(MtpExecutorTest, testDispatchStatePrepareBenchmark) {
     RTP_LLM_LOG_INFO("[dispatch-bench] speedup: %.1fx", speedup);
 }
 
-// MTP-incompatible stateful processor: main's capability contract makes the
-// stream (not the whole engine step) fail, so decodeStep must keep running.
+/** An incompatible processor fails its request; healthy requests must continue decoding. */
 class IncompatibleMtpProcessor: public BaseLogitsProcessor {
 public:
     std::optional<ErrorInfo> process(const SamplerInputs&, size_t, size_t) override {
@@ -3249,11 +5031,12 @@ TEST_F(MtpExecutorTest, testErroredSpecLogitsStreamDoesNotAbortExecutor) {
     auto                 stream_new_tokens        = torch::tensor({{2}}, torch::kInt32);
     auto                 stream_hidden_states     = torch::tensor({{0.03f, 0.04f}});
     auto                 stream_draft_token_probs = torch::tensor({{0.0f, 0.0f, 0.0f, 1.0f}});
-    StreamSpecUpdateInfo spec_update_info{stream_new_tokens, 1, 3, stream_hidden_states, stream_draft_token_probs};
+    StreamSpecUpdateInfo spec_update_info{
+        stream_new_tokens, 1, torch::tensor({3}, torch::kInt32), stream_hidden_states, stream_draft_token_probs};
 
     GenerateStreamPtr stream = createDecodeStream(
         components.model_config, components.runtime_config, components.resource_context, {0, 1}, spec_update_info);
-    stream->logits_processor_list_.push_back(std::make_shared<IncompatibleMtpProcessor>());
+    stream->sampling_state_.logits_processors.push_back(std::make_shared<IncompatibleMtpProcessor>());
     stream->reportError(ErrorCode::INVALID_PARAMS, "grammar accept_token error: parser rejected token");
 
     auto target_input              = GptModelInputs{};
@@ -3306,9 +5089,140 @@ TEST_F(MtpExecutorTest, testErroredSpecLogitsStreamDoesNotAbortExecutor) {
                     std::move(components.fake_speculative_sampler),
                     std::move(components.fake_sampler));
 
-    auto status = components.executor->process({stream});
+    auto status = components.executor->process(ScheduleOutput{{stream}});
     EXPECT_TRUE(status.ok());
     EXPECT_TRUE(stream->hasError());
+}
+
+class MtpCacheSnapshotCapacityTest: public MtpExecutorTest {
+protected:
+    CacheConfig makeCapacityConfig(bool second_linear = false) {
+        auto linear = test::makeLinearSpec("linear", 32768, TYPE_FP16, 1, 1);
+        auto full   = test::makeMhaSpec("full", 2048, TYPE_FP16, 1, 1);
+        auto config = test::makeSingleLayerCacheConfig(linear, CacheGroupType::LINEAR, 16);
+        if (second_linear) {
+            auto other       = test::makeLinearSpec("other_linear", 65536, TYPE_FP16, 1, 1);
+            config.layer_num = 3;
+            config.fromGroupedSpecs({linear, other, full},
+                                    {{0}, {1}, {2}},
+                                    {CacheGroupType::LINEAR, CacheGroupType::LINEAR, CacheGroupType::FULL},
+                                    {"linear", "other_linear", "full"});
+        } else {
+            config.layer_num = 2;
+            config.fromGroupedSpecs(
+                {linear, full}, {{0}, {1}}, {CacheGroupType::LINEAR, CacheGroupType::FULL}, {"linear", "full"});
+        }
+        config.seq_size_per_block = 2048;
+        config.finalizeBlockNums(16, RuntimeConfig{});
+        return config;
+    }
+
+    GenerateStreamPtr
+    makeCapacityStream(const CacheConfig& config, int seq_length, const std::vector<size_t>& capacities) {
+        ModelConfig model_config;
+        model_config.max_seq_len                  = 131080;
+        model_config.vocab_size                   = 4;
+        model_config.num_layers                   = config.layer_num;
+        model_config.attn_config.tokens_per_block = config.seq_size_per_block;
+        // No pool allocation is needed to exercise the production guard.
+        // An empty manager also keeps these synthetic logical rows from
+        // being returned to a real pool at teardown; all IDs are null.
+        auto stream = createContextStream(model_config, RuntimeConfig{}, ResourceContext{}, {0});
+        stream->getCompleteTokenIds()->setSeqLength(seq_length);
+        auto& resource = stream->kvCacheMutable();
+        resource.initGroups(config.topologyPtr());
+        for (size_t group_id = 0; group_id < config.groups().size(); ++group_id) {
+            resource.setBatchBlocks(
+                0, config.groups()[group_id].tag, BlockIndicesType(capacities.at(group_id), NULL_BLOCK_IDX));
+        }
+        return stream;
+    }
+};
+
+TEST_F(MtpCacheSnapshotCapacityTest, UsesGroupSpanAndAcceptsExactEffectiveCapacity) {
+    auto config = makeCapacityConfig();
+    auto types  = test::publishedGroupTypes(config.topology());
+    auto stream = makeCapacityStream(config, /*seq_length=*/65537, {1, 6});
+    ASSERT_EQ(config.seq_size_per_block, 2048);
+    ASSERT_EQ(config.group("linear").seqSizePerBlock(), 32768);
+    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, types, 6, 6, 4));
+
+    stream->kvCacheMutable().setBatchBlocks(0, "linear", BlockIndicesType(5, NULL_BLOCK_IDX));
+    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, types, 6, 6, 4));
+}
+
+TEST_F(MtpCacheSnapshotCapacityTest, UsesCanonicalTopologyOrderForCapacityChecks) {
+    auto config = makeCapacityConfig();
+    auto stream = makeCapacityStream(config, /*seq_length=*/65537, {1, 6});
+    EXPECT_EQ(config.groupTags(), (std::vector<std::string>{"full", "linear"}));
+    const std::vector<CacheGroupType> types{CacheGroupType::FULL, CacheGroupType::LINEAR};
+    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, types, 6, 6, 4));
+    stream->kvCacheMutable().setBatchBlocks(0, "linear", BlockIndicesType(5, NULL_BLOCK_IDX));
+    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, types, 6, 6, 4));
+}
+
+TEST_F(MtpCacheSnapshotCapacityTest, ChecksBothTableWidthsIndependently) {
+    auto config = makeCapacityConfig();
+    auto types  = test::publishedGroupTypes(config.topology());
+    auto stream = makeCapacityStream(config, /*seq_length=*/65537, {1, 6});
+    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, types, 5, 6, 4));
+    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, types, 6, 5, 4));
+    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, types, 6, 6, 4));
+}
+
+TEST_F(MtpCacheSnapshotCapacityTest, BatchPaddingDoesNotExtendShortRequestsRow) {
+    auto config    = makeCapacityConfig();
+    auto types     = test::publishedGroupTypes(config.topology());
+    auto short_row = makeCapacityStream(config, /*seq_length=*/65537, {1, 5});
+    auto long_row  = makeCapacityStream(config, /*seq_length=*/65537, {1, 64});
+    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({long_row}, config, types, 64, 64, 4));
+    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({short_row, long_row}, config, types, 64, 64, 4));
+    short_row->kvCacheMutable().setBatchBlocks(0, "linear", BlockIndicesType(6, NULL_BLOCK_IDX));
+    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({short_row, long_row}, config, types, 64, 64, 4));
+}
+
+TEST_F(MtpCacheSnapshotCapacityTest, ChecksEachLinearGroupsOwnSpanAndRow) {
+    auto config = makeCapacityConfig(/*second_linear=*/true);
+    auto types  = test::publishedGroupTypes(config.topology());
+    auto stream = makeCapacityStream(config, /*seq_length=*/65537, {1, 6, 5});
+    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, types, 6, 6, 4));
+    stream->kvCacheMutable().setBatchBlocks(0, "other_linear", BlockIndicesType(4, NULL_BLOCK_IDX));
+    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, types, 6, 6, 4));
+}
+
+TEST_F(MtpCacheSnapshotCapacityTest, PendingCommitUsesPublishedBoundAndRequiresIt) {
+    auto config = makeCapacityConfig();
+    auto types  = test::publishedGroupTypes(config.topology());
+    auto stream = makeCapacityStream(config, /*seq_length=*/32768, {1, 4});
+    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, types, 5, 5, 4));
+
+    GenerateStream::MtpAsyncDeviceState state;
+    state.next_seq_len_upper_bound = 32769;
+    stream->setMtpAsyncDeviceState(state);
+    stream->incPendingAsyncBookkeeping();
+    auto release_pending =
+        std::shared_ptr<void>(nullptr, [stream](void*) { stream->decPendingAsyncBookkeepingAndMaybeRelease(); });
+    // Host length still fits four slots, but the device-side sequence may
+    // already have crossed the checkpoint boundary and needs a fifth.
+    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, types, 5, 5, 4));
+    stream->kvCacheMutable().setBatchBlocks(0, "linear", BlockIndicesType(5, NULL_BLOCK_IDX));
+    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, types, 5, 5, 4));
+    state.next_seq_len_upper_bound = -1;
+    stream->setMtpAsyncDeviceState(state);
+    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, types, 5, 5, 4));
+}
+
+TEST_F(MtpCacheSnapshotCapacityTest, FullAndReplayGroupsNeedNoProposalReserve) {
+    auto config = makeCapacityConfig();
+    auto stream = makeCapacityStream(config, /*seq_length=*/65537, {1, 1});
+    auto types  = test::publishedGroupTypes(config.topology());
+    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, types, 1, 1, 4));
+    // dispatchDecodeAsync masks replay groups to FULL before checking capacity:
+    // their canonical row contains no per-proposal state slots.
+    const auto linear_group_id     = static_cast<int>(config.topology().groupIdForTag("linear"));
+    config.linear_replay.group_ids = {linear_group_id};
+    types[linear_group_id]         = CacheGroupType::FULL;
+    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, types, 1, 1, 4));
 }
 
 }  // namespace rtp_llm

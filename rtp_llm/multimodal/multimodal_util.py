@@ -76,6 +76,22 @@ REQUEST_GET = None
 CONNECT_TIMEOUT_RETRIES = 2
 
 
+def configure_oss_internal_endpoint_rewrite(enabled: bool) -> None:
+    """Apply the download policy before starting work in this process."""
+    try:
+        from internal_source.rtp_llm.utils import ssrf_check
+    except ImportError:
+        return
+
+    configure = getattr(ssrf_check, "configure_oss_internal_endpoint_rewrite", None)
+    if configure is not None:
+        configure(enabled)
+    elif not enabled:
+        raise RuntimeError(
+            "Disabling OSS endpoint rewrite requires the matching internal download implementation"
+        )
+
+
 def _default_request_get(url, headers, timeout=10):
     import requests
 
@@ -307,6 +323,7 @@ def _download_http_content(
     cancellation_event=None,
 ) -> BytesIO:
     import requests
+    from urllib3.exceptions import ReadTimeoutError
 
     response = None
     try:
@@ -347,7 +364,10 @@ def _download_http_content(
         raise
     except (requests.exceptions.Timeout, TimeoutError):
         raise_mm(MMErr.DL_TIMEOUT, ExceptionType.MM_DOWNLOAD_FAILED)
-    except requests.exceptions.ConnectionError:
+    except requests.exceptions.ConnectionError as error:
+        # Response.iter_content wraps urllib3's read timeout in ConnectionError.
+        if error.args and isinstance(error.args[0], ReadTimeoutError):
+            raise_mm(MMErr.DL_TIMEOUT, ExceptionType.MM_DOWNLOAD_FAILED)
         raise_mm(MMErr.DL_FAILED, ExceptionType.MM_DOWNLOAD_FAILED)
     except (
         requests.exceptions.InvalidURL,

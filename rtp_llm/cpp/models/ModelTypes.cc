@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/models/ModelTypes.h"
+#include "rtp_llm/cpp/utils/TimeUtil.h"
 #include "rtp_llm/models_py/bindings/core/torch_utils/TypeConvert.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
@@ -94,6 +95,10 @@ torch::Tensor reorderCacheCopyRows(const torch::Tensor& mapping, const std::vect
 
 }  // namespace
 
+PPIntermediateTensors ModelBase::makePPWarmUpInputTensors(const GptModelInputs&, bool) {
+    RTP_LLM_FAIL("PP warmup input construction is not implemented by this model");
+}
+
 GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
     GptModelInputShapeHints shape_hints{};
     const auto kernel_block_table = inspectKvBlockTable(inputs.kv_cache_kernel_block_id, "kv_cache_kernel_block_id");
@@ -109,6 +114,8 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
                             "cache_store_publish_start_tokens must be on CPU for TP sync");
     shape_hints[GptModelInputIndex::cacheStorePublishStartTokens] =
         inputs.cache_store_publish_start_tokens.defined() ? inputs.cache_store_publish_start_tokens.numel() : 0;
+    shape_hints[GptModelInputIndex::p2pFinalPrefill] =
+        inputs.p2p_final_prefill.defined() ? inputs.p2p_final_prefill.numel() : 0;
     shape_hints[GptModelInputIndex::maxKernelBlocksPerBatch] = kernel_block_table.width;
     shape_hints[GptModelInputIndex::maxBlocksPerBatch]       = block_table.width;
     shape_hints[GptModelInputIndex::cacheKeysWidth] =
@@ -125,6 +132,16 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
         inputs.kv_cache_group_types.defined() ? inputs.kv_cache_group_types.numel() : 0;
     shape_hints[GptModelInputIndex::kvCacheUpdateCopyNum] =
         inputs.kv_cache_update_mapping.defined() ? inputs.kv_cache_update_mapping.size(0) : 0;
+    RTP_LLM_CHECK_WITH_INFO(
+        !inputs.kv_cache_copy_token_lengths.defined()
+            || (inputs.kv_cache_copy_token_lengths.device().is_cpu()
+                && inputs.kv_cache_copy_token_lengths.scalar_type() == torch::kInt32
+                && inputs.kv_cache_copy_token_lengths.dim() == 1 && inputs.kv_cache_copy_token_lengths.is_contiguous()
+                && inputs.kv_cache_update_mapping.defined()
+                && inputs.kv_cache_copy_token_lengths.numel() == inputs.kv_cache_update_mapping.size(0)),
+        "KV copy live lengths must be CPU int32 [copy count]");
+    shape_hints[GptModelInputIndex::kvCacheCopyTokenLengths] =
+        inputs.kv_cache_copy_token_lengths.defined() ? inputs.kv_cache_copy_token_lengths.numel() : 0;
     shape_hints[GptModelInputIndex::lmOutputIndexes] =
         inputs.lm_output_indexes.defined() ? inputs.lm_output_indexes.numel() : 0;
     shape_hints[GptModelInputIndex::comboPositionIds] =
@@ -161,6 +178,10 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
     shape_hints[GptModelInputIndex::gptModelRequestLength] =
         inputs.request_id.defined() ? inputs.request_id.numel() : 0;
     shape_hints[GptModelInputIndex::isFakeStream] = inputs.is_fake_stream;
+    shape_hints[GptModelInputIndex::linearReplayBatch] =
+        inputs.linear_replay ? inputs.linear_replay->slot_ids.numel() : 0;
+    shape_hints[GptModelInputIndex::linearReplayGroups] =
+        inputs.linear_replay ? inputs.linear_replay->active_block_ids.size(0) : 0;
     shape_hints[GptModelInputIndex::mtpHiddenStatesRows] =
         inputs.last_hidden_states.defined() ? inputs.last_hidden_states.size(0) : 0;
 
@@ -182,10 +203,12 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
     encode_flag(inputs.need_moe_gating, GptModelInputControlFlag::kControlNeedMoeGating);
     encode_flag(inputs.warmup, GptModelInputControlFlag::kControlWarmup);
     encode_flag(inputs.skip_run, GptModelInputControlFlag::kControlSkipRun);
+    encode_flag(inputs.shutdown, GptModelInputControlFlag::kControlShutdown);
     encode_flag(inputs.is_fake_stream, GptModelInputControlFlag::kControlFakeStream);
+    encode_flag(inputs.is_middle_chunk_only, GptModelInputControlFlag::kControlMiddleChunkOnly);
     encode_flag(inputs.is_target_verify, GptModelInputControlFlag::kControlTargetVerify);
+    encode_flag(inputs.is_draft_extend, GptModelInputControlFlag::kControlDraftExtend);
     encode_flag(inputs.pd_separation, GptModelInputControlFlag::kControlPdSeparation);
-    encode_flag(inputs.decode_entrance, GptModelInputControlFlag::kControlDecodeEntrance);
     encode_flag(inputs.use_opaque_kv_cache_store, GptModelInputControlFlag::kControlOpaqueKvCacheStore);
     shape_hints[GptModelInputIndex::modelControlFlags]     = static_cast<int64_t>(control_flags);
     shape_hints[GptModelInputIndex::kvBlockStrideBytes]    = static_cast<int64_t>(inputs.kv_block_stride_bytes);
@@ -215,6 +238,7 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
     encode_device(inputs.cache_keys, GptModelInputDeviceBit::kDeviceBitCacheKeys);
     encode_device(inputs.kv_cache_update_mapping, GptModelInputDeviceBit::kDeviceBitCacheUpdateMapping);
     encode_device(inputs.request_id, GptModelInputDeviceBit::kDeviceBitRequestId);
+    encode_device(inputs.request_deadline_ms, GptModelInputDeviceBit::kDeviceBitRequestDeadlineMs);
     encode_device(inputs.request_pd_separation, GptModelInputDeviceBit::kDeviceBitRequestPdSeparation);
     encode_device(inputs.lm_output_indexes, GptModelInputDeviceBit::kDeviceBitLmOutputIndexes);
     encode_device(inputs.combo_position_ids, GptModelInputDeviceBit::kDeviceBitComboPositionIds);
@@ -223,12 +247,16 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
     shape_hints[GptModelInputIndex::tensorDeviceMap]          = static_cast<int64_t>(device_bits);
     shape_hints[GptModelInputIndex::kvCacheKernelBlockIdRank] = kernel_block_table.rank;
     shape_hints[GptModelInputIndex::kvCacheBlockIdRank]       = block_table.rank;
+    shape_hints[GptModelInputIndex::requestDeadlineMsLength] =
+        inputs.request_deadline_ms.defined() ? inputs.request_deadline_ms.numel() : 0;
+    shape_hints[GptModelInputIndex::p2pDeadlineSourceTimeMs] = currentTimeMs();
     return shape_hints;
 }
 
 torch::Tensor makeModelInputShapeHintsTensor(const GptModelInputs& inputs) {
     const auto shape_hints = getModelInputShapeHints(inputs);
-    auto       tensor      = torch::empty({static_cast<int64_t>(shape_hints.size())}, torch::kInt64).pin_memory();
+    auto tensor =
+        torch::empty({static_cast<int64_t>(shape_hints.size())}, torch::TensorOptions(torch::kInt64).pinned_memory(true));
     std::copy(shape_hints.begin(), shape_hints.end(), tensor.data_ptr<int64_t>());
     return tensor;
 }
@@ -307,11 +335,17 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     // first sync stage: shape hints
     auto shape_hints_t   = makeModelInputShapeHintsTensor(inputs);
     auto shape_hints_ptr = shape_hints_t.data_ptr<int64_t>();
+    shape_hints_ptr[GptModelInputIndex::recordExecutionId] = inputs.record_execution_id;
 
     // CPU broadcast: routed through CpuTpBroadcaster (UDS) when intra-node;
     // execBroadcastCpu's fallback path keeps the NCCL+cudaSyncAndCheck
     // contract for cross-node TP.
     execBroadcastCpu({{shape_hints_t}, 0});
+    const auto source_time_ms = shape_hints_ptr[GptModelInputIndex::p2pDeadlineSourceTimeMs];
+    RTP_LLM_CHECK_WITH_INFO(source_time_ms > 0, "invalid P2P deadline source clock");
+    // Root request deadlines retain their identity across TP. Only local P2P
+    // layer retention uses this offset; later publication cannot renew a stored horizon.
+    inputs.p2p_deadline_clock_offset_ms = parallelism_config.tp_rank == 0 ? 0 : currentTimeMs() - source_time_ms;
 
     // multimodal features shape broadcast
     torch::Tensor mm_features_shape_t;
@@ -334,10 +368,12 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     inputs.need_moe_gating           = has_flag(GptModelInputControlFlag::kControlNeedMoeGating);
     inputs.warmup                    = has_flag(GptModelInputControlFlag::kControlWarmup);
     inputs.skip_run                  = has_flag(GptModelInputControlFlag::kControlSkipRun);
+    inputs.shutdown                  = has_flag(GptModelInputControlFlag::kControlShutdown);
     inputs.is_fake_stream            = has_flag(GptModelInputControlFlag::kControlFakeStream);
+    inputs.is_middle_chunk_only      = has_flag(GptModelInputControlFlag::kControlMiddleChunkOnly);
     inputs.is_target_verify          = has_flag(GptModelInputControlFlag::kControlTargetVerify);
+    inputs.is_draft_extend           = has_flag(GptModelInputControlFlag::kControlDraftExtend);
     inputs.pd_separation             = has_flag(GptModelInputControlFlag::kControlPdSeparation);
-    inputs.decode_entrance           = has_flag(GptModelInputControlFlag::kControlDecodeEntrance);
     inputs.use_opaque_kv_cache_store = has_flag(GptModelInputControlFlag::kControlOpaqueKvCacheStore);
     inputs.kv_block_stride_bytes =
         static_cast<size_t>(checkedHint(GptModelInputIndex::kvBlockStrideBytes, "kvBlockStrideBytes"));
@@ -347,12 +383,15 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         static_cast<size_t>(checkedHint(GptModelInputIndex::seqSizePerBlock, "seqSizePerBlock"));
     inputs.kernel_seq_size_per_block =
         static_cast<size_t>(checkedHint(GptModelInputIndex::kernelSeqSizePerBlock, "kernelSeqSizePerBlock"));
+    inputs.record_execution_id = shape_hints_ptr[GptModelInputIndex::recordExecutionId];
     if (inputs.skip_run) {
+        inputs.linear_replay.reset();
         inputs.kv_cache_group_tags.clear();
-        inputs.kv_cache_block_id        = torch::Tensor();
-        inputs.kv_cache_kernel_block_id = torch::Tensor();
-        inputs.kv_cache_group_types     = torch::Tensor();
-        inputs.kv_cache_update_mapping  = torch::Tensor();
+        inputs.kv_cache_block_id           = torch::Tensor();
+        inputs.kv_cache_kernel_block_id    = torch::Tensor();
+        inputs.kv_cache_group_types        = torch::Tensor();
+        inputs.kv_cache_update_mapping     = torch::Tensor();
+        inputs.kv_cache_copy_token_lengths = torch::Tensor();
         return;
     }
 
@@ -361,7 +400,8 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     const auto engram_width    = checkedHint(GptModelInputIndex::engramTokenWindowWidth, "engramTokenWindowWidth");
     const auto mm_features_num = checkedHint(GptModelInputIndex::mmFeaturesNum, "mmFeaturesNum");
     if (mm_features_num) {
-        mm_features_shape_t   = torch::empty({mm_features_num}, torch::kInt64).pin_memory();
+        mm_features_shape_t =
+            torch::empty({mm_features_num}, torch::TensorOptions(torch::kInt64).pinned_memory(true));
         mm_features_shape_ptr = mm_features_shape_t.data_ptr<int64_t>();
         for (int64_t i = 0; i < mm_features_num; ++i) {
             mm_features_shape_ptr[i] =
@@ -375,7 +415,8 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     // so we send its element count first ("先传shape") and allocate a 1-D buffer on non-root.
     const auto mm_extra_input_num = checkedHint(GptModelInputIndex::mmHasExtraInput, "mmHasExtraInput");
     if (mm_extra_input_num) {
-        mm_extra_input_shape_t   = torch::empty({mm_extra_input_num}, torch::kInt64).pin_memory();
+        mm_extra_input_shape_t =
+            torch::empty({mm_extra_input_num}, torch::TensorOptions(torch::kInt64).pinned_memory(true));
         mm_extra_input_shape_ptr = mm_extra_input_shape_t.data_ptr<int64_t>();
         for (int64_t i = 0; i < mm_extra_input_num; ++i) {
             mm_extra_input_shape_ptr[i] =
@@ -422,13 +463,11 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         auto options = torch::TensorOptions(torch_dtype);
         if (atype == rtp_llm::AllocationType::DEVICE) {
             options = options.device(torch::kCUDA);
+        } else {
+            /** Allocate pinned storage directly to avoid copying uninitialized CPU data. */
+            options = options.pinned_memory(true);
         }
-        auto tensor = torch::empty(dims, options);
-        // NCCL broadcast requires pinned memory for CPU buffers
-        if (atype != rtp_llm::AllocationType::DEVICE) {
-            tensor = tensor.pin_memory();
-        }
-        return tensor;
+        return torch::empty(dims, options);
     };
 
     bool is_non_root = parallelism_config.tp_rank != 0;
@@ -447,6 +486,13 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         }
         if (!mm_extra_input_num) {
             inputs.mm_extra_input.reset();
+        }
+        const auto replay_batch  = checkedHint(GptModelInputIndex::linearReplayBatch, "linearReplayBatch");
+        const auto replay_groups = checkedHint(GptModelInputIndex::linearReplayGroups, "linearReplayGroups");
+        if (replay_batch > 0) {
+            inputs.linear_replay = LinearReplayInputs::allocate(replay_batch, replay_groups);
+        } else {
+            inputs.linear_replay.reset();
         }
         const auto context_batch_size = checkedHint(GptModelInputIndex::prefixLengths, "prefixLengths");
 
@@ -483,6 +529,8 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         inputs.cache_store_publish_start_tokens = publish_count ?
             allocBuf(rtp_llm::DataType::TYPE_INT32, {publish_count}) :
             torch::Tensor();
+        const auto final_count = checkedHint(GptModelInputIndex::p2pFinalPrefill, "p2pFinalPrefill");
+        inputs.p2p_final_prefill = final_count ? allocBuf(rtp_llm::DataType::TYPE_BOOL, {final_count}) : torch::Tensor();
         if (max_kernel_blocks != 0) {
             // kv_cache_kernel_block_id residency follows the producer (rank 0): device only when
             // RTP_LLM_DEVICE_INPUT publishes it to CUDA. Follow the root bitmap so the packed-buffer
@@ -498,6 +546,9 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         } else {
             inputs.kv_cache_kernel_block_id = torch::Tensor();
         }
+        const auto live_count = checkedHint(GptModelInputIndex::kvCacheCopyTokenLengths, "kvCacheCopyTokenLengths");
+        inputs.kv_cache_copy_token_lengths =
+            live_count ? allocBuf(rtp_llm::DataType::TYPE_INT32, {live_count}) : torch::Tensor();
         const auto copy_count          = checkedHint(GptModelInputIndex::kvCacheUpdateCopyNum, "kvCacheUpdateCopyNum");
         inputs.kv_cache_update_mapping = copy_count ?
                                              allocBuf(rtp_llm::DataType::TYPE_INT32,
@@ -536,6 +587,10 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         inputs.lm_output_indexes     = allocBuf(rtp_llm::DataType::TYPE_INT32,
                                                 {checkedHint(GptModelInputIndex::lmOutputIndexes, "lmOutputIndexes")},
                                             pickAlloc(GptModelInputDeviceBit::kDeviceBitLmOutputIndexes));
+        const auto deadline_length = checkedHint(GptModelInputIndex::requestDeadlineMsLength, "requestDeadlineMsLength");
+        inputs.request_deadline_ms = deadline_length ?
+            allocBuf(rtp_llm::DataType::TYPE_INT64, {deadline_length},
+                     pickAlloc(GptModelInputDeviceBit::kDeviceBitRequestDeadlineMs)) : torch::Tensor();
         if (combo_position_ids_size) {
             inputs.combo_position_ids = allocBuf(rtp_llm::DataType::TYPE_INT32,
                                                  {combo_position_ids_size},
@@ -617,8 +672,14 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     }
     collect(inputs.input_lengths);
     collect(inputs.sequence_lengths);
+    if (inputs.linear_replay) {
+        for (auto* tensor : inputs.linear_replay->tensors()) {
+            collect(*tensor);
+        }
+    }
     collect(inputs.prefix_lengths);
     collect(inputs.cache_store_publish_start_tokens);
+    collect(inputs.p2p_final_prefill);
     if (max_kernel_blocks || max_blocks) {
         collect(wire_kernel_blocks);
         collect(wire_blocks);
@@ -630,8 +691,10 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         collect(wire_group_types);
     }
     collect(wire_copy_mapping);
+    collect(inputs.kv_cache_copy_token_lengths);
     collect(inputs.request_id);
     collect(inputs.request_pd_separation);
+    collect(inputs.request_deadline_ms);
     collect(inputs.lm_output_indexes);
     if (combo_position_ids_size) {
         collect(inputs.combo_position_ids);
@@ -701,7 +764,7 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     torch::Tensor cpu_packed, gpu_packed;
 
     if (cpu_total_bytes > 0) {
-        cpu_packed = torch::empty({cpu_total_bytes}, torch::kUInt8).pin_memory();
+        cpu_packed = torch::empty({cpu_total_bytes}, torch::TensorOptions(torch::kUInt8).pinned_memory(true));
         if (is_root) {
             auto* base = static_cast<uint8_t*>(cpu_packed.data_ptr());
             for (auto& e : cpu_entries) {
@@ -791,10 +854,11 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         max_blocks || max_kernel_blocks || group_types_len || shape_hints_ptr[GptModelInputIndex::kvCacheUpdateCopyNum];
     if (!has_cache_payload) {
         inputs.kv_cache_group_tags.clear();
-        inputs.kv_cache_block_id        = torch::Tensor();
-        inputs.kv_cache_kernel_block_id = torch::Tensor();
-        inputs.kv_cache_group_types     = torch::Tensor();
-        inputs.kv_cache_update_mapping  = torch::Tensor();
+        inputs.kv_cache_block_id           = torch::Tensor();
+        inputs.kv_cache_kernel_block_id    = torch::Tensor();
+        inputs.kv_cache_group_types        = torch::Tensor();
+        inputs.kv_cache_update_mapping     = torch::Tensor();
+        inputs.kv_cache_copy_token_lengths = torch::Tensor();
     } else {
         RTP_LLM_CHECK_WITH_INFO(legacy_untagged_cache || kv_cache_group_num == static_cast<int64_t>(sorted_rows.size()),
                                 "TP cache payload group count differs from configured identities (groups)");

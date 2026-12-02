@@ -6,14 +6,15 @@ This page lists server arguments used to configure the behavior and performance 
 
 | Arguments | Description | Defaults |
 |-----------|-------------|----------|
-| `--worker_info_port_num` | Stride between port **bases** for each `rank_id`: `base = start_port + rank_id * worker_info_port_num`. Offsets under each base include RPC, HTTP, DashSc gRPC (`base + 8`), etc. **Breaking change:** default was **8**, now **9**. Services with DashSc gRPC enabled require this value to be at least `9`; multi-rank deployments that relied on the old stride must re-check ports. See [breaking-changes.md](../release/breaking-changes.md). | 9 |
+| `--worker_info_port_num` | Stride between port **bases** for each `rank_id`: `base = start_port + rank_id * worker_info_port_num`. Offsets under each base include RPC, DashSc gRPC (`base + 8`), etc. **Breaking change:** default was **8**, now **9**. Services with DashSc gRPC enabled require this value to be at least `9`; multi-rank deployments that relied on the old stride must re-check ports. See [breaking-changes.md](../release/breaking-changes.md). | 9 |
 | `--tp-size` | Specifies the tensor parallelism degree. | None |
 | `--ep-size` | Defines the number of model instances for expert parallelism. | None |
 | `--dp-size` | Sets the number of replicas or group size for data parallelism. | None |
-| `--world-size` | Total number of GPUs used in distributed setup (WORLD_SIZE = TP_SIZE * DP_SIZE). | None |
+| `--pp_size` | Number of pipeline stages (`PP_SIZE`). | 1 |
+| `--pp_stage_layer_counts` | Per-stage layer counts as a JSON array. Empty means an even split. Stage 0 must cover every cache tag used by later stages. | `[]` |
+| `--world-size` | Total number of GPUs used in distributed setup (usually `WORLD_SIZE = PP_SIZE * TP_SIZE * DP_SIZE`). | None |
 | `--world-rank` | Global unique ID of the current process/GPU in the distributed system. | None |
 | `--local-world-size` | Number of GPU devices used on the current node. | None |
-| `--enable_ffn_disaggregate` | Enables FFN disaggregation feature to separate attention and feed-forward network computations for performance optimization. | None |
 
 ## Concurrency Control
 
@@ -172,7 +173,6 @@ The following legacy options and environment variables were removed and must no 
 | `--load-balance` | Enables dynamic load balancing | False |
 | `--step-records-time-range` | Performance record retention time window (microseconds) | 60000000 |
 | `--step-records-max-size` | Maximum performance record count | 1000 |
-| `--disable-pdl` | Disables PDL feature | False |
 
 ## 3FS Configuration
 

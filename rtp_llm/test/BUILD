@@ -27,6 +27,22 @@ py_test(
 )
 
 py_test(
+    name = "engine_config_test",
+    srcs = [
+        "engine_config_test.py",
+    ],
+    data = [
+        "//rtp_llm/test/model_test/fake_test/testdata:testdata",
+        "//rtp_llm:sdk",
+    ],
+    deps = [
+        "//rtp_llm:testlib",
+    ],
+    exec_properties = {"gpu": "H20_CU13"},
+    tags = ["H20_CU13"],
+)
+
+py_test(
     name = "slice_stop_word_list_test",
     srcs = [
         "slice_stop_word_list_test.py",
@@ -160,6 +176,12 @@ py_test(
     ],
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
+)
+
+py_test(
+    name = "start_frontend_rank_test",
+    srcs = ["start_frontend_rank_test.py"],
+    deps = ["//rtp_llm:testlib"],
 )
 
 py_test(
@@ -478,4 +500,35 @@ py_test(
     deps = ["//rtp_llm:testlib"],
     tags = ["SM100_ARM_CU13"],
     exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+)
+
+py_test(
+    name = "qwen4_request_admission_test",
+    srcs = ["qwen4_request_admission_test.py"],
+    env = {"GPU_COUNT": "0"},
+    visibility = ["//rtp_llm/test/qwen4_exp:__pkg__"],
+    deps = ["//rtp_llm:testlib"],
+)
+
+py_test(
+    name = "draft_model_loading_test",
+    srcs = ["draft_model_loading_test.py"],
+    deps = [
+        "//rtp_llm:sdk",
+        "//rtp_llm:testlib",
+    ],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)
+
+py_test(
+    name = "kmonitor_metric_reporter_test",
+    srcs = ["kmonitor_metric_reporter_test.py"],
+    deps = ["//rtp_llm:testlib"],
+)
+
+py_test(
+    name = "compact_logprobs_renderer_test",
+    srcs = ["compact_logprobs_renderer_test.py"],
+    deps = ["//rtp_llm:testlib"],
 )

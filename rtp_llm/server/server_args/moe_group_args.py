@@ -21,8 +21,13 @@ MOE_STRATEGY_CHOICES = (
     "fp4_ep_low_latency",
     "fp4_ep_normal",
     "fp4_no_dp",
+    "nvfp4_cutlass",
+    "nvfp4_marlin",
     "mega_moe",
     "mega_moe_se",
+    "mega_moe_fp8",
+    "mega_moe_fp8_se",
+    "mega_moe_fused",
     "grouped_fp4",
     "local_loop",
     "rocm_ep_normal",
@@ -206,9 +211,13 @@ def init_moe_group_args(parser, moe_config, eplb_config, deep_ep_config):
         env_name="FP4_MOE_OP",
         bind_to=(moe_config, "fp4_moe_op"),
         type=str,
-        choices=["auto", "trtllm", "cutedsl"],
+        choices=["auto", "trtllm", "cutedsl", "cutlass", "marlin"],
         default="auto",
-        help="指定 FP4 MOE算子。可选值: auto (自动选择), trtllm (使用 TensorRT-LLM), cutedsl (使用 CuTe DSL)。",
+        help=(
+            "指定 FP4 MOE算子。可选值: auto (自动选择), trtllm (使用 TensorRT-LLM), "
+            "cutedsl (使用 CuTe DSL), cutlass (使用 CUTLASS), "
+            "marlin (使用 Marlin，要求 MOE_STRATEGY=nvfp4_marlin)。"
+        ),
     )
 
     # Out-of-tree backends ship MoE strategies the public parser must not

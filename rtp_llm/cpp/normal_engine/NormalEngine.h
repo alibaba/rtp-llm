@@ -20,6 +20,8 @@
 
 namespace rtp_llm {
 
+struct AccuracyScenario;
+
 class NormalEngine: public EngineBase {
 public:
     NormalEngine(const EngineInitParams& params, std::unique_ptr<ProposeModelEngineInitParams> propose_params);
@@ -30,12 +32,14 @@ public:
     std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
          enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>& inputs) override;
     void enqueue(std::shared_ptr<GenerateStream>& stream) override;
+    std::vector<GenerateStreamPtr> batchEnqueue(const std::vector<GenerateStreamPtr>& streams) override;
     absl::StatusOr<GenerateStreamPtr> preRun(const std::shared_ptr<GenerateInput>& generate_input,
                                              preRunMode                            mode) override;
     absl::Status                      stop() override;
 
     KVCacheInfo  getCacheStatusInfo(int64_t latest_version, bool need_cache_keys) override;
     absl::Status step();
+    absl::Status pp_step();
     absl::Status startLoop();
     int64_t      getLastScheduleTime() override;
     void         reportMetrics(RtpLLMEngineMetricsCollector collector) {
@@ -47,6 +51,15 @@ public:
     void startTimelineProfiling(const std::string& trace_name, int start_step, int num_steps) override;
 
 private:
+    static int calculateReserveStep(const EngineInitParams& params);
+#if USING_CUDA
+    static std::vector<AccuracyScenario> accuracyScenariosForStartup(const ModelConfig& model_config,
+                                                                    const RuntimeConfig& runtime_config,
+                                                                    const KVCacheConfig& cache_config,
+                                                                    size_t block_size,
+                                                                    size_t temporary_block_num);
+#endif
+
     void                            initScheduler();
     std::shared_ptr<GenerateStream> createStream(const std::shared_ptr<GenerateInput>& input);
     bool                            validateStreamForScheduling(const GenerateStreamPtr& stream) const;
@@ -54,6 +67,8 @@ private:
     WarmUpResult                    warmUp(const EngineInitParams& params);
     WarmUpResult                    prefillWarmUp(const EngineInitParams& params);
     WarmUpResult                    decodeWarmUp(const EngineInitParams& params);
+    // False means the configuration uses static decode; errors remain fatal.
+    absl::StatusOr<bool>              runAttentionAccuracyCheck(const EngineInitParams& params);
     absl::StatusOr<GenerateStreamPtr> runPrefillWarmupShape(const std::shared_ptr<GenerateInput>& generate_input,
                                                             const ResourceContext& resource_context,
                                                             int                    reuse_length,
@@ -70,23 +85,25 @@ private:
                                                                      std::shared_ptr<KVCacheManager>             cache_manager,
                                                                      const std::function<bool(KVCacheManager&)>& initializer);
     absl::Status                    initSystemPrompt();
+    size_t                            reserveStepForStream(bool is_prefill_only) const;
     std::shared_ptr<GenerateInput>  makeFakeInput(size_t seq_len);
     size_t                          getWarmUpInputLength() const;
-    static size_t                   reserveStepForStream(size_t configured_reserve_step, bool is_prefill_only);
     static size_t warmUpReservedBlockCount(size_t seq_len, size_t reserve_tokens, size_t tokens_per_block);
-    static bool   shouldEarlyReturnEmptyBatch(bool streams_empty, int64_t tp_size, bool enable_ffn_disaggregate);
+    static bool   shouldEarlyReturnEmptyBatch(bool streams_empty, int64_t tp_size);
     static bool   shouldAddMtpFakePrefill(bool has_prefill, bool use_batch_decode_scheduler, int64_t dp_size);
     void          mayAddFakeStream(std::list<GenerateStreamPtr>& streams);
 
-    void initExecutor(const EngineInitParams& params, std::unique_ptr<ProposeModelEngineInitParams>& propose_params);
+    void initExecutor(const EngineInitParams& params);
 
     bool isMTPEagle() override;
     bool isEagle() override;
     bool isDSpark() override;
 
 private:
+    int64_t                                       previous_execution_release_us_ = 0;
     autil::ThreadPtr                              loop_thread_;
     std::atomic<bool>                             running_{false};
+    bool                                          dynamic_decode_gate_enabled_ = false;
     std::unique_ptr<Executor>                     executor_;
     ModelConfig                                   model_config_;
     py::object                                    custom_output_selector_;
@@ -97,8 +114,7 @@ private:
     ProfilingDebugLoggingConfig                   profiling_debug_logging_config;
     KVCacheConfig                                 kv_cache_config;
     CacheStoreConfig                              cache_store_config;
-    FfnDisAggregateConfig                         ffn_disaggregate_config;
-    ModelSpecificConfig                           model_specific_config;
+
     SpeculativeExecutionConfig                    sp_config;
     kmonitor::MetricsReporterPtr                  metrics_reporter_;
     std::unique_ptr<ProposeModelEngineInitParams> propose_params_;

@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/metrics/ServiceStatus.h"
 #include "rtp_llm/cpp/models/ModelInputsLogger.h"
 #include <ATen/core/Dict.h>
 #include <ATen/core/jit_type.h>
@@ -38,6 +39,7 @@ std::atomic<uint64_t> g_file_sequence{0};
     X(sequence_lengths_plus_1)                                                                                      \
     X(combo_tokens_type_ids) X(combo_position_ids) X(last_hidden_states) X(attention_mask)                           \
     X(kv_cache_block_id) X(kv_cache_kernel_block_id) X(kv_cache_group_types) X(kv_cache_update_mapping)             \
+    X(kv_cache_copy_token_lengths)                                                                                 \
     X(text_tokens_mask) X(mm_features_locs) X(input_embeddings_locs)                                                 \
     X(request_id) X(request_pd_separation) X(cache_keys)
 // clang-format on
@@ -178,7 +180,6 @@ c10::impl::GenericDict snapshotPayload(const GptModelInputs&     inputs,
     payload.insert("seq_size_per_block", static_cast<int64_t>(inputs.seq_size_per_block));
     payload.insert("kernel_seq_size_per_block", static_cast<int64_t>(inputs.kernel_seq_size_per_block));
     payload.insert("pd_separation", inputs.pd_separation);
-    payload.insert("decode_entrance", inputs.decode_entrance);
     payload.insert("use_opaque_kv_cache_store", inputs.use_opaque_kv_cache_store);
     payload.insert("need_all_logits", inputs.need_all_logits);
     payload.insert("need_all_hidden_states", inputs.need_all_hidden_states);
@@ -504,8 +505,7 @@ void ModelInputsLogger::log(const GptModelInputs& inputs, ModelInputsModelRole r
     worker_->enqueue(inputs, role, model_id);
     if (metrics_reporter_) {
         const auto elapsed_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_us;
-        metrics_reporter_->report(
-            elapsed_us, "rtp_llm_model_inputs_log_us", kmonitor::MetricType::GAUGE, nullptr, true);
+        reportKmonMetric(metrics_reporter_, elapsed_us, "rtp_llm_model_inputs_log_us", kmonitor::MetricType::GAUGE);
     }
 }
 }  // namespace rtp_llm

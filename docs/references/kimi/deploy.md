@@ -22,13 +22,10 @@ Single-node resource specifications requiring 4 nodes for multi-node deployment:
 ```
 LD_PRELOAD=/usr/lib64/libjemalloc.so
 ali_extend_devs=/dev/gdrdrv:/dev/gdrdrv:rwm \
-RDMA_CONNECT_RETRY_TIMES=2 \
 MAX_RPC_TIMEOUT_MS=1800000 \
 PD_SEPARATION=1 \
 ROLE_TYPE=PREFILL \
 PREFILL_MAX_WAIT_TIMEOUT_US=180000000 \
-PREFILL_RETRY_TIMEOUT_MS=20 \
-PREFILL_RETRY_TIME=1 \
 USE_CACHE_STORE=1 \
 LOAD_CACHE_TIMEOUT_MS=180000 \
 ENABLE_MERGE_W13=1 \
@@ -40,8 +37,6 @@ ENABLE_MERGE_W13=1 \
 --sp_checkpoint_path XXXXXXX \
 --sp_act_type bf16 \
 --sp_type mtp \
---sp_min_token_match 2 \
---sp_max_token_match 2 \
 --max_seq_len 32768 \
 --max_batch_size 1024 \
 --concurrency_limit 1024 \
@@ -57,7 +52,6 @@ ENABLE_MERGE_W13=1 \
 --use_deepep_internode 1 \
 --use_deepep_low_latency 0 \
 --use_deepep_moe 1 \
---enable_layer_micro_batch 1 \
 --seq_size_per_block 64 \
 --log_level INFO \
 --reserver_runtime_mem_mb 76800 \
@@ -79,13 +73,10 @@ Single-node resource specifications requiring 27 nodes for multi-node deployment
 ```
 LD_PRELOAD=/usr/lib64/libjemalloc.so
 ali_extend_devs=/dev/gdrdrv:/dev/gdrdrv:rwm \
-RDMA_CONNECT_RETRY_TIMES=2 \
 MAX_RPC_TIMEOUT_MS=1800000 \
 PD_SEPARATION=0 \
 ROLE_TYPE=DECODE \
 PREFILL_MAX_WAIT_TIMEOUT_US=180000000 \
-PREFILL_RETRY_TIMEOUT_MS=20 \
-PREFILL_RETRY_TIME=1 \
 USE_CACHE_STORE=1 \
 LOAD_CACHE_TIMEOUT_MS=180000 \
 ENABLE_MERGE_W13=1 \
@@ -98,8 +89,6 @@ REDUNDANT_EXPERT=48 \
 --sp_checkpoint_path XXXXXXX \
 --sp_act_type bf16 \
 --sp_type mtp \
---sp_min_token_match 2 \
---sp_max_token_match 2 \
 --max_seq_len 32768 \
 --max_batch_size 1024 \
 --concurrency_limit 1024 \
@@ -120,7 +109,6 @@ REDUNDANT_EXPERT=48 \
 --eplb_mode EPLB \
 --eplb_force_repack 1 \
 --redundant_expert 32 \
---enable_layer_micro_batch 2 \
 --seq_size_per_block 64 \
 --log_level INFO \
 --reserver_runtime_mem_mb 6144 \

@@ -16,7 +16,6 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.config.grammar_constraint import parse_json_grammar_value
@@ -108,6 +107,11 @@ _MAX_DIVERGE_DEPTH = 8
 _SANITIZE_WARN_INTERVAL = 300  # seconds
 _last_sanitize_warn_time: float = 0.0
 _last_downgrade_warn_time: float = 0.0
+
+# Fields owned by trusted renderer/RPC code. Request parsing must consume and
+# ignore client values for these names; internal model_copy(update=...) calls
+# deliberately bypass validation when enabling the side channel.
+INTERNAL_GENERATE_CONFIG_FIELDS = frozenset({"frontend_metric_streaming"})
 
 
 def _reset_sanitize_warn_state():
@@ -230,6 +234,8 @@ class GenerateConfig(BaseModel):
     force_sp_accept: bool = False
     return_cum_log_probs: bool = False
     return_all_probs: int = ReturnAllProbsMode.NONE
+    return_logprobs: bool = False
+    top_logprobs: int = Field(default=0, strict=True)
     return_softmax_probs: bool = False
     aux_info: bool = True
     can_use_pd_separation: bool = True
@@ -246,6 +252,9 @@ class GenerateConfig(BaseModel):
     # lora
     adapter_name: Optional[Union[str, List[str]]] = None
     is_streaming: bool = False
+    # Internal backend side-channel: emit private counter progress frames for
+    # frontend TPS accounting without changing public streaming semantics.
+    frontend_metric_streaming: bool = Field(default=False, exclude=True)
 
     # multimodal preprocess
     resized_shape: Optional[List[int]] = None
@@ -277,11 +286,26 @@ class GenerateConfig(BaseModel):
 
     # Protocol compatibility: BlockTreeCache DEVICE uploads follow deployment backend configuration.
     enable_remote_cache: bool = True
+    # Optional per-request opt-out. Missing preserves the service-level behavior.
+    enable_p2p_writeback: Optional[bool] = None
+
     group_timeout: Optional[int] = None  # ms
 
     unique_key: str = ""
 
     # --- validators（统一放在所有 field 声明之后） ---
+
+    @model_validator(mode="before")
+    @classmethod
+    def _ignore_external_internal_fields(cls, values: Any) -> Any:
+        if not isinstance(values, dict):
+            return values
+        if not INTERNAL_GENERATE_CONFIG_FIELDS.intersection(values):
+            return values
+        sanitized = dict(values)
+        for key in INTERNAL_GENERATE_CONFIG_FIELDS:
+            sanitized.pop(key, None)
+        return sanitized
 
     @staticmethod
     def _sanitize_diverge_start_combo(v: "int | str | None") -> int:
@@ -493,6 +517,7 @@ class GenerateConfig(BaseModel):
             "calculate_loss": self.calculate_loss != 0,
             "return_softmax_probs": self.return_softmax_probs,
             "return_all_probs": self.return_all_probs != ReturnAllProbsMode.NONE,
+            "return_logprobs": self.return_logprobs,
             "return_cum_log_probs": self.return_cum_log_probs,
             "return_hidden_states": self.return_hidden_states,
             "return_all_hidden_states": self.return_all_hidden_states,
@@ -555,6 +580,9 @@ class GenerateConfig(BaseModel):
         updated_fields: set[str] = set()
         model_fields = type(self).model_fields
         for key, value in new.items():
+            if key in INTERNAL_GENERATE_CONFIG_FIELDS:
+                updated_fields.add(key)
+                continue
             if key not in model_fields:
                 continue
             parsed_value = self._parse_update_value(key, value)
@@ -754,7 +782,9 @@ class GenerateConfig(BaseModel):
 
             if reasoning_format is None:
                 base_format = ReasoningFormat.from_generate_env_config(
-                    generate_env_config
+                    generate_env_config,
+                    end_think_token_ids=self.end_think_token_ids or None,
+                    tokenizer=tokenizer,
                 )
                 reasoning_format = ReasoningFormat(
                     tag_begin=normalize_think_tag(generate_env_config.think_start_tag),
@@ -795,7 +825,9 @@ class GenerateConfig(BaseModel):
 
         if self.in_think_mode and reasoning_format is None:
             reasoning_format = ReasoningFormat.from_generate_env_config(
-                generate_env_config
+                generate_env_config,
+                end_think_token_ids=self.end_think_token_ids or None,
+                tokenizer=tokenizer,
             )
         return self.finalize_response_format(
             reasoning_format=reasoning_format if self.in_think_mode else None
@@ -869,6 +901,26 @@ class GenerateConfig(BaseModel):
                 is_positive_integer(self.num_return_sequences),
                 f"num_return_sequences {self.num_return_sequences} is wrong data type",
             )
+            check_with_info(
+                isinstance(self.return_logprobs, bool),
+                f"return_logprobs {self.return_logprobs} is wrong data type",
+            )
+            check_with_info(
+                isinstance(self.top_logprobs, int)
+                and not isinstance(self.top_logprobs, bool)
+                and 0 <= self.top_logprobs <= 20,
+                f"top_logprobs {self.top_logprobs} must be an integer between 0 and 20",
+            )
+            if not self.return_logprobs and self.top_logprobs > 0:
+                raise ValueError("top_logprobs requires return_logprobs=true")
+            if self.return_logprobs and self.thinking_mode == ThinkingMode.ADAPTIVE:
+                raise ValueError("compact logprobs requires a fixed thinking mode")
+            if self.return_logprobs and (
+                self.has_num_beams() or self.num_return_sequences > 1
+            ):
+                raise ValueError(
+                    "logprobs does not support beam search or num_return_sequences > 1"
+                )
             check_with_info(
                 is_union_positive_number(self.temperature),
                 f"temperature {self.temperature} is wrong data type",

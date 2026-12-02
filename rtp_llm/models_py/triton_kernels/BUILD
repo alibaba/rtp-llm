@@ -1,3 +1,4 @@
+load("@arch_config//:arch_select.bzl", "triton_deps")
 load("@pip_gpu_rocm_torch//:requirements.bzl", requirement_gpu_rocm = "requirement")
 
 alias(
@@ -44,6 +45,13 @@ py_library(
 py_library(
     name = "causal_conv1d",
     srcs = glob(["causal_conv1d/*.py"]),
+    deps = [
+        "//rtp_llm:numpy",
+        "//rtp_llm:torch",
+    ] + triton_deps(["triton"]) + select({
+        "@//:using_cuda": ["//rtp_llm:triton"],
+        "//conditions:default": [],
+    }),
     visibility = ["//visibility:public"]
 )
 
@@ -51,6 +59,16 @@ py_library(
     name = "moe",
     srcs = glob(["moe/*.py"]),
     deps = ["//rtp_llm/models_py:utils"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "gated_residual",
+    srcs = glob(["gated_residual/*.py"]),
+    deps = [
+        "//rtp_llm:torch",
+        "//rtp_llm/models_py:kernels",
+    ] + triton_deps(["triton"]),
     visibility = ["//visibility:public"],
 )
 
@@ -67,16 +85,35 @@ py_library(
 )
 
 py_library(
+    name = "attention",
+    srcs = glob(["attention/*.py"]),
+    deps = ["//rtp_llm:torch", "//rtp_llm:numpy"] + triton_deps(["triton"]) + select({
+        "@//:using_rocm": ["//rtp_llm:aiter"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+py_library(
     name = "triton_kernels",
-    srcs = ["legacy_fp8_indexer_score.py"],
+    srcs = ["legacy_fp8_indexer_score.py", "linear_replay.py"],
     deps = [
+        ":attention",
         ":autotune_cache",
         ":fla",
         ":kimi_kda",
         ":causal_conv1d",
         ":moe",
         ":common",
+        ":gated_residual",
         ":sparse_mla",
-    ],
+    ] + triton_deps(["triton"]),
     visibility = ["//visibility:public"]
+)
+
+py_library(
+    name = "peer_all_reduce",
+    srcs = ["peer_all_reduce.py"],
+    deps = ["//rtp_llm:torch"],
+    visibility = ["//visibility:public"],
 )

@@ -15,7 +15,10 @@ py_test(
         "//:rtp_compute_ops",
         "//:th_transformer_config",
     ],
-    deps = ["//rtp_llm:ops"],
+    deps = [
+        "//rtp_llm:device",
+        "//rtp_llm:ops",
+    ],
 )
 
 cc_library(
@@ -85,7 +88,6 @@ cc_library(
         "//rtp_llm/cpp/distribute:cpu_tp_broadcaster",
         "//rtp_llm/cpp/utils:core_utils",
         "//rtp_llm/cpp/utils:debug_utils",
-        "//rtp_llm/cpp/utils:device_perf_wrapper",
         "@havenask//aios/autil:base64",
         "@havenask//aios/autil:zlib",
     ] + torch_deps() + select_py_bindings() + select({
@@ -129,9 +131,11 @@ cc_library(
         "multi_gpu_gpt/RtpLLMOp.h",
     ],
     deps = [
-        "//rtp_llm/cpp/api_server:http_api_server",
+        "//rtp_llm/cpp/metrics:metrics",
         "//rtp_llm/cpp/model_rpc:model_rpc_server",
+        "//rtp_llm/cpp/models:logits_processor",
         "//rtp_llm/cpp/engine_base/schedulers:schedulers",
+        "//rtp_llm/cpp/engine_base:weights_converter",
         "//rtp_llm/cpp/cache:cache",
         "//rtp_llm/cpp/telemetry",
         "//rtp_llm/cpp/multimodal_processor:multimodal_processor",

@@ -1,20 +1,26 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTree.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCacheConfig.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/evict/EvictionTask.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/metrics/EvictionMetrics.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/GroupSet.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/evict/EvictionHeap.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/evict/EvictionStrategy.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferTypes.h"
 #include "rtp_llm/cpp/utils/ErrorCode.h"
 
@@ -24,15 +30,7 @@ class BlockTransferDispatcher;
 class BlockTreeCacheMetricsReporter;
 class BlockTreeTaskPool;
 class EvictionTaskRunner;
-
-struct TierWatermark {
-    double low_ratio{0.0};
-    double high_ratio{0.0};
-
-    bool enabled() const {
-        return high_ratio > 0.0;
-    }
-};
+struct CacheStageContext;
 
 // Aggregated candidate counts across all group sets, one number per tier.
 struct CandidateStats {
@@ -46,41 +44,41 @@ struct CandidateStats {
 // provides group-set-specific evictability and resource lifecycle operations.
 class BlockTreeEvictor {
 public:
-    using IsTierEnabledFn = std::function<bool(Tier)>;
-    using SettledFn       = std::function<void(bool check_watermark)>;
-
     BlockTreeEvictor(BlockTree*                     tree,
-                     EvictionPolicy                 device_policy,
-                     EvictionPolicy                 host_policy,
-                     EvictionPolicy                 disk_policy,
+                     const BlockTreeCacheConfig&    config,
                      const BlockTransferDispatcher* transfer_dispatcher,
                      BlockTreeTaskPool*             task_pool,
                      BlockTreeCacheMetricsReporter& metrics_reporter,
                      std::mutex&                    mutex,
-                     int                            host_timeout_ms,
-                     int                            disk_timeout_ms,
-                     size_t                         max_descriptors_per_batch,
-                     IsTierEnabledFn                is_tier_enabled,
-                     SettledFn                      settled);
+                     std::function<void()>          schedule_capacity_check);
     ~BlockTreeEvictor();
 
     // ---- Semantic events (must be called while holding BlockTreeCache mutex) ----
-    void onInserted(const BlockTreeInsertResult& result);
+    void                   onInserted(const BlockTreeInsertResult& result);
     uint64_t               nextAccessSeq();
+    // A real match hit: re-sort the node in its heap. Access clock / hit_count
+    // bookkeeping is owned by the caller (BlockTreeLoader), which also decides
+    // which group sets participate (e.g. skip_linear filtering).
     void                   onMatched(TreeNode* node, size_t group_set_id);
     CandidateStats         candidateStats() const;
     size_t                 candidateCount(size_t group_set_id, Tier tier) const;
     std::vector<TreeNode*> candidateNodes(size_t group_set_id, Tier tier) const;
+    // Caller holds the cache mutex. Drain interval counters for reporting outside the lock.
+    EvictionVictimMetrics getAndResetEvictionVictimMetrics() const;
+
+    bool capacityCheckEnabled() const;
+    void checkCapacity();
 
     // ---- Eviction selection & migration (caller owns synchronization) ----
     // Selection, task preparation, settlement, and abort mutate tree/group-set/pool/heap
     // state and must run under BlockTreeCache's mutex. Task execution is lock-free.
-    bool
-    dropLocked(size_t group_set_id, Tier source_tier, bool notify_settled, const char* trigger_type = "force_drop");
-    void   scheduleWatermarkEvictionsLocked(Tier tier, const TierWatermark& watermark);
-    size_t computeWatermarkEvictCount(const GroupSet& group_set, Tier tier, const TierWatermark& watermark);
+    EvictionBatchResult batchDropLocked(size_t                group_set_id,
+                                        Tier                  source_tier,
+                                        size_t                required_block_count,
+                                        std::optional<size_t> initial_free,
+                                        std::optional<size_t> member_group_id);
     // Release a detached operation's source CACHE reference after it settles, without publishing its target.
-    void discardDetachedTransfer(const std::vector<TransferDescriptor>& transfer_descs);
+    void discardDetachedTransfer(DescriptorView transfer_descs);
 
     // Snapshot before settlement can delete nodes; paths remain valid across cascading drops.
     struct InvalidationSource {
@@ -97,83 +95,115 @@ public:
     void onLoaded(TreeNode* node, size_t group_set_id);
 
 private:
-    struct BatchEvictResult {
-        bool   direct_progress{false};
-        bool   async_submitted{false};
-        size_t scheduled_count{0};
-
-        bool madeProgress() const {
-            return direct_progress || async_submitted;
-        }
+    enum class DropScope {
+        CASCADE,
+        PRIMARY_ONLY
     };
 
-    struct WatermarkEvictionRound {
-        size_t required_count{0};
-        size_t scheduled_count{0};
-        size_t pending_count{0};
+    // Reuse only within one eviction pass for the same group, tier and mode,
+    // while holding the cache mutex, with only synchronous drops mutating the tree.
+    // A new pass must recheck released references and matchability.
+    struct EvictionBatchContext {
+        const IBlockPool*                                drop_pool{nullptr};
+        bool                                             watermark_drop{false};
+        std::unordered_set<TreeNode*>                    rejected_candidates;
+        std::unordered_map<TreeNode*, bool>              endpoint_matchable;
+        std::optional<EvictionHeap::RejectedPrefixScope> rejected_prefix;
+    };
+
+    struct PreparedVictims {
+        std::vector<TransferDescriptor>    descriptors;
+        std::vector<EvictionTimingMetrics> timings;
     };
 
     struct GroupSetTierHeaps {
         std::unique_ptr<EvictionHeap>                         device;
         std::unique_ptr<EvictionHeap>                         host;
-        std::unique_ptr<EvictionHeap>                         disk;
-        std::array<bool, 3>                                   watermark_triggered{};
-        std::array<WatermarkEvictionRound, 3>                 watermark_rounds{};
-        std::unordered_map<TreeNode*, EvictionTimingSnapshot> pending_timings;
+        std::unique_ptr<EvictionHeap>                                   disk;
+        std::map<std::pair<TreeNode*, uint64_t>, EvictionTimingMetrics> pending_timings;
+        std::vector<std::chrono::steady_clock::time_point>              next_device_evict_log;
     };
 
-    EvictionHeap*                     heapFor(size_t group_set_id, Tier tier) const;
-    bool                              isEvictable(TreeNode* node, size_t group_set_id, Tier source_tier) const;
-    std::optional<TransferDescriptor> chooseVictim(size_t group_set_id, Tier tier, bool force_drop = false);
-    EvictionDropTask createDropTask(TransferDescriptor eviction_desc, const char* trigger_type = "force_drop");
-    bool   batchDropLocked(size_t group_set_id, Tier source_tier, size_t max_victim_count, size_t& scheduled_count);
-    bool   submitEvictionTask(std::vector<TransferDescriptor> descriptors, std::vector<EvictionTimingSnapshot> timings);
-    void   finishWatermarkRoundLocked(size_t group_set_id, Tier source_tier);
-    Tier   watermarkTargetTier(Tier source_tier) const;
-    size_t watermarkLogicalBatchLimit(Tier source_tier, Tier target_tier) const;
-    void   runEvictionTask(std::shared_ptr<const EvictionTransferTask> task) noexcept;
-    void   completeEvictionTask(std::shared_ptr<const EvictionTransferTask> task, ErrorInfo error) noexcept;
-    BatchEvictResult batchEvictLocked(size_t group_set_id, Tier source_tier, size_t max_victim_count);
-    void scheduleEvictionSettlement(std::shared_ptr<const EvictionTransferTask> task, bool success) noexcept;
-    void
-    runDropTask(TransferDescriptor eviction_desc, bool notify_settled = true, const char* trigger_type = "force_drop");
-    void rollbackTransferLocked(const std::vector<TransferDescriptor>& descs);
+    EvictionHeap* heapFor(size_t group_set_id, Tier tier) const;
+    bool          isEvictable(TreeNode* node, size_t group_set_id, Tier source_tier) const;
+    std::optional<EvictionVictimSkipReason>
+                                      watermarkEvictionSkipReason(TreeNode* node, size_t group_set_id, Tier tier) const;
+    std::optional<TransferDescriptor> chooseDropVictim(size_t                group_set_id,
+                                                       Tier                  tier,
+                                                       EvictionBatchContext* eviction_batch_context = nullptr,
+                                                       DropScope             scope = DropScope::CASCADE);
+    // Caller holds the cache mutex. Select and reserve a batch for eviction to a
+    // lower tier in one ordered pass. Return descriptors and timings in the same order.
+    // Target allocation, submission and rollback happen after this call returns.
+    PreparedVictims
+         chooseAndReserveVictims(size_t group_set_id, Tier source_tier, Tier target_tier, size_t max_victim_count);
+    bool canDropDeviceBlocks(TreeNode*             node,
+                             size_t                group_set_id,
+                             EvictionBatchContext* eviction_batch_context,
+                             DropScope             scope) const;
+    void logZeroDeviceEvictLocked(size_t group_set_id,
+                                  size_t member_group_id,
+                                  size_t required_blocks,
+                                  size_t rejected_candidates);
+
+    // Builds the drop closure without reserving or detaching its resources.
+    EvictionDropTask planDropTask(TransferDescriptor                         eviction_desc,
+                                  std::vector<std::pair<TreeNode*, size_t>>& detached_resources,
+                                  EvictionBatchContext*                      eviction_batch_context,
+                                  DropScope                                  scope) const;
+    EvictionDropTask createDropTask(TransferDescriptor    eviction_desc,
+                                    EvictionBatchContext* eviction_batch_context = nullptr,
+                                    DropScope             scope                  = DropScope::CASCADE);
+    bool submitEvictionTask(std::vector<TransferDescriptor> descriptors, std::vector<EvictionTimingMetrics> timings);
+    bool scheduleWatermarkEvictions(Tier tier, std::optional<TierWatermark> watermark = std::nullopt);
+    WatermarkEvictionStrategy* watermarkStrategy(Tier tier) const;
+    bool                       scheduleWatermarkGroupLocked(size_t                       group_set_id,
+                                                            Tier                         tier,
+                                                            std::optional<TierWatermark> watermark,
+                                                            bool&                        waiting_for_budget);
+    size_t                     batchEvictLocked(size_t group_set_id, Tier source_tier, size_t max_victim_count);
+    void scheduleEvictionSettlement(std::shared_ptr<const EvictionTransferTask> task, bool success);
+    bool settleEvictLocked(DescriptorView           descs,
+                           bool                     success,
+                           size_t&                  cancelled_blocks,
+                           std::vector<bool>&       skip_eviction_metrics,
+                           const CacheStageContext& stage_context);
+    void runDropTask(TransferDescriptor    eviction_desc,
+                     EvictionBatchContext* eviction_batch_context = nullptr,
+                     DropScope             scope                  = DropScope::CASCADE);
+    void rollbackTransferLocked(DescriptorView descs);
     void updateFullCandidate(TreeNode* node, size_t group_set_id);
     void updateFullCandidate(TreeNode* parent);
 
-    void                            selectUpwardCascades(EvictionDropTask& task);
-    void                            collectFullPrune(const TransferDescriptor&                  eviction_desc,
-                                                     EvictionDropTask&                          task,
-                                                     std::vector<std::pair<TreeNode*, size_t>>& detached_resources) const;
-    void                            reserveSource(const std::vector<TransferDescriptor>& eviction_descs);
-    std::vector<TransferDescriptor> restoreSource(const std::vector<TransferDescriptor>& eviction_descs);
-    void                            releaseTargetBlocks(const std::vector<TransferDescriptor>& descs);
-    void                            completeDrop(const TransferDescriptor& desc);
-    void                            completeEvict(const std::vector<TransferDescriptor>& descs);
-    void                            settleEviction(const std::vector<TransferDescriptor>& descs);
-    void                            settleSingleEviction(TreeNode* node);
-    void                            eraseNodeFromAllHeaps(TreeNode* node);
-    void                            updatePendingRelease(const std::vector<TransferDescriptor>& descs, bool reserve);
-    size_t                          computePoolWatermarkRequired(IBlockPool*          pool,
-                                                                 size_t               pending_count,
-                                                                 const TierWatermark& watermark,
-                                                                 bool&                high_reached) const;
+    void selectUpwardCascades(EvictionDropTask& task, EvictionBatchContext* eviction_batch_context) const;
+    void collectFullPrune(const TransferDescriptor&                  eviction_desc,
+                          EvictionDropTask&                          task,
+                          std::vector<std::pair<TreeNode*, size_t>>& detached_resources) const;
+    void restoreSource(DescriptorView eviction_descs);
+    void unreferenceTargetBlocks(DescriptorView descs);
+    void commitDropLocked(const TransferDescriptor& desc);
+    void commitTransferLocked(DescriptorView descs);
+    void cleanupTransferNodesLocked(DescriptorView descs);
+    void settleSingleEviction(TreeNode* node);
+    void eraseNodeFromAllHeaps(TreeNode* node);
+    void updatePendingRelease(DescriptorView descs, bool reserve);
+    void updatePendingReleaseBlocks(DescriptorView descs, bool reserve, bool revoked);
 
-    BlockTree*                          tree_;
-    BlockTreeTaskPool*                  task_pool_{nullptr};
-    BlockTreeCacheMetricsReporter*      metrics_reporter_{nullptr};
-    std::mutex*                         mutex_{nullptr};
-    IsTierEnabledFn                     is_tier_enabled_;
-    SettledFn                           settled_;
-    std::unique_ptr<EvictionTaskRunner> task_runner_;
-    int                                 host_timeout_ms_{0};
-    int                                 disk_timeout_ms_{0};
-    size_t                              max_descriptors_per_batch_{8};
+    BlockTree*                                                tree_;
+    const BlockTreeCacheConfig&                               config_;
+    BlockTreeTaskPool*                                        task_pool_{nullptr};
+    BlockTreeCacheMetricsReporter*                            metrics_reporter_{nullptr};
+    std::mutex*                                               mutex_{nullptr};
+    std::function<void()>                                     schedule_capacity_check_;
+    std::unique_ptr<EvictionTaskRunner>                       task_runner_;
+    std::unordered_map<IBlockPool*, size_t>                   pending_release_counts_;
+    std::array<std::unique_ptr<WatermarkEvictionStrategy>, 3> watermark_strategies_;
+    OnDemandEvictionStrategy                                  on_demand_strategy_;
+    std::mutex                                                watermark_mutex_;
 
     // Heap ownership: vector index is the declared group_set_id.
     std::vector<GroupSetTierHeaps>          heaps_;
-    mutable std::mutex                      pending_release_mutex_;
-    std::unordered_map<IBlockPool*, size_t> pending_release_counts_;
+    mutable EvictionVictimMetrics           eviction_victim_metrics_;
     // Process-local logical clocks (read/written only under the cache mutex).
     uint64_t access_seq_{0};
     uint64_t admission_seq_{0};

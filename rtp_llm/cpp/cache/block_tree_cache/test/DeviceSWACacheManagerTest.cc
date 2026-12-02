@@ -9,7 +9,6 @@
 #include "rtp_llm/cpp/cache/SWACacheManager.h"
 #include "rtp_llm/cpp/cache/test/BlockPoolTestHelper.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
-#include "rtp_llm/cpp/config/StaticConfig.h"
 
 namespace rtp_llm {
 namespace test {
@@ -17,31 +16,6 @@ namespace test {
 using DeviceSWACacheManager = SWACacheManager;
 
 namespace {
-
-class ScopedEnvVar {
-public:
-    ScopedEnvVar(const char* name, const char* value): name_(name) {
-        const char* old_value = std::getenv(name_);
-        if (old_value != nullptr) {
-            old_value_ = old_value;
-            had_value_ = true;
-        }
-        setenv(name_, value, 1);
-    }
-
-    ~ScopedEnvVar() {
-        if (had_value_) {
-            setenv(name_, old_value_.c_str(), 1);
-        } else {
-            unsetenv(name_);
-        }
-    }
-
-private:
-    const char* name_;
-    std::string old_value_;
-    bool        had_value_ = false;
-};
 
 std::shared_ptr<FixedStateCacheSpec> makeDsv4StateSpec(int seq_size_per_block) {
     return makeTestFixedStateSpec(static_cast<uint32_t>(seq_size_per_block));
@@ -67,15 +41,12 @@ size_t validBlockCount(const BlockIndicesType& blocks) {
 class DeviceSWACacheManagerTest: public ::testing::Test {
 protected:
     void SetUp() override {
-        old_core_dump_on_exception_                  = StaticConfig::user_ft_core_dump_on_exception;
-        StaticConfig::user_ft_core_dump_on_exception = false;
         block_pool_                                  = createDeviceBlockPool();
         block_pool_->init();
         total_blocks_ = block_pool_->freeBlocksNum();
     }
 
     void TearDown() override {
-        StaticConfig::user_ft_core_dump_on_exception = old_core_dump_on_exception_;
     }
 
     DeviceSWACacheManager makeGroup(int seq_size_per_block) {
@@ -92,7 +63,6 @@ protected:
 
     DeviceBlockPoolPtr block_pool_;
     size_t             total_blocks_ = 0;
-    bool               old_core_dump_on_exception_{false};
 };
 
 TEST_F(DeviceSWACacheManagerTest, DefaultPolicyDrivesBehaviorInterfaces) {
@@ -301,6 +271,47 @@ TEST_F(DeviceSWACacheManagerTest, EstimateInitialBatchPeakMatchesSharedPrefixAnd
     }
 }
 
+TEST_F(DeviceSWACacheManagerTest, WritebackRetentionKeepsComputedWindowAtAlignedEndpoint) {
+    for (int alignment : {4, 8, 16}) {
+        const int block_tokens = 4;
+        const int margin       = 1 + (alignment - 2) / block_tokens;
+        auto      group        = makeReusableGroup(block_tokens);
+        BlockIds  blocks;
+        ASSERT_TRUE(group.malloc(blocks, 1, false));
+        std::vector<BlockIdxType> computed;
+        const int                 end = 4 * alignment + 1;
+        const int fresh_peak          = group.estimateInitialBatchPeakNeedBlocks(1, 1, end - 1, 0, false, 1, /*reclaim_history=*/false, margin);
+        const int initial_count       = validBlockCount(blocks.blocks());
+        const int growth_peak         = group.estimatePeakNeedBlocks(1, blocks.blocks(), end - 1, 0, false, /*reclaim_history=*/false, margin);
+        int       observed_peak       = initial_count;
+        for (int seq = 2; seq <= end; ++seq) {
+            ASSERT_TRUE(group.mallocForDecode(blocks, seq, false));
+            observed_peak = std::max(observed_peak, static_cast<int>(validBlockCount(blocks.blocks())));
+            computed.resize(blocks.blocksNum(), NULL_BLOCK_IDX);
+            for (size_t pos = 0; pos < blocks.blocksNum(); ++pos) {
+                if (!isNullBlockIdx(blocks.blocks()[pos]) && isNullBlockIdx(computed[pos])) {
+                    computed[pos] = blocks.blocks()[pos];
+                }
+            }
+            group.removeSkippedBlocks(blocks, false, 0, margin);
+            const int endpoint = seq / alignment * alignment;
+            if (endpoint >= 2 * block_tokens) {
+                const int end_slot = endpoint / block_tokens;
+                for (int pos = end_slot - 2; pos < end_slot; ++pos) {
+                    EXPECT_FALSE(isNullBlockIdx(blocks.blocks()[pos])) << "alignment=" << alignment << " seq=" << seq;
+                    EXPECT_EQ(blocks.blocks()[pos], computed[pos]);
+                }
+            }
+            EXPECT_LE(validBlockCount(blocks.blocks()), static_cast<size_t>(2 + margin));
+            EXPECT_EQ(group.policy().active_tail_blocks, 2u);
+        }
+        EXPECT_GE(fresh_peak, observed_peak);
+        EXPECT_GE(growth_peak, observed_peak - initial_count);
+        group.unreference(blocks.blocks());
+        EXPECT_EQ(block_pool_->freeBlocksNum(), total_blocks_);
+    }
+}
+
 // ==================== getNeedBlocks ====================
 
 TEST_F(DeviceSWACacheManagerTest, GetNeedBlocks_SeqLenZero) {
@@ -438,7 +449,6 @@ TEST_F(DeviceSWACacheManagerTest, Malloc_NoOpWhenEnoughBlocks) {
 }
 
 TEST_F(DeviceSWACacheManagerTest, Malloc_DSV4TrapSkipsHCAStateNullTail) {
-    ScopedEnvVar env("DSV4_TRAP_INVALID_KV_ACCESS", "1");
     auto         spec  = makeDsv4StateSpec(4);
     auto         group = DeviceSWACacheManager({}, spec, block_pool_, 5, makePolicy(false));
     BlockIds     block_ids(1);
@@ -478,7 +488,6 @@ TEST_F(DeviceSWACacheManagerTest, Malloc_CSAStateReuseEnabledKeepsTailOnly) {
 }
 
 TEST_F(DeviceSWACacheManagerTest, Malloc_DSV4TrapChecksSWAKVNullTail) {
-    ScopedEnvVar env("DSV4_TRAP_INVALID_KV_ACCESS", "1");
     auto         spec  = makeDsv4StateSpec(4);
     auto         group = DeviceSWACacheManager({}, spec, block_pool_, 6, makePolicy());
     BlockIds     block_ids(1);
@@ -488,7 +497,6 @@ TEST_F(DeviceSWACacheManagerTest, Malloc_DSV4TrapChecksSWAKVNullTail) {
 }
 
 TEST_F(DeviceSWACacheManagerTest, Malloc_DSV4TrapChecksNonSkipStateNullTail) {
-    ScopedEnvVar env("DSV4_TRAP_INVALID_KV_ACCESS", "1");
     auto         spec  = makeDsv4StateSpec(4);
     auto         group = DeviceSWACacheManager({}, spec, block_pool_, 4, makePolicy(), 2);
     BlockIds     block_ids(1);

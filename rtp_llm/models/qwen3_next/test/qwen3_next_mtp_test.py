@@ -2,12 +2,16 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from rtp_llm.config.kv_cache_config import KVCacheConfig
-from rtp_llm.config.model_config import resolve_ssm_state_dtype
+from rtp_llm.config.model_args import ModelArgs
+from rtp_llm.config.model_config import ModelConfig, resolve_ssm_state_dtype
+from rtp_llm.model_factory import ModelFactory
 from rtp_llm.model_factory_register import _model_factory
 from rtp_llm.model_loader.ffn_weight import FfnWeight, MoeWeight
-from rtp_llm.models.qwen3_next.qwen3_next import Qwen35Dense
+from rtp_llm.models.qwen3_next.qwen3_next import Qwen3Next, Qwen35Dense, Qwen35Moe
 from rtp_llm.models.qwen3_next.qwen3_next_mtp import (
     Qwen35DenseMTP,
     Qwen35DenseMTPWeight,
@@ -20,12 +24,30 @@ from rtp_llm.ops import (
     DataType,
     HWKernelConfig,
     HybridAttentionType,
+    KVCacheSpecType,
     ParallelismConfig,
     RopeStyle,
+    SpeculativeType,
 )
 
 
 class Qwen35DenseMTPTest(unittest.TestCase):
+    def test_history_state_reclaim_is_a_qwen35_target_capability(self):
+        for model, expected in (
+            (Qwen3Next, False),
+            (Qwen35Moe, True),
+            (Qwen35Dense, True),
+        ):
+            with self.subTest(model=model.__name__):
+                config = ModelConfig()
+                model._parse_linear_attention_config(
+                    self._config()["text_config"], config
+                )
+                self.assertEqual(
+                    config.linear_attention_config.supports_history_state_reclaim,
+                    expected,
+                )
+
     def test_auto_ssm_state_dtype_preserves_model_value_without_remote_cache(self):
         self.assertEqual(
             resolve_ssm_state_dtype("auto", DataType.TYPE_FP32, False),
@@ -116,14 +138,24 @@ class Qwen35DenseMTPTest(unittest.TestCase):
         self.assertIs(_model_factory["qwen35_dense_mtp"], Qwen35DenseMTP)
         self.assertEqual(config.num_layers, 1)
         self.assertTrue(config.is_mtp)
+        self.assertFalse(
+            config.linear_attention_config.supports_history_state_reclaim
+        )
         self.assertEqual(config.moe_style, 0)
         self.assertEqual(list(config.moe_layer_index), [])
+        self.assertTrue(config.hybrid_attention_config.enable_hybrid_attention)
         self.assertEqual(
             list(config.hybrid_attention_config.hybrid_attention_types),
             [HybridAttentionType.NONE],
         )
         self.assertEqual(config.attn_config.rope_config.style, RopeStyle.Base)
         self.assertEqual(len(config.kv_cache_spec_descs), 1)
+        self.assertEqual(config.kv_cache_spec_descs[0][0].tag, "full")
+        self.assertEqual(
+            config.kv_cache_spec_descs[0][0].cache_type, KVCacheSpecType.MHA
+        )
+        self.assertEqual(config.attn_config.head_num, 24)
+        self.assertEqual(config.attn_config.kv_head_num, 4)
 
     def test_dense_mtp_uses_dense_ffn_checkpoint_keys(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -160,6 +192,58 @@ class Qwen35DenseMTPTest(unittest.TestCase):
 
     def test_dense_mtp_uses_qwen35_multimodal_mixin(self):
         self.assertIs(get_multimodal_mixin_cls("qwen35_dense_mtp"), Qwen3_5MoeMixin)
+
+    def test_propose_config_keeps_full_tag_and_target_pp_partition(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            Path(temp_dir, "config.json").write_text(json.dumps(self._config()))
+            engine_config = SimpleNamespace(
+                sp_config=SimpleNamespace(
+                    type=SpeculativeType.MTP,
+                    checkpoint_path=temp_dir,
+                    model_type="qwen35_dense_mtp",
+                    quantization=None,
+                ),
+                parallelism_config=SimpleNamespace(pp_size=1, pp_stage_layer_counts=[]),
+                kv_cache_config=KVCacheConfig(),
+                profiling_debug_logging_config=None,
+            )
+
+            for pp_size in (1, 2):
+                with self.subTest(pp_size=pp_size):
+                    counts = [32, 32] if pp_size > 1 else []
+                    engine_config.parallelism_config.pp_size = pp_size
+                    engine_config.parallelism_config.pp_stage_layer_counts = list(
+                        counts
+                    )
+                    with patch("rtp_llm.model_factory.build_model_config"):
+                        config = ModelFactory.create_propose_model_config(
+                            engine_config,
+                            SimpleNamespace(max_seq_len=4096),
+                            ModelArgs(),
+                        )
+
+                    self.assertIsNotNone(config)
+                    self.assertEqual(config.num_layers, 1)
+                    self.assertTrue(config.is_mtp)
+                    self.assertTrue(
+                        config.hybrid_attention_config.enable_hybrid_attention
+                    )
+                    self.assertEqual(
+                        list(config.hybrid_attention_config.hybrid_attention_types),
+                        [HybridAttentionType.NONE],
+                    )
+                    self.assertEqual(len(config.kv_cache_spec_descs), 1)
+                    self.assertEqual(len(config.kv_cache_spec_descs[0]), 1)
+                    self.assertEqual(config.kv_cache_spec_descs[0][0].tag, "full")
+                    self.assertEqual(
+                        config.kv_cache_spec_descs[0][0].cache_type, KVCacheSpecType.MHA
+                    )
+                    self.assertEqual(config.attn_config.head_num, 24)
+                    self.assertEqual(config.attn_config.kv_head_num, 4)
+                    self.assertEqual(
+                        engine_config.parallelism_config.pp_stage_layer_counts,
+                        counts,
+                    )
 
     @staticmethod
     def _config():

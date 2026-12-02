@@ -19,14 +19,13 @@ public:
                                     const ModelConfig&                     model_config,
                                     const PDSepConfig&                     pd_sep_config,
                                     const ParallelismConfig&               parallelism_config,
-                                    const ModelSpecificConfig&             model_specific_config,
                                     const std::shared_ptr<KVCacheManager>& cache_manager,
                                     const kmonitor::MetricsReporterPtr     metrics_reporter = nullptr,
                                     const int                              max_score_len    = 1);
 
     ~PDFusionRatioScheduler() override;
 
-    absl::StatusOr<std::list<GenerateStreamPtr>> schedule() override;
+    absl::StatusOr<ScheduleOutput> schedule() override;
 
     // for test
     using FIFOSchedulerBase::runningStreamsSize;
@@ -54,9 +53,14 @@ private:
     bool      promotePendingDecodeStreams();
     RoundType chooseRound();
     bool      tryAdmitKVForPrefill(const GenerateStreamPtr& new_stream);
+    // force_single_prefill admits at most one waiting candidate per prefill
+    // round; this keeps the single slot reachable by the block-holding
+    // candidates instead of a retry-failing fresh one.
+    void      prioritizeBlockHoldingWaitingStreams();
 
     struct AdmissionPeakState;
     void buildAdmissionPeakState();
+    bool tryAddToWeightedAdmissionPeakState(const GenerateStreamPtr& new_stream);
     bool tryAddToAdmissionPeakState(const GenerateStreamPtr& new_stream,
                                     int64_t                  initial_capacity,
                                     int64_t                  lifecycle_capacity);
@@ -71,6 +75,12 @@ private:
     int64_t                             decode_prefill_step_  = 1;
     int64_t                             decode_since_prefill_ = 0;
     int64_t                             prefill_since_decode_ = 0;
+    // Only the explicit force_single_prefill flag gates this scheduler. The
+    // FIFO path additionally gates on prefill-CP's cp_force_single_prefill
+    // (default true), but main's PDFusion path had no such gate; inheriting
+    // it through FIFOSchedulerBase would silently change PDFUSION+prefill-CP
+    // batching, so the CP component is intentionally left out here.
+    bool explicit_force_single_prefill_ = false;
 };
 
 }  // namespace rtp_llm

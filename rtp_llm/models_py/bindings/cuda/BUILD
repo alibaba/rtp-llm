@@ -19,7 +19,6 @@ cc_library(
     implementation_deps = [
         "//rtp_llm/cpp/utils:stack_trace",
         "//rtp_llm/cpp/config:config_modules",
-        "//rtp_llm/cpp/config:static_config",
         "@local_config_cuda//cuda:cublas_headers",
         "@local_config_cuda//cuda:cuda_driver",
         "@local_config_cuda//cuda:nvml",
@@ -47,16 +46,8 @@ cc_library(
 
 cc_library(
     name = "launch_utils",
-    srcs = [
-        "launch_utils.cc",
-    ],
     hdrs = [
         "launch_utils.h",
-    ],
-    implementation_deps = [
-        "//rtp_llm/cpp/config:config_modules",
-        "//rtp_llm/cpp/config:static_config",
-        "//rtp_llm/cpp/utils:core_utils",
     ],
     copts = copts(),
     alwayslink = 1,
@@ -147,7 +138,6 @@ cc_library(
         "SplitKvCacheCopy.cc",
         "NoBlockCopy.cc",
         "cuda_host_utils.cc",
-        "launch_utils.cc",
     ]),
     hdrs = glob([
         "*.h",
@@ -185,7 +175,10 @@ cc_library(
         # topk_v3's cluster-launch kernels need cooperative_groups::this_cluster,
         # which the PPU toolkit lacks; python indexer.py degrades via hasattr.
         "@//:using_ppu": [],
-        "//conditions:default": ["//rtp_llm/models_py/bindings/cuda/kernels:topk_v3"],
+        "//conditions:default": [
+            "//rtp_llm/models_py/bindings/cuda/kernels:topk_v3",
+            "//rtp_llm/models_py/bindings/cuda/kernels:topk_v3_tie_break",
+        ],
     }) + select({
         "@//:using_cuda12_9": [
             "//rtp_llm/models_py/bindings/cuda/kernels:scaled_fp4_quant",
@@ -237,6 +230,7 @@ cc_library(
     deps = [
         "//rtp_llm/models_py/bindings:register_ops_hdr",
         ":bf16_gemm_op",
+        "//rtp_llm/models_py/bindings/common:common",
         ":cuda_bindings_base",
         ":cuda_attn_bindings_base",
     ],

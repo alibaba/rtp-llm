@@ -1,6 +1,8 @@
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include "rtp_llm/models_py/bindings/OpDefs.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
+#include "rtp_llm/cpp/cache/KVCacheResource.h"
+#include "rtp_llm/cpp/cache/LinearKVCacheSpec.h"
 #include "rtp_llm/cpp/cache/test/TestLayoutSpec.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
 #include "rtp_llm/cpp/disaggregate/cache_store/CacheStore.h"
@@ -271,24 +273,14 @@ static void expectMlaPhysicalViewUsesExplicitStride(const torch::Tensor& kv_cach
 class ExecOpsTest: public ::testing::Test {
 protected:
     static void SetUpTestSuite() {
-        initRuntime(/*device_id=*/0,
-                    /*trace_memory=*/false,
-                    /*enable_comm_overlap=*/false,
-                    MlaOpsType::AUTO);
+        initRuntime(/*device_id=*/0);
     }
 };
 
 TEST_F(ExecOpsTest, testInitRuntimeIdempotent) {
     // Second call should be a no-op (already initialized).
-    auto mla = initRuntime(0, false, false, MlaOpsType::AUTO);
-    (void)mla;
+    initRuntime(0);
     ASSERT_TRUE(isRuntimeInitialized());
-}
-
-TEST_F(ExecOpsTest, testGetEnableCommOverlap) {
-    // Default DeviceResourceConfig has enable_comm_overlap = some value;
-    // just verify the accessor works.
-    (void)getEnableCommOverlap();
 }
 
 TEST_F(ExecOpsTest, testRuntimeSyncAndCheck) {
@@ -790,7 +782,247 @@ TEST_F(ExecOpsTest, testWriteCacheStoreMhaKernelViewKeepsExplicitKvAndScaleStrid
     }
 }
 
-TEST_F(ExecOpsTest, testWriteCacheStoreIndependentPoolUsesGroupStride) {
+TEST_F(ExecOpsTest, testWriteCacheStoreDispatchesCpProjectedP2PLayerWithoutCacheStore) {
+    auto inputs = makePyCacheStoreInputs(256, 4);
+    inputs.cache_keys                         = torch::tensor({{int64_t(100), int64_t(101), int64_t(102), int64_t(103)}}, torch::kInt64);
+    inputs.request_deadline_ms                = torch::tensor({int64_t(123456)}, torch::kInt64);
+
+    int                  call_count = 0;
+    std::vector<int64_t> captured_keys;
+    std::vector<int32_t> captured_blocks;
+    inputs.p2p_layer_write = [&](size_t,
+                                 int,
+                                 const std::string&          tag,
+                                 const std::vector<int64_t>& keys,
+                                 const std::vector<int32_t>& blocks,
+                                 int64_t                     request_id,
+                                 const std::shared_ptr<torch::Event>&,
+                                 int64_t deadline_ms) {
+        ++call_count;
+        EXPECT_EQ(tag, "full");
+        EXPECT_EQ(request_id, 42);
+        EXPECT_EQ(deadline_ms, 123456);
+        captured_keys   = keys;
+        captured_blocks = blocks;
+        return true;
+    };
+
+    torch_ext::LayerKVCache layer_cache;
+    layer_cache.kv_cache_base      = torch::zeros({16, 64}, torch::kUInt8);
+    layer_cache.seq_size_per_block = 128;
+    layer_cache.layer_id           = 0;
+    layer_cache.tag                = "full";
+
+    auto input_lengths  = torch::tensor({512}, torch::kInt32);
+    auto prefix_lengths = torch::tensor({0}, torch::kInt32);
+    auto block_ids      = torch::tensor({{11, 13}}, torch::kInt32);
+    inputs.input_lengths_host = input_lengths;
+    inputs.prefix_lengths_host = prefix_lengths;
+    inputs.host_kv_cache_offset = block_ids;
+    auto config = makeCacheConfig(128, 64, 0, 16, layer_cache.tag);
+    ASSERT_NO_THROW(runtimeWriteCacheStore(inputs, layer_cache, config, nullptr, 0, 1, 2, nullptr));
+
+    EXPECT_EQ(call_count, 1);
+    EXPECT_EQ(captured_keys, (std::vector<int64_t>{101, 103}));
+    EXPECT_EQ(captured_blocks, (std::vector<int32_t>{11, 13}));
+}
+
+TEST_F(ExecOpsTest, testWriteCacheStorePreservesRequestDeadlinesWithSameRequestId) {
+    auto inputs                  = makePyCacheStoreInputs(4, 1);
+    inputs.request_id            = torch::tensor({int64_t(42), int64_t(42)}, torch::kInt64);
+    inputs.publish_start_tokens  = torch::tensor({0, 0}, torch::kInt32);
+    inputs.request_deadline_ms   = torch::tensor({int64_t(123456), int64_t(123457)}, torch::kInt64);
+    inputs.request_pd_separation = torch::tensor({true, true}, torch::kBool);
+    inputs.cache_keys            = torch::tensor({{int64_t(100)}, {int64_t(200)}}, torch::kInt64);
+    std::vector<std::pair<int64_t, int64_t>> published_keys;
+    std::vector<std::vector<int32_t>> published_blocks;
+    inputs.p2p_layer_write = [&](size_t,
+                                 int,
+                                 const std::string&,
+                                 const std::vector<int64_t>&,
+                                 const std::vector<int32_t>& blocks,
+                                 int64_t                     request_id,
+                                 const std::shared_ptr<torch::Event>&,
+                                 int64_t deadline_ms) {
+        published_keys.emplace_back(request_id, deadline_ms);
+        published_blocks.push_back(blocks);
+        return true;
+    };
+    torch_ext::LayerKVCache layer_cache;
+    layer_cache.kv_cache_base      = torch::zeros({3, 64}, torch::kUInt8);
+    layer_cache.seq_size_per_block = 4;
+    layer_cache.layer_id           = 0;
+    layer_cache.tag                = "default";
+    auto input_lengths             = torch::tensor({4, 4}, torch::kInt32);
+    auto prefix_lengths            = torch::tensor({0, 0}, torch::kInt32);
+    auto block_ids                 = torch::tensor({{1}, {2}}, torch::kInt32);
+    inputs.input_lengths_host = input_lengths;
+    inputs.prefix_lengths_host = prefix_lengths;
+    inputs.host_kv_cache_offset = block_ids;
+    auto config = makeCacheConfig(4, 64, 0, 16, layer_cache.tag);
+    ASSERT_NO_THROW(runtimeWriteCacheStore(inputs, layer_cache, config, nullptr, 0, 0, 1, nullptr));
+    EXPECT_EQ(published_keys, (std::vector<std::pair<int64_t, int64_t>>{{42, 123456}, {42, 123457}}));
+    EXPECT_EQ(published_blocks, (std::vector<std::vector<int32_t>>{{1}, {2}}));
+}
+
+TEST_F(ExecOpsTest, testWriteCacheStoreSkipsEmptyCpProjection) {
+    auto inputs = makePyCacheStoreInputs(4, 1);
+    inputs.cache_keys              = torch::tensor({{int64_t(100), int64_t(101), int64_t(102), int64_t(103)}}, torch::kInt64);
+
+    int call_count = 0;
+    inputs.p2p_layer_write = [&](size_t,
+                                 int,
+                                 const std::string&,
+                                 const std::vector<int64_t>&,
+                                 const std::vector<int32_t>&,
+                                 int64_t,
+                                 const std::shared_ptr<torch::Event>&,
+                                 int64_t) {
+        ++call_count;
+        return true;
+    };
+
+    torch_ext::LayerKVCache layer_cache;
+    layer_cache.kv_cache_base      = torch::zeros({1, 64}, torch::kUInt8);
+    layer_cache.seq_size_per_block = 1;
+    layer_cache.layer_id           = 0;
+    layer_cache.tag                = "full";
+
+    auto input_lengths  = torch::tensor({1}, torch::kInt32);
+    auto prefix_lengths = torch::tensor({0}, torch::kInt32);
+    auto block_ids      = torch::tensor({{0}}, torch::kInt32);
+    inputs.input_lengths_host = input_lengths;
+    inputs.prefix_lengths_host = prefix_lengths;
+    inputs.host_kv_cache_offset = block_ids;
+    auto config = makeCacheConfig(1, 64, 0, 16, layer_cache.tag);
+    ASSERT_NO_THROW(runtimeWriteCacheStore(inputs, layer_cache, config, nullptr, 0, 3, 4, nullptr));
+    EXPECT_EQ(call_count, 0);
+}
+
+TEST_F(ExecOpsTest, testWriteCacheStoreFailsBeforeDispatchingLaterRequestsOnP2PLayerFailure) {
+    auto inputs                  = makePyCacheStoreInputs(4, 1);
+    inputs.request_id            = torch::tensor({int64_t(42), int64_t(43)}, torch::kInt64);
+    inputs.publish_start_tokens  = torch::tensor({0, 0}, torch::kInt32);
+    inputs.request_deadline_ms   = torch::tensor({int64_t(123456), int64_t(123457)}, torch::kInt64);
+    inputs.request_pd_separation = torch::tensor({true, true}, torch::kBool);
+    inputs.cache_keys            = torch::tensor({{int64_t(100)}, {int64_t(200)}}, torch::kInt64);
+    std::vector<int64_t> dispatched;
+    inputs.p2p_layer_write = [&](size_t,
+                                 int,
+                                 const std::string&,
+                                 const std::vector<int64_t>&,
+                                 const std::vector<int32_t>&,
+                                 int64_t request_id,
+                                 const std::shared_ptr<torch::Event>&,
+                                 int64_t) {
+        dispatched.push_back(request_id);
+        return request_id != 42;
+    };
+
+    torch_ext::LayerKVCache layer_cache;
+    layer_cache.kv_cache_base      = torch::zeros({3, 64}, torch::kUInt8);
+    layer_cache.seq_size_per_block = 4;
+    layer_cache.layer_id           = 0;
+    layer_cache.tag                = "default";
+
+    inputs.input_lengths_host   = torch::tensor({4, 4}, torch::kInt32);
+    inputs.prefix_lengths_host  = torch::tensor({0, 0}, torch::kInt32);
+    inputs.host_kv_cache_offset = torch::tensor({{1}, {2}}, torch::kInt32);
+    auto config = makeCacheConfig(4, 64, 0, 16, layer_cache.tag);
+    EXPECT_THROW(runtimeWriteCacheStore(inputs, layer_cache, config, nullptr, 0, 0, 1, nullptr), std::runtime_error);
+    EXPECT_EQ(dispatched, (std::vector<int64_t>{42}));
+}
+
+TEST_F(ExecOpsTest, testWriteCacheStoreSkipsEmptySparseP2PProjection) {
+    auto inputs = makePyCacheStoreInputs(4, 2);
+    inputs.cache_keys      = torch::tensor({{int64_t(100), int64_t(101)}}, torch::kInt64);
+    int calls = 0;
+    inputs.p2p_layer_write = [&](size_t, int, const std::string&,
+                                 const std::vector<int64_t>&, const std::vector<int32_t>&,
+                                 int64_t, const std::shared_ptr<torch::Event>&, int64_t) {
+        ++calls;
+        return true;
+    };
+
+    torch_ext::LayerKVCache layer_cache;
+    layer_cache.kv_cache_base      = torch::zeros({2, 64}, torch::kUInt8);
+    layer_cache.seq_size_per_block = 4;
+    layer_cache.layer_id           = 0;
+    layer_cache.tag                = "default";
+
+    auto input_lengths  = torch::tensor({8}, torch::kInt32);
+    auto prefix_lengths = torch::tensor({0}, torch::kInt32);
+    auto block_ids      = torch::tensor({{-1, -1}}, torch::kInt32);
+
+    inputs.input_lengths_host = input_lengths;
+    inputs.prefix_lengths_host = prefix_lengths;
+    inputs.host_kv_cache_offset = block_ids;
+    auto config = makeCacheConfig(4, 64, 0, 16, layer_cache.tag);
+    EXPECT_NO_THROW(runtimeWriteCacheStore(inputs, layer_cache, config, nullptr, 0, 0, 1, nullptr));
+    EXPECT_EQ(calls, 0);
+}
+
+TEST_F(ExecOpsTest, testWriteCacheStoreRejectsNonIntegerP2PCacheKeyTensor) {
+    auto inputs = makePyCacheStoreInputs(4, 2);
+    inputs.cache_keys      = torch::tensor({{100.f, 101.f}}, torch::kFloat32);
+    inputs.p2p_layer_write = [](size_t,
+                                int,
+                                const std::string&,
+                                const std::vector<int64_t>&,
+                                const std::vector<int32_t>&,
+                                int64_t,
+                                const std::shared_ptr<torch::Event>&,
+                                int64_t) { return true; };
+
+    torch_ext::LayerKVCache layer_cache;
+    layer_cache.kv_cache_base      = torch::zeros({2, 64}, torch::kUInt8);
+    layer_cache.seq_size_per_block = 4;
+    layer_cache.layer_id           = 0;
+    layer_cache.tag                = "default";
+
+    auto input_lengths  = torch::tensor({8}, torch::kInt32);
+    auto prefix_lengths = torch::tensor({0}, torch::kInt32);
+    auto block_ids      = torch::tensor({{0, 1}}, torch::kInt32);
+
+    inputs.input_lengths_host = input_lengths;
+    inputs.prefix_lengths_host = prefix_lengths;
+    inputs.host_kv_cache_offset = block_ids;
+    auto config = makeCacheConfig(4, 64, 0, 16, layer_cache.tag);
+    EXPECT_THROW(runtimeWriteCacheStore(inputs, layer_cache, config, nullptr, 0, 0, 1, nullptr),
+                 std::runtime_error);
+}
+
+TEST_F(ExecOpsTest, testWriteCacheStoreRejectsMissingP2PCacheKeys) {
+    auto inputs = makePyCacheStoreInputs(4, 2);
+    inputs.cache_keys = torch::empty({1, 0}, torch::kInt64);
+    inputs.p2p_layer_write = [](size_t,
+                                int,
+                                const std::string&,
+                                const std::vector<int64_t>&,
+                                const std::vector<int32_t>&,
+                                int64_t,
+                                const std::shared_ptr<torch::Event>&,
+                                int64_t) { return true; };
+
+    torch_ext::LayerKVCache layer_cache;
+    layer_cache.kv_cache_base      = torch::zeros({2, 64}, torch::kUInt8);
+    layer_cache.seq_size_per_block = 4;
+    layer_cache.layer_id           = 0;
+    layer_cache.tag                = "default";
+
+    auto input_lengths  = torch::tensor({8}, torch::kInt32);
+    auto prefix_lengths = torch::tensor({0}, torch::kInt32);
+    auto block_ids      = torch::tensor({{0, 1}}, torch::kInt32);
+
+    inputs.input_lengths_host = input_lengths;
+    inputs.prefix_lengths_host = prefix_lengths;
+    inputs.host_kv_cache_offset = block_ids;
+    auto config = makeCacheConfig(4, 64, 0, 16, layer_cache.tag);
+    EXPECT_THROW(runtimeWriteCacheStore(inputs, layer_cache, config, nullptr, 0, 0, 1, nullptr),
+                 std::runtime_error);
+}
+
+TEST_F(ExecOpsTest, testWriteCacheStoreSharedPoolUsesPhysicalBlockStrideInsteadOfLayerViewStride) {
     constexpr size_t physical_block_num        = 4;
     constexpr size_t physical_tokens_per_block = 8;
     constexpr size_t group_block_stride        = 64;
@@ -1264,6 +1496,65 @@ TEST_F(ExecOpsTest, testWriteCacheStoreTag_LinearGroup) {
         << "Hybrid cache-store must write opaque kv_ keys even when use_opaque_kv_cache_store=false";
 }
 
+TEST_F(ExecOpsTest, testWriteCacheStoreLinearPublishesOnlyPackedBlock) {
+    for (const int cp_size : {1, 4, 8}) {
+        for (const bool enabled : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "cp_size=" << cp_size << " enabled=" << enabled);
+            LinearAttentionConfig linear;
+            linear.linear_num_key_heads = linear.linear_num_value_heads = 16;
+            linear.linear_key_head_dim = linear.linear_value_head_dim = 2;
+            linear.linear_conv_kernel_dim                             = 3;
+            linear.ssm_state_dtype                                    = DataType::TYPE_FP32;
+            linear.conv_state_dtype                                   = DataType::TYPE_BF16;
+            ParallelismConfig parallelism;
+            parallelism.tp_size = cp_size;
+            SpecBuildContext context;
+            context.dtype                   = DataType::TYPE_BF16;
+            context.seq_size_per_block      = 2;
+            context.linear_attention_config = &linear;
+            context.parallelism_config      = &parallelism;
+            KVCacheSpecDesc desc;
+            desc.tag              = "linear";
+            desc.cache_type       = KVCacheSpecType::LinearAttention;
+            desc.tp_transfer_mode = enabled ? TpCacheTransferMode::LINEAR_QKV : TpCacheTransferMode::LEGACY;
+            auto spec             = std::dynamic_pointer_cast<LinearKVCacheSpec>(SpecBuilder::build(desc, context));
+            ASSERT_NE(spec, nullptr);
+            EXPECT_EQ(spec->tp_transfer.mode, desc.tp_transfer_mode);
+            auto cloned = std::dynamic_pointer_cast<LinearKVCacheSpec>(spec->clone());
+            ASSERT_NE(cloned, nullptr);
+            EXPECT_EQ(cloned->tp_transfer.mode, desc.tp_transfer_mode);
+
+            CacheConfig config;
+            config.layer_num                 = 1;
+            config.seq_size_per_block        = 2;
+            config.use_opaque_kv_cache_store = true;
+            GroupBase group;
+            group.tag       = "linear";
+            group.spec      = spec;
+            group.policy    = defaultCacheGroupPolicy(CacheGroupType::LINEAR);
+            group.block_num = 1;
+            LayerBase layer;
+            layer.layer_id   = 0;
+            layer.group_tags = {"linear"};
+            config.setTopology({group}, {layer});
+            auto                    inputs = makePyCacheStoreInputs(2, 1);
+            auto                    store  = std::make_shared<MockCacheStore>();
+            torch_ext::LayerKVCache cache;
+            cache.layer_id           = 0;
+            cache.tag                = "linear";
+            cache.seq_size_per_block = 2;
+            cache.kv_cache_base      = torch::zeros({1, static_cast<int64_t>(spec->block_size_bytes())}, torch::kUInt8);
+            ASSERT_NO_THROW(runtimeWriteCacheStore(inputs, cache, config, store, 0, 0, cp_size, nullptr));
+            ASSERT_EQ(store->records.size(), 1u);
+            const auto  key    = cacheKeyAt(inputs, 0, 0, "linear");
+            const auto& blocks = store->records[0].blocks;
+            ASSERT_EQ(blocks.count("kv_" + key), 1u);
+            EXPECT_EQ(blocks.at("kv_" + key).len, spec->block_size_bytes());
+            EXPECT_EQ(blocks.size(), 1u);
+        }
+    }
+}
+
 TEST_F(ExecOpsTest, testWriteCacheStoreTag_FullGroup) {
     auto                    cache_store = std::make_shared<MockCacheStore>();
     auto                    inputs      = makePyCacheStoreInputs(/*tokens_per_block=*/2, /*block_num=*/3);
@@ -1418,6 +1709,43 @@ TEST_F(ExecOpsTest, testWriteCacheStoreSkipsNullPhysicalBlocks) {
               cache_store->records[0].blocks.end());
     EXPECT_NE(cache_store->records[0].blocks.find("kv_" + cacheKeyAt(inputs, 2, 0)),
               cache_store->records[0].blocks.end());
+}
+
+TEST_F(ExecOpsTest, testWriteCacheStoreDefersMaskedCyclicRowsUntilFinalChunk) {
+    for (const auto type : {CacheGroupType::SWA, CacheGroupType::LINEAR}) {
+        for (int rank : {0, 1}) {
+            auto inputs                 = makePyCacheStoreInputs(2, 2);
+            inputs.host_kv_cache_offset = torch::tensor({{-1, -1}}, torch::kInt32);
+            auto config = makeCacheConfig(2, 64, 0, 2, "cyclic", 0, defaultCacheGroupPolicy(type), false, true);
+            torch_ext::LayerKVCache layer_cache;
+            layer_cache.kv_cache_base      = torch::zeros({2, 64}, torch::kUInt8);
+            layer_cache.seq_size_per_block = 2;
+            layer_cache.layer_id           = 0;
+            layer_cache.tag                = "cyclic";
+            int publications               = 0;
+            inputs.p2p_layer_write         = [&](size_t,
+                                         int,
+                                         const std::string&,
+                                         const std::vector<int64_t>& keys,
+                                         const std::vector<int32_t>& blocks,
+                                         int64_t,
+                                         const std::shared_ptr<torch::Event>&,
+                                         int64_t) {
+                ++publications;
+                EXPECT_FALSE(keys.empty());
+                EXPECT_FALSE(blocks.empty());
+                for (auto block : blocks) {
+                    EXPECT_GE(block, 0);
+                }
+                return true;
+            };
+            ASSERT_NO_THROW(runtimeWriteCacheStore(inputs, layer_cache, config, nullptr, 0, rank, 2, nullptr));
+            EXPECT_EQ(publications, 0);
+            inputs.host_kv_cache_offset = torch::tensor({{0, 1}}, torch::kInt32);
+            ASSERT_NO_THROW(runtimeWriteCacheStore(inputs, layer_cache, config, nullptr, 0, rank, 2, nullptr));
+            EXPECT_EQ(publications, 1);
+        }
+    }
 }
 
 TEST_F(ExecOpsTest, testWriteCacheStoreUsesDecoderOffsetForContextBlockRow) {

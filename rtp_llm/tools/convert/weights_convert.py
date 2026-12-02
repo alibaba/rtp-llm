@@ -21,8 +21,8 @@ from rtp_llm.config.py_config_modules import (
 )
 from rtp_llm.model_factory import ModelFactory
 from rtp_llm.model_loader.load_config import LoadMethod
+from rtp_llm.models_py.distributed.rank_layout import RankLayout
 from rtp_llm.ops import (
-    DeviceResourceConfig,
     FMHAConfig,
     HWKernelConfig,
     MoeConfig,
@@ -172,11 +172,10 @@ class WeightConverter:
         pc.tp_size = _env_int("TP_SIZE", 1)
         pc.dp_size = _env_int("DP_SIZE", 1)
         pc.pp_size = 1
-        pc.world_size = _env_int("WORLD_SIZE", 1)
+        pc.world_size = _env_int("WORLD_SIZE", pc.tp_size * pc.dp_size)
         pc.world_rank = _env_int("WORLD_RANK", 0)
         pc.local_world_size = _env_int("LOCAL_WORLD_SIZE", 1)
         pc.ep_size = _env_int("EP_SIZE", 0)
-        pc.ffn_sp_size = _env_int("FFN_SP_SIZE", 1)
 
         if pc.world_size > 1 and pc.local_world_size == 1:
             n = (
@@ -201,13 +200,14 @@ class WeightConverter:
                 f"tp_size={pc.tp_size}, dp_size={pc.dp_size}"
             )
 
-        pc.tp_rank = _env_int("TP_RANK", pc.world_rank % pc.tp_size)
-        pc.dp_rank = _env_int("DP_RANK", pc.world_rank // pc.tp_size)
-        pc.ep_rank = pc.world_rank % pc.ep_size
+        layout = RankLayout.from_parallelism_config(pc)
+        coord = layout.coord_of(pc.world_rank)
+        pc.tp_rank = _env_int("TP_RANK", coord.tp)
+        pc.dp_rank = _env_int("DP_RANK", coord.dp)
+        pc.ep_rank = layout.ep_rank_of(pc.world_rank, pc.ep_size)
         pc.local_rank = pc.world_rank % pc.local_world_size
-        pc.ffn_tp_size = pc.tp_size // pc.ffn_sp_size
+        pc.ffn_tp_size = pc.tp_size
         pc.ffn_tp_rank = pc.tp_rank % pc.ffn_tp_size if pc.ffn_tp_size else 0
-        pc.enable_sp = pc.ffn_sp_size > 1
         return pc
 
     @timer_wrapper("convert 1 tp")
@@ -273,7 +273,6 @@ class WeightConverter:
         hw_kernel_config = HWKernelConfig()
         fmha_config = FMHAConfig()
         moe_config = MoeConfig()
-        device_resource_config = DeviceResourceConfig()
         vit_config = VitConfig()
 
         model = self.model_cls.from_config(
@@ -287,7 +286,6 @@ class WeightConverter:
             max_generate_batch_size=0,
             vit_config=vit_config,
             merge_lora=False,
-            device_resource_config=device_resource_config,
             skip_python_model=True,
         )
         loader = model.create_model_loader()
@@ -362,10 +360,29 @@ class WeightConverter:
             except Exception as e:
                 logging.warning(f"无法读取文件 '{st_file}': {e}")
 
+        # Merge the per-rank preshuffle sidecars written by
+        # dump_weight_as_ft_style: safetensors cannot persist the Python
+        # tensor attribute, so the ft-style replay restores it from this
+        # index entry (see _load_from_ft_style).
+        moe_weights_preshuffled: list = []
+        for sidecar_file in sorted(
+            f for f in os.listdir(output_path) if f.endswith("-preshuffled.json")
+        ):
+            try:
+                with open(
+                    os.path.join(output_path, sidecar_file), encoding="utf-8"
+                ) as sidecar:
+                    moe_weights_preshuffled.extend(
+                        json.load(sidecar).get("moe_weights_preshuffled", [])
+                    )
+            except Exception as e:
+                logging.warning(f"无法读取 preshuffle sidecar '{sidecar_file}': {e}")
+
         index = {
             "metadata": {"total_size": total_size},
             "weight_map": weight_map,
             "is_ft_style_weight": True,
+            "moe_weights_preshuffled": moe_weights_preshuffled,
             "__env__params__": self.env_params,
         }
 

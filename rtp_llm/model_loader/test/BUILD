@@ -3,6 +3,12 @@ py_test_deps = [
 ]
 
 py_test(
+    name = "test_load_quant_w8a8_int8",
+    srcs = ["test_load_quant_w8a8_int8.py"],
+    deps = py_test_deps,
+)
+
+py_test(
     name = "test_stacked_moe_weight",
     srcs = ["test_stacked_moe_weight.py"],
     deps = py_test_deps,
@@ -59,6 +65,12 @@ py_test(
 )
 
 py_test(
+    name = "test_pp_layer_filter",
+    srcs = ["test_pp_layer_filter.py"],
+    deps = py_test_deps,
+)
+
+py_test(
     name = "test_model_weight_info",
     srcs = ["test_model_weight_info.py"],
     deps = py_test_deps + [
@@ -78,4 +90,40 @@ py_test(
     exec_properties = {
         'gpu': 'MI308X-ROCM7',
     },
+)
+
+py_test(
+    name = "test_online_modelopt_fp4",
+    srcs = ["test_online_modelopt_fp4.py"],
+    deps = py_test_deps,
+)
+
+py_test(
+    name = "test_fastsafetensors_fanout",
+    srcs = ["test_fastsafetensors_fanout.py"],
+    deps = py_test_deps,
+)
+
+py_test(
+    name = "nvfp4_cache_test",
+    srcs = ["nvfp4_cache_test.py"],
+    env = {"GPU_COUNT": "0"},
+    visibility = ["//rtp_llm/test/qwen4_exp:__pkg__"],
+    deps = ["//rtp_llm:testlib"],
+)
+
+py_test(
+    name = "test_native_ue8m0_scale",
+    # DeepGEMM scale packing uses griddepcontrol (SM90+).
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13"},
+    srcs = ["test_native_ue8m0_scale.py"],
+    deps = py_test_deps + ["//rtp_llm/models_py:modules"],
+)
+
+py_test(
+    name = "test_per_block_fp8_moe_weight",
+    srcs = ["test_per_block_fp8_moe_weight.py"],
+    deps = py_test_deps,
+    env = {"CUDA_VISIBLE_DEVICES": ""},
 )

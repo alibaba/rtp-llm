@@ -17,14 +17,10 @@ EmbeddingEngine::EmbeddingEngine(const EngineInitParams& params, py::object hand
     concurrency_config(params.concurrency_config),
     metrics_reporter_(params.metrics_reporter),
     step_profiler_(params.profiling_debug_logging_config.torch_cuda_profiler_dir,
-                   params.parallelism_config.dp_rank * params.parallelism_config.tp_size
-                       + params.parallelism_config.tp_rank) {
+                   params.parallelism_config.world_rank) {
     {
         size_t device_id = params.parallelism_config.world_rank % params.parallelism_config.local_world_size;
-        rtp_llm::initRuntime(device_id,
-                             params.profiling_debug_logging_config.trace_memory,
-                             params.device_resource_config.enable_comm_overlap,
-                             params.model_config_.mla_ops_type);
+        rtp_llm::initRuntime(device_id);
     }
     warmupNoBlockCopy();
     executor_.reset(new EmbeddingExecutor(params, handler));

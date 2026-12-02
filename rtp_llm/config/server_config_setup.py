@@ -7,10 +7,10 @@ from typing import Optional
 
 import torch
 
-from rtp_llm.config.py_config_modules import PyEnvConfigs
+from rtp_llm.config.py_config_modules import PyEnvConfigs, resolve_max_generate_batch_size
 from rtp_llm.model_factory_register import ModelDict
+from rtp_llm.models_py.distributed.rank_layout import Group, RankLayout
 from rtp_llm.ops import (
-    FfnDisAggregateConfig,
     ParallelismConfig,
     PrefillCPConfig,
     RoleType,
@@ -19,6 +19,33 @@ from rtp_llm.ops import (
 from rtp_llm.utils.fuser import fetch_remote_file_to_local
 
 RUN_AFFINITY_TIMEOUT_SEC = 10
+
+
+def finalize_rank_local_deepep_internode(
+    moe_config,
+    deep_ep_config,
+    parallelism_config: ParallelismConfig,
+) -> None:
+    """Correct auto-derived internode mode after the worker rank is known.
+
+    A node launcher may host ranks from different PP stages; explicit user
+    settings are left untouched.
+    """
+    if (
+        parallelism_config.pp_size <= 1
+        or not moe_config.use_deepep_moe
+        or deep_ep_config.use_deepep_moe is not None
+        or deep_ep_config.use_deepep_internode is not None
+        or deep_ep_config.use_deepep_low_latency is not None
+        or deep_ep_config.use_mori_ep is not None
+    ):
+        return
+    layout = RankLayout.from_parallelism_config(parallelism_config)
+    stage_group = layout.group_of(Group.STAGE, parallelism_config.world_rank)
+    moe_config.use_deepep_internode = (
+        min(stage_group) // parallelism_config.local_world_size
+        != max(stage_group) // parallelism_config.local_world_size
+    )
 
 
 def auto_configure_deepep(
@@ -130,8 +157,7 @@ def auto_configure_deepep(
         # All are None, use auto configuration
         _apply_auto_deepep_config(
             moe_config=moe_config,
-            world_size=parallelism_config.world_size,
-            local_world_size=parallelism_config.local_world_size,
+            parallelism_config=parallelism_config,
             role_type=role_type,
         )
     else:
@@ -169,8 +195,7 @@ def auto_configure_deepep(
 
 def _apply_auto_deepep_config(
     moe_config,
-    world_size: int,
-    local_world_size: int,
+    parallelism_config,
     role_type: RoleType,
 ):
     """
@@ -183,10 +208,23 @@ def _apply_auto_deepep_config(
     is_inference = role_type == RoleType.PDFUSION
     is_decode = role_type == RoleType.DECODE
 
-    # Determine GPU configuration
-    is_single_gpu = world_size == 1
-    is_multi_gpu = world_size > 1
-    is_multi_node = world_size > local_world_size
+    # Determine GPU configuration via RankLayout (stage-local view under PP).
+    local_world_size = parallelism_config.local_world_size
+    world_size = parallelism_config.world_size
+    if parallelism_config.pp_size > 1:
+        layout = RankLayout.from_parallelism_config(parallelism_config)
+        stage_size = layout.size_of(Group.STAGE)
+        is_single_gpu = stage_size == 1
+        is_multi_gpu = stage_size > 1
+        stage_group = layout.group_of(Group.STAGE, parallelism_config.world_rank)
+        is_multi_node = (
+            min(stage_group) // local_world_size
+            != max(stage_group) // local_world_size
+        )
+    else:
+        is_single_gpu = world_size == 1
+        is_multi_gpu = world_size > 1
+        is_multi_node = world_size > local_world_size
 
     # Apply configuration rules
     use_deepep_moe = False
@@ -249,7 +287,6 @@ def _apply_auto_deepep_config(
 def set_parallelism_config(
     parallelism_config: ParallelismConfig,
     world_rank: Optional[int] = None,
-    py_ffn_disaggregate_config: Optional[FfnDisAggregateConfig] = None,
     py_prefill_cp_config: Optional[PrefillCPConfig] = None,
 ) -> None:
     """Update rank-related fields in ParallelismConfig from a given world_rank.
@@ -260,7 +297,6 @@ def set_parallelism_config(
     Args:
         parallelism_config: ParallelismConfig to update in place
         world_rank: World rank to apply (local_rank = world_rank % local_world_size, etc.). Default 0.
-        py_ffn_disaggregate_config: Optional FFN disaggregate config to apply when enabled.
     """
     world_size = parallelism_config.world_size
     need_local = world_size > 1 and parallelism_config.local_world_size == 1
@@ -295,52 +331,30 @@ def set_parallelism_config(
             == parallelism_config.tp_size * parallelism_config.dp_size
         ), f"ep_size must be equal to 1 or tp_size * dp_size, got ep_size={parallelism_config.ep_size}, tp_size={parallelism_config.tp_size}, dp_size={parallelism_config.dp_size}"
 
-    ffn_tp_size = parallelism_config.tp_size // parallelism_config.ffn_sp_size
+    ffn_tp_size = parallelism_config.tp_size
     parallelism_config.ffn_tp_size = ffn_tp_size
-    parallelism_config.enable_sp = parallelism_config.ffn_sp_size > 1
     if world_rank is not None:
         parallelism_config.world_rank = world_rank
     parallelism_config.local_rank = (
         parallelism_config.world_rank % parallelism_config.local_world_size
     )
-    parallelism_config.tp_rank = (
-        parallelism_config.world_rank % parallelism_config.tp_size
-    )
-    parallelism_config.dp_rank = (
-        parallelism_config.world_rank // parallelism_config.tp_size
-    )
-    parallelism_config.ep_rank = (
-        parallelism_config.world_rank % parallelism_config.ep_size
+    layout = RankLayout.from_parallelism_config(parallelism_config)
+    coord = layout.coord_of(parallelism_config.world_rank)
+    parallelism_config.tp_rank = coord.tp
+    parallelism_config.dp_rank = coord.dp
+    parallelism_config.pp_rank = coord.pp
+    parallelism_config.ep_rank = layout.ep_rank_of(
+        parallelism_config.world_rank, parallelism_config.ep_size
     )
     parallelism_config.ffn_tp_rank = (
         parallelism_config.tp_rank % parallelism_config.ffn_tp_size
     )
 
-    # FfnDisAggregate
-    if (
-        py_ffn_disaggregate_config
-        and py_ffn_disaggregate_config.enable_ffn_disaggregate
-    ):
-        assert (
-            parallelism_config.tp_size == 1 and parallelism_config.world_size > 1
-        ), "enable_ffn_disaggregate must be used in dp = 1 world_size > 1"
-        attention_dp_size = parallelism_config.world_size - 1
-        attention_tp_size = 1
-        ffn_tp_size = 1
-        assert (
-            attention_tp_size == ffn_tp_size
-        ), "attention_tp_size must be equal to ffn_tp_size"
-        parallelism_config.ffn_disaggregate_config.enable_ffn_disaggregate = True
-        parallelism_config.ffn_disaggregate_config.attention_tp_size = attention_tp_size
-        parallelism_config.ffn_disaggregate_config.attention_dp_size = attention_dp_size
-        parallelism_config.ffn_disaggregate_config.ffn_tp_size = ffn_tp_size
-        parallelism_config.ffn_disaggregate_config.ffn_dp_size = 1
-        parallelism_config.ffn_disaggregate_config.is_ffn_rank = (
-            parallelism_config.world_rank >= attention_tp_size * attention_dp_size
-        )
-
     if py_prefill_cp_config:
         parallelism_config.prefill_cp_config.method = py_prefill_cp_config.method
+        parallelism_config.prefill_cp_config.all_gather_impl = (
+            py_prefill_cp_config.all_gather_impl
+        )
         parallelism_config.prefill_cp_config.comm_buffer_size = (
             py_prefill_cp_config.comm_buffer_size
         )
@@ -404,14 +418,6 @@ def setup_default_args(py_env_configs):
     if not py_env_configs.model_args.model_type:
         raise ValueError(
             f"model_type is not set and could not be inferred from checkpoint path: {py_env_configs.model_args.ckpt_path}. Please provide --model_type or MODEL_TYPE environment variable."
-        )
-
-    # add rocm env config, if using default value, change it to optimize version
-    # 这些特殊处理仍然需要设置环境变量（因为可能被 C++ 代码读取）
-    if os.path.exists("/dev/kfd") and os.getenv("FT_DISABLE_CUSTOM_AR") is None:
-        py_env_configs.py_hw_kernel_config.ft_disable_custom_ar = False
-        logging.info(
-            "[MI308X] enable FT_DISABLE_CUSTOM_AR by default, as amd has own implementation."
         )
 
     if (
@@ -624,7 +630,10 @@ def configure_kv_cache_event_host_ip_port(py_env_configs: PyEnvConfigs) -> None:
     kv_cache_config = py_env_configs.kv_cache_config
     parallelism_config = py_env_configs.parallelism_config
     if (
-        kv_cache_config.kv_cache_event_publisher_type != "kvcm"
+        (
+            kv_cache_config.kv_cache_event_publisher_type != "kvcm"
+            and not kv_cache_config.enable_remote_cache
+        )
         or parallelism_config.tp_rank != 0
     ):
         return
@@ -637,7 +646,7 @@ def configure_kv_cache_event_host_ip_port(py_env_configs: PyEnvConfigs) -> None:
             f"{server_ip}:{server_config.server_port}"
         )
         logging.info(
-            "KV_CACHE_EVENT_HOST_IP_PORT was empty; derived per-rank endpoint "
+            "Derived per-rank KVCM host endpoint "
             "%s from start_port=%s rank_id=%s worker_info_port_num=%s",
             kv_cache_config.kv_cache_event_host_ip_port,
             server_config.start_port,
@@ -647,7 +656,7 @@ def configure_kv_cache_event_host_ip_port(py_env_configs: PyEnvConfigs) -> None:
 
     if parallelism_config.dp_size > 1:
         logging.warning(
-            "dp_size=%s requires a distinct KV_CACHE_EVENT_HOST_IP_PORT for every DP replica; "
+            "dp_size=%s requires a distinct KVCM host endpoint for every DP replica; "
             "using %s value %s for dp_rank=%s. Sharing this value lets KVCM snapshots "
             "overwrite another replica's host state.",
             parallelism_config.dp_size,
@@ -667,7 +676,14 @@ def setup_and_configure_server(py_env_configs: PyEnvConfigs):
     """
     setup_default_args(py_env_configs)
     fetch_model_files_to_local(py_env_configs)
-    ll_num_max_token = py_env_configs.concurrency_config.concurrency_limit
+    # DeepEP's wrapper init derives ll_num_max_token from
+    # runtime_config.max_generate_batch_size while the low-latency router
+    # derives it from moe_config.ll_num_max_token configured here, and
+    # DeepepWrapperConfig.equal compares both chains; resolving the cap with
+    # the same shared helper as EngineConfig.create keeps them identical when
+    # --max_generate_batch_size overrides concurrency_limit (this function
+    # also re-validates positivity, since it runs before EngineConfig.create).
+    ll_num_max_token = resolve_max_generate_batch_size(py_env_configs)
     sp_type = py_env_configs.sp_config.type  # Get SpeculativeType enum value
     if py_env_configs.sp_config.type != SpeculativeType.NONE:
         ll_num_max_token *= py_env_configs.sp_config.gen_num_per_cycle + 1

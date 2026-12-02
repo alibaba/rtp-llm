@@ -21,8 +21,10 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+/**
+ * Checks live endpoint captures by role and group and exact release of filtered pins.
+ */
 class WorkerDirectoryTest {
-
     private WorkerDirectory workerDirectory;
     private EndpointRegistry registry;
 
@@ -87,16 +89,14 @@ class WorkerDirectoryTest {
     @Test
     void should_close_filtered_pins_when_no_group_matches() {
         WorkerStatus status = status(RoleType.VIT, "group1", 8080);
-        RunnerTestSupport.publishEndpoint(
-                registry, RoleType.VIT, status.getLogicalIpPort(), status);
+        RunnerTestSupport.publishEndpoint(registry, RoleType.VIT, status.getIpPort(), status);
 
         List<WorkerEndpoint.GenerationPin> result =
                 workerDirectory.captureEndpoints(RoleType.VIT, "nonExistentGroup");
 
         assertTrue(result.isEmpty());
         assertEquals(
-                List.of(status.getLogicalIpPort()),
-                workerDirectory.endpointAddresses(RoleType.VIT, null));
+                List.of(status.getIpPort()), workerDirectory.endpointAddresses(RoleType.VIT, null));
     }
 
     @Test
@@ -192,31 +192,6 @@ class WorkerDirectoryTest {
                         .toList());
     }
 
-    private void assertRoleEndpoint(RoleType role, int port) {
-        WorkerStatus status = status(role, null, port);
-        WorkerEndpoint registered =
-                RunnerTestSupport.publishEndpoint(
-                        registry, role, status.getLogicalIpPort(), status);
-
-        List<WorkerEndpoint.GenerationPin> selected = workerDirectory.captureEndpoints(role, null);
-        try {
-            assertEquals(1, selected.size());
-            assertSame(registered, selected.getFirst().endpoint());
-        } finally {
-            closePins(selected);
-        }
-    }
-
-    private static WorkerStatus status(RoleType role, String group, int port) {
-        return RunnerTestSupport.discovered(role, group, "127.0.0.1", port, port + 1, "test-site");
-    }
-
-    private static void closePins(List<WorkerEndpoint.GenerationPin> pins) {
-        for (WorkerEndpoint.GenerationPin pin : pins) {
-            pin.close();
-        }
-    }
-
     @Test
     void role_status_maps_are_independent_and_counted_once() {
         WorkerStatus prefill = status(RoleType.PREFILL, "group1", 8201);
@@ -240,8 +215,7 @@ class WorkerDirectoryTest {
         discover(status);
 
         assertEquals(
-                Map.of(status.getLogicalIpPort(), status),
-                workerDirectory.statusSnapshot(RoleType.VIT));
+                Map.of(status.getIpPort(), status), workerDirectory.statusSnapshot(RoleType.VIT));
         assertThrows(
                 UnsupportedOperationException.class,
                 () -> workerDirectory.statusSnapshot(RoleType.VIT).clear());
@@ -263,10 +237,34 @@ class WorkerDirectoryTest {
         assertTrue(provider.getWorkerStatuses(null, "group1").isEmpty());
     }
 
+    private void assertRoleEndpoint(RoleType role, int port) {
+        WorkerStatus status = status(role, null, port);
+        WorkerEndpoint registered =
+                RunnerTestSupport.publishEndpoint(registry, role, status.routingAddress(), status);
+
+        List<WorkerEndpoint.GenerationPin> selected = workerDirectory.captureEndpoints(role, null);
+        try {
+            assertEquals(1, selected.size());
+            assertSame(registered, selected.getFirst().endpoint());
+        } finally {
+            closePins(selected);
+        }
+    }
+
+    private static WorkerStatus status(RoleType role, String group, int port) {
+        return RunnerTestSupport.discovered(role, group, "127.0.0.1", port, port + 1, "test-site");
+    }
+
+    private static void closePins(List<WorkerEndpoint.GenerationPin> pins) {
+        for (WorkerEndpoint.GenerationPin pin : pins) {
+            pin.close();
+        }
+    }
+
     private void discover(WorkerStatus status) {
         assertSame(
                 status,
                 workerDirectory.currentOrDiscover(
-                        status.getRole(), status.getLogicalIpPort(), () -> status));
+                        status.getRole(), status.routingAddress(), () -> status));
     }
 }

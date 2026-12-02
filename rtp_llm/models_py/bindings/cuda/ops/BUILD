@@ -16,7 +16,6 @@ cc_library(
     deps = [
         "//rtp_llm/cpp/cache:cache_group_type",
         "//rtp_llm/cpp/config:config_modules",
-        "//rtp_llm/cpp/config:static_config",
         "//rtp_llm/cpp/disaggregate/cache_store:cache_store_interface",
         "//rtp_llm/cpp/model_utils",
         "//rtp_llm/cpp/models:stats",
@@ -80,6 +79,9 @@ cc_library(
         "//rtp_llm/models_py/bindings/core:tensor_holder",
         "//rtp_llm/models_py/bindings/core/ops:torch_beam_search_op_impl",
         "//rtp_llm/models_py/bindings/cuda/kernels:kernels_speculative_sampling",
+        "//rtp_llm/models_py/bindings/cuda/kernels:speculative_sampling_host",
+        "//rtp_llm/models_py/bindings/cuda/kernels/sampling:softmax_host",
+        "//rtp_llm/models_py/bindings/cuda/kernels/sampling:temperature_host",
         "//rtp_llm/models_py/bindings/cuda/kernels:scaled_fp8_quant",
         "//rtp_llm/models_py/bindings/cuda/kernels/sampling:sampling",
     ],

@@ -19,6 +19,21 @@ cuda13_torch_link_deps = select({
     "//conditions:default": [],
 })
 
+# Keep the speculative lifecycle and sampler tests runnable on both GPU stacks.
+_spec_gpu_deps = select({
+    "@//:using_rocm": [
+        "//rtp_llm/models_py/bindings/core:exec_ctx_rocm",
+        "@local_config_rocm//rocm:rocm_headers",
+        "@local_config_rocm//rocm:rocm",
+    ],
+    "//conditions:default": [
+        "//rtp_llm/models_py/bindings/core:exec_ops_test_lib",
+        "//rtp_llm/models_py/bindings/cuda/ops:cuda_impl",
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
+})
+
 cc_test(
     name = "speculative_sampler_test",
     srcs = [
@@ -34,9 +49,8 @@ cc_test(
         "//rtp_llm/models_py/bindings/cuda/ops:cuda_impl",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
-    ] + torch_deps(),
-    # CPU-only logic, but normal_engine links libtorch_cuda, so the loader needs a
-    # CUDA host. Any generic CUDA worker suffices (pinned L20_CU13) — no H20.
+    ] + torch_deps() + cuda13_torch_link_deps,
+    # Includes CUDA point-mass rejection sampling and force-accept coverage.
     env = {
         "TEST_USING_DEVICE": "CUDA",
     },
@@ -59,7 +73,29 @@ cc_test(
         "//rtp_llm/cpp/models:logits_processor",
         "//rtp_llm/cpp/normal_engine",
         "//rtp_llm/cpp/testing:device_test_utils",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ] + _spec_gpu_deps + torch_deps() + cuda13_torch_link_deps,
+    env = {
+        "TEST_USING_DEVICE": "CUDA",
+    },
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)
+
+cc_test(
+    name = "mtp_compute_test",
+    srcs = glob([
+        "MtpComputeTest.cc",
+    ]),
+    data = [],
+    copts = test_copts,
+    deps = [
+        "//rtp_llm/cpp/testing:device_test_utils",
         "//rtp_llm/models_py/bindings/cuda/ops:cuda_impl",
+        "//rtp_llm/cpp/normal_engine:normal_engine",
+        "//rtp_llm/cpp/models:models",
+        "//rtp_llm/cpp/models:logits_processor",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
         "@local_config_cuda//cuda:cuda_headers",
@@ -71,6 +107,20 @@ cc_test(
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
 )
+
+mtp_executor_test_deps = [
+    "//rtp_llm/cpp/cache",
+    "//rtp_llm/cpp/cache/test:cache_config_test_utils",
+    "//rtp_llm/cpp/config:config_modules",
+    "//rtp_llm/cpp/distribute:cpu_tp_broadcaster",
+    "//rtp_llm/cpp/engine_base/schedulers",
+    "//rtp_llm/cpp/models",
+    "//rtp_llm/cpp/normal_engine",
+    "//rtp_llm/cpp/normal_engine/test:mock_engine",
+    "//rtp_llm/cpp/testing:device_test_utils",
+    "@com_google_googletest//:gtest",
+    "@com_google_googletest//:gtest_main",
+] + _spec_gpu_deps + torch_deps() + cuda13_torch_link_deps
 
 cc_test(
     name = "mtp_executor_test",
@@ -84,21 +134,7 @@ cc_test(
     }),
     data = [],
     copts = test_copts,
-    deps = [
-        "//rtp_llm/cpp/cache",
-        "//rtp_llm/cpp/cache/test:cache_config_test_utils",
-        "//rtp_llm/cpp/config:config_modules",
-        "//rtp_llm/cpp/engine_base/schedulers",
-        "//rtp_llm/cpp/models",
-        "//rtp_llm/cpp/normal_engine",
-        "//rtp_llm/cpp/normal_engine/test:mock_engine",
-        "//rtp_llm/cpp/testing:device_test_utils",
-        "//rtp_llm/models_py/bindings/cuda/ops:cuda_impl",
-        "@com_google_googletest//:gtest",
-        "@com_google_googletest//:gtest_main",
-        "@local_config_cuda//cuda:cuda_headers",
-        "@local_config_cuda//cuda:cudart",
-    ] + torch_deps() + cuda13_torch_link_deps,
+    deps = mtp_executor_test_deps,
     env = select({
         "@//:using_ppu": {
             "TEST_USING_DEVICE": "CUDA",
@@ -112,4 +148,21 @@ cc_test(
         "//conditions:default": {"gpu": "L20_CU13"},
     }),
     tags = ["L20_CU13", "PPU-ZW810E"],
+)
+
+cc_test(
+    name = "mtp_linear_replay_async_test",
+    srcs = ["MtpExecutorTest.cc"],
+    copts = test_copts,
+    deps = mtp_executor_test_deps,
+    args = ["--gtest_filter=MtpExecutorTest.LinearReplay*"],
+    env = {
+        "TEST_USING_DEVICE": "CUDA",
+        "RTP_LLM_STREAM_ASYNC": "1",
+        "RTP_LLM_DEVICE_INPUT": "1",
+        "RTP_LLM_DROP_BROAD_SYNC": "1",
+        "RTP_LLM_MTP_ASYNC_PREPARE": "1",
+    },
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
 )

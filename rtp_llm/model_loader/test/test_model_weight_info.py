@@ -4,16 +4,23 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 from typing import List
+from unittest.mock import patch
 
 import torch
 
 from rtp_llm.config.output_vocab_config import OUTPUT_TOKENS_FILENAME
+from rtp_llm.model_loader.ffn_weight import MoeAtomicWeight, PreShardedTensor
 from rtp_llm.model_loader.load_config import LoadConfig
 from rtp_llm.model_loader.model_weight_info import (
     ModelDeployWeightInfo,
     ModelWeightInfo,
     select_output_vocab_rows,
 )
+from rtp_llm.model_loader.offline_modelopt_fp4_quant_weight import (
+    OfflineMegaMoeFp4MoeWeight,
+    OfflineMegaMoeFp8SharedExpertWeight,
+)
+from rtp_llm.model_loader.online_modelopt_fp4_quant_weight import OnlineMegaMoeFp4Weight
 from rtp_llm.model_loader.tensor_source import TensorCollector
 from rtp_llm.model_loader.weight_module import AtomicWeight
 from rtp_llm.models.base_model import BaseModel
@@ -59,6 +66,7 @@ class FakeCompositeWeight:
 
 def make_database(files: List[FakeCkptFileInfo]) -> CkptDatabase:
     database = CkptDatabase(None)
+    database.lora_ckpt = SimpleNamespace(has_lora=lambda: False)
     database.pretrain_file_list = files
     database.finetune_file_list = []
     database._is_ft_style = False
@@ -519,6 +527,9 @@ class OutputVocabWeightTest(unittest.TestCase):
 
 
 class FakeQuantAlgo:
+    def getWeightBits(self):
+        return 16
+
     def isQuant(self):
         return False
 
@@ -551,12 +562,14 @@ def make_minimal_configs(
         enable_eplb=lambda: False, phy_exp_num=lambda expert_num: expert_num
     )
     model_config = SimpleNamespace(
+        model_type="test",
         qk_norm=False,
         hidden_size=4,
         quant_algo=FakeQuantAlgo(),
         attn_config=attn_config,
         quant_config=None,
         num_layers=1,
+        is_mtp=False,
         src_quantization_bit=0,
         isGatedActivation=lambda: False,
         expert_num=0,
@@ -572,6 +585,8 @@ def make_minimal_configs(
         vocab_size=5,
     )
     parallelism_config = SimpleNamespace(
+        pp_size=1,
+        pp_rank=0,
         get_attn_tp_size=lambda: 1,
         get_attn_tp_rank=lambda: 0,
         ep_size=1,
@@ -579,17 +594,80 @@ def make_minimal_configs(
         dp_size=1,
         dp_rank=0,
         world_size=1,
+        world_rank=0,
         local_world_size=1,
         get_ffn_tp_rank=lambda: 0,
         get_ffn_tp_size=lambda: 1,
-        ffn_disaggregate_config=SimpleNamespace(
-            is_ffn_service=lambda: False, enable_ffn_disaggregate=False
-        ),
         tp_size=1,
         tp_rank=0,
     )
     hw_kernel_config = SimpleNamespace(use_swizzleA=False)
     return model_config, parallelism_config, hw_kernel_config
+
+
+class ModelDeployLayerRangeTest(unittest.TestCase):
+    def test_load_config_uses_local_model_scope(self):
+        for is_mtp, layers, pp_size, pp_rank, counts, expected in (
+            (False, 7, 3, 0, [2, 3, 2], range(2)),
+            (False, 7, 3, 1, [2, 3, 2], range(2, 5)),
+            (False, 7, 3, 2, [2, 3, 2], range(5, 7)),
+            (True, 2, 3, 2, [2, 3, 2], range(2)),
+            (False, 7, 1, 0, [], range(7)),
+            (False, 7, 1, 0, [2, 5], range(7)),
+        ):
+            with self.subTest(is_mtp=is_mtp, pp_size=pp_size, pp_rank=pp_rank):
+                model, parallel, hw = make_minimal_configs()
+                model.num_layers = layers
+                model.is_mtp = is_mtp
+                parallel.pp_size = pp_size
+                parallel.pp_rank = pp_rank
+                parallel.pp_stage_layer_counts = counts
+                parallel.world_size = pp_size
+                parallel.world_rank = pp_rank
+                weights_info = ModelDeployWeightInfo(model, parallel, hw, object())
+                load_config = weights_info.create_load_config(
+                    torch.float16, make_database([])
+                )
+                self.assertEqual(weights_info.layer_range, expected)
+                self.assertEqual(load_config.layer_range, expected)
+
+
+class EplbNodeCountTest(unittest.TestCase):
+    def test_pp_node_count_belongs_to_the_ep_group_and_pp1_keeps_main(self):
+        # (PP, PP rank, TP, DP, EP, local world size, nodes per EP group)
+        for pp, pp_rank, tp, dp, ep, local, expected in (
+            (1, 0, 1, 8, 8, 8, 1),
+            (1, 0, 1, 16, 8, 8, 2),
+            (2, 0, 1, 8, 8, 8, 1),
+            (2, 0, 1, 16, 16, 8, 2),
+            (2, 0, 8, 1, 1, 8, 1),
+            # 12 ranks over 3 machines of 4: each 6-rank EP group spans 2.
+            (2, 0, 2, 3, 6, 4, 2),
+            (2, 1, 2, 3, 6, 4, 2),
+            # Dense PP stages may span nodes unevenly without enabling EPLB.
+            (4, 1, 3, 1, 3, 4, 2),
+            (4, 2, 3, 1, 3, 4, 2),
+            (4, 1, 1, 3, 3, 4, 2),
+            (4, 2, 1, 3, 3, 4, 2),
+        ):
+            with self.subTest(pp=pp, pp_rank=pp_rank, tp=tp, dp=dp, ep=ep):
+                model, parallel, hw = make_minimal_configs()
+                parallel.pp_size, parallel.pp_rank = pp, pp_rank
+                parallel.pp_stage_layer_counts = [1] * pp
+                parallel.tp_size, parallel.dp_size = tp, dp
+                parallel.ep_size = ep
+                parallel.world_size = pp * tp * dp
+                parallel.world_rank = pp_rank * tp * dp
+                parallel.local_world_size = local
+                parallel.get_attn_tp_size = lambda: tp
+                model.num_layers = pp
+                weights_info = ModelDeployWeightInfo(model, parallel, hw, object())
+                self.assertEqual(weights_info.num_nodes, expected)
+                load_config = weights_info.create_load_config(
+                    torch.float16,
+                    make_database([]),
+                )
+                self.assertEqual(load_config.num_nodes, expected)
 
 
 class MinimalLmHeadDeployWeightInfo(ModelDeployWeightInfo):
@@ -614,6 +692,61 @@ def make_lm_head(ckpt_names=("lm_head.weight",)):
         lambda tensors: tensors[0],
         data_type=torch.float16,
     )
+
+
+class MegaMoeLoadRecipeTest(unittest.TestCase):
+    def test_resolved_strategy_selects_conversion_before_online_fp8(self):
+        from rtp_llm.config.quant_config import Fp8BlockWiseQuantConfig
+        from rtp_llm.model_loader.online_modelopt_fp4_quant_weight import (
+            OnlineMegaMoeFp4FromFp8Weight,
+        )
+        from rtp_llm.model_loader.per_block_fp8_quant_weight import (
+            LoadQuantPerBlockFp8Weight,
+            PerBlockFp8Weight,
+        )
+
+        class Deploy(MinimalLmHeadDeployWeightInfo):
+            def _get_weight_info(self):
+                return ModelWeightInfo(
+                    [],
+                    [
+                        [
+                            MoeAtomicWeight(
+                                W.moe_w1,
+                                [
+                                    CkptWeightInfo(
+                                        "layers.{i}.experts.{expert_id}.weight"
+                                    )
+                                ],
+                                data_type=torch.bfloat16,
+                            )
+                        ]
+                    ],
+                )
+
+        for offline in (False, True):
+            for strategy in ("mega_moe", "mega_moe_fp8", "auto"):
+                with self.subTest(offline=offline, strategy=strategy):
+                    configs = make_minimal_configs()
+                    configs[0].model_type = "glm_5"
+                    deploy = Deploy(configs, [])
+                    deploy.moe_strategy = strategy
+                    deploy._quant_config = Fp8BlockWiseQuantConfig(is_quanted=offline)
+                    deploy._quant_algo = SimpleNamespace(isQuant=lambda: True)
+                    with patch.dict(os.environ, {"MOE_STRATEGY": "mega_moe_fused"}):
+                        result = deploy.get_weight_info().layer_weights[0][0]
+                    expected = (
+                        (
+                            OnlineMegaMoeFp4FromFp8Weight
+                            if offline
+                            else OnlineMegaMoeFp4Weight
+                        )
+                        if strategy == "mega_moe"
+                        else (
+                            PerBlockFp8Weight if offline else LoadQuantPerBlockFp8Weight
+                        )
+                    )
+                    self.assertIsInstance(result, expected)
 
 
 class GetWeightInfoOutputVocabPipelineTest(unittest.TestCase):
@@ -772,6 +905,75 @@ class FinalizeOutputVocabConfigTest(unittest.TestCase):
         fake = self._make_fake(tp=1, dp=1, ep=1, has_lm_head=False)
         with self.assertRaisesRegex(ValueError, "requires a model LM head"):
             BaseModel._finalize_output_vocab_config(fake)
+
+
+class MegaMoeCompositeDelegationTest(unittest.TestCase):
+    def wrapper(self, wrapper_type):
+        wrapper = wrapper_type.__new__(wrapper_type)
+        wrapper.kernel = MoeAtomicWeight.__new__(MoeAtomicWeight)
+        wrapper.scale = MoeAtomicWeight.__new__(MoeAtomicWeight)
+        wrapper.kernel.name = "kernel"
+        wrapper.scale.name = "scale"
+        wrapper.sub_weights = {"kernel": wrapper.kernel, "scale": wrapper.scale}
+        return wrapper
+
+    def test_raw_loading_and_names_delegate_to_both_components(self):
+        for wrapper_type in (
+            OfflineMegaMoeFp4MoeWeight,
+            OfflineMegaMoeFp8SharedExpertWeight,
+        ):
+            with self.subTest(wrapper=wrapper_type.__name__):
+                wrapper = self.wrapper(wrapper_type)
+                kernel, scale = torch.ones(2, 3), torch.ones(2, 1)
+                with patch.object(
+                    wrapper.kernel, "_load_raw_tensor", return_value={"kernel": kernel}
+                ) as load_k:
+                    with patch.object(
+                        wrapper.scale, "_load_raw_tensor", return_value={"scale": scale}
+                    ) as load_s:
+                        result = wrapper._load_raw_tensor(None, 7, "cpu", None)
+                self.assertIs(result["kernel"], kernel)
+                self.assertIs(result["scale"], scale)
+                load_k.assert_called_once_with(None, 7, "cpu", None)
+                load_s.assert_called_once_with(None, 7, "cpu", None)
+                with patch.object(
+                    wrapper.kernel, "get_tensor_names", return_value={"ckpt.kernel"}
+                ):
+                    with patch.object(
+                        wrapper.scale, "get_tensor_names", return_value={"ckpt.scale"}
+                    ):
+                        self.assertEqual(
+                            wrapper.get_tensor_names(7, None),
+                            {"ckpt.kernel", "ckpt.scale"},
+                        )
+
+    def test_presharded_routed_weights_are_not_partitioned_twice(self):
+        for wrapper_type in (OfflineMegaMoeFp4MoeWeight, OnlineMegaMoeFp4Weight):
+            with self.subTest(wrapper=wrapper_type.__name__):
+                wrapper = self.wrapper(wrapper_type)
+                kernel, scale = torch.ones(2, 3), torch.ones(2, 1)
+                result = wrapper._split(
+                    {
+                        "kernel": PreShardedTensor(kernel),
+                        "scale": PreShardedTensor(scale),
+                    },
+                    None,
+                )
+                self.assertIs(result["kernel"], kernel)
+                self.assertIs(result["scale"], scale)
+
+    def test_shared_replication_guard_and_tensor_identity_are_preserved(self):
+        wrapper = self.wrapper(OfflineMegaMoeFp8SharedExpertWeight)
+        tensors = {"kernel": torch.ones(2, 3), "scale": torch.ones(2, 1)}
+        result = wrapper._split(tensors, SimpleNamespace(tp_size=1, ffn_tp_size=1))
+        self.assertIs(result["kernel"], tensors["kernel"])
+        self.assertIs(result["scale"], tensors["scale"])
+        self.assertRaises(
+            ValueError,
+            wrapper._split,
+            tensors,
+            SimpleNamespace(tp_size=1, ffn_tp_size=2),
+        )
 
 
 if __name__ == "__main__":

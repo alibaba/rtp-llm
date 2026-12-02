@@ -14,12 +14,15 @@
 #include "rtp_llm/cpp/cache/CacheGroupType.h"
 #include "rtp_llm/cpp/cache/KVCacheSpec.h"
 #include "rtp_llm/cpp/cache/CacheTopology.h"
+#include "rtp_llm/cpp/cache/LinearReplayPlan.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
 #include "rtp_llm/cpp/utils/StringUtil.h"
 
 namespace rtp_llm {
+
+using PPBlockNumOverrides = std::unordered_map<std::string, uint32_t>;
 
 // Residency (memory_placement) and budget (charge_to_paged_budget) are independent.
 inline void checkGroupResidencyBudget(const CacheGroupPolicy& policy, const std::string& tag) {
@@ -33,6 +36,7 @@ inline void checkGroupResidencyBudget(const CacheGroupPolicy& policy, const std:
 
 struct CacheConfig {
 private:
+    /** Group tags describe the model's logical topology. Layer bindings identify groups with local storage. */
     std::shared_ptr<const CacheTopology> cache_topology;
 
 public:
@@ -46,17 +50,33 @@ public:
     bool use_typed_cache_regions                  = false;
     bool use_opaque_kv_cache_store                = false;
     bool disable_decode_first_malloc_device_reuse = false;
+    /** Keep the target's group transfer policy in the MTP cache config. */
+    bool model_has_multiple_cache_groups = false;
+    // Resolved before allocator construction. Only FULL/BLOCK_ROUND_ROBIN
+    // groups use compact owned-page tables; LINEAR state keeps its own policy.
+    bool local_kv_cache_sharded = false;
 
-    rtp_llm::DataType dtype     = rtp_llm::DataType::TYPE_INVALID;
-    uint32_t          layer_num = 0;  // the number of main model layers
-    bool              use_mla   = false;
-    bool              is_sparse = false;
+    rtp_llm::DataType dtype              = rtp_llm::DataType::TYPE_INVALID;
+    uint32_t          layer_num          = 0;  // the number of main model layers
+    uint32_t          global_layer_begin = 0;
+    // Legacy model-level transport/event metadata; never determines per-group storage layout.
+    bool              use_mla            = false;
+    bool              is_sparse          = false;
 
     // Block configuration
     size_t seq_size_per_block = 1;  // tokens/base cache-key block; groups may cover multiple key blocks
 
     // Attention-specific configuration
+    bool enable_linear_cache_reclaim = false;
+    // Reusable tail retention (main #1574): number of trailing blocks kept
+    // reusable per group; replaces the old linear_step field.
     int reuse_cache_tail_blocks = std::numeric_limits<int>::max();
+    // Deployment sizing only; never part of a cache Spec or group policy identity.
+    std::map<std::string, uint32_t> pool_block_weights;
+
+    // Accepted-prefix replay is enabled for target LINEAR groups during MTP.
+    // Group IDs follow the merged physical topology; the draft groups are excluded.
+    LinearReplayPlan linear_replay;
 
     // mtp-model configurations
     std::vector<std::shared_ptr<CacheConfig>> mtp_sub_configs;
@@ -70,6 +90,10 @@ public:
         RTP_LLM_CHECK_WITH_INFO(cache_topology->layers().size() <= std::numeric_limits<uint32_t>::max(),
                                 "CacheConfig layer count exceeds uint32_t range");
         return static_cast<uint32_t>(cache_topology->layers().size());
+    }
+
+    uint32_t cacheKeyLayerId(int local_layer_id) const {
+        return global_layer_begin + static_cast<uint32_t>(local_layer_id);
     }
 
     static uint32_t
@@ -89,6 +113,10 @@ public:
         return cache_topology == nullptr ? 0 : static_cast<int>(cache_topology->groups().size());
     }
 
+    bool usesGroupCacheTransferPolicy() const {
+        return model_has_multiple_cache_groups || groupNums() > 1;
+    }
+
     const CacheTopology& topology() const {
         RTP_LLM_CHECK_WITH_INFO(cache_topology != nullptr, "CacheConfig topology is not initialized");
         return *cache_topology;
@@ -99,12 +127,25 @@ public:
         return cache_topology;
     }
 
+    std::shared_ptr<const CacheTopology> activeModelTopologyPtr() const;
+
     const GroupBase& group(const std::string& tag) const {
         return topology().group(tag);
     }
 
     const std::vector<GroupBase>& groups() const {
         return topology().groups();
+    }
+
+    // Startup resolves the replay switch for all eligible target LINEAR groups.
+    // Group consumers share that decision instead of checking runtime flags.
+    bool isLinearReplayGroup(int group_id) const {
+        return linear_replay.containsGroup(group_id);
+    }
+
+    bool isLegacyLinearGroup(int group_id) const {
+        return groups()[static_cast<size_t>(group_id)].policy.group_type == CacheGroupType::LINEAR
+               && !isLinearReplayGroup(group_id);
     }
 
     CacheTopology::GroupRefs groupsForLayer(int layer_id) const {
@@ -182,13 +223,21 @@ public:
 
     static bool samePolicy(const CacheGroupPolicy& lhs, const CacheGroupPolicy& rhs);
 
+    // Shared by budget estimation and final capacity publication. The
+    // deployment weight scales a pool group's share of the baseline blocks.
+    uint32_t blockWeight(const std::string& tag) const;
+    uint32_t blockNumForGroup(const GroupBase& group, uint32_t baseline) const;
+    uint32_t maxBaselineBlockNum() const;
+
     void        setTopology(std::vector<GroupBase> new_groups, std::vector<LayerBase> new_layers);
     void        fromGroupedSpecs(const std::vector<KVCacheSpecPtr>&   specs,
                                  const std::vector<std::vector<int>>& layers_by_group,
                                  const std::vector<CacheGroupType>&   types,
                                  const std::vector<std::string>&      tags     = {},
                                  const std::vector<CacheGroupPolicy>& policies = {});
-    void        finalizeBlockNums(uint32_t global_block_num, const RuntimeConfig& runtime_config);
+    void        finalizeBlockNums(uint32_t                   global_block_num,
+                                  const RuntimeConfig&       runtime_config,
+                                  const PPBlockNumOverrides* pp_overrides = nullptr);
     std::string debugString(size_t indent = 0) const;
 };
 

@@ -135,8 +135,8 @@ RTP_LLM_GRPC_STATUS_CODE = "rtp_llm.grpc_status_code"
 # must not be written to either attribute.
 RTP_LLM_ERROR_CODE = "rtp_llm.error.code"
 RTP_LLM_ERROR_REASON = "rtp_llm.error.reason"
-# Zero-based number of retries already performed before this physical P->D
-# RemoteGenerate RPC. The initial attempt is 0, the first retry is 1.
+# Zero-based number of retries already performed before this RPC.
+# The initial attempt is 0, the first retry is 1.
 RTP_LLM_RETRY_ATTEMPT = "rtp_llm.retry_attempt"
 # P->D CLIENT span stage timings in microseconds.
 RTP_LLM_ALLOCATE_RT_US = "rtp_llm.allocate_rt_us"
@@ -144,6 +144,14 @@ RTP_LLM_POLL_LOCAL_OUTPUT_RT_US = "rtp_llm.poll_local_output_rt_us"
 RTP_LLM_POLL_REMOTE_OUTPUT_RT_US = "rtp_llm.poll_remote_output_rt_us"
 # True only when a failed request cuts off a phase before its natural end.
 RTP_LLM_PHASE_TRUNCATED = "rtp_llm.phase.truncated"
+RTP_LLM_PREFILL_CACHE_EXPOSED_WAIT_US = "rtp_llm.prefill.cache_exposed_wait_us"
+RTP_LLM_PREFILL_ADMISSION_QUEUE_WAIT_US = "rtp_llm.prefill.admission_queue_wait_us"
+RTP_LLM_PREFILL_KV_CACHE_ACQUIRE_WALL_US = "rtp_llm.prefill.kv_cache_acquire_wall_us"
+RTP_LLM_PREFILL_EARLY_BATCH_PREPARE_WALL_US = (
+    "rtp_llm.prefill.early_batch_prepare_wall_us"
+)
+RTP_LLM_PREFILL_PREVIOUS_BATCH_WAIT_US = "rtp_llm.prefill.previous_batch_wait_us"
+RTP_LLM_PREFILL_FINAL_PREPARE_WALL_US = "rtp_llm.prefill.final_prepare_wall_us"
 # Frontend-to-prefill handoff delay on the master coalescing path, covering the
 # FlexLB coalescing wait plus both network hops. Written by the C++ prefill node
 # only; it subtracts two machines' wall clocks, so it is an approximation

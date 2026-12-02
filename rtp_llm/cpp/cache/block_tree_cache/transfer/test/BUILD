@@ -40,9 +40,16 @@ cc_library(
 cc_test(
     name = "block_transfer_dispatcher_test",
     exec_properties = {"gpu": "L20_CU13"},
-    srcs = ["BlockTransferDispatcherTest.cc"],
+    testonly = True,
+    srcs = [
+        "BlockTransferDispatcherTest.cc",
+    ],
     copts = test_copts,
-    deps = test_deps,
+    deps = test_deps + [
+        ":block_transfer_engine_test_utils",
+        "//rtp_llm/cpp/cache/block_tree_cache/test:bounded_thread_test_utils",
+        "@grpc//:grpc++",
+    ],
     tags = ["L20_CU13"],
 )
 
@@ -182,15 +189,27 @@ cc_test(
 )
 
 cc_test(
-    name = "device_host_copy_template_test",
-    exec_properties = {"gpu": "L20_CU13", "gpu_count": "2"},
-    testonly = True,
-    srcs = ["DeviceHostCopyTemplateTest.cc"],
+    name = "transfer_work_loop_test",
+    srcs = ["TransferWorkLoopTest.cc"],
     copts = test_copts,
-    tags = [
-        "L20_CU13",
-        "exclusive-if-local",
+    deps = test_deps + [
+        ":block_transfer_engine_test_utils",
+        "//rtp_llm/cpp/cache/block_tree_cache/test:block_tree_cache_test_utils",
+        "@havenask//aios/autil:env_util",
+        "//rtp_llm/cpp/utils:async_profile_trace",
     ],
-    deps = test_deps + [":block_transfer_engine_test_utils"],
-    env = {"GPU_COUNT": "2"},
+    exec_properties = select({
+        "//:using_cuda13_arm": {"gpu": "SM100_ARM_CU13"},
+        "//conditions:default": {"gpu": "H20_CU13"},
+    }),
+    tags = ["exclusive-if-local"],
+)
+
+cc_test(
+    name = "local_transfer_exception_safety_test",
+    srcs = ["LocalTransferExceptionSafetyTest.cc"],
+    copts = test_copts,
+    deps = test_deps,
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
 )

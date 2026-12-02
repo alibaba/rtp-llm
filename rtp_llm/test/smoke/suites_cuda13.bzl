@@ -1,3 +1,4 @@
+load("//rtp_llm/test/smoke:cache_tier_args.bzl", "HOST_REUSE_AFTER_DEMOTION_ARGS")
 load("//rtp_llm/test/smoke:defs.bzl", "custom_smoke_test", "smoke_test")
 load("@arch_config//:arch_select.bzl", "cuda13_x86_test_gpu")
 
@@ -58,6 +59,15 @@ def cuda13_suites():
                 gpu_type = ["SM100_ARM_CU13"],
                 data = ["//rtp_llm:sdk", ":smoke_framework_srcs"],
             ),
+
+        ],
+        tags = ["manual"],
+    )
+
+    # Real Master coverage runs independently of the ordinary ARM smoke suite.
+    native.test_suite(
+        name = "smoke_flexlb_arm",
+        tests = [
             # DSpark speculative decode with CP page-RR. This is the blocking
             # regression for publishing both target and draft SWA_KV before decode
             # dispatch; missing draft publication fails with EC_FAILED_LOAD_BUFFER.
@@ -68,12 +78,17 @@ def cuda13_suites():
             smoke_test(
                 name="smoke_v4_flash_0731_pd_cp2ep2_dp2ep2_dspark_cprr_async_xgrammar_json_sm100",
                 task_info="data/model/deepseek_v4/q_r_v4_flash_0731_pd_cp2ep2_dp2ep2_dspark_async_xgrammar_json_sm100_arm.json",
-                sleep_time_qr=2,
+                sleep_time_qr=10,
+                data=["//rtp_llm/flexlb:flexlb_jar", "//rtp_llm/flexlb:smoke_java_runtime"],
+                test_envs={"SMOKE_START_FLEXLB_MASTER": "1"},
                 smoke_args={
-                    "prefill": "--max_seq_len 8192 --enable_cuda_graph 0 --act_type BF16 --tp_size 2 --ep_size 2 --moe_strategy mega_moe_se --world_size 2 --seq_size_per_block 256 --kernel_seq_size_per_block 128 --role_type PREFILL --cache_store_rdma_mode 0 --use_local 1 --reuse_cache 1 --enable_device_cache 0 --enable_memory_cache 1 --memory_cache_size_mb 8192 --use_deepep_moe 1 --use_deepep_low_latency 0 --cp_rotate_method ALL_GATHER --prefill_cp_kv_cache_sharded 1 --reserver_runtime_mem_mb 69632 --max_context_batch_size 1 --fp8_kv_cache 1 --sp_type dspark --gen_num_per_cycle 3 --sp_model_type deepseek_v4_dspark --sp_checkpoint_path /mnt/nas1/hf/DeepSeek-V4-Flash-DSpark --sp_act_type bf16 --think_mode 1 --enable_fp32_lm_head 0",
+                    "frontend": "--role_type FRONTEND --use_local 1 --warm_up 0 --act_type BF16 --max_seq_len 8192 --seq_size_per_block 256 --prefill_cp_size 2 --prefill_cp_kv_cache_sharded 1 --cp_rotate_method PREFILL_CP --think_mode 1",
+                    # Leave enough KV space for HCA state and the 8K context after the CRC workspace.
+                    "prefill": ("--max_seq_len 8192 --enable_cuda_graph 0 --act_type BF16 --tp_size 2 --ep_size 2 --moe_strategy mega_moe_se --world_size 2 --seq_size_per_block 256 --kernel_seq_size_per_block 128 --role_type PREFILL --cache_store_rdma_mode 0 --use_local 1 --reuse_cache 1 --memory_cache_size_mb 8192 --use_deepep_moe 1 --use_deepep_low_latency 0 --cp_rotate_method ALL_GATHER --prefill_cp_kv_cache_sharded 1 --reserver_runtime_mem_mb 65536 --max_context_batch_size 1 --fp8_kv_cache 1 --sp_type dspark --gen_num_per_cycle 3 --sp_model_type deepseek_v4_dspark --sp_checkpoint_path /mnt/nas1/hf/DeepSeek-V4-Flash-DSpark --sp_act_type bf16 --think_mode 1 --enable_fp32_lm_head 0" + HOST_REUSE_AFTER_DEMOTION_ARGS),
                     "decode": "--max_seq_len 8192 --enable_cuda_graph 1 --decode_capture_config '1,2,4,8,16' --act_type BF16 --tp_size 1 --dp_size 2 --ep_size 2 --moe_strategy mega_moe_se --world_size 2 --seq_size_per_block 256 --kernel_seq_size_per_block 128 --role_type DECODE --cache_store_rdma_mode 0 --use_local 1 --reuse_cache 1 --enable_memory_cache 1 --memory_cache_size_mb 1024 --use_deepep_moe 1 --use_deepep_low_latency 1 --load_cache_timeout_ms 30000 --reserver_runtime_mem_mb 10240 --fp8_kv_cache 1 --sp_type dspark --gen_num_per_cycle 3 --sp_model_type deepseek_v4_dspark --sp_checkpoint_path /mnt/nas1/hf/DeepSeek-V4-Flash-DSpark --sp_act_type bf16 --cp_rotate_method PREFILL_CP --prefill_cp_kv_cache_sharded 1 --prefill_cp_size 2 --think_mode 1 --enable_fp32_lm_head 0",
                 },
                 envs={
+                    "frontend": ["THINK_START_TAG=<think>", "THINK_END_TAG=</think>"],
                     "prefill": [
                         "ENABLE_DSPARK=1",
                         "SP_TYPE=dspark",
@@ -82,13 +97,6 @@ def cuda13_suites():
                         "SP_ACT_TYPE=bf16",
                         "GEN_NUM_PER_CIRCLE=3",
                         "MODEL_EVAL_VARIANT=fp8_kv_cache",
-                        "DSV4_BF16_VLLM=0",
-                        "DSV4_COMPRESSOR_FAST=1",
-                        "DSV4_COMPRESSOR_METADATA_TRITON=0",
-                        "DSV4_MHC_PRE_GEMM_BACKEND=tilelang_single",
-                        "DSV4_FIXED_POOL_USE_MEMORY=0",
-                        "DSV4_TRAP_INVALID_KV_ACCESS=0",
-                        "DSV4_PREFILL_CP_OVERLAP=1",
                         "DSV4_CHUNK_TOKENS=12288",
                         "ENABLE_GPU_PREFIX_TREE=1",
                         "ENABLE_DSV4_STATE_BLOCK_INDEPENDENT_EVICTION=0",
@@ -96,7 +104,6 @@ def cuda13_suites():
                         "CP_FORCE_SINGLE_PREFILL=0",
                         "PREFILL_CP_KV_CACHE_SHARDED=1",
                         "RTP_LLM_DEVICE_INPUT=1",
-                        "ENABLE_LAYER_MICRO_BATCH=0",
                         "DG_JIT_CPP_STANDARD=20",
                         "DG_MEGA_MOE_NVLINK_BARRIER_TIMEOUT_SECS=300",
                         "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,large_segment_size_mb:1024",
@@ -114,15 +121,11 @@ def cuda13_suites():
                         "SP_ACT_TYPE=bf16",
                         "GEN_NUM_PER_CIRCLE=3",
                         "MODEL_EVAL_VARIANT=fp8_kv_cache",
-                        "DSV4_BF16_VLLM=0",
-                        "DSV4_COMPRESSOR_FAST=1",
-                        "DSV4_MHC_PRE_GEMM_BACKEND=tilelang_single",
                         "OMP_NUM_THREADS=8",
                         "RTP_LLM_STREAM_ASYNC=1",
                         "RTP_LLM_DROP_BROAD_SYNC=1",
                         "RTP_LLM_DEVICE_INPUT=1",
                         "RTP_LLM_MTP_ASYNC_PREPARE=0",
-                        "ENABLE_LAYER_MICRO_BATCH=0",
                         "DG_JIT_CPP_STANDARD=20",
                         "THINK_MODE=1",
                         "THINK_START_TAG=<think>",
@@ -156,20 +159,19 @@ def cuda13_suites():
                 name = "smoke_v4_flash_pd_cp2ep2_dp2ep2_dspark_cprr_large_batch_crc_memory_sm103",
                 task_info = "data/model/deepseek_v4/q_r_v4_flash_pd_cp2ep2_dp2ep2_dspark_cprr_large_batch_crc_memory_sm103.json",
                 smoke_args = {
-                    "prefill": "--memory_cache_max_descriptors_per_transfer_batch 32 --max_seq_len 12288 --enable_cuda_graph 0 --act_type BF16 --tp_size 2 --ep_size 2 --moe_strategy mega_moe_se --world_size 2 --seq_size_per_block 256 --kernel_seq_size_per_block 128 --role_type PREFILL --cache_store_rdma_mode 0 --use_local 1 --reuse_cache 1 --enable_device_cache 0 --enable_memory_cache 1 --enable_disk_cache 0 --enable_remote_cache 0 --memory_cache_size_mb 1024 --memory_cache_sync_timeout_ms 120000 --use_deepep_moe 1 --use_deepep_low_latency 0 --cp_rotate_method ALL_GATHER --prefill_cp_kv_cache_sharded 1 --reserver_runtime_mem_mb 65536 --max_context_batch_size 1 --fp8_kv_cache 1 --sp_type dspark --gen_num_per_cycle 3 --sp_model_type deepseek_v4_dspark --sp_checkpoint_path /mnt/nas1/hf/DeepSeek-V4-Flash-DSpark --sp_act_type bf16 --think_mode 0 --enable_fp32_lm_head 0",
+                    "prefill": ("--memory_cache_max_descriptors_per_transfer_batch 32 --max_seq_len 12288 --enable_cuda_graph 0 --act_type BF16 --tp_size 2 --ep_size 2 --moe_strategy mega_moe_se --world_size 2 --seq_size_per_block 256 --kernel_seq_size_per_block 128 --role_type PREFILL --cache_store_rdma_mode 0 --use_local 1 --reuse_cache 1 --enable_disk_cache 0 --enable_remote_cache 0 --memory_cache_size_mb 1024 --device_host_timeout_ms 120000 --use_deepep_moe 1 --use_deepep_low_latency 0 --cp_rotate_method ALL_GATHER --prefill_cp_kv_cache_sharded 1 --reserver_runtime_mem_mb 65536 --max_context_batch_size 1 --fp8_kv_cache 1 --sp_type dspark --gen_num_per_cycle 3 --sp_model_type deepseek_v4_dspark --sp_checkpoint_path /mnt/nas1/hf/DeepSeek-V4-Flash-DSpark --sp_act_type bf16 --think_mode 0 --enable_fp32_lm_head 0" + HOST_REUSE_AFTER_DEMOTION_ARGS),
                     "decode": "--memory_cache_max_descriptors_per_transfer_batch 32 --max_seq_len 12288 --enable_cuda_graph 1 --act_type BF16 --tp_size 1 --dp_size 2 --ep_size 2 --moe_strategy mega_moe_se --world_size 2 --seq_size_per_block 256 --kernel_seq_size_per_block 128 --role_type DECODE --cache_store_rdma_mode 0 --use_local 1 --reuse_cache 1 --enable_device_cache 0 --enable_memory_cache 0 --enable_disk_cache 0 --enable_remote_cache 0 --use_deepep_moe 1 --use_deepep_low_latency 1 --load_cache_timeout_ms 120000 --reserver_runtime_mem_mb 49152 --fp8_kv_cache 1 --sp_type dspark --gen_num_per_cycle 3 --sp_model_type deepseek_v4_dspark --sp_checkpoint_path /mnt/nas1/hf/DeepSeek-V4-Flash-DSpark --sp_act_type bf16 --think_mode 0 --enable_fp32_lm_head 0 --cp_rotate_method PREFILL_CP --prefill_cp_kv_cache_sharded 1 --prefill_cp_size 2",
                 },
                 envs = {
                     "prefill": [
                         "DSV4_USE_FRAMEWORK_KV=1",
-                        "DSV4_PREFILL_CP_OVERLAP=1",
                         "DG_JIT_CPP_STANDARD=20",
                         "LOG_LEVEL=DEBUG",
                     ],
                     "decode": ["DSV4_USE_FRAMEWORK_KV=1", "DG_JIT_CPP_STANDARD=20", "LOG_LEVEL=DEBUG"],
                 },
                 gpu_type = [cuda13_x86_test_gpu()],
-                sleep_time_qr = 2,
+                sleep_time_qr = 10,
             ),
 
             # Only DeepSeek-V4-Pro case. Deliberately plain — no CUDA graph, no PD
