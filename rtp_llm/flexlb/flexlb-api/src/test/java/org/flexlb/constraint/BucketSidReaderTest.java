@@ -16,6 +16,29 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 class BucketSidReaderTest {
+    @org.junit.jupiter.api.Test
+    void docCodebookFailureRetainsCompletedBucketsAndPartialCounts() throws Exception {
+        var codebook = new SidCodebook("symbol_template", "<doc_{level}_{value}>", 3, 0);
+        var mapping = ConstraintTreeSidMappingTest.mapping(java.util.Map.of(
+                "<doc_0_7>", 17, "<doc_1_8>", 19, "<doc_2_9>", 23), codebook).validated();
+        var progress = new java.util.ArrayList<BucketSidReader.Progress>();
+        org.flexlb.constraint.source.SidBucketClient client = (key, limit, timeout) ->
+                java.util.concurrent.CompletableFuture.completedFuture(java.util.List.of(
+                        new org.flexlb.constraint.source.SidBucketClient.Row(key, key,
+                                key.equals("0") ? "<doc_0_7><doc_1_8><doc_2_9>" : "<doc_0_7><doc_2_9>")));
+        var settings = new BucketSidReader.Settings("", 2, 1, 10,
+                java.time.Duration.ofSeconds(1), java.time.Duration.ofSeconds(2), 0,
+                BucketSidReader.BucketAlgorithm.ITEM_ID_MOD, 0);
+        var reader = new BucketSidReader(client, settings);
+        assertThrows(IllegalStateException.class, () -> reader.read(() -> true, progress::add, mapping::validateSid));
+        var last = progress.getLast();
+        assertEquals(1, last.buckets());
+        assertEquals(2, last.totalBuckets());
+        assertEquals(2, last.items());
+        assertEquals(1, last.uniqueSids());
+        assertEquals("1", last.currentBucket());
+    }
+
     @Test
     void anomaliesProduceOneBoundedWarningAndKeepUsableSids() throws Exception {
         var logger = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(BucketSidReader.class);

@@ -11,6 +11,55 @@ import java.util.TreeMap;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ConstraintTreeSidMappingTest {
+    @Test
+    void validatesManifestProducedByRealNativeTokenizerBinding() throws Exception {
+        String fixture = System.getenv("CONSTRAINT_TREE_TOKENIZER_MANIFEST");
+        org.junit.jupiter.api.Assumptions.assumeTrue(fixture != null, "requires native tokenizer manifest fixture");
+        var mapping = new com.fasterxml.jackson.databind.ObjectMapper().readValue(
+                java.nio.file.Files.readString(java.nio.file.Path.of(fixture)), ConstraintTreeSidMapping.class).validated();
+        assertEquals(13, mapping.startTokenId());
+        assertEquals(1999, mapping.endTokenId());
+        assertArrayEquals(new int[]{23, 17, 31}, mapping.convert(request(1,
+                "<doc_0_1><doc_1_2><doc_2_3>")).rqTokenIds().get(0));
+    }
+
+    static ConstraintTreeSidMapping mapping(Map<String, Integer> tokens, SidCodebook codebook) {
+        var digest = ConstraintTreeSidMapping.newDigest();
+        ConstraintTreeSidMapping.update(digest, "rtp-sid-mapping-v2\n217216\n1699\n151645\n"
+                + codebook.canonicalDescription());
+        new TreeMap<>(tokens).forEach((symbol, id) -> ConstraintTreeSidMapping.update(digest, symbol + "\t" + id + "\n"));
+        return new ConstraintTreeSidMapping(HexFormat.of().formatHex(digest.digest()), 217216, 1699, 151645,
+                tokens, codebook);
+    }
+
+    @Test
+    void mapsLayeredCodebooksAndRejectsWrongOrderUnknownSymbolsAndFingerprintChanges() {
+        var codebook = new SidCodebook("symbol_template", "<doc_{level}_{value}>", 3, 0);
+        var tokens = Map.of("<doc_0_007>", 23, "<doc_1_42>", 17, "<doc_2_9>", 31);
+        var mapping = mapping(tokens, codebook).validated();
+        String sid = "<doc_0_007><doc_1_42><doc_2_9>";
+        assertArrayEquals(new int[]{23, 17, 31}, mapping.convert(request(1, sid)).rqTokenIds().get(0));
+        for (String invalid : List.of("<doc_0_7><doc_1_42><doc_2_9>", "<doc_1_42><doc_0_007><doc_2_9>",
+                "<doc_0_007><doc_1_42>", sid + "junk", "C1C2", "<doc_00_007><doc_1_42><doc_2_9>")) {
+            assertThrows(IllegalArgumentException.class, () -> mapping.validateSid(invalid), invalid);
+        }
+        assertThrows(IllegalArgumentException.class, () -> new ConstraintTreeSidMapping(mapping.fingerprint(),
+                217216, 1699, 151645, tokens, new SidCodebook("symbol_template", "<doc_{level}_{value}>", 4, 0)).validated());
+    }
+
+    @Test
+    void supportsOtherTemplatesAndLevelBasesWithoutChangingParser() {
+        var codebook = new SidCodebook("symbol_template", "<item:{level}:{value}>", 4, 1);
+        var mapping = mapping(Map.of("<item:1:9>", 11, "<item:2:8>", 19,
+                "<item:3:7>", 29, "<item:4:6>", 31), codebook).validated();
+        assertArrayEquals(new int[]{11, 19, 29, 31}, mapping.convert(request(1,
+                "<item:1:9><item:2:8><item:3:7><item:4:6>")).rqTokenIds().get(0));
+        for (String template : List.of("", "{level}{value}", "C{value}{value}", "x{unknown}{value}", "C {value}")) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> new SidCodebook("symbol_template", template, 3, 0).validated());
+        }
+    }
+
     static ConstraintTreeSidMapping mapping(Map<String, Integer> tokens) {
         var digest = ConstraintTreeSidMapping.newDigest();
         ConstraintTreeSidMapping.update(digest, "rtp-sid-mapping-v1\n217216\n1699\n151645\n");

@@ -135,10 +135,10 @@ Writer/reader agreement for this implementation:
 - SID changes overwrite the same item record. Master deduplicates SID after
   reading items; deleting one of several items sharing a SID does not remove
   that SID as long as another eligible item still has it.
-- Reader accepts variable C-symbol syntax, but conversion follows the existing
-  SARO API: `ConstraintTreeSidMapping.convert` currently requires exactly two
-  C-symbols. This change does not expand that API. An unsupported SID causes
-  build failure, never a partial tree.
+- The active Master verifies Worker mappings before reading the source and validates
+  each SID against the tokenizer's codebook descriptor. Legacy mappings accept exactly
+  two C-symbols. Configured codebooks support other symbol templates and level counts.
+  Unknown tokens, malformed SIDs and inconsistent Worker mappings fail the round.
 
 4096 buckets give an average of about 488 rows for 2 million items; this is
 not a per-bucket bound. The default row warning threshold is 2000, with a query
@@ -256,6 +256,7 @@ CONSTRAINT_TREE_IGRAPH_SRC=whale_constraint_tree
 CONSTRAINT_TREE_IGRAPH_PKEY_FIELD=pkey
 CONSTRAINT_TREE_IGRAPH_ITEM_FIELD=item_id
 CONSTRAINT_TREE_IGRAPH_SID_FIELD=sid
+CONSTRAINT_TREE_IGRAPH_QUERY_ENTITY=EDGE
 CONSTRAINT_TREE_IGRAPH_KEY_PREFIX=gul_item_bucket_
 CONSTRAINT_TREE_IGRAPH_BUCKET_ALGORITHM=CRC32
 CONSTRAINT_TREE_IGRAPH_BUCKET_COUNT=4096
@@ -275,6 +276,13 @@ Replace table/domain placeholders and field names. Enable the final two flags
 only after the prerequisites above are met. The update domain is an SDK builder
 requirement; our adapter never calls a write API. Do not embed personal credentials.
 
+`QUERY_ENTITY` selects the bucket query entry point independently of the storage
+type: `EDGE` (default) uses `g.E()` and Edge results; `VERTEX` uses `g.V()` and
+Vertex results. A KKV bucket queried through `VERTEX` can still return multiple
+items for one pkey. It remains a bucket traversal, not a KV key-manifest read.
+Verify the entry point against the deployed SDK and its configured query route
+before enabling it. Unexpected result types and wrong pkeys fail the round.
+
 Start with `DRY_RUN=true`: the active Master traverses and validates all buckets,
 reports item/SID counts, maximum bucket occupancy and read duration, but NEVER
 submits a CSR build. The two readiness acknowledgements are not required in this
@@ -284,6 +292,50 @@ After source reconciliation and accepting non-atomic reads, configure
 `DRY_RUN=false`, `SOURCE_READY=true`, `ALLOW_NON_ATOMIC_READ=true` and restart
 through the normal deployment process. These are startup properties, not HTTP
 switches. Dry run does not disable manual builds or existing tree reconciliation.
+
+### Model codebook configuration
+
+Set `CONSTRAINT_TREE_CODEBOOK_CONFIG` on every inference Worker of the model. For
+a three-level doc vocabulary, a configuration has the following shape (the start
+token must be selected from the real request template before deployment):
+
+```json
+{
+  "format": "symbol_template",
+  "symbol_template": "<doc_{level}_{value}>",
+  "levels": 3,
+  "level_base": 0,
+  "start_token": "<actual-business-start-token>"
+}
+```
+
+`{value}` is an unsigned decimal string; leading zeros are significant. Optional
+`{level}` must appear in order, starting at `level_base`. Templates are ASCII,
+with one value placeholder and at most one level placeholder; `levels` is 1–64.
+For example, `C{value}` with `levels=4` describes a four-symbol C codebook.
+`start_token_id` can replace `start_token`. End defaults to the wrapper's effective
+EOS; `end_token` or `end_token_id` can explicitly select a different model boundary.
+Supplying both a symbol and ID requires agreement. Start/end IDs must differ and
+must not alias any SID symbol. New profiles require an explicit start boundary;
+they never infer the start ID from business SID numbers or default BOS.
+
+Without this variable, the existing C vocabulary, start ID 1699, effective EOS,
+two-symbol conversion and v1 fingerprint are preserved. Configured profiles use
+a v2 fingerprint that covers the descriptor, boundaries and sorted real vocabulary
+IDs. Master obtains this manifest from Workers; do not configure a second grammar
+on Master. All Workers must finish a consistent rollout before new tree publication.
+Mapping mismatch, aliases, unknown symbols or a symbol split into multiple tokenizer
+tokens fail closed. Numeric token-ID build requests retain their existing API.
+
+`CONSTRAINT_TREE_IGRAPH_INITIAL_DELAY_SECONDS` controls the first scheduled scan
+independently from `CONSTRAINT_TREE_IGRAPH_INTERVAL_SECONDS`. It defaults to the
+interval for compatibility; set it to `0` to attempt a scan immediately after
+startup. Only the active Master scans. The manual refresh endpoint remains available.
+Source status includes live `progress` (completed/total buckets, partial item/SID
+counts, elapsed milliseconds, capped buckets and misplaced items), `failedBucket`,
+`mappingVerified` and `codebook`. Failed rounds retain progress instead of resetting
+all counts to zero. `VALIDATED_NO_PUBLISH` validates mapping and source traversal;
+it does not build a CSR, establish source snapshot completeness, or activate Workers.
 
 For a numeric-source deployment override:
 
@@ -329,6 +381,51 @@ timeout 30s "$JAVA_HOME/bin/java" --class-path 'rtp_llm/flexlb/flexlb-api/target
 The probe only queries one key and prints counts, never SIDs or tree publication.
 Successful zero rows show an empty response, not a populated/correct table. Keep
 an outer timeout because SDK discovery initialization can precede query timeouts.
+
+## Unbucketed KV tables
+
+Set `CONSTRAINT_TREE_IGRAPH_TABLE_TYPE=KV` for an unbucketed table. The default
+`KKV` retains the existing bucket reader. KV mode uses batched
+`g.V("key1;key2;...").by("table")` queries and parses vertices. Projection fields
+are deduplicated, so the primary-key and item fields may both be `itemid`.
+
+KV point queries cannot enumerate a table. Supply a complete UTF-8 primary-key
+file, one key per line, and mount it read-only into every Master container:
+
+```text
+CONSTRAINT_TREE_IGRAPH_TABLE_TYPE=KV
+CONSTRAINT_TREE_IGRAPH_KEYS_FILE=/data/constraint-tree/item_ids.txt
+CONSTRAINT_TREE_IGRAPH_KV_BATCH_SIZE=256
+CONSTRAINT_TREE_IGRAPH_PKEY_FIELD=itemid
+CONSTRAINT_TREE_IGRAPH_ITEM_FIELD=itemid
+CONSTRAINT_TREE_IGRAPH_SID_FIELD=alignerid
+CONSTRAINT_TREE_IGRAPH_DRY_RUN=true
+```
+
+Keep the existing table/domain/model, timeout, concurrency, source-readiness and
+empty-SID policy settings. Bucket algorithm/count/prefix/row-limit settings are
+unused in KV mode. A batch contains 1..4096 keys, with at most `CONCURRENCY`
+batches in flight. Every requested key must return exactly one valid vertex;
+missing, duplicate, unexpected or malformed records fail the entire refresh.
+Timeouts, lost leadership and SDK errors retain the active tree. `SKIP` still
+applies only to an explicitly empty SID, not a missing key or field.
+
+The file must list the full current eligible key set. Empty files, blank lines,
+duplicate keys and keys outside `[A-Za-z0-9_.-]+` fail the round. Publish a complete
+immutable file using an atomic rename; never edit the file in place during a
+read. Each refresh opens the path again, so replacement/deletion of keys is
+reflected in the next successfully built tree. Keep the manifest and table
+consistent: a missing key retains the old tree instead of publishing a partial
+one. A partial but syntactically valid file cannot be detected automatically;
+reconcile completeness against the authoritative source. This is not an iGraph
+snapshot or scan, and no automatic key-discovery API is assumed.
+
+KV status reports `buckets=0`, `items` as the validated key count and
+`maxBucketRows=1`. A dry run must reach `VALIDATED_NO_PUBLISH` before enabling
+publication. SID syntax and Worker mapping requirements are unchanged; this
+does not add support for a different tokenizer or SID encoding.
+With `TABLE_TYPE=KV`, `IgraphReadProbe.java` also accepts one actual primary key
+instead of a bucket number and performs a single read without publishing a tree.
 
 ## Packaging
 

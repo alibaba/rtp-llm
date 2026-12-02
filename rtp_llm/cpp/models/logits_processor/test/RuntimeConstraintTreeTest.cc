@@ -62,6 +62,36 @@ TEST(RuntimeConstraintTreeTest, PinsSnapshotAndRejectsMalformedReplacement) {
     EXPECT_EQ(next, manager->snapshot());
     EXPECT_EQ(ConstraintTreeCsrUpdateCode::STALE_VERSION, manager->updateFromBinary(artifact(old->version())).code);
 }
+
+TEST(RuntimeConstraintTreeTest, ThreeLevelSidKeepsPinnedMappingDuringHotUpdate) {
+    auto make_artifact = [](uint64_t version, int32_t third) {
+        std::string out("RTPCSR01", 8);
+        u32(out, 1); u32(out, 48); u32(out, version); u32(out, version >> 32);
+        u32(out, 225); u32(out, 2); u32(out, 4); u32(out, 4); u32(out, 1); u32(out, 0);
+        for (int32_t value : {0, 1, 2, 3, 4, 10, 20, third, 2, 1, 2, 3, -1}) { u32(out, value); }
+        return out;
+    };
+    auto manager = ConstraintTreeCsrManager::instance();
+    const auto version = manager->currentVersion() + 1;
+    ASSERT_TRUE(manager->updateFromBinary(make_artifact(version, 30)).ok());
+    auto pinned = manager->snapshot();
+    TreeLogitsProcessor processor({StreamTreeInfo(true, 831, 0, true, pinned)});
+    ASSERT_FALSE(processor.updateStatus(torch::tensor({{10}}, torch::kInt32), 1).has_value());
+    ASSERT_FALSE(processor.updateStatus(torch::tensor({{20}}, torch::kInt32), 1).has_value());
+    ASSERT_TRUE(manager->updateFromBinary(make_artifact(version + 1, 31)).ok());
+    EXPECT_NE(pinned, manager->snapshot());
+    SamplerInputs inputs;
+    inputs.logits = torch::zeros({1, 64});
+    ASSERT_FALSE(processor.process(inputs, 0, 1).has_value());
+    EXPECT_TRUE(std::isfinite(inputs.logits[0][30].item<float>()));
+    EXPECT_FALSE(std::isfinite(inputs.logits[0][31].item<float>()));
+    ASSERT_FALSE(processor.updateStatus(torch::tensor({{30}}, torch::kInt32), 1).has_value());
+    inputs.logits = torch::zeros({1, 64});
+    ASSERT_FALSE(processor.process(inputs, 0, 1).has_value());
+    EXPECT_EQ(torch::isfinite(inputs.logits).sum().item<int64_t>(), 1);
+    EXPECT_TRUE(std::isfinite(inputs.logits[0][2].item<float>()));
+    EXPECT_EQ(pinned->version(), version);
+}
 TEST(RuntimeConstraintTreeTest, VariableBeamAdmissionAndNonFiniteScoresFailClosed) {
     auto snapshot = load();
     GenerateConfig config;

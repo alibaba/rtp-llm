@@ -21,7 +21,7 @@ public:
     virtual std::optional<int> getEosTokenId();
     virtual std::string        decode(const std::vector<int>& ids);
     virtual std::vector<int>   encode(const std::string& tokens);
-    // Immutable C<number> vocabulary manifest, captured once during server startup.
+    // Immutable tokenizer vocabulary and codebook manifest, captured during server startup.
     virtual std::string sidMappingJson();
 
     virtual std::vector<int> convertSelectTokens(const std::vector<std::string>& select_tokens_str, int vocab_size);

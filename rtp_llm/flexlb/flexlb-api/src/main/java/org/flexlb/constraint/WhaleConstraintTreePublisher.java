@@ -73,7 +73,13 @@ public class WhaleConstraintTreePublisher implements ConstraintTreePublisher {
 
     @Override
     public ConstraintTreeModels.PreparedBuild prepare(ConstraintTreeModels.BuildRequest request) {
-        Map<String, URI> targets = discoverTargets(request.model());
+        ConstraintTreeSidMapping mapping = sourceMapping(request.model());
+        return new ConstraintTreeModels.PreparedBuild(mapping.convert(request), mapping.fingerprint());
+    }
+
+    @Override
+    public ConstraintTreeSidMapping sourceMapping(String model) {
+        Map<String, URI> targets = discoverTargets(model);
         if (targets.isEmpty()) {
             throw new IllegalStateException("no Whale inference workers available for SID mapping verification");
         }
@@ -85,12 +91,12 @@ public class WhaleConstraintTreePublisher implements ConstraintTreePublisher {
             ConstraintTreeSidMapping status;
             try {
                 status = httpService.get(uri, "/constraint_tree_mapping_status", ConstraintTreeSidMapping.class)
-                        .timeout(bootstrapRegistry.isPending(request.model(), uri)
+                        .timeout(bootstrapRegistry.isPending(model, uri)
                                 ? Duration.ofSeconds(5) : publishTimeout).block();
             } catch (RuntimeException e) {
                 // A terminated bootstrap process must not poison builds for existing Workers.
                 // A reachable but incompatible mapping still fails closed below.
-                if (!bootstrapRegistry.isPending(request.model(), uri)) { throw e; }
+                if (!bootstrapRegistry.isPending(model, uri)) { throw e; }
                 log.warn("bootstrap mapping probe unavailable worker={}: {}", uri, rootMessage(e));
                 continue;
             }
@@ -106,7 +112,7 @@ public class WhaleConstraintTreePublisher implements ConstraintTreePublisher {
         if (source == null) {
             throw new IllegalStateException("no Whale inference worker has available SID mapping metadata");
         }
-        ConstraintTreeSidMapping mapping = mappingCache.get(request.model());
+        ConstraintTreeSidMapping mapping = mappingCache.get(model);
         if (mapping == null || !mapping.fingerprint().equals(fingerprint)) {
             mapping = httpService.get(source, "/constraint_tree_mapping", ConstraintTreeSidMapping.class)
                     .timeout(publishTimeout).block();
@@ -114,9 +120,9 @@ public class WhaleConstraintTreePublisher implements ConstraintTreePublisher {
                 throw new IllegalStateException("Worker SID mapping changed during fetch; retry build");
             }
             mapping = mapping.validated();
-            mappingCache.put(request.model(), mapping);
+            mappingCache.put(model, mapping);
         }
-        return new ConstraintTreeModels.PreparedBuild(mapping.convert(request), fingerprint);
+        return mapping;
     }
 
     @Override

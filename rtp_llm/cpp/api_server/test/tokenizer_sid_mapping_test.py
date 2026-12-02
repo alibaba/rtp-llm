@@ -1,6 +1,8 @@
 import hashlib
 import importlib.util
 import json
+import os
+from unittest.mock import patch
 from pathlib import Path
 import unittest
 
@@ -38,6 +40,59 @@ def wrapped(vocab, eos=None):
 
 
 class TokenizerSidMappingTest(unittest.TestCase):
+    def setUp(self):
+        self.environ = patch.dict(os.environ)
+        self.environ.start()
+        self.addCleanup(self.environ.stop)
+        os.environ.pop("CONSTRAINT_TREE_CODEBOOK_CONFIG", None)
+
+    def test_layered_codebook_uses_real_ids_boundaries_and_v2_fingerprint(self):
+        tokens = {"<doc_0_007>": 1902, "<doc_1_42>": 1910, "<doc_2_9>": 1920,
+                  "<doc_3_8>": 1930, "<begin_sid>": 13}
+        config = dict(format="symbol_template", symbol_template="<doc_{level}_{value}>", levels=3,
+                      start_token="<begin_sid>")
+        os.environ["CONSTRAINT_TREE_CODEBOOK_CONFIG"] = json.dumps(config)
+        manifest = self.manifest(wrapped(Vocabulary(tokens)))
+        self.assertEqual(manifest["tokens"], {k: tokens[k] for k in ("<doc_0_007>", "<doc_1_42>", "<doc_2_9>")})
+        self.assertEqual(manifest["start_token_id"], 13)
+        self.assertEqual(manifest["end_token_id"], 1999)
+        canonical = "rtp-sid-mapping-v2\n2000\n13\n1999\nsymbol_template\n<doc_{level}_{value}>\n3\n0\n"
+        canonical += "".join(f"{k}\t{v}\n" for k, v in sorted(manifest["tokens"].items()))
+        self.assertEqual(manifest["mapping_fingerprint"], hashlib.sha256(canonical.encode()).hexdigest())
+        config["levels"] = 4
+        os.environ["CONSTRAINT_TREE_CODEBOOK_CONFIG"] = json.dumps(config)
+        self.assertNotEqual(manifest["mapping_fingerprint"], self.manifest(Vocabulary(tokens))["mapping_fingerprint"])
+
+    def test_configured_codebook_rejects_missing_boundary_aliases_and_split_symbols(self):
+        config = dict(format="symbol_template", symbol_template="<doc_{level}_{value}>", levels=3)
+        os.environ["CONSTRAINT_TREE_CODEBOOK_CONFIG"] = json.dumps(config)
+        with self.assertRaisesRegex(ValueError, "start token ID"):
+            self.manifest(Vocabulary({"<doc_0_1>": 17}))
+        config["start_token_id"] = 7
+        os.environ["CONSTRAINT_TREE_CODEBOOK_CONFIG"] = json.dumps(config)
+        with self.assertRaisesRegex(RuntimeError, "aliased"):
+            self.manifest(Vocabulary({"<doc_0_1>": 17, "<doc_1_1>": 17}))
+
+        class Split(Vocabulary):
+            def encode(self, text, add_special_tokens=False):
+                return [1, 2]
+
+        with self.assertRaisesRegex(ValueError, "not one tokenizer token"):
+            self.manifest(Split({"<doc_0_1>": 17}))
+
+    def test_other_template_and_invalid_descriptors(self):
+        config = dict(format="symbol_template", symbol_template="[sid:{level}:{value}]", levels=4,
+                      level_base=1, start_token_id=7, end_token_id=1998)
+        os.environ["CONSTRAINT_TREE_CODEBOOK_CONFIG"] = json.dumps(config)
+        manifest = self.manifest(Vocabulary({"[sid:1:0003]": 17, "[sid:4:5]": 19}))
+        self.assertEqual(manifest["codebook"]["levels"], 4)
+        self.assertEqual(manifest["end_token_id"], 1998)
+        for change in ({"levels": 0}, {"levels": True}, {"symbol_template": "{level}{value}"},
+                       {"symbol_template": 3}, {"symbol_template": "C{other}"}, {"typo": 3}):
+            os.environ["CONSTRAINT_TREE_CODEBOOK_CONFIG"] = json.dumps({**config, **change})
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.manifest(Vocabulary({"[sid:1:0003]": 17}))
+
     def manifest(self, tokenizer):
         return json.loads(sid_mapping_json(tokenizer))
 

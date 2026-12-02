@@ -95,7 +95,7 @@ class ConstraintTreeBuilderTest {
     void rejectsMalformedSidWithItsInputIndex() {
         IllegalArgumentException error = assertThrows(
                 IllegalArgumentException.class,
-                () -> builder.build(stringRequest(1, 225, 2, "1_2_3", "4_")));
+                () -> builder.build(stringRequest(1, 225, 2, "1_3_4", "4_")));
 
         assertTrue(error.getMessage().contains("index 1"));
         assertTrue(error.getMessage().contains("empty token"));

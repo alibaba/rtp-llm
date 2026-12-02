@@ -6,6 +6,8 @@ import org.junit.jupiter.api.Test;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -15,6 +17,146 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 class IgraphConstraintTreePollerTest {
+    @Test
+    void workerCodebookIsVerifiedBeforeSourceReadAndFailuresKeepProgress() {
+        var builds = builds();
+        var leader = mock(org.flexlb.consistency.LBStatusConsistencyService.class);
+        when(leader.isMaster()).thenReturn(true);
+        var mapping = ConstraintTreeSidMappingTest.mapping(java.util.Map.of(
+                "<doc_0_7>", 17, "<doc_1_8>", 19, "<doc_2_9>", 23),
+                new SidCodebook("symbol_template", "<doc_{level}_{value}>", 3, 0)).validated();
+        when(builds.sourceMapping("engine_service")).thenReturn(mapping);
+        var env = new org.springframework.mock.env.MockEnvironment()
+                .withProperty("constraint.tree.igraph.model", "engine_service")
+                .withProperty("constraint.tree.igraph.bucket.algorithm", "ITEM_ID_MOD")
+                .withProperty("constraint.tree.igraph.bucket.count", "2")
+                .withProperty("constraint.tree.igraph.concurrency", "1")
+                .withProperty("constraint.tree.igraph.dry.run", "true");
+        var bad = new java.util.concurrent.atomic.AtomicBoolean(false);
+        var calls = new AtomicInteger();
+        SidBucketClient client = (key, limit, timeout) -> {
+            calls.incrementAndGet();
+            return CompletableFuture.completedFuture(List.of(new SidBucketClient.Row(key, key,
+                    bad.get() && key.equals("1") ? "<doc_0_7><doc_2_9>" : "<doc_0_7><doc_1_8><doc_2_9>")));
+        };
+        var poller = new IgraphConstraintTreePoller(client, builds, leader, env);
+        try {
+            poller.pollOnce();
+            assertEquals("VALIDATED_NO_PUBLISH", poller.getStatus().state());
+            assertTrue(poller.getStatus().mappingVerified());
+            assertEquals(3, poller.getStatus().codebook().levels());
+            assertEquals(2, poller.getStatus().items());
+            bad.set(true);
+            poller.pollOnce();
+            assertEquals("FAILED", poller.getStatus().state());
+            assertEquals(1, poller.getStatus().buckets());
+            assertEquals(2, poller.getStatus().items());
+            assertEquals(1, poller.getStatus().uniqueSids());
+            assertEquals("1", poller.getStatus().failedBucket());
+            assertEquals(2, poller.getStatus().progress().totalBuckets());
+            int before = calls.get();
+            when(builds.sourceMapping("engine_service")).thenReturn(null);
+            poller.pollOnce();
+            assertEquals(before, calls.get(), "an absent mapping must stop source queries");
+            assertFalse(poller.getStatus().mappingVerified());
+            assertEquals("FAILED", poller.getStatus().state());
+            when(builds.sourceMapping("engine_service")).thenThrow(new IllegalStateException("mapping mismatch"));
+            poller.pollOnce();
+            assertEquals(before, calls.get(), "mapping failure must precede expensive source queries");
+            assertEquals("FAILED", poller.getStatus().state());
+            verify(builds, never()).submit(any());
+        } finally { poller.close(); }
+    }
+
+    @Test
+    void zeroInitialDelayDoesNotShortenRecurringInterval() throws Exception {
+        var builds = builds();
+        var leader = mock(org.flexlb.consistency.LBStatusConsistencyService.class);
+        when(leader.isMaster()).thenReturn(true);
+        var env = new org.springframework.mock.env.MockEnvironment()
+                .withProperty("constraint.tree.igraph.model", "engine_service")
+                .withProperty("constraint.tree.igraph.bucket.algorithm", "ITEM_ID_MOD")
+                .withProperty("constraint.tree.igraph.bucket.count", "1")
+                .withProperty("constraint.tree.igraph.interval.seconds", "3600")
+                .withProperty("constraint.tree.igraph.initial.delay.seconds", "0")
+                .withProperty("constraint.tree.igraph.dry.run", "true");
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var calls = new AtomicInteger();
+        var poller = new IgraphConstraintTreePoller((key, limit, timeout) -> {
+            calls.incrementAndGet(); entered.countDown();
+            return CompletableFuture.completedFuture(List.of(new SidBucketClient.Row(key, key, "C1C2")));
+        }, builds, leader, env);
+        try {
+            poller.start();
+            assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            assertEquals(1, calls.get());
+        } finally { poller.close(); }
+        env.setProperty("constraint.tree.igraph.initial.delay.seconds", "-1");
+        assertThrows(IllegalArgumentException.class,
+                () -> new IgraphConstraintTreePoller((key, limit, timeout) -> CompletableFuture.completedFuture(List.of()),
+                        builds, leader, env));
+    }
+
+    @Test
+    void kvManifestBindsFromEnvironmentAndFailedRefreshDoesNotSubmitPartialTree(
+            @org.junit.jupiter.api.io.TempDir Path directory) throws Exception {
+        Path file = directory.resolve("ids");
+        Files.writeString(file, "100\n200\n");
+        var builds = builds();
+        var leader = mock(org.flexlb.consistency.LBStatusConsistencyService.class);
+        when(leader.isMaster()).thenReturn(true);
+        var variables = new java.util.HashMap<String, Object>();
+        variables.put("CONSTRAINT_TREE_IGRAPH_MODEL", "engine_service");
+        variables.put("CONSTRAINT_TREE_IGRAPH_TABLE_TYPE", "KV");
+        variables.put("CONSTRAINT_TREE_IGRAPH_KEYS_FILE", file.toString());
+        variables.put("CONSTRAINT_TREE_IGRAPH_KV_BATCH_SIZE", "1");
+        variables.put("CONSTRAINT_TREE_IGRAPH_CONCURRENCY", "1");
+        variables.put("CONSTRAINT_TREE_IGRAPH_RETRIES", "0");
+        variables.put("CONSTRAINT_TREE_IGRAPH_SOURCE_READY", "true");
+        variables.put("CONSTRAINT_TREE_IGRAPH_ALLOW_NON_ATOMIC_READ", "true");
+        variables.put("CONSTRAINT_TREE_IGRAPH_DRY_RUN", "true");
+        var env = new org.springframework.mock.env.MockEnvironment();
+        env.getPropertySources().addFirst(new org.springframework.core.env.SystemEnvironmentPropertySource("test", variables));
+        var fail = new java.util.concurrent.atomic.AtomicBoolean(false);
+        SidBucketClient client = new SidBucketClient() {
+            public CompletableFuture<List<Row>> readAsync(String key, int limit, java.time.Duration timeout) {
+                throw new AssertionError("KV mode must not enumerate bucket numbers");
+            }
+            public CompletableFuture<List<Row>> readKeysAsync(List<String> keys, java.time.Duration timeout) {
+                if (fail.get() && keys.contains("200")) {
+                    return CompletableFuture.failedFuture(new java.io.IOException("second batch failed"));
+                }
+                return CompletableFuture.completedFuture(keys.stream().map(key -> new Row(key, key, "C1C2")).toList());
+            }
+        };
+        var poller = new IgraphConstraintTreePoller(client, builds, leader, env);
+        try {
+            poller.pollOnce();
+            assertEquals("VALIDATED_NO_PUBLISH", poller.getStatus().state());
+            assertEquals(0, poller.getStatus().buckets());
+            assertEquals(2, poller.getStatus().items());
+            verify(builds, never()).submit(any());
+        } finally { poller.close(); }
+        variables.put("CONSTRAINT_TREE_IGRAPH_DRY_RUN", "false");
+        poller = new IgraphConstraintTreePoller(client, builds, leader, env);
+        try {
+            poller.pollOnce();
+            assertEquals("SUBMITTED", poller.getStatus().state());
+            verify(builds).submit(argThat(r -> r.sids().equals(List.of("C1C2")) && r.model().equals("engine_service")));
+            clearInvocations(builds);
+            fail.set(true);
+            poller.pollOnce();
+            assertEquals("FAILED", poller.getStatus().state());
+            assertTrue(poller.getStatus().message().contains("second batch failed"));
+            verify(builds, never()).submit(any());
+            assertEquals(150, builds.getStatus().activeVersion());
+        } finally { poller.close(); }
+        variables.remove("CONSTRAINT_TREE_IGRAPH_KEYS_FILE");
+        assertThrows(IllegalArgumentException.class, () -> new IgraphConstraintTreePoller(client, builds, leader, env));
+        variables.put("CONSTRAINT_TREE_IGRAPH_TABLE_TYPE", "INVALID");
+        assertThrows(IllegalArgumentException.class, () -> new IgraphConstraintTreePoller(client, builds, leader, env));
+    }
+
     @Test
     void emptySidPolicyBindsFromEnvironmentAndReportsDryRunCounts() throws Exception {
         var builds = builds();
@@ -48,7 +190,7 @@ class IgraphConstraintTreePollerTest {
                     var json = new com.fasterxml.jackson.databind.ObjectMapper().valueToTree(status);
                     assertEquals(4000, json.path("skippedEmptySids").asLong());
                 }
-                verifyNoInteractions(builds);
+                verify(builds, never()).submit(any());
             } finally { poller.close(); }
         }
         variables.put("CONSTRAINT_TREE_IGRAPH_EMPTY_SID_POLICY", "TYPO");
@@ -82,7 +224,7 @@ class IgraphConstraintTreePollerTest {
                 poller.pollOnce();
                 assertEquals("VALIDATED_NO_PUBLISH", poller.getStatus().state());
                 assertEquals(4000, nextBucket.get());
-                verifyNoInteractions(builds);
+                verify(builds, never()).submit(any());
             } finally { poller.close(); }
         }
     }
@@ -112,7 +254,7 @@ class IgraphConstraintTreePollerTest {
             assertEquals(4000, poller.getStatus().items());
             assertEquals(0, poller.getStatus().submittedVersion());
             assertTrue(poller.getStatus().message().contains("maxBucketRows=1"));
-            verifyNoInteractions(builds);
+            verify(builds, never()).submit(any());
             when(leader.isMaster()).thenReturn(false);
             poller.pollOnce();
             assertEquals(4000, calls.get());
@@ -144,6 +286,8 @@ class IgraphConstraintTreePollerTest {
 
     private ConstraintTreeBuildService builds() {
         var service = mock(ConstraintTreeBuildService.class);
+        when(service.sourceMapping(anyString())).thenReturn(
+                ConstraintTreeSidMappingTest.mapping(java.util.Map.of("C1", 17, "C2", 19)).validated());
         when(service.getStatus()).thenReturn(new ConstraintTreeModels.BuildStatus(
                 ConstraintTreeModels.BuildState.READY, 150, 150, 149, 1, 3, 1, 1, "ready"));
         when(service.submit(any())).thenAnswer(call -> {

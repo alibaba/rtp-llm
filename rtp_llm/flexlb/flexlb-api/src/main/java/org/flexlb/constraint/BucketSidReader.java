@@ -12,13 +12,12 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
-import java.util.regex.Pattern;
+import java.util.function.Consumer;
 import java.util.zip.CRC32;
 
 /** Bounded asynchronous point queries over a known keyspace; this is NOT a storage snapshot scan. */
 public final class BucketSidReader {
     private static final Logger LOG = LoggerFactory.getLogger(BucketSidReader.class);
-    private static final Pattern SID = Pattern.compile("(?:C[0-9]+)+");
     private final SidBucketClient client;
     private final Settings settings;
 
@@ -56,9 +55,17 @@ public final class BucketSidReader {
     }
 
     public record Result(List<String> sids, long itemCount, int bucketCount, long elapsedMillis,
-                         int maxBucketRows, long skippedEmptySids) {
+                         int maxBucketRows, long skippedEmptySids, int cappedBuckets, long misplacedItems) {
+        public Result(List<String> sids, long itemCount, int bucketCount, long elapsedMillis,
+                      int maxBucketRows, long skippedEmptySids) {
+            this(sids, itemCount, bucketCount, elapsedMillis, maxBucketRows, skippedEmptySids, 0, 0);
+        }
         public long eligibleItems() { return itemCount - skippedEmptySids; }
     }
+
+    public record Progress(int buckets, int totalBuckets, long items, long uniqueSids, int maxBucketRows,
+                           long skippedEmptySids, int cappedBuckets, long misplacedItems,
+                           String currentBucket, long elapsedMillis) { }
 
     public BucketSidReader(SidBucketClient client, Settings settings) {
         this.client = client;
@@ -66,6 +73,11 @@ public final class BucketSidReader {
     }
 
     public Result read(BooleanSupplier mayContinue) throws Exception {
+        return read(mayContinue, progress -> { }, SidCodebook.legacyReader()::validateSid);
+    }
+
+    public Result read(BooleanSupplier mayContinue, Consumer<Progress> progress,
+                       Consumer<String> validateSid) throws Exception {
         long started = System.nanoTime();
         long deadline = started + settings.roundTimeout().toNanos();
         var sids = new HashSet<String>();
@@ -74,6 +86,7 @@ public final class BucketSidReader {
         int maxBucketRows = 0;
         long misplacedItems = 0;
         int cappedBuckets = 0;
+        int completedBuckets = 0;
         var cappedBucketSample = new ArrayList<String>();
         // Only one window is live at a time. Parsing/merging happens on the caller's background thread.
         for (int first = 0; first < settings.bucketCount(); first += settings.concurrency()) {
@@ -86,44 +99,56 @@ public final class BucketSidReader {
                 }
                 for (int i = 0; i < pending.size(); i++) {
                     String key = settings.key(first + i);
-                    List<SidBucketClient.Row> rows = await(pending.get(i), key, mayContinue, deadline);
-                    if (rows == null || rows.size() > settings.maxRowsPerBucket() + 1) {
-                        throw new IllegalStateException("bucket " + key + " exceeds row limit or has invalid response");
+                    progress.accept(new Progress(completedBuckets, settings.bucketCount(), items, sids.size(),
+                            maxBucketRows, skippedEmptySids, cappedBuckets, misplacedItems, key,
+                            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)));
+                    try {
+                        List<SidBucketClient.Row> rows = await(pending.get(i), key, mayContinue, deadline);
+                        if (rows == null || rows.size() > settings.maxRowsPerBucket() + 1) {
+                            throw new IllegalStateException("bucket " + key + " exceeds row limit or has invalid response");
+                        }
+                        if (rows.size() >= settings.maxRowsPerBucket()
+                                || (settings.sourceRowLimit() > 0 && rows.size() >= settings.sourceRowLimit())) {
+                            cappedBuckets++;
+                            if (cappedBucketSample.size() < 5) { cappedBucketSample.add(key); }
+                        }
+                        maxBucketRows = Math.max(maxBucketRows, rows.size());
+                        var uniqueItems = new HashSet<String>();
+                        for (var row : rows) {
+                            if (row == null || !key.equals(row.pkey()) || row.itemId() == null || row.itemId().isBlank()
+                                    || row.sid() == null) {
+                                throw new IllegalStateException("invalid item/SID in bucket " + key);
+                            }
+                            // Placement is diagnostic only: preserve usable SIDs even during source repair.
+                            try {
+                                if (bucketForItem(row.itemId(), settings.bucketCount(), settings.bucketAlgorithm())
+                                        != first + i) { misplacedItems++; }
+                            } catch (IllegalArgumentException e) {
+                                misplacedItems++;
+                            }
+                            if (!uniqueItems.add(row.itemId())) {
+                                throw new IllegalStateException("duplicate item in bucket " + key);
+                            }
+                            items++;
+                            // Only the explicitly confirmed empty mapping is skippable. Missing fields,
+                            // malformed SIDs and duplicate items remain errors in SKIP mode too.
+                            if (row.sid().isEmpty() && settings.emptySidPolicy() == EmptySidPolicy.SKIP) {
+                                skippedEmptySids++;
+                                continue;
+                            }
+                            try {
+                                validateSid.accept(row.sid());
+                            } catch (IllegalArgumentException e) {
+                                throw new IllegalStateException("invalid SID in bucket " + key + ": " + e.getMessage(), e);
+                            }
+                            sids.add(row.sid());
+                        }
+                        completedBuckets++;
+                    } finally {
+                        progress.accept(new Progress(completedBuckets, settings.bucketCount(), items, sids.size(),
+                                maxBucketRows, skippedEmptySids, cappedBuckets, misplacedItems, key,
+                                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)));
                     }
-                    if (rows.size() >= settings.maxRowsPerBucket()
-                            || (settings.sourceRowLimit() > 0 && rows.size() >= settings.sourceRowLimit())) {
-                        cappedBuckets++;
-                        if (cappedBucketSample.size() < 5) { cappedBucketSample.add(key); }
-                    }
-                    maxBucketRows = Math.max(maxBucketRows, rows.size());
-                    var uniqueItems = new HashSet<String>();
-                    for (var row : rows) {
-                        if (row == null || !key.equals(row.pkey()) || row.itemId() == null || row.itemId().isBlank()
-                                || row.sid() == null) {
-                            throw new IllegalStateException("invalid item/SID in bucket " + key);
-                        }
-                        // Placement is diagnostic only: preserve usable SIDs even during source repair.
-                        try {
-                            if (bucketForItem(row.itemId(), settings.bucketCount(), settings.bucketAlgorithm())
-                                    != first + i) { misplacedItems++; }
-                        } catch (IllegalArgumentException e) {
-                            misplacedItems++;
-                        }
-                        if (!uniqueItems.add(row.itemId())) {
-                            throw new IllegalStateException("duplicate item in bucket " + key);
-                        }
-                        // Only the explicitly confirmed empty mapping is skippable. Missing fields,
-                        // malformed SIDs and duplicate items remain errors in SKIP mode too.
-                        if (row.sid().isEmpty() && settings.emptySidPolicy() == EmptySidPolicy.SKIP) {
-                            skippedEmptySids++;
-                            continue;
-                        }
-                        if (!SID.matcher(row.sid()).matches()) {
-                            throw new IllegalStateException("invalid SID in bucket " + key);
-                        }
-                        sids.add(row.sid());
-                    }
-                    items += uniqueItems.size();
                 }
             } finally {
                 pending.forEach(future -> future.cancel(true));
@@ -141,7 +166,8 @@ public final class BucketSidReader {
                     + "items=" + items + "; skippedEmptySids=" + skippedEmptySids);
         }
         return new Result(List.copyOf(sids), items, settings.bucketCount(),
-                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), maxBucketRows, skippedEmptySids);
+                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), maxBucketRows, skippedEmptySids,
+                cappedBuckets, misplacedItems);
     }
 
     private CompletableFuture<List<SidBucketClient.Row>> start(String key) {

@@ -34,6 +34,8 @@ public class ConstraintTreeBuildService {
     private final ConstraintTreeBuilder builder;
     private final ExecutorService buildExecutor;
     private final ConstraintTreePublisher publisher;
+
+    public ConstraintTreeSidMapping sourceMapping(String model) { return publisher.sourceMapping(model); }
     private final ScheduledExecutorService reconcileExecutor;
     private final AtomicLong latestAcceptedVersion = new AtomicLong();
     private final AtomicBoolean reconciling = new AtomicBoolean();

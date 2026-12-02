@@ -12,18 +12,26 @@ import javax.annotation.PostConstruct;
 import javax.annotation.PreDestroy;
 import java.time.Clock;
 import java.time.Duration;
+import java.nio.file.Path;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /** Disabled by default. A successful read denotes a complete keyspace traversal, not a source epoch. */
 @Slf4j
 @Component
 @ConditionalOnProperty(name = "constraint.tree.igraph.enabled", havingValue = "true")
 public class IgraphConstraintTreePoller {
-    private final BucketSidReader reader;
+    @FunctionalInterface
+    private interface Reader {
+        BucketSidReader.Result read(BooleanSupplier mayContinue, Consumer<BucketSidReader.Progress> progress,
+                                     Consumer<String> validateSid) throws Exception;
+    }
+
+    private final Reader reader;
     private final ConstraintTreeBuildService builds;
     private final BooleanSupplier leader;
     private final String model;
@@ -31,6 +39,8 @@ public class IgraphConstraintTreePoller {
     private final boolean allowNonAtomicRead;
     private final boolean dryRun;
     private final long intervalSeconds;
+    private long initialDelaySeconds;
+    private int totalBuckets;
     private final Clock clock;
     private final AtomicBoolean running = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -43,7 +53,15 @@ public class IgraphConstraintTreePoller {
 
     public record Status(String state, long startedAtMillis, long finishedAtMillis, long submittedVersion,
                          int buckets, long items, long uniqueSids, String message,
-                         long skippedEmptySids, long eligibleItems, int maxBucketRows) {
+                         long skippedEmptySids, long eligibleItems, int maxBucketRows,
+                         BucketSidReader.Progress progress, String failedBucket,
+                         boolean mappingVerified, SidCodebook codebook) {
+        public Status(String state, long startedAtMillis, long finishedAtMillis, long submittedVersion,
+                      int buckets, long items, long uniqueSids, String message,
+                      long skippedEmptySids, long eligibleItems, int maxBucketRows) {
+            this(state, startedAtMillis, finishedAtMillis, submittedVersion, buckets, items, uniqueSids, message,
+                    skippedEmptySids, eligibleItems, maxBucketRows, null, "", false, null);
+        }
         public Status(String state, long startedAtMillis, long finishedAtMillis, long submittedVersion,
                       int buckets, long items, long uniqueSids, String message) {
             this(state, startedAtMillis, finishedAtMillis, submittedVersion, buckets, items, uniqueSids,
@@ -54,7 +72,28 @@ public class IgraphConstraintTreePoller {
     @Autowired
     public IgraphConstraintTreePoller(SidBucketClient client, ConstraintTreeBuildService builds,
                                      LBStatusConsistencyService consistency, Environment env) {
-        this(new BucketSidReader(client, new BucketSidReader.Settings(
+        this(createReader(client, env), builds, consistency::isMaster, required(env, "model"),
+                Boolean.parseBoolean(env.getProperty("constraint.tree.igraph.source.ready", "false")),
+                Boolean.parseBoolean(env.getProperty("constraint.tree.igraph.allow.non.atomic.read", "false")),
+                number(env, "interval.seconds", 600), Clock.systemUTC(),
+                Boolean.parseBoolean(env.getProperty("constraint.tree.igraph.dry.run", "false")));
+        initialDelaySeconds = number(env, "initial.delay.seconds", (int) intervalSeconds);
+        if (initialDelaySeconds < 0) { throw new IllegalArgumentException("initial delay must not be negative"); }
+        totalBuckets = "KV".equals(env.getProperty("constraint.tree.igraph.table.type"))
+                ? 0 : number(env, "bucket.count", 4096);
+    }
+
+    private static Reader createReader(SidBucketClient client, Environment env) {
+        var tableType = SidBucketClient.TableType.valueOf(env.getProperty("constraint.tree.igraph.table.type", "KKV"));
+        if (tableType == SidBucketClient.TableType.KV) {
+            return new KvSidReader(client, Path.of(required(env, "keys.file")), new KvSidReader.Settings(
+                    number(env, "kv.batch.size", 256), number(env, "concurrency", 16),
+                    Duration.ofMillis(number(env, "query.timeout.ms", 5000)),
+                    Duration.ofSeconds(number(env, "round.timeout.seconds", 300)), number(env, "retries", 1),
+                    BucketSidReader.EmptySidPolicy.valueOf(env.getProperty(
+                            "constraint.tree.igraph.empty.sid.policy", "REJECT"))))::read;
+        }
+        return new BucketSidReader(client, new BucketSidReader.Settings(
                         requiredPrefix(env), number(env, "bucket.count", 4096),
                         number(env, "concurrency", 16), number(env, "max.rows.per.bucket", 2000),
                         Duration.ofMillis(number(env, "query.timeout.ms", 5000)),
@@ -64,12 +103,7 @@ public class IgraphConstraintTreePoller {
                                 "constraint.tree.igraph.bucket.algorithm", "CRC32")),
                         number(env, "source.row.limit", 0),
                         BucketSidReader.EmptySidPolicy.valueOf(env.getProperty(
-                                "constraint.tree.igraph.empty.sid.policy", "REJECT")))),
-                builds, consistency::isMaster, required(env, "model"),
-                Boolean.parseBoolean(env.getProperty("constraint.tree.igraph.source.ready", "false")),
-                Boolean.parseBoolean(env.getProperty("constraint.tree.igraph.allow.non.atomic.read", "false")),
-                number(env, "interval.seconds", 600), Clock.systemUTC(),
-                Boolean.parseBoolean(env.getProperty("constraint.tree.igraph.dry.run", "false")));
+                                "constraint.tree.igraph.empty.sid.policy", "REJECT"))))::read;
     }
 
     IgraphConstraintTreePoller(BucketSidReader reader, ConstraintTreeBuildService builds, BooleanSupplier leader,
@@ -79,6 +113,12 @@ public class IgraphConstraintTreePoller {
     }
 
     IgraphConstraintTreePoller(BucketSidReader reader, ConstraintTreeBuildService builds, BooleanSupplier leader,
+                               String model, boolean sourceReady, boolean allowNonAtomicRead,
+                               long intervalSeconds, Clock clock, boolean dryRun) {
+        this(reader::read, builds, leader, model, sourceReady, allowNonAtomicRead, intervalSeconds, clock, dryRun);
+    }
+
+    private IgraphConstraintTreePoller(Reader reader, ConstraintTreeBuildService builds, BooleanSupplier leader,
                                String model, boolean sourceReady, boolean allowNonAtomicRead,
                                long intervalSeconds, Clock clock, boolean dryRun) {
         if (model == null || model.isBlank() || intervalSeconds < 1) {
@@ -92,12 +132,13 @@ public class IgraphConstraintTreePoller {
         this.allowNonAtomicRead = allowNonAtomicRead;
         this.dryRun = dryRun;
         this.intervalSeconds = intervalSeconds;
+        this.initialDelaySeconds = intervalSeconds;
         this.clock = clock;
     }
 
     @PostConstruct
     public void start() {
-        scheduler.scheduleWithFixedDelay(this::pollOnce, intervalSeconds, intervalSeconds, TimeUnit.SECONDS);
+        scheduler.scheduleWithFixedDelay(this::pollOnce, initialDelaySeconds, intervalSeconds, TimeUnit.SECONDS);
     }
 
     public Status getStatus() { return status; }
@@ -143,19 +184,38 @@ public class IgraphConstraintTreePoller {
                 && state != ConstraintTreeModels.BuildState.PUBLISHING;
     }
 
+    private Status scanStatus(String state, long started, long finished, long version, String message,
+                              BucketSidReader.Progress progress, boolean mappingVerified, SidCodebook codebook) {
+        return new Status(state, started, finished, version, progress.buckets(), progress.items(),
+                progress.uniqueSids(), message, progress.skippedEmptySids(),
+                progress.items() - progress.skippedEmptySids(), progress.maxBucketRows(), progress,
+                "FAILED".equals(state) ? progress.currentBucket() : "", mappingVerified, codebook);
+    }
+
     private void readAndSubmit() {
         long started = clock.millis();
-        status = new Status("READING", started, 0, 0, 0, 0, 0, "reading all configured buckets");
+        var empty = new BucketSidReader.Progress(0, totalBuckets, 0, 0, 0, 0, 0, 0, "", 0);
+        status = scanStatus("READING", started, 0, 0, "preflighting Worker SID mapping", empty, false, null);
         try {
-            var result = reader.read(() -> !closed.get() && leader.getAsBoolean());
+            var mapping = builds.sourceMapping(model);
+            if (mapping == null) { throw new IllegalStateException("Worker SID mapping is unavailable"); }
+            SidCodebook codebook = mapping.resolvedCodebook();
+            boolean verified = true;
+            status = scanStatus("READING", started, 0, 0, "reading configured iGraph source", empty, verified, codebook);
+            var result = reader.read(() -> !closed.get() && leader.getAsBoolean(),
+                    progress -> status = scanStatus("READING", started, 0, 0, "reading configured iGraph source",
+                            progress, verified, codebook),
+                    mapping::validateSid);
             if (!eligible()) { throw new IllegalStateException("no longer eligible to submit tree"); }
+            var complete = new BucketSidReader.Progress(result.bucketCount(), totalBuckets, result.itemCount(),
+                    result.sids().size(), result.maxBucketRows(), result.skippedEmptySids(), result.cappedBuckets(),
+                    result.misplacedItems(), "", result.elapsedMillis());
             if (dryRun) {
-                status = new Status("VALIDATED_NO_PUBLISH", started, clock.millis(), 0,
-                        result.bucketCount(), result.itemCount(), result.sids().size(),
-                        "dry run; no tree submitted; maxBucketRows=" + result.maxBucketRows()
-                                + "; readMs=" + result.elapsedMillis()
-                                + "; source completeness and snapshot consistency NOT verified",
-                        result.skippedEmptySids(), result.eligibleItems(), result.maxBucketRows());
+                status = scanStatus("VALIDATED_NO_PUBLISH", started, clock.millis(), 0,
+                        "dry run; source traversal completed; mappingVerified=" + verified
+                                + "; maxBucketRows=" + result.maxBucketRows() + "; readMs=" + result.elapsedMillis()
+                                + "; source completeness and snapshot consistency NOT verified; no tree submitted",
+                        complete, verified, codebook);
                 log.info("iGraph dry run: buckets={}, items={}, sids={}, maxBucketRows={}, readMs={}, skippedEmptySids={}",
                         result.bucketCount(), result.itemCount(), result.sids().size(),
                         result.maxBucketRows(), result.elapsedMillis(), result.skippedEmptySids());
@@ -167,16 +227,17 @@ public class IgraphConstraintTreePoller {
             if (submission.state() != ConstraintTreeModels.SubmissionState.ACCEPTED) {
                 throw new IllegalStateException("tree submission rejected: " + submission.state());
             }
-            status = new Status("SUBMITTED", started, clock.millis(), version,
-                    result.bucketCount(), result.itemCount(), result.sids().size(),
+            status = scanStatus("SUBMITTED", started, clock.millis(), version,
                     "read completed; check constraint_tree/status for actual build and Worker activation",
-                    result.skippedEmptySids(), result.eligibleItems(), result.maxBucketRows());
+                    complete, verified, codebook);
             log.info("iGraph tree input submitted: version={}, buckets={}, items={}, sids={}, readMs={}, skippedEmptySids={}",
                     version, result.bucketCount(), result.itemCount(), result.sids().size(), result.elapsedMillis(),
                     result.skippedEmptySids());
         } catch (Exception e) {
-            status = new Status("FAILED", started, clock.millis(), 0, 0, 0, 0,
-                    "source read/submission failed; existing tree retained: " + e.getMessage());
+            Status previous = status;
+            status = scanStatus("FAILED", started, clock.millis(), 0,
+                    "source read/submission failed; existing tree retained: " + e.getMessage(),
+                    previous.progress(), previous.mappingVerified(), previous.codebook());
             log.error("iGraph tree refresh failed; existing tree retained", e);
         } finally {
             running.set(false);

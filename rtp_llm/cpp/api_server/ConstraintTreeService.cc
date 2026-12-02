@@ -87,7 +87,7 @@ void ConstraintTreeService::constraintTreeMapping(const std::unique_ptr<http_ser
     prepareJsonResponse(writer);
     if (mapping_fingerprint_.empty()) {
         writer->SetStatus(503, "Service Unavailable");
-        writer->Write("{\"error\":\"Worker has no C-token SID mapping\"}");
+        writer->Write("{\"error\":\"Worker has no SID codebook mapping\"}");
         return;
     }
     writer->Write(full ? mapping_json_ : mapping_status_json_);

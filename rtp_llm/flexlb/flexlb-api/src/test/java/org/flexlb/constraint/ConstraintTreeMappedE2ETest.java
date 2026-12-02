@@ -183,9 +183,25 @@ class ConstraintTreeMappedE2ETest {
     }
 
     private void bucketInputRoundTrip(boolean bestEffort) throws Exception {
+        bucketInputRoundTrip(bestEffort, false);
+    }
+
+    @Test
+    void layeredDocSourceBuildsPublishesAndHotUpdates() throws Exception {
+        bucketInputRoundTrip(false, true);
+    }
+
+    private void bucketInputRoundTrip(boolean bestEffort, boolean layered) throws Exception {
         String binary = System.getenv("CONSTRAINT_TREE_CPP_WORKER_BINARY");
         assumeTrue(binary != null && Files.isExecutable(Path.of(binary)), "requires compiled C++ test Worker");
-        var mapping = ConstraintTreeSidMappingTest.mapping(Map.of("C1", 17, "C2", 19, "C3", 23)).validated();
+        var mapping = (layered ? ConstraintTreeSidMappingTest.mapping(Map.of(
+                "<doc_0_1>", 17, "<doc_1_2>", 19, "<doc_2_3>", 23, "<doc_0_4>", 29),
+                new SidCodebook("symbol_template", "<doc_{level}_{value}>", 3, 0))
+                : ConstraintTreeSidMappingTest.mapping(Map.of("C1", 17, "C2", 19, "C3", 23))).validated();
+        if (layered && System.getenv("CONSTRAINT_TREE_TOKENIZER_MANIFEST") != null) {
+            mapping = JSON.readValue(Files.readString(Path.of(System.getenv("CONSTRAINT_TREE_TOKENIZER_MANIFEST"))),
+                    ConstraintTreeSidMapping.class).validated();
+        }
         Path manifest = Files.createTempFile("csr-bucket-e2e-mapping-", ".json");
         Files.writeString(manifest, JSON.writeValueAsString(mapping));
         int port = freePort();
@@ -206,7 +222,8 @@ class ConstraintTreeMappedE2ETest {
             publisher = new WhaleConstraintTreePublisher(addresses, transport, 2, Duration.ofSeconds(5));
             builds = new ConstraintTreeBuildService(new ConstraintTreeBuilder(), Executors.newSingleThreadExecutor(), publisher);
             var failRead = new java.util.concurrent.atomic.AtomicBoolean();
-            var sid = new java.util.concurrent.atomic.AtomicReference<>("C1C2");
+            var sid = new java.util.concurrent.atomic.AtomicReference<>(
+                    layered ? "<doc_0_1><doc_1_2><doc_2_3>" : "C1C2");
             org.flexlb.constraint.source.SidBucketClient client = (key, limit, timeout) -> {
                 if (failRead.get()) {
                     return java.util.concurrent.CompletableFuture.failedFuture(new IllegalStateException("source unavailable"));
@@ -247,7 +264,7 @@ class ConstraintTreeMappedE2ETest {
             assertSame(firstArtifact, builds.getCurrentArtifact().orElseThrow());
             assertEquals(100, get(port, "/constraint_tree_status").path("version").asLong());
 
-            sid.set("C3C2");
+            sid.set(layered ? "<doc_0_4><doc_1_2><doc_2_3>" : "C3C2");
             poller.pollOnce();
             awaitState(builds, ConstraintTreeModels.BuildState.READY);
             assertEquals(101, get(port, "/constraint_tree_status").path("version").asLong());
