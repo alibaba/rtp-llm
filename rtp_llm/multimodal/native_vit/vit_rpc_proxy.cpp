@@ -259,20 +259,35 @@ public:
         const auto& method = context->method();
         const bool cache = method == "/MultimodalRpcService/GetCacheStatus";
         const bool status = method == worker_status || cache;
-        return new ForwardCall(context, select(status, cache, method == methods[2]));
+        std::optional<uint64_t> hash_affinity;
+        if (method == "/MultimodalRpcService/GetMultimodalHashes") {
+            hash_affinity = 0;
+            const auto& metadata = context->client_metadata();
+            auto hint = metadata.find("x-rtp-vit-hash-affinity");
+            if (hint != metadata.end()) {
+                uint64_t id = 0;
+                const auto* begin = hint->second.data();
+                const auto* end = begin + hint->second.size();
+                auto parsed = std::from_chars(begin, end, id);
+                if (parsed.ec == std::errc{} && parsed.ptr == end) hash_affinity = id;
+            }
+        }
+        return new ForwardCall(context, select(status, cache, method == methods[2], hash_affinity));
     }
 
 private:
-    Route select(bool status, bool cache, bool embedding) {
+    Route select(bool status, bool cache, bool embedding, std::optional<uint64_t> hash_affinity) {
         std::lock_guard lock(mutex_);
         size_t healthy = 0;
         size_t best = workers_.size();
+        // Cache probe and miss submission must address the same worker instance.
+        const size_t first = hash_affinity ? *hash_affinity % workers_.size() : cursor_;
         for (size_t i = 0; i < workers_.size(); ++i) {
-            size_t index = (cursor_ + i) % workers_.size();
+            size_t index = (first + i) % workers_.size();
             const auto& worker = workers_[index];
             if (!worker->healthy_status) continue;
             ++healthy;
-            if (best == workers_.size() || (least_connections_ && worker->active < workers_[best]->active))
+            if (best == workers_.size() || (!hash_affinity && least_connections_ && worker->active < workers_[best]->active))
                 best = index;
         }
         if (!healthy || (status && healthy < minimum_)) return {};
@@ -284,7 +299,7 @@ private:
             grpc::Slice empty("", 0);
             return {nullptr, grpc::ByteBuffer(&empty, 1)};
         }
-        if (!status) cursor_ = (best + 1) % workers_.size();
+        if (!status && !hash_affinity) cursor_ = (best + 1) % workers_.size();
         auto* primary = workers_[best].get();
         Route route{primary, std::nullopt};
         if (embedding && split_idle_ && workers_.size() == 2 && primary->active == 0) {

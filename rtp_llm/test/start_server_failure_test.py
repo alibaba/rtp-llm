@@ -316,6 +316,7 @@ class StartVitServerLifecycleTest(unittest.TestCase):
         self.assertEqual(
             [w["kwargs"]["device_index"] for w in (worker0, worker1)], [0, 1]
         )
+        self.assertEqual([w["args"][4] for w in (worker0, worker1)], [False, False])
         base = configs.server_config.rpc_server_port
         addresses = [f"127.0.0.1:{base + i}" for i in (1, 3)]
         self.assertEqual(

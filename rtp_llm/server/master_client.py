@@ -578,12 +578,14 @@ class MasterClient:
             except ValueError:
                 configured_probe_ms = DEFAULT_VIT_HASH_PROBE_TIMEOUT_MS
             probe_timeout = min(max(1, configured_probe_ms), min(limits)) / 1000.0
+        affinity = str(input.request_id) if input is not None else None
         metadata = await self._get_vit_metadata(
             address,
             MultimodalHashRequestPB(keys=unique_keys),
             probe_timeout,
             headers=input.headers if input is not None else None,
             fallback_on_unimplemented=input is not None,
+            affinity=affinity,
         )
         if metadata is _HASH_RPC_UNSUPPORTED:
             route_logger.info(
@@ -642,6 +644,7 @@ class MasterClient:
             required=True,
             headers=input.headers,
             fallback_on_unimplemented=True,
+            affinity=affinity,
         )
         if filled is _HASH_RPC_UNSUPPORTED:
             return None
@@ -683,14 +686,18 @@ class MasterClient:
         required=False,
         headers=None,
         fallback_on_unimplemented=False,
+        affinity=None,
     ):
         started = time.monotonic()
         try:
             channel = await self._vit_channels.get(f"{address.ip}:{address.grpc_port}")
+            metadata = dashscope_greennet_metadata(headers)
+            if affinity is not None:
+                metadata = [*metadata, ("x-rtp-vit-hash-affinity", affinity)]
             response = await MultimodalRpcServiceStub(channel).GetMultimodalHashes(
                 request,
                 timeout=timeout_sec,
-                metadata=dashscope_greennet_metadata(headers),
+                metadata=metadata,
             )
             return metadata_from_proto(response)
         except grpc.RpcError as error:

@@ -542,7 +542,7 @@ def _start_vit_server_impl(
                     py_env_configs,
                     internal_grpc_port,  # grpc_port
                     internal_http_port,  # http_port
-                    True,  # is_proxy_mode (proxy 模式下的 worker 进程)
+                    not cpp_proxy,  # Native proxy targets independent cache owners.
                     worker_rdma_port,
                 ),
                 kwargs={
