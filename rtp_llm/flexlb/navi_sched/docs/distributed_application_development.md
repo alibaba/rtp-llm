@@ -90,6 +90,13 @@ REGISTER_RESOURCE(SharedClientR);
 - 共享可变状态明确由哪个锁、原子操作或快照机制保护；`shared_ptr` 只管理对象存活，不保证内容线程安全。
 - 锁内只做必要的状态变更，不跨网络、外部回调或长计算持锁。
 
+### 新增 Resource 或 Kernel 的检查
+
+- **Resource**：按共享范围和生命周期选择 stage。检查 `def()` 的资源 ID、stage 和 `REGISTER_RESOURCE`。对于 `ExternalResource`，构造时传入正确的 ID 和 stage，并在依赖它的角色初始化或图运行前，把实例加入对应的 `ResourceMap`。核对消费者的依赖声明能解析到同一实例。
+- **Kernel**：核对 `REGISTER_KERNEL`、`def()` 的名字、建图时使用的名字和执行角色的 Kernel 允许列表。检查子图在哪个 biz 执行，以及该 biz 能否提供所有依赖 Resource 所需的 stage。确认注册所在的编译单元进入实际运行的库。
+- **图属性**：逐项核对 builder 写入方式与 Kernel 的读取类型。当前 Navi 的 `.integerAttr()` 对应 `NAVI_JSONIZE` 的 `int64_t` 接收变量。即使属性值为正，直接读入 `uint64_t` 也会在创建节点时报错。需要无符号值时，先用 `int64_t` 接收，检查范围后再转换。
+- **运行验证**：用实际构建产物初始化目标角色并运行包含新节点的最小图，至少验证一次有效输入和预期结果。常驻图还要验证结束或断连后能够释放资源。
+
 ## 4. Kernel 的定义与执行
 
 ### 4.1 定义节点和端口
