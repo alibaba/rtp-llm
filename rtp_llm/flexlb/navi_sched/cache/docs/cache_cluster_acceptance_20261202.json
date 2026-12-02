@@ -1,7 +1,7 @@
 {
   "schema": "navisched-cache-cluster-acceptance/v2",
   "status": "IN_PROGRESS",
-  "updated_at_unix": 1796238931,
+  "updated_at_unix": 1796239946,
   "requirements": {
     "site": "na61",
     "same_site_as_h3": true,
@@ -6007,7 +6007,7 @@
       },
       "new_node_budget_gib": 115.0,
       "new_endpoint_direct_rss_verified": false,
-      "old_final_cause": "not provided by platform event list",
+      "old_final_cause": "Platform requested container stop; the cache server exited normally with code 0. The trigger for deleting the pod was not stated.",
       "old_pod_gauge_at_deletion": {
         "points": 32,
         "after_delete_points": 2,
@@ -6051,6 +6051,124 @@
       "registered_gpu_raylets": 353,
       "requested_gpu_workers": 1500,
       "cache_serving": 10
+    },
+    "storage_process_exit": {
+      "pod_deletion_utc": "2026-12-02T18:55:21Z",
+      "platform_stop_requested": "2026-12-03T02:55:31+08:00",
+      "server_exit_code": 0,
+      "platform_exit_observation": "2026-12-03T02:55:47+08:00",
+      "platform_reason_for_deleting_pod": "not exposed in termination-window events"
+    }
+  },
+  "isolated_full_budget_and_live_load_follow_up": {
+    "isolated_full_budget": {
+      "source_wheel_sha256": "396c88d0c409d3b573b3fa5353367ad8756c08d022b0a17b9d82953c80312539",
+      "cpu_affinity_count": 16,
+      "isolated_servers": 1,
+      "isolated_clients_writing": 4,
+      "server_spec_input_gib": 120,
+      "store_budget_gib": 115,
+      "configured_execution_reserve_gib": 5,
+      "chunk_mib": 1,
+      "logical_key_mib": 16,
+      "replicas_in_fixture": 1,
+      "physical_payload_offered_gib": 140,
+      "explicit_delete_gib": 20,
+      "after_80_gib_writes": {
+        "advertised_charge_gib": 80.086,
+        "rss_gib": 80.633,
+        "peak_rss_gib": 80.648
+      },
+      "after_deleting_20_gib": {
+        "advertised_charge_gib": 60.065,
+        "rss_gib": 80.634,
+        "peak_rss_gib": 80.648
+      },
+      "at_end": {
+        "advertised_charge_gib": 114.999,
+        "rss_gib": 116.114,
+        "peak_rss_gib": 116.118
+      },
+      "end_spec_minus_observed_peak_gib": 3.882,
+      "deleted_keys_cold_miss": 1280,
+      "verified_newest_full_keys": 8,
+      "duration_s": 280.8,
+      "server_closed_cleanly": true,
+      "scope": "Dev host, shipped CPU server release wheel, real Navi quota/append/delete/get paths. The server received the production sizing inputs in an isolated runtime. There was no kernel 120-GiB cgroup limit. RSS is a process measurement. Available capacity was sampled after a server LIST response. The test did not put artificial pressure on the online fleet."
+    },
+    "live_ten_node_observation": {
+      "as_of_epoch": 1796239700,
+      "aligned_20s_buckets": 92,
+      "first_and_last_epochs": [
+        1796237880,
+        1796239700
+      ],
+      "ten_nodes": 10,
+      "pod_peak_gib": 94.067,
+      "cache_charge_at_pod_peak_gib": 70.147,
+      "actual_spec_headroom_at_pod_peak_gib": 25.933,
+      "pod_peak_epoch": 1796238080,
+      "max_aggregate_cache_gib": 685.231,
+      "latest_aggregate_cache_gib": 545.891,
+      "latest_pod_gib_min_max": [
+        68.224,
+        92.048
+      ],
+      "latest_max_charge_gib": 55.118
+    },
+    "confirmed_worker_departures": {
+      "exited_worker_pods_sampled": 25,
+      "platform_causes": {
+        "gpu_controller_eviction": 9,
+        "deletion_only": 1,
+        "scheduler_preemption": 15
+      },
+      "first_dataset_retry": {
+        "platform_observed_gpu_controller_eviction": true,
+        "eviction_event_epoch_s": 1796234506,
+        "pod_deletion_epoch_s": 1796234507,
+        "ray_node_exit_before_dataset_end_ms": 342,
+        "dataset_end_epoch_ms": 1796234507998,
+        "event_granularity": "Platform events have second resolution. The Ray driver error and the actor death context identify the same Ray node. The physical worker pod matches its address, application and deletion time."
+      }
+    },
+    "recent_verified_deliveries": {
+      "sample_window_epoch": [
+        1796238779,
+        1796239679
+      ],
+      "verified": {
+        "checkpoint_writer": {
+          "marker_modified_epoch": 1796239676,
+          "video_bytes": 7444913,
+          "full_sha256_matches_marker_receipt_and_winning_video": true,
+          "matching_handoff": true,
+          "checkpoint": {
+            "total_steps": 4,
+            "executed_steps": 4,
+            "restored_steps": 0,
+            "bytes_written": 112642464,
+            "read_seconds": 17.7484,
+            "resumed": true
+          }
+        },
+        "checkpoint_resume": {
+          "marker_modified_epoch": 1796239665,
+          "video_bytes": 8159317,
+          "full_sha256_matches_marker_receipt_and_winning_video": true,
+          "matching_handoff": true,
+          "checkpoint": {
+            "total_steps": 4,
+            "executed_steps": 3,
+            "restored_steps": 1,
+            "bytes_written": 78965711,
+            "read_seconds": 17.7462,
+            "resumed": true
+          }
+        }
+      },
+      "cold_list_all_nodes": 20,
+      "remaining_replica_records": 0
     }
   }
 }
