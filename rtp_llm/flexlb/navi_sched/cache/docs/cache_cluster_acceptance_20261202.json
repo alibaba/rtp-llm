@@ -5419,6 +5419,33 @@
       "peak_observed_registered_gpu_workers": 553,
       "cache_nodes_ready": 10,
       "requested_workers": 1500
+    },
+    "subscription_by_origin": {
+      "image_client_site_packages": "deployed CPython 3.12 package extracted from digest-verified OCI layer",
+      "rpc_budget_ms": 5000,
+      "empty_snapshot_wait_ms": 15000,
+      "domain_label_contains_legacy_site": true,
+      "independent_na61_cold_client": {
+        "live_gig_endpoints_match_current_whale_pods": true,
+        "nodes": 10,
+        "all_node_list_ms": [
+          2.22,
+          0.86,
+          0.62
+        ],
+        "init_ms": 865.8
+      },
+      "dev_host": {
+        "origin_dns_suffix": "cm10",
+        "observed_empty_snapshot_wall_s": 15.109,
+        "registry_error": -30002,
+        "nodes": 0,
+        "direct_configured_bootstrap_http": 400,
+        "bootstrap_response_contains_no_hosts": true,
+        "bootstrap_response_ms": 93.3,
+        "write_trials_started": 0
+      },
+      "scope": "The same SDK configuration can return an empty registry on a development host. Network placement and permissions differ from production workers. A fast HTTP 400 cannot be fixed by extending the application data deadline."
     }
   }
 }
