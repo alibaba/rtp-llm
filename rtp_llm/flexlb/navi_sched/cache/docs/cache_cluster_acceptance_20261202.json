@@ -1,7 +1,7 @@
 {
   "schema": "navisched-cache-cluster-acceptance/v2",
   "status": "IN_PROGRESS",
-  "updated_at_unix": 1796204574,
+  "updated_at_unix": 1796207428,
   "requirements": {
     "site": "na61",
     "same_site_as_h3": true,
@@ -3169,7 +3169,7 @@
         }
       }
     },
-    "server_image_published": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:ec1f7a837ae3777cca2f4cdb8f1242dcec966ed0aa0843e7cf58dd6066a16be2",
+    "server_image_published": "hub.docker.alibaba-inc.com/isearch/navi_sched_cache@sha256:b844caffeb81a6349bc43cb8a82923dfb7f583e2b9fe979b70508641be2cd060",
     "server_ready_nodes_observed": 10,
     "client_verified_reads": "Every nonempty validated prefix, not first read/restart only",
     "read_metrics_validation": {
@@ -3334,14 +3334,158 @@
       "wheel_sha256": "396c88d0c409d3b573b3fa5353367ad8756c08d022b0a17b9d82953c80312539",
       "idle_qps_seeded_with_zero": true,
       "telemetry_failure_preserves_io": true
-    }
+    },
+    "server_container_image_ids_verified": 10,
+    "server_dadi_run": 96877537,
+    "client_host_selector_single_multi_all_and_negative_verified": true
   },
   "current_h3_final_image_conversion": {
-    "pipeline_run": 96842158,
+    "role": "metrics worker before first-snapshot fix",
+    "image_center_id": 2100,
+    "pipeline_run": 96892049,
     "pipeline_status": "SUCCESS",
-    "input_image": "hub.docker.alibaba-inc.com/aone-base/aios-docker-hub-online_52616:h3_navicache_cpu10_20261202_20261202145409",
-    "output_image": "hub.docker.alibaba-inc.com/aone-base/aios-docker-hub-online_52616:h3_navicache_cpu10_20261202_20261202145409_accelerated",
-    "manifest_verification": "PENDING: personal registry pull is UNAUTHORIZED",
+    "output_reference_verified_in_job_summary": true,
     "running_job_image_reference_updated": false
+  },
+  "subscription_timeout_investigation": {
+    "business_window": {
+      "start_utc": "2026-12-02 09:48:00",
+      "end_utc_exclusive": "2026-12-02 09:58:00",
+      "job": 6255595,
+      "counts": {
+        "completed_cleanup_deferred": {
+          "observed_lines": 26,
+          "details": {
+            "error_type=CheckpointStorageError": 26
+          },
+          "sites": {},
+          "distinct_cases": 0,
+          "bootstrap_timeout": 0,
+          "lines_without_timestamp": 0
+        },
+        "completed_cleanup objects=": {
+          "observed_lines": 0,
+          "details": {},
+          "sites": {},
+          "distinct_cases": 0,
+          "bootstrap_timeout": 0,
+          "lines_without_timestamp": 0
+        },
+        "saved step=": {
+          "observed_lines": 105,
+          "details": {
+            "0/4": 22,
+            "1/4": 21,
+            "4/4": 18,
+            "2/4": 21,
+            "3/4": 23
+          },
+          "sites": {},
+          "distinct_cases": 0,
+          "bootstrap_timeout": 0,
+          "lines_without_timestamp": 0
+        },
+        "probe_unavailable": {
+          "observed_lines": 117,
+          "details": {
+            "no_vipserver_and_empty_gig": 117
+          },
+          "sites": {
+            "asi_bj_ai_infra_egs_01": 19,
+            "asi_bj_ai_infra_egs_02": 68,
+            "asi_zjk_hhpai_na61_05": 21,
+            "asi_zjk_hhpai_na175_05": 2,
+            "asi_wlcb_ai-infra_egs_01": 7
+          },
+          "distinct_cases": 117,
+          "bootstrap_timeout": 59,
+          "lines_without_timestamp": 0
+        },
+        "queue_full": {
+          "observed_lines": 0,
+          "details": {},
+          "sites": {},
+          "distinct_cases": 0,
+          "bootstrap_timeout": 0,
+          "lines_without_timestamp": 0
+        }
+      }
+    },
+    "process": "H3 2098 and cache 10-node NA61 deployment",
+    "current_rpc_timeout_ms": 5000,
+    "get_metadata_budget_ms_approx": 1667,
+    "gig_vip_query_timeout_ms": 10000,
+    "gig_default_update_period_ms": 2000,
+    "vipserver_bootstrap_curl_connect_and_total_timeout_seconds": 1,
+    "sdk_bootstrap_refresh_after_success_minutes": 5,
+    "sdk_update_timer_ms": 5000,
+    "empty_snapshot_diagnostic_vip_query_timeout_ms": 1000,
+    "navi_stream_reconnect_delay_ms": 250,
+    "healthy_control": {
+      "initialization_ms": 1785.64,
+      "initial_nodes": 10,
+      "reads": [
+        {
+          "outcome": "miss",
+          "elapsed_ms": 3.91
+        },
+        {
+          "outcome": "miss",
+          "elapsed_ms": 0.96
+        },
+        {
+          "outcome": "miss",
+          "elapsed_ms": 0.9
+        }
+      ],
+      "registry": {
+        "gig_nodes": 10,
+        "registry_error": 0,
+        "registry_nodes": 10,
+        "registry_ok": 1,
+        "registry_valid": 10
+      }
+    },
+    "delayed_bootstrap_linux_fixture": {
+      "initial_outage_s": 10,
+      "old_first_call": {
+        "since_start_s": 1.026,
+        "ok": false,
+        "elapsed_ms": 0.52,
+        "diagnostics": {
+          "gig_nodes": 0,
+          "registry_error": -30002,
+          "registry_nodes": 0,
+          "registry_ok": 0,
+          "registry_valid": 0,
+          "registry_log_curl_error": 28
+        }
+      },
+      "old_elapsed_from_start_to_first_success_s": 13.032,
+      "corrected_first_call": {
+        "since_start_s": 1.028,
+        "ok": true,
+        "elapsed_ms": 12001.18,
+        "diagnostics": {}
+      },
+      "discovery_timeout_ms": 15000,
+      "native_vip_test_count": 3,
+      "source_commit": "58484360",
+      "status": "VERIFIED_IN_ISOLATION"
+    },
+    "production_discovery_after_recheck": {
+      "diagnostic_job": 6256705,
+      "old_image": 2098,
+      "delay_seconds": 30,
+      "stage": "probe",
+      "registry_error": -30002,
+      "gig_nodes": 0
+    },
+    "client_image_2101": "BUILD_SUBMITTED",
+    "business_job_on_new_client": false,
+    "persistent_bootstrap_failure_resolution": "PENDING",
+    "janitor_gc_grace_s": 30,
+    "janitor_retries_failed_work_item": false,
+    "per_failed_business_delete_stage": "UNAVAILABLE_IN_2098_LOG"
   }
 }
