@@ -5390,9 +5390,9 @@ TEST_F(MtpExecutorTest, testDSparkFakeDecodeStartsWithoutProposalState) {
 }
 
 TEST_F(MtpExecutorTest, testDSparkPackedFakeTargetAndCommitKeepRowsAndSeededRealKeepsBoundedRows) {
-    constexpr int64_t gamma = 3, vocab = 4, aux_width = 6;
-    for (const auto& scenario :
-         std::vector<std::pair<bool, int64_t>>{{true, 0}, {true, 1}, {true, gamma}, {false, 1}}) {
+    constexpr int64_t gamma = 5, vocab = 4, aux_width = 6;
+    for (const auto& scenario : std::vector<std::pair<bool, int64_t>>{
+             {true, 0}, {true, 1}, {true, 3}, {true, gamma}, {false, 1}, {false, 3}}) {
         const bool    fake   = scenario.first;
         const int64_t budget = scenario.second;
         SCOPED_TRACE(::testing::Message() << "fake=" << fake << " budget=" << budget);
@@ -5441,7 +5441,8 @@ TEST_F(MtpExecutorTest, testDSparkPackedFakeTargetAndCommitKeepRowsAndSeededReal
         const int32_t prefix                = fake ? 1 : 2;
 
         GptModelInputs proposal_input;
-        proposal_input.combo_tokens      = torch::tensor({anchor, 0, 0}, i32);
+        proposal_input.combo_tokens      = torch::zeros({gamma}, i32);
+        proposal_input.combo_tokens[0]   = anchor;
         proposal_input.input_lengths     = torch::tensor({gamma}, i32);
         proposal_input.prefix_lengths    = torch::tensor({prefix}, i32);
         proposal_input.lm_output_indexes = torch::arange(gamma, i32);
@@ -5451,7 +5452,9 @@ TEST_F(MtpExecutorTest, testDSparkPackedFakeTargetAndCommitKeepRowsAndSeededReal
         components.fake_draft_model->setInputs({proposal_input});
         components.fake_draft_model->setOutputs({proposal_output});
 
-        std::vector<int32_t> target_tokens(rows, 1);
+        // Proposal logits select ID 1 at every step. Both target and feature
+        // commit consume zero IDs on idle rounds and the sampled IDs on real rounds.
+        std::vector<int32_t> target_tokens(rows, fake ? 0 : 1);
         target_tokens[0] = anchor;
         GptModelInputs target_input;
         target_input.combo_tokens      = torch::tensor(target_tokens, i32);
@@ -5495,10 +5498,11 @@ TEST_F(MtpExecutorTest, testDSparkPackedFakeTargetAndCommitKeepRowsAndSeededReal
             sampled.all_probs.select(1, 3).fill_(1);
             components.fake_sampler->setOutputs({sampled});
             spec::SpeculativeSamplerOutput accepted;
-            accepted.accept_len_cpu    = torch::tensor({1}, torch::kInt32);
-            accepted.accept_len        = accepted.accept_len_cpu.to(torch::kCUDA);
-            accepted.accept_tokens_cpu = torch::tensor({{3, 0, 0, 0}}, torch::kInt32);
-            accepted.accept_tokens     = accepted.accept_tokens_cpu.to(torch::kCUDA);
+            accepted.accept_len_cpu          = torch::tensor({1}, torch::kInt32);
+            accepted.accept_len              = accepted.accept_len_cpu.to(torch::kCUDA);
+            accepted.accept_tokens_cpu       = torch::zeros({1, gamma + 1}, torch::kInt32);
+            accepted.accept_tokens_cpu[0][0] = 3;
+            accepted.accept_tokens           = accepted.accept_tokens_cpu.to(torch::kCUDA);
             components.fake_speculative_sampler->setOutputs({accepted});
         }
         auto* target_model = components.fake_target_model.get();
@@ -5551,7 +5555,8 @@ TEST_F(MtpExecutorTest, testDSparkPackedFakeBudgetRequiresPureFakeDecodeAndIgnor
         {"uniform_not_confidence_ranked", 1, true, true, true, RoleType::DECODE, "bounded", true},
         {"full_width", gamma, true, true, true, RoleType::DECODE, "bounded", false},
         {"unconfigured", -1, true, true, true, RoleType::DECODE, "bounded", false},
-        {"mixed_real_fake", 1, true, false, true, RoleType::DECODE, "bounded", false},
+        {"fake_then_real", 1, true, false, true, RoleType::DECODE, "bounded", false},
+        {"real_then_fake", 1, false, true, true, RoleType::DECODE, "bounded", false},
         {"dense", 1, true, true, false, RoleType::DECODE, "bounded", false},
         {"fusion", 1, true, true, true, RoleType::PDFUSION, "bounded", false},
         {"off", 1, true, true, true, RoleType::DECODE, "off", false},
@@ -5604,7 +5609,8 @@ TEST_F(MtpExecutorTest, testDSparkPackedFakeBudgetRequiresPureFakeDecodeAndIgnor
         SamplerOutput draft;
         int64_t       forward_us = 0;
         executor.runDSparkProposal(input, groups, round, draft, forward_us);
-        EXPECT_TRUE(draft.token_ids.eq(1).all().item<bool>());
+        const bool pure_fake = scenario.first_fake && scenario.second_fake;
+        checkTensorEqual(draft.token_ids, torch::full({batch, gamma}, pure_fake ? 0 : 1, i32));
         ASSERT_EQ(draft.valid_draft_lengths.defined(), scenario.expect_lengths);
         if (scenario.expect_lengths) {
             EXPECT_TRUE(draft.valid_draft_lengths.is_cuda());
