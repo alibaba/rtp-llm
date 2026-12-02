@@ -96,6 +96,7 @@ public:
     virtual void blockBatchCopy(const std::vector<BlockIdPair>& copy_mapping);
     virtual void blockBatchCopy(const BlockIdPair* copy_mapping_begin, const BlockIdPair* copy_mapping_end);
     virtual void blockBatchCopy(const torch::Tensor& copy_mapping);
+    void         copyCheckpointHistory(const torch::Tensor& copy_mapping, const std::vector<std::string>& group_tags);
     virtual void blockBatchCopyByGroup(const std::vector<TaggedBlockIdPair>& copy_mapping);
 
     // Payload rows index group_tags, never the coordinator's private group order.
@@ -291,6 +292,10 @@ protected:
     std::unique_ptr<GpuBlockCopy> gpu_block_copy_;
 
 private:
+    void   copyBlocksByGroup(const std::vector<TaggedBlockIdPair>& mappings, bool require_complete);
+    void   copyBlocksForForward(const torch::Tensor&            mappings,
+                                const std::vector<std::string>& group_tags,
+                                bool                            require_complete);
     size_t groupIdForTag(std::string_view tag) const;
 };
 

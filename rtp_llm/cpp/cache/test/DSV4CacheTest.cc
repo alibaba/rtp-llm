@@ -17,6 +17,8 @@
 #include "rtp_llm/cpp/cache/LinearKVCacheSpec.h"
 #include "rtp_llm/cpp/cache/OpaqueKVCacheSpec.h"
 #include "rtp_llm/cpp/cache/KVCacheSpecDesc.h"
+#include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
+#include "rtp_llm/cpp/normal_engine/PrefillCheckpoints.h"
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
 #include "rtp_llm/cpp/cache/test/BlockTreeCacheAllocatorTestHelper.h"
 #include "rtp_llm/cpp/cache/test/BlockPoolTestHelper.h"
@@ -2951,6 +2953,127 @@ TEST_F(DSV4AllocatorTest, FlashMallocAndFree) {
 // ============================================================
 // Prefix cache: insertIntoCache skips HCA_STATE but keeps other groups reusable.
 // ============================================================
+
+TEST_F(DSV4AllocatorTest, CanceledPrefillReleasesPrivatePagesForEveryGroup) {
+    auto          config = makeDSV4AllocatorConfig();
+    KVCacheConfig options;
+    options.reuse_cache                       = true;
+    options.enable_prefill_partial_tail_reuse = true;
+    PDSepConfig pd;
+    pd.role_type = RoleType::PREFILL;
+    auto manager = std::make_shared<KVCacheManager>(
+        config, false, nullptr, options, ParallelismConfig{}, RuntimeConfig{}, SpeculativeExecutionConfig{}, pd);
+    ASSERT_TRUE(manager->init());
+    ResourceContext context;
+    context.role_type      = RoleType::PREFILL;
+    context.reuse_cache    = true;
+    context.cache_manager  = manager;
+    auto input             = std::make_shared<GenerateInput>();
+    input->input_ids       = torch::arange(17, torch::kInt32);
+    input->generate_config = std::make_shared<GenerateConfig>();
+    ModelConfig model;
+    model.attn_config.tokens_per_block = config.seq_size_per_block;
+    model.max_seq_len                  = 2048;
+    auto stream = std::make_shared<NormalGenerateStream>(input, model, RuntimeConfig{}, context, nullptr);
+    stream->generate_status_->status = StreamState::RUNNING;
+    const auto groups                = manager->coordinator_manager_->cacheGroups();
+    auto       inventories           = [&] {
+        std::vector<size_t> free;
+        for (const auto& group : groups)
+            free.push_back(group->freeBlocksNum());
+        return free;
+    };
+    const auto before_request = inventories();
+    auto&      resource       = stream->streamCacheResource();
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    const auto                before_writer = inventories();
+    std::vector<BlockIdxType> private_ids;
+    {
+        const auto round = preparePrefillCheckpoints(StreamGroups({stream}), [] { return true; });
+        ASSERT_FALSE(stream->hasPendingAsyncBookkeeping());
+        ASSERT_EQ(round.size(), 1u);
+        ASSERT_EQ(resource.roundPrefillCheckpoints().size(), 1u);
+        const auto& checkpoint = *resource.roundPrefillCheckpoints().front();
+        ASSERT_EQ(checkpoint.endpoint, 17u);
+        ASSERT_EQ(checkpoint.pages.size(), groups.size());
+        for (size_t i = 0; i < groups.size(); ++i) {
+            const auto& page = checkpoint.pages[i];
+            ASSERT_EQ(page.tag, groups[i]->tag());
+            ASSERT_EQ(groups[i]->freeBlocksNum() + 1, before_writer[i]);
+            private_ids.push_back(page.id);
+            EXPECT_EQ(groups[i]->blockPool()->refCount(page.id), 1u);
+        }
+        const auto& tag = checkpoint.pages.front().tag;
+        auto buffer     = manager->convertIndexToBuffer(config.layerIdsForGroup(tag).front(), tag, private_ids.front());
+        ASSERT_FALSE(buffer.empty());
+        ASSERT_NE(buffer.front().addr, nullptr);
+        const auto device = buffer.front().is_cuda ? torch::Device(torch::kCUDA, buffer.front().device_index) :
+                                                     torch::Device(torch::kCPU);
+        auto       bytes =
+            torch::from_blob(buffer.front().addr, {1}, torch::TensorOptions().dtype(torch::kUInt8).device(device));
+        bytes.fill_(23);
+        cudaSyncAndCheck();
+        stream->reportError(ErrorCode::CANCELLED, "canceled while prefill was in flight");
+        completePrefillCheckpoints(round);
+    }
+    EXPECT_FALSE(stream->hasPendingAsyncBookkeeping());
+    // A canceled round stays private until the ordinary scheduler release.
+    EXPECT_EQ(resource.roundPrefillCheckpoints().size(), 1u);
+    EXPECT_TRUE(manager->blockTreeCache()->tree()->root()->children.empty());
+    stream->releaseResource();
+    EXPECT_TRUE(resource.roundPrefillCheckpoints().empty());
+    EXPECT_EQ(inventories(), before_request);
+    for (size_t i = 0; i < groups.size(); ++i) {
+        EXPECT_FALSE(groups[i]->blockPool()->isAllocated(private_ids[i]));
+    }
+    EXPECT_TRUE(manager->blockTreeCache()->tree()->root()->children.empty());
+}
+
+TEST_F(DSV4AllocatorTest, ExactDeviceCheckpointOwnsEveryGroupUntilReclaimed) {
+    auto config    = makeDSV4AllocatorConfig();
+    auto allocator = std::make_shared<TestDSV4HybridTypeAllocator>(config, AllocationType::DEVICE);
+    ASSERT_TRUE(allocator->init());
+    auto       cache           = allocator->blockTreeCacheOwner();
+    const auto make_checkpoint = [&] {
+        auto checkpoint         = std::make_shared<PrefillDeviceCheckpoint>();
+        checkpoint->key         = 47;
+        checkpoint->endpoint    = 2;
+        checkpoint->edge_tokens = {11, 19};
+        for (auto& group : allocator->cacheGroups()) {
+            auto block = group->blockPool()->malloc();
+            if (!block)
+                return std::shared_ptr<PrefillDeviceCheckpoint>{};
+            checkpoint->pages.emplace_back(group->tag(), *block, group->blockPool());
+        }
+        return checkpoint;
+    };
+    std::vector<size_t> free;
+    for (const auto& group : allocator->cacheGroups())
+        free.push_back(group->freeBlocksNum());
+    auto abandoned = make_checkpoint();
+    ASSERT_TRUE(abandoned);
+    abandoned.reset();
+    for (size_t i = 0; i < free.size(); ++i)
+        EXPECT_EQ(allocator->cacheGroups()[i]->freeBlocksNum(), free[i]);
+    auto success = make_checkpoint();
+    ASSERT_TRUE(success);
+    ASSERT_EQ(success->pages.size(), config.groupTags().size());
+    auto incomplete = make_checkpoint();
+    ASSERT_TRUE(incomplete);
+    incomplete->pages.pop_back();
+    EXPECT_FALSE(cache->publishPrefillCheckpoint(std::move(incomplete), config.groupTags()));
+    EXPECT_TRUE(cache->tree()->root()->children.empty());
+    ASSERT_TRUE(cache->publishPrefillCheckpoint(std::move(success), config.groupTags()));
+    const auto* leaf = cache->tree()->root()->children.at(47);
+    ASSERT_TRUE(leaf->prefill_checkpoint);
+    EXPECT_EQ(leaf->prefill_checkpoint->pages.size(), config.groupTags().size());
+    EXPECT_EQ(cache->match({47}).matched_device_blocks, 0u);
+    EXPECT_TRUE(cache->getKeySnapshot().keys.empty());
+    EXPECT_EQ(cache->evictForGroup("hca_state", 1), 1);
+    EXPECT_TRUE(cache->tree()->root()->children.empty());
+    for (size_t i = 0; i < free.size(); ++i)
+        EXPECT_EQ(allocator->cacheGroups()[i]->freeBlocksNum(), free[i]);
+}
 
 TEST_F(DSV4AllocatorTest, InsertIntoCacheAllGroups) {
     auto config    = makeDSV4AllocatorConfig();

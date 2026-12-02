@@ -12,6 +12,26 @@
 
 namespace rtp_llm {
 
+PrefillDeviceCheckpoint::Page::Page(std::string tag, BlockIdxType id, std::shared_ptr<DeviceBlockPool> pool):
+    tag(std::move(tag)), id(id), pool(std::move(pool)) {
+    this->pool->incRef(id);
+}
+
+PrefillDeviceCheckpoint::Page::~Page() {
+    if (!pool)
+        return;
+    if (in_tree)
+        pool->decTreeRef(id, BlockTreeRefType::CACHE);
+    else
+        pool->decRef(id);
+}
+
+void PrefillDeviceCheckpoint::Page::promote() {
+    pool->incTreeRef(id, BlockTreeRefType::CACHE);
+    pool->decRef(id);
+    in_tree = true;
+}
+
 BlockTree::BlockTree(std::vector<GroupSetPtr> group_sets): group_sets_(std::move(group_sets)) {
     for (size_t group_set_id = 0; group_set_id < group_sets_.size(); ++group_set_id) {
         const auto& group_tags = group_sets_[group_set_id]->groupTags();
@@ -105,6 +125,54 @@ TreeNode* BlockTree::createNode(CacheKeyType key, TreeNode* parent) {
     return raw;
 }
 
+bool BlockTree::insertPrefillCheckpoint(std::shared_ptr<PrefillDeviceCheckpoint> checkpoint) {
+    if (!checkpoint || checkpoint->pages.empty() || checkpoint->edge_tokens.empty()) {
+        return false;
+    }
+    TreeNode* parent = root_.get();
+    for (const auto key : checkpoint->canonical_path) {
+        const auto it = parent->children.find(key);
+        if (it == parent->children.end() || it->second->prefill_checkpoint) {
+            return false;
+        }
+        parent = it->second;
+    }
+    if (pending_node_pool_.count(checkpoint->key)) {
+        return false;
+    }
+    const auto existing = parent->children.find(checkpoint->key);
+    if (existing != parent->children.end()) {
+        return existing->second->prefill_checkpoint && existing->second->token_ids == checkpoint->edge_tokens;
+    }
+    if (checkpoint->endpoint == 0 || checkpoint->edge_tokens.size() > checkpoint->endpoint)
+        return false;
+    for (auto& page : checkpoint->pages)
+        page.promote();
+    auto* node = createNode(checkpoint->key, parent);
+    parent->children.emplace(checkpoint->key, node);
+    node->token_ids          = checkpoint->edge_tokens;
+    node->prefill_checkpoint = std::move(checkpoint);
+    prefill_checkpoints_.push_back(node);
+    return true;
+}
+
+size_t BlockTree::reclaimPrefillCheckpoints(std::string_view tag, size_t count) {
+    size_t released = 0;
+    for (auto it = prefill_checkpoints_.begin(); released < count && it != prefill_checkpoints_.end();) {
+        auto*       node  = *it;
+        const auto& pages = node->prefill_checkpoint->pages;
+        if (std::none_of(pages.begin(), pages.end(), [tag](const auto& page) { return page.tag == tag; })) {
+            ++it;
+            continue;
+        }
+        node->prefill_checkpoint.reset();
+        it = prefill_checkpoints_.erase(it);
+        removeNodeAndEmptyAncestors(node);
+        ++released;
+    }
+    return released;
+}
+
 std::vector<TreeNode*> BlockTree::findNode(const CacheKeysType& cache_keys) const {
     std::vector<TreeNode*> path;
     TreeNode*              current = root_.get();
@@ -115,6 +183,9 @@ std::vector<TreeNode*> BlockTree::findNode(const CacheKeysType& cache_keys) cons
             break;
         }
         TreeNode* child = it->second;
+        if (child->prefill_checkpoint) {
+            break;
+        }
         for (const GroupSetResource& resource : child->group_set_resources) {
             if (resource.transfer_state == GroupSetTransferState::IDLE) {
                 RTP_LLM_CHECK_WITH_INFO(resource.isValidSteadyState(),
@@ -130,7 +201,15 @@ std::vector<TreeNode*> BlockTree::findNode(const CacheKeysType& cache_keys) cons
 }
 
 CacheKeysType BlockTree::cacheKeys() const {
-    return cache_keys_;
+    if (prefill_checkpoints_.empty())
+        return cache_keys_;
+    CacheKeysType keys;
+    keys.reserve(cache_keys_.size() - prefill_checkpoints_.size());
+    for (const auto& node : node_pool_) {
+        if (!node->prefill_checkpoint)
+            keys.push_back(node->cache_key);
+    }
+    return keys;
 }
 
 PrefixMatchProbe BlockTree::probePrefix(const CacheKeysType&    canonical_keys,
@@ -280,6 +359,10 @@ BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&            
         auto         it  = current->children.find(key);
         if (it != current->children.end()) {
             TreeNode* child = it->second;
+            if (child->prefill_checkpoint) {
+                result.hard_stop = true;
+                break;
+            }
             if (is_resident
                 && std::any_of(child->group_set_resources.begin(),
                                child->group_set_resources.end(),
@@ -406,7 +489,8 @@ void BlockTree::referenceNodeForNonOwnerTransfer(TreeNode* node) {
 }
 
 bool BlockTree::isRemovable(TreeNode* node) const {
-    return node != nullptr && node != root_.get() && !node->is_resident && node->children.empty()
+    return node != nullptr && node != root_.get() && !node->is_resident && !node->prefill_checkpoint
+           && node->children.empty()
            && std::all_of(node->group_set_resources.begin(),
                           node->group_set_resources.end(),
                           [](const GroupSetResource& resource) { return resource.is_removable(); });

@@ -5,6 +5,12 @@
 
 namespace rtp_llm {
 
+CacheKeyType cacheKeyAtEndpoint(const CompleteTokenIds& request,
+                                const std::vector<int>& original_tokens,
+                                const CacheKeysType&    base_keys,
+                                size_t                  endpoint,
+                                size_t                  base,
+                                int64_t                 initial_hash);
 // Rebuild a stored edge with the request's original prefix seed and multimodal identities.
 bool matchesSourceCacheKey(const CompleteTokenIds& request,
                            const CacheKeysType&    base_keys,

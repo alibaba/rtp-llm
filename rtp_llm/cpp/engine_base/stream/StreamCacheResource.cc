@@ -45,8 +45,36 @@ std::shared_ptr<const CacheTopology> warmupCacheTopology() {
 
 }  // namespace
 
+void StreamCacheResource::preparePrefillCheckpoints(size_t executed_end) {
+    if (!hasPrefillCheckpoints() || stream_->currentBatchSize() != 1) {
+        return;
+    }
+    const size_t prefix = stream_->prefixLength();
+    for (auto point : prefill_endpoint_candidates_->token_ends) {
+        if (point <= prefix || point > executed_end) {
+            continue;
+        }
+        auto checkpoint = resource_context_.cache_manager->preparePrefillCheckpoint(
+            *prefill_endpoint_candidates_, *stream_->completeTokenIdsPtr(), *batch_kv_cache_resource_, prefix, point);
+        if (checkpoint) {
+            round_checkpoints_.push_back(std::move(checkpoint));
+        }
+    }
+}
+
+void StreamCacheResource::finishPrefillCheckpoints(size_t executed_end) {
+    for (auto& checkpoint : round_checkpoints_) {
+        RTP_LLM_CHECK(checkpoint->endpoint <= executed_end);
+        checkpoint->history_copies.clear();
+    }
+    completed_checkpoints_.insert(completed_checkpoints_.end(), round_checkpoints_.begin(), round_checkpoints_.end());
+    round_checkpoints_.clear();
+}
+
 void StreamCacheResource::init(int batch_size) {
     prefill_endpoint_candidates_.reset();
+    completed_checkpoints_.clear();
+    round_checkpoints_.clear();
     batch_kv_cache_resource_->resetBatchSize(batch_size);
     // cache manager is null when warmup
     const auto topology = resource_context_.cache_manager ?
@@ -165,8 +193,18 @@ int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
                 if (prefill_endpoint_candidates_) {
                     insert_info.prefix_probe_token_count = prefill_endpoint_candidates_->prefix_probe_token_count;
                 }
+                for (const auto& checkpoint : completed_checkpoints_)
+                    insert_info.prefix_probe_token_count =
+                        std::max(insert_info.prefix_probe_token_count, checkpoint->endpoint);
                 size_t resident_prefix_length = 0;
                 resource_context_.cache_manager->insertIntoCache(insert_info, resident_prefix_length);
+            }
+            if (target_tier == Tier::DEVICE) {
+                for (auto& checkpoint : completed_checkpoints_) {
+                    const auto& manager = resource_context_.cache_manager;
+                    manager->blockTreeCache()->publishPrefillCheckpoint(std::move(checkpoint),
+                                                                        manager->cacheConfig().groupTags());
+                }
             }
             if (dspark_publication && remoteCacheDecodePublicationEnabled()
                 && resource_context_.role_type == RoleType::DECODE
@@ -191,6 +229,8 @@ int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
                 StreamStateToString(stream_->getStatus()).c_str());
         }
 
+        completed_checkpoints_.clear();
+        round_checkpoints_.clear();
         resource_context_.cache_manager->free(free_info);
     }
 

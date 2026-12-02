@@ -1859,6 +1859,17 @@ void CoordinatorCacheManager::blockBatchCopy(const BlockIdPair* begin_ptr, const
 
 void CoordinatorCacheManager::blockBatchCopyForForward(const torch::Tensor&            copy_mapping,
                                                        const std::vector<std::string>& group_tags) {
+    copyBlocksForForward(copy_mapping, group_tags, false);
+}
+
+void CoordinatorCacheManager::copyCheckpointHistory(const torch::Tensor&            copy_mapping,
+                                                    const std::vector<std::string>& group_tags) {
+    copyBlocksForForward(copy_mapping, group_tags, true);
+}
+
+void CoordinatorCacheManager::copyBlocksForForward(const torch::Tensor&            copy_mapping,
+                                                   const std::vector<std::string>& group_tags,
+                                                   bool                            require_complete) {
     RTP_LLM_CHECK_WITH_INFO(copy_mapping.defined() && copy_mapping.device().is_cpu()
                                 && copy_mapping.scalar_type() == torch::kInt32 && copy_mapping.is_contiguous()
                                 && copy_mapping.dim() == 2 && copy_mapping.size(1) == 3,
@@ -1883,10 +1894,19 @@ void CoordinatorCacheManager::blockBatchCopyForForward(const torch::Tensor&     
                                 row);
         mappings.push_back({group_tags[row], rows[3 * i + 1], rows[3 * i + 2]});
     }
-    blockBatchCopyByGroup(mappings);
+    if (require_complete) {
+        copyBlocksByGroup(mappings, true);
+    } else {
+        blockBatchCopyByGroup(mappings);
+    }
 }
 
 void CoordinatorCacheManager::blockBatchCopyByGroup(const std::vector<TaggedBlockIdPair>& copy_mapping) {
+    copyBlocksByGroup(copy_mapping, false);
+}
+
+void CoordinatorCacheManager::copyBlocksByGroup(const std::vector<TaggedBlockIdPair>& copy_mapping,
+                                                bool                                  require_complete) {
     if (copy_mapping.empty()) {
         return;
     }
@@ -1927,6 +1947,15 @@ void CoordinatorCacheManager::blockBatchCopyByGroup(const std::vector<TaggedBloc
             auto dst_addr_info =
                 kv_cache_groups_[static_cast<size_t>(group_id)]->convertIndexToAddr(layer_id, mapping.dst);
 
+            RTP_LLM_CHECK_WITH_INFO(
+                !require_complete
+                    || (src_addr_info.kv_addr && dst_addr_info.kv_addr
+                        && (!scale_block_bytes || (src_addr_info.kv_scale_addr && dst_addr_info.kv_scale_addr))),
+                "incomplete checkpoint history: tag=%s layer=%d src=%d dst=%d",
+                mapping.tag.c_str(),
+                layer_id,
+                mapping.src,
+                mapping.dst);
             if (!src_addr_info.kv_addr || !dst_addr_info.kv_addr) {
                 RTP_LLM_LOG_ERROR("Failed to get block address for pool %s(group %d) layer %d, src_block %d, "
                                   "dst_block %d",

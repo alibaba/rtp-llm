@@ -335,3 +335,35 @@ custom_smoke_test(
     tags = ["dsv41_cuda13", "model_contract", "no_dspark_control"],
     data = ["//rtp_llm:sdk", "deepseek_v41_contract_test.py"],
 )
+
+# The suite gives independent services their own GPU locks, output archives and timeouts.
+_REGISTRATION_CASES = [
+    ("ordinary_cp1_" + mask, "ordinary", 1, mask, "normal")
+    for mask in ["000", "100", "010", "001", "110", "101", "011", "111"]
+] + [
+    ("ordinary_cp2", "ordinary", 2, "111", "normal"),
+    ("mtp_cp1", "mtp", 1, "111", "normal"),
+    ("mtp_cp2", "mtp", 2, "111", "normal"),
+    ("dspark_cp1", "dspark", 1, "111", "normal"),
+    ("dspark_cp2", "dspark", 2, "111", "normal"),
+    ("overlap", "ordinary", 1, "111", "overlap"),
+    ("cancel_fallback_cp2", "ordinary", 2, "111", "cancel"),
+]
+
+[
+    custom_smoke_test(
+        name = "dsv4_registration_" + name,
+        main = "dsv4_precise_registration_smoke.py",
+        args = ["--mode", mode, "--cp", str(cp), "--mask", mask, "--case", case],
+        smoke_args = "--world_size %d --tp_size 1 --fp8_kv_cache 1" % (cp + 1),
+        gpu_type = ["SM103_CU13"],
+        data = ["//rtp_llm:sdk", "registration_inputs.py", "registration_lifecycle.py", "registration_writer_probe.py", "registration_tree_gdb.py", "registration_tree_capture.py"],
+    )
+    for name, mode, cp, mask, case in _REGISTRATION_CASES
+]
+
+test_suite(
+    name = "dsv4_precise_registration_smoke",
+    tests = [":dsv4_registration_" + case[0] for case in _REGISTRATION_CASES],
+    tags = ["manual"],
+)

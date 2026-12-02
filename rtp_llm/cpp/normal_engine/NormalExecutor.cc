@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/normal_engine/PrefillCheckpoints.h"
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
 #include "rtp_llm/cpp/normal_engine/HiddenStateCapturePolicy.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
@@ -274,6 +275,7 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& schedul
         worker_synced = true;
     }
 
+    PrefillCheckpointRound checkpoint_round;
     StreamGroups stream_groups(streams);
     prepareGrpcNormalDeviceState(stream_groups);
 
@@ -290,9 +292,13 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& schedul
     {
         RTP_LLM_PROFILE_SCOPE("executor.gather_model_input");
         int64_t start_time_us      = autil::TimeUtility::currentTimeInMicroSeconds();
+        if (tp_rank_ == 0)
+            checkpoint_round =
+                preparePrefillCheckpoints(stream_groups, [&] { return model_->supportsSparseCacheSave(); });
         auto    model_input_status = batch_stream_processor_->gatherModelInput(stream_groups, buffer_holder_);
         RETURN_IF_STATUS_OR_ERROR(model_input_status);
-        model_input                              = std::move(model_input_status.value());
+        model_input = std::move(model_input_status.value());
+        model_input.require_complete_cache_copy |= !checkpoint_round.empty();
         executor_collector.gather_model_input_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
     {
@@ -333,8 +339,13 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& schedul
         if (model_input.kv_cache_update_mapping.defined() && model_input.kv_cache_update_mapping.numel() > 0) {
             RTP_LLM_PROFILE_SCOPE("executor.kv_cache_update");
             RTP_LLM_CHECK_WITH_INFO(static_cast<bool>(cache_manager_), "cache update mapping requires a cache manager");
-            cache_manager_->blockBatchCopyForForward(model_input.kv_cache_update_mapping,
-                                                     model_input.kv_cache_group_tags);
+            if (model_input.require_complete_cache_copy) {
+                cache_manager_->copyCheckpointHistory(model_input.kv_cache_update_mapping,
+                                                      model_input.kv_cache_group_tags);
+            } else {
+                cache_manager_->blockBatchCopyForForward(model_input.kv_cache_update_mapping,
+                                                         model_input.kv_cache_group_tags);
+            }
         }
     }
     {
@@ -362,7 +373,7 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& schedul
                 }
             }
         }
-        model_output                        = std::move(model_->forward(model_input));
+        model_output = model_->forward(model_input);
         executor_collector.model_forward_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
 
@@ -458,10 +469,14 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& schedul
         absl::Status result;
         if (zero_token_batch) {
             cudaSyncAndCheck();
+            completePrefillCheckpoints(checkpoint_round);
             result = batch_stream_processor_->dispatchPrefillOnly(
                 stream_groups, model_output.generation_prefill_cuda_graph_status);
         } else {
             MergedOutput merge_outputs{std::move(model_output), std::move(sampler_output), publication_frame};
+            if (!checkpoint_round.empty()) {
+                merge_outputs.complete_prefill_checkpoints = [&] { completePrefillCheckpoints(checkpoint_round); };
+            }
             if (useDeviceInput()) {
                 publishNormalDeviceState(stream_groups, merge_outputs.sampler_output);
             }

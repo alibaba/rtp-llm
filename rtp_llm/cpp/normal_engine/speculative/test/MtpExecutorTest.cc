@@ -1931,6 +1931,7 @@ TEST_F(MtpExecutorTest, testEmptyPdfusionAttentionRunsPrefillAndDecodeAlignmentW
 
 TEST_F(MtpExecutorTest, testTargetOnlyEarlyReturnRequiresSingleDpReplicaWithoutFfn) {
     EXPECT_TRUE(MtpExecutor::canEarlyReturnTargetOnlyPrefill(1, false));
+    EXPECT_FALSE(MtpExecutor::canEarlyReturnTargetOnlyPrefill(1, false, true));
     EXPECT_FALSE(MtpExecutor::canEarlyReturnTargetOnlyPrefill(2, false));
     EXPECT_FALSE(MtpExecutor::canEarlyReturnTargetOnlyPrefill(1, true));
 }
@@ -2145,6 +2146,30 @@ TEST_F(MtpExecutorTest, testDSparkPrefillCommitDoesNotUseTargetVerifyContract) {
               *publication_events);
     EXPECT_EQ((std::vector<int>{0, 1, 2, 3, 1}), stream->getCompleteTokenIds()->completeTokenIdsVec(0));
     EXPECT_TRUE(stream->getProposeToken().empty());
+}
+
+TEST_F(MtpExecutorTest, GenericPrefillForwardExceptionEscapesBeforeStreamUpdate) {
+    MtpExecutorTestConfig config;
+    auto                  components = createMtpExecutorComponents(config);
+    auto                  stream     = createContextStream(
+        components.model_config, components.runtime_config, components.resource_context, {0, 1, 2, 3});
+    components.fake_target_model->setSkipInputCheck(true);
+    const auto failure = std::make_exception_ptr(std::runtime_error("generic forward failure"));
+    components.fake_target_model->setForwardObserver([failure] { std::rethrow_exception(failure); });
+    setupFakeModels(components.executor.get(),
+                    std::move(components.fake_target_model),
+                    std::move(components.fake_draft_model),
+                    std::move(components.fake_fast_topk_sampler),
+                    std::move(components.fake_speculative_sampler),
+                    std::move(components.fake_sampler));
+    try {
+        components.executor->process({stream});
+        FAIL() << "prefill forward failure did not escape the executor";
+    } catch (const std::runtime_error&) {
+        EXPECT_EQ(std::current_exception(), failure);
+    }
+    EXPECT_EQ(stream->seqLength(), 4);
+    EXPECT_FALSE(stream->hasError());
 }
 
 TEST_F(MtpExecutorTest, testDSparkPublicationFailurePreventsPrefillDispatch) {

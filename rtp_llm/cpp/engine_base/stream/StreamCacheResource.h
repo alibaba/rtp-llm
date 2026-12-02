@@ -33,6 +33,14 @@ public:
         resource_context_(resource_context),
         need_release_resource_(need_release_resource) {}
 
+    bool hasPrefillCheckpoints() const {
+        return prefill_endpoint_candidates_ && !prefill_endpoint_candidates_->token_ends.empty();
+    }
+    void        preparePrefillCheckpoints(size_t executed_end);
+    void        finishPrefillCheckpoints(size_t executed_end);
+    const auto& roundPrefillCheckpoints() const {
+        return round_checkpoints_;
+    }
     ~StreamCacheResource() = default;
 
     void                 init(int batch_size);
@@ -155,6 +163,8 @@ private:
     GenerateStream*                stream_;
     BatchKVCacheResourcePtr        batch_kv_cache_resource_;
     ResourceContext                resource_context_;
+    std::vector<std::shared_ptr<PrefillDeviceCheckpoint>> round_checkpoints_;
+    std::vector<std::shared_ptr<PrefillDeviceCheckpoint>> completed_checkpoints_;
     std::optional<PrefillEndpointCandidates> prefill_endpoint_candidates_;
     std::vector<TaggedBlockIdPair> block_update_mapping_;
 

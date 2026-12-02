@@ -599,6 +599,57 @@ const CacheConfig& KVCacheManager::getMTPModuleCacheConfig(int mtp_module_id) co
     return *config_.mtp_sub_configs[mtp_module_id];
 }
 
+std::shared_ptr<PrefillDeviceCheckpoint>
+KVCacheManager::preparePrefillCheckpoint(const PrefillEndpointCandidates& candidates,
+                                         const CompleteTokenIds&          tokens,
+                                         const BatchKVCacheResource&      runtime,
+                                         size_t                           prefix,
+                                         size_t                           end) {
+    if (!isAllocatorOwner() || !block_tree_cache_ || !block_tree_cache_->isDeviceCacheEnabled() || !coordinator_manager_
+        || runtime.batchSize() != 1 || prefix >= end || end > candidates.original_tokens.size()) {
+        return {};
+    }
+    const auto   geometry      = cacheProjection();
+    const size_t stride        = geometry.canonicalTokenStride();
+    const size_t canonical_end = (end - 1) / stride * stride;
+    auto         checkpoint    = std::make_shared<PrefillDeviceCheckpoint>();
+    checkpoint->endpoint       = end;
+    checkpoint->key            = cacheKeyAtEndpoint(tokens,
+                                         candidates.original_tokens,
+                                         candidates.original_keys,
+                                         end,
+                                         cacheConfig().seq_size_per_block,
+                                         cacheConfig().cache_key_hash_seed);
+    checkpoint->canonical_path = geometry.routeCacheKeys(candidates.original_keys);
+    if (checkpoint->canonical_path.size() < canonical_end / stride)
+        return {};
+    checkpoint->canonical_path.resize(canonical_end / stride);
+    checkpoint->edge_tokens.assign(candidates.original_tokens.begin() + canonical_end,
+                                   candidates.original_tokens.begin() + end);
+    const auto groups = coordinator_manager_->cacheGroups();
+    checkpoint->pages.reserve(groups.size());
+    for (const auto& group : groups) {
+        auto         tag           = group->tag();
+        const size_t span          = geometry.groupLogicalPageTokens(tag);
+        const size_t slot          = (end - 1) / span;
+        const auto&  blocks        = runtime.blocks(0, tag);
+        const bool   needs_history = prefix > slot * span;
+        if (needs_history && (slot >= blocks.size() || isNullBlockIdx(blocks[slot]))) {
+            return {};
+        }
+        auto pool  = group->blockPool();
+        auto block = pool->malloc();
+        if (!block) {
+            return {};
+        }
+        checkpoint->pages.emplace_back(std::move(tag), *block, pool);
+        if (needs_history) {
+            checkpoint->history_copies.push_back({group->tag(), blocks[slot], *block});
+        }
+    }
+    return checkpoint;
+}
+
 std::optional<PrefillEndpointCandidates> KVCacheManager::identifyPrefillEndpoints(const MallocInfo& request) const {
     if (!kv_cache_config_.enablePrefillPreciseReuse() || !block_tree_cache_
         || !cacheProjection().supportsPrecisePrefixReuse()) {

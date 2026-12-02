@@ -112,7 +112,9 @@ from rtp_llm.models_py.modules.dsv4.fp8.prefill_meta import (
     build_and_propagate_prefill_meta_fp8,
     clear_prefill_meta_shared_fp8,
 )
+from rtp_llm.models_py.modules.dsv4.fp8.sparse_save import SparseSaveTargets
 from rtp_llm.models_py.modules.dsv4.kv_cache_utils import (
+    as_attention_inputs_by_tag,
     build_block_tables_batched,
     primary_attention_inputs,
 )
@@ -459,6 +461,19 @@ def forward_layers(
     )
     write_cache_store_impl = None
     write_cache_store_impl_by_tag = None
+    sparse_save_by_tag: Dict[str, SparseSaveTargets] = {}
+    save_positions = getattr(attn_inputs, "cache_save_positions", None)
+    if save_positions is not None and save_positions.numel():
+        if not v4.fp8_kv_cache:
+            raise RuntimeError("prefill checkpoints require an FP8 cache writer")
+        for tag, group_inputs in as_attention_inputs_by_tag(
+            cache_store_source, kv_cache
+        ).items():
+            targets = SparseSaveTargets.from_inputs(group_inputs)
+            if targets is not None:
+                sparse_save_by_tag[tag] = targets
+        if not sparse_save_by_tag:
+            raise RuntimeError("missing prefill checkpoint destinations")
     if kv_cache is not None and cache_store_source is not None:
         if isinstance(cache_store_source, Mapping):
             write_cache_store_impl_by_tag = {
@@ -651,6 +666,8 @@ def forward_layers(
                 else v4.layers
             )
             for layer_idx, layer_call in enumerate(layer_calls):
+                if sparse_save_by_tag:
+                    v4.layers[layer_idx].attn._sparse_save_targets = sparse_save_by_tag
                 with layer_forward_range(layer_idx):
                     expert_load = expert_load_for_layer(expert_token_counts, layer_idx)
                     h = layer_call(
@@ -662,6 +679,15 @@ def forward_layers(
                         block_tables_by_type=block_tables_by_type,
                         expert_load=expert_load,
                     )  # [T, hc, dim]
+                    if sparse_save_by_tag:
+                        for layer_cache in kv_cache.get_layer_cache_groups(layer_idx):
+                            tag = str(layer_cache.tag)
+                            target = sparse_save_by_tag.get(tag)
+                            if target is None:
+                                raise RuntimeError(
+                                    f"missing checkpoint destination for layer {layer_idx}, tag {tag}"
+                                )
+                            target.finish_layer(layer_idx, tag)
                     if layer_idx in capture_ids:
                         v4.capture_aux_hidden(layer_idx, h)
                     if capture_context is not None:
@@ -720,6 +746,9 @@ def forward_layers(
                             )
                         _rt.record(f"layer{layer_idx:02d}_last", layer_last)
     finally:
+        if sparse_save_by_tag:
+            for layer in v4.layers:
+                layer.attn._sparse_save_targets = None
         # Always drop the per-layer ``common.workspace`` references, even if a
         # layer raises mid-prefill (e.g. a CUDA OOM under memory pressure —
         # the exact case this per-forward workspace exists to relieve). The

@@ -250,6 +250,8 @@ class PyAttentionInputs:
     kv_cache_kernel_block_id_device: torch.Tensor
     kv_cache_block_id: torch.Tensor
     kv_cache_block_id_device: torch.Tensor
+    cache_save_positions: torch.Tensor
+    cache_save_block_ids: torch.Tensor
     @property
     def input_lengths_device(self) -> torch.Tensor: ...
     @property

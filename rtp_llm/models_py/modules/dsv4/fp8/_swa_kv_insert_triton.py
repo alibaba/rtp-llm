@@ -228,6 +228,7 @@ def quantize_and_insert_k_cache_cp_byte_sliced(
     cp_rank: int,
     cp_size: int,
     compaction: CPByteSlicedSlotCompaction,
+    preserve_history: bool = False,
 ) -> None:
     assert (
         k.dim() == 2 and k.shape[1] == _INPUT_DIM
@@ -265,6 +266,8 @@ def quantize_and_insert_k_cache_cp_byte_sliced(
         dtype=torch.uint8,
         device=k_cache_raw.device,
     )
+    if preserve_history:
+        full_raw[:, slice_start:slice_end].copy_(k_cache_raw.index_select(0, unique_blocks))
     full_view = full_raw.as_strided(
         (int(unique_blocks.numel()), full_entries_per_block, 584),
         (full_stride_bytes, 584, 1),

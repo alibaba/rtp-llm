@@ -435,7 +435,14 @@ GptModelInputs NormalModelInputGatherer::allocateModelInputBuffers(const StreamG
     const size_t total_batch_size         = stream_groups.totalModelBatchSize();
     const size_t total_decode_batch_size  = stream_groups.totalDecodeBatchSize();
     const size_t total_context_batch_size = stream_groups.totalContextBatchSize();
-    const size_t total_block_copy_num     = stream_groups.totalBlockUpdateCopyNum();
+    size_t       total_block_copy_num     = stream_groups.totalBlockUpdateCopyNum();
+    size_t       save_points              = 0;
+    for (const auto& stream : stream_groups.contextStreams()) {
+        const auto& checkpoints = stream->streamCacheResource().roundPrefillCheckpoints();
+        save_points             = std::max(save_points, checkpoints.size());
+        for (const auto& checkpoint : checkpoints)
+            total_block_copy_num += checkpoint->history_copies.size();
+    }
     const size_t max_blocks_num           = blockTableWidth(stream_groups, config_.kv_cache_group_tags, false);
     const size_t kernel_width             = blockTableWidth(stream_groups, config_.kv_cache_group_tags, true);
     const size_t max_cache_keys_num       = std::max(max_blocks_num, stream_groups.maxCacheKeysNum());
@@ -481,6 +488,15 @@ GptModelInputs NormalModelInputGatherer::allocateModelInputBuffers(const StreamG
     }
     if (config_.kv_cache_group_nums > 0) {
         model_input.kv_cache_group_types = torch::empty({(int64_t)config_.kv_cache_group_nums}, pinned_i32);
+    }
+    if (save_points > 0) {
+        model_input.cache_save_positions = torch::full(
+            {static_cast<int64_t>(total_context_batch_size), static_cast<int64_t>(save_points)}, -1, pinned_i64);
+        model_input.cache_save_block_ids = torch::full({static_cast<int64_t>(config_.kv_cache_group_tags.size()),
+                                                        static_cast<int64_t>(total_context_batch_size),
+                                                        static_cast<int64_t>(save_points)},
+                                                       -1,
+                                                       pinned_i32);
     }
     if (total_block_copy_num > 0) {
         model_input.kv_cache_update_mapping = torch::empty({(int64_t)total_block_copy_num, 3}, pinned_i32);
@@ -778,6 +794,24 @@ absl::Status NormalModelInputGatherer::processContextStreams(GptModelInputs&    
 
         addCacheUpdateCopy(
             ctx, stream->streamCacheResource().getKVBlockUpdateMapping(), model_input.kv_cache_group_tags);
+        const auto& checkpoints = stream->streamCacheResource().roundPrefillCheckpoints();
+        if (!checkpoints.empty()) {
+            const auto row       = ctx.batch_idx - stream_groups.totalDecodeBatchSize() - 1;
+            auto       positions = model_input.cache_save_positions.accessor<int64_t, 2>();
+            auto       block_ids = model_input.cache_save_block_ids.accessor<int32_t, 3>();
+            for (size_t col = 0; col < checkpoints.size(); ++col) {
+                const auto& checkpoint = *checkpoints[col];
+                positions[row][col]    = checkpoint.endpoint;
+                for (const auto& page : checkpoint.pages) {
+                    const auto& tags = model_input.kv_cache_group_tags;
+                    const auto  tag  = std::find(tags.begin(), tags.end(), page.tag);
+                    RTP_LLM_CHECK(tag != tags.end());
+                    block_ids[tag - tags.begin()][row][col] = page.id;
+                }
+                addCacheUpdateCopy(ctx, checkpoint.history_copies, model_input.kv_cache_group_tags);
+                model_input.require_complete_cache_copy |= !checkpoint.history_copies.empty();
+            }
+        }
         stream->setPrefillBatchContextTokens(stream_groups.contextExecuteTokenSize());
         stream->step();
     }

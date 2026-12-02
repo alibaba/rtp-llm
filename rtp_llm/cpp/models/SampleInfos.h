@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <optional>
 #include <vector>
 #include <torch/all.h>
@@ -141,6 +142,8 @@ public:
     // Decode publication reuses the output-copy wait even with CPU outputs.
     // This is a local writer dependency, not all-rank Prefill readiness proof.
     bool wait_for_kv_writer{false};
+    // Synchronous prefill only. Run after output D2H and before any stream update.
+    std::function<void()> complete_prefill_checkpoints{};
 };
 
 }  // namespace rtp_llm

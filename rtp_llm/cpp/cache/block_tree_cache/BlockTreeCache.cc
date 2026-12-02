@@ -226,8 +226,22 @@ size_t BlockTreeCache::insert(const CacheKeysType&                              
     return resident_prefix_length;
 }
 
+bool BlockTreeCache::publishPrefillCheckpoint(std::shared_ptr<PrefillDeviceCheckpoint> checkpoint,
+                                              const std::vector<std::string>&          required_tags) {
+    if (!checkpoint || checkpoint->pages.size() != required_tags.size())
+        return false;
+    for (size_t i = 0; i < required_tags.size(); ++i) {
+        const auto& page = checkpoint->pages[i];
+        if (page.tag != required_tags[i] || isNullBlockIdx(page.id) || !page.pool || page.in_tree)
+            return false;
+    }
+    CacheLockGuard lock(mutex_, *metrics_reporter_, "insert");
+    return tree_->insertPrefillCheckpoint(std::move(checkpoint));
+}
+
 int BlockTreeCache::evictForGroup(std::string_view group_tag, size_t num_blocks) {
     size_t                                 group_set_id = 0;
+    size_t                                 precise       = 0;
     size_t                                 reclaimed    = 0;
     std::vector<DropEvictionMetricRecord>  deferred_drop_metrics;
     block_tree_cache_detail::ScopeRollback flush_metrics([&]() noexcept {
@@ -240,13 +254,17 @@ int BlockTreeCache::evictForGroup(std::string_view group_tag, size_t num_blocks)
         if (!config_.isTierEnabled(Tier::DEVICE)) {
             return 0;
         }
+        precise = tree_->reclaimPrefillCheckpoints(group_tag, num_blocks);
+        if (precise == num_blocks) {
+            return static_cast<int>(precise);
+        }
         const ReusableGroupLocation* location = tree_->reusableGroupLocation(group_tag);
         if (location == nullptr) {
-            return 0;
+            return static_cast<int>(precise);
         }
         group_set_id       = location->group_set_id;
         auto metrics_scope = evictor_.deferDropMetricsLocked(deferred_drop_metrics);
-        reclaimed          = evictor_.reclaimDeviceBlocksLocked(group_set_id, location->member_group_id, num_blocks);
+        reclaimed          = evictor_.reclaimDeviceBlocksLocked(group_set_id, location->member_group_id, num_blocks - precise);
     }
     RTP_LLM_LOG_DEBUG("tag=%.*s group_set[%zu] reclaimed %zu/%zu device blocks",
                       static_cast<int>(group_tag.size()),
@@ -254,7 +272,7 @@ int BlockTreeCache::evictForGroup(std::string_view group_tag, size_t num_blocks)
                       group_set_id,
                       reclaimed,
                       num_blocks);
-    return static_cast<int>(reclaimed);
+    return static_cast<int>(precise + reclaimed);
 }
 
 BlockIndicesType BlockTreeCache::matchedBlocksForGroup(std::string_view                      group_tag,

@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/normal_engine/PrefillCheckpoints.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpExecutor.h"
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
 #include "rtp_llm/cpp/normal_engine/HiddenStateCapturePolicy.h"
@@ -826,8 +827,10 @@ static void applyCacheStrideToModelInput(GptModelInputs& model_input, const Cach
     }
 }
 
-bool MtpExecutor::canEarlyReturnTargetOnlyPrefill(int64_t dp_size, bool enable_ffn_disaggregate) {
-    return dp_size == 1 && !enable_ffn_disaggregate;
+bool MtpExecutor::canEarlyReturnTargetOnlyPrefill(int64_t dp_size,
+                                                  bool    enable_ffn_disaggregate,
+                                                  bool    has_checkpoint_writers) {
+    return dp_size == 1 && !enable_ffn_disaggregate && !has_checkpoint_writers;
 }
 
 bool MtpExecutor::shouldSkipEmptyDecode(bool streams_empty, bool enable_ffn_disaggregate) {
@@ -1429,6 +1432,14 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
     RtpLLMExecutorMetricsCollector& executor_collector = metrics_collector.executor_collector;
 
     StreamGroups      stream_groups(streams);
+    const auto        checkpoint_round =
+        isTpRank0() ? preparePrefillCheckpoints(
+                          stream_groups,
+                          [&] {
+                              const auto* draft = is_dspark_ ? sp_prefill_draft_model_.get() : draft_model_.get();
+                              return model_->supportsSparseCacheSave() && draft && draft->supportsSparseCacheSave();
+                          }) :
+                             PrefillCheckpointRound{};
     GptModelInputs    model_input;
     GptModelOutputs   model_output;
     SamplerOutput     sampler_output;
@@ -1450,7 +1461,8 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         int64_t start_time_us      = autil::TimeUtility::currentTimeInMicroSeconds();
         auto    model_input_status = batch_stream_processor_->gatherModelInput(stream_groups, buffer_holder_);
         RETURN_IF_STATUS_OR_ERROR(model_input_status);
-        model_input                              = std::move(model_input_status.value());
+        model_input = std::move(model_input_status.value());
+        model_input.require_complete_cache_copy |= !checkpoint_round.empty();
         executor_collector.gather_model_input_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
     {
@@ -1465,6 +1477,10 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         executor_collector.tp_sync_input_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
 
+    if (model_input.require_complete_cache_copy && model_input.kv_cache_update_mapping.defined()
+        && model_input.kv_cache_update_mapping.numel()) {
+        cache_manager_->copyCheckpointHistory(model_input.kv_cache_update_mapping, model_input.kv_cache_group_tags);
+    }
     metrics_collector.not_skip = true;
 
     // Any return or exception after DSpark PD work becomes possible must drain
@@ -1536,13 +1552,14 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
                 }
             }
         }
-        model_output = std::move(model_->forward(model_input));
+        model_output = model_->forward(model_input);
         maybeOverrideLastHiddenWithMtpBuffer(model_output, *model_, cp_enabled ? -1 : model_input.combo_tokens.numel());
         executor_collector.model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
 
     if (target_only && !is_dspark_
-        && canEarlyReturnTargetOnlyPrefill(parallelism_config_.dp_size, enable_ffn_disaggregate_)) {
+        && canEarlyReturnTargetOnlyPrefill(
+            parallelism_config_.dp_size, enable_ffn_disaggregate_, model_input.require_complete_cache_copy)) {
         if (isTpRank0()) {
             batch_stream_processor_->recordPrefillBatch(stream_groups, executor_collector);
         }
@@ -1561,6 +1578,7 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
             return absl::OkStatus();
         }
         if (isTpRank0()) {
+            completePrefillCheckpoints(checkpoint_round);
             return batch_stream_processor_->dispatchPrefillOnly(stream_groups);
         }
         return absl::OkStatus();
@@ -1652,7 +1670,7 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
             (void)forwardModel(sp_prefill_draft_model_.get(), model_input, ModelInputsModelRole::DRAFT_PREFILL);
             draft_model_output = GptModelOutputs();
         } else {
-            draft_model_output = std::move(forwardModel(draft_model_.get(), model_input, ModelInputsModelRole::DRAFT));
+            draft_model_output = forwardModel(draft_model_.get(), model_input, ModelInputsModelRole::DRAFT);
         }
         executor_collector.model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
@@ -1672,8 +1690,8 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
     // Do not consume the target publisher error until every required draft/FFN/DP
     // alignment forward has completed. If alignment itself fails, the publisher's
     // sticky fail-closed state preserves the capture error for the next request.
-    if (auto deferred_capture_error = model_->takeDeferredHiddenStateCaptureError();
-        deferred_capture_error.has_value()) {
+    auto deferred_capture_error = model_->takeDeferredHiddenStateCaptureError();
+    if (deferred_capture_error) {
         if (metrics_reporter_) {
             collectPrefillMetrics(stream_groups, metrics_collector, schedule_time_us);
         }
@@ -1694,6 +1712,7 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         cudaSyncAndCheck();
         releaseAllModelBuffers();
         if (isTpRank0()) {
+            completePrefillCheckpoints(checkpoint_round);
             return batch_stream_processor_->dispatchPrefillOnly(stream_groups);
         }
         return absl::OkStatus();
@@ -1734,9 +1753,13 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
     // dispatch
     {
         RTP_LLM_PROFILE_SCOPE("executor.mtp.prefill_step(dispatch_output)");
+        MergedOutput prefill_output{std::move(model_output), std::move(sampler_output)};
+        if (!checkpoint_round.empty()) {
+            prefill_output.complete_prefill_checkpoints = [&] { completePrefillCheckpoints(checkpoint_round); };
+        }
         auto result =
             batch_stream_processor_->dispatchPrefill(stream_groups,
-                                                     {std::move(model_output), std::move(sampler_output)},
+                                                     prefill_output,
                                                      {std::move(draft_model_output), std::move(draft_sampler_output)},
                                                      draft_last_hidden_states,
                                                      target_logprobs);

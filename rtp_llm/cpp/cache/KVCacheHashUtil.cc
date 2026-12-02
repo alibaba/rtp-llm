@@ -28,6 +28,18 @@ void appendCacheKeys(CacheKeysType& keys, CompleteTokenIds& token_ids, int row,
 
 }  // namespace
 
+CacheKeyType cacheKeyAtEndpoint(const CompleteTokenIds& request,
+                                const std::vector<int>& original_tokens,
+                                const CacheKeysType&    base_keys,
+                                size_t                  endpoint,
+                                size_t                  base,
+                                int64_t                 initial_hash) {
+    RTP_LLM_CHECK(base > 0 && endpoint > 0 && endpoint <= original_tokens.size());
+    const auto begin = ((endpoint - 1) / base) * base;
+    const auto seed  = begin ? base_keys.at(begin / base - 1) : initial_hash;
+    return hashCacheBlock(seed, request, original_tokens.data() + begin, begin, endpoint - begin);
+}
+
 bool matchesSourceCacheKey(const CompleteTokenIds& request,
                            const CacheKeysType&    base_keys,
                            int                     base_block_tokens,

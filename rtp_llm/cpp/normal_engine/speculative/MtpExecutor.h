@@ -281,7 +281,8 @@ protected:
 private:
     static torch::Tensor snapshotMutableHostInput(const torch::Tensor& tensor, TensorHolder& holder);
 
-    static bool canEarlyReturnTargetOnlyPrefill(int64_t dp_size, bool enable_ffn_disaggregate);
+    static bool
+    canEarlyReturnTargetOnlyPrefill(int64_t dp_size, bool enable_ffn_disaggregate, bool has_checkpoint_writers = false);
     static bool shouldSkipEmptyDecode(bool streams_empty, bool enable_ffn_disaggregate);
     static bool shouldSyncDecodeInputOnRank0(bool alignment_only);
 

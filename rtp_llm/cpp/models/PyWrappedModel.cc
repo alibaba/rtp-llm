@@ -32,6 +32,9 @@ using namespace std;
 namespace rtp_llm {
 
 namespace {
+bool hasSparseCacheSaves(const GptModelInputs& inputs) {
+    return inputs.cache_save_positions.defined() && inputs.cache_save_positions.numel() != 0;
+}
 
 // Pairs init() with a full drain on exceptional exits. DSpark's normal path
 // seals writer submissions here. Both GPU-ready workers and publication are
@@ -222,6 +225,12 @@ bool PyWrappedModel::hasMtpTargetHiddenBuffer() const {
     return has_mtp_hidden_buffer_;
 }
 
+bool PyWrappedModel::supportsSparseCacheSave() const {
+    py::gil_scoped_acquire gil;
+    return py::hasattr(py_model_, "supports_sparse_cache_save")
+           && py_model_.attr("supports_sparse_cache_save").cast<bool>();
+}
+
 PyWrappedModel::~PyWrappedModel() {
     try {
         // Attention metadata retained by the Python model can outlive this
@@ -306,6 +315,7 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
     py_attn_inputs.prefix_lengths   = normalize_i32(inputs.prefix_lengths);
     py_attn_inputs.sequence_lengths = normalize_i32(inputs.sequence_lengths);
     py_attn_inputs.input_lengths    = normalize_i32(inputs.input_lengths);
+    py_attn_inputs.cache_save_positions = inputs.cache_save_positions;
 #if !USING_CUDA
     // Non-CUDA platforms only support the host metadata pipeline (the device
     // branch below needs the CUDA-only metadata kernel), so lift any
@@ -538,6 +548,11 @@ PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_
         py_attn_inputs.kv_cache_kernel_block_id = inputs.kv_cache_kernel_block_id;
         py_attn_inputs.kv_cache_kernel_block_id_device =
             tensorHoldHostAndToCuda(py_attn_inputs.kv_cache_kernel_block_id);
+        if (inputs.cache_save_block_ids.defined()) {
+            RTP_LLM_CHECK_WITH_INFO(inputs.cache_save_block_ids.dim() == 3 && inputs.cache_save_block_ids.size(0) == 1,
+                                    "single-group sparse save IDs require one tag row");
+            py_attn_inputs.cache_save_block_ids = inputs.cache_save_block_ids.select(0, 0);
+        }
         if (inputs.kv_cache_block_id.defined()) {
             RTP_LLM_CHECK_WITH_INFO(inputs.kv_cache_block_id.dim() == 2,
                                     "kv_cache_block_id must be 2-D when kernel block table is 2-D");
@@ -583,10 +598,17 @@ PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_
                                     && inputs.kv_cache_block_id.size(1) == inputs.kv_cache_kernel_block_id.size(1)),
                             "physical KV block table must match kernel table group and batch dimensions");
 
+    RTP_LLM_CHECK_WITH_INFO(!inputs.cache_save_block_ids.defined()
+                                || (inputs.cache_save_block_ids.dim() == 3
+                                    && inputs.cache_save_block_ids.size(0) == static_cast<int64_t>(group_count)),
+                            "sparse save destination rows must match payload tags");
     torch_ext::AttentionInputsByTag by_tag;
     for (const auto& group : model_groups) {
         const auto payload_row  = std::find(group_tags.begin(), group_tags.end(), group.tag) - group_tags.begin();
         auto       group_inputs = py_attn_inputs;
+        if (inputs.cache_save_block_ids.defined()) {
+            group_inputs.cache_save_block_ids = inputs.cache_save_block_ids.select(0, payload_row);
+        }
         group_inputs.kv_cache_kernel_block_id        = inputs.kv_cache_kernel_block_id[payload_row];
         group_inputs.kv_cache_kernel_block_id_device = tensorHoldHostAndToCuda(group_inputs.kv_cache_kernel_block_id);
         if (inputs.kv_cache_block_id.defined()) {
@@ -1067,7 +1089,7 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs,
 #else
     const bool metadata_deferred = false;
 #endif
-    if (enable_cuda_graph_ && runner != nullptr && !metadata_deferred
+    if (!hasSparseCacheSaves(inputs) && enable_cuda_graph_ && runner != nullptr && !metadata_deferred
         && (!defer_graph_prepare || runner == generation_prefill_graph_runner_.get())
         && runner->canRun(py_model_inputs, state, CudaGraphCheckMode::PREPARE)) {
         RTP_LLM_PROFILE_SCOPE("py_model.prepareAttentionInputs(cuda_graph_prepare)");
@@ -1122,6 +1144,8 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             flag.store(false, std::memory_order_release);
         }
     } flag_guard{prepared_attention_inputs_};
+    const bool has_sparse_saves = hasSparseCacheSaves(inputs);
+    RTP_LLM_CHECK_WITH_INFO(!has_sparse_saves || supportsSparseCacheSave(), "rank has no prefill checkpoint writer");
 
     if (hidden_state_capture_publisher_) {
         hidden_state_capture_publisher_->beginForward();
@@ -1134,8 +1158,8 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
     const bool has_context_request = inputs.input_lengths.size(0) != inputs.sequence_lengths.size(0);
     // Packed hidden-state collection is eager, not a generation-prefill graph attempt.
     GenerationPrefillCudaGraphStatus generation_prefill_cuda_graph_status =
-        !capture_hidden_states && owns_generation_prefill_cuda_graph_ && !is_prefill_cuda_graph_mode_
-                && has_context_request ?
+        !has_sparse_saves && !capture_hidden_states && owns_generation_prefill_cuda_graph_
+                && !is_prefill_cuda_graph_mode_ && has_context_request ?
             generation_prefill_cuda_graph_init_status_ :
             GenerationPrefillCudaGraphStatus::NOT_REQUESTED;
     const auto finalize_outputs = [&](GptModelOutputs outputs) {
@@ -1154,7 +1178,8 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
         // the regular path rather than passing full-batch metadata to a slice.
         const bool has_multimodal_features =
             inputs.multimodal_features.has_value() && !inputs.multimodal_features->empty();
-        if (int(device_props_.enable_layer_micro_batch) && supports_micro_batch_ && !has_multimodal_features) {
+        if (!has_sparse_saves && int(device_props_.enable_layer_micro_batch) && supports_micro_batch_
+            && !has_multimodal_features) {
             return finalize_outputs(forwardMicroBatched(inputs, capture_hidden_states));
         }
         PyContextParallelParams cp_params;
@@ -1276,12 +1301,12 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
         auto&      graph_state  = selectGraphState(py_model_inputs.attention_inputs);
         const bool is_generation_prefill_runner =
             graph_runner != nullptr && graph_runner == generation_prefill_graph_runner_.get();
-        if (!capture_hidden_states && owns_generation_prefill_cuda_graph_ && has_context_request
+        if (!has_sparse_saves && !capture_hidden_states && owns_generation_prefill_cuda_graph_ && has_context_request
             && generation_prefill_graph_runner_ != nullptr && !is_generation_prefill_runner) {
             generation_prefill_cuda_graph_status = GenerationPrefillCudaGraphStatus::MIXED_PREFILL_DECODE_NOT_SUPPORTED;
         }
-        const bool can_run_graph = !capture_hidden_states && enable_cuda_graph_ && graph_runner != nullptr
-                                   && graph_runner->canRun(py_model_inputs, graph_state);
+        const bool can_run_graph = !has_sparse_saves && !capture_hidden_states && enable_cuda_graph_
+                                   && graph_runner != nullptr && graph_runner->canRun(py_model_inputs, graph_state);
         if (!capture_hidden_states && !inputs.warmup && !dspark_graph_budgets_.empty()
             && py_model_inputs.attention_inputs.is_target_verify) {
             RTP_LLM_CHECK_WITH_INFO(
@@ -1295,7 +1320,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 py_model_inputs.attention_inputs.input_lengths.size(0),
                 py_model_inputs.input_ids.numel());
         }
-        if (!capture_hidden_states && is_generation_prefill_runner && !can_run_graph) {
+        if (!has_sparse_saves && !capture_hidden_states && is_generation_prefill_runner && !can_run_graph) {
             generation_prefill_cuda_graph_status =
                 graph_state.generation_prefill_status == GenerationPrefillCudaGraphStatus::NOT_REQUESTED ?
                     GenerationPrefillCudaGraphStatus::GRAPH_INPUT_SHAPE_MISMATCH :
@@ -2032,6 +2057,8 @@ void PyWrappedModel::holdInputsHostBuffers(const GptModelInputs& inputs) {
     buffer_holder_.hold_host(inputs.kv_cache_block_id);
     buffer_holder_.hold_host(inputs.kv_cache_group_types);
     buffer_holder_.hold_host(inputs.kv_cache_update_mapping);
+    buffer_holder_.hold_host(inputs.cache_save_positions);
+    buffer_holder_.hold_host(inputs.cache_save_block_ids);
     if (inputs.multimodal_features.has_value()) {
         for (auto& mm_feature : inputs.multimodal_features.value()) {
             buffer_holder_.hold_host(mm_feature);

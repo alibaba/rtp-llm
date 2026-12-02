@@ -1824,7 +1824,17 @@ TEST_P(OutputDispatchTest, testMixedPromptLengthsAndBeamExpansion) {
     merged.sampler_output.success       = torch::tensor({true, true, true}, torch::kBool);
     merged.sampler_output.cum_log_probs = torch::tensor({-1.f, -2.f, -3.f, -4.f}).to(torch::kCUDA);
     NormalOutputDispatcher dispatcher({}, GetParam());
+    merged.sampler_output.token_ids = merged.sampler_output.token_ids.to(torch::kCUDA);
+    auto marker                     = cuda_graph::makeGraphEvent();
+    marker.record(cuda_graph::graphGetCurrentStream());
+    int completions                     = 0;
+    merged.complete_prefill_checkpoints = [&] {
+        EXPECT_TRUE(marker.query());
+        EXPECT_EQ(first->seqLength(), first->inputLength());
+        ++completions;
+    };
     ASSERT_TRUE(dispatcher.dispatch(groups, merged).ok());
+    EXPECT_EQ(completions, 1);
 
     // Computing probabilities must preserve the model logits, including beam rows.
     EXPECT_TRUE(torch::equal(merged.model_output.logits.cpu(), logits));

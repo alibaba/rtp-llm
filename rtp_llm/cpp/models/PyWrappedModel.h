@@ -106,6 +106,8 @@ public:
     HiddenStateCaptureStats               hiddenStateCaptureStats() const;
     std::optional<std::string>            takeDeferredHiddenStateCaptureError() override;
 
+    bool supportsSparseCacheSave() const override;
+
 private:
     friend struct test::PyWrappedModelTestPeer;
 

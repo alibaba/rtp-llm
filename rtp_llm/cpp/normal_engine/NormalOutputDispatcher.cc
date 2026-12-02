@@ -274,6 +274,8 @@ absl::Status NormalOutputDispatcher::dispatch(const StreamGroups& stream_groups,
     compact_top_logprob_token_ids = copyToPinnedCpuAsync(compact_top_logprob_token_ids, need_d2h_sync);
     compact_top_logprobs          = copyToPinnedCpuAsync(compact_top_logprobs, need_d2h_sync);
     syncPinnedCpuCopies(need_d2h_sync || merge_outputs.wait_for_kv_writer);
+    if (merge_outputs.complete_prefill_checkpoints)
+        merge_outputs.complete_prefill_checkpoints();
     RTP_LLM_LOG_DEBUG("new_all_token_ids = [%s]", tensorDebugStringWithData<int32_t>(token_ids_cpu).c_str());
 
     int  batch_idx_in       = 0;

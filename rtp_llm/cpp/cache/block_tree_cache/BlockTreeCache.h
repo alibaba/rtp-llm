@@ -172,6 +172,8 @@ public:
     // Directly reclaim up to num_blocks device blocks belonging to one group set
     // (target_tier = NONE, content dropped). Returns the number actually freed.
     // Skips plans containing device blocks that would remain referenced after dropping.
+    bool publishPrefillCheckpoint(std::shared_ptr<PrefillDeviceCheckpoint> checkpoint,
+                                  const std::vector<std::string>&          required_tags);
     int evictForGroup(std::string_view group_tag, size_t num_blocks);
 
     CacheStats                                getStats() const;

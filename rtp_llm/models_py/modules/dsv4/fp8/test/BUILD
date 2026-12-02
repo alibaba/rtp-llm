@@ -40,6 +40,7 @@ _GPU_TESTS = [
     "test_swa_prefill_gather_lens",
     "test_swa_prefill_varlen",
     "test_swa_slot_mapping",
+    "test_sparse_save_slots",
     "test_swa_topk_meta_triton",
     "test_workspace_prefill_varlen",
     "test_no_recompile",
@@ -87,6 +88,13 @@ _CONTRACT_TESTS = [
 
 dsv4_py_test(
     name = "test_indexer_cp_padded_gather_distributed",
+    gpu_count = 2,
+    tags = ["multi_device"],
+    deps = _DSV4_FP8_TEST_DEPS,
+)
+
+dsv4_py_test(
+    name = "test_sparse_cp_writers_distributed",
     gpu_count = 2,
     tags = ["multi_device"],
     deps = _DSV4_FP8_TEST_DEPS,

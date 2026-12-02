@@ -904,7 +904,42 @@ class CompressorFP8(PoolBackedModule):
                     )
                 )
 
-        with record_function_range("dsv4.fp8.compressor.launch.compress_kv_write"):
+        sparse_targets = getattr(self, "_sparse_save_targets_by_tag", None)
+        state_tag = getattr(self, "_sparse_state_tag", None)
+        state_targets = (
+            sparse_targets.get(state_tag) if sparse_targets and state_tag else None
+        )
+        if state_targets is not None:
+            with state_targets.writer():
+                from rtp_llm.models_py.modules.dsv4.fp8.sparse_save import (
+                    iter_sparse_save_slots,
+                )
+
+                cp_ctx = self._cp_ctx if self._kv_cache_sharded else None
+                for _, save_slots in iter_sparse_save_slots(
+                    state_targets,
+                    meta.positions,
+                    meta.b_idx,
+                    entries_per_block=self._state_eb,
+                    tokens_per_block=self._state_tokens_per_block,
+                    runtime_block_table=self._state_block_table,
+                    cp_size=int(cp_ctx.cp_size) if cp_ctx is not None else 1,
+                    cp_rank=int(cp_ctx.cp_rank) if cp_ctx is not None else 0,
+                ):
+                    with record_function_range(
+                        "dsv4.fp8.compressor.launch.sparse_state_save"
+                    ):
+                        run_save_partial_states(
+                            kv_flat,
+                            score_flat,
+                            self.ape,
+                            meta.positions,
+                            self._state_pool_3d,
+                            save_slots,
+                            compress_ratio=self.compress_ratio,
+                        )
+
+        def write_compressed_kv(kv_slots: torch.Tensor) -> None:
             run_fused_compress_kv_write(
                 state_cache_for_read,
                 meta.token_to_req,
@@ -915,7 +950,7 @@ class CompressorFP8(PoolBackedModule):
                 self.norm_eps,
                 cos_sin_cache,
                 self._kv_pool_view,
-                meta.kv_slots,
+                kv_slots,
                 kv_flat,
                 score_flat,
                 self.ape,
@@ -929,6 +964,33 @@ class CompressorFP8(PoolBackedModule):
                 cu_seq_per_req=meta.cu_seq_per_req if use_varlen_raw else None,
                 state_tokens_per_block=self._state_tokens_per_block,
             )
+
+        with record_function_range("dsv4.fp8.compressor.launch.compress_kv_write"):
+            write_compressed_kv(meta.kv_slots)
+
+        kv_tag = getattr(self, "_sparse_kv_tag", None)
+        kv_targets = sparse_targets.get(kv_tag) if sparse_targets and kv_tag else None
+        if kv_targets is not None:
+            with kv_targets.writer():
+                from rtp_llm.models_py.modules.dsv4.fp8.sparse_save import (
+                    iter_sparse_full_kv_slots,
+                )
+
+                cp_ctx = self._cp_ctx if self._kv_cache_sharded else None
+                for _, save_slots in iter_sparse_full_kv_slots(
+                    kv_targets,
+                    meta.positions,
+                    meta.b_idx,
+                    physical_tokens_per_block=self._kv_owner_tokens_per_block,
+                    kernel_tokens_per_block=self._kv_tokens_per_block,
+                    entries_per_kernel_block=self._kv_eb,
+                    ratio=self.compress_ratio,
+                    runtime_block_table=self._kv_block_table,
+                    cp_size=int(cp_ctx.cp_size) if cp_ctx is not None else 1,
+                    cp_rank=int(cp_ctx.cp_rank) if cp_ctx is not None else 0,
+                ):
+                    with record_function_range("dsv4.fp8.compressor.launch.sparse_kv_save"):
+                        write_compressed_kv(save_slots)
 
     # ----------------------------------------------------------------------
     # Overlap orchestration: split-phase prefill (start / finish).

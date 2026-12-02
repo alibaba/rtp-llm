@@ -61,6 +61,8 @@ public:
     explicit BlockTree(std::vector<GroupSetPtr> group_sets);
     ~BlockTree();
 
+    bool                   insertPrefillCheckpoint(std::shared_ptr<PrefillDeviceCheckpoint> checkpoint);
+    size_t                 reclaimPrefillCheckpoints(std::string_view tag, size_t count);
     std::vector<TreeNode*> findNode(const CacheKeysType& cache_keys) const;
 
     using SourceIdentity = std::function<bool(size_t, const std::vector<int>&, CacheKeyType)>;
@@ -136,6 +138,7 @@ private:
     std::vector<GroupSetPtr>              group_sets_;
     ReusableGroupLocations                reusable_group_locations_;
     std::unique_ptr<TreeNode>             root_;
+    std::deque<TreeNode*>                                       prefill_checkpoints_;
     std::deque<std::unique_ptr<TreeNode>> node_pool_;
     std::unordered_map<CacheKeyType, std::unique_ptr<TreeNode>> pending_node_pool_;
     // Indexed together with node_pool_ for contiguous snapshot copies.

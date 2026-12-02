@@ -1091,6 +1091,8 @@ absl::Status MtpBatchStreamProcessor::dispatchPrefill(const StreamGroups&      s
 
     // we set propose token in extra loop to avoid cuda sync
     updateProposeTokens(stream_groups, propose_output, spec_update_infos);
+    if (prefill_output.complete_prefill_checkpoints)
+        prefill_output.complete_prefill_checkpoints();
 
     // update streams
     stream_groups.updateStreams(spec_update_infos);

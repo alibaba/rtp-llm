@@ -1699,6 +1699,11 @@ class AttentionFP8(nn.Module):
                 kv_tokens_per_block=kv_tpb,
                 kv_owner_tokens_per_block=kv_owner_tpb,
             )
+            self.compressor._sparse_save_targets_by_tag = getattr(
+                self, "_sparse_save_targets", None
+            )
+            self.compressor._sparse_state_tag = state_at
+            self.compressor._sparse_kv_tag = kv_at
 
         if self.indexer is not None:
             kv_view = self._pool_view_3d_fp8(INDEXER_KV)
@@ -1722,11 +1727,22 @@ class AttentionFP8(nn.Module):
                 kv_tokens_per_block=kv_tpb,
                 kv_owner_tokens_per_block=kv_owner_tpb,
             )
+            self.indexer.compressor._sparse_save_targets_by_tag = getattr(
+                self, "_sparse_save_targets", None
+            )
+            self.indexer.compressor._sparse_state_tag = INDEXER_STATE
+            self.indexer.compressor._sparse_kv_tag = INDEXER_KV
 
     def _clear_compressor_pool_context(self) -> None:
         if self.compressor is not None:
+            self.compressor._sparse_save_targets_by_tag = None
+            self.compressor._sparse_state_tag = None
+            self.compressor._sparse_kv_tag = None
             self.compressor.clear_pool_context()
         if self.indexer is not None:
+            self.indexer.compressor._sparse_save_targets_by_tag = None
+            self.indexer.compressor._sparse_state_tag = None
+            self.indexer.compressor._sparse_kv_tag = None
             self.indexer.clear_pool_context()
 
     def _prefill_paged_read_kv(
@@ -5389,6 +5405,65 @@ class AttentionFP8(nn.Module):
                 )
             else:
                 _ins.quantize_and_insert_k_cache(k_bf16, packed_3d, meta.slot_mapping)
+
+        save_targets = getattr(self, "_sparse_save_targets", None)
+        targets = save_targets.get(SWA_KV) if save_targets else None
+        if targets is None:
+            return
+        from rtp_llm.models_py.modules.dsv4.fp8.sparse_save import (
+            iter_sparse_save_slots,
+        )
+
+        with targets.writer():
+            if common.cp_ctx is not None and common.cp_on:
+                from rtp_llm.models_py.modules.dsv4.cp import (
+                    build_cp_full_prefill_positions,
+                )
+
+                save_positions, save_req, _, _ = build_cp_full_prefill_positions(
+                    common.cp_ctx, k_bf16.device
+                )
+            else:
+                assert (
+                    common.position_ids is not None and common.req_id_per_token is not None
+                )
+                save_positions = common.position_ids
+                save_req = common.req_id_per_token
+            assert int(save_positions.numel()) == int(k_bf16.shape[0])
+            bt = self._block_tables_by_type[SWA_KV]
+            entries = self._swa_entries_per_block()
+            tpb = _dsv4_pool_tokens_per_block(self._kv_cache, tag=SWA_KV)
+            for endpoint, slots in iter_sparse_save_slots(
+                targets,
+                save_positions,
+                save_req,
+                entries_per_block=entries,
+                tokens_per_block=tpb,
+                runtime_block_table=bt,
+            ):
+                with record_function_range("dsv4.fp8.attn.swa.sparse_save"):
+                    if cp_byte_sliced:
+                        cp_ctx = common.cp_ctx
+                        assert cp_ctx is not None and raw_u8 is not None
+                        compaction = self._build_swa_cp_byte_compaction(
+                            slots,
+                            full_entries_per_block=entries,
+                            validation_site="swa.sparse_save",
+                            negative_mode="skip_minus_one",
+                        )
+                        assert compaction is not None
+                        _ins.quantize_and_insert_k_cache_cp_byte_sliced(
+                            k_bf16,
+                            raw_u8,
+                            slots,
+                            full_entries_per_block=entries,
+                            cp_rank=int(cp_ctx.cp_rank),
+                            cp_size=int(cp_ctx.cp_size),
+                            compaction=compaction,
+                            preserve_history=True,
+                        )
+                    else:
+                        _ins.quantize_and_insert_k_cache(k_bf16, packed_3d, slots)
 
     def _flash_mla_sparse_fwd_chunked_projected(
         self,

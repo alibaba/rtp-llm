@@ -110,6 +110,11 @@ public:
 
     // 显存管理和缓存分配
     MallocResult malloc(const MallocInfo& malloc_info);
+    std::shared_ptr<PrefillDeviceCheckpoint> preparePrefillCheckpoint(const PrefillEndpointCandidates& candidates,
+                                                                      const CompleteTokenIds&          tokens,
+                                                                      const BatchKVCacheResource&      runtime,
+                                                                      size_t                           prefix,
+                                                                      size_t                           end);
     std::optional<PrefillEndpointCandidates> identifyPrefillEndpoints(const MallocInfo& request) const;
     void         free(const FreeInfo& free_info);
     bool         abortPendingLoad(const std::shared_ptr<AsyncContext>& context);
@@ -170,6 +175,9 @@ public:
     void blockBatchCopy(const torch::Tensor& copy_mapping);
     void blockBatchCopy(const BlockIdPair* copy_mapping_begin, const BlockIdPair* copy_mapping_end);
     void blockBatchCopyByGroup(const std::vector<TaggedBlockIdPair>& copy_mapping);
+    void copyCheckpointHistory(const torch::Tensor& mapping, const std::vector<std::string>& tags) {
+        coordinator_manager_->copyCheckpointHistory(mapping, tags);
+    }
     void blockBatchCopyForForward(const torch::Tensor& copy_mapping, const std::vector<std::string>& group_tags);
 
     bool updateKVBlock(const BatchKVCacheResourcePtr&  batch_kv_cache_resource,
