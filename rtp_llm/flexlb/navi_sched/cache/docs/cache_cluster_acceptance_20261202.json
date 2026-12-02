@@ -4984,6 +4984,27 @@
           "success": 13
         },
         "input_frame_gap_rows": 78
+      },
+      "chunk_get_no_reply": {
+        "window_ms": [
+          1796230360000,
+          1796230960000
+        ],
+        "positive_buckets": 9,
+        "all_buckets": 31,
+        "peak_chunk_get_no_reply_qps": 5.750000000000001,
+        "affected_worker_pods": 18,
+        "affected_worker_pools": 3,
+        "largest_pool_affected_pods": 15,
+        "paired_pod_buckets": 18,
+        "failed_batch_latency_ms_min_max": [
+          3.058,
+          463.055
+        ],
+        "same_pod_buckets_with_successful_key_reads": 18,
+        "same_pod_buckets_with_failed_key_reads": 0,
+        "same_pod_buckets_with_key_misses": 11,
+        "scope": "Native GET status 100 denotes no reply. Finishing the batch wait at its deadline and delivery of a null closure on disconnect both report this code. The per-pod rates sum to the app rate in every bucket. A key can return a verified prefix or miss. Bucket correlation cannot attribute an individual GET to a retried or complete key."
       }
     }
   }
