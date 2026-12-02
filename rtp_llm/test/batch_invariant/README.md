@@ -43,7 +43,8 @@ weight shards and the rounding of their partial products.
 For Qwen3-30B-A3B, leave `--moe_strategy` at `auto` or select `no_quant_cpp`.
 The batch-invariant switch selects fixed-order projections in that BF16 backend.
 Each TP rank owns a shard of all 128 experts. The gate selects and renormalizes
-eight experts per token. Both expert GEMMs use fixed tiles, then the rank
+eight experts per token. Both expert GEMMs traverse fixed-width K tiles in
+order and can share a weight tile across more rows during prefill. The rank
 accumulates the eight weighted outputs in routing order before the TP reduction.
 
 Use a CUDA 13 wheel built for SM103 and run the following from outside the

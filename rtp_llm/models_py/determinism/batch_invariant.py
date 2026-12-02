@@ -559,6 +559,7 @@ _MOE_GEMM_CONFIG = {
     "num_warps": 8,
     "num_stages": 4,
 }
+_MOE_PREFILL_GEMM_CONFIG = {**_MOE_GEMM_CONFIG, "BLOCK_SIZE_M": 64, "num_stages": 3}
 _EXPERT_WORKSPACE_BYTES = 64 * 1024 * 1024
 
 
@@ -604,20 +605,37 @@ def batch_invariant_moe_plan(
         * (intermediate + max(2 * intermediate, hidden))
         * hidden_states.element_size()
     )
-    return _MOE_GEMM_CONFIG, max(1, _EXPERT_WORKSPACE_BYTES // bytes_per_row)
+    chunk_size = max(1, _EXPERT_WORKSPACE_BYTES // bytes_per_row)
+    # Reuse a loaded expert weight tile across more routes when a chunk
+    # averages at least half a 64-row tile per local expert. Both tiles
+    # accumulate the same 64-wide K fragments in the same order.
+    tile = _MOE_GEMM_CONFIG
+    if min(rows, chunk_size) * top_k >= 32 * experts and min(hidden, intermediate) >= 512:
+        tile = _MOE_PREFILL_GEMM_CONFIG
+    return tile, chunk_size
 
 
 def batch_invariant_experts(
-    hidden_states, w1, w2, topk_ids, topk_weights, project_experts
+    hidden_states,
+    w1,
+    w2,
+    topk_ids,
+    topk_weights,
+    project_experts,
+    *,
+    projection_plan=None,
 ) -> torch.Tensor:
     """Project bounded chunks with fixed tiles and sum in routing-slot order."""
     from rtp_llm.models_py.triton_kernels.moe.fixed_order_route_reduce import (
         fixed_order_fp32_route_reduce,
     )
 
-    tile, chunk_size = batch_invariant_moe_plan(
-        hidden_states, w1, w2, topk_ids, topk_weights
-    )
+    if projection_plan is None:
+        tile, chunk_size = batch_invariant_moe_plan(
+            hidden_states, w1, w2, topk_ids, topk_weights
+        )
+    else:
+        tile, chunk_size = projection_plan(hidden_states, topk_ids, topk_weights)
     output = hidden_states.new_empty(hidden_states.shape)
     with torch.cuda.device_of(hidden_states):
         for start in range(0, hidden_states.size(0), chunk_size):

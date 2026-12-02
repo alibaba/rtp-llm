@@ -26,7 +26,7 @@ from rtp_llm.models_py.triton_kernels.moe.fused_moe_kernel import (
 )
 from rtp_llm.utils.model_weight import W
 
-from .decode_capabilities import DecodeCapabilities, decode_capabilities
+from .decode_capabilities import decode_capabilities
 
 
 class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
@@ -64,19 +64,15 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
         self.E, self.N, self.K = self.w1.shape
         self.inter_size = self.N // 2
         self._batch_invariant = getattr(config, "batch_invariant", False) is True
-        if self._batch_invariant:
-            if not MoeConfigResolver.is_pure_tp_mode(config):
-                raise ValueError("batch-invariant experts require pure TP")
-            capabilities = DecodeCapabilities(
-                alignment=False, tuned_tiles=False, small_gemv=False
-            )
-        else:
-            capabilities = decode_capabilities(
-                self.w1,
-                self.top_k,
-                self.ep_size,
-                getattr(getattr(config, "model_config", None), "model_type", ""),
-            )
+        if self._batch_invariant and not MoeConfigResolver.is_pure_tp_mode(config):
+            raise ValueError("batch-invariant experts require pure TP")
+        capabilities = decode_capabilities(
+            self.w1,
+            self.top_k,
+            self.ep_size,
+            getattr(getattr(config, "model_config", None), "model_type", ""),
+            batch_invariant=self._batch_invariant,
+        )
         self._decode_alignment = capabilities.alignment
         self._decode_tiles = capabilities.tuned_tiles
         self._small_moe_gemv = capabilities.small_gemv

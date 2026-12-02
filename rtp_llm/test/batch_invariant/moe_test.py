@@ -57,6 +57,9 @@ class BatchInvariantMoeTest(unittest.TestCase):
         from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors import (
             triton_fused_executor,
         )
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.decode_capabilities import (
+            masked_histogram_available,
+        )
 
         experts, hidden_size, inter_size, top_k = 128, 128, 128, 8
 
@@ -108,6 +111,11 @@ class BatchInvariantMoeTest(unittest.TestCase):
         inputs, gate_weight, w1, w2 = (t.cuda() for t in (inputs, gate_weight, w1, w2))
         layer = _make_layer(gate_weight, w1, w2, top_k, batch_invariant=True)
         ordinary = _make_layer(gate_weight, w1, w2, top_k, batch_invariant=False)
+        self.assertEqual(
+            layer.fused_moe.fused_experts._decode_alignment,
+            masked_histogram_available(),
+        )
+        self.assertFalse(ordinary.fused_moe.fused_experts._decode_alignment)
         for instance in (layer, ordinary):
             self.assertEqual(instance.fused_moe.strategy_name, "no_quant_cpp")
         self.assertIs(

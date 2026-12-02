@@ -1,4 +1,4 @@
-"""Qwen4 BF16 MoE decode specializations and their kernel support domain."""
+"""MoE decode specializations and their kernel support domains."""
 
 import inspect
 from dataclasses import dataclass
@@ -22,13 +22,31 @@ def masked_histogram_available() -> bool:
 
 
 def decode_capabilities(
-    weight, top_k: int, ep_size: int, model_type: str = ""
+    weight,
+    top_k: int,
+    ep_size: int,
+    model_type: str = "",
+    *,
+    batch_invariant: bool = False,
 ) -> DecodeCapabilities:
-    if model_type not in ("qwen4_exp", "qwen4_exp_mtp"):
+    if not batch_invariant and model_type not in ("qwen4_exp", "qwen4_exp_mtp"):
         return DecodeCapabilities(False, False, False)
     cuda_bf16 = (
         weight.dtype == torch.bfloat16 and weight.is_cuda and torch.version.hip is None
     )
+    if batch_invariant:
+        # Stable integer route packing produces the same padded indices as
+        # the generic alignment. Both expert GEMMs keep their fixed BI tiles.
+        experts = weight.shape[0]
+        aligned = (
+            model_type == "qwen_3_moe"
+            and cuda_bf16
+            and 0 < experts <= 512
+            and experts & (experts - 1) == 0
+            and 0 < top_k <= 10
+            and masked_histogram_available()
+        )
+        return DecodeCapabilities(aligned, False, False)
     alignment = (
         cuda_bf16
         and weight.shape[0] == 512

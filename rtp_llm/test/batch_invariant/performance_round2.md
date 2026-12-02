@@ -13,6 +13,7 @@
 | 模型 | TP/EP | 并发 × 输入 / 输出 | 最大实际 decode batch 前 / 后 | 输出 tok/s 前 → 后 | 吞吐增益 | TTFT P50，ms 前 → 后 | TPOT P50，ms 前 → 后 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Qwen3-8B | 1/1 | 128 × 2048 / 256 | 127 / 127 | 2149.01 → 2865.57 | +33.34% | 5962 → 4634 | 35.96 → 26.41 |
+| Qwen3-30B-A3B | 1/1 | 32 × 2048 / 256 | 31 / 31 | 1068.03 → 1201.10 | +12.46% | 3489 → 3058 | 16.05 → 14.51 |
 
 Qwen3-8B 只应用 GQA 优化时测得 2160.51 tok/s，加入 dense MLP 调优后达到 2865.57 tok/s。
 
@@ -31,8 +32,19 @@ Qwen3-8B 只应用 GQA 优化时测得 2160.51 tok/s，加入 dense MLP 调优�
 | 本卡几何与阶段 | 64K，ms 前 → 后 | 128K，ms 前 → 后 |
 | --- | ---: | ---: |
 | Qwen3-8B，TP1，2048 行 prefill | 5.65 → 3.33 | 11.42 → 6.71 |
+| Qwen3-30B-A3B，TP1，2048 行 prefill | 5.46 → 3.30 | 11.35 → 6.64 |
 
-Qwen3-8B checkpoint 的原始上下文上限为 40,960。表中数据按实际头数构造长 KV 缓存，用于测量算子本身。实际服务负载见整模表。用同目录的 `qwen_attention_benchmark.py --baseline <旧 batch_invariant.py> --candidate <新 batch_invariant.py>` 可复现此表。`attention_test.py` 另外覆盖 1024 行 prefill 与短分块，以及 1、16、17 请求 decode 分发边界的逐位对照。
+Qwen3-8B、30B 两份 checkpoint 的原始上下文上限均为 40,960。这两行按实际头数构造长 KV 缓存，用于测量算子本身。实际服务负载见整模表。用同目录的 `qwen_attention_benchmark.py --baseline <旧 batch_invariant.py> --candidate <新 batch_invariant.py>` 可复现此表。`attention_test.py` 另外覆盖 1024 行 prefill 与短分块，以及 1、16、17 请求 decode 分发边界的逐位对照。
+
+### Qwen BF16 MoE 的 prefill
+
+对于大型 prefill，根据当前分块的路由数和本地专家数选择 M=64 的专家 GEMM，每个装入的权重分块供更多 token 使用。两次投影的 K 分块都保持 64，路由槽仍依序做 FP32 累加。每块平均不足 32 个路由的情况使用原分块，避免为稀疏的 decode 计算填充行。计时覆盖路由对齐、两次投影、激活和归约。改变路由并重放后，同时检查完整输出和批内固定请求。
+
+| 专家分片，2048 个输入 token | 本卡 ms 前 → 后 | 加速倍数 |
+| --- | ---: | ---: |
+| Qwen3-30B，TP1/EP1 | 1.348 → 0.788 | 1.71× |
+
+表中为本地专家性能，跨卡通信计入整模表。
 
 ## 复现算子对照
 
@@ -41,5 +53,6 @@ Qwen3-8B checkpoint 的原始上下文上限为 40,960。表中数据按实际�
 ```bash
 tests=rtp_llm/test/batch_invariant
 python -m rtp_llm.test.batch_invariant.qwen_linear_benchmark --baseline "$OLD_GQA" --mlp-only
+python -m rtp_llm.test.batch_invariant.qwen_moe_benchmark --prefill
 python "$tests/qwen_attention_benchmark.py" --baseline "$OLD_GQA" --candidate rtp_llm/models_py/determinism/batch_invariant.py
 ```
