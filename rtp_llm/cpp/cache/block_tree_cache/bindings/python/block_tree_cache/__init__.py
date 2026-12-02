@@ -401,8 +401,12 @@ def _load_library(path, *, with_host_region=False, with_storage=False):
         "close": (_U32, [_Ptr]),
         "execute_disk": (_U32, [_Ptr, _Operation, _P(_Buffer), _Size]),
     }
+    if hasattr(lib, "btc_set_metric_page_bytes_v1"):
+        signatures["set_metric_page_bytes_v1"] = (_U32, [_Ptr, _U64])
     if hasattr(lib, "btc_read_metrics_v1"):
         signatures["read_metrics_v1"] = (_U32, [_Ptr, _MetricsReader, _Ptr])
+    if hasattr(lib, "btc_read_metrics_v2"):
+        signatures["read_metrics_v2"] = (_U32, [_Ptr, _MetricsReader, _Ptr])
     if with_storage:
         signatures["open_with_storage_v1"] = (_U32, [_P(_Config), _P(StorageDriverV1), _P(_Ptr)])
         signatures["storage_buffers_released"] = (_U32, [_Ptr, _Operation])
@@ -640,8 +644,20 @@ class Cache:
         native = _pages(eligible)
         return self._check(self._lib.btc_reclaim(self._live(), pool, pressure, native, len(native)))
 
+    def set_metric_page_bytes(self, size: int) -> None:
+        set_size = getattr(self._lib, "btc_set_metric_page_bytes_v1", None)
+        if set_size is not None:
+            self._check(set_size(self._live(), size))
+
+    def take_diagnostic_metrics(self):
+        return self._take_metrics(getattr(self._lib, "btc_read_metrics_v2", None))
+
     def take_metrics(self):
-        read = getattr(self._lib, "btc_read_metrics_v1", None)
+        return self._take_metrics(None)
+
+    def _take_metrics(self, read):
+        if read is None:
+            read = getattr(self._lib, "btc_read_metrics_v1", None)
         if read is None:
             return ()
         values = []

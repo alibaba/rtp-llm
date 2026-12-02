@@ -242,6 +242,7 @@ class BtcTpuConnector(KVConnectorBase_V1, SupportsHMA):
         self.scheduler.attach_host(
             geometry.num_ranks, geometry.num_slots, (geometry.num_ranks, geometry.rank_bytes), storage,
             {item.rank: item.receipt_endpoint for item in reports},
+            metric_page_bytes=geometry.num_ranks * geometry.rank_bytes,
         )
 
     def flush_stores_before_update(self, metadata: BtcTpuMetadata):

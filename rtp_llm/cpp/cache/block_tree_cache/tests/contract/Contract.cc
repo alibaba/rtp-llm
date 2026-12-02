@@ -437,11 +437,28 @@ void shared_load_unsafe_failure() {
           "cancel is per request and last-rank failure is visible");
     check(btc_batch_get(batch.get()).work_count == 1, "unsafe target must keep its hold");
     check(btc_drain(cache.handle) == BTC_PENDING, "unsafe rank blocks shutdown");
+    auto frozenBlocks = [&] {
+        uint64_t frozen = 0;
+        check(btc_read_metrics_v2(
+                  cache.handle,
+                  [](void* output, const btc_metric_v1* points, size_t count) {
+                      for (size_t i = 0; i < count; ++i) {
+                          if (std::string_view(points[i].name) == "pool_blocks"
+                              && std::string_view(points[i].kind) == "DEVICE|0|frozen_ref")
+                              *static_cast<uint64_t*>(output) = points[i].value;
+                      }
+                  },
+                  &frozen) == BTC_OK,
+              "read Device freeze metrics");
+        return frozen;
+    };
+    check(frozenBlocks() == 1, "unknown I/O holds a measured frozen Device destination");
     cache.receipt(id, 4, BTC_TIMEOUT, true);
     batch = cache.poll();
     const auto& release = work(batch, BTC_WORK_RELEASE, 1);
     check(btc_batch_get(batch.get()).work_count == 1 && release.pages[0].source[0].hold == target.hold,
           "late safety releases the failed target and retains the original Host allocation");
+    check(frozenBlocks() == 0, "late safe receipt clears the frozen Device gauge");
     cache.finish(release);
     cache.close();
 }
@@ -805,6 +822,18 @@ void partitioned_demotion_and_disk_round_trip() {
     cache.finish(restore);
     const auto ready = cache.pollMatch(1);
     check(btc_plan_get(ready.get()).recoverable_tokens == 8, "Disk restore publishes usable Host");
+    std::array<uint64_t, 2> disk_bytes{};
+    check(btc_read_metrics_v2(
+              cache.handle,
+              [](void* output, const btc_metric_v1* points, size_t count) {
+                  auto& bytes = *static_cast<std::array<uint64_t, 2>*>(output);
+                  for (size_t i = 0; i < count; ++i) {
+                      if (std::string_view(points[i].name) == "disk_io_bytes")
+                          bytes[std::string_view(points[i].kind) == "write"] = points[i].value;
+                  }
+              },
+              &disk_bytes) == BTC_OK && disk_bytes[0] == target.size() && disk_bytes[1] == source.size(),
+          "measure physical Disk bytes through the metrics ABI");
     cache.close();
 }
 

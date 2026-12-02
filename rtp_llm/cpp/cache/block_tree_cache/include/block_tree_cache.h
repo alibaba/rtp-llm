@@ -352,7 +352,9 @@ typedef struct {
     uint32_t counter;
 } btc_metric_v1;
 typedef void (*btc_metrics_reader_v1)(void* opaque, const btc_metric_v1* samples, size_t count);
+BTC_API btc_status btc_set_metric_page_bytes_v1(btc_cache* cache, uint64_t bytes);
 BTC_API btc_status btc_read_metrics_v1(btc_cache* cache, btc_metrics_reader_v1 reader, void* opaque);
+BTC_API btc_status btc_read_metrics_v2(btc_cache* cache, btc_metrics_reader_v1 reader, void* opaque);
 BTC_API btc_batch_view btc_batch_get(const btc_batch* batch);
 BTC_API void btc_batch_free(btc_batch* batch);
 /* Mark a participant accepted, or complete it with a receipt. Unsettled

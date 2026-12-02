@@ -48,6 +48,7 @@ class DriverTest(unittest.TestCase):
         routes = {btc.WorkKind.HOST_TO_DEVICE: [0], btc.WorkKind.DEVICE_TO_HOST: [0]}
         groups = [btc.Group(0, btc.Rule.FULL, 1), btc.Group(1, btc.Rule.FULL, 1)]
         cache = btc.Cache(b"driver", 1, groups, host_slots=6, routes=routes, tiered_eviction=True, storage=storage)
+        cache.set_metric_page_bytes(32)
         for i in range(6):
             page = btc.Page(0, i, 1, i + 1)
             cache.publish([bytes([65 + i])], 1, [btc.Binding(btc.Position(i % 2, 1), (page,))])
@@ -71,6 +72,7 @@ class DriverTest(unittest.TestCase):
         metrics = {(name, kind): value for name, kind, value, _ in cache.take_metrics()}
         self.assertEqual(metrics["pool_slots", "host"], 6)
         self.assertEqual(metrics["transfer_pages", "device_to_host"], 6)
+        self.assertEqual(metrics["transfer_bytes", "device_to_host"], 6 * 32)
         self.assertEqual(metrics["storage_operations", "prepare_write"], 1)
         self.assertEqual(metrics["storage_failures", "prepare_write"], 1)
         self.assertEqual(metrics["storage_unsafe_replies", ""], 1)

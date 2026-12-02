@@ -28,12 +28,21 @@ class BtcMetricsTest(unittest.TestCase):
         second.add("matched_tokens", "host", 5)
         second.gauge("pool_free_slots", "host", 2)
         second.add("storage_duration", "read", 250_000)
+        second.gauge("pool_blocks", "HOST|0|frozen_ref", 2)
+        second.add("eviction_victim_skipped", "DEVICE|full|watermark|evict|frozen", 3)
         combined = first.aggregate(second)
         prom.observe(combined.data, 1)
         self.assertEqual(registry.get_sample_value("vllm:btc_matched_tokens_total", {"engine": "1", "tier": "host"}), 9)
         self.assertEqual(registry.get_sample_value("vllm:btc_pool_free_slots", {"engine": "1", "tier": "host"}), 2)
         self.assertEqual(registry.get_sample_value("vllm:btc_storage_duration_seconds_total", {"engine": "1", "phase": "read"}), 0.25)
         self.assertIsNone(registry.get_sample_value("vllm:btc_pool_free_slots", {"engine": "0", "tier": "host"}))
+        self.assertEqual(registry.get_sample_value("vllm:btc_pool_blocks", {
+            "engine": "1", "tier": "HOST", "pool": "0", "state": "frozen_ref",
+        }), 2)
+        self.assertEqual(registry.get_sample_value("vllm:btc_eviction_victim_skipped_total", {
+            "engine": "1", "tier": "DEVICE", "group_type": "full",
+            "trigger": "watermark", "mode": "evict", "reason": "frozen",
+        }), 3)
         combined.reset()
         self.assertTrue(combined.is_empty())
 

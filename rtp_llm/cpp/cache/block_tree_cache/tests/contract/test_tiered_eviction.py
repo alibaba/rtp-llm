@@ -45,6 +45,8 @@ class TieredEvictionTest(unittest.TestCase):
         cache.complete([Receipt(copy.id, 0, Result.SUCCESS, True)])
         cache.balance_device(17, 10, 1, pages)
         self.assertEqual([w.id for w in cache.poll().work], [copy.id])
+        metrics = {(name, key): value for name, key, value, _ in cache.take_metrics()}
+        self.assertEqual(metrics["eviction_triggers", "device_watermark"], 1)
         i = keys.index(item.key)
         self.assertEqual(cache.installed_device_pages([keys[i]], [bindings[i]]), (True,))
         self.assertEqual(cache.host_capacity(0), (8, 7))

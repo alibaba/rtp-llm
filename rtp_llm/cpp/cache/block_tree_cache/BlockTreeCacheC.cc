@@ -384,6 +384,7 @@ btc_cache::btc_cache(const btc_config& config, const btc_host_region* host_regio
         if (directory.empty() || directory.find('\0') != std::string::npos)
             throw std::invalid_argument("Invalid Disk path");
         disk_files = std::make_unique<DiskFiles>(directory);
+        metrics->useInternalDisk();
     }
     BlockTreeCacheConfig options;
     options.enable_host_cache = host_capacity != 0;
@@ -403,7 +404,7 @@ btc_cache::btc_cache(const btc_config& config, const btc_host_region* host_regio
         storage = driver ? makeDriverStorage(*this, *driver) : makeHostStorage(*this, config);
     auto workers = std::make_unique<BlockTreeTaskPool>(1, 0, "btc_host");
     task_pool    = workers.get();
-    auto reclaimer = std::make_shared<BlockTreeReclaimer>();
+    auto reclaimer = std::make_shared<BlockTreeReclaimer>(metrics);
     RankTransferTransport wire;
     wire.prepare = [this, reclaimer](const TransferTask& task) { return prepareWorkerCopy(*this, task, reclaimer); };
     auto coordinator = std::make_shared<MultiRankBlockTransferEngine>(sets, std::move(wire));
@@ -566,8 +567,16 @@ btc_status btc_host_capacity(btc_cache* handle, uint32_t group, size_t* total, s
         return BTC_OK;
     });
 }
-btc_status btc_read_metrics_v1(btc_cache* c, btc_metrics_reader_v1 reader, void* opaque) {
+btc_status btc_set_metric_page_bytes_v1(btc_cache* c, uint64_t bytes) {
     return locked(c, [&](btc_cache& cache) {
+        cache.metrics->setPageBytes(bytes);
+        return BTC_OK;
+    });
+}
+static btc_status readMetrics(btc_cache* c, btc_metrics_reader_v1 reader, void* opaque, bool diagnostics) {
+    return locked(c, [&](btc_cache& cache) {
+        if (!cache.native)
+            return BTC_CLOSED;
         if (!reader)
             throw std::invalid_argument("A metrics reader is required");
         std::vector<btc_metric_v1> points;
@@ -581,16 +590,47 @@ btc_status btc_read_metrics_v1(btc_cache* c, btc_metrics_reader_v1 reader, void*
             return labels.back().c_str();
         };
         size_t host_total = 0, host_free = 0, disk_total = 0, disk_free = 0;
+        const auto snapshot_pool = [&](const IBlockPool& pool, uint64_t start) {
+            const auto stats = pool.referenceStats();
+            const auto& tree = stats.tree;
+            if (!diagnostics)
+                return tree;
+            const auto kind = std::string(CacheMetricsSnapshot::poolType(pool)) + "|" + std::to_string(start);
+            const auto gauge = [&](const char* field, size_t value) {
+                emit("pool_blocks", label(kind + "|" + field), value);
+            };
+            gauge("cache_ref", tree.blocksWithRef(BlockTreeRefType::CACHE));
+            gauge("load_ref", tree.blocksWithRef(BlockTreeRefType::LOAD));
+            gauge("eviction_ref", tree.blocksWithRef(BlockTreeRefType::EVICT));
+            gauge("frozen_ref", tree.blocksWithRef(BlockTreeRefType::FROZEN));
+            gauge("request_ref", stats.request_ref_blocks);
+            gauge("remote_connector_ref", stats.remote_connector_ref_blocks);
+            gauge("pd_connector_ref", stats.pd_connector_ref_blocks);
+            gauge("retired", pool.retiredBlocksNum());
+            if (pool.poolType() != BlockPoolType::DEVICE) {
+                gauge("total", tree.total_blocks);
+                gauge("free", tree.free_blocks);
+                gauge("used", tree.total_blocks - tree.free_blocks);
+                gauge("active", tree.active_blocks);
+                gauge("available", tree.free_blocks + tree.cache_only_blocks);
+            }
+            const auto bytes = pool.blockSizeBytes();
+            emit("pool_block_size_bytes", label(kind), bytes ? bytes : cache.metrics->pageBytes());
+            return stats.tree;
+        };
+        snapshot_pool(*cache.device, 0);
         std::set<const IBlockPool*> counted;
         for (const auto& group : cache.groups) {
             const auto& pools = group.set->pools();
             if (pools.host && counted.insert(pools.host.get()).second) {
-                host_total += pools.host->totalBlocksNum();
-                host_free += pools.host->freeBlocksNum();
+                const auto stats = snapshot_pool(*pools.host, group.host_start);
+                host_total += stats.total_blocks;
+                host_free += stats.free_blocks;
             }
             if (pools.disk && counted.insert(pools.disk.get()).second) {
-                disk_total += pools.disk->totalBlocksNum();
-                disk_free += pools.disk->freeBlocksNum();
+                const auto stats = snapshot_pool(*pools.disk, group.disk_start);
+                disk_total += stats.total_blocks;
+                disk_free += stats.free_blocks;
             }
         }
         emit("pool_slots", "host", host_total);
@@ -605,8 +645,19 @@ btc_status btc_read_metrics_v1(btc_cache* c, btc_metrics_reader_v1 reader, void*
         emit("queue_depth", "transfer_pending", cache.transfers->size());
         if (cache.storage)
             emit("queue_depth", "storage_pending", cache.storage->pendingOperations());
-        emit("tree_nodes", "", cache.native->getStats().tree_node_count);
+        const auto stats = cache.native->getStats();
+        emit("tree_nodes", "", stats.tree_node_count);
+        cache.native->reportMetrics();
         const auto counters = cache.metrics->take();
+        if (diagnostics) {
+            emit("evictable_candidates", "DEVICE", stats.device_heap_total_size);
+            emit("evictable_candidates", "HOST", stats.host_heap_total_size);
+            emit("evictable_candidates", "DISK", stats.disk_heap_total_size);
+            for (const auto& [key, value] : cache.metrics->gauges())
+                emit(key.first.data(), label(key.second), value);
+            for (const auto& [key, value] : counters.diagnostics)
+                emit(key.first.data(), label(key.second), value, true);
+        }
         constexpr std::array<const char*, 4> tiers{"device", "host", "disk", "remote"};
         constexpr std::array<const char*, 4> storage_phases{"lookup", "read", "prepare_write", "publish"};
         for (size_t i = 0; i < counters.transfers.size(); ++i) {
@@ -643,6 +694,12 @@ btc_status btc_read_metrics_v1(btc_cache* c, btc_metrics_reader_v1 reader, void*
         reader(opaque, points.data(), points.size());
         return BTC_OK;
     });
+}
+btc_status btc_read_metrics_v1(btc_cache* c, btc_metrics_reader_v1 reader, void* opaque) {
+    return readMetrics(c, reader, opaque, false);
+}
+btc_status btc_read_metrics_v2(btc_cache* c, btc_metrics_reader_v1 reader, void* opaque) {
+    return readMetrics(c, reader, opaque, true);
 }
 btc_status btc_installed_device_pages(btc_cache* handle, btc_keys keys, const btc_binding* bindings,
                                       size_t count, uint8_t* installed) {
@@ -845,8 +902,12 @@ btc_status btc_balance_device(btc_cache* c, uint64_t pool, size_t total, size_t 
         }
         if (deviceBalanceNeeded(cache, pool, total, free_slots)) {
             const auto slots = deviceSlots(cache, pool, pages, n, false);
+            auto& active = cache.device_watermark_rounds[pool];
+            const bool was_active = active;
             cache.native->balanceDevicePages(*cache.device, slots.all, slots.eligible_slots, total, free_slots,
-                                             slots.returning, cache.device_watermark_rounds[pool]);
+                                             slots.returning, active);
+            if (!was_active && active)
+                cache.metrics->reportDeviceWatermarkRound();
         }
         return BTC_OK;
     });
@@ -941,6 +1002,7 @@ btc_status btc_execute_disk(btc_cache* c, btc_operation id, const btc_buffer* bu
                 const bool  write = kind == BTC_WORK_HOST_TO_DISK;
                 const auto& disk  = write ? pages[i].target : pages[i].source;
                 cache.disk_files->copy(write, disk.at(0).slot, buffers[i].data, buffers[i].size, id.operation);
+                cache.metrics->recordDiskBytes(write, buffers[i].size);
             }
         } catch (...) {
             cache.transfers->endDisk(id);

@@ -144,12 +144,12 @@ class BtcScheduler:
     def host_attached(self) -> bool:
         return self._native is not None
 
-    def attach_host(self, num_ranks, capacity, layout, storage, receipt_endpoints):
+    def attach_host(self, num_ranks, capacity, layout, storage, receipt_endpoints, *, metric_page_bytes: int = 0):
         assert not self.host_attached and self._remote is None, "BTC Host layout is already attached"
         self._num_ranks = num_ranks
         self._capacity = capacity
         self._remote = storage
-        self._open(layout)
+        self._open(layout, metric_page_bytes)
         if self.early_receipts is not None:
             try:
                 self.early_receipts.start(receipt_endpoints, num_ranks)
@@ -157,7 +157,7 @@ class BtcScheduler:
                 self.close()
                 raise
 
-    def _open(self, layout: object) -> None:
+    def _open(self, layout: object, metric_page_bytes: int = 0) -> None:
         self._layout_identity = layout
         namespace = json.dumps(
             (1, self._model_identity, self.group_sizes, self.last_checkpoint, layout),
@@ -170,6 +170,9 @@ class BtcScheduler:
                 namespace, self.step, self._groups, host_slots=self._capacity, routes=routes,
                 tiered_eviction=True, storage=self._remote,
             )
+            set_page_bytes = getattr(self._native, "set_metric_page_bytes", None)
+            if set_page_bytes is not None and metric_page_bytes:
+                set_page_bytes(metric_page_bytes)
         except BaseException:
             self._close_storage()
             raise
@@ -261,12 +264,19 @@ class BtcScheduler:
     def take_metrics(self) -> BtcMetricStats:
         stats, self._metrics = self._metrics, BtcMetricStats()
         if self._native is not None:
-            read = getattr(self._native, "take_metrics", None)
+            read = getattr(self._native, "take_diagnostic_metrics", None)
+            if read is None:
+                read = getattr(self._native, "take_metrics", None)
             if read is not None:
                 for name, kind, value, counter in read():
                     (stats.add if counter else stats.gauge)(name, kind, value)
             stats.gauge("pool_slots", "device", self.pool.num_gpu_blocks - 1)
-            stats.gauge("pool_free_slots", "device", self.pool.get_num_free_blocks())
+            free = self.pool.get_num_free_blocks()
+            total = self.pool.num_gpu_blocks - 1
+            stats.gauge("pool_free_slots", "device", free)
+            stats.gauge("pool_blocks", "DEVICE|0|total", total)
+            stats.gauge("pool_blocks", "DEVICE|0|free", free)
+            stats.gauge("pool_blocks", "DEVICE|0|used", total - free)
             stats.gauge("pending_admissions", "", len(self._admissions))
         return stats
 
