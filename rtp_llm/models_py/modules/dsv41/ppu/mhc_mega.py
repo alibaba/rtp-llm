@@ -166,7 +166,7 @@ class PPUMegaMHC:
         if residual.ndim != 3 or tuple(residual.shape[1:]) != (4, 5120):
             return "layout"
         rows = residual.shape[0]
-        if not 0 < rows <= 16384:
+        if rows == 0:
             return "rows"
         device = residual.device
         contracts = (

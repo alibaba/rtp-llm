@@ -161,7 +161,7 @@ def _local_prefill_aiu_prenorm_enabled(state, residual):
         ))
         or model is None or getattr(model, "_is_speculative", False)
         or residual.ndim != 3 or residual.shape[1:] != (4, 5120)
-        or not 1024 <= residual.shape[0] <= 16384
+        or residual.shape[0] < 1024
         or residual.dtype != torch.bfloat16 or residual.device.type != "cuda"
         or not residual.is_contiguous()
     ):

@@ -403,7 +403,7 @@ def _hc_mix_stats_partials(x_flat, hc_fn, *, aiu_prenorm=False):
     block_m = _block_m_for(m)
     grid_m = triton.cdiv(m, block_m)
     if (
-        aiu_prenorm and 1024 <= m <= 16384 and k == 20480 and mix == 24
+        aiu_prenorm and m >= 1024 and k == 20480 and mix == 24
         and x_flat.dtype == torch.bfloat16 and x_flat.is_contiguous()
         and hc_fn.is_contiguous() and torch.cuda.get_device_capability(x_flat.device) == (8, 9)
     ):

@@ -30,6 +30,8 @@ from rtp_llm.models_py.modules.dsv41.ppu.topk import deepselect_ops, select_toke
 
 # Bound the live BF16 logits slab and the concatenated FP4 keys separately.
 _SCORE_BYTES = 1 << 30
+# A wide call can use a larger slab without growing with the whole group.
+_WIDE_SCORE_BYTES = 4 * _SCORE_BYTES
 _MAX_BANK_ROWS = 1 << 20
 _KEY_ALIGNMENT = 256
 _L20_TILED_POOL_ENV = "RTP_V41_PPU_PREFILL_L20_TILED_POOL"
@@ -60,9 +62,11 @@ class ScoreGroup:
     width: int
     tile_rows: int
 
-    def tiles(self):
-        for start in range(self.rows.start, self.rows.stop, self.tile_rows):
-            yield slice(start, min(start + self.tile_rows, self.rows.stop))
+    def tiles(self, *, start=None, tile_rows=None):
+        first = self.rows.start if start is None else start
+        step = self.tile_rows if tile_rows is None else tile_rows
+        for left in range(first, self.rows.stop, step):
+            yield slice(left, min(left + step, self.rows.stop))
 
 
 def score_groups(request_slices, counts, rows, heads, *, sparse_width=0, score_bytes=_SCORE_BYTES):
@@ -427,8 +431,8 @@ def _supports_nan_sentinel(select):
 
 
 def _try_dense_topk_nan_retry(logits, ends, output, *, wide=False, single=False):
-    allowed_rows = (16384,) if single else (4096, 8192)
-    if (logits.ndim != 2 or logits.shape[0] not in allowed_rows or logits.shape[1] != 65536
+    if (logits.ndim != 2 or logits.shape[1] != 65536
+            or (not wide and logits.shape[0] not in (4096, 8192))
             or ends.dtype != torch.int32 or not ends.is_contiguous()
             or not token_topk.is_supported(logits, ends, out=output, disposable=True)
             or torch.cuda.current_stream(logits.device) != torch.cuda.default_stream(logits.device)):
@@ -505,8 +509,7 @@ def run(groups, index_q, weights, context, cache, shared, out, *, source, ratio,
                    and env_value(L20_SAIL_REFINEMENTS) == "1")
     for group in groups:
         group_rows = group.rows.stop - group.rows.start
-        wide_group = (wide and group.width == 65536 and group.tile_rows == 8192
-                      and group_rows in (4096, 8192, 16384))
+        wide_group = wide and group.width == 65536 and group.tile_rows == 8192
         if reuse_l20 and all(count == 131072 for count in group.counts):
             keys = _pack_or_reuse_l20_keys(cache, source, group, shared, index_q.device)
         else:
@@ -530,35 +533,40 @@ def run(groups, index_q, weights, context, cache, shared, out, *, source, ratio,
             positions = context.positions[group.rows]
             visible = torch.minimum(((positions + 1) // ratio).clamp_min(0), counts).to(torch.int32)
             packed_q = absolute_ends = None
-        if (wide_group and group_rows == 16384 and env_value(_SINGLE_DENSE_SELECT_ENV) == "1"
+        next_row = group.rows.start
+        if (wide_group and group_rows > group.tile_rows and env_value(_SINGLE_DENSE_SELECT_ENV) == "1"
                 and not shared.get("single_dense_allocation_failed")):
             from rtp_llm.models_py.modules.dsv41.ppu.local_prefill_indexer_quant import try_pack_dense_queries
 
-            q = try_pack_dense_queries(index_q[group.rows])
-            if q is not None:
+            wide_rows = _WIDE_SCORE_BYTES // (2 * group.width)
+            for tile in group.tiles(tile_rows=wide_rows):
+                rows = tile.stop - tile.start
+                if rows <= group.tile_rows:
+                    break
+                local = slice(tile.start - group.rows.start, tile.stop - group.rows.start)
+                tile_visible = visible[local]
                 try:
-                    # DeepSelect and its retry/finite filter use the visible
-                    # prefix. A rejected single pass falls back to masked tiles.
+                    q = try_pack_dense_queries(index_q[tile])
+                    if q is None:
+                        break
                     logits = dense_logits(
-                        q, keys, weights[group.rows], offsets, visible, group.width,
+                        q, keys, weights[tile], offsets[local], tile_visible, group.width,
                         mask_tail=env_value(_DEEPSELECT_UNMASKED_TAIL_ENV) != "1",
                     )
                 except torch.cuda.OutOfMemoryError:
-                    # Scoring is disposable and has published no selection.
-                    # Recover using two bounded tiles on allocators without
-                    # a contiguous two-GiB score buffer.
+                    # The current tile has published no output. Retry it and the
+                    # remaining rows using the regular score budget.
                     shared["single_dense_allocation_failed"] = True
-                    logits = None
-                del q
-                if logits is not None:
-                    selected = _try_dense_topk_nan_retry(
-                        logits, visible, out[group.rows], wide=True, single=True,
-                    )
-                    del logits
-                    if selected:
-                        scores.append((group_rows, group.width))
-                        continue
-        for tile in group.tiles():
+                    break
+                finally:
+                    q = None
+                selected = _try_dense_topk_nan_retry(logits, tile_visible, out[tile], wide=True, single=True)
+                del logits
+                if not selected:
+                    break
+                scores.append((rows, group.width))
+                next_row = tile.stop
+        for tile in group.tiles(start=next_row):
             local = slice(tile.start - group.rows.start, tile.stop - group.rows.start)
             tile_visible = visible[local]
             query = index_q[tile]

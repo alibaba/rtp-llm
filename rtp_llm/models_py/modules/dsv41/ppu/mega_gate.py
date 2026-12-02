@@ -34,7 +34,6 @@ TOP_K = 6
 DRAFT_NUM_EXPERTS = 128
 DRAFT_TOP_K = 3
 COMM_SLOTS = 8
-MAX_PREFILL_ROWS = 16384
 MAX_DECODE_ROWS = 2048
 _FP32_MAX = 3.4028234663852886e38
 
@@ -438,7 +437,7 @@ class PPUMegaGate:
             or not _dense(valid_mask, (rows,), torch.bool, hidden.device)
         ):
             return None
-        if rows > (MAX_PREFILL_ROWS if phase == "prefill" else MAX_DECODE_ROWS):
+        if phase != "prefill" and rows > MAX_DECODE_ROWS:
             return None
         if hidden.data_ptr() % 16 or router_weight.data_ptr() % 16:
             return None

@@ -14,7 +14,7 @@ def _pack_dense_queries(
     first_request=0, request_count=0, positions_stride: tl.constexpr = 0,
     requests_stride: tl.constexpr = 0, width: tl.constexpr = 0,
 ):
-    rows = tl.program_id(0) * 4 + tl.arange(0, 4)
+    rows = tl.program_id(0).to(tl.int64) * 4 + tl.arange(0, 4)
     groups = tl.arange(0, 4)
     columns = tl.arange(0, 32)
     offsets = rows[:, None, None] * 128 + groups[None, :, None] * 32 + columns[None, None, :]
@@ -67,10 +67,10 @@ def _pack_dense_queries(
             tl.store(bounds + 2 * tokens + token, start + visible)
 
 
-def _supported_query(query, token_counts):
+def _supported_query(query):
     return not (
         type(query) is not torch.Tensor or query.layout != torch.strided
-        or query.ndim != 3 or query.shape[0] not in token_counts
+        or query.ndim != 3 or query.shape[0] == 0
         or query.shape[1:] != (32, 128) or query.dtype != torch.bfloat16
         or query.is_neg() or query.is_conj() or not _ppu_fast_path(query)
         or torch.is_grad_enabled() or torch.cuda.is_current_stream_capturing()
@@ -87,7 +87,7 @@ def _allocate_packed_queries(query):
 
 def try_pack_dense_queries(query):
     """Return the existing FP4 payload and int32 scale ABI for admitted tiles."""
-    if not _supported_query(query, (4096, 8192, 16384)):
+    if not _supported_query(query):
         return None
     packed = _allocate_packed_queries(query)
     _pack_dense_queries[(query.shape[0] * 8,)](
@@ -100,7 +100,7 @@ def try_pack_l20_queries(query, positions, requests, first_request, request_coun
     """Pack compact Q and MQA bounds in one launch for a uniform K bank."""
     if not (
         0 < request_count <= 8 and width == 131072
-        and _supported_query(query, (140 * request_count,))
+        and _supported_query(query) and query.shape[0] == 140 * request_count
         and all(type(vector) is torch.Tensor and vector.layout == torch.strided
                 and vector.ndim == 1 and vector.shape[0] == query.shape[0]
                 and vector.device == query.device and vector.dtype in (torch.int32, torch.int64)

@@ -64,11 +64,12 @@ class LocalPrefillAIURouting(unittest.TestCase):
             self.addCleanup(mocked.stop)
 
     @torch.inference_mode()
-    def test_default_off_supported_geometry_and_rollback(self):
+    def test_default_on_supported_geometry_and_rollback(self):
         with patch.dict(os.environ):
             os.environ.pop(ENV, None)
-            self.assertFalse(_local_prefill_aiu_prenorm_enabled(_local_state(), _metadata()))
-        for rows in (1024, 4096, 4097, 16384):
+            os.environ.pop("RTP_V41_PPU_AIU_PRENORM", None)
+            self.assertTrue(_local_prefill_aiu_prenorm_enabled(_local_state(), _metadata()))
+        for rows in (1024, 4096, 4097, 16384, 32768, 32769, 65537):
             self.assertTrue(_local_prefill_aiu_prenorm_enabled(
                 _local_state(), _metadata((rows, 4, 5120)),
             ))
@@ -79,7 +80,7 @@ class LocalPrefillAIURouting(unittest.TestCase):
             self.assertFalse(_local_prefill_aiu_prenorm_enabled(state, _metadata()))
         for residual in (
             _metadata((140, 4, 5120)), _metadata((1023, 4, 5120)),
-            _metadata((16385, 4, 5120)), _metadata((0, 4, 5120)),
+            _metadata((0, 4, 5120)),
             _metadata((4096, 4, 4096)), _metadata((4096, 1, 4, 5120)),
             _metadata(dtype=torch.float32), _metadata(device="cpu"), _metadata(dense=False),
         ):

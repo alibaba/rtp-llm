@@ -215,11 +215,77 @@ class LocalPrefillIndexerDeviceTest(unittest.TestCase):
             self.assertTrue(logits[span, len(keys):].isneginf().all())
 
     @torch.no_grad()
+    def test_wide_dense_group_resumes_after_second_tile_allocation_failure(self):
+        if batch.deepselect_ops(torch.empty(1, device="cuda", dtype=torch.bfloat16)) is None:
+            self.skipTest("requires the DeepSelect wheel")
+        rows, width, k = 57345, 65536, batch.token_topk.K
+        spans = (slice(0, 32768), slice(32768, rows))
+        groups = batch.score_groups(spans, (width, width), rows, 32)
+        query = torch.randn((rows, 32, 128), device="cuda", dtype=torch.bfloat16)
+        weights = torch.rand((rows, 32), device="cuda")
+        keys = [batch._quantized_indexer_query(torch.randn(width, 128, device="cuda", dtype=torch.bfloat16))
+                for _ in spans]
+        cache = SimpleNamespace(read_indexer_fp4=lambda _layer, request, **_:
+                                (keys[request].values, keys[request].scales))
+        tokens = torch.arange(rows, device="cuda")
+        context = SimpleNamespace(positions=4095 + tokens.remainder(16) * 2,
+                                  request_ids=(tokens >= spans[0].stop).long())
+
+        def run(output, shared):
+            return batch.run(
+                groups, query, weights, context, cache, shared, output,
+                source=2, ratio=2, candidates=None, block=8, candidate_k=0, dense=True,
+                publish=False, local_token_topk=True,
+                store_dense_topk=lambda *args, **kwargs: self.fail("DeepSelect declined an admitted tile"),
+                sparse_plan=None,
+            )
+
+        reference = torch.empty((rows, k), device="cuda", dtype=torch.int32)
+        self.assertEqual(run(reference, {}), [(32768, width), (24577, width)])
+
+        output = torch.empty_like(reference)
+        score = batch.dense_logits
+
+        def fail_second_tile(q, keys, weights, starts, visible, width, **kwargs):
+            if visible.numel() == 24577:
+                raise torch.cuda.OutOfMemoryError("injected wide score allocation failure")
+            return score(q, keys, weights, starts, visible, width, **kwargs)
+
+        shared = {}
+        with patch.object(batch, "dense_logits", side_effect=fail_second_tile):
+            self.assertEqual(run(output, shared), [(32768, width), *((8192, width),) * 3, (1, width)])
+        self.assertTrue(shared["single_dense_allocation_failed"])
+        torch.testing.assert_close(output[:32768], reference[:32768], rtol=0, atol=0)
+
+        # The wide and narrow launches can select different IDs tied at the
+        # BF16 cutoff. Validate those rows against an independent TopK.
+        different = (output != reference).any(dim=1).nonzero().flatten()
+        bank = batch._pack_keys(cache, 2, groups[0])
+        for selected_rows in different.split(128):
+            if not selected_rows.numel():
+                continue
+            packed = batch._quantized_indexer_query(query[selected_rows])
+            starts = context.request_ids[selected_rows].int() * width
+            visible = ((context.positions[selected_rows] + 1) // 2).int()
+            scores = batch.dense_logits(packed, bank, weights[selected_rows], starts, visible, width)
+            expected = scores.topk(k, dim=1).values
+            for ids in (output[selected_rows], reference[selected_rows]):
+                self.assertTrue(bool(((ids >= 0) & (ids < visible[:, None])).all()))
+                self.assertTrue(bool((ids.sort(dim=1).values.diff(dim=1) > 0).all()))
+                selected = scores.gather(1, ids.long()).sort(dim=1, descending=True).values
+                torch.testing.assert_close(selected, expected, rtol=0, atol=0)
+
+    @torch.no_grad()
     def test_dense_single_deepselect_ignores_unwritten_tail(self):
         wheel = batch.deepselect_ops(torch.empty(1, device="cuda", dtype=torch.bfloat16))
         if wheel is None:
             self.skipTest("requires the DeepSelect wheel")
-        rows, width, k = 16384, 65536, batch.token_topk.K
+        for rows in (16384, 32768):
+            with self.subTest(rows=rows):
+                self._check_dense_single_deepselect_ignores_unwritten_tail(wheel, rows)
+
+    def _check_dense_single_deepselect_ignores_unwritten_tail(self, wheel, rows):
+        width, k = 65536, batch.token_topk.K
         scores = torch.empty((rows, width), device="cuda", dtype=torch.bfloat16)
         score_bits = scores.view(torch.int16)
         ends = torch.empty(rows, device="cuda", dtype=torch.int32)
