@@ -33,8 +33,9 @@ constexpr char COMPACTION_SUFFIX[] = ".tmp";
 
 class HistoryDirectoryLock {
 public:
-    explicit HistoryDirectoryLock(const std::filesystem::path &directory)
-        : _fd(::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC))
+    HistoryDirectoryLock(const std::filesystem::path &directory, bool shared)
+        : _shared(shared)
+        , _fd(shared ? ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1)
     {
         if (_fd < 0) {
             return;
@@ -56,9 +57,10 @@ public:
     }
     HistoryDirectoryLock(const HistoryDirectoryLock &) = delete;
     HistoryDirectoryLock &operator=(const HistoryDirectoryLock &) = delete;
-    bool valid() const { return _fd >= 0; }
+    bool valid() const { return !_shared || _fd >= 0; }
 
 private:
+    bool _shared;
     int _fd;
 };
 
@@ -272,6 +274,43 @@ bool ReplayHistoryStore::configure(const std::string &directory,
                                    const std::string &legacyDirectory)
 {
     std::lock_guard<std::mutex> lock(_mutex);
+    _sharedFile = true;
+    return configureLocked(directory, historyLimit, legacyDirectory);
+}
+
+bool ReplayHistoryStore::configureClient(const std::string &directory,
+                                          size_t totalHistoryLimit, int32_t clientIndex,
+                                          int32_t clientCount,
+                                          const std::string &legacyDirectory)
+{
+    if (directory.empty() || clientCount <= 0 || clientIndex < -1 ||
+        clientIndex >= clientCount || static_cast<size_t>(clientCount) > totalHistoryLimit) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(_mutex);
+    std::filesystem::path path(directory);
+    if (clientIndex < 0) {
+        // Native clients without a frontend index already have a key derived
+        // from their advertised Client identity.
+        const std::filesystem::path key(legacyDirectory);
+        if (!isHistoryKeyDirectory(key)) {
+            return false;
+        }
+        path /= "client-" + key.filename().string();
+    } else if (clientIndex > 0) {
+        path /= "client-" + std::to_string(clientIndex);
+    }
+    // Frontend zero keeps the existing file; every other frontend has its own.
+    const auto limit = totalHistoryLimit / clientCount +
+                       (clientIndex >= 0 &&
+                        static_cast<size_t>(clientIndex) < totalHistoryLimit % clientCount);
+    _sharedFile = false;
+    return configureLocked(path.string(), limit, clientIndex == 0 ? legacyDirectory : "");
+}
+
+bool ReplayHistoryStore::configureLocked(const std::string &directory, size_t historyLimit,
+                                         const std::string &legacyDirectory)
+{
     if (_indexedFd >= 0) {
         ::close(_indexedFd);
         _indexedFd = -1;
@@ -293,7 +332,7 @@ bool ReplayHistoryStore::configure(const std::string &directory,
         return false;
     }
     const std::filesystem::path historyDirectory(directory);
-    HistoryDirectoryLock diskLock(historyDirectory);
+    HistoryDirectoryLock diskLock(historyDirectory, _sharedFile);
     if (!diskLock.valid()) {
         return false;
     }
@@ -319,7 +358,7 @@ bool ReplayHistoryStore::configure(const std::string &directory,
             return false;
         }
     }
-    if (!scanLocked()) {
+    if (!scanLocked(0)) {
         _dataFile.clear();
         _index.clear();
         return false;
@@ -339,22 +378,35 @@ bool ReplayHistoryStore::configure(const std::string &directory,
 
 bool ReplayHistoryStore::refreshLocked() const
 {
+    if (!_sharedFile) {
+        return true;
+    }
     struct stat indexed;
     struct stat current;
     if (_indexedFd >= 0 && ::fstat(_indexedFd, &indexed) == 0 &&
         ::stat(_dataFile.c_str(), &current) == 0 &&
         indexed.st_dev == current.st_dev && indexed.st_ino == current.st_ino &&
-        current.st_size >= 0 && static_cast<uint64_t>(current.st_size) == _validDataSize) {
-        return true;
+        current.st_size >= 0 && static_cast<uint64_t>(current.st_size) >= _validDataSize) {
+        // Writers only append to this inode. Compaction replaces it under the directory lock.
+        return static_cast<uint64_t>(current.st_size) == _validDataSize ||
+               scanLocked(_validDataSize);
     }
-    return scanLocked();
+    return scanLocked(0);
 }
 
-bool ReplayHistoryStore::scanLocked() const
+bool ReplayHistoryStore::scanLocked(uint64_t offset) const
 {
-    _index.clear();
-    _persistedRecordCount = 0;
-    _incompatibleRecordCount = 0;
+    // Invalidate the cached identity until the scan commits, so an I/O error
+    // followed by a retry rebuilds any partially updated in-memory index.
+    if (_indexedFd >= 0) {
+        ::close(_indexedFd);
+        _indexedFd = -1;
+    }
+    if (offset == 0) {
+        _index.clear();
+        _persistedRecordCount = 0;
+        _incompatibleRecordCount = 0;
+    }
     std::ifstream input(_dataFile, std::ios::binary);
     if (!input) {
         return false;
@@ -365,8 +417,10 @@ bool ReplayHistoryStore::scanLocked() const
         return false;
     }
     const auto fileSize = static_cast<uint64_t>(endPosition);
-    input.seekg(0, std::ios::beg);
-    uint64_t offset = 0;
+    if (offset > fileSize ||
+        !input.seekg(static_cast<std::streamoff>(offset), std::ios::beg)) {
+        return false;
+    }
     while (offset <= fileSize && fileSize - offset >= HEADER_SIZE) {
         uint32_t magic = 0;
         uint32_t version = 0;
@@ -415,16 +469,12 @@ bool ReplayHistoryStore::scanLocked() const
              (version == RECORD_VERSION &&
               dataVersion == HISTORY_PAYLOAD_VERSION));
         if (compatible) {
-            _index.push_back({eventTimeUs, offset, offset + HEADER_SIZE,
-                              payloadSize, checksum, version});
+            indexRecordLocked({eventTimeUs, offset, offset + HEADER_SIZE,
+                               payloadSize, checksum, version});
         } else {
             ++_incompatibleRecordCount;
         }
         offset += HEADER_SIZE + payloadSize;
-        input.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-        if (!input) {
-            break;
-        }
     }
     input.close();
     if (offset != fileSize) {
@@ -435,15 +485,6 @@ bool ReplayHistoryStore::scanLocked() const
         }
     }
     _validDataSize = offset;
-    std::sort(_index.begin(), _index.end(), [](const auto &left, const auto &right) {
-        return left.eventTimeUs != right.eventTimeUs
-                   ? left.eventTimeUs < right.eventTimeUs
-                   : left.recordOffset < right.recordOffset;
-    });
-    retainNewestLocked();
-    if (_indexedFd >= 0) {
-        ::close(_indexedFd);
-    }
     _indexedFd = ::open(_dataFile.c_str(), O_RDONLY | O_CLOEXEC);
     return _indexedFd >= 0;
 }
@@ -472,7 +513,7 @@ bool ReplayHistoryStore::append(const NaviSchedScheduleRequest &request,
         }
         return true;
     }
-    HistoryDirectoryLock diskLock(std::filesystem::path(_dataFile).parent_path());
+    HistoryDirectoryLock diskLock(std::filesystem::path(_dataFile).parent_path(), _sharedFile);
     if (!diskLock.valid() || !refreshLocked()) {
         return false;
     }
@@ -510,24 +551,24 @@ bool ReplayHistoryStore::append(const NaviSchedScheduleRequest &request,
     const auto recordOffset = _validDataSize;
     _validDataSize += HEADER_SIZE + payloadSize;
     ++_persistedRecordCount;
-    _index.push_back({eventTimeUs, recordOffset, recordOffset + HEADER_SIZE,
-                      payloadSize, checksum, RECORD_VERSION});
-    std::sort(_index.begin(), _index.end(), [](const auto &left, const auto &right) {
-        return left.eventTimeUs != right.eventTimeUs
-                   ? left.eventTimeUs < right.eventTimeUs
-                   : left.recordOffset < right.recordOffset;
-    });
-    retainNewestLocked();
-    if (_persistedRecordCount > _historyLimit * 2) {
-        compactLocked();
-    }
+    indexRecordLocked({eventTimeUs, recordOffset, recordOffset + HEADER_SIZE,
+                       payloadSize, checksum, RECORD_VERSION});
     return true;
 }
 
-void ReplayHistoryStore::retainNewestLocked() const
+void ReplayHistoryStore::indexRecordLocked(IndexEntry entry) const
 {
+    // Records with equal event times arrive in increasing file-offset order.
+    if (_index.empty() || _index.back().eventTimeUs <= entry.eventTimeUs) {
+        _index.push_back(entry);
+    } else {
+        auto position = std::upper_bound(
+            _index.begin(), _index.end(), entry.eventTimeUs,
+            [](int64_t time, const IndexEntry &other) { return time < other.eventTimeUs; });
+        _index.insert(position, entry);
+    }
     if (_index.size() > _historyLimit) {
-        _index.erase(_index.begin(), _index.end() - _historyLimit);
+        _index.pop_front();
     }
 }
 
@@ -544,7 +585,7 @@ ReplayHistorySummary ReplayHistoryStore::getSummary(
             summary.latestEventTimeUs = _volatileSamples.back().eventTimeUs;
         }
     } else {
-        HistoryDirectoryLock diskLock(std::filesystem::path(_dataFile).parent_path());
+        HistoryDirectoryLock diskLock(std::filesystem::path(_dataFile).parent_path(), _sharedFile);
         if (!diskLock.valid() || !refreshLocked()) {
             return summary;
         }
@@ -578,7 +619,7 @@ bool ReplayHistoryStore::loadTimeRange(
         }
         return true;
     }
-    HistoryDirectoryLock diskLock(std::filesystem::path(_dataFile).parent_path());
+    HistoryDirectoryLock diskLock(std::filesystem::path(_dataFile).parent_path(), _sharedFile);
     if (!diskLock.valid() || !refreshLocked()) {
         error = "lock or refresh replay history failed";
         return false;
@@ -610,7 +651,7 @@ bool ReplayHistoryStore::loadRecent(
         samples.assign(_volatileSamples.end() - count, _volatileSamples.end());
         return true;
     }
-    HistoryDirectoryLock diskLock(std::filesystem::path(_dataFile).parent_path());
+    HistoryDirectoryLock diskLock(std::filesystem::path(_dataFile).parent_path(), _sharedFile);
     if (!diskLock.valid() || !refreshLocked()) {
         error = "lock or refresh replay history failed";
         return false;
@@ -689,8 +730,7 @@ bool ReplayHistoryStore::compactLocked()
         std::filesystem::remove(temporary, ignored);
         return false;
     }
-    std::vector<IndexEntry> compacted;
-    compacted.reserve(_index.size());
+    std::deque<IndexEntry> compacted;
     uint64_t offset = 0;
     for (const auto &entry : _index) {
         const auto recordSize = HEADER_SIZE + entry.payloadSize;

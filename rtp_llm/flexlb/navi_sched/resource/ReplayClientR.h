@@ -33,6 +33,8 @@ public:
     void setClientId(const std::string &clientId);
     bool configureHistory(const std::string &directory, size_t historyLimit = 20000,
                           const std::string &legacyDirectory = {});
+    bool configureClientHistory(const std::string &directory, int32_t clientIndex,
+                                int32_t clientCount, const std::string &legacyDirectory);
     void setScheduleCallback(ScheduleCallback callback);
     void setStopCallback(StopCallback callback);
     bool recordNormalQuery(const NaviSchedScheduleRequest &request,

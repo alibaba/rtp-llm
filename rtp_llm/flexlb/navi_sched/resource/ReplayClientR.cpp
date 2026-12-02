@@ -195,6 +195,12 @@ bool ReplayClientR::configureHistory(const std::string &directory,
     return _historyStore.configure(directory, historyLimit, legacyDirectory);
 }
 
+bool ReplayClientR::configureClientHistory(const std::string &directory, int32_t clientIndex,
+                                          int32_t clientCount, const std::string &legacyDirectory)
+{
+    return _historyStore.configureClient(directory, 20000, clientIndex, clientCount, legacyDirectory);
+}
+
 void ReplayClientR::setScheduleCallback(ScheduleCallback callback)
 {
     std::lock_guard<std::mutex> lock(_mutex);

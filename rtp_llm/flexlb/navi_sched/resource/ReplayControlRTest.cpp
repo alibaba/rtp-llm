@@ -1076,6 +1076,49 @@ TEST_F(ReplayControlRTest, testPersistentHistoryRestoresIndexAndLoadsOnDemand)
     EXPECT_EQ(3u, samples[1].request.requestId);
 }
 
+TEST_F(ReplayControlRTest, testFrontendClientsOwnSeparateFilesAndSplitRetention)
+{
+    TempDirectory directory;
+    const auto root = directory.path.string();
+    {
+        ReplayHistoryStore previous;
+        ASSERT_TRUE(previous.configure(root, 20));
+        ASSERT_TRUE(previous.append(makeRequest(99), 100));
+    }
+    for (int generation = 0; generation < 2; ++generation) {
+        ReplayHistoryStore clients[4];
+        for (int index = 0; index < 4; ++index) {
+            ASSERT_TRUE(clients[index].configureClient(root, 20, index, 4));
+            const auto summary = clients[index].getSummary("client");
+            if (generation == 0) {
+                EXPECT_EQ(index == 0 ? 1u : 0u, summary.sampleCount);
+            } else {
+                EXPECT_EQ(5u, summary.sampleCount);
+            }
+            const auto fileDirectory = index == 0 ? directory.path :
+                directory.path / ("client-" + std::to_string(index));
+            EXPECT_TRUE(std::filesystem::is_regular_file(fileDirectory / "queries.bin"));
+            EXPECT_FALSE(std::filesystem::exists(fileDirectory / "writer.lock"));
+        }
+        for (int sequence = 0; sequence < 12; ++sequence) {
+            for (int index = 0; index < 4; ++index) {
+                const uint64_t id = 1000 * (1 + generation) + 100 * index + sequence;
+                ASSERT_TRUE(clients[index].append(makeRequest(id), id));
+            }
+        }
+        for (int index = 0; index < 4; ++index) {
+            std::vector<ReplayHistorySample> samples;
+            std::string error;
+            ASSERT_TRUE(clients[index].loadRecent(5, samples, error)) << error;
+            ASSERT_EQ(5u, samples.size());
+            for (size_t i = 0; i < samples.size(); ++i) {
+                EXPECT_EQ(1000 * (1 + generation) + 100 * index + 7 + i,
+                          samples[i].request.requestId);
+            }
+        }
+    }
+}
+
 TEST_F(ReplayControlRTest, testPersistentHistoryCoordinatesIndependentWriters)
 {
     TempDirectory directory;
