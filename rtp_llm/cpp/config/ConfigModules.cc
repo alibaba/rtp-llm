@@ -356,6 +356,7 @@ std::string SpeculativeExecutionConfig::to_string(SpeculativeType type) {
     }
 }
 
+// KVCM hashes these exact bytes for draft subcaches. Log execution policy separately.
 std::string SpeculativeExecutionConfig::to_string() const {
     std::ostringstream oss;
     oss << "model_type: " << model_type << "\n"

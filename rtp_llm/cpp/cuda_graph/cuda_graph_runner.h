@@ -61,6 +61,7 @@ public:
         is_target_verify_(graph_params.is_target_verify),
         is_packed_target_verify_(graph_params.is_packed_target_verify),
         dspark_capacity_query_width_(graph_params.dspark_capacity_query_width),
+        dspark_draft_rows_by_batch_(graph_params.dspark_draft_rows_by_batch),
         role_(graph_params.role),
         capture_stream_(cuda_graph::graphGetStreamFromPool(true)),
         enable_cuda_graph_debug_mode_(graph_params.enable_cuda_graph_debug_mode),
@@ -258,6 +259,8 @@ private:
     bool                    is_target_verify_{false};
     bool                    is_packed_target_verify_{false};
     int                     dspark_capacity_query_width_{0};
+    std::vector<int64_t>                dspark_draft_rows_by_batch_;
+    std::vector<DSparkCapturedCapacity> dspark_fractional_capacities_;
     CudaGraphRole           role_{CudaGraphRole::AUTO};
     cuda_graph::GraphStream capture_stream_;
     bool                    enable_cuda_graph_debug_mode_{false};

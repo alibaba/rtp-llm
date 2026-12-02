@@ -1327,12 +1327,12 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             if (const auto index = selectDSparkGraphIndex(py_model_inputs.attention_inputs)) {
                 const auto& budget = dspark_graph_budgets_[*index];
                 RTP_LLM_PROFILE_SCOPE_DYNAMIC(
-                    "py_model.dspark_graph(role=%s,budget=%d,batch=%d,logical_rows=%d,graph_rows=%d)",
+                    "py_model.dspark_graph(role=%s,budget=%.17g,batch=%d,logical_rows=%d,graph_rows=%d)",
                     dspark_model_role_ == DSparkModelRole::COMMIT ? "commit" : "target",
                     budget.budget,
                     graph_state.current_batch_size,
                     graph_state.seq_len_sum,
-                    graph_state.current_real_graph_bs * budget.tokensPerBatch());
+                    graph_state.graph_token_capacity);
                 py_model_outputs = forward_graph();
             } else {
                 py_model_outputs = forward_graph();

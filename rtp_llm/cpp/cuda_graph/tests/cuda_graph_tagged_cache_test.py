@@ -242,12 +242,13 @@ class _PackedMetadataPrepareImpl:
         )
         full_table = full.kv_cache_kernel_block_id_device
         aux_table = aux.kv_cache_kernel_block_id_device
+        page = positions // TOKENS_PER_BLOCK
         live = lengths.numel() if valid_request_count is None else valid_request_count
         self.features.copy_(
             torch.stack(
                 (
-                    full_table[owners, 0],
-                    aux_table[owners, 0],
+                    full_table[owners, page],
+                    aux_table[owners, page],
                     full_table.sum().expand_as(owners),
                     aux_table.sum().expand_as(owners),
                     full.cu_kv_seqlens_device[-1].expand_as(owners),
@@ -760,13 +761,9 @@ def _build_packed_verify_inputs(lengths, prefixes, block_ids):
         attn, GROUP_TAGS, {"full": 0, "aux": 0}, batch, token_count, block_count
     )
     tagged = inputs.attention_inputs
+    pages = torch.tensor(block_ids, dtype=torch.int32, device="cuda").reshape(batch, -1)
     for tag, multiplier in (("full", 1), ("aux", 2)):
-        table = (
-            torch.tensor(block_ids, dtype=torch.int32, device="cuda")[:, None]
-            .expand(batch, block_count)
-            .contiguous()
-            * multiplier
-        )
+        table = pages.expand(batch, block_count).contiguous() * multiplier
         tagged[tag].kv_cache_kernel_block_id = table
         tagged[tag].kv_cache_kernel_block_id_device = table
         tagged[tag].kv_cache_block_id = table
@@ -816,7 +813,7 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
         if torch.version.hip:
             self.skipTest("V4.1 capacity reuse and FP8 writer are CUDA-only")
         cases = {
-            4: (
+            (4, 3, 16): (
                 (4, [1, 3, 6, 6]),
                 (3, [6, 6, 4, 0]),
                 (3, [4, 6, 6, 0]),
@@ -824,15 +821,36 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                 (3, [2, 4, 6, 4]),  # Unchanged fixed3 fake geometry.
                 (4, [6, 6, 3, 1]),
             ),
-            8: (
+            (8, 3, 32): (
                 (8, [4] * 8),
                 (5, [6, 6, 6, 6, 6, 2, 0, 0]),
                 (8, [1, 1, 3, 5, 6, 6, 4, 6]),
             ),
-            16: ((9, [6] * 9 + [4, 4, 2, 0, 0, 0, 0]),),
+            (16, 3, 64): ((9, [6] * 9 + [4, 4, 2, 0, 0, 0, 0]),),
+            # Nondivisible live rows, exact bucket hits and a rounded-full
+            # batch at gamma=5 all stay on the one packed fractional bank.
+            (4, 2.5, 14): (
+                (3, [1, 4, 6, 3]),
+                (4, [4, 1, 6, 3]),
+                (1, [4, 4, 4, 2]),
+                (3, [6, 4, 1, 3]),
+            ),
+            # ceil(3 * 3.4) spends 11 drafts across three live requests.
+            (4, 3.4, 18): (
+                (3, [6, 3, 5, 4]),
+                (4, [4, 3, 5, 6]),
+                (1, [5, 5, 5, 3]),
+            ),
+            (4, 4.5, 22): ((1, [6, 6, 6, 4]), (3, [6, 5, 6, 5])),
         }
-        for graph_batch, layouts in cases.items():
-            with self.subTest(graph_batch=graph_batch):
+        draft_rows = {
+            3: [],  # The integer budget uses the existing fixed-width graph.
+            2.5: [0, 3, 5, 8, 10],
+            3.4: [0, 4, 7, 11, 14],
+            4.5: [0, 5, 9, 14, 18],
+        }
+        for (graph_batch, budget, capacity), layouts in cases.items():
+            with self.subTest(graph_batch=graph_batch, budget=budget):
                 captured = CapacityKVModel(graph_batch)
                 eager = CapacityKVModel(graph_batch)
                 runner = CudaGraphRunner()
@@ -844,19 +862,31 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                     [graph_batch],
                     GROUP_TAGS,
                     5,
-                    3,
+                    budget,
                     False,
                     capacity_query_width=6,
+                    draft_rows_by_batch=draft_rows[budget],
                 )
-                self.assertEqual(runner.capturedBudgets(), [3])
+                self.assertEqual(runner.capturedBudgets(), [budget])
                 captured.pool.fill_(165)
                 for step, (live, padded_lengths) in enumerate(layouts):
                     real_lengths = padded_lengths[:live]
                     real_q = sum(real_lengths)
-                    self.assertEqual(sum(padded_lengths), 4 * graph_batch)
-                    prefixes = [3 + 3 * request + step for request in range(live)]
+                    self.assertEqual(sum(padded_lengths), capacity)
+                    # Alternate a two-page context and a shorter one. Reorder physical
+                    # owners each replay so a stale row or column points to another page.
+                    prefix = TOKENS_PER_BLOCK - 1 if step % 2 == 0 else 1
+                    prefixes = [prefix - request % 2 for request in range(live)]
+                    pages = max(
+                        (p + n + TOKENS_PER_BLOCK - 1) // TOKENS_PER_BLOCK
+                        for p, n in zip(prefixes, real_lengths)
+                    )
                     blocks = [
-                        (request + step) % graph_batch + 1 for request in range(live)
+                        [
+                            (request + step) % graph_batch + 1 + page * graph_batch
+                            for page in range(pages)
+                        ]
+                        for request in range(live)
                     ]
                     inputs, _ = _build_packed_verify_inputs(
                         real_lengths, prefixes, blocks
@@ -866,7 +896,7 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                     reference, _ = _build_capacity_eager_reference(
                         padded_lengths,
                         prefixes + [0] * (graph_batch - live),
-                        blocks + [0] * (graph_batch - live),
+                        blocks + [[0] * pages] * (graph_batch - live),
                     )
                     reference.input_ids.zero_()
                     reference.input_ids[:real_q].copy_(inputs.input_ids)
@@ -881,7 +911,8 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                     )
                     self.assertTrue(runner.canRun(inputs))
                     self.assertEqual(runner.getCurrentRealGraphSize(), graph_batch)
-                    self.assertEqual(runner.selectedBudget(), 3)
+                    self.assertEqual(runner.selectedBudget(), budget)
+                    pool_before = captured.pool.clone()
                     actual = runner.forward(inputs)
                     self.assertEqual(actual.hidden_states.shape[0], real_q)
                     torch.testing.assert_close(
@@ -903,12 +934,35 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                     # Zero-length ghosts repeat the cumulative boundary; the
                     # real rows must still identify the original request.
                     oracle = [
-                        [request, prefix + offset, length, graph_batch * 4]
+                        [request, prefix + offset, length, capacity]
                         for request, (length, prefix) in enumerate(
                             zip(real_lengths, prefixes)
                         )
                         for offset in range(length)
                     ]
+                    row_blocks = [
+                        blocks[r][pos // TOKENS_PER_BLOCK] for r, pos, _, _ in oracle
+                    ]
+                    expected_tags = [[block, 2 * block] for block in row_blocks]
+                    torch.testing.assert_close(
+                        actual.mtp_target_hidden_states[:, :2].int().cpu(),
+                        torch.tensor(expected_tags, dtype=torch.int32),
+                    )
+                    untouched = torch.ones(
+                        captured.pool.shape[:2], dtype=torch.bool, device="cuda"
+                    )
+                    offsets = [pos % captured.pool.shape[1] for _, pos, _, _ in oracle]
+                    untouched[row_blocks, offsets] = False
+                    # FP8 stores a 576-byte payload per slot followed by a
+                    # separate 8-byte scale plane at the end of each page.
+                    changed = (captured.pool != pool_before).flatten(1)
+                    payload, scales = changed.split(
+                        [untouched.shape[1] * 576, untouched.shape[1] * 8], dim=1
+                    )
+                    for region in (payload, scales):
+                        self.assertFalse(
+                            region.reshape(*untouched.shape, -1)[untouched].any().item()
+                        )
                     token_bias = inputs.input_ids[:, None] + step + 1
                     torch.testing.assert_close(
                         actual.hidden_states.float() - token_bias,

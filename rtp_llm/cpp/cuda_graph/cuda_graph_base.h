@@ -51,6 +51,7 @@ struct GraphParams {
     size_t           max_context_batch_size = 128;
     std::size_t      hidden_size            = 0;
     c10::ScalarType  model_data_type        = c10::ScalarType::Float;
+    std::vector<int64_t> dspark_draft_rows_by_batch;  // Fixed fractional bank, indexed by live request count.
     std::vector<int> prefill_capture_seq_lens;
     std::vector<int> decode_capture_batch_sizes;
     int64_t          hc_mult                                    = 1;

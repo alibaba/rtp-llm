@@ -980,6 +980,7 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     dspark_confidence_mode_        = params.sp_config.sp_dspark_confidence_mode;
     dspark_confidence_temperature_ = params.sp_config.sp_dspark_confidence_temperature;
     dspark_verify_budget_          = params.sp_config.sp_dspark_verify_budget;
+    dspark_draft_rows_by_batch_    = params.sp_config.sp_dspark_draft_rows_by_batch;
     RTP_LLM_CHECK_WITH_INFO(params.sp_config.sp_dspark_verify_mode == "dense"
                                 || params.sp_config.sp_dspark_verify_mode == "packed",
                             "DSpARK verify mode must be dense or packed");
@@ -997,7 +998,9 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                             "DeepSeek V4.1 confidence requires sampling from anchor");
     RTP_LLM_CHECK_WITH_INFO(std::isfinite(dspark_confidence_temperature_) && dspark_confidence_temperature_ > 0,
                             "DSpARK confidence temperature must be positive and finite");
-    RTP_LLM_CHECK_WITH_INFO(dspark_verify_budget_ >= -1 && dspark_verify_budget_ <= static_cast<int64_t>(propose_step_),
+    RTP_LLM_CHECK_WITH_INFO(dspark_verify_budget_ == -1
+                                || (std::isfinite(dspark_verify_budget_) && dspark_verify_budget_ >= 0
+                                    && dspark_verify_budget_ <= propose_step_),
                             "DSpARK verify budget must be -1 or between 0 and gamma");
     RTP_LLM_CHECK_WITH_INFO(dspark_confidence_mode_ == "bounded" || dspark_verify_budget_ == -1,
                             "DSpARK verify budget requires bounded confidence mode");
@@ -1017,9 +1020,11 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                     && dspark_verify_budget_ >= 0,
                                 "Adaptive DSpARK budgets require bounded packed verification and a nonnegative "
                                 "cold-start budget");
+        RTP_LLM_CHECK_WITH_INFO(dspark_verify_budget_ == std::floor(dspark_verify_budget_),
+                                "Adaptive DSpARK budgets require an integer cold-start budget");
         if (!dspark_prefill_commit_only_)
-            dspark_adaptive_budget_ =
-                std::make_unique<speculative::DSparkAdaptiveBudget>(static_cast<int>(propose_step_), dspark_verify_budget_);
+            dspark_adaptive_budget_ = std::make_unique<speculative::DSparkAdaptiveBudget>(
+                static_cast<int>(propose_step_), static_cast<int>(dspark_verify_budget_));
     }
     if (packed_verify_requested && dspark_prefill_commit_only_)
         RTP_LLM_LOG_INFO("DSpARK PREFILL keeps declared packed cache identity; proposal verification is inactive");
@@ -1027,6 +1032,9 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     RTP_LLM_LOG_INFO("[speculative decoding] vocab_size_ = %d, draft_vocab_size_ = %d", vocab_size_, draft_vocab_size_);
 
     if (is_dspark_) {
+        RTP_LLM_LOG_INFO("[dspark-config] verify_budget=%.17g verify_budget_mode=%s",
+                         dspark_verify_budget_,
+                         params.sp_config.sp_dspark_verify_budget_mode.c_str());
         RTP_LLM_CHECK_WITH_INFO(params.parallelism_config.role_type == role_type_,
                                 "DSpARK role mismatch between parallelism config (%d) and PD separation config (%d)",
                                 static_cast<int>(params.parallelism_config.role_type),
@@ -1994,6 +2002,10 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
         {
             RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(prepare_dspark_target_and_tp_sync)");
             if (isTpRank0()) {
+                // A fractional budget can round to full width at small B. Keep
+                // the packed target/commit layout in eager and graph execution.
+                const bool force_packed =
+                    dspark_verify_plan.capacity.has_value() || !dspark_draft_rows_by_batch_.empty();
                 if (dspark_packed_verify_ && dspark_verify_plan.draft_budget >= 0
                     && !draft_sampler_output.valid_draft_lengths.defined()) {
                     packed_target_layout =
@@ -2007,7 +2019,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
                                                                    buffer_holder_,
                                                                    draft_sampler_output.valid_draft_lengths,
                                                                    &draft_sampler_output.token_ids,
-                                                                   dspark_verify_plan.capacity.has_value());
+                                                                   force_packed);
                 } else if (dspark_packed_verify_ && draft_sampler_output.valid_draft_lengths.defined()) {
                     packed_target_layout =
                         prepareDSparkPackedTargetVerifyModelInput(propose_step_,
@@ -2018,7 +2030,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
                                                                   dspark_verify_plan.draft_budget,
                                                                   buffer_holder_,
                                                                   &draft_sampler_output.token_ids,
-                                                                  dspark_verify_plan.capacity.has_value());
+                                                                  force_packed);
                 } else {
                     prepareDSparkTargetVerifyModelInput(propose_step_,
                                                         dspark_round_state,
@@ -2154,10 +2166,10 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
                                                    static_cast<int64_t>(batch_size * propose_step_);
             RTP_LLM_PROFILE_SCOPE_DYNAMIC(
                 "executor.mtp.dspark_target_verify_budget(confidence_mode=%s,budget_mode=%s,"
-                "avg_draft_budget_per_request=%ld,total_draft_budget=%ld,batch=%zu,query_rows=%ld,packed=%d,fake=%d)",
+                "avg_draft_budget_per_request=%.17g,total_draft_budget=%ld,batch=%zu,query_rows=%ld,packed=%d,fake=%d)",
                 dspark_confidence_mode_.c_str(),
                 dspark_adaptive_budget_ ? "adaptive" : "fixed",
-                batch_size ? total_draft_budget / static_cast<int64_t>(batch_size) : 0,
+                batch_size ? static_cast<double>(total_draft_budget) / batch_size : 0.0,
                 total_draft_budget,
                 batch_size,
                 model_input.combo_tokens.numel(),
@@ -3009,45 +3021,52 @@ MtpExecutor::DSparkVerifyPlan MtpExecutor::prepareDSparkVerifyPlan(const StreamG
     RTP_LLM_CHECK_WITH_INFO(static_cast<size_t>(stream_groups.size())
                                 <= static_cast<size_t>(std::numeric_limits<int64_t>::max()) / propose_step_,
                             "DSpARK batch draft budget overflow");
-    plan.budget_per_request = static_cast<int>(dspark_verify_budget_);
-    if (dspark_adaptive_budget_) {
-        const auto decision     = dspark_adaptive_budget_->choose(plan.request_ids);
-        plan.budget_per_request = decision.budget_per_request;
-        if (dspark_last_budget_batch_ != static_cast<int64_t>(stream_groups.size())
-            || dspark_last_budget_ != plan.budget_per_request) {
-            RTP_LLM_LOG_INFO("[dspark-budget] batch=%zu gamma=%zu budget=%d draft_rows=%ld query_rows=%ld "
-                             "exploring=%d expected_tokens=%.4f estimated_round_ms=%.4f capture_budget=%ld",
-                             stream_groups.size(),
-                             propose_step_,
-                             plan.budget_per_request,
-                             decision.total_draft_budget,
-                             static_cast<int64_t>(stream_groups.size()) + decision.total_draft_budget,
-                             decision.exploring,
-                             decision.expected_tokens,
-                             decision.estimated_ms,
-                             dspark_verify_budget_);
-            dspark_last_budget_batch_ = stream_groups.size();
-            dspark_last_budget_       = plan.budget_per_request;
-        }
+    if (!dspark_adaptive_budget_) {
+        resolveFixedDSparkBudget(plan, stream_groups.size());
+        return plan;
     }
-    // Full-width decisions retain the original dense sampler/model path.
-    plan.draft_budget = plan.budget_per_request == static_cast<int64_t>(propose_step_) ?
-                            -1 :
-                            static_cast<int64_t>(stream_groups.size()) * plan.budget_per_request;
-    if (dspark_packed_verify_ && !dspark_adaptive_budget_) {
-        const auto target = model_->capturedDSparkCapacity(stream_groups.size());
-        const auto commit = sp_prefill_draft_model_ ?
-                                sp_prefill_draft_model_->capturedDSparkCapacity(stream_groups.size()) :
-                                std::nullopt;
+
+    const auto decision     = dspark_adaptive_budget_->choose(plan.request_ids);
+    plan.budget_per_request = decision.budget_per_request;
+    plan.draft_budget =
+        decision.budget_per_request == static_cast<int64_t>(propose_step_) ? -1 : decision.total_draft_budget;
+    if (dspark_last_budget_batch_ != static_cast<int64_t>(stream_groups.size())
+        || dspark_last_budget_ != decision.budget_per_request) {
+        RTP_LLM_LOG_INFO("[dspark-budget] batch=%zu gamma=%zu budget=%d draft_rows=%ld query_rows=%ld "
+                         "exploring=%d expected_tokens=%.4f estimated_round_ms=%.4f capture_budget=%g",
+                         stream_groups.size(),
+                         propose_step_,
+                         decision.budget_per_request,
+                         decision.total_draft_budget,
+                         static_cast<int64_t>(stream_groups.size()) + decision.total_draft_budget,
+                         decision.exploring,
+                         decision.expected_tokens,
+                         decision.estimated_ms,
+                         dspark_verify_budget_);
+        dspark_last_budget_batch_ = stream_groups.size();
+        dspark_last_budget_       = decision.budget_per_request;
+    }
+    return plan;
+}
+
+void MtpExecutor::resolveFixedDSparkBudget(DSparkVerifyPlan& plan, int64_t batch) const {
+    plan.budget_per_request = dspark_verify_budget_;
+    if (dspark_packed_verify_) {
+        const auto target = model_->capturedDSparkCapacity(batch);
+        const auto commit =
+            sp_prefill_draft_model_ ? sp_prefill_draft_model_->capturedDSparkCapacity(batch) : std::nullopt;
         if (target || commit) {
             RTP_LLM_CHECK_WITH_INFO(target && commit && *target == *commit,
                                     "DSpARK target/commit captured capacity must agree before proposal");
-            plan.capacity = makeDSparkCapacityPlan(*target, stream_groups.size(), propose_step_);
+            plan.capacity = makeDSparkCapacityPlan(*target, batch, propose_step_);
             RTP_LLM_CHECK_WITH_INFO(plan.capacity.has_value(), "DSpARK captured capacity is invalid");
             plan.draft_budget = plan.capacity->draftBudget();
+            return;
         }
     }
-    return plan;
+    // The table covers FIFO admission and every batch size accepted by the batch-decode scheduler.
+    plan.draft_budget = dspark_draft_rows_by_batch_.empty() ? batch * static_cast<int64_t>(dspark_verify_budget_) :
+                                                              dspark_draft_rows_by_batch_.at(batch);
 }
 
 MtpExecutor::DSparkVerifyPlan MtpExecutor::runDSparkProposal(GptModelInputs&         proposal_input,
@@ -3060,6 +3079,23 @@ MtpExecutor::DSparkVerifyPlan MtpExecutor::runDSparkProposal(GptModelInputs&    
 
     auto verify_plan =
         isTpRank0() && !proposal_input.is_fake_stream ? prepareDSparkVerifyPlan(stream_groups) : DSparkVerifyPlan{};
+
+    const bool all_fake = isTpRank0() && proposal_input.is_fake_stream && [&stream_groups]() {
+        const auto streams = stream_groups.allStreams();
+        return !streams.empty() && std::all_of(streams.begin(), streams.end(), [](const auto& stream) {
+            return stream->isFakeStream();
+        });
+    }();
+    if (all_fake && dspark_packed_verify_ && dspark_confidence_mode_ == "bounded" && role_type_ == RoleType::DECODE
+        && dspark_verify_budget_ >= 0 && dspark_verify_budget_ < propose_step_) {
+        const int64_t batch = proposal_input.input_lengths.size(0);
+        if (!dspark_draft_rows_by_batch_.empty()) {
+            resolveFixedDSparkBudget(verify_plan, batch);
+        } else {
+            // Integer banks retain their original fixed-width idle-rank layout.
+            verify_plan.draft_budget = batch * static_cast<int64_t>(dspark_verify_budget_);
+        }
+    }
 
     const auto& draft_cache_cfg = cache_manager_->getMTPModuleCacheConfig(0);
     applyCacheStrideToModelInput(proposal_input, draft_cache_cfg);
@@ -3082,22 +3118,19 @@ MtpExecutor::DSparkVerifyPlan MtpExecutor::runDSparkProposal(GptModelInputs&    
             propose_output.logits,
             round_state.anchors,
             dspark_confidence_mode_ != "off" ? propose_output.dspark_confidence_hidden_logits : torch::Tensor());
-        const bool all_fake = proposal_input.is_fake_stream && [&stream_groups]() {
-            const auto streams = stream_groups.allStreams();
-            return !streams.empty() && std::all_of(streams.begin(), streams.end(), [](const auto& stream) {
-                return stream->isFakeStream();
-            });
-        }();
         if (all_fake) {
             draft_sampler_output.token_ids.zero_();
         }
-        if (all_fake && dspark_packed_verify_ && dspark_confidence_mode_ == "bounded" && role_type_ == RoleType::DECODE
-            && dspark_verify_budget_ >= 0 && dspark_verify_budget_ < static_cast<int64_t>(propose_step_)) {
-            // Idle decode uses the captured packed geometry regardless of proposal confidence.
-            verify_plan.draft_budget                 = proposal_input.input_lengths.size(0) * dspark_verify_budget_;
-            draft_sampler_output.valid_draft_lengths = torch::full({proposal_input.input_lengths.size(0)},
-                                                                   dspark_verify_budget_,
-                                                                   round_state.anchors.options().dtype(torch::kInt32));
+        if (all_fake && verify_plan.draft_budget >= 0) {
+            const int64_t batch = proposal_input.input_lengths.size(0);
+            // Balance the host-known total across dummy requests. The extra rows
+            // occupy a prefix so no sampler output or device length is read.
+            const auto extra                         = verify_plan.draft_budget % batch;
+            draft_sampler_output.valid_draft_lengths = torch::full(
+                {batch}, verify_plan.draft_budget / batch, round_state.anchors.options().dtype(torch::kInt32));
+            if (extra) {
+                draft_sampler_output.valid_draft_lengths.narrow(0, 0, extra).add_(1);
+            }
         } else if (verify_plan.draft_budget >= 0 && !dspark_packed_verify_) {
             // Packed verification plans prefixes together with its final
             // inputs in prepareDSparkBoundedTargetVerifyModelInput. The host
@@ -3155,7 +3188,7 @@ void MtpExecutor::stageDSparkBudgetObservation(const DSparkVerifyPlan&       pla
     auto ready = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
     ready->record(collect_metrics_stream_);
     dspark_budget_observations_.push_back({plan.request_ids,
-                                           plan.budget_per_request,
+                                           static_cast<int>(plan.budget_per_request),
                                            std::move(cpu),
                                            plan.start_event,
                                            std::move(finish_event),
@@ -3233,7 +3266,7 @@ void MtpExecutor::collectDecodeMetrics(const StreamGroups&                      
     if (stream_groups.size() > 0) {
         const int64_t budget                           = verify_draft_token_num >= 0 ? verify_draft_token_num :
                                                                                        static_cast<int64_t>(stream_groups.size() * propose_step_);
-        sp_engine_collector.verify_budget              = budget / static_cast<int64_t>(stream_groups.size());
+        sp_engine_collector.verify_budget              = static_cast<double>(budget) / stream_groups.size();
         sp_engine_collector.decided_draft_token_num    = budget;
         sp_engine_collector.acceptance_metrics_dropped = !staged && speculative_sampler_output.accept_len.defined();
     }

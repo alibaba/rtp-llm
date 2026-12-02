@@ -6,10 +6,12 @@
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/Types.h"
+#include "rtp_llm/cpp/utils/AssertUtils.h"
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
 #include <list>
+#include <optional>
 
 namespace rtp_llm {
 
@@ -32,11 +34,16 @@ public:
     BatchDecodeScheduler(const RuntimeConfig&                   runtime_config,
                          const std::shared_ptr<KVCacheManager>& cache_manager,
                          const kmonitor::MetricsReporterPtr     metrics_reporter,
-                         int                                    dp_rank   = 0,
-                         RoleType                               role_type = RoleType::DECODE) {
+                         int                                    dp_rank        = 0,
+                         RoleType                               role_type      = RoleType::DECODE,
+                         std::optional<int64_t>                 max_batch_size = std::nullopt):
+        max_batch_size_(max_batch_size) {
+        const auto initial_batch_size = runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_batch_size;
+        const auto status             = validateBatchSize(initial_batch_size);
+        RTP_LLM_CHECK_WITH_INFO(status.ok(), "%s", status.ToString().c_str());
         cache_manager_    = cache_manager;
         metrics_reporter_ = metrics_reporter;
-        batch_size_       = runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_batch_size;
+        batch_size_       = initial_batch_size;
         // Real startup requests arrive before external scheduler controls. The
         // deployment role, not the synthetic warmup strategy, determines their mode.
         scheduler_type_ = role_type == RoleType::PREFILL ? SchedulerType::kBatchPrefill : SchedulerType::kBatchDecode;
@@ -120,13 +127,21 @@ public:
         return {std::move(enqueue_successes), streams};
     }
 
-    void updateSchedulerInfo(const std::string& scheduler_info) override {
+    absl::Status updateSchedulerInfo(const std::string& scheduler_info) override {
         {
             std::lock_guard<std::mutex>     lock(lock_);
             BatchDecodeSchedulerConfigLocal config;
             // Ordinary batch-size updates preserve a previously selected real-token policy.
             config.force_perf_test_ = force_perf_test_;
-            autil::legacy::FromJsonString(config, scheduler_info);
+            try {
+                autil::legacy::FromJsonString(config, scheduler_info);
+            } catch (const autil::legacy::ExceptionBase& e) {
+                return absl::InvalidArgumentError(e.what());
+            }
+            const auto status = validateBatchSize(config.batch_size_);
+            if (!status.ok()) {
+                return status;
+            }
             batch_size_      = config.batch_size_;
             force_perf_test_ = config.force_perf_test_;
             if (config.mode_ == "decode") {
@@ -140,6 +155,7 @@ public:
                              int(force_perf_test_));
         }
         cond_.notify_all();
+        return absl::OkStatus();
     }
 
     // 根据状态机转移后的目标状态，将 stream 路由到对应的队列
@@ -345,6 +361,18 @@ public:
     }
 
 private:
+    absl::Status validateBatchSize(int64_t batch_size) const {
+        if (max_batch_size_ && (batch_size <= 0 || batch_size > *max_batch_size_)) {
+            return absl::InvalidArgumentError("batch_size " + std::to_string(batch_size)
+                                              + " is outside the supported fixed fractional DSpARK batch range [1, "
+                                              + std::to_string(*max_batch_size_)
+                                              + "]; configure CONCURRENCY_LIMIT (max_generate_batch_size) and any "
+                                                "packed decode capture buckets for the largest required batch");
+        }
+        return absl::OkStatus();
+    }
+
+    const std::optional<int64_t> max_batch_size_;
     std::atomic<bool>            stop_requested_{false};
     std::mutex                   lock_;
     std::condition_variable      cond_;

@@ -45,6 +45,45 @@ class NormalEngineTest: public DeviceTestBase {
 public:
 };
 
+TEST_F(NormalEngineTest, DecodeFifoQueuesRequestsBeyondFractionalCaptureCapacity) {
+    CustomConfig config;
+    config.role_type = RoleType::DECODE;
+    auto engine      = createMockEngine(config, false);
+
+    EngineInitParams params;
+    params.sp_config.type                              = SP_TYPE_DSPARK;
+    params.sp_config.sp_dspark_draft_rows_by_batch     = {0, 3, 5};
+    params.sp_config.sp_dspark_verify_mode             = "packed";
+    params.runtime_config.max_generate_batch_size      = engine->runtime_config.max_generate_batch_size;
+    params.pd_sep_config.role_type                     = RoleType::DECODE;
+    params.hw_kernel_config.enable_cuda_graph          = true;
+    params.hw_kernel_config.decode_capture_batch_sizes = {1};
+    engine->initScheduler(NormalEngine::fractionalDSparkBatchLimit(params));
+    ASSERT_GT(engine->runtime_config.max_generate_batch_size, 1);
+    auto& fifo = static_cast<FIFOScheduler&>(engine->getScheduler());
+
+    for (int i = 0; i < 2; ++i) {
+        auto input             = std::make_shared<GenerateInput>();
+        input->input_ids       = torch::tensor({1, 2}, torch::kInt32);
+        input->generate_config = std::make_shared<GenerateConfig>();
+        auto stream            = engine->makeStream(input);
+        stream->reportEvent(StreamEvents::CanRun);
+        ASSERT_EQ(stream->moveToNext(), StreamState::WAITING);
+        stream->setIsContextStream(false);
+        ASSERT_TRUE(fifo.enqueue(stream).ok());
+    }
+    const auto first = fifo.schedule();
+    ASSERT_TRUE(first.ok());
+    ASSERT_EQ(first->size(), 1);
+    EXPECT_EQ(fifo.waitingStreamsSize(), 1);
+    first->front()->reportEvent(StreamEvents::GenerateDone);
+    const auto second = fifo.schedule();
+    ASSERT_TRUE(second.ok());
+    ASSERT_EQ(second->size(), 1);
+    EXPECT_NE(first->front(), second->front());
+    EXPECT_EQ(fifo.waitingStreamsSize(), 0);
+}
+
 TEST(PrefillTimeFormulaTest, MatchesFlexlbBatchFormulaCases) {
     const std::vector<PrefillTimeFormula::Item> items{{1100, 100}, {2200, 200}};
     std::ifstream cases("rtp_llm/flexlb/flexlb-sync/src/test/resources/prediction/prefill-batch-parity.tsv");

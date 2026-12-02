@@ -17,12 +17,13 @@ def _confidence_temperature(value):
 
 
 def _verify_budget(value):
+    message = "expected -1 or a finite nonnegative draft budget"
     try:
-        budget = int(value)
+        budget = float(value)
     except (TypeError, ValueError) as error:
-        raise argparse.ArgumentTypeError("expected an integer budget >= -1") from error
-    if budget < -1:
-        raise argparse.ArgumentTypeError("expected an integer budget >= -1")
+        raise argparse.ArgumentTypeError(message) from error
+    if not math.isfinite(budget) or (budget < 0 and budget != -1):
+        raise argparse.ArgumentTypeError(message)
     return budget
 
 
@@ -143,13 +144,13 @@ def init_speculative_decoding_group_args(parser, sp_config):
         env_name="SP_DSPARK_VERIFY_BUDGET",
         bind_to=(sp_config, "sp_dspark_verify_budget"),
         type=_verify_budget,
-        default=-1,
+        default=-1.0,
         help=(
-            "Integer draft verification budget b in [0, gamma]: each decode rank "
-            "selects b * local_batch_size positions across request prefixes, "
-            "excluding one extra target anchor row per request. -1 keeps all "
-            "gamma positions; off/observe require -1. In adaptive budget mode, "
-            "b is the cold-start budget; CUDA Graph captures all budgets from 0 to gamma."
+            "Average draft positions per request in [0, gamma], excluding the anchor. "
+            "For fractional fixed budget b and local batch size B, select ceil(B x b) "
+            "draft positions using the shortest decimal that round-trips to b "
+            "(e.g. 100 x 1.1 gives 110). -1 keeps all gamma positions and is "
+            "required for off/observe. Adaptive mode uses an integer cold-start budget."
         ),
     )
     speculative_decoding_group.add_argument(
@@ -178,7 +179,7 @@ def init_speculative_decoding_group_args(parser, sp_config):
             "fixed uses the configured verification budget; adaptive selects "
             "an integer average budget in [0, gamma] from historical confidence "
             "and measured GPU round times. Adaptive requires bounded confidence, "
-            "packed verification and a nonnegative cold-start budget."
+            "packed verification and a nonnegative integer cold-start budget."
         ),
     )
 

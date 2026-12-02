@@ -297,7 +297,7 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     // 此时checkpoint已加载完成，可以将glibc缓存的内存归还给操作系统
     releaseHostMemoryCache();
 
-    initScheduler();
+    initScheduler(isDSpark() ? fractionalDSparkBatchLimit(params) : std::nullopt);
     step_profiler_.configureFromConfig(profiling_debug_logging_config);
     if (start_loop) {
         THROW_IF_STATUS_ERROR(startLoop());
@@ -323,7 +323,31 @@ void NormalEngine::initExecutor(const EngineInitParams&                        p
     }
 }
 
-void NormalEngine::initScheduler() {
+std::optional<int64_t> NormalEngine::fractionalDSparkBatchLimit(const EngineInitParams& params) {
+    const auto& spec = params.sp_config;
+    const auto  role = params.pd_sep_config.role_type;
+    if (spec.type != SP_TYPE_DSPARK || role == RoleType::PREFILL || spec.sp_dspark_draft_rows_by_batch.empty()) {
+        return std::nullopt;
+    }
+    const int64_t table_limit = spec.sp_dspark_draft_rows_by_batch.size() - 1;
+    // The model sizes persistent decode buffers for max_generate_batch_size even in eager mode.
+    const int64_t model_limit = std::min<int64_t>(table_limit, params.runtime_config.max_generate_batch_size);
+    if (role == RoleType::DECODE && spec.sp_dspark_verify_mode == "packed"
+        && params.hw_kernel_config.enable_cuda_graph) {
+        // Packed target and commit replay require a captured decode bucket for every admitted batch.
+        const auto& buckets     = params.hw_kernel_config.decode_capture_batch_sizes;
+        const int   graph_limit = buckets.empty() ? params.concurrency_config.concurrency_limit :
+                                                    *std::max_element(buckets.begin(), buckets.end());
+        return std::min<int64_t>(model_limit, graph_limit);
+    }
+    return model_limit;
+}
+
+void NormalEngine::initScheduler(std::optional<int64_t> fractional_limit) {
+    auto scheduler_config = runtime_config;
+    if (fractional_limit) {
+        scheduler_config.max_generate_batch_size = *fractional_limit;
+    }
     const auto pdfusion_scheduler_mode =
         parsePDFusionSchedulerMode(runtime_config.fifo_scheduler_config.pdfusion_scheduler_mode);
     if (pdfusion_scheduler_mode == PDFusionSchedulerMode::UNKNOWN) {
@@ -331,15 +355,16 @@ void NormalEngine::initScheduler() {
                             runtime_config.fifo_scheduler_config.pdfusion_scheduler_mode.c_str());
     }
     if (runtime_config.use_batch_decode_scheduler) {
-        scheduler_.reset(new BatchDecodeScheduler(runtime_config,
+        scheduler_.reset(new BatchDecodeScheduler(scheduler_config,
                                                   resource_context_.cache_manager,
                                                   metrics_reporter_,
                                                   parallelism_config.dp_rank,
-                                                  pd_sep_config.role_type));
+                                                  pd_sep_config.role_type,
+                                                  fractional_limit));
         RTP_LLM_LOG_INFO("create batch decode scheduler done");
     } else if (pdfusion_scheduler_mode == PDFusionSchedulerMode::RATIO
                && pd_sep_config.role_type == RoleType::PDFUSION) {
-        scheduler_.reset(new PDFusionRatioScheduler(runtime_config,
+        scheduler_.reset(new PDFusionRatioScheduler(scheduler_config,
                                                     model_config_,
                                                     pd_sep_config,
                                                     parallelism_config,
@@ -352,7 +377,7 @@ void NormalEngine::initScheduler() {
             RTP_LLM_LOG_WARNING("pdfusion_scheduler_mode [ratio] is ignored because role_type [%d] is not PDFUSION",
                                 static_cast<int>(pd_sep_config.role_type));
         }
-        scheduler_.reset(new FIFOScheduler(runtime_config,
+        scheduler_.reset(new FIFOScheduler(scheduler_config,
                                            model_config_,
                                            pd_sep_config,
                                            parallelism_config,

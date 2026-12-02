@@ -2,6 +2,7 @@ import argparse
 import importlib
 import io
 import json
+import math
 import os
 import pickle
 import subprocess
@@ -192,6 +193,7 @@ class DSparkConfidenceArgumentsTest(TestCase):
         self.assertEqual(config.sp_dspark_confidence_mode, "off")
         self.assertEqual(config.sp_dspark_confidence_temperature, 1.0)
         self.assertEqual(config.sp_dspark_verify_budget, -1)
+        self.assertIs(type(config.__getstate__()[14]), int)
         self.assertEqual(config.sp_dspark_verify_mode, "dense")
         self.assertEqual(config.sp_dspark_verify_budget_mode, "fixed")
 
@@ -257,6 +259,30 @@ class DSparkConfidenceArgumentsTest(TestCase):
                 self.assertEqual(config.sp_dspark_verify_budget_mode, "adaptive")
                 self.assertEqual(config.sp_dspark_verify_budget, 2)
 
+    def test_fractional_fixed_budget_from_cli_and_env_survives_pickle(self):
+        for args, env, expected in (
+            (
+                ["--sp_dspark_verify_budget", "2.5"],
+                {"SP_DSPARK_VERIFY_BUDGET": "1.5"},
+                2.5,
+            ),
+            ([], {"SP_DSPARK_VERIFY_BUDGET": "1.5"}, 1.5),
+            (None, {"SP_DSPARK_VERIFY_BUDGET": "0.25"}, 0.25),
+        ):
+            with self.subTest(args=args, env=env):
+                config = self.parse_config(
+                    args,
+                    {
+                        "SP_DSPARK_CONFIDENCE_MODE": "bounded",
+                        "GEN_NUM_PER_CIRCLE": "5",
+                        **env,
+                    },
+                )
+                for value in (config, pickle.loads(pickle.dumps(config))):
+                    self.assertEqual(value.sp_dspark_verify_budget, expected)
+                    self.assertIs(type(value.__getstate__()[14]), float)
+                    self.assertEqual(value.sp_dspark_verify_budget_mode, "fixed")
+
     def test_legacy_pickle_keeps_fixed_budget_and_preserves_verify_mode(self):
         config = self.parse_config(
             [
@@ -272,6 +298,8 @@ class DSparkConfidenceArgumentsTest(TestCase):
             {},
         )
         state = config.__getstate__()
+        # Older pickles stored the budget as a Python int at index 14.
+        self.assertIs(type(state[14]), int)
         for size in (10, 11, 12, 15, 16):
             with self.subTest(size=size):
                 restored = type(config).__new__(type(config))
@@ -281,9 +309,65 @@ class DSparkConfidenceArgumentsTest(TestCase):
                 )
                 self.assertEqual(restored.sp_dspark_verify_budget_mode, "fixed")
                 self.assertEqual(
+                    restored.sp_dspark_verify_budget, 2 if size >= 15 else -1
+                )
+                self.assertEqual(
                     restored.sp_dspark_confidence_mode,
                     "bounded" if size >= 15 else "off",
                 )
+
+    def test_fixed_draft_rows_follow_final_worker_config_after_pickle(self):
+        from rtp_llm.config.engine_config import (
+            EngineConfig,
+            dspark_draft_rows_by_batch,
+        )
+        from rtp_llm.config.py_config_modules import PyEnvConfigs
+
+        configs = PyEnvConfigs()
+        configs.sp_config = self.parse_config(
+            ["--sp_type", "dspark", "--sp_dspark_verify_budget", "2.5"],
+            {"SP_DSPARK_CONFIDENCE_MODE": "bounded", "GEN_NUM_PER_CIRCLE": "5"},
+        )
+        configs.sp_config = pickle.loads(pickle.dumps(configs.sp_config))
+        configs.concurrency_config.concurrency_limit = 4
+        engine = EngineConfig.create(configs)
+        self.assertEqual(dspark_draft_rows_by_batch(engine), [0, 3, 5, 8, 10])
+        engine.runtime_config.max_generate_batch_size = 0
+        with self.assertRaisesRegex(ValueError, "at least one request"):
+            dspark_draft_rows_by_batch(engine)
+        engine.runtime_config.max_generate_batch_size = 7
+        self.assertEqual(
+            dspark_draft_rows_by_batch(engine), [0, 3, 5, 8, 10, 13, 15, 18]
+        )
+        engine.concurrency_config.concurrency_limit = 88
+        engine.runtime_config.max_generate_batch_size = 100
+        for budget, batch, expected in (
+            (0.1, 3, 1),
+            (math.nextafter(1.1, 0.0), 100, 110),
+            (1.1, 100, 110),
+            (math.nextafter(1.1, math.inf), 100, 111),
+            (3.4, 88, 300),
+            (3.5455, 88, 313),
+            (math.nextafter(0.0, 1.0), 100, 1),
+        ):
+            with self.subTest(budget=budget, batch=batch):
+                engine.sp_config.sp_dspark_verify_budget = budget
+                rows = dspark_draft_rows_by_batch(engine)
+                self.assertEqual(len(rows), 101)
+                self.assertEqual(rows[0], 0)
+                self.assertEqual(rows[batch], expected)
+        engine.runtime_config.max_generate_batch_size = 4
+        self.assertEqual(len(dspark_draft_rows_by_batch(engine)), 89)
+
+        engine.sp_config.sp_dspark_verify_budget = 2
+        self.assertEqual(dspark_draft_rows_by_batch(engine), [])
+        engine.sp_config.sp_dspark_verify_budget = 2.5
+        engine.sp_config.sp_dspark_verify_budget_mode = "adaptive"
+        self.assertEqual(dspark_draft_rows_by_batch(engine), [])
+        engine.sp_config.sp_dspark_verify_budget_mode = "fixed"
+        engine.concurrency_config.concurrency_limit = 2**30
+        with self.assertRaisesRegex(ValueError, "int32"):
+            dspark_draft_rows_by_batch(engine)
 
     def test_cli_and_environment_reject_invalid_mode_or_numeric_syntax(self):
         for name, value in (
@@ -294,8 +378,11 @@ class DSparkConfidenceArgumentsTest(TestCase):
             ("sp_dspark_confidence_temperature", "0"),
             ("sp_dspark_confidence_temperature", "nan"),
             ("sp_dspark_confidence_temperature", "inf"),
-            ("sp_dspark_verify_budget", "1.5"),
+            ("sp_dspark_verify_budget", "invalid"),
+            ("sp_dspark_verify_budget", "-0.25"),
             ("sp_dspark_verify_budget", "-2"),
+            ("sp_dspark_verify_budget", "nan"),
+            ("sp_dspark_verify_budget", "inf"),
         ):
             with self.subTest(source="cli", name=name), self.assertRaises(SystemExit):
                 self.parse_config(["--" + name, value], {})
