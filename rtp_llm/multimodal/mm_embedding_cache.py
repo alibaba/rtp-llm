@@ -28,6 +28,144 @@ from rtp_llm.multimodal.vit_metrics import (
 )
 from rtp_llm.utils.cuda_graph_gate import cuda_graph_gate
 
+
+class _AsyncD2HEngine:
+    """Pinned-staging asynchronous D2H for cache eviction/demotion copies.
+
+    The worker waits on producer events and overlaps each GPU-to-pinned copy
+    with the previous slice's CPU copy into the pageable cache pool. The pool
+    owns the destination until all slices finish. Bounded submission lets a
+    caller fall back to blocking copies when the queue is full.
+    """
+
+    def __init__(
+        self, device: torch.device, staging_bytes: int, queue_size: int = 1024
+    ):
+        self._device = torch.device(device)
+        self._slice_bytes = max(1, staging_bytes // 2)
+        with cuda_graph_gate.operation():
+            self._staging = torch.empty(
+                2 * self._slice_bytes, dtype=torch.uint8, pin_memory=True
+            )
+            self._stream = torch.cuda.Stream(self._device)
+        self._queue: "queue.Queue" = queue.Queue(maxsize=max(2, queue_size))
+        self._closed = False
+        self._idle = threading.Condition()
+        self._active = 0
+        self._worker = threading.Thread(
+            target=self._run, name="mm-cache-d2h", daemon=True
+        )
+        self._worker.start()
+
+    def _valid_job(self, src: Any, dst: Any) -> bool:
+        return (
+            isinstance(src, torch.Tensor)
+            and isinstance(dst, torch.Tensor)
+            and src.device == self._device
+            and dst.device.type == "cpu"
+            and src.is_contiguous()
+            and dst.is_contiguous()
+            and src.numel() * src.element_size() == dst.numel() * dst.element_size()
+            and src.numel() > 0
+        )
+
+    def submit_many(self, jobs: List[Tuple[Any, Any, List[Any], Callable]]) -> bool:
+        """Reserve the entire batch or let the caller fall back to blocking copies."""
+        if not all(self._valid_job(src, dst) for src, dst, _, _ in jobs):
+            return False
+        with self._idle:
+            if self._closed or self._active + len(jobs) > self._queue.maxsize:
+                return False
+            self._active += len(jobs)
+            for job in jobs:
+                self._queue.put_nowait(job)
+        return True
+
+    def _run(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                break
+            src, dst, events, on_done = item
+            error = None
+            try:
+                # Pool/staging tensors may be inference tensors (created under
+                # the producer's inference_mode); this worker thread is not, so
+                # enable it here to permit the inplace copies.
+                with torch.inference_mode():
+                    self._transfer(src, dst, events)
+            except Exception as exc:
+                # Finish any copy already using the staging slices before reuse.
+                # Retry synchronously while the original storage is still owned.
+                try:
+                    with torch.inference_mode(), cuda_graph_gate.operation():
+                        self._stream.synchronize()
+                        for event in events:
+                            event.synchronize()
+                        dst.copy_(src.detach(), non_blocking=False)
+                except Exception:
+                    error = exc
+                    logging.warning("ViT cache D2H fallback failed", exc_info=True)
+            finally:
+                del item, src, dst, events
+            try:
+                with torch.inference_mode():
+                    on_done(error)
+            except Exception:
+                logging.exception("Async ViT cache D2H completion failed")
+            del on_done, error
+            with self._idle:
+                self._active -= 1
+                self._idle.notify_all()
+
+    def _transfer(self, src: Any, dst: Any, events: List[Any]) -> None:
+        nbytes = src.numel() * src.element_size()
+        src_flat = src.detach().reshape(-1).view(torch.uint8)
+        dst_flat = dst.detach().reshape(-1).view(torch.uint8)
+        slice_bytes = self._slice_bytes
+        stream = self._stream
+        with cuda_graph_gate.operation(), torch.cuda.stream(stream):
+            for event in events:
+                stream.wait_event(event)
+            offset = index = 0
+            pending = None
+            while offset < nbytes:
+                length = min(slice_bytes, nbytes - offset)
+                base = (index % 2) * slice_bytes
+                self._staging[base : base + length].copy_(
+                    src_flat[offset : offset + length], non_blocking=True
+                )
+                event = torch.cuda.Event()
+                event.record(stream)
+                if pending is not None:
+                    pbase, pevent, plength, poffset = pending
+                    pevent.synchronize()
+                    dst_flat[poffset : poffset + plength].copy_(
+                        self._staging[pbase : pbase + plength]
+                    )
+                pending = (base, event, length, offset)
+                offset += length
+                index += 1
+            if pending is not None:
+                pbase, pevent, plength, poffset = pending
+                pevent.synchronize()
+                dst_flat[poffset : poffset + plength].copy_(
+                    self._staging[pbase : pbase + plength]
+                )
+
+    def drain(self) -> None:
+        with self._idle:
+            self._idle.wait_for(lambda: self._active == 0)
+
+    def close(self) -> None:
+        with self._idle:
+            if self._closed:
+                return
+            self._closed = True
+        self._queue.put(None)
+        self._worker.join()
+
+
 # Terminal entries share a permanently signaled event. A pending entry only
 # needs its own wait queue if a caller actually waits.
 _SIGNALED_EVENT = threading.Event()
@@ -270,24 +408,34 @@ class _PoolReservation:
             pass
 
 
+def _collect_tensor_devices(value: Any, devices: set) -> None:
+    """Collect the device set of a tensor tree without building a mapped tree."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, torch.Tensor):
+            devices.add(item.device)
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+        elif isinstance(item, dict):
+            stack.extend(item.values())
+
+
 def _current_cuda_streams(value: Any) -> List[Any]:
     devices = set()
-    _map_tensors(value, lambda tensor: devices.add(tensor.device))
+    _collect_tensor_devices(value, devices)
     return [
         torch.cuda.current_stream(device) for device in devices if device.type == "cuda"
     ]
 
 
 @cuda_graph_gate.operation()
-def _record_cuda_events(value: Any) -> List[Any]:
-    devices = set()
-    _map_tensors(value, lambda tensor: devices.add(tensor.device))
+def _record_cuda_events(value: Any, streams=None) -> List[Any]:
     events = []
-    for device in devices:
-        if device.type == "cuda":
-            event = torch.cuda.Event()
-            event.record(torch.cuda.current_stream(device))
-            events.append(event)
+    for stream in streams or _current_cuda_streams(value):
+        event = torch.cuda.Event()
+        event.record(stream)
+        events.append(event)
     return events
 
 
@@ -296,6 +444,7 @@ def _pool_result(
     devices: Any,
     gpu_pool: Optional[_TensorMemoryPool],
     cpu_pool: Optional[_TensorMemoryPool],
+    deferred_d2h: Optional[list] = None,
 ) -> Tuple[Any, List[_PoolReservation], List[Any], int, int]:
     """Compact a tensor tree into fixed pools and preserve repeated objects."""
 
@@ -367,7 +516,13 @@ def _pool_result(
                             tensor.dtype,
                             tensor.shape,
                         )
-                    destination.copy_(tensor.detach(), non_blocking=False)
+                    if deferred_d2h is not None and tensor.is_cuda and nbytes:
+                        deferred_d2h.append((tensor, destination))
+                    else:
+                        destination.copy_(
+                            tensor.detach(),
+                            non_blocking=tensor.device == destination.device,
+                        )
                 copied[identity] = destination
 
         def rebuild(value: Any, target: Any) -> Any:
@@ -579,6 +734,10 @@ class MMEmbeddingCacheEntry:
         self.tier: Optional[str] = None
         self.original_devices: Any = None
         self.offloaded = False
+        # In-flight async demotion. While set, the
+        # entry stays readable on its GPU pool views and detach defers to the
+        # worker completion, which installs the CPU copy atomically.
+        self._demotion: Optional[Dict[str, Any]] = None
         self.ready_events: List[Any] = []
         self.producer_streams: List[Any] = []
         self.pool_owners: List[_PoolReservation] = []
@@ -667,8 +826,14 @@ class MMEmbeddingCacheEntry:
         *,
         before_publish: Optional[Callable[[], None]] = None,
         defer: bool = False,
+        signal_on_worker: bool = False,
         prepared_storage: Optional[Tuple[Any, List[Any]]] = None,
     ) -> bool:
+        if prepared_storage is None and self._on_complete is not None:
+            prepared_storage = (
+                None,
+                _record_cuda_events(result, self.producer_streams),
+            )
         with self._state_lock:
             if self._terminal:
                 return False
@@ -682,14 +847,15 @@ class MMEmbeddingCacheEntry:
             on_complete, self._on_complete = self._on_complete, None
             on_fail, self._on_fail = self._on_fail, None
         if defer:
-            # Publish the result to waiters immediately; the cache insertion is
-            # best-effort and runs on the cache's publication thread. A failed
-            # insertion must never turn a successful computation into an error.
-            self._signal_event("_event")
+            # Publication is best effort. Even if insertion fails or drops,
+            # every acquired waiter must receive the original computed result.
+            if not signal_on_worker or on_complete is None:
+                self._signal_event("_event")
             try:
                 if on_complete is not None:
                     on_complete(self, result)
             except Exception as error:
+                self._signal_event("_event")
                 logging.warning("ViT cache publication enqueue failed: %s", error)
                 try:
                     if on_fail is not None:
@@ -1300,6 +1466,8 @@ class MMEmbeddingCache:
         publish_queue_size: int = 1024,
         lifetime_metrics: Optional[_CacheLifetimeMetrics] = None,
         on_gpu_evict: Optional[Callable[[str, MMEmbeddingCacheEntry], None]] = None,
+        async_eviction: Optional[bool] = None,
+        staging_shards: int = 1,
     ):
         self._on_cpu_evict = on_cpu_evict
         self._on_gpu_evict = on_gpu_evict
@@ -1320,6 +1488,31 @@ class MMEmbeddingCache:
         )
         self._gpu_pool = _TensorMemoryPool(gpu_max_bytes, gpu_device)
         self._cpu_pool = _TensorMemoryPool(cpu_max_bytes, torch.device("cpu"))
+        self._fast_publish = os.environ.get("V41_MM_CACHE_FAST_PUBLISH", "0") == "1"
+        self._async_complete = os.environ.get("V41_MM_CACHE_ASYNC_COMPLETE", "0") == "1"
+        if async_eviction is None:
+            async_eviction = os.environ.get("V41_MM_CACHE_ASYNC_EVICTION", "0") == "1"
+        self._d2h_engine: Optional[_AsyncD2HEngine] = None
+        if (
+            async_eviction
+            and gpu_max_bytes > 0
+            and cpu_max_bytes > 0
+            and torch.cuda.is_available()
+        ):
+            try:
+                staging_bytes = (
+                    int(os.environ.get("V41_MM_CACHE_ASYNC_STAGING_MB", "256")) << 20
+                ) // staging_shards
+                if staging_bytes >= 2 and cpu_max_bytes >= 2:
+                    self._d2h_engine = _AsyncD2HEngine(
+                        self._gpu_pool.device, min(cpu_max_bytes, staging_bytes)
+                    )
+            except Exception:
+                logging.warning(
+                    "Async ViT cache eviction unavailable; blocking copies",
+                    exc_info=True,
+                )
+                self._d2h_engine = None
         self._report_metrics_enabled = report_metrics
         self._residency_tags = {"cache_shard": "0"}
         self._owns_lifetime_metrics = lifetime_metrics is None
@@ -1343,8 +1536,14 @@ class MMEmbeddingCache:
             "promotion": 0,
             "transfer_error": 0,
             "publish_drop": 0,
+            "async_demotion": 0,
+            "async_fallback": 0,
         }
         self._publish_queue: Optional["queue.Queue"] = None
+        # In-flight async demotion groups (guarded by _lock). Their GPU pool
+        # blocks are held until the D2H completes; pool-room allocation waits
+        # on the oldest group when no other block can be freed.
+        self._inflight_demotions: Dict[int, threading.Event] = {}
         self._publish_thread: Optional[threading.Thread] = None
         self._publish_pending = 0
         self._publication_closing = False
@@ -1469,6 +1668,11 @@ class MMEmbeddingCache:
         """Move an evicted entry out of the pool for an outstanding waiter."""
 
         with entry.storage_lock:
+            if entry._demotion is not None:
+                # An async demotion owns this move-out. Its
+                # completion installs the CPU copy and releases the owners;
+                # until then readers stay correct on the GPU pool views.
+                return
             owners = list(entry.pool_owners)
             if not owners:
                 return
@@ -1569,9 +1773,27 @@ class MMEmbeddingCache:
                     return
                 # CPU tensors attached to hot GPU entries also count toward the
                 # CPU budget. Drop a hot entry only after all cold victims.
-                lru = self._cpu_lru or self._gpu_lru
-                removal = self._unlink_entry_locked(next(iter(lru)), eviction=True)
-            self._finish_removal(removal)
+                inflight = None
+                if self._cpu_lru:
+                    removal = self._unlink_entry_locked(
+                        next(iter(self._cpu_lru)), eviction=True
+                    )
+                else:
+                    removal = None
+                    # CPU budget may be held by in-flight demotions not yet in
+                    # the LRU; wait for one to admit before evicting GPU residents.
+                    inflight = next(iter(self._inflight_demotions.values()), None)
+                    if inflight is None and self._gpu_lru:
+                        removal = self._unlink_entry_locked(
+                            next(iter(self._gpu_lru)), eviction=True
+                        )
+            if removal is not None:
+                self._finish_removal(removal)
+                continue
+            if inflight is not None:
+                inflight.wait()
+                continue
+            return
 
     def _make_cpu_pool_room(self, required_bytes: int) -> None:
         while required_bytes:
@@ -1582,11 +1804,25 @@ class MMEmbeddingCache:
             ):
                 return
             with self._lock:
-                lru = self._cpu_lru or self._gpu_lru
-                if not lru:
-                    return
-                removal = self._unlink_entry_locked(next(iter(lru)), eviction=True)
-            self._finish_removal(removal)
+                inflight = None
+                if self._cpu_lru:
+                    removal = self._unlink_entry_locked(
+                        next(iter(self._cpu_lru)), eviction=True
+                    )
+                else:
+                    removal = None
+                    inflight = next(iter(self._inflight_demotions.values()), None)
+                    if inflight is None and self._gpu_lru:
+                        removal = self._unlink_entry_locked(
+                            next(iter(self._gpu_lru)), eviction=True
+                        )
+            if removal is not None:
+                self._finish_removal(removal)
+                continue
+            if inflight is not None:
+                inflight.wait()
+                continue
+            return
 
     def _make_gpu_pool_room(self, required_bytes: int) -> None:
         while required_bytes:
@@ -1596,7 +1832,13 @@ class MMEmbeddingCache:
                 or stats["pending_bytes"] > 0
             ):
                 return
-            if not self._evict_gpu_lru():
+            # No evictable GPU resident: a block may be held by an in-flight
+            # async demotion. Wait for the oldest one rather than bypassing.
+            with self._lock:
+                inflight = next(iter(self._inflight_demotions.values()), None)
+            if inflight is not None:
+                inflight.wait()
+            elif not self._evict_gpu_lru():
                 return
 
     def _store_pooled(
@@ -1709,12 +1951,160 @@ class MMEmbeddingCache:
         events: List[Any],
         previous_tier=None,
     ) -> None:
+        if self._d2h_engine is not None and self._store_cpu_async(
+            cache_key, entry, result, events
+        ):
+            return
         devices = _map_tensors(result, lambda _: torch.device("cpu"))
         if self._store_pooled(
             cache_key, entry, result, devices, True, events, previous_tier
         ):
             with self._lock:
                 self._stats["demotion"] += 1
+
+    def _store_cpu_async(
+        self,
+        cache_key: str,
+        entry: MMEmbeddingCacheEntry,
+        result: Any,
+        events: List[Any],
+    ) -> bool:
+        """Demote GPU residency via pinned-staging async D2H.
+
+        The scheduler thread only packs metadata and enqueues. The entry stays
+        indexed and readable on its GPU pool views for the whole flight (pool
+        owners are held until the worker installs the CPU copy), so a read hit
+        during eviction never observes a half-copied value. Caller owns
+        _transfer_lock; False means the blocking path must run instead.
+        """
+        engine = self._d2h_engine
+        devices = _map_tensors(result, lambda _: torch.device("cpu"))
+        required_gpu, required_cpu = _compact_tensor_tier_bytes(result, devices)
+        if required_gpu or required_cpu == 0 or required_cpu > self._cpu_max_bytes:
+            return False
+        self._make_cpu_room(required_cpu)
+        self._make_cpu_pool_room(required_cpu)
+        transfers = []
+        try:
+            pooled, owners, _, _, _ = _pool_result(
+                result, devices, None, self._cpu_pool, deferred_d2h=transfers
+            )
+        except _PoolCapacityError:
+            return False
+        except Exception:
+            logging.warning("Could not stage ViT cache demotion", exc_info=True)
+            return False
+        (reservation,) = owners
+        if not transfers:
+            reservation.release()
+            return False
+        group = {
+            "entry": entry,
+            "key": cache_key,
+            "pending": len(transfers),
+            "reservation": reservation,
+            "pooled": pooled,
+            "error": None,
+            "done": threading.Event(),
+        }
+
+        def finish(error):
+            self._async_demotion_done(group, error)
+
+        jobs = [(src, dst, events, finish) for src, dst in transfers]
+        charge_tokens = _embedding_output_tokens(result)
+        with entry.storage_lock:
+            entry._demotion = group
+        # Charge the CPU budget at submit so concurrent admissions see it; the
+        # tier/LRU publication waits for the copy. The transfer lock is held,
+        # so no removal can interleave between charge and submit.
+        with self._lock:
+            entry.charge_cpu_bytes = required_cpu
+            entry.charge_bytes = required_cpu
+            entry.charge_tokens = charge_tokens
+            self._cpu_bytes += required_cpu
+            self._resident_tokens += charge_tokens
+            self._inflight_demotions[id(group)] = group["done"]
+        if not engine.submit_many(jobs):
+            with entry.storage_lock:
+                entry._demotion = None
+            with self._lock:
+                entry.charge_cpu_bytes = entry.charge_bytes = entry.charge_tokens = 0
+                self._cpu_bytes -= required_cpu
+                self._resident_tokens -= charge_tokens
+                self._stats["async_fallback"] += 1
+            reservation.release()
+            self._retire_demotion_group(group)
+            return False
+        return True
+
+    def _retire_demotion_group(self, group: Dict[str, Any]) -> None:
+        with self._lock:
+            self._inflight_demotions.pop(id(group), None)
+        group["done"].set()
+
+    def _async_demotion_done(
+        self, group: Dict[str, Any], error: Optional[Exception]
+    ) -> None:
+        """Worker-thread completion of one async demotion transfer group."""
+        group["pending"] -= 1
+        if error is not None:
+            group["error"] = str(error)
+        if group["pending"]:
+            return
+        entry = group["entry"]
+        cache_key = group["key"]
+        try:
+            if group["error"] is not None:
+                logging.warning(
+                    "Async ViT cache demotion failed for %s: %s",
+                    cache_key,
+                    group["error"],
+                )
+                with entry.storage_lock:
+                    if entry._demotion is group:
+                        entry._demotion = None
+                group["reservation"].release()
+                # Drop the failed entry through the normal removal path so pool
+                # storage and byte accounting stay consistent. This runs on the
+                # worker without _transfer_lock: a pool-room waiter may hold that
+                # lock while blocked on this group's done event (deadlock otherwise).
+                with self._lock:
+                    if self._entries.get(cache_key) is entry:
+                        self._stats["transfer_error"] += 1
+                        removal = self._unlink_entry_locked(cache_key, eviction=True)
+                    else:
+                        removal = None
+                if removal is not None:
+                    self._finish_removal(removal)
+                else:
+                    self._detach_pool_storage(entry)
+                return
+            with entry.storage_lock:
+                entry._demotion = None
+                with self._lock:
+                    indexed = self._entries.get(cache_key) is entry
+                    if indexed:
+                        old_owners = entry.pool_owners
+                        entry.result = group["pooled"]
+                        entry.offloaded = True
+                        entry.ready_events = []
+                        entry.pool_owners = [group["reservation"]]
+                        entry.tier = "cpu"
+                        self._cpu_lru[cache_key] = entry
+                        self._entries.move_to_end(cache_key)
+                        self._stats["demotion"] += 1
+                        self._stats["async_demotion"] += 1
+            if indexed:
+                for owner in old_owners:
+                    owner.release()
+            else:
+                # clear/remove won the race. Keep its acquired generation readable
+                # and detach the old GPU views before permitting pool reuse.
+                group["reservation"].release()
+                self._detach_pool_storage(entry)
+        finally:
+            self._retire_demotion_group(group)
 
     def _make_gpu_room(self, required_bytes: int) -> None:
         # The caller holds _transfer_lock across all changes to residency.
@@ -1747,6 +2137,8 @@ class MMEmbeddingCache:
                 cache_key, entry, result, entry._pending_before_publish
             )
             return
+        if self._async_complete and self._publication_closing:
+            entry._signal_event("_event")
         self._on_complete_sync(cache_key, entry, result)
 
     def _drop_pending_entry(self, cache_key: str, entry: MMEmbeddingCacheEntry) -> None:
@@ -1781,6 +2173,7 @@ class MMEmbeddingCache:
         with self._lock:
             self._stats["publish_drop"] += 1
         logging.warning("ViT cache publication unavailable; dropping %s", cache_key)
+        entry._signal_event("_event")
         self._drop_pending_entry(cache_key, entry)
 
     def _publish_worker(self) -> None:
@@ -1791,6 +2184,8 @@ class MMEmbeddingCache:
                 break
             cache_key, entry, result, before_publish = item
             try:
+                if self._async_complete:
+                    entry._signal_event("_event")
                 self._on_complete_sync(cache_key, entry, result)
                 if before_publish is not None:
                     before_publish()
@@ -1808,33 +2203,39 @@ class MMEmbeddingCache:
 
     def flush(self) -> None:
         """Wait for queued cache publications to finish (tests/shutdown)."""
-        if self._publish_queue is None:
-            return
         with self._publish_cond:
-            while self._publish_pending:
-                self._publish_cond.wait()
+            self._publish_cond.wait_for(lambda: self._publish_pending == 0)
+        engine = self._d2h_engine
+        if engine is not None:
+            engine.drain()
 
     def close(self) -> None:
-        """Stop the publication thread after draining queued work."""
+        """Stop the publisher before closing its downstream D2H worker."""
         if self._report_metrics_enabled:
             kmonitor.embedding_cache_tokens.untrack(self)
         with self._publish_cond:
-            publication_queue = self._publish_queue
-            if publication_queue is None or self._publication_closing:
+            if self._publication_closing:
                 return
             self._publication_closing = True
-        publication_queue.put(None)
-        if self._publish_thread is not None:
-            self._publish_thread.join(timeout=10)
-        with self._publish_cond:
-            self._publish_queue = None
-            self._publish_thread = None
+            publication_queue = self._publish_queue
+        if publication_queue is not None:
+            publication_queue.put(None)
+            self._publish_thread.join()
+            with self._publish_cond:
+                self._publish_queue = None
+                self._publish_thread = None
+        with self._transfer_lock:
+            engine, self._d2h_engine = self._d2h_engine, None
+        if engine is not None:
+            engine.close()
 
     def _on_complete_sync(
         self, cache_key: str, entry: MMEmbeddingCacheEntry, result: Any
     ) -> None:
-        entry.original_devices = _map_tensors(result, lambda tensor: tensor.device)
-        entry.ready_events = self._record_ready_events(result)
+        if entry.original_devices is None:
+            entry.original_devices = _map_tensors(result, lambda tensor: tensor.device)
+        # A deferred publisher runs on a different stream. Keep the events
+        # captured by complete() until the incoming writes have been observed.
         gpu_bytes, cpu_bytes = _compact_tensor_tier_bytes(
             result, entry.original_devices
         )
@@ -1873,7 +2274,11 @@ class MMEmbeddingCache:
             events = entry.ready_events
             owners = list(entry.pool_owners)
             if devices is None:
-                devices = _map_tensors(result, lambda tensor: tensor.device)
+                # A fast publisher can install an offloaded view between the
+                # caller's topology lookup and this storage lock.
+                devices = entry.original_devices
+                if devices is None:
+                    devices = _map_tensors(result, lambda tensor: tensor.device)
             if not owners:
                 self._ready_result(result, events)
                 entry.ready_events = []
@@ -1985,15 +2390,17 @@ class MMEmbeddingCache:
         *,
         before_publish: Optional[Callable[[], None]] = None,
     ) -> bool:
-        # Deferred readers may wake before the publication thread runs. The
-        # winning completion publishes its device tree and events with the result.
-        devices = _map_tensors(result, lambda tensor: tensor.device)
-        ready_events = self._record_ready_events(result)
+        deferred = self._publish_queue is not None
+        devices = None
+        if not (deferred and (self._fast_publish or self._async_complete)):
+            devices = _map_tensors(result, lambda tensor: tensor.device)
+        events = _record_cuda_events(result, entry.producer_streams)
         return entry.complete(
             result,
             before_publish=before_publish,
-            defer=self._publish_queue is not None,
-            prepared_storage=(devices, ready_events),
+            defer=deferred,
+            signal_on_worker=self._async_complete,
+            prepared_storage=(devices, events),
         )
 
     def fail(
@@ -2236,6 +2643,7 @@ class ShardedMMEmbeddingCache:
         on_gpu_evict: Optional[Callable[[str, MMEmbeddingCacheEntry], None]] = None,
         eviction_snapshot_max_bytes: Optional[int] = None,
         native_eviction_writer=None,
+        async_eviction: Optional[bool] = None,
     ):
         if shards < 1:
             raise ValueError("embedding cache shards must be positive")
@@ -2265,6 +2673,8 @@ class ShardedMMEmbeddingCache:
                 else:
                     eviction_policy = {}
         self.uses_native_index = cache_class is not MMEmbeddingCache
+        if cache_class is MMEmbeddingCache:
+            eviction_policy.update(async_eviction=async_eviction, staging_shards=shards)
         self._shards = [
             cache_class(
                 gpu_bytes,

@@ -309,6 +309,7 @@ class NativeMMEmbeddingCache(MMEmbeddingCache):
             result,
             before_publish=before_publish,
             defer=self._publish_queue is not None,
+            signal_on_worker=self._async_complete,
             prepared_storage=(None, ready),
         )
 

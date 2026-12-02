@@ -2242,5 +2242,156 @@ class AsyncPublicationTest(unittest.TestCase):
             cache.close()
 
 
+class CachePublicationModesTest(unittest.TestCase):
+    def test_async_complete_wakes_dropped_waiters_and_claims_once(self):
+        with patch.dict("os.environ", {"V41_MM_CACHE_ASYNC_COMPLETE": "1"}):
+            cache = MMEmbeddingCache(
+                0, 128, async_publication=True, publish_queue_size=2
+            )
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(cache.close)
+        self.addCleanup(release.set)
+        publish = cache._on_complete_sync
+        callbacks = []
+
+        def block_first(key, entry, result):
+            if key == "first":
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError()
+            return publish(key, entry, result)
+
+        with patch.object(cache, "_on_complete_sync", side_effect=block_first):
+            _, first = cache.try_acquire("first")
+            cache.complete("first", first, torch.tensor(1))
+            self.assertTrue(entered.wait(5))
+            _, queued = cache.try_acquire("queued")
+            self.assertTrue(
+                cache.complete(
+                    "queued",
+                    queued,
+                    torch.tensor(2),
+                    before_publish=lambda: callbacks.append("queued"),
+                )
+            )
+            self.assertFalse(cache.complete("queued", queued, torch.tensor(20)))
+            self.assertFalse(queued.is_done)
+            _, dropped = cache.try_acquire("full")
+            cache.complete(
+                "full",
+                dropped,
+                torch.tensor(3),
+                before_publish=lambda: callbacks.append("full"),
+            )
+            self.assertEqual(dropped.wait(timeout=1).item(), 3)
+            self.assertIsNone(cache.peek("full"))
+            release.set()
+            cache.flush()
+            self.assertEqual(queued.wait(timeout=1).item(), 2)
+            self.assertEqual(callbacks, ["queued"])
+
+    def test_fast_publish_uses_event_recorded_on_producer(self):
+        with patch.dict("os.environ", {"V41_MM_CACHE_FAST_PUBLISH": "1"}):
+            cache = MMEmbeddingCache(0, 64, async_publication=True)
+        self.addCleanup(cache.close)
+        _, entry = cache.try_acquire("k")
+        value = torch.ones(1)
+        producer = threading.get_ident()
+        recorded, synchronized = [], []
+        fence = SimpleNamespace(
+            synchronize=lambda: synchronized.append(threading.get_ident())
+        )
+
+        def record(result, streams=None):
+            if result is value:
+                recorded.append(threading.get_ident())
+                return [fence]
+            return []
+
+        with patch.object(cache_module, "_record_cuda_events", side_effect=record):
+            cache.complete("k", entry, value)
+            cache.flush()
+            self.assertEqual(recorded, [producer])
+            self.assertEqual(len(synchronized), 1)
+            self.assertNotEqual(synchronized[0], producer)
+            self.assertTrue(torch.equal(entry.wait(timeout=1), value))
+
+
+class AsyncDemotionTest(unittest.TestCase):
+    def test_immediate_d2h_callback_and_queue_rejection_account_exactly_once(self):
+        # Drive the coordinator with CPU pool storage. Force the worker
+        # completion before submit returns, or reject the batch entirely.
+        for accepted in (True, False):
+            with self.subTest(accepted=accepted):
+                cache = MMEmbeddingCache(0, 64)
+                _, entry = cache.try_acquire("k")
+                source = torch.tensor([7, 8])
+                cache.complete("k", entry, source)
+                original_pool = cache_module._pool_result
+
+                def stage(result, *args, deferred_d2h=None):
+                    pooled = original_pool(result, *args)
+                    deferred_d2h.append((result, pooled[0]))
+                    return pooled
+
+                def submit(jobs):
+                    if accepted:
+                        for src, dst, events, finish in jobs:
+                            finish(None)
+                    return accepted
+
+                with patch.object(
+                    cache_module, "_pool_result", side_effect=stage
+                ), patch.object(
+                    cache, "_d2h_engine", SimpleNamespace(submit_many=submit)
+                ):
+                    with cache._transfer_lock:
+                        with cache._lock:
+                            cache._uncharge_locked("k", entry)
+                        self.assertEqual(
+                            cache._store_cpu_async("k", entry, entry.result, []),
+                            accepted,
+                        )
+                self.assertFalse(cache._inflight_demotions)
+                self.assertIsNone(entry._demotion)
+                self.assertEqual(
+                    cache.stats()["cpu_resident_bytes"], 16 if accepted else 0
+                )
+                self.assertTrue(torch.equal(entry.wait(timeout=1), source))
+                cache.clear()
+                cache.close()
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA for actual D2H")
+    def test_removal_during_async_copy_preserves_old_and_new_generations(self):
+        cache = MMEmbeddingCache(16, 64, async_eviction=True)
+        self.addCleanup(cache.close)
+        engine = cache._d2h_engine
+        self.assertIsNotNone(engine)
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        copy = engine._transfer
+
+        def delayed(*args):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError()
+            return copy(*args)
+
+        with patch.object(engine, "_transfer", side_effect=delayed):
+            _, old = cache.try_acquire("k")
+            cache.complete("k", old, torch.tensor([1, 2], device="cuda"))
+            cache.resize(0, 64)
+            self.assertTrue(entered.wait(5))
+            cache.remove("k")
+            _, new = cache.try_acquire("k")
+            cache.complete("k", new, torch.tensor([3, 4], device="cuda"))
+            release.set()
+            cache.flush()
+        self.assertEqual(old.wait(timeout=1).tolist(), [1, 2])
+        self.assertEqual(new.wait(timeout=1).tolist(), [3, 4])
+        self.assertEqual(cache.stats()["cpu_resident_bytes"], 16)
+        self.assertEqual(cache.stats()["async_demotion"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
