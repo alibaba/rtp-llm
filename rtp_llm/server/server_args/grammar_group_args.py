@@ -1,5 +1,10 @@
 import argparse
 
+from rtp_llm.config.py_config_modules import (
+    GRAMMAR_ADMISSION_DEFAULT_CACHE_BYTES,
+    GRAMMAR_ADMISSION_DEFAULT_POOL_SIZE,
+    GRAMMAR_ADMISSION_MEMORY_HEADROOM_MB,
+)
 from rtp_llm.server.server_args.util import str2bool
 
 
@@ -47,14 +52,9 @@ def init_grammar_group_args(parser, grammar_config, grammar_admission_config):
         type=int,
         default=0,
         help=(
-            "Threads one grammar compile fans out over. A compile spends nearly all of its time in a phase "
-            "that parallelises almost perfectly, so this is the main lever on compile latency. <=0 derives it "
-            "from the CPU this rank actually owns, namely the process CPU affinity split across the ranks "
-            "sharing the node, clamped so a small cpuset stays usable and a large one does not run past the "
-            "point where extra threads lose to lock and memory contention. Also feeds the frontend admission "
-            "sandbox's automatic pool sizing, where a wider fanout per compile means fewer grammars validated "
-            "in parallel, up to a ceiling on the number of sandbox processes; "
-            "--grammar_admission_sandbox_pool_size overrides that."
+            "Threads per engine grammar compile. Values <=0 derive the count from the process CPU "
+            "affinity and the number of ranks sharing the node. Each frontend admission worker uses "
+            "8 compile threads. Automatic sandbox pool sizing accounts for both thread counts."
         ),
     )
     grammar_group.add_argument(
@@ -140,27 +140,29 @@ def init_grammar_group_args(parser, grammar_config, grammar_admission_config):
         env_name="DS_LLM_GRAMMAR_SANDBOX_POOL_SIZE",
         bind_to=(grammar_admission_config, "sandbox_pool_size"),
         type=int,
-        default=0,
-        help="Grammar sandbox worker count; 0 selects an automatic size.",
+        default=GRAMMAR_ADMISSION_DEFAULT_POOL_SIZE,
+        help="Sandbox workers per Dash-SC frontend process (default 1). Set to 0 for automatic sizing.",
     )
     grammar_group.add_argument(
         "--grammar_admission_sandbox_process_memory_limit_mb",
         env_name="DS_LLM_GRAMMAR_SANDBOX_PROCESS_MEMORY_LIMIT_MB",
         bind_to=(grammar_admission_config, "sandbox_process_memory_limit_mb"),
         type=int,
-        default=1024,
-        help="Per-worker address-space headroom in MiB; <=0 disables the cap.",
+        default=GRAMMAR_ADMISSION_MEMORY_HEADROOM_MB,
+        help=(
+            "Additional virtual address space per initialized sandbox worker in MiB (default 10240). "
+            "Values <=0 disable this additional limit."
+        ),
     )
     grammar_group.add_argument(
         "--grammar_admission_compiler_cache_bytes",
         env_name="DS_LLM_GRAMMAR_COMPILER_CACHE_BYTES",
         bind_to=(grammar_admission_config, "compiler_cache_bytes"),
         type=int,
-        default=1024 * 1024 * 1024,
+        default=GRAMMAR_ADMISSION_DEFAULT_CACHE_BYTES,
         help=(
-            "Retained for configuration compatibility. Admission compilers run with "
-            "caching disabled. Use --grammar_admission_result_cache_max_entries to "
-            "limit the parent's cached validation results."
+            "Per-worker xgrammar compiler cache budget in bytes (default 1 GiB). "
+            "Values <=0 disable the admission compiler cache."
         ),
     )
     grammar_group.add_argument(

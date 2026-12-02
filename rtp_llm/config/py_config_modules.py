@@ -454,15 +454,20 @@ class DeepEPConfig:
         )
 
 
+GRAMMAR_ADMISSION_DEFAULT_CACHE_BYTES = 1 << 30
+GRAMMAR_ADMISSION_DEFAULT_POOL_SIZE = 1
+GRAMMAR_ADMISSION_MEMORY_HEADROOM_MB = 10 * 1024
+
+
 @dataclass(slots=True)
 class GrammarAdmissionConfig:
     """Dash-SC admission sandbox policy, separate from engine grammar settings."""
 
     queue_timeout_s: float = 30.0
     compile_timeout_s: float = 30.0
-    sandbox_pool_size: int = 0
-    sandbox_process_memory_limit_mb: int = 1024
-    compiler_cache_bytes: int = 1024 * 1024 * 1024
+    sandbox_pool_size: int = GRAMMAR_ADMISSION_DEFAULT_POOL_SIZE
+    sandbox_process_memory_limit_mb: int = GRAMMAR_ADMISSION_MEMORY_HEADROOM_MB
+    compiler_cache_bytes: int = GRAMMAR_ADMISSION_DEFAULT_CACHE_BYTES
     result_cache_max_entries: int = 2048
 
     def to_string(self):

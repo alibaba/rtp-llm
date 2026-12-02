@@ -613,8 +613,7 @@ class DashScApp:
                     ),
                 )
                 grammar_config = self.py_env_configs.grammar_config
-                # Idempotent: building the backend visitor above already resolved this as a
-                # side effect, but the sandbox is the consumer here, so do not depend on that.
+                # The automatic sandbox pool size accounts for the engine's compile threads.
                 derive_grammar_compile_threads(
                     grammar_config, self.py_env_configs.parallelism_config
                 )

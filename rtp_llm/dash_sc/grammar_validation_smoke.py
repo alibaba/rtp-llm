@@ -38,7 +38,10 @@ from rtp_llm.config.grammar_tokenizer_info import build_grammar_tokenizer_info_j
 from rtp_llm.config.py_config_modules import GrammarAdmissionConfig
 from rtp_llm.dash_sc.client import build_model_infer_request
 from rtp_llm.dash_sc.codec import LLMFinishReason, SamplingParams
-from rtp_llm.dash_sc.inference.grammar_validator import GrammarValidator
+from rtp_llm.dash_sc.inference.grammar_validator import (
+    SANDBOX_COMPILE_THREADS,
+    GrammarValidator,
+)
 from rtp_llm.dash_sc.inference.servicer import DashScInferenceServicer
 from rtp_llm.dash_sc.proto import predict_v2_pb2, predict_v2_pb2_grpc
 from rtp_llm.frontend.tokenizer_factory.tokenizer_factory import TokenizerFactory
@@ -574,13 +577,10 @@ def _stop_validator_workers(validator: GrammarValidator) -> None:
         time.sleep(0.01)
     while True:
         try:
-            proc, conn = validator._idle.get_nowait()
+            worker = validator._idle.get_nowait()
         except queue.Empty:
             break
-        conn.close()
-        if proc.is_alive():
-            proc.terminate()
-        proc.join(timeout=1.0)
+        validator._retire(*worker)
 
 
 async def _run(args: argparse.Namespace) -> int:
@@ -810,7 +810,7 @@ async def _run(args: argparse.Namespace) -> int:
             print(
                 "sandbox_pool_ready: "
                 f"pool_size={validator._pool_target} "
-                f"compiler_threads={args.compiler_threads} "
+                f"compiler_threads={SANDBOX_COMPILE_THREADS} "
                 f"wait_ms={pool_ready_ms:.3f}"
             )
             await _run_compile_load(
@@ -835,16 +835,26 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--tokenizer_path", default="")
     parser.add_argument("--model_type", default="glm_5")
     parser.add_argument("--prompt", default="Return a JSON object.")
-    parser.add_argument("--compiler_threads", type=int, default=1)
-    parser.add_argument("--sandbox_pool_size", type=int, default=1)
+    parser.add_argument(
+        "--compiler_threads",
+        type=int,
+        default=1,
+        help="Engine compiler threads used for automatic sandbox pool sizing.",
+    )
+    parser.add_argument(
+        "--sandbox_pool_size",
+        type=int,
+        default=1,
+        help="Number of sandbox workers. Set to 0 for automatic sizing.",
+    )
     parser.add_argument("--load_requests", type=int, default=0)
     parser.add_argument("--load_request_file", default="")
     parser.add_argument("--load_concurrency", type=int, default=32)
     args = parser.parse_args()
     if args.compiler_threads <= 0:
         parser.error("--compiler_threads must be greater than 0")
-    if args.sandbox_pool_size <= 0:
-        parser.error("--sandbox_pool_size must be greater than 0")
+    if args.sandbox_pool_size < 0:
+        parser.error("--sandbox_pool_size must be non-negative")
     if args.load_requests < 0:
         parser.error("--load_requests must be non-negative")
     if args.load_concurrency <= 0:

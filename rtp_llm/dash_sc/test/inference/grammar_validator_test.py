@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import io
 import json
+import os
 import queue
 import signal
 import threading
@@ -10,10 +12,12 @@ import unittest
 from collections import OrderedDict
 from unittest.mock import MagicMock, patch
 
+from rtp_llm.config.py_config_modules import GrammarAdmissionConfig
 from rtp_llm.dash_sc.codec import SamplingParams
 from rtp_llm.dash_sc.inference import grammar_validator as grammar_validator_module
 from rtp_llm.dash_sc.inference.grammar_validator import (
     GrammarCheckOverloaded,
+    GrammarCheckUnavailable,
     GrammarCompilationError,
     GrammarValidator,
     _compile_exception_reply,
@@ -28,7 +32,7 @@ class GrammarValidatorTest(unittest.TestCase):
         self.validator._check_grammar = MagicMock(return_value=(True, None))
 
     def test_construction_warms_sandbox_pool(self) -> None:
-        admission = grammar_validator_module.GrammarAdmissionConfig(sandbox_pool_size=1)
+        admission = GrammarAdmissionConfig(sandbox_pool_size=1)
         config = MagicMock(num_workers=1, constrained_json_disable_any_whitespace=False)
         with patch.object(GrammarValidator, "_build_backend"), patch.object(
             GrammarValidator, "_ensure_pool"
@@ -197,8 +201,20 @@ class GrammarValidatorTest(unittest.TestCase):
         )
 
     def test_compile_exception_reply(self) -> None:
+        unavailable = os.strerror(errno.EAGAIN)
         for error, expected_status, retire in (
             (MemoryError(), _WorkerStatus.OVERLOADED, True),
+            (
+                BlockingIOError(errno.EAGAIN, unavailable),
+                _WorkerStatus.OVERLOADED,
+                True,
+            ),
+            (RuntimeError(unavailable), _WorkerStatus.OVERLOADED, True),
+            (
+                RuntimeError(f"invalid regex: {unavailable}"),
+                _WorkerStatus.INVALID,
+                False,
+            ),
             (RuntimeError("std::bad_alloc"), _WorkerStatus.OVERLOADED, True),
             (RuntimeError("Out Of Memory"), _WorkerStatus.OVERLOADED, True),
             (OSError("cannot allocate memory"), _WorkerStatus.OVERLOADED, True),
@@ -214,17 +230,81 @@ class GrammarValidatorTest(unittest.TestCase):
                     (expected_status, retire, str(error) or type(error).__name__),
                 )
 
-    def test_sandbox_worker_compiles_without_cache(self) -> None:
-        self.validator._compile_threads = 2
-        self.validator._cache_limit_bytes = 1024
-        self.validator._tokenizer_info_json = "{}"
+    def test_sandbox_compiler_threads_and_cache_budget(self) -> None:
+        config = MagicMock(num_workers=2, constrained_json_disable_any_whitespace=False)
         xgrammar = MagicMock()
         with patch.object(GrammarValidator, "_xgrammar", return_value=xgrammar):
-            self.validator._build_backend()
+            for admission, effective_budget in (
+                (GrammarAdmissionConfig(), 1 << 30),
+                (GrammarAdmissionConfig(compiler_cache_bytes=2 << 30), 2 << 30),
+                (GrammarAdmissionConfig(compiler_cache_bytes=0), 0),
+                (GrammarAdmissionConfig(compiler_cache_bytes=-1), 0),
+            ):
+                with self.subTest(budget=admission.compiler_cache_bytes):
+                    self.validator._initialize_compiler("{}", config, admission)
+                    xgrammar.GrammarCompiler.assert_called_with(
+                        xgrammar.TokenizerInfo.deserialize_json.return_value,
+                        max_threads=8,
+                        cache_enabled=effective_budget > 0,
+                        cache_limit_bytes=effective_budget,
+                    )
 
-        kwargs = xgrammar.GrammarCompiler.call_args.kwargs
-        self.assertFalse(kwargs["cache_enabled"])
-        self.assertEqual(kwargs["cache_limit_bytes"], 1024)
+    def test_native_compiler_cache_tracks_repeat_compiles(self) -> None:
+        import xgrammar
+
+        tokenizer = xgrammar.TokenizerInfo(
+            [chr(i) for i in range(32, 127)] + ["<eos>"], stop_token_ids=[95]
+        )
+        config = MagicMock(constrained_json_disable_any_whitespace=False)
+        for budget in (0, 1 << 30):
+            with self.subTest(budget=budget):
+                self.validator._initialize_compiler(
+                    tokenizer.serialize_json(),
+                    config,
+                    GrammarAdmissionConfig(compiler_cache_bytes=budget),
+                )
+                self.validator._compile("regex", "[a-z]+")
+                size = self.validator._backend.get_cache_size_bytes()
+                self.assertEqual(size > 0, budget > 0)
+                self.validator._compile("regex", "[a-z]+")
+                self.assertEqual(self.validator._backend.get_cache_size_bytes(), size)
+
+    def test_sandbox_pool_size(self) -> None:
+        config = MagicMock(constrained_json_disable_any_whitespace=False)
+        with patch.object(GrammarValidator, "_build_backend"), patch.object(
+            GrammarValidator, "_ensure_pool"
+        ), patch.object(os, "sched_getaffinity", return_value=set(range(64))):
+            for engine_threads, admission, expected in (
+                (1, GrammarAdmissionConfig(), 1),
+                (1, GrammarAdmissionConfig(sandbox_pool_size=0), 4),
+                (32, GrammarAdmissionConfig(sandbox_pool_size=0), 1),
+                (32, GrammarAdmissionConfig(sandbox_pool_size=3), 3),
+            ):
+                with self.subTest(engine_threads=engine_threads, admission=admission):
+                    config.num_workers = engine_threads
+                    validator = GrammarValidator("{}", config, admission)
+                    self.assertEqual(validator._pool_target, expected)
+
+    def test_worker_headroom_respects_inherited_address_space_limit(self) -> None:
+        resource = grammar_validator_module.resource
+        baseline = 512 << 20
+        headroom = 128 << 20
+        for inherited, expected in (
+            (resource.RLIM_INFINITY, baseline + headroom),
+            (2 << 30, baseline + headroom),
+            (baseline + (32 << 20), baseline + (32 << 20)),
+        ):
+            with self.subTest(inherited=inherited), patch.object(
+                GrammarValidator, "_current_vsz_bytes", return_value=baseline
+            ), patch.object(
+                resource, "getrlimit", return_value=(inherited, resource.RLIM_INFINITY)
+            ), patch.object(
+                resource, "setrlimit"
+            ) as set_limit:
+                GrammarValidator._set_worker_memory_limit(headroom)
+                set_limit.assert_called_once_with(
+                    resource.RLIMIT_AS, (expected, expected)
+                )
 
     def test_address_space_retirement_threshold(self) -> None:
         cap = 1024 * 1024 * 1024
@@ -237,36 +317,89 @@ class GrammarValidatorTest(unittest.TestCase):
         ):
             with self.subTest(soft_limit=soft_limit, vsz=vsz), patch.object(
                 grammar_validator_module.resource,
-                "getrlimit",
+                "prlimit",
                 return_value=(soft_limit, unlimited),
-            ), patch.object(self.validator, "_current_vsz_bytes", return_value=vsz):
+            ) as limit, patch.object(
+                self.validator, "_current_vsz_bytes", return_value=vsz
+            ) as size:
                 self.assertEqual(
-                    self.validator._sandbox_address_space_exhausted(), exhausted
+                    self.validator._sandbox_address_space_exhausted(1234), exhausted
                 )
+                limit.assert_called_once_with(
+                    1234, grammar_validator_module.resource.RLIMIT_AS
+                )
+                if soft_limit != unlimited:
+                    size.assert_called_once_with(1234)
 
-    def test_spent_worker_exits_after_grammar_rejection(self) -> None:
-        self.validator._worker_memory_limit_bytes = 0
+    def test_worker_retires_when_address_space_is_spent(self) -> None:
+        self.validator._worker_fault_file = io.BytesIO()
+        self.validator._backend = object()
+        for spent_before_compile in (True, False):
+            with self.subTest(spent_before_compile=spent_before_compile):
+                conn = MagicMock()
+                conn.recv.side_effect = [("ebnf", 'root ::= "x"'), EOFError()]
+                with patch.object(
+                    self.validator,
+                    "_compile",
+                    side_effect=RuntimeError("unsupported grammar"),
+                ) as compile_spec, patch.object(
+                    self.validator,
+                    "_sandbox_address_space_exhausted",
+                    side_effect=[False, spent_before_compile, True],
+                ):
+                    self.validator._worker_loop(conn)
+
+                self.assertEqual(compile_spec.called, not spent_before_compile)
+                conn.recv.assert_called_once_with()
+                ready, reply = conn.send.call_args_list
+                self.assertEqual(ready.args[0], ("__ready__", True))
+                status, retire_worker, message = reply.args[0]
+                self.assertIs(status, _WorkerStatus.OVERLOADED)
+                self.assertTrue(retire_worker)
+                self.assertIn("address space exhausted", message)
+
+    def test_worker_starting_with_little_headroom_can_compile(self) -> None:
         self.validator._worker_fault_file = io.BytesIO()
         self.validator._backend = object()
         conn = MagicMock()
-        conn.recv.side_effect = [("ebnf", 'root ::= "x"'), EOFError()]
-        with patch.object(
-            self.validator, "_compile", side_effect=RuntimeError("unsupported grammar")
-        ), patch.object(
+        spec = ("ebnf", 'root ::= "x"')
+        conn.recv.side_effect = [spec, EOFError()]
+        with patch.object(self.validator, "_compile") as compile_spec, patch.object(
             self.validator, "_sandbox_address_space_exhausted", return_value=True
         ):
             self.validator._worker_loop(conn)
+        compile_spec.assert_called_once_with(*spec)
+        self.assertEqual(conn.send.call_args.args[0], (_WorkerStatus.VALID, False, ""))
 
-        conn.recv.assert_called_once_with()
-        ready, reply = conn.send.call_args_list
-        self.assertEqual(ready.args[0], ("__ready__", True))
-        status, retire_worker, message = reply.args[0]
-        self.assertIs(status, _WorkerStatus.OVERLOADED)
-        self.assertTrue(retire_worker)
-        self.assertIn("address space exhausted", message)
+    def test_timed_out_worker_retires_with_its_own_resource_status(self) -> None:
+        admission = GrammarAdmissionConfig(sandbox_pool_size=1)
+        config = MagicMock(num_workers=1, constrained_json_disable_any_whitespace=False)
+        with patch.object(GrammarValidator, "_build_backend"), patch.object(
+            GrammarValidator, "_ensure_pool"
+        ):
+            validator = GrammarValidator("{}", config, admission)
+            for exhausted, expected_error in (
+                (False, GrammarCheckUnavailable),
+                (True, GrammarCheckOverloaded),
+            ):
+                with self.subTest(exhausted=exhausted):
+                    process = MagicMock(pid=1234)
+                    conn = MagicMock()
+                    conn.poll.return_value = False
+                    validator._idle.put((process, conn, io.BytesIO()))
+                    with patch.object(
+                        validator,
+                        "_sandbox_address_space_exhausted",
+                        return_value=exhausted,
+                    ) as check, self.assertRaises(expected_error) as raised:
+                        validator._compile_in_worker("ebnf", 'root ::= "x"')
+                    self.assertIs(type(raised.exception), expected_error)
+                    check.assert_called_once_with(process.pid)
+                    process.terminate.assert_called_once_with()
+                    self.assertTrue(validator._idle.empty())
 
     def test_retry_after_worker_overload_uses_healthy_worker(self) -> None:
-        admission = grammar_validator_module.GrammarAdmissionConfig(sandbox_pool_size=1)
+        admission = GrammarAdmissionConfig(sandbox_pool_size=1)
         config = MagicMock(num_workers=1, constrained_json_disable_any_whitespace=False)
         with patch.object(GrammarValidator, "_build_backend"), patch.object(
             GrammarValidator, "_ensure_pool"

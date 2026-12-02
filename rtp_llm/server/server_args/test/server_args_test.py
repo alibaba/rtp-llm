@@ -73,6 +73,34 @@ class ServerArgsPyEnvConfigsTest(TestCase):
 
 
 class ServerArgsSetTest(TestCase):
+    def test_grammar_admission_worker_config(self):
+        admission = self._setup_args([]).grammar_admission_config
+        self.assertEqual(admission.compiler_cache_bytes, 1 << 30)
+        self.assertEqual(admission.sandbox_pool_size, 1)
+        self.assertEqual(admission.sandbox_process_memory_limit_mb, 10240)
+
+        os.environ["DS_LLM_GRAMMAR_COMPILER_CACHE_BYTES"] = "65536"
+        os.environ["DS_LLM_GRAMMAR_SANDBOX_POOL_SIZE"] = "3"
+        os.environ["DS_LLM_GRAMMAR_SANDBOX_PROCESS_MEMORY_LIMIT_MB"] = "8192"
+        admission = self._setup_args([]).grammar_admission_config
+        self.assertEqual(admission.compiler_cache_bytes, 65536)
+        self.assertEqual(admission.sandbox_pool_size, 3)
+        self.assertEqual(admission.sandbox_process_memory_limit_mb, 8192)
+
+        admission = self._setup_args(
+            [
+                "--grammar_admission_compiler_cache_bytes",
+                "0",
+                "--grammar_admission_sandbox_pool_size",
+                "0",
+                "--grammar_admission_sandbox_process_memory_limit_mb",
+                "0",
+            ]
+        ).grammar_admission_config
+        self.assertEqual(admission.compiler_cache_bytes, 0)
+        self.assertEqual(admission.sandbox_pool_size, 0)
+        self.assertEqual(admission.sandbox_process_memory_limit_mb, 0)
+
     def test_grammar_update_timeout_config_and_pickle(self):
         configs = self._setup_args([])
         self.assertEqual(configs.grammar_config.update_timeout_ms, 10)

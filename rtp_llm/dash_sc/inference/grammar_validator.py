@@ -16,6 +16,7 @@ pool failures are raised and never cached.
 
 from __future__ import annotations
 
+import errno
 import functools
 import json
 import logging
@@ -59,6 +60,7 @@ _NATIVE_ALLOCATION_FAILURE_MARKERS = (
 # below is per frontend process and several of them share one cpuset, so this ceiling is
 # what keeps the node-wide worker count finite.
 _MAX_AUTO_SANDBOX_POOL_SIZE = 8
+SANDBOX_COMPILE_THREADS = 8
 _JSON_OBJECT_RESPONSE_SCHEMA = {"anyOf": [{"type": "object"}, {"type": "array"}]}
 
 
@@ -72,10 +74,12 @@ class _WorkerStatus(Enum):
 def _compile_exception_reply(error: Exception) -> tuple[_WorkerStatus, bool, str]:
     """Convert a catchable xgrammar compile failure into a worker reply."""
     message = (str(error) or type(error).__name__)[:_MAX_COMPILE_ERROR_MESSAGE_LENGTH]
-    # tvm-ffi exposes native allocation failures such as std::bad_alloc as RuntimeError.
+    # tvm-ffi may report pthread_create's EAGAIN or std::bad_alloc as a RuntimeError.
     lowered = message.lower()
-    if isinstance(error, MemoryError) or any(
-        marker in lowered for marker in _NATIVE_ALLOCATION_FAILURE_MARKERS
+    if (
+        isinstance(error, (MemoryError, BlockingIOError))
+        or (isinstance(error, RuntimeError) and message == os.strerror(errno.EAGAIN))
+        or any(marker in lowered for marker in _NATIVE_ALLOCATION_FAILURE_MARKERS)
     ):
         return _WorkerStatus.OVERLOADED, True, message
     if isinstance(error, (RuntimeError, ValueError, TypeError)):
@@ -266,9 +270,10 @@ class GrammarValidator:
         else:
             # os.cpu_count() reports the host, not our cpuset; affinity does.
             cores = len(os.sched_getaffinity(0))
+            threads_per_slot = max(SANDBOX_COMPILE_THREADS, grammar_config.num_workers)
             self._pool_target = max(
                 1,
-                min(_MAX_AUTO_SANDBOX_POOL_SIZE, cores // (2 * self._compile_threads)),
+                min(_MAX_AUTO_SANDBOX_POOL_SIZE, cores // (2 * threads_per_slot)),
             )
 
         # Persistent pool of N spawned workers, each compiling one spec at a time, so
@@ -291,9 +296,18 @@ class GrammarValidator:
         self._idle = queue.Queue()
         self._ensure_pool()  # warm N workers in the background; never blocks init
 
-        worker_limit_mb = max(0, self._worker_memory_limit_bytes // 1024 // 1024)
-        msg = f"GrammarValidator mode=sandbox compile_backend=on queue_timeout_s={self._queue_timeout_s:g} compile_timeout_s={self._compile_timeout_s:g} compiler_threads={self._compile_threads} worker_compile_cache=off result_cache_max_entries={self._result_cache_max_entries} pool={self._pool_target} worker_memory_limit_mb={worker_limit_mb}"
-        logger.debug(msg)
+        logger.debug(
+            "GrammarValidator mode=sandbox compile_backend=on queue_timeout_s=%g "
+            "compile_timeout_s=%g worker_compile_threads=%d worker_compiler_cache_budget_bytes=%d "
+            "result_cache_max_entries=%d pool=%d worker_address_space_headroom_mb=%d",
+            self._queue_timeout_s,
+            self._compile_timeout_s,
+            SANDBOX_COMPILE_THREADS,
+            self._cache_limit_bytes,
+            self._result_cache_max_entries,
+            self._pool_target,
+            self._worker_memory_limit_bytes // (1024 * 1024),
+        )
 
     # -- public entry points (shape checks first, then maybe compile) ------- #
 
@@ -588,11 +602,7 @@ class GrammarValidator:
         self._disable_any_whitespace = bool(
             grammar_config.constrained_json_disable_any_whitespace
         )
-        # The caller resolves an auto fanout from the rank's CPU budget, so this only
-        # floors a value that arrived non-positive.
-        self._compile_threads = max(1, int(grammar_config.num_workers))
-        config_cache_bytes = int(admission_config.compiler_cache_bytes)
-        self._cache_limit_bytes = config_cache_bytes if config_cache_bytes > 0 else -1
+        self._cache_limit_bytes = max(0, int(admission_config.compiler_cache_bytes))
         self._tokenizer_info_json = str(tokenizer_info_json)
         # Fail service startup if the configured xgrammar/tokenizer pair is unusable.
         # Spawned workers independently build the same backend before announcing ready.
@@ -647,10 +657,8 @@ class GrammarValidator:
             )
             return xgr.GrammarCompiler(
                 tokenizer_info,
-                max_threads=self._compile_threads,
-                # Workers return only verdicts. Retaining compiled grammars consumes
-                # their address-space headroom, and the parent already caches verdicts.
-                cache_enabled=False,
+                max_threads=SANDBOX_COMPILE_THREADS,
+                cache_enabled=self._cache_limit_bytes > 0,
                 cache_limit_bytes=self._cache_limit_bytes,
             )
         except Exception as e:
@@ -751,6 +759,13 @@ class GrammarValidator:
                     continue
 
                 if not conn.poll(self._compile_timeout_s):
+                    # A native compile can stall while starting threads at RLIMIT_AS.
+                    # Read the worker's limit and VmSize while its PID is still alive.
+                    if self._sandbox_address_space_exhausted(proc.pid):
+                        retire_owned()
+                        raise GrammarCheckOverloaded(
+                            "sandbox grammar compiler exhausted its address space"
+                        )
                     logger.warning(
                         _with_request_id(
                             f"GrammarValidator: sandbox compile timed out after {self._compile_timeout_s:g}s; retiring the worker"
@@ -985,17 +1000,9 @@ class GrammarValidator:
         A bad-case compile may SIGSEGV this process; the parent confirms such crashes
         independently before caching rejection.
         """
-        if self._worker_memory_limit_bytes > 0:
-            # RLIMIT_AS is absolute, so add the configured headroom to the spawned
-            # worker's initialized Python/xgrammar/compiler address-space baseline.
-            try:
-                cap = self._current_vsz_bytes() + self._worker_memory_limit_bytes
-                resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
-            except Exception as e:
-                logger.warning(
-                    f"GrammarValidator: failed to set sandbox worker memory limit ({e}); continuing without this cap"
-                )
         backend_ready = self._backend is not None
+        # A worker that starts with a small limit can still compile small grammars.
+        had_headroom_at_start = not self._sandbox_address_space_exhausted()
         try:
             conn.send(("__ready__", backend_ready))
         except (EOFError, OSError):
@@ -1020,6 +1027,8 @@ class GrammarValidator:
             except (OSError, ValueError):
                 pass
             try:
+                if had_headroom_at_start and self._sandbox_address_space_exhausted():
+                    raise MemoryError("sandbox worker address space exhausted")
                 self._compile(kind, spec_str)
                 status = _WorkerStatus.VALID
             except Exception as e:
@@ -1038,18 +1047,28 @@ class GrammarValidator:
     # -- helpers ------------------------------------------------------------ #
 
     @staticmethod
-    def _current_vsz_bytes() -> int:
-        """Return this process's current virtual address space (VmSize)."""
-        with open("/proc/self/statm") as f:
+    def _current_vsz_bytes(pid: int = 0) -> int:
+        """Return the worker's current virtual address space (VmSize)."""
+        with open(f"/proc/{pid or 'self'}/statm") as f:
             return int(f.read().split()[0]) * resource.getpagesize()
 
-    def _sandbox_address_space_exhausted(self) -> bool:
-        """Check how much virtual address space remains after a rejected compile."""
+    @classmethod
+    def _set_worker_memory_limit(cls, headroom_bytes: int) -> None:
+        """Add headroom above the initialized compiler, respecting its inherited cap."""
+        if headroom_bytes > 0:
+            cap = cls._current_vsz_bytes() + headroom_bytes
+            inherited, _ = resource.getrlimit(resource.RLIMIT_AS)
+            if inherited != resource.RLIM_INFINITY:
+                cap = min(cap, inherited)
+            resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+
+    def _sandbox_address_space_exhausted(self, pid: int = 0) -> bool:
+        """Return whether the worker is within the retirement margin of RLIMIT_AS."""
         try:
-            soft, _ = resource.getrlimit(resource.RLIMIT_AS)
+            soft, _ = resource.prlimit(pid, resource.RLIMIT_AS)
             return (
                 soft != resource.RLIM_INFINITY
-                and self._current_vsz_bytes() + _ADDRESS_SPACE_RETIRE_MARGIN_BYTES
+                and self._current_vsz_bytes(pid) + _ADDRESS_SPACE_RETIRE_MARGIN_BYTES
                 >= soft
             )
         except Exception:
@@ -1237,7 +1256,8 @@ def _spawned_sandbox_worker(
         validator._initialize_compiler(
             tokenizer_info_json, grammar_config, admission_config
         )
-        validator._worker_memory_limit_bytes = worker_memory_limit_bytes
+        # Report a failed handshake if the cap cannot be installed.
+        validator._set_worker_memory_limit(worker_memory_limit_bytes)
         validator._worker_fault_file = fault_file
     except BaseException as e:
         try:
