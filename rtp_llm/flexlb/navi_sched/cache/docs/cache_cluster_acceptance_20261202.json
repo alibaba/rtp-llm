@@ -5084,5 +5084,155 @@
         }
       ]
     }
+  },
+  "active_ramp_delivery_and_memory": {
+    "status": "in_progress",
+    "worker_snapshot": {
+      "observed": "2026-12-03T01:33:20.308978+08:00",
+      "worker_pods": 540,
+      "worker_ready": 493,
+      "gpu_raylets": 472,
+      "cache_ready": 10
+    },
+    "full_run_ramp": {
+      "job": 6259751,
+      "read_at": "2026-12-02T17:34:15.737728+00:00",
+      "observation_range_unix": [
+        1796229460,
+        1796232680
+      ],
+      "ten_pod_aligned_buckets": 159,
+      "unobserved_20s_buckets": 3,
+      "deduplicated_snapshots": 45,
+      "metrics": {
+        "client_write": {
+          "buckets": 159,
+          "positive_buckets": 143,
+          "median": 200.975,
+          "peak": 784.143
+        },
+        "client_read": {
+          "buckets": 159,
+          "positive_buckets": 143,
+          "median": 946.097,
+          "peak": 2009.571
+        },
+        "stored_write": {
+          "buckets": 147,
+          "positive_buckets": 144,
+          "median": 318.643,
+          "peak": 1298.742
+        },
+        "read_failed": {
+          "buckets": 159,
+          "positive_buckets": 0,
+          "median": 0.0,
+          "peak": 0.0
+        },
+        "write_failed": {
+          "buckets": 159,
+          "positive_buckets": 3,
+          "median": 0.0,
+          "peak": 0.2
+        },
+        "used_GiB": {
+          "buckets": 159,
+          "positive_buckets": 159,
+          "median": 344.347,
+          "peak": 473.459
+        },
+        "max_single_pod_GiB": {
+          "buckets": 159,
+          "positive_buckets": 159,
+          "median": 59.669,
+          "peak": 61.034
+        }
+      },
+      "longest_contiguous_20s_buckets_with_app_and_cluster_writes": 61,
+      "scope": "Only exact aligned timestamps covering all ten IPs for platform memory, cache budgets and used/free. Newest eligible observation wins; exclude the final 100s per snapshot. Throughput is MiB/s; rates are per second; empty series are excluded. Medians are of time buckets, not requests. Server activity includes all apps and replicas."
+    },
+    "business_receipts": {
+      "job": 6259751,
+      "dataset_start": 1796229443.481863,
+      "cutoff": 1796232650,
+      "eligible_completed_markers": 694,
+      "canonical_and_handoff_present": 694,
+      "missing_canonical_or_handoff": 0,
+      "receipts_checked": 692,
+      "sample_limit": 1024,
+      "present_handoff_not_success": 2,
+      "positive_step_resumes": 49,
+      "restored_step_counts": {
+        "4": 38,
+        "3": 5,
+        "1": 5,
+        "2": 1
+      },
+      "verified_receipt_restore_seconds": {
+        "p50": 21.5341,
+        "p95": 28.0998,
+        "p99": 28.1845,
+        "max": 28.1845,
+        "n": 49
+      },
+      "positive_byte_writers": 648,
+      "background_write_seconds_per_delivered_case": {
+        "p50": 11.3996,
+        "p95": 15.795,
+        "p99": 17.9848,
+        "max": 24.0966,
+        "n": 648
+      },
+      "successful_writes_bytes_per_case": {
+        "p50": 484737289,
+        "p95": 530567937,
+        "p99": 530578535,
+        "max": 534737535,
+        "n": 648
+      },
+      "upload_error_recorded": 1,
+      "base_upload_error_recorded": 1,
+      "upload_pending_at_receipt": 654,
+      "all_sampled_mp4_bytes_from_receipts": 5028867444,
+      "scope": "Newly committed and delivered output only, with a 120s exclusion for publication lag. Read time is an H3 restore across SPI calls. Write time accumulates background storage work during one generation. Neither measures individual network calls. Winner and delivered receipts are byte-identical and marker SHA-256 is verified; video bodies are not read in this distribution.",
+      "checkpoint_error_evidence": [
+        {
+          "upload_error": "CheckpointNotFoundError",
+          "base_error": "CheckpointStorageError",
+          "location": "checkpoint.py:_errors:88",
+          "reason": null,
+          "base_committed": false,
+          "saved_step": -1,
+          "bytes_written": 0,
+          "restored_steps": 0
+        }
+      ]
+    },
+    "late_upload_physical_cleanup": {
+      "sampled_successful_deliveries_with_pending_upload_and_positive_write_bytes": 32,
+      "storage_nodes": 10,
+      "catalog_requests_per_pass": 320,
+      "passes": 2,
+      "seconds_between_checks_at_least": 424.3,
+      "retained_replica_records_across_both_passes": 0,
+      "scope": "Independent metadata reads on the same sessions. This establishes absence at the observed times; it does not measure janitor queue or ACK latency."
+    },
+    "canonical_publication_recovery": {
+      "verified_immutable_videos": 2,
+      "bytes_per_video": [
+        12024577,
+        13074598
+      ],
+      "whole_file_sha256_checks_passed": true,
+      "receipts_identical_and_markers_preserved": true,
+      "old_driver_error_handoffs_after_repair": 2,
+      "fix_commit": "bfe0b02ad8905385b66e0df9e4d5e9f9ae863dd3",
+      "new_template_verified": true,
+      "same_image_and_runtime_arguments": true,
+      "gpu_work_relaunched": false,
+      "driver_regression_tests": 54,
+      "janitor_tests": 13,
+      "scope": "The running driver had accepted two error rows after OSS timed out on publication. The original winning MP4 and receipt were conditionally restored in both cases. The updated driver withholds commit-stage errors until direct reconciliation before passing a definitive result to delivery and cleanup. The running instance still uses its original code."
+    }
   }
 }
