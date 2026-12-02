@@ -384,6 +384,7 @@ def _prefill_compress_state_kernel(
     TRAP: tl.constexpr,
     REDUCE_WIDTH: tl.constexpr,
     HAS_CARRY: tl.constexpr,
+    MAPPED: tl.constexpr,
 ):
     pid = tl.program_id(0)
     if pid < count:
@@ -407,7 +408,7 @@ def _prefill_compress_state_kernel(
             local_start,
             full_local_rows,
             local_rows,
-            True,
+            MAPPED,
             value_stride,
             score_stride,
             previous_stride,
@@ -436,7 +437,7 @@ def _prefill_compress_state_kernel(
             local_start,
             full_local_rows,
             local_rows,
-            True,
+            MAPPED,
         )
         col = tl.arange(0, 512)
         value = tl.load(
@@ -467,7 +468,7 @@ def _prefill_compress_state_kernel(
                 local_start,
                 full_local_rows,
                 local_rows,
-                True,
+                MAPPED,
             )
             tl.store(carry_out + col, tl.load(values + last * value_stride + col))
             tl.store(carry_out + 512 + col, tl.load(scores + last * score_stride + col))
@@ -701,16 +702,24 @@ def compress_main_and_store_states(
     state_slots,
     state_pool,
     carry_out,
-    source_map,
+    source_map=None,
 ):
     """Compress owned pairs and copy owned state rows on independent CTA grids."""
-    restore, global_start, local_start, full_local_rows, local_rows = source_map
+    mapped = source_map is not None
+    if mapped:
+        restore, global_start, local_start, full_local_rows, local_rows = source_map
+    else:
+        restore = None
+        global_start = local_start = full_local_rows = local_rows = 0
     rows, count = positions.numel(), boundary_indices.numel()
     assert rows > 0 and state_slots.numel() == rows
     assert values.dtype == scores.dtype == state_pool.dtype == torch.float32
     assert values.shape == scores.shape and values.shape[1] == 512
     assert main_slots.numel() == count and carry_out.shape == (2, 512)
-    assert values.shape[0] % local_rows == 0
+    if mapped:
+        assert values.shape[0] % local_rows == 0
+    else:
+        assert values.shape[0] >= rows
     output = torch.empty((count, 512), device=values.device, dtype=torch.bfloat16)
     kernel = _prefill_compress_state_kernel
     kernel_options = {}
@@ -754,6 +763,7 @@ def compress_main_and_store_states(
         trap_invalid_kv_access_enabled(),
         min(128, 512 // min(1 << (count.bit_length() - 1), 16)) if count else 32,
         carry is not None,
+        mapped,
         **kernel_options,
         num_warps=4,
         enable_fp_fusion=False,

@@ -390,6 +390,7 @@ def _prefill_compress_state_kernel(
     TRAP: tl.constexpr,
     REDUCE_WIDTH: tl.constexpr,
     HAS_CARRY: tl.constexpr,
+    MAPPED: tl.constexpr,
     V4_CACHE: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -414,7 +415,7 @@ def _prefill_compress_state_kernel(
             local_start,
             full_local_rows,
             local_rows,
-            True,
+            MAPPED,
             value_stride,
             score_stride,
             previous_stride,
@@ -444,7 +445,7 @@ def _prefill_compress_state_kernel(
             local_start,
             full_local_rows,
             local_rows,
-            True,
+            MAPPED,
         )
         col = tl.arange(0, 512)
         value = tl.load(
@@ -475,7 +476,7 @@ def _prefill_compress_state_kernel(
                 local_start,
                 full_local_rows,
                 local_rows,
-                True,
+                MAPPED,
             )
             tl.store(carry_out + col, tl.load(values + last * value_stride + col))
             tl.store(carry_out + 512 + col, tl.load(scores + last * score_stride + col))

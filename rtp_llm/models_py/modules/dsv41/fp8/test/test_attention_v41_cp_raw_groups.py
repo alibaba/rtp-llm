@@ -257,13 +257,18 @@ class CPSourceCohortPlanCPU(unittest.TestCase):
             self.assertEqual(plan[0][2], 0)
             self.assertEqual(plan[-1][3], sum(lengths))
             self.assertTrue(all(a[3] == b[2] for a, b in zip(plan, plan[1:])))
-            self.assertTrue(
-                all(
-                    cp_size * (local_end - local_start) * 4096
-                    <= STREAM._CP_SOURCE_RECEIVE_BYTES
-                    for local_start, local_end, _, _ in plan
-                )
-            )
+            for local_start, local_end, global_start, global_end, owner in plan:
+                if owner is None:
+                    self.assertLessEqual(
+                        cp_size * (local_end - local_start) * 4096,
+                        STREAM._CP_SOURCE_RECEIVE_BYTES,
+                    )
+                else:
+                    self.assertEqual(local_end - local_start, global_end - global_start)
+                    self.assertLessEqual(
+                        (local_end - local_start) * 4096,
+                        STREAM._CP_SOURCE_BROADCAST_BYTES,
+                    )
 
     def test_cohorts_cover_global_order_and_local_sources_with_bounded_memory(self):
         rng = random.Random(20261105)
@@ -312,13 +317,23 @@ class CPSourceCohortPlanCPU(unittest.TestCase):
                     local_end,
                     global_start,
                     global_end,
+                    owner,
                 ) in enumerate(plan):
                     self.assertGreater(local_end, local_start)
                     self.assertGreater(global_end, global_start)
-                    self.assertLessEqual(
-                        cp.cp_size * (local_end - local_start) * 4096,
-                        STREAM._CP_SOURCE_RECEIVE_BYTES,
-                    )
+                    if owner is None:
+                        self.assertLessEqual(
+                            cp.cp_size * (local_end - local_start) * 4096,
+                            STREAM._CP_SOURCE_RECEIVE_BYTES,
+                        )
+                    else:
+                        self.assertEqual(
+                            local_end - local_start, global_end - global_start
+                        )
+                        self.assertLessEqual(
+                            (local_end - local_start) * 4096,
+                            STREAM._CP_SOURCE_BROADCAST_BYTES,
+                        )
                     if index:
                         self.assertEqual(global_start, plan[index - 1][3])
                     positions = [global_start, global_end - 1]
@@ -334,6 +349,13 @@ class CPSourceCohortPlanCPU(unittest.TestCase):
                         if segment >= cp.cp_size:
                             local += half
                         self.assertTrue(local_start <= local < local_end)
+                        if owner is not None:
+                            expected_owner = (
+                                segment
+                                if segment < cp.cp_size
+                                else 2 * cp.cp_size - 1 - segment
+                            )
+                            self.assertEqual(owner, expected_owner)
 
     def test_long_request_keeps_global_order_and_bounded_tiles(self):
         from rtp_llm.models_py.modules.dsv41.fp8._v41_producer_metadata import (
@@ -357,13 +379,22 @@ class CPSourceCohortPlanCPU(unittest.TestCase):
                     self.assertEqual(plan[0][2], 0)
                     self.assertEqual(plan[-1][3], length)
                     self.assertTrue(all(a[3] == b[2] for a, b in zip(plan, plan[1:])))
-                    for local_begin, local_end, global_begin, global_end in plan:
-                        self.assertLessEqual(
-                            4 * (local_end - local_begin) * row_bytes,
-                            STREAM._CP_SOURCE_RECEIVE_BYTES,
-                        )
+                    for local_begin, local_end, global_begin, global_end, owner in plan:
+                        if owner is None:
+                            self.assertLessEqual(
+                                4 * (local_end - local_begin) * row_bytes,
+                                STREAM._CP_SOURCE_RECEIVE_BYTES,
+                            )
+                        else:
+                            self.assertEqual(
+                                local_end - local_begin, global_end - global_begin
+                            )
+                            self.assertLessEqual(
+                                (local_end - local_begin) * row_bytes,
+                                STREAM._CP_SOURCE_BROADCAST_BYTES,
+                            )
                     if length == 1048576:
-                        self.assertEqual(len(plan), 16 if ratio == 1 else 56)
+                        self.assertEqual(len(plan), 16 if ratio == 1 else 64)
                     source_ranges = list(STREAM._prefill_source_tile_ranges(plan))
                     self.assertTrue(
                         all(0 < end - start <= 65536 for start, end in source_ranges)
@@ -398,6 +429,111 @@ class CPSourceCohortPlanCPU(unittest.TestCase):
         cp.swa_replay_start = 1
         with self.assertRaisesRegex(ValueError, "full zigzag"):
             STREAM._prefill_x_cohort_plan(cp, projected_row_bytes=4096)
+
+    def test_long_request_uses_single_owner_broadcast_and_ping_pong_buffers(self):
+        lengths = (40, 4)
+        cp_base, local_by_rank, expected_x = _case(lengths)
+        weight = torch.eye(2, 4, dtype=torch.bfloat16)
+        for cp_rank in (0, 2):
+            with self.subTest(cp_rank=cp_rank):
+                cp = types.SimpleNamespace(**vars(cp_base), cp_rank=cp_rank)
+                x = local_by_rank[cp_rank]
+                mm_calls = []
+                orig_mm = torch.mm
+                orig_empty = torch.empty
+                empty_calls = []
+                broadcast_owners = []
+                gather_calls = []
+
+                def track_mm(a, b, *, out=None):
+                    mm_calls.append(a.shape[0])
+                    return orig_mm(a, b, out=out)
+
+                def track_empty(*args, **kwargs):
+                    res = orig_empty(*args, **kwargs)
+                    if len(args) == 1 and isinstance(args[0], tuple) and len(args[0]) == 1:
+                        empty_calls.append(args[0][0])
+                    return res
+
+                def fake_broadcast(buf, _cp, owner):
+                    broadcast_owners.append(owner)
+                    # Simulate rank `owner` broadcasting its projected rows
+                    for c in cohorts:
+                        if c[4] == owner and c[1] - c[0] == buf.shape[0]:
+                            buf.copy_(local_by_rank[owner][c[0] : c[1]] @ weight.T)
+                            break
+
+                def fake_gather(send, _cp, gathered):
+                    for shard in gathered.chunk(4):
+                        shard.copy_(send)
+                    gather_calls.append(send.shape[0])
+
+                with (
+                    patch.object(STREAM, "_CP_SOURCE_RECEIVE_BYTES", 64),
+                    patch.object(STREAM, "_CP_SOURCE_BROADCAST_BYTES", 16),
+                    patch.object(STREAM, "prefill_stream_is_capturing", return_value=False),
+                    patch.object(torch, "mm", side_effect=track_mm),
+                    patch.object(torch, "empty", side_effect=track_empty),
+                    patch.object(
+                        STREAM, "_broadcast_prefill_x_cohort", side_effect=fake_broadcast
+                    ),
+                    patch.object(
+                        STREAM, "_gather_prefill_x_cohort", side_effect=fake_gather
+                    ),
+                ):
+                    cohorts = STREAM._prefill_x_cohort_plan(cp, projected_row_bytes=4)
+                    self.assertGreater(len(cohorts), 4)
+                    tiles = list(
+                        STREAM._prefill_projected_x_cohorts(
+                            x, cp, cohorts, (weight,), direct_map=True
+                        )
+                    )
+                # Only broadcast cohorts owned by cp_rank + the 1 AllGather cohort run torch.mm
+                owned_bc = sum(1 for c in cohorts if c[4] == cp_rank)
+                ag_cnt = sum(1 for c in cohorts if c[4] is None)
+                self.assertEqual(len(mm_calls), owned_bc + ag_cnt)
+                self.assertEqual(len(broadcast_owners), sum(1 for c in cohorts if c[4] is not None))
+                self.assertEqual(len(gather_calls), ag_cnt)
+                # Ping-pong reuse: at most 2 transport slot buffers allocated
+                self.assertLessEqual(len(empty_calls), 2)
+                # Broadcast tiles yield source_map=None
+                bc_tiles = [t for t in tiles if t[3] is None]
+                self.assertGreater(len(bc_tiles), 0)
+
+    def test_multi_group_exception_joins_inflight_pending(self):
+        x = torch.arange(8, dtype=torch.bfloat16).view(4, 2)
+        weight = torch.ones((4, 2), dtype=x.dtype)
+        cp = types.SimpleNamespace(
+            cp_size=4, cp_rank=0, chunk_length=4, unpad_restore=torch.arange(16)
+        )
+        cohorts = [(0, 2, 0, 8, None), (2, 4, 8, 16, None)]
+        waits = []
+
+        def fake_launch(device, fn, inputs=()):
+            p = _v41_cp_async.Pending(fn(), None)
+            orig_wait = p.wait
+
+            def tracked_wait():
+                waits.append("wait")
+                return orig_wait()
+
+            p.wait = tracked_wait
+            return p
+
+        with (
+            patch.object(STREAM, "_CP_SOURCE_RECEIVE_BYTES", 64),
+            patch.object(STREAM, "prefill_stream_is_capturing", return_value=False),
+            patch.object(_v41_cp_async, "launch", side_effect=fake_launch),
+            patch.object(STREAM, "_gather_prefill_x_cohort"),
+            ExitStack() as resources,
+        ):
+            tiles = STREAM._prefill_projected_x_cohorts(
+                x, cp, cohorts, [weight], direct_map=True, resources=resources
+            )
+            resources.callback(tiles.close)
+            next(tiles)
+            # Exiting ExitStack before consuming group 1 must still join in-flight pending
+        self.assertEqual(len(waits), 2)
 
 
 if __name__ == "__main__":

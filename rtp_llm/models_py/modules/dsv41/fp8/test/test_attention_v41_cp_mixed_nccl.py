@@ -22,6 +22,7 @@ _SPEC.loader.exec_module(CONTRACTS)
 MIXED = (503, 159, 3263, 583, 8127, 1940, 5177, 8370, 2913, 131071, 14606, 9695)
 LONG = (131072,)
 LONG_OVER_LIMIT = (262144,)
+MIXED_LONG_AND_SHORT = (262144, 2778)
 ONE_MILLION = (1048576,)
 ONLINE_B8 = (36091,) * 8
 TYPICAL_REUSE = ((983,) * 32, (983,) * 64, (8192,) * 4, (8192,) * 8, (2943,) * 9)
@@ -93,15 +94,33 @@ def _worker(rank, rendezvous, output_dir, cases):
                             cp, projected_row_bytes=row_bytes
                         )
                         gather_count = 0
+                        broadcast_count = 0
                         original_gather = CONTRACTS.STREAM._gather_prefill_x_cohort
+                        original_broadcast = (
+                            CONTRACTS.STREAM._broadcast_prefill_x_cohort
+                        )
 
                         def count_gather(send, context, receive):
                             nonlocal gather_count
                             gather_count += 1
                             return original_gather(send, context, receive)
 
-                        with patch.object(
-                            CONTRACTS.STREAM, "_gather_prefill_x_cohort", count_gather
+                        def count_broadcast(buf, context, owner):
+                            nonlocal broadcast_count
+                            broadcast_count += 1
+                            return original_broadcast(buf, context, owner)
+
+                        with (
+                            patch.object(
+                                CONTRACTS.STREAM,
+                                "_gather_prefill_x_cohort",
+                                count_gather,
+                            ),
+                            patch.object(
+                                CONTRACTS.STREAM,
+                                "_broadcast_prefill_x_cohort",
+                                count_broadcast,
+                            ),
                         ):
                             tiles = CONTRACTS.STREAM._prefill_projected_x_cohorts(
                                 x, cp, cohorts, tuple(weights), direct_map=direct_map
@@ -134,6 +153,13 @@ def _worker(rank, rendezvous, output_dir, cases):
                                 tiles.close()
                             if lengths == ONLINE_B8:
                                 assert gather_count == (4 if ratio == 2 else 1)
+                                assert broadcast_count == 0
+                            elif lengths in (LONG_OVER_LIMIT, ONE_MILLION) and ratio == 2:
+                                assert gather_count == 0
+                                assert broadcast_count > 0
+                            elif lengths == MIXED_LONG_AND_SHORT and ratio == 2:
+                                assert gather_count == 1
+                                assert broadcast_count > 0
                         assert seen == [
                             (start, end - start)
                             for start, end in CONTRACTS.STREAM._prefill_source_tile_ranges(
@@ -217,7 +243,7 @@ class CPStreamNCCLTest(unittest.TestCase):
         self._run_cases((MIXED, LONG))
 
     def test_long_request_beyond_old_limit_cp4(self):
-        self._run_cases((LONG_OVER_LIMIT, ONE_MILLION))
+        self._run_cases((LONG_OVER_LIMIT, MIXED_LONG_AND_SHORT, ONE_MILLION))
 
     def test_wide_and_b1024_cp4(self):
         self._run_cases((WIDE, COLD_B1024))

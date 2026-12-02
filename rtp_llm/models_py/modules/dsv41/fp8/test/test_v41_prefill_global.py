@@ -290,6 +290,50 @@ class PrefillGlobalCudaTest(unittest.TestCase):
                     ("carry score", carry_out[1], ref.scores[-1]),
                 ):
                     torch.testing.assert_close(left, right, rtol=0, atol=0, msg=name)
+        self.test_unmapped_compress_and_state_single_launch()
+
+    def test_unmapped_compress_and_state_single_launch(self):
+        for has_carry in (False, True):
+            with self.subTest(has_carry=has_carry):
+                rows = 97
+                ref = _case(rows, 2, strided=True, batch=3)
+                got = _case(rows, 2, strided=True, batch=3)
+                if not has_carry:
+                    ref.carry = got.carry = None
+                expected = _compress(ref)
+                self.assertTrue(
+                    fused.store_states(
+                        ref.values, ref.scores, ref.state_slots, ref.state
+                    )
+                )
+                carry_out = torch.empty((2, 512), device="cuda")
+                actual = fused.compress_main_and_store_states(
+                    got.values,
+                    got.scores,
+                    got.norm,
+                    got.eps,
+                    got.positions,
+                    got.req_ids,
+                    got.starts,
+                    got.previous,
+                    got.boundary_indices,
+                    got.freqs,
+                    got.main_pool,
+                    got.main_slots,
+                    got.carry,
+                    got.state_slots,
+                    got.state,
+                    carry_out,
+                    None,
+                )
+                for name, left, right in (
+                    ("latent", actual, expected),
+                    ("main pool", got.main_pool, ref.main_pool),
+                    ("state", got.state, ref.state),
+                    ("carry value", carry_out[0], ref.values[-1]),
+                    ("carry score", carry_out[1], ref.scores[-1]),
+                ):
+                    torch.testing.assert_close(left, right, rtol=0, atol=0, msg=name)
 
     def test_mapped_cp_rows_match_restored_rows(self):
         for ratio in (1, 2):
