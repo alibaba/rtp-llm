@@ -4284,5 +4284,41 @@
     },
     "full_instance_6255595_image_center": 2098,
     "live_storage_rollout": false
+  },
+  "four_client_checkpoint_size_reads": {
+    "run": "34791845589949148f1fc2e2e241c492",
+    "start": "2026-12-02T14:54:45.392860+00:00",
+    "ended": "2026-12-02T14:58:06.889912+00:00",
+    "nodes": 10,
+    "physical_reader_hosts": 4,
+    "client_location": "NA61 cache pods; a separate native Python client process ran on each of four distinct physical hosts",
+    "health": "all ten unchanged server PIDs and start ticks",
+    "reserve_GiB_per_node": 5,
+    "container_GiB_per_node": 120,
+    "payload_MiB": 512,
+    "keys": 4,
+    "append_MiB": 16,
+    "block_MiB": 1,
+    "replicas": 2,
+    "rpc_budget_ms": 5000,
+    "reads": 100,
+    "results": {
+      "full": 100
+    },
+    "client_bytes_GiB": 50.0,
+    "read_window_s": 143.029,
+    "verified_read_MiB_s": 357.97,
+    "latency_s": {
+      "p50": 3.8614,
+      "p95": 4.0214,
+      "p99": 4.1127,
+      "max": 4.1645
+    },
+    "elapsed_fraction_four_reads_in_flight": 0.174,
+    "peak_sampled_pod_memory_GiB_during_reads": 61.043,
+    "peak_server_process_lifetime_rss_GiB": 58.958,
+    "deleted_and_miss": 4,
+    "checks": "Writers exited before reads. Readers regenerated the expected hash for every MiB prefix. Fresh clients on separate hosts deleted the four keys and verified misses.",
+    "scope": "Four keys repeatedly read while production was active; same site, shared CPU with storage. Client get latency includes its native validation and materialization, excludes the independent SHA-256 assertion. This is not a 1500-GPU recovery benchmark."
   }
 }
