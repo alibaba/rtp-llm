@@ -217,7 +217,8 @@ class Glm5MtpTest(unittest.TestCase):
     def test_variable_verify_queries_respect_request_and_causal_prefix(self):
         torch.manual_seed(31)
         device = "cuda"
-        pages, page, heads, topk = 84, 64, 4, 2048
+        # GLM-5 uses 32 indexer heads, a supported shape for Hopper paged MQA.
+        pages, page, heads, topk = 84, 64, 32, 2048
         keys = torch.randn(pages, page, 128, device=device).to(torch.float8_e4m3fn)
         scales = torch.rand(pages, page, device=device) + 0.5
         pool = torch.empty(pages, page * 132, dtype=torch.uint8, device=device)
