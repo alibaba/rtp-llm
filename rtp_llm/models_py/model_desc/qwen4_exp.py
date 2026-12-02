@@ -980,9 +980,9 @@ class Qwen4ExpModel(Qwen35Model):
                     "qwen4_exp PLE global layer "
                     f"{global_layer_idx} is outside [0, {self.layer_num})"
                 )
-            local_layer_idx = global_to_local.get(global_layer_idx)
-            if local_layer_idx is None:
+            if global_layer_idx not in global_to_local:
                 continue
+            local_layer_idx = global_to_local[global_layer_idx]
             layer_weights = self.weight.weights[global_layer_idx]
             shard_pairs = sorted(
                 (

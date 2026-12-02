@@ -569,10 +569,10 @@ class Qwen4ExpTest(unittest.TestCase):
             )
             self.assertEqual(layer_type, expected, f"layer {idx}")
 
-    def _weight(self):
+    def _weight(self, parallelism_config=None):
         weight = Qwen4ExpWeight(
             model_config=self.config,
-            parallelism_config=ParallelismConfig(),
+            parallelism_config=parallelism_config or ParallelismConfig(),
             hw_kernel_config=HWKernelConfig(),
             kv_cache_config=KVCacheConfig(),
         )
@@ -626,6 +626,18 @@ class Qwen4ExpTest(unittest.TestCase):
                     "block_inject_weight.weight",
                 ):
                     self.assertIn(prefix + suffix, layer_keys)
+
+        parallelism = ParallelismConfig()
+        parallelism.pp_size = parallelism.world_size = 2
+        parallelism.pp_stage_layer_counts = [23, 25]
+        for pp_rank, expected_keys in (
+            (0, {"lm_head.weight", "model.language_model.embed_tokens.weight"}),
+            (1, global_keys),
+        ):
+            with self.subTest(pp_rank=pp_rank):
+                parallelism.pp_rank = parallelism.world_rank = pp_rank
+                stage_weights = self._weight(parallelism)._create_global_weights()
+                self.assertEqual(_ckpt_keys(stage_weights), expected_keys)
 
     def test_no_layer_norm_keys_are_requested(self):
         info = self._weight()._get_weight_info()

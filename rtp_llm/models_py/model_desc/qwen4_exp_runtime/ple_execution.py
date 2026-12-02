@@ -56,7 +56,7 @@ class PLEExecution:
         lengths = state_inputs.input_lengths
         prefixes = state_inputs.prefix_lengths
         sequence_lengths = state_inputs.sequence_lengths
-        graph_capture = bool(getattr(state_inputs, "is_cuda_graph", False))
+        graph_capture = state_inputs.is_cuda_graph
         if (
             lengths.dim() != 1
             or lengths.dtype not in (torch.int32, torch.int64)
