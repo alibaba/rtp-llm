@@ -95,4 +95,16 @@ class PrefillSmoothDispatchPacerTest {
                 1L, 750_000L, 1.0, 2_000L, msPerTok);
         assertEquals(1_500L, est);
     }
+
+    @Test
+    void highCacheHitComputeTokensDoNotStarveSmallBatchTokenBudget() {
+        // Mirrors GLM-5.1: 128K max_batch_tokens_size, 91% cache hit -> 5 reqs * 5.4K = 27K compute tokens
+        // (even though full input length would be 5 * 60K = 300K >> 131K!). Below 25% safety floor (32.7K),
+        // pacer dispatches immediately to keep KVCM async loading and GPU fed.
+        long budget128k = 131_072L;
+        var highHit = new DirectPrefillDispatchSnapshot(
+                27_000L, 5, 500_000L, 80, 1_000L, 8, null, 0L, 0L, 0L, 0L, 0L);
+        assertTrue(PrefillSmoothDispatchPacer.evaluate(
+                highHit, budget128k, WAITING_CAP, 600L, POLL_MS, 1_000L).ready());
+    }
 }

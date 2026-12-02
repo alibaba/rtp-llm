@@ -56,8 +56,9 @@ final class PrefillSmoothDispatchPacer {
         long fullTokenBudget = maxBatchTokensSize > 0L ? maxBatchTokensSize : Long.MAX_VALUE;
         long fullCountBudget = maxWaitingCap > 0 ? maxWaitingCap : Long.MAX_VALUE;
 
-        // 1. One-batch inclusive-crossing ceiling: allow while pending < budget, pause once reached.
-        if (snapshot.pendingInputTokens() >= fullTokenBudget
+        // 1. One-batch inclusive-crossing ceiling (measured in uncached compute tokens, so high
+        //    prefix-cache hit rates never starve the GPU): allow while pending < budget, pause once reached.
+        if (snapshot.pendingComputeTokens() >= fullTokenBudget
                 || snapshot.pendingRequestCount() >= fullCountBudget) {
             return Decision.WAIT_STATE;
         }
@@ -66,7 +67,7 @@ final class PrefillSmoothDispatchPacer {
         //    the very next forward anyway — dispatch immediately for zero gap and zero extra TTFT.
         boolean hasExcessBacklog =
                 (fullTokenBudget < Long.MAX_VALUE
-                        && saturatedAdd(snapshot.pendingInputTokens(), snapshot.masterQueuedInputTokens())
+                        && saturatedAdd(snapshot.pendingComputeTokens(), snapshot.masterQueuedComputeTokens())
                                 > fullTokenBudget)
                 || (fullCountBudget < Long.MAX_VALUE
                         && saturatedAdd(snapshot.pendingRequestCount(), snapshot.masterQueuedRequestCount())
@@ -102,9 +103,9 @@ final class PrefillSmoothDispatchPacer {
 
         double waitProgress = 0.0;
         if (fullTokenBudget < Long.MAX_VALUE) {
-            double tokenFraction = (double) snapshot.pendingInputTokens() / (double) fullTokenBudget;
+            double tokenFraction = (double) snapshot.pendingComputeTokens() / (double) fullTokenBudget;
             double startTokenFraction =
-                    clamp01((double) snapshot.runningBatchStartPendingInputTokens() / (double) fullTokenBudget);
+                    clamp01((double) snapshot.runningBatchStartPendingComputeTokens() / (double) fullTokenBudget);
             double baseToken = Math.max(SAFETY_FLOOR_FRACTION, startTokenFraction);
             waitProgress = Math.max(waitProgress,
                     dimensionWaitProgress(tokenFraction, baseToken, progress));

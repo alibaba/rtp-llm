@@ -220,6 +220,51 @@ class PrefillDispatchSmoothnessEvalTest {
         printSummaryTable(label, scenarios, outputFile);
     }
 
+    @Test
+    @Timeout(180)
+    void runGlm51HighHitSuite() throws Exception {
+        String label = System.getProperty("flexlb.smoothnessEvalLabel", "glm51_repro");
+        boolean smooth = Boolean.getBoolean("flexlb.smoothPrefillDispatch");
+
+        Map<String, Object> report = new LinkedHashMap<>();
+        report.put("label", label);
+        report.put("smoothPrefillDispatch", smooth);
+        report.put("mode", "NON_BATCH / QUEUE / SINGLE / GLM51_HIGH_HIT_128K");
+
+        // Mirrors whale_prod_GLM-5_1-bailian_clone:
+        // 2 Prefill workers, ~68K avg input tokens with 91% prefix cache hit (~6K compute tokens/req),
+        // engine reports max_batch_tokens_size = 131_072 (128K) while executing ~131K compute tokens
+        // per batch, and Master has the broken 1ms formula.
+        Map<String, Object> scenarios = new LinkedHashMap<>();
+        scenarios.put("glm51_high_hit_128k", runScenario(
+                "glm51_high_hit_128k", 65700, 2, 2, true, 2,
+                buildGlm51HighHitWorkload(600, 160.0, 2, 1_200_000L),
+                true, "sum(computeTokens) / 20000000", 131_072L, 1));
+        report.put("scenarios", scenarios);
+
+        Path outputDir = repoFlexlbRoot().resolve("outputs/smoothness-eval");
+        Files.createDirectories(outputDir);
+        Path outputFile = outputDir.resolve(label + ".json");
+        Files.writeString(outputFile, JSON.writeValueAsString(report));
+
+        printSummaryTable(label, scenarios, outputFile);
+    }
+
+    private List<TraceRow> buildGlm51HighHitWorkload(
+            int count, double targetQps, int nFamilies, long idBase) {
+        List<TraceRow> out = new ArrayList<>(count);
+        long intervalMs = Math.max(1L, Math.round(1000.0 / targetQps));
+        for (int i = 0; i < count; i++) {
+            long id = idBase + i;
+            // 48K-104K prompts (avg ~68K) with 91% shared prefix (~6K compute tokens/req).
+            int len = 48_000 + ((i * 7_919) % 56_000);
+            int family = i % nFamilies;
+            List<Long> keys = familyKeys(id, family, len, 0.91);
+            out.add(new TraceRow(i * intervalMs, id, len, 50, keys));
+        }
+        return out;
+    }
+
     private Map<String, Object> runScenario(
             String name,
             int basePort,

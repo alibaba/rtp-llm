@@ -312,6 +312,7 @@ public final class WorkerBatcher {
     private double runningDurationCalibrationRatio = 1.0;
     private long ewmaObservedRunningMs;
     private double ewmaMsPerComputeToken;
+    private long ewmaObservedRunningComputeTokens;
     private final Runnable capacityAvailableSignal =
             this::signalCapacityAvailable;
     /** Exact decision whose capacity, KV or collection-window predicate is being awaited. */
@@ -1845,6 +1846,9 @@ public final class WorkerBatcher {
                 if (featuresToPredict == null) {
                     long maxBatchTokens = prefillEndpoint.getStatus()
                             .committedEngineObservation().maxBatchTokensSize();
+                    long effectiveTokenBudget = maxBatchTokens > 0L
+                            ? Math.max(maxBatchTokens, ewmaObservedRunningComputeTokens)
+                            : 0L;
                     long calibratedRunningMs = PrefillSmoothDispatchPacer.calibrateDurationMs(
                             cachedRunningPredictionMs,
                             cachedRunningComputeTokens,
@@ -1853,7 +1857,7 @@ public final class WorkerBatcher {
                             ewmaMsPerComputeToken);
                     PrefillSmoothDispatchPacer.Decision decision = PrefillSmoothDispatchPacer.evaluate(
                             snapshot,
-                            maxBatchTokens,
+                            effectiveTokenBudget,
                             smoothMaxWaitingCap,
                             calibratedRunningMs,
                             smoothPollIntervalMs,
@@ -1905,6 +1909,14 @@ public final class WorkerBatcher {
             runningDurationCalibrationRatio = PrefillSmoothDispatchPacer.updateDurationCalibration(
                     runningDurationCalibrationRatio, trackedRunningRawPredictionMs, actualMs);
         }
+        long completedComputeTokens = snapshot.lastCompletedRunningBatchComputeTokens();
+        if (completedComputeTokens > 0L) {
+            ewmaObservedRunningComputeTokens = ewmaObservedRunningComputeTokens <= 0L
+                    ? completedComputeTokens
+                    : Math.round(ewmaObservedRunningComputeTokens
+                            + PrefillSmoothDispatchPacer.CALIBRATION_EWMA_ALPHA
+                                    * (completedComputeTokens - ewmaObservedRunningComputeTokens));
+        }
         if (actualMs >= PrefillSmoothDispatchPacer.MIN_CALIBRATION_SAMPLE_MS) {
             ewmaObservedRunningMs = ewmaObservedRunningMs <= 0L
                     ? actualMs
@@ -1912,7 +1924,7 @@ public final class WorkerBatcher {
                             + PrefillSmoothDispatchPacer.CALIBRATION_EWMA_ALPHA
                                     * (actualMs - ewmaObservedRunningMs));
             ewmaMsPerComputeToken = PrefillSmoothDispatchPacer.updateMsPerComputeToken(
-                    ewmaMsPerComputeToken, snapshot.lastCompletedRunningBatchComputeTokens(), actualMs);
+                    ewmaMsPerComputeToken, completedComputeTokens, actualMs);
         }
         lastCalibratedBatchStartMs = completedStartMs;
     }

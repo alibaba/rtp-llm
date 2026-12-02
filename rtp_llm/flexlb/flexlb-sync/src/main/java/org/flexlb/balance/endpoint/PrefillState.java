@@ -146,16 +146,16 @@ public final class PrefillState {
         }
     }
 
-    /** Exact non-RUNNING backlog, Master queue depth, and active RUNNING forward batch on a NON_BATCH Prefill worker. */
+    /** Exact non-RUNNING compute backlog, Master queue depth, and active RUNNING forward batch on a NON_BATCH Prefill worker. */
     public record DirectPrefillDispatchSnapshot(
-            long pendingInputTokens,
+            long pendingComputeTokens,
             long pendingRequestCount,
-            long masterQueuedInputTokens,
+            long masterQueuedComputeTokens,
             long masterQueuedRequestCount,
             long runningBatchFirstSeenMs,
             int runningRequestCount,
             PrefillBatchFeatures runningFeatures,
-            long runningBatchStartPendingInputTokens,
+            long runningBatchStartPendingComputeTokens,
             long runningBatchStartPendingCount,
             long lastCompletedRunningBatchStartMs,
             long lastCompletedRunningBatchDurationMs,
@@ -467,10 +467,12 @@ public final class PrefillState {
         private Reservation reservation;
         /** Outstanding uncached tokens accepted for this entry; released once at removal. */
         private long tokenWork;
-        /** Logical input length matching WorkerStatus.max_batch_tokens_size. */
+        /** Immutable uncached compute tokens (seqLen - hitCache) for smooth dispatch accounting. */
+        private long computeTokens;
+        /** Logical input length for running-batch feature fallback. */
         private long inputTokens;
-        /** True while this queued entry is counted in activeQueuedInputTokens. */
-        private boolean countedInActiveInputTokens;
+        /** True while this queued entry is counted in activeQueuedComputeTokens. */
+        private boolean countedInActiveComputeTokens;
         /** True while this committed individual route is counted in localPendingRoute*. */
         private boolean countedInPendingRoute;
         private boolean awaitingEngineObservation;
@@ -663,16 +665,16 @@ public final class PrefillState {
     private ActiveObservations latestActivity;
     private int batchLeasesInUse;
     private long routeLeasesInUse;
-    /** Locally committed NON_BATCH work not yet observed RUNNING (in-transit + observed waiting). */
-    private long localPendingRouteInputTokens;
+    /** Locally committed NON_BATCH work not yet observed RUNNING (in-transit + observed waiting), in compute tokens. */
+    private long localPendingRouteComputeTokens;
     private long localPendingRouteCount;
-    /** Logical input tokens currently waiting in this endpoint's Master queue (activeIndex). */
-    private long activeQueuedInputTokens;
+    /** Uncached compute tokens currently waiting in this endpoint's Master queue (activeIndex). */
+    private long activeQueuedComputeTokens;
     /** Current RUNNING forward batch identity and first-observed timestamp across local + foreign tasks. */
     private Set<Long> currentRunningIds = Set.of();
     private long runningBatchFirstSeenMs;
     private PrefillBatchFeatures currentRunningFeatures;
-    private long runningBatchStartPendingInputTokens;
+    private long runningBatchStartPendingComputeTokens;
     private long runningBatchStartPendingCount;
     private boolean runningBatchOverlapped;
     private long lastCompletedRunningBatchStartMs;
@@ -687,45 +689,45 @@ public final class PrefillState {
     public DirectPrefillDispatchSnapshot directPrefillDispatchSnapshotUnderLock() {
         requireLock();
         ActiveObservations activity = latestActivity;
-        long foreignWaitingTokens = activity == null ? 0L : activity.foreignWaitingInputTokens;
+        long foreignWaitingTokens = activity == null ? 0L : activity.foreignWaitingComputeTokens;
         long foreignWaitingCount = activity == null ? 0L : activity.foreignWaitingCount;
         long unreportedWaitingCount = activity == null ? 0L : activity.unreportedWaitingCount;
-        long totalPendingTokens = saturatedAdd(localPendingRouteInputTokens, foreignWaitingTokens);
+        long totalPendingTokens = saturatedAdd(localPendingRouteComputeTokens, foreignWaitingTokens);
         long totalPendingCount = saturatedAdd(localPendingRouteCount,
                 saturatedAdd(foreignWaitingCount, unreportedWaitingCount));
         return new DirectPrefillDispatchSnapshot(
                 totalPendingTokens,
                 totalPendingCount,
-                activeQueuedInputTokens,
+                activeQueuedComputeTokens,
                 activeIndex.size(),
                 runningBatchFirstSeenMs,
                 currentRunningIds.size(),
                 currentRunningFeatures,
-                runningBatchStartPendingInputTokens,
+                runningBatchStartPendingComputeTokens,
                 runningBatchStartPendingCount,
                 lastCompletedRunningBatchStartMs,
                 lastCompletedRunningBatchDurationMs,
                 lastCompletedRunningBatchComputeTokens);
     }
 
-    private void addActiveQueuedInputTokensUnderLock(RequestEntry entry) {
-        if (!entry.countedInActiveInputTokens) {
-            entry.countedInActiveInputTokens = true;
-            activeQueuedInputTokens = saturatedAdd(activeQueuedInputTokens, entry.inputTokens);
+    private void addActiveQueuedComputeTokensUnderLock(RequestEntry entry) {
+        if (!entry.countedInActiveComputeTokens) {
+            entry.countedInActiveComputeTokens = true;
+            activeQueuedComputeTokens = saturatedAdd(activeQueuedComputeTokens, entry.computeTokens);
         }
     }
 
-    private void removeActiveQueuedInputTokensUnderLock(RequestEntry entry) {
-        if (entry.countedInActiveInputTokens) {
-            entry.countedInActiveInputTokens = false;
-            activeQueuedInputTokens = Math.max(0L, activeQueuedInputTokens - entry.inputTokens);
+    private void removeActiveQueuedComputeTokensUnderLock(RequestEntry entry) {
+        if (entry.countedInActiveComputeTokens) {
+            entry.countedInActiveComputeTokens = false;
+            activeQueuedComputeTokens = Math.max(0L, activeQueuedComputeTokens - entry.computeTokens);
         }
     }
 
     private void addPendingRouteUnderLock(RequestEntry entry) {
         if (!entry.countedInPendingRoute) {
             entry.countedInPendingRoute = true;
-            localPendingRouteInputTokens = saturatedAdd(localPendingRouteInputTokens, entry.inputTokens);
+            localPendingRouteComputeTokens = saturatedAdd(localPendingRouteComputeTokens, entry.computeTokens);
             localPendingRouteCount++;
         }
     }
@@ -733,7 +735,7 @@ public final class PrefillState {
     private void removePendingRouteUnderLock(RequestEntry entry) {
         if (entry.countedInPendingRoute) {
             entry.countedInPendingRoute = false;
-            localPendingRouteInputTokens = Math.max(0L, localPendingRouteInputTokens - entry.inputTokens);
+            localPendingRouteComputeTokens = Math.max(0L, localPendingRouteComputeTokens - entry.computeTokens);
             localPendingRouteCount = Math.max(0L, localPendingRouteCount - 1L);
         }
     }
@@ -935,13 +937,14 @@ public final class PrefillState {
         long tokens = Math.max(0L, item.seqLen() - item.hitCache());
         tokenWorkload.accept(tokens, item.prefillTokenReservation());
         entry.tokenWork = tokens;
+        entry.computeTokens = tokens;
         entry.inputTokens = Math.max(0L, item.seqLen());
     }
 
     /** Caller holds {@link #lock}. */
     private void releaseTokenWorkUnderLock(RequestEntry entry) {
         requireLock();
-        removeActiveQueuedInputTokensUnderLock(entry);
+        removeActiveQueuedComputeTokensUnderLock(entry);
         removePendingRouteUnderLock(entry);
         if (entry.tokenWork > 0) {
             tokenWorkload.release(entry.tokenWork);
@@ -1033,7 +1036,7 @@ public final class PrefillState {
         try {
             acceptTokenWorkUnderLock(entry, item);
             activeIndex.add(item);
-            addActiveQueuedInputTokensUnderLock(entry);
+            addActiveQueuedComputeTokensUnderLock(entry);
         } catch (RuntimeException | Error failure) {
             removeRequestUnderLock(item.requestId(), entry);
             throw failure;
@@ -1131,7 +1134,7 @@ public final class PrefillState {
         requireState(removed,
                 "stopped canonical ACTIVE request has no queue index request_id="
                         + item.requestId());
-        removeActiveQueuedInputTokensUnderLock(entry);
+        removeActiveQueuedComputeTokensUnderLock(entry);
         // The queue-index removal is the PNR. Every fallible validation is
         // complete; the sole remaining commit is this private field store.
         entry.queueMembership = QueueMembership.STOP_DETACHED;
@@ -1511,7 +1514,7 @@ public final class PrefillState {
         for (ScheduledRequest item : members) {
             RequestEntry member = requests.get(item.requestId());
             removeValidatedActiveIndex(item);
-            removeActiveQueuedInputTokensUnderLock(member);
+            removeActiveQueuedComputeTokensUnderLock(member);
         }
         moveGenerationHandoffToOwnedUnderLock(lease, committedHandoff);
         for (ScheduledRequest item : members) {
@@ -1600,7 +1603,7 @@ public final class PrefillState {
         validateAdmissionIndexUnderLock(entry, item);
         if (entry.queueMembership == QueueMembership.WAITING) {
             removeValidatedActiveIndex(item);
-            removeActiveQueuedInputTokensUnderLock(entry);
+            removeActiveQueuedComputeTokensUnderLock(entry);
         }
         // The caller removes this entry or commits it before releasing the lock.
         // Keep its admission origin until then: removing queued-only work must
@@ -1799,7 +1802,7 @@ public final class PrefillState {
             long reportedRunning,
             Map<String, WorkerStatus.TaskObservation> owned,
             Map<String, WorkerStatus.TaskObservation> foreign,
-            long foreignWaitingInputTokens,
+            long foreignWaitingComputeTokens,
             long foreignWaitingCount,
             long unreportedWaitingCount,
             Set<String> runningIds,
@@ -1815,7 +1818,7 @@ public final class PrefillState {
         boolean wasAvailable = waitingCapacityAvailable;
         ActiveObservations previous = latestActivity;
         boolean dispatchChanged = previous == null
-                || previous.foreignWaitingInputTokens != activity.foreignWaitingInputTokens
+                || previous.foreignWaitingComputeTokens != activity.foreignWaitingComputeTokens
                 || previous.foreignWaitingCount != activity.foreignWaitingCount
                 || previous.unreportedWaitingCount != activity.unreportedWaitingCount
                 || !currentRunningIds.equals(activity.runningIds);
@@ -1827,7 +1830,7 @@ public final class PrefillState {
         });
         latestActivity = activity;
 
-        long totalPendingTokens = saturatedAdd(localPendingRouteInputTokens, activity.foreignWaitingInputTokens);
+        long totalPendingTokens = saturatedAdd(localPendingRouteComputeTokens, activity.foreignWaitingComputeTokens);
         long totalPendingCount = saturatedAdd(localPendingRouteCount,
                 saturatedAdd(activity.foreignWaitingCount, activity.unreportedWaitingCount));
         if (activity.runningIds.isEmpty()) {
@@ -1835,7 +1838,7 @@ public final class PrefillState {
             currentRunningIds = Set.of();
             runningBatchFirstSeenMs = 0L;
             currentRunningFeatures = null;
-            runningBatchStartPendingInputTokens = 0L;
+            runningBatchStartPendingComputeTokens = 0L;
             runningBatchStartPendingCount = 0L;
             runningBatchOverlapped = false;
         } else {
@@ -1844,12 +1847,12 @@ public final class PrefillState {
             if (newBatch) {
                 recordCompletedRunningBatchUnderLock(nowMs);
                 runningBatchFirstSeenMs = nowMs;
-                runningBatchStartPendingInputTokens = totalPendingTokens;
+                runningBatchStartPendingComputeTokens = totalPendingTokens;
                 runningBatchStartPendingCount = totalPendingCount;
                 runningBatchOverlapped = false;
             } else {
-                runningBatchStartPendingInputTokens =
-                        Math.min(runningBatchStartPendingInputTokens, totalPendingTokens);
+                runningBatchStartPendingComputeTokens =
+                        Math.min(runningBatchStartPendingComputeTokens, totalPendingTokens);
                 runningBatchStartPendingCount =
                         Math.min(runningBatchStartPendingCount, totalPendingCount);
                 if (!currentRunningIds.equals(activity.runningIds)) {
@@ -1953,7 +1956,7 @@ public final class PrefillState {
                 }
             }
         }
-        long foreignWaitingInputTokens = 0L;
+        long foreignWaitingComputeTokens = 0L;
         long foreignWaitingCount = 0L;
         long detailedWaitingCount = 0L;
         Set<Long> runningIds = new java.util.HashSet<>();
@@ -1988,7 +1991,8 @@ public final class PrefillState {
                 detailedWaitingCount++;
                 foreignWaitingCount++;
                 if (task.inputLength() > 0L) {
-                    foreignWaitingInputTokens = saturatedAdd(foreignWaitingInputTokens, task.inputLength());
+                    long foreignCompute = Math.max(0L, task.inputLength() - Math.max(0L, task.prefixLength()));
+                    foreignWaitingComputeTokens = saturatedAdd(foreignWaitingComputeTokens, foreignCompute);
                 }
             }
         }
@@ -1996,7 +2000,7 @@ public final class PrefillState {
         Set<Long> immutableRunningIds = runningIds.isEmpty() ? Set.of() : Set.copyOf(runningIds);
         PrefillBatchFeatures runningFeatures = runningItems.isEmpty() ? null : new PrefillBatchFeatures(runningItems);
         return new ActiveObservations(unknownCount, waiting, running, knownObserved, unknownDetailed,
-                foreignWaitingInputTokens, foreignWaitingCount, unreportedWaitingCount,
+                foreignWaitingComputeTokens, foreignWaitingCount, unreportedWaitingCount,
                 immutableRunningIds, runningFeatures);
     }
 
@@ -2281,13 +2285,13 @@ public final class PrefillState {
             activeIndex.clear();
             batchLeasesInUse = 0;
             routeLeasesInUse = 0L;
-            localPendingRouteInputTokens = 0L;
+            localPendingRouteComputeTokens = 0L;
             localPendingRouteCount = 0L;
-            activeQueuedInputTokens = 0L;
+            activeQueuedComputeTokens = 0L;
             currentRunningIds = Set.of();
             runningBatchFirstSeenMs = 0L;
             currentRunningFeatures = null;
-            runningBatchStartPendingInputTokens = 0L;
+            runningBatchStartPendingComputeTokens = 0L;
             runningBatchStartPendingCount = 0L;
             runningBatchOverlapped = false;
             lastCompletedRunningBatchStartMs = 0L;
