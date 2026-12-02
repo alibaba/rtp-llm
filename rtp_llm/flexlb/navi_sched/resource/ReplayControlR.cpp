@@ -226,6 +226,7 @@ ReplayControlCommandDataPtr ReplayControlR::makeCommandLocked(
     command->generation = _command.generation;
     if (!_command.active || !isEligible(summary, _command)) {
         command->action = ReplayAction::STOP;
+        command->drainInFlight = !_command.active && _command.endedNaturally;
         if (_command.active &&
             summary.selectionGeneration == _command.selectionGeneration) {
             command->selectionGeneration = _command.selectionGeneration;
@@ -447,6 +448,7 @@ bool ReplayControlR::expireCommandIfNeededLocked()
         return false;
     }
     _command.active = false;
+    _command.endedNaturally = true;
     _command.deadlineTimeUs = 0;
     clearSelectionStateLocked();
     ++_command.generation;
@@ -481,6 +483,7 @@ bool ReplayControlR::finishCommandIfAllClientsCompletedLocked()
         return false;
     }
     _command.active = false;
+    _command.endedNaturally = true;
     _command.deadlineTimeUs = 0;
     clearSelectionStateLocked();
     ++_command.generation;
@@ -528,6 +531,7 @@ bool ReplayControlR::processRequest(const Request &request,
             response = makeResponseLocked(true, "");
         } else if (request.action == "stop") {
             _command.active = false;
+            _command.endedNaturally = false;
             _command.deadlineTimeUs = 0;
             clearSelectionStateLocked();
             ++_command.generation;
@@ -580,6 +584,7 @@ bool ReplayControlR::processRequest(const Request &request,
                     return static_cast<bool>(response);
                 }
                 _command.active = true;
+                _command.endedNaturally = false;
                 _command.mode = mode;
                 _command.historyMode = historyMode;
                 _command.startTimeUs = request.startTimeUs;

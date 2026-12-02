@@ -98,6 +98,7 @@ public:
     uint64_t pacingClientCount = 0;
     int64_t pacingEpochUs = 0;
     int64_t pacingClockOffsetUs = 0;
+    bool drainInFlight = false;
 };
 
 class ReplayClientCapabilityData : public navi::Data {

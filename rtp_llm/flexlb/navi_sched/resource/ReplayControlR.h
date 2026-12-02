@@ -104,6 +104,7 @@ private:
 
     struct CommandState {
         bool active = false;
+        bool endedNaturally = false;
         ReplayMode mode = ReplayMode::FIXED_QPS;
         ReplayHistoryMode historyMode = ReplayHistoryMode::TIME_RANGE;
         int64_t startTimeUs = 0;
