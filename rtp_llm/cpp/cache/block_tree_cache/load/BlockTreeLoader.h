@@ -58,7 +58,9 @@ public:
                                                       const std::vector<int>&                          tokens,
                                                       size_t                                           stride,
                                                       const std::vector<std::string>&                  required_tags,
-                                                      const std::function<bool(size_t, CacheKeyType)>& eligible);
+                                                      const std::function<bool(size_t, CacheKeyType)>& eligible,
+                                                      bool                                             allow_pending_parent = false,
+                                                      bool                                             device_only = false);
     BlockIndicesType     matchedBlocksForGroup(std::string_view                      group_tag,
                                                const std::vector<MultiNodeResource>& matched_resources) const;
     bool                 abortPendingLoad(const std::shared_ptr<AsyncContext>& context);

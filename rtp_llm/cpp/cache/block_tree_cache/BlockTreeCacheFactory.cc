@@ -558,6 +558,9 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
         }
     }
 
+    const size_t canonical_groups  = group_members.size();
+    const auto   checkpoint_routes = appendPrefillCheckpointRoutes(cache_config, kv_cache_config, group_members);
+
     std::vector<BackingLayout> backing_layouts;
     backing_layouts.reserve(group_members.size());
     std::vector<size_t> device_block_counts;
@@ -603,7 +606,9 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
             const std::vector<std::string>& members = group_members[group_set_id];
             const GroupBase&                first   = cache_config.topology().group(members.front());
             const std::string               pool_name =
-                "block_tree_host_" + std::string(metricCacheGroupTypeName(first.policy.group_type));
+                group_set_id < canonical_groups ?
+                                  "block_tree_host_" + std::string(metricCacheGroupTypeName(first.policy.group_type)) :
+                                  "block_tree_host_checkpoint_" + std::to_string(group_set_id);
             RTP_LLM_LOG_INFO("HOST pool %s: usable_blocks=%zu physical_blocks=%zu stride_bytes=%zu "
                              "allocated_bytes=%zu total_budget_bytes=%zu configured_swa_full_ratio=%f",
                              pool_name.c_str(),
@@ -638,7 +643,9 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
             const std::vector<std::string>& members = group_members[group_set_id];
             const GroupBase&                first   = cache_config.topology().group(members.front());
             const std::string               pool_name =
-                "block_tree_disk_" + std::string(metricCacheGroupTypeName(first.policy.group_type));
+                group_set_id < canonical_groups ?
+                                  "block_tree_disk_" + std::string(metricCacheGroupTypeName(first.policy.group_type)) :
+                                  "block_tree_disk_checkpoint_" + std::to_string(group_set_id);
             const size_t physical_blocks = block_counts[group_set_id];
             RTP_LLM_LOG_INFO("%s device_blocks=%zu physical_blocks=%zu stride_bytes=%zu bytes=%zu budget_bytes=%zu",
                              pool_name.c_str(),
@@ -855,6 +862,12 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
     auto         task_pool           = std::make_unique<BlockTreeTaskPool>(
         static_cast<size_t>(config.task_pool_size), business_queue_size, "btc_task");
 
+    std::vector<GroupSetPtr> checkpoint_groups;
+    checkpoint_groups.reserve(checkpoint_routes.size());
+    for (const auto route : checkpoint_routes) {
+        checkpoint_groups.push_back(group_sets.at(route));
+    }
+    group_sets.resize(canonical_groups);
     auto tree = std::make_unique<BlockTree>(std::move(group_sets));
 
     auto result = std::make_shared<BlockTreeCache>(std::move(tree),
@@ -862,7 +875,8 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
                                                    std::move(storage_backend),
                                                    std::move(transfer_dispatcher),
                                                    std::move(task_pool),
-                                                   std::move(cache_metrics_reporter));
+                                                   std::move(cache_metrics_reporter),
+                                                   std::move(checkpoint_groups));
     if (result->isRemoteCacheEnabled()) {
         const std::shared_ptr<const CacheTopology> storage_topology = cache_topology;
         const CacheConfig                          storage_config   = cache_config;

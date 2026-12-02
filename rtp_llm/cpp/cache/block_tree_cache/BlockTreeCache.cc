@@ -24,9 +24,11 @@ BlockTreeCache::BlockTreeCache(std::unique_ptr<BlockTree>                     tr
                                std::shared_ptr<StorageBackend>                storage_backend,
                                std::unique_ptr<BlockTransferDispatcher>       transfer_dispatcher,
                                std::unique_ptr<BlockTreeTaskPool>             task_pool,
-                               std::shared_ptr<BlockTreeCacheMetricsReporter> metrics_reporter):
+                               std::shared_ptr<BlockTreeCacheMetricsReporter> metrics_reporter,
+                               std::vector<GroupSetPtr>                       checkpoint_groups):
     config_(std::move(config)),
     tree_(std::move(tree)),
+    checkpoint_groups_(std::move(checkpoint_groups)),
     storage_backend_(std::move(storage_backend)),
     transfer_dispatcher_(std::move(transfer_dispatcher)),
     task_pool_(std::move(task_pool)),
@@ -184,9 +186,12 @@ BlockTreeCache::matchPrefillCheckpoint(const CacheKeysType&                     
                                        const std::vector<int>&                          tokens,
                                        size_t                                           stride,
                                        const std::vector<std::string>&                  required_tags,
-                                       const std::function<bool(size_t, CacheKeyType)>& eligible) {
+                                       const std::function<bool(size_t, CacheKeyType)>& eligible,
+                                       bool                                             allow_pending_parent,
+                                       bool                                             device_only) {
     CacheLockGuard lock(mutex_, *metrics_reporter_, "match");
-    return loader_.matchPrefillCheckpointLocked(canonical_path, tokens, stride, required_tags, eligible);
+    return loader_.matchPrefillCheckpointLocked(
+        canonical_path, tokens, stride, required_tags, eligible, allow_pending_parent, device_only);
 }
 
 PrefixMatchProbe BlockTreeCache::probePrefix(const CacheKeysType&             canonical_keys,
@@ -240,7 +245,8 @@ std::shared_ptr<const PrefillDeviceCheckpoint>
 BlockTreeCache::pinPrefillCheckpoint(const std::weak_ptr<const PrefillDeviceCheckpoint>& candidate) const {
     // Serialize the weak reference promotion with the reclaim use-count check.
     const std::lock_guard<std::mutex> lock(mutex_);
-    return candidate.lock();
+    auto                              source = candidate.lock();
+    return source && tree_->currentPrefillCheckpoint(*source) ? source : nullptr;
 }
 
 bool BlockTreeCache::publishPrefillCheckpoint(std::shared_ptr<PrefillDeviceCheckpoint> checkpoint,
@@ -252,8 +258,267 @@ bool BlockTreeCache::publishPrefillCheckpoint(std::shared_ptr<PrefillDeviceCheck
         if (page.tag != required_tags[i] || isNullBlockIdx(page.id) || !page.pool || page.in_tree)
             return false;
     }
+    for (const auto& [slot, page] : checkpoint->history_pages) {
+        if (isNullBlockIdx(page.id) || !page.pool || page.in_tree)
+            return false;
+    }
     CacheLockGuard lock(mutex_, *metrics_reporter_, "insert");
-    return tree_->insertPrefillCheckpoint(std::move(checkpoint));
+    const bool     inserted = tree_->insertPrefillCheckpoint(std::move(checkpoint));
+    if (inserted && !checkpoint_groups_.empty())
+        checkWatermark();
+    return inserted;
+}
+
+namespace {
+using Checkpoint = PrefillDeviceCheckpoint;
+
+// Preserve terminal order and absolute history slots across snapshot replacements.
+template<class MapPage>
+std::shared_ptr<Checkpoint> mapCheckpoint(const Checkpoint& source, MapPage map) {
+    auto out            = std::make_shared<Checkpoint>();
+    out->endpoint       = source.endpoint;
+    out->canonical_path = source.canonical_path;
+    out->key            = source.key;
+    out->edge_tokens    = source.edge_tokens;
+    for (const auto& page : source.pages) {
+        auto dest = map(page);
+        if (!dest)
+            return {};
+        out->pages.push_back(std::move(*dest));
+    }
+    for (const auto& [slot, page] : source.history_pages) {
+        auto dest = map(page);
+        if (!dest)
+            return {};
+        out->history_pages.emplace_back(slot, std::move(*dest));
+    }
+    return out;
+}
+
+CacheCopyError checkpointTransferError(const TransferResult& result, size_t count) {
+    auto error = result.copy_error;
+    if (!result.block_errors.empty()) {
+        if (result.block_errors.size() != count)
+            return CacheCopyError::COPY_FAILED;
+        error = *std::max_element(result.block_errors.begin(), result.block_errors.end());
+    }
+    if (error == CacheCopyError::NONE && (!result.ok() || !result.buffer_safe))
+        return CacheCopyError::COPY_FAILED;
+    return error;
+}
+
+void submitCheckpointTransfer(BlockTransferDispatcher&            dispatcher,
+                              TransferTask                        task,
+                              const char*                         operation,
+                              std::function<void(CacheCopyError)> settle) {
+    const auto count   = task.descriptors().size();
+    const auto claimed = std::make_shared<std::atomic<bool>>(false);
+    try {
+        dispatcher.runTransfer(
+            std::move(task),
+            [claimed, count, settle](TransferResult result) {
+                if (!claimed->exchange(true))
+                    settle(checkpointTransferError(result, count));
+            },
+            operation);
+        return;
+    } catch (const std::exception& error) {
+        if (claimed->exchange(true))
+            throw;  // Preserve exceptions from inline business settlement.
+        RTP_LLM_LOG_WARNING("%s submission failed: %s", operation, error.what());
+    } catch (...) {
+        if (claimed->exchange(true))
+            throw;
+        RTP_LLM_LOG_WARNING("%s submission failed", operation);
+    }
+    settle(CacheCopyError::COPY_FAILED);
+}
+}  // namespace
+
+void BlockTreeCache::restorePrefillCheckpoint(std::shared_ptr<const Checkpoint>                      source,
+                                              std::function<void(std::shared_ptr<const Checkpoint>)> done) {
+    if (!source || source->pages.empty()
+        || (!checkpoint_groups_.empty() && source->pages.size() != checkpoint_groups_.size())) {
+        done({});
+        return;
+    }
+    bool device_only = true;
+    auto available   = [&](const Checkpoint::Page& page) {
+        device_only &= page.tier() == Tier::DEVICE;
+        return page.available();
+    };
+    for (size_t i = 0; i < source->pages.size(); ++i) {
+        const auto& page = source->pages[i];
+        if (!available(page)
+            || (!checkpoint_groups_.empty() && page.tag != checkpoint_groups_[i]->groupTags().front())) {
+            done({});
+            return;
+        }
+    }
+    for (const auto& history : source->history_pages) {
+        if (!available(history.second)) {
+            done({});
+            return;
+        }
+    }
+    if (device_only) {
+        done(std::move(source));
+        return;
+    }
+    std::vector<TransferDescriptor> host_reads, disk_reads;
+    auto dest = mapCheckpoint(*source, [&](const Checkpoint::Page& page) -> std::optional<Checkpoint::Page> {
+        if (page.tier() == Tier::DEVICE)
+            return page.retain();
+        const auto& backing = *page.backing;
+        auto        pool    = backing.group->devicePools().front();
+        auto        block   = pool->malloc();
+        if (!block)
+            return {};
+        Checkpoint::Page out(page.tag, *block, pool);
+        out.promote();
+        out.source_tier = backing.medium;
+        const auto id   = backing.group->groupSetId();
+        if (backing.medium == Tier::DISK)
+            disk_reads.emplace_back(TransferDescriptor::diskToDevice(id, backing.block, {*block}));
+        else
+            host_reads.emplace_back(TransferDescriptor::hostToDevice(id, backing.block, {*block}));
+        return out;
+    });
+    if (!dest) {
+        done({});
+        return;
+    }
+    struct Read {
+        std::shared_ptr<const Checkpoint> source, dest;
+        CacheCopyError                    host_error{}, disk_error{};
+        std::atomic<int>                  pending{0};
+    };
+    auto read     = std::make_shared<Read>();
+    read->source  = std::move(source);
+    read->dest    = std::move(dest);
+    read->pending = static_cast<int>(!host_reads.empty()) + static_cast<int>(!disk_reads.empty());
+    auto settle   = [this, read, done = std::move(done)](CacheCopyError& tier_error, CacheCopyError error) {
+        tier_error = error;
+        if (--read->pending != 0)
+            return;
+        const auto failure = std::max(read->host_error, read->disk_error);
+        bool       current = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (auto* leaf = tree_->currentPrefillCheckpoint(*read->source)) {
+                current = true;
+                if (failure == CacheCopyError::CRC_MISMATCH)
+                    tree_->dropPrefillCheckpoint(leaf);
+                else if (failure != CacheCopyError::NONE)
+                    leaf->checkpoint_read_error = failure;
+            }
+        }
+        done(current && failure == CacheCopyError::NONE ? read->dest : nullptr);
+    };
+    if (!host_reads.empty())
+        submitCheckpointTransfer(
+            *transfer_dispatcher_,
+            TransferTask(std::move(host_reads), std::chrono::milliseconds(config_.host_cache_sync_timeout_ms)),
+            "prefill_checkpoint_load",
+            [read, settle](CacheCopyError error) { settle(read->host_error, error); });
+    if (!disk_reads.empty())
+        submitCheckpointTransfer(
+            *transfer_dispatcher_,
+            TransferTask(std::move(disk_reads), std::chrono::milliseconds(config_.disk_cache_sync_timeout_ms)),
+            "prefill_checkpoint_load",
+            [read, settle](CacheCopyError error) { settle(read->disk_error, error); });
+}
+
+void BlockTreeCache::scheduleCheckpointDemotionsLocked(Tier tier) {
+    if (checkpoint_groups_.empty() || tree_->prefillCheckpoints().empty() || checkpoint_demotion_pending_)
+        return;
+    const Tier target = tier == Tier::DEVICE && config_.enable_host_cache ? Tier::HOST :
+                        tier == Tier::HOST && config_.enable_disk_cache   ? Tier::DISK :
+                                                                            Tier::NONE;
+    for (size_t i = 0; i < checkpoint_groups_.size(); ++i) {
+        const auto& route = checkpoint_groups_[i];
+        auto*       pool  = tier == Tier::DEVICE ? static_cast<IBlockPool*>(route->devicePools().front().get()) :
+                            tier == Tier::HOST   ? static_cast<IBlockPool*>(route->hostPool().get()) :
+                                                   static_cast<IBlockPool*>(route->diskPool().get());
+        if (!pool || !pool->totalBlocksNum())
+            continue;
+        const auto watermark = (route->groupType() == CacheGroupType::FULL ? config_.fullWatermarkForTier(tier) :
+                                                                             std::optional<TierWatermark>{})
+                                   .value_or(config_.watermarkForTier(tier));
+        const auto used   = pool->usedBlocksNum();
+        const auto total  = pool->totalBlocksNum();
+        auto&      active = checkpoint_watermarks_[{i, tier}];
+        if (used <= total * watermark.low_ratio)
+            active = false;
+        else if (used >= total * watermark.high_ratio)
+            active = true;
+        if (!active)
+            continue;
+        for (auto* node : tree_->prefillCheckpoints()) {
+            if (i >= node->prefill_checkpoint->pages.size() || node->prefill_checkpoint->pages[i].tier() != tier)
+                continue;
+            if (demotePrefillCheckpointGroupLocked(node, i, target))
+                return;
+        }
+    }
+}
+
+bool BlockTreeCache::demotePrefillCheckpointGroupLocked(TreeNode* node, size_t route_index, Tier target) {
+    if (!node || !node->prefill_checkpoint || checkpoint_demotion_pending_ || route_index >= checkpoint_groups_.size())
+        return false;
+    const auto& route    = checkpoint_groups_[route_index];
+    const auto& snapshot = node->prefill_checkpoint;
+    if (snapshot.use_count() != 1 || route_index >= snapshot->pages.size())
+        return false;
+    const auto& page = snapshot->pages[route_index];
+    const Tier  tier = page.tier();
+    if (page.tag != route->groupTags().front())
+        return false;
+    if (target == Tier::NONE) {
+        tree_->dropPrefillCheckpoint(node);
+        return true;
+    }
+    if (!config_.isTierEnabled(target)
+        || !((tier == Tier::DEVICE && target == Tier::HOST) || (tier == Tier::HOST && target == Tier::DISK)))
+        return false;
+    std::vector<TransferDescriptor> writes;
+    auto dest = mapCheckpoint(*snapshot, [&](const Checkpoint::Page& page) -> std::optional<Checkpoint::Page> {
+        if (page.tag != route->groupTags().front())
+            return page.retain();
+        if (!page.available() || page.tier() != tier)
+            return {};
+        auto lower = std::make_shared<Checkpoint::Backing>(route, target);
+        if (isNullBlockIdx(lower->block))
+            return {};
+        if (tier == Tier::DEVICE)
+            writes.emplace_back(TransferDescriptor::deviceToHost(route->groupSetId(), {page.id}, lower->block));
+        else
+            writes.emplace_back(TransferDescriptor::hostToDisk(route->groupSetId(), page.backing->block, lower->block));
+        return Checkpoint::Page(page.tag, std::move(lower));
+    });
+    if (!dest)
+        return false;
+    const auto timeout =
+        target == Tier::DISK ? config_.disk_cache_evict_timeout_ms : config_.host_cache_sync_timeout_ms;
+    checkpoint_demotion_pending_ = task_pool_->submit(
+        BlockTreeTaskClass::BACKGROUND,
+        [this, source = snapshot, dest = std::move(dest), timeout, writes = std::move(writes)]() mutable {
+            submitCheckpointTransfer(
+                *transfer_dispatcher_,
+                TransferTask(std::move(writes), std::chrono::milliseconds(timeout)),
+                "prefill_checkpoint_evict",
+                [this, source = std::move(source), dest = std::move(dest)](CacheCopyError error) mutable {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    checkpoint_demotion_pending_ = false;
+                    auto* node                   = tree_->currentPrefillCheckpoint(*source);
+                    if (error == CacheCopyError::NONE && node) {
+                        node->prefill_checkpoint = std::move(dest);
+                        source.reset();
+                        checkWatermark();
+                    }
+                });
+        });
+    return checkpoint_demotion_pending_;
 }
 
 int BlockTreeCache::evictForGroup(std::string_view group_tag, size_t num_blocks) {
@@ -376,6 +641,7 @@ void BlockTreeCache::checkWatermark() {
         if (!config_.isTierEnabled(tier)) {
             continue;
         }
+        scheduleCheckpointDemotionsLocked(tier);
         evictor_.scheduleWatermarkEvictionsLocked(tier, watermark, config_.fullWatermarkForTier(tier));
     }
 }

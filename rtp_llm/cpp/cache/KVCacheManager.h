@@ -113,11 +113,17 @@ public:
                                                           const CoordinatorCacheManager::PrefillMatchObserver& on_prefill_match = {});
     bool                                           supportsPrefillCheckpoints() const;
     std::shared_ptr<const PrefillDeviceCheckpoint> matchPrefillResume(const MallocInfo& request,
-                                                                      size_t            canonical_prefix) const;
+                                                                      size_t            canonical_prefix,
+                                                                      bool              allow_pending_parent = false,
+                                                                      bool              device_only = false) const;
     std::shared_ptr<const PrefillDeviceCheckpoint>
                                              bindPrefillResume(BatchKVCacheResource&                               runtime,
                                                                const std::weak_ptr<const PrefillDeviceCheckpoint>& candidate,
                                                                std::vector<TaggedBlockIdPair>&                     copies) const;
+    std::shared_ptr<const PrefillDeviceCheckpoint>
+                                             bindRestoredPrefillResume(BatchKVCacheResource&                          runtime,
+                                                                       std::shared_ptr<const PrefillDeviceCheckpoint> source,
+                                                                       std::vector<TaggedBlockIdPair>&                copies) const;
     std::shared_ptr<PrefillDeviceCheckpoint> preparePrefillCheckpoint(const PrefillEndpointCandidates& candidates,
                                                                       const CompleteTokenIds&          tokens,
                                                                       const BatchKVCacheResource&      runtime,

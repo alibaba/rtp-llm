@@ -70,6 +70,9 @@ public:
     size_t matchedBlocks(Tier tier) const;
     size_t matchedBlocks(Tier tier, size_t prefix) const;
     void   setLocalMatchLengths(size_t device_blocks, size_t device_host_blocks);
+    size_t deviceHostMatchedBlocks() const {
+        return matched_device_host_blocks_;
+    }
     size_t deviceReadyBlocks() const;
     bool   hostTransfersSucceeded() const;
     bool   needBackendMatch() const;

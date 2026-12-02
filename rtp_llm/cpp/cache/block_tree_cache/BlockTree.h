@@ -62,6 +62,11 @@ public:
     ~BlockTree();
 
     bool                   insertPrefillCheckpoint(std::shared_ptr<PrefillDeviceCheckpoint> checkpoint);
+    const std::deque<TreeNode*>& prefillCheckpoints() const {
+        return prefill_checkpoints_;
+    }
+    TreeNode*              currentPrefillCheckpoint(const PrefillDeviceCheckpoint& source) const;
+    void                   dropPrefillCheckpoint(TreeNode* node);
     size_t                 reclaimPrefillCheckpoints(std::string_view tag, size_t count);
     std::vector<TreeNode*> findNode(const CacheKeysType& cache_keys) const;
 

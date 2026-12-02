@@ -110,7 +110,9 @@ BlockTreeLoader::matchPrefillCheckpointLocked(const CacheKeysType&              
                                               const std::vector<int>&                          tokens,
                                               size_t                                           stride,
                                               const std::vector<std::string>&                  required_tags,
-                                              const std::function<bool(size_t, CacheKeyType)>& eligible) {
+                                              const std::function<bool(size_t, CacheKeyType)>& eligible,
+                                              bool                                             allow_pending_parent,
+                                              bool                                             device_only) {
     if (!enable_device_cache_ || stride == 0 || required_tags.empty() || !eligible)
         return {};
     const TreeNode* parent = tree_->root();
@@ -124,7 +126,10 @@ BlockTreeLoader::matchPrefillCheckpointLocked(const CacheKeysType&              
             if (group->groupType() != CacheGroupType::FULL)
                 continue;
             const auto& resource = parent->group_set_resources[group->groupSetId()];
-            if (resource.transfer_state != GroupSetTransferState::IDLE || !resource.hasCompleteDeviceValue())
+            if (!resource.hasCompleteDeviceValue()
+                && !(allow_pending_parent && (resource.hasTier(Tier::HOST) || resource.hasTier(Tier::DISK))))
+                return {};
+            if (!allow_pending_parent && resource.transfer_state != GroupSetTransferState::IDLE)
                 return {};
         }
         const auto& edge = parent->token_ids;
@@ -144,13 +149,18 @@ BlockTreeLoader::matchPrefillCheckpointLocked(const CacheKeysType&              
         bool complete = true;
         for (size_t i = 0; i < required_tags.size(); ++i) {
             const auto& page = source->pages[i];
-            if (page.tag != required_tags[i] || !page.in_tree || !page.pool || isNullBlockIdx(page.id)) {
+            if (page.tag != required_tags[i] || !page.available() || (device_only && page.tier() != Tier::DEVICE)) {
                 complete = false;
                 break;
             }
         }
-        if (complete)
+        if (complete
+            && (!device_only
+                || std::all_of(source->history_pages.begin(), source->history_pages.end(), [](const auto& history) {
+                       return history.second.available() && history.second.tier() == Tier::DEVICE;
+                   }))) {
             best = source;
+        }
     }
     return best;
 }

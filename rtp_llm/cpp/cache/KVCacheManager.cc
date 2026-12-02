@@ -623,7 +623,9 @@ bool KVCacheManager::supportsPrefillCheckpoints() const {
 }
 
 std::shared_ptr<const PrefillDeviceCheckpoint> KVCacheManager::matchPrefillResume(const MallocInfo& request,
-                                                                                  size_t canonical_prefix) const {
+                                                                                  size_t            canonical_prefix,
+                                                                                  bool allow_pending_parent,
+                                                                                  bool device_only) const {
     if (!supportsPrefillCheckpoints() || !block_tree_cache_->isDeviceCacheEnabled() || !request.enable_cache_lookup
         || !request.reuse_cache || !request.complete_token_ids || !request.batch_kv_cache_resource
         || request.batch_kv_cache_resource->batchSize() != 1)
@@ -642,14 +644,20 @@ std::shared_ptr<const PrefillDeviceCheckpoint> KVCacheManager::matchPrefillResum
     if (path.size() != canonical_prefix / stride)
         return {};
     const auto& tags = config_.groupTags();
-    auto        source =
-        block_tree_cache_->matchPrefillCheckpoint(path, tokens, stride, tags, [&](size_t end, CacheKeyType key) {
+    auto        source = block_tree_cache_->matchPrefillCheckpoint(
+        path,
+        tokens,
+        stride,
+        tags,
+        [&](size_t end, CacheKeyType key) {
             return end <= static_cast<size_t>(config_.maxPrefixReuseTokens(ids.seqLength()))
                    && ids.isValidPrefillEndpoint(end) && ids.isValidReuseLength(end, config_.cache_min_replay_tokens)
                    && key
                           == cacheKeyAtEndpoint(
                               ids, tokens, keys, end, config_.seq_size_per_block, config_.cache_key_hash_seed);
-        });
+        },
+        allow_pending_parent,
+        device_only);
     if (!source)
         return {};
     // The terminal tag set alone does not prove that all fixed-window rows preceding G are present.
@@ -665,7 +673,7 @@ std::shared_ptr<const PrefillDeviceCheckpoint> KVCacheManager::matchPrefillResum
             if (history_index == source->history_pages.size())
                 return {};
             const auto& [stored_slot, page] = source->history_pages[history_index++];
-            if (stored_slot != slot || page.tag != tag || !page.in_tree || !page.pool || isNullBlockIdx(page.id))
+            if (stored_slot != slot || page.tag != tag || !page.available())
                 return {};
         }
     }
@@ -680,7 +688,13 @@ KVCacheManager::bindPrefillResume(BatchKVCacheResource&                         
                                   std::vector<TaggedBlockIdPair>&                     copies) const {
     if (candidate.expired())
         return {};
-    auto source = block_tree_cache_->pinPrefillCheckpoint(candidate);
+    return bindRestoredPrefillResume(runtime, block_tree_cache_->pinPrefillCheckpoint(candidate), copies);
+}
+
+std::shared_ptr<const PrefillDeviceCheckpoint>
+KVCacheManager::bindRestoredPrefillResume(BatchKVCacheResource&                          runtime,
+                                          std::shared_ptr<const PrefillDeviceCheckpoint> source,
+                                          std::vector<TaggedBlockIdPair>&                copies) const {
     if (!source)
         return {};
     const auto geometry = cacheProjection();

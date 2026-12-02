@@ -60,6 +60,12 @@ struct BackingLayout {
 DeviceCopyBackend parseDeviceCopyBackend(const std::string& name);
 
 bool          buildBlockTreeGroupMembers(const CacheConfig& config, std::vector<std::vector<std::string>>& members);
+// Extend the transfer table with single-tag routes for V4 checkpoint pages.
+// Returns route indices in topology tag order. Canonical tree groups occupy
+// the original prefix of the table and retain their original packing.
+std::vector<size_t> appendPrefillCheckpointRoutes(const CacheConfig&                     config,
+                                                  const KVCacheConfig&                   options,
+                                                  std::vector<std::vector<std::string>>& members);
 BackingLayout computeBlockTreeBackingLayout(const CacheConfig&              config,
                                             const std::vector<std::string>& members,
                                             bool                            enable_crc,

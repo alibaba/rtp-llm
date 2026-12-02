@@ -12,6 +12,7 @@
 #include "rtp_llm/cpp/cache/Types.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferBatchAsyncContext.h"
 #include "rtp_llm/cpp/config/RoleTypes.h"
 #include "rtp_llm/cpp/engine_base/stream/CompleteTokenIds.h"
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
@@ -44,6 +45,71 @@ std::shared_ptr<const CacheTopology> warmupCacheTopology() {
 }
 
 }  // namespace
+
+struct StreamCacheResource::PrefillResumeLoad final: AsyncContext, std::enable_shared_from_this<PrefillResumeLoad> {
+    PrefillResumeLoad(std::shared_ptr<LoadAsyncContext>                                  canonical,
+                      const std::vector<std::shared_ptr<const PrefillDeviceCheckpoint>>& candidates,
+                      int                                                                reuse_block_tokens):
+        canonical(std::move(canonical)),
+        last_endpoint(candidates.front()->endpoint),
+        reuse_block_tokens(reuse_block_tokens),
+        restored(candidates.size()),
+        pending(candidates.size()) {}
+
+    void waitDone() override {
+        if (canonical)
+            canonical->waitDone();
+        if (!skipExactWait())
+            completion.waitDone();
+    }
+    void onDone(DoneCallback callback) override {
+        if (!callback)
+            return;
+        auto notify = [weak     = weak_from_this(),
+                       notified = std::make_shared<std::atomic<bool>>(false),
+                       callback = std::move(callback)] {
+            if (auto self = weak.lock(); self && self->done() && !notified->exchange(true))
+                callback(self->errorInfo());
+        };
+        if (canonical)
+            canonical->onDone([notify](ErrorInfo) { notify(); });
+        completion.onDone([notify](const TransferResult&) { notify(); });
+    }
+    bool done() const override {
+        return (!canonical || canonical->done()) && (skipExactWait() || completion.done());
+    }
+    bool success() const override {
+        return done() && !canonicalStopped();
+    }
+    ErrorInfo errorInfo() const override {
+        return canonicalStopped() ? canonical->errorInfo() : ErrorInfo::OkStatus();
+    }
+    void finish(size_t index, std::shared_ptr<const PrefillDeviceCheckpoint> source) {
+        restored[index] = std::move(source);
+        if (--pending == 0)
+            completion.complete(TransferResult{});
+    }
+
+    // A terminal allocator abort can leave exact transfer buffers active. The
+    // transport callback retains those buffers and this result until it drains.
+    bool canonicalStopped() const {
+        return canonical && canonical->done()
+               && (canonical->deadlineExceeded() || canonical->mallocStatus() != MallocStatus::NONE);
+    }
+
+    bool skipExactWait() const {
+        return canonicalStopped()
+               || (canonical && canonical->success()
+                   && canonical->matchedBlocks() * reuse_block_tokens > last_endpoint);
+    }
+
+    const std::shared_ptr<LoadAsyncContext>                     canonical;
+    const size_t                                                last_endpoint;
+    const size_t                                                reuse_block_tokens;
+    std::vector<std::shared_ptr<const PrefillDeviceCheckpoint>> restored;
+    std::atomic<size_t>                                         pending;
+    TransferBatchAsyncContext                                   completion;
+};
 
 void StreamCacheResource::preparePrefillCheckpoints(size_t executed_end) {
     if (prepared_prefill_checkpoint_end_)
@@ -89,6 +155,7 @@ void StreamCacheResource::finishPrefillCheckpoints(size_t executed_end) {
 }
 
 void StreamCacheResource::init(int batch_size) {
+    prefill_resume_load_.reset();
     prepared_prefill_checkpoint_end_.reset();
     resume_source_.reset();
     resume_copies_.clear();
@@ -131,6 +198,7 @@ void StreamCacheResource::releaseResource() {
                           std::hash<std::thread::id>{}(std::this_thread::get_id()));
         abort();
     }
+    prefill_resume_load_.reset();
     if (allocator_load_context_ && !deferAllocatorLoadRelease()) {
         if (!resource_context_.cache_manager->abortPendingLoad(allocator_load_context_)) {
             RTP_LLM_LOG_DEBUG("allocator load was already committed or completed before release");
@@ -319,16 +387,23 @@ absl::Status StreamCacheResource::initKVBlock() {
     auto&                                         manager = *resource_context_.cache_manager;
     std::weak_ptr<const PrefillDeviceCheckpoint>  resume_candidate;
     std::optional<PrefillEndpointCandidates>      candidates;
+    std::weak_ptr<const PrefillDeviceCheckpoint>  device_alternative;
     CoordinatorCacheManager::PrefillMatchObserver on_prefill_match;
-    if (is_first_malloc && !prefill_endpoint_candidates_ && resource_context_.role_type == RoleType::PREFILL
-        && malloc_info.reuse_cache && (enableDeviceCache() || enableMemoryCache() || enableDiskCache())
-        && stream_->isContextStream() && stream_->seqLength() == stream_->inputLength()
-        && manager.supportsPrefillCheckpoints()) {
+    const bool consider_precise_resume = is_first_malloc && resource_context_.role_type == RoleType::PREFILL
+                                         && malloc_info.reuse_cache && enableDeviceCache() && stream_->isContextStream()
+                                         && stream_->seqLength() == stream_->inputLength()
+                                         && manager.supportsPrefillCheckpoints();
+    if (consider_precise_resume) {
         on_prefill_match = [&](size_t canonical_prefix, bool pending_load) {
             // Ordinary request allocation can reclaim a prospective checkpoint under pressure.
-            if (enableDeviceCache() && !pending_load)
+            if (!pending_load) {
                 resume_candidate = manager.matchPrefillResume(malloc_info, canonical_prefix);
-            candidates = manager.identifyPrefillEndpoints(malloc_info);
+                if (enableMemoryCache())
+                    device_alternative = manager.matchPrefillResume(
+                        malloc_info, canonical_prefix, /*allow_pending_parent=*/false, /*device_only=*/true);
+            }
+            if (!prefill_endpoint_candidates_)
+                candidates = manager.identifyPrefillEndpoints(malloc_info);
         };
     }
     MallocResult result = manager.malloc(malloc_info, on_prefill_match);
@@ -353,17 +428,103 @@ absl::Status StreamCacheResource::initKVBlock() {
         return absl::InternalError("malloc failed with unknown status");
     }
 
-    if (candidates) {
+    if (candidates)
         prefill_endpoint_candidates_ = std::move(candidates);
-        resume_source_ = manager.bindPrefillResume(*batch_kv_cache_resource_, resume_candidate, resume_copies_);
-        if (resume_source_)
-            result.reuse_len = resume_source_->endpoint;
-    }
 
-    // HOST/DISK reuse is published after the asynchronous load completes.
+    // Ordinary HOST/DISK and backend reuse become visible only after settlement.
     publishReuseLengths(result.reuse_len, 0, 0, 0);
     allocator_load_context_ = std::move(result.async_context);
+    if (consider_precise_resume && !allocator_load_context_ && !enableMemoryCache()) {
+        resume_source_ = manager.bindPrefillResume(*batch_kv_cache_resource_, resume_candidate, resume_copies_);
+        if (resume_source_)
+            publishReuseLengths(resume_source_->endpoint, 0, 0, 0);
+    } else if (consider_precise_resume) {
+        std::vector<std::shared_ptr<const PrefillDeviceCheckpoint>> exact;
+        auto       canonical  = std::dynamic_pointer_cast<LoadAsyncContext>(allocator_load_context_);
+        const auto projection = manager.cacheProjection();
+        if (canonical) {
+            // The canonical load can retain its Device+Host or Device-only
+            // prefix after a lower tier fails. Probe each possible parent.
+            std::optional<size_t> previous;
+            for (size_t blocks : {canonical->localMatchedBlocks(),
+                                  canonical->deviceHostMatchedBlocks(),
+                                  static_cast<size_t>(result.reuse_len / projection.reuseBlockTokens())}) {
+                if (previous == blocks)
+                    continue;
+                previous = blocks;
+                const size_t parent = projection.reuseTokens(blocks);
+                auto         best   = manager.matchPrefillResume(malloc_info, parent, /*allow_pending_parent=*/true);
+                auto         device = enableMemoryCache() ?
+                                          manager.matchPrefillResume(
+                                      malloc_info, parent, /*allow_pending_parent=*/true, /*device_only=*/true) :
+                                          nullptr;
+                if (best)
+                    exact.push_back(best);
+                if (device && device != best)
+                    exact.push_back(std::move(device));
+            }
+        } else {
+            auto best   = manager.blockTreeCache()->pinPrefillCheckpoint(resume_candidate);
+            auto device = manager.blockTreeCache()->pinPrefillCheckpoint(device_alternative);
+            if (best)
+                exact.push_back(best);
+            if (device && device != best)
+                exact.push_back(std::move(device));
+        }
+        if (!exact.empty()) {
+            prefill_resume_load_ = std::make_shared<PrefillResumeLoad>(canonical, exact, projection.reuseBlockTokens());
+            for (size_t i = 0; i < exact.size(); ++i) {
+                manager.blockTreeCache()->restorePrefillCheckpoint(
+                    std::move(exact[i]),
+                    [load = prefill_resume_load_, i](auto restored) { load->finish(i, std::move(restored)); });
+            }
+            if (!allocator_load_context_ && prefill_resume_load_->done())
+                applyRestoredPrefillResume();
+        }
+    }
     return absl::OkStatus();
+}
+
+void StreamCacheResource::applyRestoredPrefillResume() {
+    auto load = std::move(prefill_resume_load_);
+    if (!load || load->skipExactWait())
+        return;
+    const auto&  manager    = *resource_context_.cache_manager;
+    const auto&  projection = manager.cacheProjection();
+    const size_t local      = stream_->localReuseLength();
+    const size_t ready      = stream_->reuseLength();
+    for (auto& source : load->restored) {
+        if (!source)
+            continue;
+        const size_t parent = source->canonical_path.size() * projection.canonicalTokenStride();
+        if (parent > local || source->endpoint <= local || source->endpoint < ready)
+            continue;
+        resume_source_ =
+            manager.bindRestoredPrefillResume(*batch_kv_cache_resource_, std::move(source), resume_copies_);
+        if (resume_source_)
+            break;
+    }
+    if (!resume_source_)
+        return;
+    // An exact extension may have several media for the same tokens.
+    // Attribute its length once, to the slowest required source.
+    bool       from_host   = false;
+    bool       from_disk   = false;
+    const auto record_tier = [&](const auto& page) {
+        from_host |= page.source_tier == Tier::HOST;
+        from_disk |= page.source_tier == Tier::DISK;
+    };
+    for (const auto& page : resume_source_->pages)
+        record_tier(page);
+    for (const auto& [slot, page] : resume_source_->history_pages)
+        record_tier(page);
+    const int end   = resume_source_->endpoint;
+    const int extra = end - local;
+    batch_kv_cache_resource_->cacheResource(0).setStorageBackendReuseBlockNum(0);
+    publishReuseLengths(end,
+                        stream_->hostReuseLength() + (from_host && !from_disk ? extra : 0),
+                        stream_->diskReuseLength() + (from_disk ? extra : 0),
+                        0);
 }
 
 void StreamCacheResource::clearCacheReuseState() {
@@ -556,26 +717,36 @@ void StreamCacheResource::reportCacheReuseMetrics() {
         &tags, &cache_reuse_metrics_);
 }
 
+std::shared_ptr<AsyncContext> StreamCacheResource::allocatorLoadWaitContext() const {
+    return prefill_resume_load_ ? prefill_resume_load_ : allocator_load_context_;
+}
+
+absl::Status StreamCacheResource::finalizeCacheLoads() {
+    auto status = allocator_load_context_ ? finalizeAllocatorLoad() : absl::OkStatus();
+    if (status.ok())
+        applyRestoredPrefillResume();
+    else
+        prefill_resume_load_.reset();
+    return status;
+}
 
 std::optional<absl::Status> StreamCacheResource::pollAllocatorLoad() {
-    if (!allocator_load_context_) {
+    auto context = allocatorLoadWaitContext();
+    if (!context)
         return absl::OkStatus();
-    }
-    if (!allocator_load_context_->done()) {
+    if (!context->done())
         return std::nullopt;
-    }
-    return finalizeAllocatorLoad();
+    return finalizeCacheLoads();
 }
 
 absl::Status StreamCacheResource::waitForAllocatorLoad() {
-    if (!allocator_load_context_) {
+    auto context = allocatorLoadWaitContext();
+    if (!context)
         return absl::OkStatus();
-    }
-    allocator_load_context_->waitDone();
-    if (!allocator_load_context_->done()) {
+    context->waitDone();
+    if (!context->done())
         return absl::InternalError("allocator load context is non-terminal after waitDone");
-    }
-    return finalizeAllocatorLoad();
+    return finalizeCacheLoads();
 }
 
 absl::Status StreamCacheResource::incrKVBlock(int seq_len_override) {
@@ -617,30 +788,30 @@ absl::Status StreamCacheResource::incrKVBlock(int seq_len_override) {
 
 bool StreamCacheResource::asyncLoadCache() {
     RTP_LLM_PROFILE_FUNCTION();
-    return allocator_load_context_ != nullptr;
+    return allocatorLoadWaitContext() != nullptr;
 }
 
 std::shared_ptr<AsyncContext> StreamCacheResource::takeLoadCompletionContext() {
-    if (!allocator_load_context_ || notified_load_context_.lock() == allocator_load_context_) {
+    auto context = allocatorLoadWaitContext();
+    if (!context || notified_load_context_.lock() == context)
         return nullptr;
-    }
-    notified_load_context_ = allocator_load_context_;
-    return allocator_load_context_;
+    notified_load_context_ = context;
+    return context;
 }
 
 bool StreamCacheResource::loadCacheDone() {
-    if (allocator_load_context_) {
-        if (!allocator_load_context_->done()) {
+    if (auto context = allocatorLoadWaitContext()) {
+        if (!context->done())
             return false;
-        }
-        const ErrorInfo error        = allocator_load_context_->errorInfo();
-        const bool      success      = allocator_load_context_->success();
+        const bool      success = !allocator_load_context_ || allocator_load_context_->success();
+        const ErrorInfo error = allocator_load_context_ ? allocator_load_context_->errorInfo() : ErrorInfo::OkStatus();
         const auto      load_context = std::dynamic_pointer_cast<LoadAsyncContext>(allocator_load_context_);
-        const int64_t   completed_us = load_context ? load_context->completionTimeUs() : 0;
-        if (completed_us > 0) {
+        const int64_t   completed_us = prefill_resume_load_ ? currentTimeUs() :
+                                       load_context         ? load_context->completionTimeUs() :
+                                                              0;
+        if (completed_us > 0)
             stream_->endCacheExposedWaitWithoutLock(completed_us);
-        }
-        const auto status = finalizeAllocatorLoad();
+        const auto status = finalizeCacheLoads();
         if (status.ok()) {
             // Successful pages were ready when the transfer settled, even if the
             // scheduler only observes them after another batch finishes.

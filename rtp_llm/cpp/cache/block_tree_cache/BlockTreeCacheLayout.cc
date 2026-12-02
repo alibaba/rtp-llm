@@ -75,6 +75,28 @@ DeviceCopyBackend parseDeviceCopyBackend(const std::string& name) {
     throw std::invalid_argument("btc_device_copy_backend must be auto, staged or 3d: " + name);
 }
 
+std::vector<size_t> appendPrefillCheckpointRoutes(const CacheConfig&                     config,
+                                                  const KVCacheConfig&                   options,
+                                                  std::vector<std::vector<std::string>>& members) {
+    const auto& tags = config.topology().groupTags();
+    if (!options.enablePrefillPreciseReuse() || !options.enable_memory_cache
+        || std::find(tags.begin(), tags.end(), "swa_kv") == tags.end())
+        return {};
+    // A terminal page and each history page have their own slot. A packed
+    // canonical backing cannot represent a history page for just one member.
+    std::vector<size_t> routes;
+    routes.reserve(tags.size());
+    for (const auto& tag : tags) {
+        const auto found = std::find_if(members.begin(), members.end(), [&](const auto& group) {
+            return group.size() == 1 && group.front() == tag;
+        });
+        routes.push_back(static_cast<size_t>(found - members.begin()));
+        if (found == members.end())
+            members.push_back({tag});
+    }
+    return routes;
+}
+
 BackingLayout computeBlockTreeBackingLayout(const CacheConfig&              config,
                                             const std::vector<std::string>& members,
                                             bool                            enable_crc,
@@ -114,6 +136,7 @@ size_t blockTreeTransferDeviceMemory(const CacheConfig& config, const KVCacheCon
         return 0;
     std::vector<std::vector<std::string>> members;
     RTP_LLM_CHECK_WITH_INFO(buildBlockTreeGroupMembers(config, members), "invalid BlockTree group aggregation");
+    appendPrefillCheckpointRoutes(config, options, members);
     bool   async       = options.btc_transfer_engine_async;
     size_t max_payload = 0, max_tiles = 0;
     for (const auto& tags : members) {

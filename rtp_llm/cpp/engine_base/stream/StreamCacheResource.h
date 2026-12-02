@@ -162,7 +162,11 @@ private:
     void         clearCacheReuseState();
     void         recordCacheReuseMallocResult(const MallocResult& result);
     void         publishReuseLengths(int total_length, int host_length, int disk_length, int backend_length);
+    struct PrefillResumeLoad;
+    std::shared_ptr<AsyncContext> allocatorLoadWaitContext() const;
+    absl::Status                  finalizeCacheLoads();
     absl::Status finalizeAllocatorLoad();
+    void                          applyRestoredPrefillResume();
     bool         deferAllocatorLoadRelease();
     void         publishAllocatorReuse(const LoadAsyncContext& context, bool local_only);
 
@@ -184,6 +188,7 @@ private:
     bool                             resource_released_     = false;
     bool                             skip_remote_cache_     = false;
     std::shared_ptr<AsyncContext>    allocator_load_context_;
+    std::shared_ptr<PrefillResumeLoad> prefill_resume_load_;
     std::weak_ptr<AsyncContext>      notified_load_context_;
     RtpLLMCacheReuseMetricsCollector cache_reuse_metrics_;
     CacheTiming                      cache_timing_;

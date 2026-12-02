@@ -12,6 +12,26 @@
 
 namespace rtp_llm {
 
+PrefillDeviceCheckpoint::Backing::Backing(std::shared_ptr<GroupSet> group, Tier medium):
+    group(std::move(group)), medium(medium), block(this->group->allocateSingleBlock(medium, BlockTreeRefType::CACHE)) {}
+
+PrefillDeviceCheckpoint::Backing::~Backing() {
+    if (!isNullBlockIdx(block))
+        group->releaseSingleBlock(medium, block, BlockTreeRefType::CACHE);
+}
+
+PrefillDeviceCheckpoint::Page::Page(std::string tag, std::shared_ptr<Backing> backing):
+    backing(std::move(backing)), tag(std::move(tag)), id(NULL_BLOCK_IDX), in_tree(true) {}
+
+PrefillDeviceCheckpoint::Page PrefillDeviceCheckpoint::Page::retain() const {
+    if (backing)
+        return Page(tag, backing);
+    Page retained(tag, id, pool);
+    retained.promote();
+    retained.source_tier = source_tier;
+    return retained;
+}
+
 PrefillDeviceCheckpoint::Page::Page(std::string tag, BlockIdxType id, std::shared_ptr<DeviceBlockPool> pool):
     tag(std::move(tag)), id(id), pool(std::move(pool)) {
     this->pool->incRef(id);
@@ -125,6 +145,18 @@ TreeNode* BlockTree::createNode(CacheKeyType key, TreeNode* parent) {
     return raw;
 }
 
+TreeNode* BlockTree::currentPrefillCheckpoint(const PrefillDeviceCheckpoint& source) const {
+    auto* parent = root_.get();
+    for (auto key : source.canonical_path) {
+        const auto child = parent->children.find(key);
+        if (child == parent->children.end())
+            return nullptr;
+        parent = child->second;
+    }
+    const auto leaf = parent->children.find(source.key);
+    return leaf != parent->children.end() && leaf->second->prefill_checkpoint.get() == &source ? leaf->second : nullptr;
+}
+
 bool BlockTree::insertPrefillCheckpoint(std::shared_ptr<PrefillDeviceCheckpoint> checkpoint) {
     if (!checkpoint || checkpoint->pages.empty() || checkpoint->edge_tokens.empty()) {
         return false;
@@ -140,9 +172,24 @@ bool BlockTree::insertPrefillCheckpoint(std::shared_ptr<PrefillDeviceCheckpoint>
     if (pending_node_pool_.count(checkpoint->key)) {
         return false;
     }
+    TreeNode*  node     = nullptr;
     const auto existing = parent->children.find(checkpoint->key);
     if (existing != parent->children.end()) {
-        return existing->second->prefill_checkpoint && existing->second->token_ids == checkpoint->edge_tokens;
+        node            = existing->second;
+        const auto& old = node->prefill_checkpoint;
+        if (!old || old->endpoint != checkpoint->endpoint || node->token_ids != checkpoint->edge_tokens)
+            return false;
+        if (node->checkpoint_read_error == CacheCopyError{})
+            return true;
+        // A recomputed generation must cover every slot of the original snapshot.
+        if (old->history_pages.size() != checkpoint->history_pages.size()
+            || !std::equal(old->history_pages.begin(),
+                           old->history_pages.end(),
+                           checkpoint->history_pages.begin(),
+                           [](const auto& lhs, const auto& rhs) {
+                               return lhs.first == rhs.first && lhs.second.tag == rhs.second.tag;
+                           }))
+            return false;
     }
     if (checkpoint->endpoint == 0 || checkpoint->edge_tokens.size() > checkpoint->endpoint)
         return false;
@@ -150,12 +197,20 @@ bool BlockTree::insertPrefillCheckpoint(std::shared_ptr<PrefillDeviceCheckpoint>
         page.promote();
     for (auto& entry : checkpoint->history_pages)
         entry.second.promote();
-    auto* node = createNode(checkpoint->key, parent);
-    parent->children.emplace(checkpoint->key, node);
-    node->token_ids          = checkpoint->edge_tokens;
+    if (!node) {
+        node = createNode(checkpoint->key, parent);
+        parent->children.emplace(checkpoint->key, node);
+        node->token_ids = checkpoint->edge_tokens;
+        prefill_checkpoints_.push_back(node);
+    }
+    node->checkpoint_read_error = {};
     node->prefill_checkpoint = std::move(checkpoint);
-    prefill_checkpoints_.push_back(node);
     return true;
+}
+
+void BlockTree::dropPrefillCheckpoint(TreeNode* node) {
+    if (node && node->prefill_checkpoint)
+        removeNode(node);
 }
 
 size_t BlockTree::reclaimPrefillCheckpoints(std::string_view tag, size_t count) {
@@ -164,7 +219,9 @@ size_t BlockTree::reclaimPrefillCheckpoints(std::string_view tag, size_t count) 
         auto*       node  = *it;
         const auto& pages = node->prefill_checkpoint->pages;
         if (node->prefill_checkpoint.use_count() > 1
-            || std::none_of(pages.begin(), pages.end(), [tag](const auto& page) { return page.tag == tag; })) {
+            || std::none_of(pages.begin(), pages.end(), [tag](const auto& page) {
+                   return page.tag == tag && page.tier() == Tier::DEVICE;
+               })) {
             ++it;
             continue;
         }
@@ -510,6 +567,13 @@ void BlockTree::removeNode(TreeNode* node) {
         RTP_LLM_CHECK(node->non_owner_transfer_ref_count == 0);
         pending_node_pool_.erase(node->cache_key);
         return;
+    }
+    if (node->prefill_checkpoint) {
+        // Reads and demotions pin their immutable pages, never this leaf or its key.
+        const auto leaf = std::find(prefill_checkpoints_.begin(), prefill_checkpoints_.end(), node);
+        RTP_LLM_CHECK(leaf != prefill_checkpoints_.end());
+        prefill_checkpoints_.erase(leaf);
+        node->prefill_checkpoint.reset();
     }
     removePublishedKey(node->cache_key);
     node->parent->children.erase(node->cache_key);

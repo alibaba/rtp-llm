@@ -1,4 +1,12 @@
 #include <gtest/gtest.h>
+#include <cstdio>
+#include <ftw.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <chrono>
+#include <condition_variable>
+#include <future>
+#include <cstdlib>
 #include <algorithm>
 #include <memory>
 #include <optional>
@@ -9,6 +17,10 @@
 #include <vector>
 
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCacheFactory.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferDispatcher.h"
 #include "rtp_llm/cpp/cache/DeviceBlockPoolConfigHelper.h"
 #include "rtp_llm/cpp/distribute/context_parallel/CpTransferPage.h"
 #include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
@@ -19,6 +31,7 @@
 #include "rtp_llm/cpp/cache/KVCacheSpecDesc.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 #include "rtp_llm/cpp/normal_engine/PrefillCheckpoints.h"
+#include "rtp_llm/cpp/normal_engine/test/MockEngine.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
@@ -3154,6 +3167,803 @@ TEST_F(DSV4AllocatorTest, CanceledPrefillReleasesPrivatePagesForEveryGroup) {
         EXPECT_FALSE(groups[i]->blockPool()->isAllocated(private_ids[i]));
     }
     EXPECT_TRUE(manager->blockTreeCache()->tree()->root()->children.empty());
+}
+
+namespace {
+class BlockingCheckpointDiskIO final: public DiskBlockIO {
+public:
+    explicit BlockingCheckpointDiskIO(std::unique_ptr<DiskBlockIO> inner): inner_(std::move(inner)) {}
+
+    DiskBlockIOStatus openAndPreallocate(const std::string& path, size_t bytes, bool buffered) override {
+        return inner_->openAndPreallocate(path, bytes, buffered);
+    }
+    DiskBlockIOStatus read(uint64_t offset, void* dst, size_t bytes) override {
+        awaitRelease(false);
+        return record(fail_reads ? DiskBlockIOStatus::IO_ERROR : inner_->read(offset, dst, bytes));
+    }
+    DiskBlockIOStatus write(uint64_t offset, const void* src, size_t bytes) override {
+        awaitRelease(true);
+        return inner_->write(offset, src, bytes);
+    }
+    DiskBlockIOStatus read(const std::vector<DiskRead>& reads) override {
+        awaitRelease(false);
+        return record(fail_reads ? DiskBlockIOStatus::IO_ERROR : inner_->read(reads));
+    }
+    DiskBlockIOStatus write(const std::vector<DiskWrite>& writes) override {
+        awaitRelease(true);
+        return inner_->write(writes);
+    }
+    void close() override {
+        inner_->close();
+    }
+    std::string debugString() const override {
+        return inner_->debugString();
+    }
+    void block(bool writes = false) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        block_writes_ = writes;
+        entered_  = false;
+        released_ = false;
+    }
+    bool waitForIO() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return changed_.wait_for(lock, std::chrono::seconds(10), [&] { return entered_; });
+    }
+    void releaseIO() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        released_ = true;
+        changed_.notify_all();
+    }
+
+    std::atomic<bool>              fail_reads{false};
+    std::atomic<size_t>            read_calls{0};
+    std::atomic<DiskBlockIOStatus> last_read{DiskBlockIOStatus::OK};
+
+private:
+    DiskBlockIOStatus record(DiskBlockIOStatus status) {
+        last_read = status;
+        ++read_calls;
+        return status;
+    }
+
+    void awaitRelease(bool write) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (write != block_writes_)
+            return;
+        entered_ = true;
+        changed_.notify_all();
+        changed_.wait(lock, [&] { return released_; });
+    }
+
+    std::unique_ptr<DiskBlockIO> inner_;
+    std::mutex                   mutex_;
+    std::condition_variable      changed_;
+    bool                         block_writes_{false};
+    bool                         released_{true};
+    bool                         entered_{false};
+};
+
+class PreciseTierStorageBackend final: public StorageBackend {
+public:
+    ~PreciseTierStorageBackend() override {
+        shutdown();
+    }
+
+    size_t        limit{1};
+    bool          fail_read{false};
+    CacheKeysType match_keys;
+    CacheKeysType read_keys;
+    size_t        local_matched_blocks{0};
+    size_t        read_calls{0};
+
+protected:
+    bool initImpl() override {
+        return true;
+    }
+    StorageMatchResult matchImpl(const StorageRequest& request) override {
+        match_keys           = *request.keys;
+        local_matched_blocks = request.local_matched_blocks_num;
+        return {std::max(request.local_matched_blocks_num, std::min(limit, request.keys->size())), nullptr};
+    }
+    void readImpl(const StorageRequest& request, const std::shared_ptr<StorageBackendMatchMeta>&) override {
+        ++read_calls;
+        read_keys = *request.keys;
+        if (fail_read)
+            throw std::runtime_error("injected remote read failure");
+    }
+    void writeImpl(const StorageRequest&) override {}
+};
+struct PreciseTierCase {
+    static constexpr int kParent = 1024, kSibling = 1200, kEndpoint = 1300, kRemoteEnd = 2048, kReaderEnd = 2176;
+    ModelConfig&         mc;
+    FIFOScheduler&       scheduler;
+    std::shared_ptr<KVCacheManager>                                manager;
+    BlockTreeCachePtr                                              cache;
+    std::shared_ptr<PreciseTierStorageBackend>                     backend;
+    std::function<std::shared_ptr<NormalGenerateStream>(int)>      make_stream;
+    std::function<torch::Tensor(const std::string&, BlockIdxType)> bytes;
+
+    void      mixed();
+    TreeNode* leaf(int end) const {
+        for (auto* node : cache->tree()->prefillCheckpoints())
+            if (node->prefill_checkpoint->endpoint == static_cast<size_t>(end))
+                return node;
+        return nullptr;
+    }
+    void publish(int end, int byte) {
+        auto  producer              = make_stream(end);
+        auto& resource              = producer->streamCacheResource();
+        resource.skip_remote_cache_ = true;
+        ASSERT_TRUE(resource.initKVBlock().ok());
+        ASSERT_TRUE(resource.waitForAllocatorLoad().ok());
+        scheduler.preparePrefillCheckpoints({producer});
+        const auto round = collectPreparedPrefillCheckpoints(StreamGroups({producer}));
+        ASSERT_EQ(round.size(), 1u);
+        ASSERT_EQ(round.front().second, end);
+        const auto& checkpoint = *resource.roundPrefillCheckpoints().at(0);
+        for (const auto& page : checkpoint.pages)
+            bytes(page.tag, page.id).fill_(byte);
+        for (const auto& [slot, page] : checkpoint.history_pages)
+            bytes(page.tag, page.id).fill_(100 + slot);
+        cudaSyncAndCheck();
+        completePrefillCheckpoints(round);
+        producer->generate_status_->status = StreamState::FINISHED;
+        producer->releaseResource();
+    }
+    void demote(const std::string& tag, Tier target) {
+        auto* node = leaf(kEndpoint);
+        ASSERT_TRUE(node);
+        const auto& routes = cache->prefillCheckpointGroups();
+        const auto  it =
+            std::find_if(routes.begin(), routes.end(), [&](const auto& g) { return g->groupTags().front() == tag; });
+        ASSERT_NE(it, routes.end());
+        const size_t index = it - routes.begin();
+        {
+            std::lock_guard<std::mutex> lock(cache->mutex_);
+            ASSERT_TRUE(cache->demotePrefillCheckpointGroupLocked(node, index, target));
+        }
+        cache->task_pool_->waitForIdle();
+        cache->transfer_dispatcher_->waitForTransfers();
+        ASSERT_EQ(node->prefill_checkpoint->pages.at(index).tier(), target);
+    }
+    void pruneParent(const CacheKeysType& path) {
+        const std::lock_guard<std::mutex> lock(cache->mutex_);
+        const auto                        group = cache->tree()->reusableGroupLocation("hca_kv");
+        ASSERT_TRUE(group);
+        cache->evictor_.invalidateSources({{path, group->group_set_id, Tier::DEVICE}});
+        EXPECT_TRUE(cache->tree()->findNode(path).empty());
+        EXPECT_TRUE(cache->tree()->prefillCheckpoints().empty());
+    }
+    void seed() {
+        backend->limit = 0;
+        publish(kSibling, 12);
+        publish(kEndpoint, 13);
+        demote("swa_kv", Tier::HOST);
+        demote("csa_state", Tier::HOST);
+        demote("csa_state", Tier::DISK);
+    }
+    auto diskBacking() const {
+        const auto& pages = leaf(kEndpoint)->prefill_checkpoint->pages;
+        return std::find_if(pages.begin(), pages.end(), [](const auto& page) { return page.tier() == Tier::DISK; })
+            ->backing;
+    }
+    BlockingCheckpointDiskIO& observeDisk() {
+        auto  disk     = diskBacking()->group->diskPool();
+        auto  io       = std::make_unique<BlockingCheckpointDiskIO>(std::move(disk->io_));
+        auto& observer = *io;
+        disk->io_      = std::move(io);
+        return observer;
+    }
+    void corruptHostPage(bool history) {
+        const auto&                          source = *leaf(kEndpoint)->prefill_checkpoint;
+        const PrefillDeviceCheckpoint::Page* victim = nullptr;
+        if (history) {
+            for (const auto& [slot, page] : source.history_pages)
+                if (page.tier() == Tier::HOST)
+                    victim = &page;
+        } else {
+            for (const auto& page : source.pages)
+                if (page.tier() == Tier::HOST)
+                    victim = &page;
+        }
+        ASSERT_TRUE(victim);
+        const auto& backing = *victim->backing;
+        ASSERT_TRUE(backing.group->crcEnabled());
+        auto buffer = backing.group->hostPool()->blockBuffer(backing.block);
+        static_cast<uint8_t*>(buffer.addr)[0] ^= 1;
+    }
+    void corruptDiskPage() {
+        auto       backing = diskBacking();
+        const auto disk    = backing->group->diskPool();
+        const auto offset  = disk->blockOffset(backing->block);
+        const int  fd      = ::open(disk->filePath().c_str(), O_RDWR);
+        ASSERT_GE(fd, 0);
+        block_tree_cache_detail::ScopeRollback close_file([&] { ::close(fd); });
+        uint8_t                                payload = 0;
+        ASSERT_EQ(::pread(fd, &payload, 1, offset), 1);
+        payload ^= 1;
+        ASSERT_EQ(::pwrite(fd, &payload, 1, offset), 1);
+
+        // Verify the corrupted backing through the real transfer engine without settling the tree read.
+        const auto pool  = backing->group->devicePools().front();
+        const auto block = pool->malloc();
+        ASSERT_TRUE(block);
+        pool->incRef(*block);
+        block_tree_cache_detail::ScopeRollback release([&] { pool->decRef(*block); });
+        auto desc  = TransferDescriptor::diskToDevice(backing->group->groupSetId(), backing->block, {*block});
+        auto probe = cache->transfer_dispatcher_->executePerRank(TransferTask({desc}, std::chrono::seconds(10)));
+        probe->waitDone();
+        EXPECT_EQ(probe->result().block_errors, std::vector<CacheCopyError>{CacheCopyError::CRC_MISMATCH});
+    }
+    void readDevice(int expected, int byte = 0, int length = kReaderEnd) {
+        auto  stream   = make_stream(length);
+        auto& resource = stream->streamCacheResource();
+        ASSERT_TRUE(resource.initKVBlock().ok());
+        ASSERT_TRUE(resource.waitForAllocatorLoad().ok());
+        EXPECT_EQ(stream->reuseLength(), expected);
+        if (expected > kParent) {
+            ASSERT_TRUE(leaf(expected));
+            const auto source = resource.resume_source_;
+            ASSERT_TRUE(source);
+            ASSERT_EQ(source, leaf(expected)->prefill_checkpoint);
+            for (const auto& page : source->pages)
+                EXPECT_TRUE(bytes(page.tag, page.id).eq(byte).all().item<bool>()) << page.tag;
+            for (const auto& [slot, page] : source->history_pages)
+                EXPECT_TRUE(bytes(page.tag, page.id).eq(100 + slot).all().item<bool>()) << page.tag << " slot " << slot;
+        } else {
+            EXPECT_FALSE(resource.resume_source_);
+        }
+        stream->reportError(ErrorCode::CANCELLED, "test read finished");
+        stream->releaseResource();
+    }
+};
+
+void withPreciseTierCache(const std::function<void(PreciseTierCase&)>& run, int sliding_window = 128) {
+    auto mc                              = makeProModelConfig();
+    mc.num_layers                        = 4;
+    mc.attn_config.tokens_per_block      = 256;
+    mc.attn_config.kv_cache_dtype        = KvCacheDataType::FP8;
+    mc.attn_config.layer_compress_ratios = {128, 4, 128, 4};
+    mc.attn_config.sliding_window        = sliding_window;
+    setDsv4KvCacheSpecs(mc, mc.attn_config.layer_compress_ratios);
+    ParallelismConfig cp_layout;
+    cp_layout.role_type                          = RoleType::PREFILL;
+    cp_layout.tp_size                            = 4;
+    cp_layout.prefill_cp_config.kv_cache_sharded = true;
+    auto config                                  = CacheConfigCreator::createWarmupConfig(mc, cp_layout, 0);
+    config.local_kv_cache_sharded                = true;
+    setGroupBlockNumsForTest(config, config.groupTags(), std::vector<uint32_t>(config.groupNums(), 24));
+    char disk_dir[] = "/tmp/dsv4_precise_mixed_tiers.XXXXXX";
+    ASSERT_NE(::mkdtemp(disk_dir), nullptr);
+    block_tree_cache_detail::ScopeRollback   cleanup_disk([&] {
+        EXPECT_EQ(::nftw(
+                      disk_dir,
+                      [](const char* path, const struct stat*, int, struct FTW*) { return std::remove(path); },
+                      16,
+                      FTW_DEPTH | FTW_PHYS),
+                  0);
+    });
+    KVCacheConfig                            options;
+    options.reuse_cache                       = true;
+    options.enable_prefill_partial_tail_reuse = true;
+    options.enable_memory_cache               = true;
+    options.memory_cache_size_mb              = 128;
+    options.enable_disk_cache                 = true;
+    options.disk_cache_size_mb                = 128;
+    options.disk_cache_paths                  = disk_dir;
+    options.disk_cache_buffered_io            = true;
+    PDSepConfig pd;
+    pd.role_type = RoleType::PREFILL;
+    // Initialize the allocator before installing the tier cache with the test backend.
+    // Only that cache owns the test directory's disk mount lock.
+    auto manager_options                = options;
+    manager_options.enable_memory_cache = false;
+    manager_options.enable_disk_cache   = false;
+    auto manager                        = std::make_shared<KVCacheManager>(config,
+                                                    false,
+                                                    nullptr,
+                                                    manager_options,
+                                                    ParallelismConfig{},
+                                                    RuntimeConfig{},
+                                                    SpeculativeExecutionConfig{},
+                                                    pd,
+                                                    CacheStoreConfig{},
+                                                    false,
+                                                    std::make_shared<const CpManager>(0, 4));
+    ASSERT_TRUE(manager->init());
+    ASSERT_EQ(manager->cacheProjection().canonicalTokenStride(), PreciseTierCase::kParent);
+    ASSERT_EQ(manager->cacheProjection().reuseBlockTokens(), PreciseTierCase::kParent);
+    auto backend = std::make_shared<PreciseTierStorageBackend>();
+    manager->coordinator_manager_->block_tree_cache_.reset();
+    manager->block_tree_cache_.reset();
+    options.enable_remote_cache = true;
+    auto cache = createBlockTreeCache(manager->cacheConfig(), options, manager->coordinator_manager_, {}, backend);
+    ASSERT_NE(cache, nullptr);
+    manager->block_tree_cache_ = cache;
+    manager->coordinator_manager_->attachBlockTreeCache(cache);
+    ResourceContext context;
+    context.role_type           = RoleType::PREFILL;
+    context.reuse_cache         = true;
+    context.enable_memory_cache = true;
+    context.enable_disk_cache   = true;
+    context.enable_remote_cache = true;
+    context.cache_manager       = manager;
+    ModelConfig model;
+    model.attn_config.tokens_per_block = 256;
+    model.max_seq_len                  = 4096;
+    FIFOScheduler scheduler(RuntimeConfig{}, model, pd, ParallelismConfig{}, ModelSpecificConfig{}, manager);
+    const auto    make_stream = [&](int length) {
+        auto input             = std::make_shared<GenerateInput>();
+        input->input_ids       = torch::arange(length, torch::kInt32);
+        input->generate_config = std::make_shared<GenerateConfig>();
+        auto stream = std::make_shared<NormalGenerateStream>(input, model, RuntimeConfig{}, context, nullptr);
+        stream->generate_status_->status = StreamState::RUNNING;
+        return stream;
+    };
+    const auto bytes = [&](const std::string& tag, BlockIdxType id) {
+        const auto buffer = manager->convertIndexToBuffer(config.layerIdsForGroup(tag).front(), tag, id).at(0);
+        const auto device =
+            buffer.is_cuda ? torch::Device(torch::kCUDA, buffer.device_index) : torch::Device(torch::kCPU);
+        return torch::from_blob(buffer.addr,
+                                {static_cast<int64_t>(buffer.size_bytes)},
+                                torch::TensorOptions().dtype(torch::kUInt8).device(device));
+    };
+
+    PreciseTierCase scenario{mc, scheduler, manager, cache, backend, make_stream, bytes};
+    run(scenario);
+}
+
+void PreciseTierCase::mixed() {
+    {
+        auto  producer              = make_stream(kSibling);
+        auto& resource              = producer->streamCacheResource();
+        resource.skip_remote_cache_ = true;
+        ASSERT_TRUE(resource.initKVBlock().ok());
+        scheduler.preparePrefillCheckpoints({producer});
+        const auto round = collectPreparedPrefillCheckpoints(StreamGroups({producer}));
+        ASSERT_EQ(round.size(), 1u);
+        ASSERT_EQ(round.front().second, kSibling);
+        completePrefillCheckpoints(round);
+        producer->generate_status_->status = StreamState::FINISHED;
+        producer->releaseResource();
+    }
+    std::vector<int> values;
+    CacheKeyType     exact_key = 0;
+    {
+        auto  producer              = make_stream(kEndpoint);
+        auto& resource              = producer->streamCacheResource();
+        resource.skip_remote_cache_ = true;
+        ASSERT_TRUE(resource.initKVBlock().ok());
+        scheduler.preparePrefillCheckpoints({producer});
+        const auto round = collectPreparedPrefillCheckpoints(StreamGroups({producer}));
+        ASSERT_EQ(round.size(), 1u);
+        ASSERT_EQ(round.front().second, kEndpoint);
+        ASSERT_EQ(resource.roundPrefillCheckpoints().size(), 1u);
+        const auto& source = *resource.roundPrefillCheckpoints().front();
+        exact_key          = source.key;
+        const auto fill    = [&](const auto& page) {
+            const int next = 11 + values.size();
+            bytes(page.tag, page.id).fill_(next);
+            values.push_back(next);
+        };
+        for (const auto& page : source.pages)
+            fill(page);
+        for (const auto& [slot, page] : source.history_pages)
+            fill(page);
+        cudaSyncAndCheck();
+        completePrefillCheckpoints(round);
+        producer->generate_status_->status = StreamState::FINISHED;
+        producer->releaseResource();
+    }
+    const auto& endpoints = cache->tree()->prefillCheckpoints();
+    ASSERT_EQ(endpoints.size(), 2u);
+    auto find_leaf = [&](size_t end) {
+        return std::find_if(endpoints.begin(), endpoints.end(), [end](const TreeNode* n) {
+            return n->prefill_checkpoint->endpoint == end;
+        });
+    };
+    const auto selected = find_leaf(kEndpoint);
+    ASSERT_NE(selected, endpoints.end());
+    auto*      node        = *selected;
+    const auto route_index = [&](const std::string& tag) {
+        const auto& routes = cache->prefillCheckpointGroups();
+        return std::find_if(
+                   routes.begin(), routes.end(), [&](const auto& route) { return route->groupTags().front() == tag; })
+               - routes.begin();
+    };
+    const size_t host_route = route_index("swa_kv");
+    const size_t disk_route = route_index("csa_state");
+    ASSERT_LT(host_route, cache->prefillCheckpointGroups().size());
+    ASSERT_LT(disk_route, cache->prefillCheckpointGroups().size());
+    const auto demote = [&](size_t route, Tier target) {
+        {
+            const std::lock_guard<std::mutex> lock(cache->mutex_);
+            EXPECT_TRUE(cache->demotePrefillCheckpointGroupLocked(node, route, target));
+        }
+        cache->task_pool_->waitForIdle();
+        cache->transfer_dispatcher_->waitForTransfers();
+        const std::lock_guard<std::mutex> lock(cache->mutex_);
+        EXPECT_EQ(node->prefill_checkpoint->pages.at(route).tier(), target);
+    };
+    demote(host_route, Tier::HOST);
+    demote(disk_route, Tier::HOST);
+    demote(disk_route, Tier::DISK);
+    auto         disk            = cache->prefillCheckpointGroups().at(disk_route)->diskPool();
+    const size_t disk_read_start = disk->readBytes();
+
+    const auto read = [&](int expect_end, int remote_tokens = 0) {
+        auto  consumer = make_stream(kReaderEnd);
+        auto& resource = consumer->streamCacheResource();
+        ASSERT_TRUE(resource.initKVBlock().ok());
+        ASSERT_TRUE(resource.waitForAllocatorLoad().ok());
+        EXPECT_EQ(consumer->reuseLength(), expect_end);
+        EXPECT_EQ(consumer->remoteReuseLength(), remote_tokens);
+        if (expect_end == kEndpoint) {
+            const auto& source = resource.resume_source_;
+            ASSERT_TRUE(source);
+            EXPECT_EQ(source->key, exact_key);
+            EXPECT_EQ(source->pages.at(host_route).source_tier, Tier::HOST);
+            EXPECT_EQ(source->pages.at(disk_route).source_tier, Tier::DISK);
+            EXPECT_EQ(source->pages.at(route_index("hca_kv")).source_tier, Tier::DEVICE);
+            const auto& copies = resource.prefillResumeCopies();
+            ASSERT_EQ(copies.size(), values.size());
+            manager->blockBatchCopyByGroup(copies);
+            cudaSyncAndCheck();
+            for (size_t i = 0; i < copies.size(); ++i) {
+                const auto& copy = copies.at(i);
+                EXPECT_NE(copy.src, copy.dst);
+                EXPECT_TRUE(bytes(copy.tag, copy.src).eq(values.at(i)).all().item<bool>());
+                EXPECT_TRUE(bytes(copy.tag, copy.dst).eq(values.at(i)).all().item<bool>());
+                bytes(copy.tag, copy.dst).zero_();
+            }
+            cudaSyncAndCheck();
+        } else if (expect_end == kSibling) {
+            ASSERT_TRUE(resource.resume_source_);
+            EXPECT_EQ(resource.resume_source_->endpoint, kSibling);
+            EXPECT_FALSE(resource.prefillResumeCopies().empty());
+        } else {
+            EXPECT_TRUE(resource.prefillResumeCopies().empty());
+        }
+        consumer->reportError(ErrorCode::CANCELLED, "test request finished");
+        consumer->releaseResource();
+    };
+    read(kEndpoint);
+    read(kEndpoint);
+    EXPECT_GT(disk->readBytes(), disk_read_start);
+    ASSERT_EQ(backend->match_keys.size(), 2u);
+    EXPECT_EQ(backend->local_matched_blocks, 1u);
+    EXPECT_EQ(std::count(backend->match_keys.begin(), backend->match_keys.end(), exact_key), 0);
+    EXPECT_EQ(backend->read_calls, 0u);
+
+    backend->limit = 2;
+    read(kRemoteEnd, kRemoteEnd - kParent);
+    ASSERT_EQ(backend->read_calls, 1u);
+    EXPECT_EQ(backend->read_keys, backend->match_keys);
+    backend->fail_read = true;
+    read(kEndpoint);
+    EXPECT_EQ(backend->read_calls, 2u);
+
+    backend->limit     = 1;
+    backend->fail_read = false;
+    cache->transfer_dispatcher_->waitForTransfers();
+    auto  disk_io       = std::make_unique<BlockingCheckpointDiskIO>(std::move(disk->io_));
+    auto& blocking_disk = *disk_io;
+    disk->io_           = std::move(disk_io);
+
+    // The canonical parent can settle while one exact group is still in flight.
+    // The scheduler must keep the request in LOADING_CACHE in that interval.
+    {
+        auto  reader   = make_stream(kReaderEnd);
+        auto& resource = reader->streamCacheResource();
+        blocking_disk.block();
+        block_tree_cache_detail::ScopeRollback release_disk([&] { blocking_disk.releaseIO(); });
+        ASSERT_TRUE(resource.initKVBlock().ok());
+        ASSERT_TRUE(blocking_disk.waitForIO());
+        ASSERT_TRUE(resource.allocator_load_context_);
+        resource.allocator_load_context_->waitDone();
+        EXPECT_FALSE(resource.pollAllocatorLoad().has_value());
+        EXPECT_EQ(reader->reuseLength(), kParent);
+        EXPECT_FALSE(resource.resume_source_);
+        EXPECT_TRUE(resource.prefillResumeCopies().empty());
+        blocking_disk.releaseIO();
+        ASSERT_TRUE(resource.waitForAllocatorLoad().ok());
+        EXPECT_EQ(reader->reuseLength(), kEndpoint);
+        ASSERT_TRUE(resource.resume_source_);
+        const auto& source = *resource.resume_source_;
+        ASSERT_EQ(source.key, exact_key);
+        ASSERT_EQ(source.pages.at(host_route).source_tier, Tier::HOST);
+        ASSERT_EQ(source.pages.at(disk_route).source_tier, Tier::DISK);
+        ASSERT_EQ(source.pages.at(route_index("hca_kv")).source_tier, Tier::DEVICE);
+        const auto& copies = resource.prefillResumeCopies();
+        ASSERT_EQ(copies.size(), values.size());
+        for (const auto& copy : copies) {
+            ASSERT_NE(copy.src, copy.dst);
+            bytes(copy.tag, copy.dst).zero_();
+        }
+
+        EngineInitParams params;
+        mc.vocab_size = kReaderEnd;
+        params.model_config_ = mc;
+        params.py_model = py::none();
+        NormalExecutor executor(params, manager, false);
+        struct StopAfterTargetInput {};
+        executor.setModel(std::make_unique<MockModel>(mc.vocab_size, [&](const GptModelInputs& inputs) {
+            EXPECT_TRUE(inputs.resume_cache_copy);
+            EXPECT_EQ(inputs.prefix_lengths.cpu().item<int>(), kEndpoint);
+            EXPECT_TRUE(torch::equal(inputs.combo_tokens.cpu(), torch::arange(kEndpoint, kReaderEnd, torch::kInt32)));
+            for (size_t i = 0; i < copies.size(); ++i) {
+                const auto& copy = copies[i];
+                EXPECT_TRUE(bytes(copy.tag, copy.dst).eq(values[i]).all().item<bool>()) << copy.tag;
+                EXPECT_TRUE(bytes(copy.tag, copy.src).eq(values[i]).all().item<bool>()) << copy.tag;
+            }
+            throw StopAfterTargetInput{};
+        }));
+        scheduler.preparePrefillCheckpoints({reader});
+        EXPECT_THROW(executor.process({reader}), StopAfterTargetInput);
+        reader->reportError(ErrorCode::CANCELLED, "test request finished");
+        reader->releaseResource();
+    }
+    cache->transfer_dispatcher_->waitForTransfers();
+    {
+        auto  reader   = make_stream(kReaderEnd);
+        auto& resource = reader->streamCacheResource();
+        blocking_disk.block();
+        block_tree_cache_detail::ScopeRollback release_disk([&] { blocking_disk.releaseIO(); });
+        ASSERT_TRUE(resource.initKVBlock().ok());
+        ASSERT_TRUE(blocking_disk.waitForIO());
+        auto canonical = std::dynamic_pointer_cast<LoadAsyncContext>(resource.allocator_load_context_);
+        ASSERT_TRUE(canonical);
+        canonical->waitDone();
+        canonical->backend_deadline_state_.store(LoadAsyncContext::State::FAILED);
+        auto       waiter = std::async(std::launch::async, [&] { return resource.waitForAllocatorLoad(); });
+        const auto state  = waiter.wait_for(std::chrono::seconds(2));
+        blocking_disk.releaseIO();
+        EXPECT_EQ(state, std::future_status::ready);
+        EXPECT_TRUE(absl::IsDeadlineExceeded(waiter.get()));
+        EXPECT_EQ(reader->reuseLength(), 0);
+        reader->reportError(ErrorCode::LOAD_CACHE_TIMEOUT, "test request finished");
+        reader->releaseResource();
+    }
+    cache->transfer_dispatcher_->waitForTransfers();
+
+    // A longer local canonical path can match a Disk row that fails to load.
+    // In that case retain E from the shorter verified local parent.
+    CacheKeysType full_keys;
+    {
+        auto  producer              = make_stream(kRemoteEnd);
+        auto& resource              = producer->streamCacheResource();
+        resource.skip_remote_cache_ = true;
+        ASSERT_TRUE(resource.initKVBlock().ok());
+        ASSERT_TRUE(resource.waitForAllocatorLoad().ok());
+        full_keys = manager->cacheProjection().prefixKeys(resource.cacheKeys(0), kRemoteEnd);
+        ASSERT_EQ(full_keys.size(), 2u);
+        producer->generate_status_->status = StreamState::FINISHED;
+        producer->releaseResource();
+    }
+    const auto* full_location = cache->tree()->reusableGroupLocation("hca_kv");
+    ASSERT_TRUE(full_location);
+    const size_t full_id         = full_location->group_set_id;
+    const auto   canonical_group = cache->groupSets().at(full_id);
+    const auto   demote_full     = [&](Tier source, Tier target) {
+        {
+            const std::lock_guard<std::mutex> lock(cache->mutex_);
+            ASSERT_TRUE(cache->evictor_.batchEvictLocked(full_id, source, 1).madeProgress());
+        }
+        cache->task_pool_->waitForIdle();
+        cache->transfer_dispatcher_->waitForTransfers();
+        cache->task_pool_->waitForIdle();
+        const std::lock_guard<std::mutex> lock(cache->mutex_);
+        const auto                        path = cache->tree()->findNode(full_keys);
+        ASSERT_EQ(path.size(), 2u);
+        EXPECT_EQ(path.back()->group_set_resources.at(full_id).getTopTier(), target);
+    };
+    demote_full(Tier::DEVICE, Tier::HOST);
+    demote_full(Tier::HOST, Tier::DISK);
+    ASSERT_NE(canonical_group->diskPool(), disk);
+    ASSERT_EQ(::truncate(canonical_group->diskPool()->filePath().c_str(), 0), 0);
+    read(kEndpoint);
+
+    // Truncation only affects the test-owned lower-tier backing file.
+    backend->limit = 1;
+    ASSERT_EQ(::truncate(disk->filePath().c_str(), 0), 0);
+    read(kSibling);
+    {
+        const std::lock_guard<std::mutex> lock(cache->mutex_);
+        const auto                        previous   = node->prefill_checkpoint;
+        auto                              incomplete = std::make_shared<PrefillDeviceCheckpoint>();
+        incomplete->endpoint                         = previous->endpoint;
+        incomplete->canonical_path                   = previous->canonical_path;
+        incomplete->key                              = previous->key;
+        incomplete->edge_tokens                      = previous->edge_tokens;
+        for (size_t i = 0; i < previous->pages.size(); ++i) {
+            if (i != disk_route)
+                incomplete->pages.push_back(previous->pages[i].retain());
+        }
+        for (const auto& [slot, page] : previous->history_pages)
+            incomplete->history_pages.emplace_back(slot, page.retain());
+        node->prefill_checkpoint = std::move(incomplete);
+    }
+    read(kSibling);
+    {
+        const std::lock_guard<std::mutex> lock(cache->mutex_);
+        const auto                        sibling = find_leaf(kSibling);
+        ASSERT_NE(sibling, endpoints.end());
+        cache->tree()->dropPrefillCheckpoint(*sibling);
+    }
+    read(kParent);
+}
+
+}  // namespace
+
+TEST_F(DSV4AllocatorTest, MixedCheckpointMediaAndRemoteArbitrationAt1300) {
+    withPreciseTierCache([](PreciseTierCase& test) { test.mixed(); });
+}
+
+TEST_F(DSV4AllocatorTest, RequiredPageCrcRetiresOnlyOld1300) {
+    withPreciseTierCache(
+        [](PreciseTierCase& t) {
+            ASSERT_NO_FATAL_FAILURE(t.seed());
+            for (bool history : {false, true}) {
+                if (history)
+                    t.demote("swa_kv", Tier::HOST);
+                const auto old = t.leaf(t.kEndpoint)->prefill_checkpoint;
+                ASSERT_NO_FATAL_FAILURE(t.corruptHostPage(history));
+                t.readDevice(t.kSibling, 12);
+                EXPECT_FALSE(t.leaf(t.kEndpoint));
+                EXPECT_FALSE(t.cache->pinPrefillCheckpoint(old));
+                t.readDevice(t.kParent, 0, t.kSibling);
+                t.publish(t.kEndpoint, 42);
+                ASSERT_TRUE(t.leaf(t.kEndpoint));
+                const auto fresh = t.leaf(t.kEndpoint)->prefill_checkpoint;
+                EXPECT_EQ(fresh->key, old->key);
+                EXPECT_NE(fresh, old);
+                t.readDevice(t.kEndpoint, 42);
+                t.publish(t.kEndpoint, 73);
+                EXPECT_EQ(t.leaf(t.kEndpoint)->prefill_checkpoint, fresh);
+                t.readDevice(t.kEndpoint, 42);
+            }
+        },
+        512);  // E=1300 needs a preceding SWA page with this window.
+}
+
+TEST_F(DSV4AllocatorTest, LateCheckpointCrcCannotRetireReplacementAt1300) {
+    withPreciseTierCache([](PreciseTierCase& t) {
+        ASSERT_NO_FATAL_FAILURE(t.seed());
+        auto& disk_io      = t.observeDisk();
+        disk_io.fail_reads = true;
+        t.readDevice(t.kSibling, 12);
+        ASSERT_EQ(t.leaf(t.kEndpoint)->checkpoint_read_error, CacheCopyError::IO_FAILED);
+        disk_io.fail_reads = false;
+        ASSERT_NO_FATAL_FAILURE(t.corruptDiskPage());
+        auto       old   = t.leaf(t.kEndpoint)->prefill_checkpoint;
+        auto       disk  = t.diskBacking()->group->diskPool();
+        const auto block = t.diskBacking()->block;
+        disk_io.block();
+        block_tree_cache_detail::ScopeRollback unblock([&] { disk_io.releaseIO(); });
+        auto                                   reader   = t.make_stream(t.kReaderEnd);
+        auto&                                  resource = reader->streamCacheResource();
+        ASSERT_TRUE(resource.initKVBlock().ok());
+        ASSERT_TRUE(disk_io.waitForIO());
+        t.publish(t.kEndpoint, 62);
+        ASSERT_NE(t.leaf(t.kEndpoint)->prefill_checkpoint, old);
+        EXPECT_EQ(t.leaf(t.kEndpoint)->prefill_checkpoint->key, old->key);
+        EXPECT_FALSE(t.cache->pinPrefillCheckpoint(old));
+        EXPECT_GT(disk->treeRefCount(block), 0u);
+        disk_io.releaseIO();
+        ASSERT_TRUE(resource.waitForAllocatorLoad().ok());
+        EXPECT_EQ(reader->reuseLength(), t.kSibling);
+        reader->reportError(ErrorCode::CANCELLED, "test read finished");
+        reader->releaseResource();
+        t.cache->transfer_dispatcher_->waitForTransfers();
+        EXPECT_GT(disk->treeRefCount(block), 0u);
+        old.reset();
+        EXPECT_FALSE(disk->isAllocated(block));
+        ASSERT_TRUE(t.leaf(t.kEndpoint));
+        EXPECT_EQ(t.leaf(t.kEndpoint)->checkpoint_read_error, CacheCopyError::NONE);
+        t.readDevice(t.kEndpoint, 62);
+    });
+}
+
+TEST_F(DSV4AllocatorTest, TruncatedCheckpointRetriesAndAcceptsRecomputed1300) {
+    withPreciseTierCache([](PreciseTierCase& t) {
+        ASSERT_NO_FATAL_FAILURE(t.seed());
+        auto&      io  = t.observeDisk();
+        const auto old = t.leaf(t.kEndpoint)->prefill_checkpoint;
+        ASSERT_EQ(::truncate(t.diskBacking()->group->diskPool()->filePath().c_str(), 0), 0);
+        for (int i = 0; i < 2; ++i) {
+            const auto before = io.read_calls.load();
+            t.readDevice(t.kSibling, 12);
+            EXPECT_GT(io.read_calls.load(), before);
+            EXPECT_EQ(io.last_read.load(), DiskBlockIOStatus::PARTIAL_FAILURE);
+            ASSERT_TRUE(t.leaf(t.kEndpoint));
+            EXPECT_EQ(t.leaf(t.kEndpoint)->prefill_checkpoint, old);
+            EXPECT_EQ(t.leaf(t.kEndpoint)->checkpoint_read_error, CacheCopyError::IO_FAILED);
+        }
+        const auto calls = io.read_calls.load();
+        t.publish(t.kEndpoint, 82);
+        ASSERT_TRUE(t.leaf(t.kEndpoint));
+        EXPECT_NE(t.leaf(t.kEndpoint)->prefill_checkpoint, old);
+        EXPECT_EQ(t.leaf(t.kEndpoint)->prefill_checkpoint->key, old->key);
+        t.readDevice(t.kEndpoint, 82);
+        EXPECT_EQ(io.read_calls.load(), calls);
+    });
+}
+
+TEST_F(DSV4AllocatorTest, FullParentPruneReleasesCheckpointKeyAt1300) {
+    withPreciseTierCache([](PreciseTierCase& t) {
+        ASSERT_NO_FATAL_FAILURE(t.seed());
+        auto&      io    = t.observeDisk();
+        auto       old   = t.leaf(t.kEndpoint)->prefill_checkpoint;
+        const auto key   = old->key;
+        const auto path  = old->canonical_path;
+        auto       disk  = t.diskBacking()->group->diskPool();
+        const auto block = t.diskBacking()->block;
+        io.block();
+        std::promise<std::shared_ptr<const PrefillDeviceCheckpoint>> done;
+        auto                                                         completion = done.get_future();
+        block_tree_cache_detail::ScopeRollback                       unblock([&] {
+            io.releaseIO();
+            t.cache->transfer_dispatcher_->waitForTransfers();
+        });
+        t.cache->restorePrefillCheckpoint(old, [&](auto restored) { done.set_value(std::move(restored)); });
+        ASSERT_TRUE(io.waitForIO());
+        t.pruneParent(path);
+        EXPECT_EQ(t.cache->tree()->pending_node_pool_.count(key), 0u);
+        EXPECT_FALSE(t.cache->pinPrefillCheckpoint(old));
+        EXPECT_GT(disk->treeRefCount(block), 0u);
+        io.releaseIO();
+        EXPECT_FALSE(completion.get());
+        t.cache->transfer_dispatcher_->waitForTransfers();
+        old.reset();
+        EXPECT_FALSE(disk->isAllocated(block));
+        t.readDevice(0);
+        t.publish(t.kEndpoint, 92);
+        ASSERT_TRUE(t.leaf(t.kEndpoint));
+        EXPECT_EQ(t.leaf(t.kEndpoint)->prefill_checkpoint->key, key);
+        EXPECT_FALSE(t.leaf(t.kSibling));
+        t.readDevice(t.kEndpoint, 92);
+    });
+}
+
+TEST_F(DSV4AllocatorTest, LateCheckpointDemotionLeavesRebuilt1300OnDevice) {
+    withPreciseTierCache([](PreciseTierCase& t) {
+        ASSERT_NO_FATAL_FAILURE(t.seed());
+        auto*                                              node   = t.leaf(t.kEndpoint);
+        const auto                                         path   = node->prefill_checkpoint->canonical_path;
+        const auto                                         key    = node->cache_key;
+        const std::weak_ptr<const PrefillDeviceCheckpoint> old    = node->prefill_checkpoint;
+        const auto&                                        routes = t.cache->prefillCheckpointGroups();
+        const auto                                         it     = std::find_if(
+            routes.begin(), routes.end(), [](const auto& group) { return group->groupTags().front() == "swa_kv"; });
+        ASSERT_NE(it, routes.end());
+        auto       disk = (*it)->diskPool();
+        const auto used = disk->usedBlocksNum();
+        auto       gate = std::make_unique<BlockingCheckpointDiskIO>(std::move(disk->io_));
+        auto&      io   = *gate;
+        disk->io_       = std::move(gate);
+        io.block(true);
+        block_tree_cache_detail::ScopeRollback release([&] {
+            io.releaseIO();
+            t.cache->task_pool_->waitForIdle();
+            t.cache->transfer_dispatcher_->waitForTransfers();
+        });
+        {
+            const std::lock_guard<std::mutex> lock(t.cache->mutex_);
+            ASSERT_TRUE(t.cache->demotePrefillCheckpointGroupLocked(node, it - routes.begin(), Tier::DISK));
+        }
+        ASSERT_TRUE(io.waitForIO());
+        t.pruneParent(path);
+        EXPECT_FALSE(old.expired());
+        t.publish(t.kEndpoint, 97);
+        ASSERT_TRUE(t.leaf(t.kEndpoint));
+        EXPECT_EQ(t.leaf(t.kEndpoint)->cache_key, key);
+        io.releaseIO();
+        t.cache->task_pool_->waitForIdle();
+        t.cache->transfer_dispatcher_->waitForTransfers();
+        EXPECT_TRUE(old.expired());
+        EXPECT_EQ(disk->usedBlocksNum(), used);
+        t.readDevice(t.kEndpoint, 97);
+    });
 }
 
 TEST_F(DSV4AllocatorTest, ExactDeviceCheckpointOwnsEveryGroupUntilReclaimed) {

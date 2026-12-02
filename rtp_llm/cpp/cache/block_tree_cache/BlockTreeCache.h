@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -142,7 +143,8 @@ public:
                    std::shared_ptr<StorageBackend>                storage_backend,
                    std::unique_ptr<BlockTransferDispatcher>       transfer_dispatcher,
                    std::unique_ptr<BlockTreeTaskPool>             task_pool,
-                   std::shared_ptr<BlockTreeCacheMetricsReporter> metrics_reporter);
+                   std::shared_ptr<BlockTreeCacheMetricsReporter> metrics_reporter,
+                   std::vector<GroupSetPtr>                       checkpoint_groups = {});
 
     ~BlockTreeCache();
     bool init();
@@ -158,7 +160,9 @@ public:
                                                 const std::vector<int>&                          tokens,
                                                 size_t                                           stride,
                                                 const std::vector<std::string>&                  required_tags,
-                                                const std::function<bool(size_t, CacheKeyType)>& eligible);
+                                                const std::function<bool(size_t, CacheKeyType)>& eligible,
+                                                bool                                             allow_pending_parent = false,
+                                                bool                                             device_only = false);
     PrefixMatchProbe     probePrefix(const CacheKeysType&             canonical_keys,
                                      const std::vector<int>&          request_tokens,
                                      size_t                           canonical_stride,
@@ -181,6 +185,8 @@ public:
     std::shared_ptr<const PrefillDeviceCheckpoint>
     pinPrefillCheckpoint(const std::weak_ptr<const PrefillDeviceCheckpoint>& candidate) const;
 
+    void restorePrefillCheckpoint(std::shared_ptr<const PrefillDeviceCheckpoint>                      source,
+                                  std::function<void(std::shared_ptr<const PrefillDeviceCheckpoint>)> done);
     bool publishPrefillCheckpoint(std::shared_ptr<PrefillDeviceCheckpoint> checkpoint,
                                   const std::vector<std::string>&          required_tags);
     int evictForGroup(std::string_view group_tag, size_t num_blocks);
@@ -213,6 +219,9 @@ public:
     const std::vector<GroupSetPtr>& groupSets() const {
         return tree_->groupSets();
     }
+    const std::vector<GroupSetPtr>& prefillCheckpointGroups() const {
+        return checkpoint_groups_;
+    }
     std::shared_ptr<StorageBackend> storageBackend() const {
         return storage_backend_;
     }
@@ -240,11 +249,16 @@ public:
 
 private:
     void checkWatermark();
+    void scheduleCheckpointDemotionsLocked(Tier tier);
+    bool demotePrefillCheckpointGroupLocked(TreeNode* node, size_t route_index, Tier target);
     // Caller holds mutex_.
     void onWorkflowSettledLocked(bool check_watermark);
 
     BlockTreeCacheConfig                           config_;
     std::unique_ptr<BlockTree>                     tree_;
+    std::vector<GroupSetPtr>                       checkpoint_groups_;
+    bool                                           checkpoint_demotion_pending_{false};
+    std::map<std::pair<size_t, Tier>, bool>        checkpoint_watermarks_;
     std::shared_ptr<StorageBackend>                storage_backend_;
     std::unique_ptr<BlockTransferDispatcher>       transfer_dispatcher_;
     std::unique_ptr<BlockTreeTaskPool>             task_pool_;

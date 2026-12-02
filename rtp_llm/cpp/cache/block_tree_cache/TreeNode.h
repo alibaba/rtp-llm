@@ -11,10 +11,31 @@
 
 namespace rtp_llm {
 
-// A complete device-only checkpoint owns one private page for each model group.
-// The canonical loader and tier mover consume group_set_resources exclusively.
+class GroupSet;
+enum class CacheCopyError : uint8_t;
+
+// Snapshots are immutable once published. Readers pin the old snapshot while
+// a group migrates, so an in-flight read can outlive a change of serving tier.
 struct PrefillDeviceCheckpoint {
+    struct Backing {
+        Backing(std::shared_ptr<GroupSet> group, Tier medium);
+        ~Backing();
+        Backing(const Backing&) = delete;
+        std::shared_ptr<GroupSet> group;
+        Tier                      medium;
+        BlockIdxType              block;
+    };
     struct Page {
+        Page(std::string tag, std::shared_ptr<Backing> backing);
+        Tier tier() const {
+            return backing ? backing->medium : Tier::DEVICE;
+        }
+        bool available() const {
+            return in_tree && (backing ? !isNullBlockIdx(backing->block) : pool && !isNullBlockIdx(id));
+        }
+        Page                     retain() const;
+        std::shared_ptr<Backing> backing;
+        Tier                     source_tier{Tier::DEVICE};
         Page(std::string tag, BlockIdxType id, std::shared_ptr<DeviceBlockPool> pool);
         Page(const Page&)     = delete;
         Page(Page&&) noexcept = default;
@@ -46,6 +67,7 @@ struct TreeNode {
     std::shared_ptr<const PrefillDeviceCheckpoint> prefill_checkpoint;
     size_t                                      non_owner_transfer_ref_count{0};
     bool                                        is_resident{false};  // Must never change from true to false.
+    CacheCopyError                                 checkpoint_read_error{};  // Protected by the tree mutex.
 };
 
 }  // namespace rtp_llm

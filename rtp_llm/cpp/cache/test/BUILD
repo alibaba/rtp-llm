@@ -416,6 +416,7 @@ cc_test(
     deps = test_deps + [
         ":block_pool_test_helper",
         ":block_tree_cache_allocator_test_helper",
+        "//rtp_llm/cpp/normal_engine/test:mock_engine",
         "//rtp_llm/cpp/normal_engine",
         "//rtp_llm/cpp/engine_base/schedulers",
         "//rtp_llm/cpp/cache:kv_cache_transfer_planner",
