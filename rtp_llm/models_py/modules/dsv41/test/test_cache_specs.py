@@ -274,13 +274,83 @@ class CacheSpecsTest(unittest.TestCase):
         ):
             config.kv_cache_spec_descs = []
             SPECS.configure_v41_kv_cache(config)
-        self.assertNotIn(config.cache_key_hash_seed, seeds)
+        self.assertEqual(config.cache_key_hash_seed, seeds[1])
         self.assertEqual(
             [d.tag for d in config.kv_cache_spec_descs[0]],
-            ["swa_kv", "csa_kv", "indexer_kv_c2", "csa_state"],
+            ["decoder_swa_kv", "csa_kv", "indexer_kv_c2", "csa_state"],
         )
         self.assertEqual(config.kv_cache_spec_descs[0][2].entry_elems, 132)
         self.assertEqual(config.kv_cache_spec_descs[0][2].compression_ratio, 2)
+
+    def test_sm90_prefill_and_cpu_frontend_share_cache_key_hash_seed(self):
+        bounded = ModuleType("rtp_llm.models_py.modules.dsv41.bounded_replay")
+        layout = ModuleType("rtp_llm.models_py.modules.dsv41.kv_cache_layout")
+        device_modules = _mock_device_modules()
+
+        def _make_cfg():
+            return SimpleNamespace(
+                attn_config=SimpleNamespace(
+                    tokens_per_block=128,
+                    kernel_tokens_per_block=128,
+                    layer_compress_ratios=[2],
+                    v41_kv_source_layer_ids=[0],
+                    size_per_head=512,
+                    sliding_window=128,
+                ),
+                kv_cache_spec_descs=[],
+                is_mtp=False,
+                gen_num_per_cycle=5,
+                num_layers=1,
+                hybrid_attention_config=SimpleNamespace(),
+            )
+
+        expected = {
+            (False, "0"): 0x4453563431494631,
+            (False, "1"): 0x4453563431494632,
+            (True, "0"): 0x4453563431494431,
+            (True, "1"): 0x4453563431494432,
+        }
+        for (bounded_flag, compact_env), exp_seed in expected.items():
+            bounded.enabled = lambda bf=bounded_flag: bf
+            with self.subTest(bounded=bounded_flag, compact_env=compact_env):
+                cpu_cfg = _make_cfg()
+                layout.use_v4_kv_cache = lambda: False
+                with patch.dict(
+                    sys.modules,
+                    {bounded.__name__: bounded, layout.__name__: layout, **device_modules},
+                ), patch.object(
+                    device_modules["rtp_llm.device.device_type"], "is_sm90", return_value=False
+                ), patch.dict(
+                    os.environ, {"DSV41_COMPACT_INDEXER_KV": compact_env}, clear=True
+                ):
+                    SPECS.configure_v41_kv_cache(cpu_cfg)
+
+                sm90_cfg = _make_cfg()
+                layout.use_v4_kv_cache = lambda: True
+                with patch.dict(
+                    sys.modules,
+                    {bounded.__name__: bounded, layout.__name__: layout, **device_modules},
+                ), patch.object(
+                    device_modules["rtp_llm.device.device_type"], "is_sm90", return_value=True
+                ), patch.dict(
+                    os.environ, {"DSV41_COMPACT_INDEXER_KV": compact_env}, clear=True
+                ):
+                    SPECS.configure_v41_kv_cache(sm90_cfg)
+
+                self.assertEqual(cpu_cfg.cache_key_hash_seed, exp_seed)
+                self.assertEqual(sm90_cfg.cache_key_hash_seed, cpu_cfg.cache_key_hash_seed)
+                self.assertEqual(sm90_cfg.kv_cache_spec_descs[0][1].entry_elems, 584)
+                self.assertEqual(sm90_cfg.kv_cache_spec_descs[0][1].block_stride_bytes_alignment, 576)
+                self.assertEqual(sm90_cfg.kv_cache_spec_descs[0][2].tag, "indexer_kv_c2")
+                self.assertEqual(sm90_cfg.kv_cache_spec_descs[0][2].entry_elems, 132)
+                self.assertEqual(sm90_cfg.kv_cache_spec_descs[0][2].compression_ratio, 2)
+                self.assertEqual(cpu_cfg.kv_cache_spec_descs[0][1].entry_elems, 288)
+                self.assertEqual(cpu_cfg.kv_cache_spec_descs[0][1].block_stride_bytes_alignment, 4608)
+                self.assertEqual(
+                    cpu_cfg.kv_cache_spec_descs[0][2].tag,
+                    "indexer_kv_c2" if compact_env == "1" else "indexer_kv",
+                )
+                self.assertEqual(cpu_cfg.kv_cache_spec_descs[0][2].entry_elems, 68)
 
     def test_fp8_primary_indexer_block_budget_has_no_fp4_mirror(self):
         ratios = [0, 0, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 1]

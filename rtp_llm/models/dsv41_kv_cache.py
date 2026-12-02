@@ -127,9 +127,8 @@ def configure_v41_kv_cache(model_config, kv_cache_config=None):
     v4_layout = use_v4_kv_cache()
     indexer_mode = sm90_indexer_mode()
     draft = bool(model_config.is_mtp)
-    compact_indexer = indexer_mode == "fp8_dg" or os.environ.get(
-        "DSV41_COMPACT_INDEXER_KV", "1"
-    ) == "1"
+    compact_indexer_env = os.environ.get("DSV41_COMPACT_INDEXER_KV", "1") == "1"
+    compact_indexer = indexer_mode == "fp8_dg" or compact_indexer_env
     model_config.hybrid_attention_config.hybrid_attention_types = [
         HybridAttentionType.NONE
     ] * model_config.num_layers
@@ -179,10 +178,10 @@ def configure_v41_kv_cache(model_config, kv_cache_config=None):
     )
     # Token-interleaved FlashMLA bytes must never alias the old planar format.
     # L20 moved between SWA pools; keep the new bounded layout isolated.
+    # Keep the seed independent of GPU-only probes (v4_layout, sm90_indexer_mode)
+    # so CPU-only frontends compute the exact same routing hash keys as SM90 workers.
     model_config.cache_key_hash_seed = (
         (0x4453563431494432 if bounded else 0x4453563431494632)
-        if compact_indexer
+        if compact_indexer_env
         else (0x4453563431494431 if bounded else 0x4453563431494631)
-    ) ^ (0x5634000000000000 if v4_layout else 0) ^ (
-        0x4638444700000000 if indexer_mode == "fp8_dg" else 0
     )
