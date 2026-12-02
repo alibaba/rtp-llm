@@ -44,6 +44,7 @@ from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 
 from btc_vllm.cache_integration import BtcCacheBlocks, BtcCacheIntegration
+from btc_vllm.metrics import BtcMetricStats
 from btc_vllm.torchtpu.rank_transfers import RankResult
 
 if TYPE_CHECKING:
@@ -101,6 +102,8 @@ class BtcScheduler:
         self._finished: set[str] = set()
         self._failed: set[str] = set()
         self.early_receipts: ReceiptReceiver | None = None
+        self._metrics = BtcMetricStats()
+        self._planned_reuse: dict[int, int] = {}
 
     @property
     def native(self) -> Cache:
@@ -255,6 +258,18 @@ class BtcScheduler:
         return (self._holds.get(slot) == page and slot not in protected
                 and slot not in self.pool._reuse_watchers and self.pool.blocks[slot].ref_cnt == 1)
 
+    def take_metrics(self) -> BtcMetricStats:
+        stats, self._metrics = self._metrics, BtcMetricStats()
+        if self._native is not None:
+            read = getattr(self._native, "take_metrics", None)
+            if read is not None:
+                for name, kind, value, counter in read():
+                    (stats.add if counter else stats.gauge)(name, kind, value)
+            stats.gauge("pool_slots", "device", self.pool.num_gpu_blocks - 1)
+            stats.gauge("pool_free_slots", "device", self.pool.get_num_free_blocks())
+            stats.gauge("pending_admissions", "", len(self._admissions))
+        return stats
+
     def balance_device(self, protected: set[int]) -> None:
         total = self.pool.num_gpu_blocks - 1  # The null block never joins the free queue.
         free = self.pool.get_num_free_blocks()
@@ -320,6 +335,11 @@ class BtcScheduler:
         self, request: Request, admission: _Admission, plan: Plan, *, report: bool = True,
     ) -> BtcCacheBlocks:
         blocks = self._project_admission(request, plan, report=report)
+        if report:
+            self._metrics.add("admissions", "match" if plan.recoverable_tokens else "miss", 1)
+            self._metrics.add("matched_tokens", "device", plan.ready_tokens)
+            self._metrics.add("matched_tokens", "host", plan.host_tokens - plan.ready_tokens)
+            self._metrics.add("matched_tokens", "remote", plan.recoverable_tokens - plan.host_tokens)
         pages = plan.pages
         if plan.split_load:
             pages = (*pages, *plan.host_pages, *plan.ready_pages)
@@ -341,7 +361,9 @@ class BtcScheduler:
         plan.close()
         admission.plan = local
         try:
-            return self._set_projection(request, admission, local, report=False)
+            blocks = self._set_projection(request, admission, local, report=False)
+            self._metrics.add("admissions", "local_fallback", 1)
+            return blocks
         except BaseException:
             self.abandon_admission(request.request_id, local)
             raise
@@ -427,7 +449,9 @@ class BtcScheduler:
             for binding in bindings:
                 self._load_keys[binding.pages[0].hold] = admission.keys
         if status is Status.WAITING:
-            self._deferred.add(self._requests[rid])
+            request_id = self._requests[rid]
+            self._deferred.add(request_id)
+            self._planned_reuse[request_id] = plan.recoverable_tokens
         del self._admissions[rid]
         plan.close()
         return True
@@ -461,10 +485,15 @@ class BtcScheduler:
             if rid is None:
                 continue
             if event.kind is EventKind.READY:
+                planned = self._planned_reuse.pop(event.request, event.tokens)
+                if event.tokens < planned:
+                    self._metrics.add("admissions", "load_fallback", 1)
                 if self.cache.note_ready(rid, event.tokens) and event.tokens == 0:
                     self._bypass.add(rid)
                 self._finished.add(rid)
             elif event.kind is EventKind.RECOMPUTE:
+                self._planned_reuse.pop(event.request, None)
+                self._metrics.add("admissions", "recompute", 1)
                 self.cache.abort_split(rid)
                 self._bypass.add(rid)
                 self._failed.add(rid)
@@ -578,6 +607,7 @@ class BtcScheduler:
         if key is not None:
             del self._request_names[key]
             self._deferred.discard(key)
+            self._planned_reuse.pop(key, None)
             self.native.cancel(key)
 
     def abandon_admission(self, rid: str, plan: Plan | None = None) -> None:

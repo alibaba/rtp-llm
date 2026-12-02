@@ -158,6 +158,10 @@ class ShardedBtcWorker:
         assert self._jobs is not None
         return self._jobs.finished_result(job)
 
+    def take_dma_bytes(self) -> tuple[int, int]:
+        assert self._jobs is not None
+        return self._jobs.take_dma_bytes()
+
     def transfer_stats(self) -> tuple[int, int, int]:
         assert self._jobs is not None
         return self._jobs.stats()

@@ -68,6 +68,16 @@ class DriverTest(unittest.TestCase):
         storage.buffers_released(operation.instance, operation.operation)
         self.assertTrue(aborted.wait(5))
         self.assertEqual(cache.wait_storage_idle(), btc.Status.OK)
+        metrics = {(name, kind): value for name, kind, value, _ in cache.take_metrics()}
+        self.assertEqual(metrics["pool_slots", "host"], 6)
+        self.assertEqual(metrics["transfer_pages", "device_to_host"], 6)
+        self.assertEqual(metrics["storage_operations", "prepare_write"], 1)
+        self.assertEqual(metrics["storage_failures", "prepare_write"], 1)
+        self.assertEqual(metrics["storage_unsafe_replies", ""], 1)
+        second = {(name, kind): value for name, kind, value, _ in cache.take_metrics()}
+        self.assertEqual(second["pool_slots", "host"], 6)
+        self.assertNotIn(("storage_operations", "prepare_write"), second)
+        self.assertEqual(second["storage_unsafe_replies", ""], 0)
         self.assertEqual(cache.close(), btc.Status.OK)
         self.assertEqual(calls, [0, "released"])
 

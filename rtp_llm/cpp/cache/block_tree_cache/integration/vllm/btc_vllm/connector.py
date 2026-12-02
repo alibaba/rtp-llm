@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from btc_vllm.kvcm import configured_kvcm
+from btc_vllm.metrics import BtcMetricStats, BtcPromMetrics
 from btc_vllm.torchtpu.rank_transfers import RankResult
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -85,6 +86,7 @@ class BtcTpuConnector(KVConnectorBase_V1, SupportsHMA):
         if type(early) is not bool:
             raise ValueError("btc_early_device_evict_receipts must be a boolean")
         self._kvcm = configured_kvcm(self._kv_transfer_config.kv_connector_extra_config)
+        self._dma_metrics = (0, 0, 0)
         self._init_btc(vllm_config, role, kv_cache_config)
         if early:
             from btc_vllm.torchtpu.eviction_receipts import ReceiptPublisher, ReceiptReceiver
@@ -147,6 +149,28 @@ class BtcTpuConnector(KVConnectorBase_V1, SupportsHMA):
 
     def publish_computed_gpu_blocks(self, request, num_committed_tokens):
         self.scheduler.publish(request, num_committed_tokens)
+
+    @classmethod
+    def build_kv_connector_stats(cls, data=None):
+        return BtcMetricStats(data=data or {})
+
+    @classmethod
+    def build_prom_metrics(cls, vllm_config, metric_types, labelnames, per_engine_labelvalues):
+        return BtcPromMetrics(vllm_config, metric_types, labelnames, per_engine_labelvalues)
+
+    def get_kv_connector_stats(self):
+        if self.role is KVConnectorRole.SCHEDULER:
+            return self.scheduler.take_metrics()
+        stats = BtcMetricStats()
+        for kind, value in zip(("device_to_host", "host_to_device"), self.worker.take_dma_bytes(), strict=True):
+            if value:
+                stats.add("worker_dma_bytes", kind, value)
+        current = self.worker.transfer_stats()
+        for kind, value, previous in zip(("jobs", "batches", "failed_batches"), current, self._dma_metrics, strict=True):
+            if value != previous:
+                stats.add("worker_dma", kind, value - previous if value >= previous else value)
+        self._dma_metrics = current
+        return stats if not stats.is_empty() else None
 
     def build_connector_meta(self, scheduler_output):
         return BtcTpuMetadata(self.scheduler.dispatch(scheduler_output))

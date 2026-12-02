@@ -344,6 +344,13 @@ class _HostRegion(_c.Structure):
     _fields_ = [("memory", _Buffer), ("stride_bytes", _Size), ("payload_bytes", _Size)]
 
 
+class _Metric(_c.Structure):
+    _fields_ = [("name", _c.c_char_p), ("kind", _c.c_char_p), ("value", _U64), ("counter", _U32)]
+
+
+_MetricsReader = _c.CFUNCTYPE(None, _Ptr, _P(_Metric), _Size)
+
+
 def _load_library(path, *, with_host_region=False, with_storage=False):
     if path is None:
         path = os.environ.get("BLOCK_TREE_CACHE_LIBRARY")
@@ -394,6 +401,8 @@ def _load_library(path, *, with_host_region=False, with_storage=False):
         "close": (_U32, [_Ptr]),
         "execute_disk": (_U32, [_Ptr, _Operation, _P(_Buffer), _Size]),
     }
+    if hasattr(lib, "btc_read_metrics_v1"):
+        signatures["read_metrics_v1"] = (_U32, [_Ptr, _MetricsReader, _Ptr])
     if with_storage:
         signatures["open_with_storage_v1"] = (_U32, [_P(_Config), _P(StorageDriverV1), _P(_Ptr)])
         signatures["storage_buffers_released"] = (_U32, [_Ptr, _Operation])
@@ -630,6 +639,21 @@ class Cache:
     def reclaim(self, pool, pressure, eligible):
         native = _pages(eligible)
         return self._check(self._lib.btc_reclaim(self._live(), pool, pressure, native, len(native)))
+
+    def take_metrics(self):
+        read = getattr(self._lib, "btc_read_metrics_v1", None)
+        if read is None:
+            return ()
+        values = []
+
+        @_MetricsReader
+        def receive(_, samples, size):
+            for i in range(size):
+                sample = samples[i]
+                values.append((sample.name.decode(), sample.kind.decode(), sample.value, bool(sample.counter)))
+
+        self._check(read(self._live(), receive, None))
+        return tuple(values)
 
     def host_capacity(self, group):
         """Total and immediately allocatable slots in this group's physical Host pool."""

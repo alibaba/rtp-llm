@@ -53,6 +53,7 @@ BTC_NATIVE_HEADERS = [
     "BlockTree.h",
     "BlockTreeCache.h",
     "BlockTreeCacheCInternal.h",
+    "BlockTreeCacheCMetrics.h",
     "BlockTreeCacheCOverlap.h",
     "BlockTreeCacheCStatus.h",
     "BlockTreeCacheConfig.h",

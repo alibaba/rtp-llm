@@ -35,6 +35,8 @@ void receive(void* sink, btc_result result, uint32_t safe, const btc_remote_obje
 }
 
 struct DriverPublication {
+    explicit DriverPublication(CacheMetricsSnapshot& observer): metrics(observer) {}
+    CacheMetricsSnapshot& metrics;
     btc_storage_publication_v1 value{};
     bool                       attempted = false;
     ~DriverPublication() {
@@ -50,7 +52,10 @@ struct DriverPublication {
             return;
         }
         attempted   = true;
+        const auto begin = CacheMetricsSnapshot::nowUs();
         auto status = value.finish(value.context, publish);
+        if (publish)
+            metrics.recordStorage(CacheMetricsSnapshot::StoragePhase::PUBLISH, begin, status == BTC_SUCCESS, 0);
         if (publish && status != BTC_SUCCESS)
             throw StorageOperationBufferSafeFailure("KVCM could not confirm the written replica");
     }
@@ -117,10 +122,18 @@ private:
                             views.data(),
                             views.size()};
         DriverReply    reply;
+        const auto begin = CacheMetricsSnapshot::nowUs();
         if (publication)
             driver_.prepare_write(driver_.context, &work, receive, &reply, &publication->value);
         else
             driver_.execute(driver_.context, &work, receive, &reply);
+        const bool lookup = kind == BTC_WORK_REMOTE_QUERY;
+        const bool safe = lookup || reply.safe;
+        const auto phase = lookup ? CacheMetricsSnapshot::StoragePhase::LOOKUP :
+                           publication ? CacheMetricsSnapshot::StoragePhase::PREPARE_WRITE :
+                                         CacheMetricsSnapshot::StoragePhase::READ;
+        cache_.metrics->recordStorage(phase, begin, reply.received && !reply.error && reply.result == BTC_SUCCESS && safe,
+                                      views.size(), safe);
         return reply;
     }
 
@@ -217,7 +230,7 @@ private:
         return true;
     }
     bool submitWrite(const StorageRequest& request, WriteReady done, WritePinFilter) override {
-        auto publication = std::make_shared<DriverPublication>();
+        auto publication = std::make_shared<DriverPublication>(*cache_.metrics);
         payload(
             request,
             BTC_WORK_HOST_TO_REMOTE,

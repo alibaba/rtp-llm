@@ -286,7 +286,8 @@ btc_cache::btc_cache(const btc_config& config, const btc_host_region* host_regio
     device(std::make_shared<ExternalPagePool>()),
     transfers(std::make_shared<PolledTransfer>(instance, routes(config))),
     remote_to_host(driver || transfers->supports(BTC_WORK_REMOTE_TO_HOST)),
-    requests(makeRequests()) {
+    requests(makeRequests()),
+    metrics(std::make_shared<CacheMetricsSnapshot>()) {
     if (!key_tokens || name_space.empty() || !config.group_count
         || !config.groups || config.tiered_eviction > 1 || config.release_local_pages > 1
         || config.external_disk_io > 1) {
@@ -416,7 +417,7 @@ btc_cache::btc_cache(const btc_config& config, const btc_host_region* host_regio
                                               storage,
                                               std::move(dispatcher),
                                               std::move(workers),
-                                              std::make_shared<CacheObserver>(), std::move(reclaimer));
+                                              metrics, std::move(reclaimer));
     if (!native->init())
         throw std::runtime_error("Failed to start native BlockTreeCache");
 }
@@ -562,6 +563,84 @@ btc_status btc_host_capacity(btc_cache* handle, uint32_t group, size_t* total, s
             throw std::invalid_argument("Expected a Host pool and two capacity outputs");
         *total = pool->totalBlocksNum();
         *free_slots = pool->freeBlocksNum();
+        return BTC_OK;
+    });
+}
+btc_status btc_read_metrics_v1(btc_cache* c, btc_metrics_reader_v1 reader, void* opaque) {
+    return locked(c, [&](btc_cache& cache) {
+        if (!reader)
+            throw std::invalid_argument("A metrics reader is required");
+        std::vector<btc_metric_v1> points;
+        std::deque<std::string> labels;
+        points.reserve(144);
+        const auto emit = [&](const char* name, const char* kind, uint64_t value, bool counter = false) {
+            points.push_back({name, kind, value, counter});
+        };
+        const auto label = [&](std::string value) {
+            labels.push_back(std::move(value));
+            return labels.back().c_str();
+        };
+        size_t host_total = 0, host_free = 0, disk_total = 0, disk_free = 0;
+        std::set<const IBlockPool*> counted;
+        for (const auto& group : cache.groups) {
+            const auto& pools = group.set->pools();
+            if (pools.host && counted.insert(pools.host.get()).second) {
+                host_total += pools.host->totalBlocksNum();
+                host_free += pools.host->freeBlocksNum();
+            }
+            if (pools.disk && counted.insert(pools.disk.get()).second) {
+                disk_total += pools.disk->totalBlocksNum();
+                disk_free += pools.disk->freeBlocksNum();
+            }
+        }
+        emit("pool_slots", "host", host_total);
+        emit("pool_free_slots", "host", host_free);
+        emit("pool_slots", "disk", disk_total);
+        emit("pool_free_slots", "disk", disk_free);
+        emit("pending_work", "", cache.pendingWork());
+        const auto queues = cache.task_pool->queueSizes();
+        emit("queue_depth", "load", queues.load);
+        emit("queue_depth", "background", queues.background);
+        emit("queue_depth", "completion", queues.completion);
+        emit("queue_depth", "transfer_pending", cache.transfers->size());
+        if (cache.storage)
+            emit("queue_depth", "storage_pending", cache.storage->pendingOperations());
+        emit("tree_nodes", "", cache.native->getStats().tree_node_count);
+        const auto counters = cache.metrics->take();
+        constexpr std::array<const char*, 4> tiers{"device", "host", "disk", "remote"};
+        constexpr std::array<const char*, 4> storage_phases{"lookup", "read", "prepare_write", "publish"};
+        for (size_t i = 0; i < counters.transfers.size(); ++i) {
+            const auto& batch = counters.transfers[i];
+            if (!batch.attempts)
+                continue;
+            const char* route = label(std::string(tiers[i / 4]) + "_to_" + tiers[i % 4]);
+            emit("transfer_batches", route, batch.attempts, true);
+            emit("transfer_failures", route, batch.failures, true);
+            emit("transfer_pages", route, batch.pages, true);
+            if (batch.bytes)
+                emit("transfer_bytes", route, batch.bytes, true);
+            emit("transfer_duration", route, batch.microseconds, true);
+        }
+        for (size_t i = 0; i < counters.storage.size(); ++i) {
+            const auto& batch = counters.storage[i];
+            if (!batch.attempts)
+                continue;
+            emit("storage_operations", storage_phases[i], batch.attempts, true);
+            emit("storage_failures", storage_phases[i], batch.failures, true);
+            emit("storage_pages", storage_phases[i], batch.pages, true);
+            emit("storage_duration", storage_phases[i], batch.microseconds, true);
+        }
+        for (size_t i = 0; i < counters.eviction_triggers.size(); ++i) {
+            if (const auto count = counters.eviction_triggers[i]) {
+                const char* kind = label(std::string(tiers[i / 2]) + (i % 2 ? "_force_drop" : "_watermark"));
+                emit("eviction_triggers", kind, count, true);
+            }
+        }
+        emit("load_joins", "", counters.load_joins, true);
+        emit("load_join_wait", "", counters.load_join_wait_us, true);
+        emit("insert_hard_stops", "", counters.insert_hard_stops, true);
+        emit("storage_unsafe_replies", "", counters.unsafe_storage_replies, true);
+        reader(opaque, points.data(), points.size());
         return BTC_OK;
     });
 }

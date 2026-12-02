@@ -258,7 +258,7 @@ def test_pending_admission_polls_until_claim_and_reuses_selected_pages():
     hold = scheduler._holds[1] = Page(0, 1, 5, 5)
     native = scheduler.native
     plan = SimpleNamespace(
-        ready_tokens=8, recoverable_tokens=16, split_load=False, close=Mock(),
+        ready_tokens=8, host_tokens=16, recoverable_tokens=16, split_load=False, close=Mock(),
         pages=(SimpleNamespace(position=Position(0, 8), state=PageState.READY, pages=(hold,)),
                SimpleNamespace(position=Position(0, 16), state=PageState.LOAD, pages=())),
     )
@@ -323,7 +323,7 @@ def test_binding_a_local_admission_does_not_cancel_the_native_request(has_remote
     if not has_remote:
         scheduler._remote = None
     native = scheduler.native
-    plan = SimpleNamespace(ready_tokens=0, recoverable_tokens=0, pages=(), split_load=False, close=Mock())
+    plan = SimpleNamespace(ready_tokens=0, host_tokens=0, recoverable_tokens=0, pages=(), split_load=False, close=Mock())
     native.match.return_value = plan
     native.bind.return_value = Status.OK
     request = SimpleNamespace(

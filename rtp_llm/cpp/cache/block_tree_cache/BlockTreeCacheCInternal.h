@@ -1,5 +1,6 @@
 #pragma once
 
+#include "BlockTreeCacheCMetrics.h"
 #include "BlockTreeCacheCStatus.h"
 #include "BlockTreeCache.h"
 #include "BlockTreeTaskPool.h"
@@ -83,6 +84,7 @@ struct btc_cache {
     std::shared_ptr<rtp_llm::PolledTransfer>      transfers;
     const bool                                    remote_to_host;
     std::shared_ptr<rtp_llm::c_api::RequestTable> requests;
+    std::shared_ptr<rtp_llm::c_api::CacheMetricsSnapshot> metrics;
     std::shared_ptr<rtp_llm::StorageBackend>      storage;
     std::unique_ptr<rtp_llm::DiskFiles>           disk_files;
     std::mutex                                    event_mutex;
