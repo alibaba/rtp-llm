@@ -725,7 +725,13 @@ class MegaMoeLoadRecipeTest(unittest.TestCase):
                 )
 
         for offline in (False, True):
-            for strategy in ("mega_moe", "mega_moe_fp8", "auto"):
+            for strategy in (
+                "mega_moe",
+                "mega_moe_fp8",
+                "auto",
+                "batch_invariant_mxfp4",
+                "batch_invariant_mxfp4_pure_dp",
+            ):
                 with self.subTest(offline=offline, strategy=strategy):
                     configs = make_minimal_configs()
                     configs[0].model_type = "glm_5"
@@ -747,6 +753,48 @@ class MegaMoeLoadRecipeTest(unittest.TestCase):
                         )
                     )
                     self.assertIsInstance(result, expected)
+
+    def test_batch_invariant_fp4_requires_enabled_mode_and_offline_experts(self):
+        configs = make_minimal_configs()
+        configs[0].model_type = "glm_5"
+        for enabled in (False, True):
+            configs[2].batch_invariant = enabled
+            deploy = MinimalLmHeadDeployWeightInfo(configs, [])
+            deploy.moe_strategy = "batch_invariant_mxfp4"
+            with self.subTest(enabled=enabled), patch(
+                "rtp_llm.model_loader.offline_modelopt_fp4_quant_weight.is_offline_mega_moe_fp4_ckpt",
+                return_value=False,
+            ) as detect:
+                if enabled:
+                    with self.assertRaisesRegex(ValueError, "requires offline FP4"):
+                        deploy.get_weight_info()
+                    detect.assert_called_once()
+                else:
+                    deploy.get_weight_info()
+                    detect.assert_not_called()
+
+            weight = MoeAtomicWeight(
+                W.moe_w1,
+                [CkptWeightInfo("layers.{i}.experts.{expert_id}.weight")],
+                data_type=torch.bfloat16,
+            )
+            with (
+                self.subTest(enabled=enabled, checkpoint="offline_fp4"),
+                patch.object(
+                    deploy,
+                    "_get_weight_info",
+                    return_value=ModelWeightInfo([], [[weight]]),
+                ),
+                patch(
+                    "rtp_llm.model_loader.offline_modelopt_fp4_quant_weight.is_offline_mega_moe_fp4_ckpt",
+                    return_value=True,
+                ),
+            ):
+                loaded = deploy.get_weight_info().layer_weights[0][0]
+                if enabled:
+                    self.assertIsInstance(loaded, OfflineMegaMoeFp4MoeWeight)
+                else:
+                    self.assertIs(loaded, weight)
 
 
 class GetWeightInfoOutputVocabPipelineTest(unittest.TestCase):

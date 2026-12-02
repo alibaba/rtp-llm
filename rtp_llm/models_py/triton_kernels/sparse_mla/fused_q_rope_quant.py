@@ -393,6 +393,8 @@ def fused_qk_rope_quant(
     rope_head_dim: int,
     is_neox_style: bool = True,
     scale_fmt: str = "ue8m0",
+    *,
+    batch_invariant: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused QK: K(RoPE+Hadamard→bf16) + Q(RoPE+Hadamard+FP8) in one kernel.
 
@@ -406,6 +408,7 @@ def fused_qk_rope_quant(
         rope_head_dim: Total rotation dimension (first dims affected by RoPE)
         is_neox_style: True for NeOX-style RoPE, False for GPT-J interleaved
         scale_fmt: "ue8m0" for power-of-two scales, "none" for float scales.
+        batch_invariant: Use the long-prefill FP8 rounding rule for every row.
 
     Returns:
         (q_fp8, q_scale, k_out):
@@ -463,7 +466,7 @@ def fused_qk_rope_quant(
             is_neox_style,
             log2_head_dim,
             scale_fmt == "ue8m0",
-            _use_v2_quant(q),
+            batch_invariant or _use_v2_quant(q),
             num_warps=1,
         )
 

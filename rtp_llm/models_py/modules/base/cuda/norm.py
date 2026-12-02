@@ -43,12 +43,22 @@ class RMSNorm(BaseNorm):
 
 
 class RMSResNorm(BaseResNorm):
-    def __init__(self, weight: torch.Tensor, eps: float = 1e-6):
+    def __init__(
+        self, weight: torch.Tensor, eps: float = 1e-6, *, batch_invariant: bool = False
+    ):
         super().__init__(weight, eps)
+        self.batch_invariant = batch_invariant
 
     def forward(
         self, hidden_states: torch.Tensor, residual: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self.batch_invariant:
+            from rtp_llm.models_py.determinism.quantized_linear import rms_norm
+
+            residual = residual.contiguous()
+            return rms_norm(
+                hidden_states, self.weight, self.variance_epsilon, residual=residual
+            ), residual
         import flashinfer
 
         flashinfer.norm.fused_add_rmsnorm(

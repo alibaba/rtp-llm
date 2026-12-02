@@ -103,7 +103,7 @@ class LinearFactory:
     ):
         if getattr(hw_kernel_config, "batch_invariant", False) is True:
             if (
-                weight.dtype == torch.bfloat16
+                weight.dtype in (torch.bfloat16, torch.float32)
                 and weight_scales is None
                 and weight_scale_2 is None
                 and input_scale is None
@@ -124,7 +124,7 @@ class LinearFactory:
                 and input_scale is None
             ):
                 raise ValueError(
-                    "batch-invariant linear requires unscaled BF16 or E4M3 "
+                    "batch-invariant linear requires unscaled BF16/FP32 or E4M3 "
                     "FP8_PER_BLOCK weights with packed UE8M0 scales"
                 )
             # On SM103 the registered block-FP8 backend uses DeepGEMM at every M.

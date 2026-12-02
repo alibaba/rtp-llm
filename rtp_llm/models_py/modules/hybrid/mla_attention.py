@@ -70,6 +70,10 @@ class MlaAttention(nn.Module):
             bool(attn_config.is_sparse) if has_indexer is None else has_indexer
         )
         self.reuse_topk_indices = bool(reuse_topk_indices)
+        self.batch_invariant = (
+            getattr(hw_kernel_config, "batch_invariant", False) is True
+        )
+        norm_options = {"batch_invariant": True} if self.batch_invariant else {}
 
         if self.has_indexer:
             self.indexer = Indexer(
@@ -96,7 +100,7 @@ class MlaAttention(nn.Module):
                 hw_kernel_config=hw_kernel_config,
             )
             self.q_a_layernorm = RMSNorm(
-                weights.get(W.mla_q_a_ln_gamma, None), eps=layernorm_eps
+                weights.get(W.mla_q_a_ln_gamma, None), eps=layernorm_eps, **norm_options
             )
             self.q_b_proj = LinearFactory.create_linear_from_weights(
                 weights,
@@ -117,7 +121,7 @@ class MlaAttention(nn.Module):
             )
 
         self.kv_a_layernorm = RMSNorm(
-            weights.get(W.mla_kv_a_ln_gamma, None), eps=layernorm_eps
+            weights.get(W.mla_kv_a_ln_gamma, None), eps=layernorm_eps, **norm_options
         )
 
         self.o_proj = LinearFactory.create_linear_from_weights(
@@ -346,7 +350,10 @@ class MlaAttention(nn.Module):
             compressed_kv = self.kv_a_layernorm(compressed_kv.contiguous())
 
         topk_indices = None
-        if self.attn_config.is_sparse:
+        cacheless_warmup = (
+            kv_cache is None and getattr(self, "batch_invariant", False) is True
+        )
+        if self.attn_config.is_sparse and not cacheless_warmup:
             topk_indices = self._run_sparse_indexer(
                 hidden_states,
                 q_c,
@@ -364,13 +371,17 @@ class MlaAttention(nn.Module):
         # the local references here lets SparseMLA reuse their blocks;
         # q_view, compressed_kv and k_pe must stay live through attention.
         del q_c, q_c_fp8, q_c_scale
-        attn_output = fmha_impl.forward(
-            q_view,
-            compressed_kv,
-            k_pe,
-            kv_cache,
-            self.layer_idx,
-            topk_indices,
+        attn_output = (
+            None
+            if cacheless_warmup
+            else fmha_impl.forward(
+                q_view,
+                compressed_kv,
+                k_pe,
+                kv_cache,
+                self.layer_idx,
+                topk_indices,
+            )
         )
 
         # The sparse-attention launch has consumed these projections. PyTorch's

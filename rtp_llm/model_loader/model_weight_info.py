@@ -89,6 +89,8 @@ def _apply_mega_moe_fp4_wrappers(
     database: Optional[BaseDatabase] = None,
     quant_config: Optional[QuantizationConfig] = None,
     moe_strategy: str = "auto",
+    *,
+    batch_invariant: bool = False,
 ) -> "ModelWeightInfo":
     """Walk ``weight_info`` and replace MoE w1/w2 weights with mega-MoE FP4
     load-time quantizers when a MegaMoE strategy is selected.
@@ -117,10 +119,18 @@ def _apply_mega_moe_fp4_wrappers(
     )
     from rtp_llm.model_loader.per_block_fp8_quant_weight import PerBlockFp8Weight
 
-    if moe_strategy not in FP4_MEGA_MOE_STRATEGIES:
+    invariant_fp4 = batch_invariant is True and moe_strategy in (
+        "batch_invariant_mxfp4",
+        "batch_invariant_mxfp4_pure_dp",
+    )
+    if not invariant_fp4 and moe_strategy not in FP4_MEGA_MOE_STRATEGIES:
         return weight_info
 
     is_offline = is_offline_mega_moe_fp4_ckpt(database)
+    if invariant_fp4 and not is_offline:
+        raise ValueError(
+            "GLM-5.3 batch-invariant MXFP4 requires offline FP4 expert weights"
+        )
     include_shared_expert = moe_strategy in FUSED_SHARED_STRATEGIES
     scale_dtype = (
         PerBlockFp8Weight._get_scale_dtype(getattr(quant_config, "scale_fmt", None))
@@ -315,6 +325,9 @@ class ModelDeployWeightInfo:
         self.model_config = model_config
         self.layer_range = local_layer_range(model_config, parallelism_config)
         self.moe_strategy = moe_strategy
+        self._batch_invariant = (
+            getattr(hw_kernel_config, "batch_invariant", False) is True
+        )
         self.merge_lora = merge_lora
         # Model-specific descriptor builders may use the serving role to retain
         # only tensors reachable by a role-specialized execution graph.
@@ -502,6 +515,7 @@ class ModelDeployWeightInfo:
                 database=database,
                 quant_config=self._quant_config,
                 moe_strategy=self.moe_strategy,
+                batch_invariant=self._batch_invariant,
             )
         if self._quant_algo is not None and self._quant_algo.isQuant():
             weight_info = weight_info.to_quant_weight_info(self._quant_config)
@@ -520,6 +534,7 @@ class ModelDeployWeightInfo:
                 database=database,
                 quant_config=self._quant_config,
                 moe_strategy=self.moe_strategy,
+                batch_invariant=self._batch_invariant,
             )
 
         if self.tie_word_embeddings:

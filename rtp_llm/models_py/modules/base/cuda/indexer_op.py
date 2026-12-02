@@ -28,6 +28,7 @@ except Exception as e:
 from rtp_llm.models_py.triton_kernels.legacy_fp8_indexer_score import (
     legacy_fp8_mqa_logits,
     legacy_fp8_paged_mqa_logits,
+    packed_fp8_paged_mqa_topk,
 )
 
 
@@ -295,6 +296,7 @@ class IndexerOp(nn.Module):
         is_neox_style: bool = True,
         stable_topk: bool = False,
         enable_fuse_kernels: bool = True,
+        batch_invariant: bool = False,
     ):
         """
         Initialize IndexerOp.
@@ -320,6 +322,7 @@ class IndexerOp(nn.Module):
         self.scale_fmt = scale_fmt
         self.is_neox_style = is_neox_style
         self.enable_fuse_kernels = enable_fuse_kernels
+        self.batch_invariant = batch_invariant
 
         # The stable TopK kernel is compiled for SM10x only. Other architectures
         # retain the existing paged and prefill backends.
@@ -354,6 +357,31 @@ class IndexerOp(nn.Module):
                 f"shape={tuple(cache.shape)}"
             )
         return cache.view(cache.size(0), self.blocksize, entry_elems)
+
+    def batch_invariant_topk(
+        self,
+        q_fp8: torch.Tensor,
+        weights: torch.Tensor,
+        kv_cache: LayerKVCache,
+        fmha_params: Any,
+        attention_inputs: Any,
+    ) -> torch.Tensor:
+        # Full DSA layers publish logical positions. Shared layers may map
+        # them through an entirely different physical MLA page table.
+        indices = packed_fp8_paged_mqa_topk(
+            q_fp8,
+            self._indexer_cache_view(kv_cache),
+            weights.squeeze(-1),
+            fmha_params.batch_indice_d,
+            fmha_params.expanded_seq_lens,
+            _physical_block_table(attention_inputs),
+            self.index_topk,
+        )
+        if indices.size(1) < self.index_topk:
+            indices = torch.nn.functional.pad(
+                indices, (0, self.index_topk - indices.size(1)), value=-1
+            )
+        return indices
 
     def _run_stable_topk(
         self,
@@ -727,6 +755,7 @@ class IndexerOp(nn.Module):
             actual_rot_dim,
             is_neox_style=self.is_neox_style,
             scale_fmt=self.scale_fmt,
+            batch_invariant=self.batch_invariant,
         )
 
     def quant_q_k_cp(

@@ -4,6 +4,9 @@ from types import SimpleNamespace
 import torch
 from flash_mla import flash_mla_with_kvcache, get_mla_metadata
 
+from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.batch_invariant_sparse_mla import (
+    _PagedSparseMlaOp,
+)
 from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.flashmla_sparse_impl import (
     SparseMlaFp8Op,
 )
@@ -135,6 +138,56 @@ class SparseMlaStableDecodeTest(unittest.TestCase):
         changed = SimpleNamespace(batch_indice_h=torch.zeros(14, dtype=torch.int32))
         with self.assertRaisesRegex(ValueError, "changed scheduler shape"):
             self.operator.plan(changed, self.table)
+
+
+class SparseMlaBatchInvarianceTest(unittest.TestCase):
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 3),
+        "requires SM103",
+    )
+    def test_query_alone_and_across_split_dispatch_boundary(self):
+        torch.manual_seed(781)
+        rows, heads, topk, page = 65, 16, 2048, 64
+        q = torch.randn(rows, heads, 576, device="cuda", dtype=torch.bfloat16)
+        keys = torch.randn(67, page, 1, 576, device="cuda", dtype=torch.bfloat16)
+        table = torch.randperm(66, device="cuda", dtype=torch.int32).view(2, 33) + 1
+        req = torch.arange(rows, device="cuda", dtype=torch.int32) % 2
+        lens = torch.tensor(
+            [0, 1, 31, 32, 33, 513, 2047, 2048] * 9, device="cuda", dtype=torch.int32
+        )[:rows]
+        indices = torch.arange(topk, device="cuda", dtype=torch.int32).repeat(rows, 1)
+        indices[:, 3::17] = -1
+
+        def capture(start, stop, cache):
+            op = _PagedSparseMlaOp(heads, 512, 64, 192, page, 1.375, topk)
+            params = SimpleNamespace(
+                expanded_seq_lens=lens[start:stop], batch_indice_d=req[start:stop]
+            )
+            op.plan(params, table)
+            op.forward(q[start:stop], cache, indices[start:stop])
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = op.forward(q[start:stop], cache, indices[start:stop])
+            return graph, out
+
+        for cache in (
+            quantize_k_cache(keys, FP8KVCacheLayout.V32_FP8Sparse).flatten(2),
+            keys.flatten(2),
+        ):
+            with self.subTest(cache_dtype=cache.dtype):
+                full = capture(0, rows, cache)
+                split = capture(0, 16, cache)
+                single = capture(7, 8, cache)
+                for _ in range(3):
+                    for graph, _out in (full, split, single):
+                        graph.replay()
+                    expected = full[1][:16].view(torch.int16)
+                    self.assertTrue(torch.equal(split[1].view(torch.int16), expected))
+                    self.assertTrue(
+                        torch.equal(single[1].view(torch.int16), expected[7:8])
+                    )
+                    for tensor in (q, req, lens):
+                        tensor.copy_(tensor.roll(1, 0))
 
 
 if __name__ == "__main__":

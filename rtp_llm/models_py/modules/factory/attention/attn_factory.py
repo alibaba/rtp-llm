@@ -421,8 +421,28 @@ class AttnImplFactory(object):
         if getattr(hw_kernel_config, "batch_invariant", False) is True:
             from rtp_llm.models_py.determinism.batch_invariant import (
                 create_batch_invariant_impl,
+                prepare_batch_invariant_attention,
             )
 
+            if getattr(model_config, "model_type", None) == "glm_5":
+                from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.batch_invariant_sparse_mla import (
+                    BatchInvariantSparseMla,
+                )
+
+                prepare_batch_invariant_attention(
+                    attn_inputs, is_cuda_graph, cuda_graph_selection_mode
+                )
+                return BatchInvariantSparseMla(
+                    attn_configs,
+                    attn_inputs,
+                    weight.weights,
+                    cos_sin_cache=weight.get_global_weight(W.rope_cos_sin_cache),
+                    fmha_config=fmha_config,
+                    quant_config=model_config.quant_config,
+                    max_seq_len=model_config.max_seq_len,
+                    is_cuda_graph=is_cuda_graph,
+                    parallelism_config=parallelism_config,
+                )
             return create_batch_invariant_impl(
                 attn_configs, attn_inputs, is_cuda_graph, cuda_graph_selection_mode
             )

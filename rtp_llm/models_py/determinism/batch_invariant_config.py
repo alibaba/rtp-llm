@@ -36,6 +36,44 @@ def _supported_topologies(
 ) -> tuple[tuple[int, int, int], ...] | None:
     """Return supported (TP, DP, EP) layouts. Qwen3 defers TP sizing to its loader."""
     attn = model.attn_config
+    if model.model_type == "glm_5":
+        if not (
+            attn.use_mla
+            and attn.is_sparse
+            and (
+                model.num_layers,
+                model.hidden_size,
+                model.expert_num,
+                model.moe_k,
+                model.moe_inter_size,
+            )
+            == (78, 6144, 256, 8, 2048)
+            and (
+                attn.head_num,
+                attn.q_lora_rank,
+                attn.kv_lora_rank,
+                attn.nope_head_dim,
+                attn.rope_head_dim,
+                attn.v_head_dim,
+            )
+            == (64, 2048, 512, 192, 64, 256)
+            and (attn.indexer_head_num, attn.indexer_head_dim, attn.indexer_topk)
+            == (32, 128, 2048)
+            and (model.moe_n_group, model.moe_topk_group, model.scoring_func)
+            == (1, 1, 1)
+        ):
+            raise ValueError(
+                "RTP_BATCH_INVARIANT=1 requires the GLM-5.3 DSA checkpoint"
+            )
+        return (
+            (1, 1, 1),
+            (2, 1, 2),
+            (4, 1, 4),
+            (8, 1, 8),
+            (1, 2, 2),
+            (1, 4, 4),
+            (1, 8, 8),
+        )
     if model.model_type in ("deepseek_v4", "deepseek_v41"):
         v41 = model.model_type == "deepseek_v41"
         # These are the unsharded Flash checkpoints. Pro uses the same V4
@@ -89,7 +127,7 @@ def _supported_topologies(
         return ((4, 1, 1), (4, 1, 4))
     raise ValueError(
         "RTP_BATCH_INVARIANT=1 requires Qwen3-8B Dense, Qwen3-30B-A3B, "
-        "Qwen3.6-35B-A3B, Qwen3.5-397B-A17B, DeepSeek-V4-Flash or DeepSeek-V4.1-Flash"
+        "Qwen3.6-35B-A3B, Qwen3.5-397B-A17B, DeepSeek-V4-Flash, DeepSeek-V4.1-Flash or GLM-5.3"
     )
 
 
@@ -100,7 +138,8 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
     deepseek = model.model_type in ("deepseek_v4", "deepseek_v41")
     v41 = model.model_type == "deepseek_v41"
     hybrid = model.model_type == "qwen35_moe"
-    is_moe = deepseek or hybrid or model.model_type == "qwen_3_moe"
+    glm = model.model_type == "glm_5"
+    is_moe = deepseek or hybrid or glm or model.model_type == "qwen_3_moe"
     parallel = engine.parallelism_config
     cp = parallel.prefill_cp_config
     cache = engine.kv_cache_config
@@ -131,6 +170,9 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
             f"{layout_description} and context parallelism disabled"
         )
     dtype = model.config_dtype
+    if glm and dtype is None:
+        # GLM-5.3 publishes the checkpoint dtype under the HF "dtype" key.
+        dtype = (get_config_from_path(model.ckpt_path) or {}).get("dtype")
     if hybrid:
         # The official multimodal checkpoints declare the text dtype separately.
         config = get_config_from_path(model.ckpt_path) or {}
@@ -146,7 +188,7 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
         checkpoint_dtype = None
     quant = model.quant_config
     fp8_block = (
-        hybrid
+        (hybrid or glm)
         and quant is not None
         and quant.get_method() == "FP8_PER_BLOCK"
         and quant.bits == 8
@@ -168,6 +210,16 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
                 f"requires native DeepSeek Flash weights with FP8 group size "
                 f"{weight_group}, FP4 routed experts and BF16 activations"
             )
+    elif glm:
+        expert_dtype = model.expert_weight_dtype
+        if not valid_dtype or not fp8_block or not quant.is_quanted():
+            conflicts.append(
+                "requires GLM-5.3 FP8 block-128 weights and BF16 activations"
+            )
+        if expert_dtype not in (None, "", "fp8", "fp4"):
+            conflicts.append("requires FP8 or packed FP4 GLM-5.3 experts")
+        if expert_dtype == "fp4" and getattr(quant, "scale_fmt", None) != "ue8m0":
+            conflicts.append("requires UE8M0 scales for GLM-5.3 FP4 experts")
     elif hybrid:
         if not valid_dtype:
             conflicts.append("requires a BF16 text checkpoint and BF16 activations")
@@ -201,6 +253,9 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
             for name in ("DSV41_CED", "DSV41_SWA_BOUNDED_REPLAY")
         ):
             conflicts.append("requires DSV41_CED and DSV41_SWA_BOUNDED_REPLAY disabled")
+    elif glm:
+        if attn.kv_cache_dtype not in (KvCacheDataType.BASE, KvCacheDataType.FP8):
+            conflicts.append("requires BF16 or FP8 MLA KV cache")
     elif attn.kv_cache_dtype != KvCacheDataType.BASE:
         conflicts.append("requires BF16 KV cache")
     elif hybrid and page_sizes != (64, 64):
@@ -227,6 +282,21 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
                 conflicts.append(
                     "requires native DeepSeek MoE with --moe_strategy auto"
                 )
+        elif glm:
+            if model.expert_weight_dtype == "fp4":
+                strategy = (
+                    "batch_invariant_mxfp4_pure_dp"
+                    if parallel.dp_size > 1
+                    else "batch_invariant_mxfp4"
+                )
+            else:
+                strategy = (
+                    "fp8_per_block_pure_dp"
+                    if parallel.dp_size > 1
+                    else "fp8_per_block_no_dp"
+                )
+            if moe.moe_strategy not in ("auto", strategy) or moe.use_mori_ep:
+                conflicts.append(f"requires the GLM-5.3 {strategy} MoE strategy")
         elif parallel.dp_size > 1 and hybrid:
             # The DP/EP router gathers rows and combines expert outputs in rank order.
             strategy, alias = (
@@ -263,13 +333,17 @@ def apply_batch_invariant_config(engine: "EngineConfig", model: "ModelConfig") -
 
     hw.enable_dynamic_decode_backend = False
     hw.enable_decode_cascade_attention = False
+    if glm:
+        # Batch-selected CMP and decode-only quantization fusions bypass the DSA projections.
+        hw.enable_glm5_cmp = False
+        hw.enable_fuse_kernels = False
     # The invariant projection accumulates BF16 products directly into FP32 logits.
     model.enable_fp32_lm_head = False
     if hybrid or v41:
         model.mm_model_config.is_multimodal = False
     if is_moe:
         moe.moe_strategy = strategy
-        if parallel.dp_size > 1 or deepseek:
+        if parallel.dp_size > 1 or deepseek or glm:
             moe.use_all_gather = True
             moe.use_deepep_moe = False
             moe.use_deepep_low_latency = False

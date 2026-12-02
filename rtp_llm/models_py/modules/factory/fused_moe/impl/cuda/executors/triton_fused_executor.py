@@ -257,24 +257,40 @@ class TritonFusedMoeExecutor(FusedMoeExpertExecutor):
 
 
 class BatchInvariantMXFP4Executor(TritonFusedMoeExecutor):
-    """Native DeepSeek E2M1 expert weights with per-token FP8 activations."""
+    """Native E2M1 expert weights with per-token FP8 activations."""
 
     @classmethod
     def check_conditions(cls, checker, config):
-        checker.check(config.moe_quant_method == "FP8_FP4")
-        checker.check(config.model_type in ("deepseek_v4", "deepseek_v41"))
-        checker.check(config.data_type == torch.bfloat16)
+        model_type = config.model_config.model_type
+        if model_type == "glm_5":
+            checker.check(config.moe_quant_method == "FP8_PER_BLOCK")
+            checker.check(config.model_config.expert_weight_dtype == "fp4")
+            checker.check(MoeConfigResolver.is_bf16(config))
+        else:
+            checker.check(config.moe_quant_method == "FP8_FP4")
+            checker.check(model_type in ("deepseek_v4", "deepseek_v41"))
+            checker.check(config.data_type == torch.bfloat16)
 
     def __init__(self, config, quant_config, weights):
         super().__init__(config, quant_config, weights)
         self.K *= 2
-        self.group_size = 32 if config.model_type == "deepseek_v41" else 128
+        model_type = config.model_config.model_type
+        self.group_size = 128 if model_type == "deepseek_v4" else 32
+        replicated = (
+            config.dp_size == 1
+            and config.tp_size == config.ep_size
+            and config.tp_rank == config.ep_rank
+        )
+        gathered = (
+            model_type == "glm_5"
+            and config.tp_size == 1
+            and config.dp_size == config.ep_size
+            and config.dp_rank == config.ep_rank
+        )
         if (
             not self._batch_invariant
-            or config.model_type not in ("deepseek_v4", "deepseek_v41")
-            or config.tp_size != config.ep_size
-            or config.dp_size != 1
-            or config.tp_rank != config.ep_rank
+            or model_type not in ("deepseek_v4", "deepseek_v41", "glm_5")
+            or not (replicated or gathered)
             or self.E != self.num_experts_per_partition
             or self.K != config.hidden_size
             or self.inter_size != config.moe_inter_dim
@@ -284,7 +300,7 @@ class BatchInvariantMXFP4Executor(TritonFusedMoeExecutor):
             or self.w2.shape != (self.E, self.K, self.inter_size // 2)
         ):
             raise ValueError(
-                "DeepSeek MXFP4 requires matching TP/EP groups and local expert shapes"
+                "batch-invariant MXFP4 requires rank-aligned EP groups and local expert shapes"
             )
         self.w1_scales = self._weight_scales(self.w1, weights[W.moe_s1])
         self.w2_scales = self._weight_scales(self.w2, weights[W.moe_s2])

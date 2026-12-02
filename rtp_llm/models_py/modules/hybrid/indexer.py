@@ -52,6 +52,9 @@ class Indexer(nn.Module):
     ):
         super().__init__()
         self.layer_idx = layer_idx
+        self.batch_invariant = (
+            getattr(hw_kernel_config, "batch_invariant", False) is True
+        )
         from rtp_llm.models_py.utils.fuse_config import fuse_kernels_enabled
 
         # Resolve the fusion policy once so forward does not read the config.
@@ -156,6 +159,7 @@ class Indexer(nn.Module):
             is_neox_style=self.is_neox_style,
             stable_topk=stable_topk,
             enable_fuse_kernels=self._fuse_kernels_enabled,
+            batch_invariant=self.batch_invariant,
         )
 
     def _prefill_cp_enabled(self) -> bool:
@@ -234,10 +238,7 @@ class Indexer(nn.Module):
         q_c_fp8: Optional[torch.Tensor] = None,
         q_c_scale: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Fused decode: QK kernel does K(RoPE+Had→bf16) + Q(RoPE+Had+FP8).
-
-        Returns (q_fp8, q_scale).
-        """
+        """Rotate and quantize Q/K per token, and write K to the local cache."""
         q, k = self._project_q_k(q_lora, x, x_fp8, x_scale, q_c_fp8, q_c_scale)
 
         q_fp8, q_scale, key = self.indexer_op.fused_rope_quant_qk(
@@ -347,6 +348,10 @@ class Indexer(nn.Module):
         attention_inputs: Any,
         cp_params: Optional[Any],
     ) -> torch.Tensor:
+        if getattr(self, "batch_invariant", False) is True:
+            return self.indexer_op.batch_invariant_topk(
+                q_fp8, weights, kv_cache, fmha_params, attention_inputs
+            )
         if _is_decode_phase(attention_inputs):
             return self.indexer_op._get_topk_paged(
                 q_fp8, weights, kv_cache, fmha_params, attention_inputs
@@ -406,8 +411,8 @@ class Indexer(nn.Module):
         if self._is_sparse_prefill_cp(attention_inputs):
             assert cp_params is not None, "cp_params is required for sparse prefill CP"
 
-        # Fused Q-RoPE-Hadamard-Quant path: single Triton kernel does
-        # RoPE + 128-pt Hadamard + ue8m0 FP8 quant for Q (decode only).
+        # GLM-5.3 uses the same per-token RoPE, Hadamard and FP8 rounding
+        # in both phases, including the keys written by chunked prefill.
         if (
             self._is_sparse_prefill_cp(attention_inputs)
             and self._prefill_cp_fused_quant_enabled()
@@ -424,7 +429,7 @@ class Indexer(nn.Module):
                 q_c_fp8,
                 q_c_scale,
             )
-        elif (
+        elif getattr(self, "batch_invariant", False) is True or (
             self._fuse_logits_head_gate
             and self._fuse_kernels_enabled
             and _is_decode_phase(attention_inputs)

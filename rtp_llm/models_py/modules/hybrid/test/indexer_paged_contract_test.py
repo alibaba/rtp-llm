@@ -11,6 +11,29 @@ from rtp_llm.models_py.modules.hybrid.indexer import Indexer
 
 
 class IndexerPagedContractTest(unittest.TestCase):
+    def test_batch_invariant_topk_dispatch_is_opt_in_for_both_phases(self):
+        for enabled in (None, False, True):
+            for prefill in (False, True):
+                indexer = Indexer.__new__(Indexer)
+                nn.Module.__init__(indexer)
+                indexer.parallelism_config = None
+                indexer.indexer_op = Mock()
+                if enabled is not None:
+                    indexer.batch_invariant = enabled
+                inputs = SimpleNamespace(is_prefill=prefill)
+                args = (object(), object(), object(), object(), inputs)
+                with self.subTest(enabled=enabled, prefill=prefill):
+                    result = indexer._compute_topk(*args, cp_params=None)
+                    if enabled:
+                        selected = indexer.indexer_op.batch_invariant_topk
+                    elif prefill:
+                        selected = indexer.indexer_op._get_topk_ragged
+                    else:
+                        selected = indexer.indexer_op._get_topk_paged
+                    selected.assert_called_once_with(*args)
+                    self.assertIs(result, selected.return_value)
+                    self.assertEqual(len(indexer.indexer_op.method_calls), 1)
+
     def test_schedule_refresh_adapts_legacy_abi_and_preserves_capture_storage(self):
         from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl import (
             flashmla_sparse_impl as sparse,

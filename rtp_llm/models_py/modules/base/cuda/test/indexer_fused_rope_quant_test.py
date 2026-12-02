@@ -76,6 +76,41 @@ class IndexerFusedRopeQuantTest(unittest.TestCase):
         for tokens in (257, 2048):
             self._check_reference(tokens)
 
+    def test_batch_invariant_query_matches_across_quantization_threshold(self):
+        heads, dim, rope_dim = 32, 128, 64
+        # At these dimensions 1,024 tokens trigger the large-input FP8 path.
+        # Compare the same tail as a short prefill and as a single decode row.
+        tokens = 1025
+        torch.manual_seed(187)
+        q = torch.randn(tokens, heads, dim, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(tokens, dim, device="cuda", dtype=torch.bfloat16)
+        angles = torch.randn(128, rope_dim // 2, device="cuda")
+        cache = torch.cat((angles.cos(), angles.sin()), dim=-1)
+        positions = torch.arange(tokens, device="cuda") % cache.size(0)
+        for scale_fmt in ("none", "ue8m0"):
+            operator = IndexerOp(
+                heads,
+                dim,
+                2048,
+                rope_dim,
+                cache,
+                scale_fmt=scale_fmt,
+                batch_invariant=True,
+            )
+            full = operator.fused_rope_quant_qk(q, k, positions)
+            for length in (257, 1):
+                with self.subTest(scale_fmt=scale_fmt, length=length):
+                    part = operator.fused_rope_quant_qk(
+                        q[-length:], k[-length:], positions[-length:]
+                    )
+                    for actual, expected in zip(part, full):
+                        self.assertTrue(
+                            torch.equal(
+                                actual.view(torch.uint8),
+                                expected[-length:].view(torch.uint8),
+                            )
+                        )
+
     def test_zero_input_has_finite_matching_scales(self):
         for tokens in (1, 2048):
             self._check_reference(tokens, zero=True)

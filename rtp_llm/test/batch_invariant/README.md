@@ -17,10 +17,25 @@ selects the regular execution path.
 | Qwen3.5-397B-A17B | `qwen35_moe` | 4/1/1, 4/1/4 | BF16, `FP8_PER_BLOCK` | Eager or decode CUDA Graph |
 | DeepSeek-V4-Flash | `deepseek_v4` | 2/1/2 | Native FP8 projections and FP4 routed experts | Eager or decode CUDA Graph |
 | DeepSeek-V4.1-Flash (text) | `deepseek_v41` | 4/1/4 | Native MXFP8 projections and FP4 routed experts | Eager or decode CUDA Graph |
+| GLM-5.3 | `glm_5` | N/1/N or 1/N/N, N = 1, 2, 4, 8 | Native block FP8 or block FP8 with offline FP4/UE8M0 routed experts | Eager or decode CUDA Graph |
 
 The L20D reports include operator timings, end-to-end throughput and observed
 decode batch sizes. See the [64K/128K and operator measurements](performance_round2.md)
 and the [first round of optimizations](performance.md).
+
+For GLM-5.3, set `RTP_BATCH_INVARIANT=1`, use BF16 activations and leave
+`--moe_strategy auto`. The checkpoint's quantization configuration selects the
+expert format. Both BF16 and FP8 MLA caches are supported by the backend.
+Full DSA layers score the paged indexer cache and select up to 2,048 causal
+positions, breaking score ties by token position. Shared layers reuse these
+request-local positions. Each layer reads its own MLA cache in position order
+for chunked prefill and decode. The implementation targets single-node
+PDFUSION with context parallelism and speculative decoding disabled.
+
+The official GLM-5.3 block-FP8 checkpoint with FP8 KV cache was verified on
+four L20D GPUs at TP4/DP1/EP4. The 2,305-token service test matched the
+unchunked eager reference bit for bit with the target first and last in
+the batch, a prefill chunk budget of 2,048, and decode graph buckets 1 and 4.
 
 The two `qwen35_moe` models use the text weights and rotary position
 configuration from the multimodal checkpoint and keep Gated DeltaNet state in

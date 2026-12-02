@@ -86,7 +86,7 @@ def _select_routes_with_nonfinite_fallback(
         and ranking_scores.device == original_scores.device
         and ranking_scores.ndim == 2
         and ranking_scores.shape == original_scores.shape
-        and (ranking_scores.shape[1], topk) in ((256, 6), (384, 6))
+        and (ranking_scores.shape[1], topk) in ((256, 6), (384, 6), (256, 8))
         and ranking_scores.dtype == original_scores.dtype == torch.float32
         and ranking_scores.is_contiguous()
         and original_scores.is_contiguous()

@@ -40,6 +40,7 @@ class Glm5KVCacheTest(TestCase):
                 json.dumps(
                     {
                         "num_hidden_layers": 78,
+                        "dtype": "bfloat16",
                         "num_nextn_predict_layers": 1,
                         "index_topk_pattern": "FFSSFS",
                         "swiglu_limit": 7.0,
@@ -50,11 +51,13 @@ class Glm5KVCacheTest(TestCase):
                 config = Glm5._create_config(directory)
             self.assertEqual(config.index_topk_pattern, "FFSSFS")
             self.assertEqual(config.swiglu_limit, 7.0)
+            self.assertIsNone(config.config_dtype)
             with patch.object(DeepSeekV2, "_create_config", return_value=self.config()):
                 mtp = Glm5Mtp._create_config(directory)
             self.assertEqual(mtp.mtp_layer_offset, 78)
             self.assertEqual(mtp.num_layers, 1)
             self.assertTrue(mtp.is_mtp)
+            self.assertIsNone(mtp.config_dtype)
 
     def test_shared_first_layer_is_rejected(self):
         config = self.config()

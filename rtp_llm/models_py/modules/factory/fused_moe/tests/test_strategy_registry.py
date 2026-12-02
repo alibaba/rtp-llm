@@ -306,6 +306,7 @@ class StrategyRegistryDiagnosticsTest(unittest.TestCase):
         registry = StrategyRegistry()
         registry.register(cuda_strategies.CudaNoQuantPureDPStrategy())
         registry.register(cuda_strategies.CudaBatchInvariantMXFP4Strategy())
+        registry.register(cuda_strategies.CudaBatchInvariantMXFP4PureDPStrategy())
         registry.register(fallback)
         for quant_method in (None, "FP8_PER_BLOCK", "FP8_FP4"):
             with self.subTest(quant_method=quant_method):
@@ -557,6 +558,7 @@ class StrategyRegistryDiagnosticsTest(unittest.TestCase):
         for strategy in (
             cuda_strategies.CudaNoQuantPureDPStrategy(),
             cuda_strategies.CudaBatchInvariantMXFP4Strategy(),
+            cuda_strategies.CudaBatchInvariantMXFP4PureDPStrategy(),
         ):
             self.assertNotIn(strategy.strategy_name, MOE_STRATEGY_CHOICES)
             for enabled, requested in (

@@ -74,6 +74,7 @@ else:
 
     # MoE strategies
     from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.strategy import (
+        CudaBatchInvariantMXFP4PureDPStrategy,
         CudaBatchInvariantMXFP4Strategy,
         CudaFp8PerBlockEpLowLatencyStrategy,
         CudaFp8PerBlockEpNormalStrategy,
@@ -123,6 +124,7 @@ else:
     registry.register(CudaNoQuantEpLowLatencyStrategy())
     registry.register(CudaNoQuantPureDPStrategy())
     registry.register(CudaBatchInvariantMXFP4Strategy())
+    registry.register(CudaBatchInvariantMXFP4PureDPStrategy())
     registry.register(CudaNoQuantDpNormalStrategy())
     registry.register(CudaNoQuantCppStrategy())
     registry.register(BatchedTritonStrategy())

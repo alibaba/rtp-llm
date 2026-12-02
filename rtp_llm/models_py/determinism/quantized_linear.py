@@ -310,28 +310,37 @@ class BlockFp8Linear(torch.nn.Module):
 
 @triton.jit
 def _rms_kernel(
-    x, weight, out, N: tl.constexpr, EPS: tl.constexpr, BLOCK: tl.constexpr
+    x, weight, out, residual, N: tl.constexpr, EPS: tl.constexpr, BLOCK: tl.constexpr
 ):
     start = tl.program_id(0).to(tl.int64) * N
     k = tl.arange(0, BLOCK)
     value = tl.load(x + start + k, k < N, other=0).to(tl.float32)
+    if residual is not None:
+        value += tl.load(residual + start + k, k < N, other=0).to(tl.float32)
+        tl.store(residual + start + k, value, k < N)
     value *= tl.rsqrt(tl.sum(value * value, axis=0) / N + EPS)
     if weight is not None:
         value *= tl.load(weight + k, k < N, other=0).to(tl.float32)
     tl.store(out + start + k, value, k < N)
 
 
-def rms_norm(x, weight=None, eps=1e-6):
+def rms_norm(x, weight=None, eps=1e-6, *, residual=None):
     x = x.contiguous()
+    if residual is not None and (
+        residual.shape != x.shape
+        or residual.device != x.device
+        or not residual.is_contiguous()
+    ):
+        raise ValueError("residual RMSNorm requires a matching contiguous residual")
     if weight is not None:
         if weight.numel() != x.shape[-1] or weight.device != x.device:
             raise ValueError("RMSNorm weight must match the input width and device")
         weight = weight.contiguous()
-    out = torch.empty_like(x)
+    out = torch.empty_like(x) if residual is None else x
     if x.numel():
         size = x.shape[-1]
         with torch.cuda.device(x.device):
             _rms_kernel[(x.numel() // size,)](
-                x, weight, out, size, eps, triton.next_power_of_2(size)
+                x, weight, out, residual, size, eps, triton.next_power_of_2(size)
             )
     return out

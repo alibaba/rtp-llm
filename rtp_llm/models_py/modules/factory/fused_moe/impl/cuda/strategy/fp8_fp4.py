@@ -17,9 +17,9 @@ from rtp_llm.models_py.modules.factory.fused_moe.defs.strategy_base import MoeSt
 
 
 class CudaBatchInvariantMXFP4Strategy(MoeStrategy):
-    """Explicit replicated-token execution on matching DeepSeek TP/EP groups."""
+    """Execute native packed experts on matching TP/EP groups."""
 
-    supported_moe_quant_method = "FP8_FP4"
+    supported_moe_quant_method = ("FP8_FP4", "FP8_PER_BLOCK")
     strategy_name = "batch_invariant_mxfp4"
 
     def can_handle(self, config: MoEConfigAdapter) -> bool:
@@ -29,21 +29,41 @@ class CudaBatchInvariantMXFP4Strategy(MoeStrategy):
             return False
         return super().can_handle(config)
 
-    def get_attributes(self) -> StrategyAttributes:
-        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.triton_fused_executor import (
-            BatchInvariantMXFP4Executor,
-        )
+    @staticmethod
+    def get_router_class():
         from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.pure_tp_router import (
             PureTpRouterMXFP4,
         )
 
+        return PureTpRouterMXFP4
+
+    def get_attributes(self) -> StrategyAttributes:
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.triton_fused_executor import (
+            BatchInvariantMXFP4Executor,
+        )
+
         return StrategyAttributes(
-            router_class=PureTpRouterMXFP4,
+            router_class=self.get_router_class(),
             executor_class=BatchInvariantMXFP4Executor,
             quant_config=FusedMoEQuantConfig(
                 quant_dtype=torch.int8, block_shape=[1, 32]
             ),
         )
+
+
+class CudaBatchInvariantMXFP4PureDPStrategy(CudaBatchInvariantMXFP4Strategy):
+    """Gather BF16 tokens before local FP4 execution, then reduce-scatter."""
+
+    supported_moe_quant_method = "FP8_PER_BLOCK"
+    strategy_name = "batch_invariant_mxfp4_pure_dp"
+
+    @staticmethod
+    def get_router_class():
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.pure_dp_router import (
+            PureDpRouterNoQuant,
+        )
+
+        return PureDpRouterNoQuant
 
 
 class _CudaFp8Fp4Strategy(MoeStrategy):

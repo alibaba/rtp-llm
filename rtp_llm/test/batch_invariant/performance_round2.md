@@ -4,7 +4,7 @@
 
 ## 真实模型服务
 
-同一行的两个版本依次使用同一组 GPU。客户端使用种子 911，同时发送一批独立的 gRPC 请求，每条固定生成 256 个 token，逐请求核对输入和输出 token ID 的 SHA-256。吞吐按全部输出 token 除以整批墙钟时间计算，包含 prefill。TTFT、TPOT 为客户端请求中位数，TPOT 包含同批其他请求 prefill 引起的等待。最大实际 decode batch 来自调度日志，剔除 CUDA Graph 的填充行。各组在同一原生 wheel 上加载各自模型所调用的工作区改动。
+同一行的两个版本依次使用同一组 GPU。客户端使用种子 911，同时发送一批独立的 gRPC 请求，每条固定生成 256 个 token，逐请求核对输入和输出 token ID 的 SHA-256。吞吐按全部输出 token 除以整批墙钟时间计算，包含 prefill。TTFT、TPOT 为客户端请求中位数，TPOT 包含同批其他请求 prefill 引起的等待。最大实际 decode batch 来自调度日志，剔除 CUDA Graph 的填充行。各组在同一原生 wheel 上加载各自模型所调用的工作区改动。合并全部改动后，另外运行了 20 项 attention、MoE、FP4 和稀疏 MLA 回归、FP8 量化专项测试，以及 15 组 BF16 专家几何与路由对照。
 
 ### 2048 / 4096 输入
 
@@ -14,6 +14,7 @@
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | DeepSeek-V4-Flash | 2/2 | 16 × 4096 / 256 | 15 / 15 | 37.31 → 58.26 | +56.16% | 51013 → 33836 | 218.35 → 138.64 |
 | DeepSeek-V4.1-Flash | 4/4 | 16 × 4096 / 256 | 13 / 15 | 29.89 → 48.00 | +60.57% | 67925 → 41516 | 223.69 → 164.82 |
+| GLM-5.3 | 4/4 | 16 × 4096 / 256 | 15 / 15 | 58.02 → 88.38 | +52.32% | 33066 → 21889 | 141.68 → 80.26 |
 | Qwen3-8B | 1/1 | 128 × 2048 / 256 | 127 / 127 | 2149.01 → 2865.57 | +33.34% | 5962 → 4634 | 35.96 → 26.41 |
 | Qwen3-30B-A3B | 1/1 | 32 × 2048 / 256 | 31 / 31 | 1068.03 → 1201.10 | +12.46% | 3489 → 3058 | 16.05 → 14.51 |
 | Qwen3.6-35B-A3B BF16 | 1/1 | 32 × 2048 / 256 | 31 / 31 | 1074.72 → 1077.76 | +0.28% | 3208 → 3184 | 17.00 → 16.99 |
@@ -21,7 +22,7 @@
 | Qwen3.5-397B-A17B | 4/4 | 16 × 4096 / 256 | 10 / 10 | 138.72 → 157.07 | +13.23% | 11885 → 9745 | 29.93 → 30.43 |
 | Qwen3.6-35B-A3B block-FP8 | 1/1 | 32 × 2048 / 256 | 31 / 31 | 1054.88 → 1150.76 | +9.09% | 3030 → 2961 | 18.30 → 15.92 |
 
-Qwen3-8B 只应用 GQA 优化时测得 2160.51 tok/s，加入 dense MLP 调优后达到 2865.57 tok/s。Qwen3.6 BF16 的 32 并发短负载前后分别为 1072.82–1076.66 和 1069.77–1077.94 tok/s，三轮区间重叠。128 并发档按 16∶1 配置 full / linear KV 池，两侧实际 decode 峰值均为 35，三轮吞吐区间也有重叠。397B 的首 token 延迟降低 18.01%，TPOT 中位数从 29.93 升至 30.43 ms（+1.68%），两侧实际最大 decode batch 均为 10。Qwen 的 FP8 行在同一 35B checkpoint 上显式启用 `FP8_PER_BLOCK`。V4.1 两侧使用相同的私有 216 GiB 共享内存加载 Engram。
+Qwen3-8B 只应用 GQA 优化时测得 2160.51 tok/s，加入 dense MLP 调优后达到 2865.57 tok/s。Qwen3.6 BF16 的 32 并发短负载前后分别为 1072.82–1076.66 和 1069.77–1077.94 tok/s，三轮区间重叠。128 并发档按 16∶1 配置 full / linear KV 池，两侧实际 decode 峰值均为 35，三轮吞吐区间也有重叠。397B 的首 token 延迟降低 18.01%，TPOT 中位数从 29.93 升至 30.43 ms（+1.68%），两侧实际最大 decode batch 均为 10。Qwen 的 FP8 行在同一 35B checkpoint 上显式启用 `FP8_PER_BLOCK`。GLM 使用官方 block-FP8 权重，DeepSeek 使用原生 FP4 路由专家。GLM 与两款 DeepSeek 均设置 `--fp8_kv_cache 1`。V4.1 两侧使用相同的私有 216 GiB 共享内存加载 Engram。
 
 ### 64K / 128K 输入
 
@@ -29,10 +30,11 @@ Qwen3-8B 只应用 GQA 优化时测得 2160.51 tok/s，加入 dense MLP 调优�
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | DeepSeek-V4-Flash | 2/2 | 16 × 65536 / 256 | 15 / 15 | 4.60 → 9.98 | +117.13% | 466457 → 214190 | 1462.94 → 682.28 |
 | DeepSeek-V4.1-Flash | 4/4 | 16 × 65536 / 256 | 14 / 15 | 2.96 → 5.39 | +82.38% | 730028 → 398025 | 1929.38 → 1248.28 |
+| GLM-5.3 | 4/4 | 16 × 65536 / 256 | 15 / 15 | 6.62 → 7.13 | +7.71% | 324647 → 300102 | 1012.88 → 938.93 |
 | Qwen3.6-35B-A3B BF16 | 1/1 | 16 × 65536 / 256 | 8 / 8 | 52.51 → 62.87 | +19.74% | 36881 → 30521 | 70.11 → 56.48 |
 | Qwen3.6-35B-A3B BF16 | 1/1 | 16 × 131072 / 256 | 8 / 8 | 21.73 → 29.32 | +34.94% | 92514 → 67781 | 160.25 → 121.11 |
 
-V4 两侧真实 decode 均为 1 条和 15 条各 255 步。V4.1 基线为 2 条和 14 条，优化后为 1 条和 15 条，各执行 255 步。Qwen3.6 BF16 每侧测两轮，使用旧、新和新、旧的配对顺序，prefill chunk 为 2048。64K 输入的两次候选值为 63.48、62.26 tok/s，128K 为 29.21、29.43 tok/s。两组长度在四次正式服务测量中的逐请求输入和输出哈希均匹配。
+DeepSeek 和 GLM 各长档每侧测一个完整请求波次。V4 两侧真实 decode 均为 1 条和 15 条各 255 步。V4.1 基线为 2 条和 14 条，优化后为 1 条和 15 条，各执行 255 步。Qwen3.6 BF16 每侧测两轮，使用旧、新和新、旧的配对顺序，prefill chunk 为 2048。64K 输入的两次候选值为 63.48、62.26 tok/s，128K 为 29.21、29.43 tok/s。两组长度在四次正式服务测量中的逐请求输入和输出哈希均匹配。GLM 两侧处理了全部 1,048,576 个输入 token，调度日志均记录到 512 个 prefill 步，实际 decode 为 1 条和 15 条各 255 步。两款 DeepSeek 和 GLM 本轮整模最长测至 65,536，131,072 的整模数据来自 Qwen3.6-35B。按 GLM 的实测页布局，保留 16 条 131,072 输入并各生成 256 token，单卡 KV 需要 105.56 GiB，超出本次 TP4 加载权重和捕获 graph 后的剩余显存。
 
 ## 算子测量
 
@@ -46,6 +48,20 @@ V4 两侧真实 decode 均为 1 条和 15 条各 255 步。V4.1 基线为 2 条�
 | --- | ---: | ---: | ---: | ---: |
 | V4-Flash，TP2/EP2 | 1447.44 → 425.18 | 3.40× | 6835.99 → 1755.92 | 3.89× |
 | V4.1-Flash，TP4/EP4 | 1264.80 → 327.66 | 3.86× | 11847.16 → 2470.04 | 4.80× |
+
+### GLM-5.3 稀疏 MLA
+
+当 query 和本地头数较少时，每个 CTA 串行遍历 2048 个入选位置，GPU 中有大量 SM 空闲。本轮把固定顺序的 QK 打分分给更多 CTA，再按原顺序做 softmax 和 PV。较大 batch 使用单次内核以节省中间流量。分阶段路径最多使用 8 MiB 的临时 FP32 分数。这里有两处影响逐位一致的细节，即同一批 key 的 FP32 求和树，以及概率转为 BF16 后参与 PV 的舍入。原始页表转换计入下表。两种长度均实际寻址分散在 64K 或 128K 范围内的 2048 个位置。[FlashMLA 的 FP8 稀疏注意力实现说明](https://github.com/deepseek-ai/FlashMLA/blob/main/docs/20250929-hopper-fp8-sparse-deep-dive.md)
+
+| TP4 每卡 16 头，FP8 KV | 64K，µs 前 → 后 | 加速倍数 | 128K，µs 前 → 后 | 加速倍数 |
+| --- | ---: | ---: | ---: | ---: |
+| Decode，16 个请求 | 665.41 → 122.96 | 5.41× | 666.39 → 124.37 | 5.36× |
+| Decode，64 个请求 | 757.16 → 361.45 | 2.09× | 758.02 → 361.69 | 2.10× |
+| Decode，128 个请求 | 763.11 → 711.73 | 1.07× | 764.35 → 712.50 | 1.07× |
+
+同一容器中的原生 FlashMLA 稀疏 FP8 接口在 TP4 的每卡 16 个 Q 头下返回 `Unsupported h_q: 16`。改用 64 头后能执行，标准 FP8 量化输入上的 BF16 输出与旧 BI 有逐位差异，因此本轮保留原 BI 的归约顺序。
+
+36 组 FP8/BF16、固定/混合长度和分发边界的输出均与基线逐位相同。生产 FP8 KV 的 18 组固定长度用例均提速。补充的未压缩 BF16 KV 混批用例中，个别耗时增加 2.7%–4.1%。
 
 ### Qwen3-8B 的 dense MLP
 
@@ -85,13 +101,14 @@ Qwen3-8B、30B 两份 checkpoint 的原始上下文上限均为 40,960。这两�
 
 ## 复现算子对照
 
-在同一 CUDA 环境中，`OLD_GQA` 指向上一轮的 `determinism/batch_invariant.py`。从仓库根目录运行以下命令。
+在同一 CUDA 环境中保留上一轮完成后的两个 Python 模块，`OLD_GQA` 指向上一轮的 `determinism/batch_invariant.py`，`OLD_MLA` 指向上一轮的 `cuda_mla_impl/batch_invariant_sparse_mla.py`。从仓库根目录运行以下命令。DeepSeek FP4 和 Qwen FP8 专家基准分别在同一执行器上选择软件解包或连续布局作为对照。
 
 ```bash
 tests=rtp_llm/test/batch_invariant
 python -m rtp_llm.test.batch_invariant.qwen_linear_benchmark --baseline "$OLD_GQA" --mlp-only
 python -m rtp_llm.test.batch_invariant.qwen_moe_benchmark --prefill
 python "$tests/qwen_attention_benchmark.py" --baseline "$OLD_GQA" --candidate rtp_llm/models_py/determinism/batch_invariant.py
+python "$tests/glm_sparse_mla_benchmark.py" --baseline "$OLD_MLA"
 python "$tests/deepseek_mxfp4_experts_benchmark.py" --models deepseek_v41 deepseek_v4 --rows 1 4 13 16 64 512 2048 --rounds 9 --replays 8
 python -m rtp_llm.test.batch_invariant.qwen_fp8_moe_benchmark --profile
 ```

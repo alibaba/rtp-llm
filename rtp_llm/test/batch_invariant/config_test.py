@@ -211,6 +211,35 @@ class BatchInvariantConfigTest(unittest.TestCase):
         configure_batch_invariant_model(self.engine, self.model)
         self.assertEqual(self.engine.moe_config.moe_strategy, "auto")
 
+    def test_glm_checkpoint_dtype_fallback_is_local_to_batch_invariant(self):
+        self._set_qwen3_moe()
+        model = self.model
+        model.model_type = "glm_5"
+        model.num_layers, model.hidden_size = 78, 6144
+        model.expert_num, model.moe_k, model.moe_inter_size = 256, 8, 2048
+        model.moe_n_group = model.moe_topk_group = model.scoring_func = 1
+        model.config_dtype = None
+        model.ckpt_path = "/glm-checkpoint"
+        model.expert_weight_dtype = "fp8"
+        model.quant_config = Fp8BlockWiseQuantConfig(is_quanted=True)
+        attn = model.attn_config
+        attn.use_mla = attn.is_sparse = True
+        attn.head_num, attn.q_lora_rank, attn.kv_lora_rank = 64, 2048, 512
+        attn.nope_head_dim, attn.rope_head_dim, attn.v_head_dim = 192, 64, 256
+        attn.indexer_head_num, attn.indexer_head_dim, attn.indexer_topk = 32, 128, 2048
+        with patch.object(
+            bi, "get_config_from_path", return_value={"dtype": "bfloat16"}
+        ) as read:
+            self.hw.batch_invariant = False
+            configure_batch_invariant_model(self.engine, model)
+            read.assert_not_called()
+            self.assertEqual(self.engine.moe_config.moe_strategy, "auto")
+            self.hw.batch_invariant = True
+            configure_batch_invariant_model(self.engine, model)
+            read.assert_called_once_with(model.ckpt_path)
+            self.assertEqual(self.engine.moe_config.moe_strategy, "fp8_per_block_no_dp")
+            self.assertIsNone(model.config_dtype)
+
     def test_qwen3_moe_requires_30b_expert_shape(self):
         self._set_qwen3_moe()
         for key, value in (

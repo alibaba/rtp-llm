@@ -128,6 +128,32 @@ class Glm5MoeLayer(GenericMoeLayer):
             ).float()
         return self.gate(hidden_states).float()
 
+    def _route(self, hidden_states):
+        if not self.batch_invariant:
+            return super()._route(hidden_states)
+        from rtp_llm.models_py.determinism.quantized_linear import linear
+        from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.gate import (
+            _select_routes_with_nonfinite_fallback,
+        )
+
+        # GLM-5.3 uses one sigmoid group. The correction bias changes only
+        # expert selection. Route weights use the original FP32 scores.
+        scores = linear(
+            hidden_states, self.gate.weight, out_dtype=torch.float32
+        ).sigmoid()
+        ranking = (
+            scores if self.correction_bias is None else scores + self.correction_bias
+        )
+        weights, ids = _select_routes_with_nonfinite_fallback(
+            scores,
+            ranking,
+            self.top_k,
+            self.config.routed_scaling_factor,
+            self.config.has_moe_norm,
+            batch_invariant=True,
+        )
+        return ids.to(self.fused_moe.topk_ids_dtype), weights
+
     def clone_for_cuda_graph(self, *, share_mega_buf: bool = False) -> "Glm5MoeLayer":
         clone = object.__new__(type(self))
         nn.Module.__init__(clone)
@@ -139,6 +165,7 @@ class Glm5MoeLayer(GenericMoeLayer):
         clone.num_experts = self.num_experts
         clone.top_k = self.top_k
         clone.gate_chunk_rows = self.gate_chunk_rows
+        clone.batch_invariant = self.batch_invariant
         clone.gate = self.gate
         clone.select_topk = self.select_topk
         clone.fake_balance_expert = self.fake_balance_expert
@@ -206,6 +233,7 @@ class Glm5MoeDecoderLayer(nn.Module):
 
         # Get quant_config from model_config
         quant_config = config.quant_config
+        batch_invariant = getattr(hw_kernel_config, "batch_invariant", False) is True
         if config.attn_config.use_mla:
             self.self_attn = MlaAttention(
                 config.attn_config,
@@ -243,7 +271,7 @@ class Glm5MoeDecoderLayer(nn.Module):
                 quant_config,
                 hw_kernel_config=hw_kernel_config,
             )
-        elif moe_config.moe_strategy in MEGA_MOE_STRATEGIES:
+        elif batch_invariant or moe_config.moe_strategy in MEGA_MOE_STRATEGIES:
             self.mlp = Glm5MoeLayer(
                 config,
                 parallelism_config,
@@ -268,11 +296,12 @@ class Glm5MoeDecoderLayer(nn.Module):
             )
 
         # 使用 RMSResNorm 来 fuse residual add 和 layernorm
+        norm_options = {"batch_invariant": True} if batch_invariant else {}
         self.input_layernorm = RMSResNorm(
-            weights[W.pre_ln_gamma], eps=config.layernorm_eps
+            weights[W.pre_ln_gamma], eps=config.layernorm_eps, **norm_options
         )
         self.post_attention_layernorm = RMSResNorm(
-            weights[W.post_ln_gamma], eps=config.layernorm_eps
+            weights[W.post_ln_gamma], eps=config.layernorm_eps, **norm_options
         )
         self.cmp = (
             Glm5Cmp(
@@ -699,8 +728,15 @@ class Glm5MoeModel(Glm5ModelBase):
             py_hw_kernel_config=py_hw_kernel_config,
         )
         self._initialize_decoder_layers()
+        norm_options = (
+            {"batch_invariant": True}
+            if getattr(py_hw_kernel_config, "batch_invariant", False) is True
+            else {}
+        )
         self.norm = RMSResNorm(
-            weights.get_global_weight(W.final_ln_gamma), eps=model_config.layernorm_eps
+            weights.get_global_weight(W.final_ln_gamma),
+            eps=model_config.layernorm_eps,
+            **norm_options,
         )
         self._init_capture_context(
             self._capture_canonical_layer,

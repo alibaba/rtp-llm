@@ -230,6 +230,10 @@ def batch_invariant_linear(
 
 class BatchInvariantLinear(CudaF16Linear):
     def forward(self, input: torch.Tensor) -> torch.Tensor:
+        if self.weight.dtype == torch.float32:
+            from rtp_llm.models_py.determinism.quantized_linear import linear
+
+            return linear(input, self.weight, self.bias, out_dtype=torch.float32)
         return batch_invariant_linear(input, self.weight, self.bias)
 
 
@@ -530,16 +534,13 @@ class BatchInvariantAttention(FMHAImplBase):
         )
 
 
-def create_batch_invariant_impl(
-    attn_configs: AttentionConfigs,
+def prepare_batch_invariant_attention(
     attn_inputs: PyAttentionInputs,
     is_cuda_graph: bool,
     cuda_graph_selection_mode: Optional[str],
-) -> BatchInvariantAttention:
+) -> None:
     if get_device_type() != DeviceType.Cuda:
         raise ValueError("batch-invariant attention requires a CUDA backend")
-    if not BatchInvariantAttention.support(attn_configs, attn_inputs):
-        raise ValueError("batch-invariant attention requires causal BF16 GQA")
     if (
         is_cuda_graph
         and cuda_graph_selection_mode == CudaGraphSelectionMode.GENERATION_PREFILL_GRAPH
@@ -557,6 +558,19 @@ def create_batch_invariant_impl(
     if is_cuda_graph and attn_inputs.is_prefill:
         raise ValueError("batch-invariant CUDA graph requires pure decode")
     attn_inputs.is_cuda_graph = is_cuda_graph
+
+
+def create_batch_invariant_impl(
+    attn_configs: AttentionConfigs,
+    attn_inputs: PyAttentionInputs,
+    is_cuda_graph: bool,
+    cuda_graph_selection_mode: Optional[str],
+) -> BatchInvariantAttention:
+    prepare_batch_invariant_attention(
+        attn_inputs, is_cuda_graph, cuda_graph_selection_mode
+    )
+    if not BatchInvariantAttention.support(attn_configs, attn_inputs):
+        raise ValueError("batch-invariant attention requires causal BF16 GQA")
     return BatchInvariantAttention(attn_configs, attn_inputs)
 
 
