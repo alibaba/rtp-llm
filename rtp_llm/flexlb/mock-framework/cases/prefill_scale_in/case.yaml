@@ -1,7 +1,6 @@
 id: prefill_scale_in
 name: Prefill 缩容
 describe: 单遍原速回放中将 Prefill 从 55 缩到 42，固定等待 20 分钟后检查末段命中率、成功率和发请求量。
-# 定时回归使用 mock-case launch --scrape-interval 5s。
 environment:
   master:
     deployment:

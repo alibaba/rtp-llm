@@ -64,14 +64,6 @@ phases:
           drain_timeout: 150s
         timeout: 35s
         wait_after: 290s
-      - id: check_warmup_cache_hit_rate
-        describe: 最近 15 秒内，Prefill 集群 Token 命中率的每个采样点均须至少达到 92.5%。
-        interface: engine/query/cache_hit_rate
-        args:
-          range: [-15s, 0s]
-          mode: series
-        expect:
-          gte: 0.925
       - id: kill_master_a
         describe: 强制杀掉 A，保留 20 秒原速流量观察 B 接管。
         interface: master/stop

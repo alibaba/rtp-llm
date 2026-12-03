@@ -1,7 +1,6 @@
 id: decode_scale_in
 name: Decode 缩容
 describe: 原速回放预热后一次从 192 缩至 104 个 Decode，检查发现收敛、摘除影响和恢复期性能。
-# 复现实测口径使用 mock-case launch --scrape-interval 5s。
 environment:
   master:
     deployment:

@@ -8,7 +8,7 @@ from tests.support.runtime import wait_for
 def prometheus_recipe():
     binary = os.environ.get("PROMETHEUS_BIN") or shutil.which("prometheus")
     if binary:
-        return {"binary": binary, "scrape_interval": "250ms"}
+        return {"binary": binary}
     return None
 
 

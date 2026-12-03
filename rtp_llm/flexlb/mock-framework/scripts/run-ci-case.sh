@@ -24,7 +24,7 @@ cd "$framework_dir"
 uv sync --locked --offline --no-dev
 uv run --locked --offline --no-dev mock-case launch "$case_file" \
     --java "$JAVA_HOME/bin/java" --prometheus "$PROMETHEUS_BIN" \
-    --runtime-root "$runtime_dir" --scrape-interval "${MOCK_CI_SCRAPE_INTERVAL:-1s}" \
+    --runtime-root "$runtime_dir" \
     --output "$output_dir/launch.yaml"
 exec uv run --locked --offline --no-dev mock-case run "$case_file" \
     --launch "$output_dir/launch.yaml" --output "$output_dir/result"
