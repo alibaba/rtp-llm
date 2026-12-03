@@ -2000,8 +2000,8 @@ void bindNaviSchedData(py::module_ &m)
         .def("log_cache_lifecycle_audit", &VLLMAgentBridge::logCacheLifecycleAudit,
              py::call_guard<py::gil_scoped_release>())
         .def("record_abort_event", &VLLMAgentBridge::recordAbortEvent)
-        .def("log_request_lifecycle_audit", &VLLMAgentBridge::logRequestLifecycleAudit,
-             py::call_guard<py::gil_scoped_release>())
+        // Retain the GIL for this short audit-only call to avoid re-entry waits.
+        .def("log_request_lifecycle_audit", &VLLMAgentBridge::logRequestLifecycleAudit)
         .def("report_execution_step", &VLLMAgentBridge::reportExecutionStep,
              py::arg("elapsed_ms"), py::arg("prefill_tokens"), py::arg("decode_tokens"),
              py::arg("first_start_overtake_count") = 0,
