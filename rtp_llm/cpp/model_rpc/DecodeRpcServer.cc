@@ -1060,6 +1060,11 @@ DecodeRpcServer::LoadCacheResult DecodeRpcServer::loadCacheAsyncForTp(DecodeGene
 DecodeRpcServer::LoadCacheResult DecodeRpcServer::loadCache(const LoadKVCacheContext& load_context) {
     RTP_LLM_PROFILE_FUNCTION();
     AtomicGuard request_guard(onflight_load_cache_requests_);
+    auto copy_lifetime = std::make_shared<RequestBlockBuffer::CopyLifetime>();
+    autil::ScopeGuard finish_copies([copy_lifetime] {
+        std::unique_lock lock(copy_lifetime->mutex);
+        copy_lifetime->open = false;
+    });
     const auto& request_key   = load_context.request_key;
     auto        cache_manager = engine_->resourceContext().cache_manager;
     const auto& cache_config  = cache_manager->cacheConfig();
@@ -1239,6 +1244,7 @@ DecodeRpcServer::LoadCacheResult DecodeRpcServer::loadCache(const LoadKVCacheCon
                 auto request_key = makeTaggedRequestKey(load_context.request_id, layer_id, tag);
                 auto load_layer_cache =
                     std::make_shared<RequestBlockBuffer>(std::to_string(load_context.request_id), request_key);
+                load_layer_cache->copy_lifetime = copy_lifetime;
 
                 const auto& block_ids = load_context.blockIdsForGroup(tag).blocks();
                 auto        block_num = block_ids.size();
@@ -1378,6 +1384,7 @@ DecodeRpcServer::LoadCacheResult DecodeRpcServer::loadCache(const LoadKVCacheCon
                             auto request_key      = makeTaggedRequestKey(load_context.request_id, layer_id, tag);
                             auto load_layer_cache = std::make_shared<RequestBlockBuffer>(
                                 std::to_string(load_context.request_id), request_key);
+                            load_layer_cache->copy_lifetime = copy_lifetime;
 
                             const auto& block_ids = load_context.blockIdsForGroup(tag).blocks();
                             auto        block_num = block_ids.size();

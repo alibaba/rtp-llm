@@ -35,6 +35,7 @@ public:
     void Run() override;
 
 private:
+    CacheStoreErrorCode copyResponseBlocks();
     void end(bool success, CacheStoreErrorCode ec);
 
 private:

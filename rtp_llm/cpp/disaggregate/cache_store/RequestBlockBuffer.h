@@ -29,6 +29,12 @@ public:
 //  request 关联的 block buffer
 class RequestBlockBuffer {
 public:
+    struct CopyLifetime {
+        std::shared_mutex mutex;
+        bool open = true;
+    };
+    std::shared_ptr<CopyLifetime> copy_lifetime;
+
     RequestBlockBuffer(const std::string& requestid, const std::string& request_key = "");
     RequestBlockBuffer(const std::string& requestid, std::shared_ptr<torch::Event> event);
 

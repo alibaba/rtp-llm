@@ -6,6 +6,7 @@
 #include "autil/LockFreeThreadPool.h"
 
 #include <cstring>
+#include <algorithm>
 #include <vector>
 
 namespace rtp_llm {
@@ -294,9 +295,37 @@ NormalCacheStore::loadBuffers(const std::vector<std::shared_ptr<RequestBlockBuff
         return nullptr;
     }
 
-    auto load_context = std::make_shared<LoadContext>(shared_from_this(), memory_util_->isRdmaMode());
+    const bool rdma = memory_util_->isRdmaMode();
+    auto load_context = std::make_shared<LoadContext>(shared_from_this(), rdma);
+    // A TCP response contains the payload. Bound coalescing by both bytes and the
+    // number of layer/tag buffers so early layers can still return independently.
+    std::vector<std::shared_ptr<RequestBlockBuffer>> batches;
+    if (!rdma) {
+        constexpr size_t max_bytes = 16 * 1024 * 1024;
+        constexpr size_t max_tags = 4;
+        size_t tags = 0;
+        for (const auto& buffer : request_block_buffers) {
+            const size_t bytes = buffer->getBlocksSize();
+            const auto blocks = buffer->getBlocks();
+            if (batches.empty() || tags == max_tags || bytes > max_bytes
+                || batches.back()->getRequestId() != buffer->getRequestId()
+                || batches.back()->copy_lifetime != buffer->copy_lifetime
+                || batches.back()->getBlocksSize() > max_bytes - bytes
+                || std::any_of(blocks.begin(), blocks.end(), [&](const auto& entry) {
+                       return batches.back()->getBlock(entry.first) != nullptr;
+                   })) {
+                batches.push_back(std::make_shared<RequestBlockBuffer>(buffer->getRequestId(), buffer->getRequestKey()));
+                batches.back()->copy_lifetime = buffer->copy_lifetime;
+                tags = 0;
+            }
+            for (const auto& entry : blocks) {
+                batches.back()->addBlock(entry.second);
+            }
+            ++tags;
+        }
+    }
     load_context->load(
-        request_block_buffers, ip, port, rdma_port, timeout_ms, check_cancel_func, partition_count, partition_id);
+        rdma ? request_block_buffers : batches, ip, port, rdma_port, timeout_ms, check_cancel_func, partition_count, partition_id);
     return load_context;
 }
 
