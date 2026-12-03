@@ -1,5 +1,5 @@
 load("//:def.bzl", "cc_test_wrapper", "copts")
-load("//bazel:arch_select.bzl", "no_block_copy_link_deps", "torch_deps")
+load("//bazel:arch_select.bzl", "exec_batch_copy_link_deps", "no_block_copy_link_deps", "torch_deps")
 
 cc_test = cc_test_wrapper
 
@@ -24,7 +24,7 @@ test_deps = [
     "//rtp_llm/cpp/cache/block_tree_cache",
     "@com_google_googletest//:gtest",
     "@com_google_googletest//:gtest_main",
-] + cuda13_torch_link_deps + torch_deps() + no_block_copy_link_deps()
+] + cuda13_torch_link_deps + torch_deps() + no_block_copy_link_deps() + exec_batch_copy_link_deps()
 
 scenario_test_deps = [
     "//rtp_llm/cpp/cache:coordinator_cache_manager",
@@ -32,7 +32,7 @@ scenario_test_deps = [
     "//rtp_llm/cpp/cache/block_tree_cache/test:block_tree_cache_test_utils",
     "@com_google_googletest//:gtest",
     "@com_google_googletest//:gtest_main",
-] + cuda13_torch_link_deps
+] + cuda13_torch_link_deps + exec_batch_copy_link_deps()
 
 cc_test(
     name = "eviction_heap_test",

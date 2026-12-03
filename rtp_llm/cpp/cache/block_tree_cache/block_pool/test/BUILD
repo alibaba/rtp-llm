@@ -1,5 +1,5 @@
 load("//:def.bzl", "cc_test_wrapper", "copts")
-load("//bazel:arch_select.bzl", "torch_deps")
+load("//bazel:arch_select.bzl", "exec_batch_copy_link_deps", "torch_deps")
 
 cc_test = cc_test_wrapper
 
@@ -31,7 +31,7 @@ pool_test_deps = [
     "//rtp_llm/cpp/utils:core_utils",
     "@com_google_googletest//:gtest",
     "@com_google_googletest//:gtest_main",
-] + cuda13_torch_link_deps + torch_deps()
+] + cuda13_torch_link_deps + torch_deps() + exec_batch_copy_link_deps()
 
 cc_test(
     name = "host_block_pool_test",

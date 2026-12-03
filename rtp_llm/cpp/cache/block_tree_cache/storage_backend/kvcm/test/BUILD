@@ -1,4 +1,5 @@
 load("//:def.bzl", "cc_test_wrapper", "copts")
+load("//bazel:arch_select.bzl", "exec_batch_copy_link_deps")
 
 cc_test(
     name = "sdk_buffer_safety_test",
@@ -91,7 +92,7 @@ cc_test_wrapper(
         "//:using_remote_kv_cache": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    deps = kvcm_backend_test_deps + [
+    deps = kvcm_backend_test_deps + exec_batch_copy_link_deps() + [
         "//rtp_llm/cpp/cache:cache",
         "//rtp_llm/cpp/cache/block_tree_cache",
         "//rtp_llm/cpp/cache/block_tree_cache:transfer_task_registry",
@@ -120,7 +121,7 @@ cc_test_wrapper(
         "//:using_remote_kv_cache": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    deps = kvcm_backend_test_deps + [
+    deps = kvcm_backend_test_deps + exec_batch_copy_link_deps() + [
         "//rtp_llm/cpp/cache:cache",
         "//rtp_llm/cpp/cache/block_tree_cache",
         "//rtp_llm/cpp/cache/block_tree_cache:transfer_task_registry",

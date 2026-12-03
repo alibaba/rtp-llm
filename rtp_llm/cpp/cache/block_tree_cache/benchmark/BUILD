@@ -183,6 +183,7 @@ cc_test(
         ":online_tree_scheduler",
         ":tree_benchmark_runner",
         ":tree_workload_generator",
+        "//:rtp_compute_ops",
         "//rtp_llm/cpp/cache:coordinator_cache_manager",
         "//rtp_llm/cpp/cache/block_tree_cache/test:block_tree_cache_test_utils",
         "@com_google_googletest//:gtest",
@@ -212,6 +213,8 @@ cc_binary(
         ":benchmark_cli",
         ":transfer_benchmark_runner",
         ":tree_benchmark_runner",
+        "//:rtp_compute_ops",
+        "//rtp_llm/cpp/cache:coordinator_cache_manager",
     ] + select({
         "@//:using_cuda": [
             "@local_config_cuda//cuda:cuda_headers",

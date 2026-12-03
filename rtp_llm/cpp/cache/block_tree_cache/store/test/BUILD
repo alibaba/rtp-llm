@@ -1,5 +1,5 @@
 load("//:def.bzl", "cc_test_wrapper", "copts")
-load("//bazel:arch_select.bzl", "no_block_copy_link_deps", "torch_deps")
+load("//bazel:arch_select.bzl", "exec_batch_copy_link_deps", "no_block_copy_link_deps", "torch_deps")
 
 cc_test = cc_test_wrapper
 
@@ -27,7 +27,7 @@ test_deps = [
     "//rtp_llm/cpp/cache:cache_async_context",
     "@com_google_googletest//:gtest",
     "@com_google_googletest//:gtest_main",
-] + cuda13_torch_link_deps + torch_deps() + no_block_copy_link_deps()
+] + cuda13_torch_link_deps + torch_deps() + no_block_copy_link_deps() + exec_batch_copy_link_deps()
 
 cc_test(
     name = "block_tree_storer_test",
