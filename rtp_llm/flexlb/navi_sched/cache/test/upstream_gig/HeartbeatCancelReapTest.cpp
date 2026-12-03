@@ -5,6 +5,8 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <set>
+#include <vector>
 
 namespace multi_call {
 static bool waitEmpty(const std::shared_ptr<HeartbeatServerStreamQueue> &queue) {
@@ -61,6 +63,8 @@ TEST(HeartbeatCancelReapTest, activeStreamSurvivesCancelledPeer) {
     auto active = stream(manager), closed = stream(manager);
     queue->addStream(active); active->setOwnerQueue(queue);
     queue->addStream(closed); closed->setOwnerQueue(queue);
+    ASSERT_NE(active->getClientId(), closed->getClientId());
+    ASSERT_EQ(2u, queue->getStreamMap()->size());
     cancel(closed);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (queue->getStreamMap()->size()!=1 && std::chrono::steady_clock::now()<deadline) { std::this_thread::yield(); }
@@ -73,13 +77,23 @@ TEST(HeartbeatCancelReapTest, concurrentAddCancelAndFlushDoesNotLoseUpdates) {
     auto queue = std::make_shared<HeartbeatServerStreamQueue>(1);
     ASSERT_TRUE(queue->init());
     auto active = stream(manager); queue->addStream(active); active->setOwnerQueue(queue);
-    auto run = [&] {
-        for (size_t i=0;i<128;++i) {
-            auto value = stream(manager);
-            queue->addStream(value); value->setOwnerQueue(queue); cancel(value); cancel(value);
+    std::vector<HeartbeatServerStreamPtr> values;
+    std::set<int64_t> ids{active->getClientId()};
+    for (size_t i=0;i<256;++i) {
+        values.push_back(stream(manager));
+        ASSERT_TRUE(ids.insert(values.back()->getClientId()).second);
+    }
+    auto add = [&](size_t begin) {
+        for(size_t i=begin;i<begin+128;++i) {
+            queue->addStream(values[i]); values[i]->setOwnerQueue(queue);
         }
     };
-    std::thread first(run), second(run); first.join(); second.join();
+    std::thread first(add,0), second(add,128); first.join(); second.join();
+    ASSERT_EQ(257u,queue->getStreamMap()->size());
+    auto close = [&](size_t begin) {
+        for(size_t i=begin;i<begin+128;++i) { cancel(values[i]); cancel(values[i]); }
+    };
+    std::thread closeFirst(close,0), closeSecond(close,128); closeFirst.join(); closeSecond.join();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (queue->getStreamMap()->size()!=1 && std::chrono::steady_clock::now()<deadline) { std::this_thread::yield(); }
     ASSERT_EQ(1u,queue->getStreamMap()->size());
