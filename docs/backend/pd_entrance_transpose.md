@@ -83,7 +83,7 @@ Decode Stream 首次进入 RUNNING 时上报 `rtp_llm_p2p_connector_decode_hando
 | `P2P_LEASE_QUERY_TIMEOUT_MS` | 500 ms | Decode 单轮 lease 查询超时，可调低，内部上限为 500 ms |
 | `P2P_CANCEL_BROADCAST_TIMEOUT_MS` | 1000 ms | P2P 取消广播的 gRPC 超时 |
 | `P2P_CANCELLED_KEYS_TTL_MS` | 3600000 ms | 保留已取消请求的记录，用于拒绝迟到的传输 |
-| `CACHE_STORE_TCP_WORKER_QUEUE_SIZE` | 500 | TCP/RDMA 控制面的 worker 队列容量 |
+| `CACHE_STORE_TCP_WORKER_QUEUE_SIZE` | 5000 | TCP/RDMA 控制面的 worker 队列容量 |
 | `RDMA_TRANSFER_WORKER_THREAD_COUNT` | 16 | RDMA 传输 worker 线程数 |
 | `RDMA_TRANSFER_WORKER_QUEUE_SIZE` | 100 | RDMA 传输 worker 队列容量 |
 | `P2P_RDMA_ENABLE_H2D_COPY` | false | 启用 pinned host staging 后再做 H2D copy |

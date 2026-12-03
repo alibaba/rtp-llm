@@ -143,8 +143,8 @@ def init_cache_store_group_args(parser, cache_store_config):
         env_name="CACHE_STORE_TCP_WORKER_QUEUE_SIZE",
         bind_to=(cache_store_config, "cache_store_tcp_worker_queue_size"),
         type=int,
-        default=500,
-        help="P2P TCP/RDMA 控制面 worker 线程池（tcp_server_rpc_threadpool）队列深度，默认 500。",
+        default=5000,
+        help="P2P TCP/RDMA 控制面 worker 线程池（tcp_server_rpc_threadpool）队列深度，默认 5000。",
     )
     cache_store_group.add_argument(
         "--rdma_transfer_worker_thread_count",
