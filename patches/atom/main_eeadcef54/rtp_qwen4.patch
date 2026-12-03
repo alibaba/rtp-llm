@@ -564,10 +564,10 @@ index 9ed809f..4f0d242 100644
  
 diff --git a/atom/model_ops/qwen38_moe_dispatch.py b/atom/model_ops/qwen38_moe_dispatch.py
 new file mode 100644
-index 0000000..9caafbe
+index 0000000..90d7404
 --- /dev/null
 +++ b/atom/model_ops/qwen38_moe_dispatch.py
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,261 @@
 +"""Shape-specific gfx942 EP MoE dispatch for channel-scaled FP8 weights."""
 +
 +from contextvars import ContextVar
@@ -609,6 +609,12 @@ index 0000000..9caafbe
 +        return None
 +    rows = hidden_states.shape[0]
 +    if rows not in (3, 6, 12) and not (rows in (4, 8) and rtp_single_verify.get()):
++        if router_logits is None:
++            return _maybe_prefill_fmoe_g1u1(
++                hidden_states, w1, w2, topk_weights, topk_ids, expert_mask,
++                activation, quant_type, doweight_stage1, w1_scale, w2_scale,
++                a1_scale, a2_scale, swiglu_limit, gate_mode, scheduled_tokens,
++            )
 +        return None
 +    if (
 +        hidden_states.shape[1] != 2560
@@ -682,6 +688,147 @@ index 0000000..9caafbe
 +        swiglu_limit,
 +        presorted=presorted,
 +    )
++
++
++_ENABLE_PREFILL_FAST_MOE = os.environ.get("ATOM_QWEN38_MOE_PREFILL_FAST", "1") == "1"
++_PREFILL_CFG_CACHE = {}
++_PREFILL_SCRATCH = {}
++
++
++def _get_prefill_1stage_cfg(rows: int, device_index: int):
++    from aiter import dtypes
++    from aiter.fused_moe import get_2stage_cfgs, get_padded_M
++
++    padded_m = get_padded_M(rows)
++    key = (padded_m, device_index)
++    res = _PREFILL_CFG_CACHE.get(key)
++    if res is not None:
++        return res
++    cfg = get_2stage_cfgs(
++        padded_m, 2560, 640, 257, 12,
++        dtypes.bf16, dtypes.fp8, dtypes.fp8, QuantType.per_Token,
++        True, ActivationType.Silu, False, 0, 0, True,
++    )
++    if cfg.run_1stage == 1 and hasattr(cfg.stage1, "keywords"):
++        kname = cfg.stage1.keywords.get("kernelName", "")
++        res = (int(cfg.block_m), kname)
++    else:
++        res = (0, "")
++    _PREFILL_CFG_CACHE[key] = res
++    return res
++
++
++def _get_prefill_scratch(rows: int, block_m: int, device: torch.device):
++    import aiter
++
++    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
++    ws_sz = aiter.moe_sorting_opus_get_workspace_size(rows, 514, 12, 0, dev_idx)
++    max_tok_pad = rows * 12 + 514 * block_m - 12
++    max_m_blocks = (max_tok_pad + block_m - 1) // block_m
++    entry = _PREFILL_SCRATCH.get(dev_idx)
++    if (
++        entry is None
++        or entry["max_tok_pad"] < max_tok_pad
++        or entry["max_m_blocks"] < max_m_blocks
++        or entry["rows"] < rows
++        or entry["ws_sz"] < ws_sz
++    ):
++        cap_rows = max(rows, entry["rows"] if entry else 0)
++        cap_tok = max(max_tok_pad, entry["max_tok_pad"] if entry else 0)
++        cap_blk = max(max_m_blocks, entry["max_m_blocks"] if entry else 0)
++        cap_ws = max(ws_sz, entry["ws_sz"] if entry else 0)
++        entry = {
++            "rows": cap_rows,
++            "max_tok_pad": cap_tok,
++            "max_m_blocks": cap_blk,
++            "ws_sz": cap_ws,
++            "sorted_ids": torch.empty(cap_tok, dtype=torch.int32, device=device),
++            "sorted_weights": torch.empty(cap_tok, dtype=torch.float32, device=device),
++            "sorted_expert_ids": torch.empty(cap_blk, dtype=torch.int32, device=device),
++            "num_valid_ids": torch.empty(2, dtype=torch.int32, device=device),
++            "workspace": torch.empty(cap_ws, dtype=torch.uint8, device=device) if cap_ws > 0 else None,
++            "a1": torch.empty((cap_rows, 2560), dtype=torch.float8_e4m3fnuz, device=device),
++            "a1_scale": torch.empty((cap_rows, 1), dtype=torch.float32, device=device),
++        }
++        _PREFILL_SCRATCH[dev_idx] = entry
++    return (
++        entry["sorted_ids"][:max_tok_pad],
++        entry["sorted_weights"][:max_tok_pad],
++        entry["sorted_expert_ids"][:max_m_blocks],
++        entry["num_valid_ids"],
++        entry["workspace"][:ws_sz] if ws_sz > 0 else None,
++        entry["a1"][:rows],
++        entry["a1_scale"][:rows],
++    )
++
++
++def _maybe_prefill_fmoe_g1u1(
++    hidden_states, w1, w2, topk_weights, topk_ids, expert_mask,
++    activation, quant_type, doweight_stage1, w1_scale, w2_scale,
++    a1_scale, a2_scale, swiglu_limit, gate_mode, scheduled_tokens,
++):
++    if not _ENABLE_PREFILL_FAST_MOE or rtp_single_verify.get():
++        return None
++    rows = hidden_states.shape[0]
++    if rows < 64 or torch.cuda.is_current_stream_capturing():
++        return None
++    if (
++        hidden_states.shape[1] != 2560
++        or tuple(w1.shape) != (257, 1280, 2560)
++        or tuple(w2.shape) != (257, 2560, 640)
++        or tuple(topk_ids.shape) != (rows, 12)
++        or topk_weights.shape != topk_ids.shape
++        or topk_weights.dtype != torch.float32
++        or topk_ids.dtype != torch.int32
++        or hidden_states.dtype != torch.bfloat16
++        or w1.dtype != torch.float8_e4m3fnuz
++        or w2.dtype != w1.dtype
++        or quant_type != QuantType.per_Token
++        or activation != ActivationType.Silu
++        or doweight_stage1
++        or a1_scale is not None
++        or a2_scale is not None
++        or swiglu_limit not in (None, 0.0)
++        or gate_mode != "separated"
++        or scheduled_tokens is not None
++        or expert_mask is None
++        or tuple(expert_mask.shape) != (514,)
++        or expert_mask.device != hidden_states.device
++        or expert_mask.dtype != torch.int32
++        or w1_scale is None
++        or w2_scale is None
++        or tuple(w1_scale.shape) != (257, 1280, 1)
++        or tuple(w2_scale.shape) != (257, 2560, 1)
++        or w1_scale.dtype != torch.float32
++        or w2_scale.dtype != torch.float32
++        or not is_mi308x(hidden_states.device)
++    ):
++        return None
++    if not all(
++        t.is_contiguous()
++        for t in (hidden_states, w1, w2, topk_weights, topk_ids, w1_scale, w2_scale, expert_mask)
++    ):
++        return None
++    dev_idx = hidden_states.device.index if hidden_states.device.index is not None else torch.cuda.current_device()
++    block_m, kname = _get_prefill_1stage_cfg(rows, dev_idx)
++    if block_m <= 0:
++        return None
++    import aiter
++
++    sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, workspace, a1, a1_sc = _get_prefill_scratch(
++        rows, block_m, hidden_states.device
++    )
++    moe_buf = hidden_states.new_empty((rows, 2560))
++    aiter.moe_sorting_opus_fwd(
++        topk_ids, topk_weights, sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids,
++        moe_buf, 514, block_m, expert_mask, None, workspace, 0, None, None, None,
++    )
++    aiter.dynamic_per_token_scaled_quant(a1, hidden_states, a1_sc)
++    aiter.fmoe_g1u1(
++        moe_buf, a1, w1, w2, sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids,
++        12, a1_sc, w1_scale, w2_scale, kname, fc2_smooth_scale=None, activation=ActivationType.Silu,
++    )
++    return moe_buf
 diff --git a/atom/model_ops/qwen4_exp/gdn_verify_input.py b/atom/model_ops/qwen4_exp/gdn_verify_input.py
 new file mode 100644
 index 0000000..ef72c95
@@ -3478,7 +3625,7 @@ index 0000000..ee312f8
 +        metadata.rtp_ssm_non_spec_indices = reads
 +        runtime._linear_db_transaction.clear()
 diff --git a/atom/plugin/rtpllm/utils/qwen4_exp_context.py b/atom/plugin/rtpllm/utils/qwen4_exp_context.py
-index 27056ec..5ec2ee4 100644
+index 27056ec..a905f75 100644
 --- a/atom/plugin/rtpllm/utils/qwen4_exp_context.py
 +++ b/atom/plugin/rtpllm/utils/qwen4_exp_context.py
 @@ -6,6 +6,8 @@ from collections.abc import Iterator
@@ -4046,7 +4193,7 @@ index 27056ec..5ec2ee4 100644
 +            if (
 +                envs.ATOM_QSA_FLYDSL_ATTN
 +                and forward_context.context.is_prefill
-+                and not runtime._rtp_model_config.is_mtp
++                and (not runtime._rtp_model_config.is_mtp or int(logical.numel()) >= 64)
 +                and not getattr(full_inputs, "is_target_verify", False)
 +                and not in_capture
 +                and full_inputs.input_lengths.device.type == "cpu"
