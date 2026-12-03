@@ -2162,7 +2162,7 @@ index b73c532..59d9eb5 100644
          names = (
              "k_cache",
 diff --git a/atom/models/qwen4_exp.py b/atom/models/qwen4_exp.py
-index 5525266..f71101f 100644
+index 5525266..7d7dca2 100644
 --- a/atom/models/qwen4_exp.py
 +++ b/atom/models/qwen4_exp.py
 @@ -7,6 +7,8 @@ import re
@@ -2174,22 +2174,42 @@ index 5525266..f71101f 100644
  import torch
  from aiter import QuantType, dtypes
  from aiter.dist.communication_op import tensor_model_parallel_all_reduce
-@@ -447,6 +449,14 @@ class Qwen4ExpSparseMoeBlock(nn.Module):
+@@ -447,6 +449,19 @@ class Qwen4ExpSparseMoeBlock(nn.Module):
          # contract, including the real token count on padded rows.
          self.use_gfx942_tuned_moe = pad_align == 64 and not self.experts.use_ep
          install_stacked_expert_loaders(self.experts)
 +        self._small_verify_route = None
++        self._small_verify_router = None
 +        if self.fuse_shared and torch.version.hip:
 +            from atom.plugin.prepare import is_rtpllm
 +
 +            if is_rtpllm():
-+                from atom.plugin.rtpllm.utils.small_verify_route import try_qwen4_verify
++                from atom.plugin.rtpllm.utils.small_verify_route import (
++                    try_qwen4_router,
++                    try_qwen4_verify,
++                )
 +
 +                self._small_verify_route = try_qwen4_verify
++                self._small_verify_router = try_qwen4_router
          self._single_token_ok: bool | None = None
  
      def _single_token_supported(self) -> bool:
-@@ -488,7 +498,11 @@ class Qwen4ExpSparseMoeBlock(nn.Module):
+@@ -478,7 +493,13 @@ class Qwen4ExpSparseMoeBlock(nn.Module):
+         reduce-scatters it under sequence parallelism)."""
+         orig_shape = hidden_states.shape
+         hidden_states = hidden_states.view(-1, orig_shape[-1])
+-        logits = self.gate(hidden_states)
++        logits = (
++            self._small_verify_router(hidden_states, self.gate)
++            if hidden_states.shape[0] == 4 and self._small_verify_router is not None
++            else None
++        )
++        if logits is None:
++            logits = self.gate(hidden_states)
+         if self.fuse_shared:
+             # The tail logit is the shared expert's sigmoid gate.
+             if (
+@@ -488,7 +509,11 @@ class Qwen4ExpSparseMoeBlock(nn.Module):
              ):
                  out = self._single_token_experts(hidden_states, logits)
              else:
@@ -2202,7 +2222,7 @@ index 5525266..f71101f 100644
              if self.tp_size > 1 and reduce_results:
                  out = tensor_model_parallel_all_reduce(out)
              return out.view(orig_shape)
-@@ -577,6 +591,15 @@ class Qwen4ExpLinearAttention(nn.Module):
+@@ -577,6 +602,15 @@ class Qwen4ExpLinearAttention(nn.Module):
      ) -> None:
          super().__init__()
          self.quantized_inputs = False
@@ -2218,7 +2238,7 @@ index 5525266..f71101f 100644
          if quant_config is not None:
              qkv, z, b, a = (
                  quant_config.get_layer_quant_config(f"{prefix}.in_proj_{projection}")
-@@ -717,6 +740,16 @@ class Qwen4ExpLinearAttention(nn.Module):
+@@ -717,6 +751,16 @@ class Qwen4ExpLinearAttention(nn.Module):
              allow_aiter_flydsl=True,
          )
  
@@ -2235,7 +2255,7 @@ index 5525266..f71101f 100644
      def forward(
          self,
          hidden_states: torch.Tensor,
-@@ -727,6 +760,10 @@ class Qwen4ExpLinearAttention(nn.Module):
+@@ -727,6 +771,10 @@ class Qwen4ExpLinearAttention(nn.Module):
          num_tokens = hidden_states.shape[0]
          v_heads = self.num_v_heads // self.tp_size
          if self.quantized_inputs:
@@ -2246,7 +2266,7 @@ index 5525266..f71101f 100644
              qkvz = (
                  self.in_proj_qkvz(hidden_states)
                  if quantized is None
-@@ -735,7 +772,9 @@ class Qwen4ExpLinearAttention(nn.Module):
+@@ -735,7 +783,9 @@ class Qwen4ExpLinearAttention(nn.Module):
              mixed_qkv, z = qkvz.split(
                  [self.conv_dim // self.tp_size, self.value_dim // self.tp_size], dim=-1
              )
@@ -2257,7 +2277,7 @@ index 5525266..f71101f 100644
          else:
              projected = self.in_proj_qkvzba(hidden_states)
              mixed_qkv, z, b, a = projected.split(
-@@ -793,6 +832,16 @@ class _SequenceParallel:
+@@ -793,6 +843,16 @@ class _SequenceParallel:
          self.sdma = sdma if sdma is not None and sdma.fits(self.chunk) else None
          if self.sdma is not None:
              self.sdma_chunks = chunk_count(self.chunk)
@@ -2274,7 +2294,7 @@ index 5525266..f71101f 100644
  
      def shard(self, x: torch.Tensor) -> torch.Tensor:
          """Replicated `[T, ...]` -> this rank's rows (a view unless padded).
-@@ -803,7 +852,12 @@ class _SequenceParallel:
+@@ -803,7 +863,12 @@ class _SequenceParallel:
  
      def gather(self, x: torch.Tensor) -> torch.Tensor:
          """This rank's rows -> all `[T, ...]` rows."""
@@ -2288,7 +2308,7 @@ index 5525266..f71101f 100644
          return out[: self.num_tokens] if self.pad else out
  
      def scatter(self, x: torch.Tensor) -> "torch.Tensor | PendingReduceScatter":
-@@ -811,9 +865,21 @@ class _SequenceParallel:
+@@ -811,9 +876,21 @@ class _SequenceParallel:
          over SDMA a `PendingReduceScatter`, consumed by `mix_gather`."""
          if self.sdma is not None:
              return self.sdma.reduce_scatter(x, self.chunk, self.sdma_chunks)
@@ -2313,7 +2333,7 @@ index 5525266..f71101f 100644
  
      @staticmethod
      def resolve(pending):
-@@ -988,6 +1054,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
+@@ -988,6 +1065,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
          # `Qwen4ExpModel._sequence_parallel`) the consumer quantizes the
          # gathered rows itself, as the unsharded path does at that size.
          quant_dtype = None if sp is not None else self._attn_input_quant_dtype()
@@ -2323,7 +2343,7 @@ index 5525266..f71101f 100644
          if sp is not None:
              mixed, (hidden_states, raw) = sp.mix_gather(
                  self.attn_hyper_connection, hidden_states, pending
-@@ -1127,6 +1196,7 @@ class Qwen4ExpModel(nn.Module):
+@@ -1127,6 +1207,7 @@ class Qwen4ExpModel(nn.Module):
          self.config = config
          self.hc_count = int(config.hc_count)
          self.return_hc_state = atom_config.speculative_config is not None
@@ -2331,7 +2351,7 @@ index 5525266..f71101f 100644
  
          self.embed_tokens = VocabParallelEmbedding(
              config.vocab_size, config.hidden_size
-@@ -1181,7 +1251,11 @@ class Qwen4ExpModel(nn.Module):
+@@ -1181,7 +1262,11 @@ class Qwen4ExpModel(nn.Module):
          only does above `HC_QUANT_ROWS_MAX`. Sharding only above it keeps the
          two paths on the same quantization, whatever the env threshold. With
          no layer after the last PLE layer there is nothing to shard."""
@@ -4314,10 +4334,10 @@ index db73537..7e921b0 100644
      )
 diff --git a/atom/plugin/rtpllm/utils/qwen4_verify_route.hip b/atom/plugin/rtpllm/utils/qwen4_verify_route.hip
 new file mode 100644
-index 0000000..4fef8b9
+index 0000000..a484259
 --- /dev/null
 +++ b/atom/plugin/rtpllm/utils/qwen4_verify_route.hip
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,493 @@
 +#include <hip/hip_bfloat16.h>
 +#include <hip/hip_runtime.h>
 +#include <math.h>
@@ -4355,6 +4375,7 @@ index 0000000..4fef8b9
 +  order_desc(key[3], key[4]);
 +}
 +
++#ifdef QWEN4_VERIFY_EIGHT_ROWS
 +#ifdef QWEN4_VERIFY_EIGHT_ROWS
 +template <int M> __device__ void verify_route(const hip_bfloat16 *logits,
 +                                                 const int *shared_ids,
@@ -4581,6 +4602,235 @@ index 0000000..4fef8b9
 +  }
 +}
 +#endif
++#else
++
++constexpr int M = 4;
++
++__device__ __forceinline__ float bval_r(unsigned short b) {
++  return __uint_as_float(unsigned(b) << 16);
++}
++
++// Bandwidth-optimized M=4 BF16 router GEMM: [4, 2560] x [513, 2560]^T -> [4, 513].
++// One 64-lane wave per output column (4 columns per 256-thread block, grid=129), zero barriers.
++extern "C" __global__ void qwen4_router_m4(const hip_bfloat16 *__restrict__ x,
++                                           const hip_bfloat16 *__restrict__ w,
++                                           hip_bfloat16 *__restrict__ out) {
++  constexpr int K = 2560;
++  int col = blockIdx.x * 4 + (threadIdx.x >> 6);
++  if (col >= 513)
++    return;
++  int lane = threadIdx.x & 63;
++  float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
++  union Pack8 { uint4 raw; unsigned short h[8]; };
++  const uint4 *wt = reinterpret_cast<const uint4 *>(w + col * K);
++  const uint4 *x0 = reinterpret_cast<const uint4 *>(x + 0 * K);
++  const uint4 *x1 = reinterpret_cast<const uint4 *>(x + 1 * K);
++  const uint4 *x2 = reinterpret_cast<const uint4 *>(x + 2 * K);
++  const uint4 *x3 = reinterpret_cast<const uint4 *>(x + 3 * K);
++#pragma unroll
++  for (int i = lane; i < K / 8; i += 64) {
++    Pack8 a;  a.raw  = wt[i];
++    Pack8 v0; v0.raw = x0[i];
++    Pack8 v1; v1.raw = x1[i];
++    Pack8 v2; v2.raw = x2[i];
++    Pack8 v3; v3.raw = x3[i];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++      float aw = bval_r(a.h[j]);
++      acc0 = fmaf(aw, bval_r(v0.h[j]), acc0);
++      acc1 = fmaf(aw, bval_r(v1.h[j]), acc1);
++      acc2 = fmaf(aw, bval_r(v2.h[j]), acc2);
++      acc3 = fmaf(aw, bval_r(v3.h[j]), acc3);
++    }
++  }
++#pragma unroll
++  for (int off = 32; off; off >>= 1) {
++    acc0 += __shfl_down(acc0, off, 64);
++    acc1 += __shfl_down(acc1, off, 64);
++    acc2 += __shfl_down(acc2, off, 64);
++    acc3 += __shfl_down(acc3, off, 64);
++  }
++  if (lane == 0) {
++    out[0 * 513 + col] = hip_bfloat16(acc0);
++    out[1 * 513 + col] = hip_bfloat16(acc1);
++    out[2 * 513 + col] = hip_bfloat16(acc2);
++    out[3 * 513 + col] = hip_bfloat16(acc3);
++  }
++}
++
++extern "C" __global__ void qwen4_verify_route_m4(const hip_bfloat16 *__restrict__ logits,
++                                                 const int *__restrict__ shared_ids,
++                                                 const int *__restrict__ mask,
++                                                 int *__restrict__ tokens,
++                                                 float *__restrict__ weights,
++                                                 int *__restrict__ experts,
++                                                 int *__restrict__ sizes,
++                                                 hip_bfloat16 *__restrict__ out,
++                                                 const int *__restrict__ valid_rows) {
++  constexpr int T = M * 64;
++  int t = threadIdx.x, row = t >> 6, lane = t & 63;
++  int live_rows = valid_rows ? *valid_rows : M;
++  if (blockIdx.x) {
++    int i = (blockIdx.x - 1) * T + t;
++    if (i < (M * 2560) / 4)
++      reinterpret_cast<uint64_t *>(out)[i] = 0ull;
++    return;
++  }
++  __shared__ unsigned hits[kGlobalExperts];
++  __shared__ int group[kGlobalExperts];
++  __shared__ int w_act[8], w_loc[8];
++  __shared__ int total_groups;
++  __shared__ int route_id[M][12];
++  __shared__ float route_w[M][12];
++
++  hits[t] = 0u;
++  hits[t + 256] = 0u;
++  if (t < 2)
++    hits[512 + t] = 0u;
++
++  const unsigned short *row_logits = reinterpret_cast<const unsigned short *>(logits + row * 513);
++  unsigned key[8];
++#pragma unroll
++  for (int j = 0; j < 8; ++j) {
++    int id = lane + (j << 6);
++    unsigned b = row_logits[id];
++    if ((b & 0x7FFFu) == 0u)
++      b = 0u;
++    unsigned ordered = (b & 32768u) ? (b ^ 65535u) : (b ^ 32768u);
++    key[j] = (ordered << 10) | (511u - id);
++  }
++  sort_lane_keys(key);
++
++  float first = 0.f;
++  float my_w = 0.f;
++  int my_e = -1;
++  bool active_row = row < live_rows;
++#pragma unroll
++  for (int k = 0; k < 10; ++k) {
++    unsigned best = key[0];
++#pragma unroll
++    for (int d = 32; d; d >>= 1)
++      best = max(best, __shfl_xor(best, d, 64));
++    if (key[0] == best) {
++#pragma unroll
++      for (int j = 0; j < 7; ++j)
++        key[j] = key[j + 1];
++      key[7] = 0;
++    }
++    unsigned b = best >> 10;
++    b = (b & 32768u) ? (b ^ 32768u) : (b ^ 65535u);
++    float x = __uint_as_float(b << 16);
++    if (k == 0)
++      first = x;
++    if (lane == k) {
++      my_e = active_row ? (511 - int(best & 511u)) : -1;
++      my_w = __expf(x - first);
++    }
++  }
++  float wsum = (lane < 10) ? my_w : 0.f;
++#pragma unroll
++  for (int off = 8; off; off >>= 1)
++    wsum += __shfl_xor(wsum, off, 16);
++  if (lane < 10) {
++    my_w /= wsum;
++  } else if (lane == 10 || lane == 11) {
++    my_e = active_row ? shared_ids[row * 12 + lane] : -1;
++    my_w = !active_row
++               ? 0.f
++               : (lane == 10 ? (1.f / (1.f + __expf(-bval_r(row_logits[512]))))
++                             : 1.f);
++  }
++
++  __syncthreads();
++  if (lane < 12) {
++    route_id[row][lane] = my_e;
++    route_w[row][lane] = my_w;
++    if (my_e >= 0 && mask[my_e])
++      atomicOr(&hits[my_e], 1u << row);
++  }
++  __syncthreads();
++
++  // Single-pass 514-expert prefix sum (1 block sync instead of 9).
++  bool loc0 = mask[t], act0 = loc0 && hits[t];
++  bool loc1 = mask[t + 256], act1 = loc1 && hits[t + 256];
++  unsigned long long av0 = __ballot(act0), lv0 = __ballot(loc0);
++  unsigned long long av1 = __ballot(act1), lv1 = __ballot(loc1);
++  unsigned long long prior = (1ull << lane) - 1ull;
++  if (lane == 0) {
++    w_act[row] = __popcll(av0);
++    w_loc[row] = __popcll(lv0);
++    w_act[row + 4] = __popcll(av1);
++    w_loc[row + 4] = __popcll(lv1);
++  }
++  __syncthreads();
++
++  int off_a0 = 0, off_l0 = 0;
++#pragma unroll
++  for (int i = 0; i < 4; ++i)
++    if (i < row) {
++      off_a0 += w_act[i];
++      off_l0 += w_loc[i];
++    }
++  int off_a1 = 0, off_l1 = 0;
++#pragma unroll
++  for (int i = 0; i < 8; ++i)
++    if (i < row + 4) {
++      off_a1 += w_act[i];
++      off_l1 += w_loc[i];
++    }
++
++  if (act0) {
++    int g = off_a0 + __popcll(av0 & prior);
++    group[t] = g;
++    experts[g] = off_l0 + __popcll(lv0 & prior);
++  }
++  if (act1) {
++    int g = off_a1 + __popcll(av1 & prior);
++    group[t + 256] = g;
++    experts[g] = off_l1 + __popcll(lv1 & prior);
++  }
++
++  if (t == 0) {
++    int tot = 0, tloc = 0;
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++      tot += w_act[i];
++      tloc += w_loc[i];
++    }
++    for (int e = 512; e < kGlobalExperts; ++e) {
++      if (mask[e]) {
++        if (hits[e]) {
++          group[e] = tot;
++          experts[tot++] = tloc;
++        }
++        ++tloc;
++      }
++    }
++    total_groups = tot;
++    sizes[0] = tot * 16;
++    sizes[1] = live_rows;
++  }
++  __syncthreads();
++
++  int nslots = total_groups * 16;
++  for (int i = t; i < nslots; i += T) {
++    tokens[i] = (12 << 24) | M;
++    weights[i] = 0.f;
++  }
++  __syncthreads();
++
++  if (lane < 12) {
++    int e = route_id[row][lane];
++    if (e >= 0 && mask[e]) {
++      unsigned bits = hits[e];
++      int off = __popc(bits & ((1u << row) - 1)), start = group[e] * 16;
++      tokens[start + off] = (lane << 24) | row;
++      weights[start + off] = route_w[row][lane];
++    }
++  }
++}
++
++#endif
 diff --git a/atom/plugin/rtpllm/utils/replay_hybrid.py b/atom/plugin/rtpllm/utils/replay_hybrid.py
 new file mode 100644
 index 0000000..8e96f54
@@ -4702,10 +4952,10 @@ index 0000000..f7032b1
 +    return bool(torch.version.hip)
 diff --git a/atom/plugin/rtpllm/utils/small_verify_route.py b/atom/plugin/rtpllm/utils/small_verify_route.py
 new file mode 100644
-index 0000000..32dfc5d
+index 0000000..92f1443
 --- /dev/null
 +++ b/atom/plugin/rtpllm/utils/small_verify_route.py
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,125 @@
 +"""MI308X Qwen4 verifier route layout consumed by the sorted FlyDSL GEMMs."""
 +import ctypes
 +import logging
@@ -4765,7 +5015,8 @@ index 0000000..32dfc5d
 +    args = (_ptr * len(values))(*(ctypes.cast(ctypes.byref(p), _ptr) for p in values))
 +    # One routing CTA followed by 40 CTAs that clear the GEMM2 accumulation buffer.
 +    stream = torch.cuda.current_stream(device)
-+    _check(hip.hipModuleLaunchKernel(function, 41, 1, 1, rows * 64, 1, 1, 0,
++    grid_x = 11 if rows == 4 else 41
++    _check(hip.hipModuleLaunchKernel(function, grid_x, 1, 1, rows * 64, 1, 1, 0,
 +                                     _ptr(stream.cuda_stream), args, None))
 +    return tokens, weights, experts, sizes, output
 +
@@ -4796,6 +5047,40 @@ index 0000000..32dfc5d
 +        getattr(ex, "w13_input_scale", None), getattr(ex, "w2_input_scale", None),
 +        getattr(ex, "swiglu_limit", 0.0), "separated", None, router_logits=logits,
 +    )
++
++
++@lru_cache(None)
++def _router_kernel(device):
++    hip, module, _ = _kernel(device, 4)
++    function = _ptr()
++    with torch.cuda.device(device):
++        _check(hip.hipModuleGetFunction(ctypes.byref(function), module, b"qwen4_router_m4"))
++    return hip, module, function
++
++
++def try_qwen4_router(hidden_states, gate):
++    if not (_ENABLED and is_rtpllm() and rtp_single_verify.get() and is_mi308x(hidden_states.device)):
++        return None
++    weight = getattr(gate, "weight", None)
++    if (
++        weight is None
++        or getattr(gate, "bias", None) is not None
++        or hidden_states.shape != (4, 2560)
++        or weight.shape != (513, 2560)
++        or hidden_states.dtype != torch.bfloat16
++        or weight.dtype != torch.bfloat16
++        or not hidden_states.is_contiguous()
++        or not weight.is_contiguous()
++    ):
++        return None
++    out = hidden_states.new_empty((4, 513))
++    hip, _, function = _router_kernel(hidden_states.device)
++    values = [_ptr(t.data_ptr()) for t in (hidden_states, weight, out)]
++    args = (_ptr * 3)(*(ctypes.cast(ctypes.byref(p), _ptr) for p in values))
++    stream = torch.cuda.current_stream(hidden_states.device)
++    _check(hip.hipModuleLaunchKernel(function, 129, 1, 1, 256, 1, 1, 0,
++                                     _ptr(stream.cuda_stream), args, None))
++    return out
 diff --git a/atom/plugin/rtpllm/utils/split_ssm_storage.py b/atom/plugin/rtpllm/utils/split_ssm_storage.py
 new file mode 100644
 index 0000000..5fb9e36

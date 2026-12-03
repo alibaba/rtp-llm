@@ -4,7 +4,7 @@
   "components": {
     "atom": {
       "patch": "rtp_qwen4.patch",
-      "patch_sha256": "7c151f002be55d02526f865d7c885228923b9681dd42b0ff75a7f0777ec0d79c",
+      "patch_sha256": "f7dbcfe8b28ae076225bbb851a4cc57b0a67c5e65cd16a6a1da687a13343694e",
       "source_files_sha256": {
         "atom/model_ops/attention_gdn.py": "60974b4e127e90de9daa74fd6112052d633a6c6408b7f61eb10f247ad49e36af",
         "atom/model_ops/attentions/qwen4_exp_attn.py": "51d1672b417c91c5324f87e0beaf7299db1a7b89349115e677d889e46f91a0d3",
@@ -74,7 +74,7 @@
         "atom/model_ops/qwen4_exp/packed_hc_verify.py": "13b3bfc1eb7d95bf49df239cdedcce3df6133df4a998b7432c177cac1099819d",
         "atom/model_ops/qwen4_exp/ple_layer.py": "2f9dd4697aed242e22728ce24e19d11138657c4f8b5726e21bd3f831c4b20fff",
         "atom/model_ops/qwen4_exp/qsa_attention.py": "f0e7fff85b4ef612bcd61e1a36f5bc773c1007b0aa6e5ddb264a2d03409a09d9",
-        "atom/models/qwen4_exp.py": "383686f4d82450cca08cbce7818a78bbca099f630ece5fe498322b4adc945c2d",
+        "atom/models/qwen4_exp.py": "13f21e8d04888fbc7a5507ff4aabdb4d5723f833eff2a6b2388bcfcdbd73fe45",
         "atom/models/qwen4_exp_mtp.py": "cb52ce5b1395888b86e0b6d3c973340234fc83ea5449a5efb563df51d1b3d9e6",
         "atom/plugin/config.py": "46024b23d60b2329ddea1731c96d849ba913d17f3d2f3a4415f146cb6d5a0292",
         "atom/plugin/rtpllm/models/base_model_wrapper.py": "18cf80ba2b639f2aa87e516674659e1404102219e86a663bfaf917b17aeea482",
@@ -86,10 +86,10 @@
         "atom/plugin/rtpllm/utils/linear_double_buffer.py": "691011611834cf6c2aa6717b08e5a3a39f0f07fc135d50f848529fc836d46122",
         "atom/plugin/rtpllm/utils/qwen4_exp_context.py": "379e0d84dc26ad46b13fbd98e4de590c9fd0933a209ed46cb0f60201d0c1d7a4",
         "atom/plugin/rtpllm/utils/qwen4_exp_prefix_cache.py": "cf9e8be40c102c2c851bdd6cc214497195efca6fbdbef65876699a9600f34624",
-        "atom/plugin/rtpllm/utils/qwen4_verify_route.hip": "a493b80050186031b6aeeb17815aee6c9f6a306157ed94ff602521e21ac15740",
+        "atom/plugin/rtpllm/utils/qwen4_verify_route.hip": "f0c1803cb52ce598dde090faf7ad78116f575598804579ddaf79249ef8f7779f",
         "atom/plugin/rtpllm/utils/replay_hybrid.py": "8864542e137735d8b8a13f694bc00b2aa2d7cb9dc63a4cde0f689cd20d42a19c",
         "atom/plugin/rtpllm/utils/replay_policy.py": "fb498cf76628a4cb2b6743cd4c6288b0835d526e2967fc842e52ccd99fcdfa2a",
-        "atom/plugin/rtpllm/utils/small_verify_route.py": "bdcd2ed3426afa89b2f493ea5c9bec9bb35d5aa3471c50c35e9b46db59de6494",
+        "atom/plugin/rtpllm/utils/small_verify_route.py": "4d60b83c597a21b407f9adb20a5702d20df08e46a6278f1046c6ce9ec4297104",
         "atom/plugin/rtpllm/utils/split_ssm_storage.py": "f48d817072c91c75338448c14c04e731b57816c089823be7461c195d00472575",
         "atom/plugin/rtpllm/utils/topk512.py": "282bb5ab13470524de10816c7a2760042dcb67f3935a432791e6a31474c73502",
         "atom/plugin/rtpllm/utils/topk_compat.py": "0af91f767f3715d2f68b9e4822d21e01910d681a7c1c78fcf9324f55897bad9c",
