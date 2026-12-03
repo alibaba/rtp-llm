@@ -77,5 +77,32 @@ class GatedResidualTest(unittest.TestCase):
                 graph.reset()
 
 
+class LargeBf16MixTest(unittest.TestCase):
+    @unittest.skipUnless(
+        torch.cuda.is_available()
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability() == (12, 0),
+        "SM120 is required",
+    )
+    def test_tp2_large_projection_matches_dense_mix(self):
+        from rtp_llm.models_py.triton_kernels.gated_residual.mix import (
+            fused_mix_reduce,
+            try_large_bf16_up_mix,
+        )
+
+        torch.manual_seed(133)
+        x = torch.randn(49152, 320, device="cuda", dtype=torch.bfloat16)
+        w = torch.randn(10240, 320, device=x.device, dtype=x.dtype) * 0.03
+        n = torch.randn(49152, 10240, device=x.device, dtype=x.dtype)
+        for rows in (32769, 36865, 49151, 49152):
+            with self.subTest(rows=rows):
+                expected = fused_mix_reduce(
+                    torch.nn.functional.linear(x[:rows], w), n[:rows], 4
+                )
+                actual = try_large_bf16_up_mix(x[:rows], w, n[:rows], 4)
+                self.assertTrue(torch.equal(actual, expected))
+        self.assertIsNone(try_large_bf16_up_mix(x[:32768], w, n[:32768], 4))
+
+
 if __name__ == "__main__":
     unittest.main()

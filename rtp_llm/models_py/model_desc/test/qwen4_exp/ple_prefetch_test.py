@@ -96,40 +96,55 @@ class Qwen4ExpPLEPrefetchTest(PLERuntimeFixture, TestCase):
     def test_async_prefetch_ragged_prefill_preserves_every_page_and_prefix(self):
         embedding = self._enable_async_cpu_ple()
         device = torch.device("cuda")
-        with self.subTest(mode="automatic"):
-            self.state_base.normal_()
-            self.ctx_base.random_(1, 7)
-            before_state, before_context = (
-                self.state_base.clone(),
-                self.ctx_base.clone(),
-            )
-            ids = torch.randint(0, 10, (26,), device=device, dtype=torch.long)
-            hyper = torch.randn(26, _HC * _HIDDEN, device=device, dtype=torch.bfloat16)
-            inputs = self._inputs_by_tag(
-                is_prefill=True,
-                input_lengths=torch.tensor([17, 9], dtype=torch.int32),
-                prefix_lengths=torch.tensor([0, 8], dtype=torch.int32),
-                sequence_lengths=torch.empty(0, dtype=torch.int32),
-            )
-            expected = reference_apply_ple(
-                self.model._ple_execution(), 1, hyper, ids, inputs
-            )
-            expected_state, expected_context = (
-                self.state_base.clone(),
-                self.ctx_base.clone(),
-            )
-            self.state_base.copy_(before_state)
-            self.ctx_base.copy_(before_context)
-            plans = self.model._start_eager_ple_prefetch(
-                SimpleNamespace(input_ids=ids), inputs
-            )
-            torch.testing.assert_close(self.state_base, before_state, atol=0, rtol=0)
-            torch.testing.assert_close(self.ctx_base, before_context, atol=0, rtol=0)
-            actual = self.model._apply_ple(1, hyper, ids, inputs, prefetch=plans[1])
-            embedding.finish_prefetch()
-            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-            torch.testing.assert_close(self.state_base, expected_state, atol=0, rtol=0)
-            torch.testing.assert_close(self.ctx_base, expected_context, atol=0, rtol=0)
+        for prefixes, lengths in (
+            ([0, 8], [17, 9]),
+            ([8, 8], [15, 11]),
+            ([0, 0], [17, 9]),
+        ):
+            with self.subTest(prefixes=prefixes):
+                self.state_base.normal_()
+                self.ctx_base.random_(1, 7)
+                before_state, before_context = (
+                    self.state_base.clone(),
+                    self.ctx_base.clone(),
+                )
+                ids = torch.randint(0, 10, (26,), device=device, dtype=torch.long)
+                hyper = torch.randn(
+                    26, _HC * _HIDDEN, device=device, dtype=torch.bfloat16
+                )
+                inputs = self._inputs_by_tag(
+                    is_prefill=True,
+                    input_lengths=torch.tensor(lengths, dtype=torch.int32),
+                    prefix_lengths=torch.tensor(prefixes, dtype=torch.int32),
+                    sequence_lengths=torch.empty(0, dtype=torch.int32),
+                )
+                expected = reference_apply_ple(
+                    self.model._ple_execution(), 1, hyper, ids, inputs
+                )
+                expected_state, expected_context = (
+                    self.state_base.clone(),
+                    self.ctx_base.clone(),
+                )
+                self.state_base.copy_(before_state)
+                self.ctx_base.copy_(before_context)
+                plans = self.model._start_eager_ple_prefetch(
+                    SimpleNamespace(input_ids=ids), inputs
+                )
+                torch.testing.assert_close(
+                    self.state_base, before_state, atol=0, rtol=0
+                )
+                torch.testing.assert_close(
+                    self.ctx_base, before_context, atol=0, rtol=0
+                )
+                actual = self.model._apply_ple(1, hyper, ids, inputs, prefetch=plans[1])
+                embedding.finish_prefetch()
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                torch.testing.assert_close(
+                    self.state_base, expected_state, atol=0, rtol=0
+                )
+                torch.testing.assert_close(
+                    self.ctx_base, expected_context, atol=0, rtol=0
+                )
 
     def test_async_target_verify_commit_and_rollback_preserve_state(self):
         embedding = self._enable_async_cpu_ple()

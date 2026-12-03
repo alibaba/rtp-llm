@@ -16,6 +16,19 @@ MODULE = "rtp_llm.models_py.triton_kernels.gated_residual.prefill_inject_norm"
 
 
 class ResidualPrefillInjectNormTest(unittest.TestCase):
+    def test_large_prefill_preserves_both_bf16_outputs(self):
+        torch.manual_seed(313)
+        x = torch.randn(49152, 10240, device="cuda", dtype=torch.bfloat16)
+        sub = torch.randn(49152, 2560, device=x.device, dtype=x.dtype)
+        gates = torch.randn(49152, 4, device=x.device, dtype=x.dtype)
+        gamma = torch.randn(10240, device=x.device, dtype=x.dtype) * 0.07
+        ref = inject_into_residual(x, sub, gates)
+        norm = grouped_rms_norm(ref, gamma, 2560, 1e-6)
+        residual, actual, scale = try_inject_grouped_norm(x, sub, gates, gamma, 1e-6)
+        self.assertTrue(torch.equal(residual, ref))
+        self.assertTrue(torch.equal(actual, norm))
+        self.assertIsNone(scale)
+
     def test_unsupported_prefill_uses_original(self):
         for rows in (0, 33, 257, 2048, 49153):
             x = torch.empty(rows, 10240, device="cuda", dtype=torch.bfloat16)

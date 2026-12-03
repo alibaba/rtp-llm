@@ -1,5 +1,6 @@
 import json
 import tempfile
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -447,12 +448,26 @@ class Qwen4ExpQSACacheTest(QSARuntimeFixture, TestCase):
                         )
 
                 expected = prepare(context, None)
+                group_rope = nullcontext()
+                if sidecar and device.type == "cuda" and torch.version.hip is None:
+                    from rtp_llm.models_py.kernels.cuda.qsa import position_state
+
+                    group_rope = patch.object(
+                        position_state,
+                        "group_position_rope",
+                        wraps=position_state.group_position_rope,
+                    )
                 for metadata, count in ((None, 24), ({}, 2)):
-                    with patch.object(
-                        torch, "cos", wraps=torch.cos
-                    ) as cos, patch.object(torch, "sin", wraps=torch.sin) as sin:
+                    with (
+                        patch.object(torch, "cos", wraps=torch.cos) as cos,
+                        patch.object(torch, "sin", wraps=torch.sin) as sin,
+                        group_rope as fused,
+                    ):
                         plans = [prepare(context, metadata) for _ in range(12)]
-                    self.assertEqual((cos.call_count, sin.call_count), (count, count))
+                    # The fused group RoPE computes both tables in one call.
+                    fused_calls = fused.call_count if fused is not None else 0
+                    self.assertEqual(cos.call_count + fused_calls, count)
+                    self.assertEqual(sin.call_count + fused_calls, count)
                     for plan in plans:
                         assert_rope_equal(plan, expected)
                         if metadata is not None:

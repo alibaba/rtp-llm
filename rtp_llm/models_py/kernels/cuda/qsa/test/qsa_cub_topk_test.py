@@ -34,6 +34,34 @@ class QsaCubTopkTest(unittest.TestCase):
                     )
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
+    def test_8k_prefix_prefill_preserves_order_and_visibility_on_replay(self):
+        scores = torch.randint(-3, 4, (2048, 2048), device="cuda").float()
+        lengths = torch.arange(6145, 8193, device="cuda", dtype=torch.int32)
+        columns = torch.arange(scores.size(1), device=scores.device)
+        scores.masked_fill_(columns >= lengths[:, None] // 4, float("-inf"))
+        expected = self.reference(scores, lengths)
+        with patch.object(torch, "topk", side_effect=AssertionError("CUB expected")):
+            actual = try_select_qsa_tokens(
+                scores,
+                lengths,
+                compress_ratio=4,
+                token_budget=2048,
+                scores_are_masked=True,
+            )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            replayed = cub.try_cub_qsa_tokens(scores, lengths, finite_only=False)
+        scores.normal_()
+        scores[:, ::7] = float("inf")
+        scores[:, 1::9] = float("nan")
+        lengths.sub_(6145)
+        graph.replay()
+        torch.testing.assert_close(
+            replayed, self.reference(scores, lengths, False), rtol=0, atol=0
+        )
+
     def test_dense_unmasked_prefill_dispatch_owns_visibility_mask(self):
         for columns in (4096, 16384):
             # Match the actual 8K-token Prefill rows, including score

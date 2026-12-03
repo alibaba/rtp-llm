@@ -5,8 +5,6 @@ fused state copies. RTP's destination validation, immutable undo, consensus,
 and failure/rollback boundaries remain the responsibility of the coordinator.
 """
 
-import threading
-
 import torch
 import triton
 
@@ -21,13 +19,15 @@ class AcceptedPairResolution:
     """Deferred verdict for the fused PLE commit metadata resolution.
 
     begin_accepted_pair_resolution queues an 8-byte device-to-pinned verdict
-    copy without blocking. verify() records after the dependent prepare
-    kernels and waits once for both the verdict and the immutable undo values.
+    copy without blocking. verify() waits on the same stream as the dependent prepare
+    kernels, observing both the verdict and the immutable undo values.
 
-    The payload layout is [combined flag, accept-range flag, state verdict
+    The payload layout is [verdict bits, accept-range flag, state verdict
     flags (4), ctx verdict flags (4), state blocks (B), ctx blocks (B),
     accepted (B)]. Block and accepted values are clamped in the payload so a
     speculative gather cannot read out of bounds before the verdict lands.
+    A graph with at most one interior page also carries its accepted offset
+    and two physical block ids for each row. Bit 1 marks a distinct destination.
     """
 
     __slots__ = (
@@ -37,23 +37,28 @@ class AcceptedPairResolution:
         "tags",
         "query_len",
         "pinned",
-        "event",
         "stream",
     )
 
-    def __init__(self, payload, batch, stage, tags, query_len, pinned, event):
+    def __init__(self, payload, batch, stage, tags, query_len, pinned):
         self.payload = payload
         self.batch = batch
         self.stage = stage
         self.tags = tags
         self.query_len = query_len
         self.pinned = pinned
-        self.event = event
         self.stream = torch.cuda.current_stream(payload.device)
 
     @property
     def accepted(self):
-        return self.payload[10 + 2 * self.batch :]
+        return self.payload[10 + 2 * self.batch : 10 + 3 * self.batch]
+
+    @property
+    def boundary_slot(self):
+        start = 10 + 3 * self.batch
+        if self.payload.numel() == start:
+            return None
+        return self.payload[start:].split(self.batch)
 
     @property
     def pending(self):
@@ -65,13 +70,15 @@ class AcceptedPairResolution:
             )
         ]
 
-    def verify(self):
-        # All prepare kernels have now been enqueued on this stream. One event
-        # observes both their completion and the earlier verdict D2H copy.
-        self.event.record(self.stream)
-        self.event.synchronize()
-        if int(self.pinned[0].item()):
+    def verify(self) -> bool:
+        """Check the prepare result and report whether to keep the boundary writes."""
+        # The verdict copy and immutable undo gathers are enqueued on this
+        # stream. One wait observes both before publishing the prepare plan.
+        self.stream.synchronize()
+        flags = int(self.pinned.item())
+        if flags & 1:
             self._raise_verdict()
+        return self.payload.numel() == 10 + 3 * self.batch or bool(flags & 2)
 
     def _raise_verdict(self):
         host = self.payload.tolist()
@@ -104,23 +111,6 @@ class AcceptedPairResolution:
                     )
                 destinations.add(row)
         raise RuntimeError("qwen4_exp PLE target commit verdict failed")
-
-
-_VERDICT_CHANNEL_LOCK = threading.Lock()
-_VERDICT_CHANNEL = {}
-
-
-def _verdict_channel(device):
-    """Per-device pinned flag buffer and event, reused across decode steps."""
-    with _VERDICT_CHANNEL_LOCK:
-        channel = _VERDICT_CHANNEL.get(device)
-        if channel is None:
-            channel = (
-                torch.empty(1, dtype=torch.int64, pin_memory=True),
-                torch.cuda.Event(),
-            )
-            _VERDICT_CHANNEL[device] = channel
-        return channel
 
 
 def begin_accepted_pair_resolution(transaction, accept_len):
@@ -171,7 +161,14 @@ def begin_accepted_pair_resolution(transaction, accept_len):
     ):
         return None
     batch = accept_len.numel()
-    payload = torch.empty(10 + 3 * batch, device=accept_len.device, dtype=torch.int64)
+    single_boundary = (
+        getattr(transaction, "graph_key", None) is not None
+        and transaction.query_len <= stage.page_size
+    )
+    fields = 6 if single_boundary else 3
+    payload = torch.empty(
+        10 + fields * batch, device=accept_len.device, dtype=torch.int64
+    )
     _resolve_accepted_pair[(1,)](
         accept_len,
         prefix,
@@ -188,9 +185,12 @@ def begin_accepted_pair_resolution(transaction, accept_len):
         stage.state_pool.shape[0],
         stage.ctx_pool.shape[0],
         triton.next_power_of_2(batch),
+        SINGLE_BOUNDARY=single_boundary,
         num_warps=4,
     )
-    pinned, event = _verdict_channel(accept_len.device)
+    # Another in-flight transaction on this device can have a different
+    # boundary verdict. The pinned allocator reuses storage after consumption.
+    pinned = torch.empty(1, dtype=torch.int64, pin_memory=True)
     pinned.copy_(payload[:1], non_blocking=True)
     return AcceptedPairResolution(
         payload=payload,
@@ -199,5 +199,4 @@ def begin_accepted_pair_resolution(transaction, accept_len):
         tags=tags,
         query_len=transaction.query_len,
         pinned=pinned,
-        event=event,
     )

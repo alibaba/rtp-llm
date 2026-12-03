@@ -1,6 +1,7 @@
 import gc
 import unittest
 import weakref
+from unittest.mock import patch
 
 import torch
 
@@ -77,6 +78,45 @@ class PLEInlineUVAGraphTest(unittest.TestCase):
             module.close()
             gc.collect()
             self.assertTrue(all(x() is None for x in owners))
+
+    def test_verify_shard_reduction_preserves_input_and_restores_graph_scope(self):
+        module = self.make_module(partial=True)
+        with (
+            patch("rtp_llm.models_py.distributed.all_reduce.get_all_reduce") as get_ipc,
+            patch(
+                "rtp_llm.models_py.distributed.collective_torch.all_reduce"
+            ) as fallback,
+            module.lookup_context(True, target_verify=True),
+        ):
+            ipc = get_ipc.return_value
+            ipc.should_use_registered_graph_input.side_effect = (
+                lambda x: x.shape[1] == 2560 and 0 < len(x) <= 32
+            )
+            ipc.all_reduce.side_effect = lambda x: x + 2
+            ipc.all_reduce_into.side_effect = lambda x, out: torch.add(x, 2, out=out)
+            fallback.side_effect = lambda x, group: x + 3
+            for rows in (1, 31, 32, 33, 64, 65):
+                value = torch.arange(rows, device="cuda", dtype=torch.bfloat16)
+                original = value.view(-1, 1, 1, 1).expand(rows, 1, 16, 160).contiguous()
+                source = original.clone()
+                out = module._reduce_rows(source)
+                self.assertTrue(
+                    torch.equal(
+                        out, original.flatten(-2) + (2 if 32 <= rows <= 64 else 3)
+                    )
+                )
+                self.assertTrue(torch.equal(source, original))
+            self.assertEqual(ipc.all_reduce.call_count, 1)
+            self.assertEqual(ipc.all_reduce_into.call_count, 4)
+            self.assertEqual(fallback.call_count, 3)
+            with self.assertRaisesRegex(RuntimeError, "injected"):
+                with module.lookup_context(False):
+                    module._reduce_rows(source[:32])
+                    raise RuntimeError("injected")
+            module._reduce_rows(source[:32])
+            self.assertEqual(fallback.call_count, 4)
+            self.assertEqual(ipc.all_reduce.call_count, 2)
+        module.close()
 
     def test_partial_shards_invalid_ids_and_global_scale(self):
         module = self.make_module(partial=True, scale=1.75)

@@ -32,6 +32,7 @@ from .step_metadata import (
     check_prefill_metadata_once,
     prefill_current_rope,
     prefill_group_rope,
+    prefill_metadata_key,
     tensor_signature,
 )
 
@@ -154,6 +155,28 @@ def _validate_incremental_pages(
     qsa_cache_views._validate_state_pairs(
         state_table, pairs, state_blocks, "draft incremental tail", checks=checks
     )
+
+
+def _check_aligned_prefill_pages(context, checks, plan, tables, position_state):
+    alias_key = None
+    aliased = None
+    if plan is not None:
+        alias_key = prefill_metadata_key(
+            context, checks, ("aligned_page_alias", id(plan.layout)), tables
+        )
+        if alias_key is not None and alias_key in context.metadata_cache:
+            # Other position or page checks in this layer still precede writes.
+            _verify_prefill_pages(checks, None, position_state)
+            return context.metadata_cache[alias_key][0]
+        for blocks in (plan.state_blocks, plan.kv_blocks):
+            if blocks.numel() > 1:
+                duplicates = _has_aliased_pages(blocks)
+                aliased = duplicates if aliased is None else aliased | duplicates
+    has_alias = _verify_prefill_pages(checks, aliased, position_state)
+    if alias_key is not None:
+        # Keep owners with the verdict, and resolve physical IDs for every writer.
+        context.metadata_cache[alias_key] = (has_alias, plan.layout, tables)
+    return has_alias
 
 
 def _draft_incremental_prefill_geometry(
@@ -365,7 +388,6 @@ def _draft_incremental_prefill_geometry(
         )
 
     aligned_write = None
-    aliased = None
     ring_entries = int(state_pool.shape[1])
     if (
         target_prefix_reuse
@@ -400,10 +422,6 @@ def _draft_incremental_prefill_geometry(
         )
         state_blocks = state_table[tuple(layout.state_pages.unbind(0))]
         kv_blocks = kv_table[tuple(layout.kv_pages.unbind(0))]
-        for blocks in (state_blocks, kv_blocks):
-            if blocks.numel() > 1:
-                duplicates = _has_aliased_pages(blocks)
-                aliased = duplicates if aliased is None else aliased | duplicates
         # Only the logical layout is cached. Resolve physical pages per layer.
         aligned_write = AlignedPrefillWritePlan(layout, state_blocks, kv_blocks)
 
@@ -459,7 +477,13 @@ def _draft_incremental_prefill_geometry(
     )
 
     position_state = self.positions(ratio, checks)
-    if _verify_prefill_pages(checks, aliased, position_state if share_rope else None):
+    if _check_aligned_prefill_pages(
+        self,
+        checks,
+        aligned_write,
+        (state_table, kv_table),
+        position_state if share_rope else None,
+    ):
         aligned_write = None
     if position_state is None:
         rope_cos, rope_sin = prefill_group_rope(

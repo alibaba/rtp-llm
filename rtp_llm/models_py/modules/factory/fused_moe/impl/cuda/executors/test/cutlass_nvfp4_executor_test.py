@@ -26,6 +26,112 @@ from rtp_llm.utils.model_weight import W
 
 
 class CutlassNvfp4ExecutorTest(unittest.TestCase):
+    @unittest.skipUnless(
+        torch.cuda.is_available()
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability() == (12, 0),
+        "SM120 CUTLASS NVFP4 is required",
+    )
+    @torch.inference_mode()
+    def test_large_ep_prefill_preserves_all_routes_and_partial_tiles(self):
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors import (
+            cutlass_nvfp4_executor as backend,
+        )
+
+        if backend.cutlass_fused_moe_workspace_size is None:
+            self.skipTest("FlashInfer does not expose the workspace size")
+        torch.manual_seed(65537)
+        local_experts, hidden, intermediate = 256, 2560, 640
+        values = {}
+        for wn, sn, an, ins, shape in (
+            (W.moe_w1, W.moe_s1, W.moe_w1_s2, W.moe_w1_i_s, (2 * intermediate, hidden)),
+            (W.moe_w2, W.moe_s2, W.moe_w2_s2, W.moe_w2_i_s, (hidden, intermediate)),
+        ):
+            banks = [
+                quantize_expert_to_nvfp4(
+                    torch.randn(shape, device="cuda", dtype=torch.bfloat16) * 0.02
+                )
+                for _ in range(4)
+            ]
+            for name, tensors in zip((wn, sn, an), zip(*banks)):
+                bank = torch.stack(tensors)
+                values[name] = bank.repeat(
+                    (local_experts // 4,) + (1,) * (bank.ndim - 1)
+                )
+            values[sn] = CudaImpl.swizzle_blockscale(values[sn])
+            values[ins] = torch.full((local_experts,), 32 / 2688.0, device="cuda")
+
+        for rank, rows in ((0, 32769), (1, 49152), (0, 65537)):
+            with self.subTest(rank=rank, rows=rows):
+                executor = CutlassNvfp4Executor(
+                    SimpleNamespace(
+                        ep_size=2,
+                        ep_rank=rank,
+                        model_config=SimpleNamespace(enable_qwen4_qsa=False),
+                    ),
+                    FusedMoEQuantConfig(quant_dtype=torch.uint8, block_shape=[16, 16]),
+                    values,
+                )
+                base = torch.randint(512, (rows, 1), device="cuda", dtype=torch.int32)
+                ids = (
+                    base + 47 * torch.arange(10, device="cuda", dtype=torch.int32)
+                ) % 512
+                payload = ExpertForwardPayload(
+                    expert_x=torch.randn(
+                        rows, hidden, device="cuda", dtype=torch.bfloat16
+                    )
+                    * 0.2,
+                    expert_x_origin_dtype=torch.bfloat16,
+                    expert_topk_ids=ids,
+                    expert_topk_weights=torch.softmax(
+                        torch.randn(rows, 10, device="cuda"), -1
+                    ),
+                )
+
+                def run():
+                    return executor.execute(
+                        payload, "SiGLU", None, None, False, None
+                    ).fused_expert_output
+
+                with patch.object(backend, "cutlass_fused_moe_workspace_size", None):
+                    expected = run()
+                with patch.object(
+                    backend, "cutlass_fused_moe", wraps=backend.cutlass_fused_moe
+                ) as calls:
+                    actual = run()
+                self.assertTrue(torch.equal(actual, expected))
+                self.assertEqual(calls.call_count, (rows + 24575) // 24576)
+                scratch = [c.kwargs["workspace_buffer"] for c in calls.call_args_list]
+                self.assertTrue(all(buf is scratch[0] for buf in scratch))
+                self.assertEqual(
+                    sum(c.kwargs["input"].size(0) for c in calls.call_args_list), rows
+                )
+
+                if rows <= 65536:
+                    from rtp_llm.models_py.utils.memory import (
+                        current_prefill_workspace,
+                        prefill_workspace_scope,
+                    )
+
+                    device = payload.expert_x.device
+                    with prefill_workspace_scope(device, rows), patch.object(
+                        backend, "cutlass_fused_moe", wraps=backend.cutlass_fused_moe
+                    ) as shared_calls:
+                        first, second = run(), run()
+                        calls_per_layer = (rows + 12287) // 12288
+                        self.assertEqual(shared_calls.call_count, 2 * calls_per_layer)
+                        addresses = {
+                            call.kwargs["workspace_buffer"].data_ptr()
+                            for call in shared_calls.call_args_list
+                        }
+                        self.assertEqual(len(addresses), 1)
+                        self.assertNotEqual(first.data_ptr(), second.data_ptr())
+                        self.assertTrue(torch.equal(first, expected))
+                        self.assertTrue(torch.equal(second, expected))
+                        with torch.cuda.stream(torch.cuda.Stream(device=device)):
+                            self.assertIsNone(current_prefill_workspace(device, rows))
+                    self.assertIsNone(current_prefill_workspace(device, rows))
+
     def test_shared_weight_views_do_not_require_cutlass_activation_scales(self):
         weights = {
             W.moe_w1: torch.zeros(2, 16, 16, dtype=torch.uint8),

@@ -20,6 +20,17 @@ class GroupedQKNormTest(unittest.TestCase):
             )
         return result.reshape_as(x)
 
+    def test_large_tp2_prefill_matches_all_query_key_and_value_rows(self):
+        torch.manual_seed(314)
+        for rows in (32769, 49152):
+            with self.subTest(rows=rows):
+                x = torch.randn(rows, 3584, device="cuda", dtype=torch.bfloat16)
+                q, k = torch.randn(2, 256, device=x.device, dtype=x.dtype).unbind()
+                expected = self.reference(x, q, k, 12)
+                actual = try_prefill_qk_rmsnorm_(x, q, k, 12, 1, 256, 1e-6)
+                self.assertIs(actual, x)
+                self.assertTrue(torch.equal(actual, expected))
+
     def test_prefill_graph_refreshes_input_and_raw_gains(self):
         x = torch.randn(4096, 3584, device="cuda", dtype=torch.bfloat16)
         qg = torch.zeros(256, device="cuda", dtype=torch.bfloat16)

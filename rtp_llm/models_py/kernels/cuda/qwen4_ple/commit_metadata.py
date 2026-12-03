@@ -6,6 +6,16 @@ import triton.language as tl
 from rtp_llm.models_py.kernels.cuda.qwen4_ple.commit import _write_pair_verdict
 
 
+@triton.jit
+def _boundary_block(TABLE, row, page, crossed, final_block, COLS, SR, SC, POOL):
+    in_table = crossed & (page >= 0) & (page < COLS)
+    safe_page = tl.minimum(tl.maximum(page, 0), COLS - 1)
+    block = tl.load(
+        TABLE + row.to(tl.int64) * SR + safe_page * SC, in_table, other=0
+    ).to(tl.int64)
+    return tl.where(in_table & (block > 0) & (block < POOL), block, final_block)
+
+
 @triton.jit(do_not_specialize=["B"])
 def _resolve_accepted_pair(
     ACCEPT,
@@ -25,6 +35,7 @@ def _resolve_accepted_pair(
     SP: tl.constexpr,
     CP: tl.constexpr,
     BLOCK: tl.constexpr,
+    SINGLE_BOUNDARY: tl.constexpr = False,
 ):
     row = tl.arange(0, BLOCK)
     live = row < B
@@ -34,7 +45,8 @@ def _resolve_accepted_pair(
     # trips a verdict flag and aborts the commit before any pool write.
     safe_accepted = tl.minimum(tl.maximum(accepted, 1), Q)
     tl.store(OUT + 10 + 2 * B + row, safe_accepted, live)
-    position = tl.load(PREFIX + row, live, other=0).to(tl.int64) + accepted - 1
+    prefix = tl.load(PREFIX + row, live, other=0).to(tl.int64)
+    position = prefix + accepted - 1
     page = tl.maximum(position, 0) // PAGE
     state_block, state_invalid = _write_pair_verdict(
         STATE_TABLE, OUT, row, live, position, page, SC, SR, SS, SP, 2, 10
@@ -50,5 +62,30 @@ def _resolve_accepted_pair(
     state_dup = tl.sum(tl.sum(state_dup_mask.to(tl.int32), 1), 0) > 0
     ctx_dup_mask = pair & (ctx_block[:, None] == ctx_block[None, :])
     ctx_dup = tl.sum(tl.sum(ctx_dup_mask.to(tl.int32), 1), 0) > 0
-    tl.store(OUT, invalid | state_invalid | ctx_invalid | state_dup | ctx_dup)
+    verdict = (invalid | state_invalid | ctx_invalid | state_dup | ctx_dup).to(tl.int32)
+    if SINGLE_BOUNDARY:
+        # Q <= PAGE. A completed interior page immediately precedes the final
+        # page. Starting on a boundary uses the initial state (offset zero).
+        until_boundary = (PAGE - prefix % PAGE) % PAGE
+        crossed = live & (until_boundary < safe_accepted)
+        boundary_page = page - 1
+        sb = _boundary_block(
+            STATE_TABLE, row, boundary_page, crossed, state_block, SC, SR, SS, SP
+        )
+        cb = _boundary_block(
+            CTX_TABLE, row, boundary_page, crossed, ctx_block, CC, CR, CS, CP
+        )
+        tl.store(
+            OUT + 10 + 3 * B + row,
+            tl.where(crossed, until_boundary, safe_accepted),
+            live,
+        )
+        tl.store(OUT + 10 + 4 * B + row, sb, live)
+        tl.store(OUT + 10 + 5 * B + row, cb, live)
+        distinct = (
+            tl.sum((live & ((sb != state_block) | (cb != ctx_block))).to(tl.int32), 0)
+            > 0
+        )
+        verdict |= distinct.to(tl.int32) << 1
+    tl.store(OUT, verdict)
     tl.store(OUT + 1, invalid)

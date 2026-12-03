@@ -201,6 +201,73 @@ class PLECommitPrepareTest(unittest.TestCase):
         self.assertIsNone(owner.active_transaction)
         self.assertTrue(torch.equal(stage.state_pool[sb], expected[0]))
 
+    @unittest.skipUnless(
+        torch.cuda.get_device_capability() == (12, 0),
+        "graph page verdict requires SM120",
+    )
+    def test_graph_boundary_writes_and_undo_match_separate_page_resolution(self):
+        batch = 8
+        owner, stage, _, _, _ = self.transaction_fixture(batch=batch)
+        stage.state_pool = stage.state_pool.repeat(3, 1, 1)
+        stage.ctx_pool = stage.ctx_pool.repeat(3, 1)
+        table = torch.arange(
+            1, 1 + 3 * batch, device="cuda", dtype=torch.int32
+        ).reshape(batch, 3)
+        stage.state_inputs.kv_cache_block_id_device = table.clone()
+        stage.ctx_inputs.kv_cache_block_id_device = table.flip(0).contiguous()
+        # A missing state checkpoint and an out-of-range context checkpoint
+        # park independently on the final block. Row 1 always ends on page 1.
+        stage.state_inputs.kv_cache_block_id_device[1, 0] = 0
+        stage.ctx_inputs.kv_cache_block_id_device[1, 0] = 99
+        original = stage.state_pool.clone(), stage.ctx_pool.clone()
+        cases = [
+            ([124, 130, 200], [4, 2, 4], False),
+            ([126, 128, 128], [4, 2, 1], True),
+            ([132, 128, 145], [1, 3, 2], False),
+        ]
+        for prefixes, counts, distinct_boundary in cases:
+            with self.subTest(prefixes=prefixes):
+                stage.prefixes.copy_(
+                    torch.tensor(prefixes + [160] * (batch - 3), device="cuda")
+                )
+                accepted = torch.tensor(
+                    counts + [4] * (batch - 3), device="cuda", dtype=torch.int32
+                )
+                committed = []
+                for fused in (False, True):
+                    tx = _PLETargetTransaction(
+                        batch,
+                        4,
+                        stage.prefixes,
+                        frozenset({1}),
+                        {1: stage},
+                        graph_key=batch,
+                    )
+                    owner.active_transaction = tx
+                    with (
+                        nullcontext()
+                        if fused
+                        else patch(
+                            "rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_commit_metadata.begin_accepted_pair_resolution",
+                            return_value=None,
+                        )
+                    ):
+                        owner.prepare_speculative_target_commit(accepted)
+                    if fused:
+                        self.assertEqual(
+                            bool(tx.prepared_writes[0].boundary_slots),
+                            distinct_boundary,
+                        )
+                    self.assertTrue(torch.equal(stage.state_pool, original[0]))
+                    self.assertTrue(torch.equal(stage.ctx_pool, original[1]))
+                    owner.finish_speculative_target_commit(True)
+                    committed.append((stage.state_pool.clone(), stage.ctx_pool.clone()))
+                    owner.finish_speculative_target_commit(False)
+                    self.assertTrue(torch.equal(stage.state_pool, original[0]))
+                    self.assertTrue(torch.equal(stage.ctx_pool, original[1]))
+                self.assertTrue(torch.equal(committed[0][0], committed[1][0]))
+                self.assertTrue(torch.equal(committed[0][1], committed[1][1]))
+
     def test_pair_verdict_matches_sequential_with_independent_tables(self):
         owner, stage, accepted, _, _ = self.transaction_fixture()
         stage.state_inputs.kv_cache_block_id_device = (

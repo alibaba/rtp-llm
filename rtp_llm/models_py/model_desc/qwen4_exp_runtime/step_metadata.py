@@ -144,6 +144,15 @@ def cached_prefill_geometry(context, lengths, prefixes, ratio, device):
     ).geometry
 
 
+def prefill_metadata_key(context, checks, key, tensors):
+    if context.metadata_cache is None or not checks.prefill_metadata_readonly:
+        return None
+    return key, tuple(
+        tensor_signature(tensor) + (None if tensor.is_inference() else tensor._version,)
+        for tensor in tensors
+    )
+
+
 def check_prefill_metadata_once(context, checks, key, tensors, add_checks):
     """Reuse only successful read-only checks in the model's Prefill scope.
 
@@ -152,15 +161,11 @@ def check_prefill_metadata_once(context, checks, key, tensors, add_checks):
     invalidate ordinary tensors on in-place changes. Pending or failed
     verdicts never authorize a later writer. No receipt survives the forward.
     """
-    cache = context.metadata_cache
-    if cache is None or not checks.prefill_metadata_readonly:
+    key = prefill_metadata_key(context, checks, ("prefill_checks", key), tensors)
+    if key is None:
         add_checks()
         return
-    signatures = tuple(
-        tensor_signature(tensor) + (None if tensor.is_inference() else tensor._version,)
-        for tensor in tensors
-    )
-    key = ("prefill_checks", key, signatures)
+    cache = context.metadata_cache
     previous = cache.get(key)
     if previous is not None and previous[0].verified:
         return

@@ -269,4 +269,22 @@ def prefill_geometry_scope(model, inputs, fmha_impl):
             continue
         cache = model.kv_cache.get_layer_cache(index, model._attention_tag(index))
         entries.append((impl, cache.kv_cache_base, bases, lengths))
-    return main_geometry_preflight(entries, host_values)
+    geometry = main_geometry_preflight(entries, host_values)
+    rows = inputs.input_ids.numel()
+    if (
+        entries
+        and 32768 < rows <= 65536
+        and torch.is_inference_mode_enabled()
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        return _large_prefill_scope(geometry, inputs.input_ids.device, rows)
+    return geometry
+
+
+@contextmanager
+def _large_prefill_scope(geometry, device, rows):
+    from rtp_llm.models_py.utils.memory import prefill_workspace_scope
+
+    with geometry as shared, prefill_workspace_scope(device, rows):
+        with torch.profiler.record_function("qwen4.large_prefill_workspace"):
+            yield shared
