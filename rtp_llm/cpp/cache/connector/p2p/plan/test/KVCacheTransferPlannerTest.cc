@@ -339,7 +339,7 @@ TEST(PlannerPipeline, RejectsMissingDecodeDraftLayers) {
     }
 }
 
-TEST(PlannerPipeline, WireHandoffRequiresMainAndIndexPoolsWithDecodeLocalDraftWindow) {
+TEST(PlannerPipeline, WireHandoffRequiresMainIndexAndDraftPools) {
     const std::string main_tag   = "m3pro_kv";
     const std::string index_tag  = "m3pro_index_k";
     const std::string window_tag = "m3pro_dspark_window";
@@ -380,12 +380,18 @@ TEST(PlannerPipeline, WireHandoffRequiresMainAndIndexPoolsWithDecodeLocalDraftWi
     };
 
     const auto prefill = make_payload({1, 1}, 4, true, {main_tag, index_tag}, main_tag);
-    const auto decode  = make_payload({2}, 1, false, {main_tag, index_tag}, window_tag);
+    const auto decode  = make_payload({2}, 1, false, {main_tag, index_tag}, main_tag);
     const auto plan    = planP2PPipelineTransfer(prefill, decode, "request");
     ASSERT_TRUE(plan.ok()) << plan.error.ToString();
-    EXPECT_EQ(plan.plan.forTag(main_tag).size(), 8u);
+    EXPECT_EQ(plan.plan.forTag(main_tag).size(), 12u);
     EXPECT_EQ(plan.plan.forTag(index_tag).size(), 8u);
-    EXPECT_TRUE(plan.plan.forTag(window_tag).empty());
+
+    const auto window_decode = make_payload({2}, 1, false, {main_tag, index_tag}, window_tag);
+    const auto window_plan   = planP2PPipelineTransfer(prefill, window_decode, "request");
+    EXPECT_FALSE(window_plan.ok());
+    EXPECT_TRUE(window_plan.plan.routes.empty());
+    EXPECT_NE(window_plan.error.ToString().find("PP source is missing global layer 2 tag=" + window_tag),
+              std::string::npos);
 
     for (const auto& [published_tag, missing_tag] : {std::pair{index_tag, main_tag}, std::pair{main_tag, index_tag}}) {
         const auto incomplete = make_payload({1, 1}, 4, true, {published_tag}, published_tag);

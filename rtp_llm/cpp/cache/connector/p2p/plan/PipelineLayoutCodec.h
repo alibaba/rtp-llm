@@ -141,26 +141,9 @@ inline PlanResult planP2PPipelineTransfer(const std::string& prefill_payload,
                 ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
                           "missing or invalid P2P PP peer layout")};
     }
-    // The DSpARK window can be a Decode-local draft pool. All other tags must
-    // match a Prefill producer on each transferred layer.
-    const std::string draft_window_tag = "m3pro_dspark_window";
-    for (const auto& stage : prefill->stages) {
-        for (const auto& tags : stage.layer_tags) {
-            if (std::find(tags.begin(), tags.end(), draft_window_tag) != tags.end()) {
-                return KVCacheTransferPlanner::planStages(*prefill, *decode, unique_key);
-            }
-        }
-    }
-    for (const auto& stage : decode->stages) {
-        const auto main_layer_count = static_cast<size_t>(stage.main_layer_count);
-        for (size_t layer = 0; layer < std::min(main_layer_count, stage.layer_tags.size()); ++layer) {
-            const auto& tags = stage.layer_tags[layer];
-            if (std::find(tags.begin(), tags.end(), draft_window_tag) != tags.end()) {
-                return KVCacheTransferPlanner::planStages(*prefill, *decode, unique_key);
-            }
-        }
-    }
-    return KVCacheTransferPlanner::planStages(*prefill, *decode, unique_key, {draft_window_tag});
+    // Decode proposals may read the transferred draft KV before the first
+    // commit. Reject layouts without a matching source for every Decode tag.
+    return KVCacheTransferPlanner::planStages(*prefill, *decode, unique_key);
 }
 
 }  // namespace rtp_llm
