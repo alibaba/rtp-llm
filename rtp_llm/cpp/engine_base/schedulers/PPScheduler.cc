@@ -13,6 +13,22 @@
 using namespace std;
 
 namespace rtp_llm {
+namespace {
+
+bool earlierEnqueueTime(const GenerateStreamPtr& lhs, const GenerateStreamPtr& rhs) {
+    return lhs->schedulerEnqueueTimeUs() < rhs->schedulerEnqueueTimeUs();
+}
+
+bool isChunkedContext(const GenerateStreamPtr& stream) {
+    return stream->chunkedPrefillEnabled() && stream->isContextStream();
+}
+
+bool hasChunkReservation(const GenerateStreamPtr& stream, bool continuous_prefill) {
+    return continuous_prefill && !stream->hasError() && stream->hasEvent(StreamEvents::LoadInitiated)
+           && isChunkedContext(stream) && stream->curBlocksNum() > 0;
+}
+
+}  // namespace
 
 PPScheduler::PPScheduler(const RuntimeConfig&                   runtime_config,
                          const ModelConfig&                     model_config,
@@ -27,6 +43,7 @@ PPScheduler::PPScheduler(const RuntimeConfig&                   runtime_config,
                       parallelism_config,
                       cache_manager,
                       metrics_reporter),
+    max_batch_kv_len_(static_cast<size_t>(std::max<int64_t>(runtime_config.fifo_scheduler_config.max_batch_kv_len, 0))),
     max_batch_tokens_without_cache_(
         static_cast<size_t>(std::max<int64_t>(runtime_config.fifo_scheduler_config.max_batch_tokens_without_cache, 0))),
     cp_force_single_prefill_(parallelism_config.prefill_cp_config.is_enabled()
@@ -242,6 +259,46 @@ list<GenerateStreamPtr> PPScheduler::evaluateRunningStreams() {
     return scheduled_streams;
 }
 
+list<GenerateStreamPtr> PPScheduler::selectChunkedPrefillStreams() {
+    running_streams_.sort(earlierEnqueueTime);
+    list<GenerateStreamPtr> scheduled_streams;
+    int64_t                 chunk_budget = prefill_chunk_size_;
+    for (auto it = running_streams_.begin(); it != running_streams_.end();) {
+        auto stream = *it;
+        if (!canSchedule(stream) || !stream->isContextStream()) {
+            ++it;
+            continue;
+        }
+        const auto new_state = stream->moveToNext();
+        if (new_state != StreamState::RUNNING) {
+            addStreamToNewState(stream, new_state);
+            it = running_streams_.erase(it);
+            continue;
+        }
+        if (stream->useChunkWindow() && !grantChunk(stream, chunk_budget)) {
+            if (stream->hasError() && !stream->isPPInflight()) {
+                const auto terminal_state = stream->moveToNext();
+                if (terminal_state != StreamState::RUNNING) {
+                    addStreamToNewState(stream, terminal_state);
+                    it = running_streams_.erase(it);
+                    continue;
+                }
+            }
+            if (!scheduled_streams.empty()) {
+                break;
+            }
+            ++it;
+            continue;
+        }
+        scheduled_streams.push_back(stream);
+        ++it;
+        if (stream->isMiddleChunk()) {
+            break;
+        }
+    }
+    return scheduled_streams;
+}
+
 void PPScheduler::resetAdmissionMetrics() {
     last_admitted_context_batch_size_ = 0;
     last_admitted_context_token_size_ = 0;
@@ -291,13 +348,24 @@ void PPScheduler::maintainWaitingStreams() {
 }
 
 void PPScheduler::admitWaitingStreams(list<GenerateStreamPtr>& scheduled_streams) {
+    const bool continuous_prefill = usesChunkedPrefillAdmission();
+    if (continuous_prefill) {
+        // Restore FIFO position for completed cache loads that rejoined WAITING.
+        waiting_streams_.sort(earlierEnqueueTime);
+    }
     ScheduleRuntime schedule_runtime;
     initScheduleRuntime(scheduled_streams, schedule_runtime);
-    int64_t chunk_budget = prefill_chunk_size_;
+    int64_t chunk_budget  = prefill_chunk_size_;
+    bool    prepared_only = false;
 
     for (auto it = waiting_streams_.begin(); it != waiting_streams_.end();) {
         auto current = it++;
         auto stream  = *current;
+
+        const bool already_reserved = hasChunkReservation(stream, continuous_prefill);
+        if (prepared_only && !already_reserved) {
+            continue;
+        }
 
         /** CanRun is persistent and not proof of admission: the initialized-KV limit and
          * current batch limits must both be checked; a stream already owning KV may
@@ -305,13 +373,33 @@ void PPScheduler::admitWaitingStreams(list<GenerateStreamPtr>& scheduled_streams
          */
         const bool already_inited_kv   = stream->curBlocksNum() > 0;
         const bool already_load_inited = stream->hasEvent(StreamEvents::LoadInitiated);
+        const bool kv_limit_reached =
+            max_inited_kv_cache_streams_ > 0 && !already_inited_kv
+            && schedule_runtime.inited_kv_stream_count >= max_inited_kv_cache_streams_;
+        const auto candidate_runtime =
+            already_reserved ? withoutReservation(schedule_runtime, stream) : schedule_runtime;
 
-        if (max_inited_kv_cache_streams_ > 0 && !already_inited_kv
-            && schedule_runtime.inited_kv_stream_count >= max_inited_kv_cache_streams_) {
-            continue;
-        }
-
-        if (!fitsCurrentBatch(schedule_runtime, stream)) {
+        if (kv_limit_reached || !fitsCurrentBatch(candidate_runtime, stream)) {
+            const bool permanently_over_budget =
+                continuous_prefill && !already_reserved && stream->isContextStream()
+                && !fitsPrefillTokenLimits(ScheduleRuntime{}, stream, /*continuous_prefill=*/true);
+            if (permanently_over_budget) {
+                const auto state = stream->getStatus();
+                stream->reportError(ErrorCode::INVALID_PARAMS,
+                                    "input len " + std::to_string(stream->inputLength()) + " with batch token cost "
+                                        + std::to_string(prefillTokenCostWithCache(stream))
+                                        + " cannot fit max_batch_tokens_size=" + std::to_string(max_batch_tokens_size_)
+                                        + ", max_batch_kv_len=" + std::to_string(max_batch_kv_len_)
+                                        + ", max_seq_len=" + std::to_string(max_seq_len_)
+                                        + " in an empty prefill batch");
+                const auto new_state = stream->moveToNext();
+                if (new_state != state) {
+                    addStreamToNewState(stream, new_state);
+                    waiting_streams_.erase(current);
+                }
+            } else if (continuous_prefill) {
+                prepared_only = true;
+            }
             continue;
         }
 
@@ -328,19 +416,25 @@ void PPScheduler::admitWaitingStreams(list<GenerateStreamPtr>& scheduled_streams
 
         /** Failed allocations must leave capacity and token budgets available to later waiters. */
         if (admission_progressed) {
-            // KV admission finalizes cache reuse. Grant the executable chunk using that final reuse length.
-            if (new_state == StreamState::RUNNING
+            if (!continuous_prefill && new_state == StreamState::RUNNING
                 && (!stream->useChunkWindow() || grantChunk(stream, chunk_budget))) {
                 scheduled_streams.push_back(stream);
             }
             // Admission limits also cover streams whose execution is deferred by the chunk budget.
             // TODO: As in FIFO, these streams retain allocated KV until a later round has chunk budget.
-            updateScheduleRuntime(schedule_runtime, stream, true, new_inited_kv);
-
+            if (!already_reserved) {
+                updateScheduleRuntime(schedule_runtime, stream, true, new_inited_kv, /*count_progress=*/false);
+            } else if (new_inited_kv) {
+                ++schedule_runtime.inited_kv_stream_count;
+            }
+            ++schedule_runtime.scheduled_stream_count;
             if (stream->isContextStream()) {
+                schedule_runtime.admitted_prefill_token_size_without_cache += prefillTokenCostWithoutCache(stream);
                 ++last_admitted_context_batch_size_;
                 last_admitted_context_token_size_ += stream->contextLength();
             }
+        } else if (continuous_prefill && new_state == StreamState::WAITING && !stream->hasError()) {
+            prepared_only = true;
         }
 
         if (new_state != state) {
@@ -361,9 +455,32 @@ bool PPScheduler::evaluateRunningMemory(const list<GenerateStreamPtr>& streams, 
 
 void PPScheduler::initScheduleRuntime(const std::list<GenerateStreamPtr>& scheduled_streams,
                                       ScheduleRuntime&                    schedule_runtime) const {
+    schedule_runtime.inited_kv_stream_count = max_inited_kv_cache_streams_ > 0 ? countInitedKVCacheStreams() : 0;
+    if (usesChunkedPrefillAdmission()) {
+        // Active prefill work owns reservations across micro-batches; final-chunk-inflight
+        // streams still occupy concurrency slots without constraining the next prefill batch.
+        for (const auto& stream : running_streams_) {
+            ++schedule_runtime.concurrency_stream_count;
+            if (canSchedule(stream) && stream->isContextStream()) {
+                updateScheduleRuntime(schedule_runtime, stream, false, false, /*count_progress=*/true);
+            }
+        }
+        schedule_runtime.concurrency_stream_count += pending_decode_streams_.size();
+        schedule_runtime.admitted_prefill_token_size_without_cache = std::min(
+            schedule_runtime.admitted_prefill_token_size_without_cache, static_cast<size_t>(prefill_chunk_size_));
+        for (const auto& stream : loading_cache_streams_) {
+            updateScheduleRuntime(schedule_runtime, stream, true, false, /*count_progress=*/false);
+        }
+        for (const auto& stream : waiting_streams_) {
+            if (hasChunkReservation(stream, /*continuous_prefill=*/true)) {
+                updateScheduleRuntime(schedule_runtime, stream, true, false, /*count_progress=*/false);
+            }
+        }
+        return;
+    }
+
     /** Inflight requests still occupy concurrency slots, so the cap must include every running request. */
     schedule_runtime.concurrency_stream_count = running_streams_.size() + pending_decode_streams_.size();
-    schedule_runtime.inited_kv_stream_count   = max_inited_kv_cache_streams_ > 0 ? countInitedKVCacheStreams() : 0;
     for (const auto& stream : scheduled_streams) {
         updateScheduleRuntime(schedule_runtime, stream, false, false);
     }
@@ -372,7 +489,8 @@ void PPScheduler::initScheduleRuntime(const std::list<GenerateStreamPtr>& schedu
 void PPScheduler::updateScheduleRuntime(ScheduleRuntime&         schedule_runtime,
                                         const GenerateStreamPtr& stream,
                                         bool                     new_admission,
-                                        bool                     new_inited_kv) const {
+                                        bool                     new_inited_kv,
+                                        bool                     count_progress) const {
     if (new_admission) {
         ++schedule_runtime.concurrency_stream_count;
     }
@@ -387,15 +505,30 @@ void PPScheduler::updateScheduleRuntime(ScheduleRuntime&         schedule_runtim
     }
 
     /** Admitted cache loads must consume CP and token budgets, or later requests could exceed this round's limits. */
-    ++schedule_runtime.scheduled_stream_count;
+    ++schedule_runtime.reserved_stream_count;
     schedule_runtime.scheduled_prefill_token_size_with_cache += prefillTokenCostWithCache(stream);
     schedule_runtime.scheduled_prefill_max_seq_len_with_cache =
         std::max(schedule_runtime.scheduled_prefill_max_seq_len_with_cache, prefillSeqLenWithCache(stream));
     schedule_runtime.scheduled_prefill_sequence_count += static_cast<size_t>(stream->currentBatchSize());
 
-    if (stream->isContextStream()) {
-        schedule_runtime.admitted_prefill_token_size_without_cache += prefillTokenCostWithoutCache(stream);
+    if (count_progress) {
+        ++schedule_runtime.scheduled_stream_count;
+        if (stream->isContextStream()) {
+            schedule_runtime.admitted_prefill_token_size_without_cache += prefillTokenCostWithoutCache(stream);
+        }
     }
+}
+
+PPScheduler::ScheduleRuntime PPScheduler::withoutReservation(const ScheduleRuntime&   schedule_runtime,
+                                                             const GenerateStreamPtr& stream) const {
+    auto candidate_runtime = schedule_runtime;
+    --candidate_runtime.concurrency_stream_count;
+    --candidate_runtime.reserved_stream_count;
+    candidate_runtime.scheduled_prefill_token_size_with_cache -= prefillTokenCostWithCache(stream);
+    candidate_runtime.scheduled_prefill_sequence_count -= static_cast<size_t>(stream->currentBatchSize());
+    // Keep the maximum length: adding this same candidate restores the
+    // original rectangle, even when it is the longest reservation.
+    return candidate_runtime;
 }
 
 bool PPScheduler::fitsCurrentBatch(const ScheduleRuntime& schedule_runtime, const GenerateStreamPtr& candidate) const {
@@ -411,7 +544,10 @@ bool PPScheduler::fitsCurrentBatch(const ScheduleRuntime& schedule_runtime, cons
         return true;
     }
 
-    if (cp_force_single_prefill_ && schedule_runtime.scheduled_stream_count > 0) {
+    const bool continuous_prefill = usesChunkedPrefillAdmission();
+    const auto cp_active_count =
+        continuous_prefill ? schedule_runtime.reserved_stream_count : schedule_runtime.scheduled_stream_count;
+    if (cp_force_single_prefill_ && cp_active_count > 0) {
         return false;
     }
 
@@ -420,25 +556,52 @@ bool PPScheduler::fitsCurrentBatch(const ScheduleRuntime& schedule_runtime, cons
         return false;
     }
 
-    return fitsPrefillTokenLimits(schedule_runtime, candidate);
+    return fitsPrefillTokenLimits(schedule_runtime, candidate, continuous_prefill);
 }
 
 bool PPScheduler::fitsPrefillTokenLimits(const ScheduleRuntime&   schedule_runtime,
-                                         const GenerateStreamPtr& candidate) const {
-    if (schedule_runtime.scheduled_stream_count == 0 && candidate->contextLength() < static_cast<int>(max_seq_len_)) {
+                                         const GenerateStreamPtr& candidate,
+                                         bool                     continuous_prefill) const {
+    const bool prefill_only     = isPrefillOnly(candidate);
+    const bool continuous_chunk = continuous_prefill && isChunkedContext(candidate);
+    const auto singleton_tokens =
+        continuous_prefill ? prefillSeqLenWithCache(candidate) : static_cast<size_t>(std::max(candidate->contextLength(), 0));
+    if (schedule_runtime.scheduled_stream_count == 0
+        && (singleton_tokens < max_seq_len_ || (prefill_only && singleton_tokens == max_seq_len_))) {
         return true;
+    }
+
+    const auto admitted_tokens = schedule_runtime.scheduled_prefill_token_size_with_cache;
+    if (max_batch_kv_len_ > 0) {
+        const auto fits = [prefill_only](size_t admitted, size_t candidate_tokens, size_t limit) {
+            if (limit == 0) {
+                return false;
+            }
+            const auto available_tokens = limit - (prefill_only ? 0 : 1);
+            return admitted <= available_tokens && candidate_tokens <= available_tokens - admitted;
+        };
+        auto admitted_queries  = schedule_runtime.admitted_prefill_token_size_without_cache;
+        auto candidate_queries = prefillTokenCostWithoutCache(candidate);
+        if (continuous_chunk) {
+            // KV reserves the full prompt. Query only charges what can run in this chunk.
+            const auto chunk_limit = static_cast<size_t>(prefill_chunk_size_);
+            admitted_queries       = std::min(admitted_queries, chunk_limit);
+            candidate_queries      = std::min(candidate_queries, chunk_limit - admitted_queries);
+        }
+        return fits(admitted_tokens, prefillTokenCostWithCache(candidate), max_batch_kv_len_)
+               && fits(admitted_queries, candidate_queries, max_batch_tokens_size_);
     }
 
     if (max_batch_tokens_size_ == 0) {
         return false;
     }
     /** Prefill-only produces no token; both logical and padded costs may fill the budget. */
-    const auto available_tokens = max_batch_tokens_size_ - (isPrefillOnly(candidate) ? 0 : 1);
-    if (schedule_runtime.scheduled_prefill_token_size_with_cache > available_tokens) {
+    const auto available_tokens = max_batch_tokens_size_ - (prefill_only ? 0 : 1);
+    if (admitted_tokens > available_tokens) {
         return false;
     }
     const auto candidate_tokens = prefillTokenCostWithCache(candidate);
-    if (candidate_tokens > available_tokens - schedule_runtime.scheduled_prefill_token_size_with_cache) {
+    if (candidate_tokens > available_tokens - admitted_tokens) {
         return false;
     }
 
@@ -454,6 +617,9 @@ bool PPScheduler::fitsPrefillTokenLimits(const ScheduleRuntime&   schedule_runti
 }
 
 size_t PPScheduler::prefillSeqLenWithCache(const GenerateStreamPtr& stream) const {
+    if (usesChunkedPrefillAdmission() && isChunkedContext(stream)) {
+        return static_cast<size_t>(std::max(stream->seqLength(), 0));
+    }
     return static_cast<size_t>(std::max(stream->contextLength(), 0))
            + static_cast<size_t>(std::max(stream->prefixLength(), 0));
 }
@@ -463,11 +629,16 @@ size_t PPScheduler::prefillTokenCostWithCache(const GenerateStreamPtr& stream) c
 }
 
 size_t PPScheduler::prefillTokenCostWithoutCache(const GenerateStreamPtr& stream) const {
-    auto token_count = static_cast<size_t>(std::max(stream->contextLength(), 0));
+    auto       token_count      = static_cast<size_t>(std::max(stream->contextLength(), 0));
+    const bool continuous_chunk = usesChunkedPrefillAdmission() && isChunkedContext(stream);
+    if (continuous_chunk) {
+        token_count = static_cast<size_t>(std::max(stream->seqLength() - stream->reuseLength(), 0));
+    }
     if (prefill_cp_size_ > 1) {
         token_count = makeZigzagTokenLayout(token_count, prefill_cp_size_).padded_token_count;
     }
-    return token_count * static_cast<size_t>(stream->currentBatchSize());
+    const auto compute_tokens = token_count * static_cast<size_t>(stream->currentBatchSize());
+    return continuous_chunk ? std::min(compute_tokens, static_cast<size_t>(prefill_chunk_size_)) : compute_tokens;
 }
 
 bool PPScheduler::waitPredicate() {
@@ -491,37 +662,54 @@ absl::StatusOr<ScheduleOutput> PPScheduler::schedule() {
     // Ready decode can skip admission. Metrics still describe this scheduling round.
     resetAdmissionMetrics();
 
-    /** 1. Handle all running streams, skip the in-flight streams. */
-    auto scheduled_streams = evaluateRunningStreams();
+    list<GenerateStreamPtr> scheduled_streams;
+    if (usesChunkedPrefillAdmission()) {
+        /** 1. Move completed cache loads back to WAITING before admission and chunk selection. */
+        evaluateAndUpdateStreams(loading_cache_streams_);
 
-    /** 2. Handle all loading cache streams. All of loaded-done streams are put in waiting_streams_  */
-    evaluateAndUpdateStreams(loading_cache_streams_);
+        /** 2. Reap finished/cancelled non-inflight running streams so slots and KV are freed first. */
+        refreshAndReapTerminalStreams(running_streams_);
 
-    /** 3. Maintain waiting streams even when the role's ready-stream policy defers all new admissions. */
-    maintainWaitingStreams();
-    switch (pd_sep_config_.role_type) {
-        case RoleType::PDFUSION:
-            /** Do not extend the context cohort while decode streams are waiting. */
-            if (scheduled_streams.empty() && pending_decode_streams_.empty()) {
+        /** 3. Maintain waiting streams, then admit reservations and fresh waiters into new_streams_. */
+        maintainWaitingStreams();
+        admitWaitingStreams(scheduled_streams);
+
+        /** 4. Merge admitted streams and select chunks in strict FIFO order. */
+        running_streams_.splice(running_streams_.end(), new_streams_);
+        scheduled_streams = selectChunkedPrefillStreams();
+    } else {
+        /** 1. Handle all running streams, skip the in-flight streams. */
+        scheduled_streams = evaluateRunningStreams();
+
+        /** 2. Handle all loading cache streams. All of loaded-done streams are put in waiting_streams_  */
+        evaluateAndUpdateStreams(loading_cache_streams_);
+
+        /** 3. Maintain waiting streams even when the role's ready-stream policy defers all new admissions. */
+        maintainWaitingStreams();
+        switch (pd_sep_config_.role_type) {
+            case RoleType::PDFUSION:
+                /** Do not extend the context cohort while decode streams are waiting. */
+                if (scheduled_streams.empty() && pending_decode_streams_.empty()) {
+                    admitWaitingStreams(scheduled_streams);
+                }
+                break;
+            case RoleType::PREFILL:
+                /** Keep the original PP admission boundary; PREFILL has no local decode fallback. */
+                if (scheduled_streams.empty()) {
+                    admitWaitingStreams(scheduled_streams);
+                }
+                break;
+            case RoleType::DECODE:
+                /** Waiting decode streams may top up the ready decode batch. */
                 admitWaitingStreams(scheduled_streams);
-            }
-            break;
-        case RoleType::PREFILL:
-            /** Keep the original PP admission boundary; PREFILL has no local decode fallback. */
-            if (scheduled_streams.empty()) {
-                admitWaitingStreams(scheduled_streams);
-            }
-            break;
-        case RoleType::DECODE:
-            /** Waiting decode streams may top up the ready decode batch. */
-            admitWaitingStreams(scheduled_streams);
-            break;
-        default:
-            RTP_LLM_LOG_ERROR("Unsupported role type %d in PPScheduler", static_cast<int>(pd_sep_config_.role_type));
-            break;
+                break;
+            default:
+                RTP_LLM_LOG_ERROR("Unsupported role type %d in PPScheduler", static_cast<int>(pd_sep_config_.role_type));
+                break;
+        }
+        /** 4. update the running_streams. */
+        running_streams_.splice(running_streams_.end(), new_streams_);
     }
-    /** 4. update the running_streams. */
-    running_streams_.splice(running_streams_.end(), new_streams_);
 
     if (chunkedPrefillConfigured()) {
         moveMiddleChunksToBack(scheduled_streams);

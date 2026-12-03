@@ -590,32 +590,54 @@ TEST_F(PPSchedulerTest, AsyncLoadsRespectCurrentBatchLimitsAndExecutionMode) {
 TEST_F(PPSchedulerTest, FullLengthPrefillOnlyRespectsTokenBudget) {
     model_max_seq_len_ = 8;
     for (const auto role : {RoleType::PDFUSION, RoleType::PREFILL}) {
-        for (const size_t budget : {0, 7, 8, 9}) {
+        for (const size_t budget : {size_t(0), size_t(7), size_t(8), size_t(15), size_t(16)}) {
             SCOPED_TRACE(testing::Message() << "role=" << static_cast<int>(role) << ", budget=" << budget);
             auto scheduler                    = createScheduler(2, role);
             scheduler->max_batch_tokens_size_ = budget;
-            auto stream                       = createStream(std::vector<int>(8, 1), false, false, 0, {}, role);
-            ASSERT_EQ(stream->inputLength(), stream->maxSeqLen());
+            auto first                        = createStream(std::vector<int>(8, 1), false, false, 0, {}, role);
+            auto second                       = createStream(std::vector<int>(8, 2), false, false, 0, {}, role);
+            ASSERT_EQ(first->inputLength(), first->maxSeqLen());
+            ASSERT_TRUE(scheduler->enqueue(first).ok());
+            ASSERT_TRUE(scheduler->enqueue(second).ok());
+
+            /** Prefill-only needs no decode reserve at max_seq_len: the first runs as a singleton
+             * even below budget, while co-scheduling the second still requires the inclusive 16-token cap.
+             */
+            const auto result   = scheduler->schedule();
+            const bool both_fit = budget >= 16;
+            ASSERT_TRUE(result.ok());
+            EXPECT_EQ(result->streams,
+                      both_fit ? (std::list<GenerateStreamPtr>{first, second}) :
+                                 (std::list<GenerateStreamPtr>{first}));
+            EXPECT_EQ(scheduler->waitingStreamsSize(), both_fit ? 0 : 1);
+            EXPECT_EQ(second->getStatus(), both_fit ? StreamState::RUNNING : StreamState::WAITING);
+            EXPECT_EQ(second->hasEvent(StreamEvents::CanRun), both_fit);
+            EXPECT_FALSE(first->hasError());
+            EXPECT_FALSE(second->hasError());
+            if (!both_fit) {
+                /** Another in-flight PP batch consumes concurrency, not this round's token budget. */
+                const auto next_batch = scheduler->schedule();
+                ASSERT_TRUE(next_batch.ok());
+                EXPECT_EQ(next_batch->streams, (std::list<GenerateStreamPtr>{second}));
+                EXPECT_TRUE(first->isPPInflight());
+            }
+        }
+
+        /** Generation at max_seq_len does not take the singleton fast path. */
+        for (const size_t budget : {size_t(0), size_t(8), size_t(9)}) {
+            SCOPED_TRACE(testing::Message() << "gen role=" << static_cast<int>(role) << ", budget=" << budget);
+            auto scheduler                          = createScheduler(2, role);
+            scheduler->max_batch_tokens_size_       = budget;
+            auto stream                             = createStream(std::vector<int>(8, 3), false, false, 1, {}, role);
+            stream->generateConfig()->pd_separation = role == RoleType::PREFILL;
             ASSERT_TRUE(scheduler->enqueue(stream).ok());
 
             const auto result = scheduler->schedule();
+            const bool fits   = budget >= 9;
             ASSERT_TRUE(result.ok());
-            const bool fits = budget >= 8;
             ASSERT_EQ(result->streams.size(), fits ? 1u : 0u);
-            EXPECT_EQ(scheduler->waitingStreamsSize(), fits ? 0 : 1);
             EXPECT_EQ(stream->getStatus(), fits ? StreamState::RUNNING : StreamState::WAITING);
-            EXPECT_EQ(stream->hasEvent(StreamEvents::CanRun), fits);
             EXPECT_FALSE(stream->hasError());
-            if (fits) {
-                EXPECT_EQ(result->streams.front(), stream);
-                /** Another in-flight PP batch consumes concurrency, not this round's token budget. */
-                auto next = createStream(std::vector<int>(8, 2), false, false, 0, {}, role);
-                ASSERT_TRUE(scheduler->enqueue(next).ok());
-                const auto next_batch = scheduler->schedule();
-                ASSERT_TRUE(next_batch.ok());
-                EXPECT_EQ(next_batch->streams, (std::list<GenerateStreamPtr>{next}));
-                EXPECT_TRUE(stream->isPPInflight());
-            }
         }
     }
 }
@@ -1403,6 +1425,437 @@ TEST_F(PPSchedulerTest, RejectedChunkRequestIsRetiredBeforeKvAdmission) {
     EXPECT_EQ(output->finished_request_ids, (std::vector<int64_t>{stream->streamId()}));
     EXPECT_EQ(stream->curBlocksNum(), 0u);
     EXPECT_TRUE(scheduler->empty());
+}
+
+TEST_F(PPSchedulerTest, PdPrefillChunkTopUpFillsContinuationTail) {
+    cache_config_  = test::makeSimpleMhaCacheConfig(1, 64, 4, rtp_llm::DataType::TYPE_INT8);
+    cache_manager_ = std::make_shared<KVCacheManager>(cache_config_);
+    ASSERT_TRUE(cache_manager_->init());
+
+    auto scheduler = createScheduler(4, RoleType::PREFILL, SP_TYPE_NONE, false, 16);
+    auto first     = createStream(std::vector<int>(20, 1), false, false, 8, {}, RoleType::PREFILL, 16);
+    first->generateConfig()->pd_separation = true;
+    ASSERT_TRUE(scheduler->enqueue(first).ok());
+
+    auto round1 = scheduler->schedule();
+    ASSERT_TRUE(round1.ok());
+    ASSERT_EQ(round1->streams, (std::list<GenerateStreamPtr>{first}));
+    EXPECT_EQ(first->currentChunkLen(), 16);
+    EXPECT_TRUE(first->isMiddleChunk());
+    EXPECT_EQ(first->pp_inflight_.load(), 1u);
+    first->advanceChunk();
+
+    auto next                             = createStream(std::vector<int>(20, 2), false, false, 8, {}, RoleType::PREFILL, 16);
+    next->generateConfig()->pd_separation = true;
+    ASSERT_TRUE(scheduler->enqueue(next).ok());
+
+    auto round2 = scheduler->schedule();
+    ASSERT_TRUE(round2.ok());
+    ASSERT_EQ(round2->streams, (std::list<GenerateStreamPtr>{first, next}));
+    EXPECT_EQ(first->currentChunkLen(), 4);
+    EXPECT_FALSE(first->isMiddleChunk());
+    EXPECT_EQ(next->currentChunkLen(), 12);
+    EXPECT_TRUE(next->isMiddleChunk());
+    EXPECT_EQ(first->pp_inflight_.load(), 2u);
+    EXPECT_EQ(next->pp_inflight_.load(), 1u);
+    EXPECT_EQ(scheduler->waitingStreamsSize(), 0);
+}
+
+TEST_F(PPSchedulerTest, PdPrefillChunkTopUpRespectsSeparateQueryAndKvBudgets) {
+    cache_config_  = test::makeSimpleMhaCacheConfig(1, 64, 4, rtp_llm::DataType::TYPE_INT8);
+    cache_manager_ = std::make_shared<KVCacheManager>(cache_config_);
+    ASSERT_TRUE(cache_manager_->init());
+
+    for (size_t query_budget : {size_t(16), size_t(17)}) {
+        for (size_t kv_budget : {size_t(40), size_t(41)}) {
+            SCOPED_TRACE(testing::Message() << "query=" << query_budget << " kv=" << kv_budget);
+            ModelConfig model_config;
+            model_config.max_seq_len                 = model_max_seq_len_;
+            model_config.vocab_size                  = 128;
+            model_config.special_tokens.eos_token_id = -1;
+            RuntimeConfig runtime_config;
+            runtime_config.max_generate_batch_size                     = 4;
+            runtime_config.fifo_scheduler_config.max_batch_tokens_size = query_budget;
+            runtime_config.fifo_scheduler_config.max_batch_kv_len      = kv_budget;
+            runtime_config.fifo_scheduler_config.prefill_chunk_size    = 16;
+            PDSepConfig pd_sep_config;
+            pd_sep_config.role_type = RoleType::PREFILL;
+            ParallelismConfig parallelism_config;
+            parallelism_config.pp_size = 2;
+            SpeculativeExecutionConfig sp_config;
+            auto scheduler = std::make_shared<PPScheduler>(
+                runtime_config, model_config, pd_sep_config, parallelism_config, sp_config, cache_manager_);
+
+            auto first = createStream(std::vector<int>(20, 1), false, false, 8, {}, RoleType::PREFILL, 16);
+            first->generateConfig()->pd_separation = true;
+            ASSERT_TRUE(scheduler->enqueue(first).ok());
+            auto round1 = scheduler->schedule();
+            ASSERT_TRUE(round1.ok());
+            ASSERT_EQ(round1->streams, (std::list<GenerateStreamPtr>{first}));
+            first->advanceChunk();
+
+            auto next = createStream(std::vector<int>(20, 2), false, false, 8, {}, RoleType::PREFILL, 16);
+            next->generateConfig()->pd_separation = true;
+            ASSERT_TRUE(scheduler->enqueue(next).ok());
+            auto round2 = scheduler->schedule();
+            ASSERT_TRUE(round2.ok());
+            if (query_budget == 17 && kv_budget == 41) {
+                EXPECT_EQ(round2->streams, (std::list<GenerateStreamPtr>{first, next}));
+                EXPECT_EQ(first->currentChunkLen(), 4);
+                EXPECT_EQ(next->currentChunkLen(), 12);
+                next->advanceChunk();
+                next->clearPPInflight();
+            } else {
+                EXPECT_EQ(round2->streams, (std::list<GenerateStreamPtr>{first}));
+                EXPECT_EQ(first->currentChunkLen(), 4);
+                EXPECT_EQ(scheduler->waitingStreamsSize(), 1);
+            }
+            first->advanceChunk();
+            first->clearPPInflight();
+            first->clearPPInflight();
+            ASSERT_TRUE(scheduler->stop().ok());
+        }
+    }
+}
+
+TEST_F(PPSchedulerTest, PdPrefillChunkTopUpPreloadsCacheAndRestoresFifoOrder) {
+    cache_config_  = test::makeSimpleMhaCacheConfig(1, 64, 4, rtp_llm::DataType::TYPE_INT8);
+    cache_manager_ = std::make_shared<KVCacheManager>(cache_config_);
+    ASSERT_TRUE(cache_manager_->init());
+
+    auto       context  = makeControlledAllocatorContext();
+    int64_t    load_id  = -1;
+    installReadinessAllocator([&](const MallocInfo& info) -> std::shared_ptr<AsyncContext> {
+        return info.request_id == load_id ? context : nullptr;
+    });
+
+    auto scheduler = createScheduler(4, RoleType::PREFILL, SP_TYPE_NONE, false, 16);
+    auto first     = createStream(std::vector<int>(52, 1), false, false, 8, {}, RoleType::PREFILL, 16);
+    first->generateConfig()->pd_separation = true;
+    ASSERT_TRUE(scheduler->enqueue(first).ok());
+    ASSERT_EQ(scheduler->schedule()->streams, (std::list<GenerateStreamPtr>{first}));
+    first->advanceChunk();
+
+    auto older = createStream(std::vector<int>(20, 2), true, true, 8, {}, RoleType::PREFILL, 16);
+    older->generateConfig()->pd_separation = true;
+    load_id                                = older->streamId();
+    ASSERT_TRUE(scheduler->enqueue(older).ok());
+    older->recordSchedulerEnqueueTime(first->schedulerEnqueueTimeUs() + 1);
+    ASSERT_EQ(scheduler->schedule()->streams, (std::list<GenerateStreamPtr>{first}));
+    ASSERT_EQ(older->getStatus(), StreamState::LOADING_CACHE);
+    ASSERT_GT(older->curBlocksNum(), 0u);
+    first->advanceChunk();
+
+    auto newer = createStream(std::vector<int>(20, 3), false, false, 8, {}, RoleType::PREFILL, 16);
+    newer->generateConfig()->pd_separation = true;
+    ASSERT_TRUE(scheduler->enqueue(newer).ok());
+    newer->recordSchedulerEnqueueTime(first->schedulerEnqueueTimeUs() + 2);
+    ASSERT_EQ(scheduler->schedule()->streams, (std::list<GenerateStreamPtr>{first}));
+    ASSERT_EQ(newer->getStatus(), StreamState::RUNNING);
+    EXPECT_FALSE(newer->isPPInflight());
+    first->advanceChunk();
+
+    ASSERT_TRUE(context->completeTransfers(1, true));
+    auto round4 = scheduler->schedule();
+    ASSERT_TRUE(round4.ok());
+    ASSERT_EQ(round4->streams, (std::list<GenerateStreamPtr>{first, older}));
+    EXPECT_EQ(first->currentChunkLen(), 4);
+    EXPECT_EQ(older->currentChunkLen(), 12);
+    EXPECT_FALSE(newer->isPPInflight());
+    EXPECT_EQ(newer->reuseLength(), 0);
+}
+
+TEST_F(PPSchedulerTest, PdPrefillChunkTopUpCountsPendingLoadsAcrossRounds) {
+    cache_config_  = test::makeSimpleMhaCacheConfig(1, 64, 4, rtp_llm::DataType::TYPE_INT8);
+    cache_manager_ = std::make_shared<KVCacheManager>(cache_config_);
+    ASSERT_TRUE(cache_manager_->init());
+
+    auto    context = makeControlledAllocatorContext();
+    int64_t load_id = -1;
+    installReadinessAllocator([&](const MallocInfo& info) -> std::shared_ptr<AsyncContext> {
+        return info.request_id == load_id ? context : nullptr;
+    });
+
+    auto scheduler = createScheduler(2, RoleType::PREFILL, SP_TYPE_NONE, false, 16);
+    auto first     = createStream(std::vector<int>(52, 1), false, false, 8, {}, RoleType::PREFILL, 16);
+    first->generateConfig()->pd_separation = true;
+    ASSERT_TRUE(scheduler->enqueue(first).ok());
+    ASSERT_EQ(scheduler->schedule()->streams, (std::list<GenerateStreamPtr>{first}));
+    first->advanceChunk();
+
+    auto loading = createStream(std::vector<int>(20, 2), true, true, 8, {}, RoleType::PREFILL, 16);
+    loading->generateConfig()->pd_separation = true;
+    load_id                                  = loading->streamId();
+    ASSERT_TRUE(scheduler->enqueue(loading).ok());
+    ASSERT_EQ(scheduler->schedule()->streams, (std::list<GenerateStreamPtr>{first}));
+    ASSERT_EQ(loading->getStatus(), StreamState::LOADING_CACHE);
+    first->advanceChunk();
+
+    auto excess = createStream(std::vector<int>(4, 3), false, false, 8, {}, RoleType::PREFILL, 16);
+    excess->generateConfig()->pd_separation = true;
+    ASSERT_TRUE(scheduler->enqueue(excess).ok());
+    ASSERT_EQ(scheduler->schedule()->streams, (std::list<GenerateStreamPtr>{first}));
+    EXPECT_EQ(excess->curBlocksNum(), 0u);
+    EXPECT_FALSE(excess->hasEvent(StreamEvents::CanRun));
+    first->advanceChunk();
+
+    ASSERT_TRUE(context->completeTransfers(1, true));
+    auto round4 = scheduler->schedule();
+    ASSERT_TRUE(round4.ok());
+    ASSERT_EQ(round4->streams, (std::list<GenerateStreamPtr>{first, loading}));
+    EXPECT_EQ(first->currentChunkLen(), 4);
+    EXPECT_EQ(loading->currentChunkLen(), 12);
+    EXPECT_EQ(excess->curBlocksNum(), 0u);
+    EXPECT_EQ(scheduler->runningStreamsSize(), 2);
+}
+
+TEST_F(PPSchedulerTest, PdPrefillChunkTopUpInflightFinalChunkFreesBudgetAndModeButKeepsConcurrency) {
+    cache_config_  = test::makeSimpleMhaCacheConfig(1, 64, 4, rtp_llm::DataType::TYPE_INT8);
+    cache_manager_ = std::make_shared<KVCacheManager>(cache_config_);
+    ASSERT_TRUE(cache_manager_->init());
+
+    auto scheduler                    = createScheduler(2, RoleType::PREFILL, SP_TYPE_NONE, false, 16);
+    scheduler->max_batch_tokens_size_ = 24;
+    auto first = createStream(std::vector<int>(20, 1), false, false, 8, {}, RoleType::PREFILL, 16);
+    first->generateConfig()->pd_separation = true;
+    ASSERT_TRUE(scheduler->enqueue(first).ok());
+    ASSERT_EQ(scheduler->schedule()->streams, (std::list<GenerateStreamPtr>{first}));
+    first->advanceChunk();
+    ASSERT_EQ(scheduler->schedule()->streams, (std::list<GenerateStreamPtr>{first}));
+    first->advanceChunk();
+    ASSERT_TRUE(first->isPPInflight());
+    ASSERT_FALSE(first->hasPendingChunk());
+
+    // Final-chunk-inflight first still holds 1 concurrency slot, but no longer constrains
+    // the next PP micro-batch's execution mode or token budget.
+    auto next_prefill_only  = createStream(std::vector<int>(20, 2), false, false, 0, {}, RoleType::PREFILL, 16);
+    auto third_prefill_only = createStream(std::vector<int>(4, 3), false, false, 0, {}, RoleType::PREFILL, 16);
+    ASSERT_TRUE(scheduler->enqueue(next_prefill_only).ok());
+    ASSERT_TRUE(scheduler->enqueue(third_prefill_only).ok());
+
+    auto next_batch = scheduler->schedule();
+    ASSERT_TRUE(next_batch.ok());
+    EXPECT_EQ(next_batch->streams, (std::list<GenerateStreamPtr>{next_prefill_only}));
+    EXPECT_EQ(next_prefill_only->currentChunkLen(), 16);
+    EXPECT_EQ(third_prefill_only->curBlocksNum(), 0u);
+    EXPECT_FALSE(third_prefill_only->hasEvent(StreamEvents::CanRun));
+}
+
+TEST_F(PPSchedulerTest, PdPrefillChunkTopUpRecalculatesContinuationQuota) {
+    cache_config_  = test::makeSimpleMhaCacheConfig(1, 64, 4, rtp_llm::DataType::TYPE_INT8);
+    cache_manager_ = std::make_shared<KVCacheManager>(cache_config_);
+    ASSERT_TRUE(cache_manager_->init());
+
+    auto scheduler = createScheduler(4, RoleType::PREFILL, SP_TYPE_NONE, false, 16, 16);
+    auto first     = createStream(std::vector<int>(20, 1), false, false, 8, {}, RoleType::PREFILL, 16);
+    first->generateConfig()->pd_separation = true;
+    ASSERT_TRUE(scheduler->enqueue(first).ok());
+    ASSERT_EQ(scheduler->schedule()->streams, (std::list<GenerateStreamPtr>{first}));
+    first->advanceChunk();
+
+    auto next = createStream(std::vector<int>(52, 2), false, false, 8, {}, RoleType::PREFILL, 16);
+    next->generateConfig()->pd_separation = true;
+    ASSERT_TRUE(scheduler->enqueue(next).ok());
+    auto round2 = scheduler->schedule();
+    ASSERT_TRUE(round2.ok());
+    ASSERT_EQ(round2->streams, (std::list<GenerateStreamPtr>{first, next}));
+    EXPECT_EQ(first->currentChunkLen(), 4);
+    EXPECT_EQ(next->currentChunkLen(), 12);
+    first->advanceChunk();
+    next->advanceChunk();
+    first->reportEvent(StreamEvents::GenerateDone);
+    first->clearPPInflight();
+    first->clearPPInflight();
+
+    auto excess = createStream(std::vector<int>(20, 3), false, false, 8, {}, RoleType::PREFILL, 16);
+    excess->generateConfig()->pd_separation = true;
+    ASSERT_TRUE(scheduler->enqueue(excess).ok());
+    auto round3 = scheduler->schedule();
+    ASSERT_TRUE(round3.ok());
+    EXPECT_EQ(round3->streams, (std::list<GenerateStreamPtr>{next}));
+    EXPECT_EQ(next->currentChunkLen(), 16);
+    EXPECT_EQ(excess->curBlocksNum(), 0u);
+    EXPECT_FALSE(excess->hasEvent(StreamEvents::CanRun));
+}
+
+TEST_F(PPSchedulerTest, PdPrefillChunkTopUpPreventsStarvationAndRejectsOverBudget) {
+    // 1. Token-budget blocked head freezes younger short waiters.
+    {
+        cache_config_  = test::makeSimpleMhaCacheConfig(1, 64, 4, rtp_llm::DataType::TYPE_INT8);
+        cache_manager_ = std::make_shared<KVCacheManager>(cache_config_);
+        ASSERT_TRUE(cache_manager_->init());
+
+        auto scheduler                    = createScheduler(4, RoleType::PREFILL, SP_TYPE_NONE, false, 16);
+        scheduler->max_batch_tokens_size_ = 64;
+        auto first = createStream(std::vector<int>(20, 1), false, false, 8, {}, RoleType::PREFILL, 16);
+        first->generateConfig()->pd_separation = true;
+        ASSERT_TRUE(scheduler->enqueue(first).ok());
+        ASSERT_EQ(scheduler->schedule()->streams, (std::list<GenerateStreamPtr>{first}));
+        first->advanceChunk();
+
+        auto head  = createStream(std::vector<int>(56, 2), false, false, 8, {}, RoleType::PREFILL, 16);
+        auto short_waiter = createStream(std::vector<int>(4, 3), false, false, 8, {}, RoleType::PREFILL, 16);
+        head->generateConfig()->pd_separation         = true;
+        short_waiter->generateConfig()->pd_separation = true;
+        ASSERT_TRUE(scheduler->enqueue(head).ok());
+        ASSERT_TRUE(scheduler->enqueue(short_waiter).ok());
+
+        auto round2 = scheduler->schedule();
+        ASSERT_TRUE(round2.ok());
+        EXPECT_EQ(round2->streams, (std::list<GenerateStreamPtr>{first}));
+        EXPECT_EQ(head->curBlocksNum(), 0u);
+        EXPECT_EQ(short_waiter->curBlocksNum(), 0u);
+        EXPECT_FALSE(short_waiter->hasEvent(StreamEvents::CanRun));
+        first->advanceChunk();
+
+        auto round3 = scheduler->schedule();
+        ASSERT_TRUE(round3.ok());
+        EXPECT_EQ(round3->streams, (std::list<GenerateStreamPtr>{head}));
+        EXPECT_EQ(head->currentChunkLen(), 16);
+        EXPECT_EQ(short_waiter->curBlocksNum(), 0u);
+    }
+
+    // 2. KV-shortage blocked head freezes younger small waiters.
+    {
+        cache_config_  = test::makeSimpleMhaCacheConfig(1, 9, 4, rtp_llm::DataType::TYPE_INT8);
+        cache_manager_ = std::make_shared<KVCacheManager>(cache_config_);
+        ASSERT_TRUE(cache_manager_->init());
+
+        auto scheduler = createScheduler(4, RoleType::PREFILL, SP_TYPE_NONE, false, 16);
+        auto first     = createStream(std::vector<int>(20, 1), false, false, 8, {}, RoleType::PREFILL, 16);
+        first->generateConfig()->pd_separation = true;
+        ASSERT_TRUE(scheduler->enqueue(first).ok());
+        ASSERT_EQ(scheduler->schedule()->streams, (std::list<GenerateStreamPtr>{first}));
+        first->advanceChunk();
+
+        auto large = createStream(std::vector<int>(20, 2), false, false, 8, {}, RoleType::PREFILL, 16);
+        auto small = createStream(std::vector<int>(4, 3), false, false, 8, {}, RoleType::PREFILL, 16);
+        large->generateConfig()->pd_separation = true;
+        small->generateConfig()->pd_separation = true;
+        ASSERT_TRUE(scheduler->enqueue(large).ok());
+        ASSERT_TRUE(scheduler->enqueue(small).ok());
+
+        auto round2 = scheduler->schedule();
+        ASSERT_TRUE(round2.ok());
+        EXPECT_EQ(round2->streams, (std::list<GenerateStreamPtr>{first}));
+        EXPECT_EQ(large->getStatus(), StreamState::WAITING);
+        EXPECT_EQ(large->curBlocksNum(), 0u);
+        EXPECT_EQ(small->curBlocksNum(), 0u);
+        EXPECT_FALSE(small->hasEvent(StreamEvents::CanRun));
+    }
+
+    // 3. Permanently over-budget waiter is rejected immediately without starving waiters behind it.
+    {
+        model_max_seq_len_ = 32;
+        cache_config_      = test::makeSimpleMhaCacheConfig(1, 64, 4, rtp_llm::DataType::TYPE_INT8);
+        cache_manager_     = std::make_shared<KVCacheManager>(cache_config_);
+        ASSERT_TRUE(cache_manager_->init());
+
+        auto scheduler                    = createScheduler(4, RoleType::PREFILL, SP_TYPE_NONE, false, 16);
+        scheduler->max_batch_tokens_size_ = 32;
+        auto invalid = createStream(std::vector<int>(32, 1), false, false, 8, {}, RoleType::PREFILL, 16);
+        auto valid   = createStream(std::vector<int>(8, 2), false, false, 8, {}, RoleType::PREFILL, 16);
+        invalid->generateConfig()->pd_separation = true;
+        valid->generateConfig()->pd_separation   = true;
+        ASSERT_TRUE(scheduler->enqueue(invalid).ok());
+        ASSERT_TRUE(scheduler->enqueue(valid).ok());
+
+        auto output = scheduler->schedule();
+        ASSERT_TRUE(output.ok());
+        EXPECT_EQ(output->streams, (std::list<GenerateStreamPtr>{valid}));
+        EXPECT_EQ(output->finished_request_ids, (std::vector<int64_t>{invalid->streamId()}));
+        EXPECT_EQ(invalid->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+        EXPECT_EQ(invalid->getStatus(), StreamState::FINISHED);
+    }
+}
+
+TEST_F(PPSchedulerTest, PdPrefillChunkTopUpPreservesCpSinglePrefillAndExecutionMode) {
+    cache_config_  = test::makeSimpleMhaCacheConfig(1, 64, 4, rtp_llm::DataType::TYPE_INT8);
+    cache_manager_ = std::make_shared<KVCacheManager>(cache_config_);
+    ASSERT_TRUE(cache_manager_->init());
+
+    // CP single-prefill blocks top-up while first still has chunks, but allows next micro-batch after final chunk.
+    {
+        auto scheduler = createScheduler(4, RoleType::PREFILL, SP_TYPE_NONE, /*cp_enabled=*/true, 16);
+        auto first     = createStream(std::vector<int>(20, 1), false, false, 8, {}, RoleType::PREFILL, 16);
+        first->generateConfig()->pd_separation = true;
+        ASSERT_TRUE(scheduler->enqueue(first).ok());
+        ASSERT_EQ(scheduler->schedule()->streams, (std::list<GenerateStreamPtr>{first}));
+        first->advanceChunk();
+
+        auto second = createStream(std::vector<int>(20, 2), false, false, 8, {}, RoleType::PREFILL, 16);
+        second->generateConfig()->pd_separation = true;
+        ASSERT_TRUE(scheduler->enqueue(second).ok());
+        ASSERT_EQ(scheduler->schedule()->streams, (std::list<GenerateStreamPtr>{first}));
+        EXPECT_EQ(second->curBlocksNum(), 0u);
+        first->advanceChunk();
+
+        ASSERT_EQ(scheduler->schedule()->streams, (std::list<GenerateStreamPtr>{second}));
+        EXPECT_EQ(second->currentChunkLen(), 16);
+    }
+
+    // Execution mode isolation blocks mixing prefill_only and generation during top-up.
+    {
+        auto scheduler    = createScheduler(4, RoleType::PREFILL, SP_TYPE_NONE, false, 16);
+        auto prefill_only = createStream(std::vector<int>(20, 1), false, false, 0, {}, RoleType::PREFILL, 16);
+        ASSERT_TRUE(scheduler->enqueue(prefill_only).ok());
+        ASSERT_EQ(scheduler->schedule()->streams, (std::list<GenerateStreamPtr>{prefill_only}));
+        prefill_only->advanceChunk();
+
+        auto generation = createStream(std::vector<int>(20, 2), false, false, 8, {}, RoleType::PREFILL, 16);
+        generation->generateConfig()->pd_separation = true;
+        ASSERT_TRUE(scheduler->enqueue(generation).ok());
+        ASSERT_EQ(scheduler->schedule()->streams, (std::list<GenerateStreamPtr>{prefill_only}));
+        EXPECT_EQ(generation->curBlocksNum(), 0u);
+        EXPECT_FALSE(generation->hasEvent(StreamEvents::CanRun));
+    }
+}
+
+TEST_F(PPSchedulerTest, PdPrefillChunkTopUpOversizedSingletonRunsWhileAnotherStreamLoadsCache) {
+    cache_config_  = test::makeSimpleMhaCacheConfig(1, 64, 4, rtp_llm::DataType::TYPE_INT8);
+    cache_manager_ = std::make_shared<KVCacheManager>(cache_config_);
+    ASSERT_TRUE(cache_manager_->init());
+
+    auto    context = makeControlledAllocatorContext();
+    int64_t load_id = -1;
+    installReadinessAllocator([&](const MallocInfo& info) -> std::shared_ptr<AsyncContext> {
+        return info.request_id == load_id ? context : nullptr;
+    });
+
+    auto scheduler                    = createScheduler(2, RoleType::PREFILL, SP_TYPE_NONE, false, 16);
+    scheduler->max_batch_tokens_size_ = 24;
+    auto loading = createStream(std::vector<int>(20, 1), true, true, 8, {}, RoleType::PREFILL, 16);
+    loading->generateConfig()->pd_separation = true;
+    load_id                                  = loading->streamId();
+    ASSERT_TRUE(scheduler->enqueue(loading).ok());
+    ASSERT_TRUE(scheduler->schedule()->streams.empty());
+    ASSERT_EQ(loading->getStatus(), StreamState::LOADING_CACHE);
+    const auto reserved_blocks = loading->curBlocksNum();
+    ASSERT_GT(reserved_blocks, 0u);
+
+    auto oversized = createStream(std::vector<int>(32, 2), false, false, 8, {}, RoleType::PREFILL, 16);
+    auto younger   = createStream(std::vector<int>(4, 3), false, false, 8, {}, RoleType::PREFILL, 16);
+    oversized->generateConfig()->pd_separation = true;
+    younger->generateConfig()->pd_separation   = true;
+    ASSERT_TRUE(scheduler->enqueue(oversized).ok());
+    ASSERT_TRUE(scheduler->enqueue(younger).ok());
+
+    auto round2 = scheduler->schedule();
+    ASSERT_TRUE(round2.ok());
+    EXPECT_EQ(round2->streams, (std::list<GenerateStreamPtr>{oversized}));
+    EXPECT_EQ(oversized->currentChunkLen(), 16);
+    EXPECT_EQ(loading->getStatus(), StreamState::LOADING_CACHE);
+    EXPECT_EQ(loading->curBlocksNum(), reserved_blocks);
+    EXPECT_EQ(younger->curBlocksNum(), 0u);
+    oversized->advanceChunk();
+
+    ASSERT_TRUE(context->completeTransfers(1, true));
+    auto round3 = scheduler->schedule();
+    ASSERT_TRUE(round3.ok());
+    EXPECT_EQ(round3->streams, (std::list<GenerateStreamPtr>{oversized}));
+    EXPECT_EQ(oversized->currentChunkLen(), 16);
+    EXPECT_EQ(loading->getStatus(), StreamState::WAITING);
+    EXPECT_EQ(loading->curBlocksNum(), reserved_blocks);
 }
 
 }  // namespace rtp_llm
