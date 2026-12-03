@@ -19,6 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from btc_vllm.kvcm import configured_kvcm
 from btc_vllm.torchtpu.rank_transfers import RankResult
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -83,6 +84,7 @@ class BtcTpuConnector(KVConnectorBase_V1, SupportsHMA):
         early = self._kv_transfer_config.get_from_extra_config("btc_early_device_evict_receipts", False)
         if type(early) is not bool:
             raise ValueError("btc_early_device_evict_receipts must be a boolean")
+        self._kvcm = configured_kvcm(self._kv_transfer_config.kv_connector_extra_config)
         self._init_btc(vllm_config, role, kv_cache_config)
         if early:
             from btc_vllm.torchtpu.eviction_receipts import ReceiptPublisher, ReceiptReceiver
@@ -112,11 +114,12 @@ class BtcTpuConnector(KVConnectorBase_V1, SupportsHMA):
         if role is KVConnectorRole.SCHEDULER:
             from btc_vllm.scheduler import BtcScheduler
 
-            self.scheduler = BtcScheduler(vllm_config, geometry)
+            self._geometry = geometry
+            self.scheduler = BtcScheduler(vllm_config)
         else:
             from btc_vllm.torchtpu.worker import BtcTpuWorker
 
-            self.worker = BtcTpuWorker(vllm_config, kv_cache_config, geometry)
+            self.worker = BtcTpuWorker(kv_cache_config, geometry, kvcm=self._kvcm)
 
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config):
@@ -191,7 +194,31 @@ class BtcTpuConnector(KVConnectorBase_V1, SupportsHMA):
         return self.worker.handshake(self.receipt_endpoint)
 
     def set_xfer_handshake_metadata_pp_aware(self, metadata):
-        self.scheduler.finish_host_attachment(metadata)
+        if self.scheduler.host_attached:
+            raise RuntimeError("BTC Host layout was already registered")
+        self._attach_worker_layout(metadata)
+
+    def _attach_worker_layout(self, metadata):
+        geometry = self._geometry
+        reports = tuple(metadata.values())
+        if (len(reports) != geometry.num_ranks
+                or any(not isinstance(item, BtcHostHandshakeMetadata) or item.geometry != geometry for item in reports)
+                or {item.rank for item in reports} != set(range(geometry.num_ranks))
+                or len({item.backing for item in reports}) != 1
+                or reports[0].backing[2] != geometry.num_slots * geometry.row_bytes
+                or any((item.endpoint is not None) != (self._kvcm is not None and item.rank == 0) for item in reports)):
+            raise ValueError("BTC workers disagree on Host backing, capacity, or KVCM owner")
+        storage = None
+        if self._kvcm is not None:
+            endpoint = next(item.endpoint for item in reports if item.rank == 0)
+            storage = self._kvcm.open_whole_rows(
+                rank_bytes=geometry.rank_bytes, num_ranks=geometry.num_ranks, capacity=geometry.num_slots,
+                checkpoints=self.scheduler.last_checkpoint, block_size=self.scheduler.step, endpoint=endpoint,
+            )
+        self.scheduler.attach_host(
+            geometry.num_ranks, geometry.num_slots, (geometry.num_ranks, geometry.rank_bytes), storage,
+            {item.rank: item.receipt_endpoint for item in reports},
+        )
 
     def flush_stores_before_update(self, metadata: BtcTpuMetadata):
         assert isinstance(metadata, BtcTpuMetadata)

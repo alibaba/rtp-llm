@@ -232,7 +232,7 @@ def _admission_scheduler():
         model_config=SimpleNamespace(model="fixture"),
         cache_config=SimpleNamespace(cache_dtype="auto"),
     )
-    scheduler = BtcScheduler(config, None)
+    scheduler = BtcScheduler(config)
     scheduler._native = Mock()
     scheduler._remote = Mock()
     scheduler.cache = Mock()
@@ -682,7 +682,8 @@ def test_early_eviction_allows_allocation_before_output(enabled, protection, fal
 
     def init(conn, config, role, _):
         if role is KVConnectorRole.SCHEDULER:
-            conn.scheduler = BtcScheduler(config, geometry)
+            conn._geometry = geometry
+            conn.scheduler = BtcScheduler(config)
             return
         rank = len(workers)
         jobs = RankTransfers(Mock(wait=Mock(return_value=(True, True))), rank)
@@ -757,17 +758,20 @@ def test_early_eviction_allows_allocation_before_output(enabled, protection, fal
 
 def test_qwen4_multi_connector_registers_receipt_routes_by_global_rank():
     from btc_vllm.multi_connector import BtcProducerMultiConnector
+    from btc_vllm.scheduler import BtcScheduler
     from btc_vllm.torchtpu.layout import BtcRankLayout, BtcTopology
-    from vllm_torchtpu.models.vllm.qwen4_exp.btc_connector import (
-        PaceRankStorage, Qwen4BtcTpuConnector,
-    )
+    from vllm_torchtpu.models.vllm.qwen4_exp.btc_connector import Qwen4BtcTpuConnector
 
     topology = BtcTopology(pp_size=2, pcp_size=1, tp_size=1, local_world_size=1, num_nodes=2)
     cache = object.__new__(Qwen4BtcTpuConnector)
-    cache._topology, cache._group_count, cache._layout = topology, 2, None
+    cache._topology, cache._group_count = topology, 2
     cache._config = SimpleNamespace(model_config=SimpleNamespace(model="qwen4"),
                                     cache_config=SimpleNamespace(cache_dtype="auto"))
-    cache.scheduler = Mock(step=8, remote_config={"instance_id": "test"})
+    cache._kvcm = Mock()
+    cache.scheduler = BtcScheduler(cache._config)
+    cache.scheduler.step = 8
+    cache.scheduler._open = Mock()
+    cache.scheduler.early_receipts = Mock()
     parent = object.__new__(BtcProducerMultiConnector)
     raiden = Mock()
     raiden.get_handshake_metadata.return_value = None
@@ -784,7 +788,23 @@ def test_qwen4_multi_connector_registers_receipt_routes_by_global_rank():
         cache.receipt_publisher = SimpleNamespace(endpoint=endpoints[stage])
         metadata[stage, 0] = parent.get_handshake_metadata()
         assert metadata[stage, 0].transfer_rank == stage
-    with patch.object(PaceRankStorage, "sharded"):
-        parent.set_xfer_handshake_metadata_pp_aware(metadata)
+    parent.set_xfer_handshake_metadata_pp_aware(metadata)
+    cache._kvcm.open_sharded.assert_called_once_with(
+        ((16, 0), (0, 16)), {r: ("worker", 100 + r, "storage") for r in (0, 1)}, 4,
+        fingerprint=cache.scheduler._open.call_args.args[0], block_size=8, model_name="qwen4",
+        dtype="auto", tp_size=1, pp_size=2,
+    )
+    assert cache.scheduler._remote is cache._kvcm.open_sharded.return_value
     parent.early_receipts.start.assert_called_once_with(endpoints, 2)
     raiden.set_xfer_handshake_metadata_pp_aware.assert_not_called()
+
+
+def test_kvcm_configuration_rejects_ambiguous_alias_before_loading_backend():
+    import sys
+    from btc_vllm.kvcm import configured_kvcm
+
+    with patch.dict(sys.modules, btc_kvcm=None):
+        with pytest.raises(ValueError, match="only one"):
+            configured_kvcm({"btc_kvcm": {}, "btc_pace": None})
+        with pytest.raises(ValueError, match="configuration"):
+            configured_kvcm({"btc_kvcm": True})

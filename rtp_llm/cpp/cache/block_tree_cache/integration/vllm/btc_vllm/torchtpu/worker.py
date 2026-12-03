@@ -151,16 +151,17 @@ def open_tpu_host_region(geometry: BtcHostGeometry) -> BtcTpuHostRegion:
 class BtcTpuWorker:
     def __init__(
         self,
-        vllm_config: "VllmConfig",
         kv_cache_config: "KVCacheConfig",
         geometry: BtcHostGeometry,
+        *,
+        kvcm,
     ) -> None:
         from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
 
         self._config = kv_cache_config
         self._geometry = geometry
         self._rank = get_tensor_model_parallel_rank()
-        self._remote_enabled = vllm_config.kv_transfer_config.get_from_extra_config("btc_pace", None) is not None
+        self._kvcm = kvcm
         self._storage_worker = None
         if not 0 <= self._rank < geometry.num_ranks:
             raise ValueError(f"TPU rank {self._rank} is outside the Host row layout")
@@ -238,14 +239,16 @@ class BtcTpuWorker:
             if self.rank == 0:
                 if not region.detach_name():
                     raise RuntimeError("BTC Host rendezvous no longer names the attached backing")
-                if self._remote_enabled:
+                if self._kvcm is not None:
                     from btc_vllm.torchtpu.storage_worker import RankStorageWorker
 
                     row_size = self._geometry.rank_bytes * self._geometry.num_ranks
                     rows = BtcHostRows(self._geometry.num_slots, self._geometry.row_bytes,
                                        (row_size,) * len(self._config.kv_cache_groups))
                     with region.create_kv_memoryview() as memory:
-                        self._storage_worker = RankStorageWorker("127.0.0.1", self.rank, rows, lambda: region, memory, region.fd)
+                        self._storage_worker = RankStorageWorker(
+                            self._kvcm, "127.0.0.1", self.rank, rows, lambda: region, memory, region.fd
+                        )
         except BaseException:
             self.close()
             raise

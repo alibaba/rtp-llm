@@ -445,18 +445,118 @@ class PaceStorageBackend:
         finally:
             self._metadata.close()
 
+_quarantined = []
+
+
+class KVCMWorkerRegistration:
+    def __init__(self, rank, slot_bounds, retain_mapping, memory, fd):
+        self._slot_bounds = slot_bounds
+        self._rank = rank
+        self._instance = None
+        self._generations = {}
+        self._retain_mapping = retain_mapping
+        self._transfer = PaceHostTransfer(memory, fd)
+        self._specs = {}
+        self.safe_to_unmap = True
+
+    def _connect(self, command):
+        specs = {}
+        for group, name, offset, sizes in command["specs"]:
+            spec = PaceSpec(name, offset, tuple(sizes))
+            _, end = self._slot_bounds(group, 0)
+            if offset + spec.size > end or (group, name) in specs:
+                raise ValueError("KVCM location exceeds or duplicates a registered Host slice")
+            specs[group, name] = spec
+        if not specs:
+            raise ValueError("KVCM worker has no registered payload")
+        self._transfer.connect(command["storage_configs"], command["options"], next(iter(specs.values())).name)
+        self._specs = specs
+
+    def _span(self, group, slot, name):
+        spec = self._specs[group, name]
+        begin, _ = self._slot_bounds(group, slot)
+        return spec, begin + spec.offset
+
+    def _resolve(self, group, page, name):
+        pool, slot, generation, hold = page
+        if pool != (1 << 64) - 1 or generation <= 0 or hold != 0:
+            raise ValueError("Invalid KVCM Host page identity")
+        if generation < self._generations.get(slot, 0):
+            raise ValueError("KVCM command refers to a retired Host page")
+        result = self._span(group, slot, name)
+        self._generations[slot] = generation
+        return result
+
+    def _payload(self, command, reply):
+        entries = [(uri, *self._resolve(group, page, name), digest)
+                   for group, page, name, uri, digest in command["entries"]]
+        if command["op"] == "transfer_read":
+            reply["failed"] = not self._transfer.read_many(entries)
+        else:
+            written = {}
+            for uri, spec, offset, _ in entries:
+                if time() >= command["admit_until"]:
+                    return reply
+                value = self._transfer.write_receipt(uri, spec, offset)
+                if value is None:
+                    return reply
+                written[spec.name] = value
+            reply.update(failed=False, written=written)
+        return reply
+
+    def execute(self, command):
+        try:
+            op = command["op"]
+            if op == "connect":
+                self._connect(command)
+                return {"failed": False}
+            if op == "instance":
+                self._instance = command["instance"]
+                self._generations.clear()
+                return {"failed": False}
+            if op in ("transfer_read", "transfer_write", "source_digest"):
+                instance, _ = command["id"]
+                reply = dict(id=command["id"], rank=self._rank, failed=True, safe=True)
+                if instance != self._instance or time() >= command["admit_until"]:
+                    return reply
+                try:
+                    if op == "source_digest":
+                        digests = {name: self._transfer.digest(*self._resolve(group, page, name))
+                                   for group, page, name in command["entries"]}
+                        return dict(reply, failed=False, digests=digests)
+                    return self._payload(command, reply)
+                except ValueError:
+                    return reply
+            raise ValueError(f"Unknown KVCM payload operation {op!r}")
+        except PaceBufferOwnershipUnknown:
+            self.safe_to_unmap = False
+            raise
+
+    def close(self):
+        if self._transfer is None:
+            return
+        if self.safe_to_unmap:
+            self._transfer.close()
+        else:
+            _quarantined.append((self._retain_mapping(), self._transfer))
+        self._transfer = None
+
 
 def shard_spec(group: int, rank: int, size: int) -> PaceSpec:
     return PaceSpec(f"G{group}.R{rank}", 0, (size,))
 
 
-class PaceRankStorage:
-    """Coordinate one KVCM transaction across the owners of a Host page."""
+class KVCMStorageBackend:
+    def __init__(self, config, *, client_factory):
+        self._config = dict(config)
+        self._client_factory = client_factory
 
-    @classmethod
-    def whole_rows(cls, config, geometry, checkpoints, step, client):
-        rank_bytes = (geometry.rank_bytes,) * geometry.num_ranks
-        specs = config.get("specs")
+    def register_worker(self, rank, slot_bounds, retain_mapping, memory, fd):
+        return KVCMWorkerRegistration(rank, slot_bounds, retain_mapping, memory, fd)
+
+    def open_whole_rows(self, *, rank_bytes, num_ranks, capacity, checkpoints, block_size, endpoint):
+        rank_bytes = (rank_bytes,) * num_ranks
+        specs = self._config.get("specs")
         if specs is None:
             specs = {g: (PaceSpec(f"{'L' if cp else 'F'}{g}", 0, rank_bytes),)
                      for g, cp in enumerate(checkpoints)}
@@ -470,19 +570,37 @@ class PaceRankStorage:
                 if spec.offset < end or spec.offset + spec.size > sum(rank_bytes):
                     raise ValueError(f"Invalid BTC PACE Host slice {spec}")
                 end = spec.offset + spec.size
-        deployment = {"tp_size": geometry.num_ranks, **config.get("model_deployment", {})}
-        return cls(dict(config, block_size=step, model_deployment=deployment, use_eagle_pop=False),
-                   {g: {0: tuple(parts)} for g, parts in specs.items()}, {0: client},
-                   geometry.num_slots, verify_existing=True)
+        deployment = {"tp_size": num_ranks, **self._config.get("model_deployment", {})}
+        config = dict(self._config, block_size=block_size, model_deployment=deployment, use_eagle_pop=False)
+        owners = {group: {0: tuple(parts)} for group, parts in specs.items()}
+        return self._open(config, owners, {0: endpoint}, capacity, verify_existing=True)
 
-    @classmethod
-    def sharded(cls, config, group_bytes_by_rank, clients, capacity):
+    def open_sharded(self, group_bytes_by_rank, endpoints, capacity, *, fingerprint, block_size,
+                     model_name, dtype, tp_size, pp_size):
+        deployment = dict(model_name=model_name, dtype=dtype, tp_size=tp_size, dp_size=1, pp_size=pp_size)
+        deployment.update(self._config.get("model_deployment", {}))
+        config = dict(self._config, block_size=block_size, use_eagle_pop=False, model_deployment=deployment,
+                      instance_id=f"{self._config['instance_id']}.btc1.{fingerprint}")
         owners = {
             group: {rank: (shard_spec(group, rank, size),)
                     for rank, size in enumerate(sizes) if size}
             for group, sizes in enumerate(group_bytes_by_rank)
         }
-        return cls(config, owners, clients, capacity, verify_existing=False)
+        return self._open(config, owners, endpoints, capacity, verify_existing=False)
+
+    def _open(self, config, owners, endpoints, capacity, *, verify_existing):
+        clients = {rank: self._client_factory(endpoints[rank], rank)
+                   for rank in sorted({r for ranks in owners.values() for r in ranks})}
+        driver = _KVCMDriver(config, owners, clients, capacity, verify_existing=verify_existing)
+        try:
+            driver._bind_driver(config)
+        except BaseException:
+            driver.close()
+            raise
+        return driver
+
+
+class _KVCMDriver:
 
     def __init__(self, config, owners, clients, capacity, *, verify_existing):
         self.capacity = capacity
@@ -517,20 +635,29 @@ class PaceRankStorage:
             for rank, specs in ranks.items():
                 for spec in specs:
                     self._rank_specs[rank].append((group, spec.name, spec.offset, spec.rank_bytes))
-        self._metadata = PaceMetadata(config, {
+        specifications = {
             group: tuple(spec for parts in ranks.values() for spec in parts)
             for group, ranks in owners.items()
-        })
-        self._clients = {rank: clients[rank] for rank in self._rank_specs}
+        }
+        self._clients = clients
         self._loop = asyncio.new_event_loop()
-        self._thread = Thread(target=self._loop.run_forever, name="btc-storage-ranks", daemon=True)
-        self._thread.start()
+        try:
+            self._metadata = PaceMetadata(config, specifications)
+            try:
+                self._thread = Thread(target=self._loop.run_forever, name="btc-storage-ranks", daemon=True)
+                self._thread.start()
+            except BaseException:
+                self._metadata.close()
+                raise
+        except BaseException:
+            self._loop.close()
+            raise
         self._recoveries = set()
         self._instance = None
         self._driver = None
         self._connected = False
 
-    def bind_driver(self, config):
+    def _bind_driver(self, config):
         from block_tree_cache import StorageDriverV1
 
         timeout = float(config.get("lookup_timeout_s", 5))
@@ -634,6 +761,9 @@ class PaceRankStorage:
             self._connected = True
 
     def close(self):
+        if self._loop.is_closed():
+            return
+
         async def close_clients():
             for task in self._recoveries:
                 task.cancel()

@@ -4,6 +4,7 @@
 import mmap
 import multiprocessing
 import os
+import sys
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,27 +14,33 @@ import uuid
 import pytest
 
 from block_tree_cache import Binding, Group, Page, Position, Receipt, Result, Rule, Status, WorkKind
-from btc_vllm.connector import BtcHostHandshakeMetadata
-from btc_vllm.scheduler import BtcScheduler
+from btc_vllm.connector import BtcHostHandshakeMetadata, BtcTpuConnector
+from btc_vllm.kvcm import configured_kvcm
 from btc_vllm.torchtpu.worker import BtcHostGeometry, open_tpu_host_region
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 
 RANK_BYTES = 257
 SLOTS = 3
 GUARD = 0xe3
+KVCM = dict(instance_id="host-contract", instance_group="contract", kvcm_url="http://127.0.0.1:1")
 
 
-def scheduler_for(geometry, pace=None):
+def connector_for(geometry, extra):
     config = SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(kv_connector_extra_config={"btc_pace": pace}),
-        model_config=SimpleNamespace(model="test"), cache_config=SimpleNamespace(cache_dtype="test"),
+        kv_transfer_config=SimpleNamespace(kv_role="kv_both", kv_connector_extra_config=extra,
+                                           get_from_extra_config=extra.get),
+        model_config=SimpleNamespace(model="test"), speculative_config=None,
+        cache_config=SimpleNamespace(cache_dtype="test", enable_prefix_caching=True),
     )
-    scheduler = BtcScheduler(config, geometry)
+    with patch.object(BtcHostGeometry, "from_config", return_value=geometry):
+        connector = BtcTpuConnector(config, KVConnectorRole.SCHEDULER, SimpleNamespace(hisparse_host_num_blocks=None))
+    scheduler = connector.scheduler
     scheduler.cache = SimpleNamespace(has_split_loads=lambda: False, abort_all_splits=lambda: None)
     scheduler.group_sizes = (8, 8)
     scheduler.last_checkpoint = (False, True)
     scheduler._groups = (Group(0, Rule.FULL, 8), Group(1, Rule.LINEAR, 8))
     scheduler.step = 8
-    return scheduler
+    return connector
 
 
 class TestTransfer:
@@ -63,17 +70,10 @@ class TestTransfer:
         self.memory.release()
 
 
-class TestMetadata:
-    __test__ = False
-
-    def __init__(self, config, specs):
-        self.specs = specs
-
-    def connect(self):
-        return [], {}
-
-    def close(self):
-        pass
+def open_rows(backend, geometry, endpoint):
+    return backend.open_whole_rows(rank_bytes=geometry.rank_bytes, num_ranks=geometry.num_ranks,
+                                   capacity=geometry.num_slots, checkpoints=(False, True),
+                                   block_size=8, endpoint=endpoint)
 
 
 def transfer(client, operation, action, group, slot, uri, *, generation=1):
@@ -94,9 +94,10 @@ def worker_peer(channel, geometry, rank):
         endpoint = None
         if rank == 0:
             memory[:] = bytes([GUARD]) * len(memory)
-            stack.enter_context(patch("btc_vllm.torchtpu.storage_worker.PaceHostTransfer", TestTransfer))
+            stack.enter_context(patch("btc_kvcm.PaceHostTransfer", TestTransfer))
             rows = BtcHostRows(SLOTS, geometry.row_bytes, (2 * RANK_BYTES,) * 2)
-            server = RankStorageWorker("127.0.0.1", rank, rows, lambda: region, memory, region.fd)
+            server = RankStorageWorker(configured_kvcm({"btc_kvcm": KVCM}), "127.0.0.1", rank,
+                                       rows, lambda: region, memory, region.fd)
             stack.callback(server.close)
             endpoint = server.endpoint
         channel.send(BtcHostHandshakeMetadata(rank, region.backing_identity(), geometry, endpoint))
@@ -136,17 +137,21 @@ def test_whole_row_pace_tp2_and_reset():
             channels.append(parent)
         channels[0].send("detach")
         assert channels[0].recv() and not path.exists()
-        config = dict(instance_id="host-contract", instance_group="contract", kvcm_url="http://127.0.0.1:1")
-        scheduler = scheduler_for(geometry, config)
+        connector = connector_for(geometry, {"btc_pace": KVCM})
+        scheduler = connector.scheduler
         stack.callback(scheduler.close)
         with pytest.raises(ValueError):
-            scheduler.finish_host_attachment({(0, 0): reports[0, 0]})
-        scheduler.finish_host_attachment(reports)
+            connector.set_xfer_handshake_metadata_pp_aware({(0, 0): reports[0, 0]})
+        connector.set_xfer_handshake_metadata_pp_aware(reports)
         assert geometry.engine_id not in Path("/proc/self/maps").read_text()
-        assert scheduler.native._host_memory is None and scheduler.reset()
+        first = scheduler.native
         storage = scheduler._remote
-        fake = TestMetadata(config, storage._metadata._specs)
-        stack.enter_context(patch.object(storage._metadata, "connect", fake.connect))
+        assert storage.buffers_released.__self__ is first
+        assert scheduler.native._host_memory is None and scheduler.reset()
+        assert scheduler.native is not first and storage.buffers_released.__self__ is scheduler.native
+        with pytest.raises(RuntimeError, match="already registered"):
+            connector.set_xfer_handshake_metadata_pp_aware(reports)
+        stack.enter_context(patch.object(storage._metadata, "connect", return_value=([], {})))
         assert not transfer(storage, 1, "read", 0, 0, "pace://F0")["failed"]
         assert not transfer(storage, 2, "read", 1, 2, "pace://L1", generation=2)["failed"]
         assert transfer(storage, 3, "write", 1, 2, "pace://L1", generation=1)["failed"]
@@ -158,12 +163,17 @@ def test_whole_row_pace_tp2_and_reset():
         for channel in channels:
             channel.send("inspect")
             assert channel.recv() == expected
+        with patch.object(storage, "close", wraps=storage.close) as close:
+            with patch("btc_vllm.scheduler.Cache", side_effect=RuntimeError("cannot reopen")):
+                with pytest.raises(RuntimeError, match="cannot reopen"):
+                    scheduler.reset()
+            assert storage.buffers_released is None and not scheduler.host_attached
+            scheduler.close()
+            close.assert_called_once_with()
 
 
 def test_lost_sdk_receipt_keeps_registration_and_rejects_new_io():
-    from btc_kvcm import PaceRankStorage
     from btc_vllm.torchtpu.layout import BtcHostRows
-    from btc_vllm.torchtpu.rank_rpc import RankClient
     from btc_vllm.torchtpu.storage_worker import RankStorageWorker
     from btc_vllm.torchtpu.worker import BtcTpuWorker
 
@@ -171,12 +181,13 @@ def test_lost_sdk_receipt_keeps_registration_and_rejects_new_io():
     region = open_tpu_host_region(geometry)
     assert region.detach_name()
     rows = BtcHostRows(SLOTS, geometry.row_bytes, (2 * RANK_BYTES,) * 2)
-    with patch("btc_vllm.torchtpu.storage_worker.PaceHostTransfer", TestTransfer), region.create_kv_memoryview() as memory:
-        server = RankStorageWorker("127.0.0.1", 0, rows, lambda: region, memory, region.fd)
-        with patch("btc_kvcm.PaceMetadata", TestMetadata):
-            client = PaceRankStorage.whole_rows({}, geometry, (False, True), 8, RankClient(server.endpoint, 0))
+    backend = configured_kvcm({"btc_kvcm": KVCM})
+    with patch("btc_kvcm.PaceHostTransfer", TestTransfer), region.create_kv_memoryview() as memory:
+        server = RankStorageWorker(backend, "127.0.0.1", 0, rows, lambda: region, memory, region.fd)
+        client = open_rows(backend, geometry, server.endpoint)
         try:
-            lost = transfer(client, 1, "read", 0, 0, "pace://lost")
+            with patch.object(client._metadata, "connect", return_value=([], {})):
+                lost = transfer(client, 1, "read", 0, 0, "pace://lost")
             assert lost["failed"] and not lost["safe"]
             refused = transfer(client, 2, "read", 0, 1, "pace://F0")
             assert refused["failed"] and refused["safe"]
@@ -189,9 +200,11 @@ def test_lost_sdk_receipt_keeps_registration_and_rejects_new_io():
 
 def test_no_pace_late_receipt_holds_slot():
     geometry = BtcHostGeometry("btc_test_" + uuid.uuid4().hex, 1, 64, mmap.PAGESIZE, 1)
-    scheduler = scheduler_for(geometry)
-    scheduler.finish_host_attachment({(0, 0): BtcHostHandshakeMetadata(
-        0, (1, 2, mmap.PAGESIZE), geometry, None)})
+    with patch.dict(sys.modules, btc_kvcm=None):
+        connector = connector_for(geometry, {})
+        connector.set_xfer_handshake_metadata_pp_aware({(0, 0): BtcHostHandshakeMetadata(
+            0, (1, 2, mmap.PAGESIZE), geometry, None)})
+    scheduler = connector.scheduler
     cache = scheduler.native
     assert cache._host_memory is None
     page = Page(0, 1, 1, 1)
@@ -212,9 +225,7 @@ def test_no_pace_late_receipt_holds_slot():
 
 def test_rank_rpc_recovers_original_command_without_a_scheduler_tick():
     from threading import Event
-    from btc_kvcm import PaceRankStorage
     from btc_vllm.torchtpu.layout import BtcHostRows
-    from btc_vllm.torchtpu.rank_rpc import RankClient
     from btc_vllm.torchtpu.storage_worker import RankStorageWorker
 
     started, release, settled = Event(), Event(), Event()
@@ -233,11 +244,12 @@ def test_rank_rpc_recovers_original_command_without_a_scheduler_tick():
         stack.callback(region.cleanup)
         rows = BtcHostRows(SLOTS, geometry.row_bytes, (2 * RANK_BYTES,) * 2)
         memory = stack.enter_context(region.create_kv_memoryview())
-        stack.enter_context(patch("btc_vllm.torchtpu.storage_worker.PaceHostTransfer", SlowTransfer))
-        worker = RankStorageWorker("127.0.0.1", 0, rows, lambda: region, memory, region.fd)
+        stack.enter_context(patch("btc_kvcm.PaceHostTransfer", SlowTransfer))
+        backend = configured_kvcm({"btc_kvcm": KVCM})
+        worker = RankStorageWorker(backend, "127.0.0.1", 0, rows, lambda: region, memory, region.fd)
         stack.callback(worker.close)
-        with patch("btc_kvcm.PaceMetadata", TestMetadata):
-            client = PaceRankStorage.whole_rows({}, geometry, (False, True), 8, RankClient(worker.endpoint, 0))
+        client = open_rows(backend, geometry, worker.endpoint)
+        stack.enter_context(patch.object(client._metadata, "connect", return_value=([], {})))
         stack.callback(client.close)
         def safe(instance, parent):
             calls.append((instance, parent))

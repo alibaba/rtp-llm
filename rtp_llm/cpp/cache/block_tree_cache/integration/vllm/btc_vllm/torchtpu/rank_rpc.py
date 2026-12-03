@@ -280,19 +280,19 @@ class RankClient:
 
 
 class RankCommandServer:
-    """Drain admitted RPCs on the SDK thread before releasing its mapping."""
+    """Drain admitted commands before releasing the rank endpoint."""
 
     def __init__(self, address, rank, execute, release):
         self._execute = execute
         self._release = release
         self._ready = Future()
         self._executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="btc-pace-io"
+            max_workers=1, thread_name_prefix="btc-rank-io"
         )
         self._thread = Thread(
             target=self._run,
             args=(address, rank),
-            name="btc-pace-rpc",
+            name="btc-rank-rpc",
             daemon=True,
         )
         self._thread.start()

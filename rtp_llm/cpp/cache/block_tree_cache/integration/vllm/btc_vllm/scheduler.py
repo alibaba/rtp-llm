@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import count, islice
 from typing import TYPE_CHECKING
@@ -53,10 +52,7 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.request import Request
 
-    from btc_kvcm import PaceRankStorage
-    from btc_vllm.connector import BtcHostHandshakeMetadata
     from btc_vllm.torchtpu.eviction_receipts import ReceiptReceiver
-    from btc_vllm.torchtpu.worker import BtcHostGeometry
 
 _DEVICE_POOL = 0
 _EXECUTOR = 0
@@ -83,25 +79,13 @@ def step_device_slots(step: SchedulerOutput) -> set[int]:
 
 
 class BtcScheduler:
-    def __init__(
-        self,
-        config: VllmConfig,
-        geometry: BtcHostGeometry | None,
-    ) -> None:
-        transfer = config.kv_transfer_config
-        assert transfer is not None
-        extra = transfer.kv_connector_extra_config
-        if "btc_v6d" in extra or "btc_tree_library" in extra:
-            raise ValueError("Use btc_pace and the standalone block-tree-cache wheel")
-        self.remote_config = extra.get("btc_pace")
+    def __init__(self, config: VllmConfig) -> None:
         self._model_identity = (
             config.model_config.model,
             config.cache_config.cache_dtype,
         )
-        self._geometry = geometry
-        self._num_ranks = geometry.num_ranks if geometry is not None else 0
-        self._capacity = geometry.num_slots if geometry is not None else 0
-        self._remote: PaceRankStorage | None = None
+        self._num_ranks = self._capacity = 0
+        self._remote = None
         self._native: Cache | None = None
         self._holds: dict[int, Page] = {}
         self._load_keys: dict[int, tuple[bytes, ...]] = {}
@@ -153,57 +137,22 @@ class BtcScheduler:
         )
         self.cache = BtcCacheIntegration(manager, self)
 
-    def finish_host_attachment(
-        self, metadata: Mapping[tuple[int, int], BtcHostHandshakeMetadata]
-    ) -> None:
-        from btc_vllm.connector import BtcHostHandshakeMetadata
+    @property
+    def host_attached(self) -> bool:
+        return self._native is not None
 
-        geometry = self._geometry
-        assert geometry is not None, "ordinary TPU handshake requires whole Host rows"
-        reports = tuple(metadata.values())
-        if (len(reports) != geometry.num_ranks
-            or any(not isinstance(item, BtcHostHandshakeMetadata) or item.geometry != geometry
-                   for item in reports)
-            or {item.rank for item in reports} != set(range(geometry.num_ranks))
-            or len({item.backing for item in reports}) != 1
-            or reports[0].backing[2] != geometry.num_slots * geometry.row_bytes
-            or any((item.endpoint is not None) != (self.remote_config is not None and item.rank == 0)
-                   for item in reports)):
-            raise ValueError("BTC workers disagree on Host backing, capacity, or PACE owner")
-        if self._native is not None:
-            raise RuntimeError("BTC Host layout was already registered")
-        layout = (geometry.num_ranks, geometry.rank_bytes)
-        if self.remote_config is None:
-            self._open(layout)
-        else:
-            from btc_kvcm import PaceRankStorage
-            from btc_vllm.torchtpu.rank_rpc import RankClient
-
-            endpoint = next(item.endpoint for item in reports if item.rank == 0)
-            storage = PaceRankStorage.whole_rows(self.remote_config, geometry, self.last_checkpoint,
-                                                 self.step, RankClient(endpoint, 0))
-            self.configure_remote(storage, layout)
-        if self.early_receipts is not None:
-            self.early_receipts.start({item.rank: item.receipt_endpoint for item in reports}, geometry.num_ranks)
-
-    def configure_host(self, num_ranks: int, capacity: int) -> None:
-        assert self._native is None, "BTC Host layout was already registered"
+    def attach_host(self, num_ranks, capacity, layout, storage, receipt_endpoints):
+        assert not self.host_attached and self._remote is None, "BTC Host layout is already attached"
         self._num_ranks = num_ranks
         self._capacity = capacity
-
-    def configure_remote(self, storage: PaceRankStorage, layout: object) -> None:
-        try:
-            assert self.remote_config is not None and storage.capacity == self._capacity
-            storage.bind_driver(self.remote_config)
-            self._remote = storage
-            self._open(layout)
-        except BaseException:
-            if self._remote is None:
-                storage.close()
-            else:
-                self._remote.close()
-                self._remote = None
-            raise
+        self._remote = storage
+        self._open(layout)
+        if self.early_receipts is not None:
+            try:
+                self.early_receipts.start(receipt_endpoints, num_ranks)
+            except BaseException:
+                self.close()
+                raise
 
     def _open(self, layout: object) -> None:
         self._layout_identity = layout
@@ -212,10 +161,20 @@ class BtcScheduler:
             separators=(",", ":"),
         ).encode()
         routes = {kind: list(range(self._num_ranks)) for kind in _DEVICE_ROUTES}
-        self._native = Cache(
-            namespace, self.step, self._groups, host_slots=self._capacity, routes=routes,
-            tiered_eviction=True, storage=self._remote,
-        )
+        try:
+            assert self._remote is None or self._remote.capacity == self._capacity, "Storage and Host capacity differ"
+            self._native = Cache(
+                namespace, self.step, self._groups, host_slots=self._capacity, routes=routes,
+                tiered_eviction=True, storage=self._remote,
+            )
+        except BaseException:
+            self._close_storage()
+            raise
+
+    def _close_storage(self) -> None:
+        if self._remote is not None:
+            self._remote.close()
+            self._remote = None
 
     def _hold(self, slot: int) -> Page:
         identity = next(self._hold_ids)
@@ -679,9 +638,7 @@ class BtcScheduler:
             self.early_receipts.close()
         if self._native is None:
             # Startup or reset may have left an executor without a cache handle.
-            if self._remote is not None:
-                self._remote.close()
-                self._remote = None
+            self._close_storage()
             return
         for rid in tuple(self._admissions):
             self.abandon_admission(rid)
@@ -704,6 +661,4 @@ class BtcScheduler:
         if self.native.close() is not Status.OK:
             raise RuntimeError("BTC shutdown is waiting for safe transfer receipts")
         self._native = None
-        if self._remote is not None:
-            self._remote.close()
-            self._remote = None
+        self._close_storage()
