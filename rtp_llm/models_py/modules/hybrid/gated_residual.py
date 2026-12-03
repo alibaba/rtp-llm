@@ -196,19 +196,11 @@ class GatedResidual(nn.Module):
         sublayer_out: torch.Tensor,
         inject_weights: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        if not self._has_forward_hooks() and (
-            (
-                self.down_projection is not None
-                and self.down_projection.use_scaled_mm
-                and tuple(self.down_projection.weight.shape) == (320, 10240)
-            )
-            or (
-                self.down_projection is None
-                and self.hc_mult == 4
-                and self.hidden_size == 2560
-                and hyper_input.ndim == 2
-                and 32768 < hyper_input.shape[0] <= 49152
-            )
+        if (
+            self.down_projection is not None
+            and self.down_projection.use_scaled_mm
+            and tuple(self.down_projection.weight.shape) == (320, 10240)
+            and not self._has_forward_hooks()
         ):
             from rtp_llm.models_py.triton_kernels.gated_residual.prefill_inject_norm import (
                 try_inject_grouped_norm,
@@ -308,7 +300,7 @@ class GatedResidual(nn.Module):
         down_input_scale=None,
         down=None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        if not self._has_forward_hooks():
+        if down is None and not self._has_forward_hooks():
             hooked = any(
                 proj is not None and (proj._forward_pre_hooks or proj._forward_hooks)
                 for proj in (

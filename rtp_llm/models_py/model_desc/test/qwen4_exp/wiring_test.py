@@ -120,6 +120,31 @@ class Qwen4ExpDecoderLayerTest(TestCase):
                 self.assertEqual(expert.up_proj.role, role.name)
                 self.assertEqual(expert.down_proj.role, role.name)
 
+    def test_long_bf16_residual_probes_fusion_once_on_fallback(self):
+        rows, width = 32769, 2560
+        with torch.device("meta"):
+            unit = qwen4_exp.GatedResidual(
+                torch.empty(4 * width),
+                torch.empty(1, 4 * width),
+                torch.empty(4 * width, 1),
+                None,
+                hc_mult=4,
+                norm_eps=_EPS,
+            )
+            hyper = torch.empty(rows, 4 * width, dtype=torch.bfloat16)
+            output = torch.empty(rows, width, dtype=torch.bfloat16)
+            gates = torch.empty(rows, 4, dtype=torch.bfloat16)
+        with (
+            patch(
+                "rtp_llm.models_py.triton_kernels.gated_residual.prefill_inject_norm.try_inject_grouped_norm",
+                return_value=None,
+            ) as probe,
+            patch.object(unit, "forward", return_value=output) as fallback,
+        ):
+            self.assertIs(unit.forward_with_injection(hyper, output, gates), output)
+        probe.assert_called_once()
+        fallback.assert_called_once()
+
     def test_wiring_matches_a_hand_rolled_two_stage_reference(self):
         hyper_states = torch.randn(3, self.hc_hidden)
 
