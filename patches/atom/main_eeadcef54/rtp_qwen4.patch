@@ -1989,7 +1989,7 @@ index 333404e..2683c49 100644
              self.ple_embedding.eos_token_id,
              history_width=self.ple_embedding.ngram_size - 1,
 diff --git a/atom/model_ops/qwen4_exp/qsa_attention.py b/atom/model_ops/qwen4_exp/qsa_attention.py
-index b73c532..7c9d3c7 100644
+index b73c532..59d9eb5 100644
 --- a/atom/model_ops/qwen4_exp/qsa_attention.py
 +++ b/atom/model_ops/qwen4_exp/qsa_attention.py
 @@ -63,6 +63,7 @@ from atom.model_ops.qwen4_exp.ops.qsa import (
@@ -2000,7 +2000,28 @@ index b73c532..7c9d3c7 100644
      qsa_select_paged_tokens,
      qsa_selection_widths,
      qsa_sparse_paged_gqa,
-@@ -577,44 +578,78 @@ class Qwen4ExpAttention(nn.Module):
+@@ -296,13 +297,17 @@ def build_qwen4_exp_rope(config, head_size: int):
+     )
+ 
+ 
+-def canonical_rope_positions(positions: torch.Tensor) -> torch.Tensor:
+-    """Per-token positions as `[tokens, 1, 3]` int64, for the position cache."""
++def canonical_rope_positions(positions: torch.Tensor, *, ring_verify: bool = False) -> torch.Tensor:
++    """Shape per-token coordinates for the three-axis position cache."""
+     if positions.ndim == 1:
+         positions = positions.unsqueeze(0).expand(3, -1)
+     elif positions.shape[0] == 1:
+         positions = positions.expand(3, -1)
+-    return positions.transpose(0, 1).unsqueeze(1).to(torch.int64)
++    coordinates = positions.transpose(0, 1).unsqueeze(1)
++    # The verify ring kernels widen integer coordinates while reading or storing.
++    if ring_verify and torch.version.hip is not None and coordinates.dtype == torch.int32:
++        return coordinates
++    return coordinates.to(torch.int64)
+ 
+ 
+ class Qwen4ExpIndexer(nn.Module):
+@@ -577,44 +582,81 @@ class Qwen4ExpAttention(nn.Module):
          its leading columns; the returned selection is then a view of it.
          """
          index_q, raw_key = self.indexer.project_qk(hidden_states, positions)
@@ -2047,7 +2068,10 @@ index b73c532..7c9d3c7 100644
 +                state_read_pages=qsa.state_read_pages,
 +                state_candidate_pages=qsa.state_candidate_pages,
 +                positions=(
-+                    canonical_rope_positions(positions[..., : hidden_states.shape[0]])
++                    canonical_rope_positions(
++                        positions[..., : hidden_states.shape[0]],
++                        ring_verify=qsa.state_candidate_pages is not None,
++                    )
 +                    if self.rope_position_cache is not None else None
 +                ),
 +                position_cache=self.rope_position_cache,
@@ -2100,7 +2124,7 @@ index b73c532..7c9d3c7 100644
                  qsa.token_to_req,
                  qsa.logical_positions,
                  qsa.seq_lens,
-@@ -629,7 +664,7 @@ class Qwen4ExpAttention(nn.Module):
+@@ -629,7 +671,7 @@ class Qwen4ExpAttention(nn.Module):
          groups, width = qsa_select_paged_groups(
              index_q[local],
              self.compressed_key_cache,
@@ -2109,7 +2133,7 @@ index b73c532..7c9d3c7 100644
              qsa.token_to_req[local],
              qsa.logical_positions[local],
              qsa.seq_lens,
-@@ -739,7 +774,13 @@ class Qwen4ExpAttention(nn.Module):
+@@ -739,7 +781,13 @@ class Qwen4ExpAttention(nn.Module):
          else:
              # With a prefix the kernel reads the context rows in place through
              # the bridge's slot table.
@@ -2124,7 +2148,7 @@ index b73c532..7c9d3c7 100644
          return qsa_sparse_prefill(
              query.contiguous(),
              k,
-@@ -773,6 +814,12 @@ class Qwen4ExpAttention(nn.Module):
+@@ -773,6 +821,12 @@ class Qwen4ExpAttention(nn.Module):
              block_tables=torch.arange(pages, device=device, dtype=torch.int32)[None],
              seq_lens=torch.tensor([tokens], device=device, dtype=torch.int32),
              max_seq_len=tokens,

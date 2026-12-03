@@ -4,7 +4,7 @@
   "components": {
     "atom": {
       "patch": "rtp_qwen4.patch",
-      "patch_sha256": "18830319136f4dc8169caae5507da55c9f29869a05cb19acd0ed8e15ddde11f5",
+      "patch_sha256": "7c151f002be55d02526f865d7c885228923b9681dd42b0ff75a7f0777ec0d79c",
       "source_files_sha256": {
         "atom/model_ops/attention_gdn.py": "60974b4e127e90de9daa74fd6112052d633a6c6408b7f61eb10f247ad49e36af",
         "atom/model_ops/attentions/qwen4_exp_attn.py": "51d1672b417c91c5324f87e0beaf7299db1a7b89349115e677d889e46f91a0d3",
@@ -73,7 +73,7 @@
         "atom/model_ops/qwen4_exp/ops/qsa.py": "b7e0f9a0e5a0a06f057a1aeba6375f0fbfd1b51400aa9915ad4c062d5d525ae0",
         "atom/model_ops/qwen4_exp/packed_hc_verify.py": "13b3bfc1eb7d95bf49df239cdedcce3df6133df4a998b7432c177cac1099819d",
         "atom/model_ops/qwen4_exp/ple_layer.py": "2f9dd4697aed242e22728ce24e19d11138657c4f8b5726e21bd3f831c4b20fff",
-        "atom/model_ops/qwen4_exp/qsa_attention.py": "be074e12ba28f4f128e463cad2788f90f57c48e702129ac00c9d4010f65163bf",
+        "atom/model_ops/qwen4_exp/qsa_attention.py": "f0e7fff85b4ef612bcd61e1a36f5bc773c1007b0aa6e5ddb264a2d03409a09d9",
         "atom/models/qwen4_exp.py": "383686f4d82450cca08cbce7818a78bbca099f630ece5fe498322b4adc945c2d",
         "atom/models/qwen4_exp_mtp.py": "cb52ce5b1395888b86e0b6d3c973340234fc83ea5449a5efb563df51d1b3d9e6",
         "atom/plugin/config.py": "46024b23d60b2329ddea1731c96d849ba913d17f3d2f3a4415f146cb6d5a0292",
