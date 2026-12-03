@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Callable, List, Optional
 import torch
 import torch.profiler
 
+from rtp_llm.utils import vit_diagnostics as diag
 from rtp_llm.config.py_config_modules import VitConfig
 from rtp_llm.metrics import kmonitor
 from rtp_llm.metrics.kmonitor_metric_reporter import AccMetrics, GaugeMetrics
@@ -92,9 +93,37 @@ def _run_embedding(
     data_list = [wi.preprocess_result for wi in items]
     type_list = [wi.mm_type for wi in items]
 
+    traced = set()
+    if diag.SAMPLE_EVERY:
+        traced = {getattr(item, "trace_request_id", 0) for item in items}
+        traced = {rid for rid in traced if diag.selected(rid)}
+    batch_id = time.monotonic_ns() if traced else None
+    for rid in traced:
+        diag.event(
+            rid, "vit.gpu_forward", phase="begin", batch_id=batch_id, items=len(items)
+        )
     with Timer() as route_timer:
         with torch.profiler.record_function("batched_embedding"):
-            batch_outputs = mm_part.batched_embedding(data_list, type_list)
+            try:
+                batch_outputs = mm_part.batched_embedding(data_list, type_list)
+            except BaseException as error:
+                for rid in traced:
+                    diag.event(
+                        rid,
+                        "vit.gpu_forward",
+                        phase="end",
+                        batch_id=batch_id,
+                        error=type(error).__name__,
+                    )
+                raise
+    for rid in traced:
+        diag.event(
+            rid,
+            "vit.gpu_forward",
+            phase="end",
+            batch_id=batch_id,
+            elapsed_ms=route_timer.cost_ms(),
+        )
     # Forward latency is per batch; VIT_EMBEDDING_RT_METRIC in submit_and_wait
     # includes the per-request queue and batch-collection wait as well.
     kmonitor.report(GaugeMetrics.VIT_EMBEDDING_FORWARD_RT_METRIC, route_timer.cost_ms())
@@ -142,7 +171,9 @@ class _EmbeddingRequest:
         self.exception: Optional[Exception] = None
         self.done = threading.Event()
         self.cancelled = False
-        self.future = Future()
+        # None signals success. A failure carries only the fields needed to
+        # construct the caller's exception, so the Future cannot own its traceback.
+        self.future: Future[Optional[tuple[str, str, bool]]] = Future()
 
 
 class _EmbeddingChunk:
@@ -281,6 +312,14 @@ class MMScheduler:
         """Put a chunk into the waiting queue and stamp its queue-entry time."""
         chunk.enqueued_at = time.monotonic()
         chunk.queue_wait_reported = False
+        if diag.SAMPLE_EVERY:
+            rid = getattr(chunk.work_items[0], "trace_request_id", 0)
+            diag.event(
+                rid,
+                "vit.gpu_enqueue",
+                queue_depth=self._queue_depth(),
+                items=len(chunk.work_items),
+            )
         self._waiting.put(chunk)
         self._report_queue_depth()
 
@@ -492,6 +531,25 @@ class MMScheduler:
         if not work_items:
             return
         req = _EmbeddingRequest(work_items)
+        try:
+            self._submit_and_wait(req)
+        finally:
+            # Chunks point back to their request. Break the owning links on
+            # success, rejection and cancellation, without waiting for cyclic
+            # GC to release completed work items and their tensors. A queued or
+            # running chunk keeps its own work_items until the executor is done.
+            with self._lock:
+                if not req.future.done():
+                    req.cancelled = True
+                    req.future.cancel()
+                    self._admitted_requests.discard(req)
+                req.chunks = []
+                req.work_items = []
+            # An exception traceback can retain this frame after we return.
+            work_items = []
+
+    def _submit_and_wait(self, req: _EmbeddingRequest) -> None:
+        work_items = req.work_items
         self._build_chunks(req)
 
         # mm_timeout_ms is normally a positive int (server default 120000), but
@@ -520,14 +578,7 @@ class MMScheduler:
             self._enqueue_chunk(req.chunks[0])
 
         try:
-            req.future.result(timeout=timeout_s)
-        except MMSchedulerExecutionError:
-            req.work_items = []
-            for chunk in req.chunks:
-                chunk.work_items = []
-            req.chunks = []
-            work_items = []
-            raise
+            failure = req.future.result(timeout=timeout_s)
         except FutureTimeoutError:
             with self._lock:
                 req.cancelled = True
@@ -536,6 +587,14 @@ class MMScheduler:
             raise MMSchedulerTimeoutError(
                 f"MMScheduler: embedding wait timeout after {timeout_s * 1000:.0f}ms"
             ) from None
+
+        if failure is not None:
+            req.work_items = []
+            for chunk in req.chunks:
+                chunk.work_items = []
+            req.chunks = []
+            work_items = []
+            raise MMSchedulerExecutionError(*failure)
 
         # Success only: keep the latency gauge clean (failures are tracked by the
         # engine's VIT_ERROR_QPS_METRIC). Mirrors VIT_EMBEDDING_RT_METRIC, which is
@@ -563,7 +622,7 @@ class MMScheduler:
             if request.future.done():
                 continue
             request.cancelled = True
-            failure = MMSchedulerExecutionError(
+            failure = (
                 type(error).__name__,
                 str(error),
                 isinstance(error, torch.cuda.OutOfMemoryError),
@@ -571,7 +630,7 @@ class MMScheduler:
             with self._lock:
                 self._admitted_requests.discard(request)
                 if not request.future.done():
-                    request.future.set_exception(failure)
+                    request.future.set_result(failure)
             request.done.set()
 
     def _complete_chunk(self, chunk):
@@ -588,10 +647,8 @@ class MMScheduler:
             if self._stopped.is_set():
                 self._admitted_requests.discard(request)
                 request.cancelled = True
-                request.future.set_exception(
-                    MMSchedulerExecutionError(
-                        "RuntimeError", "MMScheduler closed before request completed"
-                    )
+                request.future.set_result(
+                    ("RuntimeError", "MMScheduler closed before request completed", False)
                 )
                 request.done.set()
                 return
@@ -635,6 +692,11 @@ class MMScheduler:
                         torch.cuda.empty_cache()
                     if batch:
                         self._fail_chunks(batch, error)
+                finally:
+                    # Do not retain the last completed batch while the next
+                    # _collect_batch() waits for traffic on an idle worker.
+                    batch = None
+                    claimed = None
         finally:
             self._fail_all_queued()
 

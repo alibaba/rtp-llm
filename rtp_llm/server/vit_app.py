@@ -2,6 +2,7 @@ import asyncio
 import logging
 import socket
 import threading
+import time
 from typing import Any, Dict, List, Optional, Union
 
 from fastapi import FastAPI, HTTPException
@@ -11,7 +12,6 @@ from fastapi.middleware import Middleware
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import ORJSONResponse
 from google.protobuf.json_format import ParseDict, ParseError
-from pydantic import BaseModel, Field
 from typing_extensions import override
 from uvicorn import Config, Server
 from uvicorn.loops.auto import auto_loop_setup
@@ -27,19 +27,14 @@ from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2_grpc import (
 from rtp_llm.distribute.worker_info import WorkerInfo
 from rtp_llm.metrics import kmonitor
 from rtp_llm.model_factory import ModelFactory
-from rtp_llm.multimodal.mm_process_engine import MMProcessEngine
+from rtp_llm.multimodal.mm_process_engine import MMProcessEngine, vit_request_owner
 from rtp_llm.multimodal.multimodal_util import trans_mm_input
 from rtp_llm.ops import RoleType
+from rtp_llm.server.vit_metadata_proxy import MMCacheMetadataRequest
 from rtp_llm.server.vit_rpc_server import MultimodalRpcServer, create_rpc_server
+from rtp_llm.utils import vit_diagnostics as diag
 
 MM_CACHE_SNAPSHOT_MAX_KEYS = 100000
-
-
-class MMCacheMetadataRequest(BaseModel):
-    keys: List[str] = Field(max_length=256)
-    inputs: Optional[List[Dict[str, Any]]] = Field(default=None, max_length=256)
-    request_id: int = 0
-    timeout_ms: int = Field(default=120000, gt=0)
 
 
 def _get_hash_key_cache(engine: MMProcessEngine):
@@ -51,7 +46,8 @@ def register_mm_cache_routes(app: FastAPI, engine: MMProcessEngine) -> None:
     @app.get("/mm_cache/keys")
     @app.post("/mm_cache/keys")
     def cache_keys():
-        if engine is None or engine.is_proxy_mode:
+        # Proxy-mode children own real local caches; only the parent has no engine.
+        if engine is None:
             raise HTTPException(status_code=501, detail="worker-local cache required")
         hash_key_cache = _get_hash_key_cache(engine)
         if hash_key_cache is None:
@@ -81,8 +77,23 @@ def register_mm_cache_routes(app: FastAPI, engine: MMProcessEngine) -> None:
         }
 
     @app.post("/mm_cache/metadata")
-    def cache_metadata(request: MMCacheMetadataRequest):
-        if engine is None or engine.is_proxy_mode:
+    async def cache_metadata(request: MMCacheMetadataRequest, raw_request: RawRequest):
+        kind = "probe" if request.inputs is None else "fill"
+        trace_id = request.request_id or raw_request.scope.get("state", {}).get(
+            "vit_metadata_trace_id"
+        )
+        with diag.span(
+            trace_id,
+            "vit.metadata_handler",
+            kind=kind,
+            keys=len(request.keys),
+            budget_ms=request.timeout_ms,
+        ):
+            return await resolve_metadata(request, raw_request, trace_id)
+
+    async def resolve_metadata(request, raw_request, trace_id):
+        started = time.monotonic()
+        if engine is None:
             raise HTTPException(status_code=501, detail="worker-local cache required")
         if any(not key or len(key) > 4096 for key in request.keys):
             raise HTTPException(status_code=400, detail="invalid multimodal cache key")
@@ -94,6 +105,12 @@ def register_mm_cache_routes(app: FastAPI, engine: MMProcessEngine) -> None:
         except ValueError as error:
             raise HTTPException(status_code=413, detail=str(error)) from error
         missing = {e["key"] for e in metadata["entries"] if not e["hash_hit"]}
+        diag.event(
+            trace_id,
+            "vit.hash_lookup",
+            missing=len(missing),
+            keys=len(request.keys),
+        )
         if not missing or request.inputs is None:
             return metadata
         try:
@@ -113,12 +130,53 @@ def register_mm_cache_routes(app: FastAPI, engine: MMProcessEngine) -> None:
         del inputs_pb
         missing_keys = [key for key in dict.fromkeys(request.keys) if key in missing]
         try:
-            results = engine.get_embedding_result(
-                [inputs[key] for key in missing_keys],
-                request_id=request.request_id,
-                timeout_ms=request.timeout_ms,
-                hashes_only=True,
-            )
+            isolated = getattr(engine, "_image_downloads", None) is not None
+            request_id = vit_request_owner(engine, request.request_id)
+            cancelled = threading.Event()
+
+            def compute():
+                diag.event(
+                    request_id,
+                    "vit.executor_start",
+                    queued_ms=round((time.monotonic() - submitted) * 1000, 3),
+                )
+                remaining = request.timeout_ms
+                if isolated:
+                    remaining -= int((time.monotonic() - started) * 1000)
+                if remaining <= 0:
+                    raise TimeoutError("ViT metadata deadline expired")
+                kwargs = {"cancellation_event": cancelled} if isolated else {}
+                return engine.get_embedding_result(
+                    [inputs[key] for key in missing_keys],
+                    request_id=request_id,
+                    timeout_ms=remaining,
+                    hashes_only=True,
+                    **kwargs,
+                )
+
+            submitted = time.monotonic()
+            diag.event(request_id, "vit.executor_submit")
+            work = asyncio.create_task(asyncio.to_thread(compute))
+            try:
+                while not work.done():
+                    if isolated and await raw_request.is_disconnected():
+                        raise HTTPException(
+                            status_code=499, detail="ViT caller disconnected"
+                        )
+                    await asyncio.wait({work}, timeout=0.025)
+                results = work.result()
+                diag.event(request_id, "vit.executor_result")
+            finally:
+                if not work.done():
+                    diag.event(request_id, "vit.metadata_cancel")
+                    cancelled.set()
+                    if hasattr(engine, "cancel_queued_request"):
+                        engine.cancel_queued_request(request_id)
+                    # asyncio cannot interrupt a synchronous waiter. Consume its
+                    # eventual exception after the shared entry settles.
+                    work.add_done_callback(
+                        lambda f: None if f.cancelled() else f.exception()
+                    )
         except TimeoutError as error:
             raise HTTPException(
                 status_code=504, detail="ViT hash computation timed out"
@@ -274,6 +332,8 @@ class VitEndpointApp:
             )
         ]
         app = FastAPI(middleware=middleware)
+        if diag.SAMPLE_EVERY:
+            app.add_middleware(diag.MetadataTraceMiddleware)
         register_mm_cache_routes(app, self.vit_endpoint_server.mm_process_engine)
 
         @app.get("/health")

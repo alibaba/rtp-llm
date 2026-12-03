@@ -7,13 +7,13 @@ import time
 import uuid
 from collections import OrderedDict
 from itertools import chain, islice
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import torch
-
 from rtp_llm.metrics import kmonitor
 from rtp_llm.metrics.kmonitor_metric_reporter import AccMetrics, GaugeMetrics
 from rtp_llm.multimodal.greennet_hook import GreenNetVerdict
+from rtp_llm.multimodal.mm_error_messages import MMErrorSnapshot
 
 
 def _map_tensors(value: Any, fn: Callable[[torch.Tensor], Any]) -> Any:
@@ -33,7 +33,9 @@ def _tensor_tier_bytes(result: Any, devices: Any = None) -> Tuple[int, int]:
     sizes = [0, 0]
     seen = set()
 
-    def visit(value: Any, target: Any) -> None:
+    pending = [(result, devices)]
+    while pending:
+        value, target = pending.pop()
         if isinstance(value, torch.Tensor):
             device = value.device if target is None else target
             if device == value.device:
@@ -49,40 +51,49 @@ def _tensor_tier_bytes(result: Any, devices: Any = None) -> Tuple[int, int]:
                 sizes[device.type == "cpu"] += size
         elif isinstance(value, (list, tuple)):
             for i, item in enumerate(value):
-                visit(item, target[i] if target is not None else None)
+                pending.append((item, target[i] if target is not None else None))
         elif isinstance(value, dict):
             for key, item in value.items():
-                visit(item, target[key] if target is not None else None)
+                pending.append((item, target[key] if target is not None else None))
 
-    visit(result, devices)
     return tuple(sizes)
 
 
 def _copy_result_to_devices(result: Any, devices: Any) -> Any:
     """Copy without mutating a result that an active request may still hold."""
-    copied = {}
+    return _copy_result_value_to_devices(result, devices, {})
 
-    def visit(value: Any, target: Any) -> Any:
-        if isinstance(value, torch.Tensor):
-            if value.device == target:
-                return value
-            identity = (id(value), target)
-            if identity not in copied:
-                copied[identity] = value.detach().to(
-                    device=target,
-                    non_blocking=False,
-                    memory_format=torch.contiguous_format,
-                )
-            return copied[identity]
-        if isinstance(value, tuple):
-            return tuple(visit(item, target[i]) for i, item in enumerate(value))
-        if isinstance(value, list):
-            return [visit(item, target[i]) for i, item in enumerate(value)]
-        if isinstance(value, dict):
-            return {key: visit(item, target[key]) for key, item in value.items()}
-        return value
 
-    return visit(result, devices)
+def _copy_result_value_to_devices(value: Any, target: Any, copied: Dict) -> Any:
+    # Keep recursion at module scope: a recursive local function captures itself
+    # and would keep `copied` (including transferred tensors) alive until GC.
+    if isinstance(value, torch.Tensor):
+        if value.device == target:
+            return value
+        identity = (id(value), target)
+        if identity not in copied:
+            copied[identity] = value.detach().to(
+                device=target,
+                non_blocking=False,
+                memory_format=torch.contiguous_format,
+            )
+        return copied[identity]
+    if isinstance(value, tuple):
+        return tuple(
+            _copy_result_value_to_devices(item, target[i], copied)
+            for i, item in enumerate(value)
+        )
+    if isinstance(value, list):
+        return [
+            _copy_result_value_to_devices(item, target[i], copied)
+            for i, item in enumerate(value)
+        ]
+    if isinstance(value, dict):
+        return {
+            key: _copy_result_value_to_devices(item, target[key], copied)
+            for key, item in value.items()
+        }
+    return value
 
 
 def _report(metric, value, tags=None):
@@ -92,45 +103,32 @@ def _report(metric, value, tags=None):
         logging.exception("Failed to report embedding cache metric: %s", error)
 
 
+def _iter_result_tensors(value: Any) -> Iterator[torch.Tensor]:
+    if isinstance(value, torch.Tensor):
+        yield value
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _iter_result_tensors(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _iter_result_tensors(item)
+
+
 def _embedding_result_cost(result: Any) -> Tuple[int, int]:
     """Return ``(output_tokens, tensor_bytes)`` retained by one cache value."""
-
-    seen_storages = set()
-
-    def tensor_bytes(value: Any) -> int:
-        if isinstance(value, torch.Tensor):
-            # A slice keeps its entire backing allocation alive. Counting its
-            # logical numel would undercharge batched outputs retained as views.
-            storage = value.untyped_storage()
-            storage_id = (value.device, storage.data_ptr())
-            if storage_id in seen_storages:
-                return 0
-            seen_storages.add(storage_id)
-            return storage.nbytes()
-        if isinstance(value, (list, tuple)):
-            return sum(tensor_bytes(item) for item in value)
-        if isinstance(value, dict):
-            return sum(tensor_bytes(item) for item in value.values())
-        return 0
-
-    def output_tokens(value: Any) -> int:
-        if isinstance(value, torch.Tensor):
-            if value.numel() == 0:
-                return 0
-            if value.ndim >= 2 and value.shape[-1] > 0:
-                return value.numel() // value.shape[-1]
-            # A one-dimensional embedding is one token vector, not a sequence
-            # of scalar tokens. Keep this consistent with the request-level
-            # embedding length metric.
-            return 1
-        if isinstance(value, (list, tuple)):
-            return sum(output_tokens(item) for item in value)
-        if isinstance(value, dict):
-            return sum(output_tokens(item) for item in value.values())
-        return 0
-
     primary = result[0] if isinstance(result, tuple) and result else result
-    return output_tokens(primary), tensor_bytes(result)
+    output_tokens = 0
+    for tensor in _iter_result_tensors(primary):
+        if tensor.numel() == 0:
+            continue
+        if tensor.ndim >= 2 and tensor.shape[-1] > 0:
+            output_tokens += tensor.numel() // tensor.shape[-1]
+        else:
+            # A one-dimensional embedding is one token vector, not a sequence
+            # of scalar tokens. Keep the request-level embedding length policy.
+            output_tokens += 1
+    # Charge backing storage once, including storage retained by small views.
+    return output_tokens, sum(_tensor_tier_bytes(result))
 
 
 class MMEmbeddingCacheEntry:
@@ -155,7 +153,7 @@ class MMEmbeddingCacheEntry:
         self._on_fail = on_fail
         self._on_read = on_read
         self.result: Optional[Any] = None
-        self.error: Optional[Exception] = None
+        self._error: Optional[MMErrorSnapshot] = None
         self.generation = uuid.uuid4().hex
         # Error telemetry may be observed from several places (the producer
         # callback, a cache waiter, and an RPC handler). Keep one atomic claim
@@ -171,8 +169,17 @@ class MMEmbeddingCacheEntry:
         self.original_devices: Any = None
         self.offloaded = False
         self.ready_events: List[Any] = []
-        self._greennet_event = threading.Event()
-        self._greennet_verdict: Optional[GreenNetVerdict] = None
+        self._greennet_event: Optional[threading.Event] = None
+        self._greennet_decided = False
+        self._greennet_verdict: GreenNetVerdict
+
+    @property
+    def error(self) -> Optional[Exception]:
+        return self._error.exception() if self._error is not None else None
+
+    @error.setter
+    def error(self, error: Optional[Exception]) -> None:
+        self._error = MMErrorSnapshot.capture(error) if error is not None else None
 
     def claim_pretrigger_reuse(self) -> bool:
         with self._state_lock:
@@ -203,11 +210,14 @@ class MMEmbeddingCacheEntry:
         """Wait for completion without promoting an offloaded embedding."""
         if not self._event.wait(timeout=timeout):
             raise TimeoutError("Waiting for embedding result timed out")
-        if self.error is not None:
-            raise self.error
+        if self._error is not None:
+            raise self._error.exception() from None
 
     def complete(
-        self, result: Any, feature_hashes: Optional[List[torch.Tensor]] = None
+        self,
+        result: Any,
+        feature_hashes: Optional[List[torch.Tensor]] = None,
+        before_ready: Optional[Callable[[], None]] = None,
     ) -> bool:
         with self._state_lock:
             if self._terminal:
@@ -217,7 +227,23 @@ class MMEmbeddingCacheEntry:
         try:
             if self._on_complete is not None:
                 self._on_complete(self, result)
+            if before_ready is not None:
+                before_ready()
+        except Exception as error:
+            # fail() cannot transition an already terminal entry. Roll back
+            # under the cache transfer lock before exposing the error to retries.
+            try:
+                if self._on_fail is not None:
+                    self._on_fail(self, error)
+            except Exception:
+                logging.exception("Failed to roll back embedding cache entry")
+            self.error = error
+            self.result = None
+            self.original_devices = None
+            self.ready_events = []
+            raise
         finally:
+            self._on_complete = self._on_fail = None
             self._event.set()
         return True
 
@@ -231,6 +257,7 @@ class MMEmbeddingCacheEntry:
             if self._on_fail is not None:
                 self._on_fail(self, error)
         finally:
+            self._on_complete = self._on_fail = None
             self._event.set()
         return True
 
@@ -245,17 +272,28 @@ class MMEmbeddingCacheEntry:
         return None
 
     def set_greennet_verdict(self, verdict: GreenNetVerdict) -> None:
-        self._greennet_verdict = verdict
-        self._greennet_event.set()
+        with self._state_lock:
+            self._greennet_verdict = verdict
+            self._greennet_decided = True
+            if self._greennet_event is not None:
+                self._greennet_event.set()
+                self._greennet_event = None
 
     def wait_greennet(self, timeout: Optional[float] = None) -> GreenNetVerdict:
-        if not self._greennet_event.wait(timeout=timeout):
+        with self._state_lock:
+            if self._greennet_decided:
+                return self._greennet_verdict
+            if self._greennet_event is None:
+                self._greennet_event = threading.Event()
+            event = self._greennet_event
+        if not event.wait(timeout=timeout):
             raise TimeoutError("Waiting for greennet verdict timed out")
         return self._greennet_verdict
 
     @property
     def is_greennet_decided(self) -> bool:
-        return self._greennet_event.is_set()
+        with self._state_lock:
+            return self._greennet_decided
 
 
 class MMHashKeyCache:
@@ -651,7 +689,9 @@ class MMEmbeddingCache:
             with self._lock:
                 if self._entries.get(cache_key) is not entry:
                     return
-                if not self.enabled:
+                if not self.enabled or gpu_bytes + cpu_bytes == 0:
+                    # Complete current waiters, but never retain unlimited
+                    # empty values that consume no tensor byte budget.
                     self._remove_entry_locked(cache_key)
                     return
             if gpu_bytes > self._gpu_max_bytes:
@@ -745,8 +785,21 @@ class MMEmbeddingCache:
         entry: MMEmbeddingCacheEntry,
         result: Any,
         feature_hashes: Optional[List[torch.Tensor]] = None,
+        hash_key_cache: Optional[MMHashKeyCache] = None,
     ) -> bool:
-        return entry.complete(result, feature_hashes)
+        def publish_hashes() -> None:
+            if hash_key_cache is None or feature_hashes is None:
+                return
+            # Hashing and embedding transfers have already finished. Serialize
+            # this small sidecar insertion with removal/replacement so a late
+            # producer cannot overwrite another generation's routing hashes.
+            with self._lock:
+                if self._entries.get(cache_key) is entry:
+                    hash_key_cache.put(cache_key, feature_hashes, entry.generation)
+
+        # Publish the sidecar before waking readers. The callback is transient;
+        # retaining it on the entry would introduce a cache/entry reference cycle.
+        return entry.complete(result, feature_hashes, before_ready=publish_hashes)
 
     def fail(
         self, cache_key: str, entry: MMEmbeddingCacheEntry, error: Exception

@@ -1,6 +1,7 @@
 import asyncio
 import concurrent.futures
 import gc
+import itertools
 import logging
 import multiprocessing.pool
 import os
@@ -8,12 +9,13 @@ import signal
 import threading
 import time
 from contextlib import nullcontext
+from functools import partial
+from io import BytesIO
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import torch
 import torch.profiler
-
 from rtp_llm.access_logger.access_logger import MMAccessLogger
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.config.log_config import get_log_path
@@ -40,10 +42,13 @@ from rtp_llm.multimodal.multimodal_mixins.multimodal_common import (
     MultiModalEmbeddingInterface,
 )
 from rtp_llm.multimodal.multimodal_util import (
+    _get_http_heads,
+    check_prepared_image_deadline,
     collect_download_timing,
     maybe_tensor_to_list,
     trans_mm_input,
     url_data_cache_,
+    use_prepared_image,
     vit_emb_cache_,
 )
 from rtp_llm.multimodal.vit_metrics import (
@@ -51,6 +56,7 @@ from rtp_llm.multimodal.vit_metrics import (
     collect_vit_preprocess_metrics,
 )
 from rtp_llm.ops import MMPreprocessConfig, MultimodalInput, get_multimodal_feature_hash
+from rtp_llm.utils import vit_diagnostics as diag
 from rtp_llm.utils.base_model_datatypes import MMUrlType
 from rtp_llm.utils.time_util import Timer, timer_wrapper
 
@@ -66,10 +72,18 @@ def _run_preprocess_task(
     preprocess_params: dict,
 ) -> Tuple[Any, float, float, List[VitMetricSample]]:
     """Run preprocessing and return total and media-load durations in ms."""
-    with collect_vit_preprocess_metrics() as samples, collect_download_timing() as download_timing:
+    with (
+        collect_vit_preprocess_metrics() as samples,
+        collect_download_timing() as download_timing,
+    ):
         with Timer() as route_timer:
             result = preprocess_func(mm_inputs, vit_config, **preprocess_params)
-    return result, route_timer.cost_ms(), download_timing.elapsed_ms, samples.samples
+    return (
+        result,
+        route_timer.cost_ms() + download_timing.prefetched_ms,
+        download_timing.elapsed_ms,
+        samples.samples,
+    )
 
 
 def _embedding_token_length(embeddings: List[Any]) -> int:
@@ -124,6 +138,7 @@ def _worker_initializer(
 
 def _worker_process_task(
     mm_inputs: List[MultimodalInput],
+    request_id: int = 0,
 ) -> Tuple[Any, float, float, List[VitMetricSample]]:
     """
     只接收变化的 `mm_inputs` 参数。
@@ -131,12 +146,13 @@ def _worker_process_task(
     if _worker_preprocess_func is None:
         raise RuntimeError("Worker process has not been initialized correctly.")
 
-    return _run_preprocess_task(
-        _worker_preprocess_func,
-        mm_inputs,
-        _worker_vit_config,
-        _worker_preprocess_params,
-    )
+    with diag.span(request_id, "vit.preprocess_worker", mode="pool"):
+        return _run_preprocess_task(
+            _worker_preprocess_func,
+            mm_inputs,
+            _worker_vit_config,
+            _worker_preprocess_params,
+        )
 
 
 def _unpack_preprocess_result(payload: Any) -> Tuple[Any, float, float]:
@@ -234,12 +250,17 @@ class LocalPreprocessExecutor(PreprocessExecutor):
             return
 
         try:
-            payload = _run_preprocess_task(
-                self.preprocess_func,
-                work_item.mm_inputs,
-                self.vit_config,
-                self.preprocess_params,
-            )
+            with diag.span(
+                getattr(work_item, "trace_request_id", 0),
+                "vit.preprocess_worker",
+                mode="local",
+            ):
+                payload = _run_preprocess_task(
+                    self.preprocess_func,
+                    work_item.mm_inputs,
+                    self.vit_config,
+                    self.preprocess_params,
+                )
             result, preprocess_time, download_time = _unpack_preprocess_result(payload)
             work_item.preprocess_result = result
             # 使用简单的对象模拟 future 行为
@@ -343,7 +364,7 @@ class MultiprocessPreprocessExecutor(PreprocessExecutor):
     def _apply_async(self, work_item: "MMWorkItem", task_id: int) -> Any:
         return self.pool.apply_async(
             _worker_process_task,
-            args=(work_item.mm_inputs,),
+            args=(work_item.mm_inputs, getattr(work_item, "trace_request_id", 0)),
             callback=lambda _result: self._finish_preprocess_task(task_id),
             error_callback=lambda _error: self._finish_preprocess_task(task_id),
         )
@@ -500,11 +521,24 @@ class MMEmbeddingRes:
         return f"MMEmbeddingRes(length={len(self.embeddings)}, embeddings_shape={[e.shape for e in self.embeddings]}, position_ids_shape={[p.shape for p in self.position_ids] if self.position_ids is not None else []}, extra_input_shape={[d.shape for d in self.extra_input] if self.extra_input is not None else []})"
 
 
+_anonymous_request_ids = itertools.count(-1, -1)
+
+
+def vit_request_owner(engine, request_id: int) -> int:
+    """Give each anonymous call its own cancellable work."""
+    if request_id == 0 and getattr(engine, "_image_downloads", None) is not None:
+        return next(_anonymous_request_ids)
+    return request_id
+
+
 class _AsyncComputeTask:
     def __init__(self, cache_key: str, entry: MMEmbeddingCacheEntry):
         self.cache_key = cache_key
         self.entry = entry
         self.request_ids: Set[int] = set()
+        self.deadlines: Dict[int, float] = {}
+        self.download = None
+        self.source = None
         self.future: Optional[concurrent.futures.Future] = None
 
 
@@ -605,15 +639,12 @@ class MMWorkItem:
         ):
             return
         self.embedding_cache.complete(
-            self.cache_key, self.cache_entry, result, self.feature_hashes
+            self.cache_key,
+            self.cache_entry,
+            result,
+            self.feature_hashes,
+            hash_key_cache=self.hash_key_cache,
         )
-        if (
-            self.hash_key_cache is not None
-            and self.embedding_cache.peek(self.cache_key) is self.cache_entry
-        ):
-            self.hash_key_cache.put(
-                self.cache_key, self.feature_hashes or [], self.cache_entry.generation
-            )
 
     def fail_cache(self, error: Exception) -> None:
         if (
@@ -793,6 +824,28 @@ class MMProcessEngine:
         self._greennet_timeout_s = (
             float(getattr(self.vit_config, "mm_timeout_ms", 120000) or 120000) / 1000.0
         )
+
+        self._image_downloads = None
+        io_limit = int(os.environ.get("VIT_IMAGE_DOWNLOAD_CONCURRENCY", "0"))
+        if (
+            io_limit
+            and vit_config.use_local_preprocess
+            and not self._greennet_enabled()
+        ):
+            from internal_source.rtp_llm.utils.image_downloads import ImageDownloads
+
+            self._download_budget = (
+                int(os.getenv("VIT_IMAGE_DOWNLOAD_TIMEOUT_MS", "650")) / 1000
+            )
+            self._compute_reserve = (
+                int(os.getenv("VIT_IMAGE_COMPUTE_RESERVE_MS", "50")) / 1000
+            )
+            if self._download_budget <= 0 or self._compute_reserve < 0:
+                raise ValueError("Invalid ViT download budget or compute reserve")
+            per_host = int(
+                os.getenv("VIT_IMAGE_DOWNLOAD_PER_HOST", str(min(16, io_limit)))
+            )
+            self._image_downloads = ImageDownloads(io_limit, per_host)
 
     def inc_query_num(self) -> None:
         """Increment the query counter."""
@@ -1066,6 +1119,7 @@ class MMProcessEngine:
                 if raw_result is None:
                     raise RuntimeError("sync embedding did not produce a cache value")
                 work_items[0].complete_cache(raw_result, force=True)
+                diag.event(request_id, "vit.cache_ready", entry=id(entry))
             elif self._greennet_enabled():
                 verdict = entry.wait_greennet(timeout=self._greennet_timeout_s)
                 if verdict is None:
@@ -1214,8 +1268,10 @@ class MMProcessEngine:
                             mm_inputs,
                             cache_claim=cache_claim,
                             defer_cache_complete=defer_cache_complete,
+                            request_id=request_id,
                         )
                         self._wait_for_preprocessing(work_items)
+                        diag.event(request_id, "vit.preprocess_ready")
 
                     with torch.profiler.record_function("compute_embeddings"):
                         emb_res, pos_res, extra_input_res = self._compute_embeddings(
@@ -1265,6 +1321,7 @@ class MMProcessEngine:
         mm_inputs: List[MultimodalInput],
         cache_claim: Optional[Tuple[str, MMEmbeddingCacheEntry, str]] = None,
         defer_cache_complete: bool = False,
+        request_id: int = 0,
     ) -> List[MMWorkItem]:
         """Create work items and submit preprocessing tasks."""
         if cache_claim is not None and len(mm_inputs) != 1:
@@ -1286,7 +1343,14 @@ class MMProcessEngine:
                 cache_claim=cache_claim if index == 0 else None,
                 defer_cache_complete=defer_cache_complete,
             )
+            work_item.trace_request_id = request_id
             work_items.append(work_item)
+            diag.event(
+                request_id,
+                "vit.preprocess_submit",
+                images=len(batch),
+                cache_wait=work_item.waiting_for_cache,
+            )
             self.preprocess_executor.submit(work_item)
 
         return work_items
@@ -1326,7 +1390,13 @@ class MMProcessEngine:
         pending_items = [wi for wi in work_items if wi.embedding_result is None]
 
         if pending_items:
-            self._scheduler.submit_and_wait(pending_items)
+            check_prepared_image_deadline()
+            with diag.span(
+                getattr(pending_items[0], "trace_request_id", 0),
+                "vit.scheduler_wait",
+                items=len(pending_items),
+            ):
+                self._scheduler.submit_and_wait(pending_items)
 
         emb_res, pos_res, tensor_res = [], [], []
         for wi in work_items:
@@ -1371,6 +1441,7 @@ class MMProcessEngine:
         Returns the list of cache keys. Inputs already in-progress or complete
         are not recomputed.
         """
+        request_id = vit_request_owner(self, request_id)
         try:
             self.mm_part.validate_inputs(mm_inputs)
             claims = self._claim_and_submit_async(
@@ -1399,6 +1470,7 @@ class MMProcessEngine:
         """
         wait_started = time.monotonic()
         current_entry: Optional[MMEmbeddingCacheEntry] = None
+        request_id = vit_request_owner(self, request_id)
         try:
             self.mm_part.validate_inputs(mm_inputs)
             _report_image_count(mm_inputs)
@@ -1408,12 +1480,13 @@ class MMProcessEngine:
                 queue_timeout_ms=timeout_ms,
                 cancellation_event=cancellation_event,
             )
-            deadline = time.monotonic() + timeout_ms / 1000.0
+            deadline = wait_started + timeout_ms / 1000.0
             results = []
             for cache_key, entry in claims:
                 current_entry = entry
                 remaining = max(0.0, deadline - time.monotonic())
-                entry.wait_ready(timeout=remaining)
+                with diag.span(request_id, "vit.cache_wait", hashes_only=hashes_only):
+                    entry.wait_ready(timeout=remaining)
                 feature_hashes = self._hash_key_cache.get(cache_key, entry.generation)
                 raw_result = None
                 if not hashes_only or feature_hashes is None:
@@ -1446,7 +1519,7 @@ class MMProcessEngine:
             )
             return results
         except Exception as error:
-            if hashes_only:
+            if hashes_only or getattr(self, "_image_downloads", None) is not None:
                 self.cancel_queued_request(request_id)
             self.report_vit_error(error, current_entry)
             raise
@@ -1472,6 +1545,10 @@ class MMProcessEngine:
         keyed_inputs = [(item, item.cache_key()) for item in mm_inputs]
         if any(not item.url for item, _ in keyed_inputs):
             raise ValueError("async embedding requires non-empty url for each input")
+        owner_deadline = None
+        if getattr(self, "_image_downloads", None) is not None:
+            owner_timeout = self._image_timeout_ms(mm_inputs, queue_timeout_ms)
+            owner_deadline = time.monotonic() + owner_timeout / 1000
         # Claim, capacity reservation and executor handoff are one transaction
         # with respect to joiners and cancellation. submit() only enqueues;
         # no media I/O or embedding wait is performed while holding this lock.
@@ -1483,6 +1560,10 @@ class MMProcessEngine:
                 state, entry = self._async_cache.try_acquire(cache_key)
                 claims.append((cache_key, entry))
                 claim_logs.append((cache_key, state))
+                if diag.selected(request_id):
+                    diag.event(
+                        request_id, "vit.cache_claim", state=state, entry=id(entry)
+                    )
                 if (
                     state == "complete"
                     and self._embedding_cache.peek(cache_key) is entry
@@ -1498,17 +1579,26 @@ class MMProcessEngine:
                     if task is not None:
                         merged |= bool(task.request_ids - {request_id})
                         task.request_ids.add(request_id)
+                        if owner_deadline is not None:
+                            task.deadlines[request_id] = max(
+                                task.deadlines.get(request_id, 0), owner_deadline
+                            )
                         self._async_request_tasks.setdefault(request_id, set()).add(
                             entry
                         )
 
             self._raise_if_async_request_cancelled(request_id, cancellation_event)
 
-            self._submit_async_compute_batch(
-                pending,
-                request_id=request_id,
-                queue_timeout_ms=queue_timeout_ms,
-            )
+            try:
+                self._dispatch_image_batch(
+                    pending,
+                    request_id=request_id,
+                    queue_timeout_ms=queue_timeout_ms,
+                )
+            except Exception:
+                if getattr(self, "_image_downloads", None) is not None:
+                    self.cancel_queued_request(request_id)
+                raise
             self._raise_if_async_request_cancelled(request_id, cancellation_event)
 
         if logging.getLogger().isEnabledFor(logging.DEBUG):
@@ -1554,6 +1644,7 @@ class MMProcessEngine:
         task = self._async_tasks.pop(entry, None)
         if task is None:
             return
+        task.source = None
         for request_id in task.request_ids:
             request_tasks = self._async_request_tasks.get(request_id)
             if request_tasks is None:
@@ -1563,10 +1654,9 @@ class MMProcessEngine:
                 self._async_request_tasks.pop(request_id, None)
 
     def cancel_queued_request(self, request_id: int) -> int:
-        """Cancel work that is still queued and exclusively owned by a request.
+        """Detach a request. The last owner cancels its network I/O and queued compute.
 
-        Running futures are deliberately left alone. A deduplicated task remains
-        queued while any other request still owns it.
+        Compute already executing checks the deadline before GPU admission.
         """
         cancelled = 0
         with self._async_task_lock:
@@ -1576,7 +1666,15 @@ class MMProcessEngine:
                 if task is None:
                     continue
                 task.request_ids.discard(request_id)
+                task.deadlines.pop(request_id, None)
                 if task.request_ids:
+                    continue
+
+                if task.download is not None:
+                    # Cancellation invokes its callback synchronously; that
+                    # callback owns cleanup and only releases download capacity.
+                    task.download.cancel()
+                    cancelled += 1
                     continue
 
                 if task.future is None:
@@ -1611,6 +1709,9 @@ class MMProcessEngine:
                         )
                         cancelled += 1
 
+        diag.event(
+            request_id, "vit.cancel_queued", detached=len(entries), cancelled=cancelled
+        )
         if cancelled:
             logging.info(
                 "Cancelled %d queued ViT task(s) for request %d",
@@ -1654,11 +1755,16 @@ class MMProcessEngine:
         pending: List[Tuple[MultimodalInput, str, MMEmbeddingCacheEntry]],
         queue_timeout_ms: Optional[int],
     ) -> int:
+        return self._image_timeout_ms(
+            [item for item, _, _ in pending], queue_timeout_ms
+        )
+
+    def _image_timeout_ms(self, items, queue_timeout_ms):
         if queue_timeout_ms is not None and queue_timeout_ms > 0:
             return queue_timeout_ms
         per_input_timeouts = [
             item.mm_preprocess_config.mm_timeout_ms
-            for item, _, _ in pending
+            for item in items
             if item.mm_preprocess_config.mm_timeout_ms > 0
         ]
         return max(per_input_timeouts, default=self.vit_config.mm_timeout_ms)
@@ -1696,6 +1802,7 @@ class MMProcessEngine:
         cache_key: str,
         entry: MMEmbeddingCacheEntry,
         future: concurrent.futures.Future,
+        request_id: int = 0,
     ) -> None:
         with self._async_task_lock:
             try:
@@ -1722,6 +1829,7 @@ class MMProcessEngine:
                     logging.exception("Failed to remove completed ViT async task")
                 try:
                     self._release_async_slots()
+                    diag.event(request_id, "vit.compute_slot_released", entry=id(entry))
                 except Exception as cleanup_error:
                     self.report_vit_error(cleanup_error, entry)
                     logging.exception("Failed to release ViT async admission slot")
@@ -1734,6 +1842,12 @@ class MMProcessEngine:
         request_id: int,
         deadline: float,
     ) -> None:
+        with self._async_task_lock:
+            task = self._async_tasks.get(entry)
+            source = task.source if task else None
+            diag.event(request_id, "vit.compute_worker_start", entry=id(entry))
+            if source is not None:
+                deadline = source[3]()
         if time.monotonic() >= deadline:
             error = FtRuntimeException(
                 ExceptionType.GENERATE_TIMEOUT,
@@ -1746,7 +1860,152 @@ class MMProcessEngine:
             )
             self._fail_async_compute(cache_key, entry, error)
             return
-        self._async_compute(mm_inputs, cache_key, entry, request_id)
+        with use_prepared_image(source):
+            self._async_compute(mm_inputs, cache_key, entry, request_id)
+
+    def _dispatch_image_batch(self, pending, request_id, queue_timeout_ms):
+        stage = getattr(self, "_image_downloads", None)
+        if stage is None:
+            return self._submit_async_compute_batch(
+                pending, request_id=request_id, queue_timeout_ms=queue_timeout_ms
+            )
+
+        from rtp_llm.multimodal.mm_error_messages import MMErr
+
+        from internal_source.rtp_llm.utils.image_downloads import DownloadBusy
+
+        ready = []
+        admission_error = None
+        for item, key, entry in pending:
+            if item.mm_type not in (
+                MMUrlType.IMAGE,
+                MMUrlType.DEFAULT,
+            ) or not item.url.startswith(("http://", "https://")):
+                ready.append((item, key, entry))
+                continue
+            task = self._async_tasks[entry]
+
+            def owner_deadline(task=task):
+                with self._async_task_lock:
+                    return max(task.deadlines.values(), default=0)
+
+            try:
+                cached = url_data_cache_.check_cache(item.url)
+                if cached is not None:
+                    diag.event(request_id, "vit.image_bytes_cache_hit", entry=id(entry))
+                    task.source = (item.url, cached.getvalue(), 0.0, owner_deadline)
+                    ready.append((item, key, entry))
+                    continue
+                start = time.monotonic()
+                hard_limit = start + self._download_budget
+
+                def download_deadline(end=hard_limit, budget=owner_deadline):
+                    return min(end, budget() - self._compute_reserve)
+
+                diag.event(request_id, "vit.download_submit", entry=id(entry))
+                fut = stage.submit(
+                    item.url,
+                    _get_http_heads(self.vit_config.download_headers),
+                    self.vit_config.mm_image_max_file_size_kb,
+                    download_deadline,
+                    request_id=request_id,
+                    started=start,
+                    on_done=partial(
+                        self._image_download_done,
+                        (item, key, entry),
+                        start=start,
+                        owner_deadline=owner_deadline,
+                    ),
+                )
+                task.download = fut
+            except Exception as exc:
+                error = (
+                    FtRuntimeException(ExceptionType.CONCURRENCY_LIMIT_ERROR, str(exc))
+                    if isinstance(exc, DownloadBusy)
+                    else FtRuntimeException(
+                        ExceptionType.MM_DOWNLOAD_FAILED, MMErr.DL_FAILED
+                    )
+                )
+                self._forget_async_task_locked(entry)
+                self._fail_async_compute(key, entry, error)
+                admission_error = error
+        if admission_error is not None:
+            raise admission_error
+        if ready:
+            self._submit_async_compute_batch(
+                ready, request_id=request_id, queue_timeout_ms=queue_timeout_ms
+            )
+
+    def _image_download_done(self, pending, future, start, owner_deadline):
+        timing = future.download_timing
+        timing.callback_enter = time.monotonic()
+        from rtp_llm.multimodal.mm_error_messages import MMErr
+
+        from internal_source.rtp_llm.utils.image_downloads import (
+            DownloadBusy,
+            ImageTooLarge,
+        )
+
+        item, key, entry = pending
+        timing.lock_start = time.monotonic()
+        with self._async_task_lock:
+            timing.callback_locked = time.monotonic()
+            task = self._async_tasks.get(entry)
+            if task is None or task.download is not future:
+                timing.handoff = "detached"
+                return
+            task.download = None
+            try:
+                if self._stopped or not task.request_ids or future.cancelled():
+                    timing.handoff = "cancelled"
+                    raise FtRuntimeException(
+                        ExceptionType.CANCELLED_ERROR, "Image download cancelled"
+                    )
+                body = future.result()
+                left_ms = int(1000 * (owner_deadline() - time.monotonic()))
+                if left_ms <= 0:
+                    timing.handoff = "deadline_expired"
+                    raise TimeoutError()
+                timing.handoff = "ready"
+                task.source = (
+                    item.url,
+                    body,
+                    (time.monotonic() - start) * 1000,
+                    owner_deadline,
+                )
+                url_data_cache_.insert_cache(item.url, BytesIO(body))
+                self._submit_async_compute_batch(
+                    [pending],
+                    request_id=next(iter(task.request_ids)),
+                    queue_timeout_ms=left_ms,
+                )
+                return
+            except FtRuntimeException as e:
+                error = e
+            except (TimeoutError, asyncio.TimeoutError):
+                error = FtRuntimeException(
+                    ExceptionType.MM_DOWNLOAD_FAILED, MMErr.DL_TIMEOUT
+                )
+            except ImageTooLarge:
+                error = FtRuntimeException(
+                    ExceptionType.MM_WRONG_FORMAT_ERROR, MMErr.FILE_TOO_LARGE
+                )
+            except DownloadBusy as e:
+                error = FtRuntimeException(
+                    ExceptionType.CONCURRENCY_LIMIT_ERROR, str(e)
+                )
+            except Exception:
+                error = FtRuntimeException(
+                    ExceptionType.MM_DOWNLOAD_FAILED, MMErr.DL_FAILED
+                )
+            try:
+                if entry in self._async_tasks:
+                    self._forget_async_task_locked(entry)
+                    self._fail_async_compute(key, entry, error)
+            finally:
+                # The error's traceback may include this callback. Do not
+                # retain it through a local after publishing its snapshot.
+                error = None
 
     def _submit_async_compute_batch(
         self,
@@ -1770,6 +2029,14 @@ class MMProcessEngine:
                 return
 
             accepted, admitted = self._try_reserve_async_slots(len(active_pending))
+            diag.event(
+                request_id,
+                "vit.compute_admission",
+                accepted=accepted,
+                admitted=admitted,
+                capacity=self._async_admission_capacity,
+                requested=len(active_pending),
+            )
             if not accepted:
                 error = FtRuntimeException(
                     ExceptionType.CONCURRENCY_LIMIT_ERROR,
@@ -1790,6 +2057,12 @@ class MMProcessEngine:
             submitted = 0
             try:
                 for mm_input, cache_key, entry in active_pending:
+                    diag.event(
+                        request_id,
+                        "vit.compute_submit",
+                        entry=id(entry),
+                        budget_ms=timeout_ms,
+                    )
                     future = self._async_compute_executor.submit(
                         self._run_async_compute,
                         [mm_input],
@@ -1804,7 +2077,7 @@ class MMProcessEngine:
                     )
                     future.add_done_callback(
                         lambda completed, key=cache_key, cache_entry=entry: self._on_async_compute_done(
-                            key, cache_entry, completed
+                            key, cache_entry, completed, request_id
                         )
                     )
                     submitted += 1
@@ -1855,6 +2128,7 @@ class MMProcessEngine:
             if raw_result is None:
                 raise RuntimeError("async embedding did not produce a cache value")
             work_items[0].complete_cache(raw_result, force=True)
+            diag.event(request_id, "vit.cache_ready", entry=id(entry))
         except Exception as e:
             logging.exception(
                 "ViT background computation failed request_id=%s", request_id
@@ -1870,6 +2144,8 @@ class MMProcessEngine:
         if self._stopped:
             return
         self._stopped = True
+        if getattr(self, "_image_downloads", None) is not None:
+            self._image_downloads.close()
         self._async_compute_executor.shutdown(wait=False, cancel_futures=True)
         self.preprocess_executor.shutdown()
         self._scheduler.close()

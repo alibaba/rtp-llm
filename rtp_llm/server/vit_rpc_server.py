@@ -5,6 +5,7 @@ from concurrent import futures
 
 import grpc
 
+from rtp_llm.utils import vit_diagnostics as diag
 from rtp_llm.config.exceptions import (
     ExceptionCategory,
     ExceptionType,
@@ -26,7 +27,7 @@ from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2_grpc import (
 from rtp_llm.metrics import kmonitor
 from rtp_llm.metrics.kmonitor_metric_reporter import AccMetrics, GaugeMetrics
 from rtp_llm.multimodal.mm_error_messages import format_mm_rpc_error
-from rtp_llm.multimodal.mm_process_engine import MMEmbeddingRes, MMProcessEngine
+from rtp_llm.multimodal.mm_process_engine import MMEmbeddingRes, MMProcessEngine, vit_request_owner
 from rtp_llm.multimodal.mm_scheduler import (
     MMSchedulerOverloadError,
     MMSchedulerRequestTooLargeError,
@@ -136,6 +137,10 @@ class MultimodalRpcServer(MultimodalRpcServiceServicer):
         return rpc_done
 
     def AsyncSubmitEmbedding(self, multimodal_inputs: MultimodalInputsPB, context):
+        with diag.span(multimodal_inputs.request_id, "vit.submit_rpc"):
+            return self._async_submit_embedding(multimodal_inputs, context)
+
+    def _async_submit_embedding(self, multimodal_inputs: MultimodalInputsPB, context):
         pretrigger = (
             dict(context.invocation_metadata() or ()).get("x-rtp-pretrigger") == "1"
         )
@@ -227,6 +232,12 @@ class MultimodalRpcServer(MultimodalRpcServiceServicer):
         return EmptyPB()
 
     def RemoteMultimodalEmbedding(self, multimodal_inputs: MultimodalInputsPB, context):
+        with diag.span(multimodal_inputs.request_id, "vit.embedding_rpc"):
+            return self._remote_multimodal_embedding(multimodal_inputs, context)
+
+    def _remote_multimodal_embedding(
+        self, multimodal_inputs: MultimodalInputsPB, context
+    ):
         tags = {"source": "vit_server"}
         start_us = _now_us()
         lifecycle_reported = False
@@ -257,16 +268,22 @@ class MultimodalRpcServer(MultimodalRpcServiceServicer):
                 len(multimodal_inputs.multimodal_inputs),
                 tags,
             )
-            cancellation_event = self._register_queue_cancellation(
-                multimodal_inputs.request_id, context
-            )
+            owner = vit_request_owner(self.engine, multimodal_inputs.request_id)
+            cancellation_event = self._register_queue_cancellation(owner, context)
+            limits = {}
+            if getattr(self.engine, "_image_downloads", None) is not None:
+                remaining = context.time_remaining()
+                if remaining is not None:
+                    limits["timeout_ms"] = max(1, int(min(120, remaining) * 1000))
             results = self.engine.get_embedding_result(
                 trans_mm_input(multimodal_inputs),
-                request_id=multimodal_inputs.request_id,
+                request_id=owner,
                 cancellation_event=cancellation_event,
+                **limits,
             )
             res = merge_embedding_results(results)
-            output_pb = self._transport.transfer(multimodal_inputs, res)
+            with diag.span(owner, "vit.embedding_transfer"):
+                output_pb = self._transport.transfer(multimodal_inputs, res)
             add_multimodal_feature_hashes(output_pb, res.embeddings, res.feature_hashes)
             kmonitor.report(
                 GaugeMetrics.VIT_RPC_SERVER_HANDLER_RT_US_METRIC,
@@ -275,6 +292,12 @@ class MultimodalRpcServer(MultimodalRpcServiceServicer):
             )
             return output_pb
         except MMSchedulerOverloadError as e:
+            diag.event(
+                multimodal_inputs.request_id,
+                "vit.rpc_error",
+                error=type(e).__name__,
+                code=getattr(e, "exception_type", None),
+            )
             # Backpressure, not a server fault: map to a defined, ret/backoff-able
             # status instead of a generic error. abort() raises to end the call.
             # NOTE: overload is returned directly to the client here; forwarding to
@@ -292,6 +315,12 @@ class MultimodalRpcServer(MultimodalRpcServiceServicer):
                 ),
             )
         except MMSchedulerTimeoutError as e:
+            diag.event(
+                multimodal_inputs.request_id,
+                "vit.rpc_error",
+                error=type(e).__name__,
+                code=getattr(e, "exception_type", None),
+            )
             # Scheduler wait exceeded its embedding timeout.
             kmonitor.report(
                 AccMetrics.VIT_RPC_SERVER_ERROR_QPS_METRIC,
@@ -305,6 +334,12 @@ class MultimodalRpcServer(MultimodalRpcServiceServicer):
                 ),
             )
         except MMSchedulerRequestTooLargeError as e:
+            diag.event(
+                multimodal_inputs.request_id,
+                "vit.rpc_error",
+                error=type(e).__name__,
+                code=getattr(e, "exception_type", None),
+            )
             # Client asked for more than a single request may carry -> a caller
             # error, so INVALID_ARGUMENT rather than UNKNOWN.
             kmonitor.report(
@@ -319,6 +354,12 @@ class MultimodalRpcServer(MultimodalRpcServiceServicer):
                 ),
             )
         except FtRuntimeException as e:
+            diag.event(
+                multimodal_inputs.request_id,
+                "vit.rpc_error",
+                error=type(e).__name__,
+                code=getattr(e, "exception_type", None),
+            )
             grpc_status = _grpc_status_for_runtime_exception(e)
             kmonitor.report(
                 AccMetrics.VIT_RPC_SERVER_ERROR_QPS_METRIC,

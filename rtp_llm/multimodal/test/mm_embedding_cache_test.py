@@ -1,11 +1,408 @@
 import concurrent.futures
+import gc
 import threading
 import unittest
-from unittest.mock import patch
+import weakref
+from unittest.mock import Mock, patch
 
 import torch
+from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
+from rtp_llm.multimodal.greennet_hook import GreenNetVerdict
+from rtp_llm.multimodal.mm_embedding_cache import (
+    MMEmbeddingCache,
+    MMEmbeddingCacheEntry,
+    MMHashKeyCache,
+    _copy_result_to_devices,
+    _embedding_result_cost,
+    _tensor_tier_bytes,
+)
+from rtp_llm.multimodal.mm_scheduler import MMSchedulerExecutionError
 
-from rtp_llm.multimodal.mm_embedding_cache import MMEmbeddingCache, MMHashKeyCache
+
+class EmbeddingEntryLifetimeTest(unittest.TestCase):
+    def test_terminal_callbacks_released_even_if_publication_raises(self):
+        for complete in (True, False):
+            for raises in (True, False):
+                with self.subTest(complete=complete, raises=raises):
+                    on_complete, on_fail, on_read = Mock(), Mock(), Mock()
+                    entry = MMEmbeddingCacheEntry(on_complete, on_fail, on_read)
+                    callback = on_complete if complete else on_fail
+                    transition = entry.complete if complete else entry.fail
+                    value = "result" if complete else ValueError("bad image")
+                    if raises:
+                        callback.side_effect = RuntimeError("callback failed")
+                        with self.assertRaisesRegex(RuntimeError, "callback failed"):
+                            transition(value)
+                    else:
+                        self.assertTrue(transition(value))
+                    self.assertFalse(transition(value))
+                    callback.assert_called_once_with(entry, value)
+                    self.assertIsNone(entry._on_complete)
+                    self.assertIsNone(entry._on_fail)
+                    if complete and not raises:
+                        self.assertIs(entry.wait(0), on_read.return_value)
+                    else:
+                        expected_error = RuntimeError if complete else ValueError
+                        with self.assertRaises(expected_error):
+                            entry.wait_ready(0)
+
+    def test_early_verdict_never_allocates_an_event(self):
+        entry = MMEmbeddingCacheEntry()
+        verdict = GreenNetVerdict(passed=False)
+        with patch.object(threading, "Event", side_effect=AssertionError):
+            self.assertIsNone(entry._greennet_event)
+            self.assertFalse(entry.is_greennet_decided)
+            entry.set_greennet_verdict(verdict)
+            self.assertTrue(entry.is_greennet_decided)
+            self.assertIs(entry.wait_greennet(0), verdict)
+
+    def test_pending_waiters_share_event_and_release_it_after_verdict(self):
+        entry = MMEmbeddingCacheEntry()
+        with self.assertRaises(TimeoutError):
+            entry.wait_greennet(0)
+        event = entry._greennet_event
+        wait = event.wait
+        registered = threading.Barrier(3, timeout=5)
+
+        def wait_together(timeout):
+            registered.wait()
+            return wait(timeout)
+
+        verdict = GreenNetVerdict(passed=True)
+        with patch.object(event, "wait", side_effect=wait_together):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(entry.wait_greennet, 5) for _ in range(2)]
+                registered.wait()
+                entry.set_greennet_verdict(verdict)
+                for future in futures:
+                    self.assertIs(future.result(timeout=5), verdict)
+        self.assertIsNone(entry._greennet_event)
+        self.assertIs(entry.wait_greennet(0), verdict)
+
+
+class EmbeddingFailureLifetimeTest(unittest.TestCase):
+    def test_producer_and_consumer_frames_release_without_gc(self):
+        def run(consumer):
+            entry = MMEmbeddingCacheEntry()
+            ref = weakref.ref(entry)
+            if consumer:
+                entry.fail(ValueError("bad image"))
+                try:
+                    entry.wait_ready()
+                except ValueError:
+                    pass
+            else:
+                try:
+                    raise ValueError("bad image")
+                except ValueError as error:
+                    entry.fail(error)
+            return ref
+
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            for consumer in (False, True):
+                with self.subTest(consumer=consumer):
+                    refs = [run(consumer) for _ in range(32)]
+                    self.assertTrue(all(ref() is None for ref in refs))
+        finally:
+            if enabled:
+                gc.enable()
+
+    def test_each_waiter_gets_independent_runtime_error(self):
+        entry = MMEmbeddingCacheEntry()
+        error = FtRuntimeException(ExceptionType.MM_DOWNLOAD_FAILED, "download timeout")
+        error._vit_error_qps_reported = True
+        entry.fail(error)
+
+        def consume():
+            try:
+                entry.wait_ready(1)
+            except FtRuntimeException as caught:
+                return caught
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            errors = list(executor.map(lambda _: consume(), range(8)))
+        self.assertEqual(len({id(error) for error in errors}), 8)
+        for caught in errors:
+            self.assertEqual(caught.exception_type, ExceptionType.MM_DOWNLOAD_FAILED)
+            self.assertEqual(caught.message, "download timeout")
+            self.assertTrue(caught._vit_error_qps_reported)
+            self.assertIsNot(caught, error)
+        self.assertIsNone(entry.error.__traceback__)
+
+    def test_custom_scheduler_error_fields_survive(self):
+        entry = MMEmbeddingCacheEntry()
+        entry.fail(MMSchedulerExecutionError("OutOfMemoryError", "GPU full", True))
+        with self.assertRaises(MMSchedulerExecutionError) as caught:
+            entry.wait_ready(1)
+        self.assertEqual(caught.exception.source_type, "OutOfMemoryError")
+        self.assertEqual(caught.exception.source_message, "GPU full")
+        self.assertTrue(caught.exception.is_oom)
+
+    def test_native_error_messages_and_fields_survive(self):
+        for error in (
+            TimeoutError("download deadline"),
+            FileNotFoundError(2, "missing image", "/missing/image"),
+            torch.OutOfMemoryError("GPU full"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                entry = MMEmbeddingCacheEntry()
+                entry.fail(error)
+                copied = entry.error
+                self.assertIs(type(copied), type(error))
+                self.assertEqual(str(copied), str(error))
+                self.assertEqual(copied.args, error.args)
+                if isinstance(error, OSError):
+                    self.assertEqual(copied.errno, error.errno)
+                    self.assertEqual(copied.filename, error.filename)
+
+    def test_failure_snapshot_does_not_retain_exception_payload(self):
+        class Payload:
+            pass
+
+        entry = MMEmbeddingCacheEntry()
+        payload = Payload()
+        ref = weakref.ref(payload)
+        error = RuntimeError("failure")
+        error.request = payload
+        error.__cause__ = ValueError("cause")
+        entry.fail(error)
+        del payload, error
+        self.assertIsNone(ref())
+        self.assertIsNone(entry.error.__cause__)
+        self.assertFalse(hasattr(entry.error, "request"))
+
+    def test_completion_callback_failure_does_not_retain_entry(self):
+        def run():
+            def fail_publish(entry, result):
+                raise ValueError("cannot publish")
+
+            entry = MMEmbeddingCacheEntry(on_complete=fail_publish)
+            ref = weakref.ref(entry)
+            try:
+                entry.complete(None)
+            except ValueError:
+                pass
+            try:
+                entry.wait_ready(1)
+            except ValueError:
+                pass
+            return ref
+
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            self.assertIsNone(run()())
+        finally:
+            if enabled:
+                gc.enable()
+
+
+class EmptyEmbeddingCacheTest(unittest.TestCase):
+    def test_empty_results_complete_waiters_without_residency(self):
+        cache = MMEmbeddingCache(gpu_max_bytes=64, cpu_max_bytes=64)
+        for value in (([], []), (torch.empty(0), None), None):
+            with self.subTest(value=value):
+                _, entry = cache.try_acquire("empty")
+                self.assertIs(cache.try_acquire("empty")[1], entry)
+                self.assertTrue(entry.complete(value))
+                self.assertIs(entry.wait(1), value)
+                self.assertIsNone(cache.peek("empty"))
+                self.assertEqual(cache.stats()["resident_entries"], 0)
+                self.assertEqual(cache.stats()["resident_bytes"], 0)
+                self.assertEqual(cache.try_acquire("empty")[0], "miss")
+                cache.clear()
+
+    def test_unique_empty_results_do_not_accumulate_or_evict_valid_value(self):
+        cache = MMEmbeddingCache(gpu_max_bytes=0, cpu_max_bytes=64)
+        hashes = MMHashKeyCache(4096)
+        _, valid = cache.try_acquire("valid")
+        valid.complete((torch.ones(2, 4), None))
+        for i in range(256):
+            key = str(i)
+            _, entry = cache.try_acquire(key)
+            cache.complete(key, entry, ([], []), [], hash_key_cache=hashes)
+        self.assertIs(cache.peek("valid"), valid)
+        self.assertEqual(cache.stats()["resident_entries"], 1)
+        self.assertEqual(cache.stats()["resident_bytes"], 32)
+        self.assertEqual(cache.stats()["pending_entries"], 0)
+        self.assertEqual(hashes.stats()["resident_entries"], 0)
+
+
+class EmbeddingTraversalLifetimeTest(unittest.TestCase):
+    def test_accounting_scratch_sets_released_without_gc(self):
+        refs = []
+
+        def scratch_set():
+            value = set()
+            refs.append(weakref.ref(value))
+            return value
+
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            with patch(
+                "rtp_llm.multimodal.mm_embedding_cache.set", scratch_set, create=True
+            ):
+                for helper in (_tensor_tier_bytes, _embedding_result_cost):
+                    with self.subTest(helper=helper.__name__):
+                        refs.clear()
+                        helper(([torch.ones(2, 4)], None))
+                        self.assertTrue(refs)
+                        self.assertTrue(
+                            all(ref() is None for ref in refs),
+                            "accounting scratch state requires cyclic GC",
+                        )
+        finally:
+            if gc_was_enabled:
+                gc.enable()
+
+    def test_copied_tensors_released_without_gc(self):
+        value = torch.ones(4)
+        target = torch.device("meta")
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            copied = _copy_result_to_devices(
+                ([value, value], {"none": None}),
+                ([target, target], {"none": None}),
+            )
+            self.assertIs(copied[0][0], copied[0][1])
+            self.assertEqual(copied[0][0].device, target)
+            self.assertIsNone(copied[1]["none"])
+            copied_ref = weakref.ref(copied[0][0])
+            del copied
+            self.assertIsNone(copied_ref(), "copy scratch state retains its tensors")
+        finally:
+            if gc_was_enabled:
+                gc.enable()
+
+    def test_nested_accounting_preserves_storage_and_token_semantics(self):
+        backing = torch.arange(100, dtype=torch.float32)
+        view = backing[:8].reshape(2, 4)
+        result = (
+            [view, view, torch.empty(0, 8), torch.ones(3), torch.tensor(4.0)],
+            torch.ones(2, dtype=torch.int64),
+            {"alias": view, "none": None},
+        )
+        self.assertEqual(_tensor_tier_bytes(result), (0, 432))
+        self.assertEqual(_embedding_result_cost(result), (6, 432))
+
+
+class EmbeddingHashPublicationTest(unittest.TestCase):
+    def setUp(self):
+        self.cache = MMEmbeddingCache(gpu_max_bytes=0, cpu_max_bytes=4096)
+        self.hashes = MMHashKeyCache(max_bytes=4096)
+        self.value = (torch.ones(2, 4), None)
+        self.tokens = [torch.tensor([-3, 4], dtype=torch.int32)]
+
+    def complete(self, entry):
+        return self.cache.complete(
+            "image", entry, self.value, self.tokens, hash_key_cache=self.hashes
+        )
+
+    def test_waiters_cannot_wake_before_hash_publication(self):
+        _, entry = self.cache.try_acquire("image")
+        inserting, release = threading.Event(), threading.Event()
+        original = self.hashes.put
+
+        def delayed_put(*args, **kwargs):
+            inserting.set()
+            if not release.wait(5):
+                raise TimeoutError("hash publication barrier was not released")
+            original(*args, **kwargs)
+
+        def consume():
+            entry.wait_ready(5)
+            return self.hashes.get("image", entry.generation)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
+            with patch.object(self.hashes, "put", side_effect=delayed_put):
+                consumers = [executor.submit(consume) for _ in range(2)]
+                producer = executor.submit(self.complete, entry)
+                try:
+                    self.assertTrue(inserting.wait(5))
+                    self.assertFalse(entry._event.is_set())
+                    self.assertTrue(all(not future.done() for future in consumers))
+                finally:
+                    release.set()
+                self.assertTrue(producer.result(5))
+                for consumer in consumers:
+                    self.assertTrue(torch.equal(consumer.result(5)[0], self.tokens[0]))
+
+    def test_old_producer_cannot_replace_new_generation_hashes(self):
+        _, old = self.cache.try_acquire("image")
+        self.cache.remove("image")
+        _, current = self.cache.try_acquire("image")
+        self.assertTrue(self.complete(current))
+        expected = self.hashes.get("image", current.generation)
+        self.assertTrue(self.complete(old))
+        self.assertIs(self.hashes.get("image", current.generation), expected)
+        self.assertIsNone(self.hashes.get("image", old.generation))
+
+    def test_cancelled_and_duplicate_completions_do_not_publish(self):
+        _, cancelled = self.cache.try_acquire("image")
+        cancelled.fail(ValueError("cancelled"))
+        self.assertFalse(self.complete(cancelled))
+        self.assertIsNone(self.hashes.get("image"))
+        _, current = self.cache.try_acquire("image")
+        self.assertTrue(self.complete(current))
+        self.hashes.clear()
+        self.assertFalse(self.complete(current))
+        self.assertIsNone(self.hashes.get("image"))
+
+    def test_publication_error_reaches_waiter(self):
+        _, entry = self.cache.try_acquire("image")
+        with patch.object(self.hashes, "put", side_effect=RuntimeError("publish")):
+            with self.assertRaisesRegex(RuntimeError, "publish"):
+                self.complete(entry)
+        with self.assertRaisesRegex(RuntimeError, "publish"):
+            entry.wait_ready(1)
+        self.assertIsNone(self.cache.peek("image"))
+        self.assertEqual(self.cache.stats()["resident_bytes"], 0)
+        self.assertEqual(self.cache.stats()["resident_entries"], 0)
+        self.assertEqual(self.cache.try_acquire("image")[0], "miss")
+
+    def test_failed_admission_releases_result_while_waiter_holds_entry(self):
+        _, entry = self.cache.try_acquire("image")
+        _, waiter = self.cache.try_acquire("image")
+        result = torch.ones(4)
+        ref = weakref.ref(result)
+
+        def fail_recording(_):
+            raise RuntimeError("event recording failed")
+
+        with patch.object(self.cache, "_record_ready_events", fail_recording):
+            with self.assertRaisesRegex(RuntimeError, "event recording failed"):
+                entry.complete(result)
+        del result
+        self.assertIsNone(self.cache.peek("image"))
+        self.assertIsNone(ref())
+        with self.assertRaisesRegex(RuntimeError, "event recording failed"):
+            waiter.wait(0)
+
+    def test_failed_old_producer_preserves_replacement(self):
+        _, old = self.cache.try_acquire("image")
+        self.cache.remove("image")
+        _, current = self.cache.try_acquire("image")
+        self.assertTrue(self.complete(current))
+        with patch.object(self.cache, "_record_ready_events", side_effect=ValueError):
+            with self.assertRaises(ValueError):
+                self.complete(old)
+        self.assertIs(self.cache.peek("image"), current)
+        self.assertIs(current.wait(0), self.value)
+        self.assertIsNotNone(self.hashes.get("image", current.generation))
+
+    def test_disabled_or_oversized_sidecar_still_completes(self):
+        for budget in (0, 1):
+            with self.subTest(budget=budget):
+                self.cache.clear()
+                self.hashes.resize(budget)
+                _, entry = self.cache.try_acquire("image")
+                self.assertTrue(self.complete(entry))
+                entry.wait_ready(1)
+                self.assertIsNone(self.hashes.get("image"))
 
 
 class EmbeddingCapacityTest(unittest.TestCase):
