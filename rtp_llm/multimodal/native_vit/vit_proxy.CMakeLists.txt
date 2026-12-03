@@ -1,0 +1,29 @@
+cmake_minimum_required(VERSION 3.24)
+project(rtp_vit_rpc_proxy LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(gRPC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(gRPC_BUILD_CODEGEN OFF CACHE BOOL "" FORCE)
+set(gRPC_INSTALL OFF CACHE BOOL "" FORCE)
+set(protobuf_INSTALL OFF CACHE BOOL "" FORCE)
+set(utf8_range_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+set(protobuf_BUILD_PROTOC_BINARIES ON CACHE BOOL "" FORCE)
+set(ABSL_PROPAGATE_CXX_STD ON CACHE BOOL "" FORCE)
+
+add_subdirectory(grpc grpc-build)
+add_custom_command(
+    OUTPUT model_rpc_service.pb.cc model_rpc_service.pb.h
+    COMMAND $<TARGET_FILE:protoc>
+        --proto_path=${CMAKE_CURRENT_SOURCE_DIR}
+        --proto_path=${CMAKE_CURRENT_SOURCE_DIR}/grpc/third_party/protobuf/src
+        --cpp_out=${CMAKE_CURRENT_BINARY_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/model_rpc_service.proto
+    DEPENDS protoc model_rpc_service.proto
+    VERBATIM
+)
+add_executable(vit_rpc_proxy vit_rpc_proxy.cpp ${CMAKE_CURRENT_BINARY_DIR}/model_rpc_service.pb.cc)
+target_include_directories(vit_rpc_proxy PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(vit_rpc_proxy PRIVATE grpc++ protobuf::libprotobuf)
+target_link_options(vit_rpc_proxy PRIVATE -static-libstdc++ -static-libgcc)

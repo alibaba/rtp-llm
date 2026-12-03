@@ -106,26 +106,15 @@ scheduler. Without a matching bundle the default is the standard scheduler.
 Explicit model and bridge paths together with a positive stream count still
 override discovery.
 
-After installing the ROCm wheel and the serving versions of PyTorch,
-torchvision, ATOM and AITER, run the installed release script on MI308X:
-
-```bash
-python=/opt/conda310/bin/python
-native_vit=$("$python" -I -c 'from pathlib import Path; import rtp_llm; print(Path(rtp_llm.__file__).parent / "multimodal" / "native_vit")')
-bash "$native_vit/build_release_bundle.sh" "$python"
-```
-
-The ViT build reads the packaged
+The ROCm wheel includes the graph, its weight manifest, the runner bridge and
+the preprocessing extension under
+`multimodal/native_vit/precompiled/qwen38_flash_next_mi308x/`.
+The release compiler reads the packaged
 `rtp_llm/multimodal/native_vit/configs/qwen38_flash_next_ptpc_fp8/config.json`
-and builds with temporary BF16 tensors. Checkpoint weights are loaded by the
-serving model at runtime.
-
-The release script installs the graph, its weight manifest, the runner bridge
-and the preprocessing extension under the package's
-`multimodal/native_vit/precompiled/qwen38_flash_next_mi308x/` directory.
-The wheel build packages the config and source files used by this step.
-To add a new vision architecture, add a compatible export and forward adapter
-and validate it against the serving tower before adding its bundle.
+and uses temporary BF16 tensors. The serving model supplies the checkpoint
+weights at runtime. To add a vision architecture, add a compatible export and
+forward adapter and validate it against the serving tower before adding a
+bundle.
 
 ### JPEG support when building outside the ROCm images
 
@@ -208,9 +197,25 @@ execution buffers allocated by AOTInductor for its input. Available GPU memory b
 Unsupported inputs retain the existing eager handling. The compiled and eager
 backends can produce different BF16 embeddings and feature hashes.
 
-For an inline-gRPC zone, build the optional C++ proxy with
-`rtp_llm/multimodal/native_vit/build_vit_rpc_proxy.sh "$GRPC_PREFIX" "$ARTIFACT_DIR/vit_rpc_proxy"`
-and pass `--vit_cpp_proxy_bin "$ARTIFACT_DIR/vit_rpc_proxy"`.
+For an inline-gRPC zone, the wheel built by
+`bazel build --config=rocm //rtp_llm:rtp_llm` includes a CPU-built
+`multimodal/native_vit/vit_rpc_proxy`. The build uses GCC, CMake and Ninja.
+The proxy statically links its gRPC runtime. To launch through the ViT
+supervisor, locate the installed executable and pass its path.
+
+```bash
+proxy=$(python -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("rtp_llm").origin).with_name("multimodal") / "native_vit" / "vit_rpc_proxy")')
+# Include --vit_cpp_proxy_bin "$proxy" in the ViT server arguments.
+```
+
+The [MI308X EPD launcher](../../scripts/mi308x_vit_epd/run.sh) starts this
+executable with two independent E workers. Set `E_GPUS`, `P_GPUS` and
+`D_GPUS` to choose placement, then run `bash scripts/mi308x_vit_epd/run.sh plan`.
+Use `start` to launch, or `create-roles` to create separate role containers.
+Set `RTP_IMAGE` to an image with the wheel installed, or set `RTP_WHEEL` to
+install the wheel into the configured image at launch time. Set
+`OFFLINE_CACHE` to the fixture directory when using `replay` or `run`.
+
 P uses the zone's normal gRPC address. With one ViT process, the supervisor
 starts the proxy there and the worker on the next port. The worker serves HTTP
 health and profiling on the usual HTTP port.
