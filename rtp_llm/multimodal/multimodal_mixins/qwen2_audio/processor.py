@@ -7,6 +7,7 @@ from transformers.models.whisper.feature_extraction_whisper import (
     WhisperFeatureExtractor,
 )
 
+from rtp_llm.multimodal.media_network import uses_url_loader
 from rtp_llm.multimodal.multimodal_mixins.multimodal_common import (
     AudioEmbeddingInterface,
     VitConfig,
@@ -49,6 +50,7 @@ class Processor(AudioEmbeddingInterface):
         return self.audio_tower.device
 
     @staticmethod
+    @uses_url_loader
     def preprocess_input(
         mm_inputs: List[MultimodalInput],
         vit_config: VitConfig,
@@ -61,6 +63,7 @@ class Processor(AudioEmbeddingInterface):
         data = get_bytes_io_from_url(
             mm_inputs[0].url,
             vit_config.download_headers,
+            media=mm_inputs[0],
             max_file_size_kb=vit_config.mm_image_max_file_size_kb,
         )
         audio = librosa.load(data, sr=feature_extractor.sampling_rate)[0]

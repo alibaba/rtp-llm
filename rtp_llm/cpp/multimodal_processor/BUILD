@@ -7,6 +7,7 @@ cc_library(
         "MultimodalTokenUtils.h",
         "V41Input.h",
     ],
+    deps = ["@internal_impls//:image_source_identity"],
     visibility = ["//visibility:public"],
 )
 

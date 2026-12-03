@@ -96,6 +96,7 @@ requirement([
     "pynvml",
     "tiktoken",
     "protobuf",
+    "grpcio",
     "grpcio-tools",
     "setuptools",
     "Pillow",
@@ -274,12 +275,22 @@ py_library(
 )
 
 py_library(
+    name = "vit_metrics",
+    srcs = ["multimodal/vit_metrics.py"],
+    deps = ["//rtp_llm/metrics:metrics"],
+)
+
+py_library(
     name = "multimodal",
+    data = ["//rtp_llm/cpp/media_network:_media_network.so"],
     srcs = glob([
         "multimodal/*.py",
         "multimodal/**/*.py",
     ]),
     deps = [
+        "//rtp_llm/access_logger:access_logger",
+        ":mm_download_domains",
+        ":telemetry",
         ":utils",
         ":Pillow",
         ":pillow-heif",
@@ -398,6 +409,23 @@ py_library(
     name = "collective_config",
     srcs = ["config/collective_config.py"],
     visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "mm_download_domains",
+    srcs = ["config/mm_download_domains.py"],
+    deps = [":config_exceptions", ":requests"],
+)
+
+py_library(
+    name = "oss_download_config",
+    srcs = ["config/oss_download.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "config_exceptions",
+    srcs = ["config/exceptions.py"],
 )
 
 py_library(

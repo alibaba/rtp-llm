@@ -13,30 +13,72 @@ from unittest.mock import patch
 from rtp_llm.config.collective_config import CollectiveConfig
 from rtp_llm.config.engine_config import EngineConfig
 from rtp_llm.config.test.kv_cache_event_test_values import KV_CACHE_EVENT_ENV_CASES
-from rtp_llm.ops import CPAllGatherImpl, HWKernelConfig, RoleType, RuntimeConfig, TaskType
+from rtp_llm.ops import (
+    CPAllGatherImpl,
+    HWKernelConfig,
+    RoleType,
+    RuntimeConfig,
+    TaskType,
+)
 from rtp_llm.server.server_args.util import str2_cp_all_gather_impl
 from rtp_llm.utils import backend_registry
 from rtp_llm.utils.backend_registry import register_backend_hook
+
+
+class MMRdmaProviderArgumentsTest(TestCase):
+    def parse_config(self, args, env):
+        from rtp_llm.config.py_config_modules import PyEnvConfigs
+        from rtp_llm.server.server_args.server_args import EnvArgumentParser
+        from rtp_llm.server.server_args.vit_group_args import init_vit_group_args
+
+        configs = PyEnvConfigs()
+        parser = EnvArgumentParser()
+        parser.set_root_config(configs)
+        init_vit_group_args(parser, configs.vit_config)
+        with patch.dict(os.environ, env, clear=True):
+            parser.parse_args(args)
+        return configs.vit_config.output_transport.rdma
+
+    def test_default_environment_and_cli_provider_count(self):
+        self.assertEqual(self.parse_config([], {}).read_provider_count, 4)
+        env = {"MM_RDMA_READ_PROVIDER_COUNT": "2"}
+        self.assertEqual(self.parse_config([], env).read_provider_count, 2)
+        config = self.parse_config(["--mm_rdma_read_provider_count", "1"], env)
+        self.assertEqual(pickle.loads(pickle.dumps(config)).read_provider_count, 1)
+
+    def test_provider_count_must_be_positive(self):
+        for value in ("0", "-1", "invalid"):
+            with self.subTest(value=value):
+                with self.assertRaises(SystemExit):
+                    self.parse_config(["--mm_rdma_read_provider_count", value], {})
+                with self.assertRaises(SystemExit):
+                    self.parse_config([], {"MM_RDMA_READ_PROVIDER_COUNT": value})
 
 
 class Glm5EnvironmentArgumentsTest(TestCase):
     def test_independent_glm5_rollbacks_and_service_limits(self):
         from rtp_llm.server.server_args.server_args import setup_args
 
-        with patch.dict(os.environ, {
-            "RTP_LLM_FUSED_ROUTER_PAD": "0",
-            "RTP_LLM_GLM5_CMP_MOE_DUAL_STREAM": "0",
-            "RTP_LLM_INDEXER_NATIVE_MTP": "0",
-            "RTP_LLM_GRPC_KEEPALIVE_TIME_MS": "1234",
-            "RTP_LLM_GRPC_KEEPALIVE_TIMEOUT_MS": "-1",
-            "RTP_LLM_PREFILL_CORE_TIMEOUT_S": "4.5",
-        }, clear=True):
+        with patch.dict(
+            os.environ,
+            {
+                "RTP_LLM_FUSED_ROUTER_PAD": "0",
+                "RTP_LLM_GLM5_CMP_MOE_DUAL_STREAM": "0",
+                "RTP_LLM_INDEXER_NATIVE_MTP": "0",
+                "RTP_LLM_GRPC_KEEPALIVE_TIME_MS": "1234",
+                "RTP_LLM_GRPC_KEEPALIVE_TIMEOUT_MS": "-1",
+                "RTP_LLM_PREFILL_CORE_TIMEOUT_S": "4.5",
+            },
+            clear=True,
+        ):
             config = setup_args([])
             hw = pickle.loads(pickle.dumps(config.py_hw_kernel_config))
             self.assertTrue(hw.glm5_eh_fusion)
             self.assertFalse(hw.fused_router_pad)
             self.assertFalse(hw.glm5_cmp_moe_dual_stream)
-            self.assertFalse(pickle.loads(pickle.dumps(config.fmha_config)).indexer_native_mtp)
+            self.assertFalse(
+                pickle.loads(pickle.dumps(config.fmha_config)).indexer_native_mtp
+            )
             server = config.server_config
             self.assertEqual(server.grpc_keepalive_time_ms, 1234)
             self.assertEqual(server.grpc_keepalive_timeout_ms, 5000)
@@ -1211,6 +1253,47 @@ class ServerArgsPyEnvConfigsTest(TestCase):
                 with self.assertRaises(SystemExit):
                     server_args.setup_args([])
 
+    def test_download_range_config(self):
+        from rtp_llm.server.server_args import server_args
+
+        with patch.dict(os.environ, {}, clear=True):
+            default = server_args.setup_args([]).vit_config.mm_download_range_config
+            self.assertEqual(default, {"enable": False, "chunk_size_bytes": 1048576})
+        with patch.dict(os.environ, {"MM_DOWNLOAD_RANGE_CONFIG": '{"enable":true}'}):
+            config = server_args.setup_args([]).vit_config.mm_download_range_config
+            self.assertEqual(config, {"enable": True, "chunk_size_bytes": 1048576})
+            config = server_args.setup_args(
+                [
+                    "--mm_download_range_config",
+                    '{"enable":true,"chunk_size_bytes":4096}',
+                ]
+            ).vit_config.mm_download_range_config
+            self.assertEqual(config, {"enable": True, "chunk_size_bytes": 4096})
+            for value in ('{"enable":"false"}', '{"chunk_size_bytes":0}', '["enable"]'):
+                with self.subTest(value=value), self.assertRaises(SystemExit):
+                    server_args.setup_args(["--mm_download_range_config", value])
+
+    def test_vit_source_download_concurrency_from_env_and_cli(self):
+        from rtp_llm.server.server_args import server_args
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                server_args.setup_args([]).vit_config.vit_source_download_concurrency, 0
+            )
+        with patch.dict(
+            os.environ, {"VIT_SOURCE_DOWNLOAD_CONCURRENCY": "32"}, clear=True
+        ):
+            self.assertEqual(
+                server_args.setup_args([]).vit_config.vit_source_download_concurrency,
+                32,
+            )
+            self.assertEqual(
+                server_args.setup_args(
+                    ["--vit_source_download_concurrency", "8"]
+                ).vit_config.vit_source_download_concurrency,
+                8,
+            )
+
     def test_dsv4_mega_moe_public_choices(self):
         from rtp_llm.server.server_args import server_args
 
@@ -1474,7 +1557,10 @@ class ServerArgsSetTest(TestCase):
             (override, [flag, "16384"], 16384),
             ({}, [flag, "0"], 0),
         ):
-            with self.subTest(env=env, cli=cli), patch.dict(os.environ, env, clear=True):
+            with (
+                self.subTest(env=env, cli=cli),
+                patch.dict(os.environ, env, clear=True),
+            ):
                 admission = setup_args(cli).grammar_admission_config
                 self.assertEqual(admission.sandbox_process_memory_limit_mb, expected)
 

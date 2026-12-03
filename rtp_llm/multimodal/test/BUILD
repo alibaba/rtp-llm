@@ -1,3 +1,5 @@
+load("@arch_config//:arch_select.bzl", "telemetry_test_deps")
+
 filegroup(
     name = "testdata",
     srcs = glob([
@@ -178,6 +180,16 @@ py_test(
     deps = ["//rtp_llm:testlib"],
 )
 
+py_test(
+    name = "mm_embedding_cache_gpu_test",
+    srcs = ["mm_embedding_cache_test.py"],
+    main = "mm_embedding_cache_test.py",
+    args = ["-v", "EmbeddingGpuCpuTest"],
+    deps = ["//rtp_llm:testlib"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)
+
 py_library(
     name = "process_engine_test_helpers",
     testonly = True,
@@ -257,4 +269,86 @@ py_test(
     deps = ["//rtp_llm:testlib"],
     tags = ["SM100_ARM_CU13"],
     exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+)
+
+
+py_test(
+    name = "shared_url_cache_test",
+    srcs = ["shared_url_cache_test.py"],
+    deps = ["//rtp_llm:testlib"],
+    env = {"GPU_COUNT": "0", "CUDA_VISIBLE_DEVICES": ""},
+)
+
+
+py_test(
+    name = "mm_media_tracing_test",
+    srcs = ["mm_media_tracing_test.py"],
+    deps = ["//rtp_llm:testlib"] + telemetry_test_deps(),
+    env = {"GPU_COUNT": "0", "CUDA_VISIBLE_DEVICES": ""},
+)
+
+
+py_test(
+    name = "source_download_executor_test",
+    srcs = ["source_download_executor_test.py"],
+    deps = ["//rtp_llm:multimodal"],
+)
+
+
+py_test(
+    name = "mm_batch_pipeline_test",
+    srcs = ["mm_batch_pipeline_test.py"],
+    deps = ["//rtp_llm:testlib"],
+    tags = ["manual"],
+)
+
+
+py_test(
+    name = "mm_inspection_pipeline_test",
+    srcs = ["mm_inspection_pipeline_test.py"],
+    deps = [":remote_embedding_test_helpers", ":process_engine_test_helpers"],
+    data = [":testdata"],
+)
+
+
+py_test(
+    name = "mm_remote_embedding_engine_test",
+    srcs = ["mm_remote_embedding_engine_test.py"],
+    deps = [":remote_embedding_test_helpers", "//rtp_llm:testlib"],
+)
+
+
+py_test(
+    name = "mm_kvcm_emb_client_integration_test",
+    timeout = "long",
+    srcs = [
+        "mm_kvcm_emb_client_integration_test.py",
+    ],
+    tags = ["manual"],
+    deps = [
+        "//rtp_llm:testlib",
+    ],
+)
+
+
+py_library(
+    name = "remote_embedding_test_helpers",
+    testonly = True,
+    srcs = ["remote_embedding_test_helpers.py"],
+    deps = ["//rtp_llm:testlib"],
+)
+
+
+py_test(
+    name = "registered_object_transport_failure_test",
+    srcs = ["registered_object_transport_test.py"],
+    main = "registered_object_transport_test.py",
+    deps = ["//rtp_llm:testlib"],
+    env = {"CUDA_VISIBLE_DEVICES": "", "GPU_COUNT": "0"},
+)
+
+py_test(
+    name = "mm_preprocess_executor_test",
+    srcs = ["mm_preprocess_executor_test.py"],
+    deps = ["//rtp_llm:testlib"],
 )

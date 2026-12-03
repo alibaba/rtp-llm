@@ -239,6 +239,27 @@ class BackendRPCServerVisitorRouteCacheKeysTest(unittest.TestCase):
 
 
 class BackendRPCServerVisitorFrontendCacheMetricTest(unittest.TestCase):
+
+    def test_remote_vit_request_denominator_counts_prompts_in_a_mixed_batch(self):
+        visitor = BackendRPCServerVisitor.__new__(BackendRPCServerVisitor)
+        inputs = [
+            SimpleNamespace(mm_inputs=["a", "b"]),
+            SimpleNamespace(mm_inputs=[]),
+            SimpleNamespace(v41_inputs=SimpleNamespace(images=["c"])),
+            SimpleNamespace(v41_inputs=SimpleNamespace(images=[])),
+        ]
+        with patch(
+            "rtp_llm.server.backend_rpc_server_visitor.kmonitor.report"
+        ) as report:
+            visitor.remote_vit = False
+            visitor._report_vit_requests(inputs)
+            report.assert_not_called()
+            visitor.remote_vit = True
+            visitor._report_vit_requests(inputs)
+            report.assert_called_once_with(
+                AccMetrics.VIT_MULTIMODAL_REQUEST_QPS_METRIC, 2
+            )
+
     def test_frontend_cache_metrics_are_opt_in(self):
         self.assertFalse(
             BackendRPCServerVisitor._frontend_cache_metrics_enabled(
@@ -1024,6 +1045,38 @@ class BackendRPCServerVisitorRetryTest(unittest.IsolatedAsyncioTestCase):
         visitor.check_sp_supported = lambda _input: None
         visitor._report_frontend_cache_key_metrics = lambda _input: None
         return visitor
+
+    async def test_deferred_inspection_gates_dashscope_usage_packet(self):
+        for passed in (True, False):
+            with self.subTest(passed=passed):
+                started, release = asyncio.Event(), asyncio.Event()
+
+                class GatedClient:
+                    async def enqueue(self, inp):
+                        started.set()
+                        await release.wait()
+                        if not passed:
+                            raise FtRuntimeException(
+                                ExceptionType.UNSAFE_INPUT_CONTENT, "blocked"
+                            )
+                        yield "output"
+
+                visitor = self._visitor(GatedClient())
+                request = _FakeInput(is_streaming=True)
+                request.deferred_inspection = ("vit", 1, "ticket")
+                request.on_mm_routed = lambda _: "usage"
+                stream = await visitor.enqueue(request)
+                first = asyncio.create_task(stream.__anext__())
+                await asyncio.wait_for(started.wait(), 2)
+                self.assertFalse(first.done())
+                release.set()
+                if passed:
+                    self.assertEqual(await first, "usage")
+                    self.assertEqual(await stream.__anext__(), "output")
+                else:
+                    with self.assertRaises(FtRuntimeException):
+                        await first
+                await stream.aclose()
 
     async def test_native_batch_reuses_route_hashes_and_observes_each_item_once(self):
         from rtp_llm.utils.base_model_datatypes import GenerateInput

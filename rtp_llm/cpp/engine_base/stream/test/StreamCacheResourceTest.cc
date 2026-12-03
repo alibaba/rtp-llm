@@ -1040,7 +1040,7 @@ TEST_F(StreamCacheResourceTest, testWarmUpFakeInitUsesTaggedTopology) {
 }
 
 TEST_F(StreamCacheResourceTest, LinearReplayLeaseFollowsExecutorConfigAcrossRequestFlags) {
-    auto config = test::makeSimpleHybridMhaCacheConfig(4, 16, 2, DataType::TYPE_FP16, 2);
+    auto       config       = test::makeSimpleHybridMhaCacheConfig(4, 16, 2, DataType::TYPE_FP16, 2);
     const auto linear_group = static_cast<int>(config.topology().groupIdForTag("linear"));
     config.linear_replay =
         LinearReplayPlan::create({linear_group}, 2, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
@@ -1097,7 +1097,7 @@ TEST_F(StreamCacheResourceTest, CancelledReplayRoundRetainsLeaseUntilBookkeeping
     EXPECT_EQ(resource.linear_replay_.window, nullptr);
     EXPECT_EQ(cache_manager_->acquireLinearReplaySlot(), nullptr);
 
-    round            = absl::FailedPreconditionError("round ownership released");
+    round = absl::FailedPreconditionError("round ownership released");
     EXPECT_EQ(cache_manager_->acquireLinearReplaySlot(), nullptr);
     late_window.reset();
     EXPECT_TRUE(previous_lease.expired());
@@ -1420,15 +1420,15 @@ TEST_F(StreamCacheResourceTest, BeamForkCapturesWrittenKvLengthBeforeNextDecode)
 }
 
 TEST_F(StreamCacheResourceTest, SpeculativeLinearSwapSkipsReplayGroupsAcrossCheckpointBoundary) {
-    auto config = test::makeSimpleHybridMhaCacheConfig(4, 9, 2, DataType::TYPE_FP16, 2);
-    auto groups = config.topology().groups();
+    auto       config = test::makeSimpleHybridMhaCacheConfig(4, 9, 2, DataType::TYPE_FP16, 2);
+    auto       groups = config.topology().groups();
     const auto layers = config.topology().layers();
     for (size_t group_id = 0; group_id < groups.size(); ++group_id) {
         auto& group = groups[group_id];
         if (group.policy.group_type == CacheGroupType::LINEAR) {
-            auto spec = group.spec->clone();
+            auto spec                = group.spec->clone();
             spec->seq_size_per_block = 32768;
-            group.spec = std::move(spec);
+            group.spec               = std::move(spec);
             config.linear_replay.group_ids.push_back(static_cast<int>(group_id));
         }
     }
@@ -1625,8 +1625,8 @@ TEST_F(StreamCacheResourceTest, testStreamCacheResourceReuseCacheMethod) {
 TEST_F(StreamCacheResourceTest, testPrefillOnlyDisablesPrefixAndDeviceCacheReuseForAllocation) {
     for (const bool ignore_request_switches : {false, true}) {
         for (const int chunk_size : {0, 4}) {
-            SCOPED_TRACE(testing::Message() << "ignore_request_switches=" << ignore_request_switches
-                                           << ", chunk_size=" << chunk_size);
+            SCOPED_TRACE(testing::Message()
+                         << "ignore_request_switches=" << ignore_request_switches << ", chunk_size=" << chunk_size);
             prepareResource(/*reuse_cache=*/true);
             auto& resource = stream_->streamCacheResource();
             stream_->setChunkSize(chunk_size);
@@ -2523,6 +2523,11 @@ TEST_F(StreamCacheResourceTest, AsyncPrefillOverallDeadlineRetriesWithLocalCache
     auto  backend  = prepareStorageBackendResource(false, true, RoleType::PREFILL, false, std::chrono::seconds(1));
     auto& resource = stream_->streamCacheResource();
     initCacheKeys(resource.batch_kv_cache_resource_, stream_->completeTokenIdsPtr(), 2);
+    std::vector<int> media_reuse_lengths;
+    stream_->generateInput()->prepare_prefill_media = [&](GenerateInput&, int reuse) -> ErrorResult<bool> {
+        media_reuse_lengths.push_back(reuse);
+        return true;
+    };
     backend->blockReads();
     block_tree_cache_detail::ScopeRollback release_read([&] { backend->releaseReads(); });
     stream_->generate_status_->status = StreamState::WAITING;
@@ -2561,6 +2566,7 @@ TEST_F(StreamCacheResourceTest, AsyncPrefillOverallDeadlineRetriesWithLocalCache
         retry_state = stream_->moveToNext();
     }
     ASSERT_EQ(retry_state, StreamState::RUNNING);
+    EXPECT_EQ(media_reuse_lengths, std::vector<int>{2});
     EXPECT_FALSE(stream_->hasError());
     EXPECT_EQ(backend->matchCalls(), 1u);
     EXPECT_EQ(stream_->localReuseLength(), 2);
@@ -2863,7 +2869,7 @@ TEST_F(StreamCacheResourceTest, testAllocatorLoadSuccessCommitsCompleteReuse) {
     auto& resource = stream_->streamCacheResource();
 
     auto load_context = makeAllocatorLoadContext(3, {Tier::DEVICE, Tier::HOST, Tier::DISK}, /*commit=*/false);
-    auto allocator = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(cache_manager_->config_);
+    auto allocator    = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(cache_manager_->config_);
     cache_manager_->coordinator_manager_ = allocator;
     EXPECT_CALL(*allocator, initMallocForCommonLen(testing::_))
         .WillOnce(testing::Return(MallocResult{true, /*reuse_len=*/2, 0, load_context}));
@@ -2915,7 +2921,7 @@ TEST_F(StreamCacheResourceTest, testAllocatorLoadSuccessUsesCpGroupPolicyReuseUn
 
     cache_manager_->cp_slot_mapper_ = std::make_shared<CPSlotMapper>(/*cp_rank=*/0, /*cp_size=*/2, /*block_size=*/2);
     auto load_context               = makeAllocatorLoadContext(2, {Tier::DEVICE, Tier::HOST}, /*commit=*/false);
-    auto allocator    = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(cache_manager_->config_);
+    auto allocator = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(cache_manager_->config_);
     cache_manager_->coordinator_manager_ = allocator;
     EXPECT_CALL(*allocator, initMallocForCommonLen(testing::_))
         .WillOnce(testing::Return(MallocResult{true, /*reuse_len=*/2, 0, load_context}));
@@ -3884,8 +3890,8 @@ TEST_F(StreamCacheResourceTest, testP2PFirstTokenOutputsRoundTripThroughStartLoa
             SCOPED_TRACE(::testing::Message()
                          << "requested=" << requested << ", hybrid=" << hybrid << ", eos=" << eos
                          << ", prompt_scores=" << prompt_scores << ", speculative=" << speculative);
-            const bool compact = hybrid && !requested;
-            const std::string key = "first-token-outputs";
+            const bool        compact = hybrid && !requested;
+            const std::string key     = "first-token-outputs";
             ASSERT_NO_FATAL_FAILURE(prepareP2PRegistrationResource(true, key, hybrid));
             auto&      prefill_connector = *cache_manager_->p2p_connector_->prefill_;
             const auto deadline_ms       = stream_->generateInput()->request_deadline_ms;
@@ -3944,8 +3950,8 @@ TEST_F(StreamCacheResourceTest, testP2PFirstTokenOutputsRoundTripThroughStartLoa
             scores.topk_token_ids = torch::arange(6, torch::kInt32).reshape({3, 2});
             if (!eos)
                 scores.target_logprobs = torch::arange(3, torch::kFloat32);
-            scores.start_pos        = 1;
-            scores.end_pos          = 4;
+            scores.start_pos                    = 1;
+            scores.end_pos                      = 4;
             const auto             graph_status = speculative ? GenerationPrefillCudaGraphStatus::NOT_REQUESTED :
                                                                 (eos ? GenerationPrefillCudaGraphStatus::REPLAYED :
                                                                        GenerationPrefillCudaGraphStatus::CAPTURE_UNAVAILABLE);

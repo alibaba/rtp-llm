@@ -10,8 +10,8 @@ from rtp_llm.multimodal.mm_embedding_cache import (
     GLM54_VISION_LAYOUT_MAGIC,
     MMHashKeyCache,
 )
-from rtp_llm.multimodal.mm_process_engine import (
-    _add_semantic_hash_identity,
+from rtp_llm.multimodal.mm_work_item import (
+    _add_semantic_identity,
     _native_vision_segments,
 )
 from rtp_llm.multimodal.multimodal_mixin_register import get_model_multimodal_mixin_cls
@@ -76,6 +76,33 @@ class Glm54VitTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "output width"):
             self.configure(output_width=10)
 
+    def test_still_image_inspection_keeps_original_bytes_and_model_tensors(self):
+        import base64
+        import io
+
+        from PIL import Image
+
+        from rtp_llm.config.py_config_modules import VitConfig
+        from rtp_llm.ops import MMPreprocessConfig, MultimodalInput
+        from rtp_llm.utils.base_model_datatypes import MMUrlType
+
+        source = io.BytesIO()
+        Image.new("RGB", (24, 16), (17, 37, 191)).save(source, format="PNG")
+        raw = source.getvalue()
+        uri = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+        media = MultimodalInput(
+            uri, MMUrlType.IMAGE, torch.empty(0), MMPreprocessConfig()
+        )
+        encoder = Glm54ImageEmbedding(self.configure().mm_related_params)
+        params = encoder.get_preprocess_params()
+        plain = encoder.preprocess_input([media], VitConfig(), **params)
+        inspected = encoder.preprocess_input(
+            [media], VitConfig(), capture_inspection_sources=True, **params
+        )
+        self.assertEqual(inspected.inspection_sources, [raw])
+        torch.testing.assert_close(inspected.data[0], plain[0], rtol=0, atol=0)
+        torch.testing.assert_close(inspected.data[1], plain[1], rtol=0, atol=0)
+
     def test_image_embedding_matches_native_layout(self):
         config = self.configure()
         encoder = Glm54ImageEmbedding(config.mm_related_params)
@@ -127,20 +154,18 @@ class Glm54VitTest(unittest.TestCase):
         torch.testing.assert_close(coords[0], coords[1])
 
         hashes = [torch.zeros(6, dtype=torch.int32)] * 2
-        actual = _add_semantic_hash_identity(
-            (features, coords, extra), features, hashes
-        )
+        actual = _add_semantic_identity((features, coords, extra), features, hashes)
         _, altered_coords, _ = encoder._format_embeddings(
             output, (None, torch.tensor([[2, 6, 4]]), [1.0, 2.0])
         )
-        alternate = _add_semantic_hash_identity(
+        alternate = _add_semantic_identity(
             (features, altered_coords, extra), features, hashes
         )
         self.assertFalse(torch.equal(actual[0], alternate[0]))
         _, _, altered_extra = encoder._format_embeddings(
             output, (None, torch.tensor([[2, 4, 6]]), [1.0, 3.0])
         )
-        alternate = _add_semantic_hash_identity(
+        alternate = _add_semantic_identity(
             (features, coords, altered_extra), features, hashes
         )
         self.assertFalse(torch.equal(actual[0], alternate[0]))

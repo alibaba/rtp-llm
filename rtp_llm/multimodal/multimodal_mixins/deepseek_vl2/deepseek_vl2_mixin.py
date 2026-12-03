@@ -129,6 +129,7 @@ class DeepSeekVLV2ImageEmbedding(ImageEmbeddingInterface):
         data = get_bytes_io_from_url(
             mm_input.url,
             vit_config.download_headers,
+            media=mm_input,
             max_file_size_kb=vit_config.mm_image_max_file_size_kb,
         )
         image = Image.open(data).convert("RGB")

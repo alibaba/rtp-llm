@@ -242,7 +242,7 @@ class Glm54MockVitTest(unittest.TestCase):
                 with (
                     patch(
                         "rtp_llm.multimodal.media_network.import_module",
-                        side_effect=[ssrf, object()],
+                        side_effect=[ssrf, Mock()],
                     ),
                     patch(
                         "rtp_llm.cpp.media_network._media_network", native, create=True
@@ -350,7 +350,9 @@ class Glm54MockVitTest(unittest.TestCase):
                 Glm54MockImageEmbedding.preprocess_input(
                     [image], config, None, None, processor_config
                 )
-        download.assert_called_once_with(url, config.download_headers, 3)
+        download.assert_called_once_with(
+            url, config.download_headers, 3, media=image, deadline=None
+        )
 
     def test_renderer_preserves_image_order_and_preprocess_options(self):
         first_url = "https://example.test/first.png"

@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from uuid import uuid4
 
+from rtp_llm.config.glm54_image import image_detail_max_pixels
 from rtp_llm.openai.api_datatype import ContentPart, ContentPartTypeEnum
 from rtp_llm.openai.renderer_factory_register import register_renderer
 from rtp_llm.openai.renderers.chatglm47_renderer import ChatGlm54TextRenderer
@@ -69,6 +70,10 @@ class Glm54NativeRenderer(ChatGlm54TextRenderer):
                     if part.preprocess_config is not None
                     else MMPreprocessConfig()
                 )
+                if kind == "image":
+                    limit = image_detail_max_pixels(media.detail)
+                    if limit > 0 and config.max_pixels <= 0:
+                        config.max_pixels = limit
                 pending[marker] = (kind, media.url, config)
                 rewritten.append(
                     ContentPart(type=ContentPartTypeEnum.text, text=marker)

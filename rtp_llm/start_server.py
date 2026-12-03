@@ -17,6 +17,8 @@ CUR_PATH = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(os.path.join(str(CUR_PATH), ".."))
 
 from rtp_llm.config.log_config import setup_logging
+from rtp_llm.config.mm_download_domains import blocked_download_domains
+from rtp_llm.config.oss_download import export_oss_internal_region_allowlist
 from rtp_llm.config.py_config_modules import PyEnvConfigs, resolve_engine_restart_limit
 from rtp_llm.config.server_config_setup import (
     load_gpu_nic_affinity,
@@ -427,6 +429,8 @@ def _start_vit_server_impl(
         started_processes: successfully started children for failure cleanup
         service_draining: shared draining Event forwarded to each VIT child
     """
+    from rtp_llm.multimodal.greennet_hook import get_greennet_provider
+    from rtp_llm.multimodal.multimodal_util import url_data_cache_
     from rtp_llm.multimodal.vit_proxy_start_server import vit_proxy_start_server
     from rtp_llm.multimodal.vit_start_server import vit_start_server
     from rtp_llm.server.vit_proxy_server import resolve_min_healthy_workers
@@ -497,6 +501,10 @@ def _start_vit_server_impl(
                     f"max={max_rdma_port}"
                 )
 
+        url_cache_handle = url_data_cache_.share(
+            py_env_configs.vit_config.url_cache_item_num
+        )
+        verdict_cache_handle = get_greennet_provider().share_verdict_cache()
         for i in range(vit_server_count):
             internal_grpc_port = base_grpc_port + i * 2 + 1
             internal_http_port = base_grpc_port + i * 2 + 2
@@ -519,7 +527,11 @@ def _start_vit_server_impl(
                     True,  # is_proxy_mode (proxy 模式下的 worker 进程)
                     worker_rdma_port,
                 ),
-                kwargs={"service_draining": service_draining},
+                kwargs={
+                    "url_cache_handle": url_cache_handle,
+                    "verdict_cache_handle": verdict_cache_handle,
+                    "service_draining": service_draining,
+                },
                 name=f"vit_worker_{i}",
             )
             start_vit_process(process)
@@ -897,6 +909,10 @@ def main():
 
 def start_server(py_env_configs: PyEnvConfigs):
     logging.info(f"[PROCESS_START]Start server")
+    blocked_download_domains()  # Validate the inherited policy before spawning workers.
+    export_oss_internal_region_allowlist(
+        py_env_configs.vit_config.oss_internal_region_allowlist
+    )
     configure_warmup(
         py_env_configs.runtime_config.warm_up,
         py_env_configs.runtime_config.model_warm_up,
@@ -1078,7 +1094,6 @@ async def _get_startup_real_warmup_input_lens(
     return _get_startup_real_warmup_token_lens(limit)
 
 
-
 def _get_startup_real_warmup_grpc_addresses(py_env_configs: PyEnvConfigs):
     from rtp_llm.distribute.distributed_server import get_dp_rpc_addresses
 
@@ -1182,7 +1197,9 @@ def _run_startup_real_warmup_async(coroutine):
     return loop.run_until_complete(coroutine)
 
 
-async def _run_startup_real_warmup_grpc(py_env_configs: PyEnvConfigs, max_len: int | None = None):
+async def _run_startup_real_warmup_grpc(
+    py_env_configs: PyEnvConfigs, max_len: int | None = None
+):
     import torch
 
     from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
@@ -1222,7 +1239,9 @@ async def _run_startup_real_warmup_grpc(py_env_configs: PyEnvConfigs, max_len: i
             client_config=client_config,
         )
         try:
-            cache_status = await cache_client.get_cache_status({"need_cache_keys": False})
+            cache_status = await cache_client.get_cache_status(
+                {"need_cache_keys": False}
+            )
         finally:
             await cache_client.close()
         kv_config = py_env_configs.kv_cache_config
@@ -1259,13 +1278,13 @@ async def _run_startup_real_warmup_grpc(py_env_configs: PyEnvConfigs, max_len: i
         )
         try:
             if max_len is None:
-                token_lens = await _get_startup_real_warmup_input_lens(client, addr, timeout_s)
+                token_lens = await _get_startup_real_warmup_input_lens(
+                    client, addr, timeout_s
+                )
             worker_warmed_up = False
             for request_token_len in token_lens:
                 total_requests += 1
-                request_id = _new_startup_real_warmup_request_id(
-                    total_requests - 1
-                )
+                request_id = _new_startup_real_warmup_request_id(total_requests - 1)
                 generate_config = GenerateConfig(
                     max_new_tokens=max_new_tokens,
                     top_k=1,
@@ -1314,7 +1333,8 @@ async def _run_startup_real_warmup_grpc(py_env_configs: PyEnvConfigs, max_len: i
                     if (
                         max_len is not None
                         or chunk_count
-                        or exc.exception_type not in (
+                        or exc.exception_type
+                        not in (
                             ExceptionType.EXCEEDS_KV_CACHE_MAX_LEN,
                             ExceptionType.LONG_PROMPT_ERROR,
                         )
@@ -1325,7 +1345,9 @@ async def _run_startup_real_warmup_grpc(py_env_configs: PyEnvConfigs, max_len: i
                         raise
                     logging.warning(
                         "Skipping GLM5 warmup length %d on %s: %s",
-                        request_token_len, addr, exc,
+                        request_token_len,
+                        addr,
+                        exc,
                     )
                     continue
                 worker_warmed_up = True
@@ -1383,7 +1405,11 @@ def _maybe_run_startup_real_warmup(py_env_configs: PyEnvConfigs, max_seq_len) ->
         _run_startup_real_warmup_async(
             _run_startup_real_warmup_grpc(
                 py_env_configs,
-                None if py_env_configs.model_args.model_type == "glm_5" else int(max_seq_len),
+                (
+                    None
+                    if py_env_configs.model_args.model_type == "glm_5"
+                    else int(max_seq_len)
+                ),
             )
         )
         return True

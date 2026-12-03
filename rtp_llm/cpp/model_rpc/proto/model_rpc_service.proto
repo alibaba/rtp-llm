@@ -204,6 +204,20 @@ message MultimodalInputsPB {
     V41RequestInputsPB v41_inputs = 5;
     // Remaining request budget for typed prepared images (no URL configs).
     int64 timeout_ms = 4;
+    // Request-level download region parsed by the sender from the
+    // gateway-injected x_dashscope_inner_workspace_meta header. One value
+    // applies to every multimodal_inputs entry of this request.
+    string region = 6;
+    // Request-scoped content-inspection override parsed by the sender from
+    // x-dashscope-datainspection. Unset follows the process configuration;
+    // false forces inspection off; true still requires the provider enabled.
+    google.protobuf.BoolValue input_inspection_enabled = 7;
+    // Issued by the selected ViT during hash routing.
+    string inspection_ticket = 8;
+    // The frontend obtained clearance for these exact keys on the routed ViT.
+    bool frontend_inspection_verified = 9;
+    // Gateway inspection headers and the gateway model name (key "model").
+    map<string, string> inspection_headers = 10;
 }
 
 enum TensorDataTypePB {
@@ -257,6 +271,8 @@ message MultimodalOutputPB {
     repeated MMRdmaSlotPB output_rdma_slots = 5;
     // Compact CPU row hashes stay inline for either transport.
     TensorPB multimodal_feature_hash = 7;
+    // A negotiated offer must be claimed before posting any NIC READ.
+    bool rdma_claim_required = 8;
 }
 
 message ReleaseLeasePB {
@@ -284,6 +300,7 @@ message MultimodalPositionGridPB {
 }
 
 message MultimodalTokenSpanPB {
+    repeated sint32 row_hashes = 4 [packed = true];
     int32 offset = 1;
     int32 length = 2;
     MultimodalPositionGridPB position_grid = 3;
@@ -331,6 +348,8 @@ message GenerateInputPB {
     V41RequestInputsPB v41_inputs = 12;
     // Master has already admitted this request to the selected Prefill.
     bool enqueued_by_master = 13;
+    // Per-request metadata accompanying the legacy repeated media field.
+    MultimodalInputsPB multimodal_request = 14;
 }
 
 message AuxInfoPB {
@@ -477,6 +496,7 @@ enum ErrorCodePB {
     MM_EMPTY_ENGINE_ERROR = 904;
     MM_NOT_SUPPORTED_ERROR = 905;
     MM_DOWNLOAD_FAILED = 906;
+    MM_IMAGE_PIXEL_LIMIT_EXCEEDED = 910;
     OUT_OF_VOCAB_RANGE = 8101;
     OUTPUT_QUEUE_FULL = 8102;
     OUTPUT_QUEUE_IS_EMPTY = 8103;
@@ -537,6 +557,7 @@ message CacheStatusPB {
     int64 version = 4;
     map<int64, bool> cache_keys = 5;
     MultimodalCacheStatusPB multimodal_cache = 6;
+    repeated sfixed64 cache_key_list = 7 [packed = true];
 }
 
 message MultimodalCacheStatusPB {
@@ -730,6 +751,8 @@ message WorkerStatusPB {
     // Prompt tokens for a cold, single-request startup warmup generating one token.
     // Only populated when include_warmup_input_limit is requested.
     int32 max_warmup_input_tokens = 28;
+    // In-flight media on a ViT worker; absent when no valid sample is available.
+    google.protobuf.Int64Value mm_inflight_inputs = 29;
 }
 
 message EmbeddingInputPB {
@@ -1380,10 +1403,19 @@ service RpcService {
 // because VIT proxy and LLM backend are always deployed together in this service.
 // Frontend routing metadata only. Omit inputs for a cache-only probe; supplying
 // inputs computes missing hashes and waits for any enabled safety inspection.
+message GreenNetQueryPB {
+    string inspection_ticket = 1;
+    int64 request_id = 2;
+}
+
 message MultimodalHashRequestPB {
     repeated string keys = 1;
     MultimodalInputsPB inputs = 2;
     int64 timeout_ms = 3;
+    bool defer_inspection = 4;
+    google.protobuf.BoolValue input_inspection_enabled = 5;
+    int64 request_id = 6;
+    map<string, string> inspection_headers = 7;
 }
 
 message MultimodalHashSegmentPB {
@@ -1410,6 +1442,9 @@ message MultimodalHashResponsePB {
     string worker_instance = 1;
     reserved 2;
     repeated MultimodalHashEntryPB entries = 3;
+    string inspection_ticket = 4;
+    // The serving ViT determined that this request needs no input inspection.
+    bool input_inspection_disabled = 5;
 }
 
 service MultimodalRpcService {
@@ -1417,8 +1452,10 @@ service MultimodalRpcService {
     rpc GetCacheStatus(CacheVersionPB) returns (CacheStatusPB);
     rpc RemoteMultimodalEmbedding(MultimodalInputsPB) returns (MultimodalOutputPB);
     // Best-effort release after the LLM finishes reading remote slots.
+    rpc ClaimRdmaLease(ReleaseLeasePB) returns (EmptyPB);
     rpc ReleaseRdmaLease(ReleaseLeasePB) returns (EmptyPB);
     rpc GetMultimodalHashes(MultimodalHashRequestPB) returns (MultimodalHashResponsePB);
     rpc AsyncSubmitEmbedding(MultimodalInputsPB) returns (EmptyPB);
+    rpc GetGreenNetVerdict(GreenNetQueryPB) returns (EmptyPB);
     rpc WaitGreenNetVerdict(MultimodalInputsPB) returns (EmptyPB);
 }

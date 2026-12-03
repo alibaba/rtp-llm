@@ -18,8 +18,9 @@ class Glm54NativeRendererTest(unittest.TestCase):
         return renderer
 
     def test_native_tool_json_matches_tokenizer_template(self):
-        from rtp_llm.openai.renderers.chatglm47_renderer import ChatGlm54TextRenderer
         from transformers.utils.chat_template_utils import _compile_jinja_template
+
+        from rtp_llm.openai.renderers.chatglm47_renderer import ChatGlm54TextRenderer
 
         template = (
             "{% for t in tools %}{% for k,v in t.function.items() %}"
@@ -151,6 +152,33 @@ class Glm54NativeRendererTest(unittest.TestCase):
             }
         )
 
+    def test_detail_respects_explicit_resolution_in_both_apis(self):
+        from rtp_llm.dash_sc.codec import DashScParameterError, _extract_per_part_config
+
+        for detail, explicit, expected in (
+            ("low", None, 512 * 512),
+            ("low", 65536, 65536),
+            ("high", None, -1),
+            ("auto", None, -1),
+        ):
+            with self.subTest(detail=detail, explicit=explicit):
+                raw = self.request().model_dump()
+                image = raw["messages"][0]["content"][1]
+                image["image_url"]["detail"] = detail
+                if explicit:
+                    image["preprocess_config"] = {"max_pixels": explicit}
+                rendered = self.renderer().render_chat(
+                    ChatCompletionRequest.model_validate(raw)
+                )
+                self.assertEqual(
+                    rendered.multimodal_inputs[0].mm_preprocess_config.max_pixels,
+                    expected,
+                )
+                config = _extract_per_part_config(image, MMUrlType.IMAGE, "glm_5")
+                self.assertEqual(config.get("max_pixels", -1), expected)
+        with self.assertRaises(DashScParameterError):
+            _extract_per_part_config({"detail": "unknown"}, MMUrlType.IMAGE, "glm_5")
+
     def test_mixed_media_rendering_keeps_order_and_request(self):
         request = self.request()
         before = request.model_dump()
@@ -167,7 +195,7 @@ class Glm54NativeRendererTest(unittest.TestCase):
         self.assertEqual(request.model_dump(), before)
 
     def test_endpoint_rejects_partial_media_before_mutating_messages(self):
-        from rtp_llm.openai.openai_endpoint import OpenaiEndpoint, FtRuntimeException
+        from rtp_llm.openai.openai_endpoint import FtRuntimeException, OpenaiEndpoint
 
         endpoint = object.__new__(OpenaiEndpoint)
         endpoint._glm_loop_checkpoint = True
@@ -181,7 +209,7 @@ class Glm54NativeRendererTest(unittest.TestCase):
         self.assertEqual(request.model_dump(), before)
 
     def test_endpoint_rejects_custom_template_without_dropping_media(self):
-        from rtp_llm.openai.openai_endpoint import OpenaiEndpoint, FtRuntimeException
+        from rtp_llm.openai.openai_endpoint import FtRuntimeException, OpenaiEndpoint
 
         endpoint = object.__new__(OpenaiEndpoint)
         endpoint._glm_loop_checkpoint = True

@@ -1,5 +1,7 @@
 #include "rtp_llm/cpp/multimodal_processor/FeatureHashOp.h"
 #include "rtp_llm/cpp/multimodal_processor/FeatureHash.h"
+#include <cstring>
+#include <limits>
 
 #if USING_CUDA
 #include <cstring>
@@ -29,7 +31,7 @@ torch::Tensor getMultimodalFeatureHash(const torch::Tensor& embedding) {
         // ATen allocates pinned storage for this nonblocking D2H copy; host
         // consumers still need the stream completion below before reading it.
         auto hashes = gpu_hashes.to(torch::kCPU, /*non_blocking=*/true);
-        error = cudaStreamSynchronize(stream);
+        error       = cudaStreamSynchronize(stream);
         TORCH_CHECK(error == cudaSuccess, "failed to hash multimodal features on GPU: ", cudaGetErrorString(error));
         return hashes;
     }
@@ -69,7 +71,8 @@ std::vector<torch::Tensor> getMultimodalFeatureHashes(const std::vector<torch::T
         std::vector<torch::Tensor> inputs;
         inputs.reserve(embeddings.size());
         for (const auto& embedding : embeddings) {
-            TORCH_CHECK(embedding.size(0) <= std::numeric_limits<int>::max(), "multimodal feature tensor has too many rows");
+            TORCH_CHECK(embedding.size(0) <= std::numeric_limits<int>::max(),
+                        "multimodal feature tensor has too many rows");
             inputs.push_back(embedding.contiguous());
         }
         torch::Tensor staging;
@@ -78,11 +81,10 @@ std::vector<torch::Tensor> getMultimodalFeatureHashes(const std::vector<torch::T
             for (const auto& input : inputs) {
                 const auto rows      = input.size(0);
                 const auto row_bytes = input.numel() / rows * input.element_size();
-                const auto error = invokeFeatureHash(
+                const auto error     = invokeFeatureHash(
                     input.data_ptr(), rows, row_bytes, hashes.data_ptr<int32_t>() + offset, producer.stream());
-                TORCH_CHECK(error == cudaSuccess,
-                            "failed to hash multimodal features on GPU: ",
-                            cudaGetErrorString(error));
+                TORCH_CHECK(
+                    error == cudaSuccess, "failed to hash multimodal features on GPU: ", cudaGetErrorString(error));
                 offset += rows;
             }
             staging = copyCudaTensorToPinnedHost(hashes, producer);
@@ -95,8 +97,8 @@ std::vector<torch::Tensor> getMultimodalFeatureHashes(const std::vector<torch::T
 
         offset = 0;
         for (const auto& input : inputs) {
-            const auto rows = input.size(0);
-            auto output = torch::empty({rows}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU));
+            const auto rows   = input.size(0);
+            auto       output = torch::empty({rows}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU));
             // Independent storage avoids retaining the staging allocation or
             // the other images' hashes in a single cache entry.
             std::memcpy(output.data_ptr<int32_t>(), staging.data_ptr<int32_t>() + offset, rows * sizeof(int32_t));

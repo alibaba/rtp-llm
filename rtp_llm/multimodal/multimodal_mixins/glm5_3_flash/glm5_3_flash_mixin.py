@@ -14,9 +14,11 @@ except ModuleNotFoundError:
     VideoReader = None
     cpu = None
 
+from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.config.py_config_modules import VitConfig
 from rtp_llm.multimodal.media_network import read_media_source, uses_url_loader
 from rtp_llm.multimodal.mm_error_messages import MMErr, raise_mm
+from rtp_llm.multimodal.mm_preprocess_result import MMPreprocessResult
 from rtp_llm.multimodal.multimodal_mixin_register import register_multimodal_mixin
 from rtp_llm.multimodal.multimodal_mixins.base_multimodal_mixin import (
     BaseMultiModalMixin,
@@ -538,6 +540,8 @@ class Glm53FlashImageEmbedding(MultiModalEmbeddingInterface):
         video_processor,
         processor_config,
         use_checkpoint_processor_options=False,
+        capture_inspection_sources=False,
+        deadline=None,
     ):
         if len(mm_inputs) != 1:
             raise ValueError("GLM-5.3-Flash preprocessing expects one multimodal input")
@@ -589,7 +593,11 @@ class Glm53FlashImageEmbedding(MultiModalEmbeddingInterface):
             else vit_config.mm_image_max_file_size_kb
         )
         data = read_media_source(
-            mm_input.url, vit_config.download_headers, max_file_size_kb
+            mm_input.url,
+            vit_config.download_headers,
+            max_file_size_kb,
+            media=mm_input,
+            deadline=deadline,
         )
         if mm_input.mm_type == MMUrlType.VIDEO:
             if VideoReader is None:
@@ -687,7 +695,11 @@ class Glm53FlashImageEmbedding(MultiModalEmbeddingInterface):
 
         try:
             image = Image.open(data).convert("RGB")
-        except (OSError, ValueError, Image.DecompressionBombError):
+        except Image.DecompressionBombError as error:
+            raise FtRuntimeException(
+                ExceptionType.MM_IMAGE_PIXEL_LIMIT_EXCEEDED, str(error)
+            ) from error
+        except (OSError, ValueError):
             # Malformed tool-generated images are request errors. Reporting a
             # Pillow decode failure as 903 makes clients retry the same bytes.
             raise_mm(MMErr.IMG_OPEN)
@@ -706,7 +718,10 @@ class Glm53FlashImageEmbedding(MultiModalEmbeddingInterface):
             resize_mode=resize_mode,
         )
         result = processor(images=image, return_tensors="pt", do_resize=False)
-        return result["pixel_values"], result["image_grid_thw"]
+        tensors = result["pixel_values"], result["image_grid_thw"]
+        if capture_inspection_sources:
+            return MMPreprocessResult(tensors, [data.getvalue()])
+        return tensors
 
     def get_preprocess_params(self):
         return {

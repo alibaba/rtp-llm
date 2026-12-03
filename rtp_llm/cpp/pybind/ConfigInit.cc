@@ -1,4 +1,15 @@
 #define PYBIND11_DETAILED_ERROR_MESSAGES
+#include <cerrno>
+#include <cmath>
+#include <cstring>
+#include <fcntl.h>
+#include <limits>
+#include <system_error>
+#include <unistd.h>
+#include <ATen/MapAllocator.h>
+#include <ATen/StorageUtils.h>
+#include <ATen/ops/empty.h>
+#include <c10/util/ScopeExit.h>
 #include "rtp_llm/cpp/multimodal_processor/MultimodalInputClass.h"
 #include "rtp_llm/cpp/multimodal_processor/MultimodalTokenUtils.h"
 #include "rtp_llm/cpp/pybind/common/blockUtil.h"
@@ -33,34 +44,59 @@
 namespace py = pybind11;
 using namespace rtp_llm;
 
-#if defined(__linux__)
+// Match PyTorch's shared-fd storage ownership while allowing other Python
+// threads to run if mmap waits on the GPU driver's memory migration.
 static at::Storage mapPreprocessStorage(int borrowed_fd, size_t nbytes) {
-    TORCH_CHECK(nbytes > 0 && nbytes <= static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()),
-                "invalid preprocess storage size");
     const int fd = fcntl(borrowed_fd, F_DUPFD_CLOEXEC, 0);
     if (fd < 0) {
         throw std::system_error(errno, std::generic_category(), "dup preprocess storage fd");
     }
-    auto close_fd = c10::make_scope_exit([fd] { close(fd); });
-    // Torch shares fixed-size files. Keep MapAllocator off its file-growth path.
-    struct stat file_info{};
-    if (fstat(fd, &file_info) != 0) {
-        throw std::system_error(errno, std::generic_category(), "stat preprocess storage fd");
-    }
-    TORCH_CHECK(file_info.st_size >= 0 && nbytes <= static_cast<std::uintmax_t>(file_info.st_size),
-                "preprocess storage exceeds shared file size");
+    auto          close_fd = c10::make_scope_exit([fd] { close(fd); });
     constexpr int flags = at::ALLOCATOR_MAPPED_SHAREDMEM | at::ALLOCATOR_MAPPED_NOCREATE | at::ALLOCATOR_MAPPED_KEEPFD
                           | at::ALLOCATOR_MAPPED_FROMFD;
     auto data = at::MapAllocator::makeDataPtr(at::WITH_FD, "", fd, flags, nbytes, nullptr);
-    close_fd.release();
+    close_fd.release();  // MapAllocator now owns the duplicate.
     return at::Storage(at::Storage::use_byte_size_t(), nbytes, std::move(data));
 }
-#endif
+
+// The ordinary Torch reducers preserve each view's dtype and offset and send
+// the single shared storage once per pickled result.
+static std::vector<at::Tensor> packPreprocessCpuTensors(const std::vector<at::Tensor>& tensors) {
+    constexpr size_t alignment = 64;
+    constexpr auto   max_bytes = static_cast<size_t>(std::numeric_limits<int64_t>::max());
+    TORCH_CHECK(!tensors.empty(), "preprocess tensor group is empty");
+    std::vector<size_t> offsets;
+    offsets.reserve(tensors.size());
+    size_t total_bytes = 0;
+    for (const auto& tensor : tensors) {
+        TORCH_CHECK(tensor.defined() && tensor.device().is_cpu() && tensor.layout() == at::kStrided
+                        && tensor.is_contiguous() && !tensor.requires_grad() && !tensor.is_conj() && !tensor.is_neg()
+                        && !tensor.is_quantized() && tensor.numel() > 0,
+                    "preprocess tensor group requires nonempty contiguous CPU tensors");
+        TORCH_CHECK(total_bytes <= max_bytes - (alignment - 1), "preprocess tensor group is too large");
+        total_bytes = (total_bytes + alignment - 1) & ~(alignment - 1);
+        TORCH_CHECK(tensor.nbytes() <= max_bytes - total_bytes, "preprocess tensor group is too large");
+        offsets.push_back(total_bytes);
+        total_bytes += tensor.nbytes();
+    }
+
+    at::Storage             storage(at::new_shm_fd_storage(total_bytes));
+    auto*                   destination = static_cast<char*>(storage.mutable_data());
+    std::vector<at::Tensor> views;
+    views.reserve(tensors.size());
+    for (size_t index = 0; index < tensors.size(); ++index) {
+        const auto& tensor = tensors[index];
+        const auto  offset = offsets[index];
+        std::memcpy(destination + offset, tensor.const_data_ptr(), tensor.nbytes());
+        views.push_back(at::empty({0}, tensor.options())
+                            .set_(storage, offset / tensor.element_size(), tensor.sizes(), tensor.strides()));
+    }
+    return views;
+}
 
 void registerMultimodal(py::module& m) {
-#if defined(__linux__)
     m.def("map_preprocess_storage", &mapPreprocessStorage, py::call_guard<py::gil_scoped_release>());
-#endif
+    m.def("pack_preprocess_cpu_tensors", &packPreprocessCpuTensors, py::call_guard<py::gil_scoped_release>());
     m.def("get_multimodal_token_spans",
           &getMultimodalTokenSpans,
           py::arg("token_ids"),
@@ -77,6 +113,7 @@ void registerMultimodal(py::module& m) {
         .def_readwrite("tensor", &MultimodalInput::tensor)
         .def_readwrite("mm_preprocess_config", &MultimodalInput::mm_preprocess_config)
         .def("to_string", &MultimodalInput::to_string)
+        .def("has_url", &MultimodalInput::has_url)
         .def("cache_key", &MultimodalInput::cache_key)
         .def(pybind11::pickle(
             [](const MultimodalInput& m) {  // __getstate__
@@ -120,6 +157,7 @@ void registerMultimodal(py::module& m) {
         .def_readwrite("mm_timeout_ms", &MMPreprocessConfig::mm_timeout_ms)
         .def_readwrite("max_long_side_pixel", &MMPreprocessConfig::max_long_side_pixel)
         .def("to_string", &MMPreprocessConfig::to_string)
+        .def("shared_image_cache_key", &MMPreprocessConfig::shared_image_cache_key)
         .def(pybind11::pickle(
             [](const MMPreprocessConfig& m) {  // __getstate__
                 return py::make_tuple(m.width,
@@ -2174,6 +2212,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("is_multimodal", &MMModelConfig::is_multimodal)
         .def_readwrite("mm_sep_tokens", &MMModelConfig::mm_sep_tokens)
         .def_readwrite("include_sep_tokens", &MMModelConfig::include_sep_tokens)
+        .def_readwrite("semantic_mm_token_id", &MMModelConfig::semantic_mm_token_id)
         .def_readwrite("mm_position_ids_style", &MMModelConfig::mm_position_ids_style);
 
     py::class_<CacheReusePolicyDesc>(m, "CacheReusePolicyDesc")

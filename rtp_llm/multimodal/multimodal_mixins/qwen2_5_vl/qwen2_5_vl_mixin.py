@@ -3,6 +3,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from rtp_llm.config.py_config_modules import VitConfig
 from rtp_llm.metrics.kmonitor_metric_reporter import GaugeMetrics
+from rtp_llm.multimodal.media_network import uses_url_loader
 from rtp_llm.multimodal.multimodal_mixins.base_multimodal_mixin import (
     BaseMultiModalDeployWeightInfo,
     VitParameters,
@@ -190,6 +191,7 @@ class Qwen2_5_VLImageEmbedding(Qwen2_VLImageEmbedding):
         return video
 
     @staticmethod
+    @uses_url_loader
     def preprocess_input(
         mm_inputs: List[MultimodalInput],
         vit_config: VitConfig,
@@ -206,6 +208,7 @@ class Qwen2_5_VLImageEmbedding(Qwen2_VLImageEmbedding):
                 data = get_bytes_io_from_url(
                     mm_input.url,
                     vit_config.download_headers,
+                    media=mm_input,
                     max_file_size_kb=vit_config.mm_image_max_file_size_kb,
                 )
             data = Qwen2_VLImageEmbedding.load_image(
@@ -224,6 +227,7 @@ class Qwen2_5_VLImageEmbedding(Qwen2_VLImageEmbedding):
                 data = get_bytes_io_from_url(
                     mm_input.url,
                     vit_config.download_headers,
+                    media=mm_input,
                     max_file_size_kb=vit_config.mm_video_max_file_size_kb,
                 )
             data = Qwen2_5_VLImageEmbedding.load_video(

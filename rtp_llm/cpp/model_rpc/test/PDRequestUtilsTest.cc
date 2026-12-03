@@ -8,6 +8,7 @@
 
 #include "rtp_llm/cpp/model_rpc/PDRequestUtils.h"
 #include "rtp_llm/cpp/model_rpc/QueryConverter.h"
+#include "rtp_llm/cpp/multimodal_processor/RemoteMultimodalProcessor.h"
 
 namespace rtp_llm {
 namespace {
@@ -30,19 +31,23 @@ GenerateInputPB makeRequest() {
 
 class TestMultimodalProcessor: public MultimodalProcessor {
 public:
-    TestMultimodalProcessor(): MultimodalProcessor(py::object{}, MMModelConfig{true, {{1}}, false}, 100) {}
+    explicit TestMultimodalProcessor(const MMModelConfig& config = MMModelConfig{true, {{1}}, false}):
+        MultimodalProcessor(py::object{}, config, 100) {}
 
-    int  calls            = 0;
-    int  embedding_length = 3;
-    bool fail             = false;
+    int                      calls              = 0;
+    int                      embedding_length   = 3;
+    bool                     fail               = false;
     int                      failures_remaining = 0;
     ErrorCode                failure_code       = ErrorCode::MM_PROCESS_ERROR;
     std::function<void(int)> on_call;
-    grpc::ServerContext* seen_context = nullptr;
+    grpc::ServerContext*     seen_context = nullptr;
 
 private:
-    ErrorResult<MultimodalOutput>
-    MultimodalEmbedding(const std::vector<MultimodalInput>&, std::string, int64_t, grpc::ServerContext* context) override {
+    ErrorResult<MultimodalOutput> MultimodalEmbedding(const std::vector<MultimodalInput>&,
+                                                      const std::string&,
+                                                      int64_t,
+                                                      grpc::ServerContext* context,
+                                                      std::optional<bool>) override {
         ++calls;
         seen_context = context;
         if (on_call)
@@ -66,31 +71,230 @@ GenerateInputPB makeMMRequest() {
     return request;
 }
 
+MMModelConfig imageModelConfig(bool semantic) {
+    MMModelConfig config{true, {{1}}, false};
+    config.semantic_mm_token_id = semantic ? 99 : -1;
+    return config;
+}
+
+class RecordingPrefillProcessor: public TestMultimodalProcessor {
+public:
+    explicit RecordingPrefillProcessor(bool semantic = false): TestMultimodalProcessor(imageModelConfig(semantic)) {}
+    std::vector<std::string> fetched;
+    bool                     change_hash = false;
+    bool                     with_grids  = false;
+
+    ErrorResult<MultimodalOutput> MultimodalEmbeddingFromRpc(
+        const MultimodalInputsPB& request, const std::string&, int64_t, grpc::ServerContext*, DeferredMMRpc*) override {
+        EXPECT_EQ(request.inspection_ticket(), "receipt");
+        EXPECT_EQ(request.region(), "test-region");
+        EXPECT_EQ(request.inspection_headers().at("model"), "gateway-model");
+        EXPECT_EQ(request.timeout_ms(), 5000);
+        MultimodalOutput result;
+        result.mm_feature_hashes.emplace();
+        if (with_grids)
+            result.mm_position_ids.emplace();
+        for (const auto& image : request.multimodal_inputs()) {
+            fetched.push_back(image.multimodal_url());
+            auto hash = (image.multimodal_url() == "a" ? 11 : 22) + int(change_hash);
+            result.mm_features.push_back(torch::full({2, 2}, hash, torch::kFloat));
+            if (with_grids) {
+                const auto grid =
+                    image.multimodal_url() == "a" ? MultimodalPositionGrid{1, 2} : MultimodalPositionGrid{2, 1};
+                result.mm_position_ids->push_back(grid.positionIds(2));
+            }
+            result.mm_feature_hashes->push_back(torch::full({2}, hash, torch::kInt32));
+        }
+        return result;
+    }
+};
+
+std::shared_ptr<GenerateInput> twoImages(bool semantic = false) {
+    auto request = makeRequest();
+    request.clear_token_ids();
+    for (int id : {10, 11, 11, 10, 22, 22, 10})
+        request.add_token_ids(semantic && id != 10 ? 99 : id);
+    auto* header = request.mutable_multimodal_request();
+    header->set_inspection_ticket("receipt");
+    header->set_region("test-region");
+    (*header->mutable_inspection_headers())["model"] = "gateway-model";
+    header->set_timeout_ms(5000);
+    for (int offset : {1, 4}) {
+        auto* item = request.add_multimodal_inputs();
+        item->set_multimodal_type(1);
+        item->set_multimodal_url(offset == 1 ? "a" : "b");
+        auto* span = request.mutable_multimodal_token_layout()->add_spans();
+        span->set_offset(offset);
+        span->set_length(2);
+        if (semantic) {
+            span->add_row_hashes(offset == 1 ? 11 : 22);
+            span->add_row_hashes(offset == 1 ? 11 : 22);
+        }
+    }
+    auto input                 = QueryConverter::transQuery(&request);
+    input->request_deadline_ms = currentTimeMs() + 30000;
+    return input;
+}
+
 }  // namespace
+
+TEST(PDRequestUtilsTest, ForwardsInspectionHeadersToRemoteVit) {
+    class Vit final: public MultimodalRpcService::Service {
+    public:
+        grpc::Status RemoteMultimodalEmbedding(grpc::ServerContext*,
+                                               const MultimodalInputsPB* request,
+                                               MultimodalOutputPB*) override {
+            seen = *request;
+            return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "end of transport test");
+        }
+        MultimodalInputsPB seen;
+    } vit;
+    grpc::ServerBuilder builder;
+    int                 port = 0;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&vit);
+    auto endpoint = builder.BuildAndStart();
+    ASSERT_NE(endpoint, nullptr);
+
+    auto  request                                   = makeMMRequest();
+    auto* media                                     = request.mutable_multimodal_request();
+    (*media->mutable_inspection_headers())["model"] = "gateway-model";
+    (*media->mutable_inspection_headers())["x-dashscope-inner-gateway-datainspection"] = R"({"input":"high"})";
+    media->mutable_input_inspection_enabled()->set_value(true);
+    auto input = QueryConverter::transQuery(&request);
+    input->generate_config->role_addrs.emplace_back(RoleType::VIT, "127.0.0.1", 0, port);
+    RemoteMultimodalProcessor processor(MMModelConfig{true, {{1}}, false}, 100);
+    auto                      status = preprocessForPD(input, &processor, false, RoleType::PREFILL, nullptr, {});
+    EXPECT_FALSE(status.ok());
+    endpoint->Shutdown();
+    endpoint->Wait();
+    ASSERT_EQ(vit.seen.inspection_headers_size(), media->inspection_headers_size());
+    for (const auto& item : media->inspection_headers()) {
+        EXPECT_EQ(vit.seen.inspection_headers().at(item.first), item.second);
+    }
+    EXPECT_TRUE(vit.seen.input_inspection_enabled().value());
+}
+
+TEST(PDRequestUtilsTest, PrefillFetchesOnlyImagesBeyondActualReuse) {
+    for (int covered : {0, 2, 3, 5, 6}) {
+        SCOPED_TRACE(covered);
+        const bool            semantic  = covered >= 3;
+        auto                  input     = twoImages(semantic);
+        auto                  processor = std::make_shared<RecordingPrefillProcessor>(semantic);
+        std::function<void()> queued;
+        ASSERT_TRUE(deferPrefillMedia(input, processor, false, {}, nullptr, {}, {}, [&](auto work) {
+                        queued = std::move(work);
+                        return true;
+                    }).ok());
+        input->updatePrefix({91, 92});
+        auto ready = input->prepare_prefill_media(*input, covered + 2);
+        ASSERT_TRUE(ready.ok());
+        EXPECT_EQ(ready.value(), covered == 6);
+        EXPECT_TRUE(processor->fetched.empty());
+        EXPECT_EQ(input->multimodalLengths().at(1), 4);
+        if (semantic) {
+            ASSERT_EQ(input->multimodal_cache_spans->size(), 2u);
+            EXPECT_EQ(input->multimodal_cache_spans->front().offset, 3);
+            EXPECT_EQ(input->multimodal_cache_spans->back().offset, 6);
+        }
+        EXPECT_TRUE(torch::equal(*input->text_tokens_mask, torch::tensor({1, 1, 1, 0, 0, 1, 0, 0, 1}, torch::kInt32)));
+        if (covered == 6) {
+            EXPECT_FALSE(queued);
+            EXPECT_EQ(input->mm_locs->numel(), 0);
+            continue;
+        }
+        ASSERT_TRUE(queued);
+        queued();
+        ready = input->prepare_prefill_media(*input, covered + 2);
+        ASSERT_TRUE(ready.ok()) << ready.status().ToString();
+        ASSERT_TRUE(ready.value());
+        const bool both = covered < 3;
+        EXPECT_EQ(processor->fetched, (both ? std::vector<std::string>{"a", "b"} : std::vector<std::string>{"b"}));
+        EXPECT_TRUE(torch::equal(*input->mm_locs,
+                                 both ? torch::tensor({3, 6}, torch::kInt32) : torch::tensor({6}, torch::kInt32)));
+        ASSERT_EQ(input->multimodal_features->size(), processor->fetched.size());
+        EXPECT_EQ(input->multimodal_features->back()[0][0].item<float>(), 22);
+    }
+}
+
+TEST(PDRequestUtilsTest, DeferredPrefillKeepsFullImagePositionsAndFetchesOnlyUncoveredGrid) {
+    auto processor        = std::make_shared<RecordingPrefillProcessor>();
+    processor->with_grids = true;
+    auto  input           = twoImages(false);
+    auto& grids           = input->multimodal_token_layout->position_grids;
+    grids                 = {MultimodalPositionGrid{1, 2}, MultimodalPositionGrid{2, 1}};
+    std::function<void()> queued;
+    auto setup = deferPrefillMedia(input, processor, false, PDSepConfig{}, nullptr, nullptr, {}, [&](auto task) {
+        queued = std::move(task);
+        return true;
+    });
+    ASSERT_TRUE(setup.ok()) << setup.ToString();
+    ASSERT_TRUE(input->mm_position_ids.has_value());
+    ASSERT_EQ(input->mm_position_ids->size(), 2u);
+    EXPECT_TRUE(torch::equal(input->mm_position_ids->at(0), grids[0]->positionIds(2)));
+    EXPECT_TRUE(torch::equal(input->mm_position_ids->at(1), grids[1]->positionIds(2)));
+    auto pending = input->prepare_prefill_media(*input, 3);
+    ASSERT_TRUE(pending.ok());
+    ASSERT_FALSE(pending.value());
+    ASSERT_TRUE(queued);
+    queued();
+    auto ready = input->prepare_prefill_media(*input, 3);
+    ASSERT_TRUE(ready.ok()) << ready.status().ToString();
+    ASSERT_TRUE(ready.value());
+    EXPECT_EQ(processor->fetched, std::vector<std::string>{"b"});
+    ASSERT_EQ(input->mm_position_ids->size(), 1u);
+    EXPECT_TRUE(torch::equal(input->mm_position_ids->front(), grids[1]->positionIds(2)));
+}
+
+TEST(PDRequestUtilsTest, DeferredPrefillRejectsMismatchedHandoffHashesAndCancellation) {
+    for (bool cancelled : {false, true}) {
+        auto input             = twoImages();
+        auto processor         = std::make_shared<RecordingPrefillProcessor>();
+        processor->change_hash = true;
+        ASSERT_TRUE(
+            deferPrefillMedia(
+                input,
+                processor,
+                false,
+                {},
+                nullptr,
+                {},
+                [&] { return cancelled ? ErrorInfo(ErrorCode::CANCELLED, "cancelled") : ErrorInfo::OkStatus(); },
+                [](auto work) {
+                    work();
+                    return true;
+                })
+                .ok());
+        auto ready = input->prepare_prefill_media(*input, 3);
+        ASSERT_FALSE(ready.ok());
+        EXPECT_EQ(ready.status().code(), cancelled ? ErrorCode::CANCELLED : ErrorCode::MM_PROCESS_ERROR);
+        EXPECT_EQ(processor->fetched.size(), cancelled ? 0u : 1u);
+    }
+}
 
 TEST(PDRequestUtilsTest, PrefillMmTracePreservesRequestContextAndTypedFailure) {
     namespace memory = opentelemetry::exporter::memory;
     telemetry::TelemetryRuntime::shutdown(5000);
     std::shared_ptr<memory::InMemorySpanData> span_data;
-    auto exporter = memory::InMemorySpanExporterFactory::Create(span_data);
-    telemetry::TelemetryConfig config;
+    auto                                      exporter = memory::InMemorySpanExporterFactory::Create(span_data);
+    telemetry::TelemetryConfig                config;
     config.enabled = true;
-    config.role = "test";
+    config.role    = "test";
     ASSERT_TRUE(telemetry::TelemetryRuntime::initWithExporter(std::move(exporter), config));
-    grpc::ServerContext context;
-    auto request = makeMMRequest();
-    auto input = QueryConverter::transQuery(&request);
+    grpc::ServerContext     context;
+    auto                    request = makeMMRequest();
+    auto                    input   = QueryConverter::transQuery(&request);
     TestMultimodalProcessor processor;
-    processor.fail = true;
-    auto request_span = telemetry::startRpcServerSpan("pd-mm-request", &context, true);
+    processor.fail             = true;
+    auto       request_span    = telemetry::startRpcServerSpan("pd-mm-request", &context, true);
     const auto request_span_id = request_span->GetContext().span_id();
-    const auto result = preprocessForPD(input, &processor, false, RoleType::PREFILL, &context, request_span);
+    const auto result          = preprocessForPD(input, &processor, false, RoleType::PREFILL, &context, request_span);
     EXPECT_EQ(result.code(), ErrorCode::MM_PROCESS_ERROR);
     EXPECT_EQ(processor.calls, 1);
     EXPECT_EQ(processor.seen_context, &context);
     request_span->End();
     EXPECT_TRUE(telemetry::TelemetryRuntime::shutdown(5000));
-    auto spans = span_data->GetSpans();
+    auto   spans    = span_data->GetSpans();
     size_t mm_spans = 0;
     for (const auto& span : spans) {
         if (span->GetName() != "rtp_llm.vit") {
@@ -101,7 +305,7 @@ TEST(PDRequestUtilsTest, PrefillMmTracePreservesRequestContextAndTypedFailure) {
         EXPECT_EQ(span->GetParentSpanId(), request_span_id);
         EXPECT_EQ(span->GetStatus(), opentelemetry::trace::StatusCode::kError);
         const auto& attributes = span->GetAttributes();
-        const auto found = attributes.find(telemetry::kAttrRtpLlmErrorCode);
+        const auto  found      = attributes.find(telemetry::kAttrRtpLlmErrorCode);
         EXPECT_NE(found, attributes.end());
         if (found != attributes.end()) {
             EXPECT_EQ(opentelemetry::nostd::get<int64_t>(found->second),
@@ -203,7 +407,8 @@ TEST(PDRequestUtilsTest, DecodeAndPrefillLocalExpansionAgreeAcrossWireRoundTrip)
 TEST(PDRequestUtilsTest, MissingProcessorOrProcessingFailureAreRejected) {
     auto request = makeMMRequest();
     auto input   = QueryConverter::transQuery(&request);
-    EXPECT_EQ(preprocessForPD(input, nullptr, false, RoleType::PREFILL, nullptr, {}).code(), ErrorCode::MM_NOT_SUPPORTED_ERROR);
+    EXPECT_EQ(preprocessForPD(input, nullptr, false, RoleType::PREFILL, nullptr, {}).code(),
+              ErrorCode::MM_NOT_SUPPORTED_ERROR);
     TestMultimodalProcessor processor;
     processor.fail    = true;
     const auto result = preprocessForPD(input, &processor, false, RoleType::PREFILL, nullptr, {});
@@ -253,13 +458,11 @@ TEST(PDRequestUtilsTest, NativeVisionGridReconstructsDecodePositions) {
     ASSERT_TRUE(preprocessForPD(input, nullptr, false, RoleType::DECODE, nullptr, {}, true).ok());
     ASSERT_TRUE(input->mm_position_ids);
     EXPECT_TRUE(torch::equal(input->mm_position_ids->at(0),
-                             torch::tensor({0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1}, torch::kInt32)
-                                 .reshape({4, 3})));
-    const auto context = PositionIdsGenerator::generatePositionIds(
-        input->inputLength(), MROPE, input->mm_locs, input->mm_position_ids);
+                             torch::tensor({0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1}, torch::kInt32).reshape({4, 3})));
+    const auto context =
+        PositionIdsGenerator::generatePositionIds(input->inputLength(), MROPE, input->mm_locs, input->mm_position_ids);
     EXPECT_TRUE(torch::equal(
-        context, torch::tensor({0, 0, 0, 1, 1, 1, 1, 1, 2, 1, 2, 1, 1, 2, 2, 3, 3, 3}, torch::kInt32)
-                     .reshape({6, 3})));
+        context, torch::tensor({0, 0, 0, 1, 1, 1, 1, 1, 2, 1, 2, 1, 1, 2, 2, 3, 3, 3}, torch::kInt32).reshape({6, 3})));
     int32_t next[3]{};
     PositionIdsGenerator::generateNextPositionId(next, 7, MROPE, context);
     for (auto position : next) {
@@ -274,12 +477,14 @@ TEST(PDRequestUtilsTest, NativeVisionGridReconstructsDecodePositions) {
 TEST(PDRequestUtilsTest, DecodeRejectsRawOrMalformedMultimodalIds) {
     auto request = makeMMRequest();
     auto input   = QueryConverter::transQuery(&request);
-    EXPECT_EQ(preprocessForPD(input, nullptr, false, RoleType::DECODE, nullptr, {}).code(), ErrorCode::MM_WRONG_FORMAT_ERROR);
+    EXPECT_EQ(preprocessForPD(input, nullptr, false, RoleType::DECODE, nullptr, {}).code(),
+              ErrorCode::MM_WRONG_FORMAT_ERROR);
     auto* span = request.mutable_multimodal_token_layout()->add_spans();
     span->set_offset(2);
     span->set_length(2);
     input = QueryConverter::transQuery(&request);
-    EXPECT_EQ(preprocessForPD(input, nullptr, false, RoleType::DECODE, nullptr, {}).code(), ErrorCode::MM_WRONG_FORMAT_ERROR);
+    EXPECT_EQ(preprocessForPD(input, nullptr, false, RoleType::DECODE, nullptr, {}).code(),
+              ErrorCode::MM_WRONG_FORMAT_ERROR);
     EXPECT_FALSE(input->text_tokens_mask);
 }
 

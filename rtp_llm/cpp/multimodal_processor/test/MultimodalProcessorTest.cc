@@ -4,6 +4,7 @@
 #include <utility>
 #include "gtest/gtest.h"
 #include "rtp_llm/cpp/multimodal_processor/CudaPinnedCopy.h"
+#include "rtp_llm/cpp/multimodal_processor/FeatureHashOp.h"
 #include "rtp_llm/cpp/multimodal_processor/MultimodalError.h"
 #include "rtp_llm/cpp/multimodal_processor/MultimodalInputUtils.h"
 #include "rtp_llm/cpp/testing/TestBase.h"
@@ -50,13 +51,14 @@ class NativeLayoutProcessor: public FakeMultimodalProcessor {
 public:
     NativeLayoutProcessor(): FakeMultimodalProcessor(py::object{}, {{90, 91}}, false, 100) {}
     MultimodalOutput response;
+
 private:
-    ErrorResult<MultimodalOutput> MultimodalEmbedding(const std::vector<MultimodalInput>&,
-                                                    std::string, int64_t, grpc::ServerContext*) override {
+    ErrorResult<MultimodalOutput>
+    MultimodalEmbedding(const std::vector<MultimodalInput>&, std::string, int64_t, grpc::ServerContext*) override {
         return MultimodalOutput(response);
     }
 };
-}
+}  // namespace
 
 TEST_F(MultimodalProcessorTest, CudaNativeLayoutIsConsumedBeforeModelGather) {
     for (bool frontend_expanded : {false, true}) {
@@ -64,24 +66,23 @@ TEST_F(MultimodalProcessorTest, CudaNativeLayoutIsConsumedBeforeModelGather) {
             SCOPED_TRACE(frontend_expanded);
             SCOPED_TRACE(with_frame_text);
             NativeLayoutProcessor processor;
-            auto input = std::make_shared<GenerateInput>();
-            input->input_ids = torch::tensor({1, 90, 99, 91, 2}, torch::kInt32);
-            input->multimodal_inputs = std::vector<MultimodalInput>{MultimodalInput("image", 1)};
-            processor.response.mm_features = {torch::zeros({2, 4}).cuda()};
-            processor.response.mm_feature_hashes =
-                std::vector<torch::Tensor>{torch::tensor({-1, -2}, torch::kInt32)};
+            auto                  input          = std::make_shared<GenerateInput>();
+            input->input_ids                     = torch::tensor({1, 90, 99, 91, 2}, torch::kInt32);
+            input->multimodal_inputs             = std::vector<MultimodalInput>{MultimodalInput("image", 1)};
+            processor.response.mm_features       = {torch::zeros({2, 4}).cuda()};
+            processor.response.mm_feature_hashes = std::vector<torch::Tensor>{torch::tensor({-1, -2}, torch::kInt32)};
             processor.response.mm_position_ids =
                 std::vector<torch::Tensor>{torch::tensor({0, 0, 0, 0, 0, 1}, torch::kInt32).reshape({2, 3})};
-            auto layout = with_frame_text ? torch::tensor({-54540054, 1, 1, 2, 90, 91, 32}, torch::kInt32)
-                                          : torch::tensor({-54540054, 1, 0, 0}, torch::kInt32);
+            auto layout = with_frame_text ? torch::tensor({-54540054, 1, 1, 2, 90, 91, 32}, torch::kInt32) :
+                                            torch::tensor({-54540054, 1, 0, 0}, torch::kInt32);
             // Strided CUDA metadata exercises the RDMA/device ownership contract.
-            auto storage = torch::zeros({layout.numel(), 2}, torch::kInt32).cuda();
+            auto storage     = torch::zeros({layout.numel(), 2}, torch::kInt32).cuda();
             auto cuda_layout = storage.select(1, 1);
             cuda_layout.copy_(layout);
             processor.response.mm_extra_input = std::vector<torch::Tensor>{cuda_layout};
             if (frontend_expanded) {
-                input->input_ids = with_frame_text ? torch::tensor({1, 90, -1, -2, 91, 32, 2}, torch::kInt32)
-                                                   : torch::tensor({1, -1, -2, 2}, torch::kInt32);
+                input->input_ids = with_frame_text ? torch::tensor({1, 90, -1, -2, 91, 32, 2}, torch::kInt32) :
+                                                     torch::tensor({1, -1, -2, 2}, torch::kInt32);
                 input->multimodal_token_layout =
                     MultimodalTokenLayout{{{with_frame_text ? 2 : 1, 2}}, {MultimodalPositionGrid{1, 2}}};
             }
@@ -92,22 +93,23 @@ TEST_F(MultimodalProcessorTest, CudaNativeLayoutIsConsumedBeforeModelGather) {
             EXPECT_EQ(input->multimodal_features->at(0).size(0), 2);
             EXPECT_EQ(input->handoff_multimodal_lengths->at(1), 2);
             EXPECT_TRUE(cuda_layout.is_cuda());
-            const auto expected = frontend_expanded
-                ? (with_frame_text ? torch::tensor({1, 90, -1, -2, 91, 32, 2}, torch::kInt32)
-                                   : torch::tensor({1, -1, -2, 2}, torch::kInt32))
-                : (with_frame_text ? torch::tensor({1, 90, 90, -1, -2, 91, 32, 91, 2}, torch::kInt32)
-                                   : torch::tensor({1, 90, -1, -2, 91, 2}, torch::kInt32));
+            const auto expected =
+                frontend_expanded ?
+                    (with_frame_text ? torch::tensor({1, 90, -1, -2, 91, 32, 2}, torch::kInt32) :
+                                       torch::tensor({1, -1, -2, 2}, torch::kInt32)) :
+                    (with_frame_text ? torch::tensor({1, 90, 90, -1, -2, 91, 32, 91, 2}, torch::kInt32) :
+                                       torch::tensor({1, 90, -1, -2, 91, 2}, torch::kInt32));
             EXPECT_TRUE(torch::equal(input->input_ids, expected));
         }
     }
 }
 TEST_F(MultimodalProcessorTest, CudaNonNativeExtrasRemainModelInputs) {
-    for (auto extra : {torch::tensor({10, 20, 30, 40}, torch::kInt32).cuda(),
-                       torch::arange(32, torch::kFloat32).cuda()}) {
+    for (auto extra :
+         {torch::tensor({10, 20, 30, 40}, torch::kInt32).cuda(), torch::arange(32, torch::kFloat32).cuda()}) {
         NativeLayoutProcessor processor;
-        auto input = std::make_shared<GenerateInput>();
-        input->input_ids = torch::tensor({1, -1, -2, -3, -4, 2}, torch::kInt32);
-        input->multimodal_inputs = std::vector<MultimodalInput>{MultimodalInput("image", 1)};
+        auto                  input    = std::make_shared<GenerateInput>();
+        input->input_ids               = torch::tensor({1, -1, -2, -3, -4, 2}, torch::kInt32);
+        input->multimodal_inputs       = std::vector<MultimodalInput>{MultimodalInput("image", 1)};
         input->multimodal_token_layout = MultimodalTokenLayout{{{1, 4}}};
         processor.response.mm_features = {torch::zeros({4, 4}).cuda()};
         processor.response.mm_feature_hashes =
@@ -122,9 +124,9 @@ TEST_F(MultimodalProcessorTest, CudaNonNativeExtrasRemainModelInputs) {
 
 TEST_F(MultimodalProcessorTest, CudaNativeLayoutRequiresPositionMetadata) {
     NativeLayoutProcessor processor;
-    auto input = std::make_shared<GenerateInput>();
-    input->input_ids = torch::tensor({1, 90, 99, 91, 2}, torch::kInt32);
-    input->multimodal_inputs = std::vector<MultimodalInput>{MultimodalInput("image", 1)};
+    auto                  input    = std::make_shared<GenerateInput>();
+    input->input_ids               = torch::tensor({1, 90, 99, 91, 2}, torch::kInt32);
+    input->multimodal_inputs       = std::vector<MultimodalInput>{MultimodalInput("image", 1)};
     processor.response.mm_features = {torch::zeros({2, 4}).cuda()};
     processor.response.mm_extra_input =
         std::vector<torch::Tensor>{torch::tensor({-54540054, 1, 0, 0}, torch::kInt32).cuda()};
@@ -589,23 +591,22 @@ TEST_F(MultimodalProcessorTest, testExpandedLayoutDoesNotScanHashValuesAsTags) {
     EXPECT_TRUE(torch::equal(input.input_ids, torch::tensor({1, 99, -2, 3, 99, 4}, torch::kInt32)));
     EXPECT_TRUE(torch::equal(refreshed.value().locs, result.value().locs));
     EXPECT_TRUE(torch::equal(refreshed.value().text_tokens_mask, result.value().text_tokens_mask));
-    input.generate_config = std::make_shared<GenerateConfig>();
+    input.generate_config                = std::make_shared<GenerateConfig>();
     input.generate_config->pd_separation = true;
     EXPECT_EQ(processor.useExpandedTokenLayout(input, features, hashes).status().code(), ErrorCode::MM_PROCESS_ERROR);
     input.generate_config->pd_separation = false;
-    hashes[0] = torch::tensor({42}, torch::kInt32);
+    hashes[0]                            = torch::tensor({42}, torch::kInt32);
     EXPECT_FALSE(processor.useExpandedTokenLayout(input, features, hashes).ok());
 }
 
 TEST(MultimodalProcessorCpuTest, FrontendGridMustMatchPrefillCoordinates) {
     FakeMultimodalProcessor processor(py::object{}, {{99}}, false, 100);
-    GenerateInput input;
-    input.input_ids = torch::tensor({1, -1, -2, 4}, torch::kInt32);
+    GenerateInput           input;
+    input.input_ids               = torch::tensor({1, -1, -2, 4}, torch::kInt32);
     input.multimodal_token_layout = MultimodalTokenLayout{{{1, 2}}, {MultimodalPositionGrid{1, 2}}};
     std::vector<torch::Tensor> features{torch::zeros({2, 4})};
     std::vector<torch::Tensor> hashes{torch::tensor({-1, -2}, torch::kInt32)};
-    std::vector<torch::Tensor> positions{
-        torch::tensor({0, 0, 0, 0, 0, 1}, torch::kInt32).reshape({2, 3})};
+    std::vector<torch::Tensor> positions{torch::tensor({0, 0, 0, 0, 0, 1}, torch::kInt32).reshape({2, 3})};
     EXPECT_TRUE(processor.useExpandedTokenLayout(input, features, hashes, positions).ok());
     input.multimodal_token_layout->position_grids[0] = MultimodalPositionGrid{2, 1};
     EXPECT_EQ(processor.useExpandedTokenLayout(input, features, hashes, positions).status().code(),
@@ -614,15 +615,14 @@ TEST(MultimodalProcessorCpuTest, FrontendGridMustMatchPrefillCoordinates) {
 
 TEST(MultimodalProcessorCpuTest, NativeVideoLayoutExpandsFramesAndTimestamps) {
     FakeMultimodalProcessor processor(py::object{}, {{90, 91}, {92, 93}}, false, 100);
-    GenerateInput input;
-    input.input_ids = torch::tensor({1, 92, 99, 93, 2, 90, 98, 91, 3}, torch::kInt32);
+    GenerateInput           input;
+    input.input_ids         = torch::tensor({1, 92, 99, 93, 2, 90, 98, 91, 3}, torch::kInt32);
     input.multimodal_inputs = std::vector<MultimodalInput>{MultimodalInput("video", 2), MultimodalInput("image", 1)};
     std::vector<torch::Tensor> features(3, torch::zeros({2, 4}));
-    std::vector<torch::Tensor> hashes{
-        torch::tensor({-1, -2}, torch::kInt32),
-        torch::tensor({-3, -4}, torch::kInt32),
-        torch::tensor({5, 6}, torch::kInt32)};
-    constexpr int32_t magic = -54540054;
+    std::vector<torch::Tensor> hashes{torch::tensor({-1, -2}, torch::kInt32),
+                                      torch::tensor({-3, -4}, torch::kInt32),
+                                      torch::tensor({5, 6}, torch::kInt32)};
+    constexpr int32_t          magic = -54540054;
     std::vector<torch::Tensor> layouts{
         torch::tensor({magic, 1, 1, 2, 90, 91, 32}, torch::kInt32),
         torch::tensor({magic, 0, 1, 2, 90, 91, 33}, torch::kInt32),
@@ -652,72 +652,51 @@ TEST_F(MultimodalProcessorTest, testPrecomputedFeatureHashes) {
     auto                       tokens     = torch::tensor({0, 1, 2, 1, 3}, torch::kInt32);
     std::vector<torch::Tensor> embeddings = {torch::zeros({2, 4}), torch::ones({1, 4})};
     std::vector<torch::Tensor> hashes = {torch::tensor({-10, 11}, torch::kInt32), torch::tensor({12}, torch::kInt32)};
-    auto                       result = processor.expandTokenIds(embeddings, tokens, {}, {}, hashes);
+    auto                       result = processor.expandTokenIds(embeddings, tokens, {}, hashes);
     ASSERT_TRUE(result.ok());
     EXPECT_TRUE(torch::equal(result.value().expanded_ids, torch::tensor({0, -10, 11, 2, 12, 3}, torch::kInt32)));
     EXPECT_TRUE(torch::equal(result.value().text_tokens_mask, torch::tensor({1, 0, 0, 1, 0, 1}, torch::kInt32)));
     EXPECT_TRUE(torch::equal(result.value().locs, torch::tensor({1, 4}, torch::kInt32)));
     EXPECT_TRUE(torch::equal(tokens, torch::tensor({0, 1, 2, 1, 3}, torch::kInt32)));
     hashes[0] = torch::tensor({-10}, torch::kInt32);
-    EXPECT_FALSE(processor.expandTokenIds(embeddings, tokens, {}, {}, hashes).ok());
+    EXPECT_FALSE(processor.expandTokenIds(embeddings, tokens, {}, hashes).ok());
     hashes.pop_back();
-    EXPECT_FALSE(processor.expandTokenIds(embeddings, tokens, {}, {}, hashes).ok());
+    EXPECT_FALSE(processor.expandTokenIds(embeddings, tokens, {}, hashes).ok());
 }
 
 TEST_F(MultimodalProcessorTest, testFeatureHashCpuGpuConsistency) {
-    FakeMultimodalProcessor processor = FakeMultimodalProcessor::createFakeMultimodalProcessor({{1}}, false, 10);
     auto cpu_embedding = torch::tensor({{1.0f, 2.0f, 3.0f, 4.0f}, {1.0f, 2.0f, 3.0f, 4.0f}, {1.0f, 2.0f, 3.0f, 5.0f}});
     auto gpu_embedding = cpu_embedding.to(torch::kCUDA);
 
-    std::vector<int32_t> cpu_hashes(cpu_embedding.size(0));
-    std::vector<int32_t> gpu_hashes(gpu_embedding.size(0));
-    EXPECT_TRUE(processor.getFeatureHash(cpu_hashes.data(), cpu_embedding).ok());
-    EXPECT_TRUE(processor.getFeatureHash(gpu_hashes.data(), gpu_embedding).ok());
-    auto pinned_hashes = getMultimodalFeatureHash(gpu_embedding);
+    auto cpu_hashes = getMultimodalFeatureHash(cpu_embedding);
+    auto gpu_hashes = getMultimodalFeatureHash(gpu_embedding);
 
-    EXPECT_EQ(cpu_hashes, gpu_hashes);
-    EXPECT_TRUE(pinned_hashes.is_pinned());
-    EXPECT_EQ(pinned_hashes.device().type(), torch::kCPU);
-    EXPECT_EQ(cpu_hashes[0], cpu_hashes[1]);
-    EXPECT_NE(cpu_hashes[0], cpu_hashes[2]);
+    EXPECT_TRUE(torch::equal(cpu_hashes, gpu_hashes));
+    EXPECT_EQ(cpu_hashes[0].item<int32_t>(), cpu_hashes[1].item<int32_t>());
+    EXPECT_NE(cpu_hashes[0].item<int32_t>(), cpu_hashes[2].item<int32_t>());
 }
 
 TEST_F(MultimodalProcessorTest, testFeatureHashNonContiguousTensor) {
-    FakeMultimodalProcessor processor = FakeMultimodalProcessor::createFakeMultimodalProcessor({{1}}, false, 10);
-    auto                    cpu_embedding =
+    auto cpu_embedding =
         torch::arange(24, torch::TensorOptions().dtype(torch::kFloat32)).reshape({4, 6}).transpose(0, 1);
     ASSERT_FALSE(cpu_embedding.is_contiguous());
     auto gpu_embedding = cpu_embedding.to(torch::kCUDA);
 
-    std::vector<int32_t> cpu_hashes(cpu_embedding.size(0));
-    std::vector<int32_t> gpu_hashes(gpu_embedding.size(0));
-    EXPECT_TRUE(processor.getFeatureHash(cpu_hashes.data(), cpu_embedding).ok());
-    EXPECT_TRUE(processor.getFeatureHash(gpu_hashes.data(), gpu_embedding).ok());
-    EXPECT_EQ(cpu_hashes, gpu_hashes);
+    EXPECT_TRUE(torch::equal(getMultimodalFeatureHash(cpu_embedding), getMultimodalFeatureHash(gpu_embedding)));
 }
 
 TEST_F(MultimodalProcessorTest, testFeatureHashTailBytes) {
-    FakeMultimodalProcessor processor = FakeMultimodalProcessor::createFakeMultimodalProcessor({{1}}, false, 10);
-    auto cpu_embedding                = torch::arange(39, torch::TensorOptions().dtype(torch::kUInt8)).reshape({3, 13});
-    auto gpu_embedding                = cpu_embedding.to(torch::kCUDA);
+    auto cpu_embedding = torch::arange(39, torch::TensorOptions().dtype(torch::kUInt8)).reshape({3, 13});
+    auto gpu_embedding = cpu_embedding.to(torch::kCUDA);
 
-    std::vector<int32_t> cpu_hashes(cpu_embedding.size(0));
-    std::vector<int32_t> gpu_hashes(gpu_embedding.size(0));
-    EXPECT_TRUE(processor.getFeatureHash(cpu_hashes.data(), cpu_embedding).ok());
-    EXPECT_TRUE(processor.getFeatureHash(gpu_hashes.data(), gpu_embedding).ok());
-    EXPECT_EQ(cpu_hashes, gpu_hashes);
+    EXPECT_TRUE(torch::equal(getMultimodalFeatureHash(cpu_embedding), getMultimodalFeatureHash(gpu_embedding)));
 }
 
 TEST_F(MultimodalProcessorTest, testFeatureHashRealisticShape) {
-    FakeMultimodalProcessor processor     = FakeMultimodalProcessor::createFakeMultimodalProcessor({{1}}, false, 10);
-    auto                    cpu_embedding = torch::randn({553, 4096}, torch::TensorOptions().dtype(torch::kBFloat16));
-    auto                    gpu_embedding = cpu_embedding.to(torch::kCUDA);
+    auto cpu_embedding = torch::randn({553, 4096}, torch::TensorOptions().dtype(torch::kBFloat16));
+    auto gpu_embedding = cpu_embedding.to(torch::kCUDA);
 
-    std::vector<int32_t> cpu_hashes(cpu_embedding.size(0));
-    std::vector<int32_t> gpu_hashes(gpu_embedding.size(0));
-    EXPECT_TRUE(processor.getFeatureHash(cpu_hashes.data(), cpu_embedding).ok());
-    EXPECT_TRUE(processor.getFeatureHash(gpu_hashes.data(), gpu_embedding).ok());
-    EXPECT_EQ(cpu_hashes, gpu_hashes);
+    EXPECT_TRUE(torch::equal(getMultimodalFeatureHash(cpu_embedding), getMultimodalFeatureHash(gpu_embedding)));
 }
 
 }  // namespace rtp_llm

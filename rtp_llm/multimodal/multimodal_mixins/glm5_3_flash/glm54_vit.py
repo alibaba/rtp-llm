@@ -121,6 +121,8 @@ def configure_glm54_vit(config, checkpoint_config, checkpoint_path):
 
 
 class Glm54ImageEmbedding(Glm53FlashImageEmbedding):
+    supports_inspection_sources = True
+    uses_routing_segments = True
     timestamp_tokenizer_model_type = "glm_5"
 
     def __init__(self, mm_related_params):

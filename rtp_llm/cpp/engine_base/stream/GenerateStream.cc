@@ -109,13 +109,13 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
                                      std::memory_order_relaxed);
     generate_input_->generate_config->validatePrefillOnly();
     const bool glm_loop = isGlmLoopModel(model_config);
-    const bool has_mrope_media = mm_position_ids_style_ == PositionIdsStyle::MROPE && input->mm_position_ids
-                                 && !input->mm_position_ids->empty();
+    const bool has_mrope_media =
+        mm_position_ids_style_ == PositionIdsStyle::MROPE && input->mm_position_ids && !input->mm_position_ids->empty();
     const bool chunkable_vision = glm_loop && model_config.mm_model_config.is_multimodal
                                   && (mm_position_ids_style_ == PositionIdsStyle::DEFAULT || has_mrope_media)
                                   && input->mm_locs && input->text_tokens_mask && !hasMultimodalExtraInput();
     const bool needs_media_offsets = chunkable_vision || has_mrope_media;
-    const int unprefixed_length = needs_media_offsets ? inputLength() : 0;
+    const int  unprefixed_length   = needs_media_offsets ? inputLength() : 0;
     if (!updatePrefix(resource_context.system_prompt)) {
         return;
     }
@@ -1079,7 +1079,7 @@ void GenerateStream::startCacheExposedWait(int64_t time_us) {
     std::lock_guard<std::mutex> lock(*mutex_);
     // FIFO calls this only for the current LOADING_CACHE attempt; an earlier
     // retry may already have set the first-completion timestamp.
-    if (cache_exposed_wait_start_us_ == 0 && loading_cache_start_time_us_ > 0) {
+    if (!generate_status_->waitingForMedia() && cache_exposed_wait_start_us_ == 0 && loading_cache_start_time_us_ > 0) {
         cache_exposed_wait_start_us_ = time_us;
     }
 }
@@ -1531,9 +1531,8 @@ bool GenerateStream::needFinish() {
     if (finished && finish_reason_ == GenerateFinishReason::NONE) {
         // A speculative batch can cross the limit after an earlier stop token.
         // Only compare committed, trimmed tokens when classifying the result.
-        finish_reason_ = tokens_finished && seqLength() < length_limit ?
-                            GenerateFinishReason::STOP :
-                            GenerateFinishReason::LENGTH;
+        finish_reason_ =
+            tokens_finished && seqLength() < length_limit ? GenerateFinishReason::STOP : GenerateFinishReason::LENGTH;
     }
     return finished;
 }
