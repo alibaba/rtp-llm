@@ -104,6 +104,7 @@ py_test(
         "test/prefill_chunk_verifier_test.py",
     ],
     main = "test/prefill_chunk_verifier_test.py",
+    env = {"GPU_COUNT": "0"},
     imports = [".."],
 )
 
@@ -464,4 +465,59 @@ smoke_test(
     test_envs = _GLM54_NATIVE_PDV_TEST_ENVS,
     env_inherit = ["GLM54_NATIVE_MOCK_CHECKPOINT"],
     gpu_type = ["SM103_CU13"],
+)
+
+# The optimized local profile matches formal P4/D4 serving. ViT uses the
+# final Decode GPU, so these tests reserve eight devices, not nine.
+_GLM54_OPTIMIZED_SMOKE_SRCS = glob(["*.py"], exclude = ["*_test.py"])
+_GLM54_OPTIMIZED_SMOKE_DEPS = SMOKE_FRAMEWORK_DEPS + ["//tools:glm54_pdv_profile"]
+_GLM54_OPTIMIZED_SMOKE_ENVS = {
+    "GPU_COUNT": "8",
+    "PYTHONNOUSERSITE": "1",
+    "SMOKE_START_FLEXLB_MASTER": "0",
+    "SAVE_HIDDEN_STATES": "False",
+    "SAVE_LOGITS": "False",
+    "SAVE_RESPONSE": "False",
+    "STABILITY_REPEAT": "0",
+    "VISIT_RETRY_TIME": "1",
+}
+
+py_test(
+    name = "glm54_native_optimized_pdv_cp4_sm103",
+    main = "glm54_optimized_pdv_smoke.py",
+    srcs = _GLM54_OPTIMIZED_SMOKE_SRCS,
+    args = ["--task-info", "data/model/glm5/glm54_native_mock_pdv_chunked_reuse_cu13.json"],
+    data = _GLM54_MOCK_PDV_IMAGES + [
+        "//rtp_llm:sdk",
+        "data/model/glm5/glm54_native_mock_pdv_chunked_reuse_cu13.json",
+        "data/prompt_candidates.json",
+    ],
+    deps = _GLM54_OPTIMIZED_SMOKE_DEPS,
+    imports = [".."],
+    legacy_create_init = 0,
+    timeout = "eternal",
+    env = _GLM54_OPTIMIZED_SMOKE_ENVS,
+    env_inherit = ["GLM54_NATIVE_MOCK_CHECKPOINT", "REMOTE_JIT_DIR"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "8"},
+    tags = ["manual", "smoke_case", "SM103_CU13"],
+)
+
+py_test(
+    name = "glm54_native_optimized_pdv_cp4_sm103_video",
+    main = "glm54_optimized_pdv_smoke.py",
+    srcs = _GLM54_OPTIMIZED_SMOKE_SRCS,
+    args = ["--task-info", "data/model/glm5/glm54_native_mock_pdv_chunked_reuse_cu13_video.json"],
+    data = [
+        "//rtp_llm:sdk",
+        "data/model/glm5/glm54_native_mock_pdv_chunked_reuse_cu13_video.json",
+        "data/prompt_candidates.json",
+    ],
+    deps = _GLM54_OPTIMIZED_SMOKE_DEPS,
+    imports = [".."],
+    legacy_create_init = 0,
+    timeout = "eternal",
+    env = _GLM54_OPTIMIZED_SMOKE_ENVS,
+    env_inherit = ["GLM54_NATIVE_MOCK_CHECKPOINT", "REMOTE_JIT_DIR"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "8"},
+    tags = ["manual", "smoke_case", "SM103_CU13"],
 )

@@ -110,9 +110,13 @@ class SeparatedCaseRunner(CaseRunner):
         env_args: Dict[str, List[str]],
         gpu_card: str,
         smoke_args: Union[str, Dict[str, str]] = "",
+        vit_share_decode_gpu: bool = False,
+        decode_rank_zero_only: bool = False,
         **kwargs,
     ):
         super().__init__(task_info, env_args, gpu_card, smoke_args, **kwargs)
+        self.vit_share_decode_gpu = vit_share_decode_gpu
+        self.decode_rank_zero_only = decode_rank_zero_only
         if not isinstance(env_args, dict):
             raise ValueError("separated smoke env_args must be a role dictionary")
         has_pd = PREFILL_ROLE_NAME in env_args and DECODE_ROLE_NAME in env_args
@@ -160,8 +164,12 @@ class SeparatedCaseRunner(CaseRunner):
                 "FLEXLB_API_JAR", workspace / "rtp_llm/flexlb/flexlb-api.jar"
             )
         )
-        runtime_arch = "java_arm" if platform.machine() in ("aarch64", "arm64") else "java_x86"
-        bundled_java = workspace / "rtp_llm/flexlb/ci_prebuilt" / runtime_arch / "bin/java"
+        runtime_arch = (
+            "java_arm" if platform.machine() in ("aarch64", "arm64") else "java_x86"
+        )
+        bundled_java = (
+            workspace / "rtp_llm/flexlb/ci_prebuilt" / runtime_arch / "bin/java"
+        )
         java = Path(
             os.environ.get("FLEXLB_JAVA")
             or (
@@ -460,7 +468,13 @@ class SeparatedCaseRunner(CaseRunner):
                 else sizes[LLM_ROLE_NAME]
             )
         )
-        required_gpus = pd_size + sum(sizes[role] for role in self.vit_roles)
+        if self.vit_share_decode_gpu and (
+            not has_pd or len(self.vit_roles) != 1 or sizes[self.vit_roles[0]] != 1
+        ):
+            raise ValueError("sharing a Decode GPU requires PD and one single-GPU ViT")
+        required_gpus = pd_size
+        if not self.vit_share_decode_gpu:
+            required_gpus += sum(sizes[role] for role in self.vit_roles)
         gpu_ids = [str(gpu) for gpu in get_gpu_ids()]
         if len(gpu_ids) < required_gpus:
             raise RuntimeError(
@@ -480,10 +494,15 @@ class SeparatedCaseRunner(CaseRunner):
                 offset += sizes[role]
         offset = pd_size
         for role in self.vit_roles:
-            envs[role]["CUDA_VISIBLE_DEVICES"] = ",".join(
-                gpu_ids[offset : offset + sizes[role]]
-            )
-            offset += sizes[role]
+            if self.vit_share_decode_gpu:
+                envs[role]["CUDA_VISIBLE_DEVICES"] = envs[DECODE_ROLE_NAME][
+                    "CUDA_VISIBLE_DEVICES"
+                ].rsplit(",", 1)[-1]
+            else:
+                envs[role]["CUDA_VISIBLE_DEVICES"] = ",".join(
+                    gpu_ids[offset : offset + sizes[role]]
+                )
+                offset += sizes[role]
             envs[role]["VIT_SEPARATION"] = "1"
             envs[role]["ROLE_TYPE"] = "VIT"
 
@@ -503,6 +522,8 @@ class SeparatedCaseRunner(CaseRunner):
             decode_addrs = _build_local_dp_addresses(
                 ports[DECODE_ROLE_NAME], sizes[DECODE_ROLE_NAME], decode_tp, info_ports
             )
+            if self.decode_rank_zero_only:
+                decode_addrs = decode_addrs[:1]
             group.decode_endpoint = EndPoint(
                 type="Vipserver",
                 address=",".join(decode_addrs),

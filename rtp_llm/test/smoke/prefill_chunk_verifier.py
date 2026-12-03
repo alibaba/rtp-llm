@@ -13,7 +13,7 @@ _CHUNK_LINE = re.compile(
 _TIMESTAMP = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{1,6})\]")
 
 
-def _read_prefill_logs(log_dir: Path, traces: set[str]):
+def _read_prefill_logs(log_dir: Path, traces: set[str], mtp: bool):
     requests = {}
     chunks = {trace: [] for trace in traces}
     seen_chunks = set()
@@ -34,6 +34,11 @@ def _read_prefill_logs(log_dir: Path, traces: set[str]):
                         continue
                     if requests.setdefault(trace, request) != request:
                         raise AssertionError(f"{trace}: different Prefill RPC requests")
+                    continue
+                if mtp and (
+                    "[RANK 0]" not in line
+                    or "prefill target model model_input:" not in line
+                ):
                     continue
                 match = _CHUNK_LINE.search(line)
                 if not match:
@@ -99,7 +104,12 @@ def _verify_video_spans(trace, spans, expected, response, reuse, prefix_reused):
 
 
 def verify_prefill_chunks(
-    output_dir: Path, cases: list[dict], responses: list, chunk_size: int
+    output_dir: Path,
+    cases: list[dict],
+    responses: list,
+    chunk_size: int,
+    *,
+    mtp: bool = False,
 ) -> None:
     """Check the forwarded suffix and the fixture's media spans."""
     trace_ids = [case["query"]["trace_id"] for case in cases]
@@ -110,7 +120,7 @@ def verify_prefill_chunks(
             "Prefill verification requires one response per case and a positive chunk size"
         )
     requests, forwarded = _read_prefill_logs(
-        output_dir / "prefill_logs", set(trace_ids)
+        output_dir / "prefill_logs", set(trace_ids), mtp
     )
     verified = []
     for trace, case, response in zip(trace_ids, cases, responses):

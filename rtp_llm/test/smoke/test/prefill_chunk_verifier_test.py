@@ -91,6 +91,30 @@ class PrefillChunkVerifierTest(unittest.TestCase):
         self.assertEqual(warm["chunks"], [[4, 8], [8, 11]])
         self.assertEqual(warm["crossed_image_spans"], [False])
 
+    def test_mtp_counts_only_rank_zero_target_prefill_input(self):
+        self._write_requests(["cold"], {"offset": 3, "length": 5})
+
+        def line(step, rows, rank, phase):
+            return _logged_chunk(step, "cold", rows).replace(
+                "[INFO] model_input:", f"[INFO] [RANK {rank}] {phase} model_input:"
+            )
+
+        (self.logs / "engine.log").write_text(
+            line(0, 4, 0, "prefill target model")
+            + line(1, 1, 2, "prefill target model")
+            + line(2, 4, 0, "prefill post draft model")
+            + line(3, 4, 0, "prefill target model")
+            + line(4, 3, 0, "prefill target model")
+            + line(5, 3, 0, "prefill post draft model")
+        )
+        verify_prefill_chunks(
+            self.output, [_case("cold", [0])], [_response(0, 5)], 4, mtp=True
+        )
+        (checked,) = json.loads(
+            (self.output / "prefill-chunk-verification.json").read_text()
+        )
+        self.assertEqual(checked["chunks"], [[0, 4], [4, 8], [8, 11]])
+
     def test_rejects_forward_that_exceeds_budget_even_when_row_sum_matches(self):
         self._write_requests(["cold"], {"offset": 3, "length": 5})
         (self.logs / "process.log").write_text(

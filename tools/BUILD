@@ -33,3 +33,18 @@ sh_test(
     data = ["nvidia_wheel_env.sh"],
     env = {"GPU_COUNT": "0"},
 )
+
+py_library(
+    name = "glm54_pdv_profile",
+    srcs = ["glm54_pdv.py"],
+    imports = [".."],
+    visibility = ["//visibility:public"],
+)
+
+py_test(
+    name = "glm54_pdv_profile_test",
+    srcs = ["glm54_pdv_test.py"],
+    main = "glm54_pdv_test.py",
+    env = {"GPU_COUNT": "0"},
+    deps = [":glm54_pdv_profile"],
+)
