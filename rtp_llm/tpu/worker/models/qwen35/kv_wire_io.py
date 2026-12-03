@@ -88,7 +88,7 @@ def _full_geom(
 def _get_gather_jit(jax_mod: Any, rep_sh: Any, h0: int, lh2: int, hd: int, full_fast: bool) -> Any:
     key = (id(jax_mod), rep_sh, int(h0), int(lh2), int(hd), bool(full_fast))
     with _IO_JIT_LOCK:
-        fn = _GATHER_JIT_CACHE.get(key)
+        fn = _GATHER_JIT_CACHE[key] if key in _GATHER_JIT_CACHE else None
         if fn is None:
             import jax.numpy as jnp
 
@@ -108,7 +108,7 @@ def _get_gather_jit(jax_mod: Any, rep_sh: Any, h0: int, lh2: int, hd: int, full_
 def _get_scatter_jit(jax_mod: Any, pool_sh: Any, h0: int, lh2: int, hd: int, full_fast: bool) -> Any:
     key = (id(jax_mod), pool_sh, int(h0), int(lh2), int(hd), bool(full_fast))
     with _IO_JIT_LOCK:
-        fn = _SCATTER_JIT_CACHE.get(key)
+        fn = _SCATTER_JIT_CACHE[key] if key in _SCATTER_JIT_CACHE else None
         if fn is None:
             import jax.numpy as jnp
 

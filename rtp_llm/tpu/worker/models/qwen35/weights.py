@@ -83,7 +83,7 @@ def requant_dense_to_fp8_pc(w_np: Any, sc_np: Optional[Any], jax: Any, jnp: Any,
         s_in = sc_np if rt_pd.is_jax_array(sc_np) else jnp.asarray(sc_np, jnp.float32)
         s_arr = jax.device_put(s_in, dev)
         ck = ("dense_sc", id(jax), id(dev), tuple(int(d) for d in w_arr.shape), str(w_arr.dtype), tuple(int(d) for d in s_arr.shape), str(s_arr.dtype))
-        fn = _DENSE_REQ_JIT_CACHE.get(ck)
+        fn = _DENSE_REQ_JIT_CACHE[ck] if ck in _DENSE_REQ_JIT_CACHE else None
         if fn is None:
             def _body_sc(w: Any, s: Any) -> Tuple[Any, Any]:
                 w_bf = _jax_blockwise_dequant_bf16(w, s, lax, jnp)
@@ -93,7 +93,7 @@ def requant_dense_to_fp8_pc(w_np: Any, sc_np: Optional[Any], jax: Any, jnp: Any,
             fn = _cache_jit(_DENSE_REQ_JIT_CACHE, ck, jax.jit(_body_sc))
         return fn(w_arr, s_arr)
     ck = ("dense_bf", id(jax), id(dev), tuple(int(d) for d in w_arr.shape), str(w_arr.dtype))
-    fn = _DENSE_REQ_JIT_CACHE.get(ck)
+    fn = _DENSE_REQ_JIT_CACHE[ck] if ck in _DENSE_REQ_JIT_CACHE else None
     if fn is None:
         def _body_bf(w: Any) -> Tuple[Any, Any]:
             wq, ws = mod_linear.requant_2d_fp8(w.astype(jnp.bfloat16), jnp=jnp)
@@ -224,7 +224,7 @@ def _load_bf16_mat(
         r_d = _put(r, mesh, P(), jax)
         s_d = _put(np.asarray(s, np.float32), mesh, P(), jax)
         ck = ("bf16_deq", id(jax), id(mesh), tuple(int(d) for d in r_d.shape), str(r_d.dtype), tuple(int(d) for d in s_d.shape), bool(tr))
-        fn = _BF16_DEQ_JIT_CACHE.get(ck)
+        fn = _BF16_DEQ_JIT_CACHE[ck] if ck in _BF16_DEQ_JIT_CACHE else None
         if fn is None:
             def _deq_body(w: Any, sc: Any) -> Any:
                 out = _jax_blockwise_dequant_bf16(w, sc, lax, jnp)
@@ -312,7 +312,7 @@ def _load_linear_mat(
             tuple(int(d) for d in w_d.shape), str(w_d.dtype), tuple(int(d) for d in s_d.shape),
             bool(is_fp8), mode, extra, tp,
         )
-        fn = _TP_MAT_JIT_CACHE.get(ck)
+        fn = _TP_MAT_JIT_CACHE[ck] if ck in _TP_MAT_JIT_CACHE else None
         if fn is None:
             def _body_sc(w: Any, s: Any) -> Any:
                 cat = _apply_tp_reorder_jax(_jax_blockwise_dequant_bf16(w, s, lax, jnp), mode, extra, tp, jnp)
@@ -325,7 +325,7 @@ def _load_linear_mat(
         return fn(w_d, s_d) if is_fp8 else (fn(w_d, s_d), None)
 
     ck = ("tp_bf", id(jax), id(mesh), str(sp_w), str(sp_s), tuple(int(d) for d in w_d.shape), str(w_d.dtype), mode, extra, tp)
-    fn = _TP_MAT_JIT_CACHE.get(ck)
+    fn = _TP_MAT_JIT_CACHE[ck] if ck in _TP_MAT_JIT_CACHE else None
     if fn is None:
         def _body_bf(w: Any) -> Tuple[Any, Any]:
             cat = _apply_tp_reorder_jax(w.astype(jnp.bfloat16), mode, extra, tp, jnp)
@@ -371,7 +371,7 @@ def _load_swiglu_pair(
         wgu_d = _put(np.asarray(wgu, np.float32), mesh, P(), jax)
         wdd_d = _put(np.asarray(wdd, np.float32), mesh, P(), jax)
         ck = ("swiglu_fp8", id(jax), id(mesh), tp_ax, tuple(int(d) for d in wgu.shape), tuple(int(d) for d in wdd.shape))
-        fn = _TP_MAT_JIT_CACHE.get(ck)
+        fn = _TP_MAT_JIT_CACHE[ck] if ck in _TP_MAT_JIT_CACHE else None
         if fn is None:
             def _sw_body(gu: Any, dd: Any) -> Tuple[Any, Any, Any, Any]:
                 qg, sg = mod_linear.requant_2d_fp8(gu.astype(jnp.bfloat16).T, jnp=jnp)
@@ -428,20 +428,101 @@ def _pack_experts_layer(
             rt_mesh.put_host_array_to_global_sharding(jax, np.ascontiguousarray(w2), w2.shape, NamedSharding(mesh, sp_d), dtype=jnp.bfloat16),
             None,
         )
+    tp_ax = "tp" if tp > 1 and "tp" in mesh.axis_names else None
+    sp_e, sp_d = (P(ep_ax), P(ep_ax)) if ep > 1 else ((P(None, None, tp_ax), P(None, tp_ax, None)) if tp > 1 else (P(), P()))
     if not is_fp8:
         b13_l, b2_l = [], []
         for e in range(cfg.num_experts):
-            bg, bu, bd = (_deq_np(src, f"{prefix}.mlp.experts.{e}.{k}_proj.weight", buf) for k in ("gate", "up", "down"))
-            b13_l.append(np.concatenate([bg.T, bu.T], axis=1))
-            b2_l.append(bd.T)
-        w13_h, w2_h = np.stack(b13_l, 0), np.stack(b2_l, 0)
-        sh0 = NamedSharding(mesh, P(ep_ax) if ep > 1 else P())
+            epfx = f"{prefix}.mlp.experts.{e}"
+            bg, bu, bd = (_deq_np(src, f"{epfx}.{k}_proj.weight", buf) for k in ("gate", "up", "down"))
+            if ep == 1 and tp > 1:
+                w13_e = np.concatenate(
+                    [
+                        np.concatenate(
+                            [
+                                slice_tensor_for_rank(f"{epfx}.gate_proj.weight", bg, cfg, tp, r).T,
+                                slice_tensor_for_rank(f"{epfx}.up_proj.weight", bu, cfg, tp, r).T,
+                            ],
+                            axis=1,
+                        )
+                        for r in range(tp)
+                    ],
+                    axis=1,
+                )
+                w2_e = np.concatenate(
+                    [slice_tensor_for_rank(f"{epfx}.down_proj.weight", bd, cfg, tp, r).T for r in range(tp)], axis=0
+                )
+            else:
+                w13_e, w2_e = np.concatenate([bg.T, bu.T], axis=1), bd.T
+            b13_l.append(w13_e)
+            b2_l.append(w2_e)
+        w13_h, w2_h = np.ascontiguousarray(np.stack(b13_l, 0)), np.ascontiguousarray(np.stack(b2_l, 0))
         return (
-            rt_mesh.put_host_array_to_global_sharding(jax, w13_h, w13_h.shape, sh0, dtype=jnp.bfloat16),
+            rt_mesh.put_host_array_to_global_sharding(jax, w13_h, w13_h.shape, NamedSharding(mesh, sp_e), dtype=jnp.bfloat16),
             None,
-            rt_mesh.put_host_array_to_global_sharding(jax, w2_h, w2_h.shape, sh0, dtype=jnp.bfloat16),
+            rt_mesh.put_host_array_to_global_sharding(jax, w2_h, w2_h.shape, NamedSharding(mesh, sp_d), dtype=jnp.bfloat16),
             None,
         )
+
+    def _requant_spmd(w_in: Any, s_in: Any, sp_wi: Any, sp_si: Any, sp_wo: Any, sp_so: Any) -> Tuple[Any, Any]:
+        sh_wi, sh_si = NamedSharding(mesh, sp_wi), NamedSharding(mesh, sp_si)
+        sh_wo, sh_so = NamedSharding(mesh, sp_wo), NamedSharding(mesh, sp_so)
+        ck = (
+            "exp_req",
+            id(jax),
+            id(mesh),
+            str(sp_wi),
+            str(sp_si),
+            str(sp_wo),
+            str(sp_so),
+            tuple(int(d) for d in w_in.shape),
+            str(w_in.dtype),
+            tuple(int(d) for d in s_in.shape),
+        )
+        fn = _EXP_REQ_JIT_CACHE[ck] if ck in _EXP_REQ_JIT_CACHE else None
+        if fn is None:
+            mapped = rt_mesh.shard_map_compat(
+                jax,
+                lambda w, s: requant_experts_block512_device(w, s, jnp),
+                mesh=mesh,
+                in_specs=(sp_wi, sp_si),
+                out_specs=(sp_wo, sp_so),
+            )
+            fn = _cache_jit(
+                _EXP_REQ_JIT_CACHE, ck, jax.jit(mapped, in_shardings=(sh_wi, sh_si), out_shardings=(sh_wo, sh_so))
+            )
+        return fn(w_in, s_in)
+
+    if ep == 1 and tp > 1:
+        b13_tp, b2_tp = [], []
+        for e in range(cfg.num_experts):
+            epfx = f"{prefix}.mlp.experts.{e}"
+            bg, bu, bd = (_deq_np(src, f"{epfx}.{k}_proj.weight", buf) for k in ("gate", "up", "down"))
+            b13_tp.append(
+                np.concatenate(
+                    [
+                        np.concatenate(
+                            [
+                                slice_tensor_for_rank(f"{epfx}.gate_proj.weight", bg, cfg, tp, r).T,
+                                slice_tensor_for_rank(f"{epfx}.up_proj.weight", bu, cfg, tp, r).T,
+                            ],
+                            axis=1,
+                        )
+                        for r in range(tp)
+                    ],
+                    axis=1,
+                )
+            )
+            b2_tp.append(
+                np.concatenate([slice_tensor_for_rank(f"{epfx}.down_proj.weight", bd, cfg, tp, r).T for r in range(tp)], axis=0)
+            )
+        w13_h, w2_h = np.ascontiguousarray(np.stack(b13_tp, 0)), np.ascontiguousarray(np.stack(b2_tp, 0))
+        w13_sh = rt_mesh.put_host_array_to_global_sharding(jax, w13_h, w13_h.shape, NamedSharding(mesh, sp_e), dtype=jnp.bfloat16)
+        w2_sh = rt_mesh.put_host_array_to_global_sharding(jax, w2_h, w2_h.shape, NamedSharding(mesh, sp_d), dtype=jnp.bfloat16)
+        dummy_s = _put(np.ones((1,), np.float32), mesh, P(), jax)
+        q13, sc13 = _requant_spmd(w13_sh, dummy_s, sp_e, P(), sp_e, P(None, None, None, tp_ax))
+        q2, sc2 = _requant_spmd(w2_sh, dummy_s, sp_d, P(), sp_d, P(None, tp_ax, None, None))
+        return q13, sc13, q2, sc2
 
     sp = P(ep_ax) if ep > 1 else P()
     sh_sp = NamedSharding(mesh, sp)
@@ -470,7 +551,7 @@ def _pack_experts_layer(
         for dev_i in sh_sp.addressable_devices:
             sl = idx_map[dev_i][0]
             rng = (0, cfg.num_experts) if sl == slice(None) else (int(sl.start), int(sl.stop))
-            host_sl = chunk_by_range.get(rng)
+            host_sl = chunk_by_range[rng] if rng in chunk_by_range else None
             if host_sl is None:
                 host_sl = np.stack(items[rng[0] : rng[1]], 0)
                 if dt is not None and host_sl.dtype != dt:
@@ -484,22 +565,8 @@ def _pack_experts_layer(
     w2_sh = _put_expert_sharded(b2_all, g2_shp)
     s2_sh = _put_expert_sharded(bs2_all, gs2_shp, np.float32)
 
-    def _requant_spmd(w_in: Any, s_in: Any) -> Tuple[Any, Any]:
-        ck = ("exp_req", id(jax), id(mesh), str(sp), tuple(int(d) for d in w_in.shape), str(w_in.dtype), tuple(int(d) for d in s_in.shape))
-        fn = _EXP_REQ_JIT_CACHE.get(ck)
-        if fn is None:
-            mapped = rt_mesh.shard_map_compat(
-                jax,
-                lambda w, s: requant_experts_block512_device(w, s, jnp),
-                mesh=mesh,
-                in_specs=(sp, sp),
-                out_specs=(sp, sp),
-            )
-            fn = _cache_jit(_EXP_REQ_JIT_CACHE, ck, jax.jit(mapped, in_shardings=(sh_sp, sh_sp), out_shardings=(sh_sp, sh_sp)))
-        return fn(w_in, s_in)
-
-    q13, sc13 = _requant_spmd(w13_sh, s13_sh)
-    q2, sc2 = _requant_spmd(w2_sh, s2_sh)
+    q13, sc13 = _requant_spmd(w13_sh, s13_sh, sp, sp, sp, sp)
+    q2, sc2 = _requant_spmd(w2_sh, s2_sh, sp, sp, sp, sp)
     return q13, sc13, q2, sc2
 
 
@@ -562,7 +629,7 @@ def load_spmd_stage_weights(
     devs = list(stage_devices) if stage_devices is not None else w_pp.select_stage_devices(mode_cfg, cfg_map=cfg_map)
     src = w_rc.TensorSource.from_config(cfg_map)
     lpfx, epfx, npfx = w_qb.detect_checkpoint_prefixes(src)
-    is_fp8 = is_fp8_checkpoint(str(cfg_map.get("model_path", "")), source=src, raw_cfg=cfg.quantization_config)
+    is_fp8 = is_fp8_checkpoint(str(cfg_map["model_path"] if "model_path" in cfg_map else ""), source=src, raw_cfg=cfg.quantization_config)
     tp = max(1, int(mode_cfg.prefill_tp_size), int(mode_cfg.decode_tp_size))
     ep = max(1, int(mode_cfg.prefill_ep_size), int(mode_cfg.decode_ep_size))
     pre_m = rt_mesh.build_stage_mesh(
@@ -589,7 +656,7 @@ def load_spmd_stage_weights(
         lm_w = None
     by_l = w_qb.group_layer_keys(src, lpfx)
     layers_out: List[Qwen35LayerWeights] = []
-    for li, buf in w_rc.iter_layer_buffers(src, [(i, by_l.get(i, [])) for i in stage.loaded_layers()], lookahead=3):
+    for li, buf in w_rc.iter_layer_buffers(src, [(i, by_l[i] if i in by_l else []) for i in stage.loaded_layers()], lookahead=3):
         p, kind = f"{lpfx}{li}", cfg.layer_kind(li)
         ln1 = _load_f32(src, f"{p}.input_layernorm.weight", buf, pre_m, jax, jnp)
         ln2 = _load_f32(src, f"{p}.post_attention_layernorm.weight", buf, pre_m, jax, jnp)

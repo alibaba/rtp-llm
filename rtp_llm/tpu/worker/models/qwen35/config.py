@@ -50,8 +50,13 @@ def _is_map(obj: Any) -> bool:
     return type(obj) in (dict, MappingProxyType)
 
 
+def _m(d: Optional[Mapping[str, Any]], k: str, default: Any = None) -> Any:
+    return d[k] if (d is not None and k in d) else default
+
+
 def _req_int(d: Mapping[str, Any], k: str, default: Optional[int] = None, *, min_val: int = 1) -> int:
-    v = default if d.get(k) is None and default is not None else d.get(k, default)
+    raw_v = d[k] if k in d else default
+    v = default if raw_v is None and default is not None else raw_v
     if type(v) is not int or v < min_val:
         raise Qwen35ConfigError(f"Qwen3.5 {k!r} must be int >= {min_val}, got {v!r}")
     return int(v)
@@ -246,14 +251,15 @@ class Qwen35Config:
     def from_dict(cls, raw: Mapping[str, Any]) -> "Qwen35Config":
         if not _is_map(raw):
             raise Qwen35ConfigError(f"config must be mapping, got {type(raw).__name__}")
-        text = raw.get("text_config") if _is_map(raw.get("text_config")) else raw
-        raw_mt = str(raw.get("model_type") or "")
-        text_mt = str(text.get("model_type") or raw.get("model_type") or "qwen3_5")
+        tc = _m(raw, "text_config")
+        text = tc if _is_map(tc) else raw
+        raw_mt = str(_m(raw, "model_type") or "")
+        text_mt = str(_m(text, "model_type") or raw_mt or "qwen3_5")
         if (raw_mt and raw_mt not in QWEN35_MODEL_TYPES) or (text_mt and text_mt not in QWEN35_MODEL_TYPES):
             raise Qwen35ConfigError(f"unexpected model_type {raw_mt!r} / {text_mt!r}")
         nl = _req_int(text, "num_hidden_layers")
         iv = _req_int(text, "full_attention_interval", 4)
-        if text.get("layer_types") is None:
+        if _m(text, "layer_types") is None:
             lt = tuple(LAYER_FULL if ((i + 1) % iv == 0) else LAYER_LINEAR for i in range(nl))
         else:
             lt = tuple(str(x) for x in text["layer_types"])
@@ -266,50 +272,50 @@ class Qwen35Config:
         nv = _req_int(text, "linear_num_value_heads")
         if nh % nkv != 0 or nv < nk or nv % nk != 0:
             raise Qwen35ConfigError(f"head divisibility invalid: attn={nh}/{nkv}, gdn={nv}/{nk}")
-        rp = text.get("rope_parameters") or text.get("rope_scaling") or raw.get("rope_parameters") or {}
-        sec_r = tuple(int(x) for x in rp.get("mrope_section", ROPE_DEFAULT_SECTION))
+        rp = _m(text, "rope_parameters") or _m(text, "rope_scaling") or _m(raw, "rope_parameters") or {}
+        sec_r = tuple(int(x) for x in _m(rp, "mrope_section", ROPE_DEFAULT_SECTION))
         sec = (sec_r[0], sec_r[1], sec_r[2]) if len(sec_r) >= 3 else ROPE_DEFAULT_SECTION
-        pf = float(rp.get("partial_rotary_factor", text.get("partial_rotary_factor", ROPE_DEFAULT_PARTIAL)))
+        pf = float(_m(rp, "partial_rotary_factor", _m(text, "partial_rotary_factor", ROPE_DEFAULT_PARTIAL)))
         if pf <= 0.0 or int(round(hd * pf)) < 2 or int(round(hd * pf)) % 2 != 0:
             raise Qwen35ConfigError(f"invalid partial_rotary_factor={pf} for head_dim={hd}")
-        qcfg = raw.get("quantization_config") or text.get("quantization_config")
+        qcfg = _m(raw, "quantization_config") or _m(text, "quantization_config")
         return cls(
-            tuple(str(a) for a in raw.get("architectures", ())),
+            tuple(str(a) for a in _m(raw, "architectures", ())),
             raw_mt or text_mt,
             text_mt,
             _req_int(text, "hidden_size"),
             nl,
             _req_int(text, "vocab_size"),
             _req_int(text, "max_position_embeddings", 32768),
-            float(text.get("rms_norm_eps", 1e-6)),
-            bool(raw.get("tie_word_embeddings", text.get("tie_word_embeddings", False))),
+            float(_m(text, "rms_norm_eps", 1e-6)),
+            bool(_m(raw, "tie_word_embeddings", _m(text, "tie_word_embeddings", False))),
             lt,
             iv,
-            tuple(int(i) for i in text.get("mlp_only_layers", ())),
+            tuple(int(i) for i in _m(text, "mlp_only_layers", ())),
             nk,
             nv,
             _req_int(text, "linear_key_head_dim", 128),
             _req_int(text, "linear_value_head_dim", 128),
             _req_int(text, "linear_conv_kernel_dim", 4),
-            str(text.get("mamba_ssm_dtype", "float32")),
+            str(_m(text, "mamba_ssm_dtype", "float32")),
             nh,
             nkv,
             hd,
-            bool(text.get("attention_bias", False)),
-            bool(text.get("attn_output_gate", True)),
-            float(rp.get("rope_theta", text.get("rope_theta", ROPE_DEFAULT_THETA))),
+            bool(_m(text, "attention_bias", False)),
+            bool(_m(text, "attn_output_gate", True)),
+            float(_m(rp, "rope_theta", _m(text, "rope_theta", ROPE_DEFAULT_THETA))),
             pf,
-            bool(rp.get("mrope_interleaved", True)),
+            bool(_m(rp, "mrope_interleaved", True)),
             sec,
             _req_int(text, "num_experts", 0, min_val=0),
             _req_int(text, "num_experts_per_tok", 0, min_val=0),
             _req_int(text, "moe_intermediate_size", 0, min_val=0),
             _req_int(text, "shared_expert_intermediate_size", 0, min_val=0),
             _req_int(text, "intermediate_size", 0, min_val=0),
-            str(text.get("hidden_act", "silu")),
-            str(text.get("dtype", text.get("torch_dtype", "bfloat16"))),
+            str(_m(text, "hidden_act", "silu")),
+            str(_m(text, "dtype", _m(text, "torch_dtype", "bfloat16"))),
             _req_int(text, "mtp_num_hidden_layers", 0, min_val=0),
-            bool(text.get("mtp_use_dedicated_embeddings", False)),
+            bool(_m(text, "mtp_use_dedicated_embeddings", False)),
             dict(qcfg) if _is_map(qcfg) else None,
         )
 
@@ -498,7 +504,7 @@ def resolve_runner_mode(cfg_map: Optional[Mapping[str, Any]], qcfg: Qwen35Config
     cfg = dict(cfg_map or {})
     if "visible_devices" in cfg:
         vis: Optional[int] = int(cfg["visible_devices"])
-    elif cfg.get("device_indices") is not None:
+    elif _m(cfg, "device_indices") is not None:
         vis = len(rt_mesh.select_worker_devices(w_sb.require_worker_jax()[0].devices(), cfg))
     elif "jax" in sys.modules:
         vis = len(w_sb.require_worker_jax()[0].devices())
@@ -521,10 +527,10 @@ def resolve_qwen35_s_max(cfg_map: Optional[Mapping[str, Any]], *, gdn_slots: int
     slots = max(1, int(gdn_slots))
     if cfg_map is not None:
         for key in ("prefill_s_max", "prefill_seq_capacity", "spmd_prefill_seq_cap"):
-            if (raw := cfg_map.get(key)) is not None and int(raw) > 0:
+            if (raw := _m(cfg_map, key)) is not None and int(raw) > 0:
                 return max(1, min(slots, int(raw)))
-    pd_role = str((cfg_map or {}).get("pd_role") or "").strip().lower()
-    max_ctx = int((cfg_map or {}).get("max_context_batch_size") or 0)
+    pd_role = str(_m(cfg_map, "pd_role") or "").strip().lower()
+    max_ctx = int(_m(cfg_map, "max_context_batch_size") or 0)
     if max_ctx == 1 or (pd_role == "prefill" and max_ctx <= 0):
         return 1
     if max_ctx > 1:
@@ -547,7 +553,7 @@ def resolve_qwen35_prefill_contract(
     cp_s, tp_s = max(1, int(cp_size)), max(1, int(tp_size))
     ps, ppr = max(1, int(page_tokens)), max(1, int(pages_per_rank))
     pre_cap = max(1, int(kv_num_blocks) if (cp_s > 1 and kv_num_blocks is not None) else (ppr * cp_s if cp_s > 1 else ppr))
-    raw_qb = None if not cfg_map else cfg_map.get("prefill_token_buckets")
+    raw_qb = _m(cfg_map, "prefill_token_buckets")
     if raw_qb:
         qb = rt_meta.positive_buckets(raw_qb, "prefill_token_buckets")
     else:
@@ -560,7 +566,7 @@ def resolve_qwen35_prefill_contract(
     p_max_ov: Optional[int] = None
     if cfg_map is not None:
         for key in ("pages_per_seq", "decode_pages_per_seq"):
-            if (raw_p := cfg_map.get(key)) is not None and int(raw_p) > 0:
+            if (raw_p := _m(cfg_map, key)) is not None and int(raw_p) > 0:
                 p_max_ov = int(raw_p)
                 break
     if p_max_ov is not None:

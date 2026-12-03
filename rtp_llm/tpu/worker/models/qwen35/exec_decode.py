@@ -25,6 +25,7 @@ from rtp_llm.tpu.worker.models.qwen35.batching import (
 from rtp_llm.tpu.worker.models.qwen35.config import (
     LAYER_FULL,
     LAYER_LINEAR,
+    _m,
     local_qwen35_config,
     mrope_cos_sin_device,
     resolve_qwen35_prefill_contract,
@@ -77,10 +78,10 @@ class Qwen35SpmdExecutor:
         self.owner_map = RequestOwnerMap(kv_pool.kv_shards, kv_pool.pages_per_rank, allow_lru_evict=not self._reuse_cache)
         self.pages_per_seq = resolve_fixed_pages_per_seq(self.cfg, kv_pool.pages_per_rank, kv_pool.page_tokens, cfg_map)
         w_sb.require_worker_jax()
-        pools_map = (cfg_map or {}).get("pools")
+        pools_map = _m(cfg_map, "pools")
         gdn_slots = int(
-            (cfg_map or {}).get("state_slots")
-            or (pools_map.get("state_slots") if type(pools_map) is dict else 0)
+            _m(cfg_map, "state_slots")
+            or (_m(pools_map, "state_slots") if type(pools_map) is dict else 0)
             or 64
         )
         self.prefill_contract = resolve_qwen35_prefill_contract(
@@ -93,14 +94,14 @@ class Qwen35SpmdExecutor:
             gdn_slots=gdn_slots,
             kv_num_blocks=kv_pool.num_blocks,
         )
-        self._pd_role = str((cfg_map or {}).get("pd_role") or "").strip().lower()
+        self._pd_role = str(_m(cfg_map, "pd_role") or "").strip().lower()
         self._warmup_capture_aux = bool(
-            (cfg_map or {}).get("warmup_capture_aux", False)
-            or (cfg_map or {}).get("capture_aux_hidden", False)
+            _m(cfg_map, "warmup_capture_aux", False)
+            or _m(cfg_map, "capture_aux_hidden", False)
             or self.cfg.mtp_num_hidden_layers > 0
-            or int((cfg_map or {}).get("gen_num_per_cycle") or 1) > 1
-            or int((cfg_map or {}).get("num_nextn_predict_layers") or 0) > 0
-            or (cfg_map or {}).get("mtp_num_blocks") is not None
+            or int(_m(cfg_map, "gen_num_per_cycle") or 1) > 1
+            or int(_m(cfg_map, "num_nextn_predict_layers") or 0) > 0
+            or _m(cfg_map, "mtp_num_blocks") is not None
         )
         self._prefill_buckets = self.prefill_contract.q_buckets
         dec_b = resolve_decode_buckets(cfg_map, dp_size=self.mode_cfg.decode_dp_size)
@@ -145,7 +146,7 @@ class Qwen35SpmdExecutor:
         self.warmed_decode_buckets: List[int] = []
         self._rep_pre = rt_mesh.make_sharding(weights.prefill_mesh, ())
         self._rep_dec = rt_mesh.make_sharding(weights.decode_mesh, ())
-        raw_taps = None if cfg_map is None else cfg_map.get("reuse_tap_slots")
+        raw_taps = _m(cfg_map, "reuse_tap_slots")
         self._reuse_tap_slots_explicit: Optional[int] = (
             max(0, int(raw_taps)) if (self._reuse_cache and self._p_gdn > 0 and raw_taps is not None) else None
         )
@@ -164,9 +165,9 @@ class Qwen35SpmdExecutor:
         return int(self._s_max)
 
     def zero_mm_buffers(self, tb: int, tok_sh: Any, pos_sh: Any) -> Tuple[Any, Any]:
-        cached = self._zero_mm_cache.get(int(tb))
-        if cached is not None:
-            return cached
+        key = int(tb)
+        if key in self._zero_mm_cache:
+            return self._zero_mm_cache[key]
         jax, _, jnp = w_sb.require_worker_jax()
         mm_emb = jax.device_put(jnp.zeros((int(tb), int(self.cfg.hidden_size)), jnp.bfloat16), tok_sh)
         mm_mask = jax.device_put(jnp.zeros((int(tb),), jnp.bool_), pos_sh)
@@ -605,7 +606,17 @@ class Qwen35SpmdExecutor:
             bb, dp_owners = decode_bucket_of(max(1, n_s), resolve_decode_buckets(cfg_map, dp_size=1)), None
         pps = self.pages_per_seq
         pk = self.owner_map.pack_dp_batch(
-            keys, token_ids, seq_lens, block_tables, gdn_st, hidden_in, bb, pps, kv_pool=self.kv, owners=dp_owners
+            keys,
+            token_ids,
+            seq_lens,
+            block_tables,
+            gdn_st,
+            hidden_in,
+            bb,
+            pps,
+            kv_pool=self.kv,
+            owners=dp_owners,
+            dp_sharded=(dp_s > 1),
         )
         c_list, r_list, has_g = _prepare_per_layer_gdn_in(
             gdn_st, bb, self._p_gdn, pk.orig_to_slot, self.cfg, self.tp_size, mesh, jax, jnp, dp_ax=dax

@@ -26,7 +26,7 @@ from rtp_llm.tpu.worker.models.qwen35.batching import (
 )
 from rtp_llm.tpu.worker.models.qwen35.config import (
     DEFAULT_DECODE_BUCKETS, DEFAULT_KV_PAGE_TOKENS, LAYER_FULL, Q_CHUNK, TAG_DRAFT_KV, TAG_FULL_ATTN_KV, TAG_GDN_STATE,
-    Qwen35Config, Qwen35ConfigError, check_qwen35_tp_alignment, gmm_rhs_pre_enabled, resolve_pp_stage,
+    Qwen35Config, Qwen35ConfigError, _m, check_qwen35_tp_alignment, gmm_rhs_pre_enabled, resolve_pp_stage,
     resolve_runner_mode,
 )
 from rtp_llm.tpu.worker.models.qwen35.exec_decode import Qwen35SpmdExecutor
@@ -51,13 +51,16 @@ FACES: Tuple[Dict[str, str], ...] = tuple(
 )
 
 
+_WIRE_TAGS = {
+    "full": "full", "full_attn": "full", "full_attn_kv": "full",
+    "linear": "linear", "gdn": "linear", "gdn_state": "linear",
+    "draft": TAG_DRAFT_KV, "draft_kv": TAG_DRAFT_KV,
+}
+
+
 def parse_qwen35_wire_tag(tag: Optional[str]) -> Tuple[str, int, int, int]:
     t = str(tag or "full").strip()
-    norm = {
-        "full": "full", "full_attn": "full", "full_attn_kv": "full",
-        "linear": "linear", "gdn": "linear", "gdn_state": "linear",
-        "draft": TAG_DRAFT_KV, "draft_kv": TAG_DRAFT_KV,
-    }.get(t.split("@", 1)[0].lower())
+    norm = _m(_WIRE_TAGS, t.split("@", 1)[0].lower())
     if norm is None:
         raise NotImplementedError(f"unknown Qwen3.5 wire tag {tag!r}")
     return (norm, *rt_pd.parse_wire_tag_modifiers([m for m in t.split("@")[1:] if m], t, "qwen35"))
@@ -119,7 +122,7 @@ def _copy_spmd_full_blocks(
     src_locs = [pre_view.block_loc(s, allocate=False) for s in srcs]
     rep = jax.sharding.NamedSharding(pre_view.mesh, jax.sharding.PartitionSpec())
     ck = (id(jax), pre_view.sharding)
-    pair = _FULL_COPY_CACHE.get(ck)
+    pair = _m(_FULL_COPY_CACHE, ck)
     if pair is None:
         gather = jax.jit(lambda a, ri, pi: a[ri, pi])
         scatter = jax.jit(lambda a, ri, pi, v: a.at[ri, pi].set(v), out_shardings=pre_view.sharding)
@@ -159,8 +162,8 @@ class Qwen35PdKvWireMixin(rt_pd.PdKvWireMixinBase):
             raise NotImplementedError("Qwen35Runner is not initialized; call init() first")
         cfg = self.qwen35_config
         lays = tuple(self._executor.stage_gdn_layers) if self._executor is not None else tuple(cfg.gdn_layers)
-        sdt = str(self.config.get("ssm_state_dtype") or cfg.mamba_ssm_dtype or "float32")
-        cdt = str(self.config.get("conv_state_dtype") or ("bfloat16" if str(cfg.dtype).lower() in ("bfloat16", "bf16", "float16", "fp16") else "float32"))
+        sdt = str(_m(self.config, "ssm_state_dtype") or cfg.mamba_ssm_dtype or "float32")
+        cdt = str(_m(self.config, "conv_state_dtype") or ("bfloat16" if str(cfg.dtype).lower() in ("bfloat16", "bf16", "float16", "fp16") else "float32"))
         return cfg, lays, sdt, cdt
 
     def _req_draft_pool(self) -> SpmdDraftKvPool:
@@ -195,13 +198,13 @@ class Qwen35PdKvWireMixin(rt_pd.PdKvWireMixinBase):
             for l in nl:
                 li = lays.index(l)
                 for b in nb:
-                    if (sp := cyc._staged_linear.get((b, l))) is not None:
+                    if (sp := _m(cyc._staged_linear, (b, l))) is not None:
                         ssm, conv = sp[0], sp[1]
                     elif (lp := cyc.linear_checkpoint_layer(b, li)) is not None:
                         ssm, conv = lp[0], lp[1]
-                    elif (st := cyc._states.get(cyc._blk_to_key.get(b, b))) is not None and st.recurrent[li] is not None and st.conv[li] is not None:
+                    elif (st := _m(cyc._states, _m(cyc._blk_to_key, b, b))) is not None and st.recurrent[li] is not None and st.conv[li] is not None:
                         ssm, conv = _clone_arr(st.recurrent[li])[0], _clone_arr(st.conv[li])[0]
-                    elif b in cyc._active_linear_blocks or str(self.config.get("pd_role") or "").strip().lower() == "prefill":
+                    elif b in cyc._active_linear_blocks or str(_m(self.config, "pd_role") or "").strip().lower() == "prefill":
                         raise RuntimeError(
                             f"missing active linear/GDN state for block {b} (layer {l}): "
                             f"not in _staged_linear, _linear_ckpts, or _states"
@@ -259,7 +262,7 @@ class Qwen35PdKvWireMixin(rt_pd.PdKvWireMixinBase):
                     ssm_r = np.ascontiguousarray(ssm_w.astype(np.float32).swapaxes(-1, -2))
                     conv_r = np.ascontiguousarray(conv_w.astype(np.float32).T)
                     if tps > 1:
-                        cs, cc = cyc._staged_linear.get((b, l), (np.zeros((nv, dk, dv), np.float32), np.zeros((cfg.gdn_conv_dim, km1), np.float32)))
+                        cs, cc = _m(cyc._staged_linear, (b, l), (np.zeros((nv, dk, dv), np.float32), np.zeros((cfg.gdn_conv_dim, km1), np.float32)))
                         ssm_r, conv_r = rt_pd.reassemble_linear_tp_shard(
                             cs, cc, ssm_r, conv_r, tpr, tps, num_k_heads=nk, num_v_heads=nv, k_dim=dk, v_dim=dv, conv_channel_first=True,
                         )
@@ -292,7 +295,7 @@ class Qwen35MtpMixin(mod_mtp.MtpRunnerMixin):
         jax, _, jnp = w_sb.require_worker_jax()
         p = self._mtp_proposer
         ck = ("fmap_pad", tuple(int(d) for d in ids_dev.shape), int(b_pad), int(rw), id(sh))
-        if (fn := p._step_jits.get(ck)) is None:
+        if (fn := _m(p._step_jits, ck)) is None:
             pad_spec = ((0, max(0, b_pad - int(ids_dev.shape[0]))), (0, max(0, rw - int(ids_dev.shape[1]))))
             j_fn = lambda x, _ps=pad_spec, _bp=b_pad, _rw=rw: jnp.pad(x, _ps)[:_bp, :_rw]
             out_sh = (sh if rt_mesh.is_sharding_target(sh) else jax.sharding.SingleDeviceSharding(sh)) if sh is not None else None
@@ -315,7 +318,7 @@ class Qwen35MtpMixin(mod_mtp.MtpRunnerMixin):
             paired = mod_mtp.mtp_hidden_from_wire(w.data, list(w.shape))
         mm_kw = mod_mtp._resolve_commit_mm_kwargs(prop_obj, inputs, "commit_and_propose")
         res = prop_obj.commit_and_propose(acc, paired, tables, kv_lens, num_tokens, defer_ids=True, **mm_kw)
-        req_slots, subst = inputs.get(MTP_INPUT_REQUEST_SLOTS), self.token_substitutor
+        req_slots, subst = _m(inputs, MTP_INPUT_REQUEST_SLOTS), self.token_substitutor
         if req_slots is not None and subst is not None and subst.enabled and res.draft_ids_device is not None:
             import jax
             sh = self._mtp_round_future_map_sharding()
@@ -330,7 +333,7 @@ class Qwen35MtpMixin(mod_mtp.MtpRunnerMixin):
                 self.update_device_future_map(sl_dev, ids_upd, sharding_or_device=sh)
             else:
                 self.update_device_future_map(sl_dev, ids_upd)
-        skip = bool(inputs.get(MTP_INPUT_SKIP_WIRE_HIDDENS, True))
+        skip = bool(_m(inputs, MTP_INPUT_SKIP_WIRE_HIDDENS, True))
         rf = rt_async.SpecRoundFuture(
             draft_ids_device=res.draft_ids_device, kv_lens_after=res.kv_lens_after,
             hidden_lens=res.hidden_lens or [len(r) for r in acc], hiddens=res.hiddens,
@@ -373,8 +376,8 @@ def run_boundary_split_forward(
     rids, toks, ps = rt_meta.explicit_row_request_ids(inputs), list(inputs[INPUT_TOKEN_IDS]), int(runner.kv_page_tokens)
     max_pref = int(runner._executor.prefill_contract.q_chunk) if runner._executor is not None else Q_CHUNK
     stride = max(ps, (int(chunk_stride) // max(1, ps)) * max(1, ps) if chunk_stride is not None else max_pref)
-    cap_aux, last_only = bool(inputs.get(INPUT_CAPTURE_AUX_HIDDEN, False)), bool(inputs.get(INPUT_LAST_TOKEN_ONLY, False))
-    cyc, (mmf, _), mr, cbt = runner._gdn_state_cycle(), mod_mm.decode_mm_features(inputs), mod_mm.parse_mrope_positions(inputs, int(cu[-1])), inputs.get(INPUT_CACHE_BLOCK_TABLES)
+    cap_aux, last_only = bool(_m(inputs, INPUT_CAPTURE_AUX_HIDDEN, False)), bool(_m(inputs, INPUT_LAST_TOKEN_ONLY, False))
+    cyc, (mmf, _), mr, cbt = runner._gdn_state_cycle(), mod_mm.decode_mm_features(inputs), mod_mm.parse_mrope_positions(inputs, int(cu[-1])), _m(inputs, INPUT_CACHE_BLOCK_TABLES)
     h_ch: List[Any] = []
     a_ch: List[Any] = []
     dec = lambda w: rt_bf16.bf16_u16_to_f32(np.frombuffer(w[0], np.uint16).reshape(tuple(w[2])))
@@ -406,8 +409,8 @@ def run_boundary_split_forward(
 
 
 def _linear_bts_from_inputs(inputs: Mapping[str, Any], n_seqs: int, *, page_size: Optional[int] = None) -> Optional[List[List[Optional[int]]]]:
-    cbt = inputs.get(INPUT_CACHE_BLOCK_TABLES)
-    if type(cbt) is dict and type(cbt.get("linear")) in (list, tuple):
+    cbt = _m(inputs, INPUT_CACHE_BLOCK_TABLES)
+    if type(cbt) is dict and type(_m(cbt, "linear")) in (list, tuple):
         return [_cbt_linear_raw_row(inputs, i, page_size=page_size) for i in range(n_seqs)]
     return None
 
@@ -503,7 +506,7 @@ def dispatch_qwen35_step(runner: Any, inputs: Mapping[str, Any], *, hidden_in: A
             resolved_tok_dev.append(res)
             return res
         tok_res = _resolve_toks
-    sl, cu, bts, mode = list(eff[INPUT_SEQ_LENS]), list(eff[INPUT_CU_SEQLENS]), list(eff.get(INPUT_BLOCK_TABLES, ())), str(eff.get(INPUT_MODE, MODE_PREFILL))
+    sl, cu, bts, mode = list(eff[INPUT_SEQ_LENS]), list(eff[INPUT_CU_SEQLENS]), list(_m(eff, INPUT_BLOCK_TABLES, ())), str(_m(eff, INPUT_MODE, MODE_PREFILL))
     lin_bts = _linear_bts_from_inputs(eff, len(sl), page_size=runner.kv_page_tokens)
     if runner.reuse_cache and runner._gdn_cycle is not None:
         invalidate_overwritten_blocks(runner._gdn_cycle, sl, cu, bts, runner.kv_page_tokens, linear_block_tables=lin_bts)
@@ -544,8 +547,8 @@ def dispatch_qwen35_step(runner: Any, inputs: Mapping[str, Any], *, hidden_in: A
     mr = mod_mm.parse_mrope_positions(eff, tot)
     vl_kw = mod_mm.select_vl_kwargs(runner._run_executor, mm_features=mmf, mm_feature_locs=mml, mrope_positions=mr, all_decode=all_decode, seq_lens=sl, hidden_in=hidden_in)
     sks = [(k if k is not None else hk) for k, hk in zip(cyc.last_plan.keys, request_row_keys(eff))] if (cyc.last_plan is not None and len(cyc.last_plan.keys) == len(sl)) else request_row_keys(eff)
-    cap_aux = bool(eff.get(INPUT_CAPTURE_AUX_HIDDEN, False))
-    last_only = (not all_decode) and bool(eff.get(INPUT_LAST_TOKEN_ONLY, False))
+    cap_aux = bool(_m(eff, INPUT_CAPTURE_AUX_HIDDEN, False))
+    last_only = (not all_decode) and bool(_m(eff, INPUT_LAST_TOKEN_ONLY, False))
     canon_starts: Optional[List[int]] = None
     if not all_decode and tok_res is not None and runner._executor is not None and len(sl) <= runner._executor._s_max:
         pl_c = resolve_mixed_batch_plan(sl, cu, bts, mode=mode)
@@ -560,11 +563,11 @@ def dispatch_qwen35_step(runner: Any, inputs: Mapping[str, Any], *, hidden_in: A
         resolved_tok_dev=(resolved_tok_dev[-1] if resolved_tok_dev else None),
         canon_starts=canon_starts, mrope_pos=mr,
     )
-    if runner.reuse_cache and not bool(eff.get(INPUT_IS_TARGET_VERIFY)):
+    if runner.reuse_cache and not bool(_m(eff, INPUT_IS_TARGET_VERIFY)):
         _persist_reuse_checkpoints(cyc, eff, out, sl, cu, bts, runner.kv_page_tokens, sks)
     if not all_decode:
         hid = out.hidden
-        if out.is_last_only and cap_aux and out.pre_norm_bf16_bucket is not None and bool(eff.get(INPUT_CACHE_DEVICE_HIDDEN)):
+        if out.is_last_only and cap_aux and out.pre_norm_bf16_bucket is not None and bool(_m(eff, INPUT_CACHE_DEVICE_HIDDEN)):
             lt_idx = rt_meta.last_token_indices({**eff, INPUT_CAPTURE_AUX_HIDDEN: False}, tot)
             return (
                 _DeviceOnlyAuxFuture(hid, out.pre_norm_bf16_bucket, lt_idx=lt_idx, total_tokens=tot),
@@ -584,18 +587,18 @@ def dispatch_qwen35_step(runner: Any, inputs: Mapping[str, Any], *, hidden_in: A
 
 class _BucketedSpecCache(rt_asp.DeviceSpecStateCache):
     def resolve_spec_inputs(self, inputs: Mapping[str, Any]) -> Dict[str, Any]:
-        out, prefer_aux = dict(inputs), bool(inputs.get(MTP_INPUT_USE_AUX_HIDDEN, True))
-        if (p_hdl := out.get(MTP_INPUT_PAIRED_HIDDENS_HANDLE)) is not None and out.get(MTP_INPUT_PAIRED_HIDDENS) is None:
+        out, prefer_aux = dict(inputs), bool(_m(inputs, MTP_INPUT_USE_AUX_HIDDEN, True))
+        if (p_hdl := _m(out, MTP_INPUT_PAIRED_HIDDENS_HANDLE)) is not None and _m(out, MTP_INPUT_PAIRED_HIDDENS) is None:
             if (entry := self.get(int(p_hdl))) is None:
                 raise KeyError(f"device_hidden_handle {p_hdl} not found in DeviceSpecStateCache")
             raw = entry.aux if (prefer_aux and entry.aux is not None) else entry.hidden
             if raw is None:
                 raise KeyError(f"device_hidden_handle {p_hdl} has no cached hidden/aux tensor")
             out[MTP_INPUT_PAIRED_HIDDENS] = mod_mtp.DevicePairedHiddens(
-                rt_asp._concat_device_aux(raw), rows=out.get(MTP_INPUT_PAIRED_HIDDEN_ROWS),
+                rt_asp._concat_device_aux(raw), rows=_m(out, MTP_INPUT_PAIRED_HIDDEN_ROWS),
             )
-        if (s_hdl := out.get(MTP_INPUT_SEED_HIDDENS_HANDLE)) is not None and out.get(MTP_INPUT_SEED_HIDDENS) is None:
-            out[MTP_INPUT_SEED_HIDDENS] = self.get_device_tensor(int(s_hdl), prefer_aux=prefer_aux, rows=out.get(MTP_INPUT_PAIRED_HIDDEN_ROWS))
+        if (s_hdl := _m(out, MTP_INPUT_SEED_HIDDENS_HANDLE)) is not None and _m(out, MTP_INPUT_SEED_HIDDENS) is None:
+            out[MTP_INPUT_SEED_HIDDENS] = self.get_device_tensor(int(s_hdl), prefer_aux=prefer_aux, rows=_m(out, MTP_INPUT_PAIRED_HIDDEN_ROWS))
         return out
 
 
@@ -612,7 +615,7 @@ class Qwen35Runner(Qwen35PdKvWireMixin, Qwen35MtpMixin, TpuSpmdRunner):
 
     def init_plan(self) -> None:
         cfg = self.config
-        if not (mp := str(cfg.get("model_path", "") or "").strip()):
+        if not (mp := str(_m(cfg, "model_path", "") or "").strip()):
             raise Qwen35ConfigError("Qwen35Runner requires model_path")
         self.qwen35_config = Qwen35Config.from_dir(mp)
         self.stage_selection = resolve_pp_stage(cfg, self.qwen35_config.num_hidden_layers)
@@ -620,7 +623,7 @@ class Qwen35Runner(Qwen35PdKvWireMixin, Qwen35MtpMixin, TpuSpmdRunner):
         self.stage_first, self.stage_last = self.stage_selection.is_first_stage, self.stage_selection.is_last_stage
         self.layers, self.is_first_stage, self.is_last_stage = tuple(self.loaded_layers), self.stage_first, self.stage_last
         self.mode_cfg = resolve_runner_mode(cfg, self.qwen35_config)
-        self.tp_size = max(self.mode_cfg.prefill_tp_size, self.mode_cfg.decode_tp_size, max(1, int(cfg.get("tp_size") or 1)))
+        self.tp_size = max(self.mode_cfg.prefill_tp_size, self.mode_cfg.decode_tp_size, max(1, int(_m(cfg, "tp_size") or 1)))
         if self.tp_size > 1:
             check_qwen35_tp_alignment(self.qwen35_config, self.tp_size)
         self.decode_jit = decode_jit_enabled(cfg)
@@ -629,7 +632,7 @@ class Qwen35Runner(Qwen35PdKvWireMixin, Qwen35MtpMixin, TpuSpmdRunner):
         self.mtp_enabled = bool(self.qwen35_config.mtp_num_hidden_layers > 0 and self.mtp_num_blocks is not None)
         self._parse_pools()
         self.reuse_cache = bool(rt_meta.resolve_flag(cfg, "reuse_cache", default=False).value)
-        rw = max(2, int(cfg.get("gen_num_per_cycle") or (self.qwen35_config.mtp_num_hidden_layers + 1))) if self.mtp_enabled else 1
+        rw = max(2, int(_m(cfg, "gen_num_per_cycle") or (self.qwen35_config.mtp_num_hidden_layers + 1))) if self.mtp_enabled else 1
         cap = max(64, int(self.state_slots or 64))
         self._init_async_runner(cfg, chain_name="qwen35_async_chain", capacity=cap, row_width=rw, reset_fn=lambda ids: on_qwen35_async_reset(self, ids))
         if self.async_chain is not None:
@@ -638,21 +641,21 @@ class Qwen35Runner(Qwen35PdKvWireMixin, Qwen35MtpMixin, TpuSpmdRunner):
         self._plan_ready = True
 
     def _parse_pools(self) -> None:
-        raw = self.config.get("pools")
+        raw = _m(self.config, "pools")
         if type(raw) is not dict:
             raise ValueError(f"pools 须为 dict，got {type(raw).__name__}")
         if unk := sorted(set(raw) - {TAG_GDN_STATE, TAG_FULL_ATTN_KV, TAG_DRAFT_KV}):
             raise ValueError(f"pools 未知 tag {unk}")
-        if (st := raw.get(TAG_GDN_STATE)) is None:
+        if (st := _m(raw, TAG_GDN_STATE)) is None:
             raise ValueError(f"pools 缺 {TAG_GDN_STATE!r}")
         self.state_slots, self.state_compact = mamba_budget.resolve_state_slots(TAG_GDN_STATE, st if type(st) is dict else {"slots": st})
-        if (kv := raw.get(TAG_FULL_ATTN_KV)) is None:
+        if (kv := _m(raw, TAG_FULL_ATTN_KV)) is None:
             raise ValueError(f"pools 缺 {TAG_FULL_ATTN_KV!r}")
-        kvd, dr = (kv if type(kv) is dict else {"num_blocks": kv}), raw.get(TAG_DRAFT_KV)
-        self.kv_num_blocks = rt_rb.positive_pool_field(TAG_FULL_ATTN_KV, "num_blocks", kvd.get("num_blocks"))
-        self.kv_page_tokens = self.page_size = rt_rb.positive_pool_field(TAG_FULL_ATTN_KV, "page_size", kvd.get("page_size"), DEFAULT_KV_PAGE_TOKENS)
+        kvd, dr = (kv if type(kv) is dict else {"num_blocks": kv}), _m(raw, TAG_DRAFT_KV)
+        self.kv_num_blocks = rt_rb.positive_pool_field(TAG_FULL_ATTN_KV, "num_blocks", _m(kvd, "num_blocks"))
+        self.kv_page_tokens = self.page_size = rt_rb.positive_pool_field(TAG_FULL_ATTN_KV, "page_size", _m(kvd, "page_size"), DEFAULT_KV_PAGE_TOKENS)
         self.draft_num_blocks = (
-            rt_rb.positive_pool_field(TAG_DRAFT_KV, "num_blocks", (dr.get("num_blocks") if type(dr) is dict else dr))
+            rt_rb.positive_pool_field(TAG_DRAFT_KV, "num_blocks", (_m(dr, "num_blocks") if type(dr) is dict else dr))
             if (dr is not None and self.mtp_enabled) else (self.mtp_num_blocks if self.mtp_enabled else None)
         )
         self.state_pool_bytes = self.qwen35_config.state_pool_bytes(self.state_slots)
@@ -664,7 +667,7 @@ class Qwen35Runner(Qwen35PdKvWireMixin, Qwen35MtpMixin, TpuSpmdRunner):
 
     def _init_device(self) -> None:
         w_sb.require_worker_jax()
-        mc, cfg, stage, mp = self.mode_cfg, self.qwen35_config, self.stage_selection, str(self.config.get("model_path", ""))
+        mc, cfg, stage, mp = self.mode_cfg, self.qwen35_config, self.stage_selection, str(_m(self.config, "model_path", ""))
         kv_sh = max(1, int(mc.decode_dp_size if mc.uses_dp else mc.prefill_cp_size)) if (mc.uses_dp or mc.uses_cp) else 1
         fixed_pps = resolve_fixed_pages_per_seq(cfg, self.kv_num_blocks // kv_sh, self.kv_page_tokens, self.config)
         self._arm_compile_cache(model_dir=mp, buckets=self.decode_buckets, pages_per_seq=fixed_pps, num_layers=len(self.loaded_layers), page_size=self.kv_page_tokens, num_pages=self.kv_num_blocks, cfg_map=self.config)
@@ -687,8 +690,8 @@ class Qwen35Runner(Qwen35PdKvWireMixin, Qwen35MtpMixin, TpuSpmdRunner):
             elif self._executor.w.embed is not None:
                 self._dec_lm_vh = jax.device_put(self._executor.w.embed.addressable_shards[0].data, self._executor.primary_device)
         prefill_jit_on = bool(rt_meta.resolve_flag(self.config, "prefill_jit", default=True, env_key="TPU_QWEN35_PREFILL_JIT").value)
-        cg_on = bool(self.config.get("enable_cuda_graph", False))
-        pd_role = str(self.config.get("pd_role") or "").strip().lower()
+        cg_on = bool(_m(self.config, "enable_cuda_graph", False))
+        pd_role = str(_m(self.config, "pd_role") or "").strip().lower()
         pre_b = self._executor._prefill_buckets if (prefill_jit_on and (pd_role != "decode" or self.mtp_enabled)) else ()
         dec_b = self.decode_buckets if ((cg_on or (pd_role == "decode" and decode_jit_enabled(self.config))) and pd_role != "prefill") else ()
         if self.mtp_enabled and self._executor is not None:
@@ -712,7 +715,7 @@ class Qwen35Runner(Qwen35PdKvWireMixin, Qwen35MtpMixin, TpuSpmdRunner):
             if self.mtp_enabled and self._mtp_proposer is not None:
                 import jax
                 import numpy as np
-                rw = max(2, int(self.config.get("gen_num_per_cycle") or (self.qwen35_config.mtp_num_hidden_layers + 1)))
+                rw = max(2, int(_m(self.config, "gen_num_per_cycle") or (self.qwen35_config.mtp_num_hidden_layers + 1)))
                 self._mtp_proposer.prewarm(
                     batch_buckets=self.decode_buckets,
                     num_tokens=rw,
@@ -749,12 +752,13 @@ class Qwen35Runner(Qwen35PdKvWireMixin, Qwen35MtpMixin, TpuSpmdRunner):
         def _cat(xs: Any, axis: int = 0) -> Any:
             tgt = rep_sh if rep_sh is not None else t_dev
             return jnp.concatenate([jnp.asarray(x) for x in xs], axis=axis) if tgt is None else jnp.concatenate([jax.device_put(jnp.asarray(x), tgt) for x in xs], axis=axis)
-        offload_host = str(self.config.get("pd_role") or "").strip().lower() == "prefill"
+        offload_host = str(_m(self.config, "pd_role") or "").strip().lower() == "prefill"
         return GdnRequestStateCycle(
             self.state_slots, len(g_lays), _cat, jnp.zeros,
-            allow_unseen_decode=bool(self.config.get("allow_unseen_decode_state", False)),
+            allow_unseen_decode=bool(_m(self.config, "allow_unseen_decode_state", False)),
             reuse_cache=self.reuse_cache, page_size=self.kv_page_tokens, gdn_layers=g_lays,
             offload_to_host=offload_host,
+            max_prefix_checkpoints=max(256, int(self.kv_num_blocks or 0)),
         )
 
     def _gdn_state_cycle(self) -> GdnRequestStateCycle:
@@ -771,7 +775,7 @@ class Qwen35Runner(Qwen35PdKvWireMixin, Qwen35MtpMixin, TpuSpmdRunner):
         if self.mode_cfg is not None:
             extra["parallel"] = self.mode_cfg.summary()
             for k in ("pp_size", "dp_size", "cp_size", "ep_size", "tp_size"):
-                if extra["parallel"].get(k, 1) > 1:
+                if _m(extra["parallel"], k, 1) > 1:
                     extra[k] = extra["parallel"][k]
         if self.state_slots is not None:
             dt_info: Dict[str, Any] = {}
@@ -788,10 +792,10 @@ class Qwen35Runner(Qwen35PdKvWireMixin, Qwen35MtpMixin, TpuSpmdRunner):
             extra["kv_pool"], extra["stage_executor"] = self._executor.kv.state_summary(), self._executor.state_summary()
         if self._gdn_cycle is not None:
             extra["gdn_state_isolation"] = self._gdn_cycle.state_summary()
-        cc_on = self._compile_cache is not None and bool(self._compile_cache.stats().get("enabled", False))
+        cc_on = self._compile_cache is not None and bool(_m(self._compile_cache.stats(), "enabled", False))
         extra.update({
-            "cudagraph_warmup": {"enabled": bool(self.config.get("enable_cuda_graph", False)), "warmed": list(self._cudagraph_warmed)},
-            "aot_dispatch": extra.get("stage_executor", {}).get("aot", {"enabled": False}),
+            "cudagraph_warmup": {"enabled": bool(_m(self.config, "enable_cuda_graph", False)), "warmed": list(self._cudagraph_warmed)},
+            "aot_dispatch": _m(_m(extra, "stage_executor", {}), "aot", {"enabled": False}),
         })
         out = self.base_state_panel(extra)
         out["compile_cache"] = {"enabled": cc_on, "armed": cc_on}
@@ -879,18 +883,34 @@ class Qwen35Runner(Qwen35PdKvWireMixin, Qwen35MtpMixin, TpuSpmdRunner):
             )(dp.kv_pages, idx_s, idx_d)
         return {"copied_blocks": len(srcs), "completed": True}
 
+    def free_blocks(self, block_ids: Sequence[int], *, tag: Optional[str] = None) -> int:
+        ids = [int(b) for b in block_ids if int(b) >= 0]
+        if not ids:
+            return 0
+        cyc, om = self._gdn_cycle, (None if self._executor is None else self._executor.owner_map)
+        if tag is not None and parse_qwen35_wire_tag(tag)[0] == "linear":
+            return cyc.invalidate_blocks((), linear_blocks=ids) if cyc is not None else 0
+        freed = om.release_blocks(ids) if om is not None else 0
+        return int(freed + (cyc.invalidate_blocks(ids) if cyc is not None else 0))
+
     def release_request(self, request_id: int) -> bool:
         rid, cyc = int(request_id), self._gdn_cycle
         ok = cyc.release_request(rid) if cyc is not None else False
-        if self._executor is not None and self._executor.owner_map is not None:
-            ok = self._executor.owner_map.release_key(("rid", rid)) | self._executor.owner_map.release_key(rt_meta.rid_key(rid)) | self._executor.owner_map.release_key(("blk", rid)) | ok
+        om = None if self._executor is None else self._executor.owner_map
+        if om is not None:
+            keys = (("rid", rid), rt_meta.rid_key(rid), ("blk", rid))
+            rel_blks = om.blocks_for_keys(keys)
+            for rk in keys:
+                ok = om.release_key(rk) | ok
+            if drop := (rel_blks - om.live_blocks()):
+                om.release_blocks(sorted(drop))
         return bool(ok)
 
     def _validate_inputs(self, inputs: Mapping[str, Any]) -> Tuple[int, bool]:
-        sl, cu = list(inputs.get(INPUT_SEQ_LENS, ())), list(inputs.get(INPUT_CU_SEQLENS, ()))
+        sl, cu = list(_m(inputs, INPUT_SEQ_LENS, ())), list(_m(inputs, INPUT_CU_SEQLENS, ()))
         if len(cu) != len(sl) + 1:
             raise ValueError(f"cu_seqlens {len(cu)} != len(seq_lens)+1 ({len(sl) + 1})")
-        return int(cu[-1]), str(inputs.get(INPUT_MODE, MODE_PREFILL)) == MODE_DECODE
+        return int(cu[-1]), str(_m(inputs, INPUT_MODE, MODE_PREFILL)) == MODE_DECODE
 
     def _run_executor(
         self, token_ids: List[int], seq_lens: List[int], cu_q: List[int], block_tables: List[List[int]], *,
@@ -915,21 +935,21 @@ class Qwen35Runner(Qwen35PdKvWireMixin, Qwen35MtpMixin, TpuSpmdRunner):
         cycle = self._gdn_state_cycle()
         _maybe_rollback_gdn_verify(self, cycle, inputs)
         incoming = cycle.incoming(inputs)
-        sl, cu, bts = list(inputs[INPUT_SEQ_LENS]), list(inputs[INPUT_CU_SEQLENS]), list(inputs.get(INPUT_BLOCK_TABLES, ()))
+        sl, cu, bts = list(inputs[INPUT_SEQ_LENS]), list(inputs[INPUT_CU_SEQLENS]), list(_m(inputs, INPUT_BLOCK_TABLES, ()))
         lin_bts = _linear_bts_from_inputs(inputs, len(sl), page_size=self.kv_page_tokens)
         mmf, mml = mod_mm.decode_mm_features(inputs)
         mr = mod_mm.parse_mrope_positions(inputs, int(cu[-1]))
         vl_kw = mod_mm.select_vl_kwargs(self._run_executor, mm_features=mmf, mm_feature_locs=mml, mrope_positions=mr, all_decode=all_dec, seq_lens=sl, hidden_in=hidden_in)
         sks = [(k if k is not None else hk) for k, hk in zip(cycle.last_plan.keys, request_row_keys(inputs))] if (cycle.last_plan is not None and len(cycle.last_plan.keys) == len(sl)) else request_row_keys(inputs)
-        cap_aux = bool(inputs.get(INPUT_CAPTURE_AUX_HIDDEN, False))
-        last_only = (not all_dec) and bool(inputs.get(INPUT_LAST_TOKEN_ONLY, False))
+        cap_aux = bool(_m(inputs, INPUT_CAPTURE_AUX_HIDDEN, False))
+        last_only = (not all_dec) and bool(_m(inputs, INPUT_LAST_TOKEN_ONLY, False))
         out = self._run_executor(
             list(inputs[INPUT_TOKEN_IDS]), sl, cu, bts, all_decode=all_dec, gdn_states=incoming,
-            emit_pre_norm_hidden=cap_aux, hidden_in=hidden_in, seq_keys=sks, mode=str(inputs.get(INPUT_MODE, MODE_PREFILL)),
+            emit_pre_norm_hidden=cap_aux, hidden_in=hidden_in, seq_keys=sks, mode=str(_m(inputs, INPUT_MODE, MODE_PREFILL)),
             linear_block_tables=lin_bts, last_only=last_only, **vl_kw,
         )
         cycle.outgoing(inputs, out.gdn_states)
-        if self.reuse_cache and not bool(inputs.get(INPUT_IS_TARGET_VERIFY)):
+        if self.reuse_cache and not bool(_m(inputs, INPUT_IS_TARGET_VERIFY)):
             _persist_reuse_checkpoints(cycle, inputs, out, sl, cu, bts, self.kv_page_tokens, sks)
         jax_m = w_sb.require_worker_jax()[0]
         n_rows = int(out.real_seqs if (all_dec or out.is_last_only) else out.real_tokens)
@@ -947,7 +967,7 @@ class Qwen35Runner(Qwen35PdKvWireMixin, Qwen35MtpMixin, TpuSpmdRunner):
 
     def forward_stage(self, hidden_or_inputs: Any, inputs: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         req = dict(hidden_or_inputs if inputs is None else inputs)
-        hr = req.get("hidden_states") if inputs is None else hidden_or_inputs
+        hr = _m(req, "hidden_states") if inputs is None else hidden_or_inputs
         h_in = None if hr is None else (rt_bf16.wire_to_jax(hr, self._executor.primary_device) if type(hr) is tuple else hr)
         _, all_dec = self._validate_inputs(req)
         fut, _, meta = dispatch_qwen35_step(self, req, hidden_in=h_in, all_decode=all_dec)

@@ -936,3 +936,64 @@ def test_qwen35_decode_async_mtp_future_map_zero_recompile_and_parity(tmp_path, 
         if step_i >= a_acc:
             got = vh_arr2[step_i - a_acc]
             assert cos_sim(got, hd) >= 0.9999 and int(np.argmax(got @ lm_vh.T)) == int(np.argmax(hd @ lm_vh.T))
+
+
+def test_b11_qwen35_and_batch_meta_regressions(tmp_path) -> None:
+    """Regressions for batch_meta (GYu, Kwn) and B11 (HsV, Huz, KFR, HyD, KH1, KK5, H7B, KNC, F_j)."""
+    from jax.sharding import Mesh, PartitionSpec as P
+    from rtp_llm.tpu.protocol import WorkerRequestError
+    from rtp_llm.tpu.worker.models.qwen35 import batching as qb, config as qc, pools as qp, state_mtp as qsm, weights as qw
+
+    assert bm.chunk_gate_triggers({INPUT_MODE: MODE_PREFILL, INPUT_Q_LENS: [16]}, 16) is False
+    assert bm.chunk_gate_triggers({INPUT_MODE: MODE_PREFILL, INPUT_Q_LENS: [32, 32]}, 16) is True
+    assert bm.chunk_gate_triggers({INPUT_MODE: MODE_PREFILL, INPUT_Q_LENS: [32, 8]}, 16) is False
+    with pytest.raises(WorkerRequestError, match="uniform"):
+        bm.prefill_chunk_rounds([0, 32, 40], [0, 0], 16)
+
+    with pytest.raises(ValueError, match="exceeds max_cap"):
+        qb.pages_per_seq_bucket_of(300, max_cap=256)
+
+    # KFR/J_o + Huz + HsV: dp_sharded=False packs bucket < num_ranks with rank*ppr+lp and release_key drops live_blocks.
+    om = qb.RequestOwnerMap(num_ranks=8, pages_per_rank=4, allow_lru_evict=False)
+    pk = om.pack_dp_batch([("rid", 1)], [5], [2], [[1, 9]], None, None, 4, 2, owners=[2], dp_sharded=False)
+    assert pk.orig_to_slot == [0] and pk.block_tables_local[0].tolist() == [8 + om.local_page(2, 1), 8 + om.local_page(2, 9)]
+    assert om.live_blocks() == {1, 9} and om.release_key(("rid", 1)) is True and om.live_blocks() == set()
+
+    # KH1: kv_shards=8 with dp=1 decode_mesh does NOT shard decode axis 0 on "dp".
+    jax, jnp, _ = require_jax(8)
+    devs = jax.devices()[:8]
+    pre_m, dec_m = Mesh(np.array(devs), ("cp",)), Mesh(np.array(devs).reshape(1, 8), ("dp", "tp"))
+    qcfg = qck.q35_config()
+    fake_w = SimpleNamespace(prefill_mesh=pre_m, decode_mesh=dec_m, mode_cfg=SimpleNamespace(uses_dp=False, uses_cp=True, prefill_cp_size=8, decode_dp_size=1, prefill_tp_size=1, decode_tp_size=8), tp_size=8)
+    kvp = qp.build_spmd_kv_pool(qcfg, 32, 8, [3], fake_w)
+    assert kvp.prefill_spec == P("cp", None, "tp") and kvp.decode_spec == P(None, None, "tp")
+
+    # KK5: Q35SpmdMtpProposer rejects mm_features on commit & commit_and_propose.
+    prop = object.__new__(qsm.Q35SpmdMtpProposer)
+    with pytest.raises(WorkerRequestError, match="multimodal"):
+        prop.commit([[1]], np.zeros((1, 4), np.float32), [[1]], [0], mm_features=[1])
+    with pytest.raises(WorkerRequestError, match="multimodal"):
+        prop.commit_and_propose([[1]], np.zeros((1, 4), np.float32), [[1]], [0], 2, mm_features=[1])
+
+    # H7B + Huz runner release_request + free_blocks; F_j active-batch eviction guard.
+    ckpt = qck.write_q35_ckpt(str(tmp_path / "b11_h7b"), qck.q35_config(), shards=1)
+    run = q35.Qwen35Runner(_rcfg(ckpt, pools=qck.q35_pools(num_blocks=64, page_size=8, slots=8), prefill_token_buckets=[8], decode_buckets=[1], reuse_cache=True))
+    run.init()
+    assert run._gdn_cycle._max_prefix >= 256
+    run._executor.owner_map.pack_dp_batch([("rid", 71), ("rid", 72)], [1, 2], [2, 2], [[1, 2], [2, 3]], None, None, 2, 2)
+    assert run.release_request(71) is True and 1 not in run._executor.owner_map._h2l[0] and 2 in run._executor.owner_map.live_blocks()
+    run.free_blocks([2, 3])
+    cyc_f = qsm.GdnRequestStateCycle(1, 1, lambda xs, axis=0: jnp.concatenate(xs, axis=axis), jnp.zeros)
+    cyc_f.incoming({INPUT_MODE: MODE_PREFILL, INPUT_SEQ_LENS: [0, 0], INPUT_CU_SEQLENS: [0, 2, 4], INPUT_TOKEN_IDS: [1, 2, 3, 4], "request_ids": [1, 2]})
+    with pytest.raises(RuntimeError, match="capacity=1"):
+        cyc_f.outgoing({INPUT_MODE: MODE_PREFILL, INPUT_SEQ_LENS: [0, 0], INPUT_CU_SEQLENS: [0, 2, 4], INPUT_TOKEN_IDS: [1, 2, 3, 4], "request_ids": [1, 2]}, SimpleNamespace(_is_spmd_stacked=False, num_seqs=2, conv=[np.zeros((2, 4, 2))], recurrent=[np.zeros((2, 2, 4, 4))]))
+
+    # KNC: ep=1, tp=2 per-expert BF16 + FP8 sharding along P(None, None, "tp") & P(None, "tp", None).
+    tp_m = Mesh(np.array(devs[:2]), ("tp",))
+    ne, hm, im = int(qcfg.num_experts), int(qcfg.hidden_size), int(qcfg.moe_intermediate_size)
+    buf = {f"model.layers.0.mlp.experts.{e}.{k}_proj.weight": np.ones((hm, im) if k == "down" else (im, hm), np.float32) for e in range(ne) for k in ("gate", "up", "down")}
+    src_m = type("_Src", (dict,), {"tensor_spec": lambda _s, _k: SimpleNamespace(dtype="bfloat16")})(buf)
+    for is_fp8 in (False, True):
+        w13, s13, w2, s2 = qw._pack_experts_layer(src_m, "model.layers.0", buf, qcfg, is_fp8, 1, 2, jax, jnp, devs[0], tp_m, None)
+        assert w13.sharding.spec == P(None, None, "tp") and w2.sharding.spec == P(None, "tp", None)
+        assert (s13 is None and s2 is None) if not is_fp8 else (s13.sharding.spec == P(None, None, None, "tp") and s2.sharding.spec == P(None, "tp", None, None))

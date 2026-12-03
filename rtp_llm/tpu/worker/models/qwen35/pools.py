@@ -143,8 +143,12 @@ def build_spmd_kv_pool(
             head_dim=cfg.head_dim,
         )
     tp_m = tp if tp > 1 and "tp" in weights.decode_mesh.axis_names else 1
-    dp_d = "dp" if (kv_sh > 1 and "dp" in weights.decode_mesh.axis_names) else None
-    cp_p = "cp" if (kv_sh > 1 and "cp" in weights.prefill_mesh.axis_names) else dp_d
+    dp_d = "dp" if (kv_sh > 1 and "dp" in weights.decode_mesh.axis_names and int(weights.decode_mesh.shape["dp"]) == kv_sh) else None
+    cp_p = (
+        "cp"
+        if (kv_sh > 1 and "cp" in weights.prefill_mesh.axis_names and int(weights.prefill_mesh.shape["cp"]) == kv_sh)
+        else ("dp" if (dp_d is not None and "dp" in weights.prefill_mesh.axis_names and int(weights.prefill_mesh.shape["dp"]) == kv_sh) else None)
+    )
     tp_a = "tp" if tp_m > 1 else None
     def _trim_ps(axes: Sequence[Optional[str]]) -> Any:
         sp = list(axes)
@@ -375,7 +379,7 @@ def _cache_put(cache: Dict[Tuple[Any, ...], Any], key: Tuple[Any, ...], fn: Any)
 
 def _cached_zero_fn(jax: Any, jnp: Any, shape: Tuple[int, ...], dtype: Any, sh: Any) -> Any:
     key = (id(jax), id(jnp), _sharding_cache_key(sh), shape, str(dtype))
-    fn = _GDN_ZERO_JIT_CACHE.get(key)
+    fn = _GDN_ZERO_JIT_CACHE[key] if key in _GDN_ZERO_JIT_CACHE else None
     if fn is None:
         fn = jax.jit(lambda s=shape, dt=dtype: jnp.zeros(s, dt), out_shardings=sh)
         _cache_put(_GDN_ZERO_JIT_CACHE, key, fn)
@@ -384,7 +388,7 @@ def _cached_zero_fn(jax: Any, jnp: Any, shape: Tuple[int, ...], dtype: Any, sh: 
 
 def _cached_scatter_fn(jax: Any, jnp: Any, shape: Tuple[int, ...], dtype: Any, sh: Any) -> Any:
     key = (id(jax), id(jnp), _sharding_cache_key(sh), shape, str(dtype))
-    fn = _GDN_SCATTER_JIT_CACHE.get(key)
+    fn = _GDN_SCATTER_JIT_CACHE[key] if key in _GDN_SCATTER_JIT_CACHE else None
     if fn is None:
         fn = jax.jit(
             lambda idx, val, s=shape, dt=dtype: jnp.zeros(s, dt).at[idx].set(
@@ -400,7 +404,7 @@ def _cached_pad_fn(
     jax: Any, jnp: Any, src_shape: Tuple[int, ...], dst_shape: Tuple[int, ...], dtype: Any, sh: Any
 ) -> Any:
     key = (id(jax), id(jnp), _sharding_cache_key(sh), src_shape, dst_shape, str(dtype))
-    fn = _GDN_PAD_JIT_CACHE.get(key)
+    fn = _GDN_PAD_JIT_CACHE[key] if key in _GDN_PAD_JIT_CACHE else None
     if fn is None:
         pad_w = ((0, int(dst_shape[0]) - int(src_shape[0])),) + ((0, 0),) * (len(src_shape) - 1)
         fn = jax.jit(
@@ -414,7 +418,7 @@ def _cached_pad_fn(
 def _cached_row_slice_fn(jax: Any, shape: Tuple[int, ...], dtype: Any, sh: Any) -> Any:
     _, _, jnp = w_sb.require_worker_jax()
     key = (id(jax), _sharding_cache_key(sh), shape, str(jnp.dtype(dtype)))
-    fn = _GDN_ROW_SLICE_CACHE.get(key)
+    fn = _GDN_ROW_SLICE_CACHE[key] if key in _GDN_ROW_SLICE_CACHE else None
     if fn is None:
         import jax.lax as lax
 
@@ -425,7 +429,7 @@ def _cached_row_slice_fn(jax: Any, shape: Tuple[int, ...], dtype: Any, sh: Any) 
 
 def _cached_gather_bucket_fn(jax: Any, shape: Tuple[int, ...], dtype: Any, sh: Any) -> Any:
     key = (id(jax), _sharding_cache_key(sh), shape, str(dtype))
-    fn = _DECODE_GATHER_JIT_CACHE.get(key)
+    fn = _DECODE_GATHER_JIT_CACHE[key] if key in _DECODE_GATHER_JIT_CACHE else None
     if fn is None:
         fn = jax.jit(lambda a, ix: a[ix], out_shardings=sh)
         _cache_put(_DECODE_GATHER_JIT_CACHE, key, fn)
@@ -523,7 +527,7 @@ def _prepare_per_layer_gdn_in(
             if 0 <= sl < n_slots:
                 has[sl] = True
         ik = tuple(s_use)
-        idx_rep = idx_by_key.get(ik)
+        idx_rep = idx_by_key[ik] if ik in idx_by_key else None
         if idx_rep is None:
             idx_np = np.full((n_slots,), n_slots, np.int32)
             idx_np[:m] = s_use

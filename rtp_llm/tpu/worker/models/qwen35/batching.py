@@ -7,8 +7,13 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from rtp_llm.tpu.protocol import MODE_PREFILL
 from rtp_llm.tpu.worker.runtime import batch_meta as rt_meta, pd_wire as rt_pd
+from rtp_llm.tpu.worker.runtime.async_spec_pipeline import PreEnqueueError
 from rtp_llm.tpu.worker.models.qwen35.config import DEFAULT_DECODE_BUCKETS
 from rtp_llm.tpu.worker.models.qwen35.pools import GdnStackStates, StackedGdnStates
+
+
+class Q35KvPoolExhaustedError(PreEnqueueError, ValueError):
+    pass
 
 @dataclass
 class DpPackedBatch:
@@ -26,6 +31,7 @@ class RequestOwnerMap:
         self.pages_per_rank = max(1, int(pages_per_rank))
         self.allow_lru_evict = bool(allow_lru_evict)
         self._owners: Dict[Any, int] = {}
+        self._key_blocks: Dict[Any, Set[int]] = {}
         self._rr = 0
         self._h2l: Dict[int, Dict[int, int]] = {r: {} for r in range(self.num_ranks)}
         self._lru: Dict[int, List[int]] = {r: [] for r in range(self.num_ranks)}
@@ -138,7 +144,18 @@ class RequestOwnerMap:
             return None
         return next((r for r in range(self.num_ranks) if int(hp) in self._h2l[r]), None)
 
+    def live_blocks(self) -> Set[int]:
+        return {b for blks in self._key_blocks.values() for b in blks}
+
+    def blocks_for_keys(self, keys: Sequence[Any]) -> Set[int]:
+        out: Set[int] = set()
+        for k in keys:
+            if k in self._key_blocks:
+                out.update(self._key_blocks[k])
+        return out
+
     def release_key(self, key: Any) -> bool:
+        self._key_blocks.pop(key, None)
         return self._owners.pop(key, None) is not None
 
     def local_page(self, rank: int, host_page: int, protected: Sequence[int] = ()) -> int:
@@ -158,14 +175,14 @@ class RequestOwnerMap:
                 loc = next(p for p in range(self.pages_per_rank) if p not in used)
         else:
             if not self.allow_lru_evict:
-                raise ValueError(
+                raise Q35KvPoolExhaustedError(
                     f"Rank {r} KV local page pool full (cap={self.pages_per_rank}) with allow_lru_evict=False; "
                     f"release_blocks required before allocating host_page={gp}"
                 )
-            prot_set = {int(p) for p in protected}
+            prot_set = {int(p) for p in protected} | self.live_blocks()
             ev = next((x for x in lru if x not in prot_set), None)
             if ev is None:
-                raise ValueError(f"Rank {r} KV local page pool exhausted (cap={self.pages_per_rank})")
+                raise Q35KvPoolExhaustedError(f"Rank {r} KV local page pool exhausted (cap={self.pages_per_rank})")
             loc = h2l.pop(ev)
             lru.remove(ev)
         h2l[gp] = loc
@@ -198,13 +215,14 @@ class RequestOwnerMap:
         *,
         kv_pool: Any = None,
         owners: Optional[Sequence[int]] = None,
+        dp_sharded: bool = True,
     ) -> DpPackedBatch:
         import numpy as np
 
         bb = int(bucket)
-        if self.num_ranks > 1 and (bb < self.num_ranks or bb % self.num_ranks != 0):
+        if dp_sharded and self.num_ranks > 1 and (bb < self.num_ranks or bb % self.num_ranks != 0):
             raise ValueError(f"DP bucket {bb} must be a positive multiple of num_ranks={self.num_ranks}")
-        per_r = max(1, bb // self.num_ranks)
+        per_r = (max(1, bb // self.num_ranks) if dp_sharded else max(1, bb))
         if owners is None:
             owners_l, _, next_rr = self._resolve_batch_owners(keys, block_tables, max_per_rank=per_r)
         else:
@@ -212,20 +230,25 @@ class RequestOwnerMap:
                 raise ValueError(f"DP owners length {len(owners)} != keys length {len(keys)}")
             owners_l = [int(r) for r in owners]
             next_rr = self._rr
-        used = [0] * self.num_ranks
-        o2s: List[int] = []
-        for r in owners_l:
-            if r < 0 or r >= self.num_ranks:
-                raise ValueError(f"DP owner rank {r} out of range [0, {self.num_ranks})")
-            if used[r] >= per_r:
-                raise ValueError(
-                    f"DP rank {r} slot overflow: count={used[r] + 1} > per_rank={per_r} (bucket={bb}, num_ranks={self.num_ranks})"
-                )
-            slot = r * per_r + used[r]
-            if slot >= bb:
-                raise ValueError(f"DP slot {slot} >= bucket {bb} (rank={r}, used={used[r]}, per_rank={per_r})")
-            used[r] += 1
-            o2s.append(slot)
+        if not dp_sharded:
+            if len(keys) > bb:
+                raise ValueError(f"Decode batch {len(keys)} exceeds bucket {bb}")
+            o2s = list(range(len(keys)))
+        else:
+            used = [0] * self.num_ranks
+            o2s = []
+            for r in owners_l:
+                if r < 0 or r >= self.num_ranks:
+                    raise ValueError(f"DP owner rank {r} out of range [0, {self.num_ranks})")
+                if used[r] >= per_r:
+                    raise ValueError(
+                        f"DP rank {r} slot overflow: count={used[r] + 1} > per_rank={per_r} (bucket={bb}, num_ranks={self.num_ranks})"
+                    )
+                slot = r * per_r + used[r]
+                if slot >= bb:
+                    raise ValueError(f"DP slot {slot} >= bucket {bb} (rank={r}, used={used[r]}, per_rank={per_r})")
+                used[r] += 1
+                o2s.append(slot)
         if owners is not None:
             first_r: Dict[Any, int] = {}
             free_rr: Optional[int] = None
@@ -250,7 +273,7 @@ class RequestOwnerMap:
                 next_rr = ovf_rr
             elif free_rr is not None:
                 next_rr = free_rr
-        prot = {int(b) for row in block_tables for b in row if int(b) > 0}
+        prot = {int(b) for row in block_tables for b in row if int(b) > 0} | self.live_blocks()
         if kv_pool is not None:
             ensure_seq_blocks_on_owners(kv_pool, self, block_tables, owners_l, prot)
         tok = np.zeros((bb,), np.int32)
@@ -262,11 +285,17 @@ class RequestOwnerMap:
             sl[slot] = int(seq_lens[i])
             row = block_tables[i] if i < len(block_tables) else ()
             for j, b in enumerate(row[: int(pps)]):
-                if int(b) >= 0:
-                    bt[slot, j] = self.local_page(r, int(b), protected=prot)
+                bi = int(b)
+                if bi == 0:
+                    bt[slot, j] = 0
+                elif bi > 0:
+                    lp = self.local_page(r, bi, protected=prot)
+                    bt[slot, j] = (r * self.pages_per_rank + lp) if (not dp_sharded and self.num_ranks > 1) else lp
         self._rr = next_rr
         for i, k in enumerate(keys):
             self._owners[k] = int(owners_l[i])
+            row = block_tables[i] if i < len(block_tables) else ()
+            self._key_blocks[k] = {int(b) for b in row if int(b) > 0}
         return DpPackedBatch(owners_l, o2s, tok, sl, bt, bb)
 
 
@@ -286,9 +315,11 @@ def ensure_seq_blocks_on_owners(
     pre_src: Dict[int, Tuple[int, int]] = {}
     pending: List[Tuple[int, int, int, int]] = []
     seen_dst: Set[Tuple[int, int]] = set()
-    prot_set = {int(b) for b in protected if int(b) > 0} | {
-        int(b) for row in block_tables for b in row if int(b) > 0
-    }
+    prot_set = (
+        {int(b) for b in protected if int(b) > 0}
+        | {int(b) for row in block_tables for b in row if int(b) > 0}
+        | om.live_blocks()
+    )
     for i, r_dst in enumerate(owners):
         rd = int(r_dst) % om.num_ranks
         row = block_tables[i] if i < len(block_tables) else ()
@@ -300,7 +331,7 @@ def ensure_seq_blocks_on_owners(
             need_r.add(bi)
             if bi in om._h2l[rd] or (rd, bi) in seen_dst:
                 continue
-            src = pre_src.get(bi)
+            src = pre_src[bi] if bi in pre_src else None
             if src is None:
                 r_src = om.rank_of_block(bi)
                 if r_src is None:
@@ -311,6 +342,15 @@ def ensure_seq_blocks_on_owners(
             if r_src != rd:
                 seen_dst.add((rd, bi))
                 pending.append((r_src, lp_src, rd, bi))
+    for rd, need_r in needed_on_rank.items():
+        if len(need_r) > om.pages_per_rank:
+            raise Q35KvPoolExhaustedError(
+                f"Rank {rd} KV local page pool exhausted: needs {len(need_r)} > pages_per_rank={om.pages_per_rank}"
+            )
+        if not om.allow_lru_evict and len(set(om._h2l[rd]) | need_r) > om.pages_per_rank:
+            raise Q35KvPoolExhaustedError(
+                f"Rank {rd} KV local page pool full (cap={om.pages_per_rank}) with allow_lru_evict=False"
+            )
     if not pending:
         return 0
     touched_ranks = {rd for _, _, rd, _ in pending}
@@ -355,7 +395,7 @@ def ensure_seq_blocks_on_owners(
     for li in range(len(kv_pool._layers)):
         kv_pool.replace_layer(li, fn(kv_pool._layers[li], sr, sp, dr, dp))
     for r_src, bi in moved_sources:
-        if bi not in needed_on_rank.get(r_src, ()):
+        if bi not in (needed_on_rank[r_src] if r_src in needed_on_rank else ()):
             lp = om._h2l[r_src].pop(bi, None)
             if lp is not None:
                 om._l2h[r_src].pop(lp, None)
@@ -370,7 +410,7 @@ def _get_kv_migrate_fn(jax: Any, kv_pool: Any) -> Any:
     l0 = kv_pool._layers[0]
     orig_sh, out_sh = tuple(int(d) for d in l0.shape), l0.sharding
     ck = (id(jax), orig_sh, ks, ppr, ps, da, out_sh)
-    if (fn := _MIGRATE_CACHE.get(ck)) is None:
+    if (fn := _MIGRATE_CACHE[ck] if ck in _MIGRATE_CACHE else None) is None:
         def _mig(a: Any, sr: Any, sp: Any, dr: Any, dp: Any) -> Any:
             r5 = a.reshape(ks, ppr, ps, -1, da)
             return r5.at[dr, dp].set(r5[sr, sp], mode="drop").reshape(orig_sh)
@@ -408,7 +448,7 @@ def sync_kv_block_locs(
 ) -> Tuple[List[int], Any]:
     import numpy as np
 
-    prot = {int(b) for row in block_tables for b in row if int(b) > 0}
+    prot = {int(b) for row in block_tables for b in row if int(b) > 0} | om.live_blocks()
     owners = [
         om.owner_for(
             keys[i],
@@ -419,6 +459,9 @@ def sync_kv_block_locs(
         )
         for i in range(n_seqs)
     ]
+    for i in range(n_seqs):
+        row_k = block_tables[i] if i < len(block_tables) else ()
+        om._key_blocks[keys[i]] = {int(b) for b in row_k if int(b) > 0}
     if stripe_cp and om.num_ranks > 1:
         bt = np.full((n_seqs, int(pps)), -1, np.int32)
         for i in range(n_seqs):
@@ -447,7 +490,7 @@ def sync_kv_block_locs(
 
 
 def resolve_decode_buckets(cfg_map: Optional[Mapping[str, Any]], *, dp_size: int = 1) -> Tuple[int, ...]:
-    raw = None if not cfg_map else cfg_map.get("decode_buckets")
+    raw = cfg_map["decode_buckets"] if (cfg_map is not None and "decode_buckets" in cfg_map) else None
     base = tuple(sorted(set(rt_meta.positive_buckets(raw, "decode_buckets") if raw is not None else DEFAULT_DECODE_BUCKETS)))
     dp = max(1, int(dp_size))
     if dp == 1:
@@ -466,7 +509,9 @@ def decode_bucket_of(n_reqs: int, buckets: Sequence[int]) -> int:
 
 def pages_per_seq_bucket_of(max_pages: int, max_cap: int = 256) -> int:
     m = max(1, int(max_pages))
-    return min(max_cap, max(1 << (m - 1).bit_length(), m))
+    if m > int(max_cap):
+        raise ValueError(f"max_pages={m} exceeds max_cap={int(max_cap)}")
+    return min(int(max_cap), max(1 << (m - 1).bit_length(), m))
 
 
 def resolve_fixed_pages_per_seq(
@@ -477,8 +522,8 @@ def resolve_fixed_pages_per_seq(
 ) -> int:
     if cfg_map is not None:
         for key in ("pages_per_seq", "decode_pages_per_seq"):
-            if (raw := cfg_map.get(key)) is not None and int(raw) > 0:
-                return int(raw)
+            if key in cfg_map and cfg_map[key] is not None and int(cfg_map[key]) > 0:
+                return int(cfg_map[key])
     ps = max(1, int(page_tokens))
     max_pos_pages = max(1, (int(cfg.max_position_embeddings) + ps - 1) // ps)
     return max(1, min(max(1, int(pages_per_rank)), max_pos_pages))
