@@ -15,7 +15,7 @@ import pytest
 from block_tree_cache import Binding, Group, Page, Position, Receipt, Result, Rule, Status, WorkKind
 from btc_vllm.connector import BtcHostHandshakeMetadata
 from btc_vllm.scheduler import BtcScheduler
-from btc_vllm.torchtpu.worker import BtcHostGeometry, open_tpu_host_region
+from btc_vllm.torchtpu.host_region import BtcHostGeometry, open_tpu_host_region
 
 RANK_BYTES = 257
 SLOTS = 3
@@ -84,7 +84,7 @@ def transfer(client, operation, action, group, slot, uri, *, generation=1):
 
 
 def worker_peer(channel, geometry, rank):
-    from btc_vllm.storage_worker import RankStorageWorker
+    from btc_vllm.torchtpu.storage_worker import RankStorageWorker
     from btc_vllm.torchtpu.layout import BtcHostRows
 
     with ExitStack() as stack:
@@ -94,7 +94,7 @@ def worker_peer(channel, geometry, rank):
         endpoint = None
         if rank == 0:
             memory[:] = bytes([GUARD]) * len(memory)
-            stack.enter_context(patch("btc_vllm.storage_worker.PaceHostTransfer", TestTransfer))
+            stack.enter_context(patch("btc_vllm.torchtpu.storage_worker.PaceHostTransfer", TestTransfer))
             rows = BtcHostRows(SLOTS, geometry.row_bytes, (2 * RANK_BYTES,) * 2)
             server = RankStorageWorker("127.0.0.1", rank, rows, lambda: region, memory, region.fd)
             stack.callback(server.close)
@@ -163,15 +163,15 @@ def test_whole_row_pace_tp2_and_reset():
 def test_lost_sdk_receipt_keeps_registration_and_rejects_new_io():
     from btc_kvcm import PaceRankStorage
     from btc_vllm.torchtpu.layout import BtcHostRows
-    from btc_vllm.rank_rpc import RankClient
-    from btc_vllm.storage_worker import RankStorageWorker
+    from btc_vllm.torchtpu.rank_rpc import RankClient
+    from btc_vllm.torchtpu.storage_worker import RankStorageWorker
     from btc_vllm.torchtpu.worker import BtcTpuWorker
 
     geometry = BtcHostGeometry("btc_test_" + uuid.uuid4().hex, 2, RANK_BYTES, mmap.PAGESIZE, SLOTS)
     region = open_tpu_host_region(geometry)
     assert region.detach_name()
     rows = BtcHostRows(SLOTS, geometry.row_bytes, (2 * RANK_BYTES,) * 2)
-    with patch("btc_vllm.storage_worker.PaceHostTransfer", TestTransfer), region.create_kv_memoryview() as memory:
+    with patch("btc_vllm.torchtpu.storage_worker.PaceHostTransfer", TestTransfer), region.create_kv_memoryview() as memory:
         server = RankStorageWorker("127.0.0.1", 0, rows, lambda: region, memory, region.fd)
         with patch("btc_kvcm.PaceMetadata", TestMetadata):
             client = PaceRankStorage.whole_rows({}, geometry, (False, True), 8, RankClient(server.endpoint, 0))
@@ -214,8 +214,8 @@ def test_rank_rpc_recovers_original_command_without_a_scheduler_tick():
     from threading import Event
     from btc_kvcm import PaceRankStorage
     from btc_vllm.torchtpu.layout import BtcHostRows
-    from btc_vllm.rank_rpc import RankClient
-    from btc_vllm.storage_worker import RankStorageWorker
+    from btc_vllm.torchtpu.rank_rpc import RankClient
+    from btc_vllm.torchtpu.storage_worker import RankStorageWorker
 
     started, release, settled = Event(), Event(), Event()
     calls = []
@@ -233,7 +233,7 @@ def test_rank_rpc_recovers_original_command_without_a_scheduler_tick():
         stack.callback(region.cleanup)
         rows = BtcHostRows(SLOTS, geometry.row_bytes, (2 * RANK_BYTES,) * 2)
         memory = stack.enter_context(region.create_kv_memoryview())
-        stack.enter_context(patch("btc_vllm.storage_worker.PaceHostTransfer", SlowTransfer))
+        stack.enter_context(patch("btc_vllm.torchtpu.storage_worker.PaceHostTransfer", SlowTransfer))
         worker = RankStorageWorker("127.0.0.1", 0, rows, lambda: region, memory, region.fd)
         stack.callback(worker.close)
         with patch("btc_kvcm.PaceMetadata", TestMetadata):
@@ -258,36 +258,3 @@ if __name__ == "__main__":
                  test_rank_rpc_recovers_original_command_without_a_scheduler_tick):
         test()
         print("BTC_SHARED_HOST_TEST_OK", test.__name__, flush=True)
-
-
-def test_custom_provider_uses_worker_mapping_and_scheduler_endpoint(monkeypatch):
-    import sys
-    from unittest.mock import Mock
-
-    from btc_vllm.host_region import attach_worker
-    from btc_vllm.rank_storage import storage_settings
-
-    geometry = BtcHostGeometry("test", 1, RANK_BYTES, mmap.PAGESIZE, SLOTS)
-    provider = Mock()
-    provider.open_worker.return_value.endpoint = ("localhost", 7, "cookie")
-    options = {"pool": "test"}
-    factory = Mock(return_value=provider)
-    monkeypatch.setattr(sys.modules[__name__], "open_test_provider", factory, raising=False)
-    extra = {"btc_storage": {"factory": __name__ + ":open_test_provider", "options": options}}
-    config = SimpleNamespace(kv_transfer_config=SimpleNamespace(kv_connector_extra_config=extra),
-                             model_config=SimpleNamespace(model="test"),
-                             cache_config=SimpleNamespace(cache_dtype="test"))
-    region = Mock()
-    worker = attach_worker(region, geometry, config, 0, 1)
-    rank, rows, mapping = provider.open_worker.call_args.args
-    assert rank == 0 and mapping is region and rows.bounds(0, 1) == (mmap.PAGESIZE, mmap.PAGESIZE + RANK_BYTES)
-    scheduler = BtcScheduler(config, geometry)
-    scheduler.last_checkpoint, scheduler.step = (False,), 8
-    scheduler.configure_remote = Mock()
-    backing = (1, 2, SLOTS * mmap.PAGESIZE)
-    scheduler.finish_host_attachment({(0, 0): BtcHostHandshakeMetadata(0, backing, geometry, worker.endpoint)})
-    provider.open_scheduler.assert_called_once_with(geometry, (False,), 8, worker.endpoint)
-    scheduler.configure_remote.assert_called_once_with(provider.open_scheduler.return_value, (1, RANK_BYTES))
-    assert factory.call_count == 2
-    with pytest.raises(ValueError, match="only one"):
-        storage_settings({**extra, "btc_pace": {}})

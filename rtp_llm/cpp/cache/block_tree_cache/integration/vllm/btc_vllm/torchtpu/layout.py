@@ -19,7 +19,6 @@ import hashlib
 import json
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
-from btc_vllm.device_platform import BtcHostRows
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -103,6 +102,23 @@ class BtcRankLayout:
     rank: BtcRank
     fingerprint: str
     group_bytes: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class BtcHostRows:
+    """Address the payload each group occupies in a rank-local Host slot."""
+
+    num_slots: int
+    row_bytes: int
+    group_bytes: tuple[int, ...]
+
+    def bounds(self, group: int, slot: int) -> tuple[int, int]:
+        if type(group) is not int or not 0 <= group < len(self.group_bytes):
+            raise ValueError(f"Invalid BTC Host group {group!r}")
+        if type(slot) is not int or not 0 <= slot < self.num_slots:
+            raise ValueError(f"Invalid BTC Host slot {slot!r}")
+        first = slot * self.row_bytes
+        return first, first + self.group_bytes[group]
 
 
 @dataclass(frozen=True)

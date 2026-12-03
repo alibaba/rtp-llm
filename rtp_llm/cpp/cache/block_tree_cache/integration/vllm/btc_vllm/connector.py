@@ -12,15 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""vLLM ownership, scheduling and completion of BTC device and Host pages."""
+"""BlockTreeCache ownership of local TPU and Host pages."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from btc_vllm.device_platform import select_platform
-from block_tree_cache.device import RankResult
+from btc_vllm.torchtpu.rank_transfers import RankResult
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorHandshakeMetadata,
@@ -33,8 +32,8 @@ from vllm.v1.outputs import KVConnectorOutput
 
 if TYPE_CHECKING:
     from block_tree_cache import Operation, Work
-    from btc_vllm.rank_rpc import RankEndpoint
-    from btc_vllm.host_region import HostGeometry
+    from btc_vllm.torchtpu.rank_rpc import RankEndpoint
+    from btc_vllm.torchtpu.host_region import BtcHostGeometry
 
 
 @dataclass
@@ -46,7 +45,7 @@ class BtcTpuMetadata(KVConnectorMetadata):
 class BtcHostHandshakeMetadata(KVConnectorHandshakeMetadata):
     rank: int
     backing: tuple[int, int, int]
-    geometry: HostGeometry
+    geometry: BtcHostGeometry
     endpoint: RankEndpoint | None
 
 
@@ -67,37 +66,38 @@ class BtcRankReceipts(KVConnectorWorkerMetadata):
         return BtcRankReceipts(merged)
 
 
-class BtcConnector(KVConnectorBase_V1, SupportsHMA):
+class BtcTpuConnector(KVConnectorBase_V1, SupportsHMA):
     """A single scheduler owns the tree; each worker moves its TP rank's bytes."""
-
-    default_platform = "torchtpu"
 
     def __init__(self, vllm_config, role, kv_cache_config):
         super().__init__(vllm_config, role, kv_cache_config)
         if self._kv_transfer_config.kv_role != "kv_both":
-            raise ValueError("BTC requires kv_both for stores and loads")
+            raise ValueError("BtcTpuConnector requires kv_both for stores and loads")
         if not vllm_config.cache_config.enable_prefix_caching:
-            raise ValueError("BTC requires prefix caching")
-        if getattr(kv_cache_config, "hisparse_host_num_blocks", None) is not None:
-            raise ValueError("BTC requires exclusive Host page ownership")
+            raise ValueError("BtcTpuConnector requires prefix caching")
+        if kv_cache_config.hisparse_host_num_blocks is not None:
+            raise ValueError("BTC TPU requires exclusive Host page ownership")
         self._rank_ops: dict[int, Operation] = {}
         self._init_btc(vllm_config, role, kv_cache_config)
 
     def _init_btc(self, vllm_config, role, kv_cache_config):
         if vllm_config.speculative_config is not None:
-            raise ValueError("BTC does not persist speculative checkpoint offsets")
-        platform = select_platform(vllm_config, kv_cache_config, self.default_platform)
-        geometry = platform.geometry
+            raise ValueError("BTC TPU does not persist speculative checkpoint offsets")
+        from btc_vllm.torchtpu.host_region import BtcHostGeometry
+
+        geometry = BtcHostGeometry.from_config(vllm_config, kv_cache_config)
         if role is KVConnectorRole.SCHEDULER:
             from btc_vllm.scheduler import BtcScheduler
 
             self.scheduler = BtcScheduler(vllm_config, geometry)
         else:
-            self.worker = platform.create_worker(vllm_config, kv_cache_config, geometry)
+            from btc_vllm.torchtpu.worker import BtcTpuWorker
+
+            self.worker = BtcTpuWorker(vllm_config, kv_cache_config, geometry)
 
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config):
-        # A sleep cycle can replace the device storage registered with the worker.
+        # A sleep cycle replaces the PJRT storage addresses registered with BTC.
         return False
 
     @property
@@ -225,15 +225,3 @@ class BtcConnector(KVConnectorBase_V1, SupportsHMA):
             self.scheduler.close()
         else:
             self.worker.close()
-
-
-class BtcTpuConnector(BtcConnector):
-    """Existing TorchTPU configuration entry point."""
-
-
-class BtcCudaConnector(BtcConnector):
-    default_platform = "cuda"
-
-    def handle_preemptions(self, kv_connector_metadata):
-        # The GPU runner calls this before zeroing or copying block-table entries.
-        self.flush_stores_before_update(kv_connector_metadata)

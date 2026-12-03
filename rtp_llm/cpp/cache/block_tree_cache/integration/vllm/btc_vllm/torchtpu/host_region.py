@@ -13,32 +13,44 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Engine-local shared Host rows. BTC owns the slot numbers."""
-
 import fcntl
 import hashlib
 import mmap
 import os
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from btc_vllm.device_platform import BtcHostRows
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig
 
 logger = init_logger(__name__)
 
 
 @dataclass(frozen=True)
-class HostGeometry:
+class BtcHostGeometry:
     engine_id: str
     num_ranks: int
     rank_bytes: int
     row_bytes: int
     num_slots: int
-    wire_layout: str = ""
 
     @classmethod
-    def for_rank_bytes(cls, vllm_config, kv_cache_config, rank_bytes, wire_layout=""):
+    def from_config(
+        cls, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+    ) -> "BtcHostGeometry":
+        from vllm_torchtpu.block_major_pool import unified_block_major_enabled
+        from btc_vllm.torchtpu.worker_layout import rank_page_bytes
+
+        if unified_block_major_enabled(vllm_config):
+            raise ValueError(
+                "BTC's single-host worker requires the separate native TPU pools; "
+                "set VLLM_TPU_BLOCK_MAJOR_KV=0"
+            )
+
         parallel = vllm_config.parallel_config
         ranks = parallel.tensor_parallel_size
         if (
@@ -50,7 +62,7 @@ class HostGeometry:
             or parallel.decode_context_parallel_size != 1
         ):
             raise ValueError(
-                "BTC Host storage requires node-local TP within each DP engine"
+                "BTC TPU Host storage requires node-local TP within each DP engine"
             )
         groups = kv_cache_config.kv_cache_groups
         if (
@@ -58,10 +70,11 @@ class HostGeometry:
             or not kv_cache_config.kv_cache_tensors
             or kv_cache_config.num_blocks <= 0
         ):
-            raise ValueError("BTC transfer requires allocated, paged KV groups")
+            raise ValueError("BTC TPU transfer requires allocated, paged KV groups")
 
+        rank_bytes = rank_page_bytes(vllm_config, kv_cache_config)
         if rank_bytes <= 0:
-            raise ValueError("BTC requires one whole page per rank")
+            raise ValueError("BTC TPU requires one whole page per rank")
         size = ranks * rank_bytes
         stride = ((size + mmap.PAGESIZE - 1) // mmap.PAGESIZE) * mmap.PAGESIZE
         transfer = vllm_config.kv_transfer_config
@@ -73,10 +86,10 @@ class HostGeometry:
             )
         identity = f"{os.getuid()}/{parallel.data_parallel_index}/{transfer.engine_id}"
         name = "btc_" + hashlib.sha256(identity.encode()).hexdigest()
-        return cls(name, ranks, rank_bytes, stride, budget // stride, wire_layout)
+        return cls(name, ranks, rank_bytes, stride, budget // stride)
 
 
-class HostRegion(SharedOffloadRegion):
+class BtcTpuHostRegion(SharedOffloadRegion):
     """Keep the shared mapping after its engine-private name is detached."""
 
     def backing_identity(self) -> tuple[int, int, int]:
@@ -86,8 +99,6 @@ class HostRegion(SharedOffloadRegion):
 
     def detach_name(self) -> bool:
         assert self.fd is not None
-        # Serialize detaching the name with the creator's failure cleanup
-        # on this inode. After unlink, an engine may reuse the pathname.
         fcntl.flock(self.fd, fcntl.LOCK_EX)
         try:
             backing = os.fstat(self.fd)
@@ -111,54 +122,15 @@ class HostRegion(SharedOffloadRegion):
             except OSError:
                 logger.warning("Failed to detach BTC Host rendezvous %s", self.mmap_path,
                                exc_info=True)
-            # The base class closes fd before unlinking and cannot check the inode.
             self._creator = False
         super().cleanup()
 
 
-def open_host_region(geometry: HostGeometry) -> HostRegion:
-    return HostRegion(
+def open_tpu_host_region(geometry: BtcHostGeometry) -> BtcTpuHostRegion:
+    return BtcTpuHostRegion(
         engine_id=geometry.engine_id,
         num_chunks=geometry.num_slots,
         rank=None,
         kv_bytes_per_chunk=geometry.row_bytes,
         cpu_page_size=geometry.rank_bytes,
     )
-
-
-def attach_worker(region, geometry, config, rank, num_groups):
-    from btc_vllm.rank_storage import open_provider, storage_settings
-
-    factory, options = storage_settings(config.kv_transfer_config.kv_connector_extra_config)
-    # All TP workers must have the same inode open before rank zero unlinks it.
-    if geometry.num_ranks > 1:
-        from vllm.distributed.parallel_state import get_tp_group
-
-        get_tp_group().barrier()
-    if rank == 0:
-        if not region.detach_name():
-            raise RuntimeError("BTC Host rendezvous no longer names the attached backing")
-        if factory is not None:
-            row_size = geometry.rank_bytes * geometry.num_ranks
-            rows = BtcHostRows(geometry.num_slots, geometry.row_bytes,
-                               (row_size,) * num_groups)
-            return open_provider(factory, options).open_worker(rank, rows, region)
-    return None
-
-
-# A provider with no drain proof may still have a native pointer into these rows.
-_retained_registrations = []
-
-
-def close_worker_region(region, storage):
-    if storage is not None:
-        try:
-            safe = storage.close()
-        except BaseException:
-            _retained_registrations.append((region, storage))
-            raise
-        if not safe:
-            _retained_registrations.append((region, storage))
-            return
-    if region is not None:
-        region.cleanup()

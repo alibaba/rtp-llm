@@ -44,9 +44,8 @@ from block_tree_cache import (
 from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 
-from btc_vllm.rank_storage import open_provider, storage_settings
 from btc_vllm.cache_integration import BtcCacheBlocks, BtcCacheIntegration
-from block_tree_cache.device import RankResult
+from btc_vllm.torchtpu.rank_transfers import RankResult
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -54,9 +53,9 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.request import Request
 
-    from btc_vllm.rank_storage import RankStorage
+    from btc_kvcm import PaceRankStorage
     from btc_vllm.connector import BtcHostHandshakeMetadata
-    from btc_vllm.host_region import HostGeometry
+    from btc_vllm.torchtpu.host_region import BtcHostGeometry
 
 _DEVICE_POOL = 0
 _EXECUTOR = 0
@@ -86,14 +85,14 @@ class BtcScheduler:
     def __init__(
         self,
         config: VllmConfig,
-        geometry: HostGeometry | None,
+        geometry: BtcHostGeometry | None,
     ) -> None:
         transfer = config.kv_transfer_config
         assert transfer is not None
         extra = transfer.kv_connector_extra_config
         if "btc_v6d" in extra or "btc_tree_library" in extra:
-            raise ValueError("Use btc_storage or btc_pace and the standalone block-tree-cache wheel")
-        self._storage_factory, self.remote_config = storage_settings(extra)
+            raise ValueError("Use btc_pace and the standalone block-tree-cache wheel")
+        self.remote_config = extra.get("btc_pace")
         self._model_identity = (
             config.model_config.model,
             config.cache_config.cache_dtype,
@@ -101,7 +100,7 @@ class BtcScheduler:
         self._geometry = geometry
         self._num_ranks = geometry.num_ranks if geometry is not None else 0
         self._capacity = geometry.num_slots if geometry is not None else 0
-        self._remote: RankStorage | None = None
+        self._remote: PaceRankStorage | None = None
         self._native: Cache | None = None
         self._holds: dict[int, Page] = {}
         self._load_keys: dict[int, tuple[bytes, ...]] = {}
@@ -158,7 +157,7 @@ class BtcScheduler:
         from btc_vllm.connector import BtcHostHandshakeMetadata
 
         geometry = self._geometry
-        assert geometry is not None, "whole-row handshake requires whole Host rows"
+        assert geometry is not None, "ordinary TPU handshake requires whole Host rows"
         reports = tuple(metadata.values())
         if (len(reports) != geometry.num_ranks
             or any(not isinstance(item, BtcHostHandshakeMetadata) or item.geometry != geometry
@@ -168,18 +167,19 @@ class BtcScheduler:
             or reports[0].backing[2] != geometry.num_slots * geometry.row_bytes
             or any((item.endpoint is not None) != (self.remote_config is not None and item.rank == 0)
                    for item in reports)):
-            raise ValueError("BTC workers disagree on Host backing, capacity, or storage owner")
+            raise ValueError("BTC workers disagree on Host backing, capacity, or PACE owner")
         if self._native is not None:
             raise RuntimeError("BTC Host layout was already registered")
         layout = (geometry.num_ranks, geometry.rank_bytes)
-        if geometry.wire_layout:
-            layout += (geometry.wire_layout,)
         if self.remote_config is None:
             self._open(layout)
         else:
+            from btc_kvcm import PaceRankStorage
+            from btc_vllm.torchtpu.rank_rpc import RankClient
+
             endpoint = next(item.endpoint for item in reports if item.rank == 0)
-            provider = open_provider(self._storage_factory, self.remote_config)
-            storage = provider.open_scheduler(geometry, self.last_checkpoint, self.step, endpoint)
+            storage = PaceRankStorage.whole_rows(self.remote_config, geometry, self.last_checkpoint,
+                                                 self.step, RankClient(endpoint, 0))
             self.configure_remote(storage, layout)
 
     def configure_host(self, num_ranks: int, capacity: int) -> None:
@@ -187,7 +187,7 @@ class BtcScheduler:
         self._num_ranks = num_ranks
         self._capacity = capacity
 
-    def configure_remote(self, storage: RankStorage, layout: object) -> None:
+    def configure_remote(self, storage: PaceRankStorage, layout: object) -> None:
         try:
             assert self.remote_config is not None and storage.capacity == self._capacity
             storage.bind_driver(self.remote_config)

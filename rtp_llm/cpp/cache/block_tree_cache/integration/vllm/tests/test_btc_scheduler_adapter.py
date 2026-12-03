@@ -649,36 +649,3 @@ def test_publish_loaded_requires_exact_native_target_installation():
     scheduler.cache.register_loaded_block.assert_called_once_with(
         make_block_hash_with_group_id(b"prefix", 0), scheduler.pool.blocks[1], 8,
     )
-
-
-def test_device_selection_precedes_worker_initialization(monkeypatch):
-    import sys
-    from btc_vllm.connector import BtcConnector
-    from btc_vllm.device_platform import DevicePlatform
-    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
-
-    geometry, region, worker = object(), Mock(), Mock()
-    factory = Mock(return_value=worker)
-    config = SimpleNamespace(speculative_config=None, kv_transfer_config=SimpleNamespace(
-        get_from_extra_config=lambda key, default: __name__ + ":open_test_platform"))
-    kv_config = object()
-    monkeypatch.setattr(sys.modules[__name__], "open_test_platform",
-                        lambda config, kv: DevicePlatform(geometry, factory, region),
-                        raising=False)
-    connector = object.__new__(BtcConnector)
-    connector._init_btc(config, KVConnectorRole.WORKER, kv_config)
-    factory.assert_called_once_with(config, kv_config, geometry)
-    region.assert_not_called()
-    assert connector.worker is worker
-
-
-def test_worker_keeps_mapping_when_storage_cannot_drain(monkeypatch):
-    from btc_vllm import host_region
-
-    retained = []
-    monkeypatch.setattr(host_region, "_retained_registrations", retained)
-    region, storage = Mock(), Mock()
-    storage.close.return_value = False
-    host_region.close_worker_region(region, storage)
-    region.cleanup.assert_not_called()
-    assert retained == [(region, storage)]
