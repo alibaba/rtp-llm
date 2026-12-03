@@ -28,10 +28,12 @@ void* operator new(std::size_t size) {
     throw std::bad_alloc();
 }
 void* operator new[](std::size_t size) { return ::operator new(size); }
-void operator delete(void* value) noexcept { std::free(value); }
-void operator delete[](void* value) noexcept { std::free(value); }
-void operator delete(void* value, std::size_t) noexcept { std::free(value); }
-void operator delete[](void* value, std::size_t) noexcept { std::free(value); }
+// Keep malloc-backed replacement deletes out of their callers to avoid GCC's
+// mismatched-new-delete false positive when it inlines std::free.
+[[gnu::noinline]] void operator delete(void* value) noexcept { std::free(value); }
+[[gnu::noinline]] void operator delete[](void* value) noexcept { std::free(value); }
+[[gnu::noinline]] void operator delete(void* value, std::size_t) noexcept { std::free(value); }
+[[gnu::noinline]] void operator delete[](void* value, std::size_t) noexcept { std::free(value); }
 
 namespace {
 #define CHECK(expression) do { ++checks; if (!(expression)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #expression); std::abort(); } } while (false)
