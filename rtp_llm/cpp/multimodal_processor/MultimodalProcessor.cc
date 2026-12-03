@@ -512,6 +512,16 @@ ErrorInfo MultimodalProcessor::updateMultimodalFeatures(std::shared_ptr<rtp_llm:
     if (mm_embedding_res.mm_extra_input.has_value()) {
         mm_extra_input = std::move(mm_embedding_res.mm_extra_input.value());
     }
+    // RDMA retains extra tensors on CUDA, unlike inline RPC. Native vision
+    // layouts are prompt metadata consumed on the CPU, not DeepStack features.
+    // Probe only integer layout candidates; leave all other model extras intact.
+    for (auto& extra : mm_extra_input) {
+        if (extra.defined() && extra.is_cuda() && extra.scalar_type() == torch::kInt32
+            && extra.dim() == 1 && extra.numel() >= 4
+            && extra[0].item<int32_t>() == kGlmLoopVisionLayout) {
+            extra = extra.to(torch::kCPU);
+        }
+    }
     const bool native_vision =
         std::any_of(mm_extra_input.begin(), mm_extra_input.end(), isNativeVisionLayout);
     if (native_vision && (!mm_embedding_res.mm_position_ids
