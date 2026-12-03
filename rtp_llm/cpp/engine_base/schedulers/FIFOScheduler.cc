@@ -49,6 +49,80 @@ FIFOScheduler::~FIFOScheduler() {
     RTP_LLM_LOG_INFO("destory FIFOScheduler");
 }
 
+absl::Status FIFOScheduler::stop() {
+    stopLateMultimodalWorker();
+    return FIFOSchedulerBase::stop();
+}
+
+void FIFOScheduler::startLateMultimodalWorkerLocked() {
+    if (!late_mm_thread_.joinable() && !late_mm_stop_) {
+        late_mm_thread_ = std::thread(&FIFOScheduler::lateMultimodalWorkerLoop, this);
+    }
+}
+
+void FIFOScheduler::stopLateMultimodalWorker() {
+    std::thread worker;
+    {
+        std::lock_guard<std::mutex> guard(late_mm_mutex_);
+        late_mm_stop_ = true;
+        late_mm_pending_batch_.clear();
+        late_mm_completions_.clear();
+        if (late_mm_thread_.joinable()) {
+            worker = std::move(late_mm_thread_);
+        }
+    }
+    late_mm_cv_.notify_all();
+    if (worker.joinable()) {
+        worker.join();
+    }
+}
+
+void FIFOScheduler::lateMultimodalWorkerLoop() {
+    while (true) {
+        std::vector<GenerateStreamPtr> batch;
+        {
+            std::unique_lock<std::mutex> guard(late_mm_mutex_);
+            late_mm_cv_.wait(guard, [this] { return late_mm_stop_ || !late_mm_pending_batch_.empty(); });
+            if (late_mm_stop_ && late_mm_pending_batch_.empty()) {
+                return;
+            }
+            batch = std::move(late_mm_pending_batch_);
+            late_mm_pending_batch_.clear();
+        }
+        auto complete = GenerateStream::prepareLateMultimodalBatchDeferred(batch);
+        {
+            std::lock_guard<std::mutex> guard(late_mm_mutex_);
+            late_mm_in_flight_ = false;
+            if (!late_mm_stop_) {
+                late_mm_completions_.push_back(std::move(complete));
+            }
+        }
+        {
+            std::lock_guard<std::mutex> guard(lock_);
+            schedule_trigger_ = true;
+        }
+        cond_.notify_all();
+    }
+}
+
+void FIFOScheduler::drainLateMultimodalCompletions(std::unique_lock<std::mutex>& lock) {
+    std::vector<std::function<void()>> completions;
+    {
+        std::lock_guard<std::mutex> guard(late_mm_mutex_);
+        if (late_mm_completions_.empty()) {
+            return;
+        }
+        completions.swap(late_mm_completions_);
+    }
+    lock.unlock();
+    for (auto& complete : completions) {
+        if (complete) {
+            complete();
+        }
+    }
+    lock.lock();
+}
+
 void FIFOScheduler::cancelGroups(StreamGroupQueue& group_queue) {
     for (auto& group : group_queue) {
         cancelStreams(group);
@@ -422,6 +496,9 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
             continue;
         }
 
+        if (stream->hasPendingMultimodal()) {
+            continue;
+        }
         const bool prefill_only = isPrefillOnly(stream);
         if (has_execution_mode && scheduling_prefill_only != prefill_only) {
             continue;
@@ -674,6 +751,46 @@ bool FIFOScheduler::partitionChunkContinuations() {
     return false;
 }
 
+std::vector<GenerateStreamPtr> FIFOScheduler::selectMultimodalCandidates() const {
+    std::vector<GenerateStreamPtr> candidates;
+    if (!running_streams_.empty() || !loading_cache_streams_.empty() || !loading_cache_group_queue_.empty()
+        || !waiting_group_queue_.empty()) {
+        return candidates;
+    }
+    // Retain one bounded prepared cohort through KV shortage, without re-running ViT.
+    for (const auto& stream : waiting_streams_) {
+        if (!stream->hasError() && stream->generateInput()->multimodal_prepared_late) {
+            return candidates;
+        }
+    }
+    ScheduleRuntime budget;
+    for (const auto& stream : waiting_streams_) {
+        if (stream->hasError()) {
+            continue;
+        }
+        if ((max_batch_tokens_without_cache_ > 0
+             && budget.admitted_prefill_token_size_without_cache >= max_batch_tokens_without_cache_)
+            || (max_inited_kv_cache_streams_ > 0
+                && budget.admitted_stream_count >= max_inited_kv_cache_streams_)
+            || !evaluateRunningBatch(budget, stream)) {
+            continue;
+        }
+        ++budget.admitted_stream_count;
+        budget.admitted_prefill_token_size_with_cache += prefillTokenCostWithCache(stream);
+        budget.admitted_prefill_max_seq_len_with_cache =
+            std::max(budget.admitted_prefill_max_seq_len_with_cache, prefillSeqLenWithCache(stream));
+        budget.admitted_prefill_sequence_count += stream->currentBatchSize();
+        budget.admitted_prefill_token_size_without_cache += prefillTokenCostWithoutCache(stream);
+        if (stream->hasPendingMultimodal()) {
+            candidates.push_back(stream);
+            if (candidates.size() >= kMaxLateMultimodalBatchStreams) {
+                break;
+            }
+        }
+    }
+    return candidates;
+}
+
 absl::StatusOr<ScheduleOutput> FIFOScheduler::schedule() {
     unique_lock<mutex> lock(lock_);
     if (need_fill_fake_stream_ || !loading_cache_streams_.empty() || !loading_cache_group_queue_.empty()
@@ -727,6 +844,27 @@ absl::StatusOr<ScheduleOutput> FIFOScheduler::schedule() {
         }
         // RUNNING -> DONE: error / finished
         evaluateAndUpdateStreams(running_streams_);
+    }
+
+    drainLateMultimodalCompletions(lock);
+    bool late_mm_busy = false;
+    {
+        std::lock_guard<std::mutex> guard(late_mm_mutex_);
+        late_mm_busy = late_mm_in_flight_ || late_mm_stop_;
+    }
+    if (!late_mm_busy) {
+        auto multimodal_candidates = selectMultimodalCandidates();
+        if (!multimodal_candidates.empty()) {
+            {
+                std::lock_guard<std::mutex> guard(late_mm_mutex_);
+                if (!late_mm_in_flight_ && !late_mm_stop_) {
+                    late_mm_pending_batch_ = std::move(multimodal_candidates);
+                    late_mm_in_flight_     = true;
+                    startLateMultimodalWorkerLocked();
+                }
+            }
+            late_mm_cv_.notify_one();
+        }
     }
 
     const size_t waiting_size_before_admission = waiting_streams_.size();

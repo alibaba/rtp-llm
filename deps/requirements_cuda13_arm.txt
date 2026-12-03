@@ -39,3 +39,8 @@ av==16.1.0
 fast-hadamard-transform @ https://rtp-opensource.oss-cn-hangzhou.aliyuncs.com/rtp_llm/cu129/fast_hadamard_transform-1.0.4.post1-cp310-cp310-linux_aarch64.whl
 
 nvidia-cutlass-dsl[cu13]==4.8.1
+
+# CUDA 13 vision attention and video preprocessing.
+flash-attn-4[cu13]==4.0.0b39
+quack-kernels[cu13]==0.6.5
+pynvvideocodec @ https://mirrors.aliyun.com/pypi/packages/fb/3f/15eedb920e5852161ea51939a72e5717d946e44226f9456a7bf95f68f46f/pynvvideocodec-2.2.2-cp310-cp310-manylinux_2_28_aarch64.whl

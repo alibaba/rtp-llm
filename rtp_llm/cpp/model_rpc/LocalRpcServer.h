@@ -52,6 +52,8 @@ public:
     grpc::Status
     GetCacheStatus(grpc::ServerContext* context, const ::CacheVersionPB* request, ::CacheStatusPB* response);
 
+    grpc::Status
+    GetMultimodalLengths(grpc::ServerContext* context, const GenerateInputPB* request, MultimodalLengthsPB* response);
     virtual grpc::Status GenerateStreamCall(grpc::ServerContext*                   context,
                                             const GenerateInputPB*                 request,
                                             grpc::ServerWriter<GenerateOutputsPB>* writer);
@@ -160,6 +162,7 @@ protected:
                            std::shared_ptr<GenerateInput>&                                     output,
                            const opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>& parent_span = {},
                            grpc::ServerContext* server_context                                             = nullptr);
+    bool      supportsLocalMultimodalLengthOnly() const;
     ErrorInfo    collectStreamOutput(grpc::ServerContext*                  context,
                                      std::shared_ptr<GenerateStream>&      stream,
                                      const std::shared_ptr<GenerateInput>& input,
@@ -181,6 +184,7 @@ protected:
 protected:
     std::shared_ptr<EngineBase>           engine_;
     std::shared_ptr<MultimodalProcessor>  mm_processor_;
+    std::shared_ptr<GenerateInput::PrepareMultimodalBatch> mm_batch_preparer_;
     EngineInitParams                      maga_init_params_;
     /** Proposer ownership is stage-local; speculative configuration is global. */
     ProposeModelEngineInitParams*         propose_maga_init_params_{nullptr};

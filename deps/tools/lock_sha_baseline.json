@@ -1,28 +1,6 @@
 {
  "_meta": {
-  "note": "frozen sha256 snapshot of the pre-unification internal locks; regenerate only after a reviewed re-resolution (see check_lock_sha.py)",
-  "re_resolutions": {
-   "requirements_lock_torch_gpu_cuda13.txt": {
-    "deep-gemm": {
-     "from": [
-      "8ca0bce659a60b2a5c3459792b5eb4bcc46ed3b28b9b6bd94f278d670a7ffa7f"
-     ],
-     "reason": "2.8.0+6d6aaad.cu132 removed from the wheel index; re-pinned to 2.8.0+122e18b.cu132",
-     "to": [
-      "5d5afc1d58bb24f7c8a460f74e8dff39a99d7a6ebae35152cdcfd5f393ead080"
-     ]
-    },
-    "flash-mla": {
-     "from": [
-      "ed9037a0f09ad5461c5cf04efd7770c8410831d473d83b4813512dc3fe8ac5ca"
-     ],
-     "reason": "1.0.0+49e2000.cu132 removed from the wheel index; re-pinned to 1.0.0+9241ae3",
-     "to": [
-      "67bba01c854fe3b06397c297d49724e16029984a37124d05047a78ff48e7c44f"
-     ]
-    }
-   }
-  }
+  "note": "regenerated from the current locks (only after a reviewed re-resolution)"
  },
  "requirements_lock_cuda12_arm.txt": {
   "aiohappyeyeballs": [
@@ -4529,6 +4507,9 @@
    "7be2ad23a14607ccc71808e68fe30848aeace7058ace17852f68e2a68e310402",
    "d396bea984af47333ef05e50eae7eff88c84256de6112aea0ec48a233c064fe3"
   ],
+  "flash-attn-4": [
+   "9c5e6f4479d81317a0d7da84d0cc33fe942f78d64c60a01bc409fc78d6aa8ea3"
+  ],
   "flash-mla": [
    "4e729f23823e02ef95e5c94a1d41b9031e8e4b00682f0c44392f480fed15899e"
   ],
@@ -6950,6 +6931,9 @@
    "1245991d9db786b4d2f277ce66869bd58f38ac654e38c9397d18f243c8f6e48f",
    "e2b20e0a501eeec951e2455b7ab444759cf048e0e13a57b08049fa2775266aa8"
   ],
+  "pynvvideocodec": [
+   "6c653a236bb61e98fd787601bfa8095150888a8e6cabf604306fa8ebbeb696dc"
+  ],
   "pyodps": [
    "0e312bb3eb68daebd4fdd3c4deb6f4ec551e4927d32ded4c3d8fa5849baf6f12",
    "11483be6723907d9f66b6e2a723dab139d969d31daf3bec8b20edb331e5caeea",
@@ -7092,6 +7076,9 @@
    "f7057c9a337546edc7973c0d3ba84ddcdf0daa14533c2065749c9075001090e6",
    "fa160448684b4e94d80416c0fa4aac48967a969efe22931448d853ada8baf926",
    "fc09d0aa354569bc501d4e787133afc08552722d3ab34836a80547331bb5d4a0"
+  ],
+  "quack-kernels": [
+   "df1ddd31366c82eb9692fe087c671209189dcbde53c909c81a865d4ee66b158d"
   ],
   "referencing": [
    "381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231",
@@ -25850,6 +25837,9 @@
   "flash-attn": [
    "a45ff2133f720c0042971de1f3a1c987176d19b7305e440abeb04c33a813fad0"
   ],
+  "flash-attn-4": [
+   "9c5e6f4479d81317a0d7da84d0cc33fe942f78d64c60a01bc409fc78d6aa8ea3"
+  ],
   "flash-mla": [
    "67bba01c854fe3b06397c297d49724e16029984a37124d05047a78ff48e7c44f"
   ],
@@ -27938,6 +27928,9 @@
    "1245991d9db786b4d2f277ce66869bd58f38ac654e38c9397d18f243c8f6e48f",
    "e2b20e0a501eeec951e2455b7ab444759cf048e0e13a57b08049fa2775266aa8"
   ],
+  "pynvvideocodec": [
+   "5bed2e612acb93b9e628a3793456ffeaa3c7780ff00be5546c7b87270b85a009"
+  ],
   "pyodps": [
    "05ce2975db51532e5b0dc98713f90c2247634f60f8416027d750a33393fff4d8",
    "05ea681dc2a655b6a77e959cda1c094ce7c6de05787bb00245a8195ea1e6a596",
@@ -28051,6 +28044,9 @@
    "efdca5630322a10774e8e98e1af481aad470dd62c3170801852d752aa7a783ba",
    "f753120cb8181e736c57ef7636e83f31b9c0d1722c516f7e86cf15b7aa57ff12",
    "ff3824dc5261f50c9b0dfb3be22b4567a6f938ccce4587b38952d85fd9e9afe4"
+  ],
+  "quack-kernels": [
+   "df1ddd31366c82eb9692fe087c671209189dcbde53c909c81a865d4ee66b158d"
   ],
   "referencing": [
    "381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231",

@@ -1,8 +1,13 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
+#include <functional>
 #include <list>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateTypes.h"
@@ -31,6 +36,7 @@ public:
     enqueueGroup(const std::vector<GenerateStreamPtr>& streams) override;
 
     absl::StatusOr<ScheduleOutput> schedule() override;
+    absl::Status                   stop() override;
 
 public:
     // for test. Group-aware shadow of the FIFOSchedulerBase helper so that
@@ -98,6 +104,12 @@ private:
     void admitWaitingStreams(std::list<GenerateStreamPtr>&       waiting_streams,
                              const std::list<GenerateStreamPtr>& already_admitted_streams);
 
+    static constexpr size_t        kMaxLateMultimodalBatchStreams = 4;
+    std::vector<GenerateStreamPtr> selectMultimodalCandidates() const;
+    void                           startLateMultimodalWorkerLocked();
+    void                           stopLateMultimodalWorker();
+    void                           lateMultimodalWorkerLoop();
+    void                           drainLateMultimodalCompletions(std::unique_lock<std::mutex>& lock);
     void cancelGroups(StreamGroupQueue& group_queue);
     void evaluateWaitingGroupQueue();
     void evaluateLoadingCacheGroupQueue();
@@ -130,6 +142,14 @@ private:
     mutable std::atomic<int64_t> pending_group_fallback_count_ = 0;
     AdmissionLane                active_admission_lane_        = AdmissionLane::NONE;
     bool                         prefer_group_next_            = false;
+
+    std::mutex                         late_mm_mutex_;
+    std::condition_variable            late_mm_cv_;
+    std::thread                        late_mm_thread_;
+    bool                               late_mm_stop_      = false;
+    bool                               late_mm_in_flight_ = false;
+    std::vector<GenerateStreamPtr>     late_mm_pending_batch_;
+    std::vector<std::function<void()>> late_mm_completions_;
 
     // TODO @wangyin support different beams run togather
     std::list<GenerateStreamPtr> pending_decode_streams_;

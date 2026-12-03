@@ -7,6 +7,7 @@ import os
 import signal
 import threading
 import time
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -987,7 +988,10 @@ class MMProcessEngine:
         # Effective enablement (internal source present AND runtime flag on).
         # When off, every greennet path is skipped so behavior is identical to
         # the pre-greennet engine — no asyncio loop, no rewrite, no inspect.
-        return self._greennet_provider.is_enabled()
+        return bool(
+            self._greennet_provider is not None
+            and self._greennet_provider.is_enabled()
+        )
 
     def _ensure_greennet_loop(self) -> asyncio.AbstractEventLoop:
         """Lazily start the dedicated asyncio loop that hosts greennet inspect
@@ -1492,6 +1496,129 @@ class MMProcessEngine:
         """Core implementation for multimodal embedding processing."""
         result, _ = self._mm_embedding_impl(mm_inputs, request_id=request_id)
         return result
+
+    def token_lengths(self, mm_inputs: List[MultimodalInput]) -> List[int]:
+        """Metadata only: no embedding submission, forward, or cache promotion."""
+        if self._greennet_enabled():
+            raise NotImplementedError(
+                "late local ViT does not carry GreenNet request metadata"
+            )
+        try:
+            validate = self.mm_part.validate_inputs
+        except AttributeError:
+            validate = None
+        if validate is not None:
+            validate(mm_inputs)
+        try:
+            length_fn = self.mm_part.token_length
+        except AttributeError:
+            length_fn = None
+        if length_fn is None:
+            raise NotImplementedError("adapter has no metadata-only length provider")
+        lengths = [length_fn(item, self.vit_config) for item in mm_inputs]
+        if any(type(n) is not int or not 0 < n < (1 << 31) for n in lengths):
+            raise ValueError("invalid metadata-only multimodal length")
+        return lengths
+
+    def mm_embedding_batch_cpp(
+        self, requests: List[List[MultimodalInput]], request_ids: List[int]
+    ):
+        """Local, bounded prefill cohort; one result/error tuple per request.
+
+        Reserve all accepted jobs before waiting, then let the existing
+        executor feed concurrent callers through GreenNet and MMScheduler.
+        """
+        if len(requests) != len(request_ids):
+            raise ValueError("multimodal batch request/id counts differ")
+        results = [None] * len(requests)
+        jobs = []
+
+        def failure(error):
+            try:
+                err_type = int(error.exception_type)
+            except AttributeError:
+                err_type = 0
+            try:
+                err_msg = str(error.message)
+            except AttributeError:
+                err_msg = str(error)
+            return (None, err_type, err_msg)
+
+        for index, (mm_inputs, request_id) in enumerate(zip(requests, request_ids)):
+            accepted, _ = self._try_reserve_async_slots(1)
+            if not accepted:
+                error = FtRuntimeException(
+                    ExceptionType.CONCURRENCY_LIMIT_ERROR,
+                    "ViT local batch exceeds async admission capacity",
+                )
+                self.report_vit_error(error)
+                results[index] = failure(error)
+                continue
+            if self._stopped:
+                self._release_async_slots()
+                error = RuntimeError("MMProcessEngine is stopped")
+                self.report_vit_error(error)
+                results[index] = failure(error)
+                continue
+            jobs.append((index, mm_inputs, request_id))
+
+        futures = []
+        for index, mm_inputs, request_id in jobs:
+            try:
+                future = self._async_compute_executor.submit(
+                    self._run_local_batch_request,
+                    mm_inputs,
+                    request_id,
+                )
+
+                def done(completed):
+                    if completed.cancelled():
+                        self._release_async_slots()
+
+                future.add_done_callback(done)
+                futures.append((index, future))
+            except Exception as error:
+                self._release_async_slots()
+                self.report_vit_error(error)
+                results[index] = failure(error)
+
+        # All submissions precede the first wait. Keep each logical request's
+        # output and error separate; never flatten a cohort into one request.
+        for index, future in futures:
+            try:
+                results[index] = (future.result(), 0, "")
+            except Exception as error:
+                results[index] = failure(error)
+        return results
+
+    def _run_local_batch_request(self, mm_inputs, request_id):
+        try:
+            context = nullcontext()
+            if torch.cuda.is_available() and self.device is not None:
+                device = torch.device(self.device)
+                if device.type == "cuda":
+                    device_index = (
+                        device.index
+                        if device.index is not None
+                        else torch.cuda.current_device()
+                    )
+                    context = torch.cuda.device(device_index)
+            with context, torch.inference_mode():
+                result = self._embed_with_greennet_sync(
+                    mm_inputs, request_id=request_id
+                )
+                if result.position_ids is not None:
+                    try:
+                        with cuda_graph_gate.operation():
+                            result.position_ids = [
+                                pos.cpu() for pos in result.position_ids
+                            ]
+                    except Exception as error:
+                        self.report_vit_error(error)
+                        raise
+                return result
+        finally:
+            self._release_async_slots()
 
     def _mm_embedding_impl(
         self,
