@@ -247,6 +247,7 @@ class GenericMoeLayer(nn.Module):
         extra_expert_args: Optional[dict] = None,
         *,
         fuse_reduce=False,
+        skip_tp_allreduce=False,
         router_logits=None,
     ) -> torch.Tensor:
         topk_ids, topk_weights = (
@@ -265,7 +266,9 @@ class GenericMoeLayer(nn.Module):
             topk_ids=topk_ids,
             activation="SiGLU",
             extra_expert_args=extra_expert_args,
-            skip_tp_allreduce=self.use_unified_tp_allreduce or fuse_reduce,
+            skip_tp_allreduce=self.use_unified_tp_allreduce
+            or fuse_reduce
+            or skip_tp_allreduce,
         )
         return experts_output
 
