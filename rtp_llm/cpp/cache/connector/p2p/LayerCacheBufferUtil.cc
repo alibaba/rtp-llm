@@ -1,6 +1,7 @@
 #include "rtp_llm/cpp/cache/connector/p2p/LayerCacheBufferUtil.h"
 
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/cache/LinearStateCacheTransfer.h"
 #include "rtp_llm/cpp/cache/LinearTpCacheLayout.h"
 #include <algorithm>
 #include <exception>
@@ -9,13 +10,33 @@
 #include <utility>
 
 namespace rtp_llm {
-ErrorInfo LayerCacheBufferUtil::slicePackedLinearState(transfer::KeyBlockInfoMap& blocks,
-                                                     const KVCacheSpec* spec,
-                                                     const std::string& wire_tag) {
+ErrorInfo LayerCacheBufferUtil::prepareLinearStateWireBuffer(transfer::KeyBlockInfoMap& blocks,
+                                                            const GroupBase* local_group,
+                                                            const std::string& wire_tag,
+                                                            const PartitionSpec& partition,
+                                                            const SliceSpec& slice) {
     const auto fail = [](const char* message) {
         return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED, message);
     };
-    if (!spec || spec->type != KVCacheSpecType::LinearAttention
+    if (!local_group || !local_group->spec || partition.count != 1 || slice.count != 1) {
+        return fail("invalid split LINEAR checkpoint route");
+    }
+
+    const auto layout = local_group->policy.linear_state_layout;
+    if (isSplitLinearState(layout)) {
+        // The converter has already provided the whole local conv or SSM buffer.
+        try {
+            if (linearStateCacheWireTag(layout, local_group->tag) == wire_tag) {
+                return ErrorInfo::OkStatus();
+            }
+        } catch (const std::invalid_argument& error) {
+            return fail(error.what());
+        }
+        return fail("split LINEAR checkpoint wire tag does not match local storage");
+    }
+
+    const auto& spec = local_group->spec;
+    if (layout != LinearStateLayout::SPLIT_EXPORT || spec->type != KVCacheSpecType::LinearAttention
         || (wire_tag != "linear.conv" && wire_tag != "linear.ssm")) {
         return fail("invalid split LINEAR checkpoint route");
     }

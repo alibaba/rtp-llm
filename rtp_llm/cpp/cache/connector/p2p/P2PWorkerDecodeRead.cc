@@ -94,7 +94,8 @@ ErrorInfo P2PWorkerDecodeRead::buildRecvTasks(const P2PWorkerRoutePlan&         
                                      + " has no layer buffers, unique_key=" + unique_key);
         }
         const auto& local_tag = route.storage_tag.empty() ? route.cache_tag : route.storage_tag;
-        const auto* spec = config_.topology ? config_.topology->group(local_tag).spec.get() : nullptr;
+        const auto* local_group = config_.topology ? &config_.topology->group(local_tag) : nullptr;
+        const auto* spec = local_group ? local_group->spec.get() : nullptr;
         const size_t payload_bytes =
             route.slice_payload_bytes != 0 ? route.slice_payload_bytes : (spec ? spec->k_block_payload_bytes() : 0);
 
@@ -129,11 +130,8 @@ ErrorInfo P2PWorkerDecodeRead::buildRecvTasks(const P2PWorkerRoutePlan&         
                                                                                       route.slice,
                                                                                       payload_bytes);
             if (key_block_infos.ok() && route.cache_tag != local_tag) {
-                if (route.partition.count != 1 || route.slice.count != 1) {
-                    return fail_registration("invalid split LINEAR checkpoint route");
-                }
-                const auto status =
-                    LayerCacheBufferUtil::slicePackedLinearState(key_block_infos.value(), spec, route.cache_tag);
+                const auto status = LayerCacheBufferUtil::prepareLinearStateWireBuffer(
+                    key_block_infos.value(), local_group, route.cache_tag, route.partition, route.slice);
                 if (status.hasError()) {
                     return fail_registration(status.ToString(), status.code());
                 }

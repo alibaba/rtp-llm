@@ -138,6 +138,55 @@ TEST_F(LayerCacheBufferUtilFilterTest, CheckpointRestoresLastKeyIntoCommittedSsm
     }
 }
 
+TEST(LinearStateWireBufferTest, PackedCheckpointExposesMatchingWireSpans) {
+    auto spec = test::makeResolvedLinearSpec(DataType::TYPE_BF16, 1, 1, 2, 2, 2, 64,
+                                             DataType::TYPE_FP32, DataType::TYPE_BF16);
+    GroupBase group{"linear", spec, defaultCacheGroupPolicy(CacheGroupType::LINEAR)};
+    group.policy.linear_state_layout = LinearStateLayout::SPLIT_EXPORT;
+
+    const auto ssm_bytes = spec->k_block_size_bytes();
+    const auto conv_bytes = spec->v_block_size_bytes();
+    std::vector<char> storage(ssm_bytes + conv_bytes);
+    auto original = std::make_shared<transfer::KeyBlockInfo>();
+    original->blocks.push_back(BlockInfo{false, 0, 0, storage.data(), storage.size()});
+
+    for (const bool conv : {false, true}) {
+        transfer::KeyBlockInfoMap blocks{{0, original}};
+        const auto status = LayerCacheBufferUtil::prepareLinearStateWireBuffer(
+            blocks, &group, conv ? "linear.conv" : "linear.ssm", {}, {});
+        ASSERT_FALSE(status.hasError()) << status.ToString();
+        const auto& span = blocks.at(0)->blocks.at(0);
+        EXPECT_EQ(span.addr, storage.data() + (conv ? ssm_bytes : 0));
+        EXPECT_EQ(span.size_bytes, conv ? conv_bytes : ssm_bytes);
+        EXPECT_EQ(original->blocks.at(0).size_bytes, storage.size());
+    }
+}
+
+TEST(LinearStateWireBufferTest, SplitCheckpointRetainsItsLocalBuffer) {
+    for (const auto layout :
+         {LinearStateLayout::SPLIT_CONV, LinearStateLayout::SINGLE_SSM, LinearStateLayout::DOUBLE_BUFFER_SSM}) {
+        const bool conv = layout == LinearStateLayout::SPLIT_CONV;
+        const std::string tag = conv ? "linear" : "linear_ssm";
+        const std::string wire_tag = conv ? "linear.conv" : "linear.ssm";
+        std::vector<char> storage(32);
+        auto spec = test::makeResolvedOpaqueSpec(true, tag, DataType::TYPE_BF16, storage.size(), 64);
+        const auto group_type = conv ? CacheGroupType::LINEAR : CacheGroupType::REQUEST_STATE;
+        GroupBase group{tag, spec, defaultCacheGroupPolicy(group_type)};
+        group.policy.linear_state_layout = layout;
+        group.policy.request_state_slots = conv ? 0 : (layout == LinearStateLayout::SINGLE_SSM ? 1 : 2);
+        auto original = std::make_shared<transfer::KeyBlockInfo>();
+        original->blocks.push_back(BlockInfo{false, 0, 0, storage.data(), storage.size()});
+        transfer::KeyBlockInfoMap blocks{{0, original}};
+
+        const auto status = LayerCacheBufferUtil::prepareLinearStateWireBuffer(blocks, &group, wire_tag, {}, {});
+        ASSERT_FALSE(status.hasError()) << status.ToString();
+        EXPECT_EQ(blocks.at(0), original);
+        EXPECT_TRUE(LayerCacheBufferUtil::prepareLinearStateWireBuffer(
+                        blocks, &group, conv ? "linear.ssm" : "linear.conv", {}, {}).hasError());
+        EXPECT_TRUE(LayerCacheBufferUtil::prepareLinearStateWireBuffer(blocks, &group, wire_tag, {2, 0}, {}).hasError());
+    }
+}
+
 TEST_F(LayerCacheBufferUtilFilterTest, SwaPhysicalTailMatchesPublicationForCpFourToOne) {
     for (size_t key_count : {280u, 281u, 282u, 283u}) {
         SCOPED_TRACE(key_count);
