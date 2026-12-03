@@ -155,7 +155,7 @@ packaging/build_wheel.py 使用已经验证的原生构建及显式运行依赖�
 
 同一查询的 case/lineage 映射为一个结构化 cache key；静态张量、每步张量、commit 和指针均追加到这一条 hash 链，不为每步或每个 tensor 创建独立 cache key。每次 put/put_tensors 形成一条具有对象名、版本、长度、片序号和总片数的记录。每一片恰好占一个原生 chunk，通过同一批 Navi 图并行追加，避免逐块同步往返。
 
-get/head 拉取查询的最长有效字节前缀，在本地重组完整记录并建立对象视图，只交付同一版本所有片均完整且长度匹配的对象。core 后留下的未完成记录可以被明确识别；新进程从完整 chunk 边界开始追加新的记录，解析器丢弃上一条未完成记录，不将两次写入的片混拼。这里不依赖补齐旧 tensor 或隐式 truncate。单对象覆盖和部分删除分别表达为新版本记录和删除记录；会话成功后 on_session_complete 删除整个查询的 cache key。存在并发写者或删除标记丢失时仍受纯内存缓存原有保证边界约束。
+get 拉取查询的最长有效字节前缀，在本地重组完整记录并建立对象视图，只交付同一版本所有片均完整且长度匹配的对象。head 只验证内部索引和 watermark，不读取文件或旧版整 session payload；缺少可验证元数据时返回 None。core 后留下的未完成记录可以被明确识别；新进程从完整 chunk 边界开始追加新的记录，解析器丢弃上一条未完成记录，不将两次写入的片混拼。这里不依赖补齐旧 tensor 或隐式 truncate。单对象覆盖和部分删除分别表达为新版本记录和删除记录；会话成功后 on_session_complete 删除整个查询的 cache key。存在并发写者或删除标记丢失时仍受纯内存缓存原有保证边界约束。
 
 能力声明为 atomic_if_absent=False、supports_list_prefix=False、supports_native_tensor_io=True、zero_copy_host_buffers=False。必须显式设置 NAVI_SCHED_CACHE_SINGLE_WRITER=1，表示部署方已在同一会话上串行化写者，不表示缓存获得了分布式锁；不支持的 IF_ABSENT 明确报永久错误。H3 根据能力使用 OVERWRITE，按确定性步指针恢复，无需 LIST。
 
@@ -344,9 +344,9 @@ H3 提交 `45029ae08f4264db90f889488af1977f39d2b1f5` 将 ODPS 清理队列持有
 
 对外仍由一个结构化 key 表示一个视频请求的 payload append 流。SPI 为这个逻辑请求维护一条内部对象元数据流，沿用现有 key 结构，以 attributes.internal_stream=object_metadata_v1 与 payload 区分，tenant、namespace 和 root 保持相同。内部索引不计入客户端“本客户端未删除 Key 数”和业务写入 Key 大小，原生网络吞吐与服务端实际占用仍包含索引字节。
 
-每次 put 或 put_tensors 先等待 payload append 成功，再向小索引追加对象名、版本、大小及业务元数据，并在同一追加内写入 payload generation、末块 hash、块数和长度的 watermark。head 读取这个小索引，通过全节点 LIST 验证 watermark 对应当前目录前缀，然后返回对象元数据。索引和 watermark 不完整、历史客户端写入使其落后、索引被淘汰时，当前 read_snapshot 内回退一次 payload 前缀解析。旧缓存可继续读写。索引缺失后，写入会根据现有 payload 重建索引，避免将未索引的历史对象误判为不存在。
+每次 put 或 put_tensors 先等待 payload append 成功，再向小索引追加对象名、版本、大小及业务元数据，并在同一追加内写入 payload generation、末块 hash、块数和长度的 watermark。head 读取这个小索引，通过全节点 LIST 验证 watermark 对应当前目录前缀，然后返回对象元数据。索引和 watermark 不完整、损坏、历史客户端写入使其落后或索引被淘汰时，head 返回 None；即使 payload 仍存在，也不读取它来补齐元数据。存储/网络异常仍按原有 retryable 错误传播，不当作不存在。显式 get/get_tensors 保持旧版兼容读取；因此旧缓存可能 head miss 但显式 get 仍可读取，依赖 head 探测的恢复流程可以安全 miss。写入仍按原逻辑重建缺失索引，此变更不调整写入与 get 回退语义。
 
-head 的元数据不代替 get 的内容校验。get 仍读取 payload 流，并验证原生块内容 hash、前后链及 SPI 记录完整性。partial delete 会追加 payload 删除记录并更新内部索引。整会话回收同时尝试 payload 和内部索引，任一失败均可重试。数据先完成而索引应答失败的 put 会报告失败，已经写入的数据可由后续读取或幂等重试发现。
+head 只对已校验的完整索引条目返回 ObjectMeta，不猜测对象大小，也不伪造 sha256/etag。空对象的有效条目返回 size_bytes=0；没有有效条目仍是 None。head 的元数据不代替 get 的内容校验。get 仍读取 payload 流，并验证原生块内容 hash、前后链及 SPI 记录完整性。partial delete 会追加 payload 删除记录并更新内部索引。整会话回收同时尝试 payload 和内部索引，任一失败均可重试。数据先完成而索引应答失败的 put 会报告失败，已经写入的数据可由后续读取或幂等重试发现。
 
 同一次仓库 probe 或 load 使用 read_snapshot 复用前缀，作用域退出、异常退出或 backend.close 都释放已缓存的会话数据。独立的下次 probe/load 重新读取，能够观察新的 append。显式创建的跨会话作用域会暂存所访问的会话，调用方应按单次仓库操作使用该作用域。
 

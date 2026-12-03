@@ -481,15 +481,10 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
                 return None
             try:
                 indexed, header = self._metadata_record(name)
-                if indexed:
-                    return self._meta(name, header) if header is not None else None
+                return self._meta(name, header) if indexed and header is not None else None
             except (CheckpointCorruptError, ValueError, TypeError, KeyError):
-                pass
-            try:
-                value = self._objects(name).get(name)
-            except CheckpointNotFoundError:
+                # A missing/stale index is a cache miss, never a payload probe.
                 return None
-            return self._meta(name, value[0]) if value is not None else None
 
     def put_tensors(self, key, tensors, header=None, *, write_mode=WriteMode.IF_ABSENT):
         with self._lock, self._errors("put tensors"):

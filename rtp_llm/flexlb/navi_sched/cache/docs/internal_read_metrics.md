@@ -18,3 +18,11 @@
 返回流至少32MiB时，输出受控事件 `navi_sched_cache_large_internal_read`，只有 purpose、key_hash、bytes、elapsed_ms。key_hash 必须为64位小写十六进制，不输出 URI、路径、租户、对象名、数据或异常正文。整个 Python 进程最多每60秒8条，所有 backend 实例共享限额；丢弃多余诊断日志不会丢弃指标。限额用短临界区锁，无新线程、网络请求、数据下载或校验哈希。当前不额外汇报 parent operation；不能将一条内部事件直接等同于完整父 SPI 调用。
 
 大盘生成器新增各自的 QPS、吞吐、内部 `_get` 端到端延迟六图，使用原有 App/Deployment/唯一 Host 选择器。QPS/延迟按 status 区分，吞吐只计 status0。计时含 `_get` 的发现、LIST、分块请求、校验与重组，不含后续 SPI 记录解析，不称纯网络延迟。容器资源及网络面板结构不变。新指标实际线上采集、变量联动和发布回读须在新 SDK 上线后验收，不能以旧 op2 数据冒充16/17真实事件。
+
+## HEAD 的严格元数据边界
+
+`head()` 只有 `_metadata_record` 确认索引与 watermark 有效才返回 ObjectMeta。索引缺失、逐出、损坏或与当前目录前缀不符时返回 None，禁止为此调用 `_load_objects(metadata=False)`、get_file 或旧版整 root `_get`。内部索引流仍可读取，因此 HEAD 可以产生 operation16，但不能产生 operation17 或文件 payload GET。
+
+这是缓存允许 MISS 的契约：数据存在而元数据不可验证时，HEAD 也可能 miss；不能补读整个 checkpoint 猜 size 或伪造 sha256/etag。显式 get/get_tensors 的文件、旧版 root 兼容读取保持原样；存储/网络失败仍保留原有 SPI retryable 异常，不吞成 miss。空文件和≤64KiB内联 JSON 的有效索引仍返回准确大小。独立 CPU 原生存储测试覆盖缺失/逐出/损坏索引、水位失配、未更新索引的覆盖、旧版整 root、空对象、内联控制、权限/超时及已完成的索引丢ACK；所有 HEAD 的原生 GET 请求只允许内部索引 key。
+
+该后续变更仅修改 Python SPI、测试和文档，基于已冻结的16/17客户端 native源；不改 Metrics.cpp、GIG/KMon补丁、wire协议或已在编译的 native构建目录。最终 wheel 须分别记录 native来源和本次 Python来源，不把旧 wheel 的 SHA 沿用到新包。

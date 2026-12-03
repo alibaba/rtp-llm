@@ -146,22 +146,33 @@ class CheckpointTest(unittest.TestCase):
         backend.on_session_complete(repo.prefix)
         self.assertEqual([], backend._client.list_files(root))
 
+    def head_without_payload_get(self, backend, name):
+        original = backend._client._call
+        metadata_hash = backend._key(name, metadata=True).hash()
+
+        def guard(nodes, requests, deadline):
+            for request in requests:
+                if request.action == core._Action.GET:
+                    self.assertEqual(metadata_hash, request.key_hash, "HEAD downloaded payload/legacy stream")
+            return original(nodes, requests, deadline)
+
+        with patch.object(backend._client, "get_file", side_effect=AssertionError("HEAD requested a payload file")), patch.object(backend._client, "_call", side_effect=guard):
+            return backend.head(name)
+
     def test_cold_head_uses_only_internal_metadata_and_detects_legacy_overwrite(self):
         backend = self.backend()
         name = "head-query/lineage/blob"
         backend.put(name, b"payload-a", write_mode=WriteMode.OVERWRITE)
         reopened = self.backend()
-        with patch.object(reopened._client, "get_file", wraps=reopened._client.get_file) as payload_get:
-            self.assertEqual(9, reopened.head(name).size_bytes)
-            self.assertIsNone(reopened.head(name).etag)
-            self.assertEqual(0, payload_get.call_count)
+        head = self.head_without_payload_get(reopened, name)
+        self.assertEqual(9, head.size_bytes)
+        self.assertIsNone(head.etag)
+        self.assertIsNone(head.sha256)
         self.assertIsNone(reopened.head("head-query/lineage/missing"))
         # A writer from the previous release changes the payload without updating the index.
         _, frames = backend._frames(name, b"a longer legacy overwrite")
         backend._append(backend._payload_key(name, create=True), frames)
-        with patch.object(reopened._client, "get_file", wraps=reopened._client.get_file) as payload_get:
-            self.assertEqual(25, reopened.head(name).size_bytes)
-            self.assertEqual(1, payload_get.call_count)
+        self.assertIsNone(self.head_without_payload_get(reopened, name))
         self.assertEqual(b"a longer legacy overwrite", reopened.get(name))
         backend.on_session_complete("head-query/lineage")
         self.assertIsNone(backend._client._get(backend._key(name, metadata=True)))
@@ -207,7 +218,11 @@ class CheckpointTest(unittest.TestCase):
                     with self.assertRaises(CheckpointStorageError):
                         backend.put(name, b"new payload", write_mode=WriteMode.OVERWRITE)
                 cold = self.backend()
-                self.assertEqual(11, cold.head(name).size_bytes)
+                head = self.head_without_payload_get(cold, name)
+                if phase == "lost_ack":
+                    self.assertEqual(11, head.size_bytes)  # The full new index was committed.
+                else:
+                    self.assertIsNone(head)
                 self.assertEqual(b"new payload", cold.get(name))
                 backend.put(name, b"new payload", write_mode=WriteMode.OVERWRITE)
                 self.assertEqual(1, len(backend._client._written_keys))
@@ -237,7 +252,7 @@ class CheckpointTest(unittest.TestCase):
                 backend.put(name, b"new payload", write_mode=WriteMode.OVERWRITE)
         self.assertIn(index_hash, backend._client._pending)
         cold = self.backend()
-        self.assertEqual(11, cold.head(name).size_bytes)
+        self.assertIsNone(self.head_without_payload_get(cold, name))
         self.assertEqual(b"new payload", cold.get(name))
         backend.put(name, b"new payload", write_mode=WriteMode.OVERWRITE)
         self.assertNotIn(index_hash, backend._client._pending)
@@ -278,15 +293,14 @@ class CheckpointTest(unittest.TestCase):
             self.assertIsNone(cold.head(first))
             self.assertEqual(6, cold.head(second).size_bytes)
         backend._client._delete(backend._key(first, metadata=True))
-        self.assertEqual(6, cold.head(second).size_bytes)
+        self.assertIsNone(self.head_without_payload_get(cold, second))
+        self.assertEqual(b"second", cold.get(second))
         backend.put(first, b"recreated", write_mode=WriteMode.OVERWRITE)
         with patch.object(cold._client, "get_file", side_effect=AssertionError("rebuilt head fetched payload")):
             self.assertEqual(9, cold.head(first).size_bytes)
-        # Per-file index rebuild does not read unrelated tensors. The evicted
-        # second metadata entry falls back only to its own validated file.
-        with patch.object(cold._client, "get_file", wraps=cold._client.get_file) as reads:
-            self.assertEqual(6, cold.head(second).size_bytes)
-            self.assertEqual(1, reads.call_count)
+        # Only first's index was rebuilt. HEAD must not fetch second's payload.
+        self.assertIsNone(self.head_without_payload_get(cold, second))
+        self.assertEqual(b"second", cold.get(second))
         backend.on_session_complete(backend._session(first))
 
     def test_snapshot_exception_and_close_release_all_session_buffers(self):
@@ -741,8 +755,9 @@ class CheckpointTest(unittest.TestCase):
         _, frames = backend._frames(name, b"old-v2-data")
         backend._append(backend._key(name), frames)
         cold = self.backend()
+        self.assertIsNone(self.head_without_payload_get(cold, name))
         self.assertEqual(b"old-v2-data", cold.get(name))
-        self.assertEqual(11, cold.head(name).size_bytes)
+        self.assertIsNone(self.head_without_payload_get(cold, name))
         backend.put("legacy/session/new.bin", b"new-v3-data")
         self.assertEqual(b"old-v2-data", cold.get(name))
         self.assertEqual(b"new-v3-data", cold.get("legacy/session/new.bin"))
@@ -751,11 +766,55 @@ class CheckpointTest(unittest.TestCase):
         self.assertIsNone(cold._client._get(cold._key(name)))
         self.assertIsNone(cold._client._get(cold._key(name, metadata=True)))
 
+    def test_head_missing_index_does_not_download_an_existing_file(self):
+        backend = self.backend()
+        name = "missing-index/session/file"
+        _, frames = backend._frames(name, b"unindexed-payload")
+        backend._append(backend._payload_key(name, create=True), frames)
+        cold = self.backend()
+        self.assertIsNone(self.head_without_payload_get(cold, name))
+        self.assertEqual(b"unindexed-payload", cold.get(name))
+        backend.on_session_complete(backend._session(name))
+
+    def test_head_corrupt_metadata_stream_is_miss_without_payload_get(self):
+        backend = self.backend()
+        name = "corrupt-head/session/file"
+        backend.put(name, b"payload")
+        backend._append(backend._key(name, metadata=True), (b"not-a-valid-NSC2-frame",), internal=True)
+        self.assertIsNone(self.head_without_payload_get(self.backend(), name))
+        backend.on_session_complete(backend._session(name))
+
+    def test_head_wrong_watermark_never_claims_payload_size(self):
+        backend = self.backend()
+        name = "watermark-head/session/file"
+        backend.put(name, b"payload")
+        position = backend._position(backend._client._positions[backend._payload_key(name).hash()])
+        position["generation"] = "f" * 32
+        _, frames = backend._frames(backend._index_watermark(name), backend._encode_header(position))
+        backend._append(backend._key(name, metadata=True), frames, internal=True)
+        self.assertIsNone(self.head_without_payload_get(self.backend(), name))
+        backend.on_session_complete(backend._session(name))
+
+    def test_head_empty_and_inline_control_use_only_validated_metadata(self):
+        backend = self.backend()
+        empty, control = "head-controls/session/empty", "head-controls/session/control"
+        backend.put(empty, b"")
+        backend.put(control, b'{"enabled":true}', content_type="application/json")
+        cold = self.backend()
+        self.assertEqual(0, self.head_without_payload_get(cold, empty).size_bytes)
+        self.assertEqual(16, self.head_without_payload_get(cold, control).size_bytes)
+        self.assertIsNone(self.head_without_payload_get(cold, empty).sha256)
+        self.assertIsNone(self.head_without_payload_get(cold, control).etag)
+        backend.put(control, b'{"enabled":false}', content_type="application/json")
+        self.assertEqual(17, self.head_without_payload_get(cold, control).size_bytes)
+        backend.on_session_complete(backend._session(empty))
+        self.assertIsNone(self.head_without_payload_get(cold, empty))
+
     def test_permission_timeout_and_all_nodes_down_are_not_missing(self):
         backend = self.backend()
         for error, retryable in [(PermissionError("secret-credential"), False),
                                  (TimeoutError("signed-uri-secret"), True)]:
-            with patch.object(backend._client, "get_file", side_effect=error):
+            with patch.object(backend._client, "_get", side_effect=error):
                 for operation in (backend.get, backend.head):
                     with self.assertRaises(CheckpointStorageError) as caught:
                         operation("raw/error")
