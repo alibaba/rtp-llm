@@ -250,6 +250,7 @@ class Qwen4ExpMTPInputProjectionTest(unittest.TestCase):
 
         model = Qwen4ExpModel.__new__(Qwen4ExpModel)
         torch.nn.Module.__init__(model)
+        model._startup_lifecycle = None
         for name, value in fields.items():
             setattr(model, name, value)
 

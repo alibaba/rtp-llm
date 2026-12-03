@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -129,12 +130,19 @@ class Qwen4SM120ScenariosTest(unittest.TestCase):
         cls.graph_enabled, cls.mtp_enabled = execution_modes(smoke_args)
         if cls.mtp_enabled:
             smoke_args += " --sp_checkpoint_path " + shlex.quote(cls.model_path)
+        env = {
+            "RTP_LLM_STREAM_ASYNC": "1",
+            "LOG_LEVEL": "INFO",
+            "FT_SERVER_TEST": "1",
+        }
+        cls.phase_trace = None
+        if os.environ.get("DSV4_PHASE_ALLOCATOR") == "1":
+            cls.phase_trace = Path(
+                tempfile.mkdtemp(prefix="phase_", dir=cls.output_dir)
+            ).resolve()
+            env["DSV4_PHASE_ALLOCATOR_TRACE_DIR"] = str(cls.phase_trace)
         cls.server = MagaServerManager(
-            env_args={
-                "RTP_LLM_STREAM_ASYNC": "1",
-                "LOG_LEVEL": "INFO",
-                "FT_SERVER_TEST": "1",
-            },
+            env_args=env,
             role_name="qwen4_sm120_scenarios",
             smoke_args_str=smoke_args,
         )
@@ -378,6 +386,21 @@ class Qwen4SM120ScenariosTest(unittest.TestCase):
             self.text_config["vocab_size"],
             self.mtp_enabled,
         )
+
+        if self.phase_trace is not None:
+            files = list(self.phase_trace.glob("startup_*.jsonl"))
+            self.assertEqual(len(files), int(os.environ["WORLD_SIZE"]))
+            for path in files:
+                rows = [json.loads(line) for line in path.read_text().splitlines()]
+                for participant in (
+                    ("target", "draft0") if self.mtp_enabled else ("target",)
+                ):
+                    stages = [r for r in rows if r["model"] == participant]
+                    for kind in ("prefill", "decode"):
+                        stage = f"first_{kind}.after"
+                        audited = [r for r in stages if r["stage"] == stage]
+                        self.assertTrue(audited, (path, participant, stage))
+                        self.assertGreater(audited[-1]["kv"]["bytes"], 0)
 
     def set_log_level(self, level):
         response = self.session.post(

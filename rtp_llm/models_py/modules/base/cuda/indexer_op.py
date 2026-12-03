@@ -8,6 +8,10 @@ from torch import nn
 from rtp_llm.models_py.distributed.collective_torch import Group
 from rtp_llm.models_py.distributed.pynccl_cp import all_gather
 from rtp_llm.models_py.kernels.cuda.fp8_kernel import sgl_per_token_group_quant_fp8
+from rtp_llm.models_py.modules.base.cuda.indexer_workspace import (
+    _get_topk_workspace,
+    _persistent_topk_workspace,
+)
 from rtp_llm.models_py.utils.arch import is_sm10x
 from rtp_llm.ops.compute_ops import LayerKVCache, rtp_llm_ops
 
@@ -126,17 +130,6 @@ def _fp8_paged_mqa_logits_compat(
         return logits
 
     raise RuntimeError("DeepGEMM paged MQA context-lens probing failed")
-
-
-_persistent_topk_workspace: Dict[torch.device, torch.Tensor] = {}
-
-
-def _get_topk_workspace(device: torch.device) -> torch.Tensor:
-    ws = _persistent_topk_workspace.get(device)
-    if ws is None:
-        ws = torch.empty(1 << 20, dtype=torch.uint8, device=device)
-        _persistent_topk_workspace[device] = ws
-    return ws
 
 
 def _fp8_mqa_logits_chunk_rows(num_rows: int, num_keys: int) -> int:

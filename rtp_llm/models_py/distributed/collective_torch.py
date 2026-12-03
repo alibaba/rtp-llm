@@ -195,6 +195,12 @@ def init_distributed_environment(
     """
     global _group_map, _parallelism_config, _initialized, _cpu_tp_broadcaster_base_path
 
+    from rtp_llm.utils.phase_allocator import get_phase_allocator
+
+    # Prove the default large pool is clean before TP IPC allocates rank_data.
+    # Only model loading enters the private pool; collectives stay in the default pool.
+    get_phase_allocator(f"cuda:{parallelism_config.local_rank}")
+
     if collective_config is None:
         collective_config = CollectiveConfig()
 
@@ -438,7 +444,9 @@ def _create_process_groups(
         _group_map[Group.STAGE] = torch.distributed.group.WORLD
 
 
-def _init_glm5_cp_comm(parallelism_config: ParallelismConfig) -> None:
+def _init_glm5_cp_comm(
+    parallelism_config: ParallelismConfig, *, for_runtime: bool = False
+) -> None:
     """Create optional GLM5 pynccl/symmetric resources during startup."""
     if parallelism_config.tp_size <= 1 or not torch.cuda.is_available():
         return
@@ -449,7 +457,9 @@ def _init_glm5_cp_comm(parallelism_config: ParallelismConfig) -> None:
         return
     process_group = _get_group(Group.TP)
     device = torch.device("cuda", parallelism_config.local_rank)
-    pynccl_cp.init(process_group, device)
+    if not pynccl_cp.init(process_group, device, for_runtime=for_runtime):
+        logging.info("GLM5 pynccl CP resources deferred until model runtime startup")
+        return
     logging.info(
         "[rank: %s] initialized GLM5 pynccl CP resources",
         parallelism_config.world_rank,

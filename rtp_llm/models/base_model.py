@@ -3,6 +3,7 @@ import importlib.metadata
 import json
 import logging
 import os
+from contextlib import nullcontext
 from typing import (
     Any,
     Dict,
@@ -41,6 +42,7 @@ from rtp_llm.ops import (
     KVCacheSpecType,
     MoeConfig,
     ParallelismConfig,
+    TaskType,
 )
 from rtp_llm.resident_weights import ResidentWeights, checkpoint_digest, vmm
 from rtp_llm.resident_weights.store import StoreSettings
@@ -204,10 +206,50 @@ class BaseModel(object):
         ):
             raise Exception("current model can't support cuda graph in py model mode")
 
-        self.custom_module = self._init_custom_module()
-        self.model_weights_loader = self.create_model_loader()
-        self.py_eplb = self.model_weights_loader._py_eplb
-        device_str = self._get_device_str()
+        from rtp_llm.utils.phase_allocator import (
+            get_phase_allocator,
+            phase_allocator_enabled,
+        )
+
+        lifecycle = None
+        device_str = None
+        if phase_allocator_enabled():
+            from rtp_llm.utils.model_startup import ModelStartupLifecycle
+
+            self._validate_phase_allocator_engine(skip_python_model)
+            self._validate_phase_allocator()
+            device_str = self._get_device_str()
+            lifecycle = ModelStartupLifecycle(get_phase_allocator(device_str))
+        with lifecycle.loading_weights() if lifecycle else nullcontext():
+            self.custom_module = self._init_custom_module()
+            self.model_weights_loader = self.create_model_loader()
+            self.py_eplb = self.model_weights_loader._py_eplb
+            if device_str is None:
+                device_str = self._get_device_str()
+            self._load_and_create_python_model(device_str, skip_python_model)
+            if lifecycle is not None:
+                lifecycle.attach_model(self.py_model)
+
+    def _validate_phase_allocator_engine(self, skip_python_model: bool):
+        from rtp_llm.device.device_type import is_cuda
+
+        if skip_python_model or self.model_config.task_type != TaskType.LANGUAGE_MODEL:
+            raise ValueError(
+                "Phase allocation requires the Python language model engine"
+            )
+        if (
+            not is_cuda()
+            or self.parallelism_config.pp_size != 1
+            or self.hw_kernel_config.enable_cuda_graph
+        ):
+            raise ValueError(
+                "Phase allocation requires CUDA, PP1 and enable_cuda_graph=0"
+            )
+
+    def _validate_phase_allocator(self):
+        """Specialized loaders may impose additional staging constraints."""
+
+    def _load_and_create_python_model(self, device_str, skip_python_model):
         self._load(device_str)
         from rtp_llm.model_loader.weight_manager import WeightManager
 

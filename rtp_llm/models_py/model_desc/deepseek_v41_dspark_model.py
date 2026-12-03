@@ -7,6 +7,8 @@ from rtp_llm.models_py.model_desc.deepseek_v41_model import configure_v41
 
 
 class DeepSeekV41DSparkModel(DeepSeekV4DSparkModel):
+    _phase_allocator_supports_dspark = True
+
     def __init__(self, model_config, *args, **kwargs) -> None:
         super().__init__(model_config, *args, **kwargs)
         configure_v41(self, model_config)

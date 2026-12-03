@@ -11,6 +11,7 @@ from rtp_llm.model_loader.model_weight_info import ModelWeights
 from rtp_llm.models_py.model_desc.block_map import get_layer_caches_for_groups
 from rtp_llm.models_py.model_desc.cp_mtp_hidden_handoff import CpMtpHiddenHandoff
 from rtp_llm.models_py.model_desc.generic_moe import GenericMoeLayer, GenericMoeModel
+from rtp_llm.models_py.model_desc.glm5_startup import Glm5StartupMixin
 from rtp_llm.models_py.model_desc.hidden_state_capture import CaptureContext
 from rtp_llm.models_py.model_desc.module_base import GptModelBase
 from rtp_llm.models_py.modules import (
@@ -40,6 +41,7 @@ from rtp_llm.ops import HWKernelConfig, MoeConfig, ParallelismConfig, RoleType
 from rtp_llm.ops.compute_ops import LayerKVCache, PyModelInputs, PyModelOutputs
 from rtp_llm.utils.dsa_indexing import dsa_layer_has_indexer, dsa_layer_skips_topk
 from rtp_llm.utils.model_weight import W
+from rtp_llm.utils.phase_allocator import phase_allocator_enabled
 
 try:
     from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear import (
@@ -115,7 +117,15 @@ class Glm5MoeLayer(GenericMoeLayer):
             ),
         )
         adapter.has_shared_expert_gate = weights.get(W.shared_expert_gate) is not None
-        return FusedMoeFactory().create_fused_moe(adapter, weights)
+        fused_moe = FusedMoeFactory().create_fused_moe(adapter, weights)
+        if phase_allocator_enabled():
+            from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.mega_moe import (
+                MegaMoeExecutor,
+            )
+
+            if not isinstance(fused_moe.fused_experts, MegaMoeExecutor):
+                raise ValueError("GLM5 phase startup requires a MegaMoE executor")
+        return fused_moe
 
     def _gate_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if (
@@ -347,6 +357,15 @@ class Glm5MoeDecoderLayer(nn.Module):
                 == 0
             )
 
+    def initialize_phase_runtime(self) -> None:
+        if self.cmp is not None:
+            self.cmp.initialize_startup_runtime()
+
+    def extra_startup_tensors(self):
+        if self.cmp is not None:
+            for name, tensor in self.cmp.startup_tensors():
+                yield f"cmp.{name}", tensor
+
     def clone_for_cuda_graph(
         self, *, draft_prefill: bool = False, share_mega_buf: bool = False
     ) -> "Glm5MoeDecoderLayer":
@@ -545,7 +564,7 @@ class Glm5MoeDecoderLayer(nn.Module):
         return DecodeLayerOutput(hidden_states, residual, topk_indices)
 
 
-class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
+class Glm5ModelBase(Glm5StartupMixin, CpMtpHiddenHandoff, GenericMoeModel):
     """Share main's FMHA contract while constructing GLM decoder layers."""
 
     def __init__(
@@ -715,6 +734,11 @@ class Glm5MoeModel(Glm5ModelBase):
         return hidden_states
 
     def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:
+        return self.startup_forward(self._forward_impl, inputs, fmha_impl)
+
+    def _forward_impl(
+        self, inputs: PyModelInputs, fmha_impl: Any = None
+    ) -> PyModelOutputs:
         hidden_states = self.embed_tokens(inputs.input_ids)
         if fmha_impl is None:
             fmha_impl = self.prepare_fmha_impl(inputs)

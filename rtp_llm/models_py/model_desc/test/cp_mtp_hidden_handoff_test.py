@@ -13,6 +13,9 @@ spec.loader.exec_module(module)
 
 class _Base:
     def initialize(self, resource):
+        return self._bind_init_resources(resource)
+
+    def _bind_init_resources(self, resource):
         return True
 
     def get_mtp_target_hidden_states(self, rows):

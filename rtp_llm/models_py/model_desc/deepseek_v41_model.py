@@ -42,6 +42,8 @@ def configure_v41(model, model_config) -> None:
 
 
 class DeepSeekV41Model(DeepSeekV4Model):
+    _phase_allocator_supports_dspark = True
+
     def __init__(self, model_config, *args, **kwargs) -> None:
         super().__init__(model_config, *args, **kwargs)
         configure_v41(self, model_config)
@@ -217,11 +219,14 @@ class DeepSeekV41Model(DeepSeekV4Model):
 
     @torch.inference_mode()
     def forward(self, inputs, fmha_impl: Any = None):
+        return self.startup_forward(self._forward_v41, inputs, fmha_impl)
+
+    def _forward_v41(self, inputs, fmha_impl: Any = None):
         if self.kv_cache is not None:
             self._prepare_engram(inputs)
         self._prepare_image_features(inputs)
         try:
-            return super().forward(inputs, fmha_impl)
+            return super()._forward_with_outputs(inputs, fmha_impl)
         finally:
             # Request-local lookup rows must not keep whole prompt tensors live.
             for layer_id, _ in self._engram_layers:

@@ -13,6 +13,7 @@ from rtp_llm.models_py.modules import LinearFactory, RMSNorm, RMSResNorm
 from rtp_llm.ops import MoeConfig, ParallelismConfig
 from rtp_llm.ops.compute_ops import PyModelInputs, PyModelOutputs
 from rtp_llm.utils.model_weight import W
+from rtp_llm.utils.phase_allocator import phase_allocator_enabled
 
 _MTP_INDEXER_ROLE_NORMAL = 0
 _MTP_INDEXER_ROLE_SEED = 1
@@ -84,11 +85,10 @@ class GenericMoeMTPModel(Glm5ModelBase):
             if self._mtp_indexer_share_enabled
             else (0, 0)
         )
-        self._mtp_shared_topk_indices = torch.zeros(
-            buffer_shape,
-            dtype=torch.int32,
-            device=buffer_device,
-        )
+        self._mtp_topk_buffer_spec = (buffer_shape, buffer_device)
+        self._mtp_shared_topk_indices = None
+        if not phase_allocator_enabled():
+            self._initialize_mtp_indexer_state()
 
     def clone_for_cuda_graph(
         self, *, share_mega_buf: bool = False
@@ -230,6 +230,11 @@ class GenericMoeMTPModel(Glm5ModelBase):
         self._mtp_shared_topk_indices[:batch_size].copy_(selected)
 
     def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:
+        return self.startup_forward(self._forward_impl, inputs, fmha_impl)
+
+    def _forward_impl(
+        self, inputs: PyModelInputs, fmha_impl: Any = None
+    ) -> PyModelOutputs:
         input_ids: torch.Tensor = inputs.input_ids
         if fmha_impl is None:
             fmha_impl = self.prepare_fmha_impl(inputs)

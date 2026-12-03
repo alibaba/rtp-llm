@@ -337,11 +337,11 @@ class Qwen4ExpMTPModel(Qwen4ExpModel):
             norm_eps=model_config.layernorm_eps,
         )
 
-    def forward(self, inputs: PyModelInputs, fmha_impl=None):
+    def _forward_impl(self, inputs: PyModelInputs, fmha_impl=None):
         normalize_mtp_decode_positions(
             inputs, int(self.config.attn_config.rope_config.index_factor)
         )
-        return super().forward(inputs, fmha_impl)
+        return super()._forward_impl(inputs, fmha_impl)
 
     def word_embedding(self, inputs: PyModelInputs) -> torch.Tensor:
         input_hiddens: Optional[torch.Tensor] = getattr(inputs, "input_hiddens", None)

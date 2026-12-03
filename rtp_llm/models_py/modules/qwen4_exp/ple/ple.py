@@ -42,6 +42,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         distributed_reduce: bool = False,
         weight_scale: Optional[torch.Tensor] = None,
         prefetch_budget_mb: int = 256,
+        defer_prefetch: bool = False,
     ):
         super().__init__()
         if not shards:
@@ -161,7 +162,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         self._closed = False
         self._graph_gather_required = False
         self._prefetcher = None
-        if self._cpu_uva_enabled:
+        self._prefetch_budget_bytes = prefetch_budget_mb * 1024 * 1024
+        if not defer_prefetch:
+            self.initialize_prefetch()
+
+    def initialize_prefetch(self) -> None:
+        if self._cpu_uva_enabled and self._prefetcher is None and not self._closed:
             from rtp_llm.models_py.modules.qwen4_exp.ple.ple_prefetch import (
                 PLEPrefetcher,
             )
@@ -171,7 +177,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 self.shard_indices,
                 self.total_shards,
                 self._cpu_uva_pointers,
-                max_eager_bytes=prefetch_budget_mb * 1024 * 1024,
+                max_eager_bytes=self._prefetch_budget_bytes,
                 scale=self.weight_scale,
             )
 

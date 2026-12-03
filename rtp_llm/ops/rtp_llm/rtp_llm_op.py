@@ -30,6 +30,7 @@ class RtpLLMOp:
         self.mm_process_engine = mm_process_engine
 
     def start(self):
+        self._register_startup_models()
         self.weight = self.model.weight
         # Resident weights restart: size the KV cache as the cold start did (see KVCacheConfig).
         draft = self.propose_model.model if self.propose_model is not None else None
@@ -54,6 +55,15 @@ class RtpLLMOp:
             self.mm_process_engine,
             trace_config,
         )
+
+    def _register_startup_models(self):
+        models = [self.model.py_model]
+        if self.propose_model is not None and self.propose_model.model is not None:
+            models.append(self.propose_model.model.py_model)
+        if any(getattr(model, "_startup_lifecycle", None) is not None for model in models):
+            from rtp_llm.utils.model_startup import register_engine_models
+
+            register_engine_models(models)
 
     def set_serving(self, serving: bool) -> None:
         self.ft_op.set_serving(serving)

@@ -47,6 +47,22 @@ class Qwen4Exp(Qwen35Moe):
     def support_pp(self) -> bool:
         return False
 
+    def _validate_phase_allocator(self):
+        from rtp_llm.models.qwen4_exp.qwen4_exp_mtp import Qwen4ExpMTP
+
+        model_types = {Qwen4Exp: "qwen4_exp", Qwen4ExpMTP: "qwen4_exp_mtp"}
+        if (
+            model_types.get(type(self)) != self.model_config.model_type
+            or not getattr(self.model_config, "_qwen4_full_fp8_nvfp4", False)
+            or self.parallelism_config.pp_size != 1
+            or self.hw_kernel_config.enable_cuda_graph
+            or self.moe_config.moe_strategy != "nvfp4_cutlass"
+        ):
+            raise ValueError(
+                "Qwen3.8 phase startup requires qwen4_exp or qwen4_exp_mtp, "
+                "mixed FP8/NVFP4, PP1, enable_cuda_graph=0 and moe_strategy=nvfp4_cutlass"
+            )
+
     def support_cuda_graph(self) -> bool:
         # Capability only; common graph settings decide capture.
         # CPU PLE rows are prepared before capture/replay.

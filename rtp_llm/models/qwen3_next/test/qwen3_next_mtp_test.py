@@ -1,9 +1,10 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from rtp_llm.config.kv_cache_config import KVCacheConfig
 from rtp_llm.config.model_args import ModelArgs
@@ -32,6 +33,26 @@ from rtp_llm.ops import (
 
 
 class Qwen35DenseMTPTest(unittest.TestCase):
+    def test_dense_target_and_draft_keep_their_execution_classes(self):
+        from rtp_llm.models_py.model_desc.qwen3_next import Qwen35Model
+
+        target = Qwen35Dense.__new__(Qwen35Dense)
+        draft = Qwen35DenseMTP.__new__(Qwen35DenseMTP)
+        draft.model_config = ModelConfig()
+        draft.parallelism_config = ParallelismConfig()
+        draft.fmha_config = draft.hw_kernel_config = draft.moe_config = None
+        draft.weight = Mock()
+        draft.max_generate_batch_size = 1
+        for value in ("0", "1"):
+            with self.subTest(phase_allocator=value), patch.dict(
+                os.environ, {"DSV4_PHASE_ALLOCATOR": value}
+            ), patch(
+                "rtp_llm.models_py.model_desc.qwen3_next_mtp.Qwen3NextMTPModel"
+            ) as draft_model:
+                self.assertIs(target._py_model_class(), Qwen35Model)
+                draft._create_python_model()
+                self.assertIs(draft.py_model, draft_model.return_value)
+
     def test_history_state_reclaim_is_a_qwen35_target_capability(self):
         for model, expected in (
             (Qwen3Next, False),
@@ -138,9 +159,7 @@ class Qwen35DenseMTPTest(unittest.TestCase):
         self.assertIs(_model_factory["qwen35_dense_mtp"], Qwen35DenseMTP)
         self.assertEqual(config.num_layers, 1)
         self.assertTrue(config.is_mtp)
-        self.assertFalse(
-            config.linear_attention_config.supports_history_state_reclaim
-        )
+        self.assertFalse(config.linear_attention_config.supports_history_state_reclaim)
         self.assertEqual(config.moe_style, 0)
         self.assertEqual(list(config.moe_layer_index), [])
         self.assertTrue(config.hybrid_attention_config.enable_hybrid_attention)
@@ -192,6 +211,14 @@ class Qwen35DenseMTPTest(unittest.TestCase):
 
     def test_dense_mtp_uses_qwen35_multimodal_mixin(self):
         self.assertIs(get_multimodal_mixin_cls("qwen35_dense_mtp"), Qwen3_5MoeMixin)
+
+    def test_dense_vision_startup_tracks_the_loaded_tower(self):
+        import torch
+
+        mixin = Qwen3_5MoeMixin.__new__(Qwen3_5MoeMixin)
+        tower = torch.nn.Linear(2, 2)
+        mixin.mm_part = SimpleNamespace(visual=tower)
+        self.assertIs(mixin.startup_weight_module(), tower)
 
     def test_propose_config_keeps_full_tag_and_target_pp_partition(self):
         with tempfile.TemporaryDirectory() as temp_dir:

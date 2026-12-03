@@ -137,6 +137,19 @@ class CollectiveInitializationTest(unittest.TestCase):
         self.probe.assert_not_called()
         self.factory.assert_not_called()
 
+    def test_allocator_checks_device_before_ipc_workspace(self):
+        with patch("rtp_llm.utils.phase_allocator.get_phase_allocator") as bootstrap:
+
+            def create_ipc(*args, **kwargs):
+                self.assertEqual(
+                    str(bootstrap.call_args.args[0]), f"cuda:{self.pc.local_rank}"
+                )
+                return MagicMock()
+
+            self.factory.side_effect = create_ipc
+            self.initialize(collective_config=CollectiveConfig("sm120_ipc", False))
+            self.factory.assert_called_once()
+
     def test_same_policy_is_idempotent(self):
         policy = CollectiveConfig("sm120_ipc", False)
         self.initialize(collective_config=policy)

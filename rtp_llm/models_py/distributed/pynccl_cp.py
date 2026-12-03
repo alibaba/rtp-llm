@@ -541,9 +541,43 @@ def warmup(
         _init_symm_windows(process_group, resolved_device)
 
 
-def init(process_group, device: Any) -> None:
+def init(process_group, device: Any, *, for_runtime: bool = False) -> bool:
     """Distributed-startup entry point for all optional GLM5 CP resources."""
+    from rtp_llm.utils.phase_allocator import phase_allocator_enabled
+
+    # The base process groups remain available to the weight loader. This
+    # extra communicator and its registered GPU windows belong to runtime.
+    if phase_allocator_enabled() and not for_runtime:
+        return False
     warmup(process_group, device)
+    return True
+
+
+def startup_tensors(device):
+    """Report persistent CP windows, including custom-allocator storages.
+
+    These can be external to Torch's native snapshot; exposing them does not
+    assert that the native runtime segment size controls NCCL allocations.
+    """
+    if device is None:
+        return
+    index = _device_index(torch.device(device))
+    for (group, dev, role, dtype), base in _SYMM_BASES.items():
+        if dev == index:
+            yield f"cp.{id(group)}.{role}.{dtype}", base
+
+
+def startup_runtime_pools(device):
+    """Declare the exact custom NCCL pool owning each exported CP window."""
+    if device is None:
+        return
+    index = _device_index(torch.device(device))
+    for (group, dev, role, dtype), base in _SYMM_BASES.items():
+        if dev == index:
+            pool = _SYMM_POOLS.get((group, dev))
+            if pool is None:
+                raise RuntimeError("GLM5 CP window has no registered allocator pool")
+            yield f"cp.{id(group)}.{role}.{dtype}", pool.id
 
 
 def all_gather_into_tensor(
