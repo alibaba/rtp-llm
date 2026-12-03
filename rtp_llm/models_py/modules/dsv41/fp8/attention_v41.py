@@ -88,7 +88,7 @@ from rtp_llm.models_py.utils.memory import dispose_tensor
 
 # Bound one source AllGather receive independently of total Prefill rows.
 _CP_SOURCE_RECEIVE_BYTES = 320 * 1024**2
-_CP_SOURCE_BROADCAST_BYTES = 128 * 1024**2
+_CP_SOURCE_BROADCAST_BYTES = 320 * 1024**2
 
 
 def _prefill_x_cohort_plan(cp_ctx, projected_row_bytes):
