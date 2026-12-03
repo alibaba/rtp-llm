@@ -106,8 +106,8 @@ scheduler. Without a matching bundle the default is the standard scheduler.
 Explicit model and bridge paths together with a positive stream count still
 override discovery.
 
-The ROCm wheel includes the graph, its weight manifest, the runner bridge and
-the preprocessing extension under
+A release bundle installs the graph, its weight manifest, the runner bridge
+and the preprocessing extension under
 `multimodal/native_vit/precompiled/qwen38_flash_next_mi308x/`.
 The release compiler reads the packaged
 `rtp_llm/multimodal/native_vit/configs/qwen38_flash_next_ptpc_fp8/config.json`

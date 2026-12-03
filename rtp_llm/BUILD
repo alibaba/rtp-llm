@@ -312,10 +312,7 @@ py_library(
         "multimodal/native_vit/configs/qwen38_flash_next_ptpc_fp8/config.json",
         "//rtp_llm/cpp/model_rpc/proto:model_rpc_service.proto",
     ] + select({
-        "@//:using_rocm": [":build_vit_rpc_proxy"] + glob([
-            "multimodal/native_vit/precompiled/qwen38_flash_next_mi308x/*.so",
-            "multimodal/native_vit/precompiled/qwen38_flash_next_mi308x/*.json",
-        ]),
+        "@//:using_rocm": [":build_vit_rpc_proxy"],
         "//conditions:default": [],
     }),
     deps = [
