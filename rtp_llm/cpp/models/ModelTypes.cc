@@ -426,9 +426,12 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         mm_features_shape_t =
             torch::empty({mm_features_num}, torch::TensorOptions(torch::kInt64).pinned_memory(true));
         mm_features_shape_ptr = mm_features_shape_t.data_ptr<int64_t>();
-        for (int64_t i = 0; i < mm_features_num; ++i) {
-            mm_features_shape_ptr[i] =
-                inputs.multimodal_features.has_value() ? inputs.multimodal_features.value()[i].size(0) : 0;
+        // Only rank 0 owns the payload matching the newly broadcast count.
+        // Receivers may retain a shorter vector from the previous MTP/CP round.
+        if (parallelism_config.tp_rank == 0) {
+            for (int64_t i = 0; i < mm_features_num; ++i) {
+                mm_features_shape_ptr[i] = inputs.multimodal_features.value()[i].size(0);
+            }
         }
         // CPU broadcast (UDS path; fallback handles cudaSyncAndCheck).
         execBroadcastCpu({{mm_features_shape_t}, 0});
@@ -441,9 +444,10 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         mm_extra_input_shape_t =
             torch::empty({mm_extra_input_num}, torch::TensorOptions(torch::kInt64).pinned_memory(true));
         mm_extra_input_shape_ptr = mm_extra_input_shape_t.data_ptr<int64_t>();
-        for (int64_t i = 0; i < mm_extra_input_num; ++i) {
-            mm_extra_input_shape_ptr[i] =
-                inputs.mm_extra_input.has_value() ? inputs.mm_extra_input.value()[i].numel() : 0;
+        if (parallelism_config.tp_rank == 0) {
+            for (int64_t i = 0; i < mm_extra_input_num; ++i) {
+                mm_extra_input_shape_ptr[i] = inputs.mm_extra_input.value()[i].numel();
+            }
         }
         execBroadcast({{mm_extra_input_shape_t}, 0});
         execSyncCommunication(false);

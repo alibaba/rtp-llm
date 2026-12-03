@@ -1,5 +1,8 @@
 
 #include "gtest/gtest.h"
+#include <c10/util/ScopeExit.h>
+#include <pybind11/embed.h>
+#include <torch/extension.h>
 
 #include "rtp_llm/cpp/testing/TestBase.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
@@ -8,6 +11,7 @@
 #include "rtp_llm/cpp/models/PyWrappedModel.h"
 #include "rtp_llm/cpp/models/Sampler.h"
 #include "rtp_llm/cpp/distribute/CpuTpBroadcaster.h"
+#include "rtp_llm/models_py/bindings/core/ExecOps.h"
 
 #include <functional>
 #include <algorithm>
@@ -23,6 +27,8 @@ extern char** environ;
 using namespace std;
 
 namespace rtp_llm {
+
+void registerExecCtxOps(pybind11::module& m);
 
 class SamplerDataBuilder {
 public:
@@ -506,7 +512,118 @@ TEST(ModelInputTpSyncChild, DISABLED_RunRank) {
     ::alarm(0);
 }
 
-TEST(ModelInputTpSyncTest, PreservesIdentityAcrossRankOrderings) {
+TEST(ModelInputTpSyncChild, DISABLED_RunStaleMultimodalRank) {
+    const auto rank_env = std::getenv("RTP_MODEL_TP_TEST_RANK");
+    const auto base_env = std::getenv("RTP_MODEL_TP_TEST_BASE");
+    ASSERT_NE(rank_env, nullptr);
+    ASSERT_NE(base_env, nullptr);
+    const int rank = std::atoi(rank_env);
+    ::alarm(90);
+
+    torch::NoGradGuard           no_grad;
+    pybind11::scoped_interpreter interpreter;
+    // Load OpenSSL before a linked BoringSSL symbol can resolve its imports.
+    pybind11::exec(R"(
+import os
+import sys
+flags = sys.getdlopenflags()
+try:
+    sys.setdlopenflags(flags | os.RTLD_DEEPBIND)
+    import hashlib
+    import ssl
+finally:
+    sys.setdlopenflags(flags)
+)");
+    pybind11::module_::import("torch");
+    auto ops = pybind11::module_::import("types").attr("ModuleType")("model_tp_sync_test").cast<pybind11::module_>();
+    registerExecCtxOps(ops);
+
+    auto& broadcaster = CpuTpBroadcaster::instance();
+    broadcaster.initialize(rank, 2, base_env);
+    auto cleanup = c10::make_scope_exit([&] {
+        ops.attr("clear_comm_ops")();
+        broadcaster.reset();
+        ::alarm(0);
+    });
+    // Keep the real ModelTypes packing and allocation, but carry its packed
+    // CUDA bytes over the test socket so the two processes can share one GPU.
+    auto unexpected = pybind11::cpp_function([](pybind11::args) { ADD_FAILURE() << "unexpected collective"; });
+    ops.attr("register_comm_ops")(
+        pybind11::cpp_function([&](const std::vector<torch::Tensor>& buffers, int64_t root, int mode) {
+            EXPECT_EQ(root, 0);
+            EXPECT_EQ(mode, static_cast<int>(ParallelMode::TP));
+            for (const auto& tensor : buffers) {
+                auto host = tensor.is_cuda() ? tensor.cpu() : tensor;
+                broadcaster.broadcast(host.data_ptr(), host.nbytes(), root);
+                if (rank != 0 && tensor.is_cuda()) {
+                    tensor.copy_(host);
+                }
+            }
+        }),
+        unexpected,
+        unexpected,
+        unexpected,
+        unexpected);
+
+    GptModelInputs    inputs;
+    ParallelismConfig config;
+    config.tp_size = 2;
+    config.tp_rank = rank;
+    auto run_round = [&](const std::vector<int64_t>& feature_rows, const std::vector<int64_t>& extra_sizes) {
+        auto expected_features = std::vector<torch::Tensor>{};
+        auto expected_extra    = std::vector<torch::Tensor>{};
+        for (auto rows : feature_rows) {
+            expected_features.push_back(torch::full({rows, 4}, rows + 1, torch::kBFloat16));
+        }
+        for (auto size : extra_sizes) {
+            expected_extra.push_back(torch::arange(size, torch::kInt64) + size);
+        }
+        if (rank == 0) {
+            inputs               = GptModelInputs{};
+            inputs.combo_tokens  = torch::tensor({7, 8}, torch::kInt32);
+            inputs.input_lengths = torch::tensor({2}, torch::kInt32);
+            auto to_device       = [](const std::vector<torch::Tensor>& expected)
+                -> std::optional<std::vector<torch::Tensor>> {
+                if (expected.empty()) {
+                    return std::nullopt;
+                }
+                std::vector<torch::Tensor> tensors;
+                for (const auto& tensor : expected) {
+                    tensors.push_back(tensor.to(torch::kCUDA));
+                }
+                return tensors;
+            };
+            inputs.multimodal_features = to_device(expected_features);
+            inputs.mm_extra_input      = to_device(expected_extra);
+        }
+        tpSyncModelInputs(inputs, config);
+        expectIntTensor(inputs.combo_tokens, torch::tensor({7, 8}, torch::kInt32));
+        auto check = [](const auto& payload, const auto& expected) {
+            ASSERT_EQ(payload.has_value(), !expected.empty());
+            if (payload) {
+                ASSERT_EQ(payload->size(), expected.size());
+                for (size_t i = 0; i < expected.size(); ++i) {
+                    EXPECT_TRUE(payload->at(i).is_cuda());
+                    EXPECT_EQ(payload->at(i).scalar_type(), expected[i].scalar_type());
+                    EXPECT_TRUE(torch::equal(payload->at(i).cpu(), expected[i]));
+                }
+            }
+        };
+        check(inputs.multimodal_features, expected_features);
+        check(inputs.mm_extra_input, expected_extra);
+    };
+
+    // Reuse the receiver's optional vectors across iterations. Grow each
+    // vector in a separate round so either receiver-side read is a regression.
+    run_round({1}, {2});
+    run_round({2, 5}, {2});
+    run_round({2, 5}, {1, 3, 5});
+    run_round({}, {});
+}
+
+namespace {
+
+void runTpSyncChildren(const char* rank_test_filter) {
     const auto        tmpdir  = std::getenv("TMPDIR");
     std::string       pattern = std::string(tmpdir ? tmpdir : "/tmp") + "/model_tp.XXXXXX";
     std::vector<char> temp_path(pattern.begin(), pattern.end());
@@ -530,7 +647,7 @@ TEST(ModelInputTpSyncTest, PreservesIdentityAcrossRankOrderings) {
         }
         child_env.push_back(nullptr);
         std::vector<std::string> args = {"/proc/self/exe",
-                                         "--gtest_filter=ModelInputTpSyncChild.DISABLED_RunRank",
+                                         rank_test_filter,
                                          "--gtest_also_run_disabled_tests",
                                          "--gtest_output="};
         std::vector<char*>       child_args;
@@ -561,6 +678,16 @@ TEST(ModelInputTpSyncTest, PreservesIdentityAcrossRankOrderings) {
     }
     ::unlink((base + "_0.sock").c_str());
     ::rmdir(temp_path.data());
+}
+
+}  // namespace
+
+TEST(ModelInputTpSyncTest, PreservesIdentityAcrossRankOrderings) {
+    runTpSyncChildren("--gtest_filter=ModelInputTpSyncChild.DISABLED_RunRank");
+}
+
+TEST(ModelInputTpSyncTest, ReplacesStaleMultimodalVectorsAcrossRounds) {
+    runTpSyncChildren("--gtest_filter=ModelInputTpSyncChild.DISABLED_RunStaleMultimodalRank");
 }
 
 namespace {
