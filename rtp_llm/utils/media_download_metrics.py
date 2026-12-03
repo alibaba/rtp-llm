@@ -5,9 +5,16 @@ to split those final HTTP response hosts into individual series.
 """
 
 import logging
+import operator
 import os
 from threading import Lock
+from typing import Optional, Protocol
 from urllib.parse import urlsplit
+
+
+class HttpResponse(Protocol):
+    status_code: Optional[int]
+    url: Optional[str]
 
 
 _HTTP_RESPONSES = "py_rtp_media_download_http_response_qps"
@@ -73,32 +80,43 @@ def _record(name, domain, label, value) -> None:
             _logger.debug("Could not record media download metrics", exc_info=True)
 
 
-def _storage_domain(url) -> str:
-    if not isinstance(url, str):
+def _storage_domain(url: Optional[str]) -> str:
+    if not url:
         return "unknown"
     try:
         host = (urlsplit(url).hostname or "").rstrip(".")
-    except ValueError:
+    except (TypeError, ValueError):
         return "unknown"
     if not host:
         return "unknown"
     return host if host in _KNOWN_HOSTS else "other"
 
 
-def record_http_response(response) -> None:
+def _status_bucket(status_code: Optional[int]) -> str:
+    if status_code is None:
+        return "unknown"
+    try:
+        code = operator.index(status_code)
+    except TypeError:
+        return "unknown"
+    if 100 <= code <= 599:
+        return "503" if code == 503 else f"{code // 100}xx"
+    return "unknown"
+
+
+def record_http_response(response: HttpResponse) -> None:
     """Count one final HTTP GET response, including unsuccessful statuses."""
-    status_code = getattr(response, "status_code", None)
-    status = "unknown"
-    if isinstance(status_code, int) and 100 <= status_code <= 599:
-        status = "503" if status_code == 503 else f"{status_code // 100}xx"
-    _record(_HTTP_RESPONSES, _storage_domain(getattr(response, "url", None)), status, 1)
-
-
-def record_http_payload(size: int, response) -> None:
-    """Count bytes already consumed from a successful HTTP body."""
     _record(
-        _PAYLOAD_BYTES, _storage_domain(getattr(response, "url", None)), "http", size
+        _HTTP_RESPONSES,
+        _storage_domain(response.url),
+        _status_bucket(response.status_code),
+        1,
     )
+
+
+def record_http_payload(size: int, response: HttpResponse) -> None:
+    """Count bytes already consumed from a successful HTTP body."""
+    _record(_PAYLOAD_BYTES, _storage_domain(response.url), "http", size)
 
 
 def record_oss_payload(size: int) -> None:
