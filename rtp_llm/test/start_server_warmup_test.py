@@ -340,7 +340,7 @@ class StartupRealWarmupTest(unittest.TestCase):
         phases = []
         gate_paths = []
 
-        def spawn_frontend(*_):
+        def spawn_frontend(*_, frontend_ready_flags):
             gate = os.environ[start_server.STARTUP_WARMUP_HEALTH_GATE_FILE_ENV]
             gate_paths.append(gate)
             self.assertFalse(os.path.exists(gate))
