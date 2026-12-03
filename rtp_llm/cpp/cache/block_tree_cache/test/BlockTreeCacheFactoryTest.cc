@@ -1562,7 +1562,7 @@ TEST_F(BlockTreeCacheFactoryTest, PartialPPGroupTransfersOnlyItsLocalMember) {
         auto blocks = block_tree_cache_test::allocateDeviceBlocksForTest(*full, 1);
         ASSERT_EQ(blocks.size(), 1u);
         ASSERT_EQ(blocks.front().size(), 2u);
-        const auto host = full->allocateSingleBlock(Tier::HOST, BlockTreeRefType::EVICT);
+        const auto host = block_tree_cache_test::allocateBlockForTest(*full, Tier::HOST, BlockTreeRefType::EVICT);
         ASSERT_NE(host, NULL_BLOCK_IDX);
         auto* addr = full->devicePools()[1]->convertIndexToAddr(0, blocks.front()[1]).kv_addr;
         writeDevicePattern(addr, full->payloadBytes(), 0x35);
@@ -2037,7 +2037,8 @@ TEST_F(BlockTreeCacheFactoryTest, ReinsertRefillsOnlyEmptyIdleGroupSetResource) 
     clear_group_set_a(refill_a->front());
     ASSERT_TRUE(node->group_set_resources[0].is_empty());
 
-    const BlockIdxType host_a = group_set_a->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType host_a =
+        block_tree_cache_test::allocateBlockForTest(*group_set_a, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_NE(host_a, NULL_BLOCK_IDX);
     node->group_set_resources[0].host_block = host_a;
     const auto host_replacement             = allocator->cacheGroups()[0]->blockPool()->malloc(1);
@@ -2381,8 +2382,8 @@ void LinearDiskCacheFactoryTest::verifyDiskRoundTrip(
     const auto blocks = block_tree_cache_test::allocateDeviceBlocksForTest(*group, 1);
     ASSERT_EQ(blocks.size(), 1u);
     ASSERT_EQ(blocks.front().size(), 1u);
-    const auto host = group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::EVICT);
-    const auto disk = group->allocateSingleBlock(Tier::DISK, BlockTreeRefType::EVICT);
+    const auto host = block_tree_cache_test::allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::EVICT);
+    const auto disk = block_tree_cache_test::allocateBlockForTest(*group, Tier::DISK, BlockTreeRefType::EVICT);
     ASSERT_NE(host, NULL_BLOCK_IDX);
     ASSERT_NE(disk, NULL_BLOCK_IDX);
 
@@ -3248,8 +3249,8 @@ TEST_F(BlockTreeCacheFactoryTest, LowerTiersRoundTripWithoutCrc) {
     expectCrcServiceCreated(cache, false);
     auto blocks = block_tree_cache_test::allocateDeviceBlocksForTest(*group, 1);
     ASSERT_EQ(blocks.size(), 1u);
-    const auto host = group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::EVICT);
-    const auto disk = group->allocateSingleBlock(Tier::DISK, BlockTreeRefType::EVICT);
+    const auto host = block_tree_cache_test::allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::EVICT);
+    const auto disk = block_tree_cache_test::allocateBlockForTest(*group, Tier::DISK, BlockTreeRefType::EVICT);
     ASSERT_NE(host, NULL_BLOCK_IDX);
     ASSERT_NE(disk, NULL_BLOCK_IDX);
 
@@ -3393,7 +3394,8 @@ void verifyCrcLocalTierBudgets(int tokens_per_block = 64) {
         for (const auto& blocks : device_blocks) {
             ASSERT_EQ(blocks.size(), 1u);
             if (host_on) {
-                host_blocks.push_back(group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::EVICT));
+                host_blocks.push_back(
+                    block_tree_cache_test::allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::EVICT));
                 ASSERT_NE(host_blocks.back(), NULL_BLOCK_IDX);
                 const auto buffer = group->hostPool()->blockBuffer(host_blocks.back());
                 EXPECT_EQ(reinterpret_cast<uintptr_t>(buffer.addr) % (direct_io ? 4096u : 16u), 0u);
@@ -3402,7 +3404,8 @@ void verifyCrcLocalTierBudgets(int tokens_per_block = 64) {
                 loads.push_back(TransferDescriptor::hostToDevice(0, host_blocks.back(), blocks));
             }
             if (disk_on) {
-                disk_blocks.push_back(group->allocateSingleBlock(Tier::DISK, BlockTreeRefType::EVICT));
+                disk_blocks.push_back(
+                    block_tree_cache_test::allocateBlockForTest(*group, Tier::DISK, BlockTreeRefType::EVICT));
                 ASSERT_NE(disk_blocks.back(), NULL_BLOCK_IDX);
                 if (host_on) {
                     disk_stores.push_back(TransferDescriptor::hostToDisk(0, host_blocks.back(), disk_blocks.back()));
@@ -3494,10 +3497,13 @@ void verifyLocalTierIntegrityProtection() {
         const auto device_blocks = block_tree_cache_test::allocateDeviceBlocksForTest(*group, 1);
         ASSERT_EQ(device_blocks.size(), 1u);
         ASSERT_EQ(device_blocks.front().size(), 1u);
-        const BlockIdxType lower_block = group->allocateSingleBlock(tier, BlockTreeRefType::EVICT);
+        const BlockIdxType lower_block =
+            block_tree_cache_test::allocateBlockForTest(*group, tier, BlockTreeRefType::EVICT);
         ASSERT_NE(lower_block, NULL_BLOCK_IDX);
         const BlockIdxType host_block =
-            tier == Tier::HOST ? lower_block : group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::EVICT);
+            tier == Tier::HOST ?
+                lower_block :
+                block_tree_cache_test::allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::EVICT);
         ASSERT_NE(host_block, NULL_BLOCK_IDX);
         const auto   device_block = device_blocks.front().front();
         const auto   target_group = allocator->cacheGroups().front();
