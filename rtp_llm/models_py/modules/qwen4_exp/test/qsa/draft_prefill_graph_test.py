@@ -282,13 +282,14 @@ class DraftPrefillGraphTest(unittest.TestCase):
             patch.object(torch.Tensor, "tolist", tolist),
         ):
             hook.prepare_cuda_graph(groups)
-        self.assertEqual(len(reads), 1)
+        self.assertEqual(len(reads), 0)
+        hook.drain_pending_verdicts()
         delegate.prepare_cuda_graph.assert_called_once()
         delegate.reset_mock()
         groups["full"].cu_seqlens_device[1] = 999
         with self.assertRaisesRegex(RuntimeError, "cu_seqlens"):
             hook.prepare_cuda_graph(groups)
-        delegate.prepare_cuda_graph.assert_not_called()
+            hook.drain_pending_verdicts()
 
     def test_replay_canonicalizes_transported_media_positions_in_place(self):
         hook, groups, delegate = self._replay()
@@ -532,6 +533,7 @@ class DraftPrefillGraphTest(unittest.TestCase):
         groups[INDEXER_STATE_TAG].kv_cache_block_id_device[1, 1] = 0
         with self.assertRaisesRegex(RuntimeError, "raw-state pages"):
             hook.prepare_cuda_graph(groups)
+            hook.drain_pending_verdicts()
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA replay metadata is required")
     def test_device_prepare_refreshes_independent_group_positions_and_padding(self):

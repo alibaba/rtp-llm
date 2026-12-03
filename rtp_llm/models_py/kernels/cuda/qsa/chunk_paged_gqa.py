@@ -367,7 +367,8 @@ def chunk_paged_gqa(
             FP8=scale is not None,
             HAS_COUNT=selected_has_count,
             WITH_GATE=output_gate is not None,
-            COMPENSATE=compensate,
+            UNIT_SCALE=unit_scale,
+            DIRECT_FP8=direct_fp8,
             num_warps=num_warps,
             num_stages=num_stages,
         )

@@ -30,14 +30,21 @@ class PLETransactionCoordinator:
         self.fault_hook = fault_hook
         self.active_transaction: Optional[_PLETargetTransaction] = None
         self.captured_transactions: dict[int, _PLETargetTransaction] = {}
+        self._last_prepare_was_async: bool = False
 
     def close(self) -> None:
+        from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_commit_metadata import (
+            drain_async_verdicts,
+        )
+
         if self.active_transaction is not None:
             self._synchronize_ple_transaction(self.active_transaction)
         for transaction in self.captured_transactions.values():
             self._synchronize_ple_transaction(transaction)
         self.active_transaction = None
         self.captured_transactions.clear()
+        self._last_prepare_was_async = False
+        drain_async_verdicts()
 
     _physical_blocks = staticmethod(PLECacheViews._physical_blocks)
     _commit_physical_blocks = staticmethod(PLECacheViews._commit_physical_blocks)
@@ -302,6 +309,7 @@ class PLETransactionCoordinator:
             transaction.prepared_writes = None
             transaction.commit_started = False
             transaction.tentative_committed = False
+        self._last_prepare_was_async = False
         self.active_transaction = None
 
     def prepare_speculative_target_commit(self, accept_len: torch.Tensor) -> None:
@@ -435,6 +443,7 @@ class PLETransactionCoordinator:
             begin_accepted_pair_resolution,
         )
 
+        self._last_prepare_was_async = False
         resolution = begin_accepted_pair_resolution(transaction, accept_len)
         if resolution is not None:
             # The verdict read is deferred: the gather launches below run while
@@ -549,12 +558,11 @@ class PLETransactionCoordinator:
         # synchronize observes their failures without draining unrelated
         # streams (async bookkeeping) the way a device-wide sync does.
         if resolution is not None:
-            if not resolution.verify():
-                # Every boundary write aliases its own final destination. The
-                # final values and undo already cover both physical pools.
-                prepared_writes[0].boundary_slots.clear()
+            resolution.verify_async()
+            self._last_prepare_was_async = True
         else:
             self._synchronize_ple_transaction(transaction)
+            self._last_prepare_was_async = False
         owner.prepared_writes = prepared_writes
 
     def _prepare_boundary_slots(
@@ -589,6 +597,10 @@ class PLETransactionCoordinator:
         if resolved_slot is not None:
             return [self._prepare_boundary_write(stage, *resolved_slot)]
 
+        from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_commit_prepare import (
+            prepare_boundary_metadata,
+        )
+
         page_size = int(stage.page_size)
         slots = (query_len + page_size - 1) // page_size
         start_pages = None
@@ -602,6 +614,56 @@ class PLETransactionCoordinator:
                 if graph_capture
                 else None
             )
+            if fast_meta is not None:
+                base, slot_state_blocks, slot_ctx_blocks = fast_meta
+            else:
+                if start_pages is None:
+                    start_pages = torch.div(
+                        stage.prefixes - 1, page_size, rounding_mode="floor"
+                    )
+                    final_pages = torch.div(
+                        stage.prefixes + accepted - 1, page_size, rounding_mode="floor"
+                    )
+                boundary = (start_pages + offset + 1) * page_size
+                crossed = boundary < stage.prefixes + accepted
+                base = torch.where(crossed, boundary - stage.prefixes, accepted)
+                pages = torch.where(crossed, start_pages + offset, final_pages)
+                if not graph_capture:
+                    table_width = min(
+                        int(PLECacheViews._resolve_block_table(inputs, tag).shape[1])
+                        for inputs, tag in (
+                            (stage.state_inputs, PLE_STATE_TAG),
+                            (stage.ctx_inputs, PLE_NGRAM_CTX_TAG),
+                        )
+                    )
+                    if bool(((pages < 0) | (pages >= table_width)).any().item()):
+                        raise RuntimeError(
+                            "qwen4_exp PLE boundary page exceeds its block table"
+                        )
+                slot_state_blocks = PLECacheViews._physical_blocks(
+                    stage.state_inputs,
+                    PLE_STATE_TAG,
+                    pages,
+                    int(stage.state_pool.shape[0]),
+                    stage.state_pool.device,
+                    graph_capture=True,
+                )
+                slot_ctx_blocks = PLECacheViews._physical_blocks(
+                    stage.ctx_inputs,
+                    PLE_NGRAM_CTX_TAG,
+                    pages,
+                    int(stage.ctx_pool.shape[0]),
+                    stage.ctx_pool.device,
+                    graph_capture=True,
+                )
+                # A page the allocator left without a block never becomes a
+                # prefix-reuse boundary, so park such writes on the final block.
+                slot_state_blocks = torch.where(
+                    slot_state_blocks > 0, slot_state_blocks, state_blocks
+                )
+                slot_ctx_blocks = torch.where(
+                    slot_ctx_blocks > 0, slot_ctx_blocks, ctx_blocks
+                )
             prepared.append(
                 self._prepare_boundary_write(
                     stage, base, slot_state_blocks, slot_ctx_blocks
@@ -689,8 +751,17 @@ class PLETransactionCoordinator:
             # Also synchronize an uncommitted transaction: target staging and a
             # failed prepare may have queued work even though no pool write was
             # launched.  Do not clear its lifetime until that work is settled.
+            from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_commit_metadata import (
+                drain_async_verdicts,
+            )
+
             self._synchronize_ple_transaction(transaction)
+            self._last_prepare_was_async = False
             self._release_ple_target_transaction(transaction)
+            try:
+                drain_async_verdicts(transaction.prefixes.device)
+            except Exception:
+                pass
             return
 
         if transaction.prepared_writes is None:
@@ -730,7 +801,8 @@ class PLETransactionCoordinator:
             ):
                 write.state_pool.index_copy_(0, write.state_blocks, write.state_values)
                 write.ctx_pool.index_copy_(0, write.ctx_blocks, write.ctx_values)
-        self._synchronize_ple_transaction(transaction)
+        if not self._last_prepare_was_async:
+            self._synchronize_ple_transaction(transaction)
         transaction.tentative_committed = True
 
     def finalize_speculative_target_commit(self) -> None:

@@ -499,6 +499,7 @@ def _try_prepare_host_incremental_prefill(
         cache_blocks,
         bool(self.attn_inputs.is_s_padded),
         check_pages=receipt is None,
+        defer_verdict=receipt is not None,
     )
     requests = (
         [

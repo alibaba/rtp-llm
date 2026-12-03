@@ -5,6 +5,9 @@ fused state copies. RTP's destination validation, immutable undo, consensus,
 and failure/rollback boundaries remain the responsibility of the coordinator.
 """
 
+import threading
+from collections import deque
+
 import torch
 import triton
 
@@ -13,6 +16,8 @@ from rtp_llm.models_py.kernels.cuda.qwen4_ple.commit_metadata import (
     _resolve_accepted_pair,
 )
 from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_cache_views import PLECacheViews
+
+_MAX_INFLIGHT_ASYNC_VERDICTS = 8
 
 
 class AcceptedPairResolution:
@@ -38,16 +43,18 @@ class AcceptedPairResolution:
         "tags",
         "query_len",
         "pinned",
+        "event",
         "stream",
     )
 
-    def __init__(self, payload, batch, stage, tags, query_len, pinned):
+    def __init__(self, payload, batch, stage, tags, query_len, pinned, event):
         self.payload = payload
         self.batch = batch
         self.stage = stage
         self.tags = tags
         self.query_len = query_len
         self.pinned = pinned
+        self.event = event
         self.stream = torch.cuda.current_stream(payload.device)
 
     @property
@@ -72,14 +79,22 @@ class AcceptedPairResolution:
         ]
 
     def verify(self) -> bool:
-        """Check the prepare result and report whether to keep the boundary writes."""
-        # The verdict copy and immutable undo gathers are enqueued on this
-        # stream. One wait observes both before publishing the prepare plan.
-        self.stream.synchronize()
-        flags = int(self.pinned.item())
-        if flags & 1:
-            self._raise_verdict()
-        return self.payload.numel() == 10 + 3 * self.batch or bool(flags & 2)
+        # All prepare kernels have now been enqueued on this stream. One event
+        # observes both their completion and the earlier verdict D2H copy.
+        self.event.record(self.stream)
+        try:
+            self.event.synchronize()
+            flags = int(self.pinned[0].item())
+            if flags & 1:
+                self._raise_verdict()
+            return self.boundary_slot is None or bool(flags & 2)
+        finally:
+            _release_async_verdict_channel(self.payload.device, self.pinned, self.event)
+
+    def verify_async(self) -> None:
+        """Record completion on the stream and defer verdict check off-critical-path."""
+        self.event.record(self.stream)
+        _enqueue_async_verdict(self)
 
     def _raise_verdict(self):
         host = self.payload.tolist()
@@ -112,6 +127,102 @@ class AcceptedPairResolution:
                     )
                 destinations.add(row)
         raise RuntimeError("qwen4_exp PLE target commit verdict failed")
+
+
+_VERDICT_CHANNEL_LOCK = threading.Lock()
+_VERDICT_CHANNEL = {}
+_ASYNC_VERDICT_FREE = {}
+_ASYNC_VERDICT_INFLIGHT = {}
+
+
+def _verdict_channel(device):
+    """Per-device pinned flag buffer and event, reused across decode steps."""
+    with _VERDICT_CHANNEL_LOCK:
+        channel = _VERDICT_CHANNEL.get(device)
+        if channel is None:
+            channel = (
+                torch.empty(1, dtype=torch.int64, pin_memory=True),
+                torch.cuda.Event(),
+            )
+            _VERDICT_CHANNEL[device] = channel
+        return channel
+
+
+def _acquire_async_verdict_channel(device):
+    """Acquire an unaliased pinned flag buffer and event for async verification."""
+    with _VERDICT_CHANNEL_LOCK:
+        free = _ASYNC_VERDICT_FREE.get(device)
+        if free:
+            return free.pop()
+    return (
+        torch.empty(1, dtype=torch.int64, pin_memory=True),
+        torch.cuda.Event(),
+    )
+
+
+def _release_async_verdict_channel(device, pinned, event):
+    with _VERDICT_CHANNEL_LOCK:
+        free = _ASYNC_VERDICT_FREE.setdefault(device, [])
+        if len(free) < _MAX_INFLIGHT_ASYNC_VERDICTS + 2:
+            free.append((pinned, event))
+
+
+def _check_and_release_verdict(resolution: AcceptedPairResolution) -> None:
+    device = resolution.payload.device
+    try:
+        if int(resolution.pinned[0].item()) & 1:
+            resolution._raise_verdict()
+    finally:
+        _release_async_verdict_channel(device, resolution.pinned, resolution.event)
+
+
+def _poll_completed_async_verdicts(device) -> None:
+    """Non-blockingly retire completed async verdicts for ``device``."""
+    completed = []
+    with _VERDICT_CHANNEL_LOCK:
+        queue = _ASYNC_VERDICT_INFLIGHT.get(device)
+        while queue and queue[0].event.query():
+            completed.append(queue.popleft())
+    for item in completed:
+        _check_and_release_verdict(item)
+
+
+def _enqueue_async_verdict(resolution: AcceptedPairResolution) -> None:
+    device = resolution.payload.device
+    overflow = None
+    with _VERDICT_CHANNEL_LOCK:
+        queue = _ASYNC_VERDICT_INFLIGHT.setdefault(device, deque())
+        queue.append(resolution)
+        if len(queue) > _MAX_INFLIGHT_ASYNC_VERDICTS:
+            overflow = queue.popleft()
+    if overflow is not None:
+        overflow.event.synchronize()
+        _check_and_release_verdict(overflow)
+
+
+def drain_async_verdicts(device=None) -> None:
+    """Synchronously drain and verify all pending async verdicts."""
+    pending = []
+    with _VERDICT_CHANNEL_LOCK:
+        if device is None:
+            for queue in _ASYNC_VERDICT_INFLIGHT.values():
+                while queue:
+                    pending.append(queue.popleft())
+        else:
+            queue = _ASYNC_VERDICT_INFLIGHT.get(device)
+            if queue:
+                while queue:
+                    pending.append(queue.popleft())
+    first_error = None
+    for item in pending:
+        item.event.synchronize()
+        try:
+            _check_and_release_verdict(item)
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
 
 
 def begin_accepted_pair_resolution(transaction, accept_len):
@@ -162,6 +273,7 @@ def begin_accepted_pair_resolution(transaction, accept_len):
     ):
         return None
     batch = accept_len.numel()
+    _poll_completed_async_verdicts(accept_len.device)
     single_boundary = (
         getattr(transaction, "graph_key", None) is not None
         and transaction.query_len <= stage.page_size
@@ -189,9 +301,7 @@ def begin_accepted_pair_resolution(transaction, accept_len):
         BOUNDARY=single_boundary,
         num_warps=4,
     )
-    # Another in-flight transaction on this device can have a different
-    # boundary verdict. The pinned allocator reuses storage after consumption.
-    pinned = torch.empty(1, dtype=torch.int64, pin_memory=True)
+    pinned, event = _acquire_async_verdict_channel(accept_len.device)
     pinned.copy_(payload[:1], non_blocking=True)
     return AcceptedPairResolution(
         payload=payload,
@@ -200,4 +310,5 @@ def begin_accepted_pair_resolution(transaction, accept_len):
         tags=tags,
         query_len=transaction.query_len,
         pinned=pinned,
+        event=event,
     )

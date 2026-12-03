@@ -1,8 +1,13 @@
 """Fixed-capacity MTP draft metadata and validation before graph replay."""
 
+import threading
+from collections import deque
 from collections.abc import Mapping
 
 import torch
+
+_MAX_INFLIGHT_DRAFT_VERDICTS = 8
+_INVALID_REPLAY_ERROR = "QSA draft graph has invalid raw-state pages, cu_seqlens or positions disagree with logical cache positions"
 
 from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import INDEXER_STATE_TAG
 
@@ -123,6 +128,7 @@ class _ReplayWorkspace:
 
     def __init__(self, key):
         self.key = key
+        self.ready_event = None
         self.reference_host = None
         self.reference = None
         self.invalid = None
@@ -266,6 +272,9 @@ class DraftPrefillGraphReplay(Mapping):
         self.token_capacity = token_capacity
         self.state_cache = state_cache
         self._workspace = None
+        self._verdict_lock = threading.Lock()
+        self._verdict_free = {}
+        self._verdict_inflight = {}
 
     def __getitem__(self, key):
         return self.impls[key]
@@ -275,6 +284,82 @@ class DraftPrefillGraphReplay(Mapping):
 
     def __len__(self):
         return len(self.impls)
+
+    def _acquire_verdict_channel(self, device):
+        with self._verdict_lock:
+            free = self._verdict_free.get(device)
+            if free:
+                return free.pop()
+        return (
+            torch.zeros(1, dtype=torch.int32, device="cpu", pin_memory=True),
+            torch.cuda.Event(),
+        )
+
+    def _release_verdict_channel(self, device, pinned, event) -> None:
+        with self._verdict_lock:
+            free = self._verdict_free.setdefault(device, [])
+            if len(free) < _MAX_INFLIGHT_DRAFT_VERDICTS + 2:
+                free.append((pinned, event))
+
+    def _check_and_release_verdict(self, device, pinned, event) -> None:
+        try:
+            if int(pinned[0].item()):
+                raise RuntimeError(_INVALID_REPLAY_ERROR)
+        finally:
+            self._release_verdict_channel(device, pinned, event)
+
+    def _poll_completed_verdicts(self, device) -> None:
+        completed = []
+        with self._verdict_lock:
+            queue = self._verdict_inflight.get(device)
+            while queue and queue[0][1].query():
+                completed.append(queue.popleft())
+        first_error = None
+        for pinned, event in completed:
+            try:
+                self._check_and_release_verdict(device, pinned, event)
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+
+    def _enqueue_verdict(self, device, pinned, event) -> None:
+        overflow = None
+        with self._verdict_lock:
+            queue = self._verdict_inflight.setdefault(device, deque())
+            queue.append((pinned, event))
+            if len(queue) > _MAX_INFLIGHT_DRAFT_VERDICTS:
+                overflow = queue.popleft()
+        if overflow is not None:
+            ov_pinned, ov_event = overflow
+            ov_event.synchronize()
+            self._check_and_release_verdict(device, ov_pinned, ov_event)
+
+    def drain_pending_verdicts(self, device=None) -> None:
+        pending = []
+        with self._verdict_lock:
+            if device is None:
+                for dev, queue in self._verdict_inflight.items():
+                    while queue:
+                        pinned, event = queue.popleft()
+                        pending.append((dev, pinned, event))
+            else:
+                queue = self._verdict_inflight.get(device)
+                if queue:
+                    while queue:
+                        pinned, event = queue.popleft()
+                        pending.append((device, pinned, event))
+        first_error = None
+        for dev, pinned, event in pending:
+            event.synchronize()
+            try:
+                self._check_and_release_verdict(dev, pinned, event)
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
 
     def prepare_cuda_graph(self, groups):
         anchor = groups[next(iter(self.impls))]
@@ -292,10 +377,16 @@ class DraftPrefillGraphReplay(Mapping):
                 tuple(cu.shape),
                 stream_handle,
             )
-            if self._workspace is None or self._workspace.key != key:
+            if (
+                self._workspace is None
+                or self._workspace.key != key
+                or (
+                    self._workspace.ready_event is not None
+                    and not self._workspace.ready_event.query()
+                )
+            ):
                 self._workspace = _ReplayWorkspace(key)
-            # The validation .item() completes all scratch reads on this stream
-            # before a successful return, so the next prepare can reuse it.
+            # Reuse pinned staging only after its previous H2D copy completes.
             return self._prepare_cuda_graph(groups, transported, cu, self._workspace)
         except BaseException:
             # A failed prepare may leave H2D copies pending. Drop the cache
@@ -370,10 +461,21 @@ class DraftPrefillGraphReplay(Mapping):
             self.token_capacity,
             self.position_factor,
         )
-        if bool(invalid_replay.item()):
-            raise RuntimeError(
-                "QSA draft graph has invalid raw-state pages, cu_seqlens or positions disagree with logical cache positions"
+        if invalid_replay.is_cuda:
+            device = invalid_replay.device
+            self._poll_completed_verdicts(device)
+            pinned, event = self._acquire_verdict_channel(device)
+            src = (
+                invalid_replay.reshape(1)
+                if invalid_replay.dtype == torch.int32
+                else invalid_replay.to(torch.int32).reshape(1)
             )
+            pinned.copy_(src, non_blocking=True)
+            event.record(torch.cuda.current_stream(device))
+            workspace.ready_event = event
+            self._enqueue_verdict(device, pinned, event)
+        elif bool(invalid_replay.item()):
+            raise RuntimeError(_INVALID_REPLAY_ERROR)
         copied = {transported.data_ptr()}
         for value in groups.values():
             target = value.combo_position_ids

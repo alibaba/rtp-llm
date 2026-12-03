@@ -1,4 +1,3 @@
-import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -13,63 +12,83 @@ from rtp_llm.models_py.modules.qwen4_exp import tp_reduce
 
 
 class TargetReducePolicyTest(unittest.TestCase):
-    def prepare(self, mode="ipc256", peers=None, config=None, parallelism=None):
-        config = config or SimpleNamespace(is_mtp=False)
+    def prepare(
+        self,
+        *,
+        peers=None,
+        config=None,
+        parallelism=None,
+        available_bytes=16 * 1024 * 1024,
+        memory_error=None,
+        constructor_error=None,
+    ):
+        config = config or SimpleNamespace(is_mtp=False, hidden_size=2560)
         parallelism = parallelism or SimpleNamespace(
             role_type="DECODE", tp_size=2, dp_size=1, local_world_size=2
         )
         communicator = SimpleNamespace(
-            disabled=False, cpp_small_enabled=True, group=object()
+            disabled=False,
+            cpp_small_enabled=True,
+            group=object(),
+            device=object(),
+            _workspace=SimpleNamespace(ops=SimpleNamespace(meta_size=lambda: 4096)),
         )
 
-        def exchange(values, local_mode, group):
+        def exchange(group, error, phase):
             self.assertIs(group, communicator.group)
-            values[:] = peers if peers is not None else [local_mode] * 2
+            self.assertEqual(phase, "qwen4_target_memory")
+            return peers if peers is not None else [error] * 2
 
-        values = {} if mode is None else {"RTP_QWEN4_TARGET_REDUCE": mode}
         with (
-            patch.dict(os.environ, values, clear=True),
             patch.object(tp_reduce, "get_all_reduce", return_value=communicator),
             patch.object(
-                tp_reduce.dist, "all_gather_object", side_effect=exchange
+                tp_reduce, "exchange_group_state", side_effect=exchange
             ) as vote,
-            patch.object(tp_reduce, "Qwen4TargetReduce") as constructor,
+            patch.object(
+                torch.cuda,
+                "mem_get_info",
+                return_value=(available_bytes, 32 * 1024 * 1024),
+                side_effect=memory_error,
+            ) as memory,
+            patch.object(
+                tp_reduce, "Qwen4TargetReduce", side_effect=constructor_error
+            ) as constructor,
         ):
             result = tp_reduce.prepare_target_reduce(config, parallelism)
-            return result, vote, constructor, communicator
+            return result, vote, constructor, communicator, memory
 
-    def test_explicit_ipc_requires_both_ranks_to_agree(self):
-        result, vote, constructor, communicator = self.prepare()
+    def test_supported_target_automatically_extends_admitted_ipc(self):
+        result, vote, constructor, communicator, memory = self.prepare()
         self.assertIs(result, constructor.return_value)
-        constructor.assert_called_once_with(communicator)
-        vote.assert_called_once()
+        constructor.assert_called_once_with(communicator, max_bytes=256 * 2560 * 2)
+        memory.assert_called_once_with(communicator.device)
+        vote.assert_called_once_with(communicator.group, None, "qwen4_target_memory")
 
-    def test_default_preserves_original_target_reduction(self):
-        result, vote, constructor, _ = self.prepare(mode=None)
-        self.assertIsNone(result)
-        self.assertEqual(vote.call_args.args[1], "legacy")
-        constructor.assert_not_called()
-
-    def test_explicit_legacy_or_rank_disagreement_keeps_original_collectives(self):
-        for mode, peers in (
-            ("legacy", None),
-            ("ipc256", ["ipc256", "legacy"]),
-            ("legacy", ["legacy", "ipc256"]),
-        ):
-            with self.subTest(mode=mode, peers=peers):
-                result, vote, constructor, _ = self.prepare(mode, peers)
+    def test_local_or_peer_memory_failure_keeps_existing_reducer(self):
+        for available, peers in ((0, None), (16 * 1024 * 1024, [None, "peer OOM"])):
+            with self.subTest(available=available, peers=peers):
+                result, vote, constructor, _, _ = self.prepare(
+                    available_bytes=available, peers=peers
+                )
                 self.assertIsNone(result)
                 vote.assert_called_once()
                 constructor.assert_not_called()
 
-    def test_invalid_rank_policy_is_rejected_before_workspace_allocation(self):
-        for peers in (["invalid", "ipc256"], ["ipc256", "invalid"]):
-            with self.subTest(peers=peers):
-                with self.assertRaisesRegex(ValueError, "every rank"):
-                    self.prepare(peers=peers)
+    def test_memory_query_failure_is_agreed_before_allocation(self):
+        result, vote, constructor, communicator, _ = self.prepare(
+            memory_error=RuntimeError("memory unavailable")
+        )
+        self.assertIsNone(result)
+        vote.assert_called_once_with(
+            communicator.group, "memory unavailable", "qwen4_target_memory"
+        )
+        constructor.assert_not_called()
 
-    def test_mtp_and_unsupported_topologies_do_not_exchange_or_allocate(self):
-        cases = [(SimpleNamespace(is_mtp=True), None)]
+    def test_mtp_and_unsupported_shapes_or_topologies_do_not_allocate(self):
+        cases = [
+            (SimpleNamespace(is_mtp=True, hidden_size=2560), None),
+            (SimpleNamespace(is_mtp=False, hidden_size=2048), None),
+        ]
         for key, value in (
             ("role_type", "PREFILL"),
             ("tp_size", 4),
@@ -83,12 +102,25 @@ class TargetReducePolicyTest(unittest.TestCase):
             cases.append((None, SimpleNamespace(**parallelism)))
         for config, parallelism in cases:
             with self.subTest(config=config, parallelism=parallelism):
-                result, vote, constructor, _ = self.prepare(
+                result, vote, constructor, _, memory = self.prepare(
                     config=config, parallelism=parallelism
                 )
                 self.assertIsNone(result)
                 vote.assert_not_called()
+                memory.assert_not_called()
                 constructor.assert_not_called()
+
+    def test_agreed_constructor_failure_keeps_existing_reducer(self):
+        from rtp_llm.models_py.distributed.flashinfer_ipc_all_reduce import (
+            IpcInitializationError,
+        )
+
+        result, vote, constructor, _, _ = self.prepare(
+            constructor_error=IpcInitializationError("allocation failed")
+        )
+        self.assertIsNone(result)
+        vote.assert_called_once()
+        constructor.assert_called_once()
 
 
 class TpRegisteredInputTest(unittest.TestCase):

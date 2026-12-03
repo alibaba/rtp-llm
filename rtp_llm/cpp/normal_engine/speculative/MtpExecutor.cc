@@ -715,7 +715,7 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     role_type_(params.pd_sep_config.role_type),
     collect_metrics_stream_(cuda_graph::graphGetStreamFromPool(true)),
     target_verify_prepare_runner_(cuda_graph::graphGetStreamFromPool(true), false),
-    draft_prefill_prepare_runner_(cuda_graph::graphGetStreamFromPool(false), false),
+    draft_prefill_prepare_runner_(cuda_graph::graphGetStreamFromPool(true), false),
     spec_logits_verify_runner_(std::make_unique<SpecLogitsVerifyRunner>()),
     spec_logits_verify_async_runner_(cuda_graph::graphGetStreamFromPool(true), false),
     spec_bookkeeping_runner_(cuda_graph::graphGetStreamFromPool(true), false),
@@ -1890,6 +1890,22 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
     // preparation can overlap target verification just like ordinary MTP.
     launchDraftPrefillPrepareAsync(model_input);
 
+    struct DraftPrefillPrepareDrainGuard {
+        MtpExecutor* executor;
+        ~DraftPrefillPrepareDrainGuard() noexcept {
+            if (executor != nullptr && executor->draft_prefill_prepare_forked_) {
+                executor->draft_prefill_prepare_forked_ = false;
+                try {
+                    executor->draft_prefill_prepare_runner_.sync(cuda_graph::graphGetCurrentStream());
+                } catch (const std::exception& e) {
+                    RTP_LLM_LOG_ERROR("draft prefill prepare drain failed during unwind: %s", e.what());
+                } catch (...) {
+                    RTP_LLM_LOG_ERROR("draft prefill prepare drain failed during unwind with unknown exception");
+                }
+            }
+        }
+    } draft_prefill_prepare_drain_guard{this};
+
     SpeculativeTargetCommitGuard target_commit_guard(model_.get());
 
     {
@@ -2458,11 +2474,17 @@ void MtpExecutor::launchTargetVerifyPrepareAsync(const GptModelInputs& model_inp
         });
 }
 
-void MtpExecutor::launchDraftPrefillPrepareAsync(const GptModelInputs& model_input, bool post_rejection) {
+void MtpExecutor::launchDraftPrefillPrepareAsync(const GptModelInputs& model_input,
+                                                 bool                  post_rejection,
+                                                 bool                  pre_verify_transactional) {
     if (mtp_indexer_share_enabled_) {
         return;
     }
     if (post_rejection) {
+        // Skip duplicate launch if pre-verify transactional prepare already forked.
+        if (draft_prefill_prepare_forked_) {
+            return;
+        }
         // The pre-rejection fork (non-hooks mode) already prepared this step;
         // AsyncRunner is single-slot, so a second launch would serialize on it.
         if (!useAsyncDraftPreparePostRejection() || useAsyncPrepare()) {
@@ -2474,6 +2496,12 @@ void MtpExecutor::launchDraftPrefillPrepareAsync(const GptModelInputs& model_inp
         // fork the prepare before it. The host pipeline keeps the sync
         // rebuild inside runDraftPrefillForward.
         if (!(useStreamAsync() || useAsyncDeviceState())) {
+            return;
+        }
+    } else if (pre_verify_transactional) {
+        if (!speculativeTargetTransactionsEnabled() || useAsyncPrepare() || is_block_draft_ || warm_up_
+            || model_input.warmup || model_input.is_fake_stream || !(useStreamAsync() || useAsyncDeviceState())
+            || batch_stream_processor_->draftInputLayout() != mtp::DraftInputLayout::FIXED_WIDTH) {
             return;
         }
     } else if (!useAsyncPrepare()) {
@@ -2497,7 +2525,7 @@ void MtpExecutor::launchDraftPrefillPrepareAsync(const GptModelInputs& model_inp
             checkModelInputsOnCuda(model_input_copy, "decode.draft_prefill_prepare.forwarded");
             draft_prefill_model->prepareAttentionInputs(model_input_copy);
         });
-    if (post_rejection) {
+    if (post_rejection || pre_verify_transactional) {
         draft_prefill_prepare_forked_ = true;
     }
 }
@@ -2570,6 +2598,10 @@ GptModelOutputs MtpExecutor::runTargetVerifyForward(GptModelInputs&            m
         } else {
             model_->prepareAttentionInputs(model_input);
         }
+        // Fork draft-prefill attention preparation before the target verify
+        // graph is enqueued so its input_ready_event does not wait behind
+        // target verify on the GPU stream.
+        launchDraftPrefillPrepareAsync(model_input, /*post_rejection=*/false, /*pre_verify_transactional=*/true);
     }
     GptModelOutputs model_output = forwardModel(model_.get(), model_input, ModelInputsModelRole::TARGET);
     RTP_LLM_LOG_DEBUG("[MTP decode] target model verify forward end");

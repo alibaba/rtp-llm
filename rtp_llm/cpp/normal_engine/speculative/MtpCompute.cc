@@ -318,6 +318,18 @@ void maybeOverrideLastHiddenWithMtpBuffer(GptModelOutputs& model_output, ModelBa
     }
 }
 
+namespace {
+torch::Tensor stageToPinnedCpuAsync(const torch::Tensor& src) {
+    if (!src.defined() || !src.is_cuda()) {
+        return src;
+    }
+    auto dst = torch::empty(src.sizes(),
+                            torch::TensorOptions().dtype(src.scalar_type()).device(torch::kCPU).pinned_memory(true));
+    dst.copy_(src, /*non_blocking=*/true);
+    return dst;
+}
+}  // namespace
+
 void runRejectionSampling(speculative::SpeculativeSampler&              sampler,
                           const speculative::SpeculativeSamplingParams& params,
                           SamplerOutput&                                draft_sampler_output,
@@ -327,8 +339,8 @@ void runRejectionSampling(speculative::SpeculativeSampler&              sampler,
     output                  = sampler.forward(params, draft_sampler_output, target_sampler_output);
     output.processor_errors = verify_result.processor_errors;
     applySpecLogitsAcceptLenCap(verify_result, target_sampler_output.token_ids, output);
-    output.accept_tokens_cpu = output.accept_tokens.to(torch::kCPU, /*non_blocking=*/true);
-    output.accept_len_cpu    = output.accept_len.to(torch::kCPU, /*non_blocking=*/true);
+    output.accept_tokens_cpu = stageToPinnedCpuAsync(output.accept_tokens);
+    output.accept_len_cpu    = stageToPinnedCpuAsync(output.accept_len);
     output.transfer_done_event->record(cuda_graph::graphGetCurrentStream());
     if (verify_result.consumed_event) {
         verify_result.consumed_event->record(cuda_graph::graphGetCurrentStream());
