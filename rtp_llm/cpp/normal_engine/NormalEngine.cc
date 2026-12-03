@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/distribute/CpuTpBroadcaster.h"
+#include <optional>
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "rtp_llm/cpp/engine_base/EngineBase.h"
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
@@ -192,6 +193,10 @@ int NormalEngine::calculateReserveStep(const EngineInitParams& params) {
 NormalEngine::NormalEngine(const EngineInitParams&                       params,
                            std::unique_ptr<ProposeModelEngineInitParams> propose_params):
     EngineBase(params),
+    keep_gc_python_thread_state_(
+        params.parallelism_config.role_type == RoleType::DECODE
+        && (params.moe_config.moe_strategy == "gc_moe" || params.moe_config.moe_strategy == "gc_moe_se")
+        && params.py_model && !params.py_model.is_none()),
     model_config_(params.model_config_),
     parallelism_config(params.parallelism_config),
     runtime_config(params.runtime_config),
@@ -1043,8 +1048,8 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
     normalizeSystemPromptCacheConfig();
 #if USING_CUDA
     const char* release_unused = std::getenv("RTP_LLM_M3PRO_DSPARK_TRIM_BEFORE_KV");
-    if (pd_sep_config.role_type == RoleType::DECODE && sp_config.type == SP_TYPE_DSPARK
-        && !warm_up_result && release_unused != nullptr && std::strcmp(release_unused, "1") == 0) {
+    if (pd_sep_config.role_type == RoleType::DECODE && sp_config.type == SP_TYPE_DSPARK && !warm_up_result
+        && release_unused != nullptr && std::strcmp(release_unused, "1") == 0) {
         const auto before = getGpuExecStatus().device_memory_status.free_bytes;
         c10::cuda::CUDACachingAllocator::emptyCache();
         const auto after = getGpuExecStatus().device_memory_status.free_bytes;
@@ -1165,6 +1170,15 @@ absl::Status NormalEngine::stop() {
 void NormalEngine::loop() try {
     RTP_LLM_PROFILE_FUNCTION();
     RTP_LLM_LOG_INFO("loop begin");
+    // The GC wheel caches its role graphs in Python thread-local storage. Keep
+    // this native worker's Python thread state until shutdown, without holding
+    // the GIL while scheduling or waiting for other ranks.
+    std::optional<py::gil_scoped_acquire> thread_state;
+    std::optional<py::gil_scoped_release> release_gil;
+    if (keep_gc_python_thread_state_) {
+        thread_state.emplace();
+        release_gil.emplace();
+    }
     c10::InferenceMode inference_guard(true);
     setCurrentThreadDevice(getDeviceId());
     auto& tp_broadcaster = CpuTpBroadcaster::instance();
@@ -1345,8 +1359,8 @@ std::vector<GenerateStreamPtr> NormalEngine::batchEnqueue(const std::vector<Gene
 
 absl::Status NormalEngine::step() try {
     RTP_LLM_PROFILE_SCOPE("engine.normal.step_work");
-    const bool trace_decode_window = pd_sep_config.role_type == RoleType::DECODE
-                                     && sp_config.type == SP_TYPE_DSPARK && parallelism_config.tp_rank == 0
+    const bool trace_decode_window = pd_sep_config.role_type == RoleType::DECODE && sp_config.type == SP_TYPE_DSPARK
+                                     && parallelism_config.tp_rank == 0
                                      && MtpBatchStreamProcessor::decodeWindowTraceEnabled();
     const auto window_sequence = trace_decode_window ? ++decode_window_step_sequence_ : 0;
     while (pause_) {
@@ -1400,8 +1414,8 @@ absl::Status NormalEngine::step() try {
         }
     }
 
-    const bool trace_this_step = trace_decode_window && !step_profiler_.enabled()
-                                 && (streams.size() == 16 || streams.size() == 24);
+    const bool trace_this_step =
+        trace_decode_window && !step_profiler_.enabled() && (streams.size() == 16 || streams.size() == 24);
 
     {
         // Both executors drive profiling from actual model-work callbacks,
@@ -1423,14 +1437,13 @@ absl::Status NormalEngine::step() try {
         const auto step_end_us = autil::TimeUtility::currentTimeInMicroSeconds();
         reportMetrics({step_end_us - step_begin_time_us});
         if (trace_this_step && status.ok()) {
-            RTP_LLM_LOG_INFO(
-                "M3PRO_DECODE_STEP rank=%ld seq=%llu schedule_us=%ld begin_us=%ld end_us=%ld batch=%zu",
-                parallelism_config.dp_rank,
-                static_cast<unsigned long long>(window_sequence),
-                tps_schedule_time_us,
-                step_begin_time_us,
-                step_end_us,
-                streams.size());
+            RTP_LLM_LOG_INFO("M3PRO_DECODE_STEP rank=%ld seq=%llu schedule_us=%ld begin_us=%ld end_us=%ld batch=%zu",
+                             parallelism_config.dp_rank,
+                             static_cast<unsigned long long>(window_sequence),
+                             tps_schedule_time_us,
+                             step_begin_time_us,
+                             step_end_us,
+                             streams.size());
         }
     }
 

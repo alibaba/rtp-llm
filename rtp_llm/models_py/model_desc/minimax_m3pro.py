@@ -101,6 +101,8 @@ class MiniMaxM3ProModel(GptModelBase):
         enable_cuda_graph = bool(
             py_hw_kernel_config is not None and py_hw_kernel_config.enable_cuda_graph
         )
+        self._gc_decode = moe_config.moe_strategy in ("gc_moe", "gc_moe_se")
+        gc_workspaces = {}
         self.layers = nn.ModuleList(
             [
                 M3ProDecoderLayer(
@@ -112,6 +114,7 @@ class MiniMaxM3ProModel(GptModelBase):
                     max_generate_batch_size,
                     enable_cuda_graph=enable_cuda_graph,
                     hw_kernel_config=py_hw_kernel_config,
+                    gc_workspaces=gc_workspaces,
                 )
                 for layer_idx in layer_ids
             ]
@@ -365,6 +368,11 @@ class MiniMaxM3ProModel(GptModelBase):
                 cache_writer(local_idx)
 
         main_inputs = inputs.attention_inputs[MAIN_KV_TAG]
+        is_prefill = bool(main_inputs.is_prefill) and not bool(
+            getattr(main_inputs, "is_target_verify", False)
+        )
+        if self._gc_decode and is_prefill:
+            raise ValueError("M3Pro GC MoE requires a decode or target-verify forward")
         if (
             os.environ.get("M3PRO_VERIFY_DEBUG")
             and not torch.cuda.is_current_stream_capturing()
@@ -456,9 +464,6 @@ class MiniMaxM3ProModel(GptModelBase):
         # collective and .tolist() sync are illegal during capture (and the
         # verify's B*(gamma+1) rows never need chunking). Mirror the M3.1
         # target's guards.
-        is_prefill = bool(main_inputs.is_prefill) and not bool(
-            getattr(main_inputs, "is_target_verify", False)
-        )
         aux_fusion = _DSPARK_AUX_NORM_FUSION and capture_aux and is_prefill
         plan = (
             prepare_m3pro_prefill_chunks(

@@ -88,6 +88,10 @@ class ModelFactory:
         )
         model_type = model_config.model_type
         model_cls = ModelFactory.get_model_cls(model_type)
+        if model_type in ("minimax_m3pro", "minimax_m3pro_vl"):
+            from rtp_llm.models.minimax_m3pro_config import validate_m3pro_gc_warmup
+
+            validate_m3pro_gc_warmup(engine_config, model_config)
         if model_type in ("deepseek_v4", "deepseek_v4_mtp"):
             from rtp_llm.models.deepseek_v4 import configure_ppu_scheduler
 
@@ -533,6 +537,17 @@ class ModelFactory:
             model_config: ModelConfig containing model information
         """
         finalize_pp_partition(engine_config.parallelism_config, model_config.num_layers)
+
+        if getattr(model_config, "model_type", None) in (
+            "minimax_m3pro",
+            "minimax_m3pro_vl",
+        ):
+            from rtp_llm.models.minimax_m3pro_config import resolve_m3pro_moe_strategy
+
+            engine_config.moe_config.moe_strategy = resolve_m3pro_moe_strategy(
+                engine_config.moe_config.moe_strategy,
+                engine_config.parallelism_config.role_type,
+            )
 
         # Finalize scheduler config based on ModelConfig (only once, for main model)
         finalize_scheduler_config(

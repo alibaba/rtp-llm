@@ -1059,7 +1059,8 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
                 test.assertEqual(bert.combo_position_ids.tolist(), [7, 8, 9, 10])
                 test.assertEqual(bert.combo_tokens_type_ids.tolist(), [0, 0, 1, 1])
                 test.assertEqual(
-                    bert.combo_position_ids.data_ptr(), inputs.combo_position_ids.data_ptr()
+                    bert.combo_position_ids.data_ptr(),
+                    inputs.combo_position_ids.data_ptr(),
                 )
                 test.assertEqual(
                     bert.combo_tokens_type_ids.data_ptr(),
@@ -1142,6 +1143,12 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
         self.assertEqual(model.prefill_forward_calls, 4)
         self.assertEqual(result["available_during"], result["available_before"])
         self.assertEqual(result["available_after"], result["available_before"])
+
+        # The native wrapper and both graph runners have left scope.
+        model_ref = weakref.ref(model)
+        del model
+        gc.collect()
+        self.assertIsNone(model_ref())
 
     def test_capture_bypasses_eligible_generation_graph_and_preserves_ordinary_replay(
         self,

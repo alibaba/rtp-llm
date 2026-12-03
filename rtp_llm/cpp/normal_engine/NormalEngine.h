@@ -102,6 +102,7 @@ private:
 private:
     int64_t                                       previous_execution_release_us_ = 0;
     autil::ThreadPtr                              loop_thread_;
+    const bool                                    keep_gc_python_thread_state_;
     std::atomic<bool>                             running_{false};
     bool                                          dynamic_decode_gate_enabled_ = false;
     std::unique_ptr<Executor>                     executor_;
@@ -120,7 +121,7 @@ private:
     std::unique_ptr<ProposeModelEngineInitParams> propose_params_;
     StepWindowProfiler                            step_profiler_;
     uint64_t                                      decode_window_step_sequence_ = 0;
-    int                                           reserve_step_ = 0;
+    int                                           reserve_step_                = 0;
 };
 
 }  // namespace rtp_llm

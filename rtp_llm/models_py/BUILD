@@ -55,7 +55,7 @@ flashattn = flashattn2 + ["flash-attn-3"]
 requirement(flashinfer)
 requirement(deep)
 requirement(flashmla)
-requirement(["flash-mla-legacy", "fmha-sm100"])
+requirement(["flash-mla-legacy", "fmha-sm100", "gc-moe"])
 requirement(rtp_kernel)
 requirement(flashattn)
 
@@ -216,8 +216,8 @@ py_library(
         "//rtp_llm/models_py/distributed:user_buffers",
     ] + select({
         # cuda13 locks ship flashinfer-python and deep-ep.
-        "@//:using_cuda13_x86": flashinfer + deep + ["fmha-sm100"],
-        "@//:using_cuda13_arm": flashinfer + deep + ["fmha-sm100"],
+        "@//:using_cuda13_x86": flashinfer + deep + ["fmha-sm100", "gc-moe", "//bazel:cutlass_dsl_runtime"],
+        "@//:using_cuda13_arm": flashinfer + deep + ["fmha-sm100", "gc-moe", "//bazel:cutlass_dsl_runtime"],
         "@//:using_cuda12": flashinfer + deep,
         "@//:using_ppu": deep,
         "@//:using_rocm": [
@@ -251,6 +251,23 @@ cuda13_sm100_py_test(
     name = "minimax_m3pro_attention_test",
     srcs = ["modules/minimax_m3pro/test_model_attention.py"],
     main = "modules/minimax_m3pro/test_model_attention.py",
+    deps = ["//rtp_llm:testlib"],
+)
+
+cuda13_sm100_py_test(
+    name = "minimax_m3pro_moe_pack_test",
+    srcs = ["modules/minimax_m3pro/test_moe_pack.py"],
+    main = "modules/minimax_m3pro/test_moe_pack.py",
+    env = {"PYTHONNOUSERSITE": "1"},
+    deps = ["//rtp_llm:testlib"],
+)
+
+cuda13_sm100_py_test(
+    name = "minimax_m3pro_gc_moe_test",
+    srcs = ["modules/minimax_m3pro/test_moe_gc.py"],
+    main = "modules/minimax_m3pro/test_moe_gc.py",
+    gpu_count = 4,
+    env = {"MODEL_WARM_UP": "0", "PYTHONNOUSERSITE": "1"},
     deps = ["//rtp_llm:testlib"],
 )
 

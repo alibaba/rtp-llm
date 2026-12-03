@@ -1144,6 +1144,16 @@ class ServerArgsPyEnvConfigsTest(TestCase):
         self.assertEqual(grouped.moe_config.moe_strategy, "grouped_fp4")
         self.assertEqual(local.moe_config.moe_strategy, "local_loop")
 
+    def test_m3pro_gc_moe_public_choices(self):
+        from rtp_llm.server.server_args import server_args
+
+        for strategy in ("gc_moe", "gc_moe_se"):
+            with self.subTest(strategy=strategy), patch.dict(
+                os.environ, {}, clear=True
+            ):
+                parsed = server_args.setup_args(["--moe_strategy", strategy])
+                self.assertEqual(parsed.moe_config.moe_strategy, strategy)
+
     def test_dsv4_single_card_strategy_from_environment(self):
         from rtp_llm.server.server_args import server_args
 

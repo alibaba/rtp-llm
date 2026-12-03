@@ -5,8 +5,39 @@ import os
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.models.minimax_m3pro_kv_cache import build_m3pro_kv_cache_descs
 
-
 M3PRO_DIALOGUE_END_TOKEN_ID = 200021
+
+
+def resolve_m3pro_moe_strategy(strategy, role):
+    from rtp_llm.ops import RoleType
+
+    if strategy == "auto":
+        return "mega_moe_se"
+    if strategy in ("gc_moe", "gc_moe_se") and role != RoleType.DECODE:
+        raise ValueError(f"M3Pro {strategy} requires a dedicated decode worker")
+    if strategy not in ("mega_moe", "mega_moe_se", "gc_moe", "gc_moe_se"):
+        raise ValueError(f"Unsupported M3Pro MoE strategy: {strategy}")
+    return strategy
+
+
+def validate_m3pro_gc_warmup(engine_config, model_config):
+    runtime = engine_config.runtime_config
+    parallelism = engine_config.parallelism_config
+    strategy = resolve_m3pro_moe_strategy(
+        engine_config.moe_config.moe_strategy, parallelism.role_type
+    )
+    if (
+        strategy in ("gc_moe", "gc_moe_se")
+        and runtime.warm_up
+        and runtime.use_batch_decode_scheduler
+        and runtime.batch_decode_scheduler_config.batch_decode_scheduler_warmup_type
+        and not model_config.mm_model_config.is_multimodal
+        and not parallelism.ffn_disaggregate_config.enable_ffn_disaggregate
+    ):
+        raise ValueError(
+            "M3Pro GC MoE on a dedicated decode worker requires decode warmup. "
+            "Set --batch_decode_scheduler_warmup_type=0."
+        )
 
 
 def configure_m3pro_model(config: ModelConfig, checkpoint: dict) -> None:
@@ -57,8 +88,7 @@ def configure_m3pro_model(config: ModelConfig, checkpoint: dict) -> None:
         or sparse.get("sparse_indexer_lookahead_source") != "pre_ffn_norm"
         or sparse.get("sparse_index_compress_type") != "softmax_pool"
         or int(sparse["sparse_index_compress_centroids"]) != 4
-        or sparse.get("index_k_quant_type", quant.get("index_k_quant_type"))
-        != "nvfp4"
+        or sparse.get("index_k_quant_type", quant.get("index_k_quant_type")) != "nvfp4"
     ):
         raise ValueError("MiniMax-M3Pro sparse attention contract is unsupported")
     if (

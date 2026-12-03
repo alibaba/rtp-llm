@@ -581,6 +581,7 @@ cuda-bindings==13.3.1 \
     --hash=sha256:efd4c814d311ec08c981f6dded1dbe7d4b371067ee4f6c14cccec4bde9590f80
     # via
     #   cuda-python
+    #   gc-moe
     #   nvidia-cutlass-dsl-libs-base
     #   nvidia-cutlass-dsl-libs-core
     #   nvidia-cutlass-dsl-libs-cu12
@@ -619,7 +620,10 @@ cuda-pathfinder==1.6.0 \
     #   nccl4py
 cuda-python==13.3.1 \
     --hash=sha256:280b014139ab447b6dd70a377db1596f310d6e887d9d342e6651b919ec145fb3
-    # via flashinfer-python
+    # via
+    #   flashinfer-python
+    #   fmha-sm100
+    #   gc-moe
 cuda-tile==1.5.0 \
     --hash=sha256:1088a3ebb5622c24ec32034d0d451bab9c1b85ae67fcdc647464951ec1d1b6ad \
     --hash=sha256:16d97a60ed1d33388abbca85ea08cdae6325cc700476b3135f190d0fb50329f4 \
@@ -910,6 +914,9 @@ fsspec==2026.6.0 \
     # via
     #   huggingface-hub
     #   torch
+gc-moe @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/gc_moe/gc_moe-0.8.0+b68a8a6.cu132-py3-none-any.whl \
+    --hash=sha256:bae911946abce4f1f1f7591cd728bc0cd5b5afcb6cb98e24f7309d20a01aeba0
+    # via -r deps/requirements_cuda13_arm.txt
 grpcio==1.62.0 \
     --hash=sha256:0b9179478b09ee22f4a36b40ca87ad43376acdccc816ce7c2193a9061bf35701 \
     --hash=sha256:0d3dee701e48ee76b7d6fbbba18ba8bc142e5b231ef7d3d97065204702224e0e \
@@ -2296,6 +2303,9 @@ nvidia-cutlass-dsl[cu13]==4.8.1 \
     #   -r deps/requirements_cuda13_arm.txt
     #   flashinfer-python
     #   nvidia-cudnn-frontend
+    #   fmha-sm100
+    #   gc-moe
+    #   quack-kernels
 nvidia-cutlass-dsl-libs-base==4.8.1 \
     --hash=sha256:04f60d4815d40b8588dc12bc58572923619f1b9547936195e80634a9468c0fb2 \
     --hash=sha256:16941a44d4e8a7633dbe66d3e5b64ed4c136134bf14fd57db84cbdf57092e72b \
@@ -4125,6 +4135,7 @@ torch==2.11.0+cu130 \
     #   fast-safetensors
     #   flashinfer-python
     #   fmha-sm100
+    #   gc-moe
     #   quack-kernels
     #   rtp-kernel
     #   sentence-transformers
