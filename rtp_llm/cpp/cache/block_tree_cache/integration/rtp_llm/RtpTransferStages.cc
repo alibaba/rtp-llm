@@ -1,0 +1,522 @@
+#include "rtp_llm/cpp/cache/block_tree_cache/integration/rtp_llm/RtpTransferBackend.h"
+
+#include <cassert>
+#include <iterator>
+#include <stdexcept>
+#include <utility>
+
+#include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/transfer/CrcCopyExecutor.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/transfer/DeviceHostCopyGeometry.h"
+
+namespace rtp_llm {
+
+namespace {
+
+TransferResult unsubmittedResult(TransferResult result) {
+    // This stage has not submitted I/O. recordResult still ANDs any earlier
+    // stage's proof, including when a successor expires while waiting.
+    result.buffer_safe = true;
+    return result;
+}
+
+}  // namespace
+
+void RtpTransferBackend::Queue::push(Entry& entry) {
+    assert(entry.next == nullptr && entry.previous == nullptr);
+    entry.previous = tail;
+    if (tail)
+        tail->next = &entry;
+    else
+        head = &entry;
+    tail = &entry;
+}
+
+RtpTransferBackend::Entry* RtpTransferBackend::Queue::pop() {
+    auto* entry = head;
+    if (entry)
+        remove(*entry);
+    return entry;
+}
+
+void RtpTransferBackend::Queue::remove(Entry& entry) {
+    if (entry.previous)
+        entry.previous->next = entry.next;
+    else {
+        assert(head == &entry);
+        head = entry.next;
+    }
+    if (entry.next)
+        entry.next->previous = entry.previous;
+    else {
+        assert(tail == &entry);
+        tail = entry.previous;
+    }
+    entry.next = entry.previous = nullptr;
+}
+
+RtpTransferBackend::Queue RtpTransferBackend::Queue::take() {
+    auto result = *this;
+    head = tail = nullptr;
+    return result;
+}
+
+RtpTransferBackend::Entry::Entry(TransferTask task, TransferAsyncContext::DoneCallback completion):
+    task(std::move(task)),
+    result(TransferResult::emptyAggregate(this->task.descriptors().size())),
+    done(std::move(completion)) {}
+
+bool RtpTransferBackend::isDeviceCopy(Step step) {
+    return step == Step::CRC_LOAD || step == Step::CRC_EVICT || step == Step::PLAIN_DEVICE_COPY;
+}
+
+TransferStageTimer RtpTransferBackend::timer(const TransferTask&     task,
+                                             const char*             stage,
+                                             size_t                  begin,
+                                             size_t                  end,
+                                             AsyncProfileKind        kind,
+                                             const char*             scope,
+                                             const AsyncProfileSpan* parent,
+                                             int64_t                 start_us) const noexcept {
+    return TransferStageTimer(
+        metrics_reporter_.get(),
+        stage,
+        task.requestId().value_or(-1),
+        begin,
+        end,
+        world_rank_,
+        scope,
+        parent ? parent->transferId() : task.traceId(),
+        task.descriptors().empty() ?
+            CacheStageContext::local(Tier::NONE, Tier::NONE) :
+            CacheStageContext::local(task.descriptors().front().source_tier, task.descriptors().front().target_tier),
+        kind,
+        parent,
+        start_us);
+}
+
+void RtpTransferBackend::startStepTimer(Entry& entry, const char* stage) {
+    if (!entry.step_started) {
+        entry.step_started = true;
+        entry.step_timer   = timer(entry.task,
+                                 stage,
+                                 0,
+                                 entry.task.descriptors().size(),
+                                 AsyncProfileKind::Lifecycle,
+                                 "worker_batch",
+                                 &entry.task_timer.trace());
+    }
+}
+
+const GroupSetPtr& RtpTransferBackend::group(const Entry& entry) const {
+    return groups_.at(entry.task.descriptors().front().group_set_id);
+}
+
+bool RtpTransferBackend::plan(Entry& entry) {
+    if (!std::exchange(entry.initial_plan, false))
+        return true;  // Keep the same buffers and step across retries and successors.
+    {
+        const bool expired = entry.task.expired();
+        if (expired) {
+            fail(entry,
+                 unsubmittedResult(
+                     TransferResult(ErrorInfo(ErrorCode::DEADLINE_EXCEEDED, "transfer expired in WorkLoop queue"),
+                                    CacheCopyError::NOT_EXECUTED)));
+            return false;
+        }
+    }
+    const auto& descriptors = entry.task.descriptors();
+    const auto& first       = descriptors.front();
+    const bool  combined    = first.source_tier == Tier::DISK && first.target_tier == Tier::DEVICE;
+    entry.hosts.clear();
+    entry.hosts.reserve(descriptors.size());
+    entry.step = first.source_tier == Tier::DISK   ? Step::DISK_READ :
+                 first.source_tier == Tier::DEVICE ? Step::CRC_EVICT :
+                 first.target_tier == Tier::DISK   ? Step::DISK_WRITE :
+                                                     Step::CRC_LOAD;
+    if (isDeviceCopy(entry.step) && !group(entry)->crcEnabled()) {
+        entry.step = Step::PLAIN_DEVICE_COPY;
+    }
+    if (combined) {
+        if (!staging_.pools[stagingIndex(entry)])
+            throw std::invalid_argument("async disk staging is unavailable");
+        entry.batch_timer   = timer(entry.task,
+                                  "worker_batch_total",
+                                  0,
+                                  descriptors.size(),
+                                  AsyncProfileKind::Lifecycle,
+                                  "worker_batch",
+                                  &entry.task_timer.trace());
+        entry.staging_timer = timer(entry.task,
+                                    "staging_wait",
+                                    0,
+                                    descriptors.size(),
+                                    AsyncProfileKind::Wait,
+                                    "worker_batch",
+                                    &entry.task_timer.trace(),
+                                    entry.batch_timer.startSteadyUs());
+        if (entry.staging.empty() && !acquireStaging(entry))
+            return false;
+    } else {
+        for (const auto& descriptor : descriptors) {
+            const auto& rows = host_rows_.at(descriptor.group_set_id);
+            if (!rows) {
+                fail(entry, unsubmittedResult(TransferStatus::INVALID_ARGS));
+                return false;
+            }
+            const auto buffer = rows->blockBuffer(descriptor.singleBlockAt(Tier::HOST));
+            entry.hosts.push_back({buffer.addr, buffer.payload_bytes, buffer.stride_bytes});
+        }
+    }
+    return true;
+}
+
+size_t RtpTransferBackend::stagingIndex(const Entry& entry) const {
+    return group(entry)->groupType() == CacheGroupType::SWA ? 1 : 0;
+}
+
+bool RtpTransferBackend::acquireStaging(Entry& entry, bool waiting) {
+    if (!waiting && entry.task.expired()) {
+        fail(entry,
+             unsubmittedResult(TransferResult(ErrorInfo(ErrorCode::DEADLINE_EXCEEDED, "staging admission timed out"),
+                                              CacheCopyError::NOT_EXECUTED)));
+        return false;
+    }
+    if (!waiting && !staging_.waiting.empty()) {
+        waitForResource(entry, staging_.waiting);
+        retryStaging();
+        return false;
+    }
+    if (!acquireRtpStaging(entry)) {
+        if (!waiting)
+            waitForResource(entry, staging_.waiting);
+        return false;
+    }
+    return true;
+}
+
+void RtpTransferBackend::releaseStaging(Entry& entry) {
+    if (entry.staging.empty())
+        return;
+    // Disk completions already fence every admitted read. If a device ever
+    // returns an ambiguous receipt, prove its scratch rows idle before reuse.
+    if (!entry.result.buffer_safe)
+        confirmStagingIdle(entry);
+    entry.staging.clear();
+    retryStaging();
+}
+
+void RtpTransferBackend::retryStaging() {
+    // Preserve FIFO within each pool, while a blocked FULL waiter must not
+    // prevent SWA from using its independent capacity (and vice versa).
+    std::array<bool, 2> blocked{};
+    for (auto* waiting = staging_.waiting.head; waiting;) {
+        auto* next = waiting->next;
+        withEntry(*waiting, [&] {
+            // Remove a failed waiter before withEntry finishes and destroys it.
+            block_tree_cache_detail::ScopeRollback unqueue([&] { removeWaiter(*waiting); });
+            if (waiting->task.expired()) {
+                unqueue.run();
+                fail(*waiting,
+                     unsubmittedResult(
+                         TransferResult(ErrorInfo(ErrorCode::DEADLINE_EXCEEDED, "staging admission timed out"),
+                                        CacheCopyError::NOT_EXECUTED)));
+                return;
+            }
+            const auto lane = stagingIndex(*waiting);
+            if (blocked[lane] || !acquireStaging(*waiting, true)) {
+                unqueue.dismiss();
+                blocked[lane] = true;
+                return;
+            }
+            unqueue.run();
+            ready_.push(*waiting);
+        });
+        waiting = next;
+    }
+}
+
+void RtpTransferBackend::tryStep(Entry& entry) {
+    assert(entry.result.ok());
+    withEntry(entry, [&] {
+        if (!plan(entry))
+            return;
+        if (entry.task.expired()) {
+            fail(entry,
+                 unsubmittedResult(
+                     TransferResult(ErrorInfo(ErrorCode::DEADLINE_EXCEEDED, "transfer expired before stage submission"),
+                                    CacheCopyError::NOT_EXECUTED)));
+            return;
+        }
+        if (entry.step == Step::PLAIN_DEVICE_COPY)
+            submitPlainDeviceCopy(entry);
+        else if (isDeviceCopy(entry.step))
+            submitCrc(entry);
+        else
+            submitDisk(entry);
+    });
+}
+
+void RtpTransferBackend::submitCrc(Entry& entry) {
+    startStepTimer(entry, entry.step == Step::CRC_LOAD ? "h2d" : "d2h");
+    auto& waiting = crc_waiting_.at(getLocalDeviceIndex(*group(entry)));
+    // Settle the stable Entry and intrusive indexes. Optional observations use
+    // the existing task span and preallocated profiling buffer.
+    TransferAsyncContext::DoneCallback done = [this, &entry](TransferResult result) noexcept {
+        assert(entry.step == Step::CRC_LOAD || entry.step == Step::CRC_EVICT);
+        const auto& timing = entry.crc_timing;
+        if (timing.completed_us && result.ok()) {
+            const auto& trace       = entry.task_timer.trace();
+            const auto  released_us = trace.active() ? AsyncProfileSession::steadyNowUs() : 0;
+            entry.finalize_timer    = timer(entry.task,
+                                         "transfer_finalize_latency",
+                                         0,
+                                         entry.task.descriptors().size(),
+                                         AsyncProfileKind::Lifecycle,
+                                         "worker_batch",
+                                         &entry.task_timer.trace(),
+                                         timing.completed_us);
+            if (released_us) {
+                const auto& descriptor = entry.task.descriptors().front();
+                const auto  identity   = CacheStageContext::local(descriptor.source_tier, descriptor.target_tier);
+                auto        released   = AsyncProfileSpan::fromSteady("slot_released",
+                                                             entry.task.requestId().value_or(-1),
+                                                             0,
+                                                             entry.task.descriptors().size(),
+                                                             released_us,
+                                                             world_rank_,
+                                                             trace.transferId(),
+                                                             identity.path,
+                                                             "worker_batch",
+                                                             identity.operation,
+                                                             AsyncProfileKind::Derived,
+                                                             &trace);
+                released.finishAtSteady(released_us);
+            }
+        }
+        recordResult(entry, std::move(result));
+        completed_.push(entry);
+    };
+    auto*      timing  = entry.task_timer ? &entry.crc_timing : nullptr;
+    const bool handled = crc_->trySubmit(entry.hosts, entry.task.descriptors(), group(entry), std::move(done), timing);
+    if (timing && timing->submit_return_us) {
+        auto submit = timer(entry.task,
+                            "crc_submit_cpu",
+                            0,
+                            entry.task.descriptors().size(),
+                            AsyncProfileKind::Execution,
+                            "worker_batch",
+                            &entry.task_timer.trace(),
+                            timing->slot_acquired_us);
+        submit.finishAtSteady(timing->submit_return_us, true);
+    }
+    if (!handled) {
+        waitForResource(entry, waiting);
+    } else {
+        // Keep handled work active until the next poll. Immediate callbacks
+        // already queued completion; no separate per-Entry pending state is needed.
+        has_crc_pending_ = true;
+    }
+}
+
+void RtpTransferBackend::publishCompletion(Entry& entry) noexcept {
+    // The producer does not access the entry after publishing it to the owner.
+    std::lock_guard<std::mutex> lock(mutex_);
+    io_completed_.push(entry);
+    wake_();
+}
+
+void RtpTransferBackend::pollOnce() {
+    expireResourceWaiters();
+    Queue io_completed;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        io_completed = io_completed_.take();
+    }
+    while (auto* entry = io_completed.pop())
+        completed_.push(*entry);
+    has_crc_pending_ = crc_ && crc_->poll();
+    auto completed   = completed_.take();
+    while (auto* entry = completed.pop())
+        consumeStage(*entry);
+    if (crc_) {
+        // Retry from actual free capacity. A previously woken waiter can expire
+        // before submitting, so a completion callback alone is not a wakeup.
+        for (auto& [device, waiting] : crc_waiting_) {
+            if (waiting.empty())
+                continue;
+            auto free_slots = crc_->availableSlots(device);
+            while (free_slots > 0 && waiting.head) {
+                auto& entry = *waiting.head;
+                removeWaiter(entry);
+                ready_.push(entry);
+                --free_slots;
+            }
+        }
+    }
+}
+
+void RtpTransferBackend::recordResult(Entry& entry, TransferResult result) noexcept {
+    assert(entry.result.ok());  // The first failure ends this Entry.
+    const bool intermediate =
+        result.ok() && entry.step == Step::DISK_READ && entry.task.descriptors().front().target_tier == Tier::DEVICE;
+    if (!intermediate)
+        for (size_t i = 0; i < entry.task.descriptors().size(); ++i)
+            entry.result.block_errors[i] = result.blockError(i);
+    entry.result.buffer_safe = entry.result.buffer_safe && result.buffer_safe;
+    entry.result.status      = std::move(result.status);
+    if (!entry.result.buffer_safe && entry.result.status.ok())
+        entry.result.status.setErrorCode(ErrorCode::TRANSFER_COMPLETION_UNKNOWN);
+    entry.result.copy_error = result.copy_error;
+}
+
+void RtpTransferBackend::consumeStage(Entry& entry) {
+    auto& terminal = entry.result;
+    // End asynchronous stages only after their safe result reaches the owner.
+    // Busy retries retain the same timer and do not produce extra samples.
+    const auto end_us = entry.task_timer ? AsyncProfileSession::steadyNowUs() : -1;
+    entry.step_timer.finishAtSteady(end_us, terminal.ok());
+    entry.step_timer   = {};
+    entry.step_started = false;
+    if (!terminal.ok()) {
+        entry.batch_timer.finishAtSteady(end_us, false);
+        entry.task_timer.finishAtSteady(end_us, false);
+        const auto& descriptor = entry.task.descriptors().front();
+        if (!isDeviceCopy(entry.step))
+            terminal.status = transferStatusToErrorInfo(terminal.copy_error == CacheCopyError::INVALID_REQUEST ?
+                                                            TransferStatus::INVALID_ARGS :
+                                                            TransferStatus::DISK_IO_ERROR);
+        if (descriptor.source_tier == Tier::DISK && descriptor.target_tier == Tier::DEVICE) {
+            const char* stage = entry.step == Step::DISK_READ ? "disk-to-staging" : "staging-to-device";
+            terminal.status =
+                ErrorInfo(terminal.status.code(),
+                          std::string("disk-to-device transfer failed, stage=") + stage + ", descriptor_range=[0,"
+                              + std::to_string(entry.task.descriptors().size()) + "): " + terminal.status.ToString());
+        }
+    }
+    if (!terminal.ok()) {
+        releaseStaging(entry);
+        finish(entry);
+        return;
+    }
+    const auto& descriptor = entry.task.descriptors().front();
+    if (entry.step == Step::DISK_READ && descriptor.target_tier == Tier::DEVICE) {
+        entry.step = group(entry)->crcEnabled() ? Step::CRC_LOAD : Step::PLAIN_DEVICE_COPY;
+        tryStep(entry);
+    } else {
+        entry.batch_timer.finishAtSteady(end_us, true);
+        entry.task_timer.finishAtSteady(end_us, true);
+        releaseStaging(entry);
+        finish(entry);
+    }
+}
+
+void RtpTransferBackend::fail(Entry& entry, TransferResult result) {
+    removeWaiter(entry);
+    recordResult(entry, std::move(result));
+    const auto end_us = entry.task_timer ? AsyncProfileSession::steadyNowUs() : -1;
+    entry.step_timer.finishAtSteady(end_us, false);
+    entry.staging_timer.finishAtSteady(end_us, false);
+    entry.batch_timer.finishAtSteady(end_us, false);
+    entry.task_timer.finishAtSteady(end_us, false);
+    releaseStaging(entry);
+    finish(entry);
+}
+
+void RtpTransferBackend::finish(Entry& entry) {
+    auto finalize_timer = entry.crc_timing.completed_us ? std::move(entry.finalize_timer) : TransferStageTimer{};
+    entry.task_timer.finish(entry.result.ok());
+    entry.done(std::move(entry.result));
+    entries_.erase(entry.position);
+    finalize_timer.finish(true);
+}
+
+void RtpTransferBackend::cancelStaging() {
+    while (auto* entry = staging_.waiting.head) {
+        removeWaiter(*entry);
+        fail(*entry,
+             unsubmittedResult(TransferResult(ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "staging admission cancelled"),
+                                              CacheCopyError::NOT_EXECUTED)));
+    }
+}
+
+void RtpTransferBackend::waitForResource(Entry& entry, Queue& waiting) {
+    assert(!entry.waiting_on && !entry.wait_deadline);
+    entry.wait_deadline = wait_deadlines_.emplace(entry.task.deadline(), &entry);
+    waiting.push(entry);
+    entry.waiting_on = &waiting;
+}
+
+void RtpTransferBackend::removeWaiter(Entry& entry) {
+    if (entry.wait_deadline) {
+        wait_deadlines_.erase(*entry.wait_deadline);
+        entry.wait_deadline.reset();
+    }
+    if (entry.waiting_on) {
+        entry.waiting_on->remove(entry);
+        entry.waiting_on = nullptr;
+    }
+}
+
+void RtpTransferBackend::expireResourceWaiters() {
+    if (wait_deadlines_.empty())
+        return;
+    const auto now = TransferTask::Clock::now();
+    if (wait_deadlines_.begin()->first > now)
+        return;
+    while (!wait_deadlines_.empty() && wait_deadlines_.begin()->first <= now) {
+        auto& entry = *wait_deadlines_.begin()->second;
+        removeWaiter(entry);
+        fail(entry,
+             unsubmittedResult(
+                 TransferResult(ErrorInfo(ErrorCode::DEADLINE_EXCEEDED, "transfer resource wait timed out"),
+                                CacheCopyError::NOT_EXECUTED)));
+    }
+    // An expired FIFO head may have needed more blocks than the next waiter.
+    // Retry against existing free capacity without waiting for another release.
+    retryStaging();
+}
+
+TransferTask::Clock::time_point RtpTransferBackend::advance() {
+    Queue device_work, disk_work;
+    auto  ready = ready_.take();
+    while (auto* entry = ready.pop()) {
+        withEntry(*entry, [&] {
+            if (plan(*entry))
+                (isDeviceCopy(entry->step) ? device_work : disk_work).push(*entry);
+        });
+    }
+    auto submit = [&](Queue& work) {
+        while (auto* entry = work.pop())
+            tryStep(*entry);
+    };
+    if (operation_ == TransferOperation::LOAD) {
+        submit(disk_work);
+        submit(device_work);
+    } else {
+        submit(device_work);
+        submit(disk_work);
+    }
+    pollOnce();
+    if (!ready_.empty() || !completed_.empty() || has_crc_pending_)
+        return TransferTask::Clock::time_point::min();
+    return wait_deadlines_.empty() ? TransferTask::Clock::time_point::max() : wait_deadlines_.begin()->first;
+}
+
+void RtpTransferBackend::submit(const TransferTask&                task,
+                                TransferAsyncContext::DoneCallback done,
+                                TransferStageTimer                 total) {
+    entries_.push_back(std::make_unique<Entry>(task, std::move(done)));
+    auto  it         = std::prev(entries_.end());
+    auto& entry      = **it;
+    entry.position   = it;
+    entry.task_timer = std::move(total);
+    ready_.push(entry);
+}
+
+void RtpTransferBackend::drain() {
+    if (crc_)
+        crc_->stopAndWaitForIo();
+}
+
+}  // namespace rtp_llm

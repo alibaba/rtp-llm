@@ -30,8 +30,12 @@ PerRankBlockTransferEngine::PerRankBlockTransferEngine(std::vector<GroupSetPtr> 
     group_sets_(std::move(group_sets)),
     max_descriptors_per_batch_(options.max_descriptors_per_batch),
     transfer_worker_count_(options.transfer_worker_count) {
+    initializeWorkerIO(options, std::move(io));
+}
+
+void PerRankBlockTransferEngine::initializeWorkerIO(PerRankWorkerOptions options, PerRankWorkerIO io) {
     validateLimits(options.transfer_queue_max_size);
-    if (!io.validate || !io.submit)
+    if (!io.validate || bool(io.submit) == bool(io.make_backend))
         throw std::invalid_argument("worker I/O requires validation and submission");
     validate_batch_ = [validate = std::move(io.validate)](const TransferTask& task) {
         const auto descriptors = task.descriptors();
@@ -39,8 +43,16 @@ PerRankBlockTransferEngine::PerRankBlockTransferEngine(std::vector<GroupSetPtr> 
                            [](const auto& descriptor) { return descriptor.isExecutable(); }) && validate(task);
     };
     initializeLoops(options.transfer_queue_max_size, [&](TransferOperation operation, size_t worker, size_t capacity) {
+        if (io.make_backend)
+            return std::make_unique<TransferWorkLoop>(operation,
+                                                      batchLimit(),
+                                                      capacity,
+                                                      io.observer,
+                                                      options.world_rank,
+                                                      worker,
+                                                      io.make_backend(operation, worker, capacity));
         return std::make_unique<TransferWorkLoop>(
-            operation, batchLimit(), capacity, nullptr, options.world_rank, worker, io.submit);
+            operation, batchLimit(), capacity, io.observer, options.world_rank, worker, io.submit);
     });
     startLoops();
 }
@@ -94,8 +106,12 @@ void PerRankBlockTransferEngine::shutdown() {
 }
 
 void PerRankBlockTransferEngine::cancelPendingStagingTransfers() {
+    cancelPendingTransfers();
+}
+
+void PerRankBlockTransferEngine::cancelPendingTransfers() {
     for (auto& loop : load_loops_)
-        loop->cancelPendingStagingTransfers();
+        loop->cancelPending();
 }
 
 BlockTreeQueueSizes PerRankBlockTransferEngine::queueSizes() const {

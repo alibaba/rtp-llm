@@ -55,6 +55,7 @@ public:
     void
     runTransfer(TransferTask task, TransferDoneCallback callback, const char* completion_operation = nullptr) const;
 
+    void                cancelPendingTransfers() const;
     void                cancelPendingStagingTransfers() const;
     BlockTreeQueueSizes queueSizes() const;
 

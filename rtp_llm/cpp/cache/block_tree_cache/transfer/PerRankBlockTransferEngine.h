@@ -17,6 +17,8 @@
 
 namespace rtp_llm {
 
+class BlockTreeCacheMetricsReporter;
+
 struct PerRankWorkerOptions {
     size_t max_descriptors_per_batch{32};
     size_t transfer_worker_count{2};
@@ -29,6 +31,11 @@ struct PerRankWorkerIO {
     // Runs on the existing owner. Call completion once, inline or later.
     // A submission may throw before physical acceptance or after a confirmed drain.
     TransferWorkLoop::SubmitBatch submit;
+    // Poll-driven runtimes own their rank-local I/O resources. Construct one
+    // backend per existing WorkLoop; both forms deliver the same TransferResult.
+    using MakeBackend = std::function<std::unique_ptr<TransferWorkLoop::Backend>(TransferOperation, size_t, size_t)>;
+    MakeBackend                    make_backend{};
+    std::shared_ptr<CacheObserver> observer{};
 };
 
 class PerRankBlockTransferEngine {
@@ -64,6 +71,7 @@ public:
         }
         return rows->blockBuffer(block);
     }
+    void cancelPendingTransfers();
     void cancelPendingStagingTransfers();
     // Report outstanding batches including callbacks. Evict uses the existing background field.
     BlockTreeQueueSizes queueSizes() const;
@@ -92,11 +100,12 @@ private:
     virtual std::shared_ptr<TransferAsyncContext> executeBatch(TransferTask task);
     using MakeWorkLoop = std::function<std::unique_ptr<TransferWorkLoop>(TransferOperation, size_t, size_t)>;
     void validateLimits(size_t queue_capacity) const;
+    void initializeWorkerIO(PerRankWorkerOptions options, PerRankWorkerIO io);
     void initializeLoops(size_t queue_capacity, const MakeWorkLoop& make_loop);
     void startLoops();
 
     std::vector<GroupSetPtr> group_sets_;
-    TransferWorkLoop::HostRows host_rows_;
+    std::vector<std::shared_ptr<HostBlockRows>> host_rows_;
     size_t                   max_descriptors_per_batch_;
 
     std::shared_ptr<DiskIOExecutor> disk_io_executor_;

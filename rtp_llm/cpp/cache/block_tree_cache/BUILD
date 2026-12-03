@@ -275,6 +275,7 @@ cc_library(
         "block_pool/DiskMountGuard.h",
         "block_pool/AlignedHostMemory.h",
         "block_pool/HostStagingBlockPool.h",
+        "transfer/HostStagingLease.h",
         "block_pool/HostMemoryRegistration.h",
         "transfer/DiskTransferUtils.h",
     ],
@@ -325,7 +326,7 @@ cc_library(
 cc_library(
     name = "transfer_work_loop",
     srcs = ["//rtp_llm/cpp/cache/block_tree_cache/integration/rtp_llm:transfer_work_loop_sources"],
-    hdrs = ["transfer/TransferWorkLoop.h"],
+    hdrs = ["transfer/TransferWorkLoop.h", "//rtp_llm/cpp/cache/block_tree_cache/integration/rtp_llm:RtpTransferBackend.h"],
     copts = copts(),
     visibility = ["//visibility:public"],
     deps = [

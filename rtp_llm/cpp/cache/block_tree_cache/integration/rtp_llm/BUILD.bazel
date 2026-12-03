@@ -41,7 +41,7 @@ filegroup(
 
 filegroup(
     name = "transfer_work_loop_sources",
-    srcs = ["RtpTransferWorkLoop.cc"],
+    srcs = ["RtpTransferWorkLoop.cc", "RtpTransferStages.cc"],
     visibility = ["//rtp_llm/cpp/cache/block_tree_cache:__pkg__"],
 )
 
@@ -61,4 +61,9 @@ cc_library(
         "//rtp_llm/cpp/cache/block_tree_cache:btc_core",
         "//rtp_llm/cpp/cache/block_tree_cache:device_block_pool",
     ],
+)
+
+exports_files(
+    ["RtpTransferBackend.h"],
+    visibility = ["//rtp_llm/cpp/cache/block_tree_cache:__subpackages__"],
 )

@@ -9,8 +9,7 @@ namespace rtp_llm {
 
 class HostStagingBlockPool;
 
-// The hardware adapter creates leases. The common WorkLoop retains and
-// releases the existing allocation without its allocator or backing types.
+// A physical transfer backend holds this lease until I/O stops accessing its row.
 class HostStagingBlockLease {
 public:
     HostStagingBlockLease(HostStagingBlockPool* pool, size_t block_id);

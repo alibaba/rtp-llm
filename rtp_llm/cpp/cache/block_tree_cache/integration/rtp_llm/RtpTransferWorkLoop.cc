@@ -1,4 +1,4 @@
-#include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferWorkLoop.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/integration/rtp_llm/RtpTransferBackend.h"
 
 #include <cassert>
 #include <limits>
@@ -9,9 +9,7 @@
 
 #include <c10/core/DeviceGuard.h>
 #include <torch/torch.h>
-#if defined(USING_ROCM) && USING_ROCM
 #include <c10/core/impl/VirtualGuardImpl.h>
-#endif
 
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/HostBlockPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/HostStagingBlockPool.h"
@@ -33,7 +31,7 @@ TransferResult unsubmittedResult(TransferResult result) {
 
 }  // namespace
 
-TransferWorkLoop::HostRows TransferWorkLoop::allocateRankHostRows(const std::vector<GroupSetPtr>& groups) {
+RtpTransferBackend::HostRows RtpTransferBackend::allocateRankHostRows(const std::vector<GroupSetPtr>& groups) {
     HostRows rows;
     std::unordered_map<const HostBlockPool*, std::shared_ptr<HostBlockRows>> by_pool;
     rows.reserve(groups.size());
@@ -51,34 +49,20 @@ TransferWorkLoop::HostRows TransferWorkLoop::allocateRankHostRows(const std::vec
     return rows;
 }
 
-TransferWorkLoop::TransferWorkLoop(std::vector<GroupSetPtr> groups,
-                                   std::unique_ptr<CrcCopyExecutor> crc,
-                                   DiskIOExecutor* disk_io_executor,
-                                   TransferOperation operation,
-                                   size_t batch_limit,
-                                   size_t queue_capacity,
-                                   std::shared_ptr<HostStagingBlockPool> staging,
-                                   std::shared_ptr<BlockTreeCacheMetricsReporter> metrics_reporter,
-                                   int64_t world_rank,
-                                   size_t worker_index,
-                                   std::shared_ptr<HostStagingBlockPool> swa_staging,
-                                   HostRows host_rows):
-    TransferWorkLoop(operation, batch_limit, queue_capacity, std::move(metrics_reporter), world_rank, worker_index, {}) {
-    static const RtpIo io{
-        &TransferWorkLoop::acquireRtpStaging,
-        getLocalDeviceIndex,
-        &TransferWorkLoop::submitRtpCrc,
-        &TransferWorkLoop::pollRtpCrc,
-        &TransferWorkLoop::freeRtpCrcSlots,
-        &TransferWorkLoop::stopRtpCrc,
-        &TransferWorkLoop::submitPlainDeviceCopy,
-        &TransferWorkLoop::submitDisk,
-    };
+RtpTransferBackend::RtpTransferBackend(std::vector<GroupSetPtr>                       groups,
+                                       std::unique_ptr<CrcCopyExecutor>               crc,
+                                       DiskIOExecutor*                                disk_io_executor,
+                                       TransferOperation                              operation,
+                                       std::shared_ptr<HostStagingBlockPool>          staging,
+                                       std::shared_ptr<BlockTreeCacheMetricsReporter> metrics_reporter,
+                                       int64_t                                        world_rank,
+                                       std::shared_ptr<HostStagingBlockPool>          swa_staging,
+                                       HostRows                                       host_rows):
+    operation_(operation), metrics_reporter_(std::move(metrics_reporter)), world_rank_(world_rank) {
     host_rows_ = host_rows.empty() ? allocateRankHostRows(groups) : std::move(host_rows);
     groups_ = std::move(groups);
     crc_ = std::move(crc);
     disk_io_executor_ = disk_io_executor;
-    rtp_io_ = &io;
     abortOnOom([&] {
         if (operation_ == TransferOperation::EVICT && (staging || swa_staging))
             throw std::invalid_argument("evict WorkLoop must not own staging pools");
@@ -86,12 +70,12 @@ TransferWorkLoop::TransferWorkLoop(std::vector<GroupSetPtr> groups,
         staging_.pools = {staging, swa_staging ? std::move(swa_staging) : std::move(staging)};
         for (const auto& group : groups_) {
             if (group->crcEnabled())
-                crc_waiting_.try_emplace(io.device_index(*group));
+                crc_waiting_.try_emplace(getLocalDeviceIndex(*group));
         }
     });
 }
 
-bool TransferWorkLoop::acquireRtpStaging(Entry& entry) {
+bool RtpTransferBackend::acquireRtpStaging(Entry& entry) {
     auto leases = staging_.pools[stagingIndex(entry)]->tryMallocBatch(entry.task.descriptors().size());
     if (!leases)
         return false;
@@ -102,30 +86,28 @@ bool TransferWorkLoop::acquireRtpStaging(Entry& entry) {
     return true;
 }
 
-bool TransferWorkLoop::submitRtpCrc(Entry& entry,
-                                   TransferAsyncContext::DoneCallback done,
-                                   TransferCrcTiming* timing) {
-    return crc_->trySubmit(entry.hosts, entry.task.descriptors(), group(entry), std::move(done), timing);
-}
-
-bool TransferWorkLoop::pollRtpCrc() {
-    return crc_->poll();
-}
-
-size_t TransferWorkLoop::freeRtpCrcSlots(int device) const {
-    return crc_->availableSlots(device);
-}
-
-void TransferWorkLoop::stopRtpCrc() {
-    crc_->stopAndWaitForIo();
-}
-
-void TransferWorkLoop::publishDisk(Entry& entry, BlockIOStatus status) noexcept {
+void RtpTransferBackend::publishDisk(Entry& entry, BlockIOStatus status) noexcept {
     recordDiskResult(entry, status);
     publishCompletion(entry);
 }
 
-void TransferWorkLoop::submitPlainDeviceCopy(Entry& entry) {
+void RtpTransferBackend::confirmStagingIdle(Entry& entry) {
+    // Only the device stage can produce an ambiguous receipt after a drained
+    // disk read. Follow the native copy primitive's fail-closed drain policy.
+    if (!isDeviceCopy(entry.step))
+        std::abort();
+    const auto device = getLocalDeviceIndex(*group(entry));
+    try {
+        c10::impl::VirtualGuardImpl(c10::DeviceType::CUDA).synchronizeDevice(device);
+    } catch (...) {
+        RTP_LLM_LOG_ERROR("could not drain device %d for RTP staging reuse", device);
+        Logger::getEngineLogger().flush();
+        std::abort();
+    }
+    entry.result.buffer_safe = true;
+}
+
+void RtpTransferBackend::submitPlainDeviceCopy(Entry& entry) {
     const auto& descriptors = entry.task.descriptors();
     const Tier  source      = descriptors.front().source_tier;
     const Tier  target      = descriptors.front().target_tier;
@@ -208,7 +190,7 @@ void TransferWorkLoop::submitPlainDeviceCopy(Entry& entry) {
     completed_.push(entry);
 }
 
-void TransferWorkLoop::submitDisk(Entry& entry) {
+void RtpTransferBackend::submitDisk(Entry& entry) {
     startStepTimer(entry, entry.step == Step::DISK_READ ? "disk_read" : "disk_write");
     auto*                    pool   = group(entry)->diskPool().get();
     const bool               write  = entry.step == Step::DISK_WRITE;
@@ -245,7 +227,7 @@ void TransferWorkLoop::submitDisk(Entry& entry) {
     }
 }
 
-void TransferWorkLoop::recordDiskResult(Entry& entry, BlockIOStatus status) noexcept {
+void RtpTransferBackend::recordDiskResult(Entry& entry, BlockIOStatus status) noexcept {
     assert(entry.result.ok());
     // Only called after a zero-I/O rejection or the final DiskIOExecutor callback,
     // which joins every accepted worker even on partial failure or exception.

@@ -33,7 +33,7 @@ BlockTransferDispatcher::BlockTransferDispatcher(std::shared_ptr<PerRankBlockTra
             multi_rank_engine ? multi_rank_engine->participantAddresses() : std::vector<std::string>{},
             [this] {
                 if (per_rank_engine_)
-                    per_rank_engine_->cancelPendingStagingTransfers();
+                    per_rank_engine_->cancelPendingTransfers();
             },
             [this] {
                 if (per_rank_engine_)

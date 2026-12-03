@@ -34,6 +34,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferDispatcher.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/CrcCopyExecutor.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferWorkLoop.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/integration/rtp_llm/RtpTransferBackend.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/test/PerRankBlockTransferEngineTestUtils.h"
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
@@ -150,6 +151,54 @@ public:
     size_t                  writes{0}, reads{0}, fail_write{0};
     std::thread::id         worker;
     std::vector<uint8_t>    data;
+};
+
+RtpTransferBackend& rtpBackend(TransferWorkLoop& loop) {
+    return dynamic_cast<RtpTransferBackend&>(*loop.backend_);
+}
+
+// White-box stage tests advance a real core owner manually until they need
+// its thread. Production and test owners use the same admission and receipts.
+class ManualRtpOwner: public TransferWorkLoop {
+public:
+    ManualRtpOwner(std::vector<GroupSetPtr>                       groups,
+                   std::unique_ptr<CrcCopyExecutor>               crc,
+                   DiskIOExecutor*                                disk,
+                   TransferOperation                              op,
+                   size_t                                         limit,
+                   size_t                                         capacity,
+                   std::shared_ptr<HostStagingBlockPool>          staging,
+                   std::shared_ptr<BlockTreeCacheMetricsReporter> observer = {},
+                   int64_t                                        rank     = 0,
+                   size_t                                         index    = 0,
+                   std::shared_ptr<HostStagingBlockPool>          swa      = {}):
+        TransferWorkLoop(
+            op,
+            limit,
+            capacity,
+            observer,
+            rank,
+            index,
+            std::make_unique<RtpTransferBackend>(
+                std::move(groups), std::move(crc), disk, op, std::move(staging), observer, rank, std::move(swa))) {}
+
+    void stageIncoming() {
+        while (!incoming_.empty()) {
+            auto  it    = incoming_.begin();
+            auto& entry = **it;
+            entries_.splice(entries_.end(), incoming_, it);
+            entry.position = it;
+            submit(entry);
+        }
+        // The test explicitly chooses which physical entry to advance.
+        auto& ready = rtpBackend(*this).ready_;
+        while (ready.pop()) {}
+    }
+
+    void start() {
+        wake();
+        TransferWorkLoop::start();
+    }
 };
 
 DiskIOExecutorConfig diskExecutorOptions() {
@@ -650,11 +699,11 @@ TEST(TransferWorkLoopLifecycleDeathTest, IdleLoadAndEvictOwnersRemainCancellable
                 std::signal(SIGALRM, SIG_DFL);
                 alarm(5);
                 for (size_t iteration = 0; iteration < 4; ++iteration) {
-                    TransferWorkLoop owner({}, nullptr, nullptr, operation, 1, 1, {});
+                    ManualRtpOwner owner({}, nullptr, nullptr, operation, 1, 1, {});
                     owner.start();
                     // Test-only quiet time lets the empty owner enter its idle wait.
                     std::this_thread::sleep_for(20ms);
-                    owner.cancelPendingStagingTransfers();
+                    owner.cancelPending();
                     owner.shutdown();
                     owner.shutdown();
                 }
@@ -669,10 +718,10 @@ TEST(TransferWorkLoopLifecycleDeathTest, IdleLoadAndEvictOwnersRemainCancellable
 TEST_F(TransferWorkLoopDeathTest, EntryBadAllocIsFatal) {
     EXPECT_EXIT(
         {
-            TransferWorkLoop owner({group}, nullptr, direct_disk_executor.get(), TransferOperation::EVICT, 1, 8, {});
-            TransferWorkLoop::Entry entry(writes(), {});
+            ManualRtpOwner owner({group}, nullptr, direct_disk_executor.get(), TransferOperation::EVICT, 1, 8, {});
+            RtpTransferBackend::Entry entry(writes(), {});
             prepareOomDeathTest("exercising Entry OOM boundary");
-            owner.withEntry(entry, [] { throw std::bad_alloc(); });
+            rtpBackend(owner).withEntry(entry, [] { throw std::bad_alloc(); });
             _exit(0);
         },
         ::testing::KilledBySignal(SIGABRT),
@@ -682,7 +731,7 @@ TEST_F(TransferWorkLoopDeathTest, EntryBadAllocIsFatal) {
 TEST_F(TransferWorkLoopDeathTest, BeforeCompleteCallbackBadAllocIsFatal) {
     EXPECT_EXIT(
         {
-            TransferWorkLoop owner({group}, nullptr, direct_disk_executor.get(), TransferOperation::EVICT, 1, 8, {});
+            ManualRtpOwner owner({group}, nullptr, direct_disk_executor.get(), TransferOperation::EVICT, 1, 8, {});
             owner.start();
             prepareOomDeathTest("exercising before_complete OOM boundary");
             auto context = owner.execute(writes(), [](const TransferResult&) { throw std::bad_alloc(); });
@@ -696,7 +745,7 @@ TEST_F(TransferWorkLoopDeathTest, BeforeCompleteCallbackBadAllocIsFatal) {
 }
 
 TEST_F(TransferWorkLoopTest, OrdinaryEntryExceptionCompletesOnlyThatTask) {
-    TransferWorkLoop     owner({group}, nullptr, direct_disk_executor.get(), TransferOperation::EVICT, 1, 8, {});
+    ManualRtpOwner       owner({group}, nullptr, direct_disk_executor.get(), TransferOperation::EVICT, 1, 8, {});
     BlockTreeReclaimer registry;
     auto                 task  = writes();
     const auto           trace = std::to_string(task.traceId());
@@ -704,11 +753,11 @@ TEST_F(TransferWorkLoopTest, OrdinaryEntryExceptionCompletesOnlyThatTask) {
     task.setCompletionProof(
         std::make_shared<TransferBufferSafety>([&registry, trace] { registry.ioFinishedOnWorkerWithTraceID(trace); }));
     auto context = owner.execute(std::move(task));
-    owner.entries_.splice(owner.entries_.end(), owner.incoming_);
-    auto& entry    = **owner.entries_.begin();
-    entry.position = owner.entries_.begin();
-    ASSERT_TRUE(owner.plan(entry));
-    owner.withEntry(entry, [] { throw std::runtime_error("batch preparation failed"); });
+    owner.stageIncoming();
+    auto& entry    = **rtpBackend(owner).entries_.begin();
+    entry.position = rtpBackend(owner).entries_.begin();
+    ASSERT_TRUE(rtpBackend(owner).plan(entry));
+    rtpBackend(owner).withEntry(entry, [] { throw std::runtime_error("batch preparation failed"); });
     EXPECT_TRUE(context->done());
     EXPECT_FALSE(context->success());
     EXPECT_TRUE(context->result().buffer_safe);
@@ -725,7 +774,7 @@ TEST_F(TransferWorkLoopTest, SuppliedBatchLimitStaysFixedWhileStagingIsLeased) {
         SCOPED_TRACE(limits.blocks);
         auto pool =
             limits.blocks ? std::make_shared<HostStagingBlockPool>(limits.blocks, disk->strideBytes()) : nullptr;
-        TransferWorkLoop owner(
+        ManualRtpOwner owner(
             {group}, nullptr, direct_disk_executor.get(), TransferOperation::LOAD, limits.expected, 8, pool);
         EXPECT_EQ(owner.batchLimit(), limits.expected);
         // A fully occupied pool does not change the cached admission geometry.
@@ -779,31 +828,31 @@ TEST_F(TransferWorkLoopTest, PureDiskResultsAndCallbacksBelongToOwner) {
 }
 
 TEST_F(TransferWorkLoopTest, DiskResultPublicationWaitsForNotificationMutex) {
-    TransferWorkLoop        owner({group}, nullptr, direct_disk_executor.get(), TransferOperation::EVICT, 2, 8, {});
-    TransferWorkLoop::Entry entry(writes(2), {});
-    entry.step = TransferWorkLoop::Step::DISK_WRITE;
+    ManualRtpOwner            owner({group}, nullptr, direct_disk_executor.get(), TransferOperation::EVICT, 2, 8, {});
+    RtpTransferBackend::Entry entry(writes(2), {});
+    entry.step = RtpTransferBackend::Step::DISK_WRITE;
     std::promise<void> started;
     auto               started_future = started.get_future();
     std::future<void>  callback;
     {
-        std::unique_lock<std::mutex> lock(owner.mutex_);
+        std::unique_lock<std::mutex> lock(rtpBackend(owner).mutex_);
         callback = std::async(std::launch::async, [&] {
             started.set_value();
-            owner.publishDisk(entry, BlockIOStatus::IO_ERROR);
+            rtpBackend(owner).publishDisk(entry, BlockIOStatus::IO_ERROR);
         });
         ASSERT_EQ(started_future.wait_for(5s), std::future_status::ready);
         EXPECT_EQ(callback.wait_for(20ms), std::future_status::timeout);
-        EXPECT_TRUE(owner.io_completed_.empty());
+        EXPECT_TRUE(rtpBackend(owner).io_completed_.empty());
     }
     ASSERT_EQ(callback.wait_for(5s), std::future_status::ready);
     callback.get();
-    EXPECT_EQ(owner.io_completed_.head, &entry);
+    EXPECT_EQ(rtpBackend(owner).io_completed_.head, &entry);
     EXPECT_EQ(entry.result.status.code(), ErrorCode::EXECUTION_EXCEPTION);
     EXPECT_TRUE(entry.result.status.ToString().empty());  // The owner adds the error text.
     EXPECT_EQ(entry.result.copy_error, CacheCopyError::IO_FAILED);
     EXPECT_EQ(entry.result.block_errors, std::vector<CacheCopyError>(2, CacheCopyError::IO_FAILED));
-    EXPECT_FALSE(owner.io_completed_.empty());
-    EXPECT_EQ(owner.io_completed_.pop(), &entry);
+    EXPECT_FALSE(rtpBackend(owner).io_completed_.empty());
+    EXPECT_EQ(rtpBackend(owner).io_completed_.pop(), &entry);
 }
 
 TEST_F(TransferWorkLoopTest, HostToDiskEvictionRunsOnEvictOwner) {
@@ -824,34 +873,34 @@ TEST_F(TransferWorkLoopTest, HostToDiskEvictionRunsOnEvictOwner) {
 }
 
 TEST_F(TransferWorkLoopTest, DiskQueuePreservesCompletionsPublishedDuringConsumption) {
-    TransferWorkLoop owner({group}, nullptr, direct_disk_executor.get(), TransferOperation::EVICT, 2, 8, {});
+    ManualRtpOwner   owner({group}, nullptr, direct_disk_executor.get(), TransferOperation::EVICT, 2, 8, {});
     auto             first     = owner.execute(writes());
     auto             second    = owner.execute(writes());
     size_t           callbacks = 0;
     // Drive submission directly so the second completion can be published while
     // the owner is consuming the first result, after its Disk queue has been taken.
-    owner.entries_.splice(owner.entries_.end(), owner.incoming_);
-    for (auto position = owner.entries_.begin(); position != owner.entries_.end(); ++position) {
+    owner.stageIncoming();
+    for (auto position = rtpBackend(owner).entries_.begin(); position != rtpBackend(owner).entries_.end(); ++position) {
         auto& entry    = **position;
         entry.position = position;
-        ASSERT_TRUE(owner.plan(entry));
+        ASSERT_TRUE(rtpBackend(owner).plan(entry));
     }
-    auto* second_entry = owner.entries_.back().get();
+    auto* second_entry = rtpBackend(owner).entries_.back().get();
     first->onDone([&](TransferResult) {
         ++callbacks;
-        owner.publishDisk(*second_entry, BlockIOStatus::IO_ERROR);
+        rtpBackend(owner).publishDisk(*second_entry, BlockIOStatus::IO_ERROR);
     });
     second->onDone([&](TransferResult) { ++callbacks; });
-    owner.pollOnce();
+    rtpBackend(owner).pollOnce();
     EXPECT_FALSE(first->done());
     EXPECT_FALSE(second->done());
-    owner.publishDisk(*owner.entries_.front(), BlockIOStatus::OK);
-    owner.pollOnce();
+    rtpBackend(owner).publishDisk(*rtpBackend(owner).entries_.front(), BlockIOStatus::OK);
+    rtpBackend(owner).pollOnce();
     EXPECT_TRUE(first->success());
     EXPECT_FALSE(second->done());
     EXPECT_EQ(callbacks, 1u);
     EXPECT_EQ(owner.outstandingBatches(), 1u);
-    EXPECT_FALSE(owner.io_completed_.empty());
+    EXPECT_FALSE(rtpBackend(owner).io_completed_.empty());
     // The notification published during completion must survive into the next
     // turn, including when admission closes and the owner drains.
     owner.start();
@@ -861,7 +910,7 @@ TEST_F(TransferWorkLoopTest, DiskQueuePreservesCompletionsPublishedDuringConsump
     EXPECT_EQ(second->result().copy_error, CacheCopyError::IO_FAILED);
     EXPECT_EQ(second->result().status.ToString(), "disk block transfer failed");
     EXPECT_EQ(owner.outstandingBatches(), 0u);
-    EXPECT_TRUE(owner.io_completed_.empty());
+    EXPECT_TRUE(rtpBackend(owner).io_completed_.empty());
     EXPECT_EQ(callbacks, 2u);
 }
 
@@ -887,15 +936,15 @@ TEST_F(TransferWorkLoopTest, ResidentDiskBatchesFitDerivedWorkerQueues) {
                                               physicalDiskRead(0, disks[i], hosts[i]));
             return makeTransferTask(std::move(descriptors));
         };
-        TransferWorkLoop                       owner({group},
-                               nullptr,
-                               engine->disk_io_executor_.get(),
-                               write ? TransferOperation::EVICT : TransferOperation::LOAD,
-                               batch_size,
-                               q,
+        ManualRtpOwner                         owner({group},
+                             nullptr,
+                             engine->disk_io_executor_.get(),
+                             write ? TransferOperation::EVICT : TransferOperation::LOAD,
+                             batch_size,
+                             q,
                                                      {},
-                               reporter,
-                               3);
+                             reporter,
+                             3);
         bool                                   started = false;
         block_tree_cache_detail::ScopeRollback finish([&] {
             io->release();
@@ -917,15 +966,16 @@ TEST_F(TransferWorkLoopTest, ResidentDiskBatchesFitDerivedWorkerQueues) {
         EXPECT_EQ(owner.outstandingBatches(), q);
         // Use the engine's derived budget. Drive all submissions before starting
         // this owner so blocked disk workers cannot hide an undersized queue.
-        owner.entries_.splice(owner.entries_.end(), owner.incoming_);
-        for (auto position = owner.entries_.begin(); position != owner.entries_.end(); ++position) {
+        owner.stageIncoming();
+        for (auto position = rtpBackend(owner).entries_.begin(); position != rtpBackend(owner).entries_.end();
+             ++position) {
             auto& entry    = **position;
             entry.position = position;
-            ASSERT_TRUE(owner.plan(entry));
-            owner.submitDisk(entry);
+            ASSERT_TRUE(rtpBackend(owner).plan(entry));
+            rtpBackend(owner).submitDisk(entry);
         }
         ASSERT_TRUE(write ? io->waitWrites() : io->waitReads());
-        EXPECT_EQ(owner.entries_.size(), q);
+        EXPECT_EQ(rtpBackend(owner).entries_.size(), q);
         EXPECT_EQ(owner.outstandingBatches(), q);
         EXPECT_EQ(owner.execute(task(0, 1))->result().copy_error, CacheCopyError::NOT_EXECUTED);
         finish.run();
@@ -999,8 +1049,7 @@ TEST_F(TransferWorkLoopTest, ResidentBatchesIncludeInflightCallbackAndEntryClean
 TEST_F(TransferWorkLoopTest, AdmissionAndQueueTimeoutsDoNotStartIo) {
     enableMetrics();
     size_t           callbacks = 0;
-    TransferWorkLoop owner(
-        {group}, nullptr, direct_disk_executor.get(), TransferOperation::EVICT, 5, 3, {}, reporter, 3);
+    ManualRtpOwner owner({group}, nullptr, direct_disk_executor.get(), TransferOperation::EVICT, 5, 3, {}, reporter, 3);
     const auto expect_timeout = [](const std::shared_ptr<TransferAsyncContext>& context) {
         EXPECT_TRUE(context->done());
         EXPECT_TRUE(context->result().buffer_safe);
@@ -1050,7 +1099,7 @@ TEST_F(TransferWorkLoopTest, AdmissionAndQueueTimeoutsDoNotStartIo) {
 }
 
 TEST_F(TransferWorkLoopTest, StartedExpiredTaskAndDroppedContextStillFinishAfterStop) {
-    TransferWorkLoop owner({group}, nullptr, direct_disk_executor.get(), TransferOperation::EVICT, 5, 8, {});
+    ManualRtpOwner owner({group}, nullptr, direct_disk_executor.get(), TransferOperation::EVICT, 5, 8, {});
     block_tree_cache_detail::ScopeRollback finish([&] {
         if (!owner.thread_.joinable())
             owner.start();
@@ -1061,10 +1110,10 @@ TEST_F(TransferWorkLoopTest, StartedExpiredTaskAndDroppedContextStillFinishAfter
     auto context = owner.execute(writes(5));
     // Start the physical batch before expiring it. A started batch must finish
     // even when admission closes and its consumer drops the context.
-    owner.entries_.splice(owner.entries_.end(), owner.incoming_);
-    auto& entry    = **owner.entries_.begin();
-    entry.position = owner.entries_.begin();
-    owner.tryStep(entry);
+    owner.stageIncoming();
+    auto& entry    = **rtpBackend(owner).entries_.begin();
+    entry.position = rtpBackend(owner).entries_.begin();
+    rtpBackend(owner).tryStep(entry);
     ASSERT_TRUE(io->waitWrites());
     entry.task.deadline_ = TransferTask::Clock::now() - 1s;
     std::promise<TransferResult> completed;
@@ -1314,15 +1363,15 @@ TEST_F(TransferWorkLoopTest, BeforeCompleteCallbackRunsBeforeReadyAndOutsideInpu
         const auto writes_before = io->writes;
         auto       session       = AsyncProfileSession::start(100000);
         ASSERT_TRUE(session);
-        TransferWorkLoop owner({group},
-                               nullptr,
-                               direct_disk_executor.get(),
-                               TransferOperation::EVICT,
-                               2,
-                               8,
-                               {},
-                               with_reporter ? reporter : nullptr,
-                               3);
+        ManualRtpOwner owner({group},
+                             nullptr,
+                             direct_disk_executor.get(),
+                             TransferOperation::EVICT,
+                             2,
+                             8,
+                             {},
+                             with_reporter ? reporter : nullptr,
+                             3);
         owner.start();
         std::shared_ptr<TransferAsyncContext> context;
         int64_t                               before_complete_begin = 0;
@@ -1436,8 +1485,7 @@ TEST_F(TransferWorkLoopTest, StageCapturePreservesMetricSampleCounts) {
 }
 
 TEST_F(TransferWorkLoopTest, RejectedAdmissionAndTruncatedCaptureDoNotChangeCompletion) {
-    TransferWorkLoop owner(
-        {group}, nullptr, direct_disk_executor.get(), TransferOperation::EVICT, 2, 8, {}, nullptr, 3);
+    ManualRtpOwner owner({group}, nullptr, direct_disk_executor.get(), TransferOperation::EVICT, 2, 8, {}, nullptr, 3);
     owner.stopAdmission();
     auto session  = AsyncProfileSession::start(100000);
     auto rejected = owner.execute(writes());
@@ -1478,28 +1526,28 @@ TEST_F(TransferWorkLoopTest, InlineTimersDoNotAllocateSharedObserversOrRetainRep
     EXPECT_FALSE(AsyncProfileSession::enabled());
     enableMetrics();
     for (bool with_reporter : {false, true}) {
-        TransferWorkLoop owner({group},
-                               nullptr,
-                               direct_disk_executor.get(),
-                               TransferOperation::EVICT,
-                               2,
-                               8,
-                               {},
-                               with_reporter ? reporter : nullptr,
-                               3);
+        ManualRtpOwner owner({group},
+                             nullptr,
+                             direct_disk_executor.get(),
+                             TransferOperation::EVICT,
+                             2,
+                             8,
+                             {},
+                             with_reporter ? reporter : nullptr,
+                             3);
         TransferStageTimer::allocation_probe_ =
             +[](const char*) { ADD_FAILURE() << "WorkLoop allocated a shared timer"; };
         block_tree_cache_detail::ScopeRollback restore([] { TransferStageTimer::allocation_probe_ = nullptr; });
         const auto                             reporter_owners = reporter.use_count();
         auto                                   context         = owner.execute(writes());
-        owner.entries_.splice(owner.entries_.end(), owner.incoming_);
-        auto& entry    = **owner.entries_.begin();
-        entry.position = owner.entries_.begin();
-        owner.tryStep(entry);
+        owner.stageIncoming();
+        auto& entry    = **rtpBackend(owner).entries_.begin();
+        entry.position = rtpBackend(owner).entries_.begin();
+        rtpBackend(owner).tryStep(entry);
         EXPECT_EQ(bool(entry.task_timer), with_reporter);
-        EXPECT_EQ(bool(entry.queue_or_finalize_timer), with_reporter);
+        EXPECT_EQ(bool(owner.entries_.front()->queue_timer), with_reporter);
         EXPECT_EQ(bool(entry.step_timer), with_reporter);
-        EXPECT_EQ(entry.task_timer.startSteadyUs(), entry.queue_or_finalize_timer.startSteadyUs());
+        EXPECT_EQ(entry.task_timer.startSteadyUs(), owner.entries_.front()->queue_timer.startSteadyUs());
         EXPECT_EQ(entry.task_timer.startSteadyUs() >= 0, with_reporter);
         EXPECT_EQ(reporter.use_count(), reporter_owners);
         restore.run();
@@ -1641,7 +1689,7 @@ TEST_F(TransferWorkLoopCrcTest, DeadlineSkipsUnsubmittedCrcAndReleasesResources)
             std::shared_ptr<HostStagingBlockPool> pool;
             if (from_disk)
                 pool = std::make_shared<HostStagingBlockPool>(1, disk->strideBytes());
-            TransferWorkLoop owner(
+            ManualRtpOwner owner(
                 {group},
                 std::make_unique<CrcCopyExecutor>(std::vector<GroupSetPtr>{group}, CrcCopyDirection::LOAD, 1, 1),
                 direct_disk_executor.get(),
@@ -1663,41 +1711,45 @@ TEST_F(TransferWorkLoopCrcTest, DeadlineSkipsUnsubmittedCrcAndReleasesResources)
             auto       expired = owner.execute(std::move(task));
             const auto reads   = io->reads;
             // Keep A's CRC slot occupied until the owner consumes its result.
-            owner.entries_.splice(owner.entries_.end(), owner.incoming_);
-            for (auto position = owner.entries_.begin(); position != owner.entries_.end(); ++position) {
+            owner.stageIncoming();
+            for (auto position = rtpBackend(owner).entries_.begin(); position != rtpBackend(owner).entries_.end();
+                 ++position) {
                 auto& entry    = **position;
                 entry.position = position;
-                owner.tryStep(entry);
+                rtpBackend(owner).tryStep(entry);
             }
             if (from_disk) {
                 ASSERT_TRUE(io->waitReads(reads + 1));
                 std::unique_lock<std::mutex> lock(owner.mutex_);
-                ASSERT_TRUE(owner.cv_.wait_for(lock, 5s, [&] { return !owner.io_completed_.empty(); }));
-                auto completed = owner.io_completed_.take();
+                ASSERT_TRUE(owner.cv_.wait_for(lock, 5s, [&] { return owner.notified_; }));
                 lock.unlock();
+                auto&                        backend = rtpBackend(owner);
+                std::unique_lock<std::mutex> io_lock(backend.mutex_);
+                auto                         completed = backend.io_completed_.take();
+                io_lock.unlock();
                 auto* entry = completed.pop();
-                ASSERT_EQ(entry, owner.entries_.back().get());
+                ASSERT_EQ(entry, rtpBackend(owner).entries_.back().get());
                 ASSERT_TRUE(completed.empty());
                 if (!expire_while_waiting)
                     entry->task.deadline_ = TransferTask::Clock::now() - 1s;
                 // Consume only Disk completion, keeping A's CRC slot occupied.
-                owner.consumeStage(*entry);
+                rtpBackend(owner).consumeStage(*entry);
             }
             if (!from_disk || expire_while_waiting) {
                 ASSERT_FALSE(expired->done());
-                ASSERT_NE(owner.entries_.back()->waiting_on, nullptr);
+                ASSERT_NE(rtpBackend(owner).entries_.back()->waiting_on, nullptr);
                 if (expire_while_waiting) {
-                    auto& waiter          = *owner.entries_.back();
+                    auto& waiter          = *rtpBackend(owner).entries_.back();
                     waiter.task.deadline_ = TransferTask::Clock::now() - 1s;
-                    owner.wait_deadlines_.erase(*waiter.wait_deadline);
-                    waiter.wait_deadline = owner.wait_deadlines_.emplace(waiter.task.deadline(), &waiter);
-                    owner.expireResourceWaiters();
+                    rtpBackend(owner).wait_deadlines_.erase(*waiter.wait_deadline);
+                    waiter.wait_deadline = rtpBackend(owner).wait_deadlines_.emplace(waiter.task.deadline(), &waiter);
+                    rtpBackend(owner).expireResourceWaiters();
                     EXPECT_TRUE(expired->done());
                     EXPECT_FALSE(active->done());
                 } else {
                     // A completion wakes B before the next deadline sweep. Retrying must
                     // recheck its deadline even though initial planning already ran.
-                    owner.entries_.back()->task.deadline_ = TransferTask::Clock::now() - 1s;
+                    rtpBackend(owner).entries_.back()->task.deadline_ = TransferTask::Clock::now() - 1s;
                 }
             }
             finish.run();
@@ -1708,9 +1760,9 @@ TEST_F(TransferWorkLoopCrcTest, DeadlineSkipsUnsubmittedCrcAndReleasesResources)
             ASSERT_EQ(cudaMemcpy(actual.data(), buffer(targets[1]), actual.size(), cudaMemcpyDeviceToHost),
                       cudaSuccess);
             EXPECT_EQ(actual, guard);
-            EXPECT_TRUE(owner.wait_deadlines_.empty());
+            EXPECT_TRUE(rtpBackend(owner).wait_deadlines_.empty());
             if (from_disk) {
-                EXPECT_EQ(owner.staging_.pools[0]->free_id_list_.size(), 1u);
+                EXPECT_EQ(rtpBackend(owner).staging_.pools[0]->free_id_list_.size(), 1u);
             }
         }
     }
@@ -1753,7 +1805,7 @@ TEST_F(TransferWorkLoopCrcTest, ReusesTaskSpanAndTimerStorageWithStageMetrics) {
     engine->waitForIdle();
     seedDisk(0);
     for (auto* owner : {engine->evict_loops_.front().get(), engine->load_loops_.front().get()})
-        for (auto& [ordinal, slots] : owner->crc_->slots_)
+        for (auto& [ordinal, slots] : rtpBackend(*owner).crc_->slots_)
             for (auto& slot : slots)
                 slot.copy->setTestHook([&, slot_ptr = &slot](const char* point, void*, void*) {
                     if (std::strcmp(point, "metadata") == 0) {
@@ -1781,13 +1833,13 @@ TEST_F(TransferWorkLoopCrcTest, ReusesTaskSpanAndTimerStorageWithStageMetrics) {
                 *(descriptor.source_tier == Tier::DEVICE ? engine->evict_loops_.front() : engine->load_loops_.front());
             auto context = owner.execute(parent.subtask({descriptor}), [&](const TransferResult& result) {
                 EXPECT_TRUE(result.ok());
-                for (const auto& [ordinal, slots] : owner.crc_->slots_)
+                for (const auto& [ordinal, slots] : rtpBackend(owner).crc_->slots_)
                     for (const auto& slot : slots)
                         EXPECT_FALSE(slot.operation.has_value());
                 if (profiled) {
                     std::this_thread::sleep_for(2ms);
                 } else {
-                    const auto& timing = owner.entries_.front()->crc_timing;
+                    const auto& timing = rtpBackend(owner).entries_.front()->crc_timing;
                     EXPECT_GT(timing.slot_acquired_us, 0);
                     EXPECT_LE(timing.slot_acquired_us, timing.submit_return_us);
                     EXPECT_LE(timing.submit_return_us, timing.completed_us);
@@ -1875,7 +1927,7 @@ TEST_F(TransferWorkLoopCrcTest, ReusesTaskSpanAndTimerStorageWithStageMetrics) {
     EXPECT_EQ(json.find("worker_task_total"), std::string::npos);
     static_assert(std::is_trivially_copyable<CrcCopyExecutor::Timing>::value, "CRC output must remain raw POD");
     std::printf("TRANSFER_TIMING_SIZE entry=%zu operation=%zu record=%zu span=%zu timing=%zu buffer_entry=%zu\n",
-                sizeof(TransferWorkLoop::Entry),
+                sizeof(RtpTransferBackend::Entry),
                 sizeof(CrcCopyExecutor::Operation),
                 sizeof(AsyncProfileRecord),
                 sizeof(AsyncProfileSpan),
@@ -1892,7 +1944,7 @@ TEST_F(TransferWorkLoopCrcTest, DisabledStageMetricsKeepCrcTimingOffUnlessProfil
         auto session = profiled ? AsyncProfileSession::start(100000) : nullptr;
         auto context = owner.execute(evict(0), [&](const TransferResult& result) {
             EXPECT_TRUE(result.ok());
-            const auto& timing = owner.entries_.front()->crc_timing;
+            const auto& timing = rtpBackend(owner).entries_.front()->crc_timing;
             EXPECT_EQ(timing.slot_acquired_us > 0, profiled);
             EXPECT_EQ(timing.submit_return_us > 0, profiled);
             EXPECT_EQ(timing.completed_us > 0, profiled);
@@ -1986,7 +2038,7 @@ TEST_F(TransferWorkLoopCrcTest, ExpiredStagingWaiterIsSkippedWithoutBlockingTheN
                     return int(cudaSuccess);
                 });
         auto             pool = std::make_shared<HostStagingBlockPool>(1, disk->strideBytes());
-        TransferWorkLoop owner(
+        ManualRtpOwner   owner(
             {group}, std::move(crc), direct_disk_executor.get(), operation, 1, 3, std::move(pool), reporter, 3);
         block_tree_cache_detail::ScopeRollback finish([&] {
             if (!owner.thread_.joinable())
@@ -2006,25 +2058,25 @@ TEST_F(TransferWorkLoopCrcTest, ExpiredStagingWaiterIsSkippedWithoutBlockingTheN
         auto active  = owner.execute(task(0));
         auto expired = owner.execute(task(1));
         auto next    = owner.execute(task(2));
-        owner.entries_.splice(owner.entries_.end(), owner.incoming_);
-        for (auto position = owner.entries_.begin(); position != owner.entries_.end();) {
+        owner.stageIncoming();
+        for (auto position = rtpBackend(owner).entries_.begin(); position != rtpBackend(owner).entries_.end();) {
             auto current         = position++;
             (*current)->position = current;
-            owner.tryStep(**current);
+            rtpBackend(owner).tryStep(**current);
         }
         ASSERT_FALSE(active->done());
         ASSERT_FALSE(expired->done());
         ASSERT_FALSE(next->done());
-        auto  position = owner.entries_.begin();
+        auto  position = rtpBackend(owner).entries_.begin();
         auto& first    = **position++;
         auto& waiter   = **position++;
         ASSERT_EQ(first.staging.size(), 1u);
-        ASSERT_EQ(owner.staging_.waiting.head, &waiter);
-        ASSERT_EQ(owner.staging_.waiting.tail, position->get());
+        ASSERT_EQ(rtpBackend(owner).staging_.waiting.head, &waiter);
+        ASSERT_EQ(rtpBackend(owner).staging_.waiting.tail, position->get());
         // Expire the waiter while the active I/O keeps its staging lease.
         waiter.task.deadline_ = TransferTask::Clock::now() - 1s;
-        owner.wait_deadlines_.erase(*waiter.wait_deadline);
-        waiter.wait_deadline = owner.wait_deadlines_.emplace(waiter.task.deadline(), &waiter);
+        rtpBackend(owner).wait_deadlines_.erase(*waiter.wait_deadline);
+        waiter.wait_deadline = rtpBackend(owner).wait_deadlines_.emplace(waiter.task.deadline(), &waiter);
         expired->onDone([&](TransferResult result) {
             EXPECT_EQ(result.status.code(), ErrorCode::DEADLINE_EXCEEDED);
             EXPECT_EQ(result.blockError(0), CacheCopyError::NOT_EXECUTED);
@@ -2048,9 +2100,9 @@ TEST_F(TransferWorkLoopCrcTest, ExpiredStagingWaiterIsSkippedWithoutBlockingTheN
         EXPECT_EQ(io->reads, reads + (operation == TransferOperation::LOAD ? 2u : 0u));
         EXPECT_EQ(owner.outstandingBatches(), 0u);
         EXPECT_EQ(owner.entry_count_, 0u);
-        EXPECT_TRUE(owner.wait_deadlines_.empty());
-        EXPECT_TRUE(owner.staging_.waiting.empty());
-        EXPECT_EQ(owner.staging_.pools[0]->free_id_list_.size(), 1u);
+        EXPECT_TRUE(rtpBackend(owner).wait_deadlines_.empty());
+        EXPECT_TRUE(rtpBackend(owner).staging_.waiting.empty());
+        EXPECT_EQ(rtpBackend(owner).staging_.pools[0]->free_id_list_.size(), 1u);
         reporter->flushStageMetrics();
         EXPECT_EQ(seriesCount(metrics()->transfer_stage_qps_metric), 11u);
         const auto source = operation == TransferOperation::LOAD ? Tier::DISK : Tier::DEVICE;
@@ -2082,13 +2134,13 @@ TEST_F(TransferWorkLoopCrcTest, RequestStagingTimeoutPreservesCompletedBatchResu
     auto&               owner  = *engine->load_loops_.front();
     bool                expire = true;
     std::atomic<size_t> submissions{0};
-    for (auto& [ordinal, slots] : owner.crc_->slots_)
+    for (auto& [ordinal, slots] : rtpBackend(owner).crc_->slots_)
         for (auto& slot : slots)
             slot.copy->setTestHook([&](const char* point, void*, void*) {
                 if (std::strcmp(point, "metadata") == 0)
                     ++submissions;
                 if (std::strcmp(point, "query") == 0 && std::exchange(expire, false)) {
-                    for (auto& entry : owner.entries_)
+                    for (auto& entry : rtpBackend(owner).entries_)
                         entry->task.deadline_ = TransferTask::Clock::now() - 1s;
                     std::lock_guard<std::mutex> lock(owner.mutex_);
                     for (auto& entry : owner.incoming_)
@@ -2115,7 +2167,7 @@ TEST_F(TransferWorkLoopCrcTest, RequestStagingTimeoutPreservesCompletedBatchResu
     EXPECT_EQ(io->reads, 1u);
     EXPECT_EQ(io->writes, 0u);
     EXPECT_EQ(owner.entry_count_, 0u);
-    EXPECT_EQ(owner.staging_.pools[0]->free_id_list_.size(), 1u);
+    EXPECT_EQ(rtpBackend(owner).staging_.pools[0]->free_id_list_.size(), 1u);
     expectTarget(0);
 }
 
@@ -2182,7 +2234,7 @@ TEST_F(TransferWorkLoopCrcTest, BurstWithOneSlotCompletesEveryWaitingEntryExactl
     auto                                   query_released = release_query.get_future();
     bool                                   first_query    = true;
     block_tree_cache_detail::ScopeRollback unblock_query([&] { release_query.set_value(); });
-    for (auto& [ordinal, slots] : engine->evict_loops_.front()->crc_->slots_)
+    for (auto& [ordinal, slots] : rtpBackend(*engine->evict_loops_.front()).crc_->slots_)
         for (auto& slot : slots)
             slot.copy->setTestHook([&](const char* point, void*, void*) {
                 if (std::strcmp(point, "query") == 0 && std::exchange(first_query, false)) {
@@ -2214,39 +2266,39 @@ TEST_F(TransferWorkLoopCrcTest, BurstWithOneSlotCompletesEveryWaitingEntryExactl
 
 TEST_F(TransferWorkLoopCrcTest, ExpiredWokenWaiterLeavesFreeCrcSlotForNextBatch) {
     auto crc = std::make_unique<CrcCopyExecutor>(std::vector<GroupSetPtr>{group}, CrcCopyDirection::EVICT, 1, 1);
-    TransferWorkLoop owner({group}, std::move(crc), nullptr, TransferOperation::EVICT, 1, 3, {});
+    ManualRtpOwner   owner({group}, std::move(crc), nullptr, TransferOperation::EVICT, 1, 3, {});
     const auto       active  = owner.execute(evict(0));
     const auto       expired = owner.execute(evict(1));
     const auto       next    = owner.execute(evict(2));
-    owner.entries_.splice(owner.entries_.end(), owner.incoming_);
-    for (auto position = owner.entries_.begin(); position != owner.entries_.end();) {
+    owner.stageIncoming();
+    for (auto position = rtpBackend(owner).entries_.begin(); position != rtpBackend(owner).entries_.end();) {
         auto current               = position++;
         (*current)->position       = current;
         (*current)->task.deadline_ = TransferTask::Clock::now() + 1h;
-        owner.tryStep(**current);
+        rtpBackend(owner).tryStep(**current);
     }
-    auto& waiting = owner.crc_waiting_.at(device->deviceIndex());
+    auto& waiting = rtpBackend(owner).crc_waiting_.at(device->deviceIndex());
     ASSERT_NE(waiting.head, nullptr);
     ASSERT_NE(waiting.head, waiting.tail);
 
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-    owner.pollOnce();
+    rtpBackend(owner).pollOnce();
     ASSERT_TRUE(active->success());
-    auto* head = owner.ready_.pop();
+    auto* head = rtpBackend(owner).ready_.pop();
     ASSERT_NE(head, nullptr);
     head->task.deadline_ = TransferTask::Clock::now() - 1s;
-    owner.tryStep(*head);
+    rtpBackend(owner).tryStep(*head);
     ASSERT_TRUE(expired->done());
     EXPECT_EQ(expired->errorInfo().code(), ErrorCode::DEADLINE_EXCEEDED);
 
-    owner.pollOnce();
+    rtpBackend(owner).pollOnce();
     ASSERT_FALSE(next->done());
     ASSERT_TRUE(waiting.empty());
-    auto* successor = owner.ready_.pop();
+    auto* successor = rtpBackend(owner).ready_.pop();
     ASSERT_NE(successor, nullptr);
-    owner.tryStep(*successor);
+    rtpBackend(owner).tryStep(*successor);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-    owner.pollOnce();
+    rtpBackend(owner).pollOnce();
     EXPECT_TRUE(next->success());
     EXPECT_EQ(owner.outstandingBatches(), 0u);
 }
@@ -2267,8 +2319,8 @@ TEST_F(TransferWorkLoopCrcTest, ClosingWithQueuedDiskWritesDrainsBothWrites) {
     auto marker         = engine->evict_loops_.front()->execute(
         evict(2), [loop = engine->evict_loops_.front().get(), pending_writes](const TransferResult&) {
             // The before_complete callback runs on the owner before publishing the marker context.
-            for (const auto& entry : loop->entries_)
-                if (entry->step == TransferWorkLoop::Step::DISK_WRITE)
+            for (const auto& entry : rtpBackend(*loop).entries_)
+                if (entry->step == RtpTransferBackend::Step::DISK_WRITE)
                     ++*pending_writes;
         });
     ASSERT_TRUE(await(marker));
@@ -2325,7 +2377,7 @@ TEST_F(TransferWorkLoopCrcTest, CrcErrorsDoNotIssueDiskWrites) {
         enableMetrics();
         initialize();
         auto& owner = *engine->evict_loops_.front();
-        for (auto& [ordinal, slots] : owner.crc_->slots_)
+        for (auto& [ordinal, slots] : rtpBackend(owner).crc_->slots_)
             for (auto& slot : slots)
                 slot.copy->setTestHook([phase](const char* point, void*, void*) {
                     return int(std::strcmp(point, phase) == 0 ? cudaErrorInvalidValue : cudaSuccess);
@@ -2450,6 +2502,25 @@ TEST_F(TransferWorkLoopCrcTest, HostDiskBatchesPreservePaddingAndLoadBackToDevic
         checkStage(stage, 3, true, Tier::DISK, Tier::DEVICE);
 }
 
+TEST_F(TransferWorkLoopCrcTest, AmbiguousDeviceReceiptDrainsBeforeReturningPrivateStaging) {
+    auto           pool = std::make_shared<HostStagingBlockPool>(1, disk->strideBytes());
+    ManualRtpOwner owner({group}, nullptr, direct_disk_executor.get(), TransferOperation::LOAD, 1, 1, pool);
+    auto&          backend = rtpBackend(owner);
+    auto           context = owner.execute(makeTransferTask({TransferDescriptor::diskToDevice(0, 1, {1})}));
+    owner.stageIncoming();
+    auto& entry = *backend.entries_.front();
+    ASSERT_TRUE(backend.plan(entry));
+    EXPECT_FALSE(pool->tryMallocBatch(1));
+    // Inject the device-stage outcome after the disk stage has settled. The
+    // native backend must establish safety without converting the failed copy to success.
+    entry.step = RtpTransferBackend::Step::CRC_LOAD;
+    backend.fail(entry, TransferResult::executionException(false, "device receipt lacks a fence"));
+    ASSERT_TRUE(context->done());
+    EXPECT_FALSE(context->success());
+    EXPECT_TRUE(context->result().buffer_safe);
+    EXPECT_TRUE(pool->tryMallocBatch(1));
+}
+
 TEST_F(TransferWorkLoopCrcTest, DiskDeviceBatchRetainsAllStagingUntilReadCompletes) {
     initialize(8, 2, 1, 2, 4);
     for (size_t i = 0; i < 3; ++i)
@@ -2466,7 +2537,7 @@ TEST_F(TransferWorkLoopCrcTest, DiskDeviceBatchRetainsAllStagingUntilReadComplet
     auto marker  = engine->execute(makeTransferTask({TransferDescriptor::hostToDevice(0, hosts[3], {targets[3]})}));
     ASSERT_TRUE(await(marker));
     ASSERT_TRUE(marker->success());
-    auto* pool = engine->load_loops_.front()->staging_.pools[0].get();
+    auto* pool = rtpBackend(*engine->load_loops_.front()).staging_.pools[0].get();
     EXPECT_FALSE(pool->tryMallocBatch(1));
     EXPECT_FALSE(loaded->done());
     EXPECT_FALSE(waiting->done());
@@ -2543,7 +2614,7 @@ TEST_F(TransferWorkLoopCrcTest, ClosingDuringDiagnosticsWaitsForPhysicalSafetyAn
     auto                                   entered_future = entered.get_future();
     auto                                   released       = release.get_future();
     block_tree_cache_detail::ScopeRollback unblock([&] { release.set_value(); });
-    for (auto& [ordinal, slots] : engine->load_loops_.front()->crc_->slots_)
+    for (auto& [ordinal, slots] : rtpBackend(*engine->load_loops_.front()).crc_->slots_)
         for (auto& slot : slots)
             slot.copy->setTestHook([&](const char* point, void*, void*) {
                 if (std::strcmp(point, "snapshot") == 0) {
@@ -2586,7 +2657,7 @@ TEST_F(TransferWorkLoopTest, IndependentFullAndSwaDiskPoolsShareOneExecutorAcros
     EXPECT_EQ(engine->diskIOExecutor()->config().write_thread_count, diskOptions().write_thread_count);
     for (const auto& owners : {&engine->load_loops_, &engine->evict_loops_})
         for (const auto& owner : *owners)
-            EXPECT_EQ(owner->disk_io_executor_, engine->diskIOExecutor());
+            EXPECT_EQ(rtpBackend(*owner).disk_io_executor_, engine->diskIOExecutor());
     auto full_context = engine->execute(writes());
     auto swa_context  = engine->execute(makeTransferTask({TransferDescriptor::hostToDisk(1, hosts[1], swa_block)}));
     ASSERT_TRUE(await(full_context));
@@ -2610,13 +2681,13 @@ TEST_F(TransferWorkLoopCrcTest, UnifiedStagingQueueAdmitsSwaWhileFullWaiterIsBlo
         io->release();
         engine->shutdown();
     });
-    auto&                                  load_staging = engine->load_loops_.front()->staging_;
+    auto&                                  load_staging = rtpBackend(*engine->load_loops_.front()).staging_;
     const auto&                            full_pool    = load_staging.pools[0];
     const auto&                            swa_pool     = load_staging.pools[1];
     ASSERT_EQ(full_pool->capacity(), 2u);
     ASSERT_EQ(swa_pool->capacity(), 2u);
     EXPECT_NE(full_pool, swa_pool);
-    for (const auto& pool : engine->evict_loops_.front()->staging_.pools)
+    for (const auto& pool : rtpBackend(*engine->evict_loops_.front()).staging_.pools)
         EXPECT_EQ(pool, nullptr);
     ASSERT_TRUE(await(engine->execute(evict(4))));
     seedDisk(0);
@@ -2662,12 +2733,12 @@ TEST_F(TransferWorkLoopCrcTest, PrivateStagingIsolatesOwnerCapacityAndCancellati
     ASSERT_TRUE(sealed->success());
     auto& first_owner  = *engine->load_loops_[0];
     auto& second_owner = *engine->load_loops_[1];
-    ASSERT_NE(first_owner.staging_.pools[0], second_owner.staging_.pools[0]);
-    ASSERT_EQ(first_owner.staging_.pools[0]->capacity(), 1u);
-    ASSERT_EQ(second_owner.staging_.pools[0]->capacity(), 1u);
+    ASSERT_NE(rtpBackend(first_owner).staging_.pools[0], rtpBackend(second_owner).staging_.pools[0]);
+    ASSERT_EQ(rtpBackend(first_owner).staging_.pools[0]->capacity(), 1u);
+    ASSERT_EQ(rtpBackend(second_owner).staging_.pools[0]->capacity(), 1u);
     block_tree_cache_detail::ScopeRollback cleanup([&] {
         io->release();
-        engine->cancelPendingStagingTransfers();
+        engine->cancelPendingTransfers();
         engine->shutdown();
     });
     const auto                             load = [&](TransferWorkLoop& owner, size_t i) {
@@ -2683,12 +2754,12 @@ TEST_F(TransferWorkLoopCrcTest, PrivateStagingIsolatesOwnerCapacityAndCancellati
     ASSERT_TRUE(io->waitReads());
     auto waiting = load(first_owner, 1);
     ASSERT_TRUE(await(marker(first_owner)));
-    ASSERT_NE(first_owner.staging_.waiting.head, nullptr);
+    ASSERT_NE(rtpBackend(first_owner).staging_.waiting.head, nullptr);
     auto independent = load(second_owner, 2);
     ASSERT_TRUE(await(marker(second_owner)));
-    EXPECT_TRUE(second_owner.staging_.waiting.empty());
-    EXPECT_FALSE(second_owner.staging_.pools[0]->tryMallocBatch(1));
-    first_owner.cancelPendingStagingTransfers();
+    EXPECT_TRUE(rtpBackend(second_owner).staging_.waiting.empty());
+    EXPECT_FALSE(rtpBackend(second_owner).staging_.pools[0]->tryMallocBatch(1));
+    first_owner.cancelPending();
     ASSERT_TRUE(await(waiting));
     EXPECT_FALSE(waiting->success());
     EXPECT_TRUE(waiting->result().buffer_safe);
@@ -2702,15 +2773,15 @@ TEST_F(TransferWorkLoopCrcTest, PrivateStagingIsolatesOwnerCapacityAndCancellati
     expectTarget(0);
     expectTarget(2);
     EXPECT_EQ(io->reads, 2u);
-    EXPECT_TRUE(first_owner.staging_.pools[0]->tryMallocBatch(1));
-    EXPECT_TRUE(second_owner.staging_.pools[0]->tryMallocBatch(1));
+    EXPECT_TRUE(rtpBackend(first_owner).staging_.pools[0]->tryMallocBatch(1));
+    EXPECT_TRUE(rtpBackend(second_owner).staging_.pools[0]->tryMallocBatch(1));
 }
 
 TEST_F(TransferWorkLoopCrcTest, EvictFailsStagingRequestWithMissingPool) {
     auto pool = std::make_shared<HostStagingBlockPool>(1, 4096);
-    EXPECT_THROW((TransferWorkLoop({group}, nullptr, direct_disk_executor.get(), TransferOperation::EVICT, 1, 1, pool)),
+    EXPECT_THROW((ManualRtpOwner({group}, nullptr, direct_disk_executor.get(), TransferOperation::EVICT, 1, 1, pool)),
                  std::invalid_argument);
-    TransferWorkLoop owner({group}, nullptr, direct_disk_executor.get(), TransferOperation::EVICT, 1, 1, {});
+    ManualRtpOwner   owner({group}, nullptr, direct_disk_executor.get(), TransferOperation::EVICT, 1, 1, {});
     size_t           proofs = 0;
     auto             task   = makeTransferTask({TransferDescriptor::diskToDevice(0, disks[0], {targets[0]})});
     task.setCompletionProof(std::make_shared<TransferBufferSafety>([&] { ++proofs; }));
@@ -2765,8 +2836,8 @@ TEST_F(TransferWorkLoopCrcTest, DirectionPollScansAllDevicesWithIndependentSlots
 TEST_F(TransferWorkLoopCrcTest, AllRoutesUseConfiguredBatchLimit) {
     engine = std::make_shared<PerRankBlockTransferEngine>(
         std::vector<GroupSetPtr>{group}, true, 8, 8, 1, 8, nullptr, 0, 1, diskOptions());
-    ASSERT_EQ(engine->load_loops_.front()->staging_.pools[0]->capacity(), 8u);
-    EXPECT_EQ(engine->evict_loops_.front()->staging_.pools[0], nullptr);
+    ASSERT_EQ(rtpBackend(*engine->load_loops_.front()).staging_.pools[0]->capacity(), 8u);
+    EXPECT_EQ(rtpBackend(*engine->evict_loops_.front()).staging_.pools[0], nullptr);
     EXPECT_EQ(engine->load_loops_.front()->batchLimit(), 8u);
     EXPECT_EQ(engine->evict_loops_.front()->batchLimit(), 8u);
     EXPECT_EQ(engine->batchLimit(), 8u);
@@ -2816,7 +2887,7 @@ TEST_F(TransferWorkLoopCrcTest, StagingClassStridesPreserveConfiguredBatchLimit)
                      std::invalid_argument);  // SWA capacity is six, even when FULL can hold twelve.
 
         for (const auto* loops : {&bounded.load_loops_}) {
-            const auto& pool = loops->front()->staging_.pools[1];
+            const auto& pool = rtpBackend(*loops->front()).staging_.pools[1];
             ASSERT_NE(pool, nullptr);
             EXPECT_EQ(pool->capacity(), 6u);
             EXPECT_EQ(pool->stride_bytes_, 8192u);
@@ -2824,8 +2895,8 @@ TEST_F(TransferWorkLoopCrcTest, StagingClassStridesPreserveConfiguredBatchLimit)
         }
         EXPECT_EQ(bounded.batchLimit(), 6u);
         if (groups.size() == 2) {
-            EXPECT_EQ(bounded.load_loops_.front()->staging_.pools[0]->capacity(), 12u);
-            EXPECT_EQ(bounded.load_loops_.front()->staging_.pools[0]->strideBytes(), 4096u);
+            EXPECT_EQ(rtpBackend(*bounded.load_loops_.front()).staging_.pools[0]->capacity(), 12u);
+            EXPECT_EQ(rtpBackend(*bounded.load_loops_.front()).staging_.pools[0]->strideBytes(), 4096u);
         }
     }
 }
@@ -2853,7 +2924,7 @@ TEST_F(TransferWorkLoopCrcTest, SwaReferenceBudgetIsSplitAcrossPrivateLoadPools)
         size_t                     swa_blocks = 0, full_bytes = 0;
         std::set<const HostStagingBlockPool*> pools;
         for (size_t worker = 0; worker < workers; ++worker) {
-            const auto&  staging      = bounded.load_loops_[worker]->staging_;
+            const auto&  staging      = rtpBackend(*bounded.load_loops_[worker]).staging_;
             const size_t expected_swa = blocks / workers + (worker < blocks % workers ? 1 : 0);
             EXPECT_EQ(staging.pools[1]->capacity(), expected_swa);
             EXPECT_EQ(staging.pools[0]->capacity(), expected_swa / 2);
@@ -2863,7 +2934,7 @@ TEST_F(TransferWorkLoopCrcTest, SwaReferenceBudgetIsSplitAcrossPrivateLoadPools)
             full_bytes += staging.pools[0]->capacity() * 8192;
             for (const auto& pool : staging.pools)
                 EXPECT_TRUE(pools.insert(pool.get()).second);
-            for (const auto& pool : bounded.evict_loops_[worker]->staging_.pools)
+            for (const auto& pool : rtpBackend(*bounded.evict_loops_[worker]).staging_.pools)
                 EXPECT_EQ(pool, nullptr);
         }
         EXPECT_EQ(swa_blocks, blocks);
@@ -2914,26 +2985,26 @@ TEST_F(TransferWorkLoopCrcTest, LoadOwnersHavePrivateStagingAndAllOwnersKeepInde
             const auto& loop = (*loops)[worker];
             EXPECT_EQ(loop->batchLimit(), 2u);
             if (loops == &engine->load_loops_) {
-                const auto& full_pool = loop->staging_.pools[0];
-                const auto& swa_pool  = loop->staging_.pools[1];
+                const auto& full_pool = rtpBackend(*loop).staging_.pools[0];
+                const auto& swa_pool  = rtpBackend(*loop).staging_.pools[1];
                 ASSERT_NE(full_pool, nullptr);
                 ASSERT_NE(swa_pool, nullptr);
                 EXPECT_EQ(full_pool->capacity(), 8u);
                 EXPECT_EQ(full_pool->strideBytes(), 4096u);
                 EXPECT_EQ(swa_pool->capacity(), 4u);
                 EXPECT_EQ(swa_pool->strideBytes(), 8192u);
-                for (const auto& pool : loop->staging_.pools) {
+                for (const auto& pool : rtpBackend(*loop).staging_.pools) {
                     EXPECT_TRUE(pools.insert(pool.get()).second);
                     staging_bytes += pool->capacity() * pool->strideBytes();
                 }
             } else {
-                for (const auto& pool : loop->staging_.pools)
+                for (const auto& pool : rtpBackend(*loop).staging_.pools)
                     EXPECT_EQ(pool, nullptr);
             }
-            ASSERT_NE(loop->crc_, nullptr);
+            ASSERT_NE(rtpBackend(*loop).crc_, nullptr);
             const auto expected =
                 (loops == &engine->load_loops_ ? "btc_load_" : "btc_evict_") + std::to_string(worker);
-            for (auto& [device_index, slots] : loop->crc_->slots_) {
+            for (auto& [device_index, slots] : rtpBackend(*loop).crc_->slots_) {
                 EXPECT_EQ(slots.size(), 2u);
                 for (auto& slot : slots) {
                     EXPECT_TRUE(copies.insert(slot.copy.get()).second);
@@ -2958,14 +3029,15 @@ TEST_F(TransferWorkLoopCrcTest, LoadOwnersHavePrivateStagingAndAllOwnersKeepInde
     PerRankBlockTransferEngine more_owners({group, swa}, true, 8, 2, 4, 8, nullptr, 3, 2, diskOptions());
     size_t                     more_bytes = 0;
     for (const auto& loop : more_owners.load_loops_) {
-        EXPECT_EQ(loop->staging_.pools[0]->capacity(), 4u);
-        EXPECT_EQ(loop->staging_.pools[1]->capacity(), 2u);
-        for (const auto& pool : loop->staging_.pools)
+        EXPECT_EQ(rtpBackend(*loop).staging_.pools[0]->capacity(), 4u);
+        EXPECT_EQ(rtpBackend(*loop).staging_.pools[1]->capacity(), 2u);
+        for (const auto& pool : rtpBackend(*loop).staging_.pools)
             more_bytes += pool->capacity() * pool->strideBytes();
     }
     EXPECT_EQ(more_bytes, staging_bytes);
-    EXPECT_NE(more_owners.load_loops_[3]->staging_.pools[0], more_owners.load_loops_[0]->staging_.pools[0]);
-    EXPECT_EQ(more_owners.evict_loops_[3]->staging_.pools[1], nullptr);
+    EXPECT_NE(rtpBackend(*more_owners.load_loops_[3]).staging_.pools[0],
+              rtpBackend(*more_owners.load_loops_[0]).staging_.pools[0]);
+    EXPECT_EQ(rtpBackend(*more_owners.evict_loops_[3]).staging_.pools[1], nullptr);
     std::vector<std::shared_ptr<TransferAsyncContext>> contexts;
     for (size_t i = 0; i < 2; ++i)
         contexts.push_back(engine->execute(evict(i)));
@@ -3002,12 +3074,12 @@ TEST_F(TransferWorkLoopCrcTest, LargerPhysicalDiskStridePreservesConfiguredStagi
     ASSERT_TRUE(wider_disk->init());
     auto wider_group = makeTestGroupSet(0, group->topologyPtr(), {"group0"}, {device}, host, wider_disk, true);
     PerRankBlockTransferEngine minimum({wider_group}, true, 2, 2, 1, 8, nullptr, 0, 1);
-    EXPECT_EQ(minimum.load_loops_.front()->staging_.pools[0]->capacity(), 2u);
-    EXPECT_EQ(minimum.evict_loops_.front()->staging_.pools[0], nullptr);
+    EXPECT_EQ(rtpBackend(*minimum.load_loops_.front()).staging_.pools[0]->capacity(), 2u);
+    EXPECT_EQ(rtpBackend(*minimum.evict_loops_.front()).staging_.pools[0], nullptr);
     PerRankBlockTransferEngine bounded({wider_group}, true, 8, 8, 1, 8, nullptr, 0, 1);
-    EXPECT_EQ(bounded.load_loops_.front()->staging_.pools[0]->capacity(), 8u);
-    EXPECT_EQ(bounded.evict_loops_.front()->staging_.pools[0], nullptr);
-    EXPECT_EQ(bounded.load_loops_.front()->staging_.pools[0]->stride_bytes_, 8192u);
+    EXPECT_EQ(rtpBackend(*bounded.load_loops_.front()).staging_.pools[0]->capacity(), 8u);
+    EXPECT_EQ(rtpBackend(*bounded.evict_loops_.front()).staging_.pools[0], nullptr);
+    EXPECT_EQ(rtpBackend(*bounded.load_loops_.front()).staging_.pools[0]->stride_bytes_, 8192u);
 }
 
 TEST_F(TransferWorkLoopCrcTest, InitializationRejectsInvalidStaging) {
