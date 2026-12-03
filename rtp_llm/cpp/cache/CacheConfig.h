@@ -23,6 +23,23 @@ namespace rtp_llm {
 
 using PPBlockNumOverrides = std::unordered_map<std::string, uint32_t>;
 
+struct SharedKvSsmPoolGeometry {
+    size_t full_block_bytes;
+    size_t linear_block_bytes;
+    size_t extent_bytes;
+    size_t linear_reserve_extents;
+
+    size_t fullBlocksPerExtent() const {
+        return extent_bytes / full_block_bytes;
+    }
+    size_t linearBlocksPerExtent() const {
+        return extent_bytes / linear_block_bytes;
+    }
+    size_t extentCount(size_t baseline_full_blocks) const {
+        return (baseline_full_blocks + fullBlocksPerExtent() - 2) / fullBlocksPerExtent() + linear_reserve_extents;
+    }
+};
+
 // Residency (memory_placement) and budget (charge_to_paged_budget) are independent.
 inline void checkGroupResidencyBudget(const CacheGroupPolicy& policy, const std::string& tag) {
     RTP_LLM_CHECK_WITH_INFO(
@@ -48,6 +65,8 @@ public:
     bool use_typed_cache_regions                  = false;
     bool use_opaque_kv_cache_store                = false;
     bool disable_decode_first_malloc_device_reuse = false;
+    bool     use_shared_kv_ssm_pool                   = false;
+    uint32_t shared_pool_min_linear_blocks            = 0;
     /** PP stages can own a single tag from a multi-tag model. Preserve the full-model
      * transfer format so P and D use the same keys and block policy after partitioning. */
     bool model_has_multiple_cache_groups = false;
@@ -167,6 +186,8 @@ public:
         }
         return total;
     }
+
+    SharedKvSsmPoolGeometry sharedKvSsmPoolGeometry() const;
 
     size_t layerBlockStrideBytes(size_t layer_id) const {
         size_t total = 0;

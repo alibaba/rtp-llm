@@ -16,7 +16,12 @@ from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer import (
     is_qsa_rope_style,
 )
 
-from .qsa_cache_views import _block_table, _typed_2d_pool, _validate_required_blocks
+from .qsa_cache_views import (
+    _block_table,
+    _indexer_payload_dtype,
+    _typed_2d_pool,
+    _validate_required_blocks,
+)
 from .qsa_plans import IncrementalPrefillPlan, TargetVerifyPlan
 from .qsa_position_state import _TargetPositionGeometry
 
@@ -218,7 +223,7 @@ def _draft_incremental_prefill_geometry(
         self.indexer_kv_cache,
         tag=INDEXER_KV_TAG,
         storage_dtype=torch.uint8,
-        payload_dtype=torch.bfloat16,
+        payload_dtype=_indexer_payload_dtype(),
         entries=kv_entries_per_block,
         width=head_dim,
     )
@@ -538,7 +543,7 @@ def _target_verify_geometry(
         self.indexer_kv_cache,
         tag=INDEXER_KV_TAG,
         storage_dtype=torch.uint8,
-        payload_dtype=torch.bfloat16,
+        payload_dtype=_indexer_payload_dtype(),
         entries=kv_entries_per_block,
         width=head_dim,
     )

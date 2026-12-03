@@ -76,8 +76,8 @@ def _prefill_query(
     right = (second * cosine[None, :]).to(tl.bfloat16).to(tl.float32)
     right += (first * sine[None, :]).to(tl.bfloat16).to(tl.float32)
     out = output + (row * 8 + head[:, None]) * 128
-    tl.store(out + freq[None, :], left)
-    tl.store(out + 32 + freq[None, :], right)
+    tl.store(out + freq[None, :], left.to(tl.bfloat16))
+    tl.store(out + 32 + freq[None, :], right.to(tl.bfloat16))
     tl.store(out + 64 + tl.arange(0, 64)[None, :], tail)
 
 
@@ -190,6 +190,7 @@ def _prepare_fused_prefill(
     H: tl.constexpr,
     W: tl.constexpr,
     EMIT_DENSE: tl.constexpr,
+    DENSE_PADDING: tl.constexpr,
     Q_TILE: tl.constexpr,
     POSITION_FACTOR: tl.constexpr = 3,
     BASE_ROPE: tl.constexpr = False,
@@ -200,6 +201,14 @@ def _prepare_fused_prefill(
     prefix = tl.load(prefixes + request).to(tl.int32)
     groups = max_length // 4
     query_tiles = tl.cdiv(max_length, Q_TILE)
+    if DENSE_PADDING:
+        if tile == 0:
+            # Pad only dense scorer operands. The last compressed key is
+            # beyond the causal range of every real query and is never cached.
+            columns = tl.arange(0, 1024)
+            for row in tl.static_range(DENSE_PADDING):
+                tl.store(rotated_q + (length + row) * 1024 + columns, 0.0)
+            tl.store(dense + groups * 128 + tl.arange(0, 128), 0.0)
     if tile < query_tiles:
         for row_id in tl.static_range(Q_TILE):
             local_row = tile * Q_TILE + row_id
@@ -344,7 +353,7 @@ def _kv_snapshot(
     ).to(tl.int64)
     slot = block * (PAGE // 4) + group % (PAGE // 4)
     d = tl.arange(0, INDEXER_HEAD_DIM)
-    value = tl.load(pool + slot * 128 + d, mask=valid, other=0)
+    value = tl.load(pool + slot * 128 + d, mask=valid, other=0.0)
     row = request * GROUPS + group
     tl.store(slots + row, tl.where(valid, slot, -1))
     tl.store(original + row * 128 + d, value)

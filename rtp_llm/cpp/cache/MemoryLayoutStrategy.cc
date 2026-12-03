@@ -26,6 +26,44 @@ bool MemoryLayoutStrategy::init(const MemoryLayoutConfig& config,
     return true;
 }
 
+void MemoryLayoutStrategy::initShared(const MemoryLayoutConfig& config,
+                                      const torch::Tensor&      backing,
+                                      size_t                    block_stride_bytes) {
+    config_    = config;
+    data_type_ = config.dtype;
+    RTP_LLM_CHECK((!config.is_mla || !config.hasScale()) && !config.use_mla && config.block_num > 1);
+    const auto make_view = [&](size_t offset, size_t width, size_t item_bytes, torch::ScalarType dtype) {
+        RTP_LLM_CHECK(width <= block_stride_bytes && width % item_bytes == 0 && offset % item_bytes == 0
+                      && block_stride_bytes % item_bytes == 0);
+        RTP_LLM_CHECK(offset <= backing.nbytes() && width <= backing.nbytes() - offset
+                      && config.block_num - 1 <= (backing.nbytes() - offset - width) / block_stride_bytes);
+        const int64_t cols = static_cast<int64_t>(width / item_bytes);
+        return torch::from_blob(
+            static_cast<char*>(backing.data_ptr()) + offset,
+            {static_cast<int64_t>(config.block_num), cols},
+            {static_cast<int64_t>(block_stride_bytes / item_bytes), 1},
+            [owner = backing](void*) { (void)owner; },
+            backing.options().dtype(dtype));
+    };
+    layer_kv_tensors_.reserve(config.layer_num);
+    if (config.hasScale()) {
+        layer_kv_scale_tensors_.reserve(config.layer_num);
+    }
+    for (size_t layer = 0; layer < config.layer_num; ++layer) {
+        layer_kv_tensors_.push_back(make_view(config.kv_cache_offset_bytes + layer * config.kv_block_stride_bytes,
+                                              config.kv_block_stride_bytes,
+                                              getTypeSize(config.dtype),
+                                              dataTypeToTorchType(config.dtype)));
+        if (config.hasScale()) {
+            layer_kv_scale_tensors_.push_back(
+                make_view(config.kv_scale_offset_bytes + layer * config.kv_scale_stride_bytes,
+                          config.kv_scale_stride_bytes,
+                          sizeof(float),
+                          torch::kFloat32));
+        }
+    }
+}
+
 // Clear tensor function
 void MemoryLayoutStrategy::clearKVTensor(torch::Tensor& kv_cache_tensor) {
     kv_cache_tensor.fill_(0);

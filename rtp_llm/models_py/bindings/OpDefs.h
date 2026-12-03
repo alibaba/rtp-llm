@@ -32,6 +32,7 @@ struct LayerKVCache {
     int           seq_size_per_block = 0;
     int           layer_id           = -1;
     std::string   tag                = "default";
+    bool          shared_backing     = false;
 
     LayerKVCache() = default;
 
@@ -152,6 +153,7 @@ private:
 
         LayerKVCache result(
             buffers.kv_addr, static_cast<int>(group.seqSizePerBlock()), layer_id, group.tag, buffers.kv_scale_addr);
+        result.shared_backing = buffers.shared_backing;
 
         const auto spec_type = group.spec->type;
         if (group.policy.group_type != rtp_llm::CacheGroupType::FULL
@@ -178,8 +180,16 @@ private:
                                     local_kv_heads,
                                     physical_seq_size);
             const int64_t head_dim = k_block_elems / (local_kv_heads * physical_seq_size);
-            RTP_LLM_CHECK_WITH_INFO(
-                buffers.kv_addr.is_contiguous(), "MHA KV cache base for tag=%s must be contiguous", group.tag.c_str());
+            const auto    supported_layout = [&](const torch::Tensor& tensor) {
+                // The shared allocator pads between physical pages. With one
+                // kernel page per block, the HND view only splits the inner dimension.
+                return tensor.is_contiguous()
+                       || (buffers.shared_backing && blocks_per_physical == 1 && tensor.dim() == 2
+                           && tensor.stride(1) == 1 && tensor.stride(0) >= tensor.size(1));
+            };
+            RTP_LLM_CHECK_WITH_INFO(supported_layout(buffers.kv_addr),
+                                    "MHA KV cache base for tag=%s has unsupported strides",
+                                    group.tag.c_str());
             const int64_t expected_numel = kernel_block_num * 2 * local_kv_heads * kernel_seq_size * head_dim;
             RTP_LLM_CHECK_WITH_INFO(buffers.kv_addr.numel() == expected_numel,
                                     "MHA KV cache elements=%ld expected=%ld for layer=%d tag=%s",
@@ -190,7 +200,7 @@ private:
             result.kv_cache_base =
                 buffers.kv_addr.view({kernel_block_num, 2, local_kv_heads, kernel_seq_size, head_dim});
             if (buffers.kv_scale_addr.defined()) {
-                RTP_LLM_CHECK_WITH_INFO(buffers.kv_scale_addr.is_contiguous() && buffers.kv_scale_addr.dim() > 0
+                RTP_LLM_CHECK_WITH_INFO(supported_layout(buffers.kv_scale_addr) && buffers.kv_scale_addr.dim() > 0
                                             && buffers.kv_scale_addr.size(0) == physical_block_num
                                             && buffers.kv_scale_addr.numel() % kernel_block_num == 0,
                                         "MHA scale tensor cannot be expanded for layer=%d tag=%s",

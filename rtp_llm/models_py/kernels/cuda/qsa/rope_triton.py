@@ -101,12 +101,13 @@ def try_build_text_rope(positions, config, style, *, dtype, device, inv_freq=Non
 
 
 @triton.jit
-def _partial_rope(X, COS, SIN, OUT, HEADS: tl.constexpr):
+def _partial_rope(X, COS, SIN, OUT, HEADS: tl.constexpr, ROW_STRIDE: tl.constexpr):
     row = tl.program_id(0)
     column = tl.arange(0, 128)
     paired = tl.where(column < 32, column + 32, column - 32)
-    value = tl.load(X + row * 128 + column)
-    other = tl.load(X + row * 128 + paired, column < 64, other=0)
+    offset = row // HEADS * ROW_STRIDE + row % HEADS * 128
+    value = tl.load(X + offset + column)
+    other = tl.load(X + offset + paired, column < 64, other=0)
     cosine = tl.load(COS + row // HEADS * 64 + column, column < 64, other=0)
     sine = tl.load(SIN + row // HEADS * 64 + column, column < 64, other=0)
     rotated = tl.where(column < 32, -other.to(tl.float32), other.to(tl.float32))
@@ -118,11 +119,16 @@ def _partial_rope(X, COS, SIN, OUT, HEADS: tl.constexpr):
     tl.store(OUT + row * 128 + column, tl.where(column < 64, output, value))
 
 
-def try_apply_partial_rope(x, cos, sin):
+def try_apply_partial_rope(x, cos, sin, *, output_dtype=None):
+    fp8 = output_dtype == torch.float8_e4m3fn
     if not (
         x.is_cuda
         and torch.version.hip is None
-        and torch.cuda.get_device_capability(x.device) == (12, 0)
+        and (
+            torch.cuda.get_device_capability(x.device) >= (8, 9)
+            if fp8
+            else torch.cuda.get_device_capability(x.device) == (12, 0)
+        )
         and x.ndim in (3, 4)
         and x.shape[-1] == 128
         and x.numel() > 0
@@ -130,14 +136,27 @@ def try_apply_partial_rope(x, cos, sin):
         and sin.shape == cos.shape
         and x.dtype == cos.dtype == sin.dtype == torch.bfloat16
         and x.device == cos.device == sin.device
-        and x.is_contiguous()
+        and (
+            x.stride(-1) == 1
+            and x.stride(-2) == 128
+            and (x.ndim == 3 or x.stride(0) == x.shape[1] * x.stride(1))
+            if fp8
+            else x.is_contiguous()
+        )
         and cos.is_contiguous()
         and sin.is_contiguous()
         and not any(t.requires_grad for t in (x, cos, sin))
     ):
         return None
-    out = torch.empty_like(x)
+    out = torch.empty(x.shape, device=x.device, dtype=output_dtype or x.dtype)
     _partial_rope[(x.numel() // 128,)](
-        x, cos, sin, out, HEADS=x.shape[-2], num_warps=4, enable_fp_fusion=False
+        x,
+        cos,
+        sin,
+        out,
+        HEADS=x.shape[-2],
+        ROW_STRIDE=x.stride(-3),
+        num_warps=4,
+        enable_fp_fusion=False,
     )
     return out

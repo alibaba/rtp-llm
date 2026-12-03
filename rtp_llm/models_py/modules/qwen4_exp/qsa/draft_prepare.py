@@ -24,7 +24,9 @@ def _supported_heads(q):
     )
 
 
-def try_prepare(q, positions, sources, visible, frequency, *, rope_config):
+def try_prepare(
+    q, positions, sources, visible, frequency, *, rope_config, output_dtype=None
+):
     from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer import is_qsa_rope_style
 
     scale = float(getattr(rope_config, "scale", 1.0))
@@ -60,10 +62,16 @@ def try_prepare(q, positions, sources, visible, frequency, *, rope_config):
     ):
         return None
     heads = q.shape[1]
-    padded = torch.empty((*visible.shape, heads, 128), dtype=q.dtype, device=q.device)
+    padded = torch.empty(
+        (*visible.shape, heads, 128), dtype=output_dtype or q.dtype, device=q.device
+    )
     cosine = torch.empty((q.shape[0], 64), dtype=q.dtype, device=q.device)
     sine = torch.empty_like(cosine)
-    weights = torch.empty((q.shape[0], heads), dtype=torch.float32, device=q.device)
+    weights = (
+        None
+        if output_dtype == torch.float8_e4m3fn
+        else torch.empty((q.shape[0], heads), dtype=torch.float32, device=q.device)
+    )
     lengths = torch.empty_like(visible)
     _prepare_draft_qsa[(q.shape[0], heads)](
         q,
@@ -97,6 +105,7 @@ def try_prepare_metadata(
     q_gamma=None,
     norm_eps=1e-6,
     score_lengths=None,
+    output_dtype=None,
 ):
     """Prepare fixed four-lane queries directly from owner-validated metadata.
 
@@ -161,10 +170,16 @@ def try_prepare_metadata(
     ):
         return None
     batch, rows, heads = row_lengths.numel(), q.shape[0], q.shape[1]
-    padded = torch.empty((batch, 4, heads, 128), dtype=q.dtype, device=q.device)
+    padded = torch.empty(
+        (batch, 4, heads, 128), dtype=output_dtype or q.dtype, device=q.device
+    )
     cosine = torch.empty((rows, 64), dtype=q.dtype, device=q.device)
     sine = torch.empty_like(cosine)
-    weights = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
+    weights = (
+        None
+        if output_dtype == torch.float8_e4m3fn
+        else torch.empty((rows, heads), dtype=torch.float32, device=q.device)
+    )
     lengths = torch.empty((batch, 4), dtype=torch.int32, device=q.device)
     visible = torch.empty_like(lengths)
     _prepare_draft_qsa[(rows, heads)](

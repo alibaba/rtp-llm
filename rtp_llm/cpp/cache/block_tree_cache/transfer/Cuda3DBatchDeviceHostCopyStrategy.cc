@@ -57,7 +57,8 @@ Cuda3DBatchDeviceHostCopyStrategy::initializeCopy3DTemplates(const GroupSet& gro
         const auto& pool       = pools[member];
         const auto& group_base = group.group(tags[member]);
         const auto  layer_ids  = group.topologyPtr()->layerIdsForGroup(tags[member]);
-        if (!pool->getBaseAddress() || pool->deviceIndex() < 0 || group_base.kvScaleStrideBytes() != 0) {
+        if (!pool->getBaseAddress() || pool->deviceIndex() < 0 || group_base.kvScaleStrideBytes() != 0
+            || pool->sharedExtents()) {
             return {};
         }
         if (device_index < 0) {

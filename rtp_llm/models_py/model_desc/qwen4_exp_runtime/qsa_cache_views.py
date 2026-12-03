@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import torch
 
-from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import INDEXER_ROPE_POS_TAG
+from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import (
+    INDEXER_ROPE_POS_TAG,
+    fp8_indexer_enabled,
+)
 from rtp_llm.models_py.modules.qwen4_exp.qsa.validation import DeviceChecks
 from rtp_llm.models_py.utils.cache_payload_view import (
     CachePayloadGeometry,
@@ -32,6 +35,10 @@ def _validate_state_pairs(table, pairs, pool_blocks, label, checks=None):
     )
     if own_checks:
         checks.verify()
+
+
+def _indexer_payload_dtype() -> torch.dtype:
+    return torch.float8_e4m3fn if fp8_indexer_enabled() else torch.bfloat16
 
 
 def _typed_2d_pool(

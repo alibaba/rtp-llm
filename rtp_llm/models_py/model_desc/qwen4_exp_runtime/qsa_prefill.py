@@ -12,6 +12,10 @@ from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import (
     INDEXER_KV_TAG,
     INDEXER_STATE_TAG,
 )
+from rtp_llm.models_py.modules.qwen4_exp.qsa.flashinfer_indexer import (
+    log_fp8_indexer_execution,
+    try_flashinfer_paged_scores,
+)
 from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer import (
     _MAX_SCORE_WORKSPACE_BYTES,
     apply_partial_rope,
@@ -22,6 +26,7 @@ from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer import (
 
 from .qsa_cache_views import (
     _block_table,
+    _indexer_payload_dtype,
     _indexer_position_pool_and_table,
     _same_tensor_metadata,
     _typed_2d_pool,
@@ -109,6 +114,7 @@ def try_fused_prefill_selection(self, q, raw_keys, indexer, rope_config):
     # compact candidate buffer with the existing paged scorer budget.
     if (
         not emit_dense
+        and _indexer_payload_dtype() == torch.bfloat16
         and 4 * sum(n * k for n, k in zip(lengths, compressed))
         > _MAX_SCORE_WORKSPACE_BYTES
     ):
@@ -132,7 +138,7 @@ def try_fused_prefill_selection(self, q, raw_keys, indexer, rope_config):
         self.indexer_kv_cache,
         tag=INDEXER_KV_TAG,
         storage_dtype=torch.uint8,
-        payload_dtype=torch.bfloat16,
+        payload_dtype=_indexer_payload_dtype(),
         entries=32,
         width=128,
     )
@@ -182,6 +188,7 @@ def try_fused_prefill_selection(self, q, raw_keys, indexer, rope_config):
         return None
 
     from rtp_llm.models_py.modules.qwen4_exp.qsa.flashinfer_indexer import (
+        flashinfer_fp8_padded_tokens,
         select_flashinfer_prefix_blocks,
         try_flashinfer_prefill_selection,
     )
@@ -193,6 +200,11 @@ def try_fused_prefill_selection(self, q, raw_keys, indexer, rope_config):
     if checks is not None and not checks.verified:
         checks.verify()
     self.mark_side_cache_written()
+    dense_tokens = (
+        flashinfer_fp8_padded_tokens(q.shape[0], q.shape[1])
+        if emit_dense and kv_pool.dtype == torch.float8_e4m3fn
+        else q.shape[0]
+    )
     prepared = try_prepare_fused_prefill(
         q,
         raw_keys,
@@ -212,6 +224,7 @@ def try_fused_prefill_selection(self, q, raw_keys, indexer, rope_config):
         norm_eps=indexer.norm_eps,
         rope_config=rope_config,
         emit_dense=emit_dense,
+        dense_tokens=dense_tokens,
     )
     if prepared is None:
         self.finalize_side_cache()
@@ -219,10 +232,19 @@ def try_fused_prefill_selection(self, q, raw_keys, indexer, rope_config):
     self.take_prewrite_checks()
     rotated, dense_keys, visible_lengths, compressed_lengths = prepared
     if emit_dense:
-        selected = try_flashinfer_prefill_selection(rotated.unsqueeze(0), dense_keys)
+        selected = try_flashinfer_prefill_selection(
+            rotated.unsqueeze(0), dense_keys, real_tokens=q.shape[0]
+        )
         if selected is None:
-            raise RuntimeError("fused QSA prefill requires the FlashInfer BF16 scorer")
+            raise RuntimeError(
+                "fused QSA prefill requires a compatible FlashInfer scorer"
+            )
         return selected.squeeze(0)
+
+    if kv_pool.dtype == torch.float8_e4m3fn:
+        return _select_fp8_prefill_pages(
+            rotated, kv_pool, kv_table, visible_lengths, lengths, compressed
+        )
 
     from rtp_llm.models_py.kernels.cuda.qsa.qsa_topk_triton import expand_qsa_block_ids
 
@@ -237,6 +259,55 @@ def try_fused_prefill_selection(self, q, raw_keys, indexer, rope_config):
         max(compressed),
     )
     return expand_qsa_block_ids(block_ids, visible_lengths)
+
+
+def _select_fp8_prefill_pages(q, pool, table, visible_lengths, lengths, compressed):
+    """Score the live E4M3 pages in bounded windows without gathering keys."""
+    from rtp_llm.models_py.kernels.cuda.qsa.indexer_paged_score import (
+        qsa_paged_indexer_score,
+    )
+
+    output = torch.empty((q.shape[0], 2051), dtype=torch.int32, device=q.device)
+    offset = 0
+    for request, (length, columns) in enumerate(zip(lengths, compressed)):
+        # FROST reads scores using vector loads along the row stride.
+        columns = (columns + 7) // 8 * 8
+        chunk = max(1, _MAX_SCORE_WORKSPACE_BYTES // max(1, columns * 4))
+        for start in range(offset, offset + length, chunk):
+            end = min(start + chunk, offset + length)
+            visible = visible_lengths[start:end]
+            counts = torch.empty_like(visible)
+            scores = qsa_paged_indexer_score(
+                q[None, start:end],
+                None,
+                pool.flatten(0, 1),
+                table[request : request + 1],
+                visible.unsqueeze(0),
+                block_size=pool.shape[1],
+                max_ctx_len=columns,
+                validate_block_table=False,
+                token_lengths=True,
+                counts_out=counts,
+            )
+            rows = output[start:end]
+            if try_flashinfer_paged_scores(scores, counts, visible, rows):
+                log_fp8_indexer_execution(
+                    "prefix_prefill", "triton_e4m3_flashinfer_topk"
+                )
+            else:
+                rows.copy_(
+                    select_qsa_paged_tokens(
+                        scores,
+                        visible,
+                        compress_ratio=4,
+                        token_budget=2048,
+                        validate_lengths=False,
+                        scores_are_masked=True,
+                    )
+                )
+                log_fp8_indexer_execution("prefix_prefill", "triton_e4m3")
+        offset += length
+    return output
 
 
 def write_prefill_indexer_cache(
@@ -286,7 +357,7 @@ def write_prefill_indexer_cache(
         self.indexer_kv_cache,
         tag=INDEXER_KV_TAG,
         storage_dtype=torch.uint8,
-        payload_dtype=torch.bfloat16,
+        payload_dtype=_indexer_payload_dtype(),
         entries=kv_tokens_per_block // ratio,
         width=head_dim,
     )
@@ -560,7 +631,7 @@ def select_draft_graph_tokens(
         self.indexer_kv_cache,
         tag=INDEXER_KV_TAG,
         storage_dtype=torch.uint8,
-        payload_dtype=torch.bfloat16,
+        payload_dtype=_indexer_payload_dtype(),
         entries=32,
         width=128,
     )
@@ -593,6 +664,8 @@ def select_draft_graph_tokens(
 
     get_frequency = getattr(indexer, "rope_inv_freq", None)
     frequency = get_frequency(rope_config) if callable(get_frequency) else None
+    fp8 = kv_pool.dtype == torch.float8_e4m3fn
+    score_dtype = {"output_dtype": kv_pool.dtype} if fp8 else {}
     score_lengths = recipe = None
     if (
         raw_query
@@ -602,7 +675,7 @@ def select_draft_graph_tokens(
         and callable(get_frequency)
     ):
         recipe = prepare_flashinfer_decode_selection(
-            q, kv_pool, kv_table, query_len=lanes
+            q, kv_pool, kv_table, query_len=lanes, prepared_query_dtype=kv_pool.dtype
         )
         if recipe is not None:
             score_lengths = torch.empty_like(inputs.prefix_lengths_device)
@@ -618,6 +691,7 @@ def select_draft_graph_tokens(
         q_gamma=indexer.q_norm_gamma if raw_query else None,
         norm_eps=indexer.norm_eps,
         score_lengths=score_lengths,
+        **score_dtype,
     )
     if metadata is not None:
         padded, block_cos, block_sin, weights, compressed_lengths, visible = metadata
@@ -631,7 +705,13 @@ def select_draft_graph_tokens(
             q = exact_head_rms_norm(q, indexer.q_norm_gamma, indexer.norm_eps)
         sources, inverse, valid, positions, visible = draft_graph_rows(inputs, tokens)
         prepared = try_prepare(
-            q, positions, sources, visible, frequency, rope_config=rope_config
+            q,
+            positions,
+            sources,
+            visible,
+            frequency,
+            rope_config=rope_config,
+            **score_dtype,
         )
         if prepared is not None:
             padded, block_cos, block_sin, weights, compressed_lengths = prepared
@@ -679,15 +759,20 @@ def select_draft_graph_tokens(
             visible,
             recipe=recipe,
             kv_lengths=score_lengths,
+            phase="draft_graph",
         )
     if prepared is None:
         rotated = apply_partial_rope(q, cos.unsqueeze(1), sin.unsqueeze(1))
         padded = rotated.index_select(0, sources).reshape(batch, lanes, heads, dim)
-        weights = torch.full(
-            (batch * lanes, heads),
-            1.0 / math.sqrt(dim),
-            device=q.device,
-            dtype=torch.float32,
+        weights = (
+            None
+            if fp8
+            else torch.full(
+                (batch * lanes, heads),
+                1.0 / math.sqrt(dim),
+                device=q.device,
+                dtype=torch.float32,
+            )
         )
         compressed_lengths = visible // 4
     if selected is None:
@@ -701,6 +786,8 @@ def select_draft_graph_tokens(
             max_ctx_len=int(kv_table.shape[1]) * 32,
             validate_block_table=False,
         )
+        if fp8:
+            log_fp8_indexer_execution("draft_graph", "triton_e4m3")
         from rtp_llm.models_py.kernels.cuda.qsa.cub_topk import try_cub_draft_qsa_tokens
 
         if int(indexer.token_budget) == 2048:
@@ -897,11 +984,16 @@ def _incremental_prefill_selection(
         plan.current_cos.unsqueeze(1),
         plan.current_sin.unsqueeze(1),
     )
-    score_weights = torch.full(
-        (token_count, head_num),
-        1.0 / math.sqrt(head_dim),
-        dtype=torch.float32,
-        device=q.device,
+    fp8 = plan.kv_pool.dtype == torch.float8_e4m3fn
+    score_weights = (
+        None
+        if fp8
+        else torch.full(
+            (token_count, head_num),
+            1.0 / math.sqrt(head_dim),
+            dtype=torch.float32,
+            device=q.device,
+        )
     )
     from rtp_llm.models_py.kernels.cuda.qsa.indexer_paged_score import (
         qsa_paged_indexer_score,
@@ -933,7 +1025,7 @@ def _incremental_prefill_selection(
     padded_q = rotated_q.index_select(0, row_map).reshape(
         batch_size, max_rows, head_num, head_dim
     )
-    padded_weights = score_weights.index_select(0, row_map)
+    padded_weights = None if fp8 else score_weights.index_select(0, row_map)
     compressed_lengths = plan.compressed_lengths
     block_logits = qsa_paged_indexer_score(
         padded_q,
@@ -945,6 +1037,8 @@ def _incremental_prefill_selection(
         max_ctx_len=int(plan.max_ctx_len),
         validate_block_table=False,
     )
+    if fp8:
+        log_fp8_indexer_execution("draft_prefill", "triton_e4m3")
     selected = select_qsa_paged_tokens(
         block_logits,
         plan.visible_lengths.reshape(-1).to(torch.int32),
@@ -966,7 +1060,8 @@ def _select_prefix_prefill_chunks(q, weights, plan, *, topk=None):
     columns = int(plan.max_ctx_len)
     chunk_rows = max(1, _MAX_SCORE_WORKSPACE_BYTES // max(1, columns * 4))
     # Preserve the MMA producer used by a long batch even for a short tail.
-    minimum_rows = min(16, chunk_rows) if max(plan.lengths) >= 16 else 1
+    fp8 = plan.kv_pool.dtype == torch.float8_e4m3fn
+    minimum_rows = min(16, chunk_rows) if not fp8 and max(plan.lengths) >= 16 else 1
     output = torch.empty(
         (q.shape[0], int(plan.token_budget) + int(plan.ratio) - 1),
         dtype=torch.int32,
@@ -979,7 +1074,7 @@ def _select_prefix_prefill_chunks(q, weights, plan, *, topk=None):
             end = min(start + chunk_rows, length)
             rows = end - start
             queries = q[offset + start : offset + end]
-            row_weights = weights[offset + start : offset + end]
+            row_weights = None if fp8 else weights[offset + start : offset + end]
             contexts = plan.compressed_lengths[request : request + 1, start:end]
             if rows < minimum_rows:
                 padding = minimum_rows - rows
@@ -1012,4 +1107,6 @@ def _select_prefix_prefill_chunks(q, weights, plan, *, topk=None):
             output[offset + start : offset + end].copy_(selected)
             del logits, selected
         offset += length
+    if fp8:
+        log_fp8_indexer_execution("prefix_prefill", "triton_e4m3")
     return output

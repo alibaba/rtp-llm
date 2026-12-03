@@ -20,6 +20,7 @@ only the newly generated token, and no attention input carries token history.
 They therefore get a second, tiny int64 region of their own.
 """
 
+import os
 from typing import List
 
 from rtp_llm.config.model_config import ModelConfig
@@ -42,6 +43,10 @@ PLE_NGRAM_CTX_TAG = "ple_ngram_ctx"
 INDEXER_KV_TAG = "indexer_kv"
 INDEXER_STATE_TAG = "indexer_state"
 INDEXER_ROPE_POS_TAG = "indexer_rope_positions"
+
+
+def fp8_indexer_enabled() -> bool:
+    return os.environ.get("RTP_QWEN4_FP8_INDEXER", "0") == "1"
 
 
 def _full_group_state_desc(desc: KVCacheSpecDesc) -> KVCacheSpecDesc:
@@ -126,11 +131,8 @@ def indexer_kv_desc(indexer_head_dim: int, compress_ratio: int) -> KVCacheSpecDe
 
     Mirrors DSv4's ``indexer_kv`` -- ``OPAQUE_KV`` whose entry count is
     ``kernel_block / compression_ratio``, declared ``UINT8`` so ``entry_elems`` is
-    a byte count. Qwen4's correctness-first production ABI is exactly one bf16
-    key, with no inline scale (256 B for the released 128-wide indexer head).
-    Keeping this descriptor single-format is deliberate: the paged scorer reads
-    bf16, so advertising DSv4's fp8-plus-scale layout here would silently corrupt
-    every score.
+    a byte count. The payload is a BF16 key by default or a unit-scale E4M3 key when
+    RTP_QWEN4_FP8_INDEXER is enabled. Both formats have no inline scale.
 
     This holds *pooled* keys, not raw ones: compression is a parameter-free mean
     over ``compress_ratio`` raw keys, so the pool is that many times smaller than
@@ -146,7 +148,7 @@ def indexer_kv_desc(indexer_head_dim: int, compress_ratio: int) -> KVCacheSpecDe
     desc.is_state_cache = False
     desc.dtype = DataType.TYPE_UINT8
     desc.entry_dtype = DataType.TYPE_UINT8
-    desc.entry_elems = indexer_head_dim * 2
+    desc.entry_elems = indexer_head_dim * (1 if fp8_indexer_enabled() else 2)
     desc.entry_count_mode = OpaqueBlockEntryCountMode.KERNEL_BLOCK_COMPRESSED
     desc.compression_ratio = compress_ratio
     reuse = CacheReusePolicyDesc()

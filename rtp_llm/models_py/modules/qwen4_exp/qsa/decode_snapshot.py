@@ -25,7 +25,7 @@ def try_snapshot_decode(positions, kv, kt, state, st, *, inclusive_lengths=False
         and kv.ndim == state.ndim == 3
         and kv.shape[1:] == (32, 128)
         and state.shape[1:] == (8, 128)
-        and kv.dtype == torch.bfloat16
+        and kv.dtype in (torch.bfloat16, torch.float8_e4m3fn)
         and state.dtype == torch.float32
         and kt.ndim == st.ndim == 2
         and kt.shape[0] == st.shape[0] == positions.numel()

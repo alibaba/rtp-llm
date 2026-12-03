@@ -3,9 +3,8 @@
 The DSv4 path uses ``CompressorFP8`` (1448 lines, weight-based: ``{ape,wkv,wgate,norm}``).
 This module is the parameter-free replacement the qwen4 checkpoint ships: raw keys are
 averaged in fp32 over each ``compress_ratio``-sized block, then normed, partial-roped,
-cast to bf16, and written to the ``indexer_kv`` pool as a 256-byte entry for the
-released 128-wide indexer head. This is the same format consumed by
-``qsa_paged_indexer_score``; there is no inline scale in the production ABI.
+rounded to BF16, and written to the ``indexer_kv`` pool. Each entry is a BF16
+row by default or its unit-scale E4M3 encoding in FP8 indexer mode.
 
 The ``indexer_state`` pool retains the raw keys of the incomplete block so the next
 block's mean can be computed (the checkpoint does not keep a running sum; we keep fp32
@@ -43,6 +42,24 @@ class IndexerCacheUndo:
     padded_slots: bool = False
 
 
+def capture_indexer_rows(pool: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
+    """Snapshot cache rows without requiring FP8 indexed-copy support."""
+    rows = pool.flatten(0, 1)
+    if pool.dtype == torch.float8_e4m3fn:
+        return rows.view(torch.uint8).index_select(0, slots).view(pool.dtype)
+    return rows.index_select(0, slots).clone()
+
+
+def _write_cache_rows(pool, slots, values):
+    rows = pool.flatten(0, 1)
+    if pool.dtype == torch.float8_e4m3fn:
+        rows.view(torch.uint8).index_copy_(
+            0, slots, values.to(pool.dtype).view(torch.uint8)
+        )
+    else:
+        rows.index_copy_(0, slots, values)
+
+
 def _capture_pool_slots(
     pool: torch.Tensor, destinations: list[tuple[int, int, torch.Tensor]]
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -56,7 +73,7 @@ def _capture_pool_slots(
         )
     )
     slots = torch.tensor(unique_slots, dtype=torch.long, device=pool.device)
-    original = pool.flatten(0, 1).index_select(0, slots).clone()
+    original = capture_indexer_rows(pool, slots)
     return slots, original
 
 
@@ -70,7 +87,7 @@ def restore_indexer_cache(undo: IndexerCacheUndo) -> None:
         restore_padded_indexer_cache(undo)
         return
     undo.state_pool.flatten(0, 1).index_copy_(0, undo.state_slots, undo.original_state)
-    undo.kv_pool.flatten(0, 1).index_copy_(0, undo.kv_slots, undo.original_kv)
+    _write_cache_rows(undo.kv_pool, undo.kv_slots, undo.original_kv)
 
 
 def _physical_block(
@@ -125,7 +142,7 @@ def _capture_tensor_slots(
     pool: torch.Tensor, slots: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     unique_slots = torch.unique(slots)
-    original = pool.flatten(0, 1).index_select(0, unique_slots).clone()
+    original = capture_indexer_rows(pool, unique_slots)
     return unique_slots, original
 
 
@@ -401,7 +418,7 @@ def _write_indexer_cache_vectorized(
 
     try:
         state_pool.flatten(0, 1).index_copy_(0, state_write_slots, state_write_values)
-        kv_pool.flatten(0, 1).index_copy_(0, kv_write_slots, kv_write_values)
+        _write_cache_rows(kv_pool, kv_write_slots, kv_write_values)
     except BaseException:
         if undo is not None:
             restore_indexer_cache(undo)
@@ -500,11 +517,11 @@ def write_indexer_cache(
     kv_entries_per_block = kv_tokens_per_block // ratio
     if (
         kv_pool.dim() != 3
-        or kv_pool.dtype != torch.bfloat16
+        or kv_pool.dtype not in (torch.bfloat16, torch.float8_e4m3fn)
         or tuple(kv_pool.shape[1:]) != (kv_entries_per_block, head_dim)
     ):
         raise ValueError(
-            "kv_pool must be bf16 [num_blocks, "
+            "kv_pool must be BF16 or E4M3 [num_blocks, "
             f"{kv_entries_per_block}, {head_dim}], got {kv_pool.shape} "
             f"{kv_pool.dtype}"
         )

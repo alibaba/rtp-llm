@@ -341,42 +341,59 @@ _QWEN4_M11_MTP_TIMELINE_ENV = {
 # One cohort of real requests per launch, first prefill then six decode steps.
 _QWEN4_M11_MTP_PD_CHECKPOINT = "/mnt/fuse/qwen4-m11-zhongwei"
 
-py_test(
-    name = "qwen4_m11_mxfp4_sm10x_timeline",
-    main = "offline_bench_test.py",
-    srcs = ["offline_bench_test.py"],
-    timeout = "eternal",
-    deps = [
-        "//rtp_llm:pyodps",
-        "//rtp_llm:testlib",
-        ":perf_test_lib",
-    ],
-    data = ["//rtp_llm:sdk"],
-    args = [
-        "--checkpoint_path", _QWEN4_M11_MTP_PD_CHECKPOINT,
-        "--tokenizer_path", _QWEN4_M11_MTP_PD_CHECKPOINT,
-        "--sp_checkpoint_path", _QWEN4_M11_MTP_PD_CHECKPOINT,
-        "--total_requests", "8",
-        "--concurrency_limit", "8",
-        "--input_len_min", "16381",
-        "--input_len_max", "16381",
-        "--output_len_min", "64",
-        "--output_len_max", "64",
-        "--drain_timeout", "180",
-        "--server_start_timeout", "3000",
-        "--use_batch_decode_scheduler", "0",
-    ] + _QWEN4_M11_MTP_TIMELINE_ENGINE_ARGS,
-    env = dict(
-        _QWEN4_M11_MTP_TIMELINE_ENV,
-        ENABLE_FP32_LM_HEAD = "0",
-        GEN_TIMELINE_TRACE_NAME = "qwen4_m11_mtp_pd",
-        GEN_TIMELINE_START_STEP = "0",
-        GEN_TIMELINE_NUM_STEPS = "7",
-        RTP_LLM_TEST_MTP_DECODE_ONLY = "1",
-    ),
-    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "8"},
-    tags = ["manual"],
-)
+[
+    py_test(
+        name = name,
+        main = "offline_bench_test.py",
+        srcs = ["offline_bench_test.py"],
+        timeout = "eternal",
+        deps = [
+            "//rtp_llm:pyodps",
+            "//rtp_llm:testlib",
+            ":perf_test_lib",
+        ],
+        data = ["//rtp_llm:sdk"],
+        args = [
+            "--checkpoint_path", _QWEN4_M11_MTP_PD_CHECKPOINT,
+            "--tokenizer_path", _QWEN4_M11_MTP_PD_CHECKPOINT,
+            "--sp_checkpoint_path", _QWEN4_M11_MTP_PD_CHECKPOINT,
+            "--total_requests", "8",
+            "--concurrency_limit", "8",
+            "--input_len_min", "16381",
+            "--input_len_max", "16381",
+            "--output_len_min", "64",
+            "--output_len_max", "64",
+            "--drain_timeout", "180",
+            "--server_start_timeout", "3000",
+            "--use_batch_decode_scheduler", "0",
+        ] + _QWEN4_M11_MTP_TIMELINE_ENGINE_ARGS + extra_args,
+        env = dict(
+            _QWEN4_M11_MTP_TIMELINE_ENV.items() + extra_env.items(),
+            ENABLE_FP32_LM_HEAD = "0",
+            GEN_TIMELINE_TRACE_NAME = trace_name,
+            GEN_TIMELINE_START_STEP = "0",
+            GEN_TIMELINE_NUM_STEPS = "7",
+            RTP_LLM_TEST_MTP_DECODE_ONLY = "1",
+        ),
+        exec_properties = {"gpu": "SM103_CU13", "gpu_count": "8"},
+        tags = ["manual"],
+    )
+    for name, trace_name, extra_args, extra_env in [
+        ("qwen4_m11_mxfp4_sm10x_timeline", "qwen4_m11_mtp_pd", [], {}),
+        (
+            "qwen4_m11_mxfp4_sm10x_fp8_shared_cache_timeline",
+            "qwen4_m11_mtp_fp8_shared_cache",
+            ["--fp8_kv_cache", "1"],
+            {
+                "QWEN4_QSA_INDEXER_CHUNK_SIZE": "16384",
+                "RTP_FP8_ATTN_EXECUTION_LOG": "1",
+                "RTP_QWEN4_NATIVE_FP8_ATTN": "1",
+                "RTP_QWEN4_FP8_INDEXER": "1",
+                "RTP_QWEN4_SHARED_KV_SSM_POOL": "1",
+            },
+        ),
+    ]
+]
 
 # V4-Flash CP=4 + EP=4 prefill profile sweep from 64k to 1M input.
 # Manual-only — drives batch_size=1 prefill requests through the perf

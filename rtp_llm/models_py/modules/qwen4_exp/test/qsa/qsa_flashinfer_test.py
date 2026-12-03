@@ -766,6 +766,18 @@ class QsaFlashInferTest(unittest.TestCase):
         torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.01)
 
     def test_qtoken_g8_paged_gate_and_live_decode_metadata(self):
+        self._check_qtoken_paged_gate_and_live_decode_metadata(torch.bfloat16, 64, 4)
+
+    def test_fp8_qtoken_paged_gate_and_live_decode_metadata(self):
+        for q_heads, kv_heads in ((64, 4), (16, 1)):
+            with self.subTest(q_heads=q_heads, kv_heads=kv_heads):
+                self._check_qtoken_paged_gate_and_live_decode_metadata(
+                    torch.float8_e4m3fn, q_heads, kv_heads
+                )
+
+    def _check_qtoken_paged_gate_and_live_decode_metadata(
+        self, cache_dtype, q_heads, kv_heads
+    ):
         from rtp_llm.models_py.modules.qwen4_exp.qsa.flashinfer_qtoken import (
             PagedQTokenG8,
         )
@@ -773,10 +785,19 @@ class QsaFlashInferTest(unittest.TestCase):
         if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
             self.skipTest("Qwen4 QToken G8 requires SM100 or SM103")
         torch.manual_seed(47)
-        pool = torch.randn((5, 262272), device="cuda", dtype=torch.bfloat16) * 0.2
+        pool = (
+            torch.randn(
+                (5, 2 * kv_heads * 128 * 256 + 128),
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            * 0.2
+        ).to(cache_dtype)
         table = torch.tensor([[1], [3]], device="cuda", dtype=torch.int32)
-        keys, values = PagedQTokenG8._cache_views(pool)
+        keys, values = PagedQTokenG8._cache_views(pool, kv_heads)
         slots = torch.arange(2051, device="cuda", dtype=torch.int32)
+        fp8 = cache_dtype == torch.float8_e4m3fn
+        tolerance = dict(rtol=0.07, atol=0.009) if fp8 else dict(rtol=0.02, atol=0.003)
         for is_prefill, lengths in ((True, [9, 3]), (False, [1, 1])):
             with self.subTest(prefill=is_prefill):
                 cu = torch.tensor([0, lengths[0], sum(lengths)], dtype=torch.int32)
@@ -799,13 +820,20 @@ class QsaFlashInferTest(unittest.TestCase):
                 )
                 query = (
                     torch.randn(
-                        (sum(lengths), 64, 256), device="cuda", dtype=pool.dtype
+                        (sum(lengths), q_heads, 256),
+                        device="cuda",
+                        dtype=torch.bfloat16,
                     )
                     * 0.2
                 )
                 gate = torch.randn_like(query)
                 backend = PagedQTokenG8(
-                    inputs, query.shape, pool, split_kv=not is_prefill
+                    inputs,
+                    query.shape,
+                    pool,
+                    split_kv=not is_prefill,
+                    q_heads=q_heads,
+                    kv_heads=kv_heads,
                 )
 
                 def run():
@@ -818,7 +846,12 @@ class QsaFlashInferTest(unittest.TestCase):
                     for page, count in zip(table.flatten().tolist(), lengths):
                         for _ in range(count):
                             end = visible[row].item()
-                            q = query[row].float().view(4, 16, 256)
+                            q = (
+                                query[row]
+                                .to(cache_dtype)
+                                .float()
+                                .view(kv_heads, -1, 256)
+                            )
                             k, v = (
                                 keys[page, :, :end].float(),
                                 values[page, :, :end].float(),
@@ -831,7 +864,10 @@ class QsaFlashInferTest(unittest.TestCase):
                     rounded = torch.stack(result).view_as(query).bfloat16()
                     return (rounded.float() * gate.float().sigmoid()).bfloat16()
 
-                torch.testing.assert_close(run(), reference(), rtol=0.02, atol=0.003)
+                output = run()
+                self.assertEqual(backend.query.dtype, cache_dtype)
+                self.assertEqual(output.dtype, torch.bfloat16)
+                torch.testing.assert_close(output, reference(), **tolerance)
                 if not is_prefill:
                     graph = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(graph):
@@ -844,11 +880,81 @@ class QsaFlashInferTest(unittest.TestCase):
                     gate.add_(0.5)
                     graph.replay()
                     torch.testing.assert_close(output, run(), rtol=0, atol=0)
-                    torch.testing.assert_close(
-                        output, reference(), rtol=0.02, atol=0.003
-                    )
+                    torch.testing.assert_close(output, reference(), **tolerance)
 
     def test_qtoken_draft_base_writer_matches_native(self):
+        self._check_qtoken_draft_base_writer_matches_native(torch.bfloat16)
+
+    def test_fp8_qtoken_draft_base_cache_bytes_match_native(self):
+        self._check_qtoken_draft_base_writer_matches_native(torch.float8_e4m3fn)
+
+    def test_qtoken_rotation_only_writes_padded_pages(self):
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.flashinfer_qtoken import (
+            PagedQTokenG8,
+        )
+
+        if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+            self.skipTest("Qwen4 QToken G8 requires SM100 or SM103")
+        table = torch.tensor([[1, 3]], device="cuda", dtype=torch.int32)
+        cu = torch.tensor([0, 4], device="cuda", dtype=torch.int32)
+        prefix = torch.tensor([126], dtype=torch.int32)
+        selection = torch.where(
+            torch.arange(2051, device="cuda")
+            < torch.arange(127, 131, device="cuda")[:, None],
+            torch.arange(2051, device="cuda"),
+            -1,
+        ).int()
+        inputs = SimpleNamespace(
+            is_prefill=True,
+            is_target_verify=False,
+            is_cuda_graph=False,
+            cu_seqlens_device=cu,
+            input_lengths=torch.tensor([4], dtype=torch.int32),
+            prefix_lengths=prefix,
+            prefix_lengths_device=prefix.cuda(),
+            kv_cache_kernel_block_id_device=table,
+        )
+        qkv = torch.randn(4, 72 * 256, device="cuda", dtype=torch.bfloat16)
+        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            with self.subTest(dtype=dtype):
+                backing = torch.full(
+                    (5, 262144 + 128), -3, device="cuda", dtype=torch.bfloat16
+                ).to(dtype)
+                pool = backing[:, :262144].view(5, 2, 4, 128, 256)
+                scale_backing = torch.full((5, 1024 + 32), -17.0, device="cuda")
+                scales = scale_backing[:, :1024].view(5, 2, 4, 128)
+                backend = PagedQTokenG8(inputs, qkv.shape, pool, split_kv=True)
+                backend.prepare(
+                    qkv,
+                    selection,
+                    pool,
+                    scales=scales if dtype == torch.float8_e4m3fn else None,
+                    pre_rotated=True,
+                )
+                torch.testing.assert_close(
+                    backend.query.float(),
+                    qkv[:, : 64 * 256].reshape(4, 64, 256).to(dtype).float(),
+                    rtol=0,
+                    atol=0,
+                )
+                expected = qkv[:, 64 * 256 :].view(4, 2, 4, 256).to(dtype).float()
+                for row, (page, token) in enumerate(
+                    ((1, 126), (1, 127), (3, 0), (3, 1))
+                ):
+                    torch.testing.assert_close(
+                        pool[page, :, :, token, :].float(),
+                        expected[row],
+                        rtol=0,
+                        atol=0,
+                    )
+                    if dtype == torch.float8_e4m3fn:
+                        torch.testing.assert_close(
+                            scales[page, :, :, token], torch.ones((2, 4), device="cuda")
+                        )
+                self.assertTrue(bool((backing[:, 262144:].float() == -3).all().item()))
+                self.assertTrue(bool((scale_backing[:, 1024:] == -17).all().item()))
+
+    def _check_qtoken_draft_base_writer_matches_native(self, cache_dtype):
         from rtp_llm.models_py.modules.base.common.zero_centered_rms_norm import (
             ZeroCenteredFusedQKRMSNorm,
         )
@@ -915,9 +1021,17 @@ class QsaFlashInferTest(unittest.TestCase):
                     )
                     initial = torch.randn(
                         5, 2, 4, 128, 256, device="cuda", dtype=qkv.dtype
-                    )
+                    ).to(cache_dtype)
                     actual_pool = initial.clone()
                     reference_pool = initial.clone()
+                    fp8 = cache_dtype == torch.float8_e4m3fn
+                    initial_scales = (
+                        torch.full((5, 2, 4, 128), -17.0, device="cuda")
+                        if fp8
+                        else None
+                    )
+                    actual_scales = initial_scales.clone() if fp8 else None
+                    reference_scales = initial_scales.clone() if fp8 else None
                     metadata = SimpleNamespace(
                         is_prefill=prefill,
                         is_target_verify=False,
@@ -951,6 +1065,7 @@ class QsaFlashInferTest(unittest.TestCase):
                             norm,
                             base_rope=True,
                             zero_tail=True,
+                            scales=actual_scales,
                         )
 
                     def compare():
@@ -972,7 +1087,7 @@ class QsaFlashInferTest(unittest.TestCase):
                             max_prefix_length=int(prefixes[0]),
                         )
                         cache = SimpleNamespace(
-                            kv_cache_base=reference_pool, kv_scale_base=None
+                            kv_cache_base=reference_pool, kv_scale_base=reference_scales
                         )
                         expected_qkv = native.forward(
                             norm(qkv.clone())[:live], cache, params
@@ -980,12 +1095,29 @@ class QsaFlashInferTest(unittest.TestCase):
                         reference.prepare(
                             expected_qkv, selected, reference_pool, zero_tail=True
                         )
-                        torch.testing.assert_close(
-                            actual.query, reference.query, rtol=0, atol=0
-                        )
-                        torch.testing.assert_close(
-                            actual_pool, reference_pool, rtol=0, atol=0
-                        )
+                        if fp8:
+                            torch.testing.assert_close(
+                                actual.query.view(torch.uint8),
+                                reference.query.view(torch.uint8),
+                                rtol=0,
+                                atol=0,
+                            )
+                            torch.testing.assert_close(
+                                actual_pool.view(torch.uint8),
+                                reference_pool.view(torch.uint8),
+                                rtol=0,
+                                atol=0,
+                            )
+                            torch.testing.assert_close(
+                                actual_scales, reference_scales, rtol=0, atol=0
+                            )
+                        else:
+                            torch.testing.assert_close(
+                                actual.query, reference.query, rtol=0, atol=0
+                            )
+                            torch.testing.assert_close(
+                                actual_pool, reference_pool, rtol=0, atol=0
+                            )
 
                     run()
                     compare()
@@ -995,6 +1127,9 @@ class QsaFlashInferTest(unittest.TestCase):
                             run()
                         actual_pool.copy_(initial)
                         reference_pool.copy_(initial)
+                        if fp8:
+                            actual_scales.copy_(initial_scales)
+                            reference_scales.copy_(initial_scales)
                         qkv.neg_()
                         positions[:, 0].add_(17)
                         table[:, :2].copy_(table[:, :2].flip(1))

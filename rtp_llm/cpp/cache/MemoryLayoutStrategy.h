@@ -20,6 +20,8 @@ public:
               torch::Tensor&            kv_scale_tensor,
               void*                     cache_base_ptr);
 
+    void initShared(const MemoryLayoutConfig& config, const torch::Tensor& backing, size_t block_stride_bytes);
+
     std::vector<torch::Tensor> getLayerCacheTensors() const;
     std::vector<torch::Tensor> getLayerScaleCacheTensors() const;
 

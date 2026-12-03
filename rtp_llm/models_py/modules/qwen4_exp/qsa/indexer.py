@@ -30,11 +30,13 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import fp8_indexer_enabled
 from rtp_llm.models_py.modules.base.common.zero_centered_rms_norm import (
     exact_head_rms_norm,
 )
 
 from .flashinfer_indexer import (
+    log_fp8_indexer_execution,
     try_flashinfer_prefill_selection,
     use_flashinfer_indexer,
     use_fused_indexer_prep,
@@ -395,7 +397,11 @@ def rotate_half(x: torch.Tensor) -> torch.Tensor:
 
 
 def apply_partial_rope(
-    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    output_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Rotate the leading ``cos.shape[-1]`` features, pass the tail through.
 
@@ -406,12 +412,13 @@ def apply_partial_rope(
             try_apply_partial_rope,
         )
 
-        result = try_apply_partial_rope(x, cos, sin)
+        result = try_apply_partial_rope(x, cos, sin, output_dtype=output_dtype)
         if result is not None:
             return result
     rotary_dim = cos.shape[-1]
     rotated = x[..., :rotary_dim] * cos + rotate_half(x[..., :rotary_dim]) * sin
-    return torch.cat([rotated, x[..., rotary_dim:]], dim=-1)
+    out = torch.cat([rotated, x[..., rotary_dim:]], dim=-1)
+    return out if output_dtype is None else out.to(output_dtype)
 
 
 class Qwen4ExpQSAIndexer(nn.Module):
@@ -549,7 +556,12 @@ class Qwen4ExpQSAIndexer(nn.Module):
         return q.reshape(shape), token_k.reshape(shape).squeeze(-2)
 
     def pooled_block_keys_all(
-        self, raw_keys: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+        self,
+        raw_keys: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *,
+        output_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         """Every complete block at once: ``[B,T,D] -> [B, T//ratio, D]``.
 
@@ -562,7 +574,10 @@ class Qwen4ExpQSAIndexer(nn.Module):
         pooled = exact_head_rms_norm(pooled, self.k_norm_gamma, self.norm_eps)
         starts = torch.arange(num_blocks, device=raw_keys.device) * self.compress_ratio
         return apply_partial_rope(
-            pooled, cos.index_select(1, starts), sin.index_select(1, starts)
+            pooled,
+            cos.index_select(1, starts),
+            sin.index_select(1, starts),
+            output_dtype=output_dtype,
         )
 
     def forward_causal(
@@ -613,12 +628,17 @@ class Qwen4ExpQSAIndexer(nn.Module):
             )
         ratio = self.compress_ratio
         device = q.device
+        fp8 = fp8_indexer_enabled()
+        score_dtype = torch.float8_e4m3fn if fp8 else None
 
         if past_raw_keys is not None:
             raw_keys = torch.cat([past_raw_keys, raw_keys], dim=1)
         past_len = raw_keys.shape[1] - seq_len
         q = apply_partial_rope(
-            q, cos[:, past_len:].unsqueeze(2), sin[:, past_len:].unsqueeze(2)
+            q,
+            cos[:, past_len:].unsqueeze(2),
+            sin[:, past_len:].unsqueeze(2),
+            output_dtype=score_dtype,
         )
 
         positions = past_len + torch.arange(seq_len, device=device)
@@ -627,7 +647,7 @@ class Qwen4ExpQSAIndexer(nn.Module):
             if past_raw_keys is not None or not (
                 precomputed_block_keys.shape
                 == (batch, raw_keys.shape[1] // ratio, head_dim)
-                and precomputed_block_keys.dtype == raw_keys.dtype
+                and precomputed_block_keys.dtype == (score_dtype or raw_keys.dtype)
                 and precomputed_block_keys.device == raw_keys.device
                 and precomputed_block_keys.stride(-1) == 1
             ):
@@ -636,7 +656,11 @@ class Qwen4ExpQSAIndexer(nn.Module):
                 )
             block_keys = precomputed_block_keys
         else:
-            block_keys = self.pooled_block_keys_all(raw_keys, cos, sin)
+            block_keys = (
+                self.pooled_block_keys_all(raw_keys, cos, sin, output_dtype=score_dtype)
+                if fp8
+                else self.pooled_block_keys_all(raw_keys, cos, sin)
+            )
         num_blocks = block_keys.shape[1]
         if num_blocks == 0:
             return self._select_causal_scores(
@@ -657,6 +681,22 @@ class Qwen4ExpQSAIndexer(nn.Module):
         from rtp_llm.models_py.kernels.cuda.qsa.indexer_prefill_score import (
             try_prefill_score,
         )
+
+        if fp8:
+            chunk_size = max(1, _MAX_SCORE_WORKSPACE_BYTES // (4 * batch * num_blocks))
+            selections = []
+            for start in range(0, seq_len, chunk_size):
+                end = min(start + chunk_size, seq_len)
+                scores = try_prefill_score(q[:, start:end], block_keys)
+                if scores is None:
+                    raise RuntimeError("FP8 indexer has no compatible prefill scorer")
+                selections.append(
+                    self._select_causal_scores(scores, positions[start:end])
+                )
+            log_fp8_indexer_execution("prefill", "triton_e4m3")
+            return (
+                selections[0] if len(selections) == 1 else torch.cat(selections, dim=1)
+            )
 
         scores = try_prefill_score(q, block_keys)
         if scores is not None:

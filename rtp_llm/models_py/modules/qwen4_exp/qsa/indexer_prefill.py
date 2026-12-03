@@ -49,6 +49,7 @@ def try_prepare_fused_prefill(
     norm_eps,
     rope_config,
     emit_dense,
+    dense_tokens=None,
 ):
     """Prepare Q and append to owned, validated cache pages in one launch.
 
@@ -58,6 +59,8 @@ def try_prepare_fused_prefill(
     from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer import is_qsa_rope_style
 
     rows = q.shape[0]
+    dense_tokens = rows if dense_tokens is None else dense_tokens
+    dense_padding = dense_tokens - rows
     batch = prefixes.numel()
     base_rope = is_qsa_rope_style(rope_config, "Base")
     position_factor = int(rope_config.index_factor)
@@ -88,6 +91,15 @@ def try_prepare_fused_prefill(
         and 0 < max_length <= rows
         and 0 < batch <= 65535
         and (not emit_dense or (batch == 1 and max_length == rows))
+        and (
+            dense_padding == 0
+            or (
+                emit_dense
+                and kv_pool.dtype == torch.float8_e4m3fn
+                and 0 < dense_padding < 4
+                and dense_tokens % 4 == 0
+            )
+        )
         and q.dtype == raw_keys.dtype == torch.bfloat16
         and q.shape == (rows, 8, 128)
         and q.stride()[1:] == (128, 1)
@@ -102,7 +114,7 @@ def try_prepare_fused_prefill(
         and state_pool.shape[1:] == (8, 128)
         and state_pool.dtype == torch.float32
         and kv_pool.shape[1:] == (32, 128)
-        and kv_pool.dtype == torch.bfloat16
+        and kv_pool.dtype in (torch.bfloat16, torch.float8_e4m3fn)
         and all(
             t.ndim == 2
             and t.shape[0] == batch
@@ -151,15 +163,19 @@ def try_prepare_fused_prefill(
     if not math.isfinite(scale) or scale <= 0:
         return None
 
-    rotated = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    rotated = torch.empty(
+        (dense_tokens, *q.shape[1:]), dtype=kv_pool.dtype, device=q.device
+    )
     dense = visible = compressed = None
     if emit_dense:
-        dense = torch.empty((1, rows // 4, 128), dtype=q.dtype, device=q.device)
+        dense = torch.empty(
+            (1, dense_tokens // 4, 128), dtype=kv_pool.dtype, device=q.device
+        )
     else:
         visible = torch.empty((rows,), dtype=torch.int32, device=q.device)
         compressed = torch.empty((batch,), dtype=torch.int32, device=q.device)
     # Reuse the CTA for long prompts while keeping the Q reduction warp layout.
-    query_tile = 4 if max_length >= 16384 else 1
+    query_tile = 4 if max_length + dense_padding >= 16384 else 1
     tiles = (
         triton.cdiv(max_length, query_tile)
         + max_length // 4
@@ -201,6 +217,7 @@ def try_prepare_fused_prefill(
         H=h,
         W=w,
         EMIT_DENSE=emit_dense,
+        DENSE_PADDING=dense_padding,
         Q_TILE=query_tile,
         POSITION_FACTOR=position_factor,
         BASE_ROPE=base_rope,
@@ -301,7 +318,7 @@ def write_zero_prefix_prefill(
         and gamma.dtype in (torch.bfloat16, torch.float32)
         and kv_pool.dim() == state_pool.dim() == 3
         and kv_pool.shape[1:] == (32, 128)
-        and kv_pool.dtype == torch.bfloat16
+        and kv_pool.dtype in (torch.bfloat16, torch.float8_e4m3fn)
         and state_pool.shape[1:] == (8, 128)
         and state_pool.dtype == torch.float32
         and kv_table.dim() == state_table.dim() == 2
@@ -380,7 +397,7 @@ def write_zero_prefix_prefill(
     # index_qk_proj exposes K as a strided slice of the joint Q/K output.
     raw_keys = raw_keys.contiguous()
     dense_keys = (
-        torch.empty((batch, groups, 128), device=device, dtype=torch.bfloat16)
+        torch.empty((batch, groups, 128), device=device, dtype=kv_pool.dtype)
         if emit_dense_keys
         else kv_pool
     )
@@ -390,7 +407,7 @@ def write_zero_prefix_prefill(
         (state_slots.numel(), 128), dtype=torch.float32, device=device
     )
     original_kv = torch.empty(
-        (kv_slots.numel(), 128), dtype=torch.bfloat16, device=device
+        (kv_slots.numel(), 128), dtype=kv_pool.dtype, device=device
     )
     undo = IndexerCacheUndo(
         state_pool,

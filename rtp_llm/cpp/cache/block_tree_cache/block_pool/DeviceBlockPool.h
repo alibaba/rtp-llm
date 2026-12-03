@@ -27,6 +27,7 @@ struct DeviceBlockPoolConfig: public BlockPoolConfigBase {
     std::vector<MemoryLayoutConfig> memory_layouts;
     bool                            use_pinned_cpu_backing{false};
     bool                            use_device_malloc_backing{false};
+    size_t                          shared_group_block_bytes{0};
 };
 
 class DeviceBlockPool;
@@ -39,7 +40,10 @@ public:
 
     // Allocates the backing buffer, builds the per-layout MemoryLayoutStrategy objects and
     // the global-layer -> (layout, local layer) mapping. Invariants enforced via RTP_LLM_CHECK.
-    bool init();
+    bool                 init(torch::Tensor shared_backing = {});
+    const torch::Tensor& backingBuffer() const {
+        return cache_aligned_buffer_;
+    }
 
     void incRef(BlockIdxType block);
     void incRef(const BlockIdList& blocks);
@@ -151,6 +155,7 @@ private:
 
     bool                        kvcache_reg_mr_  = false;
     int64_t                     mr_cost_time_ms_ = 0;
+    bool                        owns_shared_backing_ = false;
     std::shared_ptr<CacheStore> cache_store_;
 
     std::vector<std::unique_ptr<MemoryLayoutStrategy>> layout_strategies_;

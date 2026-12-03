@@ -15,7 +15,10 @@ from rtp_llm.models_py.kernels.cuda.qsa.indexer_decode import (
     _prepare_fused_decode,
     _write_decode_key,
 )
-from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_compressor import IndexerCacheUndo
+from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_compressor import (
+    IndexerCacheUndo,
+    capture_indexer_rows,
+)
 
 
 def try_prepare_fused_decode(
@@ -121,7 +124,7 @@ def try_prepare_fused_decode(
         and state_pool.shape[1:] == (8, 128)
         and state_pool.dtype == torch.float32
         and kv_pool.shape[1:] == (32, 128)
-        and kv_pool.dtype == torch.bfloat16
+        and kv_pool.dtype in (torch.bfloat16, torch.float8_e4m3fn)
         and all(
             t.ndim == 2
             and t.shape[0] == batch
@@ -140,7 +143,7 @@ def try_prepare_fused_decode(
         )
         if undo is None:
             return None
-    rotated = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    rotated = torch.empty(q.shape, dtype=kv_pool.dtype, device=q.device)
     visible = torch.empty_like(lengths)
     _prepare_fused_decode[(batch, 9)](
         q,
@@ -271,13 +274,13 @@ def try_prepare_fused_target_decode(
         and state_pool.shape[1:] == (8, 128)
         and state_pool.dtype == torch.float32
         and kv_pool.shape[1:] == (32, 128)
-        and kv_pool.dtype == torch.bfloat16
+        and kv_pool.dtype in (torch.bfloat16, torch.float8_e4m3fn)
         and position_pool.shape[1:] == (8, 3)
         and position_pool.dtype == torch.int32
     ):
         return None
 
-    rotated = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    rotated = torch.empty(q.shape, dtype=kv_pool.dtype, device=q.device)
     score_lengths = torch.empty_like(prefixes)
     state_slots = torch.empty_like(position_slots)
     old_state = torch.empty(raw_keys.shape, dtype=state_pool.dtype, device=q.device)
@@ -383,7 +386,7 @@ def is_supported(
         and kv_tokens_per_block == state_tokens_per_block == 128
         and kv_pool.dim() == 3
         and kv_pool.shape[1:] == (32, 128)
-        and kv_pool.dtype == torch.bfloat16
+        and kv_pool.dtype in (torch.bfloat16, torch.float8_e4m3fn)
         and state_pool.dim() == 3
         and state_pool.shape[1:] == (8, 128)
         and state_pool.dtype == torch.float32
@@ -523,7 +526,7 @@ def write_decode_key_with_undo_(
         0, kv_pool.shape[0] * 32 - 1
     )
     original_state = state_pool.flatten(0, 1).index_select(0, state_slots).clone()
-    original_kv = kv_pool.flatten(0, 1).index_select(0, kv_slots).clone()
+    original_kv = capture_indexer_rows(kv_pool, kv_slots)
     state_live = (
         (pos >= 0)
         & (pos // 128 < state_table.shape[1])
@@ -675,7 +678,7 @@ def write_target_window_with_undo_(
         original_state=state_pool.flatten(0, 1).index_select(0, state_slots).clone(),
         kv_pool=kv_pool,
         kv_slots=torch.where(kv_live, kv_slots, -1),
-        original_kv=kv_pool.flatten(0, 1).index_select(0, kv_slots).clone(),
+        original_kv=capture_indexer_rows(kv_pool, kv_slots),
         padded_slots=True,
     )
     keys = raw_keys.reshape(batch, query_len, 128).transpose(0, 1).contiguous()
@@ -809,7 +812,7 @@ def write_draft_window_with_undo_(
         original_state=state_pool.flatten(0, 1).index_select(0, state_slots).clone(),
         kv_pool=kv_pool,
         kv_slots=kv_slots,
-        original_kv=kv_pool.flatten(0, 1).index_select(0, kv_slots).clone(),
+        original_kv=capture_indexer_rows(kv_pool, kv_slots),
     )
 
     keys = (

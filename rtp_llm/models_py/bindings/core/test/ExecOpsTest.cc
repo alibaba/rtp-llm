@@ -780,6 +780,38 @@ TEST_F(ExecOpsTest, testWriteCacheStoreMhaKernelViewKeepsExplicitKvAndScaleStrid
     }
 }
 
+TEST_F(ExecOpsTest, testWriteCacheStoreSharedMtpPagesUseTensorStrideAndLogicalPayload) {
+    constexpr size_t page_tokens = 8;
+    constexpr size_t kv_bytes    = 64;
+    constexpr size_t scale_bytes = 16;
+    const auto       kv          = torch::zeros({3, 128}, torch::kUInt8);
+    const auto       scale       = torch::zeros({3, 32}, torch::kFloat32);
+    auto             config      = makeCacheConfig(page_tokens, kv_bytes, scale_bytes, 3, "full");
+    // Draft config describes a single cache group, backed by the target's shared arena.
+    config.model_has_multiple_cache_groups = true;
+    auto inputs                            = makePyCacheStoreInputs(page_tokens, 2);
+    inputs.host_kv_cache_offset            = torch::tensor({{1, 2}}, torch::kInt32);
+    auto                    store          = std::make_shared<MockCacheStore>();
+    torch_ext::LayerKVCache layer(
+        kv.narrow(1, 0, kv_bytes), page_tokens, 0, "full", scale.narrow(1, 0, scale_bytes / sizeof(float)));
+    layer.shared_backing = true;
+
+    runtimeWriteCacheStore(inputs, layer, config, store, 0, 0, 1, nullptr);
+
+    ASSERT_EQ(store->records.size(), 1u);
+    const auto& blocks = store->records.front().blocks;
+    ASSERT_EQ(blocks.size(), 4u);
+    for (int64_t index = 0; index < 2; ++index) {
+        const auto  key        = cacheKeyAt(inputs, index, 0, "full");
+        const auto& kv_part    = blocks.at("kv_" + key);
+        const auto& scale_part = blocks.at("kv_scale_" + key);
+        EXPECT_EQ(kv_part.addr, kv[index + 1].data_ptr());
+        EXPECT_EQ(kv_part.len, kv_bytes);
+        EXPECT_EQ(scale_part.addr, scale[index + 1].data_ptr());
+        EXPECT_EQ(scale_part.len, scale_bytes);
+    }
+}
+
 TEST_F(ExecOpsTest, testWriteCacheStoreIndependentPoolUsesGroupStride) {
     constexpr size_t physical_block_num        = 4;
     constexpr size_t physical_tokens_per_block = 8;

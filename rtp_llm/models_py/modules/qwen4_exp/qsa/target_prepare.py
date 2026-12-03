@@ -73,7 +73,7 @@ def try_prepare_target_window(
         and k_gamma.dtype == torch.bfloat16
         and kv.ndim == state.ndim == 3
         and kv.shape[1:] == (32, 128)
-        and kv.dtype == torch.bfloat16
+        and kv.dtype in (torch.bfloat16, torch.float8_e4m3fn)
         and state.shape[1:] == (8, 128)
         and state.dtype == torch.float32
         and kt.ndim == st.ndim == 2
@@ -130,7 +130,7 @@ def try_prepare_target_window(
         return None
     batch = prefixes.numel()
     query = q.shape[0] // batch
-    rotated = torch.empty(q.shape, device=q.device, dtype=q.dtype)
+    rotated = torch.empty(q.shape, device=q.device, dtype=kv.dtype)
     cosine = torch.empty((q.shape[0], 64), device=q.device, dtype=q.dtype)
     sine = torch.empty_like(cosine)
     state_slots = torch.empty(q.shape[0], device=q.device, dtype=torch.int64)

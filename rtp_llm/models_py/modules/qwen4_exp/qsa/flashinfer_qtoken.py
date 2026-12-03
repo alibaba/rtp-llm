@@ -1,5 +1,7 @@
-"""FlashInfer 0.7.4 QToken-KvBlock paged G8 attention for Qwen4-Max."""
+"""FlashInfer QToken-KvBlock paged G8 attention for Qwen4-Max."""
 
+import logging
+import os
 from dataclasses import replace
 
 import torch
@@ -7,6 +9,9 @@ import triton
 import triton.language as tl
 
 from rtp_llm.models_py.kernels.cuda.qsa.qtoken_gate import apply_qtoken_gate
+
+logger = logging.getLogger(__name__)
+_logged_fp8_phases = set()
 
 
 @triton.jit(do_not_specialize=["T", "B", "ROUTES"])
@@ -28,7 +33,17 @@ def _build_qtoken_routes(Cu, Out, T, B, ROUTES, B_TILE: tl.constexpr):
 class PagedQTokenG8:
     """One forward's routes and workspace, shared by the attention layers."""
 
-    def __init__(self, inputs, q_shape, pool, *, split_kv):
+    def __init__(
+        self,
+        inputs,
+        q_shape,
+        pool,
+        *,
+        split_kv,
+        q_heads=64,
+        kv_heads=4,
+        mtp_draft=False,
+    ):
         from rtp_llm.models_py.utils.cutlass import setup_cutlass_import_path
 
         setup_cutlass_import_path()
@@ -41,6 +56,18 @@ class PagedQTokenG8:
 
         tokens = q_shape[0]
         self.prefill = bool(inputs.is_prefill)
+        self.q_heads = q_heads
+        self.kv_heads = kv_heads
+        self.native_fp8 = pool.dtype == torch.float8_e4m3fn
+        self.out_dtype = torch.bfloat16 if self.native_fp8 else pool.dtype
+        self.fp8_log_phase = None
+        if self.native_fp8 and os.environ.get("RTP_FP8_ATTN_EXECUTION_LOG") == "1":
+            if inputs.is_target_verify:
+                self.fp8_log_phase = "target_verify"
+            elif mtp_draft:
+                self.fp8_log_phase = "mtp_draft"
+            else:
+                self.fp8_log_phase = "prefill" if self.prefill else "decode"
         self.draft_padding = (
             self.prefill and not inputs.is_target_verify and inputs.is_cuda_graph
         )
@@ -92,7 +119,7 @@ class PagedQTokenG8:
                 )
 
         self.query = torch.empty(
-            (tokens, 64, 256), dtype=pool.dtype, device=pool.device
+            (tokens, q_heads, 256), dtype=pool.dtype, device=pool.device
         )
         # The attention planner sees compacted KV, whose capacity is bounded
         # by selected fragments per route even when the logical context is long.
@@ -104,10 +131,11 @@ class PagedQTokenG8:
             128,
             8,
             max_seq_len_kv=compact_capacity,
-            num_qo_heads=64,
-            num_kv_heads=4,
+            num_qo_heads=q_heads,
+            num_kv_heads=kv_heads,
             head_dim=256,
             q_dtype=pool.dtype,
+            out_dtype=self.out_dtype,
             device=pool.device,
             num_query_groups=self.routes.numel() - 1,
             packed_query=True,
@@ -118,7 +146,7 @@ class PagedQTokenG8:
         )
         self.plan, _ = _prepare_prims_ts_batch_decode_plan(
             self.query,
-            self._cache_views(pool),
+            self._cache_views(pool, kv_heads),
             self.metadata.attention_workspace_buffer,
             self.metadata.q_token_kv_block_sparse_page_indices,
             self.metadata.seq_lens,
@@ -126,8 +154,8 @@ class PagedQTokenG8:
             seq_len_q=8,
             qo_indptr=self.routes,
             max_q_len=8,
-            out=self.query,
-            out_dtype=pool.dtype,
+            out=None if self.native_fp8 else self.query,
+            out_dtype=self.out_dtype,
             mask_type="causal",
             window_left=-1,
             kv_layout="HND",
@@ -138,10 +166,13 @@ class PagedQTokenG8:
         )
 
     @staticmethod
-    def _cache_views(pool):
+    def _cache_views(pool, kv_heads=4):
         if pool.ndim == 2:
+            head_stride = 128 * 256
+            kv_stride = kv_heads * head_stride
             pool = pool.as_strided(
-                (pool.shape[0], 2, 4, 128, 256), (pool.stride(0), 131072, 32768, 256, 1)
+                (pool.shape[0], 2, kv_heads, 128, 256),
+                (pool.stride(0), kv_stride, head_stride, 256, 1),
             )
         return pool.unbind(1)
 
@@ -155,6 +186,8 @@ class PagedQTokenG8:
         *,
         zero_tail=False,
         base_rope=False,
+        scales=None,
+        pre_rotated=False,
     ):
         from rtp_llm.models_py.kernels.cuda.qsa.qtoken_prepare import prepare_qtoken
 
@@ -178,15 +211,18 @@ class PagedQTokenG8:
             prefill=self.prefill,
             locator_heads=self.plan._flat_locator_heads,
             decode_q1=not self.prefill,
-            q_only=norm is None,
+            q_only=norm is None and not pre_rotated,
             padded_rows=self.draft_padding,
             zero_tail=zero_tail,
             base_rope=base_rope,
+            kv_heads=self.kv_heads,
+            scales=scales,
+            pre_rotated=pre_rotated,
         )
 
     def attend(self, pool, gate):
         plan = self.plan
-        k, v = self._cache_views(pool)
+        k, v = self._cache_views(pool, self.kv_heads)
         if plan._cache.k_cache.data_ptr() != k.data_ptr():
             # This pool's layers share the same physical page geometry. The
             # compiled FlashInfer call receives the layer's actual addresses.
@@ -196,10 +232,22 @@ class PagedQTokenG8:
             ):
                 raise RuntimeError("QToken layer paged KV geometry changed")
             plan = replace(plan, _cache=replace(plan._cache, k_cache=k, v_cache=v))
-        out = torch.empty_like(self.query)
+        out = torch.empty_like(self.query, dtype=self.out_dtype)
+        # Both current writers use unscaled E4M3 codes. The native FP8 MMA
+        # consumes those codes directly from the same cache reused by BF16 Q.
         plan._run_unchecked(self.query, out, 0.0625, 1.0)
+        phase = self.fp8_log_phase
+        if phase is not None and phase not in _logged_fp8_phases:
+            _logged_fp8_phases.add(phase)
+            logger.info(
+                "FP8_ATTN_EXECUTION phase=%s native=1 q=%s kv=%s out=%s backend=qtoken",
+                phase,
+                self.query.dtype,
+                k.dtype,
+                out.dtype,
+            )
         if gate is not None:
             apply_qtoken_gate(
                 out, gate, live_tokens=self.cu[-1:] if self.draft_padding else None
             )
-        return out.view(-1, 64 * 256)
+        return out.view(-1, self.q_heads * 256)

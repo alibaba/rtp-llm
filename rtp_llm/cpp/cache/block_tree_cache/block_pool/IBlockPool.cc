@@ -7,6 +7,119 @@
 
 namespace rtp_llm {
 
+SharedCacheExtents::ExtentList::ExtentList(size_t extent_count): positions_(extent_count, extent_count) {
+    entries_.reserve(extent_count);
+}
+
+void SharedCacheExtents::ExtentList::insert(size_t extent) {
+    RTP_LLM_CHECK(positions_[extent] == positions_.size());
+    positions_[extent] = entries_.size();
+    entries_.push_back(extent);
+}
+
+void SharedCacheExtents::ExtentList::remove(size_t extent) {
+    const size_t position = positions_[extent];
+    RTP_LLM_CHECK(position < entries_.size());
+    const size_t last  = entries_.back();
+    entries_[position] = last;
+    positions_[last]   = position;
+    positions_[extent] = positions_.size();
+    entries_.pop_back();
+}
+
+SharedCacheExtents::SharedCacheExtents(size_t extent_count, size_t small_blocks_per_extent):
+    small_blocks_per_extent_(small_blocks_per_extent),
+    empty_extents_(extent_count),
+    partial_extents_(extent_count),
+    occupancy_(extent_count, 0) {
+    RTP_LLM_CHECK(extent_count > 0 && small_blocks_per_extent > 0
+                  && extent_count
+                         < static_cast<size_t>(std::numeric_limits<BlockIdxType>::max()) / small_blocks_per_extent);
+    free_small_blocks_ = extent_count * small_blocks_per_extent;
+    small_block_used_.resize(free_small_blocks_);
+    for (size_t extent = extent_count; extent > 0; --extent) {
+        empty_extents_.insert(extent - 1);
+    }
+}
+
+std::optional<BlockIdList> SharedCacheExtents::allocate(size_t count, size_t blocks_per_extent) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (count > freeBlocksNoLock(blocks_per_extent)) {
+        return std::nullopt;
+    }
+    BlockIdList blocks;
+    blocks.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (blocks_per_extent == 1) {
+            const size_t extent = empty_extents_.last();
+            empty_extents_.remove(extent);
+            occupancy_[extent] = small_blocks_per_extent_ + 1;
+            free_small_blocks_ -= small_blocks_per_extent_;
+            blocks.push_back(static_cast<BlockIdxType>(extent + 1));
+            continue;
+        }
+        const bool   empty  = partial_extents_.empty();
+        const size_t extent = empty ? empty_extents_.last() : partial_extents_.last();
+        if (empty) {
+            partial_extents_.insert(extent);
+            empty_extents_.remove(extent);
+        }
+        const size_t base  = extent * small_blocks_per_extent_;
+        const auto   first = small_block_used_.begin() + base;
+        const auto   slot  = std::find(first, first + small_blocks_per_extent_, uint8_t{0});
+        RTP_LLM_CHECK(slot != first + small_blocks_per_extent_);
+        *slot = 1;
+        if (++occupancy_[extent] == small_blocks_per_extent_) {
+            partial_extents_.remove(extent);
+        }
+        --free_small_blocks_;
+        blocks.push_back(static_cast<BlockIdxType>(std::distance(small_block_used_.begin(), slot) + 1));
+    }
+    return blocks;
+}
+
+void SharedCacheExtents::release(BlockIdxType block, size_t blocks_per_extent) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    RTP_LLM_CHECK(block > 0);
+    if (blocks_per_extent == 1) {
+        const size_t extent = static_cast<size_t>(block - 1);
+        RTP_LLM_CHECK(extent < occupancy_.size() && occupancy_[extent] == small_blocks_per_extent_ + 1);
+        empty_extents_.insert(extent);
+        occupancy_[extent] = 0;
+        free_small_blocks_ += small_blocks_per_extent_;
+        return;
+    }
+    const size_t slot = static_cast<size_t>(block - 1);
+    RTP_LLM_CHECK(blocks_per_extent == small_blocks_per_extent_ && slot < small_block_used_.size()
+                  && small_block_used_[slot] == 1);
+    const size_t extent = slot / small_blocks_per_extent_;
+    if (occupancy_[extent] == 1) {
+        empty_extents_.insert(extent);
+        partial_extents_.remove(extent);
+    } else if (occupancy_[extent] == small_blocks_per_extent_) {
+        partial_extents_.insert(extent);
+    }
+    --occupancy_[extent];
+    small_block_used_[slot] = 0;
+    ++free_small_blocks_;
+}
+
+size_t SharedCacheExtents::freeBlocks(size_t blocks_per_extent) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return freeBlocksNoLock(blocks_per_extent);
+}
+
+size_t SharedCacheExtents::freeBlocksNoLock(size_t blocks_per_extent) const {
+    RTP_LLM_CHECK(blocks_per_extent == 1 || blocks_per_extent == small_blocks_per_extent_);
+    return blocks_per_extent == 1 ? empty_extents_.size() : free_small_blocks_;
+}
+
+bool SharedCacheExtents::canAllocate(size_t large_blocks, size_t small_blocks) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return large_blocks <= empty_extents_.size()
+           && small_blocks <= free_small_blocks_ - large_blocks * small_blocks_per_extent_;
+}
+
 IBlockPool::IBlockPool(std::shared_ptr<const BlockPoolConfigBase> config): config_(std::move(config)) {
     RTP_LLM_CHECK(config_ != nullptr);
     RTP_LLM_CHECK(config_->physical_block_count > 1);
@@ -15,11 +128,13 @@ IBlockPool::IBlockPool(std::shared_ptr<const BlockPoolConfigBase> config): confi
     for (std::vector<uint32_t>& typed_refcounts : tree_refcounts_by_type_) {
         typed_refcounts.assign(config_->physical_block_count, 0);
     }
-    free_blocks_.reserve(config_->physical_block_count - 1);
-    for (BlockIdxType block = 1; block < static_cast<BlockIdxType>(config_->physical_block_count); ++block) {
-        free_blocks_.push_back(block);
+    if (!sharedExtents()) {
+        free_blocks_.reserve(config_->physical_block_count - 1);
+        for (BlockIdxType block = 1; block < static_cast<BlockIdxType>(config_->physical_block_count); ++block) {
+            free_blocks_.push_back(block);
+        }
     }
-    available_blocks_num_ = free_blocks_.size();
+    available_blocks_num_ = config_->physical_block_count - 1;
 }
 
 void IBlockPool::setCapacityChangeCallback(std::function<void()> callback) {
@@ -65,17 +180,24 @@ std::optional<BlockIdList> IBlockPool::mallocNoLock(size_t n) {
     if (n == 0) {
         return BlockIdList{};
     }
-    if (availableFreeBlocksNoLock() < n) {
-        return std::nullopt;
-    }
-    if (free_blocks_.size() - free_head_ < n) {
-        refillAscendingFreeBlocksNoLock();
-    }
-
     BlockIdList result;
-    result.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-        result.push_back(popFreeBlockNoLock());
+    if (config_->shared_extents) {
+        auto shared_blocks = config_->shared_extents->allocate(n, blocksPerExtent());
+        if (!shared_blocks) {
+            return std::nullopt;
+        }
+        result = std::move(*shared_blocks);
+    } else {
+        if (availableFreeBlocksNoLock() < n) {
+            return std::nullopt;
+        }
+        if (free_blocks_.size() - free_head_ < n) {
+            refillAscendingFreeBlocksNoLock();
+        }
+        result.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            result.push_back(popFreeBlockNoLock());
+        }
     }
 
     for (const auto block : result) {
@@ -87,6 +209,9 @@ std::optional<BlockIdList> IBlockPool::mallocNoLock(size_t n) {
             typed_refcounts[block] = 0;
         }
         updateAvailableBlocksNumNoLock(block, was_available);
+    }
+    if (config_->shared_extents) {
+        allocated_blocks_num_ += result.size();
     }
     return result;
 }
@@ -219,6 +344,10 @@ size_t IBlockPool::freeBlocksNum() const {
 size_t IBlockPool::availableBlocksNum() const {
     std::lock_guard<std::mutex> lock(mutex_);
     checkInitializedNoLock();
+    if (sharedExtents()) {
+        const size_t local_empty = totalBlocksNumNoLock() - allocated_blocks_num_;
+        return available_blocks_num_ - local_empty + availableFreeBlocksNoLock();
+    }
     return available_blocks_num_;
 }
 
@@ -272,6 +401,9 @@ size_t IBlockPool::totalBlocksNumNoLock() const {
 }
 
 size_t IBlockPool::availableFreeBlocksNoLock() const {
+    if (sharedExtents()) {
+        return sharedExtents()->freeBlocks(blocksPerExtent());
+    }
     RTP_LLM_CHECK(free_head_ <= free_blocks_.size());
     const size_t available_blocks = free_blocks_.size() - free_head_ + released_blocks_.size();
     RTP_LLM_CHECK(available_blocks <= totalBlocksNumNoLock());
@@ -360,7 +492,12 @@ void IBlockPool::freeAllocatedBlockNoLock(BlockIdxType block) {
     }
     allocated_[block]      = 0;
     tree_refcounts_[block] = 0;
-    pushFreeBlockNoLock(block);
+    if (config_->shared_extents) {
+        --allocated_blocks_num_;
+        config_->shared_extents->release(block, blocksPerExtent());
+    } else {
+        pushFreeBlockNoLock(block);
+    }
 }
 
 }  // namespace rtp_llm

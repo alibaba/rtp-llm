@@ -1,10 +1,10 @@
-"""Prepare FlashInfer G8 QToken routes and publish Qwen4-M11's BF16 KV pages."""
+"""Prepare FlashInfer G8 QToken routes and publish Qwen4-M11's KV pages."""
 
 import torch
 import triton
 import triton.language as tl
 
-from .qtoken_qkv import prepare_qkv
+from .qtoken_qkv import _e4m3_saturate, prepare_qkv
 
 
 @triton.jit
@@ -470,13 +470,14 @@ def _zero_tail(
     pages,
     CACHE_STRIDE: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
+    KV_HEADS: tl.constexpr,
 ):
     # Only the partial final atom shares full TMA loads with visible tokens.
     # Clear its masked K/V slots so 0 * NaN in the attention kernel stays safe.
     column = (visible - 1) // PAGE_SIZE
     page = tl.load(table + column, (column >= 0) & (column < columns), other=0)
     if (page > 0) & (page < pages):
-        feature = tl.arange(0, 8 * 256)
+        feature = tl.arange(0, 2 * KV_HEADS * 256)
         head, dim = feature // 256, feature % 256
         offset = (
             page.to(tl.int64) * CACHE_STRIDE
@@ -485,7 +486,7 @@ def _zero_tail(
             + dim
         )
         for i in tl.static_range(1, 4):
-            tl.store(cache + offset + i * 256, 0, i <= padding)
+            tl.store(cache + offset + i * 256, 0.0, i <= padding)
 
 
 @triton.jit(
@@ -507,6 +508,7 @@ def _qsa_qtoken_prepare(
     QGamma,
     KGamma,
     Cache,
+    Scales,
     Table,
     Cu,
     Prefixes,
@@ -524,8 +526,13 @@ def _qsa_qtoken_prepare(
     PAGE_CAPACITY,
     MEMBERSHIP_BYTES,
     CACHE_STRIDE: tl.constexpr,
+    SCALE_STRIDE: tl.constexpr,
     QKV_STRIDE: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
+    Q_HEADS: tl.constexpr,
+    KV_HEADS: tl.constexpr,
+    FP8: tl.constexpr,
+    PRE_ROTATED: tl.constexpr,
     LOCATOR_HEADS: tl.constexpr,
     SEARCH_STEPS: tl.constexpr,
     HEAD_TILES: tl.constexpr,
@@ -660,6 +667,7 @@ def _qsa_qtoken_prepare(
                     CACHE_PAGES,
                     CACHE_STRIDE,
                     PAGE_SIZE,
+                    KV_HEADS,
                 )
     elif Qkv is not None:
         token = (pid - ROUTES) // HEAD_TILES
@@ -669,7 +677,7 @@ def _qsa_qtoken_prepare(
             active = token < tl.load(Cu + REQUESTS)
         if Q_ONLY or not active:
             feature = head_tile * BLOCK_HEADS * 256 + tl.arange(0, BLOCK_HEADS * 256)
-            live_q = feature < 64 * 256
+            live_q = feature < Q_HEADS * 256
             if Q_ONLY:
                 value = tl.load(
                     Qkv + token.to(tl.int64) * QKV_STRIDE + feature,
@@ -678,7 +686,11 @@ def _qsa_qtoken_prepare(
                 )
             else:
                 value = tl.full((BLOCK_HEADS * 256,), 0, tl.bfloat16)
-            tl.store(Query + token.to(tl.int64) * (64 * 256) + feature, value, live_q)
+            if FP8:
+                value = _e4m3_saturate(value)
+            tl.store(
+                Query + token.to(tl.int64) * (Q_HEADS * 256) + feature, value, live_q
+            )
         else:
             if DECODE_Q1:
                 request = token
@@ -699,6 +711,7 @@ def _qsa_qtoken_prepare(
                 QGamma,
                 KGamma,
                 Cache,
+                Scales,
                 token,
                 head_tile,
                 position,
@@ -706,12 +719,17 @@ def _qsa_qtoken_prepare(
                 (phys > 0) & (phys < CACHE_PAGES),
                 QKV_STRIDE=QKV_STRIDE,
                 CACHE_STRIDE=CACHE_STRIDE,
+                SCALE_STRIDE=SCALE_STRIDE,
                 PAGE_SIZE=PAGE_SIZE,
                 RMS_ROWS=RMS_ROWS,
                 EPS=EPS,
                 BLOCK_HEADS=BLOCK_HEADS,
                 PREFILL=PREFILL,
                 BASE_ROPE=BASE_ROPE,
+                Q_HEADS=Q_HEADS,
+                KV_HEADS=KV_HEADS,
+                FP8=FP8,
+                PRE_ROTATED=PRE_ROTATED,
             )
 
 
@@ -740,6 +758,9 @@ def prepare_qtoken(
     padded_rows=False,
     zero_tail=False,
     base_rope=False,
+    kv_heads=4,
+    scales=None,
+    pre_rotated=False,
 ):
     """Fill packed Q and FlashInfer's bound locator, mask and length buffers.
 
@@ -755,6 +776,10 @@ def prepare_qtoken(
     base_rope selects the uncached text RoPE with three-axis position storage.
     zero_tail requires the final partially written atom to be on a private
     page. It clears masked slots that FlashInfer may still read with TMA.
+    For FP8, this kernel quantizes Q in place of the BF16 copy. When it owns
+    cache writes it also stores unit scales in the shared cache format.
+    pre_rotated writes K/V from the packed rotation-only output without
+    repeating normalization or RoPE.
     """
     tokens = selected.shape[0]
     requests = table.shape[0]
@@ -773,6 +798,10 @@ def prepare_qtoken(
         raise ValueError("QToken selection must contain 512 blocks or 2051 token IDs")
     if q_only and qkv is not None and qkv.data_ptr() == query.data_ptr():
         qkv = None
+    q_heads = query.shape[-2]
+    fp8 = query.dtype == torch.float8_e4m3fn
+    if fp8 and qkv is not None and not q_only and scales is None:
+        raise ValueError("FP8 QToken cache writes require the existing scale buffer")
     histogram_blocks = 0
     if not decode_q1 and max_kv_len <= 131072:
         histogram_blocks = triton.next_power_of_2(max(4, triton.cdiv(max_kv_len, 4)))
@@ -794,7 +823,11 @@ def prepare_qtoken(
     if tune_base and decode_q1:
         # Finer head tiles spread one projected token across more SMs.
         block_heads = 4
-    head_tiles = triton.cdiv(64 if q_only else 72, block_heads)
+    if fp8:
+        # Use the same head tiles as BF16 when possible. A TP shard with fewer
+        # heads uses a smaller tile that does not straddle the Q and K banks.
+        block_heads = min(block_heads, q_heads & -q_heads)
+    head_tiles = triton.cdiv(q_heads if q_only else q_heads + 2 * kv_heads, block_heads)
     launch_options = {}
     interleave_prefill = False
     if (
@@ -818,6 +851,7 @@ def prepare_qtoken(
         q_gamma,
         k_gamma,
         cache,
+        scales,
         table,
         cu,
         prefixes,
@@ -835,8 +869,13 @@ def prepare_qtoken(
         page_capacity,
         memberships.shape[1] * 4,
         cache.stride(0),
+        0 if scales is None else scales.stride(0),
         0 if qkv is None else qkv.stride(0),
         128,
+        q_heads,
+        kv_heads,
+        fp8,
+        pre_rotated,
         locator_heads,
         0 if requests == 1 else requests.bit_length(),
         head_tiles,

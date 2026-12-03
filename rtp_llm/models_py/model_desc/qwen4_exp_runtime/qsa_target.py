@@ -8,6 +8,7 @@ from typing import Any
 import torch
 
 from rtp_llm.models_py.modules.qwen4_exp.qsa.flashinfer_indexer import (
+    log_fp8_indexer_execution,
     prepare_flashinfer_decode_selection,
     try_flashinfer_decode_selection,
     use_flashinfer_indexer,
@@ -50,6 +51,7 @@ def select_target_verify_tokens(
     head_dim = int(indexer.head_dim)
     ratio = int(indexer.compress_ratio)
     token_budget = int(indexer.token_budget)
+    fp8 = plan.kv_pool.dtype == torch.float8_e4m3fn
     if q.dim() != 3 or tuple(q.shape) != (token_count, head_num, head_dim):
         raise RuntimeError(
             "qwen4_exp QSA target-verify q must be packed "
@@ -107,7 +109,11 @@ def select_target_verify_tokens(
 
         geom = position_state.geometry
         recipe = prepare_flashinfer_decode_selection(
-            q, plan.kv_pool, plan.kv_table, query_len=query_len
+            q,
+            plan.kv_pool,
+            plan.kv_table,
+            query_len=query_len,
+            prepared_query_dtype=plan.kv_pool.dtype,
         )
         if recipe is not None:
             if self._side_cache_undo is not None or position_state.staged:
@@ -145,6 +151,7 @@ def select_target_verify_tokens(
                     plan.visible_lengths,
                     recipe=recipe,
                     kv_lengths=kv_lengths,
+                    phase="target_verify",
                 )
 
     flat_query_positions = plan.query_positions
@@ -261,25 +268,47 @@ def select_target_verify_tokens(
 
                 q = exact_head_rms_norm(q, indexer.q_norm_gamma, indexer.norm_eps)
         if rotated_q is None:
-            rotated_q = apply_partial_rope(q, cosine, sine)
+            rotated_q = apply_partial_rope(
+                q,
+                cosine,
+                sine,
+                **({"output_dtype": plan.kv_pool.dtype} if fp8 else {}),
+            )
     q = q.view(batch_size, query_len, head_num, head_dim)
     rotated_q = rotated_q.view(batch_size, query_len, head_num, head_dim)
-    get_weights = getattr(indexer, "score_weights", None)
-    score_weights = (
-        get_weights(token_count, q.device) if callable(get_weights) else None
-    )
-    if score_weights is None:
-        score_weights = torch.full(
-            (token_count, head_num),
-            1.0 / math.sqrt(head_dim),
-            dtype=torch.float32,
-            device=q.device,
+    if fp8 and ratio == 4 and token_budget == 2048 and use_flashinfer_indexer():
+        selected = try_flashinfer_decode_selection(
+            rotated_q.reshape(token_count, head_num, head_dim),
+            plan.kv_pool,
+            plan.kv_table,
+            plan.visible_lengths,
+            phase="target_verify",
         )
+        if selected is not None:
+            return selected
+
+    score_weights = None
+    if not fp8:
+        get_weights = getattr(indexer, "score_weights", None)
+        if callable(get_weights):
+            score_weights = get_weights(token_count, q.device)
+        if score_weights is None:
+            score_weights = torch.full(
+                (token_count, head_num),
+                1.0 / math.sqrt(head_dim),
+                dtype=torch.float32,
+                device=q.device,
+            )
     from rtp_llm.models_py.kernels.cuda.qsa.indexer_paged_score import (
         qsa_paged_indexer_score,
     )
 
     compressed_lengths = plan.compressed_lengths
+    score_columns = (
+        plan.kv_table.shape[1] * plan.kv_entries_per_block
+        if fp8 and self.main_inputs.is_cuda_graph
+        else plan.max_ctx_len
+    )
     block_logits = qsa_paged_indexer_score(
         rotated_q.contiguous(),
         score_weights,
@@ -288,8 +317,10 @@ def select_target_verify_tokens(
         compressed_lengths,
         block_size=int(plan.kv_entries_per_block),
         validate_block_table=False,
-        max_ctx_len=int(plan.max_ctx_len),
+        max_ctx_len=int(score_columns),
     )
+    if fp8 and score_columns:
+        log_fp8_indexer_execution("target_verify", "triton_e4m3")
     return select_qsa_paged_tokens(
         block_logits,
         plan.visible_lengths.reshape(-1),

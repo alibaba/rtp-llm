@@ -68,6 +68,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         self.attn_inputs = attn_inputs
         self.parallelism_config = parallelism_config
         self.batch_invariant = batch_invariant
+        self._shared_kv_ssm_pool = os.environ.get("RTP_QWEN4_SHARED_KV_SSM_POOL") == "1"
         self.head_num = attn_configs.head_num
         self.kv_head_num = attn_configs.kv_head_num
         self.head_dim = attn_configs.size_per_head
@@ -114,6 +115,18 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             page_size=int(self.attn_configs.kernel_tokens_per_block),
         )
         return {} if view is None else {"kv_scale": view}
+
+    def _uses_padded_shared_cache(self, cache) -> bool:
+        if cache is None:
+            return False
+        page_size = self.attn_configs.kernel_tokens_per_block
+        page_scale_width = 2 * self.kv_head_num * page_size
+        pool = cache.kv_cache_base
+        scale = cache.kv_scale_base
+        return pool is not None and (
+            pool.stride(0) != page_scale_width * self.head_dim
+            or (scale is not None and scale.stride(0) != page_scale_width)
+        )
 
     def _validate_runtime_mode(self) -> None:
         """Keep the correctness bridge inside its deliberately narrow scope."""
@@ -206,6 +219,15 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         hidden_states: torch.Tensor,
     ) -> None:
         self._prepare_flashinfer_qtoken(qsa_runtime, hidden_states)
+        if (
+            getattr(self, "_shared_kv_ssm_pool", False)
+            and self._uses_padded_shared_cache(getattr(qsa_runtime, "main_cache", None))
+            and self._flashinfer_qtoken is None
+        ):
+            raise RuntimeError(
+                "padded Qwen4 shared KV/SSM pages require a stride-aware QToken plan. "
+                "A shared FP8 KV cache also requires RTP_QWEN4_NATIVE_FP8_ATTN=1"
+            )
         return fmha_validation.validate_qsa_before_side_write(
             self, qsa_runtime, indexer, hidden_states
         )
@@ -225,14 +247,25 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         ):
             return
         pool = runtime.main_cache.kv_cache_base
+        native_fp8 = (
+            pool.dtype == torch.float8_e4m3fn
+            and os.environ.get("RTP_QWEN4_NATIVE_FP8_ATTN", "0") == "1"
+        )
+        geometry = (self.head_num, self.kv_head_num, self.head_dim)
+        fp8_geometry = (
+            native_fp8
+            and self.head_dim == 256
+            and self.kv_head_num in (1, 2, 4)
+            and self.head_num // self.kv_head_num <= 16
+        )
         if (
-            pool.dtype != torch.bfloat16
+            (not native_fp8 and pool.dtype != torch.bfloat16)
             or hidden_states.dtype != torch.bfloat16
             or not pool.is_cuda
             or torch.version.hip is not None
             or torch.cuda.get_device_capability(pool.device) not in ((10, 0), (10, 3))
             or self.attn_configs.indexer_topk != 512
-            or (self.head_num, self.kv_head_num, self.head_dim) != (64, 4, 256)
+            or (geometry != (64, 4, 256) and not fp8_geometry)
             or self.attn_configs.kernel_tokens_per_block != 128
         ):
             return
@@ -289,6 +322,9 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             split_kv=not self.is_prefill
             or self.is_target_verify
             or max(query_lengths) <= 8,
+            q_heads=self.head_num,
+            kv_heads=self.kv_head_num,
+            mtp_draft=runtime.is_mtp_draft,
         )
         self._qtoken_is_mtp_draft = runtime.is_mtp_draft
 
@@ -542,7 +578,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             and self._selected_indices.shape[-1] == 2051
         )
 
-    def _forward_flashinfer_qtoken(self, qkv, kv_cache, selected, gate, norm):
+    def _forward_flashinfer_qtoken(self, qkv, kv_cache, selected, gate, norm, scales):
         from libth_transformer_config import check_rope_cache, get_rope_cache_once
 
         from rtp_llm.models_py.modules.base.common.zero_centered_rms_norm import (
@@ -551,11 +587,17 @@ class SparseGqaFmhaImpl(FMHAImplBase):
 
         rope = self.attn_configs.rope_config
         pos = self.rope_params.position_ids
+        shared_cache = getattr(self, "_shared_kv_ssm_pool", False) and (
+            self._uses_padded_shared_cache(kv_cache)
+        )
         base_rope = (
             self._qtoken_is_mtp_draft
             and rope.style == RopeStyle.Base
             and rope.is_neox_style
-            and kv_cache.kv_cache_base.stride(0) == 2 * 4 * 128 * 256
+            and (
+                shared_cache
+                or kv_cache.kv_cache_base.stride(0) == 2 * self.kv_head_num * 128 * 256
+            )
         )
         fused_writer = (
             type(norm) is ZeroCenteredFusedQKRMSNorm
@@ -592,22 +634,43 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 # If Base initialized the cache first, the native path uses
                 # cached coefficients and distinct decode position handling.
                 fused_writer = False
+        pre_rotated = shared_cache and not fused_writer
+        if pre_rotated and not self.is_prefill:
+            raise RuntimeError(
+                "padded Qwen4 shared KV/SSM decode requires the fused QToken MRoPE writer"
+            )
         if not fused_writer and norm is not None:
             qkv = norm(qkv)
-        self._qsa_main_cache_mutation_started = True
+        if not pre_rotated:
+            self._qsa_main_cache_mutation_started = True
         if not fused_writer:
-            qkv = self.rope_kvcache_impl.forward(qkv, kv_cache, self.rope_params)
+            # The legacy CUDA writer assumes dense pages. Its rotation-only
+            # prefill mode preserves cached Base RoPE without writing the pool.
+            qkv = self.rope_kvcache_impl.forward(
+                qkv, None if pre_rotated else kv_cache, self.rope_params
+            )
+        packed_qkv = qkv.reshape(qkv.shape[0], -1)
+        if pre_rotated and (
+            packed_qkv.shape != (selected.shape[0], self.q_width + 2 * self.kv_width)
+            or packed_qkv.dtype != torch.bfloat16
+            or packed_qkv.stride(1) != 1
+        ):
+            raise RuntimeError("shared QToken rotation did not produce packed Q/K/V")
         backend = self._flashinfer_qtoken
         assert backend is not None
         pool = kv_cache.kv_cache_base
+        if pre_rotated:
+            self._qsa_main_cache_mutation_started = True
         backend.prepare(
-            qkv.reshape(qkv.shape[0], -1),
+            packed_qkv,
             selected,
             pool,
             pos.view(-1, 3) if fused_writer else None,
             norm if fused_writer else None,
             zero_tail=True,
             base_rope=fused_writer and base_rope,
+            scales=scales if fused_writer or pre_rotated else None,
+            pre_rotated=pre_rotated,
         )
         common.apply_write_cache_store(
             self.write_cache_store_impl, self.attn_inputs, kv_cache
@@ -646,6 +709,14 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             raise ValueError(
                 "fused QSA output gate requires a packed paged decode plan"
             )
+        if (
+            not use_qtoken
+            and getattr(self, "_shared_kv_ssm_pool", False)
+            and self._uses_padded_shared_cache(kv_cache)
+        ):
+            raise RuntimeError(
+                "padded Qwen4 shared KV/SSM pages require QToken selection"
+            )
         if selected_indices is not None and self._selected_indices is not None:
             raise RuntimeError("qwen4_exp sparse GQA received two selections")
         uses_stored_selection = selected_indices is None
@@ -659,10 +730,15 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 "the attention module must run the indexer and pass it in"
             )
 
-        self._paged_kv_scale_args(kv_cache)
+        kv_scales = self._paged_kv_scale_args(kv_cache)
         if use_qtoken:
             output = self._forward_flashinfer_qtoken(
-                qkv, kv_cache, selected_indices, output_gate, qk_norm
+                qkv,
+                kv_cache,
+                selected_indices,
+                output_gate,
+                qk_norm,
+                kv_scales.get("kv_scale"),
             )
             self._selected_indices = None
             self._trusted_prefill_cu_seqlens = None

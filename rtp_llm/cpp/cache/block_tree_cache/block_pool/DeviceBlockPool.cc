@@ -157,7 +157,11 @@ bool DeviceBlockPool::tryReplaceRequestReferences(const std::vector<RequestRefer
         notify = capacityChangeCallbackNoLock();
         reserveReleasedBlocksNoLock(reclaimable.size() - transfer_count);
         auto fresh_blocks = mallocNoLock(required_free_blocks);
-        RTP_LLM_CHECK(fresh_blocks.has_value());
+        if (!fresh_blocks) {
+            // A sibling cache group can allocate from the shared backing after the precheck.
+            RTP_LLM_CHECK(sharedExtents());
+            return false;
+        }
         for (size_t i = 0; i < transfer_count; ++i) {
             auto& change     = changes[reclaimable[i]];
             change.new_count = 1;
@@ -476,6 +480,12 @@ void DeviceBlockPool::processMemoryLayout(size_t               layout_idx,
                                           const torch::Tensor& full_tensor,
                                           size_t&              global_layer_begin) {
     const auto& layout_cfg = config().memory_layouts[layout_idx];
+    if (sharedExtents()) {
+        layout_strategies_[layout_idx] = std::make_unique<MemoryLayoutStrategy>();
+        layout_strategies_[layout_idx]->initShared(layout_cfg, full_tensor, config().shared_group_block_bytes);
+        processLayerTensors(layout_idx, layout_cfg, global_layer_begin);
+        return;
+    }
 
     torch::Tensor kv_cache_tensor = createTensor(full_tensor,
                                                  static_cast<int64_t>(layout_cfg.kv_cache_offset_bytes),
@@ -553,11 +563,22 @@ void DeviceBlockPool::processLayerTensors(size_t                    layout_idx,
     }
 }
 
-bool DeviceBlockPool::init() {
+bool DeviceBlockPool::init(torch::Tensor shared_backing) {
     RTP_LLM_CHECK(!initialized());
     const auto& cfg = config();
 
-    initializeCacheBuffer();
+    if (shared_backing.defined()) {
+        RTP_LLM_CHECK(sharedExtents() && shared_backing.scalar_type() == torch::kUInt8
+                      && shared_backing.nbytes() == cfg.total_size_bytes);
+        cache_aligned_buffer_ = std::move(shared_backing);
+        cache_base_ptr_       = cache_aligned_buffer_.data_ptr();
+    } else {
+        initializeCacheBuffer();
+        if (sharedExtents()) {
+            owns_shared_backing_ = true;
+            cache_aligned_buffer_.zero_();
+        }
+    }
     initializeLayerMappings();
     initializeLayoutStrategies();
 
@@ -582,6 +603,16 @@ void DeviceBlockPool::regUserMr(size_t model_id, std::shared_ptr<CacheStore> cac
         auto       memory_util = cache_store_->getMemoryUtil();
         const bool gpu         = where() == MemoryType::MEMORY_GPU;
 
+        if (sharedExtents()) {
+            if (owns_shared_backing_) {
+                // A registration boundary must not split a transferred page.
+                const size_t extent_bytes = config().shared_group_block_bytes * blocksPerExtent();
+                registerUserMrForBuffer(
+                    memory_util, 0, 0, config().total_size_bytes, extent_bytes, gpu, "shared KV/SSM");
+                kvcache_reg_mr_ = true;
+            }
+            return;
+        }
         for (size_t layout_idx = 0; layout_idx < config().memory_layouts.size(); ++layout_idx) {
             const auto& layout_cfg = config().memory_layouts[layout_idx];
 
@@ -613,6 +644,11 @@ void DeviceBlockPool::deregUserMr() {
         auto       memory_util = cache_store_->getMemoryUtil();
         const bool gpu         = where() == MemoryType::MEMORY_GPU;
 
+        if (sharedExtents()) {
+            deregisterUserMrForBuffer(memory_util, 0, 0, gpu, "shared KV/SSM");
+            kvcache_reg_mr_ = false;
+            return;
+        }
         for (size_t layout_idx = 0; layout_idx < config().memory_layouts.size(); ++layout_idx) {
             const auto& layout_cfg = config().memory_layouts[layout_idx];
             deregisterUserMrForBuffer(memory_util, layout_idx, layout_cfg.kv_cache_offset_bytes, gpu, "kv");
@@ -737,6 +773,9 @@ size_t DeviceBlockPool::getTotalSizeBytes() const {
 }
 
 size_t DeviceBlockPool::blockSizeBytes() const {
+    if (sharedExtents()) {
+        return config().shared_group_block_bytes;
+    }
     RTP_LLM_CHECK_WITH_INFO(config().physical_block_count > 0,
                             "device block pool [%s] physical_block_count must be > 0",
                             config().pool_name.c_str());

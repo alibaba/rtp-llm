@@ -17,6 +17,7 @@ namespace rtp_llm {
 struct BlockBufferPtrInfo {
     torch::Tensor kv_addr;
     torch::Tensor kv_scale_addr;
+    bool          shared_backing = false;
 };
 
 // Dense, immutable all-layer view for one cache group. A group that does not

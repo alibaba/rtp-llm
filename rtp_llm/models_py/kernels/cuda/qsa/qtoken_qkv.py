@@ -1,7 +1,22 @@
-"""Qwen4 Q/K normalization, RoPE, and paged BF16 cache stores for QSA."""
+"""Qwen4 Q/K normalization, RoPE, and paged cache stores for QSA."""
 
 import triton
 import triton.language as tl
+
+
+@triton.jit
+def _e4m3_saturate(value):
+    return tl.minimum(
+        tl.maximum(value.to(tl.float32), -448.0, propagate_nan=tl.PropagateNan.ALL),
+        448.0,
+        propagate_nan=tl.PropagateNan.ALL,
+    )
+
+
+@triton.jit
+def _load_qkv_heads(QKV, row, head, column, QKV_STRIDE: tl.constexpr):
+    source = row.to(tl.int64) * QKV_STRIDE + head[:, None] * 256 + column[None, :]
+    return tl.load(QKV + source), tl.load(QKV + source + 128)
 
 
 @triton.jit
@@ -135,6 +150,7 @@ def prepare_qkv(
     Q_GAMMA,
     K_GAMMA,
     CACHE,
+    SCALE,
     row,
     head_tile,
     logical_pos,
@@ -142,16 +158,19 @@ def prepare_qkv(
     active,
     QKV_STRIDE: tl.constexpr,
     CACHE_STRIDE: tl.constexpr,
+    SCALE_STRIDE: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     RMS_ROWS: tl.constexpr,
     EPS: tl.constexpr,
     BLOCK_HEADS: tl.constexpr,
     PREFILL: tl.constexpr,
     BASE_ROPE: tl.constexpr,
+    FP8: tl.constexpr,
+    PRE_ROTATED: tl.constexpr,
     Q_HEADS: tl.constexpr = 64,
     KV_HEADS: tl.constexpr = 4,
 ):
-    """Store dense BF16 Q and write one K/V row to its allocated cache page.
+    """Store dense Q and write one K/V row to its allocated cache page.
 
     The grid has ceil((Q_HEADS + 2 * KV_HEADS) / BLOCK_HEADS) head tiles
     per query row. BLOCK_HEADS divides Q_HEADS. The input projection stays
@@ -162,22 +181,28 @@ def prepare_qkv(
     first = head_tile * BLOCK_HEADS
     if first < Q_HEADS:
         head = first + tl.arange(0, BLOCK_HEADS)
-        lo, hi = _norm_rope(
-            QKV,
-            POS,
-            Q_GAMMA,
-            row,
-            logical_pos,
-            head,
-            column,
-            QKV_STRIDE,
-            EPS,
-            BLOCK_HEADS,
-            RMS_ROWS * Q_HEADS < 16,
-            PREFILL,
-            BASE_ROPE,
-        )
+        if PRE_ROTATED:
+            lo, hi = _load_qkv_heads(QKV, row, head, column, QKV_STRIDE)
+        else:
+            lo, hi = _norm_rope(
+                QKV,
+                POS,
+                Q_GAMMA,
+                row,
+                logical_pos,
+                head,
+                column,
+                QKV_STRIDE,
+                EPS,
+                BLOCK_HEADS,
+                RMS_ROWS * Q_HEADS < 16,
+                PREFILL,
+                BASE_ROPE,
+            )
         target = (row.to(tl.int64) * Q_HEADS + head[:, None]) * 256 + column[None, :]
+        if FP8:
+            lo = _e4m3_saturate(lo)
+            hi = _e4m3_saturate(hi)
         tl.store(QUERY + target, lo)
         tl.store(QUERY + target + 128, hi)
     elif active & (physical_page > 0):
@@ -185,37 +210,49 @@ def prepare_qkv(
         tile_heads: tl.constexpr = min(BLOCK_HEADS, KV_HEADS)
         lane = tl.arange(0, tile_heads)
         page = physical_page.to(tl.int64) * CACHE_STRIDE
-        token = (logical_pos % PAGE_SIZE) * 256 + column[None, :]
+        page_token = logical_pos % PAGE_SIZE
+        token = page_token * 256 + column[None, :]
         head_stride: tl.constexpr = PAGE_SIZE * 256
+        if FP8:
+            scale_row = physical_page.to(tl.int64) * SCALE_STRIDE + page_token
         if bank_head < KV_HEADS:
             cache_head = bank_head + lane
-            lo, hi = _norm_rope(
-                QKV,
-                POS,
-                K_GAMMA,
-                row,
-                logical_pos,
-                Q_HEADS + cache_head,
-                column,
-                QKV_STRIDE,
-                EPS,
-                tile_heads,
-                RMS_ROWS * KV_HEADS < 16,
-                PREFILL,
-                BASE_ROPE,
-            )
+            if PRE_ROTATED:
+                lo, hi = _load_qkv_heads(
+                    QKV, row, Q_HEADS + cache_head, column, QKV_STRIDE
+                )
+            else:
+                lo, hi = _norm_rope(
+                    QKV,
+                    POS,
+                    K_GAMMA,
+                    row,
+                    logical_pos,
+                    Q_HEADS + cache_head,
+                    column,
+                    QKV_STRIDE,
+                    EPS,
+                    tile_heads,
+                    RMS_ROWS * KV_HEADS < 16,
+                    PREFILL,
+                    BASE_ROPE,
+                )
             target = page + cache_head[:, None] * head_stride + token
+            if FP8:
+                lo = _e4m3_saturate(lo)
+                hi = _e4m3_saturate(hi)
+                tl.store(SCALE + scale_row + cache_head * PAGE_SIZE, 1.0)
             tl.store(CACHE + target, lo)
             tl.store(CACHE + target + 128, hi)
 
         # A wide tile covers K and V together. Smaller tiles copy V directly.
         if BLOCK_HEADS >= 2 * KV_HEADS or bank_head >= KV_HEADS:
             cache_head = tl.maximum(bank_head, KV_HEADS) + lane
-            source = (
-                row.to(tl.int64) * QKV_STRIDE
-                + (Q_HEADS + cache_head[:, None]) * 256
-                + column[None, :]
-            )
             target = page + cache_head[:, None] * head_stride + token
-            tl.store(CACHE + target, tl.load(QKV + source))
-            tl.store(CACHE + target + 128, tl.load(QKV + source + 128))
+            lo, hi = _load_qkv_heads(QKV, row, Q_HEADS + cache_head, column, QKV_STRIDE)
+            if FP8:
+                lo = _e4m3_saturate(lo)
+                hi = _e4m3_saturate(hi)
+                tl.store(SCALE + scale_row + cache_head * PAGE_SIZE, 1.0)
+            tl.store(CACHE + target, lo)
+            tl.store(CACHE + target + 128, hi)

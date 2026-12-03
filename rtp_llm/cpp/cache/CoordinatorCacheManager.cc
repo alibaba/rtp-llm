@@ -1,7 +1,9 @@
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <optional>
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
@@ -304,6 +306,23 @@ void CoordinatorCacheManager::attachBlockTreeCache(BlockTreeCachePtr block_tree_
     block_tree_cache_ = std::move(block_tree_cache);
     for (const auto& group : cacheGroups()) {
         const std::string tag = group->tag();
+        if (group->blockPool()->sharedExtents()) {
+            const std::string sibling_tag = tag == "full" ? "linear" : "full";
+            const auto        pool        = group->blockPool();
+            group->setEvictCallback([cache = block_tree_cache_, tag, sibling_tag, pool](size_t need_blocks) {
+                const size_t before = pool->freeBlocksNum();
+                cache->evictForGroup(tag, need_blocks);
+                const size_t required = before + need_blocks;
+                for (size_t free = pool->freeBlocksNum(); free < required; free = pool->freeBlocksNum()) {
+                    if (cache->evictForGroup(sibling_tag, 1) <= 0) {
+                        break;
+                    }
+                }
+                const size_t after = pool->freeBlocksNum();
+                return after > before ? after - before : 0;
+            });
+            continue;
+        }
         group->setEvictCallback([cache = block_tree_cache_, tag](size_t need_blocks) {
             const int reclaimed = cache->evictForGroup(tag, need_blocks);
             return reclaimed > 0 ? static_cast<size_t>(reclaimed) : 0;
@@ -1628,6 +1647,29 @@ bool CoordinatorCacheManager::doInit() {
     std::vector<DeviceBlockPoolConfig> group_pool_configs;
     group_pool_configs.reserve(static_cast<size_t>(group_nums));
     const auto& topology_groups = config_.topology().groups();
+    const auto  shared_geometry =
+        config_.use_shared_kv_ssm_pool ? std::optional(config_.sharedKvSsmPoolGeometry()) : std::nullopt;
+    std::shared_ptr<SharedCacheExtents> shared_extents;
+    size_t                              shared_extent_count = 0;
+    if (shared_geometry) {
+        const auto&  geometry      = *shared_geometry;
+        const size_t full_blocks   = config_.group("full").block_num - 1;
+        const size_t linear_blocks = config_.group("linear").block_num - 1;
+        shared_extent_count        = full_blocks / geometry.fullBlocksPerExtent();
+        RTP_LLM_CHECK(full_blocks == shared_extent_count * geometry.fullBlocksPerExtent()
+                      && linear_blocks == shared_extent_count * geometry.linearBlocksPerExtent()
+                      && shared_extent_count + 1 <= std::numeric_limits<size_t>::max() / geometry.extent_bytes);
+        shared_extents = std::make_shared<SharedCacheExtents>(
+            shared_extent_count, std::max(geometry.fullBlocksPerExtent(), geometry.linearBlocksPerExtent()));
+        RTP_LLM_LOG_INFO("Qwen4 shared KV/SSM storage: extents=%zu extent_bytes=%zu full_blocks_per_extent=%zu "
+                         "linear_blocks_per_extent=%zu total_size=%zu bytes",
+                         shared_extent_count,
+                         geometry.extent_bytes,
+                         geometry.fullBlocksPerExtent(),
+                         geometry.linearBlocksPerExtent(),
+                         (shared_extent_count + 1) * geometry.extent_bytes);
+    }
+    bool counted_shared_backing = false;
     for (const auto& group : topology_groups) {
         const int              group_id    = static_cast<int>(group_pool_configs.size());
         DeviceBlockPoolConfig  pool_config = DeviceBlockPoolConfigHelper::createConfigForGroup(config_, group);
@@ -1646,10 +1688,33 @@ bool CoordinatorCacheManager::doInit() {
             return false;
         }
         const auto tag        = group.tag;
+        if (shared_geometry && (tag == "full" || tag == "linear")) {
+            const auto&  geometry                = *shared_geometry;
+            const bool   is_full                 = tag == "full";
+            const size_t page_bytes              = is_full ? geometry.full_block_bytes : geometry.linear_block_bytes;
+            pool_config.shared_extents           = shared_extents;
+            pool_config.blocks_per_extent        = geometry.extent_bytes / page_bytes;
+            pool_config.shared_group_block_bytes = page_bytes;
+            pool_config.total_size_bytes         = (shared_extent_count + 1) * geometry.extent_bytes;
+            // Page zero is an unused dummy. Both groups' first live page starts
+            // exactly at the first shared extent, regardless of page width.
+            size_t offset = geometry.extent_bytes - page_bytes;
+            for (auto& layout : pool_config.memory_layouts) {
+                layout.kv_cache_offset_bytes = offset;
+                offset += layout.layer_num * layout.kv_block_stride_bytes;
+                layout.kv_scale_offset_bytes = offset;
+                offset += layout.layer_num * layout.kv_scale_stride_bytes;
+            }
+            RTP_LLM_CHECK(offset <= geometry.extent_bytes);
+        }
         const auto group_type = group.policy.group_type;
         appendPoolSummary(pool_summary, has_pool, group_id, tag, group_type, pool_config);
-        pool_total_bytes += pool_config.total_size_bytes;
-        pool_total_blocks += pool_config.physical_block_count;
+        if (!pool_config.shared_extents || !counted_shared_backing) {
+            pool_total_bytes += pool_config.total_size_bytes;
+            pool_total_blocks +=
+                pool_config.shared_extents ? shared_extent_count + 1 : pool_config.physical_block_count;
+            counted_shared_backing |= pool_config.shared_extents != nullptr;
+        }
         group_pool_configs.push_back(std::move(pool_config));
     }
 
@@ -1664,14 +1729,18 @@ bool CoordinatorCacheManager::doInit() {
     }
 
     int group_id = 0;
+    torch::Tensor shared_backing;
     for (const auto& cache_group : topology_groups) {
         const auto& pool_config = group_pool_configs[static_cast<size_t>(group_id)];
         const auto  group_type  = cache_group.policy.group_type;
         auto group_pool = std::make_shared<DeviceBlockPool>(std::make_shared<const DeviceBlockPoolConfig>(pool_config));
-        RTP_LLM_CHECK_WITH_INFO(group_pool->init(),
+        RTP_LLM_CHECK_WITH_INFO(group_pool->init(pool_config.shared_extents ? shared_backing : torch::Tensor{}),
                                 "Failed to initialize block pool %s(group %d)",
                                 pool_config.pool_name.c_str(),
                                 group_id);
+        if (pool_config.shared_extents && !shared_backing.defined()) {
+            shared_backing = group_pool->backingBuffer();
+        }
 
         SingleTypeCacheManagerPtr group;
         if (group_type == CacheGroupType::LINEAR) {
@@ -1803,12 +1872,14 @@ GroupedCacheLayerLayout CoordinatorCacheManager::allLayerCacheBase() const {
         std::vector<BlockBufferPtrInfo> layers(topology->layers().size());
         const auto                      layer_tensors = kv_cache_groups_[group_id]->allLayerCacheBase();
         const auto                      scale_tensors = kv_cache_groups_[group_id]->allLayerScaleCacheBase();
+        const bool shared_backing = kv_cache_groups_[group_id]->blockPool()->sharedExtents() != nullptr;
         for (const auto& [layer_id, tensor] : layer_tensors) {
             RTP_LLM_CHECK_WITH_INFO(layer_id >= 0 && static_cast<size_t>(layer_id) < layers.size(),
                                     "layer_id %d out of group kv layout range %zu",
                                     layer_id,
                                     layers.size());
             layers[static_cast<size_t>(layer_id)].kv_addr = tensor;
+            layers[static_cast<size_t>(layer_id)].shared_backing = shared_backing;
         }
         for (const auto& [layer_id, tensor] : scale_tensors) {
             RTP_LLM_CHECK_WITH_INFO(layer_id >= 0 && static_cast<size_t>(layer_id) < layers.size(),
@@ -1975,7 +2046,9 @@ void CoordinatorCacheManager::blockBatchCopyByGroup(const std::vector<TaggedBloc
 size_t CoordinatorCacheManager::freeBlocksNum() const {
     size_t total = 0;
     for (const auto& pool : group_block_pools_) {
-        total += pool->freeBlocksNum();
+        if (!pool->sharedExtents() || pool->poolName() == "full") {
+            total += pool->freeBlocksNum();
+        }
     }
     return total;
 }
@@ -1983,7 +2056,7 @@ size_t CoordinatorCacheManager::freeBlocksNum() const {
 size_t CoordinatorCacheManager::availableBlocksNum() const {
     size_t total = 0;
     for (const auto& pool : group_block_pools_) {
-        if (pool) {
+        if (pool && (!pool->sharedExtents() || pool->poolName() == "full")) {
             total += pool->availableBlocksNum();
         }
     }
@@ -2036,7 +2109,9 @@ size_t CoordinatorCacheManager::totalTokensNum() const {
 size_t CoordinatorCacheManager::totalBlocksNum() const {
     size_t total = 0;
     for (const auto& pool : group_block_pools_) {
-        total += pool->totalBlocksNum();
+        if (!pool->sharedExtents() || pool->poolName() == "full") {
+            total += pool->totalBlocksNum();
+        }
     }
     return total;
 }
@@ -2079,6 +2154,9 @@ size_t CoordinatorCacheManager::totalReservableFreeBlocks() const {
             || !kv_cache_groups_[group_id]->isReservable() || groups[group_id].policy.explicit_block_num > 0) {
             continue;
         }
+        if (group_block_pools_[group_id]->sharedExtents() && groups[group_id].tag == "linear") {
+            continue;
+        }
         total += group_block_pools_[group_id]->freeBlocksNum();
     }
     return total;
@@ -2092,7 +2170,8 @@ size_t CoordinatorCacheManager::reserveBlocksForPool(size_t group_id) const {
     const auto& groups = config_.topology().groups();
     if (group_id >= group_block_pools_.size() || group_id >= kv_cache_groups_.size() || !group_block_pools_[group_id]
         || !kv_cache_groups_[group_id] || !kv_cache_groups_[group_id]->isReservable()
-        || groups[group_id].policy.explicit_block_num > 0) {
+        || groups[group_id].policy.explicit_block_num > 0
+        || (group_block_pools_[group_id]->sharedExtents() && groups[group_id].tag == "linear")) {
         return 0;
     }
 
@@ -2100,7 +2179,8 @@ size_t CoordinatorCacheManager::reserveBlocksForPool(size_t group_id) const {
     for (size_t current_group_id = 0; current_group_id < group_block_pools_.size(); ++current_group_id) {
         if (!group_block_pools_[current_group_id] || current_group_id >= kv_cache_groups_.size()
             || !kv_cache_groups_[current_group_id] || !kv_cache_groups_[current_group_id]->isReservable()
-            || groups[current_group_id].policy.explicit_block_num > 0) {
+            || groups[current_group_id].policy.explicit_block_num > 0
+            || (group_block_pools_[current_group_id]->sharedExtents() && groups[current_group_id].tag == "linear")) {
             continue;
         }
         total_reservable_blocks += group_block_pools_[current_group_id]->totalBlocksNum();
@@ -2139,7 +2219,8 @@ CoordinatorCacheManager::evaluateInitCapacityImpl(const MallocInfo&             
         const auto& groups = config_.topology().groups();
         for (size_t group_id = 0; group_id < group_block_pools_.size(); ++group_id) {
             if (!group_block_pools_[group_id] || group_id >= kv_cache_groups_.size() || !kv_cache_groups_[group_id]
-                || !kv_cache_groups_[group_id]->isReservable() || groups[group_id].policy.explicit_block_num > 0) {
+                || !kv_cache_groups_[group_id]->isReservable() || groups[group_id].policy.explicit_block_num > 0
+                || (group_block_pools_[group_id]->sharedExtents() && groups[group_id].tag == "linear")) {
                 continue;
             }
             total_reservable_blocks += group_block_pools_[group_id]->totalBlocksNum();
@@ -2149,6 +2230,11 @@ CoordinatorCacheManager::evaluateInitCapacityImpl(const MallocInfo&             
     MallocStatus            status = MallocStatus::NONE;
     const RequiredPositions no_required_positions;
     const auto&             topology_groups = config_.topology().groups();
+    const SharedCacheExtents* shared_extents  = nullptr;
+    std::array<size_t, 2>     shared_total_demand{};
+    std::array<size_t, 2>     shared_free_demand{};
+    std::array<int, 2>        shared_group_ids{{-1, -1}};
+    size_t                    total_shared_extents = 0;
     for (int group_id = 0; group_id < static_cast<int>(kv_cache_groups_.size()); ++group_id) {
         const size_t group_index            = static_cast<size_t>(group_id);
         const auto&  tag                    = topology_groups[group_index].tag;
@@ -2173,9 +2259,20 @@ CoordinatorCacheManager::evaluateInitCapacityImpl(const MallocInfo&             
         const auto   demand       = initBlockDemand(malloc_info, planned_blocks, tag);
         const size_t group_reserve_blocks =
             (!kv_cache_groups_[group_index]->isReservable()
-             || topology_groups[group_index].policy.explicit_block_num > 0 || total_reservable_blocks == 0) ?
+             || topology_groups[group_index].policy.explicit_block_num > 0 || total_reservable_blocks == 0
+             || (pool->sharedExtents() && topology_groups[group_index].tag == "linear")) ?
                 0 :
                 reserve_blocks * total_blocks / total_reservable_blocks;
+
+        if (pool->sharedExtents()) {
+            shared_extents            = pool->sharedExtents();
+            const size_t extent_class = pool->blocksPerExtent() == 1 ? 0 : 1;
+            shared_total_demand[extent_class] += demand.retained_blocks + planned_blocks + group_reserve_blocks;
+            shared_free_demand[extent_class] += demand.additional_blocks + group_reserve_blocks;
+            shared_group_ids[extent_class] = group_id;
+            total_shared_extents           = total_blocks / pool->blocksPerExtent();
+            continue;
+        }
 
         if (demand.retained_blocks > total_blocks || planned_blocks > total_blocks - demand.retained_blocks
             || group_reserve_blocks > total_blocks - demand.retained_blocks - planned_blocks) {
@@ -2223,6 +2320,27 @@ CoordinatorCacheManager::evaluateInitCapacityImpl(const MallocInfo&             
             }
             // Keep scanning: a later pool may turn this into a permanent verdict.
             status = MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED;
+        }
+    }
+    if (shared_extents) {
+        const size_t ratio = shared_extents->smallBlocksPerExtent();
+        if (shared_total_demand[0] > total_shared_extents
+            || shared_total_demand[1] > (total_shared_extents - shared_total_demand[0]) * ratio) {
+            return MallocStatus::PERMANENT_RESOURCE_EXHAUSTED;
+        }
+        if (mode == InitCapacityMode::TOTAL_AND_AVAILABLE && status == MallocStatus::NONE
+            && !shared_extents->canAllocate(shared_free_demand[0], shared_free_demand[1])) {
+            const size_t small_need = shared_free_demand[1] + shared_free_demand[0] * ratio;
+            const auto   ensure     = [&](int group_id, size_t required) {
+                if (group_id >= 0 && required <= static_cast<size_t>(std::numeric_limits<int>::max())) {
+                    kv_cache_groups_[static_cast<size_t>(group_id)]->ensureFreeBlocks(static_cast<int>(required));
+                }
+            };
+            ensure(shared_group_ids[1], small_need);
+            ensure(shared_group_ids[0], shared_free_demand[0]);
+            if (!shared_extents->canAllocate(shared_free_demand[0], shared_free_demand[1])) {
+                return MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED;
+            }
         }
     }
     return status;

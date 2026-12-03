@@ -1,6 +1,7 @@
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -66,8 +67,19 @@ void addBudgetBytes(size_t& total, size_t bytes, size_t count = 1) {
 
 KVCacheBlockBudget blockBudgetForConfig(const CacheConfig& config) {
     KVCacheBlockBudget budget;
+    if (config.use_shared_kv_ssm_pool) {
+        const auto geometry      = config.sharedKvSsmPoolGeometry();
+        budget.paged_block_bytes = geometry.full_block_bytes;
+        // Reserve the physical dummy extent, rounding of the FULL capacity and
+        // the requested initial LINEAR footprint. Either group may use the
+        // latter after startup. All other groups still use the normal planner.
+        addBudgetBytes(budget.explicit_pool_reserve_bytes, geometry.extent_bytes, geometry.linear_reserve_extents + 2);
+    }
     for (size_t gid = 0; gid < config.topology().groups().size(); ++gid) {
         const auto& group          = config.topology().groups()[gid];
+        if (config.use_shared_kv_ssm_pool && (group.tag == "full" || group.tag == "linear")) {
+            continue;
+        }
         size_t      group_bytes    = 0;
         const auto  append_segment = [&](const CacheConfig& source, const GroupBase& segment, bool main) {
             const auto   layer_ids = source.layerIdsForGroup(segment.tag);
@@ -409,6 +421,27 @@ CacheConfig CacheConfigCreator::createBasicConfig(const ModelConfig&       model
                                                   uint32_t                 global_layer_begin) {
     auto config =
         createConfigFromDescs(model_config, parallelism_config, kv_cache_config, gen_num_per_cycle, global_layer_begin);
+    const char* shared_pool = std::getenv("RTP_QWEN4_SHARED_KV_SSM_POOL");
+    if (model_config.model_type == "qwen4_exp" && shared_pool && std::string_view(shared_pool) == "1") {
+        RTP_LLM_CHECK_WITH_INFO(model_config.attn_config.is_sparse && model_config.attn_config.use_sparse_gqa_fmha,
+                                "Qwen4 shared KV/SSM storage requires sparse QSA attention");
+        RTP_LLM_CHECK_WITH_INFO(parallelism_config.pp_size == 1, "Qwen4 shared KV/SSM storage requires PP1");
+        RTP_LLM_CHECK_WITH_INFO(!kv_cache_config.enable_remote_cache,
+                                "Qwen4 shared KV/SSM storage does not support remote block-tier registration");
+        const auto& groups    = config.groups();
+        const auto  has_group = [&](const char* tag, KVCacheSpecType type) {
+            return std::any_of(groups.begin(), groups.end(), [&](const GroupBase& group) {
+                return group.tag == tag && group.spec && group.spec->type == type
+                       && group.policy.memory_placement == CacheMemoryPlacement::DEVICE
+                       && group.kernelBlocksPerKvBlock() == 1;
+            });
+        };
+        RTP_LLM_CHECK_WITH_INFO(has_group("full", KVCacheSpecType::MultiHeadAttention)
+                                    && has_group("linear", KVCacheSpecType::LinearAttention),
+                                "Qwen4 shared KV/SSM storage requires device-resident full and linear groups with one "
+                                "kernel page per physical block");
+        config.use_shared_kv_ssm_pool = true;
+    }
     RTP_LLM_CHECK_WITH_INFO(kv_cache_config.reuse_cache_tail_blocks > 0, "reuse_cache_tail_blocks must be positive");
     config.reuse_cache_tail_blocks = kv_cache_config.reuse_cache_tail_blocks;
     auto groups                    = config.topology().groups();
@@ -421,6 +454,11 @@ CacheConfig CacheConfigCreator::createBasicConfig(const ModelConfig&       model
                                     && override_blocks <= static_cast<uint32_t>(std::numeric_limits<int>::max()),
                                 "pool blocks for tag=%s must be 0 or in [2, INT_MAX]",
                                 group.tag.c_str());
+        if (config.use_shared_kv_ssm_pool && group.tag == "linear") {
+            config.shared_pool_min_linear_blocks = override_blocks;
+            group.policy.explicit_block_num      = 0;
+            continue;
+        }
         if (override_blocks > 0 && group.policy.explicit_block_num == 0) {
             group.policy.explicit_block_num     = override_blocks;
             group.policy.charge_to_paged_budget = group.policy.memory_placement == CacheMemoryPlacement::DEVICE;
@@ -448,6 +486,7 @@ CacheConfig CacheConfigCreator::createWarmupConfig(const ModelConfig&       mode
     auto       config =
         createBasicConfig(stage_model_config, parallelism_config, kv_cache_config, gen_num_per_cycle, range.begin);
     config.model_has_multiple_cache_groups = modelHasMultipleCacheGroups(model_config);
+    config.use_shared_kv_ssm_pool          = false;
     config.finalizeBlockNums(2, RuntimeConfig{});
     auto groups = config.topology().groups();
     for (auto& group : groups) {

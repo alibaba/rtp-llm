@@ -5,6 +5,7 @@ known. Target and draft build independent snapshots; pickle preserves them.
 """
 
 import json
+import os
 from copy import deepcopy
 from dataclasses import dataclass
 
@@ -382,6 +383,27 @@ def validate_qwen4_runtime(config, parallelism):
     kv_cache_dtype = getattr(attn_config, "kv_cache_dtype", KvCacheDataType.BASE)
     if kv_cache_dtype not in (KvCacheDataType.BASE, KvCacheDataType.FP8):
         raise RuntimeError("qwen4_exp QSA requires BF16 or scaled FP8 KV cache")
+    native_fp8_attn = os.getenv("RTP_QWEN4_NATIVE_FP8_ATTN") == "1"
+    fp8_indexer = os.getenv("RTP_QWEN4_FP8_INDEXER") == "1"
+    shared_kv_ssm_pool = os.getenv("RTP_QWEN4_SHARED_KV_SSM_POOL") == "1"
+    if native_fp8_attn and kv_cache_dtype != KvCacheDataType.FP8:
+        raise RuntimeError("RTP_QWEN4_NATIVE_FP8_ATTN=1 requires FP8_KV_CACHE=1")
+    if (
+        shared_kv_ssm_pool
+        and kv_cache_dtype == KvCacheDataType.FP8
+        and not native_fp8_attn
+    ):
+        raise RuntimeError(
+            "Qwen4 shared KV/SSM storage with FP8 KV requires "
+            "RTP_QWEN4_NATIVE_FP8_ATTN=1"
+        )
+    if (native_fp8_attn or fp8_indexer or shared_kv_ssm_pool) and os.getenv(
+        "RTP_BATCH_INVARIANT"
+    ) == "1":
+        raise RuntimeError(
+            "Qwen4 FP8 attention, FP8 indexer and shared KV/SSM storage "
+            "require RTP_BATCH_INVARIANT=0"
+        )
     cp = getattr(parallelism, "prefill_cp_config", None)
     if cp is not None and (cp.is_enabled() or cp.is_prefill_enabled()):
         raise RuntimeError(

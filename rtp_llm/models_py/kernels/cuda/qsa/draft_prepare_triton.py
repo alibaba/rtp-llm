@@ -81,7 +81,8 @@ def _prepare_draft_qsa(
     second = (rotated * sine).to(tl.bfloat16).to(tl.float32)
     result = tl.where(col < 64, (first + second).to(tl.bfloat16), value)
     tl.store(PADDED + (row * H + head) * 128 + col, result)
-    tl.store(WEIGHTS + row * H + head, 0.08838834764831845)
+    if WEIGHTS is not None:
+        tl.store(WEIGHTS + row * H + head, 0.08838834764831845)
     if head == 0:
         # Writer RoPE remains in packed order, unlike the padded scorer query.
         if FROM_METADATA:

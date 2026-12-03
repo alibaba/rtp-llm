@@ -172,6 +172,13 @@ test_suite(
 ]
 
 # Manual DP8/EP8 text smoke. Set QWEN4_M11_CHECKPOINT.
+_QWEN4_M11_MTP_SMOKE_ARGS = "--enable_cuda_graph 1 --decode_capture_config 1 --use_batch_decode_scheduler 0 --sp_type mtp --sp_model_type qwen4_exp_mtp --sp_act_type BF16 --sp_quantization MXFP8 --gen_num_per_cycle 3"
+_QWEN4_M11_SMOKE_ENV = {
+    "QWEN4_GDN_BACKEND": "flashinfer",
+    "QWEN4_QSA_INDEXER_BACKEND": "flashinfer",
+    "QWEN4_QSA_FUSED_INDEXER_PREP": "1",
+}
+
 [
     custom_smoke_test(
         name = name,
@@ -179,16 +186,22 @@ test_suite(
         smoke_args = "--load_method scratch --act_type BF16 --quantization MXFP8 --tp_size 1 --dp_size 8 --ep_size 8 --world_size 8 --moe_strategy mega_moe_se --use_deepep_moe 0 --vit_separation 2 --max_seq_len 8192 --max_batch_tokens_size 8192 --seq_size_per_block 128 --kernel_seq_size_per_block 128 --kv_cache_mem_mb 8192 --linear_pool_blocks 8 --enable_fp32_lm_head 0 --warm_up 0 --reuse_cache 1 --reuse_cache_tail_blocks 4 --prefill_chunk_size 0 " + decode_args,
         gpu_type = ["SM103_CU13"],
         tags = ["manual"],
-        test_envs = {
-            "QWEN4_GDN_BACKEND": "flashinfer",
-            "QWEN4_QSA_INDEXER_BACKEND": "flashinfer",
-            "QWEN4_QSA_FUSED_INDEXER_PREP": "1",
-        },
+        test_envs = dict(_QWEN4_M11_SMOKE_ENV.items() + extra_env.items()),
         data = ["//rtp_llm:sdk"],
     )
-    for name, decode_args in [
-        ("qwen4_m11_mxfp4_sm10x", "--enable_cuda_graph 0"),
-        ("qwen4_m11_mxfp4_sm10x_mtp", "--enable_cuda_graph 1 --decode_capture_config 1 --use_batch_decode_scheduler 0 --sp_type mtp --sp_model_type qwen4_exp_mtp --sp_act_type BF16 --sp_quantization MXFP8 --gen_num_per_cycle 3"),
+    for name, decode_args, extra_env in [
+        ("qwen4_m11_mxfp4_sm10x", "--enable_cuda_graph 0", {}),
+        ("qwen4_m11_mxfp4_sm10x_mtp", _QWEN4_M11_MTP_SMOKE_ARGS, {}),
+        (
+            "qwen4_m11_mxfp4_sm10x_mtp_fp8_shared_cache",
+            _QWEN4_M11_MTP_SMOKE_ARGS + " --fp8_kv_cache 1",
+            {
+                "RTP_FP8_ATTN_EXECUTION_LOG": "1",
+                "RTP_QWEN4_NATIVE_FP8_ATTN": "1",
+                "RTP_QWEN4_FP8_INDEXER": "1",
+                "RTP_QWEN4_SHARED_KV_SSM_POOL": "1",
+            },
+        ),
     ]
 ]
 

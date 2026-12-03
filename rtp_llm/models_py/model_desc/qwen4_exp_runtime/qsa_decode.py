@@ -13,6 +13,7 @@ from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import (
 )
 from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_cache_views import (
     _block_table,
+    _indexer_payload_dtype,
     _indexer_position_pool_and_table,
     _typed_2d_pool,
     _validate_required_blocks,
@@ -21,6 +22,7 @@ from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_selection import (
     select_qsa_paged_tokens,
 )
 from rtp_llm.models_py.modules.qwen4_exp.qsa.flashinfer_indexer import (
+    log_fp8_indexer_execution,
     prepare_flashinfer_decode_selection,
     try_flashinfer_decode_selection,
     use_flashinfer_indexer,
@@ -110,10 +112,11 @@ def select_decode_tokens(
         self.indexer_kv_cache,
         tag=INDEXER_KV_TAG,
         storage_dtype=torch.uint8,
-        payload_dtype=torch.bfloat16,
+        payload_dtype=_indexer_payload_dtype(),
         entries=kv_entries_per_block,
         width=head_dim,
     )
+    fp8 = kv_pool.dtype == torch.float8_e4m3fn
     state_pool = _typed_2d_pool(
         self.indexer_state_cache,
         tag=INDEXER_STATE_TAG,
@@ -159,7 +162,9 @@ def select_decode_tokens(
         and position_ids.is_contiguous()
         and use_fused_indexer_prep()
     ):
-        recipe = prepare_flashinfer_decode_selection(q, kv_pool, kv_table)
+        recipe = prepare_flashinfer_decode_selection(
+            q, kv_pool, kv_table, prepared_query_dtype=kv_pool.dtype
+        )
         if recipe is not None:
             from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_decode import (
                 try_prepare_fused_decode,
@@ -395,35 +400,43 @@ def select_decode_tokens(
             pool_completed_keys=getattr(indexer, "pool_completed_keys", None),
         )
 
-    rotated_q = apply_partial_rope(
-        q, current_cos.unsqueeze(1), current_sin.unsqueeze(1)
-    )
-    if (
+    flashinfer = (
         not batch_invariant
-        and not self.is_mtp_draft
+        and (not self.is_mtp_draft or fp8)
         and ratio == 4
         and token_budget == 2048
         and use_flashinfer_indexer()
-    ):
+    )
+    rotated_q = apply_partial_rope(
+        q,
+        current_cos.unsqueeze(1),
+        current_sin.unsqueeze(1),
+        **({"output_dtype": kv_pool.dtype} if fp8 and flashinfer else {}),
+    )
+    if flashinfer:
         selected = try_flashinfer_decode_selection(
             rotated_q, kv_pool, kv_table, visible_token_lengths
         )
         if selected is not None:
             return selected
 
-    get_weights = getattr(indexer, "score_weights", None)
-    score_weights = get_weights(batch_size, q.device) if callable(get_weights) else None
-    if score_weights is None:
-        score_weights = torch.full(
-            (batch_size, head_num),
-            1.0 / math.sqrt(head_dim),
-            dtype=torch.float32,
-            device=q.device,
-        )
+    score_weights = None
+    if not fp8:
+        get_weights = getattr(indexer, "score_weights", None)
+        if callable(get_weights):
+            score_weights = get_weights(batch_size, q.device)
+        if score_weights is None:
+            score_weights = torch.full(
+                (batch_size, head_num),
+                1.0 / math.sqrt(head_dim),
+                dtype=torch.float32,
+                device=q.device,
+            )
     from rtp_llm.models_py.kernels.cuda.qsa.indexer_paged_score import (
         qsa_paged_indexer_score,
     )
 
+    score_columns = compressed_capacity if fp8 and graph_decode else host_max_compressed
     block_logits = qsa_paged_indexer_score(
         rotated_q.unsqueeze(1).contiguous(),
         score_weights,
@@ -434,8 +447,10 @@ def select_decode_tokens(
         # _validate_required_blocks checked every visible physical ID;
         # the score kernel also masks invalid IDs before reading the pool.
         validate_block_table=False,
-        max_ctx_len=host_max_compressed,
+        max_ctx_len=score_columns,
     )
+    if fp8 and score_columns:
+        log_fp8_indexer_execution("decode", "triton_e4m3")
     return select_qsa_paged_tokens(
         block_logits,
         visible_token_lengths,

@@ -99,6 +99,74 @@ TEST(DeviceBlockPoolTest, InitKeepsBlockZeroInvalid) {
     EXPECT_NE(*block, 0);
 }
 
+TEST(DeviceBlockPoolTest, SharedExtentsBorrowAndReturnStorageAfterFinalTreeReference) {
+    constexpr size_t extent_bytes           = 512;
+    constexpr size_t full_bytes             = 128;
+    constexpr size_t extent_count           = 2;
+    constexpr size_t full_blocks_per_extent = extent_bytes / full_bytes;
+    auto             shared      = std::make_shared<SharedCacheExtents>(extent_count, full_blocks_per_extent);
+    const auto       make_config = [&](const char* name, size_t block_bytes, bool fp8) {
+        auto config                      = std::make_shared<DeviceBlockPoolConfig>();
+        config->pool_name                = name;
+        config->shared_extents           = shared;
+        config->shared_group_block_bytes = block_bytes;
+        config->blocks_per_extent        = extent_bytes / block_bytes;
+        config->physical_block_count     = extent_count * config->blocks_per_extent + 1;
+        config->total_size_bytes         = (extent_count + 1) * extent_bytes;
+        MemoryLayoutConfig layout;
+        layout.block_num                = static_cast<uint32_t>(config->physical_block_count);
+        layout.layer_num                = 1;
+        layout.dtype                    = fp8 ? TYPE_FP8_E4M3 : TYPE_BF16;
+        layout.kv_block_stride_bytes    = 64;
+        layout.kv_cache_offset_bytes    = extent_bytes - block_bytes;
+        layout.kv_block_pool_size_bytes = layout.block_num * layout.kv_block_stride_bytes;
+        if (fp8) {
+            layout.enable_kv_scale          = true;
+            layout.kv_scale_offset_bytes    = layout.kv_cache_offset_bytes + layout.kv_block_stride_bytes;
+            layout.kv_scale_stride_bytes    = 16;
+            layout.kv_scale_pool_size_bytes = layout.block_num * layout.kv_scale_stride_bytes;
+        }
+        config->memory_layouts.push_back(layout);
+        return config;
+    };
+    DeviceBlockPool full(make_config("full", full_bytes, true));
+    DeviceBlockPool linear(make_config("linear", extent_bytes, false));
+    ASSERT_TRUE(full.init());
+    ASSERT_TRUE(linear.init(full.backingBuffer()));
+    EXPECT_EQ(full.getBaseAddress(), linear.getBaseAddress());
+    EXPECT_EQ(full.allLayerCacheBase().front().stride(0), full_bytes);
+    EXPECT_EQ(full.allLayerScaleCacheBase().front().stride(0), full_bytes / sizeof(float));
+    EXPECT_EQ(linear.allLayerCacheBase().front().stride(0), extent_bytes / 2);
+
+    const auto full_pages = full.malloc(full_blocks_per_extent);
+    ASSERT_TRUE(full_pages);
+    EXPECT_EQ(*full_pages, (BlockIdList{1, 2, 3, 4}));
+    full.incRef(*full_pages);
+    full.incTreeRef(1, BlockTreeRefType::CACHE);
+    const auto live_ssm = linear.malloc();
+    ASSERT_EQ(live_ssm, 2);
+    linear.incRef(*live_ssm);
+    EXPECT_FALSE(linear.malloc());
+    EXPECT_EQ(full.freeBlocksNum(), 0);
+    EXPECT_EQ(linear.convertIndexToBuffer(0, *live_ssm).front().size_bytes, 64);
+    EXPECT_EQ(full.convertIndexToBuffer(0, 1).back().size_bytes, 16);
+
+    full.decRef(*full_pages);
+    EXPECT_EQ(full.freeBlocksNum(), full_blocks_per_extent - 1);
+    EXPECT_FALSE(linear.malloc());
+    const void* released_address = full.convertIndexToAddr(0, 1).kv_addr;
+    full.decTreeRef(1, BlockTreeRefType::CACHE);
+    const auto reclaimed_ssm = linear.malloc();
+    ASSERT_EQ(reclaimed_ssm, 1);
+    linear.incRef(*reclaimed_ssm);
+    EXPECT_EQ(linear.convertIndexToAddr(0, *reclaimed_ssm).kv_addr, released_address);
+    EXPECT_EQ(full.freeBlocksNum(), 0);
+
+    linear.decRef(BlockIdList{*live_ssm, *reclaimed_ssm});
+    EXPECT_EQ(full.freeBlocksNum(), extent_count * full_blocks_per_extent);
+    EXPECT_EQ(linear.freeBlocksNum(), extent_count);
+}
+
 TEST(DeviceBlockPoolTest, ConstructorRejectsInvalidConfigMatrix) {
     std::shared_ptr<const DeviceBlockPoolConfig> null_config;
     EXPECT_ANY_THROW(static_cast<void>(DeviceBlockPool(null_config)));

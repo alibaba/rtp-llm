@@ -359,6 +359,36 @@ class IndexerPrefillTritonTest(unittest.TestCase):
                 offset += length
             restore_indexer_cache(result["undo"])
 
+    def test_fp8_prefill_transcodes_only_pooled_keys_and_restores_exact_bytes(self):
+        if torch.cuda.get_device_capability() < (8, 9):
+            self.skipTest("E4M3 conversion requires SM89+")
+        lengths = [129, 257]
+        args = list(self.inputs(lengths))
+        baseline = write_zero_prefix_prefill(
+            *args, page_size=128, norm_eps=1e-6, emit_dense_keys=True
+        )
+        expected_pool = args[6].to(torch.float8_e4m3fn).view(torch.uint8)
+        expected_state = args[8].clone()
+        restore_indexer_cache(baseline["undo"])
+        args[6] = args[6].to(torch.float8_e4m3fn)
+        before = args[6].view(torch.uint8).clone(), args[8].clone()
+        result = write_zero_prefix_prefill(
+            *args, page_size=128, norm_eps=1e-6, emit_dense_keys=True
+        )
+        self.assertIsNotNone(result)
+        torch.testing.assert_close(args[6].view(torch.uint8), expected_pool)
+        torch.testing.assert_close(args[8], expected_state, rtol=0, atol=0)
+        for request, length in enumerate(lengths):
+            got = result["block_keys"][request, : length // 4]
+            expected = baseline["block_keys"][request, : length // 4]
+            torch.testing.assert_close(
+                got.view(torch.uint8),
+                expected.to(torch.float8_e4m3fn).view(torch.uint8),
+            )
+        restore_indexer_cache(result["undo"])
+        torch.testing.assert_close(args[6].view(torch.uint8), before[0])
+        torch.testing.assert_close(args[8], before[1], rtol=0, atol=0)
+
     def test_ragged_long_prefill_cache_metadata_and_rollback(self):
         for lengths in ([1, 3], [4, 7, 127, 128, 129, 257], [4096, 131]):
             with self.subTest(lengths=lengths):

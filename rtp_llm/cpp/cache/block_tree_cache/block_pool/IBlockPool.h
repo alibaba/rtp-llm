@@ -34,12 +34,61 @@ enum class BlockTreeRefType : uint8_t {
 
 constexpr size_t kBlockTreeRefTypeCount = static_cast<size_t>(BlockTreeRefType::COUNT);
 
+// Two cache groups can use the same backing extents. An extent either holds one
+// large block or a set of equally sized small blocks. Packing into occupied
+// extents first preserves large-block capacity.
+class SharedCacheExtents {
+public:
+    SharedCacheExtents(size_t extent_count, size_t small_blocks_per_extent);
+
+    std::optional<BlockIdList> allocate(size_t count, size_t blocks_per_extent);
+    void                       release(BlockIdxType block, size_t blocks_per_extent);
+    size_t                     freeBlocks(size_t blocks_per_extent) const;
+    bool                       canAllocate(size_t large_blocks, size_t small_blocks) const;
+    size_t                     smallBlocksPerExtent() const {
+        return small_blocks_per_extent_;
+    }
+
+private:
+    class ExtentList {
+    public:
+        explicit ExtentList(size_t extent_count);
+        bool empty() const {
+            return entries_.empty();
+        }
+        size_t size() const {
+            return entries_.size();
+        }
+        size_t last() const {
+            return entries_.back();
+        }
+        void insert(size_t extent);
+        void remove(size_t extent);
+
+    private:
+        std::vector<size_t> positions_;
+        std::vector<size_t> entries_;
+    };
+
+    size_t freeBlocksNoLock(size_t blocks_per_extent) const;
+
+    const size_t         small_blocks_per_extent_;
+    mutable std::mutex   mutex_;
+    ExtentList           empty_extents_;
+    ExtentList           partial_extents_;
+    std::vector<size_t>  occupancy_;
+    std::vector<uint8_t> small_block_used_;
+    size_t               free_small_blocks_;
+};
+
 struct BlockPoolConfigBase {
     virtual ~BlockPoolConfigBase() = default;
 
     BlockPoolType pool_type{BlockPoolType::DEVICE};
     std::string   pool_name;
     size_t        physical_block_count{0};
+    std::shared_ptr<SharedCacheExtents> shared_extents;
+    size_t                              blocks_per_extent{1};
 };
 
 // IBlockPool owns allocation and Tree-internal lifetime shared by Device, Host, and Disk.
@@ -80,6 +129,14 @@ public:
     size_t availableBlocksNum() const;
     size_t usedBlocksNum() const;
     size_t activeBlocksNum() const;
+
+    const SharedCacheExtents* sharedExtents() const {
+        return config_->shared_extents.get();
+    }
+
+    size_t blocksPerExtent() const {
+        return config_->blocks_per_extent;
+    }
 
 protected:
     explicit IBlockPool(std::shared_ptr<const BlockPoolConfigBase> config);
@@ -175,6 +232,7 @@ private:
     size_t                                                    free_head_{0};
     size_t                                                    active_blocks_num_{0};
     size_t                                                    available_blocks_num_{0};
+    size_t                                                    allocated_blocks_num_{0};
 };
 
 }  // namespace rtp_llm

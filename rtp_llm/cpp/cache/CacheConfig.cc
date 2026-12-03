@@ -459,6 +459,23 @@ void CacheConfig::fromGroupedSpecs(const std::vector<KVCacheSpecPtr>&   specs,
     setTopology(std::move(new_groups), std::move(new_layers));
 }
 
+SharedKvSsmPoolGeometry CacheConfig::sharedKvSsmPoolGeometry() const {
+    constexpr size_t alignment = 256;
+    const auto       align     = [](size_t bytes, size_t quantum) {
+        RTP_LLM_CHECK(bytes > 0 && bytes <= std::numeric_limits<size_t>::max() - (quantum - 1));
+        return ((bytes + quantum - 1) / quantum) * quantum;
+    };
+    const size_t full                     = align(blockSizeBytesForGroup("full"), alignment);
+    const size_t linear                   = align(blockSizeBytesForGroup("linear"), alignment);
+    const size_t extent                   = align(std::max(full, linear), std::min(full, linear));
+    const size_t linear_blocks_per_extent = extent / (linear >= full ? extent : linear);
+    const size_t linear_reserve           = std::max<size_t>(shared_pool_min_linear_blocks, 2) - 1;
+    return {full >= linear ? extent : full,
+            linear >= full ? extent : linear,
+            extent,
+            (linear_reserve + linear_blocks_per_extent - 1) / linear_blocks_per_extent};
+}
+
 void CacheConfig::finalizeBlockNums(uint32_t                   global_block_num,
                                     const RuntimeConfig&       runtime_config,
                                     const PPBlockNumOverrides* pp_overrides) {
@@ -490,6 +507,33 @@ void CacheConfig::finalizeBlockNums(uint32_t                   global_block_num,
         }
         RTP_LLM_CHECK_WITH_INFO(rule_blocks > 0, "cache group [%s] requires positive block count", group.tag.c_str());
         group.block_num = rule_blocks;
+    }
+    if (use_shared_kv_ssm_pool) {
+        RTP_LLM_CHECK_WITH_INFO(pp_overrides == nullptr, "shared KV/SSM pool does not support PP capacity overrides");
+        const auto geometry = sharedKvSsmPoolGeometry();
+        const auto extents  = geometry.extentCount(global_block_num);
+        for (auto& group : groups) {
+            const size_t blocks_per_extent = group.tag == "full"   ? geometry.fullBlocksPerExtent() :
+                                             group.tag == "linear" ? geometry.linearBlocksPerExtent() :
+                                                                     0;
+            if (blocks_per_extent != 0) {
+                RTP_LLM_CHECK(extents < static_cast<size_t>(std::numeric_limits<int>::max()) / blocks_per_extent);
+                group.block_num = static_cast<uint32_t>(extents * blocks_per_extent + 1);
+            }
+        }
+        for (auto& sub_cfg : mtp_sub_configs) {
+            if (!sub_cfg) {
+                continue;
+            }
+            auto draft_groups = sub_cfg->groups();
+            for (size_t gid = 0; gid < groups.size(); ++gid) {
+                if (groups[gid].tag == "full" || groups[gid].tag == "linear") {
+                    RTP_LLM_CHECK(gid < draft_groups.size() && draft_groups[gid].tag == groups[gid].tag);
+                    draft_groups[gid].block_num = groups[gid].block_num;
+                }
+            }
+            sub_cfg->cache_topology = CacheTopology::create(std::move(draft_groups), sub_cfg->topology().layers());
+        }
     }
     // The published topology already owns frozen Specs; changing capacity does
     // not require cloning their immutable byte layouts again.

@@ -71,10 +71,11 @@ def _expand_tokens(
     tl.store(output + row * 2051 + slot, token.to(tl.int32), slot < 2051)
 
 
-def expand_qsa_block_ids(block_ids, lengths=None, logits=None):
+def expand_qsa_block_ids(block_ids, lengths=None, logits=None, *, output=None):
     """Expand preselected blocks and append the implicit 0–3 token tail."""
     rows, width = block_ids.shape
-    output = torch.empty((rows, 2051), device=block_ids.device, dtype=torch.int32)
+    if output is None:
+        output = torch.empty((rows, 2051), device=block_ids.device, dtype=torch.int32)
     _expand_tokens[(rows,)](
         logits,
         block_ids,

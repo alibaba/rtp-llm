@@ -117,6 +117,25 @@ TEST(KVCacheLayoutViewTest, MhaUsesGroupHeadsAndSpecPayloadForKernelView) {
     EXPECT_EQ(cache.getEntriesPerBlock("full"), 0u);
 }
 
+TEST(KVCacheLayoutViewTest, MhaSharedBackingPreservesOuterPageStrides) {
+    const auto kv_backing    = torch::zeros({3, 128}, torch::kFloat16);
+    const auto scale_backing = torch::zeros({3, 32}, torch::kFloat32);
+    const auto kv            = kv_backing.slice(1, 0, 64);
+    const auto scale         = scale_backing.slice(1, 0, 16);
+    const auto group = makeGroup("full", KVCacheSpecType::MultiHeadAttention, CacheGroupType::FULL, 8, 8, 32, 32);
+    torch_ext::KVCache shared(makeLayout({group}, {"full"}, {{kv, scale, true}}));
+    const auto         layer = shared.getLayerCache(0, "full");
+    EXPECT_TRUE(layer.shared_backing);
+    EXPECT_EQ(layer.kv_cache_base.sizes().vec(), (std::vector<int64_t>{3, 2, 1, 8, 4}));
+    EXPECT_EQ(layer.kv_cache_base.stride(0), 128);
+    EXPECT_EQ(layer.kv_cache_base[1].data_ptr(), kv_backing[1].data_ptr());
+    EXPECT_EQ(layer.kv_scale_base.stride(0), 32);
+    EXPECT_EQ(layer.kv_scale_base[1].data_ptr(), scale_backing[1].data_ptr());
+
+    torch_ext::KVCache independent(makeLayout({group}, {"full"}, {{kv, scale}}));
+    EXPECT_ANY_THROW(independent.getLayerCache(0, "full"));
+}
+
 TEST(KVCacheLayoutViewTest, MlaReshapesKvAndScaleWithoutChangingStorage) {
     const auto base =
         torch::arange(2 * 8 * 6, torch::TensorOptions().dtype(torch::kFloat32)).to(torch::kBFloat16).reshape({2, 8, 6});
