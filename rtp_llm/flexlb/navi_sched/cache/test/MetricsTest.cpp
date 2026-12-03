@@ -1,4 +1,6 @@
 #include <chrono>
+#include <atomic>
+#include <sys/wait.h>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -124,8 +126,156 @@ TEST_F(CacheRuntimeMetricsTest, ClosedWritersRemainObservableThroughTheNextSampl
     kmonitor::MetricsTestUtil::checkMetricWithValue(reader.events.get(),
         "custom_cache.cache.client_new_key_qps", nullptr, 1);
     reportClientKeys(reader, 0, 0, 0, false);
-    kmonitor::MetricsTestUtil::checkMetricWithValue(reader.live.get(),
+    auto inventory = reader.events->getSubReporter("", kmonitor::MetricsTags("process_id", std::to_string(::getpid())));
+    kmonitor::MetricsTestUtil::checkMetricWithValue(inventory.get(),
         "custom_cache.cache.client_written_keys", nullptr, 0);
+}
+
+namespace {
+kmonitor::MetricsReporterPtr inventoryReporter(const CacheMetrics &metrics) {
+    return metrics.events->getSubReporter("", kmonitor::MetricsTags("process_id", std::to_string(::getpid())));
+}
+void checkInventory(const CacheMetrics &metrics, const std::string &service, double keys, double bytes) {
+    const auto reporter = inventoryReporter(metrics);
+    kmonitor::MetricsTestUtil::checkMetricWithValue(reporter.get(), service + ".cache.client_written_keys", nullptr, keys);
+    kmonitor::MetricsTestUtil::checkMetricWithValue(reporter.get(), service + ".cache.client_written_bytes", nullptr, bytes);
+}
+} // namespace
+
+TEST_F(CacheRuntimeMetricsTest, ClientInventoryAggregatesOwnersAndReusesOneStatusSeries) {
+    autil::EnvGuard enabled("NAVI_SCHED_CACHE_KMON_ENABLE", "true");
+    auto writer = createMetrics("cache_client");
+    auto reader = createMetrics("cache_client");
+    auto secondWriter = createMetrics("cache_client");
+    reportClientKeys(writer, 2, 3072, 3072, true);
+    reportClientKeys(reader, 0, 0, 0, false);
+    reportClientKeys(secondWriter, 3, 4096, 4096, true);
+    ASSERT_NO_FATAL_FAILURE(checkInventory(writer, "navi_sched", 5, 7168));
+    releaseClientInventory(reader);
+    ASSERT_NO_FATAL_FAILURE(checkInventory(writer, "navi_sched", 5, 7168));
+    releaseClientInventory(writer);
+    releaseClientInventory(writer);
+    reportClientKeys(writer, 100, 100000, 100000, true); // Stopped token cannot revive or emit an event.
+    ASSERT_NO_FATAL_FAILURE(checkInventory(secondWriter, "navi_sched", 3, 4096));
+    auto oldReporter = inventoryReporter(secondWriter);
+    releaseClientInventory(secondWriter);
+    ASSERT_NO_FATAL_FAILURE(checkInventory(secondWriter, "navi_sched", 0, 0));
+    writer = {}; reader = {}; secondWriter = {};
+    auto next = createMetrics("cache_client");
+    reportClientKeys(next, 4, 8192, 0, false);
+    ASSERT_NO_FATAL_FAILURE(checkInventory(next, "navi_sched", 4, 8192));
+    // Both reporters use the same factory source and the exact same Metric.
+    ASSERT_EQ(oldReporter->_monitor, inventoryReporter(next)->_monitor);
+    // Check events before the collector drains this interval's QPS/Gauge.
+    kmonitor::MetricsTestUtil::checkMetricWithValue(next.events.get(),
+        "navi_sched.cache.client_new_key_qps", nullptr, 2);
+    kmonitor::MetricsData *keyData = nullptr;
+    kmonitor::MetricsTestUtil::getMetricsData(next.events.get(), "navi_sched.cache.client_written_key_bytes", keyData);
+    auto *keyMetric = dynamic_cast<kmonitor::GaugeMetric *>(keyData->metric_map_.at(next.events->getTags().Hashcode()).second);
+    ASSERT_NE(nullptr, keyMetric);
+    ASSERT_EQ(2u, keyMetric->calculator_.Count());
+    ASSERT_EQ(7168, keyMetric->calculator_.Sum());
+    kmonitor::MetricsCollector collector;
+    oldReporter->_monitor->GetMetrics(&collector, {kmonitor::FATAL}, 1000);
+    size_t keySamples = 0;
+    for (auto *record : collector.GetRecords().getRecords()) {
+        for (auto *value : record->Values()) {
+            keySamples += value->Name() == "navi_sched.cache.client_written_keys";
+        }
+    }
+    ASSERT_EQ(1u, keySamples);
+    releaseClientInventory(next);
+    collector.Clear();
+    oldReporter->_monitor->GetMetrics(&collector, {kmonitor::FATAL}, 2000);
+    size_t zeroSamples = 0;
+    for (auto *record : collector.GetRecords().getRecords()) {
+        for (auto *value : record->Values()) {
+            if (value->Name() == "navi_sched.cache.client_written_keys") {
+                ASSERT_EQ("0", value->Value()); ++zeroSamples;
+            }
+        }
+    }
+    ASSERT_EQ(1u, zeroSamples); // The factory still samples final zero after all Runtime owners stop.
+}
+
+TEST_F(CacheRuntimeMetricsTest, ClientInventoryConcurrentAbsoluteUpdatesAndStopAreIdempotent) {
+    autil::EnvGuard enabled("NAVI_SCHED_CACHE_KMON_ENABLE", "true");
+    auto first = createMetrics("cache_client"); auto second = createMetrics("cache_client");
+    std::atomic<bool> start{false};
+    std::thread a([&]() { while (!start.load()) {} for (size_t i = 0; i < 1000; ++i) reportClientKeys(first, i, i * 1024, 0, false); });
+    std::thread b([&]() { while (!start.load()) {} for (size_t i = 0; i < 1000; ++i) reportClientKeys(second, 2, 2048, 0, false); });
+    std::thread stop([&]() { start.store(true); for (size_t i = 0; i < 100; ++i) releaseClientInventory(first); });
+    a.join(); b.join(); stop.join();
+    ASSERT_NO_FATAL_FAILURE(checkInventory(second, "navi_sched", 2, 2048));
+    releaseClientInventory(second);
+    ASSERT_NO_FATAL_FAILURE(checkInventory(second, "navi_sched", 0, 0));
+}
+
+TEST_F(CacheRuntimeMetricsTest, ClientInventoryContextKeepsDeploymentServiceAndServerScopeSeparate) {
+    autil::EnvGuard enabled("NAVI_SCHED_CACHE_KMON_ENABLE", "true");
+    autil::EnvGuard deployment("NAVI_SCHED_CACHE_DEPLOYMENT_NAME", "first-deployment");
+    auto first = createMetrics("cache_client"); reportClientKeys(first, 2, 2000, 0, false);
+    {
+        autil::EnvGuard otherDeployment("NAVI_SCHED_CACHE_DEPLOYMENT_NAME", "second-deployment");
+        auto second = createMetrics("cache_client"); reportClientKeys(second, 3, 3000, 0, false);
+        ASSERT_NO_FATAL_FAILURE(checkInventory(first, "navi_sched", 2, 2000));
+        ASSERT_NO_FATAL_FAILURE(checkInventory(second, "navi_sched", 3, 3000));
+        autil::EnvGuard otherService("NAVI_SCHED_CACHE_KMON_SERVICE", "other_inventory_service");
+        auto third = createMetrics("cache_client"); reportClientKeys(third, 4, 4000, 0, false);
+        ASSERT_NO_FATAL_FAILURE(checkInventory(third, "other_inventory_service", 4, 4000));
+        ASSERT_NO_FATAL_FAILURE(checkInventory(second, "navi_sched", 3, 3000));
+    }
+    auto server = createMetrics("cache_server");
+    ASSERT_FALSE(server.inventory);
+    ASSERT_FALSE(server.inventoryScoped);
+    ASSERT_EQ(0u, first.live->getTags().GetTagsMap().count("process_id"));
+    ASSERT_EQ(0u, first.events->getTags().GetTagsMap().count("process_id"));
+}
+
+TEST_F(CacheRuntimeMetricsTest, RuntimeStopReleasesInventoryWhileRuntimeObjectRemainsAlive) {
+    autil::EnvGuard enabled("NAVI_SCHED_CACHE_KMON_ENABLE", "true");
+    Runtime runtime;
+    runtime._metrics = createMetrics("cache_client");
+    reportClientKeys(runtime._metrics, 1, 4096, 0, false);
+    runtime.stop(); runtime.stop();
+    ASSERT_NO_FATAL_FAILURE(checkInventory(runtime._metrics, "navi_sched", 0, 0));
+    runtime.reportClientKeys(9, 9000, 0, false);
+    ASSERT_NO_FATAL_FAILURE(checkInventory(runtime._metrics, "navi_sched", 0, 0));
+}
+
+TEST_F(CacheRuntimeMetricsTest, InventoryTokensFromPreviousFactoryCannotPublishAfterRestart) {
+    autil::EnvGuard enabled("NAVI_SCHED_CACHE_KMON_ENABLE", "true");
+    auto old = createMetrics("cache_client");
+    reportClientKeys(old, 2, 2000, 0, false);
+    // Dispose baseline private reporters while their factory is still alive.
+    // Only the candidate's factory-owned inventory token crosses the restart.
+    old.live.reset(); old.events.reset();
+    kmonitor::KMonitorFactory::Shutdown();
+    kmonitor::MetricsConfig config;
+    config.set_tenant_name("default"); config.set_service_name("navi_sched");
+    config.set_sink_address("127.0.0.1:4141"); config.set_manually_mode(true); config.set_inited(true);
+    ASSERT_TRUE(kmonitor::KMonitorFactory::Init(config)); kmonitor::KMonitorFactory::Start();
+    auto fresh = createMetrics("cache_client"); reportClientKeys(fresh, 4, 4000, 0, false);
+    old.live = fresh.live; old.events = fresh.events;
+    reportClientKeys(old, 99, 99000, 99000, true);
+    releaseClientInventory(old);
+    ASSERT_NO_FATAL_FAILURE(checkInventory(fresh, "navi_sched", 4, 4000));
+    kmonitor::MetricsTestUtil::checkMetricWithValue(fresh.events.get(),
+        "navi_sched.cache.client_new_key_qps", nullptr, 0);
+}
+
+TEST_F(CacheRuntimeMetricsTest, InheritedInventoryTokenCannotUpdateOrReleaseParentContribution) {
+    autil::EnvGuard enabled("NAVI_SCHED_CACHE_KMON_ENABLE", "true");
+    auto parent = createMetrics("cache_client"); reportClientKeys(parent, 3, 3000, 0, false);
+    const auto pid = ::fork(); ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        try { reportClientKeys(parent, 0, 0, 0, false); ::_exit(1); }
+        catch (const std::logic_error &) { releaseClientInventory(parent); ::_exit(0); }
+        catch (...) { ::_exit(2); }
+    }
+    int status = 0; ASSERT_EQ(pid, ::waitpid(pid, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status)); ASSERT_EQ(0, WEXITSTATUS(status));
+    ASSERT_NO_FATAL_FAILURE(checkInventory(parent, "navi_sched", 3, 3000));
 }
 
 TEST_F(CacheRuntimeMetricsTest, SharedApplicationIndexKeepsIdentityWhileIdle) {

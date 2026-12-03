@@ -9,11 +9,15 @@
 
 namespace navi_sched {
 namespace cache {
+class ClientInventory;
 struct CacheMetrics {
     kmonitor::MetricsReporterPtr live;
     kmonitor::MetricsReporterPtr events;
+    std::shared_ptr<ClientInventory> inventory;
+    bool inventoryScoped = false;
 };
 CacheMetrics createMetrics(const std::string &role);
+void releaseClientInventory(CacheMetrics &metrics);
 void refreshIdleRates(const kmonitor::MetricsReporterPtr &reporter);
 void reportOperation(const kmonitor::MetricsReporterPtr &reporter, uint32_t action,
                      uint32_t status, size_t bytes, double latencyMs);

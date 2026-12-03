@@ -117,6 +117,7 @@ void Runtime::stop() {
         navi.swap(_navi);
         server.swap(_server);
     }
+    releaseClientInventory(_metrics);
     if (metricsGraph) { metricsGraph->abort(navi::EC_ABORT); }
     if (channels) { channels->stop(); }
     if (navi) { navi->stop(); }

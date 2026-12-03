@@ -80,3 +80,9 @@ App selector 统一为正式 regexp `^${app:regex}$`，tags 和 filters 同步�
 缓存 `client_operation_*` 中 operation16=`metadata_index_read`、17=`legacy_fallback_read` 为独立内部读取，不是 wire Action，不并入 operation2 或 `client_read_success_*`。16读取 case/lineage 索引流；17读取新版文件 miss 后的旧版 root/session 流。QPS/延迟按 status0成功、1未命中、100异常分开，成功吞吐统计返回的校验前缀流字节（含 framing），不能解释成物理 RPC 总字节或 Tensor 净大小。App、Deployment 和唯一 Host 沿用原变量，key/hash 不放进指标标签。
 
 native客户端预置这两种操作的空闲QPS和成功吞吐为0，不造 latency/size/SUMMARY；服务端不预置这些客户端内部操作。返回流≥32MiB的日志只含受控purpose、64位key hash、字节数、耗时，进程级每60秒最多8条，不打印路径/URI/数据/异常正文。完整口径见 cache/docs/internal_read_metrics.md。新增六图须用实际16/17事件验收后发布；旧数据无该操作值不能视为新汇报已通过。
+
+### 客户端 inventory 的 Runtime 与进程范围
+
+新版 `client_written_keys/client_written_bytes` 按完整 service/namespace/wire-tags context 汇总本进程各 Runtime 的本地绝对贡献，stop/析构注销自己的贡献。相同 Key 被多个实例跟踪可以重复计数，不能称全局去重库存或远端驻留量。仅这两个 STATUS 新增真实 `getpid()` 的 `process_id` 标签；这是新增的受控范围，不是原标准默认已有标签。QPS、单 Key 样本及 role.alive 标签保持原样，不重放事件。
+
+全页仍只用既有 Host，App/Host 分组下对 process_id 做 sum，不新增 PID/UUID 选择器或同名曲线。需要用新 SDK 的实际多进程数据验证筛选和聚合；源码/本地 collector 通过不能代替线上同任务指标验收。异常退出可能无最终零且历史窗口保留旧序列，不能据此宣称即时全局库存。生命周期、factory restart 和 fork 边界见 [客户端库存指标](../cache/docs/client_inventory_metrics.md)。
