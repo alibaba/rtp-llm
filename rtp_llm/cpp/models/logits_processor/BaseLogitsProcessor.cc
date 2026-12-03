@@ -40,7 +40,7 @@ torch::Tensor BaseLogitsProcessor::generateVocabMask(
         }
     }
 
-    return toPreferredDevice(vocab_mask_cpu);
+    return toPreferredDevice(vocab_mask_cpu, /*non_blocking=*/false);
 }
 void BaseLogitsProcessor::maskLogits(torch::Tensor& new_tokens_logits, const torch::Tensor& vocab_mask) {
     RTP_LLM_CHECK(new_tokens_logits.dim() == 2);

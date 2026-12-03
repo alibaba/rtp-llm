@@ -17,6 +17,7 @@
 
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/HostMemoryRegistration.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 
 #if USING_CUDA
 #include <ATen/Context.h>
@@ -147,10 +148,8 @@ AlignedHostMemory::AlignedHostMemory(size_t usable_bytes, size_t alignment, cons
             pinned_allocation_.reset(allocation, [](void* ptr) { cudaFreeHost(ptr); });
         } else
 #endif
-            if (mode == HostPinMode::ALLOCATOR) {
-            backing_ =
-                torch::empty({static_cast<int64_t>(backing_bytes_)},
-                             torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU).pinned_memory(true));
+        if (mode == HostPinMode::ALLOCATOR) {
+            backing_ = torch::empty({static_cast<int64_t>(backing_bytes_)}, maybePinnedHostOptions(torch::kUInt8));
         } else {
             if (!hostMemoryRegistrationSupported()) {
                 throw std::runtime_error("registered host block pool is not supported by this device backend");
@@ -165,9 +164,15 @@ AlignedHostMemory::AlignedHostMemory(size_t usable_bytes, size_t alignment, cons
                      usable_bytes,
                      e.what());
     }
+#if USING_CUDA || USING_ROCM
     RTP_LLM_CHECK_WITH_INFO(pinned_allocation_ || registered_ || backing_.is_pinned(),
                             "host allocation [%s] must use pinned CPU memory",
                             allocation_name.c_str());
+#else
+    RTP_LLM_CHECK_WITH_INFO(pinned_allocation_ || registered_ || (backing_.defined() && backing_.is_cpu()),
+                            "host allocation [%s] must allocate CPU memory",
+                            allocation_name.c_str());
+#endif
 
 #if USING_ROCM
     // Host/staging blocks may later be copied to GPU caches consumed by Gluon

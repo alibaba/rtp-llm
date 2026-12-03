@@ -41,7 +41,7 @@ MultiSeqLogitsProcessor::process(const SamplerInputs& inputs, size_t start_idx, 
         }
     }
 
-    auto logit_mask = toPreferredDevice(logit_mask_host_tensor);
+    auto logit_mask = toPreferredDevice(logit_mask_host_tensor, /*non_blocking=*/false);
 
     maskLogits(logits, logit_mask);
     return std::nullopt;

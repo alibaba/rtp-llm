@@ -206,12 +206,14 @@ PPIntermediateTensors PPExecutor::receiveTensors() {
 
     /** Wait orders forward after NCCL writes; record_stream protects storage until forward's reads finish. */
     waitAll(tickets);
+#if USING_CUDA
     const auto stream = cuda_graph::graphGetCurrentStream();
     for (auto& tensor_entry : tensors.tensors) {
         if (tensor_entry.second.numel() != 0) {
             tensor_entry.second.record_stream(stream);
         }
     }
+#endif
     next_recv_buffer_ = (next_recv_buffer_ + 1) % recv_buffers_.size();
     return tensors;
 }
@@ -241,9 +243,6 @@ void PPExecutor::reapCompletedActivationSends() {
 void PPExecutor::validateConfig(const EngineInitParams& params) const {
     const auto& parallelism_config = params.parallelism_config;
     RTP_LLM_CHECK_WITH_INFO(parallelism_config.pp_size > 1, "PPExecutor requires pp_size > 1");
-#if !USING_CUDA
-    RTP_LLM_FAIL("pipeline parallelism requires a CUDA build; set PP_SIZE=1 on non-CUDA platforms");
-#endif
     if (!warm_up_ && params.hw_kernel_config.enable_cuda_graph) {
         RTP_LLM_LOG_WARNING("CUDA graph is ignored because pipeline parallelism runs eagerly");
     }
@@ -533,7 +532,9 @@ PPExecutor::~PPExecutor() {
     }
     stopResultSender();
     /** Finish local model-buffer consumers before destroying the models. */
+#if USING_CUDA || USING_ROCM
     cuda_graph::graphEventSynchronize(last_compute_done_);
+#endif
     cudaProfilerEnd();
 }
 
@@ -544,7 +545,9 @@ void PPExecutor::waitLastRun() {
         std::unique_lock<std::mutex> lock(result_send_mutex_);
         result_send_cv_.wait(lock, [this] { return !result_send_task_; });
     } else {
+#if USING_CUDA || USING_ROCM
         cuda_graph::graphEventSynchronize(last_compute_done_);
+#endif
     }
 }
 
@@ -845,9 +848,11 @@ void PPExecutor::verifyDraftTokens(const PPExecutionPlan&                       
     SpecLogitsVerifyRunner::LaunchResult verify_result;
     if (!task.active.empty()) {
         verify_result = spec_logits_verify_runner_->run(task);
+#if USING_CUDA || USING_ROCM
         if (verify_result.ready_event) {
             verify_result.ready_event->block(cuda_graph::graphGetCurrentStream());
         }
+#endif
         SpecLogitsVerifyRunner::applyMaskToLogits(inputs.logits, verify_result, vocab_size);
     }
 
@@ -1132,7 +1137,9 @@ absl::Status PPExecutor::finish() {
         waitAll(slot.execution_result_sends);
     }
     /** NCCL wait only orders the current stream; complete it before model/transport teardown. */
+#if USING_CUDA || USING_ROCM
     cuda_graph::graphGetCurrentStream().synchronize();
+#endif
     if (isFirstStage() && isStageRoot()) {
         token_history_lengths_.clear();
     }
@@ -1378,13 +1385,19 @@ absl::Status PPExecutor::processImpl(const ScheduleOutput& schedule_output, int6
                                                 model_input.p2p_deadline_clock_offset_ms);
         }
 
+#if USING_CUDA || USING_ROCM
         last_compute_done_.record(cuda_graph::graphGetCurrentStream());
+#endif
         // Every stage consumes the same non-skipped plans in order, regardless of slot reuse.
         const uint64_t writeback_step = cache_manager_ ? cache_manager_->beginWritebackStep() : 0;
         if (writeback_step != 0) {
             // last_compute_done_ is reused by the next plan. Give this step its own event.
+#if USING_CUDA || USING_ROCM
             auto ready = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
             ready->record(cuda_graph::graphGetCurrentStream());
+#else
+            std::shared_ptr<torch::Event> ready;
+#endif
             if (isFirstStage() && isStageRoot()) {
                 for (const auto& stream : streams) {
                     stream->setKVCacheWriteProgress(writeback_step, ready);
@@ -1458,7 +1471,9 @@ void PPExecutor::resultSendLoop() {
 }
 
 void PPExecutor::processResultAndSend(ResultSendTask& task) {
+#if USING_CUDA || USING_ROCM
     cuda_graph::graphEventSynchronize(last_compute_done_);
+#endif
     const auto& plan   = task.plan;
     auto&       result = task.pending.result;
     batch_stream_processor_->finishExecutionResult(plan, task.pending);

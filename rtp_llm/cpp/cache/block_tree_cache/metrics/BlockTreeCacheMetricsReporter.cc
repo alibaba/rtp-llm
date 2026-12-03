@@ -604,11 +604,13 @@ void BlockTreeCacheMetricsReporter::accumulateTransferBytes(const TransferDescri
             transfer_bytes[{pool->poolName(), group_set->groupType()}] += pool->blockSizeBytes();
         }
     } else if (desc.source_tier == Tier::HOST) {
-        transfer_bytes[{group_set->hostPool()->poolName(), group_set->groupType()}] +=
-            group_set->hostPool()->blockSizeBytes();
+        if (const auto& host_pool = group_set->hostPool()) {
+            transfer_bytes[{host_pool->poolName(), group_set->groupType()}] += host_pool->blockSizeBytes();
+        }
     } else {
-        transfer_bytes[{group_set->diskPool()->poolName(), group_set->groupType()}] +=
-            group_set->diskPool()->blockSizeBytes();
+        if (const auto& disk_pool = group_set->diskPool()) {
+            transfer_bytes[{disk_pool->poolName(), group_set->groupType()}] += disk_pool->blockSizeBytes();
+        }
     }
 }
 

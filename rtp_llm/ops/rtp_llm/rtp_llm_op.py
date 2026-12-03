@@ -33,6 +33,15 @@ class RtpLLMOp:
         self.weight = self.model.weight
         # Resident weights restart: size the KV cache as the cold start did (see KVCacheConfig).
         draft = self.propose_model.model if self.propose_model is not None else None
+        target_py = getattr(self.model, "py_model", None)
+        if target_py is None and callable(getattr(self.model, "register_draft_kv_model", None)):
+            target_py = self.model
+        draft_py = getattr(draft, "py_model", None) if draft is not None else None
+        if draft_py is None and draft is not None and bool(getattr(draft, "supports_draft_kv_sync", False)):
+            draft_py = draft
+        register_draft = getattr(target_py, "register_draft_kv_model", None)
+        if callable(register_draft) and draft_py is not None and bool(getattr(draft_py, "supports_draft_kv_sync", False)):
+            register_draft(draft_py)
         kv_cache_config = self.engine_config.kv_cache_config
         kv_cache_config.target_initialize_gpu_growth_bytes = (
             self.model.resident_initialize_gpu_growth_bytes

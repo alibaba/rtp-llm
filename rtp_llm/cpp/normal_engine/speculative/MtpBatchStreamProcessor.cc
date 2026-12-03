@@ -903,7 +903,8 @@ absl::Status MtpBatchStreamProcessor::dispatchDecode(const StreamGroups&        
 }
 
 absl::StatusOr<GptModelInputs> MtpBatchStreamProcessor::gatherDecodeModelInput(const StreamGroups& stream_groups,
-                                                                               TensorHolder&       host_holder) const {
+                                                                               TensorHolder&       host_holder,
+                                                                               bool gather_hidden) const {
     auto model_input = NormalBatchStreamProcessor::gatherModelInput(stream_groups, host_holder);
 
     RTP_LLM_CHECK(model_input.ok());
@@ -928,7 +929,7 @@ absl::StatusOr<GptModelInputs> MtpBatchStreamProcessor::gatherDecodeModelInput(c
         model_input.value().engram_token_windows = torch::cat(history, 0);
     }
 
-    if (propose_step_ == 1 || is_block_draft_) {
+    if (propose_step_ == 1 || is_block_draft_ || !gather_hidden) {
         return model_input;
     }
 
@@ -1689,6 +1690,31 @@ void MtpBatchStreamProcessor::expandDSparkTargetVerifyPositionIdsFromProposal(Gp
                             position_factor);
     auto bases = model_input.combo_position_ids.reshape({batch_size, proposal_width, position_factor}).select(1, 0);
     model_input.combo_position_ids = mtp::expandDSparkPositionIds(bases, propose_step_ + 1);
+}
+
+void MtpBatchStreamProcessor::expandTargetVerifyPositionIdsFromBase(GptModelInputs& model_input) const {
+    if (!model_input.combo_position_ids.defined() || model_input.combo_position_ids.numel() == 0) {
+        return;
+    }
+    const int64_t batch_size      = model_input.input_lengths.numel();
+    const int64_t verify_width    = static_cast<int64_t>(propose_step_ + 1);
+    const int64_t position_factor = static_cast<int64_t>(model_input_gatherer_config_.position_id_len_factor);
+    if (batch_size <= 0 || position_factor <= 0) {
+        return;
+    }
+    const int64_t expected_expanded = batch_size * verify_width * position_factor;
+    if (model_input.combo_position_ids.numel() == expected_expanded) {
+        return;
+    }
+    const int64_t expected_base = batch_size * position_factor;
+    RTP_LLM_CHECK_WITH_INFO(model_input.combo_position_ids.numel() == expected_base,
+                            "target verify base position shape mismatch: got %ld, expected %ld or %ld",
+                            model_input.combo_position_ids.numel(),
+                            expected_base,
+                            expected_expanded);
+    auto bases = model_input.combo_position_ids.to(torch::kInt32).reshape({batch_size, 1, position_factor});
+    auto steps = torch::arange(verify_width, bases.options()).reshape({1, verify_width, 1});
+    model_input.combo_position_ids = (bases + steps).reshape({-1}).contiguous();
 }
 
 void MtpBatchStreamProcessor::updateDecodePostDSparkCommitInput(GptModelInputs&      model_input,

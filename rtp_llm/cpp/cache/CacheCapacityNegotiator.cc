@@ -127,17 +127,30 @@ std::optional<BlockTreeCacheBlockNums> computeHostDiskBlockCounts(const std::vec
             host = computeTierBlockCounts(sizing.host_budget_bytes, device_blocks, strides);
         }
     }
-    const auto disk = sizing.disk_budget_bytes > 0 ?
-                          computeTierBlockCounts(sizing.disk_budget_bytes, device_blocks, strides) :
+    std::vector<size_t> disk_indices;
+    std::vector<size_t> disk_device_blocks;
+    std::vector<size_t> disk_strides;
+    if (sizing.disk_budget_bytes > 0) {
+        for (size_t i = 0; i < group_sets.size(); ++i) {
+            if (group_sets[i].type == CacheGroupType::LINEAR) {
+                continue;
+            }
+            disk_indices.push_back(i);
+            disk_device_blocks.push_back(device_blocks[i]);
+            disk_strides.push_back(strides[i]);
+        }
+    }
+    const auto disk = !disk_device_blocks.empty() ?
+                          computeTierBlockCounts(sizing.disk_budget_bytes, disk_device_blocks, disk_strides) :
                           std::vector<size_t>{};
     BlockTreeCacheBlockNums result;
     for (size_t i = 0; i < group_sets.size(); ++i) {
         if (!host.empty()) {
             result.host.emplace(group_sets[i].type, host[i]);
         }
-        if (!disk.empty()) {
-            result.disk.emplace(group_sets[i].type, disk[i]);
-        }
+    }
+    for (size_t j = 0; j < disk.size(); ++j) {
+        result.disk.emplace(group_sets[disk_indices[j]].type, disk[j]);
     }
     return result;
 }

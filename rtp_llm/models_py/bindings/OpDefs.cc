@@ -326,7 +326,13 @@ void registerPyOpDefs(pybind11::module& m) {
                        "Capture configured hidden states for this homogeneous target-prefill batch")
         .def_readwrite("pp_intermediates",
                        &PyModelInputs::pp_intermediates,
-                       "PP stage-boundary tensors from the upstream stage (empty under pp_size=1)");
+                       "PP stage-boundary tensors from the upstream stage (empty under pp_size=1)")
+        .def_readwrite("compute_lm_head",
+                       &PyModelInputs::compute_lm_head,
+                       "Whether the Python model should compute lm_head logits on device")
+        .def_readwrite("return_sampled_tokens",
+                       &PyModelInputs::return_sampled_tokens,
+                       "Whether the caller accepts device-sampled token IDs in PyModelOutputs");
 
     pybind11::class_<PyModelOutputs>(m, "PyModelOutputs")
         .def(pybind11::init<>(), "Default constructor")
@@ -341,7 +347,14 @@ void registerPyOpDefs(pybind11::module& m) {
                        "Optional target features consumed by speculative decoding")
         .def_readwrite("pp_intermediates",
                        &PyModelOutputs::pp_intermediates,
-                       "PP stage-boundary tensors to send to the downstream stage (empty on last stage)");
+                       "PP stage-boundary tensors to send to the downstream stage (empty on last stage)")
+        .def_readwrite("logits", &PyModelOutputs::logits, "Optional device-computed logits tensor")
+        .def_readwrite("sampled_tokens",
+                       &PyModelOutputs::sampled_tokens,
+                       "Optional device-sampled token IDs tensor")
+        .def_readwrite("sampled_probs",
+                       &PyModelOutputs::sampled_probs,
+                       "Optional device-sampled probabilities tensor");
 }
 
 }  // namespace torch_ext

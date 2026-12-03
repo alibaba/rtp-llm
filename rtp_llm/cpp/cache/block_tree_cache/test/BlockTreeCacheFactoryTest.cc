@@ -1270,7 +1270,11 @@ TEST_F(BlockTreeCacheFactoryTest, PerRankBlockTransferEnginePreservesNonContiguo
     ASSERT_NE(group_set->hostPool(), nullptr);
     const auto host_tensor =
         torch::from_blob(group_set->hostPool()->blockBuffer(1).addr, {1}, torch::TensorOptions().dtype(torch::kUInt8));
+#if USING_CUDA || USING_ROCM
     EXPECT_TRUE(host_tensor.is_pinned());
+#else
+    EXPECT_FALSE(host_tensor.is_pinned());
+#endif
     ASSERT_EQ(group_set->devicePools().size(), 1u);
 
     const auto device_blocks = full_group->blockPool()->malloc(1);
@@ -2292,17 +2296,31 @@ TEST_F(BlockTreeCacheFactoryTest, DisabledDiskCacheKeepsHostTimeouts) {
     EXPECT_EQ(cache->config().host_to_disk_timeout_ms, 1234);
 }
 
-TEST_F(BlockTreeCacheFactoryTest, RejectsDiskCacheForReusableLinearGroupSet) {
-    const auto    config    = makeHybridConfig();
-    auto          allocator = initAllocator<CoordinatorCacheManager>(config);
-    KVCacheConfig kv_cache_config;
-    kv_cache_config.enable_memory_cache  = true;
-    kv_cache_config.memory_cache_size_mb = 1;
-    kv_cache_config.enable_disk_cache  = true;
-    kv_cache_config.disk_cache_size_mb = 1;
-    kv_cache_config.disk_cache_paths   = "/unused/rejected-before-disk-init";
+TEST_F(BlockTreeCacheFactoryTest, AllowsDiskCacheForHybridFullAndLinearGroupSets) {
+    const auto                               config    = makeHybridConfig();
+    auto                                     allocator = initAllocator<CoordinatorCacheManager>(config);
+    block_transfer_engine_test::TempDirGuard disk_dir("block_tree_cache_factory_hybrid_linear_l3");
+    KVCacheConfig                            kv_cache_config;
+    kv_cache_config.enable_memory_cache    = true;
+    kv_cache_config.memory_cache_size_mb   = 1;
+    kv_cache_config.enable_disk_cache      = true;
+    kv_cache_config.disk_cache_size_mb     = 1;
+    kv_cache_config.disk_cache_paths       = disk_dir.path;
+    kv_cache_config.disk_cache_buffered_io = true;
 
-    expectFactoryRejects(config, allocator, kv_cache_config);
+    auto cache = createBlockTreeCache(config, kv_cache_config, allocator, ParallelismConfig{});
+    ASSERT_NE(cache, nullptr);
+    EXPECT_TRUE(cache->isDiskCacheEnabled());
+    ASSERT_EQ(cache->groupSets().size(), 2u);
+    for (const auto& group_set : cache->groupSets()) {
+        ASSERT_NE(group_set, nullptr);
+        ASSERT_NE(group_set->hostPool(), nullptr);
+        if (group_set->groupType() == CacheGroupType::LINEAR) {
+            EXPECT_EQ(group_set->diskPool(), nullptr);
+        } else {
+            EXPECT_NE(group_set->diskPool(), nullptr);
+        }
+    }
 }
 
 TEST_F(BlockTreeCacheFactoryTest, DiskCacheAllowsDisabledLinearReuse) {

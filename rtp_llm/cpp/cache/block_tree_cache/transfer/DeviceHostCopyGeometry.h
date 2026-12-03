@@ -24,10 +24,26 @@ inline bool isPlainDeviceTransferGroup(const GroupSet& group) {
     if (group.crcEnabled() || group.storageBytes() != group.payloadBytes()) {
         return false;
     }
+#if USING_CUDA || USING_ROCM
     const int device = getLocalDeviceIndex(group);
     return device >= 0 && std::all_of(pools.begin(), pools.end(), [device](const auto& pool) {
         return pool && (!pool->config().allocate_storage || pool->deviceIndex() == device);
     });
+#else
+    bool has_backed_pool = false;
+    for (const auto& pool : pools) {
+        if (!pool) {
+            return false;
+        }
+        if (pool->config().allocate_storage) {
+            if (pool->config().use_pinned_cpu_backing || pool->deviceIndex() != -1) {
+                return false;
+            }
+            has_backed_pool = true;
+        }
+    }
+    return has_backed_pool;
+#endif
 }
 
 // Describes one contiguous slice of a backing without owning its device memory.

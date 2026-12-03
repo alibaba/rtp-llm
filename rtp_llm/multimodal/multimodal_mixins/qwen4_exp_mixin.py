@@ -21,6 +21,7 @@ class Qwen4ExpImageEmbedding(Qwen3_5MoeImageEmbedding):
     # Keep the checkpoint's official fast processor; the shared tower and
     # weight loader are the same as Qwen3.5.
     image_processor_class = None
+    _tpu_vit_client = None
 
     def __init__(self, mm_related_params, *, tpu_vit_client=None):
         self._tpu_vit_client = tpu_vit_client

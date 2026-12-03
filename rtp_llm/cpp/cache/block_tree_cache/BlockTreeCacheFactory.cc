@@ -466,13 +466,15 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
     const auto&              group_members   = layout->group_members;
     const auto&              backing_layouts = layout->backing_layouts;
     std::vector<GroupSetPtr> group_sets;
-    if (disk_enabled) {
-        for (const std::vector<std::string>& members : group_members) {
-            RTP_LLM_CHECK_WITH_INFO(!members.empty(), "BlockTreeCache aggregation plan contains an empty group set");
-            if (cache_config.topology().group(members.front()).policy.group_type == CacheGroupType::LINEAR) {
-                RTP_LLM_LOG_ERROR("disk cache does not support reusable LINEAR group sets, tag=%s",
-                                  members.front().c_str());
-                return nullptr;
+    bool                     has_non_linear_group     = group_members.empty();
+    bool                     has_local_disk_group     = false;
+    for (size_t group_set_id = 0; group_set_id < group_members.size(); ++group_set_id) {
+        const std::vector<std::string>& members = group_members[group_set_id];
+        RTP_LLM_CHECK_WITH_INFO(!members.empty(), "BlockTreeCache aggregation plan contains an empty group set");
+        if (cache_config.topology().group(members.front()).policy.group_type != CacheGroupType::LINEAR) {
+            has_non_linear_group = true;
+            if (backing_layouts[group_set_id].payload_bytes > 0) {
+                has_local_disk_group = true;
             }
         }
     }
@@ -493,7 +495,8 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
             return nullptr;
         }
     }
-    const bool has_local_disk_backing = disk_enabled && !sizing.group_sets.empty();
+    const bool has_local_disk_backing = disk_enabled && (group_members.empty() || has_local_disk_group);
+    const bool effective_disk_enabled = disk_enabled && has_non_linear_group;
     std::shared_ptr<BlockTreeDiskMountGuard> disk_guard;
     if (has_local_disk_backing) {
         disk_guard =
@@ -519,7 +522,8 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
         cache_topology = CacheTopology::create(std::move(groups), cache_topology->layers());
     }
     size_t host_bytes = host_enabled ? static_cast<size_t>(kv_cache_config.memory_cache_size_mb) * bytes_per_mb : 0;
-    size_t disk_bytes = disk_enabled ? static_cast<size_t>(kv_cache_config.disk_cache_size_mb) * bytes_per_mb : 0;
+    size_t disk_bytes =
+        effective_disk_enabled ? static_cast<size_t>(kv_cache_config.disk_cache_size_mb) * bytes_per_mb : 0;
     group_sets.reserve(group_members.size());
     for (size_t group_set_id = 0; group_set_id < group_members.size(); ++group_set_id) {
         const std::vector<std::string>& members = group_members[group_set_id];
@@ -531,7 +535,10 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
         const auto& first   = cache_topology->group(members.front());
         const auto& backing = backing_layouts[group_set_id];
         const auto usable_blocks = [&](const TierBlockNumOverrides& tier_counts, size_t& remaining_bytes) {
-            const size_t blocks = tier_counts.at(first.policy.group_type);
+            const auto   it     = tier_counts.find(first.policy.group_type);
+            const size_t blocks = (it == tier_counts.end() && backing.payload_bytes == 0) ?
+                                      static_cast<size_t>(first.block_num) :
+                                      tier_counts.at(first.policy.group_type);
             RTP_LLM_CHECK_WITH_INFO(blocks >= 2 && blocks <= static_cast<size_t>(std::numeric_limits<BlockIdxType>::max())
                                         && (backing.pool_stride == 0 || blocks <= remaining_bytes / backing.pool_stride),
                                     "BlockTreeCache capacity exceeds the local budget or block ID range");
@@ -557,7 +564,7 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
                 return nullptr;
             }
         }
-        if (disk_enabled) {
+        if (effective_disk_enabled && first.policy.group_type != CacheGroupType::LINEAR) {
             const auto name = "block_tree_disk_" + std::string(metricCacheGroupTypeName(first.policy.group_type));
             const size_t usable = usable_blocks(counts->disk, disk_bytes);
             RTP_LLM_LOG_INFO("%s device_blocks=%zu physical_blocks=%zu stride_bytes=%zu bytes=%zu budget_bytes=%zu",
@@ -593,7 +600,7 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
     BlockTreeCacheConfig config;
     config.enable_device_cache = kv_cache_config.enable_device_cache;
     config.enable_host_cache   = host_enabled;
-    config.enable_disk_cache   = disk_enabled;
+    config.enable_disk_cache   = effective_disk_enabled;
     config.enable_remote_cache = kv_cache_config.enable_remote_cache && storage_backend != nullptr;
     if (!config.enable_remote_cache) {
         storage_backend = nullptr;
@@ -616,7 +623,7 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
         config.host_watermark = {kv_cache_config.block_tree_memory_evict_low_watermark_ratio,
                                  kv_cache_config.block_tree_memory_evict_high_watermark_ratio};
     }
-    if (disk_enabled) {
+    if (effective_disk_enabled) {
         config.disk_watermark = {kv_cache_config.block_tree_disk_evict_low_watermark_ratio,
                                  kv_cache_config.block_tree_disk_evict_high_watermark_ratio};
     }
@@ -634,16 +641,16 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
     }
     config.device_host_timeout_ms = checkedTimeout(kv_cache_config.device_host_timeout_ms, "device_host_timeout_ms");
     config.disk_to_device_timeout_ms =
-        disk_enabled ? checkedTimeout(kv_cache_config.disk_to_device_timeout_ms, "disk_to_device_timeout_ms") :
-                       config.device_host_timeout_ms;
+        effective_disk_enabled ? checkedTimeout(kv_cache_config.disk_to_device_timeout_ms, "disk_to_device_timeout_ms") :
+                                 config.device_host_timeout_ms;
     config.host_to_disk_timeout_ms =
-        disk_enabled ? checkedTimeout(kv_cache_config.host_to_disk_timeout_ms, "host_to_disk_timeout_ms") :
-                       config.device_host_timeout_ms;
+        effective_disk_enabled ? checkedTimeout(kv_cache_config.host_to_disk_timeout_ms, "host_to_disk_timeout_ms") :
+                                 config.device_host_timeout_ms;
     config.device_evict_max_pending_bytes = checkedNonnegativeSize(kv_cache_config.device_cache_evict_max_pending_bytes,
                                                                    "device_cache_evict_max_pending_bytes");
     config.host_evict_max_pending_bytes   = checkedNonnegativeSize(kv_cache_config.host_cache_evict_max_pending_bytes,
                                                                  "host_cache_evict_max_pending_bytes");
-    validateTransferGroups(group_sets, disk_enabled);
+    validateTransferGroups(group_sets, effective_disk_enabled);
     if (!transfer_queue_size || transfer_queue_size > std::numeric_limits<size_t>::max() / max_blocks_per_batch) {
         RTP_LLM_LOG_ERROR("WorkLoop transfer requires positive, nonoverflowing Q*M");
         return nullptr;
@@ -668,7 +675,7 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
                                                             "block_tree_business_queue_max_size");
     config.transfer_queue_max_size = transfer_queue_size;
 
-    if (disk_enabled) {
+    if (effective_disk_enabled) {
         const int64_t staging_block_count = kv_cache_config.disk_cache_staging_block_count;
         if (staging_block_count < 2 || staging_block_count % 2 != 0
             || static_cast<uint64_t>(staging_block_count) > std::numeric_limits<size_t>::max()) {

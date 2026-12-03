@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.quant_config import (
     QWEN4_FP8_NVFP4_RECIPE,
+    Fp8BlockWiseQuantConfig,
+    Fp8PerTensorQuantConfig,
     ModelOptFp4Config,
     init_quant_config,
 )
@@ -242,8 +244,18 @@ def resolve_qwen4_parallelism(config, parallelism):
 
 
 def build_qwen4_quant_config(quantization, source_fp8):
-    requested = init_quant_config(quantization) if quantization else None
     full_fp8 = bool(source_fp8)
+    raw_q = str(quantization).strip().lower() if quantization else ""
+    if full_fp8 and raw_q in ("fp8", "fp8_per_block", "fp8-per-block"):
+        requested = None
+    else:
+        requested = init_quant_config(quantization) if quantization else None
+        if (
+            requested is not None
+            and full_fp8
+            and isinstance(requested, (Fp8PerTensorQuantConfig, Fp8BlockWiseQuantConfig))
+        ):
+            requested = None
     if requested is not None and (
         not full_fp8 or not is_qwen4_precision_recipe(requested)
     ):

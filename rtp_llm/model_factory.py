@@ -268,6 +268,15 @@ class ModelFactory:
                     alias_names,
                     aliased_local_bytes / (1024**3),
                 )
+            target_py = getattr(target_model, "py_model", None) if target_model is not None else None
+            if target_py is None and target_model is not None and callable(getattr(target_model, "register_draft_kv_model", None)):
+                target_py = target_model
+            draft_py = getattr(gpt_model, "py_model", None)
+            if draft_py is None and bool(getattr(gpt_model, "supports_draft_kv_sync", False)):
+                draft_py = gpt_model
+            register_draft = getattr(target_py, "register_draft_kv_model", None)
+            if callable(register_draft) and draft_py is not None and bool(getattr(draft_py, "supports_draft_kv_sync", False)):
+                register_draft(draft_py)
             logging.info(f"create propose model {engine_config.sp_config.type}")
             return ProposeModel(sp_type, gen_num_per_circle, gpt_model)
         elif sp_type == SpeculativeType.DETERMINISTIC:

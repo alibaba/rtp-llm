@@ -498,11 +498,15 @@ void TransferWorkLoop::submitPlainDeviceCopy(Entry& entry) {
         return;
     }
 
+#if USING_CUDA || USING_ROCM
     const auto             device_index = getLocalDeviceIndex(owner);
     const auto             device       = torch::Device(torch::kCUDA, static_cast<c10::DeviceIndex>(device_index));
     const c10::DeviceGuard device_guard(device);
-    const auto             bytes_on_host   = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU);
     const auto             bytes_on_device = torch::TensorOptions().dtype(torch::kUInt8).device(device);
+#else
+    const auto             bytes_on_device = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU);
+#endif
+    const auto             bytes_on_host   = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU);
     MultiCopyParams copy;
     startStepTimer(entry, to_device ? "h2d" : "d2h");
     // Build and validate every view before enqueuing any device access.
@@ -519,7 +523,11 @@ void TransferWorkLoop::submitPlainDeviceCopy(Entry& entry) {
             const auto  base    = reinterpret_cast<uintptr_t>(pool.getBaseAddress());
             const auto  address = reinterpret_cast<uintptr_t>(tile.buffer.addr);
             const auto  size    = pool.getTotalSizeBytes();
+#if USING_CUDA || USING_ROCM
             if (!tile.buffer.is_cuda || tile.buffer.device_index != device_index
+#else
+            if (tile.buffer.is_cuda
+#endif
                 || tile.buffer.size_bytes > static_cast<size_t>(std::numeric_limits<int64_t>::max())
                 || address < base || address - base > size || tile.buffer.size_bytes > size - (address - base)) {
                 reject();
@@ -570,6 +578,10 @@ void TransferWorkLoop::submitPlainDeviceCopy(Entry& entry) {
 void TransferWorkLoop::submitDisk(Entry& entry) {
     startStepTimer(entry, entry.step == Step::DISK_READ ? "disk_read" : "disk_write");
     auto*                    pool   = group(entry)->diskPool().get();
+    if (!pool) {
+        fail(entry, unsubmittedResult(TransferStatus::INVALID_ARGS));
+        return;
+    }
     const bool               write  = entry.step == Step::DISK_WRITE;
     const auto               stride = pool->strideBytes();
     BlockIdList              blocks;

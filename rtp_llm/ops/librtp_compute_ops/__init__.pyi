@@ -416,9 +416,27 @@ class PyModelInputs:
     def multimodal_inputs(self, arg0: PyMultimodalInputs) -> None: ...
 
     @property
+    def compute_lm_head(self) -> bool:
+        """
+        Whether the Python model should compute lm_head logits on device
+        """
+
+    @compute_lm_head.setter
+    def compute_lm_head(self, arg0: bool) -> None: ...
+
+    @property
     def pp_intermediates(self) -> dict[str, torch.Tensor]: ...
     @pp_intermediates.setter
     def pp_intermediates(self, arg0: dict[str, torch.Tensor]) -> None: ...
+
+    @property
+    def return_sampled_tokens(self) -> bool:
+        """
+        Whether the caller accepts device-sampled token IDs in PyModelOutputs
+        """
+
+    @return_sampled_tokens.setter
+    def return_sampled_tokens(self, arg0: bool) -> None: ...
 
 class PyModelOutputs:
     @typing.overload
@@ -453,6 +471,15 @@ class PyModelOutputs:
     def hidden_states(self, arg0: torch.Tensor) -> None: ...
 
     @property
+    def logits(self) -> torch.Tensor | None:
+        """
+        Optional device-computed logits tensor
+        """
+
+    @logits.setter
+    def logits(self, arg0: torch.Tensor | None) -> None: ...
+
+    @property
     def mtp_target_hidden_states(self) -> torch.Tensor | None:
         """
         Optional target features consumed by speculative decoding
@@ -465,6 +492,24 @@ class PyModelOutputs:
     def pp_intermediates(self) -> dict[str, torch.Tensor]: ...
     @pp_intermediates.setter
     def pp_intermediates(self, arg0: dict[str, torch.Tensor]) -> None: ...
+
+    @property
+    def sampled_probs(self) -> torch.Tensor | None:
+        """
+        Optional device-sampled probabilities tensor
+        """
+
+    @sampled_probs.setter
+    def sampled_probs(self, arg0: torch.Tensor | None) -> None: ...
+
+    @property
+    def sampled_tokens(self) -> torch.Tensor | None:
+        """
+        Optional device-sampled token IDs tensor
+        """
+
+    @sampled_tokens.setter
+    def sampled_tokens(self, arg0: torch.Tensor | None) -> None: ...
 
 class PyMultimodalInputs:
     mm_features_spans: torch.Tensor

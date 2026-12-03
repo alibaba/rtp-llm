@@ -118,7 +118,7 @@ bool p2pLoadSafeToRelease(const std::shared_ptr<AsyncContext>& context) {
 }
 
 void applyP2PSideChannel(const P2PSideChannelPayload& payload, GenerateStream* stream) {
-#if defined(USING_CUDA)
+#if USING_CUDA
     auto generator = stream->getGenerator();
     if (stream->generateConfig()->random_seed.has_value() || payload.has_rng_state) {
         if (!payload.has_rng_state || !generator.defined() || !stream->generateConfig()->random_seed.has_value()) {

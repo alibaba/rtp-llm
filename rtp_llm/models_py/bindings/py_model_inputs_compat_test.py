@@ -140,6 +140,8 @@ class PyModelInputsCompatTest(unittest.TestCase):
             ("LinearReplayInputs", LinearReplayInputs),
             ("LinearReplayLayerCache", LinearReplayLayerCache),
             ("PyAttentionInputs", PyAttentionInputs),
+            ("PyModelInputs", PyModelInputs),
+            ("PyModelOutputs", PyModelOutputs),
         ):
             with self.subTest(class_name=class_name):
                 stub_members = set()
@@ -299,6 +301,30 @@ class PyModelInputsCompatTest(unittest.TestCase):
             ["default"], [item.tag for item in cache.get_layer_cache_groups(0)]
         )
         self.assertFalse(hasattr(cache, "get_layer_caches"))
+
+    def test_device_sampling_boundary_fields_round_trip(self) -> None:
+        inputs = PyModelInputs()
+        self.assertFalse(inputs.compute_lm_head)
+        self.assertFalse(inputs.return_sampled_tokens)
+        inputs.compute_lm_head = True
+        inputs.return_sampled_tokens = True
+        self.assertTrue(inputs.compute_lm_head)
+        self.assertTrue(inputs.return_sampled_tokens)
+
+        outputs = PyModelOutputs()
+        self.assertIsNone(outputs.logits)
+        self.assertIsNone(outputs.sampled_tokens)
+        self.assertIsNone(outputs.sampled_probs)
+
+        logits = torch.randn((2, 8), dtype=torch.bfloat16)
+        sampled_tokens = torch.tensor([3, 5], dtype=torch.int32)
+        sampled_probs = torch.tensor([0.8, 0.9], dtype=torch.float32)
+        outputs.logits = logits
+        outputs.sampled_tokens = sampled_tokens
+        outputs.sampled_probs = sampled_probs
+        self.assertEqual(logits.data_ptr(), outputs.logits.data_ptr())
+        self.assertEqual(sampled_tokens.data_ptr(), outputs.sampled_tokens.data_ptr())
+        self.assertEqual(sampled_probs.data_ptr(), outputs.sampled_probs.data_ptr())
 
 
 if __name__ == "__main__":

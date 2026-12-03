@@ -123,7 +123,11 @@ TEST(HostBlockPoolTest, InitAllocatesPinnedMemory) {
 
     ASSERT_TRUE(pool.init());
     const auto tensor = torch::from_blob(pool.blockBuffer(1).addr, {1}, torch::TensorOptions().dtype(torch::kUInt8));
+#if USING_CUDA || USING_ROCM
     EXPECT_TRUE(tensor.is_pinned());
+#else
+    EXPECT_FALSE(tensor.is_pinned());
+#endif
 
     auto block = pool.malloc();
     ASSERT_TRUE(block.has_value());

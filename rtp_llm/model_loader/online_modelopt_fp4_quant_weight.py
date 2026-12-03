@@ -33,12 +33,46 @@ from rtp_llm.model_loader.weight_module import (
     QuantWeight,
     WeightModule,
 )
-from rtp_llm.models_py.kernels.cuda.quant_layouts import FP4_BLOCK as MEGA_MOE_FP4_BLOCK
-from rtp_llm.models_py.kernels.cuda.quant_layouts import (
-    convert_fp8_moe_to_fp4_ue8m0,
-    quantize_moe_weight_to_fp4_ue8m0,
-)
 from rtp_llm.utils.model_weight import W, identity
+
+try:
+    from rtp_llm.models_py.kernels.cuda.quant_layouts import (
+        FP4_BLOCK as MEGA_MOE_FP4_BLOCK,
+    )
+    from rtp_llm.models_py.kernels.cuda.quant_layouts import (
+        convert_fp8_moe_to_fp4_ue8m0,
+        quantize_moe_weight_to_fp4_ue8m0,
+    )
+except ModuleNotFoundError as exc:
+    missing_name = exc.name or ""
+    if missing_name != "rtp_llm" and not missing_name.startswith("rtp_llm.models_py"):
+        raise
+    MEGA_MOE_FP4_BLOCK = 32
+    convert_fp8_moe_to_fp4_ue8m0 = None
+    quantize_moe_weight_to_fp4_ue8m0 = None
+
+
+def _require_convert_fp8_moe_to_fp4_ue8m0():
+    global convert_fp8_moe_to_fp4_ue8m0
+    if convert_fp8_moe_to_fp4_ue8m0 is None:
+        from rtp_llm.models_py.kernels.cuda.quant_layouts import (
+            convert_fp8_moe_to_fp4_ue8m0 as _convert_fp8_moe_to_fp4_ue8m0,
+        )
+
+        convert_fp8_moe_to_fp4_ue8m0 = _convert_fp8_moe_to_fp4_ue8m0
+    return convert_fp8_moe_to_fp4_ue8m0
+
+
+def _require_quantize_moe_weight_to_fp4_ue8m0():
+    global quantize_moe_weight_to_fp4_ue8m0
+    if quantize_moe_weight_to_fp4_ue8m0 is None:
+        from rtp_llm.models_py.kernels.cuda.quant_layouts import (
+            quantize_moe_weight_to_fp4_ue8m0 as _quantize_moe_weight_to_fp4_ue8m0,
+        )
+
+        quantize_moe_weight_to_fp4_ue8m0 = _quantize_moe_weight_to_fp4_ue8m0
+    return quantize_moe_weight_to_fp4_ue8m0
+
 
 FLOAT4_E2M1_MAX = 6.0
 FLOAT8_E4M3_MAX = 448.0
@@ -489,7 +523,8 @@ class OnlineMegaMoeFp4Weight(CompositeWeight, QuantWeight):
             tensor_source, layer_id, device, load_config
         )
         weight = kernel_dict[self.kernel.name]
-        packed, sf = quantize_moe_weight_to_fp4_ue8m0(weight, self._block_size)
+        quantize_fn = _require_quantize_moe_weight_to_fp4_ue8m0()
+        packed, sf = quantize_fn(weight, self._block_size)
         del weight
         kernel_dict[self.kernel.name] = packed
         kernel_dict[self.scale.name] = sf
@@ -605,9 +640,8 @@ class OnlineMegaMoeFp4FromFp8Weight(CompositeWeight, QuantWeight):
         weight_fp8 = kernel_dict[self.kernel.name]
         weight_scale = scale_dict[self.fp8_scale.name]
 
-        packed, sf = convert_fp8_moe_to_fp4_ue8m0(
-            weight_fp8, weight_scale, self._block_size
-        )
+        convert_fn = _require_convert_fp8_moe_to_fp4_ue8m0()
+        packed, sf = convert_fn(weight_fp8, weight_scale, self._block_size)
         del weight_fp8, weight_scale
         return {
             self.kernel.name: packed,

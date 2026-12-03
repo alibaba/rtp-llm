@@ -586,7 +586,7 @@ void NormalGenerateStream::updateOutput(const StreamUpdateInfo& update_info) {
         // Publish local Prefill output for the StartLoad handler to return to Decode.
         if (rc.cache_manager && rc.cache_manager->hasP2PConnector()) {
             PrefillResultStore::SideChannelData side_data;
-#if defined(USING_CUDA)
+#if USING_CUDA
             // All sampling calls have reserved their RNG ranges before output publication.
             // Read the position without reserving any additional random numbers.
             auto generator = getGenerator();

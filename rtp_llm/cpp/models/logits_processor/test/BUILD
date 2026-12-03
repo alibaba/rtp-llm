@@ -144,3 +144,43 @@ cc_test(
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
 )
+
+cc_test(
+    name = "multi_seq_logits_processor_test",
+    srcs = [
+        "MultiSeqLogitsProcessorTest.cc",
+    ],
+    copts = test_copts,
+    deps = [
+        "//rtp_llm/cpp/config:config_modules",
+        "//rtp_llm/cpp/models:logits_processor",
+        "//rtp_llm/cpp/utils:core_utils",
+        "//rtp_llm/cpp/utils:device_tensor_utils",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ] + select({
+        "@//:using_cpu": [
+            "//rtp_llm/models_py/bindings/core:exec_ctx_cpu_stubs",
+            "//rtp_llm/models_py/bindings/core:exec_ops_cache_store",
+            "//rtp_llm/models_py/bindings/core:generic_sampler_fallback",
+        ],
+        "@//:using_rocm": [
+            "//rtp_llm/models_py/bindings/core:exec_ctx_rocm",
+        ],
+        "//conditions:default": [
+            "//rtp_llm/models_py/bindings/core:exec_ops_test_lib",
+            "//rtp_llm/models_py/bindings/cuda/ops:cuda_impl",
+        ],
+    }) + torch_deps() + cuda13_torch_link_deps,
+    env = select({
+        "@//:using_cpu": {},
+        "@//:using_rocm": {"TEST_USING_DEVICE": "ROCM"},
+        "//conditions:default": {"TEST_USING_DEVICE": "CUDA"},
+    }),
+    exec_properties = select({
+        "@//:using_cpu": {},
+        "@//:using_rocm": {"gpu": "MI308X-ROCM7"},
+        "//conditions:default": {"gpu": "L20_CU13"},
+    }),
+    tags = ["L20_CU13"],
+)

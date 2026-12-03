@@ -306,6 +306,11 @@ def set_parallelism_config(
         else:
             n = world_size
         parallelism_config.local_world_size = max(n, 1)
+    if parallelism_config.local_world_size > max(world_size, 1):
+        logging.warning(
+            f"local_world_size ({parallelism_config.local_world_size}) exceeds world_size ({world_size}); clamping to {max(world_size, 1)}."
+        )
+        parallelism_config.local_world_size = max(world_size, 1)
 
     # Resolve and validate parallelism configuration.
     # ep_size default is 0, which triggers automatic derivation.

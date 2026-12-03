@@ -1271,6 +1271,25 @@ class GenerateConfigTest(TestCase):
         self.assertEqual(pc.ep_rank, 5)
         self.assertEqual(pc.ffn_tp_rank, 1)
 
+    def test_set_parallelism_config_clamps_local_world_size_to_world_size(self):
+        for ws in (1, 2):
+            with patch.dict(
+                "os.environ",
+                {
+                    **_PINNED_DEVICES,
+                    "TP_SIZE": str(ws),
+                    "PP_SIZE": "1",
+                    "WORLD_SIZE": str(ws),
+                    "WORLD_RANK": "0",
+                    "LOCAL_WORLD_SIZE": "4",
+                    "MODEL_TYPE": "fake_model",
+                },
+                clear=True,
+            ):
+                py_env_configs: PyEnvConfigs = setup_args()
+                set_parallelism_config(py_env_configs.parallelism_config)
+                self.assertEqual(py_env_configs.parallelism_config.local_world_size, ws)
+
 
 if __name__ == "__main__":
     unittest.main()

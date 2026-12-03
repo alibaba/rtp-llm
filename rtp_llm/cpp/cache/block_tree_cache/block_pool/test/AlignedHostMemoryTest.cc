@@ -50,7 +50,11 @@ TEST(AlignedHostMemoryTest, AllocatesAlignedWritablePinnedMemory) {
     ASSERT_NE(memory.data(), nullptr);
     EXPECT_EQ(reinterpret_cast<uintptr_t>(memory.data()) % kAlignment, 0);
     const auto tensor = torch::from_blob(memory.data(), {kUsableBytes}, torch::TensorOptions().dtype(torch::kUInt8));
+#if USING_CUDA || USING_ROCM
     EXPECT_TRUE(tensor.is_pinned());
+#else
+    EXPECT_FALSE(tensor.is_pinned());
+#endif
 #if USING_ROCM
     EXPECT_EQ(torch::count_nonzero(tensor).item<int64_t>(), 0);
 #endif

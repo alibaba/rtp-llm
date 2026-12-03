@@ -60,7 +60,8 @@ public:
                                       MtpTargetLogprobs&                           target_logprobs) const;
 
     absl::StatusOr<GptModelInputs> gatherDecodeModelInput(const StreamGroups& stream_groups,
-                                                          TensorHolder&       host_holder) const;
+                                                          TensorHolder&       host_holder,
+                                                          bool                gather_hidden = true) const;
     absl::Status                   gatherLinearReplayInputs(const StreamGroups&                             stream_groups,
                                                             const CacheConfig&                              cache_config,
                                                             GptModelInputs&                                 model_input,
@@ -137,6 +138,7 @@ public:
     // its verify-width positions locally from the TP-synchronized proposal
     // metadata; no second pre-proposal broadcast is needed.
     void expandDSparkTargetVerifyPositionIdsFromProposal(GptModelInputs& model_input) const;
+    void expandTargetVerifyPositionIdsFromBase(GptModelInputs& model_input) const;
 
     void updateDecodePostDSparkCommitInput(GptModelInputs&      model_input,
                                            const torch::Tensor& target_features,

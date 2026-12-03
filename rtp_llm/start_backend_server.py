@@ -188,6 +188,11 @@ def _get_local_world_size(py_env_configs: PyEnvConfigs) -> int:
         raise ValueError(
             f"Invalid local_world_size={local_world_size} for world_size={world_size}"
         )
+    if local_world_size > world_size:
+        logging.warning(
+            f"local_world_size ({local_world_size}) exceeds world_size ({world_size}); clamping to {world_size}."
+        )
+        local_world_size = world_size
     os.environ["LOCAL_WORLD_SIZE"] = str(local_world_size)
     return local_world_size
 

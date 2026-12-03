@@ -3,6 +3,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 #include "kmonitor/client/MetricsReporter.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
@@ -20,6 +21,8 @@
 #include "rtp_llm/cpp/normal_engine/speculative/SpeculativeSampler.h"
 
 namespace rtp_llm {
+
+class PyWrappedModel;
 
 enum class ModelInputsModelRole;
 
@@ -107,6 +110,45 @@ public:
                                                             int64_t                             kernel_width,
                                                             int64_t                             max_accept_length);
 
+    static bool isAllGreedySpeculativeBatch(const std::list<GenerateStreamPtr>& streams,
+                                            const GptModelInputs&               model_input,
+                                            bool                                warm_up,
+                                            bool                                spec_logits_processor_present,
+                                            bool                                is_tp_rank0);
+
+    struct TargetVerifySamplingHint {
+        bool compute_lm_head           = false;
+        bool return_sampled_tokens     = false;
+        bool require_all_hidden_states = false;
+    };
+
+    static TargetVerifySamplingHint computeTargetVerifySamplingHint(bool supports_device_lm_head,
+                                                                    bool supports_device_sampling,
+                                                                    bool all_greedy_spec_batch,
+                                                                    bool will_use_fused_draft_tail);
+
+    static speculative::SpeculativeSamplerOutput verifyGreedySpeculativeTokens(
+        const std::list<GenerateStreamPtr>& streams,
+        const torch::Tensor&                draft_tokens_2d,
+        const torch::Tensor&                target_tokens_1d,
+        size_t                              propose_step);
+
+    struct PendingProposalEntry {
+        std::weak_ptr<GenerateStream> stream;
+        torch::Tensor                 tokens;
+    };
+
+    static torch::Tensor resolveFusedHeadProposals(
+        std::unordered_map<int64_t, PendingProposalEntry>& pending_proposals,
+        const std::list<GenerateStreamPtr>&                streams,
+        const torch::Tensor&                               d0_cpu,
+        const torch::Tensor&                               last_hidden_states,
+        const torch::Tensor&                               kv_cache_kernel_block_id,
+        const std::vector<std::string>&                    kv_cache_group_tags,
+        const torch::Tensor&                               pre_verify_draft_kv_lens,
+        size_t                                             propose_step,
+        PyWrappedModel*                                    py_draft_head);
+
 protected:
     static bool speculativePrefillCPRoleIsValid(const PrefillCPConfig& prefill_cp_config, RoleType role_type);
     static bool dsparkDraftGraphAllowed(bool is_dspark, RoleType role_type);
@@ -155,8 +197,9 @@ protected:
     // decodeStep helpers — extracted to keep decodeStep readable. Each helper
     // owns a single phase (prepare, forward, broadcast, dispatch) and
     // preserves the original PROFILE_SCOPE labels.
-    void waitPreviousBookkeepingBeforeStreamPreparation(const std::list<GenerateStreamPtr>& streams);
-    void launchTargetVerifyPrepareAsync(const GptModelInputs& model_input, size_t batch_size);
+    void           waitPreviousBookkeepingBeforeStreamPreparation(const std::list<GenerateStreamPtr>& streams);
+    GptModelInputs prepareTargetVerifyInputForAsyncPrepare(const GptModelInputs& model_input, size_t batch_size);
+    void           launchTargetVerifyPrepareAsync(const GptModelInputs& model_input, size_t batch_size);
     // post_rejection=true forks with the final post-commit input, which is
     // safe under speculative target hooks; the default pre-rejection fork
     // keeps its historical useAsyncPrepare() gate.
@@ -387,5 +430,7 @@ private:
     std::function<void()>     before_model_forward_;
     std::function<void()>     after_model_forward_;
     bool                      profile_work_started_ = false;
+
+    std::unordered_map<int64_t, PendingProposalEntry> pending_proposals_by_stream_id_;
 };
 }  // namespace rtp_llm

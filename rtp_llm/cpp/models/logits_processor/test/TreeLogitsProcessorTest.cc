@@ -162,6 +162,36 @@ TEST_F(TreeLogitsProcessorTest, testGenerateVocabMask) {
     }
 }
 
+TEST_F(TreeLogitsProcessorTest, GenerateVocabMaskImmediateReturnSafety) {
+    SamplerDataBuilder     builder;
+    const std::string      file_path  = "./rtp_llm/cpp/models/logits_processor/test/gir_prefix_dict.json";
+    constexpr size_t       batch_size = 3;
+    constexpr size_t       vocab_size = 131072;
+    BaseLogitsProcessorPtr processor  = builder.generateLogitsProcessor(true, batch_size, file_path);
+
+    for (size_t iter = 0; iter < 8; ++iter) {
+        const size_t t0 = 11 + iter * 97;
+        const size_t t1 = 64000 + iter * 131;
+        const size_t t2 = vocab_size - 1 - iter * 17;
+        std::vector<std::vector<size_t>> batch_candidate_token_ids = {{t0}, {t0, t1}, {t2}};
+        auto logits = torch::zeros({static_cast<int64_t>(batch_size), static_cast<int64_t>(vocab_size)},
+                                   torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
+        auto mask = processor->generateVocabMask(batch_size, vocab_size, batch_candidate_token_ids);
+        processor->maskLogits(logits, mask);
+
+        auto logits_cpu = logits.cpu().contiguous();
+        auto probs      = logits_cpu.softmax(-1);
+        EXPECT_FLOAT_EQ(logits_cpu[0][t0].item<float>(), 0.0f);
+        EXPECT_FLOAT_EQ(probs[0][t0].item<float>(), 1.0f);
+        EXPECT_FLOAT_EQ(logits_cpu[1][t0].item<float>(), 0.0f);
+        EXPECT_FLOAT_EQ(logits_cpu[1][t1].item<float>(), 0.0f);
+        EXPECT_NEAR(probs[1][t0].item<float>(), 0.5f, 1e-5f);
+        EXPECT_NEAR(probs[1][t1].item<float>(), 0.5f, 1e-5f);
+        EXPECT_FLOAT_EQ(logits_cpu[2][t2].item<float>(), 0.0f);
+        EXPECT_FLOAT_EQ(probs[2][t2].item<float>(), 1.0f);
+    }
+}
+
 template<typename Dtype>
 void setTensor(torch::Tensor& tensor, std::vector<std::vector<Dtype>> content) {
     RTP_LLM_CHECK(tensor.dim() == 2);

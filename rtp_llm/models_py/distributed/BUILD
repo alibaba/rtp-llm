@@ -1,9 +1,4 @@
 # Authoritative rank coordinate system: pure stdlib, zero deps.
-exports_files(
-    ["collective_torch.py"],
-    visibility = ["//rtp_llm/tpu:__subpackages__"],
-)
-
 py_library(
     name = "rank_layout",
     srcs = ["rank_layout.py"],

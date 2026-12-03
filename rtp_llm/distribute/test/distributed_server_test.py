@@ -509,6 +509,22 @@ class DistributedServerTest(unittest.TestCase):
             assert server0._world_info.master is not None
             stop_event.set()
 
+        def test_get_local_world_info_and_server_clamp_local_world_size(self):
+            for ws in (1, 2):
+                py_env_configs: PyEnvConfigs = setup_args()
+                py_env_configs.parallelism_config.world_size = ws
+                py_env_configs.parallelism_config.local_world_size = 4
+                py_env_configs.parallelism_config.world_rank = 0
+                py_env_configs.distribute_config.zone_name = "test_zone"
+                local_info = ds.get_local_world_info(
+                    py_env_configs.distribute_config,
+                    py_env_configs.server_config,
+                    py_env_configs.parallelism_config,
+                    [socket.gethostbyname(socket.gethostname())],
+                )
+                assert len(local_info.members) == ws
+                assert local_info.num_nodes == 1
+
 
 if __name__ == "__main__":
     unittest.main()

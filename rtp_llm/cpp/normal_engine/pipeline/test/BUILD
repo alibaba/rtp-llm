@@ -84,3 +84,42 @@ cc_test(
     exec_properties = {"gpu": "H20_CU13"},
     tags = ["H20_CU13"],
 )
+
+cc_test(
+    name = "pp_cpu_smoke_test",
+    srcs = ["PPCpuSmokeTest.cc"],
+    copts = test_copts,
+    deps = [
+        "//rtp_llm/cpp/cache:cache_core",
+        "//rtp_llm/cpp/cache/test:cache_config_test_utils",
+        "//rtp_llm/cpp/config:config_modules",
+        "//rtp_llm/cpp/engine_base:engine_base",
+        "//rtp_llm/cpp/models:logits_processor",
+        "//rtp_llm/cpp/models:models",
+        "//rtp_llm/cpp/normal_engine:normal_engine",
+        "//rtp_llm/cpp/utils:core_utils",
+        "//rtp_llm/cpp/utils:device_tensor_utils",
+        "//rtp_llm/cpp/utils:error_code",
+        "//rtp_llm/models_py/bindings/core:exec_ops_hdr",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ] + select({
+        "@//:using_cpu": [
+            "//rtp_llm/models_py/bindings/core:exec_ctx_cpu_stubs",
+            "//rtp_llm/models_py/bindings/core:exec_ops_cache_store",
+            "//rtp_llm/models_py/bindings/core:generic_sampler_fallback",
+        ],
+        "@//:using_rocm": [
+            "//rtp_llm/models_py/bindings/core:exec_ctx_rocm",
+        ],
+        "//conditions:default": [
+            "//rtp_llm/models_py/bindings/core:exec_ops_test_lib",
+            "//rtp_llm/models_py/bindings/cuda/ops:cuda_impl",
+        ],
+    }) + torch_deps() + cuda13_torch_link_deps,
+    exec_properties = select({
+        "@//:using_cpu": {},
+        "@//:using_rocm": {"gpu": "MI308X-ROCM7"},
+        "//conditions:default": {"gpu": "L20_CU13"},
+    }),
+)

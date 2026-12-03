@@ -212,7 +212,7 @@ bool WatermarkEvictionStrategy::finishBatchDrop(const GroupSet& group_set, const
 }
 
 size_t WatermarkEvictionStrategy::evictionBatchSize(const GroupSet& group_set, size_t required) const {
-    if (target_ == Tier::NONE) {
+    if (target_ == Tier::NONE || (target_ == Tier::DISK && !group_set.diskPool())) {
         return std::min(required, limits_.max_descriptors_per_batch);
     }
     const size_t bytes = group_set.evictionBlockBytes();

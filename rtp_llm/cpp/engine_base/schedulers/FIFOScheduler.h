@@ -135,6 +135,10 @@ private:
     AdmissionLane                active_admission_lane_        = AdmissionLane::NONE;
     bool                         prefer_group_next_            = false;
 
+    static constexpr size_t kMaxMixedModeSkipRounds    = 4;
+    size_t                  mixed_mode_skip_rounds_    = 0;
+    bool                    draining_for_opposite_mode_ = false;
+
     // TODO @wangyin support different beams run togather
     std::list<GenerateStreamPtr> pending_decode_streams_;
 };

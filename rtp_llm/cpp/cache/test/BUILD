@@ -1,5 +1,5 @@
 load("//:def.bzl", "cc_test_wrapper", "copts")
-load("//bazel:arch_select.bzl", "torch_deps")
+load("//bazel:arch_select.bzl", "no_block_copy_link_deps", "torch_deps")
 
 cc_test = cc_test_wrapper
 
@@ -535,4 +535,44 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
+)
+
+cc_test(
+    name = "memory_and_linear_disk_cache_test",
+    srcs = ["MemoryAndLinearDiskCacheTest.cc"],
+    copts = test_copts,
+    deps = [
+        ":cache_config_test_utils",
+        "//rtp_llm/cpp/cache",
+        "//rtp_llm/cpp/cache:cache_capacity_negotiator",
+        "//rtp_llm/cpp/cache:cache_config",
+        "//rtp_llm/cpp/cache:coordinator_cache_manager",
+        "//rtp_llm/cpp/cache/block_tree_cache",
+        "//rtp_llm/cpp/cache/block_tree_cache:transfer_common",
+        "//rtp_llm/cpp/cache/block_tree_cache/test:block_tree_cache_test_utils",
+        "//rtp_llm/cpp/cache/block_tree_cache/transfer/test:block_transfer_engine_test_utils",
+        "//rtp_llm/cpp/config:config_modules",
+        "//rtp_llm/cpp/utils:core_utils",
+        "//rtp_llm/cpp/utils:device_tensor_utils",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ] + select({
+        "@//:using_cpu": [
+            "//rtp_llm/models_py/bindings/core:exec_ctx_cpu_stubs",
+            "//rtp_llm/models_py/bindings/core:exec_ops_cache_store",
+            "//rtp_llm/models_py/bindings/core:generic_sampler_fallback",
+        ],
+        "@//:using_rocm": [
+            "//rtp_llm/models_py/bindings/core:exec_ctx_rocm",
+        ],
+        "//conditions:default": [
+            "//rtp_llm/models_py/bindings/core:exec_ops_test_lib",
+            "//rtp_llm/models_py/bindings/cuda/ops:cuda_impl",
+        ],
+    }) + torch_deps() + no_block_copy_link_deps() + cuda13_torch_link_deps,
+    exec_properties = select({
+        "@//:using_cpu": {},
+        "@//:using_rocm": {"gpu": "MI308X-ROCM7"},
+        "//conditions:default": {"gpu": "L20_CU13"},
+    }),
 )

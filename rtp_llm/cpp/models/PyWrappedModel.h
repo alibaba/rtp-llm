@@ -128,6 +128,46 @@ public:
     void                       loadMtpIndexerTopk(const torch::Tensor& topk) override;
     torch::Tensor              snapshotMtpIndexerTopk(int64_t batch_size) override;
 
+    struct DeviceSamplingResult {
+        torch::Tensor sampled_tokens;
+        torch::Tensor sampled_probs;
+    };
+
+    struct MtpBatchProposalResult {
+        torch::Tensor draft_tokens;
+        bool          kv_fallback_needed = false;
+    };
+
+    bool supportsDeviceLmHead() const {
+        return supports_device_lm_head_;
+    }
+    bool supportsDeviceSampling() const {
+        return supports_device_sampling_;
+    }
+    bool supportsFusedMtpCommitAndPropose() const {
+        return supports_fused_mtp_commit_and_propose_;
+    }
+    bool supportsFusedMtpPropose() const {
+        return supports_fused_mtp_propose_;
+    }
+    void setNextForwardSamplingHint(bool compute_lm_head,
+                                    bool return_sampled_tokens,
+                                    bool require_all_hidden_states = false);
+    DeviceSamplingResult   consumeDeviceSamplingResult();
+    MtpBatchProposalResult mtpCommitAndPropose(const torch::Tensor&            accept_tokens,
+                                               const torch::Tensor&            accept_len,
+                                               const torch::Tensor&            mtp_target_hidden_states,
+                                               const torch::Tensor&            kv_block_ids,
+                                               const std::vector<std::string>& kv_group_tags,
+                                               const torch::Tensor&            seq_lens,
+                                               int64_t                         propose_steps);
+    torch::Tensor          mtpPropose(const torch::Tensor&            seed_tokens,
+                                      const torch::Tensor&            seed_hiddens,
+                                      const torch::Tensor&            kv_block_ids,
+                                      const std::vector<std::string>& kv_group_tags,
+                                      const torch::Tensor&            seq_lens,
+                                      int64_t                         propose_steps);
+
 private:
     friend struct test::PyWrappedModelTestPeer;
 
@@ -143,28 +183,32 @@ private:
                                                              const torch::Tensor&  prepared_position_ids = torch::Tensor());
     torch_ext::AttentionInputsByTag setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_attn_inputs,
                                                                    const GptModelInputs&         inputs);
-    GptModelOutputs                 callForwardPostLayers(torch::Tensor         hidden_states,
-                                                          const GptModelInputs& inputs,
-                                                          bool                  skip_final_layernorm,
-                                                          size_t                num_valid_tokens = -1);
+    GptModelOutputs                 callForwardPostLayers(torch::Tensor                  hidden_states,
+                                                          const GptModelInputs&          inputs,
+                                                          bool                           skip_final_layernorm,
+                                                          size_t                         num_valid_tokens = -1,
+                                                          const torch_ext::PyModelOutputs& py_model_outputs = {});
     // Compact context rows prepared once by input gathering.
     torch::Tensor customOutputIndexes(const GptModelInputs& inputs);
     void          initializeCustomOutput();
     torch::Tensor runCustomOutput(const torch::Tensor& rows);
     torch::Tensor tensorHoldHostAndToCuda(const torch::Tensor& tensor);
     bool          shouldCaptureHiddenStates(const GptModelInputs& inputs);
+    torch::Tensor selectDraftKvBlockIds(const torch::Tensor&            kv_block_ids,
+                                        const std::vector<std::string>& kv_group_tags) const;
 
     // Methods absorbed from GptModel
     torch::Tensor   computeLogits(const torch::Tensor& hidden);
     torch::Tensor   tpSyncEmbeddingOrLogits(const torch::Tensor& input);
-    GptModelOutputs forwardPostLayers(torch::Tensor         hidden,
-                                      const bool            has_context_request,
-                                      const bool            need_all_logits,
-                                      const torch::Tensor&  lm_output_indexes,
-                                      size_t                token_num,
-                                      const GptModelInputs& inputs,
-                                      torch::Tensor         merged_eagle3_hidden,
-                                      bool                  skip_final_layernorm = false);
+    GptModelOutputs forwardPostLayers(torch::Tensor                  hidden,
+                                      const bool                     has_context_request,
+                                      const bool                     need_all_logits,
+                                      const torch::Tensor&           lm_output_indexes,
+                                      size_t                         token_num,
+                                      const GptModelInputs&          inputs,
+                                      torch::Tensor                  merged_eagle3_hidden,
+                                      bool                           skip_final_layernorm = false,
+                                      const torch_ext::PyModelOutputs& py_model_outputs   = {});
     // CP gather-last-hidden exit: `hidden` is already the lm_output_indexes-selected,
     // post-final-layernorm rows produced by handleOutputsLastHidden, so this runs
     // lm_head directly (no index_select, no final layernorm — matching the existing
@@ -211,9 +255,17 @@ private:
     bool has_mtp_hidden_buffer_{false};
     bool has_speculative_target_commit_hooks_{false};
     bool has_speculative_target_status_reducer_{false};
-    bool supports_micro_batch_{false};
-    bool supports_mixed_prefill_decode_{false};
-    bool synchronize_moe_forward_{false};
+    bool                 supports_micro_batch_{false};
+    bool                 supports_mixed_prefill_decode_{false};
+    bool                 supports_device_lm_head_{false};
+    bool                 supports_device_sampling_{false};
+    bool                 supports_fused_mtp_commit_and_propose_{false};
+    bool                 supports_fused_mtp_propose_{false};
+    bool                 next_forward_compute_lm_head_{false};
+    bool                 next_forward_return_sampled_tokens_{false};
+    bool                 next_forward_require_all_hidden_states_{false};
+    DeviceSamplingResult last_device_sampling_{};
+    bool                 synchronize_moe_forward_{false};
     bool moe_forward_allows_graph_{true};
     bool check_nan_{false};
 
@@ -436,6 +488,30 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
 
     supports_micro_batch_          = py::hasattr(py_model_, "forward_micro_batch");
     supports_mixed_prefill_decode_ = resolveModelSupportsMixedPrefillDecode(py_model_);
+    {
+        auto resolve_bool_attr = [this](const char* name) -> bool {
+            if (!py_model_ || py_model_.is_none() || !py::hasattr(py_model_, name)) {
+                return false;
+            }
+            py::object attr = py_model_.attr(name);
+            RTP_LLM_CHECK_WITH_INFO(py::isinstance<py::bool_>(attr),
+                                    "Python model attribute `%s` must be a bool, got %s",
+                                    name,
+                                    py::str(py::type::of(attr)).cast<std::string>().c_str());
+            return attr.cast<bool>();
+        };
+        auto has_callable = [this](const char* name) -> bool {
+            if (!py_model_ || py_model_.is_none() || !py::hasattr(py_model_, name)) {
+                return false;
+            }
+            py::object attr = py_model_.attr(name);
+            return !attr.is_none() && PyCallable_Check(attr.ptr()) != 0;
+        };
+        supports_device_sampling_              = resolve_bool_attr("supports_device_sampling");
+        supports_device_lm_head_               = resolve_bool_attr("supports_device_lm_head") || supports_device_sampling_;
+        supports_fused_mtp_commit_and_propose_ = has_callable("mtp_commit_and_propose_batch");
+        supports_fused_mtp_propose_            = has_callable("mtp_propose_batch");
+    }
     synchronize_moe_forward_ =
         params.sp_config.type == SP_TYPE_NONE && params.parallelism_config.role_type == RoleType::PDFUSION
         && params.parallelism_config.dp_size > 1 && py::hasattr(py_model_, "prepare_moe_forward");

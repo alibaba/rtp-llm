@@ -170,21 +170,24 @@ def get_local_world_info(
         worker_info_port_num=server_config.worker_info_port_num,
         remote_server_port=distribute_config.remote_server_port,
     )
+    eff_local_world_size = max(
+        1, min(parallelism_config.local_world_size, parallelism_config.world_size)
+    )
     num_nodes = (
-        parallelism_config.world_size + parallelism_config.local_world_size - 1
-    ) // parallelism_config.local_world_size
+        parallelism_config.world_size + eff_local_world_size - 1
+    ) // eff_local_world_size
     all_members: List[WorkerInfo] = []
     logging.info(
         f"get_local_world_info world_size: {parallelism_config.world_size}, local_world_size: {parallelism_config.local_world_size}"
     )
-    for local_rank in range(parallelism_config.local_world_size):
+    for local_rank in range(eff_local_world_size):
         logging.info(
-            f"get_local_world_info local_world_size: {parallelism_config.local_world_size} local_rank: {local_rank}"
+            f"get_local_world_info local_world_size: {eff_local_world_size} local_rank: {local_rank}"
         )
         rank = (
             parallelism_config.world_rank
-            // parallelism_config.local_world_size
-            * parallelism_config.local_world_size
+            // eff_local_world_size
+            * eff_local_world_size
             + local_rank
         )
         new_member = WorkerInfo(
@@ -241,7 +244,8 @@ class DistributedServer(object):
             master=None,
             self=self.worker_info,
             num_nodes=(
-                (pc.world_size + pc.local_world_size - 1) // pc.local_world_size
+                (pc.world_size + max(1, min(pc.local_world_size, pc.world_size)) - 1)
+                // max(1, min(pc.local_world_size, pc.world_size))
                 if pc.world_size > 1
                 else -1
             ),

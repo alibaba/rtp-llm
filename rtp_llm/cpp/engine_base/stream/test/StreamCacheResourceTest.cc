@@ -1,4 +1,4 @@
-#if defined(USING_CUDA)
+#if USING_CUDA
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 #endif
 
@@ -3754,7 +3754,7 @@ TEST_F(StreamCacheResourceTest, testP2PHandoffRejectsIncompleteProposalAndMalfor
     }
 }
 
-#if defined(USING_CUDA)
+#if USING_CUDA
 TEST_F(StreamCacheResourceTest, testP2PHandoffRestoresNonemptyMtpProposal) {
     prepareResource(/*reuse_cache=*/true, RoleType::DECODE);
     stream_->generateConfig()->pd_separation = true;

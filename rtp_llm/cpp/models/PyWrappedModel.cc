@@ -48,6 +48,38 @@ torch::Tensor toHostAsync(const torch::Tensor& tensor, bool& has_d2h) {
     return host;
 }
 
+torch::Tensor toCpuInt32(const torch::Tensor& tensor) {
+    if (!tensor.defined()) {
+        return tensor;
+    }
+    auto host = tensor.is_cuda() ? tensor.cpu() : tensor;
+    return (host.scalar_type() == torch::kInt32 ? host : host.to(torch::kInt32)).contiguous();
+}
+
+torch::Tensor normalizeDraftProposals(torch::Tensor tokens, const torch::Tensor& batch_anchor) {
+    if (!tokens.defined()) {
+        return tokens;
+    }
+    const int64_t batch_size =
+        batch_anchor.defined() && batch_anchor.dim() >= 1 ? batch_anchor.size(0) : -1;
+    if (batch_size > 0 && tokens.dim() == 2 && tokens.size(0) > batch_size) {
+        tokens = tokens.narrow(0, 0, batch_size);
+    }
+    return toCpuInt32(tokens);
+}
+
+[[noreturn]] void rethrowRecoverableForwardError(const py::object&            py_model,
+                                                 const py::error_already_set& error,
+                                                 const char*                  method_name) {
+    if (py::hasattr(py_model, "recoverable_forward_error_type")) {
+        auto error_type = py_model.attr("recoverable_forward_error_type");
+        if (PyExceptionClass_Check(error_type.ptr()) && error.matches(error_type.ptr())) {
+            throw ModelRequestError(py::str(error.value()).cast<std::string>());
+        }
+    }
+    throw std::runtime_error(std::string("pybind11 error during ") + method_name + ": " + error.what());
+}
+
 /** Pair init() with a full drain on exceptional exits. On the normal tracked
  * path, finish submissions here and leave publication completion and error
  * handling to the caller. */
@@ -753,10 +785,11 @@ torch_ext::BertEmbeddingInputs PyWrappedModel::buildBertEmbeddingInputs(const Gp
 }
 
 // Helper function to call forwardPostLayers with common parameters
-GptModelOutputs PyWrappedModel::callForwardPostLayers(torch::Tensor         hidden_states,
-                                                      const GptModelInputs& inputs,
-                                                      bool                  skip_final_layernorm,
-                                                      size_t                num_valid_tokens) {
+GptModelOutputs PyWrappedModel::callForwardPostLayers(torch::Tensor                  hidden_states,
+                                                      const GptModelInputs&          inputs,
+                                                      bool                           skip_final_layernorm,
+                                                      size_t                         num_valid_tokens,
+                                                      const torch_ext::PyModelOutputs& py_model_outputs) {
     RTP_LLM_PROFILE_SCOPE("py_model.callForwardPostLayers");
     size_t num_input_tokens = num_valid_tokens != -1 ? num_valid_tokens : inputs.combo_tokens.size(0);
     return forwardPostLayers(hidden_states,
@@ -766,7 +799,8 @@ GptModelOutputs PyWrappedModel::callForwardPostLayers(torch::Tensor         hidd
                              num_input_tokens,
                              inputs,
                              torch::Tensor(),
-                             skip_final_layernorm);
+                             skip_final_layernorm,
+                             py_model_outputs);
 }
 
 torch::Tensor PyWrappedModel::customOutputIndexes(const GptModelInputs& inputs) {
@@ -1056,6 +1090,11 @@ void PyWrappedModel::updateKVCacheKernelBlockId(const GptModelInputs& inputs) {
 GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
     RTP_LLM_PROFILE_SCOPE("py_model.forward");
 
+    const bool requested_compute_lm_head          = std::exchange(next_forward_compute_lm_head_, false);
+    const bool requested_return_sampled_tokens    = std::exchange(next_forward_return_sampled_tokens_, false);
+    const bool requested_require_all_hidden       = std::exchange(next_forward_require_all_hidden_states_, false);
+    last_device_sampling_                         = DeviceSamplingResult{};
+
     // Establish the cleanup guard before touching inputs: both the performance
     // wrapper and host-buffer retention can throw. A failed async prepare must
     // never leave the next forward observing stale prepared inputs.
@@ -1151,7 +1190,12 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
 
         py_model_inputs.capture_hidden_states  = capture_hidden_states;
         py_model_inputs.need_all_logits        = inputs.need_all_logits;
-        py_model_inputs.need_all_hidden_states = inputs.need_all_hidden_states;
+        py_model_inputs.need_all_hidden_states = inputs.need_all_hidden_states || requested_require_all_hidden;
+        py_model_inputs.compute_lm_head =
+            !inputs.skip_lm_head && !capture_hidden_states && !custom_output_enabled_ && requested_compute_lm_head;
+        py_model_inputs.return_sampled_tokens  = !inputs.skip_lm_head && !inputs.need_all_logits
+                                                && !capture_hidden_states && !custom_output_enabled_
+                                                && requested_return_sampled_tokens;
         if (inputs.engram_token_windows.defined()) {
             if (kHasDeviceBackend) {
                 buffer_holder_.hold_host(inputs.engram_token_windows);
@@ -1222,15 +1266,17 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             return with_generation_prefill_cuda_graph_status(attach_model_outputs(GptModelOutputs{}));
         }
         /** Capture consumes the packed Python output directly; ordinary outputs retain their owned clone. */
-        auto hidden_states =
-            capture_hidden_states ? py_model_outputs.hidden_states : py_model_outputs.hidden_states.clone();
+        auto hidden_states = !py_model_outputs.hidden_states.defined()
+                                 ? torch::Tensor()
+                                 : (capture_hidden_states ? py_model_outputs.hidden_states
+                                                          : py_model_outputs.hidden_states.clone());
         if (dspark_model_role_ != DSparkModelRole::NONE) {
             if (dspark_model_role_ == DSparkModelRole::PROPOSE) {
                 // Python returns normalized [B*gamma, hidden_dim]. Reuse the
                 // regular C++ lm_head and TP logits gather for every proposal
                 // row; the speculative executor owns only Markov sampling.
                 return with_generation_prefill_cuda_graph_status(
-                    attach_model_outputs(callForwardPostLayers(hidden_states, inputs, true)));
+                    attach_model_outputs(callForwardPostLayers(hidden_states, inputs, true, -1, py_model_outputs)));
             }
             // Commit only updates the draft KV cache and has no logits
             // consumer. Preserve its row-aligned hidden output for the common
@@ -1309,21 +1355,15 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 cp_mtp_last_hidden_states_ = hidden_states.index_select(0, indexes);
             }
             return with_generation_prefill_cuda_graph_status(
-                attach_model_outputs(callForwardPostLayers(hidden_states, inputs, true, num_valid_tokens)));
+                attach_model_outputs(callForwardPostLayers(hidden_states, inputs, true, num_valid_tokens, py_model_outputs)));
         }
         return with_generation_prefill_cuda_graph_status(
-            attach_model_outputs(callForwardPostLayers(hidden_states, inputs, true)));
+            attach_model_outputs(callForwardPostLayers(hidden_states, inputs, true, -1, py_model_outputs)));
 
     } catch (const py::error_already_set& e) {
         RTP_LLM_LOG_ERROR("Python error during forward call on Python instance: %s", e.what());
         py::gil_scoped_acquire gil;
-        if (py::hasattr(py_model_, "recoverable_forward_error_type")) {
-            auto error_type = py_model_.attr("recoverable_forward_error_type");
-            if (PyExceptionClass_Check(error_type.ptr()) && e.matches(error_type.ptr())) {
-                throw ModelRequestError(py::str(e.value()).cast<std::string>());
-            }
-        }
-        throw std::runtime_error(std::string("pybind11 error during forward call on Python instance: ") + e.what());
+        rethrowRecoverableForwardError(py_model_, e, "forward call on Python instance");
     } catch (const std::exception& e) {
         RTP_LLM_LOG_ERROR("C++ error during forward call on Python instance: %s", e.what());
         throw std::runtime_error(std::string("C++ error during forward call on Python instance: ") + e.what());
@@ -1407,15 +1447,16 @@ torch::Tensor PyWrappedModel::tpSyncEmbeddingOrLogits(const torch::Tensor& input
     return transposed;
 }
 
-GptModelOutputs PyWrappedModel::forwardPostLayers(torch::Tensor         hidden,
-                                                  const bool            has_context_request,
-                                                  const bool            need_all_logits,
-                                                  const torch::Tensor&  lm_output_indexes,
-                                                  size_t                token_num,
-                                                  const GptModelInputs& inputs,
-                                                  torch::Tensor         merged_eagle3_hidden,
-                                                  bool                  skip_final_layernorm) {
-    if (weights_.final_layernorm && !skip_final_layernorm) {
+GptModelOutputs PyWrappedModel::forwardPostLayers(torch::Tensor                  hidden,
+                                                  const bool                     has_context_request,
+                                                  const bool                     need_all_logits,
+                                                  const torch::Tensor&           lm_output_indexes,
+                                                  size_t                         token_num,
+                                                  const GptModelInputs&          inputs,
+                                                  torch::Tensor                  merged_eagle3_hidden,
+                                                  bool                           skip_final_layernorm,
+                                                  const torch_ext::PyModelOutputs& py_model_outputs) {
+    if (weights_.final_layernorm && !skip_final_layernorm && hidden.defined() && hidden.numel() > 0) {
         RTP_LLM_PROFILE_SCOPE("py_model.forwardPostLayers(final_layernorm)");
         const auto& norm_w = *weights_.final_layernorm;
         const auto  eps    = description_.layernorm_eps;
@@ -1431,10 +1472,108 @@ GptModelOutputs PyWrappedModel::forwardPostLayers(torch::Tensor         hidden,
             hidden                = torch::layer_norm(hidden, normalized_shape, norm_w.gamma, beta, eps);
         }
     }
-    printTorchTensorData(hidden, "final_hidden");
+    if (hidden.defined()) {
+        printTorchTensorData(hidden, "final_hidden");
+    }
 
     if (inputs.skip_lm_head) {
         return {torch::Tensor(), torch::Tensor(), hidden};
+    }
+
+    const bool has_custom_output_work = custom_output_enabled_ && has_context_request
+                                        && inputs.custom_output_indexes.defined()
+                                        && inputs.custom_output_indexes.numel() > 0;
+
+    if (py_model_outputs.sampled_tokens.defined() && !need_all_logits && !has_custom_output_work) {
+        RTP_LLM_PROFILE_SCOPE("py_model.forwardPostLayers(device_sampled_tokens)");
+        const auto& sampled = py_model_outputs.sampled_tokens;
+        RTP_LLM_CHECK_WITH_INFO(sampled.dim() == 1 || (sampled.dim() == 2 && sampled.size(1) == 1),
+                                "device sampled_tokens must be [N] or [N, 1], got dim=%ld",
+                                sampled.dim());
+        auto norm_tokens = sampled.reshape({-1}).to(torch::kInt32).contiguous();
+        last_device_sampling_ = DeviceSamplingResult{std::move(norm_tokens), py_model_outputs.sampled_probs};
+        return {torch::Tensor(), torch::Tensor(), hidden};
+    }
+
+    if (py_model_outputs.logits.defined()) {
+        RTP_LLM_PROFILE_SCOPE("py_model.forwardPostLayers(device_logits)");
+        printTorchTensorData(lm_output_indexes, "lm_output_indexes");
+        torch::Tensor lm_output_indexes_device;
+        if (lm_output_indexes.defined()) {
+            buffer_holder_.hold_host(lm_output_indexes);
+            lm_output_indexes_device = toPreferredDevice(lm_output_indexes, /*non_blocking=*/true);
+        }
+
+        torch::Tensor last_hidden;
+        if (hidden.defined() && hidden.numel() > 0) {
+            if (has_context_request && !need_all_logits && lm_output_indexes_device.defined()) {
+                RTP_LLM_PROFILE_SCOPE("py_model.forwardPostLayers(index_select_last_hidden)");
+                last_hidden = torch::index_select(hidden, 0, lm_output_indexes_device.to(hidden.options().dtype(torch::kLong)));
+            } else {
+                last_hidden = hidden;
+            }
+            printTorchTensorData(last_hidden, "last_hidden");
+        }
+
+        RTP_LLM_CHECK_WITH_INFO(py_model_outputs.logits.dim() == 2,
+                                "device logits must be 2D [rows, vocab], got dim=%ld",
+                                py_model_outputs.logits.dim());
+        torch::Tensor logits = py_model_outputs.logits.scalar_type() == torch::kFloat32
+                                   ? py_model_outputs.logits
+                                   : py_model_outputs.logits.to(torch::kFloat32);
+        if (has_context_request && !need_all_logits && lm_output_indexes_device.defined()
+            && logits.size(0) != lm_output_indexes_device.numel()
+            && logits.size(0) == static_cast<int64_t>(token_num)) {
+            logits = torch::index_select(logits, 0, lm_output_indexes_device.to(logits.options().dtype(torch::kLong)));
+        }
+
+        GptModelOutputs outputs;
+        if (has_custom_output_work && hidden.defined() && hidden.numel() > 0) {
+            try {
+                auto context_rows = torch::index_select(hidden, 0, customOutputIndexes(inputs));
+                outputs.custom_output = runCustomOutput(context_rows.to(dataTypeToTorchType(description_.data_type)));
+            } catch (const std::exception& error) {
+                outputs.custom_output_error = error.what();
+                RTP_LLM_LOG_ERROR("custom output processor failed: %s", outputs.custom_output_error.c_str());
+            }
+        }
+        printTorchTensorData(logits, "logits");
+        if (device_props_.tp_size > 1 && description_.output_vocab_padded_size > 0
+            && static_cast<size_t>(logits.size(1))
+                   == description_.output_vocab_padded_size / static_cast<size_t>(device_props_.tp_size)) {
+            RTP_LLM_PROFILE_SCOPE("py_model.forwardPostLayers(tp_sync_logits)");
+            logits = tpSyncEmbeddingOrLogits(logits);
+        }
+        if (description_.output_vocab_size > 0) {
+            RTP_LLM_CHECK_WITH_INFO(static_cast<size_t>(logits.size(1)) >= description_.output_vocab_size,
+                                    "device logits vocab width %ld < output_vocab_size %zu",
+                                    logits.size(1),
+                                    description_.output_vocab_size);
+            if (static_cast<size_t>(logits.size(1)) > description_.output_vocab_size) {
+                logits = logits.narrow(1, 0, description_.output_vocab_size).contiguous();
+            }
+        }
+        if (check_nan_) {
+            if (last_hidden.defined() && last_hidden.numel() > 0) {
+                RTP_LLM_CHECK_WITH_INFO(!torch::isnan(last_hidden).any().item<bool>(), "NAN detected in last_hidden");
+            }
+            RTP_LLM_CHECK_WITH_INFO(!torch::isnan(logits).any().item<bool>(), "NAN detected in logits");
+        }
+        outputs.logits            = logits;
+        outputs.hidden_states     = last_hidden;
+        outputs.all_hidden_states = hidden;
+        if (need_all_logits) {
+            RTP_LLM_PROFILE_SCOPE("py_model.forwardPostLayers(need_all_logits_index)");
+            RTP_LLM_CHECK_WITH_INFO(lm_output_indexes_device.defined(), "need_all_logits requires lm_output_indexes");
+            outputs.all_logits        = logits;
+            outputs.logits            = torch::index_select(logits, 0, lm_output_indexes_device.to(logits.options().dtype(torch::kLong)));
+            if (hidden.defined() && hidden.numel() > 0) {
+                outputs.hidden_states = torch::index_select(hidden, 0, lm_output_indexes_device.to(hidden.options().dtype(torch::kLong)));
+            }
+        } else if (merged_eagle3_hidden.defined()) {
+            outputs.all_hidden_states = merged_eagle3_hidden;
+        }
+        return outputs;
     }
 
     const auto& lm_head = weights_.lm_head;
@@ -1631,6 +1770,126 @@ void PyWrappedModel::holdInputsHostBuffers(const GptModelInputs& inputs) {
     buffer_holder_.hold_host(inputs.request_pd_separation);
     buffer_holder_.hold_host(inputs.request_deadline_ms);
     buffer_holder_.hold_host(inputs.cache_keys);
+}
+
+void PyWrappedModel::setNextForwardSamplingHint(bool compute_lm_head,
+                                                bool return_sampled_tokens,
+                                                bool require_all_hidden_states) {
+    next_forward_compute_lm_head_           = compute_lm_head;
+    next_forward_return_sampled_tokens_     = return_sampled_tokens;
+    next_forward_require_all_hidden_states_ = require_all_hidden_states;
+}
+
+PyWrappedModel::DeviceSamplingResult PyWrappedModel::consumeDeviceSamplingResult() {
+    return std::exchange(last_device_sampling_, DeviceSamplingResult{});
+}
+
+torch::Tensor PyWrappedModel::selectDraftKvBlockIds(const torch::Tensor&            kv_block_ids,
+                                                    const std::vector<std::string>& kv_group_tags) const {
+    if (!kv_block_ids.defined() || kv_block_ids.numel() == 0) {
+        return torch::empty({0, 0}, torch::kInt32);
+    }
+    if (kv_block_ids.dim() == 2) {
+        return toCpuInt32(kv_block_ids);
+    }
+    RTP_LLM_CHECK_WITH_INFO(kv_block_ids.dim() == 3,
+                            "draft kv_block_ids must be 2D [B, W] or 3D [G, B, W], got dim=%ld",
+                            kv_block_ids.dim());
+    const int64_t group_count = kv_block_ids.size(0);
+    RTP_LLM_CHECK_WITH_INFO(group_count > 0, "draft kv_block_ids 3D group dimension must be positive");
+    int64_t selected_row = -1;
+    if (kv_cache_layer_layout_.has_value() && !kv_cache_layer_layout_->topology().groups().empty()) {
+        const auto& target_tag = kv_cache_layer_layout_->topology().groups().front().tag;
+        if (kv_group_tags.empty() && group_count == 1) {
+            selected_row = 0;
+        } else {
+            RTP_LLM_CHECK_WITH_INFO(kv_group_tags.size() == static_cast<size_t>(group_count),
+                                    "draft kv_group_tags size %zu != group_count %ld",
+                                    kv_group_tags.size(),
+                                    group_count);
+            auto it = std::find(kv_group_tags.begin(), kv_group_tags.end(), target_tag);
+            RTP_LLM_CHECK_WITH_INFO(it != kv_group_tags.end(),
+                                    "draft kv_group_tags is missing model cache group tag=%s",
+                                    target_tag.c_str());
+            selected_row = static_cast<int64_t>(std::distance(kv_group_tags.begin(), it));
+        }
+    } else if (group_count == 1) {
+        selected_row = 0;
+    } else {
+        RTP_LLM_CHECK_WITH_INFO(false,
+                                "multi-group draft kv_block_ids (groups=%ld) requires kv_cache_layer_layout_",
+                                group_count);
+    }
+    return toCpuInt32(kv_block_ids[selected_row]);
+}
+
+PyWrappedModel::MtpBatchProposalResult PyWrappedModel::mtpCommitAndPropose(
+    const torch::Tensor&            accept_tokens,
+    const torch::Tensor&            accept_len,
+    const torch::Tensor&            mtp_target_hidden_states,
+    const torch::Tensor&            kv_block_ids,
+    const std::vector<std::string>& kv_group_tags,
+    const torch::Tensor&            seq_lens,
+    int64_t                         propose_steps) {
+    RTP_LLM_PROFILE_SCOPE("py_model.mtpCommitAndPropose");
+    RTP_LLM_CHECK_WITH_INFO(supports_fused_mtp_commit_and_propose_,
+                            "Python model does not expose callable mtp_commit_and_propose_batch");
+    auto acc_toks_cpu = toCpuInt32(accept_tokens);
+    auto acc_len_cpu  = toCpuInt32(accept_len);
+    auto kv_blks_2d   = selectDraftKvBlockIds(kv_block_ids, kv_group_tags);
+    auto seq_lens_cpu = toCpuInt32(seq_lens);
+    auto hidden_cpu   = mtp_target_hidden_states.defined()
+                            ? (mtp_target_hidden_states.is_cuda() ? mtp_target_hidden_states.cpu()
+                                                                  : mtp_target_hidden_states)
+                            : torch::Tensor();
+
+    py::gil_scoped_acquire gil;
+    try {
+        py::object py_hidden = (hidden_cpu.defined() && hidden_cpu.numel() > 0) ? py::cast(hidden_cpu) : py::none();
+        py::object raw_res   = py_model_.attr("mtp_commit_and_propose_batch")(
+            acc_toks_cpu, acc_len_cpu, py_hidden, kv_blks_2d, seq_lens_cpu, propose_steps);
+        MtpBatchProposalResult result;
+        py::object             tokens_obj = raw_res;
+        if (py::isinstance<py::tuple>(raw_res)) {
+            auto tup = raw_res.cast<py::tuple>();
+            RTP_LLM_CHECK_WITH_INFO(tup.size() == 2,
+                                    "mtp_commit_and_propose_batch tuple must have 2 elements, got %zu",
+                                    tup.size());
+            tokens_obj                = tup[0];
+            result.kv_fallback_needed = tup[1].cast<bool>();
+        }
+        if (!tokens_obj.is_none()) {
+            result.draft_tokens = normalizeDraftProposals(tokens_obj.cast<torch::Tensor>(), accept_tokens);
+        }
+        return result;
+    } catch (const py::error_already_set& e) {
+        rethrowRecoverableForwardError(py_model_, e, "mtp_commit_and_propose_batch");
+    }
+}
+
+torch::Tensor PyWrappedModel::mtpPropose(const torch::Tensor&            seed_tokens,
+                                         const torch::Tensor&            seed_hiddens,
+                                         const torch::Tensor&            kv_block_ids,
+                                         const std::vector<std::string>& kv_group_tags,
+                                         const torch::Tensor&            seq_lens,
+                                         int64_t                         propose_steps) {
+    RTP_LLM_PROFILE_SCOPE("py_model.mtpPropose");
+    RTP_LLM_CHECK_WITH_INFO(supports_fused_mtp_propose_, "Python model does not expose callable mtp_propose_batch");
+    auto seeds_cpu    = toCpuInt32(seed_tokens);
+    auto kv_blks_2d   = selectDraftKvBlockIds(kv_block_ids, kv_group_tags);
+    auto seq_lens_cpu = toCpuInt32(seq_lens);
+    auto hidden_cpu   = seed_hiddens.defined() ? (seed_hiddens.is_cuda() ? seed_hiddens.cpu() : seed_hiddens)
+                                               : torch::Tensor();
+
+    py::gil_scoped_acquire gil;
+    try {
+        py::object py_hidden = (hidden_cpu.defined() && hidden_cpu.numel() > 0) ? py::cast(hidden_cpu) : py::none();
+        py::object raw_res   = py_model_.attr("mtp_propose_batch")(
+            seeds_cpu, py_hidden, kv_blks_2d, seq_lens_cpu, propose_steps);
+        return normalizeDraftProposals(raw_res.cast<torch::Tensor>(), seed_tokens);
+    } catch (const py::error_already_set& e) {
+        rethrowRecoverableForwardError(py_model_, e, "mtp_propose_batch");
+    }
 }
 
 }  // namespace rtp_llm

@@ -37,7 +37,11 @@ TEST(HostStagingBlockPoolTest, PinnedBackingServesLeases) {
     const auto view = (*lease)[0].blockBuffer(64);
     ASSERT_NE(view.base, nullptr);
     const auto tensor = torch::from_blob(view.base, {64}, torch::TensorOptions().dtype(torch::kUInt8));
+#if USING_CUDA || USING_ROCM
     EXPECT_TRUE(tensor.is_pinned());
+#else
+    EXPECT_FALSE(tensor.is_pinned());
+#endif
     EXPECT_EQ(view.payload_bytes, 64u);
     EXPECT_EQ(view.capacity_bytes, 4096u);
     std::memset(view.base, 0xAB, view.payload_bytes);

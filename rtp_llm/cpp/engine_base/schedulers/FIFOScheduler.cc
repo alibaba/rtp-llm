@@ -418,6 +418,7 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
         }
     }
 
+    bool saw_opposite_mode_waiter = false;
     for (auto it = waiting_streams.begin(); it != waiting_streams.end();) {
         auto  current = it++;
         auto& stream  = *current;
@@ -434,6 +435,27 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
 
         const bool prefill_only = isPrefillOnly(stream);
         if (has_execution_mode && scheduling_prefill_only != prefill_only) {
+            if (allow_mixed_prefill_decode_ && !running_streams_.empty()) {
+                if (stream->checkTimeoutAndHasError()) {
+                    auto state     = stream->getStatus();
+                    auto new_state = stream->moveToNext();
+                    if (new_state != state) {
+                        addStreamToNewState(stream, new_state);
+                        waiting_streams.erase(current);
+                    }
+                    continue;
+                }
+                if (!saw_opposite_mode_waiter) {
+                    saw_opposite_mode_waiter = true;
+                    if (!draining_for_opposite_mode_ && ++mixed_mode_skip_rounds_ >= kMaxMixedModeSkipRounds) {
+                        draining_for_opposite_mode_ = true;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (draining_for_opposite_mode_) {
             continue;
         }
 
@@ -507,6 +529,10 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
             addStreamToNewState(stream, new_state);
             waiting_streams.erase(current);
         }
+    }
+    if (!saw_opposite_mode_waiter) {
+        mixed_mode_skip_rounds_     = 0;
+        draining_for_opposite_mode_ = false;
     }
 }
 
@@ -742,7 +768,9 @@ absl::StatusOr<ScheduleOutput> FIFOScheduler::schedule() {
     const size_t waiting_size_before_admission = waiting_streams_.size();
 
     if (running_streams_.empty()) {
-        active_admission_lane_ = AdmissionLane::NONE;
+        active_admission_lane_      = AdmissionLane::NONE;
+        mixed_mode_skip_rounds_     = 0;
+        draining_for_opposite_mode_ = false;
     }
 
     // Advance the group-loading lane first. It can publish to new_streams_ only

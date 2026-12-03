@@ -2949,6 +2949,84 @@ TEST_F(MtpExecutorTest, testDSparkPrefillCommitDoesNotUseTargetVerifyContract) {
     EXPECT_TRUE(stream->getProposeToken().empty());
 }
 
+TEST_F(MtpExecutorTest, testDSparkDraftModelRequestErrorDrainsTargetCacheStorePublication) {
+    MtpExecutorTestConfig test_config;
+    test_config.gen_num_per_cycle    = 3;
+    test_config.vocab_size_override  = test_config.vocab_size;
+    test_config.sp_type              = SP_TYPE_DSPARK;
+    test_config.dspark_mask_token_id = 0;
+    test_config.role_type            = RoleType::PREFILL;
+    auto components                  = createMtpExecutorComponents(test_config);
+
+    GenerateStreamPtr stream1 = createContextStream(
+        components.model_config, components.runtime_config, components.resource_context, {0, 1, 2, 3});
+    GenerateStreamPtr stream2 = createContextStream(
+        components.model_config, components.runtime_config, components.resource_context, {0, 1, 2, 3});
+
+    GptModelInputs target_input;
+    target_input.combo_tokens      = torch::tensor({0, 1, 2, 3}, torch::kInt32);
+    target_input.input_lengths     = torch::tensor({4}, torch::kInt32);
+    target_input.prefix_lengths    = torch::tensor({0}, torch::kInt32);
+    target_input.lm_output_indexes = torch::tensor({3}, torch::kInt32);
+
+    GptModelOutputs target_output;
+    target_output.logits = torch::tensor({0.1f, 0.2f, 0.3f, 0.4f}).reshape({1, 4});
+    target_output.all_hidden_states =
+        torch::tensor({0.01f, 0.02f, 0.03f, 0.04f, 0.05f, 0.06f, 0.07f, 0.08f}).reshape({4, 2});
+    components.fake_target_model->setInputs({target_input, target_input});
+    components.fake_target_model->setOutputs({target_output, target_output});
+
+    GptModelInputs commit_input     = target_input;
+    commit_input.last_hidden_states = target_output.all_hidden_states;
+    // Step 1 throws inside forwardObserver() before output_holder.get(), so queue 2 inputs and 1 output.
+    components.fake_draft_prefill_model->setInputs({commit_input, commit_input});
+    components.fake_draft_prefill_model->setOutputs({GptModelOutputs{}});
+    components.fake_draft_prefill_model->expectTargetVerify(false);
+    components.fake_draft_prefill_model->expectTargetVerify(false);
+
+    bool throw_on_draft_forward = true;
+    components.fake_draft_prefill_model->setForwardObserver([&throw_on_draft_forward]() {
+        if (throw_on_draft_forward) {
+            throw ModelRequestError("injected draft reject");
+        }
+    });
+
+    auto publication_events = std::make_shared<std::vector<std::string>>();
+    components.fake_target_model->setEventLog(publication_events, "target");
+    components.fake_draft_prefill_model->setEventLog(publication_events, "draft");
+
+    auto sampler_input  = SamplerInputs{target_output.logits};
+    auto sampler_output = SamplerOutput{torch::tensor({1}, torch::kInt32).reshape({1, 1})};
+    components.fake_sampler->setInputs({sampler_input, sampler_input});
+    components.fake_sampler->setOutputs({sampler_output, sampler_output});
+
+    setupFakeModels(components.executor.get(),
+                    std::move(components.fake_target_model),
+                    std::move(components.fake_draft_model),
+                    std::move(components.fake_fast_topk_sampler),
+                    std::move(components.fake_speculative_sampler),
+                    std::move(components.fake_sampler),
+                    std::move(components.fake_draft_prefill_model));
+
+    auto status1 = components.executor->process(ScheduleOutput{{stream1}});
+    ASSERT_TRUE(status1.ok()) << status1.ToString();
+    EXPECT_TRUE(stream1->hasError());
+    EXPECT_EQ(stream1->statusInfo().code(), ErrorCode::EXECUTION_EXCEPTION);
+    EXPECT_EQ((std::vector<std::string>{
+                  "target.forward", "draft.forward", "target.wait_publication", "draft.wait_publication"}),
+              *publication_events);
+
+    publication_events->clear();
+    throw_on_draft_forward = false;
+    auto status2           = components.executor->process(ScheduleOutput{{stream2}});
+    ASSERT_TRUE(status2.ok()) << status2.ToString();
+    EXPECT_FALSE(stream2->hasError());
+    EXPECT_EQ((std::vector<std::string>{
+                  "target.forward", "draft.forward", "target.wait_publication", "draft.wait_publication"}),
+              *publication_events);
+    EXPECT_EQ((std::vector<int>{0, 1, 2, 3, 1}), stream2->getCompleteTokenIds()->completeTokenIdsVec(0));
+}
+
 namespace {
 
 enum class PublicationOutcome {
@@ -5223,6 +5301,43 @@ TEST_F(MtpCacheSnapshotCapacityTest, FullAndReplayGroupsNeedNoProposalReserve) {
     config.linear_replay.group_ids = {linear_group_id};
     types[linear_group_id]         = CacheGroupType::FULL;
     EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, types, 1, 1, 4));
+}
+
+TEST_F(MtpExecutorTest, OptionTwoDeviceBoundaryParityAndReturnAllProbsDefaultTrap) {
+    MtpExecutorTestConfig test_config;
+    test_config.gen_num_per_cycle   = 3;
+    test_config.vocab_size_override = 16;
+    auto components                 = createMtpExecutorComponents(test_config);
+
+    auto stream = createContextStream(
+        components.model_config, components.runtime_config, components.resource_context, {4, 5, 6});
+    stream->generateConfig()->top_k            = 1;
+    stream->generateConfig()->return_all_probs = ReturnAllProbsMode::NONE;
+    stream->setReturnAllProbs(ReturnAllProbsMode::DEFAULT);
+
+    GptModelInputs fake_free;
+    fake_free.is_fake_stream = false;
+    EXPECT_TRUE(MtpExecutor::isAllGreedySpeculativeBatch({stream}, fake_free, false, false, true));
+
+    auto draft_tokens_2d = torch::tensor({{10, 11, 12}}, torch::kInt32);
+    auto target_tokens_1d = torch::tensor({10, 11, 99, 13}, torch::kInt32);
+    auto verified = MtpExecutor::verifyGreedySpeculativeTokens({stream}, draft_tokens_2d, target_tokens_1d, 3);
+    EXPECT_EQ(toVec<int32_t>(verified.accept_len_cpu), (std::vector<int32_t>{3}));
+    EXPECT_EQ(toVec<int32_t>(verified.accept_tokens_cpu), (std::vector<int32_t>{10, 11, 99, 0}));
+
+    // Simulated stream without hidden_states (TPU zero-wire path) succeeds when gather_hidden=false.
+    auto sp_buf          = std::make_shared<SpeculativeExecutorStreamOutput>();
+    sp_buf->propose_step = 3;
+    sp_buf->tokens       = torch::tensor({6, 10}, torch::kInt32).reshape({1, 2});
+    stream->setSPOutputBuffer(sp_buf);
+    stream->setScoreLen(4);
+
+    StreamGroups groups({stream});
+    TensorHolder holder;
+    auto         gathered = components.executor->batch_stream_processor_->gatherDecodeModelInput(
+        groups, holder, /*gather_hidden=*/false);
+    ASSERT_TRUE(gathered.ok()) << gathered.status().ToString();
+    EXPECT_FALSE(gathered.value().last_hidden_states.defined());
 }
 
 }  // namespace rtp_llm

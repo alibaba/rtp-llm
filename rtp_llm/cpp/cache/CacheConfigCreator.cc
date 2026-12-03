@@ -15,6 +15,7 @@
 #include "rtp_llm/cpp/config/StageLayerRange.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCacheLayout.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 
@@ -662,9 +663,9 @@ uint32_t CacheConfigCreator::synchronizeBlockNum(uint32_t                 candid
     if (group_size > 1) {
         RTP_LLM_CHECK_WITH_INFO(candidate_block_num <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max()),
                                 "candidate cache block count exceeds collective int32 range");
-        const auto local_rank     = static_cast<size_t>(layout.stageRank());
-        auto       block_num_t    = torch::empty({static_cast<int64_t>(group_size)}, torch::kInt32).pin_memory();
-        auto       block_num_ptr  = block_num_t.data_ptr<int>();
+        const auto local_rank    = static_cast<size_t>(layout.stageRank());
+        auto       block_num_t   = maybePinHost(torch::empty({static_cast<int64_t>(group_size)}, torch::kInt32));
+        auto       block_num_ptr = block_num_t.data_ptr<int>();
         block_num_ptr[local_rank] = static_cast<int>(candidate_block_num);
         execAllGather({{block_num_t}, ParallelMode::STAGE});
         execSyncCommunication(false);
@@ -779,7 +780,7 @@ uint32_t CacheConfigCreator::synchronizeBlockNum(uint32_t                 candid
         const auto signature = sizingSignature(config, baseline, /*is_ffn_service=*/false);
         // Shape never depends on local pool count or the JSON configuration.
         // Even inconsistent topologies therefore reach the same collective.
-        auto  tensor = torch::empty({static_cast<int64_t>(group_size * width)}, torch::kInt32).pin_memory();
+        auto  tensor = maybePinHost(torch::empty({static_cast<int64_t>(group_size * width)}, torch::kInt32));
         auto* data   = tensor.data_ptr<int32_t>();
         std::copy(signature.begin(), signature.end(), data + local_rank * width);
         execAllGather({{tensor}, ParallelMode::STAGE});

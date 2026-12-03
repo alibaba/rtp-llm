@@ -285,6 +285,24 @@ class Qwen4ExpTest(unittest.TestCase):
             ):
                 Qwen4Exp._post_build_model_config(self.config)
 
+    def test_fp8_source_inherits_fp8_sp_quantization_aliases(self):
+        from rtp_llm.config.qwen4_exp_config import build_qwen4_quant_config, is_qwen4_precision_recipe
+
+        for choice in ("fp8", "FP8", "fp8_per_block", "fp8-per-block"):
+            with self.subTest(choice=choice):
+                cfg = build_qwen4_quant_config(choice, True)
+                self.assertIsInstance(cfg, ModelOptFp4Config)
+                self.assertTrue(is_qwen4_precision_recipe(cfg))
+                self.assertEqual(cfg.get_method(), "modelopt_fp4")
+                self.assertEqual(cfg.dense_storage, "fp8")
+                self.assertEqual(cfg.mtp_dense_storage, "inherit")
+
+        for bf16_bad in ("fp8", "fp8_per_block"):
+            with self.subTest(bf16_bad=bf16_bad), self.assertRaisesRegex(ValueError, "recipe"):
+                build_qwen4_quant_config(bf16_bad, False)
+        with self.assertRaises(ValueError):
+            build_qwen4_quant_config("fp8-per-block", False)
+
     def test_official_recipe_survives_source_precision_initialization_and_cache_override(
         self,
     ):

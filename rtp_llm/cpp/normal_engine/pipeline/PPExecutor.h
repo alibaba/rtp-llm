@@ -303,7 +303,9 @@ private:
 
     /** Track GPU compute, outgoing activation copies and result D2H copies.
      * The result worker waits on this event so the compute thread can advance. */
+#if USING_CUDA || USING_ROCM
     torch::Event last_compute_done_ = cuda_graph::makeGraphEvent();
+#endif
 
     /**
      * Receiving on the compute stream would make NCCL wait for the previous forward. A dedicated receive

@@ -404,6 +404,9 @@ struct PyModelInputs {
     /** PP boundary tensors received from the upstream stage; empty under pp_size=1. */
     PPIntermediates pp_intermediates;
 
+    bool compute_lm_head       = false;
+    bool return_sampled_tokens = false;
+
     bool hasAttentionInputsByTag() const {
         return !attention_inputs_by_tag.empty();
     }
@@ -417,6 +420,9 @@ struct PyModelOutputs {
     torch::Tensor mtp_target_hidden_states;
     /** PP boundary tensors returned by non-last stages; empty on the last stage. */
     PPIntermediates pp_intermediates;
+    torch::Tensor   logits;
+    torch::Tensor   sampled_tokens;
+    torch::Tensor   sampled_probs;
 
     PyModelOutputs() = default;
 
