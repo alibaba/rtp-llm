@@ -9,7 +9,8 @@ namespace rtp_llm {
 struct PDFusionPreparedState {
     int64_t ready_prefill = 0, ready_decode = 0, input_tokens = 0;
     int64_t oldest_ready_us = 0, decode_unserved_us = 0;
-    int64_t waiting = 0, loading = 0, kv_available = 0, stopped = 0;
+    int64_t waiting = 0, loading = 0, kv_available = 0;
+    int32_t stopped = 0, paused = 0;
     int64_t last_model_us = 0;
     int64_t draining      = 0;
 };

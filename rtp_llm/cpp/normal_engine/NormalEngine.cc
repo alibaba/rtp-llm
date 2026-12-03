@@ -23,6 +23,7 @@
 #include "rtp_llm/cpp/engine_base/system_prompt/SystemPromptConstructor.h"
 #include "rtp_llm/cpp/models/GenerationPrefillCudaGraphEligibility.h"
 #include "rtp_llm/cpp/models/prefill_progress/PrefillProgress.h"
+#include "rtp_llm/cpp/models/logits_processor/LogitsProcessorFactory.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/DevicePin.h"
@@ -1370,6 +1371,14 @@ bool NormalEngine::validateStreamForScheduling(const GenerateStreamPtr& stream) 
                             "speculative decoding does not support num_return_sequences > 1 or num_beams > 1");
         return false;
     }
+    if (parallelism_config.pp_size <= 1 && sp_config.type != SP_TYPE_NONE && !stream->generateInput()->fake_query
+        && !stream->generateConfig()->isPrefillOnly()) {
+        if (auto error = LogitsProcessorFactory::validateMtpCompatibility(stream->getAllLogitsProcessorPtr());
+            error.has_value()) {
+            stream->reportError(error->code(), error->ToString());
+            return false;
+        }
+    }
     if (pd_sep_config.role_type != RoleType::DECODE || !stream->generateConfig()->isPrefillOnly()) {
         return true;
     }
@@ -1617,16 +1626,20 @@ std::vector<GenerateStreamPtr> NormalEngine::batchEnqueue(const std::vector<Gene
 
 absl::Status NormalEngine::step() try {
     RTP_LLM_PROFILE_SCOPE("engine.normal.step_work");
+    auto* coordinated = dynamic_cast<PDFusionCoordinatedScheduler*>(scheduler_.get());
     if (pause_ && std::exchange(coordinated_async_decode_in_flight_, false)) {
         executor_->drainAsyncBookkeeping();
     }
-    while (pause_) {
-        // wait 50ms if system paused.
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (coordinated) {
+        coordinated->setPaused(pause_.load());
+    } else {
+        while (pause_) {
+            // wait 50ms if system paused.
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
     }
 
     const bool  schedule_trace = runtime_config.fifo_scheduler_config.pdfusion_schedule_trace;
-    auto*       coordinated    = dynamic_cast<PDFusionCoordinatedScheduler*>(scheduler_.get());
     const auto& fifo           = runtime_config.fifo_scheduler_config;
     const auto& trace_run_id =
         coordinated && (fifo.pdfusion_trace_run_id.empty() || fifo.pdfusion_trace_run_id == "unset") ?

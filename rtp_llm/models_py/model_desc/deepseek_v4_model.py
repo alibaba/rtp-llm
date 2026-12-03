@@ -550,7 +550,7 @@ class DeepSeekV4Model(GptModelBase):
                 * self._max_context_batch_size
             )
         full_capacity = int(self._v4_args.max_seq_len) * self._max_context_batch_size
-        budget = int(getattr(self.config, "moe_prefill_max_tokens_per_rank", 0) or 0)
+        budget = int(self.config.moe_prefill_max_tokens_per_rank or 0)
         if budget > 0:
             return min(full_capacity, max(budget, int(self._v4_args.max_seq_len)))
         return full_capacity

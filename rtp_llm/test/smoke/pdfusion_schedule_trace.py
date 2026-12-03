@@ -29,9 +29,14 @@ def align(lines, run_id, ranks=4, allow_drain_tail=False):
         if "SCHEDULE_TRACE " not in line:
             continue
         row = dict(re.findall(r"(\w+)=([^\s]+)", line.split("SCHEDULE_TRACE ", 1)[1]))
-        if row.get("run") != run_id:
+        if "run" not in row or row["run"] != run_id:
             raise ValueError("trace contains another run identity")
-        if row.get("v") != "1" or row.get("event") not in ("begin", "end"):
+        if (
+            "v" not in row
+            or row["v"] != "1"
+            or "event" not in row
+            or row["event"] not in ("begin", "end")
+        ):
             raise ValueError("unknown trace schema/event")
         for key, value in list(row.items()):
             if re.fullmatch(r"-?\d+", value):
@@ -66,7 +71,10 @@ def align(lines, run_id, ranks=4, allow_drain_tail=False):
     tail = []
     for step in range(1, max(counts) + 1):
         pairs = [
-            (events.get((rank, step, "begin")), events.get((rank, step, "end")))
+            (
+                events[(rank, step, "begin")] if (rank, step, "begin") in events else None,
+                events[(rank, step, "end")] if (rank, step, "end") in events else None,
+            )
             for rank in range(ranks)
         ]
         if not all(begin and end for begin, end in pairs):
@@ -98,7 +106,7 @@ def align(lines, run_id, ranks=4, allow_drain_tail=False):
                     "control_us",
                     "commit_us",
                 ):
-                    if begin.get(field, -1) < 0:
+                    if field not in begin or begin[field] < 0:
                         raise ValueError("missing or invalid global preparation")
                 if (
                     begin["prefill"] > begin["ready_prefill"]
@@ -186,13 +194,14 @@ def validate_admission_pacing(rows, share, previous):
         before_credit, after_credit = (rows[0][key] for key in credit_fields)
         if min(before_credit, after_credit) < 0:
             raise ValueError("invalid admission lookahead credit")
-    costs = [row.get("last_model_us", -1) for row in rows]
+    costs = [row["last_model_us"] if "last_model_us" in row else -1 for row in rows]
     if any(not 0 <= cost <= 600000000 for cost in costs) or charged not in (0, 1, 2):
         raise ValueError("invalid completed model cost")
     cost = max(costs)
     expected_admit = 0 if charged == 1 else int(before <= before_credit)
     if admit != expected_admit or any(
-        row.get("prefill_admit_allowed") != int(admit or not row["ready_decode"])
+        (row["prefill_admit_allowed"] if "prefill_admit_allowed" in row else None)
+        != int(admit or not row["ready_decode"])
         for row in rows
     ):
         raise ValueError("admission gate disagrees with Decode budget")
@@ -225,7 +234,9 @@ def validate_admission_pacing(rows, share, previous):
             raise ValueError("admission lookahead changed between consecutive epochs")
     # IDLE/cancelled zero-work control epochs have no model begin/end. Their
     # explicit epoch gaps are counted; each visible transition is still checked.
-    real = any(row.get("prefill", 0) + row["decode"] for row in rows)
+    real = any(
+        (row["prefill"] if "prefill" in row else 0) + row["decode"] for row in rows
+    )
     completed = {"prefill": 1, "decode": 2}[rows[0]["global_plan"]] if real else 0
     return (epoch, after, completed, after_credit, has_credit), int(gap)
 
@@ -242,11 +253,11 @@ def validate_cadence(steps, ratio):
     for rows in steps:
         configs = {
             (
-                r.get("cadence_adaptive", 0),
-                r.get("decode_window", 64),
-                r.get("low_water_pct", 50),
-                r.get("prefill_max_wait_ms", 1000),
-                r.get("min_decode_share_pct", 0),
+                r["cadence_adaptive"] if "cadence_adaptive" in r else 0,
+                r["decode_window"] if "decode_window" in r else 64,
+                r["low_water_pct"] if "low_water_pct" in r else 50,
+                r["prefill_max_wait_ms"] if "prefill_max_wait_ms" in r else 1000,
+                r["min_decode_share_pct"] if "min_decode_share_pct" in r else 0,
             )
             for r in rows
         }
@@ -270,7 +281,8 @@ def validate_cadence(steps, ratio):
         if adaptive:
             if any("local_draining" in r or "drain_mask" in r for r in rows):
                 if any(
-                    r.get("local_draining") not in (0, 1) or "drain_mask" not in r
+                    ("local_draining" not in r or r["local_draining"] not in (0, 1))
+                    or "drain_mask" not in r
                     for r in rows
                 ):
                     raise ValueError("invalid or missing drain evidence")
@@ -316,9 +328,9 @@ def validate_cadence(steps, ratio):
                 )
             for i, r in enumerate(rows):
                 if (
-                    r.get("decode_peak") != peaks[i]
-                    or r.get("low_decode_mask") != low_mask
-                    or r.get("cadence_reason") != reason
+                    ("decode_peak" not in r or r["decode_peak"] != peaks[i])
+                    or ("low_decode_mask" not in r or r["low_decode_mask"] != low_mask)
+                    or ("cadence_reason" not in r or r["cadence_reason"] != reason)
                 ):
                     raise ValueError("adaptive cadence evidence disagrees with replay")
         else:
@@ -430,24 +442,42 @@ def summarize(steps, lo_us=0, hi_us=float("inf")):
                 rows[0]["epoch_scope"] == "global_control" for rows, _ in entries
             ),
             max_rank_control_sum_s=sum(
-                max(r.get("control_us", 0) for r in rows) for rows, _ in entries
+                max(r["control_us"] if "control_us" in r else 0 for r in rows)
+                for rows, _ in entries
             )
             / 1e6,
             oldest_ready_max_us=max(
-                (r.get("oldest_ready_us", 0) for rows, _ in entries for r in rows),
+                (
+                    r["oldest_ready_us"] if "oldest_ready_us" in r else 0
+                    for rows, _ in entries
+                    for r in rows
+                ),
                 default=0,
             ),
             decode_unserved_max_us=max(
-                (r.get("decode_unserved_us", 0) for rows, _ in entries for r in rows),
+                (
+                    r["decode_unserved_us"] if "decode_unserved_us" in r else 0
+                    for rows, _ in entries
+                    for r in rows
+                ),
                 default=0,
             ),
             admission_throttled_snapshots=sum(
-                r.get("prefill_admit_allowed", 1) == 0
+                (
+                    r["prefill_admit_allowed"]
+                    if "prefill_admit_allowed" in r
+                    else 1
+                )
+                == 0
                 for rows, _ in entries
                 for r in rows
             ),
             decode_debt_max_us=max(
-                (r.get("decode_debt_us", 0) for rows, _ in entries for r in rows),
+                (
+                    r["decode_debt_us"] if "decode_debt_us" in r else 0
+                    for rows, _ in entries
+                    for r in rows
+                ),
                 default=0,
             ),
         )
