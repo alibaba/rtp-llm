@@ -172,6 +172,11 @@ private:
     const int64_t                                   hidden_size_;
     const GptModelDescription                       description_;
     std::optional<rtp_llm::GroupedCacheLayerLayout> kv_cache_layer_layout_;
+    mutable std::vector<std::string>                cached_kv_cache_group_tags_;
+    mutable std::vector<int64_t>                    cached_kv_cache_payload_rows_;
+    mutable torch::Tensor                           cached_decode_zeros_device_;
+    mutable torch::Tensor                           cached_decode_arange_device_;
+    bool                                            deferred_context_total_kv_length_{false};
     std::shared_ptr<KVCacheManager>                 cache_manager_;  // For cache_store access
     torch::Tensor                                   cp_mtp_last_hidden_states_;
     bool                                            has_py_mtp_last_hidden_getter_ = false;

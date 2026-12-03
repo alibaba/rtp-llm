@@ -14,8 +14,11 @@ from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_context import (
 )
 from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_compressor import (
     restore_indexer_cache,
+    write_indexer_cache as write_runtime_indexer_cache,
 )
 from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_prefill import (
+    prepare_prefix_write_tables,
+    write_prefix_prefill,
     write_zero_prefix_prefill,
 )
 from rtp_llm.models_py.modules.qwen4_exp.test.reference.scalar_cache_reference import (
@@ -283,6 +286,76 @@ class IndexerPrefillTritonTest(unittest.TestCase):
 
     def fused(self, args):
         return write_zero_prefix_prefill(*args, page_size=128, norm_eps=1e-6)
+
+    def test_packed_suffix_matches_runtime_cache_bytes_and_rollback(self):
+        if torch.cuda.get_device_capability() != (12, 0):
+            self.skipTest("The packed suffix uses the SM120 indexer RMS reduction")
+        torch.manual_seed(9)
+        lengths, prefixes = [129, 3, 257], [128, 0, 256]
+        raw, cu, _, _, _, gamma, _, _, _, _ = self.inputs(lengths)
+        device = raw.device
+        cu_storage = torch.empty((cu.numel(), 2), device=device, dtype=cu.dtype)
+        cu_storage[:, 0].copy_(cu)
+        cu = cu_storage[:, 0]
+        table = torch.arange(1, 16, device=device, dtype=torch.int32).view(3, 5)
+        # A cached prefix may be shared between requests.
+        table[2, 0] = table[0, 0]
+        state_table = table.flip(0).contiguous()
+        prefix_tensor = torch.tensor(prefixes, device=device)
+        kv = torch.randn(16, 32, 128, device=device, dtype=torch.bfloat16)
+        state = torch.randn(16, 8, 128, device=device)
+        kv_before, state_before = kv.clone(), state.clone()
+        kv_expected, state_expected = kv.clone(), state.clone()
+        positions = torch.cat(
+            [
+                torch.arange(start, start + n, device=device)
+                for start, n in zip(prefixes, lengths)
+            ]
+        )
+        angles = (positions // 4 * 4)[:, None] * (
+            10_000.0 ** (-torch.arange(32, device=device, dtype=torch.float32) / 32)
+        )
+        cos = angles.cos().repeat(1, 2).bfloat16()
+        sin = angles.sin().repeat(1, 2).bfloat16()
+        write_runtime_indexer_cache(
+            raw,
+            cu,
+            prefix_tensor,
+            cos,
+            sin,
+            gamma,
+            kv_expected,
+            table,
+            state_expected,
+            state_table,
+            ratio=4,
+            kv_tokens_per_block=128,
+            state_tokens_per_block=128,
+            rope_is_token_aligned=True,
+        )
+        tables = prepare_prefix_write_tables(
+            cu, lengths, prefix_tensor, table, state_table, (16, 16)
+        )
+        self.assertIsNotNone(tables)
+        with patch.object(
+            torch.Tensor, "item", side_effect=AssertionError("GPU readback")
+        ):
+            undo = write_prefix_prefill(
+                raw, cu, lengths, cos, sin, gamma, kv, state, tables, norm_eps=1e-6
+            )
+        torch.testing.assert_close(kv, kv_expected, rtol=0, atol=0)
+        torch.testing.assert_close(state, state_expected, rtol=0, atol=0)
+        restore_indexer_cache(undo)
+        torch.testing.assert_close(kv, kv_before, rtol=0, atol=0)
+        torch.testing.assert_close(state, state_before, rtol=0, atol=0)
+
+        # Keep the generic path's last-write behaviour for aliased destinations.
+        table[2, 2] = table[0, 1]
+        self.assertIsNone(
+            prepare_prefix_write_tables(
+                cu, lengths, prefix_tensor, table, state_table, (16, 16)
+            )
+        )
 
     def test_cpu_metadata_mirrors_avoid_scalar_gpu_readback(self):
         args = self.inputs([129, 7])

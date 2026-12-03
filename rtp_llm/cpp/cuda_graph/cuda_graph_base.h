@@ -100,6 +100,10 @@ public:
     // Refresh only captured kv_cache_kernel_block_id state and FlashInfer plan
     // buffers after page-table changes. Other captured fields stay untouched.
     virtual void updateKVCacheKernelBlockId(const PyModelInputs& inputs, CudaGraphState& state) {}
+    virtual bool skipsHostBlockTableMirrorD2H(const CudaGraphState& state) const {
+        (void)state;
+        return false;
+    }
 
     py::object py_instance_;
 };

@@ -6324,7 +6324,8 @@ TEST_F(PPExecutorTpTest, LastTpFixedVerifyKeepsAcceptedPositionsAcrossDraftSteps
 
             ASSERT_EQ(draft_inputs->size(), 3u);
             ASSERT_EQ(forward_positions.size(), 3u);
-            EXPECT_EQ(forward_positions[0], 3u);
+            // FIXED_WIDTH sync packs combo_tokens, last_hidden_states, and lm_output_indexes into one broadcast.
+            EXPECT_EQ(forward_positions[0], 1u);
             EXPECT_GT(forward_positions[1], forward_positions[0]);
             EXPECT_EQ(forward_positions[2], forward_positions[1]);
             const auto& prefill = draft_inputs->front();
