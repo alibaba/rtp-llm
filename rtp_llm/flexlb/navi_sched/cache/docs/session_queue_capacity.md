@@ -13,6 +13,6 @@
 
 两项均要求为 1 到 2147483647 的整数，布尔值不合法。它们不作用于客户端；客户端的 processing/queue 均保持 1024。容量只是准入上限，不预分配 8192 份缓存 payload；实际长期图开销仍需纳入至少 5 GiB 的执行内存预留并实测。
 
-`test/SessionQueueCapacityProbe.cpp` 使用 Navi 原生四线程 TaskQueue 和 1500 个独立长期 holder，验证旧上限及新容量；这是队列生命周期测试，不声称完成 1500 个独立 Python 客户端的全链路压力验收。配置测试覆盖环境变量、正数边界、JSON 输出和 dataclass/SDK round trip。
+`test/session_queue/SessionQueueCapacityProbe.cpp` 使用 Navi 原生四线程 TaskQueue 和 1500 个独立长期 holder，验证旧上限及新容量；这是队列生命周期测试，不声称完成 1500 个独立 Python 客户端的全链路压力验收。配置测试覆盖环境变量、正数边界、JSON 输出和 dataclass/SDK round trip。
 
 该配置在服务启动时生效。当前接口没有在线修改 task queue 的入口，不能将设置环境变量说成已热更新。内存服务重启会丢该节点缓存；多副本也不能保证每个剩余前缀仍可恢复，不得宣称滚动重启无损。应先保留原节点评估新节点扩容，或选择真实 checkpoint 已排空的窗口再升级。Navi 动态更新能否保留同一个 `StoreR` 尚须另行验证；没有验证前不能据此实施无损升级，也不新增自造迁移、持久化或主节点。

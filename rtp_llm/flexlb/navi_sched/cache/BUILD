@@ -86,10 +86,3 @@ cc_test(
     srcs = ["test/MemoryStoreTest.cpp"],
     deps = [":cache_storage", "//aios/unittest_framework"],
 )
-
-cc_test(
-    name = "cache_session_queue_capacity_test",
-    srcs = ["test/SessionQueueCapacityProbe.cpp"],
-    copts = ["-fno-access-control"],
-    deps = [":cache_runtime", "//aios/unittest_framework"],
-)
