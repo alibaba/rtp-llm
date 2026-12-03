@@ -1274,11 +1274,29 @@ struct RadixTopPWorkspace {
     float    sum_keep[kRadixTopPMaxBatch];
 };
 
+inline bool isMi308xDevice(int dev) {
+    if (dev < 0 || dev >= 64) {
+        return false;
+    }
+    static std::array<int8_t, 64> cache{};
+    int8_t                        cached = cache[dev];
+    if (cached != 0) {
+        return cached > 0;
+    }
+    hipDeviceProp_t prop{};
+    bool            ok = false;
+    if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
+        ok = (prop.warpSize == 64) && (std::strstr(prop.name, "MI308X") != nullptr);
+    }
+    cache[dev] = ok ? 1 : -1;
+    return ok;
+}
+
 inline RadixTopPWorkspace* getRadixTopPWorkspace(hipStream_t stream) {
     static std::mutex                         mu;
     static std::array<RadixTopPWorkspace*, 64> workspaces{};
     int                                        dev = 0;
-    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
+    if (hipGetDevice(&dev) != hipSuccess || !isMi308xDevice(dev)) {
         return nullptr;
     }
     std::lock_guard<std::mutex> lock(mu);
@@ -1657,7 +1675,7 @@ struct MultiCtaSamplingWorkspace {
 
 inline MultiCtaSamplingWorkspace* getMultiCtaSamplingWorkspace(hipStream_t stream) {
     int dev = 0;
-    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
+    if (hipGetDevice(&dev) != hipSuccess || !isMi308xDevice(dev)) {
         return nullptr;
     }
     static std::mutex                                     mu;
