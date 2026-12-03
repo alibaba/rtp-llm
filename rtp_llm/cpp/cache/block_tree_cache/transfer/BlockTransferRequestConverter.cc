@@ -161,7 +161,7 @@ bool BlockTransferRequestConverter::decodeTransfer(const MemoryOperationRequestP
     // group_set links in-process ranks to worker_init and dispatcher_init logs.
     const auto log_decode = [&](const char* event, const char* result) noexcept {
         try {
-            RTP_LLM_LOG_INFO("transfer_lifecycle event=%s trace=%lu request=%ld group_set=%p timeout_ms=%ld "
+            RTP_LLM_LOG_DEBUG("transfer_lifecycle event=%s trace=%lu request=%ld group_set=%p timeout_ms=%ld "
                               "items=%d result=%s",
                               event, request.transfer_trace_id(), request.transfer_request_id(),
                               group_sets.empty() ? nullptr : static_cast<const void*>(group_sets.front().get()),

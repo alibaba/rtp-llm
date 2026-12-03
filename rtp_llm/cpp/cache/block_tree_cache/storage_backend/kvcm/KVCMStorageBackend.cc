@@ -232,7 +232,7 @@ public:
                     frozen->freeze();
                     owner->retainFrozenTask(prepared_slot);
                     try {
-                        RTP_LLM_LOG_WARNING("KVCM READ frozen: %s", frozen->debugString().c_str());
+                        RTP_LLM_LOG_DEBUG("KVCM READ frozen: %s", frozen->debugString().c_str());
                     } catch (...) {
                         // Diagnostics cannot undo already retained custody.
                     }
