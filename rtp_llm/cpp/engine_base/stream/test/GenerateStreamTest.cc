@@ -107,15 +107,17 @@ public:
     }
 
     GenerateStreamPtr createChunkedContextStream(const std::vector<int>& input_ids,
-                                                 RoleType                role_type  = RoleType::PREFILL,
-                                                 int64_t                 chunk_size = 8,
-                                                 ChunkedInputConfigurer  configure  = nullptr) {
+                                                 RoleType                role_type          = RoleType::PREFILL,
+                                                 int64_t                 chunk_size         = 8,
+                                                 ChunkedInputConfigurer  configure          = nullptr,
+                                                 bool                    enable_prefill_cp  = false) {
         RuntimeConfig runtime_config                            = runtime_config_;
         runtime_config.fifo_scheduler_config.prefill_chunk_size = chunk_size;
 
         ResourceContext resource_context;
-        resource_context.cache_manager = std::make_shared<KVCacheManager>(init_config());
-        resource_context.role_type     = role_type;
+        resource_context.cache_manager     = std::make_shared<KVCacheManager>(init_config());
+        resource_context.role_type         = role_type;
+        resource_context.enable_prefill_cp = enable_prefill_cp;
         return createContextStreamImpl(input_ids, runtime_config, resource_context, configure);
     }
 
@@ -3201,10 +3203,6 @@ TEST_F(GenerateStreamTest, testChunkedPrefillActivationGates) {
         {"return_all_probs",
          [](GenerateInput&, GenerateConfig& config) { config.return_all_probs = ReturnAllProbsMode::DEFAULT; }},
         {"custom_output", [](GenerateInput& input, GenerateConfig&) { input.custom_output_token_position = 3; }},
-        {"multimodal",
-         [](GenerateInput& input, GenerateConfig&) {
-             input.multimodal_features = std::vector<torch::Tensor>{torch::Tensor()};
-         }},
     };
     for (const auto& test_case : rejection_cases) {
         SCOPED_TRACE(test_case.name);
@@ -3213,6 +3211,19 @@ TEST_F(GenerateStreamTest, testChunkedPrefillActivationGates) {
         EXPECT_FALSE(stream->chunkedPrefillEnabled());
         EXPECT_EQ(stream->stopReason(), "chunked prefill incompatible: " + std::string(test_case.name));
     }
+
+    auto multimodal_configurer = [](GenerateInput& input, GenerateConfig&) {
+        input.multimodal_features = std::vector<torch::Tensor>{torch::Tensor()};
+    };
+    auto cp_multimodal_stream = builder.createChunkedContextStream(
+        input_ids, RoleType::PREFILL, /*chunk_size=*/8, multimodal_configurer, /*enable_prefill_cp=*/true);
+    EXPECT_FALSE(cp_multimodal_stream->chunkedPrefillEnabled());
+    EXPECT_EQ(cp_multimodal_stream->stopReason(), "chunked prefill incompatible: prefill_cp_multimodal");
+
+    auto non_cp_multimodal_stream = builder.createChunkedContextStream(
+        input_ids, RoleType::PREFILL, /*chunk_size=*/8, multimodal_configurer, /*enable_prefill_cp=*/false);
+    EXPECT_FALSE(non_cp_multimodal_stream->hasError());
+    EXPECT_TRUE(non_cp_multimodal_stream->chunkedPrefillEnabled());
 
     auto non_chunked_force_batch_stream = builder.createChunkedContextStream(input_ids,
                                                                              RoleType::PREFILL,

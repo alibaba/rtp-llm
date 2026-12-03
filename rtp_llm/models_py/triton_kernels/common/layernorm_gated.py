@@ -261,7 +261,7 @@ def _resolve_gate_quant_project_mode(
         or activation not in ("silu", "sigmoid")
     ):
         return None
-    if not isinstance(proj, QuantizedProjector):
+    if QuantizedProjector not in type(proj).__mro__:
         return None
     if proj.supports_forward_quantized_ue8m0(x.shape[0], x.shape[1]):
         return True
@@ -491,7 +491,7 @@ def dual_rms_norm_cat_bf16(
 
 
 def _proj_has_hooks_or_overrides(proj) -> bool:
-    if not isinstance(proj, torch.nn.Module):
+    if torch.nn.Module not in type(proj).__mro__:
         return False
     if proj._forward_hooks or proj._forward_pre_hooks:
         return True

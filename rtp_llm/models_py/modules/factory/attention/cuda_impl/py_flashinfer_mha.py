@@ -52,7 +52,11 @@ _g_fp8_unit_scale_tensors: dict[torch.device, torch.Tensor] = {}
 
 
 def _get_fp8_unit_scale_tensor(device: torch.device) -> torch.Tensor:
-    scale = _g_fp8_unit_scale_tensors.get(device)
+    scale = (
+        _g_fp8_unit_scale_tensors[device]
+        if device in _g_fp8_unit_scale_tensors
+        else None
+    )
     if scale is None:
         scale = torch.tensor([FP8_UNIT_SCALE], dtype=torch.float32, device=device)
         _g_fp8_unit_scale_tensors[device] = scale
@@ -94,7 +98,12 @@ _g_py_flashinfer_pool_lock = __import__("threading").Lock()
 def _get_shared_draft_fa2_workspace_buffer(device: str | torch.device = "cuda") -> torch.Tensor:
     dev = _workspace_device(device)
     with _g_py_flashinfer_pool_lock:
-        if (buf := _g_py_flashinfer_shared_draft_workspace.get(dev)) is None:
+        buf = (
+            _g_py_flashinfer_shared_draft_workspace[dev]
+            if dev in _g_py_flashinfer_shared_draft_workspace
+            else None
+        )
+        if buf is None:
             buf = torch.zeros(_round_workspace_size(DEFAULT_PY_FLASHINFER_WORKSPACE_SIZE_MB * 1024 * 1024), dtype=torch.uint8, device=dev)
             _g_py_flashinfer_shared_draft_workspace[dev] = buf
         return buf
@@ -118,9 +127,20 @@ def _workspace_device(device: str | torch.device) -> torch.device:
 def get_py_flashinfer_workspace_buffer(device: str | torch.device = "cuda", size_bytes: Optional[int] = None) -> torch.Tensor:
     resolved_device = _workspace_device(device)
     with _g_py_flashinfer_pool_lock:
-        target = size_bytes if size_bytes is not None else max(DEFAULT_PY_FLASHINFER_WORKSPACE_SIZE_MB * 1024 * 1024, _g_py_flashinfer_min_workspace_bytes.get(resolved_device, 0))
+        min_bytes = (
+            _g_py_flashinfer_min_workspace_bytes[resolved_device]
+            if resolved_device in _g_py_flashinfer_min_workspace_bytes
+            else 0
+        )
+        target = size_bytes if size_bytes is not None else max(DEFAULT_PY_FLASHINFER_WORKSPACE_SIZE_MB * 1024 * 1024, min_bytes)
         rounded = _round_workspace_size(target)
-        if buffers := _g_py_flashinfer_workspace_pool.get((resolved_device, rounded)):
+        pool_key = (resolved_device, rounded)
+        buffers = (
+            _g_py_flashinfer_workspace_pool[pool_key]
+            if pool_key in _g_py_flashinfer_workspace_pool
+            else None
+        )
+        if buffers:
             return buffers.pop()
     return torch.zeros(rounded, dtype=torch.uint8, device=resolved_device)
 
@@ -130,7 +150,12 @@ def release_py_flashinfer_workspace_buffer(buffer: Optional[torch.Tensor]) -> No
         return
     buf_bytes, default_bytes = buffer.numel() * buffer.element_size(), DEFAULT_PY_FLASHINFER_WORKSPACE_SIZE_MB * 1024 * 1024
     with _g_py_flashinfer_pool_lock:
-        if default_bytes <= buf_bytes < _g_py_flashinfer_min_workspace_bytes.get(buffer.device, 0):
+        min_bytes = (
+            _g_py_flashinfer_min_workspace_bytes[buffer.device]
+            if buffer.device in _g_py_flashinfer_min_workspace_bytes
+            else 0
+        )
+        if default_bytes <= buf_bytes < min_bytes:
             return
         _g_py_flashinfer_workspace_pool.setdefault((buffer.device, buf_bytes), []).append(buffer)
 
@@ -142,7 +167,12 @@ def _grow_float_workspace(wrapper: Any, workspace: torch.Tensor, sibling_wrapper
         return None
     new_ws = get_py_flashinfer_workspace_buffer(workspace.device, new_b)
     with _g_py_flashinfer_pool_lock:
-        _g_py_flashinfer_min_workspace_bytes[new_ws.device] = max(new_b, _g_py_flashinfer_min_workspace_bytes.get(new_ws.device, 0))
+        cur_min = (
+            _g_py_flashinfer_min_workspace_bytes[new_ws.device]
+            if new_ws.device in _g_py_flashinfer_min_workspace_bytes
+            else 0
+        )
+        _g_py_flashinfer_min_workspace_bytes[new_ws.device] = max(new_b, cur_min)
     logging.info("Growing float workspace %d->%d MiB (%s req=%d)", cur_b >> 20, new_b >> 20, alloc_name, req_bytes)
     seen: set[int] = set()
     for item in (wrapper, *sibling_wrappers):
@@ -1194,6 +1224,18 @@ class PyFlashinferPrefillImpl(PyFlashinferPrefillImplBase):
 
     def create_params_for_fp8_prefill(self) -> None:
         self.fmha_params = self.rope_params = rtp_llm_ops.FlashInferMlaAttnParams()
+        kv_block_id = self.attn_inputs.kv_cache_kernel_block_id
+        if kv_block_id is None or kv_block_id.numel() == 0:
+            kv_block_id = self.attn_inputs.kv_cache_kernel_block_id_device
+        if kv_block_id is None:
+            kv_block_id = torch.empty(0, dtype=torch.int32)
+        self.fmha_params.fill_params(
+            _host_i32(self.attn_inputs.prefix_lengths),
+            _host_i32(self.attn_inputs.sequence_lengths),
+            _host_i32(self.attn_inputs.input_lengths),
+            _host_i32(kv_block_id),
+            self.attn_configs.kernel_tokens_per_block,
+        )
         if self.rope_impl is not None:
             self.rope_impl.set_params(self.rope_params)
         self.kv_cache_write_op.set_params(self.rope_params)

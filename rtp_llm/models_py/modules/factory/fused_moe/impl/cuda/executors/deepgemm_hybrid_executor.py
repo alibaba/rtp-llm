@@ -563,7 +563,11 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
             # warmup/capture must retain the same storage for later replays.
             if not self.enable_cuda_graph and (
                 extra_expert_args is None
-                or extra_expert_args.get("dispose_input_fp8", True)
+                or (
+                    extra_expert_args["dispose_input_fp8"]
+                    if "dispose_input_fp8" in extra_expert_args
+                    else True
+                )
             ):
                 dispose_tensor(hidden_states_fp8)
             upgate_output = torch.empty(
@@ -848,7 +852,11 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
         # Preserve the eager input lifetime without invalidating graph buffers.
         if not self.enable_cuda_graph and (
             extra_expert_args is None
-            or extra_expert_args.get("dispose_input_fp8", True)
+            or (
+                extra_expert_args["dispose_input_fp8"]
+                if "dispose_input_fp8" in extra_expert_args
+                else True
+            )
         ):
             dispose_tensor(hidden_states_fp8)
         gateup_output = torch.empty(

@@ -212,30 +212,32 @@ def _get_qwen4_prefill_gated_norm_cls():
 
 
 def _is_qwen3_next_decoder_layer(layer: Any) -> bool:
-    return isinstance(layer, Qwen3NextDecoderLayer)
+    return Qwen3NextDecoderLayer in type(layer).__mro__
 
 
 def _is_moe_layer(mlp: Any) -> bool:
-    return isinstance(mlp, GenericMoeLayer) and bool(mlp.is_moe_layer)
+    return GenericMoeLayer in type(mlp).__mro__ and bool(mlp.is_moe_layer)
 
 
 def _is_dense_mlp(mlp: Any) -> bool:
-    return isinstance(mlp, DenseMLP)
+    return DenseMLP in type(mlp).__mro__
 
 
 def _consumer_supports_quantized_input_forward(consumer: Any) -> bool:
     consumer_types = tuple(
-        cls for cls in (CausalAttention, Qwen3NextGatedDeltaNet, DenseMLP, GenericMoeLayer) if isinstance(cls, type)
+        cls for cls in (CausalAttention, Qwen3NextGatedDeltaNet, DenseMLP, GenericMoeLayer) if type in type(cls).__mro__
     )
-    return isinstance(consumer, consumer_types) and bool(consumer.supports_quantized_input_forward)
+    mro = type(consumer).__mro__
+    return any(cls in mro for cls in consumer_types) and bool(consumer.supports_quantized_input_forward)
 
 
 def _fmha_supports_graph_bind(fmha_impl: Any) -> bool:
-    return isinstance(fmha_impl, (_QwenGraphAttentionImpls, _QwenGdnGraphDelegate, FMHAImplBase)) and bool(fmha_impl.supports_graph_bind)
+    mro = type(fmha_impl).__mro__
+    return any(cls in mro for cls in (_QwenGraphAttentionImpls, _QwenGdnGraphDelegate, FMHAImplBase)) and bool(fmha_impl.supports_graph_bind)
 
 
 def _module_has_no_hooks_or_overrides(module: object, methods: tuple[str, ...]) -> bool:
-    if not isinstance(module, nn.Module):
+    if nn.Module not in type(module).__mro__:
         return False
     if module._forward_hooks or module._forward_pre_hooks:
         return False
@@ -250,16 +252,16 @@ def _resolve_gdn_fused_norm_and_consumer(
     if RmsNormGated.forward is not _ORIG_RMS_NORM_GATED_FORWARD or RmsNormGated.forward_project is not _ORIG_RMS_NORM_GATED_FORWARD_PROJECT:
         return None
     can_qp = True
-    if isinstance(norm, RmsNormGated) and type(norm).forward is _ORIG_RMS_NORM_GATED_FORWARD and type(norm).forward_project is _ORIG_RMS_NORM_GATED_FORWARD_PROJECT:
+    if RmsNormGated in type(norm).__mro__ and type(norm).forward is _ORIG_RMS_NORM_GATED_FORWARD and type(norm).forward_project is _ORIG_RMS_NORM_GATED_FORWARD_PROJECT:
         if not _module_has_no_hooks_or_overrides(norm, ("forward", "forward_project")):
             return None
         nat = norm
     else:
         q4 = _get_qwen4_prefill_gated_norm_cls()
-        if q4 is None or not isinstance(norm, q4) or type(norm).forward is not q4.forward or type(norm).forward_project is not q4.forward_project or not _module_has_no_hooks_or_overrides(norm, ("forward", "forward_project", "_supports_prefill")):
+        if q4 is None or q4 not in type(norm).__mro__ or type(norm).forward is not q4.forward or type(norm).forward_project is not q4.forward_project or not _module_has_no_hooks_or_overrides(norm, ("forward", "forward_project", "_supports_prefill")):
             return None
         nat = norm.native
-        if not isinstance(nat, RmsNormGated) or type(nat).forward is not _ORIG_RMS_NORM_GATED_FORWARD or type(nat).forward_project is not _ORIG_RMS_NORM_GATED_FORWARD_PROJECT or not _module_has_no_hooks_or_overrides(nat, ("forward", "forward_project")):
+        if RmsNormGated not in type(nat).__mro__ or type(nat).forward is not _ORIG_RMS_NORM_GATED_FORWARD or type(nat).forward_project is not _ORIG_RMS_NORM_GATED_FORWARD_PROJECT or not _module_has_no_hooks_or_overrides(nat, ("forward", "forward_project")):
             return None
         can_qp = False
     nw = nat.weight
@@ -269,7 +271,7 @@ def _resolve_gdn_fused_norm_and_consumer(
     if can_qp and val_dtype == torch.bfloat16:
         dg_cls, gemm_cls, w4_cls = _get_ue8m0_linear_classes()
         base_m = ("forward", "quantize_input", "forward_quantized", "supports_forward_quantized_ue8m0")
-        if gemm_cls is not None and isinstance(out_proj, gemm_cls) and type(out_proj).forward is gemm_cls.forward:
+        if gemm_cls is not None and gemm_cls in type(out_proj).__mro__ and type(out_proj).forward is gemm_cls.forward:
             if not _module_has_no_hooks_or_overrides(out_proj, base_m + ("supports_forward_quantized_fp32", "_can_use_flashinfer_quantized", "_should_use_flashinfer")):
                 return None
             ue = out_proj.supports_forward_quantized_ue8m0(m, k)
@@ -277,24 +279,24 @@ def _resolve_gdn_fused_norm_and_consumer(
             if ue or fp32:
                 c = out_proj._deepgemm_linear
                 req = base_m if ue else ("forward", "forward_quantized", "supports_forward_quantized_fp32")
-                if dg_cls is None or not isinstance(c, dg_cls) or type(c).forward is not dg_cls.forward or not _module_has_no_hooks_or_overrides(c, req) or not (c.supports_forward_quantized_ue8m0(m, k) if ue else c.supports_forward_quantized_fp32(m, k)) or c.weight.device != device:
+                if dg_cls is None or dg_cls not in type(c).__mro__ or type(c).forward is not dg_cls.forward or not _module_has_no_hooks_or_overrides(c, req) or not (c.supports_forward_quantized_ue8m0(m, k) if ue else c.supports_forward_quantized_fp32(m, k)) or c.weight.device != device:
                     return None
                 if fp32:
                     fi_lin = out_proj._flashinfer_linear
                     if fi_lin is not None and not _module_has_no_hooks_or_overrides(fi_lin, ("forward", "forward_quantized")):
                         return None
                 fp8_consumer = c if ue else out_proj
-        elif dg_cls is not None and isinstance(out_proj, dg_cls) and type(out_proj).forward is dg_cls.forward:
+        elif dg_cls is not None and dg_cls in type(out_proj).__mro__ and type(out_proj).forward is dg_cls.forward:
             if not _module_has_no_hooks_or_overrides(out_proj, base_m + ("supports_forward_quantized_fp32",)):
                 return None
             if out_proj.weight.device == device and (out_proj.supports_forward_quantized_ue8m0(m, k) or out_proj.supports_forward_quantized_fp32(m, k)):
                 fp8_consumer = out_proj
-        elif w4_cls is not None and isinstance(out_proj, w4_cls) and type(out_proj).forward is w4_cls.forward:
+        elif w4_cls is not None and w4_cls in type(out_proj).__mro__ and type(out_proj).forward is w4_cls.forward:
             if not _module_has_no_hooks_or_overrides(out_proj, base_m):
                 return None
             if out_proj.supports_forward_quantized_ue8m0(m, k) and out_proj.weight.device == device:
                 fp8_consumer = out_proj
-        elif isinstance(out_proj, LinearBase) and (out_proj.supports_forward_quantized_ue8m0(m, k) or (out_proj.scale_ue8m0 and out_proj.supports_quantized_forward)):
+        elif LinearBase in type(out_proj).__mro__ and (out_proj.supports_forward_quantized_ue8m0(m, k) or (out_proj.scale_ue8m0 and out_proj.supports_quantized_forward)):
             return None
     return nw, float(nat.eps), nat.activation == "sigmoid", fp8_consumer
 
@@ -463,7 +465,7 @@ def _is_cuda_graph_forward(inputs: PyModelInputs, fmha_impl=None) -> bool:
     if torch.version.hip is not None and _fmha_supports_graph_bind(fmha_impl):
         return True
     ai = get_attention_inputs_value(inputs)
-    return ai.is_cuda_graph if isinstance(ai, PyAttentionInputs) else any(g.is_cuda_graph for g in ai.values())
+    return ai.is_cuda_graph if PyAttentionInputs in type(ai).__mro__ else any(g.is_cuda_graph for g in ai.values())
 
 
 def _should_use_aiter_flydsl_gdn_prefill(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor, beta: torch.Tensor, prefill_metadata: object | None) -> bool:
@@ -608,7 +610,7 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
             id(cu_seqlens_without_padding), id(attn_inputs), has_ssm_states, need_initial_states,
             context_batch_size, self.local_num_v_heads, self.head_v_dim, self.head_k_dim, self.ssm_state_dtype, device.index,
         )
-        entry = cache.get(cache_key)
+        entry = cache[cache_key] if cache_key in cache else None
         if entry is not None and entry[0] is cu_seqlens_without_padding and entry[1] is attn_inputs and entry[2] is prefix_lengths_dev:
             return entry[3], entry[4], entry[5], entry[6]
 
@@ -904,7 +906,11 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
                 state_pool_size=ssm_states.shape[0],
             )
             ck = state_meta.cache_key(ssm_states.dtype)
-            cache_entry = attn_meta.aiter_flydsl_gdn_decode_indices.get(ck)
+            cache_entry = (
+                attn_meta.aiter_flydsl_gdn_decode_indices[ck]
+                if ck in attn_meta.aiter_flydsl_gdn_decode_indices
+                else None
+            )
             if cache_entry is None and ck not in attn_meta.aiter_flydsl_gdn_decode_unsupported:
                 if is_aiter_flydsl_gdn_decode_supported(query, key, value, a, b, ssm_states, self.alog, self.dt_bias, state_metadata=state_meta, scale=None):
                     _validate_aiter_flydsl_gdn_decode_eager_state(state_meta, is_cuda_graph=attn_meta.is_cuda_graph)
@@ -969,9 +975,9 @@ class Qwen3NextAttention(CausalAttention):
             and W.attn_gate_w in weights
             and weights[W.attn_qkv_w].is_cuda
             and weights[W.attn_gate_w].is_cuda
-            and weights.get(W.attn_qkv_b) is None
-            and weights.get(W.attn_qkv_s2) is None
-            and weights.get(W.attn_qkv_i_s) is None
+            and (W.attn_qkv_b not in weights or weights[W.attn_qkv_b] is None)
+            and (W.attn_qkv_s2 not in weights or weights[W.attn_qkv_s2] is None)
+            and (W.attn_qkv_i_s not in weights or weights[W.attn_qkv_i_s] is None)
             and (W.attn_qkv_w + ".fp8_storage_scale") not in weights
             and (W.attn_gate_w + ".fp8_storage_scale") not in weights
         )
@@ -982,7 +988,8 @@ class Qwen3NextAttention(CausalAttention):
     ) -> Optional[tuple[torch.Tensor, Optional[torch.Tensor], int, int]]:
         """Merge qkv and gate weights when their layouts are compatible."""
         qw, gw = weights[W.attn_qkv_w], weights[W.attn_gate_w]
-        qs_t, gs_t = weights.get(W.attn_qkv_s), weights.get(W.attn_gate_s)
+        qs_t = weights[W.attn_qkv_s] if W.attn_qkv_s in weights else None
+        gs_t = weights[W.attn_gate_s] if W.attn_gate_s in weights else None
         if qw.ndim != 2 or gw.ndim != 2:
             return None
         method, hybrid_fp8 = None, False
@@ -1295,7 +1302,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
     def _output_project(self, attn_output, gate):
         value = attn_output.reshape(-1, self.local_num_v_heads * self.head_v_dim)
         q4 = _get_qwen4_prefill_gated_norm_cls()
-        if not isinstance(self.norm, RmsNormGated) and (q4 is None or not isinstance(self.norm, q4)):
+        if RmsNormGated not in type(self.norm).__mro__ and (q4 is None or q4 not in type(self.norm).__mro__):
             return self.out_proj(self.norm(value, gate))
         native_norm = self.norm.native
         has_hooks = (
@@ -1313,7 +1320,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         return bool(self.in_proj_qkvz.supports_forward_quantized_ue8m0(m, k) if mode == "ue8m0" else (mode == "fp32" and self.in_proj_qkvz.supports_forward_quantized_fp32(m, k)))
 
     def can_use_replicated_ba_weight(self) -> bool:
-        if self._qkvz_ba_fused or not isinstance(self.in_proj_ba, LinearBase) or self.in_proj_ba.bias is not None:
+        if self._qkvz_ba_fused or LinearBase not in type(self.in_proj_ba).__mro__ or self.in_proj_ba.bias is not None:
             return False
         w = self.in_proj_ba.weight
         return bool(w is not None and w.is_cuda and w.dtype == torch.bfloat16 and w.ndim == 2 and w.shape[0] == 2 * self.local_num_v_heads)
@@ -1358,7 +1365,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         if kv_cache is None or kv_cache.kv_cache_base is None:
             return None
         dg = self.decode_gdn
-        if not isinstance(dg, Qwen3NextGatedDeltaNetDecode) or dg.head_k_dim != 128 or dg.head_v_dim != 128 or self.head_v_dim != 128 or not _module_has_no_hooks_or_overrides(self, ("_forward_from_projected", "_output_project")) or not _module_has_no_hooks_or_overrides(dg, decode_gdn_methods):
+        if Qwen3NextGatedDeltaNetDecode not in type(dg).__mro__ or dg.head_k_dim != 128 or dg.head_v_dim != 128 or self.head_v_dim != 128 or not _module_has_no_hooks_or_overrides(self, ("_forward_from_projected", "_output_project")) or not _module_has_no_hooks_or_overrides(dg, decode_gdn_methods):
             return None
         nk, nv = dg.local_num_k_heads, dg.local_num_v_heads
         return (dg, nk, nv) if nk > 0 and nv >= nk and nv % nk == 0 and self.local_num_v_heads == nv else None
@@ -1608,7 +1615,7 @@ class Qwen3NextMoeLayer(GenericMoeLayer):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        if self.num_experts == 256 and self.top_k == 8 and bool(self.config.has_moe_norm) and isinstance(self.select_topk, SelectTopk) and self.select_topk.config is not None:
+        if self.num_experts == 256 and self.top_k == 8 and bool(self.config.has_moe_norm) and SelectTopk in type(self.select_topk).__mro__ and self.select_topk.config is not None:
             self.select_topk = _Qwen3NextMoeTopk(self.select_topk)
         self._shared_input_ready: Optional[torch.cuda.Event] = None
         self._shared_output_ready: Optional[torch.cuda.Event] = None
@@ -1631,7 +1638,7 @@ class Qwen3NextMoeLayer(GenericMoeLayer):
             enable_cuda_graph=enable_cuda_graph, layer_id=self.layer_idx, max_generate_batch_size=max_generate_batch_size,
             mega_moe_policy=MegaMoeExecutionPolicy(w1_layout="up_gate", activation_clamp=swiglu_limit if swiglu_limit > 0 else None),
         )
-        adapter.has_shared_expert_gate = weights.get(W.shared_expert_gate) is not None
+        adapter.has_shared_expert_gate = W.shared_expert_gate in weights and weights[W.shared_expert_gate] is not None
         return FusedMoeFactory().create_fused_moe(adapter, weights)
 
     def clone_for_cuda_graph(self, *, share_mega_buf: bool = False) -> "Qwen3NextMoeLayer":
@@ -1668,7 +1675,7 @@ class Qwen3NextMoeLayer(GenericMoeLayer):
             shared = self.tp_all_reduce(shared, group=Group.TP)
         is_native = (
             SigmoidGateScaleAdd is not None
-            and isinstance(self.sigmoid_gate_scale_add, SigmoidGateScaleAdd)
+            and SigmoidGateScaleAdd in type(self.sigmoid_gate_scale_add).__mro__
             and type(self.sigmoid_gate_scale_add).forward is SigmoidGateScaleAdd.forward
             and _module_has_no_hooks_or_overrides(self.sigmoid_gate_scale_add, ("forward",))
         )
@@ -1774,7 +1781,7 @@ class Qwen3NextDecoderLayer(nn.Module):
 
     @staticmethod
     def _can_fuse_resnorm_ue8m0(norm: Optional[nn.Module], consumer: Optional[nn.Module], m: int, k: int) -> bool:
-        if not isinstance(norm, BaseResNorm) or not _consumer_supports_quantized_input_forward(consumer):
+        if BaseResNorm not in type(norm).__mro__ or not _consumer_supports_quantized_input_forward(consumer):
             return False
         return bool(norm.supports_quantized_ue8m0 and consumer.supports_forward_quantized_ue8m0(m, k))
 
@@ -1801,7 +1808,7 @@ class Qwen3NextDecoderLayer(nn.Module):
                 q_out = norm.forward_quantized_ue8m0(hidden_states, residual, return_bf16=nb)
                 if q_out is not None:
                     return Qwen3NextDecoderLayer._dispatch_quant_resnorm(quant_call, q_out, nb)
-            if isinstance(norm, BaseResNorm) and _has_sm90_cuda_resnorm_fp32_quant() and norm.supports_quantized_fp32 and consumer.supports_forward_quantized_fp32(m, k):
+            if BaseResNorm in type(norm).__mro__ and _has_sm90_cuda_resnorm_fp32_quant() and norm.supports_quantized_fp32 and consumer.supports_forward_quantized_fp32(m, k):
                 nb = bool(consumer.needs_quantized_bf16_input)
                 q_out = norm.forward_quantized_fp32(hidden_states, residual, return_bf16=nb)
                 if q_out is not None:
@@ -1840,7 +1847,7 @@ class Qwen3NextDecoderLayer(nn.Module):
         hidden_states: torch.Tensor, residual: Optional[torch.Tensor], norm: Optional[nn.Module],
         consumer: Optional[nn.Module], tp_size: int, enable_fusion: bool,
     ) -> bool:
-        if tp_size <= 1 or hidden_states.ndim != 2 or torch.version.hip is not None or not isinstance(norm, BaseResNorm) or not norm.supports_quantized_ue8m0:
+        if tp_size <= 1 or hidden_states.ndim != 2 or torch.version.hip is not None or BaseResNorm not in type(norm).__mro__ or not norm.supports_quantized_ue8m0:
             return False
         if consumer is not None and Qwen3NextDecoderLayer._nvlink_quant_plan(hidden_states, residual, norm, consumer, tp_size, enable_fusion) is not None:
             return True
@@ -1875,9 +1882,9 @@ class Qwen3NextDecoderLayer(nn.Module):
 
     @staticmethod
     def _self_attn_supports_skip_allreduce(self_attn: Any) -> bool:
-        if isinstance(self_attn, CausalAttention):
+        if CausalAttention in type(self_attn).__mro__:
             return bool(self_attn.supports_skip_allreduce or (type(self_attn).forward is CausalAttention.forward and "forward" not in self_attn.__dict__))
-        if isinstance(Qwen3NextGatedDeltaNet, type) and isinstance(self_attn, Qwen3NextGatedDeltaNet):
+        if type in type(Qwen3NextGatedDeltaNet).__mro__ and Qwen3NextGatedDeltaNet in type(self_attn).__mro__:
             return bool(self_attn.supports_skip_allreduce)
         return False
 
@@ -1992,7 +1999,7 @@ class Qwen3NextModel(CpMtpHiddenHandoff, GptModelBase):
         if torch.version.hip is None:
             return impls
         ai = get_attention_inputs_value(inputs)
-        groups = {"": ai} if isinstance(ai, PyAttentionInputs) else ai
+        groups = {"": ai} if PyAttentionInputs in type(ai).__mro__ else ai
         for g in groups.values():
             g.is_cuda_graph = is_cuda_graph
         if not is_cuda_graph or self.kv_cache is None:
@@ -2078,7 +2085,7 @@ class Qwen3NextModel(CpMtpHiddenHandoff, GptModelBase):
                 if layer.layer_type != HybridAttentionType.LINEAR:
                     continue
                 sel = select_attention_inputs_for_layer(inputs, self.kv_cache, layer_idx)
-                for lin_in in (sel if isinstance(sel, list) else [sel]):
+                for lin_in in (sel if type(sel) is list else [sel]):
                     cu = lin_in.cu_seqlens_device
                     if id(cu) not in aiter_gdn_prefill_metadata:
                         sl = _cpu_sequence_lengths(lin_in.input_lengths)
@@ -2112,7 +2119,15 @@ class Qwen3NextModel(CpMtpHiddenHandoff, GptModelBase):
             fmha_impl = self.prepare_fmha_impl(inputs)
         capture_aux = bool(self._mtp_aux_capture_layer_ids)
         if capture_aux:
-            self.begin_aux_hidden_capture(hidden_states, attn_meta.is_target_verify, upstream_hidden=inputs.pp_intermediates.get("mtp_aux_hidden_states"))
+            self.begin_aux_hidden_capture(
+                hidden_states,
+                attn_meta.is_target_verify,
+                upstream_hidden=(
+                    inputs.pp_intermediates["mtp_aux_hidden_states"]
+                    if "mtp_aux_hidden_states" in inputs.pp_intermediates
+                    else None
+                ),
+            )
         is_decode_moe, sync_tokens = _resolve_moe_chunk_plan(self, inputs)
         layer_ids, pending_shared, pending_ar, capture_active, num_layers = self.layer_ids(), None, False, bool(inputs.capture_hidden_states) or capture.enabled, len(self.layers)
         with synchronized_moe_chunk_plan(self.layers, hidden_states.size(0), hidden_states.device, is_decode_forward=is_decode_moe, synchronized_tokens=sync_tokens):

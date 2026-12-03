@@ -50,7 +50,10 @@ class GenericMoeLayer(nn.Module):
     is_dense_mlp: bool = False
     supports_quantized_input_forward: bool = False
     needs_quantized_bf16_input: bool = False
-    tp_all_reduce = staticmethod(all_reduce)
+
+    @staticmethod
+    def tp_all_reduce(tensor: torch.Tensor, group) -> torch.Tensor:
+        return all_reduce(tensor, group=group)
 
     def supports_forward_quantized_ue8m0(self, m: int, k: int) -> bool:
         return False

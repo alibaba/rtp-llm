@@ -118,18 +118,20 @@ def _infer_draft_vocab_size_from_ckpt(ckpt_path: str) -> Optional[int]:
     if os.path.isfile(cfg_path):
         with open(cfg_path, "r", encoding="utf-8") as f:
             raw = json.load(f)
-        if isinstance(raw, dict):
-            for src in (raw.get("text_config"), raw):
-                if isinstance(src, dict):
+        if type(raw) is dict:
+            text_cfg = raw["text_config"] if "text_config" in raw else None
+            for src in (text_cfg, raw):
+                if type(src) is dict:
                     for k in ("draft_vocab_size", "mtp_vocab_size"):
-                        if src.get(k) is not None:
+                        if k in src and src[k] is not None:
                             return int(src[k])
     idx_p, single = os.path.join(ckpt_path, "model.safetensors.index.json"), os.path.join(ckpt_path, "model.safetensors")
     cands: List[tuple[str, str]] = []
     try:
         if os.path.isfile(idx_p):
             with open(idx_p, "r", encoding="utf-8") as f:
-                wmap = json.load(f).get("weight_map", {})
+                raw_idx = json.load(f)
+                wmap = raw_idx["weight_map"] if "weight_map" in raw_idx else {}
             cands = [(k, os.path.join(ckpt_path, wmap[k])) for k, _ in _D2T_KEY_CANDIDATES if k in wmap]
         elif os.path.isdir(ckpt_path) and os.path.isfile(single):
             cands = [(k, single) for k, _ in _D2T_KEY_CANDIDATES]
@@ -138,8 +140,9 @@ def _infer_draft_vocab_size_from_ckpt(ckpt_path: str) -> Optional[int]:
     for key, shard in cands:
         if os.path.isfile(shard):
             try:
-                meta = _read_safetensors_header(shard).get(key)
-                if isinstance(meta, dict) and meta.get("shape"):
+                hdr = _read_safetensors_header(shard)
+                meta = hdr[key] if key in hdr else None
+                if type(meta) is dict and "shape" in meta and meta["shape"]:
                     return int(meta["shape"][0])
             except Exception:
                 continue
@@ -211,7 +214,9 @@ def _ckpt_has_weight_key(ckpt_path: Optional[str], weight_key: str) -> bool:
     try:
         if os.path.isfile(idx_p):
             with open(idx_p, "r", encoding="utf-8") as f:
-                return weight_key in json.load(f).get("weight_map", {})
+                raw_idx = json.load(f)
+                wmap = raw_idx["weight_map"] if "weight_map" in raw_idx else {}
+                return weight_key in wmap
         if os.path.isfile(single):
             return weight_key in _read_safetensors_header(single)
     except Exception:

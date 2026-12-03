@@ -51,7 +51,7 @@ def _get_vit_device_capability(device: Any) -> tuple[int, int]:
         return (0, 0)
     dev_idx = _normalize_vit_device_index(device)
     with _VIT_CACHE_LOCK:
-        cap = _VIT_DEVICE_CAP_CACHE.get(dev_idx)
+        cap = _VIT_DEVICE_CAP_CACHE[dev_idx] if dev_idx in _VIT_DEVICE_CAP_CACHE else None
         if cap is None:
             cap = _VIT_DEVICE_CAP_CACHE[dev_idx] = torch.cuda.get_device_capability(device)
     return cap
@@ -79,7 +79,11 @@ def _get_vit_trtllm_workspace(device: torch.device, batch_size: int, max_q_len: 
         return None
     key, req_bytes, capturing = _normalize_vit_device_and_stream(device), _trtllm_fmha_v2_workspace_size_bytes(batch_size, max_q_len, num_heads), torch.cuda.is_current_stream_capturing()
     with _VIT_CACHE_LOCK:
-        buf = _VIT_TRTLLM_WORKSPACE_CACHE.get(key)
+        buf = (
+            _VIT_TRTLLM_WORKSPACE_CACHE[key]
+            if key in _VIT_TRTLLM_WORKSPACE_CACHE
+            else None
+        )
         if buf is not None and buf.numel() * buf.element_size() >= req_bytes:
             return buf
         if capturing:
@@ -99,7 +103,11 @@ def _get_vit_trtllm_workspace(device: torch.device, batch_size: int, max_q_len: 
 def _get_vit_amax_buffer(device: torch.device, *, zero_init: bool = True) -> torch.Tensor:
     key, capturing = _normalize_vit_device_and_stream(device), torch.cuda.is_current_stream_capturing()
     with _VIT_CACHE_LOCK:
-        buf = _VIT_TRTLLM_AMAX_CACHE.get(key)
+        buf = (
+            _VIT_TRTLLM_AMAX_CACHE[key]
+            if key in _VIT_TRTLLM_AMAX_CACHE
+            else None
+        )
         if buf is None:
             if capturing:
                 if not zero_init:
@@ -119,13 +127,21 @@ def _get_vit_amax_buffer(device: torch.device, *, zero_init: bool = True) -> tor
 def _get_vit_amax_async_state(device: torch.device) -> tuple[torch.Tensor, Any, Any, Any]:
     key = _normalize_vit_device_and_stream(device)
     with _VIT_CACHE_LOCK:
-        cpu_buf = _VIT_TRTLLM_AMAX_CPU_CACHE.get(key)
+        cpu_buf = (
+            _VIT_TRTLLM_AMAX_CPU_CACHE[key]
+            if key in _VIT_TRTLLM_AMAX_CPU_CACHE
+            else None
+        )
         if cpu_buf is None:
             with torch.inference_mode(False):
                 cpu_buf = _VIT_TRTLLM_AMAX_CPU_CACHE[key] = torch.empty(3, dtype=torch.float32, pin_memory=True)
         gpu_ev = _VIT_TRTLLM_AMAX_GPU_EVENT_CACHE.setdefault(key, torch.cuda.Event())
         d2h_ev = _VIT_TRTLLM_AMAX_D2H_EVENT_CACHE.setdefault(key, torch.cuda.Event())
-        copy_stream = _VIT_TRTLLM_COPY_STREAM_CACHE.get(key)
+        copy_stream = (
+            _VIT_TRTLLM_COPY_STREAM_CACHE[key]
+            if key in _VIT_TRTLLM_COPY_STREAM_CACHE
+            else None
+        )
         if copy_stream is None:
             copy_stream = _VIT_TRTLLM_COPY_STREAM_CACHE[key] = torch.cuda.Stream(device=device)
         return cpu_buf, gpu_ev, d2h_ev, copy_stream
@@ -877,7 +893,10 @@ class Qwen3_5MoeVisionAttention(nn.Module):
             return self.proj(attn_output.reshape(seq_length, -1).contiguous())
 
         query_states, key_states, value_states = [t.transpose(0, 1).unsqueeze(0) for t in (query_states, key_states, value_states)]
-        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get(self.config._attn_implementation, eager_attention_forward)
+        try:
+            attention_interface: Callable = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
+        except KeyError:
+            attention_interface = eager_attention_forward
         drop = 0.0 if not self.training else self.attention_dropout
         if self.config._attn_implementation == "flash_attention_2":
             if max_seqlen is None:
@@ -1147,7 +1166,7 @@ class Qwen3_5MoeVisionModel(PreTrainedModel):
             grid_ts.append(t_i)
             grid_hs.append(h_i)
             grid_ws.append(w_i)
-            cached_hw = hw_cache.get((h_i, w_i))
+            cached_hw = hw_cache[(h_i, w_i)] if (h_i, w_i) in hw_cache else None
             if cached_hw is None:
                 hi, wi = torch.linspace(0, num_side - 1, h_i, device=device, dtype=torch.float32), torch.linspace(0, num_side - 1, w_i, device=device, dtype=torch.float32)
                 hf, wf = hi.to(torch.int64), wi.to(torch.int64)
@@ -1199,7 +1218,7 @@ class Qwen3_5MoeVisionModel(PreTrainedModel):
             cu_cpu = torch.tensor([0] + frame_lens, device="cpu", dtype=torch.int32).cumsum(dim=0, dtype=torch.int32)
             cu_dev = cu_cpu if (device.type == "cpu" and cu_dtype == torch.int32) else cu_cpu.to(device=device, dtype=cu_dtype)
             entry = (pos_embeds, cos_u, sin_u, cu_dev, torch.tensor(frame_lens, device=device, dtype=torch.int32), max(frame_lens) if frame_lens else 0, (len(frame_lens), frame_lens[0]) if frame_lens and all(x == frame_lens[0] for x in frame_lens) else None, tuple(frame_lens), cu_cpu)
-            return tuple(t.clone() if isinstance(t, torch.Tensor) and t.is_inference() else t for t in entry) if use_cache else entry
+            return tuple(t.clone() if torch.Tensor in type(t).__mro__ and t.is_inference() else t for t in entry) if use_cache else entry
 
         if use_cache:
             with torch.inference_mode(False), torch.no_grad():
@@ -1219,7 +1238,7 @@ class Qwen3_5MoeVisionModel(PreTrainedModel):
         hidden_states = (self.patch_embed(hidden_states) + pos_embeds).reshape(seq_len, -1)
         fwd_kw = dict(extra_kwargs) if extra_kwargs else {}
         common = dict(cu_seqlens=cu_seqlens, position_embeddings=(cos_unsq, sin_unsq), max_seqlen=max_seqlen, uniform_bs_seq=uniform_bs_seq, seq_lens=seq_lens, frame_lens=frame_lens, cu_seqlens_cpu=cu_seqlens_cpu, **fwd_kw)
-        if hidden_states.is_cuda and not self.gradient_checkpointing and not self.training and not fwd_kw.get("output_hidden_states", False) and all(type(blk) is Qwen3_5MoeVisionBlock for blk in self.blocks):
+        if hidden_states.is_cuda and not self.gradient_checkpointing and not self.training and not ("output_hidden_states" in fwd_kw and fwd_kw["output_hidden_states"]) and all(type(blk) is Qwen3_5MoeVisionBlock for blk in self.blocks):
             residual = None
             for blk in self.blocks:
                 hidden_states, residual = blk(hidden_states, residual=residual, return_residual=True, **common)

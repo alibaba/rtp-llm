@@ -152,7 +152,8 @@ class FlashInferAllReduceIntegrationTest(unittest.TestCase):
     def test_sm103_auto_collective_torch_end_to_end(self):
         if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (10, 3) or torch.cuda.device_count() < 2:
             self.skipTest("requires >=2 NVIDIA SM103 GPUs")
-        self._run_mp(_auto_sm103_worker, 4 if int(os.environ.get("GPU_COUNT", "2")) >= 4 else 2)
+        gpu_count_env = int(os.environ["GPU_COUNT"]) if "GPU_COUNT" in os.environ else 2
+        self._run_mp(_auto_sm103_worker, 4 if gpu_count_env >= 4 else 2)
 
     def test_sm103_auto_tp2_dp2_end_to_end(self):
         if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (10, 3) or torch.cuda.device_count() < 4:
@@ -162,7 +163,8 @@ class FlashInferAllReduceIntegrationTest(unittest.TestCase):
     def test_p2p_large_prefill_correctness_and_cuda_graph(self):
         if torch.version.hip is not None or not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (10, 3) or torch.cuda.device_count() < 2:
             self.skipTest("requires >=2 NVIDIA SM103 GPUs")
-        self._run_mp(_p2p_large_prefill_worker, 4 if int(os.environ.get("GPU_COUNT", "2")) >= 4 else 2)
+        gpu_count_env = int(os.environ["GPU_COUNT"]) if "GPU_COUNT" in os.environ else 2
+        self._run_mp(_p2p_large_prefill_worker, 4 if gpu_count_env >= 4 else 2)
 
 
 if __name__ == "__main__":

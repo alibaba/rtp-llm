@@ -372,7 +372,8 @@ def _compile_and_load_kernels(
     cache_subdir: str, cu_name: bytes, src: str, anchor_lines: list[str], name_exprs: list[str],
     key: tuple, dev_idx: int, resolve_fn: Callable[[list[tuple[str, object]]], tuple], smem_target_idx: int, smem_bytes: int,
 ) -> tuple:
-    if (cached := _LOADED_KERNEL_CACHE.get(key)) is not None:
+    cached = _LOADED_KERNEL_CACHE[key] if key in _LOADED_KERNEL_CACHE else None
+    if cached is not None:
         return cached
     if (dirs := _resolve_include_dirs()) is None:
         raise RuntimeError(f"{cache_subdir} NVRTC headers are unavailable")
@@ -384,12 +385,14 @@ def _compile_and_load_kernels(
             raise RuntimeError(f"{msg} failed: {res}")
 
     with _COMPILE_LOCK:
-        if (cached := _LOADED_KERNEL_CACHE.get(key)) is not None:
+        cached = _LOADED_KERNEL_CACHE[key] if key in _LOADED_KERNEL_CACHE else None
+        if cached is not None:
             return cached
         _chk(driver.cuInit(0)[0], "cuInit")
         err, maj, min_v = nvrtc.nvrtcVersion()
         ckey = (cache_subdir, key[1:], (maj, min_v) if err == nvrtc.nvrtcResult.NVRTC_SUCCESS else (0, 0))
-        if (cubin := _CUBIN_MEM_CACHE.get(ckey)) is None:
+        cubin = _CUBIN_MEM_CACHE[ckey] if ckey in _CUBIN_MEM_CACHE else None
+        if cubin is None:
             h = hashlib.sha256(f"{ckey}:{dg_dir}:{src}".encode("utf-8")).hexdigest()[:32]
             cdir = os.path.join(os.path.realpath(tempfile.gettempdir()), f"rtp-llm-{os.getuid()}", cache_subdir)
             cpath = os.path.join(cdir, f"{h}.cubin")
@@ -494,10 +497,12 @@ def select_sm90_smallm_plan(n: int, k: int, m: int, sm_count: int, *, is_bf16: b
     if m == 1:
         if n == 5120 and k == 1536 and is_bf16:
             return Sm90SmallmPlan(kind="gemv_bf16", rows_per_warp=4, num_warps=4, occ=4)
-        return _M1_GEMV_U4_PLANS.get((n, k))
+        return _M1_GEMV_U4_PLANS[(n, k)] if (n, k) in _M1_GEMV_U4_PLANS else None
     if n == 4096 and k == 5120 and m == 3 and is_bf16 and not has_out:
         return None
-    for lo, hi, kind, bm, bn, mp, stages, split_k, max_ctas in _SMALLM_SWAPAB_TABLE.get((n, k), ()):
+    for lo, hi, kind, bm, bn, mp, stages, split_k, max_ctas in (
+        _SMALLM_SWAPAB_TABLE[(n, k)] if (n, k) in _SMALLM_SWAPAB_TABLE else ()
+    ):
         if lo <= m <= hi:
             return Sm90SmallmPlan(kind=kind, bm=bm, bn=bn, mp=mp, stages=stages, split_k=split_k, max_ctas_per_sm=max_ctas)
     return None
@@ -538,7 +543,7 @@ def _get_loaded_kernels(device: torch.device, n: int, k: int, plan: Sm90SmallmPl
 
 def _get_sm_count(device: torch.device) -> int:
     dev_idx = 0 if device.index is None else int(device.index)
-    sm_count = _SM_COUNTS_BY_DEVICE.get(dev_idx)
+    sm_count = _SM_COUNTS_BY_DEVICE[dev_idx] if dev_idx in _SM_COUNTS_BY_DEVICE else None
     if sm_count is None:
         with _WORKSPACE_LOCK:
             sm_count = _SM_COUNTS_BY_DEVICE.setdefault(dev_idx, int(torch.cuda.get_device_properties(dev_idx).multi_processor_count))
@@ -548,7 +553,8 @@ def _get_sm_count(device: torch.device) -> int:
 def _ensure_workspace(device: torch.device, stream: int, needed_bf16: int = 0, needed_sk: int = 0, needed_sem: int = 0) -> dict[str, torch.Tensor]:
     dev_idx, key = (0 if device.index is None else int(device.index)), (0 if device.index is None else int(device.index), int(stream))
     with _WORKSPACE_LOCK:
-        if (ws := _WORKSPACES_BY_DEVICE.get(key)) is None:
+        ws = _WORKSPACES_BY_DEVICE[key] if key in _WORKSPACES_BY_DEVICE else None
+        if ws is None:
             if torch.cuda.is_current_stream_capturing():
                 if (ws := next((v for (d, _), v in _WORKSPACES_BY_DEVICE.items() if d == dev_idx), None)) is None:
                     raise RuntimeError("SM90 small-M Split-K workspace must be warmed up before CUDA graph capture")

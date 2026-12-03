@@ -152,8 +152,8 @@ class HistogramTopKLockRecoveryTest(unittest.TestCase):
             sentinel = object()
 
             def _fake_load_inline(*args, **kwargs):
-                observed["name"] = kwargs.get("name")
-                observed["build_directory"] = kwargs.get("build_directory")
+                observed["name"] = kwargs["name"] if "name" in kwargs else None
+                observed["build_directory"] = kwargs["build_directory"] if "build_directory" in kwargs else None
                 observed["stale_lock_exists"] = os.path.exists(stale_lock)
                 observed["flock_exists"] = os.path.exists(flock_path)
                 with open(flock_path, "a+") as probe_fh:
@@ -163,7 +163,7 @@ class HistogramTopKLockRecoveryTest(unittest.TestCase):
                     except BlockingIOError:
                         observed["flock_held"] = True
                     finally:
-                        if not observed.get("flock_held"):
+                        if not observed["flock_held"]:
                             fcntl.flock(probe_fh.fileno(), fcntl.LOCK_UN)
                 return sentinel
 

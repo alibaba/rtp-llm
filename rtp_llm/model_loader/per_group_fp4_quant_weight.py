@@ -199,8 +199,8 @@ class W4A4Fp4PerGroupMoeAtomicWeight(MoeAtomicWeight, W4A4Fp4PerGroupAtomicWeigh
 
 def _resolve_atomic_weight_cls(src_weight_info: WeightModule, cls_map: Dict[type, type]) -> type:
     for base in type(src_weight_info).__mro__:
-        if (target := cls_map.get(base)) is not None:
-            return target
+        if base in cls_map and cls_map[base] is not None:
+            return cls_map[base]
     raise NotImplementedError(f"Unsupported weight type: {src_weight_info}")
 
 
@@ -296,11 +296,13 @@ class PerGroupFp4Weight(CompositeWeight, QuantWeight):
         if input_scale is not None:
             sub_weights.update({input_scale.name: input_scale})
         super().__init__(sub_weights, quant_config=quant_config, *args, **kwargs)
-        self.kernel = sub_weights.get(kernel.name)
-        self.scale = sub_weights.get(scale.name) if scale is not None else None
-        self.scale_2 = sub_weights.get(scale_2.name) if scale_2 is not None else None
+        self.kernel = sub_weights[kernel.name]
+        self.scale = sub_weights[scale.name] if scale is not None else None
+        self.scale_2 = sub_weights[scale_2.name] if scale_2 is not None else None
         self.input_scale = (
-            sub_weights.get(input_scale.name) if input_scale is not None else None
+            sub_weights[input_scale.name]
+            if (input_scale is not None and input_scale.name in sub_weights)
+            else None
         )
 
     def _get_qkv_quant_weight(self, src_weight_info: AttnAtomicWeight):

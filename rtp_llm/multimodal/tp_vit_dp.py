@@ -122,6 +122,10 @@ def _send_frame(sock: socket.socket, meta: Dict[str, Any], blobs: Sequence[torch
             pos = end
 
 
+def _dget(mapping: Any, key: Any, default: Any = None) -> Any:
+    return mapping[key] if key in mapping else default
+
+
 def _recv_frame(sock: socket.socket, *, poll_timeout_s: Optional[float] = None, stop_event: Optional[threading.Event] = None) -> Tuple[Dict[str, Any], List[torch.Tensor]]:
     if poll_timeout_s is not None and stop_event is not None:
         hdr = _recv_header_interruptible(sock, poll_timeout_s, stop_event)
@@ -133,7 +137,7 @@ def _recv_frame(sock: socket.socket, *, poll_timeout_s: Optional[float] = None, 
         raise ValueError(f"Invalid TP-ViT-DP frame length: {meta_len}")
     payload = pickle.loads(_recv_exact(sock, meta_len))
     blobs: List[torch.Tensor] = []
-    for sz in payload.get("blob_sizes", ()):
+    for sz in _dget(payload, "blob_sizes", ()):
         buf = torch.empty((sz,), dtype=torch.uint8)
         if sz > 0:
             _recv_into_exact(sock, memoryview(buf.numpy()), sz)
@@ -142,7 +146,7 @@ def _recv_frame(sock: socket.socket, *, poll_timeout_s: Optional[float] = None, 
 
 
 def _pack_result_tree(value: Any, staging_buf: Optional[torch.Tensor], offset: int, blobs: List[torch.Tensor], use_ipc: bool) -> Tuple[Any, int]:
-    if isinstance(value, torch.Tensor):
+    if torch.Tensor in type(value).__mro__:
         nbytes, shape, dtype, dev_type = int(value.numel()) * int(value.element_size()), tuple(int(d) for d in value.shape), value.dtype, value.device.type
         if nbytes == 0:
             return {"__tp_vit_tensor__": True, "mode": "empty", "shape": shape, "dtype": dtype, "device": dev_type}, offset
@@ -154,13 +158,13 @@ def _pack_result_tree(value: Any, staging_buf: Optional[torch.Tensor], offset: i
         t_cpu = value.detach() if dev_type == "cpu" else value.detach().cpu()
         blobs.append(t_cpu.contiguous().reshape(-1).view(torch.uint8))
         return {"__tp_vit_tensor__": True, "mode": "blob", "blob_idx": len(blobs) - 1, "nbytes": nbytes, "shape": shape, "dtype": dtype, "device": dev_type}, offset
-    if isinstance(value, (tuple, list)):
+    if type(value) in (tuple, list):
         out = []
         for item in value:
             p, offset = _pack_result_tree(item, staging_buf, offset, blobs, use_ipc)
             out.append(p)
-        return (tuple(out) if isinstance(value, tuple) else out), offset
-    if isinstance(value, dict):
+        return (tuple(out) if type(value) is tuple else out), offset
+    if type(value) is dict:
         out_d = {}
         for k, v in value.items():
             out_d[k], offset = _pack_result_tree(v, staging_buf, offset, blobs, use_ipc)
@@ -169,7 +173,7 @@ def _pack_result_tree(value: Any, staging_buf: Optional[torch.Tensor], offset: i
 
 
 def _unpack_result_tree(value: Any, peer_ipc_buf: Optional[torch.Tensor], blobs: Sequence[torch.Tensor], local_device: torch.device, non_blocking: bool = False) -> Tuple[Any, bool]:
-    if isinstance(value, dict) and value.get("__tp_vit_tensor__"):
+    if type(value) is dict and _dget(value, "__tp_vit_tensor__"):
         mode, shape, dtype = value["mode"], value["shape"], value["dtype"]
         dst_dev = local_device if (value["device"] == "cuda" and local_device.type == "cuda") else torch.device("cpu")
         if mode == "empty":
@@ -187,14 +191,14 @@ def _unpack_result_tree(value: Any, peer_ipc_buf: Optional[torch.Tensor], blobs:
                     return cpu_t.to(device=dst_dev, non_blocking=non_blocking), bool(non_blocking)
             return cpu_t, False
         raise ValueError(f"Unknown TP-ViT-DP tensor mode: {mode!r}")
-    if isinstance(value, (tuple, list)):
+    if type(value) in (tuple, list):
         used_ipc, items = False, []
         for item in value:
             u, ui = _unpack_result_tree(item, peer_ipc_buf, blobs, local_device, non_blocking=non_blocking)
             used_ipc |= ui
             items.append(u)
-        return (tuple(items) if isinstance(value, tuple) else items), used_ipc
-    if isinstance(value, dict):
+        return (tuple(items) if type(value) is tuple else items), used_ipc
+    if type(value) is dict:
         used_ipc, out = False, {}
         for k, v in value.items():
             out[k], ui = _unpack_result_tree(v, peer_ipc_buf, blobs, local_device, non_blocking=non_blocking)
@@ -331,7 +335,7 @@ class TpVitWorker:
                     req, _ = _recv_frame(conn, poll_timeout_s=_IDLE_POLL_S, stop_event=self._stop_event)
                 except (EOFError, BrokenPipeError, ConnectionResetError, OSError):
                     break
-                op = req.get("op")
+                op = _dget(req, "op")
                 meta, blobs = self._handle_handshake() if op == "handshake" else (self._handle_embed_request(req) if op == "embed" else ({"ok": False, "error_type": "ValueError", "error_msg": f"Unknown TP-ViT-DP op: {op!r}"}, []))
                 _send_frame(conn, meta, blobs)
         except (EOFError, BrokenPipeError, ConnectionResetError, OSError):
@@ -360,10 +364,10 @@ class TpVitWorker:
 
     def _handle_embed_request(self, req: Dict[str, Any]) -> Tuple[Dict[str, Any], List[torch.Tensor]]:
         from rtp_llm.multimodal.mm_process_engine import MMWorkItem, _feature_hashes_from_result, _validate_embedding_result
-        items_spec = req.get("items") or []
+        items_spec = _dget(req, "items") or []
         if not items_spec:
             return {"ok": True, "items": []}, []
-        compute_hashes, use_ipc = bool(req.get("compute_hashes", True)), bool(req.get("use_ipc", False)) and self._staging_buf is not None
+        compute_hashes, use_ipc = bool(_dget(req, "compute_hashes", True)), bool(_dget(req, "use_ipc", False)) and self._staging_buf is not None
         work_items: List[MMWorkItem] = []
         try:
             now = time.monotonic()
@@ -449,7 +453,7 @@ class TpVitCoordinator:
         shards: Dict[int, List[Tuple[int, Any]]] = {}
         if balance_busy:
             with self._inflight_lock:
-                load = {r: max(self._inflight_counts.get(r, 0), 1 if self._rank_locks[r].locked() else 0) for r in range(1, self.tp_size)}
+                load = {r: max(_dget(self._inflight_counts, r, 0), 1 if self._rank_locks[r].locked() else 0) for r in range(1, self.tp_size)}
                 busy, cur = any(v > 0 for v in load.values()), self._rr_cursor
                 if busy and self.tp_size > 1:
                     self._rr_cursor = (cur + 1) % max(1, self.tp_size - 1)
@@ -507,7 +511,7 @@ class TpVitCoordinator:
         return futs
 
     def _close_rank_sock_locked(self, rank: int) -> None:
-        s, self._socks[rank] = self._socks.get(rank), None
+        s, self._socks[rank] = _dget(self._socks, rank), None
         if s is not None:
             _safe_close(s)
 
@@ -535,7 +539,7 @@ class TpVitCoordinator:
         try:
             _send_frame(sock, {"op": "handshake", "tp_rank": 0})
             resp, _ = _recv_frame(sock)
-            if not resp.get("ok", False):
+            if not _dget(resp, "ok", False):
                 raise RuntimeError(f"Handshake failed on TpVitWorker(tp_rank={rank}): {resp}")
             self._peer_ipc_bufs[rank] = self._try_open_peer_ipc(rank, resp)
             self._socks[rank] = sock
@@ -545,15 +549,15 @@ class TpVitCoordinator:
             raise
 
     def _try_open_peer_ipc(self, rank: int, resp: Dict[str, Any]) -> Optional[torch.Tensor]:
-        ipc_red, p_idx, l_idx = resp.get("ipc_reduced"), resp.get("cuda_device_index"), self.local_device.index
-        if ipc_red is None or self.local_device.type != "cuda" or int(resp.get("pid", -1)) == os.getpid() or p_idx is None or l_idx is None or not torch.cuda.is_available():
+        ipc_red, p_idx, l_idx = _dget(resp, "ipc_reduced"), _dget(resp, "cuda_device_index"), self.local_device.index
+        if ipc_red is None or self.local_device.type != "cuda" or int(_dget(resp, "pid", -1)) == os.getpid() or p_idx is None or l_idx is None or not torch.cuda.is_available():
             return None
         try:
             if not (l_idx == p_idx or torch.cuda.can_device_access_peer(l_idx, p_idx)):
                 return None
             with cuda_graph_gate.operation():
                 peer_buf = ipc_red[0](*ipc_red[1])
-            if not isinstance(peer_buf, torch.Tensor) or peer_buf.device.type != "cuda" or int(peer_buf.numel()) != int(resp.get("staging_bytes", -1)):
+            if torch.Tensor not in type(peer_buf).__mro__ or peer_buf.device.type != "cuda" or int(peer_buf.numel()) != int(_dget(resp, "staging_bytes", -1)):
                 raise RuntimeError("Rebuilt peer CUDA IPC buffer failed validation")
             return peer_buf
         except Exception as e:
@@ -574,10 +578,10 @@ class TpVitCoordinator:
                 raise RuntimeError("TpVitCoordinator is closed")
             if (rem := deadline - time.monotonic()) <= 0:
                 raise TimeoutError(f"TP-ViT-DP deadline exceeded for rank={rank}")
-            sock = self._socks.get(rank) or self._connect_and_handshake_locked(rank, rem)
+            sock = _dget(self._socks, rank) or self._connect_and_handshake_locked(rank, rem)
             if (rem := deadline - time.monotonic()) <= 0:
                 raise TimeoutError(f"TP-ViT-DP deadline exceeded for rank={rank}")
-            peer_buf = self._peer_ipc_bufs.get(rank)
+            peer_buf = _dget(self._peer_ipc_bufs, rank)
             req = {"op": "embed", "items": [{**s, "timeout_s": max(0.001, min(float(s["timeout_s"]), rem))} for _, s in specs], "compute_hashes": compute_hashes, "use_ipc": peer_buf is not None}
             try:
                 sock.settimeout(rem)
@@ -586,22 +590,22 @@ class TpVitCoordinator:
             except Exception:
                 self._close_rank_sock_locked(rank)
                 raise
-            if not resp.get("ok", False):
-                et, em = resp.get("error_type", "RuntimeError"), resp.get("error_msg", "remote ViT failure")
+            if not _dget(resp, "ok", False):
+                et, em = _dget(resp, "error_type", "RuntimeError"), _dget(resp, "error_msg", "remote ViT failure")
                 if et == "TimeoutError":
                     raise TimeoutError(f"[tp_rank={rank}] {em}")
                 if et == "FtRuntimeException":
-                    exn = resp.get("exception_type_name")
-                    raise FtRuntimeException(ExceptionType.__members__.get(exn, ExceptionType.MM_PROCESS_ERROR) if exn else ExceptionType.MM_PROCESS_ERROR, f"[tp_rank={rank}] {em}")
+                    exn = _dget(resp, "exception_type_name")
+                    raise FtRuntimeException(_dget(ExceptionType.__members__, exn, ExceptionType.MM_PROCESS_ERROR) if exn else ExceptionType.MM_PROCESS_ERROR, f"[tp_rank={rank}] {em}")
                 raise RuntimeError(f"[tp_rank={rank}] {et}: {em}")
-            packed_items = resp.get("items") or []
+            packed_items = _dget(resp, "items") or []
             if len(packed_items) != len(specs):
                 raise RuntimeError(f"TpVitWorker(tp_rank={rank}) output count mismatch: expected {len(specs)}, got {len(packed_items)}")
             outs = []
             for (oidx, _), packed in zip(specs, packed_items):
                 ir, ui_r = _unpack_result_tree(packed["result"], peer_buf, blobs, self.local_device, non_blocking=True)
                 sub_ipc |= ui_r
-                ih, ui_h = _unpack_result_tree(packed.get("feature_hashes"), peer_buf, blobs, torch.device("cpu"), non_blocking=True)
+                ih, ui_h = _unpack_result_tree(_dget(packed, "feature_hashes"), peer_buf, blobs, torch.device("cpu"), non_blocking=True)
                 sub_ipc |= ui_h
                 outs.append((oidx, ir, ih))
             return outs

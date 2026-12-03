@@ -67,6 +67,17 @@ class QuantizationType(str, Enum):
     FLOAT = "float"
 
 
+def _dict_opt(mapping: Dict[str, Any], key: str, default: Any = None) -> Any:
+    return mapping[key] if key in mapping else default
+
+
+def _first_dict_value(mapping: Dict[str, Any], keys: Tuple[str, ...], default: Any = None) -> Any:
+    for key in keys:
+        if key in mapping:
+            return mapping[key]
+    return default
+
+
 class QuantizationConfig(ABC):
     """Base class for quantization configs."""
 
@@ -144,9 +155,7 @@ class QuantizationConfig(ABC):
 
     @classmethod
     def from_config(cls, config: Dict[str, Any]):
-        method = config.get(
-            "method", config.get("quant_algo", config.get("quant_method"))
-        )
+        method = _first_dict_value(config, ("method", "quant_algo", "quant_method"))
         if type(method) is not str:
             raise ValueError(
                 f"config: {config}'s method is not support in {cls._registry.keys()}"
@@ -362,19 +371,19 @@ class QuantizationConfig(ABC):
                 group_size = quark_weights_config["group_size"]
 
         if quant_method == "modelopt":
-            exclude_modules = set(quant_config.get("ignore", []) or [])
-            exclude_modules.update(quant_config.get("exclude", []) or [])
-            exclude_modules.update(quant_config.get("exclude_modules", []) or [])
+            exclude_modules = set(_dict_opt(quant_config, "ignore", ()) or ())
+            exclude_modules.update(_dict_opt(quant_config, "exclude", ()) or ())
+            exclude_modules.update(_dict_opt(quant_config, "exclude_modules", ()) or ())
 
             if "mixed_attention" in quant_config:
                 mixed_attention = bool(quant_config["mixed_attention"])
             else:
-                text_config = config_json.get("text_config")
+                text_config = _dict_opt(config_json, "text_config")
                 if type(text_config) is dict and "full_attention_interval" in text_config:
                     full_attention_interval = text_config["full_attention_interval"]
                 else:
-                    full_attention_interval = config_json.get(
-                        "full_attention_interval", 0
+                    full_attention_interval = _dict_opt(
+                        config_json, "full_attention_interval", 0
                     )
                 mixed_attention = full_attention_interval != 0
 
@@ -400,20 +409,20 @@ class QuantizationConfig(ABC):
                             "is_quanted": True,
                             "mixed_attention": mixed_attention,
                             "exclude_modules": exclude_modules,
-                            "scale_fmt": quant_config.get("scale_fmt", None),
-                            "hybrid_attn_quant_method": quant_config.get(
-                                "hybrid_attn_quant_method", None
+                            "scale_fmt": _dict_opt(quant_config, "scale_fmt"),
+                            "hybrid_attn_quant_method": _dict_opt(
+                                quant_config, "hybrid_attn_quant_method"
                             ),
-                            "nvfp4_hadamard_block_size": quant_config.get(
-                                "nvfp4_hadamard_block_size", None
+                            "nvfp4_hadamard_block_size": _dict_opt(
+                                quant_config, "nvfp4_hadamard_block_size"
                             ),
-                            "nvfp4_hadamard_modules": quant_config.get(
-                                "nvfp4_hadamard_modules", None
+                            "nvfp4_hadamard_modules": _dict_opt(
+                                quant_config, "nvfp4_hadamard_modules"
                             ),
                         }
                     )
             else:
-                quant_algo = quant_config.get("quant_algo")
+                quant_algo = _dict_opt(quant_config, "quant_algo")
                 if not isinstance(quant_algo, str) or quant_algo.lower() != "nvfp4":
                     raise ValueError(
                         "invalid flat ModelOpt quantization config: "
@@ -424,7 +433,7 @@ class QuantizationConfig(ABC):
                         "invalid flat ModelOpt quantization config: "
                         f"group_size must be integer 16, got {group_size!r}"
                     )
-                with_input_scale = quant_config.get("with_input_scale")
+                with_input_scale = _dict_opt(quant_config, "with_input_scale")
                 if with_input_scale is not True:
                     raise ValueError(
                         "invalid flat ModelOpt quantization config: "
@@ -438,27 +447,29 @@ class QuantizationConfig(ABC):
                         "is_quanted": True,
                         "mixed_attention": mixed_attention,
                         "exclude_modules": exclude_modules,
-                        "scale_fmt": quant_config.get("scale_fmt", None),
-                        "hybrid_attn_quant_method": quant_config.get(
-                            "hybrid_attn_quant_method", None
+                        "scale_fmt": _dict_opt(quant_config, "scale_fmt"),
+                        "hybrid_attn_quant_method": _dict_opt(
+                            quant_config, "hybrid_attn_quant_method"
                         ),
-                        "nvfp4_hadamard_block_size": quant_config.get(
-                            "nvfp4_hadamard_block_size", None
+                        "nvfp4_hadamard_block_size": _dict_opt(
+                            quant_config, "nvfp4_hadamard_block_size"
                         ),
-                        "nvfp4_hadamard_modules": quant_config.get(
-                            "nvfp4_hadamard_modules", None
+                        "nvfp4_hadamard_modules": _dict_opt(
+                            quant_config, "nvfp4_hadamard_modules"
                         ),
                     }
                 )
 
         if quant_method == "w4a8_mxfp4":
-            exclude_modules = set(quant_config.get("ignore", []) or [])
-            exclude_modules.update(quant_config.get("exclude", []) or [])
-            exclude_modules.update(quant_config.get("exclude_modules", []) or [])
-            bits = int(quant_config.get("bits", 4))
-            group_size = int(quant_config.get("group_size", 32))
-            scale_suffix = quant_config.get(
-                "scale_suffix", W4a8Mxfp4QuantConfig.DEFAULT_SCALE_SUFFIX
+            exclude_modules = set(_dict_opt(quant_config, "ignore", ()) or ())
+            exclude_modules.update(_dict_opt(quant_config, "exclude", ()) or ())
+            exclude_modules.update(_dict_opt(quant_config, "exclude_modules", ()) or ())
+            bits = int(_dict_opt(quant_config, "bits", 4))
+            group_size = int(_dict_opt(quant_config, "group_size", 32))
+            scale_suffix = _dict_opt(
+                quant_config,
+                "scale_suffix",
+                W4a8Mxfp4QuantConfig.DEFAULT_SCALE_SUFFIX,
             )
             return W4a8Mxfp4QuantConfig.from_config(
                 {
@@ -468,8 +479,8 @@ class QuantizationConfig(ABC):
                     "is_quanted": True,
                     "scale_suffix": scale_suffix,
                     "exclude_modules": exclude_modules,
-                    "hybrid_attn_quant_method": quant_config.get(
-                        "hybrid_attn_quant_method", None
+                    "hybrid_attn_quant_method": _dict_opt(
+                        quant_config, "hybrid_attn_quant_method"
                     ),
                 }
             )
@@ -955,15 +966,15 @@ class ModelOptFp4Config(QuantizationConfig):
             self.hybrid_attn_quant_method = method_norm
         else:
             self.hybrid_attn_quant_method = None
-        exclude_modules = set(kwargs.get("exclude_modules") or [])
-        exclude_modules.update(kwargs.get("ignore") or [])
-        exclude_modules.update(kwargs.get("exclude") or [])
+        exclude_modules = set(_dict_opt(kwargs, "exclude_modules") or ())
+        exclude_modules.update(_dict_opt(kwargs, "ignore") or ())
+        exclude_modules.update(_dict_opt(kwargs, "exclude") or ())
         self.exclude_modules = exclude_modules
-        hadamard_block_size = kwargs.get("nvfp4_hadamard_block_size", None)
+        hadamard_block_size = _dict_opt(kwargs, "nvfp4_hadamard_block_size")
         if hadamard_block_size is not None and type(hadamard_block_size) is not bool:
             hadamard_block_size = int(hadamard_block_size)
         self.nvfp4_hadamard_block_size = hadamard_block_size
-        hadamard_modules = kwargs.get("nvfp4_hadamard_modules", None)
+        hadamard_modules = _dict_opt(kwargs, "nvfp4_hadamard_modules")
         if type(hadamard_modules) in (list, tuple):
             self.nvfp4_hadamard_modules = tuple(str(m) for m in hadamard_modules)
         elif type(hadamard_modules) is str:
@@ -1007,8 +1018,8 @@ class W4a8Mxfp4QuantConfig(QuantizationConfig):
             bits == 4 and group_size == 32
         ), f"invalid W4A8_MXFP4 params: bits={bits}, group_size={group_size}"
         super().__init__(bits=bits, group_size=group_size, is_quanted=is_quanted)
-        self._scale_suffix = kwargs.get("scale_suffix", self.DEFAULT_SCALE_SUFFIX)
-        hybrid_attn_quant_method = kwargs.get("hybrid_attn_quant_method", None)
+        self._scale_suffix = _dict_opt(kwargs, "scale_suffix", self.DEFAULT_SCALE_SUFFIX)
+        hybrid_attn_quant_method = _dict_opt(kwargs, "hybrid_attn_quant_method")
         if hybrid_attn_quant_method is not None:
             method_norm = str(hybrid_attn_quant_method).upper()
             if method_norm not in self.SUPPORTED_HYBRID_ATTN_METHODS:
@@ -1019,9 +1030,9 @@ class W4a8Mxfp4QuantConfig(QuantizationConfig):
             self.hybrid_attn_quant_method = method_norm
         else:
             self.hybrid_attn_quant_method = None
-        exclude_modules = set(kwargs.get("exclude_modules") or [])
-        exclude_modules.update(kwargs.get("ignore") or [])
-        exclude_modules.update(kwargs.get("exclude") or [])
+        exclude_modules = set(_dict_opt(kwargs, "exclude_modules") or ())
+        exclude_modules.update(_dict_opt(kwargs, "ignore") or ())
+        exclude_modules.update(_dict_opt(kwargs, "exclude") or ())
         self.exclude_modules = exclude_modules
 
     @classmethod

@@ -66,7 +66,7 @@ def fast_launch_triton_kernel(
     args_tuple: tuple, num_warps: int | None = None, num_stages: int | None = None, maxnreg: int | None = None,
 ) -> None:
     """Launch a Triton kernel via cached C-launcher, compiling once on cache miss."""
-    entry = _FAST_KERNEL_CACHE.get(cache_key)
+    entry = _FAST_KERNEL_CACHE[cache_key] if cache_key in _FAST_KERNEL_CACHE else None
     if entry is not None and not _IS_HIP:
         rk = triton.knobs.runtime
         if not (rk.interpret or rk.debug):
@@ -111,7 +111,9 @@ def fast_launch_triton_kernel(
 def _get_static_b1_chunk_indices(total: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     key = (dev_idx, dtype)
-    table = _B1_CHUNK_INDICES_CACHE.get(key)
+    table = (
+        _B1_CHUNK_INDICES_CACHE[key] if key in _B1_CHUNK_INDICES_CACHE else None
+    )
     if table is None:
         with torch.inference_mode(False):
             table = torch.zeros((_MAX_STATIC_B1_CHUNKS, 2), dtype=dtype, device=device)

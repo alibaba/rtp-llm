@@ -77,10 +77,10 @@ class CpMtpHiddenHandoffTest(unittest.TestCase):
             cls_node = next(
                 node
                 for node in tree.body
-                if isinstance(node, ast.ClassDef) and node.name == class_name
+                if type(node) is ast.ClassDef and node.name == class_name
             )
             bases = [
-                base.id if isinstance(base, ast.Name) else ast.unparse(base)
+                base.id if type(base) is ast.Name else ast.unparse(base)
                 for base in cls_node.bases
             ]
             self.assertIn(base_name, bases, f"{class_name} missing {base_name}")
@@ -88,7 +88,7 @@ class CpMtpHiddenHandoffTest(unittest.TestCase):
             forward_node = next(
                 node
                 for node in cls_node.body
-                if isinstance(node, ast.FunctionDef) and node.name == "forward"
+                if type(node) is ast.FunctionDef and node.name == "forward"
             )
             self.assertIn("capture_cp_mtp_hidden", ast.unparse(forward_node))
 

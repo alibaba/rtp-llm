@@ -65,11 +65,11 @@ def _try_fast_decode_png_rgb(image_data: Any) -> Optional[torch.Tensor]:
     decode_png, mode = _get_tv_decode_png()
     if decode_png is None or mode is None:
         return None
-    own_mv = isinstance(image_data, (io.BytesIO, bytes, bytearray))
-    if isinstance(image_data, io.BytesIO):
+    own_mv = type(image_data) in (io.BytesIO, bytes, bytearray)
+    if type(image_data) is io.BytesIO:
         mv = image_data.getbuffer()
-    elif isinstance(image_data, (memoryview, bytes, bytearray)):
-        mv = image_data if isinstance(image_data, memoryview) else memoryview(image_data)
+    elif type(image_data) in (memoryview, bytes, bytearray):
+        mv = image_data if type(image_data) is memoryview else memoryview(image_data)
     else:
         return None
     try:
@@ -122,7 +122,7 @@ def _preprocess_single_image(mm_input: MultimodalInput, vit_config: VitConfig, p
                 logging.info("Qwen3.5 ViT fast PNG decode active (torchvision.io.decode_png -> RGB uint8)")
             raw_is_chw, (orig_h, orig_w) = True, (int(raw_rgb.shape[1]), int(raw_rgb.shape[2]))
         else:
-            if isinstance(image_data, io.BytesIO):
+            if type(image_data) is io.BytesIO:
                 image_data.seek(0)
             image = Image.open(image_data)
             if image.mode != "RGB":
@@ -142,8 +142,16 @@ def _preprocess_single_image(mm_input: MultimodalInput, vit_config: VitConfig, p
             sz = {}
         rh, rw = smart_resize(
             orig_h, orig_w, factor=factor,
-            min_pixels=int(sz.get("shortest_edge", 65536)) if cfg.min_pixels == -1 else cfg.min_pixels,
-            max_pixels=int(sz.get("longest_edge", 16777216)) if cfg.max_pixels == -1 else cfg.max_pixels,
+            min_pixels=(
+                int(sz["shortest_edge"] if "shortest_edge" in sz else 65536)
+                if cfg.min_pixels == -1
+                else cfg.min_pixels
+            ),
+            max_pixels=(
+                int(sz["longest_edge"] if "longest_edge" in sz else 16777216)
+                if cfg.max_pixels == -1
+                else cfg.max_pixels
+            ),
         )
     record_vit_preprocess_value(GaugeMetrics.VIT_RESIZED_PIXEL_COUNT_METRIC, rw * rh, tags)
     with vit_preprocess_timer(GaugeMetrics.VIT_IMAGE_PROCESSOR_RT_US_METRIC, tags):
@@ -245,15 +253,15 @@ class Qwen3_5MoeImageEmbedding(Qwen3_VLImageEmbedding):
         return rescale, self._gpu_norm_cache[1], self._gpu_norm_cache[2]
 
     def _gpu_preprocess_images_with_grids(self, data_list: List[Any]) -> tuple[List[tuple[torch.Tensor, torch.Tensor]], Optional[List[List[int]]]]:
-        if any(isinstance(d, (tuple, list)) and len(d) == 2 and d[0] == "__raw_rgb_uint8_batch__" for d in data_list):
-            data_list = [x for d in data_list for x in (d[1] if isinstance(d, (tuple, list)) and len(d) == 2 and d[0] == "__raw_rgb_uint8_batch__" else (d,))]
+        if any(type(d) in (tuple, list) and len(d) == 2 and d[0] == "__raw_rgb_uint8_batch__" for d in data_list):
+            data_list = [x for d in data_list for x in (d[1] if type(d) in (tuple, list) and len(d) == 2 and d[0] == "__raw_rgb_uint8_batch__" else (d,))]
         device, dtype = self._device, self._data_type
         p, m, tp = int(self.visual.patch_size), int(self.visual.spatial_merge_size), int(self.visual.config.temporal_patch_size)
         resolved: List[Any] = [None] * len(data_list)
         grid_rows: List[Optional[List[List[int]]]] = [None] * len(data_list)
         all_known, raw_groups = True, {}
         for idx, d in enumerate(data_list):
-            if isinstance(d, (tuple, list)) and len(d) == 4 and d[0] in ("__raw_rgb_uint8__", "__raw_rgb_chw_uint8__"):
+            if type(d) in (tuple, list) and len(d) == 4 and d[0] in ("__raw_rgb_uint8__", "__raw_rgb_chw_uint8__"):
                 tag, raw_rgb, rh, rw = d
                 is_chw = tag == "__raw_rgb_chw_uint8__"
                 oh, ow = int(raw_rgb.shape[1 if is_chw else 0]), int(raw_rgb.shape[2 if is_chw else 1])
@@ -313,7 +321,7 @@ class Qwen3_5MoeImageEmbedding(Qwen3_VLImageEmbedding):
         return self._batched_vision_embedding(data_list, **kwargs) if all(m == MMUrlType.IMAGE for m in mm_types) else super().batched_embedding(data_list, mm_types, **kwargs)
 
     def _batched_vision_embedding(self, data_list, **kwargs):
-        gsizes = [len(d[1]) if isinstance(d, (tuple, list)) and len(d) == 2 and d[0] == "__raw_rgb_uint8_batch__" else 1 for d in data_list]
+        gsizes = [len(d[1]) if type(d) in (tuple, list) and len(d) == 2 and d[0] == "__raw_rgb_uint8_batch__" else 1 for d in data_list]
         prepared, thw_rows = self._gpu_preprocess_images_with_grids(data_list)
         pvs, gts = [pv for pv, _ in prepared], [gt for _, gt in prepared]
         pv = pvs[0] if len(pvs) == 1 else torch.concat(pvs, dim=0)
@@ -356,7 +364,7 @@ class Qwen3_5MoeMixin(Qwen3_VLMixin):
             self.mm_part.visual._apply_vit_runtime_opts()
 
     def _prepare_vit_weights(self, database: CkptDatabase) -> None:
-        if isinstance(self.mm_related_params.vit_weights, Qwen3_5MoeVitWeight):
+        if Qwen3_5MoeVitWeight in type(self.mm_related_params.vit_weights).__mro__:
             self.mm_related_params.vit_weights.detect_ckpt_prefix(database.get_pretrain_tensor_names())
 
     @classmethod

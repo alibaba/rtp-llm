@@ -98,8 +98,7 @@ __global__ void __launch_bounds__(256, SPLIT_V)
         }
     }
 
-    if (warp_id < actual_T) {
-        const int32_t step = warp_id;
+    for (int32_t step = warp_id; step < actual_T; step += kSplitWarps) {
         float         kv[4];
         loadVec4Float(k + static_cast<int64_t>(b) * p.stride_kb + static_cast<int64_t>(step) * p.stride_kt
                           + static_cast<int64_t>(i_h) * p.stride_kh + k_start,

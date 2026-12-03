@@ -581,10 +581,12 @@ def _register_process_groups_to_cpp():
         if pg_world is not None:
             mode_to_group[_CPP_PARALLEL_MODE_DP] = pg_world
 
-    dp_cpu_group = (
-        _group_map.get(Group.DP.name + str(my_coord.pp * _parallelism_config.tp_size + my_coord.tp) + "_gloo")
-        if (_parallelism_config is not None and _parallelism_config.dp_size > 1 and my_coord is not None) else None
+    dp_gloo_key = (
+        Group.DP.name + str(my_coord.pp * _parallelism_config.tp_size + my_coord.tp) + "_gloo"
+        if (_parallelism_config is not None and _parallelism_config.dp_size > 1 and my_coord is not None)
+        else ""
     )
+    dp_cpu_group = _group_map[dp_gloo_key] if (dp_gloo_key and dp_gloo_key in _group_map) else None
 
     p2p_groups: Dict[str, torch.distributed.ProcessGroup] = {}
     if _parallelism_config is not None and _parallelism_config.pp_size > 1:
@@ -656,7 +658,8 @@ def _register_process_groups_to_cpp():
             target = dest if dest is not None else tensor
             if dest is not None:
                 target.copy_(tensor)
-            torch.distributed.all_reduce(target, op=_REDUCE_OPS.get(op, torch.distributed.ReduceOp.SUM), group=dp_cpu_group)
+            reduce_op = _REDUCE_OPS[op] if op in _REDUCE_OPS else torch.distributed.ReduceOp.SUM
+            torch.distributed.all_reduce(target, op=reduce_op, group=dp_cpu_group)
             return target
         pg = mode_to_group.get(mode)
         if pg is None or pg.size() < 2:

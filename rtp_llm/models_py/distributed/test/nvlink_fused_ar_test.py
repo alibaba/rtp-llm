@@ -106,6 +106,20 @@ class NvlinkFusedArUnitTest(unittest.TestCase):
         fake_ops.nvlink_ar_destroy.assert_called_once()
         with mock.patch.object(nvlink_fused_ar, "_is_sm90_plus_device", return_value=False):
             self.assertFalse(nvlink_fused_ar.init_nvlink_fused_ar(object(), torch.device("cpu"), 0, 4, force=False))
+        fake_fail_ops = mock.MagicMock()
+        fake_fail_ops.nvlink_ar_create_handle.side_effect = RuntimeError("ipc unavailable")
+        with (
+            mock.patch.object(nvlink_fused_ar.torch.cuda, "is_available", return_value=True),
+            mock.patch.object(nvlink_fused_ar.torch.cuda, "current_device", return_value=0),
+            mock.patch.object(nvlink_fused_ar.dist, "is_initialized", return_value=True),
+            mock.patch.object(nvlink_fused_ar, "_is_sm90_plus_device", return_value=True),
+            mock.patch.object(nvlink_fused_ar, "_get_compute_ops", return_value=fake_fail_ops),
+            mock.patch.object(nvlink_fused_ar.dist, "all_gather_into_tensor") as mock_gather,
+            mock.patch.object(nvlink_fused_ar.dist, "all_reduce"),
+        ):
+            self.assertFalse(nvlink_fused_ar.init_nvlink_fused_ar(object(), torch.device("cpu"), 0, 4, force=True))
+            mock_gather.assert_not_called()
+        fake_fail_ops.nvlink_ar_destroy.assert_called_once()
         self.assertFalse(nvlink_fused_ar.init_nvlink_fused_ar(object(), torch.device("cpu"), 0, 3, force=True))
         self.assertFalse(nvlink_fused_ar.init_nvlink_fused_ar(None, torch.device("cpu"), 0, 4, force=True))
 

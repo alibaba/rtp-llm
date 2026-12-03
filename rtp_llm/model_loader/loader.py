@@ -154,10 +154,11 @@ class ModelLoader:
                 )
             for name, tensor in self._global_weight_aliases.items():
                 descriptor = descriptors[name]
+                res_devs = descriptor.resident_output_devices
                 expected_device = torch.device(
-                    descriptor.resident_output_devices.get(
-                        name, descriptor.resident_device or device
-                    )
+                    res_devs[name]
+                    if name in res_devs
+                    else (descriptor.resident_device or device)
                 )
                 if tensor.device != expected_device:
                     raise ValueError(
@@ -983,6 +984,8 @@ class ModelLoader:
             weight.set_global_weight(W.lm_head, lm_head_w)
             return
         model_config = self.model_config or self._weights_info.model_config
+        model_type = str(model_config.model_type or "").strip().lower()
+        is_dsv4 = model_type.startswith("deepseek_v4") or model_type.startswith("dsv4")
         is_mtp = bool(model_config.is_mtp)
         enable_fp32_lm_head = bool(model_config.enable_fp32_lm_head)
         want_target = (
@@ -995,6 +998,14 @@ class ModelLoader:
             and bool(model_config.quantize_draft_lm_head)
             and not enable_fp32_lm_head
         )
+        if is_dsv4 and (want_target or want_draft):
+            logging.warning(
+                "skipping lm_head quantization for %s: V4Transformer requires FP32/BF16 lm_head "
+                "(disable --quantize_lm_head_fp8 / quantize_draft_lm_head)",
+                model_config.model_type,
+            )
+            weight.set_global_weight(W.lm_head, lm_head_w)
+            return
         role_type = self._weights_info.role_type
         if (want_target or want_draft) and not self._is_prefill_role(role_type):
             from rtp_llm.models_py.modules.factory.linear.lm_head_quant import (

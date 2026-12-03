@@ -30,6 +30,9 @@ class GenerationPrefillRopeCacheTest(unittest.TestCase):
         return SimpleNamespace(
             is_prefill=True,
             is_cuda_graph=graph,
+            is_target_verify=False,
+            is_draft_extend=False,
+            prefix_lengths_device=None,
             context_parallel_info=None,
             kv_cache_kernel_block_id_device=None,
             combo_position_ids=None,
@@ -126,6 +129,7 @@ class GenerationPrefillRopeCacheTest(unittest.TestCase):
             is_prefill=True,
             is_cuda_graph=graph,
             is_target_verify=is_target_verify,
+            is_draft_extend=False,
             context_parallel_info=None,
             kv_cache_kernel_block_id_device=None,
             combo_position_ids=None,

@@ -75,7 +75,11 @@ class Embedding(nn.Module):
     @classmethod
     def _evict_replicated_weight(cls, obj_id: int, token: object) -> None:
         with cls._CACHE_LOCK:
-            entry = cls._REPLICATED_WEIGHT_CACHE.get(obj_id)
+            entry = (
+                cls._REPLICATED_WEIGHT_CACHE[obj_id]
+                if obj_id in cls._REPLICATED_WEIGHT_CACHE
+                else None
+            )
             if entry is not None and entry[3] is token:
                 cls._REPLICATED_WEIGHT_CACHE.pop(obj_id, None)
 
@@ -86,7 +90,11 @@ class Embedding(nn.Module):
         meta_key = (tuple(orig_w.shape), orig_w.dtype, int(self.tp_size), int(orig_w.device.index or 0))
         cache_id, full_w = id(orig_w), None
         with self._CACHE_LOCK:
-            entry = self._REPLICATED_WEIGHT_CACHE.get(cache_id)
+            entry = (
+                self._REPLICATED_WEIGHT_CACHE[cache_id]
+                if cache_id in self._REPLICATED_WEIGHT_CACHE
+                else None
+            )
             if entry is not None and entry[0]() is orig_w and entry[1] == meta_key:
                 full_w = entry[2]
         if full_w is None:
@@ -102,6 +110,7 @@ class Embedding(nn.Module):
             weakref.finalize(orig_w, Embedding._evict_replicated_weight, cache_id, token)
             with self._CACHE_LOCK:
                 self._REPLICATED_WEIGHT_CACHE[cache_id] = (weakref.ref(orig_w), meta_key, full_w, token)
+        orig_w._rtp_requires_restart_for_update = True
         self.weight = nn.Parameter(full_w, requires_grad=False) if type(orig_w) is nn.Parameter else full_w
         self._replicated = True
 

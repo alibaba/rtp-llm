@@ -71,7 +71,12 @@ def _inspect_uniform_q_len(input_lengths: torch.Tensor) -> tuple[int, bool]:
     key, ver = id(input_lengths), input_lengths._version
     if not is_inf:
         with _g_support_cache_lock:
-            if (e := _g_input_lengths_support_cache.get(key)) is not None and e[0]() is input_lengths and e[1] == ver:
+            e = (
+                _g_input_lengths_support_cache[key]
+                if key in _g_input_lengths_support_cache
+                else None
+            )
+            if e is not None and e[0]() is input_lengths and e[1] == ver:
                 return e[2], e[3]
     if input_lengths.numel() == 1:
         q0, is_uniform = int(input_lengths.item()), True
@@ -81,7 +86,12 @@ def _inspect_uniform_q_len(input_lengths: torch.Tensor) -> tuple[int, bool]:
     if not is_inf:
         def _evict(ref, k=key):
             with _g_support_cache_lock:
-                if (cur := _g_input_lengths_support_cache.get(k)) is not None and cur[0] is ref:
+                cur = (
+                    _g_input_lengths_support_cache[k]
+                    if k in _g_input_lengths_support_cache
+                    else None
+                )
+                if cur is not None and cur[0] is ref:
                     _g_input_lengths_support_cache.pop(k, None)
         ref = weakref.ref(input_lengths, _evict)
         with _g_support_cache_lock:
@@ -122,7 +132,12 @@ def get_trt_workspace_buffer(device: str = "cuda") -> torch.Tensor:
     td = torch.device(device)
     dev_idx = td.index if td.index is not None else torch.cuda.current_device()
     with _g_trt_pool_lock:
-        if (buf := _g_trt_workspace_by_device.get(dev_idx)) is None:
+        buf = (
+            _g_trt_workspace_by_device[dev_idx]
+            if dev_idx in _g_trt_workspace_by_device
+            else None
+        )
+        if buf is None:
             buf = torch.zeros(DEFAULT_TRT_WORKSPACE_SIZE_MB * 1024 * 1024, dtype=torch.uint8, device=torch.device("cuda", dev_idx))
             _g_trt_workspace_by_device[dev_idx] = buf
         return buf

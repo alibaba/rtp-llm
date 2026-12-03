@@ -582,6 +582,8 @@ def make_minimal_configs(
         enable_fp32_lm_head=enable_fp32_lm_head,
         output_vocab_ids=list(output_vocab_ids),
         has_lm_head_bias=has_lm_head_bias,
+        lm_head_replicated=False,
+        embedding_replicated=False,
         vocab_size=5,
     )
     parallelism_config = SimpleNamespace(
@@ -844,10 +846,11 @@ class FinalizeOutputVocabConfigTest(unittest.TestCase):
         def get_real_tokenizer(self):
             return FinalizeOutputVocabConfigTest._FakeRealTokenizer()
 
-    def _make_fake(self, tp, dp, ep, pruning=True, has_lm_head=True):
+    def _make_fake(self, tp, dp, ep, pruning=True, has_lm_head=True, lm_head_replicated=False):
         model_config = SimpleNamespace(
             enable_output_vocab_pruning=pruning,
             has_lm_head=has_lm_head,
+            lm_head_replicated=lm_head_replicated,
             vocab_size=100,
             input_vocab_size=0,
             ckpt_path="",
@@ -905,6 +908,15 @@ class FinalizeOutputVocabConfigTest(unittest.TestCase):
         fake = self._make_fake(tp=1, dp=1, ep=1, has_lm_head=False)
         with self.assertRaisesRegex(ValueError, "requires a model LM head"):
             BaseModel._finalize_output_vocab_config(fake)
+
+    def test_replicated_lm_head_uses_effective_tp1_padding(self):
+        fake_tp_only = self._make_fake(tp=2, dp=1, ep=1, lm_head_replicated=True)
+        self._finalize_with_manifest(fake_tp_only, [1, 3, 5])
+        self.assertEqual(fake_tp_only.model_config.output_vocab_padded_size, 4)
+
+        fake_dp = self._make_fake(tp=2, dp=2, ep=1, lm_head_replicated=True)
+        self._finalize_with_manifest(fake_dp, [1, 3, 5])
+        self.assertEqual(fake_dp.model_config.output_vocab_padded_size, 8)
 
 
 class MegaMoeCompositeDelegationTest(unittest.TestCase):

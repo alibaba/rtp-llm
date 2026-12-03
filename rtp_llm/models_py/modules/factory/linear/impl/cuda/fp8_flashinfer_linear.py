@@ -39,7 +39,11 @@ _FP8_DUMMY_WORKSPACE_BY_DEVICE: dict[int, torch.Tensor] = {}
 
 def _get_dummy_workspace(device: torch.device) -> torch.Tensor:
     dev_idx = 0 if device.index is None else int(device.index)
-    ws = _FP8_DUMMY_WORKSPACE_BY_DEVICE.get(dev_idx)
+    ws = (
+        _FP8_DUMMY_WORKSPACE_BY_DEVICE[dev_idx]
+        if dev_idx in _FP8_DUMMY_WORKSPACE_BY_DEVICE
+        else None
+    )
     if ws is None:
         ws = torch.empty(256, dtype=torch.uint8, device=device)
         _FP8_DUMMY_WORKSPACE_BY_DEVICE[dev_idx] = ws

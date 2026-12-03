@@ -20,6 +20,7 @@ class DenseMLPParallelismTest(unittest.TestCase):
         mlp._fuse_silu_quant = True
         mlp.down_proj = nn.Identity()
         mlp.down_proj.scale_ue8m0 = True
+        mlp.down_proj.supports_fused_silu_quant = False
         output = torch.ones(1, 2)
         mlp.down_proj.forward = Mock(return_value=output)
         quant = torch.zeros(1, 2).to(torch.float8_e4m3fn)
@@ -96,7 +97,9 @@ class DenseMLPParallelismTest(unittest.TestCase):
         mlp.activation_type = activation
         mlp.is_gated = activation == ActivationType.Swiglu
         mlp.up_proj = GeluProjection()
-        mlp.down_proj = nn.Identity()
+        down = nn.Identity()
+        down.supports_fused_silu_quant = False
+        mlp.down_proj = down
         mlp.act_fn = nn.SiLU()
         mlp._fuse_kernels_enabled = True
         mlp._fuse_silu_quant = False

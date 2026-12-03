@@ -47,6 +47,11 @@ def _is_prefill_role(role_type: Any) -> bool:
     return str(role_type).upper().rsplit(".", 1)[-1] == "PREFILL"
 
 
+def _is_dsv4_family(model_type: Any) -> bool:
+    mt = str(model_type or "").strip().lower()
+    return mt.startswith("deepseek_v4") or mt.startswith("dsv4")
+
+
 def _is_target_quant_eligible_for_draft_lm_head(model_config: ModelConfig) -> bool:
     quant_algo = model_config.quant_algo
     if quant_algo is None:
@@ -486,6 +491,12 @@ class ModelFactory:
         if eplb_config is not None:
             model_config.eplb_config = eplb_config
 
+        if _is_dsv4_family(model_config.model_type) and model_config.quantize_lm_head_fp8:
+            raise ValueError(
+                "--quantize_lm_head_fp8 is not supported for deepseek_v4/deepseek_v41 "
+                "models (V4Transformer requires FP32/BF16 lm_head); disable --quantize_lm_head_fp8"
+            )
+
         logging.info("model_config: %s", model_config.to_string())
 
         return model_config
@@ -629,6 +640,8 @@ class ModelFactory:
         enable_fp32_lm_head = propose_model_config.enable_fp32_lm_head
         propose_model_config.quantize_draft_lm_head = (
             sp_config.type not in (SpeculativeType.DSPARK, SpeculativeType.DFLASH)
+            and not _is_dsv4_family(model_config.model_type)
+            and not _is_dsv4_family(propose_model_config.model_type)
             and _is_target_quant_eligible_for_draft_lm_head(model_config)
             and not enable_fp32_lm_head
         )
@@ -667,12 +680,20 @@ class ModelFactory:
                 try:
                     with open(cfg_file, "r", encoding="utf-8") as f:
                         raw_cfg = json.load(f)
-                    qcfg = raw_cfg.get("quantization_config")
+                    qcfg = raw_cfg["quantization_config"] if "quantization_config" in raw_cfg else None
                     if qcfg is not None:
-                        pats = (qcfg.get("ignore") or qcfg.get("modules_to_not_convert") or []) if isinstance(qcfg, dict) else []
-                        if not (isinstance(pats, list) and any(str(p).strip().lower() in ("mtp", "mtp.*", "mtp*", "*mtp*", "model.mtp", "model.mtp.*") for p in pats)):
+                        if type(qcfg) is dict:
+                            if "ignore" in qcfg and qcfg["ignore"]:
+                                pats = qcfg["ignore"]
+                            elif "modules_to_not_convert" in qcfg and qcfg["modules_to_not_convert"]:
+                                pats = qcfg["modules_to_not_convert"]
+                            else:
+                                pats = []
+                        else:
+                            pats = []
+                        if not (type(pats) is list and any(str(p).strip().lower() in ("mtp", "mtp.*", "mtp*", "*mtp*", "model.mtp", "model.mtp.*") for p in pats)):
                             return False
-                    raw_dt = str(raw_cfg.get("torch_dtype") or "").strip().lower()
+                    raw_dt = str(raw_cfg["torch_dtype"] if "torch_dtype" in raw_cfg else "").strip().lower()
                     if (model_args.act_type or "").strip().lower() in ("", "auto") and raw_dt not in ("", "bfloat16", "bf16"):
                         return False
                 except (OSError, ValueError):

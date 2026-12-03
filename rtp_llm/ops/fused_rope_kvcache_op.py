@@ -105,7 +105,11 @@ def _get_fp8_kv_scale(
     device = kv_cache_base.device
     key = (device.type, device.index)
     with _g_dummy_fp8_kv_scale_lock:
-        buf = _g_dummy_fp8_kv_scale.get(key)
+        buf = (
+            _g_dummy_fp8_kv_scale[key]
+            if key in _g_dummy_fp8_kv_scale
+            else None
+        )
         if buf is None or buf.numel() < needed:
             if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
                 raise RuntimeError(
@@ -201,27 +205,9 @@ class FusedRopeKVCachePrefillOpBase:
             else None
         )
         padding_offset = attn_inputs.padding_offset
-        is_target_verify = attn_inputs.is_target_verify
-        is_uniform_draft_extend = False
-        if (
-            not is_target_verify
-            and attn_inputs.is_draft_extend
-            and attn_inputs.is_cuda_graph
-            and padding_offset is not None
-            and not padding_offset.is_cuda
-        ):
-            in_lens = attn_inputs.input_lengths
-            if in_lens is not None and in_lens.numel() > 0:
-                pos_lens = in_lens[in_lens > 0]
-                if (
-                    pos_lens.numel() > 0
-                    and int(pos_lens.min().item()) == int(in_lens.max().item())
-                    and bool(torch.all(padding_offset == 0).item())
-                ):
-                    is_uniform_draft_extend = True
         if (
             attn_inputs.is_cuda_graph
-            and (is_target_verify or is_uniform_draft_extend)
+            and attn_inputs.is_target_verify
             and padding_offset is not None
             and not padding_offset.is_cuda
             and cuda_device is not None

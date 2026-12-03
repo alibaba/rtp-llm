@@ -277,7 +277,9 @@ class FlashInferAllReduce:
     @staticmethod
     def _tensor_nbytes(t: torch.Tensor) -> int: return t.numel() * t.element_size()
 
-    def _within_p2p_max_bytes(self, t: torch.Tensor) -> bool: return (mb := _P2P_MAX_BYTES.get(self.world_size, 0)) is None or self._tensor_nbytes(t) <= mb
+    def _within_p2p_max_bytes(self, t: torch.Tensor) -> bool:
+        mb = _P2P_MAX_BYTES[self.world_size] if self.world_size in _P2P_MAX_BYTES else 0
+        return mb is None or self._tensor_nbytes(t) <= mb
     def _should_use_p2p(self, t: torch.Tensor) -> bool: return self._p2p_workspace is not None and self._is_aligned_ptr(t) and self._within_p2p_max_bytes(t)
 
     def should_use(self, t: torch.Tensor) -> bool:

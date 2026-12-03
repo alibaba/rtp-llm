@@ -23,7 +23,7 @@ def _get_cuda_arch_and_sms(device: torch.device, dev_idx: Optional[int] = None) 
         return (0, 0)
     if dev_idx is None:
         dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    cached = _DEVICE_ARCH_CACHE.get(dev_idx)
+    cached = _DEVICE_ARCH_CACHE[dev_idx] if dev_idx in _DEVICE_ARCH_CACHE else None
     if cached is None:
         props = torch.cuda.get_device_properties(dev_idx)
         cached = _DEVICE_ARCH_CACHE[dev_idx] = (props.major, props.multi_processor_count)
@@ -206,10 +206,12 @@ def _fused_recurrent_step(
 
 
 _FUSED_RECURRENT_HEURISTICS = {
-    "USE_INITIAL_STATE": lambda args: args.get("h0") is not None,
-    "IS_VARLEN": lambda args: args.get("cu_seqlens") is not None,
-    "IS_CONTINUOUS_BATCHING": lambda args: args.get("block_map") is not None,
-    "FUSED_GATING": lambda args: args.get("A_log") is not None,
+    "USE_INITIAL_STATE": lambda args: ("h0" in args and args["h0"] is not None),
+    "IS_VARLEN": lambda args: ("cu_seqlens" in args and args["cu_seqlens"] is not None),
+    "IS_CONTINUOUS_BATCHING": lambda args: (
+        "block_map" in args and args["block_map"] is not None
+    ),
+    "FUSED_GATING": lambda args: ("A_log" in args and args["A_log"] is not None),
 }
 
 

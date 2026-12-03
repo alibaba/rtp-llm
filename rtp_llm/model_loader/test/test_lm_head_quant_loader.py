@@ -65,6 +65,9 @@ class LmHeadQuantLoaderTest(unittest.TestCase):
             self.assertTrue(ModelFactory.create_propose_model_config(ec, base, ma).quantize_draft_lm_head)
             ma.enable_fp32_lm_head, propose.quantize_draft_lm_head = True, False
             self.assertFalse(ModelFactory.create_propose_model_config(ec, base, ma).quantize_draft_lm_head)
+            ma.enable_fp32_lm_head = False
+            base.model_type, propose.model_type = "deepseek_v4", "deepseek_v4_mtp"
+            self.assertFalse(ModelFactory.create_propose_model_config(ec, base, ma).quantize_draft_lm_head)
 
         cuda_lm = MagicMock(spec=torch.Tensor, is_cuda=True, dtype=torch.bfloat16, shape=(16, 16))
         cuda_lm.dim.return_value = 2
@@ -78,6 +81,16 @@ class LmHeadQuantLoaderTest(unittest.TestCase):
             loader._maybe_quantize_lm_head(w, cuda_lm)
             mq.assert_called_once_with(cuda_lm, prefer_w4a8_mxfp4=False, allow_fp8=True)
             self.assertTrue(w.get_global_weight(W.lm_head)._rtp_requires_restart_for_update)
+
+        mc_v4 = ModelConfig()
+        mc_v4.model_type, mc_v4.is_mtp, mc_v4.enable_fp32_lm_head, mc_v4.quantize_lm_head_fp8 = "deepseek_v4", False, False, True
+        loader_v4, w_v4 = _FakeModelLoader(mc_v4, role_type=RoleType.PDFUSION), ModelWeights(num_layers=0, device="cpu", dtype=torch.bfloat16)
+        with patch("rtp_llm.model_loader.loader.is_cuda", return_value=True), patch(
+            "rtp_llm.models_py.modules.factory.linear.lm_head_quant.maybe_quantize_lm_head"
+        ) as mq_v4:
+            loader_v4._maybe_quantize_lm_head(w_v4, cuda_lm)
+            mq_v4.assert_not_called()
+            self.assertIs(w_v4.get_global_weight(W.lm_head), cuda_lm)
 
         loader_pre, w_pre = _FakeModelLoader(mc, role_type=RoleType.PREFILL), ModelWeights(num_layers=0, device="cpu", dtype=torch.bfloat16)
         with patch("rtp_llm.model_loader.loader.is_cuda", return_value=True), patch(

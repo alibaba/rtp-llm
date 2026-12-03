@@ -46,7 +46,9 @@ def _resolve_tp_group():
 
 def _resolve_tp_group_info() -> Tuple[Any, int, int]:
     tg = _resolve_tp_group()
-    if (c := _TP_GROUP_INFO_CACHE.get(gid := id(tg))) is not None and c[0]() is tg: return tg, c[1], c[2]
+    gid = id(tg)
+    c = _TP_GROUP_INFO_CACHE[gid] if gid in _TP_GROUP_INFO_CACHE else None
+    if c is not None and c[0]() is tg: return tg, c[1], c[2]
     sz, rk = dist.get_world_size(tg), dist.get_group_rank(tg, dist.get_rank())
     try: _TP_GROUP_INFO_CACHE[gid] = (weakref.ref(tg), sz, rk)
     except TypeError: pass
@@ -66,26 +68,40 @@ def try_nvlink_argmax_allgather(packed_local: torch.Tensor, packed_gathered: Opt
     if (bs := int(packed_local.size(1))) <= 0 or bs > NVLINK_MAX_ARGMAX_BS or (ops := _get_compute_ops()) is None: return None
     return ops.nvlink_argmax_allgather(packed_local, packed_gathered)
 
+def _agree_all_reduce_bool(local_ok: bool, device: torch.device, process_group: torch.distributed.ProcessGroup, tp_rank: int, tp_size: int, stage: str) -> bool:
+    try:
+        flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device=device)
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=process_group)
+        return int(flag.item()) == 1
+    except Exception as exc:
+        logging.warning("[rank tp=%d/%d] init_nvlink_fused_ar %s consensus failed: %s", tp_rank, tp_size, stage, exc)
+        return False
+
 def init_nvlink_fused_ar(process_group: Optional[torch.distributed.ProcessGroup], device: torch.device, tp_rank: int, tp_size: int, force: bool = False) -> bool:
     if (not force and not _is_sm90_plus_device(device)) or tp_size not in (2, 4, 8) or not torch.cuda.is_available() or torch.version.hip is not None or process_group is None or not dist.is_initialized() or (ops := _get_compute_ops()) is None:
         return False
+    global _ACTIVE_TP_SIZE
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    local_pkt: Optional[torch.Tensor] = None
+    create_ok = False
     try:
         local_pkt = ops.nvlink_ar_create_handle(int(tp_rank), int(tp_size), int(dev_idx)).to(device=device)
+        create_ok = True
+    except Exception as exc:
+        logging.warning("[rank tp=%d/%d] init_nvlink_fused_ar create_handle failed: %s", tp_rank, tp_size, exc)
+    if not _agree_all_reduce_bool(create_ok, device, process_group, tp_rank, tp_size, "create_handle") or local_pkt is None:
+        _ACTIVE_TP_SIZE = 0
+        try: ops.nvlink_ar_destroy()
+        except Exception: pass
+        return False
+    try:
         all_pkts = torch.empty((tp_size, local_pkt.numel()), dtype=torch.uint8, device=device)
         dist.all_gather_into_tensor(all_pkts, local_pkt, group=process_group)
         local_ok = bool(ops.nvlink_ar_connect_peers(all_pkts.cpu().contiguous().view(-1), int(tp_rank), int(tp_size), int(dev_idx)))
     except Exception as exc:
-        logging.warning("[rank tp=%d/%d] init_nvlink_fused_ar failed: %s", tp_rank, tp_size, exc)
+        logging.warning("[rank tp=%d/%d] init_nvlink_fused_ar connect failed: %s", tp_rank, tp_size, exc)
         local_ok = False
-    try:
-        flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device=device)
-        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=process_group)
-        global_ok = int(flag.item()) == 1
-    except Exception as exc:
-        logging.warning("[rank tp=%d/%d] init_nvlink_fused_ar consensus failed: %s", tp_rank, tp_size, exc)
-        global_ok = False
-    global _ACTIVE_TP_SIZE
+    global_ok = _agree_all_reduce_bool(local_ok, device, process_group, tp_rank, tp_size, "connect_peers")
     if not global_ok:
         _ACTIVE_TP_SIZE = 0
         try: ops.nvlink_ar_destroy()

@@ -266,15 +266,18 @@ def init_all_reduce(group, device, parallelism, options: CollectiveConfig):
         # TRT-LLM one-shot/two-shot NVLink all-reduce for TP2/TP4/TP8. On SM120,
         # keep TP2 IPC automatic; unsupported topologies fall back to NCCL.
         auto_backend = "flashinfer" if _is_flashinfer_auto_device(device) else "sm120_ipc"
-        candidate = replace(
-            options, all_reduce_backend=auto_backend, large_prefill=None
+        resolved_large_prefill = (
+            None if auto_backend == "flashinfer" else options.large_prefill
         )
         try:
+            candidate = replace(
+                options,
+                all_reduce_backend=auto_backend,
+                large_prefill=resolved_large_prefill,
+            )
             candidate.validate_topology(parallelism)
         except ValueError:
             candidate = CollectiveConfig("nccl")
-        else:
-            candidate = replace(candidate, large_prefill=options.large_prefill)
     communicator = None
     canonical_p2p = None
     fallback_reason = None

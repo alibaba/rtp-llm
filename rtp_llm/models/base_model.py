@@ -682,14 +682,19 @@ class BaseModel(object):
         )
         self.model_config.output_vocab_ids = output_vocab_ids
 
-        is_distributed = (
-            self.parallelism_config.tp_size > 1
+        lm_head_tp = (
+            1
+            if self.model_config.lm_head_replicated
+            else self.parallelism_config.tp_size
+        )
+        needs_pad = (
+            lm_head_tp > 1
             or self.parallelism_config.dp_size > 1
             or self.parallelism_config.ep_size > 1
         )
         self.model_config.output_vocab_padded_size = (
-            sp_0_pad8_size(len(output_vocab_ids), self.parallelism_config.tp_size)
-            if is_distributed
+            sp_0_pad8_size(len(output_vocab_ids), lm_head_tp)
+            if needs_pad
             else len(output_vocab_ids)
         )
         logging.info(

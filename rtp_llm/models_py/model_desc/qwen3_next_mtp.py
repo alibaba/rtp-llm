@@ -124,10 +124,10 @@ class Qwen3NextMTPModel(CpMtpHiddenHandoff, GptModelBase):
         if m <= 0 or k % 128 != 0 or k > 8192:
             return None
         if (
-            not isinstance(self.embed_tokens, Embedding)
-            or not isinstance(self.pre_fc_norm_embedding, BaseNorm)
-            or not isinstance(self.pre_fc_norm_hidden, BaseNorm)
-            or not isinstance(self.fc, LinearBase)
+            Embedding not in type(self.embed_tokens).__mro__
+            or BaseNorm not in type(self.pre_fc_norm_embedding).__mro__
+            or BaseNorm not in type(self.pre_fc_norm_hidden).__mro__
+            or LinearBase not in type(self.fc).__mro__
         ):
             return None
         if (

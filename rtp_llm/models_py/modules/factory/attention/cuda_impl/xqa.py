@@ -38,7 +38,8 @@ def _resolve_cuda_device_index(device: str | torch.device = "cuda") -> int:
 def _get_shared_xqa_buffer(cache: dict[int, torch.Tensor], size_bytes: int, device: str | torch.device = "cuda") -> torch.Tensor:
     dev_idx = _resolve_cuda_device_index(device)
     with _g_xqa_pool_lock:
-        if (buf := cache.get(dev_idx)) is None:
+        buf = cache[dev_idx] if dev_idx in cache else None
+        if buf is None:
             buf = torch.zeros(size_bytes, dtype=torch.uint8, device=torch.device("cuda", dev_idx))
             cache[dev_idx] = buf
         return buf

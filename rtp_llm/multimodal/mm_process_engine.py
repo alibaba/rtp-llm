@@ -149,7 +149,7 @@ def _feature_hashes_from_result(result: Any) -> List[torch.Tensor]:
     else:
         hashes = [get_multimodal_feature_hash(e) for e in embeddings]
     extra = maybe_tensor_to_list(result[2], ndim_threshold=1) if len(result) > 2 else []
-    if extra and len(extra) == len(embeddings) and all(isinstance(ids, torch.Tensor) and ids.dtype == torch.int32 and ids.ndim == 1 and ids.numel() == emb.shape[0] for ids, emb in zip(extra, embeddings)):
+    if extra and len(extra) == len(embeddings) and all(torch.Tensor in type(ids).__mro__ and ids.dtype == torch.int32 and ids.ndim == 1 and ids.numel() == emb.shape[0] for ids, emb in zip(extra, embeddings)):
         import hashlib
         ident = hashlib.sha256()
         for t in [*extra, *maybe_tensor_to_list(result[1], ndim_threshold=2)]:

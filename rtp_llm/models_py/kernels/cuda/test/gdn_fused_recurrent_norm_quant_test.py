@@ -202,6 +202,37 @@ class GdnFusedRecurrentNormQuantTest(unittest.TestCase):
         finally:
             g.reset()
 
+    def test_split_v_t8_and_t9_parity(self) -> None:
+        dim, sbp, B, H, HV = 128, 64, 1, 2, 12
+        for T in (8, 9):
+            with self.subTest(T=T):
+                torch.manual_seed(900 + T)
+                q = torch.randn(B, T, H, dim, device=self.device, dtype=torch.bfloat16) * 0.25
+                k = torch.randn(B, T, H, dim, device=self.device, dtype=torch.bfloat16) * 0.25
+                v = torch.randn(B, T, HV, dim, dtype=torch.bfloat16, device=self.device) * 0.25
+                z = torch.randn(B * T, HV * dim, device=self.device, dtype=torch.bfloat16) * 0.5
+                a = torch.randn(B, T, HV, device=self.device, dtype=torch.bfloat16) * 0.2
+                b = torch.randn(B, T, HV, device=self.device, dtype=torch.bfloat16) * 0.2
+                a_log = torch.randn(HV, device=self.device, dtype=torch.float32) * 0.3
+                dt_bias = torch.randn(HV, device=self.device, dtype=torch.bfloat16) * 0.2
+                norm_w = torch.randn(dim, device=self.device, dtype=torch.bfloat16) + 1.0
+                ssm_seed = torch.randn(1 + B * (3 + T), HV, dim, dim, device=self.device, dtype=torch.bfloat16) * 0.1
+                ssm_seed[0].zero_()
+                block_map = torch.arange(1, 1 + B * (3 + T), device=self.device, dtype=torch.int32).reshape(B, 3 + T)
+                seq_lens = torch.tensor([10], device=self.device, dtype=torch.int32)
+                ssm_ref, ssm_fused = ssm_seed.clone(), ssm_seed.clone()
+                _, _, ref_y = self._run_reference_unfused(
+                    q=q, k=k, v=v, z=z, a=a, b=b, a_log=a_log, dt_bias=dt_bias,
+                    ssm_states=ssm_ref, block_map=block_map, sequence_lengths=seq_lens,
+                    norm_weight=norm_w, seq_size_per_block=sbp, is_sigmoid=True, output_ue8m0=False,
+                )
+                _, _, fy = rtp_llm_ops.gdn_fused_recurrent_norm_quant(
+                    q, k, v, z, a, b, a_log, dt_bias, ssm_fused, block_map, seq_lens,
+                    norm_w, sbp, 0.0, 1e-6, True, False, True, False, True,
+                )
+                self.assertGreaterEqual(_cos_sim(fy, ref_y), 0.9999)
+                self.assertGreaterEqual(_cos_sim(ssm_fused, ssm_ref), 0.9999)
+
 
 if __name__ == "__main__":
     unittest.main()
