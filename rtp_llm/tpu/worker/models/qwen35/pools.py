@@ -123,31 +123,57 @@ def build_spmd_kv_pool(
     tp = max(1, int(mc.prefill_tp_size), int(mc.decode_tp_size))
     nkv_loc = max(1, cfg.num_key_value_heads // tp) if cfg.num_key_value_heads >= tp else 1
     loc = rpa_kv_cache_shape(ppr, page_tokens, nkv_loc, cfg.head_dim)
-    kw: Dict[str, Any] = dict(
+    layout = "page_sharded" if kv_sh > 1 else ("head_sharded" if tp > 1 else "replicated")
+    if not layer_indices:
+        return SpmdKvPool(
+            None,
+            num_blocks=num_blocks,
+            pages_per_rank=ppr,
+            page_tokens=page_tokens,
+            kv_shards=kv_sh,
+            tp_size=tp,
+            layer_indices=(),
+            layout=layout,
+            prefill_mesh=weights.prefill_mesh,
+            decode_mesh=weights.decode_mesh,
+            prefill_spec=P(),
+            decode_spec=P(),
+            local_shape=loc,
+            num_kv_heads=cfg.num_key_value_heads,
+            head_dim=cfg.head_dim,
+        )
+    tp_m = tp if tp > 1 and "tp" in weights.decode_mesh.axis_names else 1
+    dp_d = "dp" if (kv_sh > 1 and "dp" in weights.decode_mesh.axis_names) else None
+    cp_p = "cp" if (kv_sh > 1 and "cp" in weights.prefill_mesh.axis_names) else dp_d
+    tp_a = "tp" if tp_m > 1 else None
+    def _trim_ps(axes: Sequence[Optional[str]]) -> Any:
+        sp = list(axes)
+        while sp and sp[-1] is None:
+            sp.pop()
+        return P(*sp)
+
+    dec_s, pre_s = _trim_ps((dp_d, None, tp_a)), _trim_ps((cp_p, None, tp_a))
+    layers = [
+        rt_mesh.shard_array(jnp.zeros((ppr * kv_sh, loc[1], loc[2] * tp_m, loc[3], loc[4]), jnp.bfloat16), weights.decode_mesh, tuple(dec_s))
+        for _ in layer_indices
+    ]
+    return SpmdKvPool(
+        layers,
         num_blocks=num_blocks,
         pages_per_rank=ppr,
         page_tokens=page_tokens,
         kv_shards=kv_sh,
         tp_size=tp,
-        layout=("page_sharded" if kv_sh > 1 else ("head_sharded" if tp > 1 else "replicated")),
+        layer_indices=layer_indices,
+        layout=layout,
         prefill_mesh=weights.prefill_mesh,
         decode_mesh=weights.decode_mesh,
+        prefill_spec=pre_s,
+        decode_spec=dec_s,
         local_shape=loc,
         num_kv_heads=cfg.num_key_value_heads,
         head_dim=cfg.head_dim,
     )
-    if not layer_indices:
-        return SpmdKvPool(None, layer_indices=(), prefill_spec=P(), decode_spec=P(), **kw)
-    tp_m = tp if tp > 1 and "tp" in weights.decode_mesh.axis_names else 1
-    dp_d = "dp" if (kv_sh > 1 and "dp" in weights.decode_mesh.axis_names) else None
-    cp_p = "cp" if (kv_sh > 1 and "cp" in weights.prefill_mesh.axis_names) else dp_d
-    tp_a = "tp" if tp_m > 1 else None
-    dec_s, pre_s = P(dp_d, None, tp_a, None, None), P(cp_p, None, tp_a, None, None)
-    layers = [
-        rt_mesh.shard_array(jnp.zeros((ppr * kv_sh, loc[1], loc[2] * tp_m, loc[3], loc[4]), jnp.bfloat16), weights.decode_mesh, tuple(dec_s))
-        for _ in layer_indices
-    ]
-    return SpmdKvPool(layers, layer_indices=layer_indices, prefill_spec=pre_s, decode_spec=dec_s, **kw)
 
 
 @dataclass
@@ -220,6 +246,29 @@ class StackedGdnStates:
         return _LazyView(self, "r")
 
 
+class _RowLazyView:
+    def __init__(self, parent: Any, row_idx: int, num_layers: int, k: str) -> None:
+        self._p = parent
+        self._row_idx = int(row_idx)
+        self._nl = int(num_layers)
+        self._k = k
+
+    def __len__(self) -> int:
+        return self._nl
+
+    def __getitem__(self, li: int) -> Any:
+        idx = int(li)
+        if idx < 0:
+            idx += self._nl
+        if idx < 0 or idx >= self._nl:
+            raise IndexError(idx)
+        stack = self._p.conv_stack if self._k == "c" else self._p.rec_stack
+        if stack is None:
+            return None
+        r = self._p.rows[self._row_idx]
+        return stack[idx][r : r + 1]
+
+
 class LazyGdnRow:
     _is_lazy_gdn_row: bool = True
     _is_spmd_stacked: bool = False
@@ -229,19 +278,13 @@ class LazyGdnRow:
         self.row_idx = int(row_idx)
         self.num_layers = int(num_layers)
 
-    def _sl(self, arr: Any) -> List[Any]:
-        if arr is None:
-            return []
-        r = self.parent.rows[self.row_idx]
-        return [arr[i][r : r + 1] for i in range(self.num_layers)]
+    @property
+    def conv(self) -> _RowLazyView:
+        return _RowLazyView(self.parent, self.row_idx, self.num_layers, "c")
 
     @property
-    def conv(self) -> List[Any]:
-        return self._sl(self.parent.conv_stack)
-
-    @property
-    def recurrent(self) -> List[Any]:
-        return self._sl(self.parent.rec_stack)
+    def recurrent(self) -> _RowLazyView:
+        return _RowLazyView(self.parent, self.row_idx, self.num_layers, "r")
 
 
 class LazyGdnBatch:
@@ -272,6 +315,8 @@ class LazyGdnBatch:
 def assemble_from_lazy_rows(
     rows: Sequence[Optional[Any]], num_layers: int, concat: Any = None, zeros: Any = None
 ) -> GdnStackStates:
+    import numpy as np
+
     _, _, jnp = w_sb.require_worker_jax()
     cat = concat or (lambda xs, axis=0: jnp.concatenate([jnp.asarray(x) for x in xs], axis=axis))
     zf = zeros or jnp.zeros
@@ -282,9 +327,149 @@ def assemble_from_lazy_rows(
             (out.recurrent, [None if r is None else r.recurrent[li] for r in rows]),
         ):
             ref = next((x for x in items if x is not None), None)
-            if ref is not None:
-                dst[li] = cat([(x if x is not None else zf(ref.shape, ref.dtype)) for x in items], axis=0)
+            if ref is None:
+                continue
+            if len(items) == 1:
+                dst[li] = ref
+            elif all(x is None or rt_mesh._is_host_array(x) for x in items):
+                dst[li] = np.concatenate([(np.asarray(x) if x is not None else np.zeros(ref.shape, ref.dtype)) for x in items], axis=0)
+            else:
+                jax_mod = w_sb.require_worker_jax()[0]
+                host_items = [
+                    np.asarray(rt_mesh.to_host_np(jax_mod, x)) if (x is not None and not rt_mesh._is_host_array(x)) else x
+                    for x in items
+                ]
+                h_ref = next(x for x in host_items if x is not None)
+                dst[li] = np.concatenate([(np.asarray(x) if x is not None else np.zeros(h_ref.shape, h_ref.dtype)) for x in host_items], axis=0)
     return out
+
+
+_GDN_JIT_CACHE_MAX = 256
+_GDN_ZERO_JIT_CACHE: Dict[Tuple[Any, ...], Any] = {}
+_GDN_SCATTER_JIT_CACHE: Dict[Tuple[Any, ...], Any] = {}
+_GDN_PAD_JIT_CACHE: Dict[Tuple[Any, ...], Any] = {}
+_GDN_ROW_SLICE_CACHE: Dict[Tuple[Any, ...], Any] = {}
+_DECODE_GATHER_JIT_CACHE: Dict[Tuple[Any, ...], Any] = {}
+
+
+def _sharding_cache_key(sh: Any) -> Any:
+    if sh is None:
+        return None
+    if "mesh" in dir(sh) and "spec" in dir(sh):
+        sp = list(sh.spec)
+        while sp and sp[-1] is None:
+            sp.pop()
+        return (id(sh.mesh), tuple(sp))
+    try:
+        hash(sh)
+        return sh
+    except TypeError:
+        return id(sh)
+
+
+def _cache_put(cache: Dict[Tuple[Any, ...], Any], key: Tuple[Any, ...], fn: Any) -> None:
+    if len(cache) >= _GDN_JIT_CACHE_MAX:
+        cache.pop(next(iter(cache)))
+    cache[key] = fn
+
+
+def _cached_zero_fn(jax: Any, jnp: Any, shape: Tuple[int, ...], dtype: Any, sh: Any) -> Any:
+    key = (id(jax), id(jnp), _sharding_cache_key(sh), shape, str(dtype))
+    fn = _GDN_ZERO_JIT_CACHE.get(key)
+    if fn is None:
+        fn = jax.jit(lambda s=shape, dt=dtype: jnp.zeros(s, dt), out_shardings=sh)
+        _cache_put(_GDN_ZERO_JIT_CACHE, key, fn)
+    return fn
+
+
+def _cached_scatter_fn(jax: Any, jnp: Any, shape: Tuple[int, ...], dtype: Any, sh: Any) -> Any:
+    key = (id(jax), id(jnp), _sharding_cache_key(sh), shape, str(dtype))
+    fn = _GDN_SCATTER_JIT_CACHE.get(key)
+    if fn is None:
+        fn = jax.jit(
+            lambda idx, val, s=shape, dt=dtype: jnp.zeros(s, dt).at[idx].set(
+                val if val.dtype == dt else val.astype(dt), mode="drop"
+            ),
+            out_shardings=sh,
+        )
+        _cache_put(_GDN_SCATTER_JIT_CACHE, key, fn)
+    return fn
+
+
+def _cached_pad_fn(
+    jax: Any, jnp: Any, src_shape: Tuple[int, ...], dst_shape: Tuple[int, ...], dtype: Any, sh: Any
+) -> Any:
+    key = (id(jax), id(jnp), _sharding_cache_key(sh), src_shape, dst_shape, str(dtype))
+    fn = _GDN_PAD_JIT_CACHE.get(key)
+    if fn is None:
+        pad_w = ((0, int(dst_shape[0]) - int(src_shape[0])),) + ((0, 0),) * (len(src_shape) - 1)
+        fn = jax.jit(
+            lambda a, pw=pad_w, dt=dtype: jnp.pad(a if a.dtype == dt else a.astype(dt), pw),
+            out_shardings=sh,
+        )
+        _cache_put(_GDN_PAD_JIT_CACHE, key, fn)
+    return fn
+
+
+def _cached_row_slice_fn(jax: Any, shape: Tuple[int, ...], dtype: Any, sh: Any) -> Any:
+    _, _, jnp = w_sb.require_worker_jax()
+    key = (id(jax), _sharding_cache_key(sh), shape, str(jnp.dtype(dtype)))
+    fn = _GDN_ROW_SLICE_CACHE.get(key)
+    if fn is None:
+        import jax.lax as lax
+
+        fn = jax.jit(lambda a, r: lax.dynamic_slice_in_dim(a, r, 1, axis=0), out_shardings=sh)
+        _cache_put(_GDN_ROW_SLICE_CACHE, key, fn)
+    return fn
+
+
+def _cached_gather_bucket_fn(jax: Any, shape: Tuple[int, ...], dtype: Any, sh: Any) -> Any:
+    key = (id(jax), _sharding_cache_key(sh), shape, str(dtype))
+    fn = _DECODE_GATHER_JIT_CACHE.get(key)
+    if fn is None:
+        fn = jax.jit(lambda a, ix: a[ix], out_shardings=sh)
+        _cache_put(_DECODE_GATHER_JIT_CACHE, key, fn)
+    return fn
+
+
+def extract_gdn_single_row(stacked: StackedGdnStates, row_idx: int, num_layers: int) -> GdnStackStates:
+    nl = int(num_layers)
+    r = int(stacked.rows[int(row_idx)])
+    out = GdnStackStates.fresh(1, nl)
+    cs, rs = stacked.conv_stack, stacked.rec_stack
+    if cs is None and rs is None:
+        return out
+    jax, _, jnp = w_sb.require_worker_jax()
+    r_i32 = jnp.int32(r)
+    for li in range(nl):
+        for dst, stack in ((out.conv, cs), (out.recurrent, rs)):
+            if stack is None:
+                continue
+            arr = stack[li]
+            if int(arr.shape[0]) <= 1:
+                dst[li] = arr
+            else:
+                sh = arr.sharding if "sharding" in dir(arr) else None
+                out_sh = (
+                    rt_mesh.make_sharding(sh.mesh, (None, *tuple(sh.spec[1:])))
+                    if (sh is not None and "mesh" in dir(sh) and "spec" in dir(sh) and len(sh.spec) > 0 and sh.spec[0] is not None)
+                    else sh
+                )
+                dst[li] = _cached_row_slice_fn(jax, tuple(int(d) for d in arr.shape), arr.dtype, out_sh)(arr, r_i32)
+    return out
+
+
+def _place_rep(jax: Any, arr: Any, sh_rep: Any, *, np_dtype: Any = None) -> Any:
+    if rt_mesh._is_host_array(arr):
+        import numpy as np
+
+        ha = np.asarray(arr, np_dtype) if np_dtype is not None else np.asarray(arr)
+        if rt_mesh.is_sharding_target(sh_rep):
+            return rt_mesh.put_host_array_to_global_sharding(jax, ha, ha.shape, sh_rep)
+        return jax.device_put(ha, sh_rep) if sh_rep is not None else ha
+    if type(arr).__module__.startswith(("jax", "jaxlib")) or "sharding" in dir(arr):
+        return arr if (sh_rep is None or arr.sharding == sh_rep) else jax.device_put(arr, sh_rep)
+    return jax.device_put(arr, sh_rep) if sh_rep is not None else arr
 
 
 def _prepare_per_layer_gdn_in(
@@ -300,8 +485,10 @@ def _prepare_per_layer_gdn_in(
     *,
     dp_ax: Optional[str] = None,
 ) -> Tuple[List[Any], List[Any], Any]:
+    sh_rep = rt_mesh.make_sharding(mesh, ()) if mesh is not None else None
     if n_layers <= 0:
-        return [], [], jnp.zeros((n_slots,), jnp.bool_)
+        has_fn = _cached_zero_fn(jax, jnp, (n_slots,), jnp.bool_, sh_rep)
+        return [], [], has_fn()
     cdim = cfg.gdn_conv_dim
     km1 = max(0, cfg.linear_conv_kernel_dim - 1)
     nvl = cfg.linear_num_value_heads
@@ -309,27 +496,113 @@ def _prepare_per_layer_gdn_in(
     tp_ax = "tp" if (int(tp) > 1 and "tp" in mesh.axis_names) else None
     sh_c = rt_mesh.make_sharding(mesh, (dp_ax, tp_ax, None))
     sh_r = rt_mesh.make_sharding(mesh, (dp_ax, tp_ax, None, None))
+    c_sh, r_sh = (n_slots, cdim, km1), (n_slots, nvl, dk, dv)
+    make_c_sh = _cached_zero_fn(jax, jnp, c_sh, jnp.float32, sh_c)
+    make_r_sh = _cached_zero_fn(jax, jnp, r_sh, jnp.float32, sh_r)
+    make_h = _cached_zero_fn(jax, jnp, (n_slots,), jnp.bool_, sh_rep)
     if gdn_states is None:
-        c_zeros = [jax.device_put(jnp.zeros((n_slots, cdim, km1), jnp.float32), sh_c) for _ in range(n_layers)]
-        r_zeros = [jax.device_put(jnp.zeros((n_slots, nvl, dk, dv), jnp.float32), sh_r) for _ in range(n_layers)]
-        return c_zeros, r_zeros, jnp.zeros((n_slots,), jnp.bool_)
+        return [make_c_sh() for _ in range(n_layers)], [make_r_sh() for _ in range(n_layers)], make_h()
+    import numpy as np
+
     has = [False] * n_slots
     slots = [int(s) for s in orig_to_slot]
     c_all: List[Any] = []
     r_all: List[Any] = []
-    sh_rep = rt_mesh.make_sharding(mesh, ())
+    scat_c = _cached_scatter_fn(jax, jnp, c_sh, jnp.float32, sh_c)
+    scat_r = _cached_scatter_fn(jax, jnp, r_sh, jnp.float32, sh_r)
+    idx_by_key: Dict[Tuple[int, ...], Any] = {}
 
-    def _fill(val: Any, shape: Tuple[int, ...], sh: Any) -> Any:
-        buf = jax.device_put(jnp.zeros(shape, jnp.float32), sh_rep)
+    def _fill(val: Any, target_sh: Tuple[int, ...], make_sh: Any, scat_fn: Any) -> Any:
         if val is None:
-            return jax.device_put(buf, sh)
-        va = jax.device_put(jnp.asarray(val, jnp.float32), sh_rep)
-        s_use = slots[: int(va.shape[0])]
+            return make_sh()
+        m = min(len(slots), int(val.shape[0]))
+        s_use = slots[:m]
+        if not s_use:
+            return make_sh()
         for sl in s_use:
-            has[sl] = True
-        return jax.device_put(buf.at[jax.device_put(jnp.asarray(s_use, jnp.int32), sh_rep)].set(va), sh)
+            if 0 <= sl < n_slots:
+                has[sl] = True
+        ik = tuple(s_use)
+        idx_rep = idx_by_key.get(ik)
+        if idx_rep is None:
+            idx_np = np.full((n_slots,), n_slots, np.int32)
+            idx_np[:m] = s_use
+            idx_rep = _place_rep(jax, idx_np, sh_rep)
+            idx_by_key[ik] = idx_rep
+        if rt_mesh._is_host_array(val):
+            va_src = np.asarray(val[:m], np.float32)
+            if m == n_slots:
+                va_np = va_src
+            else:
+                va_np = np.zeros(target_sh, np.float32)
+                va_np[:m] = va_src
+            va = _place_rep(jax, va_np, sh_rep)
+        elif int(val.shape[0]) == n_slots:
+            va = _place_rep(jax, val, sh_rep, np_dtype=np.float32)
+        elif int(val.shape[0]) < n_slots:
+            src_sh = tuple(int(d) for d in val.shape)
+            v_rep = _place_rep(jax, val, sh_rep, np_dtype=np.float32)
+            va = _cached_pad_fn(jax, jnp, src_sh, target_sh, jnp.float32, sh_rep)(v_rep)
+        else:
+            va = _place_rep(jax, val[:n_slots], sh_rep, np_dtype=np.float32)
+        return scat_fn(idx_rep, va)
 
     for li in range(n_layers):
-        c_all.append(_fill(gdn_states.conv[li], (n_slots, cdim, km1), sh_c))
-        r_all.append(_fill(gdn_states.recurrent[li], (n_slots, nvl, dk, dv), sh_r))
-    return c_all, r_all, jnp.asarray(has, jnp.bool_)
+        c_all.append(_fill(gdn_states.conv[li], c_sh, make_c_sh, scat_c))
+        r_all.append(_fill(gdn_states.recurrent[li], r_sh, make_r_sh, scat_r))
+    has_arr = _place_rep(jax, np.asarray(has, np.bool_), sh_rep) if any(has) else make_h()
+    return c_all, r_all, has_arr
+
+
+def prewarm_gdn_state_helpers(
+    n_slots: int,
+    n_layers: int,
+    cfg: Qwen35Config,
+    tp: int,
+    mesh: Any,
+    jax: Any,
+    jnp: Any,
+    *,
+    dp_ax: Optional[str] = None,
+    block: bool = True,
+) -> List[Any]:
+    if n_slots <= 0:
+        return []
+    import numpy as np
+
+    sh_rep = rt_mesh.make_sharding(mesh, ()) if mesh is not None else None
+    if n_layers <= 0:
+        out = _cached_zero_fn(jax, jnp, (n_slots,), jnp.bool_, sh_rep)()
+        if block:
+            jax.block_until_ready(out)
+        return [out]
+    cdim, km1 = cfg.gdn_conv_dim, max(0, cfg.linear_conv_kernel_dim - 1)
+    nvl, dk, dv = cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_value_head_dim
+    tp_ax = "tp" if (int(tp) > 1 and mesh is not None and "tp" in mesh.axis_names) else None
+    sh_c = rt_mesh.make_sharding(mesh, (dp_ax, tp_ax, None))
+    sh_r = rt_mesh.make_sharding(mesh, (dp_ax, tp_ax, None, None))
+    out_sh_c = rt_mesh.make_sharding(mesh, (None, tp_ax, None)) if mesh is not None else None
+    out_sh_r = rt_mesh.make_sharding(mesh, (None, tp_ax, None, None)) if mesh is not None else None
+    c_sh, r_sh = (n_slots, cdim, km1), (n_slots, nvl, dk, dv)
+    c_z = _cached_zero_fn(jax, jnp, c_sh, jnp.float32, sh_c)()
+    r_z = _cached_zero_fn(jax, jnp, r_sh, jnp.float32, sh_r)()
+    ready: List[Any] = [c_z, r_z, _cached_zero_fn(jax, jnp, (n_slots,), jnp.bool_, sh_rep)()]
+    idx_rep = _place_rep(jax, np.full((n_slots,), n_slots, np.int32), sh_rep)
+    ready.append(_cached_scatter_fn(jax, jnp, c_sh, jnp.float32, sh_c)(idx_rep, _place_rep(jax, np.zeros(c_sh, np.float32), sh_rep)))
+    ready.append(_cached_scatter_fn(jax, jnp, r_sh, jnp.float32, sh_r)(idx_rep, _place_rep(jax, np.zeros(r_sh, np.float32), sh_rep)))
+    if n_slots > 1:
+        ready.append(_cached_row_slice_fn(jax, c_sh, c_z.dtype, out_sh_c)(c_z, jnp.int32(0)))
+        ready.append(_cached_row_slice_fn(jax, r_sh, r_z.dtype, out_sh_r)(r_z, jnp.int32(0)))
+        if dp_ax and not tp_ax and mesh is not None:
+            can_sh = rt_mesh.make_sharding(mesh, (dp_ax,))
+            c_can = jax.jit(lambda x: x, out_shardings=can_sh)(c_z)
+            r_can = jax.jit(lambda x: x, out_shardings=can_sh)(r_z)
+            ready.append(_cached_row_slice_fn(jax, c_sh, c_z.dtype, rt_mesh.make_sharding(mesh, ()))(c_can, jnp.int32(0)))
+            ready.append(_cached_row_slice_fn(jax, r_sh, r_z.dtype, rt_mesh.make_sharding(mesh, ()))(r_can, jnp.int32(0)))
+        c_1 = _place_rep(jax, np.zeros((1, cdim, km1), np.float32), sh_rep)
+        r_1 = _place_rep(jax, np.zeros((1, nvl, dk, dv), np.float32), sh_rep)
+        ready.append(_cached_pad_fn(jax, jnp, (1, cdim, km1), c_sh, jnp.float32, sh_rep)(c_1))
+        ready.append(_cached_pad_fn(jax, jnp, (1, nvl, dk, dv), r_sh, jnp.float32, sh_rep)(r_1))
+    if block and ready:
+        jax.block_until_ready(ready)
+    return ready

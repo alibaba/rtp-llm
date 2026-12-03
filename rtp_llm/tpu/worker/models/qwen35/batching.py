@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from rtp_llm.tpu.protocol import MODE_PREFILL
 from rtp_llm.tpu.worker.runtime import batch_meta as rt_meta, pd_wire as rt_pd
@@ -21,9 +21,10 @@ class DpPackedBatch:
 
 
 class RequestOwnerMap:
-    def __init__(self, num_ranks: int, pages_per_rank: int) -> None:
+    def __init__(self, num_ranks: int, pages_per_rank: int, *, allow_lru_evict: bool = True) -> None:
         self.num_ranks = max(1, int(num_ranks))
         self.pages_per_rank = max(1, int(pages_per_rank))
+        self.allow_lru_evict = bool(allow_lru_evict)
         self._owners: Dict[Any, int] = {}
         self._rr = 0
         self._h2l: Dict[int, Dict[int, int]] = {r: {} for r in range(self.num_ranks)}
@@ -47,22 +48,90 @@ class RequestOwnerMap:
         self._owners[key] = r
         return r
 
-    def peek_owners(self, keys: Sequence[Any]) -> Tuple[List[int], int]:
-        owners: List[int] = []
+    def preferred_rank_for(self, block_table: Sequence[int]) -> Optional[int]:
+        for b in block_table:
+            r = self.rank_of_block(int(b))
+            if r is not None:
+                return r
+        return None
+
+    def _resolve_batch_owners(
+        self,
+        keys: Sequence[Any],
+        block_tables: Optional[Sequence[Sequence[int]]] = None,
+        *,
+        max_per_rank: Optional[int] = None,
+    ) -> Tuple[List[int], int, int]:
+        if not keys:
+            return [], 0, self._rr
+        nr = self.num_ranks
+        cap = int(max_per_rank) if max_per_rank is not None else len(keys)
+        if cap < 1 or len(keys) > nr * cap:
+            raise ValueError(
+                f"DP batch size {len(keys)} exceeds capacity {nr * cap} (num_ranks={nr}, max_per_rank={cap})"
+            )
+        owners = [-1] * len(keys)
+        cnt = [0] * nr
         rr = self._rr
         new_k: Dict[Any, int] = {}
-        cnt = [0] * self.num_ranks
-        for k in keys:
+        pending_free: List[Tuple[int, Any]] = []
+        pending_overflow: List[Tuple[int, Any]] = []
+        for i, k in enumerate(keys):
             if k in self._owners:
-                r = self._owners[k]
-            elif k in new_k:
+                r = int(self._owners[k]) % nr
+                if cnt[r] < cap:
+                    owners[i] = r
+                    cnt[r] += 1
+                else:
+                    pending_overflow.append((i, k))
+        for i, k in enumerate(keys):
+            if k in self._owners:
+                continue
+            if k in new_k:
+                r = new_k[k]
+                if cnt[r] < cap:
+                    owners[i] = r
+                    cnt[r] += 1
+                else:
+                    pending_overflow.append((i, k))
+                continue
+            bt = block_tables[i] if (block_tables is not None and i < len(block_tables)) else ()
+            cand = self.preferred_rank_for(bt)
+            if cand is not None:
+                r = int(cand) % nr
+                if cnt[r] < cap:
+                    owners[i] = r
+                    cnt[r] += 1
+                    new_k[k] = r
+                else:
+                    pending_overflow.append((i, k))
+            else:
+                pending_free.append((i, k))
+        for i, k in pending_free:
+            if k in new_k and cnt[new_k[k]] < cap:
                 r = new_k[k]
             else:
-                r = new_k[k] = rr % self.num_ranks
-                rr += 1
-            owners.append(r)
+                r = min(range(nr), key=lambda rank: (cnt[rank], (rank - rr) % nr))
+                new_k[k] = r
+                rr = (r + 1) % nr
+            owners[i] = r
             cnt[r] += 1
-        return owners, max(cnt, default=0)
+        for i, _k in pending_overflow:
+            r = min(range(nr), key=lambda rank: (cnt[rank], (rank - rr) % nr))
+            owners[i] = r
+            cnt[r] += 1
+            rr = (r + 1) % nr
+        return owners, max(cnt, default=0), rr
+
+    def peek_owners(
+        self,
+        keys: Sequence[Any],
+        block_tables: Optional[Sequence[Sequence[int]]] = None,
+        *,
+        max_per_rank: Optional[int] = None,
+    ) -> Tuple[List[int], int]:
+        owners, max_cnt, _ = self._resolve_batch_owners(keys, block_tables, max_per_rank=max_per_rank)
+        return owners, max_cnt
 
     def rank_of_block(self, hp: int) -> Optional[int]:
         if int(hp) <= 0 or self.num_ranks <= 1:
@@ -88,6 +157,11 @@ class RequestOwnerMap:
             if loc in self._l2h[r]:
                 loc = next(p for p in range(self.pages_per_rank) if p not in used)
         else:
+            if not self.allow_lru_evict:
+                raise ValueError(
+                    f"Rank {r} KV local page pool full (cap={self.pages_per_rank}) with allow_lru_evict=False; "
+                    f"release_blocks required before allocating host_page={gp}"
+                )
             prot_set = {int(p) for p in protected}
             ev = next((x for x in lru if x not in prot_set), None)
             if ev is None:
@@ -121,43 +195,254 @@ class RequestOwnerMap:
         _hid: Any,
         bucket: int,
         pps: int,
+        *,
+        kv_pool: Any = None,
+        owners: Optional[Sequence[int]] = None,
     ) -> DpPackedBatch:
         import numpy as np
 
         bb = int(bucket)
+        if self.num_ranks > 1 and (bb < self.num_ranks or bb % self.num_ranks != 0):
+            raise ValueError(f"DP bucket {bb} must be a positive multiple of num_ranks={self.num_ranks}")
         per_r = max(1, bb // self.num_ranks)
-        owners = [
-            self.owner_for(keys[i], next((self.rank_of_block(b) for b in block_tables[i] if self.rank_of_block(b) is not None), None))
-            for i in range(len(keys))
-        ]
+        if owners is None:
+            owners_l, _, next_rr = self._resolve_batch_owners(keys, block_tables, max_per_rank=per_r)
+        else:
+            if len(owners) != len(keys):
+                raise ValueError(f"DP owners length {len(owners)} != keys length {len(keys)}")
+            owners_l = [int(r) for r in owners]
+            next_rr = self._rr
         used = [0] * self.num_ranks
         o2s: List[int] = []
+        for r in owners_l:
+            if r < 0 or r >= self.num_ranks:
+                raise ValueError(f"DP owner rank {r} out of range [0, {self.num_ranks})")
+            if used[r] >= per_r:
+                raise ValueError(
+                    f"DP rank {r} slot overflow: count={used[r] + 1} > per_rank={per_r} (bucket={bb}, num_ranks={self.num_ranks})"
+                )
+            slot = r * per_r + used[r]
+            if slot >= bb:
+                raise ValueError(f"DP slot {slot} >= bucket {bb} (rank={r}, used={used[r]}, per_rank={per_r})")
+            used[r] += 1
+            o2s.append(slot)
+        if owners is not None:
+            first_r: Dict[Any, int] = {}
+            free_rr: Optional[int] = None
+            ovf_rr: Optional[int] = None
+            for i, k in enumerate(keys):
+                r_i = owners_l[i]
+                if k in self._owners:
+                    if r_i != (int(self._owners[k]) % self.num_ranks):
+                        ovf_rr = (r_i + 1) % self.num_ranks
+                elif k in first_r:
+                    if r_i != first_r[k]:
+                        free_rr = (r_i + 1) % self.num_ranks
+                else:
+                    first_r[k] = r_i
+                    bt_i = block_tables[i] if i < len(block_tables) else ()
+                    pref = self.preferred_rank_for(bt_i)
+                    if pref is None:
+                        free_rr = (r_i + 1) % self.num_ranks
+                    elif r_i != (int(pref) % self.num_ranks):
+                        ovf_rr = (r_i + 1) % self.num_ranks
+            if ovf_rr is not None:
+                next_rr = ovf_rr
+            elif free_rr is not None:
+                next_rr = free_rr
         prot = {int(b) for row in block_tables for b in row if int(b) > 0}
+        if kv_pool is not None:
+            ensure_seq_blocks_on_owners(kv_pool, self, block_tables, owners_l, prot)
         tok = np.zeros((bb,), np.int32)
         sl = np.full((bb,), -1, np.int32)
         bt = np.full((bb, int(pps)), -1, np.int32)
-        for i, r in enumerate(owners):
-            slot = r * per_r + used[r]
-            used[r] += 1
-            o2s.append(slot)
+        for i, r in enumerate(owners_l):
+            slot = o2s[i]
             tok[slot] = int(token_ids[i])
             sl[slot] = int(seq_lens[i])
-            for j, b in enumerate(block_tables[i][: int(pps)]):
-                bt[slot, j] = self.local_page(r, int(b), protected=prot)
-        return DpPackedBatch(owners, o2s, tok, sl, bt, bb)
+            row = block_tables[i] if i < len(block_tables) else ()
+            for j, b in enumerate(row[: int(pps)]):
+                if int(b) >= 0:
+                    bt[slot, j] = self.local_page(r, int(b), protected=prot)
+        self._rr = next_rr
+        for i, k in enumerate(keys):
+            self._owners[k] = int(owners_l[i])
+        return DpPackedBatch(owners_l, o2s, tok, sl, bt, bb)
+
+
+_MIGRATE_CACHE: Dict[Tuple[int, Any], Any] = {}
+
+
+def ensure_seq_blocks_on_owners(
+    kv_pool: Any,
+    om: RequestOwnerMap,
+    block_tables: Sequence[Sequence[int]],
+    owners: Sequence[int],
+    protected: Sequence[int] = (),
+) -> int:
+    if kv_pool is None or int(kv_pool.kv_shards) <= 1 or om.num_ranks <= 1 or not kv_pool._layers:
+        return 0
+    needed_on_rank: Dict[int, Set[int]] = {}
+    pre_src: Dict[int, Tuple[int, int]] = {}
+    pending: List[Tuple[int, int, int, int]] = []
+    seen_dst: Set[Tuple[int, int]] = set()
+    prot_set = {int(b) for b in protected if int(b) > 0} | {
+        int(b) for row in block_tables for b in row if int(b) > 0
+    }
+    for i, r_dst in enumerate(owners):
+        rd = int(r_dst) % om.num_ranks
+        row = block_tables[i] if i < len(block_tables) else ()
+        need_r = needed_on_rank.setdefault(rd, set())
+        for b in row:
+            bi = int(b)
+            if bi <= 0:
+                continue
+            need_r.add(bi)
+            if bi in om._h2l[rd] or (rd, bi) in seen_dst:
+                continue
+            src = pre_src.get(bi)
+            if src is None:
+                r_src = om.rank_of_block(bi)
+                if r_src is None:
+                    continue
+                src = (r_src, om._h2l[r_src][bi])
+                pre_src[bi] = src
+            r_src, lp_src = src
+            if r_src != rd:
+                seen_dst.add((rd, bi))
+                pending.append((r_src, lp_src, rd, bi))
+    if not pending:
+        return 0
+    touched_ranks = {rd for _, _, rd, _ in pending}
+    snap_h2l = {r: dict(om._h2l[r]) for r in touched_ranks}
+    snap_l2h = {r: dict(om._l2h[r]) for r in touched_ranks}
+    snap_lru = {r: list(om._lru[r]) for r in touched_ranks}
+    moves: List[Tuple[int, int, int, int]] = []
+    moved_sources: List[Tuple[int, int]] = []
+    seen_moved: Set[Tuple[int, int]] = set()
+    try:
+        for r_src, lp_src, rd, bi in pending:
+            lp_dst = om.local_page(rd, bi, protected=prot_set)
+            moves.append((r_src, lp_src, rd, lp_dst))
+            if (r_src, bi) not in seen_moved:
+                seen_moved.add((r_src, bi))
+                moved_sources.append((r_src, bi))
+    except Exception:
+        for r in touched_ranks:
+            om._h2l[r] = snap_h2l[r]
+            om._l2h[r] = snap_l2h[r]
+            om._lru[r] = snap_lru[r]
+        raise
+    import jax
+    import numpy as np
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    if not kv_pool._layers:
+        return 0
+    fn = _get_kv_migrate_fn(jax, kv_pool)
+    n_moves = len(moves)
+    cap = max(16, 1 << (n_moves - 1).bit_length())
+    rep = NamedSharding(kv_pool.decode_mesh, P())
+    sr_np = np.zeros((cap,), np.int32)
+    sp_np = np.zeros((cap,), np.int32)
+    dr_np = np.zeros((cap,), np.int32)
+    dp_np = np.full((cap,), int(kv_pool.pages_per_rank), np.int32)
+    sr_np[:n_moves] = [m[0] for m in moves]
+    sp_np[:n_moves] = [m[1] for m in moves]
+    dr_np[:n_moves] = [m[2] for m in moves]
+    dp_np[:n_moves] = [m[3] for m in moves]
+    sr, sp, dr, dp = (jax.device_put(x, rep) for x in (sr_np, sp_np, dr_np, dp_np))
+    for li in range(len(kv_pool._layers)):
+        kv_pool.replace_layer(li, fn(kv_pool._layers[li], sr, sp, dr, dp))
+    for r_src, bi in moved_sources:
+        if bi not in needed_on_rank.get(r_src, ()):
+            lp = om._h2l[r_src].pop(bi, None)
+            if lp is not None:
+                om._l2h[r_src].pop(lp, None)
+            if bi in om._lru[r_src]:
+                om._lru[r_src].remove(bi)
+    return n_moves
+
+
+def _get_kv_migrate_fn(jax: Any, kv_pool: Any) -> Any:
+    ks, ppr = int(kv_pool.kv_shards), int(kv_pool.pages_per_rank)
+    ps, da = int(kv_pool.local_shape[1]), int(kv_pool.local_shape[4])
+    l0 = kv_pool._layers[0]
+    orig_sh, out_sh = tuple(int(d) for d in l0.shape), l0.sharding
+    ck = (id(jax), orig_sh, ks, ppr, ps, da, out_sh)
+    if (fn := _MIGRATE_CACHE.get(ck)) is None:
+        def _mig(a: Any, sr: Any, sp: Any, dr: Any, dp: Any) -> Any:
+            r5 = a.reshape(ks, ppr, ps, -1, da)
+            return r5.at[dr, dp].set(r5[sr, sp], mode="drop").reshape(orig_sh)
+        fn = jax.jit(_mig, donate_argnums=(0,), out_shardings=out_sh)
+        if len(_MIGRATE_CACHE) < 32:
+            _MIGRATE_CACHE[ck] = fn
+    return fn
+
+
+def prewarm_kv_migrate(kv_pool: Any) -> None:
+    if kv_pool is None or not kv_pool._layers or int(kv_pool.kv_shards) <= 1:
+        return
+    import jax
+    import numpy as np
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    fn = _get_kv_migrate_fn(jax, kv_pool)
+    rep = NamedSharding(kv_pool.decode_mesh, P())
+    z = jax.device_put(np.zeros((16,), np.int32), rep)
+    dp_drop = jax.device_put(np.full((16,), int(kv_pool.pages_per_rank), np.int32), rep)
+    out0 = fn(kv_pool._layers[0], z, z, z, dp_drop)
+    kv_pool.replace_layer(0, out0)
+    jax.block_until_ready(out0)
 
 
 def sync_kv_block_locs(
-    om: RequestOwnerMap, block_tables: Sequence[Sequence[int]], keys: Sequence[Any], pps: int, n_seqs: int
+    om: RequestOwnerMap,
+    block_tables: Sequence[Sequence[int]],
+    keys: Sequence[Any],
+    pps: int,
+    n_seqs: int,
+    *,
+    kv_pool: Any = None,
+    stripe_cp: bool = False,
 ) -> Tuple[List[int], Any]:
     import numpy as np
 
     prot = {int(b) for row in block_tables for b in row if int(b) > 0}
-    owners = [om.owner_for(keys[i]) for i in range(n_seqs)]
-    bt = np.zeros((n_seqs, int(pps)), np.int32)
+    owners = [
+        om.owner_for(
+            keys[i],
+            next(
+                (om.rank_of_block(b) for b in (block_tables[i] if i < len(block_tables) else ()) if om.rank_of_block(b) is not None),
+                None,
+            ),
+        )
+        for i in range(n_seqs)
+    ]
+    if stripe_cp and om.num_ranks > 1:
+        bt = np.full((n_seqs, int(pps)), -1, np.int32)
+        for i in range(n_seqs):
+            row = block_tables[i] if i < len(block_tables) else ()
+            for j, b in enumerate(row[: int(pps)]):
+                bi = int(b)
+                if bi < 0:
+                    continue
+                if bi == 0:
+                    bt[i, j] = 0
+                    continue
+                r_ex = om.rank_of_block(bi)
+                r_blk = r_ex if r_ex is not None else (((bi - 1) % om.num_ranks) if bi > 0 else (j % om.num_ranks))
+                lp = om.local_page(r_blk, bi, protected=prot)
+                bt[i, j] = r_blk * om.pages_per_rank + lp
+        return owners, bt
+    if kv_pool is not None:
+        ensure_seq_blocks_on_owners(kv_pool, om, block_tables, owners, prot)
+    bt = np.full((n_seqs, int(pps)), -1, np.int32)
     for i in range(n_seqs):
-        for j, b in enumerate(block_tables[i][: int(pps)]):
-            bt[i, j] = om.local_page(owners[i], int(b), protected=prot)
+        row = block_tables[i] if i < len(block_tables) else ()
+        for j, b in enumerate(row[: int(pps)]):
+            if int(b) >= 0:
+                bt[i, j] = om.local_page(owners[i], int(b), protected=prot)
     return owners, bt
 
 
@@ -184,11 +469,49 @@ def pages_per_seq_bucket_of(max_pages: int, max_cap: int = 256) -> int:
     return min(max_cap, max(1 << (m - 1).bit_length(), m))
 
 
-def select_dp_batch_bucket(
-    om: RequestOwnerMap, keys: Sequence[Any], dp_size: int, cfg_map: Optional[Mapping[str, Any]] = None
+def resolve_fixed_pages_per_seq(
+    cfg: Any,
+    pages_per_rank: int,
+    page_tokens: int,
+    cfg_map: Optional[Mapping[str, Any]] = None,
 ) -> int:
-    need = max(len(keys), om.peek_owners(keys)[1] * max(1, int(dp_size)))
-    return decode_bucket_of(need, resolve_decode_buckets(cfg_map, dp_size=dp_size))
+    if cfg_map is not None:
+        for key in ("pages_per_seq", "decode_pages_per_seq"):
+            if (raw := cfg_map.get(key)) is not None and int(raw) > 0:
+                return int(raw)
+    ps = max(1, int(page_tokens))
+    max_pos_pages = max(1, (int(cfg.max_position_embeddings) + ps - 1) // ps)
+    return max(1, min(max(1, int(pages_per_rank)), max_pos_pages))
+
+
+def select_dp_batch_plan(
+    om: RequestOwnerMap,
+    keys: Sequence[Any],
+    dp_size: int,
+    cfg_map: Optional[Mapping[str, Any]] = None,
+    *,
+    block_tables: Optional[Sequence[Sequence[int]]] = None,
+) -> Tuple[int, List[int]]:
+    dp = max(1, int(dp_size))
+    buckets = resolve_decode_buckets(cfg_map, dp_size=dp)
+    if not keys:
+        return decode_bucket_of(0, buckets), []
+    decode_bucket_of(len(keys), buckets)
+    max_per_r = max(1, max(buckets) // max(1, dp, om.num_ranks))
+    owners, max_cnt = om.peek_owners(keys, block_tables, max_per_rank=max_per_r)
+    need = max(len(keys), max_cnt * dp)
+    return decode_bucket_of(need, buckets), owners
+
+
+def select_dp_batch_bucket(
+    om: RequestOwnerMap,
+    keys: Sequence[Any],
+    dp_size: int,
+    cfg_map: Optional[Mapping[str, Any]] = None,
+    *,
+    block_tables: Optional[Sequence[Sequence[int]]] = None,
+) -> int:
+    return select_dp_batch_plan(om, keys, dp_size, cfg_map, block_tables=block_tables)[0]
 
 
 @dataclass(frozen=True)
@@ -285,9 +608,10 @@ def permute_mrope_positions(plan: MixedBatchPlan, mrope_positions: Any) -> Any:
         return mrope_positions
     idx = _perm_tok_idx(plan)
     if rt_pd.is_jax_array(mrope_positions):
-        import jax.numpy as jnp
+        import jax
+        from rtp_llm.tpu.worker.runtime import spmd_mesh as rt_mesh
 
-        return mrope_positions[:, jnp.asarray(idx, jnp.int32)]
+        return rt_mesh.to_host_np(jax, mrope_positions)[:, idx]
     import numpy as np
 
     return np.asarray(mrope_positions)[:, idx]
@@ -303,41 +627,62 @@ class SpmdForwardOutput:
     pre_norm_bf16_bucket: Any = None
     real_seqs: int = 0
     real_tokens: int = 0
+    page_taps: Any = None
+    is_last_only: bool = False
 
 
 def unpermute_mixed_output(plan: MixedBatchPlan, out: SpmdForwardOutput) -> SpmdForwardOutput:
     if plan.already_canonical:
         return out
     import numpy as np
+    from rtp_llm.tpu.worker.runtime import spmd_mesh as rt_mesh
 
     n_tok = int(plan.canon_cu_q[-1])
-    inv_t = [
+    inv_tok = [
         k
         for oi in range(len(plan.perm))
         for k in range(plan.canon_cu_q[plan.inv_perm[oi]], plan.canon_cu_q[plan.inv_perm[oi] + 1])
     ]
 
-    def _unp(x: Any, tail: bool = False) -> Any:
+    def _gather_host(x: Any, base_idx: List[int], n_real: int) -> Any:
         if x is None:
             return None
+        full_idx = base_idx if int(x.shape[0]) == n_real else (base_idx + list(range(n_real, int(x.shape[0]))))
         if rt_pd.is_jax_array(x):
-            import jax.numpy as jnp
+            import jax
 
-            h = x[:n_tok][jnp.asarray(inv_t, jnp.int32)]
-            return h if not tail or int(x.shape[0]) == n_tok else jnp.concatenate([h, x[n_tok:]], 0)
-        a = np.asarray(x)
-        h = a[:n_tok][inv_t]
-        return h if not tail or a.shape[0] == n_tok else np.concatenate([h, a[n_tok:]], 0)
+            arr = rt_mesh.to_host_np(jax, x)
+        else:
+            arr = np.asarray(x)
+        return np.ascontiguousarray(arr[full_idx])
+
+    if out.is_last_only:
+        n_seq = len(plan.inv_perm)
+        inv_seq = list(plan.inv_perm)
+        return SpmdForwardOutput(
+            _gather_host(out.hidden, inv_seq, n_seq),
+            _gather_gdn_state(out.gdn_states, plan.inv_perm),
+            _gather_host(out.logits, inv_seq, n_seq),
+            _gather_host(out.pre_norm_hidden, inv_seq, n_seq),
+            _gather_host(out.hidden_bf16_bucket, inv_tok, n_tok),
+            _gather_host(out.pre_norm_bf16_bucket, inv_tok, n_tok),
+            out.real_seqs,
+            out.real_tokens,
+            out.page_taps,
+            True,
+        )
 
     return SpmdForwardOutput(
-        _unp(out.hidden),
+        _gather_host(out.hidden, inv_tok, n_tok),
         _gather_gdn_state(out.gdn_states, plan.inv_perm),
-        _unp(out.logits),
-        _unp(out.pre_norm_hidden),
-        _unp(out.hidden_bf16_bucket, True),
-        _unp(out.pre_norm_bf16_bucket, True),
+        _gather_host(out.logits, inv_tok, n_tok),
+        _gather_host(out.pre_norm_hidden, inv_tok, n_tok),
+        _gather_host(out.hidden_bf16_bucket, inv_tok, n_tok),
+        _gather_host(out.pre_norm_bf16_bucket, inv_tok, n_tok),
         out.real_seqs,
         out.real_tokens,
+        out.page_taps,
+        False,
     )
 
 

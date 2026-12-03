@@ -3,21 +3,63 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+import threading
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from rtp_llm.tpu.worker.modules.base import linear as lin_mod, multimodal, norms, rope as rope_mod, sampling as mod_sampling
 from rtp_llm.tpu.worker.modules.hybrid import hyper_conn
 from rtp_llm.tpu.worker.modules.speculative import mtp as mtp_mod
 from rtp_llm.tpu.worker.runtime import aot_compile, batch_meta, layer_compile, pd_wire, spmd_mesh
-from rtp_llm.tpu.worker.weights import quant_bind, safetensors_io as stio, spec_bind
+from rtp_llm.tpu.worker.weights import ple_device, quant_bind, safetensors_io as stio, spec_bind
 
-from . import batch_types as qbt, config as qcfg, pools_store, qsa_ops, weight_patterns as qwp, weights_pools as qwl
+from . import batch_types as qbt, config as qcfg, mtp_bridge, pools_store, qsa_ops, warmup_plan, weight_patterns as qwp, weights_pools as qwl
 
 __all__ = [
-    "DeviceQsaPools", "DraftDevSeq", "MTP_SEGMENT_JIT_CONFIG_KEY", "MtpDeviceError", "MtpSegmentJitError",
-    "Qwen38MtpFace", "TAG_DRAFT_KV", "_BUCKETS", "_DP_AXIS", "_PPS_GRAIN", "_Q_BUCKETS", "_load_mtp_weights",
+    "DeviceQsaPools", "DraftDevSeq", "MTP_SEGMENT_JIT_CONFIG_KEY", "MtpDeviceError", "MtpHcWeights",
+    "MtpHeadWeights", "MtpMoeWeights", "MtpSegmentJitError", "Qwen38MtpFace", "Qwen38MtpWeights",
+    "TAG_DRAFT_KV", "_BUCKETS", "_DP_AXIS", "_PPS_GRAIN", "_Q_BUCKETS", "_load_mtp_weights",
     "_mtp_step_core", "arm_mtp_if_gated", "load_mtp_face_for_runner", "resolve_mtp_segment_jit",
 ]
+
+
+class MtpHcWeights(NamedTuple):
+    hc_norm: Any
+    mix_down: Any
+    mix_up: Any
+    block_inject: Any = None
+
+
+class MtpHeadWeights(NamedTuple):
+    pre_fc_norm_embedding: Any
+    pre_fc_norm_hidden: Any
+    fc_embedding: Any
+    fc_hidden: Any
+    mixer: MtpHcWeights
+
+
+class MtpMoeWeights(NamedTuple):
+    gate: Any
+    shared: Tuple[Any, Any, Any]
+    shared_gate: Any
+    bound: Tuple[Any, Any, Any, Any]
+
+
+class Qwen38MtpWeights(NamedTuple):
+    embed: Any
+    head: MtpHeadWeights
+    attn_hc: MtpHcWeights
+    mlp_hc: MtpHcWeights
+    qsa: qbt.QsaLayerWeights
+    moe: MtpMoeWeights
+
+
+@dataclass
+class _MtpExpertRefs:
+    q: Optional[stio.TensorRef] = None
+    scale: Optional[stio.TensorRef] = None
+    ws: Optional[stio.TensorRef] = None
+    ws2: Optional[stio.TensorRef] = None
+    inp: Optional[stio.TensorRef] = None
 
 MTP_SEGMENT_JIT_CONFIG_KEY = "qwen38_mtp_segment_jit"
 _MTP_JIT_KEY, _DP_AXIS, TAG_DRAFT_KV = "mtp_jit", "b", "draft_kv"
@@ -93,22 +135,19 @@ def _pack_mtp_meta(
     return meta
 
 
-def _hc_obj(d: Mapping[str, Any]) -> qbt.HyperConnectionWeights:
-    return qbt.HyperConnectionWeights(d["hc_norm"], d["mix_down"], d["mix_up"], None if int(d["block_inject"].shape[0]) == 0 else d["block_inject"])
+def _hc_obj(d: MtpHcWeights) -> qbt.HyperConnectionWeights:
+    bi = None if (d.block_inject is None or int(d.block_inject.shape[0]) == 0) else d.block_inject
+    return qbt.HyperConnectionWeights(d.hc_norm, d.mix_down, d.mix_up, bi)
 
 
-def _rebuild_jw(jw_rb: Any, jw_s: Sequence[Any], ep_idxs: Set[int]) -> Dict[str, Any]:
+def _rebuild_jw(jw_rb: Any, jw_s: Sequence[Any], ep_idxs: Set[int]) -> Qwen38MtpWeights:
     return jw_rb([jw_s[i].reshape(jw_s[i].shape[1:]) if i in ep_idxs else jw_s[i] for i in range(len(jw_s))])
 
 
-def _merge_pools(lax: Any, n: int, old_ps: Sequence[Any], new_ps: Sequence[Any]) -> List[Any]:
-    return [lax.psum(pn - po, _DP_AXIS) + po for po, pn in zip(old_ps, new_ps)] if n > 1 else list(new_ps)
-
-
 def _mtp_step_core(
-    jax: Any, lax: Any, jnp: Any, cfg: qcfg.Qwen38FlashNextConfig, jw: Dict[str, Any], meta: Any, multi: Any,
+    jax: Any, lax: Any, jnp: Any, cfg: qcfg.Qwen38FlashNextConfig, jw: Qwen38MtpWeights, meta: Any, multi: Any,
     topk_buf: Any, pools: Sequence[Any], *, bucket: int, q: int, pps: int, gmm_fn: Any, ep_axis: str, ep_size: int,
-    mm_embeds: Any = None, mm_mask: Any = None,
+    mm_embeds: Any = None, mm_mask: Any = None, return_writes: bool = False,
 ) -> Tuple[Any, ...]:
     b, qq, pp = int(bucket), int(q), int(pps)
     _, o_pos, o_kvl, o_ql, o_pi, o_fl, _, _ = _mtp_layout(b, qq, pp)
@@ -116,80 +155,68 @@ def _mtp_step_core(
     pages2, freeze, pad_page = meta[o_pi : o_pi + b * pp].reshape(b, pp), meta[o_fl], meta[o_fl + 1]
     h_n, kvh, d, di, hidden, hc = int(cfg.num_attention_heads), int(cfg.num_key_value_heads), int(cfg.head_dim), int(cfg.indexer_head_dim), int(cfg.hidden_size), int(cfg.hc_count)
     c, k_top, pt = int(cfg.indexer_compress_ratio), int(cfg.indexer_block_topk), int(pools[0].shape[1])
-    pb, span, nb_max = pt // c, pp * pt, pp * (pt // c)
-    ar_bq, head = jnp.arange(b * qq, dtype=jnp.int32), jw["head"]
+    pb, ar_bq, head = pt // c, jnp.arange(b * qq, dtype=jnp.int32), jw.head
     tok = jnp.where((ar_bq % qq) >= qlen[ar_bq // qq], pad_page * pt + ar_bq % pt, pages2[ar_bq // qq, pos // pt] * pt + pos % pt)
 
-    emb_w = jw["embed"]
+    emb_w = jw.embed
     emb_tok = jnp.asarray(emb_w, jnp.float32)[jnp.clip(ids, 0, max(int(emb_w.shape[0]) - 1, 0))]
     if mm_embeds is not None and mm_mask is not None:
         emb_tok = jnp.where(mm_mask.reshape(-1)[:, None], jnp.asarray(mm_embeds, jnp.float32).reshape(-1, hidden), emb_tok)
-    branch = lin_mod.bf16_dot(norms.zero_centered_rms_norm(emb_tok, head["pre_fc_norm_embedding"], out_dtype=jnp.float32, jnp=jnp, lax=lax), head["fc_embedding"], lax=lax, jnp=jnp)
-    h_nrm = norms.zero_centered_rms_norm(multi, head["pre_fc_norm_hidden"], out_dtype=jnp.float32, jnp=jnp, lax=lax)
-    h = lin_mod.bf16_dot(h_nrm.reshape(-1, hc, hidden), head["fc_hidden"], lax=lax, jnp=jnp).reshape(-1, hc * hidden) + jnp.concatenate([branch] * hc, axis=-1)
+    branch = lin_mod.bf16_dot(norms.zero_centered_rms_norm(emb_tok, head.pre_fc_norm_embedding, out_dtype=jnp.float32, jnp=jnp, lax=lax), head.fc_embedding, lax=lax, jnp=jnp)
+    h_nrm = norms.zero_centered_rms_norm(multi, head.pre_fc_norm_hidden, out_dtype=jnp.float32, jnp=jnp, lax=lax)
+    h = lin_mod.bf16_dot(h_nrm.reshape(-1, hc, hidden), head.fc_hidden, lax=lax, jnp=jnp).reshape(-1, hc * hidden) + jnp.concatenate([branch] * hc, axis=-1)
 
-    mixed, inj = hyper_conn.hc_before_bf16(jnp, lax, h, _hc_obj(jw["attn_hc"]), hidden, hc)
-    qw = jw["qsa"]
+    mixed, inj = hyper_conn.hc_before_bf16(jnp, lax, h, _hc_obj(jw.attn_hc), hidden, hc)
+    qw = jw.qsa
     _, q_idx, q_attn, gate, k_n, v_n, r_n = qsa_ops._qsa_project(jax, jnp, lax, cfg, qw, mixed)
-    p_k, p_v = pools[0].reshape(-1, kvh, d).at[tok].set(k_n.astype(pools[0].dtype)), pools[1].reshape(-1, kvh, d).at[tok].set(v_n.astype(pools[1].dtype))
-    p_b, p_r = pools[2].reshape(-1, di), pools[3].reshape(-1, di).at[tok].set(r_n.astype(pools[3].dtype))
-    cos_sp, sin_sp = qbt._cos_sin(jnp, jnp.arange(span, dtype=jnp.int32), cfg)
-    ar_k, blks_all = jnp.arange(span, dtype=jnp.int32), jnp.arange(nb_max, dtype=jnp.int32)
-    cap, rep, outs, tk_rows = (qq + c - 1) // c, h_n // kvh, [], []
+    w_k, w_v, w_r = k_n.astype(pools[0].dtype), v_n.astype(pools[1].dtype), r_n.astype(pools[3].dtype)
+    p_k, p_v = pools[0].reshape(-1, kvh, d).at[tok].set(w_k), pools[1].reshape(-1, kvh, d).at[tok].set(w_v)
+    p_b, p_r = pools[2].reshape(-1, di), pools[3].reshape(-1, di).at[tok].set(w_r)
+    outs, tk_rows, w_brs, w_bvs = [], [], [], []
     for s in range(b):
-        lo, hi, prev, qn, pgs = s * qq, (s + 1) * qq, kvl[s], qlen[s], pages2[s]
-        pos_s, now = pos[lo:hi], prev + qn
-        cq, sq = qbt._cos_sin(jnp, pos_s, cfg)
-        qi_r, q_r = rope_mod.apply_partial_rope(q_idx[lo:hi], cq, sq, jnp=jnp), rope_mod.apply_partial_rope(q_attn[lo:hi], cq, sq, jnp=jnp)
-        b0, j_v = prev // c, jnp.arange(cap, dtype=jnp.int32)
-        tj = (b0 + j_v)[:, None] * c + jnp.arange(c, dtype=jnp.int32)[None, :]
-        tcl = jnp.clip(tj, 0, span - 1)
-        pooled = norms.zero_centered_rms_norm(jnp.mean(p_r[pgs[tcl // pt] * pt + tcl % pt].astype(jnp.float32), axis=1), qw["indexer"]["k_layernorm"], out_dtype=jnp.float32, jnp=jnp, lax=lax)
-        cb, sb = qbt._cos_sin(jnp, tj[:, 0], cfg)
-        bcl = jnp.clip(b0 + j_v, 0, nb_max - 1)
-        brows = pgs[bcl // pb] * pb + bcl % pb
-        p_b = p_b.at[brows].set(jnp.where(((tj[:, 0] + c) <= now)[:, None], rope_mod.apply_partial_rope(pooled[:, None, :], cb, sb, jnp=jnp)[:, 0, :].astype(p_b.dtype), p_b[brows]))
-        sc = jnp.sum(jnp.maximum(jnp.einsum("qhd,bd->qhb", qi_r, p_b[pgs[blks_all // pb] * pb + blks_all % pb].astype(jnp.float32)), jnp.float32(0.0)), axis=1) * jnp.float32(di**-0.5)
-        k_sel = min(k_top, nb_max)
-        tv, order = lax.top_k(jnp.where((blks_all * c + c - 1)[None, :] <= pos_s[:, None], sc, jnp.float32(_NEG)), k_sel)
-        sel_n = jnp.where(tv > jnp.float32(_ATOL), order, jnp.int32(-1)).astype(jnp.int32)
-        if k_top > k_sel:
-            sel_n = jnp.pad(sel_n, ((0, 0), (0, k_top - k_sel)), constant_values=-1)
-        sel = jnp.where(freeze != 0, topk_buf[lo:hi], sel_n)
-        mask = (ar_k[None, :] <= pos_s[:, None]) & (jnp.any(sel[:, None, :] == blks_all[None, :, None], axis=-1)[:, ar_k // c] | (ar_k[None, :] >= ((pos_s + 1) // c * c)[:, None]))
-        k_r = rope_mod.apply_partial_rope(p_k[pgs[ar_k // pt] * pt + ar_k % pt].astype(jnp.float32), cos_sp, sin_sp, jnp=jnp)
-        v_r = p_v[pgs[ar_k // pt] * pt + ar_k % pt].astype(jnp.float32)
-        attn = jnp.where(mask[None, :, :], jnp.einsum("qhd,khd->hqk", q_r, jnp.repeat(k_r, rep, axis=1)) * jnp.float32(d**-0.5), jnp.finfo(jnp.float32).min)
-        ea = jnp.exp(attn - jnp.max(attn, axis=-1, keepdims=True)) * (ar_k[None, None, :] < jnp.maximum(now, jnp.int32(1)))
-        ctx = jnp.einsum("hqk,khd->qhd", ea / jnp.maximum(jnp.sum(ea, axis=-1, keepdims=True), jnp.float32(1e-30)), jnp.repeat(v_r, rep, axis=1)).reshape(qq, h_n * d)
-        outs.append(lin_mod.bf16_dot(ctx * norms.sigmoid(gate[lo:hi], jnp=jnp), qw["o_proj"], lax=lax, jnp=jnp))
-        tk_rows.append(sel)
+        lo, hi = s * qq, (s + 1) * qq
+        o_s, tk_s, br_s, bv_s, p_b = mtp_bridge.mtp_seq_attn_chunked(
+            lax, jnp, cfg, qw, q_idx[lo:hi], q_attn[lo:hi], gate[lo:hi], pos[lo:hi], kvl[s], qlen[s], pages2[s],
+            p_k, p_v, p_b, p_r, topk_buf[lo:hi], freeze, pad_page,
+            qq=qq, pp=pp, pt=pt, pb=pb, c=c, k_top=k_top, h_n=h_n, kvh=kvh, d=d, di=di, neg_val=_NEG, atol_val=_ATOL,
+        )
+        outs.append(o_s)
+        tk_rows.append(tk_s)
+        w_brs.append(br_s)
+        w_bvs.append(bv_s)
 
     h2 = hyper_conn.hc_combine_bf16(jnp, h, outs[0] if len(outs) == 1 else jnp.concatenate(outs, 0), inj)
-    mixed2, inj2 = hyper_conn.hc_before_bf16(jnp, lax, h2, _hc_obj(jw["mlp_hc"]), hidden, hc)
-    md = jw["moe"]
-    s13 = None if int(md["bound"][2].shape[0]) == 0 else md["bound"][2]
-    s2 = None if int(md["bound"][3].shape[0]) == 0 else md["bound"][3]
+    mixed2, inj2 = hyper_conn.hc_before_bf16(jnp, lax, h2, _hc_obj(jw.mlp_hc), hidden, hc)
+    md = jw.moe
+    s13 = None if int(md.bound[2].shape[0]) == 0 else md.bound[2]
+    s2 = None if int(md.bound[3].shape[0]) == 0 else md.bound[3]
     moe_o = qbt.moe_forward_qwen38(
-        jax, jnp, lax, cfg, md["gate"], md["shared"], md["shared_gate"], md["bound"][0], md["bound"][1], s13, s2, mixed2,
+        jax, jnp, lax, cfg, md.gate, md.shared, md.shared_gate, md.bound[0], md.bound[1], s13, s2, mixed2,
         ep_axis=ep_axis, ep_size=ep_size, gmm_fn=gmm_fn, quant_mode=("nvfp4" if (cfg.is_nvfp4 and s13 is not None and s2 is not None) else None), phase="mtp",
     )
     multi_out = hyper_conn.hc_combine_bf16(jnp, h2, moe_o, inj2)
-    return (
-        qbt.hc_final_mix(jnp, lax, multi_out, _hc_obj(head["mixer"]), hc, hidden), multi_out,
+    res = (
+        qbt.hc_final_mix(jnp, lax, multi_out, _hc_obj(head.mixer), hc, hidden), multi_out,
         tk_rows[0] if len(tk_rows) == 1 else jnp.concatenate(tk_rows, 0),
         p_k.reshape(pools[0].shape), p_v.reshape(pools[1].shape), p_b.reshape(pools[2].shape), p_r.reshape(pools[3].shape),
     )
+    if not return_writes:
+        return res
+    wb_r = w_brs[0] if len(w_brs) == 1 else jnp.concatenate(w_brs, 0)
+    wb_v = w_bvs[0] if len(w_bvs) == 1 else jnp.concatenate(w_bvs, 0)
+    return res + (tok, w_k, w_v, w_r, wb_r, wb_v)
 
 
 class Qwen38MtpFace:
     """Compiled DP/EP MTP draft proposer supporting NVFP4/FP8, MM commit, and multi-host SPMD."""
 
+    _err_cls = MtpDeviceError
+
     def __init__(
-        self, cfg: qcfg.Qwen38FlashNextConfig, jw_raw: Dict[str, Any], lm_head: Any, *,
+        self, cfg: qcfg.Qwen38FlashNextConfig, jw_raw: Qwen38MtpWeights, lm_head: Any, *,
         num_pages: int, page_tokens: int, n: int = 1, ep: bool = True, gmm_fn: Any = None,
         aot_on: bool = False, buckets: Sequence[int] = _BUCKETS, q_buckets: Sequence[int] = _Q_BUCKETS,
-        devices: Optional[Sequence[Any]] = None,
+        devices: Optional[Sequence[Any]] = None, propose_steps: Optional[Sequence[int]] = None,
     ) -> None:
         if min(int(num_pages), int(page_tokens), int(n)) < 1:
             raise MtpDeviceError("invalid MTP geometry")
@@ -200,9 +227,10 @@ class Qwen38MtpFace:
         self.num_pages, self.page_tokens, self.pad_page, self._n = int(num_pages), int(page_tokens), int(num_pages), int(n)
         self.buckets = tuple(int(b) for b in buckets if int(b) % self._n == 0) or (self._n,)
         self.q_buckets = tuple(int(q) for q in q_buckets) or _Q_BUCKETS
+        self._default_propose_steps = tuple(sorted({int(s) for s in propose_steps if int(s) >= 1})) if propose_steps else ()
         self._ep_active = bool(ep) and self._n >= 2 and (int(cfg.num_experts) % self._n == 0)
         self._e_l = int(cfg.num_experts) // self._n if self._ep_active else int(cfg.num_experts)
-        self._is_nvfp4 = bool(cfg.is_nvfp4) and int(jw_raw["moe"]["bound"][2].shape[0]) > 0
+        self._is_nvfp4 = bool(cfg.is_nvfp4) and int(jw_raw.moe.bound[2].shape[0]) > 0
 
         devs = list(devices) if devices is not None else list(jax.devices())
         if len(devs) < self._n:
@@ -233,13 +261,24 @@ class Qwen38MtpFace:
             )
             self._pools: List[Any] = [jax.jit(lambda _sh=sh, _dt=dt: jnp.zeros(_sh, _dt), out_shardings=self._repl)() for sh, dt in specs]
         self.pool = DeviceQsaPools(self.num_pages, self.page_tokens, int(cfg.num_key_value_heads), int(cfg.head_dim), int(cfg.indexer_head_dim), int(cfg.indexer_compress_ratio), jnp, arrays=self._pools)
-        self._tables, self._seqs, self._topk, self._idx_state_meta, self._staged_idx_state = {}, {}, {}, {}, {}
-        self._jit_owned, self._imported_pages = set(), set()
-        self._pending_idx_state_tails, self._greedy_jits, self._warmed_keys = None, {}, []
+        self._tables: Dict[int, List[int]] = {}
+        self._seqs: Dict[int, DraftDevSeq] = {}
+        self._topk: Dict[Tuple[int, int], Any] = {}
+        self._idx_state_meta: Dict[int, Tuple[int, int, int]] = {}
+        self._staged_idx_state: Dict[int, Any] = {}
+        self._jit_owned: Set[int] = set()
+        self._imported_pages: Set[int] = set()
+        self._page_cov: Dict[int, int] = {}
+        self._pending_idx_state_tails: Optional[List[Optional[int]]] = None
+        self._greedy_jits: Dict[Any, Any] = {}
+        self._warmed_keys: List[Tuple[int, int, int]] = []
+        self._pd_role: str = "both"
+        self._prefill_token_buckets: Tuple[int, ...] = ()
+        self._precompile_workers: int = 0
         self._aot = aot_compile.AotDispatcher() if bool(aot_on) else None
         self._layer_exec = self.layer_exec = layer_compile.CompiledLayerExecutor(jax=jax, aot_dispatcher=self._aot, label="qwen38_mtp")
+        self._pool_lock = threading.RLock()
         self._clone_pools_fn = jax.jit(lambda *ps: tuple(jnp.array(p, copy=True) for p in ps), out_shardings=(self._repl,) * 4)
-        self._zero_pools_fn = jax.jit(lambda *ps: tuple(jnp.zeros_like(p) for p in ps), out_shardings=(self._repl,) * 4)
 
     def _place_repl(self, leaf: Any, *, dtype: Any = None) -> Any:
         np, jax, jnp = qbt._np(), self._jax, self._xp
@@ -254,11 +293,11 @@ class Qwen38MtpFace:
     def _put_sharded(self, host_arr: Any, *, dtype: Any = None) -> Any:
         return spmd_mesh.put_host_array_to_global_sharding(self._jax, host_arr, qbt._np().shape(host_arr), self._shard_b, dtype=dtype)
 
-    def _place_weights(self, jw_raw: Dict[str, Any], is_tpu: bool) -> None:
-        np, jax, lax, jnp, P, mb = qbt._np(), self._jax, self._lax, self._xp, self._P, jw_raw["moe"]["bound"]
+    def _place_weights(self, jw_raw: Qwen38MtpWeights, is_tpu: bool) -> None:
+        np, jax, lax, jnp, P, mb = qbt._np(), self._jax, self._lax, self._xp, self._P, jw_raw.moe.bound
         nv4_q, nv4_s = ({id(mb[0]), id(mb[1])}, {id(mb[2]), id(mb[3])}) if self._is_nvfp4 else (set(), set())
         exp_ids = {id(mb[0]), id(mb[1])} | {id(mb[k]) for k in (2, 3) if int(mb[k].shape[0]) > 0}
-        emb_id, sc_dt = id(jw_raw.get("embed")), (jnp.bfloat16 if is_tpu else jnp.float32)
+        emb_id, sc_dt = id(jw_raw.embed), (jnp.bfloat16 if is_tpu else jnp.float32)
         rank_by_id = {spmd_mesh.device_id(d, i): i for i, d in enumerate(self._devices)}
         loc_pairs = [(d, rank_by_id.get(spmd_mesh.device_id(d, i), i)) for i, d in enumerate(self._shard_b.addressable_devices)]
         addr_r = list(self._repl.addressable_devices)
@@ -336,78 +375,133 @@ class Qwen38MtpFace:
         sl_d = self._place_repl(np.asarray(sub_lo, np.int32))
         self._pools[3] = self._get_idx_scatter_fn(c)(self._pools[3], vals, pg_d, sl_d)
 
+    def _record_page_cov(self, tbl: Sequence[int], dkl: int, ql: int) -> None:
+        ppt = max(1, int(self.page_tokens))
+        end_kv = max(0, int(dkl) + int(ql))
+        end_pg = (end_kv + ppt - 1) // ppt if end_kv > 0 else 0
+        for i in range(min(len(tbl), end_pg)):
+            bi = int(tbl[i])
+            cov = min(ppt, end_kv - i * ppt)
+            if int(dkl) == 0 or cov > self._page_cov.get(bi, 0):
+                self._page_cov[bi] = cov
+        if int(dkl) == 0:
+            for i in range(end_pg, len(tbl)):
+                self._page_cov.pop(int(tbl[i]), None)
+
+    def _is_prefix_covered(self, tbl: Sequence[int], dkl: int) -> bool:
+        if dkl <= 0:
+            return True
+        ppt = max(1, int(self.page_tokens))
+        need_pages = (dkl + ppt - 1) // ppt
+        if len(tbl) < need_pages:
+            return False
+        for i in range(need_pages):
+            need = ppt if i + 1 < need_pages else (dkl - i * ppt)
+            if self._page_cov.get(int(tbl[i]), 0) < need:
+                return False
+        return True
+
     def _enter(self, block_tables: Sequence[Sequence[int]], draft_kv_lens: Sequence[int]) -> List[DraftDevSeq]:
-        np = qbt._np()
-        if len(block_tables) != len(draft_kv_lens) or not block_tables:
-            raise MtpDeviceError("block_tables/draft_kv_lens empty or length mismatch")
-        d_idx, tails, self._pending_idx_state_tails, seqs = int(self._pools[3].shape[-1]), self._pending_idx_state_tails, None, []
-        for row_i, (tbl, dkl) in enumerate(zip(block_tables, draft_kv_lens)):
-            if not tbl or any(not 0 <= int(b) < self.num_pages for b in tbl):
-                raise MtpDeviceError("draft block_table invalid")
-            root = int(tbl[0])
-            st = self._seqs.get(root)
-            if st is None:
-                if int(dkl) != 0 and root not in self._imported_pages:
-                    raise MtpDeviceError(f"new draft seq (root {root}) kv_len={dkl} != 0")
-                st = self._seqs[root] = DraftDevSeq(int(dkl), np.zeros((0, d_idx), np.float32))
-                if int(dkl) > 0:
-                    self._materialize_staged_idx_state(tbl, int(dkl), tails[row_i] if (tails is not None and row_i < len(tails)) else None)
-            elif int(dkl) > st.kv_len:
-                raise MtpDeviceError(f"draft seq (root {root}) kv_len {dkl} > pool {st.kv_len}")
-            elif int(dkl) < st.kv_len:
-                st.kv_len = int(dkl)
-            self._tables[root] = [int(b) for b in tbl]
-            self._jit_owned.add(root)
-            seqs.append(st)
-        return seqs
+        with self._pool_lock:
+            np = qbt._np()
+            if len(block_tables) != len(draft_kv_lens) or not block_tables:
+                raise MtpDeviceError("block_tables/draft_kv_lens empty or length mismatch")
+            d_idx, tails, self._pending_idx_state_tails, seqs = int(self._pools[3].shape[-1]), self._pending_idx_state_tails, None, []
+            for row_i, (tbl, dkl) in enumerate(zip(block_tables, draft_kv_lens)):
+                if not tbl or any(not 0 <= int(b) < self.num_pages for b in tbl):
+                    raise MtpDeviceError("draft block_table invalid")
+                root, dkl_i = int(tbl[0]), int(dkl)
+                st = self._seqs.get(root)
+                all_cov = self._is_prefix_covered(tbl, dkl_i)
+                tail_i = tails[row_i] if (tails is not None and row_i < len(tails)) else None
+                if st is None:
+                    if dkl_i != 0 and root not in self._imported_pages and not all_cov:
+                        raise MtpDeviceError(f"new draft seq (root {root}) kv_len={dkl} != 0")
+                    for b in tbl:
+                        self._imported_pages.discard(int(b))
+                    st = self._seqs[root] = DraftDevSeq(dkl_i, np.zeros((0, d_idx), np.float32))
+                    if dkl_i > 0:
+                        self._materialize_staged_idx_state(tbl, dkl_i, tail_i)
+                elif dkl_i > st.kv_len:
+                    if root not in self._imported_pages and not all_cov:
+                        raise MtpDeviceError(f"draft seq (root {root}) kv_len {dkl} > pool {st.kv_len}")
+                    for b in tbl:
+                        self._imported_pages.discard(int(b))
+                    st.kv_len = dkl_i
+                    self._materialize_staged_idx_state(tbl, dkl_i, tail_i)
+                elif dkl_i < st.kv_len:
+                    for b in tbl:
+                        self._imported_pages.discard(int(b))
+                self._tables[root] = [int(b) for b in tbl]
+                self._jit_owned.add(root)
+                seqs.append(st)
+            return seqs
 
     def record_idx_state_blocks(self, block_tables: Sequence[Sequence[int]], state_tails: Optional[Sequence[Optional[int]]]) -> None:
-        for i, tbl in enumerate(block_tables):
-            if not tbl or (st := self._seqs.get(root := int(tbl[0]))) is None:
-                continue
-            tpg = int(tbl[min(len(tbl) - 1, max(0, st.kv_len - 1) // self.page_tokens)])
-            info = (root, tpg, int(st.kv_len))
-            self._idx_state_meta[tpg] = info
-            if state_tails is not None and i < len(state_tails) and state_tails[i] is not None:
-                self._idx_state_meta[int(state_tails[i])] = info
+        with self._pool_lock:
+            for i, tbl in enumerate(block_tables):
+                if not tbl or (st := self._seqs.get(root := int(tbl[0]))) is None:
+                    continue
+                tpg = int(tbl[min(len(tbl) - 1, max(0, st.kv_len - 1) // self.page_tokens)])
+                info = (root, tpg, int(st.kv_len))
+                self._idx_state_meta[tpg] = info
+                if state_tails is not None and i < len(state_tails) and state_tails[i] is not None:
+                    self._idx_state_meta[int(state_tails[i])] = info
 
     def kv_read_draft(self, blocks: Sequence[int], tag: str, *, tp_rank: int = 0, tp_size: int = 1) -> bytes:
-        np, idx_np = qbt._np(), qbt._np().asarray(blocks, qbt._np().int32)
-        c, di, pt = int(self.cfg.indexer_compress_ratio), int(self.cfg.indexer_head_dim), self.page_tokens
-        if tag == "draft_kv":
-            return pd_wire.read_mha_pair_rpa_bf16(self._pools[0], self._pools[1], idx_np, tp_rank, tp_size)
-        if tag == "draft_indexer_kv":
-            return pd_wire.pack_opaque_blocks(np.frombuffer(pd_wire.read_device_blocks(self._pools[2], idx_np), dtype=np.float32).reshape(len(blocks), pt // c, di), dtype="bfloat16")
-        if tag != "draft_indexer_state":
-            raise ValueError(f"unsupported draft kv tag {tag!r}")
-        out = np.zeros((len(blocks), 2 * c, di), np.float32)
-        for i, bi in enumerate(int(b) for b in blocks):
-            if bi in self._staged_idx_state:
-                out[i, :c] = self._staged_idx_state[bi][:c]
-            elif (info := self._idx_state_meta.get(bi)) is not None and info[2] > 0 and (info[2] % c) != 0:
-                sub_lo = (((info[2] - 1) % pt) // c) * c
-                out[i, :c] = np.frombuffer(pd_wire.read_device_blocks(self._pools[3], np.asarray([info[1]], np.int32)), dtype=np.float32).reshape(pt, di)[sub_lo : sub_lo + c]
-        return pd_wire.pack_opaque_blocks(out, dtype="float32")
+        with self._pool_lock:
+            np, idx_np = qbt._np(), qbt._np().asarray(blocks, qbt._np().int32)
+            c, di, pt = int(self.cfg.indexer_compress_ratio), int(self.cfg.indexer_head_dim), self.page_tokens
+            if tag == "draft_kv":
+                return pd_wire.read_mha_pair_rpa_bf16(self._pools[0], self._pools[1], idx_np, tp_rank, tp_size)
+            if tag == "draft_indexer_kv":
+                return pd_wire.pack_opaque_blocks(np.frombuffer(pd_wire.read_device_blocks(self._pools[2], idx_np), dtype=np.float32).reshape(len(blocks), pt // c, di), dtype="bfloat16")
+            if tag != "draft_indexer_state":
+                raise ValueError(f"unsupported draft kv tag {tag!r}")
+            out = np.zeros((len(blocks), 2 * c, di), np.float32)
+            for i, bi in enumerate(int(b) for b in blocks):
+                if bi in self._staged_idx_state:
+                    out[i, :c] = self._staged_idx_state[bi][:c]
+                elif (info := self._idx_state_meta.get(bi)) is not None and info[2] > 0 and (info[2] % c) != 0:
+                    sub_lo = (((info[2] - 1) % pt) // c) * c
+                    out[i, :c] = np.frombuffer(pd_wire.read_device_blocks(self._pools[3], np.asarray([info[1]], np.int32)), dtype=np.float32).reshape(pt, di)[sub_lo : sub_lo + c]
+            return pd_wire.pack_opaque_blocks(out, dtype="float32")
 
     def kv_write_draft(self, blocks: Sequence[int], payload: bytes, tag: str, *, tp_rank: int = 0, tp_size: int = 1) -> int:
-        np, idx_np = qbt._np(), qbt._np().asarray(blocks, qbt._np().int32)
-        c, di, pt = int(self.cfg.indexer_compress_ratio), int(self.cfg.indexer_head_dim), self.page_tokens
-        if tag == "draft_kv":
-            self._pools[0], self._pools[1] = pd_wire.write_mha_pair_rpa_bf16(self._pools[0], self._pools[1], idx_np, payload, tp_rank, tp_size)
-            self._imported_pages.update(int(b) for b in blocks)
-        elif tag == "draft_indexer_kv":
-            unp = pd_wire.unpack_opaque_blocks(payload, count=len(blocks), elem_shape=(pt // c, di), dtype="bfloat16")
-            self._pools[2] = pd_wire.write_device_blocks(self._pools[2], idx_np, np.ascontiguousarray(unp, np.float32).tobytes(), (pt // c, di), count=len(blocks))
-        elif tag == "draft_indexer_state":
-            arr = pd_wire.unpack_opaque_blocks(payload, count=len(blocks), elem_shape=(2 * c, di), dtype="float32")
-            for i, b in enumerate(blocks):
-                self._staged_idx_state[int(b)] = np.ascontiguousarray(arr[i, :c], np.float32)
-        else:
-            raise ValueError(f"unsupported draft kv tag {tag!r}")
-        return len(payload)
+        with self._pool_lock:
+            np, idx_np = qbt._np(), qbt._np().asarray(blocks, qbt._np().int32)
+            c, di, pt = int(self.cfg.indexer_compress_ratio), int(self.cfg.indexer_head_dim), self.page_tokens
+            if tag == "draft_kv":
+                self._pools[0], self._pools[1] = pd_wire.write_mha_pair_rpa_bf16(self._pools[0], self._pools[1], idx_np, payload, tp_rank, tp_size)
+                for b in blocks:
+                    bi = int(b)
+                    self._seqs.pop(bi, None)
+                    self._tables.pop(bi, None)
+                    self._idx_state_meta.pop(bi, None)
+                    self._imported_pages.add(bi)
+                    self._page_cov[bi] = max(self._page_cov.get(bi, 0), max(1, int(self.page_tokens)))
+            elif tag == "draft_indexer_kv":
+                unp = pd_wire.unpack_opaque_blocks(payload, count=len(blocks), elem_shape=(pt // c, di), dtype="bfloat16")
+                self._pools[2] = pd_wire.write_device_blocks(self._pools[2], idx_np, np.ascontiguousarray(unp, np.float32).tobytes(), (pt // c, di), count=len(blocks))
+            elif tag == "draft_indexer_state":
+                arr = pd_wire.unpack_opaque_blocks(payload, count=len(blocks), elem_shape=(2 * c, di), dtype="float32")
+                for i, b in enumerate(blocks):
+                    self._staged_idx_state[int(b)] = np.ascontiguousarray(arr[i, :c], np.float32)
+            else:
+                raise ValueError(f"unsupported draft kv tag {tag!r}")
+            return len(payload)
 
     def _call_aot(self, key: Any, fn: Any, dyn: Tuple[Any, ...], stable: Any, pools: Tuple[Any, ...]) -> Any:
-        return self._aot.call(key, fn, dyn, stable, pools) if self._aot is not None else fn(*dyn, stable, *pools)
+        if self._aot is not None:
+            return self._aot.call(key, fn, dyn, stable, pools)
+        lkey = ("mtp_step", *key[1:]) if (type(key) is tuple and len(key) == 4 and key[0] == "mtp_dp_ep") else key
+        if (comp := self._layer_exec._compiled.get(lkey)) is not None:
+            if type(lkey) is tuple and lkey and lkey[0] == "mtp_propose":
+                exp_meta = _mtp_layout(int(lkey[1]) // self._n, 1, int(lkey[3]))[-1]
+                if int(dyn[0].shape[1]) != exp_meta:
+                    return fn(*dyn, stable, *pools)
+            return comp(*dyn, stable, *pools)
+        return fn(*dyn, stable, *pools)
 
     def _step_fn(self, bucket: int, q: int, pps: int, *, with_mm: bool = False) -> Any:
         key = ("mtp_step_mm" if with_mm else "mtp_step", int(bucket), int(q), int(pps))
@@ -419,11 +513,11 @@ class Qwen38MtpFace:
             ep_ax, ep_sz = (_DP_AXIS if self._ep_active else ""), (self._n if self._ep_active else 1)
 
             def _exec(meta_l, multi_l, topk_l, jw_s, p0, p1, p2, p3, mm_e=None, mm_m=None):
-                s_l, m_o, tk_o, *p_o = _mtp_step_core(
+                s_l, m_o, tk_o, p0o, p1o, p2o, p3o, wt, wk, wv, wr, wbr, wbv = _mtp_step_core(
                     jax, lax, jnp, cfg, _rebuild_jw(jw_rb, jw_s, ep_idxs), meta_l.reshape(-1), multi_l, topk_l, (p0, p1, p2, p3),
-                    bucket=b_loc, q=qq, pps=pp, gmm_fn=gmm, ep_axis=ep_ax, ep_size=ep_sz, mm_embeds=mm_e, mm_mask=mm_m,
+                    bucket=b_loc, q=qq, pps=pp, gmm_fn=gmm, ep_axis=ep_ax, ep_size=ep_sz, mm_embeds=mm_e, mm_mask=mm_m, return_writes=True,
                 )
-                return (s_l, m_o, tk_o, *_merge_pools(lax, n, (p0, p1, p2, p3), p_o))
+                return (s_l, m_o, tk_o, *mtp_bridge.merge_pools_slices(lax, jnp, n, (p0, p1, p2, p3), (p0o, p1o, p2o, p3o), wt, wk, wv, wr, wbr, wbv))
 
             body = (lambda m, h, tk, me, mk, jw, p0, p1, p2, p3: _exec(m, h, tk, jw, p0, p1, p2, p3, me, mk)) if with_mm else (lambda m, h, tk, jw, p0, p1, p2, p3: _exec(m, h, tk, jw, p0, p1, p2, p3))
             in_sp = (P(_DP_AXIS),) * (5 if with_mm else 3) + (self._jw_specs, P(), P(), P(), P())
@@ -431,8 +525,8 @@ class Qwen38MtpFace:
 
         return self._layer_exec.get_or_build(key, _build, donate_argnums=((6, 7, 8, 9) if with_mm else (4, 5, 6, 7)))
 
-    def _propose_fn(self, bucket: int, steps: int, pps: int, skip_topk: bool, return_logits: bool) -> Any:
-        key = ("mtp_propose", int(bucket), int(steps), int(pps), bool(skip_topk), bool(return_logits))
+    def _propose_fn(self, bucket: int, steps: int, pps: int, skip_topk: bool, return_logits: bool, include_seed_tok: bool = False) -> Any:
+        key = ("mtp_propose", int(bucket), int(steps), int(pps), bool(skip_topk), bool(return_logits), bool(include_seed_tok))
 
         def _build() -> Any:
             P, lax, jax, jnp = self._P, self._lax, self._jax, self._xp
@@ -444,11 +538,12 @@ class Qwen38MtpFace:
             def body(meta_l, multi_l, topk_l, w_st, p0, p1, p2, p3):
                 jw_s, lm_nk = w_st
                 jw, meta_cur, m_cur, tk_cur = _rebuild_jw(jw_rb, jw_s, ep_idxs), meta_l.reshape(-1), multi_l, topk_l
+                seed_toks = meta_cur[:b_loc].astype(jnp.int32)
                 act = meta_cur[o_ql : o_ql + b_loc] > 0
                 act_i, tok_steps, m_steps, lg_steps = act.astype(jnp.int32), [], [], []
                 for si in range(st_n):
-                    s_l, m_o, tk_cur, *p_o = _mtp_step_core(jax, lax, jnp, cfg, jw, meta_cur, m_cur, tk_cur, (p0, p1, p2, p3), bucket=b_loc, q=1, pps=pp, gmm_fn=gmm, ep_axis=ep_ax, ep_size=ep_sz)
-                    p0, p1, p2, p3 = _merge_pools(lax, n, (p0, p1, p2, p3), p_o)
+                    s_l, m_o, tk_cur, p0o, p1o, p2o, p3o, wt, wk, wv, wr, wbr, wbv = _mtp_step_core(jax, lax, jnp, cfg, jw, meta_cur, m_cur, tk_cur, (p0, p1, p2, p3), bucket=b_loc, q=1, pps=pp, gmm_fn=gmm, ep_axis=ep_ax, ep_size=ep_sz, return_writes=True)
+                    p0, p1, p2, p3 = mtp_bridge.merge_pools_slices(lax, jnp, n, (p0, p1, p2, p3), (p0o, p1o, p2o, p3o), wt, wk, wv, wr, wbr, wbv)
                     if return_logits:
                         lg = lax.dot_general(s_l.astype(lm_nk.dtype), lm_nk, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
                         nxt_tok = jnp.argmax(lg, axis=-1).astype(jnp.int32)
@@ -460,7 +555,8 @@ class Qwen38MtpFace:
                     if si + 1 < st_n:
                         meta_cur = meta_cur.at[:b_loc].set(jnp.where(act, nxt_tok, jnp.int32(0))).at[o_pos : o_pos + b_loc].set(meta_cur[o_pos : o_pos + b_loc] + act_i).at[o_kvl : o_kvl + b_loc].set(meta_cur[o_kvl : o_kvl + b_loc] + act_i).at[o_fl].set(jnp.int32(1 if skip_topk else 0))
                         m_cur = jnp.where(act[:, None], m_o, jnp.float32(0.0))
-                return (jnp.stack(tok_steps, axis=1), jnp.stack(m_steps, axis=1), (jnp.stack(lg_steps, axis=1) if return_logits else jnp.zeros((1,), jnp.float32)), tk_cur, p0, p1, p2, p3)
+                tok_out = jnp.stack([seed_toks] + tok_steps, axis=1) if include_seed_tok else jnp.stack(tok_steps, axis=1)
+                return (tok_out, jnp.stack(m_steps, axis=1), (jnp.stack(lg_steps, axis=1) if return_logits else jnp.zeros((1,), jnp.float32)), tk_cur, p0, p1, p2, p3)
 
             return spmd_mesh.shard_map_compat(
                 jax, body, mesh=self._mesh,
@@ -480,17 +576,19 @@ class Qwen38MtpFace:
         self, bucket: int, q: int, pps: int, meta_stack: Any, multi: Any, *,
         adopt: bool = True, pools_in: Optional[Sequence[Any]] = None, mm_embeds: Any = None, mm_mask: Any = None,
     ) -> Tuple[Any, Any, Any, Tuple[Any, ...]]:
-        np, b, qq, pp = qbt._np(), int(bucket), int(q), int(pps)
-        tk, mi = self._topk_buf(b, qq), self._put_sharded(meta_stack)
-        hi = self._jax.device_put(multi.astype(self._xp.float32), self._shard_b) if mtp_mod._is_jax_array(multi) else self._put_sharded(np.asarray(multi, np.float32))
-        p_arg = tuple(pools_in) if pools_in is not None else (tuple(self._pools) if adopt else self._clone_pools_fn(*self._pools))
-        has_mm = mm_embeds is not None and mm_mask is not None
-        fn = self._step_fn(b, qq, pp, with_mm=has_mm)
-        dyn = (mi, hi, tk, self._put_sharded(np.asarray(mm_embeds, np.float32)), self._put_sharded(np.asarray(mm_mask, bool))) if has_mm else (mi, hi, tk)
-        out = self._call_aot(("mtp_dp_ep_mm" if has_mm else "mtp_dp_ep", b, qq, pp), fn, dyn, self._jw_stable, p_arg)
-        if adopt and pools_in is None:
-            self._pools[:], self._topk[(b, qq)] = list(out[3:]), out[2]
-        return out[0], out[1], out[2], tuple(out[3:])
+        with self._pool_lock:
+            np, b, qq, pp = qbt._np(), int(bucket), int(q), int(pps)
+            tk = self._topk_buf(b, qq)
+            mi = meta_stack if mtp_mod._is_jax_array(meta_stack) else self._put_sharded(meta_stack)
+            hi = self._jax.device_put(multi.astype(self._xp.float32), self._shard_b) if mtp_mod._is_jax_array(multi) else self._put_sharded(np.asarray(multi, np.float32))
+            p_arg = tuple(pools_in) if pools_in is not None else (tuple(self._pools) if adopt else self._clone_pools_fn(*self._pools))
+            has_mm = mm_embeds is not None and mm_mask is not None
+            fn = self._step_fn(b, qq, pp, with_mm=has_mm)
+            dyn = (mi, hi, tk, self._put_sharded(np.asarray(mm_embeds, np.float32)), self._put_sharded(np.asarray(mm_mask, bool))) if has_mm else (mi, hi, tk)
+            out = self._call_aot(("mtp_dp_ep_mm" if has_mm else "mtp_dp_ep", b, qq, pp), fn, dyn, self._jw_stable, p_arg)
+            if adopt and pools_in is None:
+                self._pools[:], self._topk[(b, qq)] = list(out[3:]), out[2]
+            return out[0], out[1], out[2], tuple(out[3:])
 
     def _pack_ranks(
         self, bucket: int, q: int, pps: int, ids: Sequence[int], pos: Sequence[int], kv_lens: Sequence[int],
@@ -507,15 +605,22 @@ class Qwen38MtpFace:
 
     def _greedy(self, sample_rows: Any, *, return_logits: bool = False) -> Tuple[Any, Optional[Any]]:
         np, xp, lax, jax = qbt._np(), self._xp, self._lax, self._jax
-        x_dev = self._place_repl(np.asarray(sample_rows, np.float32))
+        rows_np = np.asarray(sample_rows, np.float32)
+        n_r = int(rows_np.shape[0])
+        b_pad = self._pick_bucket(max(1, n_r))
+        if n_r < b_pad:
+            pad_r = np.zeros((b_pad, int(rows_np.shape[1])), np.float32)
+            pad_r[:n_r] = rows_np
+            rows_np = pad_r
+        x_dev = self._place_repl(rows_np)
         if not return_logits:
-            return spmd_mesh.to_host_np(jax, mod_sampling.compiled_greedy_sample_chunked(x_dev, self._lm_head_nk), dtype=np.int64), None
+            return spmd_mesh.to_host_np(jax, mod_sampling.compiled_greedy_sample_chunked(x_dev, self._lm_head_nk), dtype=np.int64)[:n_r], None
         fn = self._greedy_jits.setdefault(
-            True,
+            (True, b_pad),
             jax.jit(lambda x, w: (lambda lg: (lg, xp.argmax(lg, axis=-1)))(lax.dot_general(x.astype(w.dtype), w, (((1,), (1,)), ((), ())), preferred_element_type=xp.float32)), out_shardings=(self._repl, self._repl)),
         )
         lg, arg = fn(x_dev, self._lm_head_nk)
-        return spmd_mesh.to_host_np(jax, arg, dtype=np.int64), spmd_mesh.to_host_np(jax, lg, dtype=np.float32)
+        return spmd_mesh.to_host_np(jax, arg, dtype=np.int64)[:n_r], spmd_mesh.to_host_np(jax, lg, dtype=np.float32)[:n_r]
 
     def sample_tokens(
         self, hidden_or_logits: Any, *, temperatures: Any = None, top_ks: Any = None, top_ps: Any = None,
@@ -528,8 +633,26 @@ class Qwen38MtpFace:
     def _pick_bucket(self, batch: int) -> int:
         return next((b for b in self.buckets if b >= batch), ((batch + self._n - 1) // self._n) * self._n)
 
+    def _draft_pps_bucket(self, pages_needed: int) -> int:
+        need = max(1, int(pages_needed))
+        valid = self.valid_pps_buckets()
+        return next((b for b in valid if need <= b), valid[-1])
+
+    def valid_pps_buckets(self) -> Tuple[int, ...]:
+        cap = max(1, int(self.num_pages))
+        out = [p for p in (8, 32, 64) if p <= cap]
+        p2 = 128
+        while p2 <= cap:
+            out.append(p2)
+            p2 *= 2
+        if not out:
+            return (8,)
+        if cap > 64 and cap not in out:
+            out.append(cap)
+        return tuple(out)
+
     def _pps_for(self, kv_lens: Sequence[int], extra: int) -> int:
-        return max(_PPS_GRAIN, -(-max((k + extra + self.page_tokens - 1) // self.page_tokens for k in kv_lens) // _PPS_GRAIN) * _PPS_GRAIN)
+        return self._draft_pps_bucket(max((int(k) + int(extra) + self.page_tokens - 1) // self.page_tokens for k in kv_lens))
 
     def _prep_commit(
         self, accepted_tokens: Sequence[Sequence[int]], block_tables: Sequence[Sequence[int]], draft_kv_lens: Sequence[int],
@@ -547,13 +670,14 @@ class Qwen38MtpFace:
 
     def _next_commit_chunk(
         self, offs: Sequence[int], ql: Sequence[int], dkl: Sequence[int], tables: Sequence[Sequence[int]],
-        acc: Sequence[Sequence[int]], chunk_q: int,
+        acc: Sequence[Sequence[int]], chunk_q: int, *, q_buckets: Optional[Sequence[int]] = None,
     ) -> Tuple[List[int], List[int], int, int, List[int], List[Sequence[int]], int, List[int], List[int]]:
         act = [s for s in range(len(ql)) if offs[s] < ql[s]]
         cql = [min(chunk_q, ql[s] - offs[s]) for s in act]
-        cqb, cb = next(qb for qb in self.q_buckets if qb >= max(cql)), self._pick_bucket(len(act))
+        qb_list = self.q_buckets if q_buckets is None else q_buckets
+        cqb, cb = next(qb for qb in qb_list if qb >= max(cql)), self._pick_bucket(len(act))
         cdkl, ctbl = [dkl[s] + offs[s] for s in act], [tables[s] for s in act]
-        cpps = max(_PPS_GRAIN, -(-max((cdkl[j] + cql[j] + self.page_tokens - 1) // self.page_tokens for j in range(len(act))) // _PPS_GRAIN) * _PPS_GRAIN)
+        cpps = self._draft_pps_bucket(max((cdkl[j] + cql[j] + self.page_tokens - 1) // self.page_tokens for j in range(len(act))))
         id_p, po_p = [0] * (len(act) * cqb), [0] * (len(act) * cqb)
         for j, s in enumerate(act):
             o, qs = offs[s], cql[j]
@@ -577,145 +701,92 @@ class Qwen38MtpFace:
         emb, msk = multimodal.scatter_mm_slices_np(feats_np, locs, (cb * cqb,), hidden, placements)
         return (emb, msk) if bool(msk.any()) else (None, None)
 
-    def _exec_propose(self, bucket: int, steps: int, pps: int, mi: Any, hi: Any, skip_topk: bool, return_logits: bool) -> Any:
-        tk = self._topk_buf(bucket, 1)
-        fn = self._propose_fn(bucket, steps, pps, bool(skip_topk), bool(return_logits))
-        out = self._call_aot(("mtp_propose", bucket, steps, pps, bool(skip_topk), bool(return_logits)), fn, (mi, hi, tk), self._propose_stable, tuple(self._pools))
-        self._pools[:], self._topk[(bucket, 1)] = list(out[4:]), out[3]
-        return out
+    def _exec_propose(
+        self, bucket: int, steps: int, pps: int, mi: Any, hi: Any, skip_topk: bool, return_logits: bool,
+        *, include_seed_tok: bool = False,
+    ) -> Any:
+        with self._pool_lock:
+            tk = self._topk_buf(bucket, 1)
+            fn = self._propose_fn(bucket, steps, pps, bool(skip_topk), bool(return_logits), include_seed_tok=bool(include_seed_tok))
+            out = self._call_aot(("mtp_propose", bucket, steps, pps, bool(skip_topk), bool(return_logits), bool(include_seed_tok)), fn, (mi, hi, tk), self._propose_stable, tuple(self._pools))
+            self._pools[:], self._topk[(bucket, 1)] = list(out[4:]), out[3]
+            return out
 
-    def warmup(self, pps: int = _PPS_GRAIN) -> List[Tuple[int, int, int]]:
-        np, keys, cur_pools = qbt._np(), [], list(self._zero_pools_fn(*self._pools))
-        for b in self.buckets:
-            for q in self.q_buckets:
-                ms = np.stack([_pack_mtp_meta(b // self._n, q, pps, [0] * q, [0] * q, [0], [0], [[]], 0, self.pad_page)] * self._n, 0)
-                zero_h = np.zeros((b * q, int(self.cfg.hc_dim)), np.float32)
-                for _ in range(2 if self._aot is not None else 1):
-                    _, _, _, cur_pools = self._run(b, q, pps, ms, zero_h, adopt=False, pools_in=cur_pools)
-                keys.append((b, q, int(pps)))
-        self._warmed_keys = keys
-        return keys
+    def warmup(
+        self, pps: Optional[int] = None, *, pps_ladder: Optional[Sequence[int]] = None,
+        propose_steps: Optional[Sequence[int]] = None, include_propose_modes: Sequence[bool] = (False, True),
+        workers: int = 0,
+    ) -> List[Tuple[int, int, int]]:
+        with self._pool_lock:
+            eff_w = int(workers) if int(workers) > 0 else int(self._precompile_workers)
+            return list(warmup_plan.run_mtp_warmup_plan(
+                self, pps=pps, pps_ladder=pps_ladder, propose_steps=propose_steps,
+                include_propose_modes=include_propose_modes, include_prefill_q_buckets=True,
+                bridge_prewarm_fn=_prewarm_mtp_bridge_jobs, workers=eff_w,
+            ).warmed)
 
     def propose(
         self, seed_tokens: Sequence[int], kv_or_hiddens: Any = None, num_or_tables: Any = None,
         draft_kv_lens: Any = None, num_tokens: Optional[int] = None, *, seed_hiddens: Any = None,
         block_tables: Any = None, return_logits: bool = False, skip_topk: bool = True,
     ) -> mtp_mod.MtpProposalResult:
-        np = qbt._np()
-        if type(kv_or_hiddens) is mtp_mod.DraftKVState or (draft_kv_lens is None and block_tables is None and num_tokens is None):
-            sh, bt, dkl_raw, n_tok = kv_or_hiddens.seed_hiddens, kv_or_hiddens.block_tables, kv_or_hiddens.draft_kv_lens, int(num_or_tables)
-        else:
-            sh, bt = (seed_hiddens if seed_hiddens is not None else kv_or_hiddens), (block_tables if block_tables is not None else num_or_tables)
-            dkl_raw, n_tok = draft_kv_lens, int(num_tokens or 1)
-        batch, expect, steps = len(seed_tokens), int(self.cfg.hc_dim), n_tok - 1
-        seed = (spmd_mesh.to_host_np(self._jax, sh, dtype=np.float32) if mtp_mod._is_jax_array(sh) else np.asarray(sh, np.float32)).reshape(batch, -1)
-        if n_tok < 1 or seed.shape != (batch, expect):
-            raise MtpDeviceError("invalid propose args")
-        tables, dkl = [[int(b) for b in r] for r in bt], [int(k) for k in dkl_raw]
-        seqs, cur = self._enter(tables, dkl), [int(t) for t in seed_tokens]
-        if steps == 0:
-            return mtp_mod.MtpProposalResult(np.asarray([[t] for t in cur], np.int64), np.zeros((batch, 0, expect), np.float32), list(dkl), None)
-        bucket, pps = self._pick_bucket(batch), self._pps_for(dkl, steps)
-        cur_m = np.zeros((bucket, expect), np.float32)
-        cur_m[:batch] = seed
-        meta0 = self._pack_ranks(bucket, 1, pps, cur, dkl, dkl, [1] * batch, tables, 0)
-        out = self._exec_propose(bucket, steps, pps, self._put_sharded(meta0), self._put_sharded(cur_m), skip_topk, return_logits)
-        toks_np = spmd_mesh.to_host_np(self._jax, out[0], dtype=np.int64)[:batch]
-        shs_np = spmd_mesh.to_host_np(self._jax, out[1], dtype=np.float32)[:batch]
-        logs_np = spmd_mesh.to_host_np(self._jax, out[2], dtype=np.float32)[:batch] if return_logits else None
-        for st in seqs:
-            st.kv_len += steps
-        return mtp_mod.MtpProposalResult(np.concatenate([np.asarray(cur, np.int64)[:, None], toks_np], axis=1), shs_np, [k + steps for k in dkl], logs_np)
+        with self._pool_lock:
+            np = qbt._np()
+            if type(kv_or_hiddens) is mtp_mod.DraftKVState or (draft_kv_lens is None and block_tables is None and num_tokens is None):
+                sh, bt, dkl_raw, n_tok = kv_or_hiddens.seed_hiddens, kv_or_hiddens.block_tables, kv_or_hiddens.draft_kv_lens, int(num_or_tables)
+            else:
+                sh, bt = (seed_hiddens if seed_hiddens is not None else kv_or_hiddens), (block_tables if block_tables is not None else num_or_tables)
+                dkl_raw, n_tok = draft_kv_lens, int(num_tokens or 1)
+            batch, expect, steps = len(seed_tokens), int(self.cfg.hc_dim), n_tok - 1
+            seed = (spmd_mesh.to_host_np(self._jax, sh, dtype=np.float32) if mtp_mod._is_jax_array(sh) else np.asarray(sh, np.float32)).reshape(batch, -1)
+            if n_tok < 1 or seed.shape != (batch, expect):
+                raise MtpDeviceError("invalid propose args")
+            tables, dkl = [[int(b) for b in r] for r in bt], [int(k) for k in dkl_raw]
+            seqs, cur = self._enter(tables, dkl), [int(t) for t in seed_tokens]
+            if steps == 0:
+                return mtp_mod.MtpProposalResult(np.asarray([[t] for t in cur], np.int64), np.zeros((batch, 0, expect), np.float32), list(dkl), None)
+            bucket, pps = self._pick_bucket(batch), self._pps_for(dkl, steps)
+            cur_m = np.zeros((bucket, expect), np.float32)
+            cur_m[:batch] = seed
+            meta0 = self._pack_ranks(bucket, 1, pps, cur, dkl, dkl, [1] * batch, tables, 0)
+            out = self._exec_propose(bucket, steps, pps, self._put_sharded(meta0), self._put_sharded(cur_m), skip_topk, return_logits)
+            toks_np = spmd_mesh.to_host_np(self._jax, out[0], dtype=np.int64)[:batch]
+            shs_np = spmd_mesh.to_host_np(self._jax, out[1], dtype=np.float32)[:batch]
+            logs_np = spmd_mesh.to_host_np(self._jax, out[2], dtype=np.float32)[:batch] if return_logits else None
+            for st in seqs:
+                st.kv_len += steps
+            return mtp_mod.MtpProposalResult(np.concatenate([np.asarray(cur, np.int64)[:, None], toks_np], axis=1), shs_np, [k + steps for k in dkl], logs_np)
 
     def commit(
         self, accepted_tokens: Sequence[Sequence[int]], paired_hiddens: Any, block_tables: Sequence[Sequence[int]],
         draft_kv_lens: Sequence[int], *, mm_features: Optional[Sequence[Any]] = None, mm_feature_locs: Optional[Sequence[int]] = None,
+        skip_greedy: bool = False,
     ) -> mtp_mod.MtpCommitResult:
-        np = qbt._np()
-        acc, batch, expect, ql, tables, dkl, seqs, seq_base = self._prep_commit(accepted_tokens, block_tables, draft_kv_lens)
-        flat_p = mtp_mod.flatten_paired_hiddens(paired_hiddens)
-        paired = spmd_mesh.to_host_np(self._jax, flat_p, dtype=np.float32) if mtp_mod._is_jax_array(flat_p) else np.asarray(flat_p, np.float32)
-        if paired.shape != (sum(ql), expect):
-            raise MtpDeviceError("invalid commit paired_hiddens shape")
-        offs, chunk_q, h_ch, m_ch = [0] * batch, max(self.q_buckets), [[] for _ in range(batch)], [[] for _ in range(batch)]
-        while any(offs[s] < ql[s] for s in range(batch)):
-            act, cql, cqb, cb, cdkl, ctbl, cpps, id_p, po_p = self._next_commit_chunk(offs, ql, dkl, tables, acc, chunk_q)
-            mi = np.zeros((cb * cqb, expect), np.float32)
-            for j, s in enumerate(act):
-                mi[j * cqb : j * cqb + cql[j]] = paired[seq_base[s] + offs[s] : seq_base[s] + offs[s] + cql[j]]
-            mm_emb, mm_msk = self._build_chunk_mm(act, offs, cql, cqb, cb, seq_base, mm_features, mm_feature_locs)
-            samp, mout, _, _ = self._run(cb, cqb, cpps, self._pack_ranks(cb, cqb, cpps, id_p, po_p, cdkl, cql, ctbl, 0), mi, mm_embeds=mm_emb, mm_mask=mm_msk)
-            snp, mnp = spmd_mesh.to_host_np(self._jax, samp), spmd_mesh.to_host_np(self._jax, mout)
-            for j, s in enumerate(act):
-                h_ch[s].append(snp[j * cqb : j * cqb + cql[j]])
-                m_ch[s].append(mnp[j * cqb : j * cqb + cql[j]])
-                offs[s] += cql[j]
-        h_rows = [c[0] if len(c) == 1 else np.concatenate(c, 0) for c in h_ch]
-        m_rows = [c[0] if len(c) == 1 else np.concatenate(c, 0) for c in m_ch]
-        for s in range(batch):
-            seqs[s].kv_len = dkl[s] + ql[s]
-        return mtp_mod.MtpCommitResult(h_rows, [int(x) for x in self._greedy(np.stack([h_rows[s][-1] for s in range(batch)], 0))[0]], np.stack([m_rows[s][-1] for s in range(batch)], 0), m_rows, ql)
+        res, _ = mtp_bridge.commit_fast(
+            self, accepted_tokens, paired_hiddens, block_tables, draft_kv_lens,
+            mm_features=mm_features, mm_feature_locs=mm_feature_locs, skip_greedy=skip_greedy, last_only_rows=False,
+        )
+        return res
 
     def commit_and_propose_device(
         self, accepted_tokens: Sequence[Sequence[int]], paired_hiddens: Any, block_tables: Sequence[Sequence[int]],
         draft_kv_lens: Sequence[int], num_tokens: int, *, skip_topk: bool = True,
         mm_features: Optional[Sequence[Any]] = None, mm_feature_locs: Optional[Sequence[int]] = None,
     ) -> Tuple[Any, Any, Any, Any]:
-        np, jax, xp = qbt._np(), self._jax, self._xp
-        if int(num_tokens) < 1:
-            raise MtpDeviceError("invalid commit_and_propose num_tokens")
-        acc, batch, expect, ql, tables, dkl, seqs, seq_base = self._prep_commit(accepted_tokens, block_tables, draft_kv_lens)
-        raw_p = mtp_mod.flatten_paired_hiddens(paired_hiddens) if type(paired_hiddens) is mtp_mod.DevicePairedHiddens else paired_hiddens
-        p_dev = jax.device_put(raw_p.astype(xp.float32), self._repl) if mtp_mod._is_jax_array(raw_p) else self._place_repl(np.asarray(mtp_mod.flatten_paired_hiddens(raw_p), np.float32))
-        if tuple(int(d) for d in p_dev.shape) != (sum(ql), expect):
-            raise MtpDeviceError("invalid commit_and_propose paired_hiddens shape")
-        offs, chunk_q = [0] * batch, max(self.q_buckets)
-        last_s_dev, last_m_dev = self._place_repl(np.zeros((batch, int(self.cfg.hidden_size)), np.float32)), self._place_repl(np.zeros((batch, expect), np.float32))
-        while any(offs[s] < ql[s] for s in range(batch)):
-            act, cql, cqb, cb, cdkl, ctbl, cpps, id_p, po_p = self._next_commit_chunk(offs, ql, dkl, tables, acc, chunk_q)
-            dst_ix = [r for j, _s in enumerate(act) for r in range(j * cqb, j * cqb + cql[j])]
-            src_ix = [r for j, s in enumerate(act) for r in range(seq_base[s] + offs[s], seq_base[s] + offs[s] + cql[j])]
-            pk_fn = self._greedy_jits.setdefault(("dev_pack", cb * cqb, expect, len(dst_ix)), jax.jit(lambda src, di, si, _nr=cb * cqb, _h=expect: xp.zeros((_nr, _h), xp.float32).at[di].set(src[si]), out_shardings=self._shard_b))
-            mi_dev = pk_fn(p_dev, self._place_repl(np.asarray(dst_ix, np.int32)), self._place_repl(np.asarray(src_ix, np.int32)))
-            mm_emb, mm_msk = self._build_chunk_mm(act, offs, cql, cqb, cb, seq_base, mm_features, mm_feature_locs)
-            samp, mout, _, _ = self._run(cb, cqb, cpps, self._pack_ranks(cb, cqb, cpps, id_p, po_p, cdkl, cql, ctbl, 0), mi_dev, mm_embeds=mm_emb, mm_mask=mm_msk)
-            fin: List[Tuple[int, int]] = []
-            for j, s in enumerate(act):
-                offs[s] += cql[j]
-                if offs[s] >= ql[s]:
-                    fin.append((s, j * cqb + cql[j] - 1))
-            if fin:
-                up_fn = self._greedy_jits.setdefault(
-                    ("dev_upd_last", batch, len(fin), tuple(int(d) for d in samp.shape), tuple(int(d) for d in mout.shape)),
-                    jax.jit(lambda ls, lm, sa, mo, si, ri: (ls.at[si].set(sa[ri].astype(xp.float32)), lm.at[si].set(mo[ri].astype(xp.float32))), out_shardings=(self._repl, self._repl)),
-                )
-                last_s_dev, last_m_dev = up_fn(last_s_dev, last_m_dev, samp, mout, self._place_repl(np.asarray([s for s, _ in fin], np.int32)), self._place_repl(np.asarray([r for _, r in fin], np.int32)))
-        kvl_c, steps = [dkl[s] + ql[s] for s in range(batch)], int(num_tokens) - 1
-        first_toks = mod_sampling.compiled_greedy_sample_chunked(last_s_dev, self._lm_head_nk).astype(xp.int32)
-        if steps == 0:
-            for s in range(batch):
-                seqs[s].kv_len = kvl_c[s]
-            return mtp_mod.MtpRoundResult(last_s_dev, [], last_m_dev, first_toks[:, None], None, kvl_c, hidden_lens=ql, draft_ids_device=first_toks[:, None]), first_toks, None, None
-        bucket, pps = self._pick_bucket(batch), self._pps_for(kvl_c, steps)
-        meta0, b_loc = self._pack_ranks(bucket, 1, pps, [0] * batch, kvl_c, kvl_c, [1] * batch, tables, 0), bucket // self._n
-        inj_fn = self._greedy_jits.setdefault(("dev_inj_toks", tuple(int(d) for d in meta0.shape), batch), jax.jit(lambda m, tk, ri, ci: m.at[ri, ci].set(tk), out_shardings=self._shard_b))
-        mi = inj_fn(self._put_sharded(meta0), first_toks, self._place_repl(np.asarray([s // b_loc for s in range(batch)], np.int32)), self._place_repl(np.asarray([s % b_loc for s in range(batch)], np.int32)))
-        pad_fn = self._greedy_jits.setdefault(("dev_pad_h", bucket, batch, expect), jax.jit(lambda src, _b=bucket, _nb=batch, _h=expect: xp.zeros((_b, _h), xp.float32).at[:_nb].set(src), out_shardings=self._shard_b))
-        out = self._exec_propose(bucket, steps, pps, mi, pad_fn(last_m_dev), skip_topk, False)
-        cat_fn = self._greedy_jits.setdefault(("dev_cat_ids", batch, steps), jax.jit(lambda ft, ts, _nb=batch: xp.concatenate([ft[:, None].astype(xp.int32), ts[:_nb].astype(xp.int32)], axis=1), out_shardings=self._repl))
-        draft_ids_dev = cat_fn(first_toks, out[0])
-        for s in range(batch):
-            seqs[s].kv_len = kvl_c[s] + steps
-        return mtp_mod.MtpRoundResult(last_s_dev, [], last_m_dev, draft_ids_dev, out[1][:batch], [k + steps for k in kvl_c], hidden_lens=ql, draft_ids_device=draft_ids_dev), first_toks, None, None
+        return mtp_bridge.commit_and_propose_device(
+            self, accepted_tokens, paired_hiddens, block_tables, draft_kv_lens, num_tokens,
+            skip_topk=skip_topk, mm_features=mm_features, mm_feature_locs=mm_feature_locs,
+        )
 
     def stats(self) -> Dict[str, Any]:
         return {"dp_size": self._n, "ep_active": self._ep_active, "e_local": self._e_l, "nvfp4": self._is_nvfp4, "warmed_keys": list(self._warmed_keys), "aot": self._aot.stats() if self._aot is not None else None, "layer_compile": self._layer_exec.stats()}
 
 
-def _load_mtp_weights(cfg: qcfg.Qwen38FlashNextConfig, model_dir: str, *, fp8_weights: bool, trunk_embed: Any) -> Tuple[Dict[str, Any], Any]:
+def _load_mtp_weights(cfg: qcfg.Qwen38FlashNextConfig, model_dir: str, *, fp8_weights: bool, trunk_embed: Any) -> Tuple[Qwen38MtpWeights, Any]:
     np, refs = qbt._np(), qwp.load_shard_refs(model_dir)
     keep = ("lm_head.weight",) if trunk_embed is not None else ("lm_head.weight", "model.language_model.embed_tokens.weight")
-    main_refs, exp_pairs = [], {}
+    main_refs: List[stio.TensorRef] = []
+    exp_pairs: Dict[str, _MtpExpertRefs] = {}
     nv_sufs = ((".weight_scale_2", "ws2"), (".weight_scale", "ws"), (".input_scale", "inp"), (".weight", "q"))
     for name in sorted(refs):
         if not (name.startswith("mtp.") or name in keep):
@@ -729,31 +800,53 @@ def _load_mtp_weights(cfg: qcfg.Qwen38FlashNextConfig, model_dir: str, *, fp8_we
                     raise qwp.Qwen38WeightError(f"NVFP4 MTP received FP8 scale {name!r}")
                 if (hit := next(((name[: -len(suf)], slot) for suf, slot in nv_sufs if name.endswith(suf)), None)) is None:
                     raise qwp.Qwen38WeightError(f"unexpected NVFP4 MTP expert tensor {name!r}")
-                exp_pairs.setdefault(hit[0], {})[hit[1]] = ref
+                er = exp_pairs.setdefault(hit[0], _MtpExpertRefs())
+                if hit[1] == "ws2":
+                    er.ws2 = ref
+                elif hit[1] == "ws":
+                    er.ws = ref
+                elif hit[1] == "inp":
+                    er.inp = ref
+                else:
+                    er.q = ref
             else:
-                exp_pairs.setdefault(name[:-17] if name.endswith(".weight_scale_inv") else name[:-7], {})["scale" if name.endswith(".weight_scale_inv") else "q"] = ref
+                base_k = name[:-17] if name.endswith(".weight_scale_inv") else name[:-7]
+                er = exp_pairs.setdefault(base_k, _MtpExpertRefs())
+                if name.endswith(".weight_scale_inv"):
+                    er.scale = ref
+                else:
+                    er.q = ref
         else:
             main_refs.append(ref)
 
-    brefs, req_slots = list(main_refs), (("q", "ws", "ws2", "inp") if cfg.is_nvfp4 else ("q", "scale"))
+    brefs = list(main_refs)
     for base, pr in sorted(exp_pairs.items()):
-        if any(k not in pr for k in req_slots):
-            raise qwp.Qwen38WeightError(f"MTP expert bundle incomplete for {base!r}")
-        brefs.extend(pr[k] for k in req_slots)
-    arrs = stio.read_tensors_batch(model_dir, brefs, native_bf16=True, allow_lru=False, error=qwp.Qwen38WeightError)
+        if cfg.is_nvfp4:
+            if pr.q is None or pr.ws is None or pr.ws2 is None or pr.inp is None:
+                raise qwp.Qwen38WeightError(f"MTP expert bundle incomplete for {base!r}")
+            brefs.extend((pr.q, pr.ws, pr.ws2, pr.inp))
+        else:
+            if pr.q is None or pr.scale is None:
+                raise qwp.Qwen38WeightError(f"MTP expert bundle incomplete for {base!r}")
+            brefs.extend((pr.q, pr.scale))
+    arrs = stio.read_tensors_batch(model_dir, brefs, native_bf16=True, allow_lru=ple_device.resolve_ple_allow_lru(), error=qwp.Qwen38WeightError)
     flat = {qwp.map_weight_name(r.name, cfg).runner_key: arrs.pop(r.name) for r in main_refs}
     if cfg.is_nvfp4:
         from rtp_llm.tpu.worker.kernels.nvfp4_moe.quantize import validate_nvfp4_scales
 
         nv_exps: Dict[str, quant_bind.ExpertNvfp4Block] = {}
         for base, pr in sorted(exp_pairs.items()):
-            q_u8, ws, ws2, inp = arrs.pop(pr["q"].name), arrs.pop(pr["ws"].name), arrs.pop(pr["ws2"].name), arrs.pop(pr["inp"].name)
+            assert pr.q is not None and pr.ws is not None and pr.ws2 is not None and pr.inp is not None
+            q_u8, ws, ws2, inp = arrs.pop(pr.q.name), arrs.pop(pr.ws.name), arrs.pop(pr.ws2.name), arrs.pop(pr.inp.name)
             want_nk = (cfg.moe_intermediate_size, cfg.hidden_size) if base.rsplit(".", 1)[-1] in ("gate_proj", "up_proj") else (cfg.hidden_size, cfg.moe_intermediate_size)
             validate_nvfp4_scales(q_u8, ws, ws2, input_scale=inp, expected_nk=want_nk)
             nv_exps[base] = quant_bind.ExpertNvfp4Block(base, q_u8, ws, ws2, inp)
         bound = quant_bind.bind_moe_nvfp4(nv_exps, prefix="mtp.layers.0.mlp", num_experts=cfg.num_experts, inter=cfg.moe_intermediate_size, hidden=cfg.hidden_size, pop_from=nv_exps)
     else:
-        fp8_exps = {base: quant_bind.ExpertFp8Block(base, arrs.pop(pr["q"].name), arrs.pop(pr["scale"].name).astype(np.float32)) for base, pr in sorted(exp_pairs.items())}
+        fp8_exps: Dict[str, quant_bind.ExpertFp8Block] = {}
+        for base, pr in sorted(exp_pairs.items()):
+            assert pr.q is not None and pr.scale is not None
+            fp8_exps[base] = quant_bind.ExpertFp8Block(base, arrs.pop(pr.q.name), arrs.pop(pr.scale.name).astype(np.float32))
         bound = quant_bind.bind_moe_fp8(fp8_exps, prefix="mtp.layers.0.mlp", num_experts=cfg.num_experts, inter=cfg.moe_intermediate_size, hidden=cfg.hidden_size, pop_from=fp8_exps)
     if not fp8_weights:
         ref_e = quant_bind.bound_reference_experts(bound)
@@ -765,16 +858,92 @@ def _load_mtp_weights(cfg: qcfg.Qwen38FlashNextConfig, model_dir: str, *, fp8_we
         v = flat.pop(k)
         return np.asarray(v, np.float32) if v.ndim <= 1 else v
 
-    _hc = lambda p: {"hc_norm": _take(f"{p}.hc_norm"), "mix_down": _take(f"{p}.mix_down"), "mix_up": _take(f"{p}.mix_up"), "block_inject": _take(f"{p}.block_inject") if f"{p}.block_inject" in flat else np.zeros((0,), np.float32)}
+    _hc = lambda p: MtpHcWeights(
+        hc_norm=_take(f"{p}.hc_norm"), mix_down=_take(f"{p}.mix_down"), mix_up=_take(f"{p}.mix_up"),
+        block_inject=_take(f"{p}.block_inject") if f"{p}.block_inject" in flat else np.zeros((0,), np.float32),
+    )
     a, m_p = "mtp.layers.0.attn", "mtp.layers.0.moe"
-    jw = {
-        "embed": trunk_embed if trunk_embed is not None else _take("model.embed_tokens"),
-        "head": {"pre_fc_norm_embedding": _take("mtp.pre_fc_norm_embedding"), "pre_fc_norm_hidden": _take("mtp.pre_fc_norm_hidden"), "fc_embedding": _take("mtp.fc_embedding"), "fc_hidden": _take("mtp.fc_hidden"), "mixer": _hc("mtp.mixer")},
-        "attn_hc": _hc("mtp.layers.0.attn_hc"), "mlp_hc": _hc("mtp.layers.0.mlp_hc"),
-        "qsa": {"q_proj": _take(f"{a}.q_proj"), "k_proj": _take(f"{a}.k_proj"), "v_proj": _take(f"{a}.v_proj"), "o_proj": _take(f"{a}.o_proj"), "q_norm": _take(f"{a}.q_norm"), "k_norm": _take(f"{a}.k_norm"), "indexer": {"index_qk_proj": _take(f"{a}.indexer.index_qk"), "q_layernorm": _take(f"{a}.indexer.q_norm"), "k_layernorm": _take(f"{a}.indexer.k_norm")}},
-        "moe": {"gate": _take(f"{m_p}.gate"), "shared": [_take(f"{m_p}.shared.gate_proj"), _take(f"{m_p}.shared.up_proj"), _take(f"{m_p}.shared.down_proj")], "shared_gate": _take(f"{m_p}.shared_gate"), "bound": [bound.w13_q, bound.w2_q, bound.w13_scale if bound.w13_scale is not None else np.zeros((0,), np.float32), bound.w2_scale if bound.w2_scale is not None else np.zeros((0,), np.float32)]},
-    }
+    jw = Qwen38MtpWeights(
+        embed=trunk_embed if trunk_embed is not None else _take("model.embed_tokens"),
+        head=MtpHeadWeights(
+            pre_fc_norm_embedding=_take("mtp.pre_fc_norm_embedding"),
+            pre_fc_norm_hidden=_take("mtp.pre_fc_norm_hidden"),
+            fc_embedding=_take("mtp.fc_embedding"),
+            fc_hidden=_take("mtp.fc_hidden"),
+            mixer=_hc("mtp.mixer"),
+        ),
+        attn_hc=_hc("mtp.layers.0.attn_hc"),
+        mlp_hc=_hc("mtp.layers.0.mlp_hc"),
+        qsa=qbt.QsaLayerWeights(
+            q_proj=_take(f"{a}.q_proj"), k_proj=_take(f"{a}.k_proj"), v_proj=_take(f"{a}.v_proj"),
+            o_proj=_take(f"{a}.o_proj"), q_norm=_take(f"{a}.q_norm"), k_norm=_take(f"{a}.k_norm"),
+            indexer=qbt.QsaIndexerWeights(
+                index_qk_proj=_take(f"{a}.indexer.index_qk"),
+                q_layernorm=_take(f"{a}.indexer.q_norm"),
+                k_layernorm=_take(f"{a}.indexer.k_norm"),
+            ),
+        ),
+        moe=MtpMoeWeights(
+            gate=_take(f"{m_p}.gate"),
+            shared=(_take(f"{m_p}.shared.gate_proj"), _take(f"{m_p}.shared.up_proj"), _take(f"{m_p}.shared.down_proj")),
+            shared_gate=_take(f"{m_p}.shared_gate"),
+            bound=(
+                bound.w13_q, bound.w2_q,
+                bound.w13_scale if bound.w13_scale is not None else np.zeros((0,), np.float32),
+                bound.w2_scale if bound.w2_scale is not None else np.zeros((0,), np.float32),
+            ),
+        ),
+    )
     return jw, _take("lm_head")
+
+
+def _prewarm_mtp_bridge_jobs(
+    face: Any, buckets: Sequence[int], q_list: Sequence[int], pps_list: Sequence[int],
+) -> List[Tuple[Any, Any, Tuple[Any, ...]]]:
+    if "_lm_head_nk" not in dir(face) or "_mesh" not in dir(face) or "_greedy_jits" not in dir(face):
+        return []
+    jax, xp, np = face._jax, face._xp, qbt._np()
+    hidden, expect = int(face.cfg.hidden_size), int(face.cfg.hc_dim)
+    rep_s = lambda sh, dt=xp.float32: jax.ShapeDtypeStruct(sh, dt, sharding=face._repl)
+    shb_s = lambda sh, dt=xp.int32: jax.ShapeDtypeStruct(sh, dt, sharding=face._shard_b)
+    jobs: List[Tuple[Any, Any, Tuple[Any, ...]]] = []
+    pf_bks = tuple(int(t) for t in face._prefill_token_buckets if int(t) > 0)
+    b_list = tuple(int(b) for b in buckets)
+    upd_bs = tuple(sorted(set(b_list) | {1}))
+    for cb in b_list:
+        for cqb in (int(q) for q in q_list):
+            pk_fn = mtp_bridge.get_pack_fn(face, cb, cqb, expect)
+            ix_s = rep_s((2, cb * cqb), xp.int32)
+            jobs.append((("dev_pack_pad", cb, cqb, expect), pk_fn, (rep_s((cb * cqb, expect)), ix_s)))
+            src_lens = [cb * cqb] + ([t for t in pf_bks if t != cb * cqb] if cqb in mtp_bridge._PREFILL_Q_BUCKETS else [])
+            try:
+                ix_d = face._place_repl(np.full((2, cb * cqb), -1, np.int32))
+                for slen in src_lens:
+                    pk_fn(face._place_repl(np.zeros((slen, expect), np.float32)), ix_d)
+            except (ValueError, KeyError, IndexError):
+                pass
+    for cb_u in upd_bs:
+        cb_samp = face._pick_bucket(cb_u)
+        for cqb in (int(q) for q in q_list):
+            upd_fn = mtp_bridge._get_upd_last_pad_fn(face, cb_u, cqb, hidden, expect)
+            jobs.append((
+                ("dev_upd_last_pad", cb_u, cqb, hidden, expect), upd_fn,
+                (rep_s((cb_u, hidden)), rep_s((cb_u, expect)), shb_s((cb_samp * cqb, hidden), xp.float32), shb_s((cb_samp * cqb, expect), xp.float32), rep_s((2, cb_samp), xp.int32)),
+            ))
+    if face._pd_role != "prefill":
+        for cb in b_list:
+            b_loc = cb // face._n
+            for cqb in (int(q) for q in face.q_buckets):
+                for pp in (int(p) for p in pps_list):
+                    m_tot = 2 * (b_loc * cqb) + 2 * b_loc + b_loc * pp + 2
+                    m0_tot = 4 * b_loc + b_loc * pp + 2
+                    for wp in (False, True):
+                        br_fn = mtp_bridge.get_single_bridge_fn(face, cb, cqb, cb, pp, with_propose=wp)
+                        jobs.append((("mtp_bridge_single", cb, cqb, cb, pp, wp), br_fn, (shb_s((cb * cqb, hidden), xp.float32), shb_s((cb * cqb, expect), xp.float32), shb_s((face._n, m_tot)), face._lm_head_nk)))
+                        post_fn = mtp_bridge._get_post_bridge_fn(face, cb, cb, pp, expect, with_propose=wp)
+                        m0_s = shb_s((face._n, m0_tot)) if wp else rep_s((1,), xp.int32)
+                        jobs.append((("mtp_bridge_post", cb, cb, pp, expect, wp), post_fn, (rep_s((cb, hidden)), rep_s((cb, expect)), m0_s, face._lm_head_nk)))
+    return jobs
 
 
 def load_mtp_face_for_runner(runner: Any, *, num_pages: int, page_tokens: int, gmm_fn: Any = None) -> Qwen38MtpFace:
@@ -783,8 +952,19 @@ def load_mtp_face_for_runner(runner: Any, *, num_pages: int, page_tokens: int, g
     use_dp = bool(spmd is not None and spmd.dp_decode_rs is not None and spmd.mtp_dp_ep and len(rdevs) >= int(spmd.dp_decode_rs))
     n_dp = int(spmd.dp_decode_rs) if use_dp else 1
     bks = (tuple(sorted({max(n_dp, ((int(b) + n_dp - 1) // n_dp) * n_dp) for b in rcfg["decode_buckets"] if int(b) >= 1})) or _BUCKETS) if rcfg.get("decode_buckets") else _BUCKETS
-    qbks = (1, min(16, max(4, int(rcfg.get("gen_num_per_cycle") or 3) + 1))) if rcfg.get("decode_buckets") else _Q_BUCKETS
-    face = Qwen38MtpFace(runner.qwen38_config, jw_raw, lm_head, num_pages=num_pages, page_tokens=page_tokens, n=n_dp, ep=bool(spmd.dp_decode_ep) if use_dp else False, gmm_fn=gmm_fn, aot_on=bool(spmd is not None and (spmd.aot_dispatch or spmd.enable_cuda_graph)), buckets=bks, q_buckets=qbks, devices=rdevs or None)
+    gen_n = int(rcfg.get("gen_num_per_cycle") or 3)
+    qbks = (1, min(16, max(4, gen_n + 1))) if rcfg.get("decode_buckets") else _Q_BUCKETS
+    face = Qwen38MtpFace(
+        runner.qwen38_config, jw_raw, lm_head, num_pages=num_pages, page_tokens=page_tokens, n=n_dp,
+        ep=bool(spmd.dp_decode_ep) if use_dp else False, gmm_fn=gmm_fn,
+        aot_on=bool(spmd is not None and (spmd.aot_dispatch or spmd.enable_cuda_graph)),
+        buckets=bks, q_buckets=qbks, devices=rdevs or None,
+        propose_steps=tuple(sorted({max(1, gen_n - 1), max(1, gen_n)})),
+    )
+    if spmd is not None:
+        face._pd_role = "prefill" if spmd.is_pd_prefill else ("decode" if spmd.is_pd_decode else "both")
+        face._prefill_token_buckets = tuple(int(b) for b in spmd.prefill_token_buckets)
+        face._precompile_workers = aot_compile.precompile_workers_of(spmd)
     if use_dp or (spmd is not None and (spmd.aot_dispatch or spmd.enable_cuda_graph)):
         face.warmup()
     return face

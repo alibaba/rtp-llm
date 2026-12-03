@@ -15,6 +15,8 @@ from rtp_llm.tpu.worker.models.kimi.config import (
     choose_bucket,
     require_worker_jax,
 )
+from rtp_llm.tpu.worker.models.kimi.mla_paged import mla_cp_paged_op, stage_cp_prefill_host
+from rtp_llm.tpu.worker.models.kimi.weights import KimiCpPrefillStaged, KimiDpDecodeStaged
 
 
 def fp8_linear_f32(x: Any, w: Any, ws: Any, jnp: Any, lax: Any) -> Any:
@@ -73,95 +75,22 @@ def _pack_dp_ranks(ranks: Sequence[int], dp: int, buckets: Sequence[int], min_b:
     return bb, dsts
 
 
-def stage_cp_prefill_host(
-    token_ids: Sequence[int],
-    seq_lens: Sequence[int],
-    cu_q: Sequence[int],
-    block_tables: Sequence[Sequence[int]],
-    kda_slots: Sequence[Optional[int]],
-    num_slots: int,
-    t_bucket: int,
-    page_tokens: int,
+def validate_sharded_pool_divisibility(
+    dp_size: int,
     num_blocks: int,
-    conv_kernel: int = 4,
-    bsz_bucket: Optional[int] = None,
-) -> Dict[str, Any]:
-    import numpy as np
-
-    z, i32, bo = np.zeros, np.int32, np.bool_
-    cu = [int(c) for c in cu_q]
-    t_b = int(t_bucket)
-    actual = cu[-1]
-    if t_b < actual:
-        raise ValueError(f"prefill bucket {t_b} < actual tokens {actual}")
-    bsz = max(1, len(cu) - 1)
-    km1 = max(1, int(conv_kernel) - 1)
-    bsz_eff = max(bsz, int(bsz_bucket)) if bsz_bucket is not None else bsz
-    max_pp = max(1, max((((int(s) + page_tokens - 1) // page_tokens) for s in seq_lens), default=1))
-    tok_pad, q_pos, w_rows, tok_seq_idx = (z((t_b,), i32) for _ in range(4))
-    valid, w_valid, tok_first, tok_last = (z((t_b,), bo) for _ in range(4))
-    q_seq_id = np.full((t_b,), -1, i32)
-    win_idx = z((t_b, int(conv_kernel)), i32)
-    tok_pad[:actual] = np.asarray(list(token_ids), i32)
-    valid[:actual] = True
-    pref_pages = z((bsz, max_pp), i32)
-    pref_lens = np.asarray([int(s) for s in seq_lens], i32)
-    seq_slots = z((bsz,), i32)
-    write_mask = z((bsz,), bo)
-    final_idx = z((bsz, km1), i32)
-    base_raw = bsz_eff * km1
-    m_grid = np.arange(t_b, dtype=i32)
-    j_arr = np.arange(int(conv_kernel), dtype=i32)[None, :]
-    r_arr = np.arange(km1, dtype=i32)
-    for b in range(len(cu) - 1):
-        lo, hi, s0 = cu[b], cu[b + 1], int(seq_lens[b])
-        q_b = hi - lo
-        raw_s = kda_slots[b] if b < len(kda_slots) else None
-        sid = 0 if raw_s is None else int(raw_s)
-        q_pos[lo:hi] = s0 + m_grid[:q_b]
-        q_seq_id[lo:hi] = b
-        tok_seq_idx[lo:hi] = b
-        if not 0 <= sid < int(num_slots):
-            raise ValueError(f"KDA slot {sid} out of [0, {num_slots})")
-        seq_slots[b] = sid
-        write_mask[b] = (raw_s is not None) and sid > 0 and q_b > 0
-        tbl = [int(p) for p in block_tables[b]]
-        if q_b > 0:
-            tok_first[lo] = True
-            tok_last[hi - 1] = True
-            rel = m_grid[:q_b, None] - (km1 - j_arr)
-            f_rel = q_b - (km1 - r_arr)
-            win_idx[lo:hi] = np.where(rel < 0, b * km1 + (km1 + rel), base_raw + lo + rel)
-            final_idx[b] = np.where(f_rel < 0, b * km1 + (km1 + f_rel), base_raw + lo + f_rel)
-        if tbl:
-            pref_pages[b, : min(max_pp, len(tbl))] = tbl[:max_pp]
-        if q_b > 0 and tbl:
-            abs_p = s0 + m_grid[:q_b]
-            bi = abs_p // page_tokens
-            pids = np.asarray(tbl, i32)[np.minimum(bi, len(tbl) - 1)]
-            vp = (bi < len(tbl)) & (0 <= pids) & (pids < num_blocks)
-            w_rows[lo:hi] = np.where(vp, pids * page_tokens + (abs_p % page_tokens), 0)
-            w_valid[lo:hi] = vp
-    return {
-        "total_actual": actual,
-        "t_bucket": t_b,
-        "tok_ids": tok_pad,
-        "q_pos": q_pos,
-        "q_seq_id": q_seq_id,
-        "valid": valid,
-        "w_rows": w_rows,
-        "w_valid": w_valid,
-        "pref_pages": pref_pages,
-        "pref_lens": pref_lens,
-        "seq_slots": seq_slots,
-        "win_idx": win_idx,
-        "tok_seq_idx": tok_seq_idx,
-        "tok_first": tok_first,
-        "tok_last": tok_last,
-        "write_mask": write_mask,
-        "final_idx": final_idx,
-        "num_slots": int(num_slots),
-    }
+    *,
+    num_slots: Optional[int] = None,
+    pool_sharded: bool = True,
+    context: str = "kimi",
+) -> Tuple[bool, bool]:
+    dp = max(1, int(dp_size))
+    if not pool_sharded or dp <= 1:
+        return False, False
+    if int(num_blocks) % dp != 0:
+        raise ValueError(f"{context}: page_sharded num_blocks={num_blocks} must be divisible by dp_size={dp}")
+    if num_slots is not None and int(num_slots) % dp != 0:
+        raise ValueError(f"{context}: page_sharded num_slots={num_slots} must be divisible by dp_size={dp}")
+    return True, (num_slots is not None)
 
 
 def stage_dp_decode_host(
@@ -177,7 +106,7 @@ def stage_dp_decode_host(
     page_tokens: int,
     pool_sharded: bool = True,
     remap_pages: bool = False,
-) -> Dict[str, Any]:
+) -> KimiDpDecodeStaged:
     import numpy as np
 
     z, i32 = np.zeros, np.int32
@@ -186,8 +115,9 @@ def stage_dp_decode_host(
     if len(token_ids) != b_act:
         raise ValueError(f"DP decode requires 1 token/seq: {len(token_ids)} vs {b_act}")
     slots_r = [0 if (i >= len(kda_slots) or kda_slots[i] is None) else int(kda_slots[i]) for i in range(b_act)]
-    sh_p = bool(pool_sharded and dp > 1 and num_blocks % dp == 0)
-    sh_s = bool(pool_sharded and dp > 1 and num_slots % dp == 0)
+    sh_p, sh_s = validate_sharded_pool_divisibility(
+        dp, num_blocks, num_slots=num_slots, pool_sharded=pool_sharded, context="stage_dp_decode_host"
+    )
     ppr = num_blocks // dp if sh_p else num_blocks
     spr = num_slots // dp if sh_s else num_slots
     if remap_pages and dp > 1 and num_blocks % dp == 0:
@@ -226,23 +156,23 @@ def stage_dp_decode_host(
             pg_l[dst, j] = gid % ppr if sh_p else gid
         wr_l[dst] = (pg_l[dst, bi] if tbl else 0) * page_tokens + (ep % page_tokens)
         wr_g[dst] = (pg_g[dst, bi] if tbl else 0) * page_tokens + (ep % page_tokens)
-    return {
-        "b_actual": b_act,
-        "b_bucket": b_b,
-        "tok_ids": tok_p,
-        "kv_ends": kv_e,
-        "valid": val,
-        "slot_global": sl_g,
-        "slot_local": sl_l,
-        "pages_local": pg_l,
-        "pages_global": pg_g,
-        "w_row_local": wr_l,
-        "w_row_global": wr_g,
-        "seq_gather_idx": np.asarray(dsts, i32),
-        "max_pages": max_pg,
-        "pages_per_rank": ppr,
-        "slots_per_rank": spr,
-    }
+    return KimiDpDecodeStaged(
+        b_actual=b_act,
+        b_bucket=b_b,
+        tok_ids=tok_p,
+        kv_ends=kv_e,
+        valid=val,
+        slot_global=sl_g,
+        slot_local=sl_l,
+        pages_local=pg_l,
+        pages_global=pg_g,
+        w_row_local=wr_l,
+        w_row_global=wr_g,
+        seq_gather_idx=np.asarray(dsts, i32),
+        max_pages=max_pg,
+        pages_per_rank=ppr,
+        slots_per_rank=spr,
+    )
 
 
 def _project_kv(
@@ -287,110 +217,29 @@ def mla_cp_op(
     lax: Any,
 ) -> Tuple[Any, Any]:
     del cp_method
-    q_pos_l, q_seq_l, q_val_l, pref_pages, pref_lens, w_rows_all, w_val_all = cp_mla_meta
-    f32, i32, dt, t_loc = jnp.float32, jnp.int32, x.dtype, int(x.shape[0])
-    q_l, lat_l, kv_b, ln_w, o_proj, op_s = _project_mla_q_lat(x, mla_w, heads_tp, nope, rope, jnp, lax)
-    pt, p_r = int(pool_lat.shape[1]), int(pool_lat.shape[0])
-    b_s, max_pp = int(pref_pages.shape[0]), int(pref_pages.shape[1])
-    cp_idx = lax.axis_index(cp_axis) if cp_size > 1 else i32(0)
-    pref_has = jnp.any(pref_lens > 0)
-    if cp_size > 1:
-        lat_all = lax.all_gather(lat_l, cp_axis, axis=0, tiled=True)
-        ma = lax.all_gather(jnp.stack([q_pos_l.astype(i32), q_seq_l.astype(i32), q_val_l.astype(i32)], axis=1), cp_axis, axis=0, tiled=True)
-        pos_all, seq_all, val_all = ma[:, 0], ma[:, 1], ma[:, 2].astype(jnp.bool_)
-    else:
-        lat_all, pos_all, seq_all, val_all = lat_l, q_pos_l, q_seq_l, q_val_l
-    t_all = int(lat_all.shape[0])
-
-    def _tiled(_: Any) -> Any:
-        q_hf = q_l.swapaxes(0, 1)
-        acc = jnp.zeros((heads_tp, t_loc, v_head), f32)
-        lse = jnp.full((heads_tp, t_loc), -jnp.inf, f32)
-
-        def _mc(cur: Tuple[Any, Any], lc: Any, mk: Any) -> Tuple[Any, Any]:
-            khf, vhf = (t.swapaxes(0, 1) for t in _project_kv(lc, kv_b, ln_w, heads_tp, lora, nope, v_head, eps, jnp, lax))
-            scores = lax.dot_general(q_hf, khf.astype(dt), (((2,), (2,)), ((0,), (0,))), preferred_element_type=f32) * f32(scale)
-            pr, ms, sd, den = _safe_softmax_exp(jnp.where(mk[None, :, :], scores, f32(-jnp.inf)), jnp, keepdims=False)
-            wv = lax.dot_general(pr.astype(dt), vhf.astype(dt), (((2,), (1,)), ((0,), (0,))), preferred_element_type=f32) / sd[..., None]
-            return spmd_mesh.merge_attn_states_jax(cur[0], cur[1], wv, jnp.where(den == f32(0.0), -jnp.inf, ms + jnp.log(sd)))
-
-        def _with_pref(al: Tuple[Any, Any]) -> Tuple[Any, Any]:
-            if pool_sharded and cp_size > 1:
-                pp = lax.psum(
-                    jnp.where(((pref_pages // p_r) == cp_idx)[:, :, None, None], pool_lat[pref_pages % p_r], jnp.zeros_like(pool_lat[pref_pages % p_r])),
-                    cp_axis,
-                )
-            else:
-                pp = pool_lat[pref_pages]
-            kvp = jnp.arange(max_pp * pt, dtype=i32)
-            return lax.fori_loop(
-                0,
-                b_s,
-                lambda bi, cur: _mc(cur, pp[bi].reshape(max_pp * pt, lora + rope), q_val_l[:, None] & (q_seq_l[:, None] == bi) & (kvp[None, :] < pref_lens[bi])),
-                al,
-            )
-
-        acc, lse = lax.cond(pref_has, _with_pref, lambda al: al, (acc, lse))
-        blk = 512 if (t_all >= 512 and t_all % 512 == 0) else t_all
-        if blk < t_all:
-            def _scan_blk(car: Tuple[Any, Any], xs: Tuple[Any, Any, Any, Any]) -> Tuple[Tuple[Any, Any], None]:
-                mk = q_val_l[:, None] & xs[3][None, :] & (q_seq_l[:, None] == xs[2][None, :]) & (xs[1][None, :] <= q_pos_l[:, None])
-                return lax.cond(jnp.any(mk), lambda c: _mc(c, xs[0], mk), lambda c: c, car), None
-
-            (acc, lse), _ = lax.scan(
-                _scan_blk,
-                (acc, lse),
-                (
-                    lat_all.reshape(t_all // blk, blk, lora + rope),
-                    pos_all.reshape(t_all // blk, blk),
-                    seq_all.reshape(t_all // blk, blk),
-                    val_all.reshape(t_all // blk, blk),
-                ),
-            )
-        else:
-            mk = q_val_l[:, None] & val_all[None, :] & (q_seq_l[:, None] == seq_all[None, :]) & (pos_all[None, :] <= q_pos_l[:, None])
-            acc, lse = _mc((acc, lse), lat_all, mk)
-        return acc.swapaxes(0, 1).reshape(t_loc, heads_tp * v_head).astype(dt)
-
-    if require_worker_jax().default_backend() == "tpu" and cp_size > 1 and heads_tp % cp_size == 0 and t_all >= 128 and t_all % 128 == 0:
-        def _uly_fa(_: Any) -> Any:
-            from jax.experimental.pallas.ops.tpu import flash_attention as _fa
-
-            hl, d_qk = heads_tp // cp_size, nope + rope
-            d_fa = ((max(d_qk, v_head) + 127) // 128) * 128
-            bsq = 512 if t_all % 512 == 0 else (256 if t_all % 256 == 0 else 128)
-            pad4 = lambda t, d: jnp.pad(t.astype(dt).swapaxes(0, 1)[None], ((0, 0), (0, 0), (0, 0), (0, d_fa - d)))
-            qu = spmd_mesh.ulysses_seq_to_head(q_l.reshape(t_loc, cp_size, hl * d_qk), cp_axis, 0, 1).reshape(t_all, hl, d_qk)
-            kv_b_loc = lax.dynamic_slice(kv_b.reshape(cp_size, hl * (nope + v_head), lora), (cp_idx, 0, 0), (1, hl * (nope + v_head), lora)).reshape(hl * (nope + v_head), lora)
-            ku, vu = _project_kv(lat_all, kv_b_loc, ln_w, hl, lora, nope, v_head, eps, jnp, lax)
-            o4 = _fa.flash_attention(
-                pad4(qu, d_qk),
-                pad4(ku, d_qk),
-                pad4(vu, v_head),
-                segment_ids=_fa.SegmentIds(q=jnp.where(val_all, seq_all, i32(-1))[None], kv=jnp.where(val_all, seq_all, i32(-2))[None]),
-                causal=True,
-                sm_scale=float(scale),
-                block_sizes=_fa.BlockSizes(block_q=bsq, block_k_major=bsq, block_k=bsq, block_b=1),
-            )
-            return spmd_mesh.ulysses_head_to_seq(o4[0, :, :, :v_head].swapaxes(0, 1).reshape(t_all, 1, hl * v_head), cp_axis, 0, 1).reshape(t_loc, heads_tp * v_head).astype(dt)
-
-        o_flat = lax.cond(pref_has, _tiled, _uly_fa, None)
-    else:
-        o_flat = _tiled(None)
-    attn = _tp_ar(fp8_linear_f32(o_flat, o_proj, op_s, jnp, lax), tp_size, dt)
-    cap = p_r * pt
-    fp = pool_lat.reshape(cap, lora + rope)
-    if pool_sharded and cp_size > 1:
-        keep = w_val_all & ((w_rows_all // cap) == cp_idx)
-        fp = lax.cond(
-            jnp.any(keep),
-            lambda p: p.at[jnp.where(keep, w_rows_all % cap, i32(cap))].set(lat_all.astype(pool_lat.dtype), mode="drop"),
-            lambda p: p,
-            fp,
-        )
-    else:
-        fp = fp.at[jnp.where(w_val_all, w_rows_all, i32(cap))].set(lat_all.astype(pool_lat.dtype), mode="drop")
-    return attn, fp.reshape(pool_lat.shape)
+    meta_eff = cp_mla_meta if len(cp_mla_meta) > 7 else (*cp_mla_meta, jnp.int32(int(cp_mla_meta[3].shape[0])))
+    return mla_cp_paged_op(
+        x,
+        mla_w,
+        pool_lat,
+        meta_eff,
+        q_proj_fn=_project_mla_q_lat,
+        tp_ar_fn=_tp_ar,
+        fp8_lin_f32_fn=fp8_linear_f32,
+        cp_axis=cp_axis,
+        cp_size=cp_size,
+        tp_size=tp_size,
+        heads_tp=heads_tp,
+        nope=nope,
+        rope=rope,
+        v_head=v_head,
+        lora=lora,
+        scale=scale,
+        eps=eps,
+        pool_sharded=pool_sharded,
+        jnp=jnp,
+        lax=lax,
+    )
 
 
 def mla_dp_decode_op(
@@ -710,7 +559,8 @@ def kda_cp_ulysses_op(
     mega_kda_ok: bool = False,
 ) -> Tuple[Any, Any, Any]:
     seq_slots, win_idx, tok_seq_idx, tok_first, tok_last, tok_valid, write_mask, final_idx = cp_kda_meta[:8]
-    has_pref = cp_kda_meta[8] if len(cp_kda_meta) > 8 else None
+    pref_lens = cp_kda_meta[8] if len(cp_kda_meta) > 8 else jnp.ones_like(seq_slots)
+    mega_ok_dyn = (cp_kda_meta[9] != 0) if len(cp_kda_meta) > 9 else jnp.bool_(mega_kda_ok)
     f32, i32 = jnp.float32, jnp.int32
     t_loc, t_pad = int(x.shape[0]), int(x.shape[0]) * int(cp_size)
     hl = heads_tp // int(cp_size)
@@ -735,9 +585,18 @@ def kda_cp_ulysses_op(
     sw_r = lambda a: a if gdn_layout else jnp.swapaxes(a, 2, 3)
     sw_c = lambda a: a if gdn_layout else jnp.swapaxes(a, 1, 2)
 
-    def _conv_pref(_: Any) -> Tuple[Any, Any, Any]:
-        sc = sw_c(_gather_seq_slots(conv_pool_l, seq_slots, pool_sharded, cp_axis, cp_size, jnp, lax).astype(f32))
-        sr = sw_r(_gather_seq_slots(rec_pool_l, seq_slots, pool_sharded, cp_axis, cp_size, jnp, lax).astype(f32))
+    def _conv_pref() -> Tuple[Any, Any, Any]:
+        is_cont = (seq_slots > 0) & (pref_lens > 0)
+        sc = jnp.where(
+            is_cont[:, None, None],
+            sw_c(_gather_seq_slots(conv_pool_l, seq_slots, pool_sharded, cp_axis, cp_size, jnp, lax).astype(f32)),
+            f32(0.0),
+        )
+        sr = jnp.where(
+            is_cont[:, None, None, None],
+            sw_r(_gather_seq_slots(rec_pool_l, seq_slots, pool_sharded, cp_axis, cp_size, jnp, lax).astype(f32)),
+            f32(0.0),
+        )
         if cp_size > 1:
             sr = lax.dynamic_slice(sr, (0, cp_idx * hl, 0, 0), (b_s, hl, head_dim, head_dim))
             sc = lax.dynamic_slice(sc.reshape(b_s, km1, 3, cp_size, ch_l), (0, 0, 0, cp_idx, 0), (b_s, km1, 3, 1, ch_l)).reshape(b_s, km1, 3 * ch_l)
@@ -745,27 +604,22 @@ def kda_cp_ulysses_op(
         acc_c = sum((tbl[win_idx[:, j]] * w3d[:, j][None, :]).astype(f32) for j in range(conv_k))
         return acc_c, jnp.where(write_mask[:, None, None], tbl[final_idx].astype(f32), sc), sr
 
-    def _conv_fresh(_: Any) -> Tuple[Any, Any, Any]:
-        qm = jnp.where(tok_valid[:, None], qkv_a, jnp.asarray(0, x.dtype))
-        qp = jnp.pad(qm, ((km1, 0), (0, 0)))
-        ao = (qm * w3d[:, conv_k - 1][None, :]).astype(f32)
-        for j in range(conv_k - 1):
-            sh = km1 - j
-            if sh < t_pad:
-                same = jnp.concatenate([jnp.zeros((sh,), jnp.bool_), (tok_seq_idx[sh:] == tok_seq_idx[:-sh]) & tok_valid[:-sh]])
-                ao = ao + (jnp.where((tok_valid & same)[:, None], qp[j : j + t_pad], jnp.asarray(0, x.dtype)) * w3d[:, j][None, :]).astype(f32)
-        f_ix = jnp.where(final_idx >= b_s * km1, final_idx - b_s * km1 + km1, i32(0))
-        return ao, jnp.where(write_mask[:, None, None], qp[f_ix].astype(f32), jnp.zeros((b_s, km1, 3 * ch_l), f32)), jnp.zeros((b_s, hl, head_dim, head_dim), f32)
-
-    acc, sc_upd, sr_h = lax.cond(has_pref, _conv_pref, _conv_fresh, None) if has_pref is not None else _conv_pref(None)
+    acc, sc_upd, sr_h = _conv_pref()
     yc = base_norms.silu(acc, jnp=jnp, lax=lax)
     qc = yc[:, :ch_l].reshape(t_pad, hl, head_dim)
     kc = yc[:, ch_l : 2 * ch_l].reshape(t_pad, hl, head_dim)
     vc = yc[:, 2 * ch_l :].reshape(t_pad, hl, head_dim)
     fc = fh.astype(f32).reshape(t_pad, hl, head_dim)
-    if use_pallas and mega_kda_ok and t_pad >= 64 and t_pad % 64 == 0:
+    if use_pallas and t_pad >= 64 and t_pad % 64 == 0:
         mega_fn = gdn_kda.kda_cp_vendor_mega if (on_tpu and head_dim == 128) else gdn_kda.kda_cp_pallas_mega
-        oscan, sr_upd = mega_fn(qc, kc, vc, fc, bh, sr_h, seq_slots, tok_seq_idx, tok_valid, alh, dtbh, head_dim=head_dim, out_dtype=x.dtype, jnp=jnp, lax=lax)
+        oscan, sr_upd = lax.cond(
+            mega_ok_dyn,
+            lambda _: mega_fn(qc, kc, vc, fc, bh, sr_h, seq_slots, tok_seq_idx, tok_valid, alh, dtbh, head_dim=head_dim, out_dtype=x.dtype, jnp=jnp, lax=lax),
+            lambda _: gdn_kda.kda_cp_chunked_vtt(
+                qc, kc, vc, fc, bh.astype(f32), sr_h, tok_seq_idx, seq_slots[tok_seq_idx] > 0, tok_first, tok_last, tok_valid, alh, dtbh, head_dim=head_dim, conv_k=conv_k, compute_dt=x.dtype, jnp=jnp, lax=lax
+            ),
+            None,
+        )
     else:
         oscan, sr_upd = gdn_kda.kda_cp_chunked_vtt(
             qc, kc, vc, fc, bh.astype(f32), sr_h, tok_seq_idx, seq_slots[tok_seq_idx] > 0, tok_first, tok_last, tok_valid, alh, dtbh, head_dim=head_dim, conv_k=conv_k, compute_dt=x.dtype, jnp=jnp, lax=lax
@@ -783,12 +637,6 @@ def kda_cp_ulysses_op(
     else:
         locs = seq_slots
         active = write_mask & (seq_slots > 0)
-    if b_s == 1:
-        l0 = jnp.where(active[0], locs[0], i32(0))
-        _du = lambda p, v: lax.dynamic_update_slice(
-            p, jnp.where(active[0], v, lax.dynamic_slice(p, (l0,) + (0,) * (p.ndim - 1), (1,) + tuple(p.shape[1:]))), (l0,) + (0,) * (p.ndim - 1)
-        )
-        return attn, _du(rec_pool_l, rec_f), _du(conv_pool_l, conv_f)
     slocs = jnp.where(active, locs, i32(s_r))
     r_o, c_o = lax.cond(
         jnp.any(active),
@@ -818,8 +666,9 @@ def kda_dp_decode_op(
     sl_l, sl_g, valid = dp_kda_meta
     f32, b_loc, ch = jnp.float32, int(x.shape[0]), heads_tp * head_dim
     qr, kr, vr, f_raw, g_out, b_raw, wc3, alog, dtb, onw, oproj, ops = _unpack_kda_proj(x, kda_w, heads_tp, head_dim, conv_k, jnp, lax)
-    cr = conv_pool_l[sl_l].astype(f32)
-    win = jnp.concatenate([cr if gdn_layout else jnp.swapaxes(cr, 1, 2), jnp.concatenate([qr, kr, vr], axis=-1).astype(f32)[:, None, :]], axis=1)
+    cr_raw = conv_pool_l[sl_l].astype(f32)
+    cr = jnp.where((sl_g > 0)[:, None, None], cr_raw if gdn_layout else jnp.swapaxes(cr_raw, 1, 2), f32(0.0))
+    win = jnp.concatenate([cr, jnp.concatenate([qr, kr, vr], axis=-1).astype(f32)[:, None, :]], axis=1)
     yc = base_norms.silu(jnp.einsum("bkc,ck->bc", win, wc3.astype(f32)), jnp=jnp, lax=lax)
     safe_s = jnp.where(valid & (sl_g > 0), sl_l, jnp.int32(conv_pool_l.shape[0]))
     c_upd = (win[:, 1:, :] if gdn_layout else jnp.swapaxes(win[:, 1:, :], 1, 2)).astype(conv_pool_l.dtype)

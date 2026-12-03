@@ -2,12 +2,15 @@
 """Kimi-Linear per-group compiled SPMD executor, weight fusion, warmup, and KimiSpmdEngine."""
 from __future__ import annotations
 
+import contextlib
+import math
 import time
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
+from rtp_llm.tpu.worker.core.prefill_contract import ZeroRecompileGuard
 from rtp_llm.tpu.worker.modules.attention import gdn_kda
 from rtp_llm.tpu.worker.modules.base import linear as base_linear, norms as base_norms
-from rtp_llm.tpu.worker.runtime import layer_compile, spmd_mesh
+from rtp_llm.tpu.worker.runtime import async_chain, layer_compile, spmd_mesh
 from rtp_llm.tpu.worker.runtime.spmd_runner import SpmdPlanSpec, SpmdStepExecutor
 from rtp_llm.tpu.worker.weights import safetensors_io
 from rtp_llm.tpu.worker.models.kimi.config import (
@@ -33,6 +36,12 @@ from rtp_llm.tpu.worker.models.kimi.config import (
     unpack_conv_pool_tp_order,
     weight_partition_spec,
 )
+from rtp_llm.tpu.worker.models.kimi.mla_paged import (
+    KimiPrefillBounds,
+    prepare_step_inputs,
+    resolve_kimi_prefill_bounds,
+    run_chunked_prefill_forward,
+)
 from rtp_llm.tpu.worker.models.kimi.ops import (
     _retag_or_put,
     ep_moe_or_dense_op,
@@ -40,10 +49,16 @@ from rtp_llm.tpu.worker.models.kimi.ops import (
     kda_dp_decode_op,
     mla_cp_op,
     mla_dp_decode_op,
-    stage_cp_prefill_host,
     stage_dp_decode_host,
+    validate_sharded_pool_divisibility,
 )
-from rtp_llm.tpu.worker.models.kimi.weights import KimiDevicePools, KimiDeviceWeights
+from rtp_llm.tpu.worker.models.kimi.weights import (
+    KimiDevicePools,
+    KimiDeviceWeights,
+    KimiLayerWeights,
+    KimiPhaseWeights,
+    KimiStepPrepared,
+)
 
 _WHOLE_CACHE_MAX = 64
 _WHOLE_CACHE: Dict[Any, Any] = {}
@@ -156,28 +171,29 @@ def _fuse_layer_group(
     else:
         tpdgu = sp_t(fk[0])
         wf, sf = _pair(cat((fk[0], fk[1]), tpdgu, False, tp_sz if tpdgu[0] is not None else 1), tpdgu, sw[fk[2]], sp_t(fk[2]))
-    return (wn, wa, wf), (sn, sa, sf)
+    return KimiLayerWeights(norms=wn, attn=wa, ffn=wf), KimiLayerWeights(norms=sn, attn=sa, ffn=sf)
 
 
 def _get_layer_weights(
     eng: "KimiSpmdEngine", weights: Any, sw: Any, routes: Sequence[Any], mc: Any, phase: str, P: Any, *, use_fp8: bool
-) -> Tuple[Any, Any, Tuple[Any, ...], Tuple[Any, ...]]:
+) -> Tuple[KimiPhaseWeights, Tuple[KimiLayerWeights, ...]]:
     pc = eng._layer_weight_cache
     rk = (tuple((int(r.layer), bool(r.is_kda), bool(r.is_moe)) for r in routes), bool(use_fp8))
     pk = (id(weights), phase, rk)
-    hit = pc.get(pk)
+    hit = pc[pk] if pk in pc else None
     if hit is not None and hit[0] is weights:
         return hit[1]
     tp_sz = int(mc.prefill_tp_size if phase == "prefill" else mc.decode_tp_size)
     mesh = eng.mesh_for_phase(phase)
     specs = tuple(_fuse_layer_group({k: None for g in route_weight_keys(r) for k in g}, r, mc, phase, tp_sz, P, None, use_fp8=use_fp8)[1] for r in routes)
-    oh = pc.get((id(weights), "decode" if phase == "prefill" else "prefill", rk))
+    opk = (id(weights), "decode" if phase == "prefill" else "prefill", rk)
+    oh = pc[opk] if opk in pc else None
     if oh is not None and oh[0] is weights and int(mc.prefill_tp_size) == int(mc.decode_tp_size):
         jax = require_worker_jax()
-        ol, td = jax.tree_util.tree_flatten(oh[1][:3])
-        sl, _ = jax.tree_util.tree_flatten((P(), P(), specs))
+        ol, td = jax.tree_util.tree_flatten(oh[1][0])
+        sl, _ = jax.tree_util.tree_flatten(KimiPhaseWeights(P(), P(), specs))
         if len(ol) == len(sl):
-            val = (*jax.tree_util.tree_unflatten(td, [_retag_or_put(o, spmd_mesh.make_sharding(mesh, tuple(s)), jax) for o, s in zip(ol, sl)]), specs)
+            val = (jax.tree_util.tree_unflatten(td, [_retag_or_put(o, spmd_mesh.make_sharding(mesh, tuple(s)), jax) for o, s in zip(ol, sl)]), specs)
             pc[pk] = (weights, val)
             return val
 
@@ -220,7 +236,7 @@ def _get_layer_weights(
         _fuse_layer_group(sw, r, mc, phase, tp_sz, P, _cat, use_fp8=use_fp8, qm_fn=_qm if use_fp8 else None, ql_fn=_ql if use_fp8 else None)[0]
         for r in routes
     )
-    val = (sw["model.embed_tokens"], sw["model.norm"], lw, specs)
+    val = (KimiPhaseWeights(embed=sw["model.embed_tokens"], norm=sw["model.norm"], layers=lw), specs)
     pc[pk] = (weights, val)
     return val
 
@@ -249,80 +265,12 @@ def _prepare_step_inputs(
     kda_slots: Sequence[Optional[int]],
     pools: Any,
     token_resolver: Any,
-) -> Tuple[Any, ...]:
-    import numpy as np
-
-    jax = require_worker_jax()
-    pplan, cg = engine.parallel_plan, engine.cuda_graph_config
-    mesh = engine.mesh_for_phase(phase)
-    par_sz = pplan.phase_dims(phase)[0]
-    ns = int(pools.binding.kda_state.num_slots)
-    nb = int(pools.binding.mla_latent.num_blocks)
-    pt = int(pools.binding.mla_latent.page_tokens)
-
-    def _pp_b(rm: int) -> int:
-        b = choose_bucket(rm, (1, 4, 8, 16, 32, 64))
-        return min(b, max(int(rm), nb)) if nb > 0 else b
-
-    def _pad(a: Any, sh: Tuple[int, ...]) -> Any:
-        if tuple(int(d) for d in a.shape) == sh:
-            return a
-        o = np.zeros(sh, dtype=a.dtype)
-        o[tuple(slice(0, int(d)) for d in a.shape)] = a
-        return o
-
-    def _tok(arr: Any, sp: Any) -> Any:
-        td = jax.device_put(arr, sp)
-        if token_resolver is not None and any(int(t) < 0 for t in token_ids):
-            return token_resolver(td)
-        return td
-
-    if phase == "decode":
-        b_b = choose_bucket(max(len(seq_lens), par_sz), cg.decode_buckets, align=par_sz)
-        psh = (pplan.kv_layout == "page_sharded") and pplan.mode_cfg.uses_dp
-        st = stage_dp_decode_host(
-            token_ids, seq_lens, block_tables, kda_slots, dp_size=par_sz, b_bucket=b_b, num_slots=ns, num_blocks=nb, page_tokens=pt, pool_sharded=psh
-        )
-        pp_b = _pp_b(st["max_pages"])
-        ug = bool(psh and par_sz > 1)
-        pg_pad = _pad(st["pages_global"] if ug else st["pages_local"], (int(st["pages_local"].shape[0]), pp_b))
-        dec_m = np.column_stack([st["slot_local"], st["slot_global"], st["valid"], st["kv_ends"], st["w_row_global"] if ug else st["w_row_local"], pg_pad]).astype(np.int32, copy=False)
-        return (
-            phase,
-            int(st["b_bucket"]),
-            1,
-            pp_b,
-            st["seq_gather_idx"],
-            _tok(st["tok_ids"], spmd_mesh.make_sharding(mesh, ("dp",) if par_sz > 1 else ())),
-            (),
-            jax.device_put(dec_m, spmd_mesh.make_sharding(mesh, ("dp", None) if par_sz > 1 else ())),
-            b_b,
-            False,
-        )
-    t_b = choose_bucket(len(token_ids), cg.prefill_token_buckets, align=max(1, par_sz))
-    bsz_b = choose_bucket(max(1, len(cu_q) - 1), (1, 4, 8, 16))
-    st = stage_cp_prefill_host(
-        token_ids, seq_lens, cu_q, block_tables, kda_slots, num_slots=ns, t_bucket=t_b, page_tokens=pt, num_blocks=nb, conv_kernel=pplan.conv_kernel, bsz_bucket=bsz_b
-    )
-    pp_b = _pp_b(int(st["pref_pages"].shape[1]))
-    rep_sp = spmd_mesh.make_sharding(mesh, ())
-    rt = np.column_stack([st[k] for k in ("tok_seq_idx", "tok_first", "tok_last", "valid", "w_rows", "w_valid", "win_idx")]).astype(np.int32, copy=False)
-    rb = np.column_stack(
-        [_pad(st[k], (bsz_b,)) for k in ("seq_slots", "write_mask", "pref_lens")]
-        + [_pad(st["final_idx"], (bsz_b, int(st["final_idx"].shape[1]))), _pad(st["pref_pages"], (bsz_b, pp_b))]
-    ).astype(np.int32, copy=False)
-    q_m = np.column_stack([st["q_pos"], st["q_seq_id"], st["valid"]]).astype(np.int32, copy=False)
-    return (
-        phase,
-        t_b,
-        bsz_b,
-        pp_b,
-        np.arange(st["total_actual"], dtype=np.int32),
-        _tok(st["tok_ids"], spmd_mesh.make_sharding(mesh, ("cp",) if par_sz > 1 else ())),
-        (jax.device_put(rt, rep_sp), jax.device_put(rb, rep_sp)),
-        jax.device_put(q_m, spmd_mesh.make_sharding(mesh, ("cp", None) if par_sz > 1 else ())),
-        int(st["total_actual"]),
-        bool(engine.use_pallas and gdn_kda.segments_fit_mega_tile(cu_q, t_b, 64)),
+    last_tok_idx: Optional[Sequence[int]] = None,
+) -> KimiStepPrepared:
+    return prepare_step_inputs(
+        engine=engine, phase=phase, token_ids=token_ids, seq_lens=seq_lens, cu_q=cu_q,
+        block_tables=block_tables, kda_slots=kda_slots, pools=pools, token_resolver=token_resolver,
+        stage_dp_decode_fn=stage_dp_decode_host, last_tok_idx=last_tok_idx,
     )
 
 
@@ -350,15 +298,66 @@ def _build_kimi_embed_fn(mesh: Any, par_sz: int, phase: str) -> Callable[..., An
     )
 
 
-def _build_kimi_final_fn(mesh: Any, par_sz: int, phase: str, eps: float) -> Callable[..., Any]:
+def _build_kimi_final_fn(
+    mesh: Any,
+    par_sz: int,
+    phase: str,
+    eps: float,
+    *,
+    last_only: bool = False,
+    has_aux: bool = False,
+    has_gather: bool = False,
+) -> Callable[..., Any]:
     jax, jnp, lax = _jax_triad()
     from jax.sharding import PartitionSpec as P
 
     ax_s = _phase_tok_ax(phase, par_sz)
-    out_sp = P(ax_s, None) if ax_s else P()
-    return spmd_mesh.shard_map_compat(
-        jax, lambda h, nw: base_norms.rms_norm(h, nw, eps, jnp=jnp, lax=lax), mesh=mesh, in_specs=(out_sp, P()), out_specs=out_sp
-    )
+    in_sp = P(ax_s, None) if ax_s else P()
+    if phase == "decode" and has_gather and ax_s:
+        if has_aux:
+            def _dec_gather_aux(h: Any, nw: Any, aux_h: Any, g_ix: Any) -> Tuple[Any, Any]:
+                hn = base_norms.rms_norm(h, nw, eps, jnp=jnp, lax=lax)
+                return lax.all_gather(hn, ax_s, axis=0, tiled=True)[g_ix], lax.all_gather(aux_h, ax_s, axis=0, tiled=True)[g_ix]
+
+            return spmd_mesh.shard_map_compat(jax, _dec_gather_aux, mesh=mesh, in_specs=(in_sp, P(), in_sp, P()), out_specs=(P(), P()))
+
+        def _dec_gather(h: Any, nw: Any, g_ix: Any) -> Any:
+            hn = base_norms.rms_norm(h, nw, eps, jnp=jnp, lax=lax)
+            return lax.all_gather(hn, ax_s, axis=0, tiled=True)[g_ix]
+
+        return spmd_mesh.shard_map_compat(jax, _dec_gather, mesh=mesh, in_specs=(in_sp, P(), P()), out_specs=P())
+    if not last_only:
+        return spmd_mesh.shard_map_compat(
+            jax, lambda h, nw: base_norms.rms_norm(h, nw, eps, jnp=jnp, lax=lax), mesh=mesh, in_specs=(in_sp, P()), out_specs=in_sp
+        )
+    if has_aux:
+        def _final_last_aux(h: Any, nw: Any, aux_h: Any, lt_idx: Any) -> Tuple[Any, Any]:
+            t_loc = int(h.shape[0])
+            rk = lax.axis_index(ax_s) if ax_s else jnp.int32(0)
+            loc_idx = lt_idx - rk * jnp.int32(t_loc)
+            valid = (lt_idx >= 0) & (loc_idx >= 0) & (loc_idx < t_loc)
+            safe_idx = jnp.where(valid, loc_idx, 0)
+            part_h = jnp.where(valid[:, None], h[safe_idx], jnp.zeros_like(h[safe_idx]))
+            part_a = jnp.where(valid[:, None], aux_h[safe_idx], jnp.zeros_like(aux_h[safe_idx]))
+            if ax_s:
+                part_h = lax.psum(part_h, ax_s)
+                part_a = lax.psum(part_a, ax_s)
+            return base_norms.rms_norm(part_h, nw, eps, jnp=jnp, lax=lax), part_a
+
+        return spmd_mesh.shard_map_compat(jax, _final_last_aux, mesh=mesh, in_specs=(in_sp, P(), in_sp, P()), out_specs=(P(), P()))
+
+    def _final_last(h: Any, nw: Any, lt_idx: Any) -> Any:
+        t_loc = int(h.shape[0])
+        rk = lax.axis_index(ax_s) if ax_s else jnp.int32(0)
+        loc_idx = lt_idx - rk * jnp.int32(t_loc)
+        valid = (lt_idx >= 0) & (loc_idx >= 0) & (loc_idx < t_loc)
+        safe_idx = jnp.where(valid, loc_idx, 0)
+        part = jnp.where(valid[:, None], h[safe_idx], jnp.zeros_like(h[safe_idx]))
+        if ax_s:
+            part = lax.psum(part, ax_s)
+        return base_norms.rms_norm(part, nw, eps, jnp=jnp, lax=lax)
+
+    return spmd_mesh.shard_map_compat(jax, _final_last, mesh=mesh, in_specs=(in_sp, P(), P()), out_specs=P())
 
 
 def _build_kimi_group_fn(
@@ -373,7 +372,6 @@ def _build_kimi_group_fn(
     gdn_layout: bool,
     gmm_entry: Optional[Callable[..., Any]],
     use_pallas: bool,
-    mega_kda_ok: bool,
     aux_rel: int,
 ) -> Callable[..., Any]:
     jax, jnp, lax = _jax_triad()
@@ -400,13 +398,17 @@ def _build_kimi_group_fn(
             v_tok = mla_m_in[:, 2] != 0
         else:
             rt, rb = kda_m_in
-            k_meta = (rb[:, 0], rt[:, 6:], rt[:, 0], rt[:, 1] != 0, rt[:, 2] != 0, rt[:, 3] != 0, rb[:, 1] != 0, rb[:, 3 : 3 + km1], jnp.any(rb[:, 2] > 0))
-            m_meta = (mla_m_in[:, 0], mla_m_in[:, 1], mla_m_in[:, 2] != 0, rb[:, 3 + km1 :], rb[:, 2], rt[:, 4], rt[:, 5] != 0)
+            p_max = int(rb.shape[1]) - (3 + km1 + 2)
+            n_valid_seqs = rb[0, 3 + km1 + p_max]
+            mega_ok_dyn = rb[0, 3 + km1 + p_max + 1] != 0
+            k_meta = (rb[:, 0], rt[:, 6:], rt[:, 0], rt[:, 1] != 0, rt[:, 2] != 0, rt[:, 3] != 0, rb[:, 1] != 0, rb[:, 3 : 3 + km1], rb[:, 2], mega_ok_dyn)
+            m_meta = (mla_m_in[:, 0], mla_m_in[:, 1], mla_m_in[:, 2] != 0, rb[:, 3 + km1 : 3 + km1 + p_max], rb[:, 2], rt[:, 4], rt[:, 5] != 0, n_valid_seqs)
             v_tok = m_meta[2]
         out_st = []
         aux_h = h
         for j, (is_kda, is_moe) in enumerate(sig):
-            ns, aw, fw = grp_w[j]
+            lw = grp_w[j]
+            ns, aw, fw = lw.norms, lw.attn, lw.ffn
             x = base_norms.rms_norm(h, ns[0], eps, jnp=jnp, lax=lax)
             if is_kda:
                 rc, cc = grp_st[j]
@@ -416,7 +418,7 @@ def _build_kimi_group_fn(
                     )
                 else:
                     ao, rn, cn = kda_cp_ulysses_op(
-                        x, aw, rc, cc, k_meta, cp_axis="cp", cp_size=par_sz, tp_size=tp_sz, heads_tp=pplan.kda_heads // tp_sz, head_dim=pplan.kda_head_dim, conv_k=pplan.conv_kernel, eps=eps, gdn_layout=gdn_layout, pool_sharded=pool_sh, jnp=jnp, lax=lax, use_pallas=use_pallas, mega_kda_ok=mega_kda_ok
+                        x, aw, rc, cc, k_meta, cp_axis="cp", cp_size=par_sz, tp_size=tp_sz, heads_tp=pplan.kda_heads // tp_sz, head_dim=pplan.kda_head_dim, conv_k=pplan.conv_kernel, eps=eps, gdn_layout=gdn_layout, pool_sharded=pool_sh, jnp=jnp, lax=lax, use_pallas=use_pallas
                     )
                 out_st.append((rn.astype(rc.dtype), cn.astype(cc.dtype)))
             else:
@@ -490,8 +492,11 @@ def _kimi_step_keys(
     pool_sh: bool,
     eff_gmm: Any,
     up: bool,
-    mega_ok: bool,
     ufp8: bool,
+    *,
+    last_only: bool = False,
+    has_aux: bool = False,
+    has_gather: bool = False,
 ) -> Tuple[Any, Any, Any]:
     eps = float(engine.cfg.rms_norm_eps)
     bkt = (
@@ -508,10 +513,11 @@ def _kimi_step_keys(
         bool(engine.cfg.moe_renormalize),
         float(engine.cfg.routed_scaling_factor),
         bool(up),
-        bool(mega_ok),
         bool(ufp8),
     )
-    return (phase, "embed", pmode, mkey, int(main_b)), bkt, (phase, "final_norm", pmode, mkey, int(main_b), eps)
+    ek = (phase, "embed", pmode, mkey, int(main_b))
+    fk = (phase, "final_norm", pmode, mkey, int(main_b), eps, bool(last_only), bool(has_aux), bool(has_gather), int(bsz_b))
+    return ek, bkt, fk
 
 
 def _record_pipe_stats(phase: str, capture_aux: bool, routes: Sequence[Any], bkt: Any) -> None:
@@ -526,7 +532,7 @@ def _record_pipe_stats(phase: str, capture_aux: bool, routes: Sequence[Any], bkt
     _WHOLE_CACHE[pkey] = True
 
 
-def run_whole_step_forward(
+def _run_single_step_forward(
     *,
     engine: "KimiSpmdEngine",
     weights: Any,
@@ -537,27 +543,44 @@ def run_whole_step_forward(
     cu_q: Sequence[int],
     block_tables: Sequence[Sequence[int]],
     kda_slots: Sequence[Optional[int]],
-    gmm_entry: Optional[Callable[..., Any]] = None,
-    mode: str = "prefill",
-    capture_aux: bool = False,
-    token_resolver: Optional[Callable[[Any], Any]] = None,
-) -> Tuple[Any, Optional[Any], Dict[str, Any]]:
+    gmm_entry: Optional[Callable[..., Any]],
+    phase: str,
+    capture_aux: bool,
+    token_resolver: Optional[Callable[[Any], Any]],
+    last_only: bool,
+    last_tok_idx: Optional[Sequence[int]],
+) -> Tuple[Any, Optional[Any], async_chain.ForwardMeta]:
     from jax.sharding import PartitionSpec as P
 
-    require_worker_jax()
-    phase = "decode" if (mode == "decode" and len(token_ids) == len(seq_lens)) else "prefill"
     pplan, cg = engine.parallel_plan, engine.cuda_graph_config
     mesh = engine.mesh_for_phase(phase)
     sw = engine.shard_weights(weights, phase=phase)
     engine.ensure_pools_sharded(pools, phase=phase)
-    phase, main_b, bsz_b, pp_b, g_ix, tok_d, km, mm, act_n, mega_ok = _prepare_step_inputs(
-        engine=engine, phase=phase, token_ids=token_ids, seq_lens=seq_lens, cu_q=cu_q, block_tables=block_tables, kda_slots=kda_slots, pools=pools, token_resolver=token_resolver
+    prep = _prepare_step_inputs(
+        engine=engine,
+        phase=phase,
+        token_ids=token_ids,
+        seq_lens=seq_lens,
+        cu_q=cu_q,
+        block_tables=block_tables,
+        kda_slots=kda_slots,
+        pools=pools,
+        token_resolver=token_resolver,
+        last_tok_idx=last_tok_idx,
     )
+    phase, main_b, bsz_b, pp_b, tok_d, km, mm = prep.phase, prep.main_b, prep.bsz_b, prep.pp_b, prep.tok_d, prep.kda_meta, prep.mla_meta
     up, ufp8, eff_gmm = bool(engine.use_pallas), _use_fp8_moe(engine), _resolve_gmm(engine, gmm_entry)
-    emb_w, norm_w, layer_w, layer_sp = _get_layer_weights(engine, weights, sw, routes, pplan.mode_cfg, phase, P, use_fp8=ufp8)
+    pw, layer_sp = _get_layer_weights(engine, weights, sw, routes, pplan.mode_cfg, phase, P, use_fp8=ufp8)
+    emb_w, norm_w, layer_w = pw.embed, pw.norm, pw.layers
     par_sz, _, _, pmode = pplan.phase_dims(phase)
     pool_sh = (pplan.mode_cfg.kv_layout == "page_sharded") and pplan.mode_cfg.uses_dp
-    ek, bkt, fk = _kimi_step_keys(engine, phase, pmode, mesh_cache_key(mesh), main_b, bsz_b, pp_b, pool_sh, eff_gmm, up, mega_ok, ufp8)
+    has_gather = phase == "decode" and par_sz > 1
+    use_last_only = bool(last_only and phase != "decode")
+    has_aux_f = bool(capture_aux and (use_last_only or has_gather))
+    ek, bkt, fk = _kimi_step_keys(
+        engine, phase, pmode, mesh_cache_key(mesh), main_b, bsz_b, pp_b, pool_sh, eff_gmm, up, ufp8,
+        last_only=use_last_only, has_aux=has_aux_f, has_gather=has_gather,
+    )
     _record_pipe_stats(phase, capture_aux, routes, bkt)
     groups = layer_compile.plan_layer_groups(tuple((bool(r.is_kda), bool(r.is_moe)) for r in routes))
     le = engine._layer_exec
@@ -576,7 +599,7 @@ def run_whole_step_forward(
         le.get_or_build(
             gk,
             lambda _s=grp.sig, _ws=grp_sp, _ar=aux_rel: _build_kimi_group_fn(
-                phase=phase, sig=_s, grp_w_specs=_ws, cfg=engine.cfg, pplan=pplan, cg_cfg=cg, mesh=mesh, gdn_layout=engine.gdn_layout, gmm_entry=eff_gmm, use_pallas=up, mega_kda_ok=mega_ok, aux_rel=_ar
+                phase=phase, sig=_s, grp_w_specs=_ws, cfg=engine.cfg, pplan=pplan, cg_cfg=cg, mesh=mesh, gdn_layout=engine.gdn_layout, gmm_entry=eff_gmm, use_pallas=up, aux_rel=_ar
             ),
             donate_argnums=(1,),
         )
@@ -587,15 +610,84 @@ def run_whole_step_forward(
             h, new_st = res
         for j, idx in enumerate(grp.layer_indices):
             _set_pool_layer_state(pools, routes[idx], new_st[j])
-    le.get_or_build(fk, lambda: _build_kimi_final_fn(mesh, par_sz, phase, float(engine.cfg.rms_norm_eps)))
-    h_out = le.call_executable(fk, (h, norm_w))
-    if phase == "decode" and g_ix.tolist() != list(range(main_b)):
-        h_out = h_out[g_ix]
-        aux_c = aux_c[g_ix] if aux_c is not None else None
-    elif phase != "decode" and main_b > act_n:
-        h_out = h_out[:act_n]
-        aux_c = aux_c[:act_n] if aux_c is not None else None
-    return h_out, aux_c, {"total_tokens": len(token_ids), "bucket_rows": int(main_b), "hidden_size": int(engine.cfg.hidden_size), "phase": phase}
+    le.get_or_build(
+        fk,
+        lambda: _build_kimi_final_fn(mesh, par_sz, phase, float(engine.cfg.rms_norm_eps), last_only=use_last_only, has_aux=has_aux_f, has_gather=has_gather),
+    )
+    if has_gather or use_last_only:
+        f_args: Tuple[Any, ...] = (h, norm_w, aux_c, prep.last_tok_idx) if has_aux_f else (h, norm_w, prep.last_tok_idx)
+    else:
+        f_args = (h, norm_w)
+    f_out = le.call_executable(fk, f_args)
+    if has_aux_f:
+        h_out, aux_c = f_out
+    else:
+        h_out = f_out
+    out_rows = (len(last_tok_idx) if last_tok_idx is not None else len(seq_lens)) if use_last_only else len(token_ids)
+    b_rows = int(bsz_b if use_last_only else main_b)
+    return h_out, aux_c, async_chain.make_forward_meta(total_tokens=int(out_rows), bucket_rows=b_rows, hidden_size=int(engine.cfg.hidden_size), mode=phase)
+
+
+def run_whole_step_forward(
+    *,
+    engine: "KimiSpmdEngine",
+    weights: Any,
+    pools: Any,
+    token_ids: Sequence[int],
+    routes: Sequence[Any],
+    seq_lens: Sequence[int],
+    cu_q: Sequence[int],
+    block_tables: Sequence[Sequence[int]],
+    kda_slots: Sequence[Optional[int]],
+    gmm_entry: Optional[Callable[..., Any]] = None,
+    mode: str = "prefill",
+    capture_aux: bool = False,
+    token_resolver: Optional[Callable[[Any], Any]] = None,
+    last_only: bool = False,
+    last_tok_idx: Optional[Sequence[int]] = None,
+) -> Tuple[Any, Optional[Any], async_chain.ForwardMeta]:
+    jax = require_worker_jax()
+    phase = "decode" if (mode == "decode" and len(token_ids) == len(seq_lens)) else "prefill"
+    guard = ZeroRecompileGuard(jax, layer_exec=engine._layer_exec, strict=True, label=f"kimi.{phase}") if engine._guard_armed else None
+    try:
+        with guard if guard is not None else contextlib.nullcontext():
+            if phase == "decode":
+                return _run_single_step_forward(
+                    engine=engine, weights=weights, pools=pools, token_ids=token_ids, routes=routes, seq_lens=seq_lens,
+                    cu_q=cu_q, block_tables=block_tables, kda_slots=kda_slots, gmm_entry=gmm_entry, phase=phase,
+                    capture_aux=capture_aux, token_resolver=token_resolver, last_only=False, last_tok_idx=last_tok_idx,
+                )
+            bounds = engine.prefill_bounds(pools)
+            n_seq = max(1, len(cu_q) - 1)
+            tot = int(cu_q[-1]) if len(cu_q) > 0 else len(token_ids)
+            if tot <= int(bounds.q_chunk) and n_seq <= int(bounds.s_max):
+                return _run_single_step_forward(
+                    engine=engine, weights=weights, pools=pools, token_ids=token_ids, routes=routes, seq_lens=seq_lens,
+                    cu_q=cu_q, block_tables=block_tables, kda_slots=kda_slots, gmm_entry=gmm_entry, phase=phase,
+                    capture_aux=capture_aux, token_resolver=token_resolver, last_only=last_only, last_tok_idx=last_tok_idx,
+                )
+            return run_chunked_prefill_forward(
+                jax=jax,
+                mesh=engine.mesh_for_phase("prefill"),
+                hidden_size=int(engine.cfg.hidden_size),
+                q_chunk=int(bounds.q_chunk),
+                s_max=int(bounds.s_max),
+                token_ids=token_ids,
+                seq_lens=seq_lens,
+                cu_q=cu_q,
+                block_tables=block_tables,
+                kda_slots=kda_slots,
+                capture_aux=capture_aux,
+                last_only=last_only,
+                step_fn=lambda c_toks, c_slens, c_cu, c_bts, c_slots, c_lt: _run_single_step_forward(
+                    engine=engine, weights=weights, pools=pools, token_ids=c_toks, routes=routes, seq_lens=c_slens,
+                    cu_q=c_cu, block_tables=c_bts, kda_slots=c_slots, gmm_entry=gmm_entry, phase="prefill",
+                    capture_aux=capture_aux, token_resolver=token_resolver, last_only=last_only, last_tok_idx=c_lt,
+                ),
+            )
+    finally:
+        if guard is not None:
+            engine._last_guard_report = guard.report
 
 
 def warmup_whole_step(
@@ -608,6 +700,7 @@ def warmup_whole_step(
     decode_buckets: Sequence[int] = (),
     prefill_buckets: Sequence[int] = (),
     gmm_entry: Any = None,
+    capture_aux: bool = True,
 ) -> Dict[str, Any]:
     from jax.sharding import PartitionSpec as P
 
@@ -615,72 +708,109 @@ def warmup_whole_step(
     pplan, cg = engine.parallel_plan, engine.cuda_graph_config
     up, ufp8 = bool(engine.use_pallas), _use_fp8_moe(engine)
     is_tpu = any(d.platform == "tpu" for d in engine.devices)
+    nc = 2 if cg.aot_dispatch else 1
     warmed = []
     precompiled_buckets = 0
     groups = layer_compile.plan_layer_groups(tuple((bool(r.is_kda), bool(r.is_moe)) for r in routes))
+    tap_idx = max(0, len(routes) - 1) if len(routes) <= 2 else (len(routes) // 2)
     le = engine._layer_exec
     le.compile_cache = compile_cache if compile_cache is not None else le.compile_cache
-    for ph, bs in (("decode", list(decode_buckets or cg.decode_buckets[:2])), ("prefill", list(prefill_buckets or cg.prefill_token_buckets[:1]))):
-        par_sz, _, _, pmode = pplan.phase_dims(ph)
-        pool_sh = (pplan.mode_cfg.kv_layout == "page_sharded") and pplan.mode_cfg.uses_dp
-        mesh, sw = engine.mesh_for_phase(ph), engine.shard_weights(weights, phase=ph)
-        engine.ensure_pools_sharded(pools, phase=ph)
-        emb_w, norm_w, layer_w, layer_sp = _get_layer_weights(engine, weights, sw, routes, pplan.mode_cfg, ph, P, use_fp8=ufp8)
-        nb = max(1, int(pools.binding.mla_latent.num_blocks))
-        pt = max(1, int(pools.binding.mla_latent.page_tokens))
-        ax_s = _phase_tok_ax(ph, par_sz)
-        for b in bs:
-            t0 = time.perf_counter()
-            bc = min(max(1, int(b)), par_sz)
-            ppr = max(1, nb // max(1, par_sz))
-            wp = min(ppr, max(1, (128 + pt - 1) // pt)) if (is_tpu and nb >= 128) else 1
-            if ph == "decode":
-                _, mb, bszb, ppb, _, _td, km, mm, _, mok = _prepare_step_inputs(
-                    engine=engine,
-                    phase="decode",
-                    token_ids=[0] * bc,
-                    seq_lens=[0] * bc,
-                    cu_q=list(range(bc + 1)),
-                    block_tables=[[((i % max(1, par_sz)) * ppr + j) % nb for j in range(wp)] for i in range(bc)],
-                    kda_slots=[None] * bc,
-                    pools=pools,
-                    token_resolver=None,
+    raw_dec = list(decode_buckets) if decode_buckets else list(cg.decode_buckets)
+    raw_pre = list(prefill_buckets) if prefill_buckets else list(cg.prefill_token_buckets)
+    pad_page = max(0, int(pools.binding.mla_latent.num_blocks) - 1)
+    try:
+        for ph, raw_bs in (("decode", raw_dec), ("prefill", raw_pre)):
+            par_sz, _, _, pmode = pplan.phase_dims(ph)
+            bs = [int(b) for b in raw_bs if int(b) >= max(1, par_sz) and int(b) % max(1, par_sz) == 0]
+            if not bs:
+                bs = [choose_bucket(max(1, par_sz), raw_bs or (cg.decode_buckets if ph == "decode" else cg.prefill_token_buckets), align=max(1, par_sz))]
+            pool_sh = (pplan.mode_cfg.kv_layout == "page_sharded") and pplan.mode_cfg.uses_dp
+            mesh, sw = engine.mesh_for_phase(ph), engine.shard_weights(weights, phase=ph)
+            engine.ensure_pools_sharded(pools, phase=ph)
+            if type(pools) is KimiDevicePools:
+                pools.zero_state_slots([0])
+            pw, layer_sp = _get_layer_weights(engine, weights, sw, routes, pplan.mode_cfg, ph, P, use_fp8=ufp8)
+            emb_w, norm_w, layer_w = pw.embed, pw.norm, pw.layers
+            nb = max(1, int(pools.binding.mla_latent.num_blocks))
+            pt = max(1, int(pools.binding.mla_latent.page_tokens))
+            ax_s = _phase_tok_ax(ph, par_sz)
+            has_gather = ph == "decode" and par_sz > 1
+            for b in bs:
+                t0 = time.perf_counter()
+                bc = max(1, int(b))
+                ppr = max(1, nb // max(1, par_sz))
+                wp = min(ppr, max(1, (128 + pt - 1) // pt)) if (is_tpu and nb >= 128) else 1
+                if ph == "decode":
+                    prep_w = _prepare_step_inputs(
+                        engine=engine, phase="decode", token_ids=[0] * bc, seq_lens=[0] * bc, cu_q=list(range(bc + 1)),
+                        block_tables=[[((i % max(1, par_sz)) * ppr + j) % nb for j in range(wp)] for i in range(bc)],
+                        kda_slots=[None] * bc, pools=pools, token_resolver=None,
+                    )
+                else:
+                    prep_w = _prepare_step_inputs(
+                        engine=engine, phase="prefill", token_ids=[0] * max(1, int(b)), seq_lens=[0],
+                        cu_q=[0, max(1, int(b))], block_tables=[[pad_page]], kda_slots=[0], pools=pools, token_resolver=None,
+                    )
+                mb, bszb, ppb, km, mm = prep_w.main_b, prep_w.bsz_b, prep_w.pp_b, prep_w.kda_meta, prep_w.mla_meta
+                lbl = f"{ph}:{mb}"
+                ek, bkt, _ = _kimi_step_keys(engine, ph, pmode, mesh_cache_key(mesh), mb, bszb, ppb, pool_sh, eff_gmm, up, ufp8)
+                _record_pipe_stats(ph, capture_aux, routes, bkt)
+                le.compile_key(ek, le.get_or_build(ek, lambda _m=mesh, _ps=par_sz, _ph=ph: _build_kimi_embed_fn(_m, _ps, _ph)), (prep_w.tok_d, emb_w))
+                for _ in range(nc):
+                    le.call_executable(ek, (prep_w.tok_d, emb_w), aot_head=(prep_w.tok_d,), aot_stable=emb_w, aot_tail=())
+                h_sample = spmd_mesh.shard_array(engine._jnp.zeros((int(mb), int(engine.cfg.hidden_size)), emb_w.dtype), mesh, (ax_s, None) if ax_s else ())
+                le.precompile_unique_groups(
+                    ph, groups, (bkt, -1),
+                    build_group_fn=lambda g, _ph=ph, _m=mesh, _ls=layer_sp: _build_kimi_group_fn(
+                        phase=_ph, sig=g.sig, grp_w_specs=tuple(_ls[idx] for idx in g.layer_indices), cfg=engine.cfg, pplan=pplan, cg_cfg=cg, mesh=_m, gdn_layout=engine.gdn_layout, gmm_entry=eff_gmm, use_pallas=up, aux_rel=-1
+                    ),
+                    sample_args_fn=lambda g, _hs=h_sample, _lw=layer_w, _km=km, _mm=mm: (
+                        _hs, tuple(_get_pool_layer_state(pools, routes[idx]) for idx in g.layer_indices), tuple(_lw[idx] for idx in g.layer_indices), _km, _mm
+                    ),
+                    donate_argnums=(1,), workers=int(cg.precompile_workers),
                 )
-            else:
-                _, mb, bszb, ppb, _, _td, km, mm, _, mok = _prepare_step_inputs(
-                    engine=engine,
-                    phase="prefill",
-                    token_ids=[0] * max(1, int(b)),
-                    seq_lens=[0],
-                    cu_q=[0, max(1, int(b))],
-                    block_tables=[[0]],
-                    kda_slots=[None],
-                    pools=pools,
-                    token_resolver=None,
+                if capture_aux:
+                    for g in groups:
+                        if tap_idx in g.layer_indices:
+                            ar_t = g.layer_indices.index(tap_idx)
+                            gk_t = (ph, g.sig, (bkt, ar_t))
+                            le.compile_key(
+                                gk_t,
+                                le.get_or_build(
+                                    gk_t,
+                                    lambda _g=g, _ph=ph, _m=mesh, _ls=layer_sp, _ar=ar_t: _build_kimi_group_fn(
+                                        phase=_ph, sig=_g.sig, grp_w_specs=tuple(_ls[idx] for idx in _g.layer_indices), cfg=engine.cfg, pplan=pplan, cg_cfg=cg, mesh=_m, gdn_layout=engine.gdn_layout, gmm_entry=eff_gmm, use_pallas=up, aux_rel=_ar
+                                    ),
+                                    donate_argnums=(1,),
+                                ),
+                                (h_sample, tuple(_get_pool_layer_state(pools, routes[idx]) for idx in g.layer_indices), tuple(layer_w[idx] for idx in g.layer_indices), km, mm),
+                            )
+                fk_specs = (
+                    ((False, False, True), (False, True, True)) if has_gather
+                    else (((False, False, False),) if ph == "decode" else ((False, False, False), (False, True, False), (True, False, False), (True, True, False)))
                 )
-            lbl = f"{ph}:{mb}"
-            ek, bkt, fk = _kimi_step_keys(engine, ph, pmode, mesh_cache_key(mesh), mb, bszb, ppb, pool_sh, eff_gmm, up, mok, ufp8)
-            _record_pipe_stats(ph, False, routes, bkt)
-            le.get_or_build(ek, lambda _m=mesh, _ps=par_sz, _ph=ph: _build_kimi_embed_fn(_m, _ps, _ph))
-            h_sample = spmd_mesh.shard_array(engine._jnp.zeros((int(mb), int(engine.cfg.hidden_size)), emb_w.dtype), mesh, (ax_s, None) if ax_s else ())
-            le.precompile_unique_groups(
-                ph,
-                groups,
-                (bkt, -1),
-                build_group_fn=lambda g, _ph=ph, _m=mesh, _mk=mok, _ls=layer_sp: _build_kimi_group_fn(
-                    phase=_ph, sig=g.sig, grp_w_specs=tuple(_ls[idx] for idx in g.layer_indices), cfg=engine.cfg, pplan=pplan, cg_cfg=cg, mesh=_m, gdn_layout=engine.gdn_layout, gmm_entry=eff_gmm, use_pallas=up, mega_kda_ok=_mk, aux_rel=-1
-                ),
-                sample_args_fn=lambda g, _hs=h_sample, _lw=layer_w, _km=km, _mm=mm: (
-                    _hs, tuple(_get_pool_layer_state(pools, routes[idx]) for idx in g.layer_indices), tuple(_lw[idx] for idx in g.layer_indices), _km, _mm
-                ),
-                donate_argnums=(1,),
-                workers=int(cg.precompile_workers),
-            )
-            le.compile_key(fk, le.get_or_build(fk, lambda _m=mesh, _ps=par_sz, _ph=ph: _build_kimi_final_fn(_m, _ps, _ph, float(engine.cfg.rms_norm_eps))), (h_sample, norm_w))
-            precompiled_buckets += 1
-            warmed.append(lbl)
-            if compile_cache is not None:
-                compile_cache.observe_warmup(lbl, time.perf_counter() - t0)
+                for lo_f, ha_f, hg_f in fk_specs:
+                    _, _, fkw = _kimi_step_keys(engine, ph, pmode, mesh_cache_key(mesh), mb, bszb, ppb, pool_sh, eff_gmm, up, ufp8, last_only=lo_f, has_aux=ha_f, has_gather=hg_f)
+                    fk_args: Tuple[Any, ...] = (
+                        (h_sample, norm_w, h_sample, prep_w.last_tok_idx) if ((hg_f or lo_f) and ha_f)
+                        else ((h_sample, norm_w, prep_w.last_tok_idx) if (hg_f or lo_f) else (h_sample, norm_w))
+                    )
+                    le.compile_key(
+                        fkw,
+                        le.get_or_build(fkw, lambda _m=mesh, _ps=par_sz, _ph=ph, _lo=lo_f, _ha=ha_f, _hg=hg_f: _build_kimi_final_fn(_m, _ps, _ph, float(engine.cfg.rms_norm_eps), last_only=_lo, has_aux=_ha, has_gather=_hg)),
+                        fk_args,
+                    )
+                    for _ in range(nc):
+                        le.call_executable(fkw, fk_args)
+                precompiled_buckets += 1
+                warmed.append(lbl)
+                if compile_cache is not None:
+                    compile_cache.observe_warmup(lbl, time.perf_counter() - t0)
+    finally:
+        if type(pools) is KimiDevicePools:
+            pools.zero_state_slots([0])
+            pools.free_latent_pages([pad_page])
+    engine._guard_armed = bool(cg.assert_no_runtime_compile)
     return {"warmed_buckets": warmed, "precompiled": precompiled_buckets, "unique_executables": le.executable_count()}
 
 
@@ -707,6 +837,11 @@ class KimiSpmdEngine:
         self.cfg = cfg
         devs = list(devices) if devices is not None else spmd_mesh.select_worker_devices(jax.devices(), cfg_map)
         eff_cfg = dict(cfg_map) if cfg_map is not None else {"spmd_tp": int(tp_size)}
+        self._cfg_map = eff_cfg
+        self._guard_armed: bool = False
+        self._prefill_bounds: Optional[KimiPrefillBounds] = None
+        self._last_pool_geom: Optional[Tuple[int, int, int]] = None
+        self._last_guard_report: Any = None
         self.parallel_plan = parallel_plan or resolve_kimi_parallel_plan(cfg, eff_cfg, visible_devices=len(devs))
         self.cuda_graph_config = cuda_graph_config or resolve_cuda_graph_config(eff_cfg)
         self.per_layer = False
@@ -753,8 +888,22 @@ class KimiSpmdEngine:
             jax=jax, aot_dispatcher=self._aot_dispatcher, extra_compiler_options=extra_opts, label="kimi"
         )
 
+    def prefill_bounds(self, pools: Any) -> KimiPrefillBounds:
+        geom = (
+            int(pools.binding.kda_state.num_slots),
+            int(pools.binding.mla_latent.num_blocks),
+            int(pools.binding.mla_latent.page_tokens),
+        )
+        if self._prefill_bounds is None or self._last_pool_geom != geom:
+            cp_sz, tp_sz, _, _ = self.parallel_plan.phase_dims("prefill")
+            self._prefill_bounds = resolve_kimi_prefill_bounds(
+                self.cfg, self._cfg_map, pools, self.cuda_graph_config, cp_size=cp_sz, tp_size=tp_sz
+            )
+            self._last_pool_geom = geom
+        return self._prefill_bounds
+
     def mesh_for_phase(self, ph: str) -> Any:
-        return self._meshes.get(ph, self.mesh)
+        return self._meshes[ph] if ph in self._meshes else self.mesh
 
     def sharding_for_key(self, rk: str, phase: str = "prefill") -> Any:
         if self._use_1d_mesh and self.plan.tp_size > 1:
@@ -762,10 +911,12 @@ class KimiSpmdEngine:
         return spmd_mesh.make_sharding(self.mesh_for_phase(phase), phase_weight_spec(rk, self.parallel_plan.mode_cfg, phase))
 
     def shard_weights(self, weights: Any, phase: str = "prefill") -> Dict[str, Any]:
-        hit = self._weight_cache.get((id(weights), phase))
+        wk = (id(weights), phase)
+        hit = self._weight_cache[wk] if wk in self._weight_cache else None
         if hit is not None and hit[0] is weights:
             return hit[1]
-        oh = self._weight_cache.get((id(weights), "decode" if phase == "prefill" else "prefill"))
+        owk = (id(weights), "decode" if phase == "prefill" else "prefill")
+        oh = self._weight_cache[owk] if owk in self._weight_cache else None
         osw = oh[1] if (oh is not None and oh[0] is weights) else None
         keys = weights.weight_keys() if type(weights) is KimiDeviceWeights else list(weights.keys())
         sh = {k: _retag_or_put(osw[k] if (osw is not None and k in osw) else weights[k], self.sharding_for_key(k, phase=phase), self._jax) for k in keys}
@@ -778,11 +929,16 @@ class KimiSpmdEngine:
             return
         jax, jnp, mc = self._jax, self._jnp, self.parallel_plan.mode_cfg
         tp = int(mc.prefill_tp_size if phase == "prefill" else mc.decode_tp_size)
-        prev_tp = int(pools._spmd_conv_packed_tp) if is_dev else int(self._ext_pool_conv_tp.get(id(pools), 1))
+        prev_tp = int(pools._spmd_conv_packed_tp) if is_dev else int(self._ext_pool_conv_tp[id(pools)] if id(pools) in self._ext_pool_conv_tp else 1)
         if self._use_1d_mesh:
             rsh, csh, lsh = self.rec_sharding, self.conv_sharding, self.replicated
         else:
             p_specs = phase_pool_specs(mc, phase, self.gdn_layout)
+            if p_specs["rec"][0] is not None:
+                par_sz = int(mc.prefill_cp_size if phase == "prefill" else mc.decode_dp_size)
+                validate_sharded_pool_divisibility(
+                    par_sz, int(pools.binding.mla_latent.num_blocks), num_slots=int(pools.binding.kda_state.num_slots), context=f"ensure_pools_sharded({phase})"
+                )
             pm = self.mesh_for_phase(phase)
             rsh = spmd_mesh.make_sharding(pm, p_specs["rec"])
             csh = spmd_mesh.make_sharding(pm, p_specs["conv"])
@@ -819,7 +975,7 @@ class KimiSpmdEngine:
     def warmup_whole_step(self, *, weights: Any, pools: Any, routes: Sequence[Any], **kw: Any) -> Dict[str, Any]:
         return warmup_whole_step(self, weights, pools, routes, **kw)
 
-    def forward_trunk_device(self, **kw: Any) -> Tuple[Any, Optional[Any], Dict[str, Any]]:
+    def forward_trunk_device(self, **kw: Any) -> Tuple[Any, Optional[Any], async_chain.ForwardMeta]:
         return run_whole_step_forward(engine=self, **kw)
 
     def forward_trunk(self, **kw: Any) -> Any:

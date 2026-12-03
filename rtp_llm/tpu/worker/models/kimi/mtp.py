@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 from rtp_llm.tpu.protocol import (
     MTP_INPUT_ACCEPTED_TOKENS,
@@ -31,7 +31,24 @@ from rtp_llm.tpu.worker.models.kimi.config import (
 from rtp_llm.tpu.worker.models.kimi.ops import _pack_dp_ranks, _safe_softmax_exp
 
 
-def _load_or_random_mtp_head(model_path: str, cfg: KimiMtpConfig, seed: int = 0) -> Tuple[Any, str]:
+class KimiMtpHeadWeights(NamedTuple):
+    enorm: Any
+    hnorm: Any
+    eh_proj: Any
+    ln1: Any
+    q_proj: Any
+    k_proj: Any
+    v_proj: Any
+    q_norm: Any
+    k_norm: Any
+    o_proj: Any
+    ln2: Any
+    gate_up: Any
+    down_proj: Any
+    final_norm: Any
+
+
+def _load_or_random_mtp_head(model_path: str, cfg: KimiMtpConfig, seed: int = 0) -> Tuple[KimiMtpHeadWeights, str]:
     import numpy as np
 
     h, nh, kvh = int(cfg.hidden_size), int(cfg.num_heads), int(cfg.num_kv_heads)
@@ -59,30 +76,49 @@ def _load_or_random_mtp_head(model_path: str, cfg: KimiMtpConfig, seed: int = 0)
             refs = safetensors_io.load_shard_refs(model_path, indexed=False)
             if all((p + v) in refs for v in cmap.values()):
                 raw = {k: safetensors_io.read_tensor(model_path, refs[p + v], bf16_as_u16=False) for k, v in cmap.items()}
-                raw["gate_up"] = np.concatenate([raw.pop("gate_proj"), raw.pop("up_proj")], axis=0)
-                return SimpleNamespace(params=raw), "checkpoint_nextn"
+                return (
+                    KimiMtpHeadWeights(
+                        enorm=raw["enorm"],
+                        hnorm=raw["hnorm"],
+                        eh_proj=raw["eh_proj"],
+                        ln1=raw["ln1"],
+                        q_proj=raw["q_proj"],
+                        k_proj=raw["k_proj"],
+                        v_proj=raw["v_proj"],
+                        q_norm=raw["q_norm"],
+                        k_norm=raw["k_norm"],
+                        o_proj=raw["o_proj"],
+                        ln2=raw["ln2"],
+                        gate_up=np.concatenate([raw["gate_proj"], raw["up_proj"]], axis=0),
+                        down_proj=raw["down_proj"],
+                        final_norm=raw["final_norm"],
+                    ),
+                    "checkpoint_nextn",
+                )
     except Exception:  # noqa: BLE001
         pass
     rng = np.random.default_rng(int(seed))
     w = lambda *s: rng.standard_normal(s, dtype=np.float32) * 0.02
     o = lambda n: np.ones((n,), dtype=np.float32)
-    params = {
-        "enorm": o(h),
-        "hnorm": o(h),
-        "eh_proj": w(h, 2 * h),
-        "ln1": o(h),
-        "q_proj": w(nh * hd, h),
-        "k_proj": w(kvh * hd, h),
-        "v_proj": w(kvh * hd, h),
-        "q_norm": o(hd),
-        "k_norm": o(hd),
-        "o_proj": w(h, nh * hd),
-        "ln2": o(h),
-        "gate_up": w(2 * inter, h),
-        "down_proj": w(h, inter),
-        "final_norm": o(h),
-    }
-    return SimpleNamespace(params=params), "fabricated_random"
+    return (
+        KimiMtpHeadWeights(
+            enorm=o(h),
+            hnorm=o(h),
+            eh_proj=w(h, 2 * h),
+            ln1=o(h),
+            q_proj=w(nh * hd, h),
+            k_proj=w(kvh * hd, h),
+            v_proj=w(kvh * hd, h),
+            q_norm=o(hd),
+            k_norm=o(hd),
+            o_proj=w(h, nh * hd),
+            ln2=o(h),
+            gate_up=w(2 * inter, h),
+            down_proj=w(h, inter),
+            final_norm=o(h),
+        ),
+        "fabricated_random",
+    )
 
 
 def _to_jax_bf16(t: Any, jnp: Any) -> Any:
@@ -148,26 +184,35 @@ class KimiMtpSpmdExecutor(mod_mtp.MtpDraftRunnerBase):
         tpv = self.tp_ax if self.vocab_sharded else None
         tpm = self.tp_ax if self.mlp_sharded else None
         tpa = self.tp_ax if self.attn_sharded else None
-        p = head if type(head) is dict else head.params
+        if type(head) is KimiMtpHeadWeights:
+            hw = head
+        else:
+            pm = head if type(head) is dict else head.params
+            hw = KimiMtpHeadWeights(
+                enorm=pm["enorm"], hnorm=pm["hnorm"], eh_proj=pm["eh_proj"], ln1=pm["ln1"],
+                q_proj=pm["q_proj"], k_proj=pm["k_proj"], v_proj=pm["v_proj"],
+                q_norm=pm["q_norm"], k_norm=pm["k_norm"], o_proj=pm["o_proj"], ln2=pm["ln2"],
+                gate_up=pm["gate_up"], down_proj=pm["down_proj"], final_norm=pm["final_norm"],
+            )
         inter = int(cfg.intermediate_size)
         raw_e = [(embed_jax.astype(jnp.bfloat16), (tpv, None))] + [
             (_to_jax_bf16(v, jnp), sp)
             for v, sp in (
-                (p["enorm"], ()),
-                (p["hnorm"], ()),
-                (p["eh_proj"], ()),
-                (p["ln1"], ()),
-                (p["q_proj"], (tpa, None)),
-                (p["k_proj"], (tpa, None)),
-                (p["v_proj"], (tpa, None)),
-                (p["q_norm"], ()),
-                (p["k_norm"], ()),
-                (p["o_proj"], (None, tpa)),
-                (p["ln2"], ()),
-                (p["gate_up"][:inter], (tpm, None)),
-                (p["gate_up"][inter:], (tpm, None)),
-                (p["down_proj"], (None, tpm)),
-                (p["final_norm"], ()),
+                (hw.enorm, ()),
+                (hw.hnorm, ()),
+                (hw.eh_proj, ()),
+                (hw.ln1, ()),
+                (hw.q_proj, (tpa, None)),
+                (hw.k_proj, (tpa, None)),
+                (hw.v_proj, (tpa, None)),
+                (hw.q_norm, ()),
+                (hw.k_norm, ()),
+                (hw.o_proj, (None, tpa)),
+                (hw.ln2, ()),
+                (hw.gate_up[:inter], (tpm, None)),
+                (hw.gate_up[inter:], (tpm, None)),
+                (hw.down_proj, (None, tpm)),
+                (hw.final_norm, ()),
             )
         ]
         self._sw_specs = tuple(P(*s) for _, s in raw_e)
@@ -226,18 +271,23 @@ class KimiMtpSpmdExecutor(mod_mtp.MtpDraftRunnerBase):
         v = (h1 @ vp.T).reshape(tok_l.shape[0], kvh, hd)
         pt, qpk, sm_s = self.page_size, qh // kvh, float(hd) ** -0.5
         kvp = jnp.arange(max_pg * pt, dtype=i32)
+        dp_gather = bool(self.dp_size > 1 and self.dp_ax)
+        kv_global = lax.all_gather(kv_pool_l, self.dp_ax, axis=0, tiled=True) if dp_gather else kv_pool_l
+        kvu = kv_global.reshape(int(kv_global.shape[0]) * pt, 2 * kvh, hd)
+        w_mask = jnp.zeros((int(kvu.shape[0]),), dtype=jnp.bool_)
         chunks = []
-        kvu = kv_pool_l.reshape(int(kv_pool_l.shape[0]) * pt, 2 * kvh, hd)
         for i in range(len(cu_q_l) - 1):
             lo, hi = int(cu_q_l[i]), int(cu_q_l[i + 1])
             for j in range(lo, hi):
+                ok = valid_seq_l[i] & valid_tok_l[j]
                 dst_row = jnp.where(
-                    valid_seq_l[i] & valid_tok_l[j],
+                    ok,
                     pages_l[i, jnp.minimum(pos_l[j] // pt, max_pg - 1)] * pt + (pos_l[j] % pt),
                     i32(kvu.shape[0]),
                 )
                 kvu = kvu.at[dst_row].set(jnp.concatenate([k[j], v[j]], axis=0).astype(kv_pool_l.dtype), mode="drop")
-            skv = kvu.reshape(kv_pool_l.shape)[pages_l[i]].reshape(max_pg * pt, 2 * kvh, hd)
+                w_mask = w_mask.at[dst_row].set(True, mode="drop")
+            skv = kvu.reshape(kv_global.shape)[pages_l[i]].reshape(max_pg * pt, 2 * kvh, hd)
             mk = (valid_seq_l[i] & valid_tok_l[lo:hi, None] & (kvp[None, :] <= pos_l[lo:hi, None]) & (kvp[None, :] < kv_ends_l[i]))[:, None, :]
             sc = jnp.einsum("qhd,khd->qhk", q[lo:hi].astype(f32), jnp.repeat(skv[:, :kvh, :], qpk, axis=1).astype(f32)) * f32(sm_s)
             pr, _, sd, _ = _safe_softmax_exp(jnp.where(mk, sc, f32(-jnp.inf)), jnp, keepdims=True)
@@ -255,7 +305,15 @@ class KimiMtpSpmdExecutor(mod_mtp.MtpDraftRunnerBase):
             nid = lax.pmin(jnp.where(lm == lax.pmax(lm, "tp"), jnp.argmax(lg, axis=-1).astype(i32) + off, i32(int(c.vocab_size))), "tp")
         else:
             nid = mod_sampling.greedy_sample_chunked_jax(hid, embed_l)
-        return hid, nid, kvu.reshape(kv_pool_l.shape)
+        if dp_gather:
+            w_vals = jnp.where(w_mask[:, None, None], kvu, jnp.zeros_like(kvu)).reshape(kv_global.shape)
+            w_hit = w_mask.astype(i32).reshape(int(kv_global.shape[0]), pt)
+            loc_vals = lax.psum_scatter(w_vals, self.dp_ax, scatter_dimension=0, tiled=True)
+            loc_hit = lax.psum_scatter(w_hit, self.dp_ax, scatter_dimension=0, tiled=True) > 0
+            kv_out = jnp.where(loc_hit[:, :, None, None], loc_vals, kv_pool_l)
+        else:
+            kv_out = kvu.reshape(kv_pool_l.shape)
+        return hid, nid, kv_out
 
     def sample_tokens(
         self, h: Any, *, temperature: float = 0.0, top_k: int = 0, top_p: float = 1.0, rng_key: Any = None, chunk_rows: int = 4096
@@ -266,9 +324,8 @@ class KimiMtpSpmdExecutor(mod_mtp.MtpDraftRunnerBase):
 
     def _compile(self, kind: str, b_b: int, n_or_q: int, max_pg: int) -> Callable[..., Any]:
         key = (kind, mesh_cache_key(self.mesh), int(b_b), int(n_or_q), int(max_pg))
-        hit = self._compile_cache.get(key)
-        if hit is not None:
-            return hit
+        if key in self._compile_cache:
+            return self._compile_cache[key]
         jax, jnp, lax = _jax_triad()
         P = self._P
         b_loc = b_b // max(1, self.dp_size)
@@ -316,11 +373,16 @@ class KimiMtpSpmdExecutor(mod_mtp.MtpDraftRunnerBase):
         return fn
 
     def _route_dp(self, bts: Sequence[Sequence[int]]) -> Tuple[int, List[int], List[List[int]]]:
+        norm_bts = [[int(x) for x in r] for r in bts]
+        for row in norm_bts:
+            for b in row:
+                if not 0 <= b < self.num_blocks:
+                    raise ValueError(f"MTP draft block id {b} out of range [0, {self.num_blocks})")
         if self.dp_size <= 1:
-            return choose_bucket(max(1, len(bts)), self.decode_buckets, align=1), list(range(len(bts))), [[int(x) for x in r] for r in bts]
-        ranks = [min(self.dp_size - 1, int(r[0]) // self._kv_ppr) if r else (i % self.dp_size) for i, r in enumerate(bts)]
+            return choose_bucket(max(1, len(norm_bts)), self.decode_buckets, align=1), list(range(len(norm_bts))), norm_bts
+        ranks = [min(self.dp_size - 1, r[0] // self._kv_ppr) if r else (i % self.dp_size) for i, r in enumerate(norm_bts)]
         bb, dst = _pack_dp_ranks(ranks, self.dp_size, self.decode_buckets)
-        return bb, dst, [[int(x) % self._kv_ppr for x in row] for row in bts]
+        return bb, dst, norm_bts
 
     def _dp_run(self, kind: str, tag: Any, bb: int, nq: int, mp: int, arrs: Sequence[Tuple[Any, int]]) -> Any:
         jax = require_worker_jax()
@@ -338,7 +400,7 @@ class KimiMtpSpmdExecutor(mod_mtp.MtpDraftRunnerBase):
         h_dim = int(arr.shape[-1])
         rep_sh = spmd_mesh.make_sharding(self.mesh, ())
         ck = ("pack", int(total_rows), h_dim, len(dst_idx), arr.dtype)
-        fn = self._pack_jits.get(ck)
+        fn = self._pack_jits[ck] if ck in self._pack_jits else None
         if fn is None:
             fn = jax.jit(
                 lambda a, d_ix, s_ix: jnp.zeros((int(total_rows), h_dim), jnp.bfloat16).at[d_ix].set(a.astype(jnp.bfloat16)[s_ix]),
@@ -351,7 +413,7 @@ class KimiMtpSpmdExecutor(mod_mtp.MtpDraftRunnerBase):
         jax, jnp, _ = _jax_triad()
         rep_sh = spmd_mesh.make_sharding(self.mesh, ())
         ck = ("gather", tuple(int(d) for d in arr.shape), len(dst_idx), cols, arr.dtype)
-        fn = self._pack_jits.get(ck)
+        fn = self._pack_jits[ck] if ck in self._pack_jits else None
         if fn is None:
             fn = jax.jit((lambda a, d_ix: a[d_ix, : int(cols)]) if cols is not None else (lambda a, d_ix: a[d_ix]), out_shardings=rep_sh)
             self._pack_jits[ck] = fn
@@ -390,7 +452,7 @@ class KimiMtpSpmdExecutor(mod_mtp.MtpDraftRunnerBase):
             pgp[d, : len(lt[i])] = lt[i]
         hu, _ = self._stage_hiddens(raw_s, bb, dst, list(range(len(st))))
         sh, di, self.kv_pool = self._dp_run("propose", ("mtp_prop", bb, steps, mp), bb, steps, mp, ((tp, 1), (pp, 1), (hu, 2), (pgp, 2), (ep, 1), (vp, 1)))
-        skip = bool(inputs.get(MTP_INPUT_SKIP_WIRE_HIDDENS, False))
+        skip = bool(inputs[MTP_INPUT_SKIP_WIRE_HIDDENS] if MTP_INPUT_SKIP_WIRE_HIDDENS in inputs else False)
         return {
             "draft_tokens": [[int(x) for x in r] for r in jax.device_get(di)[dst, :nt].tolist()],
             "kv_lens_after": [int(kvl[i] + steps) for i in range(len(st))],
@@ -448,11 +510,12 @@ class KimiMtpSpmdExecutor(mod_mtp.MtpDraftRunnerBase):
         import numpy as np
 
         z, i32, nt = np.zeros, np.int32, int(inputs[MTP_INPUT_NUM_TOKENS])
-        hd, fp, lh, bb, _mq, mp, dst, kvl, ql, pgp = self._run_commit_stage(inputs)
+        hd, fp, lh, bb, mq, mp, dst, kvl, ql, pgp = self._run_commit_stage(inputs)
+        hd_g = self._gather_rows_dev(hd, [dst[i] * mq + j for i in range(len(ql)) for j in range(ql[i])])
         kvl_c = [kvl[i] + ql[i] for i in range(len(ql))]
         steps = max(0, nt - 1)
         if steps == 0:
-            return hd, self._gather_rows_dev(lh, dst), None, self._gather_rows_dev(fp[:, None], dst, cols=1), kvl_c, ql
+            return hd_g, self._gather_rows_dev(lh, dst), None, self._gather_rows_dev(fp[:, None], dst, cols=1), kvl_c, ql
         pp_p, ep_p, vp_p = z((bb,), i32), z((bb,), i32), z((bb,), np.bool_)
         for i, d in enumerate(dst):
             pp_p[d], ep_p[d], vp_p[d] = kvl_c[i], kvl_c[i], True
@@ -460,7 +523,7 @@ class KimiMtpSpmdExecutor(mod_mtp.MtpDraftRunnerBase):
             "propose", ("mtp_prop", bb, steps, mp), bb, steps, mp, ((fp, 1), (pp_p, 1), (lh, 2), (pgp, 2), (ep_p, 1), (vp_p, 1))
         )
         return (
-            hd,
+            hd_g,
             self._gather_rows_dev(lh, dst),
             self._gather_rows_dev(sh_out, dst, cols=steps),
             self._gather_rows_dev(di_out, dst, cols=nt),
@@ -477,12 +540,13 @@ class KimiMtpSpmdExecutor(mod_mtp.MtpDraftRunnerBase):
             hiddens=hd,
             last_hidden=lh_g,
             step_hiddens=sh_g,
-            skip_wire_hiddens=bool(inputs.get(MTP_INPUT_SKIP_WIRE_HIDDENS, True)),
+            skip_wire_hiddens=bool(inputs[MTP_INPUT_SKIP_WIRE_HIDDENS] if MTP_INPUT_SKIP_WIRE_HIDDENS in inputs else True),
         )
         return async_chain.SpecDispatchResult(round_future=rf, batch=len(ql), num_tokens=int(inputs[MTP_INPUT_NUM_TOKENS]), device_hidden=lh_g)
 
     def commit_and_propose_from_payload(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
-        return self.round_dispatch({**inputs, MTP_INPUT_SKIP_WIRE_HIDDENS: bool(inputs.get(MTP_INPUT_SKIP_WIRE_HIDDENS, False))}).round_future.materialize()
+        skip = bool(inputs[MTP_INPUT_SKIP_WIRE_HIDDENS] if MTP_INPUT_SKIP_WIRE_HIDDENS in inputs else False)
+        return self.round_dispatch({**inputs, MTP_INPUT_SKIP_WIRE_HIDDENS: skip}).round_future.materialize()
 
     def stats(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {

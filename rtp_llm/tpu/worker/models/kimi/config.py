@@ -10,6 +10,7 @@ import re
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 import rtp_llm.tpu.mamba_budget as mamba_budget
+from rtp_llm.tpu.worker.core.prefill_contract import DEFAULT_PREFILL_Q_BUCKETS
 from rtp_llm.tpu.worker.runtime import aot_compile, batch_meta, spmd_mesh
 from rtp_llm.tpu.worker.runtime.runner_base import PendingEntry, positive_pool_field
 from rtp_llm.tpu.worker.runtime.spmd_runner import resolve_spmd_plan
@@ -121,13 +122,19 @@ def require_worker_jax() -> Any:
     return spec_bind.require_worker_jax()[0]
 
 
+_SHARDED_UPDATE_JITS: Dict[Tuple[Any, ...], Any] = {}
+
+
 def _sharded_update(arr: Any, fn: Callable[..., Any], *args: Any) -> Any:
     jax = require_worker_jax()
     from jax.sharding import NamedSharding
 
     sh = arr.sharding
     if type(sh) is NamedSharding and sh.mesh is not None:
-        return jax.jit(fn, out_shardings=sh)(arr, *args)
+        key = (fn, sh)
+        if key not in _SHARDED_UPDATE_JITS:
+            _SHARDED_UPDATE_JITS[key] = jax.jit(fn, out_shardings=sh)
+        return _SHARDED_UPDATE_JITS[key](arr, *args)
     return fn(arr, *args)
 
 
@@ -195,9 +202,9 @@ class KimiConfig:
             kwargs[k] = float(_req(raw, k, (int, float)))
         kwargs["architectures"] = tuple(_req(raw, "architectures", (list,)))
         kwargs["linear_attn_config"] = _req(raw, "linear_attn_config", (dict,))
-        kwargs["q_lora_rank"] = raw.get("q_lora_rank")
-        kwargs["rope_theta"] = raw.get("rope_theta")
-        kwargs["rope_scaling"] = raw.get("rope_scaling")
+        kwargs["q_lora_rank"] = raw["q_lora_rank"] if "q_lora_rank" in raw else None
+        kwargs["rope_theta"] = raw["rope_theta"] if "rope_theta" in raw else None
+        kwargs["rope_scaling"] = raw["rope_scaling"] if "rope_scaling" in raw else None
         kwargs["extra_keys"] = tuple(sorted(set(raw) - set(cls.__dataclass_fields__) - {"auto_map"}))
         cfg = cls(**kwargs)
         cfg.validate(allow_nextn=allow_nextn)
@@ -209,7 +216,7 @@ class KimiConfig:
             return cls.from_dict(json.load(fh), allow_nextn=allow_nextn)
 
     def _lacs(self, k: str) -> Sequence[int]:
-        v = self.linear_attn_config.get(k)
+        v = self.linear_attn_config[k] if k in self.linear_attn_config else None
         if type(v) is list and all(type(x) is int for x in v):
             return v
         raise KimiConfigError(f"linear_attn_config[{k!r}] must be list[int]")
@@ -493,30 +500,30 @@ class KimiPoolBinding:
 
 
 def parse_pools(cfg_map: Mapping[str, Any]) -> KimiPoolParams:
-    raw = cfg_map.get("pools")
+    raw = cfg_map["pools"] if "pools" in cfg_map else None
     if type(raw) is not dict or (set(raw) - {TAG_KDA_STATE, TAG_MLA_KV, TAG_MTP_DRAFT}) or TAG_KDA_STATE not in raw or TAG_MLA_KV not in raw:
         raise ValueError(f"init config requires valid pools dict, got {raw!r}")
     _d = lambda k, f: raw[k] if type(raw[k]) is dict else {f: raw[k]}
     _pg = lambda t, d, df: positive_pool_field(
-        t, "page_size", d.get("page_size") if d.get("page_size") is not None else d.get("page_tokens"), df
+        t, "page_size", d["page_size"] if ("page_size" in d and d["page_size"] is not None) else (d["page_tokens"] if "page_tokens" in d else None), df
     )
     slots, compact = mamba_budget.resolve_state_slots(TAG_KDA_STATE, _d(TAG_KDA_STATE, "slots"))
     ml_r = _d(TAG_MLA_KV, "num_blocks")
-    dr = _d(TAG_MTP_DRAFT, "num_blocks") if raw.get(TAG_MTP_DRAFT) is not None else None
-    mla_b = positive_pool_field(TAG_MLA_KV, "num_blocks", ml_r.get("num_blocks"))
+    dr = _d(TAG_MTP_DRAFT, "num_blocks") if (TAG_MTP_DRAFT in raw and raw[TAG_MTP_DRAFT] is not None) else None
+    mla_b = positive_pool_field(TAG_MLA_KV, "num_blocks", ml_r["num_blocks"] if "num_blocks" in ml_r else None)
     mla_pt = _pg(TAG_MLA_KV, ml_r, DEFAULT_MLA_PAGE_TOKENS)
     return KimiPoolParams(
         slots,
         mla_b,
         mla_pt,
-        positive_pool_field(TAG_MTP_DRAFT, "num_blocks", dr.get("num_blocks")) if dr else None,
+        positive_pool_field(TAG_MTP_DRAFT, "num_blocks", dr["num_blocks"] if "num_blocks" in dr else None) if dr else None,
         _pg(TAG_MTP_DRAFT, dr, mla_pt) if dr else None,
         compact,
     )
 
 
 def pool_gdn_layout(cfg_map: Optional[Mapping[str, Any]] = None) -> bool:
-    if cfg_map and cfg_map.get("pool_gdn_layout") is not None:
+    if cfg_map and "pool_gdn_layout" in cfg_map and cfg_map["pool_gdn_layout"] is not None:
         return bool(cfg_map["pool_gdn_layout"])
     return True
 
@@ -557,7 +564,7 @@ def bind_pools(
 
 
 def spmd_tp_size(cfg_map: Optional[Mapping[str, Any]] = None) -> int:
-    r = cfg_map.get(SPMD_TP_CONFIG_KEY, 0) if cfg_map is not None else 0
+    r = (cfg_map[SPMD_TP_CONFIG_KEY] if SPMD_TP_CONFIG_KEY in cfg_map else 0) if cfg_map is not None else 0
     if r is None or r is False:
         return 0
     if type(r) is int and r >= 0:
@@ -743,6 +750,7 @@ class KimiCudaGraphConfig:
     cp_method: str
     aot_dispatch: bool
     precompile_workers: int
+    assert_no_runtime_compile: bool = True
 
 
 @dataclass(frozen=True)
@@ -804,7 +812,7 @@ class KimiParallelPlan:
 
 
 def _bool_opt(cfg: Mapping[str, Any], k: str, d: bool) -> bool:
-    if not cfg or cfg.get(k) is None:
+    if not cfg or k not in cfg or cfg[k] is None:
         return d
     if type(cfg[k]) is bool:
         return bool(cfg[k])
@@ -817,11 +825,11 @@ def resolve_cuda_graph_config(cfg_map: Optional[Mapping[str, Any]]) -> KimiCudaG
     per_l = _bool_opt(cfg, "spmd_per_layer", False) or _bool_opt(cfg, "per_layer", False)
     dj = _bool_opt(cfg, "decode_jit", cg)
     pj = _bool_opt(cfg, "prefill_jit", cg)
-    cp_m = str(cfg.get("cp_attention_method") or "ring").strip().lower()
+    cp_m = str((cfg["cp_attention_method"] if "cp_attention_method" in cfg else None) or "ring").strip().lower()
     if cp_m not in ("ring", "allgather"):
         raise ValueError(f"cp_attention_method must be 'ring' or 'allgather', got {cp_m!r}")
-    dec_b = DEFAULT_DECODE_BUCKETS if cfg.get("decode_buckets") is None else batch_meta.positive_buckets(cfg["decode_buckets"], "decode_buckets")
-    pre_b = DEFAULT_PREFILL_BUCKETS if cfg.get("prefill_token_buckets") is None else batch_meta.positive_buckets(cfg["prefill_token_buckets"], "prefill_token_buckets")
+    dec_b = DEFAULT_DECODE_BUCKETS if ("decode_buckets" not in cfg or cfg["decode_buckets"] is None) else batch_meta.positive_buckets(cfg["decode_buckets"], "decode_buckets")
+    pre_b = DEFAULT_PREFILL_Q_BUCKETS if ("prefill_token_buckets" not in cfg or cfg["prefill_token_buckets"] is None) else batch_meta.positive_buckets(cfg["prefill_token_buckets"], "prefill_token_buckets")
     return KimiCudaGraphConfig(
         cg,
         False if per_l else _bool_opt(cfg, "whole_step", cg or dj or pj),
@@ -832,6 +840,7 @@ def resolve_cuda_graph_config(cfg_map: Optional[Mapping[str, Any]]) -> KimiCudaG
         cp_m,
         bool(aot_compile.aot_dispatch_enabled(cfg).value),
         int(aot_compile.precompile_workers_from(cfg)),
+        _bool_opt(cfg, "assert_no_runtime_compile", True),
     )
 
 
@@ -843,16 +852,16 @@ def resolve_kimi_parallel_plan(
         raw is not None
         and visible_devices is not None
         and int(visible_devices) >= 8
-        and raw.get("device_indices") is None
-        and raw.get("stage_device_count") is None
-        and raw.get("pp_size") in (None, 1)
-        and not any(raw.get(k) is not None for k in ("tp_size", "spmd_tp", "prefill_tp_size", "decode_tp_size", "ep_size"))
+        and ("device_indices" not in raw or raw["device_indices"] is None)
+        and ("stage_device_count" not in raw or raw["stage_device_count"] is None)
+        and (raw["pp_size"] if "pp_size" in raw else None) in (None, 1)
+        and not any((k in raw and raw[k] is not None) for k in ("tp_size", "spmd_tp", "prefill_tp_size", "decode_tp_size", "ep_size"))
     ):
         pre_u = {"": "cp_tp_ep", "auto": "cp_tp_ep", "cp": "cp_tp", "cp_ep": "cp_tp_ep"}
         dec_u = {"": "dp_tp_ep", "auto": "dp_tp_ep", "dp": "dp_tp", "dp_ep": "dp_tp_ep"}
-        pm = str(raw.get("prefill_parallel_mode") or "").strip().lower()
-        dm = str(raw.get("decode_parallel_mode") or "").strip().lower()
-        cp_r, dp_r = raw.get("cp_size"), raw.get("dp_size")
+        pm = str((raw["prefill_parallel_mode"] if "prefill_parallel_mode" in raw else None) or "").strip().lower()
+        dm = str((raw["decode_parallel_mode"] if "decode_parallel_mode" in raw else None) or "").strip().lower()
+        cp_r, dp_r = (raw["cp_size"] if "cp_size" in raw else None), (raw["dp_size"] if "dp_size" in raw else None)
         if pm in pre_u and dm in dec_u and type(cp_r) is int and type(dp_r) is int and cp_r == dp_r >= 2 and int(visible_devices) > cp_r and int(visible_devices) % cp_r == 0:
             tp_a = int(visible_devices) // cp_r
             np_m, nd_m = pre_u[pm], dec_u[dm]
@@ -907,14 +916,15 @@ def resolve_kimi_parallel_plan(
 
 
 def order_tpu_ring_devices(devices: Sequence[Any], cfg_map: Optional[Mapping[str, Any]] = None) -> Sequence[Any]:
-    if len(devices) <= 1 or (cfg_map is not None and cfg_map.get("device_indices") is not None):
+    if len(devices) <= 1 or (cfg_map is not None and "device_indices" in cfg_map and cfg_map["device_indices"] is not None):
         return list(devices)
     pp_raw: Any = 1
     if cfg_map is not None:
-        if cfg_map.get("pp_size") is not None:
-            pp_raw = cfg_map.get("pp_size")
-        elif type(cfg_map.get("parallel")) is dict:
-            pp_raw = cfg_map["parallel"].get("pp_size", 1)
+        if "pp_size" in cfg_map and cfg_map["pp_size"] is not None:
+            pp_raw = cfg_map["pp_size"]
+        elif "parallel" in cfg_map and type(cfg_map["parallel"]) is dict:
+            par = cfg_map["parallel"]
+            pp_raw = par["pp_size"] if "pp_size" in par else 1
     return spmd_mesh.order_tpu_ring_devices(list(devices), pp_size=max(1, int(pp_raw or 1)))
 
 

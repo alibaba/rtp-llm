@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from rtp_llm.tpu.worker.runtime import bf16_wire, kv_pools, pd_wire, runner_base, spmd_mesh
 from rtp_llm.tpu.worker.weights import spec_bind as sbind
 
+from . import config as qcfg, pool_sharding
 from .batch_types import _dev_kind, _np
 from .config import Qwen38FlashNextConfig, TAG_GDN_STATE, TAG_INDEXER_K, TAG_PLE_CONV, TAG_QSA_KV
 
@@ -31,21 +32,104 @@ def _local_devices_for(jax_mod: Any, devices: Sequence[Any]) -> Tuple[Any, ...]:
     return tuple(matched) if matched else tuple(ldevs)
 
 
-def _read_slot_row_host(arr: Any, slot: int) -> Any:
+_SLOT_READ_JIT_CACHE: Dict[Any, Any] = {}
+_SLOT_WRITE_JIT_CACHE: Dict[Any, Any] = {}
+_SLOT_ZERO_JIT_CACHE: Dict[Any, Any] = {}
+
+
+def _slot_sharding_info(arr: Any) -> Tuple[Any, Any, bool]:
+    single_dev = sbind.arr_single_device(arr)
+    arr_sh = pd_wire.arr_sharding(arr)
+    is_multi = (single_dev is None and arr_sh is not None) or not spmd_mesh.is_fully_addressable(arr)
+    return arr_sh, single_dev, is_multi
+
+
+def _slot_idx_on_device(
+    jax_mod: Any, arr: Any, slot: int, *, is_multi: bool, single_dev: Any, dev: Any, put: Any,
+) -> Any:
+    np = _np()
+    idx_np = np.int32(int(slot))
+    if is_multi:
+        return spmd_mesh.put_replicated_for_array(jax_mod, arr, idx_np)
+    tgt = single_dev if single_dev is not None else dev
+    if tgt is not None and put is not None:
+        return put(idx_np, spmd_mesh.ensure_local_device(jax_mod, tgt))
+    return spmd_mesh.put_replicated_for_array(jax_mod, arr, idx_np)
+
+
+def _slice_shard_row_np(jax_mod: Any, sh_data: Any, dev: Any, loc_s: int, cache: Dict[Any, Any]) -> Any:
+    np = _np()
+    if type(sh_data) is np.ndarray:
+        return np.asarray(sh_data[loc_s])
+    ck = (tuple(sh_data.shape), str(sh_data.dtype), dev)
+    fn = cache[ck] if ck in cache else None
+    if fn is None:
+        fn = jax_mod.jit(lambda x, i: x[i], device=dev) if dev is not None else jax_mod.jit(lambda x, i: x[i])
+        cache[ck] = fn
+    idx_d = jax_mod.device_put(np.int32(loc_s), dev) if dev is not None else np.int32(loc_s)
+    return np.asarray(jax_mod.device_get(fn(sh_data, idx_d)))
+
+
+def _read_local_shards_row(jax_mod: Any, arr: Any, s: int, cache: Dict[Any, Any]) -> Tuple[Optional[Any], bool]:
+    np = _np()
+    seen_tail, out, dim0 = set(), None, int(arr.shape[0])
+    for sh in arr.addressable_shards:
+        start, stop, step = sh.index[0].indices(dim0)
+        if not (start <= s < stop and (s - start) % step == 0):
+            continue
+        tail = sh.index[1:]
+        if tail in seen_tail:
+            continue
+        seen_tail.add(tail)
+        piece = _slice_shard_row_np(jax_mod, sh.data, sh.device, (s - start) // step, cache)
+        if all(sl == slice(None) for sl in tail):
+            return np.array(piece, copy=True), True
+        if out is None:
+            out = np.zeros(arr.shape[1:], dtype=piece.dtype)
+        out[tail] = piece
+    return out, False
+
+
+def _read_slot_row_host(arr: Any, slot: int, *, jit_cache: Optional[Dict[Any, Any]] = None) -> Any:
     np = _np()
     s = int(slot)
     if type(arr) is np.ndarray:
         return np.array(arr[s], copy=True)
+    if "addressable_shards" not in dir(arr) or not arr.addressable_shards:
+        return np.array(np.asarray(arr[s]), copy=True)
+    if s < 0:
+        s += int(arr.shape[0])
     import jax
 
-    row = arr[s]
-    if spmd_mesh.is_fully_addressable(row):
-        return np.array(np.asarray(jax.device_get(row)), copy=True)
-    return np.array(spmd_mesh.to_host_np(jax, row), copy=True)
+    cache = jit_cache if jit_cache is not None else _SLOT_READ_JIT_CACHE
+    is_addr = ("is_fully_addressable" not in dir(arr)) or bool(arr.is_fully_addressable)
+    arr_sh = pd_wire.arr_sharding(arr)
+    is_repl = arr_sh is not None and spmd_mesh._is_named_sharding(arr_sh) and not any(arr_sh.spec)
+    if is_addr or is_repl:
+        row, _ = _read_local_shards_row(jax, arr, s, cache)
+        if row is not None:
+            return row
+    if type(arr.addressable_shards[0].data) is np.ndarray:
+        return np.array(spmd_mesh.to_host_np(jax, arr[s]), copy=True)
+    local_row, _ = _read_local_shards_row(jax, arr, s, cache)
+    dt_s = str(arr.dtype)
+    if dt_s in ("bfloat16", "float8_e4m3fn", "float8_e5m2"):
+        import ml_dtypes
+
+        host_dt = np.dtype({"bfloat16": ml_dtypes.bfloat16, "float8_e4m3fn": ml_dtypes.float8_e4m3fn, "float8_e5m2": ml_dtypes.float8_e5m2}[dt_s])
+    else:
+        host_dt = np.dtype(dt_s)
+    if local_row is None:
+        local_row = np.zeros(arr.shape[1:], dtype=host_dt)
+    local_u8 = np.ascontiguousarray(local_row).view(np.uint8).reshape(-1)
+    ldev = jax.local_devices()[0]
+    gathered = jax.experimental.multihost_utils.process_allgather(jax.device_put(local_u8, ldev), tiled=False)
+    return np.bitwise_or.reduce(np.asarray(gathered), axis=0).view(host_dt).reshape(arr.shape[1:]).copy()
 
 
 def _write_slot_row_host(
     arr: Any, slot: int, row_np: Any, *, put: Any = None, dev: Any = None,
+    jit_cache: Optional[Dict[Any, Any]] = None,
 ) -> Any:
     np = _np()
     s, host_np = int(slot), np.asarray(row_np)
@@ -56,15 +140,18 @@ def _write_slot_row_host(
     import jax
     import jax.numpy as jnp
 
-    single_dev = sbind.arr_single_device(arr)
-    is_multi = (single_dev is None and pd_wire.arr_sharding(arr) is not None) or not spmd_mesh.is_fully_addressable(arr)
-    if arr.dtype == jnp.bfloat16 and str(host_np.dtype) != "bfloat16":
-        u16 = np.ascontiguousarray(bf16_wire.f32_to_bf16_u16(np.asarray(host_np, dtype=np.float32)), dtype=np.uint16)
-        if is_multi:
-            upd = jax.lax.bitcast_convert_type(spmd_mesh.put_replicated_for_array(jax, arr, u16), jnp.bfloat16)
+    arr_sh, single_dev, is_multi = _slot_sharding_info(arr)
+    tgt = single_dev if single_dev is not None else dev
+    use_bitcast = bool(arr.dtype == jnp.bfloat16)
+    if use_bitcast:
+        if str(host_np.dtype) == "bfloat16":
+            u16 = np.ascontiguousarray(host_np).view(np.uint16)
         else:
-            upd = jax.lax.bitcast_convert_type(jnp.asarray(u16, jnp.uint16), jnp.bfloat16)
-            tgt = single_dev if single_dev is not None else dev
+            u16 = np.ascontiguousarray(bf16_wire.f32_to_bf16_u16(np.asarray(host_np, dtype=np.float32)), dtype=np.uint16)
+        if is_multi:
+            upd = spmd_mesh.put_replicated_for_array(jax, arr, u16)
+        else:
+            upd = jnp.asarray(u16, jnp.uint16)
             if tgt is not None and put is not None:
                 upd = put(upd, spmd_mesh.ensure_local_device(jax, tgt))
     else:
@@ -74,18 +161,55 @@ def _write_slot_row_host(
         except TypeError:
             cast_np = np.ascontiguousarray(host_np, dtype=np.float32)
         if is_multi:
-            upd = spmd_mesh.put_replicated_for_array(jax, arr, cast_np).astype(arr.dtype)
+            upd = spmd_mesh.put_replicated_for_array(jax, arr, cast_np)
         else:
             upd = jnp.asarray(cast_np, arr.dtype)
-            tgt = single_dev if single_dev is not None else dev
             if tgt is not None and put is not None:
                 upd = put(upd, spmd_mesh.ensure_local_device(jax, tgt))
-    return arr.at[s].set(upd)
+    idx_d = _slot_idx_on_device(jax, arr, s, is_multi=is_multi, single_dev=single_dev, dev=dev, put=put)
+    cache = jit_cache if jit_cache is not None else _SLOT_WRITE_JIT_CACHE
+    key = (tuple(arr.shape), str(arr.dtype), arr_sh, use_bitcast)
+    fn = cache[key] if key in cache else None
+    if fn is None:
+        def _write(a: Any, idx: Any, v: Any) -> Any:
+            val = jax.lax.bitcast_convert_type(v, jnp.bfloat16) if use_bitcast else (v.astype(a.dtype) if v.dtype != a.dtype else v)
+            return a.at[idx].set(val)
+
+        fn = jax.jit(_write, out_shardings=arr_sh) if arr_sh is not None else jax.jit(_write)
+        cache[key] = fn
+    return fn(arr, idx_d, upd)
+
+
+def _zero_slot_row_dev(arr: Any, slot: int, *, jit_cache: Optional[Dict[Any, Any]] = None) -> Any:
+    import jax
+    import jax.numpy as jnp
+
+    arr_sh, single_dev, is_multi = _slot_sharding_info(arr)
+    idx_d = _slot_idx_on_device(jax, arr, int(slot), is_multi=is_multi, single_dev=single_dev, dev=None, put=jax.device_put)
+    cache = jit_cache if jit_cache is not None else _SLOT_ZERO_JIT_CACHE
+    key = (tuple(arr.shape), str(arr.dtype), arr_sh)
+    fn = cache[key] if key in cache else None
+    if fn is None:
+        def _zero(a: Any, idx: Any) -> Any:
+            return a.at[idx].set(jnp.zeros((), a.dtype))
+
+        fn = jax.jit(_zero, out_shardings=arr_sh) if arr_sh is not None else jax.jit(_zero)
+        cache[key] = fn
+    return fn(arr, idx_d)
 
 
 @dataclass(frozen=True)
 class Qwen38PoolSpec(kv_pools.PoolSpec):
     pass
+
+
+def _pool_out_sharding(jax_mod: Any, mesh: Any, pool_axis: Optional[str]) -> Tuple[Any, int]:
+    if mesh is None or pool_axis is None:
+        return None, 1
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    n_sh = int(mesh.shape[pool_axis])
+    return (NamedSharding(mesh, P(pool_axis)) if n_sh > 1 else NamedSharding(mesh, P())), n_sh
 
 
 def qwen38_pool_specs(
@@ -125,12 +249,12 @@ class Qwen38DevicePools:
     def __init__(
         self, cfg: Qwen38FlashNextConfig, *, state_slots: int, ple_conv_slots: int,
         kv_num_blocks: int, page_tokens: int, device: Any = None, devices: Optional[Sequence[Any]] = None,
-        qsa_fp8_kv: Any = False,
+        qsa_fp8_kv: Any = False, mesh: Any = None, pool_axis: Optional[str] = None,
     ) -> None:
         jax = runner_base.require_worker_jax("Qwen38Runner", "device pools")
         import jax.numpy as jnp
 
-        self.cfg, self.device = cfg, device
+        self.cfg, self.device, self.mesh, self.pool_axis = cfg, device, mesh, pool_axis
         all_devs = list(devices) if devices else ([device] if device is not None else [])
         devs = list(_local_devices_for(jax, all_devs)) if all_devs else []
         if not devs and device is not None:
@@ -140,29 +264,55 @@ class Qwen38DevicePools:
             cfg, state_slots=state_slots, ple_conv_slots=ple_conv_slots,
             kv_num_blocks=kv_num_blocks, page_tokens=page_tokens, qsa_fp8_kv=qsa_fp8_kv,
         )
+        out_sharding, n_sh = _pool_out_sharding(jax, mesh, pool_axis)
+        if n_sh > 1:
+            pool_sharding.ShardedPoolSpec(
+                pool_axis=pool_axis, num_shards=n_sh, kv_num_blocks=int(kv_num_blocks),
+                state_slots=int(state_slots), ple_conv_slots=int(ple_conv_slots), page_tokens=int(page_tokens),
+            )
+            if int(ple_conv_slots) % n_sh != 0:
+                raise ValueError(f"ple_conv_slots={ple_conv_slots} must be divisible by num_shards={n_sh}")
         self.state_slots, self.ple_conv_slots = int(state_slots), int(ple_conv_slots)
         self.kv_num_blocks, self.page_tokens = int(kv_num_blocks), int(page_tokens)
         self._recurrent: Dict[int, Any] = {}
         self._conv: Dict[int, Any] = {}
         self._kv: Dict[int, Tuple[Any, Any]] = {}
         self._indexer: Dict[int, Any] = {}
+        self._indexer_fp8: Dict[int, Any] = {}
+        self._indexer_scale: Dict[int, Any] = {}
         self._ple_conv: Dict[int, Any] = {}
+        self._ring: Dict[int, Any] = {}
         dt_map = {"f32": jnp.float32, "bf16": jnp.bfloat16, "u8": jnp.uint8, "fp8_e4m3fn": jnp.float8_e4m3fn}
         zc: Dict[Any, Any] = {}
         by_k = {"recurrent": self._recurrent, "conv": self._conv, "block": self._indexer, "ple_conv": self._ple_conv}
-        for sp in self.specs:
-            dt = dt_map[sp.dtype]
-            td = devs[int(sp.layer) % len(devs)] if devs else None
+
+        def _alloc(sh: Tuple[int, ...], dt_key: str, td: Any) -> Any:
+            dt = dt_map[dt_key]
+            if out_sharding is not None:
+                return zc.setdefault(
+                    ("sharded", sh, dt_key, id(out_sharding)),
+                    jax.jit(lambda s=sh, d=dt: jnp.zeros(s, d), out_shardings=out_sharding),
+                )()
             if td is not None:
-                arr = zc.setdefault((sp.shape, sp.dtype, id(td)), jax.jit(lambda sh=sp.shape, d=dt: jnp.zeros(sh, d), device=td))()
-            else:
-                arr = jnp.zeros(sp.shape, dt)
+                return zc.setdefault((sh, dt_key, id(td)), jax.jit(lambda s=sh, d=dt: jnp.zeros(s, d), device=td))()
+            return jnp.zeros(sh, dt)
+
+        for sp in self.specs:
+            td = devs[int(sp.layer) % len(devs)] if devs else None
+            arr = _alloc(sp.shape, sp.dtype, td)
             if sp.kind in ("k", "v"):
-                p = list(self._kv.get(int(sp.layer)) or (None, None))
+                p = list((self._kv[int(sp.layer)] if int(sp.layer) in self._kv else None) or (None, None))
                 p[0 if sp.kind == "k" else 1] = arr
                 self._kv[int(sp.layer)] = (p[0], p[1])
             else:
                 by_k[sp.kind][int(sp.layer)] = arr
+        pb = int(page_tokens) // int(cfg.indexer_compress_ratio)
+        for l in cfg.full_attn_layers:
+            li = int(l)
+            td = devs[li % len(devs)] if devs else None
+            self._indexer_fp8[li] = _alloc((int(kv_num_blocks), pb, int(cfg.indexer_head_dim)), "fp8_e4m3fn", td)
+            self._indexer_scale[li] = _alloc((int(kv_num_blocks), pb), "u8", td)
+            self._ring[li] = _alloc((int(state_slots), int(cfg.indexer_compress_ratio), int(cfg.indexer_head_dim)), "f32", td)
 
     def _row(self, t: Dict[int, Any], l: int, w: str) -> Any:
         if int(l) not in t:
@@ -178,25 +328,23 @@ class Qwen38DevicePools:
     def conv(self, l: int) -> Any: return self._row(self._conv, l, "gdn_state conv")
     def kv(self, l: int) -> Tuple[Any, Any]: return self._row(self._kv, l, "qsa_kv")
     def indexer(self, l: int) -> Any: return self._row(self._indexer, l, "indexer_k")
+    def indexer_fp8(self, l: int) -> Any: return self._row(self._indexer_fp8, l, "indexer_fp8")
+    def indexer_scale(self, l: int) -> Any: return self._row(self._indexer_scale, l, "indexer_scale")
     def ple_conv(self, l: int) -> Any: return self._row(self._ple_conv, l, "ple_conv")
+    def ring(self, l: int) -> Any: return self._row(self._ring, l, "qsa_ring")
     def replace_recurrent(self, l: int, u: Any) -> None: self._rep(self._recurrent, l, u, "gdn_state recurrent")
     def replace_conv(self, l: int, u: Any) -> None: self._rep(self._conv, l, u, "gdn_state conv")
     def replace_ple_conv(self, l: int, u: Any) -> None: self._rep(self._ple_conv, l, u, "ple_conv")
     def replace_indexer(self, l: int, u: Any) -> None: self._rep(self._indexer, l, u, "indexer_k")
+    def replace_indexer_fp8(self, l: int, u: Any) -> None: self._rep(self._indexer_fp8, l, u, "indexer_fp8")
+    def replace_indexer_scale(self, l: int, u: Any) -> None: self._rep(self._indexer_scale, l, u, "indexer_scale")
+    def replace_ring(self, l: int, u: Any) -> None: self._rep(self._ring, l, u, "qsa_ring")
 
     def replace_kv(self, l: int, k: Any, v: Any) -> None:
         cur = self.kv(l)
         if tuple(k.shape) != tuple(cur[0].shape) or tuple(v.shape) != tuple(cur[1].shape):
             raise ValueError(f"replace qsa_kv[{l}] shape mismatch")
         self._kv[int(l)] = (k, v)
-
-    def zero_gdn_slots(self, slots: Iterable[int]) -> None:
-        for sl in slots:
-            if type(sl) is not int or not 0 <= sl < self.state_slots:
-                raise ValueError(f"slot {sl!r} out of range")
-            for tbl in (self._recurrent, self._conv):
-                for l in tbl:
-                    tbl[l] = tbl[l].at[sl].set(0)
 
     def summary(self) -> Dict[str, Any]:
         bp: Dict[str, List[Qwen38PoolSpec]] = {}
@@ -205,11 +353,33 @@ class Qwen38DevicePools:
         sh = lambda d, p=False: (list(d[next(iter(d))][0].shape) if p else list(d[next(iter(d))].shape)) if d else None
         return {
             "ready": True, "device": _dev_kind(self.device), "arrays": len(self.specs), "dtype": "f32",
-            "gdn_state": {"layers": len(self._recurrent), "slots": self.state_slots, "recurrent_shape": sh(self._recurrent), "conv_shape": sh(self._conv), "bytes": sum(s.nbytes for s in bp.get(TAG_GDN_STATE, []))},
-            "qsa_kv": {"layers": len(self._kv), "num_blocks": self.kv_num_blocks, "page_tokens": self.page_tokens, "kv_shape": sh(self._kv, True), "bytes": sum(s.nbytes for s in bp.get(TAG_QSA_KV, []))},
-            "indexer_k": {"layers": len(self._indexer), "block_shape": sh(self._indexer), "bytes": sum(s.nbytes for s in bp.get(TAG_INDEXER_K, []))},
-            "ple_conv": {"layers": len(self._ple_conv), "slots": self.ple_conv_slots, "shape": sh(self._ple_conv), "bytes": sum(s.nbytes for s in bp.get(TAG_PLE_CONV, []))},
+            "gdn_state": {"layers": len(self._recurrent), "slots": self.state_slots, "recurrent_shape": sh(self._recurrent), "conv_shape": sh(self._conv), "bytes": sum(s.nbytes for s in (bp[TAG_GDN_STATE] if TAG_GDN_STATE in bp else ()))},
+            "qsa_kv": {"layers": len(self._kv), "num_blocks": self.kv_num_blocks, "page_tokens": self.page_tokens, "kv_shape": sh(self._kv, True), "bytes": sum(s.nbytes for s in (bp[TAG_QSA_KV] if TAG_QSA_KV in bp else ()))},
+            "indexer_k": {"layers": len(self._indexer), "block_shape": sh(self._indexer), "bytes": sum(s.nbytes for s in (bp[TAG_INDEXER_K] if TAG_INDEXER_K in bp else ()))},
+            "ple_conv": {"layers": len(self._ple_conv), "slots": self.ple_conv_slots, "shape": sh(self._ple_conv), "bytes": sum(s.nbytes for s in (bp[TAG_PLE_CONV] if TAG_PLE_CONV in bp else ()))},
         }
+
+
+def _resolve_runner_pool_mesh(jax_mod: Any, runner: Any, devs: Sequence[Any]) -> Tuple[Any, Optional[str]]:
+    feats = runner.features
+    if feats is None or not devs or _is_fake_devices(devs):
+        return None, None
+    spmd = qcfg.parse_spmd_config(
+        runner.config,
+        segment_rs=bool(feats.segment_rs),
+        segment_rs_ep=bool(feats.segment_rs_ep),
+        visible_devices=len(devs),
+    )
+    cp_sz, tp_sz = int(spmd.prefill_cp_size), int(spmd.prefill_tp_size)
+    if spmd.spmd_prefill_active and (cp_sz * tp_sz) > 1 and len(devs) >= (cp_sz * tp_sz):
+        pool_ax = "cp" if cp_sz > 1 else "tp"
+        mesh_devs = _np().asarray(list(devs[: cp_sz * tp_sz]), dtype=object).reshape(cp_sz, tp_sz)
+        return jax_mod.sharding.Mesh(mesh_devs, ("cp", "tp")), pool_ax
+    if spmd.dp_decode_rs is not None and int(spmd.dp_decode_rs) > 1 and len(devs) >= int(spmd.dp_decode_rs):
+        n_rs = int(spmd.dp_decode_rs)
+        mesh_devs = _np().asarray(list(devs[:n_rs]), dtype=object).reshape(n_rs)
+        return jax_mod.sharding.Mesh(mesh_devs, ("b",)), "b"
+    return None, None
 
 
 def attach_device_section(runner: Any) -> Tuple[Any, ...]:
@@ -218,7 +388,7 @@ def attach_device_section(runner: Any) -> Tuple[Any, ...]:
     cfg = runner.config
     _dist.ensure_jax_distributed_initialized(cfg if type(cfg) is dict else None)
     jax = runner_base.require_worker_jax("Qwen38Runner", "device pools")
-    di = int((cfg or {}).get("device_index", 0) or 0)
+    di = int(((cfg or {})["device_index"] if (cfg and "device_index" in cfg) else 0) or 0)
     devs = spmd_mesh.order_tpu_ring_devices(spmd_mesh.select_worker_devices(jax.devices(), cfg), pp_size=1)
     is_fake = _is_fake_devices(devs)
     ldevs = list(devs) if is_fake else (list(jax.local_devices()) or list(devs))
@@ -233,10 +403,12 @@ def attach_device_section(runner: Any) -> Tuple[Any, ...]:
         runner.device = devs[di]
     runner.device_index, runner.devices = di, tuple(devs)
     fp8_kv = bool(runner.features.fp8_kv) if runner.features is not None else False
+    pool_mesh, pool_ax = _resolve_runner_pool_mesh(jax, runner, devs)
     runner.pools = Qwen38DevicePools(
         runner.qwen38_config, state_slots=runner.state_slots, ple_conv_slots=runner.ple_conv_slots,
         kv_num_blocks=runner.kv_num_blocks, page_tokens=runner.kv_page_tokens,
         device=runner.device, devices=devs, qsa_fp8_kv=fp8_kv,
+        mesh=pool_mesh, pool_axis=pool_ax,
     )
     return runner.devices
 
@@ -250,15 +422,26 @@ def adopt_device_pools(
         raw[("gdn_conv", int(l))] = pools.conv(int(l))
     for l in cfg.ple_layers:
         raw[("ple_conv", int(l))] = pools.ple_conv(int(l))
+    has_fp8_idx = "indexer_fp8" in dir(pools) and "indexer_scale" in dir(pools)
+    has_ring = "ring" in dir(pools)
     for l in cfg.full_attn_layers:
-        k_a, v_a = pools.kv(int(l))
-        raw[("qsa_k", int(l))] = k_a
-        raw[("qsa_v", int(l))] = v_a
-        raw[("indexer", int(l))] = pools.indexer(int(l))
+        li = int(l)
+        k_a, v_a = pools.kv(li)
+        raw[("qsa_k", li)] = k_a
+        raw[("qsa_v", li)] = v_a
+        raw[("indexer", li)] = pools.indexer(li)
+        if has_fp8_idx:
+            raw[("indexer_fp8", li)] = pools.indexer_fp8(li)
+            raw[("indexer_scale", li)] = pools.indexer_scale(li)
+        if has_ring:
+            raw[("ring", li)] = pools.ring(li)
     if jax_mod is None and put is not None:
         import jax as jax_mod
     out: Dict[Tuple[str, int], Any] = {}
     for key, arr in raw.items():
+        if sbind.arr_single_device(arr) is None and pd_wire.arr_sharding(arr) is not None:
+            out[key] = arr
+            continue
         dev = device_of(key[1])
         if dev is None or put is None or not spmd_mesh.is_fully_addressable(arr):
             out[key] = arr
@@ -269,10 +452,16 @@ def adopt_device_pools(
 
 
 def sync_device_pools(pools: Any, store: "Qwen38PoolStore") -> None:
-    for tbl, fn in (
+    pairs = [
         (store.gdn_recurrent, pools.replace_recurrent), (store.gdn_conv, pools.replace_conv),
         (store.ple_conv, pools.replace_ple_conv), (store.indexer, pools.replace_indexer),
-    ):
+    ]
+    if "replace_indexer_fp8" in dir(pools):
+        pairs.append((store.indexer_fp8, pools.replace_indexer_fp8))
+        pairs.append((store.indexer_scale, pools.replace_indexer_scale))
+    if "replace_ring" in dir(pools):
+        pairs.append((store.ring, pools.replace_ring))
+    for tbl, fn in pairs:
         for l, a in tbl.items():
             fn(int(l), a)
     for l in store.qsa_k:
@@ -288,29 +477,58 @@ def zero_marked_slot_rows(store: Any, batch: Any, slots: Sequence[int], marked: 
             store.zero_slot(int(slots[s]))
 
 
+@dataclass(frozen=True)
+class SlotStateSnapshot:
+    gdn_conv: Dict[int, Any]
+    gdn_recurrent: Dict[int, Any]
+    ple_conv: Dict[int, Any]
+    qsa_ring: Dict[int, Any]
+    open_blk_pos0: Any
+    mrope_delta: int = 0
+    has_mrope_delta: bool = False
+
+
 class Qwen38PoolStore:
     def __init__(
         self, cfg: Qwen38FlashNextConfig, xp: Any, *, state_slots: int, ple_slots: int,
         kv_num_blocks: int, page_tokens: int, arrays: Optional[Dict[Tuple[str, int], Any]],
         put: Any, device_of: Callable[[int], Any], qsa_fp8_kv: Any = False, jax_mod: Any = None,
+        mesh: Any = None, pool_axis: Optional[str] = None,
     ) -> None:
         np = _np()
-        self.cfg, self.xp, self.put = cfg, xp, put
+        self.cfg, self.xp, self.put, self.mesh, self.pool_axis = cfg, xp, put, mesh, pool_axis
         self.state_slots, self.ple_conv_slots = int(state_slots), int(ple_slots)
+        self.kv_num_blocks, self.page_tokens = int(kv_num_blocks), int(page_tokens)
         self.qsa_fp8_kv = bool(qsa_fp8_kv)
         self.open_blk_pos0 = np.zeros((int(state_slots), 3), dtype=np.int32)
         self.mrope_delta = np.zeros((int(state_slots),), dtype=np.int32)
         self.has_mrope_delta = np.zeros((int(state_slots),), dtype=bool)
-        if jax_mod is None and put is not None:
+        if jax_mod is None and (put is not None or mesh is not None):
             import jax as jax_mod
+        out_sharding, n_sh = _pool_out_sharding(jax_mod, mesh, pool_axis) if (jax_mod is not None and xp is not np) else (None, 1)
+        if n_sh > 1:
+            pool_sharding.ShardedPoolSpec(
+                pool_axis=pool_axis, num_shards=n_sh, kv_num_blocks=int(kv_num_blocks),
+                state_slots=int(state_slots), ple_conv_slots=int(ple_slots), page_tokens=int(page_tokens),
+            )
+            if int(ple_slots) % n_sh != 0:
+                raise ValueError(f"ple_slots={ple_slots} must be divisible by num_shards={n_sh}")
         kv_dt = xp.float8_e4m3fn if (xp is not np and self.qsa_fp8_kv) else xp.float32
+        fp8_dt = xp.float8_e4m3fn if xp is not np else xp.float32
+        zc: Dict[Any, Any] = {}
 
         def _ad(key: Tuple[str, int], sh: Tuple[int, ...], dt: Any = None) -> Any:
             if arrays is not None and key in arrays:
                 if tuple(np.shape(arrays[key])) != tuple(sh):
                     raise SegmentStoreError(f"pool {key} shape mismatch")
                 return arrays[key]
-            arr = xp.zeros(sh, xp.float32 if dt is None else dt)
+            tgt_dt = xp.float32 if dt is None else dt
+            if out_sharding is not None and jax_mod is not None:
+                return zc.setdefault(
+                    (sh, str(tgt_dt), id(out_sharding)),
+                    jax_mod.jit(lambda s=sh, d=tgt_dt: xp.zeros(s, d), out_shardings=out_sharding),
+                )()
+            arr = xp.zeros(sh, tgt_dt)
             dev = device_of(key[1])
             if dev is None or put is None:
                 return arr
@@ -326,8 +544,50 @@ class Qwen38PoolStore:
             tbls[km[sp.kind]][int(sp.layer)] = _ad((km[sp.kind], int(sp.layer)), sp.shape, dt)
         self.gdn_recurrent, self.gdn_conv, self.ple_conv = tbls["gdn_recurrent"], tbls["gdn_conv"], tbls["ple_conv"]
         self.qsa_k, self.qsa_v, self.indexer = tbls["qsa_k"], tbls["qsa_v"], tbls["indexer"]
+        pb = int(page_tokens) // int(cfg.indexer_compress_ratio)
+        self.indexer_fp8 = {int(l): _ad(("indexer_fp8", int(l)), (int(kv_num_blocks), pb, cfg.indexer_head_dim), fp8_dt) for l in cfg.full_attn_layers}
+        self.indexer_scale = {int(l): _ad(("indexer_scale", int(l)), (int(kv_num_blocks), pb), xp.uint8) for l in cfg.full_attn_layers}
         self.ring = {int(l): _ad(("ring", int(l)), (int(state_slots), cfg.indexer_compress_ratio, cfg.indexer_head_dim)) for l in cfg.full_attn_layers}
-        self._by_kind = {**tbls, "ring": self.ring}
+        self._by_kind = {**tbls, "ring": self.ring, "indexer_fp8": self.indexer_fp8, "indexer_scale": self.indexer_scale}
+        self._slot_read_jits: Dict[Any, Any] = {}
+        self._slot_write_jits: Dict[Any, Any] = {}
+        self._slot_zero_jits: Dict[Any, Any] = {}
+        self._slot_io_warmed: set = set()
+
+    def warmup_slot_io(self, slot: int = 0) -> None:
+        np = _np()
+        s = int(slot)
+        if not (0 <= s < self.state_slots):
+            return
+        for tbl in (self.gdn_conv, self.gdn_recurrent, self.ple_conv, self.ring):
+            for l, arr in tbl.items():
+                if type(arr) is np.ndarray:
+                    continue
+                arr_sh = pd_wire.arr_sharding(arr)
+                wkey = (tuple(arr.shape), str(arr.dtype), arr_sh)
+                if wkey in self._slot_io_warmed:
+                    continue
+                self._slot_io_warmed.add(wkey)
+                warmed_local = False
+                if (
+                    "addressable_shards" in dir(arr)
+                    and arr.addressable_shards
+                    and (("is_fully_addressable" not in dir(arr)) or bool(arr.is_fully_addressable))
+                ):
+                    import jax
+
+                    for sh in arr.addressable_shards:
+                        if type(sh.data) is np.ndarray:
+                            continue
+                        ck = (tuple(sh.data.shape), str(sh.data.dtype), sh.device)
+                        if ck not in self._slot_read_jits:
+                            _ = _slice_shard_row_np(jax, sh.data, sh.device, 0, self._slot_read_jits)
+                        warmed_local = True
+                if not warmed_local:
+                    _ = _read_slot_row_host(arr, s, jit_cache=self._slot_read_jits)
+                zero_row = np.zeros(arr.shape[1:], dtype=np.float32)
+                tbl[l] = _write_slot_row_host(arr, s, zero_row, put=self.put, jit_cache=self._slot_write_jits)
+                tbl[l] = _zero_slot_row_dev(tbl[l], s, jit_cache=self._slot_zero_jits)
 
     def zero_slot(self, slot: int) -> None:
         np = _np()
@@ -337,7 +597,7 @@ class Qwen38PoolStore:
                 if type(tbl[l]) is np.ndarray:
                     tbl[l][s] = 0
                 else:
-                    tbl[l] = tbl[l].at[s].set(0)
+                    tbl[l] = _zero_slot_row_dev(tbl[l], s, jit_cache=self._slot_zero_jits)
         if 0 <= s < self.state_slots:
             self.open_blk_pos0[s] = 0
             self.mrope_delta[s] = 0
@@ -388,52 +648,54 @@ class Qwen38PoolStore:
                 self.mrope_delta[s] = np.int32(delta)
                 self.has_mrope_delta[s] = True
 
-    def snapshot_slot(self, slot: int) -> Dict[str, Any]:
+    def snapshot_slot(self, slot: int) -> SlotStateSnapshot:
         """Snapshot per-request recurrent and boundary metadata for ``slot`` onto host."""
         np = _np()
         s = int(slot)
         if not (0 <= s < self.state_slots):
             raise SegmentStoreError(f"snapshot_slot out of range: slot={s}, state_slots={self.state_slots}")
-        return {
-            "gdn_conv": {int(l): _read_slot_row_host(arr, s) for l, arr in self.gdn_conv.items()},
-            "gdn_recurrent": {int(l): _read_slot_row_host(arr, s) for l, arr in self.gdn_recurrent.items()},
-            "ple_conv": {int(l): _read_slot_row_host(arr, s) for l, arr in self.ple_conv.items()},
-            "qsa_ring": {int(l): _read_slot_row_host(arr, s) for l, arr in self.ring.items()},
-            "open_blk_pos0": np.array(self.open_blk_pos0[s], dtype=np.int32, copy=True),
-            "mrope_delta": int(self.mrope_delta[s]),
-            "has_mrope_delta": bool(self.has_mrope_delta[s]),
-        }
+        return SlotStateSnapshot(
+            gdn_conv={int(l): _read_slot_row_host(arr, s, jit_cache=self._slot_read_jits) for l, arr in self.gdn_conv.items()},
+            gdn_recurrent={int(l): _read_slot_row_host(arr, s, jit_cache=self._slot_read_jits) for l, arr in self.gdn_recurrent.items()},
+            ple_conv={int(l): _read_slot_row_host(arr, s, jit_cache=self._slot_read_jits) for l, arr in self.ple_conv.items()},
+            qsa_ring={int(l): _read_slot_row_host(arr, s, jit_cache=self._slot_read_jits) for l, arr in self.ring.items()},
+            open_blk_pos0=np.array(self.open_blk_pos0[s], dtype=np.int32, copy=True),
+            mrope_delta=int(self.mrope_delta[s]),
+            has_mrope_delta=bool(self.has_mrope_delta[s]),
+        )
 
     def restore_slot(
-        self, slot: int, snap: Dict[str, Any], *, device_of: Optional[Callable[[int], Any]] = None,
+        self, slot: int, snap: SlotStateSnapshot, *, device_of: Optional[Callable[[int], Any]] = None,
     ) -> None:
-        """Restore a host ``snapshot_slot`` dict back into device/store buffers for ``slot``."""
+        """Restore a host ``SlotStateSnapshot`` back into device/store buffers for ``slot``."""
         np = _np()
         s = int(slot)
         if not (0 <= s < self.state_slots):
             raise SegmentStoreError(f"restore_slot out of range: slot={s}, state_slots={self.state_slots}")
-        for tbl, key in (
-            (self.gdn_conv, "gdn_conv"),
-            (self.gdn_recurrent, "gdn_recurrent"),
-            (self.ple_conv, "ple_conv"),
-            (self.ring, "qsa_ring"),
+        for tbl, rows_map in (
+            (self.gdn_conv, snap.gdn_conv),
+            (self.gdn_recurrent, snap.gdn_recurrent),
+            (self.ple_conv, snap.ple_conv),
+            (self.ring, snap.qsa_ring),
         ):
-            for lyr, row_np in (snap.get(key) or {}).items():
+            for lyr, row_np in (rows_map or {}).items():
                 li = int(lyr)
                 if li in tbl:
                     dev = device_of(li) if device_of is not None else None
-                    tbl[li] = _write_slot_row_host(tbl[li], s, row_np, put=self.put, dev=dev)
-        if "open_blk_pos0" in snap:
-            self.open_blk_pos0[s] = np.asarray(snap["open_blk_pos0"], dtype=np.int32).reshape(3)
-        self.mrope_delta[s] = np.int32(int(snap.get("mrope_delta", 0)))
-        self.has_mrope_delta[s] = bool(snap.get("has_mrope_delta", False))
+                    tbl[li] = _write_slot_row_host(
+                        tbl[li], s, row_np, put=self.put, dev=dev, jit_cache=self._slot_write_jits,
+                    )
+        if snap.open_blk_pos0 is not None:
+            self.open_blk_pos0[s] = np.asarray(snap.open_blk_pos0, dtype=np.int32).reshape(3)
+        self.mrope_delta[s] = np.int32(int(snap.mrope_delta))
+        self.has_mrope_delta[s] = bool(snap.has_mrope_delta)
 
 
 SegmentStore = Qwen38PoolStore
 
 __all__ = [
     "Qwen38DevicePools", "Qwen38PoolSpec", "Qwen38PoolStore", "SegmentStore",
-    "SegmentStoreError", "_local_devices_for", "adopt_device_pools",
+    "SegmentStoreError", "SlotStateSnapshot", "_local_devices_for", "adopt_device_pools",
     "attach_device_section", "qwen38_pool_specs", "sync_device_pools",
     "zero_marked_slot_rows",
 ]

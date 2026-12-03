@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 from rtp_llm.tpu.worker.modules.base import linear as lin_mod, multimodal, norms, rope as rope_mod
+from rtp_llm.tpu.worker.modules.base.ple import PleLayerWeights
 from rtp_llm.tpu.worker.modules.moe import ep_moe, router as moe_router
 from rtp_llm.tpu.worker.runtime import aot_compile, spmd_mesh
 from rtp_llm.tpu.worker.weights import ple_device, safetensors_io as stio, spec_bind as sbind
 
+from . import tp_dense_sharding
 from .config import SegmentExecError
 
 
@@ -44,7 +46,7 @@ def _ple_scale_of(lkp: Any) -> float:
 
 def _mrope_cos_sin(xp: Any, pos: Any, cfg: Any, *, is_3d: Optional[bool] = None) -> Tuple[Any, Any]:
     sec = tuple(int(s) for s in cfg.rope_parameters["mrope_section"])
-    theta = float(cfg.rope_parameters.get("rope_theta", 1e7))
+    theta = float(cfg.rope_parameters["rope_theta"] if "rope_theta" in cfg.rope_parameters else 1e7)
     return rope_mod.mrope_cos_sin_jax(
         pos, int(cfg.rotary_dim), sec, theta, xp, is_3d=is_3d, rope_parameters=cfg.rope_parameters,
     )
@@ -100,9 +102,18 @@ class SegmentBatch:
     mm_extra_input: Optional[Tuple[Tuple[int, ...], ...]] = None
 
 
+@dataclass(frozen=True)
+class SlicedBatchMmFields:
+    rope_positions: Optional[Tuple[Tuple[int, ...], ...]] = None
+    mm_features: Optional[Tuple[Any, ...]] = None
+    mm_feature_locs: Optional[Tuple[int, ...]] = None
+    text_tokens_mask: Optional[Tuple[int, ...]] = None
+    mm_extra_input: Optional[Tuple[Tuple[int, ...], ...]] = None
+
+
 def slice_batch_mm_fields(
     batch: SegmentBatch, seq_slices: Sequence[Tuple[int, int]],
-) -> Dict[str, Any]:
+) -> SlicedBatchMmFields:
     """Slice multimodal / 3D MRoPE / PLE extra fields for concatenated token slices."""
     out_rope: Optional[Tuple[Tuple[int, ...], ...]] = None
     if batch.rope_positions is not None:
@@ -124,13 +135,13 @@ def slice_batch_mm_fields(
                 ex_k, _ = multimodal.rebase_mm_features_for_slices(batch.mm_extra_input, batch.mm_feature_locs, seq_slices)
                 if len(ex_k) == len(feats_k):
                     out_extra = tuple(tuple(int(v) for v in ex) for ex in ex_k)
-    return {
-        "rope_positions": out_rope,
-        "mm_features": out_feats,
-        "mm_feature_locs": out_locs,
-        "text_tokens_mask": out_mask,
-        "mm_extra_input": out_extra,
-    }
+    return SlicedBatchMmFields(
+        rope_positions=out_rope,
+        mm_features=out_feats,
+        mm_feature_locs=out_locs,
+        text_tokens_mask=out_mask,
+        mm_extra_input=out_extra,
+    )
 
 
 def ple_batch_token_ids(batch: SegmentBatch, eos_token_id: int) -> Tuple[int, ...]:
@@ -177,7 +188,9 @@ def prefill_chunk_rounds(
             q_lens=tuple(qr for _ in range(num_seqs)),
             cu_q=tuple(qr * i for i in range(num_seqs + 1)),
             block_tables=batch.block_tables, mode=batch.mode,
-            **mm_f,
+            rope_positions=mm_f.rope_positions, mm_features=mm_f.mm_features,
+            mm_feature_locs=mm_f.mm_feature_locs, text_tokens_mask=mm_f.text_tokens_mask,
+            mm_extra_input=mm_f.mm_extra_input,
         ))
         offset += qr
     return out
@@ -226,6 +239,23 @@ class GdnLayerWeights:
     in_proj_ba: Optional[Any] = None
 
 
+class QsaIndexerWeights(NamedTuple):
+    index_qk_proj: Any
+    q_layernorm: Any
+    k_layernorm: Any
+
+
+class QsaLayerWeights(NamedTuple):
+    q_proj: Any
+    k_proj: Any
+    v_proj: Any
+    o_proj: Any
+    q_norm: Any
+    k_norm: Any
+    indexer: QsaIndexerWeights
+    qkv_idx_proj: Any = None
+
+
 @dataclass(frozen=True)
 class MoeLayerWeights:
     gate: Any
@@ -243,8 +273,8 @@ class SegmentLayer:
     moe_w: MoeLayerWeights
     bound: Any
     gdn: Optional[GdnLayerWeights] = None
-    qsa: Optional[Dict[str, Any]] = None
-    ple: Optional[Dict[str, Any]] = None
+    qsa: Optional[QsaLayerWeights] = None
+    ple: Optional[PleLayerWeights] = None
     ple_lookup: Optional[Callable[..., Any]] = None
 
 
@@ -260,6 +290,7 @@ def moe_forward_qwen38(
     w13: Any, w2: Any, s13: Any, s2: Any, mixed: Any, *,
     ep_axis: str = "", ep_size: int = 1, sharded_tokens: bool = False, gmm_fn: Any = None,
     fp8_sgu: Any = None, fp8_sdn: Any = None, quant_mode: Optional[str] = None, phase: str = "decode",
+    tp_axis: Optional[str] = None, tp_size: int = 1,
 ) -> Any:
     """Unified routed + shared MoE forward across Qwen3.8 prefill, RS decode, and MTP."""
     is_tpu, ep_s = (str(jax.default_backend()) == "tpu"), max(1, int(ep_size))
@@ -268,7 +299,7 @@ def moe_forward_qwen38(
     m_in = jnp.asarray(mixed, jnp.bfloat16 if gate_w.dtype != jnp.float32 else jnp.float32) if is_prefill else mixed
     logits = lin_mod.bf16_dot(m_in, gate_w, lax=lax, jnp=jnp).astype(jnp.float32)
     is_nvfp4 = ((quant_mode == "nvfp4") or (quant_mode is None and cfg.is_nvfp4)) and (s13 is not None) and (s2 is not None)
-    t_all = int(m_in.shape[0]) * ep_s
+    t_all = int(m_in.shape[0]) * (ep_s if ((is_prefill and sharded_tokens) or (not is_prefill and ep_s > 1)) else 1)
     regime = "fallback"
     if (not is_nvfp4) and phase == "decode" and ep_axis and ep_s > 1:
         regime = ep_moe.select_decode_moe_regime(
@@ -330,7 +361,7 @@ def moe_forward_qwen38(
         elif regime == "w4a8_sparse_sc" and t_all <= 512:
             routed = ep_moe.ep_moe_w4a8_decode_sc(m_in, topk_w, topk_ids, w13, s13, w2, s2, ep_axis=ep_axis, ep_size=ep_s, jax=jax, jnp=jnp, lax=lax)
         elif gmm_fn is not None:
-            h_gmm = m_in.astype(jnp.float32) if w13.dtype == jnp.float32 else jnp.asarray(m_in, jnp.bfloat16)
+            h_gmm = m_in.astype(jnp.float32) if (w13.dtype == jnp.float32 or (ep_axis and ep_s > 1)) else jnp.asarray(m_in, jnp.bfloat16)
             routed = gmm_fn(h_gmm, w13, w2, s13, s2, topk_w, topk_ids, topk=topk, activation="silu")
         else:
             s13i = s13[:, :, 0, :] if (s13 is not None and s13.ndim == 4) else s13
@@ -341,15 +372,29 @@ def moe_forward_qwen38(
             )
 
     if is_prefill:
-        sh_g, sh_u, sh_d = shared_w[0], shared_w[1], shared_w[2]
-        if fp8_sgu is not None and is_tpu:
-            gu, i_s = lin_mod.fp8_dense_dot(m_in, sh_g, fp8_sgu, lax=lax, jnp=jnp), int(cfg.shared_expert_intermediate_size)
-            sg, su = gu[:, :i_s], gu[:, i_s:]
+        if len(shared_w) == 2:
+            tp_s = max(1, int(tp_size))
+            tp_ax = tp_axis if tp_axis is not None else (ep_axis if ep_axis == "tp" else None)
+            tp_layer = tp_dense_sharding.TpDenseShardedLayer(
+                gdn_qkvz_w=None, gdn_qkvz_f8=None, gdn_ba_w=None, gdn_o_w=None, gdn_o_f8=None,
+                qsa_q_w=None, qsa_q_f8=None, qsa_kvi_w=None, qsa_kvi_f8=None, qsa_o_w=None, qsa_o_f8=None,
+                shared_gu_w=shared_w[0], shared_gu_f8=fp8_sgu, shared_dn_w=shared_w[1], shared_dn_f8=fp8_sdn,
+            )
+            shared = tp_dense_sharding.tp_sp_shared_mlp_forward(
+                jnp, lax, m_in, tp_layer, shared_gate_w,
+                inter_loc=(int(cfg.shared_expert_intermediate_size) // tp_s),
+                tp_axis=tp_ax, tp_size=tp_s, use_fp8=bool(is_tpu and fp8_sgu is not None and fp8_sdn is not None),
+            )
         else:
-            sg, su = lin_mod.bf16_dot(m_in, sh_g, lax=lax, jnp=jnp).astype(jnp.float32), lin_mod.bf16_dot(m_in, sh_u, lax=lax, jnp=jnp)
-        shared = lin_mod.fp8_dense_dot(
-            (sg * norms.sigmoid(sg, jnp=jnp)).astype(m_in.dtype) * su.astype(m_in.dtype), sh_d, fp8_sdn if is_tpu else None, lax=lax, jnp=jnp,
-        ).astype(jnp.float32) * norms.sigmoid(lin_mod.bf16_dot(m_in, shared_gate_w, lax=lax, jnp=jnp), jnp=jnp)
+            sh_g, sh_u, sh_d = shared_w[0], shared_w[1], shared_w[2]
+            if fp8_sgu is not None and is_tpu:
+                gu, i_s = lin_mod.fp8_dense_dot(m_in, sh_g, fp8_sgu, lax=lax, jnp=jnp), int(cfg.shared_expert_intermediate_size)
+                sg, su = gu[:, :i_s], gu[:, i_s:]
+            else:
+                sg, su = lin_mod.bf16_dot(m_in, sh_g, lax=lax, jnp=jnp).astype(jnp.float32), lin_mod.bf16_dot(m_in, sh_u, lax=lax, jnp=jnp)
+            shared = lin_mod.fp8_dense_dot(
+                (sg * norms.sigmoid(sg, jnp=jnp)).astype(m_in.dtype) * su.astype(m_in.dtype), sh_d, fp8_sdn if is_tpu else None, lax=lax, jnp=jnp,
+            ).astype(jnp.float32) * norms.sigmoid(lin_mod.bf16_dot(m_in, shared_gate_w, lax=lax, jnp=jnp), jnp=jnp)
     else:
         w_sgu, s_sgu = (fp8_sgu[0], fp8_sgu[1]) if fp8_sgu is not None else ((shared_w[0], shared_w[1]), None)
         w_sd, s_sd = (fp8_sdn[0], fp8_sdn[1]) if fp8_sdn is not None else (shared_w[2], None)
@@ -360,7 +405,8 @@ def moe_forward_qwen38(
 
 
 __all__ = [
-    "GdnLayerWeights", "HyperConnectionWeights", "MoeLayerWeights", "SegmentBatch", "SegmentLayer",
+    "GdnLayerWeights", "HyperConnectionWeights", "MoeLayerWeights", "PleLayerWeights",
+    "QsaIndexerWeights", "QsaLayerWeights", "SegmentBatch", "SegmentLayer", "SlicedBatchMmFields",
     "_cos_sin", "_dev_kind", "_f8_pair_1l", "_is_tpu_dev", "_linear", "_mrope_cos_sin", "_np",
     "_ple_meta_of", "_ple_scale_of", "_qwen38_tpu_step_opts", "hc_final_mix", "moe_forward_qwen38",
     "ple_batch_token_ids", "prefill_chunk_rounds", "slice_batch_mm_fields", "step_jit_for_qwen38",

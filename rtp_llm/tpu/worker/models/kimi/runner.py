@@ -2,23 +2,20 @@
 """Kimi-Linear PD KV wire mixin, KDA slot lifecycle, SPMD wiring, and KimiRunner."""
 from __future__ import annotations
 
-from types import MappingProxyType, SimpleNamespace
+from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from rtp_llm.tpu.protocol import (
     AUX_HIDDEN_STATES_KEY,
     INPUT_BLOCK_TABLES,
-    INPUT_CACHE_BLOCK_TABLES,
     INPUT_CAPTURE_AUX_HIDDEN,
     INPUT_CU_SEQLENS,
-    INPUT_IS_TARGET_VERIFY,
     INPUT_MODE,
     INPUT_SEQ_LENS,
     INPUT_TOKEN_IDS,
     MODE_DECODE,
-    MODE_PREFILL,
 )
-from rtp_llm.tpu.worker.runtime import batch_meta, bf16_wire, kv_pools, pd_wire, spmd_mesh
+from rtp_llm.tpu.worker.runtime import async_chain, batch_meta, bf16_wire, kv_pools, pd_wire, spmd_mesh
 from rtp_llm.tpu.worker.runtime.spmd_runner import TpuSpmdRunner
 from rtp_llm.tpu.worker.server import kv_copy_skipped_ack
 from rtp_llm.tpu.worker.models.kimi.config import (
@@ -34,7 +31,6 @@ from rtp_llm.tpu.worker.models.kimi.config import (
     build_layer_routes,
     memory_summary,
     order_tpu_ring_devices,
-    pack_conv_pool_tp_order,
     parse_pools,
     pool_gdn_layout,
     pools_state_panel,
@@ -43,12 +39,25 @@ from rtp_llm.tpu.worker.models.kimi.config import (
     resolve_kimi_parallel_plan,
     spmd_tp_size,
     state_pool_bytes,
-    unpack_conv_pool_tp_order,
 )
 from rtp_llm.tpu.worker.models.kimi.exec_spmd import KimiSpmdEngine, whole_step_cache_stats
 from rtp_llm.tpu.worker.models.kimi.mtp import KimiMtpSpmdExecutor, _load_or_random_mtp_head
+from rtp_llm.tpu.worker.models.kimi.slot_lifecycle import (
+    _active_tp,
+    _alloc_slot,
+    _arr_np_dt,
+    _bind_kda_blk,
+    _conv_tp_bytes,
+    _materialize_staged_kda,
+    _release_kda_request,
+    _req_pools,
+    fresh_assignment_slots,
+    release_clear_fresh_slots,
+    resolve_kda_batch_inputs,
+)
 from rtp_llm.tpu.worker.models.kimi.weights import (
     KimiDevicePools,
+    KimiPreparedBatch,
     has_shard_index,
     layer_slice_plan,
     load_device_layers,
@@ -59,90 +68,9 @@ _TAG_ALIASES = {"full": TAG_MLA_KV, "default": TAG_MLA_KV}
 _VALID_TAGS = (TAG_MLA_KV, TAG_KDA_STATE, "linear")
 
 
-def fast_slice_last_tokens(runner: Any, h_dev: Any, lt_idx: Sequence[int], n_rows: int) -> Optional[Any]:
-    if len(lt_idx) != 1 or not pd_wire.is_jax_array(h_dev):
-        return None
-    from jax.sharding import NamedSharding
-
-    sh = h_dev.sharding
-    if type(sh) is not NamedSharding or sh.mesh is None:
-        return None
-    mesh = sh.mesh
-    jax, jnp, _ = _jax_triad()
-    cache = runner._last_tok_slice_cache
-    sk = (spmd_mesh.device_ids(list(mesh.devices.flat)), tuple(mesh.axis_names), str(sh.spec), int(n_rows), int(h_dev.shape[1]), str(h_dev.dtype))
-    fn = cache.get(sk)
-    if fn is None:
-        fn = jax.jit(lambda h, ix: h[ix], out_shardings=spmd_mesh.make_sharding(mesh, ()))
-        cache[sk] = fn
-    return fn(h_dev, jnp.asarray([int(lt_idx[0])], dtype=jnp.int32))
-
-
-def _req_pools(r: Any) -> Any:
-    if r.pools is None:
-        raise NotImplementedError("KimiRunner PD wire requires initialized runner.pools (call init())")
-    return r.pools
-
-
 def _parse_wt(tag: Any) -> Any:
     norm = tag.strip().lower() if type(tag) is str else tag
     return pd_wire.parse_wire_tag(norm, _VALID_TAGS, aliases=_TAG_ALIASES, default_tag=TAG_MLA_KV, label="kimi")
-
-
-def _arr_np_dt(arr: Any) -> Any:
-    import numpy as np
-
-    return np.uint16 if "bfloat16" in str(arr.dtype) else np.dtype(str(arr.dtype))
-
-
-def _active_tp(r: Any, pools: Any, layer: int) -> int:
-    if type(pools) is KimiDevicePools:
-        return max(1, int(pools._spmd_conv_packed_tp))
-    pp = r.parallel_plan
-    if r._spmd_engine is None or pp is None:
-        return 1
-    tp = max(int(pp.mode_cfg.prefill_tp_size), int(pp.mode_cfg.decode_tp_size))
-    if tp <= 1:
-        return 1
-    from jax.sharding import NamedSharding
-
-    c0 = pools.conv(layer)
-    if pd_wire.is_jax_array(c0) and type(c0.sharding) is NamedSharding and any(ax == "tp" for ax in tuple(c0.sharding.spec)):
-        return tp
-    return 1
-
-
-def _conv_tp_bytes(c0: Any, raw: bytes, cnt: int, tp: int, gdn: bool, pack: bool) -> bytes:
-    if tp <= 1:
-        return raw
-    import numpy as np
-
-    fn = pack_conv_pool_tp_order if pack else unpack_conv_pool_tp_order
-    arr = np.frombuffer(raw, dtype=_arr_np_dt(c0)).reshape((cnt,) + tuple(c0.shape[1:]))
-    return np.ascontiguousarray(fn(arr, tp, gdn, xp=np)).tobytes()
-
-
-def _bind_kda_blk(runner: Any, blk: int, slot: int) -> None:
-    b, s = int(blk), int(slot)
-    prev = runner._kda_blk_to_slot.get(b)
-    if prev is not None and prev != s and prev in runner._kda_slot_to_blks:
-        runner._kda_slot_to_blks[prev].discard(b)
-    runner._kda_blk_to_slot[b] = s
-    runner._kda_slot_to_blks.setdefault(s, set()).add(b)
-
-
-def _release_kda_request(runner: Any, request_id: Any) -> bool:
-    rk = str(request_id)
-    sl = runner._kda_wire_book.pop(rk, None)
-    if sl is None:
-        return False
-    runner._kda_wire_meta.pop(rk, None)
-    runner._kda_skip_zero_slots.discard(sl)
-    runner._kda_churn_zero_slots.discard(sl)
-    for b in runner._kda_slot_to_blks.pop(sl, ()):
-        if runner._kda_blk_to_slot.get(b) == sl:
-            runner._kda_blk_to_slot.pop(b, None)
-    return True
 
 
 def _linear_prep(runner: Any, pools: Any, wt: Any, blocks: Any, layers: Any, *, unique: bool) -> Tuple[Any, ...]:
@@ -164,8 +92,8 @@ def _linear_prep(runner: Any, pools: Any, wt: Any, blocks: Any, layers: Any, *, 
         csh[0] if gdn else csh[1],
         csh[1] if gdn else csh[0],
         gdn,
-        str(cfg_m.get("ssm_state_dtype") or "float32"),
-        str(cfg_m.get("conv_state_dtype") or "bfloat16"),
+        str((cfg_m["ssm_state_dtype"] if "ssm_state_dtype" in cfg_m else None) or "float32"),
+        str((cfg_m["conv_state_dtype"] if "conv_state_dtype" in cfg_m else None) or "bfloat16"),
     )
 
 
@@ -198,10 +126,10 @@ def kimi_kv_read(runner: Any, blocks: List[int], layers: Optional[List[int]] = N
             rc, cc = pools.recurrent(l), pools.conv(l)
             is_bf = "bfloat16" in str(cc.dtype)
             for b in nb:
-                sp = runner._kda_staged_linear.get((b, l))
+                sp = runner._kda_staged_linear[(b, l)] if (b, l) in runner._kda_staged_linear else None
                 if sp is not None:
                     ssm_w, conv_w = sp
-                elif (sl := runner._kda_blk_to_slot.get(b)) is not None:
+                elif (sl := (runner._kda_blk_to_slot[b] if b in runner._kda_blk_to_slot else None)) is not None:
                     idx = np.asarray([sl], np.int32)
                     rr = np.frombuffer(pd_wire.read_device_blocks(rc, idx), dtype=np.float32).reshape(rc.shape[1:])
                     cr_raw = _conv_tp_bytes(cc, pd_wire.read_device_blocks(cc, idx), 1, tp, gdn, False)
@@ -253,7 +181,7 @@ def kimi_kv_write(runner: Any, blocks: List[int], layers: Optional[List[int]], p
                 sf = np.ascontiguousarray(ssm_w, np.float32)
                 cf = np.ascontiguousarray(conv_w, np.float32)
                 if wt.tp_size > 1:
-                    cs, cc = staged.get((b, l), (np.zeros((h, d, d), np.float32), np.zeros((km1, qkv), np.float32)))
+                    cs, cc = staged[(b, l)] if (b, l) in staged else (np.zeros((h, d, d), np.float32), np.zeros((km1, qkv), np.float32))
                     sf, cf = pd_wire.reassemble_linear_tp_shard(cs, cc, sf, cf, wt.tp_rank, wt.tp_size, num_k_heads=h, num_v_heads=h, k_dim=d, v_dim=d)
                 staged[(b, l)] = (sf, cf)
         return len(mv)
@@ -281,146 +209,6 @@ def kimi_kv_write(runner: Any, blocks: List[int], layers: Optional[List[int]], p
     return pos
 
 
-def _materialize_staged_kda(runner: Any, pools: Any, slot: int, tail: int, row_blks: Sequence[int]) -> bool:
-    import numpy as np
-
-    staged = runner._kda_staged_linear
-    layers = sorted(int(l) for l in pools.binding.kda_state.layers)
-    if not any((tail, l) in staged for l in layers):
-        return False
-    gdn = bool(runner.pool_gdn_layout)
-    idx = np.asarray([int(slot)], np.int32)
-    tp = _active_tp(runner, pools, layers[0]) if layers else 1
-    for l in layers:
-        pair = staged.get((tail, l))
-        if pair is not None:
-            rc, cc = pools.recurrent(l), pools.conv(l)
-            r_bytes = np.ascontiguousarray(np.swapaxes(pair[0], 1, 2) if gdn else pair[0]).tobytes()
-            pools.replace_recurrent(l, pd_wire.write_device_blocks(rc, idx, r_bytes, count=1))
-            ca = np.ascontiguousarray(pair[1] if gdn else pair[1].T)
-            ca_raw = (bf16_wire.f32_to_bf16_u16(ca) if "bfloat16" in str(cc.dtype) else ca.astype(_arr_np_dt(cc), copy=False)).tobytes()
-            pools.replace_conv(l, pd_wire.write_device_blocks(cc, idx, _conv_tp_bytes(cc, ca_raw, 1, tp, gdn, True), count=1))
-    for b in set(row_blks) | {tail}:
-        for l in layers:
-            staged.pop((int(b), l), None)
-    return True
-
-
-def _alloc_slot(
-    runner: Any, book: Dict[str, int], extra: Set[int], bt: Sequence[int], *, cap_pr: Optional[int] = None, active: Optional[Set[int]] = None
-) -> int:
-    pools = _req_pools(runner)
-    cap = int(pools.binding.kda_state.num_slots)
-    used = set(book.values()) | set(runner._kda_blk_to_slot.values()) | set(extra) | {0}
-    bal = active if active is not None else (set(book.values()) | set(extra))
-    pp = runner.parallel_plan
-    if (
-        pp is not None
-        and pp.mode_cfg.uses_dp
-        and pp.kv_layout == "page_sharded"
-        and (dp := int(pp.mode_cfg.decode_dp_size)) > 1
-        and cap % dp == 0
-        and (nb := int(pools.binding.mla_latent.num_blocks)) % dp == 0
-    ):
-        ppr, spr = nb // dp, cap // dp
-        cnts = [sum(1 for s in bal if s > 0 and min(dp - 1, s // spr) == r) for r in range(dp)]
-        pref_r = min(dp - 1, int(bt[0]) // ppr) if bt else -1
-        order = (
-            ([pref_r] if (pref_r >= 0 and (cap_pr is None or cnts[pref_r] < cap_pr)) else [])
-            + ([r for r in range(dp) if cnts[r] < cap_pr] if cap_pr is not None else [])
-            + sorted(range(dp), key=lambda x: (cnts[x], x))
-        )
-        for rk in dict.fromkeys(order):
-            hit = next((s for s in range(max(1, rk * spr), min(cap, (rk + 1) * spr)) if s not in used), None)
-            if hit is not None:
-                return hit
-    hit = next((s for s in range(1, cap) if s not in used), None)
-    if hit is not None:
-        return hit
-    raise RuntimeError(f"kimi kda_state slots exhausted (state_slots={cap})")
-
-
-def resolve_kda_batch_inputs(runner: Any, inputs: Mapping[str, Any]) -> Dict[str, Any]:
-    if type(inputs) not in (dict, MappingProxyType):
-        return inputs
-    rids = batch_meta.explicit_row_request_ids(inputs)
-    seq_lens = inputs.get(INPUT_SEQ_LENS) or ()
-    cbt = inputs.get(INPUT_CACHE_BLOCK_TABLES)
-    n = len(seq_lens)
-    lin_rows = [
-        [int(b) for b in cbt["linear"][i] if b is not None and int(b) >= 0]
-        if (type(cbt) is dict and type(cbt.get("linear")) in (list, tuple) and i < len(cbt["linear"]) and type(cbt["linear"][i]) in (list, tuple))
-        else []
-        for i in range(n)
-    ]
-    tails = [batch_meta.cache_block_tail(inputs, "linear", i) for i in range(n)]
-    if (all(r is None for r in rids) and all(t is None for t in tails)) or runner.pools is None:
-        return dict(inputs)
-    has_sl = KDA_STATE_SLOTS_INPUT in inputs
-    book = runner._kda_wire_book
-    pools = runner.pools
-    cu_q = inputs.get(INPUT_CU_SEQLENS) or ()
-    tables = inputs.get(INPUT_BLOCK_TABLES) or ()
-    churn = runner._kda_churn_zero_slots
-    fresh_s = set(batch_meta.fresh_request_rows(inputs))
-    if not has_sl and (str(inputs.get(INPUT_MODE, MODE_DECODE)) == MODE_DECODE or bool(inputs.get(INPUT_IS_TARGET_VERIFY))) and rids and all(r is not None for r in rids):
-        live = {str(r) for r in rids}
-        for rk in [k for k in book if k not in live]:
-            _release_kda_request(runner, rk)
-    given = list(inputs.get(KDA_STATE_SLOTS_INPUT) or ()) if has_sl else []
-    pp = runner.parallel_plan
-    dp = int(pp.mode_cfg.decode_dp_size) if (pp is not None and pp.mode_cfg.uses_dp) else 1
-    act_r = [r for r in rids if r is not None]
-    cap_pr = ((len(act_r) + dp - 1) // dp) if (dp > 1 and sum(1 for r in act_r if str(r) not in book) >= dp) else None
-    act_s = {book[str(r)] for r in act_r if str(r) in book}
-    slots: List[Optional[int]] = []
-    used_b: Set[int] = set()
-    for i in range(n):
-        rid = rids[i] if i < len(rids) else None
-        tail = tails[i]
-        lb = lin_rows[i]
-        is_fr = i in fresh_s
-        if rid is None and tail is None:
-            slots.append(None)
-            continue
-        rk = str(rid) if rid is not None else None
-        bt = tuple(int(b) for b in (tables[i] if i < len(tables) else ()))
-        if has_sl:
-            if i >= len(given) or given[i] is None:
-                continue
-            sl = int(given[i])
-            if not is_fr and tail is not None and _materialize_staged_kda(runner, pools, sl, tail, lb):
-                runner._kda_skip_zero_slots.add(sl)
-                churn.discard(sl)
-        else:
-            has_st = (not is_fr) and tail is not None and any((tail, int(l)) in runner._kda_staged_linear for l in pools.binding.kda_state.layers)
-            sl_found = book.get(rk) if rk is not None else None
-            if sl_found is None and not is_fr and lb:
-                sl_found = next((runner._kda_blk_to_slot[b] for b in reversed(lb) if b in runner._kda_blk_to_slot), None)
-            if has_st:
-                sl = _alloc_slot(runner, book, used_b, bt, cap_pr=cap_pr, active=act_s) if (sl_found is None or sl_found in used_b) else sl_found
-                _materialize_staged_kda(runner, pools, sl, tail, lb)
-                runner._kda_skip_zero_slots.add(sl)
-                churn.discard(sl)
-            elif sl_found is None or (is_fr and sl_found in used_b):
-                sl = _alloc_slot(runner, book, used_b, bt, cap_pr=cap_pr, active=act_s)
-                runner._kda_skip_zero_slots.discard(sl)
-                if not is_fr and int(seq_lens[i]) > 0:
-                    churn.add(sl)
-            else:
-                sl = sl_found
-            slots.append(sl)
-        if rk is not None:
-            book[rk] = sl
-            q_inc = (int(cu_q[i + 1]) - int(cu_q[i])) if i + 1 < len(cu_q) else 1
-            runner._kda_wire_meta[rk] = (bt, int(seq_lens[i]) + q_inc)
-        if tail is not None:
-            _bind_kda_blk(runner, tail, sl)
-        used_b.add(sl)
-        act_s.add(sl)
-    return dict(inputs) if has_sl else {**inputs, KDA_STATE_SLOTS_INPUT: slots}
-
-
 class KimiPdKvWireMixin:
     def kv_read(self, blocks: List[int], layers: Optional[List[int]] = None, tag: str = TAG_MLA_KV) -> bytes:
         return kimi_kv_read(self, blocks, layers, tag=tag)
@@ -435,39 +223,12 @@ class KimiPdKvWireMixin:
         return _release_kda_request(self, request_id)
 
 
-def fresh_assignment_slots(inputs: Mapping[str, Any]) -> List[int]:
-    if inputs.get(INPUT_MODE, MODE_DECODE) != MODE_PREFILL or inputs.get(KDA_STATE_SLOTS_INPUT) is None:
-        return []
-    sl = inputs.get(INPUT_SEQ_LENS) or []
-    fr = set(batch_meta.fresh_request_rows(inputs))
-    return [int(s) for i, s in enumerate(inputs[KDA_STATE_SLOTS_INPUT]) if (i in fr or i >= len(sl)) and type(s) is int and int(s) >= 1]
-
-
-def release_clear_fresh_slots(runner: Any, inputs: Mapping[str, Any]) -> List[int]:
-    skip = runner._kda_skip_zero_slots
-    churn = runner._kda_churn_zero_slots
-    fresh: List[int] = []
-    for s in fresh_assignment_slots(inputs):
-        if s in skip:
-            skip.discard(s)
-        else:
-            fresh.append(s)
-    if churn:
-        for s in sorted(churn):
-            if s >= 1 and s not in fresh and s not in skip:
-                fresh.append(s)
-        churn.clear()
-    if fresh and runner.pools is not None:
-        runner.pools.zero_state_slots(fresh)
-    runner._last_slot_release_clear = fresh
-    return fresh
-
-
 def on_kimi_async_reset(runner: Any, dropped: Any) -> None:
     del dropped
     runner._future_token_ids_map = None
     runner._kda_wire_book.clear()
     runner._kda_wire_meta.clear()
+    runner._kda_prefill_lru.clear()
     runner._kda_skip_zero_slots.clear()
     runner._kda_churn_zero_slots.clear()
     if type(runner) is KimiRunner:
@@ -507,7 +268,7 @@ def init_spmd_sharding(runner: Any, devices: Sequence[Any], *, tp_hint: int = 1)
 
 def arm_spmd_compile_cache(runner: Any, eng: Any) -> None:
     cm = dict(runner.config or {})
-    if not cm.get("jit_cache_dir") and not cm.get("warmup_whole_step"):
+    if not (cm["jit_cache_dir"] if "jit_cache_dir" in cm else None) and not (cm["warmup_whole_step"] if "warmup_whole_step" in cm else None):
         return
     cc = runner._arm_compile_cache(
         model_dir=str(runner.model_path),
@@ -521,7 +282,7 @@ def arm_spmd_compile_cache(runner: Any, eng: Any) -> None:
     cc.precompile_workers = int(runner.cuda_graph_config.precompile_workers)
     is_tpu_cg = eng is not None and any(d.platform == "tpu" for d in eng.devices) and (runner.cuda_graph_config.enable_cuda_graph or runner.cuda_graph_config.aot_dispatch)
     routes = tuple(runner.routes)
-    if (cm.get("warmup_whole_step") or is_tpu_cg) and runner._device_weights is not None and eng is not None and routes:
+    if ((cm["warmup_whole_step"] if "warmup_whole_step" in cm else None) or is_tpu_cg) and runner._device_weights is not None and eng is not None and routes:
         runner._warmup_summary = eng.warmup_whole_step(weights=runner._device_weights, pools=runner.pools, routes=routes, compile_cache=cc)
 
 
@@ -530,12 +291,14 @@ def _spmd_device_fwd(
     inputs: Mapping[str, Any],
     routes: Sequence[Any],
     mode: str,
-    entries: Mapping[str, Any],
     *,
+    gmm_entry: Optional[Callable[..., Any]] = None,
     tp_hint: int = 1,
     capture_aux: bool = False,
     token_resolver: Optional[Callable[[Any], Any]] = None,
-) -> Tuple[Any, Optional[Any], Dict[str, Any]]:
+    last_only: bool = False,
+    last_tok_idx: Optional[Sequence[int]] = None,
+) -> Tuple[Any, Optional[Any], async_chain.ForwardMeta]:
     if runner._device_weights is None:
         raise RuntimeError("SPMD forward missing _device_weights")
     eng0 = runner._spmd_engine
@@ -547,8 +310,9 @@ def _spmd_device_fwd(
             spmd_mesh.select_worker_devices(require_worker_jax().devices(), runner.config),
             tp_hint=max(1, int(tp_hint), spmd_tp_size(runner.config)),
         )
-    raw_sl = inputs.get(KDA_STATE_SLOTS_INPUT)
-    n_seq = max(0, (len(inputs[INPUT_CU_SEQLENS]) - 1) if inputs.get(INPUT_CU_SEQLENS) else 0)
+    raw_sl = inputs[KDA_STATE_SLOTS_INPUT] if KDA_STATE_SLOTS_INPUT in inputs else None
+    cu_in = inputs[INPUT_CU_SEQLENS] if INPUT_CU_SEQLENS in inputs else None
+    n_seq = max(0, (len(cu_in) - 1) if cu_in else 0)
     return eng.forward_trunk_device(
         weights=runner._device_weights,
         pools=runner.pools,
@@ -558,34 +322,49 @@ def _spmd_device_fwd(
         cu_q=inputs[INPUT_CU_SEQLENS],
         block_tables=inputs[INPUT_BLOCK_TABLES],
         kda_slots=list(raw_sl) if raw_sl is not None else [None] * n_seq,
-        gmm_entry=entries.get("gmm_grouped_moe"),
-        mode=str(inputs.get(INPUT_MODE) or mode),
+        gmm_entry=gmm_entry,
+        mode=str((inputs[INPUT_MODE] if INPUT_MODE in inputs else None) or mode),
         capture_aux=capture_aux,
         token_resolver=token_resolver,
+        last_only=last_only,
+        last_tok_idx=last_tok_idx,
     )
 
 
 def run_spmd_numeric_forward(
-    runner: Any, inputs: Mapping[str, Any], plan: Any, entries: Mapping[str, Any], tp_size: int
+    runner: Any,
+    inputs: Mapping[str, Any],
+    plan: KimiPreparedBatch,
+    tp_size: int = 1,
+    *,
+    gmm_entry: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     subst = runner.token_substitutor if type(runner) is KimiRunner else None
     tok_res = runner.resolve_device_input_ids if (subst is not None and subst.enabled) else None
+    lt_idx = batch_meta.last_token_indices(inputs, int(plan.total_tokens))
+    last_only = bool(lt_idx and len(lt_idx) < int(plan.total_tokens))
     hidden, aux_dev, _ = _spmd_device_fwd(
         runner,
         inputs,
         plan.routes,
         plan.mode,
-        entries,
+        gmm_entry=gmm_entry,
         tp_hint=int(tp_size),
-        capture_aux=bool(inputs.get(INPUT_CAPTURE_AUX_HIDDEN, False)),
+        capture_aux=bool(inputs[INPUT_CAPTURE_AUX_HIDDEN] if INPUT_CAPTURE_AUX_HIDDEN in inputs else False),
         token_resolver=tok_res,
+        last_only=last_only,
+        last_tok_idx=lt_idx,
     )
-    data, dt, shape = bf16_wire.jax_to_wire(hidden)
-    if len(shape) != 2 or shape[0] != int(plan.total_tokens):
-        raise RuntimeError(f"SPMD trunk output {shape} != ({plan.total_tokens}, {runner.kimi_config.hidden_size})")
+    expected_rows = len(lt_idx) if (last_only and lt_idx is not None) else int(plan.total_tokens)
+    jax = require_worker_jax()
+    h_np = spmd_mesh.to_host_np(jax, hidden)[:expected_rows]
+    data, dt, shape = bf16_wire.hidden_to_wire(h_np, expected_rows)
+    if len(shape) != 2 or shape[0] != expected_rows:
+        raise RuntimeError(f"SPMD trunk output {shape} != ({expected_rows}, {runner.kimi_config.hidden_size})")
     out: Dict[str, Any] = {"hidden_states": (data, dt, shape)}
     if aux_dev is not None:
-        out[AUX_HIDDEN_STATES_KEY] = bf16_wire.jax_to_wire(aux_dev)
+        a_np = spmd_mesh.to_host_np(jax, aux_dev)[:expected_rows]
+        out[AUX_HIDDEN_STATES_KEY] = bf16_wire.hidden_to_wire(a_np, expected_rows)
     return out
 
 
@@ -607,9 +386,9 @@ class KimiRunner(KimiPdKvWireMixin, TpuSpmdRunner):
         self.decode_buckets: List[int] = []
         self.prefill_token_buckets: List[int] = []
         self._last_slot_release_clear: List[int] = []
-        self._last_tok_slice_cache: Dict[Any, Any] = {}
         self._kda_wire_book: Dict[str, int] = {}
         self._kda_wire_meta: Dict[str, Any] = {}
+        self._kda_prefill_lru: "OrderedDict[str, int]" = OrderedDict()
         self._kda_skip_zero_slots: Set[int] = set()
         self._kda_churn_zero_slots: Set[int] = set()
         self._kda_blk_to_slot: Dict[int, int] = {}
@@ -655,7 +434,7 @@ class KimiRunner(KimiPdKvWireMixin, TpuSpmdRunner):
 
     def init_plan(self) -> None:
         cfg = self.config
-        mp = cfg.get("model_path")
+        mp = cfg["model_path"] if "model_path" in cfg else None
         if type(mp) is not str or not mp:
             raise ValueError("init config requires model_path (str)")
         self.model_path = mp
@@ -669,7 +448,7 @@ class KimiRunner(KimiPdKvWireMixin, TpuSpmdRunner):
         self.page_size = self.mla_page_tokens
         allow_nextn = self.mtp_num_blocks is not None
         self.kimi_config = self._full_kimi_config = KimiConfig.from_checkpoint(mp, allow_nextn=allow_nextn)
-        hack = cfg.get("hack_layer_num")
+        hack = cfg["hack_layer_num"] if "hack_layer_num" in cfg else None
         if hack is not None:
             self.kimi_config = self.kimi_config.with_hack_layer_num(hack, allow_nextn=allow_nextn)
         c = self.kimi_config
@@ -682,7 +461,7 @@ class KimiRunner(KimiPdKvWireMixin, TpuSpmdRunner):
         self._weights_ready = False
         self._weights_summary = None
         self._device_weights = None
-        rw = max(1, int(cfg.get("mtp_gen_num_per_cycle") or cfg.get("gen_num_per_cycle") or 1))
+        rw = max(1, int((cfg["mtp_gen_num_per_cycle"] if "mtp_gen_num_per_cycle" in cfg else None) or (cfg["gen_num_per_cycle"] if "gen_num_per_cycle" in cfg else None) or 1))
         self._init_async_runner(
             cfg,
             chain_name="kimi_async",
@@ -742,7 +521,7 @@ class KimiRunner(KimiPdKvWireMixin, TpuSpmdRunner):
         from rtp_llm.tpu.worker.quant import mxfp
 
         jax = require_worker_jax()
-        self.device_index = int(self.config.get("device_index", 0) or 0)
+        self.device_index = int((self.config["device_index"] if "device_index" in self.config else 0) or 0)
         devices = order_tpu_ring_devices(spmd_mesh.select_worker_devices(jax.devices(), self.config), self.config)
         if not 0 <= self.device_index < len(devices):
             raise ValueError(f"device_index {self.device_index} out of range (visible={len(devices)})")
@@ -851,50 +630,65 @@ class KimiRunner(KimiPdKvWireMixin, TpuSpmdRunner):
                     "enable_cuda_graph": self.cuda_graph_config.enable_cuda_graph,
                     "decode_buckets": list(self.cuda_graph_config.decode_buckets),
                     "prefill_token_buckets": list(self.cuda_graph_config.prefill_token_buckets),
+                    "assert_no_runtime_compile": bool(self.cuda_graph_config.assert_no_runtime_compile),
                 }
+            extra["compile_guard"] = {
+                "armed": bool(eng._guard_armed),
+                "assert_no_runtime_compile": bool(self.cuda_graph_config.assert_no_runtime_compile),
+                "last_detail": eng._last_guard_report.detail if eng._last_guard_report is not None else None,
+            }
         if self._compile_cache is not None:
             extra["jit_cache"] = self._compile_cache.stats()
         if self._mtp_spmd_exec is not None:
             extra["mtp_jit"] = self._mtp_spmd_exec.stats()
         return self.base_state_panel(extra)
 
-    def _prep_step(self, inputs: Dict[str, Any]) -> Tuple[Dict[str, Any], Any]:
+    def _prep_step(self, inputs: Dict[str, Any]) -> Tuple[Dict[str, Any], KimiPreparedBatch]:
         if not self._plan_ready:
             raise RuntimeError("KimiRunner.forward before init_plan()")
-        inputs = resolve_kda_batch_inputs(self, inputs)
+        if not self.weights_ready or self._device_weights is None:
+            raise RuntimeError("Kimi SPMD forward awaits device weights")
         batch_meta.validate_forward_batch(
             inputs, (batch_meta.PoolGeometry(page_tokens=self.mla_page_tokens, num_blocks=self.mla_num_blocks),), error=ValueError
         )
+        inputs = resolve_kda_batch_inputs(self, inputs)
         release_clear_fresh_slots(self, inputs)
-        if not self.weights_ready or self._device_weights is None:
-            raise RuntimeError("Kimi SPMD forward awaits device weights")
-        cu = inputs.get(INPUT_CU_SEQLENS)
-        tot = int(cu[-1]) if cu else len(inputs.get(INPUT_TOKEN_IDS) or ())
-        return inputs, SimpleNamespace(routes=self.routes, mode=str(inputs.get(INPUT_MODE, MODE_DECODE)), total_tokens=tot)
+        cu = inputs[INPUT_CU_SEQLENS] if INPUT_CU_SEQLENS in inputs else None
+        tids = inputs[INPUT_TOKEN_IDS] if INPUT_TOKEN_IDS in inputs else None
+        tot = int(cu[-1]) if cu else len(tids or ())
+        mode_val = inputs[INPUT_MODE] if INPUT_MODE in inputs else MODE_DECODE
+        return inputs, KimiPreparedBatch(routes=self.routes, mode=str(mode_val), total_tokens=tot)
 
-    def _dispatch_step(self, inputs: Dict[str, Any]) -> Tuple[Any, Any, Dict[str, Any]]:
-        inputs, plan = self._prep_step(inputs)
+    def _dispatch_step(self, inputs: Dict[str, Any]) -> Tuple[Any, Any, async_chain.ForwardMeta]:
+        try:
+            inputs, plan = self._prep_step(inputs)
+        except (RuntimeError, ValueError, TypeError, KeyError) as exc:
+            raise async_chain.PreEnqueueError(str(exc)) from exc
         resolver = None
         if self.token_substitutor is not None and self.token_substitutor.enabled:
             self.ensure_future_token_map(self._spmd_engine.replicated if self._spmd_engine is not None else self.device)
-            if any(int(t) < 0 for t in inputs.get(INPUT_TOKEN_IDS) or ()):
+            if any(int(t) < 0 for t in ((inputs[INPUT_TOKEN_IDS] if INPUT_TOKEN_IDS in inputs else None) or ())):
                 resolver = self.resolve_device_input_ids
-        h_dev, aux_dev, meta = _spmd_device_fwd(
-            self, inputs, plan.routes, plan.mode, {}, capture_aux=bool(inputs.get(INPUT_CAPTURE_AUX_HIDDEN, False)), token_resolver=resolver
-        )
-        n_rows = int(meta.get("total_tokens") or len(inputs[INPUT_TOKEN_IDS]))
+        n_rows = int(plan.total_tokens)
         lt_idx = batch_meta.last_token_indices(inputs, n_rows)
-        if lt_idx and len(lt_idx) < n_rows:
-            sliced = fast_slice_last_tokens(self, h_dev, lt_idx, n_rows)
-            h_dev = sliced if sliced is not None else batch_meta.maybe_slice_last_token_device(h_dev, inputs, total_rows=n_rows)
-            meta = dict(meta, total_tokens=len(lt_idx), bucket_rows=len(lt_idx))
+        last_only = bool(lt_idx and len(lt_idx) < n_rows)
+        h_dev, aux_dev, meta = _spmd_device_fwd(
+            self,
+            inputs,
+            plan.routes,
+            plan.mode,
+            capture_aux=bool(inputs[INPUT_CAPTURE_AUX_HIDDEN] if INPUT_CAPTURE_AUX_HIDDEN in inputs else False),
+            token_resolver=resolver,
+            last_only=last_only,
+            last_tok_idx=lt_idx,
+        )
         if (
             plan.mode == MODE_DECODE
             and self.token_substitutor is not None
             and self.token_substitutor.enabled
             and self._device_weights is not None
             and "model.embed_tokens" in self._device_weights
-            and len(inputs.get(INPUT_SEQ_LENS) or ()) > 0
+            and len((inputs[INPUT_SEQ_LENS] if INPUT_SEQ_LENS in inputs else None) or ()) > 0
         ):
             n_seq = len(inputs[INPUT_SEQ_LENS])
             rw = int(self.token_substitutor.layout.row_width)
@@ -918,9 +712,9 @@ class KimiRunner(KimiPdKvWireMixin, TpuSpmdRunner):
         if self.async_enabled:
             if not self._plan_ready:
                 raise RuntimeError("KimiRunner.forward before init_plan()")
-            return self._forward_via_chain(resolve_kda_batch_inputs(self, inputs))
+            return self._forward_via_chain(inputs)
         inputs, plan = self._prep_step(inputs)
-        return run_spmd_numeric_forward(self, inputs, plan, {}, max(1, spmd_tp_size(self.config)))
+        return run_spmd_numeric_forward(self, inputs, plan, max(1, spmd_tp_size(self.config)))
 
 
 def runner_factory(config: Dict[str, Any]) -> KimiRunner:

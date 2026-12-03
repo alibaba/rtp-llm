@@ -5,42 +5,46 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from rtp_llm.tpu.worker.core.prefill_contract import PrefillWarmupPlan, RuntimeCompileError
 from rtp_llm.tpu.worker.modules.base import multimodal as mod_mm, norms as mod_norms
-from rtp_llm.tpu.worker.runtime import batch_meta as rt_meta, layer_compile as rt_lc, pd_wire as rt_pd, spmd_mesh as rt_mesh
+from rtp_llm.tpu.worker.runtime import aot_compile as rt_aot, batch_meta as rt_meta, layer_compile as rt_lc, pd_wire as rt_pd, spmd_mesh as rt_mesh
 from rtp_llm.tpu.worker.runtime.spmd_runner import SpmdPlanSpec, SpmdStepExecutor
 from rtp_llm.tpu.worker.weights import spec_bind as w_sb
 from rtp_llm.tpu.worker.models.qwen35.batching import (
     RequestOwnerMap,
     SpmdForwardOutput,
     decode_bucket_of,
-    pages_per_seq_bucket_of,
     permute_mixed_inputs,
     permute_mrope_positions,
     resolve_decode_buckets,
+    resolve_fixed_pages_per_seq,
     resolve_mixed_batch_plan,
-    select_dp_batch_bucket,
+    select_dp_batch_plan,
     unpermute_mixed_output,
 )
 from rtp_llm.tpu.worker.models.qwen35.config import (
-    DEFAULT_PREFILL_TOKEN_BUCKETS,
     LAYER_FULL,
     LAYER_LINEAR,
     local_qwen35_config,
     mrope_cos_sin_device,
+    resolve_qwen35_prefill_contract,
     rope_cos_sin_device,
 )
 from rtp_llm.tpu.worker.models.qwen35.exec_prefill import (
     _dense_dot,
     _run_transformer_layer,
+    forward_split_by_s_max,
     run_prefill_step,
 )
 from rtp_llm.tpu.worker.models.qwen35.pools import (
     GdnStackStates,
     SpmdKvPool,
     StackedGdnStates,
+    _cached_gather_bucket_fn,
     _prepare_per_layer_gdn_in,
 )
-from rtp_llm.tpu.worker.models.qwen35.weights import SpmdStageWeights, _ep_axis_for
+from rtp_llm.tpu.worker.models.qwen35.warmup_plan import run_qwen35_precompile_plan
+from rtp_llm.tpu.worker.models.qwen35.weights import Qwen35LayerWeights, SpmdStageWeights, _ep_axis_for
 
 
 class Qwen35SpmdExecutor:
@@ -69,13 +73,41 @@ class Qwen35SpmdExecutor:
         self.primary_device = self.stage_devices[0]
         self.tp_size = max(1, int(self.mode_cfg.prefill_tp_size), int(self.mode_cfg.decode_tp_size))
         self.local_cfg = local_qwen35_config(self.cfg, self.tp_size)
-        self.owner_map = RequestOwnerMap(kv_pool.kv_shards, kv_pool.pages_per_rank)
+        self._reuse_cache = bool(rt_meta.resolve_flag(cfg_map, "reuse_cache", default=False).value)
+        self.owner_map = RequestOwnerMap(kv_pool.kv_shards, kv_pool.pages_per_rank, allow_lru_evict=not self._reuse_cache)
+        self.pages_per_seq = resolve_fixed_pages_per_seq(self.cfg, kv_pool.pages_per_rank, kv_pool.page_tokens, cfg_map)
         w_sb.require_worker_jax()
-        if cfg_map and cfg_map.get("prefill_token_buckets"):
-            self._prefill_buckets = rt_meta.positive_buckets(cfg_map.get("prefill_token_buckets"), "prefill_token_buckets")
-        else:
-            self._prefill_buckets = DEFAULT_PREFILL_TOKEN_BUCKETS
+        pools_map = (cfg_map or {}).get("pools")
+        gdn_slots = int(
+            (cfg_map or {}).get("state_slots")
+            or (pools_map.get("state_slots") if type(pools_map) is dict else 0)
+            or 64
+        )
+        self.prefill_contract = resolve_qwen35_prefill_contract(
+            self.cfg,
+            cfg_map,
+            pages_per_rank=kv_pool.pages_per_rank,
+            page_tokens=kv_pool.page_tokens,
+            cp_size=self.mode_cfg.prefill_cp_size,
+            tp_size=self.tp_size,
+            gdn_slots=gdn_slots,
+            kv_num_blocks=kv_pool.num_blocks,
+        )
+        self._pd_role = str((cfg_map or {}).get("pd_role") or "").strip().lower()
+        self._warmup_capture_aux = bool(
+            (cfg_map or {}).get("warmup_capture_aux", False)
+            or (cfg_map or {}).get("capture_aux_hidden", False)
+            or self.cfg.mtp_num_hidden_layers > 0
+            or int((cfg_map or {}).get("gen_num_per_cycle") or 1) > 1
+            or int((cfg_map or {}).get("num_nextn_predict_layers") or 0) > 0
+            or (cfg_map or {}).get("mtp_num_blocks") is not None
+        )
+        self._prefill_buckets = self.prefill_contract.q_buckets
         dec_b = resolve_decode_buckets(cfg_map, dp_size=self.mode_cfg.decode_dp_size)
+        self._s_max = int(self.prefill_contract.s_max)
+        self._prefill_seq_cap = self._s_max
+        self._prefill_guard_armed = False
+        self._zero_mm_cache: Dict[int, Tuple[Any, Any]] = {}
         self.spmd_plan = SpmdPlanSpec(
             replace(self.mode_cfg, pp_size=1, pp_rank=0),
             (self.stage.layer_start, self.stage.layer_end),
@@ -88,6 +120,7 @@ class Qwen35SpmdExecutor:
         self.step_exec.prefill_mesh = weights.prefill_mesh
         self.step_exec.decode_mesh = weights.decode_mesh
         self._aot = self.step_exec.aot
+        self.precompile_workers = rt_aot.precompile_workers_from(cfg_map)
         self._layer_exec = self.layer_exec = rt_lc.CompiledLayerExecutor(aot_dispatcher=self._aot, label="qwen35")
         self._layer_sigs = tuple((self.cfg.layer_kind(i), self.cfg.is_moe_layer(i)) for i in owned)
         self._layer_groups = rt_lc.plan_layer_groups(self._layer_sigs)
@@ -108,9 +141,46 @@ class Qwen35SpmdExecutor:
         self._decode_step_keys: set = set()
         self.compiled_prefill_keys: List[Any] = []
         self.compiled_decode_keys: List[Any] = []
+        self.warmed_prefill_buckets: List[int] = []
         self.warmed_decode_buckets: List[int] = []
         self._rep_pre = rt_mesh.make_sharding(weights.prefill_mesh, ())
         self._rep_dec = rt_mesh.make_sharding(weights.decode_mesh, ())
+        raw_taps = None if cfg_map is None else cfg_map.get("reuse_tap_slots")
+        self._reuse_tap_slots_explicit: Optional[int] = (
+            max(0, int(raw_taps)) if (self._reuse_cache and self._p_gdn > 0 and raw_taps is not None) else None
+        )
+        self._reuse_tap_slots = self.tap_slots_for_bucket(max(self._prefill_buckets))
+
+    def tap_slots_for_bucket(self, tb: int) -> int:
+        if not (self._reuse_cache and self._p_gdn > 0):
+            return 0
+        if self._reuse_tap_slots_explicit is not None:
+            return self._reuse_tap_slots_explicit
+        ps = max(1, int(self.kv.page_tokens))
+        return min(64, max(1, (int(tb) + ps - 1) // ps))
+
+    def prefill_seq_cap_for(self, n_r: int) -> int:
+        del n_r
+        return int(self._s_max)
+
+    def zero_mm_buffers(self, tb: int, tok_sh: Any, pos_sh: Any) -> Tuple[Any, Any]:
+        cached = self._zero_mm_cache.get(int(tb))
+        if cached is not None:
+            return cached
+        jax, _, jnp = w_sb.require_worker_jax()
+        mm_emb = jax.device_put(jnp.zeros((int(tb), int(self.cfg.hidden_size)), jnp.bfloat16), tok_sh)
+        mm_mask = jax.device_put(jnp.zeros((int(tb),), jnp.bool_), pos_sh)
+        pair = (mm_emb, mm_mask)
+        if len(self._zero_mm_cache) < 16:
+            self._zero_mm_cache[int(tb)] = pair
+        return pair
+
+    def _check_prefill_runtime_compile(self, key: Any) -> None:
+        if self._prefill_guard_armed and key not in self._layer_exec._jitted:
+            raise RuntimeCompileError(
+                f"Unexpected runtime prefill compile after warmup for key={key!r} "
+                f"(warmed={len(self._layer_exec._jitted)})"
+            )
 
     @property
     def _prefill_jitted(self) -> Dict[Any, Any]:
@@ -160,8 +230,10 @@ class Qwen35SpmdExecutor:
             seen.add(bkey)
             lst.append(bkey)
 
-    def _get_embed_fn(self, *, is_prefill: bool, tb: int, stage_entry: bool, has_mrope: bool) -> Tuple[Any, Any]:
-        key = ("prefill" if is_prefill else "decode", "embed", tb, stage_entry, has_mrope, self._p_full > 0)
+    def _get_embed_fn(self, *, is_prefill: bool, tb: int, stage_entry: bool) -> Tuple[Any, Any]:
+        key = ("prefill" if is_prefill else "decode", "embed", tb, stage_entry, self._p_full > 0)
+        if is_prefill:
+            self._check_prefill_runtime_compile(key)
 
         def _build() -> Any:
             jax, _, jnp = w_sb.require_worker_jax()
@@ -172,20 +244,39 @@ class Qwen35SpmdExecutor:
             tok_sp = P(tok_ax, None) if tok_ax else P()
             ent_sp = P(tok_ax, None) if (stage_entry and tok_ax) else (P(tok_ax) if tok_ax else rep_sp)
             need_rope = self._p_full > 0
-            pos_sp = ((P(None, tok_ax) if has_mrope else P(tok_ax)) if tok_ax else rep_sp) if need_rope else None
+            pos_sp = ((P(None, tok_ax) if is_prefill else P(tok_ax)) if tok_ax else rep_sp) if need_rope else None
             pf, theta, sec, hd = self.cfg.partial_rotary_factor, self.cfg.rope_theta, self.cfg.mrope_section, self.cfg.head_dim
+            cos_sp = (P(tok_ax, None) if tok_ax else rep_sp) if need_rope else None
+
+            if is_prefill and not stage_entry:
+                mask_sp = P(tok_ax) if tok_ax else rep_sp
+
+                def _body_mm(entry: Any, pos_a: Any, mm_emb: Any, mm_mask: Any, emb: Any) -> Any:
+                    tok_e = emb[entry].astype(jnp.bfloat16)
+                    x = jnp.where(mm_mask[:, None], mm_emb.astype(jnp.bfloat16), tok_e)
+                    if not need_rope:
+                        return x, None, None
+                    cos, sin = mrope_cos_sin_device(pos_a, hd, pf, theta, sec, jnp)
+                    return x, cos, sin
+
+                return rt_mesh.shard_map_compat(
+                    jax,
+                    _body_mm,
+                    mesh=mesh,
+                    in_specs=(ent_sp, pos_sp, tok_sp, mask_sp, rep_sp),
+                    out_specs=(tok_sp, cos_sp, cos_sp),
+                )
 
             def _body(entry: Any, pos_a: Any, emb: Any) -> Any:
                 x = entry.astype(jnp.bfloat16) if stage_entry else emb[entry].astype(jnp.bfloat16)
                 if not need_rope:
                     return x, None, None
-                if has_mrope:
+                if is_prefill:
                     cos, sin = mrope_cos_sin_device(pos_a, hd, pf, theta, sec, jnp)
                 else:
                     cos, sin = rope_cos_sin_device(pos_a, hd, pf, theta, jnp)
                 return x, cos, sin
 
-            cos_sp = (P(tok_ax, None) if tok_ax else rep_sp) if need_rope else None
             return rt_mesh.shard_map_compat(
                 jax, _body, mesh=mesh, in_specs=(ent_sp, pos_sp, None if stage_entry else rep_sp), out_specs=(tok_sp, cos_sp, cos_sp)
             )
@@ -199,11 +290,12 @@ class Qwen35SpmdExecutor:
         is_prefill: bool,
         tb: int,
         pps: int,
-        is_mixed: bool,
-        has_mrope: bool,
-        sample_weights: Tuple[Dict[str, Any], ...],
+        sample_weights: Tuple[Qwen35LayerWeights, ...],
     ) -> Tuple[Any, Any]:
-        key = ("prefill" if is_prefill else "decode", sig, tb, pps, is_mixed, has_mrope)
+        k_taps = self.tap_slots_for_bucket(tb) if is_prefill else 0
+        key = ("prefill" if is_prefill else "decode", sig, tb, pps, k_taps) if k_taps > 0 else ("prefill" if is_prefill else "decode", sig, tb, pps)
+        if is_prefill:
+            self._check_prefill_runtime_compile(key)
 
         def _build() -> Any:
             jax, lax, jnp = w_sb.require_worker_jax()
@@ -228,45 +320,55 @@ class Qwen35SpmdExecutor:
             cos_sp = (P(tok_ax, None) if tok_ax else rep_sp) if self._p_full > 0 else None
             if is_prefill:
                 cp_s1 = P(cp_ax) if cp_ax else rep_sp
-                meta_sp: Any = (cos_sp, cos_sp, rep_sp, rep_sp, rep_sp, cp_s1, cp_s1, cp_s1, rep_sp, rep_sp, rep_sp, rep_sp)
+                meta_sp: Any = (cos_sp, cos_sp, rep_sp, rep_sp, rep_sp, cp_s1, cp_s1, cp_s1, rep_sp, rep_sp, rep_sp, rep_sp, *((cp_s1,) if k_taps > 0 else ()))
             else:
                 dp_s1 = (P(dp_ax) if dp_ax else rep_sp) if self._p_full > 0 else None
                 dp_s2 = (P(dp_ax, None) if dp_ax else rep_sp) if self._p_full > 0 else None
                 meta_sp = (cos_sp, cos_sp, dp_s1, dp_s2, rep_sp)
+            tap_out_sp = tuple((P(None, tp_ax, None), P(None, tp_ax, None, None)) if k == LAYER_LINEAR else None for k, _ in sig) if k_taps > 0 else None
+            out_sp: Any = (tok_sp, st_sp, tap_out_sp) if k_taps > 0 else (tok_sp, st_sp)
 
-            def _body(x: Any, grp_state: Any, grp_w: Any, meta: Any) -> Tuple[Any, Any]:
+            def _body(x: Any, grp_state: Any, grp_w: Any, meta: Any) -> Any:
                 if is_prefill:
-                    cos, sin, sl_a, cu_a, bt_a, val_a, st_a, sid_a, ow_a, nr, n_dec, has_g = meta
+                    cos, sin, sl_a, cu_a, bt_a, val_a, st_a, sid_a, ow_a, nr, n_dec, has_g = meta[:12]
+                    tap_a = meta[12] if k_taps > 0 else None
                 else:
                     cos, sin, sl_a, bt_a, has_g = meta
                     val_a = jnp.ones((int(x.shape[0]),), jnp.bool_)
-                    cu_a = st_a = sid_a = ow_a = None
+                    cu_a = st_a = sid_a = ow_a = tap_a = None
                     nr = 0
                     n_dec = 0
-                out_st = []
+                out_st, out_taps = [], []
                 for j, (kind, is_moe) in enumerate(sig):
-                    ld = grp_w[j]
+                    lw = grp_w[j]
                     if kind == LAYER_LINEAR:
                         c_l, r_l = grp_state[j]
                         nsl = int(c_l.shape[0])
-                        x, c_n, r_n, _ = _run_transformer_layer(
-                            x, ld, kind, is_moe, self.cfg, self.local_cfg, c_l, r_l, has_g, None, cos, sin,
-                            is_prefill, is_mixed, n_dec, val_a, st_a, sid_a, sl_a, cu_a, bt_a, ow_a, nr, nsl,
+                        res_l = _run_transformer_layer(
+                            x, lw, kind, is_moe, self.cfg, self.local_cfg, c_l, r_l, has_g, None, cos, sin,
+                            is_prefill, False, n_dec, val_a, st_a, sid_a, sl_a, cu_a, bt_a, ow_a, nr, nsl,
                             tb, cp_ax, cp_sz, ep_ax, ep_sz, tp_ax, tp_sz, self.gmm_rhs_pre, sm_scale, jax, jnp, lax,
+                            tap_slot=tap_a, tap_slots=k_taps,
                         )
+                        x, c_n, r_n = res_l[0], res_l[1], res_l[2]
                         out_st.append((c_n.astype(c_l.dtype), r_n.astype(r_l.dtype)))
+                        if k_taps > 0:
+                            out_taps.append((res_l[4][0].astype(jnp.float32), res_l[4][1].astype(jnp.float32)))
                     else:
                         kv_l = grp_state[j]
-                        x, _, _, kv_n = _run_transformer_layer(
-                            x, ld, kind, is_moe, self.cfg, self.local_cfg, None, None, has_g, kv_l, cos, sin,
-                            is_prefill, is_mixed, n_dec, val_a, st_a, sid_a, sl_a, cu_a, bt_a, ow_a, nr, 0,
+                        res_l = _run_transformer_layer(
+                            x, lw, kind, is_moe, self.cfg, self.local_cfg, None, None, has_g, kv_l, cos, sin,
+                            is_prefill, False, n_dec, val_a, st_a, sid_a, sl_a, cu_a, bt_a, ow_a, nr, 0,
                             tb, cp_ax, cp_sz, ep_ax, ep_sz, tp_ax, tp_sz, self.gmm_rhs_pre, sm_scale, jax, jnp, lax,
                         )
+                        x, kv_n = res_l[0], res_l[3]
                         out_st.append(kv_n.astype(kv_l.dtype))
-                return x, tuple(out_st)
+                        if k_taps > 0:
+                            out_taps.append(None)
+                return (x, tuple(out_st), tuple(out_taps)) if k_taps > 0 else (x, tuple(out_st))
 
             return rt_mesh.shard_map_compat(
-                jax, _body, mesh=mesh, in_specs=(tok_sp, st_sp, w_sp, meta_sp), out_specs=(tok_sp, st_sp)
+                jax, _body, mesh=mesh, in_specs=(tok_sp, st_sp, w_sp, meta_sp), out_specs=out_sp
             )
 
         return key, self._layer_exec.get_or_build(key, _build, donate_argnums=(1,))
@@ -275,15 +377,67 @@ class Qwen35SpmdExecutor:
         self, *, is_prefill: bool, tb: int, compute_logits: bool, emit_pre_norm: bool
     ) -> Tuple[Any, Any]:
         key = ("prefill" if is_prefill else "decode", "final_norm", tb, compute_logits, emit_pre_norm, self.stage.is_last_stage)
+        if is_prefill:
+            self._check_prefill_runtime_compile(key)
 
         def _build() -> Any:
             jax, lax, jnp = w_sb.require_worker_jax()
             from jax.sharding import PartitionSpec as P
 
-            mesh, _, _, _, _, _, _, _, tok_ax = self._mesh_axes(is_prefill)
+            mesh, cp_ax, _, _, cp_sz, _, _, _, tok_ax = self._mesh_axes(is_prefill)
             rep_sp = P()
             tok_sp = P(tok_ax, None) if tok_ax else P()
             is_last, eps = self.stage.is_last_stage, self.cfg.rms_norm_eps
+            lm_sp = (rep_sp, None) if (compute_logits and is_last) else None
+
+            if is_prefill:
+
+                def _body_pre(x: Any, last_tok_idx: Any, fw_pair: Tuple[Any, Any]) -> Tuple[Any, Any, Any, Any, Any, Any]:
+                    fn_w, lm_w = fw_pair
+                    pre_h = x if emit_pre_norm else None
+                    if is_last and fn_w is not None:
+                        fin = mod_norms.zero_centered_rms_norm(x, fn_w, eps=eps, out_dtype=jnp.bfloat16, jnp=jnp, lax=lax)
+                    else:
+                        fin = x
+
+                    def _gather_last(arr: Any) -> Any:
+                        t_loc = int(arr.shape[0])
+                        if cp_ax is not None and cp_sz > 1:
+                            cp_idx = lax.axis_index(cp_ax).astype(jnp.int32)
+                            g_start = cp_idx * jnp.int32(t_loc)
+                            g_end = g_start + jnp.int32(t_loc)
+                            in_rank = (last_tok_idx >= g_start) & (last_tok_idx < g_end)
+                            loc_idx = jnp.clip(last_tok_idx - g_start, 0, max(0, t_loc - 1))
+                            gathered = arr[loc_idx]
+                            masked = jnp.where(in_rank[:, None], gathered, jnp.zeros_like(gathered))
+                            return lax.psum(masked, cp_ax)
+                        return arr[jnp.clip(last_tok_idx, 0, max(0, t_loc - 1))]
+
+                    fin_last = _gather_last(fin)
+                    pre_last = _gather_last(pre_h) if emit_pre_norm else None
+                    if compute_logits and is_last and lm_w is not None:
+                        lg = _dense_dot(fin, lm_w[0], lm_w[1], lax, jnp)
+                        lg_last = _dense_dot(fin_last, lm_w[0], lm_w[1], lax, jnp)
+                    else:
+                        lg = None
+                        lg_last = None
+                    return fin, pre_h, lg, fin_last, lg_last, pre_last
+
+                out_sp_pre = (
+                    tok_sp,
+                    tok_sp if emit_pre_norm else None,
+                    tok_sp if (compute_logits and is_last) else None,
+                    rep_sp,
+                    rep_sp if (compute_logits and is_last) else None,
+                    rep_sp if emit_pre_norm else None,
+                )
+                return rt_mesh.shard_map_compat(
+                    jax,
+                    _body_pre,
+                    mesh=mesh,
+                    in_specs=(tok_sp, rep_sp, (rep_sp if is_last else None, lm_sp)),
+                    out_specs=out_sp_pre,
+                )
 
             def _body(x: Any, fw_pair: Tuple[Any, Any]) -> Tuple[Any, Any, Any]:
                 fn_w, lm_w = fw_pair
@@ -295,7 +449,6 @@ class Qwen35SpmdExecutor:
                 lg = _dense_dot(fin, lm_w[0], lm_w[1], lax, jnp) if (compute_logits and is_last and lm_w is not None) else None
                 return fin, pre_h, lg
 
-            lm_sp = (rep_sp, None) if (compute_logits and is_last) else None
             out_sp = (tok_sp, tok_sp if emit_pre_norm else None, tok_sp if (compute_logits and is_last) else None)
             return rt_mesh.shard_map_compat(
                 jax, _body, mesh=mesh, in_specs=(tok_sp, (rep_sp if is_last else None, lm_sp)), out_specs=out_sp
@@ -312,21 +465,37 @@ class Qwen35SpmdExecutor:
         se: bool,
         cmp_lg: bool,
         emit_pn: bool,
-        is_mixed: bool,
-        has_mr: bool,
         entry: Any,
         pos_a: Any,
         meta_tail: Tuple[Any, ...],
         c_list: List[Any],
         r_list: List[Any],
         wv: Tuple[Any, Any, Any, Any, Any],
-    ) -> Tuple[Any, Any, Any]:
+        tap_lists: Optional[Tuple[List[Any], List[Any]]] = None,
+        mm_emb: Any = None,
+        mm_mask: Any = None,
+        last_tok_idx: Any = None,
+        need_taps_host: bool = False,
+    ) -> Tuple[Any, Any, Any, Any, Any, Any]:
         emb, layers_w, fw_pair, _, _ = wv
-        self._record_bucket_key(is_prefill, ("pre" if is_prefill else "dec", tb, pps, se, cmp_lg, emit_pn, is_mixed, has_mr))
-        ek, _ = self._get_embed_fn(is_prefill=is_prefill, tb=tb, stage_entry=se, has_mrope=has_mr)
-        x, cos, sin = self._layer_exec.call_executable(ek, (entry, pos_a, emb), aot_head=(entry, pos_a), aot_stable=emb, aot_tail=())
+        self._record_bucket_key(is_prefill, ("pre" if is_prefill else "dec", tb, pps, se, cmp_lg, emit_pn))
+        ek, _ = self._get_embed_fn(is_prefill=is_prefill, tb=tb, stage_entry=se)
+        if is_prefill and not se:
+            x, cos, sin = self._layer_exec.call_executable(
+                ek,
+                (entry, pos_a, mm_emb, mm_mask, emb),
+                aot_head=(entry, pos_a, mm_emb, mm_mask),
+                aot_stable=emb,
+                aot_tail=(),
+            )
+        else:
+            x, cos, sin = self._layer_exec.call_executable(
+                ek, (entry, pos_a, emb), aot_head=(entry, pos_a), aot_stable=emb, aot_tail=()
+            )
         meta = (cos, sin, *meta_tail)
         kv_cur = [self.kv.layer_for_mesh(fi, is_prefill=is_prefill) for fi in range(self._p_full)]
+        k_taps = self.tap_slots_for_bucket(tb) if is_prefill else 0
+        jax_mod = w_sb.require_worker_jax()[0] if (need_taps_host and k_taps > 0 and tap_lists is not None) else None
         for g in self._layer_groups:
             grp_w = tuple(layers_w[li] for li in g.layer_indices)
             grp_st = tuple(
@@ -334,22 +503,40 @@ class Qwen35SpmdExecutor:
                 for li in g.layer_indices
             )
             gk, _ = self._get_group_fn(
-                g.sig, is_prefill=is_prefill, tb=tb, pps=pps, is_mixed=is_mixed, has_mrope=has_mr, sample_weights=grp_w
+                g.sig, is_prefill=is_prefill, tb=tb, pps=pps, sample_weights=grp_w
             )
-            x, new_st = self._layer_exec.call_executable(gk, (x, grp_st, grp_w, meta))
+            g_res = self._layer_exec.call_executable(gk, (x, grp_st, grp_w, meta))
+            x, new_st = g_res[0], g_res[1]
+            new_taps = g_res[2] if k_taps > 0 else None
+            if jax_mod is not None and new_taps is not None:
+                host_taps = jax_mod.device_get(new_taps)
+            else:
+                host_taps = new_taps
             for j, li in enumerate(g.layer_indices):
                 gi = self._gdn_idx[li]
                 if gi >= 0:
                     c_list[gi], r_list[gi] = new_st[j]
+                    if host_taps is not None and tap_lists is not None and host_taps[j] is not None:
+                        tap_lists[0][gi], tap_lists[1][gi] = host_taps[j]
                 else:
                     kv_cur[self._full_idx[li]] = new_st[j]
         for fi in range(self._p_full):
             nkv = kv_cur[fi]
-            if is_prefill and self.kv.kv_shards > 1:
+            if (
+                is_prefill
+                and self.kv.prefill_mesh is not None
+                and self.kv.decode_mesh is not None
+                and self.kv.prefill_mesh != self.kv.decode_mesh
+            ):
                 nkv = rt_mesh.zero_copy_mesh_alias(nkv, self.kv.decode_mesh, tuple(self.kv.decode_spec))
             self.kv.replace_layer(fi, nkv)
         fk, _ = self._get_final_fn(is_prefill=is_prefill, tb=tb, compute_logits=cmp_lg, emit_pre_norm=emit_pn)
-        return self._layer_exec.call_executable(fk, (x, fw_pair), aot_head=(x,), aot_stable=fw_pair, aot_tail=())
+        if is_prefill:
+            return self._layer_exec.call_executable(
+                fk, (x, last_tok_idx, fw_pair), aot_head=(x, last_tok_idx), aot_stable=fw_pair, aot_tail=()
+            )
+        fin, pre_h, lg = self._layer_exec.call_executable(fk, (x, fw_pair), aot_head=(x,), aot_stable=fw_pair, aot_tail=())
+        return fin, pre_h, lg, None, None, None
 
     def _run_prefill(
         self,
@@ -366,6 +553,10 @@ class Qwen35SpmdExecutor:
         n_decode: int,
         mrope_pos: Any,
         token_resolver: Optional[Callable[[Any], Any]] = None,
+        linear_block_tables: Optional[Sequence[Sequence[int]]] = None,
+        last_only: bool = False,
+        mm_features: Optional[Sequence[Any]] = None,
+        mm_feature_locs: Optional[Sequence[int]] = None,
     ) -> SpmdForwardOutput:
         return run_prefill_step(
             self,
@@ -382,6 +573,10 @@ class Qwen35SpmdExecutor:
             n_decode,
             mrope_pos,
             token_resolver=token_resolver,
+            linear_block_tables=linear_block_tables,
+            last_only=last_only,
+            mm_features=mm_features,
+            mm_feature_locs=mm_feature_locs,
         )
 
     def _run_decode(
@@ -405,11 +600,13 @@ class Qwen35SpmdExecutor:
         n_s = len(seq_lens)
         keys = self._norm_keys(seq_keys, block_tables, n_s)
         if dp_s > 1:
-            bb = select_dp_batch_bucket(self.owner_map, keys, dp_s, cfg_map)
+            bb, dp_owners = select_dp_batch_plan(self.owner_map, keys, dp_s, cfg_map, block_tables=block_tables)
         else:
-            bb = decode_bucket_of(max(1, n_s), resolve_decode_buckets(cfg_map, dp_size=1))
-        pps = pages_per_seq_bucket_of(max([len(r) for r in block_tables], default=1))
-        pk = self.owner_map.pack_dp_batch(keys, token_ids, seq_lens, block_tables, gdn_st, hidden_in, bb, pps)
+            bb, dp_owners = decode_bucket_of(max(1, n_s), resolve_decode_buckets(cfg_map, dp_size=1)), None
+        pps = self.pages_per_seq
+        pk = self.owner_map.pack_dp_batch(
+            keys, token_ids, seq_lens, block_tables, gdn_st, hidden_in, bb, pps, kv_pool=self.kv, owners=dp_owners
+        )
         c_list, r_list, has_g = _prepare_per_layer_gdn_in(
             gdn_st, bb, self._p_gdn, pk.orig_to_slot, self.cfg, self.tp_size, mesh, jax, jnp, dp_ax=dax
         )
@@ -423,32 +620,29 @@ class Qwen35SpmdExecutor:
                 bt_sh,
             )
         else:
-            t_arr = jnp.asarray(pk.token_ids, jnp.int32)
-            entry = jax.device_put(token_resolver(t_arr) if token_resolver is not None else t_arr, tok_sh)
+            t_np = np.asarray(pk.token_ids, np.int32)
+            entry = jax.device_put(token_resolver(jax.device_put(t_np, self.primary_device)) if token_resolver is not None else t_np, tok_sh)
         rpos = mod_mm.bucket_decode_rope_positions(np.maximum(pk.seq_lens, 0), mrope_pos, pk.orig_to_slot, has_mr) if self._p_full > 0 else None
         if rpos is None:
             rp_d = None
         else:
-            rp_sh = rt_mesh.make_sharding(mesh, (None, dax) if dax else ()) if has_mr else tok_sh
-            rp_d = jax.device_put(jnp.asarray(np.asarray(rpos, np.int32), jnp.int32), rp_sh)
+            rp_d = jax.device_put(np.asarray(rpos, np.int32), tok_sh)
         if self._p_full > 0:
             meta_tail: Tuple[Any, ...] = (
-                jax.device_put(jnp.maximum(jnp.asarray(pk.seq_lens, jnp.int32) + 1, 0), tok_sh),
-                jax.device_put(jnp.asarray(pk.block_tables_local, jnp.int32), bt_sh),
+                jax.device_put(np.maximum(np.asarray(pk.seq_lens, np.int32) + 1, 0), tok_sh),
+                jax.device_put(np.asarray(pk.block_tables_local, np.int32), bt_sh),
                 jax.device_put(has_g, self._rep_dec),
             )
         else:
             meta_tail = (None, None, jax.device_put(has_g, self._rep_dec))
         wv, _ = self.w.stable_view(is_prefill=False, stage_entry=se, compute_logits=cmp_lg)
-        fin, pre_h, lg = self._run_groups_and_final(
+        fin, pre_h, lg, _, _, _ = self._run_groups_and_final(
             is_prefill=False,
             tb=bb,
             pps=pps,
             se=se,
             cmp_lg=cmp_lg,
             emit_pn=emit_pn,
-            is_mixed=False,
-            has_mr=has_mr,
             entry=entry,
             pos_a=rp_d,
             meta_tail=meta_tail,
@@ -456,9 +650,13 @@ class Qwen35SpmdExecutor:
             r_list=r_list,
             wv=wv,
         )
-        id_s = pk.orig_to_slot == list(range(bb))
-        gath = lambda a: None if a is None else (a[:n_s] if id_s else a[jnp.asarray(pk.orig_to_slot, jnp.int32)])
-        h_o, l_o, p_o = gath(fin), gath(lg), gath(pre_h)
+        id_s = pk.orig_to_slot == list(range(n_s))
+        if id_s:
+            h_o, l_o, p_o = fin, lg, pre_h
+        else:
+            ix_b = jax.device_put(np.asarray(list(pk.orig_to_slot) + [0] * (bb - n_s), np.int32), self._rep_dec)
+            gath = lambda a: None if a is None else _cached_gather_bucket_fn(jax, tuple(int(d) for d in a.shape), a.dtype, self._rep_dec)(a, ix_b)
+            h_o, l_o, p_o = gath(fin), gath(lg), gath(pre_h)
         gdn_out = (
             StackedGdnStates(n_s, self._p_gdn, tuple(c_list), tuple(r_list), self._p_gdn, tuple(pk.orig_to_slot), dp_s)
             if self._p_gdn > 0
@@ -486,6 +684,8 @@ class Qwen35SpmdExecutor:
         mm_feature_locs: Optional[Sequence[int]] = None,
         mrope_positions: Optional[Any] = None,
         token_resolver: Optional[Callable[[Any], Any]] = None,
+        linear_block_tables: Optional[Sequence[Sequence[int]]] = None,
+        last_only: bool = False,
     ) -> SpmdForwardOutput:
         del collect_router, slice_outputs
         if all_decode:
@@ -502,14 +702,41 @@ class Qwen35SpmdExecutor:
                 mrope_positions,
                 token_resolver=token_resolver,
             )
-        if hidden_in is None and mm_features:
-            eh = mod_mm.embed_and_scatter_mm_spmd(
-                token_ids, self.cfg.vocab_size, self.w.sb_weights_tree, mm_features, mm_feature_locs, self._rep_pre
+        n_total = len(seq_lens)
+        if n_total > self._s_max:
+            return forward_split_by_s_max(
+                self,
+                token_ids,
+                seq_lens,
+                cu_q,
+                block_tables,
+                gdn_states=gdn_states,
+                compute_logits=compute_logits,
+                emit_pre_norm_hidden=emit_pre_norm_hidden,
+                cfg_map=cfg_map,
+                hidden_in=hidden_in,
+                seq_keys=seq_keys,
+                mode=mode,
+                mm_features=mm_features,
+                mm_feature_locs=mm_feature_locs,
+                mrope_positions=mrope_positions,
+                token_resolver=token_resolver,
+                linear_block_tables=linear_block_tables,
+                last_only=last_only,
             )
-            if eh is not None:
-                hidden_in = eh
         plan = resolve_mixed_batch_plan(seq_lens, cu_q, block_tables, mode=mode, seq_keys=seq_keys)
         tok_c, st_c, hid_c = permute_mixed_inputs(plan, token_ids, gdn_states, hidden_in)
+        if mm_features and not plan.already_canonical:
+            mm_f_c, mm_l_c = mod_mm.rebase_mm_features_for_slices(
+                mm_features, mm_feature_locs, [(int(cu_q[i]), int(cu_q[i + 1])) for i in plan.perm]
+            )
+        else:
+            mm_f_c, mm_l_c = mm_features, mm_feature_locs
+        canon_lbt = (
+            None
+            if linear_block_tables is None
+            else [list(linear_block_tables[i]) if i < len(linear_block_tables) else [] for i in plan.perm]
+        )
         out = self._run_prefill(
             tok_c,
             plan.canon_seq_lens,
@@ -524,6 +751,10 @@ class Qwen35SpmdExecutor:
             plan.n_decode,
             permute_mrope_positions(plan, mrope_positions),
             token_resolver=token_resolver,
+            linear_block_tables=canon_lbt,
+            last_only=last_only,
+            mm_features=mm_f_c,
+            mm_feature_locs=mm_l_c,
         )
         return unpermute_mixed_output(plan, out)
 
@@ -556,83 +787,23 @@ class Qwen35SpmdExecutor:
             mrope_positions=mrope_positions,
         )
 
-    def precompile_buckets(self, prefill_buckets: Sequence[int], decode_buckets: Sequence[int], pps: int = 1) -> None:
-        se, pi = not self.stage.is_first_stage, int(pps)
-        can_dec = self._aot is not None and not (self.mode_cfg.decode_mode == "single" and self.mode_cfg.prefill_mode != "single")
-        jax, _, jnp = w_sb.require_worker_jax()
-        mesh, dp_s, dax, tok_sh, bt_sh = self._dec_sharding()
-        wv_d, _ = self.w.stable_view(is_prefill=False, stage_entry=se, compute_logits=False)
-        wv_p, _ = self.w.stable_view(is_prefill=True, stage_entry=se, compute_logits=False)
-        rep_groups: List[rt_lc.LayerGroupSpec] = []
-        seen_sigs: set = set()
-        for g in self._layer_groups:
-            if g.sig not in seen_sigs:
-                seen_sigs.add(g.sig)
-                rep_groups.append(g)
-        for bb in (int(b) for b in decode_buckets):
-            if can_dec and (dp_s <= 1 or bb % dp_s == 0):
-                c_list, r_list, has_g = _prepare_per_layer_gdn_in(
-                    None, bb, self._p_gdn, (), self.cfg, self.tp_size, mesh, jax, jnp, dp_ax=dax
-                )
-                if se:
-                    entry = jax.device_put(jnp.zeros((bb, self.cfg.hidden_size), jnp.bfloat16), bt_sh)
-                else:
-                    entry = jax.device_put(jnp.zeros((bb,), jnp.int32), tok_sh)
-                rp_d = jax.device_put(jnp.zeros((bb,), jnp.int32), tok_sh) if self._p_full > 0 else None
-                if self._p_full > 0:
-                    meta_tail: Tuple[Any, ...] = (
-                        jax.device_put(jnp.zeros((bb,), jnp.int32), tok_sh),
-                        jax.device_put(jnp.full((bb, pi), -1, jnp.int32), bt_sh),
-                        jax.device_put(has_g, self._rep_dec),
-                    )
-                else:
-                    meta_tail = (None, None, jax.device_put(has_g, self._rep_dec))
-                self._run_groups_and_final(
-                    is_prefill=False,
-                    tb=bb,
-                    pps=pi,
-                    se=se,
-                    cmp_lg=False,
-                    emit_pn=False,
-                    is_mixed=False,
-                    has_mr=False,
-                    entry=entry,
-                    pos_a=rp_d,
-                    meta_tail=meta_tail,
-                    c_list=c_list,
-                    r_list=r_list,
-                    wv=wv_d,
-                )
-            else:
-                self._record_bucket_key(False, ("dec", bb, pi, se, False, False, False, False))
-                self._get_embed_fn(is_prefill=False, tb=bb, stage_entry=se, has_mrope=False)
-                for g in rep_groups:
-                    self._get_group_fn(
-                        g.sig,
-                        is_prefill=False,
-                        tb=bb,
-                        pps=pi,
-                        is_mixed=False,
-                        has_mrope=False,
-                        sample_weights=tuple(wv_d[1][li] for li in g.layer_indices),
-                    )
-                self._get_final_fn(is_prefill=False, tb=bb, compute_logits=False, emit_pre_norm=False)
-            if bb not in self.warmed_decode_buckets:
-                self.warmed_decode_buckets.append(bb)
-        for tb in (int(t) for t in prefill_buckets):
-            self._record_bucket_key(True, ("pre", tb, pi, se, False, False, False, False))
-            self._get_embed_fn(is_prefill=True, tb=tb, stage_entry=se, has_mrope=False)
-            for g in rep_groups:
-                self._get_group_fn(
-                    g.sig,
-                    is_prefill=True,
-                    tb=tb,
-                    pps=pi,
-                    is_mixed=False,
-                    has_mrope=False,
-                    sample_weights=tuple(wv_p[1][li] for li in g.layer_indices),
-                )
-            self._get_final_fn(is_prefill=True, tb=tb, compute_logits=False, emit_pre_norm=False)
+    def precompile_buckets(
+        self,
+        prefill_buckets: Sequence[int],
+        decode_buckets: Sequence[int],
+        pps: Optional[int] = None,
+        warmup_plan: Optional[PrefillWarmupPlan] = None,
+        workers: Optional[int] = None,
+    ) -> None:
+        eff_w = self.precompile_workers if workers is None else int(workers)
+        run_qwen35_precompile_plan(
+            self,
+            prefill_buckets,
+            decode_buckets,
+            pps=pps,
+            warmup_plan=warmup_plan,
+            workers=eff_w,
+        )
 
     def state_summary(self) -> Dict[str, Any]:
         return {

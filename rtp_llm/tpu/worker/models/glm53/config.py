@@ -4,13 +4,23 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import re
 from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from rtp_llm.tpu.worker.core.prefill_contract import compute_p_max
 from rtp_llm.tpu.worker.modules.attention import mla_dsa
-from rtp_llm.tpu.worker.runtime import aot_compile, batch_meta, kv_pools, spmd_mesh
+from rtp_llm.tpu.worker.runtime import aot_compile, batch_meta, spmd_mesh
 from rtp_llm.tpu.worker.runtime.spmd_runner import resolve_spmd_plan
 from rtp_llm.tpu.worker.weights import pp_stage_slice, spec_bind as sbind
+
+from .types import (
+    Glm53JaxTrunkConfig,
+    Glm53MtpDraftJitConfig,
+    Glm53PhaseMeshes,
+    Glm53StageTopWeights,
+    Glm53StepMeta,
+)
 
 GAPS: Tuple[Tuple[str, str], ...] = ()
 TAG_MLA_KV, TAG_INDEXER_KV, TAGS = "mla_kv", "indexer_kv", ("mla_kv", "indexer_kv")
@@ -76,11 +86,15 @@ def full_indexer_layer_ids(num_layers: int = 78, freq: int = 4, offset: int = 3)
     return [i for i in range(int(num_layers)) if max(i - int(offset) + 1, 0) % int(freq) == 0]
 
 
+def _mval(m: Any, key: str, default: Any = None) -> Any:
+    return m[key] if key in m else default
+
+
 def _rope_theta_of(raw: Mapping[str, Any], default: float) -> float:
-    p = raw.get("rope_parameters")
-    if type(p) in (dict, MappingProxyType) and p.get("rope_theta") is not None:
+    p = _mval(raw, "rope_parameters")
+    if type(p) in (dict, MappingProxyType) and _mval(p, "rope_theta") is not None:
         return float(p["rope_theta"])
-    return float(raw["rope_theta"]) if raw.get("rope_theta") is not None else float(default)
+    return float(raw["rope_theta"]) if _mval(raw, "rope_theta") is not None else float(default)
 
 
 @dataclass(frozen=True)
@@ -133,52 +147,120 @@ class Glm53Geometry:
     @classmethod
     def from_config_json(cls, raw: Mapping[str, Any], *, mtp_layer_override: Optional[int] = None) -> "Glm53Geometry":
         return cls(
-            int(raw.get("num_hidden_layers", cls.num_layers)),
-            int(raw.get("first_k_dense_replace", cls.num_dense_layers)),
-            int(raw.get("hidden_size", cls.hidden)),
-            int(raw.get("intermediate_size", cls.dense_inter)),
-            int(raw.get("moe_intermediate_size", cls.moe_inter)),
-            int(raw.get("n_routed_experts", cls.n_experts)),
-            int(raw.get("n_shared_experts", cls.n_shared_experts)),
-            int(raw.get("num_experts_per_tok", cls.topk)),
-            int(raw.get("vocab_size", cls.vocab)),
-            int(raw.get("q_lora_rank", cls.q_lora)),
-            int(raw.get("kv_lora_rank", cls.kv_lora)),
-            int(raw.get("num_attention_heads", cls.n_heads)),
-            int(raw.get("qk_nope_head_dim", cls.nope)),
-            int(raw.get("qk_rope_head_dim", cls.rope)),
-            int(raw.get("v_head_dim", cls.v_head)),
-            int(raw.get("index_n_heads", cls.indexer_heads)),
-            int(raw.get("index_head_dim", cls.indexer_head_dim)),
-            int(raw.get("index_topk_freq", cls.index_topk_freq)),
-            int(raw.get("index_skip_topk_offset", cls.index_skip_topk_offset)),
-            int(raw.get("num_nextn_predict_layers", cls.num_nextn_predict_layers) or 0),
-            float(raw.get("routed_scaling_factor", cls.routed_scaling_factor)),
+            int(_mval(raw, "num_hidden_layers", cls.num_layers)),
+            int(_mval(raw, "first_k_dense_replace", cls.num_dense_layers)),
+            int(_mval(raw, "hidden_size", cls.hidden)),
+            int(_mval(raw, "intermediate_size", cls.dense_inter)),
+            int(_mval(raw, "moe_intermediate_size", cls.moe_inter)),
+            int(_mval(raw, "n_routed_experts", cls.n_experts)),
+            int(_mval(raw, "n_shared_experts", cls.n_shared_experts)),
+            int(_mval(raw, "num_experts_per_tok", cls.topk)),
+            int(_mval(raw, "vocab_size", cls.vocab)),
+            int(_mval(raw, "q_lora_rank", cls.q_lora)),
+            int(_mval(raw, "kv_lora_rank", cls.kv_lora)),
+            int(_mval(raw, "num_attention_heads", cls.n_heads)),
+            int(_mval(raw, "qk_nope_head_dim", cls.nope)),
+            int(_mval(raw, "qk_rope_head_dim", cls.rope)),
+            int(_mval(raw, "v_head_dim", cls.v_head)),
+            int(_mval(raw, "index_n_heads", cls.indexer_heads)),
+            int(_mval(raw, "index_head_dim", cls.indexer_head_dim)),
+            int(_mval(raw, "index_topk_freq", cls.index_topk_freq)),
+            int(_mval(raw, "index_skip_topk_offset", cls.index_skip_topk_offset)),
+            int(_mval(raw, "num_nextn_predict_layers", cls.num_nextn_predict_layers) or 0),
+            float(_mval(raw, "routed_scaling_factor", cls.routed_scaling_factor)),
             _rope_theta_of(raw, cls.rope_theta),
-            float(raw.get("rms_norm_eps", cls.rms_norm_eps)),
+            float(_mval(raw, "rms_norm_eps", cls.rms_norm_eps)),
             mtp_layer_override,
         )
 
 
 def resolve_hack_layer_num(raw_cfg: Mapping[str, Any], init_cfg: Mapping[str, Any], idx_types: Optional[Sequence[str]] = None) -> Tuple[Glm53Geometry, Optional[List[str]]]:
-    base_num, hack = int(raw_cfg.get("num_hidden_layers", Glm53Geometry.num_layers)), init_cfg.get("hack_layer_num")
+    base_num, hack = int(_mval(raw_cfg, "num_hidden_layers", Glm53Geometry.num_layers)), _mval(init_cfg, "hack_layer_num")
     eff_idx = list(idx_types) if idx_types is not None else None
     if hack is None or hack == base_num:
         return Glm53Geometry.from_config_json(raw_cfg), eff_idx
     if type(hack) is not int or not (1 <= hack <= base_num):
         raise ValueError(f"hack_layer_num must be in [1, {base_num}], got {hack!r}")
-    patched = {**raw_cfg, "num_hidden_layers": hack, "first_k_dense_replace": min(int(raw_cfg.get("first_k_dense_replace", Glm53Geometry.num_dense_layers)), hack)}
+    patched = {**raw_cfg, "num_hidden_layers": hack, "first_k_dense_replace": min(int(_mval(raw_cfg, "first_k_dense_replace", Glm53Geometry.num_dense_layers)), hack)}
     return Glm53Geometry.from_config_json(patched, mtp_layer_override=base_num), (eff_idx[:hack] if eff_idx is not None else None)
 
 
-def _check_quant_fields(qc: Optional[Mapping[str, Any]], pairs: Sequence[Tuple[str, Any]], err_prefix: str) -> Mapping[str, Any]:
+_EXCLUDED_ROOT_RE = re.compile(r"(?:lm_head|(?:model\.)?embed_tokens|(?:model\.)?norm)")
+_EXCLUDED_LAYER_PREFIX_RE = re.compile(r"model\.layers\.(\d+)\.(.+)")
+_EXCLUDED_COMMON_RE = re.compile(
+    r"(?:input_layernorm|post_attention_layernorm|self_attn\.q_a_layernorm|self_attn\.kv_a_layernorm|"
+    r"mlp\.gate(?:\.(?:weight|e_score_correction_bias))?|self_attn\.indexer(?:\.(?:weights_proj|k_norm|wk|wq_b))?|"
+    r"self_attn\.q_a_proj|self_attn\.kv_a_proj_with_mqa|"
+    r"mlp\.shared_experts(?:\.(?:gate_proj|up_proj|down_proj))?)"
+)
+_EXCLUDED_MTP_ONLY_RE = re.compile(r"(?:embed_tokens|enorm|hnorm|eh_proj|shared_head(?:\.(?:norm|head))?)")
+_EXCLUDED_MTP_PROJ_RE = re.compile(r"(?:self_attn\.(?:q_b_proj|kv_b_proj|o_proj)|mlp\.(?:gate_proj|up_proj|down_proj))")
+
+
+def _validate_excluded_modules(
+    qc: Mapping[str, Any],
+    err_prefix: str,
+    *,
+    allow_excluded_modules: bool,
+    num_hidden_layers: Optional[int],
+    num_nextn_predict_layers: int,
+) -> None:
+    for key in ("ignored_layers", "modules_to_not_convert"):
+        val = _mval(qc, key)
+        if val is None:
+            continue
+        if type(val) not in (list, tuple):
+            raise ValueError(f"{err_prefix}: {key} must be a list/tuple of strings, got {type(val).__name__}")
+        if not allow_excluded_modules:
+            if val:
+                raise ValueError("quantization_config ignored_layers/modules_to_not_convert must be empty for GLM-5.3")
+            continue
+        max_lid = None if num_hidden_layers is None else (int(num_hidden_layers) + max(1, int(num_nextn_predict_layers)))
+        for entry in val:
+            if type(entry) is not str or not entry:
+                raise ValueError(f"{err_prefix}: {key} entries must be non-empty strings, got {entry!r}")
+            if "*" in entry or "?" in entry or entry.strip() != entry:
+                raise ValueError(f"{err_prefix}: wildcard/whitespace not allowed in {key} entry {entry!r}")
+            if entry in ("model", "model.layers") or re.fullmatch(r"model\.layers\.\d+", entry):
+                raise ValueError(f"{err_prefix}: bare container {entry!r} not allowed in {key}")
+            if ".mlp.experts" in entry or entry.endswith(".experts"):
+                raise ValueError(f"{err_prefix}: routed experts cannot be excluded in {key}: {entry!r}")
+            if _EXCLUDED_ROOT_RE.fullmatch(entry):
+                continue
+            m = _EXCLUDED_LAYER_PREFIX_RE.fullmatch(entry)
+            if m is None:
+                raise ValueError(f"{err_prefix}: unsupported {key} entry {entry!r} (only standard non-linear, small MLA/indexer/shared-expert, and MTP modules may be excluded)")
+            lid, sub = int(m.group(1)), m.group(2)
+            if max_lid is not None and not (0 <= lid < max_lid):
+                raise ValueError(f"{err_prefix}: layer id {lid} out of range [0, {max_lid}) in {key} entry {entry!r}")
+            is_mtp = num_hidden_layers is not None and lid >= int(num_hidden_layers)
+            if _EXCLUDED_COMMON_RE.fullmatch(sub) or _EXCLUDED_MTP_ONLY_RE.fullmatch(sub) or (is_mtp and _EXCLUDED_MTP_PROJ_RE.fullmatch(sub)):
+                continue
+            raise ValueError(f"{err_prefix}: unsupported {key} entry {entry!r} (only standard non-linear, small MLA/indexer/shared-expert, and MTP modules may be excluded)")
+
+
+def _check_quant_fields(
+    qc: Optional[Mapping[str, Any]],
+    pairs: Sequence[Tuple[str, Any]],
+    err_prefix: str,
+    *,
+    allow_excluded_modules: bool = False,
+    num_hidden_layers: Optional[int] = None,
+    num_nextn_predict_layers: int = 0,
+) -> Mapping[str, Any]:
     if type(qc) not in (dict, MappingProxyType):
         raise ValueError(f"{err_prefix}; got {qc!r}")
     for k, v in pairs:
-        if qc.get(k) != v:
-            raise ValueError(f"quantization_config[{k!r}] = {qc.get(k)!r} != required {v!r}")
-    if qc.get("ignored_layers") or qc.get("modules_to_not_convert"):
-        raise ValueError("quantization_config ignored_layers/modules_to_not_convert must be empty for GLM-5.3")
+        actual = _mval(qc, k)
+        if actual != v:
+            raise ValueError(f"quantization_config[{k!r}] = {actual!r} != required {v!r}")
+    _validate_excluded_modules(
+        qc,
+        err_prefix,
+        allow_excluded_modules=allow_excluded_modules,
+        num_hidden_layers=num_hidden_layers,
+        num_nextn_predict_layers=num_nextn_predict_layers,
+    )
     return qc
 
 
@@ -186,12 +268,24 @@ def validate_quantization_config(qc: Optional[Mapping[str, Any]]) -> None:
     _check_quant_fields(qc, list(GLM53_EXPECTED_QUANT_CONFIG.items()), f"GLM-5.3 mixed ckpt requires quantization_config == {GLM53_EXPECTED_QUANT_CONFIG}")
 
 
-def classify_quant_config(qc: Optional[Mapping[str, Any]]) -> str:
-    m = _check_quant_fields(qc, _FP8_BASE_QUANT, "GLM-5.3 requires quantization_config mapping")
-    if m.get("expert_dtype") == "fp4" or m.get("scale_fmt") == "ue8m0":
+def classify_quant_config(
+    qc: Optional[Mapping[str, Any]],
+    *,
+    num_hidden_layers: Optional[int] = None,
+    num_nextn_predict_layers: int = 0,
+) -> str:
+    m = _check_quant_fields(
+        qc,
+        _FP8_BASE_QUANT,
+        "GLM-5.3 requires quantization_config mapping",
+        allow_excluded_modules=True,
+        num_hidden_layers=num_hidden_layers,
+        num_nextn_predict_layers=num_nextn_predict_layers,
+    )
+    if _mval(m, "expert_dtype") == "fp4" or _mval(m, "scale_fmt") == "ue8m0":
         validate_quantization_config(m)
         return "mixed"
-    if m.get("expert_dtype") is not None or m.get("scale_fmt") is not None:
+    if _mval(m, "expert_dtype") is not None or _mval(m, "scale_fmt") is not None:
         raise ValueError(f"unsupported quantization_config combination: {dict(m)!r}")
     return "standard_fp8"
 
@@ -210,28 +304,38 @@ def engine_gate_enabled(cfg_map: Optional[Mapping[str, Any]] = None) -> bool:
 
 
 def jax_trunk_enabled(cfg_map: Optional[Mapping[str, Any]] = None) -> bool:
-    return True if cfg_map is None else bool(cfg_map.get(JAX_TRUNK_CONFIG_KEY, True))
+    return True if cfg_map is None else bool(_mval(cfg_map, JAX_TRUNK_CONFIG_KEY, True))
 
 
 def mtp_draft_jit_enabled(cfg_map: Optional[Mapping[str, Any]] = None) -> bool:
-    return batch_meta.resolve_flag(cfg_map, GLM53_MTP_DRAFT_JIT_CONFIG_KEY, default=False, env_key=GLM53_MTP_DRAFT_JIT_ENV_KEY).value
+    return batch_meta.resolve_flag(cfg_map, GLM53_MTP_DRAFT_JIT_CONFIG_KEY, default=True, env_key=GLM53_MTP_DRAFT_JIT_ENV_KEY).value
 
 
-def mtp_draft_jit_config(cfg_map: Optional[Mapping[str, Any]], *, mtp_enabled: bool, jax_trunk_attached: bool) -> Optional[Dict[str, Any]]:
+def mtp_draft_jit_config(cfg_map: Optional[Mapping[str, Any]], *, mtp_enabled: bool, jax_trunk_attached: bool) -> Optional[Glm53MtpDraftJitConfig]:
     del jax_trunk_attached
     if not (mtp_enabled and mtp_draft_jit_enabled(cfg_map)):
         return None
-    return {"enabled": True, "k_scale": float((cfg_map or {}).get(K_SCALE_CONFIG_KEY, 1.0)), "parity": bool((cfg_map or {}).get(PARITY_CONFIG_KEY, True))}
+    cm = cfg_map or {}
+    return Glm53MtpDraftJitConfig(
+        enabled=True,
+        k_scale=float(_mval(cm, K_SCALE_CONFIG_KEY, 1.0)),
+        parity=bool(_mval(cm, PARITY_CONFIG_KEY, True)),
+    )
 
 
-def jax_trunk_config(cfg_map: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+def jax_trunk_config(cfg_map: Mapping[str, Any]) -> Optional[Glm53JaxTrunkConfig]:
     if not jax_trunk_enabled(cfg_map):
         return None
-    raw_k = cfg_map.get(K_SCALE_CONFIG_KEY, 1.0)
-    policy = "static" if cfg_map.get(K_SCALE_POLICY_CONFIG_KEY) is None else str(cfg_map[K_SCALE_POLICY_CONFIG_KEY])
+    raw_k = _mval(cfg_map, K_SCALE_CONFIG_KEY, 1.0)
+    policy = "static" if _mval(cfg_map, K_SCALE_POLICY_CONFIG_KEY) is None else str(cfg_map[K_SCALE_POLICY_CONFIG_KEY])
     if type(raw_k) not in (int, float) or not (math.isfinite(float(raw_k)) and float(raw_k) > 0) or policy != "static":
         raise ValueError(f"invalid jax_trunk k_scale={raw_k!r} or policy={policy!r}")
-    return {"enabled": True, "k_scale": float(raw_k), "k_scale_policy": policy, "parity": bool(cfg_map.get(PARITY_CONFIG_KEY, True))}
+    return Glm53JaxTrunkConfig(
+        enabled=True,
+        k_scale=float(raw_k),
+        k_scale_policy=policy,
+        parity=bool(_mval(cfg_map, PARITY_CONFIG_KEY, True)),
+    )
 
 
 @dataclass(frozen=True)
@@ -398,7 +502,7 @@ class Glm53TopkBufferPlan:
     dtype: str = "int32"
 
     def shape(self) -> Tuple[int, int]:
-        return (int(self.max_num_batched_tokens), int(self.topk))
+        return (_pow2_ceil(int(self.max_num_batched_tokens)), int(self.topk))
 
     def validate(self) -> None:
         if self.max_num_batched_tokens <= 0 or self.topk <= 0:
@@ -497,12 +601,12 @@ def _align_buckets(buckets: Tuple[int, ...], align: int) -> Tuple[int, ...]:
 
 
 def should_use_spmd_controller(cfg_map: Optional[Mapping[str, Any]]) -> bool:
-    if not cfg_map or not jax_trunk_enabled(cfg_map) or bool(cfg_map.get("stage_device_rotate", False)) or cfg_map.get("dsa_backend") == "numpy_ref":
+    if not cfg_map or not jax_trunk_enabled(cfg_map) or bool(_mval(cfg_map, "stage_device_rotate", False)) or _mval(cfg_map, "dsa_backend") == "numpy_ref":
         return False
     return bool(
-        any(cfg_map.get(k) not in (None, False) for k in ("prefill_parallel_mode", "decode_parallel_mode", "kv_pool_layout", "enable_cuda_graph", "decode_buckets", "prefill_token_buckets", "aot_dispatch"))
-        or any(type(cfg_map.get(k)) is int and cfg_map[k] > 1 for k in ("cp_size", "prefill_cp_size", "dp_size", "tp_size", "ep_size", "pp_size"))
-        or (cfg_map.get("layer_range") is not None and (cfg_map.get("jax_trunk") is True or bool(cfg_map.get("glm53_mesh4"))))
+        any(_mval(cfg_map, k) not in (None, False) for k in ("prefill_parallel_mode", "decode_parallel_mode", "kv_pool_layout", "enable_cuda_graph", "decode_buckets", "prefill_token_buckets", "aot_dispatch"))
+        or any(type(_mval(cfg_map, k)) is int and cfg_map[k] > 1 for k in ("cp_size", "prefill_cp_size", "dp_size", "tp_size", "ep_size", "pp_size"))
+        or (_mval(cfg_map, "layer_range") is not None and (_mval(cfg_map, "jax_trunk") is True or bool(_mval(cfg_map, "glm53_mesh4"))))
     )
 
 
@@ -531,6 +635,22 @@ class Glm53SpmdPlan:
     n_heads: int
     dense_inter: int
     moe_inter: int
+    pd_role: str = ""
+    max_prefill_seqs: int = 16
+    max_pages_per_seq: int = 32
+    strict_pin: bool = True
+    assert_no_runtime_compile: bool = True
+    q_chunk: int = 8192
+
+    @property
+    def primary_phase(self) -> str:
+        if self.pd_role in ("prefill", "decode"):
+            return self.pd_role
+        if self.decode_mode != "single" and self.prefill_mode == "single":
+            return "decode"
+        if self.uses_dp and not self.uses_cp:
+            return "decode"
+        return "prefill"
 
     @property
     def is_spmd(self) -> bool:
@@ -554,30 +674,39 @@ class Glm53SpmdPlan:
 
     def bucket_decode_shape(self, num_seqs: int, pages_per_seq: int) -> Tuple[int, int, int]:
         s_b = batch_meta.pick_bucket(max(1, int(num_seqs)), self.decode_buckets, align=max(1, self.dp_size), label="decode")
-        return (s_b, s_b, _pow2_ceil(pages_per_seq))
+        if int(pages_per_seq) > self.max_pages_per_seq:
+            if self.strict_pin:
+                raise ValueError(f"decode pages_per_seq={pages_per_seq} exceeds pinned max_pages_per_seq={self.max_pages_per_seq}")
+            return (s_b, s_b, _pow2_ceil(pages_per_seq))
+        return (s_b, s_b, self.max_pages_per_seq)
 
     def bucket_prefill_shape(self, total_tokens: int, num_seqs: int, pages_per_seq: int) -> Tuple[int, int, int]:
         align = (2 * self.cp_size) if (self.cp_size > 1 and self.cp_zigzag) else max(1, self.cp_size)
-        return (batch_meta.pick_bucket(max(1, int(total_tokens)), self.prefill_token_buckets, align=align, label="prefill"), _pow2_ceil(num_seqs), _pow2_ceil(pages_per_seq))
+        t_b = batch_meta.pick_bucket(max(1, int(total_tokens)), self.prefill_token_buckets, align=align, label="prefill")
+        if int(num_seqs) > self.max_prefill_seqs:
+            if self.strict_pin:
+                raise ValueError(f"prefill num_seqs={num_seqs} exceeds pinned max_prefill_seqs={self.max_prefill_seqs}")
+            s_b = _pow2_ceil(num_seqs)
+        else:
+            s_b = self.max_prefill_seqs
+        if int(pages_per_seq) > self.max_pages_per_seq:
+            if self.strict_pin:
+                raise ValueError(f"prefill pages_per_seq={pages_per_seq} exceeds pinned max_pages_per_seq={self.max_pages_per_seq}")
+            p_b = _pow2_ceil(pages_per_seq)
+        else:
+            p_b = self.max_pages_per_seq
+        return (t_b, s_b, p_b)
 
     def summary(self) -> Dict[str, Any]:
         return {
-            "prefill_mode": self.prefill_mode,
-            "decode_mode": self.decode_mode,
-            "pp_size": self.pp_size,
-            "pp_rank": self.pp_rank,
-            "stage_devices_count": self.stage_devices_count,
-            "tp_size": self.tp_size,
-            "cp_size": self.cp_size,
-            "dp_size": self.dp_size,
-            "ep_size": self.ep_size,
-            "kv_layout": self.kv_layout,
-            "cp_method": self.cp_method,
-            "cp_zigzag": self.cp_zigzag,
-            "enable_cuda_graph": self.enable_cuda_graph,
-            "decode_buckets": list(self.decode_buckets),
-            "prefill_token_buckets": list(self.prefill_token_buckets),
-            "aot_dispatch": self.aot_dispatch,
+            "prefill_mode": self.prefill_mode, "decode_mode": self.decode_mode, "pp_size": self.pp_size,
+            "pp_rank": self.pp_rank, "stage_devices_count": self.stage_devices_count, "tp_size": self.tp_size,
+            "cp_size": self.cp_size, "dp_size": self.dp_size, "ep_size": self.ep_size,
+            "kv_layout": self.kv_layout, "cp_method": self.cp_method, "cp_zigzag": self.cp_zigzag,
+            "enable_cuda_graph": self.enable_cuda_graph, "decode_buckets": list(self.decode_buckets),
+            "prefill_token_buckets": list(self.prefill_token_buckets), "aot_dispatch": self.aot_dispatch,
+            "pd_role": self.pd_role, "max_prefill_seqs": self.max_prefill_seqs, "max_pages_per_seq": self.max_pages_per_seq,
+            "assert_no_runtime_compile": self.assert_no_runtime_compile, "q_chunk": self.q_chunk,
         }
 
 
@@ -592,22 +721,43 @@ def _phase_axes(plan: Glm53SpmdPlan, mesh: Any, phase: str) -> Tuple[bool, str, 
     return is_pf, p_ax, p_sz, tp_ax, tp_sz, ep_ax, ep_sz, kv_ax
 
 
+def _parse_pd_role(cfg: Mapping[str, Any]) -> str:
+    raw_role = cfg["pd_role"] if _mval(cfg, "pd_role") is not None else _mval(cfg, "role_type")
+    if raw_role is None:
+        return ""
+    if type(raw_role) is not str:
+        raise spmd_mesh.ParallelConfigError(f"pd_role must be str or None, got {raw_role!r}")
+    norm = raw_role.strip().lower()
+    if norm in ("", "pdfusion"):
+        return ""
+    if norm in ("prefill", "decode"):
+        return norm
+    raise spmd_mesh.ParallelConfigError(f"pd_role must be '', 'prefill', 'decode', or 'pdfusion', got {raw_role!r}")
+
+
 def resolve_glm53_spmd_plan(cfg_map: Optional[Mapping[str, Any]], geom: Glm53Geometry, *, visible_devices: Optional[int] = None) -> Glm53SpmdPlan:
     cfg = cfg_map or {}
     mc = resolve_spmd_plan(cfg, is_moe=True, supports_pp=True, visible_devices=visible_devices, default_prefill_buckets=DEFAULT_PREFILL_TOKEN_BUCKETS, default_decode_buckets=DEFAULT_DECODE_BUCKETS).mode
     if mc.prefill_mode not in GLM53_SPMD_PREFILL_MODES or mc.decode_mode not in GLM53_SPMD_DECODE_MODES or any(tp > 1 and (geom.n_heads % tp or geom.dense_inter % tp or geom.moe_inter % tp) for tp in (mc.prefill_tp_size, mc.decode_tp_size)) or any(ep > 1 and geom.n_experts % ep for ep in (mc.prefill_ep_size, mc.decode_ep_size)):
         raise spmd_mesh.ParallelConfigError(f"invalid GLM-5.3 SPMD config prefill={mc.prefill_mode!r}, decode={mc.decode_mode!r}")
-    if (raw_m := cfg.get("cp_method") or cfg.get("cp_rotate_method")) is None:
+    if (raw_m := _mval(cfg, "cp_method") or _mval(cfg, "cp_rotate_method")) is None:
         try:
             raw_m = "allgather" if sbind.require_worker_jax()[0].default_backend() == "tpu" else "ring"
         except Exception:
             raw_m = "ring"
-    cp_method, cp_zigzag = str(raw_m).strip().lower(), bool(cfg.get("cp_zigzag", True))
+    cp_method, cp_zigzag = str(raw_m).strip().lower(), bool(_mval(cfg, "cp_zigzag", True))
     if cp_method not in ("ring", "allgather"):
         raise ValueError(f"cp_method must be 'ring' or 'allgather', got {raw_m!r}")
-    dec_b = _align_buckets(tuple(batch_meta.positive_buckets(cfg["decode_buckets"], "decode_buckets") if cfg.get("decode_buckets") is not None else DEFAULT_DECODE_BUCKETS), mc.decode_dp_size)
-    pf_b = _align_buckets(tuple(batch_meta.positive_buckets(cfg["prefill_token_buckets"], "prefill_token_buckets") if cfg.get("prefill_token_buckets") is not None else DEFAULT_PREFILL_TOKEN_BUCKETS), (2 * mc.prefill_cp_size) if (mc.prefill_cp_size > 1 and cp_zigzag) else mc.prefill_cp_size)
-    return Glm53SpmdPlan(mc, mc.prefill_mode, mc.decode_mode, mc.pp_size, mc.pp_rank, mc.stage_devices_count, mc.prefill_cp_size, mc.prefill_tp_size, mc.prefill_ep_size, mc.decode_dp_size, mc.decode_tp_size, mc.decode_ep_size, mc.kv_layout, cp_method, cp_zigzag, bool(cfg.get("enable_cuda_graph", False)), dec_b, pf_b, aot_compile.aot_dispatch_enabled(cfg).value, geom.n_experts, geom.n_heads, geom.dense_inter, geom.moe_inter)
+    pd_role = _parse_pd_role(cfg)
+    max_prefill_seqs = _pow2_ceil(max(int(_mval(cfg, "max_num_seqs") or 16), int(_mval(cfg, "max_prefill_seqs") or 16)))
+    max_seq_len = int(_mval(cfg, "max_seq_len") or _mval(cfg, "max_model_len") or 32768)
+    raw_kg = _mval(cfg, "kv_groups")
+    raw_nb = _mval(cfg, "num_blocks") or (_mval(raw_kg, "mla_kv") if type(raw_kg) is dict else None)
+    nb_val = int(raw_nb) if raw_nb is not None else None
+    max_pages_per_seq = compute_p_max(max_seq_len, PAGE_SIZE, kv_num_blocks=nb_val, align=(4 if (nb_val is None or nb_val >= 4) else 1), min_blocks_to_cap=(1 if (nb_val is not None and nb_val < 128) else 128))
+    dec_b = _align_buckets(tuple(batch_meta.positive_buckets(cfg["decode_buckets"], "decode_buckets") if _mval(cfg, "decode_buckets") is not None else DEFAULT_DECODE_BUCKETS), mc.decode_dp_size)
+    pf_b = _align_buckets(tuple(batch_meta.positive_buckets(cfg["prefill_token_buckets"], "prefill_token_buckets") if _mval(cfg, "prefill_token_buckets") is not None else DEFAULT_PREFILL_TOKEN_BUCKETS), (2 * mc.prefill_cp_size) if (mc.prefill_cp_size > 1 and cp_zigzag) else mc.prefill_cp_size)
+    return Glm53SpmdPlan(mc, mc.prefill_mode, mc.decode_mode, mc.pp_size, mc.pp_rank, mc.stage_devices_count, mc.prefill_cp_size, mc.prefill_tp_size, mc.prefill_ep_size, mc.decode_dp_size, mc.decode_tp_size, mc.decode_ep_size, mc.kv_layout, cp_method, cp_zigzag, bool(_mval(cfg, "enable_cuda_graph", False)), dec_b, pf_b, aot_compile.aot_dispatch_enabled(cfg).value, geom.n_experts, geom.n_heads, geom.dense_inter, geom.moe_inter, pd_role=pd_role, max_prefill_seqs=max_prefill_seqs, max_pages_per_seq=max_pages_per_seq, strict_pin=bool(_mval(cfg, "strict_pin", True)), assert_no_runtime_compile=bool(_mval(cfg, "assert_no_runtime_compile", True)), q_chunk=max(pf_b))
 
 
 def resolve_stage_devices(devices: Sequence[Any], plan: Glm53SpmdPlan, cfg_map: Optional[Mapping[str, Any]] = None) -> List[Any]:
@@ -617,7 +767,7 @@ def resolve_stage_devices(devices: Sequence[Any], plan: Glm53SpmdPlan, cfg_map: 
 def pspec_for_leaf(key: str, ndim: int, *, tp_axis: Optional[str], ep_axis: Any) -> Any:
     from jax.sharding import PartitionSpec as P
 
-    rule = LEAF_SHARD_AXIS.get(key)
+    rule = LEAF_SHARD_AXIS[key] if key in LEAF_SHARD_AXIS else None
     ax = None if rule is None else (tp_axis if rule[0] == "tp" else ep_axis)
     if rule is None or ax is None or rule[1] >= ndim:
         return P()
@@ -626,15 +776,18 @@ def pspec_for_leaf(key: str, ndim: int, *, tp_axis: Optional[str], ep_axis: Any)
     return P(*parts)
 
 
-def build_jw_pspecs(jw: Mapping[str, Any], *, tp_axis: Optional[str], ep_axis: Any) -> Dict[str, Any]:
-    from jax.sharding import PartitionSpec as P
-
+def build_jw_pspecs(jw: Any, *, tp_axis: Optional[str], ep_axis: Any) -> Any:
     def _w(node: Any, key: str = "") -> Any:
-        if type(node) is dict:
+        if node is None:
+            return None
+        nt = type(node)
+        if nt is dict:
             return {k: _w(v, k) for k, v in node.items()}
-        if type(node) in (list, tuple):
-            return type(node)(_w(v, key) for v in node)
-        return P() if node is None else pspec_for_leaf(key, len(node.shape), tp_axis=tp_axis, ep_axis=ep_axis)
+        if nt is not tuple and tuple in nt.__mro__:
+            return nt(*(_w(v, k) for k, v in zip(nt._fields, node)))
+        if nt in (list, tuple):
+            return nt(_w(v, key) for v in node)
+        return pspec_for_leaf(key, len(node.shape), tp_axis=tp_axis, ep_axis=ep_axis)
 
     return _w(jw)
 
@@ -648,150 +801,18 @@ def build_pool_pspecs(plan: Glm53SpmdPlan, phase: str) -> Tuple[Any, Any, Any]:
     return (P(ax, None, None), P(ax, None, None), P(ax, None, None, None)) if ax else (P(), P(), P())
 
 
-def build_dp_migration_plan(block_tables: Sequence[Sequence[int]], slot_indices: Sequence[int], batch_bucket: int, dp_size: int, pages_per_rank: int, logical_to_phys: Dict[int, int]) -> Tuple[List[List[int]], List[Tuple[int, int]]]:
-    used, copies, out = set(logical_to_phys.values()), [], []
-    for row, slot in zip(block_tables, slot_indices):
-        rank = spmd_mesh.dp_kv_rank_for_slot(slot, batch_bucket, dp_size)
-        lo, hi, mapped = rank * pages_per_rank, (rank + 1) * pages_per_rank, []
-        for raw_b in row:
-            b = int(raw_b)
-            if b == OOB_PAGE or b < 0:
-                mapped.append(b)
-                continue
-            cur = logical_to_phys.get(b, b)
-            if lo <= cur < hi:
-                logical_to_phys[b] = cur
-                mapped.append(cur)
-                continue
-            cand = lo + (b % pages_per_rank)
-            if cand in used:
-                cand = next((p for p in range(lo, hi) if p not in used), cand)
-            used.discard(cur)
-            used.add(cand)
-            logical_to_phys[b] = cand
-            copies.append((cur, cand))
-            mapped.append(cand)
-        out.append(mapped)
-    return out, copies
-
-
-def assert_distribution_abi(dist: Any) -> None:
-    if len(dist.shape) != 1 or int(dist.shape[0]) != 3:
-        raise ABIError(f"distribution shape {tuple(dist.shape)} != (3,)")
-
-
-def assert_indexer_q_abi(q: Any, n_heads: int = 32, head_dim: int = INDEXER_HEAD_DIM) -> None:
-    if len(q.shape) != 3 or int(q.shape[1]) != int(n_heads) or int(q.shape[2]) != int(head_dim):
-        raise ABIError(f"indexer q shape {tuple(q.shape)}")
-
-
-def assert_indexer_k_rows_abi(k_rows: Any, head_dim: int = INDEXER_HEAD_DIM) -> None:
-    if len(k_rows.shape) != 2 or int(k_rows.shape[1]) != indexer_record_width(head_dim):
-        raise ABIError(f"indexer k_rows shape {tuple(k_rows.shape)}")
-
-
-def assert_folded_weights_abi(weights: Any, n_heads: int = 32) -> None:
-    if len(weights.shape) != 2 or int(weights.shape[1]) != int(n_heads):
-        raise ABIError(f"indexer weights shape {tuple(weights.shape)}")
-
-
-def assert_mla_kv_abi(k_nope: Any, k_rope: Any, kv_lora: int = 512, rope_dim: int = 64) -> None:
-    if len(k_nope.shape) != 2 or int(k_nope.shape[1]) != int(kv_lora) or len(k_rope.shape) != 2 or int(k_rope.shape[1]) != int(rope_dim):
-        raise ABIError("mla kv shape mismatch")
-
-
-@dataclass(frozen=True)
-class DsaBlockConfig:
-    split_q_enabled: bool = False
-    masked_dense_enabled: bool = False
-    masked_dense_limits: Tuple[int, int] = (2048, 6144)
-
-
-def resolve_dsa_block_config(cfg_map: Optional[Mapping[str, Any]] = None) -> DsaBlockConfig:
-    cfg = cfg_map or {}
-    return DsaBlockConfig(batch_meta.resolve_flag(cfg, "mla_split_q", default=False).value, batch_meta.resolve_flag(cfg, "mla_masked_dense_prefill", default=False).value)
-
-
-class Glm53DsaKernels:
-    def __init__(self, block_cfg: Optional[DsaBlockConfig] = None) -> None:
-        self.block_cfg = block_cfg or DsaBlockConfig()
-
-    def kv_append_indexer(self, cache_kv: Any, k_rows: Any, seq_lens: Any, page_indices: Any, cu_q_lens: Any, dist: Any) -> Any:
-        from rtp_llm.tpu.worker.kernels.glm53 import coalesced_kv_append
-
-        return coalesced_kv_append(cache_kv, k_rows, seq_lens, page_indices, cu_q_lens, dist)
-
-    def streamindex_topk(self, q: Any, weights: Any, cache_kv: Any, seq_lens: Any, page_indices: Any, cu_q_lens: Any, dist: Any) -> Any:
-        from rtp_llm.tpu.worker.kernels.glm53 import streamindex_topk
-
-        return streamindex_topk(q, weights, cache_kv, seq_lens, page_indices, cu_q_lens, dist)
-
-    def mla_kv_update(self, k_nope: Any, k_rope: Any, cache_nope: Any, cache_rope: Any, seq_lens: Any, page_indices: Any, cu_q_lens: Any, dist: Any) -> Tuple[Any, Any]:
-        from rtp_llm.tpu.worker.kernels.glm53 import update_sparse_mla_kv_cache
-
-        return update_sparse_mla_kv_cache(k_nope, k_rope, cache_nope, cache_rope, seq_lens, page_indices, cu_q_lens, dist)
-
-    def mla_attention(self, q_nope: Any, q_rope: Any, cache_nope: Any, cache_rope: Any, topk_indices: Any, page_indices: Any, cu_q_lens: Any, dist: Any, *, sm_scale: float, k_scale: float = 1.0, seq_lens: Any = None) -> Any:
-        _, _, jnp = sbind.require_worker_jax()
-        from rtp_llm.tpu.worker.kernels.glm53 import sparse_ragged_paged_attention
-
-        sq = self.block_cfg.split_q_enabled
-        return mla_dsa.mla_split_q_dispatch((q_nope if sq else jnp.concatenate([q_nope, q_rope], axis=-1)), cache_nope, cache_rope, topk_indices, page_indices, cu_q_lens, dist, sm_scale=sm_scale, k_scale=k_scale, q_pe=(q_rope if sq else None), seq_lens=seq_lens, split_q_enabled=sq, masked_dense_enabled=self.block_cfg.masked_dense_enabled, masked_dense_limits=self.block_cfg.masked_dense_limits, sparse_call=sparse_ragged_paged_attention)
-
-
-class Glm53KvPools:
-    def __init__(self, kv_plan: Glm53KvPlan, num_blocks: Mapping[str, int], *, device: Any = None, layer_devices: Optional[Mapping[int, Any]] = None) -> None:
-        jax, _, jnp = sbind.require_worker_jax()
-        self.kv_plan = kv_plan
-        self.num_blocks = {TAG_MLA_KV: int(num_blocks[TAG_MLA_KV]), TAG_INDEXER_KV: int(num_blocks[TAG_INDEXER_KV])}
-
-        def _alloc(sp: ArraySpec, nb: int, dev: Any) -> Any:
-            a = jnp.zeros(sp.shape(nb), dtype=(jnp.uint32 if sp.dtype == "uint32" else jnp.uint8))
-            return jax.device_put(a, dev) if dev is not None else a
-
-        dev_of = lambda l: layer_devices[l] if (layer_devices and l in layer_devices) else device
-        self.mla_nope = {l: _alloc(kv_plan.mla_kv.arrays[0], self.num_blocks[TAG_MLA_KV], dev_of(l)) for l in kv_plan.mla_kv.layer_ids}
-        self.mla_rope = {l: _alloc(kv_plan.mla_kv.arrays[1], self.num_blocks[TAG_MLA_KV], dev_of(l)) for l in kv_plan.mla_kv.layer_ids}
-        self.indexer_kv = {l: _alloc(kv_plan.indexer_kv.arrays[0], self.num_blocks[TAG_INDEXER_KV], dev_of(l)) for l in kv_plan.indexer_kv.layer_ids}
-
-    def mla_pair(self, layer: int) -> Tuple[Any, Any]:
-        return self.mla_nope[int(layer)], self.mla_rope[int(layer)]
-
-    def replace_mla(self, layer: int, nope: Any, rope: Any) -> None:
-        self.mla_nope[int(layer)], self.mla_rope[int(layer)] = nope, rope
-
-    def indexer_row(self, layer: int) -> Any:
-        if int(layer) not in self.indexer_kv:
-            raise LayerRoleError(f"layer {layer} has no indexer_kv pool row")
-        return self.indexer_kv[int(layer)]
-
-    def replace_indexer(self, layer: int, arr: Any) -> None:
-        if int(layer) not in self.indexer_kv:
-            raise LayerRoleError(f"layer {layer} has no indexer_kv pool row")
-        self.indexer_kv[int(layer)] = arr
-
-    def zero_blocks(self, block_ids: Sequence[int], tag: Optional[str] = None) -> None:
-        if not (ids := kv_pools.norm_block_indices(block_ids, "block_ids")):
-            return
-        _, _, jnp = sbind.require_worker_jax()
-        idx, tags = jnp.asarray(ids, jnp.int32), (TAGS if tag is None else (normalize_glm53_tag(tag),))
-        if TAG_MLA_KV in tags:
-            for l in list(self.mla_nope):
-                self.mla_nope[l], self.mla_rope[l] = self.mla_nope[l].at[idx].set(0), self.mla_rope[l].at[idx].set(0)
-        if TAG_INDEXER_KV in tags:
-            for l in list(self.indexer_kv):
-                self.indexer_kv[l] = self.indexer_kv[l].at[idx].set(0)
-
-    def summary(self) -> Dict[str, Any]:
-        return {"num_blocks": dict(self.num_blocks), "mla_layers": sorted(self.mla_nope), "indexer_layers": sorted(self.indexer_kv)}
-
-
-class Glm53TopkBuffer:
-    def __init__(self, plan: Glm53TopkBufferPlan, *, device: Any = None) -> None:
-        jax, _, jnp = sbind.require_worker_jax()
-        self.plan = plan
-        arr = jnp.full(plan.shape(), -1, jnp.int32)
-        self.array = jax.device_put(arr, device) if device is not None else arr
-
-    def replace(self, arr: Any) -> None:
-        self.array = arr
+from .kv_pools import (
+    DsaBlockConfig,
+    Glm53DsaKernels,
+    Glm53KvPools,
+    Glm53TopkBuffer,
+    assert_distribution_abi,
+    assert_folded_weights_abi,
+    assert_indexer_k_rows_abi,
+    assert_indexer_q_abi,
+    assert_mla_kv_abi,
+    build_dp_migration_plan,
+    release_dp_pages,
+    resolve_dp_prefill_pages,
+    resolve_dsa_block_config,
+)

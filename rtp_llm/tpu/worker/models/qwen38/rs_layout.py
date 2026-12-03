@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import bisect
 import dataclasses
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from rtp_llm.tpu.worker.modules.base import ple as ple_mod
 from rtp_llm.tpu.worker.runtime import kv_pools, pd_wire, spmd_mesh
 from rtp_llm.tpu.worker.weights import spec_bind as sbind
 
+from . import pool_sharding
 from .batch_types import SegmentBatch, _np, ple_batch_token_ids
 from .config import Qwen38FlashNextConfig, SegmentExecError
 from .pools_store import sync_device_pools
@@ -25,6 +27,16 @@ _PAGE_KINDS = frozenset({"qsa_k", "qsa_v", "indexer"})
 def _pps_g(kv_max: int, pt: int) -> int:
     n = max(1, -(-kv_max // pt))
     return 2 if n <= 2 else (8 if n <= 8 else (32 if n <= 32 else 64))
+
+
+def _bucket_pps(pages_needed: int, pps_grain: int, kv_num_blocks: int) -> int:
+    need, grain = max(1, int(pages_needed)), max(1, int(pps_grain))
+    if need > 64 and grain >= 64:
+        cap, p2 = max(64, int(kv_num_blocks)), 128
+        while p2 < need and p2 < cap:
+            p2 *= 2
+        return min(p2, cap) if need <= int(kv_num_blocks) else p2
+    return -(-need // grain) * grain
 
 
 def copy_pool_arrays(
@@ -98,7 +110,7 @@ def runner_copy_blocks(runner: Any, source_blocks: List[int], target_blocks: Lis
         rs.disengage()
         alloc = rs._alloc
         fwd = alloc._pages.fwd() if alloc is not None else {}
-        m_src, m_dst = [fwd.get(s, s) for s in srcs], [fwd.get(t, t) for t in dsts]
+        m_src, m_dst = [fwd[s] if s in fwd else s for s in srcs], [fwd[t] if t in fwd else t for t in dsts]
     else:
         alloc, m_src, m_dst = None, list(srcs), list(dsts)
     store, pools = runner._store, runner.pools
@@ -174,24 +186,62 @@ def segment_rope_meta(xp: Any, meta: Any, b: int, q: int, pps: int) -> Tuple[Any
     return xp.broadcast_to(meta[o_pos : o_pos + bi * qi].reshape(bi, qi)[None, :, :], (3, bi, qi)), xp.zeros((3, bi), dtype=xp.int32)
 
 
+_WARMUP_LOCAL_PAGES = (2, 3, 5, 9)
+
+
+@dataclass(frozen=True)
+class BucketedPageGeometry:
+    raw_local_pages: int
+    bucketed_local_pages: int
+    p0: int
+    tail_pages: int
+
+
+class RsFormCheck(NamedTuple):
+    compatible: bool
+    reason: str
+
+
+def bucket_direct_local_pages(raw_pages: int, grain: int = 8) -> int:
+    """Round ``raw_pages`` onto the warmup ladder ``(2, 3, 5, 9, 17, 33, ...)``."""
+    raw = max(2, int(raw_pages))
+    for cand in _WARMUP_LOCAL_PAGES:
+        if raw <= cand:
+            return cand
+    step = max(16, max(1, int(grain)) * 2)
+    while True:
+        cand = 1 + step
+        if raw <= cand:
+            return cand
+        step *= 2
+
+
 class _RsLayout:
     def __init__(
         self, n: int, bucket: int, p0: int, tail_pages: int, kv_num_blocks: int, slot_map: Dict[int, Tuple[int, int]], *,
         rank_pages: Optional[Sequence[Sequence[int]]] = None, prefix_pages: Optional[Sequence[int]] = None, page_tokens: Optional[int] = None,
+        local_pages: Optional[int] = None,
     ) -> None:
         self.n, self.bucket, self.p0, self.tail_pages, self.kv_num_blocks = int(n), int(bucket), int(p0), int(tail_pages), int(kv_num_blocks)
-        self.local_bucket, self.local_pages, self.local_slots, self.local_scratch = self.bucket // self.n, self.tail_pages + self.p0 + 1, self.bucket // self.n + 1, self.tail_pages + self.p0
+        raw_local_pages = self.tail_pages + self.p0 + 1
+        eff_local_pages = raw_local_pages if local_pages is None else max(raw_local_pages, int(local_pages))
+        self.local_bucket, self.local_pages, self.local_slots, self.local_scratch = self.bucket // self.n, eff_local_pages, self.bucket // self.n + 1, eff_local_pages - 1
         self.slot_map, self.page_tokens, self._is_direct = dict(slot_map), (None if page_tokens is None else int(page_tokens)), (rank_pages is not None)
         self.rank_pages = tuple(tuple(int(p) for p in rp) for rp in rank_pages) if rank_pages is not None else tuple(tuple(range(self.tail_lo(r), self.tail_hi(r))) for r in range(self.n))
         self.prefix_pages = tuple(int(p) for p in (prefix_pages or ())) if rank_pages is not None else tuple(range(self.p0))
         self._rank_luts = tuple({p: i for i, p in enumerate(rp)} for rp in self.rank_pages)
         self._prefix_lut = {p: self.tail_pages + i for i, p in enumerate(self.prefix_pages)}
+        self.page_geometry = BucketedPageGeometry(raw_local_pages=raw_local_pages, bucketed_local_pages=eff_local_pages, p0=self.p0, tail_pages=self.tail_pages)
 
     def tail_lo(self, r: int) -> int:
         return self.p0 + int(r) * self.tail_pages
 
     def tail_hi(self, r: int) -> int:
         return min(self.tail_lo(r) + self.tail_pages, self.kv_num_blocks)
+
+    @property
+    def blocks(self) -> frozenset[int]:
+        return frozenset(p for rp in self.rank_pages for p in rp) | frozenset(self.prefix_pages)
 
     def translate_row(self, r: int, raw_table: Sequence[int], pps: int, pad_page: int, *, active_pages: Optional[int] = None) -> Any:
         np = _np()
@@ -210,41 +260,123 @@ class _RsLayout:
         }
 
 
-def _build_direct_layout(
+def build_direct_layout_bucketed(
     n: int, bucket: int, kv_num_blocks: int, page_tokens: int,
     seq_pages: Sequence[Sequence[int]], slots: Sequence[int], write_pages: Optional[Sequence[Set[int]]] = None,
+    *, prev_layout: Optional[_RsLayout] = None, grain: int = 8, min_local_pages: int = 0,
 ) -> Optional[_RsLayout]:
-    b_loc, pranks = bucket // n, {}
-    for s, ps in enumerate(seq_pages):
-        for p in ps:
-            pranks.setdefault(p, set()).add(s // b_loc)
-    shared = {p for p, rs_s in pranks.items() if len(rs_s) > 1}
-    if write_pages is not None and any(ws & shared for ws in write_pages):
+    if int(n) < 1 or int(bucket) < 1 or int(bucket) % int(n) != 0:
         return None
-    rlists: List[List[int]] = [[] for _ in range(n)]
-    rseen: List[Set[int]] = [set() for _ in range(n)]
+    n_i, b_loc = int(n), int(bucket) // int(n)
     smap: Dict[int, Tuple[int, int]] = {}
+    used_lanes: List[Set[int]] = [set() for _ in range(n_i)]
+    rank_counts: List[int] = [0] * n_i
+    seen_slots: Set[int] = set()
+    for sl_raw in slots:
+        sl = int(sl_raw)
+        if sl in seen_slots:
+            return None
+        seen_slots.add(sl)
+    if prev_layout is not None:
+        for sl_raw in slots:
+            sl = int(sl_raw)
+            prev_pos = prev_layout.slot_map[sl] if sl in prev_layout.slot_map else None
+            if prev_pos is not None:
+                pr, pj = int(prev_pos[0]), int(prev_pos[1])
+                if 0 <= pr < n_i and 1 <= pj <= b_loc and pj not in used_lanes[pr] and rank_counts[pr] < b_loc:
+                    smap[sl] = (pr, pj)
+                    used_lanes[pr].add(pj)
+                    rank_counts[pr] += 1
     for s, sl_raw in enumerate(slots):
         sl = int(sl_raw)
         if sl in smap:
+            continue
+        pref_r = s // b_loc
+        r = pref_r if (0 <= pref_r < n_i and rank_counts[pref_r] < b_loc) else min(range(n_i), key=lambda rx: rank_counts[rx])
+        if rank_counts[r] >= b_loc:
             return None
-        r = s // b_loc
-        smap[sl] = (r, s % b_loc + 1)
+        pj = next((j for j in range(1, b_loc + 1) if j not in used_lanes[r]), b_loc + 1)
+        if pj > b_loc:
+            return None
+        smap[sl] = (r, pj)
+        used_lanes[r].add(pj)
+        rank_counts[r] += 1
+    pranks: Dict[int, Set[int]] = {}
+    for s, ps in enumerate(seq_pages):
+        r = smap[int(slots[s])][0]
+        for p in ps:
+            pranks.setdefault(int(p), set()).add(r)
+    shared = {p for p, rs_s in pranks.items() if len(rs_s) > 1}
+    if write_pages is not None and any(ws & shared for ws in write_pages):
+        return None
+    rlists: List[List[int]] = [[] for _ in range(n_i)]
+    rseen: List[Set[int]] = [set() for _ in range(n_i)]
+    for s, sl_raw in enumerate(slots):
+        r = smap[int(sl_raw)][0]
         for p in seq_pages[s]:
-            if p not in shared and p not in rseen[r]:
-                rseen[r].add(p)
-                rlists[r].append(p)
+            pi = int(p)
+            if pi not in shared and pi not in rseen[r]:
+                rseen[r].add(pi)
+                rlists[r].append(pi)
     tp = max((len(rp) for rp in rlists), default=0)
     if tp < 1 and write_pages is not None:
         return None
-    return _RsLayout(n, bucket, len(shared), max(1, tp), int(kv_num_blocks), smap, rank_pages=rlists, prefix_pages=tuple(sorted(shared)), page_tokens=page_tokens)
+    tail_pages, p0 = max(1, tp), len(shared)
+    bucketed_local = bucket_direct_local_pages(max(tail_pages + p0 + 1, int(min_local_pages)), grain=grain)
+    return _RsLayout(
+        n_i, bucket, p0, tail_pages, int(kv_num_blocks), smap,
+        rank_pages=rlists, prefix_pages=tuple(sorted(shared)), page_tokens=page_tokens,
+        local_pages=bucketed_local,
+    )
+
+
+def _build_direct_layout(
+    n: int, bucket: int, kv_num_blocks: int, page_tokens: int,
+    seq_pages: Sequence[Sequence[int]], slots: Sequence[int], write_pages: Optional[Sequence[Set[int]]] = None,
+    *, prev_layout: Optional[_RsLayout] = None, grain: int = 8, min_local_pages: int = 0,
+) -> Optional[_RsLayout]:
+    return build_direct_layout_bucketed(
+        n, bucket, kv_num_blocks, page_tokens, seq_pages, slots, write_pages,
+        prev_layout=prev_layout, grain=grain, min_local_pages=min_local_pages,
+    )
+
+
+def rs_form_compatible(
+    layout: Optional[_RsLayout],
+    slots: Sequence[int],
+    bucket: int,
+    n: int,
+    required_local_pages: int,
+) -> RsFormCheck:
+    if layout is None:
+        return RsFormCheck(False, "no_layout")
+    if int(n) < 1 or layout.n != int(n) or int(bucket) < 1 or int(bucket) > layout.bucket or layout.bucket % int(n) != 0:
+        return RsFormCheck(False, "bucket_mismatch")
+    b_loc = layout.local_bucket
+    seen_s: Set[int] = set()
+    rank_cnt = [0] * layout.n
+    for sl_raw in slots:
+        sl = int(sl_raw)
+        if sl in seen_s or sl not in layout.slot_map:
+            return RsFormCheck(False, "missing_slot")
+        seen_s.add(sl)
+        r_s, j_s = layout.slot_map[sl]
+        if not (0 <= r_s < layout.n) or not (1 <= j_s <= b_loc):
+            return RsFormCheck(False, "bucket_mismatch")
+        rank_cnt[r_s] += 1
+        if rank_cnt[r_s] > b_loc:
+            return RsFormCheck(False, "bucket_mismatch")
+    if int(required_local_pages) > layout.local_pages:
+        return RsFormCheck(False, "pages_overflow")
+    return RsFormCheck(True, "ok")
 
 
 def _rs_form_ok(
     cfg: Qwen38FlashNextConfig, batch: Any, q_all: Sequence[int], *, n: int, slots: Sequence[int], kv_num_blocks: int,
     page_tokens: int, layout: Optional[_RsLayout] = None, buckets: Sequence[int] = _BUCKETS, pps_grain: int = 64,
     live_map: Optional[Dict[int, Tuple[int, int]]] = None, fresh_slots: Any = None, released_slots: Any = None,
-    skip_tail: bool = False, direct_pages: bool = False,
+    skip_tail: bool = False, direct_pages: bool = False, prev_layout: Optional[_RsLayout] = None, page_bucket_grain: int = 8,
+    min_local_pages: int = 0,
 ) -> Optional[Tuple[int, int, int, _RsLayout]]:
     num_seqs, n_i = len(batch.seq_lens), int(n)
     if n_i < 1 or num_seqs < 1 or len(slots) < num_seqs or len({int(q) for q in q_all}) != 1:
@@ -253,7 +385,7 @@ def _rs_form_ok(
     if q < 1 or bucket is None or bucket % n_i != 0 or bucket * q > _MAX_TOKS or (q > _MODE_SPLIT and batch.mode != "prefill"):
         return None
     pt, c, pad_page = int(page_tokens), int(cfg.indexer_compress_ratio), int(kv_num_blocks) - 1
-    pps = -(-(-(-max(int(p) + q for p in batch.seq_lens) // pt)) // int(pps_grain)) * int(pps_grain)
+    pps = _bucket_pps(max(1, -(-max(int(p) + q for p in batch.seq_lens) // pt)), pps_grain, kv_num_blocks)
     pb, seen_p = pt // c, {}
     if pps > int(kv_num_blocks) or q * int(cfg.indexer_n_heads) * (pps * pb) > _MAX_SCORE:
         return None
@@ -275,17 +407,27 @@ def _rs_form_ok(
             return None
         write_pages = [{int(raw_rs[s][bi]) for bi in range(int(batch.seq_lens[s]) // pt, min((int(batch.seq_lens[s]) + int(q_all[s]) - 1) // pt + 1, len(raw_rs[s]))) if int(raw_rs[s][bi]) != pad_page} for s in range(num_seqs)]
         if layout is not None:
-            bad = (
-                not layout._is_direct or bucket != layout.bucket or len({int(slots[s]) for s in range(num_seqs)}) != num_seqs
-                or any(
-                    layout.slot_map.get(int(slots[s])) != (s // b_loc, s % b_loc + 1)
-                    or any(p not in layout._rank_luts[s // b_loc] and p not in layout._prefix_lut for p in seq_pages[s])
-                    or any(wp not in layout._rank_luts[s // b_loc] for wp in write_pages[s])
-                    for s in range(num_seqs)
-                )
+            if not layout._is_direct or any(int(slots[s]) not in layout.slot_map for s in range(num_seqs)):
+                return None
+            rp_need: List[Set[int]] = [set() for _ in range(n_i)]
+            for s in range(num_seqs):
+                r_s = layout.slot_map[int(slots[s])][0]
+                for p in seq_pages[s]:
+                    if p not in layout._prefix_lut:
+                        rp_need[r_s].add(p)
+            req_lp = max((len(rp) for rp in rp_need), default=0) + layout.p0 + 1
+            if not rs_form_compatible(layout, slots[:num_seqs], bucket, n_i, req_lp).compatible:
+                return None
+            bad_pages = any(
+                any(p not in layout._rank_luts[layout.slot_map[int(slots[s])][0]] and p not in layout._prefix_lut for p in seq_pages[s])
+                or any(wp not in layout._rank_luts[layout.slot_map[int(slots[s])][0]] for wp in write_pages[s])
+                for s in range(num_seqs)
             )
-            return None if bad else (bucket, q, pps, layout)
-        dlay = _build_direct_layout(n_i, bucket, kv_num_blocks, pt, seq_pages, slots[:num_seqs], write_pages)
+            return None if bad_pages else (layout.bucket, q, pps, layout)
+        dlay = build_direct_layout_bucketed(
+            n_i, bucket, kv_num_blocks, pt, seq_pages, slots[:num_seqs], write_pages,
+            prev_layout=prev_layout, grain=page_bucket_grain, min_local_pages=min_local_pages,
+        )
         return None if dlay is None else (bucket, q, pps, dlay)
     p0 = 0
     if num_seqs > 1:
@@ -307,13 +449,13 @@ def _rs_form_ok(
         if (not skip_tail) and any(int(p) != pad_page and int(p) >= p0 and not (lo_r <= int(p) < hi_r) for p in batch.block_tables[s][:pps]):
             return None
         if live_map is None:
-            if (layout is not None and layout.slot_map.get(sl) != (r, s % b_loc + 1)) or sl in smap:
+            if (layout is not None and (layout.slot_map[sl] if sl in layout.slot_map else None) != (r, s % b_loc + 1)) or sl in smap:
                 return None
             smap[sl] = (r, s % b_loc + 1)
             continue
         if sl in props:
             return None
-        bd = live_map.get(sl)
+        bd = live_map[sl] if sl in live_map else None
         if bd is not None and sl not in fresh:
             if bd[0] != r or not 1 <= bd[1] <= b_lim:
                 return None
@@ -337,14 +479,23 @@ def _pack_rs_meta(
 ) -> Any:
     np = _np()
     n, b_loc, num_seqs, pt, batch_rope = layout.n, layout.local_bucket, len(batch.seq_lens), layout.page_tokens, batch.rope_positions
+    by_rank: List[List[int]] = [[] for _ in range(n)]
+    if num_seqs > 0 and len(slots) >= num_seqs and all(int(slots[s]) in layout.slot_map for s in range(num_seqs)):
+        for s in range(num_seqs):
+            by_rank[layout.slot_map[int(slots[s])][0]].append(s)
+        if any(len(rr) > b_loc for rr in by_rank):
+            by_rank = [[s for s in range(r * b_loc, min((r + 1) * b_loc, num_seqs))] for r in range(n)]
+    else:
+        for r in range(n):
+            by_rank[r] = list(range(r * b_loc, min((r + 1) * b_loc, num_seqs)))
     rows, per_seq_rope = [], []
     for r in range(n):
-        lo, hi = r * b_loc, min((r + 1) * b_loc, num_seqs)
-        if lo >= hi:
+        seq_idxs = by_rank[r]
+        if not seq_idxs:
             rows.append(_empty_meta(b_loc, q, pps, layout.local_scratch))
         else:
             rope_cols, open_cols, toks, pos_l = np.zeros((3, b_loc, q), np.int32), np.zeros((3, b_loc), np.int32), [], []
-            for lane, s in enumerate(range(lo, hi)):
+            for lane, s in enumerate(seq_idxs):
                 s_lo, s_hi = int(batch.cu_q[s]), int(batch.cu_q[s + 1])
                 toks.extend(int(t) for t in batch.token_ids[s_lo:s_hi])
                 pos_l.extend(int(p) for p in batch.positions[s_lo:s_hi])
@@ -358,9 +509,9 @@ def _pack_rs_meta(
                     rp_s, ob_s = np.broadcast_to(np.asarray(batch.positions[s_lo:s_hi], dtype=np.int32)[None, :], (3, q)).copy(), np.zeros((3,), dtype=np.int32)
                 rope_cols[:, lane, :], open_cols[:, lane] = rp_s, ob_s
             rows.append(_pack_meta(
-                b_loc, q, pps, toks, pos_l, [int(batch.seq_lens[s]) for s in range(lo, hi)],
-                [layout.translate_row(r, batch.block_tables[s], pps, pad_page, active_pages=(None if pt is None else max(1, -(-(int(batch.seq_lens[s]) + q) // pt)))) for s in range(lo, hi)],
-                [layout.slot_map[int(slots[s])][1] for s in range(lo, hi)], hi - lo, layout.local_scratch,
+                b_loc, q, pps, toks, pos_l, [int(batch.seq_lens[s]) for s in seq_idxs],
+                [layout.translate_row(r, batch.block_tables[s], pps, pad_page, active_pages=(None if pt is None else max(1, -(-(int(batch.seq_lens[s]) + q) // pt)))) for s in seq_idxs],
+                [layout.slot_map[int(slots[s])][1] for s in seq_idxs], len(seq_idxs), layout.local_scratch,
                 rope_positions=rope_cols.reshape(3, b_loc * q), open_blk_pos0=open_cols,
             ))
     if advance_store and store is not None:
@@ -369,17 +520,41 @@ def _pack_rs_meta(
     return np.stack(rows, axis=0)
 
 
-def _pack_ple(cfg: Qwen38FlashNextConfig, layers: Sequence[Any], ple_prefix: Any, batch: Any, slots: Sequence[int], bucket: int, q: int, n: int, *, on_device: bool) -> Any:
+def _pack_ple(
+    cfg: Qwen38FlashNextConfig, layers: Sequence[Any], ple_prefix: Any, batch: Any, slots: Sequence[int],
+    bucket: int, q: int, n: int, *, on_device: bool, layout: Optional[_RsLayout] = None,
+) -> Any:
     np = _np()
     ple_lyrs, dt, b_loc, rows = tuple(sorted(int(l) for l in cfg.ple_layers)), (np.int32 if on_device else np.float32), bucket // n, []
     if not ple_lyrs:
         return np.zeros((n, 1), dt)
+    num_seqs = len(batch.seq_lens)
+    rank_of_seq: Optional[List[Tuple[int, int]]] = None
+    if layout is not None and num_seqs > 0 and len(slots) >= num_seqs and all(int(slots[s]) in layout.slot_map for s in range(num_seqs)):
+        rcnt = [0] * n
+        cand: List[Tuple[int, int]] = []
+        ok_map = True
+        for s in range(num_seqs):
+            r_s = layout.slot_map[int(slots[s])][0]
+            if not (0 <= r_s < n) or rcnt[r_s] >= b_loc:
+                ok_map = False
+                break
+            cand.append((r_s, rcnt[r_s]))
+            rcnt[r_s] += 1
+        if ok_map and cand != [(s // b_loc, s % b_loc) for s in range(num_seqs)]:
+            rank_of_seq = cand
     ple_toks = ple_batch_token_ids(batch, cfg.eos_token_id)
     for lyr in ple_lyrs:
         if (lkp := layers[lyr].ple_lookup) is None:
             raise RuntimeError(f"PLE layer {lyr} missing lookup")
         arr = (ple_mod.batch_ple_hash_ids if on_device else ple_mod.batch_ple_lookup)(lkp, ple_toks, batch.cu_q, batch.seq_lens, slots, ple_prefix)
-        if (pad := bucket * q - int(arr.shape[0])) > 0:
+        if rank_of_seq is not None:
+            mat = np.full((bucket * q, int(arr.shape[1])), -1, np.int32) if on_device else np.zeros((bucket * q, int(arr.shape[1])), np.float32)
+            for s, (r_s, lane_s) in enumerate(rank_of_seq):
+                dst_lo = (r_s * b_loc + lane_s) * q
+                mat[dst_lo : dst_lo + q] = arr[s * q : (s + 1) * q]
+            arr = mat
+        elif (pad := bucket * q - int(arr.shape[0])) > 0:
             arr = np.concatenate([arr, np.full((pad, int(arr.shape[1])), -1, np.int32) if on_device else np.zeros((pad, int(arr.shape[1])), np.float32)], axis=0)
         rows.append(np.asarray(arr, dt).reshape(n, b_loc * q, -1))
     return np.ascontiguousarray(np.stack(rows, axis=1), dtype=dt)
@@ -389,7 +564,7 @@ def _slot_rows_of(slot_map: Mapping[int, Tuple[int, int]], n: int, local_slots: 
     out = []
     for r in range(int(n)):
         inv = {j: g for g, (rr, j) in slot_map.items() if rr == r}
-        out.append([inv.get(j, -1) for j in range(1, (max(inv, default=0) if local_slots is None else int(local_slots) - 1) + 1)])
+        out.append([inv[j] if j in inv else -1 for j in range(1, (max(inv, default=0) if local_slots is None else int(local_slots) - 1) + 1)])
     return out
 
 
@@ -404,23 +579,67 @@ def _gather_rows(xp: Any, pool: Any, indices: Sequence[int]) -> Any:
     return xp.concatenate([pool[int(p) : int(p) + 1] for p in indices], axis=0)
 
 
+def _gather_row_indices(layout: _RsLayout) -> List[List[int]]:
+    out: List[List[int]] = []
+    pad_tail = max(0, layout.local_pages - layout.tail_pages - layout.p0)
+    pfx = list(layout.prefix_pages)
+    for r in range(layout.n):
+        rp = list(layout.rank_pages[r])
+        row = rp + [-1] * max(0, layout.tail_pages - len(rp)) + pfx + [-1] * pad_tail
+        out.append(row[: layout.local_pages])
+    return out
+
+
+def _unstack_row_indices(layout: _RsLayout) -> List[List[int]]:
+    out: List[List[int]] = []
+    for r in range(layout.n):
+        rp = list(layout.rank_pages[r])
+        row = rp + [-1] * max(0, layout.local_pages - len(rp))
+        out.append(row[: layout.local_pages])
+    return out
+
+
+def _padded_slot_rows(slot_rows: Sequence[Sequence[int]], local_slots: int) -> List[List[int]]:
+    out: List[List[int]] = []
+    for r_rows in slot_rows:
+        row = [-1] + [int(g) for g in r_rows]
+        if len(row) < local_slots:
+            row.extend([-1] * (local_slots - len(row)))
+        out.append(row[:local_slots])
+    return out
+
+
 def _build_stacked_pools(
     pool_of: Callable[[str, int], Any], order: Dict[Tuple[str, int], int], layout: _RsLayout,
     slot_rows: Sequence[Sequence[int]], *, xp: Any, shard_put: Callable[[Any], Any], native: bool = False, jax_mod: Any = None,
+    mesh: Any = None, shard_b: Any = None, store_by_kind: Optional[Mapping[str, Mapping[int, Any]]] = None,
 ) -> Dict[Tuple[str, int], Any]:
+    if native and jax_mod is not None and mesh is not None and shard_b is not None:
+        if store_by_kind is None:
+            built_store: Dict[str, Dict[int, Any]] = {}
+            for kind, layer in order:
+                built_store.setdefault(kind, {})[int(layer)] = pool_of(kind, layer)
+            store_map: Mapping[str, Mapping[int, Any]] = built_store
+        else:
+            store_map = store_by_kind
+        return pool_sharding.build_resident_sharded_pools(
+            jax_mod, mesh, shard_b, store_map, list(order),
+            _gather_row_indices(layout), _padded_slot_rows(slot_rows, layout.local_slots), layout.kv_num_blocks - 1,
+        )
     np = _np()
     t, stacked = layout.tail_pages, {}
+    extra_z = max(0, layout.local_pages - t - layout.p0 - 1)
     for kind, layer in order:
         raw_pool = pool_of(kind, layer)
         src, mod = (raw_pool, xp) if native else (spmd_mesh.to_host_np(jax_mod, raw_pool), np)
         rest = tuple(int(d) for d in src.shape[1:])
         if kind in _PAGE_KINDS:
-            pfx, z1, parts = _gather_rows(mod, src, layout.prefix_pages), mod.zeros((1,) + rest, dtype=src.dtype), []
+            pfx, z_tail, parts = _gather_rows(mod, src, layout.prefix_pages), mod.zeros((extra_z + 1,) + rest, dtype=src.dtype), []
             for r in range(layout.n):
                 tr = _gather_rows(mod, src, layout.rank_pages[r])
                 if int(tr.shape[0]) < t:
                     tr = mod.concatenate([tr, mod.zeros((t - int(tr.shape[0]),) + rest, dtype=src.dtype)], 0)
-                parts.append(mod.concatenate([tr, pfx, z1], 0))
+                parts.append(mod.concatenate([tr, pfx, z_tail], 0))
         else:
             z0 = mod.zeros(rest, dtype=src.dtype)
             parts = [mod.stack([z0] + [z0 if g < 0 else src[g] for g in slot_rows[r]] + [z0] * (layout.local_slots - 1 - len(slot_rows[r])), 0) for r in range(layout.n)]
@@ -431,11 +650,18 @@ def _build_stacked_pools(
 def _unstack_pool_to_table(
     table: Dict[int, Any], layer: int, kind: str, stacked: Any, layout: _RsLayout,
     slot_rows: Sequence[Sequence[int]], *, put: Any, device: Any, jax_mod: Any = None,
+    mesh: Any = None, native: bool = False,
 ) -> None:
-    np = _np()
     res_jax = jax_mod
     if res_jax is None and put is not None:
         import jax as res_jax
+    if native and res_jax is not None and mesh is not None:
+        pool_sharding.unstack_pool_to_store_on_device(
+            res_jax, mesh, {(kind, int(layer)): stacked}, {kind: table},
+            _unstack_row_indices(layout), _padded_slot_rows(slot_rows, layout.local_slots), layout.kv_num_blocks - 1,
+        )
+        return
+    np = _np()
     arr, cur = (stacked if type(stacked) is np.ndarray else spmd_mesh.to_host_np(res_jax, stacked)), table[layer]
     if kind in _PAGE_KINDS:
         pairs = [(np.asarray(layout.rank_pages[r], np.int32), arr[r, : len(layout.rank_pages[r])]) for r in range(layout.n) if layout.rank_pages[r]]
@@ -475,7 +701,7 @@ def _active_prefix(pages: Sequence[int], kv_len: int, pt: Optional[int], scr: Op
 
 
 def _match_prefix(mp: Tuple[int, ...], prev_pages: Tuple[int, ...], par: Mapping[int, int]) -> bool:
-    return len(mp) >= len(prev_pages) and all(pn == po or par.get(pn) == po for pn, po in zip(mp, prev_pages))
+    return len(mp) >= len(prev_pages) and all(pn == po or (pn in par and par[pn] == po) for pn, po in zip(mp, prev_pages))
 
 
 class _SlotBookExhausted(SegmentExecError):
@@ -497,7 +723,7 @@ class _SlotBook:
         for s in range(len(batch.seq_lens)):
             prev, q = int(batch.seq_lens[s]), int(batch.cu_q[s + 1]) - int(batch.cu_q[s])
             pgs, mp = _active_prefix(batch.block_tables[s], prev + q, self._pt, self._scr), _active_prefix(batch.block_tables[s], prev, self._pt, self._scr)
-            g = next((c for c in by_kv.get(prev, ()) if c not in nl and _match_prefix(mp, self._live[c][1], par)), None)
+            g = next((c for c in (by_kv[prev] if prev in by_kv else ()) if c not in nl and _match_prefix(mp, self._live[c][1], par)), None)
             if g is None and verify_rollback:
                 g = next((cand for cand, (pkv, pq, ppg) in verify_rollback.items() if cand not in nl and cand in self._live and pkv <= prev < pkv + pq and _match_prefix(mp, ppg, par)), None)
             if g is None:
@@ -516,7 +742,7 @@ class _SlotBook:
         self._live[int(slot)] = (int(kv_len), _active_prefix(bt, int(kv_len), self._pt, self._scr))
 
     def release_imported(self, slot: int, bt: Sequence[int], kv_len: int) -> bool:
-        if self._live.get(int(slot)) != (int(kv_len), _active_prefix(bt, int(kv_len), self._pt, self._scr)):
+        if (self._live[int(slot)] if int(slot) in self._live else None) != (int(kv_len), _active_prefix(bt, int(kv_len), self._pt, self._scr)):
             return False
         return self._live.pop(int(slot), None) is not None
 
@@ -562,7 +788,7 @@ class _PageBook:
                 p = int(p_raw)
                 if p == self._scr or p < p0:
                     out_r.append(p)
-                elif (w := self._fwd.get(p)) is not None:
+                elif (w := (self._fwd[p] if p in self._fwd else None)) is not None:
                     out_r.append(w)
                 elif b_loc is not None and (w2 := self._claim(s // b_loc, p)) is not None:
                     out_r.append(self._fwd.setdefault(p, w2))
@@ -622,7 +848,7 @@ class RsAlloc:
                 self._verify_windows[int(sl)] = (pre_kv, qi, _active_prefix(batch.block_tables[s], pre_kv, self._pt, self._kv - 1))
             return
         for sl in slots:
-            if (ent := self._step_pre_verify.get(int(sl))) is not None:
+            if (ent := (self._step_pre_verify[int(sl)] if int(sl) in self._step_pre_verify else None)) is not None:
                 self._verify_windows[int(sl)] = (int(ent[0]), qi, ent[1])
 
     def _maybe_rebuild(self, batch: Any, slots: Sequence[int]) -> None:
@@ -637,7 +863,7 @@ class RsAlloc:
         geo = probe[3]
         refs = [(int(p), s // b_loc) for s, row in enumerate(batch.block_tables) for p in row[: probe[2]] if int(p) != self._kv - 1 and int(p) >= geo.p0]
         old_f, new_f = self._pages.rebuild(geo.p0, geo.tail_pages, refs)
-        if mv := [(old_f.get(e, e), w) for e, w in new_f.items() if old_f.get(e, e) != w]:
+        if mv := [(old_f[e] if e in old_f else e, w) for e, w in new_f.items() if (old_f[e] if e in old_f else e) != w]:
             _migrate_store_pages(self._cfg, self._store, [a for a, _ in mv], [b for _, b in mv], is_np=False)
 
     def prepare_batch(
@@ -695,8 +921,10 @@ class RsAlloc:
 
 
 __all__ = [
-    "RsAlloc", "_BUCKETS", "_MAX_SCORE", "_MAX_TOKS", "_MODE_SPLIT", "_PAGE_KINDS", "_RS_AXIS",
-    "_RsLayout", "_build_direct_layout", "_build_stacked_pools", "_empty_meta", "_meta_layout",
-    "_pack_meta", "_pack_ple", "_pack_rs_meta", "_pps_g", "_rs_form_ok", "_slot_rows_of",
-    "_smalls", "_unstack_pool_to_table", "copy_pool_arrays", "runner_copy_blocks", "segment_rope_meta",
+    "BucketedPageGeometry", "RsAlloc", "RsFormCheck", "_BUCKETS", "_MAX_SCORE", "_MAX_TOKS", "_MODE_SPLIT",
+    "_PAGE_KINDS", "_RS_AXIS", "_RsLayout", "_build_direct_layout", "_build_stacked_pools", "_empty_meta",
+    "_gather_row_indices", "_meta_layout", "_pack_meta", "_pack_ple", "_pack_rs_meta", "_padded_slot_rows",
+    "_pps_g", "_rs_form_ok", "_slot_rows_of", "_smalls", "_unstack_pool_to_table", "_unstack_row_indices",
+    "bucket_direct_local_pages", "build_direct_layout_bucketed", "copy_pool_arrays", "rs_form_compatible",
+    "runner_copy_blocks", "segment_rope_meta",
 ]

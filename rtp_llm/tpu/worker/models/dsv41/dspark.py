@@ -2,7 +2,7 @@
 """DeepSeek V4.1 DSpARK speculative draft runtime (unified 1-device and multi-DP SPMD)."""
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from rtp_llm.tpu.worker.modules.attention import mla_dsa
 from rtp_llm.tpu.worker.modules.base import norms as base_norms, rope, sampling
@@ -11,6 +11,8 @@ from rtp_llm.tpu.worker.modules.moe import ep_moe, router
 from rtp_llm.tpu.worker.modules.speculative.dspark import (
     DsparkConfig,
     DsparkDraftPoolSpec,
+    DsparkMhcLayerWeights,
+    DsparkMhcWeights,
     dspark_phase_geometry,
     random_dspark_weights_jax,
     validate_dspark_pool_writes,
@@ -18,8 +20,24 @@ from rtp_llm.tpu.worker.modules.speculative.dspark import (
 from rtp_llm.tpu.worker.runtime import aot_compile as aot, layer_compile as lcomp, spmd_mesh as sp
 from rtp_llm.tpu.worker.weights import spec_bind as sbind
 
+from .config import (
+    Dsv41AttnWeights,
+    Dsv41FfnWeights,
+    Dsv41HcWeights,
+    Dsv41LayerWeights,
+    Dsv41NormsWeights,
+    Dsv41SharedExpertsWeights,
+)
 from .spmd_plan import Dsv41SpmdPlan, _layer_spec_tree, _place_by_spec
 from .trunk import _dp_pack_slots, resolve_tp20_jit_config
+
+
+class Dsv41DsparkSpmdWeights(NamedTuple):
+    main_proj: Any
+    main_norm: Any
+    final_norm: Any
+    embed: Any
+    layers: Tuple[Dsv41LayerWeights, ...]
 
 
 def _encode_swa_u8(kv_f32: Any) -> Any:
@@ -76,56 +94,86 @@ def _dspark_noncausal_swa(q: Any, new_kv: Any, pool: Any, kv_before: Any, bt: An
     return (jnp.einsum("thw,twd->thd", pw, keys, preferred_element_type=jnp.float32) / denom[:, :, None]).astype(jnp.bfloat16), pool
 
 
-def _dspark_layer_step(res: Any, prev_m: Any, lw: Mapping[str, Any], pool_l: Any, kv_b: Any, bt: Any, cu_q: Any, cos: Any, sin: Any, *, c: DsparkConfig, ps: int, q_max: int, comb_gated: bool, tp_ax: Optional[str] = None, tp_size: int = 1, ep_ax: Any = None, ep_size: int = 1) -> Tuple[Any, Any, Any]:
+def _dspark_layer_step(res: Any, prev_m: Any, lw: Dsv41LayerWeights, pool_l: Any, kv_b: Any, bt: Any, cu_q: Any, cos: Any, sin: Any, *, c: DsparkConfig, ps: int, q_max: int, comb_gated: bool, tp_ax: Optional[str] = None, tp_size: int = 1, ep_ax: Any = None, ep_size: int = 1) -> Tuple[Any, Any, Any]:
     _, _, jnp = sbind.require_worker_jax()
     tot, eps, rd, hd, loc_qh = int(res.shape[0]), float(c.rms_norm_eps), int(c.qk_rope_head_dim), int(c.head_dim), int(c.num_heads) // max(1, int(tp_size))
-    y, post, comb, prev_m = mhc_pre(res, lw["hc"]["attn_fn"], lw["hc"]["attn_scale"], lw["hc"]["attn_base"], prev_m, hc_mult=int(c.hc_mult), hc_sinkhorn_iters=int(c.hc_sinkhorn_iters), hc_eps=float(c.hc_eps), rms_eps=eps, comb_gated=comb_gated)
-    h, a = _dspark_norm(y, lw["norms"]["attn_norm"], eps), lw["attn"]
-    q_a = _dspark_norm(base_norms.pin_bf16(h @ jnp.asarray(a["wq_a"], jnp.float32).T, True), a["q_norm"], eps)
-    q_r = rope.apply_tail_rope(base_norms.pin_bf16(q_a @ jnp.asarray(a["wq_b"], jnp.float32).T, True).reshape(tot, loc_qh, hd), cos, sin, rd)
-    kv_r = rope.apply_tail_rope(_dspark_norm(base_norms.pin_bf16(h @ jnp.asarray(a["wkv"], jnp.float32).T, True), a["kv_norm"], eps), cos, sin, rd)
-    a_out, pl = _dspark_noncausal_swa(q_r, kv_r, pool_l, kv_b, bt, cu_q, jnp.asarray(a["sink"], jnp.float32), sm_scale=c.sm_scale, win=int(c.sliding_window), ps=ps, head_dim=hd, q_max=q_max)
+    y, post, comb, prev_m = mhc_pre(res, lw.hc.attn_fn, lw.hc.attn_scale, lw.hc.attn_base, prev_m, hc_mult=int(c.hc_mult), hc_sinkhorn_iters=int(c.hc_sinkhorn_iters), hc_eps=float(c.hc_eps), rms_eps=eps, comb_gated=comb_gated)
+    h, a = _dspark_norm(y, lw.norms.attn_norm, eps), lw.attn
+    q_a = _dspark_norm(base_norms.pin_bf16(h @ jnp.asarray(a.wq_a, jnp.float32).T, True), a.q_norm, eps)
+    q_r = rope.apply_tail_rope(base_norms.pin_bf16(q_a @ jnp.asarray(a.wq_b, jnp.float32).T, True).reshape(tot, loc_qh, hd), cos, sin, rd)
+    kv_r = rope.apply_tail_rope(_dspark_norm(base_norms.pin_bf16(h @ jnp.asarray(a.wkv, jnp.float32).T, True), a.kv_norm, eps), cos, sin, rd)
+    a_out, pl = _dspark_noncausal_swa(q_r, kv_r, pool_l, kv_b, bt, cu_q, jnp.asarray(a.sink, jnp.float32), sm_scale=c.sm_scale, win=int(c.sliding_window), ps=ps, head_dim=hd, q_max=q_max)
     res = mhc_post(base_norms.pin_bf16(mla_dsa.grouped_o_proj(a_out, a, cos, sin, rope_dim=rd, o_groups=int(c.o_groups), o_lora_rank=int(c.o_lora_rank), tp_axis=tp_ax, tp_size=tp_size), True), res, post, comb)
-    y2, post2, comb2, prev_m = mhc_pre(res, lw["hc"]["ffn_fn"], lw["hc"]["ffn_scale"], lw["hc"]["ffn_base"], prev_m, hc_mult=int(c.hc_mult), hc_sinkhorn_iters=int(c.hc_sinkhorn_iters), hc_eps=float(c.hc_eps), rms_eps=eps, comb_gated=comb_gated)
-    h2, ffn = _dspark_norm(y2, lw["norms"]["ffn_norm"], eps), lw["ffn"]
-    sh = ffn["shared_experts"]
-    ids, wts = router.route_noaux_bias_topk(h2, ffn["gate"], ffn["gate_bias"], topk=int(c.num_experts_per_tok), route_scale=float(c.routed_scaling_factor), score_func=str(c.score_func), norm_topk_prob=bool(c.norm_topk_prob), return_ids_first=True)
-    routed = ep_moe.ep_moe_allgather_gmm(h2, wts, ids, None, ffn["w2"], ep_axis=(ep_ax if ep_size > 1 else None), ep_size=ep_size, tp_axis=tp_ax, tp_size=tp_size, n_routed=int(c.num_routed_experts), clamp_limit=float(c.swiglu_limit), w1=ffn["w1"], w3=ffn["w3"])
-    return mhc_post(base_norms.pin_bf16(routed + base_norms.silu_mul(h2 @ sh["w1"].T, h2 @ sh["w3"].T, clamp_limit=float(c.swiglu_limit), jnp=jnp) @ sh["w2"].T, True), res, post2, comb2), prev_m, pl
+    y2, post2, comb2, prev_m = mhc_pre(res, lw.hc.ffn_fn, lw.hc.ffn_scale, lw.hc.ffn_base, prev_m, hc_mult=int(c.hc_mult), hc_sinkhorn_iters=int(c.hc_sinkhorn_iters), hc_eps=float(c.hc_eps), rms_eps=eps, comb_gated=comb_gated)
+    h2, ffn = _dspark_norm(y2, lw.norms.ffn_norm, eps), lw.ffn
+    sh = ffn.shared_experts
+    ids, wts = router.route_noaux_bias_topk(h2, ffn.gate, ffn.gate_bias, topk=int(c.num_experts_per_tok), route_scale=float(c.routed_scaling_factor), score_func=str(c.score_func), norm_topk_prob=bool(c.norm_topk_prob), return_ids_first=True)
+    routed = ep_moe.ep_moe_allgather_gmm(h2, wts, ids, None, ffn.w2, ep_axis=(ep_ax if ep_size > 1 else None), ep_size=ep_size, tp_axis=tp_ax, tp_size=tp_size, n_routed=int(c.num_routed_experts), clamp_limit=float(c.swiglu_limit), w1=ffn.w1, w3=ffn.w3)
+    return mhc_post(base_norms.pin_bf16(routed + base_norms.silu_mul(h2 @ sh.w1.T, h2 @ sh.w3.T, clamp_limit=float(c.swiglu_limit), jnp=jnp) @ sh.w2.T, True), res, post2, comb2), prev_m, pl
 
 
-def _dspark_commit_layer_step(mx: Any, pool_l: Any, lw: Mapping[str, Any], cos: Any, sin: Any, blk: Any, rem: Any, c: DsparkConfig) -> Tuple[Any, Any]:
-    bits = _encode_swa_u8(rope.apply_tail_rope(_dspark_norm(base_norms.pin_bf16(mx @ lw["attn"]["wkv"].T, True), lw["attn"]["kv_norm"], float(c.rms_norm_eps)), cos, sin, int(c.qk_rope_head_dim)))
+def _dspark_commit_layer_step(mx: Any, pool_l: Any, lw: Dsv41LayerWeights, cos: Any, sin: Any, blk: Any, rem: Any, c: DsparkConfig) -> Tuple[Any, Any]:
+    bits = _encode_swa_u8(rope.apply_tail_rope(_dspark_norm(base_norms.pin_bf16(mx @ lw.attn.wkv.T, True), lw.attn.kv_norm, float(c.rms_norm_eps)), cos, sin, int(c.qk_rope_head_dim)))
     return mx, pool_l.at[blk, 2 * rem].set(bits[:, 0], mode="drop").at[blk, 2 * rem + 1].set(bits[:, 1], mode="drop")
 
 
-def _normalize_dspark_layers(cfg: DsparkConfig, raw_layers: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    _, _, jnp = sbind.require_worker_jax()
-    out: List[Dict[str, Any]] = []
+def _normalize_dspark_layers(cfg: DsparkConfig, raw_layers: Sequence[DsparkMhcLayerWeights]) -> Tuple[Dsv41LayerWeights, ...]:
+    jax, _, jnp = sbind.require_worker_jax()
+    to_f32 = lambda x: None if x is None else jnp.asarray(x, jnp.float32)
+    out: List[Dsv41LayerWeights] = []
     for lw in raw_layers:
-        out.append({
-            **{g: {k: jnp.asarray(v, jnp.float32) for k, v in lw[g].items()} for g in ("attn", "norms", "hc")},
-            "ffn": {
-                "gate": jnp.asarray(lw["ffn"]["gate"], jnp.float32),
-                "gate_bias": jnp.asarray(lw["ffn"]["gate_bias"], jnp.float32),
-                "shared_experts": {"w1": jnp.asarray(lw["ffn"]["shared"][0], jnp.float32), "w3": jnp.asarray(lw["ffn"]["shared"][1], jnp.float32), "w2": jnp.asarray(lw["ffn"]["shared"][2], jnp.float32)},
-                **{nm: jnp.stack([jnp.asarray(lw["ffn"]["experts"][e][j], jnp.float32) for e in range(cfg.num_routed_experts)]) for j, nm in ((0, "w1"), (1, "w3"), (2, "w2"))},
-            },
-        })
-    return out
+        a = lw.attn
+        attn = jax.tree_util.tree_map(
+            to_f32,
+            Dsv41AttnWeights(
+                wq_a=a.wq_a, q_norm=a.q_norm, wq_b=a.wq_b, wkv=a.wkv, kv_norm=a.kv_norm,
+                wo_a=a.wo_a, wo_b=a.wo_b, wo_a_scale=a.wo_a_scale, wo_b_scale=a.wo_b_scale, sink=a.sink,
+            ),
+            is_leaf=lambda x: x is None,
+        )
+        norms = Dsv41NormsWeights(attn_norm=to_f32(lw.norms.attn_norm), ffn_norm=to_f32(lw.norms.ffn_norm))
+        hc = jax.tree_util.tree_map(
+            to_f32,
+            Dsv41HcWeights(
+                attn_fn=lw.hc.attn_fn, attn_scale=lw.hc.attn_scale, attn_base=lw.hc.attn_base,
+                ffn_fn=lw.hc.ffn_fn, ffn_scale=lw.hc.ffn_scale, ffn_base=lw.hc.ffn_base,
+            ),
+            is_leaf=lambda x: x is None,
+        )
+        sh = lw.ffn.shared
+        shared = Dsv41SharedExpertsWeights(w1=to_f32(sh[0]), w3=to_f32(sh[1]), w2=to_f32(sh[2]))
+        exps = lw.ffn.experts
+        n_e = int(cfg.num_routed_experts)
+        ffn = Dsv41FfnWeights(
+            gate=to_f32(lw.ffn.gate),
+            gate_bias=to_f32(lw.ffn.gate_bias),
+            shared_experts=shared,
+            w1=jnp.stack([jnp.asarray(exps[e][0], jnp.float32) for e in range(n_e)]),
+            w3=jnp.stack([jnp.asarray(exps[e][1], jnp.float32) for e in range(n_e)]),
+            w2=jnp.stack([jnp.asarray(exps[e][2], jnp.float32) for e in range(n_e)]),
+        )
+        out.append(Dsv41LayerWeights(attn=attn, norms=norms, hc=hc, ffn=ffn))
+    return tuple(out)
 
 
 class Dsv41DsparkSpmdRuntime:
-    def __init__(self, *, cfg: DsparkConfig, weights: Mapping[str, Any], decode_mesh: Any, ep_mesh: Any, stage_devices: Sequence[Any], dp_size: int, tp_size: int, ep_size: int, decode_buckets: Sequence[int] = (4, 8), aot_dispatch: bool = False, comb_gated: bool = False, blocks_per_rank: int = 8, page_size: int = 16, pool: Optional[Dsv41DsparkPool] = None) -> None:
+    def __init__(self, *, cfg: DsparkConfig, weights: DsparkMhcWeights, decode_mesh: Any, ep_mesh: Any, stage_devices: Sequence[Any], dp_size: int, tp_size: int, ep_size: int, decode_buckets: Sequence[int] = (4, 8), aot_dispatch: bool = False, comb_gated: bool = False, blocks_per_rank: int = 8, page_size: int = 16, pool: Optional[Dsv41DsparkPool] = None) -> None:
         jax, _, jnp = sbind.require_worker_jax()
         self.cfg, self.decode_mesh, self.ep_mesh, self.stage_devices = cfg, decode_mesh, ep_mesh, tuple(stage_devices)
         self.dp_size, self.tp_size, self.ep_size = max(1, int(dp_size)), max(1, int(tp_size)), max(1, int(ep_size))
         self.decode_buckets, self.comb_gated, self.page_size, self.blocks_per_rank = tuple(sorted(set(int(b) for b in decode_buckets))), bool(comb_gated), int(page_size), int(blocks_per_rank)
         self._aot, self.compile_count, self._pool = (aot.AotDispatcher() if aot_dispatch else None), 0, (pool if self.dp_size == 1 else None)
         self._ep_ax = ("dp", "tp") if (self.dp_size > 1 and self.tp_size > 1) else ("dp" if self.dp_size > 1 else ("tp" if self.tp_size > 1 else None))
-        tp_ax, rep, norm_l = ("tp" if self.tp_size > 1 else None), sp.make_sharding(decode_mesh, ()), _normalize_dspark_layers(cfg, weights["layers"])
+        tp_ax, rep, norm_l = ("tp" if self.tp_size > 1 else None), sp.make_sharding(decode_mesh, ()), _normalize_dspark_layers(cfg, weights.layers)
         self._lsp = tuple(_layer_spec_tree(l, tp_ax=tp_ax, ep_ax=self._ep_ax, tp_sz=self.tp_size, ep_on=self.ep_size > 1, o_groups=int(cfg.o_groups)) for l in norm_l)
-        self._weights = {**{k: jax.device_put(jnp.asarray(weights[k], jnp.float32), rep) for k in ("main_proj", "main_norm", "final_norm", "embed")}, "layers": tuple(_place_by_spec(l, s, decode_mesh) for l, s in zip(norm_l, self._lsp))}
+        put_rep = lambda x: jax.device_put(jnp.asarray(x, jnp.float32), rep)
+        self._weights = Dsv41DsparkSpmdWeights(
+            main_proj=put_rep(weights.main_proj),
+            main_norm=put_rep(weights.main_norm),
+            final_norm=put_rep(weights.final_norm),
+            embed=put_rep(weights.embed),
+            layers=tuple(_place_by_spec(l, s, decode_mesh) for l, s in zip(norm_l, self._lsp)),
+        )
         pool_sh = sp.make_sharding(decode_mesh, ("dp", None, None, None, None) if self.dp_size > 1 else ())
         self._pools = [jax.device_put(jnp.zeros((self.dp_size, self.blocks_per_rank, (self.page_size + 4) * 2, 4, 128), jnp.uint8), pool_sh) for _ in range(int(cfg.num_layers))]
         if self._pool is not None:
@@ -188,7 +236,7 @@ class Dsv41DsparkSpmdRuntime:
 
             return self._wrap_dp(_pb, (r2, r1, r1, r1, (P(), P())), (r2, r2, r2, r1, r1))
 
-        pw_s = (self._weights["main_proj"], self._weights["main_norm"])
+        pw_s = (self._weights.main_proj, self._weights.main_norm)
         self._layer_exec.get_or_build(proj_k, _build_proj)
         mx, cos, sin, blk_d, rem_d = self._layer_exec.call_executable(proj_k, (f_d, p_d, v_d, b_d, pw_s), aot_head=(f_d, p_d, v_d, b_d), aot_stable=pw_s, aot_tail=())
 
@@ -204,7 +252,7 @@ class Dsv41DsparkSpmdRuntime:
             self._layer_groups,
             phase="dspark_commit",
             bucket_key=b_pad,
-            get_group_weights=lambda g: self._weights["layers"][g.layer_indices[0]],
+            get_group_weights=lambda g: self._weights.layers[g.layer_indices[0]],
             get_group_state=lambda g: self._pools[g.layer_indices[0]],
             set_group_state=self._set_pool_layer,
             build_group_fn=_build_cl,
@@ -263,7 +311,7 @@ class Dsv41DsparkSpmdRuntime:
 
             return self._wrap_dp(_eb, (r1, r1, P()), (r3, r2, r2, r2))
 
-        emb_w = self._weights["embed"]
+        emb_w = self._weights.embed
         self._layer_exec.get_or_build(emb_k, _build_emb)
         res, prev_m, cos, sin = self._layer_exec.call_executable(emb_k, (t_d, p_d, emb_w), aot_head=(t_d, p_d), aot_stable=emb_w, aot_tail=())
 
@@ -288,14 +336,14 @@ class Dsv41DsparkSpmdRuntime:
             self._layer_groups,
             phase="dspark_propose",
             bucket_key=bkey,
-            get_group_weights=lambda g: self._weights["layers"][g.layer_indices[0]],
+            get_group_weights=lambda g: self._weights.layers[g.layer_indices[0]],
             get_group_state=lambda g: self._pools[g.layer_indices[0]],
             set_group_state=self._set_pool_layer,
             build_group_fn=_build_pl,
             shared_args=sh_args,
             donate_argnums=(1,),
         )
-        fn_k, fn_w = ("dspark_propose", "final_norm", tok_pad), self._weights["final_norm"]
+        fn_k, fn_w = ("dspark_propose", "final_norm", tok_pad), self._weights.final_norm
         self._layer_exec.get_or_build(fn_k, lambda: self._wrap_dp(lambda r_i, pm_i, fw: _dspark_norm(mhc_collapse(r_i, pm_i), fw, float(c.rms_norm_eps)), (r3, r2, P()), r2))
         out = self._layer_exec.call_executable(fn_k, (res, prev_m, fn_w), aot_head=(res, prev_m), aot_stable=fn_w, aot_tail=())
         if return_device:
@@ -309,10 +357,15 @@ class Dsv41DsparkSpmdRuntime:
 
 
 class Dsv41DsparkProposer:
-    def __init__(self, cfg: DsparkConfig, weights: Mapping[str, Any], pool: Dsv41DsparkPool, *, comb_gated: bool = False) -> None:
+    def __init__(self, cfg: DsparkConfig, weights: DsparkMhcWeights, pool: Dsv41DsparkPool, *, comb_gated: bool = False) -> None:
         _, _, jnp = sbind.require_worker_jax()
         self.cfg = cfg
-        self.weights = {k: (jnp.asarray(v, jnp.float32) if k != "layers" else v) for k, v in weights.items()}
+        self.weights: Optional[DsparkMhcWeights] = weights._replace(
+            main_proj=jnp.asarray(weights.main_proj, jnp.float32),
+            main_norm=jnp.asarray(weights.main_norm, jnp.float32),
+            final_norm=jnp.asarray(weights.final_norm, jnp.float32),
+            embed=None if weights.embed is None else jnp.asarray(weights.embed, jnp.float32),
+        )
         self.pool, self._comb_gated = pool, bool(comb_gated)
         self._spmd_jit_rt: Optional[Dsv41DsparkSpmdRuntime] = None
         self._layer_exec: Optional[lcomp.CompiledLayerExecutor] = None
@@ -321,7 +374,7 @@ class Dsv41DsparkProposer:
     @classmethod
     def from_spmd_runtime(cls, cfg: DsparkConfig, pool: Dsv41DsparkPool, rt: Dsv41DsparkSpmdRuntime, *, comb_gated: bool = False) -> "Dsv41DsparkProposer":
         obj = cls.__new__(cls)
-        obj.cfg, obj.weights, obj.pool, obj._comb_gated = cfg, {}, pool, bool(comb_gated)
+        obj.cfg, obj.weights, obj.pool, obj._comb_gated = cfg, None, pool, bool(comb_gated)
         obj._spmd_jit_rt, obj._layer_exec, obj.layer_exec = rt, rt._layer_exec, rt._layer_exec
         return obj
 
@@ -334,6 +387,7 @@ class Dsv41DsparkProposer:
         else:
             devs = (sp.select_worker_devices(jax.devices(), m)[0],)
             dm, em, dp, tp, ep = sp.build_stage_mesh(devs, (1, 1), ("dp", "tp"), ring_order=False), sp.build_stage_mesh(devs, (1,), ("ep",), ring_order=False), 1, 1, 1
+        assert self.weights is not None
         self._spmd_jit_rt = Dsv41DsparkSpmdRuntime(cfg=self.cfg, weights=self.weights, decode_mesh=dm, ep_mesh=em, stage_devices=devs, dp_size=dp, tp_size=tp, ep_size=ep, decode_buckets=tp20.decode_buckets, aot_dispatch=tp20.aot_dispatch, comb_gated=self._comb_gated, blocks_per_rank=max(int(self.pool.num_pages), 4), page_size=int(self.pool.page_size), pool=(self.pool if dp == 1 else None))
         self._layer_exec = self.layer_exec = self._spmd_jit_rt._layer_exec
         return self._spmd_jit_rt
@@ -351,14 +405,16 @@ class Dsv41DsparkProposer:
         return self._ensure_rt().sample_tokens(hiddens, lm_head, temperature=temperature, top_k=top_k, top_p=top_p, rng_key=rng_key, chunk_rows=chunk_rows)
 
 
-def load_dsv41_dspark_weights(cfg: DsparkConfig, *, model_dir: str = "", embed_weight: Any = None, final_norm_weight: Any = None, seed: int = 0) -> Dict[str, Any]:
+def load_dsv41_dspark_weights(cfg: DsparkConfig, *, model_dir: str = "", embed_weight: Any = None, final_norm_weight: Any = None, seed: int = 0) -> DsparkMhcWeights:
     del model_dir
     _, _, jnp = sbind.require_worker_jax()
-    w = random_dspark_weights_jax(cfg, seed=int(seed), dtype_str="float32")
+    raw = random_dspark_weights_jax(cfg, seed=int(seed), dtype_str="float32")
+    assert type(raw) is DsparkMhcWeights
+    w = raw
     if embed_weight is not None:
-        w["embed"] = jnp.asarray(embed_weight, dtype=jnp.float32)
+        w = w._replace(embed=jnp.asarray(embed_weight, dtype=jnp.float32))
     if final_norm_weight is not None:
-        w["final_norm"] = jnp.asarray(final_norm_weight, dtype=jnp.float32)
+        w = w._replace(final_norm=jnp.asarray(final_norm_weight, dtype=jnp.float32))
     return w
 
 

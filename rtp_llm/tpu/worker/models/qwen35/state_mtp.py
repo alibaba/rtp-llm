@@ -5,7 +5,8 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from rtp_llm.tpu.protocol import (
-    INPUT_BLOCK_TABLES, INPUT_CACHE_BLOCK_TABLES, INPUT_CU_SEQLENS, INPUT_SEQ_LENS, MODE_PREFILL,
+    INPUT_BLOCK_TABLES, INPUT_CACHE_BLOCK_TABLES, INPUT_CU_SEQLENS, INPUT_IS_TARGET_VERIFY, INPUT_SEQ_LENS,
+    INPUT_TOKEN_IDS, MODE_PREFILL,
 )
 from rtp_llm.tpu.worker.modules.base import linear as mod_linear, norms as mod_norms, sampling as mod_sampling
 from rtp_llm.tpu.worker.modules.speculative import mtp as mod_mtp
@@ -14,13 +15,28 @@ from rtp_llm.tpu.worker.runtime.spmd_runner import resolve_spmd_plan
 from rtp_llm.tpu.worker.weights import spec_bind as w_sb
 from rtp_llm.tpu.worker.models.qwen35.config import Qwen35Config, rope_cos_sin_device
 from rtp_llm.tpu.worker.models.qwen35.exec_prefill import _eval_ffn_layer, _full_attn_block
-from rtp_llm.tpu.worker.models.qwen35.pools import GdnStackStates, LazyGdnRow, assemble_from_lazy_rows
+from rtp_llm.tpu.worker.models.qwen35.pools import (
+    GdnStackStates,
+    LazyGdnRow,
+    assemble_from_lazy_rows,
+    extract_gdn_single_row,
+)
 from rtp_llm.tpu.worker.models.qwen35.weights import (
     MtpFaceWeights, SpmdDraftKvPool, SpmdStageWeights, build_draft_kv_pool, load_mtp_face_weights,
 )
 
 fresh_request_rows = rt_meta.fresh_request_rows
 request_row_keys = rt_meta.request_row_keys
+
+
+def _pick_mtp_bucket(val: int, buckets: Sequence[int]) -> int:
+    for b in sorted(int(x) for x in buckets if int(x) > 0):
+        if b >= val:
+            return b
+    p = 1
+    while p < val:
+        p <<= 1
+    return p
 
 
 class Q35SpmdMtpProposer(mod_mtp.MtpDraftRunnerBase):
@@ -32,6 +48,10 @@ class Q35SpmdMtpProposer(mod_mtp.MtpDraftRunnerBase):
         self._step_jits: Dict[Any, Any] = {}
         self._logit_jit: Any = None
         self._layer_exec = self.layer_exec = rt_lc.CompiledLayerExecutor(label="qwen35_mtp")
+        self._batch_buckets: Tuple[int, ...] = (1, 2, 4, 8, 16, 32)
+        self._tok_buckets: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128)
+        npages = max(1, int(pool.num_pages))
+        self._pps_buckets: Tuple[int, ...] = tuple(sorted({min(npages, p) for p in (8, 32, 128, npages) if p > 0})) or (npages,)
 
     def _w_tuple(self) -> Tuple[Any, ...]:
         return (self.w.embed, self.w.enorm, self.w.hnorm, self.w.fc_t, self.w.layer, self.w.final_norm)
@@ -51,7 +71,7 @@ class Q35SpmdMtpProposer(mod_mtp.MtpDraftRunnerBase):
         cos, sin = rope_cos_sin_device(
             jnp.asarray(positions, jnp.int32), self.cfg.head_dim, self.cfg.partial_rotary_factor, self.cfg.rope_theta, jnp,
         )
-        xn = mod_norms.zero_centered_rms_norm(fused, ld["ln1"], eps=self.cfg.rms_norm_eps, out_dtype=fused.dtype, jnp=jnp, lax=lax)
+        xn = mod_norms.zero_centered_rms_norm(fused, ld.ln1, eps=self.cfg.rms_norm_eps, out_dtype=fused.dtype, jnp=jnp, lax=lax)
         sl_in = (
             jnp.asarray(kv_lens, jnp.int32) - (jnp.asarray(cu_q, jnp.int32)[1:] - jnp.asarray(cu_q, jnp.int32)[:-1])
             if is_prefill else jnp.asarray(kv_lens, jnp.int32)
@@ -63,7 +83,7 @@ class Q35SpmdMtpProposer(mod_mtp.MtpDraftRunnerBase):
         )
         h = fused + attn_o
         out = h + _eval_ffn_layer(
-            mod_norms.zero_centered_rms_norm(h, ld["ln2"], eps=self.cfg.rms_norm_eps, out_dtype=h.dtype, jnp=jnp, lax=lax),
+            mod_norms.zero_centered_rms_norm(h, ld.ln2, eps=self.cfg.rms_norm_eps, out_dtype=h.dtype, jnp=jnp, lax=lax),
             ld, self.cfg.is_moe, self.cfg.num_experts_per_tok, self.cfg.num_experts, None, 1, None, 1, True, jax, jnp, lax,
         )
         return mod_norms.zero_centered_rms_norm(out, fn_w, eps=self.cfg.rms_norm_eps, out_dtype=jnp.bfloat16, jnp=jnp, lax=lax), kv_u
@@ -121,21 +141,76 @@ class Q35SpmdMtpProposer(mod_mtp.MtpDraftRunnerBase):
     def sample_tokens(self, h: Any, *, temperature: float = 0.0, top_k: int = 0, top_p: float = 1.0, rng_key: Any = None, chunk_rows: int = 4096) -> Any:
         return self.sample_tokens_with_lm_head(h, self.w.lm_head, temperature=temperature, top_k=top_k, top_p=top_p, rng_key=rng_key, chunk_rows=chunk_rows)
 
+    def _primary_dev(self) -> Any:
+        return next(iter(self.pool.kv_pages.devices()))
+
+    def _gather_pad_2d(self, arr: Any, rows: Optional[Sequence[int]], n_real: int, t_pad: int, jax: Any) -> Any:
+        import numpy as np
+        _, _, jnp = w_sb.require_worker_jax()
+        aligned = mod_mtp.align_array_to_ref(arr, self.pool.kv_pages, jax)
+        src_n, h_dim = int(aligned.shape[0]), int(aligned.shape[1])
+        idx_list = list(range(n_real)) if rows is None else [int(r) for r in rows[:n_real]]
+        if rows is None and src_n == t_pad == n_real:
+            return aligned
+        idx_np = np.zeros((t_pad,), dtype=np.int32)
+        msk_np = np.zeros((t_pad,), dtype=np.bool_)
+        idx_np[:n_real] = idx_list
+        msk_np[:n_real] = True
+        ck = ("gp2d", src_n, h_dim, str(aligned.dtype), t_pad)
+        if (fn := self._step_jits.get(ck)) is None:
+            fn = self._step_jits.setdefault(
+                ck,
+                rt_aot.step_jit(jax)(lambda a, ix, mk: jnp.where(mk[:, None], a[ix], jnp.zeros((1, h_dim), a.dtype))),
+            )
+        d0 = self._primary_dev()
+        return fn(aligned, jax.device_put(idx_np, d0), jax.device_put(msk_np, d0))
+
+    def _slice_batch_arr(self, jax: Any, arr: Any, n: int) -> Any:
+        return arr if int(arr.shape[0]) == n else mod_sampling._slice_rows(jax, arr, n)
+
+    def _pack_bt_padded(self, block_tables: Sequence[Sequence[int]], b_pad: int, pps_pad: int) -> Any:
+        import numpy as np
+        out = np.full((b_pad, pps_pad), -1, dtype=np.int32)
+        for i, row in enumerate(block_tables):
+            cols = [int(b) for b in row[:pps_pad]]
+            out[i, :pps_pad] = cols + [0] * (pps_pad - len(cols))
+        return out
+
     def _prepare_commit_inputs(
         self, accepted_tokens: Sequence[Sequence[int]], paired_hiddens: Any, block_tables: Sequence[Sequence[int]], draft_kv_lens: Sequence[int], jax: Any,
-    ) -> Tuple[Any, Any, Any, Any, Any, Any, Any, List[int], List[int], List[int], int]:
+    ) -> Tuple[Any, Any, Any, Any, Any, Any, Any, List[int], List[int], List[int], int, int, int, int]:
         import numpy as np
         flat_t, pos, cu_q, kv_lens, last_i, a_lens = mod_mtp.build_commit_batch_meta(accepted_tokens, draft_kv_lens)
-        paired = mod_mtp.flatten_paired_hiddens(paired_hiddens)
-        ph_in = mod_mtp.align_array_to_ref(paired, self.pool.kv_pages, jax) if mod_mtp._is_jax_array(paired) else np.asarray(paired, np.float32)
-        bt_np = self.pack_block_tables([[int(b) for b in r] for r in block_tables])
+        batch, sum_real = len(a_lens), len(flat_t)
+        b_pad = _pick_mtp_bucket(batch, self._batch_buckets)
+        t_pad = _pick_mtp_bucket(max(sum_real, b_pad), self._tok_buckets)
+        max_cols = max(1, max((len(r) for r in block_tables), default=1))
+        pps_pad = _pick_mtp_bucket(max_cols, self._pps_buckets)
+        if type(paired_hiddens) is mod_mtp.DevicePairedHiddens:
+            ph_in = self._gather_pad_2d(paired_hiddens.tensor, paired_hiddens.rows, sum_real, t_pad, jax)
+        elif mod_mtp._is_jax_array(paired_hiddens):
+            ph_in = self._gather_pad_2d(paired_hiddens, None, sum_real, t_pad, jax)
+        else:
+            paired = np.asarray(mod_mtp.flatten_paired_hiddens(paired_hiddens), np.float32)
+            ph_pad = np.zeros((t_pad, int(paired.shape[1])), dtype=np.float32)
+            ph_pad[:sum_real] = paired[:sum_real]
+            ph_in = ph_pad
+        ft_pad = np.zeros((t_pad,), dtype=np.int32)
+        pos_pad = np.zeros((t_pad,), dtype=np.int32)
+        ft_pad[:sum_real], pos_pad[:sum_real] = flat_t, pos
+        cu_pad = list(cu_q) + [sum_real] * (b_pad - batch)
+        kvl_pad = list(kv_lens) + [0] * (b_pad - batch)
+        li_pad = list(last_i) + [0] * (b_pad - batch)
+        bt_np = self._pack_bt_padded(block_tables, b_pad, pps_pad)
         return (
-            np.asarray(flat_t, np.int32), ph_in, np.asarray(pos, np.int32), np.asarray(cu_q, np.int32),
-            np.asarray(kv_lens, np.int32), np.asarray(last_i, np.int32), bt_np, cu_q, kv_lens, a_lens, len(a_lens),
+            ft_pad, ph_in, pos_pad, np.asarray(cu_pad, np.int32),
+            np.asarray(kvl_pad, np.int32), np.asarray(li_pad, np.int32), bt_np,
+            cu_q, kv_lens, a_lens, batch, b_pad, t_pad, sum_real,
         )
 
     def propose(self, tokens: Sequence[int], kv_state: Any, num_tokens: int, return_logits: bool = False) -> mod_mtp.MtpProposalResult:
         import numpy as np
+        jax, _, _ = w_sb.require_worker_jax()
         ks = kv_state if type(kv_state) is mod_mtp.DraftKVState else mod_mtp.DraftKVState(kv_state.block_tables, kv_state.draft_kv_lens, kv_state.seed_hiddens)
         p, batch = int(num_tokens), len(tokens)
         if p < 1:
@@ -143,24 +218,36 @@ class Q35SpmdMtpProposer(mod_mtp.MtpDraftRunnerBase):
         tables, base = [[int(b) for b in r] for r in ks.block_tables], [int(x) for x in ks.draft_kv_lens]
         if len(tables) != batch or len(base) != batch or ks.seed_hiddens is None:
             raise ValueError(f"invalid kv_state for batch={batch}")
-        sh_in = ks.seed_hiddens if mod_mtp._is_jax_array(ks.seed_hiddens) else np.asarray(ks.seed_hiddens, np.float32)
-        bt_np, steps = self.pack_block_tables(tables), p - 1
+        b_pad = _pick_mtp_bucket(batch, self._batch_buckets)
+        pps_pad = _pick_mtp_bucket(max(1, max((len(r) for r in tables), default=1)), self._pps_buckets)
+        if mod_mtp._is_jax_array(ks.seed_hiddens):
+            sh_in = self._gather_pad_2d(ks.seed_hiddens, None, batch, b_pad, jax)
+        else:
+            sh_raw = np.asarray(ks.seed_hiddens, np.float32)
+            sh_in = np.zeros((b_pad, int(sh_raw.shape[1])), np.float32)
+            sh_in[:batch] = sh_raw[:batch]
+        tok_pad = np.zeros((b_pad,), np.int32)
+        tok_pad[:batch] = [int(t) for t in tokens]
+        base_pad = np.zeros((b_pad,), np.int32)
+        base_pad[:batch] = base
+        bt_np, steps = self._pack_bt_padded(tables, b_pad, pps_pad), p - 1
         ids_out, hid_out, self.pool.kv_pages = mod_mtp.compiled_mtp_propose_steps(
-            self._step_body_jax, self.w.lm_head, np.asarray([int(t) for t in tokens], np.int32), sh_in,
-            self.pool.kv_pages, np.asarray(base, np.int32), bt_np, steps,
-            weights=self._w_tuple(), donate_kv=True, cache_key=("q35_mtp", id(self), batch, int(bt_np.shape[1])),
+            self._step_body_jax, self.w.lm_head, tok_pad, sh_in,
+            self.pool.kv_pages, base_pad, bt_np, steps,
+            weights=self._w_tuple(), donate_kv=True, cache_key=("q35_mtp", id(self), b_pad, pps_pad),
         )
-        if (bk := ("prop", batch, batch)) not in self.compiled_propose_buckets:
+        ids_b, hid_b = self._slice_batch_arr(jax, ids_out, batch), self._slice_batch_arr(jax, hid_out, batch)
+        if (bk := ("prop", b_pad, b_pad)) not in self.compiled_propose_buckets:
             self.compiled_propose_buckets.append(bk)
-        step_logits = self.compute_logits(hid_out) if (return_logits and steps > 0) else None
-        return mod_mtp.MtpProposalResult(ids_out, hid_out, [base[i] + steps for i in range(batch)], step_logits)
+        step_logits = self.compute_logits(hid_b) if (return_logits and steps > 0) else None
+        return mod_mtp.MtpProposalResult(ids_b, hid_b, [base[i] + steps for i in range(batch)], step_logits)
 
     def commit(self, accepted_tokens: Sequence[Sequence[int]], paired_hiddens: Any, block_tables: Sequence[Sequence[int]], draft_kv_lens: Sequence[int]) -> mod_mtp.MtpCommitResult:
         jax, _, jnp = w_sb.require_worker_jax()
-        ft_a, ph_in, pos_a, cu_a, kvl_a, li_a, bt_np, cu_q, _, a_lens, batch = self._prepare_commit_inputs(
+        ft_a, ph_in, pos_a, cu_a, kvl_a, li_a, bt_np, cu_q, _, a_lens, batch, b_pad, t_pad, sum_real = self._prepare_commit_inputs(
             accepted_tokens, paired_hiddens, block_tables, draft_kv_lens, jax,
         )
-        ck = ("commit_g", int(ft_a.shape[0]), batch, int(bt_np.shape[1]))
+        ck = ("commit_g", t_pad, b_pad, int(bt_np.shape[1]), str(ph_in.dtype))
         if (fn := self._step_jits.get(ck)) is None:
             def _cg(acc_t: Any, p_hid: Any, p_a: Any, c_a: Any, kl_a: Any, l_a: Any, kv_in: Any, tbl_a: Any, lm_w: Any, wt: Tuple[Any, ...]) -> Tuple[Any, Any, Any, Any]:
                 c_hid, kv_u = self._commit_body_jax(acc_t, p_a, p_hid, c_a, kl_a, tbl_a, kv_in, wt)
@@ -168,31 +255,72 @@ class Q35SpmdMtpProposer(mod_mtp.MtpDraftRunnerBase):
                 return c_hid, mod_sampling.greedy_sample_chunked_jax(lh, lm_w), lh, kv_u
             fn = self._step_jits.setdefault(ck, rt_aot.step_jit(jax, donate_argnums=(6,))(_cg))
         c_hid, first_t, last_h, self.pool.kv_pages = fn(ft_a, ph_in, pos_a, cu_a, kvl_a, li_a, self.pool.kv_pages, bt_np, self.w.lm_head, self._w_tuple())
-        if (bk := ("comm", batch, int(ft_a.shape[0]))) not in self.compiled_commit_buckets:
+        if (bk := ("comm", b_pad, t_pad)) not in self.compiled_commit_buckets:
             self.compiled_commit_buckets.append(bk)
-        return mod_mtp.MtpCommitResult(self.split_rows_compiled(c_hid, cu_q), [int(v) for v in jax.device_get(first_t).tolist()], last_h, None, a_lens)
+        c_real, ft_b, lh_b = self._slice_batch_arr(jax, c_hid, sum_real), self._slice_batch_arr(jax, first_t, batch), self._slice_batch_arr(jax, last_h, batch)
+        return mod_mtp.MtpCommitResult(self.split_rows_compiled(c_real, cu_q), [int(v) for v in jax.device_get(ft_b).tolist()], lh_b, None, a_lens)
 
     def commit_and_propose(self, accepted_tokens: Sequence[Sequence[int]], paired_hiddens: Any, block_tables: Sequence[Sequence[int]], draft_kv_lens: Sequence[int], num_tokens: int, *, defer_ids: bool = False) -> mod_mtp.MtpRoundResult:
         jax, _, _ = w_sb.require_worker_jax()
-        ft_a, ph_in, pos_a, cu_a, kvl_a, li_a, bt_np, cu_q, kv_lens, a_lens, batch = self._prepare_commit_inputs(
+        ft_a, ph_in, pos_a, cu_a, kvl_a, li_a, bt_np, cu_q, kv_lens, a_lens, batch, b_pad, t_pad, sum_real = self._prepare_commit_inputs(
             accepted_tokens, paired_hiddens, block_tables, draft_kv_lens, jax,
         )
         c_hid, first_t, last_h, ids_out, hid_out, self.pool.kv_pages = mod_mtp.compiled_mtp_commit_and_propose(
             self._commit_body_jax, self._step_body_jax, self.w.lm_head,
             ft_a, ph_in, pos_a, cu_a, kvl_a, li_a, self.pool.kv_pages, bt_np, int(num_tokens),
             weights=self._w_tuple(), donate_kv=True,
-            cache_key=("q35_mtp_cap", id(self), int(ft_a.shape[0]), batch, int(bt_np.shape[1])),
+            cache_key=("q35_mtp_cap", id(self), t_pad, b_pad, int(bt_np.shape[1]), str(ph_in.dtype)),
         )
-        if (bk := ("comm", batch, int(ft_a.shape[0]))) not in self.compiled_commit_buckets:
+        if (bk := ("comm", b_pad, t_pad)) not in self.compiled_commit_buckets:
             self.compiled_commit_buckets.append(bk)
-        if (bk := ("prop", batch, batch)) not in self.compiled_propose_buckets:
+        if (bk := ("prop", b_pad, b_pad)) not in self.compiled_propose_buckets:
             self.compiled_propose_buckets.append(bk)
-        first_list = [] if defer_ids else [int(v) for v in jax.device_get(first_t).tolist()]
+        ids_b, hid_b, last_b = self._slice_batch_arr(jax, ids_out, batch), self._slice_batch_arr(jax, hid_out, batch), self._slice_batch_arr(jax, last_h, batch)
+        if defer_ids:
+            h_res, first_list = [], []
+        else:
+            h_res = self.split_rows_compiled(self._slice_batch_arr(jax, c_hid, sum_real), cu_q)
+            first_list = [int(v) for v in jax.device_get(self._slice_batch_arr(jax, first_t, batch)).tolist()]
         return mod_mtp.MtpRoundResult(
-            self.split_rows_compiled(c_hid, cu_q), first_list, last_h, ids_out, hid_out,
+            h_res, first_list, last_b, ids_b, hid_b,
             [kv_lens[i] + max(0, int(num_tokens) - 1) for i in range(batch)],
-            draft_ids_device=(ids_out if defer_ids else None), hidden_lens=a_lens,
+            draft_ids_device=(ids_b if defer_ids else None), hidden_lens=a_lens,
         )
+
+    def prewarm(self, *, batch_buckets: Sequence[int], num_tokens: int, src_row_buckets: Sequence[int] = (), pps_hint: int = 8) -> None:
+        import numpy as np
+        jax, _, jnp = w_sb.require_worker_jax()
+        n_tok = max(2, int(num_tokens))
+        bks = tuple(sorted({int(b) for b in batch_buckets if int(b) > 0} or {1}))
+        tks = tuple(sorted({b for b in bks} | {b * n_tok for b in bks}))
+        npages = max(1, int(self.pool.num_pages))
+        pps_bks = tuple(sorted({min(npages, max(1, int(pps_hint))), npages}))
+        self._batch_buckets, self._tok_buckets, self._pps_buckets = bks, tks, pps_bks
+        d0, h_dim = self._primary_dev(), int(self.cfg.hidden_size)
+        src_bks = tuple(sorted({int(s) for s in (*src_row_buckets, *bks, *tks) if int(s) > 0}))
+        for sb in src_bks:
+            dummy_s = jax.device_put(jnp.zeros((sb, h_dim), jnp.bfloat16), d0)
+            for tk in tks:
+                self._gather_pad_2d(dummy_s, [0], min(1, sb), tk, jax)
+        for pps_p in pps_bks:
+            for bp in bks:
+                bt_d = np.full((bp, pps_p), -1, dtype=np.int32)
+                bt_d[:, 0] = 0
+                cu_d = np.zeros((bp + 1,), dtype=np.int32)
+                for tk in tks:
+                    if not (bp <= tk <= bp * n_tok):
+                        continue
+                    cu_d[1:] = tk
+                    ph_d = jax.device_put(jnp.zeros((tk, h_dim), jnp.bfloat16), d0)
+                    qb, rem = divmod(tk, bp)
+                    acc_d = [[0] * (qb + (1 if i < rem else 0)) for i in range(bp)]
+                    res = self.commit_and_propose(acc_d, ph_d, bt_d.tolist(), [0] * bp, n_tok, defer_ids=True)
+                    del res
+                    for n_real in range(1, min(bp, 16)):
+                        if bp != n_real:
+                            _ = self._slice_batch_arr(jax, jax.device_put(jnp.zeros((bp, n_tok), jnp.int32), d0), n_real)
+                            _ = self._slice_batch_arr(jax, jax.device_put(jnp.zeros((bp, n_tok - 1, h_dim), jnp.bfloat16), d0), n_real)
+                            _ = self._slice_batch_arr(jax, jax.device_put(jnp.zeros((bp, h_dim), jnp.bfloat16), d0), n_real)
 
 
 def load_spmd_mtp_proposer(cfg: Qwen35Config, model_path: str, mode_cfg: Any, num_pages: int, page_tokens: int, *, devices: Optional[Sequence[Any]] = None, main_weights: Optional[SpmdStageWeights] = None) -> Q35SpmdMtpProposer:
@@ -263,18 +391,33 @@ def has_block_boundary_crossing(seq_lens: Sequence[int], cu_q: Sequence[int], pa
     )
 
 
-def _save_completed_page_ckpts(cycle: Any, seq_len0: int, q_len: int, bt: Sequence[int], ps: int, st: Any) -> None:
+def _save_completed_page_ckpts(
+    cycle: Any, seq_len0: int, q_len: int, bt: Sequence[int], ps: int, st: Any, *, linear_bt: Optional[Sequence[Optional[int]]] = None
+) -> None:
     if not cycle._reuse_cache or ps <= 0:
         return
-    for b_end in range(int(seq_len0) // int(ps) + 1, (int(seq_len0) + int(q_len)) // int(ps) + 1):
-        if b_end <= len(bt) and all(int(x) > 0 for x in bt[:b_end]):
-            cycle.save_prefix_checkpoint(tuple(int(x) for x in bt[:b_end]), st)
+    end_kv = int(seq_len0) + int(q_len)
+    if end_kv <= 0 or end_kv % int(ps) != 0:
+        return
+    b_end = end_kv // int(ps)
+    if b_end > int(seq_len0) // int(ps) and b_end <= len(bt) and all(int(x) > 0 for x in bt[:b_end]):
+        cycle.save_prefix_checkpoint(tuple(int(x) for x in bt[:b_end]), st)
+        if linear_bt is not None and (b_end - 1) < len(linear_bt) and (lb := linear_bt[b_end - 1]) is not None and int(lb) >= 0:
+            cycle.save_linear_checkpoint(int(lb), end_kv, st)
 
 
-def invalidate_overwritten_blocks(cycle: Any, seq_lens: Sequence[int], cu_q: Sequence[int], block_tables: Sequence[Sequence[int]], page_size: int) -> int:
+def invalidate_overwritten_blocks(
+    cycle: Any,
+    seq_lens: Sequence[int],
+    cu_q: Sequence[int],
+    block_tables: Sequence[Sequence[int]],
+    page_size: int,
+    *,
+    linear_block_tables: Optional[Sequence[Sequence[Optional[int]]]] = None,
+) -> int:
     if not cycle._reuse_cache:
         return 0
-    ps, touched = max(1, int(page_size)), set()
+    ps, touched, lin_touched = max(1, int(page_size)), set(), set()
     for i, sl in enumerate(seq_lens):
         if (ql := int(cu_q[i + 1]) - int(cu_q[i])) <= 0:
             continue
@@ -282,14 +425,28 @@ def invalidate_overwritten_blocks(cycle: Any, seq_lens: Sequence[int], cu_q: Seq
         for bi in range(int(sl) // ps, min((int(sl) + ql - 1) // ps + 1, len(bt))):
             if int(bt[bi]) > 0:
                 touched.add(int(bt[bi]))
-    return cycle.invalidate_blocks(touched)
+        if linear_block_tables is not None and i < len(linear_block_tables):
+            lbt = linear_block_tables[i]
+            l_start = int(sl) // ps if (int(sl) % ps == 0) else (int(sl) // ps + 1)
+            for bi in range(l_start, min((int(sl) + ql - 1) // ps + 1, len(lbt))):
+                if lbt[bi] is not None and int(lbt[bi]) > 0:
+                    lin_touched.add(int(lbt[bi]))
+    return cycle.invalidate_blocks(touched, linear_blocks=lin_touched)
 
 
-def _cbt_linear_row(inputs: Mapping[str, Any], row_idx: int) -> List[int]:
+def _cbt_linear_raw_row(inputs: Mapping[str, Any], row_idx: int, *, page_size: Optional[int] = None) -> List[Optional[int]]:
     cbt = inputs.get(INPUT_CACHE_BLOCK_TABLES)
     if type(cbt) is dict and type(cbt.get("linear")) in (list, tuple) and 0 <= row_idx < len(cbt["linear"]) and type(cbt["linear"][row_idx]) in (list, tuple):
-        return [int(b) for b in cbt["linear"][row_idx] if b is not None and int(b) >= 0]
+        row = cbt["linear"][row_idx]
+        eff_n = rt_meta.cache_block_valid_count(inputs, int(row_idx), page_size)
+        if eff_n is not None:
+            return [(None if (b is None or int(b) < 0) else int(b)) for b in row[:eff_n]]
+        return [(None if (b is None or int(b) <= 0) else int(b)) for b in row]
     return []
+
+
+def _cbt_linear_row(inputs: Mapping[str, Any], row_idx: int, *, page_size: Optional[int] = None) -> List[int]:
+    return [int(b) for b in _cbt_linear_raw_row(inputs, row_idx, page_size=page_size) if b is not None]
 
 
 class _RowSlice:
@@ -305,21 +462,37 @@ class _RowSlice:
         return [None if self._st.recurrent[l] is None else self._st.recurrent[l][self._idx : self._idx + 1] for l in range(self.num_layers)]
 
 
+@dataclass
+class _VerifySnapshot:
+    base_kv_len: int
+    end_kv_len: int
+    base_state: Any
+    token_ids: List[int]
+    block_table: List[int]
+    resolved_dev: Any = None
+    canon_start: int = 0
+    linear_bt: Optional[List[Optional[int]]] = None
+    mrope_pos: Any = None
+
+
 class GdnRequestStateCycle:
     def __init__(
         self, capacity: int, num_layers: int, concat: Any = None, zeros: Any = None, *,
         allow_unseen_decode: bool = False, reuse_cache: bool = False, max_prefix_checkpoints: int = 256,
-        page_size: int = 16, gdn_layers: Optional[Sequence[int]] = None,
+        page_size: int = 16, gdn_layers: Optional[Sequence[int]] = None, offload_to_host: bool = False,
     ) -> None:
-        if type(capacity) is not int or capacity < 1 or type(num_layers) is not int or num_layers < 1:
-            raise ValueError(f"capacity={capacity!r} and num_layers={num_layers!r} must be int >= 1")
+        if type(capacity) is not int or capacity < 1 or type(num_layers) is not int or num_layers < 0:
+            raise ValueError(f"capacity={capacity!r} (>= 1) and num_layers={num_layers!r} (>= 0) must be int")
         self.capacity, self.num_layers, self._concat, self._zeros = int(capacity), int(num_layers), concat, zeros
         self.allow_unseen_decode, self._reuse_cache = bool(allow_unseen_decode), bool(reuse_cache)
         self._max_prefix, self._page_size = max(1, int(max_prefix_checkpoints)), max(1, int(page_size))
         self._gdn_layers: Tuple[int, ...] = tuple(range(self.num_layers)) if gdn_layers is None else tuple(int(l) for l in gdn_layers)
+        self._offload_to_host: bool = bool(offload_to_host)
         self._states: OrderedDict[Any, Any] = OrderedDict()
         self._state_kv_len: Dict[Any, int] = {}
         self._prefix_ckpts: OrderedDict[Tuple[int, ...], Any] = OrderedDict()
+        self._linear_ckpts: OrderedDict[int, Tuple[int, GdnStackStates]] = OrderedDict()
+        self._max_linear_ckpts = max(self._max_prefix, self.capacity, 512)
         self._tail_ckpts: OrderedDict[Tuple[int, int], Any] = OrderedDict()
         self._ckpt_write_epoch, self._block_write_epoch = 0, {}
         self.last_plan: Optional[RequestStatePlan] = None
@@ -327,6 +500,9 @@ class GdnRequestStateCycle:
         self._blk_to_key: Dict[int, Any] = {}
         self._key_to_blks: Dict[Any, set] = {}
         self._staged_linear: Dict[Tuple[int, int], Any] = {}
+        self._active_linear_blocks: set = set()
+        self._verify_snapshots: Dict[Any, _VerifySnapshot] = {}
+        self._pending_verify: Dict[Any, Tuple[int, Any]] = {}
 
     def _bind_linear_block(self, block_id: int, key: Any) -> None:
         b = int(block_id)
@@ -340,8 +516,12 @@ class GdnRequestStateCycle:
             if self._blk_to_key.get(b) == key:
                 self._blk_to_key.pop(b, None)
 
-    def _pop_state(self, key: Any) -> bool:
+    def _pop_state(self, key: Any, *, drop_active: bool = False) -> bool:
+        if drop_active:
+            for b in self._key_to_blks.get(key, ()):
+                self._active_linear_blocks.discard(int(b))
         self._unbind_key_blocks(key)
+        self._verify_snapshots.pop(key, None)
         return bool((self._states.pop(key, None) is not None) | (self._state_kv_len.pop(key, None) is not None))
 
     def row_state(self, key: Any) -> Optional[GdnStackStates]:
@@ -351,7 +531,7 @@ class GdnRequestStateCycle:
     def _resolve_keys(self, inputs: Mapping[str, Any]) -> Tuple[List[Any], List[List[int]]]:
         n = len(inputs.get(INPUT_SEQ_LENS, ()))
         rids, bkeys = rt_meta.explicit_row_request_ids(inputs), rt_meta.request_row_keys(inputs)
-        lin_rows, keys, seen = [_cbt_linear_row(inputs, i) for i in range(n)], [], set()
+        lin_rows, keys, seen = [_cbt_linear_row(inputs, i, page_size=self._page_size) for i in range(n)], [], set()
         for i in range(n):
             if (rid := rids[i] if i < len(rids) else None) is not None:
                 if rid in seen:
@@ -393,10 +573,91 @@ class GdnRequestStateCycle:
             return clone_row_state(te[1], self.num_layers)
         return None
 
-    def invalidate_blocks(self, blocks: Sequence[int]) -> int:
+    def save_linear_checkpoint(self, block_id: int, kv_len: int, state: Any) -> None:
+        b = int(block_id)
+        if not self._reuse_cache or b < 0 or int(kv_len) <= 0:
+            return
+        cloned = clone_row_state(state, self.num_layers)
+        if b in self._linear_ckpts:
+            self._linear_ckpts.move_to_end(b)
+        self._linear_ckpts[b] = (int(kv_len), cloned)
+        self._active_linear_blocks.add(b)
+        while len(self._linear_ckpts) > self._max_linear_ckpts:
+            self._linear_ckpts.popitem(last=False)
+
+    def linear_checkpoint_layer(self, block_id: int, li: int) -> Optional[Tuple[Any, Any]]:
+        if (entry := self._linear_ckpts.get(int(block_id))) is None:
+            return None
+        _, st = entry
+        if st.recurrent[li] is None or st.conv[li] is None:
+            return None
+        return (_clone_arr(st.recurrent[li])[0], _clone_arr(st.conv[li])[0])
+
+    def _clear_linear_block_cache(self, b: int) -> None:
+        ib = int(b)
+        self._linear_ckpts.pop(ib, None)
+        self._active_linear_blocks.discard(ib)
+        for l in self._gdn_layers:
+            self._staged_linear.pop((ib, l), None)
+        if (old_k := self._blk_to_key.pop(ib, None)) is not None and old_k in self._key_to_blks:
+            self._key_to_blks[old_k].discard(ib)
+
+    def copy_linear_blocks(self, srcs: Sequence[int], dsts: Sequence[int], gdn_layers: Sequence[int]) -> None:
+        if not self._gdn_layers or not gdn_layers:
+            return
+        import numpy as np
+
+        lay_set = {int(l) for l in gdn_layers}
+        snaps: List[Tuple[int, Dict[int, Tuple[np.ndarray, np.ndarray]], int]] = []
+        for s, d in zip(srcs, dsts):
+            sb, db = int(s), int(d)
+            per_l: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+            for l in gdn_layers:
+                li = self._gdn_layers.index(int(l))
+                if (sp := self._staged_linear.get((sb, int(l)))) is not None:
+                    per_l[int(l)] = (np.array(sp[0], copy=True), np.array(sp[1], copy=True))
+                elif (lp := self.linear_checkpoint_layer(sb, li)) is not None:
+                    per_l[int(l)] = (np.array(lp[0], copy=True), np.array(lp[1], copy=True))
+                elif (st := self._states.get(self._blk_to_key.get(sb, sb))) is not None and st.recurrent[li] is not None and st.conv[li] is not None:
+                    per_l[int(l)] = (_clone_arr(st.recurrent[li])[0], _clone_arr(st.conv[li])[0])
+            kvl = (
+                self._linear_ckpts[sb][0]
+                if sb in self._linear_ckpts
+                else int(self._state_kv_len.get(self._blk_to_key.get(sb, sb), 0) or 0)
+            )
+            snaps.append((db, per_l, kvl))
+        full_layer_copy = lay_set == set(self._gdn_layers)
+        for db, per_l, kvl in snaps:
+            if full_layer_copy:
+                self._clear_linear_block_cache(db)
+            else:
+                self._linear_ckpts.pop(db, None)
+                for l in gdn_layers:
+                    self._staged_linear.pop((db, int(l)), None)
+                if (old_k := self._blk_to_key.pop(db, None)) is not None and old_k in self._key_to_blks:
+                    self._key_to_blks[old_k].discard(db)
+            if not per_l:
+                continue
+            if full_layer_copy and kvl > 0 and len(per_l) == len(self._gdn_layers):
+                st_d = GdnStackStates.fresh(1, self.num_layers)
+                for li, l in enumerate(self._gdn_layers):
+                    st_d.recurrent[li], st_d.conv[li] = per_l[l][0][None], per_l[l][1][None]
+                if db in self._linear_ckpts:
+                    self._linear_ckpts.move_to_end(db)
+                self._linear_ckpts[db] = (int(kvl), st_d)
+                while len(self._linear_ckpts) > self._max_linear_ckpts:
+                    self._linear_ckpts.popitem(last=False)
+            else:
+                for l, (rc, cc) in per_l.items():
+                    self._staged_linear[(db, l)] = (rc, cc)
+
+    def invalidate_blocks(self, blocks: Sequence[int] = (), *, linear_blocks: Sequence[int] = ()) -> int:
         drop = {int(b) for b in blocks if int(b) > 0} if (self._reuse_cache and blocks) else set()
+        lin_drop = {int(b) for b in linear_blocks if int(b) >= 0} if (self._reuse_cache and linear_blocks) else set()
+        for lb in lin_drop:
+            self._clear_linear_block_cache(lb)
         if not drop:
-            return 0
+            return len(lin_drop)
         self._ckpt_write_epoch += 1
         for b in drop:
             self._block_write_epoch[b] = self._ckpt_write_epoch
@@ -409,58 +670,124 @@ class GdnRequestStateCycle:
                 self._tail_ckpts.pop((len(bp), bp[-1]), None)
         return len(vic)
 
-    def _consume_staged_linear(self, tail: int, row_blks: Sequence[int]) -> Optional[GdnStackStates]:
-        if not any((tail, l) in self._staged_linear for l in self._gdn_layers):
+    def _consume_staged_linear(self, match_blk: int, raw_blks: Sequence[Optional[int]], seq_len: int) -> Optional[GdnStackStates]:
+        if not any((match_blk, l) in self._staged_linear for l in self._gdn_layers):
             return None
+        self._linear_ckpts.pop(int(match_blk), None)
         st = GdnStackStates.fresh(1, self.num_layers)
         for li, l in enumerate(self._gdn_layers):
-            if (pair := self._staged_linear.get((tail, l))) is not None:
+            if (pair := self._staged_linear.pop((match_blk, l), None)) is not None:
                 st.recurrent[li], st.conv[li] = pair[0][None], pair[1][None]
-        for b in set(row_blks) | {tail}:
-            for l in self._gdn_layers:
-                self._staged_linear.pop((int(b), l), None)
+        if self._reuse_cache and seq_len > 0 and seq_len % self._page_size == 0:
+            slot_idx = seq_len // self._page_size - 1
+            if slot_idx < len(raw_blks) and raw_blks[slot_idx] is not None and int(raw_blks[slot_idx]) == int(match_blk):
+                self.save_linear_checkpoint(int(match_blk), seq_len, st)
+        for bi, ob in enumerate(raw_blks):
+            if ob is None or int(ob) == int(match_blk):
+                continue
+            ib = int(ob)
+            if not any((ib, l) in self._staged_linear for l in self._gdn_layers):
+                continue
+            end_kv = (bi + 1) * self._page_size
+            if self._reuse_cache and end_kv <= seq_len:
+                st_o = GdnStackStates.fresh(1, self.num_layers)
+                for li, l in enumerate(self._gdn_layers):
+                    if (pair := self._staged_linear.pop((ib, l), None)) is not None:
+                        st_o.recurrent[li], st_o.conv[li] = pair[0][None], pair[1][None]
+                self.save_linear_checkpoint(ib, end_kv, st_o)
+            else:
+                for l in self._gdn_layers:
+                    self._staged_linear.pop((ib, l), None)
         return st
+
+    def pending_verify_rollbacks(self, inputs: Mapping[str, Any]) -> List[Tuple[Any, int, _VerifySnapshot]]:
+        seq_lens = list(inputs.get(INPUT_SEQ_LENS, ()))
+        if not seq_lens or not self._verify_snapshots:
+            return []
+        keys, _ = self._resolve_keys(inputs)
+        fresh = set(rt_meta.fresh_request_rows(inputs))
+        replays: List[Tuple[Any, int, _VerifySnapshot]] = []
+        for i in range(len(seq_lens)):
+            if i in fresh or (k := keys[i]) is None:
+                continue
+            sl_i, cur_sl, rb = int(seq_lens[i]), self._state_kv_len.get(k), self._verify_snapshots.get(k)
+            if rb is None or cur_sl == sl_i:
+                continue
+            if sl_i == rb.base_kv_len:
+                self._states[k] = rb.base_state
+                self._state_kv_len[k] = rb.base_kv_len
+                self._verify_snapshots.pop(k, None)
+            elif rb.base_kv_len < sl_i < rb.end_kv_len:
+                replays.append((k, sl_i, rb))
+        return replays
 
     def incoming(self, inputs: Mapping[str, Any]) -> Optional[GdnStackStates]:
         seq_lens = list(inputs.get(INPUT_SEQ_LENS, ()))
         if not seq_lens:
             return None
         keys, lin_rows = self._resolve_keys(inputs)
+        raw_lin_rows = [_cbt_linear_raw_row(inputs, i, page_size=self._page_size) for i in range(len(seq_lens))]
         fresh = set(rt_meta.fresh_request_rows(inputs))
-        self._pending_keys, released = list(keys), []
+        self._pending_keys, self._pending_verify, released = list(keys), {}, []
         for idx in fresh:
-            if (k := keys[idx]) is not None and self._pop_state(k) and k not in released:
+            if (k := keys[idx]) is not None and self._pop_state(k, drop_active=True) and k not in released:
                 released.append(k)
         rows, carry, bts = [None] * len(seq_lens), False, inputs.get(INPUT_BLOCK_TABLES, ())
         for i in range(len(seq_lens)):
             if i in fresh:
                 continue
-            k, sl, lb = keys[i], int(seq_lens[i]), lin_rows[i]
+            k, sl, lb, raw_lb = keys[i], int(seq_lens[i]), lin_rows[i], raw_lin_rows[i]
             tail = lb[-1] if lb else None
+            slot_idx = (sl - 1) // self._page_size if sl > 0 else -1
+            slot_blk = raw_lb[slot_idx] if (0 <= slot_idx < len(raw_lb)) else None
             if k is None:
                 raise RuntimeError(f"row {i} 无请求身份，无法恢复 GDN 状态")
-            if tail is not None and (st_s := self._consume_staged_linear(tail, lb)) is not None:
+            matched_blk = next(
+                (c for c in (slot_blk, tail) if c is not None and any((c, l) in self._staged_linear for l in self._gdn_layers)),
+                None,
+            )
+            if matched_blk is not None and (st_s := self._consume_staged_linear(matched_blk, raw_lb, sl)) is not None:
                 self._states[k] = st_s
                 self._states.move_to_end(k)
                 self._state_kv_len[k] = sl
-                self._bind_linear_block(tail, k)
+                self._bind_linear_block(matched_blk, k)
                 rows[i], carry = st_s, True
                 continue
             st, cl = self._states.get(k), self._state_kv_len.get(k)
-            if st is None and lb and (bk := next((self._blk_to_key[b] for b in reversed(lb) if b in self._blk_to_key), None)) is not None:
-                st, cl = self._states.get(bk), self._state_kv_len.get(bk)
-                if st is not None:
-                    k = keys[i] = self._pending_keys[i] = bk
             if st is not None and (cl is None or cl == sl):
                 self._states.move_to_end(k)
                 rows[i], carry = st, True
                 continue
             nf, bt = sl // self._page_size, (bts[i] if i < len(bts) else ())
-            if self._reuse_cache and sl > 0 and 0 < nf <= len(bt) and (hit := self.lookup_prefix_checkpoint(bt[:nf])) is not None:
-                rows[i], carry = hit, True
-                continue
+            if self._reuse_cache and sl > 0:
+                if sl % self._page_size == 0 and 0 < nf <= len(bt) and (hit := self.lookup_prefix_checkpoint(bt[:nf])) is not None:
+                    rows[i], carry = hit, True
+                    continue
+                if slot_blk is not None and (lhit := self._linear_ckpts.get(slot_blk)) is not None and lhit[0] == sl:
+                    self._linear_ckpts.move_to_end(slot_blk)
+                    rows[i], carry = clone_row_state(lhit[1], self.num_layers), True
+                    continue
+            if st is None and lb:
+                recovered = None
+                for cand in (*( (slot_blk,) if slot_blk is not None else () ), *reversed(lb)):
+                    if (bk := self._blk_to_key.get(cand)) is not None:
+                        bst, bcl = self._states.get(bk), self._state_kv_len.get(bk)
+                        if bst is not None and bcl == sl:
+                            recovered = clone_row_state(bst, self.num_layers)
+                            break
+                if recovered is not None:
+                    self._states[k] = recovered
+                    self._states.move_to_end(k)
+                    self._state_kv_len[k] = sl
+                    rows[i], carry = recovered, True
+                    continue
             if not self.allow_unseen_decode:
                 raise RuntimeError(f"request key {k!r} 不在 store 中" if st is None else f"request key {k!r} kv_len {cl} != {sl} 不在 store")
+        cu_q, is_tv = inputs.get(INPUT_CU_SEQLENS), bool(inputs.get(INPUT_IS_TARGET_VERIFY))
+        for i in range(len(seq_lens)):
+            q_i = (int(cu_q[i + 1]) - int(cu_q[i])) if (cu_q is not None and i + 1 < len(cu_q)) else 1
+            if i not in fresh and keys[i] is not None and rows[i] is not None and (is_tv or q_i > 1) and int(seq_lens[i]) > 0:
+                self._pending_verify[keys[i]] = (int(seq_lens[i]), rows[i])
         self.last_plan = RequestStatePlan(
             keys=keys, fresh_rows=sorted(fresh),
             continuing_rows=[i for i in range(len(seq_lens)) if i not in fresh and keys[i] is not None],
@@ -468,37 +795,88 @@ class GdnRequestStateCycle:
         )
         return None if not carry else assemble_from_lazy_rows(rows, self.num_layers, self._concat, self._zeros)
 
-    def outgoing(self, inputs: Mapping[str, Any], gdn_states: Any) -> List[Any]:
+    def outgoing(
+        self,
+        inputs: Mapping[str, Any],
+        gdn_states: Any,
+        *,
+        resolved_tok_dev: Any = None,
+        canon_starts: Optional[Sequence[int]] = None,
+        mrope_pos: Any = None,
+    ) -> List[Any]:
         seq_lens = list(inputs.get(INPUT_SEQ_LENS, ()))
         if gdn_states is None or int(gdn_states.num_seqs) != len(seq_lens):
             raise ValueError(f"gdn_states.num_seqs != len(seq_lens)={len(seq_lens)}")
         keys = self._pending_keys if (self._pending_keys is not None and len(self._pending_keys) == len(seq_lens)) else self._resolve_keys(inputs)[0]
-        self._pending_keys, cu_q, evicted = None, inputs.get(INPUT_CU_SEQLENS), []
+        pv_map = dict(self._pending_verify)
+        self._pending_keys, self._pending_verify, cu_q, evicted = None, {}, inputs.get(INPUT_CU_SEQLENS), []
+        toks, bts = list(inputs.get(INPUT_TOKEN_IDS, ())), list(inputs.get(INPUT_BLOCK_TABLES, ()))
         is_lp = bool(gdn_states._is_spmd_stacked)
+        host_c = host_r = None
+        if is_lp and self._offload_to_host and any((k is not None or rt_meta.cache_block_tail(inputs, "linear", i, page_size=self._page_size) is not None) for i, k in enumerate(keys)):
+            import jax
+            import numpy as np
+
+            cs_raw, rs_raw = gdn_states.conv_stack, gdn_states.rec_stack
+            if cs_raw is not None and rs_raw is not None:
+                host_c, host_r = jax.device_get((cs_raw, rs_raw))
+            else:
+                host_c = None if cs_raw is None else jax.device_get(cs_raw)
+                host_r = None if rs_raw is None else jax.device_get(rs_raw)
         for i, k in enumerate(keys):
-            tail = rt_meta.cache_block_tail(inputs, "linear", i)
+            tail = rt_meta.cache_block_tail(inputs, "linear", i, page_size=self._page_size)
             if k is None and tail is not None:
                 k = ("lin", tail)
             if k is None:
                 continue
-            row = LazyGdnRow(gdn_states, i, self.num_layers) if is_lp else _RowSlice(gdn_states, i, self.num_layers)
+            if is_lp and self._offload_to_host:
+                import numpy as np
+
+                r_slot = int(gdn_states.rows[i])
+                st_host = GdnStackStates.fresh(1, self.num_layers)
+                if host_c is not None:
+                    st_host.conv = [np.array(host_c[li][r_slot : r_slot + 1], copy=True) for li in range(self.num_layers)]
+                if host_r is not None:
+                    st_host.recurrent = [np.array(host_r[li][r_slot : r_slot + 1], copy=True) for li in range(self.num_layers)]
+                stored_row: Any = st_host
+            elif is_lp:
+                stored_row = extract_gdn_single_row(gdn_states, i, self.num_layers)
+            else:
+                row = _RowSlice(gdn_states, i, self.num_layers)
+                stored_row = clone_row_state(row, self.num_layers)
             if k in self._states:
                 self._states.move_to_end(k)
-            self._states[k] = row if is_lp else clone_row_state(row, self.num_layers)
-            self._state_kv_len[k] = int(seq_lens[i]) + ((int(cu_q[i + 1]) - int(cu_q[i])) if cu_q is not None and i + 1 < len(cu_q) else 1)
+            c0 = int(cu_q[i]) if (cu_q is not None and i < len(cu_q)) else i
+            c1 = int(cu_q[i + 1]) if (cu_q is not None and i + 1 < len(cu_q)) else (c0 + 1)
+            new_kv_len = int(seq_lens[i]) + max(0, c1 - c0)
+            if (pv := pv_map.pop(k, None)) is not None:
+                self._verify_snapshots[k] = _VerifySnapshot(
+                    pv[0], new_kv_len, pv[1], [int(t) for t in toks[c0:c1]],
+                    [int(b) for b in (bts[i] if i < len(bts) else ())],
+                    resolved_dev=resolved_tok_dev,
+                    canon_start=(int(canon_starts[i]) if canon_starts is not None and i < len(canon_starts) else c0),
+                    linear_bt=(_cbt_linear_raw_row(inputs, i, page_size=self._page_size) or None),
+                    mrope_pos=(None if mrope_pos is None else mrope_pos[:, c0:c1]),
+                )
+            else:
+                self._verify_snapshots.pop(k, None)
+            self._states[k] = stored_row
+            self._state_kv_len[k] = new_kv_len
             if tail is not None:
+                self._active_linear_blocks.add(int(tail))
                 self._bind_linear_block(tail, k)
             while len(self._states) > self.capacity:
                 ek, _ = self._states.popitem(last=False)
                 self._state_kv_len.pop(ek, None)
+                self._verify_snapshots.pop(ek, None)
                 self._unbind_key_blocks(ek)
                 evicted.append(ek)
         return evicted
 
     def release_request(self, request_id: int) -> bool:
         rid = int(request_id)
-        ok = self._pop_state(rid)
-        return bool((self._pop_state(rt_meta.rid_key(rid)) | ok) if 0 <= rid < (1 << 62) else ok)
+        ok = self._pop_state(rid, drop_active=True)
+        return bool((self._pop_state(rt_meta.rid_key(rid), drop_active=True) | ok) if 0 <= rid < (1 << 62) else ok)
 
     def state_summary(self) -> Dict[str, Any]:
         return {

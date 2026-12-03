@@ -88,8 +88,9 @@ class Dsv32Config:
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "Dsv32Config":
         if type(raw) is not dict: raise Dsv32ConfigError(f"config.json top level must be dict, got {type(raw).__name__}")
-        rs = raw.get("rope_scaling")
-        cfg = cls(**{k: _req(raw, k, (int,)) for k in _INT_KEYS}, **{k: _req(raw, k, (str,)) for k in _STR_KEYS}, **{k: _req(raw, k, (bool,)) for k in _BOOL_KEYS}, **{k: float(_req(raw, k, (int, float))) for k in _FLT_KEYS}, architectures=tuple(_req(raw, "architectures", (list,))), dtype=_req(raw, "torch_dtype", (str,)), rope_scaling=(rs if type(rs) is dict else {}), quant=Dsv32QuantConfig.from_dict(raw.get("quantization_config")), extra_keys=tuple(sorted(set(raw) - set(cls.__dataclass_fields__) - {"quantization_config"})))
+        rs = raw["rope_scaling"] if "rope_scaling" in raw else None
+        qc = raw["quantization_config"] if "quantization_config" in raw else None
+        cfg = cls(**{k: _req(raw, k, (int,)) for k in _INT_KEYS}, **{k: _req(raw, k, (str,)) for k in _STR_KEYS}, **{k: _req(raw, k, (bool,)) for k in _BOOL_KEYS}, **{k: float(_req(raw, k, (int, float))) for k in _FLT_KEYS}, architectures=tuple(_req(raw, "architectures", (list,))), dtype=_req(raw, "torch_dtype", (str,)), rope_scaling=(rs if type(rs) is dict else {}), quant=Dsv32QuantConfig.from_dict(qc), extra_keys=tuple(sorted(set(raw) - set(cls.__dataclass_fields__) - {"quantization_config"})))
         cfg.validate()
         return cfg
     @classmethod
@@ -184,11 +185,15 @@ class Dsv32KvPools:
         self.num_layers, self.num_blocks, self.page_tokens, self.mla_dim, self.idx_dim = len(self.layer_ids), {t: int(num_blocks[t]) for t in KV_TAGS}, {t: int(page_tokens[t]) for t in KV_TAGS}, cfg.kv_lora_rank + cfg.qk_rope_head_dim, cfg.index_head_dim
         ms, iks, iss = (self.num_blocks[TAG_MLA_KV], self.page_tokens[TAG_MLA_KV], self.mla_dim), (self.num_blocks[TAG_INDEXER], self.page_tokens[TAG_INDEXER], self.idx_dim), (self.num_blocks[TAG_INDEXER], self.page_tokens[TAG_INDEXER])
         self.state: Dict[int, Dsv32KvLayerState] = {}
-        for lyr in self.layer_ids:
-            dev = self.layer_devices.get(lyr, device0)
-            with jax.default_device(dev): self.state[lyr] = Dsv32KvLayerState(jax.device_put(jnp.zeros(ms, jnp.bfloat16), dev), jax.device_put(jnp.zeros(iks, jnp.uint8), dev), jax.device_put(jnp.zeros(iss, jnp.float32), dev))
+        self._ms, self._iks, self._iss = ms, iks, iss
+        self.reset_all()
         self.wire_descs = (pdw.TagWireDesc(TAG_MLA_KV, lambda: self.num_blocks[TAG_MLA_KV], lambda: self.layer_ids, lambda l: (self.state[l].mla_latent,), lambda l, a: self.replace_layer(l, self.state[l]._replace(mla_latent=a[0]))), pdw.TagWireDesc(TAG_INDEXER, lambda: self.num_blocks[TAG_INDEXER], lambda: self.layer_ids, lambda l: (self.state[l].idx_k, self.state[l].idx_scale), lambda l, a: self.replace_layer(l, self.state[l]._replace(idx_k=a[0], idx_scale=a[1]))))
         self._wire = pdw.PdKvWireAdapter(self.wire_descs, aliases={"default": TAG_MLA_KV}, default_tag=TAG_MLA_KV, label="dsv32 kv")
+    def reset_all(self) -> None:
+        jax, _, jnp = sbind.require_worker_jax()
+        for lyr in self.layer_ids:
+            dev = self.layer_devices[lyr] if lyr in self.layer_devices else self.device0
+            with jax.default_device(dev): self.state[lyr] = Dsv32KvLayerState(jax.device_put(jnp.zeros(self._ms, jnp.bfloat16), dev), jax.device_put(jnp.zeros(self._iks, jnp.uint8), dev), jax.device_put(jnp.zeros(self._iss, jnp.float32), dev))
     def layer_state(self, layer_id: int) -> Dsv32KvLayerState: return self.state[int(layer_id)]
     def replace_layer(self, layer_id: int, new_state: Dsv32KvLayerState) -> None: self.state[int(layer_id)] = new_state
     def block_bytes(self, tag: str = TAG_MLA_KV) -> int:
@@ -237,7 +242,9 @@ def _stack_routed_experts(src: Any, buf: Mapping[str, Any], layer_idx: int, num_
 def load_dsv32_weights(cfg: Dsv32Config, cfg_map: Mapping[str, Any], stage: pps.StageSelection, devices: Sequence[Any]) -> Dsv32Weights:
     import numpy as np
     jax, _, jnp = sbind.require_worker_jax()
-    src, dev0, bsize, load_lm = rcache.TensorSource.from_config(cfg_map, model_id=str(cfg_map.get("model_id", "dsv32"))), devices[0], cfg.quant.weight_block_size, (stage.is_last_stage and bool(cfg_map.get("load_lm_head", False)))
+    mid = str(cfg_map["model_id"]) if "model_id" in cfg_map else "dsv32"
+    load_lm = stage.is_last_stage and bool(cfg_map["load_lm_head"] if "load_lm_head" in cfg_map else False)
+    src, dev0, bsize = rcache.TensorSource.from_config(cfg_map, model_id=mid), devices[0], cfg.quant.weight_block_size
     gbuf = dict(src.iter_tensors((["model.embed_tokens.weight"] if stage.is_first_stage else []) + (["model.norm.weight"] if stage.is_last_stage else []) + ((["lm_head.weight"] + (["lm_head.weight_scale_inv"] if "lm_head.weight_scale_inv" in src else [])) if load_lm else []), allow_lru=False))
     embed, fnorm, lm_head = (sbind.bf16_u16_to_jax(gbuf["model.embed_tokens.weight"], dev0) if stage.is_first_stage else None), (_read_f32(src, gbuf, "model.norm.weight", dev0) if stage.is_last_stage else None), (_bind_linear(src, gbuf, "lm_head.weight", dev0) if load_lm else None)
     del gbuf
@@ -253,7 +260,7 @@ def load_dsv32_weights(cfg: Dsv32Config, cfg_map: Mapping[str, Any], stage: pps.
             kw.update(moe_gate=_read_f32(src, buf, f"{lp}.mlp.gate.weight", dev), moe_bias=_read_f32(src, buf, f"{lp}.mlp.gate.e_score_correction_bias", dev), routed_w13=w13, routed_w13_scale=s13, routed_w2=w2, routed_w2_scale=s2, **{f"shared_{p}": _bind_linear(src, buf, f"{lp}.mlp.shared_experts.{p}_proj.weight", dev) for p in ("gate", "up", "down")})
         layers[lyr] = Dsv32LayerWeights(lyr, dev, is_moe, bsize, Dsv32LayerTensors(**kw))
         del buf
-    max_seq, rs = min(int(cfg_map.get("max_cache_seq_len", cfg.max_position_embeddings)), cfg.max_position_embeddings), cfg.rope_scaling
+    max_seq, rs = min(int(cfg_map["max_cache_seq_len"] if "max_cache_seq_len" in cfg_map else cfg.max_position_embeddings), cfg.max_position_embeddings), cfg.rope_scaling
     cis = sbind.yarn_freqs_cis(cfg.qk_rope_head_dim, max_seq, theta=float(cfg.rope_theta), factor=float(rs["factor"]), original_seq_len=int(rs["original_max_position_embeddings"]), beta_fast=int(rs["beta_fast"]), beta_slow=int(rs["beta_slow"]))
     cos_np, sin_np, had_np, devs = np.ascontiguousarray(cis.real, np.float32), np.ascontiguousarray(cis.imag, np.float32), sbind.walsh_hadamard_matrix(cfg.index_head_dim).astype(np.float32), list(dict.fromkeys([dev0, *layer_devs.values()]))
     return Dsv32Weights(stage, layer_devs, dev0, embed, fnorm, lm_head, layers, {d: jax.device_put(jnp.asarray(cos_np), d) for d in devs}, {d: jax.device_put(jnp.asarray(sin_np), d) for d in devs}, {d: jax.device_put(jnp.asarray(had_np), d) for d in devs})
@@ -388,7 +395,7 @@ class Dsv32Runtime:
             if n:
                 j, tbl = np.arange(n, dtype=np.int32), np.asarray(tables[b], np.int32)
                 mrows[b, :n], irows[b, :n] = tbl[j // mpt] * mpt + (j % mpt), tbl[j // ipt] * ipt + (j % ipt)
-        pos_in = inputs.get(INPUT_POSITIONS)
+        pos_in = inputs[INPUT_POSITIONS] if INPUT_POSITIONS in inputs else None
         tpos = np.asarray(pos_in, np.int32).reshape(-1) if pos_in is not None else kslot
         if pos_in is not None and (tpos.shape[0] != T or (T > 0 and (int(tpos.min()) < 0 or int(tpos.max()) >= rlen))): raise ValueError(f"positions invalid for T={T}, rope_len={rlen}")
         return tseq, tpos, kva, mrows[tseq, kslot], irows[tseq, kslot], mrows, irows, kslot
@@ -426,68 +433,96 @@ class Dsv32Runner(TpuSpmdRunner):
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
         self.model_path, self.mtp_enabled, self._plan_ready = "", False, False
-        self.dsv32_config = self.memory = self.kv = self.weights = self.runtime = self.stage = self._layer_exec = None
+        self.dsv32_config = self.memory = self.kv = self.weights = self.runtime = self.stage = self._layer_exec = self._lm_head_2d = None
         self.pool_num_blocks: Dict[str, int] = {}
         self.pool_page_tokens: Dict[str, int] = {}
         self.pool_bytes: Dict[str, int] = {}
     @property
     def layer_exec(self) -> Any: return self._layer_exec
     def init_plan(self) -> None:
-        if type(mp := self.config.get("model_path")) is not str or not mp: raise ValueError("init config requires model_path (str)")
+        mp = self.config["model_path"] if "model_path" in self.config else None
+        if type(mp) is not str or not mp: raise ValueError("init config requires model_path (str)")
         self.model_path = mp
         cfg = Dsv32Config.from_checkpoint(mp)
-        if (hack := self.config.get("hack_layer_num")) is not None:
+        if (hack := (self.config["hack_layer_num"] if "hack_layer_num" in self.config else None)) is not None:
             if type(hack) is not int or not 1 <= hack <= cfg.num_hidden_layers: raise ValueError(f"hack_layer_num out of [1, {cfg.num_hidden_layers}]: {hack!r}")
             if hack < cfg.num_hidden_layers:
                 cfg = dataclasses.replace(cfg, num_hidden_layers=hack, first_k_dense_replace=min(cfg.first_k_dense_replace, hack))
                 cfg.validate()
         self.dsv32_config, self.memory, self.stage = cfg, Dsv32MemoryModel(cfg), pps.resolve_stage_config(self.config, cfg.num_hidden_layers)
-        self.layers, self.is_first_stage, self.is_last_stage, self.mtp_enabled, raw = tuple(self.stage.loaded_layers()), self.stage.is_first_stage, self.stage.is_last_stage, bool(self.stage.is_last_stage and self.config.get("mtp_enabled", False)), self.config.get("pools")
+        self.layers, self.is_first_stage, self.is_last_stage = tuple(self.stage.loaded_layers()), self.stage.is_first_stage, self.stage.is_last_stage
+        self.mtp_enabled = bool(self.stage.is_last_stage and (self.config["mtp_enabled"] if "mtp_enabled" in self.config else False))
+        raw = self.config["pools"] if "pools" in self.config else None
         if type(raw) is not dict or set(raw) != set(KV_TAGS): raise ValueError("init config requires pools dict {mla_kv, indexer_kv}")
         self.pool_num_blocks, self.pool_page_tokens, self.pool_bytes = {}, {}, {}
         for tag in KV_TAGS:
             e = raw[tag] if type(raw[tag]) is dict else {"num_blocks": raw[tag]}
-            self.pool_num_blocks[tag], self.pool_page_tokens[tag] = positive_pool_field(tag, "num_blocks", e.get("num_blocks")), positive_pool_field(tag, "page_size", e.get("page_size"), DEFAULT_PAGE_TOKENS)
+            nb_v = e["num_blocks"] if "num_blocks" in e else None
+            ps_v = e["page_size"] if "page_size" in e else None
+            self.pool_num_blocks[tag], self.pool_page_tokens[tag] = positive_pool_field(tag, "num_blocks", nb_v), positive_pool_field(tag, "page_size", ps_v, DEFAULT_PAGE_TOKENS)
             self.pool_bytes[tag] = self.memory.pool_bytes(tag, self.pool_num_blocks[tag], self.pool_page_tokens[tag])
         self.page_size, self._plan_ready = self.pool_page_tokens[TAG_MLA_KV], True
     def init(self) -> None:
         if not self._plan_ready: self.init_plan()
         jax, _, _ = sbind.require_worker_jax()
-        devs = list(jax.devices())[:1] if self.config.get("stage_device_rotate") is False else list(jax.devices())
+        rot = self.config["stage_device_rotate"] if "stage_device_rotate" in self.config else None
+        devs = list(jax.devices())[:1] if rot is False else list(jax.devices())
         assert self.dsv32_config is not None and self.stage is not None
+        self._lm_head_2d = None
         self.weights = load_dsv32_weights(self.dsv32_config, self.config, self.stage, devs)
         self.kv = Dsv32KvPools(self.dsv32_config, self.stage, self.pool_num_blocks, self.pool_page_tokens, layer_devices=self.weights.layer_devices, device0=devs[0])
         self.register_kv_wire(self.kv.wire_descs, aliases={"default": TAG_MLA_KV}, default_tag=TAG_MLA_KV, label="dsv32 kv")
-        self.runtime, self._weights_ready = Dsv32Runtime(self.dsv32_config, self.weights, self.kv, self.stage, use_gmm_v2=bool(self.config.get("use_gmm_v2", True))), True
+        gmm_v2 = bool(self.config["use_gmm_v2"] if "use_gmm_v2" in self.config else True)
+        self.runtime, self._weights_ready = Dsv32Runtime(self.dsv32_config, self.weights, self.kv, self.stage, use_gmm_v2=gmm_v2), True
         self._layer_exec = self.runtime._layer_exec
-        self._init_async_runner(self.config, chain_name="dsv32_async", capacity=int(self.config.get("max_num_seqs", 64)), row_width=1)
+        cap = int(self.config["max_num_seqs"] if "max_num_seqs" in self.config else 64)
+        self._init_async_runner(self.config, chain_name="dsv32_async", capacity=cap, row_width=1, reset_fn=self._on_async_reset)
+    def _on_async_reset(self, _dropped: List[int]) -> None:
+        if self.kv is not None: self.kv.reset_all()
+        self._future_token_ids_map = None
     def _run_hidden(self, inputs: Dict[str, Any], hidden_in: Any = None, *, use_device_ids: bool = True) -> Any:
         if not self._plan_ready or not self._weights_ready or self.runtime is None or self.stage is None or self.weights is None: raise RuntimeError("Dsv32Runner forward before init()")
         bmeta.validate_forward_batch(inputs, tuple(bmeta.PoolGeometry(self.pool_page_tokens[t], self.pool_num_blocks[t], t) for t in KV_TAGS), error=ValueError)
         sl, cu, lim = inputs[INPUT_SEQ_LENS], inputs[INPUT_CU_SEQLENS], int(self.weights.rope_cos[self.weights.device0].shape[0])
-        if any(int(s) < 0 for s in sl) or (lim > 0 and (any(int(s) + (int(cu[i + 1]) - int(cu[i])) > lim for i, s in enumerate(sl)) or ((pos := inputs.get(INPUT_POSITIONS)) is not None and (len(pos) != len(inputs[INPUT_TOKEN_IDS]) or any(not 0 <= int(p) < lim for p in pos))))): raise ValueError(f"seq_lens/kv_after/positions invalid for limit {lim}")
+        pos = inputs[INPUT_POSITIONS] if INPUT_POSITIONS in inputs else None
+        if any(int(s) < 0 for s in sl) or (lim > 0 and (any(int(s) + (int(cu[i + 1]) - int(cu[i])) > lim for i, s in enumerate(sl)) or (pos is not None and (len(pos) != len(inputs[INPUT_TOKEN_IDS]) or any(not 0 <= int(p) < lim for p in pos))))): raise ValueError(f"seq_lens/kv_after/positions invalid for limit {lim}")
         if hidden_in is None:
             if not self.stage.is_first_stage: raise ValueError("is_first_stage=False requires hidden_states")
             h0 = self.runtime.embed_tokens(inputs[INPUT_TOKEN_IDS], resolve_ids_fn=self.resolve_device_input_ids if use_device_ids else None)
         else: h0 = bfw.wire_to_jax(hidden_in, self.weights.layer_devices[self.stage.layer_start] if self.stage.num_stage_layers > 0 else self.weights.device0).astype(sbind.require_worker_jax()[2].bfloat16)
         return self.runtime.forward_hidden(h0, inputs, is_last_stage=self.stage.is_last_stage)
+    def _lm_head_matrix(self) -> Any:
+        if self._lm_head_2d is not None: return self._lm_head_2d
+        if self.weights is None or self.weights.lm_head is None: return None
+        lm = self.weights.lm_head
+        if lm.scale is None: self._lm_head_2d = lm.w.T
+        else:
+            assert self.dsv32_config is not None
+            self._lm_head_2d = sbind.blockwise_dequant_fp8_to_bf16_jax(lm.w, lm.scale, self.dsv32_config.quant.weight_block_size, out_dtype="bfloat16").T
+        return self._lm_head_2d
     def _update_future_tokens(self, inputs: Mapping[str, Any], out_dev: Any) -> None:
         if self.token_substitutor is None or not self.token_substitutor.enabled or self.weights is None or self.stage is None or not self.stage.is_last_stage:
             return
-        if str(inputs.get(INPUT_MODE) or "decode") != "decode":
+        mode = inputs[INPUT_MODE] if INPUT_MODE in inputs else None
+        if str(mode or "decode") != "decode":
             return
-        self.update_future_map_greedy(out_dev, self.weights.lm_head, inputs, int(out_dev.shape[0]), sharding_or_device=self.weights.device0)
-    def _dispatch_step(self, inputs: Dict[str, Any]) -> Tuple[Any, Any, Dict[str, Any]]:
-        try: out = self._run_hidden(inputs, inputs.get("hidden_states") if (self.stage is not None and not self.stage.is_first_stage) else None)
+        self.update_future_map_greedy(out_dev, self._lm_head_matrix(), inputs, int(out_dev.shape[0]), sharding_or_device=self.weights.device0)
+    def _dispatch_step(self, inputs: Dict[str, Any]) -> Tuple[Any, Any, achain.ForwardMeta]:
+        hin = (inputs["hidden_states"] if "hidden_states" in inputs else None) if (self.stage is not None and not self.stage.is_first_stage) else None
+        try: out = self._run_hidden(inputs, hin)
         except (RuntimeError, ValueError, TypeError, KeyError) as exc: raise achain.PreEnqueueError(str(exc)) from exc
         assert self.dsv32_config is not None
         tot = int(inputs[INPUT_CU_SEQLENS][-1])
         self._update_future_tokens(inputs, out)
-        return out, None, achain.make_forward_meta(total_tokens=tot, bucket_rows=tot, hidden_size=int(self.dsv32_config.hidden_size), mode=inputs.get(INPUT_MODE), num_seqs=len(inputs[INPUT_SEQ_LENS]))
-    def forward(self, inputs: Dict[str, Any]) -> Dict[str, Any]: return super().forward(inputs) if self.async_enabled else {"hidden_states": bfw.jax_to_wire(self._run_hidden(inputs, inputs.get("hidden_states") if (self.stage is not None and not self.stage.is_first_stage) else None))}
+        mode = inputs[INPUT_MODE] if INPUT_MODE in inputs else None
+        return out, None, achain.make_forward_meta(total_tokens=tot, bucket_rows=tot, hidden_size=int(self.dsv32_config.hidden_size), mode=mode, num_seqs=len(inputs[INPUT_SEQ_LENS]))
+    def forward(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
+        if self.async_enabled: return super().forward(inputs)
+        hin = (inputs["hidden_states"] if "hidden_states" in inputs else None) if (self.stage is not None and not self.stage.is_first_stage) else None
+        return {"hidden_states": bfw.jax_to_wire(self._run_hidden(inputs, hin))}
     def forward_stage(self, hidden_or_inputs: Any, inputs: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if inputs is None and type(hidden_or_inputs) is not dict: raise TypeError("Dsv32Runner.forward_stage requires inputs dict")
-        eff_in, hin = (dict(hidden_or_inputs), hidden_or_inputs.get("hidden_states")) if inputs is None else (inputs, hidden_or_inputs)
+        eff_in, hin = (dict(hidden_or_inputs), hidden_or_inputs["hidden_states"] if "hidden_states" in hidden_or_inputs else None) if inputs is None else (inputs, hidden_or_inputs)
         return {"hidden_states": bfw.jax_to_wire(self._run_hidden(eff_in, hin, use_device_ids=False))}
     def _mtp_pending(self, op: str) -> Dict[str, Any]:
         p = pending_by_segment(PENDING, "mtp_draft_pool")
@@ -499,6 +534,6 @@ class Dsv32Runner(TpuSpmdRunner):
         del inputs
         return self._mtp_pending("mtp_commit")
     def state(self) -> Dict[str, Any]:
-        extra: Dict[str, Any] = {"plan_ready": bool(self._plan_ready), "mtp_enabled": bool(self.mtp_enabled), "tp_size": 1, "loaded_layers": list(self.layers), "faces": [f.as_dict() for f in FACES], "pending": [p.as_dict() for p in PENDING], **({"config": self.dsv32_config.summary()} if self.dsv32_config is not None else {}), **({"memory": self.memory.summary(), "pools": {t: {"num_blocks": self.pool_num_blocks.get(t), "page_tokens": self.pool_page_tokens.get(t), "bytes": self.pool_bytes.get(t)} for t in KV_TAGS}} if self.memory is not None else {}), **({"layer_compile": self._layer_exec.stats()} if self._layer_exec is not None else {})}
+        extra: Dict[str, Any] = {"plan_ready": bool(self._plan_ready), "mtp_enabled": bool(self.mtp_enabled), "tp_size": 1, "loaded_layers": list(self.layers), "faces": [f.as_dict() for f in FACES], "pending": [p.as_dict() for p in PENDING], **({"config": self.dsv32_config.summary()} if self.dsv32_config is not None else {}), **({"memory": self.memory.summary(), "pools": {t: {"num_blocks": self.pool_num_blocks[t] if t in self.pool_num_blocks else None, "page_tokens": self.pool_page_tokens[t] if t in self.pool_page_tokens else None, "bytes": self.pool_bytes[t] if t in self.pool_bytes else None} for t in KV_TAGS}} if self.memory is not None else {}), **({"layer_compile": self._layer_exec.stats()} if self._layer_exec is not None else {})}
         return self.base_state_panel(extra)
 def runner_factory(config: Dict[str, Any]) -> Dsv32Runner: return Dsv32Runner(config)

@@ -5,9 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import json
 import os
+import sys
 from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from rtp_llm.tpu.worker.core import prefill_contract
 from rtp_llm.tpu.worker.modules.base import linear as mod_linear, rope as mod_rope
 from rtp_llm.tpu.worker.runtime import batch_meta as rt_meta, spmd_mesh as rt_mesh
 from rtp_llm.tpu.worker.runtime.spmd_runner import resolve_spmd_plan
@@ -29,6 +31,8 @@ ROPE_DEFAULT_SECTION = (11, 11, 10)
 DEFAULT_KV_PAGE_TOKENS = 16
 DEFAULT_DECODE_BUCKETS = (1, 2, 4, 8, 16, 32, 64)
 DEFAULT_PREFILL_TOKEN_BUCKETS = (128, 256, 512, 1024, 2048, 4096, 8192)
+DEFAULT_PREFILL_Q_BUCKETS = prefill_contract.DEFAULT_PREFILL_Q_BUCKETS
+Q_CHUNK = prefill_contract.Q_CHUNK
 TAG_GDN_STATE = "gdn_state"
 TAG_FULL_ATTN_KV = "full_attn_kv"
 TAG_DRAFT_KV = "draft_kv"
@@ -496,6 +500,8 @@ def resolve_runner_mode(cfg_map: Optional[Mapping[str, Any]], qcfg: Qwen35Config
         vis: Optional[int] = int(cfg["visible_devices"])
     elif cfg.get("device_indices") is not None:
         vis = len(rt_mesh.select_worker_devices(w_sb.require_worker_jax()[0].devices(), cfg))
+    elif "jax" in sys.modules:
+        vis = len(w_sb.require_worker_jax()[0].devices())
     else:
         vis = None
     mc = resolve_spmd_plan(cfg, is_moe=qcfg.is_moe, supports_pp=True, visible_devices=vis).mode
@@ -509,5 +515,73 @@ def resolve_runner_mode(cfg_map: Optional[Mapping[str, Any]], qcfg: Qwen35Config
                 f"prefill/decode require matching EP topology ({mc.prefill_mode!r} vs {mc.decode_mode!r})"
             )
     return mc
+
+
+def resolve_qwen35_s_max(cfg_map: Optional[Mapping[str, Any]], *, gdn_slots: int = 64) -> int:
+    slots = max(1, int(gdn_slots))
+    if cfg_map is not None:
+        for key in ("prefill_s_max", "prefill_seq_capacity", "spmd_prefill_seq_cap"):
+            if (raw := cfg_map.get(key)) is not None and int(raw) > 0:
+                return max(1, min(slots, int(raw)))
+    pd_role = str((cfg_map or {}).get("pd_role") or "").strip().lower()
+    max_ctx = int((cfg_map or {}).get("max_context_batch_size") or 0)
+    if max_ctx == 1 or (pd_role == "prefill" and max_ctx <= 0):
+        return 1
+    if max_ctx > 1:
+        return max(1, min(slots, max_ctx, prefill_contract.DEFAULT_S_MAX))
+    return max(1, min(slots, prefill_contract.DEFAULT_S_MAX))
+
+
+def resolve_qwen35_prefill_contract(
+    cfg: Qwen35Config,
+    cfg_map: Optional[Mapping[str, Any]],
+    *,
+    pages_per_rank: int,
+    page_tokens: int,
+    cp_size: int = 1,
+    tp_size: int = 1,
+    gdn_slots: int = 64,
+    kv_num_blocks: Optional[int] = None,
+    assert_no_runtime_compile: Optional[bool] = None,
+) -> prefill_contract.PrefillContractSpec:
+    cp_s, tp_s = max(1, int(cp_size)), max(1, int(tp_size))
+    ps, ppr = max(1, int(page_tokens)), max(1, int(pages_per_rank))
+    pre_cap = max(1, int(kv_num_blocks) if (cp_s > 1 and kv_num_blocks is not None) else (ppr * cp_s if cp_s > 1 else ppr))
+    raw_qb = None if not cfg_map else cfg_map.get("prefill_token_buckets")
+    if raw_qb:
+        qb = rt_meta.positive_buckets(raw_qb, "prefill_token_buckets")
+    else:
+        base_qb = prefill_contract.DEFAULT_PREFILL_Q_BUCKETS
+        if cp_s > 1:
+            valid_qb = tuple(b for b in base_qb if b % cp_s == 0 and (b // cp_s) >= 64)
+            qb = valid_qb if valid_qb else (max(base_qb[-1], 64 * cp_s),)
+        else:
+            qb = base_qb
+    p_max_ov: Optional[int] = None
+    if cfg_map is not None:
+        for key in ("pages_per_seq", "decode_pages_per_seq"):
+            if (raw_p := cfg_map.get(key)) is not None and int(raw_p) > 0:
+                p_max_ov = int(raw_p)
+                break
+    if p_max_ov is not None:
+        p_max = p_max_ov
+    else:
+        p_max = max(1, min(pre_cap, prefill_contract.compute_p_max(int(cfg.max_position_embeddings), ps, kv_num_blocks=pre_cap, align=1)))
+    s_max = resolve_qwen35_s_max(cfg_map, gdn_slots=gdn_slots)
+    assert_nrc = (
+        bool(rt_meta.resolve_flag(cfg_map, "assert_no_runtime_compile", default=True, env_key="TPU_QWEN35_ASSERT_NO_RUNTIME_COMPILE").value)
+        if assert_no_runtime_compile is None
+        else bool(assert_no_runtime_compile)
+    )
+    return prefill_contract.PrefillContractSpec(
+        q_buckets=qb,
+        q_chunk=max(qb),
+        p_max=p_max,
+        s_max=s_max,
+        page_size=ps,
+        cp_size=cp_s,
+        tp_size=tp_s,
+        assert_no_runtime_compile=assert_nrc,
+    )
 
 

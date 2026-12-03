@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import os
 import re
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from rtp_llm.tpu.worker.runtime import bf16_wire, spmd_mesh
 from rtp_llm.tpu.worker.runtime.kv_pools import NULL_SLOT
@@ -27,6 +27,108 @@ from rtp_llm.tpu.worker.models.kimi.config import (
 
 _LYR = r"^model\.layers\.(?P<L>\d+)\."
 _ATTN = r"^model\.layers\.(?P<L>\d+)\.self_attn\."
+
+
+class KimiLayerWeights(NamedTuple):
+    norms: Tuple[Any, Any]
+    attn: Tuple[Any, ...]
+    ffn: Tuple[Any, ...]
+
+
+class KimiPhaseWeights(NamedTuple):
+    embed: Any
+    norm: Any
+    layers: Tuple[KimiLayerWeights, ...]
+
+
+@dataclass(frozen=True)
+class KimiPreparedBatch:
+    routes: Tuple[Any, ...]
+    mode: str
+    total_tokens: int
+
+
+@dataclass(frozen=True)
+class KimiCpPrefillStaged:
+    total_actual: int
+    t_bucket: int
+    tok_ids: Any
+    q_pos: Any
+    q_seq_id: Any
+    valid: Any
+    w_rows: Any
+    w_valid: Any
+    pref_pages: Any
+    pref_lens: Any
+    seq_slots: Any
+    win_idx: Any
+    tok_seq_idx: Any
+    tok_first: Any
+    tok_last: Any
+    write_mask: Any
+    final_idx: Any
+    num_slots: int
+    last_tok_idx: Any = None
+    n_valid_seqs: int = 1
+    mega_ok: bool = False
+
+
+@dataclass(frozen=True)
+class KimiDpDecodeStaged:
+    b_actual: int
+    b_bucket: int
+    tok_ids: Any
+    kv_ends: Any
+    valid: Any
+    slot_global: Any
+    slot_local: Any
+    pages_local: Any
+    pages_global: Any
+    w_row_local: Any
+    w_row_global: Any
+    seq_gather_idx: Any
+    max_pages: int
+    pages_per_rank: int
+    slots_per_rank: int
+
+
+@dataclass(frozen=True)
+class KimiStepPrepared:
+    phase: str
+    main_b: int
+    bsz_b: int
+    pp_b: int
+    seq_gather_idx: Any
+    tok_d: Any
+    kda_meta: Any
+    mla_meta: Any
+    actual_tokens: int
+    mega_ok: bool
+    last_tok_idx: Any = None
+    n_valid_seqs: int = 1
+
+
+@dataclass
+class _PrefetchState:
+    gid: Optional[int] = None
+    fut: Any = None
+
+
+@dataclass
+class _PendingExpertBuf:
+    w13: Any
+    w2: Any
+    seen: Set[Tuple[str, int]] = field(default_factory=set)
+
+
+def _copy_state_slot_fn(arr: Any, sr: Any, ds: Any) -> Any:
+    return arr.at[ds].set(arr[sr])
+
+
+def _zero_state_slots_mask_fn(arr: Any, mask: Any) -> Any:
+    _, jnp, _ = _jax_triad()
+    m = mask.reshape((int(arr.shape[0]),) + (1,) * (arr.ndim - 1))
+    return jnp.where(m, jnp.zeros((), arr.dtype), arr)
 
 
 class KimiDevicePools:
@@ -107,13 +209,18 @@ class KimiDevicePools:
 
     def copy_state_slot(self, src_s: int, tgt_s: int) -> None:
         sr, ds = self._vslot(src_s, True), self._vslot(tgt_s, False)
-        self._upd((self._recurrent, self._conv), self.binding.kda_state.layers, lambda a: a.at[ds].set(a[sr]))
+        _, jnp, _ = _jax_triad()
+        self._upd((self._recurrent, self._conv), self.binding.kda_state.layers, _copy_state_slot_fn, jnp.int32(sr), jnp.int32(ds))
 
     def zero_state_slots(self, slots: Iterable[int]) -> None:
         sl = [self._vslot(s, True) for s in slots]
         if sl:
+            import numpy as np
+
             _, jnp, _ = _jax_triad()
-            self._upd((self._recurrent, self._conv), self.binding.kda_state.layers, lambda a, ix: a.at[ix].set(0), jnp.asarray(sl, dtype=jnp.int32))
+            mask = np.zeros((int(self.binding.kda_state.num_slots),), dtype=np.bool_)
+            mask[sl] = True
+            self._upd((self._recurrent, self._conv), self.binding.kda_state.layers, _zero_state_slots_mask_fn, jnp.asarray(mask, dtype=jnp.bool_))
 
     def reset_all(self) -> None:
         self._spmd_epoch += 1
@@ -373,7 +480,7 @@ def load_device_layers(
         else:
             spec[k] = (shp, _leaf_dtype(k))
     for lyr, mats in sorted(exps.items()):
-        if any(set(mats.get(mt, {})) != want for mt in ("w1", "w3", "w2")):
+        if any(set(mats[mt] if mt in mats else {}) != want for mt in ("w1", "w3", "w2")):
             raise KimiWeightDeviceError(f"layer {lyr} expert coverage incomplete")
         inter, hidden = int(mats["w1"][0][0]), int(mats["w1"][0][1])
         spec[f"layers.{lyr}.moe.w13"] = ((cfg.num_experts, hidden, 2 * inter), "bf16")
@@ -381,9 +488,9 @@ def load_device_layers(
     order = sorted(groups)
     nxt_g = {g: order[i + 1] for i, g in enumerate(order[:-1])}
     cache: Dict[str, Any] = {}
-    st: Dict[str, Any] = {"gid": None, "fut": None}
+    st = _PrefetchState()
     leaves: Dict[str, Any] = {}
-    pending: Dict[int, Dict[str, Any]] = {}
+    pending: Dict[int, _PendingExpertBuf] = {}
 
     def _put(a: Any, k: str) -> Any:
         tgt = device_of(k) if device_of is not None else device
@@ -391,7 +498,7 @@ def load_device_layers(
 
     def _fetch(gid: int) -> Dict[str, Any]:
         return safetensors_io.read_tensors_batch(
-            model_dir, [refs[by_k[k]] for k in groups.get(gid, ())], bf16_as_u16=True, allow_lru=False, error=KimiWeightError
+            model_dir, [refs[by_k[k]] for k in (groups[gid] if gid in groups else ())], bf16_as_u16=True, allow_lru=False, error=KimiWeightError
         )
 
     def _obtain(k: str, pool: ThreadPoolExecutor) -> Any:
@@ -402,18 +509,18 @@ def load_device_layers(
         if n not in cache:
             gid = _natural_layer_key(k)[0]
             cache.clear()
-            fut = st["fut"]
-            st["fut"] = None
-            if fut is not None and st["gid"] == gid:
+            fut = st.fut
+            st.fut = None
+            if fut is not None and st.gid == gid:
                 cache.update(fut.result())
             else:
                 if fut is not None:
                     fut.result()
                 cache.update(_fetch(gid))
-            ng = nxt_g.get(gid)
+            ng = nxt_g[gid] if gid in nxt_g else None
             if ng is not None:
-                st["gid"] = ng
-                st["fut"] = pool.submit(_fetch, ng)
+                st.gid = ng
+                st.fut = pool.submit(_fetch, ng)
         arr = cache.pop(n)
         if ref.dtype == "BF16" and _leaf_dtype(k) != "bf16":
             arr = bf16_wire.bf16_u16_to_f32(arr)
@@ -427,18 +534,20 @@ def load_device_layers(
                     lyr, exp, mat = int(m.group(1)), int(m.group(2)), m.group(3)
                     w13_sp, w2_sp = spec[f"layers.{lyr}.moe.w13"][0], spec[f"layers.{lyr}.moe.w2"][0]
                     inter = int(w2_sp[1])
-                    buf = pending.setdefault(
-                        lyr, {"w13": np.empty(w13_sp, np.uint16), "w2": np.empty(w2_sp, np.uint16), "seen": set()}
-                    )
+                    buf = pending[lyr] if lyr in pending else None
+                    if buf is None:
+                        buf = pending[lyr] = _PendingExpertBuf(
+                            w13=np.empty(w13_sp, np.uint16), w2=np.empty(w2_sp, np.uint16)
+                        )
                     u16_t = bf16_wire.as_bf16_u16(_obtain(k, pool), preserve_special=True).T
                     if mat == "w2":
-                        buf["w2"][exp] = u16_t
+                        buf.w2[exp] = u16_t
                     else:
                         sl = slice(0, inter) if mat == "w1" else slice(inter, None)
-                        buf["w13"][exp, :, sl] = u16_t
-                    buf["seen"].add((mat, exp))
-                    if len(buf["seen"]) == 3 * cfg.num_experts:
-                        for mk, ba in ((f"layers.{lyr}.moe.w13", buf["w13"]), (f"layers.{lyr}.moe.w2", buf["w2"])):
+                        buf.w13[exp, :, sl] = u16_t
+                    buf.seen.add((mat, exp))
+                    if len(buf.seen) == 3 * cfg.num_experts:
+                        for mk, ba in ((f"layers.{lyr}.moe.w13", buf.w13), (f"layers.{lyr}.moe.w2", buf.w2)):
                             am = lax.bitcast_convert_type(_put(ba, mk), jnp.bfloat16)
                             if quant_moe_fn is None:
                                 leaves[mk] = am
@@ -457,8 +566,8 @@ def load_device_layers(
                         leaves[k] = lax.bitcast_convert_type(_put(u_w, k), jnp.bfloat16)
         finally:
             cache.clear()
-            if st["fut"] is not None:
-                st["fut"].cancel()
+            if st.fut is not None:
+                st.fut.cancel()
     if pending or {k for k in leaves if not k.endswith("_scale")} != set(spec):
         raise KimiWeightDeviceError("materialized leaves mismatch device spec")
     return KimiDeviceWeights(leaves, "self_load")
