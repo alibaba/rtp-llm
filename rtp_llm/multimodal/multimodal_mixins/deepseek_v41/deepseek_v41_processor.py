@@ -408,6 +408,7 @@ def _preprocess_rgb_on_device(
     (bit-exact); when that entry declines, the original allocation runs and
     copies into out.
     """
+    from rtp_llm.models_py.modules.dsv41.vision_pinned_h2d import pinned_rgb_to_device
     from rtp_llm.models_py.modules.dsv41.vision_preprocess_triton import (
         is_supported_shape,
         preprocess_rgb_u8,
@@ -425,7 +426,7 @@ def _preprocess_rgb_on_device(
     with torch.cuda.device(device), cuda_graph_gate.operation():
         if torch.cuda.is_current_stream_capturing():
             raise ValueError("V4.1 GPU preprocessing cannot run inside CUDA capture")
-        pixels = rgb.to(device=device)
+        pixels = pinned_rgb_to_device(rgb, device)
         if out is not None:
             patches = target_hw[0] // patch_size * (target_hw[1] // patch_size)
             if preprocess_rgb_u8_into(

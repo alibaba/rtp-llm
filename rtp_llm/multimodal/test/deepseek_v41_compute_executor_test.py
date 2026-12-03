@@ -99,6 +99,7 @@ class FixedPolicyTest(unittest.TestCase):
 
     def test_isolated_patch_input_matches_cpu_preprocess_output(self):
         from PIL import Image
+
         from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor import (
             preprocess_image,
         )
@@ -258,13 +259,35 @@ class FixedPolicyTest(unittest.TestCase):
                 self.model,
                 "_ds_graph_capture",
                 side_effect=lambda *args: dict(charged=60, done=mock.Mock()),
-            ),
+            ) as capture,
         ):
-            self.assertIsNone(
-                self.model._encode_images_ds_graph([], chunks, [None, None], None)
-            )
+            for _ in range(2):
+                self.assertIsNone(
+                    self.model._encode_images_ds_graph([], chunks, [None, None], None)
+                )
+            self.assertEqual(capture.call_count, 2)
         self.assertEqual(len(self.model._ds_graph_cache), 1)
         self.assertEqual(len(self.model._ds_graph_failed), 1)
+        self.assertTrue(
+            self.model._ds_graph_failed.keys().isdisjoint(self.model._ds_graph_cache)
+        )
+
+
+class PinnedRgbUploadTest(unittest.TestCase):
+    def test_busy_slots_fall_back_to_pageable_copy(self):
+        from rtp_llm.models_py.modules.dsv41 import vision_pinned_h2d as upload
+
+        rgb = torch.zeros((2, 2, 3), dtype=torch.uint8)
+        device = torch.device("cuda:0")
+        slots = [{"busy": True} for _ in range(upload._MAX_SLOTS)]
+        with (
+            mock.patch.dict(os.environ, {"V41_VISION_PINNED_H2D": "1"}),
+            mock.patch.dict(upload._POOLS, {0: slots}, clear=True),
+            mock.patch.object(torch.Tensor, "to", autospec=True) as copy,
+        ):
+            self.assertIs(upload.pinned_rgb_to_device(rgb, device), copy.return_value)
+            copy.assert_called_once_with(device=device)
+        self.assertTrue(all(slot["busy"] for slot in slots))
 
 
 class SharedMemoryOwnershipTest(unittest.TestCase):
