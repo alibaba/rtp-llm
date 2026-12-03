@@ -3,8 +3,8 @@
   "files": {
     "aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsSystem.cpp": {
       "before_sha256": "b0a36c887250491985df4e75a4c87243db64b37371b7f7df06bdcb6a30274ea1",
-      "after_sha256": "7a3b135f657263ef71078684636616c5e98c80d6a8ec30929b44ee84e6370a82"
+      "after_sha256": "ffa8c96b22bfefd44b5c17d963f8b8e2b8533413a396e548501927e9a2747b8b"
     }
   },
-  "patch_sha256": "9dcf1061addacb8b272e7ddb4692ac3ba4f70828755713fdedf932ee6aa69570"
+  "patch_sha256": "3580e29a1438dca2925145801936316c51c05b43e2718e1b183726aa6f948235"
 }

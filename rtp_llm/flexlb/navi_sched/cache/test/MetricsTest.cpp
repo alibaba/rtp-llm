@@ -14,6 +14,8 @@
 #include "kmonitor/client/KMonitorFactory.h"
 #include "kmonitor/client/KMonitorWorker.h"
 #include "kmonitor/client/core/MetricsSystem.h"
+#include "kmonitor/client/net/BaseAgentClient.h"
+#include "kmonitor/client/sink/FlumeSink.h"
 #include "kmonitor/client/core/MetricsConfig.h"
 #include "kmonitor/client/core/MetricsCollector.h"
 #include "kmonitor/client/common/Util.h"
@@ -267,6 +269,107 @@ public:
 private:
     std::ofstream _output;
 };
+
+// Exercise the production FlumeSink formatter rather than inspecting its input
+// records. The downstream check deliberately retains only integer seconds.
+class WireCaptureAgent : public kmonitor::BaseAgentClient {
+public:
+    explicit WireCaptureAgent(const std::string &path) : _output(path) {}
+    bool AppendBatch(const kmonitor::BatchFlumeEventPtr &events) override {
+        for (const auto *event : *events->Get()) { _output << event->GetBody() << '\n'; }
+        _output.flush();
+        return _output.good();
+    }
+    bool Started() const override { return true; }
+    bool Init() override { return _output.good(); }
+    void Close() override {}
+    bool ReConnect() override { return true; }
+private:
+    std::ofstream _output;
+};
+}
+
+TEST(CacheMetricsExitDeathTest, FlumeWireKeepsPublishedAndFinalSamplesAtSecondPrecision) {
+    std::string output = autil::EnvUtil::getEnv("TEST_TMPDIR", autil::EnvUtil::getEnv("GET_TEMP_DATA_PATH", "."))
+        + "/navi-cache-exit-wire-XXXXXX";
+    const int fd = mkstemp(output.data());
+    ASSERT_GE(fd, 0);
+    close(fd);
+    const auto child = [&]() {
+        kmonitor::KMonitorFactory::Shutdown();
+        autil::EnvGuard enabled("NAVI_SCHED_CACHE_KMON_ENABLE", "true");
+        autil::EnvGuard address("NAVI_SCHED_CACHE_KMON_SINK_ADDRESS", "127.0.0.1");
+        autil::EnvGuard service("NAVI_SCHED_CACHE_KMON_SERVICE", "wire_cache");
+        auto metrics = createMetrics("cache_client");
+        auto *worker = kmonitor::KMonitorFactory::GetWorker();
+        auto *system = worker->getMetricsSystem();
+        system->timer_thread_ptr_->stop();
+        system->send_thread_ptr_->stop();
+        auto sink = std::make_shared<kmonitor::FlumeSink>("default", new WireCaptureAgent(output));
+        if (!sink->Init()) { std::_Exit(91); }
+        worker->AddSink(sink);
+        system->SetRandomTime(0);
+        // Test-only alignment gives a large deterministic margin within one
+        // real second. Production shutdown has no wait or clock override.
+        const auto fraction = autil::TimeUtility::currentTime() % 1000000;
+        if (fraction > 250000) {
+            std::this_thread::sleep_for(std::chrono::microseconds(1100000 - fraction));
+        }
+        reportClientOperation(metrics.events, 2, 0, 335544320, 1.25);
+        reportClientReadSuccess(metrics.events, 645, 335544320);
+        const auto now = autil::TimeUtility::currentTime();
+        system->OnTimerEvent(now);
+        system->SendEvent(now); // already delivered; shutdown cannot unsend it
+        reportClientOperation(metrics.events, 2, 0, 289, 2.5);
+        reportClientReadSuccess(metrics.events, 1, 289);
+        metrics = {};
+        std::exit(0);
+    };
+    ASSERT_EXIT(child(), ::testing::ExitedWithCode(0), "");
+    std::ifstream input(output);
+    std::map<std::string, std::map<int64_t, std::string>> seconds;
+    std::string line;
+    while (std::getline(input, line)) {
+        std::istringstream record(line);
+        std::string metric, value;
+        int64_t milliseconds;
+        record >> metric >> milliseconds >> value;
+        if (metric.find("read_success") != std::string::npos
+            || (metric.find("client_payload_bytes_per_second") != std::string::npos
+                && line.find("operation=2") != std::string::npos && line.find("status=0") != std::string::npos)) {
+            seconds[metric][milliseconds / 1000] = value; // ingestion last-write behavior
+        }
+    }
+    unlink(output.c_str());
+    const auto gaugeTotals = [&](const std::string &metric) {
+        double sum = 0, count = 0;
+        for (const auto &[second, value] : seconds.at("wire_cache.cache." + metric)) {
+            std::istringstream fields(value);
+            std::string field;
+            std::vector<double> statistics;
+            while (std::getline(fields, field, '_')) { statistics.push_back(std::stod(field)); }
+            if (statistics.size() != 5) { return std::make_pair(-1.0, -1.0); }
+            sum += statistics[1];
+            count += statistics[4];
+        }
+        return std::make_pair(sum, count);
+    };
+    ASSERT_EQ(std::make_pair(335544609.0, 2.0), gaugeTotals("client_read_success_bytes"));
+    ASSERT_EQ(std::make_pair(646.0, 2.0), gaugeTotals("client_read_success_chunks"));
+    double readCount = 0, readBytes = 0;
+    for (const auto &[second, value] : seconds["wire_cache.cache.client_read_success_qps"]) {
+        readCount += std::stod(value);
+    }
+    for (const auto &[second, value] : seconds["wire_cache.cache.client_payload_bytes_per_second"]) {
+        readBytes += std::stod(value);
+    }
+    ASSERT_DOUBLE_EQ(2, readCount);
+    ASSERT_DOUBLE_EQ(335544609, readBytes);
+    for (const auto &[metric, points] : seconds) {
+        for (const auto &[second, value] : points) {
+            ASSERT_LE(second, autil::TimeUtility::currentTime() / 1000000 + 1);
+        }
+    }
 }
 
 TEST(CacheMetricsExitDeathTest, NormalExitDeliversQueuedSamplesAndClosedClientFinalReadDelete) {
@@ -363,7 +466,7 @@ TEST(CacheMetricsShutdownTest, StopIsIdempotentAndANewFactoryLifetimeStillFlushe
             reportClientReadSuccess(metrics, 4, 8192);
             system->Stop();
             ASSERT_EQ(2, sink->flushes);
-            ASSERT_GT(system->last_trigger_, firstFinalTimestamp);
+            ASSERT_GE(system->last_trigger_, firstFinalTimestamp);
             system->Stop();
             ASSERT_EQ(2, sink->flushes);
         }

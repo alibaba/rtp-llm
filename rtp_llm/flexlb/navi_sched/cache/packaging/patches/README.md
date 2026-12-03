@@ -1,6 +1,6 @@
 # KMonitor 正常退出补丁
 
-`kmonitor-graceful-shutdown-20261203.patch` 修复通用 SDK 的 `MetricsSystem::Stop`：停止原有采样和发送线程，取出全部已采样发布队列，再采集尚未采样的数据，通过原有 sink 发布并 Flush，最后才由正常的 `KMonitorFactory::Shutdown` 释放 source。析构和重复 Stop 幂等，同一 system 重启后的最终时间戳递增。SDK 不引用 cache。
+`kmonitor-graceful-shutdown-20261203.patch` 修复通用 SDK 的 `MetricsSystem::Stop`：停止原有采样和发送线程，取出全部已采样发布队列，再采集尚未采样的数据，通过原有 sink 发布并 Flush，最后才由正常的 `KMonitorFactory::Shutdown` 释放 source。析构和重复 Stop 幂等，尾部样本采用实际当前秒的下一整秒边界，偏移最多一秒，避免 agent 按秒存储时覆盖已发送样本。此约定不保证同一实际秒反复 Stop/Init/Stop 的多个退出区间均被保留。SDK 不引用 cache。
 
 原实现只停止线程并删除 source，发布队列及末次未采样事件均会丢失。`ManuallySnapshot` 每次仅发送一个排队样本，不能完整修复此问题。
 

@@ -1,14 +1,6 @@
 --- a/aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsSystem.cpp
 +++ b/aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsSystem.cpp
-@@ -7,6 +7,7 @@
- 
- #include "kmonitor/client/core/MetricsSystem.h"
- 
-+#include <algorithm>
- #include <chrono>
- #include <map>
- #include <random>
-@@ -49,6 +50,7 @@
+@@ -49,6 +49,7 @@
  }
  
  MetricsSystem::~MetricsSystem() {
@@ -16,7 +8,7 @@
      timer_thread_ptr_.reset();
      send_thread_ptr_.reset();
  }
-@@ -101,6 +103,9 @@
+@@ -101,6 +102,9 @@
  }
  
  void MetricsSystem::Stop() {
@@ -26,7 +18,7 @@
      if (timer_thread_ptr_) {
          timer_thread_ptr_->stop();
      }
-@@ -108,8 +113,26 @@
+@@ -108,8 +112,26 @@
          send_thread_ptr_->stop();
      }
      started_ = false;
@@ -39,12 +31,12 @@
 +        std::lock_guard<std::mutex> lock(queue_mutex_);
 +        pending.swap(publish_queue_);
 +    }
-+    // Use a distinct timestamp, including across Stop/Init on the same system,
-+    // so the final sample cannot overwrite an already collected sample.
-+    int64_t finalTimeMs = std::max(autil::TimeUtility::currentTimeInMilliSeconds(), last_trigger_ / 1000 + 1);
-+    if (!pending.empty()) {
-+        finalTimeMs = std::max(finalTimeMs, pending.back().first / 1000 + 1);
-+    }
++    // Periodic snapshots label the preceding interval with its ending second.
++    // Reports since that boundary form a final partial interval. Label it with
++    // the next actual second, since downstream agents retain second precision.
++    // This is bounded to one second; do not advance from a previous stop time.
++    const int64_t nowMs = autil::TimeUtility::currentTimeInMilliSeconds();
++    const int64_t finalTimeMs = (nowMs / 1000 + 1) * 1000;
 +    last_trigger_ = finalTimeMs * 1000;
 +    auto finalRecords = SampleMetrics(MetricLevelManager::GetLevel(0), finalTimeMs);
 +    while (!pending.empty()) {
