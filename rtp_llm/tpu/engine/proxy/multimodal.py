@@ -32,7 +32,7 @@ def _tensor_to_wire(tensor: Any) -> Tuple[bytes, str, List[int]]:
         raise ValueError(f"multimodal feature tensor must be 2-D [L, H], got {tuple(t.shape)}")
     dt_map = {torch.bfloat16: "bfloat16", torch.float16: "float16", torch.float32: "float32"}
     out = t if t.dtype in dt_map else t.to(torch.bfloat16)
-    return tensor_to_bytes(out), dt_map.get(t.dtype, "bfloat16"), [int(d) for d in out.shape]
+    return tensor_to_bytes(out), (dt_map[t.dtype] if t.dtype in dt_map else "bfloat16"), [int(d) for d in out.shape]
 
 
 def _to_raw_nested(value: Any) -> Any:

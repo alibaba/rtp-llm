@@ -359,7 +359,10 @@ class NativePdBridge:
 
     def forward_reset(self, timeout=None):
         kw = {"timeout": timeout} if timeout is not None else {}
-        return self._locked(lambda c: c.send_request("forward_reset", **kw))
+        res = self._conn_only().send_request("forward_reset", **kw)
+        with self._lock:
+            self._poisoned = None
+        return res
 
     def send_request(self, method, params=None, timeout=None):
         kw = {k: v for k, v in (("params", params), ("timeout", timeout)) if v is not None}
@@ -391,7 +394,7 @@ class NativePdBridge:
         conn = self._prepare_conn()
         try:
             res = conn.kv_copy(source, target) if layers is None else conn.kv_copy(source, target, layers=list(layers))
-            _req(type(res) is dict and res.get("copied_blocks") == len(source) and res.get("completed") is True, "worker did not acknowledge completed KV copy")
+            _req(type(res) is dict and ("copied_blocks" in res and res["copied_blocks"] == len(source)) and ("completed" in res and res["completed"] is True), "worker did not acknowledge completed KV copy")
         except Exception as exc:
             self.poison(str(exc))
             raise
@@ -408,26 +411,27 @@ class NativePdBridge:
         return p.tag, [(e.layer_id, e.kv_tensor) for e in p.entries]
 
     def _wire_tag_for(self, plan, entry, *, tag_map=None):
-        mapped = tag_map.get(plan.tag, plan.tag) if tag_map else plan.tag
+        mapped = tag_map[plan.tag] if (tag_map and plan.tag in tag_map) else plan.tag
         return format_wire_tag(mapped if (plan.explicit_tag or mapped != plan.tag) else None, tp_rank=self.tp_rank, tp_size=self.tp_size, scale_block_bytes=entry.scale_block_bytes)
 
     @staticmethod
     def validate_expected_block_bytes(plans, expected_by_tag, *, tag_map=None):
         for plan in (plans if expected_by_tag else ()):
-            wt = tag_map.get(plan.tag, plan.tag) if tag_map else plan.tag
-            if (exp := expected_by_tag.get(wt)) is not None:
+            wt = tag_map[plan.tag] if (tag_map and plan.tag in tag_map) else plan.tag
+            if wt in expected_by_tag and expected_by_tag[wt] is not None:
+                exp = expected_by_tag[wt]
                 for e in plan.entries:
                     _req(e.total_wire_block_bytes == int(exp), f"native TPU PD block byte mismatch for tag {plan.tag!r} (worker={wt!r}, layer={e.layer_id}): host={e.total_wire_block_bytes} vs worker={int(exp)}")
 
     def _run_io(self, *, allowed_roles: Tuple[str, ...], timeout_ms: float, plans_fn, blocks_for, chunk_fn, tag_map, on_staged, poison_on_err: bool, log_prefix: str, expected_by_tag: Optional[Mapping[str, int]] = None):
         role_ok = self.role in allowed_roles and (self.enabled or self.role == "PDFUSION")
         _req(role_ok, f"native TPU PD requires a configured {'/'.join(allowed_roles)} bridge")
-        started, deadline = time.monotonic(), time.monotonic() + timeout_ms / 1000.0
         with self._lock:
             self._check_healthy()
             primary_client = self._connection() if self._client_injected else None
+        started, deadline = time.monotonic(), time.monotonic() + timeout_ms / 1000.0
         reserved_keys: Set[Tuple[str, int]] = set()
-        reserved_conns = 0
+        reserved_conns = writes_started = writes_acked = 0
         try:
             plans, cmib, streams, units, tb, tl, fresh, flock = plans_fn(), _chunk_mib(), _stream_count(), [], 0, 0, [], threading.Lock()
             io_keys: Set[Tuple[str, int]] = set()
@@ -459,9 +463,18 @@ class NativePdBridge:
                 return c
 
             def _handle(client, unit):
+                nonlocal writes_started, writes_acked
                 plan, entry, chunks = unit
                 wtag = self._wire_tag_for(plan, entry, tag_map=tag_map)
-                ub = sum(chunk_fn(client, entry, ch, wtag, deadline) for ch in chunks)
+                ub = 0
+                for ch in chunks:
+                    if poison_on_err:
+                        with flock:
+                            writes_started += 1
+                    ub += chunk_fn(client, entry, ch, wtag, deadline)
+                    if poison_on_err:
+                        with flock:
+                            writes_acked += 1
                 if on_staged is not None:
                     on_staged(entry.layer_id)
                 return ub, len(chunks)
@@ -472,10 +485,9 @@ class NativePdBridge:
                 for c in fresh:
                     c.close()
             moved, rpcs, el = sum(r[0] for r in res), sum(r[1] for r in res), time.monotonic() - started
-            self._remaining(deadline)
             print(f"[native-pd] {log_prefix}={tb} layers={tl} bytes={moved} rpcs={rpcs} wall_s={el:.3f} rate_MiB_s={moved / el / 1048576.0 if moved and el > 0 else 0.0:.1f}", flush=True)
         except Exception as exc:
-            if poison_on_err:
+            if poison_on_err and writes_started > writes_acked:
                 self.poison(str(exc))
             raise
         finally:
@@ -495,7 +507,7 @@ class NativePdBridge:
             ps = resolve_transfer_plans(kv_cache, tag=tag, head_dim=head_dim, tags=list(blocks.keys()) if (bmap and tags is None and tag is None) else tags, layout=layout)
             _req(not (bmap and (set(blocks) - {p.tag for p in ps})), "native TPU PD export contains an unknown cache group")
             return ps
-        self._run_io(allowed_roles=("PREFILL",), timeout_ms=timeout_ms, plans_fn=_plans, blocks_for=lambda p: blocks.get(p.tag, []) if bmap else blocks, chunk_fn=self._read_chunk, tag_map=tag_map, on_staged=on_layer_staged, poison_on_err=False, log_prefix="export end blocks", expected_by_tag=expected_by_tag)
+        self._run_io(allowed_roles=("PREFILL",), timeout_ms=timeout_ms, plans_fn=_plans, blocks_for=lambda p: (blocks[p.tag] if p.tag in blocks else []) if bmap else blocks, chunk_fn=self._read_chunk, tag_map=tag_map, on_staged=on_layer_staged, poison_on_err=False, log_prefix="export end blocks", expected_by_tag=expected_by_tag)
 
     def export_local_cache(self, kv_cache, request_id, blocks_by_tag, timeout_ms, tag=None, head_dim=None, *, tags=None, layout=None, tag_map=None, expected_by_tag=None):
         """Export completed TPU HBM blocks into host staging buffers before Memory/Disk admission."""
@@ -509,7 +521,7 @@ class NativePdBridge:
             _req(not ((tag is None or tags is not None) and (set(blocks_by_tag) - allowed)), "native TPU PD local-cache export contains an unknown cache group")
             _req(not (tag is not None and tags is None and (allowed - set(blocks_by_tag))), "native TPU PD local-cache export missing requested cache group")
             return ps
-        self._run_io(allowed_roles=("PREFILL", "PDFUSION"), timeout_ms=timeout_ms, plans_fn=_plans, blocks_for=lambda p: blocks_by_tag.get(p.tag, []), chunk_fn=self._read_chunk, tag_map=tag_map, on_staged=None, poison_on_err=False, log_prefix=f"request={request_id} exported_local_blocks", expected_by_tag=expected_by_tag)
+        self._run_io(allowed_roles=("PREFILL", "PDFUSION"), timeout_ms=timeout_ms, plans_fn=_plans, blocks_for=lambda p: (blocks_by_tag[p.tag] if p.tag in blocks_by_tag else []), chunk_fn=self._read_chunk, tag_map=tag_map, on_staged=None, poison_on_err=False, log_prefix=f"request={request_id} exported_local_blocks", expected_by_tag=expected_by_tag)
         if request_id is not None:
             self._prefill_export_tracker.clear_request(int(request_id))
 
@@ -526,9 +538,9 @@ class NativePdBridge:
             if wtag is not None:
                 params["tag"] = wtag
             res = c.send_request(METHOD_KV_WRITE, params, timeout=self._remaining(dl))
-            _req(type(res) is dict and res.get("written") == len(raw) and res.get("completed") is True, "native TPU PD worker did not acknowledge completed KV import")
+            _req(type(res) is dict and ("written" in res and res["written"] == len(raw)) and ("completed" in res and res["completed"] is True), "native TPU PD worker did not acknowledge completed KV import")
             return len(raw)
-        self._run_io(allowed_roles=("PREFILL", "DECODE", "PDFUSION"), timeout_ms=timeout_ms, plans_fn=_plans, blocks_for=lambda p: blocks_by_tag.get(p.tag, []), chunk_fn=_write, tag_map=tag_map, on_staged=None, poison_on_err=True, log_prefix=f"request={request_id} imported_blocks")
+        self._run_io(allowed_roles=("PREFILL", "DECODE", "PDFUSION"), timeout_ms=timeout_ms, plans_fn=_plans, blocks_for=lambda p: (blocks_by_tag[p.tag] if p.tag in blocks_by_tag else []), chunk_fn=_write, tag_map=tag_map, on_staged=None, poison_on_err=True, log_prefix=f"request={request_id} imported_blocks")
         self._prefill_export_tracker.invalidate_blocks([b for blks in blocks_by_tag.values() for b in blks])
 
 
@@ -575,7 +587,8 @@ def resolve_engine_role(role_type: Optional[Any] = None, model: Optional[Any] = 
         return _norm_role(role_type)
     if model is not None and model.parallelism_config is not None and model.parallelism_config.role_type is not None:
         return _norm_role(model.parallelism_config.role_type)
-    return _norm_role(raw) if (raw := (os.environ if environ is None else environ).get(ENV_ROLE_TYPE)) else "PDFUSION"
+    env = os.environ if environ is None else environ
+    return _norm_role(env[ENV_ROLE_TYPE]) if (ENV_ROLE_TYPE in env and env[ENV_ROLE_TYPE]) else "PDFUSION"
 
 
 def install_engine_pd_seam(model: Optional[Any] = None, *, role_type: Optional[str] = None, environ: Optional[Dict[str, str]] = None) -> None:
@@ -708,7 +721,8 @@ def proxy_forward_store_hook(model: Any, attn: Any, *, mode: str, fallback_block
     if primary is None or primary.cache_store_inputs is None:
         return False
     raw_t = cfg_value(cfg, CFG_PD_PUBLICATION_TIMEOUT_MS)
-    timeout_ms = int(os.environ.get(ENV_CACHE_STORE_PUBLICATION_TIMEOUT_MS, "30000") if (raw_t is None or not str(raw_t).strip()) else raw_t)
+    env_t = os.environ[ENV_CACHE_STORE_PUBLICATION_TIMEOUT_MS] if ENV_CACHE_STORE_PUBLICATION_TIMEOUT_MS in os.environ else "30000"
+    timeout_ms = int(env_t if (raw_t is None or not str(raw_t).strip()) else raw_t)
     _req(timeout_ms > 0, "native TPU PD requires a positive publication timeout", PdSeamError)
     tag, ntags = model._kv_cache_tag or "", model._native_pd_tags
     tracker = bridge._prefill_export_tracker if "_prefill_export_tracker" in dir(bridge) else None

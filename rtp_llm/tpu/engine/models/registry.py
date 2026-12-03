@@ -17,14 +17,15 @@ from ...protocol import (
 from ..proxy.tpu_proxy_model import TpuProxyModel
 from .base import (
     TpuDsparkSpec, TpuEngineFaceBase, TpuMtpDraftModelBase, TpuMtpSpec, TpuProxyExtraArgs,
-    TpuSpecConfigError, apply_vit_separation_mm_flag, check_hf_signature, cross_check_tpu_glm5_moe_state,
+    TpuSpecConfigError, _check_face, _check_pool_kv, _check_pp_layers, _check_quant_fp8, _mv,
+    apply_vit_separation_mm_flag, check_hf_signature, cross_check_tpu_glm5_moe_state,
     extract_seed_hidden_shape, is_glm5_layout, is_sp_config_active, read_dict_int, read_hf_config_json,
     read_mtp_layers, read_text_config, resolve_dspark_spec_from_model_config,
     resolve_mtp_spec_from_model_config, resolve_tpu_glm5_moe_request,
 )
 from .weights import (
-    TpuDsparkDraftDsv41Weight, TpuDsv32Weight, TpuDsv41Weight, TpuGlm53Weight, TpuGlm5Weight,
-    TpuKimiWeight, TpuQwen35Weight, TpuQwen38Weight, TpuQwen3Weight,
+    TpuDsparkDraftDsv41Weight, TpuDsparkDraftQwen3Weight, TpuDsv32Weight, TpuDsv41Weight,
+    TpuGlm53Weight, TpuGlm5Weight, TpuKimiWeight, TpuQwen35Weight, TpuQwen38Weight, TpuQwen3Weight,
 )
 
 logger = logging.getLogger(__name__)
@@ -39,7 +40,7 @@ HIDDEN_WIDTH_MTP_SEED, HIDDEN_WIDTH_PLAIN = "mtp_seed", "plain"
 
 
 def _load_host_base(name: str, loader: Callable[[], type], fallback: type = object) -> type:
-    if (cached := globals().get(name)) is not None:
+    if (cached := _mv(globals(), name)) is not None:
         return cached
     try:
         return loader()
@@ -71,6 +72,9 @@ def _imp_qwen35_moe() -> type:
 def _imp_qwen35_dense() -> type:
     from rtp_llm.models.qwen3_next.qwen3_next import Qwen35Dense
     return Qwen35Dense
+def _imp_qwen35_mtp() -> type:
+    from rtp_llm.models.qwen3_next.qwen3_next_mtp import Qwen35MoeMTP
+    return Qwen35MoeMTP
 def _imp_qwen4_exp() -> type:
     from rtp_llm.models.qwen4_exp.qwen4_exp import Qwen4Exp
     return Qwen4Exp
@@ -82,7 +86,7 @@ def _imp_qwen4_exp_mtp() -> type:
 DeepSeekV2, DeepSeekV41 = _load_host_base("DeepSeekV2", _imp_dsv2), _load_host_base("DeepSeekV41", _imp_dsv41)
 Glm5, KimiLinear = _load_host_base("Glm5", _imp_glm5), _load_host_base("KimiLinear", _imp_kimi)
 QwenV3, Qwen35Moe = _load_host_base("QwenV3", _imp_qwenv3), _load_host_base("Qwen35Moe", _imp_qwen35_moe)
-Qwen35Dense, Qwen4Exp = _load_host_base("Qwen35Dense", _imp_qwen35_dense), _load_host_base("Qwen4Exp", _imp_qwen4_exp)
+Qwen35Dense, Qwen35MoeMTP, Qwen4Exp = _load_host_base("Qwen35Dense", _imp_qwen35_dense), _load_host_base("Qwen35MoeMTP", _imp_qwen35_mtp, fallback=Qwen35Moe), _load_host_base("Qwen4Exp", _imp_qwen4_exp)
 Qwen4ExpMTP = _load_host_base("Qwen4ExpMTP", _imp_qwen4_exp_mtp, fallback=Qwen4Exp)
 
 
@@ -95,6 +99,12 @@ class TpuMtpDraftProxyBase(TpuProxyModel):
         super().__init__(*args, **kwargs)
         self.gen_num_per_circle = int(gen_num_per_circle)
         self._pending_seed_hiddens = None
+        pc = args[1] if len(args) > 1 else _mv(kwargs, "parallelism_config")
+        rt = pc.role_type if (pc is not None and "role_type" in dir(pc)) else None
+        if (fn := _mv(globals(), "resolve_engine_role")) is None:
+            from rtp_llm.tpu.engine.proxy.kv_sync import resolve_engine_role as fn
+        if fn(rt, None, None) == "PREFILL":
+            self.mtp_commit_and_propose_batch = None
 
     def _mtp_client(self):
         if self._native_pd_bridge is not None:
@@ -139,7 +149,7 @@ class TpuMtpDraftProxyBase(TpuProxyModel):
 
     def forward(self, inputs: Any, fmha_impl: Any = None):
         from rtp_llm.tpu.engine.models.base import draft_forward_via_commit
-        return draft_forward_via_commit(self, inputs, outputs_cls=globals().get("PyModelOutputs"), attn_getter=globals().get("get_attention_inputs_value"))
+        return draft_forward_via_commit(self, inputs, outputs_cls=_mv(globals(), "PyModelOutputs"), attn_getter=_mv(globals(), "get_attention_inputs_value"))
 
     def mtp_commit_and_propose_batch(self, accept_tokens: Any, accept_len: Any, target_hiddens: Any, kv_block_ids: Any, seq_lens: Any, propose_steps: int) -> Tuple[Any, bool]:
         from rtp_llm.tpu.engine.models.draft_outputs import mtp_commit_and_propose_batch
@@ -203,16 +213,9 @@ def _draft_proxy_args(model: Any, *, tag_map: Dict[str, str], hidden_width: Opti
     return TpuProxyExtraArgs(supports_pd_prefix_cache=pd_prefix, hidden_width=hidden_width, hidden_geometry=hidden_geometry)
 def _linear_layer_count(mc: Any) -> int:
     return sum(1 for k in (mc.hybrid_attention_config.hybrid_attention_types or []) if k.name == "LINEAR")
-def _check_quant_fp8(cfg: Dict[str, Any], err_cls: type, *, block: Tuple[int, int], fmt: Optional[str] = None, expert_dtype: Optional[str] = None) -> None:
-    if type(q := cfg.get("quantization_config")) is not dict:
-        raise err_cls(f"quantization_config must be dict, got {type(q).__name__}")
-    blk = q.get("weight_block_size")
-    ok_blk = type(blk) is list and len(blk) == 2 and all(type(b) is int for b in blk) and tuple(blk) == block
-    if q.get("quant_method") != "fp8" or q.get("scale_fmt") != "ue8m0" or not ok_blk or (fmt and q.get("fmt") != fmt) or (expert_dtype and q.get("expert_dtype") != expert_dtype):
-        raise err_cls(f"quant contract mismatch: {q!r}")
 def _check_spmd_dims(mapping: Dict[str, Any], pairs: Sequence[Tuple[str, int]], *, prefix: str = "") -> None:
     for key, ev in pairs:
-        if ev > 1 and (wv := mapping.get(key)) is not None and int(wv or 1) != ev:
+        if ev > 1 and (wv := _mv(mapping, key)) is not None and int(wv or 1) != ev:
             raise RuntimeError(f"{prefix}{key} mismatch: worker={wv} vs engine={ev}")
 @dataclass(frozen=True)
 class _ParallelDims:
@@ -227,20 +230,20 @@ def _pc_dims(pc: Any) -> _ParallelDims:
     cp_cfg = pc.prefill_cp_config
     return _ParallelDims(tp_size=int(pc.tp_size or 1), dp_size=int(pc.dp_size or 1), pp_size=int(pc.pp_size or 1), world_size=int(pc.world_size or 1), cp_size=int(cp_cfg.prefill_cp_size or 1) if cp_cfg is not None else 1)
 def _check_parallel_state(model: Any, st: Dict[str, Any], mode: str) -> None:
-    d, wtp_raw = _pc_dims(model.parallelism_config), st.get("tp_size")
+    d, wtp_raw = _pc_dims(model.parallelism_config), _mv(st, "tp_size")
     wtp = int(wtp_raw or 1)
     if mode == "spmd_unified":
-        if bool(st.get("uses_spmd_unified")):
+        if bool(_mv(st, "uses_spmd_unified")):
             _check_spmd_dims(st, (("pp_size", d.pp_size), ("dp_size", d.dp_size)), prefix="SPMD ")
             if d.tp_size > 1 and wtp_raw is not None:
                 model._check_tp_equal(wtp_raw)
         elif wtp_raw is not None:
             model._check_tp_equal(wtp_raw)
     elif mode in ("qwen35", "qwen38"):
-        par, is35 = (pr if type(pr := st.get("parallel")) is dict else {}), (mode == "qwen35")
-        active = bool(st.get("spmd") or st.get("parallel_mode") or (par and (str(par.get("prefill_parallel_mode") or "single") != "single" or str(par.get("decode_parallel_mode") or "single") != "single" or int(par.get("stage_devices_count", 1) or 1) > 1))) if is35 else bool(par)
-        ptp = int(par.get("tp_size", wtp) or wtp) if is35 else 1
-        world = max(wtp, ptp, int(par.get("stage_devices_count", 1) or 1) if is35 else 1, int(par.get("cp_size", 1) or 1) * max(1, int(par.get("prefill_tp_size", ptp) or ptp)), int(par.get("dp_size", 1) or 1) * max(1, int(par.get("decode_tp_size", ptp) or ptp)))
+        par, is35 = (pr if type(pr := _mv(st, "parallel")) is dict else {}), (mode == "qwen35")
+        active = bool(_mv(st, "spmd") or _mv(st, "parallel_mode") or (par and (str(_mv(par, "prefill_parallel_mode") or "single") != "single" or str(_mv(par, "decode_parallel_mode") or "single") != "single" or int(_mv(par, "stage_devices_count", 1) or 1) > 1))) if is35 else bool(par)
+        ptp = int(_mv(par, "tp_size", wtp) or wtp) if is35 else 1
+        world = max(wtp, ptp, int(_mv(par, "stage_devices_count", 1) or 1) if is35 else 1, int(_mv(par, "cp_size", 1) or 1) * max(1, int(_mv(par, "prefill_tp_size", ptp) or ptp)), int(_mv(par, "dp_size", 1) or 1) * max(1, int(_mv(par, "decode_tp_size", ptp) or ptp)))
         if not active:
             model._check_tp_equal(wtp)
         elif d.tp_size > world:
@@ -248,11 +251,11 @@ def _check_parallel_state(model: Any, st: Dict[str, Any], mode: str) -> None:
         if is35:
             _check_spmd_dims(st, (("dp_size", d.dp_size), ("pp_size", d.pp_size)))
     elif mode == "kimi":
-        pmode = st.get("parallel_mode") or {}
-        if not (st.get("spmd") or pmode):
+        pmode = _mv(st, "parallel_mode") or {}
+        if not (_mv(st, "spmd") or pmode):
             model._check_tp_equal(wtp)
         else:
-            wdp, wcp = int(st.get("dp_size", pmode.get("decode_dp_size", 1)) or 1), int(st.get("cp_size", pmode.get("prefill_cp_size", 1)) or 1)
+            wdp, wcp = int(_mv(st, "dp_size", _mv(pmode, "decode_dp_size", 1)) or 1), int(_mv(st, "cp_size", _mv(pmode, "prefill_cp_size", 1)) or 1)
             if d.world_size > 1 and wtp != d.tp_size:
                 raise RuntimeError(f"TP mismatch: worker tp_size={wtp} vs engine tp_size={d.tp_size}")
             if d.dp_size > 1 and wdp != d.dp_size:
@@ -260,41 +263,19 @@ def _check_parallel_state(model: Any, st: Dict[str, Any], mode: str) -> None:
             if wtp < 1 or wdp < 1 or wcp < 1:
                 raise RuntimeError(f"invalid SPMD sizes: tp={wtp}, dp={wdp}, cp={wcp}")
     elif mode == "dsv41":
-        if not (st.get("spmd_parallel") or st.get("parallel_summary")):
+        if not (_mv(st, "spmd_parallel") or _mv(st, "parallel_summary")):
             model._check_tp_equal(wtp)
-        elif type(s := st.get("parallel_summary") or {}) is dict:
+        elif type(s := _mv(st, "parallel_summary") or {}) is dict:
             for key in ("prefill_mode", "decode_mode"):
-                if (mv := s.get(key)) is not None and mv not in _VALID_PARALLEL_MODES:
+                if (mv := _mv(s, key)) is not None and mv not in _VALID_PARALLEL_MODES:
                     raise RuntimeError(f"worker parallel_summary[{key!r}] invalid: {mv!r}")
             _check_spmd_dims(s, (("pp_size", d.pp_size),), prefix="PP ")
-    elif type(spmd := st.get("spmd")) is dict:
-        if (d.world_size > 1 or d.tp_size > 1) and int(spmd.get("tp_size", 1) or 1) != d.tp_size:
-            raise RuntimeError(f"TP mismatch: worker={spmd.get('tp_size')} vs engine={d.tp_size}")
+    elif type(spmd := _mv(st, "spmd")) is dict:
+        if (d.world_size > 1 or d.tp_size > 1) and int(_mv(spmd, "tp_size", 1) or 1) != d.tp_size:
+            raise RuntimeError(f"TP mismatch: worker={_mv(spmd, 'tp_size')} vs engine={d.tp_size}")
         _check_spmd_dims(spmd, (("pp_size", d.pp_size), ("dp_size", d.dp_size), ("cp_size", d.cp_size)))
     elif wtp != d.tp_size:
         raise RuntimeError(f"TP mismatch: worker tp_size={wtp} vs engine tp_size={d.tp_size}")
-def _check_pool_kv(model: Any, pools: Dict[str, Any], tag: str, *, always_check_kernel: bool = False) -> Dict[str, Any]:
-    kv = pools.get(tag) or {}
-    model._check_kv_page(kv.get("page_tokens"), label=f"{tag}.page_tokens", always_check_kernel=always_check_kernel)
-    model._check_kv_capacity(kv.get("num_blocks"), tag=tag)
-    return kv
-def _check_pp_layers(raw: Any, nl: int, pp: int, *, exact_range: bool = False) -> list:
-    ids = [int(x) for x in raw]
-    if len(set(ids)) != len(ids):
-        raise RuntimeError(f"worker duplicate layer ids: {list(raw)}")
-    if pp > 1:
-        if not ids or any(x < 0 or x >= nl for x in ids):
-            raise RuntimeError(f"worker pipeline layers out of bounds: {list(raw)} (pp_size={pp}, num_layers={nl})")
-    elif exact_range and ids != list(range(nl)):
-        raise RuntimeError(f"worker loaded_layers={list(raw)} != expected {list(range(nl))}")
-    elif not exact_range and len(ids) != nl:
-        raise RuntimeError(f"worker layer count {len(ids)} != engine num_layers={nl}")
-    return ids
-def _check_face(st: Dict[str, Any], allowed: Sequence[str], *, required: bool = False) -> Optional[str]:
-    face = st.get("forward_face")
-    if (required or face is not None) and face not in allowed:
-        raise RuntimeError(f"worker forward_face={face!r} (expected one of {allowed!r})")
-    return face
 
 
 for _fam in ("Qwen35", "Qwen38", "Kimi", "Dsv41", "Dsv32", "Glm5", "Glm53"):
@@ -316,8 +297,14 @@ class TpuQwen3Model(TpuEngineFaceBase, QwenV3):
     def _proxy_extra_args(self) -> TpuProxyExtraArgs:
         return TpuProxyExtraArgs(capture_aux_hidden=self._speculative_aux_active())
     def _check_worker_runner_state(self, runner_state) -> None:
-        self._check_kv_page(runner_state.get("page_size"), label="page_size")
-        self._check_kv_capacity(runner_state.get("num_pages"))
+        page_sz, num_pgs = _mv(runner_state, "page_size"), _mv(runner_state, "num_pages")
+        self._check_kv_page(page_sz, label="page_size")
+        self._check_kv_capacity(num_pgs)
+        if type(page_sz) is int and type(num_pgs) is int and page_sz > 0 and num_pgs > 0 and self.model_config is not None:
+            msl = int((self.model_config.max_seq_len if "max_seq_len" in dir(self.model_config) else 0) or 0)
+            ppr = int(_mv(runner_state, "pages_per_rank") or num_pgs)
+            if msl > 0 and msl > ppr * page_sz:
+                raise RuntimeError(f"Qwen3 max_seq_len={msl} exceeds worker rank KV capacity {ppr} * {page_sz} = {ppr * page_sz}")
         _check_parallel_state(self, runner_state, "spmd_unified")
 
 class TpuMtpDraftQwen3Model(TpuMtpDraftModelBase, TpuQwen3Model):
@@ -325,19 +312,21 @@ class TpuMtpDraftQwen3Model(TpuMtpDraftModelBase, TpuQwen3Model):
 
 class TpuDsparkDraftQwen3Model(TpuMtpDraftModelBase, TpuQwen3Model):
     _mtp_spec_error_cls, _draft_proxy_cls, _draft_model_type, _draft_spec_kind = TpuSpecConfigError, TpuDsparkDraftProxyModel, "qwen_3_tpu_dspark", "dspark"
+    @staticmethod
+    def get_weight_cls(): return TpuDsparkDraftQwen3Weight
     @classmethod
     def _create_config(cls, ckpt_path: str):
         if type(ds := read_hf_config_json(ckpt_path)) is not dict: raise ValueError(f"config.json missing under {ckpt_path}")
-        if type(bb := ds.get("transformer_layer_config", ds)) is not dict: raise TypeError("transformer_layer_config must be an object")
+        if type(bb := _mv(ds, "transformer_layer_config", ds)) is not dict: raise TypeError("transformer_layer_config must be an object")
         cfg = cls._create_config_from_json(ckpt_path, bb)
-        cfg.attn_config.is_causal, cfg.input_vocab_size, cfg.vocab_size, cfg.dspark_noise_token_id = False, int(bb["vocab_size"]), int(ds.get("draft_vocab_size", bb["vocab_size"])), int(ds["mask_token_id"])
+        cfg.attn_config.is_causal, cfg.input_vocab_size, cfg.vocab_size, cfg.dspark_noise_token_id = False, int(bb["vocab_size"]), int(_mv(ds, "draft_vocab_size", bb["vocab_size"])), int(ds["mask_token_id"])
         tids = [int(x) for x in ds["aux_hidden_state_layer_ids"]]
-        if ds.get("speculators_model_type") == "dspark":
+        if _mv(ds, "speculators_model_type") == "dspark":
             tids = [x - 1 for x in tids]
             if any(x < 0 for x in tids): raise ValueError("Speculators DSpark aux_hidden_state_layer_ids must be positive")
-        cfg.dspark_target_layer_ids, cfg.dspark_markov_rank, cfg.dspark_sample_from_anchor = tids, int(ds.get("markov_rank", 0) or 0), bool(ds.get("sample_from_anchor", False))
+        cfg.dspark_target_layer_ids, cfg.dspark_markov_rank, cfg.dspark_sample_from_anchor = tids, int(_mv(ds, "markov_rank", 0) or 0), bool(_mv(ds, "sample_from_anchor", False))
         if cfg.dspark_markov_rank <= 0: raise ValueError("Qwen3 DSpark requires markov_rank > 0")
-        if (src := ds.get("lm_head_source", "checkpoint")) not in ("checkpoint", "target"): raise ValueError("DSpark lm_head_source must be 'checkpoint' or 'target'")
+        if (src := _mv(ds, "lm_head_source", "checkpoint")) not in ("checkpoint", "target"): raise ValueError("DSpark lm_head_source must be 'checkpoint' or 'target'")
         cfg.dspark_share_target_lm_head = src == "target"
         return cfg
     @classmethod
@@ -347,7 +336,10 @@ class TpuDsparkDraftQwen3Model(TpuMtpDraftModelBase, TpuQwen3Model):
         if (bad := [f"{n}={tv!r}/{dv!r}" for n, tv, dv in (("hidden_size", tc.hidden_size, dc.hidden_size), ("vocab_size", tc.vocab_size, dc.vocab_size), ("data_type", tc.data_type, dc.data_type), ("enable_fp32_lm_head", tc.enable_fp32_lm_head, dc.enable_fp32_lm_head), ("normalize_lm_head_weight", tc.normalize_lm_head_weight, dc.normalize_lm_head_weight)) if tv != dv]):
             raise ValueError("DSpark cannot share incompatible target lm-head: " + ", ".join(bad))
         return (W.lm_head,)
-    def _check_draft_worker_state(self) -> None: self._require_draft_worker_flag("dspark_enabled", strict=True, label="Qwen3 DSpARK draft", layers_key="dspark_num_layers")
+    def _check_draft_worker_state(self) -> None:
+        if _mv(self._last_runner_state, "dspark_draft_weights") == "random":
+            raise TpuSpecConfigError("Qwen3 DSpARK draft worker fell back to random weights")
+        self._require_draft_worker_flag("dspark_enabled", strict=True, label="Qwen3 DSpARK draft", layers_key="dspark_num_layers")
 
 
 def resolve_tpu_qwen35_draft_spec(model_config: Any, config_json: Any) -> TpuMtpSpec:
@@ -367,9 +359,9 @@ def _validate_qwen35_signature(cfg: Dict[str, Any], family_moe: Optional[bool]) 
     mt, arch = ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration") if family_moe else ("qwen3_5", "Qwen3_5ForConditionalGeneration")
     text = check_hf_signature(cfg, model_type=mt, arch=arch, err_cls=TpuQwen35ConfigError, require_text_config=True)
     if family_moe:
-        if type(text.get("num_experts")) is not int: raise TpuQwen35ConfigError(f"text_config.num_experts must be int, got {text.get('num_experts')!r}")
-    elif type(text.get("intermediate_size")) is not int: raise TpuQwen35ConfigError(f"text_config.intermediate_size must be int, got {text.get('intermediate_size')!r}")
-    elif text.get("num_experts") is not None: raise TpuQwen35ConfigError("dense config must not declare text_config.num_experts")
+        if type(_mv(text, "num_experts")) is not int: raise TpuQwen35ConfigError(f"text_config.num_experts must be int, got {_mv(text, 'num_experts')!r}")
+    elif type(_mv(text, "intermediate_size")) is not int: raise TpuQwen35ConfigError(f"text_config.intermediate_size must be int, got {_mv(text, 'intermediate_size')!r}")
+    elif _mv(text, "num_experts") is not None: raise TpuQwen35ConfigError("dense config must not declare text_config.num_experts")
 def _rpa_kv_cache_shape_mirror(num_pages: int, page_size: int, num_kv_heads: int, head_dim: int) -> Tuple[int, ...]:
     ah = (num_kv_heads * 2 + _RPA_PACKING - 1) // _RPA_PACKING * _RPA_PACKING
     return (num_pages, page_size, ah // _RPA_PACKING, _RPA_PACKING, (head_dim + 127) // 128 * 128)
@@ -389,7 +381,7 @@ def _check_qwen35_layer_table(model: Any, lt: Dict[str, Any], el: int, total_h: 
     nl = total_h or int(model.model_config.num_layers or 0)
     seen_by_key: Dict[str, set] = {}
     for key, exp in (("gdn_layers", el), ("full_attn_layers", total_h - el)):
-        if (wval := lt.get(key)) is None:
+        if (wval := _mv(lt, key)) is None:
             continue
         if type(wval) in (list, tuple):
             if any(type(x) is not int or (nl > 0 and not 0 <= x < nl) for x in wval):
@@ -454,7 +446,7 @@ class _TpuQwen35EngineMixin(TpuEngineFaceBase):
                 act.worker_init_config.clear()
                 act.worker_init_config.update(prev)
             return
-        prev_env = os.environ.get(TPU_WORKER_INIT_CONFIG_ENV)
+        prev_env = _mv(os.environ, TPU_WORKER_INIT_CONFIG_ENV)
         frag = _json.loads(prev_env) if prev_env else {}
         frag.setdefault("ssm_state_dtype", sdt)
         frag.setdefault("conv_state_dtype", cdt)
@@ -472,7 +464,7 @@ class _TpuQwen35EngineMixin(TpuEngineFaceBase):
     def _create_config(cls, ckpt_path: str):
         if type(cfg_json := read_hf_config_json(ckpt_path)) is dict: _validate_qwen35_signature(cfg_json, family_moe=cls._qwen35_family_moe)
         cfg = cls._init_multimodal_config(super()._create_config(ckpt_path), ckpt_path)
-        if type(cfg_json) is dict and "tie_word_embeddings" in cfg_json and (type(tc := cfg_json.get("text_config")) is not dict or "tie_word_embeddings" not in tc): cfg.tie_word_embeddings = bool(cfg_json["tie_word_embeddings"])
+        if type(cfg_json) is dict and "tie_word_embeddings" in cfg_json and (type(tc := _mv(cfg_json, "text_config")) is not dict or "tie_word_embeddings" not in tc): cfg.tie_word_embeddings = bool(cfg_json["tie_word_embeddings"])
         return cfg
     @classmethod
     def _post_build_model_config(cls, model_config) -> None:
@@ -481,65 +473,66 @@ class _TpuQwen35EngineMixin(TpuEngineFaceBase):
     def _after_weights_load(self) -> None: self._qwen35_config_json = read_hf_config_json(p) if (p := self.model_config.ckpt_path or "") else None
     def _check_worker_runner_state(self, runner_state) -> None:
         self._check_runner_name(runner_state, _QWEN35_RUNNER_NAME)
-        pools = runner_state.get("pools") or {}
+        pools = _mv(runner_state, "pools") or {}
         self._check_required_keys(pools, _QWEN35_POOL_TAGS, label="pools", optional=(_TAG_DRAFT_KV,))
-        check_compact_mamba_echo("gdn_state", pools.get("gdn_state") or {})
+        check_compact_mamba_echo("gdn_state", _mv(pools, "gdn_state") or {})
         if not self._is_draft_face and self.model_config is not None and "linear_attention_config" in dir(self.model_config):
-            gdn, (exp_sdt, exp_cdt) = pools.get("gdn_state") or {}, self._qwen35_linear_dtypes()
+            gdn, (exp_sdt, exp_cdt) = _mv(pools, "gdn_state") or {}, self._qwen35_linear_dtypes()
             for dk_key, exp_dt in (("ssm_state_dtype", exp_sdt), ("conv_state_dtype", exp_cdt)):
-                if (wdt := gdn.get(dk_key)) is not None and _qwen35_norm_dtype(wdt, "") != exp_dt: raise RuntimeError(f"worker gdn_state.{dk_key}={wdt!r} != engine {exp_dt!r}")
-        draft = pools.get(_TAG_DRAFT_KV)
-        if runner_state.get("mtp_enabled"):
-            if type(db := (draft or {}).get("num_blocks")) is not int or db < 1: raise RuntimeError(f"worker mtp_enabled=True but pools.{_TAG_DRAFT_KV}.num_blocks={db!r}")
+                if (wdt := _mv(gdn, dk_key)) is not None and _qwen35_norm_dtype(wdt, "") != exp_dt: raise RuntimeError(f"worker gdn_state.{dk_key}={wdt!r} != engine {exp_dt!r}")
+        draft = _mv(pools, _TAG_DRAFT_KV)
+        if _mv(runner_state, "mtp_enabled"):
+            if type(db := _mv(draft, "num_blocks")) is not int or db < 1: raise RuntimeError(f"worker mtp_enabled=True but pools.{_TAG_DRAFT_KV}.num_blocks={db!r}")
         elif draft is not None: raise RuntimeError(f"worker mtp_enabled is off but pools includes {_TAG_DRAFT_KV!r}")
         kv_pool = _check_pool_kv(self, pools, _TAG_FULL_ATTN_KV)
-        if not runner_state.get("weights_ready"): raise RuntimeError("worker weights_ready=False")
-        if (summary := runner_state.get("config") or {}):
+        if not _mv(runner_state, "weights_ready"): raise RuntimeError("worker weights_ready=False")
+        if (summary := _mv(runner_state, "config") or {}):
             if self._is_draft_face and "is_mtp" in dir(self.model_config) and bool(self.model_config.is_mtp):
                 self._check_int_pairs("geometry", summary, (("hidden_size", self.model_config.hidden_size),))
-                if (mtp_s := summary.get("mtp") or {}):
+                if (mtp_s := _mv(summary, "mtp") or {}):
                     self._check_int_pairs("mtp", mtp_s, (("num_layers", self.model_config.num_layers),))
             else:
                 self._check_layers_and_hidden(summary)
                 self._check_int_pairs("geometry", summary, (("vocab_size", self.model_config.vocab_size),))
-                if (lt := summary.get("layer_table") or {}):
+                if (lt := _mv(summary, "layer_table") or {}):
                     el = _linear_layer_count(self.model_config)
                     total_h = len(self.model_config.hybrid_attention_config.hybrid_attention_types or [])
                     _check_qwen35_layer_table(self, lt, el, total_h)
-                if (fa := summary.get("full_attn_geometry") or {}):
+                if (fa := _mv(summary, "full_attn_geometry") or {}):
                     a = self.model_config.attn_config
                     self._check_int_pairs("full-attn geometry", fa, (("num_heads", a.head_num), ("num_kv_heads", a.kv_head_num), ("head_dim", a.size_per_head)))
-                if (wt := summary.get("tie_word_embeddings")) is not None and bool(wt) != bool(self.model_config.tie_word_embeddings): raise RuntimeError(f"tie_word_embeddings mismatch: worker={wt} vs engine={self.model_config.tie_word_embeddings}")
-                if (moe := summary.get("moe") or {}) and self._qwen35_family_moe is not None and (wm := moe.get("is_moe")) is not None and bool(wm) != bool(self._qwen35_family_moe): raise RuntimeError(f"family mismatch: worker moe.is_moe={wm} vs engine={self._qwen35_family_moe}")
-                if self._is_draft_face and self._qwen35_config_json is not None and (mtp_s := summary.get("mtp") or {}):
+                if (wt := _mv(summary, "tie_word_embeddings")) is not None and bool(wt) != bool(self.model_config.tie_word_embeddings): raise RuntimeError(f"tie_word_embeddings mismatch: worker={wt} vs engine={self.model_config.tie_word_embeddings}")
+                if (moe := _mv(summary, "moe") or {}) and self._qwen35_family_moe is not None and (wm := _mv(moe, "is_moe")) is not None and bool(wm) != bool(self._qwen35_family_moe): raise RuntimeError(f"family mismatch: worker moe.is_moe={wm} vs engine={self._qwen35_family_moe}")
+                if self._is_draft_face and self._qwen35_config_json is not None and (mtp_s := _mv(summary, "mtp") or {}):
                     self._check_int_pairs("mtp", mtp_s, (("num_layers", read_mtp_layers(self._qwen35_config_json, TpuQwen35SpecConfigError)),))
-        if (kvs := runner_state.get("kv_pool") or {}) and type(shape := kvs.get("shape")) in (list, tuple):
-            if (kb := kvs.get("kv_bits")) is not None and int(kb) != 16: raise RuntimeError(f"kv_pool kv_bits={kb} (expected 16)")
-            blocks = kv_pool.get("num_blocks") if kv_pool.get("num_blocks") is not None else (kvs.get("num_blocks") if kvs.get("num_blocks") is not None else kvs.get("num_pages"))
-            page = kv_pool.get("page_tokens") if kv_pool.get("page_tokens") is not None else (kvs.get("page_tokens") if kvs.get("page_tokens") is not None else kvs.get("page_size"))
+        if (kvs := _mv(runner_state, "kv_pool") or {}) and type(shape := _mv(kvs, "shape")) in (list, tuple):
+            if (kb := _mv(kvs, "kv_bits")) is not None and int(kb) != 16: raise RuntimeError(f"kv_pool kv_bits={kb} (expected 16)")
+            blocks = _mv(kv_pool, "num_blocks") if _mv(kv_pool, "num_blocks") is not None else (_mv(kvs, "num_blocks") if _mv(kvs, "num_blocks") is not None else _mv(kvs, "num_pages"))
+            page = _mv(kv_pool, "page_tokens") if _mv(kv_pool, "page_tokens") is not None else (_mv(kvs, "page_tokens") if _mv(kvs, "page_tokens") is not None else _mv(kvs, "page_size"))
             if blocks is not None and page is not None:
-                a, shards, ktp, eff = self.model_config.attn_config, int(kvs.get("kv_shards", 1) or 1), int(kvs.get("tp_size", 1) or 1), int(kvs.get("pages_per_rank") or blocks)
-                if shards > 1 and kvs.get("pages_per_rank") is not None and eff * shards != int(blocks): raise RuntimeError(f"kv_pool shard capacity mismatch: {eff} * {shards} != {blocks}")
+                a, shards, ktp, eff = self.model_config.attn_config, int(_mv(kvs, "kv_shards", 1) or 1), int(_mv(kvs, "tp_size", 1) or 1), int(_mv(kvs, "pages_per_rank") or blocks)
+                if shards > 1 and _mv(kvs, "pages_per_rank") is not None and eff * shards != int(blocks): raise RuntimeError(f"kv_pool shard capacity mismatch: {eff} * {shards} != {blocks}")
                 exp = _rpa_kv_cache_shape_mirror(eff, int(page), max(1, rkvh // ktp) if (rkvh := int(a.kv_head_num or 0)) else 0, int(a.size_per_head or 0))
                 if [int(v) for v in shape] != [int(v) for v in exp]: raise RuntimeError(f"kv_pool shape drift: worker={list(shape)} vs expected={list(exp)}")
         _check_parallel_state(self, runner_state, "qwen35")
     def _proxy_extra_args(self) -> TpuProxyExtraArgs:
         cap = self._last_runner_mtp_enabled() or (self.model_config is not None and (int(self.model_config.num_nextn_predict_layers or 0) > 0 or int(self.model_config.gen_num_per_cycle or 0) > 1)) or is_sp_config_active(self.sp_config)
-        return TpuProxyExtraArgs(kv_cache_tag="full", kv_cache_head_dim=int(self.model_config.attn_config.size_per_head or 256), capture_aux_hidden=cap, supports_pd_prefix_cache=True, native_pd=self._native_pd_extra_options(expected_block_bytes=self._qwen35_expected_block_bytes()))
+        return TpuProxyExtraArgs(kv_cache_tag="full", kv_cache_head_dim=int(self.model_config.attn_config.size_per_head or 256), capture_aux_hidden=cap, supports_pd_prefix_cache=True, max_prefill_tokens=self._resolved_max_prefill_tokens(), native_pd=self._native_pd_extra_options(expected_block_bytes=self._qwen35_expected_block_bytes()))
 
 class TpuQwen35MoeModel(_TpuQwen35EngineMixin, Qwen35Moe): _qwen35_family_moe = True
 class TpuQwen35DenseModel(_TpuQwen35EngineMixin, Qwen35Dense): _qwen35_family_moe = False
 class TpuMtpDraftQwen35ProxyModel(TpuMtpDraftProxyBase):
-    _spec_error_cls, hidden_width = TpuQwen35SpecConfigError, None
+    _spec_error_cls, hidden_width, supports_draft_kv_sync = TpuQwen35SpecConfigError, None, True
     def __init__(self, *args, gen_num_per_circle: int = 1, hidden_width: Optional[int] = None, **kwargs):
         super().__init__(*args, gen_num_per_circle=gen_num_per_circle, **kwargs)
         self.hidden_width = hidden_width
     def _validate_seed_hidden_shape(self, inputs: Dict[str, Any]) -> None:
         if self.hidden_width is not None and (dims := extract_seed_hidden_shape(inputs)) is not None and (not dims or dims[-1] != int(self.hidden_width)): raise TpuQwen35SpecConfigError(f"MTP seed hidden shape {dims} width != hidden {self.hidden_width}")
-class TpuMtpDraftQwen35Model(TpuMtpDraftModelBase, TpuQwen35MoeModel):
+class TpuMtpDraftQwen35Model(TpuMtpDraftModelBase, TpuQwen35MoeModel, Qwen35MoeMTP):
     _qwen35_family_moe, _mtp_spec_error_cls, _draft_proxy_cls, _expected_target_model_cls, _draft_model_label, _draft_worker_flag = None, TpuQwen35SpecConfigError, TpuMtpDraftQwen35ProxyModel, (TpuQwen35MoeModel, TpuQwen35DenseModel), "qwen_3_5_tpu_mtp", ("mtp_enabled", False, "Qwen3.5 MTP draft")
+    _supports_draft_pd_prefix_cache = True
     @classmethod
-    def _parse_moe_config(cls, config_json: Dict[str, Any], config) -> None: (Qwen35Moe if config_json.get("num_experts") is not None else Qwen35Dense)._parse_moe_config(config_json, config)
+    def _parse_moe_config(cls, config_json: Dict[str, Any], config) -> None: (Qwen35Moe if _mv(config_json, "num_experts") is not None else Qwen35Dense)._parse_moe_config(config_json, config)
     def _resolve_mtp_spec(self):
         if self._qwen35_config_json is None: raise TpuQwen35SpecConfigError("MTP draft missing ckpt config.json (_qwen35_config_json unset)")
         return resolve_tpu_qwen35_draft_spec(self.model_config, self._qwen35_config_json)
@@ -577,15 +570,15 @@ def resolve_tpu_qwen38_draft_spec(model_config: Any, config_json: Any) -> TpuMtp
 
 def _validate_qwen38_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
     text = check_hf_signature(cfg, model_type="qwen4_exp", arch="Qwen4ExpForConditionalGeneration", err_cls=TpuQwen38ConfigError, require_text_config=True)
-    if type(text.get("mtp")) is not dict: raise TpuQwen38ConfigError("text_config missing nested mtp dict")
-    if type(quant := cfg.get("quantization_config")) is not dict: raise TpuQwen38ConfigError(f"quantization_config must be dict, got {type(quant).__name__}")
-    method = str(quant.get("quant_method") or "")
+    if type(_mv(text, "mtp")) is not dict: raise TpuQwen38ConfigError("text_config missing nested mtp dict")
+    if type(quant := _mv(cfg, "quantization_config")) is not dict: raise TpuQwen38ConfigError(f"quantization_config must be dict, got {type(quant).__name__}")
+    method = str(_mv(quant, "quant_method") or "")
     if method == "fp8":
-        if type(block := quant.get("weight_block_size")) not in (list, tuple) or list(block) != [128, 128]: raise TpuQwen38ConfigError(f"fp8 weight_block_size must be [128, 128], got {block!r}")
+        if type(block := _mv(quant, "weight_block_size")) not in (list, tuple) or list(block) != [128, 128]: raise TpuQwen38ConfigError(f"fp8 weight_block_size must be [128, 128], got {block!r}")
     elif method == "modelopt":
-        if str(quant.get("quant_algo") or "").upper() != "NVFP4": raise TpuQwen38ConfigError(f"modelopt quant_algo must be 'NVFP4', got {quant.get('quant_algo')!r}")
-        if type(group_size := quant.get("group_size")) is not int or group_size != 16: raise TpuQwen38ConfigError(f"modelopt NVFP4 group_size must be 16, got {group_size!r}")
-        if quant.get("with_input_scale") is not True: raise TpuQwen38ConfigError(f"modelopt NVFP4 with_input_scale must be True, got {quant.get('with_input_scale')!r}")
+        if str(_mv(quant, "quant_algo") or "").upper() != "NVFP4": raise TpuQwen38ConfigError(f"modelopt quant_algo must be 'NVFP4', got {_mv(quant, 'quant_algo')!r}")
+        if type(group_size := _mv(quant, "group_size")) is not int or group_size != 16: raise TpuQwen38ConfigError(f"modelopt NVFP4 group_size must be 16, got {group_size!r}")
+        if _mv(quant, "with_input_scale") is not True: raise TpuQwen38ConfigError(f"modelopt NVFP4 with_input_scale must be True, got {_mv(quant, 'with_input_scale')!r}")
     else: raise TpuQwen38ConfigError(f"unsupported quant_method {method!r}; expected 'fp8' or 'modelopt'")
     return text
 
@@ -603,7 +596,7 @@ class TpuQwen38Model(TpuEngineFaceBase, Qwen4Exp):
         return cls._init_multimodal_config(super()._create_config(ckpt_path), ckpt_path)
     @classmethod
     def _parse_mm_config(cls, config_json: Dict[str, Any], config) -> None:
-        if type(config_json) is dict and type(config_json.get("vision_config")) is dict and "vision_start_token_id" in config_json and "vision_end_token_id" in config_json:
+        if type(config_json) is dict and type(_mv(config_json, "vision_config")) is dict and "vision_start_token_id" in config_json and "vision_end_token_id" in config_json:
             Qwen4Exp._parse_mm_config(config_json, config)
             return
         config.mm_model_config.is_multimodal = False
@@ -638,19 +631,19 @@ class TpuQwen38Model(TpuEngineFaceBase, Qwen4Exp):
     def _check_worker_runner_state(self, runner_state) -> None:
         self._check_runner_name(runner_state, _QWEN38_RUNNER_NAME)
         if self._is_draft_face:
-            if (summary := runner_state.get("config") or {}):
+            if (summary := _mv(runner_state, "config") or {}):
                 self._check_int_pairs("geometry", summary, (("hidden_size", self.model_config.hidden_size),))
-                if (hc := summary.get("hyper_connection") or {}) and self.qwen38_geometry is not None:
+                if (hc := _mv(summary, "hyper_connection") or {}) and self.qwen38_geometry is not None:
                     self._check_int_pairs("hyper_connection", hc, (("hc_count", self.qwen38_geometry.hc_count), ("hc_dim", self.qwen38_geometry.hc_dim)))
-                if (mtp_s := summary.get("mtp") or {}):
+                if (mtp_s := _mv(summary, "mtp") or {}):
                     self._check_int_pairs("mtp", mtp_s, (("num_layers", self.model_config.num_layers),))
             return
-        pools = runner_state.get("pools") or {}
+        pools = _mv(runner_state, "pools") or {}
         if pools and (missing := [t for t in _QWEN38_POOL_TAGS if t not in pools]): raise RuntimeError(f"worker pools missing qwen38 tags {missing}")
         _check_pool_kv(self, pools, _TAG_QSA_KV)
-        if (summary := runner_state.get("config") or {}):
+        if (summary := _mv(runner_state, "config") or {}):
             self._check_layers_and_hidden(summary)
-            if (hc := summary.get("hyper_connection") or {}) and self.qwen38_geometry is not None:
+            if (hc := _mv(summary, "hyper_connection") or {}) and self.qwen38_geometry is not None:
                 self._check_int_pairs("hyper_connection", hc, (("hc_count", self.qwen38_geometry.hc_count), ("hc_dim", self.qwen38_geometry.hc_dim)))
         _check_parallel_state(self, runner_state, "qwen38")
     def _proxy_extra_args(self) -> TpuProxyExtraArgs:
@@ -661,8 +654,8 @@ class TpuQwen38Model(TpuEngineFaceBase, Qwen4Exp):
             capture_aux_hidden=self._last_runner_mtp_enabled(),
             supports_pd_prefix_cache=True,
             native_pd=self._native_pd_extra_options(),
-            supports_device_lm_head=bool(st.get("supports_device_lm_head", False)),
-            supports_device_sampling=bool(st.get("supports_device_sampling", False)),
+            supports_device_lm_head=bool(_mv(st, "supports_device_lm_head", False)),
+            supports_device_sampling=bool(_mv(st, "supports_device_sampling", False)),
         )
 
 class TpuMtpDraftQwen38ProxyModel(TpuMtpDraftProxyBase):
@@ -703,24 +696,24 @@ class TpuKimiModel(TpuEngineFaceBase, KimiLinear):
     def _create_config(cls, ckpt_path: str):
         if type(cfg := read_hf_config_json(ckpt_path)) is dict:
             check_hf_signature(cfg, model_type="kimi_linear", arch="KimiLinearForCausalLM", err_cls=TpuKimiConfigError)
-            if type(lin := cfg.get("linear_attn_config")) is not dict: raise TpuKimiConfigError(f"linear_attn_config must be dict, got {type(lin).__name__}")
+            if type(lin := _mv(cfg, "linear_attn_config")) is not dict: raise TpuKimiConfigError(f"linear_attn_config must be dict, got {type(lin).__name__}")
         return KimiLinear._create_config(ckpt_path)
     def _on_worker_handshake_skipped(self) -> None:
         self._kda_slot_capacity = None
         super()._on_worker_handshake_skipped()
     def _check_worker_runner_state(self, runner_state) -> None:
-        pools = runner_state.get("pools") or {}
-        kda_pool = pools.get("kda_state") or {}
-        self._kda_slot_capacity = int(kda_pool["slots"]) if kda_pool.get("slots") else None
+        pools = _mv(runner_state, "pools") or {}
+        kda_pool = _mv(pools, "kda_state") or {}
+        self._kda_slot_capacity = int(kda_pool["slots"]) if _mv(kda_pool, "slots") else None
         if self._kda_slot_capacity is not None and int(self.max_generate_batch_size or 0) > 0 and (self._kda_slot_capacity - 1) < int(self.max_generate_batch_size):
             raise RuntimeError(f"kda_state.slots={self._kda_slot_capacity} insufficient for max_generate_batch_size={self.max_generate_batch_size}")
         check_compact_mamba_echo("kda_state", kda_pool)
         _check_pool_kv(self, pools, "mla_kv")
-        if (summary := runner_state.get("config") or {}):
+        if (summary := _mv(runner_state, "config") or {}):
             self._check_layers_and_hidden(summary)
-            if (mla := summary.get("mla_geometry") or {}): self._check_mla(mla, with_q=False)
-            if (wkda := summary.get("kda_layers")) is not None and len(wkda) != (el := _linear_layer_count(self.model_config)): raise RuntimeError(f"KDA layer count mismatch: worker={len(wkda)} vs engine={el}")
-        if runner_state.get("mtp_enabled") and (type(mb := runner_state.get("mtp_num_blocks")) is not int or mb < 1): raise RuntimeError(f"worker mtp_enabled=True but mtp_num_blocks={mb!r}")
+            if (mla := _mv(summary, "mla_geometry") or {}): self._check_mla(mla, with_q=False)
+            if (wkda := _mv(summary, "kda_layers")) is not None and len(wkda) != (el := _linear_layer_count(self.model_config)): raise RuntimeError(f"KDA layer count mismatch: worker={len(wkda)} vs engine={el}")
+        if _mv(runner_state, "mtp_enabled") and (type(mb := _mv(runner_state, "mtp_num_blocks")) is not int or mb < 1): raise RuntimeError(f"worker mtp_enabled=True but mtp_num_blocks={mb!r}")
         _check_parallel_state(self, runner_state, "kimi")
     def _proxy_extra_args(self) -> TpuProxyExtraArgs:
         hd = (a.kv_lora_rank + a.rope_head_dim) if (self.model_config is not None and (a := self.model_config.attn_config) is not None and type(a.kv_lora_rank) is int and type(a.rope_head_dim) is int and (a.kv_lora_rank + a.rope_head_dim) > 0) else None
@@ -732,9 +725,9 @@ class TpuMtpDraftKimiModel(TpuMtpDraftModelBase, TpuKimiModel):
 
 def validate_dsv41_dspark_ckpt(text_config: Any) -> None:
     if type(text_config) is not dict: raise TpuDsv41SpecConfigError(f"text_config must be dict, got {type(text_config).__name__}")
-    if type(nextn := text_config.get("num_nextn_predict_layers")) is not int or nextn < 1: raise TpuDsv41SpecConfigError(f"text_config.num_nextn_predict_layers must be int >= 1, got {nextn!r}")
+    if type(nextn := _mv(text_config, "num_nextn_predict_layers")) is not int or nextn < 1: raise TpuDsv41SpecConfigError(f"text_config.num_nextn_predict_layers must be int >= 1, got {nextn!r}")
     for key in ("dspark_noise_token_id", "dspark_target_layer_ids", "dspark_markov_rank"):
-        if text_config.get(key) is None: raise TpuDsv41SpecConfigError(f"text_config.{key} is missing")
+        if _mv(text_config, key) is None: raise TpuDsv41SpecConfigError(f"text_config.{key} is missing")
 
 class TpuDsv41Model(TpuEngineFaceBase, DeepSeekV41):
     _worker_tag_block_bytes: Dict[str, int] = {}
@@ -744,10 +737,10 @@ class TpuDsv41Model(TpuEngineFaceBase, DeepSeekV41):
     def _create_config(cls, ckpt_path: str):
         if type(cfg := read_hf_config_json(ckpt_path)) is dict:
             text = check_hf_signature(cfg, model_type="deepseek_v41", arch="DeepseekV41ForCausalLM", err_cls=TpuDsv41ConfigError, require_text_config=True)
-            ratios, kv_sources = text.get("compress_ratios"), text.get("kv_source_layer_ids")
+            ratios, kv_sources = _mv(text, "compress_ratios"), _mv(text, "kv_source_layer_ids")
             for name, val in (("compress_ratios", ratios), ("kv_source_layer_ids", kv_sources)):
                 if type(val) is not list or not val or any(type(v) is not int for v in val): raise TpuDsv41ConfigError(f"text_config.{name} must be non-empty int list, got {val!r}")
-            if type(nl := text.get("num_hidden_layers")) is not int or nl <= 0 or len(ratios) < nl: raise TpuDsv41ConfigError(f"text_config.num_hidden_layers / compress_ratios invalid: nl={nl!r}")
+            if type(nl := _mv(text, "num_hidden_layers")) is not int or nl <= 0 or len(ratios) < nl: raise TpuDsv41ConfigError(f"text_config.num_hidden_layers / compress_ratios invalid: nl={nl!r}")
             if not ([i for i in kv_sources if 0 <= i < nl and ratios[i] == 2] and [i for i in kv_sources if 0 <= i < nl and ratios[i] == 1]): raise TpuDsv41ConfigError("kv_source_layer_ids must include both ratio-2 and ratio-1 sources")
             _check_quant_fp8(cfg, TpuDsv41ConfigError, block=(32, 32), expert_dtype="fp4")
         return cls._init_multimodal_config(super()._create_config(ckpt_path), ckpt_path)
@@ -761,35 +754,35 @@ class TpuDsv41Model(TpuEngineFaceBase, DeepSeekV41):
     def _check_worker_runner_state(self, runner_state) -> None:
         self._check_runner_name(runner_state, _DSV41_RUNNER_NAME)
         if self._is_draft_face: return
-        wtags, per_tag = set(runner_state.get("tags") or []), (runner_state.get("pools_summary") or {}).get("per_tag") or {}
+        wtags, per_tag = set(_mv(runner_state, "tags") or []), _mv(_mv(runner_state, "pools_summary") or {}, "per_tag") or {}
         if not wtags and not per_tag: raise RuntimeError(f"worker state missing pool tags (expected {list(_DSV41_POOL_TAGS)})")
         if per_tag and set(per_tag) != wtags: raise RuntimeError(f"worker pool tags inconsistent: tags={sorted(wtags)} vs per_tag={sorted(per_tag)}")
         if (etags := self._engine_pool_tags()) != wtags: raise RuntimeError(f"pool tags mismatch: worker={sorted(wtags)} vs engine={sorted(etags)}")
-        self._check_kv_page(runner_state.get("block_size"), label="block_size", always_check_kernel=True)
+        self._check_kv_page(_mv(runner_state, "block_size"), label="block_size", always_check_kernel=True)
         tag_bytes: Dict[str, int] = {}
         if per_tag:
-            if (known := {t: n for t, e in per_tag.items() if (n := (e or {}).get("num_blocks")) is not None}):
+            if (known := {t: n for t, e in per_tag.items() if (n := _mv(e, "num_blocks")) is not None}):
                 if len(set(known.values())) != 1: raise RuntimeError(f"worker per-tag num_blocks disagree: {known}")
                 self._check_kv_capacity(next(iter(known.values())))
             for wt, e in per_tag.items():
                 if type(e) is not dict: continue
-                if type(g := e.get("geometry")) is dict and type(g.get("block_bytes")) is int and g["block_bytes"] > 0: tag_bytes[str(wt)] = int(g["block_bytes"])
-                elif type(tb := e.get("array_bytes_total")) is int and type(nb := e.get("num_blocks")) is int and nb > 0 and (lyrs := e.get("layers") or ()) and (d := nb * len(lyrs)) > 0 and tb % d == 0: tag_bytes[str(wt)] = tb // d
+                if type(g := _mv(e, "geometry")) is dict and type(_mv(g, "block_bytes")) is int and g["block_bytes"] > 0: tag_bytes[str(wt)] = int(g["block_bytes"])
+                elif type(tb := _mv(e, "array_bytes_total")) is int and type(nb := _mv(e, "num_blocks")) is int and nb > 0 and (lyrs := _mv(e, "layers") or ()) and (d := nb * len(lyrs)) > 0 and tb % d == 0: tag_bytes[str(wt)] = tb // d
         self._worker_tag_block_bytes = tag_bytes
-        if (wlayers := list(runner_state.get("layers") or [])):
-            nl, pp = int(self.model_config.num_layers), int(runner_state.get("pp_size", 1) or 1)
+        if (wlayers := list(_mv(runner_state, "layers") or [])):
+            nl, pp = int(self.model_config.num_layers), int(_mv(runner_state, "pp_size", 1) or 1)
             ids = _check_pp_layers(wlayers, nl, pp)
             if pp <= 1:
                 elbt, wset = self._engine_pool_layers_by_tag(), set(ids)
                 for tag in wtags:
-                    if (wc := len(set((per_tag.get(tag) or {}).get("layers") or ()) & wset)) != (ec := len(elbt.get(tag, set()))): raise RuntimeError(f"pool layer count mismatch ({tag}): worker={wc} vs engine={ec}")
+                    if (wc := len(set(_mv(_mv(per_tag, tag) or {}, "layers") or ()) & wset)) != (ec := len(_mv(elbt, tag, set()))): raise RuntimeError(f"pool layer count mismatch ({tag}): worker={wc} vs engine={ec}")
         _check_parallel_state(self, runner_state, "dsv41")
     def _engine_pool_tags(self) -> set: return set(self._engine_pool_layers_by_tag())
     def _engine_pool_layers_by_tag(self) -> Dict[str, set]:
         out: Dict[str, set] = {}
         for lid, lyr in enumerate(self.model_config.kv_cache_spec_descs or []):
             for d in lyr or []:
-                if d.tag: out.setdefault(_DSV41_TAG_MAP.get(str(d.tag), str(d.tag)), set()).add(int(lid))
+                if d.tag: out.setdefault(_mv(_DSV41_TAG_MAP, str(d.tag), str(d.tag)), set()).add(int(lid))
         return out
     def _proxy_extra_args(self) -> TpuProxyExtraArgs:
         return TpuProxyExtraArgs(
@@ -817,7 +810,7 @@ class TpuDsparkDraftDsv41Model(TpuMtpDraftModelBase, TpuDsv41Model):
     def _resolve_mtp_spec(self) -> TpuDsparkSpec:
         spec = resolve_dspark_spec_from_model_config(self.model_config, draft_model_type="dsv_41_tpu_dspark", error_cls=TpuDsv41SpecConfigError)
         if (cfg_json := read_hf_config_json(spec.checkpoint_path)) is None: raise TpuDsv41SpecConfigError(f"ckpt config.json unreadable ({spec.checkpoint_path!r})")
-        validate_dsv41_dspark_ckpt(cfg_json.get("text_config", cfg_json))
+        validate_dsv41_dspark_ckpt(_mv(cfg_json, "text_config", cfg_json))
         return spec
     def _draft_proxy_extra_args(self, spec) -> TpuProxyExtraArgs:
         del spec
@@ -830,27 +823,29 @@ class TpuDsv32Model(TpuEngineFaceBase, DeepSeekV2):
     _kv_cache_tag = "default"
     @staticmethod
     def get_weight_cls(): return TpuDsv32Weight
+    def _proxy_extra_args(self) -> TpuProxyExtraArgs:
+        return TpuProxyExtraArgs(kv_cache_tag=self._kv_cache_tag, native_pd=self._native_pd_extra_options(tag_map={"default": "mla_kv", "indexer_kv": "indexer_kv"}, layout="mla"))
     @classmethod
     def _create_config(cls, ckpt_path: str):
         if type(cfg := read_hf_config_json(ckpt_path)) is dict:
             check_hf_signature(cfg, model_type="deepseek_v32", arch="DeepseekV32ForCausalLM", err_cls=TpuDsv32ConfigError)
             _check_quant_fp8(cfg, TpuDsv32ConfigError, block=(128, 128), fmt="e4m3")
-            if type(ql := cfg.get("q_lora_rank")) is not int or ql <= 0: raise TpuDsv32ConfigError(f"q_lora_rank must be positive int, got {ql!r}")
-            if (h := cfg.get("num_attention_heads")) != (kh := cfg.get("num_key_value_heads")) or type(h) is not int: raise TpuDsv32ConfigError(f"num_key_value_heads {kh!r} != heads {h!r}")
+            if type(ql := _mv(cfg, "q_lora_rank")) is not int or ql <= 0: raise TpuDsv32ConfigError(f"q_lora_rank must be positive int, got {ql!r}")
+            if (h := _mv(cfg, "num_attention_heads")) != (kh := _mv(cfg, "num_key_value_heads")) or type(h) is not int: raise TpuDsv32ConfigError(f"num_key_value_heads {kh!r} != heads {h!r}")
         return DeepSeekV2._create_config(ckpt_path)
     def _check_worker_runner_state(self, runner_state) -> None:
-        pools = runner_state.get("pools") or {}
+        pools = _mv(runner_state, "pools") or {}
         for tag in _DSV32_KV_TAGS: _check_pool_kv(self, pools, tag, always_check_kernel=True)
-        if (summary := runner_state.get("config") or {}):
+        if (summary := _mv(runner_state, "config") or {}):
             self._check_layers_and_hidden(summary, check_hidden=False)
-            if (mla := summary.get("mla_geometry") or {}): self._check_mla(mla, with_heads=True)
-        self._check_tp_equal(int(runner_state.get("tp_size", 1) or 1))
+            if (mla := _mv(summary, "mla_geometry") or {}): self._check_mla(mla, with_heads=True)
+        self._check_tp_equal(int(_mv(runner_state, "tp_size", 1) or 1))
 
 class TpuMtpDraftDsv32Model(TpuMtpDraftModelBase, TpuDsv32Model):
     _mtp_spec_error_cls, _draft_proxy_cls, _draft_model_type, _draft_kv_cache_tag = TpuDsv32SpecConfigError, TpuMtpDraftDsv32ProxyModel, "dsv_32_tpu_mtp", "default"
     def _check_draft_worker_state(self) -> None:
-        if (st := self._last_runner_state) is not None and ("mtp_draft_pool" in {e.get("segment") for e in (st.get("pending") or []) if type(e) is dict} or st.get("mtp_enabled") is not True):
-            raise TpuDsv32SpecConfigError(f"worker MTP draft pool is pending or disabled (mtp_enabled={st.get('mtp_enabled')!r}) for dsv_32_tpu_mtp")
+        if (st := self._last_runner_state) is not None and ("mtp_draft_pool" in {_mv(e, "segment") for e in (_mv(st, "pending") or []) if type(e) is dict} or _mv(st, "mtp_enabled") is not True):
+            raise TpuDsv32SpecConfigError(f"worker MTP draft pool is pending or disabled (mtp_enabled={_mv(st, 'mtp_enabled')!r}) for dsv_32_tpu_mtp")
 
 
 class _TpuGlm5EngineMixin(TpuEngineFaceBase):
@@ -862,32 +857,32 @@ class _TpuGlm5EngineMixin(TpuEngineFaceBase):
     def _proxy_extra_args(self) -> TpuProxyExtraArgs:
         return TpuProxyExtraArgs(kv_cache_tag=self._kv_cache_tag, max_prefill_tokens=self._resolved_max_prefill_tokens())
     def _pre_handshake_checks(self) -> None:
-        if (pe := os.environ.get("TPU_PAGE_SIZE")) is None or int(pe) != _GLM5_PAGE_SIZE: raise RuntimeError(f"TPU_PAGE_SIZE={pe!r} (must be {_GLM5_PAGE_SIZE})")
+        if (pe := _mv(os.environ, "TPU_PAGE_SIZE")) is None or int(pe) != _GLM5_PAGE_SIZE: raise RuntimeError(f"TPU_PAGE_SIZE={pe!r} (must be {_GLM5_PAGE_SIZE})")
     def _check_worker_runner_state(self, runner_state) -> None:
         self._check_runner_name(runner_state, _GLM5_RUNNER_NAME)
-        if not runner_state.get("weights_ready"): raise RuntimeError("worker weights_ready=False")
+        if not _mv(runner_state, "weights_ready"): raise RuntimeError("worker weights_ready=False")
         _check_face(runner_state, _GLM5_FORWARD_FACES, required=True)
-        if (backend := runner_state.get("dsa_backend")) is not None and backend != _GLM5_DSA_BACKEND: raise RuntimeError(f"worker dsa_backend={backend!r} (expected {_GLM5_DSA_BACKEND!r})")
+        if (backend := _mv(runner_state, "dsa_backend")) is not None and backend != _GLM5_DSA_BACKEND: raise RuntimeError(f"worker dsa_backend={backend!r} (expected {_GLM5_DSA_BACKEND!r})")
         cross_check_tpu_glm5_moe_state(resolve_tpu_glm5_moe_request(), runner_state)
-        memory, num_blocks = runner_state.get("memory") or {}, runner_state.get("num_blocks") or {}
-        self._check_kv_page(memory.get("page_size"), expected_page=_GLM5_PAGE_SIZE, label="memory.page_size")
+        memory, num_blocks = _mv(runner_state, "memory") or {}, _mv(runner_state, "num_blocks") or {}
+        self._check_kv_page(_mv(memory, "page_size"), expected_page=_GLM5_PAGE_SIZE, label="memory.page_size")
         self._check_required_keys(num_blocks, _GLM5_KV_TAGS, label="num_blocks")
         for tag in _GLM5_KV_TAGS: self._check_kv_capacity(num_blocks[tag], tag=tag)
-        pp, loaded = int(runner_state.get("pp_size", 1) or 1), runner_state.get("loaded_layers")
+        pp, loaded = int(_mv(runner_state, "pp_size", 1) or 1), _mv(runner_state, "loaded_layers")
         if loaded is not None: _check_pp_layers(loaded, int(self.model_config.num_layers), pp, exact_range=True)
-        if (summary := runner_state.get("config") or {}):
+        if (summary := _mv(runner_state, "config") or {}):
             self._check_layers_and_hidden(summary)
             self._check_int_pairs("geometry", summary, (("vocab_size", self.model_config.vocab_size),))
-            if (mla := summary.get("mla_geometry") or {}): self._check_mla(mla, check_qk_sum=True)
-            if (idx := summary.get("indexer_geometry") or {}):
+            if (mla := _mv(summary, "mla_geometry") or {}): self._check_mla(mla, check_qk_sum=True)
+            if (idx := _mv(summary, "indexer_geometry") or {}):
                 a = self.model_config.attn_config
                 self._check_int_pairs("indexer geometry", idx, (("n_heads", a.indexer_head_num), ("head_dim", a.indexer_head_dim), ("topk", a.indexer_topk)))
-            if (wf := summary.get("full_indexer_layers")) is not None and [int(x) for x in wf] != (ef := list(range(int(self.model_config.num_layers)))): raise RuntimeError(f"indexer topology mismatch: worker={list(wf)} vs engine={ef}")
+            if (wf := _mv(summary, "full_indexer_layers")) is not None and [int(x) for x in wf] != (ef := list(range(int(self.model_config.num_layers)))): raise RuntimeError(f"indexer topology mismatch: worker={list(wf)} vs engine={ef}")
         if memory:
-            exp_rows = (len(loaded) if (pp > 1 and loaded is not None) else int(self.model_config.num_layers)) + (1 if bool(runner_state.get("mtp_enabled", False)) and int(summary.get("mtp_layer_count", 0) or 0) else 0)
+            exp_rows = (len(loaded) if (pp > 1 and loaded is not None) else int(self.model_config.num_layers)) + (1 if bool(_mv(runner_state, "mtp_enabled", False)) and int(_mv(summary, "mtp_layer_count", 0) or 0) else 0)
             self._check_int_pairs("pool rows", memory, (("mla_rows", exp_rows), ("indexer_rows", exp_rows)))
-            self._check_int_pairs("pool block_bytes", memory.get("block_bytes") or {}, (("mla_kv", _GLM5_PAGE_SIZE * _GLM5_MLA_BPT), ("indexer_kv", _GLM5_PAGE_SIZE * _GLM5_IDX_BPT)))
-        self._check_tp_equal(int(runner_state.get("tp_size", 1) or 1))
+            self._check_int_pairs("pool block_bytes", _mv(memory, "block_bytes") or {}, (("mla_kv", _GLM5_PAGE_SIZE * _GLM5_MLA_BPT), ("indexer_kv", _GLM5_PAGE_SIZE * _GLM5_IDX_BPT)))
+        self._check_tp_equal(int(_mv(runner_state, "tp_size", 1) or 1))
 
 class TpuGlm5Model(_TpuGlm5EngineMixin, Glm5):
     @classmethod
@@ -895,16 +890,19 @@ class TpuGlm5Model(_TpuGlm5EngineMixin, Glm5):
         if is_glm5_layout(cfg := read_hf_config_json(ckpt_path)):
             config = DeepSeekV2._create_config(ckpt_path)
             if (present := sorted(set(cfg) & set(_GLM53_ONLY_KEYS))): raise TpuGlm5ConfigError(f"GLM-5 config contains GLM-5.3 keys {present} (use glm_53_tpu)")
-            if config.config_dtype is None: config.config_dtype = cfg.get("dtype")
+            if config.config_dtype is None: config.config_dtype = _mv(cfg, "dtype")
             nope, rope = int(config.attn_config.nope_head_dim), int(config.attn_config.rope_head_dim)
-            if (qk := cfg.get("qk_head_dim")) is not None and int(qk) != nope + rope: raise TpuGlm5ConfigError(f"GLM-5 qk_head_dim {qk} != nope+rope ({nope + rope})")
-            if (hd := cfg.get("head_dim")) is None or int(hd) != rope: raise TpuGlm5ConfigError(f"GLM-5 head_dim must equal qk_rope_head_dim {rope}, got {hd!r}")
-            config.num_nextn_predict_layers = int(cfg.get("num_nextn_predict_layers", 0) or 0)
+            if (qk := _mv(cfg, "qk_head_dim")) is not None and int(qk) != nope + rope: raise TpuGlm5ConfigError(f"GLM-5 qk_head_dim {qk} != nope+rope ({nope + rope})")
+            if (hd := _mv(cfg, "head_dim")) is None or int(hd) != rope: raise TpuGlm5ConfigError(f"GLM-5 head_dim must equal qk_rope_head_dim {rope}, got {hd!r}")
+            config.num_nextn_predict_layers = int(_mv(cfg, "num_nextn_predict_layers", 0) or 0)
             return config
         return Glm5._create_config(ckpt_path)
 
 class TpuMtpDraftGlm5Model(TpuMtpDraftModelBase, TpuGlm5Model):
     _mtp_spec_error_cls, _draft_proxy_cls, _draft_model_type, _draft_kv_cache_tag, _draft_worker_flag = TpuGlm5SpecConfigError, TpuMtpDraftGlm5ProxyModel, "glm_5_tpu_mtp", "default", ("mtp_enabled", True, "GLM-5 MTP draft")
+    def _check_draft_worker_state(self) -> None:
+        if (st := self._last_runner_state) is not None and ("mtp_draft_pool" in {_mv(e, "segment") for e in (_mv(st, "pending") or []) if type(e) is dict} or _mv(st, "mtp_enabled") is not True):
+            raise TpuGlm5SpecConfigError(f"worker MTP draft pool is pending or disabled (mtp_enabled={_mv(st, 'mtp_enabled')!r}) for glm_5_tpu_mtp")
 
 
 class TpuGlm53Model(TpuEngineFaceBase, Glm5):
@@ -917,8 +915,8 @@ class TpuGlm53Model(TpuEngineFaceBase, Glm5):
     @classmethod
     def _create_config(cls, ckpt_path: str):
         if type(cfg := read_hf_config_json(ckpt_path)) is dict:
-            if is_glm5_layout(cfg): raise TpuGlm53ConfigError(f"glm_53_tpu received GLM-5 vestigial layout (head_dim={cfg.get('head_dim')!r}); use glm_5_tpu")
-            if (mt := cfg.get("model_type")) is not None and mt != "glm_moe_dsa": raise TpuGlm53ConfigError(f"model_type must be glm_moe_dsa, got {mt!r}")
+            if is_glm5_layout(cfg): raise TpuGlm53ConfigError(f"glm_53_tpu received GLM-5 vestigial layout (head_dim={_mv(cfg, 'head_dim')!r}); use glm_5_tpu")
+            if (mt := _mv(cfg, "model_type")) is not None and mt != "glm_moe_dsa": raise TpuGlm53ConfigError(f"model_type must be glm_moe_dsa, got {mt!r}")
         return Glm5._create_config(ckpt_path)
     @classmethod
     def _post_build_model_config(cls, model_config) -> None:
@@ -953,18 +951,18 @@ class TpuGlm53Model(TpuEngineFaceBase, Glm5):
         )
     def _check_worker_runner_state(self, runner_state) -> None:
         self._check_runner_name(runner_state, _GLM53_RUNNER_NAME)
-        self._check_kv_page(runner_state.get("page_size"), expected_page=_GLM53_PAGE_SIZE)
+        self._check_kv_page(_mv(runner_state, "page_size"), expected_page=_GLM53_PAGE_SIZE)
         face = _check_face(runner_state, _GLM53_FORWARD_FACES)
-        if face == "jax_trunk" or (face == "pp_stage_jit" and type(runner_state.get("jax_trunk")) is dict):
-            if type(panel := runner_state.get("jax_trunk")) is not dict: raise RuntimeError(f"worker forward_face=jax_trunk missing jax_trunk panel (got {panel!r})")
-            if panel.get("face") != "jax_trunk": raise RuntimeError(f"jax_trunk panel face={panel.get('face')!r} (expected 'jax_trunk')")
-            if panel.get("k_scale_policy") != "static": raise RuntimeError(f"jax_trunk k_scale_policy={panel.get('k_scale_policy')!r} (expected 'static')")
-            if type(ks := panel.get("k_scale")) not in (int, float) or not (math.isfinite(ks) and ks > 0): raise RuntimeError(f"jax_trunk k_scale={ks!r} (must be positive finite)")
-        if (lp := runner_state.get("layer_plan") or {}):
+        if face == "jax_trunk" or (face == "pp_stage_jit" and type(_mv(runner_state, "jax_trunk")) is dict):
+            if type(panel := _mv(runner_state, "jax_trunk")) is not dict: raise RuntimeError(f"worker forward_face=jax_trunk missing jax_trunk panel (got {panel!r})")
+            if _mv(panel, "face") != "jax_trunk": raise RuntimeError(f"jax_trunk panel face={_mv(panel, 'face')!r} (expected 'jax_trunk')")
+            if _mv(panel, "k_scale_policy") != "static": raise RuntimeError(f"jax_trunk k_scale_policy={_mv(panel, 'k_scale_policy')!r} (expected 'static')")
+            if type(ks := _mv(panel, "k_scale")) not in (int, float) or not (math.isfinite(ks) and ks > 0): raise RuntimeError(f"jax_trunk k_scale={ks!r} (must be positive finite)")
+        if (lp := _mv(runner_state, "layer_plan") or {}):
             self._check_int_pairs("layer_plan", lp, (("num_layers", self.model_config.num_layers),))
-            if (wf := lp.get("full_indexer_layers")) is not None and (ef := self.model_config.indexer_full_layers) is not None and [int(x) for x in wf] != [int(x) for x in ef]: raise RuntimeError(f"indexer topology mismatch: worker={wf} vs engine={list(ef)}")
-        num_blocks = runner_state.get("num_blocks") or {}
-        for tag in _GLM53_KV_TAGS: self._check_kv_capacity(num_blocks.get(tag), tag=tag)
+            if (wf := _mv(lp, "full_indexer_layers")) is not None and (ef := self.model_config.indexer_full_layers) is not None and [int(x) for x in wf] != [int(x) for x in ef]: raise RuntimeError(f"indexer topology mismatch: worker={wf} vs engine={list(ef)}")
+        num_blocks = _mv(runner_state, "num_blocks") or {}
+        for tag in _GLM53_KV_TAGS: self._check_kv_capacity(_mv(num_blocks, tag), tag=tag)
         _check_parallel_state(self, runner_state, "glm53")
 
 class TpuMtpDraftGlm53Model(TpuMtpDraftModelBase, TpuGlm53Model):

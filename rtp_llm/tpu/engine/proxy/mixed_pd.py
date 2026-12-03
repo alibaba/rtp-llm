@@ -17,7 +17,7 @@ from ...protocol import (
     MTP_INPUT_SEED_HIDDENS_HANDLE, WIRE_HIDDEN_SKIPPED_KEY, SubmitAck, TensorPayload, WorkerRequestError,
 )
 from ..models.base import decode_target_outputs
-from .kv_sync import _host_seq, proxy_forward_store_hook
+from .kv_sync import PdSeamError, _host_seq, proxy_forward_store_hook
 from .multimodal import extract_multimodal_payload, normalize_1d_positions, normalize_mrope_positions
 from .parallel import encode_hiddens_wire, expand_last_token_result, should_use_last_token_only
 
@@ -127,26 +127,33 @@ def submit_forward_payload(
     return ack, ctx
 
 
+def _invoke_store_hook(store_hook: Any, model: Any, raw_attn: Any, mode: str) -> None:
+    try:
+        store_hook(model, raw_attn, mode=mode)
+    except (PdSeamError, TimeoutError, RuntimeError) as exc:
+        raise WorkerRequestError(f"native TPU PD publication failed: {exc}") from exc
+
+
 def fetch_forward_payload(
     model: Any, handle: int, ctx: ForwardFetchContext, outputs_cls: Any, *,
     block: bool = True, timeout_ms: Optional[int] = None, store_hook: Any = proxy_forward_store_hook,
 ) -> Optional[Any]:
     result = model._client_forward_fetch(handle, block=block, timeout_ms=timeout_ms)
-    if type(result) is dict and result.get("ready") is False:
+    if type(result) is dict and ("ready" in result and result["ready"] is False):
         return None
-    dev_hdl = result.get(DEVICE_HIDDEN_HANDLE_KEY) if type(result) is dict else None
+    dev_hdl = result[DEVICE_HIDDEN_HANDLE_KEY] if (type(result) is dict and DEVICE_HIDDEN_HANDLE_KEY in result) else None
     if dev_hdl is None:
         dev_hdl = ctx.device_hidden_handle
     if dev_hdl is not None:
         model._last_device_hidden_handle = int(dev_hdl)
         if ctx.cache_device_hidden and "_record_fetched_dev_handle" in dir(model):
             model._record_fetched_dev_handle(int(handle), int(dev_hdl))
-    if type(result) is dict and result.get(WIRE_HIDDEN_SKIPPED_KEY) is True:
-        store_hook(model, ctx.raw_attn, mode=ctx.mode)
+    if type(result) is dict and (WIRE_HIDDEN_SKIPPED_KEY in result and result[WIRE_HIDDEN_SKIPPED_KEY] is True):
+        _invoke_store_hook(store_hook, model, ctx.raw_attn, ctx.mode)
         return decode_target_outputs(model, result, outputs_cls)
     if ctx.use_last and type(result) is dict:
         result = expand_last_token_result(result, ctx.q_lens, ctx.cu, TensorPayload)
-    store_hook(model, ctx.raw_attn, mode=ctx.mode)
+    _invoke_store_hook(store_hook, model, ctx.raw_attn, ctx.mode)
     return decode_target_outputs(model, result, outputs_cls)
 
 
@@ -163,7 +170,7 @@ def dispatch_forward_payload(
     result = model._client_forward(payload)
     if use_last and type(result) is dict:
         result = expand_last_token_result(result, q_lens, cu, TensorPayload)
-    store_hook(model, raw_attn, mode=mode)
+    _invoke_store_hook(store_hook, model, raw_attn, mode)
     return decode_target_outputs(model, result, outputs_cls)
 
 
@@ -234,6 +241,8 @@ def forward_mixed_pd(
     dec_hw, ctx_hw = (encode_hiddens_wire(hiddens[:num_dec], WorkerRequestError), encode_hiddens_wire(hiddens[num_dec:], WorkerRequestError)) if has_h else (None, None)
     ctx_pl = build_forward_payload(model, token_ids[num_dec:], all_pos[num_dec:], ctx_b, ctx_s, ctx_q, MODE_PREFILL, rids=ctx_r, cache_block_tables=extract_cache_block_tables(raw_attn, primary_tag, start=num_dec, stop=num_dec + num_ctx), hiddens_wire=ctx_hw, mm_extra=extract_multimodal_payload(inputs, total, token_offset=num_dec, token_limit=total - num_dec, precomputed_mrope=full_mrope))
     dec_pl = build_forward_payload(model, token_ids[:num_dec], all_pos[:num_dec], dec_b, dec_s, dec_q, MODE_DECODE, rids=dec_r, cache_block_tables=extract_cache_block_tables(raw_attn, primary_tag, start=0, stop=num_dec), hiddens_wire=dec_hw, mm_extra=extract_multimodal_payload(inputs, total, token_offset=0, token_limit=num_dec, precomputed_mrope=full_mrope))
+    ctx_pl["is_partial_batch"] = True
+    dec_pl["is_partial_batch"] = True
     out_pre = dispatch_forward_payload(model, ctx_pl, raw_attn, inputs, attn, MODE_PREFILL, ctx_q, outputs_cls)
     out_dec = dispatch_forward_payload(model, dec_pl, raw_attn, inputs, attn, MODE_DECODE, dec_q, outputs_cls)
     return _merge_outputs(out_dec, out_pre, outputs_cls)

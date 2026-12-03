@@ -229,3 +229,100 @@ def test_l0_spmd_parse_helpers() -> None:
     for bad_hp in ("no_port", ":9790", "10.0.0.1:0", "10.0.0.1:70000", ["10.0.0.1", True]):
         with pytest.raises(ValueError):
             _spmd_parse.parse_host_port(bad_hp, "peer")
+
+
+def test_b9_release_request_kv_free_and_submit_ack_rollback() -> None:
+    """Regressions for B9: METHOD_RELEASE_REQUEST, METHOD_KV_FREE, TpuProxyModel RPCs, and Ktb submit-ack rollback."""
+    from _ast_util import load_proxy_class
+
+    assert protocol.METHOD_RELEASE_REQUEST in protocol.BUILTIN_METHODS
+    assert protocol.METHOD_KV_FREE in protocol.BUILTIN_METHODS
+
+    class _LifecycleRunner(RunnerBase):
+        accepts_kv_tag = True
+
+        def __init__(self) -> None:
+            super().__init__({})
+            self.released = []
+            self.freed = []
+
+        def release_request(self, request_id: int) -> bool:
+            self.released.append(int(request_id))
+            return True
+
+        def free_blocks(self, block_ids, *, tag=None) -> int:
+            self.freed.append((list(block_ids), tag))
+            return len(block_ids)
+
+    srv = WorkerServer(host="127.0.0.1", port=0, runner_factory=lambda _c: _LifecycleRunner())
+    srv._runner = _LifecycleRunner()
+    srv._initialized = True
+    try:
+        c = _client(LoopbackSock(srv._handle_request))
+        assert c.release_request(42) == {"request_id": 42, "released": True}
+        assert c.kv_free([3, 5], tag="full") == {"freed_blocks": 2, "completed": True}
+        assert srv._runner.released == [42] and srv._runner.freed == [([3, 5], "full")]
+
+        with pytest.raises(ValueError):
+            c.release_request("")
+        with pytest.raises(protocol.WorkerRequestError):
+            c.send_request(protocol.METHOD_RELEASE_REQUEST, {"request_id": ""})
+        with pytest.raises(protocol.WorkerRequestError):
+            c.kv_free([])
+
+        # TpuProxyModel forwarding to client release_request / kv_free (tp_rank == 0 only).
+        proxy_cls = load_proxy_class()
+        px = object.__new__(proxy_cls)
+        px._tp_rank, px._tp_root_rank, px._client, px._native_pd_bridge = 0, 0, c, None
+        assert px.release_request(99) is True and px.kv_free([7, 8], tag="linear") == 2
+        assert srv._runner.released[-1] == 99 and srv._runner.freed[-1] == ([7, 8], "linear")
+        assert px.kv_free([]) == 0
+
+        # Ktb: _m_forward_submit calls chain.reset() if validate_submit_ack raises.
+        from rtp_llm.tpu.worker import server as srv_mod
+        ad_mod = srv_mod._async_mod()
+        resets = []
+        class _Chain:
+            def reset(self):
+                resets.append(True)
+        srv._runner = RunnerBase({})
+        with patch.object(ad_mod, "resolve_runner_chain", return_value=_Chain()), \
+             patch.object(ad_mod, "submit_runner_forward", return_value=77), \
+             patch.object(ad_mod, "build_submit_ack", return_value={"handle": 77}), \
+             patch.object(ad_mod, "validate_submit_ack", side_effect=ValueError("bad ack")):
+            with pytest.raises(ValueError, match="bad ack"):
+                srv._m_forward_submit({"inputs": {"seq_lens": [1], "cu_seqlens": [0, 1], "token_ids": [1]}})
+        assert resets == [True]
+    finally:
+        srv.shutdown()
+
+
+def test_mtp_draft_proxy_disables_commit_and_propose_batch_on_prefill() -> None:
+    """TpuMtpDraftProxyBase clears mtp_commit_and_propose_batch on PREFILL while keeping DECODE/PDFUSION/None."""
+    from types import SimpleNamespace
+    from _ast_util import load_registry_namespace, load_torch_proxy_class
+    from _fakes import tp1_parallel_cfg
+
+    ns = load_registry_namespace(
+        __name__="mtp_draft_prefill_batch_test",
+        TpuProxyModel=load_torch_proxy_class(),
+    )
+    proxy_cls = ns["TpuMtpDraftProxyBase"]
+    mc = SimpleNamespace(attn_config=SimpleNamespace(use_mla=False, tokens_per_block=16, kernel_tokens_per_block=16), mm_model_config=SimpleNamespace(is_multimodal=False))
+
+    p_pre = proxy_cls(mc, tp1_parallel_cfg(role_type="PREFILL"), None, max_generate_batch_size=8)
+    assert p_pre.mtp_commit_and_propose_batch is None
+
+    for role in ("DECODE", "PDFUSION"):
+        p_other = proxy_cls(mc, tp1_parallel_cfg(role_type=role), None, max_generate_batch_size=8)
+        assert p_other.mtp_commit_and_propose_batch is not None
+
+    for pc in (None, tp1_parallel_cfg(role_type=None)):
+        p_def = proxy_cls(mc, pc, None, max_generate_batch_size=8)
+        assert p_def.mtp_commit_and_propose_batch is not None
+
+    # base.extract_seed_hidden_shape uses MTP_INPUT_SEED_HIDDENS without NameError.
+    from rtp_llm.tpu.engine.models import base as tpu_base
+    assert tpu_base.extract_seed_hidden_shape({protocol.MTP_INPUT_SEED_HIDDENS: (b"", "bfloat16", [2, 64])}) == [2, 64]
+    assert tpu_base.extract_seed_hidden_shape({protocol.MTP_INPUT_SEED_HIDDENS: SimpleNamespace(shape=(3, 128))}) == [3, 128]
+    assert tpu_base.extract_seed_hidden_shape({}) is None

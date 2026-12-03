@@ -544,7 +544,7 @@ def test_qwen38_mtp_draft_preflight_with_inherited_kv_cache_config(tmp_path: Pat
         tc.reset_active_tpu_config()
         draft = _mk_draft("TpuMtpDraftQwen38Model", "qwen_4_exp_tpu_mtp")
         assert draft._is_draft_face is True and draft._supports_draft_pd_prefix_cache is True
-        assert ns["TpuMtpDraftQwen35Model"]._supports_draft_pd_prefix_cache is False
+        assert ns["TpuMtpDraftQwen35Model"]._supports_draft_pd_prefix_cache is True
         for role in ("PREFILL", "DECODE", "PDFUSION"):
             spawn_calls.clear()
             draft.parallelism_config = tp1_parallel_cfg(role_type=role)
@@ -715,9 +715,15 @@ def test_mtp_draft_pd_prefix_cache_seam_and_initialize(tmp_path: Path) -> None:
         q35_draft = _wire_draft("TpuMtpDraftQwen35Model", q35_mc, config_attr={"text_config": {"hidden_size": 64, "mtp_num_hidden_layers": 1}})
         q35_draft.parallelism_config = tp1_parallel_cfg(role_type="PREFILL")
         q35_draft.kv_cache_config = inherited_kv
-        assert ns["TpuMtpDraftQwen35Model"]._supports_draft_pd_prefix_cache is False
-        assert q35_draft._draft_proxy_extra_args(q35_draft._resolve_mtp_spec()).supports_pd_prefix_cache is False
+        assert ns["TpuMtpDraftQwen35Model"]._supports_draft_pd_prefix_cache is True
+        ex_q35 = q35_draft._draft_proxy_extra_args(q35_draft._resolve_mtp_spec())
+        assert ex_q35.supports_pd_prefix_cache is True and ex_q35.kv_cache_tag is None
+        q35_draft.model_config.kv_cache_spec_descs = [[SimpleNamespace(tag="full", cache_type="MHA")]]
+        ex_q35_kv = q35_draft._draft_proxy_extra_args(q35_draft._resolve_mtp_spec())
+        assert ex_q35_kv.supports_pd_prefix_cache is True and ex_q35_kv.kv_cache_tag == "full"
+        assert ex_q35_kv.native_pd is not None and ex_q35_kv.native_pd.native_pd_tag_map == {"full": "draft_kv", "default": "draft_kv"}
         q35_draft._create_python_model()
-        assert q35_draft.py_model.supports_pd_prefix_cache is False
-        with pytest.raises(ValueError, match="reuse_cache, enable_memory_cache, enable_disk_cache"):
-            install_engine_pd_seam(q35_draft)
+        assert q35_draft.py_model.supports_pd_prefix_cache is True and q35_draft.py_model.supports_draft_kv_sync is True
+        install_engine_pd_seam(q35_draft)
+        assert q35_draft.py_model._native_pd_bridge.enabled is True
+        assert q35_draft.py_model._native_pd_bridge.role == "PREFILL"

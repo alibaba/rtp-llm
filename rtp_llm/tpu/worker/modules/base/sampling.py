@@ -49,28 +49,25 @@ def _prep_2d_padded(jax: Any, x: Any, hidden: int, target_rows: int) -> Any:
     if x.ndim == 2 and int(x.shape[0]) == target_rows and int(x.shape[1]) == hidden:
         return x
     ck = ("prep2d", tuple(int(d) for d in x.shape), x.dtype, hidden, target_rows)
-    if (fn := _AUX_JIT_CACHE.get(ck)) is None:
+    if ck not in _AUX_JIT_CACHE:
         import jax.numpy as jnp
-        fn = _AUX_JIT_CACHE.setdefault(
-            ck,
-            jax.jit(
-                lambda a, _h=hidden, _tr=target_rows: (
-                    jnp.pad(a.reshape(-1, _h), ((0, _tr - int(a.size // _h)), (0, 0)))
-                    if _tr > int(a.size // _h)
-                    else a.reshape(-1, _h)
-                )
-            ),
+        _AUX_JIT_CACHE[ck] = jax.jit(
+            lambda a, _h=hidden, _tr=target_rows: (
+                jnp.pad(a.reshape(-1, _h), ((0, _tr - int(a.size // _h)), (0, 0)))
+                if _tr > int(a.size // _h)
+                else a.reshape(-1, _h)
+            )
         )
-    return fn(x)
+    return _AUX_JIT_CACHE[ck](x)
 
 
 def _slice_rows(jax: Any, x: Any, n_rows: int) -> Any:
     if int(x.shape[0]) == n_rows:
         return x
     ck = ("slice", int(x.shape[0]), n_rows, x.ndim, x.dtype)
-    if (fn := _AUX_JIT_CACHE.get(ck)) is None:
-        fn = _AUX_JIT_CACHE.setdefault(ck, jax.jit(lambda a, _n=n_rows: a[:_n]))
-    return fn(x)
+    if ck not in _AUX_JIT_CACHE:
+        _AUX_JIT_CACHE[ck] = jax.jit(lambda a, _n=n_rows: a[:_n])
+    return _AUX_JIT_CACHE[ck](x)
 
 
 def _decode_lm_chunk(blk: Any, is_u16: bool, jnp: Any, lax: Any) -> Any:
@@ -148,12 +145,11 @@ def compiled_greedy_sample_chunked(
     n_rows = 1 if h_arr.ndim == 1 else int(h_arr.size // hidden)
     bucket = _pick_bucket(n_rows, buckets)
     ck = ("greedy_chunked", bucket, vocab, hidden, lm.dtype, h_arr.dtype, step, None if out_sharding is None else id(out_sharding))
-    if (fn := _COMPILED_CACHE.get(ck)) is None:
-        fn = _COMPILED_CACHE.setdefault(
-            ck,
-            _sampling_step_jit(jax, out_sharding=out_sharding)(lambda x, w, _s=step: greedy_sample_chunked_jax(x, w, chunk_rows=_s)),
+    if ck not in _COMPILED_CACHE:
+        _COMPILED_CACHE[ck] = _sampling_step_jit(jax, out_sharding=out_sharding)(
+            lambda x, w, _s=step: greedy_sample_chunked_jax(x, w, chunk_rows=_s)
         )
-    return _slice_rows(jax, fn(_prep_2d_padded(jax, h_arr, hidden, bucket), lm), n_rows)
+    return _slice_rows(jax, _COMPILED_CACHE[ck](_prep_2d_padded(jax, h_arr, hidden, bucket), lm), n_rows)
 
 
 def _apply_top_p_cat(vals: Any, idxs: Optional[Any], top_p: float, subkey: Any, jax: Any, jnp: Any) -> Any:
@@ -258,14 +254,15 @@ def compiled_sample_tokens(
         round(float(temperature), 6), int(top_k), round(float(top_p), 6), int(chunk_rows), has_rk,
         None if out_sharding is None else id(out_sharding),
     )
-    if (fn := _COMPILED_CACHE.get(ck)) is None:
+    if ck not in _COMPILED_CACHE:
         sjit = _sampling_step_jit(jax, out_sharding=(out_sharding, None) if out_sharding is not None else None)
         tv, kv, pv, cv = float(temperature), int(top_k), float(top_p), int(chunk_rows)
         if lm is None:
             body = (lambda a, rk: sample_tokens_jax(a, None, temperature=tv, top_k=kv, top_p=pv, rng_key=rk)) if has_rk else (lambda a: sample_tokens_jax(a, None, temperature=tv, top_k=kv, top_p=pv))
         else:
             body = (lambda a, w, rk: sample_tokens_jax(a, w, temperature=tv, top_k=kv, top_p=pv, rng_key=rk, chunk_rows=cv)) if has_rk else (lambda a, w: sample_tokens_jax(a, w, temperature=tv, top_k=kv, top_p=pv, chunk_rows=cv))
-        fn = _COMPILED_CACHE.setdefault(ck, sjit(body))
+        _COMPILED_CACHE[ck] = sjit(body)
+    fn = _COMPILED_CACHE[ck]
     xp = _prep_2d_padded(jax, x, feat, bucket)
     ids_p, nk = (fn(xp, rng_key) if has_rk else fn(xp)) if lm is None else (fn(xp, lm, rng_key) if has_rk else fn(xp, lm))
     return _slice_rows(jax, ids_p, n_rows), nk
@@ -341,7 +338,7 @@ def compiled_spec_verify_accept(
         "spec_verify", tuple(int(s) for s in tgt.shape), tgt.dtype, tuple(int(s) for s in d_ids.shape), d_ids.dtype,
         (None if dp is None else (tuple(int(s) for s in dp.shape), dp.dtype)), bool(greedy), has_rk,
     )
-    if (fn := _COMPILED_CACHE.get(ck)) is None:
+    if ck not in _COMPILED_CACHE:
         sjit = _sampling_step_jit(jax)
         if greedy:
             body: Any = lambda t, d: spec_verify_accept_jax(t, d, greedy=True)
@@ -353,7 +350,8 @@ def compiled_spec_verify_accept(
             body = lambda t, d, rk: spec_verify_accept_jax(t, d, rng_key=rk, greedy=False)
         else:
             body = lambda t, d: spec_verify_accept_jax(t, d, greedy=False)
-        fn = _COMPILED_CACHE.setdefault(ck, sjit(body))
+        _COMPILED_CACHE[ck] = sjit(body)
+    fn = _COMPILED_CACHE[ck]
     if greedy:
         return {**fn(tgt, d_ids), "next_rng_key": rng_key}
     if has_dp:
@@ -384,10 +382,10 @@ def compiled_lm_head_logits(
     n_rows = 1 if x.ndim == 1 else int(x.size // hidden)
     bucket = _pick_bucket(n_rows, buckets)
     ck = ("lm_head_logits", bucket, vocab, hidden, x.dtype, lm.dtype, None if out_sharding is None else id(out_sharding))
-    if (fn := _COMPILED_CACHE.get(ck)) is None:
+    if ck not in _COMPILED_CACHE:
         is_u16 = lm.dtype == jnp.uint16
-        fn = _COMPILED_CACHE.setdefault(
-            ck, _sampling_step_jit(jax, out_sharding=out_sharding)(lambda a, w: _lm_logits(a, w, is_u16, jnp, lax))
+        _COMPILED_CACHE[ck] = _sampling_step_jit(jax, out_sharding=out_sharding)(
+            lambda a, w: _lm_logits(a, w, is_u16, jnp, lax)
         )
     xp = _prep_2d_padded(jax, x, hidden, bucket)
-    return _slice_rows(jax, fn(xp, lm), n_rows)
+    return _slice_rows(jax, _COMPILED_CACHE[ck](xp, lm), n_rows)

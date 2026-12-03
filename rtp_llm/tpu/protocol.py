@@ -66,6 +66,8 @@ METHOD_ASYNC_STATS = "async_stats"
 METHOD_KV_READ = "kv_read"
 METHOD_KV_WRITE = "kv_write"
 METHOD_KV_COPY = "kv_copy"
+METHOD_KV_FREE = "kv_free"
+METHOD_RELEASE_REQUEST = "release_request"
 METHOD_STATE = "state"
 METHOD_MTP_PROPOSE = "mtp_propose"
 METHOD_MTP_COMMIT = "mtp_commit"
@@ -101,6 +103,8 @@ METHODS = (
     MethodSpec(METHOD_KV_READ, 120.0, "bytes（PD 数据面）"),
     MethodSpec(METHOD_KV_WRITE, 120.0, '{"written": int}（PD 数据面）'),
     MethodSpec(METHOD_KV_COPY, 120.0, '{"copied_blocks": int, "completed": True}（PD 数据面）'),
+    MethodSpec(METHOD_KV_FREE, 30.0, '{"freed_blocks": int, "completed": True}（释放 KV 页）'),
+    MethodSpec(METHOD_RELEASE_REQUEST, 30.0, '{"released": bool}（释放请求级状态）'),
     MethodSpec(METHOD_STATE, 10.0, "runner 几何/加载状态（引擎侧握手校验）"),
     MethodSpec(METHOD_MTP_PROPOSE, 120.0, "投机 draft 提案"),
     MethodSpec(METHOD_MTP_COMMIT, 120.0, "verify 后的 draft prefill 提交"),
@@ -288,7 +292,8 @@ class Response:
     @classmethod
     def from_dict(cls, obj: Any) -> "Response":
         d = _require_ack_dict(obj, "Response", ("id", "ok", "result", "error"))
-        response_id, ok, result, error, error_code = d["id"], d["ok"], d["result"], d["error"], d.get("error_code")
+        response_id, ok, result, error = d["id"], d["ok"], d["result"], d["error"]
+        error_code = d["error_code"] if "error_code" in d else None
         if type(response_id) is not int:
             raise ProtocolError(f"Response.id must be int, got {type(response_id).__name__}")
         if type(ok) is not bool:
@@ -353,8 +358,9 @@ class TensorPayload:
 
     @property
     def nbytes(self) -> int:
-        if (itemsize := DTYPE_ITEMSIZE.get(self.dtype)) is None:
+        if self.dtype not in DTYPE_ITEMSIZE:
             raise ProtocolError(f"unknown dtype {self.dtype!r}; cannot compute size")
+        itemsize = DTYPE_ITEMSIZE[self.dtype]
         n = 1
         for dim in self.shape:
             n *= dim
@@ -459,7 +465,7 @@ def _check_ack_int(val: Any, label: str, key: str, min_val: Optional[int] = None
     return val
 
 def _check_opt_dev_handle(d: Dict[str, Any], label: str) -> Optional[int]:
-    h = d.get(DEVICE_HIDDEN_HANDLE_KEY)
+    h = d[DEVICE_HIDDEN_HANDLE_KEY] if DEVICE_HIDDEN_HANDLE_KEY in d else None
     return None if h is None else _check_ack_int(h, label, DEVICE_HIDDEN_HANDLE_KEY, 1)
 
 def _validate_submit_common(obj: Any, label: str, required: Tuple[str, ...], min_handle: Optional[int] = None) -> Tuple[Dict[str, Any], int, int, int, Optional[int]]:
@@ -470,14 +476,18 @@ def _validate_fetch_common(obj: Any, label: str, min_handle: Optional[int] = Non
     d = _require_ack_dict(obj, label, ("ready", "handle"))
     if type(ready := d["ready"]) is not bool:
         raise ProtocolError(f"{label} ready must be bool, got {ready!r}")
-    handle, timings = _check_ack_int(d["handle"], label, "handle", min_handle), d.get("timings_us")
+    handle = _check_ack_int(d["handle"], label, "handle", min_handle)
+    timings = d["timings_us"] if "timings_us" in d else None
     if timings is not None and (type(timings) is not dict or not all(type(v) is int and v >= 0 for v in timings.values())):
         raise ProtocolError(f"{label} timings_us must be dict[int >= 0], got {timings!r}")
-    return d, ready, handle, _check_ack_int(d.get("in_flight", 0), label, "in_flight", 0), _check_ack_int(d.get("unconfirmed", 0), label, "unconfirmed", 0), timings
+    in_flight = d["in_flight"] if "in_flight" in d else 0
+    unconfirmed = d["unconfirmed"] if "unconfirmed" in d else 0
+    return d, ready, handle, _check_ack_int(in_flight, label, "in_flight", 0), _check_ack_int(unconfirmed, label, "unconfirmed", 0), timings
 
 def validate_submit_ack(obj: Any) -> SubmitAck:
     d, handle, in_flight, queue_ahead, dev_hdl = _validate_submit_common(obj, "submit ack", ("handle", "in_flight", "queue_ahead", "shape", "dtype"))
-    shape, dtype, bucket, mode = d["shape"], d["dtype"], d.get("bucket"), d.get("mode")
+    shape, dtype = d["shape"], d["dtype"]
+    bucket, mode = (d["bucket"] if "bucket" in d else None), (d["mode"] if "mode" in d else None)
     if type(shape) is not list or len(shape) != 2 or not all(type(x) is int and x >= 0 for x in shape):
         raise ProtocolError(f"submit ack shape must be [rows, hidden] list[int], got {shape!r}")
     if dtype != "bfloat16":
@@ -490,24 +500,24 @@ def validate_submit_ack(obj: Any) -> SubmitAck:
 
 def validate_fetch_ack(obj: Any) -> FetchAck:
     d, ready, handle, in_flight, unconfirmed, timings = _validate_fetch_common(obj, "fetch ack")
-    skipped = bool(d.get(WIRE_HIDDEN_SKIPPED_KEY, False))
+    skipped = bool(d[WIRE_HIDDEN_SKIPPED_KEY] if WIRE_HIDDEN_SKIPPED_KEY in d else False)
     hidden, logits, sampled_tokens, sampled_probs = None, None, None, None
     if ready:
-        if d.get("hidden_states") is not None:
+        if "hidden_states" in d and d["hidden_states"] is not None:
             payload = TensorPayload.from_wire(d["hidden_states"])
             payload.validate()
             hidden = payload.to_wire()
         elif not skipped:
             raise ProtocolError("fetch ack ready=True requires hidden_states")
-        if d.get(OUTPUT_LOGITS) is not None:
+        if OUTPUT_LOGITS in d and d[OUTPUT_LOGITS] is not None:
             p = TensorPayload.from_wire(d[OUTPUT_LOGITS])
             p.validate()
             logits = p.to_wire()
-        if d.get(OUTPUT_SAMPLED_TOKENS) is not None:
+        if OUTPUT_SAMPLED_TOKENS in d and d[OUTPUT_SAMPLED_TOKENS] is not None:
             p = TensorPayload.from_wire(d[OUTPUT_SAMPLED_TOKENS])
             p.validate()
             sampled_tokens = p.to_wire()
-        if d.get(OUTPUT_SAMPLED_PROBS) is not None:
+        if OUTPUT_SAMPLED_PROBS in d and d[OUTPUT_SAMPLED_PROBS] is not None:
             p = TensorPayload.from_wire(d[OUTPUT_SAMPLED_PROBS])
             p.validate()
             sampled_probs = p.to_wire()
@@ -531,9 +541,10 @@ def validate_mtp_round_submit_ack(obj: Any) -> MtpRoundSubmitAck:
 
 def validate_mtp_round_fetch_ack(obj: Any) -> MtpRoundFetchAck:
     d, ready, handle, in_flight, unconfirmed, timings = _validate_fetch_common(obj, "mtp round fetch ack", 1)
-    if ready and type(res := d.get("result")) is not dict:
+    res = d["result"] if "result" in d else None
+    if ready and type(res) is not dict:
         raise ProtocolError(f"mtp round fetch ack ready=True requires dict 'result', got {type(res).__name__}")
-    return MtpRoundFetchAck(ready=ready, handle=handle, result=d.get("result") if ready else None, in_flight=in_flight, unconfirmed=unconfirmed, timings_us=timings)
+    return MtpRoundFetchAck(ready=ready, handle=handle, result=res if ready else None, in_flight=in_flight, unconfirmed=unconfirmed, timings_us=timings)
 
 
 def _shutdown_and_close_sock(sock: Any) -> None:
@@ -640,9 +651,8 @@ class WorkerClient:
     ) -> Any:
         request = Request(id=next(self._ids), method=method, params=dict(params or {}))
         # Timeout precedence: per-call > instance budget > METHOD_TIMEOUT_S > DEFAULT_TIMEOUT_S.
-        eff_timeout = timeout if timeout is not None else (
-            self._timeout if self._timeout is not None else METHOD_TIMEOUT_S.get(method, DEFAULT_TIMEOUT_S)
-        )
+        default_to = METHOD_TIMEOUT_S[method] if method in METHOD_TIMEOUT_S else DEFAULT_TIMEOUT_S
+        eff_timeout = timeout if timeout is not None else (self._timeout if self._timeout is not None else default_to)
         with self._lock:
             with self._sock_lock:
                 closed = self._closed
@@ -675,6 +685,7 @@ class WorkerClient:
                     METHOD_FORWARD, METHOD_FORWARD_STAGE, METHOD_FORWARD_SUBMIT,
                     METHOD_MTP_PROPOSE, METHOD_MTP_COMMIT, METHOD_MTP_COMMIT_AND_PROPOSE,
                     METHOD_MTP_ROUND_SUBMIT, METHOD_MTP_ROUND_FETCH, METHOD_PROFILE,
+                    METHOD_RELEASE_REQUEST, METHOD_KV_FREE,
                 )
                 and response.error_code == "REQUEST_REJECTED"
             ):
@@ -811,6 +822,17 @@ class WorkerClient:
             METHOD_KV_COPY,
             {"source_blocks": list(source_blocks), "target_blocks": list(target_blocks), "layers": layers},
         )
+
+    def kv_free(self, blocks: List[int], *, tag: Optional[str] = None, timeout: Optional[float] = None) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"blocks": [int(b) for b in blocks]}
+        if tag is not None:
+            params["tag"] = tag
+        return self.send_request(METHOD_KV_FREE, params, timeout=timeout)
+
+    def release_request(self, request_id: Any, *, timeout: Optional[float] = None) -> Dict[str, Any]:
+        if type(request_id) is bool or (type(request_id) is not int and not (type(request_id) is str and request_id.strip())):
+            raise ValueError(f"release_request requires int or non-empty str request_id, got {request_id!r}")
+        return self.send_request(METHOD_RELEASE_REQUEST, {"request_id": request_id}, timeout=timeout)
 
     def _expect_dict(self, method: str, timeout: Optional[float] = None) -> Dict[str, Any]:
         result = self.send_request(method, timeout=timeout)

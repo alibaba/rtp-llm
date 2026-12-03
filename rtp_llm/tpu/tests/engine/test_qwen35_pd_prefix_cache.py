@@ -16,6 +16,7 @@ import torch
 
 from _ast_util import load_registry_namespace, load_torch_proxy_class
 from _fakes import (
+    EnvSandbox,
     FakeWorkerClient,
     kv_cache_cfg,
     make_proxy_stub,
@@ -24,7 +25,7 @@ from _fakes import (
     tp1_parallel_cfg,
 )
 from rtp_llm.tpu.engine.config import tpu_config as tpu_cfg_mod
-from rtp_llm.tpu.engine.proxy.kv_sync import NativePdBridge, rpa_packed_block_bytes
+from rtp_llm.tpu.engine.proxy.kv_sync import NativePdBridge, install_engine_pd_seam, rpa_packed_block_bytes
 from rtp_llm.tpu.engine.proxy.parallel import configure_bridge
 from rtp_llm.tpu.worker.server import RunnerBase
 
@@ -141,7 +142,7 @@ def test_qwen35_preflight_and_configure_bridge_prefix_cache() -> None:
             face = _mk_q35_face(ns, dense=dense, role=role)
             face._preflight_before_worker_spawn()
             ex_args = face._proxy_extra_args()
-            assert ex_args.supports_pd_prefix_cache is True
+            assert ex_args.supports_pd_prefix_cache is True and ex_args.max_prefill_tokens == 8192
             assert ex_args.native_pd is not None
             assert ex_args.native_pd.native_pd_tags == ("linear", "full")
             assert ex_args.native_pd.native_pd_expected_block_bytes == {"full": exp_full, "linear": exp_lin_bf16}
@@ -167,9 +168,15 @@ def test_qwen35_preflight_and_configure_bridge_prefix_cache() -> None:
         with pytest.raises(ValueError, match="under TP"):
             tp2_face._preflight_before_worker_spawn()
 
-    draft_face = _mk_q35_face(ns, draft=True, role="PDFUSION", ckpt_path="/tmp/draft")
-    with pytest.raises(ValueError, match="not implemented"):
-        draft_face._preflight_before_worker_spawn()
+    with EnvSandbox(TPU_ENGINE_CONFIG='{"pd_spec_draft": true}'):
+        tpu_cfg_mod.reset_active_tpu_config()
+        for role in ("PREFILL", "DECODE", "PDFUSION"):
+            draft_face = _mk_q35_face(ns, draft=True, role=role, ckpt_path="/tmp/draft")
+            assert draft_face._supports_draft_pd_prefix_cache is True
+            draft_face._preflight_before_worker_spawn()
+            ex_d = draft_face._draft_proxy_extra_args(draft_face._resolve_mtp_spec())
+            assert ex_d.supports_pd_prefix_cache is True and ex_d.kv_cache_tag == "full"
+            assert ex_d.native_pd is not None and ex_d.native_pd.native_pd_tag_map == {"full": "draft_kv", "default": "draft_kv"}
 
     invalid_kv_dt = _mk_q35_face(ns, ssm_dt="TYPE_FP32", conv_dt="TYPE_BF16", kv_ssm_dt="TYPE_INVALID")
     assert invalid_kv_dt._qwen35_linear_dtypes() == ("float32", "bfloat16")
@@ -596,3 +603,50 @@ def test_qwen35_real_worker_state_schema_handshake_target_60l_and_mtp_draft() ->
     bad_mtp["config"]["mtp"]["num_layers"] = 2
     with pytest.raises(RuntimeError, match="mtp mismatch"):
         _mk_60l(draft=True)._check_worker_runner_state(bad_mtp)
+
+
+def test_qwen35_mtp_draft_reuse_cache_and_pd_prefix_cache() -> None:
+    """Push #2: TpuMtpDraftQwen35Model inherits Qwen35MoeMTP, supports reuse_cache+MTP and draft KV sync."""
+    reg_path = Path(__file__).resolve().parents[2] / "engine" / "models" / "registry.py"
+    reg_src = reg_path.read_text(encoding="utf-8")
+    reg_tree = ast.parse(reg_src)
+    cls_def = next(n for n in reg_tree.body if type(n) is ast.ClassDef and n.name == "TpuMtpDraftQwen35Model")
+    assert [ast.unparse(b) for b in cls_def.bases] == ["TpuMtpDraftModelBase", "TpuQwen35MoeModel", "Qwen35MoeMTP"]
+    assert "rtp_llm.models.qwen3_next.qwen3_next_mtp" in reg_src
+
+    mtp_host_cls = type("_FakeQwen35MoeMTP", (_FakeQwen35Host,), {})
+
+    ns = load_registry_namespace(
+        __name__="qwen35_mtp_reuse_cache_test",
+        _spawn_enabled=lambda: False,
+        _resolved_worker_addr=lambda: ("127.0.0.1", 19791),
+        TpuProxyModel=load_torch_proxy_class(),
+        install_engine_pd_seam=install_engine_pd_seam,
+        Qwen35Moe=_FakeQwen35Host,
+        Qwen35Dense=_FakeQwen35Host,
+        Qwen35MoeMTP=mtp_host_cls,
+    )
+    cls = ns["TpuMtpDraftQwen35Model"]
+    p_cls = ns["TpuMtpDraftQwen35ProxyModel"]
+    assert mtp_host_cls in cls.__mro__
+    assert cls._supports_draft_pd_prefix_cache is True
+    assert p_cls.supports_draft_kv_sync is True
+
+    with EnvSandbox(TPU_ENGINE_CONFIG='{"pd_spec_draft": true}'):
+        tpu_cfg_mod.reset_active_tpu_config()
+        for role in ("PREFILL", "DECODE", "PDFUSION"):
+            face = _mk_q35_face(ns, draft=True, role=role, ckpt_path="/tmp/q35_mtp", reuse=True, mem=True, disk=True)
+            face._init_custom_module = lambda: None
+            face.create_model_loader = lambda: SimpleNamespace(_py_eplb=None)
+            face._load = lambda _d: None
+            face._after_weights_load = lambda: None
+            face._validate_worker_geometry = lambda: None
+            face.model_config.gen_num_per_cycle = 3
+            face.load(skip_python_model=False)
+            assert face.py_model.supports_pd_prefix_cache is True
+            assert face.py_model.supports_draft_kv_sync is True
+            assert face.py_model._native_pd_bridge.role == role
+            assert face.py_model._native_pd_bridge.enabled is (role in ("PREFILL", "DECODE"))
+            ex_d = face._draft_proxy_extra_args(face.mtp_spec)
+            assert ex_d.supports_pd_prefix_cache is True and ex_d.kv_cache_tag == "full"
+            assert ex_d.native_pd is not None and ex_d.native_pd.native_pd_tag_map == {"full": "draft_kv", "default": "draft_kv"}

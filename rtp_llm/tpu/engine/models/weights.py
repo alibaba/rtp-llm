@@ -74,9 +74,10 @@ class TpuMinimalEngineWeightInfo(ModelDeployWeightInfo):
             return None
         if type(raw) is not dict:
             return None
-        val = raw.get("num_hidden_layers")
-        if val is None and type(raw.get("text_config")) is dict:
-            val = raw["text_config"].get("num_hidden_layers")
+        val = raw["num_hidden_layers"] if "num_hidden_layers" in raw else None
+        if val is None and "text_config" in raw and type(raw["text_config"]) is dict:
+            tc = raw["text_config"]
+            val = tc["num_hidden_layers"] if "num_hidden_layers" in tc else None
         return val if (type(val) is int and val > 0) else None
 
     def _is_mtp_or_hack_layers(self, ckpt_dir: Optional[str]) -> bool:
@@ -87,7 +88,8 @@ class TpuMinimalEngineWeightInfo(ModelDeployWeightInfo):
             if "hack_layer_num" in dir(mc) and mc.hack_layer_num:
                 return True
         from rtp_llm.tpu.engine.config.tpu_config import get_active_tpu_config
-        frag_hack = get_active_tpu_config().to_worker_init_fragment().get("hack_layer_num")
+        frag = get_active_tpu_config().to_worker_init_fragment()
+        frag_hack = frag["hack_layer_num"] if "hack_layer_num" in frag else None
         if type(frag_hack) is int and frag_hack > 0:
             return True
         ckpt_nl = self._ckpt_num_hidden_layers(ckpt_dir)
@@ -106,7 +108,7 @@ class TpuMinimalEngineWeightInfo(ModelDeployWeightInfo):
             self._raise_weight_error(f"无法解析 {_MINIMAL_MANIFEST} ({path}): {exc}")
         if type(data) is not dict:
             self._raise_weight_error(f"{_MINIMAL_MANIFEST} 顶层须为 JSON 对象，got {type(data).__name__}")
-        ml = data.get("num_hidden_layers")
+        ml = data["num_hidden_layers"] if "num_hidden_layers" in data else None
         if ml is not None:
             if type(ml) is not int:
                 self._raise_weight_error(f"{_MINIMAL_MANIFEST} num_hidden_layers 非法: {ml!r}")
@@ -378,6 +380,8 @@ def _resolve_markov_keys(weight_keys: Collection[str], num_layers: int) -> Tuple
         ("markov_head.embed.weight", "markov_head.head.weight"),
         ("markov_head.markov_w1.weight", "markov_head.markov_w2.weight"),
         ("dspark_markov_w1.weight", "dspark_markov_w2.weight"),
+        ("model.dspark_markov_w1.weight", "model.dspark_markov_w2.weight"),
+        ("dspark_markov_w1", "dspark_markov_w2"),
         ("markov_w1.weight", "markov_w2.weight"),
     ]
     for k1, k2 in cands:
@@ -386,15 +390,14 @@ def _resolve_markov_keys(weight_keys: Collection[str], num_layers: int) -> Tuple
             return k1, k2
         if h1 or h2:
             raise TpuMinimalEngineWeightError(
-                f"[TpuDsparkDraftDsv41Weight] 找到 Markov 权重 {(k1 if h1 else k2)!r}，但缺失配对键 {(k2 if h1 else k1)!r}"
+                f"[DsparkDraftWeight] 找到 Markov 权重 {(k1 if h1 else k2)!r}，但缺失配对键 {(k2 if h1 else k1)!r}"
             )
     return None, None
 
 
-class TpuDsparkDraftDsv41Weight(TpuDsv41Weight):
-    """Engine-side CPU minimal weight spec for DSV4.1 DSpARK draft."""
+class _TpuDsparkDraftWeightMixin:
+    """Shared DSpARK draft weight binding (markov_w1/w2 + d2t) for engine-side weight specs."""
 
-    _line_label = "TpuDsparkDraftDsv41Weight"
     _markov_w1_key: Optional[str] = None
     _markov_w2_key: Optional[str] = None
     _d2t_key: Optional[str] = None
@@ -406,37 +409,36 @@ class TpuDsparkDraftDsv41Weight(TpuDsv41Weight):
         w1, w2 = _resolve_markov_keys(weight_keys, n)
         if w1 is None or w2 is None:
             raise TpuMinimalEngineWeightError(
-                "[TpuDsparkDraftDsv41Weight] 缺少 DSpARK Markov 权重（mtp.<stage>.markov_head.{embed,head}.weight 或 markov_w{1,2}.weight）"
+                f"[{self._line_label}] 缺少 DSpARK Markov 权重（mtp.<stage>.markov_head.{{embed,head}}.weight 或 markov_w{{1,2}}.weight）"
             )
-        self._markov_w1_key = w1
-        self._markov_w2_key = w2
-        ks = set(weight_keys)
-        last = max(n - 1, 0)
-        self._d2t_key = next(
-            (k for k in ("d2t", "model.d2t", f"mtp.{last}.d2t", "multi_tokens_predict_d2t_map") if k in ks),
-            None,
-        )
+        self._markov_w1_key, self._markov_w2_key = w1, w2
+        ks, last = set(weight_keys), max(n - 1, 0)
+        self._d2t_key = next((k for k in ("d2t", "model.d2t", f"mtp.{last}.d2t", "multi_tokens_predict_d2t_map") if k in ks), None)
         self._d2t_is_offset = self._d2t_key == "d2t"
 
     def _get_weight_info(self) -> ModelWeightInfo:
         info = super()._get_weight_info()
-        weights = [
-            w for w in info.weights if w.name not in {W.dspark_markov_w1, W.dspark_markov_w2, W.multi_tokens_predict_d2t_map}
-        ]
+        weights = [w for w in info.weights if w.name not in {W.dspark_markov_w1, W.dspark_markov_w2, W.multi_tokens_predict_d2t_map}]
         if self._markov_w1_key and self._markov_w2_key:
             weights += [
                 AtomicWeight(W.dspark_markov_w1, [CkptWeightInfo(self._markov_w1_key, identity)], identity),
                 AtomicWeight(W.dspark_markov_w2, [CkptWeightInfo(self._markov_w2_key, identity)], identity),
             ]
         if self._d2t_key:
-            weights.append(
-                AtomicWeight(
-                    W.multi_tokens_predict_d2t_map,
-                    [CkptWeightInfo(self._d2t_key, identity)],
-                    _offset_d2t_to_abs_int64 if self._d2t_is_offset else _to_int64,
-                )
-            )
+            weights.append(AtomicWeight(W.multi_tokens_predict_d2t_map, [CkptWeightInfo(self._d2t_key, identity)], _offset_d2t_to_abs_int64 if self._d2t_is_offset else _to_int64))
         return ModelWeightInfo(layer_weights=info.layer_weights, weights=weights)
+
+
+class TpuDsparkDraftDsv41Weight(_TpuDsparkDraftWeightMixin, TpuDsv41Weight):
+    """Engine-side CPU minimal weight spec for DSV4.1 DSpARK draft."""
+
+    _line_label = "TpuDsparkDraftDsv41Weight"
+
+
+class TpuDsparkDraftQwen3Weight(_TpuDsparkDraftWeightMixin, TpuQwen3Weight):
+    """Engine-side CPU minimal weight spec for Qwen3 DSpARK draft."""
+
+    _line_label = "TpuDsparkDraftQwen3Weight"
 
 
 __all__ = [
@@ -453,4 +455,5 @@ __all__ = [
     "TpuQwen38WeightError",
     "TpuQwen38Weight",
     "TpuDsparkDraftDsv41Weight",
+    "TpuDsparkDraftQwen3Weight",
 ]

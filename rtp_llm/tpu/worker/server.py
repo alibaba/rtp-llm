@@ -132,6 +132,14 @@ class RunnerBase:
         del target_blocks, layers
         return kv_copy_skipped_ack(self.name, self.kv_copy_skip_reason, source_blocks)
 
+    def release_request(self, request_id: Any) -> bool:
+        del request_id
+        return False
+
+    def free_blocks(self, block_ids: List[int], *, tag: Optional[str] = None) -> int:
+        del block_ids, tag
+        return 0
+
     def mtp_propose(self, inputs: Dict[str, Any]) -> Dict[str, Any]: raise NotImplementedError("runner does not expose mtp_propose")
     def mtp_commit(self, inputs: Dict[str, Any]) -> Dict[str, Any]: raise NotImplementedError("runner does not expose mtp_commit")
     def mtp_commit_and_propose(self, inputs: Dict[str, Any]) -> Dict[str, Any]: raise NotImplementedError("runner does not expose mtp_commit_and_propose")
@@ -179,6 +187,7 @@ class WorkerServer:
         protocol.METHOD_INIT, protocol.METHOD_LOAD_WEIGHT_META,
         protocol.METHOD_LOAD_WEIGHT_CHUNK, protocol.METHOD_LOAD_WEIGHT_FINISH,
         protocol.METHOD_FORWARD_RESET, protocol.METHOD_KV_COPY,
+        protocol.METHOD_KV_FREE, protocol.METHOD_RELEASE_REQUEST,
     })
     _COMPUTE_METHODS = frozenset({
         protocol.METHOD_FORWARD, protocol.METHOD_FORWARD_STAGE, protocol.METHOD_FORWARD_SUBMIT,
@@ -245,7 +254,8 @@ class WorkerServer:
             protocol.METHOD_FORWARD_SUBMIT: self._m_forward_submit, protocol.METHOD_FORWARD_FETCH: self._m_forward_fetch,
             protocol.METHOD_FORWARD_RESET: self._m_forward_reset, protocol.METHOD_ASYNC_STATS: self._m_async_stats,
             protocol.METHOD_KV_READ: self._m_kv_read, protocol.METHOD_KV_WRITE: self._m_kv_write,
-            protocol.METHOD_KV_COPY: self._m_kv_copy, protocol.METHOD_STATE: self._m_state,
+            protocol.METHOD_KV_COPY: self._m_kv_copy, protocol.METHOD_KV_FREE: self._m_kv_free,
+            protocol.METHOD_RELEASE_REQUEST: self._m_release_request, protocol.METHOD_STATE: self._m_state,
             protocol.METHOD_MTP_PROPOSE: self._m_mtp_propose, protocol.METHOD_MTP_COMMIT: self._m_mtp_commit,
             protocol.METHOD_MTP_COMMIT_AND_PROPOSE: self._m_mtp_commit_and_propose,
             protocol.METHOD_MTP_ROUND_SUBMIT: self._m_mtp_round_submit,
@@ -304,7 +314,8 @@ class WorkerServer:
             return protocol.make_error_response(request.id, _format_error(exc), error_code="EXECUTION_ERROR")
 
     def _dispatch(self, method: str, params: Dict[str, Any]) -> Any:
-        if (method_fn := self._methods.get(method)) is not None:
+        if method in self._methods:
+            method_fn = self._methods[method]
             if method in self._LOCK_FREE_METHODS:
                 return method_fn(params)
             if method in self._LIFECYCLE_METHODS:
@@ -379,7 +390,7 @@ class WorkerServer:
         }
 
     def _m_init(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        raw_cfg = params.get("config")
+        raw_cfg = params["config"] if "config" in params else None
         if type(raw_cfg) is not dict:
             raise TypeError("init requires a dict param 'config'")
         from .runtime import distributed as _dist
@@ -396,7 +407,7 @@ class WorkerServer:
                 LOGGER.warning("previous runner.close during re-init failed: %s", exc)
         # On rank-0 SPMD coordinator, defer jax.distributed.initialize() into
         # SpmdCoordinatorRunner.init() so it runs concurrently with peer init() RPCs.
-        if config.get("spmd_peer_addrs"):
+        if "spmd_peer_addrs" in config and config["spmd_peer_addrs"]:
             runner = self._runner_factory(config)
             runner.init()
         else:
@@ -407,14 +418,17 @@ class WorkerServer:
         return {"runner": type(runner).__name__, "protocol_version": protocol.PROTOCOL_VERSION, "state": dict(runner.state())}
 
     def _m_load_weight_meta(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        runner, names_and_shapes = self._require_runner(), params.get("names_and_shapes")
+        runner, names_and_shapes = self._require_runner(), (params["names_and_shapes"] if "names_and_shapes" in params else None)
         _validate_names_and_shapes(names_and_shapes)
         runner.load_weight_meta(names_and_shapes)
         return {"accepted": len(names_and_shapes)}
 
     def _m_load_weight_chunk(self, params: Dict[str, Any]) -> Dict[str, Any]:
         runner = self._require_runner()
-        name, raw_bytes, dtype, shape = params.get("name"), params.get("tensor_bytes"), params.get("dtype"), params.get("shape")
+        name = params["name"] if "name" in params else None
+        raw_bytes = params["tensor_bytes"] if "tensor_bytes" in params else None
+        dtype = params["dtype"] if "dtype" in params else None
+        shape = params["shape"] if "shape" in params else None
         if type(name) is not str or not name:
             raise TypeError(f"load_weight_chunk requires non-empty str 'name', got {name!r}")
         tensor_bytes = _require_bytes(raw_bytes, "load_weight_chunk 'tensor_bytes'")
@@ -424,7 +438,8 @@ class WorkerServer:
             raise TypeError(f"load_weight_chunk 'shape' must be list[int], got {shape!r}")
         if len(tensor_bytes) > protocol.MAX_WEIGHT_CHUNK_BYTES:
             raise ValueError(f"weight chunk {name!r} ({len(tensor_bytes)}B) exceeds {protocol.MAX_WEIGHT_CHUNK_BYTES}")
-        if (itemsize := protocol.DTYPE_ITEMSIZE.get(dtype)) is not None:
+        if dtype in protocol.DTYPE_ITEMSIZE:
+            itemsize = protocol.DTYPE_ITEMSIZE[dtype]
             num_el = 1
             for d in shape:
                 num_el *= d
@@ -454,11 +469,11 @@ class WorkerServer:
             if pre_err is not None and pre_err in type(exc).__mro__:
                 raise protocol.WorkerRequestError(f"forward payload: {exc}") from exc
             raise
-        return _omit_result_keys(result, "hidden_states") if (params.get("omit_outputs") or inputs.get("omit_outputs")) else result
+        return _omit_result_keys(result, "hidden_states") if (("omit_outputs" in params and params["omit_outputs"]) or ("omit_outputs" in inputs and inputs["omit_outputs"])) else result
 
     def _m_forward_stage(self, params: Dict[str, Any]) -> Dict[str, Any]:
         runner, inputs = self._require_runner(), _require_inputs_dict(params, "forward_stage")
-        if inputs.get("hidden_states") is not None:
+        if "hidden_states" in inputs and inputs["hidden_states"] is not None:
             try:
                 protocol.TensorPayload.from_wire(inputs["hidden_states"]).validate()
             except (protocol.ProtocolError, TypeError, ValueError) as exc:
@@ -478,10 +493,16 @@ class WorkerServer:
         ad, runner, inputs = _async_mod(), self._require_runner(), _require_inputs_dict(params, "forward_submit")
         try:
             chain = ad.resolve_runner_chain(runner)
-            ack = ad.build_submit_ack(ad.submit_runner_forward(runner, inputs), chain)
+            handle = ad.submit_runner_forward(runner, inputs)
         except (ad.PreEnqueueError, ValueError, TypeError) as exc:
             raise protocol.WorkerRequestError(f"forward_submit payload: {exc}") from exc
-        ad.validate_submit_ack(ack)
+        try:
+            ack = ad.build_submit_ack(handle, chain)
+            ad.validate_submit_ack(ack)
+        except Exception:
+            if "reset" in dir(chain):
+                chain.reset()
+            raise
         return ack
 
     def _m_forward_fetch(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -492,7 +513,7 @@ class WorkerServer:
         if probe_only:
             return result
         ad.validate_fetch_ack(result)
-        return _omit_result_keys(result, "hidden_states") if params.get("omit_outputs") else result
+        return _omit_result_keys(result, "hidden_states") if ("omit_outputs" in params and params["omit_outputs"]) else result
 
     def _m_forward_reset(self, params: Dict[str, Any]) -> Dict[str, Any]:
         del params
@@ -509,7 +530,9 @@ class WorkerServer:
         return ack
 
     def _resolve_device_handles(self, runner: RunnerBase, inputs: Dict[str, Any], method: str) -> Dict[str, Any]:
-        if inputs.get(protocol.MTP_INPUT_PAIRED_HIDDENS_HANDLE) is None and inputs.get(protocol.MTP_INPUT_SEED_HIDDENS_HANDLE) is None:
+        if (protocol.MTP_INPUT_PAIRED_HIDDENS_HANDLE not in inputs or inputs[protocol.MTP_INPUT_PAIRED_HIDDENS_HANDLE] is None) and (
+            protocol.MTP_INPUT_SEED_HIDDENS_HANDLE not in inputs or inputs[protocol.MTP_INPUT_SEED_HIDDENS_HANDLE] is None
+        ):
             return inputs
         cache = _async_mod().resolve_runner_spec_cache(runner)
         if cache is None:
@@ -567,7 +590,7 @@ class WorkerServer:
         resolved = self._resolve_device_handles(runner, inputs, protocol.METHOD_MTP_PROPOSE)
         result = _call_runner_checked(runner.mtp_propose, resolved)
         ad.validate_mtp_propose_result(result, len(inputs[protocol.MTP_INPUT_SEED_TOKENS]), int(inputs[protocol.MTP_INPUT_NUM_TOKENS]))
-        return _omit_result_keys(result, "draft_hiddens") if (params.get("omit_outputs") or inputs.get("omit_outputs")) else result
+        return _omit_result_keys(result, "draft_hiddens") if (("omit_outputs" in params and params["omit_outputs"]) or ("omit_outputs" in inputs and inputs["omit_outputs"])) else result
 
     def _m_mtp_commit(self, params: Dict[str, Any]) -> Dict[str, Any]:
         ad, runner, inputs = _async_mod(), self._require_runner(), _require_inputs_dict(params, "mtp_commit")
@@ -575,14 +598,14 @@ class WorkerServer:
         resolved = self._resolve_device_handles(runner, inputs, protocol.METHOD_MTP_COMMIT)
         result = _call_runner_checked(runner.mtp_commit, resolved)
         ad.validate_mtp_commit_result(result, len(inputs[protocol.MTP_INPUT_ACCEPTED_TOKENS]))
-        return _omit_result_keys(result, "hiddens", "last_hidden") if (params.get("omit_outputs") or inputs.get("omit_outputs")) else result
+        return _omit_result_keys(result, "hiddens", "last_hidden") if (("omit_outputs" in params and params["omit_outputs"]) or ("omit_outputs" in inputs and inputs["omit_outputs"])) else result
 
     def _m_mtp_commit_and_propose(self, params: Dict[str, Any]) -> Dict[str, Any]:
         ad, runner, inputs = _async_mod(), self._require_runner(), _require_inputs_dict(params, "mtp_commit_and_propose")
         batch, num_tokens = ad.validate_mtp_commit_and_propose_inputs(inputs)
         result = self._run_mtp_commit_and_propose(runner, inputs)
         ad.validate_mtp_commit_and_propose_result(result, batch, num_tokens)
-        return _omit_result_keys(result, "hiddens", "last_hidden", "draft_hiddens") if (params.get("omit_outputs") or inputs.get("omit_outputs")) else result
+        return _omit_result_keys(result, "hiddens", "last_hidden", "draft_hiddens") if (("omit_outputs" in params and params["omit_outputs"]) or ("omit_outputs" in inputs and inputs["omit_outputs"])) else result
 
     def _m_mtp_round_submit(self, params: Dict[str, Any]) -> Dict[str, Any]:
         ad, runner, inputs = _async_mod(), self._require_runner(), _require_inputs_dict(params, "mtp_round_submit")
@@ -603,9 +626,9 @@ class WorkerServer:
         if probe_only:
             return ack
         protocol.validate_mtp_round_fetch_ack(ack)
-        if params.get("omit_outputs"):
+        if "omit_outputs" in params and params["omit_outputs"]:
             out = dict(ack)
-            if type(out.get("result")) is dict:
+            if "result" in out and type(out["result"]) is dict:
                 out["result"] = _omit_result_keys(out["result"], "hiddens", "last_hidden", "draft_hiddens")
             out["omitted"] = True
             return out
@@ -634,8 +657,8 @@ class WorkerServer:
     def _m_kv_write(self, params: Dict[str, Any]) -> Dict[str, Any]:
         runner = self._require_runner()
         blocks, layers, tag = _parse_blocks_layers(params)
-        payload = _require_bytes(params.get("payload"), "kv_write 'payload'")
-        wait_for_completion = bool(params.get("wait_for_completion", False))
+        payload = _require_bytes(params["payload"] if "payload" in params else None, "kv_write 'payload'")
+        wait_for_completion = bool(params["wait_for_completion"] if "wait_for_completion" in params else False)
         if bool(runner.supports_concurrent_kv_io):
             written = self._invoke_runner_kv_write(runner, blocks, layers, payload, tag, wait_for_completion)
         else:
@@ -649,25 +672,48 @@ class WorkerServer:
 
     def _m_kv_copy(self, params: Dict[str, Any]) -> Dict[str, Any]:
         runner = self._require_runner()
-        source = _validate_int_list(params.get("source_blocks"), "source_blocks")
-        target = _validate_int_list(params.get("target_blocks"), "target_blocks")
+        source = _validate_int_list(params["source_blocks"] if "source_blocks" in params else None, "source_blocks")
+        target = _validate_int_list(params["target_blocks"] if "target_blocks" in params else None, "target_blocks")
         if len(source) != len(target) or len(set(target)) != len(target):
             raise ValueError("KV copy requires equal lengths and unique target pages")
-        raw_layers = params.get("layers")
+        raw_layers = params["layers"] if "layers" in params else None
         layers = _validate_int_list(raw_layers, "layers") if raw_layers is not None else None
         if layers is not None and len(set(layers)) != len(layers):
             raise ValueError("KV copy layers must be nonempty and unique")
         result = runner.copy_blocks(source, target, layers)
-        if type(result) is not dict or result.get("copied_blocks") != len(source) or result.get("completed") is not True:
+        if type(result) is not dict or ("copied_blocks" not in result or result["copied_blocks"] != len(source)) or ("completed" not in result or result["completed"] is not True):
             raise RuntimeError("runner did not acknowledge completed KV copy")
         return result
 
+    def _m_kv_free(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        runner = self._require_runner()
+        try:
+            blocks = _validate_int_list(params["blocks"] if "blocks" in params else None, "blocks")
+        except TypeError as exc:
+            raise protocol.WorkerRequestError(f"kv_free: {exc}") from exc
+        if any(b < 0 for b in blocks):
+            raise protocol.WorkerRequestError(f"kv_free block ids must be >= 0, got {blocks!r}")
+        tag = params["tag"] if "tag" in params else None
+        if tag is not None and type(tag) is not str:
+            raise protocol.WorkerRequestError(f"kv_free 'tag' must be str or None, got {type(tag).__name__}")
+        res = runner.free_blocks(blocks, tag=tag) if (tag is not None and runner.accepts_kv_tag) else runner.free_blocks(blocks)
+        return {"freed_blocks": len(blocks) if res is None else int(res), "completed": True}
+
+    def _m_release_request(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        runner = self._require_runner()
+        if "request_id" not in params:
+            raise protocol.WorkerRequestError("release_request requires 'request_id'")
+        rid = params["request_id"]
+        if type(rid) is bool or (type(rid) is not int and not (type(rid) is str and rid.strip())):
+            raise protocol.WorkerRequestError(f"release_request invalid request_id={rid!r}")
+        return {"released": bool(runner.release_request(rid)), "request_id": rid}
+
     def _m_profile(self, params: Dict[str, Any]) -> Dict[str, Any]:
         runner = self._require_runner()
-        action = params.get("action")
+        action = params["action"] if "action" in params else None
         if type(action) is not str or not action.strip():
             raise protocol.WorkerRequestError(f"profile requires non-empty str 'action', got {action!r}")
-        logdir = params.get("logdir")
+        logdir = params["logdir"] if "logdir" in params else None
         if logdir is not None and type(logdir) is not str:
             raise protocol.WorkerRequestError(f"profile 'logdir' must be str or None, got {type(logdir).__name__}")
         try:
@@ -837,14 +883,14 @@ class WorkerServer:
 
 
 def _watchdog_disabled() -> bool:
-    raw = os.environ.get(_PARENT_WATCHDOG_ENV, "").strip().lower()
+    raw = (os.environ[_PARENT_WATCHDOG_ENV] if _PARENT_WATCHDOG_ENV in os.environ else "").strip().lower()
     return raw in ("0", "false", "no", "off")
 
 
 def _resolve_watchdog_poll_s(poll_interval_s: Optional[float]) -> float:
     if poll_interval_s is not None:
         return max(0.05, float(poll_interval_s))
-    raw = os.environ.get(_PARENT_WATCHDOG_POLL_ENV, "").strip()
+    raw = (os.environ[_PARENT_WATCHDOG_POLL_ENV] if _PARENT_WATCHDOG_POLL_ENV in os.environ else "").strip()
     if raw:
         try:
             return max(0.05, float(raw))
@@ -913,8 +959,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--log-level", default="INFO", dest="log_level")
     _dist.add_distributed_cli_args(p)
     args = p.parse_args(argv)
+    lvl_name = args.log_level.upper()
     logging.basicConfig(
-        level=_LOG_LEVELS.get(args.log_level.upper(), logging.INFO),
+        level=_LOG_LEVELS[lvl_name] if lvl_name in _LOG_LEVELS else logging.INFO,
         format="%(asctime)s %(levelname)s [%(threadName)s] %(name)s: %(message)s",
     )
     protocol.install_soft_watchdog()

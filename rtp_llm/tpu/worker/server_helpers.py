@@ -33,7 +33,8 @@ _RUNNER_ALIAS_MAP: Dict[str, str] = {
 
 
 def resolve_runner_alias(spec: str) -> str:
-    return spec if ":" in spec else _RUNNER_ALIAS_MAP.get(spec.strip().lower(), spec)
+    norm = spec.strip().lower()
+    return spec if ":" in spec else (_RUNNER_ALIAS_MAP[norm] if norm in _RUNNER_ALIAS_MAP else spec)
 
 
 def load_runner_class(spec: str) -> Any:
@@ -85,10 +86,11 @@ def kv_copy_skipped_ack(runner_name: str, reason: str, source_blocks: Any) -> Di
 
 
 def _has_decode_rows(inputs: Dict[str, Any]) -> bool:
-    seq_lens = inputs.get(protocol.INPUT_SEQ_LENS)
+    seq_lens = inputs[protocol.INPUT_SEQ_LENS] if protocol.INPUT_SEQ_LENS in inputs else None
     if type(seq_lens) not in (list, tuple):
         return True
-    raw_q, raw_cu = inputs.get(protocol.INPUT_Q_LENS), inputs.get(protocol.INPUT_CU_SEQLENS)
+    raw_q = inputs[protocol.INPUT_Q_LENS] if protocol.INPUT_Q_LENS in inputs else None
+    raw_cu = inputs[protocol.INPUT_CU_SEQLENS] if protocol.INPUT_CU_SEQLENS in inputs else None
     if raw_q is not None:
         if type(raw_q) not in (list, tuple) or len(raw_q) != len(seq_lens):
             return True
@@ -101,9 +103,9 @@ def _has_decode_rows(inputs: Dict[str, Any]) -> bool:
 
 
 def _is_sync_disallowed(inputs: Dict[str, Any], *, runner_has_async: bool = False) -> bool:
-    if inputs.get("dspark_phase") is not None:
+    if "dspark_phase" in inputs and inputs["dspark_phase"] is not None:
         return bool(runner_has_async)
-    mode = inputs.get(protocol.INPUT_MODE)
+    mode = inputs[protocol.INPUT_MODE] if protocol.INPUT_MODE in inputs else None
     return (
         mode == protocol.MODE_DECODE
         or (mode is None and protocol.INPUT_TOKEN_IDS in inputs)
@@ -112,7 +114,7 @@ def _is_sync_disallowed(inputs: Dict[str, Any], *, runner_has_async: bool = Fals
 
 
 def _require_inputs_dict(params: Dict[str, Any], method: str) -> Dict[str, Any]:
-    inputs = params.get("inputs")
+    inputs = params["inputs"] if "inputs" in params else None
     if type(inputs) is not dict:
         raise protocol.WorkerRequestError(f"{method} requires a dict param 'inputs', got {type(inputs).__name__}")
     return inputs
@@ -128,7 +130,7 @@ def _call_runner_checked(fn: Callable[[Dict[str, Any]], Any], inputs: Dict[str, 
 def _validate_hidden_result(result: Any, method: str) -> Dict[str, Any]:
     if type(result) is not dict:
         raise TypeError(f"runner.{method} must return dict result")
-    skipped = bool(result.get(protocol.WIRE_HIDDEN_SKIPPED_KEY))
+    skipped = bool(protocol.WIRE_HIDDEN_SKIPPED_KEY in result and result[protocol.WIRE_HIDDEN_SKIPPED_KEY])
     if "hidden_states" in result and result["hidden_states"] is not None:
         protocol.TensorPayload.from_wire(result["hidden_states"]).validate()
     elif not skipped:
@@ -140,19 +142,19 @@ def _validate_hidden_result(result: Any, method: str) -> Dict[str, Any]:
 
 
 def _parse_blocks_layers(params: Dict[str, Any]) -> Tuple[List[int], Optional[List[int]], Any]:
-    blocks = _validate_int_list(params.get("blocks"), "blocks")
-    raw_layers = params.get("layers")
+    blocks = _validate_int_list(params["blocks"] if "blocks" in params else None, "blocks")
+    raw_layers = params["layers"] if "layers" in params else None
     layers = _validate_int_list(raw_layers, "layers") if raw_layers is not None else None
-    return blocks, layers, params.get("tag")
+    return blocks, layers, (params["tag"] if "tag" in params else None)
 
 
 def _parse_fetch_args(
     params: Dict[str, Any], method: str, *, min_handle: Optional[int] = None
 ) -> Tuple[int, bool, int, bool]:
-    handle = params.get(protocol.FETCH_PARAM_HANDLE)
-    block = params.get(protocol.FETCH_PARAM_BLOCK, True)
-    timeout_ms = params.get(protocol.FETCH_PARAM_TIMEOUT_MS, protocol.FETCH_TIMEOUT_MS_DEFAULT)
-    probe_only = params.get("probe_only", False)
+    handle = params[protocol.FETCH_PARAM_HANDLE] if protocol.FETCH_PARAM_HANDLE in params else None
+    block = params[protocol.FETCH_PARAM_BLOCK] if protocol.FETCH_PARAM_BLOCK in params else True
+    timeout_ms = params[protocol.FETCH_PARAM_TIMEOUT_MS] if protocol.FETCH_PARAM_TIMEOUT_MS in params else protocol.FETCH_TIMEOUT_MS_DEFAULT
+    probe_only = params["probe_only"] if "probe_only" in params else False
     if type(handle) is not int or (min_handle is not None and handle < min_handle):
         bound = f" >= {min_handle}" if min_handle is not None else ""
         raise protocol.WorkerRequestError(f"{method} requires int 'handle'{bound}, got {handle!r}")
@@ -230,13 +232,15 @@ def _preflight_kv_read_frame_size(
 
 
 def _publish_kernel_gate_config(config: Dict[str, Any]) -> None:
-    combine, single_sort, counting_sort = config.get("gmm_combine"), config.get("gmm_single_sort"), config.get("gmm_counting_sort")
+    combine = config["gmm_combine"] if "gmm_combine" in config else None
+    single_sort = config["gmm_single_sort"] if "gmm_single_sort" in config else None
+    counting_sort = config["gmm_counting_sort"] if "gmm_counting_sort" in config else None
     if combine is not None or single_sort is not None or counting_sort is not None:
         from rtp_llm.tpu.worker.kernels.gmm import combine_dispatch
         combine_dispatch.configure(combine=combine, single_sort=single_sort, counting_sort=counting_sort)
-    if (multi_core := config.get("gmm_disable_multi_core")) is not None:
+    if "gmm_disable_multi_core" in config and config["gmm_disable_multi_core"] is not None:
         from rtp_llm.tpu.worker.kernels.gmm import tokamax_adapter
-        tokamax_adapter.configure(disable_multi_core=multi_core)
-    if (router_f32 := config.get("router_topk_weights_f32")) is not None:
+        tokamax_adapter.configure(disable_multi_core=config["gmm_disable_multi_core"])
+    if "router_topk_weights_f32" in config and config["router_topk_weights_f32"] is not None:
         from rtp_llm.tpu.worker.kernels import router as router_pkg
-        router_pkg.configure(topk_weights_f32=router_f32)
+        router_pkg.configure(topk_weights_f32=config["router_topk_weights_f32"])

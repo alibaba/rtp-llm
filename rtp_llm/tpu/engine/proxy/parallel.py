@@ -116,9 +116,9 @@ def decode_wire_tensor_bf16(
             "float16": torch.float16,
             "float32": torch.float32,
         }
-        torch_dt = dtype_map.get(dt)
-        if torch_dt is None:
+        if dt not in dtype_map:
             raise ValueError(f"unsupported {name} wire dtype {dt!r}")
+        torch_dt = dtype_map[dt]
     else:
         if dt != "bfloat16" or (require_2d and len(payload.shape) != 2):
             raise RuntimeError(
@@ -161,9 +161,9 @@ def decode_wire_tensor(wire: Any, name: str, tensor_payload_cls: Any) -> Any:
         "bfloat16": torch.bfloat16,
         "float16": torch.float16,
     }
-    torch_dt = dtype_map.get(dt)
-    if torch_dt is None:
+    if dt not in dtype_map:
         raise RuntimeError(f"unsupported {name} wire dtype {dt!r}")
+    torch_dt = dtype_map[dt]
     if any(dim <= 0 for dim in payload.shape) or not payload.data:
         return torch.empty(tuple(payload.shape), dtype=torch_dt)
     return torch.frombuffer(bytearray(payload.data), dtype=torch_dt).reshape(tuple(payload.shape)).clone()
@@ -203,7 +203,7 @@ def should_use_last_token_only(
 def expand_last_token_result(
     result: Dict[str, Any], q_lens: List[int], cu: List[int], tensor_payload_cls: Any
 ) -> Dict[str, Any]:
-    if result.get("wire_hidden_skipped") is True or result.get("hidden_states") is None:
+    if ("wire_hidden_skipped" in result and result["wire_hidden_skipped"] is True) or ("hidden_states" not in result or result["hidden_states"] is None):
         return result
     wire = tensor_payload_cls.from_wire(result["hidden_states"])
     wire.validate()
@@ -371,6 +371,10 @@ def configure_bridge(bridge: Any, model: Any, role: Any) -> None:
         tp_size=int(bridge.tp_size or 1),
         check_reuse_cache=True,
     )
+    if int(bridge.tp_size or 1) > 1:
+        raise ValueError(
+            f"native TPU PD role={role} is not supported under TP (tp_size={int(bridge.tp_size)} > 1)"
+        )
     bridge.role = role
     bridge.enabled = True
 
@@ -402,11 +406,18 @@ def forward_tp_broadcast(
     if tp_rank == 0:
         try:
             res = proxy._client_forward(payload)
-            store_hook(proxy, raw_attn, mode=mode)
+            try:
+                store_hook(proxy, raw_attn, mode=mode)
+            except (TimeoutError, RuntimeError) as exc:
+                raise req_err_cls(f"native TPU PD publication failed: {exc}") from exc
+            except Exception as exc:
+                if any(c.__name__ == "PdSeamError" for c in type(exc).__mro__):
+                    raise req_err_cls(f"native TPU PD publication failed: {exc}") from exc
+                raise
             buf = proxy._decode_hidden(res).contiguous()
             meta[1], meta[2] = buf.shape
-            if (aw := res.get(aux_key) if type(res) is dict else None) is not None:
-                aux_buf = decode_wire_bfloat16(aw, aux_key, tensor_payload_cls).contiguous()
+            if type(res) is dict and aux_key in res and res[aux_key] is not None:
+                aux_buf = decode_wire_bfloat16(res[aux_key], aux_key, tensor_payload_cls).contiguous()
                 meta[4], meta[5] = aux_buf.shape
         except req_err_cls as exc:
             meta[0] = 1

@@ -11,8 +11,9 @@ from rtp_llm.ops.compute_ops import PyModelInitResources, PyModelInputs, PyModel
 
 from ...protocol import (
     AUX_HIDDEN_STATES_KEY, DEVICE_HIDDEN_HANDLE_KEY, INPUT_CACHE_DEVICE_HIDDEN, INPUT_COMPUTE_LM_HEAD,
-    INPUT_LAST_TOKEN_ONLY, INPUT_SKIP_WIRE_HIDDEN, MODE_DECODE, MODE_PREFILL, SubmitAck, TensorPayload,
-    WIRE_HIDDEN_SKIPPED_KEY, WorkerClient, WorkerRemoteError, WorkerRequestError,
+    INPUT_LAST_TOKEN_ONLY, INPUT_SKIP_WIRE_HIDDEN, METHOD_KV_FREE, METHOD_RELEASE_REQUEST,
+    MODE_DECODE, MODE_PREFILL, SubmitAck, TensorPayload, WIRE_HIDDEN_SKIPPED_KEY,
+    WorkerClient, WorkerRemoteError, WorkerRequestError,
 )
 from .async_forward import AsyncForwardConsumer, resolve_enabled
 from .kv_sync import NativePdBridge, proxy_forward_store_hook
@@ -118,8 +119,8 @@ class TpuProxyModel(GptModelBase):
 
     @staticmethod
     def _resolve_init_page_size(config: Any) -> int:
-        if (raw_env := os.environ.get("TPU_PAGE_SIZE")) is not None and str(raw_env).strip():
-            return int(str(raw_env).strip())
+        if "TPU_PAGE_SIZE" in os.environ and str(os.environ["TPU_PAGE_SIZE"]).strip():
+            return int(str(os.environ["TPU_PAGE_SIZE"]).strip())
         if config is not None and config.attn_config is not None:
             tpb = config.attn_config.tokens_per_block
             if type(tpb) is int and tpb > 0:
@@ -149,7 +150,7 @@ class TpuProxyModel(GptModelBase):
         return self._async_forward
 
     def _record_dev_handle(self, res: Any) -> None:
-        if type(res) is dict and res.get(DEVICE_HIDDEN_HANDLE_KEY) is not None:
+        if type(res) is dict and DEVICE_HIDDEN_HANDLE_KEY in res and res[DEVICE_HIDDEN_HANDLE_KEY] is not None:
             self._last_device_hidden_handle = int(res[DEVICE_HIDDEN_HANDLE_KEY])
 
     def _save_dev_handle_by_rpc(self, rpc_handle: int, dev_hdl: int) -> None:
@@ -276,9 +277,29 @@ class TpuProxyModel(GptModelBase):
     def _client_forward_fetch(self, handle: Optional[int] = None, *, block: bool = True, timeout_ms: Optional[int] = None) -> dict:
         res = self._ensure_async_consumer().fetch_async(handle, block=block, timeout_ms=timeout_ms)
         self._record_dev_handle(res)
-        if handle is not None and type(res) is dict and res.get("ready") is not False and res.get(DEVICE_HIDDEN_HANDLE_KEY) is not None:
+        if handle is not None and type(res) is dict and ("ready" not in res or res["ready"] is not False) and (DEVICE_HIDDEN_HANDLE_KEY in res and res[DEVICE_HIDDEN_HANDLE_KEY] is not None):
             self._save_dev_handle_by_rpc(handle, res[DEVICE_HIDDEN_HANDLE_KEY])
         return res
+
+    def _rpc_client(self) -> Any:
+        bridge = self._native_pd_bridge
+        if bridge is not None and bool(bridge.enabled):
+            return bridge
+        self._client = self._client or WorkerClient(*self._worker_addr)
+        return self._client
+
+    def release_request(self, request_id: Any) -> bool:
+        res = self._rpc_client().send_request(METHOD_RELEASE_REQUEST, {"request_id": request_id})
+        return bool(type(res) is dict and "released" in res and res["released"])
+
+    def kv_free(self, blocks: List[int], *, tag: Optional[str] = None) -> int:
+        if not blocks:
+            return 0
+        params: Dict[str, Any] = {"blocks": [int(b) for b in blocks]}
+        if tag is not None:
+            params["tag"] = tag
+        res = self._rpc_client().send_request(METHOD_KV_FREE, params)
+        return int(res["freed_blocks"]) if (type(res) is dict and "freed_blocks" in res) else len(blocks)
 
     def _forward_draft_kv_sync(
         self, is_export: bool, request_id: int, blocks_by_tag: Dict[str, List[int]],
@@ -373,7 +394,7 @@ class TpuProxyModel(GptModelBase):
             else:
                 self._client = self._client or WorkerClient(*self._worker_addr)
                 res = self._client.kv_copy(src, dst) if layers is None else self._client.kv_copy(src, dst, layers=layers)
-                if type(res) is not dict or res.get("copied_blocks") != len(src) or res.get("completed") is not True:
+                if type(res) is not dict or ("copied_blocks" not in res or res["copied_blocks"] != len(src)) or ("completed" not in res or res["completed"] is not True):
                     raise RuntimeError("worker did not acknowledge completed KV copy")
 
         def apply_copy():
@@ -755,7 +776,7 @@ class TpuProxyModel(GptModelBase):
         drafts = self._draft_kv_models if "_draft_kv_models" in dir(self) else ()
         self._clear_draft_target_dev_handles(drafts)
         self._last_device_hidden_handle = None
-        want_lm_head = bool(pl.get(INPUT_COMPUTE_LM_HEAD, False))
+        want_lm_head = bool(pl[INPUT_COMPUTE_LM_HEAD] if INPUT_COMPUTE_LM_HEAD in pl else False)
         no_full_hidden = self._no_full_hidden_requested(inputs)
         is_async = self._resolve_forward_transport() == self.TRANSPORT_ASYNC_CONSUMER
         can_skip_wire = self._can_skip_wire_hidden(drafts)
