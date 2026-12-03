@@ -44,6 +44,8 @@ def proc_stats(pid, port=None):
                 if fields[3] == '01':
                     established += 1
     socket_types = {}
+    tcp_kernel_states = {}
+    tcp_fd_states = {}
     if pid == os.getpid():
         libc = ctypes.CDLL(None, use_errno=True)
         for fd in fds:
@@ -59,6 +61,11 @@ def proc_stats(pid, port=None):
                 values.append(value.value if result == 0 else -1)
             name = 'domain/type/protocol=' + '/'.join(map(str, values))
             socket_types[name] = socket_types.get(name, 0) + 1
+            if values == [2, 1, 6]:
+                info = ctypes.create_string_buffer(256); length = ctypes.c_uint(256)
+                if libc.getsockopt(int(fd.name), 6, 11, info, ctypes.byref(length)) == 0:
+                    state = str(info.raw[0]); tcp_kernel_states[state] = tcp_kernel_states.get(state, 0) + 1
+                    tcp_fd_states[str(fd.name)] = int(state)
     unix_inodes = set()
     for line in (base / 'net' / 'unix').read_text().splitlines()[1:]:
         fields = line.split()
@@ -67,7 +74,7 @@ def proc_stats(pid, port=None):
     return {'pid': pid, 'rss_kib': int(status['VmRSS'].split()[0]),
             'threads': int(status['Threads']), 'fds': len(fds),
             'owned_established_tcp_sockets': established,
-            'socket_fds': len(inodes), 'unix_socket_fds': len(unix_inodes), 'socket_fd_kernel_types': socket_types, 'owned_tcp_states': states,
+            'socket_fds': len(inodes), 'unix_socket_fds': len(unix_inodes), 'socket_fd_kernel_types': socket_types, 'tcp_info_state_counts': tcp_kernel_states, 'tcp_info_fd_states': tcp_fd_states, 'owned_tcp_states': states,
             'nofile_soft': resource.getrlimit(resource.RLIMIT_NOFILE)[0]}
 
 
@@ -208,11 +215,12 @@ def close_wave(client, process, port, count, baseline):
     return report
 
 
-def exercise(count, capacity, batch, waves=1):
+def exercise(count, capacity, batch, waves=1, session_only=False, observe_idle=0):
     limit, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if limit < 8192:
         resource.setrlimit(resource.RLIMIT_NOFILE, (min(8192, hard), hard))
     child_log = open('server-stdio.log', 'w')
+    Path('server-stdio.log').chmod(0o600)
     process = subprocess.Popen([sys.executable, __file__, '--server', '--capacity', str(capacity)],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=child_log, text=True)
     client = None
@@ -266,42 +274,43 @@ def exercise(count, capacity, batch, waves=1):
             assert report['queue_while_held']['max_logged_processing'] >= count
             assert report['queue_while_held']['last_logged_inc']['queue'] == 0
             assert report['queue_while_held']['last_cap_skip'] is None
-        # All application requests go through Runtime.call, ChannelR pipes and native dispatch.
-        payloads = {i: hashlib.sha256(('payload-' + str(i)).encode()).digest() * 128 for i in admitted}
-        chunks = {}
-        for i in admitted:
-            chunk = core._Chunk(); chunk.key_hash = request(core._Action.LIST, i).key_hash
-            chunk.generation = 'generation-' + str(i); chunk.attempt_id = 'isolated-session-test'
-            chunk.index = 0; chunk.offset = 0; chunk.length = len(payloads[i])
-            chunk.previous_hash = core._prefix_root(chunk.key_hash, chunk.generation)
-            chunk.content_hash = core._sha256(payloads[i]); chunk.chain_hash = chunk.calculate_hash(); chunks[i] = chunk
-        phases = {}
-        for action in (core._Action.RESERVE, core._Action.PUT, core._Action.GET):
-            sent_nodes, requests = [], []
+        if not session_only:
+            # All application requests go through Runtime.call, ChannelR pipes and native dispatch.
+            payloads = {i: hashlib.sha256(('payload-' + str(i)).encode()).digest() * 128 for i in admitted}
+            chunks = {}
             for i in admitted:
-                chunk = chunks[i]; req = request(action, i, chunk.generation)
-                req.record_id = chunk.chain_hash; req.chunk = chunk
-                if action == core._Action.PUT:
-                    req.data = payloads[i]
-                sent_nodes.append(nodes[i]); requests.append(req)
-            tick = time.monotonic(); replies = client.call(sent_nodes, requests, 15000)
-            assert len(replies) == len(requests)
-            for i, req, reply in zip(admitted, requests, replies):
-                assert reply is not None and reply.status == 0 and reply.key_hash == req.key_hash
-                assert reply.record_id == req.record_id
-                if action == core._Action.GET:
-                    assert reply.data == payloads[i] and core._sha256(reply.data) == chunks[i].content_hash
-            phases[str(action)] = {'requests': len(requests), 'success': len(replies), 'seconds': time.monotonic() - tick}
-        sent_nodes, requests = [], []
-        for repeat in range(4):
-            for i in reversed(admitted):
-                req = request(core._Action.LIST, i); req.record_id = 'repeat-' + str(repeat) + '-' + str(i)
-                sent_nodes.append(nodes[i]); requests.append(req)
-        replies = client.call(sent_nodes, requests, 15000)
-        assert all(reply is not None and reply.status == 0 and reply.key_hash == req.key_hash
-                   and reply.record_id == req.record_id for req, reply in zip(requests, replies))
-        report['multi_request_dispatch'] = {'requests': len(requests), 'all_unique_reply_slots_matched': True}
-        report['payload_roundtrips'] = phases
+                chunk = core._Chunk(); chunk.key_hash = request(core._Action.LIST, i).key_hash
+                chunk.generation = 'generation-' + str(i); chunk.attempt_id = 'isolated-session-test'
+                chunk.index = 0; chunk.offset = 0; chunk.length = len(payloads[i])
+                chunk.previous_hash = core._prefix_root(chunk.key_hash, chunk.generation)
+                chunk.content_hash = core._sha256(payloads[i]); chunk.chain_hash = chunk.calculate_hash(); chunks[i] = chunk
+            phases = {}
+            for action in (core._Action.RESERVE, core._Action.PUT, core._Action.GET):
+                sent_nodes, requests = [], []
+                for i in admitted:
+                    chunk = chunks[i]; req = request(action, i, chunk.generation)
+                    req.record_id = chunk.chain_hash; req.chunk = chunk
+                    if action == core._Action.PUT:
+                        req.data = payloads[i]
+                    sent_nodes.append(nodes[i]); requests.append(req)
+                tick = time.monotonic(); replies = client.call(sent_nodes, requests, 15000)
+                assert len(replies) == len(requests)
+                for i, req, reply in zip(admitted, requests, replies):
+                    assert reply is not None and reply.status == 0 and reply.key_hash == req.key_hash
+                    assert reply.record_id == req.record_id
+                    if action == core._Action.GET:
+                        assert reply.data == payloads[i] and core._sha256(reply.data) == chunks[i].content_hash
+                phases[str(action)] = {'requests': len(requests), 'success': len(replies), 'seconds': time.monotonic() - tick}
+            sent_nodes, requests = [], []
+            for repeat in range(4):
+                for i in reversed(admitted):
+                    req = request(core._Action.LIST, i); req.record_id = 'repeat-' + str(repeat) + '-' + str(i)
+                    sent_nodes.append(nodes[i]); requests.append(req)
+            replies = client.call(sent_nodes, requests, 15000)
+            assert all(reply is not None and reply.status == 0 and reply.key_hash == req.key_hash
+                       and reply.record_id == req.record_id for req, reply in zip(requests, replies))
+            report['multi_request_dispatch'] = {'requests': len(requests), 'all_unique_reply_slots_matched': True}
+            report['payload_roundtrips'] = phases
         assert client.connection_stats() == stats_before
         report['persistent_channel_generations_stable'] = True
         report['client_after_io'] = proc_stats(os.getpid())
@@ -329,6 +338,18 @@ def exercise(count, capacity, batch, waves=1):
             client = None
             report['auxiliary_socket_fd_growth_second_wave'] = (
                 report['second_wave_release']['retained_auxiliary_socket_fds'] - report['retained_auxiliary_socket_fds'])
+        if observe_idle:
+            idle_started = time.monotonic()
+            idle_samples = []
+            for target in (30, 60, 120):
+                if target > observe_idle:
+                    continue
+                time.sleep(max(0, target - (time.monotonic() - idle_started)))
+                process.stdin.write('stats\n'); process.stdin.flush()
+                idle_samples.append({'idle_seconds': time.monotonic() - idle_started, 'server': read_tag(process, 'STATS')})
+                Path('idle-fd-observations.json').write_text(json.dumps(idle_samples, indent=2) + '\n')
+            report['independent_idle_observation'] = idle_samples
+            report['idle_observation_scope'] = 'Separate fixed30/60/120s observations, not an extension of close acceptance bound.'
         report['status'] = 'PASS' if capacity > 1024 else 'CAP_CONFIRMED'
     finally:
         Path('real-stream-live-checkpoint.json').write_text(json.dumps(report, indent=2) + '\n')
@@ -349,12 +370,14 @@ def exercise(count, capacity, batch, waves=1):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--server', action='store_true'); parser.add_argument('--capacity', type=int, default=8192)
+    parser.add_argument('--observe-idle', type=int, choices=(0, 120), default=0)
+    parser.add_argument('--session-only', action='store_true')
     parser.add_argument('--waves', type=int, choices=(1, 2), default=1)
     parser.add_argument('--count', type=int, default=1500); parser.add_argument('--batch', type=int, default=64)
     args = parser.parse_args()
     if args.server:
         server_main(args.capacity)
     else:
-        result = exercise(args.count, args.capacity, args.batch, args.waves)
+        result = exercise(args.count, args.capacity, args.batch, args.waves, args.session_only, args.observe_idle)
         Path('real-stream-capacity.json').write_text(json.dumps(result, indent=2) + '\n')
         print('REAL_STREAM_RESULT=' + json.dumps(result), flush=True)

@@ -1,0 +1,36 @@
+{
+  "schema": "navisched-cache-upstream-gig-patch/v1",
+  "upstream_base_head": "a72c82bd8719e484200bff47aa898247e913f5b6",
+  "upstream_repository_host": "gitlab.alibaba-inc.com",
+  "upstream_repository_basename": "alibaba.git",
+  "patch_file": "heartbeat_cancel_reap.patch",
+  "patch_sha256": "4f111db68a8fbe7ccad5bcb7500c41ae83b1655ab3aada036627b553575d5227",
+  "ABI": "HeartbeatServerStream and Queue layout changes: rebuild all GIG/native core objects together. Public pybind and wire protocol unchanged.",
+  "files": [
+    {
+      "path": "aios/network/gig/multi_call/new_heartbeat/HeartbeatServerManager.cpp",
+      "before_sha256": "5033d5b9381f90b7bcf2a0cf117720a3a5f9e8a84c2ba5bd9bb141e789f2c4aa",
+      "after_sha256": "b43723c2c3351f97444cdd66a857dc54b3961bed85e95ca929b21e0d0489529e"
+    },
+    {
+      "path": "aios/network/gig/multi_call/new_heartbeat/HeartbeatServerStream.h",
+      "before_sha256": "cf53cb2ae3463a370837380d11bc458571e61c062b2f1ed53d1462dff587cfef",
+      "after_sha256": "19fe4f29102ac40c4dfa5368744aa7bc6377fc4a17e7cc948675849ec90eef68"
+    },
+    {
+      "path": "aios/network/gig/multi_call/new_heartbeat/HeartbeatServerStream.cpp",
+      "before_sha256": "d4bb52728d65b70f2745b8e5548ad91770c39e46efaa955b67bea0d140da99d7",
+      "after_sha256": "05880179defff9febd0110dede41e8b55476e56db0d6012f1c58d45952e6f0f8"
+    },
+    {
+      "path": "aios/network/gig/multi_call/new_heartbeat/HeartbeatServerStreamQueue.cpp",
+      "before_sha256": "d17b8a134c6ecb896cca2353e0e3a19ddc9d9aa393ccf04164dbda382f97cad9",
+      "after_sha256": "a5dfef3319baced7c3a9451208a57b43082353ae3bfe12ca12ff0ed8d2894217"
+    },
+    {
+      "path": "aios/network/gig/multi_call/new_heartbeat/HeartbeatServerStreamQueue.h",
+      "before_sha256": "91973bec2e6aab76969c6920ba89d0d30870efe5367e206554d6d31e737e59ff",
+      "after_sha256": "e542e39f6d312a39840dd4844968fc9f27b80c0e5aa36d5f05eafb5b479489d1"
+    }
+  ]
+}

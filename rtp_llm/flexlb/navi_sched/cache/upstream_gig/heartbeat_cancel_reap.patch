@@ -1,0 +1,299 @@
+--- a/aios/network/gig/multi_call/new_heartbeat/HeartbeatServerManager.cpp
++++ b/aios/network/gig/multi_call/new_heartbeat/HeartbeatServerManager.cpp
+@@ -393,6 +393,7 @@
+ void HeartbeatServerManager::addStream(const HeartbeatServerStreamPtr &stream) {
+     auto queue = getQueue();
+     queue->addStream(stream);
++    stream->setOwnerQueue(queue);
+ }
+ 
+ const HeartbeatServerStreamQueuePtr &HeartbeatServerManager::getQueue() {
+--- a/aios/network/gig/multi_call/new_heartbeat/HeartbeatServerStream.h
++++ b/aios/network/gig/multi_call/new_heartbeat/HeartbeatServerStream.h
+@@ -1,4 +1,6 @@
+ #pragma once
++
++#include <atomic>
+ 
+ #include "aios/network/gig/multi_call/new_heartbeat/ServerTopoMap.h"
+ #include "aios/network/gig/multi_call/stream/GigServerStream.h"
+@@ -6,6 +8,7 @@
+ namespace multi_call {
+ 
+ class HeartbeatServerManager;
++class HeartbeatServerStreamQueue;
+ class NewHeartbeatRequest;
+ class NewHeartbeatResponse;
+ 
+@@ -16,6 +19,8 @@
+     ~HeartbeatServerStream();
+ 
+ private:
++    void markCancelled();
++
+     HeartbeatServerStream(const HeartbeatServerStream &);
+     HeartbeatServerStream &operator=(const HeartbeatServerStream &);
+ 
+@@ -31,8 +36,10 @@
+     bool flush(bool sync);
+     void stop();
+     void fillResponse(NewHeartbeatResponse &response);
++    void setOwnerQueue(const std::shared_ptr<HeartbeatServerStreamQueue> &queue);
++
+     bool cancelled() const {
+-        return _cancelled;
++        return _cancelled.load();
+     }
+     bool isAllReplicaStopped(SignatureTy sig);
+ 
+@@ -48,8 +55,10 @@
+     mutable autil::ThreadMutex _signatureMutex;
+     SignatureMapPtr _clientSignatureMap;
+     mutable autil::ThreadMutex _flushMutex;
+-    bool _inited    : 1;
+-    bool _cancelled : 1;
++    std::atomic<bool> _inited;
++    std::atomic<bool> _cancelled;
++    mutable autil::ThreadMutex _ownerMutex;
++    std::weak_ptr<HeartbeatServerStreamQueue> _ownerQueue;
+ 
+ private:
+     AUTIL_LOG_DECLARE();
+--- a/aios/network/gig/multi_call/new_heartbeat/HeartbeatServerStream.cpp
++++ b/aios/network/gig/multi_call/new_heartbeat/HeartbeatServerStream.cpp
+@@ -1,6 +1,8 @@
+ #include "aios/network/gig/multi_call/new_heartbeat/HeartbeatServerStream.h"
+ 
+ #include "aios/network/gig/multi_call/new_heartbeat/HeartbeatServerManager.h"
++#include "aios/network/gig/multi_call/new_heartbeat/HeartbeatServerStreamQueue.h"
++#include "autil/Scope.h"
+ #include "aios/network/gig/multi_call/new_heartbeat/ServerTopoMap.h"
+ #include "aios/network/gig/multi_call/proto/NewHeartbeat.pb.h"
+ 
+@@ -72,17 +74,41 @@
+     _clientSignatureMap = newMap;
+ }
+ 
++void HeartbeatServerStream::setOwnerQueue(const std::shared_ptr<HeartbeatServerStreamQueue> &queue) {
++    {
++        autil::ScopedLock lock(_ownerMutex);
++        _ownerQueue = queue;
++    }
++    // Cancellation can precede insertion and owner binding.
++    if (_cancelled.load()) {
++        queue->notify();
++    }
++}
++
++void HeartbeatServerStream::markCancelled() {
++    if (_cancelled.exchange(true)) {
++        return;
++    }
++    std::shared_ptr<HeartbeatServerStreamQueue> queue;
++    {
++        autil::ScopedLock lock(_ownerMutex);
++        queue = _ownerQueue.lock();
++    }
++    if (queue) {
++        queue->notify();
++    }
++}
++
+ void HeartbeatServerStream::receiveCancel(const multi_call::GigStreamMessage &message,
+                                           multi_call::MultiCallErrorCode ec) {
+     _inited = true;
+-    _cancelled = true;
++    markCancelled();
+     AUTIL_LOG(INFO, "cancel message received, clientId: %lu", _clientId);
+-    autil::ScopedLock lock(_flushMutex);
+     if (0 != _flushMutex.trylock()) {
+         return;
+     }
++    autil::ScopeGuard unlock([this] { _flushMutex.unlock(); });
+     sendCancel(0, nullptr);
+-    _flushMutex.unlock();
+ }
+ 
+ bool HeartbeatServerStream::flush(bool sync) {
+@@ -102,7 +128,7 @@
+     auto ret = send(0, false, &response);
+     if (!ret) {
+         sendCancel(0, nullptr);
+-        _cancelled = true;
++        markCancelled();
+     }
+     _flushMutex.unlock();
+     AUTIL_LOG(DEBUG, "server heartbeat: %s", response.DebugString().c_str());
+--- a/aios/network/gig/multi_call/new_heartbeat/HeartbeatServerStreamQueue.cpp
++++ b/aios/network/gig/multi_call/new_heartbeat/HeartbeatServerStreamQueue.cpp
+@@ -5,7 +5,7 @@
+ namespace multi_call {
+ AUTIL_LOG_SETUP(multi_call, HeartbeatServerStreamQueue);
+ 
+-HeartbeatServerStreamQueue::HeartbeatServerStreamQueue(size_t id) : _id(id), _run(true) {
++HeartbeatServerStreamQueue::HeartbeatServerStreamQueue(size_t id) : _id(id), _run(true), _notifyPending(false) {
+ }
+ 
+ HeartbeatServerStreamQueue::~HeartbeatServerStreamQueue() {
+@@ -36,16 +36,17 @@
+         return;
+     }
+     const auto &streamMap = *streamMapPtr;
+-    std::vector<int64_t> streamVec;
++    std::vector<HeartbeatServerStreamPtr> streamVec;
+     for (const auto &pair : streamMap) {
+         auto clientId = pair.first;
+-        streamVec.push_back(clientId);
++        streamVec.push_back(pair.second);
+     }
+     removeStream(streamVec);
+ }
+ 
+ void HeartbeatServerStreamQueue::notify() {
+     autil::ScopedLock lock(_threadCond);
++    _notifyPending = true;
+     _threadCond.signal();
+ }
+ 
+@@ -53,10 +54,13 @@
+     while (true) {
+         {
+             autil::ScopedLock lock(_threadCond);
++            while (_run && !_notifyPending) {
++                _threadCond.wait();
++            }
+             if (!_run) {
+                 break;
+             }
+-            _threadCond.wait();
++            _notifyPending = false;
+         }
+         if (!_run) {
+             break;
+@@ -71,12 +75,12 @@
+         return;
+     }
+     const auto &streamMap = *streamMapPtr;
+-    std::vector<int64_t> failedStreamVec;
++    std::vector<HeartbeatServerStreamPtr> failedStreamVec;
+     for (const auto &pair : streamMap) {
+         auto clientId = pair.first;
+         const auto &stream = pair.second;
+         if (!stream->flush(true)) {
+-            failedStreamVec.push_back(clientId);
++            failedStreamVec.push_back(stream);
+         }
+     }
+     removeStream(failedStreamVec);
+@@ -93,40 +97,55 @@
+ }
+ 
+ void HeartbeatServerStreamQueue::addStream(const HeartbeatServerStreamPtr &stream) {
+-    auto oldMap = getStreamMap();
+-    auto newMap = std::make_shared<HeartbeatServerStreamMap>();
+-    if (oldMap) {
+-        for (const auto &pair : *oldMap) {
+-            const auto &stream = pair.second;
+-            if (stream->cancelled()) {
+-                stream->stop();
++    HeartbeatServerStreamMapPtr oldMap;
++    std::vector<HeartbeatServerStreamPtr> stopped;
++    {
++        autil::ScopedLock lock(_streamMutex);
++        oldMap = _streamMap;
++        auto newMap = std::make_shared<HeartbeatServerStreamMap>();
++        if (oldMap) {
++            for (const auto &pair : *oldMap) {
++                if (pair.second->cancelled()) {
++                    stopped.push_back(pair.second);
++                } else {
++                    newMap->emplace(pair);
++                }
++            }
++        }
++        if (_run && !stream->cancelled()) {
++            newMap->emplace(stream->getClientId(), stream);
++        } else {
++            stopped.push_back(stream);
++        }
++        _streamMap = newMap;
++    }
++    for (const auto &value : stopped) {
++        value->stop();
++    }
++}
++
++void HeartbeatServerStreamQueue::removeStream(const std::vector<HeartbeatServerStreamPtr> &streamVec) {
++    HeartbeatServerStreamMapPtr oldMap;
++    std::vector<HeartbeatServerStreamPtr> stopped;
++    {
++        autil::ScopedLock lock(_streamMutex);
++        oldMap = _streamMap;
++        auto newMap = oldMap ? std::make_shared<HeartbeatServerStreamMap>(*oldMap)
++                             : std::make_shared<HeartbeatServerStreamMap>();
++        for (const auto &observed : streamVec) {
++            auto it = newMap->find(observed->getClientId());
++            if (it == newMap->end() || it->second != observed) {
+                 continue;
+             }
+-            newMap->emplace(pair);
++            stopped.push_back(it->second);
++            newMap->erase(it);
+         }
++        _streamMap = newMap;
+     }
+-    newMap->emplace(stream->getClientId(), stream);
+-    setStreamMap(newMap);
+-}
+-
+-void HeartbeatServerStreamQueue::removeStream(const std::vector<int64_t> &streamVec) {
+-    auto oldMap = getStreamMap();
+-    HeartbeatServerStreamMapPtr newMap;
+-    if (oldMap) {
+-        newMap = std::make_shared<HeartbeatServerStreamMap>(*oldMap);
+-    } else {
+-        newMap = std::make_shared<HeartbeatServerStreamMap>();
++    // Handler callbacks must never run under the map lock.
++    for (const auto &stream : stopped) {
++        stream->stop();
+     }
+-    for (const auto &clientId : streamVec) {
+-        auto it = newMap->find(clientId);
+-        if (it == newMap->end()) {
+-            continue;
+-        }
+-        const auto &stream = it->second;
+-        stream->stop();
+-        newMap->erase(it);
+-    }
+-    setStreamMap(newMap);
+ }
+ 
+ bool HeartbeatServerStreamQueue::isEmpty() const {
+--- a/aios/network/gig/multi_call/new_heartbeat/HeartbeatServerStreamQueue.h
++++ b/aios/network/gig/multi_call/new_heartbeat/HeartbeatServerStreamQueue.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <unordered_map>
++#include <atomic>
+ 
+ #include "aios/network/gig/multi_call/new_heartbeat/HeartbeatServerStream.h"
+ #include "autil/Thread.h"
+@@ -27,13 +28,14 @@
+ private:
+     void flush();
+     void doFlush();
+-    void removeStream(const std::vector<int64_t> &streamVec);
++    void removeStream(const std::vector<HeartbeatServerStreamPtr> &streamVec);
+     HeartbeatServerStreamMapPtr getStreamMap() const;
+     void setStreamMap(const HeartbeatServerStreamMapPtr &newMap);
+ 
+ private:
+     size_t _id;
+-    volatile bool _run;
++    std::atomic<bool> _run;
++    bool _notifyPending;
+     mutable autil::ThreadCond _threadCond;
+     autil::ThreadPtr _thread;
+     mutable autil::ThreadMutex _streamMutex;
