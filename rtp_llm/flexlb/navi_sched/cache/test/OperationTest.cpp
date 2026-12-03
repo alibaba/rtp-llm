@@ -61,5 +61,36 @@ TEST(OperationTest, NonDefaultRoundTrip) {
     EXPECT_EQ(input.chunk.chainHash, reservation->chunk.chainHash);
     EXPECT_TRUE(reservation->bytes.empty());
 }
+TEST(OperationTest, GenerationDeleteReclaimsChunkWithoutItsCatalog) {
+    StoreR resource;
+    resource._store = std::make_unique<MemoryStore>(1024 * 1024);
+    OperationData request;
+    request.keyHash = sha256("orphan-test");
+    request.generation = "deleted-generation";
+    request.chunk.keyHash = request.keyHash;
+    request.chunk.generation = request.generation;
+    request.chunk.attemptId = "test-attempt";
+    request.chunk.previousHash = prefixRoot(request.keyHash, request.generation);
+    const std::string value(1024, 'x');
+    request.chunk.length = value.size();
+    request.chunk.contentHash = sha256(value);
+    request.chunk.chainHash = request.chunk.calculateHash();
+    request.recordId = request.chunk.chainHash;
+    request.action = Action::RESERVE;
+    ASSERT_EQ(0, resource.execute(request, 7)->status);
+    request.action = Action::PUT;
+    request.bytes = value;
+    ASSERT_EQ(0, resource.execute(request, 7)->status);
+    const size_t bucket = std::stoul(request.chunk.chainHash.substr(0, 2), nullptr, 16) % 64;
+    resource._store->erase("catalog:" + request.keyHash + ":" + std::to_string(bucket));
+    request.bytes.clear();
+    request.action = Action::GET;
+    ASSERT_EQ(value, resource.execute(request)->bytes);
+    request.action = Action::DELETE_GENERATION;
+    EXPECT_EQ(0, resource.execute(request)->status);
+    request.action = Action::GET;
+    EXPECT_EQ(static_cast<uint32_t>(StoreResult::MISS), resource.execute(request)->status);
+}
+
 } // namespace cache
 } // namespace navi_sched

@@ -97,6 +97,14 @@ void StoreR::endSession(uint64_t session, const navi::AsyncPipePtr &pipe) {
     publishCapacity(true);
 }
 
+void StoreR::maintain() {
+    if (!_store) { return; }
+    _store->expire(autil::TimeUtility::monotonicTimeUs(), 4096);
+    const auto reporter = _metricsReporterR ? _metricsReporterR->getReporter() : nullptr;
+    reportCapacity(reporter, _containerBytes - _executionReserveBytes, _store->remainingBytes());
+    publishCapacity();
+}
+
 void StoreR::publishCapacity(bool force) {
     const auto event = capacityEvent();
     std::vector<navi::AsyncPipePtr> pipes;
@@ -162,7 +170,7 @@ std::shared_ptr<OperationData> StoreR::executeImpl(const OperationData &request,
         // Data hashing and copying do not hold the directory lock. A racing
         // deletion is checked again before the new chunk becomes discoverable.
         const auto result = _store->put(chunkPrefix + chunk.chainHash, request.bytes,
-                                        chunk.contentHash, now + _ttlUs, false, reservationId, now);
+                                        chunk.contentHash, now + _ttlUs, false, reservationId, now, request.generation);
         if (result != StoreResult::OK) { reply->status = static_cast<uint32_t>(result); return reply; }
     }
     constexpr size_t BUCKET_COUNT = 64;
@@ -216,6 +224,8 @@ std::shared_ptr<OperationData> StoreR::executeImpl(const OperationData &request,
         if (result != StoreResult::OK) { reply->status = static_cast<uint32_t>(result); return reply; }
         result = _store->put(deletedId, "deleted", sha256("deleted"), now + _ttlUs, false, "", now);
         if (result != StoreResult::OK) { reply->status = static_cast<uint32_t>(result); return reply; }
+        // The ownership directory survives catalog eviction and bounded header truncation.
+        _store->erasePrefix(chunkPrefix, request.generation);
         for (size_t bucket = 0; bucket < BUCKET_COUNT; ++bucket) {
             OperationData catalog;
             readCatalog(bucket, catalog);

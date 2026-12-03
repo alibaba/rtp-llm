@@ -1,4 +1,5 @@
 #include <stdexcept>
+#include <vector>
 
 #include "common/NaviSchedCacheKey.h"
 #include "storage/MemoryStore.h"
@@ -38,10 +39,13 @@ void MemoryStore::releaseSession(uint64_t session) {
     }
 }
 
-void MemoryStore::expireLeases(int64_t nowUs) {
-    while (!_deadlines.empty() && _deadlines.begin()->first <= nowUs) {
+size_t MemoryStore::expireLeases(int64_t nowUs, size_t maxEntries) {
+    size_t removed = 0;
+    while (removed < maxEntries && !_deadlines.empty() && _deadlines.begin()->first <= nowUs) {
         releaseLease(_leases.find(_deadlines.begin()->second), "quota_expired");
+        ++removed;
     }
+    return removed;
 }
 
 StoreResult MemoryStore::reserve(const std::string &reservationId, const std::string &dataId,
@@ -101,6 +105,12 @@ StoreResult MemoryStore::reserve(const std::string &reservationId, const std::st
 void MemoryStore::destroy(const autil::StringView &, void *value, const autil::CacheAllocatorPtr &) {
     auto *entry = static_cast<Entry *>(value);
     const auto observer = entry->observer;
+    if (observer && !entry->id.empty()) {
+        autil::ScopedLock directoryLock(observer->directoryLock);
+        auto found = observer->entries.find(entry->id);
+        if (found != observer->entries.end() && found->second == entry) { observer->entries.erase(found); }
+        if (entry->indexedExpiry) { observer->expirations.erase(entry->expiry); }
+    }
     if (observer && observer->enabled && observer->callback && entry->removalReason != "replace"
         && entry->removalReason != "quota_commit") {
         observer->callback(entry->removalReason, entry->bytes.size(), entry->chunk);
@@ -110,7 +120,7 @@ void MemoryStore::destroy(const autil::StringView &, void *value, const autil::C
 
 StoreResult MemoryStore::put(const std::string &id, const std::string &bytes,
                              const std::string &expectedHash, int64_t expiresAtUs, bool replace,
-                             const std::string &reservationId, int64_t nowUs) {
+                             const std::string &reservationId, int64_t nowUs, const std::string &generation) {
     if (id.empty() || expiresAtUs <= 0 || sha256(bytes) != expectedHash) {
         return StoreResult::CORRUPT;
     }
@@ -120,10 +130,14 @@ StoreResult MemoryStore::put(const std::string &id, const std::string &bytes,
     auto entry = std::make_unique<Entry>();
     entry->observer = _removals;
     entry->chunk = id.compare(0, 6, "chunk:") == 0;
+    entry->id = id;
+    entry->generation = generation;
     entry->bytes = bytes;
     entry->hash = expectedHash;
     entry->expiresAtUs = expiresAtUs;
-    const size_t charge = sizeof(Entry) + entry->bytes.capacity() + entry->hash.capacity() + 2 + 2 * sizeof(void *);
+    const size_t charge = sizeof(Entry) + entry->bytes.capacity() + entry->hash.capacity()
+        + entry->id.capacity() + entry->generation.capacity() + id.size()
+        + 2 * (sizeof(std::string) + sizeof(int64_t) + 5 * sizeof(void *)) + 2;
     // Serialize immutable publication with erase, never across network calls.
     autil::ScopedLock lock(_writeLock);
     expireLeases(nowUs);
@@ -157,7 +171,17 @@ StoreResult MemoryStore::put(const std::string &id, const std::string &bytes,
     if (!_cache->Insert(id, entry.get(), charge, &MemoryStore::destroy, &handle)) {
         return StoreResult::FULL;
     }
-    entry.release();
+    auto *published = entry.release();
+    try {
+        autil::ScopedLock directoryLock(_removals->directoryLock);
+        _removals->entries[id] = published;
+        published->expiry = _removals->expirations.emplace(expiresAtUs, published);
+        published->indexedExpiry = true;
+    } catch (...) {
+        _cache->Erase(id);
+        _cache->Release(handle);
+        throw;
+    }
     _cache->Release(handle);
     return StoreResult::OK;
 }
@@ -185,8 +209,49 @@ StoreResult MemoryStore::get(const std::string &id, const std::string &expectedH
         throw;
     }
     // An entry remains charged while its handle is pinned, even after erase.
+    const bool expired = entry->expiresAtUs <= nowUs;
     _cache->Release(handle);
+    if (expired) { expire(nowUs, 64); }
     return result;
+}
+
+size_t MemoryStore::expire(int64_t nowUs, size_t maxEntries) {
+    autil::ScopedLock lock(_writeLock);
+    size_t removed = expireLeases(nowUs, maxEntries);
+    while (removed < maxEntries) {
+        std::string id;
+        Entry *expected = nullptr;
+        {
+            autil::ScopedLock directoryLock(_removals->directoryLock);
+            const auto first = _removals->expirations.begin();
+            if (first == _removals->expirations.end() || first->first > nowUs) { break; }
+            expected = first->second;
+            id = expected->id;
+            expected->indexedExpiry = false;
+            _removals->expirations.erase(first);
+        }
+        auto *handle = _cache->Lookup(id);
+        if (handle) {
+            if (_cache->Value(handle) == expected) { eraseEntry(id, "expired"); }
+            _cache->Release(handle);
+        }
+        ++removed;
+    }
+    return removed;
+}
+
+size_t MemoryStore::erasePrefix(const std::string &prefix, const std::string &generation) {
+    autil::ScopedLock lock(_writeLock);
+    std::vector<std::string> ids;
+    {
+        autil::ScopedLock directoryLock(_removals->directoryLock);
+        for (auto it = _removals->entries.lower_bound(prefix);
+             it != _removals->entries.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it) {
+            if (it->second->generation == generation) { ids.push_back(it->first); }
+        }
+    }
+    for (const auto &id : ids) { eraseEntry(id, "delete"); }
+    return ids.size();
 }
 
 void MemoryStore::eraseEntry(const std::string &id, const std::string &reason) {

@@ -157,5 +157,52 @@ TEST(MemoryStoreTest, FailedSessionReleasesOnlyItsUncommittedReservations) {
     store.releaseSession(3);
     EXPECT_EQ(both, store.usedBytes());
 }
+TEST(MemoryStoreTest, IdleExpiryReleasesChargedMemoryInBoundedBatches) {
+    MemoryStore store(1024 * 1024);
+    const std::string value(1024, 'x');
+    for (int i = 0; i < 20; ++i) {
+        ASSERT_EQ(StoreResult::OK, store.put("chunk:" + std::to_string(i), value, sha256(value), 100));
+    }
+    EXPECT_GT(store.usedBytes(), 20 * 1024);
+    EXPECT_EQ(0, store.expire(99, 3));
+    EXPECT_EQ(3, store.expire(100, 3));
+    EXPECT_GT(store.usedBytes(), 0);
+    EXPECT_EQ(17, store.expire(100, 100));
+    EXPECT_EQ(0, store.usedBytes());
+    EXPECT_EQ(0, store.expire(100, 100));
+}
+
+TEST(MemoryStoreTest, ExpirationNeverRemovesReplacedOrEvictedEntries) {
+    MemoryStore store(32768);
+    const std::string oldValue(1024, 'a'), newValue(1024, 'b');
+    ASSERT_EQ(StoreResult::OK, store.put("chunk:key", oldValue, sha256(oldValue), 100));
+    ASSERT_EQ(StoreResult::OK, store.put("chunk:key", newValue, sha256(newValue), 200, true));
+    store.expire(100);
+    std::string output;
+    ASSERT_EQ(StoreResult::OK, store.get("chunk:key", sha256(newValue), 101, output));
+    EXPECT_EQ(newValue, output);
+    for (int i = 0; i < 100; ++i) {
+        ASSERT_EQ(StoreResult::OK, store.put("chunk:" + std::to_string(i), oldValue, sha256(oldValue), 150));
+    }
+    EXPECT_LE(store.expire(150), 32);
+    store.expire(200);
+    EXPECT_EQ(0, store.usedBytes());
+}
+
+TEST(MemoryStoreTest, PrefixDeletionReclaimsOrphansAndPreservesOtherGenerations) {
+    MemoryStore store(32768);
+    const std::string value(1024, 'x');
+    ASSERT_EQ(StoreResult::OK, store.put("chunk:key:lost", value, sha256(value), 200, false, "", 1, "old"));
+    ASSERT_EQ(StoreResult::OK, store.put("chunk:key:current", value, sha256(value), 200, false, "", 1, "new"));
+    ASSERT_EQ(StoreResult::OK, store.put("chunk:other:lost", value, sha256(value), 200, false, "", 1, "old"));
+    EXPECT_EQ(1, store.erasePrefix("chunk:key:", "old"));
+    std::string output;
+    EXPECT_EQ(StoreResult::MISS, store.get("chunk:key:lost", sha256(value), 2, output));
+    EXPECT_EQ(StoreResult::OK, store.get("chunk:key:current", sha256(value), 2, output));
+    EXPECT_EQ(StoreResult::OK, store.get("chunk:other:lost", sha256(value), 2, output));
+    EXPECT_EQ(2, store.expire(200));
+    EXPECT_EQ(0, store.usedBytes());
+}
+
 } // namespace cache
 } // namespace navi_sched

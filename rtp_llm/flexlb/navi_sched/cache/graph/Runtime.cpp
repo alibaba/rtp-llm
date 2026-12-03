@@ -91,27 +91,33 @@ void Runtime::start(const std::string &name, const std::string &biz, const std::
         if (!naviConfig.loadConfig(config)) {
             throw std::runtime_error("Navi cache configuration failed");
         }
-        if (_metrics.live) {
-            auto it = naviConfig.bizMap.find(biz);
-            if (it != naviConfig.bizMap.end()) {
-                it->second.kernels.insert("navi_sched.cache.metrics_refresh_k");
-            }
+        const bool server = biz != "navi_sched.cache.client";
+        auto bizConfig = naviConfig.bizMap.find(biz);
+        if (bizConfig != naviConfig.bizMap.end()) {
+            if (_metrics.live) { bizConfig->second.kernels.insert("navi_sched.cache.metrics_refresh_k"); }
+            if (server) { bizConfig->second.kernels.insert("navi_sched.cache.store_maintenance_k"); }
         }
         if (!_navi->update(naviConfig, root)) {
             throw std::runtime_error("Navi cache configuration failed");
         }
-        if (_metrics.live) {
+        if (_metrics.live || server) {
             auto graph = std::make_unique<navi::GraphDef>();
             navi::GraphBuilder builder(graph.get());
             auto local = builder.newSubGraph(biz);
             builder.subGraph(local).location(biz, 1, 0);
-            builder.node(local, "metrics").kernel("navi_sched.cache.metrics_refresh_k")
-                .out("closed").asGraphOutput("closed");
+            if (_metrics.live) {
+                builder.node(local, "metrics").kernel("navi_sched.cache.metrics_refresh_k")
+                    .out("closed").asGraphOutput("metrics_closed");
+            }
+            if (server) {
+                builder.node(local, "maintenance").kernel("navi_sched.cache.store_maintenance_k")
+                    .out("closed").asGraphOutput("maintenance_closed");
+            }
             navi::GraphBuilder::fillHashKey(graph.get());
             navi::RunGraphParams params;
             params.setTimeoutMs(int64_t(10) * 365 * 24 * 60 * 60 * 1000);
             navi::ResourceMap resources;
-            resources.addResource(std::make_shared<kmonitor::MetricsReporterR>(_metrics.events));
+            if (_metrics.events) { resources.addResource(std::make_shared<kmonitor::MetricsReporterR>(_metrics.events)); }
             _metricsGraph = _navi->runLocalGraphAsync(graph.release(), params, resources, nullptr);
         }
         navi::ResourceMap resources;

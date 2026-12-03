@@ -20,6 +20,7 @@ public:
     static const std::string RESOURCE_ID;
     static const std::string HEALTH_REQUEST_NAME;
     bool healthy() const;
+    void maintain();
     void def(navi::ResourceDefBuilder &builder) const override;
     bool config(navi::ResourceConfigContext &ctx) override;
     navi::ErrorCode init(navi::ResourceInitContext &) override;

@@ -30,23 +30,35 @@ public:
     void releaseSession(uint64_t session);
     StoreResult put(const std::string &id, const std::string &bytes,
                     const std::string &expectedHash, int64_t expiresAtUs, bool replace = false,
-                    const std::string &reservationId = "", int64_t nowUs = 0);
+                    const std::string &reservationId = "", int64_t nowUs = 0,
+                    const std::string &generation = "");
     StoreResult get(const std::string &id, const std::string &expectedHash,
                     int64_t nowUs, std::string &bytes);
     void erase(const std::string &id);
+    size_t erasePrefix(const std::string &prefix, const std::string &generation);
+    size_t expire(int64_t nowUs, size_t maxEntries = 4096);
     void setCapacity(size_t capacityBytes);
     size_t usedBytes() const;
     size_t remainingBytes() const;
 
 private:
+    struct Entry;
+    using Expirations = std::multimap<int64_t, Entry *>;
     struct RemovalObserver {
         RemovalCallback callback;
         std::atomic<bool> enabled{true};
+        autil::ThreadMutex directoryLock;
+        std::map<std::string, Entry *> entries;
+        Expirations expirations;
     };
     struct Entry {
         std::shared_ptr<RemovalObserver> observer;
         std::string removalReason = "eviction";
         bool chunk = false;
+        std::string id;
+        std::string generation;
+        bool indexedExpiry = false;
+        Expirations::iterator expiry;
         std::string bytes;
         std::string hash;
         int64_t expiresAtUs = 0;
@@ -64,7 +76,7 @@ private:
     using Leases = std::map<std::string, Lease>;
     void releaseLease(Leases::iterator lease, const std::string &reason = "quota_commit");
     void eraseEntry(const std::string &id, const std::string &reason);
-    void expireLeases(int64_t nowUs);
+    size_t expireLeases(int64_t nowUs, size_t maxEntries = 4096);
 
     autil::ThreadMutex _writeLock;
     std::shared_ptr<autil::CacheBase> _cache;

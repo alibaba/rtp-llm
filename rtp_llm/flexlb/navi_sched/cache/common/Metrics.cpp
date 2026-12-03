@@ -115,7 +115,7 @@ void refreshIdleRates(const kmonitor::MetricsReporterPtr &reporter) {
             reporter->report(0, name, kmonitor::MetricType::QPS, nullptr, kmonitor::MetricLevel::FATAL);
         }
     } else {
-        for (const auto *reason : {"delete", "eviction", "quota_expired", "session_failed"}) {
+        for (const auto *reason : {"delete", "eviction", "quota_expired", "session_failed", "expired"}) {
             for (const auto *type : {"chunk", "metadata"}) {
                 const kmonitor::MetricsTags removalTags(std::map<std::string, std::string>{{"reason", reason}, {"record_type", type}});
                 reporter->report(0, "cache.reclaim_qps", kmonitor::MetricType::QPS, &removalTags, kmonitor::MetricLevel::FATAL);
