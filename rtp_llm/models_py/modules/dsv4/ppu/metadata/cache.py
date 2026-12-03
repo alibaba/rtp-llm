@@ -17,7 +17,9 @@ def configure_indexer_cache(model_config):
                 desc.entry_elems = 68
             elif desc.tag == INDEXER_STATE_TAG:
                 window = (1 + desc.state_ring_overlap) * desc.compression_ratio
-                raw = window + (gamma if desc.state_ring_include_gen_num_per_cycle else 0)
+                raw = window + (
+                    gamma if desc.state_ring_include_gen_num_per_cycle else 0
+                )
                 desc.entry_count_mode = OpaqueBlockEntryCountMode.EXPLICIT
                 desc.explicit_entry_count = (raw + 3) // 4 * 4
     # Pybind returns a copy of the descriptor list.

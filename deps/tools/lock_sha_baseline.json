@@ -5,11 +5,11 @@
    "requirements_lock_torch_gpu_cuda13.txt": {
     "deep-gemm": {
      "from": [
-      "8ca0bce659a60b2a5c3459792b5eb4bcc46ed3b28b9b6bd94f278d670a7ffa7f"
-     ],
-     "reason": "2.8.0+6d6aaad.cu132 removed from the wheel index; re-pinned to 2.8.0+122e18b.cu132",
-     "to": [
       "5d5afc1d58bb24f7c8a460f74e8dff39a99d7a6ebae35152cdcfd5f393ead080"
+     ],
+     "reason": "M3.1 NVFP4 MegaMoE requires 2.8.2+522942a.cu132; model indexers retain the compatible MX fast paths",
+     "to": [
+      "806896fa0e88c5c50f5f02bc1c0c72983506a9bc079bed4d6829b184e7e83957"
      ]
     },
     "flash-mla": {
@@ -4498,7 +4498,7 @@
    "4e7509a2ad6fd84d6f195fcac0aedc33f2a7c7b3965e777da821cb9d1cfc4787"
   ],
   "deep-gemm": [
-   "e6474ca387758f11da7aff2851215cfe5230ed6b54cce0fabf5a880b5b56827c"
+   "2b6b9819d2ca0401a3d361ee01767431926e1994d5a85bc4b2b5e3aa32bdecb3"
   ],
   "distro": [
    "2fa77c6fd8940f116ee1d6b94a2f90b13b5ea8d019b98bc8bafdcabcdd9bdbed",
@@ -8166,6 +8166,17 @@
    "f67e8f1a324a900e75b5e28ffb152bcac9fbed1cc7b43f99cd90f395c4375344",
    "fd7a5004eb1980d3cefe26b2685bcb0b17989901a70a1040d1ac86f1d898c551",
    "ffef5a74088f1e09947aecf91011136665152e0b4b359c42be3373897fb39b01"
+  ],
+  "fmha-sm100": [
+   "2aa4fc564a3ef2f7bb1a63207e7c43e2e71cf09a82b5140c437c2c1df437c580"
+  ],
+  "quack-kernels": [
+   "9d7d6ba412bc0c8a9b1331c52a73db76280adb9dc2f2750df4851ddabef1466b",
+   "c1c8df2935bf5156ec47d2c5384ac08b411fd0ee702d80ae916dbf6d6f5ae813"
+  ],
+  "pybind11": [
+   "a1cc06b524ab3edca51f8ad3895f9c4fa20b8b19283173dff4ae781449dc9639",
+   "b8488090f8acffbcb6b5d6a85571a6827a0a2981ffb75e5a0b27b87c4a6b7dd0"
   ]
  },
  "requirements_lock_rocm.txt": {
@@ -25816,7 +25827,7 @@
    "76c04452cfbd8acf363ceeea1b59dc95b970fc945f86dec5b39bbb1b200dfcf0"
   ],
   "deep-gemm": [
-   "5d5afc1d58bb24f7c8a460f74e8dff39a99d7a6ebae35152cdcfd5f393ead080"
+   "806896fa0e88c5c50f5f02bc1c0c72983506a9bc079bed4d6829b184e7e83957"
   ],
   "distro": [
    "2fa77c6fd8940f116ee1d6b94a2f90b13b5ea8d019b98bc8bafdcabcdd9bdbed",
@@ -29066,6 +29077,17 @@
    "f67e8f1a324a900e75b5e28ffb152bcac9fbed1cc7b43f99cd90f395c4375344",
    "fd7a5004eb1980d3cefe26b2685bcb0b17989901a70a1040d1ac86f1d898c551",
    "ffef5a74088f1e09947aecf91011136665152e0b4b359c42be3373897fb39b01"
+  ],
+  "fmha-sm100": [
+   "2aa4fc564a3ef2f7bb1a63207e7c43e2e71cf09a82b5140c437c2c1df437c580"
+  ],
+  "quack-kernels": [
+   "9d7d6ba412bc0c8a9b1331c52a73db76280adb9dc2f2750df4851ddabef1466b",
+   "c1c8df2935bf5156ec47d2c5384ac08b411fd0ee702d80ae916dbf6d6f5ae813"
+  ],
+  "pybind11": [
+   "a1cc06b524ab3edca51f8ad3895f9c4fa20b8b19283173dff4ae781449dc9639",
+   "b8488090f8acffbcb6b5d6a85571a6827a0a2981ffb75e5a0b27b87c4a6b7dd0"
   ]
  },
  "requirements_lock_torch_ppu.txt": {
