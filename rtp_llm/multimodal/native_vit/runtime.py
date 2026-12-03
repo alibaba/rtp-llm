@@ -98,7 +98,7 @@ class RtpImagePreprocess:
     def get_result(self, work_item):
         job = work_item.future
         if not isinstance(job, NativePreprocessJob):
-            return self.fallback.get_result(work_item)
+            return self._get_fallback_result(work_item, "unsupported_input")
         try:
             prepared = job.pending.get(timeout=work_item.remaining_timeout_s())
         except self.extension.UnsupportedImage as exc:
@@ -114,13 +114,27 @@ class RtpImagePreprocess:
             # The stock decoder runs in the serving process for unsupported images.
             work_item.remaining_timeout_s()
             self.fallback.submit(work_item)
-            return self.fallback.get_result(work_item)
+            return self._get_fallback_result(work_item, "unsupported_decode")
         work_item.preprocess_result = (prepared.pixel_values, prepared.grid_thw)
         from rtp_llm.multimodal.mm_process_engine import _report_preprocess_timing
 
         _report_preprocess_timing(
             job.load_ms + prepared.execution_us / 1000, job.load_ms
         )
+        logging.info(
+            "ViT execution request_id=%s stage=preprocess backend=cpp",
+            work_item.request_id,
+        )
+
+    def _get_fallback_result(self, work_item, reason):
+        result = self.fallback.get_result(work_item)
+        if work_item.future is not None:
+            logging.info(
+                "ViT execution request_id=%s stage=preprocess backend=python reason=%s",
+                work_item.request_id,
+                reason,
+            )
+        return result
 
     def shutdown(self):
         self.pool.close()

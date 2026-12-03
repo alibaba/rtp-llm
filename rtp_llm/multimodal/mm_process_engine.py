@@ -590,8 +590,10 @@ class MMWorkItem:
         hash_key_cache: Optional[MMHashKeyCache] = None,
         defer_feature_hashes: bool = False,
         deadline: Optional[float] = None,
+        request_id: int = 0,
     ):
         self.deadline = deadline
+        self.request_id = request_id
         if not mm_inputs:
             raise ValueError("No mm_input for work item")
 
@@ -1625,6 +1627,7 @@ class MMProcessEngine:
                         defer_cache_complete=defer_cache_complete,
                         defer_feature_hashes=defer_feature_hashes,
                         deadline=deadline,
+                        request_id=request_id,
                     )
                     self._wait_for_preprocessing(work_items)
 
@@ -1679,6 +1682,7 @@ class MMProcessEngine:
         defer_cache_complete: bool = False,
         defer_feature_hashes: bool = False,
         deadline: Optional[float] = None,
+        request_id: int = 0,
     ) -> List[MMWorkItem]:
         """Create work items and submit preprocessing tasks."""
         # Request-level image-count cap BEFORE any preprocessing: a request whose
@@ -1713,6 +1717,7 @@ class MMProcessEngine:
                     defer_cache_complete=defer_cache_complete,
                     defer_feature_hashes=defer_feature_hashes,
                     deadline=deadline,
+                    request_id=request_id,
                 )
                 work_items.append(work_item)
                 remote_cache = self._remote_embedding_cache

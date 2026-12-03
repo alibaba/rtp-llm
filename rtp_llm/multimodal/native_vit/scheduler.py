@@ -140,6 +140,12 @@ class DirectForwardScheduler(MMScheduler):
                     items, list(zip(embeddings, positions, strict=True))
                 )
             for chunk in batch:
+                logging.info(
+                    "ViT execution request_id=%s stage=forward backend=aoti graph=%s images=%d",
+                    chunk.work_items[0].request_id,
+                    self._encoder.graph_path,
+                    chunk.n_images,
+                )
                 self._complete_chunk(chunk)
         except Exception as exc:
             source, message, oom = self._failure_details(exc)

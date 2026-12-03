@@ -13,6 +13,7 @@ class FixedGridImages:
         self.model = model
         torch.classes.load_library(config.vit_aoti_bridge)
         graph = Path(config.vit_aoti_model)
+        self.graph_path = graph
         manifest_path = graph.with_suffix(".inputs.json")
         self.workers = None
         device = torch.device(device)
@@ -158,6 +159,10 @@ class FixedGridImages:
                 )
                 with torch.profiler.record_function("vit.aoti.forward"):
                     embedded = [self.runner(patches)]
+                logging.info(
+                    "ViT execution stage=forward backend=aoti graph=%s mode=callback",
+                    self.graph_path,
+                )
             else:
                 embedded = self.model._encode_images(pixels, grids)
             outputs.extend(zip(embedded, self.model.get_position_ids(grids)))
