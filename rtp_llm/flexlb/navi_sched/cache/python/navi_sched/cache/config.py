@@ -6,8 +6,11 @@ import os
 
 
 def _settings(fields):
-    return {name: convert(os.environ.get("NAVI_SCHED_CACHE_" + variable, default))
-            for name, (variable, convert, default) in fields.items()}
+    values = {}
+    for name, (variable, convert, default) in fields.items():
+        value = os.environ.get("NAVI_SCHED_CACHE_" + variable, default)
+        values[name] = convert(value) if value is not None else None
+    return values
 
 
 @dataclass
@@ -15,7 +18,7 @@ class NaviSchedCacheClientConfig:
     vip_domain: str = ""
     jmenv_domain: str = ""
     service_key: str = ""
-    timeout_ms: int = 5000
+    timeout_ms: int | None = None
     block_bytes: int = 1024 * 1024
     replicas: int = 2
     max_fanout: int = 64
@@ -23,20 +26,39 @@ class NaviSchedCacheClientConfig:
     # Explicit test-only discovery; never an automatic fallback from VIPServer.
     diagnostic_nodes: list = field(default_factory=list)
     discovery_timeout_ms: int = 15000
+    write_timeout_ms: int | None = None
+
+    def __post_init__(self):
+        # Resolve both fields before vars/asdict serialization. The checkpoint
+        # adapter reconstructs this object from a mapping; an explicit resolved
+        # write value must survive that round trip instead of reverting to 5s.
+        legacy = self.timeout_ms
+        if self.write_timeout_ms is None:
+            self.write_timeout_ms = 25000 if legacy is None else min(legacy, 25000)
+        if legacy is None:
+            self.timeout_ms = 5000
 
     @classmethod
     def from_env(cls):
-        return cls(**_settings({
+        values = _settings({
             "discovery_timeout_ms": ("DISCOVERY_TIMEOUT_MS", int, 15000),
             "vip_domain": ("VIP_DOMAIN", str, ""),
             "jmenv_domain": ("JMENV_DOMAIN", str, ""),
             "service_key": ("SERVICE_KEY", str, ""),
-            "timeout_ms": ("TIMEOUT_MS", int, 5000),
+            "timeout_ms": ("TIMEOUT_MS", int, None),
+            "write_timeout_ms": ("WRITE_TIMEOUT_MS", int, None),
             "block_bytes": ("BLOCK_BYTES", int, 1048576),
             "replicas": ("REPLICAS", int, 2),
             "max_fanout": ("MAX_FANOUT", int, 64),
             "max_nodes_per_key": ("MAX_NODES_PER_KEY", int, 3),
-        }))
+        })
+        # Existing deployments explicitly choosing the legacy timeout retain
+        # that choice, ahead of the new environment default/setting. Writes
+        # stay below the server's 30s quota lease; reads/control retain the exact
+        # legacy value, including historical values above 25s.
+        if values["timeout_ms"] is not None:
+            values["write_timeout_ms"] = min(values["timeout_ms"], 25000)
+        return cls(**values)
 
     @property
     def server_biz(self):
@@ -51,6 +73,8 @@ class NaviSchedCacheClientConfig:
             raise ValueError("discovery_timeout_ms must fit a nonnegative millisecond interval")
         if self.timeout_ms <= 0 or self.replicas <= 0 or self.max_fanout <= 0:
             raise ValueError("timeout, replicas and max_fanout must be positive")
+        if not 0 < self.write_timeout_ms <= 25000:
+            raise ValueError("write_timeout_ms must be in (0, 25000] for the 30s quota lease")
         if self.max_nodes_per_key < 0 or (self.max_nodes_per_key and self.max_nodes_per_key < self.replicas):
             raise ValueError("max_nodes_per_key must be zero or at least replicas")
 

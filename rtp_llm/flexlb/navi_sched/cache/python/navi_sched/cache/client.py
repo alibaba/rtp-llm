@@ -619,7 +619,10 @@ class NaviSchedCacheClient:
                 count, offset, last_hash = count + 1, offset + len(payload), chunk.chain_hash
             next_position = _Position(position.generation, last_hash, count, offset)
             self._pending[key_hash] = (data, targets, requests, next_position)
-        deadline = time.monotonic() + self._config.timeout_ms / 1000
+        # One bounded data-write budget covers all quota reservations, overflow
+        # attempts and PUT batches. _call only passes the remaining time to Navi.
+        # Metadata/read/discovery continue using their existing timeouts.
+        deadline = time.monotonic() + self._config.write_timeout_ms / 1000
         replies = self._reserve_and_write(targets, requests, all_nodes, deadline)
         if any(reply is None or reply.status != 0 for reply in replies):
             raise ConnectionError("append incomplete; identical retry is safe, and recovery may find a prefix")

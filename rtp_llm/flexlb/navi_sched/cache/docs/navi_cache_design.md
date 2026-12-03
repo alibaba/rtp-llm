@@ -10,6 +10,8 @@ CPU 存储进程的 Whale cmd 填 `/opt/navi-cache/whale_start.sh`，args 为空
 
 H3 驱动和实际 GPU worker 可以使用不同镜像，插件必须进入执行 checkpoint 的 worker。`packaging/build_worker_image.py` 将已验证的 cp312 wheel 安装到固定摘要的原有 worker 原始 OCI 镜像中。构建时用重复的 `--python-site-packages` 明确每个 Python 3.12 运行环境的安装目录；当前 H3 基础使用 `/opt/omega/lib/python3.12/site-packages` 和 `/opt/sglang/lib/python3.12/site-packages`。不依赖 PYTHONPATH 暴露插件，因为 Omega 会将其覆盖为业务源码目录。保留原解释器、推理依赖、基础层、启动命令和其它环境配置。重复的 `--env NAME=VALUE` 接受非秘密 NAVI_SCHED_CACHE_* 部署配置及 SDK 公开选项 VIPCLIENT_SET_SERVERLIST_PATH（仅允许 serverlist 路径和可选 nofix=1）；VIP 订阅域、单写者约束和 KMon 开关由镜像配置，不进入 H3 业务源码。与 CPU 构建相同，拒绝已加速基础，添加插件后再转换完整产物。构建验证配置和层的保留，真实 worker 的原生导入及 checkpoint 读写仍需部署后验证，构建记录明确标为未验证。
 
+客户端新增独立 `NAVI_SCHED_CACHE_WRITE_TIMEOUT_MS`，默认及上限 25s；控制/读取默认 5s、订阅等待默认 15s。旧显式超时、25s 写上限与 quota lease 的兼容规则，以及 H3 SPI 配置映射和测试边界见 [Append 数据阶段预算](append_deadline.md)。
+
 KMonitor 使用已有原生机制；没有额外采集线程池或网络客户端。`NAVI_SCHED_CACHE_KMON_ENABLE=1` 开启，Whale 包装器默认开启；客户端部署需显式设置。`NAVI_SCHED_CACHE_KMON_SINK_ADDRESS` 默认为 HIPPO_SLAVE_IP，`NAVI_SCHED_CACHE_KMON_PORT` 默认 4141，`NAVI_SCHED_CACHE_KMON_TENANT` 默认 default，`NAVI_SCHED_CACHE_KMON_SERVICE` 默认 navi_sched。`NAVI_SCHED_CACHE_DEPLOYMENT_NAME` 可指定部署标签，默认读取 DEPLOYMENT_NAME 或 HIPPO_ROLE。标签仅包含角色、部署和机器信息，不包含 key 或租户请求内容。 缓存两端同时以 STATUS 上报公共 `navi_sched.role.alive`，接入现有 Hippo App 下拉框；空闲时通过 Navi 常驻指标图维持 QPS 序列。缓存面板共用顶部 App、Deployment、Host 和容器角色，全页只有一个 Host 选择器，业务实例地址与 ASI 容器地址都使用它筛选，支持单选、多选和 All。容量指标不带操作/状态标签，操作/状态筛选仅作用于操作类面板。Whale 原生进程没有 Hippo 环境变量时，部署配置注入实际 Carbon App 和角色；容器地址、物理机地址分别使用 KMonitor 原生的主机地址发现与 `/etc/hostinfo` 获取，禁止将物理机当成容器地址。调度执行桶和预测残差桶不属于缓存语义，不伪造该类标签。`packaging/extend_dashboard.py` 同时标准化原有和缓存面板的筛选与图例，保留具体单选、多选，迁移旧的通配选择为 All。
 
 缓存指标前缀为 `navi_sched.cache.`，图例只引用实际参与分组的标签，不包含 key。
