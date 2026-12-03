@@ -140,7 +140,10 @@ class Qwen4SM120ScenariosTest(unittest.TestCase):
         )
         cls.addClassCleanup(cls.server.stop_server)
         if not cls.server.start_server(
-            model_path=cls.model_path, model_type="qwen4_exp", timeout=900
+            model_path=cls.model_path,
+            model_type="qwen4_exp",
+            # A cold Triton build during graph capture can outlast 900 seconds.
+            timeout=1600 if cls.graph_enabled else 900,
         ):
             cls.dump_startup_failure()
             raise RuntimeError("Qwen4 server did not become healthy")
