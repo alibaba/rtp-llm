@@ -820,20 +820,22 @@ class MMEmbeddingCacheEntry:
         if self.error is not None:
             raise self.error
 
+    def _prepare_storage(self, result, *, map_devices=False):
+        devices = (
+            _map_tensors(result, lambda tensor: tensor.device) if map_devices else None
+        )
+        return devices, _record_cuda_events(result, self.producer_streams)
+
     def complete(
         self,
         result: Any,
         *,
         before_publish: Optional[Callable[[], None]] = None,
         defer: bool = False,
-        signal_on_worker: bool = False,
         prepared_storage: Optional[Tuple[Any, List[Any]]] = None,
     ) -> bool:
         if prepared_storage is None and self._on_complete is not None:
-            prepared_storage = (
-                None,
-                _record_cuda_events(result, self.producer_streams),
-            )
+            prepared_storage = self._prepare_storage(result)
         with self._state_lock:
             if self._terminal:
                 return False
@@ -849,7 +851,7 @@ class MMEmbeddingCacheEntry:
         if defer:
             # Publication is best effort. Even if insertion fails or drops,
             # every acquired waiter must receive the original computed result.
-            if not signal_on_worker or on_complete is None:
+            if on_complete is None:
                 self._signal_event("_event")
             try:
                 if on_complete is not None:
@@ -1466,7 +1468,6 @@ class MMEmbeddingCache:
         publish_queue_size: int = 1024,
         lifetime_metrics: Optional[_CacheLifetimeMetrics] = None,
         on_gpu_evict: Optional[Callable[[str, MMEmbeddingCacheEntry], None]] = None,
-        async_eviction: Optional[bool] = None,
         staging_shards: int = 1,
     ):
         self._on_cpu_evict = on_cpu_evict
@@ -1488,24 +1489,14 @@ class MMEmbeddingCache:
         )
         self._gpu_pool = _TensorMemoryPool(gpu_max_bytes, gpu_device)
         self._cpu_pool = _TensorMemoryPool(cpu_max_bytes, torch.device("cpu"))
-        self._fast_publish = os.environ.get("V41_MM_CACHE_FAST_PUBLISH", "0") == "1"
-        self._async_complete = os.environ.get("V41_MM_CACHE_ASYNC_COMPLETE", "0") == "1"
-        if async_eviction is None:
-            async_eviction = os.environ.get("V41_MM_CACHE_ASYNC_EVICTION", "0") == "1"
         self._d2h_engine: Optional[_AsyncD2HEngine] = None
-        if (
-            async_eviction
-            and gpu_max_bytes > 0
-            and cpu_max_bytes > 0
-            and torch.cuda.is_available()
-        ):
+        if gpu_max_bytes > 0 and cpu_max_bytes >= 2 and torch.cuda.is_available():
             try:
-                staging_bytes = (
-                    int(os.environ.get("V41_MM_CACHE_ASYNC_STAGING_MB", "256")) << 20
-                ) // staging_shards
-                if staging_bytes >= 2 and cpu_max_bytes >= 2:
+                # Share the 256 MiB staging budget across this cache's shards.
+                staging_bytes = min(cpu_max_bytes, (256 << 20) // staging_shards)
+                if staging_bytes >= 2:
                     self._d2h_engine = _AsyncD2HEngine(
-                        self._gpu_pool.device, min(cpu_max_bytes, staging_bytes)
+                        self._gpu_pool.device, staging_bytes
                     )
             except Exception:
                 logging.warning(
@@ -2137,7 +2128,7 @@ class MMEmbeddingCache:
                 cache_key, entry, result, entry._pending_before_publish
             )
             return
-        if self._async_complete and self._publication_closing:
+        if self._publication_closing:
             entry._signal_event("_event")
         self._on_complete_sync(cache_key, entry, result)
 
@@ -2184,8 +2175,7 @@ class MMEmbeddingCache:
                 break
             cache_key, entry, result, before_publish = item
             try:
-                if self._async_complete:
-                    entry._signal_event("_event")
+                entry._signal_event("_event")
                 self._on_complete_sync(cache_key, entry, result)
                 if before_publish is not None:
                     before_publish()
@@ -2391,16 +2381,11 @@ class MMEmbeddingCache:
         before_publish: Optional[Callable[[], None]] = None,
     ) -> bool:
         deferred = self._publish_queue is not None
-        devices = None
-        if not (deferred and (self._fast_publish or self._async_complete)):
-            devices = _map_tensors(result, lambda tensor: tensor.device)
-        events = _record_cuda_events(result, entry.producer_streams)
         return entry.complete(
             result,
             before_publish=before_publish,
             defer=deferred,
-            signal_on_worker=self._async_complete,
-            prepared_storage=(devices, events),
+            prepared_storage=entry._prepare_storage(result, map_devices=not deferred),
         )
 
     def fail(
@@ -2643,7 +2628,6 @@ class ShardedMMEmbeddingCache:
         on_gpu_evict: Optional[Callable[[str, MMEmbeddingCacheEntry], None]] = None,
         eviction_snapshot_max_bytes: Optional[int] = None,
         native_eviction_writer=None,
-        async_eviction: Optional[bool] = None,
     ):
         if shards < 1:
             raise ValueError("embedding cache shards must be positive")
@@ -2674,7 +2658,7 @@ class ShardedMMEmbeddingCache:
                     eviction_policy = {}
         self.uses_native_index = cache_class is not MMEmbeddingCache
         if cache_class is MMEmbeddingCache:
-            eviction_policy.update(async_eviction=async_eviction, staging_shards=shards)
+            eviction_policy["staging_shards"] = shards
         self._shards = [
             cache_class(
                 gpu_bytes,

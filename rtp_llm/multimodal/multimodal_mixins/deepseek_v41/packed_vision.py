@@ -21,9 +21,8 @@ from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_vision import (
     _vision_cos_sin,
 )
 
-# The unchanged V4.1 rotary Triton kernel launches eight rows per grid.y
-# block. CUDA's grid.y limit is 65535; packed rows can exceed it even when
-# each original image is valid. Keep the original kernel and its arithmetic.
+# Bound temporary Q/K tensors on the generic rotary path for very large batches.
+# The optimized CUDA writer chunks its own launches into one output allocation.
 _MAX_ROPE_ROWS_PER_LAUNCH = 65535 * 8
 
 
@@ -211,10 +210,7 @@ def forward_packed_vit(
     )
     if backend == "fa4" and cu_seqlens is None:
         cu_seqlens = prepare_fa4_cu_seqlens(grids, patches[0].device)
-    min_tokens = getattr(vision, "fa4_dyn_cross_min_tokens", 0)
-    tune_dyn_cross = min_tokens == 0 or (
-        min_tokens is not None and sum(lengths) >= min_tokens
-    )
+    tune_dyn_cross = getattr(vision, "tune_dyn_cross", True)
     use_bhsd = (
         backend == "sdpa"
         and rope_bhsd

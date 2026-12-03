@@ -5,23 +5,12 @@ supported launch fails. FA4 is the model default and requires its Python package
 to be importable. The attention selector can explicitly choose SDPA instead.
 """
 
-import os
 from contextvars import ContextVar
 from functools import lru_cache
 
 import torch
 
 _tune_vision_attention = ContextVar("tune_vision_attention", default=False)
-
-
-def fa4_dyn_cross_min_tokens(gpu_shared):
-    """Read before warmup so eager and captured kernels use the same policy."""
-    if gpu_shared or os.environ.get("V41_VISION_FA4_DYN_CROSS") == "0":
-        return None
-    try:
-        return max(0, int(os.environ.get("V41_VISION_FA4_DYN_CROSS_MIN_TOKENS", "0")))
-    except ValueError:
-        return 0
 
 
 def _supported(q, k, v):
@@ -165,7 +154,7 @@ def apply_vision_fa4_varlen(q, k, v, cu_seqlens, max_seqlen, *, tune_dyn_cross=T
 
 
 @torch.inference_mode()
-def warmup_vision_fa4_varlen(device, *, dyn_cross_min_tokens=0):
+def warmup_vision_fa4_varlen(device, *, tune_dyn_cross=True):
     """Compile the short/long sequence variants using native producer strides."""
     with torch.cuda.device(device):
         for length in (8, 512):
@@ -174,11 +163,6 @@ def warmup_vision_fa4_varlen(device, *, dyn_cross_min_tokens=0):
             qkv = torch.zeros(rows, 3072, device=device, dtype=torch.bfloat16)
             v = qkv[:, 2048:].view(rows, 16, 64)
             cu = torch.tensor([0, length, rows], device=device, dtype=torch.int32)
-            # A positive floor allows both dispatch modes for either specialization.
-            modes = (
-                (False, True) if dyn_cross_min_tokens else (dyn_cross_min_tokens == 0,)
+            apply_vision_fa4_varlen(
+                qk[:, :16], qk[:, 16:], v, cu, length, tune_dyn_cross=tune_dyn_cross
             )
-            for tune in modes:
-                apply_vision_fa4_varlen(
-                    qk[:, :16], qk[:, 16:], v, cu, length, tune_dyn_cross=tune
-                )

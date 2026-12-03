@@ -20,7 +20,6 @@ from torch import nn
 
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.metrics import AccMetrics, GaugeMetrics
-from rtp_llm.models_py.modules.dsv41.vision_attention import fa4_dyn_cross_min_tokens
 from rtp_llm.models_py.modules.dsv41.vision_preprocess_tables import (
     ResizeTables,
     is_supported_shape,
@@ -230,17 +229,15 @@ class V41VisionAttention(Attention):
         return super()._attention(q, k, v)
 
     def _apply_packed_rotary(self, q, k, cos, sin):
-        from .packed_rotary import apply_packed_vision_qk_rope
+        from rtp_llm.models_py.modules.dsv41._vision_rope_triton import (
+            apply_vision_qk_rope,
+        )
 
-        return apply_packed_vision_qk_rope(q, k, cos, sin)
+        return apply_vision_qk_rope(q, k, cos, sin)
 
     def _apply_rotary(self, q, k, cos, sin):
         if q.is_cuda and not torch.is_grad_enabled():
-            from rtp_llm.models_py.modules.dsv41._vision_rope_triton import (
-                apply_vision_qk_rope,
-            )
-
-            result = apply_vision_qk_rope(q, k, cos, sin)
+            result = self._apply_packed_rotary(q, k, cos, sin)
             if result is not None:
                 return result
         return super()._apply_rotary(q, k, cos, sin)
@@ -317,7 +314,7 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
             max_bytes=graph_max_bytes,
         )
         self.vision = ViT(config.vision_parameters(), attention_cls=V41VisionAttention)
-        self.vision.fa4_dyn_cross_min_tokens = fa4_dyn_cross_min_tokens(gpu_shared)
+        self.vision.tune_dyn_cross = not gpu_shared
         self.aligner = Aligner(config.vision_parameters())
         hidden_size = config.text["hidden_size"]
         self.image_start = nn.Parameter(torch.empty(hidden_size))
@@ -490,7 +487,7 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
 
                 warmup_vision_fa4_varlen(
                     self._device,
-                    dyn_cross_min_tokens=self.vision.fa4_dyn_cross_min_tokens,
+                    tune_dyn_cross=self.vision.tune_dyn_cross,
                 )
             torch.cuda.current_stream().synchronize()
 

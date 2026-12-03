@@ -161,9 +161,7 @@ class RdmaOutputBackendTest(TestCase):
         exporter = MagicMock(spec=["export_embedding", "export_embeddings"])
         exporter.export_embeddings.return_value = [_serialized_desc("one")]
         inputs = [_rows(1), _rows(2)]
-        with patch.dict(
-            "os.environ", {"VIT_RDMA_EXPORT_NO_CONCAT": "1"}
-        ), _tensors_look_cuda():
+        with _tensors_look_cuda():
             RdmaOutputBackend(exporter).transfer(
                 _rdma_request(), MMEmbeddingRes(inputs)
             )

@@ -1,11 +1,9 @@
-"""Optional pinned staging for asynchronous CPU RGB uploads.
+"""Bounded pinned staging for asynchronous CPU RGB uploads.
 
-V41_VISION_PINNED_H2D=1 enables up to eight slots per device. Each slot's
-completion event fences its next host write. Concurrent callers that find
-all slots held fall back to the normal tensor transfer.
+Each slot's completion event fences its next host write. Concurrent callers
+that find all slots held fall back to the normal tensor transfer.
 """
 
-import os
 import threading
 
 import torch
@@ -16,8 +14,14 @@ _MAX_SLOTS = 8
 _MIN_CAP = 32 * 1024 * 1024
 
 
-def pinned_h2d_enabled():
-    return os.environ.get("V41_VISION_PINNED_H2D", "0") == "1"
+def _new_slot(nbytes):
+    cap = max(nbytes, _MIN_CAP)
+    try:
+        buffer = torch.empty(cap, dtype=torch.uint8, pin_memory=True)
+    except (RuntimeError, MemoryError):
+        # A host with a small locked-memory budget can still use pageable H2D.
+        return None
+    return {"buf": buffer, "cap": cap, "ev": None, "busy": True}
 
 
 def _free_slot(slots, nbytes):
@@ -31,14 +35,9 @@ def _free_slot(slots, nbytes):
             slot["busy"] = True
             return slot
     if len(slots) < _MAX_SLOTS:
-        cap = max(nbytes, _MIN_CAP)
-        slot = {
-            "buf": torch.empty(cap, dtype=torch.uint8, pin_memory=True),
-            "cap": cap,
-            "ev": None,
-            "busy": True,
-        }
-        slots.append(slot)
+        slot = _new_slot(nbytes)
+        if slot is not None:
+            slots.append(slot)
         return slot
     # Pool exhausted: reclaim the oldest idle slot (its DMA is waited out,
     # never overwritten while pending).
@@ -48,13 +47,11 @@ def _free_slot(slots, nbytes):
             if slot["ev"] is not None:
                 slot["ev"].synchronize()
             if slot["cap"] < nbytes:
-                cap = max(nbytes, _MIN_CAP)
-                slot = {
-                    "buf": torch.empty(cap, dtype=torch.uint8, pin_memory=True),
-                    "cap": cap,
-                    "ev": None,
-                    "busy": True,
-                }
+                replacement = _new_slot(nbytes)
+                if replacement is None:
+                    slots.append(slot)
+                    return None
+                slot = replacement
             else:
                 slot["busy"] = True
             slots.append(slot)
@@ -69,8 +66,7 @@ def pinned_rgb_to_device(rgb, device):
     match the contiguous-uint8-CPU contract (never silently changes bytes).
     """
     if not (
-        pinned_h2d_enabled()
-        and isinstance(rgb, torch.Tensor)
+        isinstance(rgb, torch.Tensor)
         and rgb.device.type == "cpu"
         and rgb.dtype == torch.uint8
         and rgb.is_contiguous()

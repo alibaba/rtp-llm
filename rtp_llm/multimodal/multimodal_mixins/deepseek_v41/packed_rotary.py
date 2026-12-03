@@ -26,45 +26,15 @@
 # POSSIBILITY OF SUCH DAMAGE.
 """Packed V4.1 rotary, preserving the existing FP32 multiply/add rounding.
 
-The BHSD writer below changes only the output address calculation of
-``_vision_rope_triton._vision_qk_rotary_kernel`` (itself derived from
-Dao-AILab/flash-attention a9a3170fc98cbd22a4cc870937b390f3d483f1eb,
-flash_attn/ops/triton/rotary.py). No attention backend or arithmetic changes.
+The BHSD writer uses the rotary arithmetic from Dao-AILab/flash-attention
+a9a3170fc98cbd22a4cc870937b390f3d483f1eb, flash_attn/ops/triton/rotary.py.
 """
 
 import torch
 import triton
 import triton.language as tl
 
-from rtp_llm.models_py.modules.dsv41._vision_rope_triton import (
-    _enabled_or_supported,
-    _vision_qk_rotary_kernel,
-)
-
-
-def apply_packed_vision_qk_rope(q, k, cos, sin):
-    """Return shared-buffer Q/K for the original specialization, or None."""
-    if not _enabled_or_supported(q, k, cos, sin):
-        return None
-    rows = q.shape[0]
-    qk = q.as_strided((rows, 32, 64), (3072, 64, 1))
-    output = torch.empty((rows, 32, 64), dtype=q.dtype, device=q.device)
-    # Eight rows per grid.y block: preserve both the CUDA grid.y limit and
-    # the original kernel's 32-bit row offsets. Sliced pointers make every
-    # launch use local row indices while retaining absolute rotary positions.
-    limit = 65535 * 8
-    for start in range(0, rows, limit):
-        stop = min(start + limit, rows)
-        _vision_qk_rotary_kernel[(16, triton.cdiv(stop - start, 8))](
-            qk[start:stop],
-            cos[start:stop],
-            sin[start:stop],
-            output[start:stop],
-            stop - start,
-            3072,
-            enable_fp_fusion=False,
-        )
-    return output[:, :16], output[:, 16:]
+from rtp_llm.models_py.modules.dsv41._vision_rope_triton import _enabled_or_supported
 
 
 @triton.jit

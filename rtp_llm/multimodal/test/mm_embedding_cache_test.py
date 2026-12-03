@@ -733,11 +733,13 @@ class EmbeddingCapacityTest(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_active_tensor_survives_demotion_eviction_and_same_key_replacement(self):
         cache = MMEmbeddingCache(gpu_max_bytes=128, cpu_max_bytes=128)
+        self.addCleanup(cache.close)
         _, entry = cache.try_acquire("image")
         expected = torch.arange(32, dtype=torch.float32, device="cuda").reshape(4, 8)
         entry.complete((expected, None))
         held = entry.wait()[0]
         cache.resize(0, 128)
+        cache.flush()
         self.assertEqual(entry.result[0].device.type, "cpu")
         cache.resize(0, 0)
         cache.resize(128, 128)
@@ -893,14 +895,21 @@ class EmbeddingCapacityTest(unittest.TestCase):
     torch.cuda.is_available(), "requires CUDA for actual tier transfers"
 )
 class EmbeddingGpuCpuTest(unittest.TestCase):
+
+    def make_cache(self, *args, **kwargs):
+        cache = MMEmbeddingCache(*args, **kwargs)
+        self.addCleanup(cache.close)
+        return cache
+
     def test_gpu_reads_release_outputs_without_cyclic_gc(self):
         for gpu_bytes, evict_gpu in ((65536, False), (0, False), (65536, True)):
             with self.subTest(gpu_bytes=gpu_bytes, evict_gpu=evict_gpu):
-                cache = MMEmbeddingCache(gpu_bytes, 131072)
+                cache = self.make_cache(gpu_bytes, 131072)
                 _, entry = cache.try_acquire("image")
                 entry.complete(torch.full((16384,), 7.0, device="cuda"))
                 if evict_gpu:
                     self.add(cache, 2, count=16384)
+                cache.flush()
                 before = torch.cuda.memory_allocated()
                 _assert_read_copies_are_released(self, entry, "cuda")
                 self.assertLessEqual(torch.cuda.memory_allocated(), before)
@@ -912,12 +921,13 @@ class EmbeddingGpuCpuTest(unittest.TestCase):
         return entry
 
     def test_gpu_spill_cpu_promotion_and_cpu_lru_eviction(self):
-        cache = MMEmbeddingCache(gpu_max_bytes=32, cpu_max_bytes=64)
+        cache = self.make_cache(gpu_max_bytes=32, cpu_max_bytes=64)
         hashes = MMHashKeyCache(max_bytes=8192)
         a = self.add(cache, 1)
         hashes.put("1", [torch.tensor([91])], a.generation)
         b = self.add(cache, 2)
         c = self.add(cache, 3)
+        cache.flush()
         self.assertEqual(a.result.device.type, "cpu")
         self.assertEqual(c.result.device.type, "cuda")
         before = cache.stats()
@@ -927,6 +937,7 @@ class EmbeddingGpuCpuTest(unittest.TestCase):
         restored = a.wait()
         self.assertEqual(restored.device, torch.device("cuda:0"))
         self.assertEqual(restored.tolist(), [1.0] * 8)
+        cache.flush()
         self.assertEqual(c.result.device.type, "cpu")
         self.assertEqual(cache.stats()["promotion"], 1)
         self.assertEqual(hashes.get("1", a.generation)[0].tolist(), [91])
@@ -940,7 +951,7 @@ class EmbeddingGpuCpuTest(unittest.TestCase):
         self.assertIsNone(cache.peek("2"))
 
     def test_mixed_devices_nested_outputs_views_and_dtypes_round_trip(self):
-        cache = MMEmbeddingCache(gpu_max_bytes=512, cpu_max_bytes=2048)
+        cache = self.make_cache(gpu_max_bytes=512, cpu_max_bytes=2048)
         batch = torch.arange(128, device="cuda", dtype=torch.bfloat16)
         embedding = batch[8:16].view(2, 4)
         position = torch.arange(4, dtype=torch.int64)
@@ -950,6 +961,7 @@ class EmbeddingGpuCpuTest(unittest.TestCase):
         entry.complete(result)
         generation = entry.generation
         self.add(cache, 2, count=128)
+        cache.flush()
         self.assertEqual(entry.result[0][0].device.type, "cpu")
         self.assertIs(entry.result[0][0], entry.result[0][1])
         self.assertIsNot(entry.result[1], position)
@@ -972,8 +984,9 @@ class EmbeddingGpuCpuTest(unittest.TestCase):
 
     def test_disable_either_tier_and_oversized_results(self):
         for gpu_bytes in (0, 16):
-            cache = MMEmbeddingCache(gpu_max_bytes=gpu_bytes, cpu_max_bytes=64)
+            cache = self.make_cache(gpu_max_bytes=gpu_bytes, cpu_max_bytes=64)
             entry = self.add(cache, 1)
+            cache.flush()
             self.assertEqual(entry.tier, "cpu")
             self.assertEqual(entry.wait().device.type, "cuda")
             self.assertEqual(entry.tier, "cpu")
@@ -982,7 +995,7 @@ class EmbeddingGpuCpuTest(unittest.TestCase):
             self.assertIsNone(cache.peek("2"))
             self.assertIs(cache.peek("1"), entry)
             self.assertEqual(huge.wait().tolist(), [2.0] * 100)
-        cache = MMEmbeddingCache(gpu_max_bytes=32, cpu_max_bytes=0)
+        cache = self.make_cache(gpu_max_bytes=32, cpu_max_bytes=0)
         first = self.add(cache, 1)
         self.add(cache, 2)
         self.assertIsNone(cache.peek("1"))
@@ -990,9 +1003,10 @@ class EmbeddingGpuCpuTest(unittest.TestCase):
         self.assertEqual(first.wait().device.type, "cuda")
 
     def test_concurrent_cpu_hits_promote_once_and_return_independent_values(self):
-        cache = MMEmbeddingCache(gpu_max_bytes=32, cpu_max_bytes=64)
+        cache = self.make_cache(gpu_max_bytes=32, cpu_max_bytes=64)
         entry = self.add(cache, 1)
         self.add(cache, 2)
+        cache.flush()
         barrier = threading.Barrier(8)
 
         def read(_):
@@ -1009,7 +1023,7 @@ class EmbeddingGpuCpuTest(unittest.TestCase):
         self.assertEqual(results[0].tolist(), [1.0] * 8)
 
     def test_concurrent_insert_hit_evict_and_clear_preserve_each_value(self):
-        cache = MMEmbeddingCache(gpu_max_bytes=128, cpu_max_bytes=256)
+        cache = self.make_cache(gpu_max_bytes=128, cpu_max_bytes=256)
 
         def request(i):
             key = str(i % 13)
@@ -1031,9 +1045,10 @@ class EmbeddingGpuCpuTest(unittest.TestCase):
         self.assertEqual(cache.stats()["resident_bytes"], 0)
 
     def test_promotion_failure_keeps_cpu_generation_for_retry(self):
-        cache = MMEmbeddingCache(gpu_max_bytes=32, cpu_max_bytes=64)
+        cache = self.make_cache(gpu_max_bytes=32, cpu_max_bytes=64)
         entry = self.add(cache, 1)
         self.add(cache, 2)
+        cache.flush()
         generation = entry.generation
         with patch(
             "rtp_llm.multimodal.mm_embedding_cache._copy_pooled_result_to_devices",
@@ -1050,21 +1065,17 @@ class EmbeddingGpuCpuTest(unittest.TestCase):
     def test_spill_failure_does_not_fail_completed_computation(self):
         from rtp_llm.multimodal.mm_embedding_cache import _pool_result
 
-        cache = MMEmbeddingCache(gpu_max_bytes=32, cpu_max_bytes=64)
+        cache = self.make_cache(gpu_max_bytes=32, cpu_max_bytes=64)
         a = self.add(cache, 1)
 
-        calls = 0
-
-        def fail_first(result, devices, gpu_pool, cpu_pool):
-            nonlocal calls
-            calls += 1
-            if calls == 1:
+        def fail_spill(result, devices, gpu_pool, cpu_pool, **kwargs):
+            if devices.type == "cpu":
                 raise MemoryError("test host allocation")
-            return _pool_result(result, devices, gpu_pool, cpu_pool)
+            return _pool_result(result, devices, gpu_pool, cpu_pool, **kwargs)
 
         with patch(
             "rtp_llm.multimodal.mm_embedding_cache._pool_result",
-            side_effect=fail_first,
+            side_effect=fail_spill,
         ):
             b = self.add(cache, 2)
         self.assertIsNone(cache.peek("1"))
@@ -1076,16 +1087,16 @@ class EmbeddingGpuCpuTest(unittest.TestCase):
     def test_metadata_and_hot_reads_do_not_wait_for_an_unrelated_spill(self):
         from rtp_llm.multimodal.mm_embedding_cache import _pool_result
 
-        cache = MMEmbeddingCache(gpu_max_bytes=64, cpu_max_bytes=64)
+        cache = self.make_cache(gpu_max_bytes=64, cpu_max_bytes=64)
         a = self.add(cache, 1)
         b = self.add(cache, 2)
         entered, release = threading.Event(), threading.Event()
 
-        def copy(result, devices, gpu_pool, cpu_pool):
+        def copy(result, devices, gpu_pool, cpu_pool, **kwargs):
             entered.set()
             if not release.wait(timeout=5):
                 raise TimeoutError("test did not release spill")
-            return _pool_result(result, devices, gpu_pool, cpu_pool)
+            return _pool_result(result, devices, gpu_pool, cpu_pool, **kwargs)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             with patch("rtp_llm.multimodal.mm_embedding_cache._pool_result", copy):
@@ -1104,14 +1115,16 @@ class EmbeddingGpuCpuTest(unittest.TestCase):
                 finally:
                     release.set()
                 inserting.result(timeout=5)
+        cache.flush()
         self.assertEqual(a.tier, "cpu")
         self.assertEqual(b.tier, "gpu")
 
     def test_resize_spills_and_old_waiter_cannot_replace_new_generation(self):
-        cache = MMEmbeddingCache(gpu_max_bytes=64, cpu_max_bytes=64)
+        cache = self.make_cache(gpu_max_bytes=64, cpu_max_bytes=64)
         a = self.add(cache, 1)
         b = self.add(cache, 2)
         cache.resize(0, 64)
+        cache.flush()
         self.assertEqual(a.tier, "cpu")
         self.assertEqual(b.tier, "cpu")
         cache.resize(0, 32)
@@ -1127,7 +1140,7 @@ class EmbeddingGpuCpuTest(unittest.TestCase):
         self.assertEqual(b.wait().tolist(), [2.0] * 8)
 
     def test_wait_timeout_includes_transfer_queue(self):
-        cache = MMEmbeddingCache(gpu_max_bytes=32, cpu_max_bytes=64)
+        cache = self.make_cache(gpu_max_bytes=32, cpu_max_bytes=64)
         entry = self.add(cache, 1)
         self.add(cache, 2)
         with cache._transfer_lock:
@@ -1136,7 +1149,7 @@ class EmbeddingGpuCpuTest(unittest.TestCase):
         self.assertEqual(entry.wait().tolist(), [1.0] * 8)
 
     def test_cpu_metadata_on_gpu_entries_counts_against_cpu_budget(self):
-        cache = MMEmbeddingCache(gpu_max_bytes=64, cpu_max_bytes=8)
+        cache = self.make_cache(gpu_max_bytes=64, cpu_max_bytes=8)
         for key in ("1", "2"):
             _, entry = cache.try_acquire(key)
             entry.complete((torch.ones(4, device="cuda"), torch.ones(2)))
@@ -1147,7 +1160,7 @@ class EmbeddingGpuCpuTest(unittest.TestCase):
     def test_non_default_producer_stream_and_storage_release(self):
         import weakref
 
-        cache = MMEmbeddingCache(gpu_max_bytes=4096, cpu_max_bytes=8192)
+        cache = self.make_cache(gpu_max_bytes=4096, cpu_max_bytes=8192)
         stream = torch.cuda.Stream()
         with torch.cuda.stream(stream):
             value = torch.arange(1024, device="cuda", dtype=torch.float32) * 3
@@ -1156,6 +1169,7 @@ class EmbeddingGpuCpuTest(unittest.TestCase):
             entry.complete(value)
         del value
         self.add(cache, 2, count=1024)
+        cache.flush()
         self.assertIsNone(ref())
         with torch.cuda.stream(torch.cuda.Stream()):
             actual = entry.wait()
@@ -1862,7 +1876,9 @@ class ShardedEmbeddingCacheTest(unittest.TestCase):
             ):
                 with self.subTest(hosts=hosts):
                     env["MM_EMB_NATIVE_LOCAL_CACHE_HOSTS"] = hosts
-                    self.assertEqual(cache_module._native_local_cache_enabled(), expected)
+                    self.assertEqual(
+                        cache_module._native_local_cache_enabled(), expected
+                    )
             env["MM_EMB_NATIVE_LOCAL_CACHE"] = "0"
             self.assertFalse(cache_module._native_local_cache_enabled())
 
@@ -1988,8 +2004,10 @@ for operation in operations:
             source = torch.full((64,), 3.25, dtype=torch.bfloat16, device="cuda")
             entry.producer_streams = _current_cuda_streams(source)
         self.assertNotEqual(torch.cuda.current_stream(), producer)
-        with patch.object(
-            cache, "_record_native_ready", wraps=cache._record_native_ready
+        from librtp_compute_ops import record_emb_local_ready
+
+        with patch(
+            "librtp_compute_ops.record_emb_local_ready", wraps=record_emb_local_ready
         ) as record:
             self.assertTrue(cache.complete("key", entry, source))
             record.assert_called_once_with(
@@ -2054,11 +2072,19 @@ for operation in operations:
             def before_publish():
                 source.numel()
 
-            self.assertTrue(cache.complete(
-                "key", producer, (source, {"alias": source}),
-                before_publish=before_publish,
-            ))
-            return weakref.ref(producer), weakref.ref(source), weakref.ref(before_publish)
+            self.assertTrue(
+                cache.complete(
+                    "key",
+                    producer,
+                    (source, {"alias": source}),
+                    before_publish=before_publish,
+                )
+            )
+            return (
+                weakref.ref(producer),
+                weakref.ref(source),
+                weakref.ref(before_publish),
+            )
 
         owners = put()
         cache.flush()
@@ -2075,7 +2101,6 @@ for operation in operations:
         self.assertTrue(torch.equal(result[0], torch.arange(64, dtype=torch.bfloat16)))
         del reader
         self.assertEqual(cache.stats()["cpu_pool_pending_bytes"], 0)
-
 
     def test_budget_split_is_exact(self):
         from rtp_llm.multimodal.mm_embedding_cache import (
@@ -2101,7 +2126,9 @@ class NativeEvictionNotificationTest(unittest.TestCase):
         self.addCleanup(cache.close)
         return cache
 
-    def publish(self, cache, key, value, remote_key=None, origin="encoder", verdict=None):
+    def publish(
+        self, cache, key, value, remote_key=None, origin="encoder", verdict=None
+    ):
         state, entry = cache.try_acquire(key)
         self.assertEqual(state, "miss")
         if remote_key is not None:
@@ -2139,7 +2166,9 @@ class NativeEvictionNotificationTest(unittest.TestCase):
 
         self.assertEqual(len(callbacks), 1)
         key, evicted = callbacks[0]
-        self.assertEqual((key, evicted.generation, evicted.tier), ("a", generation, "cpu"))
+        self.assertEqual(
+            (key, evicted.generation, evicted.tier), ("a", generation, "cpu")
+        )
         self.assertEqual(evicted.remote_cache_context["key"], "fresh")
         self.assertEqual(evicted.remote_embedding_origin, "encoder")
         self.assertEqual(evicted.greennet_snapshot(), (approval, True))
@@ -2153,7 +2182,9 @@ class NativeEvictionNotificationTest(unittest.TestCase):
             seen.append((key, entry))
             raise ValueError("optional remote unavailable")
 
-        cache = self.cache(0, 128, on_cpu_evict=callback, eviction_snapshot_max_bytes=64)
+        cache = self.cache(
+            0, 128, on_cpu_evict=callback, eviction_snapshot_max_bytes=64
+        )
         small = torch.full((32,), 1, dtype=torch.bfloat16)
         self.publish(cache, "a", small, "a")
         self.publish(cache, "b", small, "b")
@@ -2244,10 +2275,7 @@ class AsyncPublicationTest(unittest.TestCase):
 
 class CachePublicationModesTest(unittest.TestCase):
     def test_async_complete_wakes_dropped_waiters_and_claims_once(self):
-        with patch.dict("os.environ", {"V41_MM_CACHE_ASYNC_COMPLETE": "1"}):
-            cache = MMEmbeddingCache(
-                0, 128, async_publication=True, publish_queue_size=2
-            )
+        cache = MMEmbeddingCache(0, 128, async_publication=True, publish_queue_size=2)
         entered, release = threading.Event(), threading.Event()
         self.addCleanup(cache.close)
         self.addCleanup(release.set)
@@ -2291,8 +2319,7 @@ class CachePublicationModesTest(unittest.TestCase):
             self.assertEqual(callbacks, ["queued"])
 
     def test_fast_publish_uses_event_recorded_on_producer(self):
-        with patch.dict("os.environ", {"V41_MM_CACHE_FAST_PUBLISH": "1"}):
-            cache = MMEmbeddingCache(0, 64, async_publication=True)
+        cache = MMEmbeddingCache(0, 64, async_publication=True)
         self.addCleanup(cache.close)
         _, entry = cache.try_acquire("k")
         value = torch.ones(1)
@@ -2363,7 +2390,7 @@ class AsyncDemotionTest(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA for actual D2H")
     def test_removal_during_async_copy_preserves_old_and_new_generations(self):
-        cache = MMEmbeddingCache(16, 64, async_eviction=True)
+        cache = MMEmbeddingCache(16, 64)
         self.addCleanup(cache.close)
         engine = cache._d2h_engine
         self.assertIsNotNone(engine)

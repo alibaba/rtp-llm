@@ -25,11 +25,7 @@ class RdmaOutputBackend(MMTransportBackend):
 
     def __init__(self, exporter: "MMRdmaExporter"):
         self._exporter = exporter
-        self._export_many = (
-            getattr(exporter, "export_embeddings", None)
-            if os.environ.get("VIT_RDMA_EXPORT_NO_CONCAT", "1") != "0"
-            else None
-        )
+        self._export_many = getattr(exporter, "export_embeddings", None)
 
     @classmethod
     def create(cls, rdma_config, local_device_id: int = 0) -> "RdmaOutputBackend":

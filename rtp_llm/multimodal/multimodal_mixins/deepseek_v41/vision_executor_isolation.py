@@ -24,27 +24,6 @@ from typing import Any
 import numpy as np
 
 
-def _pin_child_threads():
-    cpuset = os.environ.get("V41_VISION_EXECUTOR_CPUSET", "").strip()
-    if not cpuset:
-        return
-    try:
-        cores = set()
-        for item in cpuset.split(","):
-            bounds = item.strip().split("-")
-            start, end = int(bounds[0]), int(bounds[-1])
-            if len(bounds) > 2 or start < 0 or end < start:
-                raise ValueError(f"invalid CPU range {item}")
-            cores.update(range(start, end + 1))
-        for tid in os.listdir("/proc/self/task"):
-            try:
-                os.sched_setaffinity(int(tid), cores)
-            except ProcessLookupError:
-                pass
-    except (OSError, ValueError) as exc:
-        logging.warning("Could not set ViT child affinity to %s: %s", cpuset, exc)
-
-
 class _RegisteredRGBInputs:
     """Child-side mappings of the two parent-owned slots, used on the prepare thread."""
 
@@ -53,10 +32,6 @@ class _RegisteredRGBInputs:
         self.device = device
         self.stream = torch.cuda.Stream(device=device)
         self.maps = OrderedDict()
-        try:
-            self.flat = int(os.environ.get("V41_VISION_ZC_FLAT", "0") or 0) > 0
-        except ValueError:
-            self.flat = False
 
     def _close_map(self, mapping):
         shm, addr, registered = mapping
@@ -97,15 +72,11 @@ class _RegisteredRGBInputs:
         host = torch.frombuffer(shm.buf, dtype=torch.uint8, count=nbytes)
         with torch.cuda.stream(self.stream):
             try:
-                source = (
-                    host.to(self.device, non_blocking=registered) if self.flat else host
-                )
-                images = []
-                for _, offset, shape, _ in layout:
-                    rgb = source.narrow(0, offset, math.prod(shape)).view(shape)
-                    if not self.flat:
-                        rgb = rgb.to(self.device, non_blocking=registered)
-                    images.append(rgb)
+                source = host.to(self.device, non_blocking=registered)
+                images = [
+                    source.narrow(0, offset, math.prod(shape)).view(shape)
+                    for _, offset, shape, _ in layout
+                ]
             finally:
                 # Other model streams can consume the result immediately. Even
                 # on cancellation or error no DMA can outlive this mapping.
@@ -144,7 +115,7 @@ def _pack_inputs(groups):
     return chunks, layout, offset
 
 
-def _write_inputs(shm, chunks, mode):
+def _write_inputs(shm, chunks):
     """Write resident shm outside the GIL, including short and oversized iovecs."""
     from collections import deque
 
@@ -156,14 +127,14 @@ def _write_inputs(shm, chunks, mode):
             shm.buf[offset : offset + len(chunk)] = chunk
             offset += len(chunk)
         return
-    vectored = mode == "pwritev" and hasattr(os, "pwritev")
+    vectored = getattr(os, "pwritev", None)
     if vectored:
         from itertools import islice
 
         limit = max(1, os.sysconf("SC_IOV_MAX"))
     while pending:
         if vectored:
-            written = os.pwritev(fd, list(islice(pending, limit)), offset)
+            written = vectored(fd, list(islice(pending, limit)), offset)
         else:
             written = os.pwrite(fd, pending[0], offset)
         if written <= 0:
@@ -175,10 +146,10 @@ def _write_inputs(shm, chunks, mode):
             pending[0] = pending[0][written:]
 
 
-def _copy_cuda_spans(tensors, flat, micro):
+def _copy_cuda_spans(tensors, flat):
     import torch
 
-    if micro and len(tensors) > 1:
+    if len(tensors) > 1:
         try:
             parts = flat.split([t.numel() for t in tensors])
             torch._foreach_copy_(parts, tensors)
@@ -199,10 +170,7 @@ def _export_cuda_buffer(nbytes, device):
     config = os.environ.get(
         "PYTORCH_ALLOC_CONF", os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
     )
-    legacy = (
-        os.environ.get("V41_VISION_IPC_ALLOC", "legacy").strip().lower() == "legacy"
-    )
-    toggle = legacy and "expandable_segments:true" in config.replace(" ", "").lower()
+    toggle = "expandable_segments:true" in config.replace(" ", "").lower()
     with torch.inference_mode(False), cuda_graph_gate.capture():
         set_allocator = getattr(
             torch._C,
@@ -232,7 +200,6 @@ class _ChildModelConfig:
 
 def _child_main(control, execution, spec):
     os.environ["V41_VISION_EXECUTOR_ISOLATION"] = "0"
-    _pin_child_threads()
     import torch
 
     from rtp_llm.models_py.modules.dsv41.vision_preprocess_tables import (
@@ -249,11 +216,7 @@ def _child_main(control, execution, spec):
     pinned = None
     ipc_buffer = None
     generation = 0
-    mode = os.environ.get("V41_VISION_IPC_MODE", "auto").strip().lower()
-    use_cuda = mode not in ("shm_map", "shm_copy")
-    host_mode = "shm_copy" if mode == "shm_copy" else "shm_map"
-    micro = os.environ.get("V41_VISION_ZC_MICRO", "0") == "1"
-    build_idle_graph = os.environ.get("V41_VISION_CHILD_GRAPH_BUILD", "0") == "1"
+    use_cuda = True
     try:
         torch.cuda.set_device(device)
         torch.set_num_threads(spec["num_threads"])
@@ -266,11 +229,7 @@ def _child_main(control, execution, spec):
                 .requires_grad_(False)
             )
             model.load_checkpoint(spec["checkpoint"])
-        uploader = (
-            _RegisteredRGBInputs(torch, device)
-            if os.environ.get("V41_VISION_IPC_ZC", "0") == "1"
-            else None
-        )
+        uploader = _RegisteredRGBInputs(torch, device)
         resize_tables = lru_cache(maxsize=128)(prepare_resize_tables)
         execution.send({"ok": True, "pid": os.getpid()})
     except Exception as error:
@@ -301,10 +260,8 @@ def _child_main(control, execution, spec):
         try:
             entry["output"] = shared_memory.SharedMemory(name=msg["output"])
             layout = msg["layout"]
-            entry["uploaded"] = (
-                uploader is not None
-                and bool(layout)
-                and all(kind == "rgb" for kind, _, _, _ in layout)
+            entry["uploaded"] = bool(layout) and all(
+                kind == "rgb" for kind, _, _, _ in layout
             )
             images = []
             if entry["uploaded"]:
@@ -359,9 +316,8 @@ def _child_main(control, execution, spec):
         try:
             serve_control()
         finally:
-            if uploader is not None:
-                with cuda_graph_gate.operation():
-                    uploader.close()
+            with cuda_graph_gate.operation():
+                uploader.close()
 
     def serve_control():
         while not stopped.is_set():
@@ -460,7 +416,7 @@ def _child_main(control, execution, spec):
                     tensors = [span.reshape(-1) for span in spans]
                     if use_cuda:
                         flat = ipc_buffer[:nbytes].view(dtype)
-                        _copy_cuda_spans(tensors, flat, micro and entry["uploaded"])
+                        _copy_cuda_spans(tensors, flat)
                     else:
                         flat = torch.cat(tensors)
                         if pinned is None or pinned.numel() < nbytes:
@@ -485,7 +441,7 @@ def _child_main(control, execution, spec):
                     compute_ms=compute_ms,
                     dtoh_ms=0.0 if use_cuda else transfer_ms,
                     d2d_ms=transfer_ms if use_cuda else 0.0,
-                    mode="cuda" if use_cuda else host_mode,
+                    mode="cuda" if use_cuda else "shm_map",
                     generation=generation,
                     stats=model.executor_stats(),
                     pid=os.getpid(),
@@ -506,7 +462,7 @@ def _child_main(control, execution, spec):
             execution.send(reply)
         except (EOFError, OSError):
             break
-        if build_idle_graph and reply["ok"]:
+        if reply["ok"]:
             try:
                 # build_one() uses try_capture; queued execution or concurrent
                 # staging takes priority over starting a speculative capture.
@@ -549,7 +505,6 @@ class IsolatedVisionExecutor:
         self._shm_allocations = 0
         self._closed = False
         self._failed = False
-        self._pinned = None
         self._ipc_buffer = None
         self._ipc_generation = 0
         self._timeout = float(os.environ.get("V41_VISION_EXECUTOR_TIMEOUT_S", "60"))
@@ -625,8 +580,7 @@ class IsolatedVisionExecutor:
                     owned[i] = None
                     owned[i] = shared_memory.SharedMemory(create=True, size=size)
                     self._shm_allocations += 1
-            pack_mode = os.environ.get("V41_VISION_IPC_PACK", "pwritev").strip().lower()
-            _write_inputs(owned[0], chunks, pack_mode)
+            _write_inputs(owned[0], chunks)
             with self._state_lock:
                 if self._closed or self._failed:
                     raise RuntimeError("executor closed")
@@ -776,21 +730,11 @@ class IsolatedVisionExecutor:
                 with self._state_lock:
                     out = self._buffers[batch.batch_id][1]
                 self._ipc_buffer = None
-                if reply["mode"] == "shm_map":
-                    # The batch owns the mapping until the copy stream completes.
-                    host = torch.frombuffer(out.buf, dtype=torch.uint8, count=nbytes)
-                else:
-                    if self._pinned is None or self._pinned.numel() < nbytes:
-                        self._pinned = torch.empty(
-                            nbytes, dtype=torch.uint8, pin_memory=True
-                        )
-                    host = self._pinned[:nbytes]
-                    host.numpy()[:] = np.frombuffer(
-                        out.buf, dtype=np.uint8, count=nbytes
-                    )
+                # The batch owns the mapping until the copy stream completes.
+                host = torch.frombuffer(out.buf, dtype=torch.uint8, count=nbytes)
                 flat = host.view(dtype).to(device, non_blocking=True)
             # Wait on the copy stream before letting the child overwrite
-            # the IPC buffer (or the next request reuse the pinned buffer).
+            # the IPC buffer or reuse the batch's host mapping.
             torch.cuda.current_stream(device).synchronize()
         shapes = reply["shapes"]
         if all(len(shape) == 2 and shape[1] == shapes[0][1] for shape in shapes):

@@ -39,7 +39,7 @@ class FixedPolicyTest(unittest.TestCase):
             v._DecodedImage(torch.zeros(8, 8, 3, dtype=torch.uint8)) for _ in range(3)
         ]
 
-    def test_fa4_varlen_threshold_on_packed_query_rows(self):
+    def test_fa4_varlen_role_policy_reaches_packed_attention(self):
         from rtp_llm.models_py.modules.dsv41 import vision_attention
         from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.packed_vision import (
             forward_packed_vit,
@@ -57,45 +57,24 @@ class FixedPolicyTest(unittest.TestCase):
                 side_effect=lambda q, *_args, **_kwargs: q,
             ) as launch,
         ):
-            for floor, expected in [(None, False), (11, False), (10, True), (0, True)]:
-                with self.subTest(floor=floor):
+            for enabled in (False, True):
+                with self.subTest(enabled=enabled):
                     launch.reset_mock()
-                    self.model.vision.fa4_dyn_cross_min_tokens = floor
+                    self.model.vision.tune_dyn_cross = enabled
                     forward_packed_vit(self.model.vision, patches, grids)
                     self.assertEqual(
                         [c.kwargs["tune_dyn_cross"] for c in launch.call_args_list],
-                        [expected] * len(self.model.vision.blocks),
+                        [enabled] * len(self.model.vision.blocks),
                     )
 
     def test_fa4_varlen_policy_is_owned_by_each_gpu_model(self):
-        from rtp_llm.models_py.modules.dsv41.vision_attention import (
-            fa4_dyn_cross_min_tokens,
-        )
-
-        with mock.patch.dict(
-            os.environ,
-            {
-                "V41_VISION_FA4_DYN_CROSS": "1",
-                "V41_VISION_FA4_DYN_CROSS_MIN_TOKENS": "64",
-            },
-        ):
-            shared = v.DeepSeekV41VisionEmbedding(
-                Config(), device="cpu", gpu_shared=True
-            )
-            dedicated = v.DeepSeekV41VisionEmbedding(
-                Config(), device="cpu", gpu_shared=False
-            )
-            self.assertIsNone(shared.vision.fa4_dyn_cross_min_tokens)
-            self.assertEqual(dedicated.vision.fa4_dyn_cross_min_tokens, 64)
-            self.assertTrue(shared._iso_spec["ctor_kwargs"]["gpu_shared"])
-            self.assertFalse(dedicated._iso_spec["ctor_kwargs"]["gpu_shared"])
-            for value in ("-1", "invalid"):
-                with mock.patch.dict(
-                    os.environ, {"V41_VISION_FA4_DYN_CROSS_MIN_TOKENS": value}
-                ):
-                    self.assertEqual(fa4_dyn_cross_min_tokens(False), 0)
-            with mock.patch.dict(os.environ, {"V41_VISION_FA4_DYN_CROSS": "0"}):
-                self.assertIsNone(fa4_dyn_cross_min_tokens(False))
+        for shared in (True, False):
+            with self.subTest(shared=shared):
+                model = v.DeepSeekV41VisionEmbedding(
+                    Config(), device="cpu", gpu_shared=shared
+                )
+                self.assertEqual(model.vision.tune_dyn_cross, not shared)
+                self.assertEqual(model._iso_spec["ctor_kwargs"]["gpu_shared"], shared)
 
     def test_isolated_patch_input_matches_cpu_preprocess_output(self):
         from PIL import Image
@@ -274,6 +253,21 @@ class FixedPolicyTest(unittest.TestCase):
 
 
 class PinnedRgbUploadTest(unittest.TestCase):
+
+    def test_host_allocation_failure_uses_regular_transfer(self):
+        from rtp_llm.models_py.modules.dsv41 import vision_pinned_h2d as upload
+
+        rgb = torch.zeros((2, 2, 3), dtype=torch.uint8)
+        with (
+            mock.patch.dict(upload._POOLS, clear=True),
+            mock.patch.object(torch, "empty", side_effect=RuntimeError("pin failed")),
+            mock.patch.object(torch.Tensor, "to", autospec=True) as copy,
+        ):
+            result = upload.pinned_rgb_to_device(rgb, "cuda:0")
+            self.assertIs(result, copy.return_value)
+            copy.assert_called_once_with(device=torch.device("cuda:0"))
+            self.assertEqual(upload._POOLS[0], [])
+
     def test_busy_slots_fall_back_to_pageable_copy(self):
         from rtp_llm.models_py.modules.dsv41 import vision_pinned_h2d as upload
 
@@ -281,7 +275,6 @@ class PinnedRgbUploadTest(unittest.TestCase):
         device = torch.device("cuda:0")
         slots = [{"busy": True} for _ in range(upload._MAX_SLOTS)]
         with (
-            mock.patch.dict(os.environ, {"V41_VISION_PINNED_H2D": "1"}),
             mock.patch.dict(upload._POOLS, {0: slots}, clear=True),
             mock.patch.object(torch.Tensor, "to", autospec=True) as copy,
         ):
@@ -350,7 +343,7 @@ class SharedMemoryOwnershipTest(unittest.TestCase):
         patches = torch.arange(12, dtype=torch.bfloat16).reshape(4, 3).T
         groups = [[(rgb, (2, 2))], [(patches, (1, 3))]]
         real_pwrite = os.pwrite
-        for mode in ("pwrite", "pwritev"):
+        for vectored in (False, True):
 
             def writev(fd, chunks, offset):
                 return real_pwrite(fd, b"".join(chunks)[:5], offset)
@@ -359,9 +352,10 @@ class SharedMemoryOwnershipTest(unittest.TestCase):
                 return real_pwrite(fd, chunk[:5], offset)
 
             with (
-                mock.patch.dict(os.environ, V41_VISION_IPC_PACK=mode),
                 mock.patch.object(isolation.os, "pwrite", side_effect=write),
-                mock.patch.object(isolation.os, "pwritev", side_effect=writev),
+                mock.patch.object(
+                    isolation.os, "pwritev", writev if vectored else None
+                ),
             ):
                 batch = client.prepare(groups, 64)
             message = client._control.send.call_args.args[0]

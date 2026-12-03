@@ -1,7 +1,6 @@
 """Regressions for host-side stalls in variable-shape ViT batches."""
 
 import io
-import os
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -23,6 +22,7 @@ from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor im
     V41ImageProcessorConfig,
     preprocess_image,
 )
+from rtp_llm.ops import MMPreprocessConfig, MultimodalInput
 from rtp_llm.utils.base_model_datatypes import MMUrlType
 
 
@@ -169,19 +169,14 @@ class DynamicBatchGpuTest(unittest.TestCase):
                 expected = torch.cat((a * cos - b * sin, a * sin + b * cos), -1)
                 self.assertTrue(torch.equal(result, expected.bfloat16()))
 
-        for all_heads in ("0", "1"):
-            with (
-                self.subTest(all_heads=all_heads),
-                mock.patch.dict(os.environ, {"V41_VISION_ROPE_ALLHEADS": all_heads}),
-            ):
-                run(8)
-                with mock.patch.object(
-                    JITFunction,
-                    "_do_compile",
-                    side_effect=AssertionError("new row count compiled RoPE"),
-                ):
-                    for rows in (1, 7, 16, 37, 8193):
-                        run(rows)
+        run(8)
+        with mock.patch.object(
+            JITFunction,
+            "_do_compile",
+            side_effect=AssertionError("new row count compiled RoPE"),
+        ):
+            for rows in (1, 7, 16, 37, 8193):
+                run(rows)
 
     @torch.inference_mode()
     def test_residual_new_row_counts_do_not_compile(self):
@@ -232,7 +227,9 @@ class DynamicBatchGpuTest(unittest.TestCase):
         payload = io.BytesIO()
         image.save(payload, format="PNG")
         expected, _, _, _, _ = preprocess_image(image, adapter.processor_config)
-        media = SimpleNamespace(url="test-image", mm_type=MMUrlType.IMAGE)
+        media = MultimodalInput(
+            "test-image", MMUrlType.IMAGE, torch.empty(0), MMPreprocessConfig()
+        )
         with mock.patch.object(
             vision, "load_image_source", return_value=io.BytesIO(payload.getvalue())
         ), mock.patch.object(

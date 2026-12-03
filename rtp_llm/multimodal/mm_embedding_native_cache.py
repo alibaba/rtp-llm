@@ -109,6 +109,17 @@ class _NativeRequestEntry(MMEmbeddingCacheEntry):
             self._terminal = True
             self._event = _SIGNALED_EVENT
 
+    def _prepare_storage(self, result, *, map_devices=False):
+        from librtp_compute_ops import record_emb_local_ready
+
+        with cuda_graph_gate.operation():
+            # Publication may run on another thread. Capture native events on the producer.
+            producers = self.producer_streams or _current_cuda_streams(result)
+            streams = [
+                (stream.cuda_stream, stream.device.index) for stream in producers
+            ]
+            return None, record_emb_local_ready(streams) if streams else []
+
     @property
     def remote_embedding_origin(self):
         origin = self._native_cell.audit()[-1]
@@ -177,7 +188,7 @@ class NativeMMEmbeddingCache(MMEmbeddingCache):
         eviction_snapshot_max_bytes=None,
         native_eviction_writer=None,
     ):
-        from librtp_compute_ops import EmbLocalCacheShard, record_emb_local_ready
+        from librtp_compute_ops import EmbLocalCacheShard
 
         self._validate_limits(gpu_max_bytes, cpu_max_bytes)
         self._native_device = (
@@ -195,9 +206,11 @@ class NativeMMEmbeddingCache(MMEmbeddingCache):
             core_options = (
                 on_cpu_evict is not None,
                 on_gpu_evict is not None,
-                64 * 1024**2
-                if eviction_snapshot_max_bytes is None
-                else eviction_snapshot_max_bytes,
+                (
+                    64 * 1024**2
+                    if eviction_snapshot_max_bytes is None
+                    else eviction_snapshot_max_bytes
+                ),
             )
             if native_eviction_writer is not None:
                 core_options += (native_eviction_writer,)
@@ -219,7 +232,6 @@ class NativeMMEmbeddingCache(MMEmbeddingCache):
         self._cpu_max_bytes = cpu_max_bytes
         self._native_closed = False
         self._pending_entries = {}
-        self._record_native_ready = record_emb_local_ready
         if async_publication:
             self._start_publication_thread(publish_queue_size)
         if self._owns_lifetime_metrics and self._lifetime_metrics is not None:
@@ -239,8 +251,13 @@ class NativeMMEmbeddingCache(MMEmbeddingCache):
         generation = f"{self.instance_id}-{generation}"
         if ready:
             return _NativeRequestEntry(
-                generation, cell, None, None, on_read,
-                ready=True, track_evictions=self._notify_evictions,
+                generation,
+                cell,
+                None,
+                None,
+                on_read,
+                ready=True,
+                track_evictions=self._notify_evictions,
             )
 
         def on_complete(entry, result):
@@ -254,8 +271,13 @@ class NativeMMEmbeddingCache(MMEmbeddingCache):
                 shard._on_fail(cache_key, entry, error)
 
         entry = _NativeRequestEntry(
-            generation, cell, on_complete, on_fail, on_read,
-            ready=False, track_evictions=self._notify_evictions,
+            generation,
+            cell,
+            on_complete,
+            on_fail,
+            on_read,
+            ready=False,
+            track_evictions=self._notify_evictions,
         )
         entry.capture_compute_streams = True
         return entry
@@ -293,26 +315,6 @@ class NativeMMEmbeddingCache(MMEmbeddingCache):
         self._report_access_metric(state)
         return state, entry
 
-    def complete(self, cache_key, entry, result, *, before_publish=None):
-        if not hasattr(entry, "_native_cell"):
-            return super().complete(
-                cache_key, entry, result, before_publish=before_publish
-            )
-        with cuda_graph_gate.operation():
-            # Deferred inspection can publish from a different thread.
-            producers = entry.producer_streams or _current_cuda_streams(result)
-            streams = [
-                (stream.cuda_stream, stream.device.index) for stream in producers
-            ]
-            ready = self._record_native_ready(streams) if streams else []
-        return entry.complete(
-            result,
-            before_publish=before_publish,
-            defer=self._publish_queue is not None,
-            signal_on_worker=self._async_complete,
-            prepared_storage=(None, ready),
-        )
-
     def _stream(self):
         device = self._native_device
         if device < 0:
@@ -325,8 +327,17 @@ class NativeMMEmbeddingCache(MMEmbeddingCache):
         for snapshot in snapshots:
             try:
                 (
-                    key, remote_key, generation, tier, result, origin,
-                    present, checked, passed, code, message,
+                    key,
+                    remote_key,
+                    generation,
+                    tier,
+                    result,
+                    origin,
+                    present,
+                    checked,
+                    passed,
+                    code,
+                    message,
                 ) = snapshot.unpack()
                 entry = MMEmbeddingCacheEntry(
                     generation=f"{self.instance_id}-{generation}"
@@ -473,9 +484,7 @@ class NativeMMEmbeddingCache(MMEmbeddingCache):
     def resize(self, gpu_max_bytes, cpu_max_bytes):
         self._validate_limits(gpu_max_bytes, cpu_max_bytes)
         with cuda_graph_gate.operation():
-            outcome = self._core.resize(
-                gpu_max_bytes, cpu_max_bytes, *self._stream()
-            )
+            outcome = self._core.resize(gpu_max_bytes, cpu_max_bytes, *self._stream())
         snapshots = outcome[3] if len(outcome) == 4 else ()
         evicted, demoted, cleared_through = outcome[:3]
         with self._lock:
