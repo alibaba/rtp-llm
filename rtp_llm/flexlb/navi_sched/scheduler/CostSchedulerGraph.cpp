@@ -855,7 +855,7 @@ bool CostSchedulerGraphState::finishProjection(size_t iteration)
         }
         _locks.apply(_weights.get(), _candidateNodeIndexes.get(), _nodeCount, target);
         if (_replayInfo) {
-            _replayInfo->optimizationRuns.back().projectionLockCounts.push_back(target);
+            _replayInfo->optimizationRuns.back().projectionLockCounts.push_back(_locks.locked);
             _locks.materialize(_weights.get(), 0, _nodeCount);
             _locks.finishMaterialization();
             if (shouldContinue()) _weightsBeforeUpdate.assign(_weights.get(), _weights.get() + _weightCount);
