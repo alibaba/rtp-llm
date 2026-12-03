@@ -1,4 +1,8 @@
 #include <chrono>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <unistd.h>
 #include <thread>
 
 #include "unittest/unittest.h"
@@ -8,6 +12,8 @@
 #include "graph/Runtime.h"
 #include "resource/StoreR.h"
 #include "kmonitor/client/KMonitorFactory.h"
+#include "kmonitor/client/KMonitorWorker.h"
+#include "kmonitor/client/core/MetricsSystem.h"
 #include "kmonitor/client/core/MetricsConfig.h"
 #include "kmonitor/client/core/MetricsCollector.h"
 #include "kmonitor/client/common/Util.h"
@@ -239,6 +245,135 @@ TEST_F(CacheRuntimeMetricsTest, InjectsReporterIntoServerStore) {
         {"operation", std::to_string(static_cast<uint32_t>(Action::CAPACITY))}, {"status", "0"}});
     kmonitor::MetricsTestUtil::checkMetricWithFunc(runtime._metrics.live.get(),
         "navi_sched.cache.operation_latency_ms", &tags, [](double value) { EXPECT_GE(value, 0.0); });
+}
+} // namespace cache
+} // namespace navi_sched
+
+namespace navi_sched {
+namespace cache {
+namespace {
+class ExitCaptureSink : public kmonitor::Sink {
+public:
+    explicit ExitCaptureSink(const std::string &path) : Sink("FlumeSink"), _output(path) {}
+    bool Init() override { return _output.good(); }
+    void PutMetrics(kmonitor::MetricsRecord *record) override {
+        for (const auto &value : record->Values()) {
+            _output << value->Name() << '\t' << value->Value() << '\t'
+                    << (record->Tags() ? record->Tags()->ToString() : "") << '\n';
+        }
+    }
+    void Flush() override { _output.flush(); ++flushes; }
+    size_t flushes = 0;
+private:
+    std::ofstream _output;
+};
+}
+
+TEST(CacheMetricsExitDeathTest, NormalExitDeliversQueuedSamplesAndClosedClientFinalReadDelete) {
+    std::string output = autil::EnvUtil::getEnv("TEST_TMPDIR", autil::EnvUtil::getEnv("GET_TEMP_DATA_PATH", "."))
+        + "/navi-cache-exit-metrics-XXXXXX";
+    const int fd = mkstemp(output.data());
+    ASSERT_GE(fd, 0);
+    close(fd);
+    const auto child = [&]() {
+        kmonitor::KMonitorFactory::Shutdown();
+        autil::EnvGuard enabled("NAVI_SCHED_CACHE_KMON_ENABLE", "true");
+        autil::EnvGuard address("NAVI_SCHED_CACHE_KMON_SINK_ADDRESS", "127.0.0.1");
+        autil::EnvGuard service("NAVI_SCHED_CACHE_KMON_SERVICE", "exit_cache");
+        auto metrics = createMetrics("cache_client");
+        auto *worker = kmonitor::KMonitorFactory::GetWorker();
+        auto *system = worker->getMetricsSystem();
+        // Freeze only the SDK's existing timers so neither sampling nor random
+        // publication delay can make the exit regression pass by luck.
+        system->timer_thread_ptr_->stop();
+        system->send_thread_ptr_->stop();
+        auto sink = std::make_shared<ExitCaptureSink>(output);
+        worker->AddSink(sink);
+        const auto levels = kmonitor::MetricLevelManager::GetLevel(0);
+        const auto now = autil::TimeUtility::currentTime();
+        for (size_t sample = 0; sample < 64; ++sample) {
+            reportClientOperation(metrics.events, 0, 0, 1024 + sample, 1.0);
+            system->DoSnapshot(levels, now + sample * 1000);
+        }
+        if (system->publish_queue_.size() != 64) { std::_Exit(91); }
+        reportClientOperation(metrics.events, 2, 0, 335544320, 27.25);
+        reportClientReadSuccess(metrics.events, 128, 335544320);
+        reportClientOperation(metrics.events, 3, 0, 335544320, 33.75);
+        // Destroy the client, then use the same real atexit callback registered
+        // by createMetrics. No explicit snapshot, flush, shutdown or sleep.
+        metrics = {};
+        std::exit(0);
+    };
+    ASSERT_EXIT(child(), ::testing::ExitedWithCode(0), "");
+    std::ifstream input(output);
+    const std::string captured((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    unlink(output.c_str());
+    for (size_t sample = 0; sample < 64; ++sample) {
+        ASSERT_NE(std::string::npos, captured.find("\t" + std::to_string(1024 + sample) + "\t"))
+            << "already sampled write vanished at exit: " << sample;
+    }
+    const auto hasSample = [&](const std::string &metric, double expected) {
+        std::istringstream rows(captured);
+        std::string row;
+        while (std::getline(rows, row)) {
+            const auto value = row.find('\t');
+            if (value != std::string::npos && row.substr(0, value).find(metric) != std::string::npos
+                && std::abs(std::stod(row.substr(value + 1)) - expected) <= 0.001) { return true; }
+        }
+        return false;
+    };
+    ASSERT_TRUE(hasSample("cache.client_read_success_bytes", 335544320)) << captured;
+    ASSERT_TRUE(hasSample("cache.client_read_success_chunks", 128)) << captured;
+    ASSERT_TRUE(hasSample("cache.client_operation_latency_ms", 33.75)) << captured;
+    ASSERT_NE(std::string::npos, captured.find("operation=3"));
+}
+
+TEST(CacheMetricsShutdownTest, StopIsIdempotentAndANewFactoryLifetimeStillFlushes) {
+    std::string output = autil::EnvUtil::getEnv("TEST_TMPDIR", autil::EnvUtil::getEnv("GET_TEMP_DATA_PATH", "."))
+        + "/navi-cache-stop-metrics-XXXXXX";
+    const int fd = mkstemp(output.data());
+    ASSERT_GE(fd, 0);
+    close(fd);
+    for (size_t lifetime = 0; lifetime < 2; ++lifetime) {
+        kmonitor::KMonitorFactory::Shutdown();
+        kmonitor::MetricsConfig config;
+        config.set_tenant_name("default");
+        config.set_service_name("shutdown_cache");
+        config.set_sink_address("127.0.0.1:4141");
+        config.set_manually_mode(true);
+        config.set_inited(true);
+        ASSERT_TRUE(kmonitor::KMonitorFactory::Init(config));
+        kmonitor::KMonitorFactory::Start();
+        auto *worker = kmonitor::KMonitorFactory::GetWorker();
+        auto *system = worker->getMetricsSystem();
+        auto sink = std::make_shared<ExitCaptureSink>(output);
+        worker->AddSink(sink);
+        {
+            auto metrics = std::make_shared<kmonitor::MetricsReporter>("", kmonitor::MetricsTags());
+            reportClientReadSuccess(metrics, 3, 4096);
+            system->Stop();
+            ASSERT_EQ(1, sink->flushes);
+            ASSERT_TRUE(system->publish_queue_.empty());
+            const auto firstFinalTimestamp = system->last_trigger_;
+            system->Stop();
+            ASSERT_EQ(1, sink->flushes);
+            // Restart the same MetricsSystem, not just a new factory object.
+            system->Init(&config);
+            worker->AddSink(sink);
+            reportClientReadSuccess(metrics, 4, 8192);
+            system->Stop();
+            ASSERT_EQ(2, sink->flushes);
+            ASSERT_GT(system->last_trigger_, firstFinalTimestamp);
+            system->Stop();
+            ASSERT_EQ(2, sink->flushes);
+        }
+        kmonitor::KMonitorFactory::Shutdown();
+        ASSERT_EQ(2, sink->flushes);
+    }
+    unlink(output.c_str());
+    kmonitor::MetricsSystem neverStarted;
+    neverStarted.Stop();
+    ASSERT_FALSE(neverStarted.Started());
 }
 } // namespace cache
 } // namespace navi_sched

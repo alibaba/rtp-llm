@@ -1,0 +1,10 @@
+{
+  "upstream_revision": "a72c82bd8719e484200bff47aa898247e913f5b6",
+  "files": {
+    "aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsSystem.cpp": {
+      "before_sha256": "b0a36c887250491985df4e75a4c87243db64b37371b7f7df06bdcb6a30274ea1",
+      "after_sha256": "7a3b135f657263ef71078684636616c5e98c80d6a8ec30929b44ee84e6370a82"
+    }
+  },
+  "patch_sha256": "9dcf1061addacb8b272e7ddb4692ac3ba4f70828755713fdedf932ee6aa69570"
+}

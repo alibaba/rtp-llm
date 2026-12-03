@@ -1,0 +1,57 @@
+--- a/aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsSystem.cpp
++++ b/aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsSystem.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "kmonitor/client/core/MetricsSystem.h"
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <map>
+ #include <random>
+@@ -49,6 +50,7 @@
+ }
+ 
+ MetricsSystem::~MetricsSystem() {
++    Stop();
+     timer_thread_ptr_.reset();
+     send_thread_ptr_.reset();
+ }
+@@ -101,6 +103,9 @@
+ }
+ 
+ void MetricsSystem::Stop() {
++    if (!started_) {
++        return;
++    }
+     if (timer_thread_ptr_) {
+         timer_thread_ptr_->stop();
+     }
+@@ -108,8 +113,26 @@
+         send_thread_ptr_->stop();
+     }
+     started_ = false;
+-    // it is not safe to print log here
+-    // AUTIL_LOG(INFO, "metrics system stoped");
++    // Keep sources and sinks alive until both the delayed publication queue
++    // and reports made since the last sample have reached the existing sink.
++    std::queue<std::pair<int64_t, MetricsRecords>> pending;
++    {
++        std::lock_guard<std::mutex> lock(queue_mutex_);
++        pending.swap(publish_queue_);
++    }
++    // Use a distinct timestamp, including across Stop/Init on the same system,
++    // so the final sample cannot overwrite an already collected sample.
++    int64_t finalTimeMs = std::max(autil::TimeUtility::currentTimeInMilliSeconds(), last_trigger_ / 1000 + 1);
++    if (!pending.empty()) {
++        finalTimeMs = std::max(finalTimeMs, pending.back().first / 1000 + 1);
++    }
++    last_trigger_ = finalTimeMs * 1000;
++    auto finalRecords = SampleMetrics(MetricLevelManager::GetLevel(0), finalTimeMs);
++    while (!pending.empty()) {
++        PublishMetrics(pending.front().second);
++        pending.pop();
++    }
++    PublishMetrics(finalRecords);
+ }
+ 
+ void MetricsSystem::PublishMetrics(MetricsRecords &records) {
