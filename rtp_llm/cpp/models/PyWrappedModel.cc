@@ -296,14 +296,10 @@ PyWrappedModel::~PyWrappedModel() {
         graph_runner_.reset();
         // Runners retain Python methods and graph-owned tensors. Drain and
         // destroy them before releasing the model object they reference.
-        if (py_model_ && py::hasattr(py_model_, "close")) {
-            if (owns_py_model_) {
-                py_model_.attr("close")();
-            }
-            py_model_ = py::object();
-        } else {
-            py_model_.release();
+        if (owns_py_model_ && py_model_ && py::hasattr(py_model_, "close")) {
+            py_model_.attr("close")();
         }
+        py_model_ = py::object();
         RTP_LLM_LOG_INFO("PyWrappedModel destroyed, Python object instance released.");
     } catch (const py::error_already_set& e) {
         py_model_.release();
