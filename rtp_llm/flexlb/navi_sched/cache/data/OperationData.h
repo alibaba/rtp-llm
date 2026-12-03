@@ -9,7 +9,15 @@ namespace cache {
 
 extern const std::string OPERATION_TYPE_ID;
 extern const std::string REQUEST_DATA_NAME;
-enum class Action : uint32_t { PUT = 0, LIST = 1, GET = 2, DELETE_GENERATION = 3, RESERVE = 4, CAPACITY = 5 };
+enum class Action : uint32_t { PUT = 0, LIST = 1, GET = 2, DELETE_GENERATION = 3, RESERVE = 4, CAPACITY = 5, LIST_FILES = 6, DELETE_FILES = 7 };
+
+struct FileInfo {
+    std::string filePath;
+    std::string keyHash;
+    std::string generation;
+    uint64_t chunkCount = 0;
+    uint64_t totalBytes = 0;
+};
 
 class OperationData : public navi::Data {
 public:
@@ -30,6 +38,10 @@ public:
     Chunk chunk;
     std::string bytes;
     std::vector<Chunk> chunks;
+    std::string parentHash;
+    std::string filePath;
+    std::string groupGeneration;
+    std::vector<FileInfo> files;
 };
 
 void writeChunk(autil::DataBuffer &buffer, const Chunk &chunk);

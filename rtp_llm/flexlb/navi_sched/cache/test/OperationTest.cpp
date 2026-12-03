@@ -133,5 +133,133 @@ TEST(OperationTest, ListOmitsPayloadRemovedWhileCatalogSurvives) {
     resource._store->_cache->Release(pinnedCatalog);
 }
 
+TEST(OperationTest, FileProtocolRoundTripPreservesV2AndV3Fields) {
+    OperationData legacy;
+    legacy.keyHash = sha256("legacy");
+    const auto oldBytes = legacy.encode();
+    auto old = OperationData::decode(oldBytes);
+    EXPECT_EQ(2, old->version);
+    EXPECT_TRUE(old->parentHash.empty());
+    OperationData file;
+    file.version = 3;
+    file.action = Action::LIST_FILES;
+    file.parentHash = file.keyHash = sha256("parent");
+    file.groupGeneration = "group";
+    file.files.push_back({"state/a.bin", fileKeyHash(file.parentHash, "state/a.bin"), "group", 2, 123});
+    auto roundTrip = OperationData::decode(file.encode());
+    ASSERT_EQ(1, roundTrip->files.size());
+    EXPECT_EQ(3, roundTrip->version);
+    EXPECT_EQ("state/a.bin", roundTrip->files[0].filePath);
+    EXPECT_EQ(123, roundTrip->files[0].totalBytes);
+    EXPECT_EQ(file.parentHash, roundTrip->parentHash);
+    EXPECT_EQ(oldBytes, old->encode());
+}
+
+TEST(OperationTest, ParentDeletionReclaimsAllFilesOrphansAndPendingQuota) {
+    StoreR resource;
+    resource._store = std::make_unique<MemoryStore>(4 * 1024 * 1024);
+    const auto parent = sha256("parent");
+    const auto make = [&](OperationData &op, const std::string &path, const std::string &generation,
+                          const std::string &value, uint64_t index, uint64_t offset,
+                          const std::string &previous) {
+        op.version = 3;
+        op.parentHash = parent;
+        op.filePath = path;
+        op.groupGeneration = op.generation = generation;
+        op.keyHash = fileKeyHash(parent, path);
+        op.chunk.keyHash = op.keyHash;
+        op.chunk.generation = generation;
+        op.chunk.attemptId = "attempt";
+        op.chunk.index = index;
+        op.chunk.offset = offset;
+        op.chunk.previousHash = previous.empty() ? prefixRoot(op.keyHash, generation) : previous;
+        op.chunk.length = value.size();
+        op.chunk.contentHash = sha256(value);
+        op.chunk.chainHash = op.chunk.calculateHash();
+        op.recordId = op.chunk.chainHash;
+    };
+    const auto write = [&](OperationData &op, const std::string &bytes) {
+        op.action = Action::RESERVE;
+        EXPECT_EQ(0, resource.execute(op, 7)->status);
+        op.action = Action::PUT;
+        op.bytes = bytes;
+        EXPECT_EQ(0, resource.execute(op, 7)->status);
+    };
+    OperationData first;
+    make(first, "a.bin", "g1", "abc", 0, 0, "");
+    write(first, "abc");
+    const std::string large(65536, 'x');
+    OperationData second;
+    make(second, "state/b.bin", "g1", large, 0, 0, "");
+    write(second, large);
+    OperationData tail;
+    make(tail, "state/b.bin", "g1", "tail", 1, large.size(), second.chunk.chainHash);
+    write(tail, "tail");
+    OperationData kept;
+    make(kept, "kept.bin", "g2", "kept", 0, 0, "");
+    write(kept, "kept");
+    OperationData pending;
+    make(pending, "pending.bin", "g1", large, 0, 0, "");
+    pending.action = Action::RESERVE;
+    ASSERT_EQ(0, resource.execute(pending, 7)->status);
+    const auto before = resource._store->usedBytes();
+    OperationData directory;
+    directory.version = 3;
+    directory.action = Action::LIST_FILES;
+    directory.keyHash = directory.parentHash = parent;
+    const auto listing = resource.execute(directory);
+    ASSERT_EQ(3, listing->files.size());
+    for (const auto &file : listing->files) {
+        if (file.filePath == "state/b.bin") {
+            EXPECT_EQ(2, file.chunkCount);
+            EXPECT_EQ(large.size() + 4, file.totalBytes);
+        }
+    }
+    resource._store->erasePrefix("catalog:" + second.keyHash + ":", "g1");
+    ASSERT_EQ(3, resource.execute(directory)->files.size());
+    directory.action = Action::DELETE_FILES;
+    directory.groupGeneration = "g1";
+    ASSERT_EQ(0, resource.execute(directory)->status);
+    EXPECT_LT(resource._store->usedBytes() + large.size(), before);
+    directory.action = Action::LIST_FILES;
+    directory.groupGeneration.clear();
+    const auto remaining = resource.execute(directory);
+    ASSERT_EQ(1, remaining->files.size());
+    EXPECT_EQ("kept.bin", remaining->files[0].filePath);
+    EXPECT_EQ("g1", remaining->generation);
+    first.action = Action::GET;
+    EXPECT_NE(0, resource.execute(first)->status);
+    second.action = Action::GET;
+    EXPECT_NE(0, resource.execute(second)->status);
+    kept.action = Action::GET;
+    EXPECT_EQ("kept", resource.execute(kept)->bytes);
+    pending.action = Action::PUT;
+    pending.bytes = large;
+    EXPECT_NE(0, resource.execute(pending, 7)->status);
+    pending.action = Action::RESERVE;
+    pending.bytes.clear();
+    EXPECT_NE(0, resource.execute(pending, 7)->status);
+    directory.recordId = "check_generation";
+    directory.groupGeneration = "g1";
+    EXPECT_EQ("deleted", resource.execute(directory)->recordId);
+    directory.groupGeneration = "g2";
+    EXPECT_EQ("not_deleted", resource.execute(directory)->recordId);
+    directory.action = Action::DELETE_FILES;
+    directory.recordId.clear();
+    directory.groupGeneration.clear();
+    directory.bytes = "[]";
+    EXPECT_NE(0, resource.execute(directory)->status);
+    directory.bytes = "[123]";
+    EXPECT_NE(0, resource.execute(directory)->status);
+    directory.bytes = "[\"g1\",\"g2\"]";
+    EXPECT_EQ(0, resource.execute(directory)->status);
+    directory.action = Action::LIST_FILES;
+    directory.bytes.clear();
+    EXPECT_TRUE(resource.execute(directory)->files.empty());
+    kept.action = Action::RESERVE;
+    EXPECT_NE(0, resource.execute(kept, 7)->status);
+    resource.endSession(7, nullptr);
+}
+
 } // namespace cache
 } // namespace navi_sched

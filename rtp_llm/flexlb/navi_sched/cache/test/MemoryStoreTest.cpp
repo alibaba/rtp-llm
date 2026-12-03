@@ -218,5 +218,22 @@ TEST(MemoryStoreTest, ContainsChecksMetadataWithoutReadingPayload) {
     EXPECT_FALSE(store.contains("chunk:key", hash, value.size(), 1));
 }
 
+TEST(MemoryStoreTest, FailedFileSessionReleasesItsQuotaWithoutDeletingCommittedFile) {
+    MemoryStore store(1024 * 1024);
+    const std::string value(1024, 'x');
+    ASSERT_EQ(StoreResult::OK, store.put("chunk:committed", value, sha256(value), 1000,
+                                       false, "", 1, "g", "parent", "a.bin", 1024));
+    const auto before = store.usedBytes();
+    ASSERT_EQ(StoreResult::OK, store.reserve("quota", "chunk:partial", sha256(value), 1024,
+                                           1, 100, 7, "parent", "g"));
+    EXPECT_GT(store.usedBytes(), before);
+    store.releaseSession(7);
+    EXPECT_EQ(before, store.usedBytes());
+    const auto files = store.listFiles("parent", "g", 2);
+    ASSERT_EQ(1, files.size());
+    EXPECT_EQ("a.bin", files[0].filePath);
+    EXPECT_EQ(1024, files[0].totalBytes);
+}
+
 } // namespace cache
 } // namespace navi_sched

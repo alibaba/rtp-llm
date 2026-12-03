@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <stdexcept>
 #include <vector>
 
@@ -50,7 +51,8 @@ size_t MemoryStore::expireLeases(int64_t nowUs, size_t maxEntries) {
 
 StoreResult MemoryStore::reserve(const std::string &reservationId, const std::string &dataId,
                                  const std::string &expectedHash, size_t bytes,
-                                 int64_t nowUs, int64_t expiresAtUs, uint64_t session) {
+                                 int64_t nowUs, int64_t expiresAtUs, uint64_t session,
+                                 const std::string &parentHash, const std::string &generation) {
     if (reservationId.empty() || dataId.empty() || expectedHash.size() != 64 ||
         bytes == 0 || expiresAtUs <= nowUs) { return StoreResult::CORRUPT; }
     autil::ScopedLock lock(_writeLock);
@@ -59,6 +61,7 @@ StoreResult MemoryStore::reserve(const std::string &reservationId, const std::st
     if (found != _leases.end()) {
         const auto &lease = found->second;
         return lease.dataId == dataId && lease.hash == expectedHash && lease.bytes == bytes && lease.session == session
+                   && lease.parentHash == parentHash && lease.generation == generation
                    ? StoreResult::OK : StoreResult::CONFLICT;
     }
     auto *existing = _cache->Lookup(dataId);
@@ -70,7 +73,7 @@ StoreResult MemoryStore::reserve(const std::string &reservationId, const std::st
     }
     // Include both bounded lease indexes and catalog growth in the reservation
     // charge. Pinned handles keep accepted capacity until commit or expiry.
-    const size_t overhead = 4096 + reservationId.size() * 3 + dataId.size() + expectedHash.size();
+    const size_t overhead = 4096 + reservationId.size() * 3 + dataId.size() + expectedHash.size() + parentHash.size() + generation.size();
     if (bytes > _cache->GetCapacity() || overhead > _cache->GetCapacity() - bytes) {
         return StoreResult::FULL;
     }
@@ -87,7 +90,7 @@ StoreResult MemoryStore::reserve(const std::string &reservationId, const std::st
     try {
         expiry = _deadlines.emplace(expiresAtUs, reservationId);
         _sessionLeases[session].insert(reservationId);
-        _leases.emplace(reservationId, Lease{handle, dataId, expectedHash, bytes, expiry, session});
+        _leases.emplace(reservationId, Lease{handle, dataId, expectedHash, bytes, expiry, session, parentHash, generation});
     } catch (...) {
         auto owner = _sessionLeases.find(session);
         if (owner != _sessionLeases.end()) {
@@ -110,6 +113,13 @@ void MemoryStore::destroy(const autil::StringView &, void *value, const autil::C
         auto found = observer->entries.find(entry->id);
         if (found != observer->entries.end() && found->second == entry) { observer->entries.erase(found); }
         if (entry->indexedExpiry) { observer->expirations.erase(entry->expiry); }
+        if (!entry->parentHash.empty()) {
+            auto owner = observer->files.find(entry->parentHash);
+            if (owner != observer->files.end()) {
+                owner->second.erase(entry);
+                if (owner->second.empty()) { observer->files.erase(owner); }
+            }
+        }
     }
     if (observer && observer->enabled && observer->callback && entry->removalReason != "replace"
         && entry->removalReason != "quota_commit") {
@@ -120,7 +130,8 @@ void MemoryStore::destroy(const autil::StringView &, void *value, const autil::C
 
 StoreResult MemoryStore::put(const std::string &id, const std::string &bytes,
                              const std::string &expectedHash, int64_t expiresAtUs, bool replace,
-                             const std::string &reservationId, int64_t nowUs, const std::string &generation) {
+                             const std::string &reservationId, int64_t nowUs, const std::string &generation,
+                             const std::string &parentHash, const std::string &filePath, uint64_t fileEndOffset, uint64_t fileChunkCount) {
     if (id.empty() || expiresAtUs <= 0 || sha256(bytes) != expectedHash) {
         return StoreResult::CORRUPT;
     }
@@ -132,11 +143,17 @@ StoreResult MemoryStore::put(const std::string &id, const std::string &bytes,
     entry->chunk = id.compare(0, 6, "chunk:") == 0;
     entry->id = id;
     entry->generation = generation;
+    entry->parentHash = parentHash;
+    entry->filePath = filePath;
+    entry->fileEndOffset = fileEndOffset;
+    entry->fileChunkCount = fileChunkCount;
     entry->bytes = bytes;
     entry->hash = expectedHash;
     entry->expiresAtUs = expiresAtUs;
     const size_t charge = sizeof(Entry) + entry->bytes.capacity() + entry->hash.capacity()
         + entry->id.capacity() + entry->generation.capacity() + id.size()
+        + entry->parentHash.capacity() + entry->filePath.capacity()
+        + (parentHash.empty() ? 0 : parentHash.size() + 24 * sizeof(void *))
         + 2 * (sizeof(std::string) + sizeof(int64_t) + 5 * sizeof(void *)) + 2;
     // Serialize immutable publication with erase, never across network calls.
     autil::ScopedLock lock(_writeLock);
@@ -177,6 +194,7 @@ StoreResult MemoryStore::put(const std::string &id, const std::string &bytes,
         _removals->entries[id] = published;
         published->expiry = _removals->expirations.emplace(expiresAtUs, published);
         published->indexedExpiry = true;
+        if (!parentHash.empty()) { _removals->files[parentHash].insert(published); }
     } catch (...) {
         _cache->Erase(id);
         _cache->Release(handle);
@@ -254,12 +272,71 @@ size_t MemoryStore::expire(int64_t nowUs, size_t maxEntries) {
 
 size_t MemoryStore::erasePrefix(const std::string &prefix, const std::string &generation) {
     autil::ScopedLock lock(_writeLock);
+    for (auto it = _leases.begin(); it != _leases.end();) {
+        auto lease = it++;
+        if (lease->second.dataId.compare(0, prefix.size(), prefix) == 0
+            && (lease->second.generation.empty() || lease->second.generation == generation)) {
+            releaseLease(lease, "delete");
+        }
+    }
     std::vector<std::string> ids;
     {
         autil::ScopedLock directoryLock(_removals->directoryLock);
         for (auto it = _removals->entries.lower_bound(prefix);
              it != _removals->entries.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it) {
             if (it->second->generation == generation) { ids.push_back(it->first); }
+        }
+    }
+    for (const auto &id : ids) { eraseEntry(id, "delete"); }
+    return ids.size();
+}
+
+std::vector<MemoryStore::StoredFile> MemoryStore::listFiles(
+        const std::string &parentHash, const std::string &generation, int64_t nowUs) {
+    autil::ScopedLock lock(_writeLock);
+    struct Candidate { std::string id, hash, path, generation; size_t bytes; uint64_t end, count; };
+    std::vector<Candidate> candidates;
+    {
+        autil::ScopedLock directoryLock(_removals->directoryLock);
+        auto owner = _removals->files.find(parentHash);
+        if (owner == _removals->files.end()) { return {}; }
+        for (const auto *entry : owner->second) {
+            if (entry->chunk && (generation.empty() || entry->generation == generation)) {
+                candidates.push_back({entry->id, entry->hash, entry->filePath, entry->generation,
+                                      entry->bytes.size(), entry->fileEndOffset, entry->fileChunkCount});
+            }
+        }
+    }
+    std::map<std::pair<std::string, std::string>, StoredFile> files;
+    for (const auto &entry : candidates) {
+        if (contains(entry.id, entry.hash, entry.bytes, nowUs)) {
+            auto &file = files[{entry.path, entry.generation}];
+            file.filePath = entry.path;
+            file.generation = entry.generation;
+            file.chunkCount = std::max(file.chunkCount, entry.count);
+            file.totalBytes = std::max(file.totalBytes, entry.end);
+        }
+    }
+    std::vector<StoredFile> result;
+    for (const auto &file : files) { result.push_back(file.second); }
+    return result;
+}
+
+size_t MemoryStore::eraseFiles(const std::string &parentHash, const std::string &generation) {
+    autil::ScopedLock lock(_writeLock);
+    for (auto it = _leases.begin(); it != _leases.end();) {
+        auto lease = it++;
+        if (lease->second.parentHash == parentHash && lease->second.generation == generation) {
+            releaseLease(lease, "delete");
+        }
+    }
+    std::vector<std::string> ids;
+    {
+        autil::ScopedLock directoryLock(_removals->directoryLock);
+        const auto owner = _removals->files.find(parentHash);
+        if (owner == _removals->files.end()) { return 0; }
+        for (const auto *entry : owner->second) {
+            if (entry->generation == generation) { ids.push_back(entry->id); }
         }
     }
     for (const auto &id : ids) { eraseEntry(id, "delete"); }

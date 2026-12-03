@@ -63,6 +63,10 @@ std::shared_ptr<OperationData> copyRequest(const OperationData &source, uint64_t
     target->chunk = source.chunk;
     target->bytes = source.bytes;
     target->chunks = source.chunks;
+    target->parentHash = source.parentHash;
+    target->filePath = source.filePath;
+    target->groupGeneration = source.groupGeneration;
+    target->files = source.files;
     target->requestId = id;
     return target;
 }

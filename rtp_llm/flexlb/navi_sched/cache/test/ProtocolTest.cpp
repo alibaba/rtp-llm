@@ -43,5 +43,28 @@ TEST(CacheProtocolTest, KeyIdentityAndEncoding) {
     EXPECT_EQ("d083dd187ccfac72d369bb5922c2ceeaa78fca0b48632e9df0a2834abd25932d", vector.hash());
 }
 
+TEST(CacheProtocolTest, FileIdentityContainsAllParentFieldsAndNormalizedPath) {
+    NaviSchedCacheKey parent;
+    parent.tenantId = "tenant";
+    parent.namespaceName = "namespace";
+    parent.key = "query";
+    parent.attributes = {{"model", "weights-a"}};
+    const auto original = parent.hash();
+    auto file = parent;
+    file.filePath = "state/a.bin";
+    EXPECT_EQ(fileKeyHash(original, "state/a.bin"), file.hash());
+    EXPECT_NE(original, file.hash());
+    auto other = file;
+    other.filePath = "state/b.bin";
+    EXPECT_NE(file.hash(), other.hash());
+    other = file;
+    other.attributes["model"] = "weights-b";
+    EXPECT_NE(file.hash(), other.hash());
+    file.filePath.clear();
+    EXPECT_EQ(original, file.hash());
+    EXPECT_THROW(fileKeyHash(original, "../state"), std::invalid_argument);
+    EXPECT_THROW(fileKeyHash(original, "state//a"), std::invalid_argument);
+}
+
 } // namespace cache
 } // namespace navi_sched

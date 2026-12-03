@@ -12,6 +12,7 @@ struct NaviSchedCacheKey {
     std::string namespaceName;
     std::string key;
     std::map<std::string, std::string> attributes;
+    std::string filePath;
 
     // Recomputed from the current fields; callers cannot supply the lookup digest.
     std::string encode() const;
@@ -20,6 +21,7 @@ struct NaviSchedCacheKey {
 
 namespace cache {
 std::string sha256(const std::string &bytes);
+std::string fileKeyHash(const std::string &parentHash, const std::string &filePath);
 void appendUint64(std::string &bytes, uint64_t value);
 void appendField(std::string &bytes, const std::string &value);
 } // namespace cache

@@ -1,8 +1,10 @@
 #include <algorithm>
+#include <limits>
 #include <cstdlib>
 #include <stdexcept>
 
 #include "autil/TimeUtility.h"
+#include "autil/legacy/jsonizable.h"
 #include "common/Metrics.h"
 #include "resource/StoreR.h"
 #include "aios/navi_sched/cache/proto/Health.pb.h"
@@ -63,7 +65,7 @@ std::shared_ptr<OperationData> StoreR::execute(const OperationData &request, uin
                     reply->status == 0 ? request.bytes.size() + reply->bytes.size() : 0,
                     (autil::TimeUtility::monotonicTimeUs() - begin) / 1000.0);
     reportCapacity(reporter, _containerBytes - _executionReserveBytes, reply->availableBytes);
-    if (request.action == Action::PUT || request.action == Action::RESERVE || request.action == Action::DELETE_GENERATION) {
+    if (request.action == Action::PUT || request.action == Action::RESERVE || request.action == Action::DELETE_GENERATION || request.action == Action::DELETE_FILES) {
         publishCapacity();
     }
     return reply;
@@ -125,29 +127,109 @@ void StoreR::publishCapacity(bool force) {
 std::shared_ptr<OperationData> StoreR::executeImpl(const OperationData &request, uint64_t session) {
     if (request.action == Action::CAPACITY) { return capacityEvent(); }
     auto reply = std::make_shared<OperationData>();
+    reply->version = request.version;
+    reply->parentHash = request.parentHash;
+    reply->filePath = request.filePath;
+    reply->groupGeneration = request.groupGeneration;
     reply->action = request.action;
     reply->keyHash = request.keyHash;
     reply->generation = request.generation;
     reply->recordId = request.recordId;
     const int64_t now = autil::TimeUtility::monotonicTimeUs();
     reply->status = static_cast<uint32_t>(StoreResult::MISS);
-    if (!_store || request.version != 2 || request.keyHash.size() != 64) { return reply; }
+    if (!_store || (request.version != 2 && request.version != 3) || request.keyHash.size() != 64) { return reply; }
+    const bool fileRequest = request.version == 3;
+    const bool parentRequest = request.action == Action::LIST_FILES || request.action == Action::DELETE_FILES;
+    if (fileRequest) {
+        if (request.parentHash.size() != 64 || request.groupGeneration.size() > 256) { return reply; }
+        if (parentRequest) {
+            if (request.keyHash != request.parentHash || !request.filePath.empty()) { return reply; }
+        } else {
+            try {
+                if (request.keyHash != fileKeyHash(request.parentHash, request.filePath)) { return reply; }
+            } catch (const std::invalid_argument &) { return reply; }
+            if (request.action != Action::LIST && (request.groupGeneration.empty()
+                || request.generation != request.groupGeneration)) { return reply; }
+        }
+    } else if (parentRequest) { return reply; }
+    const std::string parentMarkerPrefix = "parent_deleted:" + request.parentHash + ":";
+    const std::string parentLatestId = "parent_last_deleted:" + request.parentHash;
+    const auto parentDeleted = [&](const std::string &generation) {
+        std::string marker;
+        return fileRequest && _store->get(parentMarkerPrefix + generation, "", now, marker) == StoreResult::OK;
+    };
+    if (parentRequest) {
+        autil::ScopedLock lock(_catalogLock);
+        if (request.action == Action::LIST_FILES) {
+            if (request.recordId == "check_generation") {
+                if (request.groupGeneration.empty()) { return reply; }
+                reply->generation = request.groupGeneration;
+                reply->recordId = parentDeleted(request.groupGeneration) ? "deleted" : "not_deleted";
+            } else {
+                _store->get(parentLatestId, "", now, reply->generation);
+                for (const auto &file : _store->listFiles(request.parentHash, request.groupGeneration, now)) {
+                    if (!parentDeleted(file.generation)) {
+                        reply->files.push_back({file.filePath, fileKeyHash(request.parentHash, file.filePath),
+                                                file.generation, file.chunkCount, file.totalBytes});
+                    }
+                }
+                if (reply->files.size() > 16384) {
+                    reply->files.clear(); reply->status = static_cast<uint32_t>(StoreResult::FULL); return reply;
+                }
+            }
+            reply->status = static_cast<uint32_t>(StoreResult::OK);
+            return reply;
+        }
+        std::vector<std::string> groups;
+        if (!request.groupGeneration.empty()) { groups.push_back(request.groupGeneration); }
+        else {
+            if (request.bytes.empty() || request.bytes.size() > 4 * 1024 * 1024) { return reply; }
+            try { autil::legacy::FromJsonString(groups, request.bytes); }
+            catch (...) { return reply; }
+        }
+        if (groups.empty() || groups.size() > 16384 || std::any_of(groups.begin(), groups.end(), [](const auto &group) {
+                return group.empty() || group.size() > 256;
+            })) { return reply; }
+        std::sort(groups.begin(), groups.end());
+        groups.erase(std::unique(groups.begin(), groups.end()), groups.end());
+        auto result = StoreResult::OK;
+        for (const auto &group : groups) {
+            result = _store->put(parentLatestId, group, sha256(group), now + _ttlUs, true, "", now);
+            if (result == StoreResult::OK) {
+                result = _store->put(parentMarkerPrefix + group, "deleted", sha256("deleted"),
+                                     now + _ttlUs, false, "", now);
+            }
+            if (result != StoreResult::OK) { break; }
+            _store->eraseFiles(request.parentHash, group);
+        }
+        reply->status = static_cast<uint32_t>(result);
+        return reply;
+    }
     const std::string chunkPrefix = "chunk:" + request.keyHash + ":";
     const std::string reservationId = "reserve:" + std::to_string(session) + ":" + request.keyHash + ":" + request.recordId;
     if (request.action == Action::RESERVE) {
         const auto &chunk = request.chunk;
-        if (request.recordId != chunk.chainHash || chunk.keyHash != request.keyHash ||
+        if ((fileRequest && chunk.index == std::numeric_limits<uint64_t>::max())
+            || request.recordId != chunk.chainHash || chunk.keyHash != request.keyHash ||
             chunk.generation != request.generation || chunk.length > 8 * 1024 * 1024 ||
             chunk.chainHash != chunk.calculateHash()) {
             reply->status = static_cast<uint32_t>(StoreResult::CORRUPT);
             return reply;
         }
+        autil::ScopedLock lock(_catalogLock);
+        if (parentDeleted(request.groupGeneration)) { return reply; }
+        std::string deleted;
+        if (_store->get("deleted:" + request.keyHash + ":" + request.generation, "", now, deleted) == StoreResult::OK) {
+            return reply;
+        }
         reply->status = static_cast<uint32_t>(_store->reserve(
             reservationId, chunkPrefix + chunk.chainHash, chunk.contentHash, chunk.length,
-            now, now + std::min<int64_t>(_ttlUs, 30000000LL), session));
+            now, now + std::min<int64_t>(_ttlUs, 30000000LL), session,
+            request.parentHash, request.generation));
         return reply;
     }
     if (request.action == Action::GET) {
+        if (parentDeleted(request.groupGeneration)) { return reply; }
         const auto &chunk = request.chunk;
         if (chunk.keyHash != request.keyHash || chunk.generation != request.generation ||
             chunk.chainHash != request.recordId || chunk.chainHash != chunk.calculateHash()) {
@@ -161,7 +243,8 @@ std::shared_ptr<OperationData> StoreR::executeImpl(const OperationData &request,
     }
     if (request.action == Action::PUT) {
         const auto &chunk = request.chunk;
-        if (request.recordId != chunk.chainHash || request.bytes.size() > 8 * 1024 * 1024 || chunk.keyHash != request.keyHash ||
+        if ((fileRequest && chunk.index == std::numeric_limits<uint64_t>::max())
+            || request.recordId != chunk.chainHash || request.bytes.size() > 8 * 1024 * 1024 || chunk.keyHash != request.keyHash ||
             chunk.generation != request.generation || chunk.length != request.bytes.size() ||
             chunk.chainHash != chunk.calculateHash()) {
             reply->status = static_cast<uint32_t>(StoreResult::CORRUPT);
@@ -170,7 +253,8 @@ std::shared_ptr<OperationData> StoreR::executeImpl(const OperationData &request,
         // Data hashing and copying do not hold the directory lock. A racing
         // deletion is checked again before the new chunk becomes discoverable.
         const auto result = _store->put(chunkPrefix + chunk.chainHash, request.bytes,
-                                        chunk.contentHash, now + _ttlUs, false, reservationId, now, request.generation);
+                                        chunk.contentHash, now + _ttlUs, false, reservationId, now, request.generation,
+                                        request.parentHash, request.filePath, chunk.offset + chunk.length, chunk.index + 1);
         if (result != StoreResult::OK) { reply->status = static_cast<uint32_t>(result); return reply; }
     }
     constexpr size_t BUCKET_COUNT = 64;
@@ -190,7 +274,8 @@ std::shared_ptr<OperationData> StoreR::executeImpl(const OperationData &request,
             return StoreResult::OK;
         }
         const auto encoded = catalog.encode();
-        return _store->put(catalogId(bucket), encoded, sha256(encoded), now + _ttlUs, true);
+        return _store->put(catalogId(bucket), encoded, sha256(encoded), now + _ttlUs, true, "", now,
+                           request.generation, request.parentHash, request.filePath);
     };
     autil::ScopedLock lock(_catalogLock);
     const std::string deletedId = "deleted:" + request.keyHash + ":" + request.generation;
@@ -201,7 +286,8 @@ std::shared_ptr<OperationData> StoreR::executeImpl(const OperationData &request,
             std::string marker;
             const auto result = _store->get(deletedId, "", now, marker);
             if (result == StoreResult::OK || result == StoreResult::MISS) {
-                reply->recordId = result == StoreResult::OK ? "deleted" : "not_deleted";
+                reply->recordId = result == StoreResult::OK || parentDeleted(request.generation)
+                    ? "deleted" : "not_deleted";
                 reply->status = static_cast<uint32_t>(StoreResult::OK);
             }
             return reply;
@@ -209,11 +295,19 @@ std::shared_ptr<OperationData> StoreR::executeImpl(const OperationData &request,
         // An empty catalog on this node can still veto stale chunks on a rejoined node.
         const auto marker = _store->get(latestDeletionId, "", now, reply->generation);
         if (marker != StoreResult::MISS && marker != StoreResult::OK) { return reply; }
+        if (fileRequest) {
+            std::string parentGeneration;
+            if (_store->get(parentLatestId, "", now, parentGeneration) == StoreResult::OK) {
+                reply->generation = parentGeneration;
+            }
+        }
         for (size_t bucket = 0; bucket < BUCKET_COUNT; ++bucket) {
             OperationData catalog;
             readCatalog(bucket, catalog);
             for (const auto &chunk : catalog.chunks) {
-                if (_store->contains(chunkPrefix + chunk.chainHash, chunk.contentHash, chunk.length, now)) {
+                if ((!fileRequest || request.groupGeneration.empty() || chunk.generation == request.groupGeneration)
+                    && !parentDeleted(chunk.generation)
+                    && _store->contains(chunkPrefix + chunk.chainHash, chunk.contentHash, chunk.length, now)) {
                     reply->chunks.push_back(chunk);
                 }
             }
@@ -250,7 +344,7 @@ std::shared_ptr<OperationData> StoreR::executeImpl(const OperationData &request,
     }
     if (request.action != Action::PUT) { return reply; }
     std::string deleted;
-    if (_store->get(deletedId, "", now, deleted) == StoreResult::OK) {
+    if (parentDeleted(request.groupGeneration) || _store->get(deletedId, "", now, deleted) == StoreResult::OK) {
         _store->erase(chunkPrefix + request.chunk.chainHash);
         return reply;
     }

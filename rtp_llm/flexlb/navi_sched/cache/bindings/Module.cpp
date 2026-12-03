@@ -21,8 +21,10 @@ PYBIND11_MODULE(_navi_sched_cache_core, m) {
         .def_readwrite("namespace_name", &NaviSchedCacheKey::namespaceName)
         .def_readwrite("key", &NaviSchedCacheKey::key)
         .def_readwrite("attributes", &NaviSchedCacheKey::attributes)
+        .def_readwrite("file_path", &NaviSchedCacheKey::filePath)
         .def("hash", &NaviSchedCacheKey::hash)
         .def("encode", [](const NaviSchedCacheKey &key) { return py::bytes(key.encode()); });
+    m.def("_file_key_hash", &fileKeyHash);
     py::class_<Chunk>(m, "_Chunk")
         .def(py::init<>())
         .def_readwrite("version", &Chunk::version)
@@ -49,7 +51,8 @@ PYBIND11_MODULE(_navi_sched_cache_core, m) {
     py::enum_<Action>(m, "_Action")
         .value("PUT", Action::PUT).value("LIST", Action::LIST)
         .value("GET", Action::GET).value("DELETE_GENERATION", Action::DELETE_GENERATION)
-        .value("RESERVE", Action::RESERVE).value("CAPACITY", Action::CAPACITY);
+        .value("RESERVE", Action::RESERVE).value("CAPACITY", Action::CAPACITY)
+        .value("LIST_FILES", Action::LIST_FILES).value("DELETE_FILES", Action::DELETE_FILES);
     m.attr("_STATUS_FULL") = py::int_(static_cast<uint32_t>(StoreResult::FULL));
     py::class_<PrefixCollector>(m, "_PrefixCollector")
         .def(py::init<const NaviSchedCacheKey &>())
@@ -62,8 +65,19 @@ PYBIND11_MODULE(_navi_sched_cache_core, m) {
                 collector.add(reply->chunk, reply->bytes);
         }, py::call_guard<py::gil_scoped_release>())
         .def("finish", &PrefixCollector::finish, py::call_guard<py::gil_scoped_release>());
+    py::class_<FileInfo>(m, "_FileInfo")
+        .def_readonly("file_path", &FileInfo::filePath)
+        .def_readonly("key_hash", &FileInfo::keyHash)
+        .def_readonly("generation", &FileInfo::generation)
+        .def_readonly("chunk_count", &FileInfo::chunkCount)
+        .def_readonly("total_bytes", &FileInfo::totalBytes);
     py::class_<OperationData, std::shared_ptr<OperationData>>(m, "_Operation")
         .def(py::init<>())
+        .def_readwrite("version", &OperationData::version)
+        .def_readwrite("parent_hash", &OperationData::parentHash)
+        .def_readwrite("file_path", &OperationData::filePath)
+        .def_readwrite("group_generation", &OperationData::groupGeneration)
+        .def_readonly("files", &OperationData::files)
         .def_readwrite("action", &OperationData::action)
         .def_readwrite("status", &OperationData::status)
         .def_readwrite("key_hash", &OperationData::keyHash)

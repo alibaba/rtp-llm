@@ -8,6 +8,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "autil/Lock.h"
 #include "autil/cache/cache.h"
@@ -26,18 +27,29 @@ public:
     ~MemoryStore();
     StoreResult reserve(const std::string &reservationId, const std::string &dataId,
                         const std::string &expectedHash, size_t bytes,
-                        int64_t nowUs, int64_t expiresAtUs, uint64_t session = 0);
+                        int64_t nowUs, int64_t expiresAtUs, uint64_t session = 0,
+                        const std::string &parentHash = "", const std::string &generation = "");
     void releaseSession(uint64_t session);
     StoreResult put(const std::string &id, const std::string &bytes,
                     const std::string &expectedHash, int64_t expiresAtUs, bool replace = false,
                     const std::string &reservationId = "", int64_t nowUs = 0,
-                    const std::string &generation = "");
+                    const std::string &generation = "", const std::string &parentHash = "",
+                    const std::string &filePath = "", uint64_t fileEndOffset = 0, uint64_t fileChunkCount = 0);
     StoreResult get(const std::string &id, const std::string &expectedHash,
                     int64_t nowUs, std::string &bytes);
     bool contains(const std::string &id, const std::string &expectedHash,
                   size_t expectedBytes, int64_t nowUs) const;
     void erase(const std::string &id);
     size_t erasePrefix(const std::string &prefix, const std::string &generation);
+    struct StoredFile {
+        std::string filePath;
+        std::string generation;
+        uint64_t chunkCount = 0;
+        uint64_t totalBytes = 0;
+    };
+    std::vector<StoredFile> listFiles(const std::string &parentHash, const std::string &generation,
+                                    int64_t nowUs);
+    size_t eraseFiles(const std::string &parentHash, const std::string &generation);
     size_t expire(int64_t nowUs, size_t maxEntries = 4096);
     void setCapacity(size_t capacityBytes);
     size_t usedBytes() const;
@@ -52,6 +64,7 @@ private:
         autil::ThreadMutex directoryLock;
         std::map<std::string, Entry *> entries;
         Expirations expirations;
+        std::map<std::string, std::set<Entry *>> files;
     };
     struct Entry {
         std::shared_ptr<RemovalObserver> observer;
@@ -59,6 +72,10 @@ private:
         bool chunk = false;
         std::string id;
         std::string generation;
+        std::string parentHash;
+        std::string filePath;
+        uint64_t fileEndOffset = 0;
+        uint64_t fileChunkCount = 0;
         bool indexedExpiry = false;
         Expirations::iterator expiry;
         std::string bytes;
@@ -74,6 +91,8 @@ private:
         size_t bytes;
         Deadlines::iterator expiry;
         uint64_t session;
+        std::string parentHash;
+        std::string generation;
     };
     using Leases = std::map<std::string, Lease>;
     void releaseLease(Leases::iterator lease, const std::string &reason = "quota_commit");

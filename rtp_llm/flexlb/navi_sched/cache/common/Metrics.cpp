@@ -128,6 +128,9 @@ void refreshIdleRates(const kmonitor::MetricsReporterPtr &reporter) {
 void reportOperation(const kmonitor::MetricsReporterPtr &reporter, uint32_t action,
                      uint32_t status, size_t bytes, double latencyMs) {
     if (!reporter) { return; }
+    // File enumeration and whole-request deletion share the established metadata/delete views.
+    if (action == 6) { action = 1; }
+    if (action == 7) { action = 3; }
     const kmonitor::MetricsTags tags(std::map<std::string, std::string>{
         {"operation", std::to_string(action)}, {"status", std::to_string(status)}});
     reporter->report(1, "cache.operation_qps", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);

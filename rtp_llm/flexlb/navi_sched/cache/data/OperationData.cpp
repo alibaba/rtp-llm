@@ -49,6 +49,16 @@ void OperationData::serialize(autil::DataBuffer &buffer) const {
     buffer.write(bytes);
     buffer.write(static_cast<uint32_t>(chunks.size()));
     for (const auto &value : chunks) { writeChunk(buffer, value); }
+    if (version == 3) {
+        buffer.write(parentHash);
+        buffer.write(filePath);
+        buffer.write(groupGeneration);
+        buffer.write(static_cast<uint32_t>(files.size()));
+        for (const auto &file : files) {
+            buffer.write(file.filePath); buffer.write(file.keyHash); buffer.write(file.generation);
+            buffer.write(file.chunkCount); buffer.write(file.totalBytes);
+        }
+    }
 }
 
 void OperationData::deserialize(autil::DataBuffer &buffer) {
@@ -56,7 +66,8 @@ void OperationData::deserialize(autil::DataBuffer &buffer) {
     uint32_t count = 0;
     buffer.read(version);
     buffer.read(operation);
-    if (version != 2 || operation > static_cast<uint32_t>(Action::CAPACITY)) {
+    if ((version != 2 && version != 3)
+        || operation > static_cast<uint32_t>(version == 3 ? Action::DELETE_FILES : Action::CAPACITY)) {
         throw std::invalid_argument("unsupported cache operation");
     }
     action = static_cast<Action>(operation);
@@ -74,6 +85,21 @@ void OperationData::deserialize(autil::DataBuffer &buffer) {
     }
     chunks.resize(count);
     for (auto &value : chunks) { readChunk(buffer, value); }
+    if (version == 3) {
+        buffer.read(parentHash); buffer.read(filePath); buffer.read(groupGeneration);
+        buffer.read(count);
+        if (count > 16384 || filePath.size() > 4096 || groupGeneration.size() > 256) {
+            throw std::invalid_argument("file operation exceeds wire limit");
+        }
+        files.resize(count);
+        for (auto &file : files) {
+            buffer.read(file.filePath); buffer.read(file.keyHash); buffer.read(file.generation);
+            buffer.read(file.chunkCount); buffer.read(file.totalBytes);
+            if (file.filePath.size() > 4096 || file.keyHash.size() != 64 || file.generation.size() > 256) {
+                throw std::invalid_argument("invalid file metadata");
+            }
+        }
+    }
 }
 
 std::string OperationData::encode() const {
