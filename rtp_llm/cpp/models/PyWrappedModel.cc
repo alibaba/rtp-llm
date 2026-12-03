@@ -1369,7 +1369,8 @@ torch::Tensor PyWrappedModel::computeLogits(const torch::Tensor& hidden) {
                     logits = py::reinterpret_borrow<py::object>(project_fn)(hidden, verify_head_packed_)
                                  .cast<torch::Tensor>();
                 } else if (draft_fp8_weight_.defined() && hidden.dim() == 2 && hidden.is_contiguous()
-                           && hidden.scalar_type() == torch::kBFloat16 && hidden.size(1) == kernel.size(1)) {
+                           && hidden.scalar_type() == torch::kBFloat16 && hidden.size(0) > 0
+                           && hidden.size(0) <= kMaxDraftPtpcLmHeadRows && hidden.size(1) == kernel.size(1)) {
                     py::gil_scoped_acquire gil;
                     static py::handle      draft_project_fn =
                         py::object(py::module_::import("rtp_llm.models_py.kernels.rocm.fp8_kernel")

@@ -171,8 +171,9 @@ private:
     // Methods absorbed from GptModel
 #if USING_ROCM
     torch::Tensor verify_head_packed_;
-    torch::Tensor draft_fp8_weight_;
-    torch::Tensor draft_fp8_scales_;
+    static constexpr int64_t kMaxDraftPtpcLmHeadRows = 64;
+    torch::Tensor            draft_fp8_weight_;
+    torch::Tensor            draft_fp8_scales_;
 #endif
     torch::Tensor   computeLogits(const torch::Tensor& hidden);
     torch::Tensor   tpSyncEmbeddingOrLogits(const torch::Tensor& input);
@@ -634,12 +635,14 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         const bool is_atom_draft_decode_role =
             params.model_id == 1
             && (graph_params.role == CudaGraphRole::DECODE || graph_params.role == CudaGraphRole::MTP_DRAFT_PREFILL)
-            && params.parallelism_config.role_type == RoleType::DECODE && params.parallelism_config.tp_size == 2
+            && (params.parallelism_config.role_type == RoleType::DECODE
+                || params.parallelism_config.role_type == RoleType::PDFUSION)
+            && params.parallelism_config.tp_size == 2
             && py::str(py_instance.attr("__class__").attr("__module__")).cast<std::string>().rfind("atom.", 0) == 0;
         if (!draft_fp8_weight_.defined() && is_atom_draft_decode_role && weights_.lm_head
             && weights_.lm_head->kernel.defined()) {
             const char* enable = std::getenv("RTP_LLM_ROCM_DRAFT_PTPC_LM_HEAD");
-            if (enable && std::string(enable) == "1") {
+            if (!enable || std::string(enable) != "0") {
                 const auto& w = weights_.lm_head->kernel;
                 if (w.scalar_type() == torch::kBFloat16 && w.dim() == 2 && w.size(0) == 124160 && w.size(1) == 2560) {
                     py::gil_scoped_acquire gil;
@@ -649,8 +652,9 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                         auto tensors      = packed.template cast<py::tuple>();
                         draft_fp8_weight_ = tensors[0].template cast<torch::Tensor>();
                         draft_fp8_scales_ = tensors[1].template cast<torch::Tensor>();
-                        RTP_LLM_LOG_INFO("ROCm ATOM PD draft PTPC head prepared (role=%d)",
-                                         static_cast<int>(graph_params.role));
+                        RTP_LLM_LOG_INFO("ROCm ATOM draft PTPC head prepared (role=%d, role_type=%d)",
+                                         static_cast<int>(graph_params.role),
+                                         static_cast<int>(params.parallelism_config.role_type));
                     }
                 }
             }
@@ -668,7 +672,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                 params.sp_config.gen_num_per_cycle - 1, [this, draft_fp8_weight, draft_fp8_scales, pd_decode = params.parallelism_config.role_type == RoleType::DECODE](const torch::Tensor& hidden) {
                     // This branch's computeLogits already includes TP gather and FP32 promotion.
                     torch::Tensor logits;
-                    if (draft_fp8_weight.defined()) {
+                    if (draft_fp8_weight.defined() && hidden.dim() == 2 && hidden.size(0) > 0 && hidden.size(0) <= kMaxDraftPtpcLmHeadRows) {
                         {
                             py::gil_scoped_acquire gil;
                             static py::handle      draft_project_fn =
