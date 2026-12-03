@@ -11,11 +11,15 @@ import torch.multiprocessing as mp
 
 from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.loop_swa_mla_cp import (
     MAX_SELECTED_QUERY_ROWS,
+    _read_owned_packed_rows,
     choose_dense_cp_kv,
+    cp_kv_lookahead_bytes,
     exchange_selected_cp_kv,
     join_loop_cp_indices,
+    prefer_dense_loop_history,
     prepare_cp_kv_exchange,
     prepare_cp_kv_selection,
+    prepare_cp_kv_selection_pair,
     selected_cp_tile_fits,
     selected_g_workspace_rows,
     upconvert_contiguous_mla_rows,
@@ -87,6 +91,52 @@ def _selected_cp_worker(rank, world_size, rendezvous):
             for dest, rows in enumerate(selections)
             if dest != rank
         )
+        def check_exchange(candidate, reference, reference_exchange, reference_payload):
+            torch.testing.assert_close(candidate.indices, reference.indices)
+            torch.testing.assert_close(
+                candidate.rank_major_rows, reference.rank_major_rows
+            )
+            for name in (
+                "ask_sizes", "serve_sizes", "max_ask", "max_serve", "remote_rows"
+            ):
+                assert getattr(candidate, name) == getattr(reference, name)
+            result = prepare_cp_kv_exchange(candidate, owner_stride, dist.group.WORLD)
+            torch.testing.assert_close(result.owned_rows, reference_exchange.owned_rows)
+            rows = exchange_selected_cp_kv(
+                result, pages, table, starts, dist.group.WORLD
+            )
+            torch.testing.assert_close(rows, reference_payload)
+
+        # The second tile has different duplicate IDs, responders and an empty
+        # query rank, so swapping either the tile or source axes changes bytes.
+        second_topk = torch.tensor(
+            selections[(rank + 1) % world_size], dtype=torch.int32
+        ).reshape(-1, 4)
+        second_ref = prepare_cp_kv_selection(
+            second_topk, owner_stride, dist.group.WORLD
+        )
+        second_exchange = prepare_cp_kv_exchange(
+            second_ref, owner_stride, dist.group.WORLD
+        )
+        second_rows = exchange_selected_cp_kv(
+            second_exchange, pages, table, starts, dist.group.WORLD
+        )
+        with (
+            patch.object(
+                dist, "all_gather_into_tensor", wraps=dist.all_gather_into_tensor
+            ) as counts,
+            patch.object(
+                dist, "all_to_all_single", wraps=dist.all_to_all_single
+            ) as transfers,
+        ):
+            current, following = prepare_cp_kv_selection_pair(
+                topk, second_topk, owner_stride, dist.group.WORLD
+            )
+            check_exchange(current, selection, exchange, gathered)
+            check_exchange(following, second_ref, second_exchange, second_rows)
+            assert counts.call_count == 1
+            assert transfers.call_count == 4
+
         # A completely idle tile takes the same collective path on all ranks.
         idle = prepare_cp_kv_selection(topk[:0], owner_stride, dist.group.WORLD)
         idle_exchange = prepare_cp_kv_exchange(idle, owner_stride, dist.group.WORLD)
@@ -255,9 +305,13 @@ def _selected_cp_native_worker(
             padded_queries,
             54,
         )
+        tile_rows = 16 if provider_packed else 8
         with (
             patch.object(cp, "_get_group", return_value=dist.group.WORLD),
-            patch.object(cp, "MAX_SELECTED_QUERY_ROWS", 16),
+            patch.object(cp, "MAX_SELECTED_QUERY_ROWS", tile_rows),
+            patch.object(
+                cp, "prepare_cp_kv_selection_pair", wraps=cp.prepare_cp_kv_selection_pair
+            ) as pairs,
             patch.object(
                 cp,
                 "choose_dense_cp_kv",
@@ -269,13 +323,59 @@ def _selected_cp_native_worker(
             ),
         ):
             selected = impl._attend_loop_cp_selected_bf16(*args, selection_source=topk)
-            assert len(impl._loop_cp_selection_plan.tiles) == 2
+            assert len(impl._loop_cp_selection_plan.tiles) == (
+                padded_queries + tile_rows - 1
+            ) // tile_rows
+            assert pairs.call_count == int(not provider_packed)
             with patch.object(
                 cp, "prepare_cp_kv_selection", side_effect=AssertionError
             ):
                 cached = impl._attend_loop_cp_selected_bf16(
                     *args, selection_source=topk
                 )
+        if world_size == 8 and not all_queries_valid:
+            from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl import (
+                loop_swa_mla_cp,
+            )
+
+            # Exercise the eager early-dense branch on a real NCCL stream.
+            # Empty-Q ranks still supply pages and join before recycling them.
+            stream = torch.cuda.Stream()
+            completed = torch.cuda.Event()
+            impl._glm53_prefill_workspace = object()
+            impl.kv_overlap_stream = lambda: stream
+
+            def gather(cache, _, *, received, rank_major):
+                assert cache is local_cache and rank_major
+                assert torch.cuda.current_stream() == stream
+                local_rows = torch.empty(
+                    (owner_stride, width), dtype=dtype, device=device
+                )
+                upconvert_contiguous_mla_rows(
+                    cache.kv_cache_base[impl.fmha_impl.block_table.flatten().long()],
+                    local_rows,
+                )
+                dist.all_gather_into_tensor(received, local_rows)
+                # Make the read-scope fence observable on the empty-Q ranks.
+                torch.cuda._sleep(5_000_000)
+                completed.record(stream)
+
+            impl.fmha_impl._gather_sharded_kv_cache = gather
+            with (
+                patch.object(cp, "_get_group", return_value=dist.group.WORLD),
+                patch.object(loop_swa_mla_cp, "MAX_SELECTED_QUERY_ROWS", 4),
+                patch.object(
+                    cp.SparseMlaCpImpl, "overlap_kv_projections", property(lambda _: True)
+                ),
+                patch.object(cp, "prepare_cp_kv_selection", side_effect=AssertionError),
+            ):
+                overlapped = impl._attend_loop_cp_selected_bf16(*args)
+            torch.cuda.current_stream().synchronize()
+            assert completed.query()
+            if local_queries:
+                torch.testing.assert_close(overlapped, selected, rtol=0, atol=0)
+            else:
+                assert overlapped is None
         if not local_queries:
             assert cached is selected is None
             return
@@ -330,6 +430,42 @@ def _selection(device):
 
 
 class LoopSwaCpTest(unittest.TestCase):
+    def test_joint_bf16_keeps_the_outer_query_tile_and_row_order(self):
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl import (
+            flashmla_sparse_cp_impl as cp,
+        )
+
+        impl = cp.SparseMlaCpImpl.__new__(cp.SparseMlaCpImpl)
+        impl.fmha_impl = SimpleNamespace(scale=0.25)
+        impl.kv_lora_rank = 2
+        impl._apply_input_bmm = lambda query, _: query
+        impl._apply_output_bmm = lambda output, _: output
+        for rows in (1, 127, 128, 129, 256, 333):
+            with self.subTest(rows=rows):
+                q = torch.arange(rows * 2).reshape(rows, 1, 2)
+                ids = torch.arange(rows).flip(0)
+                topk = torch.arange(rows, dtype=torch.int32)[:, None]
+                window = torch.cat((topk, torch.full_like(topk, -1)), dim=1)
+                fused = torch.zeros(rows * 2, 2)
+                calls = []
+
+                def attention(query, bank, indices, scale, *, d_v):
+                    calls.append(query.shape[0])
+                    torch.testing.assert_close(query, q[ids])
+                    torch.testing.assert_close(indices[:, 0, :1], topk)
+                    torch.testing.assert_close(indices[:, 0, 1], window[:, 0] + rows)
+                    torch.testing.assert_close(indices[:, 0, 2], window[:, 1])
+                    self.assertEqual(bank.data_ptr(), fused.data_ptr())
+                    self.assertEqual((scale, d_v), (0.25, 2))
+                    return query, None, None
+
+                with patch.object(cp, "flash_mla_sparse_fwd", attention, create=True):
+                    result = impl._attend_loop_cp_bf16(
+                        q, ids, fused, topk, window, rows, 54
+                    )
+                self.assertEqual(calls, [rows])
+                torch.testing.assert_close(result, q[ids])
+
     def test_sharded_loop_rejects_graph_before_writing_or_gathering(self):
         from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl import (
             flashmla_sparse_cp_impl as cp,
@@ -417,6 +553,15 @@ class LoopSwaCpTest(unittest.TestCase):
                     history == 128 * 1024,
                 )
 
+    def test_lookahead_memory_is_bounded(self):
+        self.assertEqual(cp_kv_lookahead_bytes(0, 2048), 0)
+        self.assertEqual(cp_kv_lookahead_bytes(256, 2048), (2 * 256 * 2048 + 1) * 4)
+        self.assertEqual(cp_kv_lookahead_bytes(257, 2048), 0)
+        selection = SimpleNamespace(max_ask=0, max_serve=0)
+        capacity = (176 * 1024**2) // 2
+        self.assertTrue(selected_cp_tile_fits(selection, 0, capacity, 656, 2))
+        self.assertFalse(selected_cp_tile_fits(selection, 0, capacity, 656, 2, 4))
+
     def test_combined_indices_retain_padding_and_offset_only_swa(self):
         topk, local = _selection("cpu")
         joined = join_loop_cp_indices(topk, local, swa_offset=4)
@@ -485,6 +630,134 @@ class LoopSwaCpTest(unittest.TestCase):
     "requires SM10x for the sharded CP BF16 sparse kernel",
 )
 class LoopSwaCpNativeTest(unittest.TestCase):
+    def test_prefer_dense_loop_history_uses_shared_query_and_workspace_bounds(self):
+        minimum = 4 * MAX_SELECTED_QUERY_ROWS
+        mib = 1024**2
+        bounds = (640 * mib - 1, 640 * mib, 640 * mib + 1,
+                  896 * mib - 1, 896 * mib, 896 * mib + 1)
+        for cp_size in (2, 4, 8, 16):
+            for query_bound in (minimum - 1, minimum, minimum + 1):
+                for size in bounds:
+                    with self.subTest(cp_size=cp_size, q=query_bound, size=size):
+                        budget = (896 if cp_size == 8 else 640) * mib
+                        self.assertEqual(
+                            prefer_dense_loop_history(query_bound, size, cp_size),
+                            query_bound >= minimum and size <= budget,
+                        )
+
+        # The original traffic probe retains its smaller limit even for
+        # long queries with a sparse plan above the retained metadata budget.
+        selection = SimpleNamespace(remote_rows=2**26)
+        def choose(size):
+            return choose_dense_cp_kv(
+                selection, 4096, 256, 656, size - mib, 2**29,
+                topk=2048, swa_workspace_bytes=mib,
+            )
+
+        self.assertTrue(choose(640 * mib))
+        self.assertFalse(choose(640 * mib + 1))
+        self.assertFalse(choose(896 * mib))
+
+    def test_owner_gather_preserves_all_bytes_and_skips_empty_requests(self):
+        from rtp_llm.models_py.triton_kernels.sparse_mla.cp_cache_fusion import (
+            try_gather_owned_packed_rows,
+        )
+
+        device = torch.device("cuda")
+        pages = (
+            torch.arange(8 * 4 * 672, device=device).byte().view(8, 4, 672)[:, :, :656]
+        )
+        starts = torch.tensor([0, 8, 8], dtype=torch.int32, device=device)
+        table = torch.tensor([[5, 1, 99], [-1, -1, 99], [7, 6, 99]], device=device)[
+            :, :2
+        ]
+        ids = torch.tensor(
+            [9, 0, 7, 8, 4, 3, 11, 7, 2], dtype=torch.int32, device=device
+        )
+        physical = [
+            (7, 1),
+            (5, 0),
+            (1, 3),
+            (7, 0),
+            (1, 0),
+            (5, 3),
+            (7, 3),
+            (1, 3),
+            (5, 2),
+        ]
+        expected = torch.stack([pages[i, j] for i, j in physical])
+        for owner in (ids, ids.long()):
+            actual = try_gather_owned_packed_rows(pages, table, starts, owner)
+            self.assertIsNotNone(actual)
+            self.assertTrue(torch.equal(actual, expected))
+        empty = _read_owned_packed_rows(pages, table, starts, ids[:0])
+        self.assertEqual(empty.shape, (0, 656))
+        # Byte-strided storage cannot be treated as linear packed row bytes.
+        backing = pages.repeat_interleave(2, dim=2)[:, :, ::2]
+        self.assertIsNone(try_gather_owned_packed_rows(backing, table, starts, ids))
+        self.assertTrue(
+            torch.equal(_read_owned_packed_rows(backing, table, starts, ids), expected)
+        )
+
+    def test_join_handles_padding_and_strides_without_changing_global_ids(self):
+        from rtp_llm.models_py.triton_kernels.sparse_mla.cp_cache_fusion import (
+            try_join_loop_indices,
+        )
+
+        for k, w in ((7, 3), (2048, 128)):
+            g = (
+                (torch.arange(3 * (k + 1), device="cuda", dtype=torch.int32) - 2)
+                .view(3, k + 1)[:, :k]
+            )
+            s = (
+                (torch.arange(3 * (w + 1), device="cuda", dtype=torch.int32) - 3)
+                .view(3, w + 1)[:, :w]
+            )
+            expected = torch.cat(
+                (g, torch.where(s >= 0, s + 65536, -1)), dim=1
+            ).unsqueeze(1)
+            self.assertTrue(torch.equal(try_join_loop_indices(g, s, 65536), expected))
+            self.assertTrue(
+                torch.equal(join_loop_cp_indices(g[:0], s[:0], 65536), expected[:0])
+            )
+            # Existing heterogeneous index callers keep native type promotion.
+            self.assertTrue(
+                torch.equal(join_loop_cp_indices(g.long(), s, 65536), expected.long())
+            )
+
+    def test_contiguous_upconvert_reuses_metadata_for_different_tails_and_streams(self):
+        from rtp_llm.ops.compute_ops import rtp_llm_ops
+
+        device = torch.device("cuda")
+        current = torch.cuda.current_stream()
+        second = torch.cuda.Stream()
+        pages = torch.randint(0, 256, (3, 8, 656), dtype=torch.uint8, device=device)
+        pages[:, :, 512:528].view(torch.float32).copy_(
+            torch.tensor([0.25, 0.5, 1.0, 4.0], device=device)
+        )
+        second.wait_stream(current)
+        for rows, stream in ((1, current), (17, second), (24, current), (2, second)):
+            with torch.cuda.stream(stream):
+                actual = torch.zeros(
+                    (rows + 2, 576), device=device, dtype=torch.bfloat16
+                )
+                oracle = torch.zeros_like(actual)
+                tensors = dict(device=device, dtype=torch.int32)
+                rtp_llm_ops.cp_gather_and_upconvert_fp8_kv_cache_v2(
+                    pages,
+                    oracle[1:-1],
+                    torch.arange(3, **tensors).unsqueeze(0),
+                    torch.full((1,), rows, **tensors),
+                    torch.zeros(1, **tensors),
+                    1,
+                    rows,
+                )
+                upconvert_contiguous_mla_rows(pages, actual[1:-1])
+                self.assertTrue(
+                    torch.equal(oracle.view(torch.int16), actual.view(torch.int16))
+                )
+        current.wait_stream(second)
+
     def test_upconverts_float32_scales_and_attends_once_to_both_banks(self):
         from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.flashmla_sparse_cp_impl import (
             SparseMlaCpImpl,

@@ -68,10 +68,13 @@ from .loop_swa_mla_cp import (
     MAX_SELECTED_QUERY_ROWS,
     CpKvExchange,
     choose_dense_cp_kv,
+    cp_kv_lookahead_bytes,
     exchange_selected_cp_kv,
     join_loop_cp_indices,
+    prefer_dense_loop_history,
     prepare_cp_kv_exchange,
     prepare_cp_kv_selection,
+    prepare_cp_kv_selection_pair,
     reuse_cp_plan_fits,
     selected_cp_tile_fits,
     selected_g_workspace_rows,
@@ -1414,6 +1417,11 @@ class SparseMlaCpImpl(SparseMlaImpl):
         )
 
     @property
+    def overlap_loop_kv_projections(self):
+        # The prefetch rotates its own key copy before starting the collective.
+        return self.fmha_impl.full_rope_pos_ids is not None
+
+    @property
     def overlap_cache_before_q(self):
         return (
             self.overlap_kv_projections
@@ -1803,17 +1811,27 @@ class SparseMlaCpImpl(SparseMlaImpl):
         ):
             raise RuntimeError("Sharded GLM Loop CP prefill requires eager execution")
         q_pe = q[:, :, self.nope_head_dim :]
-        self.rope_impl.forward(
-            q_pe, k_pe, self.rope_params, precomputed_pos_ids=op.full_rope_pos_ids
-        )
-        # All CP ranks publish the same SWA bytes. Gather fresh projected K/V
-        # in rank-major order and restore the full unpadded request layout.
-        # Both collectives are required even on a rank whose Q is all padding.
-        packed = torch.cat((compressed_kv, k_pe), dim=-1)
-        padded_queries = packed.size(0)
-        restored = all_gather(packed, group=Group.TP, role="mla_ckv")[
-            op.kv_restore_unpad_indices
-        ]
+        padded_queries = compressed_kv.size(0)
+        projected = getattr(self, "_overlapped_projection", None)
+        if projected is None:
+            self.rope_impl.forward(
+                q_pe, k_pe, self.rope_params, precomputed_pos_ids=op.full_rope_pos_ids
+            )
+            packed = torch.cat((compressed_kv, k_pe), dim=-1)
+            gathered = all_gather(packed, group=Group.TP, role="mla_ckv")
+            del packed
+        else:
+            # The side stream gathered rotated K; the SWA bank still stages
+            # the previous tail on compute before it publishes any fresh rows.
+            self.rope_impl.forward_query(q_pe, op.full_rope_pos_ids)
+            gathered, ready = projected
+            self._overlapped_projection = None
+            del projected
+            compute = torch.cuda.current_stream(gathered.device)
+            compute.wait_event(ready)
+            gathered.record_stream(compute)
+        restored = gathered[op.kv_restore_unpad_indices]
+        del gathered
         full_ckv, full_k_pe = restored.split(
             (compressed_kv.size(-1), k_pe.size(-1)), dim=-1
         )
@@ -1821,7 +1839,7 @@ class SparseMlaCpImpl(SparseMlaImpl):
             full_ckv, full_k_pe, swa_cache, swa_inputs
         )
         fresh_rows = restored.size(0)
-        del packed, restored, full_ckv, full_k_pe
+        del restored, full_ckv, full_k_pe
 
         if not pass1_cache.kv_cache_base.is_cuda:
             raise RuntimeError("GLM loop CP requires device-resident pass-1 KV")
@@ -1883,6 +1901,7 @@ class SparseMlaCpImpl(SparseMlaImpl):
         g_capacity: int,
         row_bytes: int,
         bf16_row_bytes: int,
+        staged_swa_rows: int,
         group,
     ) -> Iterator[Optional[_LoopCpTile]]:
         op = self.fmha_impl
@@ -1899,14 +1918,37 @@ class SparseMlaCpImpl(SparseMlaImpl):
         dense_remote = (op.prefill_cp_size - 1) * dense_g_rows * bf16_row_bytes
         topk = global_indices.size(1)
         packed_reader = getattr(op, "glm54_packed_attention", None)
+        swa_workspace = staged_swa_rows * (row_bytes + bf16_row_bytes)
+        if packed_reader is None and prefer_dense_loop_history(
+            query_bound, dense_workspace + swa_workspace, op.prefill_cp_size
+        ):
+            # Padded Q and the complete two-bank workspace are shared by every
+            # rank. Decide before unique, counts D2H, or variable-split NCCL.
+            yield None
+            return
         tile_rows = SELECTED_QUERY_TILE if packed_reader is not None else MAX_SELECTED_QUERY_ROWS
         begin = 0
+        pending = None
         while begin < query_bound:
             end = min(begin + tile_rows, query_bound)
             queries = end - begin
-            selection = prepare_cp_kv_selection(
-                global_indices[begin:end], local_history, group
+            next_end = min(end + tile_rows, query_bound)
+            lookahead_bytes = (
+                cp_kv_lookahead_bytes(queries, topk) if end < query_bound else 0
             )
+            if pending is not None:
+                selection, pending = pending, None
+            elif packed_reader is None and begin > 0 and lookahead_bytes:
+                selection, pending = prepare_cp_kv_selection_pair(
+                    global_indices[begin:end],
+                    global_indices[end:next_end],
+                    local_history,
+                    group,
+                )
+            else:
+                selection = prepare_cp_kv_selection(
+                    global_indices[begin:end], local_history, group
+                )
             if packed_reader is None and begin == 0 and choose_dense_cp_kv(
                 selection,
                 query_bound,
@@ -1914,18 +1956,27 @@ class SparseMlaCpImpl(SparseMlaImpl):
                 row_bytes,
                 dense_workspace,
                 dense_remote,
+                topk=topk,
+                swa_workspace_bytes=swa_workspace,
             ):
                 del selection
                 yield None
                 return
-            if not selected_cp_tile_fits(
+            fit_args = (
                 selection, queries * topk, g_capacity, row_bytes, bf16_row_bytes
+            )
+            if pending is not None and not selected_cp_tile_fits(
+                *fit_args, lookahead_bytes
             ):
-                del selection
+                # Discard speculative metadata before allocating any KV payload.
+                pending = None
+            if not selected_cp_tile_fits(*fit_args):
+                del selection, fit_args
                 if queries == 1:
                     raise RuntimeError("One query exceeds the Loop CP selection budget")
                 tile_rows = queries // 2
                 continue
+            del fit_args
             exchange = prepare_cp_kv_exchange(selection, local_history, group)
             retained_bytes = (queries * topk + selection.max_serve) * 4
             del selection
@@ -1974,8 +2025,17 @@ class SparseMlaCpImpl(SparseMlaImpl):
         else:
             self._loop_cp_selection_plan = None
             del plan
+            # Every rank stages the same padded SWA pages, including ranks
+            # with no queries. Its shape bounds both packed and BF16 storage.
+            staged_swa_rows = extra_cache.size(0) * extra_cache.size(1)
             tiles = self._loop_cp_tiles(
-                global_indices, query_bound, g_capacity, row_bytes, 2 * width, group
+                global_indices,
+                query_bound,
+                g_capacity,
+                row_bytes,
+                2 * width,
+                staged_swa_rows,
+                group,
             )
         retained_tiles = [] if selection_source is not None and not reuse_plan else None
         retained_bytes = 0
@@ -2090,16 +2150,38 @@ class SparseMlaCpImpl(SparseMlaImpl):
         swa_rows: int,
         layer_id: int,
     ) -> Optional[torch.Tensor]:
-        fused = self._gather_loop_cp_bf16(pass1_cache, prefix_rows, swa_rows)
-        if not local_ids.numel():
-            return None
-        upconvert_contiguous_mla_rows(extra_cache, fused[prefix_rows:])
-        return self._attend_loop_cp_bf16(
-            q, local_ids, fused, global_indices, swa_indices, prefix_rows, layer_id
+        stream = (
+            self.kv_overlap_stream()
+            if getattr(self, "_glm53_prefill_workspace", None) is not None
+            and self.overlap_kv_projections
+            else None
         )
+        fused = self._gather_loop_cp_bf16(
+            pass1_cache, prefix_rows, swa_rows, stream=stream
+        )
+        compute = torch.cuda.current_stream(q.device) if stream is not None else None
+        # The two producers write disjoint ranges. Even an empty-query rank
+        # joins its read before the layered-cache scope can recycle the bank.
+        try:
+            if not local_ids.numel():
+                return None
+            upconvert_contiguous_mla_rows(extra_cache, fused[prefix_rows:])
+            query = self._apply_input_bmm(q[local_ids], layer_id)
+            indices = join_loop_cp_indices(global_indices, swa_indices, prefix_rows)
+        finally:
+            if compute is not None:
+                compute.wait_stream(stream)
+        out, _, _ = flash_mla_sparse_fwd(
+            query,
+            fused.unsqueeze(1),
+            indices,
+            self.fmha_impl.scale,
+            d_v=self.kv_lora_rank,
+        )
+        return self._apply_output_bmm(out, layer_id)
 
     def _gather_loop_cp_bf16(
-        self, pass1_cache: LayerKVCache, prefix_rows: int, swa_rows: int
+        self, pass1_cache: LayerKVCache, prefix_rows: int, swa_rows: int, *, stream=None
     ) -> torch.Tensor:
         op = self.fmha_impl
         fused = torch.empty(
@@ -2108,6 +2190,21 @@ class SparseMlaCpImpl(SparseMlaImpl):
             device=pass1_cache.kv_cache_base.device,
         )
         prefix = fused[:prefix_rows]
+
+        if stream is not None:
+            # Allocate on compute so it can immediately write the SWA suffix.
+            # The KV communicator writes directly into the rank-major prefix.
+            compute = torch.cuda.current_stream(fused.device)
+            stream.wait_stream(compute)
+            try:
+                with torch.cuda.stream(stream):
+                    op._gather_sharded_kv_cache(
+                        pass1_cache, None, received=prefix, rank_major=True
+                    )
+            except BaseException:
+                compute.wait_stream(stream)
+                raise
+            return fused
 
         def gather_into_prefix(local_fused, group):
             all_gather_into_tensor(prefix, local_fused, group=group)
@@ -2138,22 +2235,16 @@ class SparseMlaCpImpl(SparseMlaImpl):
                 swa_indices,
             )
             return self._apply_output_bmm(out, layer_id)
-        kv = fused.unsqueeze(1)
-        outputs = []
-        for begin in range(0, local_ids.numel(), 128):
-            end = min(begin + 128, local_ids.numel())
-            indices = join_loop_cp_indices(
-                global_indices[begin:end], swa_indices[begin:end], swa_offset
-            )
-            out, _, _ = flash_mla_sparse_fwd(
-                self._apply_input_bmm(q[local_ids[begin:end]], layer_id),
-                kv,
-                indices,
-                self.fmha_impl.scale,
-                d_v=self.kv_lora_rank,
-            )
-            outputs.append(self._apply_output_bmm(out, layer_id))
-        return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
+        # The caller already bounded these rows to the local prefill chunk
+        # (dense KV) or to the current exchange tile (selected KV).
+        out, _, _ = flash_mla_sparse_fwd(
+            self._apply_input_bmm(q[local_ids], layer_id),
+            fused.unsqueeze(1),
+            join_loop_cp_indices(global_indices, swa_indices, swa_offset),
+            self.fmha_impl.scale,
+            d_v=self.kv_lora_rank,
+        )
+        return self._apply_output_bmm(out, layer_id)
 
     def _forward_impl(
         self,

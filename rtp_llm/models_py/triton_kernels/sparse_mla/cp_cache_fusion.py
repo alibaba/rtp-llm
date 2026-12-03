@@ -156,3 +156,148 @@ def try_indexed_cache_write(
             enable_fp_fusion=False,
         )
     return True
+
+
+@tr.jit
+def _gather_owned_rows(
+    PAGES,
+    TABLE,
+    STARTS,
+    IDS,
+    OUT,
+    N_ROWS,
+    N_PAGES,
+    PAGE_STRIDE,
+    ROW_STRIDE,
+    TABLE_STRIDE,
+    PAGE_SIZE: tl.constexpr,
+    ROW_BYTES: tl.constexpr,
+    REQUESTS: tl.constexpr,
+    SEARCH_BITS: tl.constexpr,
+    ROWS: tl.constexpr,
+    COLS: tl.constexpr,
+):
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    owner = tl.load(IDS + rows, rows < N_ROWS, other=0).to(tl.int64)
+    # Upper bound chooses the last equal start, skipping empty requests.
+    req = tl.full((ROWS,), -1, tl.int32)
+    for i in tl.static_range(SEARCH_BITS):
+        candidate = req + (1 << (SEARCH_BITS - 1 - i))
+        start = tl.load(STARTS + candidate, candidate < REQUESTS, other=0)
+        req = tl.where((candidate < REQUESTS) & (start <= owner), candidate, req)
+    valid = rows < N_ROWS
+    start = tl.load(STARTS + req, valid, other=0)
+    offset = owner - start
+    page = tl.load(
+        TABLE + req.to(tl.int64) * TABLE_STRIDE + offset // PAGE_SIZE, valid, other=0
+    ).to(tl.int64)
+    page = tl.where(page < 0, page + N_PAGES, page)
+    source = page * PAGE_STRIDE + (offset % PAGE_SIZE) * ROW_STRIDE
+    cols = tl.arange(0, COLS)
+    mask = valid[:, None] & (cols[None, :] < ROW_BYTES)
+    packed = tl.load(PAGES + source[:, None] + cols[None, :], mask, other=0)
+    tl.store(OUT + rows.to(tl.int64)[:, None] * ROW_BYTES + cols[None, :], packed, mask)
+
+
+def try_gather_owned_packed_rows(pages, table, starts, owner):
+    """Gather CP's valid owner IDs directly to the outgoing packed NCCL buffer."""
+    if not (
+        pages.is_cuda
+        and pages.dtype == torch.uint8
+        and pages.ndim == 3
+        and pages.size(2) == 656
+        and pages.stride(2) == 1
+        and pages.size(1) > 0
+        and table.device == pages.device
+        and table.dtype in (torch.int32, torch.int64)
+        and table.ndim == 2
+        and table.stride(1) == 1
+        and 0 < table.size(0) <= 128
+        and _ids(starts, pages.device)
+        and starts.shape == (table.size(0),)
+        and _ids(owner, pages.device)
+        and owner.ndim == 1
+    ):
+        return None
+    rows = owner.numel()
+    result = pages.new_empty((rows, pages.size(2)))
+    if rows:
+        _gather_owned_rows[(tr.cdiv(rows, 8),)](
+            pages,
+            table,
+            starts,
+            owner,
+            result,
+            rows,
+            pages.size(0),
+            pages.stride(0),
+            pages.stride(1),
+            table.stride(0),
+            pages.size(1),
+            pages.size(2),
+            table.size(0),
+            table.size(0).bit_length(),
+            8,
+            1024,
+            num_warps=4,
+        )
+    return result
+
+
+@tr.jit
+def _join_loop_indices(
+    G,
+    S,
+    OUT,
+    ELEMENTS,
+    OFFSET,
+    G_STRIDE,
+    S_STRIDE,
+    K: tl.constexpr,
+    W: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = i // (K + W)
+    col = i % (K + W)
+    g = tl.load(
+        G + row.to(tl.int64) * G_STRIDE + col, (i < ELEMENTS) & (col < K), other=-1
+    )
+    s = tl.load(
+        S + row.to(tl.int64) * S_STRIDE + col - K, (i < ELEMENTS) & (col >= K), other=-1
+    )
+    joined = tl.where(col < K, g, tl.where(s >= 0, s + OFFSET, -1))
+    tl.store(OUT + i, joined, i < ELEMENTS)
+
+
+def try_join_loop_indices(global_indices, swa_indices, offset):
+    if not (
+        global_indices.is_cuda
+        and global_indices.dtype == torch.int32
+        and swa_indices.dtype == torch.int32
+        and global_indices.device == swa_indices.device
+        and global_indices.ndim == 2
+        and swa_indices.ndim == 2
+        and global_indices.size(0) == swa_indices.size(0)
+        and global_indices.stride(1) == 1
+        and swa_indices.stride(1) == 1
+        and 0 <= offset < 2**31
+    ):
+        return None
+    rows, k = global_indices.shape
+    w = swa_indices.size(1)
+    result = global_indices.new_empty((rows, 1, k + w))
+    if result.numel():
+        _join_loop_indices[(tr.cdiv(result.numel(), 256),)](
+            global_indices,
+            swa_indices,
+            result,
+            result.numel(),
+            offset,
+            global_indices.stride(0),
+            swa_indices.stride(0),
+            k,
+            w,
+            256,
+        )
+    return result

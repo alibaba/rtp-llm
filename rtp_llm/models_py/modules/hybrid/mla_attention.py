@@ -358,13 +358,16 @@ class MlaAttention(nn.Module):
             and not attention_kwargs
             and self.layer_idx in getattr(fmha_impl, "pinned_mla_groups", {})
         )
-        # The second pass owns its SWA writes, including staging the old tail
-        # before overwriting it. The single-bank overlap path must not write it.
+        # Loop pass two can gather the fresh projection while computing Q.
+        # It stages its old SWA tail before writing any new cache rows.
         defer_q_projection = (
             kv_cache is not None
             and not early_prefetch
-            and not attention_kwargs
             and getattr(fmha_impl, "overlap_kv_projections", False)
+            and (
+                not attention_kwargs
+                or getattr(fmha_impl, "overlap_loop_kv_projections", False)
+            )
         )
         topk_indices = None
         q_c = None
@@ -456,6 +459,7 @@ class MlaAttention(nn.Module):
         layered_cache = getattr(fmha_impl, "layered_prefill_cache", None)
         prepare_cache = (
             defer_q_projection
+            and not attention_kwargs
             and layered_cache is not None
             and fmha_impl.overlap_cache_before_q
         )
@@ -473,7 +477,7 @@ class MlaAttention(nn.Module):
             if defer_q_projection:
                 attention_scope.enter_context(
                     fmha_impl.prefetch_kv_projections(compressed_kv, k_pe)
-                    if layered_cache is not None
+                    if attention_kwargs or layered_cache is not None
                     else fmha_impl.prefetch_resident_kv_projections(
                         compressed_kv, k_pe, kv_cache
                     )

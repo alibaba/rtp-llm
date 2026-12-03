@@ -56,6 +56,18 @@ py_test(
 )
 
 py_test(
+    name = "loop_swa_mla_cp_sm103_test",
+    timeout = "long",
+    main = "loop_swa_mla_cp_test.py",
+    srcs = ["loop_swa_mla_cp_test.py"],
+    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+    args = ["-v"],
+    env = {"GPU_COUNT": "8"},
+    tags = ["SM103_CU13", "manual"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "8"},
+)
+
+py_test(
     name = "flashmla_sparse_cp_op_test",
     srcs = ["flashmla_sparse_cp_op_test.py"],
     deps = [
