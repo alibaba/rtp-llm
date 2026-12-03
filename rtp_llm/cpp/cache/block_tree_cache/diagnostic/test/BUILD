@@ -18,6 +18,7 @@ cuda13_torch_link_deps = select({
 })
 
 test_deps = [
+    "//rtp_llm/cpp/cache:coordinator_cache_manager",
     "//rtp_llm/cpp/cache/block_tree_cache",
     "//rtp_llm/cpp/testing:test_log_capture",
     "@com_google_googletest//:gtest",

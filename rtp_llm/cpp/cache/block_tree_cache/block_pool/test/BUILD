@@ -20,6 +20,7 @@ cuda13_torch_link_deps = select({
 })
 
 pool_test_deps = [
+    "//rtp_llm/cpp/cache:coordinator_cache_manager",
     "//rtp_llm/cpp/cache:device_block_pool_config_helper",
     "//rtp_llm/cpp/cache/block_tree_cache",
     "//rtp_llm/cpp/cache/block_tree_cache:device_block_pool",
