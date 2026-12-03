@@ -2830,6 +2830,9 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
             generate_outputs=[
                 GenerateOutput(
                     output_ids=torch.tensor([10, 1], dtype=torch.int32),
+                    token_logprobs=torch.tensor([-0.25, -0.625]),
+                    top_logprob_token_ids=torch.tensor([[10], [1]]),
+                    top_logprobs=torch.tensor([[-0.25], [-0.625]]),
                     finished=False,
                     aux_info=AuxInfo(input_len=4, reuse_len=0),
                 )
@@ -2840,6 +2843,13 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
                 GenerateOutput(
                     output_ids=torch.tensor(
                         [30, 31, 32, 128822, 271], dtype=torch.int32
+                    ),
+                    token_logprobs=torch.tensor([-0.5, -0.25, -0.75, -0.625, -0.125]),
+                    top_logprob_token_ids=torch.tensor(
+                        [[30], [31], [32], [128822], [271]]
+                    ),
+                    top_logprobs=torch.tensor(
+                        [[-0.5], [-0.25], [-0.75], [-0.625], [-0.125]]
                     ),
                     finished=True,
                     aux_info=AuxInfo(input_len=4, reuse_len=0),
@@ -2863,7 +2873,7 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
             iter_real_model_stream_infer(
                 req,
                 [7, 8, 128821],
-                SamplingParams(),
+                SamplingParams(return_logprobs=True, top_logprobs=1),
                 DashScRequestControls(enable_thinking=True),
                 visitor,
                 rtp_llm_request_id=100,
@@ -2873,6 +2883,32 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
                 think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
                 phase2_request_id_factory=lambda: 200,
             )
+        )
+
+        frames = [
+            (
+                _gen_ids(chunk),
+                json.loads(chunk.infer_response.parameters["logprobs"].string_param),
+            )
+            for chunk in chunks
+            if _gen_ids(chunk)
+        ]
+        self.assertEqual(
+            frames,
+            [
+                ([128821, 10], [{"128821": 0.0}, {"10": -0.25}]),
+                ([128822, 271], [{"128822": 0.0}, {"271": 0.0}]),
+                (
+                    [30, 31, 32, 128822, 271],
+                    [
+                        {"30": -0.5},
+                        {"31": -0.25},
+                        {"32": -0.75},
+                        {"128822": -0.625},
+                        {"271": -0.125},
+                    ],
+                ),
+            ],
         )
 
         phase2_chunks = [c for c in chunks if c.infer_response.id.endswith("-2")]

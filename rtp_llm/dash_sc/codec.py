@@ -771,6 +771,8 @@ class SamplingParams:
     response_format: str | None = None
     json_format: bool = False
     structural_tag: str | None = None
+    return_logprobs: bool = False
+    top_logprobs: int = 0
 
     @property
     def n(self) -> int:
@@ -843,6 +845,10 @@ class SamplingParams:
             stop_words_list=self.stop_words_list_py(),
             max_thinking_tokens=max_thinking_tokens,
             return_input_ids=return_input_ids,
+            return_logprobs=self.return_logprobs,
+            top_logprobs=self.top_logprobs,
+            # ModelStreamInfer returns raw generated IDs, including reasoning.
+            logprobs_include_reasoning=self.return_logprobs,
             is_streaming=True,
             response_format=response_format,
             structural_tag=structural_tag,
@@ -925,6 +931,56 @@ def _parse_input_ids_for_inference(request) -> ParsedInputIds | None:
     return ParsedInputIds(tensor=tensor, view=view)
 
 
+def _logprob_control(request, ds_attrs, json_payload, name, *, boolean=False):
+    """Read a scalar from the tensor, parameter map, or Spectrum request JSON."""
+    kind = "boolean" if boolean else "integer"
+    inp, raw = _find_input_raw(request, name)
+    if inp is not None:
+        if raw is None:
+            raise DashScParameterError(f"invalid {name}: missing tensor payload")
+        if any(dim != 1 for dim in inp.shape):
+            raise DashScParameterError(
+                f"invalid {name}: tensor must contain exactly one value"
+            )
+        if boolean and inp.datatype == "BOOL" and len(raw) == 1:
+            value = raw[0]
+        else:
+            size = {"INT32": 4, "INT64": 8}.get(inp.datatype)
+            if size != len(raw):
+                raise DashScParameterError(f"invalid {name}: expected {kind} scalar")
+            value = int.from_bytes(raw, "little", signed=True)
+        if boolean and value not in (0, 1):
+            raise DashScParameterError(f"invalid {name}: must be a boolean scalar")
+        return bool(value) if boolean else value
+
+    if name in request.parameters:
+        parameter = request.parameters[name]
+        field = parameter.WhichOneof("parameter_choice")
+        value = getattr(parameter, field) if field else None
+    else:
+        value = _lookup_ds_request_control(ds_attrs, name)
+        if value is None:
+            value = _lookup_ds_request_control(json_payload(), name)
+        if value is None:
+            return None
+
+    if boolean:
+        if isinstance(value, str):
+            parsed = _parse_optional_bool(value)
+            if parsed is not None:
+                return parsed
+        elif isinstance(value, int) and value in (0, 1):
+            return bool(value)
+    elif type(value) is int:
+        return value
+    elif isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            pass
+    raise DashScParameterError(f"invalid {name}: expected {kind}")
+
+
 def parse_sampling_params(
     request: predict_v2_pb2.ModelInferRequest,
     ds_attrs: dict[str, Any] | None = None,
@@ -936,6 +992,7 @@ def parse_sampling_params(
     ``top_p``, ``top_k``, ``stop_words_list``, ``temperature``,
     ``min_new_tokens`` (or DashScope alias ``min_length``), ``seed``,
     ``repetition_penalty``, ``frequency_penalty``, ``presence_penalty``,
+    ``logprobs`` / ``return_logprobs``, ``top_logprobs``,
     ``max_new_think_tokens`` / ``max_think_length``.
 
     Legacy: if there is no ``top_k`` input, ``request.parameters["top_k"].int64_param``
@@ -959,11 +1016,46 @@ def parse_sampling_params(
         max_total_tokens,
     ) = _parse_max_token_limits(request, ds_attrs)
 
+    @cache
+    def json_payload() -> dict[str, Any]:
+        # Spectrum also sends parameters within the JSON body of the request.
+        raw = _parse_optional_parameter_string(request, "payload")
+        if raw:
+            try:
+                payload = json.loads(raw)
+                if isinstance(payload, dict):
+                    return payload
+            except ValueError:
+                pass
+        return {}
+
+    def control(name, *, boolean=False):
+        return _logprob_control(request, ds_attrs, json_payload, name, boolean=boolean)
+
+    return_logprobs = control("logprobs", boolean=True)
+    if return_logprobs is None:
+        return_logprobs = control("return_logprobs", boolean=True) or False
+    top_logprobs = control("top_logprobs") or 0
+    if not 0 <= top_logprobs <= 20:
+        raise DashScParameterError("top_logprobs must be between 0 and 20")
+    if top_logprobs and not return_logprobs:
+        raise DashScParameterError("top_logprobs requires logprobs=true")
+
     v = _parse_optional_scalar_int(request, "num_return_sequences")
     if v is None:
         v = _parse_optional_scalar_int(request, "n")
+    if v is None and return_logprobs:
+        num_sequences = control("num_return_sequences")
+        n = control("n")
+        if num_sequences is not None and n is not None and num_sequences != n:
+            raise DashScParameterError(
+                "conflicting n and num_return_sequences parameters"
+            )
+        v = num_sequences if num_sequences is not None else n
     if v is not None:
         num_return_sequences = max(0, v)
+    if return_logprobs and num_return_sequences > 1:
+        raise DashScParameterError("logprobs does not support n > 1")
 
     vf = _parse_optional_scalar_float(request, "top_p")
     if vf is not None:
@@ -1030,6 +1122,8 @@ def parse_sampling_params(
         repetition_penalty=repetition_penalty,
         frequency_penalty=frequency_penalty,
         presence_penalty=presence_penalty,
+        return_logprobs=return_logprobs,
+        top_logprobs=top_logprobs,
         max_new_think_tokens=max_new_think_tokens,
         stop_words_list=stop_words_list,
         response_format=response_format,
@@ -1736,6 +1830,152 @@ def _set_aux_info_timing_parameters(
     )
 
 
+def _logprob_rows(value: torch.Tensor, name: str, rank: int) -> torch.Tensor:
+    value = value.detach().cpu()
+    if value.dim() == rank + 1 and value.shape[0] == 1:
+        value = value[0]
+    if value.dim() != rank:
+        raise ValueError(f"invalid {name} shape: {tuple(value.shape)}")
+    if name == "top_logprob_token_ids":
+        if value.is_floating_point() or value.is_complex() or value.dtype == torch.bool:
+            raise ValueError(f"{name} must use an integer dtype")
+        if value.numel() and (value.min().item() < 0 or value.max().item() >= 2**31):
+            raise ValueError(f"{name} contains an invalid token ID")
+        return value.to(torch.int32)
+    if not value.is_floating_point() or not torch.isfinite(value).all():
+        raise ValueError(f"{name} must contain finite floating-point values")
+    return value.to(torch.float32)
+
+
+def _sampled_logprob_rows(
+    output: GenerateOutput,
+    backend_tokens: int,
+    model_tokens: int,
+    requested_k: int,
+) -> tuple[list[float], torch.Tensor | None, torch.Tensor | None]:
+    offset, count = output.logprobs_offset, output.logprobs_count
+    if offset is None and count is None:
+        offset, count = 0, backend_tokens
+    if offset is None or count is None:
+        raise ValueError("logprobs_offset and logprobs_count must be provided together")
+    # A stop or a generation cap can elide the final sampled token.
+    if (
+        offset < 0
+        or count < 0
+        or offset + count not in (backend_tokens, backend_tokens + 1)
+    ):
+        raise ValueError("compact logprobs must cover a suffix of backend output_ids")
+
+    visible = max(0, model_tokens - offset)
+    selected = output.token_logprobs
+    top_ids, top_values = output.top_logprob_token_ids, output.top_logprobs
+    if (top_ids is None) != (top_values is None):
+        raise ValueError(
+            "top_logprob_token_ids and top_logprobs must be returned together"
+        )
+    if selected is None:
+        if visible or top_ids is not None:
+            raise ValueError(
+                "token_logprobs is missing for a DashScope logprobs request"
+            )
+        return [], None, None
+
+    selected = _logprob_rows(selected, "token_logprobs", 1)
+    rows = selected.shape[0]
+    # Some MTP packets carry one extra uncommitted verification row.
+    if rows != count and not (offset + count == backend_tokens and rows == count + 1):
+        raise ValueError("token_logprobs row count disagrees with output_ids")
+    values = selected[:visible].tolist()
+    if top_ids is None or top_values is None:
+        if requested_k and visible:
+            raise ValueError("positive top_logprobs requires candidate tensors")
+        return values, None, None
+
+    top_ids = _logprob_rows(top_ids, "top_logprob_token_ids", 2)
+    top_values = _logprob_rows(top_values, "top_logprobs", 2)
+    if top_ids.shape != top_values.shape or top_ids.shape[0] != rows:
+        raise ValueError("top-logprob tensors must align with token_logprobs")
+    width = top_ids.shape[1]
+    if width > requested_k or (requested_k and not width and visible):
+        raise ValueError("backend top_logprobs width disagrees with the request")
+    return values, top_ids[:visible], top_values[:visible]
+
+
+def _append_frame_logprobs(
+    infer: predict_v2_pb2.ModelInferResponse,
+    output: GenerateOutput,
+    config: GenerateConfig | None,
+    generated_ids: list[int],
+    token_ids: list[int] | None,
+    prefix_token_ids: list[int] | None,
+    forced_tokens: bool,
+) -> None:
+    if (
+        not generated_ids
+        or config is None
+        or not getattr(config, "return_logprobs", False)
+    ):
+        return
+
+    # DashServing slices the probability rows alongside generated_ids. Echoed,
+    # controller-inserted and unscored reasoning tokens each occupy one row.
+    requested_k = int(getattr(config, "top_logprobs", 0) or 0)
+    sampled_values: list[float] = []
+    sampled_top_ids = sampled_top_values = None
+    if not forced_tokens:
+        model_tokens = len(generated_ids) - len(prefix_token_ids or ())
+        backend_tokens = model_tokens
+        if token_ids is not None:
+            backend_ids = _token_ids_list_from_generate_output(output)
+            if token_ids != backend_ids[:model_tokens]:
+                raise ValueError(
+                    "sampled token_ids must be a prefix of backend output_ids"
+                )
+            backend_tokens = len(backend_ids)
+        sampled_values, sampled_top_ids, sampled_top_values = _sampled_logprob_rows(
+            output, backend_tokens, model_tokens, requested_k
+        )
+
+    width = sampled_top_ids.shape[1] if sampled_top_ids is not None else requested_k
+    emit_top = sampled_top_ids is not None or requested_k > 0
+    total = len(generated_ids)
+    unscored = total - len(sampled_values)
+    values = [0.0] * unscored + sampled_values
+    top_id_rows = []
+    top_value_rows = []
+    if emit_top:
+        for token_id in generated_ids[:unscored]:
+            # Preserve the sampled ID first and use distinct -inf alternatives.
+            alternatives = [i for i in range(width) if i != token_id]
+            top_id_rows.append(([token_id] + alternatives)[:width])
+            top_value_rows.append(([0.0] + [-float("inf")] * width)[:width])
+        if sampled_top_ids is not None and sampled_top_values is not None:
+            top_id_rows.extend(sampled_top_ids.tolist())
+            top_value_rows.extend(sampled_top_values.tolist())
+
+    def append_tensor(name: str, datatype: str, shape: list[int], flat: list) -> None:
+        out = infer.outputs.add(name=name, datatype=datatype, shape=shape)
+        code = "i" if out.datatype == "INT32" else "f"
+        infer.raw_output_contents.append(struct.pack(f"<{len(flat)}{code}", *flat))
+
+    append_tensor("token_logprobs", "FP32", [1, total], values)
+    wire = [{str(token_id): value} for token_id, value in zip(generated_ids, values)]
+    if emit_top:
+        shape = [1, total, width]
+        append_tensor(
+            "top_logprob_token_ids",
+            "INT32",
+            shape,
+            list(chain.from_iterable(top_id_rows)),
+        )
+        append_tensor(
+            "top_logprobs", "FP32", shape, list(chain.from_iterable(top_value_rows))
+        )
+        for row, ids, scores in zip(wire, top_id_rows, top_value_rows):
+            row.update((str(token_id), score) for token_id, score in zip(ids, scores))
+    infer.parameters["logprobs"].string_param = json.dumps(wire, separators=(",", ":"))
+
+
 def build_stream_response_from_generate_outputs(
     dash_sc_request_id: str,
     model_name: str,
@@ -1753,6 +1993,8 @@ def build_stream_response_from_generate_outputs(
     *,
     stream_finished: bool | None = None,
     token_ids: list[int] | None = None,
+    prefix_token_ids: list[int] | None = None,
+    forced_tokens: bool = False,
     log_input_output: bool = True,
 ) -> predict_v2_pb2.ModelStreamInferResponse:
     """Build ``ModelStreamInferResponse`` from one ``GenerateOutputs`` chunk.
@@ -1761,8 +2003,9 @@ def build_stream_response_from_generate_outputs(
     ``finished`` / ``finish_reason`` fields. Use when the servicer knows the gRPC
     stream is not done yet (e.g. phase-2 will follow).
 
-    ``token_ids``: if provided, overrides the generated_ids from ``out_py``.
-    Use when the servicer rewrites the token payload (e.g. injecting </think>).
+    ``token_ids`` may truncate the backend chunk to a prefix. Set
+    ``forced_tokens`` when the controller supplies the entire chunk, e.g. EOS.
+    ``prefix_token_ids`` echoes prompt tokens before a nonempty chunk.
     """
     del _request_shape  # reserved for future shape alignment
     if not go.generate_outputs:
@@ -1782,6 +2025,8 @@ def build_stream_response_from_generate_outputs(
         else _token_ids_list_from_generate_output(out_py)
     )
 
+    if prefix_token_ids and generated_ids:
+        generated_ids = prefix_token_ids + generated_ids
     if return_input_ids and request_input_ids is not None:
         _append_prompt_token_ids_output(infer, request_input_ids)
 
@@ -1802,6 +2047,15 @@ def build_stream_response_from_generate_outputs(
         generate_think_token_num=generate_think_token_num,
     )
 
+    _append_frame_logprobs(
+        infer,
+        out_py,
+        generate_config,
+        generated_ids,
+        token_ids,
+        prefix_token_ids,
+        forced_tokens,
+    )
     logging.debug(
         "[DashScGrpc] [%s] generated_ids: %s",
         request_log_tag,
@@ -1955,7 +2209,10 @@ class StreamResponseBuilder:
         finish_reason_override: int | None = None,
         stream_finished: bool | None = None,
         token_ids: list[int] | None = None,
+        prefix_token_ids: list[int] | None = None,
+        forced_tokens: bool = False,
     ) -> predict_v2_pb2.ModelStreamInferResponse:
+        """Encode this frame using the token and prefix rules of the standalone builder."""
         if not go.generate_outputs:
             raise ValueError("StreamResponseBuilder.build expects non-empty outputs")
         out_py = go.generate_outputs[0]
@@ -1964,6 +2221,8 @@ class StreamResponseBuilder:
             if token_ids is not None
             else _token_ids_list_from_generate_output(out_py)
         )
+        if prefix_token_ids and generated_ids:
+            generated_ids = prefix_token_ids + generated_ids
         finished = stream_finished if stream_finished is not None else out_py.finished
         finish_reason = (
             finish_reason_override
@@ -2029,6 +2288,15 @@ class StreamResponseBuilder:
             self._template_prompt_tokens = prompt_tokens
             self._template_cached_tokens = cached_tokens
             self._template_think_token_num = generate_think_token_num
+            _append_frame_logprobs(
+                infer,
+                out_py,
+                self._generate_config,
+                generated_ids,
+                token_ids,
+                prefix_token_ids,
+                forced_tokens,
+            )
             logging.debug(
                 "[DashScGrpc] [%s] generated_ids: %s",
                 self._request_log_tag,
@@ -2078,6 +2346,15 @@ class StreamResponseBuilder:
             )
             infer.parameters["prompt_cached_token_num"].int64_param = cached_tokens
 
+        _append_frame_logprobs(
+            infer,
+            out_py,
+            self._generate_config,
+            generated_ids,
+            token_ids,
+            prefix_token_ids,
+            forced_tokens,
+        )
         # Engine timings evolve across streaming frames. The cached protobuf is
         # only a structural template; always publish the current frame's values.
         _set_aux_info_timing_parameters(infer, aux_info)

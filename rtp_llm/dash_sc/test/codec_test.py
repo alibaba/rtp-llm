@@ -331,6 +331,86 @@ class DashScGrpcRequestTest(TestCase):
         self.assertEqual(sp.num_return_sequences, 1)
         self.assertEqual(sp.min_new_tokens, 2)
 
+    def test_nested_gateway_logprobs_reach_generate_config(self) -> None:
+        for options, expected_k, enabled in (
+            ({"logprobs": True, "top_logprobs": 5}, 5, True),
+            ({"logprobs": True}, 0, True),
+            ({"logprobs": False, "top_logprobs": 0}, 0, False),
+            ({}, 0, False),
+        ):
+            with self.subTest(options=options):
+                request = predict_v2_pb2.ModelInferRequest()
+                _add_tensor(request, "input_ids", "INT32", [1, 1], struct.pack("<i", 7))
+                request.parameters["ds_header_attributes"].string_param = json.dumps(
+                    {
+                        "body": {
+                            "parameters": {
+                                "enable_thinking": True,
+                                "max_tokens": 64,
+                                "temperature": 0,
+                                "top_p": 1,
+                                "stream": True,
+                                "stream_options": {"include_usage": True},
+                                **options,
+                            }
+                        }
+                    }
+                )
+                _, sampling, controls = parse_dash_sc_grpc_request(request)
+                config = sampling.to_generate_config(request_controls=controls)
+                self.assertTrue(controls.enable_thinking)
+                self.assertEqual(config.return_logprobs, enabled)
+                self.assertEqual(config.top_logprobs, expected_k)
+                self.assertEqual(config.logprobs_include_reasoning, enabled)
+
+    def test_gateway_payload_logprobs_and_fanout(self) -> None:
+        for enabled, n in ((True, 1), (True, 2), (False, 2)):
+            with self.subTest(enabled=enabled, n=n):
+                request = predict_v2_pb2.ModelInferRequest()
+                request.parameters["payload"].string_param = json.dumps(
+                    {
+                        "parameters": {
+                            "logprobs": enabled,
+                            "top_logprobs": 5 if enabled else 0,
+                            "n": n,
+                        }
+                    }
+                )
+                if enabled and n > 1:
+                    with self.assertRaises(DashScParameterError):
+                        parse_sampling_params(request)
+                else:
+                    config = parse_sampling_params(request).to_generate_config()
+                    self.assertEqual(config.return_logprobs, enabled)
+                    self.assertEqual(config.top_logprobs, 5 if enabled else 0)
+                    self.assertEqual(config.num_return_sequences, 1 if enabled else 0)
+
+    def test_client_round_trip_preserves_logprobs(self) -> None:
+        sampling = SamplingParams(return_logprobs=True, top_logprobs=5)
+        request = build_model_infer_request(
+            request_id="logprobs",
+            model_name="model",
+            input_ids=[7],
+            sampling=sampling,
+        )
+        self.assertEqual(parse_sampling_params(request), sampling)
+
+    def test_logprobs_wire_controls_and_validation(self) -> None:
+        request = predict_v2_pb2.ModelInferRequest()
+        _add_tensor(request, "logprobs", "BOOL", [1, 1], bytes([1]))
+        _add_tensor(request, "top_logprobs", "INT32", [1, 1], struct.pack("<i", 5))
+        config = parse_sampling_params(request).to_generate_config()
+        self.assertTrue(config.return_logprobs)
+        self.assertEqual(config.top_logprobs, 5)
+
+        for enabled, count in ((False, 1), (True, -1), (True, 21)):
+            with self.subTest(enabled=enabled, count=count):
+                request = predict_v2_pb2.ModelInferRequest()
+                request.parameters["return_logprobs"].bool_param = enabled
+                request.parameters["top_logprobs"].int64_param = count
+                with self.assertRaises(DashScParameterError):
+                    parse_sampling_params(request)
+
     def test_parse_sampling_response_format_parameters(self) -> None:
         req = predict_v2_pb2.ModelInferRequest()
         req.parameters["response_format"].string_param = json.dumps(
@@ -1687,6 +1767,134 @@ class DashScMultimodalRequestTest(TestCase):
                     DashScParameterError, "requires a non-empty URL string"
                 ):
                     parse_multimodal_parts_from_request(request)
+
+
+class StreamLogprobsTest(TestCase):
+    def builder(self, *, enabled=True, top_k=2):
+        config = SamplingParams(
+            return_logprobs=enabled, top_logprobs=top_k
+        ).to_generate_config()
+        return StreamResponseBuilder(
+            dash_sc_request_id="stream",
+            model_name="glm_5",
+            request_log_tag="stream",
+            generate_config=config,
+        )
+
+    def assert_frame(self, infer, token_ids, scores, top_ids, top_scores):
+        outputs = {
+            item.name: (item, raw)
+            for item, raw in zip(infer.outputs, infer.raw_output_contents)
+        }
+        self.assertEqual(len(outputs), len(infer.outputs))
+        self.assertEqual(len(outputs), len(infer.raw_output_contents))
+        self.assertEqual(_unpack_int32_le(outputs["generated_ids"][1]), token_ids)
+        top_k = len(top_ids[0])
+        for name, dtype, shape, element, values in (
+            ("token_logprobs", "FP32", [1, len(scores)], "f", scores),
+            (
+                "top_logprob_token_ids",
+                "INT32",
+                [1, len(scores), top_k],
+                "i",
+                [value for row in top_ids for value in row],
+            ),
+            (
+                "top_logprobs",
+                "FP32",
+                [1, len(scores), top_k],
+                "f",
+                [value for row in top_scores for value in row],
+            ),
+        ):
+            metadata, raw = outputs[name]
+            self.assertEqual(metadata.datatype, dtype)
+            self.assertEqual(list(metadata.shape), shape)
+            self.assertEqual(raw, struct.pack(f"<{len(values)}{element}", *values))
+        expected = []
+        for token, score, ids, values in zip(token_ids, scores, top_ids, top_scores):
+            row = {str(token): score}
+            row.update({str(key): value for key, value in zip(ids, values)})
+            expected.append(row)
+        self.assertEqual(
+            json.loads(infer.parameters["logprobs"].string_param), expected
+        )
+
+    def test_each_stream_frame_uses_its_own_sampled_rows(self) -> None:
+        builder = self.builder()
+        first = GenerateOutput(
+            output_ids=torch.tensor([7]),
+            token_logprobs=torch.tensor([-0.25]),
+            top_logprob_token_ids=torch.tensor([[7, 70]]),
+            top_logprobs=torch.tensor([[-0.25, -1.25]]),
+        )
+        # The final MTP verification row does not correspond to an emitted ID.
+        second = GenerateOutput(
+            output_ids=torch.tensor([8, 9]),
+            token_logprobs=torch.tensor([-0.5, -0.75, -0.125]),
+            top_logprob_token_ids=torch.tensor([[8, 80], [9, 90], [10, 100]]),
+            top_logprobs=torch.tensor([[-0.5, -1.5], [-0.75, -1.75], [-0.125, -1.125]]),
+            logprobs_offset=0,
+            logprobs_count=3,
+        )
+        first_frame = builder.build(GenerateOutputs(generate_outputs=[first]))
+        second_frame = builder.build(GenerateOutputs(generate_outputs=[second]))
+        self.assert_frame(
+            first_frame.infer_response, [7], [-0.25], [[7, 70]], [[-0.25, -1.25]]
+        )
+        self.assert_frame(
+            second_frame.infer_response,
+            [8, 9],
+            [-0.5, -0.75],
+            [[8, 80], [9, 90]],
+            [[-0.5, -1.5], [-0.75, -1.75]],
+        )
+
+        # An empty terminal frame must not replay the template's logprobs.
+        terminal = GenerateOutput(
+            output_ids=torch.empty(0, dtype=torch.int32), finished=True
+        )
+        final_frame = builder.build(GenerateOutputs(generate_outputs=[terminal]))
+        self.assert_no_logprobs(final_frame.infer_response)
+
+    def test_compact_reasoning_offset_keeps_sampled_suffix_aligned(self) -> None:
+        output = GenerateOutput(
+            output_ids=torch.tensor([10, 11, 12]),
+            token_logprobs=torch.tensor([-0.5]),
+            top_logprob_token_ids=torch.tensor([[12]]),
+            top_logprobs=torch.tensor([[-0.5]]),
+            logprobs_offset=2,
+            logprobs_count=1,
+        )
+        frame = self.builder(top_k=1).build(GenerateOutputs(generate_outputs=[output]))
+        self.assert_frame(
+            frame.infer_response,
+            [10, 11, 12],
+            [0.0, 0.0, -0.5],
+            [[10], [11], [12]],
+            [[0.0], [0.0], [-0.5]],
+        )
+
+    def assert_no_logprobs(self, infer):
+        names = {item.name for item in infer.outputs}
+        self.assertTrue(
+            names.isdisjoint(
+                {"token_logprobs", "top_logprob_token_ids", "top_logprobs"}
+            )
+        )
+        self.assertNotIn("logprobs", infer.parameters)
+
+    def test_disabled_request_ignores_backend_scores(self) -> None:
+        output = GenerateOutput(
+            output_ids=torch.tensor([7]),
+            token_logprobs=torch.tensor([-0.25]),
+            top_logprob_token_ids=torch.tensor([[7]]),
+            top_logprobs=torch.tensor([[-0.25]]),
+        )
+        frame = self.builder(enabled=False, top_k=0).build(
+            GenerateOutputs(generate_outputs=[output])
+        )
+        self.assert_no_logprobs(frame.infer_response)
 
 
 class BuildStreamResponseFromGenerateOutputsTest(TestCase):

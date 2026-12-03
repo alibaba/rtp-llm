@@ -86,7 +86,6 @@ from rtp_llm.dash_sc.codec import (
     parse_ds_header_attributes,
     parse_multimodal_parts_from_request,
     parse_v41_image_request,
-    prepend_to_generated_ids_tensor,
 )
 from rtp_llm.dash_sc.grpc_metrics import (
     report_arrival_priority,
@@ -1141,8 +1140,7 @@ async def iter_real_model_stream_infer(
         and request_controls.support_frontend_estimated_usage
     )
     matched_echo_ids = _matched_echo_prefix_ids(input_ids_list, echo_prefix_ids)
-    should_echo = bool(matched_echo_ids)
-    echoed = False
+    pending_echo_ids = matched_echo_ids
     stream: object | None = None
     phase2_stream: object | None = None
     try:
@@ -1393,9 +1391,8 @@ async def iter_real_model_stream_infer(
                 )
                 yield (response, stats) if yield_access_stats else response
                 continue
-            ids_for_accounting = generated_ids
-            if should_echo and not echoed and generated_ids:
-                ids_for_accounting = matched_echo_ids + generated_ids
+            echo_ids = pending_echo_ids if generated_ids else []
+            ids_for_accounting = echo_ids + generated_ids if echo_ids else generated_ids
             close_offset: Optional[int] = None
             term_offset: Optional[int] = None
             if generate_think_token_num is None:
@@ -1411,9 +1408,7 @@ async def iter_real_model_stream_infer(
                     and term_id in generated_ids
                 ):
                     term_in_generated = generated_ids.index(term_id)
-                    term_offset = term_in_generated
-                    if should_echo and not echoed and generated_ids:
-                        term_offset += len(matched_echo_ids)
+                    term_offset = term_in_generated + len(echo_ids)
                 if close_offset is not None and (
                     term_offset is None or close_offset < term_offset
                 ):
@@ -1433,9 +1428,11 @@ async def iter_real_model_stream_infer(
                 and term_id in generated_ids
             ):
                 generated_ids = generated_ids[: generated_ids.index(term_id)]
-                ids_for_accounting = generated_ids
-                if should_echo and not echoed and generated_ids:
-                    ids_for_accounting = matched_echo_ids + generated_ids
+                ids_for_accounting = (
+                    echo_ids + generated_ids
+                    if echo_ids and generated_ids
+                    else generated_ids
+                )
                 generate_think_token_num = len(cumulative_sent_ids) + len(
                     ids_for_accounting
                 )
@@ -1455,12 +1452,8 @@ async def iter_real_model_stream_infer(
                         generate_think_token_num=generate_think_token_num,
                         stream_finished=False,
                         token_ids=generated_ids,
+                        prefix_token_ids=echo_ids,
                     )
-                    if should_echo and not echoed:
-                        if prepend_to_generated_ids_tensor(
-                            response.infer_response, matched_echo_ids
-                        ):
-                            echoed = True
                     stats = (
                         len(ids_for_accounting),
                         False,
@@ -1480,6 +1473,7 @@ async def iter_real_model_stream_infer(
                         ),
                         stream_finished=not will_do_phase2,
                         token_ids=list(runtime.eos_tokens),
+                        forced_tokens=True,
                     )
                     eos_finished = not will_do_phase2
                     eos_finish_reason = (
@@ -1512,12 +1506,10 @@ async def iter_real_model_stream_infer(
                 go,
                 generate_think_token_num=generate_think_token_num,
                 finish_reason_override=finish_reason_override,
+                prefix_token_ids=echo_ids,
             )
-            if should_echo and not echoed and generated_ids:
-                if prepend_to_generated_ids_tensor(
-                    response.infer_response, matched_echo_ids
-                ):
-                    echoed = True
+            if echo_ids:
+                pending_echo_ids = []
             response_finished = bool(out_py.finished)
             response_finish_reason = (
                 finish_reason_override
