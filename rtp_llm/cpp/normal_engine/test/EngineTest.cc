@@ -215,12 +215,8 @@ struct PPWarmupFactoryGuard {
 TEST_F(NormalEngineTest, testExecutorDecodesCopyRowsUsingPayloadTags) {
     class CopyPayloadProcessor: public NormalBatchStreamProcessor {
     public:
-        CopyPayloadProcessor(const ModelConfig&   model,
-                             const CacheConfig&   config,
-                             size_t               seq_size_per_block,
-                             torch::Tensor        mapping):
-            NormalBatchStreamProcessor(
-                model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, config, /*module_id=*/0, false),
+        CopyPayloadProcessor(const ModelConfig& model, const CacheConfig& config, torch::Tensor mapping):
+            NormalBatchStreamProcessor(model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, config, false),
             mapping_(std::move(mapping)) {}
 
         absl::StatusOr<GptModelInputs>
@@ -300,8 +296,7 @@ TEST_F(NormalEngineTest, testExecutorDecodesCopyRowsUsingPayloadTags) {
         reached_model = false;
         auto mapping  = invalid_row ? torch::tensor({0, 1, 2, 2, 1, 2}, torch::kInt32).reshape({2, 3}) :
                                       torch::tensor({0, 1, 2}, torch::kInt32).reshape({1, 3});
-        executor.setBatchProcessor(
-            std::make_unique<CopyPayloadProcessor>(model, config, config.seq_size_per_block, mapping));
+        executor.setBatchProcessor(std::make_unique<CopyPayloadProcessor>(model, config, mapping));
         auto query                   = std::make_shared<GenerateInput>();
         query->input_ids             = torch::tensor({1, 2, 3}, torch::kInt32);
         query->generate_config       = std::make_shared<GenerateConfig>();

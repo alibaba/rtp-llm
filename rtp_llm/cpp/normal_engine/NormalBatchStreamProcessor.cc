@@ -1,8 +1,6 @@
 #include "rtp_llm/cpp/normal_engine/NormalBatchStreamProcessor.h"
 #include "rtp_llm/cpp/normal_engine/HiddenStateCapturePolicy.h"
 
-#include <algorithm>
-
 namespace rtp_llm {
 
 NormalBatchStreamProcessor::NormalBatchStreamProcessor(
@@ -10,7 +8,6 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
     const PDSepConfig&                 pd_sep_config,
     const ProfilingDebugLoggingConfig& profiling_debug_logging_config,
     const CacheConfig&                 cache_config,
-    size_t                             module_id,
     bool                               warm_up,
     int                                async_worker_count,
     kmonitor::MetricsReporterPtr        capture_metrics_reporter) {
@@ -33,9 +30,6 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
     model_input_gatherer_config_.capture_metrics_reporter =
         model_input_gatherer_config_.enable_hidden_state_capture ? capture_metrics_reporter : nullptr;
 
-    const auto& topology                                   = cache_config.topologyPtr(module_id);
-    model_input_gatherer_config_.use_opaque_kv_cache_store = topology && topology->use_opaque_kv_cache_store;
-
     const auto groups                               = cache_config.allGroups();
     model_input_gatherer_config_.seq_size_per_block  = cache_config.seq_size_per_block;
     model_input_gatherer_config_.kv_cache_group_nums = groups.size();
@@ -44,18 +38,6 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
     for (const GroupBase& group : groups) {
         model_input_gatherer_config_.kv_cache_group_tags.push_back(group.tag);
         model_input_gatherer_config_.kv_cache_group_types.push_back(group.policy.group_type);
-        model_input_gatherer_config_.kernel_blocks_per_kv_block =
-            std::max(model_input_gatherer_config_.kernel_blocks_per_kv_block, group.kernelBlocksPerKvBlock());
-    }
-
-    // Multi-group models take layout metadata from tagged specs and block tables.
-    if (groups.empty()) {
-        model_input_gatherer_config_.kernel_seq_size_per_block = cache_config.seq_size_per_block;
-    } else if (groups.size() == 1) {
-        const auto& group                                      = groups.front().get();
-        model_input_gatherer_config_.block_stride_bytes        = group.kvBlockStrideBytes();
-        model_input_gatherer_config_.scale_stride_bytes        = group.kvScaleStrideBytes();
-        model_input_gatherer_config_.kernel_seq_size_per_block = group.kernelSeqSizePerBlock();
     }
     model_input_gatherer_config_.warm_up                 = warm_up;
     model_input_gatherer_config_.enable_detail_log       = profiling_debug_logging_config.enable_detail_log;

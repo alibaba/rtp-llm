@@ -22,7 +22,6 @@ public:
                                const PDSepConfig&                 pd_sep_config,
                                const ProfilingDebugLoggingConfig& profiling_debug_logging_config,
                                const CacheConfig&                 cache_config,
-                               size_t                             module_id,
                                bool                               warm_up,
                                int                                async_worker_count = 0,
                                kmonitor::MetricsReporterPtr        capture_metrics_reporter = nullptr);

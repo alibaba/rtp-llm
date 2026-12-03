@@ -139,14 +139,12 @@ enum GptModelInputIndex : size_t {
     // enough to choose the same model path on every TP rank (for example,
     // target-verify selects a different CUDA graph/linear-attention mode).
     modelControlFlags,
-    kvBlockStrideBytes,
-    kvScaleStrideBytes,
-    seqSizePerBlock,
-    kernelSeqSizePerBlock,
+    // Keep the original sequence block size slot and reserve the other former cache geometry slots.
+    seqSizePerBlock = modelControlFlags + 3,
     // Exact per-tensor placement bitmap from root.  Every tensor collected by
     // tpSyncModelInputs has a bit so non-root ranks choose the same CPU/UDS or
     // CUDA/NCCL lane as rank 0.
-    tensorDeviceMap,
+    tensorDeviceMap = modelControlFlags + 5,
     // Preserve the root-side KV block-table layout across TP sync. Legacy
     // models use [batch, blocks], while grouped-cache models use
     // [group, batch, blocks].
@@ -203,7 +201,6 @@ enum GptModelInputControlFlag : uint32_t {
     kControlFakeStream          = 1u << 5,
     kControlTargetVerify        = 1u << 6,
     kControlPdSeparation        = 1u << 7,
-    kControlOpaqueKvCacheStore  = 1u << 9,
     kControlShutdown            = 1u << 10,
     kControlMiddleChunkOnly     = 1u << 11,
     kControlDraftExtend         = 1u << 12,

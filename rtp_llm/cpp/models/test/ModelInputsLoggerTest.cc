@@ -57,7 +57,8 @@ TEST(ModelInputsLoggerTest, DumpsLoadableSnapshot) {
         inputs.all_input_token_ids   = std::vector<torch::Tensor>{torch::tensor({8, 9, 1, 2}, torch::kInt32),
                                                                   torch::tensor({7, 3}, torch::kInt32)};
         inputs.request_is_multimodal = std::vector<bool>{true, false};
-        inputs.kv_cache_group_tags = {"linear", "full"};
+        inputs.kv_cache_group_tags    = {"linear", "full"};
+        inputs.seq_size_per_block     = 64;
         ModelInputsLogger logger(0, 1, nullptr);
         logger.log(inputs, ModelInputsModelRole::NORMAL, 7);
         GptModelInputs oversized{};
@@ -68,6 +69,7 @@ TEST(ModelInputsLoggerTest, DumpsLoadableSnapshot) {
         inputs.request_is_multimodal.reset();
         inputs.combo_tokens = torch::tensor({4}, torch::kInt32).cuda();
         inputs.kv_cache_group_tags = {"changed"};
+        inputs.seq_size_per_block  = 128;
         logger.log(inputs, ModelInputsModelRole::NORMAL, 8);
     }
     std::vector<std::filesystem::path> paths;
@@ -86,6 +88,7 @@ TEST(ModelInputsLoggerTest, DumpsLoadableSnapshot) {
     const auto payload = records.get(0).toGenericDict();
     EXPECT_EQ(payload.at("model_role").toStringRef(), "normal");
     EXPECT_EQ(payload.at("model_id").toInt(), 7);
+    EXPECT_EQ(payload.at("seq_size_per_block").toInt(), 64);
     EXPECT_EQ(payload.at("execution_stage").toStringRef(), "prefill");
     const auto group_tags = payload.at("kv_cache_group_tags").toList();
     ASSERT_EQ(group_tags.size(), 2);
@@ -105,6 +108,7 @@ TEST(ModelInputsLoggerTest, DumpsLoadableSnapshot) {
     EXPECT_TRUE(records.get(1).toGenericDict().at("all_input_token_ids").isNone());
     EXPECT_TRUE(records.get(1).toGenericDict().at("request_is_multimodal").isNone());
     EXPECT_EQ(records.get(1).toGenericDict().at("model_id").toInt(), 8);
+    EXPECT_EQ(records.get(1).toGenericDict().at("seq_size_per_block").toInt(), 128);
     EXPECT_EQ(records.get(1).toGenericDict().at("dropped_before").toInt(), 1);
 }
 }  // namespace

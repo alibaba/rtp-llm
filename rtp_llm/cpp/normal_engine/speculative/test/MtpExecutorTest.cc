@@ -1773,9 +1773,9 @@ TEST_F(MtpExecutorTest, TargetLinearCheckUsesTaggedKernelRowAndGroupSpan) {
     EXPECT_ANY_THROW(components.executor->debugCheckLinearBlockMapAtKernelRead(input, StreamGroups{}));
 }
 
-class MtpCacheStrideTest: public MtpExecutorTest, public ::testing::WithParamInterface<int> {};
+class MtpCacheTableTest: public MtpExecutorTest, public ::testing::WithParamInterface<int> {};
 
-TEST_P(MtpCacheStrideTest, ForwardAndPrepareUseSingleGroupStrideOnly) {
+TEST_P(MtpCacheTableTest, ForwardAndPreparePreserveTaggedTables) {
     const bool multiple_groups  = GetParam() != 0;
     const bool draft_has_linear = GetParam() == 2;
     auto       make_config      = [](bool with_linear, uint32_t head_size, bool single_layer = false) {
@@ -1789,13 +1789,6 @@ TEST_P(MtpCacheStrideTest, ForwardAndPrepareUseSingleGroupStrideOnly) {
                                   {CacheGroupType::LINEAR, CacheGroupType::FULL},
                                   {"linear", "full"});
         }
-        auto groups = config.mainTopology().groups();
-        for (auto& group : groups) {
-            if (group.tag == "full") {
-                test::setGroupLayout(group, head_size * 16, head_size * 4);  // bytes/physical block/layer
-            }
-        }
-        config.setTopology(0, std::move(groups), config.mainTopology().layers());
         return config;
     };
     auto target = make_config(multiple_groups, 3);
@@ -1810,24 +1803,25 @@ TEST_P(MtpCacheStrideTest, ForwardAndPrepareUseSingleGroupStrideOnly) {
 
     auto         components         = createMtpExecutorComponents(MtpExecutorTestConfig{}, &target);
     auto*        executor           = components.executor.get();
-    const size_t target_stride      = multiple_groups ? 0 : 48;
-    const size_t target_scale       = multiple_groups ? 0 : 12;
-    const size_t draft_stride       = draft_has_linear ? 0 : 16;
-    const size_t draft_scale        = draft_has_linear ? 0 : 4;
+    const auto   tags               = target.allGroupTags();
+    const auto   blocks = torch::arange(static_cast<int64_t>(tags.size()), torch::kInt32).reshape({-1, 1, 1}).cuda();
+    const auto   check_tables = [&](const GptModelInputs& inputs) {
+        EXPECT_EQ(inputs.kv_cache_group_tags, tags);
+        EXPECT_TRUE(torch::equal(inputs.kv_cache_block_id, blocks));
+        EXPECT_TRUE(torch::equal(inputs.kv_cache_kernel_block_id, blocks + 1));
+    };
     bool         saw_target_prepare = false;
     bool         saw_draft_prepare  = false;
     components.fake_target_model->setInputObserver([&](const GptModelInputs& inputs) {
         saw_target_prepare = true;
-        EXPECT_EQ(inputs.kv_block_stride_bytes, target_stride);
-        EXPECT_EQ(inputs.kv_scale_stride_bytes, target_scale);
+        check_tables(inputs);
     });
     components.fake_draft_prefill_model->setInputObserver([&](const GptModelInputs& inputs) {
         saw_draft_prepare = true;
         EXPECT_TRUE(inputs.is_draft_extend);
         EXPECT_FALSE(inputs.is_target_verify);
         EXPECT_FALSE(inputs.linear_replay.has_value());
-        EXPECT_EQ(inputs.kv_block_stride_bytes, draft_stride);
-        EXPECT_EQ(inputs.kv_scale_stride_bytes, draft_scale);
+        check_tables(inputs);
     });
     executor->setTargetModel(std::move(components.fake_target_model));
     executor->setDraftPrefillModel(std::move(components.fake_draft_prefill_model));
@@ -1838,8 +1832,9 @@ TEST_P(MtpCacheStrideTest, ForwardAndPrepareUseSingleGroupStrideOnly) {
     input.input_lengths         = torch::ones({1}, cuda_i32);
     input.prefix_lengths        = torch::ones({1}, cuda_i32);
     input.sequence_lengths      = torch::full({1}, 2, cuda_i32);
-    input.kv_block_stride_bytes = 999;
-    input.kv_scale_stride_bytes = 777;
+    input.kv_cache_group_tags      = tags;
+    input.kv_cache_block_id        = blocks;
+    input.kv_cache_kernel_block_id = blocks + 1;
     if (executor->useAsyncPrepare()) {
         executor->launchTargetVerifyPrepareAsync(input, 1);
         executor->launchDraftPrefillPrepareAsync(input);
@@ -1848,25 +1843,19 @@ TEST_P(MtpCacheStrideTest, ForwardAndPrepareUseSingleGroupStrideOnly) {
         EXPECT_TRUE(saw_target_prepare);
         EXPECT_EQ(saw_draft_prepare,
                   executor->batch_stream_processor_->draftInputLayout() == mtp::DraftInputLayout::FIXED_WIDTH);
-        EXPECT_EQ(input.kv_block_stride_bytes, 999u);
-        EXPECT_EQ(input.kv_scale_stride_bytes, 777u);
     }
 
     executor->broadcastPostRejectionInputs(input);
-    EXPECT_EQ(input.kv_block_stride_bytes, draft_stride);
-    EXPECT_EQ(input.kv_scale_stride_bytes, draft_scale);
+    check_tables(input);
 
     bool saw_proposal = false;
     components.fake_draft_model->setInputObserver([&](const GptModelInputs& inputs) {
         saw_proposal = true;
-        EXPECT_EQ(inputs.kv_block_stride_bytes, draft_stride);
-        EXPECT_EQ(inputs.kv_scale_stride_bytes, draft_scale);
+        check_tables(inputs);
     });
     components.fake_draft_model->setInputs({input});
     components.fake_draft_model->setOutputs({GptModelOutputs{}});
     executor->setDraftModel(std::move(components.fake_draft_model));
-    input.kv_block_stride_bytes = 999;
-    input.kv_scale_stride_bytes = 777;
     // A non-root proposal forwards inputs without entering root-only sampling.
     executor->tp_rank_ = 1;
     StreamGroups          streams(std::list<GenerateStreamPtr>{});
@@ -1877,7 +1866,7 @@ TEST_P(MtpCacheStrideTest, ForwardAndPrepareUseSingleGroupStrideOnly) {
     EXPECT_TRUE(saw_proposal);
 }
 
-INSTANTIATE_TEST_SUITE_P(CacheTopology, MtpCacheStrideTest, ::testing::Values(0, 1, 2));
+INSTANTIATE_TEST_SUITE_P(CacheTopology, MtpCacheTableTest, ::testing::Values(0, 1, 2));
 
 TEST_F(MtpExecutorTest, MixedCacheSnapshotsPrepareTokensLengthsAndPositionsWithoutWaiting) {
     const char* previous = std::getenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE");
@@ -1928,7 +1917,7 @@ TEST_F(MtpExecutorTest, MixedCacheSnapshotsPrepareTokensLengthsAndPositionsWitho
         SpeculativeExecutionConfig speculative;
         speculative.gen_num_per_cycle = width;
         MtpBatchStreamProcessor processor(
-            model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache, 0, speculative, false);
+            model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache, speculative, false);
         TensorHolder holder;
         // There is no worker to finish this counter: an added fallback wait
         // would deadlock instead of consuming the immutable snapshot.
@@ -2088,7 +2077,6 @@ void MtpExecutorTest::runSnapshotFaultScenario(const char* directory) {
                                                  PDSepConfig{},
                                                  ProfilingDebugLoggingConfig{},
                                                  components.resource_context.cache_manager->cacheConfig(),
-                                                 0,
                                                  SpeculativeExecutionConfig{},
                                                  false));
     bool step_ok = false;
@@ -5762,13 +5750,8 @@ TEST_F(MtpExecutorTest, testErroredSpecLogitsStreamDoesNotAbortExecutor) {
 class MtpCacheSnapshotCapacityTest: public MtpExecutorTest {
 protected:
     static MtpBatchStreamProcessor makeProcessor(const CacheConfig& config) {
-        return MtpBatchStreamProcessor(ModelConfig{},
-                                       PDSepConfig{},
-                                       ProfilingDebugLoggingConfig{},
-                                       config,
-                                       kMainCacheModuleId,
-                                       SpeculativeExecutionConfig{},
-                                       false);
+        return MtpBatchStreamProcessor(
+            ModelConfig{}, PDSepConfig{}, ProfilingDebugLoggingConfig{}, config, SpeculativeExecutionConfig{}, false);
     }
 
     CacheConfig makeCapacityConfig(bool second_linear = false) {

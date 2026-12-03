@@ -249,10 +249,6 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
         RTP_LLM_LOG_WARNING("py_model is None — model will not be initialized (test mode)");
     }
 
-    // Only select the draft slot when it is published. Warmup may have just the main slot.
-    const size_t draft_module_id = static_cast<size_t>(std::max(propose_model_index_, 0)) + 1;
-    const size_t module_id       = is_propose_ && draft_module_id < cache_config.moduleCount() ? draft_module_id : 0;
-
     const int async_worker_count = tp_rank_ > 0 || warm_up_ || is_propose_ || accuracy_check_mode ?
                                        0 :
                                        params.runtime_config.output_dispatcher_worker_count;
@@ -260,7 +256,6 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
                                                                  params.pd_sep_config,
                                                                  params.profiling_debug_logging_config,
                                                                  cache_config,
-                                                                 module_id,
                                                                  warm_up_,
                                                                  async_worker_count,
                                                                  tp_rank_ == 0 && !warm_up_ && !is_propose_ && !accuracy_check_mode_ ?

@@ -1,5 +1,4 @@
 #include "rtp_llm/cpp/normal_engine/speculative/MtpCompute.h"
-#include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/multimodal_processor/MultimodalInputUtils.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/Logger.h"
@@ -279,16 +278,6 @@ bool reduceDSparkCacheStoreStatus(bool local_ok, int tp_size, const torch::Strea
 }
 
 }  // namespace
-
-void applyCacheStrideToModelInput(GptModelInputs& model_input, const CacheTopology& cache_topology) {
-    model_input.kv_block_stride_bytes = 0;
-    model_input.kv_scale_stride_bytes = 0;
-    if (cache_topology.groups().size() == 1) {
-        const auto& group                 = cache_topology.groups().front();
-        model_input.kv_block_stride_bytes = group.kvBlockStrideBytes();
-        model_input.kv_scale_stride_bytes = group.kvScaleStrideBytes();
-    }
-}
 
 torch::Tensor makeEngramVerifyWindows(const torch::Tensor& anchor, const torch::Tensor& tokens) {
     RTP_LLM_CHECK_WITH_INFO(anchor.dim() == 2 && anchor.size(1) == 4 && tokens.dim() == 2

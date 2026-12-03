@@ -258,7 +258,6 @@ MtpBatchStreamProcessor::MtpBatchStreamProcessor(const ModelConfig&             
                                                  const PDSepConfig&                 pd_sep_config,
                                                  const ProfilingDebugLoggingConfig& profiling_debug_logging_config,
                                                  const CacheConfig&                 cache_config,
-                                                 size_t                             module_id,
                                                  const SpeculativeExecutionConfig&  sp_config,
                                                  bool                               warm_up,
                                                  kmonitor::MetricsReporterPtr       capture_metrics_reporter):
@@ -266,7 +265,6 @@ MtpBatchStreamProcessor::MtpBatchStreamProcessor(const ModelConfig&             
                                pd_sep_config,
                                profiling_debug_logging_config,
                                cache_config,
-                               module_id,
                                warm_up,
                                0,
                                capture_metrics_reporter),

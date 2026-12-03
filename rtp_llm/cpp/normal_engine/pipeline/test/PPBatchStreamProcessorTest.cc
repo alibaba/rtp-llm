@@ -1643,8 +1643,7 @@ TEST_F(PPBatchStreamProcessorTest, VerifyModelInputUsesCurrentAnchorAndPreserves
             EXPECT_EQ(tensorToVector<int32_t>(input.kv_cache_block_id), (std::vector<int32_t>{1, 2, 3, 4}));
             EXPECT_TRUE(torch::equal(input.kv_cache_block_id, ordinary->kv_cache_block_id));
             EXPECT_TRUE(torch::equal(input.kv_cache_kernel_block_id, ordinary->kv_cache_kernel_block_id));
-            EXPECT_EQ(input.kv_block_stride_bytes, ordinary->kv_block_stride_bytes);
-            EXPECT_EQ(input.seq_size_per_block, ordinary->seq_size_per_block);
+            EXPECT_EQ(input.kv_cache_group_tags, ordinary->kv_cache_group_tags);
             EXPECT_EQ(tensorToVector<int32_t>(first->getSPOutputBuffer()->tokens), first_proposals);
             EXPECT_EQ(tensorToVector<int32_t>(second->getSPOutputBuffer()->tokens), second_proposals);
             EXPECT_EQ(first->completeTokenIdsVec(0), (std::vector<int>{1, 2, 10}));

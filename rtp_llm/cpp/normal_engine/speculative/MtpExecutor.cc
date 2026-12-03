@@ -959,7 +959,6 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     if (const auto& target = cache_config.topologyPtr(kMainCacheModuleId)) {
         target_has_linear_cache_groups_ = std::any_of(target->groups().begin(), target->groups().end(), is_linear);
     }
-    const size_t module_id = cache_config.moduleCount() > 1 ? 1 : 0;
     is_linear_attention_model_ = target_has_linear_cache_groups_;
     v41_async_cache_reservation_ = v41AsyncCacheReservationAllowed(
         params.model_config_.model_type, role_type_, params.parallelism_config.tp_size, is_linear_attention_model_);
@@ -967,7 +966,6 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                                               params.pd_sep_config,
                                                               params.profiling_debug_logging_config,
                                                               cache_config,
-                                                              module_id,
                                                               params.sp_config,
                                                               false,
                                                               isTpRank0() && !warm_up_ ? metrics_reporter_ : nullptr));
@@ -1472,9 +1470,7 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         model_input.capture_hidden_states = false;
         tpSyncModelInputs(model_input, parallelism_config_);
         maybePrintModelInput(model_input, "prefill post draft model");
-        int64_t     start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
-        const auto& mtp_cache_cfg = cache_manager_->getMTPCacheTopology(0);
-        mtp::applyCacheStrideToModelInput(model_input, mtp_cache_cfg);
+        int64_t start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
         if (cp_enabled || is_block_draft_) {
             model_input.last_hidden_states = model_output.all_hidden_states;
         }
@@ -1862,7 +1858,6 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
                                                                           static_cast<int64_t>(propose_step_ + 1)});
                 ensureModelInputsOnCuda(model_input, "decode.prepare_dspark_target_verify");
             }
-            mtp::applyCacheStrideToModelInput(model_input, cache_manager_->cacheConfig().mainTopology());
             tpSyncModelInputs(model_input, parallelism_config_);
             ensureModelInputsOnCuda(model_input, "decode.dspark_target_verify_after_tp_sync");
         }
@@ -2399,10 +2394,8 @@ void MtpExecutor::launchTargetVerifyPrepareAsync(const GptModelInputs& model_inp
     if (!useAsyncPrepare() || (!is_block_draft_ && propose_step_ > 1 && model_input.combo_position_ids.defined())) {
         return;
     }
-    const auto& cache_cfg = cache_manager_->cacheConfig().mainTopology();
     // NOTE: combo_tokens never used in prepare stage, so it is safe to use shallow copy
     auto model_input_copy = model_input;
-    mtp::applyCacheStrideToModelInput(model_input_copy, cache_cfg);
     if (is_block_draft_ && !geometry_ready) {
         batch_stream_processor_->expandDSparkTargetVerifyPositionIdsFromProposal(model_input_copy);
     }
@@ -2509,14 +2502,12 @@ void MtpExecutor::launchDraftPrefillPrepareAsync(const GptModelInputs& model_inp
     } else if (!useAsyncPrepare()) {
         return;
     }
-    const auto& mtp_cache_cfg = cache_manager_->getMTPCacheTopology(0);
     // AsyncRunner value-captures model_input on its own stream/thread, so later
     // main-stream mutations cannot affect draft prefill prepare.
     auto* draft_prefill_model         = sp_prefill_draft_model_ ? sp_prefill_draft_model_.get() : draft_model_.get();
     auto  model_input_copy            = model_input;
     model_input_copy.is_target_verify = is_block_draft_;
     model_input_copy.is_draft_extend  = !is_block_draft_;
-    mtp::applyCacheStrideToModelInput(model_input_copy, mtp_cache_cfg);
     ensureModelInputsOnCuda(model_input_copy, "decode.draft_prefill_prepare");
     auto input_ready_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
     input_ready_event->record(cuda_graph::graphGetCurrentStream());
@@ -2693,13 +2684,11 @@ void MtpExecutor::debugCheckLinearBlockMapAtKernelRead(const GptModelInputs& mod
 
 void MtpExecutor::broadcastPostRejectionInputs(GptModelInputs& model_input) {
     RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(tp_sync_post_rejection)");
-    const auto& mtp_cache_cfg = cache_manager_->getMTPCacheTopology(0);
     /** DSpARK COMMIT reuses verify inputs and rank-local features. */
     if (!is_block_draft_) {
         const auto layout = batch_stream_processor_->draftInputLayout();
         mtp::syncDraftPrefillAfterVerify(model_input, layout, parallelism_config_);
     }
-    mtp::applyCacheStrideToModelInput(model_input, mtp_cache_cfg);
 }
 
 GptModelOutputs MtpExecutor::runDSparkProposeForward(GptModelInputs& model_input) {
@@ -2910,8 +2899,6 @@ MtpExecutor::DSparkVerifyPlan MtpExecutor::runDSparkProposal(GptModelInputs&    
                    -1;
     }();
 
-    const auto& draft_cache_cfg = cache_manager_->getMTPCacheTopology(0);
-    mtp::applyCacheStrideToModelInput(proposal_input, draft_cache_cfg);
     // Only real, unseeded adaptive rounds produce observations. Bound pending
     // pinned buffers and use query() later instead of synchronizing this path.
     if (dspark_adaptive_budget_ && verify_plan.budget_per_request >= 0 && dspark_budget_observations_.size() < 8) {
@@ -3560,9 +3547,6 @@ void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
                                    int64_t&                    model_forward_us) {
     RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.mtp.draft_model_decode(batch_size=%zu)", model_input.combo_tokens.size(0));
 
-    const auto& mtp_cache_cfg = cache_manager_->getMTPCacheTopology(0);
-    mtp::applyCacheStrideToModelInput(model_input, mtp_cache_cfg);
-
     std::vector<torch::Tensor> draft_token_columns;
     torch::Tensor              spec_prefix_lengths;
 
@@ -3746,8 +3730,6 @@ void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
             }
             execBroadcast({broadcast_tensors, 0});
         }
-
-        mtp::applyCacheStrideToModelInput(model_input, cache_manager_->cacheConfig().mainTopology());
     }
 }
 

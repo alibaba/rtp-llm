@@ -584,14 +584,10 @@ GptModelInputs NormalModelInputGatherer::allocateModelInputBuffers(const StreamG
         model_input.mm_features_spans = torch::empty({(int64_t)multimodal_features_len, 3}, pinned_i64);
     }
 
-    model_input.kv_block_stride_bytes     = config_.block_stride_bytes;
-    model_input.kv_scale_stride_bytes     = config_.scale_stride_bytes;
-    model_input.seq_size_per_block        = config_.seq_size_per_block;
-    model_input.kernel_seq_size_per_block = config_.kernel_seq_size_per_block;
-    model_input.pd_separation             = config_.role_type == RoleType::PREFILL;
-    model_input.warmup                    = config_.warm_up;
-    model_input.use_opaque_kv_cache_store = config_.use_opaque_kv_cache_store;
-    model_input.is_fake_stream            = stream_groups.isFakeStream();
+    model_input.seq_size_per_block = config_.seq_size_per_block;
+    model_input.pd_separation      = config_.role_type == RoleType::PREFILL;
+    model_input.warmup             = config_.warm_up;
+    model_input.is_fake_stream     = stream_groups.isFakeStream();
 
     return model_input;
 }

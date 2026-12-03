@@ -163,7 +163,7 @@ protected:
         CacheConfig                 cache_config;
         initFullCacheConfig(cache_config, model_config.num_layers);
         return std::make_unique<NormalBatchStreamProcessor>(
-            model_config, pd_sep_config, profiling_debug_logging_config, cache_config, 0, false);
+            model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
     }
 
     static std::shared_ptr<NormalGenerateStream>
@@ -450,7 +450,6 @@ TEST_P(OutputDispatchTest, testExecutorUsesGatheredCaptureAndLmHeadModes) {
                                                                                 params.pd_sep_config,
                                                                                 params.profiling_debug_logging_config,
                                                                                 CacheConfig(),
-                                                                                /*module_id=*/0,
                                                                                 false,
                                                                                 GetParam()));
         auto  model                  = std::make_unique<CaptureModel>();
@@ -911,12 +910,8 @@ TEST_F(NormalBatchStreamProcessorTest, testWarmUpWithoutCacheManager) {
     stream->generate_status_->status = StreamState::RUNNING;
     StreamGroups stream_groups({stream});
 
-    NormalBatchStreamProcessor processor(model_config,
-                                         pd_sep_config,
-                                         profiling_debug_logging_config,
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         true);
+    NormalBatchStreamProcessor processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, true);
 
     EXPECT_EQ(processor.model_input_gatherer_config_.kv_cache_group_nums, 0);
     EXPECT_TRUE(processor.model_input_gatherer_config_.kv_cache_group_types.empty());
@@ -1185,13 +1180,8 @@ TEST_P(NormalBatchStreamProcessorPrefillOnlyTest, prefillOnlySkipsLmHeadAndDispa
     const std::vector<std::pair<std::shared_ptr<RecordingGenerateStream>, size_t>> expected = {
         {stream1, stream1->seqLength()}, {stream2, stream2->seqLength()}};
     StreamGroups               stream_groups({stream1, stream2});
-    NormalBatchStreamProcessor processor(model_config,
-                                         pd_sep_config,
-                                         profiling_debug_logging_config,
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         true,
-                                         std::get<0>(GetParam()));
+    NormalBatchStreamProcessor processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, true, std::get<0>(GetParam()));
 
     TensorHolder holder;
     auto         model_input = processor.gatherModelInput(stream_groups, holder);
@@ -1268,12 +1258,8 @@ TEST_F(NormalBatchStreamProcessorTest, gatherExecutionModesPreserveFlagsAndError
         return stream;
     };
 
-    NormalBatchStreamProcessor processor(model_config,
-                                         pd_sep_config,
-                                         profiling_debug_logging_config,
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         true);
+    NormalBatchStreamProcessor processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, true);
 
     struct StreamMode {
         bool context;
@@ -1382,14 +1368,10 @@ TEST_F(NormalBatchStreamProcessorTest, testCacheKeyWidthIndependentOfBlockTable)
     EXPECT_EQ(stream_groups.curBlocksNum(), 2);
     EXPECT_EQ(stream_groups.maxCacheKeysNum(), 5);
 
-    NormalBatchStreamProcessor processor(model_config,
-                                         pd_sep_config,
-                                         profiling_debug_logging_config,
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         false);
-    TensorHolder               holder;
-    auto                       merge_input_status = processor.gatherModelInput(stream_groups, holder);
+    NormalBatchStreamProcessor processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
+    TensorHolder holder;
+    auto         merge_input_status = processor.gatherModelInput(stream_groups, holder);
     ASSERT_TRUE(merge_input_status.ok());
     EXPECT_TRUE(merge_input_status.value().pd_separation);
     const auto& cache_keys = merge_input_status.value().cache_keys;
@@ -1402,8 +1384,6 @@ TEST_F(NormalBatchStreamProcessorTest, testCacheKeyWidthIndependentOfBlockTable)
 TEST_F(NormalBatchStreamProcessorTest, testModelKernelPageIgnoresLargerStatePool) {
     for (const bool state_first : {false, true}) {
         SCOPED_TRACE(state_first);
-        ModelConfig model_config;
-        model_config.num_layers = 2;
         CacheConfig cache_config;
         cache_config.seq_size_per_block    = 256;
         auto attention                     = std::make_shared<MHAKVCacheSpec>("attention", 256, 128, 1);
@@ -1426,16 +1406,6 @@ TEST_F(NormalBatchStreamProcessorTest, testModelKernelPageIgnoresLargerStatePool
 
         EXPECT_EQ(cache_config.group("attention").kernelSeqSizePerBlock(), 128u);
         EXPECT_EQ(cache_config.group("state").kernelSeqSizePerBlock(), 512u);
-        NormalBatchStreamProcessor processor(model_config,
-                                             PDSepConfig{},
-                                             ProfilingDebugLoggingConfig{},
-                                             cache_config,
-                                             /*module_id=*/0,
-                                             true);
-        EXPECT_EQ(processor.model_input_gatherer_config_.seq_size_per_block, 256u);
-        EXPECT_EQ(processor.model_input_gatherer_config_.kernel_seq_size_per_block, 0u);
-        EXPECT_EQ(processor.model_input_gatherer_config_.kernel_blocks_per_kv_block, 2u);
-
         const auto topology = cache_config.topologyPtr(kMainCacheModuleId);
         EXPECT_EQ(CudaGraphRunner::captureKernelBlockTableWidth(*topology, 513, 0), 6);
         EXPECT_EQ(CudaGraphRunner::captureKernelBlockTableWidth(*topology, 1), 2);
@@ -1475,8 +1445,6 @@ TEST_F(NormalBatchStreamProcessorTest, testCacheMetadataWithoutBlockCapacity) {
 
 TEST_F(NormalBatchStreamProcessorTest, testDistinctKernelPagesRemainGroupLocal) {
     for (const bool reversed : {false, true}) {
-        ModelConfig model;
-        model.num_layers = 1;
         CacheConfig config;
         config.seq_size_per_block    = 256;  // tokens/cache-key block
         auto first                   = std::make_shared<MHAKVCacheSpec>("first", 256, 64, 1);
@@ -1487,13 +1455,6 @@ TEST_F(NormalBatchStreamProcessorTest, testDistinctKernelPagesRemainGroupLocal) 
                               /*layer_num=*/1,
                               {{0}, {0}},
                               {CacheGroupType::FULL, CacheGroupType::FULL});
-        NormalBatchStreamProcessor processor(model,
-                                             PDSepConfig{},
-                                             ProfilingDebugLoggingConfig{},
-                                             config,
-                                             /*module_id=*/0,
-                                             true);
-        EXPECT_EQ(processor.model_input_gatherer_config_.kernel_seq_size_per_block, 0u);
         EXPECT_EQ(config.mainTopology().groupForLayer(0, "first").kernelSeqSizePerBlock(), 64u);
         EXPECT_EQ(config.mainTopology().groupForLayer(0, "second").kernelSeqSizePerBlock(), 128u);
 
@@ -1584,16 +1545,12 @@ TEST_F(NormalBatchStreamProcessorTest, testMixedGroupBlockWidthsGatherCompleteRo
                 streams.push_back(stream);
             }
             StreamGroups               groups(streams);
-            NormalBatchStreamProcessor processor(model_config,
-                                                 PDSepConfig{},
-                                                 ProfilingDebugLoggingConfig{},
-                                                 cache_config,
-                                                 /*module_id=*/0,
-                                                 false);
-            NormalModelInputGatherer   gatherer(processor.model_input_gatherer_config_);
-            TensorHolder               holder;
-            const auto&                payload_tags = processor.model_input_gatherer_config_.kv_cache_group_tags;
-            auto                       device_table = gatherer.gatherKvCacheKernelBlockId(groups, payload_tags, holder);
+            NormalBatchStreamProcessor processor(
+                model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config, false);
+            NormalModelInputGatherer gatherer(processor.model_input_gatherer_config_);
+            TensorHolder             holder;
+            const auto&              payload_tags = processor.model_input_gatherer_config_.kv_cache_group_tags;
+            auto                     device_table = gatherer.gatherKvCacheKernelBlockId(groups, payload_tags, holder);
             ASSERT_TRUE(device_table.ok());
             auto inputs = processor.gatherModelInput(groups, holder);
             ASSERT_TRUE(inputs.ok());
@@ -1627,16 +1584,6 @@ TEST_F(NormalBatchStreamProcessorTest, testMixedGroupBlockWidthsGatherCompleteRo
             EXPECT_ANY_THROW((void)gatherer.gatherKvCacheKernelBlockId(groups, {"full", "full"}, holder));
             EXPECT_ANY_THROW((void)gatherer.gatherKvCacheKernelBlockId(groups, {"full", ""}, holder));
             EXPECT_ANY_THROW((void)gatherer.gatherKvCacheKernelBlockId(groups, {"full"}, holder));
-            auto undersized_config                       = processor.model_input_gatherer_config_;
-            undersized_config.kernel_blocks_per_kv_block = 1;
-            NormalModelInputGatherer undersized(undersized_config);
-            auto                     independent = undersized.gatherKvCacheKernelBlockId(groups, payload_tags, holder);
-            ASSERT_TRUE(independent.ok());
-            EXPECT_EQ(toVec<int32_t>(*independent), toVec<int32_t>(*device_table));
-            auto independent_inputs = undersized.gather(groups, holder);
-            ASSERT_TRUE(independent_inputs.ok());
-            EXPECT_EQ(toVec<int32_t>(independent_inputs->kv_cache_kernel_block_id), toVec<int32_t>(*device_table));
-
             // Published shapes, including padding, own the steady stream's widths.
             // Its empty host resource must never be traversed by either gather path.
             auto steady = streams.front();
@@ -1701,7 +1648,7 @@ TEST_F(NormalBatchStreamProcessorTest, testMtpSnapshotUsesMainThenDraftGroupOrde
     stream->setMtpAsyncDeviceState(state);
 
     StreamGroups               groups({stream});
-    NormalBatchStreamProcessor processor(model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, config, 0, false);
+    NormalBatchStreamProcessor processor(model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, config, false);
     NormalModelInputGatherer   gatherer(processor.model_input_gatherer_config_);
     TensorHolder               holder;
 
@@ -1800,13 +1747,8 @@ TEST_F(NormalBatchStreamProcessorTest, testMixedEmptyAndNonEmptyOrdinaryResource
     auto         full_stream  = make_stream(std::move(full_resource));
     StreamGroups groups({empty_stream, full_stream});
 
-    NormalBatchStreamProcessor processor(model,
-                                         PDSepConfig{},
-                                         ProfilingDebugLoggingConfig{},
-                                         config,
-                                         /*module_id=*/0,
-                                         false);
-    TensorHolder holder;
+    NormalBatchStreamProcessor processor(model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, config, false);
+    TensorHolder               holder;
 
     auto kernel_table = processor.gatherKvCacheKernelBlockId(groups, {"default"}, holder);
     ASSERT_TRUE(kernel_table.ok());
@@ -1840,15 +1782,10 @@ TEST_F(NormalBatchStreamProcessorTest, testGatherDistinguishesEmptyAndUnknownGro
                           /*layer_num=*/2,
                           {{0}, {1}},
                           {CacheGroupType::FULL, CacheGroupType::SWA});
-    NormalBatchStreamProcessor processor(model,
-                                         PDSepConfig{},
-                                         ProfilingDebugLoggingConfig{},
-                                         config,
-                                         /*module_id=*/0,
-                                         false);
-    auto query             = std::make_shared<GenerateInput>();
-    query->input_ids       = hostIntBuffer({1, 2, 3});
-    query->generate_config = std::make_shared<GenerateConfig>();
+    NormalBatchStreamProcessor processor(model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, config, false);
+    auto                       query = std::make_shared<GenerateInput>();
+    query->input_ids                 = hostIntBuffer({1, 2, 3});
+    query->generate_config           = std::make_shared<GenerateConfig>();
     auto stream = std::make_shared<NormalGenerateStream>(query, model, RuntimeConfig{}, ResourceContext{}, nullptr);
     stream->generate_status_->status = StreamState::RUNNING;
     BatchKVCacheResource resource;
@@ -1885,8 +1822,7 @@ TEST_F(NormalBatchStreamProcessorTest, testFullCacheConfigBuildsTaggedMetadataAc
     model.max_seq_len = 128;
 
     auto make_module = [](const std::vector<std::pair<std::string, uint32_t>>& groups,
-                          const std::vector<CacheGroupType>&                   types,
-                          bool                                                 use_opaque) {
+                          const std::vector<CacheGroupType>&                   types) {
         CacheConfig module;
         module.seq_size_per_block        = 256;
         std::vector<KVCacheSpecPtr>   specs;
@@ -1903,40 +1839,29 @@ TEST_F(NormalBatchStreamProcessorTest, testFullCacheConfigBuildsTaggedMetadataAc
                               layers_by_group,
                               types,
                               tags);
-        ::rtp_llm::test::setTestModuleAttributes(module, DataType::TYPE_INVALID, false, false, false, use_opaque);
         return module;
     };
 
-    const auto main_module  = make_module({{"main_full", 128}}, {CacheGroupType::FULL}, false);
-    const auto draft_module = make_module({{"mtp_full", 32}, {"mtp_swa", 256}}, {CacheGroupType::FULL, CacheGroupType::SWA}, true);
+    const auto main_module = make_module({{"main_full", 128}}, {CacheGroupType::FULL});
+    const auto draft_module =
+        make_module({{"mtp_full", 32}, {"mtp_swa", 256}}, {CacheGroupType::FULL, CacheGroupType::SWA});
     CacheConfig config = ::rtp_llm::test::createCacheConfigWithModules(
         main_module, {main_module.topologyPtr(0), draft_module.topologyPtr(0)});
 
-    NormalBatchStreamProcessor main_processor(model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, config, 0, false);
+    NormalBatchStreamProcessor main_processor(model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, config, false);
     const auto&                main_config = main_processor.model_input_gatherer_config_;
     EXPECT_EQ(main_config.kv_cache_group_nums, 3u);
     EXPECT_EQ(main_config.kv_cache_group_tags, (std::vector<std::string>{"main_full", "mtp_full", "mtp_swa"}));
     EXPECT_EQ(main_config.kv_cache_group_types,
               (std::vector<CacheGroupType>{CacheGroupType::FULL, CacheGroupType::FULL, CacheGroupType::SWA}));
-    EXPECT_EQ(main_config.kernel_blocks_per_kv_block, 8u);
-    EXPECT_EQ(main_config.seq_size_per_block, 256u);
-    EXPECT_EQ(main_config.kernel_seq_size_per_block, 0u);
-    EXPECT_FALSE(main_config.use_opaque_kv_cache_store);
-
-    NormalBatchStreamProcessor mtp_processor(model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, config, 1, false);
-    EXPECT_EQ(mtp_processor.model_input_gatherer_config_.kv_cache_group_tags, main_config.kv_cache_group_tags);
-    EXPECT_TRUE(mtp_processor.model_input_gatherer_config_.use_opaque_kv_cache_store);
-
     MtpBatchStreamProcessor mtp_batch_processor(
-        model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, config, 1, SpeculativeExecutionConfig{}, false);
+        model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, config, SpeculativeExecutionConfig{}, false);
     EXPECT_EQ(mtp_batch_processor.model_input_gatherer_config_.kv_cache_group_tags, main_config.kv_cache_group_tags);
 
     NormalBatchStreamProcessor main_only_processor(
-        model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, main_module, 0, false);
+        model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, main_module, false);
     EXPECT_EQ(main_only_processor.model_input_gatherer_config_.kv_cache_group_tags,
               (std::vector<std::string>{"main_full"}));
-    EXPECT_EQ(main_only_processor.model_input_gatherer_config_.kernel_seq_size_per_block, 128u);
-    EXPECT_EQ(main_only_processor.model_input_gatherer_config_.kernel_blocks_per_kv_block, 2u);
 
     auto query             = std::make_shared<GenerateInput>();
     query->input_ids       = hostIntBuffer({1, 2, 3});
@@ -1988,7 +1913,7 @@ TEST_F(NormalBatchStreamProcessorTest, testFullCacheConfigBuildsTaggedMetadataAc
         (void)main_processor.gatherKvCacheKernelBlockId(groups, {"main_full", "mtp_full", "mtp_full"}, holder));
 
     CacheConfig duplicate = config;
-    const auto  colliding = make_module({{"main_full", 32}}, {CacheGroupType::FULL}, true);
+    const auto  colliding = make_module({{"main_full", 32}}, {CacheGroupType::FULL});
     EXPECT_ANY_THROW(duplicate.setTopology(1, colliding.mainTopology().groups(), colliding.mainTopology().layers()));
     EXPECT_EQ(duplicate.topologyPtr(1), config.topologyPtr(1));
 }
@@ -2040,12 +1965,8 @@ protected:
         model_config_.num_layers              = 1;
         model_config_.has_positional_encoding = true;
         initFullCacheConfig(cache_config_, model_config_.num_layers);
-        processor_ = make_unique<NormalBatchStreamProcessor>(model_config_,
-                                                             PDSepConfig{},
-                                                             ProfilingDebugLoggingConfig{},
-                                                             cache_config_,
-                                                             /*module_id=*/0,
-                                                             false);
+        processor_ = make_unique<NormalBatchStreamProcessor>(
+            model_config_, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config_, false);
     }
 
     GenerateStreamPtr makeRunningStream(const std::vector<int32_t>&     input_ids,
@@ -2120,12 +2041,8 @@ TEST_F(NormalBatchStreamProcessorTest, testSimpleAssemble) {
         cache_config, {"default"}, {cache_config.group("default").block_num}, {4096}, {256});
 
     RuntimeConfig              runtime_config;
-    NormalBatchStreamProcessor processor(model_config,
-                                         pd_sep_config,
-                                         profiling_debug_logging_config,
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         false);
+    NormalBatchStreamProcessor processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
 
     std::shared_ptr<GenerateInput> query1 = make_shared<GenerateInput>();
     query1->input_ids                     = hostIntBuffer({1, 2});
@@ -2207,8 +2124,6 @@ TEST_F(NormalBatchStreamProcessorTest, testSimpleAssemble) {
         EXPECT_EQ(model_input.record_lengths->q_tokens, (std::vector<int32_t>{1, 1, 3, 3}));
         EXPECT_EQ(model_input.record_lengths->kv_tokens_before, (std::vector<int32_t>{1, 2, 0, 1}));
         EXPECT_EQ(kv_cache_block_id, toVec<int>(model_input.kv_cache_block_id));
-        EXPECT_EQ(model_input.kv_block_stride_bytes, cache_config.mainTopology().groups().front().kvBlockStrideBytes());
-        EXPECT_EQ(model_input.kv_scale_stride_bytes, cache_config.mainTopology().groups().front().kvScaleStrideBytes());
         EXPECT_FALSE(model_input.all_input_token_ids.has_value());
         EXPECT_FALSE(model_input.request_is_multimodal.has_value());
     }
@@ -2217,12 +2132,8 @@ TEST_F(NormalBatchStreamProcessorTest, testSimpleAssemble) {
         model_config.mm_model_config                           = mm_model_config;
         profiling_debug_logging_config.enable_model_inputs_log = true;
         stream4->completeTokenIdsPtr()->setSeqLength(3);
-        NormalBatchStreamProcessor processor(model_config,
-                                             pd_sep_config,
-                                             profiling_debug_logging_config,
-                                             cache_config,
-                                             /*module_id=*/0,
-                                             false);
+        NormalBatchStreamProcessor processor(
+            model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
 
         StreamGroups stream_groups(streams);
         TensorHolder holder;
@@ -2304,7 +2215,7 @@ TEST_F(NormalBatchStreamProcessorTest, testEngramDeviceStatePlanRejectsUnsafeWin
     model_config.vocab_size                          = 128;
     model_config.attn_config.v41_kv_source_layer_ids = {0};
     NormalBatchStreamProcessor processor(
-        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, CacheConfig{}, 0, false);
+        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, CacheConfig{}, false);
     const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
     const auto window   = hostIntBuffer({42, 3, 2, 1}).reshape({1, 4}).to(cuda_i32);
 
@@ -2360,7 +2271,7 @@ TEST_F(NormalBatchStreamProcessorTest, testEngramGatherKeepsSelectedDeviceSnapsh
     model_config.vocab_size                          = 128;
     model_config.attn_config.v41_kv_source_layer_ids = {0};
     NormalBatchStreamProcessor processor(
-        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, CacheConfig{}, 0, false);
+        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, CacheConfig{}, false);
     const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
 
     auto make_stream = [&](int token, int next_seq_len, std::vector<int32_t> window) {
@@ -2478,7 +2389,7 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathWaitsForBlockingLo
     ProfilingDebugLoggingConfig  profiling_debug_logging_config;
     CacheConfig                  cache_config;
     NormalBatchStreamProcessor   processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, 0, false);
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
 
     EXPECT_EQ(processor.prepareDeviceStateInputs(streams).size(), 1);
     stream->sampling_state_.logits_processors.push_back(std::make_shared<TestStatefulLogitsProcessor>(false));
@@ -2518,7 +2429,7 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathAllowsAsyncLogitsP
     ProfilingDebugLoggingConfig  profiling_debug_logging_config;
     CacheConfig                  cache_config;
     NormalBatchStreamProcessor   processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, 0, false);
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
     stream->incPendingAsyncBookkeeping();
     EXPECT_EQ(processor.prepareDeviceStateInputs(streams).size(), 1);
     stream->decPendingAsyncBookkeepingAndMaybeRelease();
@@ -2551,7 +2462,7 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathRejectsPendingKvCa
     ProfilingDebugLoggingConfig  profiling_debug_logging_config;
     CacheConfig                  cache_config;
     NormalBatchStreamProcessor   processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, 0, false);
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
     ASSERT_EQ(processor.prepareDeviceStateInputs(streams).size(), 1);
 
     auto pending_state                    = stream->getNormalAsyncDeviceState();
@@ -2590,7 +2501,7 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceStatePlanRejectsIneligibleBatch
     ProfilingDebugLoggingConfig profiling_debug_logging_config;
     CacheConfig                 cache_config;
     NormalBatchStreamProcessor  processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, 0, false);
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
     const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
 
     auto make_valid_stream = [&] {
@@ -2700,7 +2611,7 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathFallsBackWhenPosit
         ProfilingDebugLoggingConfig profiling_debug_logging_config;
         CacheConfig                 cache_config;
         NormalBatchStreamProcessor  processor(
-            model_config, pd_sep_config, profiling_debug_logging_config, cache_config, 0, false);
+            model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
         EXPECT_TRUE(processor.prepareDeviceStateInputs(streams).empty());
         StreamGroups stream_groups(streams);
         TensorHolder holder;
@@ -2763,7 +2674,7 @@ TEST_F(NormalBatchStreamProcessorTest, testMropeDeviceSnapshotKeepsDecodeRowsCoh
     ProfilingDebugLoggingConfig  profiling_debug_logging_config;
     CacheConfig                  cache_config;
     NormalBatchStreamProcessor   processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, 0, false);
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
     auto normal_states = processor.prepareDeviceStateInputs(streams);
     ASSERT_EQ(normal_states.size(), 2);
 
@@ -2865,7 +2776,7 @@ public:
                            const ProfilingDebugLoggingConfig&   profiling_debug_logging_config,
                            const CacheConfig&                   cache_config,
                            std::shared_ptr<ProcessOverlapProbe> probe):
-        NormalBatchStreamProcessor(model_config, pd_sep_config, profiling_debug_logging_config, cache_config, 0, false),
+        NormalBatchStreamProcessor(model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false),
         probe_(std::move(probe)) {}
 
     absl::StatusOr<SamplerInputs> gatherSamplerInput(const StreamGroups& stream_groups,
@@ -3167,13 +3078,8 @@ TEST_P(OutputDispatchTest, testSoftmaxProbs) {
     for (const auto& stream : streams) {
         stream->generate_status_->status = StreamState::RUNNING;
     }
-    NormalBatchStreamProcessor processor(model_config,
-                                         pd_sep_config,
-                                         profiling_debug_logging_config,
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         false,
-                                         GetParam());
+    NormalBatchStreamProcessor processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false, GetParam());
 
     StreamGroups stream_groups(streams);
     TensorHolder holder;
@@ -3226,13 +3132,8 @@ TEST_P(OutputDispatchTest, testParallelDispatchMultipleStreams) {
     PDSepConfig                 pd_sep_config;
     ProfilingDebugLoggingConfig profiling_debug_logging_config;
     CacheConfig                 cache_config;
-    NormalBatchStreamProcessor  processor(model_config,
-                                         pd_sep_config,
-                                         profiling_debug_logging_config,
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         false,
-                                         GetParam());
+    NormalBatchStreamProcessor  processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false, GetParam());
     EXPECT_EQ(processor.output_dispatcher_->thread_pool_ != nullptr, GetParam() > 0);
 
     StreamGroups stream_groups({stream1, stream2});
@@ -3441,14 +3342,10 @@ TEST_F(NormalBatchStreamProcessorTest, testOutputVocabMapsGreedyTokenBeforeStrea
     PDSepConfig                 pd_sep_config;
     ProfilingDebugLoggingConfig profiling_debug_logging_config;
     CacheConfig                 cache_config;
-    NormalBatchStreamProcessor  processor(model_config,
-                                         pd_sep_config,
-                                         profiling_debug_logging_config,
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         false);
-    StreamGroups                stream_groups({stream});
-    MergedOutput                merge_outputs;
+    NormalBatchStreamProcessor  processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
+    StreamGroups stream_groups({stream});
+    MergedOutput merge_outputs;
     merge_outputs.sampler_output.token_ids = torch::tensor({2, 2}, torch::kInt32).reshape({1, 2});
 
     ASSERT_TRUE(processor.dispatch(stream_groups, merge_outputs).ok());
@@ -3474,14 +3371,10 @@ TEST_F(NormalBatchStreamProcessorTest, testOutputVocabSamplerFailureDoesNotBlock
     PDSepConfig                 pd_sep_config;
     ProfilingDebugLoggingConfig profiling_debug_logging_config;
     CacheConfig                 cache_config;
-    NormalBatchStreamProcessor  processor(model_config,
-                                         pd_sep_config,
-                                         profiling_debug_logging_config,
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         false);
-    StreamGroups                stream_groups({failed_stream, healthy_stream});
-    MergedOutput                merge_outputs;
+    NormalBatchStreamProcessor  processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
+    StreamGroups stream_groups({failed_stream, healthy_stream});
+    MergedOutput merge_outputs;
     merge_outputs.sampler_output.token_ids = torch::tensor({2, 99, 2, 2}, torch::kInt32).reshape({2, 2});
     merge_outputs.sampler_output.success   = torch::tensor({false, true}, torch::kBool);
 
@@ -3513,14 +3406,10 @@ TEST_F(NormalBatchStreamProcessorTest, testInvalidCompactTokenDoesNotIndexProbab
     PDSepConfig                 pd_sep_config;
     ProfilingDebugLoggingConfig profiling_debug_logging_config;
     CacheConfig                 cache_config;
-    NormalBatchStreamProcessor  processor(model_config,
-                                         pd_sep_config,
-                                         profiling_debug_logging_config,
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         false);
-    StreamGroups                stream_groups({failed_stream, healthy_stream});
-    MergedOutput                merge_outputs;
+    NormalBatchStreamProcessor  processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
+    StreamGroups stream_groups({failed_stream, healthy_stream});
+    MergedOutput merge_outputs;
     merge_outputs.model_output.logits =
         torch::tensor({0.0f, 1.0f, 9.0f, 0.0f, 1.0f, 9.0f}, torch::kFloat32).reshape({2, 3}).to(torch::kCUDA);
     merge_outputs.sampler_output.token_ids = torch::tensor({2, 99, 2, 2}, torch::kInt32).reshape({2, 2});
@@ -3549,15 +3438,10 @@ TEST_P(OutputDispatchTest, testDynamicBeamRejectsParentOutsidePreviousBatch) {
     PDSepConfig                 pd_sep_config;
     ProfilingDebugLoggingConfig profiling_debug_logging_config;
     CacheConfig                 cache_config;
-    NormalBatchStreamProcessor  processor(model_config,
-                                         pd_sep_config,
-                                         profiling_debug_logging_config,
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         false,
-                                         GetParam());
-    StreamGroups                stream_groups({stream});
-    MergedOutput                merge_outputs;
+    NormalBatchStreamProcessor  processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false, GetParam());
+    StreamGroups stream_groups({stream});
+    MergedOutput merge_outputs;
     merge_outputs.sampler_output.token_ids  = torch::tensor({2, 1, 2, 1}, torch::kInt32).reshape({2, 2});
     merge_outputs.sampler_output.beam_index = torch::tensor({0, 1}, torch::kInt32);
     merge_outputs.sampler_output.success    = torch::tensor({true}, torch::kBool);
@@ -3596,14 +3480,10 @@ TEST_F(NormalBatchStreamProcessorTest, testOutputVocabSelectedProbabilityUsesCom
     PDSepConfig                 pd_sep_config;
     ProfilingDebugLoggingConfig profiling_debug_logging_config;
     CacheConfig                 cache_config;
-    NormalBatchStreamProcessor  processor(model_config,
-                                         pd_sep_config,
-                                         profiling_debug_logging_config,
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         false);
-    StreamGroups                stream_groups({stream});
-    MergedOutput                merge_outputs;
+    NormalBatchStreamProcessor  processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
+    StreamGroups stream_groups({stream});
+    MergedOutput merge_outputs;
     merge_outputs.model_output.logits =
         torch::tensor({0.0f, 1.0f, 9.0f}, torch::kFloat32).reshape({1, 3}).to(torch::kCUDA);
     merge_outputs.sampler_output.token_ids = torch::tensor({2, 2}, torch::kInt32).reshape({1, 2});
@@ -3640,14 +3520,10 @@ TEST_F(NormalBatchStreamProcessorTest, testOutputVocabClampsPositiveTopKToLogits
     PDSepConfig                 pd_sep_config;
     ProfilingDebugLoggingConfig profiling_debug_logging_config;
     CacheConfig                 cache_config;
-    NormalBatchStreamProcessor  processor(model_config,
-                                         pd_sep_config,
-                                         profiling_debug_logging_config,
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         false);
-    StreamGroups                stream_groups({stream});
-    GptModelOutputs             model_output;
+    NormalBatchStreamProcessor  processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
+    StreamGroups    stream_groups({stream});
+    GptModelOutputs model_output;
     model_output.logits = torch::zeros({1, 2}, torch::kFloat32).to(torch::kCUDA);
 
     auto sampler_inputs = processor.gatherSamplerInput(stream_groups, GptModelInputs(), model_output);
@@ -3674,14 +3550,10 @@ TEST_F(NormalBatchStreamProcessorTest, testDisabledOutputVocabMasksPaddedLogits)
     PDSepConfig                 pd_sep_config;
     ProfilingDebugLoggingConfig profiling_debug_logging_config;
     CacheConfig                 cache_config;
-    NormalBatchStreamProcessor  processor(model_config,
-                                         pd_sep_config,
-                                         profiling_debug_logging_config,
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         false);
-    StreamGroups                stream_groups({stream});
-    GptModelOutputs             model_output;
+    NormalBatchStreamProcessor  processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
+    StreamGroups    stream_groups({stream});
+    GptModelOutputs model_output;
     model_output.logits = torch::zeros({1, 16}, torch::kFloat32).to(torch::kCUDA);
     model_output.logits.narrow(1, 10, 6).fill_(100.0f);
 
@@ -3713,13 +3585,9 @@ TEST_F(NormalBatchStreamProcessorTest, testPaddedSizeLargerThanKKeepsDispatchAnd
     PDSepConfig                 pd_sep_config;
     ProfilingDebugLoggingConfig profiling_debug_logging_config;
     CacheConfig                 cache_config;
-    NormalBatchStreamProcessor  processor(model_config,
-                                         pd_sep_config,
-                                         profiling_debug_logging_config,
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         false);
-    StreamGroups                stream_groups({stream});
+    NormalBatchStreamProcessor  processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
+    StreamGroups stream_groups({stream});
 
     // top_k is clamped to the K-wide logits, not to the padded width P
     GptModelOutputs model_output;
@@ -3905,15 +3773,10 @@ TEST_P(OutputDispatchTest, testDynamicBeamDispatchReordersAndPlacesTokenAtSeqLen
     PDSepConfig                 pd_sep_config;
     ProfilingDebugLoggingConfig profiling_debug_logging_config;
     CacheConfig                 cache_config;
-    NormalBatchStreamProcessor  processor(model_config,
-                                         pd_sep_config,
-                                         profiling_debug_logging_config,
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         false,
-                                         GetParam());
-    StreamGroups                stream_groups({stream});
-    MergedOutput                merge_outputs;
+    NormalBatchStreamProcessor  processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false, GetParam());
+    StreamGroups stream_groups({stream});
+    MergedOutput merge_outputs;
     // Per-output-beam rows; the new token sits at column seqLength()==2 while the
     // trailing column holds a different token, so a wrong token_position (last column)
     // would be observable instead of silently passing.
@@ -4026,13 +3889,8 @@ TEST_P(OutputDispatchTest, testLoss) {
     for (const auto& stream : streams) {
         stream->generate_status_->status = StreamState::RUNNING;
     }
-    NormalBatchStreamProcessor processor(model_config,
-                                         pd_sep_config,
-                                         profiling_debug_logging_config,
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         false,
-                                         GetParam());
+    NormalBatchStreamProcessor processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false, GetParam());
 
     StreamGroups stream_groups(streams);
     TensorHolder holder;
@@ -4079,14 +3937,8 @@ TEST_P(OutputDispatchTest, testCustomOutputDispatch) {
     model_config.num_layers  = 2;
     CacheConfig cache_config;
     initFullCacheConfig(cache_config, model_config.num_layers);
-    NormalBatchStreamProcessor processor(model_config,
-                                         {},
-                                         {},
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         false,
-                                         GetParam());
-    auto make_stream = [&](bool decode) {
+    NormalBatchStreamProcessor processor(model_config, {}, {}, cache_config, false, GetParam());
+    auto                       make_stream = [&](bool decode) {
         auto query                                   = make_shared<GenerateInput>();
         query->input_ids                             = hostIntBuffer({0, 1});
         query->generate_config                       = make_shared<GenerateConfig>();
@@ -4191,12 +4043,8 @@ TEST_F(NormalBatchStreamProcessorTest, testMultimodalGatherBatch) {
     CacheConfig cache_config;
     initFullCacheConfig(cache_config, model_config.num_layers);
     RuntimeConfig              runtime_config;
-    NormalBatchStreamProcessor processor(model_config,
-                                         pd_sep_config,
-                                         profiling_debug_logging_config,
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         false);
+    NormalBatchStreamProcessor processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
 
     std::shared_ptr<GenerateInput> query1 = make_shared<GenerateInput>();
     query1->input_ids                     = hostIntBuffer({1, -1, -1, -1, 2});
@@ -4289,12 +4137,8 @@ TEST_F(NormalBatchStreamProcessorTest, testPartiallyReusedMultimodalFeatureIsNor
     CacheConfig                 cache_config;
     initFullCacheConfig(cache_config, model_config.num_layers);
     RuntimeConfig              runtime_config;
-    NormalBatchStreamProcessor processor(model_config,
-                                         pd_sep_config,
-                                         profiling_debug_logging_config,
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         false);
+    NormalBatchStreamProcessor processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
 
     auto query1             = make_shared<GenerateInput>();
     query1->input_ids       = hostIntBuffer({11, 12, 13, 14});
@@ -4362,12 +4206,8 @@ TEST_F(NormalBatchStreamProcessorTest, testMisalignedMultimodalExtraInputIsRejec
     CacheConfig                 cache_config;
     initFullCacheConfig(cache_config, model_config.num_layers);
     RuntimeConfig              runtime_config;
-    NormalBatchStreamProcessor processor(model_config,
-                                         pd_sep_config,
-                                         profiling_debug_logging_config,
-                                         cache_config,
-                                         /*module_id=*/0,
-                                         false);
+    NormalBatchStreamProcessor processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
 
     auto feature               = torch::arange(12, torch::kFloat32).reshape({6, 2});
     auto query                 = make_shared<GenerateInput>();
@@ -4454,12 +4294,8 @@ TEST_F(ChunkedPrefillBatchStreamProcessorTest, testAllAttentionChunkInputsPreser
             context.reuse_cache   = reuse;
             RuntimeConfig runtime;
             runtime.fifo_scheduler_config.prefill_chunk_size = 256;
-            NormalBatchStreamProcessor   processor(model_config_,
-                                                 PDSepConfig{},
-                                                 ProfilingDebugLoggingConfig{},
-                                                 cache_config,
-                                                 /*module_id=*/0,
-                                                 false);
+            NormalBatchStreamProcessor processor(
+                model_config_, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config, false);
             const bool                   cyclic = !reuse && attention.type != CacheGroupType::FULL && !attention.shared;
             const BlockIndicesType       owning = attention.shared ? BlockIndicesType{-1, -1, -1, 41} :
                                                   cyclic           ? BlockIndicesType{-1, 11, 23, 37} :
@@ -4589,13 +4425,9 @@ TEST_F(ChunkedPrefillBatchStreamProcessorTest, testMiddleChunkDoesNotAdvanceNorm
     params.model_config_.has_positional_encoding = false;
     params.py_model                              = py::none();
     NormalExecutor             executor(params, nullptr, true);
-    NormalBatchStreamProcessor processor(params.model_config_,
-                                         PDSepConfig{},
-                                         ProfilingDebugLoggingConfig{},
-                                         cache_config_,
-                                         /*module_id=*/0,
-                                         false);
-    MergedOutput               outputs;
+    NormalBatchStreamProcessor processor(
+        params.model_config_, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config_, false);
+    MergedOutput outputs;
     outputs.sampler_output.token_ids = torch::tensor({42}, torch::kInt32).reshape({1, 1}).cuda();
     outputs.sampler_output.success   = torch::tensor({true}, torch::kBool);
 
@@ -4664,8 +4496,7 @@ TEST_F(NormalBatchStreamProcessorTest, WritebackReadinessExcludesSampledToken) {
     input->generate_config = std::make_shared<GenerateConfig>();
     auto stream = std::make_shared<NormalGenerateStream>(input, model, RuntimeConfig{}, ResourceContext{}, nullptr);
     stream->generate_status_->status = StreamState::RUNNING;
-    NormalBatchStreamProcessor processor(
-        model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache, kMainCacheModuleId, false);
+    NormalBatchStreamProcessor processor(model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache, false);
     StreamGroups               streams({stream});
     MergedOutput               output;
     output.sampler_output.token_ids = torch::tensor({1, 2, 3}, torch::kInt32).reshape({1, 3});

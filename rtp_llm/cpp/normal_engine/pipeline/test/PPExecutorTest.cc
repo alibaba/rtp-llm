@@ -5931,7 +5931,7 @@ TEST_F(PPExecutorTest, LastVerifyIgnoresSamplerFailuresAfterTheRejectedPrefix) {
     EXPECT_TRUE(result.propose_token_ids.defined());
 }
 
-TEST_F(PPExecutorTest, LastDraftForwardUsesDraftCacheStrides) {
+TEST_F(PPExecutorTest, LastDraftForwardPreservesTaggedBlockTables) {
     for (bool multiple_groups : {false, true}) {
         SCOPED_TRACE(multiple_groups);
         auto params       = makeStageParams(2, SP_TYPE_MTP, 1);
@@ -5961,8 +5961,11 @@ TEST_F(PPExecutorTest, LastDraftForwardUsesDraftCacheStrides) {
         executor.draft_model_                  = std::move(draft);
         executor.fast_topk_sampler_            = std::make_unique<speculative::FastTopKSampler>();
         auto plan                              = makePlan(params);
-        plan.model_input.kv_block_stride_bytes = 17;
-        plan.model_input.kv_scale_stride_bytes = 19;
+        const auto tags                              = cache_config.allGroupTags();
+        const auto blocks = torch::arange(static_cast<int64_t>(tags.size()) * 2, torch::kInt32).reshape({-1, 2, 1});
+        plan.model_input.kv_cache_group_tags      = tags;
+        plan.model_input.kv_cache_block_id        = blocks;
+        plan.model_input.kv_cache_kernel_block_id = blocks + 1;
         const auto       hidden = torch::zeros({5, 4}, torch::TensorOptions(torch::kFloat32).device(torch::kCUDA));
         PPSamplingOutput sampling;
         sampling.sampler_output.token_ids = intTensor({7, 8}).reshape({2, 1});
@@ -5970,12 +5973,9 @@ TEST_F(PPExecutorTest, LastDraftForwardUsesDraftCacheStrides) {
         target_output.all_hidden_states = hidden;
         executor.runDraftStep(plan, target_output, sampling);
         ASSERT_EQ(recorded->inputs.size(), 1u);
-        const auto& expected = cache->getMTPCacheTopology(0);
-        ASSERT_EQ(expected.groups().size(), 1u);
-        EXPECT_EQ(recorded->inputs[0].kv_block_stride_bytes, expected.group("mtp_default").kvBlockStrideBytes());
-        EXPECT_EQ(recorded->inputs[0].kv_scale_stride_bytes, expected.group("mtp_default").kvScaleStrideBytes());
-        EXPECT_EQ(plan.model_input.kv_block_stride_bytes, 17);
-        EXPECT_EQ(plan.model_input.kv_scale_stride_bytes, 19);
+        EXPECT_EQ(recorded->inputs[0].kv_cache_group_tags, tags);
+        EXPECT_TRUE(torch::equal(recorded->inputs[0].kv_cache_block_id.cpu(), blocks));
+        EXPECT_TRUE(torch::equal(recorded->inputs[0].kv_cache_kernel_block_id.cpu(), blocks + 1));
     }
 }
 
