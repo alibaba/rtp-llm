@@ -203,6 +203,7 @@ def _kv_write(
     MAX_LENGTH,
     EPS: tl.constexpr,
     EMIT_DENSE: tl.constexpr,
+    PACKED_ROPE: tl.constexpr,
 ):
     group, request = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     slot = tl.load(slots + request * GROUPS + group)
@@ -214,27 +215,24 @@ def _kv_write(
         )
         pooled = (tl.sum(value, 0) * 0.25).to(tl.bfloat16).to(tl.float32)
         gain = 1.0 + tl.load(gamma + d).to(tl.float32)
-        rms = tl.rsqrt(tl.sum(pooled * pooled, 0) / 128 + EPS)
-        normalized = (pooled * rms * gain).to(tl.bfloat16)
         partner = tl.where(d < 64, tl.where(d < 32, d + 32, d - 32), d)
-        rotated = tl.gather(normalized, partner, 0)
-        rope_row = (request * MAX_LENGTH + group * 4) * 64
+        if PACKED_ROPE:
+            # The packed incremental plan supplies the group's rotation at
+            # the token that completes it.
+            rope_row = (start + group * 4 + 3) * 64
+        else:
+            rope_row = (request * MAX_LENGTH + group * 4) * 64
         c = tl.load(cos + rope_row + d, mask=d < 64, other=1).to(tl.float32)
         s = tl.load(sin + rope_row + d, mask=d < 64, other=0).to(tl.float32)
-        left = (normalized.to(tl.float32) * c).to(tl.bfloat16)
-        right = (rotated.to(tl.float32) * s * tl.where(d < 32, -1.0, 1.0)).to(
-            tl.bfloat16
-        )
-        output = tl.where(
-            d < 64,
-            (left.to(tl.float32) + right.to(tl.float32)).to(tl.bfloat16),
-            normalized,
-        )
-        tl.store(pool + slot * 128 + d, output)
-        if EMIT_DENSE:
-            # Selection's standalone CUDA mean uses 32 lanes, each reducing
-            # four adjacent squared FP32 values. Keep cache bytes above
-            # unchanged and reproduce that consumer's reduction separately.
+        if not PACKED_ROPE:
+            rms = tl.rsqrt(tl.sum(pooled * pooled, 0) / 128 + EPS)
+            normalized = (pooled * rms * gain).to(tl.bfloat16)
+            tl.store(
+                pool + slot * 128 + d, _rotate_prefill_key(normalized, partner, c, s, d)
+            )
+        if EMIT_DENSE or PACKED_ROPE:
+            # Match the adjacent-four FP32 reduction in the standalone RMS
+            # kernel used by eager prefix prefill and cold prefill selection.
             lane = tl.arange(0, 32)
             a = tl.gather(pooled, lane * 4, 0)
             b = tl.gather(pooled, lane * 4 + 1, 0)
@@ -242,17 +240,23 @@ def _kv_write(
             d0 = tl.gather(pooled, lane * 4 + 3, 0)
             variance = tl.sum(((a * a + b * b) + c0 * c0) + d0 * d0, 0) / 128
             dense_norm = (pooled * tl.rsqrt(variance + EPS) * gain).to(tl.bfloat16)
-            partner_value = tl.gather(dense_norm, partner, 0)
-            left = (dense_norm.to(tl.float32) * c).to(tl.bfloat16)
-            right = (partner_value.to(tl.float32) * s * tl.where(d < 32, -1.0, 1.0)).to(
-                tl.bfloat16
-            )
-            dense = tl.where(
-                d < 64,
-                (left.to(tl.float32) + right.to(tl.float32)).to(tl.bfloat16),
-                dense_norm,
-            )
-            tl.store(dense_keys + (request * GROUPS + group) * 128 + d, dense)
+            dense = _rotate_prefill_key(dense_norm, partner, c, s, d)
+            if PACKED_ROPE:
+                tl.store(pool + slot * 128 + d, dense)
+            else:
+                tl.store(dense_keys + (request * GROUPS + group) * 128 + d, dense)
+
+
+@triton.jit
+def _rotate_prefill_key(normalized, partner, cos, sin, d):
+    rotated = tl.gather(normalized, partner, 0)
+    left = (normalized.to(tl.float32) * cos).to(tl.bfloat16)
+    right = (rotated.to(tl.float32) * sin * tl.where(d < 32, -1.0, 1.0)).to(tl.bfloat16)
+    return tl.where(
+        d < 64,
+        (left.to(tl.float32) + right.to(tl.float32)).to(tl.bfloat16),
+        normalized,
+    )
 
 
 @triton.jit(do_not_specialize=["GROUPS", "raw_row_stride"])

@@ -15,6 +15,8 @@ void printTensorInfo(const std::string& name, const torch::Tensor& tensor, int m
 void debugPrintPyModelInputs(const torch_ext::PyModelInputs& inputs);
 // Copy common attention metadata to every tag while retaining each tag's block tables.
 void refreshTaggedAttentionInputs(torch_ext::PyModelInputs& inputs);
+// Returns true iff every attention backend in attn_pyobj explicitly opts out of host block-table mirror D2H copies.
+bool shouldSkipHostBlockTableMirrorD2H(const py::object& attn_pyobj);
 
 }  // namespace rtp_llm
 
@@ -75,6 +77,7 @@ public:
 
 public:
     py::object               attn_pyobj_{py::none()};
+    bool                     skip_host_block_table_mirror_d2h_{false};
     at::Tensor               decoder_layer_hidden_states_;
     at::Tensor               mtp_target_hidden_states_;
     std::vector<at::Tensor>  draft_token_ids_;

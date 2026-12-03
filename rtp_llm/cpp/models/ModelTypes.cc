@@ -67,15 +67,35 @@ torch::Tensor reorderCacheRows(const torch::Tensor& tensor, const std::vector<in
     if (std::is_sorted(rows.begin(), rows.end())) {
         return tensor;
     }
-    auto index_options = torch::TensorOptions().dtype(torch::kInt64);
-    auto indices = torch::empty({static_cast<int64_t>(rows.size())}, index_options.pinned_memory(tensor.is_cuda()));
-    std::memcpy(indices.data_ptr<int64_t>(), rows.data(), rows.size() * sizeof(int64_t));
-    // ATen keeps the pinned source alive for the async copy. index_select
-    // follows it on the same stream, while the CPU can publish TP metadata.
-    if (tensor.is_cuda()) {
-        indices = indices.to(tensor.device(), /*non_blocking=*/true);
+    bool is_identity = true;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i] != static_cast<int64_t>(i)) {
+            is_identity = false;
+            break;
+        }
     }
-    auto result = tensor.index_select(0, indices);
+    if (is_identity) {
+        return tensor;
+    }
+    if (tensor.is_cuda()) {
+        auto host_idx =
+            torch::empty({static_cast<int64_t>(rows.size())}, torch::TensorOptions(torch::kInt64).pinned_memory(true));
+        std::memcpy(host_idx.data_ptr<int64_t>(), rows.data(), rows.size() * sizeof(int64_t));
+        auto cuda_idx = host_idx.to(tensor.device(), /*non_blocking=*/true);
+        return tensor.index_select(0, cuda_idx);
+    }
+    if (tensor.is_contiguous() && tensor.size(0) > 0) {
+        auto         result = torch::empty(tensor.sizes(), tensor.options().pinned_memory(tensor.is_pinned()));
+        const size_t row_bytes =
+            static_cast<size_t>(tensor.numel() / tensor.size(0)) * static_cast<size_t>(tensor.element_size());
+        const char* src_base = static_cast<const char*>(tensor.data_ptr());
+        char*       dst_base = static_cast<char*>(result.data_ptr());
+        for (size_t i = 0; i < rows.size(); ++i) {
+            std::memcpy(dst_base + i * row_bytes, src_base + static_cast<size_t>(rows[i]) * row_bytes, row_bytes);
+        }
+        return result;
+    }
+    auto result = tensor.index_select(0, torch::tensor(rows, torch::kInt64).to(tensor.device()));
     return tensor.is_pinned() && !result.is_pinned() ? result.pin_memory() : result;
 }
 
@@ -782,14 +802,19 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
         if (is_root) {
             auto* base = static_cast<uint8_t*>(cpu_packed.data_ptr());
             for (auto& e : cpu_entries) {
-                auto contig = e.tensor->contiguous();
-                std::memcpy(base + e.offset, contig.data_ptr(), e.nbytes);
+                if (e.tensor->is_contiguous()) {
+                    std::memcpy(base + e.offset, e.tensor->data_ptr(), e.nbytes);
+                } else {
+                    auto contig = e.tensor->contiguous();
+                    std::memcpy(base + e.offset, contig.data_ptr(), e.nbytes);
+                }
             }
         }
     }
 
     if (gpu_total_bytes > 0) {
-        gpu_packed = torch::empty({gpu_total_bytes}, torch::TensorOptions(torch::kUInt8).device(torch::kCUDA));
+        const auto target_dev = gpu_entries.front().tensor->device();
+        gpu_packed            = torch::empty({gpu_total_bytes}, torch::TensorOptions(torch::kUInt8).device(target_dev));
         if (is_root) {
             auto*              packed_base = static_cast<uint8_t*>(gpu_packed.data_ptr());
             FusedD2DCopyParams fused_params;

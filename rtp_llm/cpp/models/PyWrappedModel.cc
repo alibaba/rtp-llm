@@ -494,14 +494,23 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
         py_attn_inputs.cu_seqlens_device       = tensorHoldHostAndToCuda(cu_seqlens);
         py_attn_inputs.cu_kv_seqlens_device    = tensorHoldHostAndToCuda(cu_kv_seqlens);
     } else {
-        py_attn_inputs.total_tokens         = 0;
-        py_attn_inputs.cu_seqlens_device    = torch::zeros({batch_size + 1}, cuda_i32);
-        py_attn_inputs.cu_kv_seqlens_device = torch::zeros({batch_size + 1}, cuda_i32);
+        py_attn_inputs.total_tokens = 0;
+        const int64_t need_len      = batch_size + 1;
+        if (!cached_decode_zeros_device_.defined() || cached_decode_zeros_device_.numel() < need_len) {
+            cached_decode_zeros_device_ = torch::zeros({std::max<int64_t>(need_len, 64)}, cuda_i32);
+        }
+        auto cached_zeros                   = cached_decode_zeros_device_.narrow(0, 0, need_len);
+        py_attn_inputs.cu_seqlens_device    = cached_zeros;
+        py_attn_inputs.cu_kv_seqlens_device = cached_zeros;
         if (py_attn_inputs.sequence_lengths.is_cuda()) {
-            py_attn_inputs.cu_seqlens        = torch::empty({0}, host_i32);
-            py_attn_inputs.decode_cu_seqlens = torch::empty({0}, host_i32);
-            py_attn_inputs.decode_cu_seqlens_device =
-                torch::arange(0, py_attn_inputs.sequence_lengths.size(0) + 1, 1, cuda_i32);
+            const int64_t decode_need = py_attn_inputs.sequence_lengths.size(0) + 1;
+            if (!cached_decode_arange_device_.defined() || cached_decode_arange_device_.numel() < decode_need) {
+                cached_decode_arange_device_ = torch::arange(0, std::max<int64_t>(decode_need, 64), 1, cuda_i32);
+            }
+            const auto empty_host_i32 = cached_zeros.numel() >= 0 ? torch::empty({0}, host_i32) : torch::Tensor();
+            py_attn_inputs.cu_seqlens = empty_host_i32;
+            py_attn_inputs.decode_cu_seqlens        = empty_host_i32;
+            py_attn_inputs.decode_cu_seqlens_device = cached_decode_arange_device_.narrow(0, 0, decode_need);
         } else {
             py_attn_inputs.cu_seqlens = torch::zeros({batch_size + 1}, host_i32);
             auto decode_cu_seqlens    = torch::arange(0, py_attn_inputs.sequence_lengths.size(0) + 1, 1, host_i32);
@@ -516,7 +525,7 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
     // happen on the host side for host-resident inputs.
     auto plus_1_to_device = [&](const torch::Tensor& t) -> torch::Tensor {
         if (t.defined() && t.is_cuda()) {
-            return t.to(torch::kInt32) + 1;
+            return (t.scalar_type() == torch::kInt32 ? t : t.to(torch::kInt32)) + 1;
         }
         auto host_plus_1 = normalize_i32(t) + 1;
         return to_device_i32(host_plus_1);
@@ -621,15 +630,6 @@ PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_
     RTP_LLM_CHECK_WITH_INFO(group_count > 0 && group_tags.size() == group_count && !model_groups.empty(),
                             "KV block table group count=%zu must match payload tags; model groups must not be empty",
                             group_count);
-    std::unordered_set<std::string> seen_tags;
-    for (const auto& tag : group_tags) {
-        RTP_LLM_CHECK_WITH_INFO(
-            !tag.empty() && seen_tags.insert(tag).second, "empty or duplicate KV payload group tag=%s", tag.c_str());
-    }
-    for (const auto& group : model_groups) {
-        RTP_LLM_CHECK_WITH_INFO(
-            seen_tags.count(group.tag) != 0, "KV payload is missing model cache group tag=%s", group.tag.c_str());
-    }
     RTP_LLM_CHECK_WITH_INFO(!inputs.kv_cache_group_types.defined()
                                 || (inputs.kv_cache_group_types.dim() == 1
                                     && inputs.kv_cache_group_types.size(0) == static_cast<int64_t>(group_count)),
@@ -641,11 +641,33 @@ PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_
                                     && inputs.kv_cache_block_id.size(1) == inputs.kv_cache_kernel_block_id.size(1)),
                             "physical KV block table must match kernel table group and batch dimensions");
 
+    if (cached_kv_cache_payload_rows_.size() != model_groups.size() || cached_kv_cache_group_tags_ != group_tags) {
+        std::unordered_set<std::string> seen_tags;
+        for (const auto& tag : group_tags) {
+            RTP_LLM_CHECK_WITH_INFO(!tag.empty() && seen_tags.insert(tag).second,
+                                    "empty or duplicate KV payload group tag=%s",
+                                    tag.c_str());
+        }
+        for (const auto& group : model_groups) {
+            RTP_LLM_CHECK_WITH_INFO(
+                seen_tags.count(group.tag) != 0, "KV payload is missing model cache group tag=%s", group.tag.c_str());
+        }
+        std::vector<int64_t> rows;
+        rows.reserve(model_groups.size());
+        for (const auto& group : model_groups) {
+            rows.push_back(
+                static_cast<int64_t>(std::find(group_tags.begin(), group_tags.end(), group.tag) - group_tags.begin()));
+        }
+        cached_kv_cache_group_tags_   = group_tags;
+        cached_kv_cache_payload_rows_ = std::move(rows);
+    }
+
     /** Match payload rows by tag: a PP stage's local group order can differ from the incoming plan. */
     torch_ext::AttentionInputsByTag by_tag;
-    for (const auto& group : model_groups) {
-        const auto payload_row  = std::find(group_tags.begin(), group_tags.end(), group.tag) - group_tags.begin();
-        auto       group_inputs = py_attn_inputs;
+    for (size_t group_idx = 0; group_idx < model_groups.size(); ++group_idx) {
+        const auto& group                            = model_groups[group_idx];
+        const auto  payload_row                      = cached_kv_cache_payload_rows_[group_idx];
+        auto        group_inputs                     = py_attn_inputs;
         group_inputs.kv_cache_kernel_block_id        = inputs.kv_cache_kernel_block_id[payload_row];
         group_inputs.kv_cache_kernel_block_id_device = tensorHoldHostAndToCuda(group_inputs.kv_cache_kernel_block_id);
         if (inputs.kv_cache_block_id.defined()) {

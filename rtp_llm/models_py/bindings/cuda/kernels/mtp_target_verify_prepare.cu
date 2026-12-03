@@ -851,4 +851,146 @@ void invokeMtpSelectedRowLogProbs(const torch::Tensor& logits,
     }
 }
 
+__device__ __forceinline__ int64_t pyFloorDiv(int64_t a, int64_t b) {
+    int64_t q = a / b;
+    int64_t r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) {
+        q -= 1;
+    }
+    return q;
+}
+
+__device__ __forceinline__ int64_t pyRemainder(int64_t a, int64_t b) {
+    int64_t r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) {
+        r += b;
+    }
+    return r;
+}
+
+__global__ void advanceLinearCacheBlockTableKernel(const int32_t* __restrict__ current_table,
+                                                   int32_t* __restrict__ next_table,
+                                                   const int32_t* __restrict__ previous_seq_lengths,
+                                                   const int32_t* __restrict__ accept_lengths,
+                                                   int64_t  seq_size_per_block,
+                                                   uint64_t linear_group_mask,
+                                                   int64_t  group_count,
+                                                   int64_t  batch_size,
+                                                   int64_t  block_count) {
+    const int64_t total = group_count * batch_size * block_count;
+    const int64_t tid   = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid >= total) {
+        return;
+    }
+
+    const int64_t stride_g = batch_size * block_count;
+    const int64_t g        = tid / stride_g;
+    if (((linear_group_mask >> g) & 1ULL) == 0ULL) {
+        next_table[tid] = current_table[tid];
+        return;
+    }
+
+    const int64_t rem = tid - g * stride_g;
+    const int64_t b   = rem / block_count;
+    const int64_t col = rem - b * block_count;
+
+    const int64_t accept = static_cast<int64_t>(accept_lengths[b]);
+    if (accept <= 1) {
+        next_table[tid] = current_table[tid];
+        return;
+    }
+
+    const int64_t s              = seq_size_per_block;
+    const int64_t current_cached = static_cast<int64_t>(previous_seq_lengths[b]) - 1;
+    const int64_t next_cached    = current_cached + accept;
+
+    const bool    swap1 = pyRemainder(current_cached + 1, s) > pyRemainder(next_cached + s - 1, s);
+    const int64_t s1    = pyFloorDiv(current_cached, s) + (s - pyRemainder(current_cached, s) - 1);
+    const int64_t d1    = pyFloorDiv(next_cached, s) - 1;
+
+    const int64_t s2 = pyFloorDiv(current_cached, s) + accept - 1;
+    const int64_t d2 = pyFloorDiv(next_cached - 1, s);
+
+    // Reverse composition of swap1 followed by swap2: output[col] reads after_swap1[swap2(col)].
+    int64_t idx = col;
+    if (idx == s2) {
+        idx = d2;
+    } else if (idx == d2) {
+        idx = s2;
+    }
+    if (swap1) {
+        if (idx == s1) {
+            idx = d1;
+        } else if (idx == d1) {
+            idx = s1;
+        }
+    }
+    if (idx < 0 || idx >= block_count) {
+        idx = 0;
+    }
+    next_table[tid] = current_table[g * stride_g + b * block_count + idx];
+}
+
+void invokeAdvanceLinearCacheBlockTable(const torch::Tensor& current_table,
+                                        torch::Tensor&       next_table,
+                                        const torch::Tensor& previous_seq_lengths,
+                                        const torch::Tensor& accept_lengths,
+                                        int64_t              seq_size_per_block,
+                                        uint64_t             linear_group_mask,
+                                        cudaStream_t         stream) {
+    const int64_t group_count = current_table.size(0);
+    const int64_t batch_size  = current_table.size(1);
+    const int64_t block_count = current_table.size(2);
+    const int64_t total       = group_count * batch_size * block_count;
+    if (total <= 0) {
+        return;
+    }
+    constexpr int block_size = 256;
+    const int     grid_size  = static_cast<int>((total + block_size - 1) / block_size);
+    advanceLinearCacheBlockTableKernel<<<grid_size, block_size, 0, stream>>>(current_table.data_ptr<int32_t>(),
+                                                                             next_table.data_ptr<int32_t>(),
+                                                                             previous_seq_lengths.data_ptr<int32_t>(),
+                                                                             accept_lengths.data_ptr<int32_t>(),
+                                                                             seq_size_per_block,
+                                                                             linear_group_mask,
+                                                                             group_count,
+                                                                             batch_size,
+                                                                             block_count);
+}
+
+__global__ void expandTargetVerifyPositionIdsKernel(const int32_t* __restrict__ prefix_lengths,
+                                                    int32_t* __restrict__ out_position_ids,
+                                                    int64_t batch_size,
+                                                    int64_t target_width,
+                                                    int64_t position_id_len_factor) {
+    const int64_t total = batch_size * target_width * position_id_len_factor;
+    const int64_t tid   = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid >= total) {
+        return;
+    }
+    const int64_t row_idx = tid / position_id_len_factor;
+    const int64_t b       = row_idx / target_width;
+    const int64_t step    = row_idx - b * target_width;
+    out_position_ids[tid] = prefix_lengths[b] + static_cast<int32_t>(step);
+}
+
+void invokeExpandTargetVerifyPositionIds(const torch::Tensor& prefix_lengths,
+                                         torch::Tensor&       out_position_ids,
+                                         int64_t              batch_size,
+                                         int64_t              target_width,
+                                         int64_t              position_id_len_factor,
+                                         cudaStream_t         stream) {
+    const int64_t total = batch_size * target_width * position_id_len_factor;
+    if (total <= 0) {
+        return;
+    }
+    constexpr int block_size = 256;
+    const int     grid_size  = static_cast<int>((total + block_size - 1) / block_size);
+    expandTargetVerifyPositionIdsKernel<<<grid_size, block_size, 0, stream>>>(prefix_lengths.data_ptr<int32_t>(),
+                                                                              out_position_ids.data_ptr<int32_t>(),
+                                                                              batch_size,
+                                                                              target_width,
+                                                                              position_id_len_factor);
+}
+
 }  // namespace rtp_llm

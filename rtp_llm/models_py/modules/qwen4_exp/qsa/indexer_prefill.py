@@ -427,6 +427,7 @@ def _write_prefill_window(
                 MAX_LENGTH=maximum,
                 EPS=norm_eps,
                 EMIT_DENSE=emit_dense_keys,
+                PACKED_ROPE=packed_rope,
                 num_warps=4,
                 enable_fp_fusion=False,
             )

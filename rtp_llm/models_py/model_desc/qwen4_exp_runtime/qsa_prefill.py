@@ -24,6 +24,7 @@ from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_compressor import (
 
 from .qsa_cache_views import _block_table, _same_tensor_metadata, _typed_2d_pool
 from .qsa_selection import select_qsa_paged_tokens
+from .step_metadata import cached_step_value, tensor_signature
 
 
 def _prefill_indexer_host_mirror(host, device_tensor, metadata_cache):

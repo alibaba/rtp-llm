@@ -123,6 +123,13 @@ class GatedResidual(nn.Module):
             if inject is not None
             else None
         )
+        self._persistent_counters = None
+        if mix_down.is_cuda and torch.version.hip is None:
+            from rtp_llm.models_py.triton_kernels.gated_residual.persistent_mix import (
+                get_persistent_counters,
+            )
+
+            self._persistent_counters = get_persistent_counters(mix_down.device)
         self.merged_down_inject = None
         if (
             inject is not None
@@ -213,11 +220,83 @@ class GatedResidual(nn.Module):
                 inject_weights,
                 self.norm_gamma,
                 self.norm_eps,
+                collect_scale=not self._can_use_persistent_mix(hyper_input),
             )
             if fused is not None:
                 residual, normed, scale = fused
                 return self._forward_normed(residual, normed, down_input_scale=scale)
         return self(inject_into_residual(hyper_input, sublayer_out, inject_weights))
+
+    def _persistent_mix_inputs(self):
+        down_p = self.down_projection
+        up_p = self.up_projection
+        inj_p = self.inject_projection
+        if (down_p is not None and down_p.bias is not None) or (
+            up_p is not None and up_p.bias is not None
+        ):
+            return None
+        if self.inject is not None and inj_p is not None and inj_p.bias is not None:
+            return None
+        for proj in (down_p, up_p, inj_p):
+            if proj is not None and proj.role not in (
+                None,
+                "DECODE",
+                "PDFUSION",
+            ):
+                return None
+        w_down = (
+            self.mix_down
+            if down_p is None
+            else (
+                down_p.compute_weight
+                if down_p.compute_weight is not None
+                else down_p.weight
+            )
+        )
+        s_down = (
+            None
+            if (down_p is None or down_p.compute_weight is not None)
+            else down_p.scale
+        )
+        w_up = (
+            self.mix_up
+            if up_p is None
+            else (
+                up_p.compute_weight if up_p.compute_weight is not None else up_p.weight
+            )
+        )
+        s_up = None if (up_p is None or up_p.compute_weight is not None) else up_p.scale
+        if self.inject is None:
+            w_inj = None
+        elif inj_p is None:
+            w_inj = self.inject
+        else:
+            w_inj = inj_p.compute_weight
+        return w_down, s_down, w_up, s_up, w_inj
+
+    def _can_use_persistent_mix(self, x: torch.Tensor) -> bool:
+        if self._has_forward_hooks():
+            return False
+        for proj in (self.down_projection, self.up_projection, self.inject_projection):
+            if proj is not None and (proj._forward_pre_hooks or proj._forward_hooks):
+                return False
+        inputs = self._persistent_mix_inputs()
+        if inputs is None:
+            return False
+        w_down, s_down, w_up, s_up, w_inj = inputs
+        from rtp_llm.models_py.triton_kernels.gated_residual.persistent_mix import (
+            can_use_persistent_hc_mix,
+        )
+
+        return can_use_persistent_hc_mix(
+            x,
+            w_down,
+            w_up,
+            self.hc_mult,
+            scale_down=s_down,
+            scale_up=s_up,
+            w_inj=w_inj,
+        )
 
     def _project_down_inject(self, normed):
         merged = self.merged_down_inject
@@ -245,6 +324,37 @@ class GatedResidual(nn.Module):
         down_input_scale=None,
         down=None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        if down is None and not self._has_forward_hooks():
+            hooked = any(
+                proj is not None and (proj._forward_pre_hooks or proj._forward_hooks)
+                for proj in (
+                    self.down_projection,
+                    self.up_projection,
+                    self.inject_projection,
+                )
+            )
+            if not hooked:
+                inputs = self._persistent_mix_inputs()
+                if inputs is not None:
+                    from rtp_llm.models_py.triton_kernels.gated_residual.persistent_mix import (
+                        try_persistent_hc_mix,
+                    )
+
+                    w_down, s_down, w_up, s_up, w_inj = inputs
+                    persisted = try_persistent_hc_mix(
+                        normed,
+                        w_down,
+                        w_up,
+                        self.hc_mult,
+                        scale_down=s_down,
+                        scale_up=s_up,
+                        w_inj=w_inj,
+                        counters=self._persistent_counters,
+                    )
+                    if persisted is not None:
+                        mixed, inject_weights = persisted
+                        return mixed, hyper_input, inject_weights
+
         inject_weights = None
         projected = self._project_down_inject(normed) if down is None else None
         if projected is not None:
