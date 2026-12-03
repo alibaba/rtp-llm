@@ -28,7 +28,8 @@ public:
     }
 
     /// @brief 初始化 TCP client 及 RDMA server
-    bool init(int tcp_io_thread_count,
+    bool init(int64_t rdma_listen_port,
+              int tcp_io_thread_count,
               int rdma_io_thread_count,
               int rdma_worker_thread_count);
 
