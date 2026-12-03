@@ -39,7 +39,7 @@ RTP 和 vLLM 都调用一次原生 `BlockTreeCache::match`，取得 `BlockTreeMa
 
 ### 让本地加载与远端读取重叠
 
-接入 KVCM（`btc_pace`）后，vLLM 的 BTC connector 自动让本地加载与远端读取并行。仅使用本地缓存时，BTC 按本地命中结果分配设备页。请求指定 `max_load_tokens=0` 时，只复用已就绪的设备页。
+在 BTC Connector 的额外配置中设置 `btc_kvcm`，即可让本地加载与 KVCM 远端读取并行。已有部署可继续使用旧名 `btc_pace`，两个配置名只能选一个。省略配置时，普通 TPU 只使用本地缓存。请求指定 `max_load_tokens=0` 时，只复用已就绪的设备页。[配置入口](integration/vllm/btc_vllm/kvcm.py)
 
 例如，Device 上的状态能从第 16 个 token 继续计算，加上本地 Host 页可恢复到 32，KVCM 再命中一些页后可恢复到 64。第一次匹配持有原始页。远端目录确认、目标 Host 槽全部预留后，同一个编号即可领取长计划，同时得到 16、32 和 64 三个边界各自需要的页。
 
@@ -65,7 +65,7 @@ RTP 和 vLLM 都用 `HostBlockPool::initDelegated()` 创建逻辑池。BTC 维�
 
 两种入口都直接创建 `HostBlockPool`。`BlockTreeCacheC.cc` 记录各组公开槽号的起点。启用 `release_local_pages` 时，最后一个树引用结束后，C 接口把该页放入 `RELEASE` 工作队列；执行端成功确认缓冲区安全后，池校验代际并回收。默认配置直接按原生引用计数回收。可选的本地磁盘文件由 `block_pool/DiskBlockIO.cc` 中的 `DiskFiles` 管理。
 
-普通 TPU 的各个 TP worker 打开同一片共享内存。全部就绪后，rank 0 解绑文件名。调度器核对每个 rank 报告的文件身份、容量和布局，随后按槽号派发任务。开启 PACE 时，rank 0 通过本机 RPC 执行整行 KVCM 事务，包括原有的 F/L 对象、自定义切片和每个 rank 的校验。设备拷贝仍由各 worker 搬运自己的字节段。请求超时后，只要已派发的操作还可能接触槽位，BTC 就保留对应引用。[调度器](integration/vllm/btc_vllm/scheduler.py) · [整行 PACE 执行端](integration/vllm/btc_vllm/torchtpu/remote.py)
+普通 TPU 的各个 TP worker 打开同一片共享内存。全部就绪后，rank 0 解绑文件名。Connector 握手时核对各 rank 报告的文件身份、容量和布局。启用 KVCM 时，它把整行布局和 rank 0 的端点交给 `KVCMStorageBackend.open_whole_rows`，再把建好的驱动交给调度器。KVCM 在协调端查询目录、提交写入，通过 rank 0 读写共享 Host 行，沿用 F/L 对象、自定义切片和各 rank 的校验。设备与 Host 之间的拷贝仍由各 worker 搬运自己的字节段。任何搬运还可能访问槽位时，BTC 都持有对应引用。[握手与装配](integration/vllm/btc_vllm/connector.py) · [KVCM 后端和 worker 注册](storage_backend/kvcm/btc_kvcm.py)
 
 独立 C 客户端仍可用 `btc_open_with_host_region` 显式借用自己持有的映射，再通过 `btc_host_slot_buffer` 取得行地址。[C 接口](include/block_tree_cache.h)
 
