@@ -4,7 +4,7 @@
   "components": {
     "atom": {
       "patch": "rtp_qwen4.patch",
-      "patch_sha256": "6178c7c311808068a6bd62e724ce723089ab7176c0ca44acd6e47fb30f747870",
+      "patch_sha256": "7d82d2329afd4e22864124f9c5647003422f5567171e7ffc2a3a144dd00d75b8",
       "source_files_sha256": {
         "atom/model_ops/attention_gdn.py": "60974b4e127e90de9daa74fd6112052d633a6c6408b7f61eb10f247ad49e36af",
         "atom/model_ops/attentions/qwen4_exp_attn.py": "51d1672b417c91c5324f87e0beaf7299db1a7b89349115e677d889e46f91a0d3",
@@ -48,20 +48,21 @@
         "atom/plugin/rtpllm/utils/split_ssm_storage.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "atom/plugin/rtpllm/utils/topk512.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "atom/plugin/rtpllm/utils/topk_compat.py": "6e8e28670dc29e3e1ac25e47a5faebff72b3288ee0cc9429131aaae64c476d79",
-        "atom/utils/__init__.py": "da5dcf1fc3871c459f5d7de8e78bd0e0da878167730a57970f7ea59c8a8e1fb6"
+        "atom/utils/__init__.py": "da5dcf1fc3871c459f5d7de8e78bd0e0da878167730a57970f7ea59c8a8e1fb6",
+        "atom/plugin/rtpllm/utils/gdn_checkpoint.py": "bd25c63f5c3f9b897a2513759e1aa6ca9ba9a846abfee7c037f5d4c2a297f3fb"
       },
       "patched_files_sha256": {
         "atom/model_ops/attention_gdn.py": "ccc6118608abdcb1b8a0426a67569b9616ca583b61fa1806472468d4b25c4215",
         "atom/model_ops/attentions/qwen4_exp_attn.py": "a81979b6fa414de3a13d3b919c5cac85a395bcafbfe3f70bc5604688fef55064",
-        "atom/model_ops/fla_ops/chunk_o.py": "edade44e5a4b8a05679d6379fe0812253c52851b2d736a1623a9ae8186f29d1c",
-        "atom/model_ops/fla_ops/gdn_flydsl.py": "8db8d57f4e741dc6376d713bc7a369f39b283f9032e9915521d2c8e0616b3252",
+        "atom/model_ops/fla_ops/chunk_o.py": "9a8835906300ac3a3c319f7d6a0a4b1742bee696d048a05da8383948c3f66ed7",
+        "atom/model_ops/fla_ops/gdn_flydsl.py": "ed030f675667d2e09393680bcd8c4b23673d96bc7423d29fba516b7de7fce490",
         "atom/model_ops/fla_ops/l2norm.py": "15126cfc57da695036131a4295c38591d2a0fa02a793e0bfa5a5744f7137077c",
         "atom/model_ops/layernorm.py": "b86dfea0105e98491ed2bce506ee28c3bf46723afca9a0f40e20bc8394d5d5e2",
         "atom/model_ops/mamba_ops/causal_conv1d.py": "4a1548761bb5d0ebd0f7357181871c8efceb391e93510d489ed95e06ffbfda97",
         "atom/model_ops/minimax_m3/index_topk.py": "17184d49203fbf830703b0b815cfa5b5fa1026c79dcad4a78c7439e4a9be2221",
         "atom/model_ops/minimax_m3/sparse_attn.py": "c3c1e49a55c04d6ed6de59dfa802a60abf5721026b8c1550d00edf51ef51bda7",
         "atom/model_ops/moe.py": "2e7dbbaf80adfa0be63cd5cd65298a499492feb8d4081c2c9706e3ecc7562e6a",
-        "atom/model_ops/qwen38_moe_dispatch.py": "05d06d2ee19dd8991c28d001e2890bbfa405a6c84e26edb050f6a6d183c2c022",
+        "atom/model_ops/qwen38_moe_dispatch.py": "5929879531d62fb01f1aa6136364c6e2040f5af4004fa97440b87e90b5efd7b6",
         "atom/model_ops/qwen4_exp/gdn_verify_input.py": "d5cbb27512617ab4575b58f23c39a36e15104c78606ef9beddf6f80331f97f1f",
         "atom/model_ops/qwen4_exp/hc_verify.hip": "4af8ecac4865a3ffb2e4b4e4e5b43f38a50664954d7ba0d287add437358bebb3",
         "atom/model_ops/qwen4_exp/hc_verify.py": "5d91640aed9b174760620350474d8dfba6f9d06961c2486b49db1cd769a76533",
@@ -70,7 +71,7 @@
         "atom/model_ops/qwen4_exp/ops/gated.py": "b56679d90255d472eb72d829e8e51e3265b4d821fe47190d524f61d62d7c8c55",
         "atom/model_ops/qwen4_exp/ops/hc_fused.py": "c18d44023a426152e3b5a4c935b29e6496e0b15f1181ac11c23180f27e8eafa6",
         "atom/model_ops/qwen4_exp/ops/ple.py": "84e989117aadfdabc3587a4ad33b7c2085a834fe1d8cd1c6037e29075313d718",
-        "atom/model_ops/qwen4_exp/ops/qsa.py": "b7e0f9a0e5a0a06f057a1aeba6375f0fbfd1b51400aa9915ad4c062d5d525ae0",
+        "atom/model_ops/qwen4_exp/ops/qsa.py": "d2e85d9822a15bde6080be8426799b205a62f2e1d7304a5a0516a0ac13fe51f9",
         "atom/model_ops/qwen4_exp/packed_hc_verify.py": "13b3bfc1eb7d95bf49df239cdedcce3df6133df4a998b7432c177cac1099819d",
         "atom/model_ops/qwen4_exp/ple_layer.py": "2f9dd4697aed242e22728ce24e19d11138657c4f8b5726e21bd3f831c4b20fff",
         "atom/model_ops/qwen4_exp/qsa_attention.py": "f0e7fff85b4ef612bcd61e1a36f5bc773c1007b0aa6e5ddb264a2d03409a09d9",
@@ -93,7 +94,8 @@
         "atom/plugin/rtpllm/utils/split_ssm_storage.py": "f48d817072c91c75338448c14c04e731b57816c089823be7461c195d00472575",
         "atom/plugin/rtpllm/utils/topk512.py": "282bb5ab13470524de10816c7a2760042dcb67f3935a432791e6a31474c73502",
         "atom/plugin/rtpllm/utils/topk_compat.py": "0af91f767f3715d2f68b9e4822d21e01910d681a7c1c78fcf9324f55897bad9c",
-        "atom/utils/__init__.py": "4af9a3ec74e4872f2729f812a134119478a60985da7d5a82e0a4f57b889cca15"
+        "atom/utils/__init__.py": "4af9a3ec74e4872f2729f812a134119478a60985da7d5a82e0a4f57b889cca15",
+        "atom/plugin/rtpllm/utils/gdn_checkpoint.py": "42f21d2059dae57537c880bf2dadba98ab15f944fd53021f1ee7ae9e071df53f"
       }
     },
     "aiter": {

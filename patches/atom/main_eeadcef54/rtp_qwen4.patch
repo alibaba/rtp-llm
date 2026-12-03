@@ -225,15 +225,34 @@ index c022c26..d6a806f 100644
  
  class Qwen4ExpBackend(GDNAttentionBackend):
 diff --git a/atom/model_ops/fla_ops/chunk_o.py b/atom/model_ops/fla_ops/chunk_o.py
-index 9be157b..558cc4b 100644
+index 9be157b..67b2391 100644
 --- a/atom/model_ops/fla_ops/chunk_o.py
 +++ b/atom/model_ops/fla_ops/chunk_o.py
-@@ -228,7 +228,21 @@ def chunk_fwd_o(
+@@ -10,6 +10,7 @@
+ import torch
+ import triton
+ import triton.language as tl
++from aiter.ops.triton.utils.fast_launch import fast_launch
+ 
+ from .index import prepare_chunk_indices
+ from .op import exp
+@@ -169,6 +170,10 @@ def chunk_fwd_kernel_o(
+     )
+ 
+ 
++_chunk_fwd_o_fast = fast_launch(chunk_fwd_kernel_o)
++_chunk_fwd_o_raw_fast = fast_launch(chunk_fwd_kernel_o.fn.fn, by_specialization=True)
++
++
+ def chunk_fwd_o(
+     q: torch.Tensor,
+     k: torch.Tensor,
+@@ -228,7 +233,21 @@ def chunk_fwd_o(
      def grid(meta):
          return (triton.cdiv(V, meta["BV"]), NT, B * H)
  
 -    chunk_fwd_kernel_o[grid](
-+    kernel = chunk_fwd_kernel_o
++    kernel = _chunk_fwd_o_fast
 +    launch = {}
 +    if head_major_vk and NT >= 480 and (Hg, H, K, V, BT) == (8, 24, 128, 128, 64):
 +        from atom.plugin.prepare import is_rtpllm
@@ -242,7 +261,7 @@ index 9be157b..558cc4b 100644
 +        if is_rtpllm() and is_mi308x(q.device):
 +            # The warm-up shape underestimates the BK/BV tiling cost for long prefills.
 +            # Call the same JIT kernel with the measured tile and its two heuristic flags.
-+            kernel = chunk_fwd_kernel_o.fn.fn
++            kernel = _chunk_fwd_o_raw_fast
 +            launch = {
 +                "BK": 32, "BV": 64, "num_warps": 4, "num_stages": 2,
 +                "USE_G": g is not None, "IS_VARLEN": cu_seqlens is not None,
@@ -251,7 +270,7 @@ index 9be157b..558cc4b 100644
          q,
          k,
          v,
-@@ -246,5 +260,6 @@ def chunk_fwd_o(
+@@ -246,5 +265,6 @@ def chunk_fwd_o(
          BT=BT,
          HEAD_MAJOR_VK=head_major_vk,
          USE_EXP2=head_major_vk,
@@ -259,10 +278,37 @@ index 9be157b..558cc4b 100644
      )
      return o
 diff --git a/atom/model_ops/fla_ops/gdn_flydsl.py b/atom/model_ops/fla_ops/gdn_flydsl.py
-index 4adca78..62b332d 100644
+index 4adca78..7e51efb 100644
 --- a/atom/model_ops/fla_ops/gdn_flydsl.py
 +++ b/atom/model_ops/fla_ops/gdn_flydsl.py
-@@ -351,3 +351,21 @@ def decode(q, k, v, a, b, state, A_log, dt_bias, reads, writes, out=None):
+@@ -14,6 +14,7 @@ from dataclasses import dataclass
+ import torch
+ import triton
+ import triton.language as tl
++from aiter.ops.triton.utils.fast_launch import fast_launch
+ 
+ from .chunk_o import chunk_fwd_o
+ from .l2norm import l2norm_fwd
+@@ -171,6 +172,9 @@ def _prepare_prefill_state_kernel(
+     )
+ 
+ 
++_prepare_prefill_state = fast_launch(_prepare_prefill_state_kernel, by_specialization=True)
++
++
+ def prepare_prefill_state(state, indices=None, has_initial_state=None):
+     """Gather/zero/cast a logical KV pool into FP32 VK in one GPU launch.
+ 
+@@ -196,7 +200,7 @@ def prepare_prefill_state(state, indices=None, has_initial_state=None):
+     _, h, k, v = state.shape
+     output = torch.empty((n, h, v, k), device=state.device, dtype=torch.float32)
+     if n:
+-        _prepare_prefill_state_kernel[(n, triton.cdiv(h * k * v, 1024))](
++        _prepare_prefill_state[(n, triton.cdiv(h * k * v, 1024))](
+             state,
+             indices,
+             has_initial_state,
+@@ -351,3 +355,21 @@ def decode(q, k, v, a, b, state, A_log, dt_bias, reads, writes, out=None):
          need_shuffle_state=False,
      )
      return output.transpose(0, 1), state
@@ -564,10 +610,10 @@ index 9ed809f..4f0d242 100644
  
 diff --git a/atom/model_ops/qwen38_moe_dispatch.py b/atom/model_ops/qwen38_moe_dispatch.py
 new file mode 100644
-index 0000000..90d7404
+index 0000000..4771881
 --- /dev/null
 +++ b/atom/model_ops/qwen38_moe_dispatch.py
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,271 @@
 +"""Shape-specific gfx942 EP MoE dispatch for channel-scaled FP8 weights."""
 +
 +from contextvars import ContextVar
@@ -690,8 +736,8 @@ index 0000000..90d7404
 +    )
 +
 +
-+_ENABLE_PREFILL_FAST_MOE = os.environ.get("ATOM_QWEN38_MOE_PREFILL_FAST", "1") == "1"
 +_PREFILL_CFG_CACHE = {}
++_PREFILL_WS_CACHE = {}
 +_PREFILL_SCRATCH = {}
 +
 +
@@ -722,7 +768,11 @@ index 0000000..90d7404
 +    import aiter
 +
 +    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-+    ws_sz = aiter.moe_sorting_opus_get_workspace_size(rows, 514, 12, 0, dev_idx)
++    ws_key = (rows, dev_idx)
++    ws_sz = _PREFILL_WS_CACHE.get(ws_key)
++    if ws_sz is None:
++        ws_sz = aiter.moe_sorting_opus_get_workspace_size(rows, 514, 12, 0, dev_idx)
++        _PREFILL_WS_CACHE[ws_key] = ws_sz
 +    max_tok_pad = rows * 12 + 514 * block_m - 12
 +    max_m_blocks = (max_tok_pad + block_m - 1) // block_m
 +    entry = _PREFILL_SCRATCH.get(dev_idx)
@@ -767,7 +817,7 @@ index 0000000..90d7404
 +    activation, quant_type, doweight_stage1, w1_scale, w2_scale,
 +    a1_scale, a2_scale, swiglu_limit, gate_mode, scheduled_tokens,
 +):
-+    if not _ENABLE_PREFILL_FAST_MOE or rtp_single_verify.get():
++    if rtp_single_verify.get():
 +        return None
 +    rows = hidden_states.shape[0]
 +    if rows < 64 or torch.cuda.is_current_stream_capturing():
@@ -804,9 +854,15 @@ index 0000000..90d7404
 +        or not is_mi308x(hidden_states.device)
 +    ):
 +        return None
-+    if not all(
-+        t.is_contiguous()
-+        for t in (hidden_states, w1, w2, topk_weights, topk_ids, w1_scale, w2_scale, expert_mask)
++    if not (
++        hidden_states.is_contiguous()
++        and w1.is_contiguous()
++        and w2.is_contiguous()
++        and topk_weights.is_contiguous()
++        and topk_ids.is_contiguous()
++        and w1_scale.is_contiguous()
++        and w2_scale.is_contiguous()
++        and expert_mask.is_contiguous()
 +    ):
 +        return None
 +    dev_idx = hidden_states.device.index if hidden_states.device.index is not None else torch.cuda.current_device()
@@ -1376,7 +1432,7 @@ index f45d811..be0dea0 100644
              state_indices_out.stride(0),
              num_accepted_tokens is not None,
 diff --git a/atom/model_ops/qwen4_exp/ops/qsa.py b/atom/model_ops/qwen4_exp/ops/qsa.py
-index 58bc3e8..f62e5a7 100644
+index 58bc3e8..374a08c 100644
 --- a/atom/model_ops/qwen4_exp/ops/qsa.py
 +++ b/atom/model_ops/qwen4_exp/ops/qsa.py
 @@ -23,12 +23,15 @@ Source provenance:
@@ -1422,7 +1478,17 @@ index 58bc3e8..f62e5a7 100644
      x = tl.load(
          values_ptr + row * stride_value_row + head * stride_value_head + dims,
          mask=dims < HEAD_DIM,
-@@ -259,8 +267,6 @@ def qsa_store_quantized_rows(
+@@ -234,6 +242,9 @@ def _qsa_store_rows_fp4_kernel(
+     )
+ 
+ 
++_qsa_store_rows_fp8_fast = fast_launch(_qsa_store_rows_fp8_kernel, by_specialization=True)
++
++
+ def qsa_store_quantized_rows(
+     cache: torch.Tensor,
+     scale: torch.Tensor,
+@@ -259,8 +270,6 @@ def qsa_store_quantized_rows(
          raise ValueError("slots or heads disagree with the cache")
      if values.stride(-1) != 1 or cache.stride(-1) != 1:
          raise ValueError("quantized QSA rows must be contiguous in the head dim")
@@ -1431,12 +1497,14 @@ index 58bc3e8..f62e5a7 100644
      if fmt == _FMT_FP8:
          if cache.shape[3] != head_dim:
              raise ValueError("values and FP8 cache disagree on head_dim")
-@@ -273,23 +279,26 @@ def qsa_store_quantized_rows(
+@@ -272,24 +281,27 @@ def qsa_store_quantized_rows(
+             or second_values.stride(-1) != 1
          ):
              raise ValueError("the second FP8 tensor must mirror the first")
-         _qsa_store_rows_fp8_kernel[(rows, heads)](
+-        _qsa_store_rows_fp8_kernel[(rows, heads)](
 -            flat,
 -            flat_scale,
++        _qsa_store_rows_fp8_fast[(rows, heads)](
 +            cache,
 +            scale,
              slots,
@@ -1467,7 +1535,7 @@ index 58bc3e8..f62e5a7 100644
              HEAD_DIM=head_dim,
              BLOCK_D=triton.next_power_of_2(head_dim),
              FP8_MAX_C=FP8_MAX,
-@@ -297,6 +306,8 @@ def qsa_store_quantized_rows(
+@@ -297,6 +309,8 @@ def qsa_store_quantized_rows(
              num_warps=4,
          )
          return
@@ -1476,7 +1544,7 @@ index 58bc3e8..f62e5a7 100644
      if second_cache is not None:
          raise ValueError("only the FP8 writer takes a second tensor")
      if cache.shape[3] * 2 != head_dim or head_dim % FP4_GROUP:
-@@ -480,6 +491,11 @@ def _qsa_compressed_slots_kernel(
+@@ -480,6 +494,11 @@ def _qsa_compressed_slots_kernel(
      tl.store(out_ptr + tokens, tl.where(closes_group, slot // RATIO, -1), mask)
  
  
@@ -1488,7 +1556,7 @@ index 58bc3e8..f62e5a7 100644
  def qsa_compressed_slots(
      slot_mapping: torch.Tensor,
      logical_positions: torch.Tensor,
-@@ -505,7 +521,7 @@ def qsa_compressed_slots(
+@@ -505,7 +524,7 @@ def qsa_compressed_slots(
      if out.ndim != 1 or out.stride(0) != 1:
          raise ValueError("QSA compressed slots output must be contiguous")
      if tokens:
@@ -1497,7 +1565,7 @@ index 58bc3e8..f62e5a7 100644
              slot_mapping,
              logical_positions,
              out,
-@@ -577,6 +593,9 @@ def _qsa_mrope_kernel(
+@@ -577,6 +596,9 @@ def _qsa_mrope_kernel(
      tl.store(dst + dims, result, dims < HEAD_DIM)
  
  
@@ -1507,7 +1575,7 @@ index 58bc3e8..f62e5a7 100644
  def qsa_apply_mrope(
      rotary_emb,
      positions: torch.Tensor,
-@@ -616,7 +635,7 @@ def qsa_apply_mrope(
+@@ -616,7 +638,7 @@ def qsa_apply_mrope(
          positions.stride(0) if positions.ndim == 2 and positions.shape[0] == 3 else 0
      )
      kv_heads = k.shape[1] if k is not None else 0
@@ -1516,7 +1584,7 @@ index 58bc3e8..f62e5a7 100644
          q,
          k if k is not None else q,
          out_q,
-@@ -650,7 +669,8 @@ def _qsa_store_rows_kernel(
+@@ -650,7 +672,8 @@ def _qsa_store_rows_kernel(
      cache_ptr,
      slots_ptr,
      values_ptr,
@@ -1526,7 +1594,7 @@ index 58bc3e8..f62e5a7 100644
      stride_cache_head,
      stride_cache_dim,
      stride_value_row,
-@@ -658,6 +678,7 @@ def _qsa_store_rows_kernel(
+@@ -658,6 +681,7 @@ def _qsa_store_rows_kernel(
      stride_value_dim,
      num_rows,
      num_slots,
@@ -1534,7 +1602,7 @@ index 58bc3e8..f62e5a7 100644
      NUM_HEADS: tl.constexpr,
      HEAD_DIM: tl.constexpr,
      BLOCK_D: tl.constexpr,
-@@ -683,7 +704,8 @@ def _qsa_store_rows_kernel(
+@@ -683,7 +707,8 @@ def _qsa_store_rows_kernel(
          cache_ptr
          # A physical slot times the per-slot stride overflows int32 well
          # inside a normal pool size, so widen before multiplying.
@@ -1544,7 +1612,7 @@ index 58bc3e8..f62e5a7 100644
          + head * stride_cache_head
          + dims * stride_cache_dim,
          values,
-@@ -691,6 +713,9 @@ def _qsa_store_rows_kernel(
+@@ -691,6 +716,9 @@ def _qsa_store_rows_kernel(
      )
  
  
@@ -1554,7 +1622,7 @@ index 58bc3e8..f62e5a7 100644
  def qsa_store_rows(
      cache: torch.Tensor,
      slots: torch.Tensor,
-@@ -714,20 +739,21 @@ def qsa_store_rows(
+@@ -714,20 +742,21 @@ def qsa_store_rows(
      if slots.shape[0] < rows:
          raise ValueError("slot mapping is shorter than the value rows")
  
@@ -1583,7 +1651,7 @@ index 58bc3e8..f62e5a7 100644
          NUM_HEADS=values.shape[1],
          HEAD_DIM=head_dim,
          BLOCK_D=triton.next_power_of_2(head_dim),
-@@ -854,6 +880,9 @@ def _qsa_compress_groups_kernel(
+@@ -854,6 +883,9 @@ def _qsa_compress_groups_kernel(
          )
  
  
@@ -1593,7 +1661,7 @@ index 58bc3e8..f62e5a7 100644
  def qsa_compress_groups(
      raw_key_cache: torch.Tensor,
      page_table: torch.Tensor,
-@@ -900,7 +929,7 @@ def qsa_compress_groups(
+@@ -900,7 +932,7 @@ def qsa_compress_groups(
          position_cache = raw_key_cache
          position_strides = (0, 0, 0)
  
@@ -1602,7 +1670,7 @@ index 58bc3e8..f62e5a7 100644
          raw_key_cache,
          position_cache,
          page_table,
-@@ -934,6 +963,391 @@ def qsa_compress_groups(
+@@ -934,6 +966,395 @@ def qsa_compress_groups(
      return pooled, first_positions
  
  
@@ -1878,6 +1946,10 @@ index 58bc3e8..f62e5a7 100644
 +        positions, strides(keys, ks, kc, kv), strides(coords, cs, cc, cv), query, ring)
 +
 +
++_qsa_compress_state_ring_fast = fast_launch(_qsa_compress_state_ring_kernel, by_specialization=True)
++_qsa_commit_state_ring_fast = fast_launch(_qsa_commit_state_ring_kernel, by_specialization=True)
++
++
 +def qsa_compress_state_ring(
 +    raw_keys: torch.Tensor,
 +    state_cache: torch.Tensor,
@@ -1928,7 +2000,7 @@ index 58bc3e8..f62e5a7 100644
 +    ):
 +        raise ValueError("QSA MRoPE state needs coordinates and its own page mappings")
 +    if rows:
-+        _qsa_compress_state_ring_kernel[(rows,)](
++        _qsa_compress_state_ring_fast[(rows,)](
 +            raw_keys, state_cache, state_table,
 +            state_read_pages if speculative else state_table,
 +            token_to_request,
@@ -1970,7 +2042,7 @@ index 58bc3e8..f62e5a7 100644
 +                    triton.next_power_of_2(width), num_warps=4,
 +                )
 +            else:
-+                _qsa_commit_state_ring_kernel[(rows,)](
++                _qsa_commit_state_ring_fast[(rows,)](
 +                    cache, slots, values, token_to_request,
 +                    logical_positions, cache.stride(0), cache.stride(1),
 +                    values.stride(0), values.stride(2), rows,
@@ -1994,7 +2066,7 @@ index 58bc3e8..f62e5a7 100644
  @triton.jit
  def _load_q_row(q_ptr, token, head, stride_q_token, stride_q_head, dims, mask):
      return tl.load(
-@@ -1277,6 +1691,9 @@ def _expand_selected_groups(
+@@ -1277,6 +1698,9 @@ def _expand_selected_groups(
      )
  
  
@@ -2004,7 +2076,7 @@ index 58bc3e8..f62e5a7 100644
  @triton.jit
  def _qsa_paged_mqa_logits_mfma_kernel(
      q_ptr,
-@@ -1633,6 +2050,8 @@ def _check_vector(name: str, tensor: torch.Tensor, length: int | None = None) ->
+@@ -1633,6 +2057,8 @@ def _check_vector(name: str, tensor: torch.Tensor, length: int | None = None) ->
          raise ValueError(f"{name} must be contiguous")
  
  
@@ -2013,7 +2085,7 @@ index 58bc3e8..f62e5a7 100644
  def qsa_paged_mqa_logits(
      q: torch.Tensor,
      compressed_k_cache: torch.Tensor,
-@@ -1821,9 +2240,7 @@ def qsa_paged_mqa_logits(
+@@ -1821,9 +2247,7 @@ def qsa_paged_mqa_logits(
              )
              return logits, visible_groups
          bmt, bn = 16, 128
@@ -2024,7 +2096,7 @@ index 58bc3e8..f62e5a7 100644
              q,
              compressed_k_cache,
              scale,
-@@ -1983,7 +2400,7 @@ def qsa_expand_block_indices(
+@@ -1983,7 +2407,7 @@ def qsa_expand_block_indices(
      if block_indices.shape[0] == 0:
          return out
  
@@ -2033,7 +2105,7 @@ index 58bc3e8..f62e5a7 100644
          block_indices,
          context_lens,
          query_positions,
-@@ -2373,6 +2790,9 @@ def _qsa_sparse_paged_gqa_kernel(
+@@ -2373,6 +2797,9 @@ def _qsa_sparse_paged_gqa_kernel(
  _GQA_TILES = {(True, False): (32, 4, 2, 0), (True, True): (32, 2, 2, 0)}
  
  
@@ -2043,7 +2115,7 @@ index 58bc3e8..f62e5a7 100644
  def qsa_sparse_paged_gqa(
      q: torch.Tensor,
      k_cache: torch.Tensor,
-@@ -2474,7 +2894,7 @@ def qsa_sparse_paged_gqa(
+@@ -2474,7 +2901,7 @@ def qsa_sparse_paged_gqa(
          return out.zero_()
      target, partial_max, partial_sum, widths = split_k_buffers(out, kv_splits)
      grid_y = k_cache.shape[2] * num_head_groups
@@ -5595,3 +5667,34 @@ index 54eb209..72e40ed 100644
  def is_torch_equal_or_newer(target: str) -> bool:
      """Check if the installed torch version is >= the target version.
  
+diff --git a/atom/plugin/rtpllm/utils/gdn_checkpoint.py b/atom/plugin/rtpllm/utils/gdn_checkpoint.py
+index cb921b0..d6475e3 100644
+--- a/atom/plugin/rtpllm/utils/gdn_checkpoint.py
++++ b/atom/plugin/rtpllm/utils/gdn_checkpoint.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ import torch
+ import triton
+ import triton.language as tl
++from aiter.ops.triton.utils.fast_launch import fast_launch
+ 
+ 
+ def install_rtp_native_prefill_snapshot() -> None:
+@@ -136,6 +137,9 @@ def _copy_rtp_checkpoints(
+             )
+ 
+ 
++_copy_rtp_checkpoints_fast = fast_launch(_copy_rtp_checkpoints, by_specialization=True)
++
++
+ def write_rtp_gdn_checkpoints(
+     h: torch.Tensor,
+     state: torch.Tensor,
+@@ -179,7 +183,7 @@ def write_rtp_gdn_checkpoints(
+         raise ValueError("GDN convolution input feature dimension must be contiguous")
+     block = 4096 if state_vk == h_vk else 1024
+     state_blocks = triton.cdiv(state_elements, block)
+-    _copy_rtp_checkpoints[
++    _copy_rtp_checkpoints_fast[
+         (rows.numel(), state_blocks + triton.cdiv(conv.shape[1], block))
+     ](
+         h,
