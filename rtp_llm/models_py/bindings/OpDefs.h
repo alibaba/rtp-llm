@@ -257,6 +257,7 @@ struct PyCacheStoreInputs {
     torch::Tensor host_kv_cache_offset;   // int32, [batch, tag-local blocks]
     torch::Tensor request_id;             // int64, [context]
     torch::Tensor request_pd_separation;  // bool, [context]
+    torch::Tensor pd_chunk_window;
     torch::Tensor cache_keys;             // int64, [context, global key width]
 };
 

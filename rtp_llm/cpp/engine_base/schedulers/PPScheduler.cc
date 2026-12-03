@@ -381,8 +381,12 @@ absl::StatusOr<ScheduleOutput> PPScheduler::schedule() {
             }
             break;
         case RoleType::PREFILL:
-            /** Do not mix a ready fallback stream with a new prefill batch. */
-            if (scheduled_streams.empty()) {
+            // Existing chunks count towards the same batch and CP limits as fresh admissions.
+            if (scheduled_streams.empty()
+                || (chunked_prefill_enabled_
+                    && std::all_of(scheduled_streams.begin(), scheduled_streams.end(), [](const auto& stream) {
+                           return stream->enableFastGen() && stream->isContextStream() && !stream->isFakeStream();
+                       }))) {
                 admitWaitingStreams(scheduled_streams);
             }
             break;

@@ -78,6 +78,7 @@ struct GptModelInputs {
 
     torch::Tensor request_id;             // int64, [context_batch_size]
     torch::Tensor request_pd_separation;  // bool, [context_batch_size]
+    torch::Tensor pd_chunk_window;        // target forward only, global [begin, end) token offsets
     torch::Tensor cache_keys;             // [context_batch_size]
     // Physical KV-manager block strides. These are independent of any kernel-block view exposed to attention ops.
     size_t kv_block_stride_bytes;

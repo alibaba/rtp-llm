@@ -51,6 +51,13 @@ void TcpCacheStoreServiceImpl::loadTcpBlocks(const ::CacheLoadRequest*          
         return;
     }
 
+    const auto request_id = request->requestid();
+    const auto client_ip = request->client_ip();
+    std::vector<std::string> keys;
+    keys.reserve(request->blocks_size());
+    for (const auto& block : request->blocks()) {
+        keys.push_back(block.key());
+    }
     auto timer_callback = [context]() { context->runFailed(KvCacheStoreServiceErrorCode::EC_FAILED_LOAD_BUFFER); };
 
     auto timer = timer_manager_->addTimer(request->timeout_ms(), std::move(timer_callback));
@@ -70,11 +77,11 @@ void TcpCacheStoreServiceImpl::loadTcpBlocks(const ::CacheLoadRequest*          
         context->loadBlockOnTcp(ok, blocks);
     };
 
-    if (!request_block_buffer_store_->setRequestBlockBufferWatchFunc(request->requestid(), std::move(watch_func))) {
+    if (!request_block_buffer_store_->watchBlocks(request_id, keys, std::move(watch_func))) {
         RTP_LLM_LOG_WARNING(
             "cache store service set request block buffer watch func failed, request id %s, request from %s",
-            request->requestid().c_str(),
-            request->client_ip().c_str());
+            request_id.c_str(),
+            client_ip.c_str());
         context->runFailed(KvCacheStoreServiceErrorCode::EC_FAILED_LOAD_BUFFER);
     }
 }

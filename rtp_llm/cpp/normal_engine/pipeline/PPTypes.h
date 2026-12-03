@@ -89,6 +89,7 @@ struct PPExecutionPlan {
 
     bool          is_decode                 = false;  // Request phase; verify may use a prefill input shape
     torch::Tensor intermediate_chunk_mask;  // CPU bool [requests]; true means draft KV only, no output
+    torch::Tensor pd_publish_begin;  // CPU int64 token offset per row, -1 for a non-PD request
     torch::Tensor draft_next_position_ids;  // [stream_count * position_id_len_factor], MTP prefill
     torch::Tensor draft_next_token_ids;     // [stream_count, 1], prompt lookahead for intermediate MTP chunks
 };

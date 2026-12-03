@@ -53,6 +53,7 @@ public:
     // change with true callback, dtor with false callback
     typedef std::function<void(bool ok, const std::vector<std::shared_ptr<BlockBuffer>>&)> WatchFunc;
     bool setWatchFunc(WatchFunc&& watch_func);
+    bool watchBlocks(const std::vector<std::string>& keys, WatchFunc watch);
     void notifyRequestDone();
 
     std::string debugInfo() const;
@@ -69,6 +70,9 @@ private:
     mutable std::shared_mutex                                     blocks_mutex_;
     std::unordered_map<std::string, std::shared_ptr<BlockBuffer>> blocks_;
     size_t                                                        blocks_size_ = 0;
+    using WatchPtr = std::shared_ptr<WatchFunc>;
+    std::unordered_map<std::string, std::vector<WatchPtr>> pending_by_key_;
+    bool request_done_ = false;
 
     mutable std::shared_mutex watch_func_mutex_;
     std::vector<WatchFunc>    watch_funcs_;

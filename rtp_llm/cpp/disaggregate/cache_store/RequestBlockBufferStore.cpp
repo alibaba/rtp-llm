@@ -77,6 +77,12 @@ bool RequestBlockBufferStore::setRequestBlockBufferWatchFunc(const std::string& 
     return request_block_buffer->setWatchFunc(std::move(watch_func));
 }
 
+bool RequestBlockBufferStore::watchBlocks(const std::string& requestid, const std::vector<std::string>& keys,
+                                         RequestBlockBuffer::WatchFunc func) {
+    auto buffer = getOrInsertRequestBlockBuffer(requestid);
+    return buffer && buffer->watchBlocks(keys, std::move(func));
+}
+
 void RequestBlockBufferStore::debugInfo() {
     std::string                         debug = "";
     std::shared_lock<std::shared_mutex> lock(request_cache_map_mutex_);
@@ -174,7 +180,9 @@ RequestBlockBufferStore::makeValidBlocks(const std::vector<std::shared_ptr<Block
         total_len += (block->len + alignment - 1) / alignment * alignment;
     }
 
-    auto tensor = torch::empty({(int64_t)total_len}, torch::TensorOptions().dtype(torch::kUInt8)).pin_memory();
+    // Allocate from the caching pinned allocator directly. The block aliases keep the
+    // allocation leased until the last response referencing it releases ownership.
+    auto tensor = torch::empty({(int64_t)total_len}, torch::TensorOptions().dtype(torch::kUInt8).pinned_memory(true));
     if (!tensor.defined()) {
         RTP_LLM_LOG_WARNING(
             "make valid blocks failed, alloc %zu bytes failed, block count %zu", total_len, blocks.size());

@@ -501,6 +501,7 @@ std::optional<PyCacheStoreInputs> PyWrappedModel::prepareWriteCacheParams(const 
     cache_store_inputs.host_kv_cache_offset  = to_host(inputs.kv_cache_block_id);
     cache_store_inputs.request_id            = inputs.request_id;
     cache_store_inputs.request_pd_separation = inputs.request_pd_separation;
+    cache_store_inputs.pd_chunk_window       = inputs.pd_chunk_window;
     cache_store_inputs.cache_keys            = inputs.cache_keys;
     return cache_store_inputs;
 }
@@ -1365,6 +1366,10 @@ PyWrappedModel::splitInputsIntoMicroBatches(const GptModelInputs& inputs, const 
                     inputs.request_pd_separation.defined() ?
                         inputs.request_pd_separation.narrow(0, prefill_batch_idx, p_micro_batch_size) :
                         torch::Tensor();
+                micro_model_inputs.pd_chunk_window =
+                    inputs.pd_chunk_window.defined() ?
+                        inputs.pd_chunk_window.narrow(0, prefill_batch_idx, p_micro_batch_size) :
+                        torch::Tensor();
                 micro_model_inputs.cache_keys = inputs.cache_keys.defined() ?
                                                     inputs.cache_keys.narrow(0, prefill_batch_idx, p_micro_batch_size) :
                                                     torch::Tensor();
@@ -1446,6 +1451,8 @@ PyWrappedModel::splitInputsIntoMicroBatches(const GptModelInputs& inputs, const 
                     inputs.request_pd_separation.defined() ?
                         inputs.request_pd_separation.narrow(0, prefill_batch_idx, p_micro_batch_size) :
                         torch::Tensor();
+                micro_model_inputs.pd_chunk_window = inputs.pd_chunk_window.defined() ?
+                    inputs.pd_chunk_window.narrow(0, prefill_batch_idx, p_micro_batch_size) : torch::Tensor();
                 micro_model_inputs.cache_keys = inputs.cache_keys.defined() ?
                                                     inputs.cache_keys.narrow(0, prefill_batch_idx, p_micro_batch_size) :
                                                     torch::Tensor();

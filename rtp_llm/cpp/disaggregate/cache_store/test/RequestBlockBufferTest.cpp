@@ -112,6 +112,30 @@ TEST_F(RequestBlockBufferTest, testWatchFunc_SetWatchFunc) {
     }
 }
 
+TEST_F(RequestBlockBufferTest, keyedLoadsReceiveOnlyRequestedBlocksOnce) {
+    RequestBlockBuffer buffer("request");
+    buffer.addBlock("ready", nullptr, 8, false, false);
+    std::vector<std::string> delivered;
+    int cancelled = 0;
+    auto watch = [&](bool ok, const auto& blocks) {
+        if (!ok) {
+            ++cancelled;
+        }
+        for (const auto& block : blocks) {
+            delivered.push_back(block->key);
+        }
+    };
+    ASSERT_TRUE(buffer.watchBlocks({"ready", "later"}, watch));
+    ASSERT_TRUE(buffer.watchBlocks({"missing"}, watch));
+    buffer.addBlock("other", nullptr, 8, false, false);
+    buffer.addBlock("later", nullptr, 8, false, false);
+    buffer.addBlock("later", nullptr, 8, false, false);
+    buffer.notifyRequestDone();
+    EXPECT_EQ((std::vector<std::string>{"ready", "later"}), delivered);
+    EXPECT_EQ(1, cancelled);
+    EXPECT_FALSE(buffer.watchBlocks({"ready"}, watch));
+}
+
 TEST_F(RequestBlockBufferTest, testWatchFunc_AddBlock) {
     bool                                      watched_called1{false};
     bool                                      watched_success1{false};

@@ -25,6 +25,7 @@ public:
     void stop();
     bool setRequestBlockBuffer(const std::shared_ptr<RequestBlockBuffer>& layer_cache);
     bool setRequestBlockBufferWatchFunc(const std::string& requestid, RequestBlockBuffer::WatchFunc&& func);
+    bool watchBlocks(const std::string& requestid, const std::vector<std::string>& keys, RequestBlockBuffer::WatchFunc func);
 
     std::shared_ptr<BlockBuffer> getBlockBuffer(const std::string& requestid, const std::string& blockid) const;
 

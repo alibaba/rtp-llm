@@ -3586,6 +3586,7 @@ TEST_F(PPBatchStreamProcessorTest, DSparkChunkPlanDefersPublicationAndSampling) 
     EXPECT_FALSE(plan->model_input.request_pd_separation.any().item<bool>());
     auto restored = pp_serialization::deserializePlan(pp_serialization::serializePlan(*plan, false));
     EXPECT_TRUE((restored.intermediate_chunk_mask.defined() && restored.intermediate_chunk_mask.any().item<bool>()));
+    EXPECT_EQ(tensorToVector<int64_t>(restored.pd_publish_begin), (std::vector<int64_t>{0}));
     EXPECT_FALSE(restored.model_input.request_pd_separation.any().item<bool>());
     PPExecutionResult result;
     executor.sampleTokens(restored, GptModelOutputs{}, result);
@@ -3611,6 +3612,7 @@ TEST_F(PPBatchStreamProcessorTest, DSparkChunkPlanDefersPublicationAndSampling) 
     ASSERT_TRUE(final_plan.ok());
     EXPECT_FALSE((final_plan->intermediate_chunk_mask.defined() && final_plan->intermediate_chunk_mask.any().item<bool>()));
     EXPECT_TRUE(final_plan->model_input.request_pd_separation.all().item<bool>());
+    EXPECT_EQ(tensorToVector<int64_t>(final_plan->pd_publish_begin), (std::vector<int64_t>{4}));
     EXPECT_EQ(tensorToVector<int32_t>(final_plan->model_input.prefix_lengths), (std::vector<int32_t>{4}));
     EXPECT_EQ(tensorToVector<int32_t>(final_plan->model_input.input_lengths), (std::vector<int32_t>{4}));
 }

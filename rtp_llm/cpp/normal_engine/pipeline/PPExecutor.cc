@@ -269,8 +269,8 @@ void PPExecutor::waitAll(PPTickets& tickets, const char* what, bool throw_on_tim
     tickets.clear();
 }
 
-void PPExecutor::publishPdPlanRequests(const GptModelInputs& model_input, const torch::Tensor& global_input_lengths) {
-    const auto& mi = model_input;
+void PPExecutor::publishPdPlanRequests(const PPExecutionPlan& plan, const torch::Tensor& global_input_lengths) {
+    const auto& mi = plan.model_input;
     if (!mi.pd_separation || !mi.request_id.defined() || !mi.cache_keys.defined() || !mi.prefix_lengths.defined()
         || !mi.input_lengths.defined() || !mi.kv_cache_block_id.defined()) {
         return;
@@ -302,8 +302,10 @@ void PPExecutor::publishPdPlanRequests(const GptModelInputs& model_input, const 
     const int64_t context_batch = mi.request_id.numel();
 
     for (int64_t i = 0; i < context_batch; ++i) {
-        if (mi.request_pd_separation.defined() && mi.request_pd_separation.numel() > i
-            && !mi.request_pd_separation[i].item<bool>()) {
+        const bool chunk_plan = plan.pd_publish_begin.defined();
+        const auto begin_token = chunk_plan ? plan.pd_publish_begin[i].item<int64_t>() : 0;
+        if (begin_token < 0 || (!chunk_plan && mi.request_pd_separation.defined() && mi.request_pd_separation.numel() > i
+            && !mi.request_pd_separation[i].item<bool>())) {
             continue;
         }
         const auto keys_row = mi.cache_keys[i];
@@ -330,9 +332,11 @@ void PPExecutor::publishPdPlanRequests(const GptModelInputs& model_input, const 
                              global_input_lengths.defined() ? 1 : 0);
         }
         // Only the chunk that starts the final block completes this stream's context.
-        if (prefix + cur_len <= (nblocks - 1) * seq_per_block) {
+        if (!chunk_plan && prefix + cur_len <= (nblocks - 1) * seq_per_block) {
             continue;
         }
+        const bool intermediate = chunk_plan && plan.intermediate_chunk_mask[i].item<bool>();
+        const int64_t end_block = intermediate ? std::min(nblocks, (prefix + cur_len) / seq_per_block) : nblocks;
         const int64_t request_id = mi.request_id[i].item<int64_t>();
 
         auto event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
@@ -358,6 +362,13 @@ void PPExecutor::publishPdPlanRequests(const GptModelInputs& model_input, const 
                 // The plan's block table is laid out in the PP-canonical group order, which can differ
                 // from this stage's local group order (stage 1 puts swa_kv first). Index by canonical column.
                 const auto&   group_desc = cache_config.topology().groupById(static_cast<size_t>(gid));
+                const bool stable_full_pages = group_desc.policy.group_type == CacheGroupType::FULL
+                    && group_desc.policy.active_tail_blocks == 0
+                    && group_desc.seq_size_per_block == static_cast<size_t>(seq_per_block)
+                    && group_desc.policy.cp_mapping == CpBlockMappingMode::NONE;
+                if (intermediate && !stable_full_pages) {
+                    continue;
+                }
                 const int64_t col        = group_desc.canonical_idx == kCanonicalIdxUnset ?
                                                static_cast<int64_t>(gid) :
                                                static_cast<int64_t>(group_desc.canonical_idx);
@@ -366,7 +377,8 @@ void PPExecutor::publishPdPlanRequests(const GptModelInputs& model_input, const 
                 }
                 const auto& tag      = cache_config.tagForGroup(static_cast<size_t>(gid));
                 size_t      tag_null = 0, tag_added = 0;
-                for (int64_t block_pos = 0; block_pos < nblocks; ++block_pos) {
+                const int64_t first_block = stable_full_pages ? begin_token / seq_per_block : 0;
+                for (int64_t block_pos = first_block; block_pos < end_block; ++block_pos) {
                     const int block_id = mi.kv_cache_block_id[col][i][block_pos].item<int>();
                     if (isNullBlockIdx(block_id)) {
                         ++tag_null;
@@ -879,7 +891,12 @@ absl::StatusOr<PPExecutionPlan> PPExecutor::buildPlan(const StreamGroups&       
         plan.intermediate_chunk_mask = torch::empty({static_cast<int64_t>(streams.size())},
                                                     torch::TensorOptions(torch::kBool).pinned_memory(true));
         int64_t row = 0;
+        plan.pd_publish_begin = torch::empty({static_cast<int64_t>(streams.size())}, torch::kInt64);
         for (const auto& stream : streams) {
+            // The first chunk also serves a locally reused prefix to a cold Decode.
+            const auto prefix = stream->prefixLength();
+            plan.pd_publish_begin.data_ptr<int64_t>()[row] =
+                stream->queryPdSep() ? (prefix == stream->reuseLength() ? 0 : prefix) : -1;
             plan.intermediate_chunk_mask.data_ptr<bool>()[row++] = stream->isChunkStream();
         }
         // Only final rows may register persistent target/draft state for PD.
@@ -1557,7 +1574,7 @@ absl::Status PPExecutor::process(const ScheduleOutput& schedule_output, int64_t 
         // enter the draft collectives or advance to the next target chunk.
         const auto phase_rows = sp_enabled_ && chunked_prefill_enabled_ && plan.model_input.input_lengths.defined() ?
                                     plan.model_input.input_lengths.numel() : 0;
-        auto control = torch::zeros({phase_rows + 2}, torch::TensorOptions(torch::kInt64).pinned_memory(true));
+        auto control = torch::zeros({2 * phase_rows + 2}, torch::TensorOptions(torch::kInt64).pinned_memory(true));
         auto* data = control.data_ptr<int64_t>();
         if (isStageRoot()) {
             data[0] = plan.is_decode;
@@ -1568,12 +1585,14 @@ absl::Status PPExecutor::process(const ScheduleOutput& schedule_output, int64_t 
                                         "PP chunk mask does not match synchronized request rows");
                 for (int64_t row = 0; row < phase_rows; ++row) {
                     data[row + 2] = plan.intermediate_chunk_mask.data_ptr<bool>()[row];
+                    data[2 + phase_rows + row] = plan.pd_publish_begin.data_ptr<int64_t>()[row];
                 }
             }
         }
         execBroadcastCpu({{control}, 0});
         plan.is_decode = data[0] != 0;
         plan.intermediate_chunk_mask = data[1] ? control.narrow(0, 2, phase_rows).to(torch::kBool) : torch::Tensor();
+        plan.pd_publish_begin = data[1] ? control.narrow(0, 2 + phase_rows, phase_rows) : torch::Tensor();
     }
 
     releaseAllModelBuffers();
@@ -1694,8 +1713,14 @@ absl::Status PPExecutor::process(const ScheduleOutput& schedule_output, int64_t 
             pd_global_input_lengths = local_model_input.input_lengths.to(torch::kCPU).to(torch::kInt32).clone();
         }
         const auto target_begin_us = obj_log_active_ ? autil::TimeUtility::currentTimeInMicroSeconds() : 0;
+        if (plan.pd_publish_begin.defined() && pd_global_input_lengths.defined()) {
+            auto end_tokens = local_model_input.prefix_lengths.to(torch::kCPU).to(torch::kInt64)
+                              + pd_global_input_lengths;
+            local_model_input.pd_chunk_window = torch::stack({plan.pd_publish_begin, end_tokens}, 1);
+        }
         auto model_output = model_->forwardPP(
             local_model_input, isFirstStage() ? nullptr : &input_tensors, isLastStage() ? nullptr : &output_tensors);
+        local_model_input.pd_chunk_window = torch::Tensor();
         if (saved_input_lengths.defined()) {
             local_model_input.input_lengths = std::move(saved_input_lengths);
         }
@@ -1707,7 +1732,7 @@ absl::Status PPExecutor::process(const ScheduleOutput& schedule_output, int64_t 
             // from the plan data (identical on every rank), so the decode side can load
             // every stage's layers.
             const auto publish_begin_us = obj_log_active_ ? autil::TimeUtility::currentTimeInMicroSeconds() : 0;
-            publishPdPlanRequests(plan.model_input, pd_global_input_lengths);
+            publishPdPlanRequests(plan, pd_global_input_lengths);
             if (obj_log_active_) {
                 pd_publish_us = autil::TimeUtility::currentTimeInMicroSeconds() - publish_begin_us;
             }

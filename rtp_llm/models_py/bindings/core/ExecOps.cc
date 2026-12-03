@@ -289,7 +289,11 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
     RTP_LLM_LOG_DEBUG("write cache store, context_batch_size is %zu", context_batch_size);
     for (size_t batch_id = 0; batch_id < context_batch_size; ++batch_id) {
         const auto context_index = static_cast<int64_t>(batch_id);
-        if (!request_pd_separation[context_index]) {
+        const bool intermediate = !request_pd_separation[context_index];
+        const auto* window = param.pd_chunk_window.defined() ?
+                                 param.pd_chunk_window.data_ptr<int64_t>() + 2 * context_index : nullptr;
+        if (intermediate && (!window || window[0] < 0 || group.policy.group_type != CacheGroupType::FULL
+                             || group.policy.active_tail_blocks != 0)) {
             continue;
         }
 
@@ -297,7 +301,7 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
                                             && seq_size_per_block % static_cast<size_t>(cp_size) == 0;
         const size_t canonical_seq_size_per_block =
             uses_cp_canonical_keys ? seq_size_per_block / static_cast<size_t>(cp_size) : seq_size_per_block;
-        const int prefix_length = prefix_lengths_host[context_index];
+        const int prefix_length = intermediate ? 0 : prefix_lengths_host[context_index];
         RTP_LLM_CHECK_WITH_INFO(prefix_length % static_cast<int>(canonical_seq_size_per_block) == 0,
                                 "cache-store tag=%s prefix_length=%d is not aligned to canonical "
                                 "tokens_per_block=%zu (physical tokens_per_block=%zu, cp_size=%d)",
@@ -308,7 +312,9 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
                                 cp_size);
 
         const auto input_index     = static_cast<int64_t>(decoder_batch_size + batch_id);
-        const int  input_length    = input_lengths_host[input_index];
+        // A partial physical page is still being written by the next chunk.
+        const int input_length = intermediate ? static_cast<int>(window[1] / seq_size_per_block * seq_size_per_block) :
+                                                input_lengths_host[input_index];
         const int  reuse_block_num = prefix_length / static_cast<int>(seq_size_per_block);
         const int  block_num =
             (input_length + static_cast<int>(seq_size_per_block) - 1) / static_cast<int>(seq_size_per_block);
@@ -442,6 +448,10 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
             cp_rank,
             cp_size);
         for (const auto& pair : block_plan) {
+            if (intermediate && static_cast<int64_t>(pair.key_index + 1) * static_cast<int64_t>(canonical_seq_size_per_block)
+                                    <= window[0]) {
+                continue;
+            }
             addBlock(pair.key_index, pair.offset_index);
         }
 
