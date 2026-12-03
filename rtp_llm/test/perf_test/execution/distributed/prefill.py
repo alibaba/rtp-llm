@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
 
@@ -11,7 +12,10 @@ from rtp_llm.test.perf_test.config_schema import (
 )
 from rtp_llm.test.perf_test.execution.distributed.member import begin_master_run
 from rtp_llm.test.perf_test.execution.engine_session import EngineDiagnostics
-from rtp_llm.test.perf_test.execution.runtime import HttpPrefillClient
+from rtp_llm.test.perf_test.execution.runtime import (
+    SYNTHETIC_KV_CACHE_AUTH_TOKEN_ENV,
+    HttpPrefillClient,
+)
 from rtp_llm.test.perf_test.modes import ModeExecutionContext, create_prefill_adapter
 from rtp_llm.test.perf_test.plan import thaw
 from rtp_llm.test.perf_test.prefill.finalize import finalize_prefill_run
@@ -35,6 +39,7 @@ class ExternalPrefillSession:
         timeout_seconds: float = DEFAULT_PREFILL_REQUEST_TIMEOUT_SECONDS,
         health_check=lambda: None,
         server_log_path=None,
+        synthetic_kv_cache_auth_token: str = "",
     ):
         self._health_check = health_check
         self.endpoint = endpoint.rstrip("/")
@@ -43,7 +48,10 @@ class ExternalPrefillSession:
             raise ValueError(f"unsupported prefill transport: {transport}")
         # Use the same configured request budget for both inference transports.
         self._client = HttpPrefillClient(
-            self.endpoint, timeout_seconds=timeout_seconds, health_check=health_check
+            self.endpoint,
+            timeout_seconds=timeout_seconds,
+            health_check=health_check,
+            synthetic_kv_cache_auth_token=synthetic_kv_cache_auth_token,
         )
         if transport == "dashsc_input_ids":
             from rtp_llm.test.perf_test.prefill.dashsc_transport import (
@@ -95,6 +103,7 @@ def execute_master_prefill(
     run_context=None,
     model_paths: Optional[Mapping[str, Any]] = None,
     health_check=lambda: None,
+    synthetic_kv_cache_auth_token: Optional[str] = None,
 ):
     """Run the shared prefill measurement against a caller-owned rank group."""
     del profiler_directory
@@ -115,6 +124,15 @@ def execute_master_prefill(
             checkpoint_path=str(tokenizer_model["checkpoint"]),
             model_type=str(tokenizer_model["type"]),
         )
+        resolved_auth_token = (
+            synthetic_kv_cache_auth_token
+            if synthetic_kv_cache_auth_token is not None
+            else (
+                os.environ[SYNTHETIC_KV_CACHE_AUTH_TOKEN_ENV]
+                if SYNTHETIC_KV_CACHE_AUTH_TOKEN_ENV in os.environ
+                else ""
+            )
+        )
         session = ExternalPrefillSession(
             endpoint,
             topology=dict(model["topology"]),
@@ -124,6 +142,7 @@ def execute_master_prefill(
             timeout_seconds=workload.get(
                 "request_timeout_seconds", DEFAULT_PREFILL_REQUEST_TIMEOUT_SECONDS
             ),
+            synthetic_kv_cache_auth_token=resolved_auth_token,
         )
         adapter = create_prefill_adapter(config, tokenizer)
         result = adapter(ModeExecutionContext(plan=plan, session=session, store=store))

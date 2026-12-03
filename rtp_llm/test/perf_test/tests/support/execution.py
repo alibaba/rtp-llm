@@ -60,6 +60,14 @@ class default_executor_Client:
         assert batch_size == 1
         assert mode == "prefill"
 
+    def insert_kv_cache(self, token_ids):
+        return {
+            "status": "ok",
+            "inserted_tokens": len(token_ids),
+            "inserted_blocks": 1 if token_ids else 0,
+            "already_cached_tokens": 0,
+        }
+
     def request(self, **_request):
         return {
             "success": True,

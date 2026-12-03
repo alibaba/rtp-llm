@@ -46,6 +46,7 @@ class PrefillRunner:
         workspace_tokens: int | None = None,
         cache_block_size: int | None = None,
         input_ids_only: bool = False,
+        synthetic_cache_reuse: bool = False,
         monotonic: Callable[[], float] = time.monotonic,
         warmup_deviation_threshold: float = 0.25,
         warmup_sweep_budget_s: float = 1200.0,
@@ -68,6 +69,7 @@ class PrefillRunner:
         self.workspace_tokens = workspace_tokens
         self.cache_block_size = cache_block_size or commit_tail_tokens
         self.input_ids_only = input_ids_only
+        self.synthetic_cache_reuse = bool(synthetic_cache_reuse)
         self.warmup_deviation_threshold = float(warmup_deviation_threshold)
         self.warmup_sweep_budget_s = float(warmup_sweep_budget_s)
         self.warmup_sweep_profiles = int(warmup_sweep_profiles)
@@ -224,6 +226,11 @@ class PrefillRunner:
         self._validated_cases.update(validated)
 
     def _seed_batches(self, members: List[Dict[str, Any]]) -> List[List[int]]:
+        if self.synthetic_cache_reuse:
+            seeded = [
+                member for member, item in enumerate(members) if item["cache_len"]
+            ]
+            return [seeded] if seeded else []
         batches = []
         batch = []
         tokens = padded_tokens = 0
@@ -258,6 +265,35 @@ class PrefillRunner:
     def _seed_batch(
         self, case: Dict[str, Any], members: List[Dict[str, Any]], batch: List[int]
     ) -> Tuple[str, str] | None:
+        if self.synthetic_cache_reuse:
+            try:
+                for member in batch:
+                    item = members[member]
+                    response = self.client.insert_kv_cache(item["prompts"].prefix_ids)
+                    if (
+                        type(response) is not dict
+                        or "status" not in response
+                        or response["status"] != "ok"
+                        or "error" in response
+                    ):
+                        return (
+                            "request_failed",
+                            f"insert_kv_cache failed: {response!r}",
+                        )
+                    inserted_tokens = (
+                        response["inserted_tokens"]
+                        if "inserted_tokens" in response
+                        else None
+                    )
+                    if inserted_tokens != item["cache_len"]:
+                        return (
+                            "invalid_reuse",
+                            f"expected inserted_tokens {item['cache_len']}, "
+                            f"got {inserted_tokens}",
+                        )
+            except Exception as error:
+                return "request_failed", error_message(error)
+            return None
         try:
             requests = []
             for member in batch:

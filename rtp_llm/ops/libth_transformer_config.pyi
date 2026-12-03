@@ -747,6 +747,8 @@ class KVCacheConfig:
     enable_memory_cache: bool
     enable_disk_cache: bool
     enable_remote_cache: bool
+    enable_synthetic_kv_cache: bool
+    synthetic_kv_cache_auth_token: str
     device_eviction_policy: str
     memory_eviction_policy: str
     disk_eviction_policy: str

@@ -148,6 +148,22 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         help="控制是否启用Remote Cache的机制。设置为 True 启用 , False 关闭",
     )
     kv_cache_group.add_argument(
+        "--enable_synthetic_kv_cache",
+        env_name="ENABLE_SYNTHETIC_KV_CACHE",
+        bind_to=(kv_cache_config, "enable_synthetic_kv_cache"),
+        type=str2bool,
+        default=False,
+        help="压测专用开关：启用 /insert_kv_cache 合成 KV 注入与非零 KV 池初始化，默认关闭；启用时必须同时配置 --synthetic_kv_cache_auth_token。",
+    )
+    kv_cache_group.add_argument(
+        "--synthetic_kv_cache_auth_token",
+        env_name="SYNTHETIC_KV_CACHE_AUTH_TOKEN",
+        bind_to=(kv_cache_config, "synthetic_kv_cache_auth_token"),
+        type=str,
+        default="",
+        help="启用 --enable_synthetic_kv_cache 时必填的鉴权令牌（HTTP Header: X-RTP-LLM-Synthetic-KV-Cache-Token 与内部 gRPC 请求校验）。",
+    )
+    kv_cache_group.add_argument(
         "--kv_cache_event_publisher_type",
         env_name="KV_CACHE_EVENT_PUBLISHER_TYPE",
         bind_to=(kv_cache_config, "kv_cache_event_publisher_type"),
@@ -272,7 +288,7 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         default="",
         help=(
             "按 cache group tag 设置 pool block 数量权重的 JSON 对象，权重为正整数；"
-            "例如 {\"full\":8,\"linear\":1}。权重表示 block 数量比例而非显存比例，"
+            '例如 {"full":8,"linear":1}。权重表示 block 数量比例而非显存比例，'
             "PP>1 时各 stage 只需包含本 stage 拥有的 tag，其余 tag 自动忽略；"
             "空字符串保持默认分配策略。"
         ),

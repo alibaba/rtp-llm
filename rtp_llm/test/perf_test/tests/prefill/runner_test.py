@@ -756,6 +756,97 @@ class ProbeTest(unittest.TestCase):
                 )
             self.assertEqual(1 if broken_phase == "seed" else 2, len(requests))
 
+    def test_probe_synthetic_cache_reuse_uses_insert_kv_cache(self):
+        from rtp_llm.test.perf_test.prefill import probe
+
+        inserted = []
+        requests = []
+
+        class Client:
+
+            def configure_scheduler(self, batch_size, mode):
+                self.batch = batch_size
+
+            def insert_kv_cache(self, token_ids):
+                inserted.append(list(token_ids))
+                return {
+                    "status": "ok",
+                    "inserted_tokens": len(token_ids),
+                    "inserted_blocks": 1,
+                    "already_cached_tokens": 0,
+                }
+
+            def request(self, **request):
+                requests.append(request)
+                return prefill_runner_response(len(request["input_ids"]), 8)
+
+        client = Client()
+        result = probe.probe_cache_block(
+            client,
+            prefill_runner_Tokenizer(),
+            8,
+            4,
+            synthetic_cache_reuse=True,
+        )
+        self.assertEqual("ok", result["status"])
+        self.assertTrue(result["synthetic_cache_reuse"])
+        self.assertEqual(1, len(inserted))
+        self.assertEqual(8, len(inserted[0]))
+        self.assertEqual(1, len(requests))
+        self.assertEqual("measure", requests[0]["phase"])
+        self.assertEqual(inserted[0], requests[0]["input_ids"][:8])
+
+    def test_runner_synthetic_cache_reuse_seeds_via_insert_kv_cache(self):
+        inserted = []
+        requests = []
+
+        class Client:
+
+            def configure_scheduler(self, batch_size, mode):
+                self.batch = (batch_size, mode)
+
+            def insert_kv_cache(self, token_ids):
+                inserted.append(list(token_ids))
+                return {
+                    "status": "ok",
+                    "inserted_tokens": len(token_ids),
+                    "inserted_blocks": len(token_ids) // 8,
+                    "already_cached_tokens": 0,
+                }
+
+            def request(self, **request):
+                requests.append(request)
+                return prefill_runner_response(len(request["input_ids"]), 16)
+
+        runner = PrefillRunner(
+            Client(),
+            prefill_runner_Tokenizer(),
+            commit_tail_tokens=4,
+            max_batch_tokens=64,
+            cache_block_size=8,
+            synthetic_cache_reuse=True,
+        )
+        case = {
+            "case_id": "syn_case",
+            "batch_size": 2,
+            "input_len": 24,
+            "cache_len": 16,
+            "compute_len": 8,
+            "measure_runs": 1,
+            "seed": 1,
+            "prefix_policy": "independent",
+        }
+        result = runner.run_case(case)
+        errors = result["errors"] if "errors" in result else None
+        self.assertEqual("ok", result["status"], errors)
+        self.assertEqual(2, len(inserted))
+        self.assertTrue(all(len(ids) == 16 for ids in inserted))
+        self.assertTrue(all(req["phase"] != "seed" for req in requests))
+        self.assertEqual(
+            [16, 16],
+            [m["observed_reuse_length"] for m in result["metrics"]["measurements"]],
+        )
+
     def test_probe_failure_persisted_before_any_case(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "run"

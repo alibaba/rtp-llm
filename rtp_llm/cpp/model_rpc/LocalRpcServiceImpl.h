@@ -95,6 +95,12 @@ public:
         return local_server_->UpdateSchedulerInfo(context, request, response);
     }
 
+    ::grpc::Status InsertKVCache(::grpc::ServerContext*        context,
+                                 const InsertKVCacheRequestPB* request,
+                                 InsertKVCacheResponsePB*      response) override {
+        return local_server_->InsertKVCache(context, request, response);
+    }
+
     ::grpc::Status
     SetLogLevel(::grpc::ServerContext* context, const SetLogLevelRequestPB* request, EmptyPB* response) override {
         return local_server_->SetLogLevel(context, request, response);

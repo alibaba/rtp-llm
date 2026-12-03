@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/engine_base/EngineBase.h"
+#include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include "rtp_llm/models_py/bindings/NoBlockCopy.h"
 #include "autil/EnvUtil.h"
@@ -38,6 +39,14 @@ void EngineBase::initRuntime(const EngineInitParams& params) {
 
 std::shared_ptr<KVCacheManager> EngineBase::getCacheManager() const {
     return resource_context_.cache_manager;
+}
+
+absl::StatusOr<InsertKVCacheResult> EngineBase::insertKVCache(const std::vector<int32_t>& token_ids,
+                                                              const std::string&          auth_token) {
+    if (!resource_context_.cache_manager) {
+        return absl::FailedPreconditionError("KVCacheManager is not available");
+    }
+    return resource_context_.cache_manager->insertKVCache(token_ids, auth_token);
 }
 
 }  // namespace rtp_llm
