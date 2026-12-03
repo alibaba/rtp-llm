@@ -86,6 +86,8 @@ class NaviSchedCacheServerConfig:
     http_port: int = 0
     execution_reserve_bytes: int = 5 * 1024 * 1024 * 1024
     ttl_seconds: int = 86400
+    processing_size: int = 8192
+    queue_size: int = 8192
 
     @classmethod
     def from_env(cls):
@@ -95,6 +97,8 @@ class NaviSchedCacheServerConfig:
             "http_port": ("HTTP_PORT", int, 0),
             "execution_reserve_bytes": ("EXECUTION_RESERVE_BYTES", int, 5 * 1024 * 1024 * 1024),
             "ttl_seconds": ("TTL_SECONDS", int, 86400),
+            "processing_size": ("SERVER_PROCESSING_SIZE", int, 8192),
+            "queue_size": ("SERVER_QUEUE_SIZE", int, 8192),
         }))
 
     @property
@@ -102,6 +106,9 @@ class NaviSchedCacheServerConfig:
         return self.vip_domain or "navi_sched.cache.server"
 
     def validate(self):
+        if any(type(value) is not int or not 0 < value <= (1 << 31) - 1
+               for value in (self.processing_size, self.queue_size)):
+            raise ValueError("server processing and queue sizes must be positive signed 32-bit integers")
         if self.execution_reserve_bytes <= 0 or not (0 < self.ttl_seconds <= 31536000):
             raise ValueError("invalid execution reserve or TTL")
         if not (0 <= self.port < 65536 and 0 <= self.http_port < 65536):
@@ -142,8 +149,9 @@ def runtime_config(config, *, server=False, container_bytes=0):
     return json.dumps({
         "version": 0, "config_path": ".", "gig_smooth_interval_us": 0,
         "engine_config": {"disable_perf": True, "disable_symbol_table": True,
-                          "builtin_task_queue": {"thread_num": 4, "queue_size": 1024,
-                                                 "processing_size": 1024}},
+                          "builtin_task_queue": {"thread_num": 4,
+                                                 "queue_size": config.queue_size if server else 1024,
+                                                 "processing_size": config.processing_size if server else 1024}},
         "biz_config": {biz: {
             "part_count": 1, "part_ids": [0],
             "kernel_list": ["navi_sched.cache.stream_k", "navi_sched.cache.health_k"] if server else [
