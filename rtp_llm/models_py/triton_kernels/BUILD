@@ -108,6 +108,7 @@ py_library(
         ":common",
         ":gated_residual",
         ":sparse_mla",
+        "//rtp_llm/models_py:utils",
     ] + triton_deps(["triton"]),
     visibility = ["//visibility:public"]
 )

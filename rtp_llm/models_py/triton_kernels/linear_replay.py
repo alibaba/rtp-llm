@@ -15,6 +15,7 @@ import triton
 import triton.language as tl
 
 from rtp_llm.models_py.triton_kernels.fla.op import exp, softplus
+from rtp_llm.models_py.utils.device_capability import sm90_pdl_enabled
 
 
 @triton.jit
@@ -87,12 +88,21 @@ def _rebuild_state_tile(
     K: tl.constexpr,
     V: tl.constexpr,
     GD: tl.constexpr,
+    EVICT_STATE: tl.constexpr = False,
 ):
-    state = tl.load(
-        State + source * STATE_STRIDE + state_offset,
-        mask=state_mask & (init != 2),
-        other=0,
-    ).to(tl.float32)
+    if EVICT_STATE:
+        state = tl.load(
+            State + source * STATE_STRIDE + state_offset,
+            mask=state_mask & (init != 2),
+            other=0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+    else:
+        state = tl.load(
+            State + source * STATE_STRIDE + state_offset,
+            mask=state_mask & (init != 2),
+            other=0,
+        ).to(tl.float32)
     for t in range(accepted):
         key = tl.load(
             KLog + ((kg_slot * CAPACITY + t) * H + hk) * K + ik,
@@ -115,7 +125,15 @@ def _rebuild_state_tile(
             )
             state *= exp(gate[None, :])
         state = tl.fma(residual[:, None], key[None, :], state)
-    tl.store(State + destination * STATE_STRIDE + state_offset, state, state_mask)
+    if EVICT_STATE:
+        tl.store(
+            State + destination * STATE_STRIDE + state_offset,
+            state,
+            state_mask,
+            eviction_policy="evict_first",
+        )
+    else:
+        tl.store(State + destination * STATE_STRIDE + state_offset, state, state_mask)
     # Keep the same rounding as a separate load of the committed page.
     return state.to(State.dtype.element_ty).to(tl.float32)
 
@@ -262,6 +280,7 @@ def _replay_conv_kernel(
     BW: tl.constexpr,
     BD: tl.constexpr,
     DIRECT_TAPS: tl.constexpr,
+    PDL: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     active, slot, source, destination, accepted, init = _replay_row(
@@ -276,7 +295,12 @@ def _replay_conv_kernel(
         NBLOCK,
         CAPACITY,
     )
-    d = tl.program_id(1) * BD + tl.arange(0, BD)
+    if PDL:
+        # _serial_verify_kernel independently validates rows and runs
+        # _rebuild_state_tile on disjoint SSM/log buffers before gdc_wait().
+        tl.extra.cuda.gdc_launch_dependents()
+    d_start = tl.program_id(1) * BD
+    d = d_start + tl.arange(0, BD)
     if not active:
         for t in tl.static_range(T):
             tl.store(Output + (row * T + t) * C + d, 0, d < C)
@@ -333,10 +357,10 @@ def _replay_conv_kernel(
             C,
             WIDTH,
         )
-        w0 = tl.load(weight_base, d < C, other=0).to(tl.float32)
-        w1 = tl.load(weight_base + W_STRIDE_T, d < C, other=0).to(tl.float32)
-        w2 = tl.load(weight_base + 2 * W_STRIDE_T, d < C, other=0).to(tl.float32)
-        w3 = tl.load(weight_base + 3 * W_STRIDE_T, d < C, other=0).to(tl.float32)
+        w0 = tl.load(weight_base, d < C, other=0)
+        w1 = tl.load(weight_base + W_STRIDE_T, d < C, other=0)
+        w2 = tl.load(weight_base + 2 * W_STRIDE_T, d < C, other=0)
+        w3 = tl.load(weight_base + 3 * W_STRIDE_T, d < C, other=0)
         tl.debug_barrier()
         tl.store(state_out + d, h0, d < C)
         tl.store(state_out + STATE_STRIDE_T + d, h1, d < C)
@@ -369,25 +393,41 @@ def _replay_conv_kernel(
             history,
             mask=(d[:, None] < C) & (w[None, :] < WIDTH - 1),
         )
+    is_q = (d_start + BD) <= QD
+    is_k = (d_start >= QD) & ((d_start + BD) <= 2 * QD)
+    is_v = d_start >= 2 * QD
     for t in tl.static_range(T):
         token = row * T + t
-        q = tl.load(Q + token * Q_STRIDE + d, mask=d < QD, other=0)
-        k = tl.load(
-            KInput + token * K_STRIDE + d - QD, mask=(d >= QD) & (d < 2 * QD), other=0
-        )
-        v = tl.load(
-            VInput + token * V_STRIDE + d - 2 * QD,
-            mask=(d >= 2 * QD) & (d < C),
-            other=0,
-        )
-        raw = q.to(tl.float32) + k.to(tl.float32) + v.to(tl.float32)
+        if is_q:
+            raw = tl.load(Q + token * Q_STRIDE + d, mask=d < C, other=0).to(tl.float32)
+        elif is_k:
+            raw = tl.load(KInput + token * K_STRIDE + d - QD, mask=d < C, other=0).to(
+                tl.float32
+            )
+        elif is_v:
+            raw = tl.load(
+                VInput + token * V_STRIDE + d - 2 * QD, mask=d < C, other=0
+            ).to(tl.float32)
+        else:
+            q = tl.load(Q + token * Q_STRIDE + d, mask=d < QD, other=0)
+            k = tl.load(
+                KInput + token * K_STRIDE + d - QD,
+                mask=(d >= QD) & (d < 2 * QD),
+                other=0,
+            )
+            v = tl.load(
+                VInput + token * V_STRIDE + d - 2 * QD,
+                mask=(d >= 2 * QD) & (d < C),
+                other=0,
+            )
+            raw = q.to(tl.float32) + k.to(tl.float32) + v.to(tl.float32)
         # Match causal_conv1d_update's tap order and SiLU arithmetic.
         y = tl.full((BD,), 0, tl.float32)
         if DIRECT_TAPS:
-            y += h0.to(State.dtype.element_ty) * w0.to(Weight.dtype.element_ty)
-            y += h1.to(State.dtype.element_ty) * w1.to(Weight.dtype.element_ty)
-            y += h2.to(State.dtype.element_ty) * w2.to(Weight.dtype.element_ty)
-            y += raw.to(State.dtype.element_ty) * w3.to(Weight.dtype.element_ty)
+            y += h0.to(State.dtype.element_ty) * w0
+            y += h1.to(State.dtype.element_ty) * w1
+            y += h2.to(State.dtype.element_ty) * w2
+            y += raw.to(State.dtype.element_ty) * w3
             h0, h1, h2 = h1, h2, raw
         else:
             window = tl.where(w[None, :] == WIDTH - 1, raw[:, None], history)
@@ -422,12 +462,14 @@ def _serial_verify_kernel(
     Source,
     Destination,
     Accept,
+    HistoryCount,
     InitKind,
     HistoryLogBanks,
     GATE_STRIDE: tl.constexpr,
     BETA_STRIDE: tl.constexpr,
     STATE_STRIDE: tl.constexpr,
     NSLOT: tl.constexpr,
+    NBLOCK: tl.constexpr,
     CAPACITY: tl.constexpr,
     T: tl.constexpr,
     H: tl.constexpr,
@@ -440,18 +482,46 @@ def _serial_verify_kernel(
     LOWER_BOUND: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     FUSE_REBUILD: tl.constexpr,
+    HEADS_FIRST: tl.constexpr = True,
+    PDL: tl.constexpr = False,
+    EVICT_STATE: tl.constexpr = False,
 ):
-    row, hv = tl.program_id(0) // HV, tl.program_id(0) % HV
-    tile_v = tl.program_id(1)
-    # Convolution validated this immutable metadata earlier on the same stream.
-    slot = tl.load(Slot + row).to(tl.int64)
+    if HEADS_FIRST:
+        row_head, tile_v = tl.program_id(0), tl.program_id(1)
+    else:
+        tile_v, row_head = tl.program_id(0), tl.program_id(1)
+    row, hv = row_head // HV, row_head % HV
     ik = tl.arange(0, BK)
     iv = tile_v * BV + tl.arange(0, BV)
-    if slot == -1:
-        for t in tl.static_range(T):
-            tl.store(Output + ((row * T + t) * HV + hv) * V + iv, 0, iv < V)
-        return
-    destination = tl.load(Destination + row).to(tl.int64)
+    if FUSE_REBUILD:
+        active, slot, source, destination, accepted, init = _replay_row(
+            Slot,
+            Source,
+            Destination,
+            Accept,
+            HistoryCount,
+            InitKind,
+            row,
+            NSLOT,
+            NBLOCK,
+            CAPACITY,
+        )
+        if not active:
+            if PDL:
+                tl.extra.cuda.gdc_wait()
+            for t in tl.static_range(T):
+                tl.store(Output + ((row * T + t) * HV + hv) * V + iv, 0, iv < V)
+            if PDL:
+                tl.extra.cuda.gdc_launch_dependents()
+            return
+    else:
+        # Convolution validated this immutable metadata earlier on the same stream.
+        slot = tl.load(Slot + row).to(tl.int64)
+        if slot == -1:
+            for t in tl.static_range(T):
+                tl.store(Output + ((row * T + t) * HV + hv) * V + iv, 0, iv < V)
+            return
+        destination = tl.load(Destination + row).to(tl.int64)
     hk = hv // (HV // H)
     c = 2 * H * K + HV * V
     if STATE_V_FIRST:
@@ -463,9 +533,6 @@ def _serial_verify_kernel(
         bank = tl.load(HistoryLogBanks + row).to(tl.int64)
         if (bank < 0) | (bank > 1):
             _replay_trap()
-        source = tl.load(Source + row).to(tl.int64)
-        accepted = tl.load(Accept + row)
-        init = tl.load(InitKind + row)
         history_kg_slot = slot + bank * NSLOT
         output_kg_slot = slot + (1 - bank) * NSLOT
         # ULog is private to this value tile. Shared K/G writes use the other
@@ -494,6 +561,7 @@ def _serial_verify_kernel(
             K,
             V,
             GD,
+            EVICT_STATE,
         )
     else:
         output_kg_slot = slot
@@ -502,9 +570,12 @@ def _serial_verify_kernel(
         ).to(tl.float32)
     alog = tl.load(ALog + hv).to(tl.float32)
     if GD == 1:
+        neg_exp_alog = -tl.exp(alog)
         bias = tl.load(DtBias + hv).to(tl.float32)
     else:
         bias = tl.load(DtBias + hv * K + ik, ik < K, other=0).to(tl.float32)
+    if PDL:
+        tl.extra.cuda.gdc_wait()
     for t in tl.static_range(T):
         token = row * T + t
         q = tl.load(QKV + token * c + hk * K + ik, ik < K, other=0).to(tl.float32)
@@ -520,7 +591,7 @@ def _serial_verify_kernel(
         if GD == 1:
             raw_gate = tl.load(RawGate + token * GATE_STRIDE + hv).to(tl.float32)
             x = raw_gate + bias
-            gate = -tl.exp(alog) * tl.where(x <= 20, tl.log(1 + tl.exp(x)), x)
+            gate = neg_exp_alog * tl.where(x <= 20, tl.log(1 + tl.exp(x)), x)
             state *= exp(gate)
         else:
             raw_gate = tl.load(
@@ -539,6 +610,8 @@ def _serial_verify_kernel(
         state = tl.fma(residual[:, None], k[None, :], state)
         output = tl.sum(state * q[None, :], 1)
         tl.store(Output + (token * HV + hv) * V + iv, output, iv < V)
+        if PDL and t == T - 1:
+            tl.extra.cuda.gdc_launch_dependents()
         tl.store(ULog + ((slot * CAPACITY + t) * HV + hv) * V + iv, residual, iv < V)
         # Grouped value heads share one key log; each address has one writer.
         if (tile_v == 0) & (hv % (HV // H) == 0):
@@ -601,7 +674,7 @@ class LinearReplay:
         device = ssm_pool.device
         kg_slots, capacity, h, k = layer_cache.k.shape
         slots, _, hv, v = layer_cache.u.shape
-        banked_kg = vector_gate and kg_slots == 2 * slots
+        banked_kg = kg_slots == 2 * slots
         if not banked_kg and kg_slots != slots:
             raise ValueError("invalid LINEAR replay K/G bank geometry")
         gate_dim = k if vector_gate else 1
@@ -740,7 +813,7 @@ def _linear_serial_replay(
     steps = tokens // batch
     kg_slots, capacity, h, k = layer_cache.k.shape
     slots, _, hv, v = layer_cache.u.shape
-    banked_kg = vector_gate and kg_slots == 2 * slots
+    banked_kg = kg_slots == 2 * slots
     gate_dim = k if vector_gate else 1
     channels = 2 * h * k + hv * v
     if steps <= 0 or steps > capacity or hv % h:
@@ -796,9 +869,30 @@ def _linear_serial_replay(
         replay_inputs.init_kinds,
     )
     tile_k = triton.next_power_of_2(k)
-    tile_v = 32 if vector_gate else 8
-    grid = (batch * hv, triton.cdiv(v, tile_v))
-    warps = 4 if vector_gate else 1
+    pdl = banked_kg and torch.cuda.is_available() and sm90_pdl_enabled(device)
+    scalar_fused = banked_kg and not vector_gate
+    if vector_gate:
+        tile_v = 32
+        warps = 4
+        heads_first = True
+        evict_state = False
+    elif scalar_fused and batch * hv <= 24 and v % 4 == 0:
+        tile_v = 4
+        warps = 1
+        heads_first = True
+        evict_state = False
+    else:
+        tile_v = 8
+        warps = 1
+        heads_first = (not scalar_fused) or (batch * hv >= 384)
+        evict_state = scalar_fused and (
+            batch * hv * k * v * ssm_pool.element_size() >= 32 * 1024 * 1024
+        )
+    grid = (
+        (batch * hv, triton.cdiv(v, tile_v))
+        if heads_first
+        else (triton.cdiv(v, tile_v), batch * hv)
+    )
     if not banked_kg:
         _rebuild_state_kernel[grid](
             ssm_pool,
@@ -821,7 +915,15 @@ def _linear_serial_replay(
             num_warps=warps,
         )
     convolved = torch.empty((tokens, channels), device=device, dtype=q_projected.dtype)
-    _replay_conv_kernel[(batch, triton.cdiv(channels, 128))](
+    conv_bd = (
+        256
+        if batch >= 8
+        and channels >= 256
+        and channels % 256 == 0
+        and (h * k) % 256 == 0
+        else 128
+    )
+    _replay_conv_kernel[(batch, triton.cdiv(channels, conv_bd))](
         q_projected,
         k_projected,
         v_projected,
@@ -845,11 +947,17 @@ def _linear_serial_replay(
         channels,
         width,
         triton.next_power_of_2(width),
-        128,
-        banked_kg and width == 4,
+        conv_bd,
+        width == 4,
+        pdl,
         num_warps=4,
     )
     output = torch.empty((tokens, hv, v), device=device, dtype=q_projected.dtype)
+    verify_kwargs: dict[str, Any] = {"num_warps": warps}
+    if scalar_fused:
+        verify_kwargs["num_stages"] = 3
+    if pdl:
+        verify_kwargs["launch_pdl"] = True
     _serial_verify_kernel[grid](
         convolved,
         raw_gate,
@@ -865,12 +973,14 @@ def _linear_serial_replay(
         source,
         destination,
         replay_inputs.prev_accept_lengths,
+        replay_inputs.history_valid_lengths,
         replay_inputs.init_kinds,
         replay_inputs.history_log_banks,
         raw_gate.stride(0),
         raw_beta.stride(0),
         ssm_pool.stride(0),
         slots,
+        blocks,
         capacity,
         steps,
         h,
@@ -883,7 +993,10 @@ def _linear_serial_replay(
         lower_bound,
         state_v_first,
         banked_kg,
-        num_warps=warps,
+        heads_first,
+        pdl,
+        evict_state,
+        **verify_kwargs,
     )
     return output
 
