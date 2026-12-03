@@ -118,7 +118,7 @@ class TransientCapacityQueueContractTest {
                         "the spare Decode fits B but may not reorder the Prefill queue");
                 assertEquals(0, d2.routingView().engineCapacityUsed());
                 if (priority < 50) {
-                    fixture.runtime.scheduler().cancelRequest(996_001L, 0L, CancelReason.CLIENT_CANCELLED);
+                    fixture.runtime.scheduler().cancelRequest("996001", 0L, CancelReason.CLIENT_CANCELLED);
                     assertFalse(a.get(2, TimeUnit.SECONDS).isSuccess());
                 } else {
                     fixture.releaseCapacity();
@@ -155,7 +155,7 @@ class TransientCapacityQueueContractTest {
             fixture.runtime.scheduler().cancelRequest("999001", 0L, CancelReason.CLIENT_CANCELLED);
             assertFalse(a.get(2, TimeUnit.SECONDS).isSuccess());
             assertFalse(fixture.submission.awaitCommands(1, 100, TimeUnit.MILLISECONDS));
-            fixture.runtime.scheduler().cancelRequest(999_002L, 0L, CancelReason.CLIENT_CANCELLED);
+            fixture.runtime.scheduler().cancelRequest("999002", 0L, CancelReason.CLIENT_CANCELLED);
             assertFalse(b.get(2, TimeUnit.SECONDS).isSuccess());
             if (middleDecodeFull) {
                 assertFalse(c.isDone());
@@ -214,13 +214,13 @@ class TransientCapacityQueueContractTest {
                 assertFalse(b.get(2, TimeUnit.SECONDS).isSuccess());
                 assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
                 assertEquals(0, fixture.decodeEndpoint.resourceSnapshot().reserved().size());
-                assertNull(d2.reservationHandle(993_102L));
+                assertNull(d2.reservationHandle("993102"));
                 return;
             }
             if (recovery.equals("cancel_waiter")) {
                 fixture.runtime.scheduler().cancelRequest("993102", 0L, CancelReason.CLIENT_CANCELLED);
                 assertFalse(b.get(2, TimeUnit.SECONDS).isSuccess());
-                assertNull(d2.reservationHandle(993_102L));
+                assertNull(d2.reservationHandle("993102"));
             }
             fixture.runtime.applyStatus(fixture.decodeStatus,
                     statusResponse(RoleType.DECODE, 13L, false));
@@ -1062,7 +1062,7 @@ class TransientCapacityQueueContractTest {
             assertTrue(fixture.submission.requestIds().isEmpty());
 
             if (cancelLater) {
-                scheduler.cancelRequest(702L, 0L, CancelReason.CLIENT_CANCELLED);
+                scheduler.cancelRequest("702", 0L, CancelReason.CLIENT_CANCELLED);
                 assertFalse(second.get(2, TimeUnit.SECONDS).isSuccess());
             }
             fixture.runtime.applyStatus(fixture.decodeStatus, statusResponse(RoleType.DECODE, 3L, false));
@@ -1210,7 +1210,7 @@ class TransientCapacityQueueContractTest {
                     assertEquals(List.of(requestId), fixture.submission.requestIds());
                     assertEquals(List.of(spare.getIpPort()), fixture.submission.decodeAddresses());
                     assertEquals(1L, fixture.decodeEndpoint.routingView().dispatchUsage().occupiedRequests());
-                    assertNull(fixture.decodeEndpoint.reservationHandle(requestId),
+                    assertNull(fixture.decodeEndpoint.reservationHandle(String.valueOf(requestId)),
                             "the losing candidate must retain no reservation for A");
                 } finally {
                     competitor.release();
@@ -1257,7 +1257,7 @@ class TransientCapacityQueueContractTest {
                             assertNotNull(permit);
                             permits.add(permit);
                         } else if (firstWorkerState.equals("shadowOnly")) {
-                            var shadow = first.reserve(pin, 7000L + i, 128L, 136L, 50);
+                            var shadow = first.reserve(pin, String.valueOf(7000L + i), 128L, 136L, 50);
                             assertNotNull(shadow);
                             shadows.add(shadow);
                         }
@@ -1279,7 +1279,7 @@ class TransientCapacityQueueContractTest {
     private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
             DecodeEndpoint endpoint, WorkerEndpoint.GenerationPin pin, long requestId,
             DecodeEndpoint.AdmissionCapacity capacity) {
-        var reservation = endpoint.reserve(pin, requestId, 128L, 136L, 50);
+        var reservation = endpoint.reserve(pin, String.valueOf(requestId), 128L, 136L, 50);
         assertNotNull(reservation);
         return endpoint.acquireDispatchPermit(reservation, capacity).permit();
     }

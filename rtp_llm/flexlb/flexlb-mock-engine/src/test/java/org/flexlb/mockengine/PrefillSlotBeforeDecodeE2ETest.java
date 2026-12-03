@@ -67,14 +67,14 @@ class PrefillSlotBeforeDecodeE2ETest {
             var pending = h.scheduler.submit(request(h, waiting));
             AutoTpmE2EHarness.await(() -> p0.queuedRequestCount() == 1, 3000,
                     "the second request waits at its preferred Prefill");
-            var reservationWhileWaiting = decode.reservationHandle(waiting);
+            var reservationWhileWaiting = decode.reservationHandle(String.valueOf(waiting));
             assertFalse(pending.isDone());
             assertEquals(1, decode.routingView().dispatchUsage().occupiedRequests());
 
             Response otherRoute = h.scheduler.submit(request(h, independent)).get(3, TimeUnit.SECONDS);
             deliver(h, otherRoute, independent, 1);
             assertFalse(pending.isDone(), "an idle, colder P1 must not steal the P0 waiter");
-            h.scheduler.cancelRequest(waiting, 0L, CancelReason.CLIENT_CANCELLED);
+            h.scheduler.cancelRequest(String.valueOf(waiting), 0L, CancelReason.CLIENT_CANCELLED);
             assertEquals(8504, pending.get(3, TimeUnit.SECONDS).getCode());
             deliver(h, occupyingRoute, occupant, 0);
             AutoTpmE2EHarness.await(() -> decode.getInflightCount() == 0

@@ -100,7 +100,7 @@ class QueuedPrefillMigrationTest {
         registry.closePublisher();
     }
 
-    private ServerStatus status(PrefillEndpoint endpoint, long id, long hits) {
+    private ServerStatus status(PrefillEndpoint endpoint, String id, long hits) {
         var result = new ServerStatus();
         result.setRequestId(id);
         result.setSuccess(true);
@@ -122,7 +122,7 @@ class QueuedPrefillMigrationTest {
         var context = RequestLifecycleTestSupport.context(config, id);
         var future = registry.register(context);
         context.setFuture(future);
-        var from = status(source, id, 8L);
+        var from = status(source, String.valueOf(id), 8L);
         var vit = new ServerStatus();
         vit.setRole(RoleType.VIT);
         vit.setWorkerGeneration(22L);
@@ -133,7 +133,7 @@ class QueuedPrefillMigrationTest {
         var plan = source.planTokenWork(8L);
         var item = new ScheduledRequest(context, future, response, from, null, source, null, null,
                 System.currentTimeMillis(), decode, plan);
-        try (plan; var claim = registry.claimAdmissionHandle(id, future); var pin = source.tryPinGeneration()) {
+        try (plan; var claim = registry.claimAdmissionHandle(String.valueOf(id), future); var pin = source.tryPinGeneration()) {
             assertNotNull(claim);
             assertTrue(registry.commitItemForPublication(item, () -> source.offerPinned(pin, item)));
         }
@@ -151,7 +151,7 @@ class QueuedPrefillMigrationTest {
         assertEquals(List.of(new PrefillQueueFlow.Entry(PrefillQueueFlow.Event.ENQUEUE, 1, 8)),
                 source.queueMetricsSnapshot().flow().entries());
         assertTrue(registry.tryMigrateQueued(old, 3, () -> select(target, old)));
-        var next = registry.requestSlot(101).scheduledItem();
+        var next = registry.requestSlot("101").scheduledItem();
         assertEquals(List.of(), source.captureQueueSnapshot().items());
         assertEquals(List.of(next), target.captureQueueSnapshot().items());
         assertSame(target, next.prefillEp());
@@ -174,7 +174,7 @@ class QueuedPrefillMigrationTest {
         assertEquals(target.getIp(), roles.getLast().getServerIp());
         assertEquals(source.getIp(), old.execution().routeResponse().getServerStatus().getLast().getServerIp());
         assertFalse(registry.tryMigrateQueued(next, 3, () -> fail("successful moves are final")));
-        assertNull(registry.requestSlot(101).tryBeginCacheReplan(next), "a Decode wake must not bounce it back");
+        assertNull(registry.requestSlot("101").tryBeginCacheReplan(next), "a Decode wake must not bounce it back");
         assertFalse(RequestLifecycleTestSupport.prepareMember(registry, old));
         assertTrue(RequestLifecycleTestSupport.prepareMember(registry, next));
     }
@@ -198,14 +198,14 @@ class QueuedPrefillMigrationTest {
     void duplicateOnTargetRestoresExactSourceAndLimitsRetries() {
         var item = queued(103);
         var foreign = new ScheduledRequest(item.ctx(), item.future(), item.execution().routeResponse(),
-                status(target, 103, 0L), null, target, null, null, item.enqueuedAtMs(), item.decodeBinding());
+                status(target, "103", 0L), null, target, null, null, item.enqueuedAtMs(), item.decodeBinding());
         try (var pin = target.tryPinGeneration()) { assertTrue(target.offerPinned(pin, foreign)); }
         source.queueMetricsSnapshot();
         target.queueMetricsSnapshot();
         assertFalse(registry.tryMigrateQueued(item, 1, () -> select(target, item)));
         assertEquals(List.of(item), source.captureQueueSnapshot().items());
         assertEquals(List.of(foreign), target.captureQueueSnapshot().items());
-        assertSame(item, registry.requestSlot(103).scheduledItem());
+        assertSame(item, registry.requestSlot("103").scheduledItem());
         assertEquals(8L, source.tokenWorkloadSnapshot().pendingTokens());
         assertEquals(0L, target.tokenWorkloadSnapshot().plannedTokens());
         assertEquals(List.of(
@@ -283,7 +283,7 @@ class QueuedPrefillMigrationTest {
     @Test
     void sourceClaimStillWinsSchedulingDeadlineWhileMigrationHandleIsOpen() throws Exception {
         var item = queued(112, false);
-        var fired = fireSchedulingDeadlineAfterDeliveryClaim(registry.requestSlot(112));
+        var fired = fireSchedulingDeadlineAfterDeliveryClaim(registry.requestSlot("112"));
         try (var executor = Executors.newFixedThreadPool(2);
                 var transaction = prepare(source, source.captureQueueSnapshot().items())) {
             var preceding = transaction.commitUnderLock();
@@ -306,7 +306,7 @@ class QueuedPrefillMigrationTest {
     @Test
     void targetClaimStillWinsSchedulingDeadlineBeforeMigrationFinishes() throws Exception {
         var item = queued(113, false);
-        var fired = fireSchedulingDeadlineAfterDeliveryClaim(registry.requestSlot(113));
+        var fired = fireSchedulingDeadlineAfterDeliveryClaim(registry.requestSlot("113"));
         // Source capacity is announced after target publication, inside the migration handle.
         PlacementAvailability.Listener deliverFromTarget = event -> {
             if (!source.ipPort().equals(event.key().endpoint())) { return; }
@@ -332,7 +332,7 @@ class QueuedPrefillMigrationTest {
         var queue = mock(GlobalQueueCoordinator.class);
         registry.attachGlobalQueue(queue);
         var foreign = new ScheduledRequest(item.ctx(), item.future(), item.execution().routeResponse(),
-                status(target, 114, 0L), null, target, null, null, item.enqueuedAtMs(), item.decodeBinding());
+                status(target, "114", 0L), null, target, null, null, item.enqueuedAtMs(), item.decodeBinding());
         try (var pin = target.tryPinGeneration()) { assertTrue(target.offerPinned(pin, foreign)); }
         try (var executor = Executors.newSingleThreadExecutor()) {
             var lock = sourceQueueLock();
@@ -348,7 +348,7 @@ class QueuedPrefillMigrationTest {
             }
             assertFalse(migration.get(3, TimeUnit.SECONDS));
         }
-        assertSame(item, registry.requestSlot(114).scheduledItem());
+        assertSame(item, registry.requestSlot("114").scheduledItem());
         queued(115);
         verify(queue).preemptForDispatch(item);
         assertTrue(target.removeQueued(foreign, "test cleanup"));
@@ -404,7 +404,7 @@ class QueuedPrefillMigrationTest {
         var queue = mock(GlobalQueueCoordinator.class);
         registry.attachGlobalQueue(queue);
         when(queue.requeue(item)).thenAnswer(call -> {
-            try (var handle = registry.claimAdmissionHandle(106, item.future())) {
+            try (var handle = registry.claimAdmissionHandle("106", item.future())) {
                 assertNotNull(handle, "normal placement can resume immediately");
             }
             return true;
@@ -419,7 +419,7 @@ class QueuedPrefillMigrationTest {
         assertFalse(registry.tryMigrateQueued(item, 3, () -> selectedForPublicationRace(receiver, item)));
         verify(queue).requeue(item);
         assertFalse(item.future().isDone());
-        assertNull(registry.requestSlot(106).scheduledItem());
+        assertNull(registry.requestSlot("106").scheduledItem());
         assertTrue(source.removeQueued(intervening, "test cleanup"));
     }
 
@@ -428,7 +428,7 @@ class QueuedPrefillMigrationTest {
         var item = queued(107);
         var receiver = mock(PrefillEndpoint.class);
         when(receiver.offerPinned(any(), any(), eq(PrefillQueueFlow.Event.MIGRATION_IN))).thenAnswer(call -> {
-            registry.cancelRequest(107, 0L, CancelReason.CLIENT_CANCELLED);
+            registry.cancelRequest("107", 0L, CancelReason.CLIENT_CANCELLED);
             return false;
         });
         assertFalse(registry.tryMigrateQueued(item, 2, () -> selectedForPublicationRace(receiver, item)));
@@ -452,12 +452,12 @@ class QueuedPrefillMigrationTest {
     @Test
     void pendingDecodePreemptionAndCancelledRequestSkipTargetSelection() {
         var item = queued(105);
-        var wait = registry.requestSlot(105).beginDispatchPreemption(item);
+        var wait = registry.requestSlot("105").beginDispatchPreemption(item);
         assertNotNull(wait);
         assertFalse(registry.tryMigrateQueued(item, 2, () -> fail("pending preemption")));
         item.finishDecodePreemption(wait);
         assertTrue(registry.canMigrateQueued(item, 2));
-        registry.cancelRequest(105, 0L, CancelReason.CLIENT_CANCELLED);
+        registry.cancelRequest("105", 0L, CancelReason.CLIENT_CANCELLED);
         assertFalse(registry.tryMigrateQueued(item, 2, () -> fail("cancelled request")));
     }
 }

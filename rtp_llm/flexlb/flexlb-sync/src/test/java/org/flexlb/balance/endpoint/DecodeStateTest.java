@@ -33,11 +33,11 @@ class DecodeStateTest {
     void staleDirectPlacementDoesNotRegisterEvenWhenCapacityIsAvailable() {
         DecodeState state = new DecodeState(status());
         long version = state.placementVersion();
-        var first = state.reserve(1, 100, 200, 50, true, null, version);
+        var first = state.reserve("1", 100, 200, 50, true, null, version);
         org.junit.jupiter.api.Assertions.assertNotNull(first);
-        org.junit.jupiter.api.Assertions.assertNull(state.reserve(2, 100, 200, 50, true, null, version));
+        org.junit.jupiter.api.Assertions.assertNull(state.reserve("2", 100, 200, 50, true, null, version));
         assertEquals(1, state.routingView().totalLoad());
-        org.junit.jupiter.api.Assertions.assertNotNull(state.reserve(2, 100, 200, 50, true, null, state.placementVersion()));
+        org.junit.jupiter.api.Assertions.assertNotNull(state.reserve("2", 100, 200, 50, true, null, state.placementVersion()));
     }
 
     @Test

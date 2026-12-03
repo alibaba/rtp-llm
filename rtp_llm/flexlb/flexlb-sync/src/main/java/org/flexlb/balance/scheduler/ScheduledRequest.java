@@ -273,7 +273,7 @@ public final class ScheduledRequest implements Prioritized {
             String decodeGroup) {
         public DecodeBinding(ServerStatus status, DecodeEndpoint endpoint,
                              DecodeEndpoint.ReservationHandle reservation,
-                             long requestId, int priority, long hardKvTokens, long expectedKvTokens,
+                             String requestId, int priority, long hardKvTokens, long expectedKvTokens,
                              DecodeEndpoint.AdmissionCapacity capacity, DecodeMode mode,
                              DecodeCostFormula costFormula) {
             this(status, endpoint, reservation, requestId, priority, hardKvTokens,

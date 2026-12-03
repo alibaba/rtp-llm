@@ -263,17 +263,17 @@ class DecodeEndpointAdmissionTest {
         var prepared = endpoint.acquireDispatchPermit(reservations.get(1L), capacity);
         assertEquals(DecodeEndpoint.EngineDispatchPermitAcquireStatus.ACQUIRED, prepared.status());
         var next = reserveQueued(2L, 100L, 110L, 50);
-        assertTrue(endpoint.shouldRetryDispatch(2L, capacity),
+        assertTrue(endpoint.shouldRetryDispatch("2", capacity),
                 "queued, engine-facing, KV-allocated, and pending permit records are not running streams");
         assertEquals(TRANSFERRED, prepared.permit().dispatch());
         task.setPhase(TaskPhase.RUNNING);
         updateStatus(Map.of("100", task), Map.of(), 10_000L);
-        assertFalse(endpoint.shouldRetryDispatch(2L, capacity));
+        assertFalse(endpoint.shouldRetryDispatch("2", capacity));
         assertEquals(DecodeEndpoint.EngineDispatchPermitAcquireStatus.CAPACITY_FULL,
                 endpoint.acquireDispatchPermit(next, capacity).status());
 
         updateStatus(Map.of(), Map.of("100", task), 10_000L);
-        assertTrue(endpoint.shouldRetryDispatch(2L, capacity));
+        assertTrue(endpoint.shouldRetryDispatch("2", capacity));
         var retry = endpoint.acquireDispatchPermit(next, capacity);
         assertEquals(DecodeEndpoint.EngineDispatchPermitAcquireStatus.ACQUIRED, retry.status());
         assertTrue(retry.permit().release());

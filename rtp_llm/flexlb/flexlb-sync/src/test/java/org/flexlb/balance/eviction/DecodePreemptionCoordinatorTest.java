@@ -117,10 +117,10 @@ class DecodePreemptionCoordinatorTest {
     @ValueSource(longs = {0L, 102L})
     void dispatchRetriesWhenVictimFinishesOrRequestIdIsReusedBeforeCancel(long replacementToken) {
         Fixture fixture = fixture();
-        when(fixture.requests().findCancelTarget(11L, 101L)).thenReturn(Optional.empty());
+        when(fixture.requests().findCancelTarget("11", 101L)).thenReturn(Optional.empty());
         if (replacementToken != 0L) {
-            when(fixture.endpoint().reservationHandle(11L)).thenReturn(
-                    new DecodeEndpoint.ReservationHandle(9L, 11L, replacementToken));
+            when(fixture.endpoint().reservationHandle("11")).thenReturn(
+                    new DecodeEndpoint.ReservationHandle(9L, "11", replacementToken));
         }
         EngineCancelChannel channel = mock(EngineCancelChannel.class);
         var result = new DecodePreemptionCoordinator(channel, fixture.requests())
@@ -128,20 +128,20 @@ class DecodePreemptionCoordinatorTest {
 
         assertFalse(result.committed());
         assertFalse(result.controlFailure());
-        verify(channel, never()).cancel(any(), anyLong(), anyLong());
-        verify(fixture.requests(), never()).tryClaim(anyLong(), anyLong(), anyLong(), any());
+        verify(channel, never()).cancel(any(), org.mockito.ArgumentMatchers.anyString(), anyLong());
+        verify(fixture.requests(), never()).tryClaim(org.mockito.ArgumentMatchers.anyString(), anyLong(), anyLong(), any());
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void missingControlTargetFailsDispatchWhenTheExactVictimStillExists(boolean engineConfirmed) {
         Fixture fixture = fixture();
-        var reservation = new DecodeEndpoint.ReservationHandle(9L, 11L, 101L);
-        when(fixture.requests().findCancelTarget(11L, 101L)).thenReturn(Optional.empty());
+        var reservation = new DecodeEndpoint.ReservationHandle(9L, "11", 101L);
+        when(fixture.requests().findCancelTarget("11", 101L)).thenReturn(Optional.empty());
         if (engineConfirmed) {
             when(fixture.endpoint().isAcceptedByEngine(reservation)).thenReturn(true);
         } else {
-            when(fixture.endpoint().reservationHandle(11L)).thenReturn(reservation);
+            when(fixture.endpoint().reservationHandle("11")).thenReturn(reservation);
         }
         EngineCancelChannel channel = mock(EngineCancelChannel.class);
         var result = new DecodePreemptionCoordinator(channel, fixture.requests())
@@ -149,15 +149,15 @@ class DecodePreemptionCoordinatorTest {
 
         assertTrue(result.controlFailure());
         assertEquals("cancel_owner_missing:11", result.detail());
-        verify(channel, never()).cancel(any(), anyLong(), anyLong());
+        verify(channel, never()).cancel(any(), org.mockito.ArgumentMatchers.anyString(), anyLong());
     }
 
     @Test
     void dispatchReleasesVictimClaimAndRetriesIfGenerationRetiresBeforeCancel() {
         Fixture fixture = fixture();
         PreemptionRegistration victimClaim = claim(11L, new CompletableFuture<>());
-        when(fixture.requests().tryClaim(anyLong(), anyLong(), anyLong(), any())).thenReturn(Optional.of(victimClaim));
-        when(fixture.endpoint().beginPreemption(anyLong(), anyList(), anyLong(), anyLong(), anyLong(),
+        when(fixture.requests().tryClaim(org.mockito.ArgumentMatchers.anyString(), anyLong(), anyLong(), any())).thenReturn(Optional.of(victimClaim));
+        when(fixture.endpoint().beginPreemption(anyLong(), anyList(), org.mockito.ArgumentMatchers.anyString(), anyLong(), anyLong(),
                 anyInt(), any())).thenReturn(DecodeEndpoint.PreemptionBeginResult.ENDPOINT_RETIRED);
         EngineCancelChannel channel = mock(EngineCancelChannel.class);
         var result = new DecodePreemptionCoordinator(channel, fixture.requests())
@@ -166,12 +166,12 @@ class DecodePreemptionCoordinatorTest {
         assertFalse(result.committed());
         assertFalse(result.controlFailure());
         verify(victimClaim).release();
-        verify(channel, never()).cancel(any(), anyLong(), anyLong());
+        verify(channel, never()).cancel(any(), org.mockito.ArgumentMatchers.anyString(), anyLong());
     }
 
     private static DecodePreemptionCoordinator.PreemptionCommand singleVictim(Fixture fixture) {
         return new DecodePreemptionCoordinator.PreemptionCommand(
-                fixture.endpoint(), 20L, 64L, 64L, 70, new DecodeEndpoint.AdmissionCapacity(1L, 100L),
+                fixture.endpoint(), "20", 64L, 64L, 70, new DecodeEndpoint.AdmissionCapacity(1L, 100L),
                 List.of(victim(11L, 101L)), 1_000L, 1_000L, () -> true, "test");
     }
 

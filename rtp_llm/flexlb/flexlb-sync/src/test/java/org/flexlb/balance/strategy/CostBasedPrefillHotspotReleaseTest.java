@@ -298,7 +298,7 @@ class CostBasedPrefillHotspotReleaseTest {
         }
         for (int id = 2; id <= 4; id++) {
             var next = tokenContext(config);
-            next.getRequest().setRequestId(id);
+            next.getRequest().setRequestId(String.valueOf(id));
             try (var selected = strategy.select(next, RoleType.PREFILL, "g").value()) {
                 assertEquals(id == 4 ? "other" : "leader", selected.serverStatus().getServerIp());
             }
@@ -675,7 +675,7 @@ class CostBasedPrefillHotspotReleaseTest {
 
     private static BalanceContext tokenContext(FlexlbConfig config) {
         Request request = new Request();
-        request.setRequestId(1L);
+        request.setRequestId("1");
         request.setSeqLen(1_000L);
         request.setPriority(50);
         request.setCacheKeyBlockSize(100L);

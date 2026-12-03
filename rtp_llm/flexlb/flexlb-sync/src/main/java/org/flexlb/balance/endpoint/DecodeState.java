@@ -550,7 +550,7 @@ final class DecodeState {
     }
 
     /** Create the first local owner and charge its dispatch permit under the same capacity check. */
-    DispatchLease reserveForDispatch(long requestId, long hardKv, long expectedKv, int priority,
+    DispatchLease reserveForDispatch(String requestId, long hardKv, long expectedKv, int priority,
                                      AdmissionCapacity capacity, long expectedVersion) {
         admissionLock.lock();
         try {
@@ -750,8 +750,8 @@ final class DecodeState {
         return Math.max(reportedRunningTasks, fields.runningQueryLen());
     }
 
-    private static boolean reportsRunning(WorkerStatus.EngineObservation fields, long requestId) {
-        var task = fields.runningTaskList().get(Long.toString(requestId));
+    private static boolean reportsRunning(WorkerStatus.EngineObservation fields, String requestId) {
+        var task = fields.runningTaskList().get(requestId);
         return task != null && task.phase() == TaskPhase.RUNNING;
     }
 

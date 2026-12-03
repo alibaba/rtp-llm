@@ -156,7 +156,7 @@ class GlobalQueueProgressTest {
                     // Runs on the decision thread: inFlight only changes
                     // there, so this observes the batch/claim interleaving
                     // without racing planner-thread selections.
-                    if (f.inFlightRequestIds().contains(5L)) {
+                    if (f.inFlightRequestIds().contains("5")) {
                         claimedDuringBatch.incrementAndGet();
                     }
                 }
@@ -693,7 +693,7 @@ class GlobalQueueProgressTest {
             }
         }
 
-        private List<Long> inFlightRequestIds() {
+        private List<String> inFlightRequestIds() {
             // Called from the decision thread, which is the only writer of
             // inFlight, so no lock is needed to read a consistent view.
             Object queue = ReflectionTestUtils.getField(scheduler, "globalQueue");

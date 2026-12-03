@@ -325,7 +325,7 @@ class PreemptionPhasesE2ETest {
             var high = h.scheduler.submit(h.context(322L, 70));
             AutoTpmE2EHarness.await(() -> prefill.queuedRequestCount() == 1, 3_000, "high priority waiting on Prefill");
             assertEquals(0, engine.getCancelledCount());
-            assertFalse(decode.resourceSnapshot().reserved().containsKey(322L));
+            assertFalse(decode.resourceSnapshot().reserved().containsKey("322"));
 
             // Publish the successful P handoff and its terminal P status. D keeps
             // generating until the ready P head explicitly reclaims its capacity.
@@ -336,12 +336,12 @@ class PreemptionPhasesE2ETest {
             }, 3_000, "Prefill becomes available");
             AutoTpmE2EHarness.await(() -> engine.getCancelledCount() == 1, 3_000, "one real Decode victim canceled");
             if (cancelHigh) {
-                h.scheduler.cancelRequest(322L, 0L, CancelReason.CLIENT_CANCELLED);
+                h.scheduler.cancelRequest("322", 0L, CancelReason.CLIENT_CANCELLED);
                 assertEquals(8504, high.get(3, TimeUnit.SECONDS).getCode());
             }
             h.startAutoPump(5L);
             AutoTpmE2EHarness.await(() -> !decode.resourceSnapshot().confirmed().stream()
-                    .anyMatch(request -> request.requestId() == 321L), 3_000, "victim terminal reconciled");
+                    .anyMatch(request -> "321".equals(request.requestId())), 3_000, "victim terminal reconciled");
             if (cancelHigh) {
                 AutoTpmE2EHarness.await(() -> decode.getInflightCount() == 0, 3_000, "orphan-free cancellation");
                 assertFalse(h.engineArrivalOrder.contains(322L));

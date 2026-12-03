@@ -52,7 +52,7 @@ class PrefillCostEstimateTest {
         publish("10.0.0.1", "a");
         publish("10.0.0.2", "b");
         Request request = new Request();
-        request.setRequestId(2L);
+        request.setRequestId("2");
         request.setSeqLen(100_000L);
         request.setPriority(50);
         request.setCacheKeyBlockSize(100);

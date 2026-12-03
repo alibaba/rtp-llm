@@ -59,7 +59,7 @@ class QueuedPrefixReuseE2ETest {
                     1500, "follower placed before producer dispatch");
             assertTrue(h.engineArrivalOrder.isEmpty());
             if (cancelProducer) {
-                h.scheduler.cancelRequest(101L, 0L, CancelReason.CLIENT_CANCELLED);
+                h.scheduler.cancelRequest("101", 0L, CancelReason.CLIENT_CANCELLED);
             }
             assertEquals(!cancelProducer, first.get(10, TimeUnit.SECONDS).isSuccess());
             assertEquals(h.prefillEngines.get(peer).getGrpcPort(), port(follower.get(10, TimeUnit.SECONDS), RoleType.PREFILL));
@@ -171,7 +171,7 @@ class QueuedPrefixReuseE2ETest {
             blockDecodeUntilWaitObserved(h, 0);
 
             if (cancel) {
-                h.scheduler.cancelRequest(301L, 0L, CancelReason.CLIENT_CANCELLED);
+                h.scheduler.cancelRequest("301", 0L, CancelReason.CLIENT_CANCELLED);
             }
             assertFalse(pending.get(5, TimeUnit.SECONDS).isSuccess());
             h.decodeEngines.get(0).setFaultConfig(normal);

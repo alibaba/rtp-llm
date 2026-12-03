@@ -102,7 +102,7 @@ class WorkerBatcherQueueTest {
         assertTrue(runtime.offer(urgent));
         assertEquals(List.of(urgent, hot, tie, older), runtime.captureQueueSnapshot().items());
         var projection = runtime.captureRouteProjectionInputs().queue();
-        assertEquals(List.of(4L, 2L, 3L, 1L), projection.activeItems().stream()
+        assertEquals(List.of("4", "2", "3", "1"), projection.activeItems().stream()
                 .sorted(projection.ordering()).map(item -> item.requestId()).toList());
     }
 

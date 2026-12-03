@@ -68,7 +68,7 @@ class EvictionPlannerDecodeContractTest {
     }
 
     private static DecodeRequestView running(long id, int priority, long kvTokens) {
-        return new DecodeRequestView(id, priority, kvTokens, kvTokens, DecodeTaskPhase.RUNNING,
+        return new DecodeRequestView(String.valueOf(id), priority, kvTokens, kvTokens, DecodeTaskPhase.RUNNING,
                 true, 0L, false, false);
     }
 
@@ -140,7 +140,7 @@ class EvictionPlannerDecodeContractTest {
 
         @Test
         void previouslyRunningOwnerCannotFreeTheSlotOfAnUnattributedStream() {
-            var retained = new DecodeRequestView(2L, 10, 128L, 128L, DecodeTaskPhase.RUNNING,
+            var retained = new DecodeRequestView("2", 10, 128L, 128L, DecodeTaskPhase.RUNNING,
                     true, 0L, false, false, false);
             Map<String, String> failures = new HashMap<>();
             assertNull(plan(70, 0L, endpoint(1000L, 1000L, 2, -1L, 1, 1L, List.of(retained)), failures));

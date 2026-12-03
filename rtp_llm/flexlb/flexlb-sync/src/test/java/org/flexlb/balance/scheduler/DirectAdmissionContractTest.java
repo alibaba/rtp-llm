@@ -74,7 +74,7 @@ class DirectAdmissionContractTest {
             doAnswer(call -> {
                 sameVersion.await(2L, TimeUnit.SECONDS);
                 return call.callRealMethod();
-            }).when(fixture.decode).reserve(any(), anyLong(),
+            }).when(fixture.decode).reserve(any(), org.mockito.ArgumentMatchers.anyString(),
                     anyLong(), anyLong(),
                     anyInt(), any(), eq(initialVersion));
             var readyToPublish = new CyclicBarrier(2);

@@ -134,7 +134,7 @@ class PrefillRequestCapacityTest {
     @Test
     void detailOnlyWorkerStatusAccountsForWaitingAndRunningWithoutTerminalOrOverlayEntries() {
         var inferred = new PrefillState(lock,
-                PrefillActiveIndex.ordered(16, Comparator.comparingLong(ScheduledRequest::requestId)),
+                PrefillActiveIndex.ordered(16, Comparator.comparing(ScheduledRequest::requestId, org.flexlb.dao.loadbalance.RequestIdOrder.INSTANCE)),
                 System::currentTimeMillis, () -> { }, 3, true);
         var pending = observed(1, TaskPhase.PENDING, PriorityPreemptionProgress.NONE);
         var received = waiting(2L, 0L);
@@ -303,15 +303,15 @@ class PrefillRequestCapacityTest {
 
     @Test
     void queuedComputeUsesHeartbeatDetailAndRejectsUnmeasuredWaiting() {
-        var waiting = new WorkerStatus.TaskObservation(7, 30L, 0L, 100L, 0L, 0L, 0L, 0L, 0L, "", 0L,
+        var waiting = new WorkerStatus.TaskObservation("7", 30L, 0L, 100L, 0L, 0L, 0L, 0L, 0L, "", 0L,
                 TaskPhase.RECEIVED, 0L, PriorityPreemptionProgress.NONE);
-        var overlay = new WorkerStatus.TaskObservation(8, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, "", 0L,
+        var overlay = new WorkerStatus.TaskObservation("8", 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, "", 0L,
                 TaskPhase.PENDING, 0L, PriorityPreemptionProgress.CANCELING);
         heartbeat(Map.of("waiting", waiting, "same request", waiting, "overlay", overlay), 0L);
         assertEquals(70L, state.queuedComputeTokens().orElseThrow(), "detail-only worker and control overlay");
         heartbeat(Map.of("waiting", waiting), 2L);
         assertTrue(state.queuedComputeTokens().isEmpty(), "one waiting request has no detail");
-        var noLength = new WorkerStatus.TaskObservation(9, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, "", 0L,
+        var noLength = new WorkerStatus.TaskObservation("9", 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, "", 0L,
                 TaskPhase.RECEIVED, 0L, PriorityPreemptionProgress.NONE);
         heartbeat(Map.of("missing input", noLength), 1L);
         assertTrue(state.queuedComputeTokens().isEmpty());
@@ -478,7 +478,7 @@ class PrefillRequestCapacityTest {
     }
 
     private static WorkerStatus.TaskObservation waiting(long id, long prefix) {
-        return new WorkerStatus.TaskObservation(id, prefix, 0L, 100L, 0L, 0L, 0L, 0L, 0L, "", 0L,
+        return new WorkerStatus.TaskObservation(String.valueOf(id), prefix, 0L, 100L, 0L, 0L, 0L, 0L, 0L, "", 0L,
                 TaskPhase.RECEIVED, 0L, PriorityPreemptionProgress.NONE);
     }
 

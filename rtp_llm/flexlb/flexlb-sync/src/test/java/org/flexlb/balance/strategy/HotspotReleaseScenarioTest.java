@@ -200,7 +200,7 @@ class HotspotReleaseScenarioTest {
 
     private BalanceContext context(long id) {
         Request request = new Request();
-        request.setRequestId(id);
+        request.setRequestId(String.valueOf(id));
         request.setSeqLen(1_000L);
         request.setPriority(50);
         request.setCacheKeyBlockSize(100L);

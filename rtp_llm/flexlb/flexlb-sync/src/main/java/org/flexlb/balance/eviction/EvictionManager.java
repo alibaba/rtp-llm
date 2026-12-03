@@ -143,7 +143,7 @@ public class EvictionManager {
             }
             if (error == null && result != null && !result.controlFailure()) { return null; }
             reportCancelTimeout(ctx, proposal.endpointId());
-            return admissionError(StrategyErrorType.RESOURCE_EXHAUSTED, AdmissionRejectReason.RESOURCE_EXHAUSTED,
+            return resourceExhausted(RoleType.DECODE,
                     result != null ? result.detail() : "Decode eviction control failed before dispatch");
         });
     }

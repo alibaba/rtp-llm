@@ -73,7 +73,7 @@ class MultipleWorkersTest extends FlexLBMockTestBase {
         when(router.select(any(BalanceContext.class), any())).thenAnswer(inv -> {
             BalanceContext ctx = inv.getArgument(0);
             // Alternate by request so a version-conflict retry retains its fixture worker.
-            boolean useB = ctx.getRequestId() % 2 == 0;
+            boolean useB = Long.parseLong(ctx.getRequestId()) % 2 == 0;
             return admittedRoute(
                     ctx, buildRouteResponse(Long.parseLong(ctx.getRequestId()), useB));
         });

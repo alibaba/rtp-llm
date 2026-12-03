@@ -59,7 +59,7 @@ public class DecodeEndpoint extends WorkerEndpoint {
         return reserve(pin, requestId, hardKv, expectedKv, priority, capacity, AdmissionVersion.ANY);
     }
 
-    public ReservationHandle reserve(GenerationPin pin, long requestId, long hardKv, long expectedKv,
+    public ReservationHandle reserve(GenerationPin pin, String requestId, long hardKv, long expectedKv,
                                      int priority, AdmissionCapacity capacity, long expectedVersion) {
         requirePinnedGeneration(pin);
         return state.reserve(requestId, hardKv, expectedKv, priority, true, capacity, expectedVersion);
@@ -135,7 +135,7 @@ public class DecodeEndpoint extends WorkerEndpoint {
         return changed;
     }
 
-    public EngineDispatchPermit reserveForDispatch(GenerationPin pin, long requestId, long hardKv,
+    public EngineDispatchPermit reserveForDispatch(GenerationPin pin, String requestId, long hardKv,
                                                    long expectedKv, int priority, AdmissionCapacity capacity, long expectedVersion) {
         requirePinnedGeneration(pin);
         if (!hasAvailableSchedulingStatus()) { return null; }
@@ -560,7 +560,7 @@ public class DecodeEndpoint extends WorkerEndpoint {
                                     boolean queued,
                                     boolean claimedForPreemption,
                                     boolean reportedRunning) {
-        public DecodeRequestView(long requestId, int priority, long kvTokens, long expectedKvTokens,
+        public DecodeRequestView(String requestId, int priority, long kvTokens, long expectedKvTokens,
                                  DecodeTaskPhase phase, boolean priorityKnown, long reservationToken,
                                  boolean queued, boolean claimedForPreemption) {
             this(requestId, priority, kvTokens, expectedKvTokens, phase, priorityKnown, reservationToken,

@@ -671,7 +671,7 @@ public final class PrefillState {
     /** Uncached compute tokens currently waiting in this endpoint's Master queue (activeIndex). */
     private long activeQueuedComputeTokens;
     /** Current RUNNING forward batch identity and first-observed timestamp across local + foreign tasks. */
-    private Set<Long> currentRunningIds = Set.of();
+    private Set<String> currentRunningIds = Set.of();
     private long runningBatchFirstSeenMs;
     private PrefillBatchFeatures currentRunningFeatures;
     private long runningBatchStartPendingComputeTokens;
@@ -1959,7 +1959,7 @@ public final class PrefillState {
         long foreignWaitingComputeTokens = 0L;
         long foreignWaitingCount = 0L;
         long detailedWaitingCount = 0L;
-        Set<Long> runningIds = new java.util.HashSet<>();
+        Set<String> runningIds = new java.util.HashSet<>();
         List<PrefillBatchFeatures.Item> runningItems = new ArrayList<>();
         for (var ownedEntry : knownObserved.entrySet()) {
             WorkerStatus.TaskObservation task = ownedEntry.getValue();
@@ -1997,7 +1997,7 @@ public final class PrefillState {
             }
         }
         long unreportedWaitingCount = Math.max(0L, waiting - detailedWaitingCount);
-        Set<Long> immutableRunningIds = runningIds.isEmpty() ? Set.of() : Set.copyOf(runningIds);
+        Set<String> immutableRunningIds = runningIds.isEmpty() ? Set.of() : Set.copyOf(runningIds);
         PrefillBatchFeatures runningFeatures = runningItems.isEmpty() ? null : new PrefillBatchFeatures(runningItems);
         return new ActiveObservations(unknownCount, waiting, running, knownObserved, unknownDetailed,
                 foreignWaitingComputeTokens, foreignWaitingCount, unreportedWaitingCount,

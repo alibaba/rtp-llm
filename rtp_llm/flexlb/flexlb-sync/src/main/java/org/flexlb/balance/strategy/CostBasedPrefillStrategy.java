@@ -304,7 +304,7 @@ public class CostBasedPrefillStrategy {
         if (request.getBlockCacheKeys() == null || request.getBlockCacheKeys().isEmpty()) { return false; }
         EndpointDiscovery discovery = discoverEndpoints(role, group);
         if (discovery.candidates().size() < 2 || discovery.directory().isEmpty()) { return false; }
-        Map<String, Integer> matches = getCacheMatchResults(context, role, discovery);
+        var matches = getCacheMatchResults(context, role, group, discovery);
         long current = calculateCacheMatch(provisional, provisional.ipPort(), matches, request).routingHitTokens();
         for (var candidate : discovery.candidates()) {
             if (candidate.endpoint() != provisional && calculateCacheMatch(candidate.endpoint(), candidate.address(),
