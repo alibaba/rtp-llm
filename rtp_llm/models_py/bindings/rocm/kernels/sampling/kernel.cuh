@@ -26,6 +26,11 @@
 #include <hipcub/block/block_scan.hpp>
 #include <limits>
 #include <numeric>
+#include <array>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <type_traits>
 #include <tuple>
 
 #include "rtp_llm/models_py/bindings/rocm/kernels/rocm_utils/vec_dtypes_hip.h"
@@ -450,41 +455,48 @@ __global__ void TopKSamplingFromProbKernel(DType*    probs,
         double pivot_0 = probs[row_idx * d + sampled_id];
         double pivot_1 = (pivot_0 + high) / 2;
 
-        ValueCount<float> aggregate_gt_pivot_0{0, 0}, aggregate_gt_pivot_1{0, 0};
+        ValueCount<float> thread_gt_pivot_0{0, 0}, thread_gt_pivot_1{0, 0};
 #pragma unroll 2
         for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
             probs_vec.fill(0);
-            if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-                probs_vec.cast_load(probs + row_idx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+            const uint32_t base_idx = (i * BLOCK_THREADS + tx) * VEC_SIZE;
+            if (base_idx < d) {
+                probs_vec.cast_load(probs + row_idx * d + base_idx);
             }
 
-            ValueCount<float> probs_gt_pivot_0[VEC_SIZE], probs_gt_pivot_1[VEC_SIZE];
 #pragma unroll
             for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-                probs_gt_pivot_0[j] = {(probs_vec[j] > pivot_0) ? probs_vec[j] : 0,
-                                       (probs_vec[j] > pivot_0 && (i * BLOCK_THREADS + tx) * VEC_SIZE + j < d)};
-                probs_gt_pivot_1[j] = {(probs_vec[j] > pivot_1) ? probs_vec[j] : 0,
-                                       (probs_vec[j] > pivot_1 && (i * BLOCK_THREADS + tx) * VEC_SIZE + j < d)};
+                if (base_idx + j < d) {
+                    if (probs_vec[j] > pivot_0) {
+                        thread_gt_pivot_0.value += probs_vec[j];
+                        thread_gt_pivot_0.count += 1;
+                    }
+                    if (probs_vec[j] > pivot_1) {
+                        thread_gt_pivot_1.value += probs_vec[j];
+                        thread_gt_pivot_1.count += 1;
+                    }
+                }
             }
-
-            aggregate_gt_pivot_0 += BlockReduce<ValueCount<float>, BLOCK_THREADS, REDUCE_ALGORITHM>(
-                                        temp_storage.block_prim.reduce_value_count)
-                                        .template Sum<VEC_SIZE>(probs_gt_pivot_0);
-            if (tx == 0) {
-                temp_storage.block_aggregate.pair = aggregate_gt_pivot_0;
-            }
-            __syncthreads();
-            aggregate_gt_pivot_0 = temp_storage.block_aggregate.pair;
-
-            aggregate_gt_pivot_1 += BlockReduce<ValueCount<float>, BLOCK_THREADS, REDUCE_ALGORITHM>(
-                                        temp_storage.block_prim.reduce_value_count)
-                                        .template Sum<VEC_SIZE>(probs_gt_pivot_1);
-            if (tx == 0) {
-                temp_storage.block_aggregate.pair = aggregate_gt_pivot_1;
-            }
-            __syncthreads();
-            aggregate_gt_pivot_1 = temp_storage.block_aggregate.pair;
         }
+        ValueCount<float> aggregate_gt_pivot_0 =
+            BlockReduce<ValueCount<float>, BLOCK_THREADS, REDUCE_ALGORITHM>(
+                temp_storage.block_prim.reduce_value_count)
+                .Sum(thread_gt_pivot_0);
+        if (tx == 0) {
+            temp_storage.block_aggregate.pair = aggregate_gt_pivot_0;
+        }
+        __syncthreads();
+        aggregate_gt_pivot_0 = temp_storage.block_aggregate.pair;
+
+        ValueCount<float> aggregate_gt_pivot_1 =
+            BlockReduce<ValueCount<float>, BLOCK_THREADS, REDUCE_ALGORITHM>(
+                temp_storage.block_prim.reduce_value_count)
+                .Sum(thread_gt_pivot_1);
+        if (tx == 0) {
+            temp_storage.block_aggregate.pair = aggregate_gt_pivot_1;
+        }
+        __syncthreads();
+        aggregate_gt_pivot_1 = temp_storage.block_aggregate.pair;
         if (aggregate_gt_pivot_0.count < k) {
             // case 1: pivot_0 accepted
             break;
@@ -585,37 +597,38 @@ __global__ void TopPSamplingFromProbKernel(DType*    probs,
         double pivot_0 = probs[row_idx * d + sampled_id];
         double pivot_1 = (pivot_0 + high) / 2;
 
-        float aggregate_gt_pivot_0 = 0, aggregate_gt_pivot_1 = 0;
+        float thread_gt_pivot_0 = 0, thread_gt_pivot_1 = 0;
 #pragma unroll 2
         for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
             probs_vec.fill(0);
-            if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-                probs_vec.cast_load(probs + row_idx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+            const uint32_t base_idx = (i * BLOCK_THREADS + tx) * VEC_SIZE;
+            if (base_idx < d) {
+                probs_vec.cast_load(probs + row_idx * d + base_idx);
             }
 
-            float probs_gt_pivot_0[VEC_SIZE], probs_gt_pivot_1[VEC_SIZE];
 #pragma unroll
             for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-                probs_gt_pivot_0[j] = (probs_vec[j] > pivot_0) ? probs_vec[j] : 0;
-                probs_gt_pivot_1[j] = (probs_vec[j] > pivot_1) ? probs_vec[j] : 0;
+                if (base_idx + j < d) {
+                    thread_gt_pivot_0 += (probs_vec[j] > pivot_0) ? probs_vec[j] : 0;
+                    thread_gt_pivot_1 += (probs_vec[j] > pivot_1) ? probs_vec[j] : 0;
+                }
             }
-
-            aggregate_gt_pivot_0 += BlockReduce<float, BLOCK_THREADS>(temp_storage.block_prim.reduce)
-                                        .template Sum<VEC_SIZE>(probs_gt_pivot_0);
-            if (tx == 0) {
-                temp_storage.block_aggregate.value = aggregate_gt_pivot_0;
-            }
-            __syncthreads();
-            aggregate_gt_pivot_0 = temp_storage.block_aggregate.value;
-
-            aggregate_gt_pivot_1 += BlockReduce<float, BLOCK_THREADS>(temp_storage.block_prim.reduce)
-                                        .template Sum<VEC_SIZE>(probs_gt_pivot_1);
-            if (tx == 0) {
-                temp_storage.block_aggregate.value = aggregate_gt_pivot_1;
-            }
-            __syncthreads();
-            aggregate_gt_pivot_1 = temp_storage.block_aggregate.value;
         }
+        float aggregate_gt_pivot_0 =
+            BlockReduce<float, BLOCK_THREADS>(temp_storage.block_prim.reduce).Sum(thread_gt_pivot_0);
+        if (tx == 0) {
+            temp_storage.block_aggregate.value = aggregate_gt_pivot_0;
+        }
+        __syncthreads();
+        aggregate_gt_pivot_0 = temp_storage.block_aggregate.value;
+
+        float aggregate_gt_pivot_1 =
+            BlockReduce<float, BLOCK_THREADS>(temp_storage.block_prim.reduce).Sum(thread_gt_pivot_1);
+        if (tx == 0) {
+            temp_storage.block_aggregate.value = aggregate_gt_pivot_1;
+        }
+        __syncthreads();
+        aggregate_gt_pivot_1 = temp_storage.block_aggregate.value;
         if (aggregate_gt_pivot_0 < top_p) {
             // case 1: pivot_0 accepted
             break;
@@ -719,41 +732,46 @@ __global__ void TopKTopPSamplingFromProbKernel(DType*    probs,
         double pivot_0 = probs[row_idx * d + sampled_id];
         double pivot_1 = (pivot_0 + high) / 2;
 
-        ValueCount<float> aggregate_gt_pivot_0{0, 0}, aggregate_gt_pivot_1{0, 0};
+        ValueCount<float> thread_gt_pivot_0{0, 0}, thread_gt_pivot_1{0, 0};
 #pragma unroll 2
         for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
             probs_vec.fill(0);
-            if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-                probs_vec.cast_load(probs + row_idx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+            const uint32_t base_idx = (i * BLOCK_THREADS + tx) * VEC_SIZE;
+            if (base_idx < d) {
+                probs_vec.cast_load(probs + row_idx * d + base_idx);
             }
 
-            ValueCount<float> probs_gt_pivot_0[VEC_SIZE], probs_gt_pivot_1[VEC_SIZE];
 #pragma unroll
             for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-                probs_gt_pivot_0[j] = {(probs_vec[j] > pivot_0) ? probs_vec[j] : 0,
-                                       (probs_vec[j] > pivot_0 && (i * BLOCK_THREADS + tx) * VEC_SIZE + j < d)};
-                probs_gt_pivot_1[j] = {(probs_vec[j] > pivot_1) ? probs_vec[j] : 0,
-                                       (probs_vec[j] > pivot_1 && (i * BLOCK_THREADS + tx) * VEC_SIZE + j < d)};
+                if (base_idx + j < d) {
+                    if (probs_vec[j] > pivot_0) {
+                        thread_gt_pivot_0.value += probs_vec[j];
+                        thread_gt_pivot_0.count += 1;
+                    }
+                    if (probs_vec[j] > pivot_1) {
+                        thread_gt_pivot_1.value += probs_vec[j];
+                        thread_gt_pivot_1.count += 1;
+                    }
+                }
             }
-
-            aggregate_gt_pivot_0 +=
-                BlockReduce<ValueCount<float>, BLOCK_THREADS>(temp_storage.block_prim.reduce_value_count)
-                    .template Sum<VEC_SIZE>(probs_gt_pivot_0);
-            if (tx == 0) {
-                temp_storage.block_aggregate.pair = aggregate_gt_pivot_0;
-            }
-            __syncthreads();
-            aggregate_gt_pivot_0 = temp_storage.block_aggregate.pair;
-
-            aggregate_gt_pivot_1 +=
-                BlockReduce<ValueCount<float>, BLOCK_THREADS>(temp_storage.block_prim.reduce_value_count)
-                    .template Sum<VEC_SIZE>(probs_gt_pivot_1);
-            if (tx == 0) {
-                temp_storage.block_aggregate.pair = aggregate_gt_pivot_1;
-            }
-            __syncthreads();
-            aggregate_gt_pivot_1 = temp_storage.block_aggregate.pair;
         }
+        ValueCount<float> aggregate_gt_pivot_0 =
+            BlockReduce<ValueCount<float>, BLOCK_THREADS>(temp_storage.block_prim.reduce_value_count)
+                .Sum(thread_gt_pivot_0);
+        if (tx == 0) {
+            temp_storage.block_aggregate.pair = aggregate_gt_pivot_0;
+        }
+        __syncthreads();
+        aggregate_gt_pivot_0 = temp_storage.block_aggregate.pair;
+
+        ValueCount<float> aggregate_gt_pivot_1 =
+            BlockReduce<ValueCount<float>, BLOCK_THREADS>(temp_storage.block_prim.reduce_value_count)
+                .Sum(thread_gt_pivot_1);
+        if (tx == 0) {
+            temp_storage.block_aggregate.pair = aggregate_gt_pivot_1;
+        }
+        __syncthreads();
+        aggregate_gt_pivot_1 = temp_storage.block_aggregate.pair;
         if (aggregate_gt_pivot_0.count < k && aggregate_gt_pivot_0.value < p) {
             // case 1: pivot_0 accepted
             break;
@@ -1032,38 +1050,37 @@ TopPRenormProbKernel(DType* probs, DType* renormed_prob, float* top_p_arr, float
         double pivot_0 = (high + 2 * low) / 3;
         double pivot_1 = (2 * high + low) / 3;
 
-        float aggregate_gt_pivot_0 = 0, aggregate_gt_pivot_1 = 0;
+        float thread_gt_pivot_0 = 0, thread_gt_pivot_1 = 0;
         min_gt_low  = high;
         max_le_high = low;
 #pragma unroll 2
         for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
             probs_vec.fill(0);
-            if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-                probs_vec.cast_load(probs + row_idx * d + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+            const uint32_t base_idx = (i * BLOCK_THREADS + tx) * VEC_SIZE;
+            if (base_idx < d) {
+                probs_vec.cast_load(probs + row_idx * d + base_idx);
             }
 
-            float probs_gt_pivot_0[VEC_SIZE], probs_gt_pivot_1[VEC_SIZE];
 #pragma unroll
             for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-                probs_gt_pivot_0[j] = (probs_vec[j] > pivot_0) ? probs_vec[j] : 0;
-                probs_gt_pivot_1[j] = (probs_vec[j] > pivot_1) ? probs_vec[j] : 0;
-
-                if (probs_vec[j] > low && (i * BLOCK_THREADS + tx) * VEC_SIZE + j < d) {
-                    min_gt_low = min(min_gt_low, probs_vec[j]);
-                }
-                if (probs_vec[j] <= high && (i * BLOCK_THREADS + tx) * VEC_SIZE + j < d) {
-                    max_le_high = max(max_le_high, probs_vec[j]);
+                if (base_idx + j < d) {
+                    thread_gt_pivot_0 += (probs_vec[j] > pivot_0) ? probs_vec[j] : 0;
+                    thread_gt_pivot_1 += (probs_vec[j] > pivot_1) ? probs_vec[j] : 0;
+                    if (probs_vec[j] > low) {
+                        min_gt_low = min(min_gt_low, probs_vec[j]);
+                    }
+                    if (probs_vec[j] <= high) {
+                        max_le_high = max(max_le_high, probs_vec[j]);
+                    }
                 }
             }
-
-            aggregate_gt_pivot_0 += BlockReduce<float, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce)
-                                        .template Sum<VEC_SIZE>(probs_gt_pivot_0);
-            __syncthreads();
-
-            aggregate_gt_pivot_1 += BlockReduce<float, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce)
-                                        .template Sum<VEC_SIZE>(probs_gt_pivot_1);
-            __syncthreads();
         }
+        float aggregate_gt_pivot_0 =
+            BlockReduce<float, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce).Sum(thread_gt_pivot_0);
+        __syncthreads();
+        float aggregate_gt_pivot_1 =
+            BlockReduce<float, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce).Sum(thread_gt_pivot_1);
+        __syncthreads();
         min_gt_low = BlockReduce<float, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce)
                          .Reduce(min_gt_low, MinReduceOp{});
         __syncthreads();
@@ -1147,43 +1164,47 @@ TopKRenormProbKernel(DType* probs, DType* renormed_prob, IdType* top_k_arr, uint
             double pivot_0 = (high + 2 * low) / 3;
             double pivot_1 = (2 * high + low) / 3;
 
-            ValueCount<float> aggregate_gt_pivot_0{0, 0}, aggregate_gt_pivot_1{0, 0};
+            ValueCount<float> thread_gt_pivot_0{0, 0}, thread_gt_pivot_1{0, 0};
             min_gt_low  = high;
             max_le_high = low;
-#pragma unroll 1
+#pragma unroll 2
             for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
                 probs_vec.fill(0);
-                if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-                    probs_vec.cast_load(probs + row_idx * d + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+                const uint32_t base_idx = (i * BLOCK_THREADS + tx) * VEC_SIZE;
+                if (base_idx < d) {
+                    probs_vec.cast_load(probs + row_idx * d + base_idx);
                 }
-                ValueCount<float> probs_gt_pivot_0_pair[VEC_SIZE], probs_gt_pivot_1_pair[VEC_SIZE];
+
 #pragma unroll
                 for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-                    probs_gt_pivot_0_pair[j] = {
-                        (probs_vec[j] > pivot_0) ? probs_vec[j] : 0,
-                        (probs_vec[j] > pivot_0 && (i * BLOCK_THREADS + tx) * VEC_SIZE + j < d)};
-                    probs_gt_pivot_1_pair[j] = {
-                        (probs_vec[j] > pivot_1) ? probs_vec[j] : 0,
-                        (probs_vec[j] > pivot_1 && (i * BLOCK_THREADS + tx) * VEC_SIZE + j < d)};
-
-                    if (probs_vec[j] > low && (i * BLOCK_THREADS + tx) * VEC_SIZE + j < d) {
-                        min_gt_low = min(min_gt_low, probs_vec[j]);
-                    }
-                    if (probs_vec[j] <= high && (i * BLOCK_THREADS + tx) * VEC_SIZE + j < d) {
-                        max_le_high = max(max_le_high, probs_vec[j]);
+                    if (base_idx + j < d) {
+                        if (probs_vec[j] > pivot_0) {
+                            thread_gt_pivot_0.value += probs_vec[j];
+                            thread_gt_pivot_0.count += 1;
+                        }
+                        if (probs_vec[j] > pivot_1) {
+                            thread_gt_pivot_1.value += probs_vec[j];
+                            thread_gt_pivot_1.count += 1;
+                        }
+                        if (probs_vec[j] > low) {
+                            min_gt_low = min(min_gt_low, probs_vec[j]);
+                        }
+                        if (probs_vec[j] <= high) {
+                            max_le_high = max(max_le_high, probs_vec[j]);
+                        }
                     }
                 }
-
-                aggregate_gt_pivot_0 += BlockReduce<ValueCount<float>, BLOCK_THREADS, REDUCE_ALGORITHM>(
-                                            temp_storage.block_prim.reduce_value_count)
-                                            .template Sum<VEC_SIZE>(probs_gt_pivot_0_pair);
-                __syncthreads();
-
-                aggregate_gt_pivot_1 += BlockReduce<ValueCount<float>, BLOCK_THREADS, REDUCE_ALGORITHM>(
-                                            temp_storage.block_prim.reduce_value_count)
-                                            .template Sum<VEC_SIZE>(probs_gt_pivot_1_pair);
-                __syncthreads();
             }
+            ValueCount<float> aggregate_gt_pivot_0 =
+                BlockReduce<ValueCount<float>, BLOCK_THREADS, REDUCE_ALGORITHM>(
+                    temp_storage.block_prim.reduce_value_count)
+                    .Sum(thread_gt_pivot_0);
+            __syncthreads();
+            ValueCount<float> aggregate_gt_pivot_1 =
+                BlockReduce<ValueCount<float>, BLOCK_THREADS, REDUCE_ALGORITHM>(
+                    temp_storage.block_prim.reduce_value_count)
+                    .Sum(thread_gt_pivot_1);
+            __syncthreads();
             min_gt_low = BlockReduce<float, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce)
                              .Reduce(min_gt_low, MinReduceOp{});
             __syncthreads();
@@ -1234,6 +1255,316 @@ TopKRenormProbKernel(DType* probs, DType* renormed_prob, IdType* top_k_arr, uint
     }
 }
 
+
+namespace detail {
+
+constexpr uint32_t kRadixTopPBins     = 1024;
+constexpr uint32_t kRadixTopPMaxBatch = 32;
+constexpr uint32_t kRadixTopPSplit    = 16;
+
+struct RadixTopPWorkspace {
+    float    hist_sum[kRadixTopPMaxBatch][kRadixTopPBins];
+    uint32_t hist_cnt[kRadixTopPMaxBatch][kRadixTopPBins];
+    uint32_t hist_minb[kRadixTopPMaxBatch][kRadixTopPBins];
+    uint32_t lo_bits[kRadixTopPMaxBatch];
+    uint32_t hi_bits[kRadixTopPMaxBatch];
+    float    sum_above[kRadixTopPMaxBatch];
+    uint32_t done[kRadixTopPMaxBatch];
+    uint32_t thresh_bits[kRadixTopPMaxBatch];
+    float    sum_keep[kRadixTopPMaxBatch];
+};
+
+inline RadixTopPWorkspace* getRadixTopPWorkspace(hipStream_t stream) {
+    static std::mutex                         mu;
+    static std::array<RadixTopPWorkspace*, 64> workspaces{};
+    int                                        dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    if (workspaces[dev] != nullptr) {
+        return workspaces[dev];
+    }
+    hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(stream, &cap_status) == hipSuccess && cap_status != hipStreamCaptureStatusNone) {
+        return nullptr;
+    }
+    RadixTopPWorkspace* ws = nullptr;
+    if (hipMalloc(&ws, sizeof(RadixTopPWorkspace)) != hipSuccess) {
+        return nullptr;
+    }
+    workspaces[dev] = ws;
+    return ws;
+}
+
+__global__ void RadixTopPResetKernel(RadixTopPWorkspace* __restrict__ ws, uint32_t batch_size) {
+    const uint32_t bx = blockIdx.x, tx = threadIdx.x;
+    if (bx < batch_size) {
+        if (tx < kRadixTopPBins) {
+            ws->hist_sum[bx][tx]  = 0.f;
+            ws->hist_cnt[bx][tx]  = 0u;
+            ws->hist_minb[bx][tx] = 0xFFFFFFFFu;
+        }
+        if (tx == 0) {
+            ws->lo_bits[bx]     = 0u;
+            ws->hi_bits[bx]     = 0x40000000u;
+            ws->sum_above[bx]   = 0.f;
+            ws->done[bx]        = 0u;
+            ws->thresh_bits[bx] = 0u;
+            ws->sum_keep[bx]    = 0.f;
+        }
+    }
+}
+
+template<int PASS, uint32_t BLOCK_THREADS>
+__global__ void RadixTopPHistKernel(const float* __restrict__ probs,
+                                    RadixTopPWorkspace* __restrict__ ws,
+                                    const float* __restrict__ top_p_arr,
+                                    float    top_p_val,
+                                    uint32_t d) {
+    const uint32_t split_id   = blockIdx.x;
+    const uint32_t num_splits = gridDim.x;
+    const uint32_t row_idx    = blockIdx.y;
+    const uint32_t tx         = threadIdx.x;
+
+    const float p = (top_p_arr == nullptr) ? top_p_val : top_p_arr[row_idx];
+    if constexpr (PASS > 0) {
+        if (p >= 1.0f || ws->done[row_idx]) {
+            return;
+        }
+    }
+
+    const float*   row_in    = probs + static_cast<size_t>(row_idx) * d;
+    const uint32_t total_vec = ceil_div(d, 4u);
+    const uint32_t chunk     = ceil_div(total_vec, num_splits);
+    const uint32_t start_v   = split_id * chunk;
+    const uint32_t end_v     = min(start_v + chunk, total_vec);
+
+    if constexpr (PASS == 0) {
+        if (p >= 1.0f) {
+            float thread_sum = 0.f;
+            for (uint32_t v_idx = start_v + tx; v_idx < end_v; v_idx += BLOCK_THREADS) {
+                const uint32_t base = v_idx * 4u;
+                if (base + 4u <= d) {
+                    const float4 v = *reinterpret_cast<const float4*>(row_in + base);
+                    thread_sum += v.x + v.y + v.z + v.w;
+                } else {
+                    for (uint32_t k = 0; k < 4u && base + k < d; ++k) {
+                        thread_sum += row_in[base + k];
+                    }
+                }
+            }
+            using BR = BlockReduce<float, BLOCK_THREADS, BLOCK_REDUCE_WARP_REDUCTIONS>;
+            __shared__ typename BR::TempStorage sum_smem;
+            const float block_sum = BR(sum_smem).Sum(thread_sum);
+            if (tx == 0) {
+                atomicAdd(&ws->sum_keep[row_idx], block_sum);
+            }
+            return;
+        }
+    }
+
+    const uint32_t     lo_b  = (PASS == 0) ? 1u : ws->lo_bits[row_idx];
+    const uint32_t     hi_b  = (PASS == 0) ? 0x40000000u : ws->hi_bits[row_idx];
+    constexpr uint32_t SHIFT = (PASS == 0) ? 20u : ((PASS == 1) ? 10u : 0u);
+
+    __shared__ float    s_sum[kRadixTopPBins];
+    __shared__ uint32_t s_cnt[kRadixTopPBins];
+    __shared__ uint32_t s_minb[kRadixTopPBins];
+
+    for (uint32_t i = tx; i < kRadixTopPBins; i += BLOCK_THREADS) {
+        s_sum[i]  = 0.f;
+        s_cnt[i]  = 0u;
+        s_minb[i] = 0xFFFFFFFFu;
+    }
+    __syncthreads();
+
+    for (uint32_t v_idx = start_v + tx; v_idx < end_v; v_idx += BLOCK_THREADS) {
+        const uint32_t base = v_idx * 4u;
+        float4         v;
+        if (base + 4u <= d) {
+            v = *reinterpret_cast<const float4*>(row_in + base);
+        } else {
+            v.x = (base + 0u < d) ? row_in[base + 0u] : 0.f;
+            v.y = (base + 1u < d) ? row_in[base + 1u] : 0.f;
+            v.z = (base + 2u < d) ? row_in[base + 2u] : 0.f;
+            v.w = (base + 3u < d) ? row_in[base + 3u] : 0.f;
+        }
+        const float arr[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float val = arr[j];
+            if (val > 0.f) {
+                const uint32_t bits = __float_as_uint(val);
+                if (bits >= lo_b && bits < hi_b) {
+                    const uint32_t bin = (PASS == 0) ? min(bits >> 20u, kRadixTopPBins - 1u)
+                                                     : ((bits - lo_b) >> SHIFT);
+                    atomicAdd(&s_sum[bin], val);
+                    const uint32_t prev = atomicAdd(&s_cnt[bin], 1u);
+                    if constexpr (PASS < 2) {
+                        if (prev == 0u) {
+                            s_minb[bin] = bits;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t i = tx; i < kRadixTopPBins; i += BLOCK_THREADS) {
+        const uint32_t c = s_cnt[i];
+        if (c > 0u) {
+            atomicAdd(&ws->hist_sum[row_idx][i], s_sum[i]);
+            atomicAdd(&ws->hist_cnt[row_idx][i], c);
+            if constexpr (PASS < 2) {
+                if (c == 1u) {
+                    ws->hist_minb[row_idx][i] = s_minb[i];
+                }
+            }
+        }
+    }
+}
+
+template<int PASS>
+__global__ void RadixTopPSelectKernel(RadixTopPWorkspace* __restrict__ ws,
+                                      const float* __restrict__ top_p_arr,
+                                      float top_p_val) {
+    const uint32_t row_idx = blockIdx.x;
+    const uint32_t tx      = threadIdx.x;
+    const float    p       = (top_p_arr == nullptr) ? top_p_val : top_p_arr[row_idx];
+    if (p >= 1.0f) {
+        if constexpr (PASS == 0) {
+            if (tx == 0) {
+                ws->done[row_idx]        = 1u;
+                ws->thresh_bits[row_idx] = 0u;
+            }
+        }
+        return;
+    }
+    if constexpr (PASS > 0) {
+        if (ws->done[row_idx]) {
+            return;
+        }
+    }
+
+    const uint32_t bin  = (kRadixTopPBins - 1u) - tx;
+    const float    val  = ws->hist_sum[row_idx][bin];
+    const uint32_t cnt  = ws->hist_cnt[row_idx][bin];
+    const uint32_t minb = ws->hist_minb[row_idx][bin];
+
+    if constexpr (PASS < 2) {
+        ws->hist_sum[row_idx][bin]  = 0.f;
+        ws->hist_cnt[row_idx][bin]  = 0u;
+        ws->hist_minb[row_idx][bin] = 0xFFFFFFFFu;
+    }
+
+    using BS = hipcub::BlockScan<float, kRadixTopPBins>;
+    __shared__ typename BS::TempStorage scan_smem;
+    __shared__ uint32_t                 s_first_tx;
+    if (tx == 0) {
+        s_first_tx = kRadixTopPBins;
+    }
+    __syncthreads();
+
+    const float base_sum = ws->sum_above[row_idx];
+    float       inc_sum  = 0.f;
+    BS(scan_smem).InclusiveSum(val, inc_sum);
+    const float total_here = base_sum + inc_sum;
+
+    if (cnt > 0u && total_here >= p) {
+        atomicMin(&s_first_tx, tx);
+    }
+    __syncthreads();
+
+    const uint32_t win_tx = s_first_tx;
+    if (win_tx == kRadixTopPBins) {
+        if (tx == kRadixTopPBins - 1u) {
+            ws->done[row_idx]        = 1u;
+            ws->thresh_bits[row_idx] = 1u;
+            ws->sum_keep[row_idx]    = fmaxf(total_here, 1e-8f);
+        }
+        return;
+    }
+
+    if (tx == win_tx) {
+        constexpr uint32_t SHIFT  = (PASS == 0) ? 20u : ((PASS == 1) ? 10u : 0u);
+        const uint32_t     cur_lo = (PASS == 0) ? 0u : ws->lo_bits[row_idx];
+        const uint32_t     new_lo = cur_lo + (bin << SHIFT);
+        const uint32_t     new_hi = new_lo + (1u << SHIFT);
+        if (PASS == 2 || cnt == 1u) {
+            ws->done[row_idx]        = 1u;
+            ws->thresh_bits[row_idx] = (PASS == 2) ? new_lo : minb;
+            ws->sum_keep[row_idx]    = total_here;
+        } else {
+            ws->lo_bits[row_idx]   = new_lo;
+            ws->hi_bits[row_idx]   = new_hi;
+            ws->sum_above[row_idx] = total_here - val;
+        }
+    }
+}
+
+template<uint32_t BLOCK_THREADS>
+__global__ void RadixTopPNormKernel(const float* __restrict__ probs,
+                                    float* __restrict__ out,
+                                    const RadixTopPWorkspace* __restrict__ ws,
+                                    const float* __restrict__ top_p_arr,
+                                    float    top_p_val,
+                                    uint32_t d) {
+    const uint32_t split_id   = blockIdx.x;
+    const uint32_t num_splits = gridDim.x;
+    const uint32_t row_idx    = blockIdx.y;
+    const uint32_t tx         = threadIdx.x;
+
+    const float p      = (top_p_arr == nullptr) ? top_p_val : top_p_arr[row_idx];
+    const float sk     = ws->sum_keep[row_idx];
+    const float denom  = (sk <= 1e-8f) ? 1.0f : sk;
+    const float norm   = __frcp_rn(denom);
+    const float thresh = __uint_as_float(ws->thresh_bits[row_idx]);
+    const bool  keep_all = (p >= 1.0f);
+
+    const float*   row_in    = probs + static_cast<size_t>(row_idx) * d;
+    float*         row_out   = out + static_cast<size_t>(row_idx) * d;
+    const uint32_t total_vec = ceil_div(d, 4u);
+    const uint32_t chunk     = ceil_div(total_vec, num_splits);
+    const uint32_t start_v   = split_id * chunk;
+    const uint32_t end_v     = min(start_v + chunk, total_vec);
+
+    for (uint32_t v_idx = start_v + tx; v_idx < end_v; v_idx += BLOCK_THREADS) {
+        const uint32_t base = v_idx * 4u;
+        if (base + 4u <= d) {
+            float4 v = *reinterpret_cast<const float4*>(row_in + base);
+            if (keep_all) {
+                v.x *= norm;
+                v.y *= norm;
+                v.z *= norm;
+                v.w *= norm;
+            } else {
+                v.x = (v.x >= thresh && v.x > 0.f) ? v.x * norm : 0.f;
+                v.y = (v.y >= thresh && v.y > 0.f) ? v.y * norm : 0.f;
+                v.z = (v.z >= thresh && v.z > 0.f) ? v.z * norm : 0.f;
+                v.w = (v.w >= thresh && v.w > 0.f) ? v.w * norm : 0.f;
+            }
+            *reinterpret_cast<float4*>(row_out + base) = v;
+        } else {
+            for (uint32_t k = 0; k < 4u && base + k < d; ++k) {
+                const float val = row_in[base + k];
+                row_out[base + k] = keep_all ? (val * norm) : ((val >= thresh && val > 0.f) ? val * norm : 0.f);
+            }
+        }
+    }
+}
+
+inline bool useRadixTopPRenorm() {
+    static const bool enabled = []() {
+        const char* env = std::getenv("RTP_LLM_ROCM_RADIX_TOPP_RENORM");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+    }();
+    return enabled;
+}
+
+}  // namespace detail
+
 template<typename DType>
 hipError_t TopPRenormProb(DType*      probs,
                           DType*      renormed_prob,
@@ -1242,6 +1573,32 @@ hipError_t TopPRenormProb(DType*      probs,
                           float       top_p_val,
                           uint32_t    d,
                           hipStream_t stream = 0) {
+    if constexpr (std::is_same_v<DType, float>) {
+        if (detail::useRadixTopPRenorm() && batch_size > 0 && batch_size <= detail::kRadixTopPMaxBatch && d >= 4096) {
+            if (auto* ws = detail::getRadixTopPWorkspace(stream)) {
+                constexpr uint32_t kSplit   = detail::kRadixTopPSplit;
+                constexpr uint32_t kThreads = 256;
+                dim3               split_grid(kSplit, batch_size);
+                detail::RadixTopPResetKernel<<<batch_size, detail::kRadixTopPBins, 0, stream>>>(ws, batch_size);
+                detail::RadixTopPHistKernel<0, kThreads>
+                    <<<split_grid, kThreads, 0, stream>>>(probs, ws, top_p_arr, top_p_val, d);
+                detail::RadixTopPSelectKernel<0>
+                    <<<batch_size, detail::kRadixTopPBins, 0, stream>>>(ws, top_p_arr, top_p_val);
+                detail::RadixTopPHistKernel<1, kThreads>
+                    <<<split_grid, kThreads, 0, stream>>>(probs, ws, top_p_arr, top_p_val, d);
+                detail::RadixTopPSelectKernel<1>
+                    <<<batch_size, detail::kRadixTopPBins, 0, stream>>>(ws, top_p_arr, top_p_val);
+                detail::RadixTopPHistKernel<2, kThreads>
+                    <<<split_grid, kThreads, 0, stream>>>(probs, ws, top_p_arr, top_p_val, d);
+                detail::RadixTopPSelectKernel<2>
+                    <<<batch_size, detail::kRadixTopPBins, 0, stream>>>(ws, top_p_arr, top_p_val);
+                detail::RadixTopPNormKernel<kThreads>
+                    <<<split_grid, kThreads, 0, stream>>>(probs, renormed_prob, ws, top_p_arr, top_p_val, d);
+                return hipGetLastError();
+            }
+        }
+    }
+
     const uint32_t vec_size = std::gcd(VEC_BYTES / sizeof(DType), d);
 
     auto compute_capacity = GetCudaComputeCapability();
