@@ -18,6 +18,7 @@ struct PressureStepRecord {
     uint64_t                 sequence{0}, step_id{0};
     int64_t                  begin_ns{0}, forward_enter_ns{0}, forward_return_ns{0}, end_ns{0};
     int64_t                  forward_enter_cpu_ns{0}, forward_return_cpu_ns{0};
+    int64_t                  gpu_forward_ns{0}, gpu_done_ns{0};
     uint64_t                 context_batch{0}, decode_batch{0}, tokens{0};
     std::vector<std::string> request_ids;
     std::vector<int64_t>     stream_ids;

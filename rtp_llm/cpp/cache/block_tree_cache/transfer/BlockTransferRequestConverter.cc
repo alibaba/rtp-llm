@@ -181,12 +181,11 @@ bool BlockTransferRequestConverter::encodeTransfer(MemoryOperationRequestPB&    
     for (const TransferDescriptor& descriptor : descriptors) {
         if (!descriptor.isExecutable() || descriptor.group_set_id >= group_sets.size()
             || !group_sets[descriptor.group_set_id] || descriptor.source_tier != first.source_tier
-            || descriptor.target_tier != first.target_tier
-            || descriptor.isRemoteMock() != first.isRemoteMock()
+            || descriptor.target_tier != first.target_tier || descriptor.isRemoteMock() != first.isRemoteMock()
             || descriptor.isRemoteWrite() != first.isRemoteWrite()) {
             return false;
         }
-        const GroupSet& group_set = *group_sets[descriptor.group_set_id];
+        const GroupSet& group_set  = *group_sets[descriptor.group_set_id];
         const auto&     group_tags = group_set.groupTags();
         const bool      has_device = descriptor.source_tier == Tier::DEVICE || descriptor.target_tier == Tier::DEVICE;
         if (has_device && descriptor.blocksAt(Tier::DEVICE).size() != group_tags.size()) {
@@ -249,15 +248,15 @@ bool BlockTransferRequestConverter::decodeTransfer(const MemoryOperationRequestP
     // group_set links in-process ranks to worker_init and dispatcher_init logs.
     const auto log_decode = [&](const char* event, const char* result) noexcept {
         try {
-            RTP_LLM_LOG_INFO("transfer_lifecycle event=%s trace=%lu request=%ld group_set=%p timeout_ms=%ld "
-                             "items=%d result=%s",
-                             event,
-                             request.transfer_trace_id(),
-                             request.transfer_request_id(),
-                             group_sets.empty() ? nullptr : static_cast<const void*>(group_sets.front().get()),
-                             request.timeout_ms(),
-                             request.copy_items_size(),
-                             result);
+            RTP_LLM_LOG_DEBUG("transfer_lifecycle event=%s trace=%lu request=%ld group_set=%p timeout_ms=%ld "
+                              "items=%d result=%s",
+                              event,
+                              request.transfer_trace_id(),
+                              request.transfer_request_id(),
+                              group_sets.empty() ? nullptr : static_cast<const void*>(group_sets.front().get()),
+                              request.timeout_ms(),
+                              request.copy_items_size(),
+                              result);
         } catch (...) {}
     };
     bool      decoded_ok         = false;

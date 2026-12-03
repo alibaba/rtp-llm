@@ -44,6 +44,35 @@ class LegacyFP8IndexerScoreTest(unittest.TestCase):
                 )
                 torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-5)
 
+    def test_varlen_block_diagonal_multi_request_and_clean_logits(self):
+        # Exercises the multi-request concatenated K axis (B=4, disjoint [start, end))
+        # and chunk-level early-exit for both clean_logits=False and clean_logits=True.
+        batch, m_per_req, k_per_req, heads = 4, 32, 640, 64
+        m_total, k_total = batch * m_per_req, batch * k_per_req
+        q = torch.randn(m_total, heads, 128, device="cuda").to(torch.float8_e4m3fn)
+        k = torch.randn(k_total, 128, device="cuda").to(torch.float8_e4m3fn)
+        scales = torch.rand(k_total, device="cuda") * 0.01 + 0.001
+        weights = torch.randn(m_total, heads, device="cuda")
+        req_ids = torch.arange(
+            batch, device="cuda", dtype=torch.int32
+        ).repeat_interleave(m_per_req)
+        starts = req_ids * k_per_req
+        ends = (
+            starts
+            + k_per_req
+            - (torch.arange(m_total, device="cuda", dtype=torch.int32) % 37)
+        )
+        expected = self.reference(q, k, scales, weights)
+        columns = torch.arange(k_total, device="cuda")
+        oob = (columns < starts[:, None]) | (columns >= ends[:, None])
+        for clean_logits, pad_val in [(False, 0.0), (True, float("-inf"))]:
+            with self.subTest(clean_logits=clean_logits):
+                actual = legacy_fp8_mqa_logits(
+                    q, (k, scales), weights, starts, ends, clean_logits=clean_logits
+                )
+                ref = expected.masked_fill(oob, pad_val)
+                torch.testing.assert_close(actual, ref, rtol=2e-5, atol=2e-5)
+
     def test_paged_next_n_permutation_and_context_lengths(self):
         batch, next_n, heads, page, pages = 3, 2, 64, 16, 12
         q = torch.randn(batch, next_n, heads, 128, device="cuda").to(

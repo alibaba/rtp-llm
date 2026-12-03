@@ -77,10 +77,10 @@ protected:
     // Stream-async dispatch. Records sampler_event on the main stream after
     // sampler_->forward, then forks the bookkeeping worker to wait on the
     // event and run dispatch + per-stream update off the main thread.
-    absl::Status dispatchOutputAsync(const StreamGroups&           stream_groups,
-                                     GptModelOutputs               model_output,
-                                     SamplerOutput                 sampler_output,
-                                     std::shared_ptr<torch::Event> sampler_event,
+    absl::Status dispatchOutputAsync(const StreamGroups&            stream_groups,
+                                     GptModelOutputs                model_output,
+                                     SamplerOutput                  sampler_output,
+                                     std::shared_ptr<torch::Event>  sampler_event,
                                      std::function<void()>          profile_step_finish = nullptr,
                                      std::shared_ptr<RecordedBatch> recorded_batch      = nullptr);
 
@@ -110,7 +110,7 @@ private:
     kmonitor::MetricsReporterPtr                                             metrics_reporter_ = nullptr;
     MetricsLoopReporter<RtpLLMTokenPSMetrics, RtpLLMTokenPSMetricsCollector> tps_reporter_;
     WallClockMetricsLoopReporter<RtpLLMWallClockTokenPSMetrics, RtpLLMTokenPSMetricsCollector> wall_tps_reporter_;
-    bool enable_detail_log_       = false;
+    bool enable_detail_log_ = false;
 
     bool                  is_propose_          = false;
     int                   propose_model_index_ = 0;
@@ -127,6 +127,10 @@ private:
     // Keeps async copy source tensors alive across release points. NormalExecutor
     // uses this for model-input H2D staging and sampler-input staging.
     TensorHolder buffer_holder_;
+#if USING_CUDA
+    cudaEvent_t pressure_gpu_start_event_ = nullptr;
+    cudaEvent_t pressure_gpu_end_event_   = nullptr;
+#endif
 };
 
 }  // namespace rtp_llm

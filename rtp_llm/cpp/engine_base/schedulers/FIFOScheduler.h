@@ -57,6 +57,7 @@ private:
     // WAITING does not consume this round's token budget.
     struct ScheduleRuntime {
         size_t admitted_stream_count                     = 0;
+        size_t admitted_running_stream_count             = 0;
         size_t admitted_prefill_token_size_with_cache    = 0;
         size_t admitted_prefill_max_seq_len_with_cache   = 0;
         size_t admitted_prefill_sequence_count           = 0;
@@ -71,7 +72,7 @@ private:
                                const GenerateStreamPtr&            new_stream) override;
     // Counter-based admission check used by admitWaitingStreams(). evaluateRunningMemory()
     // is the list-based FIFOSchedulerBase entry point and delegates here.
-    bool   evaluateRunningBatch(const ScheduleRuntime& schedule_runtime, const GenerateStreamPtr& new_stream) const;
+    bool evaluateRunningBatch(const ScheduleRuntime& schedule_runtime, const GenerateStreamPtr& new_stream) const;
     // Overload for group-queue admission: the admitted streams are tracked as a list
     // because ScheduleRuntime is not built in the group-queue path.
     bool   evaluateRunningBatch(const std::list<GenerateStreamPtr>& streams, const GenerateStreamPtr& new_stream) const;
@@ -109,7 +110,12 @@ private:
     void moveGroupToAllocatingGroup(StreamGroup& group);
     void dispatchPreparedGroup(StreamGroup& group);
 
-    void    cancelExtraStreams() override;
+    void cancelExtraStreams() override;
+    void requeueLoadedStreams(std::list<GenerateStreamPtr>& load_done_streams) override {
+        // Prioritize cache-loaded streams ahead of un-admitted waiters while preserving
+        // their relative FIFO order so pinned GPU KV blocks are consumed promptly.
+        waiting_streams_.splice(waiting_streams_.begin(), load_done_streams);
+    }
     int64_t extraOnflightStreams() const override;
     void    fillExtraMetrics(RtpLLMSchedulerMetricsCollector& collector) const override;
     void    appendExtraRunningTaskList(std::vector<EngineScheduleInfo::TaskInfo>& task_list) const override;

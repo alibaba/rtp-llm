@@ -1821,16 +1821,19 @@ grpc::Status LocalRpcServer::GetCachePressureInternal(grpc::ServerContext*      
         pb->set_forward_enter_ns(step.forward_enter_ns);
         pb->set_forward_return_ns(step.forward_return_ns);
         pb->set_end_ns(step.end_ns);
+        pb->set_gpu_forward_ns(step.gpu_forward_ns);
+        pb->set_gpu_done_ns(step.gpu_done_ns);
     };
     for (const auto& step : page.records) {
         add_step(step);
     }
     if (page.available) {
-        // Only the scheduling rank observes the participating request identities.
-        if (!page.active || !page.active->stream_ids.empty()) {
-            record->mutable_activity()->mutable_running_requests()->set_value(
-                page.active ? page.active->stream_ids.size() : 0);
-        }
+        // Non-root TP ranks execute the broadcasted batch without stream_ids; fall back to batch counts.
+        const uint64_t running =
+            !page.active ? 0 :
+                           (!page.active->stream_ids.empty() ? page.active->stream_ids.size() :
+                                                               page.active->context_batch + page.active->decode_batch);
+        record->mutable_activity()->mutable_running_requests()->set_value(running);
         if (const auto waiting = engine_->getPressureWaitingRequests()) {
             record->mutable_activity()->mutable_waiting_requests()->set_value(*waiting);
         }

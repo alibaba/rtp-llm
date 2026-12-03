@@ -131,16 +131,16 @@ absl::Status FIFOSchedulerBase::checkChunkedPrefillRequest(const GenerateStreamP
         return absl::OkStatus();
     }
 
-    const auto& cache_config = cache_manager_->cacheConfig();
-    const auto  cp_mapper    = cache_manager_->cpSlotMapper();
-    const bool  reuse_cache  = stream->streamCacheResource().reuseCache();
-    const int64_t seq_length = stream->seqLength();
-    const int64_t rows       = stream->currentBatchSize();
-    const int64_t block_size = stream->seqSizePerBlock();
+    const auto&   cache_config = cache_manager_->cacheConfig();
+    const auto    cp_mapper    = cache_manager_->cpSlotMapper();
+    const bool    reuse_cache  = stream->streamCacheResource().reuseCache();
+    const int64_t seq_length   = stream->seqLength();
+    const int64_t rows         = stream->currentBatchSize();
+    const int64_t block_size   = stream->seqSizePerBlock();
     if (seq_length > 0 && rows > 0 && block_size > 0) {
         for (const auto& group : cache_config.groups()) {
-            const bool linear_reuse = reuse_cache && group.policy.enable_prefix_reuse
-                                      && group.policy.group_type == CacheGroupType::LINEAR;
+            const bool linear_reuse =
+                reuse_cache && group.policy.enable_prefix_reuse && group.policy.group_type == CacheGroupType::LINEAR;
             std::string error_msg;
             const bool  sparse_reuse =
                 reuse_cache && group.policy.enable_prefix_reuse && group.policy.group_type != CacheGroupType::FULL;
@@ -247,8 +247,8 @@ std::list<GenerateStreamPtr> FIFOSchedulerBase::selectPrefillPrefix(std::list<Ge
     std::list<GenerateStreamPtr> selected;
 
     const auto finish_invalid_stream = [&active_streams](auto it, ErrorCode error_code, const std::string& reason) {
-        const auto error_msg = "[chunked_prefill] scheduler rejects stream[" + std::to_string((*it)->streamId())
-                               + "]: " + reason;
+        const auto error_msg =
+            "[chunked_prefill] scheduler rejects stream[" + std::to_string((*it)->streamId()) + "]: " + reason;
         (*it)->reportError(error_code, error_msg);
         (*it)->moveToNext();
         return active_streams.erase(it);
@@ -272,8 +272,8 @@ std::list<GenerateStreamPtr> FIFOSchedulerBase::selectPrefillPrefix(std::list<Ge
         if (remaining <= 0 || block_size <= 0 || reuse < 0 || reuse % block_size != 0) {
             it = finish_invalid_stream(it,
                                        ErrorCode::EXECUTION_EXCEPTION,
-                                       "invalid chunk window (rows=" + std::to_string(rows)
-                                           + ", reuse=" + std::to_string(reuse) + ", remaining=" + std::to_string(remaining)
+                                       "invalid chunk window (rows=" + std::to_string(rows) + ", reuse="
+                                           + std::to_string(reuse) + ", remaining=" + std::to_string(remaining)
                                            + ", block_size=" + std::to_string(block_size) + ")");
             continue;
         }
@@ -310,7 +310,8 @@ std::list<GenerateStreamPtr> FIFOSchedulerBase::selectPrefillPrefix(std::list<Ge
 size_t FIFOSchedulerBase::evaluateAndUpdateStreams(list<GenerateStreamPtr>&                   streams,
                                                    const std::unordered_set<GenerateStream*>* admitted_streams) {
     RTP_LLM_PROFILE_FUNCTION();
-    size_t moved_count = 0;
+    size_t                       moved_count = 0;
+    std::list<GenerateStreamPtr> load_done_streams;
     for (auto it = streams.begin(); it != streams.end();) {
         // Persistent CanRun/LoadInitiated events do not imply admission in this round.
         // Non-admitted streams still need timeout maintenance, but only errors may advance to cleanup.
@@ -324,13 +325,18 @@ size_t FIFOSchedulerBase::evaluateAndUpdateStreams(list<GenerateStreamPtr>&     
         if (new_state != state) {
             if (state == StreamState::LOADING_CACHE && new_state == StreamState::WAITING) {
                 (*it)->clearCanRun();
+                load_done_streams.push_back(*it);
+            } else {
+                addStreamToNewState(*it, new_state);
             }
-            addStreamToNewState(*it, new_state);
             it = streams.erase(it);
             ++moved_count;
         } else {
             it++;
         }
+    }
+    if (!load_done_streams.empty()) {
+        requeueLoadedStreams(load_done_streams);
     }
     return moved_count;
 }
@@ -463,7 +469,7 @@ int64_t FIFOSchedulerBase::onflightStreams() {
 }
 
 void FIFOSchedulerBase::appendTaskInfos(std::vector<EngineScheduleInfo::TaskInfo>& task_list,
-                                       const std::list<GenerateStreamPtr>&         streams) const {
+                                        const std::list<GenerateStreamPtr>&        streams) const {
     for (const auto& stream : streams) {
         EngineScheduleInfo::TaskInfo task_info{};
         task_info.request_id    = stream->streamId();

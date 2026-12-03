@@ -63,31 +63,34 @@ public:
     int64_t runningStreamsSize();
 
 protected:
-    virtual const char* schedulerName() const                                            = 0;
+    virtual const char* schedulerName() const                                      = 0;
     virtual bool        evaluateRunningMemory(const std::list<GenerateStreamPtr>& streams,
                                               const GenerateStreamPtr&            new_stream) = 0;
-    virtual bool        waitPredicate()                                                  = 0;
+    virtual bool        waitPredicate()                                            = 0;
     virtual void        onRunningStream(const GenerateStreamPtr& stream) {}
     virtual void        cancelExtraStreams() {}
-    virtual int64_t extraOnflightStreams() const {
+    virtual int64_t     extraOnflightStreams() const {
         return 0;
     }
     virtual void fillExtraMetrics(RtpLLMSchedulerMetricsCollector& collector) const {}
     virtual void appendExtraRunningTaskList(std::vector<EngineScheduleInfo::TaskInfo>& task_list) const {}
 
-    bool   checkInputLength(const GenerateStreamPtr& stream);
-    absl::Status checkChunkedPrefillRequest(const GenerateStreamPtr& stream);
-    std::list<GenerateStreamPtr> selectPrefillPrefix(std::list<GenerateStreamPtr>& active_streams);
-    virtual void cancelStreams(std::list<GenerateStreamPtr>& streams);
-    virtual bool refreshAndReapTerminalStreams(std::list<GenerateStreamPtr>& streams);
+    bool                                checkInputLength(const GenerateStreamPtr& stream);
+    absl::Status                        checkChunkedPrefillRequest(const GenerateStreamPtr& stream);
+    std::list<GenerateStreamPtr>        selectPrefillPrefix(std::list<GenerateStreamPtr>& active_streams);
+    virtual void                        cancelStreams(std::list<GenerateStreamPtr>& streams);
+    virtual bool                        refreshAndReapTerminalStreams(std::list<GenerateStreamPtr>& streams);
     size_t                              evaluateAndUpdateStreams(std::list<GenerateStreamPtr>&              streams,
                                                                  const std::unordered_set<GenerateStream*>* admitted_streams = nullptr);
     std::unordered_set<GenerateStream*> evaluateWaitingStreams(std::list<GenerateStreamPtr>& waiting_streams,
                                                                bool include_running_mode = true);
-    virtual void   addStreamToNewState(const GenerateStreamPtr& stream, StreamState new_state);
+    virtual void                        addStreamToNewState(const GenerateStreamPtr& stream, StreamState new_state);
+    virtual void                        requeueLoadedStreams(std::list<GenerateStreamPtr>& load_done_streams) {
+        waiting_streams_.splice(waiting_streams_.end(), load_done_streams);
+    }
     size_t countInitedKVCacheStreams() const;
     void   appendTaskInfos(std::vector<EngineScheduleInfo::TaskInfo>& task_list,
-                           const std::list<GenerateStreamPtr>&         streams) const;
+                           const std::list<GenerateStreamPtr>&        streams) const;
 
 protected:
     PDSepConfig                     pd_sep_config_;
@@ -103,18 +106,18 @@ protected:
     // Force at most one stream per prefill round. The CP conservative prefill
     // path and the --force_single_prefill option use it to pin the prefill
     // batch-total M to the admitted request's own length.
-    bool                            force_single_prefill_    = false;
-    size_t                          max_inited_kv_cache_streams_ = 0;
-    int64_t                         prefill_chunk_size_      = 0;
-    bool                            need_fill_fake_stream_   = false;
-    std::atomic<bool>               stop_                    = false;
-    bool                            schedule_trigger_        = false;
-    std::mutex                      lock_;
-    std::condition_variable         cond_;
-    kmonitor::MetricsReporterPtr    metrics_reporter_ = nullptr;
-    int64_t                         last_admitted_context_batch_size_ = 0;
-    int64_t                         last_admitted_context_token_size_ = 0;
-    int64_t                         last_waiting_oldest_age_us_       = 0;
+    bool                         force_single_prefill_        = false;
+    size_t                       max_inited_kv_cache_streams_ = 0;
+    int64_t                      prefill_chunk_size_          = 0;
+    bool                         need_fill_fake_stream_       = false;
+    std::atomic<bool>            stop_                        = false;
+    bool                         schedule_trigger_            = false;
+    std::mutex                   lock_;
+    std::condition_variable      cond_;
+    kmonitor::MetricsReporterPtr metrics_reporter_                 = nullptr;
+    int64_t                      last_admitted_context_batch_size_ = 0;
+    int64_t                      last_admitted_context_token_size_ = 0;
+    int64_t                      last_waiting_oldest_age_us_       = 0;
 
     std::vector<EngineScheduleInfo::TaskInfo> waiting_task_list_;
     std::vector<EngineScheduleInfo::TaskInfo> running_task_list_;

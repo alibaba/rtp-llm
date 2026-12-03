@@ -140,6 +140,8 @@ class StepAnalysis:
                     "preparation_wall_ns",
                     "gap_wall_ns",
                     "gap_cpu_ns",
+                    "gpu_forward_ns",
+                    "gpu_idle_gap_ns",
                 )
             }
             for rank in ranks
@@ -237,6 +239,8 @@ class StepAnalysis:
                     forward_return_ns=int(wire.get("forward_return_ns", 0)),
                     forward_enter_cpu_ns=int(wire.get("cpu_start_ns", 0)),
                     forward_return_cpu_ns=int(wire.get("cpu_end_ns", 0)),
+                    gpu_forward_ns=int(wire.get("gpu_forward_ns", 0)),
+                    gpu_done_ns=int(wire.get("gpu_done_ns", 0)),
                     offset_bounds_ns=tuple(v * 1e9 for v in bounds.get(str(rank), ())),
                 )
                 if len(self.pending[rank]) >= self.capacity:
@@ -296,11 +300,17 @@ class StepAnalysis:
             step["forward_return_cpu_ns"] - step["forward_enter_cpu_ns"]
         )
         dist["preparation_wall_ns"].add(step["forward_enter_ns"] - step["begin_ns"])
+        if step.get("gpu_forward_ns", 0) > 0:
+            dist["gpu_forward_ns"].add(step["gpu_forward_ns"])
         previous = self.previous.get(rank)
         gap = step_gap(previous, step) if previous else None
         if gap:
             dist["gap_wall_ns"].add(gap["wall_ns"])
             dist["gap_cpu_ns"].add(gap["cpu_ns"])
+            if previous.get("gpu_done_ns", 0) > 0:
+                gpu_idle = step["forward_enter_ns"] - previous["gpu_done_ns"]
+                if gpu_idle >= 0:
+                    dist["gpu_idle_gap_ns"].add(gpu_idle)
         self.previous[rank] = step
 
     def summary(self, final=True):

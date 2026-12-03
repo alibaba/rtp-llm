@@ -641,13 +641,13 @@ TEST_F(FIFOSchedulerAsyncCacheTest, testEvaluateLoadingCache_AllocatorPending_St
     EXPECT_EQ(free_calls_, 0);
 }
 
-TEST_F(FIFOSchedulerAsyncCacheTest, testScheduleOrdering_LoadDoneRejoinsWaitingTail) {
+TEST_F(FIFOSchedulerAsyncCacheTest, testScheduleOrdering_LoadDonePrioritizedAtWaitingHead) {
     auto scheduler        = createScheduler(/*max_generate_batch_size=*/1);
     auto completed_stream = createStream({1, 2}, /*reuse_cache=*/true);
-    auto older_waiter     = createStream({3, 4}, /*reuse_cache=*/false);
+    auto later_waiter     = createStream({3, 4}, /*reuse_cache=*/false);
     auto context          = makeControlledAllocatorContext();
     ASSERT_TRUE(scheduler->enqueue(completed_stream).ok());
-    ASSERT_TRUE(scheduler->enqueue(older_waiter).ok());
+    ASSERT_TRUE(scheduler->enqueue(later_waiter).ok());
     installReadinessAllocator([context, completed_stream](const MallocInfo& info) {
         return info.request_id == completed_stream->streamId() ? context : nullptr;
     });
@@ -660,14 +660,45 @@ TEST_F(FIFOSchedulerAsyncCacheTest, testScheduleOrdering_LoadDoneRejoinsWaitingT
     auto second = scheduler->schedule();
     ASSERT_TRUE(second.ok());
     ASSERT_EQ(second.value().streams.size(), 1);
-    EXPECT_EQ(second.value().streams.front(), older_waiter);
-    EXPECT_EQ(older_waiter->getStatus(), StreamState::RUNNING);
-    EXPECT_EQ(completed_stream->getStatus(), StreamState::WAITING);
+    EXPECT_EQ(second.value().streams.front(), completed_stream);
+    EXPECT_EQ(completed_stream->getStatus(), StreamState::RUNNING);
+    EXPECT_EQ(later_waiter->getStatus(), StreamState::WAITING);
     EXPECT_EQ(completed_stream->streamCacheResource().allocator_load_context_, nullptr);
     ASSERT_EQ(scheduler->waiting_streams_.size(), 1);
-    EXPECT_EQ(scheduler->waiting_streams_.front(), completed_stream);
+    EXPECT_EQ(scheduler->waiting_streams_.front(), later_waiter);
     EXPECT_EQ(scheduler->loading_cache_streams_.size(), 0);
     EXPECT_EQ(scheduler->runningStreamsSize(), 1);
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, testLoadingCacheDoesNotConsumeRunningUncachedTokenBudget) {
+    ModelConfig model_config;
+    model_config.max_seq_len = 8192;
+    RuntimeConfig runtime_config;
+    runtime_config.max_generate_batch_size                              = 4;
+    runtime_config.fifo_scheduler_config.max_batch_tokens_size          = 8192;
+    runtime_config.fifo_scheduler_config.max_batch_tokens_without_cache = 4;
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    auto              scheduler = std::make_shared<FIFOScheduler>(
+        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager_);
+
+    auto loading_stream = createStream({1, 2, 3, 4}, /*reuse_cache=*/true);
+    auto direct_stream  = createStream({5, 6}, /*reuse_cache=*/false);
+    auto context        = makeControlledAllocatorContext();
+    ASSERT_TRUE(scheduler->enqueue(loading_stream).ok());
+    ASSERT_TRUE(scheduler->enqueue(direct_stream).ok());
+    installReadinessAllocator([context, loading_stream](const MallocInfo& info) -> std::shared_ptr<AsyncContext> {
+        return info.request_id == loading_stream->streamId() ? context : nullptr;
+    });
+
+    // loading_stream enters LOADING_CACHE (4 tokens) and must NOT exhaust the
+    // 4-token max_batch_tokens_without_cache budget for direct_stream in this step.
+    auto result = scheduler->schedule();
+    ASSERT_TRUE(result.ok());
+    ASSERT_EQ(result.value().streams.size(), 1);
+    EXPECT_EQ(result.value().streams.front(), direct_stream);
+    EXPECT_EQ(loading_stream->getStatus(), StreamState::LOADING_CACHE);
+    EXPECT_EQ(direct_stream->getStatus(), StreamState::RUNNING);
 }
 
 TEST_F(FIFOSchedulerAsyncCacheTest, testLoadingGroupDoesNotBlockOrdinaryWaitingStreams) {

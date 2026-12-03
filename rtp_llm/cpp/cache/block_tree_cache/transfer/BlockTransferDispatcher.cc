@@ -169,7 +169,7 @@ std::shared_ptr<BlockTransferDispatcher::InflightTicket> BlockTransferDispatcher
 
 BlockTransferDispatcher::BlockTransferDispatcher(std::shared_ptr<PerRankBlockTransferEngine>   per_rank_engine,
                                                  std::shared_ptr<MultiRankBlockTransferEngine> multi_rank_engine,
-                                                 size_t                                        max_descriptors_per_batch):
+                                                 size_t max_descriptors_per_batch):
     per_rank_engine_(std::move(per_rank_engine)),
     multi_rank_engine_(std::move(multi_rank_engine)),
     max_descriptors_per_batch_(max_descriptors_per_batch),
@@ -202,10 +202,10 @@ void BlockTransferDispatcher::waitForTransfers() const {
 std::shared_ptr<TransferAsyncContext> BlockTransferDispatcher::executePerRank(TransferTask task) const {
     const auto numeric_trace_id = task.traceId();
     const auto trace_id         = std::to_string(numeric_trace_id);
-    RTP_LLM_LOG_INFO("transfer_lifecycle event=worker_execute_enter trace=%s request=%ld registry=%s",
-                     trace_id.c_str(),
-                     task.requestId().value_or(-1),
-                     task_registry_->epoch().c_str());
+    RTP_LLM_LOG_DEBUG("transfer_lifecycle event=worker_execute_enter trace=%s request=%ld registry=%s",
+                      trace_id.c_str(),
+                      task.requestId().value_or(-1),
+                      task_registry_->epoch().c_str());
     // Allocate the owner and its completion path before registering execution.
     // The safety callback owns the registry, not the dispatcher's business lifetime.
     const auto ticket  = trackTransfer();
@@ -493,14 +493,13 @@ void BlockTransferDispatcher::runTransfer(TransferTask         task,
     std::vector<DescriptorGroup> groups;
     for (size_t index = 0; index < descriptors.size(); ++index) {
         const auto& descriptor = descriptors[index];
-        const bool  separate   = task.operation == CacheTransferOperation::STORE && descriptor.target_tier == Tier::DISK;
-        const auto  group      = separate ?
-                                     groups.end() :
-                                     std::find_if(groups.begin(), groups.end(), [&descriptor](const DescriptorGroup& item) {
-                                      return item.source == descriptor.source_tier
-                                             && item.target == descriptor.target_tier
-                                             && item.group_set_id == descriptor.group_set_id;
-                                  });
+        const bool  separate = task.operation == CacheTransferOperation::STORE && descriptor.target_tier == Tier::DISK;
+        const auto  group    = separate ?
+                                   groups.end() :
+                                   std::find_if(groups.begin(), groups.end(), [&descriptor](const DescriptorGroup& item) {
+                                   return item.source == descriptor.source_tier && item.target == descriptor.target_tier
+                                          && item.group_set_id == descriptor.group_set_id;
+                               });
         if (group != groups.end()) {
             group->descriptors.push_back(descriptor);
             group->indices.push_back(index);
@@ -517,11 +516,11 @@ void BlockTransferDispatcher::runTransfer(TransferTask         task,
     };
     std::vector<Batch> batches;
     for (const auto& group : groups) {
-        const size_t batch_limit = max_descriptors_per_batch_ > 0 ? max_descriptors_per_batch_ : group.descriptors.size();
+        const size_t batch_limit =
+            max_descriptors_per_batch_ > 0 ? max_descriptors_per_batch_ : group.descriptors.size();
         for (size_t begin = 0; begin < group.descriptors.size(); begin += batch_limit) {
             const size_t end = std::min(begin + batch_limit, group.descriptors.size());
-            auto         subtask =
-                task.rpcSubtask({group.descriptors.begin() + begin, group.descriptors.begin() + end});
+            auto subtask     = task.rpcSubtask({group.descriptors.begin() + begin, group.descriptors.begin() + end});
             std::vector<size_t> indices(group.indices.begin() + begin, group.indices.begin() + end);
             batches.push_back({std::move(subtask), std::move(indices)});
         }

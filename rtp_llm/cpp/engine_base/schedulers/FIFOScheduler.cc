@@ -21,15 +21,10 @@ FIFOScheduler::FIFOScheduler(const RuntimeConfig&                   runtime_conf
                              const std::shared_ptr<KVCacheManager>& cache_manager,
                              const kmonitor::MetricsReporterPtr     metrics_reporter,
                              const int                              max_score_len):
-    FIFOSchedulerBase(runtime_config,
-                      model_config,
-                      pd_sep_config,
-                      parallelism_config,
-                      cache_manager,
-                      metrics_reporter),
+    FIFOSchedulerBase(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager, metrics_reporter),
     max_batch_kv_len_(static_cast<size_t>(std::max<int64_t>(runtime_config.fifo_scheduler_config.max_batch_kv_len, 0))),
-    max_batch_tokens_without_cache_(static_cast<size_t>(
-        std::max<int64_t>(runtime_config.fifo_scheduler_config.max_batch_tokens_without_cache, 0))),
+    max_batch_tokens_without_cache_(
+        static_cast<size_t>(std::max<int64_t>(runtime_config.fifo_scheduler_config.max_batch_tokens_without_cache, 0))),
     prefill_cp_size_(parallelism_config.prefill_cp_config.is_enabled() ?
                          static_cast<size_t>(std::max<int64_t>(parallelism_config.tp_size, 1)) :
                          1) {
@@ -164,7 +159,7 @@ bool FIFOScheduler::evaluateRunningBatch(const ScheduleRuntime&   schedule_runti
         return false;
     }
 
-    return fitsPrefillTokenLimits(admitted_stream_count,
+    return fitsPrefillTokenLimits(schedule_runtime.admitted_running_stream_count,
                                   schedule_runtime.admitted_prefill_token_size_with_cache,
                                   schedule_runtime.admitted_prefill_token_size_without_cache,
                                   schedule_runtime.admitted_prefill_max_seq_len_with_cache,
@@ -210,8 +205,7 @@ bool FIFOScheduler::evaluateRunningBatch(const std::list<GenerateStreamPtr>& str
                                   new_stream);
 }
 
-bool FIFOScheduler::evaluateRunningMemory(const list<GenerateStreamPtr>& streams,
-                                          const GenerateStreamPtr&       new_stream) {
+bool FIFOScheduler::evaluateRunningMemory(const list<GenerateStreamPtr>& streams, const GenerateStreamPtr& new_stream) {
     // FIFOScheduler's own scheduling loop uses the counter-based evaluateRunningBatch();
     // this list-based FIFOSchedulerBase entry point delegates to the list overload so
     // both paths agree.
@@ -358,13 +352,10 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
     last_admitted_context_token_size_ = 0;
     last_waiting_oldest_age_us_       = 0;
     if (!waiting_streams.empty()) {
-        auto oldest_enqueue_time_us = (*std::min_element(waiting_streams.begin(),
-                                                         waiting_streams.end(),
-                                                         [](const auto& lhs, const auto& rhs) {
-                                                             return lhs->schedulerEnqueueTimeUs()
-                                                                    < rhs->schedulerEnqueueTimeUs();
-                                                         }))
-                                          ->schedulerEnqueueTimeUs();
+        auto oldest_enqueue_time_us =
+            (*std::min_element(waiting_streams.begin(), waiting_streams.end(), [](const auto& lhs, const auto& rhs) {
+                return lhs->schedulerEnqueueTimeUs() < rhs->schedulerEnqueueTimeUs();
+            }))->schedulerEnqueueTimeUs();
         last_waiting_oldest_age_us_ =
             std::max<int64_t>(0, autil::TimeUtility::currentTimeInMicroSeconds() - oldest_enqueue_time_us);
     }
@@ -397,6 +388,7 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
             continue;
         }
         ++schedule_runtime.admitted_stream_count;
+        ++schedule_runtime.admitted_running_stream_count;
         schedule_runtime.admitted_prefill_token_size_with_cache += prefillTokenCostWithCache(stream);
         schedule_runtime.admitted_prefill_max_seq_len_with_cache =
             std::max(schedule_runtime.admitted_prefill_max_seq_len_with_cache, prefillSeqLenWithCache(stream));
@@ -469,22 +461,26 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
                 has_execution_mode      = true;
                 scheduling_prefill_only = prefill_only;
             }
-            // Admission limits cover every stream that made progress in this
-            // round, including an async cache load. Otherwise multiple pending
-            // loads can oversubscribe max_generate_batch_size before any one of
-            // them reaches RUNNING.
+            // Admission batch/KV limits cover every stream that made progress in this
+            // round, including an async cache load, so pending loads cannot oversubscribe
+            // max_generate_batch_size or max_inited_kv_cache_streams. Execution token
+            // budgets only charge streams actually entering RUNNING this step; LOADING_CACHE
+            // streams do not execute yet and have not published host reuse lengths.
             ++schedule_runtime.admitted_stream_count;
-            schedule_runtime.admitted_prefill_token_size_with_cache += prefillTokenCostWithCache(stream);
-            schedule_runtime.admitted_prefill_max_seq_len_with_cache =
-                std::max(schedule_runtime.admitted_prefill_max_seq_len_with_cache, prefillSeqLenWithCache(stream));
-            schedule_runtime.admitted_prefill_sequence_count += static_cast<size_t>(stream->currentBatchSize());
             if (kv_initialized) {
                 ++schedule_runtime.newly_inited_kv_streams;
             }
-            if (stream->isContextStream()) {
-                ++last_admitted_context_batch_size_;
-                last_admitted_context_token_size_ += stream->contextLength();
-                schedule_runtime.admitted_prefill_token_size_without_cache += prefillTokenCostWithoutCache(stream);
+            if (new_state == StreamState::RUNNING) {
+                ++schedule_runtime.admitted_running_stream_count;
+                schedule_runtime.admitted_prefill_token_size_with_cache += prefillTokenCostWithCache(stream);
+                schedule_runtime.admitted_prefill_max_seq_len_with_cache =
+                    std::max(schedule_runtime.admitted_prefill_max_seq_len_with_cache, prefillSeqLenWithCache(stream));
+                schedule_runtime.admitted_prefill_sequence_count += static_cast<size_t>(stream->currentBatchSize());
+                if (stream->isContextStream()) {
+                    ++last_admitted_context_batch_size_;
+                    last_admitted_context_token_size_ += stream->contextLength();
+                    schedule_runtime.admitted_prefill_token_size_without_cache += prefillTokenCostWithoutCache(stream);
+                }
             }
         }
 

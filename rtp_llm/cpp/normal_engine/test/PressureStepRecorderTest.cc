@@ -117,4 +117,21 @@ TEST(PressureStepRecorderTest, DisabledEmptyAndIncompleteStepsDoNotAdvanceCursor
     EXPECT_EQ(page.records.front().step_id, 1025);
     EXPECT_EQ(page.next_sequence, 1027);
 }
+
+TEST(PressureStepRecorderTest, PreservesGpuEventTimings) {
+    PressureStepRecorder recorder(4);
+    recorder.enable("s");
+    PressureStepRecord record;
+    record.step_id        = 1;
+    record.context_batch  = 1;
+    record.tokens         = 128;
+    record.complete       = true;
+    record.gpu_forward_ns = 12345678;
+    record.gpu_done_ns    = 987654321;
+    recorder.append(record);
+    auto page = recorder.read("s", 0, 10);
+    ASSERT_EQ(page.records.size(), 1u);
+    EXPECT_EQ(page.records.front().gpu_forward_ns, 12345678);
+    EXPECT_EQ(page.records.front().gpu_done_ns, 987654321);
+}
 }  // namespace rtp_llm

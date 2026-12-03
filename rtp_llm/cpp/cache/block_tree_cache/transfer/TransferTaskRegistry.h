@@ -303,12 +303,12 @@ private:
                                      state == State::RUNNING     ? "RUNNING" :
                                      state == State::REJECTED    ? "REJECTED" :
                                                                    "UNKNOWN";
-            RTP_LLM_LOG_INFO("transfer_lifecycle event=registry_%s trace=%s registry=%s state=%s result=%s",
-                             event,
-                             trace_id.c_str(),
-                             epoch_.c_str(),
-                             state_name,
-                             result);
+            RTP_LLM_LOG_DEBUG("transfer_lifecycle event=registry_%s trace=%s registry=%s state=%s result=%s",
+                              event,
+                              trace_id.c_str(),
+                              epoch_.c_str(),
+                              state_name,
+                              result);
         } catch (...) {
             // In particular, logging must not interrupt the safety callback.
         }

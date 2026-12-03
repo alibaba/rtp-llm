@@ -57,6 +57,16 @@ void holdSamplerInputHostBuffers(TensorHolder& holder, const SamplerInputs& inpu
 NormalExecutor::ModelFactory NormalExecutor::test_model_factory = nullptr;
 
 NormalExecutor::~NormalExecutor() {
+#if USING_CUDA
+    if (pressure_gpu_start_event_) {
+        cudaEventDestroy(pressure_gpu_start_event_);
+        pressure_gpu_start_event_ = nullptr;
+    }
+    if (pressure_gpu_end_event_) {
+        cudaEventDestroy(pressure_gpu_end_event_);
+        pressure_gpu_end_event_ = nullptr;
+    }
+#endif
     cudaProfilerEnd();
 }
 
@@ -421,6 +431,36 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
                                                      model_input.kv_cache_copy_token_lengths);
         }
     }
+    bool pressure_gpu_events_recorded = false;
+    bool pressure_pending_append      = false;
+    auto finalize_pressure_record     = [&](bool read_gpu_events) {
+        if (!pressure_pending_append || !pressure_record) {
+            return;
+        }
+        pressure_pending_append = false;
+#if USING_CUDA
+        if (read_gpu_events && pressure_gpu_events_recorded && pressure_gpu_start_event_ && pressure_gpu_end_event_) {
+            if (cudaEventQuery(pressure_gpu_end_event_) == cudaSuccess
+                || cudaEventSynchronize(pressure_gpu_end_event_) == cudaSuccess) {
+                float elapsed_ms = 0.0f;
+                if (cudaEventElapsedTime(&elapsed_ms, pressure_gpu_start_event_, pressure_gpu_end_event_) == cudaSuccess
+                    && elapsed_ms >= 0.0f) {
+                    pressure_record->gpu_forward_ns = static_cast<int64_t>(elapsed_ms * 1e6);
+                    pressure_record->gpu_done_ns    = pressureClockNs(CLOCK_MONOTONIC);
+                }
+            }
+        }
+#else
+        (void)read_gpu_events;
+#endif
+        pressure_recorder_->append(std::move(*pressure_record));
+    };
+    struct PressureAppendGuard {
+        decltype(finalize_pressure_record)& fn;
+        ~PressureAppendGuard() {
+            fn(false);
+        }
+    } pressure_append_guard{finalize_pressure_record};
     {
         bool force = tp_rank_ == 0 && enable_detail_log_;
         if (force) {
@@ -472,9 +512,37 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
             pressure_record->forward_enter_ns     = pressureClockNs(CLOCK_MONOTONIC);
             pressure_record->forward_enter_cpu_ns = pressureClockNs(CLOCK_THREAD_CPUTIME_ID);
             pressure_recorder_->begin(*pressure_record);
+#if USING_CUDA
+            if (torch::cuda::is_available()) {
+                if (!pressure_gpu_start_event_) {
+                    if (cudaEventCreate(&pressure_gpu_start_event_) != cudaSuccess) {
+                        pressure_gpu_start_event_ = nullptr;
+                    }
+                }
+                if (!pressure_gpu_end_event_) {
+                    if (cudaEventCreate(&pressure_gpu_end_event_) != cudaSuccess) {
+                        pressure_gpu_end_event_ = nullptr;
+                    }
+                }
+                if (pressure_gpu_start_event_ && pressure_gpu_end_event_) {
+                    if (cudaEventRecord(pressure_gpu_start_event_, cuda_graph::graphGetCurrentStream().stream())
+                        == cudaSuccess) {
+                        pressure_gpu_events_recorded = true;
+                    }
+                }
+            }
+#endif
         }
         try {
             model_output = std::move(model_->forward(model_input));
+#if USING_CUDA
+            if (pressure_gpu_events_recorded && pressure_gpu_end_event_) {
+                if (cudaEventRecord(pressure_gpu_end_event_, cuda_graph::graphGetCurrentStream().stream())
+                    != cudaSuccess) {
+                    pressure_gpu_events_recorded = false;
+                }
+            }
+#endif
             pressure_step_scope.reset();
             pressure_nvtx_scope.reset();
         } catch (...) {
@@ -488,7 +556,7 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
             pressure_record->forward_return_ns     = pressureClockNs(CLOCK_MONOTONIC);
             pressure_record->end_ns                = pressure_record->forward_return_ns;
             pressure_record->complete              = true;
-            pressure_recorder_->append(std::move(*pressure_record));
+            pressure_pending_append                = true;
         }
         executor_collector.model_forward_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
@@ -500,6 +568,7 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
 
     if (auto capture_error = model_->takeDeferredHiddenStateCaptureError(); capture_error.has_value()) {
         cudaSyncAndCheck();
+        finalize_pressure_record(true);
         model_->releaseBuffers();
         for (const auto& stream : streams) {
             stream->reportError(ErrorCode::EXECUTION_EXCEPTION, *capture_error);
@@ -520,8 +589,18 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
     }
 
     if (tp_rank_ > 0 || warm_up_ || streams.size() == 0) {
-        // Make all model streams quiescent before releasing borrowed buffers.
-        cudaSyncAndCheck();
+        // Make the active compute stream quiescent before releasing borrowed buffers.
+        // Avoid device-wide cudaDeviceSynchronize() on steady-state non-root ranks so
+        // unrelated background KV transfer streams (H2D load / D2H eviction) can overlap.
+        if (warm_up_) {
+            cudaSyncAndCheck();
+        } else {
+            cuda_graph::graphGetCurrentStream().synchronize();
+#if USING_CUDA
+            check_cuda_error();
+#endif
+        }
+        finalize_pressure_record(true);
         // Warmup does not launch dispatch workers; non-root streams are empty.
         finish_snapshot_gather();
         model_->releaseBuffers();
@@ -614,7 +693,10 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         int64_t      start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
         absl::Status result;
         if (zero_token_batch) {
-            cudaSyncAndCheck();
+            cuda_graph::graphGetCurrentStream().synchronize();
+#if USING_CUDA
+            check_cuda_error();
+#endif
             result = batch_stream_processor_->dispatchPrefillOnly(stream_groups,
                                                                   model_output.generation_prefill_cuda_graph_status);
         } else {
@@ -624,6 +706,7 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
             }
             result = batch_stream_processor_->dispatch(stream_groups, merge_outputs);
         }
+        finalize_pressure_record(true);
         executor_collector.dispatch_output_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
         int64_t tps_execute_time_us           = autil::TimeUtility::currentTimeInMicroSeconds() - schedule_time_us;
         if (tps_execute_time_us <= 0) {
@@ -900,7 +983,7 @@ void NormalExecutor::publishNormalDeviceState(const StreamGroups& stream_groups,
         // next epoch before launching this round's worker, while host history
         // is still exclusively ours. A context reset must not reuse an old
         // snapshot length merely because the stream object survived.
-        const auto& prev_state = stream->getNormalAsyncDeviceState();
+        const auto& prev_state       = stream->getNormalAsyncDeviceState();
         const int   cur_real_seq_len = stream->seqLength();
 
         torch::Tensor cur_seq_len_gpu;

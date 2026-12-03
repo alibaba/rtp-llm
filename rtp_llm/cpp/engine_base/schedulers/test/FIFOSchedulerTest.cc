@@ -337,10 +337,9 @@ TEST_F(FIFOSchedulerTest, testSimple) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
     std::shared_ptr<GenerateInput> query = make_shared<GenerateInput>();
     query->input_ids                     = torch::tensor({1}, torch::kInt32);
     query->generate_config               = makeTestGenerateConfig();
@@ -380,10 +379,9 @@ TEST_F(FIFOSchedulerTest, testInitKVCacheLackMem) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
     std::shared_ptr<GenerateInput> query = make_shared<GenerateInput>();
     query->input_ids                     = torch::tensor({1, 2, 3}, torch::kInt32);
     query->generate_config               = makeTestGenerateConfig();
@@ -412,10 +410,9 @@ TEST_F(FIFOSchedulerTest, testMaxInitedKVCacheStreamsBlocksNewInit) {
     runtime_config.max_generate_batch_size                           = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size       = 8192;
     runtime_config.fifo_scheduler_config.max_inited_kv_cache_streams = 1;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto make_stream = [&]() {
         std::shared_ptr<GenerateInput> query = make_shared<GenerateInput>();
@@ -458,10 +455,9 @@ TEST_F(FIFOSchedulerTest, testRejectInputWithoutSpeculativeReserveSpace) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto make_stream = [&](size_t input_len) {
         std::shared_ptr<GenerateInput> query = make_shared<GenerateInput>();
@@ -501,10 +497,9 @@ TEST_F(FIFOSchedulerTest, testRejectSpeculativeTailWithoutReserveSpace) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     const size_t gamma        = 3;
     const size_t reserve_step = gamma + 1;
@@ -543,10 +538,9 @@ TEST_F(FIFOSchedulerTest, testDSparkGammaThreeReservesThreeWindows) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     const size_t gamma        = 3;
     const size_t reserve_step = 3 * gamma;
@@ -585,10 +579,9 @@ TEST_F(FIFOSchedulerTest, testIncrKVCacheLackMem) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
     std::shared_ptr<GenerateInput> query = make_shared<GenerateInput>();
     query->input_ids                     = torch::tensor({1, 2, 3, 4}, torch::kInt32);
     query->generate_config               = makeTestGenerateConfig(0);
@@ -639,10 +632,9 @@ TEST_F(FIFOSchedulerTest, testInitKVCacheRejectedByReserveBlocks) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     // Need 6 blocks. With reserve=5 blocks and available=10 blocks, init malloc should be rejected.
     std::shared_ptr<GenerateInput> query = make_shared<GenerateInput>();
@@ -693,10 +685,9 @@ TEST_F(FIFOSchedulerTest, testReserveBlocksOnlyAffectInitMallocNotIncrMalloc) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     // Init need 4 blocks, should pass: 10 >= 4 + 5.
     std::shared_ptr<GenerateInput> query = make_shared<GenerateInput>();
@@ -736,10 +727,9 @@ TEST_F(FIFOSchedulerTest, testReuseCache) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     std::shared_ptr<GenerateInput> query = make_shared<GenerateInput>();
     query->input_ids                     = torch::tensor({1, 2, 3, 4, 5}, torch::kInt32);
@@ -807,10 +797,9 @@ TEST_F(FIFOSchedulerTest, testMaxContextBatchSize) {
     runtime_config.max_generate_batch_size                      = 1;
     runtime_config.fifo_scheduler_config.max_context_batch_size = 1;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size  = 100;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     {
         // test normalcase
@@ -901,10 +890,9 @@ TEST_F(FIFOSchedulerTest, testCheckInputLengthIgnoresBatchSizeFanOut) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 100;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     {
         // num_return_sequences fan-out: input_len 7 * batch 20 = 140 > 100, but accepted.
@@ -958,11 +946,10 @@ TEST_F(FIFOSchedulerTest, testCpForceSinglePrefillConfig) {
         runtime_config.max_generate_batch_size                       = 100;
         runtime_config.fifo_scheduler_config.max_batch_tokens_size   = 8192;
         runtime_config.fifo_scheduler_config.cp_force_single_prefill = cp_force_single_prefill;
-        PDSepConfig         pd_sep_config;
-        ParallelismConfig   parallelism_config;
+        PDSepConfig       pd_sep_config;
+        ParallelismConfig parallelism_config;
         parallelism_config.prefill_cp_config.method = CPRotateMethod::ALL_GATHER;
-        FIFOScheduler scheduler(
-            runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+        FIFOScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
         vector<GenerateStreamPtr> streams;
         for (size_t i = 0; i < 2; ++i) {
@@ -1009,7 +996,7 @@ TEST_F(FIFOSchedulerTest, LinearHistoryAdmissionAllowsLongGenerationWithinPhysic
         const auto [reclaim, tail_only] = flags;
         SCOPED_TRACE(testing::Message() << "reclaim=" << reclaim << " tail=" << tail_only);
         auto config                        = test::makeSimpleHybridMhaCacheConfig(4, 45, 2, DataType::TYPE_FP16);
-        config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
+        config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
         config.enable_linear_cache_reclaim = reclaim;
         config.pool_block_weights          = {{"full1", 7}, {"linear", 2}};
         config.finalizeBlockNums(7, RuntimeConfig{});
@@ -1022,12 +1009,9 @@ TEST_F(FIFOSchedulerTest, LinearHistoryAdmissionAllowsLongGenerationWithinPhysic
         resources.runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "0";
         auto pd_config                                                       = makePDFusionPDSepConfig();
         pd_config.decode_linear_tail_only                                    = tail_only;
-        PDFusionRatioScheduler scheduler(resources.runtime_config,
-                                         resources.model_config,
-                                         pd_config,
-                                         ParallelismConfig{},
-                                         resources.cache_manager);
-        auto                   running =
+        PDFusionRatioScheduler scheduler(
+            resources.runtime_config, resources.model_config, pd_config, ParallelismConfig{}, resources.cache_manager);
+        auto running =
             makeStream({1, 2}, resources.model_config, resources.runtime_config, resources.resource_context, 41);
         auto candidate =
             makeStream({3, 4}, resources.model_config, resources.runtime_config, resources.resource_context, 41);
@@ -1105,7 +1089,7 @@ TEST_F(FIFOSchedulerTest, PDLinearTailSwitchCombinationsFinishLongRequestsWithin
             SCOPED_TRACE(testing::Message()
                          << "reclaim=" << reclaim << " tail=" << tail_only << " reserve_step=" << reserve_step);
             auto config                        = test::makeSimpleHybridMhaCacheConfig(4, 67, 2, DataType::TYPE_FP16);
-            config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
+            config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
             config.enable_linear_cache_reclaim = reclaim;
             config.pool_block_weights          = {{"full1", 10}, {"linear", 1}};
             // Each MTP stream retains 23 blocks; incremental allocation needs
@@ -1232,7 +1216,7 @@ TEST_F(FIFOSchedulerTest, WeightedPoolsWaitForExhaustedPoolAndReadmitAfterCancel
     for (const std::string limiting_tag : {"full1", "linear"}) {
         SCOPED_TRACE(limiting_tag);
         auto config                             = test::makeSimpleHybridMhaCacheConfig(4, 5, 1, DataType::TYPE_FP16);
-        config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
+        config.reuse_cache_tail_blocks          = std::numeric_limits<int>::max();
         config.pool_block_weights               = {{"full1", 3}, {"linear", 3}};
         config.pool_block_weights[limiting_tag] = 1;
         config.finalizeBlockNums(5, RuntimeConfig{});
@@ -1291,9 +1275,9 @@ TEST_F(FIFOSchedulerTest, WeightedPoolLifecycleAdmissionCannotBorrowAnotherPools
     // forbid overlap.
     for (const std::string limiting_tag : {"full1", "linear", ""}) {
         SCOPED_TRACE(limiting_tag.empty() ? "balanced" : limiting_tag);
-        auto config               = test::makeSimpleHybridMhaCacheConfig(4, 5, 1, DataType::TYPE_FP16);
+        auto config                    = test::makeSimpleHybridMhaCacheConfig(4, 5, 1, DataType::TYPE_FP16);
         config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
-        config.pool_block_weights = {{"full1", 4}, {"linear", 4}};
+        config.pool_block_weights      = {{"full1", 4}, {"linear", 4}};
         if (!limiting_tag.empty()) {
             config.pool_block_weights[limiting_tag] = 1;
         }
@@ -1339,7 +1323,7 @@ TEST_F(FIFOSchedulerTest, WeightedPoolsRemainSubjectToPerPoolReserveOnAdmission)
     for (const std::string limiting_tag : {"full1", "linear"}) {
         SCOPED_TRACE(limiting_tag);
         auto config                             = test::makeSimpleHybridMhaCacheConfig(4, 9, 1, DataType::TYPE_FP16);
-        config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
+        config.reuse_cache_tail_blocks          = std::numeric_limits<int>::max();
         config.pool_block_weights               = {{"full1", 3}, {"linear", 3}};
         config.pool_block_weights[limiting_tag] = 1;
         config.finalizeBlockNums(9, RuntimeConfig{});
@@ -1382,7 +1366,7 @@ TEST_F(FIFOSchedulerTest, WeightedPoolsRemainSubjectToPerPoolReserveOnAdmission)
 
 TEST_F(FIFOSchedulerTest, LinearHistoryAdmissionStillChargesEntirePrefill) {
     auto config                        = test::makeSimpleLinearCacheConfig(1, 9, 2, DataType::TYPE_FP16);
-    config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
+    config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
     config.enable_linear_cache_reclaim = true;
     auto resources                     = makeSchedulerResources(config, 2);
     ASSERT_TRUE(resources.cache_manager->init());
@@ -1417,7 +1401,7 @@ TEST_F(FIFOSchedulerTest, LinearHistoryAdmissionDrainsCommittedReferencesBeforeC
     for (bool reclaim : {false, true}) {
         SCOPED_TRACE(reclaim);
         auto config                        = test::makeSimpleLinearCacheConfig(1, 9, 2, DataType::TYPE_FP16);
-        config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
+        config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
         config.enable_linear_cache_reclaim = reclaim;
         auto resources                     = makeSchedulerResources(config, 2);
         ASSERT_TRUE(resources.cache_manager->init());
@@ -1473,7 +1457,7 @@ TEST_F(FIFOSchedulerTest, LinearHistoryAdmissionDrainsCommittedReferencesBeforeC
 
 TEST_F(FIFOSchedulerTest, LinearHistoryAdmissionJoinsPendingWorkerWithoutHoldingStreamMutex) {
     auto config                        = test::makeSimpleLinearCacheConfig(1, 9, 2, DataType::TYPE_FP16);
-    config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
+    config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
     config.enable_linear_cache_reclaim = true;
     auto resources                     = makeSchedulerResources(config, 2);
     ASSERT_TRUE(resources.cache_manager->init());
@@ -1530,8 +1514,8 @@ TEST_F(FIFOSchedulerTest, LinearHistoryAdmissionJoinsPendingWorkerWithoutHolding
     scheduler.stop();
 }
 
-void FIFOSchedulerTest::verifySchedulersPartitionMixedExecutionModes(int first_max_new_tokens,
-                                                                     int second_max_new_tokens,
+void FIFOSchedulerTest::verifySchedulersPartitionMixedExecutionModes(int  first_max_new_tokens,
+                                                                     int  second_max_new_tokens,
                                                                      bool with_group_metadata) {
     ModelConfig model_config;
     model_config.max_seq_len                  = 8192;
@@ -1540,8 +1524,8 @@ void FIFOSchedulerTest::verifySchedulersPartitionMixedExecutionModes(int first_m
     runtime_config.max_generate_batch_size                                         = 2;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size                     = 8192;
     runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_batch_size = 2;
-    PDSepConfig         pd_sep_config                                              = makePDFusionPDSepConfig();
-    ParallelismConfig   parallelism_config;
+    PDSepConfig       pd_sep_config                                                = makePDFusionPDSepConfig();
+    ParallelismConfig parallelism_config;
 
     const auto make_stream = [&](const std::vector<int>& ids,
                                  const ResourceContext&  resource_context,
@@ -1584,10 +1568,9 @@ void FIFOSchedulerTest::verifySchedulersPartitionMixedExecutionModes(int first_m
         ASSERT_TRUE(cache_manager->init());
         ResourceContext resource_context;
         resource_context.cache_manager = cache_manager;
-        FIFOScheduler scheduler(
-            runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
-        auto first  = make_stream({1, 2}, resource_context, first_max_new_tokens);
-        auto second = make_stream({3, 4}, resource_context, second_max_new_tokens);
+        FIFOScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+        auto          first  = make_stream({1, 2}, resource_context, first_max_new_tokens);
+        auto          second = make_stream({3, 4}, resource_context, second_max_new_tokens);
         ASSERT_TRUE(enqueueIndividually(scheduler, {first, second}));
 
         ASSERT_NO_FATAL_FAILURE(verifyOnlyScheduledStream(scheduler, first));
@@ -1929,7 +1912,7 @@ TEST_F(FIFOSchedulerTest, testBatchDecodeSchedulerRunsReadyStreamWhenPeerFailsKv
     ASSERT_TRUE(cache_manager->init());
     BatchDecodeScheduler scheduler(runtime_config, cache_manager, nullptr);
 
-    auto ready   = makeStream({1, 2, 3}, model_config, runtime_config, resource_context, /*max_new_tokens=*/2);
+    auto ready    = makeStream({1, 2, 3}, model_config, runtime_config, resource_context, /*max_new_tokens=*/2);
     auto rejected = makeStream({4, 5, 6}, model_config, runtime_config, resource_context, /*max_new_tokens=*/2);
     ASSERT_TRUE(enqueueIndividually(scheduler, {ready, rejected}));
 
@@ -1954,9 +1937,8 @@ TEST_F(FIFOSchedulerTest, testFIFOAdmissionModeStillIncludesRunningStream) {
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     PDSepConfig pd_sep_config;
     pd_sep_config.role_type = RoleType::DECODE;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto running = makeStream({1, 2}, model_config, runtime_config, resource_context, /*max_new_tokens=*/2);
     ASSERT_TRUE(scheduler.enqueue(running).ok());
@@ -1981,9 +1963,8 @@ TEST_F(FIFOSchedulerTest, testFIFOAsyncLoadAdmissionStillSelectsExecutionMode) {
     auto        load_context = setupPendingCacheLoad(cache_manager);
     PDSepConfig pd_sep_config;
     pd_sep_config.role_type = RoleType::PREFILL;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto generation = makeStream({1, 2}, model_config, runtime_config, resource_context, /*max_new_tokens=*/1);
     generation->generateConfig()->reuse_cache         = true;
@@ -1999,23 +1980,26 @@ TEST_F(FIFOSchedulerTest, testFIFOAsyncLoadAdmissionStillSelectsExecutionMode) {
     EXPECT_FALSE(prefill_only->hasEvent(StreamEvents::CanRun));
     EXPECT_EQ(prefill_only->curBlocksNum(), 0);
 
-    // Successful load admission owns the first round's mode, not the next round's queue order.
+    // Completed cache-loaded streams are prioritized ahead of un-admitted waiters while
+    // still re-entering normal execution-mode admission.
     ASSERT_TRUE(load_context->settle(true));
-    auto prefill = scheduler.schedule();
-    ASSERT_TRUE(prefill.ok());
-    ASSERT_EQ(prefill->streams.size(), 1);
-    EXPECT_EQ(prefill->streams.front(), prefill_only);
-    EXPECT_EQ(generation->getStatus(), StreamState::WAITING);
-    ASSERT_EQ(scheduler.waiting_streams_.size(), 1);
-    EXPECT_EQ(scheduler.waiting_streams_.front(), generation);
-
-    prefill_only->reportEvent(StreamEvents::GenerateDone);
     auto loaded = scheduler.schedule();
     ASSERT_TRUE(loaded.ok());
     ASSERT_EQ(loaded->streams.size(), 1);
     EXPECT_EQ(loaded->streams.front(), generation);
     EXPECT_EQ(generation->getStatus(), StreamState::RUNNING);
     EXPECT_FALSE(generation->hasError());
+    EXPECT_EQ(prefill_only->getStatus(), StreamState::WAITING);
+    ASSERT_EQ(scheduler.waiting_streams_.size(), 1);
+    EXPECT_EQ(scheduler.waiting_streams_.front(), prefill_only);
+
+    generation->reportEvent(StreamEvents::GenerateDone);
+    auto prefill = scheduler.schedule();
+    ASSERT_TRUE(prefill.ok());
+    ASSERT_EQ(prefill->streams.size(), 1);
+    EXPECT_EQ(prefill->streams.front(), prefill_only);
+    EXPECT_EQ(prefill_only->getStatus(), StreamState::RUNNING);
+    EXPECT_FALSE(prefill_only->hasError());
     EXPECT_EQ(scheduler.waitingStreamsSize(), 0);
 }
 
@@ -2036,9 +2020,8 @@ TEST_F(FIFOSchedulerTest, testFIFOFailedAdmissionDoesNotSelectExecutionMode) {
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     PDSepConfig pd_sep_config;
     pd_sep_config.role_type = RoleType::PREFILL;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto oversized    = makeStream({1, 2, 3, 4, 5, 6}, model_config, runtime_config, resource_context);
     auto prefill_only = makeStream({7, 8}, model_config, runtime_config, resource_context, /*max_new_tokens=*/0);
@@ -2064,9 +2047,8 @@ TEST_F(FIFOSchedulerTest, testFIFORetryableKVShortageDoesNotBlockLoadedOppositeM
     auto        load_context = setupPendingCacheLoad(cache_manager);
     PDSepConfig pd_sep_config;
     pd_sep_config.role_type = RoleType::PREFILL;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     // B owns real KV while only allocator readiness is controlled by the test.
     auto generation = makeStream({1, 2}, model_config, runtime_config, resource_context, /*max_new_tokens=*/1);
@@ -2131,8 +2113,7 @@ TEST_F(FIFOSchedulerTest, testPDFusionLoadedOppositeModeWaitsForItsOwnPrefillRou
     auto                   load_context  = setupPendingCacheLoad(cache_manager);
     PDSepConfig            pd_sep_config = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto generation = makeStream({1, 2}, model_config, runtime_config, resource_context, /*max_new_tokens=*/1);
     generation->generateConfig()->reuse_cache         = true;
@@ -2251,8 +2232,7 @@ TEST_F(FIFOSchedulerTest, testPDFusionSinglePrefillGateDoesNotStarveBlockHolding
     auto                   load_context  = setupPendingCacheLoad(cache_manager);
     PDSepConfig            pd_sep_config = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     // B holds two real blocks while its async cache load is pending.
     auto generation = makeStream({1, 2}, model_config, runtime_config, resource_context, /*max_new_tokens=*/1);
@@ -2276,8 +2256,7 @@ TEST_F(FIFOSchedulerTest, testPDFusionSinglePrefillGateDoesNotStarveBlockHolding
     ASSERT_TRUE(load_context->settle(true));
     auto ready = scheduler.schedule();
     ASSERT_TRUE(ready.ok());
-    ASSERT_EQ(ready->streams.size(), 1)
-        << "the block-holding waiter must take the single-prefill slot";
+    ASSERT_EQ(ready->streams.size(), 1) << "the block-holding waiter must take the single-prefill slot";
     EXPECT_EQ(ready->streams.front(), generation);
     EXPECT_EQ(generation->getStatus(), StreamState::RUNNING);
     EXPECT_FALSE(generation->hasError());
@@ -2439,8 +2418,7 @@ TEST_F(FIFOSchedulerTest, testPDFusionPrefillModeIgnoresRunningDecodeForComplete
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "0";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto running = makeStream({1, 2}, model_config, runtime_config, resource_context, /*max_new_tokens=*/4);
     ASSERT_TRUE(scheduler.enqueue(running).ok());
@@ -2509,14 +2487,13 @@ TEST_F(FIFOSchedulerTest, testSchedulersRejectMixedForceBatchGroupAtomically) {
     runtime_config.max_generate_batch_size                                         = 2;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size                     = 8192;
     runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_batch_size = 2;
-    PDSepConfig         pd_sep_config                                              = makePDFusionPDSepConfig();
-    ParallelismConfig   parallelism_config;
+    PDSepConfig       pd_sep_config                                                = makePDFusionPDSepConfig();
+    ParallelismConfig parallelism_config;
     // Mixed modes are rejected at the explicit enqueueGroup entry point for every scheduler.
     PDFusionRatioScheduler base_scheduler(
         runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
     BatchDecodeScheduler batch_decode_scheduler(runtime_config, cache_manager, nullptr);
-    FIFOScheduler        fifo_scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    FIFOScheduler        fifo_scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto streamsInOrder =
         [](const GenerateStreamPtr& prefill_only, const GenerateStreamPtr& generation, bool generation_first) {
@@ -2569,8 +2546,7 @@ TEST_F(FIFOSchedulerTest, testPrefillFirstAlternation) {
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "1";  // strict alternation
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto s1 = makeStream({1, 2}, model_config, runtime_config, resource_context);
     ASSERT_TRUE(scheduler.enqueue(s1).ok());
@@ -2619,8 +2595,7 @@ TEST_F(FIFOSchedulerTest, testDecodeHeavyCadence) {
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "3";  // 1 prefill : 3 decode
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto s1 = makeStream({1, 2}, model_config, runtime_config, resource_context);
     ASSERT_TRUE(scheduler.enqueue(s1).ok());
@@ -2664,8 +2639,7 @@ TEST_F(FIFOSchedulerTest, testDecodeRoundReapsErroredWaitingStream) {
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "3";  // keep s2 waiting during decode rounds
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto s1 = makeStream({1, 2}, model_config, runtime_config, resource_context);
     ASSERT_TRUE(scheduler.enqueue(s1).ok());
@@ -2750,8 +2724,7 @@ TEST_F(FIFOSchedulerTest, testDecodeHeavyCadenceSeedsAfterInFlightDrains) {
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "3";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto s1 = makeStream({1, 2}, model_config, runtime_config, resource_context);
     ASSERT_TRUE(scheduler.enqueue(s1).ok());
@@ -2790,8 +2763,7 @@ TEST_F(FIFOSchedulerTest, testPrefillHeavyCadence) {
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "1/3";  // 3 prefill : 1 decode
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     // Enqueue ONE stream right before each of the 3 prefill rounds so each admits exactly one,
     // accumulating in the pending pool (multi-admit would otherwise grab all at once).
@@ -2849,8 +2821,7 @@ TEST_F(FIFOSchedulerTest, testLargeStepDecodeFirst) {
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "20000";  // legacy decode-drain
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto s1 = makeStream({1, 2}, model_config, runtime_config, resource_context);
     ASSERT_TRUE(scheduler.enqueue(s1).ok());
@@ -2891,8 +2862,7 @@ TEST_F(FIFOSchedulerTest, testZeroRatioTriesPrefillBeforeDecode) {
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "0";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto s1 = makeStream({1, 2}, model_config, runtime_config, resource_context);
     ASSERT_TRUE(scheduler.enqueue(s1).ok());
@@ -2929,8 +2899,7 @@ TEST_F(FIFOSchedulerTest, testConcurrencyCapCountsPending) {
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "1/100";  // very prefill-heavy
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     std::vector<std::shared_ptr<GenerateStream>> streams;
     for (int i = 0; i < 4; ++i) {
@@ -2971,8 +2940,7 @@ TEST_F(FIFOSchedulerTest, testZeroRatioFallsBackToDecodeWhenKvAdmissionRejectsAl
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "0";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto running = makeStream({1}, model_config, runtime_config, resource_context);
     ASSERT_TRUE(scheduler.enqueue(running).ok());
@@ -3011,8 +2979,7 @@ TEST_F(FIFOSchedulerTest, testEmptyDegradedPrefillDoesNotAdvanceDecodeCounter) {
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "1";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto s1 = makeStream({1, 2}, model_config, runtime_config, resource_context);
     ASSERT_TRUE(scheduler.enqueue(s1).ok());
@@ -3048,8 +3015,7 @@ TEST_F(FIFOSchedulerTest, testKvGatedAdmission) {
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "1/100";  // prefill-heavy
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto s1 = makeStream({1}, model_config, runtime_config, resource_context);
     auto s2 = makeStream({3}, model_config, runtime_config, resource_context);
@@ -3083,8 +3049,7 @@ TEST_F(FIFOSchedulerTest, testMultiBlockPromptPromotesWithIncrementalKv) {
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "1";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto stream = makeStream({1, 2, 3, 4, 5, 6, 7, 8}, model_config, runtime_config, resource_context);
     ASSERT_TRUE(scheduler.enqueue(stream).ok());
@@ -3122,8 +3087,7 @@ TEST_F(FIFOSchedulerTest, testPrefillAdmissionAccountsPromptBlocksAcrossRound) {
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "1/100";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto s1 = makeStream({1, 2, 3, 4, 5, 6, 7, 8}, model_config, runtime_config, resource_context);
     auto s2 = makeStream({9, 10, 11, 12, 13, 14, 15, 16}, model_config, runtime_config, resource_context);
@@ -3161,8 +3125,7 @@ TEST_F(FIFOSchedulerTest, testPrefillAdmissionAccountsFanOutAtShortLifetimePeak)
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "0";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto high_fanout = makeStream({1, 2, 3, 4, 5, 6, 7},
                                   model_config,
@@ -3266,8 +3229,7 @@ TEST_F(FIFOSchedulerTest, testMultiSequenceAdmissionMatchesPhysicalFreeBlockWate
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "0";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto in_flight = makeStream({0},
                                 model_config,
@@ -3337,8 +3299,7 @@ TEST_F(FIFOSchedulerTest, testHybridAdmissionUsesTailOnlyLinearPeak) {
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto long_context_short_lifetime = makeStream({1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
                                                   model_config,
@@ -3384,8 +3345,7 @@ TEST_F(FIFOSchedulerTest, testKVAdmissionCostAcrossStreamCounts) {
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 1 << 20;
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     std::vector<int> prompt(1024);
     std::iota(prompt.begin(), prompt.end(), 1);
@@ -3531,8 +3491,7 @@ TEST_F(FIFOSchedulerTest, testReserveOnlyLimitsInitialAllocationNotLifecycleGrow
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "0";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto long_running = makeStream({1, 2},
                                    model_config,
@@ -3600,8 +3559,7 @@ TEST_F(FIFOSchedulerTest, testMaxNewTokensOneDoesNotReserveFinalTokenKVBlock) {
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "0";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto running = makeStream({0}, model_config, runtime_config, resource_context, /*max_new_tokens=*/2);
     ASSERT_TRUE(scheduler.enqueue(running).ok());
@@ -3674,8 +3632,7 @@ TEST_F(FIFOSchedulerTest, testSinglePrefillDefersReserveCapacityFailureToAllocat
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "1";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     // The input fits the 10-block physical cache but violates the 5-block reserve watermark.
     // The idle scheduler admits it, then the allocator reports the reserve-capacity failure.
@@ -3718,8 +3675,7 @@ TEST_F(FIFOSchedulerTest, testPrefillAdmissionUsesMaxTokenNumRemainingTokens) {
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "0";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto seed = makeStream({0}, model_config, runtime_config, resource_context, /*max_new_tokens=*/0);
     ASSERT_TRUE(scheduler.enqueue(seed).ok());
@@ -3762,8 +3718,7 @@ TEST_F(FIFOSchedulerTest, testPendingDecodePromotionMallocFailureFinishes) {
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "1";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto stream = makeStream({1, 2}, model_config, runtime_config, resource_context);
     ASSERT_TRUE(scheduler.enqueue(stream).ok());
@@ -3795,8 +3750,7 @@ TEST_F(FIFOSchedulerTest, testPendingDecodePromotionMallocFailureDoesNotSpin) {
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "1";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     // Seed-prefill s1 (1 block), promote it to running on the next decode round.
     auto s1 = makeStream({1, 2}, model_config, runtime_config, resource_context);
@@ -3837,8 +3791,7 @@ TEST_F(FIFOSchedulerTest, testNoIncrKvBlockOnPrefillRounds) {
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "1/3";  // P P P D
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     // One long-running decode stream that will be held back during the prefill burst.
     auto held = makeStream({1, 2, 3, 4, 5, 6, 7, 8},
@@ -3886,8 +3839,7 @@ TEST_F(FIFOSchedulerTest, testPrefillRoundDoesNotAccountHeldDecodeAsBatchedWithP
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "1/3";  // P P P D
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
-    PDFusionRatioScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDFusionRatioScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto held = makeStream({1, 2}, model_config, runtime_config, resource_context);
     ASSERT_TRUE(scheduler.enqueue(held).ok());
@@ -3933,10 +3885,9 @@ TEST_F(FIFOSchedulerTest, permanentlyOversizedStreamDoesNotBlockLaterStream) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto make_stream = [&](std::vector<int> tokens) {
         auto query             = std::make_shared<GenerateInput>();
@@ -3973,10 +3924,9 @@ TEST_F(FIFOSchedulerTest, retryableKVShortageStillAdmitsLaterSmallerStreams) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto make_stream = [&](std::vector<int> tokens) {
         auto query             = std::make_shared<GenerateInput>();
@@ -4028,10 +3978,9 @@ TEST_F(FIFOSchedulerTest, retryableKVShortageDoesNotConsumeBatchTokenBudget) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 9;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto make_stream = [&](std::vector<int> tokens) {
         auto query             = std::make_shared<GenerateInput>();
@@ -4075,10 +4024,9 @@ TEST_F(FIFOSchedulerTest, batchTokenQuotaIncludesPostAllocationPrefixLength) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 10;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto make_stream = [&](int token_count) {
         auto query             = std::make_shared<GenerateInput>();
@@ -4120,10 +4068,9 @@ TEST_F(FIFOSchedulerTest, batchTokenQuotaAccountsForStreamBatchSize) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto make_stream = [&](int batch_size) {
         auto query                                   = std::make_shared<GenerateInput>();
@@ -4160,10 +4107,9 @@ TEST_F(FIFOSchedulerTest, withoutCacheQuotaUsesPostAllocationContextLengthAndSto
     runtime_config.max_generate_batch_size                              = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size          = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_without_cache = 2;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto make_stream = [&](int token_count) {
         auto query             = std::make_shared<GenerateInput>();
@@ -4221,12 +4167,11 @@ TEST_F(FIFOSchedulerTest, withoutCacheQuotaUsesSharedZigzagPaddingAndStopsTail) 
     runtime_config.fifo_scheduler_config.max_batch_tokens_without_cache = 10;
     // This case is about the shared zigzag padding quota, so CP prefill batching must stay on.
     runtime_config.fifo_scheduler_config.cp_force_single_prefill = false;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
     parallelism_config.tp_size                  = 2;
     parallelism_config.prefill_cp_config.method = CPRotateMethod::ALL_GATHER;
-    FIFOScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    FIFOScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto make_stream = [&](int token_count) {
         auto query             = std::make_shared<GenerateInput>();
@@ -4263,12 +4208,11 @@ TEST_F(FIFOSchedulerTest, batchTokenQuotaUsesUnpaddedFullInputLength) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 10;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
     parallelism_config.tp_size                  = 4;
     parallelism_config.prefill_cp_config.method = CPRotateMethod::ALL_GATHER;
-    FIFOScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    FIFOScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto query             = std::make_shared<GenerateInput>();
     query->input_ids       = torch::ones({9}, torch::kInt32);
@@ -4296,10 +4240,9 @@ TEST_F(FIFOSchedulerTest, withoutCacheQuotaAllowsMetadataResidualToProgress) {
     runtime_config.max_generate_batch_size                              = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size          = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_without_cache = 2;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto make_group_stream = [&](int group_size) {
         auto query                            = std::make_shared<GenerateInput>();
@@ -4356,10 +4299,9 @@ TEST_F(FIFOSchedulerTest, retryableMetadataStreamDoesNotBlockFollowingNormalStre
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 9;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto make_stream = [&](std::vector<int> tokens, bool force_batch) {
         auto query             = std::make_shared<GenerateInput>();
@@ -4406,10 +4348,9 @@ TEST_F(FIFOSchedulerTest, explicitGroupResidualPrecedesFollowingExplicitGroup) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto make_group_stream = [&](std::vector<int> tokens, int64_t group_id, int group_size) {
         auto query                            = std::make_shared<GenerateInput>();
@@ -4471,10 +4412,9 @@ TEST_F(FIFOSchedulerTest, testEnqueueGroup) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig               pd_sep_config;
+    ParallelismConfig         parallelism_config;
+    FIFOScheduler             scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
     vector<GenerateStreamPtr> streams;
     {
         std::shared_ptr<GenerateInput> query = make_shared<GenerateInput>();
@@ -4531,16 +4471,13 @@ TEST_F(FIFOSchedulerTest, prefillOnlySingletonCanFillTokenBudget) {
             for (int kv_budget : {0, 4095, 4096}) {
                 for (int budget : {0, 4094, 4095, 4096, 4097}) {
                     SCOPED_TRACE(::testing::Message() << "grouped=" << grouped << " length=" << prompt_length
-                                                    << " kv_budget=" << kv_budget << " budget=" << budget);
+                                                      << " kv_budget=" << kv_budget << " budget=" << budget);
                     runtime_config.fifo_scheduler_config.max_batch_tokens_size = budget;
                     runtime_config.fifo_scheduler_config.max_batch_kv_len      = kv_budget;
-                    FIFOScheduler scheduler(runtime_config,
-                                            model_config,
-                                            PDSepConfig{},
-                                            ParallelismConfig{},
-                                            cache_manager);
-                    auto stream =
-                        makeStream(std::vector<int>(prompt_length, 1), model_config, runtime_config, resource_context, 0);
+                    FIFOScheduler scheduler(
+                        runtime_config, model_config, PDSepConfig{}, ParallelismConfig{}, cache_manager);
+                    auto stream = makeStream(
+                        std::vector<int>(prompt_length, 1), model_config, runtime_config, resource_context, 0);
                     ASSERT_EQ(stream->currentBatchSize(), 1);
                     if (grouped) {
                         ASSERT_EQ(scheduler.enqueueGroup({stream}).first, std::vector<bool>({true}));
@@ -4580,12 +4517,9 @@ TEST_F(FIFOSchedulerTest, prefillTokenBudgetBoundaryIncludesPaddedWidthAndPrefix
                                      << "grouped=" << grouped << " max_new_tokens=" << max_new_tokens
                                      << " width=" << width << " reuse=" << reuse_prefix << " delta=" << delta);
                         runtime_config.fifo_scheduler_config.max_batch_tokens_size = 32 * (1 + width) + delta;
-                        FIFOScheduler scheduler(runtime_config,
-                                                model_config,
-                                                PDSepConfig{},
-                                                ParallelismConfig{},
-                                                cache_manager);
-                        auto          first = makeStream(
+                        FIFOScheduler scheduler(
+                            runtime_config, model_config, PDSepConfig{}, ParallelismConfig{}, cache_manager);
+                        auto first = makeStream(
                             std::vector<int>(32, 1), model_config, runtime_config, resource_context, max_new_tokens);
                         auto                      second  = makeStream(std::vector<int>(width == 1 ? 32 : 16, 2),
                                                  model_config,
@@ -4634,16 +4568,12 @@ TEST_F(FIFOSchedulerTest, prefillTokenLimitsPreserveReserveAndAvoidOverflow) {
     auto [cache_manager, resource_context, model_config, runtime_config] =
         makeSchedulerResources(test::makeSimpleMhaCacheConfig(1, 32, 1, rtp_llm::DataType::TYPE_FP16, 1, 4), 1);
     ASSERT_TRUE(cache_manager->init());
-    model_config.max_seq_len                                    = 8;
-    runtime_config.max_generate_batch_size                      = 4;
-    runtime_config.fifo_scheduler_config.max_batch_tokens_size   = 8;
-    FIFOScheduler scheduler(runtime_config,
-                            model_config,
-                            PDSepConfig{},
-                            ParallelismConfig{},
-                            cache_manager);
-    auto prefill = makeStream({1, 2, 3, 4}, model_config, runtime_config, resource_context, 0);
-    auto generation = makeStream({1, 2, 3, 4}, model_config, runtime_config, resource_context, 2);
+    model_config.max_seq_len                                   = 8;
+    runtime_config.max_generate_batch_size                     = 4;
+    runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8;
+    FIFOScheduler scheduler(runtime_config, model_config, PDSepConfig{}, ParallelismConfig{}, cache_manager);
+    auto          prefill    = makeStream({1, 2, 3, 4}, model_config, runtime_config, resource_context, 0);
+    auto          generation = makeStream({1, 2, 3, 4}, model_config, runtime_config, resource_context, 2);
     for (size_t admitted_tokens : {size_t(3), size_t(4), size_t(5)}) {
         // Two rows of length four: the rectangle itself exactly fills the cap.
         EXPECT_EQ(scheduler.fitsPrefillTokenLimits(1, admitted_tokens, admitted_tokens, 4, 1, prefill),
@@ -4687,15 +4617,11 @@ TEST_F(FIFOSchedulerTest, fullBudgetPrefillOnlyDoesNotMixWithGeneration) {
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8;
     for (bool prefill_first : {false, true}) {
         SCOPED_TRACE(prefill_first);
-        FIFOScheduler scheduler(runtime_config,
-                                model_config,
-                                PDSepConfig{},
-                                ParallelismConfig{},
-                                cache_manager);
-        auto prefill = makeStream(std::vector<int>(8, 1), model_config, runtime_config, resource_context, 0);
-        auto generation = makeStream({1, 2}, model_config, runtime_config, resource_context, 2);
-        auto first      = prefill_first ? prefill : generation;
-        auto second     = prefill_first ? generation : prefill;
+        FIFOScheduler scheduler(runtime_config, model_config, PDSepConfig{}, ParallelismConfig{}, cache_manager);
+        auto          prefill = makeStream(std::vector<int>(8, 1), model_config, runtime_config, resource_context, 0);
+        auto          generation = makeStream({1, 2}, model_config, runtime_config, resource_context, 2);
+        auto          first      = prefill_first ? prefill : generation;
+        auto          second     = prefill_first ? generation : prefill;
         ASSERT_TRUE(enqueueIndividually(scheduler, {first, second}));
         ASSERT_NO_FATAL_FAILURE(verifyOnlyScheduledStream(scheduler, first));
         EXPECT_EQ(scheduler.waitingStreamsSize(), 1);
@@ -4719,10 +4645,9 @@ TEST_F(FIFOSchedulerTest, prefillShapeLimitAppliesToOrdinaryAndGroupAdmission) {
         RuntimeConfig runtime_config;
         runtime_config.max_generate_batch_size                     = 100;
         runtime_config.fifo_scheduler_config.max_batch_tokens_size = 100;
-        PDSepConfig         pd_sep_config;
-        ParallelismConfig   parallelism_config;
-        FIFOScheduler       scheduler(
-            runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+        PDSepConfig       pd_sep_config;
+        ParallelismConfig parallelism_config;
+        FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
         vector<GenerateStreamPtr> streams = {
             makeSingleStream(model_config, runtime_config, resource_context, std::vector<int>(60, 1)),
@@ -4758,10 +4683,9 @@ TEST_F(FIFOSchedulerTest, prefillShapeIncludesReusedPrefixLength) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 100;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto cached_stream = makeSingleStream(model_config, runtime_config, resource_context, std::vector<int>(60, 1));
     cached_stream->reportEvent(StreamEvents::CanRun);
@@ -4793,10 +4717,9 @@ TEST_F(FIFOSchedulerTest, prefillShapeUsesCurrentBatchSizeAsWidth) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 100;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto long_single   = makeSingleStream(model_config, runtime_config, resource_context, std::vector<int>(40, 1));
     auto batched_query = std::make_shared<GenerateInput>();
@@ -4829,10 +4752,9 @@ TEST_F(FIFOSchedulerTest, groupIsolation_size2) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     vector<GenerateStreamPtr> streams = {
         makeSingleStream(model_config, runtime_config, resource_context),
@@ -4867,10 +4789,9 @@ TEST_F(FIFOSchedulerTest, enqueueGroupFallsBackToIndividualStreamsWhenGroupExcee
     runtime_config.max_generate_batch_size                           = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size       = 8192;
     runtime_config.fifo_scheduler_config.max_inited_kv_cache_streams = 1;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     vector<GenerateStreamPtr> streams = {
         makeSingleStream(model_config, runtime_config, resource_context),
@@ -4907,10 +4828,9 @@ TEST_F(FIFOSchedulerTest, enqueueGroupFallsBackToIndividualStreamsWhenGroupExcee
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 1;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     vector<GenerateStreamPtr> streams = {
         makeSingleStream(model_config, runtime_config, resource_context),
@@ -4944,10 +4864,9 @@ TEST_F(FIFOSchedulerTest, enqueueGroupIgnoresCurrentlyInitedStreamsWhenGroupFits
     runtime_config.max_generate_batch_size                           = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size       = 8192;
     runtime_config.fifo_scheduler_config.max_inited_kv_cache_streams = 2;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto running_stream = makeSingleStream(model_config, runtime_config, resource_context);
     ASSERT_TRUE(scheduler.enqueue(running_stream).ok());
@@ -4986,10 +4905,9 @@ TEST_F(FIFOSchedulerTest, waitingStreamRunsBeforeGroupAtInitedLimit) {
     runtime_config.max_generate_batch_size                           = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size       = 8192;
     runtime_config.fifo_scheduler_config.max_inited_kv_cache_streams = 2;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     vector<GenerateStreamPtr> group_streams = {
         makeSingleStream(model_config, runtime_config, resource_context),
@@ -5026,10 +4944,9 @@ TEST_F(FIFOSchedulerTest, groupTokenCapExceededKeepsResidualGroup) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 100;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     // Each stream has 60 tokens; group total = 120 > max_batch_tokens_size (100)
     std::vector<int>          tokens(60, 1);
@@ -5064,10 +4981,9 @@ TEST_F(FIFOSchedulerTest, groupCacheShortageDefersUnallocatedStreams) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     vector<GenerateStreamPtr> streams = {
         makeSingleStream(model_config, runtime_config, resource_context, {1, 2, 3}),
@@ -5104,10 +5020,9 @@ TEST_F(FIFOSchedulerTest, groupCacheShortageStillAdmitsLaterSmallerStreams) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     vector<GenerateStreamPtr> streams = {
         makeSingleStream(model_config, runtime_config, resource_context, {1, 2, 3, 4}),
@@ -5151,10 +5066,9 @@ TEST_F(FIFOSchedulerTest, residualGroupPrecedesFollowingGroups) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     vector<GenerateStreamPtr> first_group = {
         makeSingleStream(model_config, runtime_config, resource_context, {1, 2, 3, 4}),
@@ -5197,10 +5111,9 @@ TEST_F(FIFOSchedulerTest, groupTokenCapStillAdmitsLaterSmallerStreams) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 100;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     vector<GenerateStreamPtr> streams = {
         makeSingleStream(model_config, runtime_config, resource_context, std::vector<int>(40, 1)),
@@ -5229,10 +5142,9 @@ TEST_F(FIFOSchedulerTest, groupIsolation_size3) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     vector<GenerateStreamPtr> streams;
     for (int i = 0; i < 3; ++i) {
@@ -5258,10 +5170,9 @@ TEST_F(FIFOSchedulerTest, groupIsolation_size4) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     vector<GenerateStreamPtr> streams;
     for (int i = 0; i < 4; ++i) {
@@ -5287,10 +5198,9 @@ TEST_F(FIFOSchedulerTest, waitingStreamRunsBeforeGroupWhenGroupWasEnqueuedFirst)
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     vector<GenerateStreamPtr> group_streams = {
         makeSingleStream(model_config, runtime_config, resource_context),
@@ -5328,10 +5238,9 @@ TEST_F(FIFOSchedulerTest, waitingStreamsRunBeforeGroupWhenEnqueuedFirst) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto waiting_stream_1 = makeSingleStream(model_config, runtime_config, resource_context);
     auto waiting_stream_2 = makeSingleStream(model_config, runtime_config, resource_context);
@@ -5373,9 +5282,8 @@ TEST_F(FIFOSchedulerTest, continuousOrdinaryTrafficCannotStarveExplicitGroup) {
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     PDSepConfig pd_sep_config;
     pd_sep_config.role_type = RoleType::DECODE;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto running_normal = makeSingleStream(model_config, runtime_config, resource_context);
     ASSERT_TRUE(scheduler.enqueue(running_normal).ok());
@@ -5430,10 +5338,9 @@ TEST_F(FIFOSchedulerTest, blockedNormalLaneLeavesResidualCapacityToExplicitGroup
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 6;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     // This ordinary stream is permanently too large for the per-round token
     // budget but valid against the Engine's total KV capacity.
@@ -5465,10 +5372,9 @@ TEST_F(FIFOSchedulerTest, groupIsolation_twoGroupsNotMixed) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     vector<GenerateStreamPtr> group_a = {
         makeSingleStream(model_config, runtime_config, resource_context),
@@ -5507,10 +5413,9 @@ TEST_F(FIFOSchedulerTest, waitingFallbackFromFrontGroupPrecedesNextGroup) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 100;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     std::vector<int>          long_prompt(60, 1);
     vector<GenerateStreamPtr> rejected_group = {
@@ -5580,10 +5485,9 @@ TEST_F(FIFOSchedulerTest, groupIsolation_singlesCanMix) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     ASSERT_TRUE(scheduler.enqueue(makeSingleStream(model_config, runtime_config, resource_context)).ok());
     ASSERT_TRUE(scheduler.enqueue(makeSingleStream(model_config, runtime_config, resource_context)).ok());
@@ -5612,10 +5516,9 @@ TEST_F(FIFOSchedulerTest, groupIsolation_interleavedSinglesAndGroup) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     // Enqueue order: single_A, enqueueGroup(2 streams), single_B
     auto single_a = makeSingleStream(model_config, runtime_config, resource_context);
@@ -5661,9 +5564,8 @@ TEST_F(FIFOSchedulerTest, testPdDecodePreCanRunStillRespectsMaxGenerateBatchSize
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     PDSepConfig pd_sep_config;
     pd_sep_config.role_type = RoleType::DECODE;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto make_pd_decode_stream = [&]() {
         std::shared_ptr<GenerateInput> query = make_shared<GenerateInput>();
@@ -5716,9 +5618,8 @@ TEST_F(FIFOSchedulerTest, testPdDecodePreCanRunCanTopUpToMaxGenerateBatchSize) {
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     PDSepConfig pd_sep_config;
     pd_sep_config.role_type = RoleType::DECODE;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto make_pd_decode_stream = [&]() {
         std::shared_ptr<GenerateInput> query = make_shared<GenerateInput>();
@@ -5781,9 +5682,8 @@ TEST_F(FIFOSchedulerTest, testMaxInitedKVCacheStreamsAllowsAlreadyInitedStreams)
     runtime_config.fifo_scheduler_config.max_inited_kv_cache_streams = 1;
     PDSepConfig pd_sep_config;
     pd_sep_config.role_type = RoleType::DECODE;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto make_preinited_decode_stream = [&]() {
         std::shared_ptr<GenerateInput> query = make_shared<GenerateInput>();
@@ -5827,9 +5727,8 @@ TEST_F(FIFOSchedulerTest, testPdDecodePreCanRunWithPendingAsyncStillCountsRunnin
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     PDSepConfig pd_sep_config;
     pd_sep_config.role_type = RoleType::DECODE;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     auto make_pd_decode_stream = [&]() {
         std::shared_ptr<GenerateInput> query = make_shared<GenerateInput>();
@@ -5903,11 +5802,10 @@ TEST_F(FIFOSchedulerTest, testCpPrefillBatchesMultipleStreams) {
     // This test exercises CP prefill batching, so opt out of the conservative
     // single-prefill default (see testCpForceSinglePrefillConfig).
     runtime_config.fifo_scheduler_config.cp_force_single_prefill = false;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
     parallelism_config.prefill_cp_config.method = CPRotateMethod::ALL_GATHER;
-    FIFOScheduler scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    FIFOScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     vector<GenerateStreamPtr> streams;
     for (size_t i = 0; i < 2; ++i) {
@@ -5935,10 +5833,9 @@ TEST_F(FIFOSchedulerTest, testGroupMetadataDoesNotDelayWaitingStreams) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     for (int i = 0; i < 2; ++i) {
         std::shared_ptr<GenerateInput> query  = make_shared<GenerateInput>();
@@ -5975,10 +5872,9 @@ TEST_F(FIFOSchedulerTest, enqueueGroupDissolvesWhenOnlyPartFitsTokenCap) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 2;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     int64_t                   group_id   = 101;
     int                       group_size = 3;
@@ -6019,10 +5915,9 @@ TEST_F(FIFOSchedulerTest, testExpiredGroupMetadataDoesNotAffectWaitingStreams) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     int64_t group_id   = 200;
     int     group_size = 3;
@@ -6073,10 +5968,9 @@ TEST_F(FIFOSchedulerTest, testGroupMetadataDoesNotBypassNormalTokenCap) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 2;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     int64_t group_id   = 201;
     int     group_size = 3;
@@ -6115,10 +6009,9 @@ TEST_F(FIFOSchedulerTest, testGroupMetadataDoesNotIsolateWaitingStreams) {
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     int64_t group_id   = 300;
     int     group_size = 2;
@@ -6177,10 +6070,9 @@ TEST_F(FIFOSchedulerTest, testDifferentGroupMetadataDoesNotIsolateWaitingStreams
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
-    PDSepConfig         pd_sep_config;
-    ParallelismConfig   parallelism_config;
-    FIFOScheduler       scheduler(
-        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    FIFOScheduler     scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
     int64_t group_id_a = 500;
     int64_t group_id_b = 600;
@@ -6237,8 +6129,7 @@ TEST_F(FIFOSchedulerTest, separateQueryAndKvBudgetsAllowPrefixReuseWithoutPadded
     auto admits    = [&](int64_t kv_budget, int query_budget) {
         runtime_config.fifo_scheduler_config.max_batch_kv_len      = kv_budget;
         runtime_config.fifo_scheduler_config.max_batch_tokens_size = query_budget;
-        FIFOScheduler configured(
-            runtime_config, model_config, PDSepConfig{}, ParallelismConfig{}, cache_manager);
+        FIFOScheduler configured(runtime_config, model_config, PDSepConfig{}, ParallelismConfig{}, cache_manager);
         return configured.evaluateRunningMemory({cached}, candidate);
     };
     EXPECT_TRUE(admits(101, 100));
@@ -6262,10 +6153,9 @@ TEST_F(FIFOSchedulerTest, separateTokenBudgetsRejectOverflowingAccumulatedCost) 
     runtime_config.max_generate_batch_size                     = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 100;
     runtime_config.fifo_scheduler_config.max_batch_kv_len      = 101;
-    FIFOScheduler scheduler(
-        runtime_config, model_config, PDSepConfig{}, ParallelismConfig{}, cache_manager);
-    auto       candidate = makeSingleStream(model_config, runtime_config, resource_context, std::vector<int>(2, 1));
-    const auto large     = std::numeric_limits<size_t>::max();
+    FIFOScheduler scheduler(runtime_config, model_config, PDSepConfig{}, ParallelismConfig{}, cache_manager);
+    auto          candidate = makeSingleStream(model_config, runtime_config, resource_context, std::vector<int>(2, 1));
+    const auto    large     = std::numeric_limits<size_t>::max();
     EXPECT_FALSE(scheduler.fitsPrefillTokenLimits(1, large, 1, 1, 1, candidate));
     EXPECT_FALSE(scheduler.fitsPrefillTokenLimits(1, 1, large, 1, 1, candidate));
     EXPECT_TRUE(scheduler.fitsPrefillTokenLimits(1, 98, 97, 98, 1, candidate));
@@ -6286,12 +6176,9 @@ TEST_F(FIFOSchedulerTest, separateTokenBudgetsPreservePrefillOnlyInclusiveLimits
                     runtime_config.max_generate_batch_size                     = 4;
                     runtime_config.fifo_scheduler_config.max_batch_tokens_size = query_budget;
                     runtime_config.fifo_scheduler_config.max_batch_kv_len      = kv_budget;
-                    FIFOScheduler scheduler(runtime_config,
-                                            model_config,
-                                            PDSepConfig{},
-                                            ParallelismConfig{},
-                                            cache_manager);
-                    auto          first =
+                    FIFOScheduler scheduler(
+                        runtime_config, model_config, PDSepConfig{}, ParallelismConfig{}, cache_manager);
+                    auto first =
                         makeStream({1, 2, 3, 4}, model_config, runtime_config, resource_context, max_new_tokens);
                     auto second =
                         makeStream({5, 6, 7, 8}, model_config, runtime_config, resource_context, max_new_tokens);
@@ -6729,7 +6616,7 @@ TEST_F(FIFOSchedulerTest, testChunkedPrefillChecksCyclicGroupBlocks) {
             auto groups                     = cache_config.groups();
             groups.back().policy.cp_mapping = CpBlockMappingMode::BLOCK_ROUND_ROBIN;
             cache_config.setTopology(std::move(groups), cache_config.topology().layers());
-// Full-checkpoint materialization window (pre-#1574 linear_step=1).
+            // Full-checkpoint materialization window (pre-#1574 linear_step=1).
         }
         cache_config.reuse_cache_tail_blocks = test_case.tail_blocks;
         ChunkSchedulerTestConfig config;
@@ -6810,9 +6697,9 @@ TEST_F(FIFOSchedulerTest, testChunkedPrefillChecksCacheCompatibility) {
     };
     for (const auto& test_case : cases) {
         SCOPED_TRACE(test_case.name);
-        auto cache_config = test_case.has_linear ?
-                                test::makeSimpleHybridMhaCacheConfig(4, 64, test_case.block_size, DataType::TYPE_FP16) :
-                                test::makeSimpleMhaCacheConfig(1, 64, test_case.block_size, DataType::TYPE_FP16);
+        auto cache_config                    = test_case.has_linear ?
+                                                   test::makeSimpleHybridMhaCacheConfig(4, 64, test_case.block_size, DataType::TYPE_FP16) :
+                                                   test::makeSimpleMhaCacheConfig(1, 64, test_case.block_size, DataType::TYPE_FP16);
         cache_config.reuse_cache_tail_blocks = test_case.tail_blocks;
         if (test_case.group_block_size > 0) {
             auto groups = cache_config.groups();

@@ -1591,6 +1591,8 @@ message PressureStepPB {
     int64 end_ns = 18;
     uint64 executed_tokens = 19;
     repeated string source_request_ids = 20;
+    int64 gpu_forward_ns = 21;
+    int64 gpu_done_ns = 22;
 }
 message PressureSessionControlRequestPB {
     enum Action {

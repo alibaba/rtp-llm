@@ -20,17 +20,21 @@ def is_supported(q, weights):
     )
 
 
+def _supports_fp8_dot(device) -> bool:
+    major, minor = torch.cuda.get_device_capability(device)
+    return major > 8 or (major == 8 and minor >= 9)
+
+
 @triton.jit
-def _score(
+def _score_varlen(
     Q,
     K,
     SCALE,
     WEIGHTS,
     START,
     END,
-    TABLE,
     OUT,
-    N: tl.constexpr,
+    N,
     H: tl.constexpr,
     Q_ROW: tl.constexpr,
     Q_HEAD: tl.constexpr,
@@ -38,24 +42,92 @@ def _score(
     S_ROW: tl.constexpr,
     W_ROW: tl.constexpr,
     W_HEAD: tl.constexpr,
+    CLEAN: tl.constexpr,
+    USE_FP8_DOT: tl.constexpr,
+    BH: tl.constexpr,
+    BN: tl.constexpr,
+    K_TILES: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    chunk_idx = tl.program_id(1).to(tl.int64)
+    chunk_start = chunk_idx * (BN * K_TILES)
+    chunk_end = chunk_start + (BN * K_TILES)
+
+    start = tl.load(START + row).to(tl.int64)
+    end = tl.load(END + row).to(tl.int64)
+    padding = float("-inf") if CLEAN else 0.0
+
+    # Skip chunks completely outside this row's [start, end) range; OUT is
+    # pre-initialized with padding so off-diagonal varlen blocks do zero work.
+    if (chunk_start >= end) or (chunk_end <= start):
+        return
+
+    h = tl.arange(0, BH)
+    d = tl.arange(0, 128)
+    q = tl.load(Q + row * Q_ROW + h[:, None] * Q_HEAD + d[None, :], h[:, None] < H, 0.0)
+    if not USE_FP8_DOT:
+        q = q.to(tl.bfloat16)
+    qt = tl.trans(q)  # [128, BH]
+    weight = tl.load(WEIGHTS + row * W_ROW + h * W_HEAD, h < H, 0.0).to(tl.float32)
+
+    eff_start = tl.maximum(chunk_start, (start // BN) * BN)
+    eff_end = tl.minimum(chunk_end, tl.minimum(end, N))
+    for k_base in range(eff_start, eff_end, BN):
+        n = k_base + tl.arange(0, BN)
+        valid = (n < N) & (n >= start) & (n < end)
+        # Coalesced [BN, 128] K load; K @ Q^T -> [BN, BH] enables warp-local
+        # axis=1 reduction instead of cross-warp shared-memory reduction.
+        k = tl.load(K + n[:, None] * K_ROW + d[None, :], valid[:, None], 0.0)
+        if not USE_FP8_DOT:
+            k = k.to(tl.bfloat16)
+        scale = tl.load(SCALE + n * S_ROW, valid, 0.0).to(tl.float32)
+        dots = tl.dot(k, qt, out_dtype=tl.float32)
+        scores = tl.sum(tl.maximum(dots, 0.0) * weight[None, :], axis=1) * scale
+        tl.store(OUT + row * N + n, tl.where(valid, scores, padding), n < N)
+
+
+@triton.jit
+def _score_paged(
+    Q,
+    K,
+    WEIGHTS,
+    END,
+    TABLE,
+    OUT,
+    N,
+    H: tl.constexpr,
+    Q_ROW: tl.constexpr,
+    Q_HEAD: tl.constexpr,
+    W_ROW: tl.constexpr,
+    W_HEAD: tl.constexpr,
     PAGE: tl.constexpr,
     TABLE_WIDTH: tl.constexpr,
     N_PAGES: tl.constexpr,
     NEXT_N: tl.constexpr,
-    PAGED: tl.constexpr,
-    CLEAN: tl.constexpr,
+    USE_FP8_DOT: tl.constexpr,
     BH: tl.constexpr,
     BN: tl.constexpr,
+    K_TILES: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    n = (tl.program_id(1) * BN + tl.arange(0, BN)).to(tl.int64)
+    chunk_idx = tl.program_id(1).to(tl.int64)
+    chunk_start = chunk_idx * (BN * K_TILES)
+
+    length = tl.load(END + row).to(tl.int64)
+    if chunk_start >= length:
+        return
+
     h = tl.arange(0, BH)
     d = tl.arange(0, 128)
-    q = tl.load(
-        Q + row * Q_ROW + h[:, None] * Q_HEAD + d[None, :], h[:, None] < H, 0.0
-    ).to(tl.bfloat16)
-    if PAGED:
-        length = tl.load(END + row)
+    q = tl.load(Q + row * Q_ROW + h[:, None] * Q_HEAD + d[None, :], h[:, None] < H, 0.0)
+    if not USE_FP8_DOT:
+        q = q.to(tl.bfloat16)
+    qt = tl.trans(q)  # [128, BH]
+    weight = tl.load(WEIGHTS + row * W_ROW + h * W_HEAD, h < H, 0.0).to(tl.float32)
+
+    eff_end = tl.minimum(chunk_start + (BN * K_TILES), tl.minimum(length, N))
+    for k_base in range(chunk_start, eff_end, BN):
+        n = k_base + tl.arange(0, BN)
         logical_page = n // PAGE
         physical_page = tl.load(
             TABLE + (row // NEXT_N) * TABLE_WIDTH + logical_page,
@@ -66,33 +138,22 @@ def _score(
             (n < N) & (n < length) & (physical_page >= 0) & (physical_page < N_PAGES)
         )
         # DeepGEMM's fused 132-byte pool is block-planar: each page holds
-        # PAGE*128 K bytes followed by PAGE*4 scale bytes. Slot (page, off)
-        # therefore reads K at page*PAGE*132 + off*128 and its FP32 scale
-        # at page*PAGE*132 + PAGE*128 + off*4; both are naturally aligned
-        # for the page sizes DeepGEMM accepts.
+        # PAGE*128 K bytes followed by PAGE*4 scale bytes.
         block = physical_page.to(tl.int64) * (PAGE * 132)
         off = n % PAGE
         raw = tl.load(
-            K + block[None, :] + off[None, :] * 128 + d[:, None],
-            valid[None, :],
+            K + block[:, None] + off[:, None] * 128 + d[None, :],
+            valid[:, None],
             0,
         )
-        k = raw.to(tl.float8e4nv, bitcast=True).to(tl.bfloat16)
+        k = raw.to(tl.float8e4nv, bitcast=True)
+        if not USE_FP8_DOT:
+            k = k.to(tl.bfloat16)
         scale_ptr = (K + block + PAGE * 128 + off * 4).to(tl.pointer_type(tl.float32))
-        scale = tl.load(scale_ptr, valid, 0)
-    else:
-        start = tl.load(START + row)
-        end = tl.load(END + row)
-        valid = (n < N) & (n >= start) & (n < end)
-        k = tl.load(K + n[None, :] * K_ROW + d[:, None], valid[None, :], 0.0).to(
-            tl.bfloat16
-        )
-        scale = tl.load(SCALE + n * S_ROW, valid, 0).to(tl.float32)
-    dots = tl.dot(q, k, out_dtype=tl.float32)
-    weight = tl.load(WEIGHTS + row * W_ROW + h * W_HEAD, h < H, 0).to(tl.float32)
-    scores = tl.sum(tl.maximum(dots, 0.0) * weight[:, None], axis=0) * scale
-    padding = float("-inf") if CLEAN else 0.0
-    tl.store(OUT + row * N + n, tl.where(valid, scores, padding), n < N)
+        scale = tl.load(scale_ptr, valid, 0.0)
+        dots = tl.dot(k, qt, out_dtype=tl.float32)
+        scores = tl.sum(tl.maximum(dots, 0.0) * weight[None, :], axis=1) * scale
+        tl.store(OUT + row * N + n, tl.where(valid, scores, 0.0), n < N)
 
 
 def legacy_fp8_mqa_logits(
@@ -111,10 +172,10 @@ def legacy_fp8_mqa_logits(
     scales = scales.reshape(-1)
     m, h, _ = q.shape
     n = k.shape[0]
-    output = torch.empty((m, n), dtype=torch.float32, device=q.device)
     if m == 0 or n == 0:
-        return output
+        return torch.empty((m, n), dtype=torch.float32, device=q.device)
     if not is_supported(q, weights):
+        output = torch.empty((m, n), dtype=torch.float32, device=q.device)
         # Reference fallback retains full precision, including FP32 scale/weights.
         for begin in range(0, m, 16):
             end = min(m, begin + 16)
@@ -128,15 +189,21 @@ def legacy_fp8_mqa_logits(
             )
             output[begin:end] = values.masked_fill(~valid, -float("inf"))
         return output
+    output = (
+        torch.full((m, n), float("-inf"), dtype=torch.float32, device=q.device)
+        if clean_logits
+        else torch.zeros((m, n), dtype=torch.float32, device=q.device)
+    )
     q, k = q.contiguous(), k.contiguous()
-    _score[(m, triton.cdiv(n, 64))](
+    bn, k_tiles = (128, 32) if n >= 512 else (64, 4)
+    use_fp8_dot = _supports_fp8_dot(q.device)
+    _score_varlen[(m, triton.cdiv(n, bn * k_tiles))](
         q,
         k,
         scales,
         weights,
         cu_seqlen_ks.contiguous(),
         cu_seqlen_ke.contiguous(),
-        cu_seqlen_ks,
         output,
         n,
         h,
@@ -146,15 +213,13 @@ def legacy_fp8_mqa_logits(
         scales.stride(0),
         weights.stride(0),
         weights.stride(1),
-        1,
-        1,
-        1,
-        1,
-        False,
         clean_logits,
+        use_fp8_dot,
         max(16, triton.next_power_of_2(h)),
-        64,
+        bn,
+        k_tiles,
         num_warps=4,
+        num_stages=3,
     )
     return output
 
@@ -184,10 +249,10 @@ def legacy_fp8_paged_mqa_logits(
     )
     context_lens = context_lens.reshape(-1).contiguous()
     m = batch * next_n
-    output = torch.empty((m, max_context_len), dtype=torch.float32, device=q.device)
     if not m or not max_context_len:
-        return output
+        return torch.empty((m, max_context_len), dtype=torch.float32, device=q.device)
     if not is_supported(q, weights):
+        output = torch.empty((m, max_context_len), dtype=torch.float32, device=q.device)
         page_size = kv_cache.shape[1]
         pool_2d = kv_cache.view(kv_cache.shape[0], page_size * 132)
         for row in range(m):
@@ -241,12 +306,13 @@ def legacy_fp8_paged_mqa_logits(
             )[0]
             output[row, ids] = scores
         return output
-    _score[(m, triton.cdiv(max_context_len, 64))](
+    output = torch.zeros((m, max_context_len), dtype=torch.float32, device=q.device)
+    bn, k_tiles = (128, 16) if max_context_len >= 512 else (64, 4)
+    use_fp8_dot = _supports_fp8_dot(q.device)
+    _score_paged[(m, triton.cdiv(max_context_len, bn * k_tiles))](
         q,
         kv_cache,
-        context_lens,
         weights,
-        context_lens,
         context_lens,
         block_table,
         output,
@@ -254,18 +320,17 @@ def legacy_fp8_paged_mqa_logits(
         heads,
         q.stride(1),
         q.stride(2),
-        132,
-        1,
         weights.stride(0),
         weights.stride(1),
         kv_cache.shape[1],
         block_table.shape[1],
         kv_cache.shape[0],
         next_n,
-        True,
-        False,
+        use_fp8_dot,
         max(16, triton.next_power_of_2(heads)),
-        64,
+        bn,
+        k_tiles,
         num_warps=4,
+        num_stages=3,
     )
     return output

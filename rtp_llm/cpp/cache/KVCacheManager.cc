@@ -155,25 +155,25 @@ void reportPoolCacheMetrics(const kmonitor::MetricsReporterPtr& metrics_reporter
                             const CachePoolMetrics&             pool_metrics,
                             bool                                report_frozen_ref_blocks) {
     RtpLLMCachePoolMetricsCollector pool_collector;
-    pool_collector.block_size_bytes              = static_cast<int64_t>(pool_metrics.block_size_bytes);
-    pool_collector.free_blocks                   = static_cast<int64_t>(pool_metrics.free_blocks);
-    pool_collector.used_blocks                   = static_cast<int64_t>(pool_metrics.used_blocks);
-    pool_collector.available_blocks              = static_cast<int64_t>(pool_metrics.available_blocks);
-    pool_collector.active_blocks                 = static_cast<int64_t>(pool_metrics.active_blocks);
-    pool_collector.total_blocks                  = static_cast<int64_t>(pool_metrics.total_blocks);
-    pool_collector.reserve_blocks                = static_cast<int64_t>(pool_metrics.reserve_blocks);
-    pool_collector.request_ref_blocks            = static_cast<int64_t>(pool_metrics.request_ref_blocks);
-    pool_collector.remote_connector_ref_blocks   = static_cast<int64_t>(pool_metrics.remote_connector_ref_blocks);
-    pool_collector.pd_connector_ref_blocks       = static_cast<int64_t>(pool_metrics.pd_connector_ref_blocks);
-    pool_collector.block_cache_ref_blocks        = static_cast<int64_t>(pool_metrics.block_cache_ref_blocks);
-    pool_collector.load_ref_blocks               = static_cast<int64_t>(pool_metrics.load_ref_blocks);
-    pool_collector.eviction_ref_blocks           = static_cast<int64_t>(pool_metrics.eviction_ref_blocks);
-    pool_collector.store_ref_blocks              = static_cast<int64_t>(pool_metrics.store_ref_blocks);
-    pool_collector.frozen_ref_blocks             = static_cast<int64_t>(pool_metrics.frozen_ref_blocks);
-    pool_collector.report_frozen_ref_blocks      = report_frozen_ref_blocks;
-    pool_collector.mock_source_ref_blocks        = static_cast<int64_t>(pool_metrics.mock_source_ref_blocks);
-    pool_collector.mock_source_ref_bytes         = static_cast<int64_t>(
-        std::min<size_t>(pool_metrics.mock_source_ref_bytes, std::numeric_limits<int64_t>::max()));
+    pool_collector.block_size_bytes            = static_cast<int64_t>(pool_metrics.block_size_bytes);
+    pool_collector.free_blocks                 = static_cast<int64_t>(pool_metrics.free_blocks);
+    pool_collector.used_blocks                 = static_cast<int64_t>(pool_metrics.used_blocks);
+    pool_collector.available_blocks            = static_cast<int64_t>(pool_metrics.available_blocks);
+    pool_collector.active_blocks               = static_cast<int64_t>(pool_metrics.active_blocks);
+    pool_collector.total_blocks                = static_cast<int64_t>(pool_metrics.total_blocks);
+    pool_collector.reserve_blocks              = static_cast<int64_t>(pool_metrics.reserve_blocks);
+    pool_collector.request_ref_blocks          = static_cast<int64_t>(pool_metrics.request_ref_blocks);
+    pool_collector.remote_connector_ref_blocks = static_cast<int64_t>(pool_metrics.remote_connector_ref_blocks);
+    pool_collector.pd_connector_ref_blocks     = static_cast<int64_t>(pool_metrics.pd_connector_ref_blocks);
+    pool_collector.block_cache_ref_blocks      = static_cast<int64_t>(pool_metrics.block_cache_ref_blocks);
+    pool_collector.load_ref_blocks             = static_cast<int64_t>(pool_metrics.load_ref_blocks);
+    pool_collector.eviction_ref_blocks         = static_cast<int64_t>(pool_metrics.eviction_ref_blocks);
+    pool_collector.store_ref_blocks            = static_cast<int64_t>(pool_metrics.store_ref_blocks);
+    pool_collector.frozen_ref_blocks           = static_cast<int64_t>(pool_metrics.frozen_ref_blocks);
+    pool_collector.report_frozen_ref_blocks    = report_frozen_ref_blocks;
+    pool_collector.mock_source_ref_blocks      = static_cast<int64_t>(pool_metrics.mock_source_ref_blocks);
+    pool_collector.mock_source_ref_bytes =
+        static_cast<int64_t>(std::min<size_t>(pool_metrics.mock_source_ref_bytes, std::numeric_limits<int64_t>::max()));
     pool_collector.used_ratio                    = pool_metrics.used_ratio;
     pool_collector.read_bytes                    = pool_metrics.read_bytes;
     pool_collector.write_bytes                   = pool_metrics.write_bytes;
@@ -1303,11 +1303,11 @@ bool KVCacheManager::executeFunction(const FunctionRequestPB& request, FunctionR
         RTP_LLM_LOG_WARNING("KVCacheManager::executeFunction: unsupported request type");
         return false;
     }
-    RTP_LLM_LOG_INFO("transfer_lifecycle event=rpc_execute_enter trace=%lu request=%ld rank=%ld timeout_ms=%ld",
-                     request.mem_request().transfer_trace_id(),
-                     request.mem_request().transfer_request_id(),
-                     parallelism_config_.tp_rank,
-                     request.mem_request().timeout_ms());
+    RTP_LLM_LOG_DEBUG("transfer_lifecycle event=rpc_execute_enter trace=%lu request=%ld rank=%ld timeout_ms=%ld",
+                      request.mem_request().transfer_trace_id(),
+                      request.mem_request().transfer_request_id(),
+                      parallelism_config_.tp_rank,
+                      request.mem_request().timeout_ms());
     if (!block_tree_cache_) {
         RTP_LLM_LOG_WARNING("KVCacheManager::executeFunction: block tree cache is not initialized");
         return false;
@@ -1362,8 +1362,8 @@ bool KVCacheManager::executeFunction(const FunctionRequestPB& request, FunctionR
                                    std::nullopt);
     transfer_task.setTraceId(request.mem_request().transfer_trace_id());
     transfer_task.setWorkflow(request.mem_request().transfer_workflow_id(), request.mem_request().transfer_parent_id());
-    transfer_task.operation = BlockTransferRequestConverter::decodePressureOperation(request.mem_request());
-    auto         status     = block_tree_cache_->executeTransfer(std::move(transfer_task));
+    transfer_task.operation      = BlockTransferRequestConverter::decodePressureOperation(request.mem_request());
+    auto         status          = block_tree_cache_->executeTransfer(std::move(transfer_task));
     const size_t wire_item_count = static_cast<size_t>(request.mem_request().copy_items_size());
     if (allow_absent_group_sets && wire_item_indices.size() != wire_item_count) {
         // A PP stage can omit whole group sets. Restore the original wire order
@@ -1381,11 +1381,11 @@ bool KVCacheManager::executeFunction(const FunctionRequestPB& request, FunctionR
         status.block_errors = std::move(wire_errors);
     }
     BlockTransferRequestConverter::encodeTransferResult(*memory_response, status);
-    RTP_LLM_LOG_INFO("transfer_lifecycle event=rpc_execute_exit trace=%lu rank=%ld code=%ld buffer_safe=%d",
-                     request.mem_request().transfer_trace_id(),
-                     parallelism_config_.tp_rank,
-                     static_cast<int64_t>(status.status.code()),
-                     status.buffer_safe);
+    RTP_LLM_LOG_DEBUG("transfer_lifecycle event=rpc_execute_exit trace=%lu rank=%ld code=%ld buffer_safe=%d",
+                      request.mem_request().transfer_trace_id(),
+                      parallelism_config_.tp_rank,
+                      static_cast<int64_t>(status.status.code()),
+                      status.buffer_safe);
     if (!status.ok()) {
         RTP_LLM_LOG_WARNING("KVCacheManager::executeFunction: grouped transfer failed");
         return true;

@@ -1655,6 +1655,21 @@ class StepEvidenceTest(unittest.TestCase):
             self.assertEqual(summary["ranks"][rank]["gap_wall_ns"]["mean"], 90)
             self.assertEqual(summary["ranks"][rank]["gap_cpu_ns"]["mean"], 5)
 
+    def test_gpu_forward_and_idle_gap_distributions_are_recorded_when_present(self):
+        page0 = self.page(0, (1, 2))
+        page0["response"]["ranks"][0]["steps"][0]["gpu_forward_ns"] = 70
+        page0["response"]["ranks"][0]["steps"][0]["gpu_done_ns"] = 180
+        page0["response"]["ranks"][0]["steps"][1]["gpu_forward_ns"] = 75
+        page0["response"]["ranks"][0]["steps"][1]["gpu_done_ns"] = 285
+        analysis = self.make()
+        analysis.consume(page0)
+        summary = analysis.summary()["ranks"]["0"]
+        self.assertEqual(summary["gpu_forward_ns"]["count"], 2)
+        self.assertEqual(summary["gpu_forward_ns"]["mean"], 72.5)
+        self.assertEqual(summary["gpu_idle_gap_ns"]["count"], 1)
+        # step 2 forward_enter_ns = 210, step 1 gpu_done_ns = 180 -> 30 ns true idle gap
+        self.assertEqual(summary["gpu_idle_gap_ns"]["mean"], 30)
+
     def test_loss_breaks_adjacency_unknown_membership_stays_excluded(self):
         analysis = self.make()
         analysis.consume(self.page(0, (1,)))

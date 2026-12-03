@@ -270,11 +270,15 @@ private:
         if constexpr (std::is_same_v<RequestPB, FunctionRequestPB>) {
             try {
                 if (rank >= worker_contexts_.size() || !worker_contexts_[rank]
-                    || !worker_contexts_[rank]->request.has_mem_request()
-                    || !Logger::getEngineLogger().isLevelEnabled(alog::LOG_LEVEL_INFO)) {
+                    || !worker_contexts_[rank]->request.has_mem_request()) {
                     return;
                 }
-                const auto& ctx         = worker_contexts_[rank];
+                const auto& ctx       = worker_contexts_[rank];
+                const bool  has_error = (dispatch_error != nullptr && dispatch_error[0] != '\0')
+                                       || (cq_received && (!cq_ok || !ctx->status.ok()));
+                if (!has_error && !Logger::getEngineLogger().isLevelEnabled(alog::LOG_LEVEL_DEBUG)) {
+                    return;
+                }
                 const auto& request     = ctx->request.mem_request();
                 const auto  observed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                              std::chrono::steady_clock::now().time_since_epoch())
@@ -286,22 +290,41 @@ private:
                 // Do not read gRPC-owned status until a successful CQ event.
                 const int  grpc_code    = cq_received && cq_ok ? static_cast<int>(ctx->status.error_code()) : -1;
                 const auto grpc_message = cq_received && cq_ok ? ctx->status.error_message() : std::string{};
-                RTP_LLM_LOG_INFO(
-                    "transfer_lifecycle event=%s trace=%llu request=%lld rank=%zu addr=%s "
-                    "mono_us=%lld deadline_wall_us=%lld cq_received=%d cq_ok=%d grpc_code=%d "
-                    "grpc_message=\"%s\" dispatch_error=\"%s\"",
-                    event,
-                    static_cast<unsigned long long>(request.transfer_trace_id()),
-                    static_cast<long long>(request.has_transfer_request_id() ? request.transfer_request_id() : -1),
-                    rank,
-                    ctx->server_addr.c_str(),
-                    static_cast<long long>(observed_us),
-                    static_cast<long long>(deadline_us),
-                    cq_received,
-                    cq_ok,
-                    grpc_code,
-                    grpc_message.c_str(),
-                    dispatch_error ? dispatch_error : "");
+                if (has_error) {
+                    RTP_LLM_LOG_WARNING(
+                        "transfer_lifecycle event=%s trace=%llu request=%lld rank=%zu addr=%s "
+                        "mono_us=%lld deadline_wall_us=%lld cq_received=%d cq_ok=%d grpc_code=%d "
+                        "grpc_message=\"%s\" dispatch_error=\"%s\"",
+                        event,
+                        static_cast<unsigned long long>(request.transfer_trace_id()),
+                        static_cast<long long>(request.has_transfer_request_id() ? request.transfer_request_id() : -1),
+                        rank,
+                        ctx->server_addr.c_str(),
+                        static_cast<long long>(observed_us),
+                        static_cast<long long>(deadline_us),
+                        cq_received,
+                        cq_ok,
+                        grpc_code,
+                        grpc_message.c_str(),
+                        dispatch_error ? dispatch_error : "");
+                } else {
+                    RTP_LLM_LOG_DEBUG(
+                        "transfer_lifecycle event=%s trace=%llu request=%lld rank=%zu addr=%s "
+                        "mono_us=%lld deadline_wall_us=%lld cq_received=%d cq_ok=%d grpc_code=%d "
+                        "grpc_message=\"%s\" dispatch_error=\"%s\"",
+                        event,
+                        static_cast<unsigned long long>(request.transfer_trace_id()),
+                        static_cast<long long>(request.has_transfer_request_id() ? request.transfer_request_id() : -1),
+                        rank,
+                        ctx->server_addr.c_str(),
+                        static_cast<long long>(observed_us),
+                        static_cast<long long>(deadline_us),
+                        cq_received,
+                        cq_ok,
+                        grpc_code,
+                        grpc_message.c_str(),
+                        dispatch_error ? dispatch_error : "");
+                }
             } catch (...) {
                 // Diagnostics cannot change RPC dispatch or completion.
             }
