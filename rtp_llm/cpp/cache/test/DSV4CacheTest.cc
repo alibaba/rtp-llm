@@ -3432,7 +3432,7 @@ TEST_F(DSV4AllocatorTest, PrefixCacheReuseRequiresSWATailHit) {
         }
         ASSERT_FALSE(group_set->groupTags().empty());
         for (size_t path_index = 0; path_index < cached_keys.size(); ++path_index) {
-            ASSERT_GT(allocator->blockTreeCacheOwner()->evictForGroup(group_set->groupTags().front(), 1), 0)
+            ASSERT_GT(allocator->blockTreeCacheOwner()->evictForGroupSet({group_set->groupSetId(), 0}, 1), 0)
                 << "path_index=" << path_index;
         }
     }
@@ -3515,7 +3515,7 @@ TEST_F(DSV4AllocatorTest, PrefixCacheReuseAcceptsSingleLatestSWATailHit) {
         }
         ASSERT_FALSE(group_set->groupTags().empty());
         for (size_t path_index = 1; path_index < cached_keys.size(); ++path_index) {
-            ASSERT_GT(allocator->blockTreeCacheOwner()->evictForGroup(group_set->groupTags().front(), 1), 0)
+            ASSERT_GT(allocator->blockTreeCacheOwner()->evictForGroupSet({group_set->groupSetId(), 0}, 1), 0)
                 << "path_index=" << path_index;
         }
     }

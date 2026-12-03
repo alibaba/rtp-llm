@@ -89,7 +89,7 @@ TEST_F(FullSWAEvictionTest, FullForceDropPrunesRequestHeldAncestorAfterSwaWindow
     auto short_request = cache_->match({100, 200});
     ASSERT_EQ(short_request.matched_device_blocks, 2u);
     block_tree_cache_test::releaseRequestRefsForTest(*cache_, short_request.matched_device_resources);
-    EXPECT_EQ(cache_->evictForGroup(groups[1]->groupTags().front(), 1), 1);
+    EXPECT_EQ(cache_->evictForGroupSet({1, 0}, 1), 1);
     const auto path = cache_->tree()->findNode({100, 200});
     ASSERT_EQ(path.size(), 2u);
     EXPECT_TRUE(path[0]->group_set_resources[1].is_empty());
@@ -99,7 +99,7 @@ TEST_F(FullSWAEvictionTest, FullForceDropPrunesRequestHeldAncestorAfterSwaWindow
 
     // B/FULL is reclaimable. The FULL fast path permits upward cleanup of A,
     // which is no longer a matchable endpoint despite its live request holder.
-    EXPECT_EQ(cache_->evictForGroup(groups[0]->groupTags().front(), 1), 1);
+    EXPECT_EQ(cache_->evictForGroupSet({0, 0}, 1), 1);
     EXPECT_EQ(cache_->getStats().tree_node_count, 0u);
     EXPECT_FALSE(full_pool->isAllocated(11));
     EXPECT_FALSE(swa_pool->isAllocated(21));

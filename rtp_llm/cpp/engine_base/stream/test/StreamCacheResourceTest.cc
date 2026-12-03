@@ -440,7 +440,8 @@ protected:
             auto& resource = stream_->streamCacheResource();
             initCacheKeys(resource.batch_kv_cache_resource_, stream_->completeTokenIdsPtr(), 2);
             const GroupSetPtr& group = cache->groupSets().front();
-            const BlockIdxType block = group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+            const BlockIdxType block =
+                block_tree_cache_test::allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::CACHE);
             RTP_LLM_CHECK(!isNullBlockIdx(block));
             // Seed through the production store so the record has the integrity
             // footer required by this build before it is published in the tree.
@@ -1310,7 +1311,8 @@ TEST_F(StreamCacheResourceTest, PrefillIncrementAfterHostLoadPreservesLinearReus
         const auto&                                cache = cache_manager_->block_tree_cache_;
         std::vector<std::vector<GroupSetResource>> slots(1, std::vector<GroupSetResource>(cache->groupSets().size()));
         for (const auto& group : cache->groupSets()) {
-            const auto host_block = group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+            const auto host_block =
+                block_tree_cache_test::allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::CACHE);
             ASSERT_FALSE(isNullBlockIdx(host_block));
             BlockIndicesType device_blocks;
             for (const auto& pool : group->devicePools()) {

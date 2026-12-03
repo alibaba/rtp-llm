@@ -254,9 +254,10 @@ TEST(GroupSetTest, ReleasesLowerTierTreeReferencesInBatch) {
     const auto device_pool = makeTestDevicePool({{64, 16}}, 2, "group_set_batch_release_device");
     const auto host_pool   = makeHostPool(/*payload_bytes=*/80, /*usable_count=*/2);
     const auto group       = makeTestGroupSet(0, topology, {"group0"}, {device_pool}, host_pool);
-    const auto blocks      = group->allocateBlocks(2, Tier::HOST, BlockTreeRefType::EVICT);
+    const auto blocks      = host_pool->malloc(2);
     ASSERT_TRUE(blocks.has_value());
     ASSERT_EQ(blocks->size(), 2u);
+    host_pool->incTreeRef(*blocks, BlockTreeRefType::EVICT);
     ASSERT_EQ(host_pool->referencedBlocksNum(BlockTreeRefType::EVICT), 2u);
 
     group->unreferenceBlocks(Tier::HOST, *blocks, BlockTreeRefType::EVICT);
