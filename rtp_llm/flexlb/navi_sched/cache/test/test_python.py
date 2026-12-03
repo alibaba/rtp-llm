@@ -251,6 +251,19 @@ class NativeClusterTest(unittest.TestCase):
             client.delete(key)
             self.assertIsNone(client.get(key))
 
+    def test_append_position_lookup_does_not_report_a_successful_user_read(self):
+        key = _key("append-position-metrics")
+        with NaviSchedCacheClient(self.config()) as first:
+            first.append(key, b"abc")
+        with NaviSchedCacheClient(self.config()) as second:
+            reports = []
+            second._report_client_read_success = lambda *values: reports.append(values)
+            second.append(key, b"def")
+            self.assertEqual([], reports)
+            self.assertEqual(b"abcdef", second.get(key))
+            self.assertEqual([(2, 6)], reports)
+            second.delete(key)
+
     def test_every_successful_read_reports_verified_chunk_count_and_bytes(self):
         key = _key("recovery-metrics")
         with NaviSchedCacheClient(self.config()) as writer:

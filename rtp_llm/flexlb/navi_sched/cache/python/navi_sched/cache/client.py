@@ -110,14 +110,14 @@ class NaviSchedCacheClient:
     def get(self, key):
         begin, status, size = time.monotonic(), 100, 0
         try:
-            data = self._get(key)
+            data = self._get(key, report_success=True)
             status = 0 if data is not None else 1
             size = len(data) if data is not None else 0
             return data
         finally:
             self._report_operation(2, status, size, begin)
 
-    def _get(self, key):
+    def _get(self, key, *, report_success=False):
         key = core.NaviSchedCacheKey(key)
         key_hash = key.hash()
         nodes = self._nodes()
@@ -190,7 +190,7 @@ class NaviSchedCacheClient:
         # current synchronous API requires caller serialization of mutable keys.
         prefix = collector.finish()
         data = prefix.data if prefix.chunk_count else None
-        if data is not None:
+        if data is not None and report_success:
             self._report_client_read_success(prefix.chunk_count, len(data))
         # Observing stored data must not discard an operation whose ACK was
         # lost. Its original identity is still needed for an identical retry.

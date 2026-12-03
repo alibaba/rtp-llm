@@ -154,6 +154,24 @@ class CheckpointTest(unittest.TestCase):
         print({"single_query_cache_keys": 1, "generation_preserved": True,
                "chunks_before": count, "chunks_after": updated.count}, flush=True)
 
+    def test_probe_and_load_read_one_prefix_each_and_refresh_between_calls(self):
+        backend = self.backend()
+        lineage = _lineage("read-snapshot")
+        repo = DenoiseCheckpointRepository(backend, lineage)
+        _base(repo)
+        repo.commit_step(1, torch.ones((8, 96)))
+        with patch.object(backend._client, "get", wraps=backend._client.get) as reads:
+            self.assertIsNotNone(repo.probe_latest_manifest())
+            self.assertEqual(1, reads.call_count)
+            self.assertIsNotNone(repo.load_latest_state())
+            self.assertEqual(2, reads.call_count)
+            self.assertIsNone(backend._read_snapshot)
+        repo.commit_step(2, torch.full((8, 96), 2.0))
+        with patch.object(backend._client, "get", wraps=backend._client.get) as reads:
+            loaded = repo.load_latest_state()
+            self.assertEqual(2, loaded.completed_steps)
+            self.assertEqual(1, reads.call_count)
+
     def test_native_tensor_io_bypasses_default_packing_and_owns_output(self):
         backend = self.backend()
         tensors = {"fp32": torch.arange(24, dtype=torch.float32).reshape(6, 4),
@@ -277,23 +295,22 @@ class CheckpointTest(unittest.TestCase):
         repo.commit_step(1, torch.ones((8, 96)))
         config = CheckpointConfig(enabled=True, backend="navicache", uri=URI,
                                   options={"single_writer": True, "client_config": self.config})
-        finished = threading.Event()
+        purged = threading.Event()
         notified = []
-        original_close = NaviSchedCacheCheckpointBackend.close
+        original_purge = DenoiseCheckpointRepository.purge_session
 
-        def close_and_signal(instance):
-            try:
-                original_close(instance)
-            finally:
-                finished.set()
+        def purge_and_signal(repository):
+            removed = original_purge(repository)
+            purged.set()
+            return removed
 
-        with patch.object(NaviSchedCacheCheckpointBackend, "close", close_and_signal), \
+        with patch.object(DenoiseCheckpointRepository, "purge_session", purge_and_signal), \
                 patch.object(NaviSchedCacheCheckpointBackend, "on_session_complete",
                              side_effect=lambda prefix: notified.append(prefix)):
             janitor = AsyncCheckpointJanitor(config)
             try:
                 self.assertTrue(janitor.schedule_purge(lineage, delay_s=0))
-                self.assertTrue(finished.wait(20), "janitor did not close its client")
+                self.assertTrue(purged.wait(20), "janitor did not finish purging the session")
             finally:
                 janitor.close()
                 janitor._thread.join(3)

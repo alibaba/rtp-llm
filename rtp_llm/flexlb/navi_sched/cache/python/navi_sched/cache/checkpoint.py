@@ -69,6 +69,7 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
         self._block_bytes = config.block_bytes
         self._lock = threading.RLock()
         self._closed = False
+        self._read_snapshot = None
         with self._errors("initialize"):
             self._client = NaviSchedCacheClient(config)
 
@@ -136,13 +137,35 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
         return header, tuple(frames)
 
     def _append(self, key, frames):
+        if self._read_snapshot is not None:
+            self._read_snapshot.clear()
         self._client._retry_pending(key)
         try:
             self._client._append_blocks(key, frames)
         except ConnectionError:
             self._client._append_blocks(key, frames)
 
+    @contextmanager
+    def read_snapshot(self):
+        # Keep the lock and view scoped to a single repository probe/load.
+        with self._lock:
+            previous = self._read_snapshot
+            if previous is None:
+                self._read_snapshot = {}
+            try:
+                yield
+            finally:
+                self._read_snapshot = previous
+
     def _objects(self, name):
+        session = self._session(name)
+        if self._read_snapshot is None:
+            return self._load_objects(name)
+        if session not in self._read_snapshot:
+            self._read_snapshot[session] = self._load_objects(name)
+        return self._read_snapshot[session]
+
+    def _load_objects(self, name):
         raw = self._client.get(self._key(name))
         objects = {}
         if raw is None:
@@ -312,6 +335,8 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
 
     def delete(self, keys: Sequence[str]) -> int:
         with self._lock, self._errors("delete"):
+            if self._read_snapshot is not None:
+                self._read_snapshot.clear()
             self._check_open()
             sessions = {}
             for key in keys:
@@ -333,6 +358,8 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
     def on_session_complete(self, session_prefix: str):
         with self._lock, self._errors("session complete"):
             self._check_open()
+            if self._read_snapshot is not None:
+                self._read_snapshot.clear()
             self._client.delete(self._key(normalize_relative_key(session_prefix)))
 
     def close(self):
