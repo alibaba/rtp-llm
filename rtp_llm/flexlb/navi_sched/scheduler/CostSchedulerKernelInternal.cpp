@@ -461,9 +461,16 @@ void CostSchedulerKernelInternal::ProjectionLocks::apply(
     selected.assign(requestCount, 0);
     const size_t take = target - locked;
     if (target < requestCount) {
+        bool fractional = false;
         for (size_t r = 0; r < requestCount; ++r) {
-            if (nodes[r] == UINT32_MAX) candidates.push_back({r, weights[size_t(indexes[r]) * requestCount + r]});
+            if (nodes[r] != UINT32_MAX) continue;
+            const double weight = weights[size_t(indexes[r]) * requestCount + r];
+            candidates.push_back({r, weight});
+            fractional |= weight < 1.0 - 1e-12;
         }
+        // Already-discrete projections can oscillate between vertices. Freezing
+        // such a projection changes the search without resolving any rounding.
+        if (!fractional) return;
         std::nth_element(candidates.begin(), candidates.begin() + take, candidates.end(),
                          [](const Candidate &a, const Candidate &b) {
                              return a.weight > b.weight || (a.weight == b.weight && a.request < b.request);
@@ -2043,7 +2050,7 @@ bool CostSchedulerKernelInternal::optimize(
         }
         locks.apply(weights, candidateNodeIndexes.data(), nodeCount, target);
         if (replayInfo && replayInfo->enabled) {
-            replayInfo->optimizationRuns.back().projectionLockCounts.push_back(target);
+            replayInfo->optimizationRuns.back().projectionLockCounts.push_back(locks.locked);
         }
         if (!next) {
             stopReason =
