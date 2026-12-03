@@ -49,3 +49,20 @@ not proof of a production allocator leak or a justified production trim policy.
 Raw logs/results are preserved by the launchers outside the repository. The
 source and report scopes explicitly separate sampled RSS from complete allocator
 accounting, live Store charge, quota, connections and long-run leak bounds.
+
+The final independent `memory_libc_trim.py` fixture explicitly opens libc.so.6
+and uses its standard malloc_info(0, FILE*) with correctly declared
+fopen/fflush/fclose signatures. It parses only root-level XML totals/system
+entries; individual heap totals are not summed again. It then invokes
+malloc_trim(0) only in each own test server after all workload clients exit,
+Navi graphs/sockets are reaped, and30s quiet time passes.
+
+In that one-wave run, all three servers reported64 heaps. Global fast/rest free
+bytes totaled880,416,742, while server RSS totaled941,944 KiB after quiet30s.
+All three trim calls returned1; RSS fell to651,700 KiB (290,244 KiB less), with
+Store charge unchanged at22,740 bytes. RSS still exceeded the224,872 KiB warm
+baseline. Each server and the controller exited0. Peak sampled total fixture
+RSS was2,080,845,824 bytes. This proves partial glibc page retention/release in
+this isolated workload; it neither attributes the entire production difference
+nor establishes a production trimming policy. Earlier experiment files remain
+unchanged. No test invokes allocator APIs on a different or production process.
