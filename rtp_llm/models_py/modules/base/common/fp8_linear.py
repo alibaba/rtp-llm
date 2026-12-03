@@ -58,21 +58,7 @@ class Fp8Linear(nn.Module):
         ):
             return None
         rows, width = gate_up.shape[0], self.weight.shape[1]
-        if self.role in ("DECODE", "PDFUSION") and (
-            (width in (80, 160, 320) and 1 <= rows <= 64)
-            or (width == 640 and rows in (2, 4, 8, 12, 16))
-        ):
-            from rtp_llm.models_py.triton_kernels.common.fp8_small_quant import (
-                try_silu_mul_fp8_quant,
-            )
-
-            padded = torch.empty(
-                ((rows + 15) // 16 * 16, width),
-                device=gate_up.device,
-                dtype=torch.float8_e4m3fn,
-            )
-            result = try_silu_mul_fp8_quant(gate_up, output=padded)
-        elif (self.role in ("PREFILL", "PDFUSION") and 4093 <= rows <= 49152) or (
+        if (self.role in ("PREFILL", "PDFUSION") and 4093 <= rows <= 49152) or (
             self.role in ("DECODE", "PDFUSION")
             and width == 640
             and rows in (20, 24, 28, 32, 64)
@@ -82,6 +68,12 @@ class Fp8Linear(nn.Module):
             )
 
             result = try_silu_mul_quant(gate_up)
+        elif self.role in ("DECODE", "PDFUSION") and 1 <= rows <= 64:
+            from rtp_llm.models_py.triton_kernels.common.fp8_small_quant import (
+                try_silu_mul_fp8_quant,
+            )
+
+            result = try_silu_mul_fp8_quant(gate_up, pad_rows=True)
         else:
             return None
         if result is not None:

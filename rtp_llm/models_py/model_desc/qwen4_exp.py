@@ -107,7 +107,7 @@ class Qwen4ExpAttention(Qwen3NextAttention):
             layernorm_eps,
             quant_config,
             hw_kernel_config=hw_kernel_config,
-            linear_factory=Qwen4LinearFactory,
+            linear_factory=Qwen4LinearFactory(parallelism_config),
         )
         self.layer_idx = layer_idx
         self.is_mtp_draft = bool(getattr(model_config, "is_mtp", False))
@@ -508,7 +508,6 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
     ``input_layernorm`` / ``post_attention_layernorm``.
     """
 
-    _linear_factory = Qwen4LinearFactory
     _moe_layer_cls = Qwen4MoeLayer
 
     def __init__(
@@ -522,7 +521,8 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
         enable_cuda_graph: bool = False,
         hw_kernel_config: Optional[HWKernelConfig] = None,
     ) -> None:
-        self._execution_role = getattr(parallelism_config, "role_type", "PDFUSION")
+        self._linear_factory = Qwen4LinearFactory(parallelism_config)
+        self._execution_role = self._linear_factory.role
         super().__init__(
             config,
             parallelism_config,

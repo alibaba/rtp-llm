@@ -128,7 +128,7 @@ def _silu_mul_fp8_quant(
     )
 
 
-def try_silu_mul_fp8_quant(gate_up, *, output=None):
+def try_silu_mul_fp8_quant(gate_up, *, output=None, pad_rows=False):
     """Fuse BF16 SiLU×Mul and dynamic FP8 quant for the small shared FFN."""
     if not (
         isinstance(gate_up, torch.Tensor)
@@ -155,8 +155,9 @@ def try_silu_mul_fp8_quant(gate_up, *, output=None):
     ):
         return None
     if output is None:
+        output_rows = tr.cdiv(rows, 16) * 16 if pad_rows else rows
         output = torch.empty(
-            (rows, width), device=gate_up.device, dtype=torch.float8_e4m3fn
+            (output_rows, width), device=gate_up.device, dtype=torch.float8_e4m3fn
         )
     scale = torch.empty((1,), device=gate_up.device, dtype=torch.float32)
     block = tr.next_power_of_2(rows * width)

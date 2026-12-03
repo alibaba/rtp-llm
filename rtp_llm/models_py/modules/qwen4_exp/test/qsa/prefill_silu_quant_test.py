@@ -9,8 +9,10 @@ from rtp_llm.models_py.kernels.cuda.fp8_kernel import scaled_fp8_per_tensor_quan
 from rtp_llm.models_py.modules.base import FusedSiluAndMul
 from rtp_llm.models_py.modules.base.common.fp8_linear import Fp8Linear
 from rtp_llm.models_py.modules.qwen4_exp.dense_mlp import Qwen4DenseMLP as DenseMLP
+from rtp_llm.models_py.modules.qwen4_exp.weight_views import Qwen4LinearFactory
 from rtp_llm.models_py.triton_kernels.common.silu_fp8_quant import try_silu_mul_quant
-from rtp_llm.ops import ActivationType
+from rtp_llm.ops import ActivationType, ParallelismConfig, RoleType
+from rtp_llm.utils.fp8_constants import FP8_STORAGE_SCALE_SUFFIX
 
 MODULE = "rtp_llm.models_py.triton_kernels.common.silu_fp8_quant"
 
@@ -46,6 +48,31 @@ class PrefillSiluQuantTest(unittest.TestCase):
                     self.assertEqual(actual.data_ptr(), pointer)
                     self.assertTrue(torch.equal(actual, expected))
                 graph.reset()
+
+    def test_two_row_shared_projection_respects_role_and_validates_before_padding(self):
+        p = ParallelismConfig()
+        weight = torch.randn(640, 16, device="cuda").to(torch.float8_e4m3fn)
+        weights = {
+            "w": weight,
+            "w" + FP8_STORAGE_SCALE_SUFFIX: weight.new_ones(1, dtype=torch.float32),
+        }
+        gate_up = torch.randn(2, 1280, device="cuda", dtype=torch.bfloat16)
+        p.role_type = RoleType.PREFILL
+        prefill = Qwen4LinearFactory(p).create_linear_from_weights(weights, "w")
+        self.assertIsNone(prefill.forward_silu_and_mul(gate_up))
+        p.role_type = RoleType.DECODE
+        decode = Qwen4LinearFactory(p).create_linear_from_weights(weights, "w")
+        torch.testing.assert_close(
+            decode.forward_silu_and_mul(gate_up),
+            decode(flashinfer.activation.silu_and_mul(gate_up)),
+            atol=0,
+            rtol=0,
+        )
+        strided = gate_up.t().contiguous().t()
+        with patch.object(
+            torch, "empty", side_effect=AssertionError("allocated before admission")
+        ):
+            self.assertIsNone(decode.forward_silu_and_mul(strided))
 
     def test_complete_mlp_and_activation_hooks(self):
         for rows, width in ((4093, 320), (8192, 640)):

@@ -34,8 +34,9 @@ from rtp_llm.models_py.modules.hybrid.gated_residual import (
     GatedResidual,
     inject_into_residual,
 )
-from rtp_llm.ops import HybridAttentionType, MoeConfig, ParallelismConfig
+from rtp_llm.ops import HybridAttentionType, MoeConfig, ParallelismConfig, RoleType
 from rtp_llm.ops.compute_ops import PyAttentionInputs, PyModelInputs
+from rtp_llm.utils.fp8_constants import FP8_STORAGE_SCALE_SUFFIX
 from rtp_llm.utils.model_weight import W
 
 
@@ -78,7 +79,7 @@ class Qwen4ExpDecoderLayerTest(TestCase):
             W.moe_w2: torch.ones(_EXPERTS, _HIDDEN, 4),
         }
 
-    def _run(self, hyper_states):
+    def _make_layer(self, parallelism):
         attention = _Attention()
         with (
             patch.object(qwen3_next, "Qwen3NextGatedDeltaNet", return_value=attention),
@@ -95,10 +96,29 @@ class Qwen4ExpDecoderLayerTest(TestCase):
             ),
         ):
             layer = qwen4_exp.Qwen4ExpDecoderLayer(
-                self.config, ParallelismConfig(), self.weights, 0, MoeConfig()
+                self.config, parallelism, self.weights, 0, MoeConfig()
             )
-            output = layer(hyper_states, None)
-        return layer, attention, output
+        return layer, attention
+
+    def _run(self, hyper_states):
+        layer, attention = self._make_layer(ParallelismConfig())
+        return layer, attention, layer(hyper_states, None)
+
+    def test_shared_expert_fp8_projections_use_model_role(self):
+        self.config.moe_style = 2
+        self.config.n_shared_experts = 1
+        self.config.inter_size = 640
+        for key, shape in ((W.ffn_w13, (_HIDDEN, 1280)), (W.ffn_w2, (640, _HIDDEN))):
+            self.weights[key] = torch.zeros(shape, dtype=torch.float8_e4m3fn)
+            self.weights[key + FP8_STORAGE_SCALE_SUFFIX] = torch.ones(1)
+        for role in (RoleType.PREFILL, RoleType.DECODE, RoleType.PDFUSION):
+            with self.subTest(role=role):
+                parallelism = ParallelismConfig()
+                parallelism.role_type = role
+                layer, _ = self._make_layer(parallelism)
+                expert = layer.mlp.shared_expert
+                self.assertEqual(expert.up_proj.role, role.name)
+                self.assertEqual(expert.down_proj.role, role.name)
 
     def test_wiring_matches_a_hand_rolled_two_stage_reference(self):
         hyper_states = torch.randn(3, self.hc_hidden)
