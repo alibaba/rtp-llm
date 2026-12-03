@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .. import protocol
 from .multi_node_rendezvous import MultiNodeRendezvous, _redact_url  # noqa: F401
-from .runtime.async_chain import TwoStageAsyncPipeline
+from .runtime.async_chain import BackgroundStepFuture, ForwardMeta, TwoStageAsyncPipeline, make_forward_meta
 from .runtime.runner_base import GenericAsyncRunnerMixin
 from .server import RunnerBase
 from .server_helpers import (
@@ -97,7 +97,7 @@ def _merge_pools(s0: Any, s1: Any) -> Any:
         return s0 if s0 is not None else s1
     out = dict(s0)
     for tag, v1 in s1.items():
-        v0 = out.get(tag)
+        v0 = out[tag] if tag in out else None
         if v0 is None:
             out[tag] = v1
         elif type(v0) is dict and type(v1) is dict and "num_blocks" in v0 and "num_blocks" in v1:
@@ -135,11 +135,12 @@ class PipelineCoordinatorRunner(GenericAsyncRunnerMixin, RunnerBase):
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(config)
-        mc = config.get("config") if type(config.get("config")) is dict else {}
-        raw_layers = config.get("num_layers") or mc.get("num_hidden_layers") or 0
+        cfg_sub = config["config"] if "config" in config else None
+        mc = cfg_sub if type(cfg_sub) is dict else {}
+        raw_layers = (config["num_layers"] if "num_layers" in config else None) or (mc["num_hidden_layers"] if "num_hidden_layers" in mc else None) or 0
         self._num_layers = int(raw_layers) if raw_layers else 0
-        self._hidden_size = int(config.get("hidden_size") or mc.get("hidden_size") or 0)
-        if config.get("split_layer") is not None:
+        self._hidden_size = int((config["hidden_size"] if "hidden_size" in config else None) or (mc["hidden_size"] if "hidden_size" in mc else None) or 0)
+        if "split_layer" in config and config["split_layer"] is not None:
             self._split_layer = int(config["split_layer"])
         else:
             self._split_layer = self._num_layers // 2 if self._num_layers > 1 else 0
@@ -150,7 +151,8 @@ class PipelineCoordinatorRunner(GenericAsyncRunnerMixin, RunnerBase):
         self._host_future_map: Any = None
 
     def _build_stage_config(self, stage_idx: int) -> Dict[str, Any]:
-        base = dict(self.config.get(f"stage{stage_idx}_config") or {})
+        sk = f"stage{stage_idx}_config"
+        base = dict((self.config[sk] if sk in self.config else None) or {})
         for key in _STAGE_KEYS:
             if key not in base and key in self.config:
                 base[key] = self.config[key]
@@ -163,7 +165,7 @@ class PipelineCoordinatorRunner(GenericAsyncRunnerMixin, RunnerBase):
         return base
 
     def init(self) -> Dict[str, Any]:
-        inner_spec = self.config.get("inner_runner") or self.config.get("stage0_runner")
+        inner_spec = (self.config["inner_runner"] if "inner_runner" in self.config else None) or (self.config["stage0_runner"] if "stage0_runner" in self.config else None)
         if not inner_spec:
             raise ValueError("PipelineCoordinatorRunner requires config['inner_runner']")
         self.stage0_runner = load_runner_class(str(inner_spec))(self._build_stage_config(0))
@@ -180,27 +182,28 @@ class PipelineCoordinatorRunner(GenericAsyncRunnerMixin, RunnerBase):
         s0_thread = threading.Thread(target=_run_s0, name="pp-stage0-init", daemon=True)
         s0_thread.start()
         s1_info: Dict[str, Any] = {}
-        if self.config.get("stage1_host") and self.config.get("stage1_port"):
+        if "stage1_host" in self.config and self.config["stage1_host"] and "stage1_port" in self.config and self.config["stage1_port"]:
             endpoint = (str(self.config["stage1_host"]), int(self.config["stage1_port"]))
         else:
             s1_info = MultiNodeRendezvous.from_config(self.config).wait(
-                timeout_s=float(self.config.get("rendezvous_timeout_s", 600.0))
+                timeout_s=float(self.config["rendezvous_timeout_s"] if "rendezvous_timeout_s" in self.config else 600.0)
             )
             endpoint = (str(s1_info["host"]), int(s1_info["port"]))
         client = protocol.WorkerClient(
-            endpoint[0], endpoint[1], timeout=float(self.config.get("rpc_timeout_s", 600.0))
+            endpoint[0], endpoint[1], timeout=float(self.config["rpc_timeout_s"] if "rpc_timeout_s" in self.config else 600.0)
         )
         try:
             client.connect()
             client.health()
-            need_init = self.config.get("init_stage1", True) and not s1_info.get("initialized")
+            init_s1 = self.config["init_stage1"] if "init_stage1" in self.config else True
+            need_init = init_s1 and not (s1_info["initialized"] if "initialized" in s1_info else None)
             s1_cfg = self._build_stage_config(1)
-            if (s1_dir := s1_info.get("model_dir") or s1_info.get("model_path")):
+            if (s1_dir := ((s1_info["model_dir"] if "model_dir" in s1_info else None) or (s1_info["model_path"] if "model_path" in s1_info else None))):
                 s1_cfg["model_path"] = str(s1_dir)
-            if s1_info.get("manifest_path"):
+            if "manifest_path" in s1_info and s1_info["manifest_path"]:
                 s1_cfg["shard_manifest_path"] = str(s1_info["manifest_path"])
             s1_ack = (
-                client.init(s1_cfg, timeout=float(self.config.get("init_timeout_s", 1200.0)))
+                client.init(s1_cfg, timeout=float(self.config["init_timeout_s"] if "init_timeout_s" in self.config else 1200.0))
                 if need_init
                 else {"status": "ready_via_rendezvous"}
             )
@@ -218,13 +221,13 @@ class PipelineCoordinatorRunner(GenericAsyncRunnerMixin, RunnerBase):
         self._init_async_runner(
             self.config,
             chain_name="pp_async_chain",
-            capacity=int(self.config.get("state_slots", 64) or 64),
-            row_width=int(self.config.get("spec_row_width", 1) or 1),
+            capacity=int((self.config["state_slots"] if "state_slots" in self.config else 64) or 64),
+            row_width=int((self.config["spec_row_width"] if "spec_row_width" in self.config else 1) or 1),
             reset_fn=self._pp_async_reset,
         )
         if self.async_enabled:
             self._pp_async = TwoStageAsyncPipeline()
-        return {"status": "ok", "pp_size": 2, "stage0": holder.get("ack"), "stage1": s1_ack}
+        return {"status": "ok", "pp_size": 2, "stage0": holder["ack"] if "ack" in holder else None, "stage1": s1_ack}
 
     def _require_stages(self) -> Tuple[RunnerBase, protocol.WorkerClient]:
         if self.stage0_runner is None or self.stage1_client is None:
@@ -235,30 +238,30 @@ class PipelineCoordinatorRunner(GenericAsyncRunnerMixin, RunnerBase):
         s0_runner, s1_client = self._require_stages()
         s0 = s0_runner.state()
         raw1 = s1_client.state()
-        r1 = raw1.get("state")
+        r1 = raw1["state"] if "state" in raw1 else None
         s1 = r1 if type(r1) is dict else ({} if "state" in raw1 else raw1)
-        merged = {**s0, **{k: v for k, v in s1.items() if s0.get(k) is None}}
-        merged["runner"] = s1.get("runner") or s0.get("runner") or "pipeline_coordinator"
+        merged = {**s0, **{k: v for k, v in s1.items() if (k not in s0 or s0[k] is None)}}
+        merged["runner"] = (s1["runner"] if "runner" in s1 else None) or (s0["runner"] if "runner" in s0 else None) or "pipeline_coordinator"
         merged["coordinator"] = "pipeline_coordinator"
         for key in ("layers", "loaded_layers"):
-            if type(s0.get(key)) is list or type(s1.get(key)) is list:
-                merged[key] = sorted(
-                    {int(x) for x in (s0.get(key) or [])} | {int(x) for x in (s1.get(key) or [])}
-                )
+            v_s0 = s0[key] if key in s0 else None
+            v_s1 = s1[key] if key in s1 else None
+            if type(v_s0) is list or type(v_s1) is list:
+                merged[key] = sorted({int(x) for x in (v_s0 or [])} | {int(x) for x in (v_s1 or [])})
         if self._num_layers > 0:
             merged["num_layers"] = self._num_layers
-        elif merged.get("layers"):
+        elif "layers" in merged and merged["layers"]:
             merged["num_layers"] = len(merged["layers"])
         elif "num_layers" in s0 and "num_layers" in s1:
             merged["num_layers"] = int(s0["num_layers"]) + int(s1["num_layers"])
         for key in ("pools", "pools_summary", "num_blocks"):
             if key in s0 or key in s1:
-                merged[key] = _merge_pools(s0.get(key), s1.get(key))
+                merged[key] = _merge_pools(s0[key] if key in s0 else None, s1[key] if key in s1 else None)
         if "weights_ready" in s0 or "weights_ready" in s1:
-            merged["weights_ready"] = bool(s0.get("weights_ready") and s1.get("weights_ready"))
+            merged["weights_ready"] = bool((s0["weights_ready"] if "weights_ready" in s0 else None) and (s1["weights_ready"] if "weights_ready" in s1 else None))
         if "mtp_enabled" in s0 or "mtp_enabled" in s1:
-            merged["mtp_enabled"] = bool(s0.get("mtp_enabled") or s1.get("mtp_enabled"))
-        l1 = s1.get("layers") if type(s1.get("layers")) is list else []
+            merged["mtp_enabled"] = bool((s0["mtp_enabled"] if "mtp_enabled" in s0 else None) or (s1["mtp_enabled"] if "mtp_enabled" in s1 else None))
+        l1 = s1["layers"] if ("layers" in s1 and type(s1["layers"]) is list) else []
         self._s1_layer_offset = (
             self._split_layer if (l1 and min(int(x) for x in l1) == 0 and self._split_layer > 0) else 0
         )
@@ -281,19 +284,31 @@ class PipelineCoordinatorRunner(GenericAsyncRunnerMixin, RunnerBase):
 
     def _dspark_target(self) -> Any:
         s0_runner, s1_client = self._require_stages()
-        flag = self.config.get("dspark_on_stage0")
-        use_s0 = bool(self.config.get("mtp_on_stage0")) if flag is None else bool(flag)
+        flag = self.config["dspark_on_stage0"] if "dspark_on_stage0" in self.config else None
+        use_s0 = bool(self.config["mtp_on_stage0"] if "mtp_on_stage0" in self.config else False) if flag is None else bool(flag)
         return s0_runner if use_s0 else s1_client
 
     def forward(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
-        if inputs.get("dspark_phase") is not None:
+        if "dspark_phase" in inputs and inputs["dspark_phase"] is not None:
             return self._dspark_target().forward(inputs)
         return self._forward_via_chain(inputs) if self.async_enabled else self.forward_stage(inputs)
 
-    def _dispatch_step(self, inputs: Dict[str, Any]) -> Tuple[Any, Any, Dict[str, Any]]:
-        s0_runner, s1_client = self._require_stages()
+    def _dispatch_step(self, inputs: Dict[str, Any]) -> Tuple[Any, Any, ForwardMeta]:
         if self._pp_async is None:
             self._pp_async = TwoStageAsyncPipeline()
+        if "dspark_phase" in inputs and inputs["dspark_phase"] is not None:
+            s0_runner, _ = self._require_stages()
+            target = self._dspark_target()
+            hsize = self._hidden_size or int(s0_runner.hidden_size or 0) or 1
+            toks = inputs["token_ids"] if ("token_ids" in inputs and type(inputs["token_ids"]) is list) else []
+            cu = inputs["cu_seqlens"] if ("cu_seqlens" in inputs and type(inputs["cu_seqlens"]) in (list, tuple)) else None
+            n_tok = len(toks) if toks else (int(cu[-1]) if cu else 1)
+            seq_lens = inputs["seq_lens"] if "seq_lens" in inputs else None
+            raw_m = inputs[protocol.INPUT_MODE] if protocol.INPUT_MODE in inputs else None
+            mode_v = raw_m.lower() if (type(raw_m) is str and raw_m.lower() in ("prefill", "decode", "mixed")) else None
+            meta = make_forward_meta(n_tok, n_tok, max(1, int(hsize)), mode=mode_v, num_seqs=len(seq_lens) if type(seq_lens) is list else None, bucket=f"dspark_{inputs['dspark_phase']}")
+            return BackgroundStepFuture(self._pp_async._s1_pool.submit(target.forward, dict(inputs))), None, meta
+        s0_runner, s1_client = self._require_stages()
         hsize = self._hidden_size or int(s0_runner.hidden_size or 0) or 1
         fmap = (
             self._host_future_map
@@ -316,14 +331,15 @@ class PipelineCoordinatorRunner(GenericAsyncRunnerMixin, RunnerBase):
 
     def forward_stage(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
         s0_runner, s1_client = self._require_stages()
-        s0_out = s0_runner.forward_stage(inputs)
-        carry = {k: s0_out[k] for k in _CARRY_KEYS if s0_out.get(k) is not None}
+        s0_in = {k: v for k, v in inputs.items() if k != protocol.INPUT_LAST_TOKEN_ONLY} if (protocol.INPUT_LAST_TOKEN_ONLY in inputs and inputs[protocol.INPUT_LAST_TOKEN_ONLY]) else inputs
+        s0_out = s0_runner.forward_stage(s0_in)
+        carry = {k: s0_out[k] for k in _CARRY_KEYS if k in s0_out and s0_out[k] is not None}
         s1_in = {**inputs, "hidden_states": s0_out["hidden_states"], **carry}
         return s1_client.forward_stage(s1_in)
 
     def _mtp_target(self) -> Any:
         s0_runner, s1_client = self._require_stages()
-        return s0_runner if self.config.get("mtp_on_stage0") else s1_client
+        return s0_runner if ("mtp_on_stage0" in self.config and self.config["mtp_on_stage0"]) else s1_client
 
     def mtp_propose(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
         return self._mtp_target().mtp_propose(inputs)
@@ -439,7 +455,7 @@ class PipelineCoordinatorRunner(GenericAsyncRunnerMixin, RunnerBase):
         self.close(shutdown_stage1=False)
 
     def close(self, shutdown_stage1: Optional[bool] = None) -> None:
-        do_sd = self.config.get("shutdown_stage1_on_close", True) if shutdown_stage1 is None else shutdown_stage1
+        do_sd = (self.config["shutdown_stage1_on_close"] if "shutdown_stage1_on_close" in self.config else True) if shutdown_stage1 is None else shutdown_stage1
         client = self.stage1_client
         self.stage1_client = None
         if client is not None:

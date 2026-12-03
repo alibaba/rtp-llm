@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import itertools
 import logging
 import os
@@ -17,17 +18,21 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from .. import protocol
 from ..protocol import Request, Response
 from .server_helpers import (
-    KV_COPY_SKIP_LOG_TAG, LOGGER, _NON_CALLABLE_BUILTINS, _call_runner_checked, _format_error,
-    _has_decode_rows, _is_sync_disallowed, _is_transient_accept_error, _omit_result_keys, _parse_blocks_layers,
-    _parse_fetch_args, _preflight_kv_read_frame_size, _publish_kernel_gate_config, _require_bytes,
-    _require_inputs_dict, _resolve_runner_factory, _sync_kv_write_completion, _validate_hidden_result,
-    _validate_int_list, _validate_names_and_shapes, kv_copy_skipped_ack, load_runner_class, resolve_runner_alias,
+    LOGGER, _NON_CALLABLE_BUILTINS, _call_runner_checked, _format_error, _is_sync_disallowed,
+    _is_transient_accept_error, _omit_result_keys, _parse_blocks_layers, _parse_fetch_args,
+    _preflight_kv_read_frame_size, _publish_kernel_gate_config, _require_bytes, _require_inputs_dict,
+    _resolve_runner_factory, _sync_kv_write_completion, _validate_hidden_result, _validate_int_list,
+    _validate_names_and_shapes, kv_copy_skipped_ack,
 )
 
-DEFAULT_MAX_CONNECTIONS = 8
+DEFAULT_MAX_CONNECTIONS = 32
 _ACCEPT_POLL_INTERVAL_S = 1.0
 _ACCEPT_WARN_INTERVAL_S = 5.0
 _ACCEPT_TRANSIENT_BACKOFF_S = 0.05
+_PARENT_WATCHDOG_ENV = "TPU_WORKER_PARENT_WATCHDOG"
+_PARENT_WATCHDOG_POLL_ENV = "TPU_WORKER_PARENT_WATCHDOG_POLL_S"
+_DEFAULT_PARENT_WATCHDOG_POLL_S = 1.0
+_PARENT_WATCHDOG_EXIT_GRACE_S = 3.0
 _LOG_LEVELS = {
     "CRITICAL": logging.CRITICAL, "ERROR": logging.ERROR, "WARNING": logging.WARNING,
     "WARN": logging.WARNING, "INFO": logging.INFO, "DEBUG": logging.DEBUG,
@@ -41,6 +46,9 @@ class RunnerBase:
     kv_copy_skip_reason: str = "runner does not implement KV page copies (RunnerBase safe default)"
     supports_mixed_pd_step: bool = False
     supports_kv_wire: bool = False
+    supports_concurrent_kv_io: bool = False
+    supports_device_lm_head: bool = False
+    supports_device_sampling: bool = False
     accepts_kv_tag: bool = False
     forwards_wait_for_completion: bool = False
     precompile_workers: int = 0
@@ -129,6 +137,10 @@ class RunnerBase:
     def mtp_commit_and_propose(self, inputs: Dict[str, Any]) -> Dict[str, Any]: raise NotImplementedError("runner does not expose mtp_commit_and_propose")
     def mtp_round_dispatch(self, inputs: Dict[str, Any]) -> Any: raise NotImplementedError("runner does not expose mtp_round_dispatch")
 
+    def profile_control(self, *, action: str, logdir: Optional[str] = None) -> Dict[str, Any]:
+        from .runtime import runner_base as _rb
+        return _rb.runner_profile_control(self, action=action, logdir=logdir)
+
     def _require_rpa_kv(self) -> Any:
         if self.kv is None:
             raise NotImplementedError("runner has no RPA KV cache (self.kv is None)")
@@ -163,6 +175,16 @@ class WorkerServer:
         protocol.METHOD_HEALTH, protocol.METHOD_FORWARD_FETCH, protocol.METHOD_MTP_ROUND_FETCH,
         protocol.METHOD_ASYNC_STATS, protocol.METHOD_GANG_SHUTDOWN,
     })
+    _LIFECYCLE_METHODS = frozenset({
+        protocol.METHOD_INIT, protocol.METHOD_LOAD_WEIGHT_META,
+        protocol.METHOD_LOAD_WEIGHT_CHUNK, protocol.METHOD_LOAD_WEIGHT_FINISH,
+        protocol.METHOD_FORWARD_RESET, protocol.METHOD_KV_COPY,
+    })
+    _COMPUTE_METHODS = frozenset({
+        protocol.METHOD_FORWARD, protocol.METHOD_FORWARD_STAGE, protocol.METHOD_FORWARD_SUBMIT,
+        protocol.METHOD_MTP_PROPOSE, protocol.METHOD_MTP_COMMIT,
+        protocol.METHOD_MTP_COMMIT_AND_PROPOSE, protocol.METHOD_MTP_ROUND_SUBMIT,
+    })
 
     def __init__(
         self, host: str = protocol.DEFAULT_HOST, port: int = protocol.DEFAULT_PORT, handler: Any = None,
@@ -176,7 +198,9 @@ class WorkerServer:
         self._distributed_cli: Dict[str, Any] = dict(distributed_cli) if distributed_cli else {}
         self._runner_factory = runner_factory or _default_runner_factory
         self._runner: Optional[RunnerBase] = None
-        self._dispatch_lock, self._conn_lock = threading.RLock(), threading.Lock()
+        self._lifecycle_lock, self._compute_lock, self._conn_lock = threading.RLock(), threading.RLock(), threading.Lock()
+        self._active_cond = threading.Condition()
+        self._active_shared, self._lifecycle_depth, self._lifecycle_owner = 0, 0, None
         self._conns: Set[socket.socket] = set()
         self._conn_seq = itertools.count(1)
         self._listen_sock: Optional[socket.socket] = None
@@ -227,7 +251,47 @@ class WorkerServer:
             protocol.METHOD_MTP_ROUND_SUBMIT: self._m_mtp_round_submit,
             protocol.METHOD_MTP_ROUND_FETCH: self._m_mtp_round_fetch,
             protocol.METHOD_GANG_SHUTDOWN: self._m_gang_shutdown,
+            protocol.METHOD_PROFILE: self._m_profile,
         })
+
+    @contextlib.contextmanager
+    def _exclusive_lifecycle_slot(self):
+        tid = threading.get_ident()
+        with self._lifecycle_lock:
+            with self._active_cond:
+                if self._lifecycle_depth == 0:
+                    self._lifecycle_owner, self._lifecycle_depth = tid, 1
+                    while self._active_shared > 0:
+                        self._active_cond.wait()
+                else:
+                    self._lifecycle_depth += 1
+            try:
+                yield
+            finally:
+                with self._active_cond:
+                    self._lifecycle_depth -= 1
+                    if self._lifecycle_depth == 0:
+                        self._lifecycle_owner = None
+                        self._active_cond.notify_all()
+
+    @contextlib.contextmanager
+    def _shared_lifecycle_slot(self):
+        tid = threading.get_ident()
+        with self._active_cond:
+            while self._lifecycle_depth > 0 and self._lifecycle_owner != tid:
+                self._active_cond.wait()
+            self._active_shared += 1
+        try:
+            yield
+        finally:
+            with self._active_cond:
+                self._active_shared -= 1
+                if self._active_shared == 0:
+                    self._active_cond.notify_all()
+
+    def _runner_supports_concurrent_kv_io(self) -> bool:
+        runner = self._runner
+        return runner is not None and bool(runner.supports_concurrent_kv_io)
 
     def _handle_request(self, request: Request) -> Response:
         try:
@@ -243,10 +307,34 @@ class WorkerServer:
         if (method_fn := self._methods.get(method)) is not None:
             if method in self._LOCK_FREE_METHODS:
                 return method_fn(params)
-            with self._dispatch_lock:
+            if method in self._LIFECYCLE_METHODS:
+                with self._exclusive_lifecycle_slot():
+                    return method_fn(params)
+            if method in self._COMPUTE_METHODS:
+                with self._shared_lifecycle_slot():
+                    with self._compute_lock:
+                        return method_fn(params)
+            if method == protocol.METHOD_KV_READ:
+                with self._shared_lifecycle_slot():
+                    if self._runner_supports_concurrent_kv_io():
+                        return method_fn(params)
+                    with self._compute_lock:
+                        return method_fn(params)
+            if method == protocol.METHOD_KV_WRITE:
+                with self._shared_lifecycle_slot():
+                    if method_fn == self._m_kv_write:
+                        return method_fn(params)
+                    if self._runner_supports_concurrent_kv_io():
+                        return method_fn(params)
+                    with self._compute_lock:
+                        return method_fn(params)
+            if method in (protocol.METHOD_STATE, protocol.METHOD_PROFILE):
+                with self._shared_lifecycle_slot():
+                    return method_fn(params)
+            with self._exclusive_lifecycle_slot():
                 return method_fn(params)
         if self._fallback is not None:
-            with self._dispatch_lock:
+            with self._exclusive_lifecycle_slot():
                 return self._fallback(method, params)
         raise NotImplementedError(f"unknown method {method!r}; known methods: {sorted(self._methods)}")
 
@@ -356,7 +444,16 @@ class WorkerServer:
             raise protocol.WorkerRequestError(
                 "TPU decode/mixed is async-only; synchronous 'forward' RPC is disabled — use forward_submit/forward_fetch"
             )
-        result = _validate_hidden_result(_call_runner_checked(runner.forward, inputs), "forward")
+        try:
+            result = _validate_hidden_result(_call_runner_checked(runner.forward, inputs), "forward")
+        except Exception as exc:
+            try:
+                pre_err = _async_mod().PreEnqueueError
+            except Exception:  # noqa: BLE001
+                pre_err = None
+            if pre_err is not None and pre_err in type(exc).__mro__:
+                raise protocol.WorkerRequestError(f"forward payload: {exc}") from exc
+            raise
         return _omit_result_keys(result, "hidden_states") if (params.get("omit_outputs") or inputs.get("omit_outputs")) else result
 
     def _m_forward_stage(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -366,7 +463,16 @@ class WorkerServer:
                 protocol.TensorPayload.from_wire(inputs["hidden_states"]).validate()
             except (protocol.ProtocolError, TypeError, ValueError) as exc:
                 raise protocol.WorkerRequestError(f"forward_stage payload hidden_states: {exc}") from exc
-        return _validate_hidden_result(_call_runner_checked(runner.forward_stage, inputs), "forward_stage")
+        try:
+            return _validate_hidden_result(_call_runner_checked(runner.forward_stage, inputs), "forward_stage")
+        except Exception as exc:
+            try:
+                pre_err = _async_mod().PreEnqueueError
+            except Exception:  # noqa: BLE001
+                pre_err = None
+            if pre_err is not None and pre_err in type(exc).__mro__:
+                raise protocol.WorkerRequestError(f"forward_stage payload: {exc}") from exc
+            raise
 
     def _m_forward_submit(self, params: Dict[str, Any]) -> Dict[str, Any]:
         ad, runner, inputs = _async_mod(), self._require_runner(), _require_inputs_dict(params, "forward_submit")
@@ -512,20 +618,29 @@ class WorkerServer:
         payload = runner.kv_read(blocks, layers, tag=tag) if (tag is not None and runner.accepts_kv_tag) else runner.kv_read(blocks, layers)
         return _require_bytes(payload, "runner.kv_read return")
 
+    @staticmethod
+    def _invoke_runner_kv_write(
+        runner: RunnerBase, blocks: List[int], layers: Optional[List[int]],
+        payload: bytes, tag: Any, wait_for_completion: bool,
+    ) -> int:
+        if runner.forwards_wait_for_completion:
+            if tag is not None and runner.accepts_kv_tag:
+                return runner.kv_write(blocks, layers, payload, tag=tag, wait_for_completion=wait_for_completion)
+            return runner.kv_write(blocks, layers, payload, wait_for_completion=wait_for_completion)
+        if tag is not None and runner.accepts_kv_tag:
+            return runner.kv_write(blocks, layers, payload, tag=tag)
+        return runner.kv_write(blocks, layers, payload)
+
     def _m_kv_write(self, params: Dict[str, Any]) -> Dict[str, Any]:
         runner = self._require_runner()
         blocks, layers, tag = _parse_blocks_layers(params)
         payload = _require_bytes(params.get("payload"), "kv_write 'payload'")
         wait_for_completion = bool(params.get("wait_for_completion", False))
-        if runner.forwards_wait_for_completion:
-            if tag is not None and runner.accepts_kv_tag:
-                written = runner.kv_write(blocks, layers, payload, tag=tag, wait_for_completion=wait_for_completion)
-            else:
-                written = runner.kv_write(blocks, layers, payload, wait_for_completion=wait_for_completion)
-        elif tag is not None and runner.accepts_kv_tag:
-            written = runner.kv_write(blocks, layers, payload, tag=tag)
+        if bool(runner.supports_concurrent_kv_io):
+            written = self._invoke_runner_kv_write(runner, blocks, layers, payload, tag, wait_for_completion)
         else:
-            written = runner.kv_write(blocks, layers, payload)
+            with self._compute_lock:
+                written = self._invoke_runner_kv_write(runner, blocks, layers, payload, tag, wait_for_completion)
         result: Dict[str, Any] = {"written": int(written), "bytes": int(written)}
         if wait_for_completion:
             _sync_kv_write_completion(runner, layers, tag)
@@ -547,11 +662,24 @@ class WorkerServer:
             raise RuntimeError("runner did not acknowledge completed KV copy")
         return result
 
+    def _m_profile(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        runner = self._require_runner()
+        action = params.get("action")
+        if type(action) is not str or not action.strip():
+            raise protocol.WorkerRequestError(f"profile requires non-empty str 'action', got {action!r}")
+        logdir = params.get("logdir")
+        if logdir is not None and type(logdir) is not str:
+            raise protocol.WorkerRequestError(f"profile 'logdir' must be str or None, got {type(logdir).__name__}")
+        try:
+            return runner.profile_control(action=action.strip(), logdir=logdir)
+        except ValueError as exc:
+            raise protocol.WorkerRequestError(f"profile: {exc}") from exc
+
     def _m_gang_shutdown(self, params: Dict[str, Any]) -> Dict[str, Any]:
         del params
 
         def _finish() -> None:
-            with self._dispatch_lock:
+            with self._exclusive_lifecycle_slot():
                 runner, self._runner = self._runner, None
                 _close_runner_best_effort(runner, "gang_shutdown")
             self.shutdown()
@@ -708,6 +836,72 @@ class WorkerServer:
         return False
 
 
+def _watchdog_disabled() -> bool:
+    raw = os.environ.get(_PARENT_WATCHDOG_ENV, "").strip().lower()
+    return raw in ("0", "false", "no", "off")
+
+
+def _resolve_watchdog_poll_s(poll_interval_s: Optional[float]) -> float:
+    if poll_interval_s is not None:
+        return max(0.05, float(poll_interval_s))
+    raw = os.environ.get(_PARENT_WATCHDOG_POLL_ENV, "").strip()
+    if raw:
+        try:
+            return max(0.05, float(raw))
+        except ValueError:
+            LOGGER.warning("invalid %s=%r; using default %.1fs", _PARENT_WATCHDOG_POLL_ENV, raw, _DEFAULT_PARENT_WATCHDOG_POLL_S)
+    return _DEFAULT_PARENT_WATCHDOG_POLL_S
+
+
+def _start_parent_watchdog(
+    *,
+    initial_ppid: Optional[int] = None,
+    poll_interval_s: Optional[float] = None,
+    exit_grace_s: float = _PARENT_WATCHDOG_EXIT_GRACE_S,
+    on_parent_exit: Optional[Callable[[], None]] = None,
+    stop_event: Optional[threading.Event] = None,
+) -> Optional[threading.Thread]:
+    """Start daemon parent-PID watchdog so reparented workers release TPU FDs instead of orphaning."""
+    if _watchdog_disabled():
+        return None
+    ppid0 = os.getppid() if initial_ppid is None else int(initial_ppid)
+    if ppid0 <= 1:
+        return None
+    poll_s = _resolve_watchdog_poll_s(poll_interval_s)
+    grace_s = max(0.1, float(exit_grace_s))
+    stop = stop_event if stop_event is not None else threading.Event()
+
+    def _watch() -> None:
+        while not stop.wait(poll_s):
+            cur_ppid = os.getppid()
+            if cur_ppid == ppid0:
+                continue
+            LOGGER.warning(
+                "parent process exited (initial_ppid=%d, current_ppid=%d); stopping TPU worker pid=%d",
+                ppid0, cur_ppid, os.getpid(),
+            )
+            if on_parent_exit is not None:
+                try:
+                    on_parent_exit()
+                except Exception:  # noqa: BLE001
+                    LOGGER.exception("parent watchdog shutdown callback failed")
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+            except OSError:
+                pass
+            if stop.wait(grace_s):
+                return
+            LOGGER.error(
+                "TPU worker pid=%d still alive %.2fs after parent exit; forcing os._exit(0)",
+                os.getpid(), grace_s,
+            )
+            os._exit(0)
+
+    th = threading.Thread(target=_watch, name="tpu-worker-parent-watchdog", daemon=True)
+    th.start()
+    return th
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     from .runtime import distributed as _dist
     p = argparse.ArgumentParser(prog="python -m rtp_llm.tpu.worker.server", description="RTP-LLM TPU Worker RPC server")
@@ -733,8 +927,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     if threading.current_thread() is threading.main_thread():
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda signum, _frame: (LOGGER.info("signal %s received, shutting down", signum), server.shutdown()))
+    watchdog_stop = threading.Event()
+    _start_parent_watchdog(on_parent_exit=server.shutdown, stop_event=watchdog_stop)
     LOGGER.info("starting TPU worker server at %s:%d", args.host, args.port)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        watchdog_stop.set()
     LOGGER.info("TPU worker server stopped")
     return 0
 

@@ -73,6 +73,7 @@ METHOD_MTP_COMMIT_AND_PROPOSE = "mtp_commit_and_propose"
 METHOD_MTP_ROUND_SUBMIT = "mtp_round_submit"
 METHOD_MTP_ROUND_FETCH = "mtp_round_fetch"
 METHOD_GANG_SHUTDOWN = "gang_shutdown"
+METHOD_PROFILE = "profile"
 
 
 @dataclass(frozen=True)
@@ -107,6 +108,7 @@ METHODS = (
     MethodSpec(METHOD_MTP_ROUND_SUBMIT, 120.0, "异步提交融合 MTP commit+propose 轮次，返回 handle"),
     MethodSpec(METHOD_MTP_ROUND_FETCH, 120.0, "异步取回 MTP 轮次结果（免 dispatch 锁）"),
     MethodSpec(METHOD_GANG_SHUTDOWN, 30.0, '{"shutting_down": True}（跨机 PP 从节点受控退出）'),
+    MethodSpec(METHOD_PROFILE, 30.0, "控制 jax.profiler trace（可选）", optional=True),
 )
 
 METHOD_TIMEOUT_S = {spec.name: spec.timeout_s for spec in METHODS}
@@ -136,9 +138,15 @@ INPUT_CAPTURE_AUX_HIDDEN = "capture_aux_hidden"
 INPUT_IS_TARGET_VERIFY = "is_target_verify"
 INPUT_SKIP_WIRE_HIDDEN = "skip_wire_hidden"
 INPUT_CACHE_DEVICE_HIDDEN = "cache_device_hidden"
+INPUT_COMPUTE_LM_HEAD = "compute_lm_head"
+INPUT_RETURN_SAMPLED_TOKENS = "return_sampled_tokens"
+INPUT_NEED_ALL_LOGITS = "need_all_logits"
 AUX_HIDDEN_STATES_KEY = "aux_hidden_states"
 DEVICE_HIDDEN_HANDLE_KEY = "device_hidden_handle"
 WIRE_HIDDEN_SKIPPED_KEY = "wire_hidden_skipped"
+OUTPUT_LOGITS = "logits"
+OUTPUT_SAMPLED_TOKENS = "sampled_tokens"
+OUTPUT_SAMPLED_PROBS = "sampled_probs"
 
 MODE_PREFILL = "prefill"
 MODE_DECODE = "decode"
@@ -386,6 +394,9 @@ class FetchAck:
     timings_us: Optional[Dict[str, int]] = None
     device_hidden_handle: Optional[int] = None
     wire_hidden_skipped: bool = False
+    logits: Optional[Tuple[bytes, str, List[int]]] = None
+    sampled_tokens: Optional[Tuple[bytes, str, List[int]]] = None
+    sampled_probs: Optional[Tuple[bytes, str, List[int]]] = None
 
 
 @dataclass
@@ -479,7 +490,8 @@ def validate_submit_ack(obj: Any) -> SubmitAck:
 
 def validate_fetch_ack(obj: Any) -> FetchAck:
     d, ready, handle, in_flight, unconfirmed, timings = _validate_fetch_common(obj, "fetch ack")
-    skipped, hidden = bool(d.get(WIRE_HIDDEN_SKIPPED_KEY, False)), None
+    skipped = bool(d.get(WIRE_HIDDEN_SKIPPED_KEY, False))
+    hidden, logits, sampled_tokens, sampled_probs = None, None, None, None
     if ready:
         if d.get("hidden_states") is not None:
             payload = TensorPayload.from_wire(d["hidden_states"])
@@ -487,7 +499,31 @@ def validate_fetch_ack(obj: Any) -> FetchAck:
             hidden = payload.to_wire()
         elif not skipped:
             raise ProtocolError("fetch ack ready=True requires hidden_states")
-    return FetchAck(ready=ready, handle=handle, hidden=hidden, in_flight=in_flight, unconfirmed=unconfirmed, timings_us=timings, device_hidden_handle=_check_opt_dev_handle(d, "fetch ack"), wire_hidden_skipped=skipped)
+        if d.get(OUTPUT_LOGITS) is not None:
+            p = TensorPayload.from_wire(d[OUTPUT_LOGITS])
+            p.validate()
+            logits = p.to_wire()
+        if d.get(OUTPUT_SAMPLED_TOKENS) is not None:
+            p = TensorPayload.from_wire(d[OUTPUT_SAMPLED_TOKENS])
+            p.validate()
+            sampled_tokens = p.to_wire()
+        if d.get(OUTPUT_SAMPLED_PROBS) is not None:
+            p = TensorPayload.from_wire(d[OUTPUT_SAMPLED_PROBS])
+            p.validate()
+            sampled_probs = p.to_wire()
+    return FetchAck(
+        ready=ready,
+        handle=handle,
+        hidden=hidden,
+        in_flight=in_flight,
+        unconfirmed=unconfirmed,
+        timings_us=timings,
+        device_hidden_handle=_check_opt_dev_handle(d, "fetch ack"),
+        wire_hidden_skipped=skipped,
+        logits=logits,
+        sampled_tokens=sampled_tokens,
+        sampled_probs=sampled_probs,
+    )
 
 def validate_mtp_round_submit_ack(obj: Any) -> MtpRoundSubmitAck:
     d, handle, in_flight, queue_ahead, dev_hdl = _validate_submit_common(obj, "mtp round submit ack", MTP_ROUND_SUBMIT_ACK_KEYS, 1)
@@ -638,7 +674,7 @@ class WorkerClient:
                 method in (
                     METHOD_FORWARD, METHOD_FORWARD_STAGE, METHOD_FORWARD_SUBMIT,
                     METHOD_MTP_PROPOSE, METHOD_MTP_COMMIT, METHOD_MTP_COMMIT_AND_PROPOSE,
-                    METHOD_MTP_ROUND_SUBMIT, METHOD_MTP_ROUND_FETCH,
+                    METHOD_MTP_ROUND_SUBMIT, METHOD_MTP_ROUND_FETCH, METHOD_PROFILE,
                 )
                 and response.error_code == "REQUEST_REJECTED"
             ):
@@ -787,6 +823,17 @@ class WorkerClient:
 
     def gang_shutdown(self, timeout: Optional[float] = None) -> Dict[str, Any]:
         return self._expect_dict(METHOD_GANG_SHUTDOWN, timeout=timeout)
+
+    def profile(
+        self, action: str, logdir: Optional[str] = None, *, timeout: Optional[float] = None
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"action": action}
+        if logdir is not None:
+            params["logdir"] = logdir
+        result = self.send_request(METHOD_PROFILE, params, timeout=timeout)
+        if type(result) is not dict:
+            raise WorkerRemoteError(f"{METHOD_PROFILE}: unexpected result type {type(result).__name__}")
+        return result
 
 
 def install_soft_watchdog(interval_s: int = 600) -> None:

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 import threading
 import time
@@ -17,6 +17,7 @@ from rtp_llm.tpu.worker.weights import spec_bind as sbind
 
 __all__ = [
     "PeerKey",
+    "SpmdScanWeightsPack",
     "ClonedPeerBundle",
     "make_peer_key",
     "begin_peer_publish",
@@ -31,10 +32,49 @@ __all__ = [
 
 PeerKey = Tuple[str, int, bool, int, bool, str, bool, str]
 _PeerRecord = Tuple[weakref.ReferenceType, weakref.ReferenceType, Tuple[int, ...]]
-_STACK_KEYS = ("g_stack", "q_stack", "p_stack", "fp8_c_stack", "fp8_g_stack", "fp8_q_stack", "m_flat")
 _LOCK = threading.Lock()
 _PEER_REGISTRY: Dict[PeerKey, List[_PeerRecord]] = {}
 _INFLIGHT: Dict[PeerKey, threading.Event] = {}
+
+
+@dataclass
+class SpmdScanWeightsPack:
+    dev_key: Tuple[Any, ...]
+    ep_sz: int
+    tp_sz: int
+    pre_stacked: bool
+    c_stack: Tuple[Any, ...]
+    c_ep_set: Tuple[int, ...]
+    c_rb: Any
+    c_specs: Tuple[Any, ...]
+    g_stack: Tuple[Any, ...]
+    g_rb: Any
+    g_specs: Tuple[Any, ...]
+    q_stack: Tuple[Any, ...]
+    q_rb: Any
+    q_specs: Tuple[Any, ...]
+    p_stack: Tuple[Any, ...]
+    p_rb: Any
+    p_specs: Tuple[Any, ...]
+    fp8_active: bool
+    fp8_c_stack: Tuple[Any, ...]
+    fp8_c_specs: Tuple[Any, ...]
+    fp8_g_stack: Tuple[Any, ...]
+    fp8_g_specs: Tuple[Any, ...]
+    fp8_q_stack: Tuple[Any, ...]
+    fp8_q_specs: Tuple[Any, ...]
+    m_flat: Tuple[Any, ...]
+    m_rb: Any
+    m_specs: Tuple[Any, ...]
+    is_gdn: Tuple[bool, ...]
+    has_ple: Tuple[bool, ...]
+    g_slots: Tuple[int, ...]
+    q_slots: Tuple[int, ...]
+    p_slots: Tuple[int, ...]
+    n_gdn: int
+    n_qsa: int
+    n_ple: int
+    embed_bf16: Any = None
 
 
 @dataclass
@@ -48,7 +88,7 @@ class ClonedPeerBundle:
     stats: Dict[str, Any]
     ple_placement: str
     pending_tpu_ple: Optional[Tuple[Any, ...]]
-    prestacked_scan_pack: Dict[str, Any]
+    prestacked_scan_pack: SpmdScanWeightsPack
 
 
 def _dev_id(dev: Any, default: int) -> int:
@@ -93,7 +133,7 @@ def begin_peer_publish(key: PeerKey) -> threading.Event:
 
 def finish_peer_publish(key: PeerKey, ev: threading.Event) -> None:
     with _LOCK:
-        if _INFLIGHT.get(key) is ev:
+        if (_INFLIGHT[key] if key in _INFLIGHT else None) is ev:
             _INFLIGHT.pop(key, None)
     ev.set()
 
@@ -108,12 +148,12 @@ def clear_peer_registry() -> None:
 
 
 def _valid_scan_pack(sc: Any, expected_ep_sz: int) -> bool:
-    if type(sc) is not dict or not sc.get("pre_stacked") or not sc.get("c_stack"):
+    if type(sc) is not SpmdScanWeightsPack or not sc.pre_stacked or not sc.c_stack:
         return False
-    if int(sc.get("tp_sz", 0)) != 1:
+    if int(sc.tp_sz) != 1:
         return False
-    ep_sz = int(sc.get("ep_sz", 0))
-    dev_key = sc.get("dev_key")
+    ep_sz = int(sc.ep_sz)
+    dev_key = sc.dev_key
     return ep_sz > 1 and ep_sz == int(expected_ep_sz) and type(dev_key) is tuple and len(dev_key) == ep_sz
 
 
@@ -123,7 +163,7 @@ def register_peer_trunk(key: PeerKey, dw: Any, pf: Any) -> bool:
     sc = pf._scan_pack
     if not _valid_scan_pack(sc, key[3]):
         return False
-    src_ids = tuple(sc["dev_key"])
+    src_ids = tuple(sc.dev_key)
     try:
         dw_ref = weakref.ref(dw)
         pf_ref = weakref.ref(pf)
@@ -132,7 +172,7 @@ def register_peer_trunk(key: PeerKey, dw: Any, pf: Any) -> bool:
     with _LOCK:
         live = [
             rec
-            for rec in _PEER_REGISTRY.get(key, [])
+            for rec in (_PEER_REGISTRY[key] if key in _PEER_REGISTRY else ())
             if rec[0]() is not None and rec[1]() is not None and rec[2] != src_ids
         ]
         live.append((dw_ref, pf_ref, src_ids))
@@ -141,7 +181,7 @@ def register_peer_trunk(key: PeerKey, dw: Any, pf: Any) -> bool:
 
 
 def _lookup_unlocked(key: PeerKey, dst_ids: Tuple[int, ...]) -> Optional[Tuple[Any, Any]]:
-    bucket = _PEER_REGISTRY.get(key)
+    bucket = _PEER_REGISTRY[key] if key in _PEER_REGISTRY else None
     if not bucket:
         return None
     live: List[_PeerRecord] = []
@@ -178,7 +218,7 @@ def find_compatible_peer(
         found = _lookup_unlocked(key, dst_ids)
         if found is not None:
             return found
-        inflight_ev = _INFLIGHT.get(key) if wait_inflight else None
+        inflight_ev = (_INFLIGHT[key] if key in _INFLIGHT else None) if wait_inflight else None
     if inflight_ev is None:
         return None
     inflight_ev.wait(timeout=float(timeout_s))
@@ -188,7 +228,10 @@ def find_compatible_peer(
 
 def _leaf_rank(leaf: Any, src_id_to_rank: Mapping[int, int]) -> int:
     dev = sbind.arr_single_device(leaf)
-    return src_id_to_rank.get(_dev_id(dev, -1), 0) if dev is not None else 0
+    if dev is None:
+        return 0
+    did = _dev_id(dev, -1)
+    return src_id_to_rank[did] if did in src_id_to_rank else 0
 
 
 def clone_leaf_map_d2d(
@@ -210,18 +253,18 @@ def clone_leaf_map_d2d(
 
 
 def clone_scan_pack_d2d(
-    src_sc: Mapping[str, Any],
+    src_sc: SpmdScanWeightsPack,
     dst_devs: Sequence[Any],
     *,
     jax: Any,
     P: Any,
     rs_axis: str = "b",
-) -> Dict[str, Any]:
+) -> SpmdScanWeightsPack:
     import numpy as np
 
     dst_list = list(dst_devs)
     ep_sz = len(dst_list)
-    src_dev_key = tuple(src_sc["dev_key"])
+    src_dev_key = tuple(src_sc.dev_key)
     if len(src_dev_key) != ep_sz:
         raise ValueError(
             f"peer scan-pack dev_key len {len(src_dev_key)} != target devs {ep_sz}"
@@ -229,36 +272,34 @@ def clone_scan_pack_d2d(
     dst_mesh = jax.sharding.Mesh(np.asarray(dst_list), (rs_axis,))
     dst_repl = jax.sharding.NamedSharding(dst_mesh, P())
     dst_ep = jax.sharding.NamedSharding(dst_mesh, P(None, rs_axis, None))
-    ep_set = set(src_sc["c_ep_set"])
-    dst_rank_by_id = {_dev_id(d, i): i for i, d in enumerate(dst_list)}
+    ep_set = set(src_sc.c_ep_set)
+    dst_rank_by_id: Dict[int, int] = {_dev_id(d, i): i for i, d in enumerate(dst_list)}
 
     def _clone_arr(arr: Any, is_ep: bool) -> Any:
         target_sh = dst_ep if is_ep else dst_repl
         addr_devs = list(target_sh.addressable_devices)
         by_id = {_dev_id(s.device, k): s.data for k, s in enumerate(arr.addressable_shards)}
         dst_shards = [
-            jax.device_put(by_id[src_dev_key[dst_rank_by_id.get(_dev_id(d, idx), idx)]], d)
+            jax.device_put(by_id[src_dev_key[dst_rank_by_id[did] if (did := _dev_id(d, idx)) in dst_rank_by_id else idx]], d)
             for idx, d in enumerate(addr_devs)
         ]
         return jax.make_array_from_single_device_arrays(tuple(arr.shape), target_sh, dst_shards)
 
-    c_stack = tuple(_clone_arr(a, k in ep_set) for k, a in enumerate(src_sc["c_stack"]))
-    out: Dict[str, Any] = {
-        **src_sc,
-        "dev_key": _device_ids(dst_list),
-        "c_stack": c_stack,
-        "c_specs": tuple(P(None, rs_axis, None) if k in ep_set else P() for k in range(len(c_stack))),
-        **{
-            k: tuple(
-                _clone_arr(a, False)
-                for a in (src_sc.get(k, ()) if k.startswith("fp8_") else src_sc[k])
-            )
-            for k in _STACK_KEYS
-        },
-    }
-    if src_sc.get("embed_bf16") is not None:
-        out["embed_bf16"] = _clone_arr(src_sc["embed_bf16"], False)
-    return out
+    c_stack = tuple(_clone_arr(a, k in ep_set) for k, a in enumerate(src_sc.c_stack))
+    return replace(
+        src_sc,
+        dev_key=_device_ids(dst_list),
+        c_stack=c_stack,
+        c_specs=tuple(P(None, rs_axis, None) if k in ep_set else P() for k in range(len(c_stack))),
+        g_stack=tuple(_clone_arr(a, False) for a in src_sc.g_stack),
+        q_stack=tuple(_clone_arr(a, False) for a in src_sc.q_stack),
+        p_stack=tuple(_clone_arr(a, False) for a in src_sc.p_stack),
+        fp8_c_stack=tuple(_clone_arr(a, False) for a in src_sc.fp8_c_stack),
+        fp8_g_stack=tuple(_clone_arr(a, False) for a in src_sc.fp8_g_stack),
+        fp8_q_stack=tuple(_clone_arr(a, False) for a in src_sc.fp8_q_stack),
+        m_flat=tuple(_clone_arr(a, False) for a in src_sc.m_flat),
+        embed_bf16=(_clone_arr(src_sc.embed_bf16, False) if src_sc.embed_bf16 is not None else None),
+    )
 
 
 def _order_ring(target_devs: Sequence[Any]) -> Tuple[Any, ...]:
@@ -325,15 +366,24 @@ def try_clone_peer_for_decode(
     t0 = time.monotonic()
     jax, lax, jnp = sbind.require_worker_jax()
     dst_devs = _order_ring(target_devs)
-    src_ids = tuple(src_sc["dev_key"])
+    src_ids = tuple(src_sc.dev_key)
     cloned_main = clone_leaf_map_d2d(src_dw._main, src_ids, dst_devs, jax=jax)
     cloned_i64 = dict(src_dw._i64)
     cloned_sc = clone_scan_pack_d2d(src_sc, dst_devs, jax=jax, P=P, rs_axis=rs_axis)
     sbind.block_ready_tree(list(cloned_main.values()))
-    for k in ("c_stack",) + _STACK_KEYS:
-        sbind.block_ready_tree(cloned_sc.get(k, ()))
-    if cloned_sc.get("embed_bf16") is not None:
-        sbind.block_ready_tree((cloned_sc["embed_bf16"],))
+    for seq in (
+        cloned_sc.c_stack,
+        cloned_sc.g_stack,
+        cloned_sc.q_stack,
+        cloned_sc.p_stack,
+        cloned_sc.fp8_c_stack,
+        cloned_sc.fp8_g_stack,
+        cloned_sc.fp8_q_stack,
+        cloned_sc.m_flat,
+    ):
+        sbind.block_ready_tree(seq)
+    if cloned_sc.embed_bf16 is not None:
+        sbind.block_ready_tree((cloned_sc.embed_bf16,))
     if plan_fn is not None:
         try:
             plan = plan_fn(

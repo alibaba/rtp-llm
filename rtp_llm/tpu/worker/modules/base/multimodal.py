@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 import inspect
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from rtp_llm.tpu.protocol import (
     INPUT_MM_EXTRA_INPUT, INPUT_MM_FEATURE_LOCS, INPUT_MM_FEATURES,
     INPUT_MROPE_POSITIONS, INPUT_TEXT_TOKENS_MASK, TensorPayload,
 )
 from rtp_llm.tpu.worker.modules.base.rope import (
-    apply_partial_rope_jax, mrope_cos_sin_jax, resolve_rope_params,
+    ResolvedRopeParams, apply_partial_rope_jax, mrope_cos_sin_jax, resolve_rope_params,
     rope_cos_sin_jax, rotary_dim_of, yarn_get_mscale,
 )
 
 __all__ = [
-    "apply_partial_rope_jax", "bucket_decode_rope_positions", "clamp_token_ids_for_embed",
+    "ResolvedRopeParams", "apply_partial_rope_jax", "bucket_decode_rope_positions", "clamp_token_ids_for_embed",
     "compute_spmd_mm_embeds", "decode_mm_extra_input", "decode_mm_features", "decode_rope_differs",
     "embed_and_scatter_mm_spmd", "executor_vl_support", "extract_vl_inputs", "mrope_cos_sin_jax",
     "parse_mrope_positions", "parse_text_tokens_mask", "prefill_cos_sin_device",
@@ -66,9 +66,9 @@ def _decode_wire_feature(item: Any) -> Any:
 
 def decode_mm_features(inputs: Mapping[str, Any]) -> Tuple[List[Any], List[int]]:
     """Extract ``(features, locs)`` from worker protocol inputs; empty if absent."""
-    if not (raw_feats := inputs.get(INPUT_MM_FEATURES)):
+    if INPUT_MM_FEATURES not in inputs or not (raw_feats := inputs[INPUT_MM_FEATURES]):
         return [], []
-    raw_locs = inputs.get(INPUT_MM_FEATURE_LOCS)
+    raw_locs = inputs[INPUT_MM_FEATURE_LOCS] if INPUT_MM_FEATURE_LOCS in inputs else None
     locs = [] if raw_locs is None else [int(x) for x in raw_locs]
     if len(locs) != len(raw_feats):
         raise ValueError(f"mm_feature_locs length {len(locs)} != mm_features count {len(raw_feats)}")
@@ -77,7 +77,7 @@ def decode_mm_features(inputs: Mapping[str, Any]) -> Tuple[List[Any], List[int]]
 
 def decode_mm_extra_input(inputs: Mapping[str, Any]) -> Optional[List[List[int]]]:
     """Extract per-feature multimodal extra token IDs from worker protocol inputs."""
-    raw = inputs.get(INPUT_MM_EXTRA_INPUT)
+    raw = inputs[INPUT_MM_EXTRA_INPUT] if INPUT_MM_EXTRA_INPUT in inputs else None
     if not raw:
         return None
     import numpy as np
@@ -93,7 +93,7 @@ def decode_mm_extra_input(inputs: Mapping[str, Any]) -> Optional[List[List[int]]
 
 def parse_text_tokens_mask(inputs: Mapping[str, Any], total_tokens: Optional[int] = None) -> Optional[List[int]]:
     """Parse ``text_tokens_mask`` into a validated ``list[int]`` (or ``None`` if absent/empty)."""
-    raw = inputs.get(INPUT_TEXT_TOKENS_MASK)
+    raw = inputs[INPUT_TEXT_TOKENS_MASK] if INPUT_TEXT_TOKENS_MASK in inputs else None
     if raw is None:
         return None
     import numpy as np
@@ -174,7 +174,8 @@ def _norm_mrope(raw: Any, total_tokens: Optional[int] = None) -> Optional[Any]:
 
 def parse_mrope_positions(inputs: Mapping[str, Any], total_tokens: int) -> Optional[Any]:
     """Normalize ``mrope_positions`` into contiguous ``(3, total_tokens)`` int32 array."""
-    return _norm_mrope(inputs.get(INPUT_MROPE_POSITIONS), int(total_tokens))
+    raw_mrope = inputs[INPUT_MROPE_POSITIONS] if INPUT_MROPE_POSITIONS in inputs else None
+    return _norm_mrope(raw_mrope, int(total_tokens))
 
 
 def _validate_scatter_args(total_tokens: int, hidden_size: int, feats: Sequence[Any], mm_locs: Sequence[int]) -> None:
@@ -299,10 +300,12 @@ def slice_multimodal_inputs(inputs: Mapping[str, Any], start: int, end: int, *, 
     """Slice and rebase multimodal keys cleanly for token sub-range ``[start, end)``."""
     import numpy as np
     s, e, out = int(start), int(end), {}
-    if (arr := _norm_mrope(inputs.get(INPUT_MROPE_POSITIONS), None if total_tokens is None else int(total_tokens))) is not None:
+    raw_mrope = inputs[INPUT_MROPE_POSITIONS] if INPUT_MROPE_POSITIONS in inputs else None
+    if (arr := _norm_mrope(raw_mrope, None if total_tokens is None else int(total_tokens))) is not None:
         out[INPUT_MROPE_POSITIONS] = [row[s:e].tolist() for row in arr]
-    raw_feats, raw_locs = inputs.get(INPUT_MM_FEATURES), inputs.get(INPUT_MM_FEATURE_LOCS)
-    raw_extra = inputs.get(INPUT_MM_EXTRA_INPUT)
+    raw_feats = inputs[INPUT_MM_FEATURES] if INPUT_MM_FEATURES in inputs else None
+    raw_locs = inputs[INPUT_MM_FEATURE_LOCS] if INPUT_MM_FEATURE_LOCS in inputs else None
+    raw_extra = inputs[INPUT_MM_EXTRA_INPUT] if INPUT_MM_EXTRA_INPUT in inputs else None
     has_extra = bool(raw_extra)
     if raw_feats and raw_locs is not None:
         kept_feats, kept_locs, kept_extra, bf16_mod = [], [], [], None
@@ -328,22 +331,26 @@ def slice_multimodal_inputs(inputs: Mapping[str, Any], start: int, end: int, *, 
             out[INPUT_MM_FEATURES], out[INPUT_MM_FEATURE_LOCS] = kept_feats, kept_locs
             if kept_extra and len(kept_extra) == len(kept_feats):
                 out[INPUT_MM_EXTRA_INPUT] = kept_extra
-    if (raw_mask := inputs.get(INPUT_TEXT_TOKENS_MASK)) is not None:
+    if INPUT_TEXT_TOKENS_MASK in inputs and (raw_mask := inputs[INPUT_TEXT_TOKENS_MASK]) is not None:
         out[INPUT_TEXT_TOKENS_MASK] = [int(v) for v in raw_mask[s:e]]
     return out
 
 
 def prefill_cos_sin_device(
     n_full: int, has_mrope: bool, mrope_pos: Any, pos_l: Any, ci: Any, t_loc: int, cp_s: int,
-    cfg: Any, rp: Mapping[str, Any], attn_faces: Any, jnp: Any, lax: Any,
+    cfg: Any, rp: Union[ResolvedRopeParams, Mapping[str, Any]], attn_faces: Any, jnp: Any, lax: Any,
 ) -> Optional[Tuple[Any, Any]]:
     """Compute prefill RoPE/MRoPE ``(cos, sin)`` on device (CP-sharded when ``cp_s > 1``)."""
     if n_full <= 0:
         return None
+    if type(rp) is ResolvedRopeParams:
+        partial_rotary, rope_theta, mrope_sec = rp.partial_rotary_factor, rp.rope_theta, rp.mrope_section
+    else:
+        partial_rotary, rope_theta, mrope_sec = rp["partial_rotary_factor"], rp["rope_theta"], rp["mrope_section"]
     if has_mrope and mrope_pos is not None:
         mrope_l = lax.dynamic_slice(mrope_pos, (0, ci * t_loc), (3, t_loc)) if cp_s > 1 else mrope_pos
-        return attn_faces.mrope_cos_sin_device(mrope_l, cfg.head_dim, rp["partial_rotary_factor"], rp["rope_theta"], rp["mrope_section"], jnp)
-    return attn_faces.rope_cos_sin_device(pos_l, cfg.head_dim, rp["partial_rotary_factor"], rp["rope_theta"], jnp)
+        return attn_faces.mrope_cos_sin_device(mrope_l, cfg.head_dim, partial_rotary, rope_theta, mrope_sec, jnp)
+    return attn_faces.rope_cos_sin_device(pos_l, cfg.head_dim, partial_rotary, rope_theta, jnp)
 
 
 def prepare_prefill_mrope(
@@ -391,7 +398,7 @@ def embed_and_scatter_mm_spmd(
     mm_feature_locs: Optional[Sequence[int]], rep_sharding: Any,
 ) -> Any:
     """Multi-host safe SPMD token embedding lookup + multimodal scatter."""
-    emb_w = weights_tree.get("embed") if weights_tree is not None else None
+    emb_w = weights_tree["embed"] if weights_tree is not None and "embed" in weights_tree else None
     if emb_w is None:
         return None
     import jax, jax.numpy as jnp, numpy as np
@@ -425,7 +432,9 @@ def compute_spmd_mm_embeds(
         emb_sh = emb.sharding
         rep_sh = NamedSharding(mesh, P()) if mesh is not None else emb_sh
         ck = (id(mesh), emb_sh, tuple(emb.shape), str(emb.dtype))
-        if (fn := _EMBED_LOOKUP_CACHE.get(ck)) is None:
+        if ck in _EMBED_LOOKUP_CACHE:
+            fn = _EMBED_LOOKUP_CACHE[ck]
+        else:
             _lk = lambda e, idx: e[idx].astype(jnp.float32)
             fn = _EMBED_LOOKUP_CACHE.setdefault(ck, jax.jit(_lk, out_shardings=rep_sh) if rep_sh is not None else jax.jit(_lk))
         if rep_sh is not None:
@@ -443,8 +452,8 @@ def extract_vl_inputs(inputs: Mapping[str, Any], total_tokens: int) -> Tuple[Lis
 
 def executor_vl_support(fn: Any) -> Tuple[bool, bool]:
     key = fn.__func__ if inspect.ismethod(fn) else fn
-    if (cached := _SIG_CACHE.get(key)) is not None:
-        return cached
+    if key in _SIG_CACHE and _SIG_CACHE[key] is not None:
+        return _SIG_CACHE[key]
     try:
         params = inspect.signature(fn).parameters
         has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())

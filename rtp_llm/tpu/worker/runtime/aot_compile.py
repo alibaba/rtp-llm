@@ -21,6 +21,7 @@ __all__ = [
     "AotDispatchPlan",
     "AotDispatcher",
     "aot_dispatch_enabled",
+    "default_precompile_workers",
     "get_sampling_compiler_options",
     "get_step_fn_compiler_options",
     "precompile_bucket_ladder",
@@ -140,7 +141,7 @@ def _probe_tpu_step_options(
         tpu_chip=tpu_chip, jax=jax, threshold_bytes=sc_offload_min_bytes
     )
     key = (sc_bytes, id(jax))
-    if (cached := _RESOLVED_TPU_STEP_OPTIONS_CACHE.get(key)) is not None:
+    if (cached := (_RESOLVED_TPU_STEP_OPTIONS_CACHE[key] if key in _RESOLVED_TPU_STEP_OPTIONS_CACHE else None)) is not None:
         return dict(cached)
     import jax.numpy as jnp
 
@@ -272,7 +273,7 @@ class _JaxBridge:
                     from jax._src import array as _ja, core as _jc
 
                     self._ja_mod, self._jc_mod = _ja, _jc
-                av = self._avals.get((shape, dtype))
+                av = self._avals[(shape, dtype)] if (shape, dtype) in self._avals else None
                 if av is None:
                     av = self._avals.setdefault((shape, dtype), self._jc_mod.ShapedArray(shape, dtype))
                 return self._ja_mod.ArrayImpl(av, sharding, shard_bufs, committed=True, _skip_checks=True)
@@ -285,10 +286,9 @@ class _JaxBridge:
     def executable_of(self, jitted_fn: Any, full_args: Tuple[Any, ...]) -> Any:
         return self.compile_bundle(jitted_fn, full_args)[0]
 
-    def compile_bundle(
-        self, jitted_fn: Any, full_args: Tuple[Any, ...]
-    ) -> Tuple[Any, Optional[Tuple[int, ...]], Optional[Tuple[Any, ...]]]:
-        compiled = jitted_fn.lower(*full_args).compile()
+    def bundle_from_compiled(
+        self, compiled: Any
+    ) -> Tuple[Any, Optional[Tuple[int, ...]], Optional[Tuple[Any, ...]], Any, Tuple[Tuple[Any, Any, Any], ...]]:
         py_exe = compiled._executable
         raw_kept = py_exe._kept_var_idx
         sh_all = tuple(compiled._input_shardings_flat())
@@ -308,6 +308,19 @@ class _JaxBridge:
         self._use_shard_lists = not (
             "jaxlib._jax" in mod or ("collections.abc.Sequence[Array]" in doc and "Array |" not in doc)
         )
+        out_avals = py_exe.out_avals
+        out_shs = py_exe._out_shardings
+        out_specs = tuple(
+            (tuple(int(d) for d in av.shape), av.dtype, osh)
+            for av, osh in zip(out_avals, out_shs)
+        )
+        return exe, kept_idx, kept_sh, compiled.out_tree, out_specs
+
+    def compile_bundle(
+        self, jitted_fn: Any, full_args: Tuple[Any, ...]
+    ) -> Tuple[Any, Optional[Tuple[int, ...]], Optional[Tuple[Any, ...]]]:
+        compiled = jitted_fn.lower(*full_args).compile()
+        exe, kept_idx, kept_sh, _, _ = self.bundle_from_compiled(compiled)
         return exe, kept_idx, kept_sh
 
     def ensure_sharding(self, arr: Any, sharding: Any) -> Any:
@@ -361,27 +374,17 @@ class AotDispatchPlan:
         self.capture_ms = 0.0
         self.capture_error: Optional[str] = None
 
-    def capture(
+    def _populate_bindings(
         self,
         bridge: Any,
-        jitted_fn: Any,
-        head: Tuple[Any, ...],
+        head_l: Sequence[Any],
+        stable_l: Sequence[Any],
+        tail_l: Sequence[Any],
+        kept_idx: Optional[Tuple[int, ...]],
+        kept_sh: Optional[Tuple[Any, ...]],
+        is_jax_bridge: bool,
         stable: Any,
-        tail: Tuple[Any, ...],
-        outs: Any,
     ) -> None:
-        full_args = tuple(head) + (stable,) + tuple(tail)
-        head_l, _ = bridge.flatten(tuple(head))
-        stable_l, _ = bridge.flatten(stable)
-        tail_l, _ = bridge.flatten(tuple(tail))
-        out_l, self.out_treedef = bridge.flatten(outs)
-        is_jax_bridge = _JaxBridge in type(bridge).__mro__
-        t0 = time.perf_counter()
-        if is_jax_bridge:
-            self.executable, kept_idx, kept_sh = bridge.compile_bundle(jitted_fn, full_args)
-        else:
-            self.executable, kept_idx, kept_sh = bridge.executable_of(jitted_fn, full_args), None, None
-        self.capture_ms = (time.perf_counter() - t0) * 1e3
         self.n_head, self.n_stable, self.n_tail = len(head_l), len(stable_l), len(tail_l)
         self._kept_idx, self._kept_shardings = kept_idx, kept_sh
         if kept_idx is None:
@@ -411,9 +414,62 @@ class AotDispatchPlan:
             self._dyn_slots = dyn
         self._stable_ref = stable
         self._stable_id = id(stable)
-        self.out_specs = tuple(bridge.spec_of(l) for l in out_l)
         self._head_shapes = tuple(bridge.shape_of(l) for l in head_l)
         self._tail_shapes = tuple(bridge.shape_of(l) for l in tail_l)
+
+    def capture(
+        self,
+        bridge: Any,
+        jitted_fn: Any,
+        head: Tuple[Any, ...],
+        stable: Any,
+        tail: Tuple[Any, ...],
+        outs: Any,
+    ) -> None:
+        full_args = tuple(head) + (stable,) + tuple(tail)
+        head_l, _ = bridge.flatten(tuple(head))
+        stable_l, _ = bridge.flatten(stable)
+        tail_l, _ = bridge.flatten(tuple(tail))
+        out_l, self.out_treedef = bridge.flatten(outs)
+        is_jax_bridge = _JaxBridge in type(bridge).__mro__
+        t0 = time.perf_counter()
+        if is_jax_bridge:
+            self.executable, kept_idx, kept_sh = bridge.compile_bundle(jitted_fn, full_args)
+        else:
+            self.executable, kept_idx, kept_sh = bridge.executable_of(jitted_fn, full_args), None, None
+        self.capture_ms = (time.perf_counter() - t0) * 1e3
+        self.out_specs = tuple(bridge.spec_of(l) for l in out_l)
+        self._populate_bindings(bridge, head_l, stable_l, tail_l, kept_idx, kept_sh, is_jax_bridge, stable)
+
+    def capture_from_compiled(
+        self,
+        bridge: Any,
+        compiled: Any,
+        head: Tuple[Any, ...],
+        stable: Any,
+        tail: Tuple[Any, ...],
+        *,
+        capture_ms: float = 0.0,
+    ) -> None:
+        head_l, _ = bridge.flatten(tuple(head))
+        stable_l, _ = bridge.flatten(stable)
+        tail_l, _ = bridge.flatten(tuple(tail))
+        is_jax_bridge = _JaxBridge in type(bridge).__mro__
+        t0 = time.perf_counter()
+        if is_jax_bridge or "bundle_from_compiled" in dir(bridge):
+            self.executable, kept_idx, kept_sh, self.out_treedef, self.out_specs = bridge.bundle_from_compiled(compiled)
+        else:
+            self.executable = compiled.runtime_executable()
+            kept_idx, kept_sh = None, None
+            self.out_treedef = compiled.out_tree
+            if "out_specs" in dir(compiled):
+                self.out_specs = tuple(compiled.out_specs)
+            else:
+                out_l, _ = bridge.flatten(compiled.out_info)
+                self.out_specs = tuple(bridge.spec_of(l) for l in out_l)
+        elapsed_ms = (time.perf_counter() - t0) * 1e3
+        self.capture_ms = float(capture_ms) if capture_ms > 0.0 else elapsed_ms
+        self._populate_bindings(bridge, head_l, stable_l, tail_l, kept_idx, kept_sh, is_jax_bridge, stable)
 
     def dispatch(
         self, bridge: Any, head: Tuple[Any, ...], stable: Any, tail: Tuple[Any, ...]
@@ -469,7 +525,7 @@ class AotDispatcher:
         stable: Any,
         tail: Tuple[Any, ...],
     ) -> Any:
-        if (plan := self._plans.get(key)) is None:
+        if (plan := (self._plans[key] if key in self._plans else None)) is None:
             return self._first_call(key, jitted_fn, head, stable, tail)
         if plan.state != _ST_ACTIVE:
             return self._plain(plan, jitted_fn, head, stable, tail)
@@ -510,6 +566,41 @@ class AotDispatcher:
             "jit_calls": sum(p.jit_calls for p in self._plans.values()),
             "aot_calls": sum(p.aot_calls for p in self._plans.values()),
         }
+
+    def has_plan(self, key: Any) -> bool:
+        return key in self._plans
+
+    def has_active_plan(self, key: Any) -> bool:
+        return (plan := (self._plans[key] if key in self._plans else None)) is not None and plan.state == _ST_ACTIVE
+
+    def register_compiled(
+        self,
+        key: Any,
+        compiled: Any,
+        head: Tuple[Any, ...],
+        stable: Any,
+        tail: Tuple[Any, ...],
+        *,
+        capture_ms: float = 0.0,
+    ) -> AotDispatchPlan:
+        if (
+            (existing := (self._plans[key] if key in self._plans else None)) is not None
+            and existing.state == _ST_ACTIVE
+            and existing._stable_id == id(stable)
+        ):
+            return existing
+        plan = AotDispatchPlan(key)
+        self._plans[key] = plan
+        try:
+            plan.capture_from_compiled(
+                self._resolve_bridge(), compiled, head, stable, tail, capture_ms=capture_ms
+            )
+        except Exception as exc:  # noqa: BLE001
+            plan.state = _ST_FALLBACK
+            plan.capture_error = f"{type(exc).__name__}: {exc}"
+            self.capture_failures += 1
+            self._warn_once(f"key={key} capture_from_compiled failed, permanent fallback: {plan.capture_error}")
+        return plan
 
     def _resolve_bridge(self) -> Any:
         if self._bridge is None:
@@ -568,67 +659,173 @@ def _parse_workers(raw: Any, key: str) -> int:
     return n
 
 
+def default_precompile_workers() -> int:
+    return min(16, max(4, (os.cpu_count() or 8) // 4))
+
+
 def precompile_workers_from(cfg_map: Any = None) -> int:
-    if (raw_env := os.environ.get(PRECOMPILE_WORKERS_ENV)):
-        return _parse_workers(raw_env, f"env {PRECOMPILE_WORKERS_ENV}")
-    raw = None if cfg_map is None else cfg_map.get(PRECOMPILE_WORKERS_CONFIG_KEY)
-    return 0 if raw is None else _parse_workers(raw, PRECOMPILE_WORKERS_CONFIG_KEY)
+    if (raw_env := (os.environ[PRECOMPILE_WORKERS_ENV] if PRECOMPILE_WORKERS_ENV in os.environ else None)):
+        n = _parse_workers(raw_env, f"env {PRECOMPILE_WORKERS_ENV}")
+        return n if n > 0 else default_precompile_workers()
+    raw = None if (cfg_map is None or PRECOMPILE_WORKERS_CONFIG_KEY not in cfg_map) else cfg_map[PRECOMPILE_WORKERS_CONFIG_KEY]
+    if raw is None:
+        return default_precompile_workers()
+    n = _parse_workers(raw, PRECOMPILE_WORKERS_CONFIG_KEY)
+    return n if n > 0 else default_precompile_workers()
 
 
 def precompile_workers_of(holder: Any) -> int:
-    return 0 if holder is None else int(holder.precompile_workers or 0)
+    n = 0 if holder is None else int(holder.precompile_workers or 0)
+    return n if n > 0 else default_precompile_workers()
+
+
+def _lower_entries_parallel(
+    misses: List[Tuple[int, Any, Any, Tuple[Any, ...]]],
+    eff_workers: int,
+    label: str,
+) -> List[Tuple[int, Any, Any, Tuple[Any, ...], Any]]:
+    lowered_items: List[Any] = [None] * len(misses)
+    if eff_workers > 1 and len(misses) > 1:
+        prev_stack = threading.stack_size()
+        try:
+            threading.stack_size(_PRECOMPILE_STACK_BYTES)
+            with ThreadPoolExecutor(
+                max_workers=min(eff_workers, len(misses)),
+                thread_name_prefix="rtp-tpu-lower",
+            ) as pool:
+                futs = {
+                    pool.submit(fn.lower, *args): pos
+                    for pos, (_idx, _key, fn, args) in enumerate(misses)
+                }
+                for fut in as_completed(futs):
+                    pos = futs[fut]
+                    idx, key, fn, args = misses[pos]
+                    lowered_items[pos] = (idx, key, fn, args, fut.result())
+            return lowered_items
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[{label}] parallel lower fallback to serial: {type(exc).__name__}: {exc}",
+                flush=True,
+            )
+        finally:
+            threading.stack_size(prev_stack)
+    for pos, item in enumerate(misses):
+        if lowered_items[pos] is not None:
+            continue
+        idx, key, fn, args = item
+        try:
+            lowered_items[pos] = (idx, key, fn, args, fn.lower(*args))
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"[{label}] key={key} precompile lower failed: {type(exc).__name__}: {exc}"
+            ) from exc
+    return lowered_items
 
 
 def precompile_bucket_ladder(
     entries: List[Tuple[Any, Any, Tuple[Any, ...]]],
     *,
-    workers: int,
+    workers: int = 0,
     label: str,
     timer: Any = None,
+    use_exec_disk_cache: bool = True,
+    exec_cache: Any = None,
 ) -> Optional[List[Tuple[Any, Any]]]:
-    if workers <= 0 or not entries:
+    if not entries:
         return None
+    eff_workers = int(workers) if int(workers) > 0 else default_precompile_workers()
+    cache = exec_cache
+    if cache is None and use_exec_disk_cache:
+        from . import exec_disk_cache
+
+        cache = exec_disk_cache.get_default_cache()
+    cache_active = bool(use_exec_disk_cache and cache is not None and cache.enabled)
     t0 = time.perf_counter()
-    lowered: List[Tuple[Any, Any]] = []
-    for key, fn, args in entries:
-        try:
-            lowered.append((key, fn.lower(*args)))
-        except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(
-                f"[{label}] key={key} precompile lower failed: {type(exc).__name__}: {exc}"
-            ) from exc
-    t1 = time.perf_counter()
-    prev_stack = threading.stack_size()
     secs: Dict[Any, float] = {}
-    kept: List[Any] = [None] * len(lowered)
+    kept: List[Any] = [None] * len(entries)
+    misses: List[Tuple[int, Any, Any, Tuple[Any, ...]]] = []
+    disk_hits = 0
 
-    def _compile(lo: Any) -> Tuple[float, Any]:
-        ts = time.perf_counter()
-        return time.perf_counter() - ts, lo.compile()
+    if cache_active:
+        def _probe_cache(item: Tuple[int, Any, Any, Tuple[Any, ...]]) -> Tuple[float, Optional[Any]]:
+            ts = time.perf_counter()
+            comp = cache.load(item[1], item[2], item[3])
+            return time.perf_counter() - ts, comp
 
-    try:
-        threading.stack_size(_PRECOMPILE_STACK_BYTES)
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="rtp-tpu-precompile") as pool:
-            futs = {pool.submit(_compile, lo): (idx, key, lo) for idx, (key, lo) in enumerate(lowered)}
-            for fut in as_completed(futs):
-                idx, key, lo = futs[fut]
-                try:
-                    secs[key], compiled = fut.result()
-                except Exception as exc:  # noqa: BLE001
-                    raise RuntimeError(
-                        f"[{label}] key={key} parallel compile failed: {type(exc).__name__}: {exc}"
-                    ) from exc
-                kept[idx] = (lo, compiled)
-    finally:
-        threading.stack_size(prev_stack)
+        if eff_workers > 1 and len(entries) > 1:
+            with ThreadPoolExecutor(
+                max_workers=min(eff_workers, len(entries)),
+                thread_name_prefix="rtp-tpu-exec-load",
+            ) as pool:
+                futs = {
+                    pool.submit(_probe_cache, (idx, key, fn, args)): (idx, key, fn, args)
+                    for idx, (key, fn, args) in enumerate(entries)
+                }
+                for fut in as_completed(futs):
+                    idx, key, fn, args = futs[fut]
+                    dt_l, comp = fut.result()
+                    if comp is not None:
+                        kept[idx] = (None, comp)
+                        secs[key] = dt_l
+                        disk_hits += 1
+                    else:
+                        misses.append((idx, key, fn, args))
+        else:
+            for idx, (key, fn, args) in enumerate(entries):
+                dt_l, comp = _probe_cache((idx, key, fn, args))
+                if comp is not None:
+                    kept[idx] = (None, comp)
+                    secs[key] = dt_l
+                    disk_hits += 1
+                else:
+                    misses.append((idx, key, fn, args))
+    else:
+        misses = [(idx, key, fn, args) for idx, (key, fn, args) in enumerate(entries)]
+
+    t_low0 = time.perf_counter()
+    lowered = _lower_entries_parallel(misses, eff_workers, label) if misses else []
+    t1 = time.perf_counter()
+
+    if lowered:
+        prev_stack = threading.stack_size()
+
+        def _compile(key: Any, fn: Any, args: Tuple[Any, ...], lo: Any) -> Tuple[float, Any]:
+            ts = time.perf_counter()
+            comp = lo.compile()
+            if cache_active:
+                cache.save(key, fn, args, comp)
+            return time.perf_counter() - ts, comp
+
+        try:
+            threading.stack_size(_PRECOMPILE_STACK_BYTES)
+            with ThreadPoolExecutor(
+                max_workers=min(eff_workers, len(lowered)),
+                thread_name_prefix="rtp-tpu-precompile",
+            ) as pool:
+                futs = {
+                    pool.submit(_compile, key, fn, args, lo): (idx, key, lo)
+                    for idx, key, fn, args, lo in lowered
+                }
+                for fut in as_completed(futs):
+                    idx, key, lo = futs[fut]
+                    try:
+                        secs[key], compiled = fut.result()
+                    except Exception as exc:  # noqa: BLE001
+                        raise RuntimeError(
+                            f"[{label}] key={key} parallel compile failed: {type(exc).__name__}: {exc}"
+                        ) from exc
+                    kept[idx] = (lo, compiled)
+        finally:
+            threading.stack_size(prev_stack)
     t2 = time.perf_counter()
     if timer is not None:
-        timer.mark("lower", t1 - t0)
+        timer.mark("lower", t1 - t_low0)
         timer.mark("compile", t2 - t1)
-    for key, _lo in lowered:
+    for key, _fn, _args in entries:
         print(f"[{label}] key={key} precompile in {secs[key]:.1f}s", flush=True)
     print(
-        f"[{label}] precompile {len(lowered)} keys: lower {t1 - t0:.1f}s + compile {t2 - t1:.1f}s (workers={workers})",
+        f"[{label}] precompile {len(entries)} keys: disk_hits={disk_hits} misses={len(misses)} "
+        f"lower {t1 - t_low0:.1f}s + compile {t2 - t1:.1f}s (total {t2 - t0:.1f}s, workers={eff_workers})",
         flush=True,
     )
     return kept

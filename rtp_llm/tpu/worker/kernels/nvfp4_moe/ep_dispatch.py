@@ -32,6 +32,8 @@ def _ragged_a2a_nvfp4(
 
     e_loc = int(w13.shape[0])
     t_loc, h_dim = int(m_in.shape[0]), int(m_in.shape[1])
+    if t_loc == 0:
+        return jnp.zeros(m_in.shape, dtype=jnp.float32)
     topk = int(topk_ids.shape[1])
     n_pair = t_loc * topk
     (
@@ -87,6 +89,9 @@ def nvfp4_ep_moe_forward(
     import jax.lax as lax
     import jax.numpy as jnp
     from rtp_llm.tpu.worker.modules.moe import ep_moe
+
+    if int(x_local.shape[0]) == 0:
+        return jnp.zeros(x_local.shape, dtype=jnp.float32)
 
     if (
         str(jax.default_backend()) == "tpu"

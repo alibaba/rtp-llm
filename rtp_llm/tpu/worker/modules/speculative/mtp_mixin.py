@@ -2,7 +2,7 @@
 """Reusable runner mixin for MTP speculative propose, commit, and async round dispatch."""
 from __future__ import annotations
 
-from typing import Any, Dict, Mapping
+from typing import Any, Dict, Mapping, Optional
 
 from rtp_llm.tpu.protocol import (
     MTP_INPUT_ACCEPTED_TOKENS,
@@ -106,12 +106,12 @@ class MtpRunnerMixin:
             w = TensorPayload.from_wire(raw_p)
             w.validate()
             paired = _mtp.mtp_hidden_from_wire(w.data, list(w.shape))
-        mm_kw = _mtp._extract_commit_mm_kwargs(inputs)
-        extra_meta: Dict[str, Any] = {}
+        mm_kw = _mtp._resolve_commit_mm_kwargs(prop_obj, inputs, "commit_and_propose")
+        spec_meta: Optional[async_chain.SpecStepMeta] = None
         dev_res = prop_obj.commit_and_propose_device(acc, paired, tables, kv_lens, num_tokens, **mm_kw)
         if dev_res is not None:
             res, first_dev, _, _ = dev_res
-            extra_meta["first_dev"] = first_dev
+            spec_meta = async_chain.SpecStepMeta(first_dev=first_dev)
         else:
             res = prop_obj.commit_and_propose(acc, paired, tables, kv_lens, num_tokens, defer_ids=True, **mm_kw)
         req_slots = inputs.get(MTP_INPUT_REQUEST_SLOTS)
@@ -136,6 +136,7 @@ class MtpRunnerMixin:
             last_hidden=res.last_hidden,
             step_hiddens=res.step_hiddens,
             skip_wire_hiddens=skip,
+            batch=len(acc),
         )
         return async_chain.SpecDispatchResult(
             round_future=rf,
@@ -143,7 +144,7 @@ class MtpRunnerMixin:
             num_tokens=num_tokens,
             device_hidden=res.last_hidden,
             device_tokens=res.draft_ids_device,
-            meta=extra_meta,
+            meta=spec_meta,
         )
 
     def mtp_commit_and_propose(self, inputs: Mapping[str, Any]) -> Dict[str, Any]:

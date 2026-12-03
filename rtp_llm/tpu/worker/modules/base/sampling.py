@@ -7,9 +7,9 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 from rtp_llm.tpu.worker.runtime import aot_compile
 
 __all__ = [
-    "DEFAULT_SAMPLE_BUCKETS", "compiled_greedy_sample_chunked", "compiled_sample_tokens",
-    "compiled_spec_verify_accept", "greedy_sample_chunked_jax", "reset_sampling_compile_cache",
-    "sample_tokens_jax", "spec_verify_accept_jax",
+    "DEFAULT_SAMPLE_BUCKETS", "compiled_greedy_sample_chunked", "compiled_lm_head_logits",
+    "compiled_sample_tokens", "compiled_spec_verify_accept", "greedy_sample_chunked_jax",
+    "reset_sampling_compile_cache", "sample_tokens_jax", "spec_verify_accept_jax",
 ]
 DEFAULT_SAMPLE_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128, 256)
 _COMPILED_CACHE: Dict[Any, Any] = {}
@@ -77,20 +77,29 @@ def _decode_lm_chunk(blk: Any, is_u16: bool, jnp: Any, lax: Any) -> Any:
     return lax.bitcast_convert_type(blk, jnp.bfloat16).astype(jnp.float32) if is_u16 else blk.astype(jnp.float32)
 
 
+def _lm_logits(x: Any, blk: Any, is_u16: bool, jnp: Any, lax: Any) -> Any:
+    if is_u16 or blk.dtype == jnp.bfloat16:
+        w = lax.bitcast_convert_type(blk, jnp.bfloat16) if is_u16 else blk
+        return lax.dot_general(x.astype(jnp.bfloat16), w, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
+    return lax.dot_general(x.astype(jnp.float32), blk.astype(jnp.float32), (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
+
+
 def greedy_sample_chunked_jax(hiddens: Any, lm_head: Any, *, chunk_rows: int = 4096) -> Any:
     """Pure-JAX ``lax.fori_loop`` chunked greedy argmax over ``lm_head`` ``[V, H]`` (usable inside JIT)."""
     import jax.lax as lax, jax.numpy as jnp
     lm = jnp.asarray(lm_head)
     vocab, hidden = int(lm.shape[0]), int(lm.shape[1])
-    step, x = max(1, min(int(chunk_rows), vocab)), jnp.asarray(hiddens, dtype=jnp.float32).reshape(-1, hidden)
-    n_rows, is_u16, n_chunks = int(x.shape[0]), lm.dtype == jnp.uint16, (vocab + step - 1) // step
+    is_u16 = lm.dtype == jnp.uint16
+    x_dt = jnp.bfloat16 if (is_u16 or lm.dtype == jnp.bfloat16) else jnp.float32
+    step, x = max(1, min(int(chunk_rows), vocab)), jnp.asarray(hiddens, dtype=x_dt).reshape(-1, hidden)
+    n_rows, n_chunks = int(x.shape[0]), (vocab + step - 1) // step
     r_idx = jnp.arange(n_rows, dtype=jnp.int32)
     init = (jnp.full((n_rows,), -jnp.inf, jnp.float32), jnp.zeros((n_rows,), jnp.int32))
 
     def _body(ci: Any, st: Tuple[Any, Any]) -> Tuple[Any, Any]:
         bv, bi = st
         r0 = jnp.minimum(ci * jnp.int32(step), jnp.int32(vocab - step))
-        lg = x @ _decode_lm_chunk(lax.dynamic_slice_in_dim(lm, r0, step, axis=0), is_u16, jnp, lax).T
+        lg = _lm_logits(x, lax.dynamic_slice_in_dim(lm, r0, step, axis=0), is_u16, jnp, lax)
         idx = jnp.argmax(lg, axis=-1).astype(jnp.int32)
         vals = lg[r_idx, idx]
         take = vals > bv
@@ -175,8 +184,10 @@ def _chunked_topk_logits_jax(hiddens: Any, lm_head: Any, k: int, chunk_rows: int
     import jax.lax as lax, jax.numpy as jnp
     lm = jnp.asarray(lm_head)
     vocab, hidden = int(lm.shape[0]), int(lm.shape[1])
-    step, x = max(k, min(int(chunk_rows), vocab)), jnp.asarray(hiddens, dtype=jnp.float32).reshape(-1, hidden)
-    n_rows, is_u16, n_chunks = int(x.shape[0]), lm.dtype == jnp.uint16, (vocab + step - 1) // step
+    step = max(k, min(int(chunk_rows), vocab))
+    is_u16 = lm.dtype == jnp.uint16
+    x = jnp.asarray(hiddens, dtype=(jnp.bfloat16 if (is_u16 or lm.dtype == jnp.bfloat16) else jnp.float32)).reshape(-1, hidden)
+    n_rows, n_chunks = int(x.shape[0]), (vocab + step - 1) // step
     init = (jnp.full((n_rows, k), -jnp.inf, jnp.float32), jnp.full((n_rows, k), -1, jnp.int32))
 
     def _body(ci: Any, st: Tuple[Any, Any]) -> Tuple[Any, Any]:
@@ -185,7 +196,7 @@ def _chunked_topk_logits_jax(hiddens: Any, lm_head: Any, k: int, chunk_rows: int
         r0 = jnp.minimum(raw_r0, jnp.int32(vocab - step))
         lg = jnp.where(
             ((r0 + jnp.arange(step, dtype=jnp.int32)) >= raw_r0)[None, :],
-            x @ _decode_lm_chunk(lax.dynamic_slice_in_dim(lm, r0, step, axis=0), is_u16, jnp, lax).T,
+            _lm_logits(x, lax.dynamic_slice_in_dim(lm, r0, step, axis=0), is_u16, jnp, lax),
             jnp.float32(-jnp.inf),
         )
         cv, cl = lax.top_k(lg, k)
@@ -212,7 +223,7 @@ def sample_tokens_jax(
         tv, ti = _chunked_topk_logits_jax(hiddens_or_logits, lm, int(top_k), int(chunk_rows))
         nk, sk = jax.random.split(key)
         return _apply_top_p_cat(tv / jnp.float32(temp), ti, float(top_p), sk, jax, jnp), nk
-    logits = jnp.asarray(hiddens_or_logits, jnp.float32).reshape(-1, hidden) @ _decode_lm_chunk(lm, lm.dtype == jnp.uint16, jnp, lax).T
+    logits = _lm_logits(jnp.asarray(hiddens_or_logits).reshape(-1, hidden), lm, lm.dtype == jnp.uint16, jnp, lax)
     return _sample_from_logits_jax(logits, temp, 0, float(top_p), key)
 
 
@@ -348,3 +359,35 @@ def compiled_spec_verify_accept(
     if has_dp:
         return fn(tgt, d_ids, dp, rng_key) if has_rk else fn(tgt, d_ids, dp)
     return fn(tgt, d_ids, rng_key) if has_rk else fn(tgt, d_ids)
+
+
+def compiled_lm_head_logits(
+    hiddens: Any, lm_head: Any, *, buckets: Sequence[int] = DEFAULT_SAMPLE_BUCKETS, out_sharding: Any = None,
+) -> Any:
+    """Compute float32 ``[N, V]`` logits via static-graph compiled ``lm_head`` dot (NumPy fallback for host arrays)."""
+    if not (_is_jax_array(lm_head) or _is_jax_array(hiddens)):
+        import numpy as np
+        from rtp_llm.tpu.worker.runtime import bf16_wire
+
+        lm = np.asarray(lm_head)
+        if lm.ndim != 2:
+            raise ValueError(f"lm_head must be 2D [V, H], got {lm.shape}")
+        x = np.asarray(hiddens, dtype=np.float32).reshape(-1, int(lm.shape[1]))
+        w = bf16_wire.bf16_u16_to_f32(lm) if lm.dtype == np.uint16 else lm.astype(np.float32)
+        return (x @ w.T).astype(np.float32)
+    import jax, jax.lax as lax, jax.numpy as jnp
+
+    x, lm = jnp.asarray(hiddens), jnp.asarray(lm_head)
+    if lm.ndim != 2:
+        raise ValueError(f"lm_head must be 2D [V, H], got {lm.shape}")
+    vocab, hidden = int(lm.shape[0]), int(lm.shape[1])
+    n_rows = 1 if x.ndim == 1 else int(x.size // hidden)
+    bucket = _pick_bucket(n_rows, buckets)
+    ck = ("lm_head_logits", bucket, vocab, hidden, x.dtype, lm.dtype, None if out_sharding is None else id(out_sharding))
+    if (fn := _COMPILED_CACHE.get(ck)) is None:
+        is_u16 = lm.dtype == jnp.uint16
+        fn = _COMPILED_CACHE.setdefault(
+            ck, _sampling_step_jit(jax, out_sharding=out_sharding)(lambda a, w: _lm_logits(a, w, is_u16, jnp, lax))
+        )
+    xp = _prep_2d_padded(jax, x, hidden, bucket)
+    return _slice_rows(jax, fn(xp, lm), n_rows)

@@ -75,9 +75,8 @@ def ragged_paged_attention(
 
 
 def __getattr__(name: str) -> Any:
-    loader = _LOADERS.get(name)
-    if loader is not None:
-        return loader()
+    if name in _LOADERS:
+        return _LOADERS[name]()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

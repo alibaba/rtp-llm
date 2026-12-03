@@ -126,9 +126,16 @@ def _call_runner_checked(fn: Callable[[Dict[str, Any]], Any], inputs: Dict[str, 
 
 
 def _validate_hidden_result(result: Any, method: str) -> Dict[str, Any]:
-    if type(result) is not dict or "hidden_states" not in result:
+    if type(result) is not dict:
+        raise TypeError(f"runner.{method} must return dict result")
+    skipped = bool(result.get(protocol.WIRE_HIDDEN_SKIPPED_KEY))
+    if "hidden_states" in result and result["hidden_states"] is not None:
+        protocol.TensorPayload.from_wire(result["hidden_states"]).validate()
+    elif not skipped:
         raise TypeError(f"runner.{method} must return {{'hidden_states': (bytes, dtype, shape)}}")
-    protocol.TensorPayload.from_wire(result["hidden_states"]).validate()
+    for key in (protocol.OUTPUT_LOGITS, protocol.OUTPUT_SAMPLED_TOKENS, protocol.OUTPUT_SAMPLED_PROBS):
+        if key in result and result[key] is not None:
+            protocol.TensorPayload.from_wire(result[key]).validate()
     return result
 
 

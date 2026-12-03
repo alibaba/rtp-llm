@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping as AbcMapping
 from dataclasses import dataclass
 import json
 import os
-from typing import Any, Dict, Mapping, Optional, Tuple
+from types import MappingProxyType
+from typing import Any, Dict, Mapping, NamedTuple, Optional, Tuple
 
 import numpy as np
 
@@ -15,6 +17,7 @@ from rtp_llm.tpu.worker.weights import safetensors_io as ckpt
 
 __all__ = [
     "Qwen4VitConfig",
+    "Qwen4VitWeights",
     "load_qwen4_vit_weights",
     "parse_qwen4_vit_config",
     "read_vit_config_from_ckpt",
@@ -76,8 +79,9 @@ def parse_qwen4_vit_config(raw: Optional[Mapping[str, Any]]) -> Qwen4VitConfig:
     vc = raw.get("vision_config") if "vision_config" in raw else raw
     if vc is None:
         return Qwen4VitConfig()
-    if type(vc) is not dict:
-        raise ValueError(f"vision_config must be mapping, got {type(vc).__name__}")
+    vc_cls = type(vc)
+    if not (vc_cls is dict or vc_cls is MappingProxyType or dict in vc_cls.__mro__ or AbcMapping in vc_cls.__mro__):
+        raise ValueError(f"vision_config must be mapping, got {vc_cls.__name__}")
     deepstack = vc.get("deepstack_visual_indexes")
     if deepstack:
         raise ValueError(
@@ -157,40 +161,66 @@ def _to_bf16_u16(arr: Any) -> np.ndarray:
     return np.ascontiguousarray(as_bf16_u16(arr))
 
 
-def _pack_weights_dict(raw: Mapping[str, np.ndarray], cfg: Qwen4VitConfig) -> Dict[str, Any]:
+class Qwen4VitWeights(NamedTuple):
+    """Scan-ready BF16-u16 (plus F32 pos_embed) Qwen4Exp ViT weight bundle."""
+
+    patch_proj_w_u16: Any
+    patch_proj_b_u16: Any
+    pos_embed_f32: Any
+    norm1_w_u16: Any
+    norm1_b_u16: Any
+    norm2_w_u16: Any
+    norm2_b_u16: Any
+    qkv_w_u16: Any
+    qkv_b_u16: Any
+    proj_w_u16: Any
+    proj_b_u16: Any
+    fc1_w_u16: Any
+    fc1_b_u16: Any
+    fc2_w_u16: Any
+    fc2_b_u16: Any
+    merger_norm_w_u16: Any
+    merger_norm_b_u16: Any
+    merger_fc1_w_u16: Any
+    merger_fc1_b_u16: Any
+    merger_fc2_w_u16: Any
+    merger_fc2_b_u16: Any
+
+
+def _pack_weights(raw: Mapping[str, np.ndarray], cfg: Qwen4VitConfig) -> Qwen4VitWeights:
     """Stack per-layer weights into scan-ready BF16-u16 arrays."""
     d = int(cfg.depth)
     patch_w = raw["patch_embed.proj.weight"].reshape(cfg.hidden_size, cfg.patch_input_dim)
-    return {
-        "patch_proj_w_u16": patch_w,
-        "patch_proj_b_u16": raw["patch_embed.proj.bias"].reshape(cfg.hidden_size),
-        "pos_embed_f32": bf16_u16_to_f32(raw["pos_embed.weight"]).reshape(
+    return Qwen4VitWeights(
+        patch_proj_w_u16=patch_w,
+        patch_proj_b_u16=raw["patch_embed.proj.bias"].reshape(cfg.hidden_size),
+        pos_embed_f32=bf16_u16_to_f32(raw["pos_embed.weight"]).reshape(
             cfg.num_position_embeddings, cfg.hidden_size
         ),
-        "norm1_w_u16": np.stack([raw[f"blocks.{i}.norm1.weight"] for i in range(d)], axis=0),
-        "norm1_b_u16": np.stack([raw[f"blocks.{i}.norm1.bias"] for i in range(d)], axis=0),
-        "norm2_w_u16": np.stack([raw[f"blocks.{i}.norm2.weight"] for i in range(d)], axis=0),
-        "norm2_b_u16": np.stack([raw[f"blocks.{i}.norm2.bias"] for i in range(d)], axis=0),
-        "qkv_w_u16": np.stack([raw[f"blocks.{i}.attn.qkv.weight"] for i in range(d)], axis=0),
-        "qkv_b_u16": np.stack([raw[f"blocks.{i}.attn.qkv.bias"] for i in range(d)], axis=0),
-        "proj_w_u16": np.stack([raw[f"blocks.{i}.attn.proj.weight"] for i in range(d)], axis=0),
-        "proj_b_u16": np.stack([raw[f"blocks.{i}.attn.proj.bias"] for i in range(d)], axis=0),
-        "fc1_w_u16": np.stack([raw[f"blocks.{i}.mlp.linear_fc1.weight"] for i in range(d)], axis=0),
-        "fc1_b_u16": np.stack([raw[f"blocks.{i}.mlp.linear_fc1.bias"] for i in range(d)], axis=0),
-        "fc2_w_u16": np.stack([raw[f"blocks.{i}.mlp.linear_fc2.weight"] for i in range(d)], axis=0),
-        "fc2_b_u16": np.stack([raw[f"blocks.{i}.mlp.linear_fc2.bias"] for i in range(d)], axis=0),
-        "merger_norm_w_u16": raw["merger.norm.weight"],
-        "merger_norm_b_u16": raw["merger.norm.bias"],
-        "merger_fc1_w_u16": raw["merger.linear_fc1.weight"],
-        "merger_fc1_b_u16": raw["merger.linear_fc1.bias"],
-        "merger_fc2_w_u16": raw["merger.linear_fc2.weight"],
-        "merger_fc2_b_u16": raw["merger.linear_fc2.bias"],
-    }
+        norm1_w_u16=np.stack([raw[f"blocks.{i}.norm1.weight"] for i in range(d)], axis=0),
+        norm1_b_u16=np.stack([raw[f"blocks.{i}.norm1.bias"] for i in range(d)], axis=0),
+        norm2_w_u16=np.stack([raw[f"blocks.{i}.norm2.weight"] for i in range(d)], axis=0),
+        norm2_b_u16=np.stack([raw[f"blocks.{i}.norm2.bias"] for i in range(d)], axis=0),
+        qkv_w_u16=np.stack([raw[f"blocks.{i}.attn.qkv.weight"] for i in range(d)], axis=0),
+        qkv_b_u16=np.stack([raw[f"blocks.{i}.attn.qkv.bias"] for i in range(d)], axis=0),
+        proj_w_u16=np.stack([raw[f"blocks.{i}.attn.proj.weight"] for i in range(d)], axis=0),
+        proj_b_u16=np.stack([raw[f"blocks.{i}.attn.proj.bias"] for i in range(d)], axis=0),
+        fc1_w_u16=np.stack([raw[f"blocks.{i}.mlp.linear_fc1.weight"] for i in range(d)], axis=0),
+        fc1_b_u16=np.stack([raw[f"blocks.{i}.mlp.linear_fc1.bias"] for i in range(d)], axis=0),
+        fc2_w_u16=np.stack([raw[f"blocks.{i}.mlp.linear_fc2.weight"] for i in range(d)], axis=0),
+        fc2_b_u16=np.stack([raw[f"blocks.{i}.mlp.linear_fc2.bias"] for i in range(d)], axis=0),
+        merger_norm_w_u16=raw["merger.norm.weight"],
+        merger_norm_b_u16=raw["merger.norm.bias"],
+        merger_fc1_w_u16=raw["merger.linear_fc1.weight"],
+        merger_fc1_b_u16=raw["merger.linear_fc1.bias"],
+        merger_fc2_w_u16=raw["merger.linear_fc2.weight"],
+        merger_fc2_b_u16=raw["merger.linear_fc2.bias"],
+    )
 
 
 def vit_weights_from_mapping(
     tensors: Mapping[str, Any], cfg: Qwen4VitConfig
-) -> Dict[str, Any]:
+) -> Qwen4VitWeights:
     """Build packed ViT weights from an in-memory ``state_dict`` / mapping."""
     prefix = _detect_visual_prefix(tensors.keys())
     raw: Dict[str, np.ndarray] = {}
@@ -199,7 +229,7 @@ def vit_weights_from_mapping(
         if full not in tensors:
             raise KeyError(f"missing ViT weight tensor {full!r}")
         raw[suffix] = _to_bf16_u16(tensors[full])
-    return _pack_weights_dict(raw, cfg)
+    return _pack_weights(raw, cfg)
 
 
 def _read_ref_u16(model_dir: str, ref: ckpt.TensorRef) -> np.ndarray:
@@ -210,7 +240,7 @@ def _read_ref_u16(model_dir: str, ref: ckpt.TensorRef) -> np.ndarray:
     return _to_bf16_u16(arr).copy()
 
 
-def load_qwen4_vit_weights(ckpt_path: str, cfg: Qwen4VitConfig) -> Dict[str, Any]:
+def load_qwen4_vit_weights(ckpt_path: str, cfg: Qwen4VitConfig) -> Qwen4VitWeights:
     """Load all ``model.visual.*`` BF16 tensors from a safetensors checkpoint directory."""
     model_dir = str(ckpt_path)
     single_file = os.path.join(model_dir, "model.safetensors")
@@ -227,4 +257,4 @@ def load_qwen4_vit_weights(ckpt_path: str, cfg: Qwen4VitConfig) -> Dict[str, Any
         if full not in refs:
             raise KeyError(f"missing ViT weight tensor {full!r} in {model_dir!r}")
         raw[suffix] = _read_ref_u16(model_dir, refs[full])
-    return _pack_weights_dict(raw, cfg)
+    return _pack_weights(raw, cfg)

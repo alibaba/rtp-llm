@@ -148,6 +148,27 @@ def decode_wire_bfloat16(wire: Any, name: str, tensor_payload_cls: Any) -> Any:
     )
 
 
+def decode_wire_tensor(wire: Any, name: str, tensor_payload_cls: Any) -> Any:
+    """Decode wire tensor preserving dtype among int32/float32/bfloat16/float16."""
+    import torch
+
+    payload = tensor_payload_cls.from_wire(wire)
+    payload.validate()
+    dt = str(payload.dtype).lower()
+    dtype_map = {
+        "int32": torch.int32,
+        "float32": torch.float32,
+        "bfloat16": torch.bfloat16,
+        "float16": torch.float16,
+    }
+    torch_dt = dtype_map.get(dt)
+    if torch_dt is None:
+        raise RuntimeError(f"unsupported {name} wire dtype {dt!r}")
+    if any(dim <= 0 for dim in payload.shape) or not payload.data:
+        return torch.empty(tuple(payload.shape), dtype=torch_dt)
+    return torch.frombuffer(bytearray(payload.data), dtype=torch_dt).reshape(tuple(payload.shape)).clone()
+
+
 def encode_hiddens_wire(hiddens: Any, req_err_cls: type) -> Optional[tuple]:
     if hiddens is None or hiddens.numel() == 0:
         return None
@@ -182,6 +203,8 @@ def should_use_last_token_only(
 def expand_last_token_result(
     result: Dict[str, Any], q_lens: List[int], cu: List[int], tensor_payload_cls: Any
 ) -> Dict[str, Any]:
+    if result.get("wire_hidden_skipped") is True or result.get("hidden_states") is None:
+        return result
     wire = tensor_payload_cls.from_wire(result["hidden_states"])
     wire.validate()
     if len(wire.shape) == 2 and wire.shape[0] == len(q_lens) and cu[-1] > wire.shape[0]:

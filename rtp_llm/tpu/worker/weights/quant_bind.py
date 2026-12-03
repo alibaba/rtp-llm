@@ -11,7 +11,7 @@ import logging
 import os
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -24,7 +24,8 @@ from rtp_llm.tpu.worker.weights import safetensors_io as stio, spec_bind as sbin
 
 __all__ = [
     "FP8_BLOCK_SIZE", "NVFP4_GROUP_SIZE", "MXFP4_GROUP_SIZE", "W4A8_BLOCK_SIZE", "MoeBindError",
-    "ExpertFp8Block", "ExpertNvfp4Block", "MoeFp8Bound", "DeviceMoeBound", "is_fp8_checkpoint",
+    "ExpertFp8Block", "ExpertNvfp4Block", "MoeFp8Bound", "DeviceMoeBound", "Mxfp4ExpertBlock512",
+    "BoundFfnMeta", "MoeGmmBind", "is_fp8_checkpoint",
     "is_nvfp4_checkpoint", "detect_checkpoint_prefixes", "group_layer_keys", "decode_scale_f32",
     "load_raw_linear", "dequant_fp8_blockwise_np", "expert_rhs_transpose", "write_rhs_transpose",
     "bind_moe_fp8", "bind_moe_nvfp4", "bind_moe_from_loaded", "bound_reference_experts",
@@ -153,6 +154,32 @@ class DeviceMoeBound:
         return (self.num_experts, self.hidden, 2 * self.inter), (self.num_experts, self.inter, self.hidden)
 
 
+@dataclass(frozen=True)
+class Mxfp4ExpertBlock512:
+    w13: Any
+    w13_scale: Any
+    w2: Any
+    w2_scale: Any
+    activation: str = "silu"
+    n_experts: int = 0
+
+
+@dataclass(frozen=True)
+class BoundFfnMeta:
+    topk: int = 6
+    activation: str = "silu"
+
+
+@dataclass(frozen=True)
+class MoeGmmBind:
+    w13: Any
+    w13_scale: Any
+    w2: Any
+    w2_scale: Any
+    topk: int = 6
+    activation: str = "silu"
+
+
 def _read_quant_cfg(model_path: str, raw_cfg: Optional[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]:
     cd = (
         raw_cfg
@@ -165,8 +192,8 @@ def _read_quant_cfg(model_path: str, raw_cfg: Optional[Mapping[str, Any]]) -> Op
     )
     if not _is_map(cd):
         return None
-    tc = cd.get("text_config")
-    qc = cd.get("quantization_config") or (tc.get("quantization_config") if _is_map(tc) else None)
+    tc = cd["text_config"] if "text_config" in cd else None
+    qc = (cd["quantization_config"] if "quantization_config" in cd else None) or ((tc["quantization_config"] if "quantization_config" in tc else None) if _is_map(tc) else None)
     return qc if _is_map(qc) else None
 
 
@@ -174,7 +201,7 @@ def is_fp8_checkpoint(
     model_path: str, *, source: Optional[Any] = None, raw_cfg: Optional[Mapping[str, Any]] = None
 ) -> bool:
     qc = _read_quant_cfg(model_path, raw_cfg)
-    if qc is not None and ("fp8" in str(qc.get("quant_method", "")).lower() or str(qc.get("fmt", "")).lower().startswith("e4m3")):
+    if qc is not None and ("fp8" in str(qc["quant_method"] if "quant_method" in qc else "").lower() or str(qc["fmt"] if "fmt" in qc else "").lower().startswith("e4m3")):
         return True
     return bool(source is not None and any(n.endswith(".weight_scale_inv") or source.tensor_spec(n).dtype == "F8_E4M3" for n in source.keys()))
 
@@ -183,7 +210,7 @@ def is_nvfp4_checkpoint(
     model_path: str, *, source: Optional[Any] = None, raw_cfg: Optional[Mapping[str, Any]] = None
 ) -> bool:
     qc = _read_quant_cfg(model_path, raw_cfg)
-    if qc is not None and str(qc.get("quant_method", "")).lower() == "modelopt" and str(qc.get("quant_algo", "")).lower() == "nvfp4":
+    if qc is not None and str(qc["quant_method"] if "quant_method" in qc else "").lower() == "modelopt" and str(qc["quant_algo"] if "quant_algo" in qc else "").lower() == "nvfp4":
         return True
     return bool(source is not None and any(n.endswith(".weight_scale_2") for n in source.keys()))
 
@@ -263,7 +290,7 @@ def load_raw_linear(src: Any, key: str, buf: Mapping[str, Any]) -> Tuple[Any, Op
 
 def _parse_exp_keys(
     experts: Mapping[str, Any], prefix: str, num_experts: int, matrices: Tuple[str, str, str] = _MATRICES
-) -> Dict[int, Dict[str, Any]]:
+) -> Dict[int, Tuple[Any, ...]]:
     ms, per, pfx = set(matrices), {}, f"{prefix}.experts."
     for base, blk in experts.items():
         p = base[len(pfx) :].split(".") if base.startswith(pfx) else []
@@ -272,7 +299,7 @@ def _parse_exp_keys(
         per.setdefault(int(p[0]), {})[p[1]] = blk
     if set(per) != set(range(num_experts)) or any(len(v) != len(ms) for v in per.values()):
         raise MoeBindError(f"expert set/matrices mismatch for {prefix!r} ({len(per)}/{num_experts})")
-    return per
+    return {eid: tuple(slots[m] for m in matrices) for eid, slots in per.items()}
 
 
 def bind_moe_fp8(
@@ -285,7 +312,7 @@ def bind_moe_fp8(
     w13_s = np.empty((n_e, -(-k_h // FP8_BLOCK_SIZE), 1, 2 * i_d), np.float32)
     w2_s = np.empty((n_e, -(-i_d // FP8_BLOCK_SIZE), 1, k_h), np.float32)
     for e in range(n_e):
-        g, u, d = (per[e][m] for m in matrices)
+        g, u, d = per[e]
         if tuple(np.asarray(g.q).shape) != (i_d, k_h) or tuple(np.asarray(u.q).shape) != (i_d, k_h) or tuple(np.asarray(d.q).shape) != (k_h, i_d):
             raise MoeBindError(f"expert {e} q shape mismatch for {(i_d, k_h)}")
         write_rhs_transpose(g.q, g.scale_inv, w13_q[e, :, :i_d], w13_s[e, :, :, :i_d])
@@ -294,7 +321,7 @@ def bind_moe_fp8(
         if pop_from is not None:
             for m in matrices:
                 pop_from.pop(f"{prefix}.experts.{e}.{m}", None)
-            per[e].clear()
+            del per[e]
     b = MoeFp8Bound(w13_q, w2_q, w13_s, w2_s, i_d, k_h, n_e)
     b.validate()
     return b
@@ -315,7 +342,7 @@ def bind_moe_nvfp4(
     w13_s = np.empty((n_e, k_h // NVFP4_GROUP_SIZE, 1, 2 * i_d), dtype=np.float32)
     w2_s = np.empty((n_e, i_d // NVFP4_GROUP_SIZE, 1, k_h), dtype=np.float32)
     for e in range(n_e):
-        g, u, d = (per[e][m] for m in matrices)
+        g, u, d = per[e]
         for want, blocks in (((i_d, k_h // 2), (g, u)), ((k_h, i_d // 2), (d,))):
             for blk in blocks:
                 if tuple(np.asarray(blk.q_u8).shape) != want:
@@ -328,7 +355,7 @@ def bind_moe_nvfp4(
         if pop_from is not None:
             for m in matrices:
                 pop_from.pop(f"{prefix}.experts.{e}.{m}", None)
-            per[e].clear()
+            del per[e]
     bound = MoeFp8Bound(w13_q, w2_q, w13_s, w2_s, i_d, k_h, n_e, fp8=False, quant_mode="nvfp4")
     bound.validate()
     return bound
@@ -350,7 +377,7 @@ def bind_moe_from_loaded(loaded: Any, prefix: str, *, pop_experts: bool = False)
     per = _parse_exp_keys(experts, prefix, cfg.num_experts)
     w13_list, w2_list = [], []
     for e in range(cfg.num_experts):
-        g, u, d = (np.asarray(per[e][m], np.float32) for m in _MATRICES)
+        g, u, d = (np.asarray(m, np.float32) for m in per[e])
         w13_list.append(np.concatenate([g.T, u.T], axis=-1))
         w2_list.append(d.T)
     return MoeFp8Bound(np.stack(w13_list), np.stack(w2_list), None, None, inter, cfg.hidden_size, cfg.num_experts, fp8=False, quant_mode="bf16")
@@ -423,7 +450,7 @@ def _dispatch_stack_chunks(
     items: Sequence[Any], fill_fn: Callable[[Sequence[Any]], None], stack_pool: Optional[ThreadPoolExecutor],
 ) -> None:
     if stack_pool is not None and len(items) >= 16:
-        csz = -(-len(items) // min(8, len(items)))
+        csz = -(-len(items) // min(16, len(items)))
         for fut in [stack_pool.submit(fill_fn, items[o : o + csz]) for o in range(0, len(items), csz)]:
             fut.result()
     else:
@@ -604,7 +631,7 @@ def resolve_ep_geometry(
 def place_replicated_weights(
     jax: Any, xp: Any, repl: Any, flat: Sequence[Sequence[Any]], memo: Dict[int, Tuple[Any, ...]], i: int
 ) -> Tuple[Any, ...]:
-    got = memo.get(i)
+    got = memo[i] if i in memo else None
     if got is None:
         from rtp_llm.tpu.worker.runtime import spmd_mesh as _spmd
 
@@ -685,7 +712,7 @@ def pack_ep_device_shards(
     return mk(per_w), (None if per_s[0] is None else mk(per_s))
 
 
-def bind_mxfp4_expert_layer_block512(experts: Any) -> Dict[str, Any]:
+def bind_mxfp4_expert_layer_block512(experts: Any) -> Mxfp4ExpertBlock512:
     def _stack(pu8: Any, su8: Any) -> Tuple[Any, Any]:
         parts = [qm.requant_mxfp4_g32_to_block512(pu8[e : e + 1], su8[e : e + 1]) for e in range(int(pu8.shape[0]))]
         ws, scs = zip(*parts)
@@ -693,23 +720,45 @@ def bind_mxfp4_expert_layer_block512(experts: Any) -> Dict[str, Any]:
 
     w13, w13_s = _stack(experts.w13_packed_u8, experts.w13_scale_u8)
     w2, w2_s = _stack(experts.w2_packed_u8, experts.w2_scale_u8)
-    return {"w13": w13, "w13_scale": w13_s, "w2": w2, "w2_scale": w2_s, "activation": "silu", "n_experts": int(experts.num_experts)}
+    return Mxfp4ExpertBlock512(
+        w13=w13,
+        w13_scale=w13_s,
+        w2=w2,
+        w2_scale=w2_s,
+        activation="silu",
+        n_experts=int(experts.num_experts),
+    )
 
 
 def merge_bound_experts_into_layers(
-    layers: Sequence[Mapping[str, Any]], moe_bind: Optional[Mapping[int, Mapping[str, Any]]]
-) -> Tuple[List[Dict[str, Any]], Dict[int, Dict[str, Any]]]:
+    layers: Sequence[Mapping[str, Any]],
+    moe_bind: Optional[Mapping[int, Union[MoeGmmBind, Mxfp4ExpertBlock512, Mapping[str, Any]]]],
+) -> Tuple[List[Dict[str, Any]], Dict[int, BoundFfnMeta]]:
     merged, meta_by_lid, bmap = [], {}, (moe_bind or {})
     for lw in layers:
         lid, lwc, ffn = int(lw["layer_id"]), dict(lw), dict(lw["ffn"])
-        b = bmap.get(lid)
-        if b:
-            ffn.update({k: b[k] for k in ("w13", "w13_scale", "w2", "w2_scale") if b.get(k) is not None})
-            ffn["topk"] = int(b.get("topk", ffn.get("topk", 6)))
-            ffn["activation"] = str(b.get("activation", ffn.get("activation", "silu")))
-            meta_by_lid[lid] = {"topk": ffn["topk"], "activation": ffn["activation"]}
-        elif ffn.get("topk") is not None or ffn.get("activation") is not None:
-            meta_by_lid[lid] = {"topk": int(ffn.get("topk", 6)), "activation": str(ffn.get("activation", "silu"))}
+        b = bmap[lid] if lid in bmap else None
+        if b is not None:
+            b_cls = type(b)
+            if b_cls is MoeGmmBind or b_cls is Mxfp4ExpertBlock512:
+                if b.w13 is not None:
+                    ffn["w13"] = b.w13
+                if b.w13_scale is not None:
+                    ffn["w13_scale"] = b.w13_scale
+                if b.w2 is not None:
+                    ffn["w2"] = b.w2
+                if b.w2_scale is not None:
+                    ffn["w2_scale"] = b.w2_scale
+                ffn["topk"] = int(b.topk) if b_cls is MoeGmmBind else int(ffn["topk"] if "topk" in ffn else 6)
+                ffn["activation"] = str(b.activation)
+                meta_by_lid[lid] = BoundFfnMeta(topk=ffn["topk"], activation=ffn["activation"])
+            elif b:
+                ffn.update({k: b[k] for k in ("w13", "w13_scale", "w2", "w2_scale") if k in b and b[k] is not None})
+                ffn["topk"] = int(b["topk"] if "topk" in b else (ffn["topk"] if "topk" in ffn else 6))
+                ffn["activation"] = str(b["activation"] if "activation" in b else (ffn["activation"] if "activation" in ffn else "silu"))
+                meta_by_lid[lid] = BoundFfnMeta(topk=ffn["topk"], activation=ffn["activation"])
+        elif ("topk" in ffn and ffn["topk"] is not None) or ("activation" in ffn and ffn["activation"] is not None):
+            meta_by_lid[lid] = BoundFfnMeta(topk=int(ffn["topk"] if "topk" in ffn else 6), activation=str(ffn["activation"] if "activation" in ffn else "silu"))
         lwc["ffn"] = ffn
         merged.append(lwc)
     return merged, meta_by_lid
@@ -719,7 +768,7 @@ def quantize_mxfp8_to_row_fp8_device(
     w_u8: Any, s_u8: Any, deq_f32_fn: Callable[[Any, Any], Any], device: Any = None
 ) -> Tuple[Any, Any]:
     jax, _, jnp = sbind.require_worker_jax()
-    fn = _ROW_FP8_CACHE.get(id(deq_f32_fn))
+    fn = _ROW_FP8_CACHE[id(deq_f32_fn)] if id(deq_f32_fn) in _ROW_FP8_CACHE else None
     if fn is None:
 
         def _to_row(wu: Any, su: Any) -> Tuple[Any, Any]:

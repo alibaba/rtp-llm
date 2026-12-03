@@ -7,6 +7,7 @@ import logging
 import os
 import socket
 import weakref
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ...protocol import (
@@ -172,17 +173,24 @@ def _resolve_vit_dev_lock_path(
     return base
 
 
-def _cleanup_vit_resources(resources: Dict[str, Any]) -> None:
-    client = resources.get("client")
-    resources["client"] = None
+@dataclass
+class _VitCleanupResources:
+    client: Optional[WorkerClient] = None
+    spawner: Optional[TpuWorkerSpawner] = None
+    owns_spawner: bool = False
+
+
+def _cleanup_vit_resources(resources: _VitCleanupResources) -> None:
+    client = resources.client
+    resources.client = None
     if client is not None:
         try:
             client.close()
         except Exception:  # noqa: BLE001
             pass
-    owns = bool(resources.get("owns_spawner"))
-    spawner = resources.get("spawner")
-    resources["spawner"] = None
+    owns = bool(resources.owns_spawner)
+    spawner = resources.spawner
+    resources.spawner = None
     if owns and spawner is not None:
         try:
             spawner.stop()
@@ -214,11 +222,11 @@ class TpuVitRunnerClient:
         self._spawner = spawner
         self._client = client
         self._owns_spawner = False
-        self._cleanup_state: Dict[str, Any] = {
-            "client": self._client,
-            "spawner": self._spawner,
-            "owns_spawner": False,
-        }
+        self._cleanup_state = _VitCleanupResources(
+            client=self._client,
+            spawner=self._spawner,
+            owns_spawner=False,
+        )
         self._finalizer = weakref.finalize(self, _cleanup_vit_resources, self._cleanup_state)
         if self._client is None:
             cfg_host = cfg_str(None, "vit_worker_host")
@@ -232,7 +240,7 @@ class TpuVitRunnerClient:
                         f"remote TPU ViT worker host {resolved_host!r} requires positive port, got {resolved_port}"
                     )
                 self._client = WorkerClient(resolved_host, resolved_port)
-                self._cleanup_state["client"] = self._client
+                self._cleanup_state.client = self._client
             else:
                 if self._spawner is None:
                     use_port = resolved_port if resolved_port > 0 else _pick_free_port()
@@ -267,8 +275,8 @@ class TpuVitRunnerClient:
                         libtpu_lockfile=libtpu_lock,
                     )
                     self._owns_spawner = True
-                    self._cleanup_state["spawner"] = self._spawner
-                    self._cleanup_state["owns_spawner"] = True
+                    self._cleanup_state.spawner = self._spawner
+                    self._cleanup_state.owns_spawner = True
                 init_extra = dict(extra_init_config) if extra_init_config is not None else {}
                 init_extra.setdefault("device_index", self.device_index)
                 init_extra.setdefault("device_indices", [self.device_index])
@@ -283,7 +291,7 @@ class TpuVitRunnerClient:
                         extra_init_config=init_extra,
                     )
                     self._client = WorkerClient(handle.host, int(handle.port))
-                    self._cleanup_state["client"] = self._client
+                    self._cleanup_state.client = self._client
                 except Exception:
                     self.close()
                     raise

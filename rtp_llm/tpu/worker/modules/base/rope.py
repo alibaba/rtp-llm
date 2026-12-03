@@ -2,15 +2,57 @@
 """Unified JAX RoPE primitives strictly using exact ``positions / timescale`` division."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 __all__ = [
+    "ResolvedRopeParams",
     "apply_partial_rope", "apply_partial_rope_jax", "apply_rope", "apply_tail_rope",
     "mrope_cos_sin_device", "mrope_cos_sin_jax", "resolve_rope_params",
     "rope_cos_sin", "rope_cos_sin_device", "rope_cos_sin_jax", "rotary_dim_of",
     "yarn_get_mscale", "yarn_inv_freq_np", "yarn_rope_cos_sin",
 ]
+
+
+@dataclass(frozen=True)
+class ResolvedRopeParams:
+    partial_rotary_factor: float = 1.0
+    rope_theta: float = 1e7
+    mrope_section: Tuple[int, int, int] = (0, 0, 0)
+    rope_type: str = "default"
+    factor: float = 1.0
+    original_max_position_embeddings: int = 0
+    beta_fast: float = 32.0
+    beta_slow: float = 1.0
+    mscale: float = 1.0
+    mscale_all_dim: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "partial_rotary_factor": self.partial_rotary_factor,
+            "rope_theta": self.rope_theta,
+            "mrope_section": self.mrope_section,
+            "rope_type": self.rope_type,
+        }
+        if self.rope_type == "yarn":
+            out["factor"] = self.factor
+            out["original_max_position_embeddings"] = self.original_max_position_embeddings
+            out["beta_fast"] = self.beta_fast
+            out["beta_slow"] = self.beta_slow
+            out["mscale"] = self.mscale
+            out["mscale_all_dim"] = self.mscale_all_dim
+        return out
+
+    def __getitem__(self, key: str) -> Any:
+        return self.to_dict()[key]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        d = self.to_dict()
+        return d[key] if key in d else default
+
+    def __contains__(self, key: object) -> bool:
+        return key in self.to_dict()
 
 
 def _resolve_jnp(xp: Any) -> Any:
@@ -53,12 +95,12 @@ def yarn_get_mscale(scale: float = 1.0, mscale: float = 1.0) -> float:
 
 
 def _float_or(rp: Any, key: str, default: float) -> float:
-    val = rp.get(key)
+    val = rp[key] if key in rp else None
     return float(default if val is None else val)
 
 
 def _int_or(rp: Any, key: str, default: int) -> int:
-    val = rp.get(key)
+    val = rp[key] if key in rp else None
     return int(default if val is None else val)
 
 
@@ -85,18 +127,32 @@ def _yarn_inv_freq(
 
 
 def _yarn_from_rope_params(rotary: int, theta: float, rope_parameters: Any, xp: Any) -> Tuple[Optional[Any], float]:
-    if not rope_parameters or str(rope_parameters.get("rope_type") or "default") != "yarn":
-        return None, 1.0
-    scale_factor = _float_or(rope_parameters, "factor", 1.0)
-    if scale_factor <= 1.0:
-        return None, 1.0
-    orig_max = _int_or(rope_parameters, "original_max_position_embeddings", 0)
-    if orig_max < 1:
-        raise ValueError(f"yarn original_max_position_embeddings must be >= 1, got {orig_max}")
-    beta_fast = _float_or(rope_parameters, "beta_fast", 32.0)
-    beta_slow = _float_or(rope_parameters, "beta_slow", 1.0)
-    y_mscale = _float_or(rope_parameters, "mscale", 1.0)
-    y_mscale_all = _float_or(rope_parameters, "mscale_all_dim", 0.0)
+    if type(rope_parameters) is ResolvedRopeParams:
+        if rope_parameters.rope_type != "yarn":
+            return None, 1.0
+        scale_factor = float(rope_parameters.factor)
+        if scale_factor <= 1.0:
+            return None, 1.0
+        orig_max = int(rope_parameters.original_max_position_embeddings)
+        if orig_max < 1:
+            raise ValueError(f"yarn original_max_position_embeddings must be >= 1, got {orig_max}")
+        beta_fast = float(rope_parameters.beta_fast)
+        beta_slow = float(rope_parameters.beta_slow)
+        y_mscale = float(rope_parameters.mscale)
+        y_mscale_all = float(rope_parameters.mscale_all_dim)
+    else:
+        if not rope_parameters or str((rope_parameters["rope_type"] if "rope_type" in rope_parameters else None) or "default") != "yarn":
+            return None, 1.0
+        scale_factor = _float_or(rope_parameters, "factor", 1.0)
+        if scale_factor <= 1.0:
+            return None, 1.0
+        orig_max = _int_or(rope_parameters, "original_max_position_embeddings", 0)
+        if orig_max < 1:
+            raise ValueError(f"yarn original_max_position_embeddings must be >= 1, got {orig_max}")
+        beta_fast = _float_or(rope_parameters, "beta_fast", 32.0)
+        beta_slow = _float_or(rope_parameters, "beta_slow", 1.0)
+        y_mscale = _float_or(rope_parameters, "mscale", 1.0)
+        y_mscale_all = _float_or(rope_parameters, "mscale_all_dim", 0.0)
     inv_freq = _yarn_inv_freq(rotary, float(theta), scale_factor, orig_max, beta_fast, beta_slow, xp)
     att_mscale = yarn_get_mscale(scale_factor, y_mscale) / yarn_get_mscale(scale_factor, y_mscale_all)
     return inv_freq, float(att_mscale)
@@ -109,22 +165,20 @@ def _apply_att_mscale(cos_t: Any, sin_t: Any, att_mscale: float, xp: Any) -> Tup
     return (cos_t * ms).astype(xp.float32), (sin_t * ms).astype(xp.float32)
 
 
-def resolve_rope_params(rope_parameters: Any, head_dim: int) -> Dict[str, Any]:
-    """Normalize config ``rope_parameters`` into ``{partial_rotary_factor, rope_theta, mrope_section, rope_type, ...}``."""
+def resolve_rope_params(rope_parameters: Any, head_dim: int) -> ResolvedRopeParams:
+    """Normalize config ``rope_parameters`` into ``ResolvedRopeParams``."""
+    if type(rope_parameters) is ResolvedRopeParams:
+        return rope_parameters
     rp = dict(rope_parameters or {})
-    factor, section = _float_or(rp, "partial_rotary_factor", 1.0), rp.get("mrope_section")
+    factor = _float_or(rp, "partial_rotary_factor", 1.0)
+    section = rp["mrope_section"] if "mrope_section" in rp else None
     sec = (0, 0, 0) if section is None else (int(section[0]), int(section[1]), int(section[2]))
     if sum(sec) == 0:
         sec = (rotary_dim_of(head_dim, factor) // 2, 0, 0)
-    rope_type = str(rp.get("rope_type") or "default")
+    rope_type = str((rp["rope_type"] if "rope_type" in rp else None) or "default")
     if rope_type not in ("default", "yarn"):
         raise ValueError(f"unsupported rope_type {rope_type!r}")
-    out: Dict[str, Any] = {
-        "partial_rotary_factor": factor,
-        "rope_theta": _float_or(rp, "rope_theta", 1e7),
-        "mrope_section": sec,
-        "rope_type": rope_type,
-    }
+    rope_theta = _float_or(rp, "rope_theta", 1e7)
     if rope_type == "yarn":
         y_factor = _float_or(rp, "factor", 1.0)
         y_orig = _int_or(rp, "original_max_position_embeddings", 0)
@@ -136,15 +190,24 @@ def resolve_rope_params(rope_parameters: Any, head_dim: int) -> Dict[str, Any]:
             raise ValueError(f"yarn original_max_position_embeddings must be >= 1, got {y_orig}")
         if beta_slow <= 0.0 or beta_fast <= beta_slow:
             raise ValueError(f"invalid yarn beta_fast/beta_slow: {beta_fast}/{beta_slow}")
-        out.update({
-            "factor": y_factor,
-            "original_max_position_embeddings": y_orig,
-            "beta_fast": beta_fast,
-            "beta_slow": beta_slow,
-            "mscale": y_mscale,
-            "mscale_all_dim": y_mscale_all,
-        })
-    return out
+        return ResolvedRopeParams(
+            partial_rotary_factor=factor,
+            rope_theta=rope_theta,
+            mrope_section=sec,
+            rope_type=rope_type,
+            factor=y_factor,
+            original_max_position_embeddings=y_orig,
+            beta_fast=beta_fast,
+            beta_slow=beta_slow,
+            mscale=y_mscale,
+            mscale_all_dim=y_mscale_all,
+        )
+    return ResolvedRopeParams(
+        partial_rotary_factor=factor,
+        rope_theta=rope_theta,
+        mrope_section=sec,
+        rope_type=rope_type,
+    )
 
 
 def rope_cos_sin(

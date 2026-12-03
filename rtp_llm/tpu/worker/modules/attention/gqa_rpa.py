@@ -58,6 +58,10 @@ def rpa_paged_attention_jax(
 ) -> Tuple[Any, Any]:
     """Traceable pure-JAX 5D RPA paged attention fallback (CPU-JAX / virtual SPMD)."""
     import jax, jax.numpy as jnp
+    if kv_cache.dtype != keys.dtype or kv_cache.dtype != values.dtype:
+        raise ValueError(
+            f"Expected kv_cache.dtype={kv_cache.dtype} to equal keys.dtype={keys.dtype} and values.dtype={values.dtype}."
+        )
     f32, i32 = jnp.float32, jnp.int32
     out_dtype = f32 if queries.dtype == f32 else jnp.bfloat16
     mask_value = float(jnp.finfo(out_dtype).min)
@@ -73,7 +77,7 @@ def rpa_paged_attention_jax(
     kv_pos_t = (kv_lens[s_of_t] - (cu_q_lens[s_of_t + 1] - q_start_t)) + (jnp.arange(max_tokens, dtype=i32) - q_start_t)
     if update_kv_cache:
         merged_kv = jnp.pad(
-            jnp.concatenate([keys.astype(kv_cache.dtype), values.astype(kv_cache.dtype)], axis=-1).reshape(max_tokens, kv_heads * 2, actual_hd),
+            jnp.concatenate([keys, values], axis=-1).reshape(max_tokens, kv_heads * 2, actual_hd),
             ((0, 0), (0, h_groups * kv_pack - kv_heads * 2), (0, aligned_hd - actual_hd)),
         ).reshape(max_tokens, h_groups, kv_pack, aligned_hd)
         blk_t, off_t = jnp.clip(kv_pos_t // page_size, 0, pps - 1), jnp.clip(kv_pos_t % page_size, 0, page_size - 1)

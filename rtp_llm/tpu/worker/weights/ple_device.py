@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 import gc
+import os
+import threading
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -35,12 +38,219 @@ from rtp_llm.tpu.worker.weights.ple_mmap import (
 
 __all__ = [
     "PLE_PLACEMENT_CPU", "PLE_PLACEMENT_TPU", "PLE_PLACEMENT_AUTO", "PleWeightError",
+    "PlePrefetchStats", "PleShardPrefetchHandle", "resolve_ple_allow_lru", "prefetch_ple_shards",
     "resolve_ple_placement", "ple_pack_rows", "extract_ple_refs", "PleTableDevice", "PleRowSlab",
     "gather_ple_rows_u8", "gather_ple_rows_u16", "PleTableMmap", "ple_table_from_refs",
     "stream_ple_table_to_device", "prepare_ple_tables", "sharded_ple_lookup_body",
 ]
 
-_MAX_PREFETCH_WORKERS = 6
+_MAX_PREFETCH_WORKERS = 16
+_DUS_FN_CACHE_MAX = 128
+_DUS_FN_CACHE: OrderedDict[Tuple[int, int, Tuple[int, int, int], str], Any] = OrderedDict()
+_DUS_FN_CACHE_LOCK = threading.Lock()
+_TRUE_TOKENS = frozenset(("1", "true", "yes", "on"))
+_FALSE_TOKENS = frozenset(("0", "false", "no", "off"))
+
+
+def _is_user_writable_dir(path_str: str) -> bool:
+    cur = os.path.abspath(os.path.expanduser(path_str))
+    while cur and not os.path.exists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+    return bool(cur) and os.path.isdir(cur) and os.access(cur, os.W_OK | os.X_OK)
+
+
+def resolve_ple_allow_lru(allow_lru: Optional[bool] = None) -> bool:
+    if allow_lru is not None:
+        return bool(allow_lru)
+    raw = (os.environ["RTP_TPU_PLE_ALLOW_LRU"] if "RTP_TPU_PLE_ALLOW_LRU" in os.environ else "").strip().lower()
+    if raw in _TRUE_TOKENS:
+        return True
+    if raw in _FALSE_TOKENS:
+        return False
+    try:
+        from rtp_llm.tpu.worker.weights import remote_cache as _rc
+
+        cfg_dir = _rc._CACHE_CFG["cache_dir"]
+        if cfg_dir is not None and str(cfg_dir).strip() and not _rc._is_shm(cfg_dir):
+            resolved = _rc.resolve_shard_cache_dir()
+            if not _rc._is_shm(resolved) and _is_user_writable_dir(os.fspath(resolved)):
+                return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _get_dus_fn(
+    jax_m: Any,
+    lax_m: Any,
+    dev: Any,
+    sharding: Any,
+    dst_shape: Tuple[int, int, int],
+    buf_dt: Any,
+    dt_tag: str,
+) -> Any:
+    key = (id(jax_m), _spmd.device_id(dev, 0), tuple(int(d) for d in dst_shape), str(dt_tag))
+    with _DUS_FN_CACHE_LOCK:
+        cached = _DUS_FN_CACHE[key] if key in _DUS_FN_CACHE else None
+        if cached is not None:
+            _DUS_FN_CACHE.move_to_end(key)
+            return cached
+    fn = jax_m.jit(
+        lambda dst, sub_raw, sr, _dt=buf_dt: lax_m.dynamic_update_slice(
+            dst, lax_m.bitcast_convert_type(sub_raw, _dt), (0, sr, 0)
+        ),
+        donate_argnums=(0,),
+        out_shardings=sharding,
+    )
+    with _DUS_FN_CACHE_LOCK:
+        existing = _DUS_FN_CACHE[key] if key in _DUS_FN_CACHE else None
+        if existing is not None:
+            _DUS_FN_CACHE.move_to_end(key)
+            return existing
+        _DUS_FN_CACHE[key] = fn
+        while len(_DUS_FN_CACHE) > _DUS_FN_CACHE_MAX:
+            _DUS_FN_CACHE.popitem(last=False)
+    return fn
+
+
+@dataclass(frozen=True)
+class PlePrefetchStats:
+    allow_lru: bool
+    total_shards: int
+    fetched_shards: int
+    fetched_bytes: int
+    errors: int
+    elapsed_s: float
+
+
+class PleShardPrefetchHandle:
+    """Async handle for overlapping PLE shard LRU warming/prefetch with trunk loading."""
+
+    def __init__(
+        self,
+        *,
+        allow_lru: bool,
+        total_shards: int,
+        keep_in_memory: bool = False,
+    ) -> None:
+        self.allow_lru = bool(allow_lru)
+        self.total_shards = int(total_shards)
+        self.keep_in_memory = bool(keep_in_memory)
+        self._lock = threading.Lock()
+        self._done_ev = threading.Event()
+        self._mem: Dict[str, Any] = {}
+        self._fetched_shards = 0
+        self._fetched_bytes = 0
+        self._errors = 0
+        self._elapsed_s = 0.0
+        self._cancelled = False
+        self._thread: Optional[threading.Thread] = None
+
+    def _finish(self, elapsed_s: float) -> None:
+        with self._lock:
+            self._elapsed_s = float(elapsed_s)
+        self._done_ev.set()
+
+    def done(self) -> bool:
+        return self._done_ev.is_set()
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            self._mem.clear()
+
+    def pop_tensor(self, name: str) -> Optional[Any]:
+        if not self.keep_in_memory:
+            return None
+        with self._lock:
+            return self._mem.pop(name, None)
+
+    def join(self, timeout: Optional[float] = None) -> PlePrefetchStats:
+        self._done_ev.wait(timeout=timeout)
+        return self.stats()
+
+    def stats(self) -> PlePrefetchStats:
+        with self._lock:
+            return PlePrefetchStats(
+                allow_lru=self.allow_lru,
+                total_shards=self.total_shards,
+                fetched_shards=self._fetched_shards,
+                fetched_bytes=self._fetched_bytes,
+                errors=self._errors,
+                elapsed_s=self._elapsed_s,
+            )
+
+
+def prefetch_ple_shards(
+    model_dir: str,
+    refs: Mapping[str, Any],
+    cfg_or_parts: Any,
+    ple_layers: Sequence[int],
+    *,
+    max_prefetch_workers: int = _MAX_PREFETCH_WORKERS,
+    layer_prefix: str = _DEFAULT_LAYER_PREFIX,
+    ple_dtype: Optional[str] = None,
+    allow_lru: Optional[bool] = None,
+    keep_in_memory: bool = False,
+    max_memory_bytes: int = 2 * (1 << 30),
+) -> PleShardPrefetchHandle:
+    eff_allow_lru = resolve_ple_allow_lru(allow_lru)
+    tasks: List[Tuple[Any, bool]] = []
+    resolved_dt = _cfg_ple_dtype(cfg_or_parts, ple_dtype)
+    for lyr in ple_layers:
+        shard_refs, _ = extract_ple_refs(refs, cfg_or_parts, int(lyr), layer_prefix=layer_prefix, ple_dtype=ple_dtype)
+        is_bf16 = (
+            any(str(r.dtype).upper() == "BF16" for r in shard_refs.values())
+            if resolved_dt is None
+            else (resolved_dt == "BF16")
+        )
+        for ref in shard_refs.values():
+            tasks.append((ref, is_bf16))
+    handle = PleShardPrefetchHandle(
+        allow_lru=eff_allow_lru, total_shards=len(tasks), keep_in_memory=keep_in_memory
+    )
+    if not tasks or (not eff_allow_lru and not keep_in_memory):
+        handle._finish(0.0)
+        return handle
+
+    pw = min(max(1, int(max_prefetch_workers)), len(tasks))
+
+    def _run() -> None:
+        t0 = time.monotonic()
+        try:
+            def _fetch(ref: Any, is_bf16: bool) -> Tuple[str, int, Any]:
+                arr = stio.read_tensors_batch(
+                    model_dir, [ref], bf16_as_u16=is_bf16, allow_lru=eff_allow_lru, copy_bytes=False
+                )[ref.name]
+                nbytes = int(arr.nbytes) if "nbytes" in dir(arr) else int(ref.num_bytes)
+                return ref.name, nbytes, (arr if keep_in_memory else None)
+
+            with ThreadPoolExecutor(max_workers=pw, thread_name_prefix="tpu-ple-prefetch") as pool:
+                futs = [pool.submit(_fetch, ref, is_bf16) for ref, is_bf16 in tasks]
+                for fut in as_completed(futs):
+                    with handle._lock:
+                        if handle._cancelled:
+                            break
+                    try:
+                        name, nb, arr = fut.result()
+                        with handle._lock:
+                            handle._fetched_shards += 1
+                            handle._fetched_bytes += nb
+                            if keep_in_memory and arr is not None and (handle._fetched_bytes <= max_memory_bytes):
+                                handle._mem[name] = arr
+                    except Exception:  # noqa: BLE001
+                        with handle._lock:
+                            handle._errors += 1
+        finally:
+            handle._finish(time.monotonic() - t0)
+
+    th = threading.Thread(target=_run, name="tpu-ple-prefetch-coord", daemon=True)
+    handle._thread = th
+    th.start()
+    return handle
 
 
 def _same_devs(a: Sequence[Any], b: Sequence[Any]) -> bool:
@@ -89,7 +299,7 @@ class PleTableDevice(_PleTableBase):
         if not self._real_jax or not _same_devs(self.devices, mesh_devs):
             return None
         key = (id(mesh), id(sharding))
-        cached = self._sharded_cache.get(key)
+        cached = self._sharded_cache[key] if key in self._sharded_cache else None
         if cached is None:
             addr_devs = list(sharding.addressable_devices)
             if len(addr_devs) == len(self.shards) and all(s is not None for s in self.shards):
@@ -118,7 +328,7 @@ class PleTableDevice(_PleTableBase):
             host = np.asarray(shard, dtype=np_dt)
             tbl = host[0].reshape(self.packed_rows_per_rank, self.pack_rows, self.head_dim)
             return np.ascontiguousarray(tbl[outer, inner], dtype=np_dt)
-        fn = self._gather_fns.get(rank)
+        fn = self._gather_fns[rank] if rank in self._gather_fns else None
         if fn is None:
             jnp, lax, pr, hd = self._jnp, self._lax, self.pack_rows, self.head_dim
             bit_dt = jnp.uint16 if is_bf16 else jnp.uint8
@@ -177,6 +387,7 @@ def stream_ple_table_to_device(
     devices: Sequence[Any], put: Any, *, verify: bool = False,
     max_prefetch_workers: int = _MAX_PREFETCH_WORKERS, layer_prefix: str = _DEFAULT_LAYER_PREFIX,
     ple_dtype: Optional[str] = None, preserve_device_order: bool = False,
+    allow_lru: Optional[bool] = None, prefetch_handle: Optional[PleShardPrefetchHandle] = None,
 ) -> PleTableDevice:
     if not devices:
         raise PleWeightError("devices must be non-empty for TPU PLE placement")
@@ -201,9 +412,17 @@ def stream_ple_table_to_device(
     }
     captured: List[Tuple[int, Any]] = []
     shard_items, t0 = list(shard_refs.items()), time.monotonic()
+    eff_allow_lru = resolve_ple_allow_lru(allow_lru)
 
     def _read_one(ref: Any) -> Any:
-        return np.asarray(stio.read_tensors_batch(model_dir, [ref], bf16_as_u16=is_bf16, allow_lru=False)[ref.name], np_raw_dt)
+        if prefetch_handle is not None and (pre := prefetch_handle.pop_tensor(ref.name)) is not None:
+            return np.asarray(pre, np_raw_dt)
+        return np.asarray(
+            stio.read_tensors_batch(
+                model_dir, [ref], bf16_as_u16=is_bf16, allow_lru=eff_allow_lru, copy_bytes=False
+            )[ref.name],
+            np_raw_dt,
+        )
 
     def _consume(idx: int, sraw: Any, on_slice: Callable[[int, int, int, Any], None]) -> None:
         lo, hi = bounds[idx], bounds[idx + 1]
@@ -232,31 +451,29 @@ def stream_ple_table_to_device(
             if is_local_rank[r] else None
             for r in range(n_dev)
         ]
-        dus_cache: Dict[int, Any] = {}
         carry: List[Optional[Any]] = [None] * n_dev
-        cursor, in_flight = [0] * n_dev, [None] * n_dev
+        cursor = [0] * n_dev
+        in_flight: List[deque[Tuple[Any, Any, Any]]] = [deque() for _ in range(n_dev)]
+        dst_shape = (1, packed_per_rank, packed_cols)
 
-        def _await(r: int) -> None:
-            prev = in_flight[r]
-            if prev is not None:
-                prev[0].block_until_ready()
-                in_flight[r] = None
+        def _await(r: int, *, max_depth: int = 0) -> None:
+            q = in_flight[r]
+            while len(q) > max_depth:
+                out_arr, sd_arr, _od_arr = q.popleft()
+                if not out_arr.is_deleted():
+                    out_arr.block_until_ready()
+                elif not sd_arr.is_deleted():
+                    sd_arr.block_until_ready()
 
         def _dus_put(r: int, blk: Any, nr: int) -> None:
-            fn = dus_cache.get(r)
-            if fn is None:
-                fn = dus_cache[r] = jax_m.jit(
-                    lambda dst, sub_raw, sr: lax_m.dynamic_update_slice(
-                        dst, lax_m.bitcast_convert_type(sub_raw, buf_dt), (0, sr, 0)
-                    ),
-                    donate_argnums=(0,),
-                    out_shardings=rsh[r],
-                )
-            _await(r)
             dev = _spmd.ensure_local_device(jax_m, devices[r])
-            sd, od = jax_m.device_put(np.ascontiguousarray(blk), dev), jax_m.device_put(np.int32(cursor[r]), dev)
+            fn = _get_dus_fn(jax_m, lax_m, dev, rsh[r], dst_shape, buf_dt, resolved_dt)
+            blk_c = blk if blk.flags.c_contiguous else np.ascontiguousarray(blk)
+            sd = jax_m.device_put(blk_c, dev)
+            od = jax_m.device_put(np.int32(cursor[r]), dev)
+            _await(r, max_depth=1)
             bufs[r] = fn(bufs[r], sd, od)
-            in_flight[r] = (bufs[r], sd, od)
+            in_flight[r].append((bufs[r], sd, od))
             cursor[r] += nr
 
         def _push(r: int, _o0: int, _o1: int, craw: Any) -> None:
@@ -361,6 +578,7 @@ def prepare_ple_tables(
     devices: Sequence[Any], put: Any, *, ple_placement: str = PLE_PLACEMENT_CPU,
     defer_tpu_ple: bool = False, verify: bool = False, layer_prefix: str = _DEFAULT_LAYER_PREFIX,
     ple_dtype: Optional[str] = None, preserve_device_order: bool = False,
+    allow_lru: Optional[bool] = None, prefetch_handle: Optional[PleShardPrefetchHandle] = None,
 ) -> Tuple[Dict[int, Any], Optional[Tuple[Any, ...]]]:
     place = resolve_ple_placement({"ple_placement": ple_placement})
     if not ple_layers:
@@ -371,6 +589,7 @@ def prepare_ple_tables(
                 int(l): stream_ple_table_to_device(
                     model_dir, refs, cfg_or_parts, int(l), devices, put, verify=verify,
                     layer_prefix=layer_prefix, ple_dtype=ple_dtype, preserve_device_order=preserve_device_order,
+                    allow_lru=allow_lru, prefetch_handle=prefetch_handle,
                 )
                 for l in ple_layers
             },

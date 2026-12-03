@@ -15,8 +15,11 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 __all__ = [
     "CacheSnapshot",
     "CompileCacheManager",
+    "active_scope_dir",
+    "active_scope_key",
     "arm_compile_cache",
     "build_scope_key",
+    "reset_active_scope",
     "weight_fingerprint",
 ]
 
@@ -160,9 +163,38 @@ def build_scope_key(
     return f"{name}__b{b_tag}__{digest}"
 
 
+@dataclass
+class _ActiveScope:
+    scope_dir: Optional[str] = None
+    scope_key: Optional[str] = None
+
+
+_ACTIVE_SCOPE = _ActiveScope()
+
+
+def active_scope_dir() -> Optional[str]:
+    if _ACTIVE_SCOPE.scope_dir:
+        return _ACTIVE_SCOPE.scope_dir
+    env_dir = (os.environ["JAX_COMPILATION_CACHE_DIR"] if "JAX_COMPILATION_CACHE_DIR" in os.environ else "").strip()
+    return os.path.expanduser(env_dir) if env_dir else None
+
+
+def active_scope_key() -> Optional[str]:
+    if _ACTIVE_SCOPE.scope_key:
+        return _ACTIVE_SCOPE.scope_key
+    sdir = active_scope_dir()
+    return os.path.basename(os.path.normpath(sdir)) if sdir else None
+
+
+def reset_active_scope() -> None:
+    _ACTIVE_SCOPE.scope_dir = None
+    _ACTIVE_SCOPE.scope_key = None
+
+
 def _apply_process_env(cache_dir: str, min_compile_s: Optional[float], min_size_mb: Optional[float]) -> None:
     os.environ["JAX_COMPILATION_CACHE_DIR"] = cache_dir
     os.environ.setdefault("JAX_ENABLE_COMPILATION_CACHE", "true")
+    os.environ.setdefault("JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES", "all")
     if min_compile_s is not None:
         os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", str(min_compile_s))
     if min_size_mb is not None:
@@ -192,6 +224,7 @@ def _apply_process_jax(cache_dir: str, min_compile_s: Optional[float], min_size_
         prev = None
     _set(("jax_compilation_cache_dir",), cache_dir)
     _set(("jax_enable_compilation_cache",), True)
+    _set(("jax_persistent_cache_enable_xla_caches",), "all")
     if min_compile_s is not None:
         _set(_JAX_MIN_COMPILE_KNOBS, float(min_compile_s))
     if min_size_mb is not None:
@@ -276,7 +309,7 @@ class CompileCacheManager:
         jax_version: Optional[str] = None,
     ) -> "CompileCacheManager":
         def cfg(*ns: str, default: Any = None) -> Any:
-            return next((cfg_map[n] for n in ns if cfg_map.get(n) is not None), default)
+            return next((cfg_map[n] for n in ns if n in cfg_map and cfg_map[n] is not None), default)
 
         def cfg_f(*ns: str, default: Any = None) -> Optional[float]:
             val = cfg(*ns, default=default)
@@ -307,7 +340,7 @@ class CompileCacheManager:
         cm = dict(runner.config or {})
         mc = runner.m_cfg
         kv = runner.kv
-        model_dir = cm.get("model_path") or runner._model_dir_hint
+        model_dir = (cm["model_path"] if "model_path" in cm else None) or runner._model_dir_hint
         num_layers = int(mc.num_layers) if mc is not None else 0
         num_pages = kv.num_pages if kv is not None else None
         cc = cls.from_runner_config(
@@ -330,7 +363,7 @@ class CompileCacheManager:
         min_compile_time_secs: Optional[float] = -1.0,
         min_entry_size_mb: Optional[float] = -1.0,
     ) -> Optional[str]:
-        raw = cache_dir if cache_dir is not None else os.environ.get("JAX_COMPILATION_CACHE_DIR")
+        raw = cache_dir if cache_dir is not None else (os.environ["JAX_COMPILATION_CACHE_DIR"] if "JAX_COMPILATION_CACHE_DIR" in os.environ else None)
         res = os.path.expanduser(str(raw).strip()) if raw else ""
         if not res:
             return None
@@ -340,6 +373,8 @@ class CompileCacheManager:
             return None
         _apply_process_env(res, min_compile_time_secs, min_entry_size_mb)
         _apply_process_jax(res, min_compile_time_secs, min_entry_size_mb)
+        _ACTIVE_SCOPE.scope_dir = res
+        _ACTIVE_SCOPE.scope_key = os.path.basename(os.path.normpath(res))
         return res
 
     @property
@@ -443,6 +478,8 @@ class CompileCacheManager:
         self._setup_snapshot = self.snapshot()
         self._rolling_before = self._setup_snapshot
         self._phase = "cold" if self._setup_snapshot.files == 0 else "warm"
+        _ACTIVE_SCOPE.scope_dir = scope
+        _ACTIVE_SCOPE.scope_key = self.scope_key()
         _apply_process_env(scope, self.min_compile_time_secs, self.min_entry_size_mb)
         self._applied_knobs = _apply_process_jax(scope, self.min_compile_time_secs, self.min_entry_size_mb)
         print(

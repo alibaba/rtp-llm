@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, nullcontext
 import math
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
@@ -15,7 +17,7 @@ from .kv_pools import LayerReadyGroup, dtype_itemsize
 
 __all__ = [
     "GenericPdKvWireMixin", "LayerReadyGroup", "PdKvWireAdapter", "PdKvWireMixinBase", "TagWireDesc", "WireTag",
-    "arr_block_nbytes", "arr_device", "arr_sharding", "attach_fp8_scales", "bind_server_kv_wire", "is_jax_array",
+    "arr_block_nbytes", "arr_device", "arr_sharding", "attach_fp8_scales", "bind_server_kv_wire", "get_layer_io_lock", "is_jax_array",
     "layer_ready_groups", "pack_linear_block", "pack_mha_rpa_bf16", "pack_opaque_blocks", "parse_wire_tag",
     "parse_wire_tag_modifiers", "read_device_blocks", "read_mha_pair_rpa_bf16", "read_rpa_array_tp_shard",
     "read_rpa_head_shard", "read_scale_layer", "read_slice_bf16_u16", "reassemble_linear_tp_shard",
@@ -35,32 +37,47 @@ _CANON_DTYPE: Dict[str, str] = {
 }
 _BLOCK_SCATTER_CACHE: Dict[Tuple[int, Any], Any] = {}
 _SPMD_SCATTER_CACHE: Dict[Tuple[int, Any, bool, int, int], Any] = {}
+_SCATTER_CACHE_LOCK = threading.Lock()
+_LAYER_IO_LOCKS_GUARD = threading.Lock()
+_LAYER_IO_LOCKS: Dict[Tuple[Any, int], threading.Lock] = {}
+
+
+def get_layer_io_lock(tag: Any, layer: int) -> threading.Lock:
+    key = (tag, int(layer))
+    with _LAYER_IO_LOCKS_GUARD:
+        lk = _LAYER_IO_LOCKS[key] if key in _LAYER_IO_LOCKS else None
+        if lk is None:
+            lk = threading.Lock()
+            _LAYER_IO_LOCKS[key] = lk
+        return lk
 
 
 def _get_block_scatter_jit(jax_mod: Any, sharding: Any) -> Any:
     key = (id(jax_mod), sharding)
-    fn = _BLOCK_SCATTER_CACHE.get(key)
-    if fn is None:
-        fn = jax_mod.jit(lambda a, ix, v: a.at[ix].set(v), donate_argnums=(0,), out_shardings=sharding)
-        if len(_BLOCK_SCATTER_CACHE) < 128:
-            _BLOCK_SCATTER_CACHE[key] = fn
-    return fn
+    with _SCATTER_CACHE_LOCK:
+        fn = _BLOCK_SCATTER_CACHE[key] if key in _BLOCK_SCATTER_CACHE else None
+        if fn is None:
+            fn = jax_mod.jit(lambda a, ix, v: a.at[ix].set(v), donate_argnums=(0,), out_shardings=sharding)
+            if len(_BLOCK_SCATTER_CACHE) < 128:
+                _BLOCK_SCATTER_CACHE[key] = fn
+        return fn
 
 
 def _get_spmd_scatter_jit(jax_mod: Any, sharding: Any, slice_heads: bool, h0: int, lh2: int) -> Any:
     key = (id(jax_mod), sharding, bool(slice_heads), int(h0), int(lh2))
-    fn = _SPMD_SCATTER_CACHE.get(key)
-    if fn is None:
-        if slice_heads:
-            def _scatter(a: Any, r_i: Any, l_i: Any, v: Any) -> Any:
-                return a.at[r_i, l_i, :, h0 : h0 + lh2, :].set(v)
-        else:
-            def _scatter(a: Any, r_i: Any, l_i: Any, v: Any) -> Any:
-                return a.at[r_i, l_i].set(v)
-        fn = jax_mod.jit(_scatter, donate_argnums=(0,), out_shardings=sharding)
-        if len(_SPMD_SCATTER_CACHE) < 128:
-            _SPMD_SCATTER_CACHE[key] = fn
-    return fn
+    with _SCATTER_CACHE_LOCK:
+        fn = _SPMD_SCATTER_CACHE[key] if key in _SPMD_SCATTER_CACHE else None
+        if fn is None:
+            if slice_heads:
+                def _scatter(a: Any, r_i: Any, l_i: Any, v: Any) -> Any:
+                    return a.at[r_i, l_i, :, h0 : h0 + lh2, :].set(v)
+            else:
+                def _scatter(a: Any, r_i: Any, l_i: Any, v: Any) -> Any:
+                    return a.at[r_i, l_i].set(v)
+            fn = jax_mod.jit(_scatter, donate_argnums=(0,), out_shardings=sharding)
+            if len(_SPMD_SCATTER_CACHE) < 128:
+                _SPMD_SCATTER_CACHE[key] = fn
+        return fn
 
 
 def _ml_dtype(dt: str) -> Any:
@@ -407,7 +424,12 @@ def validate_layer_indices(layers: Any, known: Iterable[int], label: str = "tag"
     return out
 
 
-def read_device_blocks(arr: Any, idx_np: np.ndarray) -> bytes:
+def read_device_blocks(
+    arr: Any, idx_np: np.ndarray, *, tag: Optional[Any] = None, layer: Optional[int] = None
+) -> bytes:
+    if tag is not None and layer is not None:
+        with get_layer_io_lock(tag, layer):
+            return read_device_blocks(arr, idx_np)
     idx = np.asarray(idx_np, dtype=np.int32)
     if type(arr) is np.ndarray:
         return np.ascontiguousarray(arr[idx]).tobytes()
@@ -422,8 +444,12 @@ def read_device_blocks(arr: Any, idx_np: np.ndarray) -> bytes:
 
 
 def write_device_blocks(
-    arr: Any, idx_np: np.ndarray, raw: bytes, block_shape: Optional[Tuple[int, ...]] = None, *, count: Optional[int] = None
+    arr: Any, idx_np: np.ndarray, raw: bytes, block_shape: Optional[Tuple[int, ...]] = None,
+    *, count: Optional[int] = None, tag: Optional[Any] = None, layer: Optional[int] = None,
 ) -> Any:
+    if tag is not None and layer is not None:
+        with get_layer_io_lock(tag, layer):
+            return write_device_blocks(arr, idx_np, raw, block_shape, count=count)
     idx = np.asarray(idx_np, dtype=np.int32)
     tshp = (int(idx.size) if count is None else int(count),) + tuple(int(d) for d in (arr.shape[1:] if block_shape is None else block_shape))
     if type(arr) is np.ndarray:
@@ -597,8 +623,15 @@ def _spmd_wire_geom(
     nb, nl = validate_block_ids(blocks, int(pool.num_pages)), validate_layer_indices(layers, range(int(pool.num_layers)))
     ps, h_g, pk, d_al = (int(x) for x in pool.block_shape())
     kvh, hd = int(pool.num_kv_heads), int(pool.head_dim)
-    lh2, h0 = (2 * (kvh // tp_size), 2 * tp_rank * (kvh // tp_size)) if slice_heads else (2 * kvh, 0)
-    h_pad = ((lh2 + pk - 1) // pk) * pk if slice_heads else h_g * pk
+    total_h = h_g * pk
+    if slice_heads:
+        if tp_size <= 0 or total_h % tp_size != 0 or not 0 <= tp_rank < tp_size:
+            raise ValueError(f"invalid TP slice: total_h={total_h}, tp_rank={tp_rank}, tp_size={tp_size}")
+        lh2 = total_h // tp_size
+        h0 = tp_rank * lh2
+    else:
+        lh2, h0 = total_h, 0
+    h_pad = ((lh2 + pk - 1) // pk) * pk if slice_heads else total_h
     return nb, nl, ps, h_g, pk, d_al, hd, lh2, h0, h_pad
 
 
@@ -621,7 +654,8 @@ def spmd_read_blocks(
     _, ri, li = _spmd_loc_ri_li(pool, nb, allocate=False)
     parts: List[bytes] = []
     for lyr in nl:
-        raw = np.asarray(spmd_mesh.to_host_np(jax, pool.layers[lyr][ri, li])).view(np.uint16)[:, :, h0 : h0 + lh2, :]
+        with get_layer_io_lock(("spmd", id(pool)), lyr):
+            raw = np.asarray(spmd_mesh.to_host_np(jax, pool.layers[lyr][ri, li])).view(np.uint16)[:, :, h0 : h0 + lh2, :]
         pad = np.zeros((len(nb), ps, h_pad, d_al), dtype=np.uint16)
         pad[:, :, :lh2, :hd] = raw
         parts.append(np.ascontiguousarray(pad if slice_heads else pad.reshape(len(nb), ps, h_g, pk, d_al)).tobytes())
@@ -642,7 +676,9 @@ def spmd_write_blocks(
     scatter = _get_spmd_scatter_jit(jax, pool.sharding, slice_heads, h0, lh2)
     for idx, lyr in enumerate(nl):
         sub = np.ascontiguousarray(np.frombuffer(payload[idx * seg : (idx + 1) * seg], dtype=np.uint16).reshape(len(nb), ps, h_pad, d_al)[:, :, :lh2, :hd])
-        pool.replace_layer(lyr, scatter(pool.layers[lyr], ri, li, jax.lax.bitcast_convert_type(spmd_mesh.put_to_target(jax, sub, rep), jnp.bfloat16)))
+        upd = jax.lax.bitcast_convert_type(spmd_mesh.put_to_target(jax, sub, rep), jnp.bfloat16)
+        with get_layer_io_lock(("spmd", id(pool)), lyr):
+            pool.replace_layer(lyr, scatter(pool.layers[lyr], ri, li, upd))
     return exp
 
 
@@ -658,6 +694,7 @@ class TagWireDesc:
     pre_read: Optional[Callable[[Sequence[int]], None]] = None
     pre_write: Optional[Callable[[Sequence[int]], None]] = None
     post_write: Optional[Callable[[Sequence[int], Sequence[int]], None]] = None
+    write_lock: Optional[Callable[[], Any]] = None
 
 
 class PdKvWireAdapter:
@@ -668,6 +705,9 @@ class PdKvWireAdapter:
         self._descs = {d.tag: d for d in descriptors}
         self._aliases, self._rejected, self._default_tag, self._label = dict(aliases or {}), dict(rejected_tags or {}), default_tag, label
 
+    def _layer_lock(self, tag: str, layer: int) -> threading.Lock:
+        return get_layer_io_lock(str(tag), int(layer))
+
     def parse(self, tag: Optional[str]) -> Tuple[TagWireDesc, WireTag]:
         wt = parse_wire_tag(tag, self._descs.keys(), aliases=self._aliases, rejected_tags=self._rejected, default_tag=self._default_tag, label=self._label)
         return self._descs[wt.base], wt
@@ -675,17 +715,24 @@ class PdKvWireAdapter:
     def kv_read(self, blocks: List[int], layers: Optional[List[int]] = None, tag: Optional[str] = None) -> bytes:
         desc, wt = self.parse(tag)
         nb, nl = validate_block_ids(blocks, int(desc.num_blocks()), desc.id_label), validate_layer_indices(layers, desc.known_layers(), desc.tag)
-        if desc.pre_read is not None:
-            desc.pre_read(nl)
         idx_np, parts = np.asarray(nb, dtype=np.int32), []
-        for lyr in nl:
-            arrs = desc.get_arrays(lyr)
-            if desc.mha_pair_wire and wt.is_alias:
-                if wt.scale_bytes != 0:
-                    raise NotImplementedError(f"{self._label} MHA full KV wire is bf16 (no scale plane)")
-                parts.append(read_mha_pair_rpa_bf16(arrs[0], arrs[1], idx_np, wt.tp_rank, wt.tp_size))
-            else:
-                parts.extend(read_device_blocks(arr, idx_np) for arr in arrs)
+        with ExitStack() as stack:
+            for lyr in sorted(set(nl)):
+                stack.enter_context(self._layer_lock(desc.tag, lyr))
+            if desc.pre_read is not None:
+                desc.pre_read(nl)
+            for lyr in nl:
+                arrs = desc.get_arrays(lyr)
+                if desc.mha_pair_wire and wt.is_alias:
+                    if wt.scale_bytes != 0:
+                        raise NotImplementedError(f"{self._label} MHA full KV wire is bf16 (no scale plane)")
+                    parts.append(read_mha_pair_rpa_bf16(arrs[0], arrs[1], idx_np, wt.tp_rank, wt.tp_size))
+                elif len(arrs) == 1 or len(nb) <= 1:
+                    parts.extend(read_device_blocks(arr, idx_np) for arr in arrs)
+                else:
+                    n_blk = len(nb)
+                    chunks = [np.frombuffer(read_device_blocks(arr, idx_np), dtype=np.uint8).reshape(n_blk, arr_block_nbytes(arr)) for arr in arrs]
+                    parts.append(np.ascontiguousarray(np.concatenate(chunks, axis=1)).tobytes())
         return b"".join(parts)
 
     def kv_write(self, blocks: List[int], layers: Optional[List[int]], payload: bytes, tag: Optional[str] = None) -> int:
@@ -694,43 +741,83 @@ class PdKvWireAdapter:
         mv, (desc, wt) = memoryview(payload), self.parse(tag)
         nb, nl = validate_block_ids(blocks, int(desc.num_blocks()), desc.id_label), validate_layer_indices(layers, desc.known_layers(), desc.tag)
         idx_np = np.asarray(nb, dtype=np.int32)
-        if desc.mha_pair_wire and wt.is_alias:
-            if wt.scale_bytes != 0:
-                raise NotImplementedError(f"{self._label} MHA full KV wire is bf16 (no scale plane)")
-            k0 = desc.get_arrays(nl[0])[0]
-            t_sz, h_tot, d_sz = int(k0.shape[1]), int(k0.shape[2]), int(k0.shape[3])
-            if wt.tp_size > 1 and h_tot % wt.tp_size != 0:
-                raise ValueError(f"num_kv_heads={h_tot} not divisible by tp_size={wt.tp_size}")
-            seg = len(nb) * t_sz * (h_tot // wt.tp_size) * 2 * (((d_sz + 127) // 128) * 128) * 2
-            exp = seg * len(nl)
-            if len(mv) != exp:
-                raise ValueError(f"payload size {len(mv)} != expected {exp}")
-            if desc.pre_write is not None:
-                desc.pre_write(nl)
-            for i, lyr in enumerate(nl):
-                arrs = desc.get_arrays(lyr)
-                desc.set_arrays(lyr, write_mha_pair_rpa_bf16(arrs[0], arrs[1], idx_np, bytes(mv[i * seg : (i + 1) * seg]), wt.tp_rank, wt.tp_size))
-        else:
-            lsegs = [(lyr, [arr_block_nbytes(a) * len(nb) for a in desc.get_arrays(lyr)]) for lyr in nl]
-            exp = sum(sum(szs) for _, szs in lsegs)
-            if len(mv) != exp:
-                raise ValueError(f"payload size {len(mv)} != expected {exp}")
-            if desc.pre_write is not None:
-                desc.pre_write(nl)
-            pos = 0
-            for lyr, sizes in lsegs:
-                upd = []
-                for arr, sz in zip(desc.get_arrays(lyr), sizes):
-                    upd.append(write_device_blocks(arr, idx_np, bytes(mv[pos : pos + sz]), arr.shape[1:]))
-                    pos += sz
-                desc.set_arrays(lyr, upd)
-        if desc.post_write is not None:
-            desc.post_write(nb, nl)
-        return exp
+        with ExitStack() as stack:
+            for lyr in sorted(set(nl)):
+                stack.enter_context(self._layer_lock(desc.tag, lyr))
+            w_lock = desc.write_lock
+            if desc.mha_pair_wire and wt.is_alias:
+                if wt.scale_bytes != 0:
+                    raise NotImplementedError(f"{self._label} MHA full KV wire is bf16 (no scale plane)")
+                k0 = desc.get_arrays(nl[0])[0]
+                t_sz, h_tot, d_sz = int(k0.shape[1]), int(k0.shape[2]), int(k0.shape[3])
+                if wt.tp_size > 1 and h_tot % wt.tp_size != 0:
+                    raise ValueError(f"num_kv_heads={h_tot} not divisible by tp_size={wt.tp_size}")
+                seg = len(nb) * t_sz * (h_tot // wt.tp_size) * 2 * (((d_sz + 127) // 128) * 128) * 2
+                exp = seg * len(nl)
+                if len(mv) != exp:
+                    raise ValueError(f"payload size {len(mv)} != expected {exp}")
+                if w_lock is None:
+                    if desc.pre_write is not None:
+                        desc.pre_write(nl)
+                    for i, lyr in enumerate(nl):
+                        raw_seg = bytes(mv[i * seg : (i + 1) * seg])
+                        arrs = desc.get_arrays(lyr)
+                        desc.set_arrays(lyr, write_mha_pair_rpa_bf16(arrs[0], arrs[1], idx_np, raw_seg, wt.tp_rank, wt.tp_size))
+                    if desc.post_write is not None:
+                        desc.post_write(nb, nl)
+                else:
+                    for i, lyr in enumerate(nl):
+                        raw_seg = bytes(mv[i * seg : (i + 1) * seg])
+                        with w_lock():
+                            if desc.pre_write is not None:
+                                desc.pre_write([lyr])
+                            arrs = desc.get_arrays(lyr)
+                            desc.set_arrays(lyr, write_mha_pair_rpa_bf16(arrs[0], arrs[1], idx_np, raw_seg, wt.tp_rank, wt.tp_size))
+                            if desc.post_write is not None:
+                                desc.post_write(nb, [lyr])
+            else:
+                lsegs = [(lyr, [arr_block_nbytes(a) for a in desc.get_arrays(lyr)]) for lyr in nl]
+                n_blk = len(nb)
+                exp = sum(sum(bszs) * n_blk for _, bszs in lsegs)
+                if len(mv) != exp:
+                    raise ValueError(f"payload size {len(mv)} != expected {exp}")
+                if w_lock is None and desc.pre_write is not None:
+                    desc.pre_write(nl)
+                pos = 0
+                for lyr, blk_szs in lsegs:
+                    if len(blk_szs) == 1 or n_blk <= 1:
+                        seg_chunks = []
+                        for bsz in blk_szs:
+                            sz = bsz * n_blk
+                            seg_chunks.append(bytes(mv[pos : pos + sz]))
+                            pos += sz
+                    else:
+                        tot_blk = sum(blk_szs)
+                        seg_sz = tot_blk * n_blk
+                        mat = np.frombuffer(mv[pos : pos + seg_sz], dtype=np.uint8).reshape(n_blk, tot_blk)
+                        pos += seg_sz
+                        seg_chunks, off = [], 0
+                        for bsz in blk_szs:
+                            seg_chunks.append(np.ascontiguousarray(mat[:, off : off + bsz]).tobytes())
+                            off += bsz
+                    with (nullcontext() if w_lock is None else w_lock()):
+                        if w_lock is not None and desc.pre_write is not None:
+                            desc.pre_write([lyr])
+                        arrs = desc.get_arrays(lyr)
+                        desc.set_arrays(lyr, [write_device_blocks(arr, idx_np, raw_c, arr.shape[1:]) for arr, raw_c in zip(arrs, seg_chunks)])
+                        if w_lock is not None and desc.post_write is not None:
+                            desc.post_write(nb, [lyr])
+                if w_lock is None and desc.post_write is not None:
+                    desc.post_write(nb, nl)
+            return exp
 
     def kv_layers(self, tag: Optional[str] = None) -> Dict[int, LayerReadyGroup]:
         desc, _ = self.parse(tag)
-        return layer_ready_groups({int(l): desc.get_arrays(int(l)) for l in desc.known_layers()})
+        out: Dict[int, LayerReadyGroup] = {}
+        for lyr in (int(l) for l in desc.known_layers()):
+            with self._layer_lock(desc.tag, lyr):
+                out[lyr] = LayerReadyGroup(desc.get_arrays(lyr))
+        return out
 
 
 class PdKvWireMixinBase:
@@ -763,7 +850,7 @@ def bind_server_kv_wire(server: Any) -> Any:
     from rtp_llm.tpu.worker import server_helpers as sh
 
     def _norm_tag(params: Dict[str, Any]) -> Optional[str]:
-        tag = params.get("tag")
+        tag = params["tag"] if "tag" in params else None
         if tag is None:
             return None
         if type(tag) is not str or not tag.strip():
@@ -771,8 +858,8 @@ def bind_server_kv_wire(server: Any) -> Any:
         return tag.strip()
 
     def handle_kv_read(params: Dict[str, Any]) -> bytes:
-        r, b = server._require_runner(), sh._validate_int_list(params.get("blocks"), "blocks")
-        l = None if params.get("layers") is None else sh._validate_int_list(params.get("layers"), "layers")
+        r, b = server._require_runner(), sh._validate_int_list(params["blocks"] if "blocks" in params else None, "blocks")
+        l = None if ("layers" not in params or params["layers"] is None) else sh._validate_int_list(params["layers"], "layers")
         t = _norm_tag(params)
         sh._preflight_kv_read_frame_size(r, b, l, tag=t)
         out = r.kv_read(b, l) if t is None else r.kv_read(b, l, tag=t)
@@ -781,14 +868,14 @@ def bind_server_kv_wire(server: Any) -> Any:
         return bytes(out)
 
     def handle_kv_write(params: Dict[str, Any]) -> Dict[str, Any]:
-        r, b = server._require_runner(), sh._validate_int_list(params.get("blocks"), "blocks")
-        l = None if params.get("layers") is None else sh._validate_int_list(params.get("layers"), "layers")
-        t, p = _norm_tag(params), params.get("payload")
+        r, b = server._require_runner(), sh._validate_int_list(params["blocks"] if "blocks" in params else None, "blocks")
+        l = None if ("layers" not in params or params["layers"] is None) else sh._validate_int_list(params["layers"], "layers")
+        t, p = _norm_tag(params), (params["payload"] if "payload" in params else None)
         if type(p) not in (bytes, bytearray, memoryview):
             raise TypeError(f"kv_write 'payload' must be bytes, got {type(p).__name__}")
         w = r.kv_write(b, l, bytes(p)) if t is None else r.kv_write(b, l, bytes(p), tag=t)
         res: Dict[str, Any] = {"written": int(w), "bytes": int(w)}
-        if params.get("wait_for_completion", False):
+        if "wait_for_completion" in params and params["wait_for_completion"]:
             cl = r.kv.layers if (t is None and r.kv is not None) else r.kv_layers(t)
             if cl is None:
                 raise RuntimeError("completed KV import requires explicit KV layer arrays")

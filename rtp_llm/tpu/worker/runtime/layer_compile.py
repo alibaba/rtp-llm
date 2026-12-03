@@ -12,11 +12,32 @@ __all__ = [
     "CompiledLayerExecutor",
     "LayerGroupSpec",
     "MacroSegment",
+    "StageAotSplit",
+    "StagePrecompileJob",
     "detect_superblock",
     "plan_layer_groups",
     "plan_periodic_segments",
     "unique_group_sigs",
 ]
+
+
+@dataclass(frozen=True)
+class StageAotSplit:
+    """Explicit (head, stable, tail) split for AOT registration without execution."""
+
+    head: Tuple[Any, ...]
+    stable: Any
+    tail: Tuple[Any, ...]
+
+
+@dataclass(frozen=True)
+class StagePrecompileJob:
+    """Typed stage/group job entry for parallel precompile and optional AOT capture."""
+
+    key: Any
+    jitted_fn: Any
+    sample_args: Tuple[Any, ...]
+    aot_split: Optional[StageAotSplit] = None
 
 
 @dataclass(frozen=True)
@@ -163,6 +184,26 @@ class CompiledLayerExecutor:
         self._donated_keys: Dict[Any, bool] = {}
         self._launch_counts: Dict[Any, int] = {}
         self._compile_secs: Dict[Any, float] = {}
+        self._exec_cache: Any = None
+        self._exec_cache_scope: Optional[Tuple[str, str]] = None
+
+    def _resolve_exec_cache(self, use_exec_disk_cache: bool) -> Any:
+        if not use_exec_disk_cache:
+            return None
+        from . import exec_disk_cache
+
+        if self.compile_cache is not None:
+            if not self.compile_cache.enabled:
+                return None
+            try:
+                sdir, skey = self.compile_cache.scope_dir(), self.compile_cache.scope_key()
+            except ValueError:
+                return None
+            if self._exec_cache is None or self._exec_cache_scope != (sdir, skey):
+                self._exec_cache = exec_disk_cache.ExecDiskCache(scope_dir=sdir, scope_key=skey)
+                self._exec_cache_scope = (sdir, skey)
+            return self._exec_cache
+        return exec_disk_cache.get_default_cache()
 
     def _get_jax(self) -> Any:
         if self._jax is None:
@@ -193,51 +234,146 @@ class CompiledLayerExecutor:
         self._launch_counts.setdefault(key, 0)
         return wrapped
 
-    def compile_key(self, key: Any, jitted_fn: Any, sample_args: Tuple[Any, ...]) -> Any:
-        """Lower and compile ``jitted_fn`` once into a cached ``jax.stages.Compiled`` executable."""
+    def compile_key(
+        self,
+        key: Any,
+        jitted_fn: Any,
+        sample_args: Tuple[Any, ...],
+        *,
+        use_exec_disk_cache: bool = True,
+    ) -> Any:
+        """Lower and compile ``jitted_fn`` once (or load PJRT binary from ``exec_disk_cache``)."""
         if (comp := self._compiled.get(key)) is not None:
             return comp
         t0 = time.perf_counter()
         snap = self.compile_cache.snapshot() if self.compile_cache is not None else None
-        comp = jitted_fn.lower(*sample_args).compile()
+        cache = self._resolve_exec_cache(use_exec_disk_cache)
+        comp = cache.load(key, jitted_fn, sample_args) if (cache is not None and cache.enabled) else None
+        if comp is None:
+            comp = jitted_fn.lower(*sample_args).compile()
+            if cache is not None and cache.enabled:
+                cache.save(key, jitted_fn, sample_args, comp)
         dt = time.perf_counter() - t0
         self._compiled[key], self._compile_secs[key] = comp, dt
         if self.compile_cache is not None:
             self.compile_cache.observe_warmup(str(key), dt, before=snap)
         return comp
 
+    def _register_aot_if_eligible(
+        self, key: Any, compiled: Any, split: Optional[StageAotSplit], dt_s: float
+    ) -> None:
+        if self.aot is None or split is None or self._donated_keys.get(key, False):
+            return
+        self.aot.register_compiled(
+            key, compiled, split.head, split.stable, split.tail, capture_ms=dt_s * 1e3
+        )
+
     def precompile_unique_groups(
         self, phase: str, groups: Sequence[LayerGroupSpec], bucket_key: Any, *,
         build_group_fn: Callable[[LayerGroupSpec], Callable[..., Any]], sample_args_fn: Callable[[LayerGroupSpec], Tuple[Any, ...]],
         donate_argnums: Any = (), out_shardings: Any = None, in_shardings: Any = None, workers: int = 0,
+        use_exec_disk_cache: bool = True, aot_split_fn: Optional[Callable[[LayerGroupSpec, Tuple[Any, ...]], StageAotSplit]] = None,
     ) -> Dict[Any, Any]:
         """Precompile ONLY unique ``(phase, group.sig, bucket_key)`` executables (never per layer)."""
         rep_by_sig: Dict[Tuple[Any, ...], LayerGroupSpec] = {}
         for g in groups:
             rep_by_sig.setdefault(g.sig, g)
-        entries, built = [], {}
+        entries, reps_by_key, built = [], {}, {}
         for sig, rep in rep_by_sig.items():
             key = (phase, sig, bucket_key)
             jitted = self.get_or_build(key, lambda _r=rep: build_group_fn(_r), donate_argnums=donate_argnums, out_shardings=out_shardings, in_shardings=in_shardings)
             if key in self._compiled:
                 built[key] = self._compiled[key]
+                if aot_split_fn is not None and self.aot is not None and not self._donated_keys.get(key, False):
+                    self._register_aot_if_eligible(key, built[key], aot_split_fn(rep, tuple(sample_args_fn(rep))), 0.0)
             else:
-                entries.append((key, jitted, tuple(sample_args_fn(rep))))
+                s_args = tuple(sample_args_fn(rep))
+                entries.append((key, jitted, s_args))
+                reps_by_key[key] = rep
         if not entries:
             return built
-        if int(workers) > 0 and len(entries) > 1:
+        if len(entries) > 1 and int(workers) != 1:
             t0 = time.perf_counter()
             snap = self.compile_cache.snapshot() if self.compile_cache is not None else None
-            kept = aot_compile.precompile_bucket_ladder(entries, workers=int(workers), label=f"{self.label}:{phase}")
+            eff_w = int(workers) if int(workers) > 0 else aot_compile.default_precompile_workers()
+            kept = aot_compile.precompile_bucket_ladder(
+                entries, workers=eff_w, label=f"{self.label}:{phase}",
+                use_exec_disk_cache=use_exec_disk_cache, exec_cache=self._resolve_exec_cache(use_exec_disk_cache),
+            )
             dt = time.perf_counter() - t0
             if kept is not None:
-                for (key, _fn, _args), (_lo, comp) in zip(entries, kept):
-                    self._compiled[key], self._compile_secs[key], built[key] = comp, dt / max(1, len(entries)), comp
+                per_dt = dt / max(1, len(entries))
+                for (key, _fn, s_args), (_lo, comp) in zip(entries, kept):
+                    self._compiled[key], self._compile_secs[key], built[key] = comp, per_dt, comp
+                    if aot_split_fn is not None and self.aot is not None and not self._donated_keys.get(key, False):
+                        self._register_aot_if_eligible(key, comp, aot_split_fn(reps_by_key[key], s_args), per_dt)
                 if self.compile_cache is not None:
                     self.compile_cache.observe_warmup(f"{phase}:{bucket_key}", dt, before=snap)
                 return built
         for key, jitted, s_args in entries:
-            built[key] = self.compile_key(key, jitted, s_args)
+            comp = self.compile_key(key, jitted, s_args, use_exec_disk_cache=use_exec_disk_cache)
+            built[key] = comp
+            if aot_split_fn is not None and self.aot is not None and not self._donated_keys.get(key, False):
+                self._register_aot_if_eligible(key, comp, aot_split_fn(reps_by_key[key], s_args), self._compile_secs.get(key, 0.0))
+        return built
+
+    def precompile_stage_jobs(
+        self,
+        jobs: Sequence[Any],
+        *,
+        label: str = "",
+        workers: int = 0,
+        aot_splits: Optional[Mapping[Any, StageAotSplit]] = None,
+        use_exec_disk_cache: bool = True,
+    ) -> Dict[Any, Any]:
+        """Precompile stage/group jobs in parallel, hitting ``exec_disk_cache`` and registering AOT plans."""
+        entries: List[Tuple[Any, Any, Tuple[Any, ...]]] = []
+        splits: Dict[Any, StageAotSplit] = dict(aot_splits) if aot_splits is not None else {}
+        built: Dict[Any, Any] = {}
+        seen: set[Any] = set()
+        for item in jobs:
+            if type(item) is StagePrecompileJob:
+                key, jitted, s_args = item.key, item.jitted_fn, tuple(item.sample_args)
+                if item.aot_split is not None and key not in splits:
+                    splits[key] = item.aot_split
+            else:
+                key, jitted, s_args = item[0], item[1], tuple(item[2])
+            if key in seen:
+                continue
+            seen.add(key)
+            if key not in self._jitted:
+                self._jitted[key] = jitted
+                self._donated_keys.setdefault(key, False)
+                self._launch_counts.setdefault(key, 0)
+            if (comp := self._compiled.get(key)) is not None:
+                built[key] = comp
+                self._register_aot_if_eligible(key, comp, splits.get(key), 0.0)
+            else:
+                entries.append((key, jitted, s_args))
+        if not entries:
+            return built
+        tag = label or f"{self.label}:stages"
+        if len(entries) > 1 and int(workers) != 1:
+            t0 = time.perf_counter()
+            snap = self.compile_cache.snapshot() if self.compile_cache is not None else None
+            eff_w = int(workers) if int(workers) > 0 else aot_compile.default_precompile_workers()
+            kept = aot_compile.precompile_bucket_ladder(
+                entries, workers=eff_w, label=tag,
+                use_exec_disk_cache=use_exec_disk_cache, exec_cache=self._resolve_exec_cache(use_exec_disk_cache),
+            )
+            dt = time.perf_counter() - t0
+            if kept is not None:
+                per_dt = dt / max(1, len(entries))
+                for (key, _fn, _args), (_lo, comp) in zip(entries, kept):
+                    self._compiled[key], self._compile_secs[key], built[key] = comp, per_dt, comp
+                    self._register_aot_if_eligible(key, comp, splits.get(key), per_dt)
+                if self.compile_cache is not None:
+                    self.compile_cache.observe_warmup(tag, dt, before=snap)
+                return built
+        for key, jitted, s_args in entries:
+            comp = self.compile_key(key, jitted, s_args, use_exec_disk_cache=use_exec_disk_cache)
+            built[key] = comp
+            self._register_aot_if_eligible(key, comp, splits.get(key), self._compile_secs.get(key, 0.0))
         return built
 
     def call_executable(
@@ -245,12 +381,12 @@ class CompiledLayerExecutor:
     ) -> Any:
         """Dispatch a cached executable with zero host sync (preferring precompiled AOT binary)."""
         self._launch_counts[key] = self._launch_counts.get(key, 0) + 1
+        if self.aot is not None and not self._donated_keys.get(key, False) and aot_head is not None and aot_tail is not None:
+            if self.aot.has_plan(key) or key not in self._compiled:
+                return self.aot.call(key, self._jitted[key], aot_head, aot_stable, aot_tail)
         if (comp := self._compiled.get(key)) is not None:
             return comp(*args)
-        jitted = self._jitted[key]
-        if self.aot is not None and not self._donated_keys.get(key, False) and aot_head is not None and aot_tail is not None:
-            return self.aot.call(key, jitted, aot_head, aot_stable, aot_tail)
-        return jitted(*args)
+        return self._jitted[key](*args)
 
     def run_stage(
         self, key: Any, builder_fn: Callable[[], Callable[..., Any]], args: Tuple[Any, ...], *,

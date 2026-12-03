@@ -3,17 +3,27 @@
 
 from __future__ import annotations
 
+import atexit
+import collections
+import concurrent.futures
+import contextlib
 import ctypes
 import gc
 import glob
+import http.server
 import json
 import logging
 import math
 import mmap
 import os
+import re
+import resource
 import struct
 import sys
+import threading
 import time
+import types
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, IO, List, Mapping, Optional, Sequence, Tuple
@@ -42,6 +52,9 @@ __all__ = [
     "scan_checkpoint",
     "reconcile_specs",
     "validate_tensor_ref",
+    "pread_exact",
+    "clear_fd_cache",
+    "read_local_spans_batch",
     "read_tensor_bytes",
     "decode_raw_tensor",
     "read_tensor",
@@ -75,6 +88,242 @@ SAFETENSORS_NP_DTYPE: Dict[str, Any] = {
 _LOG = logging.getLogger(__name__)
 _START_MONO = time.monotonic()
 _TPU_OPTS_CACHE: Dict[str, Dict[str, str]] = {}
+_LOCAL_COALESCE_GAP = 64 * 1024
+_LOCAL_COALESCE_MAX = 16 * 1024 * 1024
+_LOCAL_PARALLEL_SHARD_MIN = 64 * 1024 * 1024
+_LOCAL_SPLIT_THRESH = 8 * 1024 * 1024
+_DEFAULT_LOCAL_IO_WORKERS = 32
+_MAX_LOCAL_IO_WORKERS = 64
+_FD_CACHE_DEFAULT_MAX = 256
+
+
+@dataclass
+class _FdEntry:
+    path: str
+    fd: int
+    dev: int
+    ino: int
+    size: int
+    mtime_ns: int
+    refs: int = 0
+    retired: bool = False
+
+
+@dataclass(frozen=True)
+class _LocalBigState:
+    buf: bytearray
+    mv: memoryview
+    total_n: int
+    copy_b: bool
+
+
+@dataclass(frozen=True)
+class _LocalSpanTask:
+    kind: str
+    sh: str
+    path: str
+    sig: Tuple[int, int, int, int]
+    g0: int
+    g1: int
+    copy_b: bool
+    items: Tuple[Tuple[int, int, int], ...] = ()
+    idx: int = -1
+    off: int = 0
+    big_state: Optional[_LocalBigState] = None
+
+
+_FD_LOCK = threading.Lock()
+_FD_CACHE: collections.OrderedDict[str, _FdEntry] = collections.OrderedDict()
+_LOCAL_POOL_LOCK = threading.Lock()
+_LOCAL_POOL_ST = types.SimpleNamespace(pool=None, size=0, retired=[])
+
+
+def _max_fd_cache_entries() -> int:
+    try:
+        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft > 0:
+            return min(_FD_CACHE_DEFAULT_MAX, max(16, int(soft) // 4))
+    except (OSError, ValueError):
+        pass
+    return _FD_CACHE_DEFAULT_MAX
+
+
+def clear_fd_cache() -> None:
+    to_close: List[int] = []
+    with _FD_LOCK:
+        while _FD_CACHE:
+            _, ent = _FD_CACHE.popitem(last=False)
+            ent.retired = True
+            if ent.refs <= 0:
+                to_close.append(ent.fd)
+    for fd in to_close:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _shutdown_local_pools() -> None:
+    clear_fd_cache()
+    with _LOCAL_POOL_LOCK:
+        pools = list(_LOCAL_POOL_ST.retired)
+        if _LOCAL_POOL_ST.pool is not None:
+            pools.append(_LOCAL_POOL_ST.pool)
+            _LOCAL_POOL_ST.pool = None
+            _LOCAL_POOL_ST.size = 0
+        _LOCAL_POOL_ST.retired.clear()
+    for pool in pools:
+        pool.shutdown(wait=False)
+
+
+atexit.register(_shutdown_local_pools)
+
+
+def _get_local_io_pool(max_workers: int = _DEFAULT_LOCAL_IO_WORKERS) -> concurrent.futures.ThreadPoolExecutor:
+    with _LOCAL_POOL_LOCK:
+        req = min(_MAX_LOCAL_IO_WORKERS, max(1, int(max_workers)))
+        if req > _LOCAL_POOL_ST.size or _LOCAL_POOL_ST.pool is None:
+            if _LOCAL_POOL_ST.pool is not None:
+                _LOCAL_POOL_ST.retired.append(_LOCAL_POOL_ST.pool)
+            _LOCAL_POOL_ST.pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=req, thread_name_prefix="tpu-local-io"
+            )
+            _LOCAL_POOL_ST.size = req
+        return _LOCAL_POOL_ST.pool
+
+
+def _acquire_fd(path: str, sig: Tuple[int, int, int, int]) -> Tuple[int, Optional[_FdEntry]]:
+    abs_p = os.path.abspath(path)
+    max_entries = _max_fd_cache_entries()
+    stale_close: List[int] = []
+    with _FD_LOCK:
+        ent = _FD_CACHE[abs_p] if abs_p in _FD_CACHE else None
+        if ent is not None and (ent.dev, ent.ino, ent.size, ent.mtime_ns) == sig and not ent.retired:
+            _FD_CACHE.move_to_end(abs_p)
+            ent.refs += 1
+            return ent.fd, ent
+        if ent is not None:
+            _FD_CACHE.pop(abs_p, None)
+            ent.retired = True
+            if ent.refs <= 0:
+                stale_close.append(ent.fd)
+    for fd in stale_close:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    new_fd = os.open(abs_p, os.O_RDONLY)
+    to_close: List[int] = []
+    try:
+        with _FD_LOCK:
+            existing = _FD_CACHE[abs_p] if abs_p in _FD_CACHE else None
+            if existing is not None and (existing.dev, existing.ino, existing.size, existing.mtime_ns) == sig and not existing.retired:
+                _FD_CACHE.move_to_end(abs_p)
+                existing.refs += 1
+                to_close.append(new_fd)
+                return existing.fd, existing
+            if len(_FD_CACHE) >= max_entries:
+                for k in list(_FD_CACHE.keys()):
+                    if len(_FD_CACHE) < max_entries:
+                        break
+                    cand = _FD_CACHE[k]
+                    if cand.refs <= 0:
+                        _FD_CACHE.pop(k)
+                        cand.retired = True
+                        to_close.append(cand.fd)
+            if len(_FD_CACHE) >= max_entries:
+                return new_fd, None
+            ent_new = _FdEntry(abs_p, new_fd, sig[0], sig[1], sig[2], sig[3], refs=1)
+            _FD_CACHE[abs_p] = ent_new
+            return new_fd, ent_new
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(new_fd)
+        raise
+    finally:
+        for fd in to_close:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _release_fd(fd: int, ent: Optional[_FdEntry]) -> None:
+    if ent is None:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        return
+    should_close = False
+    with _FD_LOCK:
+        ent.refs -= 1
+        if ent.retired and ent.refs <= 0:
+            should_close = True
+    if should_close:
+        with contextlib.suppress(OSError):
+            os.close(ent.fd)
+
+
+def pread_exact(fd: int, offset: int, num_bytes: int, label: str = "shard") -> bytes:
+    chunks: List[bytes] = []
+    pos, rem = int(offset), max(0, int(num_bytes))
+    while rem > 0 and (part := os.pread(fd, rem, pos)):
+        chunks.append(part)
+        pos += len(part)
+        rem -= len(part)
+    data = b"" if num_bytes <= 0 else (chunks[0] if len(chunks) == 1 else b"".join(chunks))
+    if len(data) != max(0, num_bytes):
+        raise OSError(f"{label!r} short read {len(data)} != {num_bytes}")
+    return data
+
+
+def _serve_shard_lru_dir(
+    cache_dir: str | Path, *, host: str = "0.0.0.0", port: int = 0, meta_suf: Tuple[str, ...] = (".lock", ".lease", ".part", ".tmp"),
+) -> Tuple[Any, threading.Thread, str]:
+    root = Path(cache_dir).resolve()
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, fmt: str, *args: Any) -> None:
+            del fmt, args
+        def _serve(self, send_body: bool) -> None:
+            rel = urllib.parse.unquote(self.path.split("?", 1)[0]).lstrip("/")
+            parts = [p for p in Path(rel).parts if p]
+            if not rel or not parts or any(p.startswith(".") or p in ("..", ".") for p in parts) or rel.endswith(meta_suf):
+                self.send_error(404)
+                return
+            cand = (root / rel).resolve()
+            if not cand.is_relative_to(root) or not cand.is_file():
+                self.send_error(404)
+                return
+            sz, rng = cand.stat().st_size, self.headers.get("Range")
+            r0, r1, status = 0, max(0, sz - 1), 200
+            if rng and (m := re.match(r"bytes=(\d+)-(\d*)$", rng.strip())):
+                r0, r1, status = int(m.group(1)), (int(m.group(2)) if m.group(2) else sz - 1), 206
+                if r0 < 0 or r1 >= sz or r0 > r1:
+                    self.send_error(416)
+                    return
+            length = 0 if sz == 0 else (r1 - r0 + 1)
+            self.send_response(status)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {r0}-{r1}/{sz}")
+            self.end_headers()
+            if send_body and length > 0:
+                with cand.open("rb") as fh:
+                    pos, rem = r0, length
+                    while rem > 0:
+                        step = min(rem, 4 * 1024 * 1024)
+                        self.wfile.write(pread_exact(fh.fileno(), pos, step, cand.name))
+                        pos += step
+                        rem -= step
+        def do_HEAD(self) -> None:
+            self._serve(False)
+        def do_GET(self) -> None:
+            self._serve(True)
+
+    srv = http.server.ThreadingHTTPServer((host, int(port)), _Handler)
+    srv.daemon_threads = True
+    srv.allow_reuse_address = True
+    th = threading.Thread(target=srv.serve_forever, name="tpu-shard-lru-srv", daemon=True)
+    th.start()
+    atexit.register(srv.shutdown)
+    bh = "127.0.0.1" if host in ("0.0.0.0", "") else host
+    return srv, th, f"http://{bh}:{srv.server_address[1]}"
 
 
 def _rcache() -> Any:
@@ -161,24 +410,17 @@ class SafetensorsByteReader:
             raise ValueError(f"SafetensorsByteReader already closed: {self.path}")
         meta = self.meta(name)
         dtype = str(meta["dtype"])
-        np_dt = SAFETENSORS_NP_DTYPE.get(dtype)
+        np_dt = SAFETENSORS_NP_DTYPE[dtype] if dtype in SAFETENSORS_NP_DTYPE else None
         if np_dt is None:
             raise ValueError(f"{name}: unsupported safetensors dtype {dtype!r}")
         shape = tuple(int(d) for d in meta["shape"])
-        start = int(meta["data_offsets"][0])
-        end = int(meta["data_offsets"][1])
+        start, end = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
         numel = math.prod(shape)
         if end - start != numel * np_dt.itemsize:
-            raise ValueError(
-                f"{self.path}:{name} span {end - start}B != {shape} * {np_dt.itemsize}B"
-            )
+            raise ValueError(f"{self.path}:{name} span {end - start}B != {shape} * {np_dt.itemsize}B")
         if self.data_base + end > self.file_size:
-            raise ValueError(
-                f"{self.path}:{name} truncated shard ({self.data_base + end} > {self.file_size})"
-            )
-        arr = np.frombuffer(
-            self._mmap, dtype=np_dt, count=numel, offset=self.data_base + start
-        ).reshape(shape)
+            raise ValueError(f"{self.path}:{name} truncated shard ({self.data_base + end} > {self.file_size})")
+        arr = np.frombuffer(self._mmap, dtype=np_dt, count=numel, offset=self.data_base + start).reshape(shape)
         return arr.copy() if copy else arr
 
     get_bits = get_raw
@@ -312,7 +554,7 @@ def scan_indexed(
             header_bytes=hb,
             file_bytes=fb,
             weight_map=dict(wmap),
-            index_metadata=index.get("metadata") or {},
+            index_metadata=(index["metadata"] if "metadata" in index else None) or {},
         )
     headers: Dict[str, Dict[str, Dict[str, Any]]] = {}
     dbase: Dict[str, int] = {}
@@ -346,7 +588,7 @@ def scan_indexed(
         header_bytes=hb,
         file_bytes=fb,
         weight_map=dict(wmap),
-        index_metadata=index.get("metadata") or {},
+        index_metadata=(index["metadata"] if "metadata" in index else None) or {},
     )
 
 
@@ -426,7 +668,7 @@ def validate_tensor_ref(
 ) -> None:
     if allowed_dtypes is not None and ref.dtype not in allowed_dtypes:
         raise error(f"{ref.name!r} dtype {ref.dtype!r} not in {tuple(allowed_dtypes)}")
-    np_dt = SAFETENSORS_NP_DTYPE.get(ref.dtype)
+    np_dt = SAFETENSORS_NP_DTYPE[ref.dtype] if ref.dtype in SAFETENSORS_NP_DTYPE else None
     if np_dt is None:
         raise error(f"{ref.name!r} unsupported safetensors dtype {ref.dtype!r}")
     numel = math.prod(ref.shape) if ref.shape else 1
@@ -492,7 +734,7 @@ def decode_raw_tensor(
         from rtp_llm.tpu.worker.runtime import bf16_wire
 
         return bf16_wire.bf16_u16_to_f32(np.frombuffer(raw, dtype="<u2")).reshape(ref.shape)
-    np_dt = SAFETENSORS_NP_DTYPE.get(ref.dtype)
+    np_dt = SAFETENSORS_NP_DTYPE[ref.dtype] if ref.dtype in SAFETENSORS_NP_DTYPE else None
     if np_dt is None:
         raise error(f"{ref.name!r} unsupported safetensors dtype {ref.dtype!r}")
     return np.frombuffer(raw, dtype=np_dt).reshape(ref.shape)
@@ -514,44 +756,163 @@ def read_tensor(
     )
 
 
-def read_tensors_batch(
-    model_dir: str,
-    refs: Sequence[TensorRef],
+def plan_coalesced_spans(
+    spans: Sequence[Tuple[int, int]],
     *,
-    max_workers: int = 16,
-    native_bf16: bool = False,
-    bf16_as_u16: bool = False,
-    allow_lru: bool = False,
-    error: ErrorFactory = CheckpointError,
+    max_gap: int = _LOCAL_COALESCE_GAP,
+    max_coalesce: int = _LOCAL_COALESCE_MAX,
+    split_thresh: int = _LOCAL_SPLIT_THRESH,
+    parallel_min: int = _LOCAL_PARALLEL_SHARD_MIN,
+) -> Tuple[List[Tuple[int, int, int, int]], List[Tuple[int, int, Tuple[Tuple[int, int, int], ...]]]]:
+    big_specs: List[Tuple[int, int, int, int]] = []
+    grps: List[Tuple[int, int, List[Tuple[int, int, int]]]] = []
+    for i, (a, n) in enumerate(spans):
+        ia, in_ = int(a), int(n)
+        if in_ > max_coalesce:
+            csz = min(max_coalesce, split_thresh) if in_ > parallel_min else max_coalesce
+            big_specs.append((i, ia, in_, csz))
+    for a, n, i in sorted((int(a), int(n), i) for i, (a, n) in enumerate(spans) if 0 < int(n) <= max_coalesce):
+        if grps and a - grps[-1][1] <= max_gap and max(grps[-1][1], a + n) - grps[-1][0] <= max_coalesce:
+            grps[-1] = (grps[-1][0], max(grps[-1][1], a + n), grps[-1][2] + [(a, n, i)])
+        else:
+            grps.append((a, a + n, [(a, n, i)]))
+    return big_specs, [(g0, g1, tuple(its)) for g0, g1, its in grps]
+
+
+def _plan_local_tasks(
+    sh: str, path: str, sig: Tuple[int, int, int, int], spans: Sequence[Tuple[int, int]],
+    *, max_gap: int, max_coalesce: int, copy_b: bool,
+) -> Tuple[List[_LocalSpanTask], List[Tuple[str, int, _LocalBigState]]]:
+    tasks: List[_LocalSpanTask] = []
+    big_states: List[Tuple[str, int, _LocalBigState]] = []
+    big_specs, grp_specs = plan_coalesced_spans(spans, max_gap=max_gap, max_coalesce=max_coalesce)
+    for i, ia, in_, chunk_sz in big_specs:
+        buf = bytearray(in_)
+        st = _LocalBigState(buf=buf, mv=memoryview(buf), total_n=in_, copy_b=copy_b)
+        big_states.append((sh, i, st))
+        for off in range(0, in_, chunk_sz):
+            cn = min(chunk_sz, in_ - off)
+            tasks.append(_LocalSpanTask(
+                kind="big", sh=sh, path=path, sig=sig, g0=ia + off, g1=ia + off + cn,
+                copy_b=False, idx=i, off=off, big_state=st,
+            ))
+    for g0, g1, its in grp_specs:
+        tasks.append(_LocalSpanTask(kind="grp", sh=sh, path=path, sig=sig, g0=g0, g1=g1, copy_b=copy_b, items=its))
+    return tasks, big_states
+
+
+def read_local_spans_batch(
+    shard_paths: Mapping[str, str], shard_spans: Mapping[str, Sequence[Tuple[int, int]]],
+    *, max_gap: int = _LOCAL_COALESCE_GAP, max_coalesce: int = _LOCAL_COALESCE_MAX,
+    copy_bytes: bool = True, max_workers: int = _DEFAULT_LOCAL_IO_WORKERS, error: ErrorFactory = CheckpointError,
+) -> Dict[str, List[Any]]:
+    out_by_sh: Dict[str, List[Any]] = {}
+    tasks: List[_LocalSpanTask] = []
+    big_states: List[Tuple[str, int, _LocalBigState]] = []
+    eff_coalesce, eff_gap = max(1, int(max_coalesce)), max(0, int(max_gap))
+    for sh, spans in shard_spans.items():
+        if not any(int(n) > 0 for _, n in spans):
+            out_by_sh[sh] = [b""] * len(spans)
+            continue
+        path = shard_paths[sh]
+        st = os.stat(path)
+        sig = (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+        out_by_sh[sh] = [b""] * len(spans)
+        sh_tasks, sh_big = _plan_local_tasks(sh, path, sig, spans, max_gap=eff_gap, max_coalesce=eff_coalesce, copy_b=copy_bytes)
+        tasks.extend(sh_tasks)
+        big_states.extend(sh_big)
+
+    def _exec_task(task: _LocalSpanTask) -> None:
+        fd, ent = _acquire_fd(task.path, task.sig)
+        try:
+            raw = pread_exact(fd, task.g0, task.g1 - task.g0, task.path)
+        except OSError as exc:
+            raise error(str(exc)) from exc
+        finally:
+            _release_fd(fd, ent)
+        if task.kind == "grp":
+            if task.copy_b:
+                for a, n, idx in task.items:
+                    out_by_sh[task.sh][idx] = raw[a - task.g0 : a - task.g0 + n]
+            else:
+                mv = memoryview(raw)
+                for a, n, idx in task.items:
+                    out_by_sh[task.sh][idx] = mv[a - task.g0 : a - task.g0 + n]
+            return
+        bst = task.big_state
+        assert bst is not None
+        bst.mv[task.off : task.off + (task.g1 - task.g0)] = raw
+
+    try:
+        if len(tasks) == 1:
+            _exec_task(tasks[0])
+        elif tasks:
+            futs = [_get_local_io_pool(max_workers).submit(_exec_task, t) for t in tasks]
+            try:
+                for fut in futs:
+                    fut.result()
+            except BaseException:
+                for fut in futs:
+                    fut.cancel()
+                concurrent.futures.wait(futs)
+                raise
+    finally:
+        for _, _, bst in big_states:
+            with contextlib.suppress(BufferError):
+                bst.mv.release()
+    for sh, idx, bst in big_states:
+        out_by_sh[sh][idx] = bytes(bst.buf) if bst.copy_b else bst.buf
+    return out_by_sh
+
+
+def read_tensors_batch(
+    model_dir: str, refs: Sequence[TensorRef], *, max_workers: int = _DEFAULT_LOCAL_IO_WORKERS,
+    native_bf16: bool = False, bf16_as_u16: bool = False, allow_lru: bool = False,
+    copy_bytes: bool = False, error: ErrorFactory = CheckpointError,
 ) -> Dict[str, Any]:
-    del max_workers
     ref_list = list(refs)
     if not ref_list:
         return {}
-    rc = _rcache()
-    bf16_dt = None if bf16_as_u16 else _ml_bf16(native_bf16)
+    rc, bf16_dt = _rcache(), (None if bf16_as_u16 else _ml_bf16(native_bf16))
     has_remote = bool(rc.find_manifest_source(model_dir))
     out: Dict[str, Any] = {}
-    by_sh: Dict[str, List[TensorRef]] = {}
+    local_flag: Dict[str, bool] = {}
+    local_paths: Dict[str, str] = {}
+    local_by_sh: Dict[str, List[TensorRef]] = {}
+    remote_by_sh: Dict[str, List[TensorRef]] = {}
     for ref in ref_list:
         validate_tensor_ref(ref, error=error)
-        if not has_remote or os.path.isfile(os.path.join(model_dir, ref.shard)):
-            raw = read_tensor_bytes(model_dir, ref, allow_lru=allow_lru, error=error)
-            out[ref.name] = decode_raw_tensor(
-                ref, raw, bf16_as_u16=bf16_as_u16, bf16_dtype=bf16_dt, error=error
-            )
-        else:
-            by_sh.setdefault(ref.shard, []).append(ref)
-    if by_sh:
-        spans = {
-            s: [(r.abs_start, r.num_bytes) for r in items] for s, items in by_sh.items()
-        }
-        raw_by = rc.read_remote_batch(model_dir, spans, allow_lru=allow_lru, error=error)
-        for s in list(by_sh):
-            for ref, raw in zip(by_sh[s], raw_by.pop(s)):
-                out[ref.name] = decode_raw_tensor(
-                    ref, raw, bf16_as_u16=bf16_as_u16, bf16_dtype=bf16_dt, error=error
-                )
+        is_loc = local_flag[ref.shard] if ref.shard in local_flag else None
+        if is_loc is None:
+            sp = os.path.join(model_dir, ref.shard)
+            is_loc = (not has_remote) or os.path.isfile(sp)
+            local_flag[ref.shard] = is_loc
+            if is_loc:
+                local_paths[ref.shard] = sp
+        (local_by_sh if is_loc else remote_by_sh).setdefault(ref.shard, []).append(ref)
+    if sum(len(v) for v in local_by_sh.values()) == 1:
+        only_ref = next(iter(local_by_sh.values()))[0]
+        if only_ref.num_bytes <= _LOCAL_COALESCE_MAX:
+            raw = read_tensor_bytes(model_dir, only_ref, allow_lru=allow_lru, error=error)
+            out[only_ref.name] = decode_raw_tensor(only_ref, raw, bf16_as_u16=bf16_as_u16, bf16_dtype=bf16_dt, error=error)
+            local_by_sh = {}
+    if local_by_sh:
+        loc_spans = {s: [(r.abs_start, r.num_bytes) for r in items] for s, items in local_by_sh.items()}
+        raw_loc = read_local_spans_batch(
+            local_paths, loc_spans, copy_bytes=copy_bytes, max_workers=max(1, int(max_workers)), error=error
+        )
+        for s, items in local_by_sh.items():
+            for ref, raw in zip(items, raw_loc[s]):
+                out[ref.name] = decode_raw_tensor(ref, raw, bf16_as_u16=bf16_as_u16, bf16_dtype=bf16_dt, error=error)
+    if remote_by_sh:
+        spans = {s: [(r.abs_start, r.num_bytes) for r in items] for s, items in remote_by_sh.items()}
+        raw_by = rc.read_remote_batch(
+            model_dir, spans, allow_lru=allow_lru, copy_bytes=copy_bytes,
+            max_workers=max(rc._DEFAULT_IO_WORKERS, int(max_workers)), error=error,
+        )
+        for s in list(remote_by_sh):
+            for ref, raw in zip(remote_by_sh[s], raw_by.pop(s)):
+                out[ref.name] = decode_raw_tensor(ref, raw, bf16_as_u16=bf16_as_u16, bf16_dtype=bf16_dt, error=error)
     return out
 
 
@@ -563,7 +924,7 @@ def probe_tpu_compiler_options(
     *,
     verify_combined: bool = False,
 ) -> Dict[str, str]:
-    cached = _TPU_OPTS_CACHE.get(cache_key)
+    cached = _TPU_OPTS_CACHE[cache_key] if cache_key in _TPU_OPTS_CACHE else None
     if cached is not None:
         return dict(cached)
     accepted: Dict[str, str] = {}

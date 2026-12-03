@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import lru_cache
-from typing import Any, Callable, Deque, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 from rtp_llm.tpu import protocol
 from rtp_llm.tpu.protocol import (
@@ -28,10 +28,10 @@ __all__ = [
     "ASYNC_SUBST_CONFIG_KEY", "ASYNC_SUBST_ENV_KEY", "AsyncSpecPipeline", "AsyncTokenSubstitutor",
     "ChainError", "ChainExecutionError", "ChainPoisonedError", "ChainRecoveryRequiredError",
     "ChainStateError", "ChainTimeoutError", "DeviceFuture", "DeviceSpecEntry", "DeviceSpecStateCache",
-    "FetchOrderError", "FutureMapLayout", "InFlightLimitError", "META_TOTAL_TOKENS", "PendingState",
-    "PostEnqueueError", "PreEnqueueError", "SpecDispatchResult", "SpecRoundFuture", "_FifoAsyncQueueBase",
-    "_is_jax_obj", "async_token_subst_enabled", "resolve_future_token_ids", "update_future_token_ids_map",
-    "update_future_token_map_rows", "validate_mtp_commit_and_propose_inputs",
+    "FetchOrderError", "ForwardMeta", "FutureMapLayout", "InFlightLimitError", "META_TOTAL_TOKENS", "PendingState",
+    "PostEnqueueError", "PreEnqueueError", "SpecDispatchResult", "SpecRoundFuture", "SpecStepMeta",
+    "_FifoAsyncQueueBase", "_is_jax_obj", "async_token_subst_enabled", "prewarm_future_map_helpers",
+    "resolve_future_token_ids", "update_future_token_ids_map", "update_future_token_map_rows", "validate_mtp_commit_and_propose_inputs",
     "validate_mtp_commit_and_propose_result", "validate_mtp_commit_inputs", "validate_mtp_commit_result",
     "validate_mtp_propose_inputs", "validate_mtp_propose_result",
 ]
@@ -83,9 +83,10 @@ def _is_jax_obj(val: Any) -> bool:
 
 def _extract_device_refs(hidden_obj: Any, aux_obj: Any = None) -> Tuple[Any, Any]:
     """Extract raw device arrays from futures without triggering any host sync."""
-    if DeviceFuture in type(hidden_obj).__mro__:
+    mro = type(hidden_obj).__mro__
+    if DeviceFuture in mro:
         kind = hidden_obj._future_kind
-        if kind == "multi":
+        if kind in ("multi", "sampled") or "MultiTensorFuture" in {c.__name__ for c in mro}:
             return hidden_obj.hidden_device, (hidden_obj.aux_device if aux_obj is None else aux_obj)
         if kind == "jax":
             return hidden_obj.array, aux_obj
@@ -107,6 +108,32 @@ def _concat_device_aux(aux_obj: Any, axis: int = -1) -> Any:
     return np.concatenate([np.asarray(it) for it in items], axis=axis)
 
 
+@dataclass(frozen=True)
+class ForwardMeta:
+    """Host-only typed step metadata for AsyncForwardChain and RunnerBase."""
+
+    total_tokens: int
+    bucket_rows: int
+    hidden_size: int
+    dtype: str = "bfloat16"
+    mode: Optional[str] = None
+    num_seqs: Optional[int] = None
+    bucket: Optional[str] = None
+    device_hidden_handle: Optional[int] = None
+    skip_wire_hidden: bool = False
+    aux_fut_tok: Optional[int] = None
+    prefix_hit_tokens: Optional[Tuple[int, ...]] = None
+    stage_carry_dev: Any = None
+
+
+@dataclass(frozen=True)
+class SpecStepMeta:
+    """Host-only typed metadata for speculative round dispatch results."""
+
+    first_dev: Any = None
+    total_tokens: Optional[int] = None
+
+
 @dataclass
 class DeviceSpecEntry:
     """Device-resident hidden/aux/token entry cached without host materialization."""
@@ -114,7 +141,7 @@ class DeviceSpecEntry:
     hidden: Any = None
     aux: Any = None
     tokens: Any = None
-    meta: Dict[str, Any] = field(default_factory=dict)
+    meta: Optional[Union[ForwardMeta, SpecStepMeta]] = None
     created_ts: float = field(default_factory=time.monotonic)
 
 
@@ -146,10 +173,10 @@ class DeviceSpecStateCache:
 
     def put(
         self, handle: int, *, hidden: Any = None, aux: Any = None, tokens: Any = None,
-        slots: Optional[Sequence[int]] = None, meta: Optional[Mapping[str, Any]] = None,
+        slots: Optional[Sequence[int]] = None, meta: Optional[Union[ForwardMeta, SpecStepMeta]] = None,
     ) -> int:
         dev_h, dev_a = _extract_device_refs(hidden, aux)
-        entry = DeviceSpecEntry(int(handle), dev_h, dev_a, tokens, dict(meta or {}))
+        entry = DeviceSpecEntry(int(handle), dev_h, dev_a, tokens, meta)
         with self._lock:
             self._entries.pop(entry.handle, None)
             while len(self._entries) >= self._max_entries:
@@ -167,7 +194,7 @@ class DeviceSpecStateCache:
 
     def get(self, handle: int) -> Optional[DeviceSpecEntry]:
         with self._lock:
-            if (entry := self._entries.get(int(handle))) is None:
+            if (entry := (self._entries[int(handle)] if int(handle) in self._entries else None)) is None:
                 self._misses += 1
                 return None
             self._hits += 1
@@ -176,7 +203,7 @@ class DeviceSpecStateCache:
 
     def get_by_slot(self, slot: int) -> Optional[DeviceSpecEntry]:
         with self._lock:
-            if (entry := self._by_slot.get(int(slot))) is None:
+            if (entry := (self._by_slot[int(slot)] if int(slot) in self._by_slot else None)) is None:
                 self._misses += 1
                 return None
             self._hits += 1
@@ -197,19 +224,20 @@ class DeviceSpecStateCache:
                 return tensor[jnp.asarray(row_idx, dtype=jnp.int32)]
             import numpy as np
             return np.asarray(tensor)[np.asarray(row_idx, dtype=np.int64)]
-        if (tot := entry.meta.get(META_TOTAL_TOKENS)) is not None and len(tensor.shape) >= 2 and int(tot) < int(tensor.shape[0]):
+        tot = entry.meta.total_tokens if entry.meta is not None else None
+        if tot is not None and len(tensor.shape) >= 2 and int(tot) < int(tensor.shape[0]):
             return tensor[: int(tot)]
         return tensor
 
     def resolve_spec_inputs(self, inputs: Mapping[str, Any]) -> Dict[str, Any]:
         """Resolve paired_hiddens_handle / seed_hiddens_handle into device tensors with zero D2H."""
-        out, prefer_aux = dict(inputs), bool(inputs.get(MTP_INPUT_USE_AUX_HIDDEN, True))
-        if (p_hdl := out.get(MTP_INPUT_PAIRED_HIDDENS_HANDLE)) is not None and out.get(MTP_INPUT_PAIRED_HIDDENS) is None:
+        out, prefer_aux = dict(inputs), bool(inputs[MTP_INPUT_USE_AUX_HIDDEN] if MTP_INPUT_USE_AUX_HIDDEN in inputs else True)
+        if (p_hdl := (out[MTP_INPUT_PAIRED_HIDDENS_HANDLE] if MTP_INPUT_PAIRED_HIDDENS_HANDLE in out else None)) is not None and (MTP_INPUT_PAIRED_HIDDENS not in out or out[MTP_INPUT_PAIRED_HIDDENS] is None):
             dev_t = self.get_device_tensor(int(p_hdl), prefer_aux=prefer_aux, rows=None)
             from rtp_llm.tpu.worker.modules.speculative.mtp import DevicePairedHiddens
-            out[MTP_INPUT_PAIRED_HIDDENS] = DevicePairedHiddens(dev_t, rows=out.get(MTP_INPUT_PAIRED_HIDDEN_ROWS))
-        if (s_hdl := out.get(MTP_INPUT_SEED_HIDDENS_HANDLE)) is not None and out.get(MTP_INPUT_SEED_HIDDENS) is None:
-            out[MTP_INPUT_SEED_HIDDENS] = self.get_device_tensor(int(s_hdl), prefer_aux=prefer_aux, rows=out.get(MTP_INPUT_PAIRED_HIDDEN_ROWS))
+            out[MTP_INPUT_PAIRED_HIDDENS] = DevicePairedHiddens(dev_t, rows=(out[MTP_INPUT_PAIRED_HIDDEN_ROWS] if MTP_INPUT_PAIRED_HIDDEN_ROWS in out else None))
+        if (s_hdl := (out[MTP_INPUT_SEED_HIDDENS_HANDLE] if MTP_INPUT_SEED_HIDDENS_HANDLE in out else None)) is not None and (MTP_INPUT_SEED_HIDDENS not in out or out[MTP_INPUT_SEED_HIDDENS] is None):
+            out[MTP_INPUT_SEED_HIDDENS] = self.get_device_tensor(int(s_hdl), prefer_aux=prefer_aux, rows=(out[MTP_INPUT_PAIRED_HIDDEN_ROWS] if MTP_INPUT_PAIRED_HIDDEN_ROWS in out else None))
         return out
 
     def evict(self, handle: int) -> bool:
@@ -298,7 +326,7 @@ class _FifoAsyncQueueBase:
         return handle
 
     def _require_oldest_locked(self, handle: int) -> Any:
-        if (pending := self._pending.get(handle)) is None:
+        if (pending := (self._pending[handle] if handle in self._pending else None)) is None:
             raise ChainStateError(f"[{self._name}] unknown or consumed handle {handle} (pending={list(self._pending)})")
         if handle != (oldest := next(iter(self._pending))):
             raise FetchOrderError(f"[{self._name}] out-of-order fetch: handle {handle} precedes oldest {oldest}")
@@ -394,6 +422,7 @@ class SpecRoundFuture:
         hidden_lens: Sequence[int] = (), hiddens: Any = None, last_hidden: Any = None, step_hiddens: Any = None,
         skip_wire_hiddens: bool = True, materialize_fn: Optional[Callable[[], Dict[str, Any]]] = None,
         ready_probe_fn: Optional[Callable[[], bool]] = None, device_hidden_handle: Optional[int] = None,
+        batch: Optional[int] = None,
     ) -> None:
         self._draft_ids_device, self._draft_tokens = draft_ids_device, draft_tokens
         self._first_proposal = list(first_proposal) if first_proposal is not None else None
@@ -402,6 +431,7 @@ class SpecRoundFuture:
         self._skip_wire_hiddens = bool(skip_wire_hiddens)
         self._materialize_fn, self._ready_probe_fn = materialize_fn, ready_probe_fn
         self._device_hidden_handle, self._did_host_sync = device_hidden_handle, False
+        self._batch = None if batch is None else int(batch)
 
     @property
     def did_host_sync(self) -> bool: return self._did_host_sync
@@ -435,9 +465,14 @@ class SpecRoundFuture:
                 rows = self._draft_ids_device.tolist()
             else:
                 rows = list(self._draft_ids_device)
+            if self._batch is not None:
+                rows = rows[: self._batch]
             draft_tokens = [[int(t) for t in r] for r in rows]
         else:
-            draft_tokens = [[int(t) for t in r] for r in (self._draft_tokens or [])]
+            raw_dt = self._draft_tokens or []
+            if self._batch is not None:
+                raw_dt = raw_dt[: self._batch]
+            draft_tokens = [[int(t) for t in r] for r in raw_dt]
         first = [r[0] for r in draft_tokens] if (self._first_proposal is None and draft_tokens) else [int(v) for v in (self._first_proposal or [])]
         out: Dict[str, Any] = {
             "draft_tokens": draft_tokens, "first_proposal": first, "kv_lens_after": list(self._kv_lens_after),
@@ -461,7 +496,7 @@ class SpecDispatchResult:
     num_tokens: int
     device_hidden: Any = None
     device_tokens: Any = None
-    meta: Dict[str, Any] = field(default_factory=dict)
+    meta: Optional[SpecStepMeta] = None
 
 
 @dataclass
@@ -522,7 +557,7 @@ class AsyncSpecPipeline(_FifoAsyncQueueBase):
             self._reserved -= 1
             handle = next(self._handle_seq)
             dev_hdl = (
-                self._spec_cache.put(handle, hidden=res.device_hidden, tokens=res.device_tokens, slots=inputs.get(MTP_INPUT_REQUEST_SLOTS), meta=res.meta)
+                self._spec_cache.put(handle, hidden=res.device_hidden, tokens=res.device_tokens, slots=(inputs[MTP_INPUT_REQUEST_SLOTS] if MTP_INPUT_REQUEST_SLOTS in inputs else None), meta=res.meta)
                 if (res.device_hidden is not None or res.device_tokens is not None)
                 else None
             )
@@ -531,7 +566,7 @@ class AsyncSpecPipeline(_FifoAsyncQueueBase):
 
     def describe(self, handle: int) -> Dict[str, Any]:
         with self._lock:
-            if (p := self._pending.get(int(handle))) is None:
+            if (p := (self._pending[int(handle)] if int(handle) in self._pending else None)) is None:
                 raise ChainStateError(f"[{self._name}] unknown or consumed spec handle {handle}")
             ack: Dict[str, Any] = {
                 "handle": p.handle, "in_flight": len(self._pending),
@@ -617,7 +652,8 @@ def _make_update_future_map_jit(donate_map: bool = False) -> Any:
     def _upd(fmap: Any, slots: Any, toks: Any, mask: Any) -> Any:
         ms, s = int(fmap.shape[0]), slots.astype(jnp.int32)
         act = jnp.ones_like(s, dtype=jnp.bool_) if mask is None else mask.astype(jnp.bool_)
-        return fmap.astype(jnp.int32).at[jnp.where(act & (s >= 0) & ((s + 1) < ms), s + 1, jnp.int32(ms))].set(toks.astype(jnp.int32), mode="drop")
+        fm = fmap if fmap.dtype == jnp.int32 else fmap.astype(jnp.int32)
+        return fm.at[jnp.where(act & (s >= 0) & ((s + 1) < ms), s + 1, jnp.int32(ms))].set(toks.astype(jnp.int32), mode="drop")
 
     return jax.jit(_upd, donate_argnums=(0,) if donate_map else ())
 
@@ -648,7 +684,8 @@ def _make_update_future_map_rows_jit(donate_map: bool = False) -> Any:
         ms, w, s = int(fmap.shape[0]), int(rows.shape[1]), slots.astype(jnp.int32).reshape(-1)
         act = jnp.ones_like(s, dtype=jnp.bool_) if mask is None else mask.astype(jnp.bool_).reshape(-1)
         tgt = 1 + s[:, None] * w + jnp.arange(w, dtype=jnp.int32)[None, :]
-        return fmap.astype(jnp.int32).at[jnp.where(act[:, None] & (s[:, None] >= 0) & (tgt < ms), tgt, jnp.int32(ms))].set(rows.astype(jnp.int32), mode="drop")
+        fm = fmap if fmap.dtype == jnp.int32 else fmap.astype(jnp.int32)
+        return fm.at[jnp.where(act[:, None] & (s[:, None] >= 0) & (tgt < ms), tgt, jnp.int32(ms))].set(rows.astype(jnp.int32), mode="drop")
 
     return jax.jit(_upd, donate_argnums=(0,) if donate_map else ())
 
@@ -659,6 +696,79 @@ def update_future_token_map_rows(fmap: Any, slots: Any, rows: Any, valid_mask: A
     r_a = rows if _is_jax_obj(rows) else jnp.asarray(rows, jnp.int32)
     m_a = None if valid_mask is None else (valid_mask if _is_jax_obj(valid_mask) else jnp.asarray(valid_mask, jnp.bool_))
     return _make_update_future_map_rows_jit(bool(donate_map))(fmap, s_a, r_a, m_a)
+
+
+def prewarm_future_map_helpers(
+    buckets: Sequence[int],
+    *,
+    future_map: Any = None,
+    map_size: int = 65,
+    row_width: int = 1,
+    sharding_or_device: Any = None,
+    donate_map: bool = False,
+    resolve_buckets: Optional[Sequence[int]] = None,
+    warm_1d: bool = True,
+) -> Tuple[int, ...]:
+    """Pre-warm ``_make_update_future_map_jit`` / rows / ``resolve_future_token_ids`` across buckets."""
+    eff_b = tuple(sorted({int(b) for b in buckets if int(b) > 0}))
+    if not eff_b:
+        return ()
+    import numpy as np
+    from . import spmd_mesh
+
+    jax, jnp = _require_jax()
+    fmap_d = future_map
+    if fmap_d is None:
+        fmap_np = np.zeros((max(1, int(map_size)),), dtype=np.int32)
+        fmap_d = (
+            spmd_mesh.put_to_target(jax, fmap_np, sharding_or_device)
+            if sharding_or_device is not None
+            else jnp.asarray(fmap_np, jnp.int32)
+        )
+    ready: List[Any] = []
+    rw = max(1, int(row_width))
+    for b in eff_b:
+        slots_np = np.full((b,), -1, dtype=np.int32)
+        sl_d = (
+            spmd_mesh.put_to_target(jax, slots_np, sharding_or_device)
+            if sharding_or_device is not None
+            else jnp.asarray(slots_np, jnp.int32)
+        )
+        if warm_1d:
+            toks_np = np.zeros((b,), dtype=np.int32)
+            tk_d = (
+                spmd_mesh.put_to_target(jax, toks_np, sharding_or_device)
+                if sharding_or_device is not None
+                else jnp.asarray(toks_np, jnp.int32)
+            )
+            fmap_out = update_future_token_ids_map(fmap_d, sl_d, tk_d, donate_map=donate_map)
+            ready.append(fmap_out)
+            if donate_map:
+                fmap_d = fmap_out
+        if rw > 1:
+            rows_np = np.zeros((b, rw), dtype=np.int32)
+            rw_d = (
+                spmd_mesh.put_to_target(jax, rows_np, sharding_or_device)
+                if sharding_or_device is not None
+                else jnp.asarray(rows_np, jnp.int32)
+            )
+            fmap_row_out = update_future_token_map_rows(fmap_d, sl_d, rw_d, donate_map=donate_map)
+            ready.append(fmap_row_out)
+            if donate_map:
+                fmap_d = fmap_row_out
+    if warm_1d:
+        res_b = tuple(sorted({int(b) for b in resolve_buckets if int(b) > 0})) if resolve_buckets is not None else eff_b
+        for rb in res_b:
+            ids_np = np.zeros((rb,), dtype=np.int32)
+            id_d = (
+                spmd_mesh.put_to_target(jax, ids_np, sharding_or_device)
+                if sharding_or_device is not None
+                else jnp.asarray(ids_np, jnp.int32)
+            )
+            ready.append(resolve_future_token_ids(id_d, fmap_d))
+    if ready:
+        jax.block_until_ready(ready)
+    return eff_b
 
 
 class AsyncTokenSubstitutor(NamedTuple):
@@ -700,7 +810,7 @@ def _mtp_tensor(value: Any, name: str) -> protocol.TensorPayload:
 
 
 def _mtp_block_tables(inputs: Dict[str, Any], batch: int) -> None:
-    tables = inputs.get(protocol.MTP_INPUT_DRAFT_BLOCK_TABLES)
+    tables = inputs[protocol.MTP_INPUT_DRAFT_BLOCK_TABLES] if protocol.MTP_INPUT_DRAFT_BLOCK_TABLES in inputs else None
     if type(tables) is not list or len(tables) != batch:
         got = f"len {len(tables)}" if type(tables) is list else type(tables).__name__
         raise protocol.WorkerRequestError(f"mtp draft_block_tables must be list[list[int]] x {batch}, got {got}")
@@ -709,51 +819,51 @@ def _mtp_block_tables(inputs: Dict[str, Any], batch: int) -> None:
 
 
 def validate_mtp_propose_inputs(inputs: Dict[str, Any]) -> None:
-    batch = len(_mtp_int_list(inputs.get(protocol.MTP_INPUT_SEED_TOKENS), "seed_tokens"))
-    num_tokens = inputs.get(protocol.MTP_INPUT_NUM_TOKENS)
+    batch = len(_mtp_int_list(inputs[protocol.MTP_INPUT_SEED_TOKENS] if protocol.MTP_INPUT_SEED_TOKENS in inputs else None, "seed_tokens"))
+    num_tokens = inputs[protocol.MTP_INPUT_NUM_TOKENS] if protocol.MTP_INPUT_NUM_TOKENS in inputs else None
     if type(num_tokens) is not int or num_tokens < 1:
         raise protocol.WorkerRequestError(f"mtp_propose num_tokens must be int >= 1, got {num_tokens!r}")
-    if len(_mtp_int_list(inputs.get(protocol.MTP_INPUT_DRAFT_KV_LENS), "draft_kv_lens")) != batch:
+    if len(_mtp_int_list(inputs[protocol.MTP_INPUT_DRAFT_KV_LENS] if protocol.MTP_INPUT_DRAFT_KV_LENS in inputs else None, "draft_kv_lens")) != batch:
         raise protocol.WorkerRequestError(f"mtp_propose draft_kv_lens row count != {batch}")
     _mtp_block_tables(inputs, batch)
-    if (sh_hdl := inputs.get(protocol.MTP_INPUT_SEED_HIDDENS_HANDLE)) is not None:
+    if (sh_hdl := (inputs[protocol.MTP_INPUT_SEED_HIDDENS_HANDLE] if protocol.MTP_INPUT_SEED_HIDDENS_HANDLE in inputs else None)) is not None:
         if type(sh_hdl) is not int or sh_hdl < 1:
             raise protocol.WorkerRequestError(f"mtp_propose seed_hiddens_handle must be int >= 1, got {sh_hdl!r}")
         return
-    sh = _mtp_tensor(inputs.get(protocol.MTP_INPUT_SEED_HIDDENS), "seed_hiddens").shape
+    sh = _mtp_tensor(inputs[protocol.MTP_INPUT_SEED_HIDDENS] if protocol.MTP_INPUT_SEED_HIDDENS in inputs else None, "seed_hiddens").shape
     if len(sh) != 2 or sh[0] != batch:
         raise protocol.WorkerRequestError(f"mtp_propose seed_hiddens must be [{batch}, H], got {sh}")
 
 
 def validate_mtp_commit_inputs(inputs: Dict[str, Any]) -> None:
-    accepted = inputs.get(protocol.MTP_INPUT_ACCEPTED_TOKENS)
+    accepted = inputs[protocol.MTP_INPUT_ACCEPTED_TOKENS] if protocol.MTP_INPUT_ACCEPTED_TOKENS in inputs else None
     if type(accepted) is not list or not accepted:
         raise protocol.WorkerRequestError(f"mtp_commit accepted_tokens must be non-empty ragged list, got {accepted!r}")
     batch = len(accepted)
     for i, tokens in enumerate(accepted):
         _mtp_int_list(tokens, f"accepted_tokens[{i}]")
-    lens = _mtp_int_list(inputs.get(protocol.MTP_INPUT_PAIRED_HIDDEN_LENS), "paired_hidden_lens")
+    lens = _mtp_int_list(inputs[protocol.MTP_INPUT_PAIRED_HIDDEN_LENS] if protocol.MTP_INPUT_PAIRED_HIDDEN_LENS in inputs else None, "paired_hidden_lens")
     if len(lens) != batch or [int(x) for x in lens] != [len(t) for t in accepted]:
         raise protocol.WorkerRequestError(f"mtp_commit paired_hidden_lens {lens} != {[len(t) for t in accepted]}")
-    if (ph_hdl := inputs.get(protocol.MTP_INPUT_PAIRED_HIDDENS_HANDLE)) is not None:
+    if (ph_hdl := (inputs[protocol.MTP_INPUT_PAIRED_HIDDENS_HANDLE] if protocol.MTP_INPUT_PAIRED_HIDDENS_HANDLE in inputs else None)) is not None:
         if type(ph_hdl) is not int or ph_hdl < 1:
             raise protocol.WorkerRequestError(f"mtp_commit paired_hiddens_handle must be int >= 1, got {ph_hdl!r}")
-        if (rows := inputs.get(protocol.MTP_INPUT_PAIRED_HIDDEN_ROWS)) is not None:
+        if (rows := (inputs[protocol.MTP_INPUT_PAIRED_HIDDEN_ROWS] if protocol.MTP_INPUT_PAIRED_HIDDEN_ROWS in inputs else None)) is not None:
             rlist = _mtp_int_list(rows, "paired_hidden_rows")
             if len(rlist) != sum(lens) or any(r < 0 for r in rlist):
                 raise protocol.WorkerRequestError(f"mtp_commit paired_hidden_rows must have {sum(lens)} non-negative ints")
     else:
-        ps = _mtp_tensor(inputs.get(protocol.MTP_INPUT_PAIRED_HIDDENS), "paired_hiddens").shape
+        ps = _mtp_tensor(inputs[protocol.MTP_INPUT_PAIRED_HIDDENS] if protocol.MTP_INPUT_PAIRED_HIDDENS in inputs else None, "paired_hiddens").shape
         if len(ps) != 2 or ps[0] != sum(lens):
             raise protocol.WorkerRequestError(f"mtp_commit paired_hiddens must be [{sum(lens)}, H], got {ps}")
     _mtp_block_tables(inputs, batch)
-    if len(_mtp_int_list(inputs.get(protocol.MTP_INPUT_DRAFT_KV_LENS), "draft_kv_lens")) != batch:
+    if len(_mtp_int_list(inputs[protocol.MTP_INPUT_DRAFT_KV_LENS] if protocol.MTP_INPUT_DRAFT_KV_LENS in inputs else None, "draft_kv_lens")) != batch:
         raise protocol.WorkerRequestError(f"mtp_commit draft_kv_lens row count != {batch}")
 
 
 def validate_mtp_commit_and_propose_inputs(inputs: Dict[str, Any]) -> Tuple[int, int]:
     validate_mtp_commit_inputs(inputs)
-    num_tokens = inputs.get(protocol.MTP_INPUT_NUM_TOKENS)
+    num_tokens = inputs[protocol.MTP_INPUT_NUM_TOKENS] if protocol.MTP_INPUT_NUM_TOKENS in inputs else None
     if type(num_tokens) is not int or num_tokens < 1:
         raise protocol.WorkerRequestError(f"mtp_commit_and_propose num_tokens must be int >= 1, got {num_tokens!r}")
     return len(inputs[protocol.MTP_INPUT_ACCEPTED_TOKENS]), int(num_tokens)
@@ -762,15 +872,15 @@ def validate_mtp_commit_and_propose_inputs(inputs: Dict[str, Any]) -> Tuple[int,
 def validate_mtp_propose_result(result: Any, batch: int, num_tokens: int) -> None:
     if type(result) is not dict:
         raise TypeError(f"runner.mtp_propose must return a dict, got {type(result).__name__}")
-    dt = result.get("draft_tokens")
+    dt = result["draft_tokens"] if "draft_tokens" in result else None
     if type(dt) is not list or len(dt) != batch or not all(type(r) is list and len(r) == num_tokens and all(type(t) is int for t in r) for r in dt):
         raise TypeError(f"runner.mtp_propose draft_tokens must be [{batch}, {num_tokens}] ints, got {dt!r}")
-    if not bool(result.get("wire_hiddens_skipped", False)):
-        h = protocol.TensorPayload.from_wire(result.get("draft_hiddens"))
+    if not bool(result["wire_hiddens_skipped"] if "wire_hiddens_skipped" in result else False):
+        h = protocol.TensorPayload.from_wire(result["draft_hiddens"] if "draft_hiddens" in result else None)
         h.validate()
         if len(h.shape) != 3 or h.shape[0] != batch or h.shape[1] != num_tokens - 1:
             raise TypeError(f"runner.mtp_propose draft_hiddens must be [{batch}, {num_tokens - 1}, H], got {h.shape}")
-    kvl = result.get("kv_lens_after")
+    kvl = result["kv_lens_after"] if "kv_lens_after" in result else None
     if type(kvl) is not list or len(kvl) != batch or not all(type(v) is int for v in kvl):
         raise TypeError(f"runner.mtp_propose kv_lens_after must be list[int] x {batch}, got {kvl!r}")
 
@@ -778,20 +888,20 @@ def validate_mtp_propose_result(result: Any, batch: int, num_tokens: int) -> Non
 def validate_mtp_commit_result(result: Any, batch: int) -> None:
     if type(result) is not dict:
         raise TypeError(f"runner.mtp_commit must return a dict, got {type(result).__name__}")
-    hl = result.get("hidden_lens")
+    hl = result["hidden_lens"] if "hidden_lens" in result else None
     if type(hl) is not list or len(hl) != batch or not all(type(v) is int and v >= 1 for v in hl):
         raise TypeError(f"runner.mtp_commit hidden_lens must be list[int >= 1] x {batch}, got {hl!r}")
-    skipped = bool(result.get("wire_hiddens_skipped", False))
+    skipped = bool(result["wire_hiddens_skipped"] if "wire_hiddens_skipped" in result else False)
     if not skipped:
-        h = protocol.TensorPayload.from_wire(result.get("hiddens"))
+        h = protocol.TensorPayload.from_wire(result["hiddens"] if "hiddens" in result else None)
         h.validate()
         if len(h.shape) != 2 or h.shape[0] != sum(hl):
             raise TypeError(f"runner.mtp_commit hiddens must be [{sum(hl)}, H], got {h.shape}")
-    first = result.get("first_proposal")
+    first = result["first_proposal"] if "first_proposal" in result else None
     if type(first) is not list or len(first) != batch or not all(type(v) is int for v in first):
         raise TypeError(f"runner.mtp_commit first_proposal must be list[int] x {batch}, got {first!r}")
     if not skipped:
-        last = protocol.TensorPayload.from_wire(result.get("last_hidden"))
+        last = protocol.TensorPayload.from_wire(result["last_hidden"] if "last_hidden" in result else None)
         last.validate()
         if len(last.shape) != 2 or last.shape[0] != batch:
             raise TypeError(f"runner.mtp_commit last_hidden must be [{batch}, H], got {last.shape}")

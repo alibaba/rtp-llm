@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import logging
 from typing import Any, Dict, Optional, Set, Tuple
 
 from ..._spmd_parse import (
@@ -41,9 +42,9 @@ def _nn_int(v: Any, name: str, default: int = 0) -> int:
 
 
 def _ovr(mapping: Optional[Mapping[str, Any]], key: str, fallback: Any) -> Any:
-    if mapping is None or mapping.get(key) is None:
+    if mapping is None or key not in mapping or mapping[key] is None:
         return fallback
-    return mapping.get(key)
+    return mapping[key]
 
 
 def _normalize_cp_method(raw: Any) -> Optional[str]:
@@ -109,6 +110,7 @@ class TpuParallelConfig:
     slice_topology: Optional[str] = None
     multihost_spmd: bool = False
     spmd_coordinator_timeout_s: Optional[float] = None
+    local_world_size: int = 1
 
     @property
     def is_pp(self) -> bool:
@@ -261,12 +263,12 @@ def resolve_tpu_parallel_config(
     cp = 1 if cp_p == 0 else cp_p
     rot = _normalize_cp_method(_ovr(engine_cfg, "cp_rotate_method", cp_cfg.method if cp_cfg else None))
     p_ovr = _normalize_mode(
-        engine_cfg.get("prefill_parallel_mode") if engine_cfg else None,
+        (engine_cfg["prefill_parallel_mode"] if "prefill_parallel_mode" in engine_cfg else None) if engine_cfg else None,
         PREFILL_PARALLEL_MODES,
         "prefill_parallel_mode",
     )
     d_ovr = _normalize_mode(
-        engine_cfg.get("decode_parallel_mode") if engine_cfg else None,
+        (engine_cfg["decode_parallel_mode"] if "decode_parallel_mode" in engine_cfg else None) if engine_cfg else None,
         DECODE_PARALLEL_MODES,
         "decode_parallel_mode",
     )
@@ -281,9 +283,14 @@ def resolve_tpu_parallel_config(
     )
     ws = _pos_int(pc.world_size if pc else None, "world_size")
     wr = _nn_int(pc.world_rank if pc else None, "world_rank")
+    raw_lws = pc.local_world_size if (pc and "local_world_size" in dir(pc)) else None
+    lws = _pos_int(raw_lws, "local_world_size", default=min(ws, 1) if ws > 0 else 1)
+    if lws > ws:
+        logging.warning("Clamping local_world_size %d to world_size %d", lws, ws)
+        lws = ws
 
     def _eng(key: str) -> Any:
-        return engine_cfg.get(key) if engine_cfg is not None else None
+        return (engine_cfg[key] if key in engine_cfg else None) if engine_cfg is not None else None
 
     jax_coordinator_address = _optional_str(_eng("jax_coordinator_address"))
     jax_num_processes = _pos_int(_eng("jax_num_processes"), "jax_num_processes", 1)
@@ -321,6 +328,7 @@ def resolve_tpu_parallel_config(
         slice_topology=slice_topology,
         multihost_spmd=multihost_spmd,
         spmd_coordinator_timeout_s=spmd_coordinator_timeout_s,
+        local_world_size=lws,
     )
 
 

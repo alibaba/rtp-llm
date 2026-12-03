@@ -33,11 +33,10 @@ __all__ = [
     "ErrorFactory",
     "ForwardFront",
     "PoolGeometry",
-    "RpaDecodeMeta",
     "StaticSegment",
     "as_bool",
-    "build_rpa_decode_meta",
     "cache_block_tail",
+    "cache_block_valid_count",
     "choose_bucket",
     "chunk_gate_triggers",
     "chunk_round_widths",
@@ -56,7 +55,6 @@ __all__ = [
     "request_row_keys",
     "resolve_flag",
     "rid_key",
-    "select_topk_exact_tpu",
     "unpermute_wire_resp",
     "validate_forward_batch",
     "validate_forward_meta",
@@ -76,14 +74,6 @@ class BoolResolution(NamedTuple):
     value: bool
     provenance: str
     key: str
-
-
-class RpaDecodeMeta(NamedTuple):
-    valid_row: Any
-    n_valid: Any
-    bt_safe: Any
-    kvl_safe: Any
-    dist_safe: Any
 
 
 class StaticSegment(NamedTuple):
@@ -379,38 +369,6 @@ def reassemble_batch_rows(xp: Any, outs: Sequence[Any]) -> Any:
     return rows[0] if len(rows) == 1 else xp.concatenate(rows, axis=0)
 
 
-def build_rpa_decode_meta(page_table: Any, kv_lens: Any, total_pages: int, jnp: Any) -> RpaDecodeMeta:
-    tp = int(total_pages)
-    pt = jnp.asarray(page_table, dtype=jnp.int32)
-    kvl = jnp.asarray(kv_lens, dtype=jnp.int32)
-    valid_row = jnp.any((pt >= 0) & (pt < tp), axis=-1)
-    n_valid = jnp.sum(valid_row, dtype=jnp.int32)
-    return RpaDecodeMeta(
-        valid_row,
-        n_valid,
-        jnp.clip(pt, 0, max(0, tp - 1)).reshape(-1),
-        jnp.where(valid_row, kvl, jnp.int32(0)),
-        jnp.stack([n_valid, n_valid, n_valid]),
-    )
-
-
-def select_topk_exact_tpu(scores: Any, k: int, jax: Any, lax: Any) -> Tuple[Any, Any]:
-    kk, n_cand = int(k), int(scores.shape[-1])
-    if kk < 0 or kk > n_cand:
-        raise ValueError(f"k={kk} out of range for candidate width {n_cand}")
-    if kk == 0:
-        import jax.numpy as jnp
-
-        sh = (*scores.shape[:-1], 0)
-        return jnp.empty(sh, dtype=scores.dtype), jnp.empty(sh, dtype=jnp.int32)
-    if str(jax.default_backend()) == "tpu" and n_cand > kk:
-        import jax.numpy as jnp
-
-        fp_scores = scores if jnp.issubdtype(scores.dtype, jnp.floating) else scores.astype(jnp.float32)
-        return lax.approx_max_k(fp_scores, kk, reduction_dimension=-1, recall_target=1.0)
-    return lax.top_k(scores, kk)
-
-
 def plan_static_segments(flags_seq: Sequence[Any]) -> Tuple[StaticSegment, ...]:
     if not flags_seq:
         return ()
@@ -454,7 +412,42 @@ def explicit_row_request_ids(inputs: Mapping[str, Any]) -> List[Optional[int]]:
     return [None if v is None else int(v) for v in raw]
 
 
-def cache_block_tail(inputs: Mapping[str, Any], tag: str, row_idx: int) -> Optional[int]:
+def _row_kv_after(inputs: Mapping[str, Any], row_idx: int) -> Optional[int]:
+    seq_lens = inputs.get(INPUT_SEQ_LENS)
+    if type(seq_lens) not in (list, tuple) or not 0 <= int(row_idx) < len(seq_lens):
+        return None
+    idx = int(row_idx)
+    q_lens = inputs.get(INPUT_Q_LENS)
+    cu_q = inputs.get(INPUT_CU_SEQLENS)
+    if type(q_lens) in (list, tuple) and idx < len(q_lens):
+        q_len = int(q_lens[idx])
+    elif type(cu_q) in (list, tuple) and idx + 1 < len(cu_q):
+        q_len = int(cu_q[idx + 1]) - int(cu_q[idx])
+    elif str(inputs.get(INPUT_MODE, MODE_DECODE)) == MODE_DECODE:
+        q_len = 1
+    else:
+        return None
+    return max(0, int(seq_lens[idx]) + q_len)
+
+
+def cache_block_valid_count(inputs: Mapping[str, Any], row_idx: int, page_size: Optional[int]) -> Optional[int]:
+    if page_size is None or int(page_size) <= 0:
+        return None
+    kv_after = _row_kv_after(inputs, row_idx)
+    if kv_after is None:
+        return None
+    ps = int(page_size)
+    return (kv_after + ps - 1) // ps
+
+
+def cache_block_tail(
+    inputs: Mapping[str, Any],
+    tag: str,
+    row_idx: int,
+    *,
+    page_size: Optional[int] = None,
+    n_valid: Optional[int] = None,
+) -> Optional[int]:
     cbt = inputs.get(INPUT_CACHE_BLOCK_TABLES)
     if type(cbt) is not dict:
         return None
@@ -464,4 +457,14 @@ def cache_block_tail(inputs: Mapping[str, Any], tag: str, row_idx: int) -> Optio
     row = tables[int(row_idx)]
     if type(row) not in (list, tuple):
         return None
-    return next((int(b) for b in reversed(row) if b is not None and int(b) >= 0), None)
+    eff_n = max(0, int(n_valid)) if n_valid is not None else cache_block_valid_count(inputs, int(row_idx), page_size)
+    if eff_n is not None:
+        return next((int(b) for b in reversed(row[:eff_n]) if b is not None and int(b) >= 0), None)
+    pos = next((int(b) for b in reversed(row) if b is not None and int(b) > 0), None)
+    if pos is not None:
+        return pos
+    if len(row) == 1 and row[0] is not None and int(row[0]) == 0:
+        kv_after = _row_kv_after(inputs, int(row_idx))
+        if kv_after is not None and kv_after > 0:
+            return 0
+    return None

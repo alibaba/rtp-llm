@@ -36,9 +36,8 @@ __all__ = sorted(_LOADERS)
 
 def __getattr__(name: str) -> Any:
     """Lazy re-export: nothing imports jax or kernel wheels until touched."""
-    loader = _LOADERS.get(name)
-    if loader is not None:
-        return loader()
+    if name in _LOADERS:
+        return _LOADERS[name]()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

@@ -3,21 +3,25 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-from rtp_llm.tpu.protocol import INPUT_TOKEN_IDS, attach_aux_hidden_states
+from rtp_llm.tpu.protocol import (
+    INPUT_MODE, INPUT_TOKEN_IDS, MODE_DECODE, MODE_PREFILL, OUTPUT_LOGITS, OUTPUT_SAMPLED_PROBS,
+    OUTPUT_SAMPLED_TOKENS, WIRE_HIDDEN_SKIPPED_KEY, attach_aux_hidden_states,
+)
 from rtp_llm.tpu.worker.server import RunnerBase, TpuRunnerBase
 
 from .async_chain import (
     FETCH_TIMEOUT_MS_DEFAULT,
-    META_DTYPE,
-    META_TOTAL_TOKENS,
     RESULT_PREFIX_HIT_TOKENS,
     AsyncForwardChain,
     AsyncTokenSubstitutor,
     DispatchResult,
+    ForwardMeta,
     MultiTensorFuture,
     _EnrichedAsyncChain,
     async_h2d_put,
@@ -36,6 +40,7 @@ __all__ = [
     "GenericAsyncRunnerMixin",
     "PendingEntry",
     "RunnerBase",
+    "SampledOutputFuture",
     "TpuModelRunnerBase",
     "TpuRunnerBase",
     "arm_compile_cache",
@@ -44,7 +49,106 @@ __all__ = [
     "positive_pool_field",
     "require_worker_jax",
     "resolve_runner_input_ids",
+    "runner_profile_control",
 ]
+
+
+_PROFILER_ENV_DIR = "TPU_JAX_PROFILER_DIR"
+_PROFILER_ENV_STEPS = "TPU_JAX_PROFILER_STEPS"
+_PROFILER_ENV_PHASE = "TPU_JAX_PROFILER_PHASE"
+_PROFILER_LOCK = threading.Lock()
+_PROFILER_TLS = threading.local()
+
+
+@dataclass
+class _ProfilerRuntimeState:
+    active: bool = False
+    logdir: Optional[str] = None
+    owner: Optional[str] = None
+
+
+_PROFILER_STATE = _ProfilerRuntimeState()
+
+
+def _import_jax_profiler() -> Any:
+    import jax
+    try:
+        import jax.profiler as _prof
+        return _prof
+    except ImportError:
+        return jax.profiler
+
+
+def _parse_profiler_steps(raw: str) -> Tuple[int, int]:
+    text = raw.strip()
+    if not text:
+        return 0, 9
+    if ":" in text:
+        s_raw, _, e_raw = text.partition(":")
+        start, end = int(s_raw.strip()), int(e_raw.strip())
+    else:
+        start = end = int(text)
+    if start < 0 or end < start:
+        raise ValueError(f"invalid {_PROFILER_ENV_STEPS}={raw!r}; expected 'start:end' with 0 <= start <= end")
+    return start, end
+
+
+def _parse_profiler_phase(raw: str) -> str:
+    phase = raw.strip().lower() or "all"
+    if phase not in ("prefill", "decode", "all"):
+        raise ValueError(f"invalid {_PROFILER_ENV_PHASE}={raw!r}; expected prefill|decode|all")
+    return phase
+
+
+def _infer_step_phase(inputs: Mapping[str, Any]) -> str:
+    mode = str(inputs.get(INPUT_MODE) or "").strip().lower()
+    if mode in (MODE_PREFILL, MODE_DECODE):
+        return mode
+    if mode == "mixed":
+        return "mixed"
+    seq_lens = inputs.get("seq_lens")
+    q_lens = inputs.get("q_lens")
+    if type(seq_lens) in (list, tuple) and any(type(s) is int and s > 0 for s in seq_lens):
+        if type(q_lens) in (list, tuple) and any(type(q) is int and q > 1 for q in q_lens):
+            return MODE_PREFILL
+        return MODE_DECODE
+    return MODE_PREFILL
+
+
+def runner_profile_control(runner: Any, *, action: str, logdir: Optional[str] = None) -> Dict[str, Any]:
+    del runner
+    act = str(action or "").strip().lower()
+    if act == "status":
+        with _PROFILER_LOCK:
+            return {
+                "status": "active" if _PROFILER_STATE.active else "idle",
+                "active": _PROFILER_STATE.active,
+                "logdir": _PROFILER_STATE.logdir,
+                "owner": _PROFILER_STATE.owner,
+            }
+    if act == "start":
+        target = (logdir if logdir is not None else os.environ.get(_PROFILER_ENV_DIR, "")).strip()
+        if not target:
+            raise ValueError(f"profile start requires non-empty 'logdir' or {_PROFILER_ENV_DIR}")
+        with _PROFILER_LOCK:
+            if _PROFILER_STATE.active:
+                raise RuntimeError(f"jax.profiler trace already active ({_PROFILER_STATE.logdir})")
+            _import_jax_profiler().start_trace(target)
+            _PROFILER_STATE.active = True
+            _PROFILER_STATE.logdir = target
+            _PROFILER_STATE.owner = "rpc"
+        return {"status": "started", "active": True, "logdir": target}
+    if act == "stop":
+        with _PROFILER_LOCK:
+            if not _PROFILER_STATE.active:
+                return {"status": "idle", "active": False, "logdir": None}
+            prev_dir = _PROFILER_STATE.logdir
+            _import_jax_profiler().stop_trace()
+            _PROFILER_STATE.active = False
+            _PROFILER_STATE.logdir = None
+            _PROFILER_STATE.owner = None
+        return {"status": "stopped", "active": False, "logdir": prev_dir}
+    raise ValueError(f"unsupported profile action {action!r}; expected start|stop|status")
 
 
 @dataclass(frozen=True)
@@ -120,6 +224,70 @@ class GenericAsyncRunnerMixin:
     _future_token_ids_map: Any = None
     async_chain: Optional[AsyncForwardChain] = None
     has_async_reset_hook: bool = True
+    _profiler_env_step: int = 0
+    _profiler_env_started: bool = False
+    _profiler_env_done: bool = False
+
+    def _profiler_enter_step(self, inputs: Mapping[str, Any]) -> Optional[int]:
+        if self._profiler_env_done:
+            return None
+        logdir = os.environ.get(_PROFILER_ENV_DIR, "").strip()
+        if not logdir:
+            return None
+        target_phase = _parse_profiler_phase(os.environ.get(_PROFILER_ENV_PHASE, ""))
+        if target_phase != "all" and _infer_step_phase(inputs) != target_phase:
+            return None
+        start_step, end_step = _parse_profiler_steps(os.environ.get(_PROFILER_ENV_STEPS, ""))
+        with _PROFILER_LOCK:
+            step = self._profiler_env_step
+            self._profiler_env_step = step + 1
+            if not self._profiler_env_started and not _PROFILER_STATE.active and start_step <= step <= end_step:
+                _import_jax_profiler().start_trace(logdir)
+                _PROFILER_STATE.active = True
+                _PROFILER_STATE.logdir = logdir
+                _PROFILER_STATE.owner = "env"
+                self._profiler_env_started = True
+            return step
+
+    def _profiler_exit_step(self, step: Optional[int]) -> None:
+        if step is None:
+            return
+        _, end_step = _parse_profiler_steps(os.environ.get(_PROFILER_ENV_STEPS, ""))
+        with _PROFILER_LOCK:
+            if self._profiler_env_started and step >= end_step:
+                if _PROFILER_STATE.active and _PROFILER_STATE.owner == "env":
+                    _import_jax_profiler().stop_trace()
+                    _PROFILER_STATE.active = False
+                    _PROFILER_STATE.logdir = None
+                    _PROFILER_STATE.owner = None
+                self._profiler_env_started = False
+                self._profiler_env_done = True
+
+    def _stop_env_profiler(self) -> None:
+        with _PROFILER_LOCK:
+            if self._profiler_env_started:
+                if _PROFILER_STATE.active and _PROFILER_STATE.owner == "env":
+                    _import_jax_profiler().stop_trace()
+                    _PROFILER_STATE.active = False
+                    _PROFILER_STATE.logdir = None
+                    _PROFILER_STATE.owner = None
+                self._profiler_env_started = False
+                self._profiler_env_done = True
+
+    @contextlib.contextmanager
+    def _profiler_step(self, inputs: Mapping[str, Any]):
+        depth = int(_PROFILER_TLS.depth) if "depth" in dir(_PROFILER_TLS) else 0
+        if depth > 0:
+            yield
+            return
+        _PROFILER_TLS.depth = 1
+        step_idx: Optional[int] = None
+        try:
+            step_idx = self._profiler_enter_step(inputs)
+            yield
+        finally:
+            _PROFILER_TLS.depth = 0
+            self._profiler_exit_step(step_idx)
 
     def _init_async_runner(
         self,
@@ -194,35 +362,39 @@ class GenericAsyncRunnerMixin:
         )
         return self._future_token_ids_map
 
-    def _dispatch_step(self, inputs: Dict[str, Any]) -> Tuple[Any, Any, Dict[str, Any]]:
+    def _dispatch_step(self, inputs: Dict[str, Any]) -> Tuple[Any, Any, ForwardMeta]:
         raise NotImplementedError("Subclass must implement _dispatch_step or forward_dispatch")
 
-    def forward_dispatch(self, inputs: Dict[str, Any]) -> Tuple[Any, Dict[str, Any]]:
-        hidden, aux, meta = self._dispatch_step(inputs)
+    def forward_dispatch(self, inputs: Dict[str, Any]) -> Tuple[Any, ForwardMeta]:
+        with self._profiler_step(inputs):
+            hidden, aux, meta = self._dispatch_step(inputs)
         if MultiTensorFuture in type(hidden).__mro__:
             return hidden, meta
         if aux is not None:
             return MultiTensorFuture(hidden, aux), meta
         return ensure_future(hidden), meta
 
-    def _enrich_wire_result(self, base: Dict[str, Any], fut: Any, meta: Mapping[str, Any]) -> Dict[str, Any]:
-        total_tokens = int(meta[META_TOTAL_TOKENS])
+    def _enrich_wire_result(self, base: Dict[str, Any], fut: Any, meta: ForwardMeta) -> Dict[str, Any]:
+        total_tokens = int(meta.total_tokens)
         out = dict(base)
         if fut is not None:
             aw = fut.aux_wire(total_tokens)
             if aw is not None:
                 out = attach_aux_hidden_states(out, aw)
-        if (hits := meta.get(RESULT_PREFIX_HIT_TOKENS)) is not None:
+        if (hits := meta.prefix_hit_tokens) is not None:
             out[RESULT_PREFIX_HIT_TOKENS] = [int(h) for h in hits]
         if fut is not None:
             for k, v in fut.extra_keys().items():
                 out.setdefault(k, v)
         return out
 
-    def forward_materialize(self, hidden: Any, meta: Dict[str, Any]) -> Dict[str, Any]:
+    def forward_materialize(self, hidden: Any, meta: ForwardMeta) -> Dict[str, Any]:
         fut = ensure_future(hidden)
         fut.block_until_ready()
-        base = {"hidden_states": hidden_to_wire(fut.device_get(), int(meta[META_TOTAL_TOKENS]))}
+        if meta.skip_wire_hidden:
+            base: Dict[str, Any] = {WIRE_HIDDEN_SKIPPED_KEY: True}
+        else:
+            base = {"hidden_states": hidden_to_wire(fut.device_get(), int(meta.total_tokens))}
         return self._enrich_wire_result(base, fut, meta)
 
     def _register_aux_future(self, fut: Any) -> int:
@@ -238,9 +410,9 @@ class GenericAsyncRunnerMixin:
         with self._async_aux_lock:
             return self._async_aux_futures.pop(int(tok), None)
 
-    def _drop_aux_meta(self, meta: Optional[Dict[str, Any]]) -> None:
+    def _drop_aux_meta(self, meta: Optional[ForwardMeta]) -> None:
         if meta is not None:
-            self._pop_aux_future(meta.get("_aux_fut_tok"))
+            self._pop_aux_future(meta.aux_fut_tok)
 
     def _prune_aux_futures(self, active_tokens: Set[int]) -> None:
         if self._async_aux_lock is None:
@@ -249,16 +421,16 @@ class GenericAsyncRunnerMixin:
             for tok in [k for k in self._async_aux_futures if k not in active_tokens]:
                 self._async_aux_futures.pop(tok, None)
 
-    def _enrich_fetched_ack(self, meta: Optional[Dict[str, Any]], res: Dict[str, Any]) -> Dict[str, Any]:
+    def _enrich_fetched_ack(self, meta: Optional[ForwardMeta], res: Dict[str, Any]) -> Dict[str, Any]:
         if meta is None:
             return res
-        return self._enrich_wire_result(res, self._pop_aux_future(meta.get("_aux_fut_tok")), meta)
+        return self._enrich_wire_result(res, self._pop_aux_future(meta.aux_fut_tok), meta)
 
     def _async_dispatch_fn(self, inputs: Dict[str, Any]) -> DispatchResult:
         fut, meta = self.forward_dispatch(inputs)
-        norm_meta = normalize_meta({META_DTYPE: "bfloat16", **meta})
+        norm_meta = normalize_meta(meta)
         if fut.has_aux_or_extra:
-            norm_meta["_aux_fut_tok"] = self._register_aux_future(fut)
+            norm_meta = replace(norm_meta, aux_fut_tok=self._register_aux_future(fut))
         return DispatchResult(hidden=fut, new_kv=None, meta=norm_meta)
 
     def submit_async(self, inputs: Dict[str, Any]) -> int:
@@ -278,13 +450,17 @@ class GenericAsyncRunnerMixin:
         assert self.async_chain is not None
         res = self.async_chain.fetch(handle, timeout_s=None)
         skip = ("ready", "handle", "in_flight", "unconfirmed", "timings_us", "hidden_states")
-        return {"hidden_states": res["hidden_states"], **{k: v for k, v in res.items() if k not in skip}}
+        extra = {k: v for k, v in res.items() if k not in skip}
+        if "hidden_states" in res and res["hidden_states"] is not None:
+            return {"hidden_states": res["hidden_states"], **extra}
+        return extra
 
     def forward(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
         if self.async_enabled:
             return self._forward_via_chain(inputs)
-        hidden, meta = self.forward_dispatch(inputs)
-        return self.forward_materialize(hidden, meta)
+        with self._profiler_step(inputs):
+            hidden, meta = self.forward_dispatch(inputs)
+            return self.forward_materialize(hidden, meta)
 
     def on_async_reset(self, dropped_handles: List[int]) -> None:
         if self._async_aux_lock is not None:
@@ -305,6 +481,83 @@ class GenericAsyncRunnerMixin:
             }
 
 
+class SampledOutputFuture(MultiTensorFuture):
+    """MultiTensorFuture carrying device-computed logits and/or sampled tokens/probs."""
+
+    _future_kind = "sampled"
+    has_aux_or_extra = True
+
+    def __init__(
+        self,
+        hidden: Any,
+        aux: Any = None,
+        *,
+        logits: Any = None,
+        sampled_tokens: Any = None,
+        sampled_probs: Any = None,
+        skip_aux_wire: bool = False,
+    ) -> None:
+        super().__init__(hidden, aux)
+        self._logits_fut = None if logits is None else ensure_future(logits)
+        self._sampled_tokens_fut = None if sampled_tokens is None else ensure_future(sampled_tokens)
+        self._sampled_probs_fut = None if sampled_probs is None else ensure_future(sampled_probs)
+        self._skip_aux_wire = bool(skip_aux_wire)
+        self._cached_extra: Optional[Dict[str, Any]] = None
+
+    def is_ready(self) -> bool:
+        if not super().is_ready():
+            return False
+        for fut in (self._logits_fut, self._sampled_tokens_fut, self._sampled_probs_fut):
+            if fut is not None and not bool(fut.is_ready()):
+                return False
+        return True
+
+    def block_until_ready(self) -> None:
+        super().block_until_ready()
+        for fut in (self._logits_fut, self._sampled_tokens_fut, self._sampled_probs_fut):
+            if fut is not None:
+                fut.block_until_ready()
+
+    def aux_wire(self, total_tokens: int) -> Optional[Tuple[bytes, str, List[int]]]:
+        if self._skip_aux_wire:
+            return None
+        return super().aux_wire(total_tokens)
+
+    @staticmethod
+    def _encode_output_wire(fut: Any) -> Tuple[bytes, str, List[int]]:
+        import numpy as np
+        from . import bf16_wire
+
+        fut.block_until_ready()
+        arr = fut.device_get()
+        dt_name = str(arr.dtype).lower()
+        if "bfloat16" in dt_name:
+            u16 = bf16_wire.as_bf16_u16(arr)
+            return (u16.tobytes(), "bfloat16", [int(d) for d in u16.shape])
+        if "int" in dt_name:
+            np_arr = np.ascontiguousarray(np.asarray(arr, dtype=np.int32))
+            return (np_arr.tobytes(), "int32", [int(d) for d in np_arr.shape])
+        if "float16" in dt_name:
+            np_arr = np.ascontiguousarray(np.asarray(arr, dtype=np.float16))
+            return (np_arr.tobytes(), "float16", [int(d) for d in np_arr.shape])
+        np_arr = np.ascontiguousarray(np.asarray(arr, dtype=np.float32))
+        return (np_arr.tobytes(), "float32", [int(d) for d in np_arr.shape])
+
+    def extra_keys(self) -> Dict[str, Any]:
+        with self._lock:
+            if self._cached_extra is not None:
+                return dict(self._cached_extra)
+            out: Dict[str, Any] = {}
+            if self._logits_fut is not None:
+                out[OUTPUT_LOGITS] = self._encode_output_wire(self._logits_fut)
+            if self._sampled_tokens_fut is not None:
+                out[OUTPUT_SAMPLED_TOKENS] = self._encode_output_wire(self._sampled_tokens_fut)
+            if self._sampled_probs_fut is not None:
+                out[OUTPUT_SAMPLED_PROBS] = self._encode_output_wire(self._sampled_probs_fut)
+            self._cached_extra = dict(out)
+            return out
+
+
 class TpuModelRunnerBase(GenericAsyncRunnerMixin, RunnerBase):
     """Canonical base class for TPU model runners combining RunnerBase and async dispatch."""
 
@@ -313,6 +566,16 @@ class TpuModelRunnerBase(GenericAsyncRunnerMixin, RunnerBase):
     def __init__(self, config: Dict[str, Any]) -> None:
         RunnerBase.__init__(self, config)
         self._compile_cache: Optional[CompileCacheManager] = None
+        self._profiler_env_step = 0
+        self._profiler_env_started = False
+        self._profiler_env_done = False
+
+    def profile_control(self, action: str, logdir: Optional[str] = None) -> Dict[str, Any]:
+        return runner_profile_control(self, action=action, logdir=logdir)
+
+    def close(self) -> None:
+        self._stop_env_profiler()
+        RunnerBase.close(self)
 
     def _arm_compile_cache(
         self,

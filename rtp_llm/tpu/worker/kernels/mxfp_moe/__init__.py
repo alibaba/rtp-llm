@@ -57,10 +57,9 @@ __all__ = sorted(_LOADERS)
 
 
 def __getattr__(name: str) -> Any:
-    loader = _LOADERS.get(name)
-    if loader is None:
+    if name not in _LOADERS:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    val = loader()
+    val = _LOADERS[name]()
     globals()[name] = val
     return val
 

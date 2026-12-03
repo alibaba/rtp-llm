@@ -167,7 +167,7 @@ def gdn_decode_xla_step(
     v_f = y[:, :, 2 * kd :].reshape(b, q_i, nv_i, dv_i)
     if nv_i // nk_i > 1: q_hat, k_hat = jnp.repeat(q_hat, nv_i // nk_i, axis=2), jnp.repeat(k_hat, nv_i // nk_i, axis=2)
     gate = jnp.asarray(a_raw, f32).reshape(b, q_i, nv_i) + jnp.asarray(dt_bias, f32).reshape(1, 1, nv_i)
-    dec, beta = jnp.exp(-jnp.exp(jnp.asarray(a_log, f32).reshape(1, 1, nv_i)) * _softplus(jnp, gate, softplus_threshold)), _sig(jnp, jnp.asarray(b_raw, f32).reshape(b, q_i, nv_i))
+    dec, beta = jnp.exp(-jnp.exp(jnp.minimum(jnp.asarray(a_log, f32).reshape(1, 1, nv_i), f32(30.0))) * _softplus(jnp, gate, softplus_threshold)), _sig(jnp, jnp.asarray(b_raw, f32).reshape(b, q_i, nv_i))
     rec_cur, outs = (rec_in if slots_i32 is None else rec_in[slots_i32]).astype(f32), []
     for s_t in range(q_i):
         o_t, rec_cur = _gdn_recurrent_step(rec_cur, q_hat[:, s_t], k_hat[:, s_t], v_f[:, s_t], dec[:, s_t], beta[:, s_t], jnp, lax)
@@ -176,7 +176,10 @@ def gdn_decode_xla_step(
     return (outs[0][:, None, :, :] if q_i == 1 else jnp.stack(outs, axis=1)), conv_next, (rec_typed if slots_i32 is None else rec_in.at[slots_i32].set(rec_typed))
 
 
-def vectorized_conv1d_silu(jnp: Any, x_t_ch: Any, w_ch_k: Any, valid: Any, starts: Any, *, dilation: int = 1, init_st: Any = None, seq_id: Any = None) -> Tuple[Any, Any]:
+def vectorized_conv1d_silu(
+    jnp: Any, x_t_ch: Any, w_ch_k: Any, valid: Any, starts: Any, *,
+    dilation: int = 1, init_st: Any = None, seq_id: Any = None, has_init: Any = None,
+) -> Tuple[Any, Any]:
     """Vectorized causal dilated conv1d + SiLU without token-by-token ``lax.scan``."""
     f32, i32 = jnp.float32, jnp.int32
     t, ch, ker, dd = int(x_t_ch.shape[0]), int(x_t_ch.shape[1]), int(w_ch_k.shape[1]), int(dilation)
@@ -185,8 +188,17 @@ def vectorized_conv1d_silu(jnp: Any, x_t_ch: Any, w_ch_k: Any, valid: Any, start
         acc = jnp.where(valid[:, None], jnp.asarray(x_t_ch, f32) * w2[:, 0][None, :], f32(0.0))
         return (acc * _sig(jnp, acc)).astype(x_t_ch.dtype), jnp.zeros((ch, 0), f32)
     act_dt = x_t_ch.dtype
-    st0 = jnp.zeros((st_len, ch), act_dt) if init_st is None else jnp.asarray(init_st, act_dt).reshape(ch, st_len).T
-    full_x, full_sid, full_val = jnp.concatenate([st0, jnp.asarray(x_t_ch, act_dt)], axis=0), jnp.concatenate([jnp.zeros((st_len,), i32), sid], axis=0), jnp.concatenate([jnp.full((st_len,), init_st is not None, jnp.bool_), valid], axis=0)
+    st0_raw = jnp.zeros((st_len, ch), act_dt) if init_st is None else jnp.asarray(init_st, act_dt).reshape(ch, st_len).T
+    if has_init is None:
+        st0 = st0_raw
+        init_val = jnp.bool_(init_st is not None)
+    else:
+        has_init_b = jnp.asarray(has_init, jnp.bool_)
+        st0 = jnp.where(has_init_b, st0_raw, jnp.zeros((st_len, ch), act_dt))
+        init_val = jnp.bool_(False) if init_st is None else has_init_b
+    full_x = jnp.concatenate([st0, jnp.asarray(x_t_ch, act_dt)], axis=0)
+    full_sid = jnp.concatenate([jnp.zeros((st_len,), i32), sid], axis=0)
+    full_val = jnp.concatenate([jnp.broadcast_to(init_val, (st_len,)), valid], axis=0)
     acc = jnp.zeros((t, ch), f32)
     for j in range(ker):
         sl = slice(j * dd, j * dd + t)
@@ -201,33 +213,94 @@ def vectorized_conv1d_silu(jnp: Any, x_t_ch: Any, w_ch_k: Any, valid: Any, start
 
 
 def invert_lower_tri_batched(jnp: Any, lax: Any, t_mat: Any, block_size: int = 16, *, out_dtype: Any = None) -> Any:
-    """Invert batched unit lower-triangular ``(B, C, C)`` matrices via log2 MXU doubling."""
+    """Invert batched unit lower-triangular ``(B, C, C)`` matrices in float32."""
     del block_size
     chunk, f32 = int(t_mat.shape[-1]), jnp.float32
     work_dt = out_dtype if out_dtype is not None else t_mat.dtype
+    if chunk <= 1:
+        return jnp.broadcast_to(jnp.eye(chunk, dtype=f32)[None], t_mat.shape).astype(work_dt)
     iota = jnp.arange(chunk, dtype=jnp.int32)
     l_cur = jnp.where((iota[:, None] > iota[None, :])[None], t_mat.astype(f32), f32(0.0))
-    mm = lambda a, b: lax.dot_general(a.astype(work_dt), b.astype(work_dt), (((2,), (1,)), ((0,), (0,))), preferred_element_type=f32)
-    res = jnp.eye(chunk, dtype=f32)[None] - l_cur
-    if chunk > 1:
-        pwr, step = mm(l_cur, l_cur), 2
-        while step < chunk:
-            res, step = res + mm(res, pwr), step * 2
-            if step < chunk: pwr = mm(pwr, pwr)
+    a_unit = jnp.eye(chunk, dtype=f32)[None] + l_cur
+    eye_b = jnp.broadcast_to(jnp.eye(chunk, dtype=f32)[None], a_unit.shape)
+    res = lax.linalg.triangular_solve(
+        a_unit, eye_b, left_side=True, lower=True, transpose_a=False, unit_diagonal=True,
+    )
     return res.astype(work_dt)
 
 
-def interchunk_pallas(w: Any, u: Any, k_bwd: Any, q_g: Any, exp_gl: Any, reset_c: Any, h0: Any) -> Tuple[Any, Any, Any]:
-    """VMEM-resident multi-chunk tiled inter-chunk GDN recurrence across ``(heads_l, nt)``."""
+def interchunk_pallas(
+    w: Any, u: Any, k_bwd: Any, q_g: Any, exp_gl: Any, reset_c: Any, h0: Any, *,
+    tap_stride_chunks: Optional[int] = None,
+) -> Any:
+    """VMEM-resident multi-chunk tiled inter-chunk GDN recurrence across ``(heads_l, nt)``.
+
+    Returns ``(vn_out, oi_out, hf_out)`` when ``tap_stride_chunks is None``, or
+    ``(vn_out, oi_out, hf_out, taps)`` with ``taps`` of shape
+    ``(nt // tap_stride_chunks, heads_l, k_dim, v_dim)`` in ``float32`` capturing post-chunk
+    states at chunk indices ``tap_stride_chunks - 1 :: tap_stride_chunks``.
+    """
     import jax, jax.numpy as jnp
     from jax import lax
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
+    stride = None if tap_stride_chunks is None else int(tap_stride_chunks)
+    if stride is not None and stride < 1:
+        raise ValueError(f"tap_stride_chunks must be >= 1, got {tap_stride_chunks!r}")
     nt, heads_l, c_sz, k_dim = (int(d) for d in w.shape)
-    v_dim, c_blk, f32, bf16 = int(u.shape[-1]), next(b for b in (16, 8, 4, 1) if (nt % b) == 0), jnp.float32, jnp.bfloat16
+    v_dim, f32, bf16 = int(u.shape[-1]), jnp.float32, jnp.bfloat16
+    n_taps = (nt // stride) if stride is not None else 0
+    if stride is not None and n_taps == 0:
+        vn_out, oi_out, hf_out = interchunk_pallas(w, u, k_bwd, q_g, exp_gl, reset_c, h0)
+        return vn_out, oi_out, hf_out, jnp.zeros((0, heads_l, k_dim, v_dim), f32)
+    c_blk = (
+        next(b for b in (16, 8, 4, 1) if (nt % b) == 0)
+        if stride is None
+        else next((b for b in (16, 8, 4, 2, 1) if (nt % b) == 0 and ((b % stride) == 0 or (stride % b) == 0)), 1)
+    )
     n_cb = nt // c_blk
+    bs = lambda sp: pl.BlockSpec((1, c_blk, *sp), lambda h, cb, _rst, _gl: (h, cb, 0, 0))
+    in_specs = [bs((c_sz, k_dim)), bs((c_sz, v_dim)), bs((c_sz, k_dim)), bs((c_sz, k_dim)), pl.BlockSpec(memory_space=pltpu.HBM)]
+    base_out_specs = [bs((c_sz, v_dim)), bs((c_sz, v_dim)), pl.BlockSpec(memory_space=pltpu.HBM)]
+    base_out_shape = [
+        jax.ShapeDtypeStruct((heads_l, nt, c_sz, v_dim), bf16),
+        jax.ShapeDtypeStruct((heads_l, nt, c_sz, v_dim), bf16),
+        pltpu.HBM(shape=(heads_l, k_dim, v_dim), dtype=f32),
+    ]
+    if stride is None:
+        def _kernel(rst_s, gl_ref, w_r, u_r, kg_r, q_r, h0_r, vn_r, oi_r, hf_r, h_b, sem):
+            hi, cb = pl.program_id(0), pl.program_id(1)
+            @pl.when(cb == 0)
+            def _load(): _dma_copy(pltpu, h0_r.at[hi], h_b, sem)
+            for lc in range(c_blk):
+                ci = cb * c_blk + lc
+                @pl.when(rst_s[ci] != 0)
+                def _reset(): h_b[...] = jnp.zeros((k_dim, v_dim), f32)
+                ht = h_b[...]
+                ht_b = ht.astype(bf16)
+                oi_r[0, lc] = lax.dot_general(q_r[0, lc], ht_b, (((1,), (0,)), ((), ())), preferred_element_type=f32).astype(bf16)
+                vn = (u_r[0, lc].astype(f32) - lax.dot_general(w_r[0, lc], ht_b, (((1,), (0,)), ((), ())), preferred_element_type=f32)).astype(bf16)
+                vn_r[0, lc] = vn
+                h_b[...] = ht * gl_ref[hi, ci] + lax.dot_general(kg_r[0, lc], vn, (((0,), (0,)), ((), ())), preferred_element_type=f32)
+            @pl.when(cb == n_cb - 1)
+            def _store(): _dma_copy(pltpu, h_b, hf_r.at[hi], sem)
 
-    def _kernel(rst_s, gl_ref, w_r, u_r, kg_r, q_r, h0_r, vn_r, oi_r, hf_r, h_b, sem):
+        vn_out, oi_out, hf_out = pl.pallas_call(
+            _kernel,
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=2, grid=(heads_l, n_cb), in_specs=in_specs, out_specs=base_out_specs,
+                scratch_shapes=[pltpu.VMEM((k_dim, v_dim), f32), pltpu.SemaphoreType.DMA],
+            ),
+            out_shape=base_out_shape,
+            compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "arbitrary")), name="gdn_interchunk_pallas",
+        )(reset_c.astype(jnp.int32), exp_gl.swapaxes(0, 1).astype(f32), w.swapaxes(0, 1), u.swapaxes(0, 1), k_bwd.swapaxes(0, 1), q_g.swapaxes(0, 1), h0)
+        return vn_out.swapaxes(0, 1), oi_out.swapaxes(0, 1), hf_out
+
+    divides_blk = (c_blk % stride) == 0
+    taps_per_blk = c_blk // stride if divides_blk else 0
+    step_cb = stride // c_blk if not divides_blk else 0
+
+    def _kernel_taps(rst_s, gl_ref, w_r, u_r, kg_r, q_r, h0_r, vn_r, oi_r, hf_r, htaps_r, h_b, sem):
         hi, cb = pl.program_id(0), pl.program_id(1)
         @pl.when(cb == 0)
         def _load(): _dma_copy(pltpu, h0_r.at[hi], h_b, sem)
@@ -241,52 +314,67 @@ def interchunk_pallas(w: Any, u: Any, k_bwd: Any, q_g: Any, exp_gl: Any, reset_c
             vn = (u_r[0, lc].astype(f32) - lax.dot_general(w_r[0, lc], ht_b, (((1,), (0,)), ((), ())), preferred_element_type=f32)).astype(bf16)
             vn_r[0, lc] = vn
             h_b[...] = ht * gl_ref[hi, ci] + lax.dot_general(kg_r[0, lc], vn, (((0,), (0,)), ((), ())), preferred_element_type=f32)
+            if divides_blk and ((lc + 1) % stride) == 0:
+                _dma_copy(pltpu, h_b, htaps_r.at[hi, cb * taps_per_blk + ((lc + 1) // stride - 1)], sem)
+        if not divides_blk:
+            @pl.when((cb % step_cb) == (step_cb - 1))
+            def _store_tap(): _dma_copy(pltpu, h_b, htaps_r.at[hi, cb // step_cb], sem)
         @pl.when(cb == n_cb - 1)
         def _store(): _dma_copy(pltpu, h_b, hf_r.at[hi], sem)
 
-    bs = lambda sp: pl.BlockSpec((1, c_blk, *sp), lambda h, cb, _rst, _gl: (h, cb, 0, 0))
-    vn_out, oi_out, hf_out = pl.pallas_call(
-        _kernel,
+    vn_out, oi_out, hf_out, htaps_out = pl.pallas_call(
+        _kernel_taps,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2, grid=(heads_l, n_cb),
-            in_specs=[bs((c_sz, k_dim)), bs((c_sz, v_dim)), bs((c_sz, k_dim)), bs((c_sz, k_dim)), pl.BlockSpec(memory_space=pltpu.HBM)],
-            out_specs=[bs((c_sz, v_dim)), bs((c_sz, v_dim)), pl.BlockSpec(memory_space=pltpu.HBM)],
+            num_scalar_prefetch=2, grid=(heads_l, n_cb), in_specs=in_specs,
+            out_specs=[*base_out_specs, pl.BlockSpec(memory_space=pltpu.HBM)],
             scratch_shapes=[pltpu.VMEM((k_dim, v_dim), f32), pltpu.SemaphoreType.DMA],
         ),
-        out_shape=[jax.ShapeDtypeStruct((heads_l, nt, c_sz, v_dim), bf16), jax.ShapeDtypeStruct((heads_l, nt, c_sz, v_dim), bf16), pltpu.HBM(shape=(heads_l, k_dim, v_dim), dtype=f32)],
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "arbitrary")), name="gdn_interchunk_pallas",
+        out_shape=[*base_out_shape, pltpu.HBM(shape=(heads_l, n_taps, k_dim, v_dim), dtype=f32)],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "arbitrary")), name="gdn_interchunk_pallas_tap",
     )(reset_c.astype(jnp.int32), exp_gl.swapaxes(0, 1).astype(f32), w.swapaxes(0, 1), u.swapaxes(0, 1), k_bwd.swapaxes(0, 1), q_g.swapaxes(0, 1), h0)
-    return vn_out.swapaxes(0, 1), oi_out.swapaxes(0, 1), hf_out
+    return vn_out.swapaxes(0, 1), oi_out.swapaxes(0, 1), hf_out, htaps_out.swapaxes(0, 1)
 
 
 def _prep_gdn_inputs(jnp: Any, lax: Any, q_kq: Any, k_kq: Any, v_h: Any, a_h: Any, b_h: Any, a_log: Any, dt_bias: Any, valid: Any, *, dk: int, dt_c: Any) -> Tuple[Any, Any, Any, Any, Any]:
     f32, nv_l, z0, vm3 = jnp.float32, int(v_h.shape[1]), jnp.zeros((), dt_c), valid[:, None, None]
     q_hat, k_hat = _l2_qk(jnp, lax, q_kq.astype(f32), k_kq.astype(f32), dk)
     q_hat, k_hat, v_in = jnp.where(vm3, q_hat.astype(dt_c), z0), jnp.where(vm3, k_hat.astype(dt_c), z0), jnp.where(vm3, v_h.astype(dt_c), z0)
-    gl_all = jnp.where(valid[:, None], -jnp.exp(a_log.astype(f32).reshape(1, nv_l)) * _softplus(jnp, a_h.astype(f32) + dt_bias.astype(f32).reshape(1, nv_l)), f32(0.0))
+    gl_all = jnp.where(valid[:, None], -jnp.exp(jnp.minimum(a_log.astype(f32).reshape(1, nv_l), f32(30.0))) * _softplus(jnp, a_h.astype(f32) + dt_bias.astype(f32).reshape(1, nv_l)), f32(0.0))
     return q_hat, k_hat, v_in, gl_all, jnp.where(valid[:, None], _sig(jnp, b_h.astype(f32)), f32(0.0))
 
 
 def gdn_chunked_scan_fast(
     jnp: Any, lax: Any, q_kq: Any, k_kq: Any, v_h: Any, a_h: Any, b_h: Any, a_log: Any, dt_bias: Any, valid: Any, starts: Any, *,
-    dk: int, dv: int, init_rec: Any = None, compute_dtype: Any = None,
-) -> Tuple[Any, Any]:
-    """Chunked WY GDN scan via VTT ``chunked_gdn_per_seq`` with CPU-JAX ``_tok_scan`` fallback."""
+    dk: int, dv: int, init_rec: Any = None, has_init: Any = None, compute_dtype: Any = None,
+    tap_stride_chunks: Optional[int] = None,
+) -> Any:
+    """Chunked WY GDN scan via VTT ``chunked_gdn_per_seq`` with CPU-JAX ``_tok_scan`` fallback.
+
+    When ``has_init is not None``, masks ``init_rec`` in-device via ``jnp.bool_(has_init)`` without
+    static graph branching. When ``tap_stride_chunks`` is an int >= 1, returns ``(core, rec_f, taps)``
+    where ``taps`` has shape ``((t_pad // 64) // tap_stride_chunks, nv, dk, dv)`` in ``float32``.
+    """
+    stride = None if tap_stride_chunks is None else int(tap_stride_chunks)
+    if stride is not None and stride < 1:
+        raise ValueError(f"tap_stride_chunks must be >= 1, got {tap_stride_chunks!r}")
     f32 = jnp.float32
     dt_c = (jnp.bfloat16 if q_kq.dtype == jnp.bfloat16 else f32) if compute_dtype is None else compute_dtype
     t_pad, nk_l, nv_l = int(q_kq.shape[0]), int(q_kq.shape[1]), int(v_h.shape[1])
     rep = nv_l // nk_l
     q_hat, k_hat, v_in, gl_all, beta_all = _prep_gdn_inputs(jnp, lax, q_kq, k_kq, v_h, a_h, b_h, a_log, dt_bias, valid, dk=dk, dt_c=dt_c)
     zero_rec = jnp.zeros((nv_l, dk, dv), f32)
-    rec0, seqs_all = (zero_rec if init_rec is None else jnp.asarray(init_rec, f32)), (q_hat, k_hat, v_in, gl_all, beta_all, valid, starts)
+    rec0_raw = zero_rec if init_rec is None else jnp.asarray(init_rec, f32)
+    rec0 = rec0_raw if has_init is None else jnp.where(jnp.asarray(has_init, jnp.bool_), rec0_raw, zero_rec)
+    seqs_all = (q_hat, k_hat, v_in, gl_all, beta_all, valid, starts)
 
-    def _tok_scan(r0: Any, seqs: Any) -> Tuple[Any, Any]:
+    def _tok_scan(r0: Any, seqs: Any, *, keep_rec: bool = False) -> Tuple[Any, Any]:
         def _step(rec: Any, xs: Any) -> Tuple[Any, Any]:
             qt, kt, vt, gt, bt, val_t, st_t = xs
             base, qr, kr = jnp.where(st_t, zero_rec, rec), jnp.repeat(qt, rep, axis=0).astype(f32), jnp.repeat(kt, rep, axis=0).astype(f32)
             st = base * jnp.exp(gt)[:, None, None]
             st = st + kr[:, :, None] * ((vt.astype(f32) - jnp.einsum("hk,hkv->hv", kr, st)) * bt[:, None])[:, None, :]
-            return jnp.where(val_t, st, base), jnp.where(val_t, jnp.einsum("hk,hkv->hv", qr, st), f32(0.0))
+            nxt, out_t = jnp.where(val_t, st, base), jnp.where(val_t, jnp.einsum("hk,hkv->hv", qr, st), f32(0.0))
+            return nxt, ((out_t, nxt) if keep_rec else out_t)
         return lax.scan(_step, r0, seqs)
 
     chunk_sz = 64 if (t_pad >= 64 and t_pad % 64 == 0) else 1
@@ -294,26 +382,54 @@ def gdn_chunked_scan_fast(
         if chunk_sz == 1: raise ImportError
         chunked_gdn_per_seq, AttentionMode, Dtypes, GDNConfig, GDNMode = _ensure_vtt("gdn")
     except ImportError:
-        rec_f, core = _tok_scan(rec0, seqs_all)
-        return core, rec_f
+        if stride is None:
+            rec_f, core = _tok_scan(rec0, seqs_all)
+            return core, rec_f
+        rec_f, (core, r_toks) = _tok_scan(rec0, seqs_all, keep_rec=True)
+        if t_pad >= 64 and (t_pad % 64) == 0:
+            taps = r_toks.reshape(t_pad // 64, 64, nv_l, dk, dv)[:, -1][stride - 1 :: stride]
+        else:
+            taps = jnp.zeros((0, nv_l, dk, dv), f32)
+        return core, rec_f, taps
     gdn_cfg = _make_vtt_cfg(Dtypes, GDNConfig, GDNMode, AttentionMode.GDN, dt_c, f32, 4, chunk_sz, nk_l, nv_l, dk, dv)
 
     def _chunk_step(rec: Any, xs_c: Any) -> Tuple[Any, Any]:
         qi, ki, vi, gi, bi, val_i, st_i = xs_c
         def _fast(r: Any) -> Tuple[Any, Any]:
             o_hcv, r_out = chunked_gdn_per_seq(qi.swapaxes(0, 1), ki.swapaxes(0, 1), vi.swapaxes(0, 1), gi[None], bi[None], jnp.where(st_i[0], zero_rec, r), gdn_cfg)
-            return r_out, o_hcv.swapaxes(0, 1)
-        return lax.cond((~jnp.any(st_i[1:])) & jnp.all(val_i), _fast, lambda r: lax.cond(~jnp.any(val_i), lambda rr: (rr, jnp.zeros((chunk_sz, nv_l, dv), f32)), lambda rr: _tok_scan(rr, xs_c), r), rec)
+            o_c = o_hcv.swapaxes(0, 1)
+            return r_out, ((o_c, r_out) if stride is not None else o_c)
+        def _skip(rr: Any) -> Tuple[Any, Any]:
+            o_z = jnp.zeros((chunk_sz, nv_l, dv), f32)
+            return rr, ((o_z, rr) if stride is not None else o_z)
+        def _tok(rr: Any) -> Tuple[Any, Any]:
+            if stride is None:
+                return _tok_scan(rr, xs_c)
+            rf_c, (o_c, _) = _tok_scan(rr, xs_c, keep_rec=True)
+            return rf_c, (o_c, rf_c)
+        return lax.cond((~jnp.any(st_i[1:])) & jnp.all(val_i), _fast, lambda r: lax.cond(~jnp.any(val_i), _skip, _tok, r), rec)
 
-    rec_f, core_chunks = lax.scan(_chunk_step, rec0, tuple(a.reshape(t_pad // chunk_sz, chunk_sz, *a.shape[1:]) for a in seqs_all))
-    return core_chunks.reshape(t_pad, nv_l, dv), rec_f
+    if stride is None:
+        rec_f, core_chunks = lax.scan(_chunk_step, rec0, tuple(a.reshape(t_pad // chunk_sz, chunk_sz, *a.shape[1:]) for a in seqs_all))
+        return core_chunks.reshape(t_pad, nv_l, dv), rec_f
+    rec_f, (core_chunks, r_chunks) = lax.scan(_chunk_step, rec0, tuple(a.reshape(t_pad // chunk_sz, chunk_sz, *a.shape[1:]) for a in seqs_all))
+    return core_chunks.reshape(t_pad, nv_l, dv), rec_f, r_chunks[stride - 1 :: stride]
 
 
 def gdn_v3_prefill_fused(
     jnp: Any, qkv_raw: Any, a_raw: Any, b_raw: Any, cw_cat: Any, a_log: Any, dt_bias: Any, valid: Any, starts: Any, *,
     nk: int, nv: int, dk: int, dv: int, ker: int,
+    init_conv: Any = None, init_rec: Any = None, has_init: Any = None,
 ) -> Optional[Tuple[Any, Any, Any]]:
-    """Single-kernel ``fused_conv1d_gdn`` for un-CP-sharded prefill on TPU."""
+    """Single-kernel ``fused_conv1d_gdn`` for un-CP-sharded cold prefill on TPU.
+
+    ``conv_init``/``rec_init`` continuation state lives in ``vectorized_conv1d_silu(..., init_st=..., has_init=...)``
+    and ``gdn_chunked_pallas_prefill(..., init_rec=..., has_init=...)``; returns ``None`` when ``init_conv`` or
+    ``init_rec`` is provided so callers route cleanly to that path without static graph branching on ``has_init``.
+    """
+    del has_init
+    if init_conv is not None or init_rec is not None:
+        return None
     import jax
     if str(jax.default_backend()) != "tpu": return None
     _ensure_strenum_for_py310()
@@ -361,9 +477,20 @@ def _incoming_state_ppermute(lax: Any, jnp: Any, a_loc: Any, b_loc: Any, h_init:
 
 def cp_gdn_forward(
     jnp: Any, lax: Any, q_kq: Any, k_kq: Any, v_h: Any, a_h: Any, b_h: Any, a_log: Any, dt_bias: Any,
-    valid: Any, starts: Any, seq_ids: Any, *, dk: int, dv: int, cp_axis: str = "cp", cp_size: int = 1, init_rec: Any = None,
-) -> Tuple[Any, Any]:
-    """Condition-free token-sharded CP-GDN with intra-chunk resets & Hillis-Steele carry."""
+    valid: Any, starts: Any, seq_ids: Any, *, dk: int, dv: int, cp_axis: str = "cp", cp_size: int = 1,
+    init_rec: Any = None, has_init: Any = None, tap_stride_chunks: Optional[int] = None,
+) -> Any:
+    """Condition-free token-sharded CP-GDN with intra-chunk resets & Hillis-Steele carry.
+
+    When ``has_init is not None``, masks ``init_rec`` in-device via ``jnp.bool_(has_init)`` so
+    callers can pass a pre-allocated buffer without static graph branching.
+    When ``tap_stride_chunks is None``, returns ``(output, rec_final)``.
+    When ``tap_stride_chunks`` is an int >= 1, returns ``(output, rec_final, taps)`` where
+    ``taps`` has shape ``(nt // tap_stride_chunks, nv, dk, dv)`` in ``float32``.
+    """
+    stride = None if tap_stride_chunks is None else int(tap_stride_chunks)
+    if stride is not None and stride < 1:
+        raise ValueError(f"tap_stride_chunks must be >= 1, got {tap_stride_chunks!r}")
     import jax
     f32, i32 = jnp.float32, jnp.int32
     t_loc, nk, nv = int(q_kq.shape[0]), int(q_kq.shape[1]), int(v_h.shape[1])
@@ -385,14 +512,16 @@ def cp_gdn_forward(
     same_seg = (seg_loc[:, :, None] == seg_loc[:, None, :]) & val_c[:, :, None] & val_c[:, None, :]
     s_lower, lower = (iota[:, None] > iota[None, :])[None] & same_seg, (iota[:, None] >= iota[None, :])[None] & same_seg
     kk_kq, qk_kq = lax.dot_general(kc, kc, (((3,), (3,)), ((0, 1), (0, 1))), preferred_element_type=f32), lax.dot_general(qc, kc, (((3,), (3,)), ((0, 1), (0, 1))), preferred_element_type=f32)
-    t_mat = jnp.where(iota[:, None] == iota[None, :], f32(1.0), jnp.repeat(kk_kq, rep, axis=1) * bt_c[:, :, :, None] * jnp.where(s_lower[:, None], g_map, f32(0.0)))
+    t_mat = jnp.where(iota[:, None] == iota[None, :], f32(1.0), jnp.where(s_lower[:, None], jnp.repeat(kk_kq, rep, axis=1) * bt_c[:, :, :, None] * g_map, f32(0.0)))
     t_inv = invert_lower_tri_batched(jnp, lax, t_mat.reshape(nt * nv, chunk_sz, chunk_sz), out_dtype=act_dt).reshape(nt, nv, chunk_sz, chunk_sz)
     k_rep, q_rep, dn_cc = jnp.repeat(kc, rep, axis=1), jnp.repeat(qc, rep, axis=1), (((3,), (2,)), ((0, 1), (0, 1)))
     u = lax.dot_general(t_inv, (vc * bt_c[:, :, :, None].astype(vc.dtype)).astype(act_dt), dn_cc, preferred_element_type=f32).astype(act_dt)
     w = lax.dot_general(t_inv, (k_rep * (bt_c * g_fwd)[:, :, :, None].astype(k_rep.dtype)).astype(act_dt), dn_cc, preferred_element_type=f32).astype(act_dt)
     q_g, k_bwd = (q_rep * g_fwd[:, :, :, None].astype(q_rep.dtype)).astype(act_dt), (k_rep * g_bwd[:, :, :, None].astype(k_rep.dtype)).astype(act_dt)
-    out_qk = (jnp.repeat(qk_kq, rep, axis=1) * jnp.where(lower[:, None], g_map, f32(0.0))).astype(act_dt)
-    rec0 = jnp.zeros((nv, dk, dv), f32) if init_rec is None else jnp.asarray(init_rec, f32)
+    out_qk = jnp.where(lower[:, None], jnp.repeat(qk_kq, rep, axis=1) * g_map, f32(0.0)).astype(act_dt)
+    zero_rec = jnp.zeros((nv, dk, dv), f32)
+    rec0_raw = zero_rec if init_rec is None else jnp.asarray(init_rec, f32)
+    rec0 = rec0_raw if has_init is None else jnp.where(jnp.asarray(has_init, jnp.bool_), rec0_raw, zero_rec)
     if cp_size > 1:
         eye_k, dn_kv = jnp.eye(dk, dtype=f32), (((2,), (2,)), ((0, 1), (0, 1)))
         a_chunks, ku_all = exp_gl[:, :, None, None] * eye_k[None, None] - lax.dot_general(k_bwd, w, dn_kv, preferred_element_type=f32), lax.dot_general(k_bwd, u, dn_kv, preferred_element_type=f32)
@@ -401,28 +530,46 @@ def cp_gdn_forward(
         h_in = _incoming_state_ppermute(lax, jnp, a_loc, b_loc, rec0, cp_axis, cp_size)
     else:
         h_in = rec0
+    taps = None
     if str(jax.default_backend()) == "tpu" and chunk_sz == 64 and (dk % 128) == 0 and (dv % 128) == 0 and act_dt == jnp.bfloat16:
-        vn_out, oi_out, rec_final = interchunk_pallas(w, u, k_bwd, q_g, exp_gl, jnp.zeros((nt,), i32), h_in)
+        if stride is None:
+            vn_out, oi_out, rec_final = interchunk_pallas(w, u, k_bwd, q_g, exp_gl, jnp.zeros((nt,), i32), h_in)
+        else:
+            vn_out, oi_out, rec_final, taps = interchunk_pallas(w, u, k_bwd, q_g, exp_gl, jnp.zeros((nt,), i32), h_in, tap_stride_chunks=stride)
     else:
         def _replay(h_cur: Any, ch: Any) -> Tuple[Any, Any]:
             wc, uc, kbc, qgc, egc = ch
             hb = h_cur.astype(act_dt)
             oi = lax.dot_general(qgc, hb, (((2,), (1,)), ((0,), (0,))), preferred_element_type=f32)
             vn = (uc.astype(f32) - lax.dot_general(wc, hb, (((2,), (1,)), ((0,), (0,))), preferred_element_type=f32)).astype(act_dt)
-            return h_cur * egc[:, None, None] + lax.dot_general(kbc, vn, (((1,), (1,)), ((0,), (0,))), preferred_element_type=f32), (vn, oi)
-        rec_final, (vn_out, oi_out) = lax.scan(_replay, h_in, (w, u, k_bwd, q_g, exp_gl))
-    return (oi_out.astype(f32) + lax.dot_general(out_qk, vn_out.astype(act_dt), dn_cc, preferred_element_type=f32)).swapaxes(1, 2).reshape(t_loc, nv, dv), rec_final
+            h_next = h_cur * egc[:, None, None] + lax.dot_general(kbc, vn, (((1,), (1,)), ((0,), (0,))), preferred_element_type=f32)
+            return h_next, ((vn, oi, h_next) if stride is not None else (vn, oi))
+        if stride is None:
+            rec_final, (vn_out, oi_out) = lax.scan(_replay, h_in, (w, u, k_bwd, q_g, exp_gl))
+        else:
+            rec_final, (vn_out, oi_out, h_chunks) = lax.scan(_replay, h_in, (w, u, k_bwd, q_g, exp_gl))
+            taps = h_chunks[stride - 1 :: stride]
+    out = (oi_out.astype(f32) + lax.dot_general(out_qk, vn_out.astype(act_dt), dn_cc, preferred_element_type=f32)).swapaxes(1, 2).reshape(t_loc, nv, dv)
+    return (out, rec_final) if stride is None else (out, rec_final, taps)
 
 
 def gdn_chunked_pallas_prefill(
     jnp: Any, lax: Any, q_kq: Any, k_kq: Any, v_h: Any, a_h: Any, b_h: Any, a_log: Any, dt_bias: Any,
-    valid: Any, starts: Any, *, dk: int, dv: int, init_rec: Any = None,
-) -> Tuple[Any, Any]:
+    valid: Any, starts: Any, *, dk: int, dv: int, init_rec: Any = None, has_init: Any = None,
+    tap_stride_chunks: Optional[int] = None,
+) -> Any:
     """Parallel Stage-1 + VMEM Pallas Stage-2 scalar GDN prefill with scan fallback."""
     import jax
     if str(jax.default_backend()) != "tpu" or (int(q_kq.shape[0]) % 64) != 0 or (dk % 128) != 0 or (dv % 128) != 0:
-        return gdn_chunked_scan_fast(jnp, lax, q_kq, k_kq, v_h, a_h, b_h, a_log, dt_bias, valid, starts, dk=dk, dv=dv, init_rec=init_rec)
-    return cp_gdn_forward(jnp, lax, q_kq, k_kq, v_h, a_h, b_h, a_log, dt_bias, valid, starts, jnp.cumsum((starts & valid).astype(jnp.int32)), dk=dk, dv=dv, cp_axis="cp", cp_size=1, init_rec=init_rec)
+        return gdn_chunked_scan_fast(
+            jnp, lax, q_kq, k_kq, v_h, a_h, b_h, a_log, dt_bias, valid, starts,
+            dk=dk, dv=dv, init_rec=init_rec, has_init=has_init, tap_stride_chunks=tap_stride_chunks,
+        )
+    return cp_gdn_forward(
+        jnp, lax, q_kq, k_kq, v_h, a_h, b_h, a_log, dt_bias, valid, starts,
+        jnp.cumsum((starts & valid).astype(jnp.int32)), dk=dk, dv=dv, cp_axis="cp", cp_size=1,
+        init_rec=init_rec, has_init=has_init, tap_stride_chunks=tap_stride_chunks,
+    )
 
 
 def segments_fit_mega_tile(cu_q: Any, total_tokens: int, chunk_size: int = 64) -> bool:
@@ -650,7 +797,7 @@ def kda_recurrent_decode_step(
     qf, kf, vf = jnp.asarray(q_c, f32), jnp.asarray(k_c, f32), jnp.asarray(v_c, f32)
     h_in = jnp.zeros((b_loc, heads, hd, hd), f32) if rec_h is None else jnp.asarray(rec_h, f32)
     gate_in = jnp.asarray(f_raw, f32).reshape(b_loc, heads, hd) + jnp.asarray(dt_bias, f32).reshape(1, heads, hd)
-    decay = jnp.exp(-jnp.exp(jnp.asarray(a_log, f32).reshape(1, heads, 1)) * _softplus(jnp, gate_in, softplus_threshold))
+    decay = jnp.exp(-jnp.exp(jnp.minimum(jnp.asarray(a_log, f32).reshape(1, heads, 1), f32(A_LOG_CLIP_MAX))) * _softplus(jnp, gate_in, softplus_threshold))
     q_hat, k_hat = _l2_qk(jnp, lax, qf, kf, hd, l2norm_eps)
     h_dec = h_in * decay[:, :, :, None]
     delta = _sig(jnp, jnp.asarray(beta_raw, f32).reshape(b_loc, heads))[:, :, None] * (vf - jnp.einsum("bhk,bhkv->bhv", k_hat, h_dec))

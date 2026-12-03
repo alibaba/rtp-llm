@@ -11,7 +11,6 @@ _TPU_MODEL_SPECS: Tuple[Tuple[str, str, str], ...] = (
     ("qwen_3_tpu_mtp", "rtp_llm.tpu.engine.models.registry", "qwen_3"),
     ("qwen_3_tpu_dspark", "rtp_llm.tpu.engine.models.registry", "qwen_3"),
     ("glm_5_tpu", "rtp_llm.tpu.engine.models.registry", "glm_5"),
-    ("glm_5_tpu_mtp", "rtp_llm.tpu.engine.models.registry", "glm_5"),
     ("glm_53_tpu", "rtp_llm.tpu.engine.models.registry", "glm_5"),
     ("glm_53_tpu_mtp", "rtp_llm.tpu.engine.models.registry", "glm_5"),
     ("dsv_32_tpu", "rtp_llm.tpu.engine.models.registry", "deepseek_v32"),
@@ -29,7 +28,7 @@ _TPU_MODEL_SPECS: Tuple[Tuple[str, str, str], ...] = (
 
 
 def _ensure_tpu_config(py_env_configs) -> TPUConfig:
-    if (cfg := py_env_configs.backend_configs.get("tpu")) is None:
+    if (cfg := (py_env_configs.backend_configs["tpu"] if "tpu" in py_env_configs.backend_configs else None)) is None:
         cfg = py_env_configs.backend_configs["tpu"] = TPUConfig()
     return cfg
 

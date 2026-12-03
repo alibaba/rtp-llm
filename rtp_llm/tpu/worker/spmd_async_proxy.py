@@ -144,7 +144,7 @@ class _SpmdHandleProxyMixin:
     ) -> Dict[str, Any]:
         self._coord._require_not_tainted(op_name)
         with self._map_lock:
-            peer_handles = self._peer_handles.get(handle)
+            peer_handles = self._peer_handles[handle] if handle in self._peer_handles else None
         if peer_handles is None:
             return local_fetch()
         peer_fns = [(lambda c, ph=ph: peer_fetch(c, ph)) for ph in peer_handles]
@@ -162,11 +162,11 @@ class _SpmdHandleProxyMixin:
         """Two-phase non-blocking fetch preventing multi-host process_allgather deadlocks."""
         self._coord._require_not_tainted(op_name)
         with self._map_lock:
-            peer_handles = self._peer_handles.get(handle)
+            peer_handles = self._peer_handles[handle] if handle in self._peer_handles else None
         if peer_handles is None:
             probe_ack = local_probe()
-            if not bool(probe_ack.get("ready")):
-                return {"ready": False, "handle": handle, "in_flight": probe_ack.get("in_flight", 0), "unconfirmed": probe_ack.get("unconfirmed", 0)}
+            if not bool(probe_ack["ready"] if "ready" in probe_ack else False):
+                return {"ready": False, "handle": handle, "in_flight": probe_ack["in_flight"] if "in_flight" in probe_ack else 0, "unconfirmed": probe_ack["unconfirmed"] if "unconfirmed" in probe_ack else 0}
             return local_fetch()
         probe_fns = [(lambda c, ph=ph: peer_probe(c, ph)) for ph in peer_handles]
         try:
@@ -175,11 +175,11 @@ class _SpmdHandleProxyMixin:
             self._pop_handle_maps(handle)
             raise
         local_probe_ack = probe_results[0]
-        if not (bool(local_probe_ack.get("ready")) and all(bool(r.get("ready")) for r in probe_results[1:])):
+        if not (bool(local_probe_ack["ready"] if "ready" in local_probe_ack else False) and all(bool(r["ready"] if "ready" in r else False) for r in probe_results[1:])):
             return {
                 "ready": False, "handle": handle,
-                "in_flight": local_probe_ack.get("in_flight", 0),
-                "unconfirmed": local_probe_ack.get("unconfirmed", 0),
+                "in_flight": local_probe_ack["in_flight"] if "in_flight" in local_probe_ack else 0,
+                "unconfirmed": local_probe_ack["unconfirmed"] if "unconfirmed" in local_probe_ack else 0,
             }
         return self._fetch_lockstep(op_name, handle, local_fetch, peer_fetch)
 
@@ -189,15 +189,15 @@ class _SpmdHandleProxyMixin:
     ) -> Dict[str, Any]:
         self._coord._require_not_tainted(op_name)
         with self._map_lock:
-            peer_handles = self._peer_handles.get(handle)
+            peer_handles = self._peer_handles[handle] if handle in self._peer_handles else None
         if peer_handles is None:
             return local_probe()
         probe_fns = [(lambda c, ph=ph: peer_probe(c, ph)) for ph in peer_handles]
         results = self._coord._fanout_per_peer(local_probe, probe_fns, op_name=op_name)
         local_ack = results[0]
         return {
-            "ready": bool(local_ack.get("ready")) and all(bool(r.get("ready")) for r in results[1:]),
-            "handle": handle, "in_flight": local_ack.get("in_flight", 0), "unconfirmed": local_ack.get("unconfirmed", 0),
+            "ready": bool(local_ack["ready"] if "ready" in local_ack else False) and all(bool(r["ready"] if "ready" in r else False) for r in results[1:]),
+            "handle": handle, "in_flight": local_ack["in_flight"] if "in_flight" in local_ack else 0, "unconfirmed": local_ack["unconfirmed"] if "unconfirmed" in local_ack else 0,
         }
 
 
@@ -209,7 +209,7 @@ class _SpmdAsyncChainProxy(_SpmdHandleProxyMixin, ad.AsyncForwardChain):
         self._init_proxy_maps(coordinator, local_chain)
 
     def submit(self, inputs: Dict[str, Any]) -> int:
-        window = int(inputs.get(protocol.INPUT_CLIENT_WINDOW, protocol.DEFAULT_CLIENT_WINDOW) or protocol.DEFAULT_CLIENT_WINDOW)
+        window = int((inputs[protocol.INPUT_CLIENT_WINDOW] if protocol.INPUT_CLIENT_WINDOW in inputs else protocol.DEFAULT_CLIENT_WINDOW) or protocol.DEFAULT_CLIENT_WINDOW)
         return self._submit_lockstep(
             "forward_submit", lambda: self._local.submit(inputs),
             lambda c: c.forward_submit(inputs, client_window=window), peer_reset_method=protocol.METHOD_FORWARD_RESET,

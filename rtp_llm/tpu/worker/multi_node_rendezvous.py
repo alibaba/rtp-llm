@@ -28,10 +28,10 @@ class MultiNodeRendezvous:
 
     @classmethod
     def from_config(cls, cfg: Dict[str, Any]) -> "MultiNodeRendezvous":
-        rdv = cfg.get("rendezvous") if type(cfg.get("rendezvous")) is dict else {}
+        rdv = cfg["rendezvous"] if ("rendezvous" in cfg and type(cfg["rendezvous"]) is dict) else {}
 
         def _pick(k1: str, k2: str, env: str) -> str:
-            return str(rdv.get(k1) or cfg.get(k2) or os.environ.get(env, ""))
+            return str((rdv[k1] if k1 in rdv else None) or (cfg[k2] if k2 in cfg else None) or (os.environ[env] if env in os.environ else ""))
 
         return cls(
             put_url=_pick("put_url", "rendezvous_put_url", "TPU_E2E_RENDEZVOUS_PUT_URL"),

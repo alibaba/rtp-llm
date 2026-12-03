@@ -168,7 +168,7 @@ class DeviceHiddenHandle:
 
 
 def materialize_wire_response(resp: Dict[str, Any]) -> Dict[str, Any]:
-    hs = resp.get("hidden_states")
+    hs = resp["hidden_states"] if "hidden_states" in resp else None
     if type(hs) is tuple and len(hs) == 3 and type(hs[0]) is DeviceHiddenHandle:
         return {**resp, "hidden_states": hs[0].materialize()}
     if type(hs) is DeviceHiddenHandle:

@@ -151,7 +151,7 @@ def lowtok_ep_moe_decode_shared(
     n_exp, t_all = int(lg_f32.shape[1]), t_loc * ep_s
     if pack_logits_ag:
         pk = lax.all_gather(jnp.concatenate([lax.bitcast_convert_type(h_bf, jnp.uint16), lax.bitcast_convert_type(lg_f32, jnp.uint16).reshape(t_loc, 2 * n_exp)], axis=1), ep_axis, axis=0, tiled=True)
-        h_all, lg_all = lax.bitcast_convert_type(pk[:, :hidden], bf16), lax.bitcast_convert_type(pk[:, hidden:].reshape(t_all, n_exp, 2), f32)
+        h_all, lg_all = lax.bitcast_convert_type(pk[:, :hidden], bf16), lax.bitcast_convert_type(pk[:, hidden:].reshape(t_all, n_exp, 2), f32).reshape(t_all, n_exp)
     else:
         h_all, lg_all = lax.all_gather(h_bf, ep_axis, axis=0, tiled=True), lax.all_gather(lg_f32, ep_axis, axis=0, tiled=True)
     r_i32 = jnp.asarray(rank, jnp.int32).reshape(())
@@ -169,10 +169,13 @@ def lowtok_ep_moe_decode_shared(
 
 
 def _decode_rhs_quant_info(w13: Any, w2: Any, s13: Any, s2: Any, jnp: Any) -> Tuple[Any, Any, bool, Any, Any, bool]:
-    f4_dt, s13_4, s2_4 = jnp.float4_e2m1fn, _scale_4d(s13, jnp), _scale_4d(s2, jnp)
-    if w13.dtype == f4_dt and w2.dtype == f4_dt:
+    f4_dt = jnp.float4_e2m1fn if "float4_e2m1fn" in dir(jnp) else None
+    s13_4, s2_4 = _scale_4d(s13, jnp), _scale_4d(s2, jnp)
+    if f4_dt is None and w13.dtype in (jnp.uint8, jnp.uint32) and w2.dtype in (jnp.uint8, jnp.uint32):
+        return None, None, False, s13_4, s2_4, True
+    if f4_dt is not None and w13.dtype == f4_dt and w2.dtype == f4_dt:
         return jnp.dtype(f4_dt), jnp.dtype(jnp.float8_e4m3fn), True, s13_4, s2_4, False
-    if w13.dtype == jnp.uint32 and w2.dtype == jnp.uint32:
+    if f4_dt is not None and w13.dtype == jnp.uint32 and w2.dtype == jnp.uint32:
         return jnp.dtype(f4_dt), None, True, s13_4, s2_4, False
     if w13.dtype == jnp.float8_e4m3fn and s13_4 is not None:
         can_lq = (int(w13.shape[1]) // max(1, int(s13_4.shape[1]))) >= 256
@@ -195,9 +198,11 @@ def ep_moe_w4a8_decode_sc(
     from rtp_llm.tpu.worker.kernels.mxfp_moe.spmd_ep_w4a8 import _dequant_packed_fp4_cpu, _weight_k_dim
     f32, bf16, i32 = jnp.float32, jnp.bfloat16, jnp.int32
     t_loc, hidden, ep_s = int(h_loc.shape[0]), int(h_loc.shape[1]), max(1, int(ep_size))
+    if t_loc == 0:
+        return jnp.zeros_like(h_loc)
     t_all, e_l, topk = t_loc * ep_s, int(w13.shape[0]), int(topk_ids.shape[1])
     n_slots = t_all * topk
-    if ep_s > 1 and ep_axis is not None:
+    if ep_s > 1 and bool(ep_axis):
         ag = lax.all_gather(jnp.concatenate([lax.bitcast_convert_type(jnp.asarray(h_loc, bf16), jnp.uint16), lax.bitcast_convert_type(topk_w.astype(bf16), jnp.uint16), topk_ids.astype(jnp.uint16)], axis=1), ep_axis, axis=0, tiled=True)
         h_full, wts_flat, ids_flat, start = lax.bitcast_convert_type(ag[:, :hidden], bf16), lax.bitcast_convert_type(ag[:, hidden : hidden + topk], bf16).astype(f32).reshape(n_slots), ag[:, hidden + topk :].astype(i32).reshape(n_slots), lax.axis_index(ep_axis) * i32(e_l)
     else:
@@ -238,7 +243,7 @@ def ep_moe_w4a8_decode_sc(
         return jnp.zeros((t_all + 1, hidden), bf16).at[jnp.where(valid, tok_s, i32(t_all))].add(upd, mode="drop")[:t_all]
 
     routed_full = lax.cond(n_loc <= m_cap, lambda _: _run_cap(m_cap), lambda _: _run_cap(n_slots), None) if m_cap < n_slots else _run_cap(n_slots)
-    return (lax.psum_scatter(routed_full, ep_axis, scatter_dimension=0, tiled=True) if (ep_s > 1 and ep_axis is not None) else routed_full).astype(h_loc.dtype)
+    return (lax.psum_scatter(routed_full, ep_axis, scatter_dimension=0, tiled=True) if (ep_s > 1 and bool(ep_axis)) else routed_full).astype(h_loc.dtype)
 
 
 def shared_expert_swiglu_decode(
@@ -286,17 +291,89 @@ def ragged_a2a_schedule(jnp: Any, lax: Any, topk_ids: Any, topk_w: Any, *, e_loc
     return order, s_eid, s_tok, s_wt, n_ranks, send_sizes, input_offsets, output_offsets, recv_sizes, recv_offsets, out_back_offsets
 
 
+def _has_ragged_a2a(jax_mod: Any) -> bool:
+    """Return True when ``jax_mod.lax.ragged_all_to_all`` is available."""
+    if jax_mod is None or "lax" not in dir(jax_mod):
+        return False
+    lax_mod = jax_mod.lax
+    return lax_mod is not None and "ragged_all_to_all" in dir(lax_mod) and lax_mod.ragged_all_to_all is not None
+
+
+def _local_w4a8_prefill(
+    h_loc: Any, topk_w: Any, topk_ids: Any, w13: Any, s13: Any, w2: Any, s2: Any, *,
+    activation: str = "silu",
+) -> Any:
+    """Single-rank non-collective W4A8/FP8/BF16 MoE prefill matching ``ep_moe_w4a8_prefill`` semantics."""
+    import jax.numpy as jnp
+    from jax import lax
+    from rtp_llm.tpu.worker.kernels.gmm import gmm_moe_adapter
+    from rtp_llm.tpu.worker.kernels.gmm.combine_dispatch import counting_sort_positions
+    from rtp_llm.tpu.worker.kernels.gmm.tokamax_adapter import tokamax_gmm_call
+    from rtp_llm.tpu.worker.kernels.mxfp_moe.kernels import apply_moe_activation
+    from rtp_llm.tpu.worker.kernels.mxfp_moe.spmd_ep_w4a8 import (
+        _quant_act_fp8_row, _rhs_quant_info, _run_two_gmm, _weight_k_dim,
+    )
+
+    t_loc, hidden = int(h_loc.shape[0]), int(h_loc.shape[1])
+    if t_loc == 0:
+        return jnp.zeros_like(h_loc)
+    e_l, topk = int(w13.shape[0]), int(topk_ids.shape[1])
+    n_slots = t_loc * topk
+    x_q, x_sc = _quant_act_fp8_row(h_loc, jnp)
+    wts_flat, ids_flat = topk_w.reshape(-1).astype(jnp.float32), topk_ids.reshape(-1).astype(jnp.int32)
+    is_local = (ids_flat >= 0) & (ids_flat < e_l) & (wts_flat != jnp.float32(0.0))
+    key = jnp.where(is_local, ids_flat, jnp.int32(e_l))
+    slots_rng = jnp.arange(n_slots, dtype=jnp.int32)
+    if n_slots < 65536 and e_l < 32767:
+        sl_s = lax.sort((key << jnp.int32(16)) | slots_rng, dimension=0) & jnp.int32(0xFFFF)
+        gs = jnp.bincount(key, length=e_l + 1)[:e_l].astype(jnp.int32)
+    else:
+        pos_cs, counts_cs = counting_sort_positions(key, e_l + 1) if n_slots <= 8192 else (None, None)
+        if pos_cs is not None and counts_cs is not None:
+            sl_s = jnp.zeros((n_slots,), dtype=jnp.int32).at[pos_cs].set(slots_rng)
+            gs = counts_cs[:e_l].astype(jnp.int32)
+        else:
+            _, sl_s = lax.sort_key_val(key, slots_rng, dimension=0)
+            gs = jnp.bincount(key, length=e_l + 1)[:e_l].astype(jnp.int32)
+    rhs_q_dt, lhs_q_dt, maybe_qlhs, s13_4, s2_4, cpu_packed = _rhs_quant_info(w13, w2, s13, s2, jnp)
+    pad_h = max(0, _weight_k_dim(w13, s13_4, rhs_q_dt, gmm_moe_adapter, cpu_packed) - hidden)
+    tok_s = sl_s // jnp.int32(topk)
+    h_s = (x_q[tok_s].astype(jnp.bfloat16) * x_sc[tok_s]).astype(jnp.bfloat16)
+    if pad_h > 0:
+        h_s = jnp.pad(h_s, ((0, 0), (0, pad_h)))
+    out2 = _run_two_gmm(
+        h_s, w13, s13_4, w2, s2_4, gs, activation, rhs_q_dt, lhs_q_dt, maybe_qlhs, cpu_packed,
+        tokamax_gmm_call, apply_moe_activation, jnp,
+    )[:, :hidden]
+    valid_c = jnp.arange(n_slots, dtype=jnp.int32) < jnp.sum(gs, dtype=jnp.int32)
+    wts_c = jnp.where(valid_c, wts_flat[sl_s], jnp.float32(0.0))
+    tok_dst = jnp.where(valid_c, tok_s, jnp.int32(t_loc))
+    upd = (out2.astype(jnp.float32) * wts_c[:, None]).astype(jnp.bfloat16)
+    return jnp.zeros((t_loc + 1, hidden), jnp.bfloat16).at[tok_dst].add(upd, mode="drop")[:t_loc].astype(h_loc.dtype)
+
+
+def _ragged_prefill_m_cap(buf_cap: int, n_ranks: int, m_cap: Optional[int] = None) -> int:
+    """Compute compacted row capacity ``m_cap`` (aligned to 128, <= ``buf_cap``) for FP8 EP ragged prefill."""
+    if m_cap is not None:
+        return min(buf_cap, max(1, int(m_cap)))
+    n_pair = (buf_cap + max(1, n_ranks) - 1) // max(1, n_ranks)
+    headroom = max(128, n_pair // 4)
+    return min(buf_cap, max(128, ((n_pair + headroom + 127) // 128) * 128))
+
+
 def fp8_ep_moe_prefill_ragged(
     jnp: Any, lax: Any, h_loc: Any, topk_w: Any, topk_ids: Any, w13: Any, w2: Any, s13: Any, s2: Any, *,
-    ep_axis: str, ep_size: int, activation: str = "silu",
+    ep_axis: str, ep_size: int, activation: str = "silu", m_cap: Optional[int] = None,
 ) -> Any:
-    """Sparse ``jax.lax.ragged_all_to_all`` + ``tokamax_gmm_call`` FP8 EP MoE prefill."""
+    """Sparse ``jax.lax.ragged_all_to_all`` + ``tokamax_gmm_call`` FP8 EP MoE prefill with ``m_cap`` compaction."""
     import jax
+    if int(h_loc.shape[0]) == 0:
+        return jnp.zeros((0, int(h_loc.shape[1])), dtype=jnp.float32)
     from rtp_llm.tpu.worker.kernels.gmm.tokamax_adapter import tokamax_gmm_call
     from rtp_llm.tpu.worker.kernels.mxfp_moe.kernels import apply_moe_activation
     from rtp_llm.tpu.worker.modules.base.linear import quantize_act_fp8
-    if str(jax.default_backend()) != "tpu" or int(ep_size) <= 1:
-        return w4a8_ep_moe_prefill_dispatch(h_loc, topk_w, topk_ids, w13, s13, w2, s2, ep_axis=ep_axis, ep_size=int(ep_size), activation=activation)
+    if str(jax.default_backend()) != "tpu" or not _has_ragged_a2a(jax) or int(ep_size) <= 1 or not ep_axis:
+        return w4a8_ep_moe_prefill_dispatch(h_loc, topk_w, topk_ids, w13, s13, w2, s2, ep_axis=(ep_axis or ""), ep_size=int(ep_size), activation=activation)
     f32, bf16, i32, f8 = jnp.float32, jnp.bfloat16, jnp.int32, jnp.float8_e4m3fn
     e_loc, t_loc, h_dim, topk = int(w13.shape[0]), int(h_loc.shape[0]), int(h_loc.shape[1]), int(topk_ids.shape[1])
     n_pair = t_loc * topk
@@ -306,16 +383,37 @@ def fp8_ep_moe_prefill_ragged(
     recv_xq = lax.ragged_all_to_all(x_q[s_tok], jnp.zeros((buf_cap, h_dim), f8), in_off, send_sz, out_off, recv_sz, axis_name=ep_axis)
     recv_xs = lax.ragged_all_to_all(x_sc[s_tok], jnp.ones((buf_cap, 1), bf16), in_off, send_sz, out_off, recv_sz, axis_name=ep_axis)
     recv_eid = lax.ragged_all_to_all(s_eid, jnp.zeros((buf_cap,), i32), in_off, send_sz, out_off, recv_sz, axis_name=ep_axis)
-    sort_key = jnp.where(jnp.arange(buf_cap, dtype=i32) < jnp.sum(recv_sz), recv_eid, i32(e_loc))
-    r_order, group_sizes = jnp.argsort(sort_key, stable=True), jnp.bincount(sort_key, length=e_loc + 1)[:e_loc].astype(i32)
-    h_sorted = (recv_xq[r_order].astype(bf16) * recv_xs[r_order]).astype(bf16)
-    can_fuse, inter = (int(w13.shape[-1]) % 256) == 0, int(w2.shape[1])
-    gmm_kw = dict(rhs_bias=None, group_sizes=group_sizes, out_dtype=bf16, maybe_quantize_lhs=True, lhs_quant_dtype=f8, rhs_quant_dtype=f8, use_tokamax=True, multi_core=True)
-    out1 = tokamax_gmm_call(lhs=h_sorted, rhs=w13, rhs_scale=_scale_4d(s13, jnp), fuse_act=(activation if can_fuse else None), **gmm_kw)
-    if not can_fuse:
-        out1 = apply_moe_activation(out1, activation=activation)
-    y_sorted = tokamax_gmm_call(lhs=(out1 if int(out1.shape[1]) == inter else out1[:, :inter]), rhs=w2, rhs_scale=_scale_4d(s2, jnp), fuse_act=None, **gmm_kw)
-    y_back = lax.ragged_all_to_all(jnp.zeros((buf_cap, h_dim), dtype=bf16).at[r_order].set(y_sorted), jnp.zeros((n_pair, h_dim), bf16), recv_off, recv_sz, back_off, send_sz, axis_name=ep_axis)
+    total_recv = jnp.sum(recv_sz, dtype=i32)
+    cap_eff = _ragged_prefill_m_cap(buf_cap, n_ranks, m_cap)
+    mid_cap = min(buf_cap, ((cap_eff * 2 + 127) // 128) * 128) if m_cap is None else buf_cap
+    inter = int(w2.shape[1])
+    s13_4, s2_4 = _scale_4d(s13, jnp), _scale_4d(s2, jnp)
+
+    def _run_cap(cap: int) -> Any:
+        valid = jnp.arange(cap, dtype=i32) < total_recv
+        sort_key = jnp.where(valid, recv_eid[:cap], i32(e_loc))
+        r_order = jnp.argsort(sort_key, stable=True)
+        group_sizes = jnp.bincount(sort_key, length=e_loc + 1)[:e_loc].astype(i32)
+        xq_sorted = recv_xq[:cap][r_order]
+        xs_sorted = recv_xs[:cap][r_order].astype(f32)
+        raw1 = tokamax_gmm_call(
+            lhs=xq_sorted, rhs=w13, rhs_scale=s13_4, rhs_bias=None, group_sizes=group_sizes,
+            fuse_act=None, out_dtype=bf16, maybe_quantize_lhs=False, lhs_quant_dtype=None,
+            rhs_quant_dtype=f8, use_tokamax=True, multi_core=True,
+        )
+        out1 = apply_moe_activation(raw1.astype(f32) * xs_sorted, activation=activation).astype(bf16)
+        gmm_kw = dict(rhs_bias=None, group_sizes=group_sizes, out_dtype=bf16, maybe_quantize_lhs=True, lhs_quant_dtype=f8, rhs_quant_dtype=f8, use_tokamax=True, multi_core=True)
+        y_sorted = tokamax_gmm_call(lhs=(out1 if int(out1.shape[1]) == inter else out1[:, :inter]), rhs=w2, rhs_scale=s2_4, fuse_act=None, **gmm_kw)
+        y_s = jnp.where(valid[:, None], y_sorted, bf16(0.0))
+        y_u = y_s[jnp.argsort(r_order)]
+        return jnp.concatenate([y_u, jnp.zeros((buf_cap - cap, h_dim), dtype=bf16)], axis=0) if cap < buf_cap else y_u
+
+    if cap_eff < mid_cap < buf_cap:
+        b_idx = jnp.where(total_recv <= cap_eff, i32(0), jnp.where(total_recv <= mid_cap, i32(1), i32(2)))
+        y_recv = lax.switch(b_idx, (lambda _: _run_cap(cap_eff), lambda _: _run_cap(mid_cap), lambda _: _run_cap(buf_cap)), None)
+    else:
+        y_recv = lax.cond(total_recv <= cap_eff, lambda _: _run_cap(cap_eff), lambda _: _run_cap(buf_cap), None) if cap_eff < buf_cap else _run_cap(buf_cap)
+    y_back = lax.ragged_all_to_all(y_recv, jnp.zeros((n_pair, h_dim), bf16), recv_off, recv_sz, back_off, send_sz, axis_name=ep_axis)
     return jnp.zeros((t_loc, h_dim), dtype=f32).at[s_tok].add(y_back.astype(f32) * s_wt[:, None])
 
 
@@ -326,9 +424,14 @@ def w4a8_ep_moe_prefill_dispatch(
 ) -> Any:
     """Dispatch W4A8/MXFP4 EP prefill to ``ep_dispatch_mxfp8_ragged_a2a`` on TPU or packed-AG fallback."""
     import jax, jax.numpy as jnp
+    if int(h_loc.shape[0]) == 0:
+        return jnp.zeros_like(h_loc)
     from rtp_llm.tpu.worker.kernels.mxfp_moe import ep_moe_w4a8_prefill
-    f4_dt, hidden, inter = jnp.float4_e2m1fn, int(h_loc.shape[1]), int(w2.shape[1])
-    if prefer_ragged_a2a and str(jax.default_backend()) == "tpu" and int(ep_size) > 1 and w13.dtype == f4_dt and (hidden % 32) == 0 and (inter % 32) == 0 and s13 is not None and s2 is not None:
+    if int(ep_size) <= 1 or not ep_axis:
+        return _local_w4a8_prefill(h_loc, topk_w, topk_ids, w13, s13, w2, s2, activation=activation)
+    f4_dt = jnp.float4_e2m1fn if "float4_e2m1fn" in dir(jnp) else None
+    hidden, inter = int(h_loc.shape[1]), int(w2.shape[1])
+    if prefer_ragged_a2a and str(jax.default_backend()) == "tpu" and _has_ragged_a2a(jax) and f4_dt is not None and w13.dtype == f4_dt and (hidden % 32) == 0 and (inter % 32) == 0 and s13 is not None and s2 is not None:
         from rtp_llm.tpu.worker.kernels.mxfp_moe.ep_dispatch import ep_dispatch_mxfp8_ragged_a2a
         is_blk = s13.dtype in (jnp.bfloat16, jnp.float32)
         g_mode = "tokamax_fused" if (is_blk and (2 * inter) % 256 == 0) else ("tokamax" if is_blk else "pallas_gmm")
@@ -393,8 +496,10 @@ def ep_moe_allgather_gmm(
                 from rtp_llm.tpu.worker.kernels.gmm import combine_dispatch, fused_moe_gmm_local, gmm_moe_adapter, tokamax_adapter
                 e_local = int(w13.shape[0])
                 h_in, exp_start = (h_full if h_scale is not None else h_full.astype(bf16)), (ep_rank * i32(e_local)).astype(i32)
-                is_fp4_w = jnp.issubdtype(w13.dtype, jnp.floating) and jax.dtypes.itemsize_bits(w13.dtype) == 4
-                q_dt = jnp.float4_e2m1fn if (w13.dtype in (jnp.uint8, jnp.uint32) or is_fp4_w) else None
+                f4_dt = jnp.float4_e2m1fn if "float4_e2m1fn" in dir(jnp) else None
+                w13_bits = jax.dtypes.itemsize_bits(w13.dtype) if "itemsize_bits" in dir(jax.dtypes) else (4 if (f4_dt is not None and w13.dtype == f4_dt) else 8)
+                is_fp4_w = jnp.issubdtype(w13.dtype, jnp.floating) and w13_bits == 4
+                q_dt = f4_dt if (f4_dt is not None and (w13.dtype in (jnp.uint8, jnp.uint32) or is_fp4_w)) else None
                 kw_lhs = {"lhs_quant_dtype": jnp.dtype(jnp.float8_e4m3fn)} if is_fp4_w else {}
                 _call_gmm = lambda hx, wts, ids, tk: fused_moe_gmm_local(hx, w13, w2, s13, s2, wts.astype(f32), ids.astype(i32), topk=tk, activation=activation, experts_start=exp_start, num_experts=e_local, rhs_quant_dtype=q_dt, use_tokamax=True, multi_core=True).astype(f32)
                 t_glob, k_top = int(h_in.shape[0]), int(wts_full.shape[-1])
@@ -428,7 +533,7 @@ def ep_moe_allgather_gmm(
         e_local = int(w13.shape[0] if w13 is not None else w1.shape[0])
         return _moe_local_fori(deq(h_full, h_scale), wts_full, ids_full, ep_rank * i32(e_local), w13=w13, w2=w2, s13=s13, s2=s2, w1=w1, w3=w3, clamp_limit=clamp_limit, gmm_rhs_pre=gmm_rhs_pre, jax=jax, jnp=jnp)
 
-    if int(ep_size) > 1 and ep_axis is not None:
+    if int(ep_size) > 1 and bool(ep_axis):
         if tp_axis is not None and int(tp_size) > 1 and ep_axis == tp_axis:
             return lax.psum(_local(h_local, topk_w, topk_ids, lax.axis_index(ep_axis)), ep_axis).astype(h_local.dtype)
         return sp.ep_moe_allgather_psum_scatter(h_local.astype(bf16) if str(jax.default_backend()) == "tpu" else h_local, topk_w, topk_ids, _local, ep_axis).astype(h_local.dtype)

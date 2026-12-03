@@ -4,7 +4,9 @@ import atexit
 import fcntl
 import logging
 import os
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -31,7 +33,7 @@ MODEL_TYPE_TO_RUNNER: Dict[str, str] = {
     "qwen_3_5_tpu": "qwen35", "qwen_3_5_dense_tpu": "qwen35", "qwen_3_5_tpu_mtp": "qwen35",
     "qwen_4_exp_tpu": "qwen38", "qwen_4_exp_tpu_mtp": "qwen38",
     "glm_53_tpu": "glm53", "glm_53_tpu_mtp": "glm53",
-    "glm_5_tpu": "glm5", "glm_5_tpu_mtp": "glm5",
+    "glm_5_tpu": "glm5",
     "kimi_linear_tpu": "kimi", "kimi_linear_tpu_mtp": "kimi",
     "dsv_41_tpu": "dsv41", "dsv_41_tpu_dspark": "dsv41",
     "dsv_32_tpu": "dsv32", "dsv_32_tpu_mtp": "dsv32",
@@ -44,7 +46,7 @@ class TpuSpawnError(RuntimeError):
 
 
 def _env_str(name: str, default: Optional[str] = None) -> Optional[str]:
-    val = os.environ.get(name)
+    val = os.environ[name] if name in os.environ else None
     return default if val is None or val == "" else val
 
 
@@ -97,13 +99,13 @@ def resolve_worker_python(python_path: Optional[str] = None) -> str:
 
 
 def resolve_jit_cache_dir(explicit: Optional[str] = None) -> Optional[str]:
-    val = ((explicit if explicit is not None else os.environ.get("JAX_COMPILATION_CACHE_DIR")) or "").strip()
+    val = ((explicit if explicit is not None else (os.environ["JAX_COMPILATION_CACHE_DIR"] if "JAX_COMPILATION_CACHE_DIR" in os.environ else None)) or "").strip()
     return os.path.expanduser(val) if val else None
 
 
 def merge_jit_cache_init_config(extra: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     merged = dict(extra) if extra else {}
-    if not merged.get("jit_cache_dir") and merged.get("jit_cache") is not False and (d := resolve_jit_cache_dir()):
+    if not ("jit_cache_dir" in merged and merged["jit_cache_dir"]) and ("jit_cache" not in merged or merged["jit_cache"] is not False) and (d := resolve_jit_cache_dir()):
         merged["jit_cache_dir"] = d
     return merged or None
 
@@ -148,16 +150,19 @@ def read_log_tail(path: str, lines: int = 30, max_bytes: int = 8 * 1024) -> str:
 def resolve_runner_for_model_type(model_type: Optional[str] = None, *, pp_size: int = 1, extra_init_config: Optional[Dict[str, Any]] = None, runner: Optional[str] = None) -> Optional[str]:
     if (explicit := runner if runner is not None else cfg_str(None, "worker_runner")):
         return explicit
-    if (mapped := MODEL_TYPE_TO_RUNNER.get(str(model_type or "").strip())) is None:
+    mt_key = str(model_type or "").strip()
+    if mt_key not in MODEL_TYPE_TO_RUNNER:
         return None
-    if pp_size > 1 and extra_init_config is not None and (extra_init_config.get("stage1_host") or cfg_str(None, "stage1_host")):
-        extra_init_config.setdefault("inner_runner", mapped)
+    mapped = MODEL_TYPE_TO_RUNNER[mt_key]
+    if pp_size > 1:
+        if extra_init_config is not None:
+            extra_init_config.setdefault("inner_runner", mapped)
         return "pipeline"
     if pp_size <= 1 and extra_init_config is not None and mapped != "spmd":
-        raw_procs = extra_init_config.get("jax_num_processes")
+        raw_procs = extra_init_config["jax_num_processes"] if "jax_num_processes" in extra_init_config else None
         if raw_procs is None:
             raw_procs = cfg_str(None, "jax_num_processes")
-        raw_pid = extra_init_config.get("jax_process_id")
+        raw_pid = extra_init_config["jax_process_id"] if "jax_process_id" in extra_init_config else None
         if raw_pid is None:
             raw_pid = cfg_str(None, "jax_process_id")
         try:
@@ -221,7 +226,7 @@ class TpuWorkerSpec:
         spmd_coordinator_timeout_s: Optional[float] = None,
     ) -> "TpuWorkerSpec":
         init_cfg = dict(extra_init_config) if extra_init_config is not None else None
-        pp_size = int(init_cfg.get("pp_size", 1) or 1) if init_cfg else 1
+        pp_size = int((init_cfg["pp_size"] if "pp_size" in init_cfg else 1) or 1) if init_cfg else 1
         resolved_runner = (
             resolve_runner_for_model_type(
                 model_type, pp_size=pp_size, extra_init_config=init_cfg, runner=runner
@@ -235,8 +240,8 @@ class TpuWorkerSpec:
         def _pick(explicit: Any, key: str) -> Any:
             if explicit is not None:
                 return explicit
-            if extra_init_config is not None and extra_init_config.get(key) is not None:
-                return extra_init_config.get(key)
+            if extra_init_config is not None and key in extra_init_config and extra_init_config[key] is not None:
+                return extra_init_config[key]
             return cfg_value(None, key)
 
         raw_coord = _pick(jax_coordinator_address, "jax_coordinator_address")
@@ -340,6 +345,36 @@ class TpuWorkerHandle:
 
 _default_popen = lambda argv, env, **kw: subprocess.Popen(argv, env=env, **kw)
 _default_client_factory = lambda h, p, t: WorkerClient(h, p, timeout=t)
+_PR_SET_PDEATHSIG = 1
+
+
+def _make_pdeathsig_preexec(parent_pid: int) -> Optional[Callable[[], None]]:
+    """Build a Linux PR_SET_PDEATHSIG(SIGTERM) preexec_fn closing the fork->prctl race."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None)
+        prctl_fn = libc.prctl
+        prctl_fn.argtypes = (ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong)
+        prctl_fn.restype = ctypes.c_int
+    except Exception:  # noqa: BLE001
+        return None
+    sig = int(signal.SIGTERM)
+
+    def _preexec() -> None:
+        try:
+            prctl_fn(_PR_SET_PDEATHSIG, sig, 0, 0, 0)
+        except OSError:
+            return
+        if os.getppid() != parent_pid:
+            try:
+                os.kill(os.getpid(), sig)
+            except OSError:
+                pass
+            os._exit(128 + sig)
+
+    return _preexec
 
 
 def _close_quietly(client: Any) -> None:
@@ -439,8 +474,11 @@ class TpuWorkerSpawner:
     def spawn_process(self, page_size: int) -> subprocess.Popen:
         if self._proc is None:
             argv, env = self.spec.build_argv(), self.spec.build_child_env(page_size)
+            popen_kw: Dict[str, Any] = {"cwd": self.spec.cwd, "close_fds": True}
+            if (preexec := _make_pdeathsig_preexec(os.getpid())) is not None:
+                popen_kw["preexec_fn"] = preexec
             with open(self.spec.log_path, "ab") as log_fh:
-                self._proc = self._popen_factory(argv, env=env, stdout=log_fh, stderr=log_fh, cwd=self.spec.cwd, close_fds=True)
+                self._proc = self._popen_factory(argv, env=env, stdout=log_fh, stderr=log_fh, **popen_kw)
             LOGGER.info("TPU worker spawned pid=%s log=%s argv=%s", self.worker_pid, self.spec.log_path, argv)
         return self._proc
 
@@ -468,7 +506,7 @@ class TpuWorkerSpawner:
             finally:
                 _close_quietly(client)
             if health is not None:
-                if self._proc is not None and (type(hpid := health.get("pid") if type(health) is dict else None) is not int or hpid != self._proc.pid):
+                if self._proc is not None and (type(hpid := (health["pid"] if "pid" in health else None) if type(health) is dict else None) is not int or hpid != self._proc.pid):
                     raise TpuSpawnError(f"worker identity mismatch on {self.spec.host}:{self.spec.port}: health pid={hpid!r} != spawned pid={self._proc.pid}")
                 return health
             self._sleep(self.health_poll_s)
@@ -561,7 +599,7 @@ def ensure_worker(model_path: str, *, page_size: Optional[int] = None, num_block
         return _STATE.active.handle
     if spawner is None:
         init_extra = dict(extra_init_config) if extra_init_config is not None else {}
-        pp = int(init_extra.get("pp_size", 1) or 1)
+        pp = int((init_extra["pp_size"] if "pp_size" in init_extra else 1) or 1)
         resolved_runner = resolve_runner_for_model_type(
             model_type, pp_size=pp, extra_init_config=init_extra, runner=runner
         )
@@ -611,7 +649,7 @@ def wait_worker_ready(host: Optional[str] = None, port: Optional[int] = None, *,
                 info: Optional[Dict[str, Any]] = client.state()
             except Exception as exc:  # noqa: BLE001
                 last_err, info = exc, None
-            if type(info) is dict and info.get("state"):
+            if type(info) is dict and "state" in info and info["state"]:
                 return info
             if clock() >= deadline:
                 raise TpuSpawnError(f"worker readiness handshake timed out on {rh}:{rp} after {budget}s (last error: {last_err})")

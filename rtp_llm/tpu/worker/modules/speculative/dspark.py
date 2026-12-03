@@ -6,7 +6,7 @@ import json
 import math
 import os
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
 
 from rtp_llm.tpu.protocol import (
     INPUT_BLOCK_TABLES, INPUT_CU_SEQLENS, INPUT_POSITIONS, INPUT_Q_LENS,
@@ -18,19 +18,17 @@ from rtp_llm.tpu.worker.modules.speculative.mtp import (
 
 __all__ = [
     "DSPARK_DTYPE_STR", "DSPARK_NUM_BLOCKS_KEY", "DSPARK_NUM_LAYERS_KEY", "DSPARK_PHASE_COMMIT", "DSPARK_PHASE_KEY",
-    "DSPARK_PHASE_PROPOSE", "DSPARK_TARGET_LAYER_IDS_KEY", "DsparkConfig", "DsparkDraftPoolSpec", "DsparkJaxPool",
-    "DsparkJaxProposer", "DsparkPhaseGeometry", "compiled_dspark_noncausal_attention",
-    "dspark_commit_kv_write_jax", "dspark_commit_row_slots", "dspark_noncausal_attention_jax",
-    "dspark_phase_geometry", "dspark_query_width", "dspark_target_layer_ids", "forward_dspark_payload",
-    "random_dspark_weights_jax", "reset_dspark_compile_cache", "shard_dspark_weights_spmd",
+    "DSPARK_PHASE_PROPOSE", "DSPARK_TARGET_LAYER_IDS_KEY", "DsparkConfig", "DsparkDraftPoolSpec",
+    "DsparkDraftWeights", "DsparkGqaLayerWeights", "DsparkJaxPool", "DsparkJaxProposer",
+    "DsparkMhcAttnWeights", "DsparkMhcFfnWeights", "DsparkMhcHcWeights", "DsparkMhcLayerWeights",
+    "DsparkMhcNormWeights", "DsparkMhcWeights", "DsparkPhaseGeometry",
+    "compiled_dspark_noncausal_attention", "dspark_commit_kv_write_jax", "dspark_commit_row_slots",
+    "dspark_noncausal_attention_jax", "dspark_phase_geometry", "dspark_query_width",
+    "dspark_target_layer_ids", "forward_dspark_payload", "random_dspark_weights_jax",
     "validate_dspark_phase", "validate_dspark_pool_writes",
 ]
 
 _DSPARK_COMPILE_CACHE: Dict[Any, Any] = {}
-
-
-def reset_dspark_compile_cache() -> None:
-    _DSPARK_COMPILE_CACHE.clear()
 
 DSPARK_DTYPE_STR, DSPARK_NUM_BLOCKS_KEY, DSPARK_NUM_LAYERS_KEY = "bfloat16", "dspark_num_blocks", "dspark_num_layers"
 DSPARK_TARGET_LAYER_IDS_KEY, DSPARK_PHASE_KEY = "dspark_target_layer_ids", "dspark_phase"
@@ -42,7 +40,7 @@ _DSPARK_OFF = "dspark {phase} requires DSpARK draft pool: config['dspark_num_blo
 
 def validate_dspark_phase(inputs: Mapping[str, Any]) -> Optional[str]:
     """Validate optional ``dspark_phase`` in forward inputs (None | 'propose' | 'commit')."""
-    if (raw := inputs.get(DSPARK_PHASE_KEY)) is None:
+    if DSPARK_PHASE_KEY not in inputs or (raw := inputs[DSPARK_PHASE_KEY]) is None:
         return None
     if type(raw) is not str or raw not in _VALID_PHASES:
         raise ValueError(f"{DSPARK_PHASE_KEY} must be one of {_VALID_PHASES}, got {raw!r}")
@@ -51,7 +49,7 @@ def validate_dspark_phase(inputs: Mapping[str, Any]) -> Optional[str]:
 
 def dspark_target_layer_ids(config: Mapping[str, Any], num_target_layers: int) -> Optional[List[int]]:
     """Parse strictly increasing target aux capture layer IDs within ``[0, num_target_layers)``."""
-    if (raw := config.get(DSPARK_TARGET_LAYER_IDS_KEY)) is None:
+    if DSPARK_TARGET_LAYER_IDS_KEY not in config or (raw := config[DSPARK_TARGET_LAYER_IDS_KEY]) is None:
         return None
     if type(raw) not in (list, tuple) or not raw:
         raise ValueError(f"{DSPARK_TARGET_LAYER_IDS_KEY} must be a non-empty list[int], got {raw!r}")
@@ -121,30 +119,62 @@ class DsparkConfig:
         """Derive ``DsparkConfig`` from ``<model_dir>/config.json`` for GQA or mHC models."""
         with open(os.path.join(model_dir, "config.json"), "r", encoding="utf-8") as fp:
             raw = json.load(fp)
-        t = raw.get("text_config", raw)
-        num_main = int(t.get("num_hidden_layers", 0))
-        ids_raw = target_layer_ids if target_layer_ids is not None else t.get(DSPARK_TARGET_LAYER_IDS_KEY)
+        t = raw["text_config"] if "text_config" in raw else raw
+        num_main = int(t["num_hidden_layers"] if "num_hidden_layers" in t else 0)
+        ids_raw = target_layer_ids if target_layer_ids is not None else (t[DSPARK_TARGET_LAYER_IDS_KEY] if DSPARK_TARGET_LAYER_IDS_KEY in t else None)
         if ids_raw is None:
             raise ValueError("dspark_target_layer_ids absent in both init config and model config.json")
         ids = tuple(int(v) for v in ids_raw)
         if not ids or any(ids[i] >= ids[i + 1] for i in range(len(ids) - 1)) or (num_main > 0 and ids[-1] >= num_main):
             raise ValueError(f"invalid dspark_target_layer_ids={ids} for num_main={num_main}")
         h, nh = int(t["hidden_size"]), int(t["num_attention_heads"])
-        if not bool(t.get("hc_mult", 1) > 1 or t.get("dspark_n_routed_experts") or t.get("o_lora_rank")):
-            return cls(h, nh, int(t["num_key_value_heads"]), int(t.get("head_dim", h // nh)), int(t["intermediate_size"]), int(t["vocab_size"]), float(t.get("rms_norm_eps", 1e-6)), float(t.get("rope_theta", 1e6)), bool(t.get("tie_word_embeddings", False)), int(num_layers), ids, arch="gqa")
-        sc = t.get("rope_scaling") or {}
+        is_mhc = (
+            (t["hc_mult"] if "hc_mult" in t else 1) > 1
+            or ("dspark_n_routed_experts" in t and t["dspark_n_routed_experts"])
+            or ("o_lora_rank" in t and t["o_lora_rank"])
+        )
+        if not bool(is_mhc):
+            return cls(
+                h, nh, int(t["num_key_value_heads"]),
+                int(t["head_dim"] if "head_dim" in t else h // nh),
+                int(t["intermediate_size"]), int(t["vocab_size"]),
+                float(t["rms_norm_eps"] if "rms_norm_eps" in t else 1e-6),
+                float(t["rope_theta"] if "rope_theta" in t else 1e6),
+                bool(t["tie_word_embeddings"] if "tie_word_embeddings" in t else False),
+                int(num_layers), ids, arch="gqa",
+            )
+        sc = (t["rope_scaling"] if "rope_scaling" in t else None) or {}
+        qk_hd = t["qk_head_dim"] if "qk_head_dim" in t else (t["head_dim"] if "head_dim" in t else 512)
+        moe_int = t["moe_intermediate_size"] if "moe_intermediate_size" in t else (t["intermediate_size"] if "intermediate_size" in t else h)
+        routed_n = t["dspark_n_routed_experts"] if "dspark_n_routed_experts" in t else (t["n_routed_experts"] if "n_routed_experts" in t else 0)
+        ep_tok = t["dspark_num_experts_per_tok"] if "dspark_num_experts_per_tok" in t else (t["num_experts_per_tok"] if "num_experts_per_tok" in t else 0)
         return cls(
-            h, nh, int(t.get("num_key_value_heads", 1)), int(t.get("qk_head_dim", t.get("head_dim", 512))),
-            int(t.get("moe_intermediate_size", t.get("intermediate_size", h))), int(t["vocab_size"]),
-            float(t.get("rms_norm_eps", 1e-20)), float(t.get("rope_theta", 10000.0)), bool(t.get("tie_word_embeddings", False)),
-            int(num_layers), ids, arch="mhc", q_lora_rank=int(t.get("q_lora_rank", 1280)), qk_rope_head_dim=int(t.get("qk_rope_head_dim", 64)),
-            o_lora_rank=int(t.get("o_lora_rank", 1024)), o_groups=int(t.get("o_groups", 8)), sliding_window=int(t.get("sliding_window", 128)),
-            rope_factor=float(sc.get("factor", 16.0)), rope_beta_fast=int(sc.get("beta_fast", 32)), rope_beta_slow=int(sc.get("beta_slow", 1)),
-            hc_mult=int(t.get("hc_mult", 4)), hc_sinkhorn_iters=int(t.get("hc_sinkhorn_iters", 20)), hc_eps=float(t.get("hc_eps", 1e-6)),
-            num_routed_experts=int(t.get("dspark_n_routed_experts", t.get("n_routed_experts", 0))), num_shared_experts=int(t.get("n_shared_experts", 1)),
-            num_experts_per_tok=int(t.get("dspark_num_experts_per_tok", t.get("num_experts_per_tok", 0))),
-            moe_intermediate_size=int(t.get("moe_intermediate_size", 2304)), routed_scaling_factor=float(t.get("routed_scaling_factor", 1.5)),
-            swiglu_limit=float(t.get("swiglu_limit", 10.0)), score_func=str(t.get("scoring_func", "sqrtsoftplus")), norm_topk_prob=bool(t.get("norm_topk_prob", True)),
+            h, nh,
+            int(t["num_key_value_heads"] if "num_key_value_heads" in t else 1),
+            int(qk_hd), int(moe_int), int(t["vocab_size"]),
+            float(t["rms_norm_eps"] if "rms_norm_eps" in t else 1e-20),
+            float(t["rope_theta"] if "rope_theta" in t else 10000.0),
+            bool(t["tie_word_embeddings"] if "tie_word_embeddings" in t else False),
+            int(num_layers), ids, arch="mhc",
+            q_lora_rank=int(t["q_lora_rank"] if "q_lora_rank" in t else 1280),
+            qk_rope_head_dim=int(t["qk_rope_head_dim"] if "qk_rope_head_dim" in t else 64),
+            o_lora_rank=int(t["o_lora_rank"] if "o_lora_rank" in t else 1024),
+            o_groups=int(t["o_groups"] if "o_groups" in t else 8),
+            sliding_window=int(t["sliding_window"] if "sliding_window" in t else 128),
+            rope_factor=float(sc["factor"] if "factor" in sc else 16.0),
+            rope_beta_fast=int(sc["beta_fast"] if "beta_fast" in sc else 32),
+            rope_beta_slow=int(sc["beta_slow"] if "beta_slow" in sc else 1),
+            hc_mult=int(t["hc_mult"] if "hc_mult" in t else 4),
+            hc_sinkhorn_iters=int(t["hc_sinkhorn_iters"] if "hc_sinkhorn_iters" in t else 20),
+            hc_eps=float(t["hc_eps"] if "hc_eps" in t else 1e-6),
+            num_routed_experts=int(routed_n),
+            num_shared_experts=int(t["n_shared_experts"] if "n_shared_experts" in t else 1),
+            num_experts_per_tok=int(ep_tok),
+            moe_intermediate_size=int(t["moe_intermediate_size"] if "moe_intermediate_size" in t else 2304),
+            routed_scaling_factor=float(t["routed_scaling_factor"] if "routed_scaling_factor" in t else 1.5),
+            swiglu_limit=float(t["swiglu_limit"] if "swiglu_limit" in t else 10.0),
+            score_func=str(t["scoring_func"] if "scoring_func" in t else "sqrtsoftplus"),
+            norm_topk_prob=bool(t["norm_topk_prob"] if "norm_topk_prob" in t else True),
         )
 
     @classmethod
@@ -201,7 +231,8 @@ class DsparkDraftPoolSpec:
     ) -> Optional["DsparkDraftPoolSpec"]:
         if (num_pages := parse_draft_pool_config(config, key=DSPARK_NUM_BLOCKS_KEY)) is None:
             return None
-        if type(raw_layers := config.get(DSPARK_NUM_LAYERS_KEY)) is not int or raw_layers < 1:
+        raw_layers = config[DSPARK_NUM_LAYERS_KEY] if DSPARK_NUM_LAYERS_KEY in config else None
+        if type(raw_layers) is not int or raw_layers < 1:
             raise ValueError(f"{DSPARK_NUM_LAYERS_KEY} must be int >= 1 when DSpARK is enabled, got {raw_layers!r}")
         if int(page_size) < 1 or int(phys_pad_tokens) < 0:
             raise ValueError(f"invalid page_size={page_size!r} or phys_pad_tokens={phys_pad_tokens!r}")
@@ -228,7 +259,7 @@ class DsparkPhaseGeometry:
 def dspark_phase_geometry(inputs: Mapping[str, Any]) -> DsparkPhaseGeometry:
     """Parse and validate standard forward payload into ``DsparkPhaseGeometry``."""
     token_ids = [int(t) for t in inputs[INPUT_TOKEN_IDS]]
-    raw_cu = inputs.get(INPUT_CU_SEQLENS) if inputs.get(INPUT_CU_SEQLENS) is not None else inputs.get("cu_q_lens")
+    raw_cu = inputs[INPUT_CU_SEQLENS] if INPUT_CU_SEQLENS in inputs and inputs[INPUT_CU_SEQLENS] is not None else (inputs["cu_q_lens"] if "cu_q_lens" in inputs else None)
     if raw_cu is None:
         raise ValueError(f"dspark_phase_geometry requires {INPUT_CU_SEQLENS!r}")
     cu_q, seq_lens, tables = [int(x) for x in raw_cu], [int(x) for x in inputs[INPUT_SEQ_LENS]], [[int(b) for b in r] for r in inputs[INPUT_BLOCK_TABLES]]
@@ -236,9 +267,9 @@ def dspark_phase_geometry(inputs: Mapping[str, Any]) -> DsparkPhaseGeometry:
     if len(cu_q) != n_seq + 1 or cu_q[0] != 0 or cu_q[-1] != n_tok or len(tables) != n_seq:
         raise ValueError(f"cu_q/block_tables mismatch (seqs={n_seq}, tokens={n_tok})")
     q_diff = [cu_q[i + 1] - cu_q[i] for i in range(n_seq)]
-    if (raw_q := inputs.get(INPUT_Q_LENS)) is not None and [int(q) for q in raw_q] != q_diff:
+    if INPUT_Q_LENS in inputs and (raw_q := inputs[INPUT_Q_LENS]) is not None and [int(q) for q in raw_q] != q_diff:
         raise ValueError(f"q_lens {list(raw_q)} != cu_q diff {q_diff}")
-    pos_in = inputs.get(INPUT_POSITIONS)
+    pos_in = inputs[INPUT_POSITIONS] if INPUT_POSITIONS in inputs else None
     positions = [seq_lens[i] + j for i in range(n_seq) for j in range(q_diff[i])] if pos_in is None else [int(p) for p in pos_in]
     if len(positions) != n_tok:
         raise ValueError(f"positions count {len(positions)} != total_tokens {n_tok}")
@@ -397,7 +428,9 @@ def compiled_dspark_noncausal_attention(
     use_rpa = ((cache_layer.ndim == 5 and jax.default_backend() == "tpu") if use_rpa_kernel is None else bool(use_rpa_kernel)) and cache_layer.ndim == 5
     kvl_np, cuq_np, bt_np, ws_np = _pack_noncausal_meta(kv_lens, cu_q, block_tables, ps, n_pages)
     ck = ("dspark_attn", tuple(int(s) for s in q.shape), tuple(int(s) for s in k.shape), tuple(int(s) for s in cache_layer.shape), cache_layer.dtype, tuple(bt_np.shape), ps, round(float(sm_scale), 8), bool(decode_only), bool(use_rpa), bool(donate_cache))
-    if (fn := _DSPARK_COMPILE_CACHE.get(ck)) is None:
+    if ck in _DSPARK_COMPILE_CACHE:
+        fn = _DSPARK_COMPILE_CACHE[ck]
+    else:
         kw: Dict[str, Any] = {"donate_argnums": (3,)} if donate_cache else {}
         fn = _DSPARK_COMPILE_CACHE.setdefault(
             ck,
@@ -440,7 +473,78 @@ class DsparkJaxPool:
         self._layers[idx] = updated
 
 
-def random_dspark_weights_jax(cfg: DsparkConfig, seed: int = 0, *, dtype_str: str = DSPARK_DTYPE_STR, include_embed: bool = True) -> Dict[str, Any]:
+class DsparkGqaLayerWeights(NamedTuple):
+    qkv: Any
+    context_kv: Any
+    o: Any
+    q_norm: Any
+    k_norm: Any
+    gate_up: Any
+    down: Any
+    ln1: Any
+    ln2: Any
+
+
+class DsparkDraftWeights(NamedTuple):
+    fc: Any
+    hidden_norm: Any
+    final_norm: Any
+    layers: Tuple[DsparkGqaLayerWeights, ...]
+    embed: Any = None
+
+
+class DsparkMhcAttnWeights(NamedTuple):
+    wq_a: Any
+    q_norm: Any
+    wq_b: Any
+    wkv: Any
+    kv_norm: Any
+    wo_a: Any
+    wo_b: Any
+    sink: Any
+    wo_a_scale: Any = None
+    wo_b_scale: Any = None
+
+
+class DsparkMhcNormWeights(NamedTuple):
+    attn_norm: Any
+    ffn_norm: Any
+
+
+class DsparkMhcHcWeights(NamedTuple):
+    attn_fn: Any
+    attn_scale: Any
+    attn_base: Any
+    ffn_fn: Any
+    ffn_scale: Any
+    ffn_base: Any
+
+
+class DsparkMhcFfnWeights(NamedTuple):
+    gate: Any
+    gate_bias: Any
+    shared: Tuple[Any, Any, Any]
+    experts: Tuple[Tuple[Any, Any, Any], ...]
+
+
+class DsparkMhcLayerWeights(NamedTuple):
+    attn: DsparkMhcAttnWeights
+    norms: DsparkMhcNormWeights
+    hc: DsparkMhcHcWeights
+    ffn: DsparkMhcFfnWeights
+
+
+class DsparkMhcWeights(NamedTuple):
+    main_proj: Any
+    main_norm: Any
+    final_norm: Any
+    layers: Tuple[DsparkMhcLayerWeights, ...]
+    embed: Any = None
+
+
+def random_dspark_weights_jax(
+    cfg: DsparkConfig, seed: int = 0, *, dtype_str: str = DSPARK_DTYPE_STR, include_embed: bool = True
+) -> Union[DsparkDraftWeights, DsparkMhcWeights]:
     """Generate deterministic pure-JAX DSpARK weights (GQA or mHC) for testing and validation."""
     import jax, jax.numpy as jnp
     f32, dt, key, seq_id = jnp.float32, (jnp.bfloat16 if dtype_str == "bfloat16" else jnp.float32), jax.random.PRNGKey(int(seed)), [0]
@@ -453,100 +557,86 @@ def random_dspark_weights_jax(cfg: DsparkConfig, seed: int = 0, *, dtype_str: st
     if cfg.is_mhc:
         qh, hc, inter, n_exp = int(cfg.num_heads), int(cfg.hc_mult), int(cfg.moe_intermediate_size), int(cfg.num_routed_experts)
         hc_w = 2 * hc + hc * hc
-        mw: Dict[str, Any] = {"main_proj": normal(h, cfg.aux_feature_dim), "main_norm": jnp.ones((h,), dt), "final_norm": jnp.ones((h,), dt), "layers": []}
-        if include_embed:
-            mw["embed"] = normal(cfg.vocab_size, h)
         exp = lambda: (normal(inter, h), normal(inter, h), normal(h, inter))
-        for _ in range(cfg.num_layers):
-            mw["layers"].append({
-                "attn": {"wq_a": normal(cfg.q_lora_rank, h), "q_norm": jnp.ones((cfg.q_lora_rank,), dt), "wq_b": normal(qh * d, cfg.q_lora_rank), "wkv": normal(d, h), "kv_norm": jnp.ones((d,), dt), "wo_a": normal(cfg.o_groups * cfg.o_lora_rank, (qh * d) // cfg.o_groups), "wo_b": normal(h, cfg.o_groups * cfg.o_lora_rank), "sink": jnp.zeros((qh,), f32)},
-                "norms": {"attn_norm": jnp.ones((h,), dt), "ffn_norm": jnp.ones((h,), dt)},
-                "hc": {"attn_fn": normal(hc_w, hc * h), "attn_scale": jnp.ones((3,), f32), "attn_base": jnp.zeros((hc_w,), f32), "ffn_fn": normal(hc_w, hc * h), "ffn_scale": jnp.ones((3,), f32), "ffn_base": jnp.zeros((hc_w,), f32)},
-                "ffn": {"gate": normal(n_exp, h), "gate_bias": jnp.zeros((n_exp,), f32), "shared": exp(), "experts": {e: exp() for e in range(n_exp)}},
-            })
-        return mw
+        m_layers = tuple(
+            DsparkMhcLayerWeights(
+                attn=DsparkMhcAttnWeights(
+                    wq_a=normal(cfg.q_lora_rank, h), q_norm=jnp.ones((cfg.q_lora_rank,), dt), wq_b=normal(qh * d, cfg.q_lora_rank),
+                    wkv=normal(d, h), kv_norm=jnp.ones((d,), dt), wo_a=normal(cfg.o_groups * cfg.o_lora_rank, (qh * d) // cfg.o_groups),
+                    wo_b=normal(h, cfg.o_groups * cfg.o_lora_rank), sink=jnp.zeros((qh,), f32),
+                ),
+                norms=DsparkMhcNormWeights(attn_norm=jnp.ones((h,), dt), ffn_norm=jnp.ones((h,), dt)),
+                hc=DsparkMhcHcWeights(
+                    attn_fn=normal(hc_w, hc * h), attn_scale=jnp.ones((3,), f32), attn_base=jnp.zeros((hc_w,), f32),
+                    ffn_fn=normal(hc_w, hc * h), ffn_scale=jnp.ones((3,), f32), ffn_base=jnp.zeros((hc_w,), f32),
+                ),
+                ffn=DsparkMhcFfnWeights(
+                    gate=normal(n_exp, h), gate_bias=jnp.zeros((n_exp,), f32),
+                    shared=exp(), experts=tuple(exp() for _ in range(n_exp)),
+                ),
+            )
+            for _ in range(cfg.num_layers)
+        )
+        return DsparkMhcWeights(
+            main_proj=normal(h, cfg.aux_feature_dim),
+            main_norm=jnp.ones((h,), dt),
+            final_norm=jnp.ones((h,), dt),
+            layers=m_layers,
+            embed=(normal(cfg.vocab_size, h) if include_embed else None),
+        )
     q_span, kv_span = int(cfg.num_heads) * d, int(cfg.num_kv_heads) * d
-    gw: Dict[str, Any] = {"fc": normal(h, cfg.aux_feature_dim), "hidden_norm": jnp.ones((h,), dt), "final_norm": jnp.ones((h,), dt)}
-    if include_embed:
-        gw["embed"] = normal(cfg.vocab_size, h)
-    for lyr in range(cfg.num_layers):
+    g_layers = []
+    for _ in range(cfg.num_layers):
         qkv = normal(q_span + 2 * kv_span, h)
-        gw.update({
-            f"qkv_{lyr}": qkv, f"context_kv_{lyr}": qkv[q_span:, :], f"o_{lyr}": normal(h, q_span),
-            f"gate_up_{lyr}": normal(2 * int(cfg.intermediate_size), h), f"down_{lyr}": normal(h, int(cfg.intermediate_size)),
-            f"ln1_{lyr}": jnp.ones((h,), dt), f"ln2_{lyr}": jnp.ones((h,), dt), f"q_norm_{lyr}": jnp.ones((d,), dt), f"k_norm_{lyr}": jnp.ones((d,), dt),
-        })
-    return gw
-
-
-def shard_dspark_weights_spmd(
-    raw_weights: Mapping[str, Any], embed_w: Any, *, mesh: Any, tp_size: int, num_heads: int, num_kv_heads: int, head_dim: int, num_layers: int,
-) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Shard GQA DSpARK weights onto a 2D SPMD mesh ``('dp', 'tp')`` in pure JAX."""
-    import jax, jax.numpy as jnp
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    tp = max(1, int(tp_size))
-    tp_col, tp_row, rep = (P("tp", None) if tp > 1 else P()), (P(None, "tp") if tp > 1 else P()), P()
-    put = lambda arr, ps: jax.device_put(jnp.asarray(arr, dtype=jnp.bfloat16), NamedSharding(mesh, ps))
-    q_span, kv_span = int(num_heads) * int(head_dim), int(num_kv_heads) * int(head_dim)
-    w_out: Dict[str, Any] = {"embed": put(embed_w, rep), "fc": put(raw_weights["fc"], rep), "hidden_norm": put(raw_weights["hidden_norm"], rep), "final_norm": put(raw_weights["final_norm"], rep), "layers": []}
-    s_out: Dict[str, Any] = {"embed": rep, "fc": rep, "hidden_norm": rep, "final_norm": rep, "layers": []}
-    lyr_spec = {"qkv": tp_col, "context_kv": tp_col, "o": tp_row, "q_norm": rep, "k_norm": rep, "gate_up": tp_col, "down": tp_row, "ln1": rep, "ln2": rep}
-    for lyr in range(int(num_layers)):
-        qkv, gu = jnp.asarray(raw_weights[f"qkv_{lyr}"], jnp.bfloat16), jnp.asarray(raw_weights[f"gate_up_{lyr}"], jnp.bfloat16)
-        h_in, ctx_raw = int(qkv.shape[1]), qkv[q_span:]
-        if tp > 1:
-            q_p, k_p, v_p = qkv[:q_span].reshape(tp, q_span // tp, h_in), ctx_raw[:kv_span].reshape(tp, kv_span // tp, h_in), ctx_raw[kv_span:].reshape(tp, kv_span // tp, h_in)
-            qkv_o, ctx_o = jnp.concatenate([q_p, k_p, v_p], axis=1).reshape(q_span + 2 * kv_span, h_in), jnp.concatenate([k_p, v_p], axis=1).reshape(2 * kv_span, h_in)
-            half = int(gu.shape[0]) // 2
-            gu_o = jnp.concatenate([gu[:half].reshape(tp, half // tp, h_in), gu[half:].reshape(tp, half // tp, h_in)], axis=1).reshape(2 * half, h_in)
-        else:
-            qkv_o, ctx_o, gu_o = qkv, ctx_raw, gu
-        w_out["layers"].append({"qkv": put(qkv_o, tp_col), "context_kv": put(ctx_o, tp_col), "o": put(raw_weights[f"o_{lyr}"], tp_row), "q_norm": put(raw_weights[f"q_norm_{lyr}"], rep), "k_norm": put(raw_weights[f"k_norm_{lyr}"], rep), "gate_up": put(gu_o, tp_col), "down": put(raw_weights[f"down_{lyr}"], tp_row), "ln1": put(raw_weights[f"ln1_{lyr}"], rep), "ln2": put(raw_weights[f"ln2_{lyr}"], rep)})
-        s_out["layers"].append(dict(lyr_spec))
-    return w_out, s_out
+        g_layers.append(DsparkGqaLayerWeights(
+            qkv=qkv, context_kv=qkv[q_span:, :], o=normal(h, q_span),
+            q_norm=jnp.ones((d,), dt), k_norm=jnp.ones((d,), dt),
+            gate_up=normal(2 * int(cfg.intermediate_size), h), down=normal(h, int(cfg.intermediate_size)),
+            ln1=jnp.ones((h,), dt), ln2=jnp.ones((h,), dt),
+        ))
+    return DsparkDraftWeights(
+        fc=normal(h, cfg.aux_feature_dim),
+        hidden_norm=jnp.ones((h,), dt),
+        final_norm=jnp.ones((h,), dt),
+        layers=tuple(g_layers),
+        embed=(normal(cfg.vocab_size, h) if include_embed else None),
+    )
 
 
 class DsparkJaxProposer:
     """Unified compiled pure-JAX DSpARK draft proposer (per-layer XLA graphs, zero eager JAX)."""
 
     def __init__(
-        self, cfg: DsparkConfig, weights: Mapping[str, Any], pool: Any, *, embed_weight: Any = None,
+        self, cfg: DsparkConfig, weights: DsparkDraftWeights, pool: Any, *, embed_weight: Any = None,
         attention_fn: Optional[Callable[..., Tuple[Any, Any]]] = None, kv_write_fn: Optional[Callable[..., Any]] = None, spmd_runtime: Any = None,
     ) -> None:
-        import jax.numpy as jnp
+        import jax, jax.numpy as jnp
         from rtp_llm.tpu.worker.runtime.layer_compile import CompiledLayerExecutor, plan_layer_groups
         self.cfg, self.pool, self._spmd_runtime = cfg, pool, spmd_runtime
         self._custom_attn, self._custom_kv_write = attention_fn is not None, kv_write_fn is not None
         self.attention_fn, self.kv_write_fn = attention_fn or dspark_noncausal_attention_jax, kv_write_fn or dspark_commit_kv_write_jax
         self.sm_scale = 1.0 / math.sqrt(int(cfg.head_dim))
-        self.params: Dict[str, Any] = {k: jnp.asarray(v) for k, v in weights.items() if k != "layers"}
-        if "layers" in weights:
-            self.params["layers"] = weights["layers"]
+        w = jax.tree_util.tree_map(lambda x: None if x is None else jnp.asarray(x), weights, is_leaf=lambda x: x is None)
         if embed_weight is not None:
-            self.params["embed"] = jnp.asarray(embed_weight)
-        q_span = int(cfg.num_heads) * int(cfg.head_dim)
-        if not cfg.is_mhc:
-            for lyr in range(int(cfg.num_layers)):
-                if f"context_kv_{lyr}" not in self.params and f"qkv_{lyr}" in self.params:
-                    self.params[f"context_kv_{lyr}"] = self.params[f"qkv_{lyr}"][q_span:, :]
+            w = w._replace(embed=jnp.asarray(embed_weight))
+        self._weights: DsparkDraftWeights = w
         self._layer_exec = CompiledLayerExecutor(label="dspark")
         self._layer_groups = plan_layer_groups(("dspark_gqa",) * int(cfg.num_layers))
 
     def _layer_commit_weights(self, lyr: int) -> Tuple[Any, Any]:
-        p = self.params
-        return (p[f"context_kv_{lyr}"], p[f"k_norm_{lyr}"])
+        lw = self._weights.layers[lyr]
+        return (lw.context_kv, lw.k_norm)
 
     def _layer_propose_weights(self, lyr: int) -> Tuple[Any, ...]:
-        p = self.params
-        return (p[f"ln1_{lyr}"], p[f"qkv_{lyr}"], p[f"q_norm_{lyr}"], p[f"k_norm_{lyr}"], p[f"o_{lyr}"], p[f"ln2_{lyr}"], p[f"gate_up_{lyr}"], p[f"down_{lyr}"])
+        lw = self._weights.layers[lyr]
+        return (lw.ln1, lw.qkv, lw.q_norm, lw.k_norm, lw.o, lw.ln2, lw.gate_up, lw.down)
 
     def commit_forward(self, inputs: Mapping[str, Any], hiddens: Any) -> Any:
         """Commit target ``aux_hidden_states`` into draft feature-KV pools via compiled per-layer XLA graphs."""
         if self._spmd_runtime is not None:
             return self._spmd_runtime.commit_forward(inputs, hiddens)
         import jax.lax as lax, jax.numpy as jnp, numpy as np
-        c, p, geo = self.cfg, self.params, dspark_phase_geometry(inputs)
+        c, w, geo = self.cfg, self._weights, dspark_phase_geometry(inputs)
         flat = jnp.asarray(hiddens)
         shape_f = (1, int(flat.shape[0])) if flat.ndim == 1 else (int(flat.size // int(flat.shape[-1])), int(flat.shape[-1]))
         if shape_f[0] != geo.total_tokens or shape_f[1] != c.aux_feature_dim:
@@ -557,12 +647,13 @@ class DsparkJaxProposer:
         kvh, d, eps, theta = int(c.num_kv_heads), int(c.head_dim), float(c.rms_norm_eps), float(c.rope_theta)
         kv_span = kvh * d
         if self._custom_kv_write:
-            main_x = flat.reshape(shape_f).astype(p["fc"].dtype) @ p["fc"].T
-            hidden = _rms_norm_jax(main_x, p["hidden_norm"], eps, jnp=jnp, lax=lax)
+            main_x = flat.reshape(shape_f).astype(w.fc.dtype) @ w.fc.T
+            hidden = _rms_norm_jax(main_x, w.hidden_norm, eps, jnp=jnp, lax=lax)
             cos, sin = _rope_cos_sin_jax(geo.positions, d, theta, jnp=jnp, dtype=hidden.dtype)
             for lyr in range(int(c.num_layers)):
-                ctx_kv = hidden @ p[f"context_kv_{lyr}"].T
-                k = _apply_rope_jax(_rms_norm_jax(ctx_kv[:, :kv_span].reshape(geo.total_tokens, kvh, d), p[f"k_norm_{lyr}"], eps, jnp=jnp, lax=lax), cos, sin, jnp=jnp)
+                lw = w.layers[lyr]
+                ctx_kv = hidden @ lw.context_kv.T
+                k = _apply_rope_jax(_rms_norm_jax(ctx_kv[:, :kv_span].reshape(geo.total_tokens, kvh, d), lw.k_norm, eps, jnp=jnp, lax=lax), cos, sin, jnp=jnp)
                 self.pool.replace_layer(lyr, self.kv_write_fn(k, ctx_kv[:, kv_span:].reshape(geo.total_tokens, kvh, d), self.pool.layers[lyr], slots, ps, npg))
             return main_x
         bkey = (geo.total_tokens, ps, npg)
@@ -576,7 +667,7 @@ class DsparkJaxProposer:
                 return mx, hd, co, si
             return _fn
 
-        main_x, hidden, cos, sin = self._layer_exec.run_stage(("dspark_commit", "proj", bkey), _build_proj, (flat, p["fc"], p["hidden_norm"], pos_np))
+        main_x, hidden, cos, sin = self._layer_exec.run_stage(("dspark_commit", "proj", bkey), _build_proj, (flat, w.fc, w.hidden_norm, pos_np))
 
         def _build_commit_layer(_grp: Any) -> Callable[..., Tuple[Any, Any]]:
             def _fn(hd: Any, kv_c: Any, lw: Tuple[Any, Any], co: Any, si: Any, sl: Any) -> Tuple[Any, Any]:
@@ -603,8 +694,8 @@ class DsparkJaxProposer:
         if self._spmd_runtime is not None:
             return self._spmd_runtime.propose_forward(inputs)
         import jax, jax.lax as lax, jax.numpy as jnp, numpy as np
-        c, p = self.cfg, self.params
-        if "embed" not in p:
+        c, w = self.cfg, self._weights
+        if w.embed is None:
             raise RuntimeError("DsparkJaxProposer requires 'embed' weight for propose_forward")
         geo = dspark_phase_geometry(inputs)
         ps, npg = int(self.pool.page_size), int(self.pool.num_pages)
@@ -613,19 +704,20 @@ class DsparkJaxProposer:
         q_span, kv_span = qh * d, kvh * d
         dec_only = all(q == 1 for q in geo.q_lens)
         if self._custom_attn:
-            x = p["embed"][jnp.asarray(geo.token_ids, jnp.int32)]
+            x = w.embed[jnp.asarray(geo.token_ids, jnp.int32)]
             cos, sin = _rope_cos_sin_jax(geo.positions, d, theta, jnp=jnp, dtype=x.dtype)
             for lyr in range(int(c.num_layers)):
-                qkv = _rms_norm_jax(x, p[f"ln1_{lyr}"], eps, jnp=jnp, lax=lax) @ p[f"qkv_{lyr}"].T
-                q = _apply_rope_jax(_rms_norm_jax(qkv[:, :q_span].reshape(geo.total_tokens, qh, d), p[f"q_norm_{lyr}"], eps, jnp=jnp, lax=lax), cos, sin, jnp=jnp)
-                k = _apply_rope_jax(_rms_norm_jax(qkv[:, q_span : q_span + kv_span].reshape(geo.total_tokens, kvh, d), p[f"k_norm_{lyr}"], eps, jnp=jnp, lax=lax), cos, sin, jnp=jnp)
+                lw = w.layers[lyr]
+                qkv = _rms_norm_jax(x, lw.ln1, eps, jnp=jnp, lax=lax) @ lw.qkv.T
+                q = _apply_rope_jax(_rms_norm_jax(qkv[:, :q_span].reshape(geo.total_tokens, qh, d), lw.q_norm, eps, jnp=jnp, lax=lax), cos, sin, jnp=jnp)
+                k = _apply_rope_jax(_rms_norm_jax(qkv[:, q_span : q_span + kv_span].reshape(geo.total_tokens, kvh, d), lw.k_norm, eps, jnp=jnp, lax=lax), cos, sin, jnp=jnp)
                 attn_out, updated = self.attention_fn(q, k, qkv[:, q_span + kv_span :].reshape(geo.total_tokens, kvh, d), self.pool.layers[lyr], geo.kv_lens, geo.cu_q, geo.block_tables, ps, self.sm_scale, decode_only=dec_only)
                 self.pool.replace_layer(lyr, updated)
-                x = x + attn_out.reshape(geo.total_tokens, q_span) @ p[f"o_{lyr}"].T
-                gu = _rms_norm_jax(x, p[f"ln2_{lyr}"], eps, jnp=jnp, lax=lax) @ p[f"gate_up_{lyr}"].T
+                x = x + attn_out.reshape(geo.total_tokens, q_span) @ lw.o.T
+                gu = _rms_norm_jax(x, lw.ln2, eps, jnp=jnp, lax=lax) @ lw.gate_up.T
                 half = int(gu.shape[-1]) // 2
-                x = x + (jax.nn.silu(gu[:, :half].astype(jnp.float32)) * gu[:, half:].astype(jnp.float32)).astype(x.dtype) @ p[f"down_{lyr}"].T
-            return _rms_norm_jax(x, p["final_norm"], eps, jnp=jnp, lax=lax)
+                x = x + (jax.nn.silu(gu[:, :half].astype(jnp.float32)) * gu[:, half:].astype(jnp.float32)).astype(x.dtype) @ lw.down.T
+            return _rms_norm_jax(x, w.final_norm, eps, jnp=jnp, lax=lax)
         tok_np, pos_np = np.asarray(geo.token_ids, np.int32), np.asarray(geo.positions, np.int32)
         kvl_np, cuq_np, bt_np, ws_np = _pack_noncausal_meta(geo.kv_lens, geo.cu_q, geo.block_tables, ps, npg)
         use_rpa = bool(self.pool.layers[0].ndim == 5 and jax.default_backend() == "tpu") if self.pool.layers else False
@@ -638,7 +730,7 @@ class DsparkJaxProposer:
                 return h0, co, si
             return _fn
 
-        x, cos, sin = self._layer_exec.run_stage(("dspark_propose", "embed", (geo.total_tokens,)), _build_embed, (p["embed"], tok_np, pos_np))
+        x, cos, sin = self._layer_exec.run_stage(("dspark_propose", "embed", (geo.total_tokens,)), _build_embed, (w.embed, tok_np, pos_np))
 
         def _build_propose_layer(_grp: Any) -> Callable[..., Tuple[Any, Any]]:
             def _fn(h_in: Any, kv_c: Any, lw: Tuple[Any, ...], co: Any, si: Any, kl: Any, cq: Any, bt: Any, ws: Any) -> Tuple[Any, Any]:
@@ -667,7 +759,7 @@ class DsparkJaxProposer:
         return self._layer_exec.run_stage(
             ("dspark_propose", "final_norm", (geo.total_tokens,)),
             lambda: (lambda h_in, fn_w: _rms_norm_jax(h_in, fn_w, eps, jnp=jnp, lax=lax)),
-            (x, p["final_norm"]),
+            (x, w.final_norm),
         )
 
     def sample_tokens(self, hiddens: Any, lm_head: Any, *, temperature: float = 0.0, top_k: int = 0, top_p: float = 1.0, rng_key: Any = None, chunk_rows: int = 4096) -> Any:
@@ -691,7 +783,7 @@ def forward_dspark_payload(
         raise NotImplementedError(_DSPARK_OFF.format(phase=resolved))
     if resolved == DSPARK_PHASE_PROPOSE:
         return {"hidden_states": hidden_to_wire(proposer.propose_forward(inputs))}
-    if (raw_h := inputs.get(MTP_INPUT_SEED_HIDDENS)) is None:
+    if MTP_INPUT_SEED_HIDDENS not in inputs or (raw_h := inputs[MTP_INPUT_SEED_HIDDENS]) is None:
         raise ValueError("dspark commit requires seed_hiddens ([rows, L*H])")
     if type(raw_h) is TensorPayload:
         raw_h.validate()

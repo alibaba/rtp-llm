@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import logging
 
@@ -10,9 +11,10 @@ import torch
 
 from ...protocol import (
     DEVICE_HIDDEN_HANDLE_KEY, INPUT_BLOCK_TABLES, INPUT_CACHE_BLOCK_TABLES, INPUT_CAPTURE_AUX_HIDDEN,
-    INPUT_CU_SEQLENS, INPUT_IS_TARGET_VERIFY, INPUT_LAST_TOKEN_ONLY, INPUT_MODE, INPUT_POSITIONS, INPUT_Q_LENS,
-    INPUT_SEQ_LENS, INPUT_TOKEN_IDS, MODE_DECODE, MODE_MIXED, MODE_PREFILL, MTP_INPUT_SEED_HIDDENS,
-    MTP_INPUT_SEED_HIDDENS_HANDLE, WIRE_HIDDEN_SKIPPED_KEY, TensorPayload, WorkerRequestError,
+    INPUT_COMPUTE_LM_HEAD, INPUT_CU_SEQLENS, INPUT_IS_TARGET_VERIFY, INPUT_LAST_TOKEN_ONLY, INPUT_MODE,
+    INPUT_NEED_ALL_LOGITS, INPUT_POSITIONS, INPUT_Q_LENS, INPUT_RETURN_SAMPLED_TOKENS, INPUT_SEQ_LENS,
+    INPUT_TOKEN_IDS, MODE_DECODE, MODE_MIXED, MODE_PREFILL, MTP_INPUT_SEED_HIDDENS,
+    MTP_INPUT_SEED_HIDDENS_HANDLE, WIRE_HIDDEN_SKIPPED_KEY, SubmitAck, TensorPayload, WorkerRequestError,
 )
 from ..models.base import decode_target_outputs
 from .kv_sync import _host_seq, proxy_forward_store_hook
@@ -21,6 +23,19 @@ from .parallel import encode_hiddens_wire, expand_last_token_result, should_use_
 
 INPUT_REQUEST_IDS, _MAX_RID = "request_ids", 1 << 62
 _LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ForwardFetchContext:
+    """Host-only typed context returned by ``submit_forward_payload`` for ``fetch_forward_payload``."""
+
+    raw_attn: Any
+    mode: str
+    q_lens: List[int]
+    cu: List[int]
+    use_last: bool
+    device_hidden_handle: Optional[int] = None
+    cache_device_hidden: bool = False
 
 
 def extract_explicit_request_ids(inputs: Any, attn: Any, num_seqs: int) -> Optional[List[Optional[int]]]:
@@ -63,6 +78,7 @@ def build_forward_payload(
     seq_lens: List[int], q_lens: List[int], mode: str,
     *, rids: Optional[List[Optional[int]]] = None, cache_block_tables: Optional[Dict[str, List[List[int]]]] = None,
     is_target_verify: bool = False, mm_extra: Optional[Dict[str, Any]] = None, hiddens_wire: Optional[tuple] = None,
+    compute_lm_head: bool = False, return_sampled_tokens: bool = False, need_all_logits: bool = False,
 ) -> Dict[str, Any]:
     cu = [0]
     for q in q_lens:
@@ -74,6 +90,12 @@ def build_forward_payload(
     }
     if is_target_verify:
         payload[INPUT_IS_TARGET_VERIFY] = True
+    if compute_lm_head:
+        payload[INPUT_COMPUTE_LM_HEAD] = True
+    if return_sampled_tokens:
+        payload[INPUT_RETURN_SAMPLED_TOKENS] = True
+    if need_all_logits:
+        payload[INPUT_NEED_ALL_LOGITS] = True
     if rids is not None:
         payload[INPUT_REQUEST_IDS] = rids
     if cache_block_tables:
@@ -91,33 +113,40 @@ def build_forward_payload(
 
 def submit_forward_payload(
     model: Any, payload: Dict[str, Any], raw_attn: Any, inputs: Any, attn: Any,
-    mode: str, q_lens: List[int], *, client_window: int = 2,
-) -> Tuple[Any, Dict[str, Any]]:
+    mode: str, q_lens: List[int], *, client_window: int = 2, cache_device_hidden: bool = False,
+) -> Tuple[SubmitAck, ForwardFetchContext]:
     cu = payload[INPUT_CU_SEQLENS]
     use_last = should_use_last_token_only(model, inputs, attn, mode, q_lens, int(cu[-1]) if cu else 0, mode_prefill=MODE_PREFILL)
     if use_last:
         payload[INPUT_LAST_TOKEN_ONLY] = True
     ack = model._client_forward_submit(payload, client_window=client_window)
-    ctx = {"raw_attn": raw_attn, "mode": mode, "q_lens": list(q_lens), "cu": list(cu), "use_last": use_last}
+    ctx = ForwardFetchContext(
+        raw_attn=raw_attn, mode=mode, q_lens=list(q_lens), cu=list(cu), use_last=use_last,
+        device_hidden_handle=ack.device_hidden_handle, cache_device_hidden=bool(cache_device_hidden),
+    )
     return ack, ctx
 
 
 def fetch_forward_payload(
-    model: Any, handle: int, ctx: Dict[str, Any], outputs_cls: Any, *,
+    model: Any, handle: int, ctx: ForwardFetchContext, outputs_cls: Any, *,
     block: bool = True, timeout_ms: Optional[int] = None, store_hook: Any = proxy_forward_store_hook,
 ) -> Optional[Any]:
     result = model._client_forward_fetch(handle, block=block, timeout_ms=timeout_ms)
     if type(result) is dict and result.get("ready") is False:
         return None
+    dev_hdl = result.get(DEVICE_HIDDEN_HANDLE_KEY) if type(result) is dict else None
+    if dev_hdl is None:
+        dev_hdl = ctx.device_hidden_handle
+    if dev_hdl is not None:
+        model._last_device_hidden_handle = int(dev_hdl)
+        if ctx.cache_device_hidden and "_record_fetched_dev_handle" in dir(model):
+            model._record_fetched_dev_handle(int(handle), int(dev_hdl))
     if type(result) is dict and result.get(WIRE_HIDDEN_SKIPPED_KEY) is True:
-        store_hook(model, ctx["raw_attn"], mode=ctx["mode"])
-        out = outputs_cls(torch.empty((0, 0), dtype=torch.bfloat16))
-        if (dev_hdl := result.get(DEVICE_HIDDEN_HANDLE_KEY)) is not None:
-            model._last_device_hidden_handle = int(dev_hdl)
-        return out
-    if ctx["use_last"] and type(result) is dict:
-        result = expand_last_token_result(result, ctx["q_lens"], ctx["cu"], TensorPayload)
-    store_hook(model, ctx["raw_attn"], mode=ctx["mode"])
+        store_hook(model, ctx.raw_attn, mode=ctx.mode)
+        return decode_target_outputs(model, result, outputs_cls)
+    if ctx.use_last and type(result) is dict:
+        result = expand_last_token_result(result, ctx.q_lens, ctx.cu, TensorPayload)
+    store_hook(model, ctx.raw_attn, mode=ctx.mode)
     return decode_target_outputs(model, result, outputs_cls)
 
 
@@ -144,6 +173,15 @@ def _merge_outputs(out_dec: Any, out_pre: Any, outputs_cls: Any) -> Any:
     if (da is None) != (pa is None):
         raise RuntimeError("inconsistent mtp_target_hidden_states between mixed split substeps")
     merged = outputs_cls(hidden, torch.cat([da, pa], dim=0).contiguous()) if da is not None else outputs_cls(hidden)
+    dl, pl = out_dec.logits, out_pre.logits
+    if dl is not None and pl is not None:
+        merged.logits = torch.cat([dl, pl], dim=0).contiguous()
+    ds, ps = out_dec.sampled_tokens, out_pre.sampled_tokens
+    if ds is not None and ps is not None:
+        merged.sampled_tokens = torch.cat([ds, ps], dim=0).contiguous()
+    dsp, psp = out_dec.sampled_probs, out_pre.sampled_probs
+    if dsp is not None and psp is not None:
+        merged.sampled_probs = torch.cat([dsp, psp], dim=0).contiguous()
     dp, pp = out_dec.pp_intermediates, out_pre.pp_intermediates
     if type(dp) is dict and type(pp) is dict and (dp or pp):
         merged.pp_intermediates = {k: torch.cat([dp[k], pp[k]], dim=0).contiguous() for k in dp}

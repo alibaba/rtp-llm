@@ -122,6 +122,8 @@ def ep_dispatch_mxfp8_allgather(
 
     if out_dtype is None:
         out_dtype = x_loc.dtype
+    if int(x_loc.shape[0]) == 0:
+        return jnp.zeros(x_loc.shape, dtype=out_dtype)
     e_loc = int(w_gate_up_q.shape[0])
     ep_idx = jax.lax.axis_index(ep_axis_name)
     ep_size = jax.lax.psum(jnp.int32(1), ep_axis_name)
@@ -211,6 +213,8 @@ def ep_dispatch_mxfp8_ragged_a2a(
         out_dtype = x_loc.dtype
     e_loc = int(w_gate_up_q.shape[0])
     t_loc, h_dim = int(x_loc.shape[0]), int(x_loc.shape[1])
+    if t_loc == 0:
+        return jnp.zeros(x_loc.shape, dtype=out_dtype)
     topk = int(topk_ids_loc.shape[1])
     n_pair = t_loc * topk
     ep_idx = jax.lax.axis_index(ep_axis_name)
@@ -312,7 +316,9 @@ def mxfp_ep_moe_forward(
             kw["use_sparse_core"] = use_sparse_core
         return fn(x_l, topk_ids, topk_wts, wgu_q, wgu_s, wd_q, wd_s, **kw)
 
-    dummy_bias = logits[0, :].astype(jnp.float32) * 0
+    if int(x.shape[0]) == 0:
+        return jnp.zeros_like(x)
+    dummy_bias = jnp.zeros((int(logits.shape[-1]),), dtype=jnp.float32)
     bias_in = router_bias if router_bias is not None else dummy_bias
     mapped = shard_map_compat(
         jax,

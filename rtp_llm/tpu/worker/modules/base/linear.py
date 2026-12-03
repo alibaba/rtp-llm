@@ -127,9 +127,14 @@ def _est_qmm_vmem_bytes(n_batch: int, n_out: int, n_in: int, bbs: int, obs: int,
 
 def select_qmm_tuned(n_batch: int, n_out: int, n_in: int, x_q_dtype_name: str, *, tpu_version: Optional[int] = None) -> Tuple[int, int, int, int]:
     """Select ``(bbs, obs, ibs, n_lane_mult)`` from tuned tables or VMEM-safe heuristics."""
-    from rtp_llm.tpu.worker.kernels.fp8.quantized_matmul import tuned_block_sizes as tbs
-    ver = int(tbs.get_tpu_version() if tpu_version is None else tpu_version)
-    if (hit := tbs.TUNED_BLOCK_SIZES.get(tbs.TunedKey(ver, int(n_batch), int(n_out), int(n_in), x_q_dtype_name, "float8_e4m3fn"))) is not None:
+    hit = None
+    try:
+        from rtp_llm.tpu.worker.kernels.fp8.quantized_matmul import tuned_block_sizes as tbs
+        ver = int(tbs.get_tpu_version() if tpu_version is None else tpu_version)
+        hit = tbs.TUNED_BLOCK_SIZES.get(tbs.TunedKey(ver, int(n_batch), int(n_out), int(n_in), x_q_dtype_name, "float8_e4m3fn"))
+    except ImportError:
+        hit = None
+    if hit is not None:
         return int(hit.batch_block_size), int(hit.out_block_size), int(hit.in_block_size), int(hit.n_lane_multiplier)
     if (tv7 := _lookup_tuned_v7(n_batch, n_out, n_in, x_q_dtype_name)) is not None:
         return int(tv7[0]), int(tv7[1]), int(tv7[2]), int(tv7[3]) if len(tv7) > 3 else 1
@@ -203,9 +208,19 @@ def fp8_dense_dot(
     w_ndim = int(w_q_f8.ndim)
     n_out, n_in = (int(w_q_f8.shape[0]), int(w_q_f8.shape[1])) if w_ndim == 2 else (0, 0)
     if w_ndim == 2 and w_q_f8.dtype == jnp.float8_e4m3fn and (n_out % 128) == 0 and (n_in % 128) == 0 and w_s_f32.size in (n_out, 1):
-        from rtp_llm.tpu.worker.kernels.fp8.quantized_matmul import quantized_matmul_kernel
+        from rtp_llm.tpu.worker.kernels.fp8 import quantized_matmul as qm
+        n_batch = int(x_2d.shape[0])
+        use_f8 = n_batch > int(w8a16_max_rows)
+        x_q_dt, x_q_name = (w_q_f8.dtype, "float8_e4m3fn") if use_f8 else (None, "bfloat16")
+        tv_tuple = select_qmm_tuned(n_batch, n_out, n_in, x_q_name)
         ws_1d = w_s_f32.reshape(n_out) if w_s_f32.size == n_out else jnp.broadcast_to(w_s_f32.reshape(()), (n_out,))
-        return quantized_matmul_kernel(x_2d, w_q_f8, ws_1d, x_q_dtype=(w_q_f8.dtype if int(x_2d.shape[0]) > int(w8a16_max_rows) else None)).astype(tgt)
+        try:
+            tv = qm.TunedValue(*tv_tuple)
+        except ImportError:
+            tv = None
+        if tv is not None:
+            return qm.quantized_matmul_kernel(x_2d, w_q_f8, ws_1d, x_q_dtype=x_q_dt, tuned_value=tv).astype(tgt)
+        return qm.quantized_matmul_kernel(x_2d, w_q_f8, ws_1d, x_q_dtype=x_q_dt).astype(tgt)
     return fp8_decode_linear_w8a16(x_2d, w_q_f8, w_s_f32, w_is_nk=True, out_dtype=tgt, jnp=jnp, lax=lax)
 
 

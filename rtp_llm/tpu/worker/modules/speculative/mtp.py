@@ -2,6 +2,7 @@
 """Unified pure-JAX MTP speculative decoding contracts, wire helpers, and draft primitives."""
 from __future__ import annotations
 
+import inspect
 import math
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -9,9 +10,9 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from rtp_llm.tpu.protocol import (
     INPUT_MM_FEATURE_LOCS, INPUT_MM_FEATURES,
     MTP_INPUT_ACCEPTED_TOKENS, MTP_INPUT_DRAFT_BLOCK_TABLES, MTP_INPUT_DRAFT_KV_LENS,
-    MTP_INPUT_NUM_TOKENS, MTP_INPUT_PAIRED_HIDDENS, MTP_INPUT_REQUEST_SLOTS,
-    MTP_INPUT_SEED_HIDDENS, MTP_INPUT_SEED_TOKENS, MTP_INPUT_SKIP_WIRE_HIDDENS,
-    TensorPayload,
+    MTP_INPUT_NUM_TOKENS, MTP_INPUT_PAIRED_HIDDENS,
+    MTP_INPUT_SEED_HIDDENS, MTP_INPUT_SEED_TOKENS,
+    TensorPayload, WorkerRequestError,
 )
 
 __all__ = [
@@ -126,7 +127,7 @@ def draft_kv_len(target_seq_len: int) -> int:
 
 def validate_mtp_wire_keys(inputs: Mapping[str, Any], required_keys: Sequence[str], what: str) -> None:
     """Fail-fast if any required MTP protocol key is missing or None."""
-    if missing := [k for k in required_keys if inputs.get(k) is None]:
+    if missing := [k for k in required_keys if k not in inputs or inputs[k] is None]:
         raise ValueError(f"{what} missing required keys {missing}")
 
 
@@ -162,7 +163,7 @@ def mtp_concat_rows(rows: Sequence[Any]) -> Any:
 
 def parse_draft_pool_config(cfg_map: Optional[Mapping[str, Any]], key: str = MTP_NUM_BLOCKS_KEY) -> Optional[int]:
     """Parse optional positive integer draft KV pool block count (absent/None/0 -> None)."""
-    raw = cfg_map.get(key) if cfg_map else None
+    raw = cfg_map[key] if cfg_map and key in cfg_map else None
     if raw is None or raw is False or raw == 0:
         return None
     if type(raw) is not int or raw < 1:
@@ -276,8 +277,8 @@ def mtp_propose_from_payload(
 
 
 def _extract_commit_mm_kwargs(inputs: Mapping[str, Any]) -> Dict[str, Any]:
-    if not inputs.get(INPUT_MM_FEATURES):
-        if inputs.get(INPUT_MM_FEATURE_LOCS):
+    if INPUT_MM_FEATURES not in inputs or not inputs[INPUT_MM_FEATURES]:
+        if INPUT_MM_FEATURE_LOCS in inputs and inputs[INPUT_MM_FEATURE_LOCS]:
             raise ValueError("mm_feature_locs provided without mm_features")
         return {}
     from rtp_llm.tpu.worker.modules.base.multimodal import decode_mm_features
@@ -285,6 +286,41 @@ def _extract_commit_mm_kwargs(inputs: Mapping[str, Any]) -> Dict[str, Any]:
     if not mm_feats:
         return {}
     return {"mm_features": mm_feats, "mm_feature_locs": mm_locs}
+
+
+def _fn_accepts_mm_features(fn: Any) -> bool:
+    params = inspect.signature(fn).parameters
+    return "mm_features" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _supports_mm_commit(proposer: Any, method_name: str) -> bool:
+    if MtpDraftRunnerBase in type(proposer).__mro__ and proposer.supports_multimodal_commit is not None:
+        return bool(proposer.supports_multimodal_commit)
+    names = dir(proposer)
+    if method_name == "commit":
+        if "commit" not in names:
+            return False
+        return _fn_accepts_mm_features(proposer.commit)
+    if "commit_and_propose_device" in names:
+        is_base_stub = (
+            MtpDraftRunnerBase in type(proposer).__mro__
+            and type(proposer).commit_and_propose_device is MtpDraftRunnerBase.commit_and_propose_device
+        )
+        if not is_base_stub:
+            return _fn_accepts_mm_features(proposer.commit_and_propose_device)
+    if "commit_and_propose" in names:
+        return _fn_accepts_mm_features(proposer.commit_and_propose)
+    return False
+
+
+def _resolve_commit_mm_kwargs(proposer: Any, inputs: Mapping[str, Any], method_name: str) -> Dict[str, Any]:
+    mm_kw = _extract_commit_mm_kwargs(inputs)
+    if mm_kw and not _supports_mm_commit(proposer, method_name):
+        raise WorkerRequestError(
+            f"mtp_{method_name} received multimodal features for proposer {type(proposer).__name__}, "
+            "which does not support multimodal MTP commit"
+        )
+    return mm_kw
 
 
 def mtp_commit_from_payload(
@@ -298,7 +334,7 @@ def mtp_commit_from_payload(
         raise NotImplementedError(_MTP_OFF.format(what="mtp_commit"))
     validate_mtp_wire_keys(inputs, _COMMIT_KEYS, "mtp_commit")
     acc, paired, tables, kv_lens = _unpack_commit_inputs(inputs, hidden_from_wire)
-    mm_kw = _extract_commit_mm_kwargs(inputs)
+    mm_kw = _resolve_commit_mm_kwargs(proposer, inputs, "commit")
     res, skip = proposer.commit(acc, paired, tables, kv_lens, **mm_kw), _proposer_bool(proposer, SKIP_WIRE_HIDDENS_ATTR)
     hw = _zero_wire([sum(len(r) for r in acc), _tensor_shape(res.last_hidden)[-1]]) if skip else _encode_rows(res.hiddens, concat_rows, hidden_to_wire)
     out: Dict[str, Any] = {"hiddens": hw, "hidden_lens": [len(r) for r in acc], "first_proposal": [int(v) for v in res.first_proposal], "last_hidden": hidden_to_wire(res.last_hidden)}
@@ -319,13 +355,14 @@ def mtp_commit_and_propose_from_payload(
         raise NotImplementedError(_MTP_OFF.format(what="mtp_commit_and_propose"))
     validate_mtp_wire_keys(inputs, _ROUND_KEYS, "mtp_commit_and_propose")
     acc, paired, tables, kv_lens = _unpack_commit_inputs(inputs, hidden_from_wire)
-    mm_kw = _extract_commit_mm_kwargs(inputs)
+    mm_kw = _resolve_commit_mm_kwargs(proposer, inputs, "commit_and_propose")
     num_tokens = int(inputs[MTP_INPUT_NUM_TOKENS])
     cap_kw = {**mm_kw, **({"defer_ids": True} if _proposer_bool(proposer, DEFER_ROUND_IDS_ATTR) else {})}
     res = proposer.commit_and_propose(acc, paired, tables, kv_lens, num_tokens, **cap_kw)
     skip, skip_last = _proposer_bool(proposer, SKIP_WIRE_HIDDENS_ATTR), _proposer_bool(proposer, SKIP_ROUND_LAST_HIDDEN_ATTR)
     hw = _zero_wire([sum(len(r) for r in acc), _tensor_shape(res.last_hidden)[-1]]) if skip else _encode_rows(res.hiddens, concat_rows, hidden_to_wire)
-    dh = _zero_wire(_tensor_shape(res.step_hiddens)) if skip else hidden_to_wire(res.step_hiddens)
+    step_h = res.step_hiddens[0] if (num_tokens == 1 and type(res.step_hiddens) in (list, tuple) and len(res.step_hiddens) == 1) else res.step_hiddens
+    dh = _zero_wire(_tensor_shape(step_h)) if skip else hidden_to_wire(step_h)
     dev_ids = res.draft_ids_device
     d_toks = _ids_to_rows(dev_ids if dev_ids is not None else res.draft_tokens)
     return {
@@ -390,7 +427,9 @@ def compiled_mtp_propose_steps(
     from rtp_llm.tpu.worker.runtime import aot_compile
     k_steps, c_rows = max(0, int(num_steps)), max(1, int(chunk_rows))
     ck = ("mtp_propose_steps", cache_key if cache_key is not None else id(step_body_fn), k_steps, c_rows, bool(donate_kv), None if out_shardings is None else id(out_shardings))
-    if (fn := _MTP_GRAPH_CACHE.get(ck)) is None:
+    if ck in _MTP_GRAPH_CACHE:
+        fn = _MTP_GRAPH_CACHE[ck]
+    else:
         def _graph(s_toks: Any, s_hid: Any, kv_in: Any, lm_w: Any, b_kvl: Any, tbl: Any, w_in: Any) -> Tuple[Any, Any, Any]:
             st = jnp.asarray(s_toks, dtype=jnp.int32)
             sh = jnp.asarray(s_hid)
@@ -449,7 +488,9 @@ def compiled_mtp_commit_and_propose(
     n_tok, c_rows = max(1, int(num_tokens)), max(1, int(chunk_rows))
     k_steps = n_tok - 1
     ck = ("mtp_commit_and_propose", cache_key if cache_key is not None else (id(commit_body_fn), id(step_body_fn)), n_tok, c_rows, bool(donate_kv), None if out_shardings is None else id(out_shardings))
-    if (fn := _MTP_GRAPH_CACHE.get(ck)) is None:
+    if ck in _MTP_GRAPH_CACHE:
+        fn = _MTP_GRAPH_CACHE[ck]
+    else:
         def _graph(acc_t: Any, p_hid: Any, pos: Any, cu_q: Any, kvl_c: Any, last_i: Any, kv_in: Any, tbl: Any, lm_w: Any, w_in: Any) -> Tuple[Any, Any, Any, Any, Any, Any]:
             c_hid, kv_mid = commit_body_fn(acc_t, pos, p_hid, cu_q, kvl_c, tbl, kv_in, w_in)
             last_h = c_hid[jnp.asarray(last_i, dtype=jnp.int32)]
@@ -654,7 +695,9 @@ def split_rows_compiled(
     bounds = tuple((int(cu_q[i]), int(cu_q[i + 1])) for i in range(len(cu_q) - 1))
     store = _MTP_GRAPH_CACHE if cache is None else cache
     ck = ("split_rows", tuple(int(d) for d in arr.shape), arr.dtype, bounds)
-    if (fn := store.get(ck)) is None:
+    if ck in store:
+        fn = store[ck]
+    else:
         fn = store.setdefault(
             ck,
             aot_compile.step_jit(jax)(lambda a, _b=bounds: tuple(a[lo:hi] for lo, hi in _b)),
@@ -667,6 +710,7 @@ class MtpDraftRunnerBase:
     pool: Any = None
     _step_jits: Optional[Dict[Any, Any]] = None
     skip_wire_hiddens = defer_round_ids = skip_round_last_hidden = False
+    supports_multimodal_commit: Optional[bool] = False
 
     def pack_block_tables(self, block_tables: Sequence[Sequence[int]]) -> Any:
         return pack_block_tables_np(block_tables)

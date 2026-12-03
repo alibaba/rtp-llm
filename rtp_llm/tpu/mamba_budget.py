@@ -73,9 +73,9 @@ def resolve_state_slots(
     tag: str, state_raw: Dict[str, Any]
 ) -> Tuple[int, Optional[Dict[str, Any]]]:
     """Resolve state pool slots from explicit ``slots`` or ``compact`` declaration."""
-    compact = state_raw.get("compact")
+    compact = state_raw["compact"] if "compact" in state_raw else None
     if compact is None:
-        return _positive_pool_field(tag, "slots", state_raw.get("slots")), None
+        return _positive_pool_field(tag, "slots", state_raw["slots"] if "slots" in state_raw else None), None
     if "slots" in state_raw:
         raise ValueError(f"pools[{tag!r}]: 'slots' and 'compact' are mutually exclusive")
     if type(compact) is not dict:
@@ -88,11 +88,11 @@ def resolve_state_slots(
             f"pools[{tag!r}].compact has unknown keys {unknown} (valid: {list(_COMPACT_KEYS)})"
         )
     try:
-        max_num_reqs = _strict_int("max_num_reqs", compact.get("max_num_reqs"), minimum=1)
-        num_spec = _strict_int("num_spec", compact.get("num_spec", 0), minimum=0)
-        align_mode = compact.get("align_mode", False)
-        multiplier = compact.get("multiplier")
-        divisor = _strict_int("divisor", compact.get("divisor", 1), minimum=1)
+        max_num_reqs = _strict_int("max_num_reqs", compact["max_num_reqs"] if "max_num_reqs" in compact else None, minimum=1)
+        num_spec = _strict_int("num_spec", compact["num_spec"] if "num_spec" in compact else 0, minimum=0)
+        align_mode = compact["align_mode"] if "align_mode" in compact else False
+        multiplier = compact["multiplier"] if "multiplier" in compact else None
+        divisor = _strict_int("divisor", compact["divisor"] if "divisor" in compact else 1, minimum=1)
         min_bpr, bpr = mamba_blocks_per_request(num_spec, align_mode, multiplier)
     except CompactBudgetError as exc:
         raise ValueError(f"pools[{tag!r}].compact invalid: {exc}") from exc
@@ -111,7 +111,7 @@ def resolve_state_slots(
 
 def check_compact_mamba_echo(tag: str, pool: Dict[str, Any]) -> bool:
     """Verify worker-reported ``pools.<tag>.compact`` echo during engine handshake."""
-    compact = pool.get("compact")
+    compact = pool["compact"] if "compact" in pool else None
     if compact is None:
         return False
     if type(compact) is not dict:
@@ -138,7 +138,7 @@ def check_compact_mamba_echo(tag: str, pool: Dict[str, Any]) -> bool:
             f"worker pools.{tag}.compact bpr mismatch: worker=({min_bpr}, {bpr}), "
             f"expected=({want_min}, {want_bpr})"
         )
-    got_slots = pool.get("slots")
+    got_slots = pool["slots"] if "slots" in pool else None
     if got_slots != want_slots:
         raise RuntimeError(
             f"worker pools.{tag} slots mismatch: worker={got_slots}, expected={want_slots} "

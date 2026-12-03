@@ -19,10 +19,6 @@ def _lowtok_slots() -> Any:
     return importlib.import_module(".lowtok_slots", __name__)
 
 
-def _lowtok_kernel() -> Any:
-    return importlib.import_module(".lowtok_kernel", __name__)
-
-
 def _lowtok_fused() -> Any:
     return importlib.import_module(".lowtok_fused", __name__)
 
@@ -48,7 +44,6 @@ _LOADERS = {
     "fit_weight_slots": lambda: _lowtok_slots().fit_weight_slots,
     "nbuf_for": lambda: _lowtok_slots().nbuf_for,
     "plan_lowtok_decode_ring": lambda: _lowtok_slots().plan_lowtok_decode_ring,
-    "moe_lowtok": lambda: _lowtok_kernel().moe_lowtok,
     "fused_moe_decode_lowtok": lambda: _lowtok_fused().fused_moe_decode_lowtok,
 }
 
@@ -101,9 +96,8 @@ def fused_moe_decode(
 
 def __getattr__(name: str) -> Any:
     """Lazy re-export: nothing imports jax or tokamax until an entry is touched."""
-    loader = _LOADERS.get(name)
-    if loader is not None:
-        return loader()
+    if name in _LOADERS:
+        return _LOADERS[name]()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

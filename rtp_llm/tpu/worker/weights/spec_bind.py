@@ -159,12 +159,12 @@ def classify_weight_name(
         if m is None:
             continue
         g = m.groupdict()
-        sh = g.get("S")
-        layer = int(g["L"]) if g.get("L") is not None else None
+        sh = g["S"] if "S" in g else None
+        layer = int(g["L"]) if ("L" in g and g["L"] is not None) else None
         expert = (
             int(sh)
             if sh is not None
-            else (int(g["E"]) if g.get("E") is not None else None)
+            else (int(g["E"]) if ("E" in g and g["E"] is not None) else None)
         )
         out.append(WeightMatch(name, pat, layer, expert))
     return tuple(out)
@@ -202,7 +202,7 @@ def yarn_freqs_cis(
     if head_dim % 2:
         raise ValueError(f"head_dim must be even, got {head_dim}")
     np = _np()
-    if seq_len > original_seq_len:
+    if float(factor) > 1.0:
         from rtp_llm.tpu.worker.modules.base.rope import yarn_inv_freq_np
 
         freqs = yarn_inv_freq_np(head_dim, theta, factor, original_seq_len, beta_fast, beta_slow)
@@ -365,7 +365,7 @@ class DevicePutFace:
         return self.jax.device_put(arr, self.target_device(device_idx))
 
     def _bits(self, leaf: Any, token: str) -> Any:
-        bit = _BIT_TOKEN.get(token)
+        bit = _BIT_TOKEN[token] if token in _BIT_TOKEN else None
         if bit == "u16":
             return self.lax.bitcast_convert_type(leaf, self.jnp.uint16)
         if bit == "u8":

@@ -111,7 +111,7 @@ def prepare_w4a8_expert_weights(
         ckey = (
             hi - lo, k, n, qbs, split_last_half, cpu_pack_layout, str(w_q.dtype), s_shape, s_dtype, has_fp4, id(device),
         )
-        fn = _PREP_W4A8_JIT.get(ckey)
+        fn = _PREP_W4A8_JIT[ckey] if ckey in _PREP_W4A8_JIT else None
         if fn is None:
             conv = lambda a, b=None: _quant_w4a8_block_chunk(
                 a, b, qbs=qbs, split_last_half=split_last_half, cpu_pack_layout=cpu_pack_layout,
@@ -153,7 +153,8 @@ def _pack_prefill_ag(
     t_all = t_loc * ep_size
     o1, o2, o3 = hidden, hidden + 2, hidden + 2 + 2 * topk
     xq_all = lax.bitcast_convert_type(ag[:, :o1], jnp.float8_e4m3fn)
-    xs_all = lax.bitcast_convert_type(ag[:, o1:o2].reshape(t_all, 1, 2), jnp.bfloat16)
+    xs_all = lax.bitcast_convert_type(ag[:, o1:o2], jnp.bfloat16).reshape(t_all, 1)
+    assert xs_all.ndim == 2, f"expected 2D xs_all, got shape {xs_all.shape}"
     wts_full = lax.bitcast_convert_type(ag[:, o2:o3].reshape(t_all, topk, 2), jnp.bfloat16).astype(jnp.float32)
     ids_full = lax.bitcast_convert_type(ag[:, o3:].reshape(t_all, topk, 2), jnp.uint16).astype(jnp.int32)
     return xq_all, xs_all, wts_full, ids_full
@@ -323,6 +324,7 @@ def ep_moe_w4a8_prefill(
             h_s = (xq_s.astype(jnp.bfloat16) * xs_all[tok_s]).astype(jnp.bfloat16)
         else:
             h_s = (xq_all[tok_s].astype(jnp.bfloat16) * xs_all[tok_s]).astype(jnp.bfloat16)
+        assert h_s.ndim == 2, f"expected 2D h_s, got shape {h_s.shape}"
         if pad_h > 0:
             h_s = jnp.pad(h_s, ((0, 0), (0, pad_h)))
         gs_gmm = (

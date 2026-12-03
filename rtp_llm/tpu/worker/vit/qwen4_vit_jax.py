@@ -3,17 +3,18 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Sequence, Tuple
+from typing import Any, Dict, NamedTuple, Sequence, Tuple
 
 import numpy as np
 
 from rtp_llm.tpu.worker.modules.base.norms import layer_norm
 from rtp_llm.tpu.worker.modules.base.rope import apply_partial_rope
 from rtp_llm.tpu.worker.runtime.runner_base import require_worker_jax
-from rtp_llm.tpu.worker.vit.qwen4_vit_weights import Qwen4VitConfig
+from rtp_llm.tpu.worker.vit.qwen4_vit_weights import Qwen4VitConfig, Qwen4VitWeights
 
 __all__ = [
     "DEFAULT_VIT_BUCKETS",
+    "Qwen4VitDeviceWeights",
     "Qwen4VitJaxExecutor",
     "bucket_for_patches",
     "fast_pos_embed_interpolate_np",
@@ -178,11 +179,36 @@ def _linear_bias(jnp: Any, lax: Any, x: Any, weight: Any, bias: Any) -> Any:
     return proj + bias[None, :]
 
 
+class Qwen4VitDeviceWeights(NamedTuple):
+    """Device-resident BF16 Qwen4Exp ViT PyTree passed into ``jax.jit``."""
+
+    patch_proj_w: Any
+    patch_proj_b: Any
+    norm1_w: Any
+    norm1_b: Any
+    norm2_w: Any
+    norm2_b: Any
+    qkv_w: Any
+    qkv_b: Any
+    proj_w: Any
+    proj_b: Any
+    fc1_w: Any
+    fc1_b: Any
+    fc2_w: Any
+    fc2_b: Any
+    merger_norm_w: Any
+    merger_norm_b: Any
+    merger_fc1_w: Any
+    merger_fc1_b: Any
+    merger_fc2_w: Any
+    merger_fc2_b: Any
+
+
 class Qwen4VitJaxExecutor:
     """Device-resident BF16 Qwen4Exp ViT executor with bucketed ``jax.jit`` + ``lax.scan``."""
 
     def __init__(
-        self, weights_u16: Dict[str, Any], cfg: Qwen4VitConfig, *, device_index: int = 0
+        self, weights_u16: Qwen4VitWeights, cfg: Qwen4VitConfig, *, device_index: int = 0
     ) -> None:
         jax = require_worker_jax("Qwen4VitJaxExecutor", "qwen4_vit_jax")
         import jax.numpy as jnp
@@ -200,34 +226,34 @@ class Qwen4VitJaxExecutor:
             )
         self._device_index = idx
         self._device = devs[idx]
-        self._pos_embed_f32 = np.asarray(weights_u16["pos_embed_f32"], dtype=np.float32)
+        self._pos_embed_f32 = np.asarray(weights_u16.pos_embed_f32, dtype=np.float32)
 
         def _put_bf16(arr: Any) -> Any:
             u16 = jax.device_put(np.asarray(arr, dtype=np.uint16), self._device)
             return jax.device_put(lax.bitcast_convert_type(u16, jnp.bfloat16), self._device)
 
         with jax.default_device(self._device):
-            self._dev_weights = (
-                _put_bf16(weights_u16["patch_proj_w_u16"]),
-                _put_bf16(weights_u16["patch_proj_b_u16"]),
-                _put_bf16(weights_u16["norm1_w_u16"]),
-                _put_bf16(weights_u16["norm1_b_u16"]),
-                _put_bf16(weights_u16["norm2_w_u16"]),
-                _put_bf16(weights_u16["norm2_b_u16"]),
-                _put_bf16(weights_u16["qkv_w_u16"]),
-                _put_bf16(weights_u16["qkv_b_u16"]),
-                _put_bf16(weights_u16["proj_w_u16"]),
-                _put_bf16(weights_u16["proj_b_u16"]),
-                _put_bf16(weights_u16["fc1_w_u16"]),
-                _put_bf16(weights_u16["fc1_b_u16"]),
-                _put_bf16(weights_u16["fc2_w_u16"]),
-                _put_bf16(weights_u16["fc2_b_u16"]),
-                _put_bf16(weights_u16["merger_norm_w_u16"]),
-                _put_bf16(weights_u16["merger_norm_b_u16"]),
-                _put_bf16(weights_u16["merger_fc1_w_u16"]),
-                _put_bf16(weights_u16["merger_fc1_b_u16"]),
-                _put_bf16(weights_u16["merger_fc2_w_u16"]),
-                _put_bf16(weights_u16["merger_fc2_b_u16"]),
+            self._dev_weights = Qwen4VitDeviceWeights(
+                patch_proj_w=_put_bf16(weights_u16.patch_proj_w_u16),
+                patch_proj_b=_put_bf16(weights_u16.patch_proj_b_u16),
+                norm1_w=_put_bf16(weights_u16.norm1_w_u16),
+                norm1_b=_put_bf16(weights_u16.norm1_b_u16),
+                norm2_w=_put_bf16(weights_u16.norm2_w_u16),
+                norm2_b=_put_bf16(weights_u16.norm2_b_u16),
+                qkv_w=_put_bf16(weights_u16.qkv_w_u16),
+                qkv_b=_put_bf16(weights_u16.qkv_b_u16),
+                proj_w=_put_bf16(weights_u16.proj_w_u16),
+                proj_b=_put_bf16(weights_u16.proj_b_u16),
+                fc1_w=_put_bf16(weights_u16.fc1_w_u16),
+                fc1_b=_put_bf16(weights_u16.fc1_b_u16),
+                fc2_w=_put_bf16(weights_u16.fc2_w_u16),
+                fc2_b=_put_bf16(weights_u16.fc2_b_u16),
+                merger_norm_w=_put_bf16(weights_u16.merger_norm_w_u16),
+                merger_norm_b=_put_bf16(weights_u16.merger_norm_b_u16),
+                merger_fc1_w=_put_bf16(weights_u16.merger_fc1_w_u16),
+                merger_fc1_b=_put_bf16(weights_u16.merger_fc1_b_u16),
+                merger_fc2_w=_put_bf16(weights_u16.merger_fc2_w_u16),
+                merger_fc2_b=_put_bf16(weights_u16.merger_fc2_b_u16),
             )
         self._jitted: Dict[int, Any] = {}
 
@@ -244,18 +270,11 @@ class Qwen4VitJaxExecutor:
         scale = float(head_dim ** -0.5)
         use_approx_gelu = cfg.hidden_act == "gelu_pytorch_tanh"
 
-        def _forward_bucket(pixels, pos_emb, cos, sin, seg_id, w_tuple):
-            (
-                patch_w, patch_b,
-                n1_w, n1_b, n2_w, n2_b,
-                qkv_w, qkv_b, proj_w, proj_b,
-                fc1_w, fc1_b, fc2_w, fc2_b,
-                mn_w, mn_b, m1_w, m1_b, m2_w, m2_b,
-            ) = w_tuple
+        def _forward_bucket(pixels, pos_emb, cos, sin, seg_id, w: Qwen4VitDeviceWeights):
             bf16 = jnp.bfloat16
             cos_f = cos.astype(jnp.float32)
             sin_f = sin.astype(jnp.float32)
-            x = _linear_bias(jnp, lax, pixels, patch_w, patch_b) + pos_emb.astype(bf16)
+            x = _linear_bias(jnp, lax, pixels, w.patch_proj_w, w.patch_proj_b) + pos_emb.astype(bf16)
             attn_mask = (seg_id[:, None] >= 0) & (seg_id[:, None] == seg_id[None, :])
 
             def _blk(h_in, layer_w):
@@ -284,13 +303,28 @@ class Qwen4VitJaxExecutor:
                 mlp_a = jax.nn.gelu(_linear_bias(jnp, lax, xm, f1w, f1b), approximate=use_approx_gelu).astype(bf16)
                 return h_mid + _linear_bias(jnp, lax, mlp_a, f2w, f2b), None
 
-            scan_xs = (n1_w, n1_b, n2_w, n2_b, qkv_w, qkv_b, proj_w, proj_b, fc1_w, fc1_b, fc2_w, fc2_b)
-            h_final, _ = lax.scan(_blk, x, scan_xs)
-            merged_in = layer_norm(h_final, mn_w, mn_b, eps, jnp=jnp, lax=lax).reshape(
-                n_pad // merge_u, hidden * merge_u
+            scan_xs = (
+                w.norm1_w,
+                w.norm1_b,
+                w.norm2_w,
+                w.norm2_b,
+                w.qkv_w,
+                w.qkv_b,
+                w.proj_w,
+                w.proj_b,
+                w.fc1_w,
+                w.fc1_b,
+                w.fc2_w,
+                w.fc2_b,
             )
-            m_a = jax.nn.gelu(_linear_bias(jnp, lax, merged_in, m1_w, m1_b), approximate=False).astype(bf16)
-            return _linear_bias(jnp, lax, m_a, m2_w, m2_b)
+            h_final, _ = lax.scan(_blk, x, scan_xs)
+            merged_in = layer_norm(
+                h_final, w.merger_norm_w, w.merger_norm_b, eps, jnp=jnp, lax=lax
+            ).reshape(n_pad // merge_u, hidden * merge_u)
+            m_a = jax.nn.gelu(
+                _linear_bias(jnp, lax, merged_in, w.merger_fc1_w, w.merger_fc1_b), approximate=False
+            ).astype(bf16)
+            return _linear_bias(jnp, lax, m_a, w.merger_fc2_w, w.merger_fc2_b)
 
         jitted = jax.jit(_forward_bucket)
         self._jitted[int(n_pad)] = jitted

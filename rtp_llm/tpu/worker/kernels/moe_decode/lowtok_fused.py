@@ -12,7 +12,6 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from rtp_llm.tpu.worker.kernels.moe_decode.lowtok_kernel import _advance
 from rtp_llm.tpu.worker.kernels.moe_decode.lowtok_opts import (
     _LANE, _ROW_TILE, _VMEM_FRACTION, _coeff_from_topk, _pad_route_logits,
     ring_units_for_w13_parts, select_topk_table, vmem_budget_limit,
@@ -20,6 +19,12 @@ from rtp_llm.tpu.worker.kernels.moe_decode.lowtok_opts import (
 from rtp_llm.tpu.worker.kernels.moe_decode.lowtok_slots import plan_lowtok_decode_ring, prep_lowtok_w4_inputs
 
 __all__ = ["fused_moe_decode_lowtok"]
+
+
+def _advance(idx, part, by, units):
+    p = part + by
+    wrap = p >= units
+    return jnp.where(wrap, idx + 1, idx), jnp.where(wrap, p - units, p)
 
 
 def _fused_lowtok_kernel(

@@ -22,6 +22,7 @@ from rtp_llm.tpu.worker.runtime.runner_base import RunnerBase
 from rtp_llm.tpu.worker.vit.qwen4_vit_jax import Qwen4VitJaxExecutor
 from rtp_llm.tpu.worker.vit.qwen4_vit_weights import (
     Qwen4VitConfig,
+    Qwen4VitWeights,
     load_qwen4_vit_weights,
     parse_qwen4_vit_config,
     read_vit_config_from_ckpt,
@@ -83,6 +84,7 @@ class Qwen4VitRunner(RunnerBase):
         self._local_device_index = local_dev_idx
 
         in_mem_weights = self.config.get("vit_weights")
+        packed: Qwen4VitWeights
         if in_mem_weights is not None:
             packed = vit_weights_from_mapping(in_mem_weights, cfg)
         elif model_path:

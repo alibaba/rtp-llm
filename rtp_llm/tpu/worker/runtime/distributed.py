@@ -3,12 +3,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping as AbcMapping
+from dataclasses import dataclass
 import threading
-from typing import Any, Dict, Optional
+from types import MappingProxyType
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 from rtp_llm.tpu._spmd_parse import parse_bool_flag, parse_host_port, parse_local_device_ids
 
 __all__ = [
+    "DistributedInitSpec",
     "add_distributed_cli_args",
     "distributed_state",
     "ensure_jax_distributed_initialized",
@@ -21,39 +25,72 @@ __all__ = [
     "sync_global_devices_if_multihost",
 ]
 
+
+@dataclass(frozen=True)
+class DistributedInitSpec:
+    jax_coordinator_address: Optional[str] = None
+    jax_num_processes: int = 1
+    jax_process_id: int = 0
+    jax_local_device_ids: Optional[Tuple[int, ...]] = None
+    multihost_spmd: bool = False
+
+    @property
+    def cache_key(self) -> Tuple[Optional[str], int, int, Optional[Tuple[int, ...]]]:
+        return (
+            self.jax_coordinator_address,
+            self.jax_num_processes,
+            self.jax_process_id,
+            self.jax_local_device_ids,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "jax_coordinator_address": self.jax_coordinator_address,
+            "jax_num_processes": self.jax_num_processes,
+            "jax_process_id": self.jax_process_id,
+            "jax_local_device_ids": (
+                list(self.jax_local_device_ids) if self.jax_local_device_ids is not None else None
+            ),
+            "multihost_spmd": self.multihost_spmd,
+        }
+
+
+@dataclass
+class _DistributedTrackingState:
+    initialized: bool = False
+    key: Optional[Tuple[Optional[str], int, int, Optional[Tuple[int, ...]]]] = None
+    spec: Optional[DistributedInitSpec] = None
+    multihost: bool = False
+
+
 _LOCK = threading.Lock()
-_STATE: Dict[str, Any] = {
-    "initialized": False,
-    "key": None,
-    "config": None,
-    "multihost": False,
-}
+_STATE = _DistributedTrackingState()
 
 
 def reset_distributed_state_for_tests() -> None:
     """Reset module tracking state (intended for unit tests only)."""
     with _LOCK:
-        _STATE["initialized"] = False
-        _STATE["key"] = None
-        _STATE["config"] = None
-        _STATE["multihost"] = False
+        _STATE.initialized = False
+        _STATE.key = None
+        _STATE.spec = None
+        _STATE.multihost = False
 
 
 def is_distributed_initialized() -> bool:
     """Return True if ``ensure_jax_distributed_initialized`` completed."""
     with _LOCK:
-        return bool(_STATE["initialized"])
+        return bool(_STATE.initialized)
 
 
 def distributed_state() -> Dict[str, Any]:
     """Return a copy of the tracked distributed initialization state."""
     with _LOCK:
-        cfg = _STATE["config"]
+        spec = _STATE.spec
         return {
-            "initialized": bool(_STATE["initialized"]),
-            "multihost": bool(_STATE["multihost"]),
-            "key": _STATE["key"],
-            "config": dict(cfg) if cfg is not None else None,
+            "initialized": bool(_STATE.initialized),
+            "multihost": bool(_STATE.multihost),
+            "key": _STATE.key,
+            "config": spec.to_dict() if spec is not None else None,
         }
 
 
@@ -68,21 +105,30 @@ def _parse_int_opt(raw: Any, name: str) -> Optional[int]:
         raise ValueError(f"{name} must be int, got {raw!r}") from exc
 
 
-def extract_distributed_config(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def _is_mapping(obj: Any) -> bool:
+    if obj is None:
+        return False
+    cls = type(obj)
+    return cls is dict or cls is MappingProxyType or dict in cls.__mro__ or AbcMapping in cls.__mro__
+
+
+def extract_distributed_config(config: Optional[Mapping[str, Any]]) -> DistributedInitSpec:
     """Normalize distributed settings from worker init / CLI config."""
-    cfg = config if type(config) is dict else {}
-    num_processes = _parse_int_opt(cfg.get("jax_num_processes"), "jax_num_processes")
+    if type(config) is DistributedInitSpec:
+        return config
+    cfg = config if _is_mapping(config) else {}
+    num_processes = _parse_int_opt(cfg["jax_num_processes"] if "jax_num_processes" in cfg else None, "jax_num_processes")
     if num_processes is None:
         num_processes = 1
     if num_processes < 1:
         raise ValueError(f"jax_num_processes must be >= 1, got {num_processes}")
 
-    process_id = _parse_int_opt(cfg.get("jax_process_id"), "jax_process_id")
-    raw_coord = cfg.get("jax_coordinator_address")
+    process_id = _parse_int_opt(cfg["jax_process_id"] if "jax_process_id" in cfg else None, "jax_process_id")
+    raw_coord = cfg["jax_coordinator_address"] if "jax_coordinator_address" in cfg else None
     coord = raw_coord.strip() if type(raw_coord) is str and raw_coord.strip() else raw_coord
 
-    local_device_ids = parse_local_device_ids(cfg.get("jax_local_device_ids"))
-    multihost_spmd = parse_bool_flag(cfg.get("multihost_spmd"), default=(num_processes > 1))
+    local_device_ids = parse_local_device_ids(cfg["jax_local_device_ids"] if "jax_local_device_ids" in cfg else None)
+    multihost_spmd = parse_bool_flag(cfg["multihost_spmd"] if "multihost_spmd" in cfg else None, default=(num_processes > 1))
     if multihost_spmd and num_processes <= 1:
         raise ValueError(f"multihost_spmd=True requires jax_num_processes > 1, got {num_processes}")
 
@@ -102,29 +148,29 @@ def extract_distributed_config(config: Optional[Dict[str, Any]]) -> Dict[str, An
         host, port = parse_host_port(coord, "jax_coordinator_address", string_only=True)
         normalized_coord = f"{host}:{port}"
 
-    return {
-        "jax_coordinator_address": normalized_coord,
-        "jax_num_processes": num_processes,
-        "jax_process_id": normalized_pid,
-        "jax_local_device_ids": list(local_device_ids) if local_device_ids is not None else None,
-        "multihost_spmd": multihost_spmd,
-    }
+    return DistributedInitSpec(
+        jax_coordinator_address=normalized_coord,
+        jax_num_processes=num_processes,
+        jax_process_id=normalized_pid,
+        jax_local_device_ids=tuple(local_device_ids) if local_device_ids is not None else None,
+        multihost_spmd=multihost_spmd,
+    )
 
 
-def is_multihost_pending(config: Optional[Dict[str, Any]]) -> bool:
+def is_multihost_pending(config: Optional[Mapping[str, Any]]) -> bool:
     """Return True when config specifies multi-host distributed mode not yet initialized."""
     with _LOCK:
-        if _STATE["initialized"]:
+        if _STATE.initialized:
             return False
-    cfg = config if type(config) is dict else {}
-    raw_num = cfg.get("jax_num_processes")
+    cfg = config if _is_mapping(config) else {}
+    raw_num = cfg["jax_num_processes"] if "jax_num_processes" in cfg else None
     if raw_num is not None and raw_num != "":
         try:
             if int(raw_num) > 1:
                 return True
         except (TypeError, ValueError):
             pass
-    raw_mh = cfg.get("multihost_spmd")
+    raw_mh = cfg["multihost_spmd"] if "multihost_spmd" in cfg else None
     if raw_mh is not None and raw_mh != "":
         try:
             return parse_bool_flag(raw_mh, default=False)
@@ -134,59 +180,62 @@ def is_multihost_pending(config: Optional[Dict[str, Any]]) -> bool:
 
 
 def ensure_jax_distributed_initialized(
-    config: Optional[Dict[str, Any]] = None,
+    config: Optional[Mapping[str, Any]] = None,
     *,
     jax_mod: Any = None,
 ) -> bool:
     """Idempotently initialize ``jax.distributed`` when ``jax_num_processes > 1``."""
-    norm = extract_distributed_config(config)
-    num_processes = norm["jax_num_processes"]
-    key = (
-        norm["jax_coordinator_address"],
-        num_processes,
-        norm["jax_process_id"],
-        tuple(norm["jax_local_device_ids"]) if norm["jax_local_device_ids"] is not None else None,
-    )
+    spec = extract_distributed_config(config)
+    num_processes = spec.jax_num_processes
+    key = spec.cache_key
 
     with _LOCK:
         if num_processes <= 1:
-            if _STATE["initialized"]:
-                raw_cfg = config if type(config) is dict else {}
+            if _STATE.initialized:
+                raw_cfg = (
+                    config
+                    if _is_mapping(config)
+                    else (config.to_dict() if type(config) is DistributedInitSpec else {})
+                )
                 if (
-                    raw_cfg.get("jax_num_processes") is not None
-                    or raw_cfg.get("jax_coordinator_address") is not None
+                    ("jax_num_processes" in raw_cfg and raw_cfg["jax_num_processes"] is not None)
+                    or ("jax_coordinator_address" in raw_cfg and raw_cfg["jax_coordinator_address"] is not None)
                 ):
                     raise RuntimeError(
-                        f"jax.distributed already initialized with {_STATE['key']!r}; "
+                        f"jax.distributed already initialized with {_STATE.key!r}; "
                         f"conflicting config {key!r}"
                     )
-                return bool(_STATE["multihost"])
+                return bool(_STATE.multihost)
             return False
 
-        if _STATE["initialized"]:
-            if _STATE["key"] == key:
-                return bool(_STATE["multihost"])
+        if _STATE.initialized:
+            if _STATE.key == key:
+                return bool(_STATE.multihost)
             raise RuntimeError(
-                f"jax.distributed already initialized with {_STATE['key']!r}; "
+                f"jax.distributed already initialized with {_STATE.key!r}; "
                 f"conflicting config {key!r}"
             )
 
         if jax_mod is None:
             import jax as jax_mod
 
-        init_kwargs: Dict[str, Any] = {
-            "coordinator_address": norm["jax_coordinator_address"],
-            "num_processes": num_processes,
-            "process_id": norm["jax_process_id"],
-        }
-        if norm["jax_local_device_ids"] is not None:
-            init_kwargs["local_device_ids"] = list(norm["jax_local_device_ids"])
-
-        jax_mod.distributed.initialize(**init_kwargs)
-        _STATE["initialized"] = True
-        _STATE["key"] = key
-        _STATE["config"] = norm
-        _STATE["multihost"] = True
+        if spec.jax_local_device_ids is not None:
+            jax_mod.distributed.initialize(
+                coordinator_address=spec.jax_coordinator_address,
+                num_processes=num_processes,
+                process_id=spec.jax_process_id,
+                local_device_ids=list(spec.jax_local_device_ids),
+            )
+        else:
+            jax_mod.distributed.initialize(
+                coordinator_address=spec.jax_coordinator_address,
+                num_processes=num_processes,
+                process_id=spec.jax_process_id,
+            )
+        _STATE.initialized = True
+        _STATE.key = key
+        _STATE.spec = spec
+        _STATE.multihost = True
         return True
 
 
@@ -257,11 +306,11 @@ def merge_distributed_cli_into_config(
     for key, cli_val in distributed_cli.items():
         if cli_val is None:
             continue
-        existing = config.get(key)
+        existing = config[key] if key in config else None
         if existing is not None:
             if key == "jax_local_device_ids":
-                norm_cli = extract_distributed_config({"jax_local_device_ids": cli_val})[key]
-                norm_cfg = extract_distributed_config({"jax_local_device_ids": existing})[key]
+                norm_cli = extract_distributed_config({"jax_local_device_ids": cli_val}).jax_local_device_ids
+                norm_cfg = extract_distributed_config({"jax_local_device_ids": existing}).jax_local_device_ids
                 if norm_cli != norm_cfg:
                     raise ValueError(
                         f"distributed CLI {key}={cli_val!r} conflicts with init config {existing!r}"

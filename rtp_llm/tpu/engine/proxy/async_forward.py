@@ -4,6 +4,7 @@ import logging
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Tuple
 
 from ...protocol import (
@@ -15,9 +16,41 @@ from ...protocol import (
 
 __all__ = [
     "CFG_ASYNC_FORWARD", "CFG_ASYNC_PIPELINE_DEPTH", "CFG_FETCH_TIMEOUT_MS", "MODE_OFF", "MODE_PROBING",
-    "MODE_ASYNC", "MODE_V1", "is_decode_payload", "resolve_enabled", "resolve_fetch_timeout_ms",
+    "MODE_ASYNC", "MODE_V1", "AsyncStepStats", "is_decode_payload", "resolve_enabled", "resolve_fetch_timeout_ms",
     "resolve_pipeline_depth", "AsyncForwardConsumer",
 ]
+
+
+@dataclass(frozen=True)
+class AsyncStepStats:
+    """Host-only typed step timing and pipeline observability record."""
+
+    handle: int
+    wire_shape: Tuple[int, ...]
+    queue_ahead: int
+    bucket: Optional[str]
+    mode: Optional[str]
+    pipeline_overlap: bool
+    in_flight_after: int
+    submit_to_fetch_ms: float
+    fetch_rt_ms: float
+    server_timings_us: Optional[Dict[str, int]]
+    unconfirmed: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "handle": self.handle,
+            "wire_shape": list(self.wire_shape),
+            "queue_ahead": self.queue_ahead,
+            "bucket": self.bucket,
+            "mode": self.mode,
+            "pipeline_overlap": self.pipeline_overlap,
+            "in_flight_after": self.in_flight_after,
+            "submit_to_fetch_ms": self.submit_to_fetch_ms,
+            "fetch_rt_ms": self.fetch_rt_ms,
+            "server_timings_us": dict(self.server_timings_us) if self.server_timings_us is not None else None,
+            "unconfirmed": self.unconfirmed,
+        }
 
 CFG_ASYNC_FORWARD, CFG_FETCH_TIMEOUT_MS = "async_forward", "async_forward_fetch_ms"
 CFG_ASYNC_PIPELINE_DEPTH = "async_pipeline_depth"
@@ -80,12 +113,13 @@ class AsyncForwardConsumer:
         self._fetch_timeout_ms = resolve_fetch_timeout_ms(cfg)
         self._pipeline_depth = resolve_pipeline_depth(cfg) if pipeline_depth is None else max(1, min(int(pipeline_depth), MAX_CLIENT_WINDOW))
         self._lock, self._mode, self._reason = threading.RLock(), (MODE_PROBING if self._enabled else MODE_OFF), None
-        self._recent: Deque[Dict[str, Any]] = deque(maxlen=32)
-        self._last: Optional[Dict[str, Any]] = None
+        self._recent: Deque[AsyncStepStats] = deque(maxlen=32)
+        self._last: Optional[AsyncStepStats] = None
         self._in_flight: Deque[Tuple[SubmitAck, float]] = deque()
         self._max_in_flight_observed = 0
         self._pipelined_steps = 0
         self._last_device_hidden_handle: Optional[int] = None
+        self._device_hidden_handles: Dict[int, int] = {}
 
     @property
     def mode(self) -> str:
@@ -110,6 +144,10 @@ class AsyncForwardConsumer:
         with self._lock:
             return self._last_device_hidden_handle
 
+    def device_hidden_handle_for(self, handle: int) -> Optional[int]:
+        with self._lock:
+            return self._device_hidden_handles[handle] if handle in self._device_hidden_handles else None
+
     def status(self) -> Dict[str, Any]:
         with self._lock:
             return {
@@ -117,12 +155,12 @@ class AsyncForwardConsumer:
                 "fetch_timeout_ms": self._fetch_timeout_ms, "pipeline_depth": self._pipeline_depth,
                 "in_flight_depth": len(self._in_flight), "max_in_flight_observed": self._max_in_flight_observed,
                 "pipelined_steps": self._pipelined_steps, "last_device_hidden_handle": self._last_device_hidden_handle,
-                "last_step": dict(self._last) if self._last else None, "recent_steps": len(self._recent),
+                "last_step": self._last.to_dict() if self._last is not None else None, "recent_steps": len(self._recent),
             }
 
-    def last_step_stats(self) -> Optional[Dict[str, Any]]:
+    def last_step_stats(self) -> Optional[AsyncStepStats]:
         with self._lock:
-            return dict(self._last) if self._last else None
+            return self._last
 
     def _probe_if_needed_locked(self) -> None:
         if self._mode != MODE_PROBING:
@@ -160,6 +198,7 @@ class AsyncForwardConsumer:
             if len(self._in_flight) > self._max_in_flight_observed:
                 self._max_in_flight_observed = len(self._in_flight)
             if ack.device_hidden_handle is not None:
+                self._device_hidden_handles[ack.handle] = int(ack.device_hidden_handle)
                 self._last_device_hidden_handle = ack.device_hidden_handle
             return ack
 
@@ -190,11 +229,13 @@ class AsyncForwardConsumer:
         except WorkerRemoteError as exc:
             with self._lock:
                 self._in_flight.clear()
+                self._device_hidden_handles.clear()
                 self._recover_stranded_handle_locked(self._client_getter(), exc, is_remote=True)
             raise
         except WorkerError as exc:
             with self._lock:
                 self._in_flight.clear()
+                self._device_hidden_handles.clear()
                 self._recover_stranded_handle_locked(self._client_getter(), exc, is_remote=False)
             raise
 
@@ -202,6 +243,7 @@ class AsyncForwardConsumer:
             if block:
                 with self._lock:
                     self._in_flight.clear()
+                    self._device_hidden_handles.clear()
                     msg = f"forward_fetch returned ready={fack.ready} for handle {target_handle}"
                     self._fail_stranded(self._client_getter(), msg, f"{msg} with block=True (server contract violation)")
             return {"ready": False, "handle": target_handle, "in_flight": fack.in_flight, "unconfirmed": fack.unconfirmed}
@@ -209,32 +251,41 @@ class AsyncForwardConsumer:
         if fack.hidden is None and not fack.wire_hidden_skipped:
             with self._lock:
                 self._in_flight.clear()
+                self._device_hidden_handles.clear()
                 msg = f"forward_fetch returned hidden=None for handle {target_handle}"
                 self._fail_stranded(self._client_getter(), msg, f"{msg} with block=True (server contract violation)")
         if fack.handle != target_handle:
             with self._lock:
                 self._in_flight.clear()
+                self._device_hidden_handles.clear()
                 self._fail_stranded(self._client_getter(), f"forward_fetch handle mismatch: submitted {target_handle}, ack {fack.handle}")
 
         with self._lock:
             if self._in_flight and self._in_flight[0][0].handle == target_handle:
                 self._in_flight.popleft()
+            submit_dev_hdl = self._device_hidden_handles.pop(target_handle, None)
+            eff_dev_hdl = fack.device_hidden_handle if fack.device_hidden_handle is not None else submit_dev_hdl
             if was_overlapped:
                 self._pipelined_steps += 1
-            if fack.device_hidden_handle is not None:
-                self._last_device_hidden_handle = fack.device_hidden_handle
-            step = {
-                "handle": oldest_ack.handle, "wire_shape": oldest_ack.shape, "queue_ahead": oldest_ack.queue_ahead,
-                "bucket": oldest_ack.bucket, "mode": oldest_ack.mode, "pipeline_overlap": was_overlapped,
-                "in_flight_after": len(self._in_flight),
-                "submit_to_fetch_ms": round((t1 - t0) * 1000.0, 3),
-                "fetch_rt_ms": round((time.monotonic() - t1) * 1000.0, 3),
-                "server_timings_us": fack.timings_us, "unconfirmed": fack.unconfirmed,
-            }
+            if eff_dev_hdl is not None:
+                self._last_device_hidden_handle = int(eff_dev_hdl)
+            step = AsyncStepStats(
+                handle=oldest_ack.handle,
+                wire_shape=tuple(oldest_ack.shape),
+                queue_ahead=oldest_ack.queue_ahead,
+                bucket=oldest_ack.bucket,
+                mode=oldest_ack.mode,
+                pipeline_overlap=was_overlapped,
+                in_flight_after=len(self._in_flight),
+                submit_to_fetch_ms=round((t1 - t0) * 1000.0, 3),
+                fetch_rt_ms=round((time.monotonic() - t1) * 1000.0, 3),
+                server_timings_us=dict(fack.timings_us) if fack.timings_us is not None else None,
+                unconfirmed=fack.unconfirmed,
+            )
             self._last = step
             self._recent.append(step)
 
-        return _pack_fetch_result(fack, raw_fetch)
+        return _pack_fetch_result(fack, raw_fetch, device_hidden_handle=eff_dev_hdl)
 
     def submit_and_collect_prev(
         self, payload: Dict[str, Any], *, client_window: Optional[int] = None, timeout_ms: Optional[int] = None
@@ -291,6 +342,8 @@ class AsyncForwardConsumer:
     def reset(self) -> Any:
         with self._lock:
             self._in_flight.clear()
+            self._device_hidden_handles.clear()
+            self._last_device_hidden_handle = None
             return self._client_getter().send_request(METHOD_FORWARD_RESET)
 
     def _recover_stranded_handle_locked(
@@ -306,14 +359,23 @@ class AsyncForwardConsumer:
             _LOGGER.warning("forward_reset after fetch failure failed: %s", reset_exc)
 
 
-def _pack_fetch_result(fack: FetchAck, raw_fetch: Any) -> Dict[str, Any]:
+def _pack_fetch_result(fack: FetchAck, raw_fetch: Any, *, device_hidden_handle: Optional[int] = None) -> Dict[str, Any]:
+    from rtp_llm.tpu.protocol import OUTPUT_LOGITS, OUTPUT_SAMPLED_PROBS, OUTPUT_SAMPLED_TOKENS
+
     out: Dict[str, Any] = {}
     if fack.hidden is not None:
         out["hidden_states"] = fack.hidden
     if fack.wire_hidden_skipped:
         out[WIRE_HIDDEN_SKIPPED_KEY] = True
-    if fack.device_hidden_handle is not None:
-        out[DEVICE_HIDDEN_HANDLE_KEY] = fack.device_hidden_handle
+    eff_dev_hdl = fack.device_hidden_handle if fack.device_hidden_handle is not None else device_hidden_handle
+    if eff_dev_hdl is not None:
+        out[DEVICE_HIDDEN_HANDLE_KEY] = int(eff_dev_hdl)
+    if fack.logits is not None:
+        out[OUTPUT_LOGITS] = fack.logits
+    if fack.sampled_tokens is not None:
+        out[OUTPUT_SAMPLED_TOKENS] = fack.sampled_tokens
+    if fack.sampled_probs is not None:
+        out[OUTPUT_SAMPLED_PROBS] = fack.sampled_probs
     if type(raw_fetch) is dict and raw_fetch.get(AUX_HIDDEN_STATES_KEY) is not None:
         out[AUX_HIDDEN_STATES_KEY] = raw_fetch[AUX_HIDDEN_STATES_KEY]
     return out

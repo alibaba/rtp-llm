@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 __all__ = [
@@ -136,7 +137,7 @@ def validate_kv_transition(
         resolved = KV_LAYOUT_SINGLE
     if resolved == KV_LAYOUT_ROTATE and (p_dp or d_dp):
         raise ParallelConfigError(f"Incompatible KV layout {resolved!r} for {prefill_mode} -> {decode_mode}")
-    if (resolved == KV_LAYOUT_HEAD_SHARDED or (p_dp and d_dp and resolved == KV_LAYOUT_PAGE_SHARDED)) and prefill_tp_size != decode_tp_size:
+    if (resolved == KV_LAYOUT_HEAD_SHARDED or (prefill_mode != "single" and decode_mode != "single" and resolved != KV_LAYOUT_ROTATE)) and prefill_tp_size != decode_tp_size:
         raise ParallelConfigError(f"{resolved} KV requires matching tp_size ({prefill_tp_size} != {decode_tp_size})")
     return resolved
 
@@ -148,7 +149,8 @@ def _resolve_stage_dims(
     def _infer(other: int) -> int:
         if ep_cfg and ep_cfg > 1 and ep_cfg % max(1, other) == 0:
             return max(2, ep_cfg // max(1, other))
-        return stage_vis // max(1, other) if (stage_vis is not None and stage_vis // max(1, other) >= 2) else 2
+        vis_n = stage_vis if stage_vis is not None else 8
+        return max(2, vis_n // max(1, other))
 
     if mode in ("single", "rotate"):
         p_sz, tp_sz = 1, 1
@@ -178,21 +180,32 @@ def resolve_parallel_mode(
         raise ParallelConfigError(f"pp_size={pp_size} unsupported for this model line")
     if pp_rank >= pp_size:
         raise ParallelConfigError(f"pp_rank={pp_rank} out of bounds for pp_size={pp_size}")
+    eff_visible = visible_devices
+    if eff_visible is None:
+        jax_mod = sys.modules["jax"] if "jax" in sys.modules else None
+        if jax_mod is not None:
+            devs = jax_mod.devices()
+            if len(devs) > 0:
+                eff_visible = len(devs)
+        if eff_visible is None and "jax_local_device_ids" in cfg and cfg["jax_local_device_ids"]:
+            raw_ids = str(cfg["jax_local_device_ids"]).split(",")
+            eff_visible = sum(1 for item in raw_ids if item.strip())
     stage_vis = None
-    if visible_devices is not None:
-        if int(visible_devices) < pp_size or int(visible_devices) % pp_size != 0:
-            raise ParallelConfigError(f"visible_devices={visible_devices} not divisible by pp_size={pp_size}")
-        stage_vis = int(visible_devices) // pp_size
-    exp_pre = _norm_mode(cfg.get("prefill_parallel_mode"), PREFILL_MODES, "prefill_parallel_mode")
-    exp_dec = _norm_mode(cfg.get("decode_parallel_mode"), DECODE_MODES, "decode_parallel_mode")
-    rotate_on, raw_mesh4 = bool(cfg.get("stage_device_rotate", False)), cfg.get("glm53_mesh4")
+    if eff_visible is not None:
+        if int(eff_visible) < pp_size or int(eff_visible) % pp_size != 0:
+            raise ParallelConfigError(f"visible_devices={eff_visible} not divisible by pp_size={pp_size}")
+        stage_vis = int(eff_visible) // pp_size
+    exp_pre = _norm_mode(cfg["prefill_parallel_mode"] if "prefill_parallel_mode" in cfg else None, PREFILL_MODES, "prefill_parallel_mode")
+    exp_dec = _norm_mode(cfg["decode_parallel_mode"] if "decode_parallel_mode" in cfg else None, DECODE_MODES, "decode_parallel_mode")
+    rotate_on, raw_mesh4 = bool(cfg["stage_device_rotate"] if "stage_device_rotate" in cfg else False), (cfg["glm53_mesh4"] if "glm53_mesh4" in cfg else None)
     mesh4_ranks = 4 * v7x_logical_per_chip if raw_mesh4 is True else (raw_mesh4 * v7x_logical_per_chip if type(raw_mesh4) is int and raw_mesh4 >= 2 else 0)
     raw_spmd_tp = _int_opt(cfg, "spmd_tp", 0, 0) or 0
     spmd_tp = 0 if raw_spmd_tp <= 1 else raw_spmd_tp
-    raw_rs = cfg.get("segment_rs")
+    raw_rs = cfg["segment_rs"] if "segment_rs" in cfg else None
     rs_n = (_int_opt(cfg, "segment_rs_n") or stage_vis or 8) if raw_rs is True else (raw_rs if type(raw_rs) is int and raw_rs >= 2 else 0)
-    rs_ep, tp_cfg = bool(cfg.get("segment_rs_ep", False)), _int_opt(cfg, "tp_size")
+    rs_ep, tp_cfg = bool(cfg["segment_rs_ep"] if "segment_rs_ep" in cfg else False), _int_opt(cfg, "tp_size")
     cp_cfg, dp_cfg, ep_cfg = (_int_opt(cfg, "cp_size") or _int_opt(cfg, "prefill_cp_size")), _int_opt(cfg, "dp_size"), _int_opt(cfg, "ep_size")
+    ep_auto = ep_cfg is None or ep_cfg == 0 or ep_cfg > 1
     legacy_source = "explicit" if (exp_pre or exp_dec) else "single"
     if rotate_on:
         base_mode, base_src = "rotate", "stage_device_rotate"
@@ -201,7 +214,7 @@ def resolve_parallel_mode(
     elif spmd_tp >= 2:
         base_mode, base_src = ("tp_ep" if is_moe else "tp"), "spmd_tp"
     elif tp_cfg and tp_cfg > 1:
-        base_mode, base_src = ("tp_ep" if (is_moe and ep_cfg and ep_cfg > 1) else "tp"), "tp_size"
+        base_mode, base_src = ("tp_ep" if (is_moe and ep_auto) else "tp"), "tp_size"
     else:
         base_mode, base_src = "single", "single"
     if exp_pre is not None:
@@ -222,14 +235,15 @@ def resolve_parallel_mode(
             legacy_source = base_src
     else:
         req_dec = ("dp_ep" if is_moe else "dp") if (dp_cfg and dp_cfg > 1) else "single"
-    eff_pre, eff_dec = (req_pre if is_moe else _DENSE_MAP.get(req_pre, req_pre)), (req_dec if is_moe else _DENSE_MAP.get(req_dec, req_dec))
+    eff_pre = req_pre if is_moe else (_DENSE_MAP[req_pre] if req_pre in _DENSE_MAP else req_pre)
+    eff_dec = req_dec if is_moe else (_DENSE_MAP[req_dec] if req_dec in _DENSE_MAP else req_dec)
     legacy_tp = mesh4_ranks or (spmd_tp if spmd_tp >= 2 else None)
     p_cp, p_tp, p_ep = _resolve_stage_dims(eff_pre, "cp", cp_cfg, tp_cfg, legacy_tp, ep_cfg, stage_vis)
     d_dp, d_tp, d_ep = _resolve_stage_dims(eff_dec, "dp", dp_cfg, tp_cfg, (rs_n if rs_n >= 2 else legacy_tp), ep_cfg, stage_vis)
     need_stage = max(p_cp * p_tp, d_dp * d_tp, _int_opt(cfg, "stage_device_count", 1, 1) or 1)
     if stage_vis is not None and need_stage > stage_vis:
         raise ParallelConfigError(f"Stage requires {need_stage} devices > visible {stage_vis}")
-    kv_layout = validate_kv_transition(eff_pre, eff_dec, p_tp, d_tp, kv_layout=str(cfg.get("kv_pool_layout") or "auto").strip().lower())
+    kv_layout = validate_kv_transition(eff_pre, eff_dec, p_tp, d_tp, kv_layout=str((cfg["kv_pool_layout"] if "kv_pool_layout" in cfg else None) or "auto").strip().lower())
     return ParallelModeConfig(eff_pre, eff_dec, req_pre, req_dec, pp_size, pp_rank, stage_vis if stage_vis is not None else need_stage, p_cp, p_tp, p_ep, d_dp, d_tp, d_ep, bool(is_moe), kv_layout, legacy_source)
 
 
@@ -285,7 +299,7 @@ def order_tpu_ring_devices(devices: Sequence[Any], *, pp_size: int = 1) -> List[
 
 
 def select_worker_devices(devices: Sequence[Any], cfg_map: Optional[Mapping[str, Any]] = None) -> List[Any]:
-    devs, raw = list(devices), (None if cfg_map is None else cfg_map.get("device_indices"))
+    devs, raw = list(devices), (None if (cfg_map is None or "device_indices" not in cfg_map) else cfg_map["device_indices"])
     if raw is None:
         return devs
     if type(raw) not in (list, tuple) or not raw:
@@ -551,7 +565,10 @@ def remap_dp_block_tables(
 
 
 def shard_map_compat(jax_mod: Any, fn: Any, *, mesh: Any, in_specs: Any, out_specs: Any) -> Any:
-    return jax_mod.shard_map(fn, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False)
+    if "shard_map" in dir(jax_mod):
+        return jax_mod.shard_map(fn, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False)
+    from jax.experimental.shard_map import shard_map as sm_fn
+    return sm_fn(fn, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_rep=False)
 
 
 def ep_moe_allgather_psum_scatter(

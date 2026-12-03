@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, FrozenSet, Optional, Tuple
 
 __all__ = [
@@ -25,7 +26,7 @@ TunedEntry = Tuple[int, ...]
 _F8 = "float8_e4m3fn"
 _F4 = "float4_e2m1fn"
 NUM_LANES_V7X = 128
-_ACTIVATION_PREFIXES = ("situ:",)
+_ACTIVATION_PREFIXES = ("situ:", "silu_and_mul_with_clamp:")
 ACTIVATIONS: FrozenSet[str] = frozenset({"silu", "gelu", "gelu_tanh", "swigluoai", "silu_and_mul_with_clamp"})
 DSV41_GMM_GEOMETRY: Dict[str, Any] = {
     "n_experts": 384,
@@ -75,13 +76,55 @@ V7_TUNED: Dict[Tuple[int, int, int, str, str], TunedEntry] = {
     if tiles is not None
 }
 
+_QWEN38_TILES: Dict[Tuple[int, int], Tuple[int, int]] = {
+    (10752, 2560): (1536, 2560),
+    (10240, 2560): (1280, 2560),
+    (12288, 2560): (2048, 2560),
+    (6144, 2560): (2048, 2560),
+    (4096, 2560): (1024, 2560),
+    (2560, 6144): (1280, 3072),
+    (2560, 4096): (1280, 2048),
+    (2560, 2560): (1280, 2560),
+    (2560, 1280): (2560, 1280),
+    (2560, 768): (2560, 768),
+    (2560, 640): (2560, 640),
+    (2560, 512): (2560, 512),
+    (1536, 2560): (1536, 2560),
+    (1280, 2560): (1280, 2560),
+    (768, 2560): (768, 2560),
+    (640, 2560): (640, 2560),
+    (512, 2560): (512, 2560),
+}
+for _nb in (64, 128, 256, 512, 1024, 2048, 4096):
+    _bbs = min(512, _nb) if _nb != 1024 else 512
+    for (_no, _ni), (_obs, _ibs) in _QWEN38_TILES.items():
+        _obs_b = min(_obs, 1280) if (_nb >= 512 and _obs > 1536 and _ni >= 2560) else _obs
+        V7_TUNED.setdefault((_nb, _no, _ni, _F8, _F8), (_bbs, _obs_b, _ibs))
+        if _nb <= 128:
+            V7_TUNED.setdefault((_nb, _no, _ni, "bfloat16", _F8), (_bbs, _obs_b, _ibs))
+
 
 def lookup(n_batch: int, n_out: int, n_in: int, x_q_dtype: str, w_q_dtype: str) -> Optional[TunedEntry]:
-    return V7_TUNED.get((n_batch, n_out, n_in, x_q_dtype, w_q_dtype))
+    key = (n_batch, n_out, n_in, x_q_dtype, w_q_dtype)
+    return V7_TUNED[key] if key in V7_TUNED else None
 
 
 def is_supported_activation(fuse_act: Optional[str]) -> bool:
-    return fuse_act is None or fuse_act in ACTIVATIONS or fuse_act.startswith(_ACTIVATION_PREFIXES)
+    if fuse_act is None or fuse_act in ACTIVATIONS:
+        return True
+    if type(fuse_act) is not str:
+        return False
+    if fuse_act.startswith("situ:"):
+        return True
+    if fuse_act.startswith("silu_and_mul_with_clamp:"):
+        from rtp_llm.tpu.worker.quant.mxfp import parse_clamp_limit
+
+        try:
+            lim = parse_clamp_limit(fuse_act)
+        except ValueError:
+            return False
+        return math.isfinite(lim) and lim > 0.0
+    return False
 
 
 def fused_act_geometry_ok(inter: int, num_lanes: int = NUM_LANES_V7X) -> bool:
@@ -113,7 +156,9 @@ def validate_expert_weights(
     num_lanes: int = NUM_LANES_V7X,
 ) -> Dict[str, int]:
     if not is_supported_activation(fuse_act):
-        raise ValueError(f"fuse_act {fuse_act!r} not supported; accepted: {sorted(ACTIVATIONS)} (+ 'situ:...')")
+        raise ValueError(
+            f"fuse_act {fuse_act!r} not supported; accepted: {sorted(ACTIVATIONS)} (+ 'situ:...', 'silu_and_mul_with_clamp:<limit>')"
+        )
     n13 = inter if fuse_act is None else 2 * inter
     if fuse_act is not None and not fused_act_geometry_ok(inter, num_lanes):
         raise ValueError(f"2*inter={2 * inter} must be divisible by 2*num_lanes={2 * num_lanes}")

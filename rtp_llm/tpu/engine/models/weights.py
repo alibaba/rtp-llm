@@ -61,6 +61,38 @@ class TpuMinimalEngineWeightInfo(ModelDeployWeightInfo):
             return bool(self.tie_word_embeddings)
         return bool(self.model_config is not None and self.model_config.tie_word_embeddings)
 
+    def _ckpt_num_hidden_layers(self, ckpt_dir: Optional[str]) -> Optional[int]:
+        if not ckpt_dir:
+            return None
+        cfg_path = os.path.join(ckpt_dir, "config.json")
+        if not os.path.isfile(cfg_path):
+            return None
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except Exception:
+            return None
+        if type(raw) is not dict:
+            return None
+        val = raw.get("num_hidden_layers")
+        if val is None and type(raw.get("text_config")) is dict:
+            val = raw["text_config"].get("num_hidden_layers")
+        return val if (type(val) is int and val > 0) else None
+
+    def _is_mtp_or_hack_layers(self, ckpt_dir: Optional[str]) -> bool:
+        mc = self.model_config
+        if mc is not None:
+            if "is_mtp" in dir(mc) and bool(mc.is_mtp):
+                return True
+            if "hack_layer_num" in dir(mc) and mc.hack_layer_num:
+                return True
+        from rtp_llm.tpu.engine.config.tpu_config import get_active_tpu_config
+        frag_hack = get_active_tpu_config().to_worker_init_fragment().get("hack_layer_num")
+        if type(frag_hack) is int and frag_hack > 0:
+            return True
+        ckpt_nl = self._ckpt_num_hidden_layers(ckpt_dir)
+        return ckpt_nl is not None and 1 <= int(self._num_layers) < ckpt_nl
+
     def _read_minimal_manifest(self, ckpt_dir: Optional[str]) -> Optional[Dict[str, Any]]:
         if not ckpt_dir:
             return None
@@ -79,9 +111,15 @@ class TpuMinimalEngineWeightInfo(ModelDeployWeightInfo):
             if type(ml) is not int:
                 self._raise_weight_error(f"{_MINIMAL_MANIFEST} num_hidden_layers 非法: {ml!r}")
             if ml != int(self._num_layers):
-                self._raise_weight_error(
-                    f"{_MINIMAL_MANIFEST} num_hidden_layers={ml} != 引擎 num_layers={self._num_layers}"
-                )
+                if self._is_mtp_or_hack_layers(ckpt_dir):
+                    if not (1 <= int(self._num_layers) <= ml):
+                        self._raise_weight_error(
+                            f"{_MINIMAL_MANIFEST} num_hidden_layers={ml} 与引擎 num_layers={self._num_layers} 不兼容"
+                        )
+                else:
+                    self._raise_weight_error(
+                        f"{_MINIMAL_MANIFEST} num_hidden_layers={ml} != 引擎 num_layers={self._num_layers}"
+                    )
         return data
 
     def _is_engine_minimal_layout(self, non_mtp_keys: Collection[str], manifest: Optional[Dict[str, Any]]) -> bool:
@@ -235,8 +273,14 @@ class TpuQwen38Weight(TpuMinimalEngineWeightInfo, ModelDeployWeightInfo):
             raise TpuQwen38WeightError(f"TpuQwen38Weight: text tower 缺 hyper_connection_mixer.*（前缀 {self.prefix!r}）")
         lp = self.prefix + "layers."
         lids = {int(k[len(lp) :].split(".")[0]) for k in weight_keys if k.startswith(lp)}
-        if lids and len(lids) != int(self._num_layers):
-            raise TpuQwen38WeightError(f"TpuQwen38Weight: ckpt 层数 {len(lids)} != 引擎 num_layers {self._num_layers}")
+        if lids:
+            if self._is_mtp_or_hack_layers(self._ckpt_dir()):
+                if not (1 <= int(self._num_layers) <= len(lids)):
+                    raise TpuQwen38WeightError(
+                        f"TpuQwen38Weight: ckpt 层数 {len(lids)} 与引擎 num_layers {self._num_layers} 不兼容"
+                    )
+            elif len(lids) != int(self._num_layers):
+                raise TpuQwen38WeightError(f"TpuQwen38Weight: ckpt 层数 {len(lids)} != 引擎 num_layers {self._num_layers}")
         self._skip_census = self._log_skip_census(meta_dict, weight_keys, mixer_keys)
 
     def _log_skip_census(

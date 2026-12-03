@@ -178,7 +178,8 @@ def _t_last2(a: Any) -> Any:
 
 
 def _parse_bool_env(var_name: str, env: Optional[Mapping[str, Any]] = None) -> bool:
-    raw = (os.environ if env is None else env).get(var_name, "")
+    src = os.environ if env is None else env
+    raw = src[var_name] if var_name in src else ""
     if raw is None or type(raw) is bool:
         return bool(raw)
     if type(raw) is not str:
@@ -415,9 +416,10 @@ def validate_quantization_config(quant_config: Mapping[str, Any]) -> None:
     if quant_config is None:
         raise ValueError("quantization_config is None")
     for key, allowed in _SUPPORTED_QUANT_CONFIG.items():
-        if quant_config.get(key) not in allowed:
-            raise ValueError(f"quantization_config[{key!r}] = {quant_config.get(key)!r} not in {sorted(allowed)}")
-    block = quant_config.get("weight_block_size")
+        val = quant_config[key] if key in quant_config else None
+        if val not in allowed:
+            raise ValueError(f"quantization_config[{key!r}] = {val!r} not in {sorted(allowed)}")
+    block = quant_config["weight_block_size"] if "weight_block_size" in quant_config else None
     if block is None or [int(x) for x in block] != [32, 32]:
         raise ValueError(f"quantization_config['weight_block_size'] = {block!r} != [32, 32]")
 
@@ -634,7 +636,7 @@ def _cached_sharded_quant(
         int(block_size),
         int(expert_chunk_size),
     )
-    fn = cache.get(key)
+    fn = cache[key] if key in cache else None
     if fn is None:
         in_sp = P(*orig_sp)
         s_sp = P(orig_sp[0], None, None, None)

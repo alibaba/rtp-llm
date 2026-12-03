@@ -7,13 +7,14 @@ import concurrent.futures
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from rtp_llm.tpu.protocol import (
     AUX_HIDDEN_STATES_KEY, DEFAULT_CLIENT_WINDOW, DEVICE_HIDDEN_HANDLE_KEY, FETCH_ACK_KEYS, FETCH_PARAM_BLOCK,
     FETCH_PARAM_HANDLE, FETCH_PARAM_TIMEOUT_MS, FETCH_TIMEOUT_MS_DEFAULT, INPUT_CACHE_DEVICE_HIDDEN,
-    INPUT_CAPTURE_AUX_HIDDEN, INPUT_CLIENT_WINDOW, INPUT_IS_TARGET_VERIFY, INPUT_SKIP_WIRE_HIDDEN,
+    INPUT_CAPTURE_AUX_HIDDEN, INPUT_CLIENT_WINDOW, INPUT_IS_TARGET_VERIFY, INPUT_LAST_TOKEN_ONLY, INPUT_SKIP_WIRE_HIDDEN,
     MAX_CLIENT_WINDOW, METHOD_ASYNC_STATS, METHOD_FORWARD_FETCH, METHOD_FORWARD_RESET, METHOD_FORWARD_SUBMIT,
     METHOD_MTP_COMMIT_AND_PROPOSE, METHOD_MTP_ROUND_FETCH, METHOD_MTP_ROUND_SUBMIT, MTP_INPUT_PAIRED_HIDDENS_HANDLE,
     MTP_INPUT_REQUEST_SLOTS, MTP_INPUT_SEED_HIDDENS_HANDLE, PROTOCOL_VERSION_V2, SUBMIT_ACK_KEYS,
@@ -24,9 +25,9 @@ from rtp_llm.tpu.protocol import (
 from .async_spec_pipeline import (
     ASYNC_SUBST_CONFIG_KEY, ASYNC_SUBST_ENV_KEY, AsyncSpecPipeline, AsyncTokenSubstitutor, ChainError,
     ChainExecutionError, ChainPoisonedError, ChainRecoveryRequiredError, ChainStateError, ChainTimeoutError,
-    DeviceFuture, DeviceSpecEntry, DeviceSpecStateCache, FetchOrderError, FutureMapLayout, InFlightLimitError,
+    DeviceFuture, DeviceSpecEntry, DeviceSpecStateCache, FetchOrderError, ForwardMeta, FutureMapLayout, InFlightLimitError,
     META_TOTAL_TOKENS, PendingState, PostEnqueueError, PreEnqueueError, SpecDispatchResult, SpecRoundFuture,
-    _FifoAsyncQueueBase, async_token_subst_enabled, resolve_future_token_ids, update_future_token_ids_map,
+    SpecStepMeta, _FifoAsyncQueueBase, async_token_subst_enabled, resolve_future_token_ids, update_future_token_ids_map,
     update_future_token_map_rows, validate_mtp_commit_and_propose_inputs, validate_mtp_commit_and_propose_result,
     validate_mtp_commit_inputs, validate_mtp_commit_result, validate_mtp_propose_inputs,
     validate_mtp_propose_result,
@@ -35,23 +36,23 @@ from .batch_meta import last_token_indices
 from .bf16_wire import as_bf16_u16, f32_to_bf16_u16, hidden_to_wire, jax_to_wire, wire_to_bf16_u16
 
 __all__ = [
-    "ASYNC_STATS_ACK_KEYS", "ASYNC_SUBST_CONFIG_KEY", "ASYNC_SUBST_ENV_KEY", "AsyncFaceWiring", "AsyncForwardChain",
+    "ASYNC_STATS_ACK_KEYS", "ASYNC_SUBST_CONFIG_KEY", "ASYNC_SUBST_ENV_KEY", "AsyncForwardChain",
     "AsyncSpecPipeline", "AsyncTokenSubstitutor", "BackgroundStepFuture", "CONFIG_KEY_ASYNC_MAX_IN_FLIGHT",
     "ChainError", "ChainExecutionError", "ChainPoisonedError", "ChainRecoveryRequiredError", "ChainStateError",
     "ChainTimeoutError", "DEFAULT_CLIENT_WINDOW", "DeviceFuture", "DeviceSpecEntry", "DeviceSpecStateCache",
     "DispatchFn", "DispatchResult", "FETCH_ACK_KEYS", "FETCH_PARAM_BLOCK", "FETCH_PARAM_HANDLE",
-    "FETCH_PARAM_TIMEOUT_MS", "FETCH_TIMEOUT_MS_DEFAULT", "FetchAck", "FetchOrderError", "FutureMapLayout",
+    "FETCH_PARAM_TIMEOUT_MS", "FETCH_TIMEOUT_MS_DEFAULT", "FetchAck", "FetchOrderError", "ForwardMeta", "FutureMapLayout",
     "INPUT_CLIENT_WINDOW", "InFlightLimitError", "JaxArrayFuture", "MAX_CLIENT_WINDOW", "META_BUCKET",
     "META_BUCKET_ROWS", "META_DTYPE", "META_HIDDEN_SIZE", "META_MODE", "META_NUM_SEQS", "META_TOTAL_TOKENS",
     "METHOD_ASYNC_STATS", "METHOD_FORWARD_FETCH", "METHOD_FORWARD_RESET", "METHOD_FORWARD_SUBMIT",
     "METHOD_MTP_COMMIT_AND_PROPOSE", "METHOD_MTP_ROUND_FETCH", "METHOD_MTP_ROUND_SUBMIT", "MtpRoundFetchAck",
     "MtpRoundSubmitAck", "MultiTensorFuture", "PROTOCOL_VERSION_V2", "PendingState", "PostEnqueueError",
     "PreEnqueueError", "RESET_ACK_KEYS", "RESULT_PREFIX_HIT_TOKENS", "RUNNER_RESET_HOOK", "SUBMIT_ACK_KEYS",
-    "SpecDispatchResult", "SpecRoundFuture", "SubmitAck", "TwoStageAsyncPipeline", "_EnrichedAsyncChain",
+    "SpecDispatchResult", "SpecRoundFuture", "SpecStepMeta", "SubmitAck", "TwoStageAsyncPipeline", "_EnrichedAsyncChain",
     "async_d2h_get", "async_h2d_put", "async_token_subst_enabled", "build_submit_ack", "ensure_future",
     "f32_to_bf16_u16", "fetch_runner_forward", "fetch_runner_mtp_round", "hidden_to_wire", "make_forward_meta",
     "materialize_hidden_to_wire", "negotiate_client_window", "normalize_meta", "reset_runner_forward",
-    "resolve_async_window", "resolve_async_wiring", "resolve_future_token_ids", "resolve_runner_chain",
+    "resolve_async_window", "resolve_future_token_ids", "resolve_runner_chain",
     "resolve_runner_spec_cache", "resolve_runner_spec_pipeline", "stats_runner_forward", "submit_runner_forward",
     "update_future_token_ids_map", "update_future_token_map_rows", "validate_fetch_ack",
     "validate_mtp_commit_and_propose_inputs", "validate_mtp_commit_and_propose_result", "validate_mtp_commit_inputs",
@@ -69,36 +70,79 @@ ASYNC_STATS_ACK_KEYS, _BF16_DTYPE = ("stats", "pending"), "bfloat16"
 def make_forward_meta(
     total_tokens: int, bucket_rows: int, hidden_size: int, dtype: str = _BF16_DTYPE,
     mode: Optional[str] = None, num_seqs: Optional[int] = None, bucket: Optional[str] = None,
-) -> Dict[str, Any]:
-    return {
-        META_TOTAL_TOKENS: int(total_tokens), META_BUCKET_ROWS: int(bucket_rows), META_HIDDEN_SIZE: int(hidden_size),
-        META_DTYPE: str(dtype), META_MODE: mode, META_NUM_SEQS: None if num_seqs is None else int(num_seqs), META_BUCKET: bucket,
-    }
+    *, device_hidden_handle: Optional[int] = None, skip_wire_hidden: bool = False,
+    aux_fut_tok: Optional[int] = None, prefix_hit_tokens: Optional[Sequence[int]] = None,
+    stage_carry_dev: Any = None,
+) -> ForwardMeta:
+    hits = None if prefix_hit_tokens is None else tuple(int(h) for h in prefix_hit_tokens)
+    return ForwardMeta(
+        total_tokens=int(total_tokens),
+        bucket_rows=int(bucket_rows),
+        hidden_size=int(hidden_size),
+        dtype=str(dtype),
+        mode=mode,
+        num_seqs=None if num_seqs is None else int(num_seqs),
+        bucket=bucket,
+        device_hidden_handle=None if device_hidden_handle is None else int(device_hidden_handle),
+        skip_wire_hidden=bool(skip_wire_hidden),
+        aux_fut_tok=None if aux_fut_tok is None else int(aux_fut_tok),
+        prefix_hit_tokens=hits,
+        stage_carry_dev=stage_carry_dev,
+    )
 
 
-def normalize_meta(meta: Any) -> Dict[str, Any]:
-    if type(meta) is not dict:
-        raise TypeError(f"meta must be dict, got {type(meta).__name__}")
-    out = dict(meta)
-    for k in (META_TOTAL_TOKENS, META_BUCKET_ROWS, META_HIDDEN_SIZE, META_DTYPE):
-        if k not in out:
-            raise ValueError(f"meta missing required key {k!r}: {sorted(out)}")
-    for k in (META_TOTAL_TOKENS, META_BUCKET_ROWS, META_HIDDEN_SIZE):
-        if type(out[k]) is not int or out[k] < 0:
-            raise ValueError(f"meta[{k!r}] must be int >= 0, got {out[k]!r}")
-    if out[META_BUCKET_ROWS] < out[META_TOTAL_TOKENS]:
-        raise ValueError(f"meta[{META_BUCKET_ROWS!r}]={out[META_BUCKET_ROWS]} < {out[META_TOTAL_TOKENS]}")
-    if out[META_HIDDEN_SIZE] <= 0:
-        raise ValueError(f"meta[{META_HIDDEN_SIZE!r}] must be > 0")
-    if out[META_DTYPE] != _BF16_DTYPE:
-        raise ValueError(f"meta dtype must be {_BF16_DTYPE!r}, got {out[META_DTYPE]!r}")
-    for k in (META_MODE, META_NUM_SEQS, META_BUCKET):
-        out[k] = out.get(k)
-    return out
+def normalize_meta(meta: Any) -> ForwardMeta:
+    if type(meta) is ForwardMeta:
+        for k, v in (
+            (META_TOTAL_TOKENS, meta.total_tokens),
+            (META_BUCKET_ROWS, meta.bucket_rows),
+            (META_HIDDEN_SIZE, meta.hidden_size),
+        ):
+            if type(v) is not int or v < 0:
+                raise ValueError(f"meta.{k} must be int >= 0, got {v!r}")
+        if meta.bucket_rows < meta.total_tokens:
+            raise ValueError(f"meta[{META_BUCKET_ROWS!r}]={meta.bucket_rows} < {meta.total_tokens}")
+        if meta.hidden_size <= 0:
+            raise ValueError(f"meta[{META_HIDDEN_SIZE!r}] must be > 0")
+        if meta.dtype != _BF16_DTYPE:
+            raise ValueError(f"meta dtype must be {_BF16_DTYPE!r}, got {meta.dtype!r}")
+        return meta
+    if type(meta) in (dict, MappingProxyType) or Mapping in type(meta).__mro__:
+        for k in (META_TOTAL_TOKENS, META_BUCKET_ROWS, META_HIDDEN_SIZE, META_DTYPE):
+            if k not in meta:
+                raise ValueError(f"meta missing required key {k!r}: {sorted(meta)}")
+        for k in (META_TOTAL_TOKENS, META_BUCKET_ROWS, META_HIDDEN_SIZE):
+            if type(meta[k]) is not int or meta[k] < 0:
+                raise ValueError(f"meta[{k!r}] must be int >= 0, got {meta[k]!r}")
+        if meta[META_BUCKET_ROWS] < meta[META_TOTAL_TOKENS]:
+            raise ValueError(f"meta[{META_BUCKET_ROWS!r}]={meta[META_BUCKET_ROWS]} < {meta[META_TOTAL_TOKENS]}")
+        if meta[META_HIDDEN_SIZE] <= 0:
+            raise ValueError(f"meta[{META_HIDDEN_SIZE!r}] must be > 0")
+        if meta[META_DTYPE] != _BF16_DTYPE:
+            raise ValueError(f"meta dtype must be {_BF16_DTYPE!r}, got {meta[META_DTYPE]!r}")
+        raw_num_seqs = meta[META_NUM_SEQS] if META_NUM_SEQS in meta else None
+        raw_dev_hdl = meta[DEVICE_HIDDEN_HANDLE_KEY] if DEVICE_HIDDEN_HANDLE_KEY in meta else None
+        raw_aux_tok = meta["_aux_fut_tok"] if "_aux_fut_tok" in meta else None
+        raw_hits = meta[RESULT_PREFIX_HIT_TOKENS] if RESULT_PREFIX_HIT_TOKENS in meta else None
+        return ForwardMeta(
+            total_tokens=int(meta[META_TOTAL_TOKENS]),
+            bucket_rows=int(meta[META_BUCKET_ROWS]),
+            hidden_size=int(meta[META_HIDDEN_SIZE]),
+            dtype=str(meta[META_DTYPE]),
+            mode=meta[META_MODE] if META_MODE in meta else None,
+            num_seqs=None if raw_num_seqs is None else int(raw_num_seqs),
+            bucket=meta[META_BUCKET] if META_BUCKET in meta else None,
+            device_hidden_handle=None if raw_dev_hdl is None else int(raw_dev_hdl),
+            skip_wire_hidden=bool(meta["_skip_wire_hidden"] if "_skip_wire_hidden" in meta else False),
+            aux_fut_tok=None if raw_aux_tok is None else int(raw_aux_tok),
+            prefix_hit_tokens=None if raw_hits is None else tuple(int(h) for h in raw_hits),
+            stage_carry_dev=meta["_stage_carry_dev"] if "_stage_carry_dev" in meta else None,
+        )
+    raise TypeError(f"meta must be ForwardMeta or Mapping, got {type(meta).__name__}")
 
 
-def wire_shape(meta: Dict[str, Any]) -> List[int]:
-    return [int(meta[META_TOTAL_TOKENS]), int(meta[META_HIDDEN_SIZE])]
+def wire_shape(meta: ForwardMeta) -> List[int]:
+    return [int(meta.total_tokens), int(meta.hidden_size)]
 
 
 def _parse_window(raw: Any, key: str) -> Optional[int]:
@@ -112,27 +156,7 @@ def _parse_window(raw: Any, key: str) -> Optional[int]:
 
 
 def resolve_async_window(cfg_map: Optional[Mapping[str, Any]]) -> Optional[int]:
-    return _parse_window(cfg_map.get(CONFIG_KEY_ASYNC_MAX_IN_FLIGHT), CONFIG_KEY_ASYNC_MAX_IN_FLIGHT) if cfg_map else None
-
-
-@dataclass(frozen=True)
-class AsyncFaceWiring:
-    max_in_flight: int
-
-    def describe(self) -> str: return f"async_forward[max_in_flight={self.max_in_flight}]"
-    def build_chain(self, dispatch_fn: Callable[[Dict[str, Any]], Any], *, name: str = "tpu_async_chain") -> "AsyncForwardChain":
-        return AsyncForwardChain(dispatch_fn, max_in_flight=self.max_in_flight, name=name)
-
-
-def resolve_async_wiring(cfg: Any, key: str = CONFIG_KEY_ASYNC_MAX_IN_FLIGHT) -> Optional[AsyncFaceWiring]:
-    if cfg is None:
-        return None
-    if type(cfg) is dict or Mapping in type(cfg).__mro__:
-        raw = cfg.get(key)
-    else:
-        raw = cfg.async_max_in_flight if key == CONFIG_KEY_ASYNC_MAX_IN_FLIGHT else None
-    win = _parse_window(raw, key)
-    return None if win is None else AsyncFaceWiring(max_in_flight=int(win))
+    return _parse_window(cfg_map[CONFIG_KEY_ASYNC_MAX_IN_FLIGHT] if CONFIG_KEY_ASYNC_MAX_IN_FLIGHT in cfg_map else None, CONFIG_KEY_ASYNC_MAX_IN_FLIGHT) if cfg_map else None
 
 
 def materialize_hidden_to_wire(hidden: Any, total_tokens: int, *, hidden_size: Optional[int] = None, aux: Any = None) -> Dict[str, Any]:
@@ -288,8 +312,8 @@ class BackgroundStepFuture(DeviceFuture):
     _future_kind = "background"
     has_aux_or_extra = True
 
-    def __init__(self, fut: "concurrent.futures.Future[Dict[str, Any]]") -> None:
-        self._fut, self._lock, self._result = fut, threading.Lock(), None
+    def __init__(self, fut: "concurrent.futures.Future[Dict[str, Any]]", *, lt_idx: Optional[List[int]] = None) -> None:
+        self._fut, self._lock, self._result, self._lt_idx = fut, threading.Lock(), None, lt_idx
 
     def is_ready(self) -> bool: return self._fut.done()
     def block_until_ready(self) -> None: self._resolve()
@@ -300,13 +324,19 @@ class BackgroundStepFuture(DeviceFuture):
                 self._result = self._fut.result()
             return self._result
 
+    def _slice_lt(self, arr: Any) -> Any:
+        if self._lt_idx is not None and len(self._lt_idx) < int(arr.shape[0]):
+            return arr[self._lt_idx]
+        return arr
+
     def device_get(self) -> Any:
         data, _dt, shp = self._resolve()["hidden_states"]
-        return wire_to_bf16_u16(data, shp)
+        return self._slice_lt(wire_to_bf16_u16(data, shp))
 
     def aux_wire(self, total_tokens: int) -> Optional[Tuple[bytes, str, List[int]]]:
-        raw = self._resolve().get(AUX_HIDDEN_STATES_KEY)
-        return None if raw is None else hidden_to_wire(wire_to_bf16_u16(raw[0], raw[2]), int(total_tokens))
+        res = self._resolve()
+        raw = res[AUX_HIDDEN_STATES_KEY] if AUX_HIDDEN_STATES_KEY in res else None
+        return None if raw is None else hidden_to_wire(self._slice_lt(wire_to_bf16_u16(raw[0], raw[2])), int(total_tokens))
 
     def extra_keys(self) -> Dict[str, Any]:
         return {k: v for k, v in self._resolve().items() if k not in ("hidden_states", AUX_HIDDEN_STATES_KEY)}
@@ -316,7 +346,7 @@ class BackgroundStepFuture(DeviceFuture):
 class DispatchResult:
     hidden: Any
     new_kv: Any = None
-    meta: Dict[str, Any] = field(default_factory=dict)
+    meta: Optional[ForwardMeta] = None
 
 
 DispatchFn = Callable[[Dict[str, Any]], DispatchResult]
@@ -325,7 +355,7 @@ DispatchFn = Callable[[Dict[str, Any]], DispatchResult]
 @dataclass
 class _Pending:
     handle: int
-    meta: Dict[str, Any]
+    meta: ForwardMeta
     hidden: Any
     new_kv: Any
     submit_ts: float
@@ -336,8 +366,8 @@ class _Pending:
     def describe(self, queue_ahead: int, in_flight: int) -> Dict[str, Any]:
         return {
             "handle": self.handle, "state": self.state.value, "queue_ahead": queue_ahead, "in_flight": in_flight,
-            "mode": self.meta.get(META_MODE), "bucket": self.meta.get(META_BUCKET), "num_seqs": self.meta.get(META_NUM_SEQS),
-            "total_tokens": self.meta.get(META_TOTAL_TOKENS), "bucket_rows": self.meta.get(META_BUCKET_ROWS),
+            "mode": self.meta.mode, "bucket": self.meta.bucket, "num_seqs": self.meta.num_seqs,
+            "total_tokens": self.meta.total_tokens, "bucket_rows": self.meta.bucket_rows,
         }
 
 
@@ -354,14 +384,18 @@ class AsyncForwardChain(_FifoAsyncQueueBase):
 
     def submit(self, inputs: Dict[str, Any]) -> int:
         epoch = self._reserve_slot(check_recovery=True)
-        skip_wire = bool(inputs.get(INPUT_SKIP_WIRE_HIDDEN, False))
+        skip_wire = bool(inputs[INPUT_SKIP_WIRE_HIDDEN] if INPUT_SKIP_WIRE_HIDDEN in inputs else False)
         emit_dev_hdl = bool(
-            inputs.get(INPUT_CACHE_DEVICE_HIDDEN) or inputs.get(INPUT_IS_TARGET_VERIFY)
-            or inputs.get("dspark_phase") is not None or skip_wire
+            (inputs[INPUT_CACHE_DEVICE_HIDDEN] if INPUT_CACHE_DEVICE_HIDDEN in inputs else None)
+            or (inputs[INPUT_IS_TARGET_VERIFY] if INPUT_IS_TARGET_VERIFY in inputs else None)
+            or ("dspark_phase" in inputs and inputs["dspark_phase"] is not None) or skip_wire
         )
-        cache_dev = bool(emit_dev_hdl or inputs.get(INPUT_CAPTURE_AUX_HIDDEN))
+        cache_dev = bool(emit_dev_hdl or (inputs[INPUT_CAPTURE_AUX_HIDDEN] if INPUT_CAPTURE_AUX_HIDDEN in inputs else None))
         try:
-            needs_res = inputs.get(MTP_INPUT_SEED_HIDDENS_HANDLE) is not None or inputs.get(MTP_INPUT_PAIRED_HIDDENS_HANDLE) is not None
+            needs_res = (
+                (MTP_INPUT_SEED_HIDDENS_HANDLE in inputs and inputs[MTP_INPUT_SEED_HIDDENS_HANDLE] is not None)
+                or (MTP_INPUT_PAIRED_HIDDENS_HANDLE in inputs and inputs[MTP_INPUT_PAIRED_HIDDENS_HANDLE] is not None)
+            )
             result = self._dispatch_fn(self._spec_cache.resolve_spec_inputs(inputs) if needs_res else dict(inputs))
             if type(result) is not DispatchResult:
                 raise TypeError(f"dispatch_fn must return DispatchResult, got {type(result).__name__}")
@@ -378,11 +412,13 @@ class AsyncForwardChain(_FifoAsyncQueueBase):
             self._reserved -= 1
             handle = next(self._handle_seq)
             if cache_dev:
-                self._spec_cache.put(handle, hidden=result.hidden, slots=inputs.get(MTP_INPUT_REQUEST_SLOTS), meta=meta)
-            if emit_dev_hdl:
-                meta[DEVICE_HIDDEN_HANDLE_KEY] = handle
-            if skip_wire:
-                meta["_skip_wire_hidden"] = True
+                self._spec_cache.put(handle, hidden=result.hidden, slots=(inputs[MTP_INPUT_REQUEST_SLOTS] if MTP_INPUT_REQUEST_SLOTS in inputs else None), meta=meta)
+            if emit_dev_hdl or skip_wire:
+                meta = replace(
+                    meta,
+                    device_hidden_handle=(handle if emit_dev_hdl else meta.device_hidden_handle),
+                    skip_wire_hidden=(True if skip_wire else meta.skip_wire_hidden),
+                )
             return self._commit_pending_locked(handle, _Pending(handle, meta, result.hidden, result.new_kv, time.monotonic(), epoch=epoch))
 
     def probe_ready(self, handle: int) -> Dict[str, Any]:
@@ -419,41 +455,44 @@ class AsyncForwardChain(_FifoAsyncQueueBase):
             raise ChainExecutionError(f"[{self._name}] handle {pending.handle} ready probe failed ({msg})") from exc
 
     def _materialize(self, pending: _Pending) -> Dict[str, Any]:
-        dev_hdl = pending.meta.get(DEVICE_HIDDEN_HANDLE_KEY)
-        if bool(pending.meta.get("_skip_wire_hidden", False)):
-            timings = {"enqueue_to_ready_us": int((time.monotonic() - pending.submit_ts) * 1e6), "d2h_to_wire_us": 0}
-            in_flight, unconfirmed = self._complete_fetch(pending, timings, host_sync=False)
-            out: Dict[str, Any] = {
-                "ready": True, "handle": pending.handle, WIRE_HIDDEN_SKIPPED_KEY: True,
-                "in_flight": in_flight, "unconfirmed": unconfirmed, "timings_us": timings,
-            }
-            if dev_hdl is not None:
-                out[DEVICE_HIDDEN_HANDLE_KEY] = int(dev_hdl)
-            return out
+        dev_hdl = pending.meta.device_hidden_handle
+        has_extra = DeviceFuture in type(pending.hidden).__mro__ and pending.hidden.has_aux_or_extra
         try:
-            pending.hidden.block_until_ready()
-            t_ready = time.monotonic()
-            wire = hidden_to_wire(pending.hidden.device_get(), pending.meta[META_TOTAL_TOKENS])
+            if pending.meta.skip_wire_hidden:
+                extra = pending.hidden.extra_keys() if has_extra else {}
+                timings = {"enqueue_to_ready_us": int((time.monotonic() - pending.submit_ts) * 1e6), "d2h_to_wire_us": 0}
+                in_flight, unconfirmed = self._complete_fetch(pending, timings, host_sync=False)
+                out: Dict[str, Any] = {
+                    "ready": True, "handle": pending.handle, WIRE_HIDDEN_SKIPPED_KEY: True,
+                    "in_flight": in_flight, "unconfirmed": unconfirmed, "timings_us": timings,
+                }
+            else:
+                pending.hidden.block_until_ready()
+                t_ready = time.monotonic()
+                wire = hidden_to_wire(pending.hidden.device_get(), pending.meta.total_tokens)
+                extra = pending.hidden.extra_keys() if has_extra else {}
+                timings = {"enqueue_to_ready_us": int((t_ready - pending.submit_ts) * 1e6), "d2h_to_wire_us": int((time.monotonic() - t_ready) * 1e6)}
+                in_flight, unconfirmed = self._complete_fetch(pending, timings, host_sync=True)
+                out = {"ready": True, "handle": pending.handle, "hidden_states": wire, "in_flight": in_flight, "unconfirmed": unconfirmed, "timings_us": timings}
         except Exception as exc:  # noqa: BLE001
             msg = "chain poisoned until reset" if self._fail(pending, exc) else "stale epoch ignored"
             raise ChainExecutionError(f"[{self._name}] handle {pending.handle} execution failed ({msg})") from exc
-        timings = {"enqueue_to_ready_us": int((t_ready - pending.submit_ts) * 1e6), "d2h_to_wire_us": int((time.monotonic() - t_ready) * 1e6)}
-        in_flight, unconfirmed = self._complete_fetch(pending, timings, host_sync=True)
-        out = {"ready": True, "handle": pending.handle, "hidden_states": wire, "in_flight": in_flight, "unconfirmed": unconfirmed, "timings_us": timings}
         if dev_hdl is not None:
             out[DEVICE_HIDDEN_HANDLE_KEY] = int(dev_hdl)
+        for k, v in extra.items():
+            out.setdefault(k, v)
         return out
 
     def _pending_or_raise(self, handle: int) -> _Pending:
-        if (pending := self._pending.get(handle)) is None:
+        if (pending := (self._pending[handle] if handle in self._pending else None)) is None:
             raise ChainStateError(f"unknown or consumed handle {handle}")
         return pending
 
     def describe(self, handle: int) -> Dict[str, Any]:
         with self._lock:
             p = self._pending_or_raise(handle)
-            out = {**p.describe(list(self._pending).index(handle), len(self._pending)), "shape": wire_shape(p.meta), "dtype": p.meta[META_DTYPE]}
-            if (dev_hdl := p.meta.get(DEVICE_HIDDEN_HANDLE_KEY)) is not None:
+            out = {**p.describe(list(self._pending).index(handle), len(self._pending)), "shape": wire_shape(p.meta), "dtype": p.meta.dtype}
+            if (dev_hdl := p.meta.device_hidden_handle) is not None:
                 out[DEVICE_HIDDEN_HANDLE_KEY] = int(dev_hdl)
             return out
 
@@ -462,11 +501,11 @@ class AsyncForwardChain(_FifoAsyncQueueBase):
             hs = list(self._pending)
             return [self._pending[h].describe(i, len(hs)) for i, h in enumerate(hs)]
 
-    def meta_of(self, handle: int) -> Dict[str, Any]:
+    def meta_of(self, handle: int) -> ForwardMeta:
         if type(handle) is not int:
             raise ChainStateError(f"handle must be int, got {handle!r}")
         with self._lock:
-            return dict(self._pending_or_raise(handle).meta)
+            return self._pending_or_raise(handle).meta
 
     def stats(self) -> Dict[str, Any]: return self._base_stats(include_recovery=True)
     def reset(self) -> List[int]: return self._reset_queue(clear_spec_cache=True)
@@ -482,14 +521,14 @@ class AsyncForwardChain(_FifoAsyncQueueBase):
 
 class _EnrichedAsyncChain(AsyncForwardChain):
     def __init__(
-        self, dispatch_fn: Any, enrich_fn: Callable[[Optional[Dict[str, Any]], Dict[str, Any]], Dict[str, Any]], *,
-        max_in_flight: int, name: str, drop_meta_fn: Optional[Callable[[Optional[Dict[str, Any]]], None]] = None,
+        self, dispatch_fn: Any, enrich_fn: Callable[[Optional[ForwardMeta], Dict[str, Any]], Dict[str, Any]], *,
+        max_in_flight: int, name: str, drop_meta_fn: Optional[Callable[[Optional[ForwardMeta]], None]] = None,
         prune_aux_fn: Optional[Callable[[Set[int]], None]] = None,
     ) -> None:
         super().__init__(dispatch_fn, max_in_flight=max_in_flight, name=name)
         self._enrich_fn, self._drop_meta_fn, self._prune_aux_fn = enrich_fn, drop_meta_fn, prune_aux_fn
 
-    def _safe_meta(self, handle: int) -> Optional[Dict[str, Any]]:
+    def _safe_meta(self, handle: int) -> Optional[ForwardMeta]:
         try:
             return self.meta_of(handle)
         except ChainError:
@@ -501,7 +540,7 @@ class _EnrichedAsyncChain(AsyncForwardChain):
         except BaseException:
             if self._prune_aux_fn is not None:
                 with self._lock:
-                    active = {int(p.meta["_aux_fut_tok"]) for p in self._pending.values() if "_aux_fut_tok" in p.meta}
+                    active = {int(p.meta.aux_fut_tok) for p in self._pending.values() if p.meta.aux_fut_tok is not None}
                 self._prune_aux_fn(active)
             raise
 
@@ -515,7 +554,7 @@ class _EnrichedAsyncChain(AsyncForwardChain):
             if self._drop_meta_fn is not None:
                 self._drop_meta_fn(meta)
             raise
-        return self._enrich_fn(meta, res) if res.get("ready") else res
+        return self._enrich_fn(meta, res) if ("ready" in res and res["ready"]) else res
 
     def fetch(self, handle: int, *, timeout_s: Optional[float] = None, poll_interval_s: float = 0.00002) -> Dict[str, Any]:
         return self._fetch_enriched(handle, lambda: super(_EnrichedAsyncChain, self).fetch(handle, timeout_s=timeout_s, poll_interval_s=poll_interval_s))
@@ -536,7 +575,7 @@ def build_submit_ack(handle: int, chain: AsyncForwardChain) -> Dict[str, Any]:
         "handle": handle, "in_flight": d["in_flight"], "queue_ahead": d["queue_ahead"],
         "shape": d["shape"], "dtype": d["dtype"], "bucket": d["bucket"], "mode": d["mode"],
     }
-    if (dev_hdl := d.get(DEVICE_HIDDEN_HANDLE_KEY)) is not None:
+    if (dev_hdl := (d[DEVICE_HIDDEN_HANDLE_KEY] if DEVICE_HIDDEN_HANDLE_KEY in d else None)) is not None:
         ack[DEVICE_HIDDEN_HANDLE_KEY] = int(dev_hdl)
     return ack
 
@@ -577,7 +616,7 @@ def fetch_runner_mtp_round(
 
 
 def negotiate_client_window(inputs: Dict[str, Any], server_max: int) -> int:
-    value = inputs.get(INPUT_CLIENT_WINDOW, DEFAULT_CLIENT_WINDOW)
+    value = inputs[INPUT_CLIENT_WINDOW] if INPUT_CLIENT_WINDOW in inputs else DEFAULT_CLIENT_WINDOW
     if type(value) is not int or value < 1:
         raise ValueError(f"client_window must be int >= 1, got {value!r}")
     return max(DEFAULT_CLIENT_WINDOW, min(value, min(int(server_max), MAX_CLIENT_WINDOW)))
@@ -612,7 +651,7 @@ def reset_runner_forward(runner: Any) -> Dict[str, Any]:
             chain.mark_recovery_required(f"on_async_reset interrupted: {type(exc).__name__}: {exc}"[:512])
             raise
         chain.clear_recovery_required()
-    return {"dropped": [int(h) for h in dropped], "stats_before": stats_before, "poisoned_before": bool(stats_before.get("poisoned")), "runner_rebuild_required": not hooked}
+    return {"dropped": [int(h) for h in dropped], "stats_before": stats_before, "poisoned_before": bool(stats_before["poisoned"] if "poisoned" in stats_before else False), "runner_rebuild_required": not hooked}
 
 
 def stats_runner_forward(runner: Any) -> Dict[str, Any]:
@@ -665,21 +704,26 @@ class TwoStageAsyncPipeline:
     def submit(
         self, s0_runner: Any, s1_client: Any, req_in: Dict[str, Any], carry_keys: Tuple[str, ...], *,
         hidden_size: int, host_future_map: Optional[Any] = None,
-    ) -> Tuple[BackgroundStepFuture, Dict[str, Any]]:
-        if host_future_map is not None and type(req_in.get("token_ids")) is list and any(int(t) < 0 for t in req_in["token_ids"]):
+    ) -> Tuple[BackgroundStepFuture, ForwardMeta]:
+        if "dspark_phase" in req_in and req_in["dspark_phase"] is not None:
+            raise PreEnqueueError("dspark_phase is not supported on TwoStageAsyncPipeline")
+        if host_future_map is not None and "token_ids" in req_in and type(req_in["token_ids"]) is list and any(int(t) < 0 for t in req_in["token_ids"]):
             msize = int(host_future_map.shape[0])
             req_in = {**req_in, "token_ids": [int(host_future_map[min(-int(t), msize - 1)]) if int(t) < 0 else int(t) for t in req_in["token_ids"]]}
-        toks, seq_lens = req_in.get("token_ids") or [], req_in.get("seq_lens")
+        toks = (req_in["token_ids"] if "token_ids" in req_in else None) or []
+        seq_lens = req_in["seq_lens"] if "seq_lens" in req_in else None
         lt_idx = last_token_indices(req_in, len(toks))
         out_rows = len(lt_idx) if lt_idx is not None else max(0, len(toks))
-        meta = make_forward_meta(out_rows, out_rows, max(1, int(hidden_size)), mode=req_in.get("mode"), num_seqs=len(seq_lens) if type(seq_lens) is list else None)
-        s0_fut = self._s0_pool.submit(s0_runner.forward_stage, req_in)
+        mode_val = req_in["mode"] if "mode" in req_in else None
+        meta = make_forward_meta(out_rows, out_rows, max(1, int(hidden_size)), mode=mode_val, num_seqs=len(seq_lens) if type(seq_lens) is list else None)
+        stage_in = {k: v for k, v in req_in.items() if k != INPUT_LAST_TOKEN_ONLY} if lt_idx is not None else req_in
+        s0_fut = self._s0_pool.submit(s0_runner.forward_stage, stage_in)
 
         def _run_s1() -> Dict[str, Any]:
             s0_out = s0_fut.result()
-            return s1_client.forward_stage({**req_in, "hidden_states": s0_out["hidden_states"], **{k: s0_out[k] for k in carry_keys if s0_out.get(k) is not None}})
+            return s1_client.forward_stage({**stage_in, "hidden_states": s0_out["hidden_states"], **{k: s0_out[k] for k in carry_keys if k in s0_out and s0_out[k] is not None}})
 
-        return BackgroundStepFuture(self._s1_pool.submit(_run_s1)), meta
+        return BackgroundStepFuture(self._s1_pool.submit(_run_s1), lt_idx=lt_idx), meta
 
     def close(self) -> None:
         self._s0_pool.shutdown(wait=False)

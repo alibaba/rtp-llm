@@ -196,7 +196,19 @@ def mla_sparse_topk_select(
     if q is not None and cache_kv is not None:
         if on_tpu:
             from rtp_llm.tpu.worker.kernels.dsv4 import streamindex_topk
-            return streamindex_topk(q, indexer_weights, cache_kv, seq_lens, page_indices, cu_q_lens, distribution, **(dict(kernel_kwargs) if kernel_kwargs else {}))
+            kw = dict(kernel_kwargs) if kernel_kwargs else {}
+            bq = min(128, max(1, int(q.shape[0])))
+            if "k" not in kw:
+                kw["k"] = int(k)
+            if "compression_ratio" not in kw:
+                kw["compression_ratio"] = 1
+            if "num_kv_pages_per_block" not in kw:
+                kw["num_kv_pages_per_block"] = (1, 1, 1)
+            if "num_queries_per_block" not in kw:
+                kw["num_queries_per_block"] = (min(16, bq), bq, bq)
+            if "kv_layout" not in kw:
+                kw["kv_layout"] = "head_along_sublane"
+            return streamindex_topk(q, indexer_weights, cache_kv, seq_lens, page_indices, cu_q_lens, distribution, **kw)
         return _pure_jax_indexer_topk(q, indexer_weights, cache_kv, seq_lens, page_indices, cu_q_lens, topk=int(k), page_size=int(page_size))
     if scores is None:
         raise ValueError("mla_sparse_topk_select requires either scores or (q, cache_kv)")
@@ -325,7 +337,7 @@ def mla_split_q_dispatch(
 
     def _run_sparse(q_in: Any) -> Any:
         if sparse_call is not None:
-            return sparse_call(q_in, cache_kv_nope, cache_kv_rope, topk_indices, page_indices, cu_q_lens, distribution)
+            return sparse_call(q_in, cache_kv_nope, cache_kv_rope, topk_indices, page_indices, cu_q_lens, distribution, **kw)
         from rtp_llm.tpu.worker.kernels.glm53.mla.sparse import kernel as sp_kernel
         return sp_kernel.sparse_ragged_paged_attention(q_in, cache_kv_nope, cache_kv_rope, topk_indices, page_indices, cu_q_lens, distribution, **kw)
 
@@ -342,9 +354,9 @@ def mla_split_q_dispatch(
     chunk_size = sp_kernel.DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE
     kv_lens_tok, phys_idx = sp_kernel.prepare_gather_indices(topk_indices, page_indices, cu_q_lens, page_size=page_size, total_num_pages=int(cache_kv_nope.shape[0]))
 
-    def _masked_dense(max_kv_len: int, seq_start: Any = None) -> Any:
+    def _masked_dense(max_kv_len: int, seq_start: Any = None, q_in: Any = None) -> Any:
         return md_kernel.masked_dense_ragged_paged_attention(
-            sp_kernel.prepare_q_inputs(q_op), nope_tc, rope_tc, seq_lens, topk_indices, page_indices, cu_q_lens, distribution,
+            sp_kernel.prepare_q_inputs(q_op) if q_in is None else q_in, nope_tc, rope_tc, seq_lens, topk_indices, page_indices, cu_q_lens, distribution,
             sm_scale=float(sm_scale), k_scale=float(k_scale), max_kv_len=max_kv_len,
             num_kv_pages_per_block=(1, 1, 1), num_queries_per_block=(1, 32, 32), sequence_start=seq_start,
         )
@@ -358,12 +370,13 @@ def mla_split_q_dispatch(
                     start_pos < split_tok,
                     functools.partial(
                         sp_kernel.sparse_attention_chunk, cache_kv_nope=nope_tc, cache_kv_rope=rope_tc, kv_lens=kv_lens_tok,
-                        physical_indices=phys_idx, q_pe=None, start_pos=start_pos, end_pos=min(start_pos + chunk_size, num_tokens),
+                        physical_indices=phys_idx, lse=None, q_pe=None, start_pos=start_pos, end_pos=min(start_pos + chunk_size, num_tokens),
                         token_end=split_tok, sm_scale=float(sm_scale), k_scale=float(k_scale), preserve_suffix=True,
                     ),
                     lambda x: x, qf,
                 )
-            return _masked_dense(max_kv_len, split_seq)[..., :head_dim]
+            md_out = _masked_dense(max_kv_len, split_seq, qf)
+            return jnp.where((jnp.arange(num_tokens, dtype=jnp.int32) < split_tok)[:, None, None], qf[..., :head_dim], md_out[..., :head_dim])
         return jax.lax.cond(split_seq > 0, _split, lambda _: _masked_dense(max_kv_len)[..., :head_dim], None)
 
     page_span = (int(page_indices.shape[0]) // int(seq_lens.shape[0])) * page_size
@@ -383,10 +396,12 @@ def mla_split_q_dispatch(
 
 
 def grouped_o_proj(
-    attn_out: Any, attn_w: Mapping[str, Any], cos: Any, sin: Any, *,
+    attn_out: Any, attn_w: Any, cos: Any, sin: Any, *,
     rope_dim: int, o_groups: int, o_lora_rank: int, tp_axis: Optional[str] = None, tp_size: int = 1,
 ) -> Any:
     """DSV4.1 inverse tail-RoPE + batched grouped LoRA ``wo_a`` + ``wo_b`` O-projection."""
+    from collections.abc import Mapping as AbcMapping
+    from types import MappingProxyType
     import jax, jax.numpy as jnp
     from jax import lax
     from rtp_llm.tpu.worker.modules.base.linear import fast_linear_tpu, quantize_act_fp8
@@ -400,8 +415,14 @@ def grouped_o_proj(
     else:
         local_groups = int(o_groups) // max(int(tp_size) if groups_div else 1, 1)
     x_flat = x_rot.reshape(t_len, local_groups, -1)
-    groups = attn_w["wo_a"].reshape(local_groups, int(o_lora_rank), int(x_flat.shape[-1]))
-    if (wo_a_scale := attn_w.get("wo_a_scale")) is not None:
+    aw_cls = type(attn_w)
+    is_map = aw_cls is dict or aw_cls is MappingProxyType or dict in aw_cls.__mro__ or AbcMapping in aw_cls.__mro__
+    wo_a = attn_w["wo_a"] if is_map else attn_w.wo_a
+    wo_a_scale = attn_w.get("wo_a_scale") if is_map else attn_w.wo_a_scale
+    wo_b = attn_w["wo_b"] if is_map else attn_w.wo_b
+    wo_b_scale = attn_w.get("wo_b_scale") if is_map else attn_w.wo_b_scale
+    groups = wo_a.reshape(local_groups, int(o_lora_rank), int(x_flat.shape[-1]))
+    if wo_a_scale is not None:
         gs = wo_a_scale.astype(f32).reshape(local_groups, int(o_lora_rank))
         wf = lax.bitcast_convert_type(groups, jnp.float8_e4m3fn) if groups.dtype == jnp.uint8 else groups
         if str(jax.default_backend()) == "tpu":
@@ -411,5 +432,5 @@ def grouped_o_proj(
             lora = (jnp.transpose(lax.dot_general(x_flat.astype(jnp.bfloat16), wf.astype(jnp.bfloat16), dn, preferred_element_type=f32), (1, 0, 2)) * gs[None]).astype(attn_out.dtype)
     else:
         lora = jnp.transpose(lax.dot_general(x_flat.astype(groups.dtype), groups, dn, preferred_element_type=f32), (1, 0, 2)).astype(attn_out.dtype)
-    out = fast_linear_tpu(lora.reshape(t_len, local_groups * int(o_lora_rank)), attn_w["wo_b"], attn_w.get("wo_b_scale"), out_dtype=attn_out.dtype)
+    out = fast_linear_tpu(lora.reshape(t_len, local_groups * int(o_lora_rank)), wo_b, wo_b_scale, out_dtype=attn_out.dtype)
     return sp.tp_row_allreduce(out, tp_axis) if groups_div else out

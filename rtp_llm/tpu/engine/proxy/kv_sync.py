@@ -7,8 +7,10 @@ import logging
 import os
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
-from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 import torch
 
@@ -19,6 +21,7 @@ from .parallel import format_wire_tag, rpa_packed_block_bytes, rpa_packed_shape,
 LAYOUT_MHA, LAYOUT_MLA, LAYOUT_OPAQUE = "mha", "mla", "opaque"
 _VALID_LAYOUTS = frozenset({LAYOUT_MHA, LAYOUT_MLA, LAYOUT_OPAQUE})
 CFG_CHUNK_MIB, CFG_STREAMS = "pd_native_chunk_mib", "pd_native_streams"
+_MAX_IO_CONNS = 6
 CFG_NATIVE_LAYER_PUBLISH, CFG_PD_PUBLICATION_TIMEOUT_MS = "pd_native_layer_publish", "pd_publication_timeout_ms"
 ENV_ROLE_TYPE, ENV_CACHE_STORE_PUBLICATION_TIMEOUT_MS = "ROLE_TYPE", "RTP_LLM_CACHE_STORE_PUBLICATION_TIMEOUT_MS"
 _LOGGER = logging.getLogger(__name__)
@@ -36,6 +39,7 @@ class LayerViewEntry(NamedTuple):
     layout: str
     kv_wire_block_bytes: int
     scale_block_bytes: int
+    expected_block_bytes: Optional[int] = None
 
     @property
     def total_wire_block_bytes(self) -> int:
@@ -159,9 +163,18 @@ def _mha_meta(t: torch.Tensor):
     return h, tok, d, t_sz, hg, pk, da, hg * pk, (torch.int16 if it == 2 else torch.uint8)
 
 
-def unpack_wire_chunk(entry: LayerViewEntry, chunk: Sequence[int], raw: bytes) -> None:
+def unpack_wire_chunk(
+    entry: LayerViewEntry,
+    chunk: Sequence[int],
+    raw: bytes,
+    *,
+    expected_block_bytes: Optional[int] = None,
+) -> None:
     n = len(chunk)
     _req(type(raw) is bytes and n > 0, "native TPU PD export returned an invalid byte count")
+    exp_b = entry.expected_block_bytes if expected_block_bytes is None else int(expected_block_bytes)
+    if exp_b is not None:
+        _req(len(raw) == n * exp_b, "native TPU PD export returned an invalid byte count")
     idx, kv_exp, t = torch.tensor(chunk, dtype=torch.long), n * entry.kv_wire_block_bytes, entry.kv_tensor
     if entry.layout == LAYOUT_MHA:
         _req(len(raw) == n * entry.total_wire_block_bytes, "native TPU PD export returned an invalid byte count")
@@ -172,7 +185,7 @@ def unpack_wire_chunk(entry: LayerViewEntry, chunk: Sequence[int], raw: bytes) -
         u8 = _u8_view(t, entry.kv_wire_block_bytes)
         if len(raw) == n * entry.total_wire_block_bytes:
             u8.index_copy_(0, idx, _u8_buf(raw if entry.scale_block_bytes == 0 else raw[:kv_exp], (n, entry.kv_wire_block_bytes)))
-        elif entry.layout == LAYOUT_OPAQUE and entry.scale_block_bytes == 0 and len(raw) % n == 0 and 0 < (wbb := len(raw) // n) < entry.kv_wire_block_bytes:
+        elif exp_b is None and entry.layout == LAYOUT_OPAQUE and entry.scale_block_bytes == 0 and len(raw) % n == 0 and 0 < (wbb := len(raw) // n) < entry.kv_wire_block_bytes:
             pad = torch.zeros((n, entry.kv_wire_block_bytes), dtype=torch.uint8)
             pad[:, :wbb] = _u8_buf(raw, (n, wbb))
             u8.index_copy_(0, idx, pad)
@@ -217,6 +230,52 @@ def _stream_count(cfg: Any = None) -> int:
     return _bounded_int_cfg(cfg, CFG_STREAMS, 1, 16)
 
 
+@dataclass(frozen=True)
+class _PrefillExportProgress:
+    page_size: int
+    exported_tokens: int
+    complete_blocks: Tuple[int, ...]
+
+
+class _PrefillExportTracker:
+    """Bounded per-(request_id, tag, occurrence) incremental prefill export tracker."""
+
+    def __init__(self, max_entries: int = 4096) -> None:
+        self._lock = threading.Lock()
+        self._max_entries = max(1, int(max_entries))
+        self._entries: OrderedDict[Tuple[int, str, int], _PrefillExportProgress] = OrderedDict()
+
+    def snapshot(self, keys: Sequence[Tuple[int, str, int]]) -> Dict[Tuple[int, str, int], _PrefillExportProgress]:
+        with self._lock:
+            return {k: self._entries[k] for k in keys if k in self._entries}
+
+    def commit(self, updates: Sequence[Tuple[Tuple[int, str, int], _PrefillExportProgress]]) -> None:
+        with self._lock:
+            for key, prog in updates:
+                if prog.exported_tokens <= 0 or not prog.complete_blocks:
+                    self._entries.pop(key, None)
+                    continue
+                self._entries[key] = prog
+                self._entries.move_to_end(key)
+                while len(self._entries) > self._max_entries:
+                    self._entries.popitem(last=False)
+
+    def clear_request(self, request_id: int) -> None:
+        rid = int(request_id)
+        with self._lock:
+            for key in [k for k in self._entries if k[0] == rid]:
+                self._entries.pop(key, None)
+
+    def invalidate_blocks(self, block_ids: Sequence[int]) -> None:
+        bset = {int(b) for b in block_ids if int(b) != -1}
+        if not bset:
+            return
+        with self._lock:
+            stale = [k for k, prog in self._entries.items() if any(b in bset for b in prog.complete_blocks)]
+            for key in stale:
+                self._entries.pop(key, None)
+
+
 class NativePdBridge:
     """Thin Host-CacheStore <-> TPU-Worker RPC sync adapter for paged KV and opaque state."""
 
@@ -224,6 +283,11 @@ class NativePdBridge:
 
     def __init__(self, worker_addr, *, client=None):
         self._worker_addr, self._client, self._lock, self._poisoned = worker_addr, client, threading.RLock(), None
+        self._client_injected = client is not None
+        self._io_cv = threading.Condition()
+        self._active_io_blocks: Set[Tuple[str, int]] = set()
+        self._active_io_conns = 0
+        self._prefill_export_tracker = _PrefillExportTracker()
         self.enabled, self.role, self.tp_rank = False, None, 0
         self.tp_size = self.cp_size = self.dp_size = self.ep_size = self.pp_size = self.world_size = 1
         self.prefill_parallel_mode = self.decode_parallel_mode = "single"
@@ -240,17 +304,47 @@ class NativePdBridge:
             self._client = WorkerClient(*self._worker_addr)
         return self._client
 
+    def _prepare_conn(self) -> Any:
+        with self._lock:
+            self._check_healthy()
+            return self._connection()
+
+    def _conn_only(self) -> Any:
+        with self._lock:
+            return self._connection()
+
+    def _acquire_io_reservation(self, block_keys: Set[Tuple[str, int]], need_conns: int, deadline: float) -> None:
+        if not block_keys and need_conns <= 0:
+            return
+        with self._io_cv:
+            while (block_keys and bool(self._active_io_blocks & block_keys)) or (
+                need_conns > 0 and self._active_io_conns + need_conns > _MAX_IO_CONNS
+            ):
+                rem = self._remaining(deadline)
+                self._io_cv.wait(timeout=rem)
+            if block_keys:
+                self._active_io_blocks.update(block_keys)
+            if need_conns > 0:
+                self._active_io_conns += need_conns
+
+    def _release_io_reservation(self, block_keys: Set[Tuple[str, int]], need_conns: int) -> None:
+        if not block_keys and need_conns <= 0:
+            return
+        with self._io_cv:
+            if block_keys:
+                self._active_io_blocks.difference_update(block_keys)
+            if need_conns > 0:
+                self._active_io_conns = max(0, self._active_io_conns - need_conns)
+            self._io_cv.notify_all()
+
     def _new_stream_client(self):
         return WorkerClient(*self._worker_addr)
 
     def _locked(self, fn):
-        with self._lock:
-            self._check_healthy()
-            return fn(self._connection())
+        return fn(self._prepare_conn())
 
     def health(self):
-        with self._lock:
-            return self._connection().health()
+        return self._conn_only().health()
 
     def forward(self, payload):
         return self._locked(lambda c: c.forward(payload))
@@ -293,15 +387,15 @@ class NativePdBridge:
         with self._lock:
             self._poisoned = str(reason)[:1024]
 
-    def copy_blocks(self, source, target):
-        with self._lock:
-            self._check_healthy()
-            try:
-                res = self._connection().kv_copy(source, target)
-                _req(type(res) is dict and res.get("copied_blocks") == len(source) and res.get("completed") is True, "worker did not acknowledge completed KV copy")
-            except Exception as exc:
-                self._poisoned = str(exc)[:1024]
-                raise
+    def copy_blocks(self, source, target, layers=None):
+        conn = self._prepare_conn()
+        try:
+            res = conn.kv_copy(source, target) if layers is None else conn.kv_copy(source, target, layers=list(layers))
+            _req(type(res) is dict and res.get("copied_blocks") == len(source) and res.get("completed") is True, "worker did not acknowledge completed KV copy")
+        except Exception as exc:
+            self.poison(str(exc))
+            raise
+        self._prefill_export_tracker.invalidate_blocks(target)
 
     @staticmethod
     def _remaining(deadline: float) -> float:
@@ -325,47 +419,67 @@ class NativePdBridge:
                 for e in plan.entries:
                     _req(e.total_wire_block_bytes == int(exp), f"native TPU PD block byte mismatch for tag {plan.tag!r} (worker={wt!r}, layer={e.layer_id}): host={e.total_wire_block_bytes} vs worker={int(exp)}")
 
-    def _run_io(self, *, allowed_roles: Tuple[str, ...], timeout_ms: float, plans_fn, blocks_for, chunk_fn, tag_map, on_staged, poison_on_err: bool, log_prefix: str):
+    def _run_io(self, *, allowed_roles: Tuple[str, ...], timeout_ms: float, plans_fn, blocks_for, chunk_fn, tag_map, on_staged, poison_on_err: bool, log_prefix: str, expected_by_tag: Optional[Mapping[str, int]] = None):
         role_ok = self.role in allowed_roles and (self.enabled or self.role == "PDFUSION")
         _req(role_ok, f"native TPU PD requires a configured {'/'.join(allowed_roles)} bridge")
         started, deadline = time.monotonic(), time.monotonic() + timeout_ms / 1000.0
         with self._lock:
             self._check_healthy()
+            primary_client = self._connection() if self._client_injected else None
+        reserved_keys: Set[Tuple[str, int]] = set()
+        reserved_conns = 0
+        try:
+            plans, cmib, streams, units, tb, tl, fresh, flock = plans_fn(), _chunk_mib(), _stream_count(), [], 0, 0, [], threading.Lock()
+            io_keys: Set[Tuple[str, int]] = set()
+            for p in plans:
+                nb = normalize_blocks(blocks_for(p), p.capacity)
+                tb, tl = tb + len(nb), tl + len(p.entries)
+                for b in nb:
+                    io_keys.add((p.tag, b))
+                wt = tag_map[p.tag] if (tag_map and p.tag in tag_map) else p.tag
+                exp_b = expected_by_tag[wt] if (expected_by_tag and wt in expected_by_tag) else None
+                for e in p.entries:
+                    ee = e._replace(expected_block_bytes=int(exp_b)) if exp_b is not None else e
+                    units.append((p, ee, chunk_blocks(nb, cmib, ee.total_wire_block_bytes)))
+
+            eff_streams = 1 if streams <= 1 else min(streams, _MAX_IO_CONNS)
+            stream_limit = 0 if not units else min(eff_streams, len(units))
+            need_conns = max(0, stream_limit - (1 if self._client_injected else 0))
+            self._acquire_io_reservation(io_keys, need_conns, deadline)
+            reserved_keys, reserved_conns = io_keys, need_conns
+            with self._lock:
+                self._check_healthy()
+
+            def _cfor(i: int):
+                if i == 0 and primary_client is not None:
+                    return primary_client
+                c = self._new_stream_client()
+                with flock:
+                    fresh.append(c)
+                return c
+
+            def _handle(client, unit):
+                plan, entry, chunks = unit
+                wtag = self._wire_tag_for(plan, entry, tag_map=tag_map)
+                ub = sum(chunk_fn(client, entry, ch, wtag, deadline) for ch in chunks)
+                if on_staged is not None:
+                    on_staged(entry.layer_id)
+                return ub, len(chunks)
+
             try:
-                plans, cmib, streams, units, tb, tl, fresh, flock = plans_fn(), _chunk_mib(), _stream_count(), [], 0, 0, [], threading.Lock()
-                for p in plans:
-                    nb = normalize_blocks(blocks_for(p), p.capacity)
-                    tb, tl = tb + len(nb), tl + len(p.entries)
-                    units.extend((p, e, chunk_blocks(nb, cmib, e.total_wire_block_bytes)) for e in p.entries)
-
-                def _cfor(i: int):
-                    if i == 0:
-                        return self._connection()
-                    c = self._new_stream_client()
-                    with flock:
-                        fresh.append(c)
-                    return c
-
-                def _handle(client, unit):
-                    plan, entry, chunks = unit
-                    wtag = self._wire_tag_for(plan, entry, tag_map=tag_map)
-                    ub = sum(chunk_fn(client, entry, ch, wtag, deadline) for ch in chunks)
-                    if on_staged is not None:
-                        on_staged(entry.layer_id)
-                    return ub, len(chunks)
-
-                try:
-                    res = run_units(units, stream_count=streams, client_for=_cfor, handle=_handle)
-                finally:
-                    for c in fresh:
-                        c.close()
-                moved, rpcs, el = sum(r[0] for r in res), sum(r[1] for r in res), time.monotonic() - started
-                self._remaining(deadline)
-                print(f"[native-pd] {log_prefix}={tb} layers={tl} bytes={moved} rpcs={rpcs} wall_s={el:.3f} rate_MiB_s={moved / el / 1048576.0 if moved and el > 0 else 0.0:.1f}", flush=True)
-            except Exception as exc:
-                if poison_on_err:
-                    self._poisoned = str(exc)[:1024]
-                raise
+                res = run_units(units, stream_count=stream_limit or 1, client_for=_cfor, handle=_handle)
+            finally:
+                for c in fresh:
+                    c.close()
+            moved, rpcs, el = sum(r[0] for r in res), sum(r[1] for r in res), time.monotonic() - started
+            self._remaining(deadline)
+            print(f"[native-pd] {log_prefix}={tb} layers={tl} bytes={moved} rpcs={rpcs} wall_s={el:.3f} rate_MiB_s={moved / el / 1048576.0 if moved and el > 0 else 0.0:.1f}", flush=True)
+        except Exception as exc:
+            if poison_on_err:
+                self.poison(str(exc))
+            raise
+        finally:
+            self._release_io_reservation(reserved_keys, reserved_conns)
 
     def _read_chunk(self, c: Any, e: LayerViewEntry, ch: List[int], wtag: Optional[str], dl: float) -> int:
         params: Dict[str, Any] = {"blocks": ch, "layers": [e.layer_id]}
@@ -375,23 +489,29 @@ class NativePdBridge:
         unpack_wire_chunk(e, ch, raw)
         return len(raw)
 
-    def export_prefill(self, kv_cache, blocks, timeout_ms, on_layer_staged=None, tag=None, head_dim=None, *, tags=None, layout=None, tag_map=None):
+    def export_prefill(self, kv_cache, blocks, timeout_ms, on_layer_staged=None, tag=None, head_dim=None, *, tags=None, layout=None, tag_map=None, expected_by_tag=None):
         bmap = type(blocks) is dict
         def _plans():
             ps = resolve_transfer_plans(kv_cache, tag=tag, head_dim=head_dim, tags=list(blocks.keys()) if (bmap and tags is None and tag is None) else tags, layout=layout)
             _req(not (bmap and (set(blocks) - {p.tag for p in ps})), "native TPU PD export contains an unknown cache group")
             return ps
-        self._run_io(allowed_roles=("PREFILL",), timeout_ms=timeout_ms, plans_fn=_plans, blocks_for=lambda p: blocks.get(p.tag, []) if bmap else blocks, chunk_fn=self._read_chunk, tag_map=tag_map, on_staged=on_layer_staged, poison_on_err=False, log_prefix="export end blocks")
+        self._run_io(allowed_roles=("PREFILL",), timeout_ms=timeout_ms, plans_fn=_plans, blocks_for=lambda p: blocks.get(p.tag, []) if bmap else blocks, chunk_fn=self._read_chunk, tag_map=tag_map, on_staged=on_layer_staged, poison_on_err=False, log_prefix="export end blocks", expected_by_tag=expected_by_tag)
 
-    def export_local_cache(self, kv_cache, request_id, blocks_by_tag, timeout_ms, tag=None, head_dim=None, *, tags=None, layout=None, tag_map=None):
+    def export_local_cache(self, kv_cache, request_id, blocks_by_tag, timeout_ms, tag=None, head_dim=None, *, tags=None, layout=None, tag_map=None, expected_by_tag=None):
         """Export completed TPU HBM blocks into host staging buffers before Memory/Disk admission."""
+        if self.role == "DECODE":
+            if request_id is not None:
+                self._prefill_export_tracker.clear_request(int(request_id))
+            return 0
         def _plans():
             ps = resolve_transfer_plans(kv_cache, tag=tag, head_dim=head_dim, tags=list(blocks_by_tag.keys()) if (tags is None and tag is None) else tags, layout=layout)
             allowed = {p.tag for p in ps}
             _req(not ((tag is None or tags is not None) and (set(blocks_by_tag) - allowed)), "native TPU PD local-cache export contains an unknown cache group")
             _req(not (tag is not None and tags is None and (allowed - set(blocks_by_tag))), "native TPU PD local-cache export missing requested cache group")
             return ps
-        self._run_io(allowed_roles=("PREFILL", "DECODE", "PDFUSION"), timeout_ms=timeout_ms, plans_fn=_plans, blocks_for=lambda p: blocks_by_tag.get(p.tag, []), chunk_fn=self._read_chunk, tag_map=tag_map, on_staged=None, poison_on_err=False, log_prefix=f"request={request_id} exported_local_blocks")
+        self._run_io(allowed_roles=("PREFILL", "PDFUSION"), timeout_ms=timeout_ms, plans_fn=_plans, blocks_for=lambda p: blocks_by_tag.get(p.tag, []), chunk_fn=self._read_chunk, tag_map=tag_map, on_staged=None, poison_on_err=False, log_prefix=f"request={request_id} exported_local_blocks", expected_by_tag=expected_by_tag)
+        if request_id is not None:
+            self._prefill_export_tracker.clear_request(int(request_id))
 
     def import_loaded(self, kv_cache, request_id, blocks_by_tag, timeout_ms, tag=None, head_dim=None, *, tags=None, layout=None, tag_map=None):
         def _plans():
@@ -409,6 +529,7 @@ class NativePdBridge:
             _req(type(res) is dict and res.get("written") == len(raw) and res.get("completed") is True, "native TPU PD worker did not acknowledge completed KV import")
             return len(raw)
         self._run_io(allowed_roles=("PREFILL", "DECODE", "PDFUSION"), timeout_ms=timeout_ms, plans_fn=_plans, blocks_for=lambda p: blocks_by_tag.get(p.tag, []), chunk_fn=_write, tag_map=tag_map, on_staged=None, poison_on_err=True, log_prefix=f"request={request_id} imported_blocks")
+        self._prefill_export_tracker.invalidate_blocks([b for blks in blocks_by_tag.values() for b in blks])
 
 
 def _host_seq(val: Any) -> Optional[List[Any]]:
@@ -418,21 +539,35 @@ def _host_seq(val: Any) -> Optional[List[Any]]:
     return list(raw) if type(raw) in (list, tuple) else None
 
 
-def native_pd_layers_kwargs(model: Any) -> Dict[str, Any]:
-    kw: Dict[str, Any] = {}
+@dataclass(frozen=True)
+class NativePdLayersSpec:
+    """Host-only typed layer-selection arguments for NativePdBridge export/import calls."""
+
+    tag: Optional[str] = None
+    tags: Optional[Tuple[str, ...]] = None
+    head_dim: Optional[int] = None
+    layout: Optional[str] = None
+    tag_map: Optional[Dict[str, str]] = None
+    expected_block_bytes: Optional[Dict[str, int]] = None
+
+    def has_layer_args(self) -> bool:
+        return bool(self.tags or self.tag is not None or self.tag_map or self.layout is not None)
+
+
+def resolve_native_pd_layers(model: Any) -> NativePdLayersSpec:
     ntags, tmap = model._native_pd_tags, model._native_pd_tag_map
-    if ntags:
-        kw["tags"] = list(ntags)
-        if model._kv_cache_head_dim is not None:
-            kw["head_dim"] = model._kv_cache_head_dim
-    elif model._kv_cache_tag is not None:
-        kw.update(tag=model._kv_cache_tag, head_dim=model._kv_cache_head_dim)
-    if tmap:
-        kw["tag_map"] = dict(tmap)
     layout = model._native_pd_layout
     if layout is None and not ntags and model.config is not None and model.config.attn_config is not None and bool(model.config.attn_config.use_mla):
         layout = LAYOUT_MLA
-    return {**kw, "layout": layout} if layout is not None else kw
+    exp_b = model._native_pd_expected_block_bytes if "_native_pd_expected_block_bytes" in dir(model) else None
+    return NativePdLayersSpec(
+        tag=None if ntags else model._kv_cache_tag,
+        tags=tuple(ntags) if ntags else None,
+        head_dim=model._kv_cache_head_dim if (ntags or model._kv_cache_tag is not None) else None,
+        layout=layout,
+        tag_map=dict(tmap) if tmap else None,
+        expected_block_bytes=dict(exp_b) if exp_b else None,
+    )
 
 
 def resolve_engine_role(role_type: Optional[Any] = None, model: Optional[Any] = None, environ: Optional[Dict[str, str]] = None) -> str:
@@ -468,13 +603,77 @@ def write_layer_kv_group(writer: Any, layer_kv: Any, primary_attn: Any, attn_by_
     writer.write(target.cache_store_inputs if target.cache_store_inputs is not None else primary_attn.cache_store_inputs, layer_kv)
 
 
-def _extract_export_blocks(attn: Any, seq_size_per_block: int, fallback_block_table: Any = None) -> List[int]:
-    inps, prefs, rows = _host_seq(attn.input_lengths) or [], _host_seq(attn.prefix_lengths) or [], _host_seq(attn.kv_cache_block_id) or _host_seq(fallback_block_table) or []
+def _plan_tag_export(
+    attn: Any,
+    seq_size_per_block: int,
+    *,
+    tag_key: str,
+    primary_cs: Any = None,
+    fallback_block_table: Any = None,
+    tracker: Optional[_PrefillExportTracker] = None,
+) -> Tuple[List[int], Tuple[Tuple[Tuple[int, str, int], _PrefillExportProgress], ...]]:
+    inps, prefs, rows = (
+        _host_seq(attn.input_lengths) or [],
+        _host_seq(attn.prefix_lengths) or [],
+        _host_seq(attn.kv_cache_block_id) or _host_seq(fallback_block_table) or [],
+    )
     ctx = len(prefs) or len(inps)
     if ctx == 0:
-        return []
+        return [], ()
     _req(len(inps) >= ctx and len(rows) >= ctx, f"attention inputs shape mismatch: input_lengths={len(inps)} prefix_lengths={len(prefs)} block_rows={len(rows)}", PdSeamError)
-    return list(dict.fromkeys(int(b) for i in range(ctx) for b in rows[i][: (int(prefs[i] or 0) + int(inps[i] or 0) + seq_size_per_block - 1) // seq_size_per_block] if int(b) != -1))
+    cs = attn.cache_store_inputs if ("cache_store_inputs" in dir(attn) and attn.cache_store_inputs is not None) else primary_cs
+    raw_rids = cs.request_id if (cs is not None and "request_id" in dir(cs)) else None
+    rids = _host_seq(raw_rids)
+    keys: List[Optional[Tuple[int, str, int]]] = []
+    req_keys: List[Tuple[int, str, int]] = []
+    seen_rids: Dict[int, int] = {}
+    if tracker is not None and rids is not None and len(rids) == ctx:
+        for raw_rid in rids:
+            if raw_rid is None or type(raw_rid) is bool:
+                keys.append(None)
+                continue
+            rid = int(raw_rid)
+            occ = seen_rids[rid] if rid in seen_rids else 0
+            seen_rids[rid] = occ + 1
+            key = (rid, tag_key, occ)
+            keys.append(key)
+            req_keys.append(key)
+    else:
+        keys = [None] * ctx
+    prev_map = tracker.snapshot(req_keys) if (tracker is not None and req_keys) else {}
+    raw_out: List[int] = []
+    updates: List[Tuple[Tuple[int, str, int], _PrefillExportProgress]] = []
+    for i in range(ctx):
+        pref_tok = max(0, int(prefs[i] or 0)) if i < len(prefs) else 0
+        inp_tok = max(0, int(inps[i] or 0))
+        total_tok = pref_tok + inp_tok
+        end_blk = (total_tok + seq_size_per_block - 1) // seq_size_per_block
+        row_slice = [int(b) for b in rows[i][:end_blk]]
+        skip_blks = 0
+        key = keys[i]
+        if key is not None and key in prev_map:
+            prev = prev_map[key]
+            if (
+                prev.page_size == seq_size_per_block
+                and pref_tok == prev.exported_tokens
+                and len(prev.complete_blocks) > 0
+                and len(row_slice) >= len(prev.complete_blocks)
+                and tuple(row_slice[: len(prev.complete_blocks)]) == prev.complete_blocks
+            ):
+                skip_blks = len(prev.complete_blocks)
+        raw_out.extend(b for b in row_slice[skip_blks:] if b != -1)
+        if key is not None:
+            comp_cnt = total_tok // seq_size_per_block
+            comp = tuple(row_slice[:comp_cnt])
+            if comp_cnt > 0 and len(comp) == comp_cnt and all(b != -1 for b in comp):
+                updates.append((key, _PrefillExportProgress(seq_size_per_block, total_tok, comp)))
+            else:
+                updates.append((key, _PrefillExportProgress(seq_size_per_block, 0, ())))
+    return list(dict.fromkeys(raw_out)), tuple(updates)
+
+
+def _extract_export_blocks(attn: Any, seq_size_per_block: int, fallback_block_table: Any = None) -> List[int]:
+    return _plan_tag_export(attn, seq_size_per_block, tag_key="default", fallback_block_table=fallback_block_table)[0]
 
 
 def _drive_cpp_store_writer(model: Any, attn: Any, cache_store_inputs: Any, num_layers: int, attn_by_tag: Optional[Mapping[str, Any]] = None) -> int:
@@ -512,7 +711,34 @@ def proxy_forward_store_hook(model: Any, attn: Any, *, mode: str, fallback_block
     timeout_ms = int(os.environ.get(ENV_CACHE_STORE_PUBLICATION_TIMEOUT_MS, "30000") if (raw_t is None or not str(raw_t).strip()) else raw_t)
     _req(timeout_ms > 0, "native TPU PD requires a positive publication timeout", PdSeamError)
     tag, ntags = model._kv_cache_tag or "", model._native_pd_tags
-    blocks_arg: Any = {t: _extract_export_blocks(attn_by_tag[t], _resolve_hook_page_size(model, t), fallback_block_table if t == tag else None) for t in ntags if t in attn_by_tag} if (bool(ntags) and attn_by_tag is not None) else _extract_export_blocks(primary, _resolve_hook_page_size(model, tag), fallback_block_table)
+    tracker = bridge._prefill_export_tracker if "_prefill_export_tracker" in dir(bridge) else None
+    pending_updates: List[Tuple[Tuple[int, str, int], _PrefillExportProgress]] = []
+    if bool(ntags) and attn_by_tag is not None:
+        blocks_by_tag: Dict[str, List[int]] = {}
+        for t in ntags:
+            if t in attn_by_tag:
+                blks, ups = _plan_tag_export(
+                    attn_by_tag[t],
+                    _resolve_hook_page_size(model, t),
+                    tag_key=t,
+                    primary_cs=primary.cache_store_inputs,
+                    fallback_block_table=fallback_block_table if t == tag else None,
+                    tracker=tracker,
+                )
+                blocks_by_tag[t] = blks
+                pending_updates.extend(ups)
+        blocks_arg: Any = blocks_by_tag
+    else:
+        blocks_list, ups = _plan_tag_export(
+            primary,
+            _resolve_hook_page_size(model, tag),
+            tag_key=tag or "default",
+            primary_cs=primary.cache_store_inputs,
+            fallback_block_table=fallback_block_table,
+            tracker=tracker,
+        )
+        pending_updates.extend(ups)
+        blocks_arg = blocks_list
     exp_cnt = sum(len(v) for v in blocks_arg.values()) if type(blocks_arg) is dict else len(blocks_arg)
     layer_pub, writer, pub_set, written_list, on_staged = pd_native_layer_publish_enabled(cfg), primary.cache_store_writer, set(), [], None
     if layer_pub:
@@ -526,7 +752,22 @@ def proxy_forward_store_hook(model: Any, attn: Any, *, mode: str, fallback_block
                 written_list.append(len(lg_map[lid]))
         if not (type(blocks_arg) is dict and len(blocks_arg) > 1):
             on_staged = _pub
-    bridge.export_prefill(model.kv_cache, blocks_arg, timeout_ms, on_layer_staged=on_staged, **native_pd_layers_kwargs(model))
+    pd_spec = resolve_native_pd_layers(model)
+    if pd_spec.has_layer_args():
+        bridge.export_prefill(
+            model.kv_cache,
+            blocks_arg,
+            timeout_ms,
+            on_layer_staged=on_staged,
+            tag=pd_spec.tag,
+            head_dim=pd_spec.head_dim,
+            tags=pd_spec.tags,
+            layout=pd_spec.layout,
+            tag_map=pd_spec.tag_map,
+            **({"expected_by_tag": pd_spec.expected_block_bytes} if pd_spec.expected_block_bytes else {}),
+        )
+    else:
+        bridge.export_prefill(model.kv_cache, blocks_arg, timeout_ms, on_layer_staged=on_staged)
     if layer_pub:
         for lid in range(model.kv_cache.layer_count):
             _pub(lid)
@@ -535,5 +776,7 @@ def proxy_forward_store_hook(model: Any, attn: Any, *, mode: str, fallback_block
         written = _drive_cpp_store_writer(model, primary, primary.cache_store_inputs, model.kv_cache.layer_count, attn_by_tag=attn_by_tag)
     expected = sum(len(g) for _, g in layer_cache_groups(model.kv_cache, model.kv_cache.layer_count))
     _req(expected > 0 and written == expected, f"native TPU PD did not publish every staged KV layer (written={written}, expected={expected})", PdSeamError)
+    if tracker is not None and pending_updates:
+        tracker.commit(pending_updates)
     print(f"[native-pd] exported_blocks={exp_cnt} layers={written}", flush=True)
     return True

@@ -12,11 +12,10 @@ _LAZY_MAP = {
 
 
 def __getattr__(name: str) -> Any:
-    target = _LAZY_MAP.get(name)
-    if target is not None:
+    if name in _LAZY_MAP:
         import importlib
 
-        return importlib.import_module(target)
+        return importlib.import_module(_LAZY_MAP[name])
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

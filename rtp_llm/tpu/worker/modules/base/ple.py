@@ -3,17 +3,27 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, List, NamedTuple, Optional, Sequence, Tuple
 
 from rtp_llm.tpu.worker.modules.base.linear import bf16_dot, merged_linear_bf16
 from rtp_llm.tpu.worker.modules.base.norms import grouped_gemma_rms_norm
 
 __all__ = [
-    "PLE_HASH_SEED", "PleFaceError", "PleTableLookup", "batch_ple_hash_ids", "batch_ple_lookup",
+    "PLE_HASH_SEED", "PleFaceError", "PleLayerWeights", "PleTableLookup", "batch_ple_hash_ids", "batch_ple_lookup",
     "compute_ngram_ids", "compute_ple_buffers", "gather_ngram_rows", "is_prime",
     "make_mmap_table_lookup", "ngram_hash_ids", "ple_batched_decode_step",
     "ple_halo_cp_forward", "shift_right_ignore_eos",
 ]
+
+
+class PleLayerWeights(NamedTuple):
+    key_proj: Any
+    value_proj: Any
+    norm_key: Any
+    norm_query: Any
+    norm_conv: Any
+    conv1d: Any
+    kv_proj: Any = None
 
 PLE_HASH_SEED = 1234
 _MASK64, _SPLITMIX_GAMMA, _SPLITMIX_M1, _SPLITMIX_M2, _PRIME_1 = (1 << 64) - 1, 0x9E3779B97F4A7C15, 0xBF58476D1CE4E5B9, 0x94D049BB133111EB, 10007
@@ -274,29 +284,29 @@ def _dilated_conv1d_silu(
     return y.astype(act_dt), jnp.where(has_any, gathered, st0.astype(f32)).T
 
 
-def _ple_gated_value(jnp: Any, lax: Any, w_ple: Any, h: Any, ef: Any, hidden: int, hc: int) -> Tuple[Any, Any]:
+def _ple_gated_value(jnp: Any, lax: Any, w_ple: PleLayerWeights, h: Any, ef: Any, hidden: int, hc: int) -> Tuple[Any, Any]:
     f32 = jnp.float32
-    if (kv_proj := w_ple.get("kv_proj")) is not None:
-        key_flat, value = merged_linear_bf16(ef, kv_proj, (int(w_ple["key_proj"].shape[0]), int(w_ple["value_proj"].shape[0])), lax=lax, jnp=jnp)
+    if (kv_proj := w_ple.kv_proj) is not None:
+        key_flat, value = merged_linear_bf16(ef, kv_proj, (int(w_ple.key_proj.shape[0]), int(w_ple.value_proj.shape[0])), lax=lax, jnp=jnp)
     else:
-        key_flat, value = bf16_dot(ef, w_ple["key_proj"], lax=lax, jnp=jnp), bf16_dot(ef, w_ple["value_proj"], lax=lax, jnp=jnp)
+        key_flat, value = bf16_dot(ef, w_ple.key_proj, lax=lax, jnp=jnp), bf16_dot(ef, w_ple.value_proj, lax=lax, jnp=jnp)
     t_len = int(h.shape[0])
-    key = grouped_gemma_rms_norm(key_flat, w_ple["norm_key"], hidden, jnp=jnp, lax=lax).reshape(t_len, hc, hidden)
-    query = grouped_gemma_rms_norm(h, w_ple["norm_query"], hidden, jnp=jnp, lax=lax).reshape(t_len, hc, hidden)
+    key = grouped_gemma_rms_norm(key_flat, w_ple.norm_key, hidden, jnp=jnp, lax=lax).reshape(t_len, hc, hidden)
+    query = grouped_gemma_rms_norm(h, w_ple.norm_query, hidden, jnp=jnp, lax=lax).reshape(t_len, hc, hidden)
     dot = jnp.sum(key * query, axis=-1, keepdims=True) * f32(hidden ** -0.5)
     g = jnp.sign(dot) * jnp.sqrt(jnp.maximum(jnp.abs(dot), f32(1e-6)))
     gated = ((f32(1.0) / (f32(1.0) + jnp.exp(-g))) * value.astype(f32)[:, None, :]).reshape(t_len, hc * hidden)
-    return gated, grouped_gemma_rms_norm(gated, w_ple["norm_conv"], hidden, jnp=jnp, lax=lax)
+    return gated, grouped_gemma_rms_norm(gated, w_ple.norm_conv, hidden, jnp=jnp, lax=lax)
 
 
 def ple_halo_cp_forward(
-    jnp: Any, lax: Any, cfg: Any, w_ple: Any, h_loc: Any, ple_loc: Any, valid_loc: Any, starts_loc: Any, *,
+    jnp: Any, lax: Any, cfg: Any, w_ple: PleLayerWeights, h_loc: Any, ple_loc: Any, valid_loc: Any, starts_loc: Any, *,
     cp_axis: Optional[str] = None, cp_size: int = 1, ple_scale: float = 1.0, conv_init: Any = None,
 ) -> Tuple[Any, Any]:
     """Token-local BF16 PLE + vectorized dilated conv with O(st_len) CP halo and prefix continuation."""
     f32, i32 = jnp.float32, jnp.int32
     hidden, hc, t_l = int(cfg.hidden_size), int(cfg.hc_count), int(h_loc.shape[0])
-    act_dt = jnp.bfloat16 if jnp.asarray(w_ple["key_proj"]).dtype != f32 else f32
+    act_dt = jnp.bfloat16 if jnp.asarray(w_ple.key_proj).dtype != f32 else f32
     ple_dt = ple_loc.dtype
     if ple_dt == jnp.uint8:
         ef = lax.bitcast_convert_type(ple_loc, jnp.float8_e4m3fn).astype(act_dt) * jnp.asarray(ple_scale, act_dt)
@@ -307,7 +317,7 @@ def ple_halo_cp_forward(
     gated, gated_norm = _ple_gated_value(jnp, lax, w_ple, h_loc, ef, hidden, hc)
     dd = int(cfg.ple_conv_dilation)
     kk, st_len = int(cfg.ple_conv_kernel_size), int(cfg.ple_conv_state_len)
-    wconv = jnp.asarray(w_ple["conv1d"], f32).reshape(hc * hidden, kk)
+    wconv = jnp.asarray(w_ple.conv1d, f32).reshape(hc * hidden, kk)
     if cp_size > 1 and cp_axis is not None and st_len > 0:
         rank = lax.axis_index(cp_axis)
         ag = lambda a: lax.all_gather(a, cp_axis, axis=0, tiled=True)
@@ -348,7 +358,7 @@ def ple_halo_cp_forward(
 
 
 def ple_batched_decode_step(
-    jnp: Any, lax: Any, cfg: Any, w_ple: Any, h: Any, embeds: Any, conv_pool: Any, slots: Any, *, b: int, q: int,
+    jnp: Any, lax: Any, cfg: Any, w_ple: PleLayerWeights, h: Any, embeds: Any, conv_pool: Any, slots: Any, *, b: int, q: int,
 ) -> Tuple[Any, Any]:
     """Batched decode/verify PLE gated value + dilated conv state update."""
     f32, bf16 = jnp.float32, jnp.bfloat16
@@ -356,7 +366,7 @@ def ple_batched_decode_step(
     gated, gated_norm_2d = _ple_gated_value(jnp, lax, w_ple, h, jnp.asarray(embeds, bf16), hidden, hc)
     gated_norm = gated_norm_2d.reshape(b, q, hc * hidden)
     kk, dd, st_len = int(cfg.ple_conv_kernel_size), int(cfg.ple_conv_dilation), int(cfg.ple_conv_state_len)
-    wconv = jnp.asarray(w_ple["conv1d"], f32).reshape(hc * hidden, kk)
+    wconv = jnp.asarray(w_ple.conv1d, f32).reshape(hc * hidden, kk)
     st = conv_pool[slots].swapaxes(1, 2).astype(bf16) if st_len > 0 else jnp.zeros((b, 0, hc * hidden), bf16)
     full, acc = jnp.concatenate([st, gated_norm], axis=1), jnp.zeros((b, q, hc * hidden), f32)
     for j in range(kk):

@@ -36,7 +36,8 @@ __all__ = [
     "HARD_MAX_CACHE_BYTES", "MAX_LRU_SHARD_BYTES", "MIN_FREE_HEADROOM_BYTES",
     "RemoteTensorEntry", "TensorMeta", "BoundedShardLRU", "TensorSource",
     "redact_url", "strip_oss_auth", "configure_shard_cache", "resolve_shard_cache_dir",
-    "resolve_max_cache_bytes", "resolve_min_free_headroom", "compute_shard_namespace",
+    "resolve_max_cache_bytes", "resolve_min_free_headroom", "resolve_peer_base_urls",
+    "start_shard_lru_server", "maybe_start_shard_lru_server", "compute_shard_namespace",
     "pread_exact", "maybe_use_oss_internal", "get_io_pool", "download_shard_to_part",
     "manifest_env_url", "manifest_configured", "find_manifest_source",
     "has_remote_manifest", "scan_from_manifest", "read_remote_span",
@@ -44,18 +45,23 @@ __all__ = [
 ]
 
 DEFAULT_SHARD_CACHE_DIR = "/tmp/rtp_tpu_ci_models/shard_lru"
-DEFAULT_LRU_MAX_BYTES = 180 * 1024**3
+DEFAULT_LRU_MAX_BYTES = 256 * 1024**3
 DEFAULT_MAX_CACHE_BYTES = DEFAULT_LRU_MAX_BYTES
-HARD_MAX_CACHE_BYTES, MAX_LRU_SHARD_BYTES, MIN_FREE_HEADROOM_BYTES = 512 * 1024**3, 20 * 1024**3, 30 * 1024**3
+HARD_MAX_CACHE_BYTES, MAX_LRU_SHARD_BYTES, MIN_FREE_HEADROOM_BYTES = 512 * 1024**3, 20 * 1024**3, 200 * 1024**3
+_MIN_FREE_RATIO, _PEER_TIMEOUT_S, _SHM_MIN_AVAIL_BYTES = 0.20, 2.0, 32 * 1024**3
 _PARALLEL_SHARD_MIN, _PARALLEL_CHUNK, _SPLIT_THRESH = 64 * 1024**2, 16 * 1024**2, 8 * 1024**2
 _COALESCE_GAP, _STREAM_GAP, _COALESCE_MAX = 64 * 1024, 8 * 1024**2, 16 * 1024**2
-_DEFAULT_IO_WORKERS, _MAX_IO_WORKERS, _DEFAULT_LOOKAHEAD = 32, 48, 3
+_DEFAULT_IO_WORKERS, _MAX_IO_WORKERS, _DEFAULT_LOOKAHEAD = 64, 96, 3
 _HTTP_TIMEOUT_S, _HTTP_RETRIES, _IDLE_MAX_S = 20, 8, 40.0
 _OSS_HOST_RE = re.compile(r"^([^.]+)\.oss-([a-z0-9-]+?)(?:-internal)?\.aliyuncs\.com$", re.IGNORECASE)
 _RETRY_CODES = frozenset({408, 429, 500, 502, 503, 504})
+_TRUE_TOKENS = frozenset(("1", "true", "yes", "on"))
 _META_SUF = (".lock", ".lease", ".part", ".tmp")
 _UNSET = object()
-_CACHE_CFG: dict[str, Any] = {"cache_dir": None, "shared": False, "max_bytes": None, "min_free_bytes": None}
+_CACHE_CFG: dict[str, Any] = {
+    "cache_dir": None, "shared": False, "max_bytes": None, "min_free_bytes": None, "peer_base_urls": None,
+}
+_LRU_SRV_LOCK, _LRU_SRV_ST = threading.Lock(), types.SimpleNamespace(srv=None, port=None, url=None)
 
 redact_url, maybe_use_oss_internal = _oss_io.redact_url, _oss_io.maybe_use_oss_internal
 _OPENER, _ROUTE_CACHE, _qclose, _CR_RE = (
@@ -74,6 +80,7 @@ class RemoteTensorEntry:
     data_base: int
 
 
+
 @dataclasses.dataclass(frozen=True)
 class TensorMeta:
     name: str
@@ -84,6 +91,29 @@ class TensorMeta:
     abs_start: int = 0
     abs_end: int = 0
     file_size: int = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class _BigTensorState:
+    buf: bytearray
+    mv: memoryview
+    total_n: int
+    copy_b: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class _LeafTask:
+    kind: str
+    url: str
+    sh: str
+    g0: int
+    g1: int
+    copy_b: bool
+    items: tuple[tuple[int, int, int], ...] = ()
+    idx: int = -1
+    off: int = 0
+    big_state: _BigTensorState | None = None
+    peer_cands: tuple[tuple[str, str], ...] = ()
 
 
 class _ConnLocal(threading.local):
@@ -115,6 +145,7 @@ def _run_futs(futs: Sequence[concurrent.futures.Future[Any]]) -> list[Any]:
     except BaseException:
         for f in futs:
             f.cancel()
+        concurrent.futures.wait(futs)
         raise
 
 
@@ -127,13 +158,44 @@ def strip_oss_auth(url: str) -> str:
     return urllib.parse.urlunsplit(("oss", host, p.path, p.query, p.fragment))
 
 
+def _proc_mem_available_bytes() -> int | None:
+    with contextlib.suppress(OSError, ValueError, IndexError):
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    return None
+
+
 def _is_shm(p: str | Path) -> bool:
     s = os.fspath(p).strip()
     return any(x == "/dev/shm" or x.startswith("/dev/shm/") for x in (s, os.path.realpath(s)))
 
 
+def _shm_cache_allowed(min_avail_bytes: int = _SHM_MIN_AVAIL_BYTES) -> bool:
+    if os.environ.get("RTP_TPU_ALLOW_SHM_SHARD_CACHE", "").strip().lower() not in _TRUE_TOKENS:
+        return False
+    avail = _proc_mem_available_bytes()
+    return avail is not None and avail >= int(min_avail_bytes)
+
+
+def _is_user_writable_dir(p: str | Path) -> bool:
+    cur = os.path.abspath(os.path.expanduser(os.fspath(p)))
+    while cur and not os.path.exists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+    return bool(cur) and os.path.isdir(cur) and os.access(cur, os.W_OK | os.X_OK)
+
+
+def _norm_peer_urls(raw: Any) -> tuple[str, ...]:
+    items = raw.split(",") if type(raw) is str else list(raw or ())
+    return tuple(u.strip().rstrip("/") for u in items if str(u).strip())
+
+
 def configure_shard_cache(
-    *, cache_dir: Any = _UNSET, shared: Any = _UNSET, max_bytes: Any = _UNSET, min_free_bytes: Any = _UNSET,
+    *, cache_dir: Any = _UNSET, shared: Any = _UNSET, max_bytes: Any = _UNSET,
+    min_free_bytes: Any = _UNSET, peer_base_urls: Any = _UNSET,
 ) -> dict[str, Any]:
     prev = dict(_CACHE_CFG)
     updates = (
@@ -141,6 +203,7 @@ def configure_shard_cache(
         ("shared", shared, bool),
         ("max_bytes", max_bytes, lambda x: max(0, int(x))),
         ("min_free_bytes", min_free_bytes, lambda x: max(0, int(x))),
+        ("peer_base_urls", peer_base_urls, lambda x: _norm_peer_urls(x) or None),
     )
     for k, v, fn in updates:
         if v is not _UNSET:
@@ -149,9 +212,10 @@ def configure_shard_cache(
 
 
 def resolve_shard_cache_dir(cache_dir: str | Path | None = None) -> Path:
+    allow_shm = _shm_cache_allowed()
     r0 = Path(_CACHE_CFG["cache_dir"] or DEFAULT_SHARD_CACHE_DIR)
-    r = Path(DEFAULT_SHARD_CACHE_DIR) if _is_shm(r0) else r0
-    if _CACHE_CFG["shared"] or cache_dir is None or not os.fspath(cache_dir).strip() or _is_shm(cache_dir):
+    r = Path(DEFAULT_SHARD_CACHE_DIR) if (_is_shm(r0) and not allow_shm) else r0
+    if _CACHE_CFG["shared"] or cache_dir is None or not os.fspath(cache_dir).strip() or (_is_shm(cache_dir) and not allow_shm):
         return r
     return Path(cache_dir)
 
@@ -162,8 +226,23 @@ def resolve_max_cache_bytes(max_cache_bytes: int | None = None) -> int:
     return DEFAULT_LRU_MAX_BYTES if _CACHE_CFG["max_bytes"] is None else int(_CACHE_CFG["max_bytes"])
 
 
-def resolve_min_free_headroom() -> int:
-    return MIN_FREE_HEADROOM_BYTES if _CACHE_CFG["min_free_bytes"] is None else int(_CACHE_CFG["min_free_bytes"])
+def resolve_min_free_headroom(path: str | Path | None = None) -> int:
+    if _CACHE_CFG["min_free_bytes"] is not None:
+        return int(_CACHE_CFG["min_free_bytes"])
+    if raw_env := os.environ.get("RTP_TPU_SHARD_CACHE_MIN_FREE_BYTES", "").strip():
+        return max(0, int(raw_env))
+    if path is not None:
+        p = Path(os.path.abspath(os.fspath(path)))
+        probe = p if p.exists() else next((par for par in p.parents if par.exists()), Path("/"))
+        with contextlib.suppress(OSError):
+            return max(MIN_FREE_HEADROOM_BYTES, int(shutil.disk_usage(probe).total * _MIN_FREE_RATIO))
+    return MIN_FREE_HEADROOM_BYTES
+
+
+def resolve_peer_base_urls(peer_base_urls: Sequence[str] | str | None = None) -> tuple[str, ...]:
+    if peer_base_urls is not None:
+        return _norm_peer_urls(peer_base_urls)
+    return tuple(_CACHE_CFG["peer_base_urls"]) if _CACHE_CFG["peer_base_urls"] else _norm_peer_urls(os.environ.get("RTP_TPU_PEER_SHARD_BASE_URLS", ""))
 
 
 def compute_shard_namespace(
@@ -187,16 +266,7 @@ def compute_shard_namespace(
     return f"{sk}_{_sha_hex(payload, 12, sort_keys=True)}"
 
 
-def pread_exact(fd: int, offset: int, num_bytes: int, label: str = "shard") -> bytes:
-    chunks, pos, rem = [], int(offset), max(0, int(num_bytes))
-    while rem > 0 and (part := os.pread(fd, rem, pos)):
-        chunks.append(part)
-        pos += len(part)
-        rem -= len(part)
-    data = b"" if num_bytes <= 0 else (chunks[0] if len(chunks) == 1 else b"".join(chunks))
-    if len(data) != max(0, num_bytes):
-        raise OSError(f"short read from shard cache {label!r}: {len(data)} != {num_bytes}")
-    return data
+pread_exact = stio.pread_exact
 
 
 def _lease_fd(e: Path, flags: int, sz: int = -1) -> int | None:
@@ -206,12 +276,11 @@ def _lease_fd(e: Path, flags: int, sz: int = -1) -> int | None:
         try:
             fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o644)
             fcntl.flock(fd, flags | fcntl.LOCK_NB)
-            if os.fstat(fd).st_ino != os.stat(lp).st_ino:
+            if os.fstat(fd).st_ino != os.stat(lp).st_ino or (sz >= 0 and (not e.is_file() or e.stat().st_size != sz)):
                 os.close(fd)
+                if sz >= 0 and e.is_file() and e.stat().st_size != sz:
+                    return None
                 continue
-            if sz >= 0 and (not e.is_file() or e.stat().st_size != sz):
-                os.close(fd)
-                return None
             if sz >= 0:
                 with contextlib.suppress(OSError):
                     os.utime(e, None)
@@ -219,7 +288,6 @@ def _lease_fd(e: Path, flags: int, sz: int = -1) -> int | None:
         except FileNotFoundError:
             if fd >= 0:
                 os.close(fd)
-            continue
         except OSError:
             if fd >= 0:
                 os.close(fd)
@@ -242,21 +310,20 @@ def _unlink_unleased(v: Path) -> bool:
 
 
 class BoundedShardLRU:
-    def __init__(self, cache_dir: str | Path, max_bytes: int | None = None, *, namespace: str = "") -> None:
+    def __init__(self, cache_dir: str | Path, max_bytes: int | None = None, *, namespace: str = "", min_free_bytes: int | None = None) -> None:
         self.cache_dir, self.max_bytes = Path(cache_dir), resolve_max_cache_bytes(max_bytes)
         self.namespace = _san_tok(namespace, max_len=80, fallback="") if namespace else ""
-        self._evict(0, allow_same_ns=True)
+        self.min_free_bytes = None if min_free_bytes is None else max(0, int(min_free_bytes))
+        if self.writable and self.cache_dir.exists():
+            self._evict(0, allow_same_ns=True)
 
     @property
-    def entry_dir(self) -> Path:
-        return (self.cache_dir / self.namespace) if self.namespace else self.cache_dir
-
+    def writable(self) -> bool: return _is_user_writable_dir(self.cache_dir)
     @property
-    def total_bytes(self) -> int:
-        return sum(x[2] for x in self._scan_disk())
-
-    def entry_path(self, filename: str) -> Path:
-        return self.cache_dir / self._entry_rel(filename)
+    def entry_dir(self) -> Path: return (self.cache_dir / self.namespace) if self.namespace else self.cache_dir
+    @property
+    def total_bytes(self) -> int: return sum(x[2] for x in self._scan_disk())
+    def entry_path(self, filename: str) -> Path: return self.cache_dir / self._entry_rel(filename)
 
     def _entry_rel(self, filename: str) -> str:
         c = str(filename).strip()
@@ -270,8 +337,7 @@ class BoundedShardLRU:
             for t in os.scandir(self.cache_dir):
                 if t.name.startswith("."):
                     continue
-                entries = [t] if not t.is_dir(follow_symlinks=False) else list(os.scandir(t.path))
-                for p in entries:
+                for p in ([t] if not t.is_dir(follow_symlinks=False) else list(os.scandir(t.path))):
                     if p.is_file(follow_symlinks=False) and not p.name.startswith(".") and ".part." not in p.name and not p.name.endswith(_META_SUF):
                         with contextlib.suppress(OSError):
                             st = p.stat(follow_symlinks=False)
@@ -279,39 +345,48 @@ class BoundedShardLRU:
         return sorted(out, key=lambda x: (x[0], x[1]))
 
     def _evict(self, needed: int, *, exclude_rel: str = "", allow_same_ns: bool = True) -> bool:
+        if not self.writable:
+            return False
         if needed > 0:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
         ents = [e for e in self._scan_disk() if e[1] != exclude_rel]
-        cached, mf = sum(e[2] for e in ents), (resolve_min_free_headroom() if needed > 0 else 0)
+        cached = sum(e[2] for e in ents)
+        mf = self.min_free_bytes if self.min_free_bytes is not None else resolve_min_free_headroom(self.cache_dir)
+        probe = self.cache_dir if self.cache_dir.exists() else next((p for p in self.cache_dir.parents if p.exists()), Path("/"))
+        fr = int(shutil.disk_usage(probe).free)
         pfx = f"{self.namespace}/" if self.namespace else ""
         same = (lambda r: r.startswith(pfx)) if pfx else (lambda r: "/" not in r)
 
-        def _ok(c: int) -> bool:
-            fr = int(shutil.disk_usage(self.cache_dir).free) if needed > 0 else self.max_bytes
-            cap = min(self.max_bytes, c + max(0, fr - mf)) if needed > 0 else self.max_bytes
-            return fr - needed >= mf and c + needed <= cap
+        def _ok(c: int, avail_f: int) -> bool:
+            cap = min(self.max_bytes, c + max(0, avail_f - mf))
+            return avail_f - needed >= mf and c + needed <= cap
 
         victims = [e for e in ents if not same(e[1])] + ([e for e in ents if same(e[1])] if allow_same_ns else [])
         for _, _, sz, vp in victims:
-            if _ok(cached):
+            if _ok(cached, fr):
                 break
             if _unlink_unleased(vp):
                 cached -= sz
-        return _ok(cached) and needed <= self.max_bytes
+                fr += sz
+        return _ok(cached, fr) and needed <= self.max_bytes
 
     @contextlib.contextmanager
     def lease_file(
         self, filename: str, expected_size: int, url: str,
         download_fn: Callable[[str, Path, int], None] | None = None, *, allow_skip: bool = True,
     ) -> Iterator[Path | None]:
+        if not self.writable:
+            if allow_skip:
+                yield None
+                return
+            raise PermissionError(f"shard cache dir not writable: {self.cache_dir}")
         if expected_size <= 0 or self.max_bytes <= 0 or expected_size > self.max_bytes:
             if allow_skip and expected_size > 0:
                 yield None
                 return
             raise OSError(f"invalid shard size {expected_size}B for {filename!r} (max={self.max_bytes})")
         rel, dl = self._entry_rel(filename), (download_fn or download_shard_to_part)
-        entry = self.cache_dir / rel
-        part = Path(f"{entry}.part.{os.getpid()}.{threading.get_ident()}")
+        entry, part = self.cache_dir / rel, Path(f"{self.cache_dir / rel}.part.{os.getpid()}.{threading.get_ident()}")
 
         def _dl() -> int | None:
             if (hit := _lease_fd(entry, fcntl.LOCK_SH, expected_size)) is not None:
@@ -332,33 +407,23 @@ class BoundedShardLRU:
             finally:
                 part.unlink(missing_ok=True)
 
-        lfd = _lease_fd(entry, fcntl.LOCK_SH, expected_size)
-        if lfd is None:
-            lfd = _oss_io.with_model_flock(f"{_sha_hex(str(entry.parent), 8)}_{entry.name}", entry.parent, _dl)
+        lfd = _lease_fd(entry, fcntl.LOCK_SH, expected_size) or _oss_io.with_model_flock(f"{_sha_hex(str(entry.parent), 8)}_{entry.name}", entry.parent, _dl)
         try:
             yield (entry if lfd is not None else None)
         finally:
             if lfd is not None:
                 os.close(lfd)
 
-    def ensure_file(
-        self, filename: str, expected_size: int, url: str, *,
-        download_fn: Callable[[str, Path, int], None] | None = None, allow_skip: bool = False,
-    ) -> Path | None:
+    def ensure_file(self, filename: str, expected_size: int, url: str, *, download_fn: Callable[[str, Path, int], None] | None = None, allow_skip: bool = False) -> Path | None:
         with self.lease_file(filename, expected_size, url, download_fn=download_fn, allow_skip=allow_skip) as p:
             return p
-
     def ensure_shard(self, meta: Any, *, allow_skip: bool = False) -> Path | None:
         return self.ensure_file(meta.filename, int(meta.size_bytes), meta.url, allow_skip=allow_skip)
-
     def get_slice(self, meta: TensorMeta, url: str, *, allow_skip: bool = False) -> bytes | None:
         got = self.read_slices(str(meta.shard), int(meta.file_size), url, [(int(meta.abs_start), int(meta.nbytes))], allow_skip=allow_skip)
         return None if got is None else got[0]
-
-    def read_slices(
-        self, filename: str, file_size: int, url: str, spans: Sequence[tuple[int, int]], *, allow_skip: bool = True,
-    ) -> list[bytes] | None:
-        with self.lease_file(filename, int(file_size), url, allow_skip=allow_skip) as p:
+    def read_slices(self, filename: str, file_size: int, url: str, spans: Sequence[tuple[int, int]], *, allow_skip: bool = True, download_fn: Callable[[str, Path, int], None] | None = None) -> list[bytes] | None:
+        with self.lease_file(filename, int(file_size), url, download_fn=download_fn, allow_skip=allow_skip) as p:
             if p is None:
                 return None
             with p.open("rb") as f:
@@ -376,7 +441,21 @@ def get_io_pool(max_workers: int = _DEFAULT_IO_WORKERS) -> concurrent.futures.Th
         return _POOL_ST.pool
 
 
-def _read_resp(url: str, resp: Any, br: tuple[int, int] | None, copy_b: bool) -> Any:
+def _read_stream_into(resp: Any, mv: memoryview, target: int) -> None:
+    if type(resp) is http.client.HTTPResponse:
+        pos = 0
+        while pos < target:
+            if not (n_read := resp.readinto(mv[pos:])):
+                raise OSError(f"truncated HTTP body {pos} != {target}")
+            pos += n_read
+    else:
+        data = resp.read()
+        if len(data) != target:
+            raise OSError(f"truncated HTTP body {len(data)} != {target}")
+        mv[:] = data
+
+
+def _read_resp(url: str, resp: Any, br: tuple[int, int] | None, copy_b: bool, out_mv: memoryview | None = None) -> Any:
     if (br is not None and int(resp.status) != 206) or (br is None and int(resp.status) not in (200, 206)):
         _qclose(resp)
         raise urllib.error.HTTPError(redact_url(url), int(resp.status), str(resp.reason or ""), resp.headers, None)
@@ -385,19 +464,30 @@ def _read_resp(url: str, resp: Any, br: tuple[int, int] | None, copy_b: bool) ->
         if m is None or (int(m.group(1)), int(m.group(2))) != (int(br[0]), int(br[1])):
             _qclose(resp)
             raise OSError(f"Content-Range mismatch: {cr!r}")
-    if br is not None:
-        exp: int | None = int(br[1]) - int(br[0]) + 1
-    elif (cl := resp.headers.get("Content-Length")) and str(cl).isdigit():
-        exp = int(cl)
-    else:
-        exp = None
+    exp: int | None = (int(br[1]) - int(br[0]) + 1) if br is not None else (int(cl) if (cl := resp.headers.get("Content-Length")) and str(cl).isdigit() else None)
+    if out_mv is not None:
+        if exp is not None and len(out_mv) != exp:
+            raise OSError(f"output buffer size mismatch {len(out_mv)} != {exp}")
+        _read_stream_into(resp, out_mv, len(out_mv))
+        return out_mv
+    if not copy_b and exp is not None and type(resp) is http.client.HTTPResponse:
+        buf = bytearray(exp)
+        mv = memoryview(buf)
+        try:
+            _read_stream_into(resp, mv, exp)
+        finally:
+            mv.release()
+        return buf
     data = resp.read()
     if exp is not None and len(data) != exp:
         raise OSError(f"truncated HTTP body {len(data)} != {exp}")
     return data if copy_b else bytearray(data)
 
 
-def _ka_stream(url: str, br: tuple[int, int] | None, *, copy_bytes: bool = True) -> Any:
+def _ka_stream(
+    url: str, br: tuple[int, int] | None, *, copy_bytes: bool = True,
+    out_mv: memoryview | None = None, timeout: float = _HTTP_TIMEOUT_S,
+) -> Any:
     p = urllib.parse.urlsplit(url)
     if p.scheme not in ("http", "https") or not p.netloc:
         return None
@@ -406,7 +496,8 @@ def _ka_stream(url: str, br: tuple[int, int] | None, *, copy_bytes: bool = True)
     if ent and (now - ent[1]) > _IDLE_MAX_S:
         _qclose(conns.pop(key)[0])
         ent = None
-    conn = ent[0] if ent is not None else (http.client.HTTPSConnection if p.scheme == "https" else http.client.HTTPConnection)(p.hostname or "", p.port, timeout=_HTTP_TIMEOUT_S)
+    conn_cls = http.client.HTTPSConnection if p.scheme == "https" else http.client.HTTPConnection
+    conn = ent[0] if ent is not None else conn_cls(p.hostname or "", p.port, timeout=timeout)
     conns[key], resp = (conn, now), None
     try:
         headers = {"Connection": "keep-alive"}
@@ -418,7 +509,7 @@ def _ka_stream(url: str, br: tuple[int, int] | None, *, copy_bytes: bool = True)
             _qclose(resp)
             _qclose(conns.pop(key, (None,))[0])
             return None
-        body = _read_resp(url, resp, br, copy_bytes)
+        body = _read_resp(url, resp, br, copy_bytes, out_mv=out_mv)
     except BaseException:
         _qclose(resp)
         _qclose(conns.pop(key, (None,))[0])
@@ -430,19 +521,56 @@ def _ka_stream(url: str, br: tuple[int, int] | None, *, copy_bytes: bool = True)
     return body
 
 
-def _http_get(url: str, br: tuple[int, int], copy_b: bool = True) -> Any:
+_PEER_DOWN_LOCK, _PEER_DOWN_UNTIL = threading.Lock(), {}
+
+
+def _peer_is_up(base: str) -> bool:
+    with _PEER_DOWN_LOCK:
+        return time.monotonic() >= _PEER_DOWN_UNTIL.get(base, 0.0)
+
+
+def _mark_peer_down(base: str) -> None:
+    with _PEER_DOWN_LOCK:
+        _PEER_DOWN_UNTIL[base] = time.monotonic() + 30.0
+
+
+def _peer_candidates(sh: str, namespace: str, bases: Sequence[str]) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (b, u) for b in bases if _peer_is_up(b)
+        for u in ((f"{b}/{namespace}/{sh}", f"{b}/{sh}") if namespace else (f"{b}/{sh}",))
+    )
+
+
+def _http_get(
+    url: str, br: tuple[int, int], copy_b: bool = True, out_mv: memoryview | None = None,
+    *, peer_cands: Sequence[tuple[str, str]] = (),
+) -> Any:
     r0, r1, last = int(br[0]), int(br[1]), None
     if url.startswith("file://") or "://" not in url:
         lp = Path(urllib.parse.unquote(url[7:]) if url.startswith("file://") else url)
         with lp.open("rb") as f:
-            return (bytes if copy_b else bytearray)(pread_exact(f.fileno(), r0, r1 - r0 + 1, lp.name))
+            raw = pread_exact(f.fileno(), r0, r1 - r0 + 1, lp.name)
+            if out_mv is not None:
+                out_mv[:] = raw
+                return out_mv
+            return raw if copy_b else bytearray(raw)
+    for base, pu in peer_cands:
+        if not _peer_is_up(base):
+            continue
+        try:
+            if (res := _ka_stream(pu, (r0, r1), copy_bytes=copy_b, out_mv=out_mv, timeout=_PEER_TIMEOUT_S)) is not None:
+                return res
+        except urllib.error.HTTPError as e:
+            _qclose(e)
+        except (TimeoutError, urllib.error.URLError, http.client.HTTPException, OSError):
+            _mark_peer_down(base)
     for att in range(_HTTP_RETRIES):
         eff = maybe_use_oss_internal(url)
         try:
-            if att < 3 and (res := _ka_stream(eff, (r0, r1), copy_bytes=copy_b)) is not None:
+            if att < 3 and (res := _ka_stream(eff, (r0, r1), copy_bytes=copy_b, out_mv=out_mv)) is not None:
                 return res
             with _OPENER.open(urllib.request.Request(eff, headers={"Range": f"bytes={r0}-{r1}"}), timeout=_HTTP_TIMEOUT_S) as r:
-                return _read_resp(eff, r, (r0, r1), copy_b)
+                return _read_resp(eff, r, (r0, r1), copy_b, out_mv=out_mv)
         except urllib.error.HTTPError as e:
             last = e
             _qclose(e)
@@ -452,19 +580,39 @@ def _http_get(url: str, br: tuple[int, int], copy_b: bool = True) -> Any:
             last = e
             if att >= 1 and (r1 - r0 + 1) > _SPLIT_THRESH:
                 mid = (r0 + r1) // 2
+                if out_mv is not None:
+                    ln = mid - r0 + 1
+                    _http_get(url, (r0, mid), False, out_mv=out_mv[:ln])
+                    _http_get(url, (mid + 1, r1), False, out_mv=out_mv[ln:])
+                    return out_mv
                 buf = _http_get(url, (r0, mid), False) + _http_get(url, (mid + 1, r1), False)
                 return bytes(buf) if copy_b else buf
         if att + 1 < _HTTP_RETRIES:
             time.sleep(min(8.0, 0.25 * (2 ** min(att, 5))) * random.uniform(0.75, 1.25))
-    path_s = urllib.parse.urlsplit(url).path or "/"
-    raise RuntimeError(f"HTTP GET failed after {_HTTP_RETRIES} retries ({path_s}): {redact_url(str(last))}")
+    raise RuntimeError(f"HTTP GET failed after {_HTTP_RETRIES} retries ({urllib.parse.urlsplit(url).path or '/'}): {redact_url(str(last))}")
 
 
-def download_shard_to_part(url: str, dest: Path, expected_size: int) -> None:
+def download_shard_to_part(url: str, dest: Path, expected_size: int, *, peer_cands: Sequence[tuple[str, str]] = ()) -> None:
     if url.startswith("file://") or "://" not in url:
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(urllib.parse.unquote(url[7:]) if url.startswith("file://") else url, dest)
         return
+    for base, pu in peer_cands:
+        if not _peer_is_up(base):
+            continue
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with _OPENER.open(urllib.request.Request(pu), timeout=_PEER_TIMEOUT_S) as r, dest.open("wb") as out:
+                if "status" in dir(r) and int(r.status) not in (200, 206):
+                    continue
+                shutil.copyfileobj(r, out, 4 * 1024 * 1024)
+            if dest.is_file() and dest.stat().st_size == expected_size:
+                return
+        except urllib.error.HTTPError as e:
+            _qclose(e)
+        except (TimeoutError, urllib.error.URLError, http.client.HTTPException, OSError):
+            _mark_peer_down(base)
+        dest.unlink(missing_ok=True)
     eff = maybe_use_oss_internal(url)
     if expected_size >= _PARALLEL_SHARD_MIN and _oss_io.probe_range_support(eff)[0]:
         _oss_io.parallel_range_download(eff, dest, expected_size, chunk_bytes=_PARALLEL_CHUNK)
@@ -477,21 +625,17 @@ def _read_json(src: str) -> dict[str, Any]:
         return json.loads(_oss_io.fetch_bytes(src).decode("utf-8"))
     return json.loads(Path(src[7:] if src.startswith("file://") else src).read_text(encoding="utf-8"))
 
-
 def _manifest_urls(data: Mapping[str, Any]) -> dict[str, str]:
     raw = data.get("shard_urls") or data.get("shards") or data.get("files") or {}
     return {str(k): str(v["url"] if type(v) is dict else v) for k, v in raw.items()} if type(raw) is dict else {}
-
 
 def manifest_env_url(model_id: str | None = None) -> str | None:
     if model_id and (val := os.environ.get(_oss_io.manifest_env_name(model_id), "").strip()):
         return val
     return os.environ.get("TPU_MODEL_MANIFEST_URL", "").strip() or None
 
-
 def manifest_configured(cfg: Mapping[str, Any], *, model_id: str | None = None) -> bool:
     return bool(cfg.get("shard_manifest_path") or cfg.get("worker_layout_path") or cfg.get("range_fetch") is not None or manifest_env_url(model_id))
-
 
 def find_manifest_source(model_dir: str, *, model_id: str | None = None) -> str | None:
     base = Path(model_dir)
@@ -500,14 +644,9 @@ def find_manifest_source(model_dir: str, *, model_id: str | None = None) -> str 
             return str(cand)
     return None if stio.has_local_safetensors(base) else manifest_env_url(model_id)
 
+def has_remote_manifest(model_dir: str) -> bool: return find_manifest_source(model_dir) is not None
 
-def has_remote_manifest(model_dir: str) -> bool:
-    return find_manifest_source(model_dir) is not None
-
-
-def _resolve_layout(
-    data: Mapping[str, Any], base: Path | None, *, manifest_src: str = "", cache_local: bool = False, fallback: Any = _UNSET,
-) -> Mapping[str, Any]:
+def _resolve_layout(data: Mapping[str, Any], base: Path | None, *, manifest_src: str = "", cache_local: bool = False, fallback: Any = _UNSET) -> Mapping[str, Any]:
     if "files" in data and type(data["files"]) is list:
         return data
     if base is not None:
@@ -525,119 +664,112 @@ def _resolve_layout(
         return fallback
     raise RuntimeError(f"manifest missing worker_layout_url: {manifest_src}")
 
-
 def _context(model_dir: str, error: Callable[[str], Exception] = ValueError) -> TensorSource:
     if not (msrc := find_manifest_source(model_dir)):
         raise error(f"{model_dir!r} has neither local shards nor remote manifest.json")
     key = (str(Path(model_dir).resolve()), msrc, str(resolve_shard_cache_dir()), resolve_max_cache_bytes())
     with _CTX_LOCK:
-        src = _CTX_CACHE.get(key)
-        if src is None:
+        if (src := _CTX_CACHE.get(key)) is None:
             data = _read_json(msrc)
             layout = _resolve_layout(data, Path(model_dir), manifest_src=msrc, cache_local=True)
-            src = _CTX_CACHE[key] = TensorSource.from_layout_dict(
-                layout, _manifest_urls(data), model_dir=model_dir, model_id=data.get("model_id"), manifest_src=msrc,
-            )
+            src = _CTX_CACHE[key] = TensorSource.from_layout_dict(layout, _manifest_urls(data), model_dir=model_dir, model_id=data.get("model_id"), manifest_src=msrc)
         return src
 
-
-def scan_from_manifest(
-    model_dir: str, *, error: Callable[[str], Exception] = ValueError,
-) -> tuple[dict[str, RemoteTensorEntry], tuple[str, ...], int, int]:
+def scan_from_manifest(model_dir: str, *, error: Callable[[str], Exception] = ValueError) -> tuple[dict[str, RemoteTensorEntry], tuple[str, ...], int, int]:
     src = _context(model_dir, error=error)
     if not src._shards:
         raise error(f"{model_dir!r} remote worker_layout.json has no shards")
     shards = tuple(sorted(src._shards))
-    entries = {
-        n: RemoteTensorEntry(n, m.shard, m.shape, m.dtype, m.abs_start - src._shards[m.shard][1], m.abs_end - src._shards[m.shard][1], src._shards[m.shard][1])
-        for n, m in src._metas.items()
-    }
+    entries = {n: RemoteTensorEntry(n, m.shard, m.shape, m.dtype, m.abs_start - src._shards[m.shard][1], m.abs_end - src._shards[m.shard][1], src._shards[m.shard][1]) for n, m in src._metas.items()}
     return entries, shards, sum(src._shards[s][1] for s in shards), sum(src._shards[s][0] for s in shards)
 
-
-def _range_spans(
-    url: str, spans: Sequence[tuple[int, int]], max_gap: int, copy_b: bool, pool: concurrent.futures.ThreadPoolExecutor | None,
-) -> list[Any]:
-    out: list[Any] = [b""] * len(spans)
-    grps: list[tuple[int, int, list[tuple[int, int, int]]]] = []
-    big = {
-        i: [(int(a) + o, min(_COALESCE_MAX, int(n) - o)) for o in range(0, int(n), _COALESCE_MAX)]
-        for i, (a, n) in enumerate(spans) if int(n) > _COALESCE_MAX
-    }
-    for a, n, i in sorted((int(a), int(n), i) for i, (a, n) in enumerate(spans) if 0 < int(n) <= _COALESCE_MAX):
-        if grps and a - grps[-1][1] <= max_gap and max(grps[-1][1], a + n) - grps[-1][0] <= _COALESCE_MAX:
-            grps[-1] = (grps[-1][0], max(grps[-1][1], a + n), grps[-1][2] + [(a, n, i)])
-        else:
-            grps.append((a, a + n, [(a, n, i)]))
-
-    def _run_grp(g0: int, g1: int, items: list[tuple[int, int, int]]) -> None:
-        buf = _http_get(url, (g0, g1 - 1), copy_b)
-        for a, n, idx in items:
-            sl = buf[a - g0 : a - g0 + n]
-            out[idx] = bytes(sl) if copy_b else sl
-
-    def _run_big(idx: int, chunks: list[tuple[int, int]]) -> None:
-        parts = _run_futs([pool.submit(_http_get, url, (a, a + n - 1), False) for a, n in chunks]) if (pool is not None and len(chunks) > 1) else [_http_get(url, (a, a + n - 1), False) for a, n in chunks]
-        joined = bytearray().join(parts)
-        out[idx] = bytes(joined) if copy_b else joined
-
-    tasks: list[Callable[[], None]] = [(lambda g0=g0, g1=g1, its=its: _run_grp(g0, g1, its)) for g0, g1, its in grps] + [
-        (lambda idx=idx, ch=ch: _run_big(idx, ch)) for idx, ch in big.items()
-    ]
-    if pool is not None and len(tasks) > 1:
-        _run_futs([pool.submit(t) for t in tasks])
-    else:
-        for t in tasks:
-            t()
-    return out
-
+def _plan_shard_tasks(sh: str, url: str, spans: Sequence[tuple[int, int]], max_gap: int, copy_b: bool, peer_cands: tuple[tuple[str, str], ...] = ()) -> tuple[list[_LeafTask], list[tuple[str, int, _BigTensorState]]]:
+    tasks, big_states = [], []
+    big_specs, grp_specs = stio.plan_coalesced_spans(spans, max_gap=max_gap, max_coalesce=_COALESCE_MAX, split_thresh=_SPLIT_THRESH, parallel_min=_PARALLEL_SHARD_MIN)
+    for i, ia, in_, chunk_sz in big_specs:
+        buf = bytearray(in_)
+        st = _BigTensorState(buf=buf, mv=memoryview(buf), total_n=in_, copy_b=copy_b)
+        big_states.append((sh, i, st))
+        for off in range(0, in_, chunk_sz):
+            tasks.append(_LeafTask(kind="big", url=url, sh=sh, g0=ia + off, g1=ia + off + min(chunk_sz, in_ - off), copy_b=False, idx=i, off=off, big_state=st, peer_cands=peer_cands))
+    for g0, g1, its in grp_specs:
+        tasks.append(_LeafTask(kind="grp", url=url, sh=sh, g0=g0, g1=g1, copy_b=copy_b, items=its, peer_cands=peer_cands))
+    return tasks, big_states
 
 def _fetch_batch(
     lru: BoundedShardLRU, reqs: Sequence[tuple[str, int, str, Sequence[tuple[int, int]]]], *,
-    allow_lru: bool = True, max_gap: int = _COALESCE_GAP, copy_bytes: bool = True, max_workers: int = _DEFAULT_IO_WORKERS,
+    allow_lru: bool = True, max_gap: int = _COALESCE_GAP, copy_bytes: bool = True,
+    max_workers: int = _DEFAULT_IO_WORKERS, peer_base_urls: Sequence[str] | str | None = None,
 ) -> dict[str, list[Any]]:
-    def _one(sh: str, fsz: int, url: str, spans: Sequence[tuple[int, int]], pool: concurrent.futures.ThreadPoolExecutor | None) -> tuple[str, list[Any]]:
+    out_by_sh: dict[str, list[Any]] = {}
+    leaf_tasks, big_states, peer_bases = [], [], resolve_peer_base_urls(peer_base_urls)
+    for sh, fsz, url, spans in reqs:
         if not any(int(n) > 0 for _, n in spans):
-            return sh, [b""] * len(spans)
+            out_by_sh[sh] = [b""] * len(spans)
+            continue
+        p_cands = _peer_candidates(sh, lru.namespace, peer_bases) if peer_bases else ()
         if allow_lru and 0 < fsz <= min(MAX_LRU_SHARD_BYTES, lru.max_bytes):
-            got = lru.read_slices(sh, fsz, url, spans, allow_skip=True)
-            if got is not None:
-                return sh, got
-        return sh, _range_spans(url, spans, max_gap, copy_bytes, pool)
+            dl_fn = (lambda u, d, s, _pc=p_cands: download_shard_to_part(u, d, s, peer_cands=_pc)) if p_cands else None
+            if (got := lru.read_slices(sh, fsz, url, spans, allow_skip=True, download_fn=dl_fn)) is not None:
+                out_by_sh[sh] = got
+                continue
+        out_by_sh[sh] = [b""] * len(spans)
+        tasks, b_sts = _plan_shard_tasks(sh, url, spans, max_gap, copy_bytes, p_cands)
+        leaf_tasks.extend(tasks)
+        big_states.extend(b_sts)
 
-    io_pool = get_io_pool(max_workers)
-    if len(reqs) == 1:
-        return dict([_one(*reqs[0], io_pool)])
-    return dict(_run_futs([io_pool.submit(_one, *r, None) for r in reqs]))
+    def _exec_leaf(task: _LeafTask) -> None:
+        p_kw = {"peer_cands": task.peer_cands} if task.peer_cands else {}
+        if task.kind == "grp":
+            buf = _http_get(task.url, (task.g0, task.g1 - 1), task.copy_b, **p_kw)
+            mv = None if task.copy_b else memoryview(buf)
+            for a, n, idx in task.items:
+                out_by_sh[task.sh][idx] = bytes(buf[a - task.g0 : a - task.g0 + n]) if task.copy_b else mv[a - task.g0 : a - task.g0 + n]
+            return
+        st = task.big_state
+        assert st is not None
+        _http_get(task.url, (task.g0, task.g1 - 1), False, out_mv=st.mv[task.off : task.off + (task.g1 - task.g0)], **p_kw)
 
+    try:
+        if len(leaf_tasks) == 1:
+            _exec_leaf(leaf_tasks[0])
+        elif leaf_tasks:
+            _run_futs([get_io_pool(max_workers).submit(_exec_leaf, t) for t in leaf_tasks])
+    finally:
+        for _, _, st in big_states:
+            with contextlib.suppress(BufferError):
+                st.mv.release()
+    for sh, idx, st in big_states:
+        out_by_sh[sh][idx] = bytes(st.buf) if st.copy_b else st.buf
+    return out_by_sh
 
-def read_remote_batch(
-    model_dir: str, shard_spans: Mapping[str, Sequence[tuple[int, int]]], *,
-    allow_lru: bool = True, error: Callable[[str], Exception] = ValueError,
-) -> dict[str, list[bytes]]:
+def start_shard_lru_server(cache_dir: str | Path, *, host: str = "0.0.0.0", port: int = 0) -> tuple[Any, threading.Thread, str]:
+    return stio._serve_shard_lru_dir(cache_dir, host=host, port=port, meta_suf=_META_SUF)
+
+def maybe_start_shard_lru_server(cache_dir: str | Path | None = None) -> str | None:
+    if not (raw := os.environ.get("RTP_TPU_SERVE_SHARD_LRU_PORT", "").strip()):
+        return None
+    with _LRU_SRV_LOCK:
+        if _LRU_SRV_ST.srv is None:
+            cdir = resolve_shard_cache_dir(cache_dir)
+            cdir.mkdir(parents=True, exist_ok=True)
+            srv, _, url = start_shard_lru_server(cdir, port=max(0, int(raw)))
+            _LRU_SRV_ST.srv, _LRU_SRV_ST.port, _LRU_SRV_ST.url = srv, srv.server_address[1], url
+        return _LRU_SRV_ST.url
+
+def read_remote_batch(model_dir: str, shard_spans: Mapping[str, Sequence[tuple[int, int]]], *, allow_lru: bool = True, copy_bytes: bool = True, max_workers: int = _DEFAULT_IO_WORKERS, error: Callable[[str], Exception] = ValueError) -> dict[str, list[Any]]:
     if not shard_spans:
         return {}
     src = _context(model_dir, error=error)
-    miss = [sh for sh, sp in shard_spans.items() if any(int(n) > 0 for _, n in sp) and not src._shards[sh][2]]
-    if miss:
+    if miss := [sh for sh, sp in shard_spans.items() if any(int(n) > 0 for _, n in sp) and not src._shards[sh][2]]:
         raise error(f"manifest missing shard URL: {miss[0]!r}")
-    return _fetch_batch(src._lru, [(sh, src._shards[sh][0], src._shards[sh][2], sp) for sh, sp in shard_spans.items()], allow_lru=allow_lru)
+    return _fetch_batch(src._lru, [(sh, src._shards[sh][0], src._shards[sh][2], sp) for sh, sp in shard_spans.items()], allow_lru=allow_lru, copy_bytes=copy_bytes, max_workers=max_workers)
 
-
-def read_remote_span(
-    model_dir: str, shard: str, abs_start: int, num_bytes: int, *,
-    allow_lru: bool = True, error: Callable[[str], Exception] = ValueError,
-) -> bytes:
+def read_remote_span(model_dir: str, shard: str, abs_start: int, num_bytes: int, *, allow_lru: bool = True, error: Callable[[str], Exception] = ValueError) -> bytes:
     return b"" if num_bytes == 0 else read_remote_batch(model_dir, {shard: [(abs_start, num_bytes)]}, allow_lru=allow_lru, error=error)[shard][0]
 
-
-def read_remote_ranges(
-    model_dir: str, shard: str, spans: Sequence[tuple[int, int]], *,
-    max_workers: int = _DEFAULT_IO_WORKERS, allow_lru: bool = True, error: Callable[[str], Exception] = ValueError,
-) -> list[bytes]:
-    del max_workers
-    return [] if not spans else read_remote_batch(model_dir, {shard: spans}, allow_lru=allow_lru, error=error)[shard]
-
+def read_remote_ranges(model_dir: str, shard: str, spans: Sequence[tuple[int, int]], *, max_workers: int = _DEFAULT_IO_WORKERS, allow_lru: bool = True, copy_bytes: bool = True, error: Callable[[str], Exception] = ValueError) -> list[Any]:
+    return [] if not spans else read_remote_batch(model_dir, {shard: spans}, allow_lru=allow_lru, copy_bytes=copy_bytes, max_workers=max_workers, error=error)[shard]
 
 def _decode_arr(raw: Any, dt_s: str, shape: tuple[int, ...], *, copy: bool = True) -> Any:
     if (np_dt := stio.SAFETENSORS_NP_DTYPE.get(dt_s)) is None:
@@ -652,10 +784,13 @@ class TensorSource:
         shard_urls: Mapping[str, str] | Callable[[str], str] | None = None, range_fetch: Callable[[TensorMeta], bytes] | None = None,
         cache_dir: str | Path | None = None, max_cache_bytes: int | None = None, namespace: str | None = None,
         model_id: str | None = None, _shards: dict[str, tuple[int, int, str]] | None = None,
+        peer_base_urls: Sequence[str] | str | None = None,
     ) -> None:
         self._metas, self._model_dir, self._local_refs = dict(metas), model_dir, dict(local_refs or {})
         self._shard_urls, self._range_fetch, self._shards = shard_urls, range_fetch, dict(_shards or {})
+        self._peer_base_urls = peer_base_urls
         cdir = resolve_shard_cache_dir(cache_dir)
+        maybe_start_shard_lru_server(cdir)
         eff_max = min(resolve_max_cache_bytes(max_cache_bytes), max(HARD_MAX_CACHE_BYTES, DEFAULT_MAX_CACHE_BYTES))
         mkey = str(model_id or (Path(model_dir).name if model_dir else "") or "model")
         if not namespace:
@@ -673,7 +808,7 @@ class TensorSource:
     def from_local_dir(cls, model_dir: str) -> TensorSource:
         if os.path.isfile(os.path.join(model_dir, stio.INDEX_FILE)):
             scan = stio.scan_indexed(model_dir)
-        elif bool(glob.glob(os.path.join(model_dir, stio.SHARD_PATTERN))):
+        elif glob.glob(os.path.join(model_dir, stio.SHARD_PATTERN)):
             scan = stio.scan_indexless(model_dir, pattern=stio.SHARD_PATTERN)
         elif os.path.isfile(os.path.join(model_dir, "model.safetensors")):
             scan = stio.scan_indexless(model_dir, pattern="model.safetensors")
@@ -687,7 +822,7 @@ class TensorSource:
         cls, layout: Mapping[str, Any], shard_urls: Mapping[str, str] | Callable[[str], str] | None = None, *,
         model_dir: str | None = None, range_fetch: Callable[[TensorMeta], bytes] | None = None,
         cache_dir: str | Path | None = None, max_cache_bytes: int | None = None,
-        model_id: str | None = None, manifest_src: str | None = None,
+        model_id: str | None = None, manifest_src: str | None = None, peer_base_urls: Sequence[str] | str | None = None,
     ) -> TensorSource:
         urls = shard_urls if _is_mapping(shard_urls) else {}
         shards, metas, local_refs, fspec = {}, {}, {}, []
@@ -707,6 +842,7 @@ class TensorSource:
             metas, model_dir=model_dir, local_refs=local_refs, shard_urls=shard_urls, range_fetch=range_fetch,
             cache_dir=cache_dir, max_cache_bytes=max_cache_bytes,
             namespace=compute_shard_namespace(mkey, fspec, shard_urls, manifest_src), model_id=mkey, _shards=shards,
+            peer_base_urls=peer_base_urls,
         )
 
     @classmethod
@@ -725,16 +861,12 @@ class TensorSource:
             model_dir=str(mp) if mp else None, range_fetch=rf, cache_dir=cfg.get("shard_cache_dir"),
             max_cache_bytes=(None if rmax is None else int(rmax)),
             model_id=str(eid) if eid else None, manifest_src=str(msrc) if msrc else None,
+            peer_base_urls=cfg.get("peer_shard_base_urls"),
         )
 
-    def keys(self) -> list[str]:
-        return list(self._metas.keys())
-
-    def __contains__(self, name: str) -> bool:
-        return name in self._metas
-
-    def tensor_spec(self, name: str) -> TensorMeta:
-        return self._metas[name]
+    def keys(self) -> list[str]: return list(self._metas.keys())
+    def __contains__(self, name: str) -> bool: return name in self._metas
+    def tensor_spec(self, name: str) -> TensorMeta: return self._metas[name]
 
     def read_tensor(self, name: str, *, allow_lru: bool = True) -> Any:
         m = self._metas[name]
@@ -744,13 +876,11 @@ class TensorSource:
         return [n for n in self._metas if stage.includes_tensor(n, include_mtp=include_mtp, keep_embed_for_tied=keep_embed_for_tied)]
 
     def _resolve_url(self, shard: str) -> str:
-        if self._shard_urls is None:
-            raise KeyError(f"missing signed URL for shard {shard!r}")
-        if _is_mapping(self._shard_urls):
-            if shard in self._shard_urls:
-                return str(self._shard_urls[shard])
-            raise KeyError(f"missing signed URL for shard {shard!r}")
-        return str(self._shard_urls(shard))
+        if _is_mapping(self._shard_urls) and shard in self._shard_urls:
+            return str(self._shard_urls[shard])
+        if self._shard_urls is not None and not _is_mapping(self._shard_urls):
+            return str(self._shard_urls(shard))
+        raise KeyError(f"missing signed URL for shard {shard!r}")
 
     def read_bytes(self, name: str, *, allow_lru: bool = True) -> bytes:
         m = self._metas[name]
@@ -760,7 +890,7 @@ class TensorSource:
             return stio.read_tensor_bytes(self._model_dir, self._local_refs[name], allow_lru=allow_lru)
         if self._range_fetch is not None:
             return self._range_fetch(m)
-        return _fetch_batch(self._lru, [(m.shard, m.file_size, self._resolve_url(m.shard), [(m.abs_start, m.nbytes)])], allow_lru=allow_lru)[m.shard][0]
+        return _fetch_batch(self._lru, [(m.shard, m.file_size, self._resolve_url(m.shard), [(m.abs_start, m.nbytes)])], allow_lru=allow_lru, peer_base_urls=self._peer_base_urls)[m.shard][0]
 
     def iter_tensors(self, names: Iterable[str], *, max_workers: int = _DEFAULT_IO_WORKERS, allow_lru: bool = True) -> Iterator[tuple[str, Any]]:
         ordered = list(names)
@@ -768,7 +898,10 @@ class TensorSource:
             buf = None
             if self._model_dir and len(ordered) > 1 and all(n in self._local_refs for n in ordered):
                 by_off = sorted(dict.fromkeys(ordered), key=lambda n: (self._local_refs[n].shard, self._local_refs[n].abs_start))
-                buf = {n: self.read_tensor(n, allow_lru=allow_lru) for n in by_off}
+                buf = stio.read_tensors_batch(
+                    self._model_dir, [self._local_refs[n] for n in by_off],
+                    max_workers=max(1, int(max_workers)), bf16_as_u16=True, allow_lru=allow_lru, copy_bytes=False,
+                )
             for n in ordered:
                 yield n, (buf[n] if buf is not None else self.read_tensor(n, allow_lru=allow_lru))
             return
@@ -777,7 +910,7 @@ class TensorSource:
             if n not in self._local_refs and (m := self._metas[n]).nbytes > 0:
                 by_f.setdefault(m.shard, []).append(m)
         reqs = [(sh, int(its[0].file_size), self._resolve_url(sh), [(it.abs_start, it.nbytes) for it in its]) for sh, its in sorted(by_f.items())]
-        raw_by = _fetch_batch(self._lru, reqs, allow_lru=allow_lru, max_gap=_STREAM_GAP, copy_bytes=False, max_workers=max(1, int(max_workers))) if by_f else {}
+        raw_by = _fetch_batch(self._lru, reqs, allow_lru=allow_lru, max_gap=_STREAM_GAP, copy_bytes=False, max_workers=max(1, int(max_workers)), peer_base_urls=self._peer_base_urls) if by_f else {}
         dec = {it.name: _decode_arr(raw, it.dtype, it.shape, copy=False) for sh, its in by_f.items() for it, raw in zip(its, raw_by.get(sh, ())) if raw}
         for n in ordered:
             yield n, (dec.pop(n) if n in dec else self.read_tensor(n, allow_lru=allow_lru))
@@ -791,7 +924,8 @@ def iter_layer_buffers(
         return
     fkeys = list(first[1])
     est, rd = sum(src.tensor_spec(k).nbytes for k in fkeys if k in src), max(1, int(lookahead))
-    depth = rd if est <= int(1.5 * 1024**3) else (min(rd, 1) if est <= 8 * 1024**3 else 0)
+    avail = _proc_mem_available_bytes() if (int(1.5 * 1024**3) < est <= 8 * 1024**3) else None
+    depth = rd if est <= int(1.5 * 1024**3) else ((min(rd, 2) if (avail is not None and avail >= max(_SHM_MIN_AVAIL_BYTES, 3 * est)) else min(rd, 1)) if est <= 8 * 1024**3 else 0)
     chain = itertools.chain([(first[0], fkeys)], ((lid, list(ks)) for lid, ks in it))
     pending: collections.deque[tuple[Any, Any]] = collections.deque()
     pool_ctx: Any = concurrent.futures.ThreadPoolExecutor(max_workers=depth, thread_name_prefix="layer-prefetch") if depth else contextlib.nullcontext()

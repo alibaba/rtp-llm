@@ -69,24 +69,24 @@ class SpmdCoordinatorRunner(RunnerBase):
     ) -> None:
         super().__init__(config)
         self._base_config = dict(config)
-        self._peer_addrs: List[Tuple[str, int]] = list(parse_peer_addrs(config.get("spmd_peer_addrs"), what="spmd_peer_addrs"))
-        raw_num = config.get("jax_num_processes")
+        self._peer_addrs: List[Tuple[str, int]] = list(parse_peer_addrs(config["spmd_peer_addrs"] if "spmd_peer_addrs" in config else None, what="spmd_peer_addrs"))
+        raw_num = config["jax_num_processes"] if "jax_num_processes" in config else None
         self._num_processes = int(raw_num) if raw_num is not None else (len(self._peer_addrs) + 1)
         if self._num_processes <= 1:
             raise ValueError(f"SpmdCoordinatorRunner requires jax_num_processes > 1, got {self._num_processes}")
         if len(self._peer_addrs) != self._num_processes - 1:
             raise ValueError(f"spmd_peer_addrs count ({len(self._peer_addrs)}) must equal jax_num_processes - 1 ({self._num_processes - 1})")
-        raw_pid = config.get("jax_process_id", 0)
+        raw_pid = config["jax_process_id"] if "jax_process_id" in config else 0
         self._process_id = int(0 if raw_pid is None else raw_pid)
         if self._process_id != 0:
             raise ValueError(f"SpmdCoordinatorRunner must run on jax_process_id=0, got {self._process_id}")
-        self._inner_runner_spec = str(config.get("inner_runner") or "qwen38")
-        raw_timeout = config.get("spmd_coordinator_timeout_s")
+        self._inner_runner_spec = str((config["inner_runner"] if "inner_runner" in config else None) or "qwen38")
+        raw_timeout = config["spmd_coordinator_timeout_s"] if "spmd_coordinator_timeout_s" in config else None
         self._timeout_s = float(raw_timeout) if raw_timeout is not None else _DEFAULT_COORDINATOR_TIMEOUT_S
         if self._timeout_s <= 0:
             raise ValueError(f"spmd_coordinator_timeout_s must be > 0, got {self._timeout_s}")
-        self._rpc_timeout_s = float(config.get("spmd_rpc_timeout_s") or self._timeout_s)
-        self._poll_s = float(config.get("spmd_health_poll_s") or _DEFAULT_HEALTH_POLL_S)
+        self._rpc_timeout_s = float((config["spmd_rpc_timeout_s"] if "spmd_rpc_timeout_s" in config else None) or self._timeout_s)
+        self._poll_s = float((config["spmd_health_poll_s"] if "spmd_health_poll_s" in config else None) or _DEFAULT_HEALTH_POLL_S)
         self._sleep, self._clock = sleep, clock
         self._client_factory = client_factory or _default_client_factory
         self._local_runner_factory = local_runner_factory or _resolve_runner_factory(self._inner_runner_spec)
@@ -238,8 +238,8 @@ class SpmdCoordinatorRunner(RunnerBase):
                 with self._local_lock:
                     if rank0_abort.is_set():
                         return
-                    if self.kv_pool is None and self._kv_pool_factory is not None and self._local_config.get("kv_pool") is not None:
-                        self.kv_pool = self._kv_pool_factory(self._local_config.get("kv_pool"))
+                    if self.kv_pool is None and self._kv_pool_factory is not None and "kv_pool" in self._local_config and self._local_config["kv_pool"] is not None:
+                        self.kv_pool = self._kv_pool_factory(self._local_config["kv_pool"])
                     self._local_runner.kv_pool = self.kv_pool
                     self._local_runner.init()
 
