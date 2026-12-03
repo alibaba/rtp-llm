@@ -6,8 +6,10 @@ import torch
 class CpMtpHiddenHandoff:
     """Keep GLM's normalized rank-local output before C++ CP gathers last rows."""
 
-    def initialize(self, init_resource) -> bool:
-        initialized = super().initialize(init_resource)
+    def _bind_init_resources(self, init_resource) -> bool:
+        # The coordinator calls this inside its binding/checkpoint boundary,
+        # including the native pre-KV preparation (which bypasses initialize).
+        initialized = super()._bind_init_resources(init_resource)
         cp = getattr(self.parallelism_config, "prefill_cp_config", None)
         self._cp_mtp_handoff_enabled = bool(
             init_resource.is_speculative

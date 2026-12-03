@@ -5,6 +5,7 @@ import os
 
 import torch
 
+from rtp_llm.config.mega_moe import MEGA_MOE_STRATEGIES
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_factory_register import register_model
 from rtp_llm.model_loader.model_weight_info import ModelWeightInfo
@@ -91,6 +92,20 @@ class DeepSeekV41Weight(DeepSeekV4Weight):
 
 
 class DeepSeekV41(DeepSeekV4):
+
+    def _validate_phase_allocator(self):
+        if type(self) not in (
+            DeepSeekV41,
+            DeepSeekV41DSpark,
+        ) or self.model_config.model_type not in (
+            "deepseek_v41",
+            "deepseek_v41_dspark",
+        ):
+            raise ValueError(
+                f"Phase allocation is not supported by {type(self).__name__}"
+            )
+        if self.moe_config.moe_strategy not in MEGA_MOE_STRATEGIES:
+            raise ValueError("V4.1 phase startup requires an explicit MegaMoE strategy")
 
     @classmethod
     def _create_config(cls, ckpt_path):

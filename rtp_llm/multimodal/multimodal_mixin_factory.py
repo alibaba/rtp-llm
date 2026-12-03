@@ -19,19 +19,28 @@ class MultimodalMixinFactory:
         engine_config: EngineConfig,
         vit_config: VitConfig,
         device: str = "cuda:0",
+        startup_lifecycle=None,
     ) -> BaseMultiModalMixin:
         if not model_config.mm_model_config.is_multimodal:
             logging.info("No multimodal model, skip create multimodal mixin")
             return None
         multimodal_mixin_cls = get_multimodal_mixin_cls(model_config.model_type)
-        return multimodal_mixin_cls(
-            model_config.compute_dtype,
-            device,
-            model_config.mm_related_params,
-            engine_config.load_config.load_method,
-            vit_config,
-            model_config.ckpt_path,
-        )
+
+        def load():
+            return multimodal_mixin_cls(
+                model_config.compute_dtype,
+                device,
+                model_config.mm_related_params,
+                engine_config.load_config.load_method,
+                vit_config,
+                model_config.ckpt_path,
+            )
+
+        if startup_lifecycle is not None:
+            return startup_lifecycle.load_weight_component(
+                "vision", load, lambda mixin: mixin.startup_weight_module()
+            )
+        return load()
 
     @staticmethod
     def create_multimodal_process_engine(
@@ -41,12 +50,14 @@ class MultimodalMixinFactory:
         device: str = "cuda:0",
         server_id: int = 0,
         is_proxy_mode: bool = False,
+        startup_lifecycle=None,
     ) -> MMProcessEngine:
         mm_mixin = MultimodalMixinFactory._create_multimodal_mixin(
             model_config=model_config,
             engine_config=engine_config,
             vit_config=vit_config,
             device=device,
+            startup_lifecycle=startup_lifecycle,
         )
         return MMProcessEngine(
             mm_mixin.mm_part,

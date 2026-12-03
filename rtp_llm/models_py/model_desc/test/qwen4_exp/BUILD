@@ -35,6 +35,14 @@ models_py_test(
 )
 
 models_py_test(
+    name = "phase_startup_test",
+    src = "phase_startup_test.py",
+    gpu = "L20_CU13",
+    env = {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,large_segment_size_mb:1024"},
+    deps = _FIXTURE_DEPS,
+)
+
+models_py_test(
     name = "ple_cache_test",
     src = "ple_cache_test.py",
     gpu = "L20_CU13",
@@ -115,6 +123,7 @@ test_suite(
     name = "qwen4_runtime",
     tests = [
         ":mtp_test",
+        ":phase_startup_test",
         ":ple_cache_test",
         ":ple_graph_test",
         ":ple_host_test",

@@ -60,6 +60,16 @@ py_test(
 )
 
 py_test(
+    name = "test_mega_moe_phase_init",
+    srcs = ["test_mega_moe_phase_init.py"],
+    deps = [
+        "//rtp_llm/models_py:modules",
+        "//rtp_llm:testlib",
+    ],
+    target_compatible_with = _CUDA13_ONLY,
+)
+
+py_test(
     name = "mega_moe_static_buf_test",
     srcs = ["mega_moe_static_buf_test.py"],
     deps = ["//rtp_llm:testlib"],

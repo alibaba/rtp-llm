@@ -32,6 +32,7 @@ from rtp_llm.models_py.modules.factory.fused_moe.utils.mega_moe.shared_fp8_scale
 )
 from rtp_llm.resident_weights import resident_init_tensors
 from rtp_llm.utils.model_weight import W
+from rtp_llm.utils.phase_allocator import phase_allocator_enabled
 
 from .fp8_fp4_base import Fp8Fp4ExecutorBase
 from .mega_moe import (
@@ -339,7 +340,13 @@ class MegaMoeFusedBackend(MegaMoeExecutor):
         self._shared_l1_sf = l1_sf
         self._shared_l2_w = l2_w
         self._shared_l2_sf = l2_sf
-        self._setup_shared_expert_workspace()
+        if not phase_allocator_enabled():
+            self._setup_shared_expert_workspace()
+
+    def _initialize_runtime_buffers(self) -> None:
+        super()._initialize_runtime_buffers()
+        if phase_allocator_enabled():
+            self._setup_shared_expert_workspace()
 
     def _setup_shared_expert_workspace(self) -> None:
         if self._mega_buf is None:

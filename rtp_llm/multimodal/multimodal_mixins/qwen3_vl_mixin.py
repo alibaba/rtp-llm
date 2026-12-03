@@ -233,6 +233,9 @@ class Qwen3VLVitWeight(BaseVitWeights):
 
 
 class Qwen3_VLMixin(Qwen2_5_VLMixin):
+    def startup_weight_module(self) -> torch.nn.Module:
+        return self.mm_part.visual
+
     def _init_multimodal(self):
         self.mm_part = Qwen3_VLImageEmbedding(self.mm_related_params)
         self.mm_related_params.vit_weights = Qwen3VLVitWeight(

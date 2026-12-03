@@ -145,6 +145,10 @@ class PLEPrefetcher:
             self._eager_slots[slot] = (storage, ready, consumed, True)
         self._active_slots.clear()
 
+    def slot_tensors(self):
+        for slot, (storage, _, _, _) in self._eager_slots.items():
+            yield slot, storage
+
     @property
     def retained_eager_bytes(self) -> int:
         return sum(entry[0].nbytes for entry in self._eager_slots.values())

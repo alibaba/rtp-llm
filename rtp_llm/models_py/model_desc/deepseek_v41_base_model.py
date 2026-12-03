@@ -397,6 +397,8 @@ class DeepSeekV4Model(GptModelBase):
 
     def initialize(self, init_resource: PyModelInitResources) -> bool:
         try:
+            if self._startup_lifecycle is not None:
+                return super().initialize(init_resource)
             return self._initialize_impl(init_resource)
         except BaseException as e:
             import traceback
@@ -576,16 +578,38 @@ class DeepSeekV4Model(GptModelBase):
                 else:
                     warmup_v41_prefill_jit(self, device=warmup_device)
             return True
+        self._prepare_startup(init_resource)
+        if bool(getattr(self._v4_args, "commit_only", False)):
+            return self._initialize_commit_only(init_resource, self._startup_device_str)
+        self._materialize_startup_weights()
+        self._initialize_startup_runtime()
+        return True
+
+    def _prepare_startup(self, init_resource: PyModelInitResources) -> None:
+        if self._startup_lifecycle is not None and not hasattr(
+            init_resource, "max_batch_tokens_size"
+        ):
+            raise RuntimeError(
+                "V4.1 phase startup requires native max_batch_tokens_size context; rebuild the engine"
+            )
+        self._max_prefill_batch_tokens = int(
+            getattr(
+                init_resource,
+                "max_batch_tokens_size",
+                getattr(self, "_max_prefill_batch_tokens", 0),
+            )
+        )
         device = (
             next(iter(self.weight.global_weights.values())).device
             if self.weight.global_weights
             else "cuda:0"
         )
-        device_str = str(device)
+        self._startup_device_str = str(device)
         self._is_speculative = bool(init_resource.is_speculative)
         self._is_decode_role = bool(init_resource.is_decode_role)
         self._max_context_batch_size = init_resource.max_context_batch_size
         self._v4_args.is_decode_role = self._is_decode_role
+        chunking = chunked_moe_enabled()
         moe_budget = int(self._v4_args.max_tokens_per_rank)
         if (
             self._v4_args.v41_config is not None
@@ -597,6 +621,26 @@ class DeepSeekV4Model(GptModelBase):
                 self._prefill_cp_size,
                 self._max_generate_batch_size,
             )
+        if not chunking and not self._is_decode_role:
+            # The scheduler admits a first/singleton prompt even when it
+            # exceeds max_batch_tokens_size. Without FFN chunking its complete
+            # rank-local rows must fit the arena, just as before the native
+            # startup bridge began publishing that prefill-only budget.
+            moe_budget = max(
+                moe_budget,
+                int(self._v4_args.max_tokens_per_rank),
+                cp_padded_tokens_per_rank_bound(
+                    int(self._v4_args.max_seq_len), self._prefill_cp_size
+                ),
+            )
+            if self._is_speculative:
+                # PDFUSION proposal/verification batches are not constrained
+                # by the scheduler's prefill-token budget either.
+                moe_budget = max(
+                    moe_budget,
+                    int(self._max_generate_batch_size)
+                    * max(int(self._gen_num_per_cycle) + 1, 1),
+                )
         runtime_resolved_max_tokens_per_rank = resolve_moe_max_tokens_per_rank(
             max_seq_len=int(self._v4_args.max_seq_len),
             current_max_tokens_per_rank=moe_budget,
@@ -605,7 +649,7 @@ class DeepSeekV4Model(GptModelBase):
             is_decode_role=self._is_decode_role,
             is_speculative=self._is_speculative,
             gen_num_per_cycle=self._gen_num_per_cycle,
-            chunking_enabled=chunked_moe_enabled(),
+            chunking_enabled=chunking,
             chunk_tokens=moe_chunk_tokens_from_env(),
         )
         if runtime_resolved_max_tokens_per_rank != self._v4_args.max_tokens_per_rank:
@@ -631,8 +675,9 @@ class DeepSeekV4Model(GptModelBase):
                 self._gen_num_per_cycle,
             )
             self._v4_args.max_tokens_per_rank = runtime_resolved_max_tokens_per_rank
-        if bool(getattr(self._v4_args, "commit_only", False)):
-            return self._initialize_commit_only(init_resource, device_str)
+
+    def _materialize_startup_weights(self) -> None:
+        device_str = self._startup_device_str
         logging.info(
             "[DeepSeekV4Model] building V4Transformer via factory (layers=%d, globals=%d) ...",
             len(self.weight.weights),
@@ -657,6 +702,29 @@ class DeepSeekV4Model(GptModelBase):
             layer.attn.init_rope_cache(device=device_str)
         self._load_scoped_extra_weights(self.weight)
         del self.weight
+        if self._startup_lifecycle is not None:
+            from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.mega_moe import (
+                MegaMoeExecutor,
+            )
+
+            self._startup_executors = [
+                module
+                for module in self.v4.modules()
+                if isinstance(module, MegaMoeExecutor)
+            ]
+            expected = sum(
+                getattr(layer, "ffn", None) is not None for layer in self.v4.layers
+            )
+            if len(self._startup_executors) != expected:
+                raise ValueError(
+                    "V4.1 phase startup requires a staged MegaMoE executor in every FFN layer"
+                )
+
+    def _initialize_startup_runtime(self) -> None:
+        device_str = self._startup_device_str
+        if self._startup_lifecycle is not None:
+            for executor in self._startup_executors:
+                executor.initialize_runtime()
         if torch.cuda.is_available() and device_str.startswith("cuda"):
             gpu_mem_gb = torch.cuda.memory_allocated(torch.device(device_str)) / 1024**3
             logging.info("[DeepSeekV4Model] GPU mem after load: %.1f GB", gpu_mem_gb)
@@ -960,15 +1028,7 @@ class DeepSeekV4Model(GptModelBase):
             and model_warm_up
             and (self._v4_args.v41_config is not None)
         ):
-            from rtp_llm.models_py.modules.dsv41.dsv41_kernel_jit_warmup import (
-                warmup_v41_decode_jit,
-                warmup_v41_prefill_jit,
-            )
-
-            if self._is_decode_role:
-                warmup_v41_decode_jit(self, device=torch.device(device_str))
-            else:
-                warmup_v41_prefill_jit(self, device=torch.device(device_str))
+            self._warmup_startup_runtime()
         self._bind_runtime_buffers(torch.device(device_str))
         logging.info(
             "[DeepSeekV4Model] bound runtime buffers: prefill_ws_q_tokens=%d (per-forward) mtp_hidden_enabled=%s",
@@ -977,6 +1037,36 @@ class DeepSeekV4Model(GptModelBase):
         )
         self._materialized = True
         return True
+
+    def _warmup_startup_runtime(self) -> None:
+        from rtp_llm.models_py.modules.dsv41.dsv41_kernel_jit_warmup import (
+            warmup_v41_decode_jit,
+            warmup_v41_prefill_jit,
+        )
+
+        device = torch.device(self._startup_device_str)
+        if self._is_decode_role:
+            warmup_v41_decode_jit(self, device=device)
+        else:
+            warmup_v41_prefill_jit(self, device=device)
+
+    def startup_tensors(self):
+        from rtp_llm.models_py.model_desc.dsv41_startup import iter_v41_extra_tensors
+
+        yield from super().startup_tensors()
+        yield from iter_v41_extra_tensors(self)
+
+    def _bind_init_resources(self, init_resource: PyModelInitResources) -> bool:
+        result = super()._bind_init_resources(init_resource)
+        if (
+            self._startup_lifecycle is not None
+            and self._materialized
+            and self.kv_cache is not None
+        ):
+            # The first pre-KV prewarm cannot cover actual KV pool schemas.
+            # This executes inside the coordinator's audited rebind boundary.
+            self._warmup_startup_runtime()
+        return result
 
     def _should_capture_cuda_graph(self, attn: Any, is_target_verify: bool) -> bool:
         """Default: capture decode + verify, skip plain prefill.  MTP
@@ -1224,6 +1314,11 @@ class DeepSeekV4Model(GptModelBase):
             )
 
     def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:
+        return self.startup_forward(self._forward_with_outputs, inputs, fmha_impl)
+
+    def _forward_with_outputs(
+        self, inputs: PyModelInputs, fmha_impl: Any = None
+    ) -> PyModelOutputs:
         result = self._forward_impl(inputs, fmha_impl)
         if (
             self._captures_aux_hidden

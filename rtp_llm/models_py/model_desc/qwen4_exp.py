@@ -85,6 +85,7 @@ from rtp_llm.ops.compute_ops import (
 )
 from rtp_llm.utils.fp8_constants import FP8_STORAGE_SCALE_SUFFIX
 from rtp_llm.utils.model_weight import W
+from rtp_llm.utils.phase_allocator import phase_allocator_enabled
 
 
 class Qwen4ExpAttention(Qwen3NextAttention):
@@ -552,7 +553,8 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
             from rtp_llm.models_py.modules.qwen4_exp.moe.topk import Qwen4ExpMoeTopk
 
             self.mlp.select_topk = Qwen4ExpMoeTopk(self.mlp.select_topk)
-            self.mlp.prepare_shared_expert_overlap()
+            if not phase_allocator_enabled():
+                self.mlp.prepare_shared_expert_overlap()
         from rtp_llm.models_py.modules.qwen4_exp.tp_reduce import (
             install_target_graph_all_reduce,
         )
@@ -803,7 +805,7 @@ class Qwen4ExpModel(Qwen35Model):
                     W.embedding + FP8_STORAGE_SCALE_SUFFIX
                 ),
             )
-        if fp8_embedding:
+        if fp8_embedding and not phase_allocator_enabled():
             self.embed_tokens.prepare_byte_gather(
                 role=getattr(parallelism_config, "role_type", "PDFUSION")
             )
@@ -813,21 +815,90 @@ class Qwen4ExpModel(Qwen35Model):
         self._capture_mtp_target_hidden = bool(getattr(self.config, "is_mtp", False))
         if getattr(self.config, "enable_qwen4_ple", False):
             self._build_ple_layers()
+        self._cpu_target_status = None
+        self._target_reduce = None
+        if not phase_allocator_enabled():
+            self._initialize_target_communication()
+
+    def _initialize_target_communication(self):
         from rtp_llm.models_py.modules.qwen4_exp.cpu_target_status import (
             prepare_cpu_target_status,
         )
-
-        self._cpu_target_status = prepare_cpu_target_status(config, parallelism_config)
         from rtp_llm.models_py.modules.qwen4_exp.tp_reduce import (
             install_target_graph_all_reduce,
             prepare_target_reduce,
         )
 
-        self._target_reduce = prepare_target_reduce(config, parallelism_config)
+        self._cpu_target_status = prepare_cpu_target_status(
+            self.config, self.parallelism_config
+        )
+        self._target_reduce = prepare_target_reduce(
+            self.config, self.parallelism_config
+        )
         dispatch = self._target_reduce
         if dispatch is not None:
             for layer in self.layers:
                 install_target_graph_all_reduce(layer.self_attn, layer.mlp, dispatch)
+
+    def _prepare_startup(self, init_resource):
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.cutlass_nvfp4_executor import (
+            CutlassNvfp4Executor,
+        )
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.pure_tp_router import (
+            PureTpRouterNvfp4Cutlass,
+        )
+
+        for index, layer in enumerate(self.layers):
+            moe = getattr(layer.mlp, "fused_moe", None)
+            if not (
+                moe is not None
+                and type(moe.router) is PureTpRouterNvfp4Cutlass
+                and type(moe.fused_experts) is CutlassNvfp4Executor
+            ):
+                raise ValueError(
+                    f"Qwen3.8 phase startup requires nvfp4_cutlass at layer {index}"
+                )
+
+    def _materialize_startup_weights(self):
+        from rtp_llm.models_py.modules.base.common.fp8_embedding import (
+            Fp8VocabEmbedding,
+        )
+
+        if isinstance(self.embed_tokens, Fp8VocabEmbedding):
+            self.embed_tokens.prepare_byte_gather(
+                role=self.parallelism_config.role_type
+            )
+
+    def _initialize_startup_runtime(self):
+        for layer in self.layers:
+            layer.mlp.prepare_shared_expert_overlap()
+        for ple in self.ple_layers.values():
+            ple.ple_embedding.initialize_prefetch()
+        self._initialize_target_communication()
+
+    def startup_tensors(self):
+        from rtp_llm.utils.model_startup import iter_tensor_values
+
+        yield from super().startup_tensors()
+        owners = [("weights", self.weight)]
+        if hasattr(self.weight, "_fp8_storage_owner"):
+            owners.append(("checkpoint", self.weight._fp8_storage_owner))
+        for name, owner in owners:
+            yield from iter_tensor_values(f"{name}.global", owner.global_weights)
+            yield from iter_tensor_values(f"{name}.layers", owner.weights)
+        for index, layer in enumerate(self.layers):
+            executor = layer.mlp.fused_moe.fused_experts
+            for field in ("w1", "w2", "quant_scales"):
+                yield from iter_tensor_values(
+                    f"experts.{index}.{field}", getattr(executor, field)
+                )
+        for index, ple in self.ple_layers.items():
+            prefetcher = ple.ple_embedding._prefetcher
+            if prefetcher is not None:
+                for slot, tensor in prefetcher.slot_tensors():
+                    yield f"ple.{index}.prefetch.{slot}", tensor
+        if self._target_reduce is not None:
+            yield "target_reduce.rank_data", self._target_reduce.workspace.rank_data
 
     def _ple_coordinator(self) -> PLETransactionCoordinator:
         coordinator = self.__dict__.get("_ple_transaction_coordinator")
@@ -915,8 +986,18 @@ class Qwen4ExpModel(Qwen35Model):
             target_reduce.close()
         self._closed = True
 
-    def initialize(self, init_resource) -> bool:
-        initialized = super().initialize(init_resource)
+    def _bind_init_resources(self, init_resource) -> bool:
+        if (
+            self._startup_lifecycle is not None
+            and self.kv_cache is not init_resource.kv_cache
+        ):
+            # PLE execution and pending transactions can both retain warmup KV.
+            coordinator = self.__dict__.get("_ple_transaction_coordinator")
+            if coordinator is not None:
+                coordinator.close()
+            self._ple_execution_runtime = None
+            self._mtp_target_hidden_states = None
+        initialized = super()._bind_init_resources(init_resource)
         # The target and the draft both export their wide post-block residual:
         # target -> first draft step, draft -> subsequent draft steps.  Draft
         # configs carry is_mtp even if their wrapper does not inherit the
@@ -1054,6 +1135,7 @@ class Qwen4ExpModel(Qwen35Model):
                 distributed_reduce=tp_size > 1,
                 weight_scale=layer_weights.get(W.qwen4_ple_ngram_scale),
                 prefetch_budget_mb=getattr(self.config, "qwen4_ple_prefetch_mb", 256),
+                defer_prefetch=phase_allocator_enabled(),
             )
             # Retain the same pinned owners in the weight/export inventory;
             # release pageable copies after this initialization scope finishes.
@@ -1312,6 +1394,11 @@ class Qwen4ExpModel(Qwen35Model):
         return ple_input_ids(inputs, ple_eos_token_id(getattr(self, "config", None)))
 
     def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:
+        return self.startup_forward(self._forward_impl, inputs, fmha_impl)
+
+    def _forward_impl(
+        self, inputs: PyModelInputs, fmha_impl: Any = None
+    ) -> PyModelOutputs:
         if self.__dict__.get("_closed", False):
             raise RuntimeError("Qwen4 model is closed")
         target_reduce = self.__dict__.get("_target_reduce")

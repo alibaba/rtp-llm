@@ -9,6 +9,7 @@ from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence
 import safetensors
 import torch
 import torch.nn.functional as F
+
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.quant_config import Fp8PerChannelCompressedQuantConfig
 from rtp_llm.lora.lora_weights import LoRAWeights
@@ -60,7 +61,9 @@ class ModelLoader:
         # Some callers construct partial configs (and unit-test loaders bypass
         # __init__ entirely); a missing quant_config simply disables the
         # load-time W8A8 path.
-        self._load_time_w8a8 = is_load_time_w8a8(getattr(model_config, "quant_config", None))
+        self._load_time_w8a8 = is_load_time_w8a8(
+            getattr(model_config, "quant_config", None)
+        )
         if self._load_time_w8a8:
             if load_method not in (LoadMethod.AUTO, LoadMethod.SCRATCH):
                 raise ValueError(
@@ -375,6 +378,24 @@ class ModelLoader:
                 load_method = LoadMethod.FASTSAFETENSORS
             else:
                 load_method = LoadMethod.SCRATCH
+
+            if torch.distributed.is_initialized():
+                # The fast loader broadcasts over WORLD. Memory availability
+                # can differ after target loading, so a local AUTO decision
+                # could leave some ranks in scratch while peers broadcast.
+                dist = torch.distributed
+                vote_device = device if dist.get_backend() == "nccl" else "cpu"
+                eligible = torch.tensor(
+                    int(load_method == LoadMethod.FASTSAFETENSORS),
+                    dtype=torch.int32,
+                    device=vote_device,
+                )
+                dist.all_reduce(eligible, op=dist.ReduceOp.MIN)
+                load_method = (
+                    LoadMethod.FASTSAFETENSORS
+                    if eligible.item()
+                    else LoadMethod.SCRATCH
+                )
 
         logging.info(
             f"load method: {load_method}, finally choose load method: {load_method}"

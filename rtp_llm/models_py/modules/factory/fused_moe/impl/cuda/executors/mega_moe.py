@@ -51,6 +51,7 @@ from rtp_llm.models_py.modules.factory.fused_moe.utils.mega_moe.warmup_sync impo
 )
 from rtp_llm.resident_weights import resident_init_tensors
 from rtp_llm.utils.model_weight import W
+from rtp_llm.utils.phase_allocator import get_phase_allocator, phase_allocator_enabled
 
 from .fp8_fp4_base import Fp8Fp4ExecutorBase, normalize_moe_w13_gate_up
 
@@ -177,6 +178,7 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
         self._shared_mid_fp8 = self._shared_mid_sf = None
         self._mega_buf = self._mega_y = self._mega_group = None
         self._input_packer = None
+        self._mega_runtime_ready = False
         self._num_shared_experts = 0
         super().__init__(config, quant_config, weights)
 
@@ -253,21 +255,17 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
             checker.check(_mega_moe_available())
 
     def setup_weights(self, layer_weights: Dict) -> None:
+        """Prepare resident weights, optionally deferring runtime resources."""
         if self._prepared_policy is not None:
             from .mega_moe_runtime import setup_prepared_mega_moe
 
             setup_prepared_mega_moe(self, layer_weights)
             return
 
-        """Keep the MegaMoE-resident weights and register the symm-mem buffer."""
         import deep_gemm
-        import torch.distributed as dist
 
-        cfg = self.cfg
-        D = cfg.dim
-        inter = _mega_intermediate_size(cfg)
-        device = self._transform_routed_weights(layer_weights, deep_gemm, inter)
-
+        inter = _mega_intermediate_size(self.cfg)
+        self._transform_routed_weights(layer_weights, deep_gemm, inter)
         self._setup_buffer_and_warmup()
 
     def setup_weights_from_fp4(self, w1_w, w1_s, w2_w, w2_s, w1_layout="gate_up"):
@@ -324,8 +322,11 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
             raise RuntimeError("MegaMoE shared expert weights are not set up")
 
     def maybe_warmup_fused_shared_jit_once(self):
+        if phase_allocator_enabled():
+            return
         self._check_shared_expert_ready()
         self._maybe_warmup_jit_once()
+        self._mega_runtime_ready = True
 
     def _buffer_kwargs(self):
         cfg = self.cfg
@@ -363,16 +364,52 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
 
     def _setup_buffer_and_warmup(self) -> None:
         """Allocate one aligned collective arena and warm the selected recipe."""
+        if phase_allocator_enabled():
+            return
         if self._defer_buffer_until_shared_weights and self._num_shared_experts == 0:
             return
+        self._initialize_runtime_buffers()
+        if not self._defer_jit_until_shared_weights:
+            self._maybe_warmup_jit_once()
+            self._mega_runtime_ready = True
+
+    def initialize_runtime(self) -> None:
+        """Create staging buffers and prewarm once, after weight conversion."""
+        if self._mega_runtime_ready:
+            return
+        allocator = get_phase_allocator(self._mega_l1_w.device)
+        if allocator is not None:
+            if allocator.state != "runtime":
+                raise RuntimeError(
+                    "MegaMoE runtime setup requires weight loading to finish"
+                )
+            allocator.check_runtime()
+        self._initialize_runtime_buffers()
+        if self._defer_jit_until_shared_weights:
+            self._check_shared_expert_ready()
+        self._maybe_warmup_jit_once()
+        self._mega_runtime_ready = True
+
+    def initialize_phase_runtime(self) -> None:
+        self.initialize_runtime()
+
+    def extra_startup_tensors(self):
+        """Expose the DeepGEMM arena and its views to the startup audit."""
+        from rtp_llm.utils.model_startup import iter_tensor_values
+
+        if self._mega_buf is not None:
+            for field in ("buffer", "x", "x_sf", "topk_idx", "topk_weights"):
+                yield from iter_tensor_values(
+                    f"_mega_buf.{field}", getattr(self._mega_buf, field, None)
+                )
+
+    def _initialize_runtime_buffers(self) -> None:
         import torch.distributed as dist
 
         self._mega_group = _get_validated_world_ep_group(self.cfg, dist)
         self._mega_buf = self._allocate_mega_buffer()
         self._mega_y = self._allocate_mega_output()
         self._input_packer = self._new_input_packer()
-        if not self._defer_jit_until_shared_weights:
-            self._maybe_warmup_jit_once()
 
     def setup_weights_from_fp8(self, *args, **kwargs) -> None:
         from rtp_llm.models_py.modules.factory.fused_moe.utils.mega_moe.weights import (

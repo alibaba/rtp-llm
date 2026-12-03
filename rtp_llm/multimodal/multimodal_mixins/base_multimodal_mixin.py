@@ -81,6 +81,10 @@ class BaseMultiModalDeployWeightInfo(ModelDeployWeightInfo):
 class BaseMultiModalMixin:
     mm_part: MultiModalEmbeddingInterface
 
+    def startup_weight_module(self) -> torch.nn.Module:
+        """Return the loaded module whose resident storage the engine should audit."""
+        return self.mm_part
+
     def __init__(
         self,
         compute_dtype: torch.dtype,

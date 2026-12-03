@@ -194,6 +194,7 @@ class PLERuntimeFixture:
 
         self.model = qwen4_exp.Qwen4ExpModel.__new__(qwen4_exp.Qwen4ExpModel)
         nn.Module.__init__(self.model)
+        self.model._startup_lifecycle = None
         self.model.ple_layers = nn.ModuleDict({"1": self.ple})
         self.model._ple_target_transaction = None
         self.model._ple_graph_target_transactions = {}

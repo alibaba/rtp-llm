@@ -1,3 +1,4 @@
+import os
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -9,6 +10,35 @@ from rtp_llm.models_py.distributed import pynccl_cp
 
 
 class PyncclCPUnitTest(unittest.TestCase):
+    def test_phase_mode_defers_optional_cp_resources_until_runtime(self):
+        calls = []
+        with patch.dict(os.environ, {"DSV4_PHASE_ALLOCATOR": "1"}), patch.object(
+            pynccl_cp, "warmup", side_effect=lambda *args: calls.append(args)
+        ):
+            pynccl_cp.init("group", "cuda:0")
+            self.assertEqual(calls, [])
+            pynccl_cp.init("group", "cuda:0", for_runtime=True)
+        self.assertEqual(calls, [("group", "cuda:0")])
+
+    def test_phase_disabled_cp_initialization_remains_eager(self):
+        calls = []
+        with patch.dict(os.environ, {"DSV4_PHASE_ALLOCATOR": "0"}), patch.object(
+            pynccl_cp, "warmup", side_effect=lambda *args: calls.append(args)
+        ):
+            pynccl_cp.init("group", "cuda:0")
+        self.assertEqual(calls, [("group", "cuda:0")])
+
+    def test_startup_inventory_exposes_only_matching_device_bases(self):
+        group = object()
+        bases = {
+            (group, 0, "indexer_k", torch.float32): torch.ones(8),
+            (group, 1, "indexer_k", torch.float32): torch.ones(16),
+        }
+        with patch.object(pynccl_cp, "_SYMM_BASES", bases):
+            exported = dict(pynccl_cp.startup_tensors(torch.device("cuda:0")))
+        self.assertEqual(len(exported), 1)
+        self.assertEqual(next(iter(exported.values())).numel(), 8)
+
     def test_all_gather_into_tensor_uses_torch_fallback_when_disabled(self):
         output = object()
         input_tensor = object()

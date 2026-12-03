@@ -861,6 +861,23 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
     def forward_propose(
         self, inputs: PyModelInputs, fmha_impl: Any = None
     ) -> PyModelOutputs:
+        return self.startup_forward(self._forward_propose_impl, inputs, fmha_impl)
+
+    def startup_forward_audit_keys(self):
+        if getattr(self, "_commit_only_prefill", False):
+            return ("commit_prefill",)
+        return ("commit_prefill", "commit_decode", "propose")
+
+    def startup_forward_audit_key(self, callback, kind):
+        if callback == self._forward_propose_impl:
+            return "propose"
+        if callback == self._forward_commit_impl:
+            return "commit_" + kind
+        raise RuntimeError("Unknown DSpARK startup forward entry")
+
+    def _forward_propose_impl(
+        self, inputs: PyModelInputs, fmha_impl: Any = None
+    ) -> PyModelOutputs:
         device = self._forward_device()
         # PyWrappedModel warmup intentionally has no KVCache.  Produce stable
         # shapes without invoking any paged-cache or FlashMLA kernels.
@@ -878,6 +895,11 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
 
     @torch.inference_mode()
     def forward_commit(
+        self, inputs: PyModelInputs, fmha_impl: Any = None
+    ) -> PyModelOutputs:
+        return self.startup_forward(self._forward_commit_impl, inputs, fmha_impl)
+
+    def _forward_commit_impl(
         self, inputs: PyModelInputs, fmha_impl: Any = None
     ) -> PyModelOutputs:
         device = self._forward_device()

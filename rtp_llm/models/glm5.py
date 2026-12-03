@@ -3,6 +3,7 @@ import json
 import os
 from typing import List
 
+from rtp_llm.config.mega_moe import MEGA_MOE_STRATEGIES
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_factory_register import register_model
 from rtp_llm.model_loader.model_weight_info import ModelWeightInfo
@@ -28,6 +29,17 @@ class Glm5Weight(DeepSeekV2Weight):
 
 
 class Glm5(DeepSeekV2):
+    def _validate_phase_allocator(self):
+        if type(self) not in (Glm5, Glm5Mtp) or self.model_config.model_type not in (
+            "glm_5",
+            "glm_5_mtp",
+        ):
+            raise ValueError(
+                f"Phase allocation is not supported by {type(self).__name__}"
+            )
+        if self.moe_config.moe_strategy not in MEGA_MOE_STRATEGIES:
+            raise ValueError("GLM5 phase startup requires an explicit MegaMoE strategy")
+
     @classmethod
     def _create_config(cls, ckpt_path: str):
         config = super()._create_config(ckpt_path)

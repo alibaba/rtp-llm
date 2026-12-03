@@ -11,6 +11,7 @@ import torch
 
 from rtp_llm.ops import KvCacheDataType
 from rtp_llm.utils.model_weight import W
+from rtp_llm.utils.phase_allocator import phase_allocator_enabled
 
 _SUPPORTED_MODEL_TYPES = frozenset(("glm_5", "glm_5_mtp"))
 logger = logging.getLogger(__name__)
@@ -120,6 +121,7 @@ class Glm5Cmp:
         self._router_weight = None
         self._events: _StreamEvents | None = None
         self._packed_head_gate_weight: torch.Tensor | None = None
+        self._startup_weights_prepared = False
         self._draft_prefill_clone = False
         self.disable_attention_post_moe_pre = not getattr(
             self.self_attn, "fuse_kernels_enabled", True
@@ -127,15 +129,14 @@ class Glm5Cmp:
         self._disabled_reason = self._static_disabled_reason()
         self._moe_prepack_disabled_reason = None
         self._moe_prepack_abi_validated = False
-        # Enabling CMP must not import RTP-kernel. These fields
-        # are initialized only
-        # after the current model call has passed the CMP capability checks.
         self.ops = None
         self._qkv_projection = None
         self._q_b_proj = None
         self._output_projection = None
         self._indexer_k_projection = None
         self._indexer_q_projection = None
+        if phase_allocator_enabled():
+            self.prepare_startup_weights()
 
     @property
     def has_indexer(self) -> bool:
@@ -247,6 +248,55 @@ class Glm5Cmp:
         self._indexer_k_projection = indexer_k_projection
         self._indexer_q_projection = indexer_q_projection
         self.ops = ops
+
+    def prepare_startup_weights(self) -> None:
+        """Prepare immutable CMP layouts inside the model's loading scope.
+
+        The phase-disabled path keeps its existing call-dependent lazy imports.
+        In phase mode static capability checks still guard the optional provider.
+        """
+        if self._startup_weights_prepared or self._disabled_reason is not None:
+            return
+        try:
+            ops = self.ops if self.ops is not None else _load_ops()
+        except ImportError as exc:
+            self._disabled_reason = f"GLM5 CMP operators unavailable: {exc}"
+            logger.warning("%s; using standard GLM5 execution", self._disabled_reason)
+            return
+        self._initialize_for_cmp(ops)
+        if self.has_indexer:
+            self._prepare_head_gate_weight(ops)
+        self._startup_weights_prepared = True
+
+    def _prepare_head_gate_weight(self, ops: Any) -> None:
+        if self._packed_head_gate_weight is None:
+            if _is_capturing():
+                raise RuntimeError("warm up head-gate weight packing before capture")
+            self._packed_head_gate_weight = ops.pack_head_gate_weight(
+                self.self_attn.indexer.weights_proj.weight.float().contiguous()
+            )
+
+    def initialize_startup_runtime(self) -> None:
+        """Create stream/event resources after the shared loading pool retires."""
+        if not self._startup_weights_prepared or self._events is not None:
+            return
+        device = self.self_attn.fused_qkv_a_proj.weight.device
+        self._side_streams(device)
+        self._events = self._new_events(device)
+
+    def startup_tensors(self):
+        from rtp_llm.utils.model_startup import iter_tensor_values
+
+        for name in (
+            "_router_weight",
+            "_packed_head_gate_weight",
+            "_qkv_projection",
+            "_q_b_proj",
+            "_output_projection",
+            "_indexer_k_projection",
+            "_indexer_q_projection",
+        ):
+            yield from iter_tensor_values(name, getattr(self, name))
 
     @staticmethod
     def _moe_prepack_views_disabled_reason(views: Any, rows: int) -> str | None:
@@ -533,14 +583,7 @@ class Glm5Cmp:
             hidden_states.device
         )
         indexer = attention.indexer
-        if self._packed_head_gate_weight is None:
-            if _is_capturing():
-                raise RuntimeError("warm up head-gate weight packing before capture")
-            # Pack the FP32 Head-Gate projection weight once for the CUDA
-            # kernel layout; this performs no per-token computation.
-            self._packed_head_gate_weight = ops.pack_head_gate_weight(
-                indexer.weights_proj.weight.float().contiguous()
-            )
+        self._prepare_head_gate_weight(ops)
         if indexer_fmha_impl is None or indexer_kv_cache is None:
             raise RuntimeError(
                 "CMP Indexer requires its independent attention/cache route"

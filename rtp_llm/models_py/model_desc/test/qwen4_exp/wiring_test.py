@@ -1,3 +1,4 @@
+import os
 from types import SimpleNamespace
 from unittest import TestCase, main
 from unittest.mock import patch
@@ -200,9 +201,8 @@ class Qwen4ExpModelConstructionTest(TestCase):
         def get_global_weight(self, name):
             return self._globals[name]
 
-    def test_model_init_reuses_the_base_mtp_capture_attributes(self):
+    def build_model(self):
         hidden, vocab = _HIDDEN, 16
-        hc_hidden = _HC * hidden
         config = ModelConfig()
         config.num_layers = 0
         config.hidden_size = hidden
@@ -218,13 +218,29 @@ class Qwen4ExpModelConstructionTest(TestCase):
             mix_up,
         )
 
-        model = qwen4_exp.Qwen4ExpModel(
+        return qwen4_exp.Qwen4ExpModel(
             config, ParallelismConfig(), weights, MoeConfig(), 0
         )
 
+    def test_model_init_reuses_the_base_mtp_capture_attributes(self):
+        model = self.build_model()
         self.assertIsNone(model._mtp_target_hidden_states)
         self.assertFalse(model._capture_mtp_target_hidden)
-        self.assertEqual(model.hyper_connection_mixer.hc_hidden_size, hc_hidden)
+        self.assertEqual(model.hyper_connection_mixer.hc_hidden_size, _HC * _HIDDEN)
+
+    def test_communication_creation_moves_out_of_the_weight_constructor(self):
+        with patch.object(
+            qwen4_exp.Qwen4ExpModel, "_initialize_target_communication"
+        ) as comm:
+            with patch.dict(os.environ, {"DSV4_PHASE_ALLOCATOR": "0"}):
+                self.build_model()
+                comm.assert_called_once()
+                comm.reset_mock()
+            with patch.dict(os.environ, {"DSV4_PHASE_ALLOCATOR": "1"}):
+                model = self.build_model()
+                comm.assert_not_called()
+                model._initialize_startup_runtime()
+                comm.assert_called_once()
 
 
 class Qwen4ExpAttentionTagRoutingTest(TestCase):
