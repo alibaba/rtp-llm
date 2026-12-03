@@ -72,10 +72,13 @@ bool SingleTypeCacheManager::ensureFreeBlocks(int required_blocks) {
             continue;
         }
 
-        RTP_LLM_LOG_WARNING("ensure free blocks failed, no BlockTree eviction callback for tag=%s, free=%zu, need=%d",
-                            tag().c_str(),
-                            free_blocks,
-                            required_blocks);
+        if (prefixReuseEnabled()) {
+            RTP_LLM_LOG_WARNING(
+                "ensure free blocks failed, no BlockTree eviction callback for tag=%s, free=%zu, need=%d",
+                tag().c_str(),
+                free_blocks,
+                required_blocks);
+        }
         return false;
     }
 

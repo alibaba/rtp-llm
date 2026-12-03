@@ -1186,7 +1186,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, TieredJoinedLoadMapsTargetsAcrossF
     for (const GroupSetPtr& group_set : cache->groupSets()) {
         ASSERT_NE(group_set->hostPool(), nullptr);
         for (size_t path_index = 0; path_index < cached_keys.size(); ++path_index) {
-            const BlockIdxType source_block = group_set->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+            const BlockIdxType source_block =
+                block_tree_cache_test::allocateBlockForTest(*group_set, Tier::HOST, BlockTreeRefType::CACHE);
             ASSERT_FALSE(isNullBlockIdx(source_block));
             ASSERT_NO_FATAL_FAILURE(initializeHostBlock(*cache, *group_set, source_block));
             slots[path_index][group_set->groupSetId()].host_block = source_block;
@@ -1344,7 +1345,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, DeviceLoadSourceMatchRefBecomesReq
                 ASSERT_NE(group_set->hostPool(), nullptr);
                 for (size_t path_index = 0; path_index < cached_keys.size(); ++path_index) {
                     const BlockIdxType source_block =
-                        group_set->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+                        block_tree_cache_test::allocateBlockForTest(*group_set, Tier::HOST, BlockTreeRefType::CACHE);
                     ASSERT_FALSE(isNullBlockIdx(source_block));
                     ASSERT_NO_FATAL_FAILURE(initializeHostBlock(*cache, *group_set, source_block));
                     slots[path_index][group_set_id].host_block = source_block;
@@ -2191,9 +2192,9 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, LinearHistoryPrefixHitDoesNotRemat
     EXPECT_EQ(std::count_if(ids.begin(), ids.end(), [](auto id) { return !isNullBlockIdx(id); }), 2);
     // An evicted historical checkpoint must stay absent; this request never
     // recomputed it and cannot republish an allocated-but-uninitialized state.
-    EXPECT_EQ(allocator->blockTreeCacheOwner()->evictForGroup("linear", 5), 5);
-    allocator->reclaimLinearHistory(incoming, 28, true);
     const auto linear_set = groupSetIdForTag(*allocator->blockTreeCacheOwner(), "linear");
+    EXPECT_EQ(allocator->blockTreeCacheOwner()->evictForGroupSet({linear_set, 0}, 5), 5);
+    allocator->reclaimLinearHistory(incoming, 28, true);
     const auto path       = allocator->blockTreeCacheOwner()->tree()->findNode({100, 101, 102, 103, 104});
     ASSERT_EQ(path.size(), 5u);
     EXPECT_FALSE(path.back()->group_set_resources[linear_set].hasTier(Tier::DEVICE));
@@ -2694,7 +2695,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, PdDecodeLinearTailOnlySkipsLinearL
     for (const GroupSetPtr& group_set : cache->groupSets()) {
         ASSERT_NE(group_set->hostPool(), nullptr);
         for (size_t path_index = 0; path_index < cached_keys.size(); ++path_index) {
-            const BlockIdxType source_block = group_set->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+            const BlockIdxType source_block =
+                block_tree_cache_test::allocateBlockForTest(*group_set, Tier::HOST, BlockTreeRefType::CACHE);
             ASSERT_FALSE(isNullBlockIdx(source_block));
             slots[path_index][group_set->groupSetId()].host_block = source_block;
         }
@@ -3766,7 +3768,7 @@ TEST_F(WritebackMultiGroupAllocatorTest, SparseLocalLoadTargetsOutsideTransferTa
     for (const auto& group : cache->groupSets()) {
         const size_t first = std::max<size_t>(4, 8 - group->computeReuseBlockCount(8));
         for (size_t i = first; i < 8; ++i) {
-            const auto block = group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+            const auto block = block_tree_cache_test::allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::CACHE);
             ASSERT_FALSE(isNullBlockIdx(block));
             slots[i][group->groupSetId()].host_block = block;
         }

@@ -12,6 +12,7 @@
 #include <torch/torch.h>
 #include <dirent.h>
 #include <unistd.h>
+#include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/cache/AsyncContext.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
@@ -146,7 +147,7 @@ KVCacheConfig makeSingleTypeTieredConfig(Tier source_tier, const std::string& di
 
 BlockIdxType seedSingleTypeLowerTier(BlockTreeCache& cache, Tier source_tier, CacheKeyType key) {
     const auto& group        = cache.groupSets().front();
-    const auto  source_block = group->allocateSingleBlock(source_tier, BlockTreeRefType::CACHE);
+    const auto source_block = block_tree_cache_test::allocateBlockForTest(*group, source_tier, BlockTreeRefType::CACHE);
     EXPECT_NE(source_block, NULL_BLOCK_IDX);
     if (isNullBlockIdx(source_block)) {
         return source_block;
@@ -475,14 +476,14 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, ExternalInsertRejectsInvalidTailWi
     EXPECT_TRUE(allocator_->commitWriteBackDecodeCache(*owner, 1, currentTimeMs() - 1).hasError());
     EXPECT_EQ(allocator_->blockTreeCacheOwner()->tree()->findNode({11, 22, 33}).size(), 1u);
     const auto prefix = owner->blocks("default")[0];
-    EXPECT_EQ(allocator_->blockTreeCacheOwner()->evictForGroup("default", 1), 0);
+    EXPECT_EQ(allocator_->blockTreeCacheOwner()->evictForGroupSet({0, 0}, 1), 0);
     EXPECT_TRUE(allocator_->groupBlockPools().front()->isAllocated(prefix));
     ASSERT_EQ(allocator_->blockTreeCacheOwner()->tree()->findNode({11}).size(), 1u);
     // The current evictor skips request-held blocks. Drop only the prefix reference
     // to exercise publication against a lost prefix with the suffix still pinned.
     owner->mutableBlockIds("default").remove({0});
     allocator_->cacheGroups().front()->unreference({prefix});
-    ASSERT_EQ(allocator_->blockTreeCacheOwner()->evictForGroup("default", 1), 1);
+    ASSERT_EQ(allocator_->blockTreeCacheOwner()->evictForGroupSet({0, 0}, 1), 1);
     const auto lost = allocator_->commitWriteBackDecodeCache(*owner, 1, currentTimeMs() + 5000);
     EXPECT_TRUE(lost.hasError());
     EXPECT_EQ(lost.ToString(), "prefix_evicted_or_demoted");
@@ -567,7 +568,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, ExternalAllocationLoadsLowerTierSu
         }
         std::vector<std::vector<GroupSetResource>> slots(3, std::vector<GroupSetResource>(1));
         for (size_t index = 1; index < slots.size(); ++index) {
-            const auto source = group->allocateSingleBlock(tier, BlockTreeRefType::CACHE);
+            const auto source = block_tree_cache_test::allocateBlockForTest(*group, tier, BlockTreeRefType::CACHE);
             ASSERT_NE(source, NULL_BLOCK_IDX);
             const auto staging = block_tree_cache_test::allocateDeviceBlocksForTest(*group, 1);
             ASSERT_EQ(staging.size(), 1u);
@@ -585,7 +586,9 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, ExternalAllocationLoadsLowerTierSu
             }
             EXPECT_EQ(offset, expected[index].size());
             const auto host =
-                tier == Tier::HOST ? source : group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+                tier == Tier::HOST ?
+                    source :
+                    block_tree_cache_test::allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::CACHE);
             ASSERT_NE(host, NULL_BLOCK_IDX);
             const auto to_host = TransferDescriptor::deviceToHost(group->groupSetId(), staging.front(), host);
             const auto copied  = cache->executeTransfer(TransferTask({to_host}, std::chrono::seconds(5)));
@@ -696,7 +699,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, ExternalAllocationFailureAbortsPen
     ASSERT_TRUE(seedCompleteBlockTreePath(allocator_, {11}).success);
     const auto cache  = allocator_->blockTreeCacheOwner();
     const auto group  = cache->groupSets().front();
-    const auto source = group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const auto source = block_tree_cache_test::allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_NE(source, NULL_BLOCK_IDX);
     std::vector<std::vector<GroupSetResource>> slots(2, std::vector<GroupSetResource>(1));
     slots[1][0].host_block = source;
@@ -1155,7 +1158,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, ResidentPrefixRemainsMatchableUnde
     pressure_malloc.enable_cache_lookup = false;
     EXPECT_FALSE(allocator_->malloc(pressure_malloc).success);
     EXPECT_EQ(pressure->curBlocksNum(), 0);
-    EXPECT_EQ(cache->evictForGroup("default", 1), 0);
+    EXPECT_EQ(cache->evictForGroupSet({0, 0}, 1), 0);
     BlockTreeMatchResult match = cache->match({100});
     EXPECT_EQ(match.matched_device_blocks, 1u);
     EXPECT_EQ(cache->matchedBlocksForGroup("default", match.matched_device_resources), (BlockIndicesType{seed_block}));
@@ -1555,7 +1558,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, SuccessfulOuterAllocationCommitsLo
     EXPECT_EQ(cache->getStats().device_heap_total_size, 1u);
     const auto before_watermark_retry = cache->getKeySnapshot();
     // Both request holders protect the cache entry as well as its physical block.
-    EXPECT_EQ(cache->evictForGroup("default", 1), 0);
+    EXPECT_EQ(cache->evictForGroupSet({0, 0}, 1), 0);
     EXPECT_EQ(cache->getKeySnapshot().version, before_watermark_retry.version);
     EXPECT_FALSE(cache->tree()->findNode(CacheKeysType{100}).empty());
     EXPECT_TRUE(device_pool->isAllocated(published_target));
@@ -1563,7 +1566,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, SuccessfulOuterAllocationCommitsLo
 
     allocator_->free(FreeInfo{resource, token_ids});
     EXPECT_EQ(device_pool->refCount(published_target), 1u);
-    EXPECT_EQ(cache->evictForGroup("default", 1), 1);
+    EXPECT_EQ(cache->evictForGroupSet({0, 0}, 1), 1);
     EXPECT_FALSE(device_pool->isAllocated(published_target));
     coordinator->commit_callback_ = std::move(original_commit);
 }

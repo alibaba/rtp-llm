@@ -113,6 +113,7 @@ def _replay_invalid(
     table,
     transported,
     expected,
+    cu,
     invalid,
     BATCH: tl.constexpr,
     COLUMNS: tl.constexpr,
@@ -120,6 +121,7 @@ def _replay_invalid(
     PAGE_SHIFT: tl.constexpr,
     LIVE_TOKENS: tl.constexpr,
     FACTOR: tl.constexpr,
+    CHECK_CU: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.arange(0, BLOCK)
@@ -145,7 +147,16 @@ def _replay_invalid(
     actual = tl.load(transported + row, row < LIVE_TOKENS * FACTOR, other=0)
     wanted = tl.load(expected + row // FACTOR, row < LIVE_TOKENS * FACTOR, other=0)
     bad_position = (row < LIVE_TOKENS * FACTOR) & (actual != wanted)
-    tl.store(invalid, tl.sum((bad_state | bad_position).to(tl.int32), 0) != 0)
+    if CHECK_CU:
+        cu_0 = tl.load(cu)
+        cu_curr = tl.load(cu + row, row < BATCH, other=0)
+        cu_next = tl.load(cu + row + 1, row < BATCH, other=0)
+        bad_cu = (row < BATCH) & ((cu_next - cu_curr) != length)
+        bad_cu_0 = cu_0 != 0
+        any_bad = (tl.sum((bad_state | bad_position | bad_cu).to(tl.int32), 0) != 0) | bad_cu_0
+        tl.store(invalid, any_bad)
+    else:
+        tl.store(invalid, tl.sum((bad_state | bad_position).to(tl.int32), 0) != 0)
 
 
 def replay_invalid(
@@ -155,6 +166,7 @@ def replay_invalid(
     transported,
     expected,
     *,
+    cu=None,
     pool_size,
     page_size,
     token_capacity,
@@ -181,6 +193,15 @@ def replay_invalid(
         or pool_size <= 0
     ):
         return None
+    check_cu = (
+        cu is not None
+        and cu.device == lengths.device
+        and cu.dtype == torch.int32
+        and cu.ndim == 1
+        and cu.numel() == batch + 1
+        and cu.is_contiguous()
+    )
+    cu_ptr = cu if check_cu else lengths
     invalid = torch.empty((), device=lengths.device, dtype=torch.bool)
     _replay_invalid[(1,)](
         lengths,
@@ -188,6 +209,7 @@ def replay_invalid(
         table,
         transported,
         expected,
+        cu_ptr,
         invalid,
         batch,
         table.shape[1],
@@ -195,6 +217,7 @@ def replay_invalid(
         page_size.bit_length() - 1,
         expected.numel(),
         position_factor,
+        check_cu,
         tr.next_power_of_2(max(batch, expected.numel() * position_factor)),
         num_warps=4,
     )

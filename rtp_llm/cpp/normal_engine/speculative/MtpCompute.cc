@@ -503,6 +503,72 @@ void prepareDraftPrefillAfterVerify(GptModelInputs&                             
     hidden_states_d_t              = model_input.last_hidden_states;
 }
 
+void execPackedCudaBroadcast(const std::vector<torch::Tensor*>& tensors, int root, int tp_rank) {
+    if (tensors.empty()) {
+        return;
+    }
+    constexpr int64_t kAlignBytes            = 16;
+    constexpr int64_t kMaxPackedBroadcastB   = 4 << 20;
+    bool              can_pack               = tensors.size() > 1 && tensors.size() <= MAX_FUSED_D2D_COPIES;
+    int64_t           total_bytes            = 0;
+    c10::Device       first_dev(c10::kCPU);
+    std::vector<int64_t> offsets;
+    std::vector<int64_t> sizes;
+    if (can_pack) {
+        offsets.reserve(tensors.size());
+        sizes.reserve(tensors.size());
+        first_dev = tensors.front()->defined() ? tensors.front()->device() : c10::Device(c10::kCPU);
+        for (const auto* tp : tensors) {
+            if (!tp || !tp->defined() || tp->numel() <= 0 || !tp->is_cuda() || !tp->is_contiguous()
+                || tp->device() != first_dev) {
+                can_pack = false;
+                break;
+            }
+            const int64_t nb      = static_cast<int64_t>(tp->nbytes());
+            const int64_t aligned = (nb + kAlignBytes - 1) & ~(kAlignBytes - 1);
+            if (total_bytes > kMaxPackedBroadcastB - aligned) {
+                can_pack = false;
+                break;
+            }
+            offsets.push_back(total_bytes);
+            sizes.push_back(nb);
+            total_bytes += aligned;
+        }
+    }
+    if (!can_pack || total_bytes <= 0) {
+        std::vector<torch::Tensor> flat;
+        flat.reserve(tensors.size());
+        for (auto* tp : tensors) {
+            if (tp && tp->defined()) {
+                flat.push_back(*tp);
+            }
+        }
+        if (!flat.empty()) {
+            execBroadcast({std::move(flat), root});
+        }
+        return;
+    }
+
+    auto  packed      = torch::empty({total_bytes}, torch::TensorOptions(torch::kUInt8).device(first_dev));
+    auto* packed_base = static_cast<uint8_t*>(packed.data_ptr());
+
+    if (tp_rank == root) {
+        FusedD2DCopyParams pack_params;
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            pack_params.add(tensors[i]->data_ptr(), packed_base + offsets[i], static_cast<size_t>(sizes[i]));
+        }
+        fusedCopy(pack_params);
+    }
+    execBroadcast({{packed}, root});
+    if (tp_rank != root) {
+        FusedD2DCopyParams unpack_params;
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            unpack_params.add(packed_base + offsets[i], tensors[i]->data_ptr(), static_cast<size_t>(sizes[i]));
+        }
+        fusedCopy(unpack_params);
+    }
+}
+
 void syncDraftPrefillAfterVerify(GptModelInputs&          draft_input,
                                  DraftInputLayout         layout,
                                  const ParallelismConfig& parallelism_config) {
@@ -511,9 +577,10 @@ void syncDraftPrefillAfterVerify(GptModelInputs&          draft_input,
     }
 
     if (layout == DraftInputLayout::FIXED_WIDTH) {
-        execBroadcast({{draft_input.combo_tokens}, 0});
-        execBroadcast({{draft_input.last_hidden_states}, 0});
-        execBroadcast({{draft_input.lm_output_indexes}, 0});
+        execPackedCudaBroadcast(
+            {&draft_input.combo_tokens, &draft_input.last_hidden_states, &draft_input.lm_output_indexes},
+            0,
+            parallelism_config.tp_rank);
     } else {
         tpSyncModelInputs(draft_input, parallelism_config);
     }

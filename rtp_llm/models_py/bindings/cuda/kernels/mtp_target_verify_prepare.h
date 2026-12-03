@@ -61,4 +61,24 @@ void invokeMtpSelectedRowLogProbs(const torch::Tensor& logits,
                                   int64_t              top_k,
                                   cudaStream_t         stream);
 
+// Single-kernel replacement for MtpBatchStreamProcessor::advanceLinearCacheBlockTable.
+// Applies the two sequential block swaps on every linear group specified by
+// bitmask `linear_group_mask` (up to 64 groups) and copies non-linear groups verbatim.
+void invokeAdvanceLinearCacheBlockTable(const torch::Tensor& current_table,
+                                        torch::Tensor&       next_table,
+                                        const torch::Tensor& previous_seq_lengths,
+                                        const torch::Tensor& accept_lengths,
+                                        int64_t              seq_size_per_block,
+                                        uint64_t             linear_group_mask,
+                                        cudaStream_t         stream);
+
+// Single-kernel expansion for target-verify/draft position IDs when all per-axis offsets equal 0:
+// out_position_ids[(b * target_width + step) * factor + d] = prefix_lengths[b] + step.
+void invokeExpandTargetVerifyPositionIds(const torch::Tensor& prefix_lengths,
+                                         torch::Tensor&       out_position_ids,
+                                         int64_t              batch_size,
+                                         int64_t              target_width,
+                                         int64_t              position_id_len_factor,
+                                         cudaStream_t         stream);
+
 }  // namespace rtp_llm

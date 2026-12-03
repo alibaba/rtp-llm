@@ -21,27 +21,16 @@ struct EvictionBatchResult {
     bool   needs_next_batch{false};
 };
 
-class EvictionStrategy {
+class OnDemandEvictionStrategy {
 public:
-    explicit EvictionStrategy(const BlockTreeCacheMetricsReporter& metrics): metrics_(metrics) {}
-    virtual ~EvictionStrategy()                                                        = default;
-    virtual size_t evictionBatchSize(const GroupSet& group_set, size_t required) const = 0;
+    explicit OnDemandEvictionStrategy(const BlockTreeCacheMetricsReporter& metrics): metrics_(metrics) {}
+    void finishBatchDrop(Tier tier, const GroupSet& group_set, const EvictionBatchResult& result) const;
 
-protected:
+private:
     const BlockTreeCacheMetricsReporter& metrics_;
 };
 
-class OnDemandEvictionStrategy final: public EvictionStrategy {
-public:
-    using EvictionStrategy::EvictionStrategy;
-
-    size_t evictionBatchSize(const GroupSet&, size_t required) const override {
-        return required;
-    }
-    void finishBatchDrop(Tier tier, const GroupSet& group_set, const EvictionBatchResult& result) const;
-};
-
-class WatermarkEvictionStrategy final: public EvictionStrategy {
+class WatermarkEvictionStrategy {
 public:
     static std::unique_ptr<WatermarkEvictionStrategy> create(Tier                                 tier,
                                                              const BlockTreeCacheConfig&          config,
@@ -59,7 +48,7 @@ public:
         return next_evict_group_set_id_;
     }
 
-    size_t evictionBatchSize(const GroupSet& group_set, size_t required) const override;
+    size_t evictionBatchSize(const GroupSet& group_set, size_t required) const;
 
     size_t computeWatermarkEvictCount(const GroupSet&                                group_set,
                                       const std::unordered_map<IBlockPool*, size_t>& pending_release_counts);
@@ -88,6 +77,7 @@ private:
     size_t batchSizeWithoutPending(size_t block_bytes) const;
     void   finishWatermarkRound(const GroupSet& group_set);
 
+    const BlockTreeCacheMetricsReporter& metrics_;
     const Tier                          source_;
     const Tier                          target_;
     EvictionBatchLimits                 limits_;
