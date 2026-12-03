@@ -2,6 +2,7 @@
 // Single-host prepare/commit scheduler for the opt-in global cadence mode.
 #include "rtp_llm/cpp/engine_base/schedulers/PDFusionRatioScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/PDFusionScheduleCoordinator.h"
+#include <atomic>
 #include <unordered_map>
 namespace rtp_llm {
 class PDFusionCoordinatedScheduler: public PDFusionRatioScheduler {
@@ -26,6 +27,7 @@ public:
     absl::Status                 stop() override;
     void                         abortCoordinator() noexcept;
     void                         releaseStoppedStreams();  // Engine calls only after joining its loop thread.
+    void                         setPaused(bool paused) noexcept;
     const PDFusionPreparedState& lastPrepared() const {
         return last_prepared_;
     }
@@ -93,6 +95,7 @@ private:
     bool                                         prefill_admit_allowed_ = true;
     std::string                                  drain_file_;
     bool                                         draining_ = false;
+    std::atomic<bool>                            paused_{false};
     std::unordered_map<int64_t, int64_t>         decode_last_served_us_;
     std::unordered_map<GenerateStream*, int64_t> prefill_ready_since_us_;
     // Resource-owning context requests at the start of the admission pass.

@@ -541,8 +541,11 @@ class ModelFactory:
         # Drafts share the target's PP topology but must load all their own layers.
         # is_mtp marks this role for MTP, EAGLE and DSpARK.
         propose_model_config.is_mtp = True
-        # Ensure max_seq_len matches main model
+        # Ensure max_seq_len and prefill MoE token budget match main model
         propose_model_config.max_seq_len = model_config.max_seq_len
+        propose_model_config.moe_prefill_max_tokens_per_rank = (
+            model_config.moe_prefill_max_tokens_per_rank
+        )
         propose_model_config.quantization = sp_config.quantization
 
         logging.info(

@@ -780,4 +780,21 @@ TEST(PDFusionScheduleCoordinatorStopTest, StopPipeInterruptsConnectImmediately) 
     ::close(stop_pipe[0]);
     ::close(stop_pipe[1]);
 }
+
+TEST(PDFusionScheduleCoordinatorStopTest, PausedRankCoordinatesIdleWithoutTimeout) {
+    PDFusionGlobalCadence cadence(2, 2);
+    PDFusionPreparedStates states{};
+    states[0].ready_prefill = 1;
+    states[0].ready_decode  = 2;
+    states[1].paused        = 1;
+    EXPECT_EQ(cadence.choose(states), PDFusionPlan::IDLE);
+    EXPECT_STREQ(cadence.decision().reason, "paused");
+
+    states[1].paused        = 0;
+    states[1].ready_decode  = 1;
+    EXPECT_EQ(cadence.choose(states), PDFusionPlan::PREFILL);
+
+    states[1].paused = 2;
+    EXPECT_THROW(cadence.choose(states), std::runtime_error);
+}
 }  // namespace rtp_llm

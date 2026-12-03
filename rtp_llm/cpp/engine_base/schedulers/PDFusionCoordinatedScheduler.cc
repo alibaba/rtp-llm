@@ -181,6 +181,12 @@ PDFusionPreparedState PDFusionCoordinatedScheduler::prepareLocal(int64_t epoch) 
         state.stopped = 1;
         return state;
     }
+    if (paused_.load()) {
+        state.paused   = 1;
+        state.draining = observeDrainMarker();
+        prepared_decode_.clear();
+        return state;
+    }
     state.draining     = observeDrainMarker();
     observation_       = {};
     observation_.valid = true;
@@ -347,6 +353,9 @@ void PDFusionCoordinatedScheduler::abortCoordinator() noexcept {
         coordinator_->abort();
     }
 }
+void PDFusionCoordinatedScheduler::setPaused(bool paused) noexcept {
+    paused_.store(paused);
+}
 void PDFusionCoordinatedScheduler::releaseStoppedStreams() {
     if (coordinator_) {
         coordinator_->abort();
@@ -429,7 +438,7 @@ absl::StatusOr<ScheduleOutput> PDFusionCoordinatedScheduler::schedule() {
         model_started_us_ = final_real_count_ ? nowUs() : 0;
         if (!final_real_count_) {
             completeModelStep();
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(last_prepared_.paused ? 10 : 1));
         }
         return ScheduleOutput{std::move(streams), {}, true};
     } catch (const std::exception& error) {
