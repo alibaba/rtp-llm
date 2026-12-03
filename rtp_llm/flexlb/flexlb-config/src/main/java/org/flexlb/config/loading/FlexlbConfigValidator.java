@@ -59,10 +59,7 @@ public final class FlexlbConfigValidator {
                             .path("selection")
                             .path("type")
                             .asText("COST_BASED");
-            if ("TOKEN_BALANCE".equals(type))
-                rejectFieldsExcept(
-                        selection, "router.roles.prefill.selection", "type", "minPrefixHitPercent");
-            else if ("COST_BASED".equals(type))
+            if ("COST_BASED".equals(type))
                 rejectFieldsExcept(
                         selection,
                         "router.roles.prefill.selection",
@@ -274,27 +271,6 @@ public final class FlexlbConfigValidator {
                 prefill.getAdmission().getMaxInflightRequests(),
                 "router.roles.prefill.admission.maxInflightRequests");
         range(prefill.getRemoteDiscount(), 0, 1, "router.roles.prefill.remoteDiscount");
-        range(
-                prefill.getSelection().getMinPrefixHitPercent(),
-                0,
-                100,
-                "router.roles.prefill.selection.minPrefixHitPercent");
-        var queue = prefill.getAdmission().getEngineQueue();
-        if (queue != null) {
-            require(
-                    prefill.getSelection().getType()
-                            == RoutingConfig.PrefillSelectionType.TOKEN_BALANCE,
-                    "router.roles.prefill.admission.engineQueue",
-                    "requires TOKEN_BALANCE");
-            nonNegative(
-                    queue.getWaitingThreshold(),
-                    "router.roles.prefill.admission.engineQueue.waitingThreshold");
-        }
-        if (prefill.getSelection().getType() == RoutingConfig.PrefillSelectionType.TOKEN_BALANCE)
-            require(
-                    prefill.getSelection().getCacheAffinity() == null,
-                    "router.roles.prefill.selection.cacheAffinity",
-                    "requires COST_BASED");
         try {
             new org.flexlb.util.formula.PrefillTimePredictor(
                     prefill.getSelection().getCostExpression());
@@ -351,10 +327,6 @@ public final class FlexlbConfigValidator {
         if (routing.getGroupSelector() != null) {
             TrafficPolicyConfig.validate(routing.getGroupSelector());
         }
-    }
-
-    private static void nonNegative(long value, String field) {
-        require(value >= 0, field, "must be non-negative");
     }
 
     private static void validateRequestLifecycle(RequestLifecycleConfig lifecycle) {
@@ -444,6 +416,10 @@ public final class FlexlbConfigValidator {
                 "cacheMatching.localStandby",
                 "is required for KVCM");
         validateLocalStandby(kvcm.getLocalStandby());
+    }
+
+    private static void nonNegative(long value, String field) {
+        require(value >= 0, field, "must be non-negative");
     }
 
     private static void validateLocalStandby(LocalStandbyConfig localStandby) {

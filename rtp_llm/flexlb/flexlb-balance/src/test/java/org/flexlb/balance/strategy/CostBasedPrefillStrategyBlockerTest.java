@@ -233,12 +233,7 @@ class CostBasedPrefillStrategyBlockerTest {
         when(endpoint.selectionSnapshot())
                 .thenReturn(
                         new PrefillEndpoint.SelectionSnapshot(
-                                status.getGenerationId(),
-                                0L,
-                                work,
-                                work >= cap ? 128L : 0L,
-                                128,
-                                false));
+                                status.getGenerationId(), 0L, work, work >= cap ? 128L : 0L, 128));
         return endpoint;
     }
 

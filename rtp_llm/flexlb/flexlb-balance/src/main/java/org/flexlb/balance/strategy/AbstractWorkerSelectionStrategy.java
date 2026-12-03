@@ -58,7 +58,7 @@ public abstract class AbstractWorkerSelectionStrategy<CandidateT, SelectionT> {
                 case UNAVAILABLE -> candidates.mutableRemaining().remove(index);
                 case CAPACITY_FULL -> {
                     lastFull = capacityFull(selected, scope);
-                    candidates.recordFull(index);
+                    candidates.mutableRemaining().remove(index);
                 }
                 case VERSION_CONFLICT, ALREADY_REGISTERED -> {
                     if (++conflicts >= MAX_VERSION_CONFLICTS)
@@ -85,33 +85,16 @@ public abstract class AbstractWorkerSelectionStrategy<CandidateT, SelectionT> {
     }
 
     /**
-     * Tracks registration outcomes for one role selection. Full workers remain eligible for a
-     * capacity wait, even though they cannot be registered again in the same attempt.
+     * Tracks remaining candidates for one role selection without mutating the source list.
      */
     protected static final class RegistrationCandidates<T> {
         private final List<T> initial;
 
         private List<T> remaining;
-        private List<T> full;
 
         public RegistrationCandidates(List<T> initial) {
             this.initial = initial;
             this.remaining = initial;
-        }
-
-        boolean onlyFullWorkersRemain() {
-            return remaining.isEmpty() && full != null;
-        }
-
-        Iterable<T> includingFull() {
-            return full == null
-                    ? remaining
-                    : com.google.common.collect.Iterables.concat(remaining, full);
-        }
-
-        private void recordFull(int index) {
-            if (full == null) full = new ArrayList<>();
-            full.add(mutableRemaining().remove(index));
         }
 
         private List<T> mutableRemaining() {

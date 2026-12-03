@@ -240,13 +240,6 @@ public class RequestRouteSelector {
                 && vitStrategy.validateSelection(context, resolvePolicyGroup(context)) != null;
     }
 
-    public java.util.OptionalLong estimateQueuedTokens(RequestContext request, String group) {
-        if (request.getPhase() != org.flexlb.balance.schedule.RequestPhase.GENERATION)
-            return java.util.OptionalLong.empty();
-        var role = requiredRoles.contains(RoleType.PREFILL) ? RoleType.PREFILL : RoleType.PDFUSION;
-        return prefillStrategy.estimateQueuedTokens(request.getRequest(), role, group);
-    }
-
     public WorkerEndpoint blockedEndpoint(CapacityKey key) {
         return key == null || key.endpoint() == null
                 ? null

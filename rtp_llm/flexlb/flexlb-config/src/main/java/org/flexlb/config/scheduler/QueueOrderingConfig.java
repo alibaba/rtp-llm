@@ -13,8 +13,7 @@ public final class QueueOrderingConfig {
     private Policy policy = new Policy();
 
     public enum PolicyType {
-        FIFO,
-        PREFILL_COST
+        FIFO
     }
 
     /**
@@ -35,7 +34,7 @@ public final class QueueOrderingConfig {
     }
 
     /**
-     * Selects FIFO or cached Prefill-cost ordering within each priority level.
+     * Selects FIFO request ordering within each priority level.
      */
     @Getter
     @Setter

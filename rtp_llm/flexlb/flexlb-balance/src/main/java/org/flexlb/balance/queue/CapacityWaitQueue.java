@@ -28,19 +28,16 @@ public final class CapacityWaitQueue {
     /**
      * Joins the next pass for the latest blocker. Returns true if a newer budget reopened the pass.
      */
-    public boolean park(
-            RequestContext request, CapacityKey blocker, Set<Long> candidateGenerations) {
+    public boolean park(RequestContext request, CapacityKey blocker) {
         var key = blocker.waitingDomain();
         var waiter = membership.get(request);
         if (waiter == null || !waiter.domain.key.equals(key)) {
             remove(request);
             waiter = new Waiter(domains.computeIfAbsent(key, Domain::new));
             membership.put(request, waiter);
-            waiter.candidateGenerations = Set.copyOf(candidateGenerations);
             waiter.domain.deferred.add(request);
             return false;
         }
-        waiter.candidateGenerations = Set.copyOf(candidateGenerations);
         return defer(request, waiter);
     }
 
@@ -200,11 +197,6 @@ public final class CapacityWaitQueue {
     private RetryBudget availableBudget(RequestContext request, Waiter waiter) {
         var domain = waiter.domain;
         if (waiter.budget != null || domain.deferred.contains(request)) return null;
-        for (long generation : waiter.candidateGenerations) {
-            var budget = workerBudgets.get(generation);
-            if (budget != null && budget.matches(domain.key) && budget.hasRetrySlots())
-                return budget;
-        }
         for (var budget : domain.workers) if (budget.hasRetrySlots()) return budget;
         return domain.controlCheck != null && domain.controlCheck.hasRetrySlots()
                 ? domain.controlCheck
@@ -235,7 +227,6 @@ public final class CapacityWaitQueue {
         private final Domain domain;
         private RetryBudget budget;
         private long budgetRoundAtDispatch;
-        private Set<Long> candidateGenerations = Set.of();
 
         private Waiter(Domain domain) {
             this.domain = domain;

@@ -11,7 +11,6 @@ import org.flexlb.balance.strategy.EncoderStrategy;
 import org.flexlb.balance.strategy.PrefillSelectionStrategy;
 import org.flexlb.balance.strategy.RequestRouteSelector;
 import org.flexlb.balance.strategy.SelectionResult;
-import org.flexlb.balance.strategy.TokenBalancedPrefillStrategy;
 import org.flexlb.balance.strategy.VitStrategy;
 import org.flexlb.cache.CacheMatchResult;
 import org.flexlb.cache.CacheMatchSource;
@@ -141,52 +140,6 @@ class WorkerUnavailableRecoveryTest {
             f.assertB(response.get(1, TimeUnit.SECONDS));
             assertTrue(f.a.rollbackSelection(occupiedA));
             assertEquals(0, f.a.selectionSnapshot().outstandingRequests());
-        }
-    }
-
-    @ParameterizedTest(name = "{0}/HOT_PREFILL_CAPACITY_RELEASED")
-    @MethodSource("queueModes")
-    void tokenBalanceWaitsForTheHotPrefillToReleaseCapacity(String mode) throws Exception {
-        try (var f = new Fixture("TOKEN_BALANCE", mode)) {
-            var occupied =
-                    f.a.tryRegisterSelection("occupied-a", f.a.selectionSnapshot(), 0, -1L).value();
-            assertNotNull(occupied);
-            var response = f.submitAndWaitForCapacity();
-
-            assertTrue(f.a.rollbackSelection(occupied));
-            assertTrue(response.get(1, TimeUnit.SECONDS).isSuccess());
-            assertSame(f.a, f.request.snapshot().route().prefillEndpoint());
-        }
-    }
-
-    @ParameterizedTest(name = "{0}/NEW_HOT_PREFILL")
-    @MethodSource("queueModes")
-    void tokenBalanceReconsidersNewPrefillWhileTheOriginalLeaderIsFull(String mode)
-            throws Exception {
-        try (var f = new Fixture("TOKEN_BALANCE", mode)) {
-            var discovered = new AtomicBoolean();
-            when(f.registry.<PrefillEndpoint>endpoints(RoleType.PREFILL, null))
-                    .thenAnswer(call -> discovered.get() ? List.of(f.a, f.b) : List.of(f.a));
-            var initialCache = HostCacheMatch.fromLocalMatches(Map.of(f.a.ipPort(), 80));
-            var updatedCache =
-                    HostCacheMatch.fromLocalMatches(Map.of(f.a.ipPort(), 80, f.b.ipPort(), 80));
-            when(f.cache.findMatchingEngines(any()))
-                    .thenAnswer(
-                            call ->
-                                    new CacheMatchResult(
-                                            discovered.get() ? updatedCache : initialCache,
-                                            CacheMatchSource.LOCAL_SYNC,
-                                            0,
-                                            1));
-            var occupied =
-                    f.a.tryRegisterSelection("occupied-a", f.a.selectionSnapshot(), 0, -1L).value();
-            assertNotNull(occupied);
-            var response = f.submitAndWaitForCapacity();
-
-            discovered.set(true);
-            f.assertB(response.get(1, TimeUnit.SECONDS));
-            assertEquals(1, f.a.selectionSnapshot().outstandingRequests());
-            assertTrue(f.a.rollbackSelection(occupied));
         }
     }
 
@@ -337,12 +290,11 @@ class WorkerUnavailableRecoveryTest {
     }
 
     private static Stream<String> profiles() {
-        return Stream.of("TOKEN_BALANCE", "COST_BASED", "CACHE_FIRST");
+        return Stream.of("COST_BASED", "CACHE_FIRST");
     }
 
     private static Stream<String> modes() {
-        return Stream.of(
-                "DIRECT", "FIFO", "FIFO_PRIORITY", "PREFILL_COST", "PREFILL_COST_PRIORITY");
+        return Stream.of("DIRECT", "FIFO", "FIFO_PRIORITY");
     }
 
     /**
@@ -366,8 +318,6 @@ class WorkerUnavailableRecoveryTest {
             config.getRouter().getRoles().getDecode().getAvailability().setMaxEngineRequests(2L);
             var prefill = config.getRouter().getRoles().getPrefill();
             prefill.getAdmission().setMaxInflightRequests(1);
-            if (strategy.equals("TOKEN_BALANCE"))
-                prefill.getSelection().setType(RoutingConfig.PrefillSelectionType.TOKEN_BALANCE);
             if (strategy.equals("CACHE_FIRST"))
                 prefill.getSelection().setCacheAffinity(new RoutingConfig.CacheAffinityConfig());
             config.getScheduler()
@@ -379,10 +329,7 @@ class WorkerUnavailableRecoveryTest {
             config.getScheduler()
                     .getOrdering()
                     .getPolicy()
-                    .setType(
-                            mode.startsWith("PREFILL_COST")
-                                    ? QueueOrderingConfig.PolicyType.PREFILL_COST
-                                    : QueueOrderingConfig.PolicyType.FIFO);
+                    .setType(QueueOrderingConfig.PolicyType.FIFO);
             var service = mock(ConfigService.class);
             when(service.loadBalanceConfig()).thenReturn(config);
             // Endpoint notifications are intentionally disconnected: periodic recovery must
@@ -430,9 +377,7 @@ class WorkerUnavailableRecoveryTest {
             when(cache.findMatchingEngines(any())).thenReturn(matches);
             var metrics = mock(CacheMetricsReporter.class);
             PrefillSelectionStrategy policy =
-                    strategy.equals("TOKEN_BALANCE")
-                            ? new TokenBalancedPrefillStrategy(service, registry, cache, metrics)
-                            : new CostBasedPrefillStrategy(service, registry, cache, metrics);
+                    new CostBasedPrefillStrategy(service, registry, cache, metrics);
             var model = mock(ModelMetaConfig.class);
             when(model.requiredRoles()).thenReturn(List.of(RoleType.PREFILL, RoleType.DECODE));
             router =

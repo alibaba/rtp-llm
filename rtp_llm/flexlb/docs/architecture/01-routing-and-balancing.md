@@ -87,14 +87,10 @@ Snapshot 在读取时生成，仅是不可变视图；请求不维护另一份�
 ## Prefill / PDFusion 策略
 
 PrefillTimePredictor.computeTokens 统计输入 tokens 减去可复用缓存 tokens。
-PrefillSelectionStrategy 抽象基类负责缓存估计、原子登记和重试，具体选点只有两个实现：
-CostBasedPrefillStrategy 按当前工作量加本请求 compute tokens 评分，普通 cacheAffinity 优先缓存命中，
-满载时允许退到其他可接纳节点。TokenBalancedPrefillStrategy 的热请求（有效命中比例严格大于阈值）
-先找最高命中节点。登记返回 `CAPACITY_FULL` 时保留该节点的等待资格，继续尝试并列节点；
-登记返回 `UNAVAILABLE` 时排除该节点，按剩余节点重算最高命中。最高命中节点全部满载时等待。
-冷请求比较已有工作量加完整输入长度，不利用低于阈值的缓存亲和。
-两者都检查 admission.maxInflightRequests；只有 TOKEN_BALANCE 启用 Engine 等待水位准入。
-compute tokens 是排序依据，不再是可配置容量上限。
+PrefillSelectionStrategy 抽象基类负责缓存估计、原子登记和重试，具体实现为
+CostBasedPrefillStrategy：按当前工作量加本请求 compute tokens 评分，可选 cacheAffinity 优先缓存命中，
+满载时允许退到其他可接纳节点。
+准入检查 admission.maxInflightRequests，compute tokens 是排序依据，不再是可配置容量上限。
 
 缓存匹配来自 CacheAwareService；本地命中按全量折算，远端增量按 remoteDiscount 折算。
 登记失败会尝试其他候选，版本冲突会重新读取快照。全部候选容量不足时由全局队列等待唤醒。

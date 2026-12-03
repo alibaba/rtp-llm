@@ -19,7 +19,6 @@ import org.flexlb.worker.endpoint.WorkerEndpoint;
 
 import java.util.List;
 import java.util.Objects;
-import java.util.OptionalLong;
 
 /**
  * Shares Prefill cache estimates, exact registration and rollback across node-ranking policies.
@@ -28,8 +27,6 @@ import java.util.OptionalLong;
 public abstract class PrefillSelectionStrategy
         extends AbstractWorkerSelectionStrategy<
                 PrefillEndpoint, PrefillSelectionStrategy.Selection> {
-    private static final CacheCandidates UNRESTRICTED = new CacheCandidates(0L, java.util.Set.of());
-
     private final EndpointRegistry endpoints;
     private final CacheAwareService cacheService;
     private final CacheMetricsReporter cacheReporter;
@@ -57,36 +54,6 @@ public abstract class PrefillSelectionStrategy
     public abstract java.util.Optional<Selection> chooseBest(
             Request request, String group, List<PrefillEndpoint> inputs, CacheMatchResult matches);
 
-    public final OptionalLong estimateQueuedTokens(Request request, RoleType role, String group) {
-        var candidates = endpoints.<PrefillEndpoint>endpoints(role, null);
-        var matches =
-                cacheService.findMatchingEngines(
-                        new org.flexlb.cache.CacheMatchQuery(
-                                request.getRequestId(),
-                                request.getBlockCacheKeys(),
-                                request.getBlockSize(),
-                                role,
-                                group));
-        long best = Long.MAX_VALUE;
-        boolean found = false;
-        for (var candidate : candidates) {
-            if (!candidate.acceptsNewRequests()
-                    || group != null && !group.equals(candidate.getStatus().getGroup())) continue;
-            best = Math.min(best, estimate(request, candidate, matches).computeTokens());
-            found = true;
-        }
-        return found ? OptionalLong.of(best) : OptionalLong.empty();
-    }
-
-    protected java.util.Optional<Selection> chooseBest(
-            Request request,
-            String group,
-            List<PrefillEndpoint> inputs,
-            CacheMatchResult matches,
-            CacheCandidates candidates) {
-        return chooseBest(request, group, inputs, matches);
-    }
-
     protected CacheEstimate estimate(
             Request request, PrefillEndpoint endpoint, CacheMatchResult matches) {
         var match =
@@ -107,14 +74,6 @@ public abstract class PrefillSelectionStrategy
         long routingHit = CacheMatchResult.matchedTokens(blocks, blockSize, input);
         long hit = routingHit >= input ? Math.max(0L, input - blockSize) : routingHit;
         return new CacheEstimate(input, input - hit, hit, routingHit);
-    }
-
-    protected CacheCandidates cacheCandidates(
-            Request request,
-            String group,
-            Iterable<PrefillEndpoint> inputs,
-            CacheMatchResult matches) {
-        return UNRESTRICTED;
     }
 
     @Override
@@ -200,30 +159,17 @@ public abstract class PrefillSelectionStrategy
                                         role,
                                         group));
         var scope = new CapacityKey(role, group, null);
-        var registration = new RegistrationCandidates<>(candidates);
-        var result =
-                selectCandidates(
-                        context,
-                        scope,
-                        registration,
-                        current -> {
-                            var leaders =
-                                    cacheCandidates(
-                                            request, group, registration.includingFull(), matches);
-                            var selected = chooseBest(request, group, current, matches, leaders);
-                            return selected.isPresent()
-                                    ? SelectionResult.success(selected.get())
-                                    : SelectionResult.<Selection, CapacityKey>blocked(
-                                                    scope,
-                                                    Response.error(StrategyErrorType.forRole(role)),
-                                                    null)
-                                            .withCandidates(leaders.generations());
-                        });
-        if (!registration.onlyFullWorkersRemain()) return result;
-        var leaders = cacheCandidates(request, group, registration.includingFull(), matches);
-        return leaders.generations().isEmpty()
-                ? result
-                : result.withCandidates(leaders.generations());
+        return selectCandidates(
+                context,
+                scope,
+                new RegistrationCandidates<>(candidates),
+                current -> {
+                    var selected = chooseBest(request, group, current, matches);
+                    return selected.isPresent()
+                            ? SelectionResult.success(selected.get())
+                            : SelectionResult.blocked(
+                                    scope, Response.error(StrategyErrorType.forRole(role)), null);
+                });
     }
 
     private static long matchingBlockSize(
@@ -255,16 +201,6 @@ public abstract class PrefillSelectionStrategy
                     selected.maximumRoutingCacheMatchTokens());
         } catch (Throwable telemetryFailure) {
             Logger.warn("Prefill cache telemetry failed", telemetryFailure);
-        }
-    }
-
-    /**
-     * Captures cache candidates before admission filtering for one selection call.
-     * An empty generation set leaves node ranking unrestricted by cache affinity.
-     */
-    protected record CacheCandidates(long maximumHit, java.util.Set<Long> generations) {
-        protected CacheCandidates {
-            generations = java.util.Set.copyOf(generations);
         }
     }
 

@@ -2,7 +2,6 @@ package org.flexlb.balance.schedule;
 
 import org.flexlb.balance.metrics.DeliveryMetricsReporter;
 import org.flexlb.balance.metrics.RequestSchedulerReporter;
-import org.flexlb.balance.queue.SchedulingQueue;
 import org.flexlb.balance.request.Response;
 import org.flexlb.balance.requestlog.TheoryCacheHitReporter;
 import org.flexlb.balance.schedule.ResponseCompletionExecutor.RequestFuture;
@@ -13,7 +12,6 @@ import org.flexlb.config.ConfigService;
 import org.flexlb.config.ConfigTestSupport;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.InternalRuntimeSettings;
-import org.flexlb.config.scheduler.QueueOrderingConfig;
 import org.flexlb.config.service.RoleType;
 import org.flexlb.worker.endpoint.CapacityKey;
 import org.flexlb.worker.endpoint.CapacityNotifier;
@@ -31,11 +29,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.Collection;
 import java.util.List;
-import java.util.Map;
-import java.util.OptionalLong;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -45,7 +39,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
-import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -76,13 +69,12 @@ class RequestSchedulerContractTest {
         when(runtime.getQueuePlannerThreads()).thenReturn(1);
         var config = new FlexlbConfig(runtime);
         var queueConfig = SchedulingTestConfig.useFifoQueue(config);
-        queueConfig.getOrdering().getPolicy().setType(QueueOrderingConfig.PolicyType.PREFILL_COST);
         queueConfig.setCapacityCheckIntervalMs(30_000L);
 
         try (Fixture f = new Fixture(config, false)) {
-            var cheaper = f.context(948L);
-            var moreExpensive = f.context(949L);
-            var firstRoute = RequestProtocolTestSupport.mockSelectedRoute(cheaper);
+            var first = f.context(948L);
+            var second = f.context(949L);
+            var firstRoute = RequestProtocolTestSupport.mockSelectedRoute(first);
             when(firstRoute.prefillEndpoint().acceptsNewRequests()).thenReturn(true);
             when(firstRoute.prefillEndpoint().confirmSelection(any(), any(), anyLong()))
                     .thenReturn(CommitStatus.COMMITTED);
@@ -93,7 +85,7 @@ class RequestSchedulerContractTest {
             when(f.router.selectAndRegister(any(), any()))
                     .thenAnswer(
                             call -> {
-                                if (call.getArgument(0) == cheaper) {
+                                if (call.getArgument(0) == first) {
                                     firstStarted.countDown();
                                     RequestProtocolTestSupport.await(finishFirst);
                                     return SelectionResult.success(firstRoute);
@@ -101,12 +93,8 @@ class RequestSchedulerContractTest {
                                 secondStarted.countDown();
                                 return rejection();
                             });
-            var firstResponse = f.scheduler.submit(cheaper);
-            f.scheduler.submit(moreExpensive);
-            var queue = (SchedulingQueue) ReflectionTestUtils.getField(f.scheduler, "orderedQueue");
-            for (var estimate : queue.estimates(2)) {
-                estimate.complete(OptionalLong.of(estimate.request() == cheaper ? 4 : 12));
-            }
+            var firstResponse = f.scheduler.submit(first);
+            f.scheduler.submit(second);
 
             var schedulerThread =
                     (Thread) ReflectionTestUtils.getField(f.scheduler, "schedulerThread");
@@ -127,117 +115,6 @@ class RequestSchedulerContractTest {
             assertTrue(
                     secondStarted.await(2, TimeUnit.SECONDS),
                     "The next request should start after the first selection, before the capacity check");
-        }
-    }
-
-    @Test
-    void prefillCostFillsSparePlannersWithDifferentCostsAndReplacesAFinishedTask()
-            throws Exception {
-        var runtime = spy(new InternalRuntimeSettings());
-        when(runtime.getQueuePlannerThreads()).thenReturn(8);
-        var config = new FlexlbConfig(runtime);
-        var queueConfig = SchedulingTestConfig.useFifoQueue(config);
-        queueConfig.getOrdering().getPolicy().setType(QueueOrderingConfig.PolicyType.PREFILL_COST);
-        queueConfig.setCapacityCheckIntervalMs(30_000L);
-
-        try (Fixture f = new Fixture(config, false)) {
-            var requests = IntStream.range(0, 9).mapToObj(i -> f.context(955L + i)).toList();
-            var firstFour = requests.subList(0, 4);
-            var waiting = requests.subList(4, 9);
-            var mostExpensive = waiting.getFirst();
-            var finishFirst = new CountDownLatch(1);
-            var finishOthers = new CountDownLatch(1);
-            var firstFourStarted = new CountDownLatch(4);
-            var nextFourStarted = new CountDownLatch(4);
-            var lastStarted = new CountDownLatch(1);
-            var nextSelections = ConcurrentHashMap.<RequestContext>newKeySet();
-            when(f.router.selectAndRegister(any(), any()))
-                    .thenAnswer(
-                            call -> {
-                                RequestContext request = call.getArgument(0);
-                                if (firstFour.contains(request)) firstFourStarted.countDown();
-                                else if (request == mostExpensive) lastStarted.countDown();
-                                else {
-                                    nextSelections.add(request);
-                                    nextFourStarted.countDown();
-                                }
-                                RequestProtocolTestSupport.await(
-                                        request == firstFour.getFirst()
-                                                ? finishFirst
-                                                : finishOthers);
-                                return rejection();
-                            });
-
-            var queue = (SchedulingQueue) ReflectionTestUtils.getField(f.scheduler, "orderedQueue");
-            var lock = (ReentrantLock) ReflectionTestUtils.getField(f.scheduler, "lock");
-            try {
-                firstFour.forEach(f.scheduler::submit);
-                for (var ticket : queue.estimates(4)) {
-                    ticket.complete(OptionalLong.of(firstFour.indexOf(ticket.request()) + 1L));
-                }
-                f.scheduler.start();
-                RequestProtocolTestSupport.await(firstFourStarted);
-
-                lock.lock();
-                try {
-                    waiting.forEach(f.scheduler::submit);
-                    for (var ticket : queue.estimates(5)) {
-                        ticket.complete(OptionalLong.of(16L - waiting.indexOf(ticket.request())));
-                    }
-                } finally {
-                    lock.unlock();
-                }
-                RequestProtocolTestSupport.await(nextFourStarted);
-                assertEquals(Set.copyOf(waiting.subList(1, 5)), nextSelections);
-
-                lock.lock();
-                try {
-                    var executing =
-                            (Map<?, ?>) ReflectionTestUtils.getField(f.scheduler, "executing");
-                    assertEquals(8, executing.size());
-                    assertFalse(executing.containsKey(mostExpensive));
-                } finally {
-                    lock.unlock();
-                }
-
-                finishFirst.countDown();
-                RequestProtocolTestSupport.await(lastStarted);
-            } finally {
-                finishFirst.countDown();
-                finishOthers.countDown();
-            }
-        }
-    }
-
-    @Test
-    void prefillCostSkipsCancelledRequestBeforeQueueCleanup() throws Exception {
-        var config = new FlexlbConfig(new InternalRuntimeSettings());
-        var queueConfig = SchedulingTestConfig.useFifoQueue(config);
-        queueConfig.getOrdering().getPolicy().setType(QueueOrderingConfig.PolicyType.PREFILL_COST);
-        try (Fixture f = new Fixture(config, false)) {
-            var cancelled = f.context(948L);
-            var ready = f.context(949L);
-            f.scheduler.submit(cancelled);
-            var response = f.scheduler.submit(ready);
-            var queue = (SchedulingQueue) ReflectionTestUtils.getField(f.scheduler, "orderedQueue");
-            for (var estimate : queue.estimates(2)) {
-                estimate.complete(OptionalLong.of(estimate.request() == cancelled ? 1 : 10));
-            }
-            assertTrue(
-                    cancelled.requestCancel(
-                            CancelReason.CLIENT_CANCELLED,
-                            false,
-                            System.currentTimeMillis(),
-                            StrategyErrorType.DISPATCH_FAILED,
-                            null,
-                            null));
-            assertTrue(queue.contains(cancelled));
-            when(f.router.selectAndRegister(any(), any())).thenReturn(rejection());
-
-            f.scheduler.start();
-            assertFalse(response.get(2, TimeUnit.SECONDS).isSuccess());
-            verify(f.router).selectAndRegister(org.mockito.ArgumentMatchers.eq(ready), any());
-            verify(f.router, times(1)).selectAndRegister(any(), any());
         }
     }
 

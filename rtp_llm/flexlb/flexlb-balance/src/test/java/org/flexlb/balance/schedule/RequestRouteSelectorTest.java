@@ -1220,7 +1220,7 @@ class RequestRouteSelectorTest {
         var prefill = selection(RoleType.PREFILL, 63L, "p", 8001, "g1");
         var snapshot =
                 new PrefillEndpoint.SelectionSnapshot(
-                        prefill.endpoint().getStatus().getGenerationId(), 0, 0, 0L, 128, false);
+                        prefill.endpoint().getStatus().getGenerationId(), 0, 0, 0L, 128);
         when(((PrefillEndpoint) prefill.endpoint()).selectionSnapshot()).thenReturn(snapshot);
         prefillStrategy =
                 new CostBasedPrefillStrategy(

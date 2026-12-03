@@ -266,13 +266,10 @@ A visibility deadline is diagnostic; it never releases resources. Local timeout 
 not prove remote release. Exact registrations remain until matching completion, fenced/cleaned evidence
 or generation closure; unresolved cancellation continues in bounded retry rounds.
 
-Prefill `selection.type` is `COST_BASED` or `TOKEN_BALANCE`. Ordinary `cacheAffinity`
-remains under COST_BASED and can fall back to another admissible worker. TOKEN_BALANCE keeps hot requests
-on the maximum-hit candidates; cold requests balance outstanding token work.
-Shared `remoteDiscount` defaults to 0.2. Shared `admission.maxInflightRequests` defaults to 128.
-TOKEN_BALANCE additionally defaults to Engine waiting threshold 10 and sustained overload 5000 ms.
-These are admission observations, independent of request timers.
-The following configuration enables priority plus cost ordering and TOKEN_BALANCE:
+Prefill `selection.type` is `COST_BASED`, with optional `cacheAffinity` that prefers admissible cache
+hits and can fall back to another admissible worker.
+Shared `remoteDiscount` defaults to 0.2. `admission.maxInflightRequests` defaults to 128.
+The following configuration enables priority ordering and cache-affinity COST_BASED selection:
 
 ```json
 {
@@ -286,17 +283,19 @@ The following configuration enables priority plus cost ordering and TOKEN_BALANC
     "type": "QUEUE",
     "ordering": {
       "priority": { "enabled": true, "defaultPriority": 50 },
-      "policy": { "type": "PREFILL_COST" }
+      "policy": { "type": "FIFO" }
     }
   },
   "router": {
     "roles": {
       "prefill": {
         "remoteDiscount": 0.2,
-        "selection": { "type": "TOKEN_BALANCE", "minPrefixHitPercent": 5 },
+        "selection": {
+          "type": "COST_BASED",
+          "cacheAffinity": { "minPrefixHitPercent": 5 }
+        },
         "admission": {
-          "maxInflightRequests": 128,
-          "engineQueue": { "waitingThreshold": 10 }
+          "maxInflightRequests": 128
         }
       }
     }
@@ -304,12 +303,10 @@ The following configuration enables priority plus cost ordering and TOKEN_BALANC
 }
 ```
 
-For ordinary cache affinity, replace selection with
-`{"type":"COST_BASED","cacheAffinity":{"minPrefixHitPercent":5}}` and omit
-`admission.engineQueue`. For DIRECT, replace the entire scheduler object with
-`{"type":"DIRECT"}`; Prefill selection, admission and lifecycle still apply.
+For DIRECT, replace the entire scheduler object with `{"type":"DIRECT"}`; Prefill selection,
+admission and lifecycle still apply.
 
-QUEUE composes `ordering.priority.enabled` with `ordering.policy.type` (FIFO or PREFILL_COST).
+QUEUE composes `ordering.priority.enabled` with `ordering.policy.type` (`FIFO`).
 DIRECT accepts neither ordering nor queue scan/wait controls. Legacy compute-token caps have no numeric
 equivalent in request-count admission: schema 4 and removed fields fail validation rather than being
 silently converted. Move legacy inactivity to `inactivityTimeoutMs` and queue timeout to the shared
@@ -399,7 +396,7 @@ are destroyed. Normal idle serving does not start an exit timer.
 
 ### Single-request scheduling
 
-QUEUE considers one request at a time, composing optional PRIORITY with FIFO or PREFILL_COST ordering. It selects workers,
+QUEUE considers one request at a time, composing optional PRIORITY with FIFO ordering. It selects workers,
 registers capacity and returns the complete route immediately. When no worker has enough
 capacity, the request waits in the global queue for a capacity notification.
 DIRECT performs the same selection immediately and reports capacity failures to its caller.
@@ -407,8 +404,7 @@ DIRECT performs the same selection immediately and reports capacity failures to 
 Prefill work is the input tokens that require computation after cache reuse.
 Each worker admits at most `router.roles.prefill.admission.maxInflightRequests` outstanding requests
 (default 128), including Engine requests absent from the local ledger. COST_BASED cache affinity
-prefers admissible cache hits and falls back when necessary. TOKEN_BALANCE fixes hot requests to
-the maximum-hit cohort before admission filtering. Compute tokens rank candidates; there is no token cap.
+prefers admissible cache hits and falls back when necessary. Compute tokens rank candidates; there is no token cap.
 No collection window, future batch simulation, learned timing or batch RPC is involved.
 
 Configuration example: [QUEUE + PRIORITY](docs/config-examples/flexlb-queue-priority.json).

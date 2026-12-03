@@ -24,85 +24,38 @@ class FlexlbConfigV4Test {
     }
 
     @Test
-    void engineQueueDefaultsBelongToTokenBalanceAndRemovedDurationIsRejected() {
-        var config = ConfigTestFixtures.parse("{}");
-        assertNull(config.getRouter().getRoles().getPrefill().engineQueueAdmission());
-        var token =
-                ConfigTestFixtures.parse(
-                        """
-                {"router":{"roles":{"prefill":{"selection":{"type":"TOKEN_BALANCE"}}}}}
-                """);
-        assertEquals(
-                10,
-                token.getRouter()
-                        .getRoles()
-                        .getPrefill()
-                        .engineQueueAdmission()
-                        .getWaitingThreshold());
-        assertThrows(
-                ConfigValidationException.class,
-                () ->
-                        ConfigTestFixtures.parse(
-                                """
-                {"router":{"roles":{"prefill":{"selection":{"type":"TOKEN_BALANCE"},
-                "admission":{"engineQueue":{"overloadDurationMs":5000}}}}}}
-                """));
-    }
-
-    @Test
     void orderingAndPriorityComposeIndependently() {
-        for (boolean priority : new boolean[] {true, false})
-            for (String policy : new String[] {"FIFO", "PREFILL_COST"}) {
-                var config =
-                        ConfigTestFixtures.parse(
-                                """
-                    {"scheduler":{"type":"QUEUE","ordering":{"priority":{"enabled":%s},"policy":{"type":"%s"}}}}
+        for (boolean priority : new boolean[] {true, false}) {
+            var config =
+                    ConfigTestFixtures.parse(
+                            """
+                    {"scheduler":{"type":"QUEUE","ordering":{"priority":{"enabled":%s},"policy":{"type":"FIFO"}}}}
                     """
-                                        .formatted(priority, policy));
-                assertEquals(
-                        priority, config.queueScheduler().getOrdering().getPriority().isEnabled());
-                assertEquals(
-                        policy, config.queueScheduler().getOrdering().getPolicy().getType().name());
-            }
-    }
-
-    @Test
-    void selectionRejectsParametersOfAnotherPolicy() {
-        for (String selection :
-                new String[] {
-                    "\"type\":\"TOKEN_BALANCE\",\"costExpression\":\"computeTokens\"",
-                    "\"type\":\"TOKEN_BALANCE\",\"cacheAffinity\":{}",
-                    "\"type\":\"COST_BASED\",\"minPrefixHitPercent\":5"
-                }) {
-            assertThrows(
-                    ConfigValidationException.class,
-                    () ->
-                            ConfigTestFixtures.parse(
-                                    "{\"router\":{\"roles\":{\"prefill\":{\"selection\":{"
-                                            + selection
-                                            + "}}}}}"));
+                                    .formatted(priority));
+            assertEquals(priority, config.queueScheduler().getOrdering().getPriority().isEnabled());
+            assertEquals(
+                    "FIFO", config.queueScheduler().getOrdering().getPolicy().getType().name());
         }
         assertThrows(
                 ConfigValidationException.class,
                 () ->
                         ConfigTestFixtures.parse(
                                 """
-                {"router":{"roles":{"prefill":{"admission":{"engineQueue":{}}}}}}
+                {"scheduler":{"type":"QUEUE","ordering":{"policy":{"type":"PREFILL_COST"}}}}
                 """));
-        var config =
-                ConfigTestFixtures.parse(
-                        """
-                {"scheduler":{"type":"DIRECT"},"router":{"roles":{"prefill":{
-                  "selection":{"type":"TOKEN_BALANCE"},"admission":{"maxInflightRequests":64,"engineQueue":{"waitingThreshold":3}}}}}}
-                """);
-        assertEquals(
-                3,
-                config.getRouter()
-                        .getRoles()
-                        .getPrefill()
-                        .getAdmission()
-                        .getEngineQueue()
-                        .getWaitingThreshold());
+    }
+
+    @Test
+    void rejectsRemovedTokenBalanceAndEngineQueueOptions() {
+        for (String patch :
+                new String[] {
+                    "{\"router\":{\"roles\":{\"prefill\":{\"selection\":{\"type\":\"TOKEN_BALANCE\"}}}}}",
+                    "{\"router\":{\"roles\":{\"prefill\":{\"selection\":{\"type\":\"COST_BASED\",\"minPrefixHitPercent\":5}}}}}",
+                    "{\"router\":{\"roles\":{\"prefill\":{\"admission\":{\"engineQueue\":{}}}}}}",
+                    "{\"router\":{\"roles\":{\"prefill\":{\"admission\":{\"engineQueue\":{\"waitingThreshold\":3}}}}}}"
+                }) {
+            assertThrows(ConfigValidationException.class, () -> ConfigTestFixtures.parse(patch));
+        }
     }
 
     @Test

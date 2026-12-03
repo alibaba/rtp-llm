@@ -189,7 +189,7 @@ class PrefillComputeTokensTest {
         var actual = endpoint.selectionSnapshot();
         var stale =
                 new PrefillEndpoint.SelectionSnapshot(
-                        actual.generationId() + 1, actual.resourceVersion(), 0L, 0L, 128, false);
+                        actual.generationId() + 1, actual.resourceVersion(), 0L, 0L, 128);
         assertEquals(
                 WorkerEndpoint.RegistrationStatus.VERSION_CONFLICT,
                 endpoint.tryRegisterSelection("request", stale, 10L, -1L).status());

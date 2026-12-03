@@ -41,13 +41,8 @@ public class PrefillEndpoint extends WorkerEndpoint
     private long resourceVersion;
     private long reportedUnknownRequests;
     private long reportedUnknownDurationMs;
-    private long unobservedRequests;
 
     private final int maxInflightRequests;
-
-    private final Long engineWaitingThreshold;
-
-    private long reportedWaitingRequests = -1L;
 
     private final PrefillTimePredictor predictor = new PrefillTimePredictor();
     private final CapacityNotifier capacityNotifier;
@@ -59,8 +54,6 @@ public class PrefillEndpoint extends WorkerEndpoint
         this.capacityNotifier = Objects.requireNonNull(capacityNotifier);
         var admission = config.getRouter().getRoles().getPrefill().getAdmission();
         maxInflightRequests = admission.getMaxInflightRequests();
-        var queue = config.getRouter().getRoles().getPrefill().engineQueueAdmission();
-        engineWaitingThreshold = queue == null ? null : queue.getWaitingThreshold();
     }
 
     public WorkerAdmissionCapacity requestCapacity() {
@@ -90,8 +83,7 @@ public class PrefillEndpoint extends WorkerEndpoint
                                 resourceVersion,
                                 currentComputeTokensLocked(),
                                 requests.size() + reportedUnknownRequests,
-                                maxInflightRequests,
-                                engineQueueBlocksAdmissionLocked());
+                                maxInflightRequests);
             }
             return selectionSnapshotCache;
         } finally {
@@ -114,8 +106,7 @@ public class PrefillEndpoint extends WorkerEndpoint
                 return new Registration<>(WorkerEndpoint.RegistrationStatus.UNAVAILABLE, null);
             if (getStatus().getGenerationId() != expected.generationId())
                 return new Registration<>(WorkerEndpoint.RegistrationStatus.VERSION_CONFLICT, null);
-            if (requests.size() + reportedUnknownRequests >= maxInflightRequests
-                    || engineQueueBlocksAdmissionLocked())
+            if (requests.size() + reportedUnknownRequests >= maxInflightRequests)
                 return Registration.rejected(RegistrationStatus.CAPACITY_FULL);
             long currentComputeTokens = currentComputeTokensLocked();
             // A registration followed by rollback can leave the ranking inputs unchanged.
@@ -133,7 +124,6 @@ public class PrefillEndpoint extends WorkerEndpoint
             record.predictedDurationMs = predictedDurationMs;
             record.registrationOrder = resourceVersion;
             requests.put(requestId, record);
-            unobservedRequests++;
             registeredComputeTokens += computeTokens;
             resourceVersion++;
             return new Registration<>(WorkerEndpoint.RegistrationStatus.REGISTERED, record);
@@ -330,7 +320,6 @@ public class PrefillEndpoint extends WorkerEndpoint
             reportedExtraComputeTokens = 0L;
             reportedUnknownRequests = 0L;
             reportedUnknownDurationMs = 0L;
-            unobservedRequests = 0L;
             resourceVersion++;
         } finally {
             stateLock().unlock();
@@ -385,7 +374,6 @@ public class PrefillEndpoint extends WorkerEndpoint
                 "Prefill compute-token count underflow");
         registeredComputeTokens -= entry.computeTokens;
         reportedExtraComputeTokens -= entry.reportedExtraComputeTokens;
-        if (!entry.observedByEngine) unobservedRequests--;
         resourceVersion++;
     }
 
@@ -411,8 +399,6 @@ public class PrefillEndpoint extends WorkerEndpoint
         long nowMs = clock.getAsLong();
         var finishedRequests = matchFinishedRequests(observation.finishedTasks());
         var engine = observation.engine();
-        long availableBefore = availableRequestSlotsLocked();
-        reportedWaitingRequests = engine.waitingQueryLen();
         var statuses =
                 new ArrayList<PrefillRequestStatus>(
                         finishedRequests.size() + engine.runningTaskList().size());
@@ -437,10 +423,6 @@ public class PrefillEndpoint extends WorkerEndpoint
         reportedExtraComputeTokens = 0L;
         for (var entry : requests.values()) {
             entry.reportedExtraComputeTokens = 0L;
-            if (entry.observedByEngine) {
-                entry.observedByEngine = false;
-                unobservedRequests++;
-            }
         }
         Set<String> unknown = new HashSet<>(), known = new HashSet<>();
         long unknownComputeTokens = 0L;
@@ -492,10 +474,6 @@ public class PrefillEndpoint extends WorkerEndpoint
                     reportedExtraComputeTokens += entry.reportedExtraComputeTokens;
                 }
                 if (entry.phase == RegistrationPhase.COMMITTED) {
-                    if (!entry.observedByEngine) {
-                        entry.observedByEngine = true;
-                        unobservedRequests--;
-                    }
                     statuses.add(new PrefillRequestStatus(entry, RequestEventType.ACTIVE, 0L));
                 }
             }
@@ -531,7 +509,6 @@ public class PrefillEndpoint extends WorkerEndpoint
         released |= unknownCount < reportedUnknownRequests;
         reportedUnknownRequests = unknownCount;
         reportedUnknownComputeTokens = unknownComputeTokens;
-        changed |= availableBefore != availableRequestSlotsLocked();
         if (changed) {
             resourceVersion++;
         }
@@ -561,20 +538,7 @@ public class PrefillEndpoint extends WorkerEndpoint
 
     private long availableRequestSlotsLocked() {
         long occupied = saturatedAdd(requests.size(), reportedUnknownRequests);
-        long slots = Math.max(0L, maxInflightRequests - occupied);
-        if (engineWaitingThreshold != null && reportedWaitingRequests >= 0) {
-            long headroom = engineWaitingThreshold - unobservedRequests;
-            if (reportedWaitingRequests > headroom) return 0L;
-            // Registration checks the current watermark before adding the next request.
-            slots = Math.min(slots, saturatedAdd(headroom - reportedWaitingRequests, 1L));
-        }
-        return slots;
-    }
-
-    private boolean engineQueueBlocksAdmissionLocked() {
-        return engineWaitingThreshold != null
-                && reportedWaitingRequests >= 0
-                && reportedWaitingRequests > engineWaitingThreshold - unobservedRequests;
+        return Math.max(0L, maxInflightRequests - occupied);
     }
 
     /**
@@ -602,10 +566,9 @@ public class PrefillEndpoint extends WorkerEndpoint
             long resourceVersion,
             long computeTokens,
             long outstandingRequests,
-            int maxInflightRequests,
-            boolean engineQueueBlocked) {
+            int maxInflightRequests) {
         public boolean admissionBlocked() {
-            return outstandingRequests >= maxInflightRequests || engineQueueBlocked;
+            return outstandingRequests >= maxInflightRequests;
         }
     }
 
@@ -633,7 +596,6 @@ public class PrefillEndpoint extends WorkerEndpoint
         private long reportedExtraComputeTokens;
 
         long lastObservedAtMs;
-        private boolean observedByEngine;
         private long predictedDurationMs = -1L;
         private long registrationOrder;
         private long runningObservedAtMs;

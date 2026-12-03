@@ -63,39 +63,6 @@ import static org.mockito.Mockito.when;
 class GlobalQueueProgressTest {
 
     @Test
-    void singlePlannerAlternatesCostRefreshWithRouting() throws Exception {
-        try (Fixture f = new Fixture(RoleType.PREFILL, false, true, 1)) {
-            var firstRefresh = new CountDownLatch(1);
-            var allowRefresh = new CountDownLatch(1);
-            var refreshCalls = new AtomicInteger();
-            when(f.router.estimateQueuedTokens(any(), nullable(String.class)))
-                    .thenAnswer(
-                            call -> {
-                                assertTrue(
-                                        Thread.currentThread()
-                                                .getName()
-                                                .startsWith("flexlb-global-planner-"));
-                                if (refreshCalls.incrementAndGet() == 1) {
-                                    firstRefresh.countDown();
-                                    assertTrue(allowRefresh.await(5, TimeUnit.SECONDS));
-                                }
-                                return java.util.OptionalLong.of(1);
-                            });
-            f.submit(1, "b");
-            await(firstRefresh);
-            for (long id = 2; id <= 8; id++) f.submit(id, "b");
-            var refreshesAtFirstSelection = new AtomicInteger(-1);
-            f.onSelection = id -> refreshesAtFirstSelection.compareAndSet(-1, refreshCalls.get());
-            allowRefresh.countDown();
-            awaitCondition(() -> f.admitted.size() == 8);
-            assertEquals(
-                    1,
-                    refreshesAtFirstSelection.get(),
-                    "routing must not wait for the entire estimate backlog");
-        }
-    }
-
-    @Test
     void retriesCapacityWithoutAnotherNotification() throws Exception {
         try (Fixture f = new Fixture(RoleType.PREFILL)) {
             long id = 19001L;
@@ -1204,23 +1171,16 @@ class GlobalQueueProgressTest {
         }
 
         private Fixture(RoleType role, boolean preempt) {
-            this(role, preempt, false, 2);
+            this(role, preempt, 2);
         }
 
-        private Fixture(RoleType role, boolean preempt, boolean costOrder, int planners) {
+        private Fixture(RoleType role, boolean preempt, int planners) {
             this.role = role;
             SchedulingTestConfig.useFifoQueue(config);
             if (preempt) {
                 SchedulingTestConfig.usePriorityQueue(config);
                 SchedulingTestConfig.allowVictim(config, PreemptionStage.DECODE_ENGINE_OWNED);
             }
-            if (costOrder)
-                config.queueScheduler()
-                        .getOrdering()
-                        .getPolicy()
-                        .setType(
-                                org.flexlb.config.scheduler.QueueOrderingConfig.PolicyType
-                                        .PREFILL_COST);
             when(config.getInternalRuntime().getQueuePlannerThreads()).thenReturn(planners);
             when(router.requestCapacities())
                     .thenAnswer(

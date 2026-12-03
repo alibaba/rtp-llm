@@ -174,14 +174,11 @@ UniConfig / Nacos 的 v5 部分更新示例：
 - `requestLifecycle`：dispatchTimeoutMs=60000、inactivityTimeoutMs=60000、
   engineVisibilityMultiplier=2.0；DIRECT/QUEUE 共用，VISIBILITY 只诊断。
 - `scheduler`：DIRECT 没有队列，不接受 ordering、扫描间隔等 QUEUE 字段。
-  QUEUE 的 ordering.priority.enabled 独立于 ordering.policy.type（FIFO / PREFILL_COST）；
+  QUEUE 的 ordering.priority.enabled 独立于 ordering.policy.type（FIFO）；
   抢占配置位于 priority.preemption，仅启用优先级时允许。
 - `router.roles.prefill`：remoteDiscount=0.2 为共同缓存折扣。
-  selection.type=COST_BASED 保留普通 cacheAffinity 与 costExpression（默认 computeTokens）；
-  selection.type=TOKEN_BALANCE 接受 minPrefixHitPercent=5，使用严格热缓存候选组。
-  admission.maxInflightRequests=128 两种策略通用，统计本地与 Engine 未覆盖请求。
-  admission.engineQueue 仅 TOKEN_BALANCE 使用，省略时默认 waitingThreshold=10；
-  超水位立即阻止准入，不配置没有实际消费方的持续拥塞计时。
+  selection.type=COST_BASED 保留普通 cacheAffinity 与 costExpression（默认 computeTokens）。
+  admission.maxInflightRequests=128，统计本地与 Engine 未覆盖请求。
   没有计算量硬上限或缓存亲和计算量上限；Encoder 仍使用 maxRequests。
 - `router.roles.decode.costEstimator.expression` 默认 running_size，对齐目标 commit；
   显式 kvcache_used_ratio 保留 KV 使用率排序。组选择、可用性和 KV 约束保持独立。

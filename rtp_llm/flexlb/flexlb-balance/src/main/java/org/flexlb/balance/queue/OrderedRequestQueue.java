@@ -14,18 +14,17 @@ import java.util.function.Predicate;
 import static com.google.common.base.Preconditions.checkState;
 
 /**
- * Maintains the model queue with optional priority buckets and a separate FIFO or Prefill-cost order.
+ * Maintains the model queue with optional priority buckets and FIFO ordering within each priority.
  *
  * <p>The QueuedRequestScheduler lock is the sole synchronization boundary. Private
  * nodes let completion and cancellation unlink an arbitrary request
- * in O(1) without leaving a removed entry behind a blocked head. FIFO and priority scans keep a cursor. Prefill cost ranks a fresh queue snapshot.</p>
+ * in O(1) without leaving a removed entry behind a blocked head. Scans keep a cursor per bucket.</p>
  */
 public final class OrderedRequestQueue implements SchedulingQueue {
     private static final int PRIORITY_LEVELS = PriorityNormalizer.MAX_PRIORITY + 1;
 
     private final boolean priorityOrdering;
 
-    private final PrefillCostOrder costOrder;
     private final Comparator<RequestContext> order;
     private final Bucket[] buckets;
     private final BitSet pendingPriorities = new BitSet(PRIORITY_LEVELS);
@@ -35,10 +34,6 @@ public final class OrderedRequestQueue implements SchedulingQueue {
     private long nextSequence;
 
     public OrderedRequestQueue(boolean priorityOrdering) {
-        this(priorityOrdering, false);
-    }
-
-    public OrderedRequestQueue(boolean priorityOrdering, boolean costOrder) {
         this.priorityOrdering = priorityOrdering;
         this.order =
                 priorityOrdering
@@ -47,7 +42,6 @@ public final class OrderedRequestQueue implements SchedulingQueue {
                                 .thenComparingLong(RequestContext::getPlacementSequence)
                         : Comparator.comparingLong(RequestContext::getPlacementSequence);
         this.buckets = new Bucket[priorityOrdering ? PRIORITY_LEVELS : 1];
-        this.costOrder = costOrder ? new PrefillCostOrder(priorityOrdering, order) : null;
     }
 
     public void add(RequestContext request) {
@@ -75,15 +69,12 @@ public final class OrderedRequestQueue implements SchedulingQueue {
     }
 
     /**
-     * Scan FIFO or priority order within the budget, or rank the full prefill cost snapshot.
+     * Scan FIFO or priority order within the budget.
      * Eligibility may remove entries, but must not requeue an already selected entry.
      */
     public List<RequestContext> scanForPlanningCandidates(
             int candidateLimit, int scanBudget, Predicate<RequestContext> eligible) {
         if (candidateLimit <= 0) return List.of();
-        if (costOrder != null) {
-            return costOrder.select(List.copyOf(members.keySet()), candidateLimit, eligible);
-        }
         var selected = new ArrayList<RequestContext>(Math.min(candidateLimit, members.size()));
         while (scanBudget > 0 && selected.size() < candidateLimit && !pendingPriorities.isEmpty()) {
             var request = nextRequestToScan();
@@ -99,7 +90,6 @@ public final class OrderedRequestQueue implements SchedulingQueue {
     }
 
     public void beginScan() {
-        if (costOrder != null) return;
         for (int index = 0; index < buckets.length; index++) {
             var bucket = buckets[index];
             if (bucket == null) continue;
@@ -127,7 +117,6 @@ public final class OrderedRequestQueue implements SchedulingQueue {
     public boolean remove(RequestContext request) {
         Node entry = members.remove(request);
         if (entry == null) return false;
-        if (costOrder != null) costOrder.remove(request);
         int index = bucketIndex(request);
         Bucket bucket = buckets[index];
         bucket.remove(entry);
@@ -145,13 +134,7 @@ public final class OrderedRequestQueue implements SchedulingQueue {
         return order;
     }
 
-    @Override
-    public List<EstimateRequest> estimates(int limit) {
-        return costOrder == null ? List.of() : costOrder.estimates(limit);
-    }
-
     public void retry(RequestContext request) {
-        if (costOrder != null) return;
         var entry = members.get(request);
         if (entry == null) return;
         int index = bucketIndex(request);
@@ -182,10 +165,6 @@ public final class OrderedRequestQueue implements SchedulingQueue {
         bucket.insert(entry, restoring);
         members.put(request, entry);
         priorityCounts[SchedulingQueue.priority(request)]++;
-        if (costOrder != null) {
-            costOrder.add(request);
-            return;
-        }
         if (bucket.nextToScan == null
                 || request.getPlacementSequence()
                         < bucket.nextToScan.request.getPlacementSequence()) {

@@ -55,7 +55,6 @@ public class QueuedRequestScheduler extends AbstractRequestScheduler {
 
     private boolean started;
     private long preemptionVersion;
-    private boolean refreshBeforePlanning = true;
     private volatile boolean stopped;
 
     public QueuedRequestScheduler(
@@ -346,22 +345,6 @@ public class QueuedRequestScheduler extends AbstractRequestScheduler {
             if (tasks.isEmpty()) tasks = new ArrayList<>();
             tasks.add(task);
         }
-        if (!stopped
-                && tasks.size() < slots
-                && (slots - tasks.size() > 1 || refreshBeforePlanning)) {
-            for (var ticket : orderedQueue.estimates(Math.max(1, (slots - tasks.size()) / 2))) {
-                var request = ticket.request();
-                if (executing.containsKey(request)) {
-                    ticket.complete(java.util.OptionalLong.empty());
-                    continue;
-                }
-                var task = new SchedulingTask(request, () -> refreshEstimate(ticket), null);
-                refreshBeforePlanning = false;
-                executing.put(request, task);
-                if (tasks.isEmpty()) tasks = new ArrayList<>();
-                tasks.add(task);
-            }
-        }
         int remaining = slots - tasks.size();
         if (!stopped && remaining > 0) {
             long nowMs = System.currentTimeMillis();
@@ -377,8 +360,6 @@ public class QueuedRequestScheduler extends AbstractRequestScheduler {
                                             && !hasPendingPreemption(request, preemptionWork)
                                             && canPlan(request, nowMs)
                                             && waitingRequests.canSchedule(request));
-            // Finish the budgeted scan before assigning the sole free slot to another refresh.
-            if (!orderedQueue.hasUnscannedRequests()) refreshBeforePlanning = true;
             for (var request : candidates) {
                 if (!waitingRequests.tryStartRetry(request)) {
                     orderedQueue.retry(request);
@@ -391,26 +372,6 @@ public class QueuedRequestScheduler extends AbstractRequestScheduler {
             }
         }
         return tasks;
-    }
-
-    private void refreshEstimate(SchedulingQueue.EstimateRequest ticket) {
-        java.util.OptionalLong estimate = java.util.OptionalLong.empty();
-        try {
-            if (!stopped && !ticket.request().isResponseDone())
-                estimate =
-                        java.util.Objects.requireNonNull(
-                                router.estimateQueuedTokens(
-                                        ticket.request(), ticket.request().getRoutingGroup()));
-        } catch (RuntimeException failure) {
-            org.flexlb.util.Logger.warn("Prefill ordering estimate unavailable", failure);
-        } finally {
-            lock.lock();
-            try {
-                ticket.complete(estimate);
-            } finally {
-                lock.unlock();
-            }
-        }
     }
 
     private static boolean hasPendingPreemption(
@@ -561,8 +522,7 @@ public class QueuedRequestScheduler extends AbstractRequestScheduler {
                 try {
                     if (!stopped
                             && orderedQueue.contains(request)
-                            && waitingRequests.park(
-                                    request, result.blocker(), result.candidateGenerations()))
+                            && waitingRequests.park(request, result.blocker()))
                         orderedQueue.beginScan();
                 } finally {
                     lock.unlock();

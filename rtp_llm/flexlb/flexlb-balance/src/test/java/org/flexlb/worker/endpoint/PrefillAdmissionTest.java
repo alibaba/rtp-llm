@@ -1,7 +1,6 @@
 package org.flexlb.worker.endpoint;
 
 import org.flexlb.config.FlexlbConfig;
-import org.flexlb.config.routing.RoutingConfig;
 import org.flexlb.config.service.RoleType;
 import org.flexlb.worker.status.WorkerStatusResponse;
 import org.junit.jupiter.api.Test;
@@ -15,48 +14,22 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Checks atomic request admission, Engine headroom and visibility prediction.
+ * Checks atomic request admission, capacity tracking and visibility prediction.
  */
 class PrefillAdmissionTest {
     @Test
-    void largeEngineWatermarkCannotOverflowTheRetryBudget() {
-        var config = new FlexlbConfig();
-        var prefill = config.getRouter().getRoles().getPrefill();
-        prefill.getSelection().setType(RoutingConfig.PrefillSelectionType.TOKEN_BALANCE);
-        var queue = new RoutingConfig.EngineQueueConfig();
-        queue.setWaitingThreshold(Long.MAX_VALUE);
-        prefill.getAdmission().setEngineQueue(queue);
-        var status = EndpointTestSupport.workerStatus(RoleType.PREFILL, "127.0.0.1", 8080, 8081);
-        var endpoint = new PrefillEndpoint(status, config, new CapacityNotifier());
+    void schedulingCapacityTracksInflightAndEngineRequests() {
+        var endpoint = endpoint(128);
         try {
-            report(endpoint, 0, 0);
             assertEquals(128L, endpoint.requestCapacity().availableRequests());
+            var before = endpoint.requestCapacity();
             var registration =
                     endpoint.tryRegisterSelection("first", endpoint.selectionSnapshot(), 0, -1L)
                             .value();
             assertEquals(127L, endpoint.requestCapacity().availableRequests());
+            assertTrue(endpoint.requestCapacity().revision() > before.revision());
             endpoint.rollbackSelection(registration);
             assertEquals(128L, endpoint.requestCapacity().availableRequests());
-        } finally {
-            EndpointTestSupport.closeAndWait(endpoint);
-        }
-    }
-
-    @Test
-    void schedulingCapacityUsesCountAndEngineQueueHeadroom() {
-        var endpoint = endpoint(128, true);
-        try {
-            report(endpoint, 10, 0);
-            var available = endpoint.requestCapacity();
-            assertEquals(1L, available.availableRequests());
-            var registration =
-                    endpoint.tryRegisterSelection(
-                                    "last-headroom", endpoint.selectionSnapshot(), 0, -1L)
-                            .value();
-            assertEquals(0L, endpoint.requestCapacity().availableRequests());
-            assertTrue(endpoint.requestCapacity().revision() > available.revision());
-            endpoint.rollbackSelection(registration);
-            assertEquals(1L, endpoint.requestCapacity().availableRequests());
             report(endpoint, -1, 127);
             assertEquals(1L, endpoint.requestCapacity().availableRequests());
             report(endpoint, -1, 128);
@@ -68,7 +41,7 @@ class PrefillAdmissionTest {
 
     @Test
     void concurrentZeroCostRequestsStillConsumeOneSlotEach() throws Exception {
-        var endpoint = endpoint(1, false);
+        var endpoint = endpoint(1);
         try (var workers = Executors.newFixedThreadPool(2)) {
             var snapshot = endpoint.selectionSnapshot();
             var start = new CountDownLatch(1);
@@ -102,35 +75,8 @@ class PrefillAdmissionTest {
     }
 
     @Test
-    void unobservedRegistrationConsumesEngineWaitingHeadroom() {
-        var endpoint = endpoint(128, true);
-        try {
-            report(endpoint, 10, 0);
-            var first =
-                    endpoint.tryRegisterSelection("first", endpoint.selectionSnapshot(), 0, -1L);
-            assertEquals(WorkerEndpoint.RegistrationStatus.REGISTERED, first.status());
-            assertEquals(
-                    WorkerEndpoint.RegistrationStatus.CAPACITY_FULL,
-                    endpoint.tryRegisterSelection("second", endpoint.selectionSnapshot(), 0, -1L)
-                            .status());
-            endpoint.rollbackSelection(first.value());
-            assertFalse(endpoint.selectionSnapshot().admissionBlocked());
-            report(endpoint, -1, 0);
-            for (int i = 0; i < 12; i++) {
-                assertEquals(
-                        WorkerEndpoint.RegistrationStatus.REGISTERED,
-                        endpoint.tryRegisterSelection(
-                                        "unknown-" + i, endpoint.selectionSnapshot(), 0, -1L)
-                                .status());
-            }
-        } finally {
-            EndpointTestSupport.closeAndWait(endpoint);
-        }
-    }
-
-    @Test
     void engineRequestsWithoutLocalRecordsConsumeCountCapacity() {
-        var endpoint = endpoint(2, false);
+        var endpoint = endpoint(2);
         try {
             report(endpoint, 0, 2);
             assertTrue(endpoint.selectionSnapshot().admissionBlocked());
@@ -143,94 +89,40 @@ class PrefillAdmissionTest {
 
     @Test
     void identicalReportsRenewActivityWithoutCapacityNotifications() {
-        for (boolean queue : new boolean[] {false, true}) {
-            var endpoint = endpoint(128, queue);
-            var changes = new java.util.concurrent.atomic.AtomicInteger();
-            var activity = new java.util.concurrent.atomic.AtomicInteger();
-            var notifier =
-                    (CapacityNotifier)
-                            org.springframework.test.util.ReflectionTestUtils.getField(
-                                    endpoint, "capacityNotifier");
-            notifier.addListener(ignored -> changes.incrementAndGet());
-            try {
-                report(endpoint, 0, 0);
-                assertEquals(0, changes.get());
-                var registration =
-                        endpoint.tryRegisterSelection(
-                                        "active", endpoint.selectionSnapshot(), 100, 100)
-                                .value();
-                assertEquals(
-                        WorkerEndpoint.CommitStatus.COMMITTED,
-                        endpoint.confirmSelection(
-                                registration, event -> activity.incrementAndGet(), 1));
-                var task = new org.flexlb.worker.status.TaskInfo();
-                task.setRequestId("active");
-                task.setInputLength(100);
-                task.setPhase(org.flexlb.worker.status.TaskPhase.RUNNING);
-                var response = new WorkerStatusResponse();
-                response.setAlive(true);
-                response.setRunningQueryLen(1);
-                response.setRunningTaskInfo(java.util.Map.of("active", task));
-                EndpointTestSupport.applyStatus(endpoint, response).run();
-                changes.set(0);
-                activity.set(0);
-                var snapshot = endpoint.selectionSnapshot();
-                for (int i = 0; i < 5; i++)
-                    EndpointTestSupport.applyStatus(endpoint, response).run();
-                assertEquals(0, changes.get());
-                assertEquals(5, activity.get());
-                org.junit.jupiter.api.Assertions.assertSame(snapshot, endpoint.selectionSnapshot());
-            } finally {
-                EndpointTestSupport.closeAndWait(endpoint);
-            }
-        }
-    }
-
-    @Test
-    void additionalQueueHeadroomNotifiesWhileAdmissionRemainsOpen() {
-        var endpoint = endpoint(128, true);
+        var endpoint = endpoint(128);
         var changes = new java.util.concurrent.atomic.AtomicInteger();
+        var activity = new java.util.concurrent.atomic.AtomicInteger();
         var notifier =
                 (CapacityNotifier)
                         org.springframework.test.util.ReflectionTestUtils.getField(
                                 endpoint, "capacityNotifier");
+        notifier.addListener(ignored -> changes.incrementAndGet());
         try {
-            report(endpoint, 10, 1);
-            notifier.addListener(ignored -> changes.incrementAndGet());
-            var before = endpoint.requestCapacity();
-            report(endpoint, 9, 2);
-            assertFalse(endpoint.selectionSnapshot().admissionBlocked());
-            assertEquals(1L, before.availableRequests());
-            assertEquals(2L, endpoint.requestCapacity().availableRequests());
-            assertTrue(endpoint.requestCapacity().revision() > before.revision());
-            assertEquals(1, changes.get());
-            report(endpoint, 9, 2);
-            assertEquals(1, changes.get());
-        } finally {
-            EndpointTestSupport.closeAndWait(endpoint);
-        }
-    }
-
-    @Test
-    void waitingWatermarkChangesNotifyEvenWhenTotalRequestsStayTheSame() {
-        var endpoint = endpoint(128, true);
-        var changes = new java.util.concurrent.atomic.AtomicInteger();
-        var notifier =
-                (CapacityNotifier)
-                        org.springframework.test.util.ReflectionTestUtils.getField(
-                                endpoint, "capacityNotifier");
-        try {
-            report(endpoint, 10, 1);
-            notifier.addListener(ignored -> changes.incrementAndGet());
-            assertFalse(endpoint.selectionSnapshot().admissionBlocked());
-            report(endpoint, 11, 0);
-            assertTrue(endpoint.selectionSnapshot().admissionBlocked());
-            assertEquals(1, changes.get());
-            report(endpoint, 11, 0);
-            assertEquals(1, changes.get());
-            report(endpoint, 10, 1);
-            assertFalse(endpoint.selectionSnapshot().admissionBlocked());
-            assertEquals(2, changes.get());
+            report(endpoint, 0, 0);
+            assertEquals(0, changes.get());
+            var registration =
+                    endpoint.tryRegisterSelection("active", endpoint.selectionSnapshot(), 100, 100)
+                            .value();
+            assertEquals(
+                    WorkerEndpoint.CommitStatus.COMMITTED,
+                    endpoint.confirmSelection(
+                            registration, event -> activity.incrementAndGet(), 1));
+            var task = new org.flexlb.worker.status.TaskInfo();
+            task.setRequestId("active");
+            task.setInputLength(100);
+            task.setPhase(org.flexlb.worker.status.TaskPhase.RUNNING);
+            var response = new WorkerStatusResponse();
+            response.setAlive(true);
+            response.setRunningQueryLen(1);
+            response.setRunningTaskInfo(java.util.Map.of("active", task));
+            EndpointTestSupport.applyStatus(endpoint, response).run();
+            changes.set(0);
+            activity.set(0);
+            var snapshot = endpoint.selectionSnapshot();
+            for (int i = 0; i < 5; i++) EndpointTestSupport.applyStatus(endpoint, response).run();
+            assertEquals(0, changes.get());
+            assertEquals(5, activity.get());
+            org.junit.jupiter.api.Assertions.assertSame(snapshot, endpoint.selectionSnapshot());
         } finally {
             EndpointTestSupport.closeAndWait(endpoint);
         }
@@ -238,7 +130,7 @@ class PrefillAdmissionTest {
 
     @Test
     void completionDurationIncludesPrecedingWorkAndIgnoresLaterArrivals() {
-        var endpoint = endpoint(128, false);
+        var endpoint = endpoint(128);
         try {
             var first =
                     endpoint.tryRegisterSelection("first", endpoint.selectionSnapshot(), 100, 100)
@@ -259,7 +151,7 @@ class PrefillAdmissionTest {
 
     @Test
     void engineWorkCorrectsCacheOverestimatesWithoutDoubleCharging() {
-        var endpoint = endpoint(128, false);
+        var endpoint = endpoint(128);
         try {
             var registration =
                     endpoint.tryRegisterSelection("known", endpoint.selectionSnapshot(), 20, -1L)
@@ -315,16 +207,10 @@ class PrefillAdmissionTest {
         }
     }
 
-    private static PrefillEndpoint endpoint(int limit, boolean queue) {
+    private static PrefillEndpoint endpoint(int limit) {
         var config = new FlexlbConfig();
         var admission = config.getRouter().getRoles().getPrefill().getAdmission();
         admission.setMaxInflightRequests(limit);
-        if (queue)
-            config.getRouter()
-                    .getRoles()
-                    .getPrefill()
-                    .getSelection()
-                    .setType(RoutingConfig.PrefillSelectionType.TOKEN_BALANCE);
         var status = EndpointTestSupport.workerStatus(RoleType.PREFILL, "127.0.0.1", 8080, 8081);
         var endpoint = new PrefillEndpoint(status, config, new CapacityNotifier());
         report(endpoint, 0, 0);

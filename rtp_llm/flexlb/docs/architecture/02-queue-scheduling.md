@@ -10,7 +10,7 @@ AbstractRequestScheduler 负责注册、期限、取消、响应及资源清理�
 具体调度器负责启动选址以及容量不足时的拒绝、等待或抢占策略。
 
 - DIRECT 立即进行一次选址，成功后返回路由；无法接纳时返回对应拒绝。
-- QUEUE 独立组合 priority.enabled 与 policy.type（FIFO / PREFILL_COST），成功后立即返回路由。
+- QUEUE 独立组合 priority.enabled 与 policy.type（FIFO），成功后立即返回路由。
   没有可用机器或容量不足时保留全局队列成员，等待节点或容量变化再尝试。
   请求到期、取消或停止接纳后结束等待。
 
@@ -21,27 +21,25 @@ Scheduler 用 executing 记录尚未结束的任务，队列成员和任务各�
 取消移除队列成员，但执行记录保留到选址或抢占结果清理结束，期间不会重复选路。
 容量不足的请求由 CapacityWaitQueue 按角色、分组暂停，仍留在排序队列。容量变化只触发重新扫描；
 Scheduler 按现有排序选出请求，在登记选路任务的同一把锁下扣重试额度。
-CapacityKey 只标识角色、分组和可选端点，不包含候选集合。SelectionResult 携带本次选路的候选代际提示，
-CapacityWaitQueue 的 Waiter 按请求保存；重新挂起时更新，取消或离开等待时清除。
+CapacityKey 只标识角色、分组和可选端点。
 返回 RETRY 时结清本次额度，再等待重新派发。整组满载的周期探测额度归该等待分组，和 Worker 额度分别消费。
-容量通知按现有队列顺序触发重试检查。候选提示只决定先尝试哪份预算；实际选路仍重新查询 cache。
+容量通知按现有队列顺序触发重试检查；实际选路重新查询 cache。
 调度器收到 Endpoint 的容量通知后，读取同一资源版本下的剩余请求名额；共享同一 Worker 的等待域共同消耗这份重试预算，
-重复或晚到的旧版本通知不会增加名额。Prefill 预算同时受请求数与 Engine 队列水位限制；Decode 的请求数预算
+重复或晚到的旧版本通知不会增加名额。Prefill 预算受请求数上限限制；Decode 的请求数预算
 不能替代按请求进行的 KV 准入检查。实际容量仍由 Endpoint 在登记时核对，不把重试预算当作资源预留。
 一次重试在分配选路线程时消耗预算，任务结束不补发当前版本的名额。容量刷新会计入仍在选路的请求，
 旧版本的尝试结束时按结果结清；本次失败重新挂起时会处理期间到达的容量变化。
 每隔 capacityCheckIntervalMs（默认 100ms）在调度锁外重新读取各 Worker 的本地容量快照，
 补偿漏通知。周期快照与通知用 Worker 资源版本合并到同一份预算。采样期间如果收到了新 Worker 的容量通知，
 调度保留快照里缺席的预算并继续派发，下一次完整采样再清理缺席的 Worker。
-排序队列按当前策略检查可派发请求。有旧候选提示时，优先用匹配候选的预算；
-没有匹配的预算时可用同一等待范围内其他 Worker 的额度。容量通知与周期检查使用同一规则。
+排序队列按当前策略检查可派发请求，容量通知与周期检查使用同一规则。
 每个组按请求顺序处理一轮固定的等待集合；失败请求和新进入等待的请求留到下一轮，
 不遮住本轮尚未尝试的请求，也不让持续到来的请求无限延长本轮。容量通知和周期检查
 继续未完成的一轮，本轮结束后按优先级和先后顺序开始下一轮。没有请求空位时，每个 role/group 每轮只共享一次控制检查，用于恢复抢占或尚未观察到的容量变化；
 这不是 Engine 接纳名额。任务完成不会补发容量重试额度。
-plannerCount 限制并行调度任务，executing 统计已安排但未结束的选路、抢占恢复和估计刷新任务。
+plannerCount 限制并行调度任务，executing 统计已安排但未结束的选路和抢占恢复任务。
 容量重试从剩余线程名额内取出。FIFO（含优先级排序）按 `ceil(remaining × scanBudgetMultiplier)`
-检查队列条目，默认倍率为 2。PREFILL_COST 检查整条队列的可派发请求，用堆保留前 `remaining` 个候选。
+检查队列条目，默认倍率为 2。
 首次选路负责识别候选及启动抢占，已在容量等待中的请求实际派发前再扣重试额度。
 planner 处理完选路结果后释放执行名额并通知调度线程。调度线程按当时可用的名额补派任务。
 抢占结果回调先使结果可读，再通知调度线程。调度线程在调度锁内检查是否有空闲名额和就绪动作，
@@ -53,7 +51,7 @@ planner 处理完选路结果后释放执行名额并通知调度线程。调度
 RequestRouteSelector 选择所需角色并登记资源，部分角色失败时撤销已取得的登记。
 完整路由构造后直接交给 Scheduler；executeRouteSelection 统一将资源关联到 Context，
 再校验端点并提交或回滚。Selector 和路由发布入口不重复关联 Context。
-PrefillEndpoint 在登记时检查当前代际、工作量、请求数上限及适用的 Engine 队列水位；
+PrefillEndpoint 在登记时检查当前代际、工作量和请求数上限；
 DecodeEndpoint 独立检查 KV 和请求容量。
 
 选址成功后，Scheduler 在请求锁内再次核对期限、取消和精确选址身份，
@@ -73,17 +71,10 @@ PrefillTimePredictor 只计算 computeTokens：
     computeTokens = max(0, inputTokens - effectiveCacheHitTokens)
 
 Endpoint 按请求保存已登记的 compute tokens。
-选址的评分与准入分别处理：普通 COST_BASED 保留当前 cache affinity；TOKEN_BALANCE 每次选路按当前 cache 查询结果确定热缓存候选组。
-最大命中量与候选代际一次计算形成 CacheCandidates，节点选择与阻塞结果共用这份事实；没有独立的重试候选策略。
+选址的评分与准入分别处理：COST_BASED 支持可选 cacheAffinity，满载时可回退其他可接纳节点。
 统一请求数上限默认 128，Engine 已有但本地未知的请求也计入；没有计算量硬上限。
-Engine 队列准入属于 TOKEN_BALANCE，默认 waitingThreshold=10。
-waiting > threshold - unobserved 时立即阻止新增；没有单独的持续拥塞计时配置。
 
-OrderedRequestQueue 保存唯一成员索引并直接提供 FIFO 顺序；启用成本排序时组合 PrefillCostOrder。
-PREFILL_COST 按 compute/input 的精确比例、compute、input、入队顺序排序；优先级启用时先比较 priority。
-可派候选的估计有未知时按优先级和入队顺序派发。不同成本或优先级的候选可以并行选路，排序决定派发顺序。
-估计刷新复用有限 planner 名额，缓存查询在调度锁外执行，旧刷新票据不能回写恢复后的新队列成员。
-热缓存候选代际只作为请求级唤醒提示，不参与容量等待域的身份。
+OrderedRequestQueue 保存唯一成员索引并提供 FIFO 或按优先级分桶的 FIFO 顺序。
 
 requestLifecycle 位于顶层：dispatchTimeoutMs 默认 60000，DIRECT/QUEUE 都从入口计到路由提交；
 inactivityTimeoutMs 默认 60000，从提交开始，仅匹配该路由的 Engine 请求反馈续期。

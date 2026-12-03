@@ -89,7 +89,7 @@ class SchedulerExecutionTest {
             RequestProtocolTestSupport.submitForManualPlacement(lifecycle, waiter);
             scheduler.scheduleRequest(first);
             scheduler.scheduleRequest(waiter);
-            waiting.park(waiter, worker, Set.of());
+            waiting.park(waiter, worker);
             notifications.notifyChanged(endpoint);
 
             ReflectionTestUtils.invokeMethod(scheduler, "chooseTasks", false, checksToSchedule);

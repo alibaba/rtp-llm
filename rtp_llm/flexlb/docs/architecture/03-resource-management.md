@@ -22,7 +22,7 @@ Endpoint 查询统一为 `endpoints(role, group)` 和 `getEndpoint(role, address
 group 为 null 时包含全部分组；后者只查当前地址映射。角色策略负责读取容量快照，并在登记前检查接纳状态及代际。
 监控直接遍历同一列表，不再构造统计专用的节点 Map。
 
-PrefillEndpoint.SelectionSnapshot 包含 generationId、resourceVersion、computeTokens、outstandingRequests、maxInflightRequests 和 engineQueueBlocked。
+PrefillEndpoint.SelectionSnapshot 包含 generationId、resourceVersion、computeTokens、outstandingRequests 和 maxInflightRequests。
 快照按现有资源版本和代际复用，资源未变时不重复创建。策略读取快照比较工作量，
 tryRegisterSelection 在 Endpoint 状态锁内检查代际、当前工作量和剩余容量，
 登记后立即计入工作量。冲突时重新选择，容量不足时尝试其他候选；没有候选则等待容量变化。

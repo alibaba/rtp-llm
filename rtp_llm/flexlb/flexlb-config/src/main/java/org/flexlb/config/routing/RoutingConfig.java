@@ -50,14 +50,6 @@ public final class RoutingConfig {
         private double remoteDiscount = 0.2;
         private PrefillSelectionConfig selection = new PrefillSelectionConfig();
         private PrefillAdmissionConfig admission = new PrefillAdmissionConfig();
-
-        @JsonIgnore
-        public EngineQueueConfig engineQueueAdmission() {
-            if (admission.getEngineQueue() != null) return admission.getEngineQueue();
-            return selection.getType() == PrefillSelectionType.TOKEN_BALANCE
-                    ? new EngineQueueConfig()
-                    : null;
-        }
     }
 
     /**
@@ -69,31 +61,19 @@ public final class RoutingConfig {
         private PrefillSelectionType type = PrefillSelectionType.COST_BASED;
         private String costExpression = "computeTokens";
         private CacheAffinityConfig cacheAffinity;
-        private double minPrefixHitPercent = 5;
     }
 
     public enum PrefillSelectionType {
-        COST_BASED,
-        TOKEN_BALANCE
+        COST_BASED
     }
 
     /**
-     * Bounds outstanding Prefill registrations and optionally accounts for Engine waiting pressure.
+     * Bounds outstanding Prefill registrations per worker.
      */
     @Getter
     @Setter
     public static final class PrefillAdmissionConfig {
         private int maxInflightRequests = 128;
-        private EngineQueueConfig engineQueue;
-    }
-
-    /**
-     * Configures the Engine waiting watermark for TOKEN_BALANCE.
-     */
-    @Getter
-    @Setter
-    public static final class EngineQueueConfig {
-        private long waitingThreshold = 10;
     }
 
     /**
