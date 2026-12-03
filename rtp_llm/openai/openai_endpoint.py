@@ -399,6 +399,24 @@ class OpenaiEndpoint(object):
             config.max_new_tokens = backend_max_new_tokens
         elif request.max_tokens != None:
             config.max_new_tokens = request.max_tokens
+        if (
+            getattr(self, "_glm_loop_checkpoint", False)
+            and config.thinking_mode == ThinkingMode.ENABLED
+            and request.thinking_budget is None
+            and (
+                request.extra_configs is None
+                or "max_thinking_tokens" not in request.extra_configs.model_fields_set
+            )
+        ):
+            # Native GLM5.4 has no implicit 32K reasoning cap. Match the
+            # completion allowance unless the deployment supplies a budget;
+            # otherwise the grammar can force </think> into a valid long answer.
+            budget = getattr(self.generate_env_config, "max_thinking_tokens", None)
+            config.max_thinking_tokens = (
+                config.max_new_tokens
+                if budget is None
+                else INT32_MAX if int(budget) < 0 else int(budget)
+            )
         config.add_thinking_params(
             self.tokenizer,
             self.generate_env_config,

@@ -4261,6 +4261,63 @@ class GlmLoopToolRendererTest(IsolatedAsyncioTestCase):
                 self.assertEqual(choices[-1].finish_reason, FinisheReason.tool_calls)
 
 
+    def test_glm54_default_thinking_budget_tracks_completion_cap(self):
+        for multimodal in (False, True):
+            for extra in (None, {"top_k": 1}):
+                for caps, expected in (
+                    ({"max_tokens": 262144}, 262144),
+                    ({"max_completion_tokens": 131072}, 131072),
+                    ({"max_tokens": 262144, "max_completion_tokens": 65536}, 65536),
+                ):
+                    with self.subTest(multimodal=multimodal, extra=extra, caps=caps):
+                        endpoint = self._make_endpoint(True, multimodal, native_text=True)
+                        request = ChatCompletionRequest.model_validate({
+                            "messages": [{"role": "user", "content": "question"}],
+                            "enable_thinking": True, "reasoning_effort": "max",
+                            "extra_configs": extra, **caps,
+                        })
+                        before = request.model_dump()
+                        inputs = endpoint.render_chat(request)
+                        config = endpoint._extract_generation_config(request, inputs.input_ids)
+                        self.assertEqual(config.max_new_tokens, expected)
+                        self.assertEqual(config.max_thinking_tokens, expected)
+                        self.assertEqual(request.model_dump(), before)
+
+    def test_glm54_thinking_budget_preserves_explicit_precedence(self):
+        cases = (
+            (None, {}, None, 262144),
+            (19, {}, None, 19),
+            (-1, {}, None, 2147483647),
+            (19, {"top_k": 1}, None, 19),
+            (19, {"max_thinking_tokens": 11}, None, 11),
+            (19, {"max_thinking_tokens": 11}, 7, 7),
+            (19, {}, -1, 2147483647),
+            (None, {}, 0, 0),
+        )
+        for env_budget, extra, request_budget, expected in cases:
+            with self.subTest(env=env_budget, extra=extra, budget=request_budget):
+                endpoint = self._make_endpoint(True, native_text=True)
+                endpoint.generate_env_config.max_thinking_tokens = env_budget
+                request = ChatCompletionRequest.model_validate({
+                    "messages": [{"role": "user", "content": "question"}],
+                    "enable_thinking": True, "max_tokens": 262144,
+                    "extra_configs": extra, "thinking_budget": request_budget,
+                })
+                inputs = endpoint.render_chat(request)
+                config = endpoint._extract_generation_config(request, inputs.input_ids)
+                self.assertEqual(config.max_thinking_tokens, expected)
+
+    def test_other_checkpoint_keeps_default_thinking_budget(self):
+        endpoint = self._make_endpoint(False)
+        request = ChatCompletionRequest.model_validate({
+            "messages": [{"role": "user", "content": "question"}],
+            "enable_thinking": True, "max_tokens": 262144,
+        })
+        inputs = endpoint.render_chat(request)
+        config = endpoint._extract_generation_config(request, inputs.input_ids)
+        self.assertEqual(config.max_thinking_tokens, 32000)
+
+
 class FrontendMetricRendererTest(IsolatedAsyncioTestCase):
     async def test_private_observer_preserves_config_and_closes_raw_stream(self):
         from types import SimpleNamespace
