@@ -914,10 +914,15 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
         if state is None:
             if loop_draft:
                 attention = get_attention_inputs_value(inputs)
-                if isinstance(attention, Mapping) and set(attention) == {
-                    "default",
-                    "indexer_kv",
-                }:
+                # The graph runner shares the target's tagged input map with
+                # MTP. Draft owns only default/indexer caches, not loop SWA.
+                # Accept that one known target-only tag without mutating the
+                # shared inputs; unknown or missing tags still fail below.
+                draft_tags = {"default", "indexer_kv"}
+                if isinstance(attention, Mapping) and set(attention) in (
+                    draft_tags,
+                    draft_tags | {"loop_swa_kv"},
+                ):
                     return self._create_tagged_fmha(
                         attention,
                         force_sparse_prefill=True,

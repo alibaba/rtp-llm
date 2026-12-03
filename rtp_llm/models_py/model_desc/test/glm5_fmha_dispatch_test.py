@@ -722,6 +722,46 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
         self.assertEqual(primary.kv_cache_kernel_block_id.tolist(), [[1, 2, 5]])
         self.assertIs(routes["indexer_kv"].attn_inputs, indexer)
 
+    def test_loop_draft_graph_ignores_only_target_swa_tag(self):
+        model = GenericMoeMTPModel.__new__(GenericMoeMTPModel)
+        nn.Module.__init__(model)
+        model.config = SimpleNamespace(
+            _glm_loop_checkpoint=True,
+            is_mtp=True,
+            attn_config=SimpleNamespace(use_mla=True, is_sparse=True),
+        )
+        model.kv_cache = None
+        model.parallelism_config = object()
+        model.weight, model.fmha_config, model.py_hw_kernel_config = (
+            object(),
+            None,
+            None,
+        )
+        for prefill in (False, True):
+            routes = {
+                tag: SimpleNamespace(is_prefill=prefill)
+                for tag in ("default", "indexer_kv", "loop_swa_kv")
+            }
+            with patch.object(
+                AttnImplFactory, "get_fmha_impl", side_effect=lambda **kw: kw
+            ):
+                result = model.prepare_fmha_impl(
+                    SimpleNamespace(attention_inputs=routes), True, "legacy"
+                )
+            self.assertEqual(set(result), {"default", "indexer_kv"})
+            self.assertEqual(set(routes), {"default", "indexer_kv", "loop_swa_kv"})
+            for tag in result:
+                self.assertIs(result[tag]["attn_inputs"], routes[tag])
+                self.assertTrue(result[tag]["is_cuda_graph"])
+                self.assertEqual(result[tag]["cuda_graph_selection_mode"], "legacy")
+                self.assertEqual(result[tag]["force_sparse_prefill"], prefill)
+        for tags in (("default", "loop_swa_kv"), ("default", "indexer_kv", "unknown")):
+            with self.assertRaisesRegex(RuntimeError, "requires exactly"):
+                model.prepare_fmha_impl(
+                    SimpleNamespace(attention_inputs={tag: object() for tag in tags}),
+                    True,
+                )
+
     def test_specialized_models_delegate_main_fmha_with_valid_super_dispatch(self):
         sentinel = object()
         for model_type in (Glm5MoeModel, GenericMoeMTPModel):
