@@ -1,5 +1,7 @@
 # 缓存容量、回收字节与内存的口径
 
+历史 `reason=session_failed` 也用于正常会话结束时释放尚未提交的预约。大盘称为“会话结束 Quota 回收”，不能仅凭该 reason 推断客户端崩溃、抢占或业务失败；既有 reason 值保留兼容性。
+
 `MemoryStore::usedBytes()` 返回 autil Cache 的 `GetUsage()`；`remainingBytes()` 为 `max(capacity-usage, 0)`。服务端 `budget_bytes` 是配置缓存预算，`used_bytes`、`remaining_bytes` 和 `utilization_pct` 使用这一 LRU charge 口径。charge 包含已提交 payload、目录/删除标记等控制元数据和估计开销，以及尚未提交的 quota reservation，不是纯 Tensor 字节、进程 RSS 或容器物理内存用量。
 
 reserve 将请求字节及 lease/catalog 的估计开销计入 charge，并用 pinned handle 保留准入容量。put 的 charge 包含 Entry、字符串 capacity、所有权/过期索引估计等；被 erase 的记录仍持有引用时，charge 要到最后一个 handle 释放才消失。不能从现有 used/remaining 指标拆出准确的 payload、metadata、quota 分项；当前没有独立 quota 字节 gauge，不得画出或推算一个不存在的指标。

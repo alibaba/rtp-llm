@@ -117,7 +117,7 @@ def configure_cache_observability(original):
             ("淘汰记录 QPS", "reclaim_qps", "ops", "sum", {"reason": "eviction", "record_type": "*"}),
             ("回收字节吞吐", "reclaimed_bytes_per_second", "Bps", "sum", {"reason": "delete", "record_type": "*"}),
             ("淘汰字节吞吐", "reclaimed_bytes_per_second", "Bps", "sum", {"reason": "eviction", "record_type": "*"}),
-            ("失败会话 Quota 回收 QPS", "reclaim_qps", "ops", "sum", {"reason": "session_failed", "record_type": "*"})],
+            ("会话结束 Quota 回收 QPS", "reclaim_qps", "ops", "sum", {"reason": "session_failed", "record_type": "*"})],
         "缓存客户端": [
             ("写入端到端延迟", "client_operation_latency_ms", "ms", "global_avg", {"operation": "0", "status": "0"}),
             ("拉取端到端延迟", "client_operation_latency_ms", "ms", "global_avg", {"operation": "2", "status": "0"}),
@@ -163,6 +163,10 @@ def configure_cache_observability(original):
             y = row["gridPos"]["y"]
         row["gridPos"]["y"] = y
         panels = row["panels"]
+        # The legacy reason also covers normal session closure, not only failures.
+        for panel in panels:
+            if panel["title"] == "失败会话 Quota 回收 QPS":
+                panel["title"] = "会话结束 Quota 回收 QPS"
         template = copy.deepcopy(panels[0])
         obsolete = {"操作 QPS", "传输吞吐", "非成功操作 QPS", "执行延迟", "RPC 批次完成延迟",
                     "Chunk 写入执行延迟", "回收和淘汰字节吞吐", "写入调用 QPS"}
@@ -180,6 +184,10 @@ def configure_cache_observability(original):
             target["cache_fixed_tags"] = tags
             panel["targets"] = [target]
             panel["description"] = "navi_sched_cache_operation_detail"
+            if tags.get("reason") == "session_failed":
+                panel["description"] += (
+                    "\n历史 reason=session_failed 同时包含正常和异常会话结束时释放的未提交预约。"
+                    "该指标不能单独证明客户端崩溃或请求失败；Quota 没有 payload 字节。")
             if tags.get("operation") in ("16", "17"):
                 panel["description"] += (
                     "\nSPI 内部索引读取" if tags["operation"] == "16" else "\nSPI 旧版整 Key 回退读取")

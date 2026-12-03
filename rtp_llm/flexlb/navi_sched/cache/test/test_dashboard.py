@@ -26,6 +26,20 @@ def dashboard():
 
 
 class DashboardTest(unittest.TestCase):
+    def test_session_end_quota_panel_does_not_claim_all_sessions_failed(self):
+        result = module.configure_cache_observability(module.extend_dashboard(dashboard()))
+        row = next(p for p in result['panels'] if p['title'] == '缓存服务端')
+        panel = next(p for p in row['panels'] if p['title'] == '会话结束 Quota 回收 QPS')
+        panel_id = panel['id']
+        panel['title'] = '失败会话 Quota 回收 QPS'
+        repaired = module.configure_cache_observability(result)
+        row = next(p for p in repaired['panels'] if p['title'] == '缓存服务端')
+        matches = [p for p in row['panels'] if p['title'] == '会话结束 Quota 回收 QPS']
+        self.assertEqual(1, len(matches))
+        self.assertEqual(panel_id, matches[0]['id'])
+        self.assertIn('正常和异常', matches[0]['description'])
+        self.assertNotIn('失败会话 Quota 回收 QPS', [p['title'] for p in row['panels']])
+
     def test_appends_cache_panels_without_new_variables_or_changed_scheduler_panels(self):
         original = dashboard()
         before = copy.deepcopy(original)
