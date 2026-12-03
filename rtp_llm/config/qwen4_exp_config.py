@@ -269,6 +269,12 @@ def build_qwen4_quant_config(quantization, source_fp8):
             is_quanted=False,
             activation_amax=32.0,
             online_cache_dir=getattr(requested, "online_cache_dir", None),
+            decode_b12x_max_rows=getattr(requested, "decode_b12x_max_rows", 4),
+            decode_lsa_enabled=getattr(requested, "decode_lsa_enabled", True),
+            decode_lsa_startup_timeout_s=getattr(
+                requested, "decode_lsa_startup_timeout_s", None
+            ),
+            decode_lsa_timeout_ms=getattr(requested, "decode_lsa_timeout_ms", 0),
             source_fp8_block_size=128,
             require_contiguous_experts=True,
             model_recipe=QWEN4_FP8_NVFP4_RECIPE,

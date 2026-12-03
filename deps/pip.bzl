@@ -64,6 +64,28 @@ CUDA13_ANNOTATIONS = {
     "nvidia-cutlass-dsl-libs-cu13": package_annotation(data = [":dist_info"]),
 }
 
+CUDA13_ANNOTATIONS["nvidia-nccl-cu13"] = package_annotation(
+    additive_build_content = """
+cc_library(
+    name = "nccl_device",
+    visibility = ["//visibility:public"],
+    hdrs = [
+        "site-packages/nvidia/nccl/include/nccl.h",
+        "site-packages/nvidia/nccl/include/nccl_device.h",
+    ] + glob([
+        "site-packages/nvidia/nccl/include/**/*.h",
+        "site-packages/nvidia/nccl/include/**/*.cuh",
+    ], exclude = [
+        "site-packages/nvidia/nccl/include/nccl.h",
+        "site-packages/nvidia/nccl/include/nccl_device.h",
+    ], allow_empty = False),
+    srcs = ["site-packages/nvidia/nccl/lib/libnccl.so.2"],
+    includes = ["site-packages/nvidia/nccl/include"],
+)
+""",
+)
+
+
 def pip_deps():
     pip_parse(
         name = "pip_cpu_torch",
