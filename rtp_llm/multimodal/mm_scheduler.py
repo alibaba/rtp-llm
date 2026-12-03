@@ -591,7 +591,10 @@ class MMScheduler:
 
         submit_ms = current_time_ms()
 
-        prepare = getattr(self._mm_part, "prepare_embedding_inputs", None)
+        try:
+            prepare = self._mm_part.prepare_embedding_inputs
+        except AttributeError:
+            prepare = None
         chunk = req.chunks[0]
         if prepare is not None and len(req.chunks) == 1:
             cutoff = time.monotonic() + timeout_s

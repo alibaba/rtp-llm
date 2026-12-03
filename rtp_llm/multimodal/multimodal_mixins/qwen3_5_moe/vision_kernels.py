@@ -208,7 +208,8 @@ def apply_rotary(
     assert seqlen_ro >= seqlen, "seqlen_ro must be >= seqlen"
 
     cos, sin = cos.contiguous(), sin.contiguous()
-    if isinstance(seqlen_offsets, torch.Tensor):
+    seqlen_offsets_is_tensor = type(seqlen_offsets) is torch.Tensor
+    if seqlen_offsets_is_tensor:
         assert seqlen_offsets.shape == (batch,)
         assert seqlen_offsets.dtype in [torch.int32, torch.int64]
         seqlen_offsets = seqlen_offsets.contiguous()
@@ -222,7 +223,7 @@ def apply_rotary(
         and not inplace
         and not interleaved
         and not conjugate
-        and not isinstance(seqlen_offsets, torch.Tensor)
+        and not seqlen_offsets_is_tensor
         and seqlen_offsets == 0
         and x.is_cuda
         and x.dtype in (torch.bfloat16, torch.float16)
@@ -276,7 +277,7 @@ def apply_rotary(
             x.stride(-2),  # nheads stride
             x.stride(-1),  # headdim stride
             rotary_dim,
-            isinstance(seqlen_offsets, torch.Tensor),
+            seqlen_offsets_is_tensor,
             is_varlen,
             interleaved,
             conjugate,

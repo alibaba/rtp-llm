@@ -162,6 +162,11 @@ class MultiModalEmbeddingInterface:
     def validate_inputs(self, mm_inputs: List[MultimodalInput]) -> None:
         """Validate request-level constraints before preprocessing starts."""
 
+    def token_length(self, item: MultimodalInput, vit_config: VitConfig) -> int:
+        raise NotImplementedError("adapter has no metadata-only length provider")
+
+    prepare_embedding_inputs: Optional[Any] = None
+
     def estimate_work(
         self, data: Any, mm_type: Optional[MMUrlType] = None
     ) -> Optional[MMWorkEstimate]:

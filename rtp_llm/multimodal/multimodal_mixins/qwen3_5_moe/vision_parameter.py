@@ -24,6 +24,18 @@ class BasevLLMParameter(Parameter):
     into the parameter when the provided weight loader is called.
     """
 
+    is_vllm_parameter: bool = True
+    is_packed_parameter: bool = False
+    is_block_quant_scale: bool = False
+    is_per_tensor_scale: bool = False
+    output_dim: int | None = None
+    input_dim: int | None = None
+    packed_dim: int | None = None
+    marlin_tile_size: int | None = None
+    is_sharded_weight: bool = False
+    needs_scalar_to_array: bool = False
+    ignore_warning: bool = False
+
     def __new__(cls, data: torch.Tensor | None, **kwargs):
         return super().__new__(cls, data=data, requires_grad=False)
 
@@ -84,13 +96,13 @@ class BasevLLMParameter(Parameter):
         self._assert_and_load(loaded_weight)
 
     def _shard_id_as_int(self, shard_id: str | int) -> int:
-        if isinstance(shard_id, int):
+        if type(shard_id) is int:
             return shard_id
 
         # if not int, assume shard_id for qkv
         # map to int and return
         qkv_idxs = {"q": 0, "k": 1, "v": 2}
-        assert isinstance(shard_id, str)
+        assert type(shard_id) is str
         assert shard_id in qkv_idxs
         return qkv_idxs[shard_id]
 
@@ -133,10 +145,7 @@ class _ColumnvLLMParameter(BasevLLMParameter):
         shard_size: int = kwargs["shard_size"]
 
         # TODO: move these to PackedColumnParameter and PackedvLLMParameter
-        if (
-            isinstance(self, (PackedColumnParameter, PackedvLLMParameter))
-            and self.packed_dim == self.output_dim
-        ):
+        if self.is_packed_parameter and self.packed_dim == self.output_dim:
             shard_size, shard_offset = self.adjust_shard_indexes_for_packing(
                 shard_offset=shard_offset, shard_size=shard_size
             )
@@ -157,10 +166,7 @@ class _ColumnvLLMParameter(BasevLLMParameter):
         num_heads: int = kwargs["num_heads"]
 
         # TODO: move these to PackedColumnParameter and PackedvLLMParameter
-        if (
-            isinstance(self, (PackedColumnParameter, PackedvLLMParameter))
-            and self.output_dim == self.packed_dim
-        ):
+        if self.is_packed_parameter and self.output_dim == self.packed_dim:
             shard_size, shard_offset = self.adjust_shard_indexes_for_packing(
                 shard_offset=shard_offset, shard_size=shard_size
             )
@@ -246,6 +252,8 @@ class PerTensorScaleParameter(BasevLLMParameter):
     process_weights_after_loading
     """
 
+    is_per_tensor_scale: bool = True
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
 
@@ -292,6 +300,8 @@ class PackedColumnParameter(_ColumnvLLMParameter):
     for more details on the packed properties.
     """
 
+    is_packed_parameter: bool = True
+
     def __init__(
         self,
         packed_factor: int | Fraction,
@@ -336,6 +346,8 @@ class PackedvLLMParameter(ModelWeightParameter):
     by accounting for packing and optionally, marlin tile size.
     """
 
+    is_packed_parameter: bool = True
+
     def __init__(
         self,
         packed_factor: int | Fraction,
@@ -375,7 +387,7 @@ class BlockQuantScaleParameter(_ColumnvLLMParameter, RowvLLMParameter):
     block-wise quantization. Uses both column and row parallelism.
     """
 
-    pass
+    is_block_quant_scale: bool = True
 
 
 def _adjust_shard_indexes_for_marlin(shard_size, shard_offset, marlin_tile_size):

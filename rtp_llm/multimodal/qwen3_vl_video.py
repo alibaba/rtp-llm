@@ -18,9 +18,37 @@ from transformers.video_processing_utils import BaseVideoProcessor
 from transformers.video_utils import VideoMetadata
 
 
-def _value(configs: Any, name: str, default: Any) -> Any:
-    value = getattr(configs, name, -1)
+def _resolve_field(value: Any, default: Any) -> Any:
     return default if value is None or value == -1 else value
+
+
+def _read_config_fps(configs: Any, vit_config: Any) -> Any:
+    default = vit_config.mm_video_fps if vit_config is not None else 2
+    if configs is None:
+        return default
+    try:
+        return _resolve_field(configs.fps, default)
+    except AttributeError:
+        return default
+
+
+def _read_config_min_frames(configs: Any) -> Any:
+    if configs is None:
+        return 4
+    try:
+        return _resolve_field(configs.min_frames, 4)
+    except AttributeError:
+        return 4
+
+
+def _read_config_max_frames(configs: Any, vit_config: Any) -> Any:
+    default = vit_config.mm_video_max_frames if vit_config is not None else 768
+    if configs is None:
+        return default
+    try:
+        return _resolve_field(configs.max_frames, default)
+    except AttributeError:
+        return default
 
 
 def sample_frame_indices(
@@ -33,11 +61,9 @@ def sample_frame_indices(
     Missing/None/-1 request fields inherit the service sampling defaults.
     Never mutate the request or read process-global environment in a worker.
     """
-    fps = _value(configs, "fps", getattr(vit_config, "mm_video_fps", 2))
-    min_frames = _value(configs, "min_frames", 4)
-    max_frames = _value(
-        configs, "max_frames", getattr(vit_config, "mm_video_max_frames", 768)
-    )
+    fps = _read_config_fps(configs, vit_config)
+    min_frames = _read_config_min_frames(configs)
+    max_frames = _read_config_max_frames(configs, vit_config)
     if total_frames <= 0 or not math.isfinite(source_fps) or source_fps <= 0:
         raise ValueError(
             "video requires a positive frame count and finite positive FPS"
@@ -86,8 +112,14 @@ def video_resize_shape(
     remain explicit overrides. Service defaults use HF's total-video budget.
     """
     factor = processor.patch_size * processor.merge_size
-    requested_h = _value(configs, "height", None)
-    requested_w = _value(configs, "width", None)
+    try:
+        requested_h = _resolve_field(configs.height, None) if configs is not None else None
+    except AttributeError:
+        requested_h = None
+    try:
+        requested_w = _resolve_field(configs.width, None) if configs is not None else None
+    except AttributeError:
+        requested_w = None
     if requested_h is not None or requested_w is not None:
         if (
             requested_h is None
@@ -103,14 +135,28 @@ def video_resize_shape(
     min_pixels = size["shortest_edge"]
     max_pixels = size["longest_edge"]
     # Match the optional policy in Transformers releases that expose it.
-    if getattr(processor, "cap_pixels_per_frame", False):
+    try:
+        cap_pixels_per_frame = bool(processor.cap_pixels_per_frame)
+    except AttributeError:
+        cap_pixels_per_frame = False
+    if cap_pixels_per_frame:
         frame_cap = processor.max_video_tokens * factor * factor
         max_pixels = (
             max(min(frame_cap, max_pixels // num_frames), int(min_pixels * 1.05))
             * num_frames
         )
-    per_frame_min = _value(configs, "min_pixels", None)
-    per_frame_max = _value(configs, "max_pixels", None)
+    try:
+        per_frame_min = (
+            _resolve_field(configs.min_pixels, None) if configs is not None else None
+        )
+    except AttributeError:
+        per_frame_min = None
+    try:
+        per_frame_max = (
+            _resolve_field(configs.max_pixels, None) if configs is not None else None
+        )
+    except AttributeError:
+        per_frame_max = None
     if per_frame_min is not None:
         min_pixels = per_frame_min * num_frames
     if per_frame_max is not None:
@@ -126,7 +172,8 @@ def video_resize_shape(
         min_pixels=min_pixels,
         max_pixels=max_pixels,
     )
-    if frame_limit := size.get("max_pixels_per_frame"):
+    frame_limit = size["max_pixels_per_frame"] if "max_pixels_per_frame" in size else 0
+    if frame_limit:
         frame_limit = min(frame_limit, max_pixels // num_frames)
         if out_h * out_w > frame_limit:
             # Fit the original aspect ratio to the patch grid. A short video can
@@ -286,13 +333,16 @@ def resize_video_to_shape(video: torch.Tensor, processor: Any, height: int, widt
     if "interpolation" in inspect.signature(BaseVideoProcessor.resize).parameters:
         from transformers.image_utils import pil_torch_interpolation_mapping
 
+        interpolation = (
+            pil_torch_interpolation_mapping[processor.resample]
+            if processor.resample in pil_torch_interpolation_mapping
+            else processor.resample
+        )
         return BaseVideoProcessor.resize(
             processor,
             image=video,
             size=SizeDict(height=height, width=width),
-            interpolation=pil_torch_interpolation_mapping.get(
-                processor.resample, processor.resample
-            ),
+            interpolation=interpolation,
         )
     return BaseVideoProcessor.resize(
         processor,

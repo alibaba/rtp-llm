@@ -85,6 +85,8 @@ _TERMINAL_ROUTE_EXCEPTION_TYPES = frozenset(
 
 
 class BackendRPCServerVisitor:
+    local_mm_late_prefill: bool = False
+
     def __init__(
         self,
         max_seq_len: int,  # max_seq_len_ from ModelConfig
@@ -127,9 +129,7 @@ class BackendRPCServerVisitor:
             os.environ.get("RTP_LLM_LOCAL_MM_LATE_PREFILL", "1") == "1"
             and vit_separation == VitSeparation.VIT_SEPARATION_LOCAL
             and mm_model_config is not None
-            and getattr(pd_sep_config, "role_type", None)
-            in (RoleType.PDFUSION, RoleType.FRONTEND)
-            and not getattr(pd_sep_config, "decode_entrance", False)
+            and pd_sep_config.role_type in (RoleType.PDFUSION, RoleType.FRONTEND)
         )
         if self.local_mm_late_prefill:
             logging.info(
@@ -1283,9 +1283,9 @@ class BackendRPCServerVisitor:
                         generate_config=input.generate_config.model_copy(
                             update={"role_addrs": []}
                         ),
-                        mm_token_expansion=None,
                         enqueued_by_master=False,
                     )
+                    attempt_input.mm_token_expansion = None
                     route_logger.warning(
                         "retrying PD route after retryable RPC error, "
                         "request_id=%s, attempt=%s/%s, error=%s",

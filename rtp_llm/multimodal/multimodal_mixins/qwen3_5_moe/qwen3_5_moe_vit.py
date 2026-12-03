@@ -121,7 +121,7 @@ def _fa4_vision_attention(
             causal=False,
             softmax_scale=scaling,
         )
-        if isinstance(output, tuple):
+        if type(output) is tuple:
             output = output[0]
         return output.reshape(value.shape)
 
@@ -514,7 +514,7 @@ class VisionAttention(nn.Module):
                 self.scale,
                 use_dense=None if attention_plan is None else dense,
             )
-            if isinstance(output, tuple):
+            if type(output) is tuple:
                 output = output[0]
         elif backend == "flash_attention_2":
             _, fa2 = _flash_attention_backends()
@@ -529,7 +529,7 @@ class VisionAttention(nn.Module):
                 softmax_scale=self.scale,
                 causal=False,
             )
-            if isinstance(output, tuple):
+            if type(output) is tuple:
                 output = output[0]
         else:
             lengths = sequence_lengths
@@ -557,20 +557,35 @@ class Qwen3_5MoeVisionRotaryEmbedding(nn.Module):
     """vLLM RotaryEmbeddingBase's default cosine/sine cache."""
 
     def __init__(self, dim: int, theta: float = 10000.0, max_position=8192):
-        rotary_dim = dim
-        base = theta
         super().__init__()
-        inv_freq = 1.0 / (
-            base ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32) / rotary_dim)
+        self.rotary_dim = dim
+        self.base = theta
+        cache = self._build_cache(
+            max_position, torch.device("cpu"), torch.get_default_dtype()
         )
-        t = torch.arange(max_position, dtype=torch.float32)
-        freqs = torch.einsum("i,j -> ij", t, inv_freq)
-        cache = torch.cat((freqs.cos(), freqs.sin()), dim=-1)
-        self.register_buffer(
-            "cos_sin_cache", cache.to(torch.get_default_dtype()), persistent=False
-        )
+        self.register_buffer("cos_sin_cache", cache, persistent=False)
 
-    def get_cos_sin(self, seqlen):
+    def _build_cache(
+        self, max_position: int, device: torch.device, dtype: torch.dtype
+    ) -> torch.Tensor:
+        inv_freq = 1.0 / (
+            self.base
+            ** (
+                torch.arange(0, self.rotary_dim, 2, device=device, dtype=torch.float32)
+                / self.rotary_dim
+            )
+        )
+        t = torch.arange(max_position, device=device, dtype=torch.float32)
+        freqs = torch.einsum("i,j -> ij", t, inv_freq)
+        return torch.cat((freqs.cos(), freqs.sin()), dim=-1).to(dtype)
+
+    def get_cos_sin(self, seqlen: int):
+        if seqlen < 0:
+            raise ValueError(f"rotary seqlen must be non-negative, got {seqlen}")
+        if seqlen > self.cos_sin_cache.shape[0]:
+            self.cos_sin_cache = self._build_cache(
+                seqlen, self.cos_sin_cache.device, self.cos_sin_cache.dtype
+            )
         return self.cos_sin_cache[:seqlen].chunk(2, dim=-1)
 
 
@@ -655,6 +670,13 @@ class Qwen3_5MoeVisionMLP(nn.Module):
         return self.linear_fc2(hidden)
 
 
+def _vit_attention_backend(config) -> str:
+    try:
+        return config.vit_attention_backend
+    except AttributeError:
+        return "auto"
+
+
 class Qwen3_5MoeVisionAttention(nn.Module):
     """vLLM Q/K packing, fused rotary, varlen attention, and projection."""
 
@@ -702,7 +724,7 @@ class Qwen3_5MoeVisionAttention(nn.Module):
         sequence_lengths: tuple[int, ...] | None,
         attention_plan=None,
     ) -> torch.Tensor:
-        self.attn.backend = getattr(self.config, "vit_attention_backend", "auto")
+        self.attn.backend = _vit_attention_backend(self.config)
         # [s, b, c] --> [s, b, head * 3 * head_dim]
         x, _ = self.qkv(x)
         seq_len, batch_size, _ = x.shape
@@ -929,15 +951,22 @@ class Qwen3_5MoeVisionModel(PreTrainedModel):
             if param.is_meta:
                 raise ValueError("Materialize ViT parameters before loading weights")
         for name, param in params.items():
-            weight_loader = getattr(param, "weight_loader", None)
+            try:
+                weight_loader = param.weight_loader
+            except AttributeError:
+                weight_loader = None
             if weight_loader is None:
                 param.data.copy_(weights[name])
             else:
                 weight_loader(param, weights[name])
         for module in self.modules():
-            if isinstance(module, LinearBase):
-                module.quant_method.process_weights_after_loading(module)
-                module.update_param_tp_status()
+            try:
+                quant_method = module.quant_method
+                update_tp = module.update_param_tp_status
+            except AttributeError:
+                continue
+            quant_method.process_weights_after_loading(module)
+            update_tp()
         return set(params)
 
     def __init__(
@@ -1007,7 +1036,7 @@ class Qwen3_5MoeVisionModel(PreTrainedModel):
             ]
         )
 
-        self.attn_backend = getattr(config, "vit_attention_backend", "auto")
+        self.attn_backend = _vit_attention_backend(config)
 
         self.blocks = nn.ModuleList(
             [
@@ -1220,7 +1249,7 @@ class Qwen3_5MoeVisionModel(PreTrainedModel):
         hidden_states = self.patch_embed(hidden_states)
 
         if encoder_metadata is None:
-            if isinstance(grid_thw, list):
+            if type(grid_thw) is list:
                 grid_thw_list = grid_thw
             else:
                 grid_thw_list = grid_thw.tolist()
@@ -1233,13 +1262,17 @@ class Qwen3_5MoeVisionModel(PreTrainedModel):
         # All encoder blocks share the same device, dtype, heads and segments.
         # Resolve CPU-only dispatch once, retaining direct-block fallbacks.
         attention_plan = None
-        lengths = encoder_metadata.get("sequence_lengths")
+        lengths = (
+            encoder_metadata["sequence_lengths"]
+            if "sequence_lengths" in encoder_metadata
+            else None
+        )
         if self.hoist_attention_dispatch and lengths is not None:
             query_shape = hidden_states.view(
                 -1, self.num_heads, self.hidden_size // self.num_heads
             )
             backend = _select_attention_backend(
-                query_shape, getattr(self.config, "vit_attention_backend", "auto")
+                query_shape, _vit_attention_backend(self.config)
             )
             attention_plan = (
                 backend,
@@ -1256,7 +1289,7 @@ class Qwen3_5MoeVisionModel(PreTrainedModel):
                 rotary_pos_emb_cos=encoder_metadata["rotary_pos_emb_cos"],
                 rotary_pos_emb_sin=encoder_metadata["rotary_pos_emb_sin"],
                 max_seqlen=encoder_metadata["max_seqlen"],
-                sequence_lengths=encoder_metadata.get("sequence_lengths"),
+                sequence_lengths=lengths,
                 attention_plan=attention_plan,
             )
             if layer_num in self.deepstack_visual_indexes:
@@ -1279,6 +1312,6 @@ class Qwen3_5MoeVisionModel(PreTrainedModel):
     def prepare_graph_metadata(self, grid_thw, hidden_states):
         metadata = self.prepare_encoder_metadata(grid_thw.cpu().tolist())
         metadata["attention_backend"] = _select_attention_backend(
-            hidden_states, getattr(self.config, "vit_attention_backend", "auto")
+            hidden_states, _vit_attention_backend(self.config)
         )
         return metadata

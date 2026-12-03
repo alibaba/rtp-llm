@@ -104,7 +104,7 @@ class _CudaVideoMetricReporter:
         # Only fixed stage/reason pairs, no unbounded per-request state.
         with self._drop_lock:
             key = (stage, reason)
-            self._drops[key] = self._drops.get(key, 0) + 1
+            self._drops[key] = (self._drops[key] if key in self._drops else 0) + 1
             self._drop_total += 1
 
     def _flush_drops(self):
@@ -387,6 +387,9 @@ def prepare_cpu_video(
         processor,
         size if size is not None else resolve_video_size(processor),
     )
+    if (height, width) != (out_h, out_w):
+        video = resize_video_to_shape(video, processor, out_h, out_w)
+        height, width = out_h, out_w
     data = GpuVideoInput(
         b"",
         metadata.total_num_frames,
@@ -494,9 +497,29 @@ def nv12_to_rgb(video, height, color_space, full_range=False):
     return rgb.clamp_(0, 255).to(torch.uint8)
 
 
+class _DecodeThreadState(threading.local):
+    """Per-thread NVDEC session and CUDA stream state with typed defaults."""
+
+    def __init__(self):
+        super().__init__()
+        self.device = None
+        self.stream = None
+        self.decoder = None
+        self.key = None
+        self.capacity = (0, 0)
+        self.dimensions = None
+        self.output_device = None
+        self.output_stream = None
+        self.preprocess_device = None
+        self.preprocess_stream = None
+        self.preprocess_processor = None
+        self.processor_source = None
+        self.processor_device = None
+
+
 # One hardware session per decoding thread. No media, frames, or outputs are
 # retained: every request creates a fresh demuxer and consumes through EOS.
-_decode_state = threading.local()
+_decode_state = _DecodeThreadState()
 
 
 @torch.inference_mode()
@@ -510,7 +533,7 @@ def decode_video_cuda(data: GpuVideoInput, device):
         device = torch.device("cuda", torch.cuda.current_device())
     with torch.cuda.device(device), torch.profiler.record_function("video_nvdec"):
         consumer_stream = torch.cuda.current_stream(device)
-        if getattr(_decode_state, "device", None) != device:
+        if _decode_state.device != device:
             _decode_state.stream = torch.cuda.Stream(device=device)
             _decode_state.device = device
         stream = _decode_state.stream
@@ -551,10 +574,10 @@ def _get_video_decoder(data, device, nvc, stream, codec):
     # Inputs are validated as 8/10-bit YUV420. A session can change resolution
     # while keeping its device, stream, codec and bit depth. Reserve a 2K window
     # for landscape/portrait HD; grow it only when a larger input requires it.
-    key = (device.index, stream.cuda_stream, codec, getattr(data, "bit_depth", 8))
+    key = (device.index, stream.cuda_stream, codec, data.bit_depth)
     dimensions = (data.width, data.height)
-    same_session = getattr(_decode_state, "key", None) == key
-    capacity = getattr(_decode_state, "capacity", (0, 0)) if same_session else (0, 0)
+    same_session = _decode_state.key == key
+    capacity = _decode_state.capacity if same_session else (0, 0)
     try:
         if not same_session or any(d > c for d, c in zip(dimensions, capacity)):
             _decode_state.decoder = None
@@ -789,7 +812,7 @@ class VideoDecodePool:
 @torch.inference_mode()
 def _decode_video_ready(data, device):
     with torch.cuda.device(device):
-        if getattr(_decode_state, "output_device", None) != device:
+        if _decode_state.output_device != device:
             _decode_state.output_stream = torch.cuda.Stream(device=device)
             _decode_state.output_device = device
         stream = _decode_state.output_stream
@@ -803,13 +826,13 @@ def _decode_video_ready(data, device):
 def _preprocess_video_ready(data, processor, device, dtype):
     device = torch.device(device)
     with torch.cuda.device(device):
-        if getattr(_decode_state, "preprocess_device", None) != device:
+        if _decode_state.preprocess_device != device:
             _decode_state.preprocess_stream = torch.cuda.Stream(device=device)
             _decode_state.preprocess_device = device
         stream = _decode_state.preprocess_stream
         if (
-            getattr(_decode_state, "processor_source", None) is not processor
-            or getattr(_decode_state, "processor_device", None) != device
+            _decode_state.processor_source is not processor
+            or _decode_state.processor_device != device
         ):
             # Transformers caches CUDA mean/std tensors by processor instance.
             # A thread-local copy keeps their initialization and reuse on this
@@ -819,8 +842,8 @@ def _preprocess_video_ready(data, processor, device, dtype):
             _decode_state.processor_device = device
         with torch.cuda.stream(stream), torch.profiler.record_function("video_prepare"):
             if data.frames is not None:
-                # CPU backend: frames were cut in the worker; only the GPU tail
-                # remains (H2D -> resize -> normalize/patchify), identical to NVDEC.
+                # CPU backend: frames were cut and resized in the worker; only
+                # the GPU tail remains (H2D -> normalize/patchify).
                 video = data.frames.to(device=device)
             else:
                 video = decode_video_cuda(data, device)
@@ -841,12 +864,12 @@ def process_video_pixels(video, processor):
         processor.do_normalize,
         (
             tuple(processor.image_mean)
-            if isinstance(processor.image_mean, list)
+            if type(processor.image_mean) is list
             else processor.image_mean
         ),
         (
             tuple(processor.image_std)
-            if isinstance(processor.image_std, list)
+            if type(processor.image_std) is list
             else processor.image_std
         ),
     )

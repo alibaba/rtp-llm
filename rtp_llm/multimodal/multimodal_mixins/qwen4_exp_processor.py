@@ -119,7 +119,8 @@ def qwen4_token_length(item, vit_config, processor, video_backend):
         )
         with Image.open(content) as image:
             width, height = image.size
-            if image.getexif().get(274) in (5, 6, 7, 8):
+            exif = image.getexif()
+            if 274 in exif and exif[274] in (5, 6, 7, 8):
                 height, width = width, height
         if ip.do_resize:
             size = _qwen4_image_size(ip, config)

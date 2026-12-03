@@ -158,7 +158,7 @@ class PluggableLayer(nn.Module):
             # Called with parentheses: @PluggableLayer.register_oot()
             # or @PluggableLayer.register_oot(name="...")
             return decorator
-        elif isinstance(_decorated_layer_cls, type):  # Check if it's a class
+        elif issubclass(type(_decorated_layer_cls), type):  # Check if it's a class
             # Called without parentheses: @PluggableLayer.register_oot
             return decorator(_decorated_layer_cls)
         else:

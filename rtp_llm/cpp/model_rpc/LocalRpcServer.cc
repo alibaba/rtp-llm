@@ -491,16 +491,23 @@ grpc::Status LocalRpcServer::pollStreamOutput(grpc::ServerContext*              
     return grpc::Status::OK;
 }
 
+bool LocalRpcServer::supportsLocalMultimodalLengthOnly() const {
+    const auto& runtime = maga_init_params_.runtime_config;
+    const auto& fifo    = runtime.fifo_scheduler_config;
+    return std::dynamic_pointer_cast<LocalMultimodalProcessor>(mm_processor_) != nullptr
+           && maga_init_params_.pd_sep_config.role_type == RoleType::PDFUSION && !runtime.use_batch_decode_scheduler
+           && fifo.prefill_chunk_size <= 0 && maga_init_params_.parallelism_config.pp_size <= 1
+           && parsePDFusionSchedulerMode(fifo.pdfusion_scheduler_mode) != PDFusionSchedulerMode::RATIO;
+}
+
 grpc::Status LocalRpcServer::GetMultimodalLengths(grpc::ServerContext*   context,
                                                   const GenerateInputPB* request,
                                                   MultimodalLengthsPB*   response) {
-    auto        local   = std::dynamic_pointer_cast<LocalMultimodalProcessor>(mm_processor_);
-    const auto& runtime = maga_init_params_.runtime_config;
-    if (!local || maga_init_params_.pd_sep_config.role_type != RoleType::PDFUSION || runtime.use_batch_decode_scheduler
-        || runtime.fifo_scheduler_config.prefill_chunk_size > 0 || maga_init_params_.parallelism_config.pp_size > 1) {
+    if (!supportsLocalMultimodalLengthOnly()) {
         return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
-                            "length-only multimodal input requires LOCAL PDFUSION scheduling");
+                            "length-only multimodal input requires LOCAL PDFUSION FIFO scheduling");
     }
+    auto local = std::dynamic_pointer_cast<LocalMultimodalProcessor>(mm_processor_);
     try {
         if (context && context->IsCancelled()) {
             return grpc::Status(grpc::StatusCode::CANCELLED, "metadata request cancelled");
@@ -651,11 +658,7 @@ ErrorInfo LocalRpcServer::prepareInput(const GenerateInputPB&                   
                              "Qwen3.8-Flash-Next requires ordinary image/video media inputs");
         }
         if (output->multimodal_token_layout && output->multimodal_token_layout->length_only) {
-            const auto& runtime = maga_init_params_.runtime_config;
-            if (!std::dynamic_pointer_cast<LocalMultimodalProcessor>(mm_processor_)
-                || maga_init_params_.pd_sep_config.role_type != RoleType::PDFUSION || runtime.use_batch_decode_scheduler
-                || runtime.fifo_scheduler_config.prefill_chunk_size > 0
-                || maga_init_params_.parallelism_config.pp_size > 1 || output->v41_inputs || !output->multimodal_inputs
+            if (!supportsLocalMultimodalLengthOnly() || output->v41_inputs || !output->multimodal_inputs
                 || output->isGroup()) {
                 return ErrorInfo(ErrorCode::INVALID_PARAMS, "unsupported length-only multimodal request");
             }

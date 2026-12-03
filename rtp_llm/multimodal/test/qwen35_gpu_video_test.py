@@ -878,7 +878,9 @@ class GpuVideoTest(unittest.TestCase):
 
 class DecoderReconfigurationTest(unittest.TestCase):
     def setUp(self):
-        patcher = mock.patch.object(gpu_video, "_decode_state", threading.local())
+        patcher = mock.patch.object(
+            gpu_video, "_decode_state", gpu_video._DecodeThreadState()
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
         self.nvc = mock.MagicMock()
@@ -886,7 +888,7 @@ class DecoderReconfigurationTest(unittest.TestCase):
 
     def get_decoder(self, width, height, codec=4, stream=7):
         return gpu_video._get_video_decoder(
-            SimpleNamespace(width=width, height=height),
+            SimpleNamespace(width=width, height=height, bit_depth=8),
             torch.device("cuda:0"),
             self.nvc,
             SimpleNamespace(cuda_stream=stream),

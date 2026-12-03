@@ -571,6 +571,19 @@ class Qwen35VitTest(unittest.TestCase):
             self.assertEqual(method.calls, 1)
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
+    def test_rotary_embedding_expands_cache_past_initial_limit(self):
+        from rtp_llm.multimodal.multimodal_mixins.qwen3_5_moe.qwen3_5_moe_vit import (
+            Qwen3_5MoeVisionRotaryEmbedding,
+        )
+
+        rotary = Qwen3_5MoeVisionRotaryEmbedding(dim=36, max_position=64)
+        cos, sin = rotary.get_cos_sin(128)
+        self.assertEqual(tuple(cos.shape), (128, 18))
+        self.assertEqual(tuple(sin.shape), (128, 18))
+        self.assertEqual(rotary.cos_sin_cache.shape[0], 128)
+        with self.assertRaises(ValueError):
+            rotary.get_cos_sin(-1)
+
 
 if __name__ == "__main__":
     unittest.main()

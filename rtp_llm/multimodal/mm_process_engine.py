@@ -1526,10 +1526,16 @@ class MMProcessEngine:
             raise NotImplementedError(
                 "late local ViT does not carry GreenNet request metadata"
             )
-        validate = getattr(self.mm_part, "validate_inputs", None)
+        try:
+            validate = self.mm_part.validate_inputs
+        except AttributeError:
+            validate = None
         if validate is not None:
             validate(mm_inputs)
-        length_fn = getattr(self.mm_part, "token_length", None)
+        try:
+            length_fn = self.mm_part.token_length
+        except AttributeError:
+            length_fn = None
         if length_fn is None:
             raise NotImplementedError("adapter has no metadata-only length provider")
         lengths = [length_fn(item, self.vit_config) for item in mm_inputs]
@@ -1551,11 +1557,15 @@ class MMProcessEngine:
         jobs = []
 
         def failure(error):
-            return (
-                None,
-                int(getattr(error, "exception_type", 0)),
-                str(getattr(error, "message", str(error))),
-            )
+            try:
+                err_type = int(error.exception_type)
+            except AttributeError:
+                err_type = 0
+            try:
+                err_msg = str(error.message)
+            except AttributeError:
+                err_msg = str(error)
+            return (None, err_type, err_msg)
 
         for index, (mm_inputs, request_id) in enumerate(zip(requests, request_ids)):
             accepted, _ = self._try_reserve_async_slots(1)

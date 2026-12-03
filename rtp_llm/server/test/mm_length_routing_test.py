@@ -175,6 +175,48 @@ class MMLocalDPAffinityTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.generate_config.role_addrs[0].grpc_port, 8001)
         self.assertIsNot(request.generate_config, orig_config)
 
+    async def test_retry_resets_mm_token_expansion_on_real_generate_input(self):
+        visitor = BackendRPCServerVisitor.__new__(BackendRPCServerVisitor)
+        self.assertFalse(visitor.local_mm_late_prefill)
+        visitor.local_mm_late_prefill = False
+        visitor.host_service = SimpleNamespace(service_available=False)
+        visitor.pd_route_retry_on_unavailable = 1
+        visitor.request_id_factory = iter([101, 102]).__next__
+        visitor.fill_request_info = lambda _inp: None
+        visitor._validate_input = lambda _inp: None
+        visitor.check_sp_supported = lambda _inp: None
+        visitor.check_prefill_cp_supported = lambda _inp: None
+        visitor._frontend_cache_metrics_enabled = lambda _inp: False
+
+        seen_inputs = []
+
+        async def ok_stream():
+            yield SimpleNamespace(frontend_metric_only=False, value="ok")
+
+        def fake_enqueue(attempt_input):
+            seen_inputs.append(attempt_input)
+            if len(seen_inputs) == 1:
+                raise FtRuntimeException(
+                    ExceptionType.CONNECT_FAILED, "transient connect failure"
+                )
+            return ok_stream()
+
+        visitor.model_rpc_client = SimpleNamespace(enqueue=fake_enqueue)
+        req = GenerateInput(
+            100,
+            torch.tensor([1, 2, 3]),
+            [],
+            GenerateConfig(is_streaming=False),
+        )
+        req.mm_token_expansion = MultimodalTokenExpansion([1, 0, 3], [(1, 1)], True)
+
+        stream = await visitor.enqueue(req)
+        outputs = [out async for out in stream]
+        self.assertEqual(len(outputs), 1)
+        self.assertEqual(len(seen_inputs), 2)
+        self.assertEqual(seen_inputs[1].request_id, 101)
+        self.assertIsNone(seen_inputs[1].mm_token_expansion)
+
 
 class MMLengthRoutingTest(unittest.TestCase):
     def test_lengths_preserve_text_and_mark_wire_as_pending(self):

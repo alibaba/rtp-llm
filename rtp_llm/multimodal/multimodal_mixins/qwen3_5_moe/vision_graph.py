@@ -77,13 +77,14 @@ class VisionGraphCache:
         storages = {}
 
         def visit(value):
-            if isinstance(value, torch.Tensor) and value.is_cuda:
+            value_type = type(value)
+            if value_type is torch.Tensor and value.is_cuda:
                 storage = value.untyped_storage()
                 storages[(value.device, storage.data_ptr())] = storage.nbytes()
-            elif isinstance(value, dict):
+            elif value_type is dict:
                 for item in value.values():
                     visit(item)
-            elif isinstance(value, (tuple, list)):
+            elif value_type in (tuple, list):
                 for item in value:
                     visit(item)
 
@@ -100,7 +101,7 @@ class VisionGraphCache:
             s
             for s in torch.cuda.memory_snapshot()
             if s["device"] == device.index
-            and tuple(s.get("segment_pool_id", ())) == pool
+            and tuple(s["segment_pool_id"] if "segment_pool_id" in s else ()) == pool
         ]
         if not segments:
             raise RuntimeError("CUDA graph private-pool memory accounting unavailable")
@@ -171,13 +172,13 @@ class VisionGraphCache:
             tuple(tuple(row) for row in grid.cpu().tolist()),
         )
         with self._lock:
-            entry = self._entries.get(signature)
+            entry = self._entries[signature] if signature in self._entries else None
             if entry is not None:
                 self._entries.move_to_end(signature)
                 self._report("hit")
                 return self._replay(entry, pixels)
             self._report("miss")
-            seen = self._seen.get(signature, 0)
+            seen = self._seen[signature] if signature in self._seen else 0
             if seen < 0:
                 self._report("fallback")
                 should_eager = True

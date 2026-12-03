@@ -70,13 +70,17 @@ class Qwen4ExpImageEmbedding(Qwen3_5MoeImageEmbedding):
                 for timestamp in data.timestamps
             )
         config = self.visual.config
+        try:
+            video_workspace_bytes = data.pixels.workspace_bytes
+        except AttributeError:
+            video_workspace_bytes = 0
         return MMWorkEstimate(
             input_patches=patches,
             output_tokens=patches // merge**2 + text_tokens,
             estimated_workspace_bytes=patches
             * torch.empty((), dtype=self._data_type).element_size()
             * (8 * config.hidden_size + 2 * config.intermediate_size)
-            + getattr(data.pixels, "workspace_bytes", 0),
+            + video_workspace_bytes,
             max_attention_segment=h * w,
             attention_work=t * (h * w) ** 2,
         )

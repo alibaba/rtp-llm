@@ -217,7 +217,7 @@ class Qwen3_5MoeImageEmbedding(Qwen3_VLImageEmbedding):
                     * torch.empty((), dtype=self._data_type).element_size()
                     + 12
                 )
-                + (data[0].workspace_bytes if isinstance(data[0], GpuVideoInput) else 0)
+                + (data[0].workspace_bytes if type(data[0]) is GpuVideoInput else 0)
             ),
             max_attention_segment=max(h * w for _, h, w in rows),
             attention_work=sum(t * (h * w) ** 2 for t, h, w in rows),
@@ -230,9 +230,12 @@ class Qwen3_5MoeImageEmbedding(Qwen3_VLImageEmbedding):
         # pixel policy. Variable media count alone cannot bound GPU work.
         image = self.mm_processor.image_processor
         video = self.mm_processor.video_processor
-        image_pixels = getattr(image, "max_pixels", 0) or image.size.get(
-            "longest_edge", 0
-        )
+        try:
+            image_pixels = image.max_pixels
+        except AttributeError:
+            image_pixels = 0
+        if not image_pixels and "longest_edge" in image.size:
+            image_pixels = image.size["longest_edge"]
         video_pixels = video.size["longest_edge"] // video.temporal_patch_size
         patches = max(image_pixels, video_pixels) // self.visual.patch_size**2
         config = self.visual.config
@@ -255,7 +258,7 @@ class Qwen3_5MoeImageEmbedding(Qwen3_VLImageEmbedding):
 
     def prepare_embedding_inputs(self, data_list, mm_types):
         """Run in admitted request threads, before the single ViT executor."""
-        videos = [data[0] for data in data_list if isinstance(data[0], GpuVideoInput)]
+        videos = [data[0] for data in data_list if type(data[0]) is GpuVideoInput]
         if not videos:
             return data_list
         prepared = []
@@ -263,7 +266,7 @@ class Qwen3_5MoeImageEmbedding(Qwen3_VLImageEmbedding):
             videos, self.mm_processor.video_processor, self._device, self._data_type
         ) as results:
             for data in data_list:
-                if isinstance(data[0], GpuVideoInput):
+                if type(data[0]) is GpuVideoInput:
                     prepared.append((next(results), *data[1:]))
                 else:
                     prepared.append(data)
@@ -277,7 +280,7 @@ class Qwen3_5MoeImageEmbedding(Qwen3_VLImageEmbedding):
         pixels = []
         for data in data_list:
             value = data[0]
-            if isinstance(value, PreparedGpuVideo):
+            if type(value) is PreparedGpuVideo:
                 value = value.consume(torch.cuda.current_stream(self._device))
             pixels.append(value.to(device=self._device, dtype=self._data_type))
         return pixels

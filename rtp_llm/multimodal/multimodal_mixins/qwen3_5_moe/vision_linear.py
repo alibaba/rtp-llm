@@ -76,7 +76,10 @@ def adjust_marlin_shard(
     shard_size: int,
     shard_offset: int,
 ) -> tuple[int, int]:
-    marlin_tile_size: int | None = getattr(param, "marlin_tile_size", None)
+    try:
+        marlin_tile_size: int | None = param.marlin_tile_size
+    except AttributeError:
+        marlin_tile_size = None
     if marlin_tile_size is None:
         return shard_size, shard_offset
 
@@ -108,9 +111,9 @@ def adjust_scalar_to_fused_array(
     """
     qkv_idxs = {"q": 0, "k": 1, "v": 2}
 
-    if isinstance(shard_id, str):
+    if type(shard_id) is str:
         shard_id = qkv_idxs[shard_id]
-    elif not isinstance(shard_id, int):
+    elif type(shard_id) is not int:
         raise ValueError(f"Unknown Shard Id {shard_id}")
 
     # AutoFP8 scales do not have a shape
@@ -227,6 +230,10 @@ class LinearBase(PluggableLayer):
         disable_tp: If true, tensor parallelism will be disabled for this layer.
     """
 
+    weight_block_size: tuple[int, ...] | None = None
+    quant_config: QuantizationConfig | None = None
+    prefix: str = "<unknown>"
+
     def __init__(
         self,
         input_size: int,
@@ -287,7 +294,11 @@ class LinearBase(PluggableLayer):
         # Parameters. Otherwise a later load_weights()/weight-refit would narrow a
         # replicated weight at global_rank * shard_size and overflow.
         for param in self.parameters():
-            if isinstance(param, BasevLLMParameter):
+            try:
+                is_vllm_param = param.is_vllm_parameter
+            except AttributeError:
+                is_vllm_param = False
+            if is_vllm_param:
                 param.tp_rank = self.tp_rank
                 param.tp_size = self.tp_size
 
@@ -408,8 +419,13 @@ class ColumnParallelLinear(LinearBase):
         self.update_param_tp_status()
 
     def _maybe_allow_fp8_block_shape_mismatch(self) -> None:
-        quant_config = getattr(self, "quant_config", None)
-        weight_block = getattr(quant_config, "weight_block_size", None)
+        quant_config = self.quant_config
+        try:
+            weight_block = (
+                quant_config.weight_block_size if quant_config is not None else None
+            )
+        except AttributeError:
+            weight_block = None
         if (
             weight_block is None
             or len(weight_block) < 1
@@ -429,15 +445,21 @@ class ColumnParallelLinear(LinearBase):
             self.allow_fp8_block_shape_mismatch = True
             logger.debug(
                 "Allowing FP8 block shape mismatch for %s (block_n=%d, partitions=%s)",
-                getattr(self, "prefix", "<unknown>"),
+                self.prefix,
                 block_n,
                 self.output_partition_sizes,
             )
 
     def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor):
-        output_dim = getattr(param, "output_dim", None)
+        try:
+            output_dim = param.output_dim
+        except AttributeError:
+            output_dim = None
 
-        is_sharded_weight = getattr(param, "is_sharded_weight", False)
+        try:
+            is_sharded_weight = param.is_sharded_weight
+        except AttributeError:
+            is_sharded_weight = False
 
         param_data = param.data
         if output_dim is not None and not is_sharded_weight:
@@ -587,7 +609,11 @@ class QKVParallelLinear(ColumnParallelLinear):
             "total": (self.num_heads + self.num_kv_heads) * self.head_size
             + self.num_kv_heads * self.v_head_size,
         }
-        return shard_offset_mapping.get(loaded_shard_id)
+        return (
+            shard_offset_mapping[loaded_shard_id]
+            if loaded_shard_id in shard_offset_mapping
+            else None
+        )
 
     def _get_shard_size_mapping(self, loaded_shard_id: str):
         shard_size_mapping = {
@@ -595,7 +621,11 @@ class QKVParallelLinear(ColumnParallelLinear):
             "k": self.num_kv_heads * self.head_size,
             "v": self.num_kv_heads * self.v_head_size,
         }
-        return shard_size_mapping.get(loaded_shard_id)
+        return (
+            shard_size_mapping[loaded_shard_id]
+            if loaded_shard_id in shard_size_mapping
+            else None
+        )
 
     def _load_fused_module_from_checkpoint(
         self, param: BasevLLMParameter, loaded_weight: torch.Tensor
@@ -628,15 +658,11 @@ class QKVParallelLinear(ColumnParallelLinear):
             # Special case for Quantization.
             # If quantized, we need to adjust the offset and size to account
             # for the packing.
-            if isinstance(param, BlockQuantScaleParameter):
-                weight_block_size = getattr(self, "weight_block_size", None)
+            if param.is_block_quant_scale:
                 shard_size, shard_offset = adjust_block_scale_shard(
-                    weight_block_size, shard_size, shard_offset
+                    self.weight_block_size, shard_size, shard_offset
                 )
-            elif (
-                isinstance(param, (PackedColumnParameter, PackedvLLMParameter))
-                and param.packed_dim == param.output_dim
-            ):
+            elif param.is_packed_parameter and param.packed_dim == param.output_dim:
                 shard_size, shard_offset = param.adjust_shard_indexes_for_packing(
                     shard_size=shard_size, shard_offset=shard_offset
                 )
@@ -654,7 +680,7 @@ class QKVParallelLinear(ColumnParallelLinear):
     ):
         self.validate_shard_id(loaded_shard_id)
         if loaded_shard_id is None:  # special case for certain models
-            if isinstance(param, PerTensorScaleParameter):
+            if param.is_per_tensor_scale:
                 # When weights are already fused on disk (e.g. Phi-3's
                 # qkv_proj), there is only a single scale for the entire
                 # fused matrix. Fill all slots (q, k, v) with this scale
@@ -676,10 +702,9 @@ class QKVParallelLinear(ColumnParallelLinear):
         shard_size = self._get_shard_size_mapping(loaded_shard_id)
         assert shard_offset is not None and shard_size is not None
 
-        if isinstance(param, BlockQuantScaleParameter):
-            weight_block_size = getattr(self, "weight_block_size", None)
+        if param.is_block_quant_scale:
             shard_size, shard_offset = adjust_block_scale_shard(
-                weight_block_size, shard_size, shard_offset
+                self.weight_block_size, shard_size, shard_offset
             )
 
         param.load_qkv_weight(
@@ -699,10 +724,16 @@ class QKVParallelLinear(ColumnParallelLinear):
         self.validate_shard_id(loaded_shard_id)
 
         param_data = param.data
-        output_dim = getattr(param, "output_dim", None)
+        try:
+            output_dim = param.output_dim
+        except AttributeError:
+            output_dim = None
 
         # Special case for per-tensor scales in fused case.
-        needs_scalar_to_array = getattr(param, "needs_scalar_to_array", False)
+        try:
+            needs_scalar_to_array = param.needs_scalar_to_array
+        except AttributeError:
+            needs_scalar_to_array = False
 
         if loaded_shard_id is None:
             # Loaded weight is already fused on disk (qkv).
@@ -730,16 +761,22 @@ class QKVParallelLinear(ColumnParallelLinear):
                     self.total_num_kv_heads * self.v_head_size,
                 ),
             ]
-            packed_dim = getattr(param, "packed_dim", None)
+            try:
+                packed_dim = param.packed_dim
+            except AttributeError:
+                packed_dim = None
+            try:
+                is_block_quant = param.is_block_quant_scale
+            except AttributeError:
+                is_block_quant = False
             for shard_id, shard_offset, shard_size in shard_offsets:
                 # Special case for Quantized Weights.
                 # If quantized, we need to adjust the offset and size to account
                 # for the packing.
                 # Add check to adjust the size/offset for FP8 block scales
-                if isinstance(param, BlockQuantScaleParameter):
-                    weight_block_size = getattr(self, "weight_block_size", None)
+                if is_block_quant:
                     shard_size, shard_offset = adjust_block_scale_shard(
-                        weight_block_size, shard_size, shard_offset
+                        self.weight_block_size, shard_size, shard_offset
                     )
 
                 if packed_dim == output_dim:
@@ -771,16 +808,22 @@ class QKVParallelLinear(ColumnParallelLinear):
                 shard_offset = (self.num_heads + self.num_kv_heads) * self.head_size
                 shard_size = self.num_kv_heads * self.v_head_size
 
-            if isinstance(param, BlockQuantScaleParameter):
-                weight_block_size = getattr(self, "weight_block_size", None)
+            try:
+                is_block_quant = param.is_block_quant_scale
+            except AttributeError:
+                is_block_quant = False
+            if is_block_quant:
                 shard_size, shard_offset = adjust_block_scale_shard(
-                    weight_block_size, shard_size, shard_offset
+                    self.weight_block_size, shard_size, shard_offset
                 )
 
             # Special case for Quantized Weights.
             # If quantized, we need to adjust the offset and size to account
             # for the packing.
-            packed_dim = getattr(param, "packed_dim", None)
+            try:
+                packed_dim = param.packed_dim
+            except AttributeError:
+                packed_dim = None
             if packed_dim == output_dim:
                 shard_size = round(shard_size // param.packed_factor)
                 shard_offset = round(shard_offset // param.packed_factor)
@@ -790,7 +833,10 @@ class QKVParallelLinear(ColumnParallelLinear):
                     param, shard_size, shard_offset
                 )
 
-            is_sharded_weight = getattr(param, "is_sharded_weight", False)
+            try:
+                is_sharded_weight = param.is_sharded_weight
+            except AttributeError:
+                is_sharded_weight = False
             param_data = param_data.narrow(output_dim, shard_offset, shard_size)
             if loaded_shard_id == "q":
                 shard_rank = self.tp_rank
@@ -807,7 +853,10 @@ class QKVParallelLinear(ColumnParallelLinear):
                 param_data, loaded_weight, loaded_shard_id
             )
         else:
-            ignore_warning = getattr(param, "ignore_warning", False)
+            try:
+                ignore_warning = param.ignore_warning
+            except AttributeError:
+                ignore_warning = False
             if not ignore_warning:
                 logger.warning(
                     "Loading a weight without `output_dim` attribute in "
@@ -822,15 +871,19 @@ class QKVParallelLinear(ColumnParallelLinear):
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[str]:
         for name, loaded_weight in weights:
-            shard_id = getattr(loaded_weight, "shard_id", None)
+            try:
+                shard_id = loaded_weight.shard_id
+            except AttributeError:
+                shard_id = None
             self.validate_shard_id(shard_id)
             # Load into self if name is not an attr of self or its submodules
             param: Parameter
-            if "." in name:
-                submodule, _, attr = name.rpartition(".")
-                param = getattr(self.get_submodule(submodule), attr, self)
-            else:
-                param = getattr(self, name, self)
+            try:
+                param = self.get_parameter(name)
+            except AttributeError:
+                if name == "bias" and "bias" in self._parameters and self._parameters["bias"] is None:
+                    continue
+                param = self
             if param is None and name == "bias":
                 continue
             param.weight_loader(param, loaded_weight, shard_id)
@@ -950,8 +1003,14 @@ class RowParallelLinear(LinearBase):
         self.update_param_tp_status()
 
     def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor):
-        input_dim = getattr(param, "input_dim", None)
-        is_sharded_weight = getattr(param, "is_sharded_weight", False)
+        try:
+            input_dim = param.input_dim
+        except AttributeError:
+            input_dim = None
+        try:
+            is_sharded_weight = param.is_sharded_weight
+        except AttributeError:
+            is_sharded_weight = False
 
         param_data = param.data
         if input_dim is not None and not is_sharded_weight:
