@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <array>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include "absl/status/status.h"
@@ -23,11 +24,11 @@ struct KVCacheBlockBudget {
     size_t paged_block_bytes           = 0;
     size_t swa_block_bytes             = 0;
     uint32_t max_baseline_block_num      = std::numeric_limits<uint32_t>::max();
+    uint32_t                   max_pool_weight             = 1;
+    std::map<uint32_t, size_t> pool_stride_bytes_by_weight{};
 };
 
-// Returns the largest global block count whose independent-pool backing fits
-// in total_budget_bytes:
-//   explicit reserve + N * (paged bytes + SWA bytes).
+// Largest physical block count of the highest-weight local DEVICE pool within the byte budget.
 // Fully explicit layouts use a baseline of one when their reservation fits.
 uint32_t maxKVCacheBlockNumForBudget(size_t total_budget_bytes, const KVCacheBlockBudget& budget);
 

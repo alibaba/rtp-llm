@@ -307,6 +307,28 @@ TEST_F(PerRankBlockTransferEngineHostDiskTest, PhysicalDiskReadsMayUseSharedWork
     executor.stop();
 }
 
+TEST_F(PerRankBlockTransferEngineHostDiskTest, SharedDiskWritesOnlyTheAlignedGroupRecord) {
+    constexpr size_t small_bytes = 4096;
+    constexpr size_t large_bytes = 65536;
+    auto             small_host  = makeHostPool(small_bytes, 2);
+    auto             large_host  = makeHostPool(large_bytes, 2);
+    auto             disk        = makeDiskPool(large_bytes, 3, temp_dir_.path, nullptr, "shared_records");
+    auto             small       = makeHostDiskGroup(0, small_host, disk, small_bytes);
+    auto             large       = makeHostDiskGroup(1, large_host, disk, large_bytes);
+    auto             engine      = makeEngine({small, large});
+    const auto       small_block = poolMalloc(*small_host);
+    const auto       large_block = poolMalloc(*large_host);
+    const auto       target      = poolMalloc(*disk);
+    ASSERT_EQ(disk->strideBytes(), large_bytes);
+    ASSERT_TRUE(executeSucceeded(engine, TransferDescriptor::hostToDisk(1, large_block, target)));
+    ASSERT_EQ(disk->writeBytes(), large_bytes);
+    ASSERT_TRUE(executeSucceeded(engine, TransferDescriptor::hostToDisk(0, small_block, target)));
+    EXPECT_EQ(disk->writeBytes(), large_bytes + small_bytes);
+    releasePoolBlock(*disk, target);
+    releasePoolBlock(*large_host, large_block);
+    releasePoolBlock(*small_host, small_block);
+}
+
 TEST_F(PerRankBlockTransferEngineHostDiskTest, HostDiskDirectIoPreservesAlignedSourceAndPadding) {
     auto  owned_io  = std::make_unique<DirectAlignmentDiskBlockIO>();
     auto* direct_io = owned_io.get();

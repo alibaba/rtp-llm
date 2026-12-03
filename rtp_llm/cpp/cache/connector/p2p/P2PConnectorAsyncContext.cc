@@ -717,16 +717,7 @@ bool P2PConnectorAsyncReadContextChecker::init(const kmonitor::MetricsReporterPt
         RTP_LLM_LOG_ERROR("P2P lease checker requires a control pool and topology");
         return false;
     }
-    group_block_bytes_.clear();
-    total_kv_bytes_ = 0;
-    for (const auto& group : config.topology->groups()) {
-        const auto   physical    = config.physical_block_bytes_by_group.find(group.tag);
-        const size_t block_bytes = physical != config.physical_block_bytes_by_group.end() ?
-                                       physical->second :
-                                       config.topology->blockSizeBytesForGroup(group.tag);
-        group_block_bytes_.emplace(group.tag, block_bytes);
-        total_kv_bytes_ += block_bytes * group.block_num;
-    }
+    total_kv_bytes_ = config.initCapacityBytes(group_block_bytes_, false);
     if (total_kv_bytes_ == 0) {
         RTP_LLM_LOG_ERROR("P2P lease checker requires nonzero total KV capacity");
         return false;

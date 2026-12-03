@@ -109,6 +109,7 @@ cc_library(
     ],
     hdrs = [
         "CacheConfig.h",
+        "CacheTier.h",
         "CacheTopology.h",
         "LinearReplayPlan.h",
     ],
@@ -120,6 +121,7 @@ cc_library(
         "//rtp_llm/cpp/config:config_modules",
         "//rtp_llm/cpp/utils:core_utils",
         "//rtp_llm/models_py/bindings/core:types",
+        "@rapidjson//:rapidjson",
     ],
 )
 
@@ -132,6 +134,8 @@ cc_library(
     deps = [
         ":batch_kv_cache_resource",
         ":cache_config",
+        "@com_google_absl//absl/status:statusor",
+        "//rtp_llm/cpp/cache/block_tree_cache:block_tree_cache_layout",
         "//rtp_llm/cpp/utils:core_utils",
         "//rtp_llm/cpp/config:config_modules",
     ],
@@ -169,7 +173,6 @@ cc_library(
     ],
     hdrs = [
         "CacheConfig.h",
-        "CacheTier.h",
         "Types.h",
         "WarmUpResult.h",
     ],
@@ -374,7 +377,6 @@ cc_library(
         "//rtp_llm/cpp/utils:kv_cache_utils",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
-        "@rapidjson//:rapidjson",
     ] + torch_deps() + select({
         "@//:using_cuda": [
             "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",

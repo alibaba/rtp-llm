@@ -37,8 +37,112 @@ protected:
         cache_->insert(keys, resources, Tier::DEVICE);
     }
 
+    DeviceBlockPoolPtr useSharedDevicePool(BlockTreeCacheConfig config) {
+        auto pool = block_tree_cache_test::makeStructuralDevicePool(0);
+        auto full = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pool}, nullptr, nullptr);
+        auto swa  = std::make_shared<SWAGroupSet>(128, 64, std::vector<DeviceBlockPoolPtr>{pool}, nullptr, nullptr);
+        config.tier_pools[Tier::DEVICE].push_back({"shared", {"group0", "group1"}, 1});
+        cache_ = makeBlockTreeCacheForTest({full, swa}, config);
+        return pool;
+    }
+
     std::unique_ptr<BlockTreeCache> cache_;
 };
+
+TEST_F(FullSWAEvictionTest, FullRequestReclaimsColderInteriorSwaFromSharedPool) {
+    auto pool = useSharedDevicePool({});
+    insertPath({100, 200}, 10, 20);
+
+    EXPECT_EQ(cache_->evictForGroupSet({0, 0}, 1), 1u);
+    EXPECT_FALSE(pool->isAllocated(20));
+    EXPECT_TRUE(pool->isAllocated(10));
+    EXPECT_TRUE(pool->isAllocated(11));
+    EXPECT_TRUE(pool->isAllocated(21));
+}
+
+TEST_F(FullSWAEvictionTest, DeviceWatermarkSelectsColderSwaFromTheTriggeredPool) {
+    BlockTreeCacheConfig config;
+    config.last_tier_evict_mode               = LastTierEvictionMode::WATERMARK;
+    config.device_watermark                   = {1.0, 1.0};
+    config.max_descriptors_per_transfer_batch = 1;
+    auto pool                                 = useSharedDevicePool(config);
+    insertPath({100, 200}, 10, 20);
+    auto lock    = BlockTreeCacheTestPeer::lockForTest(*cache_);
+    bool waiting = false;
+    cache_->evictor_.scheduleWatermarkGroupLocked(0, Tier::DEVICE, TierWatermark{0.99, 1.0}, waiting);
+    EXPECT_FALSE(pool->isAllocated(20));
+    EXPECT_TRUE(pool->isAllocated(11));
+    EXPECT_TRUE(pool->isAllocated(21));
+}
+
+TEST_F(FullSWAEvictionTest, SharedPoolRetriesSwaWhenFullCascadeHasARequestReference) {
+    auto pool = useSharedDevicePool({});
+    insertPath({100}, 10, 20);
+    pool->incRef(10);
+
+    insertPath({200}, 11, 21);
+    EXPECT_EQ(cache_->evictForGroupSet({1, 0}, 1), 2u);
+    EXPECT_FALSE(pool->isAllocated(11));
+    EXPECT_FALSE(pool->isAllocated(21));
+    EXPECT_TRUE(pool->isAllocated(20));
+
+    EXPECT_EQ(cache_->evictForGroupSet({0, 0}, 1), 1u);
+    EXPECT_FALSE(pool->isAllocated(20));
+    EXPECT_TRUE(pool->isAllocated(10));
+    pool->decRef(10);
+    EXPECT_EQ(cache_->evictForGroupSet({0, 0}, 1), 1u);
+}
+
+TEST_F(FullSWAEvictionTest, SharedPoolPlansBlockedCascadeOncePerBatch) {
+    auto pool = useSharedDevicePool({});
+    insertPath({100}, 10, 20);
+    insertPath({200}, 11, 21);
+    insertPath({300}, 12, 22);
+    pool->incRef(10);
+
+    {
+        auto  lock    = BlockTreeCacheTestPeer::lockForTest(*cache_);
+        auto& evictor = cache_->evictor_;
+        ASSERT_EQ(evictor.shared_candidates_.size(), 1u);
+        BlockTreeEvictor::DropBatchContext context;
+        context.drop_pool      = pool.get();
+        const auto can_reclaim = [&](size_t group_set_id, TreeNode* node) {
+            return evictor.canReclaimDeviceBlocks(
+                group_set_id, node->group_set_resources[group_set_id].device_blocks, pool.get());
+        };
+        std::array<EvictionVictimCounters, 2> counters{};
+        std::array<std::chrono::nanoseconds, 2> planning_latency{};
+        size_t                                failed_plans = 0;
+        const auto                              plan_drop    = [&](size_t group_set_id, TreeNode* node) {
+            const auto start = std::chrono::steady_clock::now();
+            auto task = evictor.planReclaimableDrop(
+                node, group_set_id, Tier::DEVICE, context, BlockTreeEvictor::DropMode::CASCADE);
+            if (!task) {
+                EXPECT_EQ(node->cache_key, 100);
+                EXPECT_EQ(group_set_id, 1u);
+                ++failed_plans;
+            }
+            planning_latency[group_set_id] +=
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start);
+            return task;
+        };
+        for (const auto key : {200, 300}) {
+            auto task = evictor.shared_candidates_.front().chooseDropTask(
+                context.shared_rejections, [&](size_t id) { return &counters.at(id); }, can_reclaim, plan_drop);
+            ASSERT_TRUE(task);
+            EXPECT_EQ(task->primary_desc.node->cache_key, key);
+            evictor.runDropTask(std::move(*task), &context);
+        }
+        EXPECT_EQ(failed_plans, 1u);
+        for (size_t i = 0; i < counters.size(); ++i) {
+            EXPECT_GE(counters[i].latency_sum_ns, static_cast<uint64_t>(planning_latency[i].count()));
+        }
+        EXPECT_GT(counters[0].scanned_candidates, 0u);
+        EXPECT_GT(counters[1].scanned_candidates, 0u);
+        EXPECT_EQ(counters[1].skipped[static_cast<size_t>(EvictionCandidateSkipReason::NOT_RECLAIMABLE)], 1u);
+    }
+    pool->decRef(10);
+}
 
 // ---------------------------------------------------------------------------
 // Test: Full drop cascades to SWA on same node.

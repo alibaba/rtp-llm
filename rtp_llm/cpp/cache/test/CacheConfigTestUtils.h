@@ -422,6 +422,12 @@ inline void setHybridAttentionKvCacheSpecs(ModelConfig& model_config) {
     }
 }
 
+inline constexpr char kDsv4DeviceWeights[] =
+    R"({"csa_kv":1,"hca_kv":1,"indexer_kv":1,"indexer_state":1,"csa_state":1,"swa_kv":1})";
+
+inline constexpr char kDsv4DeviceWeightsWithDynamicHcaState[] =
+    R"({"csa_kv":1,"hca_kv":1,"indexer_kv":1,"indexer_state":1,"csa_state":1,"swa_kv":1,"hca_state":1})";
+
 inline void setDsv4KvCacheSpecs(ModelConfig& model_config, const std::vector<int>& layer_compress_ratios) {
     const int layer_num = static_cast<int>(model_config.num_layers);
     model_config.hybrid_attention_config.hybrid_attention_types.assign(static_cast<size_t>(layer_num),

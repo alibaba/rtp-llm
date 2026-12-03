@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "kmonitor/client/MetricsReporter.h"
@@ -40,7 +41,7 @@ struct KVCacheTokenCapacity {
 };
 
 struct KVCachePoolCapacity {
-    std::string tag;
+    std::vector<std::string> group_tags;
     size_t      available_blocks = 0;
     size_t      reserve_blocks   = 0;
 };
@@ -187,7 +188,6 @@ protected:
     };
 
     virtual bool   doInit();
-    virtual size_t reserveBlocksForPoolMetrics(size_t pool_index) const;
     virtual size_t reservableFreeBlocksNum() const;
     MallocResult   initMalloc(const MallocInfo& malloc_info);
     // Classifies an init-malloc shortfall: a total-capacity shortfall is
@@ -321,7 +321,11 @@ protected:
     int                                    defaultGroupIdForLayer(int layer_id) const;
     size_t                                 minTokenCapacity(bool use_available_blocks, bool full_groups_only) const;
     size_t                                 totalReservableFreeBlocks() const;
-    size_t                                 reserveBlocksForPool(size_t group_id) const;
+    size_t                           reserveBlocksForPool(const DeviceBlockPoolPtr& pool, size_t reserve_blocks) const;
+    std::vector<DeviceBlockPoolPtr>  physical_device_pools_;
+    std::vector<std::vector<size_t>> device_pool_members_;
+    std::unordered_set<DeviceBlockPoolPtr> reservable_device_pools_;
+    size_t                                 reservable_block_count_{0};
     std::vector<DeviceBlockPoolPtr>        group_block_pools_;
     RoleType                               role_type_{RoleType::PDFUSION};
     bool                                   skip_remote_reused_write_{false};

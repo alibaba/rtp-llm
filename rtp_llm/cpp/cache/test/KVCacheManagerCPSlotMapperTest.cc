@@ -385,7 +385,7 @@ TEST_F(KVCacheManagerCPSlotMapperTest, WeightedPoolAdmissionCountsCpBeamTailCopi
         for (const int seq_len : {5, 8}) {
             SCOPED_TRACE(::testing::Message() << "rank=" << rank << " seq_len=" << seq_len);
             auto config               = makeTestConfig(/*block_num=*/20, block_size, /*local_sharding=*/true);
-            config.pool_block_weights = {{"default", 2}};
+            config.tier_pools[Tier::DEVICE].push_back({"default", {"default"}, 2});
             config.finalizeBlockNums(20, RuntimeConfig{});
             ParallelismConfig par;
             par.role_type                          = RoleType::PREFILL;

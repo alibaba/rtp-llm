@@ -593,6 +593,13 @@ class GenerateConfigTest(TestCase):
         self.assertFalse(engine_config.kv_cache_config.enable_crc)
         self.assertIn("enable_crc: 0\n", engine_config.kv_cache_config.to_string())
 
+    @patch.dict(os.environ, _jit_env(MEMORY_CACHE_POOL_BLOCK_WEIGHTS='{"full":2}', DISK_CACHE_POOL_BLOCK_WEIGHTS='{"full":1}'), clear=True)
+    def test_tier_pool_weights_cli_overrides_environment(self):
+        raw = '{"kv":{"group_tags":["full","linear"],"weight":1}}'
+        config = setup_args(["--memory_cache_pool_block_weights", raw]).kv_cache_config
+        self.assertEqual(config.memory_cache_pool_block_weights, raw)
+        self.assertEqual(config.disk_cache_pool_block_weights, '{"full":1}')
+
     @patch.dict("os.environ", _jit_env(), clear=True)
     def test_kv_cache_scheduler_reserve_defaults_and_override(self):
         self.assertEqual(setup_args().kv_cache_config.reserve_block_ratio, 5)
@@ -755,8 +762,8 @@ class GenerateConfigTest(TestCase):
         config.block_tree_disk_evict_high_watermark_ratio = 0.83
 
         state = config.__getstate__()
-        self.assertEqual(len(state), 86)
-        self.assertEqual(state[:2], ("KVCacheConfig", 29))
+        self.assertEqual(len(state), 87)
+        self.assertEqual(state[:2], ("KVCacheConfig", 32))
 
         restored = pickle.loads(pickle.dumps(config))
         self.assertEqual(restored.disk_cache_staging_block_count, 8)
@@ -872,6 +879,8 @@ class GenerateConfigTest(TestCase):
         expected_fields = {
             "enable_crc": "bool",
             "kv_cache_pool_block_weights": "str",
+            "memory_cache_pool_block_weights": "str",
+            "disk_cache_pool_block_weights": "str",
             "enable_linear_cache_reclaim": "bool",
             "block_tree_task_pool_size": "int",
             "block_tree_transfer_worker_count": "int",

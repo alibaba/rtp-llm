@@ -674,11 +674,29 @@ protected:
     block_tree_cache_test::ScopedServingMetrics serving_metrics_;
 };
 
+TEST_F(BlockTreeCacheMetricsTest, SharedPoolTransferBytesUseTheMemberRecord) {
+    auto host     = makeHostPool(65536, 4);
+    auto disk     = makeDiskPool(65536, 4, std::make_unique<MemoryDiskBlockIO>());
+    auto group    = std::make_shared<SWAGroupSet>(128, 64, std::vector<DeviceBlockPoolPtr>{}, host, disk);
+    auto topology = block_transfer_engine_test::makeTestTopology({block_transfer_engine_test::makeTestGroupBase(
+        defaultCacheGroupPolicy(CacheGroupType::SWA), {0}, 4096, 0, 128, 64)});
+    BackingLayout layout;
+    layout.payload_bytes = layout.storage_bytes = layout.pool_stride = 4096;
+    group->initialize(0, topology, topology->groupTags(), layout, 4096);
+    BlockTreeCacheMetricsReporter reporter(nullptr);
+    BlockTreeTransferBytes        bytes;
+    reporter.accumulateTransferBytes(TransferDescriptor::diskToDevice(0, 1, {2}), group, bytes);
+    reporter.accumulateTransferBytes(TransferDescriptor::hostToDisk(0, 1, 2), group, bytes);
+    EXPECT_EQ(bytes.at({disk->poolName(), CacheGroupType::SWA}), 4096u);
+    EXPECT_EQ(bytes.at({host->poolName(), CacheGroupType::SWA}), 4096u);
+}
+
 TEST_F(BlockTreeCacheMetricsTest, PoolIOMetricsUseCumulativeBytesAndElapsedTime) {
     auto  io     = std::make_unique<block_transfer_engine_test::StatusDiskBlockIO>(DiskBlockIOStatus::OK);
     auto* io_ptr = io.get();
     auto  pool   = makeDiskPool(6000, 4, std::move(io));
     const std::vector<GroupSetPtr> groups = {
+        std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{}, nullptr, pool),
         std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{}, nullptr, pool)};
     BlockTreeCacheMetricsReporter reporter(nullptr);
     const auto                    start = std::chrono::steady_clock::time_point{};
@@ -890,7 +908,7 @@ TEST_F(BlockTreeCacheMetricsTest, FrozenSnapshotsTrackReferencesAcrossAllTiers) 
     auto group  = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device}, host, disk);
     BlockTreeCacheMetricsReporter  reporter(nullptr);
     const std::vector<GroupSetPtr> groups{
-        group, std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device}, nullptr, nullptr)};
+        group, std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device}, host, disk)};
     const auto before = reporter.collectPoolMetrics(groups);
     ASSERT_EQ(before.size(), 3u);
     for (const auto& metrics_data : before) {

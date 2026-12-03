@@ -1,5 +1,4 @@
 import argparse
-import math
 
 from rtp_llm.server.server_args.util import str2bool
 
@@ -44,20 +43,6 @@ def _pool_blocks(value):
             "pool blocks must be 0 or in [2, 2147483647], including block 0"
         )
     return count
-
-
-def _positive_finite_ratio(value):
-    try:
-        ratio = float(value)
-    except (TypeError, ValueError) as error:
-        raise argparse.ArgumentTypeError(
-            "SWA/full block ratio must be finite and positive"
-        ) from error
-    if not math.isfinite(ratio) or ratio <= 0:
-        raise argparse.ArgumentTypeError(
-            "SWA/full block ratio must be finite and positive"
-        )
-    return ratio
 
 
 def _decoder_pool_blocks(value):
@@ -264,19 +249,23 @@ def init_kv_cache_group_args(parser, kv_cache_config):
             "（未开启或不符合条件的请求与基线一致，按 active tail 折叠）。"
         ),
     )
-    kv_cache_group.add_argument(
-        "--kv_cache_pool_block_weights",
-        env_name="KV_CACHE_POOL_BLOCK_WEIGHTS",
-        bind_to=(kv_cache_config, "kv_cache_pool_block_weights"),
-        type=str,
-        default="",
-        help=(
-            "按 cache group tag 设置 pool block 数量权重的 JSON 对象，权重为正整数；"
-            "例如 {\"full\":8,\"linear\":1}。权重表示 block 数量比例而非显存比例，"
-            "PP>1 时各 stage 只需包含本 stage 拥有的 tag，其余 tag 自动忽略；"
-            "空字符串保持默认分配策略。"
-        ),
-    )
+    for field, tier in (
+        ("kv_cache_pool_block_weights", "DEVICE"),
+        ("memory_cache_pool_block_weights", "HOST"),
+        ("disk_cache_pool_block_weights", "DISK"),
+    ):
+        kv_cache_group.add_argument(
+            f"--{field}",
+            env_name=field.upper(),
+            bind_to=(kv_cache_config, field),
+            type=str,
+            default="",
+            help=(
+                f"{tier} 层可选的物理池配置。省略时使用独立池，DEVICE 沿用模型容量规则，"
+                "HOST 和 DISK 按各自布局的记录组等权分配。DEVICE 仅配置整数权重时，省略的动态组独立建池，权重为 1。其他显式配置须列全该层成员。"
+                '例如 {"kv_pool":{"group_tags":["full","linear"],"weight":2},"swa":1}。'
+            ),
+        )
     kv_cache_group.add_argument(
         "--ssm_state_dtype",
         env_name="SSM_STATE_DTYPE",
@@ -295,7 +284,7 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         bind_to=(kv_cache_config, "test_block_num"),
         type=int,
         default=0,
-        help="在测试时强制指定BLOCK的数量",
+        help="测试时指定最高权重的动态 DEVICE 池的物理块数（含保留的 0 号块），其他动态池按相对权重分配。",
     )
     kv_cache_group.add_argument(
         "--enable_memory_cache",
@@ -320,14 +309,6 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         type=int,
         default=0,
         help="单个 rank 的 Memory KVCache 容量，单位 MB",
-    )
-    kv_cache_group.add_argument(
-        "--memory_cache_swa_block_ratio",
-        env_name="MEMORY_CACHE_SWA_BLOCK_RATIO",
-        bind_to=(kv_cache_config, "memory_cache_swa_block_ratio"),
-        type=_positive_finite_ratio,
-        default=1.0,
-        help="HOST SWA/full 可用 block 数比例，默认 1.0；仅同时存在 FULL/SWA 时生效，不改变检查点间隔。",
     )
     kv_cache_group.add_argument(
         "--device_host_timeout_ms",
@@ -395,7 +376,7 @@ def init_kv_cache_group_args(parser, kv_cache_config):
             default=None,
             help=(
                 f"每个 rank 的 {group_type.upper()} 磁盘读回暂存块数，须为正数，默认继承 DISK_CACHE_STAGING_BLOCK_COUNT。"
-                "仅为参与读回的类型建池，各池使用自己的最大对齐 stride。每个读 worker 的池须能容纳一个完整传输批次。"
+                "共用同一 DISK 池的类型合计块数，共用暂存池。每个读 worker 的池须能容纳一个完整传输批次。"
             ),
         )
     kv_cache_group.add_argument(

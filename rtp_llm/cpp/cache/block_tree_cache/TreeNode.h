@@ -11,9 +11,13 @@
 namespace rtp_llm {
 
 struct TreeNode {
-    CacheKeyType                                cache_key{0};
+    TreeNode() = default;
+    TreeNode(CacheKeyType key, TreeNode* parent_node, size_t group_set_count):
+        cache_key(key), parent(parent_node), group_set_resources(group_set_count) {}
+
+    const CacheKeyType                          cache_key{0};
     size_t                                      index{std::numeric_limits<size_t>::max()};
-    std::vector<int>                            token_ids;
+    const std::vector<int>                      token_ids;
     std::unordered_map<CacheKeyType, TreeNode*> children;
     TreeNode*                                   parent{nullptr};
     std::vector<GroupSetResource>               group_set_resources;

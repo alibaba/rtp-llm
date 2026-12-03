@@ -836,11 +836,10 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4LongDiskRoundTripExceedsStagingCapac
         ASSERT_GT(reuse_count, 0u);
         ASSERT_LE(reuse_count, static_cast<size_t>(logical_blocks));
         expected_load_descriptors += reuse_count;
-        const auto staging_type                 = group_set->groupType();
-        bool       exceeds_all_owner_capacities = true;
+        bool exceeds_all_owner_capacities = true;
         ASSERT_FALSE(engine->load_loops_.empty());
         for (const auto& owner : engine->load_loops_) {
-            const auto it = owner->staging_.pools.find(staging_type);
+            const auto it = owner->staging_.pools.find(group_set->diskPool().get());
             ASSERT_NE(it, owner->staging_.pools.end());
             ASSERT_NE(it->second, nullptr);
             exceeds_all_owner_capacities = exceeds_all_owner_capacities && reuse_count > it->second->capacity();

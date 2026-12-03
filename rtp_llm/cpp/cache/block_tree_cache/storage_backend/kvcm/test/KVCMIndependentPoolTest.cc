@@ -122,10 +122,15 @@ private:
 
 class KVCMIndependentPoolTest: public DeviceTestBase {
 protected:
+    bool share_full_pool_ = false;
+
     void SetUp() override {
         DeviceTestBase::SetUp();
         auto environment = makeMultiGroupBackendEnvironment("independent_config", 2, 1);
         config_          = environment.cache_config;
+        if (share_full_pool_) {
+            config_.tier_pools[Tier::DEVICE].push_back({"shared", {"full0", "full1"}, 1});
+        }
         allocator_       = std::make_shared<CoordinatorCacheManager>(config_);
         ASSERT_TRUE(allocator_->init());
         state_ = std::make_shared<PoolTransferState>();
@@ -178,7 +183,7 @@ protected:
         static const std::string storage_config = R"({"sdk_backend_configs":[]})";
         EXPECT_CALL(*meta_, GetStorageConfig()).WillOnce(::testing::ReturnRef(storage_config));
         EXPECT_CALL(*factory, createTransferClient(_, _))
-            .Times(fail_second ? 2 : 3)
+            .Times(fail_second || share_full_pool_ ? 2 : 3)
             .WillRepeatedly(
                 Invoke([&, fail_second, rank](const std::string&, const kv_cache_manager::InitParams& params)
                            -> std::unique_ptr<kv_cache_manager::TransferClient> {
@@ -193,8 +198,9 @@ protected:
                     if (!params.regist_span) {
                         return nullptr;
                     }
-                    EXPECT_EQ(params.regist_span->base, pools_[index]->getBaseAddress());
-                    EXPECT_EQ(params.regist_span->size, pools_[index]->getTotalSizeBytes());
+                    const auto& pool = pools_[share_full_pool_ && index == 1 ? 2 : index];
+                    EXPECT_EQ(params.regist_span->base, pool->getBaseAddress());
+                    EXPECT_EQ(params.regist_span->size, pool->getTotalSizeBytes());
                     state_->spans.push_back(*params.regist_span);
                     state_->retained_spans.push_back(params.regist_span);
                     state_->spec_names.push_back(params.self_location_spec_name);
@@ -284,13 +290,22 @@ protected:
     BlockTreeCachePtr                                    cache_;
 };
 
-TEST_F(KVCMIndependentPoolTest, FactoryPublishesHeterogeneousSpecsAndRoundTripsEachPool) {
+class KVCMPoolRoundTripTest: public KVCMIndependentPoolTest, public ::testing::WithParamInterface<bool> {
+    void SetUp() override {
+        share_full_pool_ = GetParam();
+        KVCMIndependentPoolTest::SetUp();
+    }
+};
+
+TEST_P(KVCMPoolRoundTripTest, FactoryPublishesHeterogeneousSpecsAndRoundTripsEachPool) {
     ASSERT_TRUE(initialize());
     ASSERT_TRUE(cache_->isRemoteCacheEnabled());
-    ASSERT_EQ(state_->spans.size(), 3u);
-    for (size_t pool = 0; pool < pools_.size(); ++pool) {
-        EXPECT_EQ(state_->retained_spans[pool]->base, pools_[pool]->getBaseAddress());
-        EXPECT_EQ(state_->retained_spans[pool]->size, pools_[pool]->getTotalSizeBytes());
+    const auto expected_transfers = share_full_pool_ ? std::vector<size_t>{2, 1} : std::vector<size_t>{1, 1, 1};
+    ASSERT_EQ(pools_[0] == pools_[1], share_full_pool_);
+    ASSERT_EQ(state_->spans.size(), expected_transfers.size());
+    for (size_t pool_index = 0; pool_index < state_->spans.size(); ++pool_index) {
+        EXPECT_EQ(state_->retained_spans[pool_index]->base, state_->spans[pool_index].base);
+        EXPECT_EQ(state_->retained_spans[pool_index]->size, state_->spans[pool_index].size);
     }
     kv_cache_manager::WriteLocation proposal;
     proposal.write_session_id = "session";
@@ -309,16 +324,16 @@ TEST_F(KVCMIndependentPoolTest, FactoryPublishesHeterogeneousSpecsAndRoundTripsE
     ASSERT_EQ(state_->locations.size(), 1u);
     ASSERT_EQ(state_->locations[0].size(), 3u);
     EXPECT_EQ(state_->locations[0][0].uri, "linear");
-    EXPECT_EQ(state_->locations[0][1].uri, "full1");
+    EXPECT_EQ(state_->locations[0][1].uri, share_full_pool_ ? "full1_actual" : "full1");
     EXPECT_EQ(state_->locations[0][2].uri, "full0_actual");
-    EXPECT_EQ(state_->writes, (std::vector<size_t>{1, 1, 1}));
+    EXPECT_EQ(state_->writes, expected_transfers);
     EXPECT_CALL(*meta_, MatchLocation(_, _, _, _, _, _, _))
         .WillOnce(Return(std::make_pair(kv_cache_manager::ClientErrorCode::ER_OK, state_->locations)));
     fill(0);
     auto matched = match(*backend_, request());
     ASSERT_EQ(matched.matched_blocks_num, 1u);
     ASSERT_TRUE(read(*backend_, request(), matched.match_meta));
-    EXPECT_EQ(state_->reads, (std::vector<size_t>{1, 1, 1}));
+    EXPECT_EQ(state_->reads, expected_transfers);
     for (size_t group = 0; group < pools_.size(); ++group) {
         for (int layer : config_.layerIdsForGroup(config_.groupTags().at(group))) {
             for (const auto& buffer :
@@ -331,8 +346,10 @@ TEST_F(KVCMIndependentPoolTest, FactoryPublishesHeterogeneousSpecsAndRoundTripsE
         EXPECT_EQ(pools_[group]->refCount(blocks_[group]), 1u);
     }
     backend_->shutdown();
-    EXPECT_EQ(state_->destroyed, 3u);
+    EXPECT_EQ(state_->destroyed, expected_transfers.size());
 }
+
+INSTANTIATE_TEST_SUITE_P(PoolSharing, KVCMPoolRoundTripTest, ::testing::Bool());
 
 TEST_F(KVCMIndependentPoolTest, PartialWriteFailureLeavesSessionOpenAndReleasesSourcePins) {
     ASSERT_TRUE(initialize());

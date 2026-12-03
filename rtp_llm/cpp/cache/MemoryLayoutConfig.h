@@ -1,6 +1,8 @@
 
 #pragma once
 
+#include <tuple>
+
 #include "rtp_llm/cpp/cache/KVCacheSpecType.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
 
@@ -43,6 +45,25 @@ struct MemoryLayoutConfig {
     size_t kernel_blocks_per_kv_block = 1;
 
     bool enable_kv_scale         = false;
+
+    bool sameBlockLayout(const MemoryLayoutConfig& other) const {
+        const auto fields = [](const MemoryLayoutConfig& layout) {
+            return std::tie(layout.layer_num,
+                            layout.dtype,
+                            layout.cache_type,
+                            layout.kv_block_stride_bytes,
+                            layout.kv_scale_stride_bytes,
+                            layout.k_block_stride_bytes,
+                            layout.v_block_stride_bytes,
+                            layout.k_scale_stride_bytes,
+                            layout.v_scale_stride_bytes,
+                            layout.local_head_num_kv,
+                            layout.seq_size_per_block,
+                            layout.kernel_blocks_per_kv_block,
+                            layout.enable_kv_scale);
+        };
+        return fields(*this) == fields(other);
+    }
 
     bool hasScale() const {
         return enable_kv_scale && kv_scale_pool_size_bytes > 0;

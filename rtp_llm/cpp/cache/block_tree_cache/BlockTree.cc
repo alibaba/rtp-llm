@@ -22,11 +22,7 @@ BlockTree::BlockTree(std::vector<GroupSetPtr> group_sets): group_sets_(std::move
             RTP_LLM_CHECK_WITH_INFO(inserted, "duplicate BlockTree reusable tag=%s", tag.c_str());
         }
     }
-
-    root_            = std::make_unique<TreeNode>();
-    root_->cache_key = 0;
-    root_->parent    = nullptr;
-    root_->group_set_resources.resize(group_sets_.size());
+    root_ = std::make_unique<TreeNode>(0, nullptr, group_sets_.size());
 }
 
 const ReusableGroupLocation* BlockTree::reusableGroupLocation(std::string_view group_tag) const {
@@ -93,11 +89,8 @@ void BlockTree::releaseNode(TreeNode* node) {
 }
 
 TreeNode* BlockTree::createNode(CacheKeyType key, TreeNode* parent, const std::vector<GroupSetResource>& resources) {
-    auto node       = std::make_unique<TreeNode>();
-    node->cache_key = key;
-    node->parent    = parent;
-    node->index     = node_pool_.size();
-    node->group_set_resources.resize(group_sets_.size());
+    auto node   = std::make_unique<TreeNode>(key, parent, group_sets_.size());
+    node->index = node_pool_.size();
     for (size_t group_set_id = 0; group_set_id < group_sets_.size(); ++group_set_id) {
         auto& resource         = node->group_set_resources[group_set_id];
         resource.device_blocks = resources[group_set_id].device_blocks;

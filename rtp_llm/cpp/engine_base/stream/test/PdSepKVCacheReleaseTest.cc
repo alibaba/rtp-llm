@@ -926,20 +926,21 @@ TEST_F(PdSepKVCacheReleaseTest, WeightedPoolsTransferHybridMtpBytesAcrossUnequal
                                           {"linear", "full"});
         auto draft = test::makeSimpleMhaCacheConfig(mtp_layers, 1, spb, DataType::TYPE_FP8_E4M3, 1, 4);
         config.mtp_sub_configs.push_back(config.mergeMTPModule(draft, 0, main_layers));
-        config.pool_block_weights = {{"full", full_weight}, {"linear", linear_weight}};
+        config.tier_pools[Tier::DEVICE].push_back({"full", {"full"}, full_weight});
+        config.tier_pools[Tier::DEVICE].push_back({"linear", {"linear"}, linear_weight});
         config.finalizeBlockNums(base_blocks, RuntimeConfig{});
         return config;
     };
-    auto prefill_config  = makeConfig(16, 2, 2);
-    auto decode_config   = makeConfig(28, 4, 1);
+    auto prefill_config  = makeConfig(31, 2, 2);
+    auto decode_config   = makeConfig(109, 4, 1);
     auto prefill_manager = std::make_shared<KVCacheManager>(prefill_config);
     auto decode_manager  = std::make_shared<KVCacheManager>(decode_config);
     ASSERT_TRUE(prefill_manager->init());
     ASSERT_TRUE(decode_manager->init());
     // The public sizing interface must affect actual backing, including the
     // shared Full pool's MTP layers; block IDs are local to each endpoint.
-    ASSERT_EQ(prefill_manager->totalBlocksNum(), 62u);
-    ASSERT_EQ(decode_manager->totalBlocksNum(), 138u);
+    ASSERT_EQ(prefill_manager->totalBlocksNum(), 60u);
+    ASSERT_EQ(decode_manager->totalBlocksNum(), 135u);
     const auto makeTokens = [spb](int seq_len, int reserve) {
         auto input             = std::make_shared<GenerateInput>();
         input->input_ids       = torch::arange(seq_len, torch::kInt32);
@@ -1119,7 +1120,7 @@ TEST_F(PdSepKVCacheReleaseTest, WeightedPoolsTransferHybridMtpBytesAcrossUnequal
     // blocks that were never transferred, so a new handoff can be admitted.
     decode_manager->free({decode_resource, decode_tokens, request_id});
     decode_manager->free({held_resource, held_tokens, request_id - 1});
-    EXPECT_EQ(decode_manager->availableBlocksNum(), 138u);
+    EXPECT_EQ(decode_manager->availableBlocksNum(), decode_manager->totalBlocksNum());
     auto replacement                    = makeResource(decode_manager);
     decode_info.batch_kv_cache_resource = replacement;
     ASSERT_TRUE(decode_manager->malloc(decode_info).success);

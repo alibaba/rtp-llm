@@ -1,7 +1,11 @@
 #include "rtp_llm/cpp/cache/CacheConfig.h"
 
+#include <rapidjson/document.h>
+#include <set>
+
 #include <algorithm>
 #include <optional>
+#include <numeric>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -482,69 +486,167 @@ void CacheConfig::fromGroupedSpecs(const std::vector<KVCacheSpecPtr>&   specs,
     setTopology(std::move(new_groups), std::move(new_layers));
 }
 
+std::vector<CacheConfig::PoolConfig> CacheConfig::parseTierPools(
+    Tier tier, const std::string& json, const std::map<std::string, std::vector<std::string>>& members_by_tag) {
+    rapidjson::Document document(rapidjson::kObjectType);
+    if (!json.empty()) {
+        document.Parse<rapidjson::kParseValidateEncodingFlag>(json.data(), json.size());
+    }
+    RTP_LLM_CHECK_WITH_INFO(json.find('\0') == std::string::npos && !document.HasParseError() && document.IsObject(),
+                            "%s requires a JSON object of named physical pools",
+                            tierName(tier));
+    const bool device_weights =
+        tier == Tier::DEVICE && std::all_of(document.MemberBegin(), document.MemberEnd(), [](const auto& entry) {
+            return entry.value.IsInt();
+        });
+    if (json.empty() || device_weights) {
+        for (const auto& [tag, members] : members_by_tag) {
+            if (!document.HasMember(tag.c_str())) {
+                rapidjson::Value name(tag.data(), tag.size(), document.GetAllocator());
+                document.AddMember(name, 1u, document.GetAllocator());
+            }
+        }
+    }
+    std::vector<PoolConfig> pool_configs;
+    std::set<std::string>   assigned_tags;
+    for (const auto& entry : document.GetObject()) {
+        const std::string pool_name(entry.name.GetString(), entry.name.GetStringLength());
+        RTP_LLM_CHECK_WITH_INFO(!pool_name.empty() && pool_name.find('\0') == std::string::npos
+                                    && (tier != Tier::DISK || pool_name.find('/') == std::string::npos),
+                                "invalid %s pool name '%s'",
+                                tierName(tier),
+                                pool_name.c_str());
+        const auto&              value = entry.value;
+        std::vector<std::string> tags;
+        if (value.IsObject()) {
+            RTP_LLM_CHECK_WITH_INFO(value.MemberCount() == 2 && value.HasMember("weight")
+                                        && value.HasMember("group_tags") && value["group_tags"].IsArray()
+                                        && value["group_tags"].Size() >= 2 && !members_by_tag.count(pool_name),
+                                    "shared %s pool '%s' requires a distinct name, group_tags and weight",
+                                    tierName(tier),
+                                    pool_name.c_str());
+            for (const auto& member : value["group_tags"].GetArray()) {
+                RTP_LLM_CHECK_WITH_INFO(
+                    member.IsString(), "invalid member of %s pool '%s'", tierName(tier), pool_name.c_str());
+                tags.emplace_back(member.GetString(), member.GetStringLength());
+            }
+            std::sort(tags.begin(), tags.end());
+        } else {
+            tags.push_back(pool_name);
+        }
+        const auto& weight = value.IsObject() ? value["weight"] : value;
+        RTP_LLM_CHECK_WITH_INFO(weight.IsInt() && weight.GetInt() > 0,
+                                "%s pool '%s' requires a positive integer weight",
+                                tierName(tier),
+                                pool_name.c_str());
+        std::vector<std::string> model_tags;
+        for (const auto& tag : tags) {
+            const auto members = members_by_tag.find(tag);
+            RTP_LLM_CHECK_WITH_INFO(members != members_by_tag.end() && assigned_tags.insert(tag).second,
+                                    "unknown or duplicate group '%s' in %s pool '%s'",
+                                    tag.c_str(),
+                                    tierName(tier),
+                                    pool_name.c_str());
+            model_tags.insert(model_tags.end(), members->second.begin(), members->second.end());
+        }
+        std::sort(model_tags.begin(), model_tags.end());
+        pool_configs.push_back({pool_name, std::move(model_tags), weight.GetUint()});
+    }
+    std::sort(pool_configs.begin(), pool_configs.end(), [](const auto& a, const auto& b) {
+        return a.pool_name < b.pool_name;
+    });
+    for (size_t i = 1; i < pool_configs.size(); ++i) {
+        RTP_LLM_CHECK_WITH_INFO(pool_configs[i - 1].pool_name != pool_configs[i].pool_name,
+                                "duplicate %s pool '%s'",
+                                tierName(tier),
+                                pool_configs[i].pool_name.c_str());
+    }
+    for (const auto& [tag, members] : members_by_tag) {
+        RTP_LLM_CHECK_WITH_INFO(
+            assigned_tags.count(tag), "%s group '%s' is missing its pool", tierName(tier), tag.c_str());
+    }
+    uint32_t common_weight = 0;
+    for (const auto& pool_config : pool_configs) {
+        common_weight = std::gcd(common_weight, pool_config.weight);
+    }
+    for (auto& pool_config : pool_configs) {
+        pool_config.weight /= common_weight;
+    }
+    return pool_configs;
+}
+
+const CacheConfig::PoolConfig*
+CacheConfig::findPoolConfig(const TierPools& tier_pools, Tier tier, const std::string& group_tag) {
+    const auto layer = tier_pools.find(tier);
+    if (layer != tier_pools.end()) {
+        for (const auto& pool_config : layer->second) {
+            const auto& tags = pool_config.group_tags;
+            if (std::find(tags.begin(), tags.end(), group_tag) != tags.end()) {
+                return &pool_config;
+            }
+        }
+    }
+    return nullptr;
+}
+
+const std::string& CacheConfig::poolName(Tier tier, const std::string& group_tag) const {
+    const auto* pool_config = findPoolConfig(tier_pools, tier, group_tag);
+    return pool_config ? pool_config->pool_name : group_tag;
+}
+
 uint32_t CacheConfig::blockWeight(const std::string& tag) const {
-    const auto it = pool_block_weights.find(tag);
-    return it == pool_block_weights.end() ? 1u : it->second;
+    const auto* pool_config = findPoolConfig(tier_pools, Tier::DEVICE, tag);
+    return pool_config ? pool_config->weight : 1;
+}
+
+uint32_t CacheConfig::maxLocalDevicePoolWeight() const {
+    uint32_t max_weight = 1;
+    for (const auto& group : groups()) {
+        const auto weight = blockWeight(group.tag);
+        if (weight > max_weight && !layerIdsForGroup(group.tag).empty()) {
+            max_weight = weight;
+        }
+    }
+    return max_weight;
+}
+
+uint32_t CacheConfig::weightedUsableBlocks(uint32_t baseline, uint32_t weight, uint32_t max_weight) {
+    RTP_LLM_CHECK(baseline > 0 && weight > 0 && max_weight > 0);
+    if (weight >= max_weight) {
+        return baseline - 1;
+    }
+    if (baseline == 1) {
+        return 0;
+    }
+    return std::max<uint64_t>(1, static_cast<uint64_t>(baseline - 1) * weight / max_weight);
 }
 
 uint32_t CacheConfig::blockNumForGroup(const GroupBase& group, uint32_t baseline) const {
-    const auto weight = blockWeight(group.tag);
-    RTP_LLM_CHECK_WITH_INFO(weight > 0, "cache pool '%s' block weight must be positive", group.tag.c_str());
-    // Main's #1574 rule: a group either pins its own explicit block count or
-    // follows the global baseline; pool weights scale the baseline share.
-    const uint64_t blocks =
-        group.policy.explicit_block_num > 0 ?
-            group.policy.explicit_block_num :
-            static_cast<uint64_t>(baseline) * weight;
-    RTP_LLM_CHECK_WITH_INFO(
-        blocks <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),
-        "cache pool '%s' block count exceeds int32 block ID range: baseline=%u weight=%u blocks=%lu",
-        group.tag.c_str(),
-        baseline,
-        weight,
-        blocks);
-    return static_cast<uint32_t>(blocks);
+    uint32_t blocks = group.policy.explicit_block_num;
+    if (blocks == 0) {
+        const auto* pool_config = findPoolConfig(tier_pools, Tier::DEVICE, group.tag);
+        blocks = pool_config ? 1 + weightedUsableBlocks(baseline, pool_config->weight, maxLocalDevicePoolWeight()) :
+                               baseline;
+    }
+    RTP_LLM_CHECK_WITH_INFO(blocks <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max()),
+                            "cache pool '%s' block count exceeds int32 block ID range: blocks=%u",
+                            group.tag.c_str(),
+                            blocks);
+    return blocks;
 }
 
 uint32_t CacheConfig::maxBaselineBlockNum() const {
-    uint64_t maximum = std::numeric_limits<uint32_t>::max();
-    for (const auto& group : groups()) {
-        if (layerIdsForGroup(group.tag).empty()) {
-            continue;
-        }
-        if (group.policy.explicit_block_num > 0) {
-            (void)blockNumForGroup(group, 1);
-            continue;
-        }
-        const auto weight = blockWeight(group.tag);
-        RTP_LLM_CHECK_WITH_INFO(weight > 0, "cache pool '%s' block weight must be positive", group.tag.c_str());
-        // Baseline * weight must stay inside the int32 block-ID range.
-        const uint64_t limit = static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) / weight;
-        maximum = std::min(maximum, limit);
-    }
-    return static_cast<uint32_t>(maximum);
+    return std::numeric_limits<int32_t>::max();
 }
 
 void CacheConfig::finalizeBlockNums(uint32_t                   global_block_num,
                                     const RuntimeConfig&       runtime_config,
                                     const PPBlockNumOverrides* pp_overrides) {
     RTP_LLM_CHECK_WITH_INFO(global_block_num > 0, "cache configuration requires positive baseline block count");
-    // TODO: use RuntimeConfig when group-level block sizing needs runtime parallelism context.
-    (void)runtime_config;
-    for (auto& sub_cfg : mtp_sub_configs) {
-        if (sub_cfg != nullptr) {
-            sub_cfg->pool_block_weights = pool_block_weights;
-            sub_cfg->finalizeBlockNums(global_block_num, runtime_config, pp_overrides);
-        }
-    }
-
     if (groupNums() == 0) {
         return;
     }
 
-    // Main's #1574 sizing rule (explicit block count or global baseline)
-    // folded into blockNumForGroup, which additionally applies the pool
-    // block-weight multiplier.
     auto groups = topology().groups();
     for (auto& group : groups) {
         // PP rank-scoped overrides (when present) are absolute per-group block
@@ -562,6 +664,19 @@ void CacheConfig::finalizeBlockNums(uint32_t                   global_block_num,
     // The published topology already owns frozen Specs; changing capacity does
     // not require cloning their immutable byte layouts again.
     cache_topology = CacheTopology::create(std::move(groups), topology().layers());
+
+    if (!mtp_sub_configs.empty()) {
+        PPBlockNumOverrides mtp_block_nums;
+        for (const auto& group : topology().groups()) {
+            mtp_block_nums.emplace(group.tag, group.block_num);
+        }
+        for (auto& sub_cfg : mtp_sub_configs) {
+            if (sub_cfg != nullptr) {
+                sub_cfg->tier_pools = tier_pools;
+                sub_cfg->finalizeBlockNums(global_block_num, runtime_config, &mtp_block_nums);
+            }
+        }
+    }
 }
 
 std::string CacheConfig::debugString(size_t indent) const {

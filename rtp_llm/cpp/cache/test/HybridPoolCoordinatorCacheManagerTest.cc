@@ -1290,6 +1290,68 @@ static CacheConfig makeTwoFullPoolConfig() {
     return config;
 }
 
+TEST_F(HybridPoolCoordinatorCacheManagerTest, PrefillRecomputePreservesSharedPoolReserveForExplicitMember) {
+    auto config = makeTwoFullPoolConfig();
+    setExplicitBlocksForGroup(config, "a", config.group("a").block_num);
+    config.tier_pools[Tier::DEVICE].push_back({"shared", {"a", "b"}, 1});
+    auto allocator = makeAllocator(config, RoleType::PREFILL, 10);
+    ASSERT_TRUE(allocator->init());
+    ASSERT_EQ(allocator->reserveBlocksNum(), 1u);
+    const auto& pool = allocator->groupBlockPools().at(config.topology().groupIdForTag("a"));
+    ASSERT_EQ(pool, allocator->groupBlockPools().at(config.topology().groupIdForTag("b")));
+
+    const auto capacities = allocator->poolCapacities();
+    const auto metrics    = allocator->poolMetrics();
+    ASSERT_EQ(capacities.size(), 1u);
+    ASSERT_EQ(metrics.size(), 1u);
+    EXPECT_EQ(capacities.front().reserve_blocks, 1u);
+    EXPECT_EQ(metrics.front().reserve_blocks, 1u);
+
+    auto       resource  = makeBatchResource(1, config);
+    const auto old_block = pool->malloc().value();
+    pool->incRef(old_block);
+    pool->incTreeRef(old_block, BlockTreeRefType::LOAD);
+    resource->mutableBlockIds(0, "a").assign({old_block});
+    auto held = pool->malloc(pool->freeBlocksNum() - 1).value();
+    pool->incRef(held);
+    EXPECT_FALSE(allocator->detachSharedBlocksForRecompute(resource, 0));
+    EXPECT_EQ(resource->blocks(0, "a").at(0), old_block);
+    EXPECT_EQ(pool->refCount(old_block), 2u);
+    EXPECT_EQ(pool->freeBlocksNum(), 1u);
+
+    pool->decRef(held.back());
+    held.pop_back();
+    ASSERT_TRUE(allocator->detachSharedBlocksForRecompute(resource, 0));
+    EXPECT_NE(resource->blocks(0, "a").at(0), old_block);
+    EXPECT_EQ(pool->refCount(old_block), 1u);
+    EXPECT_EQ(pool->freeBlocksNum(), 1u);
+    pool->decTreeRef(old_block, BlockTreeRefType::LOAD);
+    pool->decRef(held);
+    allocator->free({resource, makeCompleteTokenIds(1, 4, 4)});
+    EXPECT_EQ(pool->freeBlocksNum(), pool->totalBlocksNum());
+}
+
+TEST_F(HybridPoolCoordinatorCacheManagerTest, DisabledMemberCanReclaimFromSharedPool) {
+    auto config                  = makeTwoFullPoolConfig();
+    auto reusable                = defaultCacheGroupPolicy(CacheGroupType::FULL);
+    auto disabled                = reusable;
+    disabled.enable_prefix_reuse = false;
+    setTestGroupPolicies(config, {disabled, reusable});
+    config.tier_pools[Tier::DEVICE].push_back({"shared", {"a", "b"}, 1});
+    auto allocator                    = makeAllocator(config);
+    ASSERT_TRUE(allocator->init());
+    ASSERT_TRUE(seedCompleteBlockTreePath(allocator, {10, 20, 30, 40}).success);
+    const auto group = allocator->cacheGroups().front();
+    const auto pool  = group->blockPool();
+    auto       held  = pool->malloc(pool->freeBlocksNum());
+    ASSERT_TRUE(held.has_value());
+    pool->incRef(*held);
+    ASSERT_EQ(pool->freeBlocksNum(), 0u);
+    EXPECT_TRUE(group->ensureFreeBlocks(1));
+    EXPECT_EQ(pool->freeBlocksNum(), 1u);
+    pool->decRef(*held);
+}
+
 TEST_F(HybridPoolCoordinatorCacheManagerTest, MissingEvictCallbackWarnsOnlyForReusableGroups) {
     auto config                  = makeTwoFullPoolConfig();
     auto reusable                = defaultCacheGroupPolicy(CacheGroupType::FULL);

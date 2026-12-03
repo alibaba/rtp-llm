@@ -182,12 +182,9 @@ bool StorageBackend::init(std::shared_ptr<const CacheTopology> topology,
     }
     RTP_LLM_CHECK(topology && buffer_resolver);
     RTP_LLM_CHECK(pools_by_tag.size() == topology->groups().size());
-    std::unordered_set<const DeviceBlockPool*> seen_pools;
     for (const auto& [tag, pool] : pools_by_tag) {
         (void)topology->group(tag);
         RTP_LLM_CHECK_WITH_INFO(pool != nullptr, "null storage pool for tag=%s", tag.c_str());
-        RTP_LLM_CHECK_WITH_INFO(
-            seen_pools.emplace(pool.get()).second, "storage tags must own distinct pools: tag=%s", tag.c_str());
     }
     init_attempted_ = true;
     if (executor_ == nullptr) {

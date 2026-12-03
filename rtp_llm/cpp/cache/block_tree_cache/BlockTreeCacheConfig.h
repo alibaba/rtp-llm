@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/CacheTier.h"
 
 namespace rtp_llm {
@@ -35,6 +36,8 @@ struct BlockTreeCacheConfig {
     bool enable_host_cache{false};
     bool enable_disk_cache{false};
     bool enable_remote_cache{false};
+
+    CacheConfig::TierPools tier_pools;
 
     // ---- Per-tier watermark ----
     TierWatermark device_watermark;

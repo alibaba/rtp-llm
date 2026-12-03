@@ -2,11 +2,20 @@
 
 #include <cstddef>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "rtp_llm/cpp/cache/CacheConfig.h"
 
 namespace rtp_llm {
+
+using TierBlockNumOverrides = std::unordered_map<std::string, size_t>;
+
+struct BlockTreeCacheCapacity {
+    TierBlockNumOverrides                   host;
+    TierBlockNumOverrides                   disk;
+    std::unordered_map<std::string, size_t> mean_record_stride_bytes;
+};
 
 // Layout of one packed HOST/DISK record for one GroupSet block on this rank.
 // The payload combines one block from each member pool, including all of that

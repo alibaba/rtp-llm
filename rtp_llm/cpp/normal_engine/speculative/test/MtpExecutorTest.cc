@@ -1060,6 +1060,7 @@ public:
         setDefaultMhaKVCacheSpecDescs(propose_cache_model_config);
 
         KVCacheConfig test_kv_cache_config;
+        test_kv_cache_config.kv_cache_pool_block_weights = R"({"full":1})";
         test_kv_cache_config.test_block_num            = 10;
         test_kv_cache_config.seq_size_per_block        = 2;
         test_kv_cache_config.kernel_seq_size_per_block = 2;

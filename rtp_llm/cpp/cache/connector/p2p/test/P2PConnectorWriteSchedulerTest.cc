@@ -652,8 +652,9 @@ protected:
         EXPECT_EQ(reached, std::future_status::ready);
         if (reached == std::future_status::ready) {
             if (expire) {
-                const auto deadline_ms = currentTimeMs() + input.timeout_ms();
-                EXPECT_TRUE(await([&]() { return currentTimeMs() >= deadline_ms; }));
+                // The receiver has already set its steady-clock deadline.
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(input.timeout_ms());
+                std::this_thread::sleep_until(deadline);
             } else {
                 cancelled = true;
             }

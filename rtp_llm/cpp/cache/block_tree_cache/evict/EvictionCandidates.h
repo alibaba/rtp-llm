@@ -6,6 +6,7 @@
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCacheConfig.h"
@@ -25,21 +26,21 @@ struct EvictionTransferBatch {
 };
 
 class EvictionCandidates {
-private:
-    struct Entry {
-        TreeNode*    node{nullptr};
-        uint64_t     primary_key{0};
-        uint64_t     secondary_key{0};
-        CacheKeyType cache_key{0};
+public:
+    struct RankedNode {
+        TreeNode*                     node;
+        std::pair<uint64_t, uint64_t> priority;
+
+        bool operator<(const RankedNode& other) const noexcept;
     };
 
+private:
     struct RejectedPrefix {
         const std::unordered_set<TreeNode*>& rejected_candidates;
-        std::optional<Entry>                 boundary;
+        std::optional<RankedNode>            boundary;
     };
 
 public:
-    // A batch-local proof that the current ordered prefix is rejected.
     class RejectedPrefixScope {
     public:
         RejectedPrefixScope(std::optional<RejectedPrefix>& rejected_prefix,
@@ -49,6 +50,11 @@ public:
 
     private:
         std::optional<RejectedPrefix>& rejected_prefix_;
+    };
+
+    struct DropRejections {
+        std::unordered_set<TreeNode*>      rejected_candidates;
+        std::optional<RejectedPrefixScope> rejected_prefix_scope;
     };
 
     EvictionCandidates(const BlockTree& tree, size_t group_set_id, Tier source_tier, EvictionPolicy policy):
@@ -72,23 +78,22 @@ public:
     EvictionTransferBatch
     chooseTransferVictims(Tier target_tier, size_t max_victim_count, EvictionVictimCounters* counters);
 
-    TreeNode* chooseDropVictim(std::unordered_set<TreeNode*>&        rejected_candidates,
-                               const std::function<bool(TreeNode*)>& can_reclaim,
-                               std::optional<RejectedPrefixScope>*   rejected_prefix_scope,
-                               EvictionVictimCounters*               counters);
+    size_t groupSetId() const {
+        return group_set_id_;
+    }
+
+    std::optional<RankedNode> chooseDropVictim(DropRejections&                       rejections,
+                                               const std::function<bool(TreeNode*)>& can_reclaim,
+                                               EvictionVictimCounters*               counters,
+                                               bool                                  remember_rejected_prefix,
+                                               TreeNode*                             previous_candidate);
 
 private:
-    // One ordered entry per candidate, indexed by node. A force-drop batch may
-    // remember a rejected prefix without changing heap membership.
     class Heap {
-    private:
-        struct EntryLess {
-            bool operator()(const Entry& a, const Entry& b) const noexcept;
-        };
-        using OrderedSet = std::set<Entry, EntryLess>;
+        using RankedNodes = std::set<RankedNode>;
 
     public:
-        using const_iterator = OrderedSet::const_iterator;
+        using const_iterator = RankedNodes::const_iterator;
 
         class ParentCandidateCursor;
 
@@ -96,39 +101,29 @@ private:
         Heap(const Heap&)            = delete;
         Heap& operator=(const Heap&) = delete;
 
-        // Insert or replace a node's ordered entry from its candidate meta.
         void upsert(TreeNode* node, const CandidateMeta& meta);
-        // Replace an existing entry without admitting a missing node.
         bool updateIfPresent(TreeNode* node, const CandidateMeta& meta);
-        // Remove a node's entry if present. Idempotent.
         void erase(TreeNode* node);
-        // Read the first matching candidate without changing heap membership.
-        std::optional<Entry> best(const std::function<bool(TreeNode*)>& can_evict) const;
-        // Select under the cache mutex using only the prefix registered for this
-        // batch. The predicate records new rejections before returning false
-        // and cannot mutate heap membership or metadata.
-        std::optional<Entry> bestForDrop(const std::function<bool(TreeNode*)>& can_evict,
-                                         std::unordered_set<TreeNode*>&        rejected_candidates,
-                                         std::optional<RejectedPrefixScope>*   rejected_prefix_scope = nullptr);
-        // Ordered read-only traversal under the cache mutex. Advance before erasing
-        // the current entry; no other entry may be erased, inserted or reordered.
-        // Iterators must not survive unlock, rollback or a cascading direct drop.
+        std::optional<RankedNode> best(const std::function<bool(TreeNode*)>& can_evict) const;
+        std::optional<RankedNode> bestForDrop(const std::function<bool(TreeNode*)>& can_evict,
+                                              std::unordered_set<TreeNode*>&        rejected_candidates,
+                                              std::optional<RejectedPrefixScope>*   rejected_prefix_scope,
+                                              TreeNode*                             previous_candidate);
         const_iterator begin() const {
-            return ordered_.cbegin();
+            return ranked_nodes_.cbegin();
         }
         const_iterator end() const {
-            return ordered_.cend();
+            return ranked_nodes_.cend();
         }
         bool isSkippingRejectedPrefix() const noexcept {
             return rejected_prefix_.has_value();
         }
 
-        // Collect all current nodes. Used for read-only capacity queries.
         std::vector<TreeNode*> nodes() const {
             std::vector<TreeNode*> nodes;
-            nodes.reserve(index_.size());
-            for (const auto& index_entry : index_) {
-                nodes.push_back(index_entry.first);
+            nodes.reserve(positions_by_node_.size());
+            for (const auto& [node, position] : positions_by_node_) {
+                nodes.push_back(node);
             }
             return nodes;
         }
@@ -139,13 +134,12 @@ private:
     private:
         void shrinkRejectedPrefixForAdmission(const_iterator position);
 
-        // Build the ordered entry (primary/secondary keys) from meta per policy.
-        Entry makeEntry(TreeNode* node, const CandidateMeta& meta) const;
+        RankedNode rankNode(TreeNode* node, const CandidateMeta& meta) const;
 
-        EvictionPolicy                                      policy_;
-        OrderedSet                                          ordered_;
-        std::unordered_map<TreeNode*, OrderedSet::iterator> index_;
-        std::optional<RejectedPrefix>                       rejected_prefix_;
+        EvictionPolicy                                       policy_;
+        RankedNodes                                          ranked_nodes_;
+        std::unordered_map<TreeNode*, RankedNodes::iterator> positions_by_node_;
+        std::optional<RejectedPrefix>                        rejected_prefix_;
     };
 
     void eraseInvalidCandidate(TreeNode* node);

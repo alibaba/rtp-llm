@@ -36,8 +36,7 @@ protected:
     }
 
     TreeNode* makeNode(CacheKeyType key, int group_count = 1) {
-        auto* node      = new TreeNode();
-        node->cache_key = key;
+        auto* node = new TreeNode(key, nullptr, 0);
         node->group_set_resources.resize(static_cast<size_t>(group_count));
         return node;
     }

@@ -108,9 +108,6 @@ validateAndMergeCanonicalGroup(CanonicalGroupEntry& entry, const StageCacheGroup
 
 std::string validateTierSizing(const StageCacheSnapshot& stage, const BlockTreeCacheSizing& expected) {
     const auto& sizing = stage.block_tree;
-    if (!std::isfinite(sizing.host_swa_block_ratio) || sizing.host_swa_block_ratio <= 0.0) {
-        return "HOST SWA block ratio must be finite and positive";
-    }
     if ((sizing.host_budget_bytes > 0) != (expected.host_budget_bytes > 0)
         || (sizing.disk_budget_bytes > 0) != (expected.disk_budget_bytes > 0)) {
         return "HOST/DISK cache enablement differs across PP stages";
@@ -118,7 +115,11 @@ std::string validateTierSizing(const StageCacheSnapshot& stage, const BlockTreeC
     if (sizing.host_budget_bytes == 0 && sizing.disk_budget_bytes == 0) {
         return {};
     }
+    if (sizing.tier_pools != expected.tier_pools) {
+        return "HOST/DISK shared pools differ across PP stages";
+    }
     std::unordered_set<CacheGroupType> remaining_types;
+    std::unordered_set<std::string>    seen_records;
     for (const auto& group : stage.groups) {
         if (group.block_tree_group_member && group.has_local_backing) {
             remaining_types.insert(group.type);
@@ -126,20 +127,21 @@ std::string validateTierSizing(const StageCacheSnapshot& stage, const BlockTreeC
     }
     for (const auto& group_set : sizing.group_sets) {
         const auto member = std::find_if(stage.groups.begin(), stage.groups.end(), [&](const auto& group) {
-            return group.tag == group_set.first_tag;
+            return group.tag
+                   == (group_set.local_device_tag.empty() ? group_set.first_group_tag : group_set.local_device_tag);
         });
         if (member == stage.groups.end() || !member->block_tree_group_member || !member->has_local_backing
-            || group_set.pool_stride == 0
-            || remaining_types.erase(member->type) != 1) {
+            || group_set.pool_stride == 0 || !seen_records.insert(group_set.first_group_tag).second) {
             return "invalid or duplicate BlockTreeCache group-set sizing";
         }
+        remaining_types.erase(member->type);
     }
     return remaining_types.empty() ? "" : "missing BlockTreeCache group-set sizing";
 }
 
 void mergeMinBlockNums(TierBlockNumOverrides& counts, const TierBlockNumOverrides& candidates) {
-    for (const auto& [type, count] : candidates) {
-        auto [it, inserted] = counts.emplace(type, count);
+    for (const auto& [pool_name, count] : candidates) {
+        auto [it, inserted] = counts.emplace(pool_name, count);
         if (!inserted) {
             it->second = std::min(it->second, count);
         }
@@ -151,19 +153,9 @@ void mergeMinBlockNums(TierBlockNumOverrides& counts, const TierBlockNumOverride
 StageCacheSnapshot StageCacheSnapshot::captureLocalStage(const CacheConfig&          config,
                                                          uint32_t                    local_block_num,
                                                          const BlockTreeCacheSizing& block_tree_sizing) {
-    /** Tier weights use the first reusable tag of each type in local layer order. */
-    std::unordered_set<std::string>                 local_tags;
-    std::unordered_map<CacheGroupType, std::string> first_local_tag;
+    std::unordered_set<std::string> local_tags;
     for (const auto& layer : config.topology().layers()) {
-        for (const auto& tag : layer.group_tags) {
-            if (!local_tags.insert(tag).second) {
-                continue;
-            }
-            const auto& policy = config.group(tag).policy;
-            if (cacheGroupParticipatesInBlockTree(policy)) {
-                first_local_tag.try_emplace(policy.group_type, tag);
-            }
-        }
+        local_tags.insert(layer.group_tags.begin(), layer.group_tags.end());
     }
 
     StageCacheSnapshot snapshot;
@@ -183,9 +175,6 @@ StageCacheSnapshot StageCacheSnapshot::captureLocalStage(const CacheConfig&     
         snapshot.groups.push_back(std::move(captured));
     }
     snapshot.block_tree = block_tree_sizing;
-    for (auto& group_set : snapshot.block_tree.group_sets) {
-        group_set.first_tag = first_local_tag.at(config.group(group_set.first_tag).policy.group_type);
-    }
     return snapshot;
 }
 
@@ -256,8 +245,6 @@ std::vector<T> parseNums(const std::string& field, size_t expected_size) {
 }  // namespace
 
 std::string StageCacheSnapshot::serialize() const {
-    RTP_LLM_CHECK_WITH_INFO(std::isfinite(block_tree.host_swa_block_ratio) && block_tree.host_swa_block_ratio > 0.0,
-                            "PP snapshot HOST SWA block ratio must be finite and positive");
     std::ostringstream oss;
     oss << joinGroupStrings(
         groups, [](const auto& group) -> const std::string& { return group.tag; }, "tag")
@@ -275,19 +262,35 @@ std::string StageCacheSnapshot::serialize() const {
         << kFieldSep
         << joinGroupStrings(
                block_tree.group_sets,
-               [](const auto& group_set) -> const std::string& { return group_set.first_tag; },
-               "group-set first tag")
+               [](const auto& group_set) -> const std::string& { return group_set.first_group_tag; },
+               "first group tag")
         << kFieldSep
         << joinGroupNums(block_tree.group_sets, [](const auto& group_set) { return group_set.pool_stride; })
         << kFieldSep << joinGroupNums(groups, [](const auto& group) { return group.has_local_backing; }) << kFieldSep
-        << block_tree.host_budget_bytes << kFieldSep << block_tree.disk_budget_bytes << kFieldSep
-        << std::setprecision(std::numeric_limits<double>::max_digits10) << block_tree.host_swa_block_ratio;
+        << block_tree.host_budget_bytes << kFieldSep << block_tree.disk_budget_bytes << kFieldSep;
+    oss << "pools";
+    for (const auto& record : block_tree.group_sets) {
+        oss << ' ' << std::quoted(record.local_device_tag);
+    }
+    for (const auto& [tier, pool_configs] : block_tree.tier_pools) {
+        for (const auto& pool_config : pool_configs) {
+            oss << ' ' << static_cast<int>(tier) << ' ' << std::quoted(pool_config.pool_name) << ' '
+                << pool_config.weight << ' ' << pool_config.group_tags.size();
+            for (const auto& tag : pool_config.group_tags) {
+                oss << ' ' << std::quoted(tag);
+            }
+        }
+    }
     return oss.str();
 }
 
 StageCacheSnapshot StageCacheSnapshot::deserialize(const std::string& payload) {
-    const auto fields = splitFields(payload, kFieldSep);
-    RTP_LLM_CHECK_WITH_INFO(fields.size() == 15, "PP snapshot payload is malformed (field count)");
+    std::istringstream       wire(payload);
+    std::vector<std::string> fields(14);
+    for (auto& field : fields) {
+        RTP_LLM_CHECK_WITH_INFO(static_cast<bool>(std::getline(wire, field, kFieldSep)),
+                                "PP snapshot payload is malformed");
+    }
     auto group_tags = splitFields(fields[0], kTagSep);
     if (fields[0].empty()) {
         group_tags.clear();
@@ -329,18 +332,47 @@ StageCacheSnapshot StageCacheSnapshot::deserialize(const std::string& payload) {
         group.policy_fingerprint        = std::move(policy_fingerprints[i]);
         snapshot.groups.push_back(std::move(group));
     }
-    auto       first_tags = splitFields(fields[9], kTagSep);
-    const auto strides    = parseNums<size_t>(fields[10], first_tags.size());
-    for (size_t i = 0; i < first_tags.size(); ++i) {
-        snapshot.block_tree.group_sets.push_back({std::move(first_tags[i]), strides[i]});
+    auto       first_group_tags = splitFields(fields[9], kTagSep);
+    const auto strides          = parseNums<size_t>(fields[10], first_group_tags.size());
+    for (size_t i = 0; i < first_group_tags.size(); ++i) {
+        snapshot.block_tree.group_sets.push_back({std::move(first_group_tags[i]), strides[i]});
     }
     snapshot.block_tree.host_budget_bytes = std::stoull(fields[12]);
     snapshot.block_tree.disk_budget_bytes = std::stoull(fields[13]);
-    size_t ratio_chars                       = 0;
-    snapshot.block_tree.host_swa_block_ratio = std::stod(fields[14], &ratio_chars);
-    RTP_LLM_CHECK_WITH_INFO(ratio_chars == fields[14].size() && std::isfinite(snapshot.block_tree.host_swa_block_ratio)
-                                && snapshot.block_tree.host_swa_block_ratio > 0.0,
-                            "PP snapshot HOST SWA block ratio must be finite and positive");
+    std::string format;
+    wire >> format;
+    if (format == "1" && wire.eof()) {
+        return snapshot;
+    }
+    RTP_LLM_CHECK_WITH_INFO(format == "pools", "invalid PP pool configuration");
+    for (auto& record : snapshot.block_tree.group_sets) {
+        RTP_LLM_CHECK_WITH_INFO(static_cast<bool>(wire >> std::quoted(record.local_device_tag)),
+                                "invalid PP local device tag");
+    }
+    while (wire >> std::ws && !wire.eof()) {
+        int         tier;
+        std::string pool_name;
+        uint32_t    weight;
+        size_t      members;
+        RTP_LLM_CHECK_WITH_INFO(static_cast<bool>(wire >> tier >> std::quoted(pool_name) >> weight >> members),
+                                "invalid PP pool");
+        RTP_LLM_CHECK_WITH_INFO((tier == static_cast<int>(Tier::HOST) || tier == static_cast<int>(Tier::DISK))
+                                    && !pool_name.empty() && weight && members && members <= snapshot.groups.size(),
+                                "invalid PP pool description");
+        CacheConfig::PoolConfig pool_config{std::move(pool_name), {}, weight};
+        for (size_t i = 0; i < members; ++i) {
+            std::string tag;
+            RTP_LLM_CHECK_WITH_INFO(wire >> std::quoted(tag) && !tag.empty(), "invalid PP pool member");
+            pool_config.group_tags.push_back(std::move(tag));
+        }
+        auto& pool_configs = snapshot.block_tree.tier_pools[static_cast<Tier>(tier)];
+        RTP_LLM_CHECK_WITH_INFO(
+            std::none_of(pool_configs.begin(),
+                         pool_configs.end(),
+                         [&](const auto& existing) { return existing.pool_name == pool_config.pool_name; }),
+            "duplicate PP pool");
+        pool_configs.push_back(std::move(pool_config));
+    }
     return snapshot;
 }
 
@@ -401,24 +433,26 @@ PPValidationResult validatePPTopology(const std::vector<StageCacheSnapshot>& sta
         }
     }
     deriveConstructionInputs(result);
-    std::unordered_map<CacheGroupType, std::pair<unsigned __int128, size_t>> pool_strides;
+    std::unordered_map<std::string, std::pair<unsigned __int128, size_t>> record_strides;
     for (size_t s = 0; s < stages.size(); ++s) {
         const auto& sizing = stages[s].block_tree;
         if (sizing.host_budget_bytes == 0 && sizing.disk_budget_bytes == 0) {
             continue;
         }
         try {
-            std::vector<GroupSetPoolSizing> pools;
+            std::vector<GroupSetPoolSizing> group_set_sizes;
             for (const auto& group_set : sizing.group_sets) {
-                const auto& group = result.canonical_groups[canonical_index.at(group_set.first_tag)];
-                pools.push_back({group.type, group.logical_block_num, group_set.pool_stride});
-                auto& [stride_sum, owner_count] = pool_strides[group.type];
+                const auto& device_tag =
+                    group_set.local_device_tag.empty() ? group_set.first_group_tag : group_set.local_device_tag;
+                const auto& group = result.canonical_groups[canonical_index.at(device_tag)];
+                group_set_sizes.push_back({group_set.first_group_tag, group.logical_block_num, group_set.pool_stride});
+                auto& [stride_sum, owner_count] = record_strides[group_set.first_group_tag];
                 stride_sum += group_set.pool_stride;
                 ++owner_count;
             }
-            const auto counts = computeHostDiskBlockCounts(pools, sizing);
-            if (!counts) {
-                return fail("HOST budget cannot hold a usable block per group set on stage " + std::to_string(s));
+            const auto counts = computeHostDiskBlockCounts(group_set_sizes, sizing);
+            if (!counts.ok()) {
+                return fail(std::string(counts.status().message()) + " on stage " + std::to_string(s));
             }
             mergeMinBlockNums(result.agreed.block_tree.host, counts->host);
             mergeMinBlockNums(result.agreed.block_tree.disk, counts->disk);
@@ -426,9 +460,10 @@ PPValidationResult validatePPTopology(const std::vector<StageCacheSnapshot>& sta
             return fail("BlockTreeCache capacity on stage " + std::to_string(s) + ": " + e.what());
         }
     }
-    for (const auto& [type, strides] : pool_strides) {
+    for (const auto& [tag, strides] : record_strides) {
         const auto& [stride_sum, owner_count] = strides;
-        result.agreed.eviction_block_bytes[type] = static_cast<size_t>((stride_sum + owner_count - 1) / owner_count);
+        result.agreed.block_tree.mean_record_stride_bytes[tag] =
+            static_cast<size_t>((stride_sum + owner_count - 1) / owner_count);
     }
     result.ok = true;
     return result;

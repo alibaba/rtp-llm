@@ -366,6 +366,8 @@ makeProductionDSV4Config(uint32_t full_block_num, uint32_t max_concurrency, uint
     ParallelismConfig pc;
     RuntimeConfig     runtime_config;
     KVCacheConfig     kv_cache_config;
+    kv_cache_config.kv_cache_pool_block_weights =
+        hca_state_pool_blocks ? kDsv4DeviceWeights : kDsv4DeviceWeightsWithDynamicHcaState;
     kv_cache_config.test_block_num = full_block_num;
     auto mc                        = makeDSV4ManagerFlashModelConfig();
     setDsv4ExplicitPoolBlocks(mc, "hca_state", hca_state_pool_blocks);
@@ -761,10 +763,13 @@ TEST_F(KVCacheManagerTest, EventPublisherUsesCanonicalCpKeysAndKeepsDecodeOwners
             model.attn_config.sliding_window          = 128;
             model.kv_cache_spec_descs = {{makeDsv4Desc("global_kv_1", "compressed_kv", 8, DataType::TYPE_UINT8),
                                           makeDsv4Desc("swa_kv", "sliding_window_kv", 8, DataType::TYPE_UINT8)}};
-            const auto    config = finalizeCacheConfig(CacheConfigCreator::createConfig(model, parallelism, {}), 32);
+            auto kv_cache_config      = makeEventPublicationRuntimeConfig();
+            kv_cache_config.kv_cache_pool_block_weights = R"({"global_kv_1":1,"swa_kv":1})";
+            const auto config =
+                finalizeCacheConfig(CacheConfigCreator::createConfig(model, parallelism, kv_cache_config), 32);
             RuntimeConfig runtime;
             runtime.model_name = "event_cp_model";
-            KVCacheManager manager(config, false, nullptr, makeEventPublicationRuntimeConfig(), parallelism, runtime);
+            KVCacheManager manager(config, false, nullptr, kv_cache_config, parallelism, runtime);
             ASSERT_TRUE(manager.init());
             ASSERT_EQ(manager.cpSlotMapper() != nullptr, role == RoleType::PREFILL);
             EXPECT_EQ(manager.cache_event_publisher_ != nullptr, rank == 0);
@@ -1025,7 +1030,8 @@ TEST_F(KVCacheManagerTest, CandidateConfigAllocatesMergedDraftSegmentsWithinBudg
     auto draft                      = target;
     draft.attn_config.size_per_head = 4;
     KVCacheConfig options;
-    options.kv_cache_mem_mb = 1;
+    options.kv_cache_pool_block_weights = R"({"default":1})";
+    options.kv_cache_mem_mb             = 1;
     SpeculativeExecutionConfig sp;
     sp.type                     = SP_TYPE_MTP;
     sp.gen_num_per_cycle        = 2;
@@ -1121,7 +1127,8 @@ TEST_F(KVCacheManagerTest, DecodeWritebackRejectsLocalShardedKvCache) {
 TEST_F(KVCacheManagerTest, UnresolvedNormalConfigCannotBeUsedForWarmup) {
     auto          model = makeDSV4ManagerFlashModelConfig();
     KVCacheConfig options;
-    options.test_block_num = 3;
+    options.kv_cache_pool_block_weights = kDsv4DeviceWeights;
+    options.test_block_num              = 3;
     const auto config      = CacheConfigCreator::createConfig(model, {}, options);
     EXPECT_ANY_THROW(KVCacheManager(config, true));
 }
@@ -1240,7 +1247,8 @@ TEST_F(KVCacheManagerTest, ProductionHybridConfigUsesHybridPoolWithDistinctPhysi
     setHybridAttentionKvCacheSpecs(model_config);
 
     KVCacheConfig kv_cache_config;
-    kv_cache_config.test_block_num = 6;
+    kv_cache_config.kv_cache_pool_block_weights = R"({"full":1,"linear":1})";
+    kv_cache_config.test_block_num              = 6;
     auto       cache_config = CacheConfigCreator::createConfig(model_config, ParallelismConfig{}, kv_cache_config);
     const auto candidate    = CacheConfigCreator::computeLocalBlockNum(
         cache_config, model_config, RuntimeConfig{}, kv_cache_config, ParallelismConfig{});
@@ -2593,10 +2601,10 @@ static std::shared_ptr<KVCacheManager> makeStageTransferManager(int pp_size) {
         cache_config.setTopology({cache_config.group("default"), peer.group("linear")},
                                  cache_config.topology().layers());
     }
-    auto plan = planBlockTreeCacheLayout(cache_config, kv_cache_config);
-    plan->block_nums.emplace();
+    auto  plan     = planBlockTreeCacheLayout(cache_config, kv_cache_config);
+    auto& capacity = plan->capacity.emplace();
     for (const auto& group : cache_config.groups()) {
-        plan->block_nums->host.emplace(group.policy.group_type, 4);
+        capacity.host.emplace(cache_config.poolName(Tier::HOST, group.tag), 4);
     }
     return std::make_shared<KVCacheManager>(cache_config,
                                             false,

@@ -1577,6 +1577,15 @@ bool KVCacheManager::initP2PConnector() {
                 config_.layer_num + config_.mtp_sub_configs.front()->layer_num;
         }
     }
+    if (const auto it = config_.tier_pools.find(Tier::DEVICE); it != config_.tier_pools.end()) {
+        for (const auto& pool_config : it->second) {
+            if (pool_config.group_tags.size() > 1) {
+                for (const auto& tag : pool_config.group_tags) {
+                    p2p_config.scheduler_config.shared_device_pool_names.emplace(tag, pool_config.pool_name);
+                }
+            }
+        }
+    }
     p2p_config.scheduler_config.physical_block_bytes_by_group = std::move(instance_block_bytes);
     p2p_config.scheduler_config.cache_key_tokens_per_block    = config_.seq_size_per_block;
     p2p_config.scheduler_config.cache_key_hash_seed        = config_.cache_key_hash_seed;
