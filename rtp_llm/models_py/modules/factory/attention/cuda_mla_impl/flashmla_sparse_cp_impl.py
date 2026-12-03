@@ -4,7 +4,6 @@ Mirrors flashmla_sparse_impl.py but with all-gather + restore + zig-zag q split.
 """
 
 import copy
-import logging
 import os
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -17,19 +16,6 @@ from rtp_llm.config.prefill_optimization import (
     prefill_optimization_setting,
 )
 from rtp_llm.models_py import prefill_optimization as _prefill_optimization
-
-try:
-    cuda_ver = torch.version.cuda or ""
-    _major, _minor = (int(x) for x in (cuda_ver.split(".") + ["0", "0"])[:2])
-    if (_major, _minor) >= (12, 9):
-        from flash_mla import (
-            flash_mla_sparse_fwd,
-            flash_mla_with_kvcache,
-            get_mla_metadata,
-        )
-except (ImportError, AttributeError, ValueError) as _e:
-    logging.warning(f"flash_mla not available: {_e}. Requires CUDA >= 12.9")
-
 from rtp_llm.models_py.distributed.collective_torch import Group
 from rtp_llm.models_py.distributed.pynccl_cp import all_gather, all_gather_kv_overlap
 from rtp_llm.models_py.distributed.pynccl_cp import enabled as cp_opt_enabled
@@ -49,19 +35,29 @@ from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.triton_kv_scatter
     prepare_kv_scatter_indices,
     triton_kv_scatter,
 )
-from rtp_llm.ops import AttentionConfigs, FMHAConfig, FMHAType, ParallelismConfig
+from rtp_llm.ops import (
+    NVFP4_MLA_ROW_BYTES,
+    AttentionConfigs,
+    FMHAConfig,
+    FMHAType,
+    KvCacheDataType,
+    ParallelismConfig,
+)
 from rtp_llm.ops.compute_ops import KVCache, PyAttentionInputs, rtp_llm_ops
 from rtp_llm.utils.model_weight import W
 
 from .cp_topk_offsets_triton import offset_cp_topk
 from .flashmla_sparse_impl import (
     SparseMlaFp8DecodeParams,
-    SparseMlaFp8Op,
     SparseMlaImpl,
     _allocate_prefill_fused_kv,
     _as_uint8,
     _GatherWorkspace,
+    _SparseMlaPagedOp,
     _topk_2d,
+    flash_mla_sparse_fwd,
+    flash_mla_with_kvcache,
+    get_mla_metadata,
 )
 from .glm53_prefill_workspace import Glm53PrefillWorkspace
 
@@ -524,9 +520,16 @@ def _scatter_actual_to_padded(
 _KV_GATHER_STREAMS: Dict[int, torch.cuda.Stream] = {}
 
 
-class SparseMlaFp8CPOp(SparseMlaFp8Op):
-    """Context-parallel sparse MLA prefill: all-gather KV, restore to global order,
-    write to paged cache, then run attention only on q tokens this rank owns."""
+class SparseMlaCPOpBase(_SparseMlaPagedOp):
+    """Format-neutral base for context-parallel sparse MLA prefill operators.
+
+    Owns CP planning, page-RR sharding metadata, gather workspace layout,
+    collective ``write_kv``, and local Q select/scatter. Format-specific
+    subclasses (``SparseMlaFp8CPOp``, ``SparseMlaNvfp4CPOp``) own kernel
+    metadata and attention execution.
+    """
+
+    supports_cross_layer_prefetch: bool = True
 
     def __init__(
         self,
@@ -605,59 +608,12 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
         self.indexer_cp_local_cu: Optional[torch.Tensor] = None
         self.indexer_copy_dst_idx: Optional[torch.Tensor] = None
         self.indexer_src_for_padded: Optional[torch.Tensor] = None
-        self._fp8_kernel_metadata_q0: Optional[SparseMlaFp8DecodeParams] = None
-        self._fp8_kernel_metadata_q0_key = None
         # Wired up by SparseMlaCpImpl post-construction
         self.kv_cache_write_op = None
         self.write_cache_store_impl = None
 
-    def _refresh_fp8_kernel_metadata(self, n_q: int) -> None:
-        if n_q == 0:
-            self._fp8_kernel_metadata_q0 = None
-            self._fp8_kernel_metadata_q0_key = None
-            return
-        key = (
-            int(n_q) * int(self.num_heads),
-            int(self.top_k),
-            int(self.num_heads),
-            1,
-            True,
-        )
-        if self._fp8_kernel_metadata_q0 is None:
-            tile_sched_q0, num_splits_q0 = get_mla_metadata(  # type: ignore
-                cache_seqlens=None,
-                num_q_tokens_per_head_k=key[0],
-                topk=self.top_k,
-                num_heads_q=self.num_heads,
-                num_heads_k=1,
-                is_fp8_kvcache=True,
-            )
-            self._fp8_kernel_metadata_q0 = SparseMlaFp8DecodeParams(
-                tile_sched_q0, num_splits_q0
-            )
-            self._fp8_kernel_metadata_q0_key = key
-            return
-
-        if self.use_cuda_graph:
-            if self._fp8_kernel_metadata_q0_key != key:
-                raise RuntimeError(
-                    "CP sparse MLA CUDA graph replay changed scheduler shape: "
-                    f"captured={self._fp8_kernel_metadata_q0_key}, current={key}"
-                )
-            return
-
-        tile_sched_q0, num_splits_q0 = get_mla_metadata(  # type: ignore
-            cache_seqlens=None,
-            num_q_tokens_per_head_k=key[0],
-            topk=self.top_k,
-            num_heads_q=self.num_heads,
-            num_heads_k=1,
-            is_fp8_kvcache=True,
-        )
-        self._fp8_kernel_metadata_q0 = SparseMlaFp8DecodeParams(
-            tile_sched_q0, num_splits_q0
-        )
-        self._fp8_kernel_metadata_q0_key = key
+    def _plan_kernel_metadata(self, n_q: int) -> None:
+        pass
 
     def plan(
         self,
@@ -941,7 +897,7 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
             self._rank_major_source_slots = self.sharded_slot_mapping
 
         n_q = self.total_global_ids.size(0)
-        self._refresh_fp8_kernel_metadata(n_q)
+        self._plan_kernel_metadata(n_q)
         new_req_ids = (
             mla_params.batch_indice_d[self.total_global_ids] if n_q > 0 else None
         )
@@ -953,15 +909,26 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
         )
 
         self._refresh_full_rope_positions(mla_params.positions_d, int(local_tokens))
+        self._plan_gather_workspace(attn_inputs)
 
-        # Gather path: prefill-only, gated by USE_GATHER_PATH (mirrors non-CP).
-        gather_enabled = (
+    def _use_gather_workspace(
+        self, attn_inputs: Optional[PyAttentionInputs]
+    ) -> bool:
+        return (
             (os.environ.get("USE_GATHER_PATH", "0") == "1" or self.kv_cache_sharded)
             and attn_inputs is not None
             and getattr(attn_inputs, "is_prefill", False)
             and (not self.use_cuda_graph or self.kv_cache_sharded)
         )
-        self._gather = self._build_gather_workspace() if gather_enabled else None
+
+    def _plan_gather_workspace(
+        self, attn_inputs: Optional[PyAttentionInputs]
+    ) -> None:
+        self._gather = (
+            self._build_gather_workspace()
+            if self._use_gather_workspace(attn_inputs)
+            else None
+        )
         new_offsets = (
             self._gather.workspace_starts[self.precomputed_req_ids]
             if self._gather is not None and self.precomputed_req_ids is not None
@@ -1127,58 +1094,17 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
                     restored_k_pe = restored_k_pe[self.kv_restore_unpad_indices]
         return restored_ckv, restored_k_pe, gather_stream
 
-    def forward(
-        self,
-        q: torch.Tensor,
-        compressed_kv: torch.Tensor,
-        k_pe: torch.Tensor,
-        topk: Optional[torch.Tensor],
-        batch_indice_d: torch.Tensor,
-        kv_cache=None,
-        layer_id: int = 0,
-        scatter_out: Optional[torch.Tensor] = None,
-        original_q_len: Optional[int] = None,
-        prepared_kv: Optional[Union[torch.Tensor, _RankMajorKv]] = None,
-        defer_output_scatter: bool = False,
-        gathered_kv: Optional[
-            Tuple[torch.Tensor, torch.Tensor, Optional[torch.cuda.Stream]]
-        ] = None,
-        attn_sink: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """Attend in total_local_ids order, then restore the original local rows.
-
-        When original_q_len is provided, q has already been selected before the
-        input BMM. It contains only len(total_local_ids) rows, while the output
-        still has original_q_len rows, including zero-filled padding positions.
-        defer_output_scatter keeps the selected order for the caller's V BMM.
-        """
-        if prepared_kv is None:
-            self.write_kv(compressed_kv, k_pe, kv_cache, gathered_kv=gathered_kv)
-
-        # prepare_kv writes MLA KV before the Indexer runs. Publish only here,
-        # after Indexer KV writes have been enqueued on the compute stream, so
-        # CacheStore's event covers both buffers, including on empty-Q ranks.
-        # Host-backed layers suppress this writer until their D2H completes.
-        common.apply_write_cache_store(
-            self.write_cache_store_impl, self.attn_inputs, kv_cache
-        )
-
-        no_q_work = (
+    def _has_no_q_work(self, topk: Optional[torch.Tensor]) -> bool:
+        return (
             topk is None
             or topk.numel() == 0
             or self.total_local_ids is None
             or self.total_local_ids.numel() == 0
         )
-        if no_q_work:
-            if (
-                prepared_kv is None
-                and self.kv_cache_sharded
-                and self._gather is not None
-            ):
-                fused_kv = self._allocate_fused_kv()
-                self._gather_sharded_kv_cache(kv_cache, fused_kv)
-            return None
 
+    def _select_local_q(
+        self, q: torch.Tensor, original_q_len: Optional[int]
+    ) -> Tuple[torch.Tensor, int, bool]:
         assert q is not None
         total_q_len = q.size(0) if original_q_len is None else original_q_len
         if original_q_len is not None and (
@@ -1188,7 +1114,6 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
                 "Preselected CP Q must match total_local_ids and fit original_q_len"
             )
         assert q.size(0) > 0
-
         use_identity_q = (
             self.total_local_ids_is_identity
             and total_q_len == self.total_local_ids.size(0)
@@ -1197,30 +1122,28 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
             q0 = q if q.is_contiguous() else q.contiguous()
         else:
             q0 = q[self.total_local_ids].contiguous()
-        if self._gather is not None:
-            out0 = self._attend_gather(
-                q0,
-                kv_cache,
-                topk,
-                prepared_kv,
-                **({"attn_sink": attn_sink} if attn_sink is not None else {}),
-            )
-        else:
-            out0 = self._attend_with_kvcache(q0, kv_cache, topk, layer_id, attn_sink)
+        return q0, total_q_len, use_identity_q
 
+    def _scatter_local_q_output(
+        self,
+        out0: torch.Tensor,
+        total_q_len: int,
+        use_identity_q: bool,
+        defer_output_scatter: bool,
+        scatter_out: Optional[torch.Tensor],
+    ) -> torch.Tensor:
         if use_identity_q or defer_output_scatter:
             return out0
         reverse_indices = self.scatter_reverse_indices
         if reverse_indices is not None and reverse_indices.numel() != total_q_len:
             reverse_indices = None
-        out = triton_kv_scatter(
+        return triton_kv_scatter(
             out0,
             self.total_local_ids,
             total_q_len,
             out=scatter_out,
             reverse_indices=reverse_indices,
         )
-        return out
 
     def _refresh_full_rope_positions(self, positions_d, local_tokens):
         # Empty-Q ranks still own padded K rows and must enter the same Indexer
@@ -1311,6 +1234,152 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
             kv_cache,
             self.mla_params,
             slot_mapping_override=write_slots,
+        )
+
+
+class SparseMlaFp8CPOp(SparseMlaCPOpBase):
+    """Context-parallel FP8 sparse MLA prefill: all-gather KV, restore to global order,
+    write to paged cache, then run attention only on q tokens this rank owns."""
+
+    def __init__(
+        self,
+        num_heads: int,
+        kv_lora_rank: int,
+        qk_rope_head_dim: int,
+        qk_nope_head_dim: int,
+        page_size: int,
+        softmax_extra_scale: float,
+        top_k: int,
+        parallelism_config: Optional[ParallelismConfig] = None,
+        use_cuda_graph: bool = False,
+        bf16_prefill_num_heads: Optional[int] = None,
+    ):
+        super().__init__(
+            num_heads=num_heads,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            qk_nope_head_dim=qk_nope_head_dim,
+            page_size=page_size,
+            softmax_extra_scale=softmax_extra_scale,
+            top_k=top_k,
+            parallelism_config=parallelism_config,
+            use_cuda_graph=use_cuda_graph,
+            bf16_prefill_num_heads=bf16_prefill_num_heads,
+        )
+        self._fp8_kernel_metadata_q0: Optional[SparseMlaFp8DecodeParams] = None
+        self._fp8_kernel_metadata_q0_key = None
+
+    def _plan_kernel_metadata(self, n_q: int) -> None:
+        self._refresh_fp8_kernel_metadata(n_q)
+
+    def _refresh_fp8_kernel_metadata(self, n_q: int) -> None:
+        if n_q == 0:
+            self._fp8_kernel_metadata_q0 = None
+            self._fp8_kernel_metadata_q0_key = None
+            return
+        key = (
+            int(n_q) * int(self.num_heads),
+            int(self.top_k),
+            int(self.num_heads),
+            1,
+            True,
+        )
+        if self._fp8_kernel_metadata_q0 is None:
+            tile_sched_q0, num_splits_q0 = get_mla_metadata(  # type: ignore
+                cache_seqlens=None,
+                num_q_tokens_per_head_k=key[0],
+                topk=self.top_k,
+                num_heads_q=self.num_heads,
+                num_heads_k=1,
+                is_fp8_kvcache=True,
+            )
+            self._fp8_kernel_metadata_q0 = SparseMlaFp8DecodeParams(
+                tile_sched_q0, num_splits_q0
+            )
+            self._fp8_kernel_metadata_q0_key = key
+            return
+
+        if self.use_cuda_graph:
+            if self._fp8_kernel_metadata_q0_key != key:
+                raise RuntimeError(
+                    "CP sparse MLA CUDA graph replay changed scheduler shape: "
+                    f"captured={self._fp8_kernel_metadata_q0_key}, current={key}"
+                )
+            return
+
+        tile_sched_q0, num_splits_q0 = get_mla_metadata(  # type: ignore
+            cache_seqlens=None,
+            num_q_tokens_per_head_k=key[0],
+            topk=self.top_k,
+            num_heads_q=self.num_heads,
+            num_heads_k=1,
+            is_fp8_kvcache=True,
+        )
+        self._fp8_kernel_metadata_q0 = SparseMlaFp8DecodeParams(
+            tile_sched_q0, num_splits_q0
+        )
+        self._fp8_kernel_metadata_q0_key = key
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        compressed_kv: torch.Tensor,
+        k_pe: torch.Tensor,
+        topk: Optional[torch.Tensor],
+        batch_indice_d: torch.Tensor,
+        kv_cache=None,
+        layer_id: int = 0,
+        scatter_out: Optional[torch.Tensor] = None,
+        original_q_len: Optional[int] = None,
+        prepared_kv: Optional[Union[torch.Tensor, _RankMajorKv]] = None,
+        defer_output_scatter: bool = False,
+        gathered_kv: Optional[
+            Tuple[torch.Tensor, torch.Tensor, Optional[torch.cuda.Stream]]
+        ] = None,
+        attn_sink: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Attend in total_local_ids order, then restore the original local rows.
+
+        When original_q_len is provided, q has already been selected before the
+        input BMM. It contains only len(total_local_ids) rows, while the output
+        still has original_q_len rows, including zero-filled padding positions.
+        defer_output_scatter keeps the selected order for the caller's V BMM.
+        """
+        if prepared_kv is None:
+            self.write_kv(compressed_kv, k_pe, kv_cache, gathered_kv=gathered_kv)
+
+        # prepare_kv writes MLA KV before the Indexer runs. Publish only here,
+        # after Indexer KV writes have been enqueued on the compute stream, so
+        # CacheStore's event covers both buffers, including on empty-Q ranks.
+        # Host-backed layers suppress this writer until their D2H completes.
+        common.apply_write_cache_store(
+            self.write_cache_store_impl, self.attn_inputs, kv_cache
+        )
+
+        if self._has_no_q_work(topk):
+            if (
+                prepared_kv is None
+                and self.kv_cache_sharded
+                and self._gather is not None
+            ):
+                fused_kv = self._allocate_fused_kv()
+                self._gather_sharded_kv_cache(kv_cache, fused_kv)
+            return None
+
+        q0, total_q_len, use_identity_q = self._select_local_q(q, original_q_len)
+        if self._gather is not None:
+            out0 = self._attend_gather(
+                q0,
+                kv_cache,
+                topk,
+                prepared_kv,
+                **({"attn_sink": attn_sink} if attn_sink is not None else {}),
+            )
+        else:
+            out0 = self._attend_with_kvcache(q0, kv_cache, topk, layer_id, attn_sink)
+
+        return self._scatter_local_q_output(
+            out0, total_q_len, use_identity_q, defer_output_scatter, scatter_out
         )
 
     def _allocate_fused_kv(self) -> torch.Tensor:
@@ -1601,7 +1670,8 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
             use_cuda_graph: bool = False,
             bf16_prefill_num_heads: Optional[int] = None,
         ):
-            super().__init__(
+            _SparseMlaPagedOp.__init__(
+                self,
                 num_heads=num_heads,
                 kv_lora_rank=kv_lora_rank,
                 qk_rope_head_dim=qk_rope_head_dim,
@@ -1950,25 +2020,7 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
                     )
                 self.full_rope_pos_ids = None
 
-            # Gather path: prefill-only, gated by USE_GATHER_PATH (mirrors non-CP).
-            gather_enabled = (
-                (os.environ.get("USE_GATHER_PATH", "0") == "1" or self.kv_cache_sharded)
-                and attn_inputs is not None
-                and getattr(attn_inputs, "is_prefill", False)
-                and (not self.use_cuda_graph or self.kv_cache_sharded)
-            )
-            self._gather = self._build_gather_workspace() if gather_enabled else None
-            new_offsets = (
-                self._gather.workspace_starts[self.precomputed_req_ids]
-                if self._gather is not None and self.precomputed_req_ids is not None
-                else None
-            )
-            self.precomputed_kv_offsets = _copy_or_replace_graph_tensor(
-                self.precomputed_kv_offsets,
-                new_offsets,
-                "CP sparse MLA precomputed_kv_offsets",
-                self.use_cuda_graph,
-            )
+            self._plan_gather_workspace(attn_inputs)
 
         plan = _baseline_plan
 
@@ -2267,8 +2319,205 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
         _attend_gather = _baseline__attend_gather
 
 
+class SparseMlaNvfp4CPOp(SparseMlaCPOpBase):
+    """Context-parallel NVFP4 sparse MLA prefill operator.
+
+    Sibling of ``SparseMlaFp8CPOp`` under ``SparseMlaCPOpBase``: inherits CP
+    planning, sharding metadata, and collective ``write_kv``, and delegates
+    NVFP4 execution to ``Nvfp4MlaExecutor``:
+    - Sharded CP prefill (eager or CUDA graph) and non-sharded eager prefill
+      decode unique rows to BF16 and run ``flash_mla_sparse_fwd``.
+    - Non-sharded CP under CUDA graph stages selected rows to 656B FP8 and
+      runs ``flash_mla_with_kvcache``.
+    """
+
+    supports_cross_layer_prefetch: bool = False
+
+    def __init__(
+        self,
+        num_heads: int,
+        kv_lora_rank: int,
+        qk_rope_head_dim: int,
+        qk_nope_head_dim: int,
+        page_size: int,
+        softmax_extra_scale: float,
+        top_k: int,
+        parallelism_config: Optional[ParallelismConfig] = None,
+        use_cuda_graph: bool = False,
+        bf16_prefill_num_heads: Optional[int] = None,
+        deinterleave_rope: bool = True,
+    ):
+        from .nvfp4_sparse_mla_op import Nvfp4MlaExecutor
+
+        super().__init__(
+            num_heads=num_heads,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            qk_nope_head_dim=qk_nope_head_dim,
+            page_size=page_size,
+            softmax_extra_scale=softmax_extra_scale,
+            top_k=top_k,
+            parallelism_config=parallelism_config,
+            use_cuda_graph=use_cuda_graph,
+            bf16_prefill_num_heads=bf16_prefill_num_heads,
+        )
+        self.deinterleave_rope = bool(deinterleave_rope)
+        self._nvfp4_executor = Nvfp4MlaExecutor(
+            kv_lora_rank=self.kv_lora_rank,
+            scale=self.scale,
+            deinterleave_rope=self.deinterleave_rope,
+        )
+
+    def _use_gather_workspace(
+        self, attn_inputs: Optional[PyAttentionInputs]
+    ) -> bool:
+        return (
+            attn_inputs is not None
+            and getattr(attn_inputs, "is_prefill", False)
+            and (not self.use_cuda_graph or self.kv_cache_sharded)
+        )
+
+    def _plan_kernel_metadata(self, n_q: int) -> None:
+        if self.use_cuda_graph and not self.kv_cache_sharded:
+            self._nvfp4_executor.validate_graph_shape(
+                n_q, self.num_heads, self.top_k
+            )
+
+    def pack_sharded_local(
+        self, kv_cache, *, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        from .nvfp4_mla_cache import gather_padded_nvfp4_mla_rows
+
+        return gather_padded_nvfp4_mla_rows(
+            kv_cache.kv_cache_base,
+            self.block_table,
+            self.sharded_actual_local_kv_lens,
+            self.sharded_workspace_starts,
+            self.sharded_total_local_kv_len,
+            out=out,
+        )
+
+    def _gather_cp_history(self, kv_cache) -> torch.Tensor:
+        local = self.pack_sharded_local(kv_cache)
+        # Exchange compact 336B NVFP4 bytes across CP ranks; the executor below
+        # decodes the gathered history rows into BF16 for flash_mla_sparse_fwd.
+        global_rank_major = all_gather(local, group=Group.TP, role="mla_history")
+        return global_rank_major.reshape(-1, 1, local.size(-1))
+
+    def _resolve_packed_history(
+        self,
+        kv_cache,
+        prepared_kv: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        if prepared_kv is not None:
+            return prepared_kv
+        if self.kv_cache_sharded and self._gather is not None:
+            return self._gather_cp_history(kv_cache)
+        return None
+
+    def _attend_selected(
+        self,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        physical_indices: torch.Tensor,
+        attn_sink: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        q_pad, sink_pad, actual_heads = self._pad_query_and_sink(q, attn_sink)
+        return self._nvfp4_executor.forward_selected(
+            q_pad,
+            kv,
+            physical_indices,
+            actual_heads=actual_heads,
+            attn_sink=sink_pad,
+        )
+
+    def _attend_nvfp4_cp(
+        self,
+        q: torch.Tensor,
+        kv_cache,
+        topk: torch.Tensor,
+        packed_history: Optional[torch.Tensor],
+        attn_sink: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        if packed_history is None:
+            ws = self._gather
+            if ws is not None and self.precomputed_kv_offsets is not None:
+                topk_2d = _topk_2d(topk)
+                q_pad, sink_pad, actual_heads = self._pad_query_and_sink(
+                    q, attn_sink, self.bf16_num_heads
+                )
+                assert self.block_table is not None
+                return self._nvfp4_executor.forward_unique_paged(
+                    q_pad,
+                    kv_cache.kv_cache_base,
+                    topk_2d,
+                    self.block_table,
+                    ws.workspace_starts,
+                    self.precomputed_kv_offsets,
+                    ws.total_kv_len,
+                    actual_heads=actual_heads,
+                    attn_sink=sink_pad,
+                )
+            physical_indices = self._convert_topk_indices_to_global(topk)
+            return self._attend_selected(
+                q, kv_cache.kv_cache_base, physical_indices, attn_sink
+            )
+        physical_indices = offset_cp_topk(
+            _topk_2d(topk),
+            self.precomputed_kv_offsets,
+            self.sharded_kv_restore_indices,
+            packed_history.shape[0],
+        )
+        q_pad, sink_pad, actual_heads = self._pad_query_and_sink(
+            q, attn_sink, self.bf16_num_heads
+        )
+        return self._nvfp4_executor.forward_flat_unique(
+            q_pad,
+            packed_history,
+            physical_indices,
+            actual_heads=actual_heads,
+            attn_sink=sink_pad,
+        )
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        compressed_kv: torch.Tensor,
+        k_pe: torch.Tensor,
+        topk: Optional[torch.Tensor],
+        batch_indice_d: torch.Tensor,
+        kv_cache=None,
+        layer_id: int = 0,
+        scatter_out: Optional[torch.Tensor] = None,
+        original_q_len: Optional[int] = None,
+        prepared_kv: Optional[torch.Tensor] = None,
+        defer_output_scatter: bool = False,
+        gathered_kv: Optional[
+            Tuple[torch.Tensor, torch.Tensor, Optional[torch.cuda.Stream]]
+        ] = None,
+        attn_sink: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        if prepared_kv is None:
+            self.write_kv(compressed_kv, k_pe, kv_cache, gathered_kv=gathered_kv)
+
+        common.apply_write_cache_store(
+            self.write_cache_store_impl, self.attn_inputs, kv_cache
+        )
+
+        # Every CP rank must enter history all_gather before returning on no_q_work.
+        packed_history = self._resolve_packed_history(kv_cache, prepared_kv)
+        if self._has_no_q_work(topk):
+            return None
+
+        q0, total_q_len, use_identity_q = self._select_local_q(q, original_q_len)
+        out0 = self._attend_nvfp4_cp(q0, kv_cache, topk, packed_history, attn_sink)
+        return self._scatter_local_q_output(
+            out0, total_q_len, use_identity_q, defer_output_scatter, scatter_out
+        )
+
+
 class SparseMlaCpImpl(SparseMlaImpl):
-    """Sparse MLA wrapper that selects SparseMlaFp8CPOp and packs CP indices."""
+    """Sparse MLA wrapper that selects SparseMlaFp8CPOp / SparseMlaNvfp4CPOp and packs CP indices."""
 
     def __init__(
         self,
@@ -2328,7 +2577,11 @@ class SparseMlaCpImpl(SparseMlaImpl):
             max_seq_len=max_seq_len,
             is_cuda_graph=is_cuda_graph,
             parallelism_config=parallelism_config,
-            fmha_impl=SparseMlaFp8CPOp,
+            fmha_impl=(
+                SparseMlaNvfp4CPOp
+                if attn_configs.kv_cache_dtype == KvCacheDataType.NVFP4
+                else SparseMlaFp8CPOp
+            ),
         )
         self.fmha_impl.kv_cache_write_op = self.kv_cache_write_op
         self.fmha_impl.write_cache_store_impl = self.write_cache_store_impl
@@ -2344,7 +2597,11 @@ class SparseMlaCpImpl(SparseMlaImpl):
             and not is_cuda_graph
             and (
                 prefill_optimization_setting("RTP_LLM_CP_KV_OVERLAP", "1") == "1"
-                or prefill_optimization_setting("RTP_LLM_CP_KV_CROSS_LAYER", "1") == "1"
+                or (
+                    self.fmha_impl.supports_cross_layer_prefetch
+                    and prefill_optimization_setting("RTP_LLM_CP_KV_CROSS_LAYER", "1")
+                    == "1"
+                )
             )
         )
         self._cross_layer_prefetch = None
@@ -2355,6 +2612,7 @@ class SparseMlaCpImpl(SparseMlaImpl):
     def begin_cross_layer_prefetch(self, cache):
         if (
             not self.overlap_kv
+            or not self.fmha_impl.supports_cross_layer_prefetch
             or prefill_optimization_setting("RTP_LLM_CP_KV_CROSS_LAYER", "1") != "1"
             or not cache.layerwise
             or len(cache.staging) < 2
@@ -2421,7 +2679,7 @@ class SparseMlaCpImpl(SparseMlaImpl):
         self.rope_params = self.fmha_params
         # Owner-grain RR contract: plan() reads self.fmha_impl.kv_owner_tokens_per_block
         # to build _cp_sharded_slot_mapping / cp_padded_local_kv_lens /
-        # build_kv_allgather_restore_indices. SparseMlaFp8CPOp.__init__ defaults this
+        # build_kv_allgather_restore_indices. SparseMlaCPOpBase.__init__ defaults this
         # to kernel granularity; we must override before the first plan() so the
         # very first prefill sees the right bpk and the slot_mapping matches the
         # C++ CPSlotMapper (which shards at seq_size_per_block).
@@ -2612,6 +2870,86 @@ class SparseMlaCpImpl(SparseMlaImpl):
             self.rope_impl.forward_query(q[:, :, self.nope_head_dim :], positions)
 
     @contextmanager
+    def _prepare_nvfp4_same_layer_kv_async(
+        self,
+        compressed_kv: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_cache,
+        compute: torch.cuda.Stream,
+        stream: torch.cuda.Stream,
+        local_rows: int,
+        width: int,
+        history_rows: int,
+    ):
+        """Overlap NVFP4 new-KV write and 336B sharded history gather with Indexer."""
+        op = self.fmha_impl
+        local_new = torch.cat((compressed_kv, k_pe), dim=-1)
+        raw = torch.empty(
+            (local_rows * self._cp_size, width),
+            dtype=compressed_kv.dtype,
+            device=compressed_kv.device,
+        )
+        local_packed = torch.empty(
+            (history_rows, NVFP4_MLA_ROW_BYTES),
+            dtype=torch.uint8,
+            device=compressed_kv.device,
+        )
+        history_u8 = torch.empty(
+            (history_rows * self._cp_size, NVFP4_MLA_ROW_BYTES),
+            dtype=torch.uint8,
+            device=compressed_kv.device,
+        )
+        stream.wait_stream(compute)
+        local_new.record_stream(stream)
+        raw.record_stream(stream)
+        local_packed.record_stream(stream)
+        history_u8.record_stream(stream)
+        try:
+            with torch.cuda.stream(stream):
+                all_gather_kv_overlap(local_new, Group.TP, output=raw)
+                raw_ckv, raw_kpe = raw.split(
+                    (compressed_kv.size(1), k_pe.size(1)), dim=-1
+                )
+                op.write_kv(
+                    compressed_kv,
+                    k_pe,
+                    kv_cache,
+                    gathered_kv=(raw_ckv, raw_kpe, None),
+                )
+                op.pack_sharded_local(kv_cache, out=local_packed)
+                all_gather_kv_overlap(local_packed, Group.TP, output=history_u8)
+                ready = torch.cuda.Event()
+                ready.record(stream)
+            # Drop staging buffers before Indexer/Q/Attention peak memory;
+            # record_stream above keeps their storage live until stream finishes.
+            del local_new, raw, raw_ckv, raw_kpe, local_packed
+            yield history_u8.reshape(-1, 1, NVFP4_MLA_ROW_BYTES), ready
+        finally:
+            compute.wait_stream(stream)
+
+    @contextmanager
+    def _prepare_nvfp4_history_async(self, kv_cache, compute, stream):
+        """Pack owned 336B NVFP4 rows on compute and all-gather history on overlap stream."""
+        local_packed = self.fmha_impl.pack_sharded_local(kv_cache)
+        history_u8 = torch.empty(
+            (self._cp_size * local_packed.size(0), NVFP4_MLA_ROW_BYTES),
+            dtype=torch.uint8,
+            device=local_packed.device,
+        )
+        stream.wait_stream(compute)
+        local_packed.record_stream(stream)
+        history_u8.record_stream(stream)
+        try:
+            with torch.cuda.stream(stream):
+                all_gather_kv_overlap(local_packed, Group.TP, output=history_u8)
+                ready = torch.cuda.Event()
+                ready.record(stream)
+            del local_packed
+            yield history_u8.reshape(-1, 1, NVFP4_MLA_ROW_BYTES), ready
+        finally:
+            compute.wait_stream(stream)
+
+    @contextmanager
     def _prepare_same_layer_kv_async(self, compressed_kv, k_pe, kv_cache):
         """Run both KV collectives and cache preparation beside the Indexer.
 
@@ -2634,6 +2972,19 @@ class SparseMlaCpImpl(SparseMlaImpl):
         if rank_major_slots.numel() != local_rows * self._cp_size:
             raise ValueError("CP KV gather rows differ from the rank-major write plan")
         history_rows = op.sharded_total_local_kv_len
+        if self.use_nvfp4_cache:
+            with self._prepare_nvfp4_same_layer_kv_async(
+                compressed_kv,
+                k_pe,
+                kv_cache,
+                compute,
+                stream,
+                local_rows,
+                width,
+                history_rows,
+            ) as prepared:
+                yield prepared
+            return
         capacity = max(local_rows, history_rows)
         local = torch.empty(
             (capacity, width), dtype=compressed_kv.dtype, device=compressed_kv.device
@@ -2740,6 +3091,12 @@ class SparseMlaCpImpl(SparseMlaImpl):
             # Forward cleanup owns the producer join. A layer-exit wait here
             # would serialize the next layer's prefetch before O projection.
             yield pipeline.prepare(layer_id, kv_cache)
+            return
+        if self.use_nvfp4_cache:
+            with self._prepare_nvfp4_history_async(
+                kv_cache, compute, stream
+            ) as prepared:
+                yield prepared
             return
         fused_kv = self.fmha_impl._allocate_fused_kv()
         # Pack before releasing independent compute. Otherwise Q BMM can use

@@ -125,6 +125,118 @@ class MegaMoeSEWrapperTest(unittest.TestCase):
                 _config(), parallelism, {}, layer_idx=0
             )
 
+    def test_nvfp4_wrapper_dispatch_and_fp8_prepack_contract(self):
+        from rtp_llm.models_py.modules.glm5_mega_moe import (
+            mega_moe_fp8_se_wrapper,
+            mega_moe_fp8_wrapper,
+            mega_moe_fused_wrapper,
+            mega_moe_nvfp4,
+            mega_moe_wrapper,
+        )
+
+        def _nvfp4_routed_weights():
+            return {
+                W.moe_w1: torch.ones((2, 8, 4), dtype=torch.uint8),
+                W.moe_s1: torch.ones((2, 8, 1), dtype=torch.float8_e4m3fn),
+                W.moe_w1_s2: torch.tensor(
+                    [[0.1, 0.2], [0.3, 0.4]], dtype=torch.float32
+                ),
+                W.moe_w2: torch.ones((2, 8, 2), dtype=torch.uint8),
+                W.moe_s2: torch.ones((2, 8, 1), dtype=torch.float8_e4m3fn),
+                W.moe_w2_s2: torch.tensor([0.5, 0.6], dtype=torch.float32),
+            }
+
+        def _fp8_shared_weights():
+            return {
+                W.ffn_w13: torch.full((8, 8), 2.0).to(torch.float8_e4m3fn),
+                W.ffn_s13: torch.ones((1, 1), dtype=torch.int32),
+                W.ffn_w2: torch.full((8, 4), 4.0).to(torch.float8_e4m3fn),
+                W.ffn_s2: torch.ones((1, 1), dtype=torch.int32),
+            }
+
+        # Routed-only MegaMoeWrapper dispatches to real GLM5MegaMoENVFP4.
+        routed_weights = _nvfp4_routed_weights()
+        routed_calls = []
+        with patch.object(
+            mega_moe_nvfp4.GLM5MegaMoENVFP4,
+            "setup_weights_from_nvfp4",
+            lambda self, *args: routed_calls.append((self, args)),
+        ):
+            routed_wrapper = mega_moe_wrapper.MegaMoeWrapper(
+                _config(), _parallelism(), routed_weights, layer_idx=4
+            )
+        self.assertIs(type(routed_wrapper.mega_moe), mega_moe_nvfp4.GLM5MegaMoENVFP4)
+        self.assertEqual(len(routed_calls), 1)
+        self.assertEqual(len(routed_weights), 0)
+        self.assertFalse(routed_wrapper.supports_fp8_prepack)
+        with self.assertRaisesRegex(RuntimeError, "must be initialized"):
+            routed_wrapper.clone_for_cuda_graph(share_mega_buf=True)
+        routed_wrapper.mega_moe._mega_buf = object()
+        routed_wrapper.mega_moe._mega_group = object()
+        routed_wrapper.mega_moe._mega_y = torch.zeros((16, 8), dtype=torch.bfloat16)
+        routed_clone = routed_wrapper.clone_for_cuda_graph(share_mega_buf=True)
+        self.assertIs(type(routed_clone.mega_moe), mega_moe_nvfp4.GLM5MegaMoENVFP4)
+        self.assertFalse(routed_clone.supports_fp8_prepack)
+
+        # MegaMoeSEWrapper dispatches to real GLM5MegaMoENVFP4SE.
+        se_weights = {**_nvfp4_routed_weights(), **_fp8_shared_weights()}
+        se_calls = {"routed": [], "shared": [], "warmed": 0}
+        with (
+            patch.object(
+                mega_moe_nvfp4.GLM5MegaMoENVFP4SE,
+                "setup_weights_from_nvfp4",
+                lambda self, *args: se_calls["routed"].append((self, args)),
+            ),
+            patch.object(
+                mega_moe_nvfp4.GLM5MegaMoENVFP4SE,
+                "setup_shared_expert_from_fp8",
+                lambda self, **kwargs: se_calls["shared"].append((self, kwargs)),
+            ),
+            patch.object(
+                mega_moe_nvfp4.GLM5MegaMoENVFP4SE,
+                "maybe_warmup_fused_shared_jit_once",
+                lambda self: se_calls.__setitem__("warmed", se_calls["warmed"] + 1),
+            ),
+        ):
+            se_wrapper = mega_moe_se_wrapper.MegaMoeSEWrapper(
+                _config(), _parallelism(), se_weights, layer_idx=5
+            )
+        self.assertIs(type(se_wrapper.mega_moe), mega_moe_nvfp4.GLM5MegaMoENVFP4SE)
+        self.assertEqual(len(se_calls["routed"]), 1)
+        self.assertEqual(len(se_calls["shared"]), 1)
+        self.assertEqual(se_calls["warmed"], 1)
+        self.assertEqual(len(se_weights), 0)
+        self.assertFalse(se_wrapper.supports_fp8_prepack)
+        with self.assertRaisesRegex(RuntimeError, "must be initialized"):
+            se_wrapper.clone_for_cuda_graph(share_mega_buf=True)
+        se_wrapper.mega_moe._mega_buf = object()
+        se_wrapper.mega_moe._mega_group = object()
+        se_wrapper.mega_moe._mega_y = torch.zeros((16, 8), dtype=torch.bfloat16)
+        se_clone = se_wrapper.clone_for_cuda_graph(share_mega_buf=True)
+        self.assertIs(type(se_clone.mega_moe), mega_moe_nvfp4.GLM5MegaMoENVFP4SE)
+        self.assertFalse(se_clone.supports_fp8_prepack)
+
+        # Non-NVFP4 MegaMoeWrapper subclasses must not inherit NVFP4 dispatch.
+        for wrapper_cls in (
+            mega_moe_fp8_wrapper.MegaMoeFp8Wrapper,
+            mega_moe_fp8_se_wrapper.MegaMoeFp8SEWrapper,
+            mega_moe_fused_wrapper.MegaMoeFusedWrapper,
+        ):
+            with self.subTest(wrapper=wrapper_cls.__name__):
+                with self.assertRaisesRegex(
+                    ValueError, "does not support native NVFP4 weights"
+                ):
+                    wrapper_cls(
+                        _config(), _parallelism(), _nvfp4_routed_weights(), layer_idx=5
+                    )
+
+        incomplete = _nvfp4_routed_weights()
+        del incomplete[W.moe_w2_s2]
+        with self.assertRaisesRegex(ValueError, "both W1 and W2 projection scales"):
+            mega_moe_se_wrapper.MegaMoeSEWrapper(
+                _config(), _parallelism(), incomplete, layer_idx=5
+            )
+
 
 class MegaMoeSEBufferCompatibilityTest(unittest.TestCase):
     def test_prepacked_dispatch_accepts_activation_clamp(self):

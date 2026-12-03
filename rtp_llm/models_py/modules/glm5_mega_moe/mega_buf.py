@@ -125,6 +125,64 @@ def get_or_create_mega_buf(
     return buf
 
 
+def get_or_create_mega_buf_nvfp4(
+    group,
+    num_experts: int,
+    num_max_tokens_per_rank: int,
+    num_topk: int,
+    hidden: int,
+    intermediate_hidden: int,
+    num_shared_experts: int = 0,
+    activation: str = "swiglu",
+    clone_key: object = None,
+):
+    """Get or create the shared symmetric memory buffer for native NVFP4 MegaMoE."""
+    import deep_gemm
+
+    max_tokens = max(int(num_max_tokens_per_rank), 1)
+    key = (
+        "nvfp4",
+        id(group),
+        num_experts,
+        max_tokens,
+        num_topk,
+        hidden,
+        intermediate_hidden,
+        num_shared_experts,
+        activation,
+        clone_key,
+    )
+    buf = _MEGA_BUF_CACHE.get(key)
+    if buf is None:
+        buf = deep_gemm.get_symm_buffer_for_mega_moe_nvfp4(
+            group,
+            num_experts,
+            max_tokens,
+            num_topk,
+            hidden,
+            intermediate_hidden,
+            activation=activation,
+            num_shared_experts=num_shared_experts,
+        )
+        raw = getattr(buf, "buffer", None)
+        if isinstance(raw, torch.Tensor):
+            logging.info(
+                "[GLM5 MegaMoE NVFP4] allocated symm buffer: group_size=%d "
+                "num_experts=%d max_tokens_per_rank=%d topk=%d hidden=%d "
+                "intermediate=%d shared_experts=%d actual=%.3f GiB",
+                int(group.size()),
+                num_experts,
+                max_tokens,
+                num_topk,
+                hidden,
+                intermediate_hidden,
+                num_shared_experts,
+                raw.numel() * raw.element_size() / (1024**3),
+            )
+        _MEGA_BUF_CACHE[key] = buf
+    return buf
+
+
 def get_or_create_mega_output(
     capacity: int,
     hidden: int,

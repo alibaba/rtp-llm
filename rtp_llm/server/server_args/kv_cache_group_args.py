@@ -69,6 +69,15 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         type=int,
         help="是否开启FP8的KV_CACHE",
     )
+    kv_cache_group.add_argument(
+        "--nvfp4_kv_cache",
+        env_name="NVFP4_KV_CACHE",
+        bind_to=(kv_cache_config, "nvfp4_kv_cache"),
+        type=int,
+        choices=(0, 1),
+        default=0,
+        help="将共享 DSA 稀疏 MLA KV 存储（kv_c 512 + k_pe 64）设为单级 block-16 NVFP4（336B/token = 288B kv_c + 36B k_pe + 12B 对齐填充，无 row scale）；Indexer K 保持 132B（SM100 + DeepGEMM 2.8+ 为 MXFP8，否则为 FP8）",
+    )
     # compatible with old version
     kv_cache_group.add_argument(
         "--blockwise_use_fp8_kv_cache",

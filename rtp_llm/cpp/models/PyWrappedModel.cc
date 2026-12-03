@@ -466,7 +466,9 @@ void PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs
     const bool forward_uses_cuda_graph =
         enable_cuda_graph_ && (!input_is_prefill || is_prefill_cuda_graph_mode_ || inputs.is_target_verify);
     const bool skip_host_kv =
-        forward_uses_cuda_graph && !inputs.warmup && description_.attention_conf.kv_cache_dtype == KvCacheDataType::FP8;
+        forward_uses_cuda_graph && !inputs.warmup
+        && (description_.attention_conf.kv_cache_dtype == KvCacheDataType::FP8
+            || description_.attention_conf.kv_cache_dtype == KvCacheDataType::NVFP4);
     if (description_.attention_conf.use_mla && !skip_host_kv) {
         torch::Tensor group0 = inputs.kv_cache_kernel_block_id[0];
         if (group0.device().is_cuda()) {
@@ -864,7 +866,8 @@ void PyWrappedModel::updateKVCacheKernelBlockId(const GptModelInputs& inputs) {
         if (physical_group0.device().is_cuda()) {
             attention_inputs_.kv_cache_block_id_device = physical_group0;
             const bool skip_host_kv                    = enable_cuda_graph_ && !inputs.warmup
-                                      && description_.attention_conf.kv_cache_dtype == KvCacheDataType::FP8;
+                                      && (description_.attention_conf.kv_cache_dtype == KvCacheDataType::FP8
+                                          || description_.attention_conf.kv_cache_dtype == KvCacheDataType::NVFP4);
             if (description_.attention_conf.use_mla && !skip_host_kv) {
                 auto physical_host = physical_group0.cpu().contiguous().pin_memory();
                 buffer_holder_.hold_host(physical_host);

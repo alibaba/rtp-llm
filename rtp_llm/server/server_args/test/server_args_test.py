@@ -421,6 +421,25 @@ class ServerArgsSetTest(TestCase):
         self.assertEqual(cfg.tool_call_loop_begin_marker, "<tool_call>")
         self.assertEqual(cfg.tool_call_loop_end_marker, "</tool_call>")
 
+    def test_nvfp4_kv_cache_args(self):
+        """Test that nvfp4_kv_cache binds to KVCacheConfig and round-trips via pickle."""
+        sys.argv = [
+            "prog",
+            "--nvfp4_kv_cache",
+            "1",
+        ]
+
+        import rtp_llm.server.server_args.server_args
+
+        importlib.reload(rtp_llm.server.server_args.server_args)
+        py_env_configs = rtp_llm.server.server_args.server_args.setup_args()
+
+        self.assertEqual(py_env_configs.kv_cache_config.nvfp4_kv_cache, 1)
+        restored_kv_config = pickle.loads(
+            pickle.dumps(py_env_configs.kv_cache_config)
+        )
+        self.assertEqual(restored_kv_config.nvfp4_kv_cache, 1)
+
 
 if __name__ == "__main__":
     main()

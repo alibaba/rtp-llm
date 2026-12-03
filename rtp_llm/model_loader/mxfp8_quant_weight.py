@@ -10,7 +10,6 @@ Only two things differ from FP8_PER_BLOCK:
   deferred to first forward and cached by the linear/MoE executor.
 """
 
-import fnmatch
 import functools
 from typing import Any, Dict, List, Union
 
@@ -151,50 +150,6 @@ class Mxfp8Weight(PerBlockFp8Weight):
         if source_name.endswith(".weight"):
             return source_name[: -len(".weight")] + self._checkpoint_scale_suffix
         return source_name + self._packed_scale_suffix
-
-    @staticmethod
-    def _is_excluded(
-        quant_config: QuantizationConfig, src_weight_info: WeightModule
-    ) -> bool:
-        excluded = getattr(quant_config, "exclude_modules", set())
-        quantized_layers = getattr(quant_config, "quantized_layers", {}) or {}
-        layer_id = getattr(src_weight_info, "layer_id", None)
-        for ckpt in getattr(src_weight_info, "weights", ()):
-            source_name = ckpt.name
-            if layer_id is not None:
-                source_name = source_name.format(
-                    i=str(layer_id), i_1=str(layer_id + 1), expert_id="{expert_id}"
-                )
-            module_name = (
-                source_name[: -len(".weight")]
-                if source_name.endswith(".weight")
-                else source_name
-            )
-            if any(
-                name == pattern or fnmatch.fnmatch(name, pattern)
-                for pattern in excluded
-                for name in (source_name, module_name)
-            ):
-                return True
-
-            if quantized_layers:
-                # MIXED_PRECISION lists the authoritative quantization for
-                # each module. Parent entries such as ``...mlp.experts`` cover
-                # the fused routed-expert checkpoint tensors below them.
-                matches = [
-                    (prefix, info)
-                    for prefix, info in quantized_layers.items()
-                    if module_name == prefix or module_name.startswith(prefix + ".")
-                ]
-                if not matches:
-                    return True
-                _, info = max(matches, key=lambda item: len(item[0]))
-                if (
-                    not isinstance(info, dict)
-                    or str(info.get("quant_algo", "")).upper() != "MXFP8"
-                ):
-                    return True
-        return False
 
     @staticmethod
     def _get_scale_dtype(scale_fmt: object) -> torch.dtype:
@@ -370,9 +325,7 @@ class Mxfp8Weight(PerBlockFp8Weight):
             return False
         if is_v4_weight(src_weight_info):
             return False
-        if cls._is_excluded(quant_config, src_weight_info):
-            return False
-        return True
+        return quant_config.is_module_quantized(src_weight_info, {"MXFP8"})
 
     def _postprocess(
         self,

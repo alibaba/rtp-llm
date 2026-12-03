@@ -1,5 +1,6 @@
 import copy
 import functools
+import os
 from typing import Any, Dict, List, Union
 
 import torch
@@ -8,6 +9,9 @@ from rtp_llm.config.quant_config import ModelOptFp4Config, QuantizationConfig
 from rtp_llm.model_loader.attn_weight import AttnAtomicWeight
 from rtp_llm.model_loader.ffn_weight import FfnAtomicWeight, MoeAtomicWeight
 from rtp_llm.model_loader.load_config import LoadConfig
+from rtp_llm.model_loader.online_modelopt_fp4_quant_weight import (
+    is_mega_moe_strategy,
+)
 from rtp_llm.model_loader.weight_module import (
     AtomicWeight,
     CompositeWeight,
@@ -19,10 +23,11 @@ from rtp_llm.utils.model_weight import (
     CkptWeightInfo,
     W,
     concat_0,
+    ffn_sp_0,
+    ffn_sp_neg1,
     identity,
     pad,
     pad_w13,
-    sp_0,
     sp_0_w13,
     sp_head_s_gemm_a4,
     sp_head_s_gemm_a4_group,
@@ -35,6 +40,12 @@ from rtp_llm.utils.model_weight import (
     is_v4_weight,
 )
 from rtp_llm.utils.util import check_with_info
+
+
+def _stack_nvfp4_w1_s2(ts: List[torch.Tensor]) -> torch.Tensor:
+    half = len(ts) // 2
+    flat = torch.stack([t.reshape(()) for t in ts])
+    return torch.stack([flat[:half], flat[half:]], dim=1).contiguous()
 
 B_SUFFIX = ".bias"
 ACT_S_SUFFIX = ".input_scale"
@@ -53,16 +64,16 @@ def gemm_group_fp4_gpt_style_tp_strategy():
         W.attn_qkv_s: sp_head_s_gemm_a4_group,
         W.attn_qkv_s2: sp_id,
         W.attn_qkv_i_s: sp_id,
-        W.ffn_w1: sp_0,
-        W.ffn_s1: sp_0,
+        W.ffn_w1: ffn_sp_0,
+        W.ffn_s1: ffn_sp_0,
         W.ffn_w1_s2: sp_id,
         W.ffn_w1_i_s: sp_id,
-        W.ffn_w3: sp_0,
-        W.ffn_s3: sp_0,
+        W.ffn_w3: ffn_sp_0,
+        W.ffn_s3: ffn_sp_0,
         W.ffn_w3_s2: sp_id,
         W.ffn_w3_i_s: sp_id,
-        W.ffn_w2: sp_neg1,
-        W.ffn_s2: sp_neg1,
+        W.ffn_w2: ffn_sp_neg1,
+        W.ffn_s2: ffn_sp_neg1,
         W.ffn_w2_s2: sp_id,
         W.ffn_w2_i_s: sp_id,
         W.ffn_w13: sp_0_w13,
@@ -136,11 +147,16 @@ class PerGroupFp4Weight(CompositeWeight, QuantWeight):
         name = src_weight_info.name
         if name not in cls.w4a4_weight_list or quant_config.mixed_attention:
             return False
+        if quant_config.is_hybrid_fp8_per_block() and name not in (
+            W.moe_w1,
+            W.moe_w2,
+        ):
+            return False
         # V4 names dispatch to V4-specific subclass (V4PerGroupFp4Weight) —
         # exclude from base so the registry "exactly one match" check passes.
         if is_v4_weight(src_weight_info):
             return False
-        return True
+        return quant_config.is_module_quantized(src_weight_info, {"NVFP4"})
 
     def __init__(
         self,
@@ -151,6 +167,30 @@ class PerGroupFp4Weight(CompositeWeight, QuantWeight):
     ):
         kernel: WeightModule = None
         scale: WeightModule = None
+        moe_strategy = os.environ.get("MOE_STRATEGY")
+        if src_weight_info.name in (W.moe_w1, W.moe_w2):
+            if moe_strategy == "mega_moe":
+                self._is_mega_moe = True
+            elif moe_strategy == "mega_moe_se":
+                if not quant_config.is_hybrid_fp8_per_block():
+                    raise ValueError(
+                        "MOE_STRATEGY='mega_moe_se' with ModelOpt NVFP4 requires "
+                        "hybrid FP8_PER_BLOCK shared experts; use MOE_STRATEGY='mega_moe' "
+                        "for pure NVFP4 checkpoints"
+                    )
+                self._is_mega_moe = True
+            elif is_mega_moe_strategy() or moe_strategy in (
+                "mega_moe_fp8",
+                "mega_moe_fp8_se",
+            ):
+                raise ValueError(
+                    "ModelOpt NVFP4 checkpoints with MegaMoE require MOE_STRATEGY "
+                    f"in ('mega_moe', 'mega_moe_se'), got {moe_strategy!r}"
+                )
+            else:
+                self._is_mega_moe = False
+        else:
+            self._is_mega_moe = False
 
         if src_weight_info.name == W.attn_qkv_w:
             kernel, scale, scale_2, input_scale = self._get_qkv_quant_weight(src_weight_info)
@@ -452,6 +492,8 @@ class PerGroupFp4Weight(CompositeWeight, QuantWeight):
             data_type=torch.float32,
             config=src_weight_info.config,
         )
+        if self._is_mega_moe:
+            return [kernel, scale, scale_2, None]
         input_scale = create_w4a4_fp4_per_group_weight(
             src_weight_info,
             W.moe_w2_i_s,
@@ -493,10 +535,12 @@ class PerGroupFp4Weight(CompositeWeight, QuantWeight):
                 CkptWeightInfo(w.name[: -len(W_SUFFIX)] + QS_2_SUFFIX, identity)
                 for w in src_weight_info.weights
             ],
-            stack_moe_w1_s2,
+            _stack_nvfp4_w1_s2 if self._is_mega_moe else stack_moe_w1_s2,
             data_type=torch.float32,
             config=src_weight_info.config,
         )
+        if self._is_mega_moe:
+            return [kernel, scale, scale_2, None]
         input_scale = create_w4a4_fp4_per_group_weight(
             src_weight_info,
             W.moe_w1_i_s,
@@ -517,6 +561,8 @@ class PerGroupFp4Weight(CompositeWeight, QuantWeight):
         load_config: LoadConfig,
     ):
         processed_res = super()._postprocess(tensor, device, load_config)
+        if self._is_mega_moe:
+            return processed_res
         kernel_weight = processed_res[self.kernel.name]
         if self.scale is not None:
             scale_weight = processed_res[self.scale.name]

@@ -9,14 +9,19 @@ import torch
 from rtp_llm.config.model_args import ModelArgs
 from rtp_llm.config.quant_config import (
     Fp8BlockWiseQuantConfig,
-    ModelOptFp4Config,
     QuantizationConfig,
     W4a8Int4PerChannelQuantConfig,
     init_quant_config,
 )
-from rtp_llm.ops import DataType, KvCacheDataType
+from rtp_llm.ops import (
+    DataType,
+    IndexerKvCacheFormat,
+    KvCacheDataType,
+    MlaOpsType,
+    NVFP4_MLA_ROW_BYTES,
+    TaskType,
+)
 from rtp_llm.ops import ModelConfig as CppModelConfig
-from rtp_llm.ops import TaskType
 from rtp_llm.utils.util import get_config_from_path, to_torch_dtype
 from rtp_llm.utils.weight_type import WEIGHT_TYPE
 
@@ -37,6 +42,8 @@ def kv_cache_dtype_to_torch_dtype(
         return torch.int8
     elif kv_cache_dtype == KvCacheDataType.FP8:
         return torch.float8_e4m3fn
+    elif kv_cache_dtype == KvCacheDataType.NVFP4:
+        return torch.uint8
     else:  # BASE
         return data_type.to_torch_dtype()
 
@@ -682,12 +689,7 @@ class ModelConfig(CppModelConfig):
                 f"Overriding data_type from {original_data_type} to {data_type} "
                 f"because fp8_block_wise quantization only supports BF16"
             )
-        elif (
-            quant_config
-            and isinstance(quant_config, ModelOptFp4Config)
-            and getattr(quant_config, "hybrid_attn_quant_method", None)
-            == "FP8_PER_BLOCK"
-        ):
+        elif quant_config and quant_config.is_hybrid_fp8_per_block():
             original_data_type = data_type
             data_type = WEIGHT_TYPE.BF16
             logging.info(
@@ -714,9 +716,42 @@ class ModelConfig(CppModelConfig):
                     "ACT_TYPE can be configured manually."
                 )
 
-        # Set attn_config.kv_cache_dtype based on kv_cache_config
         if kv_cache_config is not None:
-            if kv_cache_config.int8_kv_cache:
+            if kv_cache_config.nvfp4_kv_cache:
+                if kv_cache_config.int8_kv_cache:
+                    raise ValueError(
+                        "NVFP4_KV_CACHE cannot be combined with INT8_KV_CACHE"
+                    )
+                if kv_cache_config.fp8_kv_cache:
+                    raise ValueError(
+                        "NVFP4_KV_CACHE cannot be combined with FP8_KV_CACHE"
+                    )
+                if self.mla_ops_type == MlaOpsType.MHA:
+                    raise ValueError(
+                        "NVFP4_KV_CACHE cannot be combined with MlaOpsType.MHA"
+                    )
+                if data_type != WEIGHT_TYPE.BF16:
+                    raise ValueError(
+                        f"NVFP4_KV_CACHE requires BF16 compute dtype, got {data_type}"
+                    )
+                attn = self.attn_config
+                if (
+                    not attn.use_mla
+                    or not attn.is_sparse
+                    or attn.layer_compress_ratios
+                    or (attn.kv_lora_rank, attn.rope_head_dim, attn.indexer_head_dim)
+                    != (512, 64, 128)
+                ):
+                    raise ValueError(
+                        "NVFP4_KV_CACHE requires a shared-DSA sparse MLA model with "
+                        "kv_lora_rank=512, rope_head_dim=64 and indexer_head_dim=128"
+                    )
+                attn.kv_cache_dtype = KvCacheDataType.NVFP4
+                logging.info(
+                    "Using NVFP4 MLA KV cache storage (%dB/row)",
+                    NVFP4_MLA_ROW_BYTES,
+                )
+            elif kv_cache_config.int8_kv_cache:
                 self.attn_config.kv_cache_dtype = KvCacheDataType.INT8
                 logging.info(
                     "Setting attn_config.kv_cache_dtype to INT8 based on kv_cache_config.int8_kv_cache"
@@ -732,11 +767,34 @@ class ModelConfig(CppModelConfig):
                     "Setting attn_config.kv_cache_dtype to BASE (default, no int8/fp8 kv_cache specified)"
                 )
 
-        if quant_config and quant_config.get_method().lower() == "fp8":
+        if (
+            quant_config
+            and quant_config.get_method().lower() == "fp8"
+            and self.attn_config.kv_cache_dtype != KvCacheDataType.NVFP4
+        ):
             self.attn_config.kv_cache_dtype = KvCacheDataType.FP8
             logging.info(
                 "Setting attn_config.kv_cache_dtype to FP8 based on quant_config.get_method().lower() == 'fp8'"
             )
+
+        # The Indexer K-cache keeps its 132B row in both FP8 and MXFP8; only the
+        # scale word differs (one FP32 vs four packed UE8M0). DeepGEMM 2.8+ on
+        # SM100 only consumes MXFP8, so the format follows that capability and
+        # is recorded here once for the cache and remote-cache layers.
+        if (
+            self.attn_config.is_sparse
+            and not self.attn_config.layer_compress_ratios
+            and self.attn_config.indexer_head_dim == 128
+        ):
+            from rtp_llm.utils.dsa_indexing import mqa_uses_mxfp8
+
+            self.attn_config.indexer_kv_cache_format = (
+                IndexerKvCacheFormat.MXFP8
+                if mqa_uses_mxfp8()
+                else IndexerKvCacheFormat.FP8
+            )
+        else:
+            self.attn_config.indexer_kv_cache_format = IndexerKvCacheFormat.FP8
 
         # Validate configuration with quant_config
         if quant_config:

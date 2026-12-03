@@ -1,11 +1,41 @@
+import fnmatch
 import json
 import os
 import weakref
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
 import torch
+
+FP8_BLOCK_ALGOS = frozenset({"FP8_PER_BLOCK", "FP8_BLOCK_SCALES"})
+
+_QUANT_LAYER_ID: ContextVar[Optional[int]] = ContextVar("_QUANT_LAYER_ID", default=None)
+
+
+@contextmanager
+def quant_layer_context(layer_id: Optional[int]):
+    """Bind the active layer id during quantization weight-info construction."""
+    token = _QUANT_LAYER_ID.set(layer_id)
+    try:
+        yield
+    finally:
+        _QUANT_LAYER_ID.reset(token)
+
+
+def get_weight_layer_id(src_weight_info: Any) -> Optional[int]:
+    layer_id = getattr(src_weight_info, "layer_id", None)
+    if layer_id is not None:
+        return layer_id
+    return _QUANT_LAYER_ID.get()
+
+
+def _normalize_scale_fmt(scale_fmt: Any) -> Optional[str]:
+    if isinstance(scale_fmt, str):
+        return scale_fmt.lower()
+    return scale_fmt
 
 
 class QuantizationType(str, Enum):
@@ -95,6 +125,58 @@ class QuantizationConfig(ABC):
     def group_size(self) -> int:
         return self._group_size
 
+    def is_hybrid_fp8_per_block(self) -> bool:
+        return False
+
+    def is_module_quantized(
+        self, src_weight_info: Any, allowed_algos: Optional[set[str]] = None
+    ) -> bool:
+        quantized_layers = getattr(self, "quantized_layers", None) or {}
+        if not self.exclude_modules and not quantized_layers:
+            return True
+        ckpt_weights = getattr(src_weight_info, "weights", ()) or ()
+        if not ckpt_weights:
+            return False
+        layer_id = get_weight_layer_id(src_weight_info)
+        algos = {a.upper() for a in allowed_algos} if allowed_algos is not None else None
+        matched: List[str] = []
+        unmatched: List[str] = []
+        for ckpt in ckpt_weights:
+            source_name = (
+                ckpt.name.format(i=layer_id, i_1=layer_id + 1, expert_id=0)
+                if layer_id is not None
+                else ckpt.name
+            )
+            module_name = source_name.removesuffix(".weight")
+            is_quantized = not any(
+                fnmatch.fnmatchcase(name, pattern)
+                for pattern in self.exclude_modules
+                for name in (source_name, module_name)
+            )
+            if is_quantized and quantized_layers:
+                info = None
+                prefix = module_name
+                while prefix:
+                    info = quantized_layers.get(prefix)
+                    if info is not None:
+                        break
+                    prefix, _, _ = prefix.rpartition(".")
+                if info is None or (
+                    algos is not None
+                    and str(info.get("quant_algo", "")).upper() not in algos
+                ):
+                    is_quantized = False
+            if is_quantized:
+                matched.append(source_name)
+            else:
+                unmatched.append(source_name)
+        if matched and unmatched:
+            raise ValueError(
+                f"Partially quantized fused weight {getattr(src_weight_info, 'name', '')}: "
+                f"matched={matched}, unmatched={unmatched}"
+            )
+        return bool(matched)
+
     @classmethod
     def load_from_ckpt(cls, ckpt_path: str) -> Optional["QuantizationConfig"]:
         """
@@ -154,6 +236,18 @@ class QuantizationConfig(ABC):
             ):
                 quant_config = text_config["quantization_config"]
                 quant_method = quant_config["quant_method"].lower()
+
+        if quant_config is None:
+            hf_quant_config_path = os.path.join(ckpt_path, "hf_quant_config.json")
+            if os.path.exists(hf_quant_config_path):
+                with open(hf_quant_config_path, "r") as f:
+                    hf_quant_json = json.load(f)
+                if (
+                    str((hf_quant_json.get("producer") or {}).get("name", "")).lower()
+                    == "modelopt"
+                ):
+                    quant_config = hf_quant_json
+                    quant_method = "modelopt"
 
         if quant_config is None:
             return None
@@ -255,36 +349,126 @@ class QuantizationConfig(ABC):
                 quant_method = Fp8PerChannelQuarkQuantConfig.get_method()
 
         if quant_method == "modelopt":
-            modelopt_quant = quant_config.get("quantization", {})
-            modelopt_algo = str(modelopt_quant.get("quant_algo", "")).upper()
-            if modelopt_algo in ("MXFP8", "MIXED_PRECISION"):
-                quantized_layers = modelopt_quant.get("quantized_layers", {}) or {}
-                if modelopt_algo == "MIXED_PRECISION":
-                    if not isinstance(quantized_layers, dict) or not quantized_layers:
+            return cls._load_modelopt_config(config_json, quant_config)
+
+        result = cls.from_config(
+            {
+                "bits": bits,
+                "method": quant_method,
+                "group_size": group_size,
+                "is_quanted": True,
+                "scale_fmt": quant_config.get("scale_fmt", None),
+            }
+        )
+        if quant_config and "exclude" in quant_config:
+            result.exclude_modules = set(quant_config["exclude"])
+        return result
+
+    @staticmethod
+    def _load_modelopt_config(
+        config_json: Dict[str, Any], quant_config: Dict[str, Any]
+    ) -> "QuantizationConfig":
+        modelopt_quant = quant_config.get("quantization") or quant_config
+        modelopt_algo = str(modelopt_quant.get("quant_algo", "")).upper()
+        mixed_attention = bool(
+            (config_json.get("text_config") or {}).get("full_attention_interval", 0)
+        )
+        excluded = (
+            modelopt_quant.get("exclude_modules")
+            or quant_config.get("exclude_modules")
+            or quant_config.get("ignore")
+            or []
+        )
+        raw_scale_fmt = modelopt_quant.get("scale_fmt")
+        if raw_scale_fmt is None:
+            raw_scale_fmt = quant_config.get("scale_fmt")
+        scale_fmt = _normalize_scale_fmt(raw_scale_fmt)
+        hybrid_method = None
+
+        if modelopt_algo in ("MXFP8", "NVFP4", "MIXED_PRECISION"):
+            quantized_layers = modelopt_quant.get("quantized_layers", {}) or {}
+            layer_algos: set[str] = set()
+            if modelopt_algo == "MIXED_PRECISION":
+                if not isinstance(quantized_layers, dict) or not quantized_layers:
+                    raise ValueError(
+                        "ModelOpt MIXED_PRECISION requires a non-empty "
+                        "quantized_layers mapping"
+                    )
+                invalid_entries = [
+                    name
+                    for name, info in quantized_layers.items()
+                    if not isinstance(info, dict) or not info.get("quant_algo")
+                ]
+                if invalid_entries:
+                    raise ValueError(
+                        "ModelOpt MIXED_PRECISION quantized_layers entries must "
+                        "contain quant_algo, invalid entries: "
+                        f"{invalid_entries[:8]}"
+                    )
+                layer_algos = {
+                    str(info["quant_algo"]).upper()
+                    for info in quantized_layers.values()
+                }
+                if "NVFP4" in layer_algos:
+                    unsupported = layer_algos - ({"NVFP4"} | set(FP8_BLOCK_ALGOS))
+                    if unsupported:
                         raise ValueError(
-                            "ModelOpt MIXED_PRECISION requires a non-empty "
-                            "quantized_layers mapping"
+                            "RTP-LLM ModelOpt NVFP4 MIXED_PRECISION only supports "
+                            f"FP8 block-wise linears with NVFP4 routed experts, got {sorted(unsupported)}"
                         )
-                    invalid_entries = [
+                    invalid_nvfp4 = [
                         name
                         for name, info in quantized_layers.items()
-                        if not isinstance(info, dict) or not info.get("quant_algo")
-                    ]
-                    if invalid_entries:
-                        raise ValueError(
-                            "ModelOpt MIXED_PRECISION quantized_layers entries must "
-                            "contain quant_algo, invalid entries: "
-                            f"{invalid_entries[:8]}"
+                        if str(info["quant_algo"]).upper() == "NVFP4"
+                        and not (
+                            name.endswith(".mlp.experts") or ".mlp.experts." in name
                         )
-                    layer_algos = {
-                        str(info["quant_algo"]).upper()
-                        for info in quantized_layers.values()
-                    }
+                    ]
+                    if invalid_nvfp4:
+                        raise ValueError(
+                            "ModelOpt MIXED_PRECISION only supports NVFP4 on routed "
+                            f"expert modules, got {invalid_nvfp4[:8]}"
+                        )
+                    invalid_fp8_routed = [
+                        name
+                        for name, info in quantized_layers.items()
+                        if str(info["quant_algo"]).upper() in FP8_BLOCK_ALGOS
+                        and (name.endswith(".mlp.experts") or ".mlp.experts." in name)
+                    ]
+                    if invalid_fp8_routed:
+                        raise ValueError(
+                            "ModelOpt MIXED_PRECISION does not support FP8 block-wise "
+                            f"on routed expert modules, got {invalid_fp8_routed[:8]}"
+                        )
+                    if layer_algos & FP8_BLOCK_ALGOS:
+                        layer_scale_fmts = {
+                            (
+                                _normalize_scale_fmt(info["scale_fmt"])
+                                if info.get("scale_fmt") is not None
+                                else scale_fmt
+                            )
+                            or "float32"
+                            for info in quantized_layers.values()
+                            if str(info["quant_algo"]).upper() in FP8_BLOCK_ALGOS
+                        }
+                        if len(layer_scale_fmts) > 1:
+                            raise ValueError(
+                                "ModelOpt MIXED_PRECISION FP8 block layers disagree "
+                                f"on scale_fmt: {sorted(repr(f) for f in layer_scale_fmts)}"
+                            )
+                        resolved_fmt = next(iter(layer_scale_fmts))
+                        scale_fmt = (
+                            None
+                            if resolved_fmt == "float32" and raw_scale_fmt is None
+                            else resolved_fmt
+                        )
+                        hybrid_method = "FP8_PER_BLOCK"
+                else:
                     unsupported = layer_algos - {"MXFP8", "MXFP4"}
                     if unsupported:
                         raise ValueError(
                             "RTP-LLM ModelOpt MIXED_PRECISION currently supports "
-                            "MXFP8 linears with MXFP4 routed experts, got "
+                            "MXFP8+MXFP4 or FP8_PER_BLOCK+NVFP4 routed experts, got "
                             f"{sorted(unsupported)}"
                         )
                     invalid_fp4_modules = [
@@ -299,74 +483,75 @@ class QuantizationConfig(ABC):
                             "expert modules, got "
                             f"{invalid_fp4_modules[:8]}"
                         )
-                result = Fp8MxBlockWiseQuantConfig.from_config(
-                    {
-                        "bits": 8,
-                        "method": Fp8MxBlockWiseQuantConfig.get_method(),
-                        "group_size": 128,
-                        "is_quanted": True,
-                        # HY4 ModelOpt tensors use ``foo.weight_scale`` and
-                        # packed expert tensors use ``foo_scale``.
-                        "checkpoint_scale_suffix": ".weight_scale",
-                        "packed_scale_suffix": "_scale",
-                        # ModelOpt stores MX scale factors as raw UE8M0 bytes.
-                        # The MXFP8 loader materializes fp32 powers of two;
-                        # the offline MXFP4 MoE loader preserves the bit pattern.
-                        "scale_fmt": "ue8m0",
-                    }
-                )
-                result.exclude_modules = set(
-                    modelopt_quant.get("exclude_modules", []) or []
-                )
-                # MIXED_PRECISION is an authoritative per-module allowlist.
-                # The legacy all-MXFP8 format omits it or leaves it empty.
-                result.quantized_layers = dict(quantized_layers)
-                result.modelopt_quant_algo = modelopt_algo
-                return result
-            config_groups = quant_config["config_groups"]
-            weights_config = config_groups["group_0"]["weights"]
-            activation_config = config_groups["group_0"]["input_activations"]
-            bits = weights_config["num_bits"]
-            activation_bits = activation_config["num_bits"]
-            group_size = weights_config["group_size"]
-            if (
-                weights_config["type"] == "float"
-                and bits == 4
-                and activation_bits == 4
-                and group_size == 16
-            ):
-                quant_method = ModelOptFp4Config.get_method()
-                mixed_attention = False
-                text_config = config_json.get("text_config", None)
-                if text_config is not None:
-                    full_attention_interval = text_config.get(
-                        "full_attention_interval", 0
-                    )
-                    if full_attention_interval != 0:
-                        mixed_attention = True
+
+            if modelopt_algo == "NVFP4" or "NVFP4" in layer_algos:
                 return ModelOptFp4Config.from_config(
                     {
-                        "bits": bits,
-                        "method": quant_method,
-                        "group_size": group_size,
+                        "bits": 4,
+                        "method": ModelOptFp4Config.get_method(),
+                        "group_size": int(modelopt_quant.get("group_size") or 16),
                         "is_quanted": True,
                         "mixed_attention": mixed_attention,
-                        "scale_fmt": quant_config.get("scale_fmt", None),
+                        "hybrid_attn_quant_method": hybrid_method,
+                        "scale_fmt": scale_fmt,
+                        "exclude_modules": excluded,
+                        "quantized_layers": quantized_layers,
                     }
                 )
 
-        result = cls.from_config(
-            {
-                "bits": bits,
-                "method": quant_method,
-                "group_size": group_size,
-                "is_quanted": True,
-                "scale_fmt": quant_config.get("scale_fmt", None),
-            }
-        )
-        if quant_config and "exclude" in quant_config:
-            result.exclude_modules = set(quant_config["exclude"])
-        return result
+            result = Fp8MxBlockWiseQuantConfig.from_config(
+                {
+                    "bits": 8,
+                    "method": Fp8MxBlockWiseQuantConfig.get_method(),
+                    "group_size": 128,
+                    "is_quanted": True,
+                    # HY4 ModelOpt tensors use ``foo.weight_scale`` and
+                    # packed expert tensors use ``foo_scale``.
+                    "checkpoint_scale_suffix": ".weight_scale",
+                    "packed_scale_suffix": "_scale",
+                    # ModelOpt stores MX scale factors as raw UE8M0 bytes.
+                    # The MXFP8 loader materializes fp32 powers of two;
+                    # the offline MXFP4 MoE loader preserves the bit pattern.
+                    "scale_fmt": "ue8m0",
+                }
+            )
+            result.exclude_modules = set(excluded)
+            # MIXED_PRECISION is an authoritative per-module allowlist.
+            # The legacy all-MXFP8 format omits it or leaves it empty.
+            result.quantized_layers = dict(quantized_layers)
+            result.modelopt_quant_algo = modelopt_algo
+            return result
+
+        config_groups = quant_config.get("config_groups")
+        if (
+            isinstance(config_groups, dict)
+            and len(config_groups) == 1
+            and isinstance(config_groups.get("group_0"), dict)
+        ):
+            weights_config = config_groups["group_0"].get("weights") or {}
+            activation_config = (
+                config_groups["group_0"].get("input_activations") or {}
+            )
+            if (
+                weights_config.get("type") == "float"
+                and weights_config.get("num_bits") == 4
+                and activation_config.get("num_bits") == 4
+                and weights_config.get("group_size") == 16
+            ):
+                return ModelOptFp4Config.from_config(
+                    {
+                        "bits": 4,
+                        "method": ModelOptFp4Config.get_method(),
+                        "group_size": 16,
+                        "is_quanted": True,
+                        "mixed_attention": mixed_attention,
+                        "hybrid_attn_quant_method": hybrid_method,
+                        "scale_fmt": scale_fmt,
+                        "exclude_modules": excluded,
+                    }
+                )
+
+        raise ValueError(f"Unsupported ModelOpt quantization_config: {quant_config}")
 
 
 class WeightOnlyInt8PerChannelQuantConfig(QuantizationConfig):
@@ -485,7 +670,7 @@ class Fp8BlockWiseQuantConfig(QuantizationConfig):
         # used by the mega_moe path which performs its own internal BF16->FP4
         # conversion in MegaMoeWrapper.
         self.skip_moe = kwargs.get("skip_moe", False)
-        self.scale_fmt = kwargs.get("scale_fmt", None)
+        self.scale_fmt = _normalize_scale_fmt(kwargs.get("scale_fmt", None))
 
     @classmethod
     def get_method(cls) -> str:
@@ -499,7 +684,7 @@ class Fp8BlockWiseQuantConfig(QuantizationConfig):
         return [torch.bfloat16]
 
     def get_supported_kv_cache_dtypes(self) -> List[torch.dtype]:
-        return [torch.float16, torch.bfloat16, torch.float8_e4m3fn]
+        return [torch.float16, torch.bfloat16, torch.float8_e4m3fn, torch.uint8]
 
     @classmethod
     def _from_config(cls, config: Dict[str, Any]) -> "QuantizationConfig":
@@ -786,24 +971,23 @@ class GPTQConfig(QuantizationConfig):
 
 
 class ModelOptFp4Config(QuantizationConfig):
-    """Config class for FP4.
+    """Config class for ModelOpt NVFP4 (pre-quantized or online).
 
-    ``hybrid_attn_quant_method`` (default ``None``) lets the user request a
-    secondary quantization scheme for the *non-MoE* atomic weights (attention,
-    norms, etc.) while MoE w1/w2 still go through NVFP4 online quantization.
-    Supported values:
-      - ``None``                : default, non-MoE weights stay in compute dtype
-      - ``"FP8_PER_BLOCK"``     : online FP8 per-block (group_size=128) for
-                                  attention/non-MoE weights, like
-                                  ``--quantization FP8_PER_BLOCK``
+    ``hybrid_attn_quant_method`` (default ``None``) selects a secondary
+    quantization scheme for non-MoE weights while routed MoE experts use NVFP4:
+      - ``None``            : non-MoE weights stay in compute dtype or NVFP4
+      - ``"FP8_PER_BLOCK"`` : FP8 per-block (128x128) for non-MoE linears
     """
 
     SUPPORTED_HYBRID_ATTN_METHODS = ("FP8_PER_BLOCK",)
+    checkpoint_scale_suffix = ".weight_scale"
 
     def __init__(self, bits: int, group_size: int, is_quanted: bool, **kwargs: Any):
         super().__init__(bits=bits, group_size=group_size, is_quanted=is_quanted)
         self.mixed_attention = kwargs.get("mixed_attention", False)
-        self.scale_fmt = kwargs.get("scale_fmt", None)
+        self.scale_fmt = _normalize_scale_fmt(kwargs.get("scale_fmt", None))
+        self.quantized_layers = dict(kwargs.get("quantized_layers", {}) or {})
+        self.exclude_modules = set(kwargs.get("exclude_modules", []) or [])
         hybrid_attn_quant_method = kwargs.get("hybrid_attn_quant_method", None)
         if hybrid_attn_quant_method is not None:
             method_norm = str(hybrid_attn_quant_method).upper()
@@ -815,6 +999,11 @@ class ModelOptFp4Config(QuantizationConfig):
             self.hybrid_attn_quant_method = method_norm
         else:
             self.hybrid_attn_quant_method = None
+        if self.mixed_attention and self.is_hybrid_fp8_per_block():
+            raise ValueError(
+                "ModelOptFp4Config does not support combining mixed_attention "
+                "with hybrid_attn_quant_method='FP8_PER_BLOCK'"
+            )
 
     @classmethod
     def get_method(cls) -> str:
@@ -828,11 +1017,14 @@ class ModelOptFp4Config(QuantizationConfig):
         return [torch.float16, torch.bfloat16]
 
     def get_supported_kv_cache_dtypes(self) -> List[torch.dtype]:
-        return [torch.float16, torch.bfloat16, torch.float8_e4m3fn]
+        return [torch.float16, torch.bfloat16, torch.float8_e4m3fn, torch.uint8]
 
     @classmethod
     def _from_config(cls, config: Dict[str, Any]) -> "QuantizationConfig":
         return ModelOptFp4Config(**config)
+
+    def is_hybrid_fp8_per_block(self) -> bool:
+        return self.hybrid_attn_quant_method == "FP8_PER_BLOCK"
 
 
 class W4a8Int4PerChannelQuantConfig(QuantizationConfig):

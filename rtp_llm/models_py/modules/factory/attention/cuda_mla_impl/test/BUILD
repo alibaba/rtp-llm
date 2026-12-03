@@ -4,6 +4,28 @@ load("//bazel:arch_select.bzl", "requirement")
 requirement(["torch", "triton", "flash-mla"])
 
 py_test(
+    name = "nvfp4_mla_cache_test",
+    srcs = ["nvfp4_mla_cache_test.py"],
+    main = "nvfp4_mla_cache_test.py",
+    args = ["Nvfp4MlaCacheTest"],
+    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+    env = {"GPU_COUNT": "1"},
+    tags = ["SM103_CU13"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
+)
+
+py_test(
+    name = "nvfp4_mla_cp_collective_test",
+    srcs = ["nvfp4_mla_cache_test.py"],
+    main = "nvfp4_mla_cache_test.py",
+    args = ["Nvfp4MlaCpCollectiveTest"],
+    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+    env = {"GPU_COUNT": "2"},
+    tags = ["SM103_CU13"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "2"},
+)
+
+py_test(
     name = "test_capture_cache_slots",
     srcs = ["test_capture_cache_slots.py"],
     deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],

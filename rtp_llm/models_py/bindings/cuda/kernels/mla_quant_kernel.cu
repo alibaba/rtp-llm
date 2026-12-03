@@ -81,7 +81,8 @@ indexer_k_quant_and_cache_kernel(const scalar_t* __restrict__ k,            // [
                                  const int  quant_block_size,               // quantization block size
                                  const int  cache_block_size,               // cache block size
                                  const int  cache_stride,                   // stride for each token in kv_cache
-                                 const bool use_ue8m0                       // use ue8m0 scale format
+                                 const bool use_ue8m0,                      // use ue8m0 scale format
+                                 const bool use_mxfp8                       // pack 4x 1x32 UE8M0 scales into 4B
 ) {
     constexpr int VEC_SIZE  = 4;
     const int64_t token_idx = blockIdx.x;
@@ -106,6 +107,40 @@ indexer_k_quant_and_cache_kernel(const scalar_t* __restrict__ k,            // [
         amax = fmaxf(amax, fabsf(float(k_val_ptr[i])));
     }
 
+    const int64_t dst_offset = block_idx * cache_block_size * cache_stride + block_offset * head_dim + head_dim_idx;
+
+    if (use_mxfp8) {
+        // DeepGEMM 2.8.2 on SM100 consumes 1x32 MXFP8 blocks with four UE8M0
+        // scale bytes packed into one 32-bit integer per 128-element key row.
+        // Each 8-lane sub-warp holds one contiguous 32-element group (8 * 4),
+        // so reducing across masks 4, 2, 1 produces the four group scales
+        // directly without staging or re-quantizing at read time.
+        for (int mask = 4; mask > 0; mask /= 2) {
+            amax = fmaxf(amax, warp_shfl_xor(amax, mask));
+        }
+        const float    raw     = __fdiv_rn(fmaxf(amax, 1e-4f), 448.0f);
+        const uint32_t bits    = __float_as_uint(raw);
+        uint32_t       exp_u32 = ((bits >> 23) & 0xFFu) + (((bits & 0x007FFFFFu) != 0u) ? 1u : 0u);
+        exp_u32                = min(max(exp_u32, 1u), 254u);
+        const float scale      = __uint_as_float(exp_u32 << 23);
+
+        for (int i = 0; i < VEC_SIZE; i++) {
+            kv_cache[dst_offset + i] = fp8::scaled_convert<cache_t, scalar_t>(k_val_ptr[i], scale);
+        }
+
+        const uint32_t e0     = __shfl_sync(0xffffffff, exp_u32, 0);
+        const uint32_t e1     = __shfl_sync(0xffffffff, exp_u32, 8);
+        const uint32_t e2     = __shfl_sync(0xffffffff, exp_u32, 16);
+        const uint32_t e3     = __shfl_sync(0xffffffff, exp_u32, 24);
+        const uint32_t packed = (e0 & 0xFFu) | ((e1 & 0xFFu) << 8) | ((e2 & 0xFFu) << 16) | ((e3 & 0xFFu) << 24);
+        if (threadIdx.x == 0) {
+            const int64_t dst_scale_idx = block_idx * cache_block_size * cache_stride + cache_block_size * head_dim
+                                          + (block_offset * head_dim + head_dim_idx) * 4 / quant_block_size;
+            reinterpret_cast<uint32_t*>(kv_cache)[dst_scale_idx / 4] = packed;
+        }
+        return;
+    }
+
     // Warp reduction to find max across warp
     for (int mask = 16; mask > 0; mask /= 2) {
         amax = fmaxf(amax, warp_shfl_xor(amax, mask));
@@ -120,8 +155,6 @@ indexer_k_quant_and_cache_kernel(const scalar_t* __restrict__ k,            // [
     }
 
     // Quantize and write to cache
-    const int64_t dst_offset = block_idx * cache_block_size * cache_stride + block_offset * head_dim + head_dim_idx;
-
     for (int i = 0; i < VEC_SIZE; i++) {
         kv_cache[dst_offset + i] = fp8::scaled_convert<cache_t, scalar_t>(k_val_ptr[i], scale);
     }
@@ -189,8 +222,10 @@ cp_gather_indexer_k_quant_cache_kernel(const char* __restrict__ kv_cache,  // [n
     if (threadIdx.x == 0) {
         const int64_t src_scale_offset =
             src_block_offset + cache_block_size * head_dim + cache_inblock_offset * 4 / quant_block_size;
-        reinterpret_cast<float*>(dst_scale)[dst_inblock_offset / quant_block_size] =
-            reinterpret_cast<const float*>(kv_cache)[src_scale_offset / 4];
+        // Copy raw 32-bit words via uint32_t rather than float so packed 4xUE8M0
+        // bit patterns matching IEEE-754 sNaNs are never altered by FP32 loads.
+        reinterpret_cast<uint32_t*>(dst_scale)[dst_inblock_offset / quant_block_size] =
+            reinterpret_cast<const uint32_t*>(kv_cache)[src_scale_offset / 4];
     }
 }
 
@@ -204,7 +239,8 @@ cp_gather_indexer_k_quant_cache_kernel(const char* __restrict__ kv_cache,  // [n
                                      quant_block_size,                                                                 \
                                      cache_block_size,                                                                 \
                                      cache_stride,                                                                     \
-                                     use_ue8m0);
+                                     use_ue8m0,                                                                        \
+                                     use_mxfp8);
 
 void indexer_k_quant_and_cache(torch::Tensor&     k,                 // [num_tokens, head_dim]
                                torch::Tensor&     kv_cache,          // [num_blocks, block_size, cache_stride]
@@ -231,6 +267,11 @@ void indexer_k_quant_and_cache(torch::Tensor&     k,                 // [num_tok
     int  cache_block_size = kv_cache.size(1);
     int  cache_stride     = kv_cache.size(2);
     bool use_ue8m0        = (scale_fmt == "ue8m0");
+    bool use_mxfp8        = (scale_fmt == "mxfp8");
+    if (use_mxfp8) {
+        TORCH_CHECK(head_dim == 128 && quant_block_size == 128,
+                    "indexer_k_quant_and_cache: mxfp8 requires head_dim == 128 and quant_block_size == 128");
+    }
 
     // Validation checks
     TORCH_CHECK(k.device() == kv_cache.device(), "k and kv_cache must be on the same device");

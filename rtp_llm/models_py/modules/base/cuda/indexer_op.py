@@ -9,8 +9,14 @@ from rtp_llm.config.prefill_optimization import PREFILL_OPTIMIZATIONS_ENABLED
 from rtp_llm.models_py import prefill_optimization as _prefill_optimization
 from rtp_llm.models_py.distributed.collective_torch import Group, barrier
 from rtp_llm.models_py.distributed.pynccl_cp import all_gather
+from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import (
+    fp8_mqa_logits,
+    fp8_paged_mqa_logits,
+    get_paged_mqa_logits_metadata,
+    mqa_uses_mxfp8,
+)
 from rtp_llm.models_py.kernels.cuda.fp8_kernel import sgl_per_token_group_quant_fp8
-from rtp_llm.models_py.modules.base.cuda.paged_mqa import paged_mqa_context_lens
+from rtp_llm.models_py.modules.base.cuda.paged_mqa import paged_mqa_schedule_inputs
 from rtp_llm.models_py.modules.base.cuda.paged_mqa import (
     physical_block_table as _physical_block_table,
 )
@@ -19,12 +25,6 @@ from rtp_llm.ops.compute_ops import KVCache, rtp_llm_ops
 from torch import nn
 
 # Try to import CUDA dependencies, but don't fail if running on CPU
-try:
-    import deep_gemm
-except Exception as e:
-    print(f"Warning: Failed to import deep_gemm (likely running on CPU): {e}")
-    deep_gemm = None
-
 try:
     import flashinfer.rope as rope
 except Exception as e:
@@ -54,12 +54,25 @@ def _fp8_mqa_chunk_workspace_bytes(
     """Peak chunk-local storage, excluding full gathered K and final TopK output."""
     if rows == 0:
         return 0
-    # DeepGEMM's uncompressed MQA scores pad Q to 128 / heads and reserve
-    # K + 256 columns with a 1024-byte-aligned row stride (attention.hpp).
     block_q = 128 // index_n_heads
     padded_rows = (rows + block_q - 1) // block_q * block_q
-    row_bytes = ((num_kv_tokens + 256) * score_dtype.itemsize + 1023) // 1024 * 1024
-    score_peak = padded_rows * row_bytes + rows * index_topk * 4
+    if mqa_uses_mxfp8():
+        # SM100 DeepGEMM 2.8+ outputs BF16 compact rows (split_kv=384, 1024B
+        # row stride), then deepgemm_wrapper casts to score_dtype while the BF16
+        # buffer is still live before releasing it ahead of TopK allocation.
+        bf16_cols = (num_kv_tokens + 383) // 384 * 384
+        bf16_row_bytes = (bf16_cols * 2 + 1023) // 1024 * 1024
+        bf16_score_bytes = padded_rows * bf16_row_bytes
+        cast_score_bytes = rows * num_kv_tokens * score_dtype.itemsize
+        score_peak = max(
+            bf16_score_bytes + cast_score_bytes,
+            cast_score_bytes + rows * index_topk * 4,
+        )
+    else:
+        # DeepGEMM's uncompressed MQA scores pad Q to 128 / heads and reserve
+        # K + 256 columns with a 1024-byte-aligned row stride (attention.hpp).
+        row_bytes = ((num_kv_tokens + 256) * score_dtype.itemsize + 1023) // 1024 * 1024
+        score_peak = padded_rows * row_bytes + rows * index_topk * 4
     # Both prefill TopK backends use shared/register scratch, not a second
     # score matrix. The writer may promote offsets to int64; canonicalization
     # also retains sort values/indices and masks. Include conservative scratch
@@ -274,7 +287,7 @@ class IndexerOp(nn.Module):
         cos_sin_cache: Optional[torch.Tensor] = None,
         blocksize: int = 64,
         block_size: int = 128,
-        scale_fmt: str = "ue8m0",
+        scale_fmt: Optional[str] = "ue8m0",
         is_neox_style: bool = True,
         use_hadamard: bool = True,
     ):
@@ -289,7 +302,7 @@ class IndexerOp(nn.Module):
             cos_sin_cache: Precomputed cos/sin cache for RoPE (optional)
             blocksize: Page size (default: 64)
             block_size: Quantization block size (default: 128)
-            scale_fmt: FP8 quantization format (default: "ue8m0")
+            scale_fmt: FP8 Q/K scale format ("ue8m0", "none", or None) for the FP8 layout
         """
         super().__init__()
         self.index_n_heads = index_n_heads
@@ -299,9 +312,13 @@ class IndexerOp(nn.Module):
         self.cos_sin_cache = cos_sin_cache
         self.blocksize = blocksize
         self.block_size = block_size
-        self.scale_fmt = scale_fmt
         self.is_neox_style = is_neox_style
         self.use_hadamard = use_hadamard
+        self._mqa_mxfp8 = mqa_uses_mxfp8()
+        if self._mqa_mxfp8 and (index_head_dim != 128 or block_size != 128):
+            raise ValueError("SM100 MXFP8 Indexer MQA requires 128-element keys")
+        self.scale_fmt: str = "mxfp8" if self._mqa_mxfp8 else (scale_fmt or "none")
+        self._q_scale_ue8m0 = scale_fmt == "ue8m0"
         # vLLM HY4 uses the quantizer default (1e-10). The legacy shared
         # indexer path uses 1e-4 and retains that behavior.
         self.q_quant_eps = 1e-4 if use_hadamard else 1e-10
@@ -372,6 +389,10 @@ class IndexerOp(nn.Module):
         return _indexer_cache_blocks(
             kv_cache.kv_scale_base, self.blocksize, self._head_dim_with_sf()
         )
+
+    def _prefill_kv_for_mqa(self, values, scale_bytes):
+        scale_dtype = torch.int32 if self._mqa_mxfp8 else torch.float32
+        return values, scale_bytes.view(scale_dtype).squeeze(-1)
 
     def apply_rope_and_rotate_q_k(
         self,
@@ -533,11 +554,11 @@ class IndexerOp(nn.Module):
         """
         assert kv_cache is not None, "kv_cache is required"
         rtp_llm_ops.indexer_k_quant_and_cache(
-            key,  # Original key in BF16/FP16 [num_tokens, index_head_dim]
-            self._kv_cache_blocks(kv_cache),  # [num_blocks, block_size, cache_stride]
-            slot_mapping,  # [num_tokens] physical slot indices
-            self.block_size,  # quantization block size (128)
-            self.scale_fmt,  # "ue8m0" for power-of-2 scaling
+            key,
+            self._kv_cache_blocks(kv_cache),
+            slot_mapping,
+            self.block_size,
+            self.scale_fmt,
         )
 
     def quant_k_cp_only(
@@ -552,13 +573,7 @@ class IndexerOp(nn.Module):
             key.contiguous(), group=Group.TP, role="indexer_k_bf16"
         ).reshape(-1, key.size(-1))
         restored_key = gathered_key[kv_restore_unpad_indices]
-        rtp_llm_ops.indexer_k_quant_and_cache(
-            restored_key,
-            self._kv_cache_blocks(kv_cache),
-            slot_mapping,
-            self.block_size,
-            self.scale_fmt,
-        )
+        self.quant_k_only(restored_key, kv_cache, slot_mapping)
 
     def quant_q_k(
         self,
@@ -589,23 +604,17 @@ class IndexerOp(nn.Module):
             eps=self.q_quant_eps,
             column_major_scales=True,
             scale_tma_aligned=True,
-            scale_ue8m0=(self.scale_fmt == "ue8m0"),
+            scale_ue8m0=self._q_scale_ue8m0,
         )
         q_fp8 = q_fp8.view(-1, self.index_n_heads, self.index_head_dim)
 
-        if self.scale_fmt == "ue8m0":
+        if self._q_scale_ue8m0:
             q_scale = _unpack_ue8m0_scale(q_scale)
         q_scale = q_scale.view(-1, self.index_n_heads, 1)
 
         # Cache key
         assert kv_cache is not None, "kv_cache is required"
-        rtp_llm_ops.indexer_k_quant_and_cache(
-            key,  # Original key in BF16/FP16 [num_tokens, index_head_dim]
-            self._kv_cache_blocks(kv_cache),  # [num_blocks, block_size, cache_stride]
-            slot_mapping,  # [num_tokens] physical slot indices
-            self.block_size,  # quantization block size (128)
-            self.scale_fmt,  # "ue8m0" for power-of-2 scaling
-        )
+        self.quant_k_only(key, kv_cache, slot_mapping)
 
         return q_fp8, q_scale
 
@@ -621,10 +630,10 @@ class IndexerOp(nn.Module):
             eps=self.q_quant_eps,
             column_major_scales=True,
             scale_tma_aligned=True,
-            scale_ue8m0=(self.scale_fmt == "ue8m0"),
+            scale_ue8m0=self._q_scale_ue8m0,
         )
         q_fp8 = q_fp8.view(-1, self.index_n_heads, self.index_head_dim)
-        if self.scale_fmt == "ue8m0":
+        if self._q_scale_ue8m0:
             q_scale = _unpack_ue8m0_scale(q_scale)
         q_scale = q_scale.view(-1, self.index_n_heads, 1)
         return q_fp8, q_scale
@@ -748,10 +757,10 @@ class IndexerOp(nn.Module):
             eps=self.q_quant_eps,
             column_major_scales=True,
             scale_tma_aligned=True,
-            scale_ue8m0=(self.scale_fmt == "ue8m0"),
+            scale_ue8m0=self._q_scale_ue8m0,
         )
         q_fp8 = q_fp8.view(-1, self.index_n_heads, self.index_head_dim)
-        if self.scale_fmt == "ue8m0":
+        if self._q_scale_ue8m0:
             q_scale = _unpack_ue8m0_scale(q_scale)
         q_scale = q_scale.view(-1, self.index_n_heads, 1)
         return q_fp8, q_scale
@@ -783,27 +792,21 @@ class IndexerOp(nn.Module):
         Returns:
             TopK indices tensor
         """
+        if q_fp8.shape[0] == 0:
+            return torch.empty(
+                (0, self.index_topk), dtype=torch.int32, device=q_fp8.device
+            )
+
         weights = weights.view(-1, self.index_n_heads)
         is_target_verify = bool(getattr(attention_inputs, "is_target_verify", False))
         is_draft_extend = bool(getattr(attention_inputs, "is_draft_extend", False))
         is_multi_token_decode = is_target_verify or is_draft_extend
 
-        num_heads_kv = 1
-        head_dim_with_sf = self._head_dim_with_sf()
-        kv_cache_fp8 = (
-            self._kv_cache_blocks(kv_cache)
-            .view(-1, self.blocksize, num_heads_kv, head_dim_with_sf)
-            .view(dtype=torch.uint8)
-        )
-
         block_table = _physical_block_table(attention_inputs)
         lengths = fmha_params.expanded_seq_lens
-        kvlen_2d = paged_mqa_context_lens(attention_inputs, fmha_params)
-
-        if q_fp8.shape[0] == 0:
-            return torch.empty(
-                (0, self.index_topk), dtype=torch.int32, device=q_fp8.device
-            )
+        kvlen_2d, query_indices = paged_mqa_schedule_inputs(
+            attention_inputs, fmha_params
+        )
 
         if (
             is_target_verify
@@ -823,42 +826,41 @@ class IndexerOp(nn.Module):
                     tokens_per_batch, dim=0, output_size=num_tokens
                 )
 
-        # Native MTP shares the request's page table and KV reads across queries.
-        # Keep this layout identical to the scheduler's context_lens layout.
+        # Native MTP shares page reads across a request's query rows.
         paged_q = q_fp8.view(*kvlen_2d.shape, self.index_n_heads, self.index_head_dim)
-
         max_seq_len = block_table.shape[1] * self.blocksize
-        schedule_metadata = getattr(fmha_params, "schedule_metadata", None)
-        has_schedule_metadata = False
-        if isinstance(schedule_metadata, torch.Tensor):
+        kv_fp8 = (
+            self._kv_cache_blocks(kv_cache)
+            .view(-1, self.blocksize, 1, self._head_dim_with_sf())
+            .view(dtype=torch.uint8)
+        )
+        schedule = getattr(fmha_params, "schedule_metadata", None)
+        has_schedule = False
+        if isinstance(schedule, torch.Tensor):
             try:
-                has_schedule_metadata = schedule_metadata.numel() > 0
+                has_schedule = schedule.numel() > 0
             except RuntimeError:
-                has_schedule_metadata = False
-        if not has_schedule_metadata:
-            schedule_metadata = deep_gemm.get_paged_mqa_logits_metadata(
-                kvlen_2d,
-                self.blocksize,
-                deep_gemm.get_num_sms(),
+                has_schedule = False
+        if not has_schedule:
+            schedule = get_paged_mqa_logits_metadata(
+                kvlen_2d, self.blocksize, query_indices=query_indices
             )
 
-        logits = deep_gemm.fp8_paged_mqa_logits(
+        logits = fp8_paged_mqa_logits(
             paged_q,
-            kv_cache_fp8.view(dtype=torch.uint8),
+            kv_fp8,
             weights,
             kvlen_2d,
             block_table,
-            schedule_metadata,
+            schedule,
             max_seq_len,
-            clean_logits=False,
+            query_indices=query_indices,
         )
-
         assert (
-            fmha_params.expanded_seq_lens.device == logits.device
+            lengths.device == logits.device
         ), "expanded_seq_lens must be on the same device as logits"
-
         topk_result = logits.new_empty(
-            (logits.shape[0], self.index_topk), dtype=torch.int32
+            (q_fp8.shape[0], self.index_topk), dtype=torch.int32
         )
         self._paged_topk_op(
             logits,
@@ -868,7 +870,6 @@ class IndexerOp(nn.Module):
             self.index_topk,
             max_seq_len,
         )
-
         return topk_result
 
     def _get_topk_ragged(
@@ -930,7 +931,7 @@ class IndexerOp(nn.Module):
 
         # Compute logits
         weights = weights.squeeze(-1)
-        kv_fp8 = (k_fp8, k_scale.view(torch.float32).squeeze(-1))
+        kv_fp8 = self._prefill_kv_for_mqa(k_fp8, k_scale)
 
         assert (
             fmha_params.ks is not None and fmha_params.ke is not None
@@ -942,34 +943,35 @@ class IndexerOp(nn.Module):
         )
         if num_rows == 0:
             return topk_result
+        prefill_max_kv_len = int(
+            getattr(fmha_params, "prefill_max_kv_len", total_kv_tokens)
+        )
+        # DeepGEMM 2.8+ compact rows have width prefill_max_kv_len, not total_kv_tokens.
         chunk_rows = _fp8_mqa_logits_chunk_rows(
             num_rows,
-            total_kv_tokens,
+            prefill_max_kv_len if self._mqa_mxfp8 else total_kv_tokens,
             self.index_topk,
             self.index_n_heads,
             topk_backend=self._prefill_topk_backend,
         )
-        prefill_max_kv_len = int(
-            getattr(fmha_params, "prefill_max_kv_len", total_kv_tokens)
-        )
         row_start = 0
         while row_start < num_rows:
             row_end = min(row_start + chunk_rows, num_rows)
-            logits = deep_gemm.fp8_mqa_logits(
+            logits, topk_start, topk_end = fp8_mqa_logits(
                 q_fp8[row_start:row_end],
                 kv_fp8,
                 weights[row_start:row_end],
                 fmha_params.ks[row_start:row_end],
                 fmha_params.ke[row_start:row_end],
-                clean_logits=False,
+                prefill_max_kv_len,
             )
             topk_part = logits.new_empty(
                 (logits.shape[0], self.index_topk), dtype=torch.int32
             )
             self._run_prefill_topk(
                 logits,
-                fmha_params.ks[row_start:row_end],
-                fmha_params.ke[row_start:row_end],
+                topk_start,
+                topk_end,
                 topk_part,
                 prefill_max_kv_len,
             )
@@ -1025,13 +1027,17 @@ class IndexerOp(nn.Module):
         if restored.size(0) != new_slots.numel():
             raise ValueError("early history new K rows do not match current plan")
         # Use the SAME quantization kernel and scale format as the cache writer.
-        # Block size one gives [K bytes | float scale bytes] for each new row.
+        # Block size one gives [K bytes | scale word] for each new row.
         temporary = torch.empty(
             (restored.size(0), 1, 132), dtype=torch.uint8, device=key.device
         )
         if restored.size(0):
             rtp_llm_ops.indexer_k_quant_and_cache(
-                restored, temporary, new_slots, self.block_size, self.scale_fmt
+                restored,
+                temporary,
+                new_slots,
+                self.block_size,
+                self.scale_fmt,
             )
         patch_new(
             temporary,
@@ -1161,7 +1167,7 @@ class IndexerOp(nn.Module):
         chunking. Splits q by CP chunk indices, runs fp8_mqa_logits + topk per chunk,
         and returns (topk0, topk1) for the two CP chunks so the caller can use them directly.
 
-        Full KV for logits: deep_gemm.fp8_mqa_logits requires full kv_fp8 for mathematical
+        Full KV for logits: DeepGEMM ragged MQA logits requires full kv_fp8 for mathematical
         correctness. Each row i uses K[ks[i]:ke[i]] (ragged); we only chunk the q dimension,
         so we still pass the full gathered kv_fp8 and per-chunk ks/ke for each chunk.
 
@@ -1225,7 +1231,7 @@ class IndexerOp(nn.Module):
             k_fp8, k_scale = prepared_k
         if not has_local_ids:
             return torch.empty((0, self.index_topk), dtype=torch.int32, device=device)
-        kv_fp8_full = (k_fp8, k_scale.view(torch.float32).squeeze(-1))
+        kv_fp8_full = self._prefill_kv_for_mqa(k_fp8, k_scale)
         prefill_max_kv_len = int(
             getattr(fmha_params, "prefill_max_kv_len", total_kv_tokens)
         )
@@ -1245,7 +1251,7 @@ class IndexerOp(nn.Module):
                 return topk_result
             chunk_rows = _fp8_mqa_logits_chunk_rows(
                 nr,
-                total_kv_tokens,
+                prefill_max_kv_len if self._mqa_mxfp8 else total_kv_tokens,
                 self.index_topk,
                 self.index_n_heads,
                 topk_backend=self._prefill_topk_backend,
@@ -1253,21 +1259,21 @@ class IndexerOp(nn.Module):
             row_start = 0
             while row_start < nr:
                 row_end = min(row_start + chunk_rows, nr)
-                logits_p = deep_gemm.fp8_mqa_logits(
+                logits_p, topk_start, topk_end = fp8_mqa_logits(
                     q_part[row_start:row_end],
                     kv_fp8_full,
                     weights_part[row_start:row_end],
                     ks[row_start:row_end],
                     ke[row_start:row_end],
-                    clean_logits=False,
+                    prefill_max_kv_len,
                 )
                 topk_part = logits_p.new_empty(
                     (logits_p.shape[0], self.index_topk), dtype=torch.int32
                 )
                 self._run_prefill_topk(
                     logits_p,
-                    ks[row_start:row_end],
-                    ke[row_start:row_end],
+                    topk_start,
+                    topk_end,
                     topk_part,
                     prefill_max_kv_len,
                 )
@@ -1325,13 +1331,7 @@ class IndexerOp(nn.Module):
             gathered_key = gathered_key.reshape(-1, key.size(-1))
             restored_key = gathered_key[kv_restore_unpad_indices]  # element wise
 
-            rtp_llm_ops.indexer_k_quant_and_cache(
-                restored_key,
-                self._kv_cache_blocks(kv_cache),
-                slot_mapping,
-                self.block_size,
-                self.scale_fmt,
-            )
+            self.quant_k_only(restored_key, kv_cache, slot_mapping)
             query_flat = query.view(-1, self.index_head_dim)
             q_fp8, q_scale = sgl_per_token_group_quant_fp8(
                 query_flat,
@@ -1339,10 +1339,10 @@ class IndexerOp(nn.Module):
                 eps=1e-4,
                 column_major_scales=True,
                 scale_tma_aligned=True,
-                scale_ue8m0=(self.scale_fmt == "ue8m0"),
+                scale_ue8m0=self._q_scale_ue8m0,
             )
             q_fp8 = q_fp8.view(-1, self.index_n_heads, self.index_head_dim)
-            if self.scale_fmt == "ue8m0":
+            if self._q_scale_ue8m0:
                 q_scale = _unpack_ue8m0_scale(q_scale)
             q_scale = q_scale.view(-1, self.index_n_heads, 1)
             return q_fp8, q_scale
@@ -1410,7 +1410,7 @@ class IndexerOp(nn.Module):
 
             # Compute logits
             weights = weights.squeeze(-1)
-            kv_fp8 = (k_fp8, k_scale.view(torch.float32).squeeze(-1))
+            kv_fp8 = self._prefill_kv_for_mqa(k_fp8, k_scale)
 
             assert (
                 fmha_params.ks is not None and fmha_params.ke is not None
@@ -1432,21 +1432,21 @@ class IndexerOp(nn.Module):
             row_start = 0
             while row_start < num_rows:
                 row_end = min(row_start + chunk_rows, num_rows)
-                logits = deep_gemm.fp8_mqa_logits(
+                logits, topk_start, topk_end = fp8_mqa_logits(
                     q_fp8[row_start:row_end],
                     kv_fp8,
                     weights[row_start:row_end],
                     fmha_params.ks[row_start:row_end],
                     fmha_params.ke[row_start:row_end],
-                    clean_logits=False,
+                    prefill_max_kv_len,
                 )
                 topk_part = logits.new_empty(
                     (logits.shape[0], self.index_topk), dtype=torch.int32
                 )
                 self._run_prefill_topk(
                     logits,
-                    fmha_params.ks[row_start:row_end],
-                    fmha_params.ke[row_start:row_end],
+                    topk_start,
+                    topk_end,
                     topk_part,
                     prefill_max_kv_len,
                 )
@@ -1491,7 +1491,7 @@ class IndexerOp(nn.Module):
             chunking. Splits q by CP chunk indices, runs fp8_mqa_logits + topk per chunk,
             and returns (topk0, topk1) for the two CP chunks so the caller can use them directly.
 
-            Full KV for logits: deep_gemm.fp8_mqa_logits requires full kv_fp8 for mathematical
+            Full KV for logits: DeepGEMM ragged MQA logits requires full kv_fp8 for mathematical
             correctness. Each row i uses K[ks[i]:ke[i]] (ragged); we only chunk the q dimension,
             so we still pass the full gathered kv_fp8 and per-chunk ks/ke for each chunk.
 
@@ -1616,7 +1616,7 @@ class IndexerOp(nn.Module):
                 return torch.empty(
                     (0, self.index_topk), dtype=torch.int32, device=device
                 )
-            kv_fp8_full = (k_fp8, k_scale.view(torch.float32).squeeze(-1))
+            kv_fp8_full = self._prefill_kv_for_mqa(k_fp8, k_scale)
             prefill_max_kv_len = int(
                 getattr(fmha_params, "prefill_max_kv_len", total_kv_tokens)
             )
@@ -1639,21 +1639,21 @@ class IndexerOp(nn.Module):
                 row_start = 0
                 while row_start < nr:
                     row_end = min(row_start + chunk_rows, nr)
-                    logits_p = deep_gemm.fp8_mqa_logits(
+                    logits_p, topk_start, topk_end = fp8_mqa_logits(
                         q_part[row_start:row_end],
                         kv_fp8_full,
                         weights_part[row_start:row_end],
                         ks[row_start:row_end],
                         ke[row_start:row_end],
-                        clean_logits=False,
+                        prefill_max_kv_len,
                     )
                     topk_part = logits_p.new_empty(
                         (logits_p.shape[0], self.index_topk), dtype=torch.int32
                     )
                     self._run_prefill_topk(
                         logits_p,
-                        ks[row_start:row_end],
-                        ke[row_start:row_end],
+                        topk_start,
+                        topk_end,
                         topk_part,
                         prefill_max_kv_len,
                     )

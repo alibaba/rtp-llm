@@ -13,8 +13,12 @@ os.environ.setdefault(
 
 import torch
 
+from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import mqa_uses_mxfp8
 from rtp_llm.models_py.modules.base.cuda.indexer_op import IndexerOp
-from rtp_llm.models_py.modules.base.cuda.paged_mqa import paged_mqa_context_lens
+from rtp_llm.models_py.modules.base.cuda.paged_mqa import (
+    paged_mqa_context_lens,
+    paged_mqa_schedule_inputs,
+)
 from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.flashmla_sparse_impl import (
     SparseMlaImpl,
     SparseMlaOp,
@@ -40,8 +44,14 @@ class PagedMqaTest(TestCase):
         raw = cache.view(count, -1)
         keys = torch.randn((count, page, dim), device="cuda").to(torch.float8_e4m3fn)
         raw[:, : page * dim].copy_(keys.view(torch.uint8).reshape(count, -1))
-        scales = torch.rand((count, page), device="cuda") * 0.05 + 0.01
-        raw[:, page * dim :].copy_(scales.view(torch.uint8))
+        mxfp8 = mqa_uses_mxfp8()
+        if mxfp8:
+            raw[:, page * dim :].copy_(
+                torch.randint(120, 127, (count, page * 4), device="cuda", dtype=torch.uint8)
+            )
+        else:
+            scales = torch.rand((count, page), device="cuda") * 0.05 + 0.01
+            raw[:, page * dim :].copy_(scales.view(torch.uint8))
         table = (torch.randperm(count - 1, device="cuda", dtype=torch.int32) + 1).view(
             batch, blocks
         )
@@ -102,9 +112,15 @@ class PagedMqaTest(TestCase):
                 args = self.fixture(batch, next_n, draft, heads)
                 op, owner, inputs = args[:3]
                 with patch.dict(os.environ, {"RTP_LLM_INDEXER_NATIVE_MTP": "0"}):
+                    flat_lens, flat_indices = paged_mqa_schedule_inputs(
+                        inputs, owner.fmha_params
+                    )
                     self.refresh(owner, inputs)
                     ref_topk = self.call(*args)
                     ref_logits = op.last_logits
+                native_lens, native_indices = paged_mqa_schedule_inputs(
+                    inputs, owner.fmha_params
+                )
                 self.refresh(owner, inputs)
                 actual = self.call(*args)
                 valid = (
@@ -119,10 +135,36 @@ class PagedMqaTest(TestCase):
                     tuple(paged_mqa_context_lens(inputs, owner.fmha_params).shape),
                     (batch, next_n),
                 )
+                if mqa_uses_mxfp8():
+                    total_q = batch * next_n
+                    self.assertEqual(tuple(flat_lens.shape), (total_q, 1))
+                    self.assertEqual(tuple(native_lens.shape), (total_q, 1))
+                    self.assertEqual(flat_indices.data_ptr() % 8, 0)
+                    self.assertEqual(native_indices.data_ptr() % 8, 0)
+                    self.assertTrue(
+                        torch.equal(
+                            flat_indices,
+                            torch.arange(total_q, dtype=torch.int32, device="cuda"),
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            native_indices,
+                            torch.arange(
+                                batch, dtype=torch.int32, device="cuda"
+                            ).repeat_interleave(next_n),
+                        )
+                    )
+                    if next_n > 1:
+                        self.assertFalse(torch.equal(flat_indices, native_indices))
+                else:
+                    self.assertIsNone(flat_indices)
+                    self.assertIsNone(native_indices)
 
     def test_graph_replay_refreshes_lengths_and_cache_groups(self):
         args = self.fixture(3, 4)
         op, owner, inputs = args[:3]
+        _, initial_indices = paged_mqa_schedule_inputs(inputs, owner.fmha_params)
         self.refresh(owner, inputs)
         schedule_ptr = owner.fmha_params.schedule_metadata.data_ptr()
         stream = torch.cuda.Stream()
@@ -140,6 +182,9 @@ class PagedMqaTest(TestCase):
                 inputs.kv_cache_kernel_block_id_device.roll(1, 1)
             )
             owner.fmha_params.expanded_seq_lens.add_(1)
+            _, replay_indices = paged_mqa_schedule_inputs(inputs, owner.fmha_params)
+            if mqa_uses_mxfp8():
+                self.assertEqual(replay_indices.data_ptr(), initial_indices.data_ptr())
             self.refresh(owner, inputs, True)
             self.assertEqual(
                 owner.fmha_params.schedule_metadata.data_ptr(), schedule_ptr
@@ -170,8 +215,32 @@ class PagedMqaTest(TestCase):
         self.assertEqual(
             tuple(paged_mqa_context_lens(inputs, owner.fmha_params).shape), (3, 1)
         )
+        lens1, idx1 = paged_mqa_schedule_inputs(inputs, owner.fmha_params)
+        lens2, idx2 = paged_mqa_schedule_inputs(inputs, owner.fmha_params)
+        self.assertEqual(tuple(lens1.shape), (3, 1))
+        self.assertEqual(tuple(lens2.shape), (3, 1))
+        if mqa_uses_mxfp8():
+            self.assertEqual(idx1.data_ptr(), idx2.data_ptr())
+            self.assertEqual(idx1.data_ptr() % 8, 0)
+            self.assertTrue(
+                torch.equal(idx1, torch.arange(3, dtype=torch.int32, device="cuda"))
+            )
         self.refresh(owner, inputs)
         self.call(*args)
+        # Adaptive verification flattens queries so zero-filled graph tails never merge.
+        adaptive_args = self.fixture(3, 4)
+        _, adaptive_owner, adaptive_inputs = adaptive_args[:3]
+        with patch.dict(os.environ, {"RTP_LLM_ADAPTIVE_VERIFICATION": "1"}):
+            adapt_lens, adapt_idx = paged_mqa_schedule_inputs(
+                adaptive_inputs, adaptive_owner.fmha_params
+            )
+        self.assertEqual(tuple(adapt_lens.shape), (12, 1))
+        if mqa_uses_mxfp8():
+            self.assertTrue(
+                torch.equal(
+                    adapt_idx, torch.arange(12, dtype=torch.int32, device="cuda")
+                )
+            )
         inputs.is_target_verify = True
         owner.fmha_params.expanded_seq_lens = torch.empty(
             0, dtype=torch.int32, device="cuda"
@@ -184,6 +253,8 @@ class PagedMqaTest(TestCase):
         owner.fmha_params.expanded_seq_lens = owner.fmha_params.expanded_seq_lens[:-1]
         with self.assertRaisesRegex(ValueError, "equal rows"):
             paged_mqa_context_lens(inputs, owner.fmha_params)
+        with self.assertRaisesRegex(ValueError, "equal rows"):
+            paged_mqa_schedule_inputs(inputs, owner.fmha_params)
 
     def test_schedule_replay_requires_initialized_storage(self):
         _, owner, inputs, *_ = self.fixture(3, 4)

@@ -24,6 +24,7 @@ from .input_packer import get_mega_moe_input_packer
 from .jit_warmup import generate_mega_moe_jit_token_counts, mega_moe_jit_warmup_enabled
 from .mega_buf import (
     get_or_create_mega_buf,
+    get_or_create_mega_buf_nvfp4,
     get_or_create_mega_output,
     mega_moe_available,
     mega_moe_enabled,
@@ -37,16 +38,20 @@ from .mega_moe import GLM5MegaMoE
 from .mega_moe_fp8 import GLM5MegaMoEFP8
 from .mega_moe_fp8_se import GLM5MegaMoEFP8SE
 from .mega_moe_fused import GLM5MegaMoEFused
+from .mega_moe_nvfp4 import GLM5MegaMoENVFP4, GLM5MegaMoENVFP4SE
 from .mega_moe_se import GLM5MegaMoESE
 
 __all__ = [
     "GLM5MegaMoE",
     "GLM5MegaMoESE",
+    "GLM5MegaMoENVFP4",
+    "GLM5MegaMoENVFP4SE",
     "GLM5MegaMoEFP8",
     "GLM5MegaMoEFP8SE",
     "GLM5MegaMoEFused",
     "get_or_create_mega_buf",
     "get_or_create_mega_buf_fp8",
+    "get_or_create_mega_buf_nvfp4",
     "get_or_create_mega_output",
     "mega_moe_available",
     "mega_moe_enabled",

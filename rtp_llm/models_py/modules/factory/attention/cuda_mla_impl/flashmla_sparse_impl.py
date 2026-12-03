@@ -1,12 +1,17 @@
 """
 Sparse MLA implementation for prefill and decode.
 
-Two operators:
-- SparseMlaOp:    BF16 KV cache → flash_mla_sparse_fwd
-- SparseMlaFp8Op: FP8 paged KV cache. Two paths controlled by USE_GATHER_PATH env:
+Three operators:
+- SparseMlaOp:      BF16 KV cache → flash_mla_sparse_fwd
+- SparseMlaFp8Op:   FP8 paged KV cache. Two paths controlled by USE_GATHER_PATH env:
     * USE_GATHER_PATH=1 (prefill): gather + upconvert FP8 → BF16 workspace,
       then flash_mla_sparse_fwd. ~1.7x faster than with_kvcache for large s_q.
     * Otherwise: flash_mla_with_kvcache directly on FP8 paged cache.
+- SparseMlaNvfp4Op: NVFP4 paged KV cache:
+    * Eager prefill (non-multi-token-decode): decode unique rows to BF16
+      (with QAD FP8-group128 Q/DQ on kv_c) → flash_mla_sparse_fwd.
+    * Decode / multi-token decode / CUDA graph: stage selected rows
+      to 656B FP8 → flash_mla_with_kvcache.
 """
 
 import logging
@@ -16,21 +21,11 @@ from typing import Dict, List, Optional
 
 import torch
 
-# flash_mla requires CUDA >= 12.9. On unsupported envs the symbols stay
-# undefined and any caller using sparse MLA will fail fast at use time.
-try:
-    cuda_ver = torch.version.cuda or ""
-    _major, _minor = (int(x) for x in (cuda_ver.split(".") + ["0", "0"])[:2])
-    if (_major, _minor) >= (12, 9):
-        from flash_mla import (
-            flash_mla_sparse_fwd,
-            flash_mla_with_kvcache,
-            get_mla_metadata,
-        )
-except (ImportError, AttributeError, ValueError) as _e:
-    logging.warning(f"flash_mla not available: {_e}. Requires CUDA >= 12.9")
-
-from rtp_llm.models_py.modules.base.cuda.paged_mqa import paged_mqa_context_lens
+from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import (
+    get_paged_mqa_logits_metadata,
+    has_deep_gemm,
+)
+from rtp_llm.models_py.modules.base.cuda.paged_mqa import paged_mqa_schedule_inputs
 from rtp_llm.models_py.modules.factory.attention import common
 from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.mla_kv_cache_write_op import (
     MlaKVCacheWriteOp,
@@ -67,13 +62,30 @@ from rtp_llm.utils.model_weight import W
 
 from .rope_emb_new import NewMlaRotaryEmbeddingOp
 
+# flash_mla requires CUDA >= 12.9. On unsupported envs the symbols stay None
+# and any caller using sparse MLA will fail fast at use time.
+flash_mla_sparse_fwd = None
+flash_mla_with_kvcache = None
+get_mla_metadata = None
+try:
+    cuda_ver = torch.version.cuda or ""
+    _major, _minor = (int(x) for x in (cuda_ver.split(".") + ["0", "0"])[:2])
+    if (_major, _minor) >= (12, 9):
+        from flash_mla import (
+            flash_mla_sparse_fwd,
+            flash_mla_with_kvcache,
+            get_mla_metadata,
+        )
+except (ImportError, AttributeError, ValueError) as _e:
+    logging.warning(f"flash_mla not available: {_e}. Requires CUDA >= 12.9")
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
 
 def _topk_2d(topk_indices: torch.Tensor) -> torch.Tensor:
-    """[T, topk] or [T, h_kv, topk] → [T, topk]. MLA always has h_kv=1."""
+    """[T, topk] or [T, h_kv, topk] -> [T, topk]. MLA always has h_kv=1."""
     return topk_indices if topk_indices.dim() == 2 else topk_indices[:, 0, :]
 
 
@@ -117,6 +129,21 @@ def _bf16_sparse_padded_heads(
     """Return the head envelope required by BF16 sparse FlashMLA prefill."""
     padding_multiple = 128 if _is_sm100_or_newer(device) else 64
     return (num_heads + padding_multiple - 1) // padding_multiple * padding_multiple
+
+
+@dataclass
+class _GatherWorkspace:
+    """Metadata for the gather + sparse_fwd prefill path.
+
+    plan() only records the layout. The large BF16 fused-KV tensor is allocated
+    in forward(), after the indexer logits have gone out of scope, so the CUDA
+    caching allocator can reuse that block instead of keeping both active.
+    """
+
+    workspace_starts: torch.Tensor  # [batch_size], int32, indptr[:-1]
+    seq_lens: torch.Tensor  # [batch_size], int32, indptr diff
+    total_kv_len: int
+    batch_size: int
 
 
 # ---------------------------------------------------------------------------
@@ -293,23 +320,8 @@ class SparseMlaFp8DecodeParams(object):
         self.num_splits = num_splits
 
 
-@dataclass
-class _GatherWorkspace:
-    """Metadata for the gather + sparse_fwd prefill path.
-
-    plan() only records the layout. The large BF16 fused-KV tensor is allocated
-    in forward(), after the indexer logits have gone out of scope, so the CUDA
-    caching allocator can reuse that block instead of keeping both active.
-    """
-
-    workspace_starts: torch.Tensor  # [batch_size], int32, indptr[:-1]
-    seq_lens: torch.Tensor  # [batch_size], int32, indptr diff
-    total_kv_len: int
-    batch_size: int
-
-
-class SparseMlaFp8Op(SparseMlaOp):
-    """FP8 sparse MLA. See module docstring for path selection."""
+class _SparseMlaPagedOp(SparseMlaOp):
+    """Shared paged-KV base for FP8 and NVFP4 sparse MLA operators."""
 
     expects_paged_kv = True
 
@@ -322,13 +334,66 @@ class SparseMlaFp8Op(SparseMlaOp):
             if bf16_prefill_num_heads is None
             else int(bf16_prefill_num_heads)
         )
+        # Gather workspace (None when path is disabled / no work to do)
+        self._gather: Optional[_GatherWorkspace] = None
+
+    def _use_gather_workspace(
+        self, attn_inputs: Optional[PyAttentionInputs]
+    ) -> bool:
+        return (
+            attn_inputs is not None
+            and getattr(attn_inputs, "is_prefill", False)
+            and not _is_multi_token_decode(attn_inputs)
+            and not self.use_cuda_graph
+        )
+
+    def _plan_gather_workspace(
+        self, attn_inputs: Optional[PyAttentionInputs]
+    ) -> None:
+        self._gather = (
+            self._build_gather_workspace()
+            if self._use_gather_workspace(attn_inputs)
+            else None
+        )
+
+    def _build_gather_workspace(self) -> Optional[_GatherWorkspace]:
+        """Slice the prefill indptr and record the gather layout.
+
+        prefill_ragged_kv_len_indptr_d = [0, kv_len_0, kv_len_0+kv_len_1, ...].
+        The buffer can be longer than the actual batch, hence the [:batch+1] slice.
+        Returns None if total_kv_len == 0 (no prefill tokens).
+        """
+        assert self.mla_params is not None and self.block_table is not None
+        batch_size = int(self.block_table.shape[0])
+        indptr = self.mla_params.prefill_ragged_kv_len_indptr_d[: batch_size + 1]
+        total_kv_len = int(indptr[batch_size].item())
+        if total_kv_len == 0:
+            return None
+        return _GatherWorkspace(
+            workspace_starts=indptr[:batch_size],
+            seq_lens=indptr[1:] - indptr[:batch_size],
+            total_kv_len=total_kv_len,
+            batch_size=batch_size,
+        )
+
+
+class SparseMlaFp8Op(_SparseMlaPagedOp):
+    """FP8 sparse MLA. See module docstring for path selection."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
         # In CUDA graph mode the captured kernels keep the scheduler storage
         # address. Replacing this object during replay leaves the graph with a
         # dangling/stale pointer, so plan() must refresh it in place.
         self._sched_meta = None
         self._sched_meta_key = None
-        # Gather workspace (None when path is disabled / no work to do)
-        self._gather: Optional[_GatherWorkspace] = None
+
+    def _use_gather_workspace(
+        self, attn_inputs: Optional[PyAttentionInputs]
+    ) -> bool:
+        return os.environ.get("USE_GATHER_PATH", "0") == "1" and super()._use_gather_workspace(
+            attn_inputs
+        )
 
     def _reset_sched_meta(self, num_q_tokens_per_head_k: int) -> None:
         key = (
@@ -380,34 +445,7 @@ class SparseMlaFp8Op(SparseMlaOp):
         self._reset_sched_meta(int(mla_params.batch_indice_h.shape[0]) * self.num_heads)
 
         # Gather path: only for prefill, gated by env var.
-        gather_enabled = (
-            os.environ.get("USE_GATHER_PATH", "0") == "1"
-            and attn_inputs is not None
-            and getattr(attn_inputs, "is_prefill", False)
-            and not _is_multi_token_decode(attn_inputs)
-            and not self.use_cuda_graph
-        )
-        self._gather = self._build_gather_workspace() if gather_enabled else None
-
-    def _build_gather_workspace(self) -> Optional[_GatherWorkspace]:
-        """Slice the prefill indptr and record the gather layout.
-
-        prefill_ragged_kv_len_indptr_d = [0, kv_len_0, kv_len_0+kv_len_1, ...].
-        The buffer can be longer than the actual batch, hence the [:batch+1] slice.
-        Returns None if total_kv_len == 0 (no prefill tokens).
-        """
-        assert self.mla_params is not None and self.block_table is not None
-        batch_size = int(self.block_table.shape[0])
-        indptr = self.mla_params.prefill_ragged_kv_len_indptr_d[: batch_size + 1]
-        total_kv_len = int(indptr[batch_size].item())
-        if total_kv_len == 0:
-            return None
-        return _GatherWorkspace(
-            workspace_starts=indptr[:batch_size],
-            seq_lens=indptr[1:] - indptr[:batch_size],
-            total_kv_len=total_kv_len,
-            batch_size=batch_size,
-        )
+        self._plan_gather_workspace(attn_inputs)
 
     def forward(
         self,
@@ -536,12 +574,122 @@ class SparseMlaFp8Op(SparseMlaOp):
 
 
 # ---------------------------------------------------------------------------
+# NVFP4 sparse MLA operator (BF16 sparse_fwd prefill + FP8 with_kvcache decode)
+# ---------------------------------------------------------------------------
+
+
+class SparseMlaNvfp4Op(_SparseMlaPagedOp):
+    """NVFP4 paged KV cache operator delegating execution to ``Nvfp4MlaExecutor``.
+
+    - Eager prefill (non-multi-token-decode): decodes unique KV rows once into
+      BF16 ``[N, 576]`` (with QAD FP8-group128 Q/DQ on ``kv_c``) and runs
+      ``flash_mla_sparse_fwd``.
+    - Decode, multi-token decode, CUDA graph, or caller-supplied
+      ``physical_indices``: stages selected rows to 656B FP8 and runs
+      ``flash_mla_with_kvcache(is_fp8_kvcache=True)``.
+    """
+
+    def __init__(self, *args, **kwargs):
+        from .nvfp4_sparse_mla_op import Nvfp4MlaExecutor
+
+        deinterleave_rope = bool(kwargs.pop("deinterleave_rope", True))
+        super().__init__(*args, **kwargs)
+        self.deinterleave_rope = deinterleave_rope
+        self._nvfp4_executor = Nvfp4MlaExecutor(
+            kv_lora_rank=self.kv_lora_rank,
+            scale=self.scale,
+            deinterleave_rope=deinterleave_rope,
+        )
+
+    def plan(
+        self,
+        mla_params: rtp_llm_ops.FlashInferMlaAttnParams,
+        block_table: torch.Tensor,
+        attn_inputs: Optional[PyAttentionInputs] = None,
+    ) -> None:
+        super().plan(mla_params, block_table, attn_inputs)
+        if self.use_cuda_graph:
+            self._nvfp4_executor.validate_graph_shape(
+                int(mla_params.batch_indice_h.shape[0]),
+                self.num_heads,
+                self.top_k,
+            )
+        self._plan_gather_workspace(attn_inputs)
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        topk_indices: torch.Tensor,
+        kv_scale: Optional[torch.Tensor] = None,
+        layer_id: int = 0,
+        physical_indices: Optional[torch.Tensor] = None,
+        attn_sink: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if physical_indices is None and self._gather is not None:
+            return self._forward_unique_paged(
+                q,
+                kv,
+                _topk_2d(topk_indices),
+                self.mla_params.batch_indice_d,
+                self._gather,
+                attn_sink,
+            )
+        if physical_indices is None:
+            physical_indices = self._convert_topk_indices_to_global(topk_indices)
+        return self._forward_selected(q, kv, physical_indices, attn_sink)
+
+    def _forward_selected(
+        self,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        physical_indices: torch.Tensor,
+        attn_sink: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        q, attn_sink, actual_heads = self._pad_query_and_sink(q, attn_sink)
+        return self._nvfp4_executor.forward_selected(
+            q,
+            kv,
+            physical_indices,
+            actual_heads=actual_heads,
+            attn_sink=attn_sink,
+        )
+
+    def _forward_unique_paged(
+        self,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        topk_2d: torch.Tensor,
+        req_ids: torch.Tensor,
+        ws: _GatherWorkspace,
+        attn_sink: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        q, attn_sink, actual_heads = self._pad_query_and_sink(
+            q, attn_sink, self.bf16_num_heads
+        )
+        assert self.block_table is not None
+        return self._nvfp4_executor.forward_unique_paged(
+            q,
+            kv,
+            topk_2d,
+            self.block_table,
+            ws.workspace_starts,
+            ws.workspace_starts[req_ids],
+            ws.total_kv_len,
+            actual_heads=actual_heads,
+            attn_sink=attn_sink,
+        )
+
+
+# ---------------------------------------------------------------------------
 # MLA layer wrapper: RoPE + KV write + input/output BMM + the operator above
 # ---------------------------------------------------------------------------
 
 
 class SparseMlaImpl(MlaImplBase):
-    """Wraps a SparseMlaOp / SparseMlaFp8Op with rope, KV write, and absorbed BMMs."""
+    """Wraps a SparseMlaOp / SparseMlaFp8Op / SparseMlaNvfp4Op with rope, KV write, and absorbed BMMs."""
+
+    use_nvfp4_cache: bool = False
 
     def __init__(
         self,
@@ -577,6 +725,7 @@ class SparseMlaImpl(MlaImplBase):
         self.is_prefill = attn_inputs.is_prefill
         self.parallelism_config = parallelism_config
 
+        self.use_nvfp4_cache = attn_configs.kv_cache_dtype == KvCacheDataType.NVFP4
         # Pick the right op class
         if fmha_impl is not None:
             op_cls = fmha_impl
@@ -584,13 +733,19 @@ class SparseMlaImpl(MlaImplBase):
             op_cls = SparseMlaOp
         elif attn_configs.kv_cache_dtype == KvCacheDataType.FP8:
             op_cls = SparseMlaFp8Op
+        elif self.use_nvfp4_cache:
+            op_cls = SparseMlaNvfp4Op
         else:
             raise ValueError(
                 f"Unsupported kv_cache_dtype: {attn_configs.kv_cache_dtype}"
             )
         op_kwargs = {"parallelism_config": parallelism_config}
-        if issubclass(op_cls, SparseMlaFp8Op):
+        if op_cls.expects_paged_kv:
             op_kwargs["use_cuda_graph"] = is_cuda_graph
+        if self.use_nvfp4_cache:
+            op_kwargs["deinterleave_rope"] = (
+                not attn_configs.rope_config.is_neox_style
+            )
         has_hy4_sink = any(W.hy4_attn_sink in layer for layer in weights)
         kernel_num_heads = attn_configs.head_num
         if has_hy4_sink:
@@ -598,7 +753,7 @@ class SparseMlaImpl(MlaImplBase):
             # Avoid the compatibility h128 lanes; the h64 specialization is
             # mathematically equivalent within BF16 rounding error.
             kernel_num_heads = _fp8_sparse_padded_heads(kernel_num_heads)
-            if issubclass(op_cls, SparseMlaFp8Op):
+            if op_cls.expects_paged_kv:
                 op_kwargs["bf16_prefill_num_heads"] = kernel_num_heads
         self.fmha_impl: SparseMlaOp = op_cls(
             kernel_num_heads,
@@ -617,14 +772,13 @@ class SparseMlaImpl(MlaImplBase):
         )
         self.kv_cache_write_op = MlaKVCacheWriteOp(
             kv_cache_dtype=attn_configs.kv_cache_dtype,
+            is_neox_style=self.attn_configs.rope_config.is_neox_style,
         )
 
-        self._fuse_qk_rope_cat_cache_mla = fuse_kernels_enabled()
-        self._kv_cache_type = (
-            "fp8_ds_mla"
-            if attn_configs.kv_cache_dtype == KvCacheDataType.FP8
-            else "auto"
+        self._fuse_qk_rope_cat_cache_mla = (
+            not self.use_nvfp4_cache and fuse_kernels_enabled()
         )
+        self._kv_cache_type = self.kv_cache_write_op.kv_cache_type
         self._cos_sin_cache = cos_sin_cache
         self._is_neox_style = attn_configs.rope_config.is_neox_style
         self._cuda_dag_indexer_metadata = None
@@ -661,11 +815,7 @@ class SparseMlaImpl(MlaImplBase):
             or not bool(getattr(attn_inputs, "is_prefill", False))
         ):
             return
-        try:
-            import deep_gemm
-        except Exception:
-            return
-        if not hasattr(deep_gemm, "get_paged_mqa_logits_metadata"):
+        if not has_deep_gemm():
             return
 
         if _is_multi_token_decode(attn_inputs):
@@ -674,9 +824,13 @@ class SparseMlaImpl(MlaImplBase):
             lengths = self.fmha_params.kvlen_d
         if not isinstance(lengths, torch.Tensor) or lengths.numel() == 0:
             return
-        lengths_2d = paged_mqa_context_lens(attn_inputs, self.fmha_params)
-        new_schedule = deep_gemm.get_paged_mqa_logits_metadata(
-            lengths_2d, self.seq_size_per_block, deep_gemm.get_num_sms()
+        lengths_2d, query_indices = paged_mqa_schedule_inputs(
+            attn_inputs, self.fmha_params
+        )
+        new_schedule = get_paged_mqa_logits_metadata(
+            lengths_2d,
+            self.seq_size_per_block,
+            query_indices=query_indices,
         )
 
         current = getattr(self.fmha_params, "schedule_metadata", None)
@@ -723,7 +877,11 @@ class SparseMlaImpl(MlaImplBase):
             attn_configs.is_sparse
             and attn_configs.use_mla
             and attn_configs.kv_cache_dtype
-            in (KvCacheDataType.BASE, KvCacheDataType.FP8)
+            in (
+                KvCacheDataType.BASE,
+                KvCacheDataType.FP8,
+                KvCacheDataType.NVFP4,
+            )
         )
 
     def prepare(
@@ -746,7 +904,7 @@ class SparseMlaImpl(MlaImplBase):
     def prepare_cuda_graph(self, attn_inputs: PyAttentionInputs) -> None:
         if (
             _is_multi_token_decode(attn_inputs)
-            and isinstance(self.fmha_impl, SparseMlaFp8Op)
+            and self.fmha_impl.expects_paged_kv
             and attn_inputs.kv_cache_kernel_block_id_device is not None
             and self.fmha_params.multi_token_decode_total_tokens > 0
         ):
@@ -784,7 +942,7 @@ class SparseMlaImpl(MlaImplBase):
         elif (
             getattr(attn_inputs, "is_prefill", False)
             and not _is_multi_token_decode(attn_inputs)
-            and isinstance(self.fmha_impl, SparseMlaFp8Op)
+            and self.fmha_impl.expects_paged_kv
             and attn_inputs.kv_cache_kernel_block_id_device is not None
             and self.fmha_params.prefill_tokens_per_batch > 0
         ):

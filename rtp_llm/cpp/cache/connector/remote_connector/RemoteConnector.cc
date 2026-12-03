@@ -299,9 +299,10 @@ remote_connector::ClientWrapper::ConfigMap RemoteConnector::genClientConfig() {
     uint32_t block_size = init_params_->cache_config.seq_size_per_block;
 
     // ModelDeployment
+    const auto& cache_cfg    = init_params_->cache_config;
     const auto& model_name   = init_params_->runtime_config.model_name;
-    const auto& dtype_str    = getDataTypeStr(init_params_->cache_config.dtype);  // TODO(zhoushipei.zsp) is this right?
-    bool        use_mla      = init_params_->cache_config.use_mla;
+    const auto& dtype_str    = getDataTypeStr(cache_cfg.dtype);  // TODO(zhoushipei.zsp) is this right?
+    bool        use_mla      = cache_cfg.use_mla;
     int64_t     tp_size      = init_params_->parallelism_config.tp_size;
     int64_t     dp_size      = init_params_->parallelism_config.dp_size;
     int         fp8_kv_cache = init_params_->kv_cache_config.fp8_kv_cache;
@@ -314,7 +315,7 @@ remote_connector::ClientWrapper::ConfigMap RemoteConnector::genClientConfig() {
     auto [location_spec_info_map, location_spec_groups] = genLocationSpecInfoMapAndGroups(tp_size);
 
     std::string draft_model_info = "";
-    if (init_params_->cache_config.mtp_sub_configs.size() != 0) {
+    if (cache_cfg.mtp_sub_configs.size() != 0) {
         draft_model_info += '{' + init_params_->sp_config.to_string() + '}';
     }
 
@@ -327,6 +328,13 @@ remote_connector::ClientWrapper::ConfigMap RemoteConnector::genClientConfig() {
                         << ";extra_info:" << extra_info
                         << ";location_spec_info:" << autil::legacy::ToJsonString(location_spec_info_map, true)
                         << ";draft_model_info:" << draft_model_info;
+    if (cache_cfg.kv_cache_dtype == KvCacheDataType::NVFP4
+        || (cache_cfg.is_sparse && cache_cfg.indexer_kv_cache_format != IndexerKvCacheFormat::FP8)) {
+        instance_id_hash_ss << ";kv_layout:" << kvCacheDataTypeToString(cache_cfg.kv_cache_dtype);
+        if (cache_cfg.is_sparse) {
+            instance_id_hash_ss << "_indexer_" << indexerKvCacheFormatToString(cache_cfg.indexer_kv_cache_format);
+        }
+    }
     std::string instace_id_hash_str = instance_id_hash_ss.str();
     std::string instance_id_hash    = std::to_string(hashString(instace_id_hash_str));
     std::string instance_id(instance_id_salt);

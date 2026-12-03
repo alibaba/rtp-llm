@@ -45,11 +45,13 @@ struct CacheConfig {
     bool                  disable_decode_first_malloc_device_reuse = false;
 
     // Model configuration
-    rtp_llm::DataType dtype;
-    uint32_t          layer_num;      // the number of main model layers
-    uint32_t          layer_all_num;  // the number of all layers including mtp modules
-    bool              use_mla   = false;
-    bool              is_sparse = false;
+    rtp_llm::DataType    dtype;
+    KvCacheDataType      kv_cache_dtype          = KvCacheDataType::BASE;
+    IndexerKvCacheFormat indexer_kv_cache_format = IndexerKvCacheFormat::FP8;
+    uint32_t             layer_num;      // the number of main model layers
+    uint32_t             layer_all_num;  // the number of all layers including mtp modules
+    bool                 use_mla   = false;
+    bool                 is_sparse = false;
 
     // Block configuration
     uint32_t block_num;
@@ -195,6 +197,8 @@ struct CacheConfig {
         // Model configuration section
         os << indent1 << "# Model Configuration:\n";
         OUTPUT_FIELD_EXPR("dtype", static_cast<int>(dtype));
+        OUTPUT_FIELD_EXPR("kv_cache_dtype", kvCacheDataTypeToString(kv_cache_dtype));
+        OUTPUT_FIELD_EXPR("indexer_kv_cache_format", indexerKvCacheFormatToString(indexer_kv_cache_format));
         OUTPUT_FIELD(layer_num);
         OUTPUT_FIELD(layer_all_num);
         OUTPUT_FIELD_EXPR("use_mla", (use_mla ? "true" : "false"));

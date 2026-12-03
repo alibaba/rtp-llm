@@ -278,10 +278,12 @@ CacheConfig createHybridAttentionPoolConfig(const ModelConfig&       model_confi
     config.layer_all_num      = config.layer_num;
     config.block_num          = 0;
     config.seq_size_per_block = static_cast<uint32_t>(model_config.attn_config.tokens_per_block);
-    config.use_mla            = model_config.attn_config.use_mla;
-    config.dtype              = dtype;
-    config.linear_step        = 1;
-    config.is_sparse          = model_config.attn_config.is_sparse;
+    config.use_mla                 = model_config.attn_config.use_mla;
+    config.dtype                   = dtype;
+    config.kv_cache_dtype          = model_config.attn_config.kv_cache_dtype;
+    config.indexer_kv_cache_format = model_config.attn_config.indexer_kv_cache_format;
+    config.linear_step             = 1;
+    config.is_sparse               = model_config.attn_config.is_sparse;
 
     if (!model_config.attn_config.layer_compress_ratios.empty()) {
         DSV4CacheConfigHelper::applyConfig(

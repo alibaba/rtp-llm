@@ -1,4 +1,24 @@
+import functools
 from typing import Any, Optional, Sequence
+
+from rtp_llm.utils.module_util import has_module
+
+
+@functools.cache
+def mqa_uses_mxfp8() -> bool:
+    """Return True when DeepGEMM MQA consumes SM100 MXFP8 block-32 scales."""
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        return False
+    if not has_module("deep_gemm"):
+        return False
+    import deep_gemm
+
+    return (
+        getattr(deep_gemm, "fp8_fp4_mqa_logits", None) is not None
+        and getattr(deep_gemm, "fp8_mqa_logits", None) is None
+    )
 
 
 def _normalise_pattern_entry(entry: Any) -> str:

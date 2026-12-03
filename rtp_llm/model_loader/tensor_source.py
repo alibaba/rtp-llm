@@ -2,6 +2,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 
+from rtp_llm.utils.ckpt_file_info import coerce_safetensor_dtype
 from rtp_llm.utils.database import BaseDatabase
 
 
@@ -92,7 +93,7 @@ class TensorCollector(TensorSource):
         tensors = []
         t = self._tensors.get(name)
         if t is not None:
-            tensors.append(self._tensors[name].to(data_type))
+            tensors.append(coerce_safetensor_dtype(t, data_type))
         return tensors
 
     def has_tensor(self, name: str) -> bool:

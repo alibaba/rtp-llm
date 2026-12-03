@@ -64,6 +64,8 @@ inline DataType getDataType(const std::string& type_str) {
         data_type = TYPE_FP32;
     } else if (type_str == "int8") {
         data_type = TYPE_INT8;
+    } else if (type_str == "uint8") {
+        data_type = TYPE_UINT8;
     } else if (type_str == "fp8") {
         data_type = TYPE_FP8_E4M3;
     } else {
@@ -82,6 +84,8 @@ inline std::string getDataTypeStr(const DataType& data_type) {
             return "fp32";
         case TYPE_INT8:
             return "int8";
+        case TYPE_UINT8:
+            return "uint8";
         case TYPE_FP8_E4M3:
             return "fp8";
         default:

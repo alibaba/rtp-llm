@@ -713,7 +713,7 @@ class OnlineModelOptFp4HybridFp8AttnWeight(LoadQuantPerBlockFp8Weight):
             return False
         if quant_config.is_quanted():
             return False
-        if getattr(quant_config, "hybrid_attn_quant_method", None) != "FP8_PER_BLOCK":
+        if not quant_config.is_hybrid_fp8_per_block():
             return False
         if isinstance(src_weight_info, MoeAtomicWeight):
             return False

@@ -10,6 +10,7 @@ from typing import Any
 
 import torch
 
+from rtp_llm.ops import IndexerKvCacheFormat, KvCacheDataType
 from rtp_llm.utils.model_weight import W
 
 _ENABLE_ENV = "RTP_LLM_GLM5_CMP"
@@ -166,6 +167,13 @@ class Glm5Cmp:
         if str(getattr(self.config, "model_type", "")) not in _SUPPORTED_MODEL_TYPES:
             return "unsupported model type"
         attn = self.config.attn_config
+        if getattr(attn, "kv_cache_dtype", None) == KvCacheDataType.NVFP4:
+            return "NVFP4 KV requires the sparse MLA cache adapters"
+        if (
+            getattr(attn, "indexer_kv_cache_format", None)
+            == IndexerKvCacheFormat.MXFP8
+        ):
+            return "GLM5 CMP indexer_k_cache does not support MXFP8 scales"
         if not bool(getattr(attn, "use_mla", False)):
             return "attention is not MLA"
         if int(getattr(attn, "kernel_tokens_per_block", 0)) != 64:
@@ -181,6 +189,9 @@ class Glm5Cmp:
         return None
 
     def _static_moe_prepack_disabled_reason(self) -> str | None:
+        fused_moe = getattr(self.mlp, "fused_moe", None)
+        if fused_moe is not None and not getattr(fused_moe, "supports_fp8_prepack", True):
+            return "NVFP4 uses block-16 activation scales, not FP8 CMP prepacking"
         # RTP-kernel writes router outputs directly into MegaMoE's stable input
         # buffers. Keep this optional optimization limited to the deployed ABI.
         config = self.config

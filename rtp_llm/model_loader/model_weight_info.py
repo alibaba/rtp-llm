@@ -1,5 +1,6 @@
 import functools
 import logging
+import os
 import re
 
 # Forward references for type hints
@@ -11,6 +12,7 @@ from rtp_llm.config.quant_config import (
     Fp8PerTensorQuantConfig,
     ModelOptFp4Config,
     QuantizationConfig,
+    quant_layer_context,
 )
 from rtp_llm.model_loader.attn_weight import AttnAtomicWeight, AttnConfig
 from rtp_llm.model_loader.ffn_weight import FfnConfig, FfnWeight
@@ -51,24 +53,18 @@ def _apply_mega_moe_fp4_wrappers(
     """Walk ``weight_info`` and replace MoE w1/w2 weights with mega-MoE FP4
     load-time quantizers when a MegaMoE strategy is selected.
 
-    Three cases are handled:
+    Pre-quantized ModelOpt NVFP4 routed experts are already handled in a single
+    pass by :class:`PerGroupFp4Weight` and left untouched here. For MXFP4, FP8,
+    and BF16 checkpoints:
       - **Offline FP4 ckpt** (``quantization_config.expert_dtype == "fp4"`` or
         ModelOpt ``quantized_layers`` contains MXFP4; fallback: FP4 expert
-        scale keys): replace with
-        :class:`OfflineMegaMoeFp4MoeWeight` (direct load; scale key is
-        ``.scale`` for UE8M0 or ``.weight_scale`` for float32).
-        ``MOE_STRATEGY=mega_moe_se`` or ``mega_moe_fused`` additionally wraps
-        shared experts as FP8 per-block
-        (:class:`OfflineMegaMoeFp8SharedExpertWeight`);
-        ``MOE_STRATEGY=mega_moe`` or ``gc_moe`` leaves shared experts on the
-        normal FFN path. ``gc_moe_se`` loads the same FP8 shared checkpoint
-        weights as ``mega_moe_se``.
+        scale keys): replace with :class:`OfflineMegaMoeFp4MoeWeight` (and
+        :class:`OfflineMegaMoeFp8SharedExpertWeight` when fused shared expert is
+        selected).
       - ``MoeAtomicWeight`` (BF16 ckpt): wrap with
-        :class:`OnlineMegaMoeFp4Weight` (BF16 → FP4).
-      - ``PerBlockFp8Weight`` for moe_w1/moe_w2 (FP8 ckpt under
-        ``Fp8BlockWiseQuantConfig``), including ``Mxfp8Weight`` with its
-        1x32 UE8M0 exponent scale: replace with
-        :class:`OnlineMegaMoeFp4FromFp8Weight` (FP8 → FP4).
+        :class:`OnlineMegaMoeFp4Weight` (BF16 → MXFP4).
+      - ``PerBlockFp8Weight`` / ``Mxfp8Weight`` for moe_w1/moe_w2: replace with
+        :class:`OnlineMegaMoeFp4FromFp8Weight` (FP8 → MXFP4).
     """
     from rtp_llm.model_loader.offline_modelopt_fp4_quant_weight import (
         is_offline_mega_moe_fp4_ckpt,
@@ -84,7 +80,16 @@ def _apply_mega_moe_fp4_wrappers(
     if not is_mega_moe_strategy():
         return weight_info
 
-    is_offline = is_offline_mega_moe_fp4_ckpt(database)
+    if isinstance(quant_config, ModelOptFp4Config) and not quant_config.is_quanted():
+        raise ValueError(
+            "Online MODELOPT_FP4 quantization is not supported with MegaMoE "
+            f"strategy {os.environ.get('MOE_STRATEGY')!r}; use a pre-quantized "
+            "ModelOpt NVFP4 checkpoint or BF16/FP8 with MegaMoE online quantization"
+        )
+
+    is_offline = not isinstance(
+        quant_config, ModelOptFp4Config
+    ) and is_offline_mega_moe_fp4_ckpt(database)
     include_shared_expert = is_mega_moe_fused_strategy()
     scale_dtype = (
         PerBlockFp8Weight._get_scale_dtype(getattr(quant_config, "scale_fmt", None))
@@ -188,12 +193,12 @@ class ModelWeightInfo:
             [] if self.layer_weights else None
         )
         if self.layer_weights:
-            for weight in self.layer_weights:
+            for layer_id, weight in enumerate(self.layer_weights):
                 if isinstance(weight, list):
-                    layer_weight = []
-                    for w in weight:
-                        layer_weight.append(w.create(w, quant_config))
-                    layer_weights.append(layer_weight)
+                    with quant_layer_context(layer_id):
+                        layer_weights.append(
+                            [w.create(w, quant_config) for w in weight]
+                        )
                 else:
                     layer_weights.append(weight.create(weight, quant_config))
 
@@ -301,7 +306,13 @@ class ModelDeployWeightInfo:
         # align_size should be 0 if no quantization and no swizzleA
         if self._quant_algo.isQuant() or self._use_swizzleA:
             if self._quant_algo.isGroupwise():
-                self._align_size = self.tp_size * self._quant_algo.getGroupSize()
+                dense_group_size = (
+                    128
+                    if self._quant_config is not None
+                    and self._quant_config.is_hybrid_fp8_per_block()
+                    else self._quant_algo.getGroupSize()
+                )
+                self._align_size = self.tp_size * dense_group_size
                 self._moe_align_size = self._quant_algo.getGroupSize()
             else:
                 self._align_size = self.tp_size * 64

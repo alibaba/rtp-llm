@@ -257,7 +257,7 @@ class LinearFactory:
             "FP8_PER_CHANNEL_COMPRESSED",
             "FP8_PER_TENSOR_COMPRESSED",
         ]
-        if quant_method not in fp8_methods:
+        if quant_method not in fp8_methods and not quant_config.is_hybrid_fp8_per_block():
             return False
 
         # Check if weight is FP8 format

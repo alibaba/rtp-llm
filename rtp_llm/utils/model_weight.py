@@ -104,8 +104,13 @@ def pad(ts: List[torch.Tensor], align_size: int, dim: int):
     else:
         raise Exception("unknown padding dim: " + str(dim))
 
-    z = torch.zeros(pad_shape, device=ts[0].device).to(ts[0].dtype)
-    return torch.cat((ts[0], z), dim).to(ts[0].device).contiguous()
+    if ts[0].dtype == torch.float8_e8m0fnu:
+        z = torch.zeros(pad_shape, dtype=torch.uint8, device=ts[0].device).view(
+            torch.float8_e8m0fnu
+        )
+    else:
+        z = torch.zeros(pad_shape, device=ts[0].device).to(ts[0].dtype)
+    return (concat_0 if dim == 0 else concat_1)([ts[0], z])
 
 
 def transpose_pad(ts: List[torch.Tensor], align_size: int, dim: int):
@@ -560,7 +565,7 @@ def get_sp_tensor_blocked(
     _kv_rank = tp_rank // (tp // _kv_tp)
     ks = sp_neg1(t[:, q_hidden : q_hidden + kv_hidden], _kv_tp, _kv_rank)
     vs = sp_neg1(t[:, q_hidden + kv_hidden :], _kv_tp, _kv_rank)
-    return torch.concat([qs, ks, vs], dim=1).contiguous()
+    return concat_1([qs, ks, vs])
 
 
 def sp_head_s_gemm_a8_block(t: torch.Tensor, **kwargs: Any) -> torch.Tensor:
@@ -798,8 +803,7 @@ def merge_te_qkv(ts: List[torch.Tensor]):
 
 def merge_block_scale(ts: List[torch.Tensor]):
     check_with_info(len(ts) == 3, "qkv scale should have 3 tensors")
-    out_scale = torch.concat(ts, dim=0).contiguous()
-    return out_scale
+    return concat_0(ts)
 
 
 # from [torch.Size(1), torch.Size(1), torch.Size(1)] to torch.Size(3 * hidden_size)
@@ -925,6 +929,8 @@ def mla_pad_scale(
 ) -> torch.Tensor:
     t = ts[0]
     t = t.reshape(-1, head_num * nope_head_dim // group_size)
+    if rope_head_dim == 0:
+        return t.contiguous()
     z = torch.zeros(
         t.shape[0], head_num * rope_head_dim // group_size, device=t.device
     ).to(t.dtype)
@@ -1051,10 +1057,12 @@ def sp_0_w13(
     ffn_tp_size: int,
     **kwargs: Any,
 ) -> torch.Tensor:
+    if ffn_tp_size <= 1:
+        return t
     w1, w3 = torch.chunk(t, 2, dim=0)
     w1 = sp_0(w1, ffn_tp_size, ffn_tp_rank, **kwargs)
     w3 = sp_0(w3, ffn_tp_size, ffn_tp_rank, **kwargs)
-    return torch.concat([w1, w3], dim=0)
+    return concat_0([w1, w3])
 
 
 def split_slopes_tp(slopes: torch.Tensor, head_num: int, tp: int, tp_rank: int):
@@ -1681,15 +1689,18 @@ class W:
 class CkptWeightInfo:
     name: str
     merge_fun: Callable[[List[torch.Tensor]], torch.Tensor]
+    data_type: Optional[torch.dtype]
 
     # hf checkpoint没有tensor做拆分的ckpt，所以默认函数可以是identity
     def __init__(
         self,
         name: str,
         merge_fun: Callable[[List[torch.Tensor]], torch.Tensor] = identity,
+        data_type: Optional[torch.dtype] = None,
     ) -> None:
         self.name = name
         self.merge_fun = merge_fun
+        self.data_type = data_type
 
     def tensor_name(self, layer_id: Optional[int]):
         if layer_id is not None:

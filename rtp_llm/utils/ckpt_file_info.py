@@ -24,6 +24,20 @@ class FinetuneType(enum.Enum):
     ptuning = "ptuning"
 
 
+def coerce_safetensor_dtype(
+    raw: torch.Tensor, datatype: Optional[torch.dtype]
+) -> torch.Tensor:
+    if datatype is None or raw.dtype == datatype:
+        return raw
+    if datatype == torch.float8_e8m0fnu:
+        if raw.dtype == torch.uint8:
+            return raw.view(datatype)
+        raise ValueError(
+            f"Cannot interpret {raw.dtype} tensor as float8_e8m0fnu scale"
+        )
+    return raw.to(datatype)
+
+
 class CkptFileInfo:
     """The abstract file for any type checkpoint file."""
 
@@ -172,7 +186,7 @@ class CkptFileInfo:
         path: str = self.file_name
         if self.is_safetensor():
             f = self._get_safetensor_handle()
-            return f.get_tensor(name).to(datatype)
+            return coerce_safetensor_dtype(f.get_tensor(name), datatype)
         else:
             meta = self.metadata[name]
 

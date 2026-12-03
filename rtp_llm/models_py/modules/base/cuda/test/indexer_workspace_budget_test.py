@@ -10,12 +10,17 @@ from unittest.mock import patch
 
 import torch
 
+from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import (
+    fp8_mqa_logits,
+    mqa_uses_mxfp8,
+)
+from rtp_llm.models_py.modules.base.cuda import indexer_op as indexer_op_module
 from rtp_llm.models_py.modules.base.cuda.indexer_op import (
     IndexerOp,
     _fp8_mqa_chunk_workspace_bytes,
     _fp8_mqa_logits_chunk_rows,
 )
-from rtp_llm.ops.compute_ops import rtp_llm_ops
+from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs, rtp_llm_ops
 
 
 @contextmanager
@@ -53,40 +58,52 @@ class IndexerWorkspacePolicyTest(TestCase):
                     _fp8_mqa_logits_chunk_rows(999, 1000000, 2048, 32), expected
                 )
 
-    def test_budget_uses_padding_dtype_and_live_writer_workspace(self):
-        for heads in (8, 16, 32, 64):
-            for dtype in (torch.float16, torch.float32):
-                for k in (1, 255, 256, 257, 8193, 1000000):
-                    for canonicalize in (False, True):
-                        with self.subTest(
-                            heads=heads, dtype=dtype, k=k, canonical=canonicalize
-                        ):
-                            env = {
-                                "DSV4_INDEXER_TOPK_CANONICALIZE": str(int(canonicalize))
-                            }
-                            with policy_env(env):
-                                rows = _fp8_mqa_logits_chunk_rows(
-                                    1000000, k, 2048, heads, dtype
+    def test_budget_uses_padding_and_live_writer_workspace(self):
+        for mxfp8 in (False, True):
+            with patch.object(indexer_op_module, "mqa_uses_mxfp8", return_value=mxfp8):
+                for heads in (8, 16, 32, 64):
+                    for k in (1, 255, 256, 257, 8193, 1000000):
+                        for canonicalize in (False, True):
+                            with self.subTest(
+                                mxfp8=mxfp8,
+                                heads=heads,
+                                k=k,
+                                canonical=canonicalize,
+                            ):
+                                env = {
+                                    "DSV4_INDEXER_TOPK_CANONICALIZE": str(
+                                        int(canonicalize)
+                                    )
+                                }
+                                with policy_env(env):
+                                    rows = _fp8_mqa_logits_chunk_rows(
+                                        1000000, k, 2048, heads
+                                    )
+                                peak = _fp8_mqa_chunk_workspace_bytes(
+                                    rows, k, 2048, heads, torch.float32, canonicalize
                                 )
-                            peak = _fp8_mqa_chunk_workspace_bytes(
-                                rows, k, 2048, heads, dtype, canonicalize
-                            )
-                            self.assertLessEqual(peak, 256 * 1024 * 1024)
-                            block_q = 128 // heads
-                            self.assertEqual(rows % block_q, 0)
-                            next_peak = _fp8_mqa_chunk_workspace_bytes(
-                                rows + block_q, k, 2048, heads, dtype, canonicalize
-                            )
-                            self.assertGreater(next_peak, 256 * 1024 * 1024)
+                                self.assertLessEqual(peak, 256 * 1024 * 1024)
+                                block_q = 128 // heads
+                                self.assertEqual(rows % block_q, 0)
+                                next_peak = _fp8_mqa_chunk_workspace_bytes(
+                                    rows + block_q,
+                                    k,
+                                    2048,
+                                    heads,
+                                    torch.float32,
+                                    canonicalize,
+                                )
+                                self.assertGreater(next_peak, 256 * 1024 * 1024)
         # A 1-row view still retains its entire padded DeepGEMM allocation.
-        self.assertEqual(
-            _fp8_mqa_chunk_workspace_bytes(1, 257, 1, 32, torch.float32, False),
-            4 * 3072 + 4,
-        )
-        with policy_env({}):
-            self.assertGreater(
-                _fp8_mqa_logits_chunk_rows(100000, 1000000, 512, 32, torch.float16),
-                _fp8_mqa_logits_chunk_rows(100000, 1000000, 512, 32, torch.float32),
+        with patch.object(indexer_op_module, "mqa_uses_mxfp8", return_value=False):
+            self.assertEqual(
+                _fp8_mqa_chunk_workspace_bytes(1, 257, 1, 32, torch.float32, False),
+                4 * 3072 + 4,
+            )
+        with patch.object(indexer_op_module, "mqa_uses_mxfp8", return_value=True):
+            self.assertEqual(
+                _fp8_mqa_chunk_workspace_bytes(1, 257, 1, 32, torch.float32, False),
+                4 * 1024 + 257 * 4,
             )
 
     def test_non_radix_legacy_keeps_original_algorithm_boundary(self):
@@ -132,7 +149,7 @@ def make_case(
     )
     slots = torch.arange(k, dtype=torch.int64, device="cuda")
     rtp_llm_ops.indexer_k_quant_and_cache(
-        keys, cache.kv_scale_base, slots, 128, "ue8m0"
+        keys, cache.kv_scale_base, slots, 128, op.scale_fmt
     )
     block_table = torch.arange(
         (k + 63) // 64, dtype=torch.int32, device="cuda"
@@ -242,54 +259,154 @@ class IndexerWorkspaceGpuTest(TestCase):
             self.assertTrue(torch.equal(q.view(torch.uint8), original_q))
             self.assertTrue(torch.equal(weights, original_w))
 
+    def test_batched_compact_rows_budget_uses_max_kv_len(self):
+        torch.manual_seed(97)
+        batch, prefix_len, input_len = 4, 2016, 32
+        kv_per_req = prefix_len + input_len  # 2048
+        total_kv = batch * kv_per_req  # 8192
+        total_q = batch * input_len  # 128
+        blocks_per_req = kv_per_req // 64
+        op = IndexerOp(32, 128, 512, 64, blocksize=64)
+        inputs = PyAttentionInputs()
+        inputs.is_prefill = True
+        inputs.prefix_lengths = torch.full((batch,), prefix_len, dtype=torch.int32)
+        inputs.input_lengths = torch.full((batch,), input_len, dtype=torch.int32)
+        inputs.sequence_lengths = torch.empty(0, dtype=torch.int32)
+        block_table = torch.arange(
+            batch * blocks_per_req, dtype=torch.int32
+        ).reshape(batch, blocks_per_req)
+        inputs.kv_cache_kernel_block_id_host = block_table
+        inputs.kv_cache_kernel_block_id_device = block_table.cuda()
+        inputs.context_total_kv_length = total_kv
+        inputs.cu_kv_seqlens = torch.arange(
+            0, total_kv + 1, kv_per_req, dtype=torch.int32, device="cuda"
+        )
+        params = rtp_llm_ops.SparseMlaParams()
+        params.fill_params(inputs, 64)
+        self.assertEqual(params.prefill_total_kv_tokens, total_kv)
+        self.assertEqual(params.prefill_max_kv_len, kv_per_req)
+
+        cache = LayerKVCache()
+        cache.kv_scale_base = torch.empty(
+            (batch * blocks_per_req, 64, 132), dtype=torch.uint8, device="cuda"
+        )
+        keys = torch.randn(total_kv, 128, device="cuda", dtype=torch.bfloat16)
+        slots = torch.arange(total_kv, dtype=torch.int64, device="cuda")
+        op.quant_k_only(keys, cache, slots)
+        q = (torch.randn(total_q, 32, 128, device="cuda") * 0.25).to(
+            torch.float8_e4m3fn
+        )
+        weights = torch.rand(total_q, 32, 1, device="cuda")
+
+        env = {
+            "DSV4_PREFILL_TOPK_FORCE_RADIX": "1",
+            "DSV4_INDEXER_TOPK_CANONICALIZE": "1",
+            "RTP_LLM_INDEXER_WORKSPACE_MB": "1",
+        }
+        seen_chunk_rows = []
+        orig_logits = indexer_op_module.fp8_mqa_logits
+
+        def spy_logits(q_chunk, *args, **kwargs):
+            seen_chunk_rows.append(q_chunk.shape[0])
+            return orig_logits(q_chunk, *args, **kwargs)
+
+        with policy_env(env):
+            expected_chunk = _fp8_mqa_logits_chunk_rows(
+                total_q,
+                kv_per_req if mqa_uses_mxfp8() else total_kv,
+                512,
+                32,
+            )
+            with patch.dict(
+                os.environ, {"DSV4_FP8_INDEXER_SCORE_CHUNK_ROWS": "0"}
+            ):
+                expected = op._get_topk_ragged(q, weights, cache, params, inputs)
+            with patch.object(indexer_op_module, "fp8_mqa_logits", spy_logits):
+                actual = op._get_topk_ragged(q, weights, cache, params, inputs)
+
+        self.assertTrue(torch.equal(actual, expected))
+        self.assertEqual(seen_chunk_rows[0], expected_chunk)
+        if mqa_uses_mxfp8():
+            with policy_env(env):
+                self.assertGreater(
+                    expected_chunk,
+                    _fp8_mqa_logits_chunk_rows(total_q, total_kv, 512, 32),
+                )
+
     def test_real_score_storage_padding_is_budgeted(self):
         import deep_gemm
 
+        mxfp8 = mqa_uses_mxfp8()
         for rows, k in ((1, 257), (5, 8193), (17, 1025)):
             q = torch.zeros((rows, 32, 128), dtype=torch.float8_e4m3fn, device="cuda")
-            kv = (
-                torch.zeros((k, 128), dtype=q.dtype, device="cuda"),
-                torch.ones(k, device="cuda"),
+            k_scale = (
+                torch.full((k, 4), 127, dtype=torch.uint8, device="cuda")
+                .view(torch.int32)
+                .squeeze(-1)
+                if mxfp8
+                else torch.ones(k, device="cuda")
             )
+            kv = (torch.zeros((k, 128), dtype=q.dtype, device="cuda"), k_scale)
             weights = torch.ones((rows, 32), device="cuda")
             starts = torch.zeros(rows, dtype=torch.int32, device="cuda")
             ends = torch.full_like(starts, k)
-            scores = deep_gemm.fp8_mqa_logits(
-                q, kv, weights, starts, ends, clean_logits=False
+            torch.cuda.synchronize()
+            live_before = torch.cuda.memory_stats()["requested_bytes.all.current"]
+            torch.cuda.reset_peak_memory_stats()
+            scores, _, _ = fp8_mqa_logits(q, kv, weights, starts, ends, k)
+            torch.cuda.synchronize()
+            peak = (
+                torch.cuda.memory_stats()["requested_bytes.all.peak"] - live_before
             )
             expected = _fp8_mqa_chunk_workspace_bytes(
                 rows, k, 1, 32, scores.dtype, False
             )
-            self.assertEqual(scores.untyped_storage().nbytes() + rows * 4, expected)
+            if mxfp8:
+                q_sf = torch.full((rows, 32), 0x7F7F7F7F, dtype=torch.int32, device="cuda")
+                raw_bf16 = deep_gemm.fp8_fp4_mqa_logits(
+                    (q, q_sf), kv, weights.to(torch.bfloat16), starts, ends, k
+                )
+                self.assertEqual(
+                    raw_bf16.untyped_storage().nbytes()
+                    + scores.untyped_storage().nbytes(),
+                    expected,
+                )
+                self.assertLessEqual(peak, expected + 4096)
+            elif hasattr(deep_gemm, "fp8_mqa_logits"):
+                self.assertEqual(scores.untyped_storage().nbytes() + rows * 4, expected)
+            else:
+                self.assertLessEqual(
+                    scores.untyped_storage().nbytes() + rows * 4, expected
+                )
 
     def test_random_valid_scores_are_bit_exact_across_chunks(self):
-        import deep_gemm
-
         torch.manual_seed(120)
         rows, k = 129, 8193
         q = torch.randn(rows, 32, 128, device="cuda").to(torch.float8_e4m3fn)
-        kv = (
-            torch.randn(k, 128, device="cuda").to(q.dtype),
-            torch.rand(k, device="cuda"),
+        k_scale = (
+            torch.randint(120, 127, (k, 4), dtype=torch.uint8, device="cuda")
+            .view(torch.int32)
+            .squeeze(-1)
+            if mqa_uses_mxfp8()
+            else torch.rand(k, device="cuda")
         )
+        kv = (torch.randn(k, 128, device="cuda").to(q.dtype), k_scale)
         weights = torch.rand(rows, 32, device="cuda")
         starts = torch.zeros(rows, dtype=torch.int32, device="cuda")
         ends = torch.linspace(1, k, rows, dtype=torch.int32, device="cuda")
         valid = torch.arange(k, device="cuda")[None, :] < ends[:, None]
-        expected = deep_gemm.fp8_mqa_logits(
-            q, kv, weights, starts, ends, clean_logits=False
-        )
+        expected, _, _ = fp8_mqa_logits(q, kv, weights, starts, ends, k)
         for chunk in (4, 28, 64, 128):
             actual = torch.cat(
                 [
-                    deep_gemm.fp8_mqa_logits(
+                    fp8_mqa_logits(
                         q[i : i + chunk],
                         kv,
                         weights[i : i + chunk],
                         starts[i : i + chunk],
                         ends[i : i + chunk],
-                        clean_logits=False,
-                    )
+                        k,
+                    )[0]
                     for i in range(0, rows, chunk)
                 ]
             )

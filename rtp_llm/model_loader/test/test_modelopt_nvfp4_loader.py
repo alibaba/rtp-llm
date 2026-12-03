@@ -1,0 +1,1211 @@
+"""Unit tests for ModelOpt NVFP4 + hybrid Block-128 FP8 config and weight loading."""
+
+import functools
+import json
+import os
+import tempfile
+import unittest
+from contextlib import contextmanager
+from typing import Dict, Optional
+from unittest.mock import patch
+
+import torch
+from safetensors.torch import save_file
+
+from rtp_llm.config.model_config import ModelConfig
+from rtp_llm.config.quant_config import (
+    FP8_BLOCK_ALGOS,
+    Fp8MxBlockWiseQuantConfig,
+    ModelOptFp4Config,
+    QuantizationConfig,
+    quant_layer_context,
+)
+from rtp_llm.device.device_impl import GpuImpl
+from rtp_llm.model_loader.attn_weight import (
+    AttnAtomicWeight,
+    AttnConfig,
+    MlaAttnAtomicWeight,
+    MlaConfig,
+)
+from rtp_llm.model_loader.ffn_weight import (
+    FfnAtomicWeight,
+    FfnConfig,
+    FfnWeight,
+    MoeAtomicWeight,
+    MoeConfig,
+    MoeWeight,
+)
+from rtp_llm.model_loader.load_config import LoadConfig
+from rtp_llm.model_loader.model_weight_info import (
+    ModelDeployWeightInfo,
+    ModelWeightInfo,
+    _apply_mega_moe_fp4_wrappers,
+)
+from rtp_llm.model_loader.per_block_fp8_quant_weight import PerBlockFp8Weight
+from rtp_llm.model_loader.per_group_fp4_quant_weight import PerGroupFp4Weight
+from rtp_llm.model_loader.tensor_source import DatabaseTensorSource, TensorCollector
+from rtp_llm.ops import HWKernelConfig, KVCacheConfig, ParallelismConfig
+from rtp_llm.utils.ckpt_file_info import coerce_safetensor_dtype
+from rtp_llm.utils.database import CkptDatabase
+from rtp_llm.utils.model_weight import (
+    CkptWeightInfo,
+    W,
+    concat_0_tranpose,
+    get_sp_tensor_blocked,
+    identity,
+    merge_block_scale,
+    mla_pad_scale,
+    pad,
+    sp_0_w13,
+    stack_,
+    stack_moe_w1,
+    transpose_slice_k,
+    transpose_slice_v,
+)
+
+
+class _TestGpuDevice(GpuImpl):
+    """Real GpuImpl subclass that skips CLI argument parsing in unit tests."""
+
+    def __init__(self, forbid_static_fp4_prepare: bool = False):
+        self._forbid_static_fp4_prepare = forbid_static_fp4_prepare
+
+    def maybe_prepare_static_weights_for_fp4_moe(
+        self,
+        kernel_name: str,
+        scale_name: str,
+        kernel: torch.Tensor,
+        scale: torch.Tensor,
+        **kwargs,
+    ):
+        if self._forbid_static_fp4_prepare:
+            raise AssertionError("MegaMoE NVFP4 must skip static FP4 MoE shuffle")
+        return super().maybe_prepare_static_weights_for_fp4_moe(
+            kernel_name, scale_name, kernel, scale, **kwargs
+        )
+
+
+class _DummyDeployWeightInfo(ModelDeployWeightInfo):
+    def _get_weight_info(self):
+        return ModelWeightInfo(weights=[], layer_weights=[])
+
+
+class _FlatLayerDeployWeightInfo(ModelDeployWeightInfo):
+    def __init__(self, shared_layer_weights, *args, **kwargs):
+        self._shared_layer_weights = shared_layer_weights
+        super().__init__(*args, **kwargs)
+
+    def _get_weight_info(self):
+        return ModelWeightInfo(weights=[], layer_weights=self._shared_layer_weights)
+
+
+@contextmanager
+def _temp_ckpt_database(tensors: Dict[str, torch.Tensor]):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        save_file(tensors, os.path.join(tmpdir, "model.safetensors"))
+        database = CkptDatabase(tmpdir)
+        try:
+            yield database
+        finally:
+            for ckpt_file in database.pretrain_file_list:
+                ckpt_file.close_safetensor_handle()
+
+
+class ModelOptNvfp4LoaderTest(unittest.TestCase):
+    def _make_load_cfg(
+        self,
+        database: CkptDatabase,
+        *,
+        tp_size: int = 4,
+        tp_rank: int = 1,
+        ep_size: int = 2,
+        ep_rank: int = 1,
+        ffn_tp_size: int = 1,
+        ffn_tp_rank: int = 0,
+        phy2log: Optional[list[list[int]]] = None,
+        forbid_static_fp4_prepare: bool = False,
+    ) -> LoadConfig:
+        return LoadConfig(
+            database=database,
+            num_layers=1,
+            hidden_size=512,
+            head_num=4,
+            head_num_kv=4,
+            size_per_head=128,
+            moe_pure_tp_mode=False,
+            align_size=tp_size * 128,
+            moe_align_size=16,
+            moe_layer_index=[0],
+            moe_n_group=1,
+            expert_num=4,
+            enable_eplb=phy2log is not None,
+            phy_exp_num=4,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            ep_size=ep_size,
+            ep_rank=ep_rank,
+            dp_size=1,
+            dp_rank=0,
+            lm_head_tp_size=tp_size,
+            lm_head_tp_rank=tp_rank,
+            ffn_tp_size=ffn_tp_size,
+            ffn_tp_rank=ffn_tp_rank,
+            num_nodes=1,
+            bit=4,
+            compute_dtype=torch.bfloat16,
+            phy2log=phy2log,
+            exported_device=_TestGpuDevice(
+                forbid_static_fp4_prepare=forbid_static_fp4_prepare
+            ),
+        )
+
+    def test_hf_quant_config_mixed_precision_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as ckpt_dir:
+            with open(os.path.join(ckpt_dir, "config.json"), "w") as f:
+                json.dump({"architectures": ["GlmMoeDsaForCausalLM"]}, f)
+            with open(os.path.join(ckpt_dir, "hf_quant_config.json"), "w") as f:
+                json.dump(
+                    {
+                        "producer": {"name": "modelopt"},
+                        "scale_fmt": "UE8M0",
+                        "quantization": {
+                            "quant_algo": "MIXED_PRECISION",
+                            "scale_fmt": None,
+                            "exclude_modules": ["*weights_proj*"],
+                            "quantized_layers": {
+                                "model.layers.3.self_attn.o_proj": {
+                                    "quant_algo": "FP8_PER_BLOCK"
+                                },
+                                "model.layers.3.mlp.shared_experts.down_proj": {
+                                    "quant_algo": "FP8_BLOCK_SCALES"
+                                },
+                                "model.layers.3.mlp.experts": {"quant_algo": "NVFP4"},
+                            },
+                        },
+                    },
+                    f,
+                )
+            qcfg = QuantizationConfig.load_from_ckpt(ckpt_dir)
+
+        self.assertIsInstance(qcfg, ModelOptFp4Config)
+        self.assertTrue(qcfg.is_quanted())
+        self.assertEqual(qcfg.hybrid_attn_quant_method, "FP8_PER_BLOCK")
+        self.assertEqual(qcfg.scale_fmt, "ue8m0")
+        self.assertEqual(qcfg.checkpoint_scale_suffix, ".weight_scale")
+
+        cfg4 = AttnConfig(head_num=4, size_per_head=32)
+        attn_w = AttnAtomicWeight(
+            W.attn_o_w,
+            [CkptWeightInfo("model.layers.{i}.self_attn.o_proj.weight", identity)],
+            identity,
+            config=cfg4,
+        )
+        excluded_w = AttnAtomicWeight(
+            W.attn_o_w,
+            [
+                CkptWeightInfo(
+                    "model.layers.{i}.self_attn.indexer.weights_proj.weight", identity
+                )
+            ],
+            identity,
+            config=cfg4,
+        )
+        moe_w = MoeAtomicWeight(
+            W.moe_w2,
+            [
+                CkptWeightInfo(
+                    "model.layers.{i}.mlp.experts.{expert_id}.down_proj.weight",
+                    identity,
+                )
+            ],
+            stack_,
+            config=MoeConfig(expert_num=2),
+        )
+
+        with quant_layer_context(3):
+            self.assertTrue(qcfg.is_module_quantized(attn_w, FP8_BLOCK_ALGOS))
+            self.assertFalse(qcfg.is_module_quantized(attn_w, {"NVFP4"}))
+            self.assertFalse(qcfg.is_module_quantized(excluded_w, FP8_BLOCK_ALGOS))
+            self.assertTrue(qcfg.is_module_quantized(moe_w, {"NVFP4"}))
+            self.assertFalse(qcfg.is_module_quantized(moe_w, FP8_BLOCK_ALGOS))
+        with quant_layer_context(0):
+            self.assertFalse(qcfg.is_module_quantized(attn_w, FP8_BLOCK_ALGOS))
+
+    def test_mixed_precision_rejects_per_tensor_fp8_and_conflicting_scale_fmt(
+        self,
+    ) -> None:
+        # Per-tensor "FP8" must not be misclassified as 128x128 block-wise FP8.
+        self.assertNotIn("FP8", FP8_BLOCK_ALGOS)
+        with tempfile.TemporaryDirectory() as ckpt_dir:
+            with open(os.path.join(ckpt_dir, "config.json"), "w") as f:
+                json.dump(
+                    {
+                        "quantization_config": {
+                            "quant_method": "modelopt",
+                            "quantization": {
+                                "quant_algo": "MIXED_PRECISION",
+                                "quantized_layers": {
+                                    "model.layers.0.self_attn.o_proj": {
+                                        "quant_algo": "FP8"
+                                    },
+                                    "model.layers.0.mlp.experts": {
+                                        "quant_algo": "NVFP4"
+                                    },
+                                },
+                            },
+                        }
+                    },
+                    f,
+                )
+            with self.assertRaisesRegex(ValueError, "FP8"):
+                QuantizationConfig.load_from_ckpt(ckpt_dir)
+
+        # Conflicting per-layer scale_fmt values must fail fast.
+        with tempfile.TemporaryDirectory() as ckpt_dir:
+            with open(os.path.join(ckpt_dir, "config.json"), "w") as f:
+                json.dump(
+                    {
+                        "quantization_config": {
+                            "quant_method": "modelopt",
+                            "quantization": {
+                                "quant_algo": "MIXED_PRECISION",
+                                "quantized_layers": {
+                                    "model.layers.0.self_attn.o_proj": {
+                                        "quant_algo": "FP8_PER_BLOCK",
+                                        "scale_fmt": "UE8M0",
+                                    },
+                                    "model.layers.1.self_attn.o_proj": {
+                                        "quant_algo": "FP8_PER_BLOCK",
+                                        "scale_fmt": "float32",
+                                    },
+                                    "model.layers.0.mlp.experts": {
+                                        "quant_algo": "NVFP4"
+                                    },
+                                },
+                            },
+                        }
+                    },
+                    f,
+                )
+            with self.assertRaisesRegex(ValueError, "disagree on scale_fmt"):
+                QuantizationConfig.load_from_ckpt(ckpt_dir)
+
+        # Routed experts cannot be assigned FP8_PER_BLOCK in MIXED_PRECISION+NVFP4.
+        with tempfile.TemporaryDirectory() as ckpt_dir:
+            with open(os.path.join(ckpt_dir, "config.json"), "w") as f:
+                json.dump(
+                    {
+                        "quantization_config": {
+                            "quant_method": "modelopt",
+                            "quantization": {
+                                "quant_algo": "MIXED_PRECISION",
+                                "quantized_layers": {
+                                    "model.layers.0.mlp.experts": {
+                                        "quant_algo": "FP8_PER_BLOCK"
+                                    },
+                                    "model.layers.1.mlp.experts": {
+                                        "quant_algo": "NVFP4"
+                                    },
+                                },
+                            },
+                        }
+                    },
+                    f,
+                )
+            with self.assertRaisesRegex(ValueError, "FP8 block-wise on routed expert"):
+                QuantizationConfig.load_from_ckpt(ckpt_dir)
+
+        # MXFP8 branch must preserve top-level quant_config ignore/exclude_modules.
+        with tempfile.TemporaryDirectory() as ckpt_dir:
+            with open(os.path.join(ckpt_dir, "config.json"), "w") as f:
+                json.dump(
+                    {
+                        "quantization_config": {
+                            "quant_method": "modelopt",
+                            "ignore": ["lm_head", "*weights_proj*"],
+                            "quantization": {"quant_algo": "MXFP8"},
+                        }
+                    },
+                    f,
+                )
+            qcfg_mx = QuantizationConfig.load_from_ckpt(ckpt_dir)
+        self.assertIsInstance(qcfg_mx, Fp8MxBlockWiseQuantConfig)
+        self.assertEqual(qcfg_mx.exclude_modules, {"lm_head", "*weights_proj*"})
+
+    def test_config_json_pure_nvfp4_and_legacy_group0_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as ckpt_dir:
+            with open(os.path.join(ckpt_dir, "config.json"), "w") as f:
+                json.dump(
+                    {
+                        "quantization_config": {
+                            "quant_method": "modelopt",
+                            "ignore": ["lm_head"],
+                            "config_groups": {
+                                "group_0": {
+                                    "targets": ["Linear"],
+                                    "weights": {
+                                        "type": "float",
+                                        "num_bits": 4,
+                                        "group_size": 16,
+                                    },
+                                    "input_activations": {
+                                        "type": "float",
+                                        "num_bits": 4,
+                                    },
+                                },
+                            },
+                        }
+                    },
+                    f,
+                )
+            qcfg_grp = QuantizationConfig.load_from_ckpt(ckpt_dir)
+
+        self.assertIsInstance(qcfg_grp, ModelOptFp4Config)
+        self.assertIsNone(qcfg_grp.hybrid_attn_quant_method)
+        self.assertEqual(qcfg_grp.exclude_modules, {"lm_head"})
+
+        with tempfile.TemporaryDirectory() as ckpt_dir_bad:
+            with open(os.path.join(ckpt_dir_bad, "config.json"), "w") as f:
+                json.dump(
+                    {
+                        "quantization_config": {
+                            "quant_method": "modelopt",
+                            "config_groups": {
+                                "group_0": {
+                                    "weights": {
+                                        "type": "float",
+                                        "num_bits": 8,
+                                        "group_size": 128,
+                                    },
+                                },
+                                "group_1": {
+                                    "weights": {
+                                        "type": "float",
+                                        "num_bits": 4,
+                                        "group_size": 16,
+                                    },
+                                    "input_activations": {
+                                        "type": "float",
+                                        "num_bits": 4,
+                                    },
+                                },
+                            },
+                        }
+                    },
+                    f,
+                )
+            with self.assertRaisesRegex(ValueError, "Unsupported ModelOpt"):
+                QuantizationConfig.load_from_ckpt(ckpt_dir_bad)
+
+        with tempfile.TemporaryDirectory() as ckpt_dir2:
+            with open(os.path.join(ckpt_dir2, "config.json"), "w") as f:
+                json.dump(
+                    {
+                        "quantization_config": {
+                            "quant_method": "modelopt",
+                            "quant_algo": "NVFP4",
+                            "group_size": 16,
+                        }
+                    },
+                    f,
+                )
+            qcfg_pure = QuantizationConfig.load_from_ckpt(ckpt_dir2)
+
+        self.assertIsInstance(qcfg_pure, ModelOptFp4Config)
+        self.assertIsNone(qcfg_pure.hybrid_attn_quant_method)
+        self.assertFalse(qcfg_pure.is_hybrid_fp8_per_block())
+
+    def test_safetensor_ue8m0_loading_via_database_and_collector(self) -> None:
+        raw_ue8m0 = torch.tensor([[125, 127, 130]], dtype=torch.uint8)
+        with _temp_ckpt_database({"scale": raw_ue8m0}) as database:
+            source = DatabaseTensorSource(database)
+            loaded = source.load_tensor("scale", torch.float8_e8m0fnu)[0]
+            self.assertEqual(loaded.dtype, torch.float8_e8m0fnu)
+            torch.testing.assert_close(
+                loaded.float(), torch.tensor([[0.25, 1.0, 8.0]]), rtol=0, atol=0
+            )
+
+            collector = TensorCollector({"scale"}, database=database)
+            collector.store_tensor("scale", raw_ue8m0)
+            collected = collector.load_tensor("scale", torch.float8_e8m0fnu)[0]
+            self.assertEqual(collected.dtype, torch.float8_e8m0fnu)
+            torch.testing.assert_close(
+                collected.float(), torch.tensor([[0.25, 1.0, 8.0]]), rtol=0, atol=0
+            )
+
+        with self.assertRaisesRegex(ValueError, "float8_e8m0fnu"):
+            coerce_safetensor_dtype(
+                torch.ones((2, 2), dtype=torch.float32), torch.float8_e8m0fnu
+            )
+
+    def test_align_size_uses_tp_size_across_quant_configs(self) -> None:
+        p_cfg = ParallelismConfig()
+        p_cfg.tp_size = 4
+        p_cfg.ffn_tp_size = 1
+
+        # Hybrid ModelOptFp4Config uses dense block size 128 * tp_size (512).
+        m_hybrid = ModelConfig()
+        m_hybrid.quant_config = ModelOptFp4Config(
+            bits=4, group_size=16, is_quanted=True, hybrid_attn_quant_method="FP8_PER_BLOCK"
+        )
+        m_hybrid.quant_algo.setQuantAlgo("modelopt_fp4", 4, 16)
+        deploy_hybrid = _DummyDeployWeightInfo(
+            m_hybrid, p_cfg, HWKernelConfig(), KVCacheConfig()
+        )
+        self.assertEqual(deploy_hybrid._align_size, 4 * 128)
+        self.assertEqual(deploy_hybrid._moe_align_size, 16)
+
+        # Pure group-16 FP4 keeps tp_size * 16 (64), unaffected by ffn_tp_size=1.
+        m_pure = ModelConfig()
+        m_pure.quant_config = ModelOptFp4Config(bits=4, group_size=16, is_quanted=True)
+        m_pure.quant_algo.setQuantAlgo("modelopt_fp4", 4, 16)
+        deploy_pure = _DummyDeployWeightInfo(
+            m_pure, p_cfg, HWKernelConfig(), KVCacheConfig()
+        )
+        self.assertEqual(deploy_pure._align_size, 4 * 16)
+
+    def test_flat_layer_weights_quantize_per_layer_without_mutating_shared_descriptors(
+        self,
+    ) -> None:
+        attn_o = AttnAtomicWeight(
+            W.attn_o_w,
+            [CkptWeightInfo("model.layers.{i}.self_attn.o_proj.weight", identity)],
+            identity,
+            config=AttnConfig(head_num=4, size_per_head=128),
+        )
+        moe_cfg = MoeConfig(expert_num=4, align_size=16)
+        routed_moe = MoeWeight(
+            sub_weights=[
+                MoeAtomicWeight(
+                    W.moe_w1,
+                    [
+                        CkptWeightInfo(
+                            "model.layers.{i}.mlp.experts.{expert_id}.up_proj.weight",
+                            identity,
+                        ),
+                        CkptWeightInfo(
+                            "model.layers.{i}.mlp.experts.{expert_id}.gate_proj.weight",
+                            identity,
+                        ),
+                    ],
+                    stack_moe_w1,
+                    config=moe_cfg,
+                ),
+                MoeAtomicWeight(
+                    W.moe_w2,
+                    [
+                        CkptWeightInfo(
+                            "model.layers.{i}.mlp.experts.{expert_id}.down_proj.weight",
+                            identity,
+                        )
+                    ],
+                    stack_,
+                    config=moe_cfg,
+                ),
+            ],
+            config=moe_cfg,
+        )
+        model_cfg = ModelConfig()
+        model_cfg.num_layers = 4
+        model_cfg.quant_config = ModelOptFp4Config(
+            bits=4,
+            group_size=16,
+            is_quanted=True,
+            hybrid_attn_quant_method="FP8_PER_BLOCK",
+            scale_fmt="ue8m0",
+            quantized_layers={
+                "model.layers.2.self_attn.o_proj": {"quant_algo": "FP8_PER_BLOCK"},
+                "model.layers.2.mlp.experts": {"quant_algo": "NVFP4"},
+            },
+        )
+        model_cfg.quant_algo.setQuantAlgo("modelopt_fp4", 4, 16)
+        deploy = _FlatLayerDeployWeightInfo(
+            [attn_o, routed_moe],
+            model_cfg,
+            ParallelismConfig(),
+            HWKernelConfig(),
+            KVCacheConfig(),
+        )
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MOE_STRATEGY", None)
+            weight_info = deploy.get_weight_info()
+
+        self.assertEqual(len(weight_info.layer_weights), 4)
+        for layer_idx in (0, 1, 3):
+            layer_attn, layer_moe = weight_info.layer_weights[layer_idx]
+            self.assertIs(type(layer_attn), AttnAtomicWeight)
+            self.assertIs(type(layer_moe.sub_weights[W.moe_w1]), MoeAtomicWeight)
+            self.assertIs(type(layer_moe.sub_weights[W.moe_w2]), MoeAtomicWeight)
+
+        layer2_attn, layer2_moe = weight_info.layer_weights[2]
+        self.assertIsInstance(layer2_attn, PerBlockFp8Weight)
+        self.assertIsInstance(layer2_moe.sub_weights[W.moe_w1], PerGroupFp4Weight)
+        self.assertIsInstance(layer2_moe.sub_weights[W.moe_w2], PerGroupFp4Weight)
+
+        # Shared source descriptors must never be mutated with .layer_id.
+        self.assertFalse(hasattr(attn_o, "layer_id"))
+        for comp in routed_moe.get_components():
+            self.assertFalse(hasattr(comp, "layer_id"))
+
+    def test_mixed_attention_rejects_hybrid_fp8_per_block(self) -> None:
+        with self.assertRaisesRegex(ValueError, "mixed_attention"):
+            ModelOptFp4Config(
+                bits=4,
+                group_size=16,
+                is_quanted=True,
+                mixed_attention=True,
+                hybrid_attn_quant_method="FP8_PER_BLOCK",
+            )
+
+    def test_partial_fused_weight_quantization_fails_fast(self) -> None:
+        mla_cfg = MlaConfig(
+            head_num=4,
+            nope_head_dim=64,
+            rope_head_dim=64,
+            kv_lora_rank=256,
+            v_head_dim=64,
+            use_mla=True,
+            q_use_lora=True,
+        )
+        fused_qk = MlaAttnAtomicWeight(
+            W.mla_fusedqkrope_w,
+            [
+                CkptWeightInfo("model.layers.{i}.self_attn.q_a_proj.weight", identity),
+                CkptWeightInfo(
+                    "model.layers.{i}.self_attn.kv_a_proj_with_mqa.weight", identity
+                ),
+            ],
+            concat_0_tranpose,
+            config=mla_cfg,
+        )
+        qcfg_partial_mla = ModelOptFp4Config(
+            bits=4,
+            group_size=16,
+            is_quanted=True,
+            hybrid_attn_quant_method="FP8_PER_BLOCK",
+            quantized_layers={
+                "model.layers.0.self_attn.q_a_proj": {"quant_algo": "FP8_PER_BLOCK"}
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "Partially quantized fused weight"):
+            ModelWeightInfo(weights=[], layer_weights=[[fused_qk]]).to_quant_weight_info(
+                qcfg_partial_mla
+            )
+
+        ffn_w13 = FfnAtomicWeight(
+            W.ffn_w13,
+            [
+                CkptWeightInfo(
+                    "model.layers.{i}.mlp.shared_experts.gate_proj.weight", identity
+                ),
+                CkptWeightInfo(
+                    "model.layers.{i}.mlp.shared_experts.up_proj.weight", identity
+                ),
+            ],
+            identity,
+            config=FfnConfig(is_gated_activation=True, align_size=128),
+        )
+        qcfg_partial_ffn = ModelOptFp4Config(
+            bits=4,
+            group_size=16,
+            is_quanted=True,
+            hybrid_attn_quant_method="FP8_PER_BLOCK",
+            exclude_modules=["*gate_proj*"],
+        )
+        with self.assertRaisesRegex(ValueError, "Partially quantized fused weight"):
+            ModelWeightInfo(weights=[], layer_weights=[[ffn_w13]]).to_quant_weight_info(
+                qcfg_partial_ffn
+            )
+
+        moe_w1 = MoeAtomicWeight(
+            W.moe_w1,
+            [
+                CkptWeightInfo(
+                    "model.layers.{i}.mlp.experts.{expert_id}.up_proj.weight", identity
+                ),
+                CkptWeightInfo(
+                    "model.layers.{i}.mlp.experts.{expert_id}.gate_proj.weight",
+                    identity,
+                ),
+            ],
+            stack_moe_w1,
+            config=MoeConfig(expert_num=2, align_size=16),
+        )
+        with self.assertRaisesRegex(ValueError, "Partially quantized fused weight"):
+            ModelWeightInfo(weights=[], layer_weights=[[moe_w1]]).to_quant_weight_info(
+                qcfg_partial_ffn
+            )
+
+    def _build_hybrid_quant_weight_info(self):
+        qcfg = ModelOptFp4Config.from_config(
+            {
+                "bits": 4,
+                "method": ModelOptFp4Config.get_method(),
+                "group_size": 16,
+                "is_quanted": True,
+                "hybrid_attn_quant_method": "FP8_PER_BLOCK",
+                "scale_fmt": "ue8m0",
+                "exclude_modules": ["model.layers.1.self_attn.o_proj*"],
+            }
+        )
+        attn_o = AttnAtomicWeight(
+            W.attn_o_w,
+            [CkptWeightInfo("model.layers.{i}.self_attn.o_proj.weight", identity)],
+            identity,
+            config=AttnConfig(head_num=4, size_per_head=128),
+        )
+        attn_o_excluded = AttnAtomicWeight(
+            W.attn_o_w,
+            [CkptWeightInfo("model.layers.{i}.self_attn.o_proj.weight", identity)],
+            identity,
+            config=AttnConfig(head_num=4, size_per_head=128),
+        )
+        ffn_cfg = FfnConfig(is_gated_activation=True, align_size=4 * 128)
+        shared_ffn = FfnWeight(
+            sub_weights=[
+                FfnAtomicWeight(
+                    W.ffn_w1,
+                    [
+                        CkptWeightInfo(
+                            "model.layers.{i}.mlp.shared_experts.gate_proj.weight",
+                            identity,
+                        )
+                    ],
+                    identity,
+                    config=ffn_cfg,
+                ),
+                FfnAtomicWeight(
+                    W.ffn_w3,
+                    [
+                        CkptWeightInfo(
+                            "model.layers.{i}.mlp.shared_experts.up_proj.weight",
+                            identity,
+                        )
+                    ],
+                    identity,
+                    config=ffn_cfg,
+                ),
+                FfnAtomicWeight(
+                    W.ffn_w2,
+                    [
+                        CkptWeightInfo(
+                            "model.layers.{i}.mlp.shared_experts.down_proj.weight",
+                            identity,
+                        )
+                    ],
+                    identity,
+                    config=ffn_cfg,
+                ),
+            ],
+            config=ffn_cfg,
+        )
+        moe_cfg = MoeConfig(expert_num=4, align_size=16)
+        routed_moe = MoeWeight(
+            sub_weights=[
+                MoeAtomicWeight(
+                    W.moe_w1,
+                    [
+                        CkptWeightInfo(
+                            "model.layers.{i}.mlp.experts.{expert_id}.up_proj.weight",
+                            identity,
+                        ),
+                        CkptWeightInfo(
+                            "model.layers.{i}.mlp.experts.{expert_id}.gate_proj.weight",
+                            identity,
+                        ),
+                    ],
+                    stack_moe_w1,
+                    config=moe_cfg,
+                ),
+                MoeAtomicWeight(
+                    W.moe_w2,
+                    [
+                        CkptWeightInfo(
+                            "model.layers.{i}.mlp.experts.{expert_id}.down_proj.weight",
+                            identity,
+                        )
+                    ],
+                    stack_,
+                    config=moe_cfg,
+                ),
+            ],
+            config=moe_cfg,
+        )
+        raw_info = ModelWeightInfo(
+            weights=[],
+            layer_weights=[[attn_o, shared_ffn, routed_moe], [attn_o_excluded]],
+        )
+        quant_layers = raw_info.to_quant_weight_info(qcfg).layer_weights
+        return (
+            quant_layers[0][0],
+            quant_layers[1][0],
+            quant_layers[0][1],
+            quant_layers[0][2],
+        )
+
+    def test_hybrid_fp8_attn_and_ffn_tp_sharding(self) -> None:
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MOE_STRATEGY", None)
+            q_attn, q_excluded, q_ffn, _ = self._build_hybrid_quant_weight_info()
+
+        self.assertIsInstance(q_attn, PerBlockFp8Weight)
+        self.assertIs(type(q_excluded), AttnAtomicWeight)
+        self.assertIsInstance(q_ffn.sub_weights[W.ffn_w13], PerBlockFp8Weight)
+        self.assertIsInstance(q_ffn.sub_weights[W.ffn_w2], PerBlockFp8Weight)
+
+        tensors = {
+            "model.layers.0.self_attn.o_proj.weight": torch.ones(
+                (512, 512), dtype=torch.float8_e4m3fn
+            ),
+            "model.layers.0.self_attn.o_proj.weight_scale": torch.full(
+                (4, 4), 126, dtype=torch.uint8
+            ),
+            "model.layers.0.mlp.shared_experts.gate_proj.weight": torch.ones(
+                (512, 512), dtype=torch.float8_e4m3fn
+            ),
+            "model.layers.0.mlp.shared_experts.gate_proj.weight_scale": torch.full(
+                (4, 4), 125, dtype=torch.uint8
+            ),
+            "model.layers.0.mlp.shared_experts.up_proj.weight": torch.full(
+                (512, 512), 2.0
+            ).to(torch.float8_e4m3fn),
+            "model.layers.0.mlp.shared_experts.up_proj.weight_scale": torch.full(
+                (4, 4), 128, dtype=torch.uint8
+            ),
+            "model.layers.0.mlp.shared_experts.down_proj.weight": torch.ones(
+                (512, 512), dtype=torch.float8_e4m3fn
+            ),
+            "model.layers.0.mlp.shared_experts.down_proj.weight_scale": torch.full(
+                (4, 4), 127, dtype=torch.uint8
+            ),
+        }
+        with _temp_ckpt_database(tensors) as database:
+            load_cfg = self._make_load_cfg(database)
+            sources = (
+                DatabaseTensorSource(database),
+                TensorCollector(set(tensors.keys()), database=database),
+            )
+            for k, v in tensors.items():
+                sources[1].store_tensor(k, v)
+
+            with (
+                patch(
+                    "rtp_llm.models_py.kernels.cuda.deepgemm_wrapper.is_deep_gemm_e8m0_used",
+                    return_value=True,
+                ),
+                patch(
+                    "rtp_llm.models_py.kernels.cuda.fp8_kernel.fp8_kernel._transform_scale_ue8m0",
+                    side_effect=lambda sf, mn: sf.float(),
+                ),
+                patch(
+                    "rtp_llm.models_py.kernels.cuda.fp8_kernel.fp8_kernel.requant_weight_ue8m0",
+                    side_effect=AssertionError("UE8M0 scales must not requantize"),
+                ),
+            ):
+                for source in sources:
+                    loaded_attn = q_attn.load(source, 0, "cpu", load_cfg)
+                    loaded_ffn = q_ffn.load(source, 0, "cpu", load_cfg)
+
+                    # Attention shards by tp_size=4; shared FFN shards by ffn_tp_size=1.
+                    self.assertEqual(tuple(loaded_attn[W.attn_o_w].shape), (512, 128))
+                    self.assertEqual(tuple(loaded_ffn[W.ffn_w13].shape), (1024, 512))
+                    self.assertEqual(tuple(loaded_ffn[W.ffn_w2].shape), (512, 512))
+                    torch.testing.assert_close(
+                        loaded_ffn[W.ffn_s13][:4],
+                        torch.full((4, 4), 0.25, dtype=torch.float32),
+                        rtol=0,
+                        atol=0,
+                    )
+                    torch.testing.assert_close(
+                        loaded_ffn[W.ffn_s13][4:],
+                        torch.full((4, 4), 2.0, dtype=torch.float32),
+                        rtol=0,
+                        atol=0,
+                    )
+
+    def test_hybrid_fp8_mla_kc_vc_ue8m0_safetensors_decoding(self) -> None:
+        qcfg = ModelOptFp4Config.from_config(
+            {
+                "bits": 4,
+                "method": ModelOptFp4Config.get_method(),
+                "group_size": 16,
+                "is_quanted": True,
+                "hybrid_attn_quant_method": "FP8_PER_BLOCK",
+                "scale_fmt": "ue8m0",
+            }
+        )
+        head_num, nope_dim, v_dim, lora_rank = 4, 64, 64, 256
+        mla_cfg = MlaConfig(
+            head_num=head_num,
+            nope_head_dim=nope_dim,
+            rope_head_dim=64,
+            kv_lora_rank=lora_rank,
+            v_head_dim=v_dim,
+            use_mla=True,
+            q_use_lora=True,
+        )
+        ckpt_key = "model.layers.{i}.self_attn.kv_b_proj.weight"
+        raw_kc = MlaAttnAtomicWeight(
+            W.mla_kc,
+            [CkptWeightInfo(ckpt_key, identity)],
+            functools.partial(
+                transpose_slice_k,
+                head_num=head_num,
+                nope_head_dim=nope_dim,
+                v_head_dim=v_dim,
+                lora_rank=lora_rank,
+            ),
+            config=mla_cfg,
+        )
+        raw_vc = MlaAttnAtomicWeight(
+            W.mla_vc,
+            [CkptWeightInfo(ckpt_key, identity)],
+            functools.partial(
+                transpose_slice_v,
+                head_num=head_num,
+                nope_head_dim=nope_dim,
+                v_head_dim=v_dim,
+                lora_rank=lora_rank,
+            ),
+            config=mla_cfg,
+        )
+        q_kc, q_vc = (
+            ModelWeightInfo(weights=[], layer_weights=[[raw_kc, raw_vc]])
+            .to_quant_weight_info(qcfg)
+            .layer_weights[0]
+        )
+        self.assertIsInstance(q_kc, PerBlockFp8Weight)
+        self.assertIsInstance(q_vc, PerBlockFp8Weight)
+
+        gen = torch.Generator().manual_seed(2026)
+        w_fp8 = torch.randn(
+            (head_num * (nope_dim + v_dim), lora_rank), generator=gen
+        ).to(torch.float8_e4m3fn)
+        # Biased UE8M0 exponents stored as U8 in safetensors (120 -> 2^-7 = 0.0078125).
+        exp_u8 = torch.tensor(
+            [[120, 125], [121, 126], [128, 129], [124, 130]], dtype=torch.uint8
+        )
+        scale_f32 = (
+            torch.exp2(exp_u8.float() - 127.0)
+            .repeat_interleave(128, dim=0)
+            .repeat_interleave(128, dim=1)
+        )
+        dequant_ref = w_fp8.float() * scale_f32
+        expected_kc_full = transpose_slice_k(
+            [dequant_ref], head_num, nope_dim, v_dim, lora_rank
+        ).to(torch.bfloat16)
+        expected_vc_full = transpose_slice_v(
+            [dequant_ref], head_num, nope_dim, v_dim, lora_rank
+        ).to(torch.bfloat16)
+
+        tensors = {
+            "model.layers.0.self_attn.kv_b_proj.weight": w_fp8,
+            "model.layers.0.self_attn.kv_b_proj.weight_scale": exp_u8,
+        }
+        with _temp_ckpt_database(tensors) as database:
+            load_cfg = self._make_load_cfg(database, tp_rank=0)
+            file_source = DatabaseTensorSource(database)
+            collector = TensorCollector(set(tensors.keys()), database=database)
+            for k, v in tensors.items():
+                collector.store_tensor(k, v)
+
+            with patch(
+                "rtp_llm.models_py.kernels.cuda.deepgemm_wrapper.is_deep_gemm_e8m0_used",
+                return_value=True,
+            ):
+                for source in (file_source, collector):
+                    loaded_kc = q_kc.load(source, 0, "cpu", load_cfg)[W.mla_kc]
+                    loaded_vc = q_vc.load(source, 0, "cpu", load_cfg)[W.mla_vc]
+                    self.assertEqual(loaded_kc.dtype, torch.bfloat16)
+                    self.assertEqual(loaded_vc.dtype, torch.bfloat16)
+                    self.assertTrue(torch.equal(loaded_kc, expected_kc_full[0:1]))
+                    self.assertTrue(torch.equal(loaded_vc, expected_vc_full[0:1]))
+
+            # Mismatched float32 scale when scale_fmt="ue8m0" must fail fast on W.mla_kc too.
+            bad_collector = TensorCollector(set(tensors.keys()), database=database)
+            bad_collector.store_tensor("model.layers.0.self_attn.kv_b_proj.weight", w_fp8)
+            bad_collector.store_tensor(
+                "model.layers.0.self_attn.kv_b_proj.weight_scale",
+                torch.ones((4, 2), dtype=torch.float32),
+            )
+            with self.assertRaisesRegex(ValueError, "float8_e8m0fnu"):
+                q_kc._load_raw_tensor(bad_collector, 0, "cpu", load_cfg)
+
+    def test_nvfp4_routed_expert_dual_global_scales_loading_and_strategy_checks(
+        self,
+    ) -> None:
+        for strategy in ("mega_moe", "mega_moe_se"):
+            with (
+                self.subTest(strategy=strategy),
+                patch.dict(os.environ, {"MOE_STRATEGY": strategy}),
+            ):
+                _, _, _, q_moe = self._build_hybrid_quant_weight_info()
+                self.assertIsInstance(q_moe.sub_weights[W.moe_w1], PerGroupFp4Weight)
+                self.assertTrue(q_moe.sub_weights[W.moe_w1]._is_mega_moe)
+                self.assertIsNone(q_moe.sub_weights[W.moe_w1].input_scale)
+
+                tensors = {}
+                for e in (3, 1):
+                    for j, p in enumerate(("up_proj", "gate_proj", "down_proj")):
+                        base = f"model.layers.0.mlp.experts.{e}.{p}"
+                        tensors[base + ".weight"] = torch.full(
+                            (16, 32), 0x20 + e * 4 + j, dtype=torch.uint8
+                        )
+                        tensors[base + ".weight_scale"] = torch.full(
+                            (16, 4), 0.5 + j, dtype=torch.float8_e4m3fn
+                        )
+                        gsf_val = 0.0125 * (e + 1) * (j + 1)
+                        tensors[base + ".weight_scale_2"] = (
+                            torch.tensor([gsf_val], dtype=torch.float32)
+                            if strategy == "mega_moe_se"
+                            else torch.tensor(gsf_val, dtype=torch.float32)
+                        )
+                with _temp_ckpt_database(tensors) as database:
+                    load_cfg = self._make_load_cfg(
+                        database,
+                        ep_size=2,
+                        ep_rank=1,
+                        phy2log=[[0, 2, 3, 1]],
+                        forbid_static_fp4_prepare=True,
+                    )
+                    loaded_moe = q_moe.load(
+                        DatabaseTensorSource(database), 0, "cpu", load_cfg
+                    )
+
+                # Selected experts are [3, 1]; W1 rows stay [up | gate] per expert,
+                # matching the [E, 2] global scales below.
+                expected_w1 = torch.stack(
+                    [
+                        torch.cat(
+                            [
+                                torch.full((16, 32), 0x20 + e * 4 + j, dtype=torch.uint8)
+                                for j in (0, 1)
+                            ]
+                        )
+                        for e in (3, 1)
+                    ]
+                )
+                torch.testing.assert_close(
+                    loaded_moe[W.moe_w1], expected_w1, rtol=0, atol=0
+                )
+                expected_s1 = torch.cat(
+                    [torch.full((2, 16, 4), 0.5), torch.full((2, 16, 4), 1.5)], dim=1
+                )
+                torch.testing.assert_close(
+                    loaded_moe[W.moe_s1].float(), expected_s1, rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    loaded_moe[W.moe_w2],
+                    torch.stack(
+                        [
+                            torch.full((16, 32), 0x20 + e * 4 + 2, dtype=torch.uint8)
+                            for e in (3, 1)
+                        ]
+                    ),
+                    rtol=0,
+                    atol=0,
+                )
+                self.assertEqual(loaded_moe[W.moe_s1].dtype, torch.float8_e4m3fn)
+                self.assertEqual(tuple(loaded_moe[W.moe_w1_s2].shape), (2, 2))
+                torch.testing.assert_close(
+                    loaded_moe[W.moe_w1_s2],
+                    torch.tensor([[0.05, 0.10], [0.025, 0.05]], dtype=torch.float32),
+                    rtol=0,
+                    atol=0,
+                )
+                torch.testing.assert_close(
+                    loaded_moe[W.moe_w2_s2].reshape(-1),
+                    torch.tensor([0.15, 0.075], dtype=torch.float32),
+                    rtol=0,
+                    atol=0,
+                )
+
+        # Unsupported MegaMoE/GC-MoE strategies must fail fast on NVFP4.
+        for bad_strategy in (
+            "mega_moe_fp8",
+            "mega_moe_fp8_se",
+            "mega_moe_fused",
+            "gc_moe",
+            "gc_moe_se",
+        ):
+            with (
+                self.subTest(bad_strategy=bad_strategy),
+                patch.dict(os.environ, {"MOE_STRATEGY": bad_strategy}),
+                self.assertRaisesRegex(ValueError, "MOE_STRATEGY"),
+            ):
+                self._build_hybrid_quant_weight_info()
+
+        # Pure NVFP4 supports mega_moe, but rejects mega_moe_se (no FP8 shared expert).
+        pure_qcfg = ModelOptFp4Config(bits=4, group_size=16, is_quanted=True)
+        moe_w2 = MoeAtomicWeight(
+            W.moe_w2,
+            [
+                CkptWeightInfo(
+                    "model.layers.{i}.mlp.experts.{expert_id}.down_proj.weight",
+                    identity,
+                )
+            ],
+            stack_,
+            config=MoeConfig(expert_num=4, align_size=16),
+        )
+        with patch.dict(os.environ, {"MOE_STRATEGY": "mega_moe"}):
+            wrapped = moe_w2.create(moe_w2, pure_qcfg)
+            self.assertIsInstance(wrapped, PerGroupFp4Weight)
+            self.assertTrue(wrapped._is_mega_moe)
+            # Pre-quantized ModelOpt NVFP4 skips offline MXFP4 re-wrapping.
+            with _temp_ckpt_database(
+                {"model.layers.0.mlp.experts.0.down_proj.weight_scale": torch.ones((1,))}
+            ) as db:
+                wi = ModelWeightInfo(weights=[], layer_weights=[[wrapped]])
+                wrapped_after = _apply_mega_moe_fp4_wrappers(
+                    wi, database=db, quant_config=pure_qcfg
+                )
+                self.assertIs(wrapped_after.layer_weights[0][0], wrapped)
+
+        with (
+            patch.dict(os.environ, {"MOE_STRATEGY": "mega_moe_se"}),
+            self.assertRaisesRegex(ValueError, "hybrid FP8_PER_BLOCK shared experts"),
+        ):
+            moe_w2.create(moe_w2, pure_qcfg)
+
+        # Online MODELOPT_FP4 (is_quanted=False) + MegaMoE must fail fast instead of
+        # passing 1D global scales to MegaMoeWrapper.
+        online_qcfg = ModelOptFp4Config(bits=4, group_size=16, is_quanted=False)
+        with (
+            patch.dict(os.environ, {"MOE_STRATEGY": "mega_moe"}),
+            self.assertRaisesRegex(ValueError, "Online MODELOPT_FP4"),
+        ):
+            _apply_mega_moe_fp4_wrappers(
+                ModelWeightInfo(weights=[], layer_weights=[[moe_w2]]),
+                database=None,
+                quant_config=online_qcfg,
+            )
+
+    def test_e8m0_scale_helpers(self) -> None:
+        raw = torch.tensor([[125, 126], [127, 128]], dtype=torch.uint8).view(
+            torch.float8_e8m0fnu
+        )
+        padded_dim0 = pad([raw], align_size=4, dim=0)
+        self.assertEqual(padded_dim0.dtype, torch.float8_e8m0fnu)
+        self.assertEqual(tuple(padded_dim0.shape), (4, 2))
+        self.assertTrue(
+            torch.equal(
+                padded_dim0.view(torch.uint8),
+                torch.tensor([[125, 126], [127, 128], [0, 0], [0, 0]], dtype=torch.uint8),
+            )
+        )
+
+        padded_dim1 = pad([raw], align_size=4, dim=1)
+        self.assertEqual(padded_dim1.dtype, torch.float8_e8m0fnu)
+        self.assertEqual(tuple(padded_dim1.shape), (2, 4))
+        self.assertTrue(
+            torch.equal(
+                padded_dim1.view(torch.uint8),
+                torch.tensor([[125, 126, 0, 0], [127, 128, 0, 0]], dtype=torch.uint8),
+            )
+        )
+
+        w13_scale = torch.arange(120, 128, dtype=torch.uint8).reshape(4, 2).view(
+            torch.float8_e8m0fnu
+        )
+        unsharded = sp_0_w13(
+            w13_scale, tp=2, tp_rank=0, ep=1, ep_rank=0, dp=1, dp_rank=0, ffn_tp_rank=0, ffn_tp_size=1
+        )
+        self.assertIs(unsharded, w13_scale)
+        sharded = sp_0_w13(
+            w13_scale, tp=2, tp_rank=1, ep=1, ep_rank=0, dp=1, dp_rank=0, ffn_tp_rank=1, ffn_tp_size=2
+        )
+        self.assertEqual(sharded.dtype, torch.float8_e8m0fnu)
+        self.assertTrue(
+            torch.equal(
+                sharded.view(torch.uint8),
+                torch.tensor([[122, 123], [126, 127]], dtype=torch.uint8),
+            )
+        )
+
+        q_s = torch.full((2, 2), 124, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+        k_s = torch.full((2, 2), 125, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+        v_s = torch.full((2, 2), 126, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+        merged = merge_block_scale([q_s, k_s, v_s])
+        self.assertEqual(merged.dtype, torch.float8_e8m0fnu)
+        self.assertEqual(tuple(merged.shape), (6, 2))
+        self.assertTrue(
+            torch.equal(
+                merged.view(torch.uint8)[:, 0],
+                torch.tensor([124, 124, 125, 125, 126, 126], dtype=torch.uint8),
+            )
+        )
+
+        # get_sp_tensor_blocked with 2 Q heads, 2 K heads, 2 V heads, head_dim=128.
+        blocked = get_sp_tensor_blocked(
+            merged.T,
+            head_num=2,
+            head_num_kv=2,
+            size_per_head=128,
+            tp=2,
+            tp_rank=1,
+        )
+        self.assertEqual(blocked.dtype, torch.float8_e8m0fnu)
+        self.assertEqual(tuple(blocked.shape), (2, 3))
+        self.assertTrue(
+            torch.equal(
+                blocked.view(torch.uint8)[0],
+                torch.tensor([124, 125, 126], dtype=torch.uint8),
+            )
+        )
+
+        # mla_pad_scale with rope_head_dim=0 preserves UE8M0 bytes without padding.
+        mla_no_pad = mla_pad_scale(
+            [raw], head_num=2, nope_head_dim=128, rope_head_dim=0, group_size=128
+        )
+        self.assertEqual(mla_no_pad.dtype, torch.float8_e8m0fnu)
+        self.assertTrue(torch.equal(mla_no_pad.view(torch.uint8), raw.view(torch.uint8)))
+
+    def test_linear_factory_and_cuda_fp8_can_handle_for_hybrid_modelopt_fp4(
+        self,
+    ) -> None:
+        from rtp_llm.models_py.modules.factory.linear.factory import LinearFactory
+        from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_deepgemm_linear import (
+            CudaFp8DeepGEMMLinear,
+        )
+        from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear import (
+            CudaFp8GEMMLinear,
+        )
+
+        hybrid_qcfg = ModelOptFp4Config(
+            bits=4,
+            group_size=16,
+            is_quanted=True,
+            hybrid_attn_quant_method="FP8_PER_BLOCK",
+            scale_fmt="ue8m0",
+        )
+        pure_qcfg = ModelOptFp4Config(bits=4, group_size=16, is_quanted=True)
+        fp8_w = torch.ones((128, 128), dtype=torch.float8_e4m3fn)
+        fp8_s = torch.ones((1, 1), dtype=torch.float32)
+        bf16_w = torch.ones((128, 128), dtype=torch.bfloat16)
+        scalar = torch.tensor(1.0, dtype=torch.float32)
+
+        self.assertTrue(LinearFactory.should_use_fp8_linear(hybrid_qcfg, {"w": fp8_w}, "w"))
+        self.assertFalse(
+            LinearFactory.should_use_fp8_linear(hybrid_qcfg, {"w": bf16_w}, "w")
+        )
+        self.assertFalse(LinearFactory.should_use_fp8_linear(pure_qcfg, {"w": fp8_w}, "w"))
+
+        for linear_cls in (CudaFp8DeepGEMMLinear, CudaFp8GEMMLinear):
+            with self.subTest(linear_cls=linear_cls.__name__):
+                self.assertTrue(linear_cls.can_handle(hybrid_qcfg, fp8_w, fp8_s))
+                self.assertFalse(
+                    linear_cls.can_handle(
+                        hybrid_qcfg, fp8_w, fp8_s, weight_scale_2=scalar
+                    )
+                )
+                self.assertFalse(
+                    linear_cls.can_handle(
+                        hybrid_qcfg, fp8_w, fp8_s, input_scale=scalar
+                    )
+                )
+                self.assertFalse(linear_cls.can_handle(pure_qcfg, fp8_w, fp8_s))
+
+
+if __name__ == "__main__":
+    unittest.main()
