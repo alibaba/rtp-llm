@@ -239,7 +239,7 @@ def exercise(count, capacity, batch, waves=1, session_only=False, observe_idle=0
     process = subprocess.Popen([sys.executable, __file__, '--server', '--capacity', str(capacity)],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=child_log, text=True)
     client = None
-    report = {'requested_sessions': count, 'server_processing': capacity, 'server_queue_size': 1024 if capacity == 1024 else 8192,
+    report = {'native_module_sha256': hashlib.sha256(Path(core.__file__).read_bytes()).hexdigest(), 'requested_sessions': count, 'server_processing': capacity, 'server_queue_size': 1024 if capacity == 1024 else 8192,
               'client_processing_test_override': 8192, 'native_thread_num_per_queue': 4,
               'server_processes': 1, 'client_processes': 1, 'new_application_threads': 0,
               'scope': 'Real long Navi RPC sessions via distinct127/8aliases; not1500business workers/GIG physical cluster E2E.'}
