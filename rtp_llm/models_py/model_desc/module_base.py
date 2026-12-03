@@ -19,6 +19,7 @@ from rtp_llm.models_py.model_desc.hidden_state_capture import (
 )
 from rtp_llm.models_py.modules import AttnImplFactory
 from rtp_llm.models_py.modules.factory.attention.attn_factory import AttentionImpl
+from rtp_llm.ops import MoeConfig
 from rtp_llm.ops.compute_ops import (
     KVCache,
     PyModelInitResources,
@@ -54,6 +55,8 @@ class GptModelBase(nn.Module):
         self.vocab_size: int = config.vocab_size
 
         self.kv_cache: Optional[KVCache] = None
+        self.moe_config: Optional[MoeConfig] = None
+        self._moe_forward_plan: Any = None
         self.device_type: DeviceType = get_device_type()
         self._mtp_aux_capture_layer_ids = tuple(
             config.capture_aux_hidden_layer_ids or ()

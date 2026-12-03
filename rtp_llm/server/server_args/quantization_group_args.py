@@ -1,5 +1,7 @@
 import argparse
 
+from rtp_llm.server.server_args.util import str2bool
+
 
 def _positive_int(value):
     try:
@@ -41,4 +43,14 @@ def init_quantization_group_args(parser, quantization_config):
         type=_positive_int,
         default=1024,
         help="Rows loaded per W8A8 online quantization chunk.",
+    )
+    quantization_group.add_argument(
+        "--quantize_lm_head_fp8",
+        bind_to=(quantization_config, "quantize_lm_head_fp8"),
+        type=str2bool,
+        default=False,
+        help=(
+            "Quantize target lm_head weight to rowwise FP8 at weight loading "
+            "when enable_fp32_lm_head is False and role_type is not PREFILL."
+        ),
     )

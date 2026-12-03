@@ -14,7 +14,7 @@
                 "_prompt_source": "chat-template wrapping $prompt:s1"
             },
             "result": {
-                "response": "The **CAP Theorem**, also known as **Brewer's Theorem**, is a fundamental principle in distributed systems that states that a distributed system can only guarantee **two out of the three** following properties simultaneously:\n\n1. **Consistency (C)**: Every read receives the most recent write or an error.",
+                "response": "The **CAP Theorem**, also known as **Brewer's Theorem**, is a fundamental principle in distributed systems that states:\n\n> **In any distributed system, you can only guarantee two out of the following three properties at the same time:**\n>\n> 1. **Consistency (C)**  \n>",
                 "response_alternatives": null,
                 "hidden_states": null,
                 "logits": null,
@@ -62,68 +62,10 @@
             "result": {
                 "response_batch": [
                     {
-                        "response": "The **CAP Theorem**, also known as **Brewer's Theorem**, is a fundamental principle in distributed systems that states:\n\n> **In a distributed system, you can only guarantee two out of the following three properties at the same time:**\n\n1. **Consistency (C)**  \n   - All nodes",
-                        "response_alternatives": null,
-                        "hidden_states": null,
-                        "logits": null,
-                        "loss": null,
-                        "input_ids": null,
-                        "output_ids": null,
-                        "aux_info": {
-                            "input_len": 30,
-                            "prefix_len": 0,
-                            "reuse_len": 0,
-                            "local_reuse_len": 0,
-                            "remote_reuse_len": 0,
-                            "memory_reuse_len": 0,
-                            "prefill_total_reuse_len": 0,
-                            "prefill_local_reuse_len": 0,
-                            "prefill_remote_reuse_len": 0,
-                            "prefill_memory_reuse_len": 0,
-                            "decode_total_reuse_len": 0,
-                            "decode_local_reuse_len": 0,
-                            "decode_remote_reuse_len": 0,
-                            "decode_memory_reuse_len": 0,
-                            "output_len": 64,
-                            "step_output_len": 64,
-                            "iter_count": 64,
-                            "cum_log_probs": [],
-                            "beam_responses": [],
-                            "pd_sep": false,
-                            "softmax_probs": []
-                        }
+                        "response": "The **CAP Theorem**, also known as **Brewer's Theorem**, is a fundamental principle in distributed systems that states:\n\n> **In any distributed system, you can only guarantee two out of the three following properties simultaneously:**\n\n1. **Consistency (C)**  \n   - All nodes see the same"
                     },
                     {
-                        "response": "The `NameError: name 'screen_manager' is not defined` error occurs when you try to use a variable or object called `screen_manager` in your code, but it hasn't been created or defined yet.\n\nThis commonly happens in Kivy applications when you try to access `screen_manager` before it's initialized",
-                        "response_alternatives": null,
-                        "hidden_states": null,
-                        "logits": null,
-                        "loss": null,
-                        "input_ids": null,
-                        "output_ids": null,
-                        "aux_info": {
-                            "input_len": 36,
-                            "prefix_len": 0,
-                            "reuse_len": 0,
-                            "local_reuse_len": 0,
-                            "remote_reuse_len": 0,
-                            "memory_reuse_len": 0,
-                            "prefill_total_reuse_len": 0,
-                            "prefill_local_reuse_len": 0,
-                            "prefill_remote_reuse_len": 0,
-                            "prefill_memory_reuse_len": 0,
-                            "decode_total_reuse_len": 0,
-                            "decode_local_reuse_len": 0,
-                            "decode_remote_reuse_len": 0,
-                            "decode_memory_reuse_len": 0,
-                            "output_len": 64,
-                            "step_output_len": 64,
-                            "iter_count": 64,
-                            "cum_log_probs": [],
-                            "beam_responses": [],
-                            "pd_sep": false,
-                            "softmax_probs": []
-                        }
+                        "response": "The error `NameError: name 'screen_manager' is not defined` means that you're trying to use a variable or object called `screen_manager` in your code, but it hasn't been created or defined before you used it.\n\nThis commonly happens in Kivy applications when you try to access a `ScreenManager"
                     }
                 ]
             }

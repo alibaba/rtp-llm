@@ -122,6 +122,9 @@ def should_skip_tp_allreduce(
 
 
 class FusedMoeDataRouter(ABC):
+    supports_prequantized_ue8m0_input: bool = False
+    is_fp8_fp4_router: bool = False
+
     def __init__(
         self,
         config: MoEConfigAdapter,
@@ -399,6 +402,7 @@ class FusedMoe(torch.nn.Module):
         extra_finalize_args: Optional[FinalizeArgs] = None,
         skip_tp_allreduce: bool = False,
         expert_load: Optional[ExpertLoadContext] = None,
+        a1_fp8: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
 
         self._validate_skip_tp_allreduce(skip_tp_allreduce)
@@ -406,13 +410,31 @@ class FusedMoe(torch.nn.Module):
         if self.eplb_layer is not None:
             topk_ids = self.eplb_layer.map_ids(topk_ids)
 
-        expert_payload = self.router.prepare(
-            a1,
-            a1_scale,
-            a2_scale,
-            topk_weights,
-            topk_ids,
-        )
+        if (
+            a1_fp8 is not None
+            and a1_scale is not None
+            and a2_scale is None
+            and self.router.supports_prequantized_ue8m0_input
+        ):
+            expert_payload = self.router.prepare_prequantized(
+                a1,
+                a1_fp8,
+                a1_scale,
+                topk_weights,
+                topk_ids,
+            )
+            extra_expert_args = {
+                **(extra_expert_args or {}),
+                "dispose_input_fp8": False,
+            }
+        else:
+            expert_payload = self.router.prepare(
+                a1,
+                a1_scale if a1_fp8 is None else None,
+                a2_scale,
+                topk_weights,
+                topk_ids,
+            )
         if expert_payload.expert_topk_ids is None:
             expert_payload.expert_topk_ids = topk_ids
         if expert_payload.expert_topk_weights is None:

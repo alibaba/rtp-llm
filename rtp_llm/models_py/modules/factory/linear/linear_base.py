@@ -10,15 +10,23 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from rtp_llm.models_py.utils.quant_interface import QuantizedProjector
 from rtp_llm.ops import HWKernelConfig
 
 
-class LinearBase(nn.Module, ABC):
+class LinearBase(nn.Module, QuantizedProjector, ABC):
     """Linear strategy base class
 
     Each strategy is both a strategy checker and a Linear implementation.
     It inherits from nn.Module and implements forward() directly.
     """
+
+    needs_quantized_bf16_input: bool = False
+    supports_fused_silu_quant: bool = False
+    supports_quantized_input_forward: bool = False
+
+    def enable_skinny_gemm(self) -> None:
+        pass
 
     @classmethod
     @abstractmethod

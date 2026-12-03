@@ -82,6 +82,29 @@ py_test (
     target_compatible_with = CUDA13_ARM_ONLY,
 )
 
+py_test (
+    name = "trtllm_gen_test_sm103",
+    main = "trtllm_gen_test.py",
+    srcs = ["trtllm_gen_test.py"],
+    deps = [
+        ":atten_test_util",
+        "//rtp_llm:testlib",
+    ] + select({
+        "@//:using_cuda13_x86": flashinfer_deps + ["//rtp_llm:rtp-kernel"],
+        "//conditions:default": [],
+    }),
+    env = {"GPU_COUNT": "1"},
+    tags = [
+        "SM103_CU13",
+        "cuda13",
+    ],
+    exec_properties = {
+        "gpu": "SM103_CU13",
+        "gpu_count": "1",
+    },
+    target_compatible_with = CUDA13_X86_ONLY,
+)
+
 flashinfer_test_deps = py_test_deps + select({
     "@//:using_cuda13_x86": flashinfer_deps,
     "//conditions:default": [],
@@ -181,6 +204,20 @@ flashinfer_attention_tests = [
     for test in flashinfer_attention_tests
     for platform in flashinfer_platforms
 ]
+
+py_test(
+    name = "sm90_fp8_prefill_fmha_test",
+    srcs = ["sm90_fp8_prefill_fmha_test.py"],
+    main = "sm90_fp8_prefill_fmha_test.py",
+    deps = flashinfer_test_deps,
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {
+        "gpu": "H20_CU13",
+        "gpu_count": "1",
+    },
+    target_compatible_with = CUDA13_X86_ONLY,
+)
 
 py_test(
     name = "test_xqa",

@@ -29,6 +29,7 @@
 #include "rtp_llm/models_py/bindings/OpDefs.h"
 #include "autil/TimeUtility.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpExecutor.h"
+#include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include <c10/core/InferenceMode.h>
 #include <c10/util/ScopeExit.h>
 #include <algorithm>
@@ -48,7 +49,6 @@
 
 #if USING_CUDA
 #include "c10/cuda/CUDACachingAllocator.h"
-#include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
 
 #include "c10/cuda/CUDAGuard.h"
@@ -218,6 +218,8 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     };
     std::unique_ptr<NormalEngine, decltype(cleanup_on_failure)> construction_guard(this, cleanup_on_failure);
     resource_context_.defer_grammar_to_pp_tail = parallelism_config.pp_size > 1 && parallelism_config.pp_rank == 0;
+    resource_context_.enable_prefill_cp = parallelism_config.prefill_cp_config.is_enabled()
+                                          || parallelism_config.prefill_cp_config.is_prefill_enabled();
     if (params.py_model && !params.py_model.is_none()) {
         py::gil_scoped_acquire gil;
         if (py::hasattr(params.py_model, "custom_output_handler")) {
@@ -1501,7 +1503,9 @@ absl::Status NormalEngine::step() try {
             RTP_LLM_PROFILE_SCOPE_DYNAMIC("engine.normal.schedule(reserve_step=%d)", reserve_step_);
             CHECK_AND_ASSIGN(schedule_output, scheduler_->schedule());
         }
-        if (parallelism_config.dp_size > 1) {
+        if (needsDpFakeStreamSync(parallelism_config,
+                                  model_config_,
+                                  propose_params_ ? &propose_params_->getEngineInitParams().model_config_ : nullptr)) {
             RTP_LLM_PROFILE_SCOPE("engine.normal.may_add_fake_stream_work");
             mayAddFakeStream(streams);
         }
@@ -1590,7 +1594,9 @@ absl::Status NormalEngine::pp_step() {
         }
 
         PPExecutor::validateAndFilterStreams(streams, sp_config.type);
-        if (parallelism_config.dp_size > 1) {
+        if (needsDpFakeStreamSync(parallelism_config,
+                                  model_config_,
+                                  propose_params_ ? &propose_params_->getEngineInitParams().model_config_ : nullptr)) {
             RTP_LLM_PROFILE_SCOPE("engine.normal.may_add_fake_stream_work");
             mayAddFakeStream(streams);
         }
@@ -1662,6 +1668,55 @@ bool NormalEngine::shouldAddMtpFakePrefill(bool has_prefill, bool use_batch_deco
     return !has_prefill && (!use_batch_decode_scheduler || dp_size > 1);
 }
 
+void NormalEngine::resolveMultiDpFakeStreamNeeds(RoleType role_type,
+                                                 bool     is_mtp_eagle,
+                                                 bool     local_has_prefill,
+                                                 bool     local_has_decode,
+                                                 bool     dp_has_prefill,
+                                                 bool     dp_has_decode,
+                                                 bool&    need_prefill,
+                                                 bool&    need_decode,
+                                                 bool&    need_single_fake) {
+    need_prefill     = false;
+    need_decode      = false;
+    need_single_fake = false;
+    const bool local_empty = !local_has_prefill && !local_has_decode;
+    if (!is_mtp_eagle) {
+        need_single_fake = local_empty && (dp_has_prefill || dp_has_decode);
+        return;
+    }
+    switch (role_type) {
+        case RoleType::PREFILL:
+            need_prefill = local_empty && dp_has_prefill;
+            break;
+        case RoleType::DECODE:
+            need_decode = local_empty && dp_has_decode;
+            break;
+        case RoleType::PDFUSION:
+            need_prefill = dp_has_prefill && !local_has_prefill;
+            need_decode  = dp_has_decode && !local_has_decode;
+            break;
+        default:
+            RTP_LLM_CHECK_WITH_INFO(false, "invalid role type");
+            break;
+    }
+}
+
+bool NormalEngine::needsDpFakeStreamSync(const ParallelismConfig& parallelism_config,
+                                         const ModelConfig&       model_config,
+                                         const ModelConfig*       propose_model_config) {
+    if (parallelism_config.dp_size <= 1) {
+        return false;
+    }
+    if (parallelism_config.pp_size > 1) {
+        return true;
+    }
+    // Dense DP replicas share no per-step collectives (Group.TP only); only MoE or
+    // asymmetric FFN-TP layouts require cross-DP fake streams for collective lockstep.
+    return model_config.expert_num > 0 || (propose_model_config != nullptr && propose_model_config->expert_num > 0)
+           || parallelism_config.ffn_tp_size != parallelism_config.tp_size;
+}
+
 void NormalEngine::mayAddFakeStream(std::list<GenerateStreamPtr>& streams) {
     if (parallelism_config.pp_size > 1) {
         /** PP executes one scheduled phase, so only an empty batch needs a placeholder. */
@@ -1675,7 +1730,62 @@ void NormalEngine::mayAddFakeStream(std::list<GenerateStreamPtr>& streams) {
             streams.emplace_back(PPExecutor::createMinFakePrefillStream(
                 model_config_, runtime_config, resource_context_, sp_config, pd_sep_config.role_type));
         }
-    } else if (!isMTPEagle()) {
+        return;
+    }
+
+    if (parallelism_config.dp_size > 1 && isCommOpsRegistered()) {
+        bool local_has_prefill = false;
+        bool local_has_decode  = false;
+        for (const auto& stream : streams) {
+            if (stream->isContextStream()) {
+                local_has_prefill = true;
+            } else {
+                local_has_decode = true;
+            }
+        }
+        // Coordinate phase presence across DP peers on CPU (Gloo) so pure-decode
+        // PDFUSION steps skip idle fake-prefill forwards and all-idle DP steps
+        // skip fake forwards altogether.
+        auto phase_flags = torch::tensor({local_has_prefill ? 1 : 0, local_has_decode ? 1 : 0},
+                                         torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU));
+        auto reduced     = execAllReduce({phase_flags, ReduceOp::Max, ParallelMode::DP}).buffer;
+        const auto reduced_cpu    = reduced.is_cuda() ? reduced.cpu().contiguous() : reduced.contiguous();
+        const auto* ptr           = reduced_cpu.data_ptr<int32_t>();
+        const bool dp_has_prefill = ptr[0] != 0;
+        const bool dp_has_decode  = ptr[1] != 0;
+
+        bool need_prefill     = false;
+        bool need_decode      = false;
+        bool need_single_fake = false;
+        resolveMultiDpFakeStreamNeeds(pd_sep_config.role_type,
+                                        isMTPEagle(),
+                                        local_has_prefill,
+                                        local_has_decode,
+                                        dp_has_prefill,
+                                        dp_has_decode,
+                                        need_prefill,
+                                        need_decode,
+                                        need_single_fake);
+        if (need_single_fake) {
+            streams.emplace_back(createMinFakeStream(1));
+        }
+        if (need_prefill) {
+            streams.emplace_back(
+                MtpExecutor::createMinFakePrefillStream(1, model_config_, runtime_config, resource_context_));
+        }
+        if (need_decode) {
+            const int mtp_vocab_size = propose_params_->getEngineInitParams().model_config_.vocab_size;
+            streams.emplace_back(MtpExecutor::createMinFakeDecodeStream(sp_config.gen_num_per_cycle,
+                                                                        model_config_,
+                                                                        runtime_config,
+                                                                        resource_context_,
+                                                                        mtp_vocab_size,
+                                                                        isDSpark()));
+        }
+        return;
+    }
+
+    if (!isMTPEagle()) {
         if (streams.empty()) {
             streams.emplace_back(createMinFakeStream(1));
         }
@@ -1699,8 +1809,9 @@ void NormalEngine::mayAddFakeStream(std::list<GenerateStreamPtr>& streams) {
                         has_decode = true;
                     }
                 }
-                need_prefill = shouldAddMtpFakePrefill(
-                    has_prefill, runtime_config.use_batch_decode_scheduler, parallelism_config.dp_size);
+                need_prefill = (!scheduler_ || !scheduler_->isDecodeOnlyMode())
+                               && shouldAddMtpFakePrefill(
+                                   has_prefill, runtime_config.use_batch_decode_scheduler, parallelism_config.dp_size);
                 need_decode = !has_decode;
                 break;
             }

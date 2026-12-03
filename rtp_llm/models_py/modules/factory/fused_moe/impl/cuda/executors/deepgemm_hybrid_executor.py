@@ -60,7 +60,10 @@ from rtp_llm.models_py.utils.arch import get_num_device_sms, get_sm
 from rtp_llm.models_py.utils.expert_load_monitor import ExpertLoadContext
 from rtp_llm.models_py.utils.math import align, ceil_div
 from rtp_llm.models_py.utils.memory import dispose_tensor
-from rtp_llm.ops.compute_ops import trt_fp8_quantize_128
+from rtp_llm.ops.compute_ops import (
+    fused_silu_mul_per_token_group_quant_fp8_ue8m0,
+    trt_fp8_quantize_128,
+)
 from rtp_llm.utils.model_weight import W
 
 _SM120_TRITON_MIN_TOKENS = 1
@@ -226,10 +229,13 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
         self.renormalize = True
         self.use_fp8_w8a8 = True
         self.use_block_quant = True
+        self.is_sm10x_or_newer: bool = get_sm()[0] >= 10
 
         self.masked_max_token_num = config.masked_max_token_num
         self.enable_cuda_graph = config.enable_cuda_graph
-        self.is_sm120 = get_sm()[0] == 12
+        sm_major = get_sm()[0]
+        self.is_sm120 = sm_major == 12
+        self.is_sm10x_or_newer = sm_major >= 10
         if self.is_sm120 and self.enable_cuda_graph and self.ep_size == 1:
             self.sm120_triton_max_tokens = _get_sm120_triton_max_tokens()
         else:
@@ -552,9 +558,13 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
                 scale_ue8m0=is_deep_gemm_e8m0_used(),
                 expert_token_counts=counts,
             )
-            # Eager execution consumes the routed input as before; graph
+            # Eager execution consumes the routed input as before unless the
+            # caller retains ownership (e.g. shared-expert FP8 reuse); graph
             # warmup/capture must retain the same storage for later replays.
-            if not self.enable_cuda_graph:
+            if not self.enable_cuda_graph and (
+                extra_expert_args is None
+                or extra_expert_args.get("dispose_input_fp8", True)
+            ):
                 dispose_tensor(hidden_states_fp8)
             upgate_output = torch.empty(
                 (self.num_experts_per_partition, alignment, self.N),
@@ -769,37 +779,44 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
         N = self.w13_weight.size(1)
         hidden_states_fp8_shape = hidden_states_fp8.shape
         hidden_states_fp8_device = hidden_states_fp8.device
+        use_e8m0 = is_deep_gemm_e8m0_used()
+        sm10x_ue8m0_fast = self.is_sm10x_or_newer and use_e8m0
         input_tensor = [
             torch.empty(
                 (all_tokens, K),
-                device=hidden_states_fp8.device,
+                device=hidden_states_fp8_device,
                 dtype=hidden_states_fp8.dtype,
             ),
             (
-                torch.zeros(
+                (torch.empty if sm10x_ue8m0_fast else torch.zeros)(
                     [ceil_div(K // self.BLOCK_SIZE, 4), all_tokens],
-                    device=hidden_states_fp8.device,
+                    device=hidden_states_fp8_device,
                     dtype=torch.int,
                 ).transpose(0, 1)
-                if is_deep_gemm_e8m0_used()
+                if use_e8m0
                 else torch.empty(
                     (all_tokens, K // self.BLOCK_SIZE),
-                    device=hidden_states_fp8.device,
+                    device=hidden_states_fp8_device,
                     dtype=torch.float32,
                 )
             ),
         ]
-        # DeepGEMM's SM120 grouped kernel skips tiles whose group ID is -1;
-        # keep unused graph workspace tiles inactive instead of routing to 0.
-        # This relies on the pinned SM120 wheel (8bcfcab); non-SM120 scatter
-        # below fills all padded rows with valid expert IDs for older wheels.
-        m_indices = torch.full(
-            (all_tokens,), -1, device=hidden_states_fp8.device, dtype=torch.int32
-        )
-        output_index = torch.full_like(topk_idx, -1)
+        # DeepGEMM SM10x/SM120 grouped kernels ignore tiles/rows whose group ID is -1.
+        # In eager mode on SM10x+, all_tokens equals the exact sum of aligned expert
+        # blocks and _fwd_kernel_ep_scatter_1 populates every row (with -1 padding),
+        # so an uninitialized m_indices allocation suffices and avoids a memset.
+        if sm10x_ue8m0_fast and not self.enable_cuda_graph:
+            m_indices = torch.empty(
+                (all_tokens,), device=hidden_states_fp8_device, dtype=torch.int32
+            )
+        else:
+            m_indices = torch.full(
+                (all_tokens,), -1, device=hidden_states_fp8_device, dtype=torch.int32
+            )
+        output_index = torch.empty_like(topk_idx)
         scatter_num_tokens_per_expert = num_recv_tokens_per_expert
         scatter_alignment = expert_alignment
-        if not self.is_sm120 and not self.enable_cuda_graph:
+        if not sm10x_ue8m0_fast and not self.enable_cuda_graph:
             padded_num_tokens_per_expert = [
                 align_up_math(int(x), expert_alignment)
                 for x in num_recv_tokens_per_expert_cpu
@@ -823,20 +840,23 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
             input_tensor[1],
             m_indices,
             output_index,
-            scale_ue8m0=is_deep_gemm_e8m0_used(),
+            scale_ue8m0=use_e8m0,
             align_m=scatter_alignment,
             derive_counts_from_topk=self.is_sm120 and self.enable_cuda_graph,
             expert_token_counts=counts,
         )
         # Preserve the eager input lifetime without invalidating graph buffers.
-        if not self.enable_cuda_graph:
+        if not self.enable_cuda_graph and (
+            extra_expert_args is None
+            or extra_expert_args.get("dispose_input_fp8", True)
+        ):
             dispose_tensor(hidden_states_fp8)
         gateup_output = torch.empty(
             (all_tokens, N),
             device=hidden_states_fp8_device,
             dtype=torch.bfloat16,
         )
-        if not is_deep_gemm_e8m0_used():
+        if not use_e8m0:
             input_tensor[1] = tma_align_input_scale(input_tensor[1])
         if self.is_sm120:
             configure_deep_gemm_mk_alignment_context = configure_deep_gemm_mk_alignment(
@@ -850,38 +870,53 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
                 self.w13_weight_fp8,
                 gateup_output,
                 m_indices,
-                disable_ue8m0_cast=not is_deep_gemm_e8m0_used(),
+                disable_ue8m0_cast=not use_e8m0,
             )
         del input_tensor
-        down_input = torch.empty(
-            (
-                all_tokens,
-                N // 2,
-            ),
-            device=gateup_output.device,
-            dtype=torch.bfloat16,
-        )
         gateup_output = gateup_output.view(-1, N)
-        silu_and_mul(down_input, gateup_output)
-        del gateup_output
+        if (
+            use_e8m0
+            and self.BLOCK_SIZE == 128
+            and N % 256 == 0
+            and gateup_output.dtype == torch.bfloat16
+        ):
+            down_input_fp8, down_input_scale = (
+                fused_silu_mul_per_token_group_quant_fp8_ue8m0(
+                    gateup_output, 1e-10, True
+                )
+            )
+            del gateup_output
+        else:
+            down_input = torch.empty(
+                (
+                    all_tokens,
+                    N // 2,
+                ),
+                device=gateup_output.device,
+                dtype=torch.bfloat16,
+            )
+            silu_and_mul(down_input, gateup_output)
+            del gateup_output
+            if use_e8m0:
+                down_input_fp8, down_input_scale = sgl_per_token_group_quant_fp8(
+                    down_input,
+                    group_size=self.BLOCK_SIZE,
+                    column_major_scales=True,
+                    scale_tma_aligned=True,
+                    scale_ue8m0=use_e8m0,
+                )
+            else:
+                down_input_fp8, down_input_scale = trt_fp8_quantize_128(
+                    down_input, False
+                )
+            del down_input
+            if not use_e8m0:
+                down_input_scale = tma_align_input_scale(down_input_scale)
         down_output = torch.empty(
             (all_tokens, K),
             device=hidden_states_fp8_device,
             dtype=torch.bfloat16,
         )
-        if is_deep_gemm_e8m0_used():
-            down_input_fp8, down_input_scale = sgl_per_token_group_quant_fp8(
-                down_input,
-                group_size=self.BLOCK_SIZE,
-                column_major_scales=True,
-                scale_tma_aligned=True,
-                scale_ue8m0=is_deep_gemm_e8m0_used(),
-            )
-        else:
-            down_input_fp8, down_input_scale = trt_fp8_quantize_128(down_input, False)
-        del down_input
-        if not is_deep_gemm_e8m0_used():
-            down_input_scale = tma_align_input_scale(down_input_scale)
         if self.is_sm120:
             configure_deep_gemm_mk_alignment_context = configure_deep_gemm_mk_alignment(
                 expert_alignment
@@ -894,7 +929,7 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
                 self.w2_weight_fp8,
                 down_output,
                 m_indices,
-                disable_ue8m0_cast=not is_deep_gemm_e8m0_used(),
+                disable_ue8m0_cast=not use_e8m0,
             )
         del down_input_fp8, down_input_scale
         gather_out = torch.empty(

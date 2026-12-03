@@ -53,6 +53,7 @@ struct GptModelDescription {
     // description produced by Executor::genModelDescription so every model
     // construction path receives the same fail-closed eligibility inputs.
     MoeConfig moe_runtime_config;
+    bool      lm_head_replicated = false;
 };
 
 enum class MtpIndexerRole : int32_t {
@@ -98,6 +99,9 @@ struct GptModelInitParams {
     bool accuracy_check_mode = false;
     EPLBConfig              eplb_config;
     QuantAlgo               quant_algo;
+
+    // Emit BF16 logits directly from quantized/BF16 LM heads when enabled.
+    bool emit_bf16_logits = false;
 };
 
 enum GptModelInputIndex : size_t {
@@ -214,7 +218,8 @@ torch::Tensor           makeModelInputShapeHintsTensor(const GptModelInputs& inp
 std::array<int64_t, 2>  decodeMtpHiddenStatesShape(int64_t total_numel, int64_t rows);
 std::vector<int64_t> decodeKvBlockTableShape(int64_t rank, int64_t group_num, int64_t batch_size, int64_t max_blocks);
 
-void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallelism_config);
+torch::Tensor reorderCacheRows(const torch::Tensor& tensor, const std::vector<int64_t>& rows, bool block_table);
+void          tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallelism_config);
 
 struct HiddenStateCaptureFatalState {
     bool        failed{false};

@@ -9,12 +9,23 @@ from types import SimpleNamespace
 import torch
 
 from rtp_llm.config.quant_config import Fp8BlockWiseQuantConfig
-from rtp_llm.model_loader.ffn_weight import MoeAtomicWeight, MoeConfig
+from rtp_llm.model_loader.ffn_weight import FfnConfig, MoeAtomicWeight, MoeConfig
 from rtp_llm.model_loader.load_config import LoadConfig
+from rtp_llm.model_loader.mixed_fp4_quant_weight import mixed_fp4_gpt_style_tp_strategy
 from rtp_llm.model_loader.offline_modelopt_fp4_quant_weight import (
     is_offline_mega_moe_fp4_ckpt,
 )
-from rtp_llm.model_loader.per_block_fp8_quant_weight import PerBlockFp8Weight
+from rtp_llm.model_loader.per_block_fp8_quant_weight import (
+    PerBlockFp8Weight,
+    W8A8Fp8PerBlockFfnAtomicWeight,
+    gemm_block_fp8_gpt_style_tp_strategy,
+)
+from rtp_llm.model_loader.per_channel_fp8_quant_weight import (
+    gemm_channel_fp8_gpt_style_tp_strategy,
+)
+from rtp_llm.model_loader.per_group_fp4_quant_weight import (
+    gemm_group_fp4_gpt_style_tp_strategy,
+)
 from rtp_llm.model_loader.tensor_source import TensorSource
 from rtp_llm.utils.model_weight import CkptWeightInfo, W
 
@@ -135,6 +146,27 @@ class PerBlockFp8MoeWeightTest(unittest.TestCase):
                     self._check_checkpoint_load(
                         weight_name, scale_fmt, ".weight_scale_inv", torch.float32
                     )
+
+    def test_ffn_atomic_weight_split_and_strategies_honor_ffn_tp(self):
+        hidden, inter, block = 384, 512, 128
+        w_half, s_inter, s_hidden = inter // 2, inter // block, hidden // block
+        s_half = s_inter // 2
+        w13 = torch.cat([torch.full((w_half, hidden), 1.0), torch.full((w_half, hidden), 2.0), torch.full((w_half, hidden), 3.0), torch.full((w_half, hidden), 4.0)]).to(torch.float8_e4m3fn)
+        s13 = torch.cat([torch.full((s_half, s_hidden), 1.5, dtype=torch.float32), torch.full((s_half, s_hidden), 2.5, dtype=torch.float32), torch.full((s_half, s_hidden), 3.5, dtype=torch.float32), torch.full((s_half, s_hidden), 4.5, dtype=torch.float32)])
+        w2 = torch.cat([torch.full((hidden, w_half), 5.0), torch.full((hidden, w_half), 6.0)], dim=-1).to(torch.float8_e4m3fn)
+        ffn_cfg = FfnConfig(is_gated_activation=True, align_size=128)
+        rep_cfg = LoadConfig.model_construct(compute_dtype=torch.bfloat16, tp_size=2, tp_rank=1, dp_size=4, dp_rank=0, ep_size=8, ep_rank=1, ffn_tp_size=1, ffn_tp_rank=0, hidden_size=384, head_num=4, head_num_kv=1, size_per_head=96, moe_pure_tp_mode=False, moe_pure_tp_preshard=False, bit=8)
+        tp2_cfg = LoadConfig.model_construct(compute_dtype=torch.bfloat16, tp_size=2, tp_rank=1, dp_size=4, dp_rank=0, ep_size=8, ep_rank=1, ffn_tp_size=2, ffn_tp_rank=1, hidden_size=384, head_num=4, head_num_kv=1, size_per_head=96, moe_pure_tp_mode=False, moe_pure_tp_preshard=False, bit=8)
+        for key, raw, exp in ((W.ffn_w13, w13, torch.cat([w13[w_half : 2 * w_half], w13[3 * w_half :]])), (W.ffn_s13, s13, torch.cat([s13[s_half : 2 * s_half], s13[3 * s_half :]])), (W.ffn_w2, w2, w2[:, w_half:])):
+            aw = W8A8Fp8PerBlockFfnAtomicWeight(key, [], data_type=raw.dtype, config=ffn_cfg)
+            torch.testing.assert_close(aw._split({key: raw}, rep_cfg)[key].float(), raw.float(), rtol=0, atol=0)
+            torch.testing.assert_close(aw._split({key: raw}, tp2_cfg)[key].float(), exp.float(), rtol=0, atol=0)
+
+        skw = dict(tp=2, tp_rank=1, ep=8, ep_rank=1, dp=4, dp_rank=0, ffn_tp_size=1, ffn_tp_rank=0)
+        t13, t2 = torch.arange(128, dtype=torch.float32).reshape(16, 8), torch.arange(128, dtype=torch.float32).reshape(8, 16)
+        for strat in (gemm_block_fp8_gpt_style_tp_strategy(), gemm_channel_fp8_gpt_style_tp_strategy(), mixed_fp4_gpt_style_tp_strategy(), gemm_group_fp4_gpt_style_tp_strategy()):
+            torch.testing.assert_close(strat[W.ffn_w13](t=t13, **skw), t13, rtol=0, atol=0)
+            torch.testing.assert_close(strat[W.ffn_w2](t=t2, **skw), t2, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

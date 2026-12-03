@@ -7,6 +7,8 @@ from rtp_llm.ops.compute_ops import rtp_llm_ops
 
 
 class BaseNorm(nn.Module):
+    is_rms_norm: bool = False
+
     def __init__(self, weight: torch.Tensor, eps: float = 1e-6):
         super().__init__()
         self.weight = weight
@@ -26,6 +28,9 @@ class BaseResNorm(nn.Module):
         to one variable on older callsites, so any un-migrated consumer will
         hit an obvious shape/type mismatch at use site.
     """
+
+    supports_quantized_ue8m0: bool = False
+    supports_quantized_fp32: bool = False
 
     def __init__(self, weight: torch.Tensor, eps: float = 1e-6):
         super().__init__()

@@ -17,6 +17,7 @@ from rtp_llm.ops import DataType, HybridAttentionType, KVCacheSpecType, TaskType
 
 
 class Qwen3NextBase(BaseModel):
+    supports_qwen3_next_mtp_weight_sharing: bool = True
     _model_config_cls = ModelConfig
 
     def _create_python_model(self):
@@ -107,6 +108,7 @@ class Qwen3NextBase(BaseModel):
         config.vocab_size = config_json["vocab_size"]
         config.max_seq_len = config_json["max_position_embeddings"]
         config.tie_word_embeddings = config_json.get("tie_word_embeddings", False)
+        config.config_dtype = config_json.get("dtype") or config_json.get("torch_dtype")
 
     @classmethod
     def _parse_rope_config(cls, config_json: dict, config: ModelConfig):

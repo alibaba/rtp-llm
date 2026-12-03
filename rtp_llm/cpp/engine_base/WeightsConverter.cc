@@ -245,17 +245,67 @@ std::unique_ptr<rtp_llm::Weights> WeightsConverter::createGptWeights(std::unique
     auto lm_head                         = mayCreateDenseWeights(*global_weight, W::lm_head);
     if (lm_head) {
         auto scales = mayFindTensor(*global_weight, W::lm_head_s);
-        if (lm_head->kernel.scalar_type() == torch::kFloat8_e4m3fn || scales.defined()) {
-            // The output head has its own format, independent of the model's MoE quantization.
-            TORCH_CHECK(lm_head->kernel.scalar_type() == torch::kFloat8_e4m3fn && lm_head->kernel.dim() == 2
-                            && lm_head->kernel.is_contiguous() && lm_head->kernel.size(0) > 0
-                            && lm_head->kernel.size(1) > 0,
-                        "FP8 LM head requires a contiguous E4M3 weight matrix");
-            TORCH_CHECK(scales.defined() && scales.numel() == 1 && scales.scalar_type() == torch::kFloat32
-                            && scales.device() == lm_head->kernel.device()
-                            && torch::logical_and(torch::isfinite(scales), scales.gt(0)).all().item<bool>(),
-                        "FP8 LM head requires one positive finite FP32 weight scale on the weight device");
-            lm_head->scales = scales.reshape({1}).contiguous();
+        if (scales.defined() || lm_head->kernel.scalar_type() == torch::kFloat8_e4m3fn
+            || lm_head->kernel.scalar_type() == torch::kInt8) {
+            const auto& kernel = lm_head->kernel;
+            if (kernel.scalar_type() == torch::kInt8) {
+                TORCH_CHECK(kernel.dim() == 2 && kernel.is_contiguous() && kernel.size(0) > 0 && kernel.size(1) > 0,
+                            "W4A8_MXFP4 LM head requires a contiguous int8 [N, K/2] weight matrix");
+                const int64_t N                   = kernel.size(0);
+                const int64_t K                   = kernel.size(1) * 2;
+                const int64_t expected_scale_cols = (K + 127) / 128;
+                TORCH_CHECK(scales.defined() && scales.dim() == 2 && scales.scalar_type() == torch::kInt32
+                                && scales.device() == kernel.device(),
+                            "W4A8_MXFP4 LM head requires 2D int32 scales on the weight device");
+                TORCH_CHECK(N % 16 == 0 && K % 128 == 0 && scales.size(0) == N
+                                && scales.size(1) == expected_scale_cols,
+                            "W4A8_MXFP4 LM head requires N divisible by 16, K divisible by 128, and scales shape (",
+                            N,
+                            ", ",
+                            expected_scale_cols,
+                            "), got N=",
+                            N,
+                            ", K=",
+                            K,
+                            ", scales=(",
+                            scales.size(0),
+                            ", ",
+                            scales.size(1),
+                            ")");
+                // Preserve TMA strides — do NOT call .contiguous() on int32 scales.
+                lm_head->scales = scales;
+            } else {
+                // The output head has its own format, independent of the model's MoE quantization.
+                TORCH_CHECK(kernel.scalar_type() == torch::kFloat8_e4m3fn && kernel.dim() == 2
+                                && kernel.is_contiguous() && kernel.size(0) > 0 && kernel.size(1) > 0,
+                            "FP8 LM head requires a contiguous E4M3 weight matrix");
+                const int64_t N = kernel.size(0);
+                const int64_t K = kernel.size(1);
+                TORCH_CHECK(scales.defined() && scales.device() == kernel.device(),
+                            "FP8 LM head requires weight scales on the weight device");
+                const bool is_block_ue8m0 = scales.scalar_type() == torch::kInt32 && scales.dim() == 2
+                                            && N % 128 == 0 && K % 128 == 0 && scales.size(0) == N
+                                            && scales.size(1) == (K + 511) / 512;
+                const bool is_block_fp32 = scales.scalar_type() == torch::kFloat32 && scales.dim() == 2
+                                           && N % 128 == 0 && K % 128 == 0 && scales.size(0) == N / 128
+                                           && scales.size(1) == K / 128;
+                const bool is_rowwise    = scales.scalar_type() == torch::kFloat32 && scales.dim() == 2
+                                           && scales.size(0) == 1 && scales.size(1) == N;
+                const bool is_per_tensor =
+                    scales.scalar_type() == torch::kFloat32 && scales.dim() <= 1 && scales.numel() == 1;
+                if (is_block_ue8m0) {
+                    // Preserve TMA strides — do NOT call .contiguous() on int32 UE8M0 scales.
+                    lm_head->scales = scales;
+                } else if (is_block_fp32 || is_rowwise || is_per_tensor) {
+                    TORCH_CHECK(torch::logical_and(torch::isfinite(scales), scales.gt(0)).all().item<bool>(),
+                                "FP8 LM head requires positive finite FP32 weight scales on the weight device");
+                    lm_head->scales = is_per_tensor ? scales.reshape({1}).contiguous() : scales.contiguous();
+                } else {
+                    TORCH_CHECK(
+                        false,
+                        "FP8 LM head requires a scalar, [1, N], [N/128, K/128] FP32, or [N, ceil(K/512)] int32 weight scale on the weight device");
+                }
+            }
         }
     }
     gpt_weights.lm_head = std::move(lm_head);

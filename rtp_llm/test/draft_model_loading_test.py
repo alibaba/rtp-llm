@@ -117,6 +117,7 @@ class DraftModelLoadingTest(unittest.TestCase):
                     is_mtp=False,
                     ckpt_path="draft",
                     tokenizer_path="",
+                    enable_fp32_lm_head=True,
                 )
                 model_cls = MagicMock()
                 model_cls._create_config.return_value = draft
@@ -131,7 +132,13 @@ class DraftModelLoadingTest(unittest.TestCase):
                 model_cls._apply_kv_cache_config.side_effect = check_draft_role
                 model_cls._post_build_model_config.side_effect = check_draft_role
                 target_config = SimpleNamespace(
-                    num_layers=7, max_seq_len=128, eplb_config=SimpleNamespace()
+                    num_layers=7,
+                    max_seq_len=128,
+                    eplb_config=SimpleNamespace(),
+                    lm_head_replicated=False,
+                    embedding_replicated=False,
+                    shared_expert_replicated=False,
+                    quant_algo=None,
                 )
                 with patch.object(
                     ModelFactory, "get_model_cls", return_value=model_cls

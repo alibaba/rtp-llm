@@ -44,6 +44,8 @@ class LoadConfig(BaseModel):
     dp_rank: int
     lm_head_tp_size: int
     lm_head_tp_rank: int
+    embedding_tp_size: Optional[int] = None
+    embedding_tp_rank: Optional[int] = None
     ffn_tp_size: int
     ffn_tp_rank: int
     num_nodes: int

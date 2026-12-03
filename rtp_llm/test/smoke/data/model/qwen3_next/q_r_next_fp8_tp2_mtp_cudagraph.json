@@ -23,7 +23,7 @@
                         "index": 0,
                         "message": {
                             "role": "assistant",
-                            "content": "Here's a thinking process that leads to the suggested questions about English listening methods:\n\n1.  **Analyze the Request:**\n    *   **Topic:** English Listening Methods (英语听力方法).\n    *   **Task:** Propose several questions (提出几个问题).\n    *   **Language:** The user asked in Chinese, so the output should be in Chinese (with English terms where appropriate for clarity).\n    *   **Goal:** The questions should be thought-prov",
+                            "content": "Here's a thinking process that leads to the suggested questions about English listening methods:\n\n1.  **Analyze the Request:**\n    *   **Topic:** English Listening Methods (英语听力方法).\n    *   **Task:** Propose several questions (提出几个问题).\n    *   **Language:** The user asked in Chinese, so the output should be in Chinese (with English terms where appropriate).\n    *   **Goal:** The questions should be thought-provoking,",
                             "partial": false
                         },
                         "finish_reason": "length"
@@ -35,6 +35,21 @@
                     "completion_tokens": 100,
                     "completion_tokens_details": null,
                     "prompt_tokens_details": null
+                },
+                "id": "chat-",
+                "object": "chat.completion",
+                "model": "",
+                "aux_info": {
+                    "iter_count": 27,
+                    "input_len": 18,
+                    "output_len": 100,
+                    "step_output_len": 100,
+                    "pd_sep": false,
+                    "reuse_len": 0,
+                    "local_reuse_len": 0,
+                    "remote_reuse_len": 0,
+                    "memory_reuse_len": 0,
+                    "multimodal_lengths": {}
                 }
             }
         },

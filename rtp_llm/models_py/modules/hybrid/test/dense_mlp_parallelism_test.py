@@ -34,6 +34,56 @@ class DenseMLPParallelismTest(unittest.TestCase):
         self.assertIs(args[0], quant)
         self.assertIs(kwargs["input_scales"], scales)
 
+    def test_ue8m0_fused_silu_quant_enabled_for_k_multiple_of_128_including_tp4(self):
+        from rtp_llm.models_py.modules.hybrid import dense_mlp as dense_mlp_mod
+        from rtp_llm.utils.model_weight import W
+
+        class FakeFp8GEMMLinear(nn.Module):
+            def __init__(self, k: int):
+                super().__init__()
+                self.K = k
+                self.N = 5120
+                self.scale_ue8m0 = True
+
+        class FakeLinearFactory:
+            def __init__(self, k: int):
+                self._k = k
+
+            def create_merged_linear(self, *args, **kwargs):
+                return GeluProjection()
+
+            def create_linear_from_weights(self, *args, **kwargs):
+                return FakeFp8GEMMLinear(self._k)
+
+        pc = ParallelismConfig()
+        pc.tp_size = 4
+        pc.ffn_tp_size = 4
+        pc.ep_size = 1
+        dummy_weights = {
+            W.ffn_w1: torch.empty(1),
+            W.ffn_w3: torch.empty(1),
+            W.ffn_w2: torch.empty(1),
+        }
+
+        # K=4352 (Qwen3.5 TP=4: 17408/4), K=8704 (TP=2), K=17408 (TP=1) must fuse; 4353 must not.
+        for k, expected in ((4352, True), (8704, True), (17408, True), (4353, False)):
+            with (
+                self.subTest(k=k),
+                patch.object(dense_mlp_mod, "CudaFp8GEMMLinear", FakeFp8GEMMLinear),
+                patch(
+                    "rtp_llm.models_py.utils.fuse_config.fuse_kernels_enabled",
+                    return_value=True,
+                ),
+            ):
+                mlp = DenseMLP(
+                    ActivationType.Swiglu,
+                    pc,
+                    dummy_weights,
+                    quant_config=None,
+                    linear_factory=FakeLinearFactory(k),
+                )
+                self.assertEqual(mlp._fuse_silu_quant, expected)
+
     def make_mlp(self, activation, tp_size):
         # Exercise the actual forward with CPU projections: only the collective
         # is mocked, so no process group or GPU is needed for this contract.
@@ -48,6 +98,7 @@ class DenseMLPParallelismTest(unittest.TestCase):
         mlp.up_proj = GeluProjection()
         mlp.down_proj = nn.Identity()
         mlp.act_fn = nn.SiLU()
+        mlp._fuse_kernels_enabled = True
         mlp._fuse_silu_quant = False
         return mlp
 

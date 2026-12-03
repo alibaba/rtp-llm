@@ -4288,4 +4288,260 @@ TEST_F(NormalBatchStreamProcessorTest, WritebackReadinessExcludesSampledToken) {
     EXPECT_EQ(stream->writebackKVReadyTokenCount(), 2);
 }
 
+TEST_F(ChunkedPrefillBatchStreamProcessorTest, testMultimodalChunkedPrefillClipsRightBoundaryAndHandlesPureTextChunk) {
+    ModelConfig mm_model_config                   = model_config_;
+    mm_model_config.mm_model_config.is_multimodal = true;
+    NormalBatchStreamProcessor mm_processor(
+        mm_model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config_, false);
+
+    auto make_mm_stream = [&](const std::vector<int32_t>&       input_ids,
+                              const std::vector<int32_t>&       mm_locs,
+                              const std::vector<int32_t>&       text_mask,
+                              const std::vector<torch::Tensor>& features,
+                              const std::vector<torch::Tensor>& extra_input,
+                              int                               chunk_size) {
+        auto query                 = make_shared<GenerateInput>();
+        query->input_ids           = hostIntBuffer(input_ids);
+        query->generate_config     = make_shared<GenerateConfig>();
+        query->mm_locs             = torch::tensor(mm_locs, torch::kInt32);
+        query->text_tokens_mask    = torch::tensor(text_mask, torch::kInt32);
+        query->multimodal_features = features;
+        if (!extra_input.empty()) {
+            query->mm_extra_input = extra_input;
+        }
+        auto stream =
+            make_shared<NormalGenerateStream>(query, mm_model_config, RuntimeConfig{}, ResourceContext{}, nullptr);
+        stream->setChunkSize(chunk_size);
+        stream->generate_status_->status = StreamState::RUNNING;
+        return stream;
+    };
+
+    // Case (a): image straddling chunk_end across chunk 0 [0, 5) and chunk 1 [5, 10).
+    {
+        auto feat      = torch::arange(12, torch::kFloat32).reshape({6, 2});
+        auto deepstack = torch::arange(24, torch::kFloat32).reshape({2, 6, 2});
+        auto stream    = make_mm_stream({10, 11, -1, -1, -1, -1, -1, -1, 20, 21},
+                                     /*mm_locs=*/{2},
+                                     /*text_mask=*/{1, 1, 0, 0, 0, 0, 0, 0, 1, 1},
+                                     {feat},
+                                     {deepstack.flatten()},
+                                     /*chunk_size=*/5);
+
+        TensorHolder holder0;
+        auto         chunk0 = mm_processor.gatherModelInput(StreamGroups({stream}), holder0);
+        ASSERT_TRUE(chunk0.ok()) << chunk0.status().ToString();
+        EXPECT_EQ(toVec<int>(chunk0->combo_tokens), (vector<int>{10, 11, -1, -1, -1}));
+        EXPECT_EQ(toVec<int>(chunk0->text_tokens_mask), (vector<int>{1, 1, 0, 0, 0}));
+        EXPECT_EQ(toVec<int>(chunk0->mm_features_locs), (vector<int>{2}));
+        EXPECT_EQ(toVec<int64_t>(chunk0->mm_features_spans), (vector<int64_t>{0, 2, 5}));
+        ASSERT_TRUE(chunk0->multimodal_features.has_value());
+        ASSERT_EQ(chunk0->multimodal_features->size(), 1);
+        EXPECT_TRUE(torch::equal(chunk0->multimodal_features->at(0).cpu(), feat.slice(0, 0, 3)));
+        ASSERT_TRUE(chunk0->mm_extra_input.has_value());
+        ASSERT_EQ(chunk0->mm_extra_input->size(), 1);
+        EXPECT_TRUE(torch::equal(chunk0->mm_extra_input->at(0).cpu().reshape({2, 3, 2}), deepstack.slice(1, 0, 3)));
+
+        stream->advanceChunk();
+        TensorHolder holder1;
+        auto         chunk1 = mm_processor.gatherModelInput(StreamGroups({stream}), holder1);
+        ASSERT_TRUE(chunk1.ok()) << chunk1.status().ToString();
+        EXPECT_EQ(toVec<int>(chunk1->combo_tokens), (vector<int>{-1, -1, -1, 20, 21}));
+        EXPECT_EQ(toVec<int>(chunk1->text_tokens_mask), (vector<int>{0, 0, 0, 1, 1}));
+        EXPECT_EQ(toVec<int>(chunk1->mm_features_locs), (vector<int>{0}));
+        EXPECT_EQ(toVec<int64_t>(chunk1->mm_features_spans), (vector<int64_t>{0, 5, 8}));
+        ASSERT_TRUE(chunk1->multimodal_features.has_value());
+        ASSERT_EQ(chunk1->multimodal_features->size(), 1);
+        EXPECT_TRUE(torch::equal(chunk1->multimodal_features->at(0).cpu(), feat.slice(0, 3, 6)));
+        ASSERT_TRUE(chunk1->mm_extra_input.has_value());
+        ASSERT_EQ(chunk1->mm_extra_input->size(), 1);
+        EXPECT_TRUE(torch::equal(chunk1->mm_extra_input->at(0).cpu().reshape({2, 3, 2}), deepstack.slice(1, 3, 6)));
+    }
+
+    // Case (b): pure-text chunk 0 where image starts right at chunk_end.
+    {
+        auto feat   = torch::arange(6, torch::kFloat32).reshape({3, 2});
+        auto stream = make_mm_stream({10, 11, 12, 13, -1, -1, -1, 20},
+                                     /*mm_locs=*/{4},
+                                     /*text_mask=*/{1, 1, 1, 1, 0, 0, 0, 1},
+                                     {feat},
+                                     {},
+                                     /*chunk_size=*/4);
+
+        TensorHolder holder0;
+        auto         chunk0 = mm_processor.gatherModelInput(StreamGroups({stream}), holder0);
+        ASSERT_TRUE(chunk0.ok()) << chunk0.status().ToString();
+        EXPECT_EQ(toVec<int>(chunk0->combo_tokens), (vector<int>{10, 11, 12, 13}));
+        EXPECT_EQ(toVec<int>(chunk0->text_tokens_mask), (vector<int>{1, 1, 1, 1}));
+        EXPECT_FALSE(chunk0->multimodal_features.has_value());
+        EXPECT_FALSE(chunk0->mm_extra_input.has_value());
+        EXPECT_EQ(chunk0->mm_features_locs.numel(), 0);
+        EXPECT_EQ(chunk0->mm_features_spans.size(0), 0);
+        EXPECT_EQ(chunk0->mm_features_spans.size(1), 3);
+
+        stream->advanceChunk();
+        TensorHolder holder1;
+        auto         chunk1 = mm_processor.gatherModelInput(StreamGroups({stream}), holder1);
+        ASSERT_TRUE(chunk1.ok()) << chunk1.status().ToString();
+        EXPECT_EQ(toVec<int>(chunk1->combo_tokens), (vector<int>{-1, -1, -1, 20}));
+        EXPECT_EQ(toVec<int>(chunk1->text_tokens_mask), (vector<int>{0, 0, 0, 1}));
+        EXPECT_EQ(toVec<int>(chunk1->mm_features_locs), (vector<int>{0}));
+        EXPECT_EQ(toVec<int64_t>(chunk1->mm_features_spans), (vector<int64_t>{0, 4, 7}));
+        ASSERT_TRUE(chunk1->multimodal_features.has_value());
+        ASSERT_EQ(chunk1->multimodal_features->size(), 1);
+        EXPECT_TRUE(torch::equal(chunk1->multimodal_features->at(0).cpu(), feat));
+    }
+}
+
+TEST_F(ChunkedPrefillBatchStreamProcessorTest, testMultimodalChunkedPrefillClipsReuseAndMixedDecodeContextBatch) {
+    ModelConfig mm_model_config                   = model_config_;
+    mm_model_config.mm_model_config.is_multimodal = true;
+    NormalBatchStreamProcessor mm_processor(
+        mm_model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config_, false);
+
+    // Case (c): prefix reuse cuts image 0 [1, 5) at reuse=3 while chunk_end=10 cuts image 1 [8, 12).
+    {
+        auto feat0 = torch::arange(8, torch::kFloat32).reshape({4, 2});
+        auto feat1 = torch::arange(100, 108, torch::kFloat32).reshape({4, 2});
+        auto query = make_shared<GenerateInput>();
+        query->input_ids =
+            hostIntBuffer({10, -1, -1, -1, -1, 15, 16, 17, -1, -1, -1, -1, 22});
+        query->generate_config     = make_shared<GenerateConfig>();
+        query->mm_locs             = torch::tensor({1, 8}, torch::kInt32);
+        query->text_tokens_mask    = torch::tensor({1, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 1}, torch::kInt32);
+        query->multimodal_features = {feat0, feat1};
+        auto stream                = make_shared<NormalGenerateStream>(
+            query, mm_model_config, RuntimeConfig{}, ResourceContext{}, nullptr);
+        stream->setReuseLength(3);
+        stream->setChunkSize(7);
+        stream->generate_status_->status = StreamState::RUNNING;
+
+        TensorHolder holder;
+        auto         result = mm_processor.gatherModelInput(StreamGroups({stream}), holder);
+        ASSERT_TRUE(result.ok()) << result.status().ToString();
+        EXPECT_EQ(toVec<int>(result->combo_tokens), (vector<int>{-1, -1, 15, 16, 17, -1, -1}));
+        EXPECT_EQ(toVec<int>(result->text_tokens_mask), (vector<int>{0, 0, 1, 1, 1, 0, 0}));
+        EXPECT_EQ(toVec<int>(result->mm_features_locs), (vector<int>{0, 5}));
+        EXPECT_EQ(toVec<int64_t>(result->mm_features_spans), (vector<int64_t>{0, 3, 5, 0, 8, 10}));
+        ASSERT_TRUE(result->multimodal_features.has_value());
+        ASSERT_EQ(result->multimodal_features->size(), 2);
+        EXPECT_TRUE(torch::equal(result->multimodal_features->at(0).cpu(), feat0.slice(0, 2, 4)));
+        EXPECT_TRUE(torch::equal(result->multimodal_features->at(1).cpu(), feat1.slice(0, 0, 2)));
+    }
+
+    // Case (d): mixed decode stream + chunked multimodal context stream shifts feature locs past decode tokens.
+    {
+        CacheConfig cm_cache_config = cache_config_;
+        auto        cm_group        = cm_cache_config.groups().front();
+        cm_group.block_num          = 8;
+        cm_cache_config.setTopology({cm_group}, {{0, {"default"}}});
+        ResourceContext resource_context;
+        resource_context.cache_manager = std::make_shared<KVCacheManager>(cm_cache_config);
+
+        auto decode_query             = make_shared<GenerateInput>();
+        decode_query->input_ids       = hostIntBuffer({7, 8});
+        decode_query->generate_config = make_shared<GenerateConfig>();
+        auto decode_stream            = make_shared<NormalGenerateStream>(
+            decode_query, mm_model_config, RuntimeConfig{}, resource_context, nullptr);
+        decode_stream->setIsContextStream(false);
+        setKvCacheBlocks(decode_stream, {1});
+        decode_stream->setNeedReleaseResource(false);
+        decode_stream->generate_status_->status = StreamState::RUNNING;
+
+        auto ctx_feat                  = torch::arange(8, torch::kFloat32).reshape({4, 2});
+        auto ctx_query                 = make_shared<GenerateInput>();
+        ctx_query->input_ids           = hostIntBuffer({10, 11, -1, -1, -1, -1, 16, 17});
+        ctx_query->generate_config     = make_shared<GenerateConfig>();
+        ctx_query->mm_locs             = torch::tensor({2}, torch::kInt32);
+        ctx_query->text_tokens_mask    = torch::tensor({1, 1, 0, 0, 0, 0, 1, 1}, torch::kInt32);
+        ctx_query->multimodal_features = {ctx_feat};
+        auto ctx_stream                = make_shared<NormalGenerateStream>(
+            ctx_query, mm_model_config, RuntimeConfig{}, resource_context, nullptr);
+        setKvCacheBlocks(ctx_stream, {2});
+        ctx_stream->setNeedReleaseResource(false);
+        ctx_stream->setChunkSize(4);
+        ctx_stream->generate_status_->status = StreamState::RUNNING;
+
+        TensorHolder holder;
+        auto         result = mm_processor.gatherModelInput(StreamGroups({decode_stream, ctx_stream}), holder);
+        ASSERT_TRUE(result.ok()) << result.status().ToString();
+        EXPECT_EQ(toVec<int>(result->combo_tokens), (vector<int>{8, 10, 11, -1, -1}));
+        EXPECT_EQ(toVec<int>(result->input_lengths), (vector<int>{2, 4}));
+        EXPECT_EQ(toVec<int>(result->sequence_lengths), (vector<int>{1}));
+        EXPECT_EQ(toVec<int>(result->prefix_lengths), (vector<int>{0}));
+        EXPECT_EQ(toVec<int>(result->text_tokens_mask), (vector<int>{1, 1, 1, 0, 0}));
+        EXPECT_EQ(toVec<int>(result->mm_features_locs), (vector<int>{3}));
+        EXPECT_EQ(toVec<int64_t>(result->mm_features_spans), (vector<int64_t>{0, 2, 4}));
+        ASSERT_TRUE(result->multimodal_features.has_value());
+        ASSERT_EQ(result->multimodal_features->size(), 1);
+        EXPECT_TRUE(torch::equal(result->multimodal_features->at(0).cpu(), ctx_feat.slice(0, 0, 2)));
+    }
+}
+
+#if USING_CUDA
+TEST_F(ChunkedPrefillBatchStreamProcessorTest, testDeviceInputPrefillPopulatesHostLengthShadows) {
+    autil::EnvGuard device_input_env("RTP_LLM_DEVICE_INPUT", "1");
+    CacheConfig     shadow_cache_config = cache_config_;
+    auto            shadow_group        = shadow_cache_config.groups().front();
+    shadow_group.block_num              = 8;
+    shadow_cache_config.setTopology({shadow_group}, {{0, {"default"}}});
+    ResourceContext resource_context;
+    resource_context.cache_manager = std::make_shared<KVCacheManager>(shadow_cache_config);
+    NormalBatchStreamProcessor processor(
+        model_config_, PDSepConfig{}, ProfilingDebugLoggingConfig{}, shadow_cache_config, false);
+
+    auto make_ctx_stream = [&](const std::vector<int32_t>& ids, int block_id, int reuse_len) {
+        auto query             = make_shared<GenerateInput>();
+        query->input_ids       = hostIntBuffer(ids);
+        query->generate_config = make_shared<GenerateConfig>();
+        auto stream            = make_shared<NormalGenerateStream>(
+            query, model_config_, RuntimeConfig{}, resource_context, nullptr);
+        BatchKVCacheResource kv_cache;
+        kv_cache.resetBatchSize(1);
+        kv_cache.initGroups(shadow_cache_config.topologyPtr());
+        kv_cache.setBatchBlocks(0, "default", {block_id});
+        stream->setKVCache(kv_cache);
+        stream->setNeedReleaseResource(false);
+        stream->generate_status_->status = StreamState::RUNNING;
+        if (reuse_len > 0) {
+            stream->setReuseLength(reuse_len);
+        }
+        return stream;
+    };
+
+    auto stream1 = make_ctx_stream({1, 2, 3, 4, 5, 6}, /*block_id=*/1, /*reuse_len=*/2);
+    auto stream2 = make_ctx_stream({10, 11, 12, 13, 14}, /*block_id=*/2, /*reuse_len=*/0);
+
+    TensorHolder holder;
+    auto         result = processor.gatherModelInput(StreamGroups({stream1, stream2}), holder);
+    ASSERT_TRUE(result.ok()) << result.status().ToString();
+    EXPECT_TRUE(result->input_lengths.is_cpu());
+    EXPECT_TRUE(result->prefix_lengths.is_cpu());
+    ASSERT_TRUE(result->input_lengths_host.defined());
+    ASSERT_TRUE(result->prefix_lengths_host.defined());
+    EXPECT_TRUE(result->input_lengths_host.is_cpu());
+    EXPECT_TRUE(result->prefix_lengths_host.is_cpu());
+    EXPECT_EQ(toVec<int32_t>(result->input_lengths_host), (std::vector<int32_t>{4, 5}));
+    EXPECT_EQ(toVec<int32_t>(result->prefix_lengths_host), (std::vector<int32_t>{2, 0}));
+
+    auto decode_stream = make_ctx_stream({20, 21, 22}, /*block_id=*/3, /*reuse_len=*/0);
+    decode_stream->setIsContextStream(false);
+    auto ctx_stream = make_ctx_stream({1, 2, 3, 4, 5, 6}, /*block_id=*/4, /*reuse_len=*/2);
+    TensorHolder mixed_holder;
+    auto         mixed = processor.gatherModelInput(StreamGroups({decode_stream, ctx_stream}), mixed_holder);
+    ASSERT_TRUE(mixed.ok()) << mixed.status().ToString();
+    EXPECT_TRUE(mixed->input_lengths.is_cuda());
+    EXPECT_TRUE(mixed->sequence_lengths.is_cuda());
+    EXPECT_TRUE(mixed->prefix_lengths.is_cuda());
+    ASSERT_TRUE(mixed->input_lengths_host.defined());
+    ASSERT_TRUE(mixed->sequence_lengths_host.defined());
+    ASSERT_TRUE(mixed->prefix_lengths_host.defined());
+    EXPECT_TRUE(mixed->input_lengths_host.is_cpu());
+    EXPECT_TRUE(mixed->sequence_lengths_host.is_cpu());
+    EXPECT_TRUE(mixed->prefix_lengths_host.is_cpu());
+    EXPECT_EQ(toVec<int32_t>(mixed->input_lengths_host), (std::vector<int32_t>{3, 4}));
+    EXPECT_EQ(toVec<int32_t>(mixed->sequence_lengths_host), (std::vector<int32_t>{2}));
+    EXPECT_EQ(toVec<int32_t>(mixed->prefix_lengths_host), (std::vector<int32_t>{2}));
+}
+#endif
+
 }  // namespace rtp_llm

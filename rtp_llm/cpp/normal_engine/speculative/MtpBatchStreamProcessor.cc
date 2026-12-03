@@ -1684,6 +1684,9 @@ void MtpBatchStreamProcessor::prepareDecodeDraftModelInput(const StreamGroups& s
         model_input.input_lengths     = emptyInt32OnCuda({0});
         model_input.sequence_lengths  = emptyInt32OnCuda({0});
         model_input.prefix_lengths    = emptyInt32OnCuda({0});
+        model_input.input_lengths_host.reset();
+        model_input.sequence_lengths_host.reset();
+        model_input.prefix_lengths_host.reset();
         model_input.lm_output_indexes = emptyInt32OnCuda({0});
         return;
     }
@@ -1711,6 +1714,9 @@ void MtpBatchStreamProcessor::prepareDecodeDraftModelInput(const StreamGroups& s
             model_input.sequence_lengths = committedLenToDraftDecodePosition(committed_len, host_holder);
             model_input.prefix_lengths   = model_input.sequence_lengths;
             model_input.input_lengths    = toCudaInt32(model_input.input_lengths, host_holder);
+            model_input.sequence_lengths_host.reset();
+            model_input.prefix_lengths_host.reset();
+            model_input.input_lengths_host.reset();
             if (device_positions) {
                 expandTargetVerifyPositionIds(stream_groups, model_input, model_input.prefix_lengths, 1);
             }
@@ -1750,6 +1756,9 @@ void MtpBatchStreamProcessor::prepareDecodeDraftModelInput(const StreamGroups& s
         model_input.sequence_lengths  = torch::cat(prefixes).contiguous();
         model_input.prefix_lengths    = model_input.sequence_lengths;
         model_input.input_lengths     = toCudaInt32(model_input.input_lengths, host_holder);
+        model_input.sequence_lengths_host.reset();
+        model_input.prefix_lengths_host.reset();
+        model_input.input_lengths_host.reset();
         model_input.lm_output_indexes = makeCudaInt32Range(batch_size);
         if (device_positions) {
             expandTargetVerifyPositionIds(stream_groups, model_input, model_input.prefix_lengths, 1);
@@ -1771,6 +1780,9 @@ void MtpBatchStreamProcessor::prepareDecodeDraftModelInput(const StreamGroups& s
         auto target_prefix_lengths    = toCudaInt32(model_input.sequence_lengths, host_holder);
         model_input.prefix_lengths    = target_prefix_lengths;
         model_input.sequence_lengths  = normalDecodePositionToDraftDecodePosition(target_prefix_lengths, host_holder);
+        model_input.input_lengths_host.reset();
+        model_input.prefix_lengths_host.reset();
+        model_input.sequence_lengths_host.reset();
         return;
     }
 
@@ -1788,6 +1800,9 @@ void MtpBatchStreamProcessor::prepareDecodeDraftModelInput(const StreamGroups& s
     auto target_prefix_lengths    = toCudaInt32(model_input.sequence_lengths, host_holder);
     model_input.prefix_lengths    = target_prefix_lengths;
     model_input.sequence_lengths  = normalDecodePositionToDraftDecodePosition(target_prefix_lengths, host_holder);
+    model_input.input_lengths_host.reset();
+    model_input.prefix_lengths_host.reset();
+    model_input.sequence_lengths_host.reset();
     model_input.lm_output_indexes = makeCudaInt32Range(static_cast<int64_t>(batch_size));
 }
 
@@ -1898,6 +1913,7 @@ bool MtpBatchStreamProcessor::gatherMtpDecodeModelInputFromDeviceState(const Str
     auto next_seq_len_gpu_concat = torch::cat(next_seq_len_slices_gpu, 0);
 
     model_input.prefix_lengths = (next_seq_len_gpu_concat - 1).to(torch::kInt32);
+    model_input.prefix_lengths_host.reset();
     // The device-state fast path returns directly from
     // prepareOneStepSpecDecodeModelInput. Expand the per-stream position here
     // so the two target-verify token rows also carry two position rows (three
@@ -1946,6 +1962,7 @@ void MtpBatchStreamProcessor::prepareOneStepSpecDecodeModelInput(const StreamGro
     auto propose_gpu     = torch::cat(propose_slices, 0).to(torch::kInt32);
 
     model_input.prefix_lengths = toCudaInt32(model_input.sequence_lengths, host_holder).clone();
+    model_input.prefix_lengths_host.reset();
     setVerifyPairInputs(
         model_input, interleaveTokenPairs(target_last_gpu, propose_gpu), batch_size, propose_step_ + 1, host_holder);
 }
@@ -2092,6 +2109,7 @@ void MtpBatchStreamProcessor::prepareDSparkTargetVerifyModelInput(const DSparkRo
             toCudaInt32(round_state.engram_windows, host_holder), verify.reshape({batch_size, propose_step_ + 1}));
     }
     model_input.prefix_lengths = round_state.committed_ends;
+    model_input.prefix_lengths_host.reset();
     setVerifyPairInputs(model_input, std::move(verify), batch_size, propose_step_ + 1, host_holder);
     model_input.combo_position_ids = mtp::expandDSparkPositionIds(round_state.position_bases, propose_step_ + 1);
     model_input.is_target_verify   = true;

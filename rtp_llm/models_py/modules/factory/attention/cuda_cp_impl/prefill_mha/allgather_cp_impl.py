@@ -29,6 +29,8 @@ from rtp_llm.models_py.modules.factory.attention.cuda_cp_impl.prefill_mha.cp_uti
 )
 from rtp_llm.models_py.modules.factory.attention.cuda_impl.py_flashinfer_mha import (
     get_py_flashinfer_workspace_buffer,
+    plan_flashinfer_wrapper_with_workspace_growth,
+    release_py_flashinfer_workspace_buffer,
 )
 
 
@@ -61,6 +63,7 @@ class PCPAllGatherAttnOp:
             kv_layout: KV cache layout ("NHD" or "HND")
         """
         super().__init__()
+        self.workspace_buffer: Optional[torch.Tensor] = None
         self.attn_inputs = attn_inputs
         self.attn_configs = attn_configs
         self.num_qo_heads = attn_configs.head_num
@@ -121,6 +124,18 @@ class PCPAllGatherAttnOp:
             },
         }
 
+    def __del__(self):
+        if self.workspace_buffer is not None:
+            release_py_flashinfer_workspace_buffer(self.workspace_buffer)
+            self.workspace_buffer = None
+
+    def _all_wrappers(self):
+        return (
+            self.prefill_wrappers["ragged"]["part0"],
+            self.prefill_wrappers["ragged"]["part1"],
+            self.prefill_wrappers["paged"]["prefix"],
+        )
+
     def support(self, attention_inputs: PyAttentionInputs) -> bool:
         return attention_inputs.is_prefill
 
@@ -164,16 +179,22 @@ class PCPAllGatherAttnOp:
         )
 
         if self.has_prefix:
-            plan_prefix_paged_attention(
-                self.prefill_wrappers["paged"]["prefix"],
-                cu_seqlens,
-                attention_inputs.prefix_lengths,
-                params,
-                num_qo_heads=self.num_qo_heads,
-                num_kv_heads=self.num_kv_heads,
-                head_dim=self.head_dim,
-                page_size=self.seq_size_per_block,
-                device=self.device,
+            prefix_wrapper = self.prefill_wrappers["paged"]["prefix"]
+            self.workspace_buffer = plan_flashinfer_wrapper_with_workspace_growth(
+                prefix_wrapper,
+                self.workspace_buffer,
+                lambda w=prefix_wrapper: plan_prefix_paged_attention(
+                    w,
+                    cu_seqlens,
+                    attention_inputs.prefix_lengths,
+                    params,
+                    num_qo_heads=self.num_qo_heads,
+                    num_kv_heads=self.num_kv_heads,
+                    head_dim=self.head_dim,
+                    page_size=self.seq_size_per_block,
+                    device=self.device,
+                ),
+                sibling_wrappers=self._all_wrappers(),
             )
         return params
 
@@ -234,17 +255,26 @@ class PCPAllGatherAttnOp:
                 + torch.cat(prefix_page_offsets)
             )
             last_page_len = [(p - 1) % page_size + 1 if p else 0 for p in prefixes]
-            self.prefill_wrappers["paged"]["prefix"].plan(
-                qo_indptr=qo_indptr,
-                paged_kv_indptr=torch.tensor(prefix_indptr, dtype=torch.int32),
-                paged_kv_indices=prefix_indices.to(self.device, dtype=torch.int32),
-                paged_kv_last_page_len=torch.tensor(last_page_len, dtype=torch.int32),
-                num_qo_heads=self.num_qo_heads,
-                num_kv_heads=self.num_kv_heads,
-                head_dim_qk=self.head_dim,
-                page_size=page_size,
-                causal=False,
-                q_data_type=self.q_data_type,
+            paged_kv_indptr = torch.tensor(prefix_indptr, dtype=torch.int32)
+            paged_kv_indices = prefix_indices.to(self.device, dtype=torch.int32)
+            paged_kv_last_page_len = torch.tensor(last_page_len, dtype=torch.int32)
+            prefix_wrapper = self.prefill_wrappers["paged"]["prefix"]
+            self.workspace_buffer = plan_flashinfer_wrapper_with_workspace_growth(
+                prefix_wrapper,
+                self.workspace_buffer,
+                lambda w=prefix_wrapper: w.plan(
+                    qo_indptr=qo_indptr,
+                    paged_kv_indptr=paged_kv_indptr,
+                    paged_kv_indices=paged_kv_indices,
+                    paged_kv_last_page_len=paged_kv_last_page_len,
+                    num_qo_heads=self.num_qo_heads,
+                    num_kv_heads=self.num_kv_heads,
+                    head_dim_qk=self.head_dim,
+                    page_size=page_size,
+                    causal=False,
+                    q_data_type=self.q_data_type,
+                ),
+                sibling_wrappers=self._all_wrappers(),
             )
 
         return _ShardedCachePlan(
@@ -268,15 +298,27 @@ class PCPAllGatherAttnOp:
             "causal": True,
             "q_data_type": self.q_data_type,
         }
-        self.prefill_wrappers["ragged"]["part0"].plan(
-            qo_indptr=qo_indptr,
-            kv_indptr=kv_indptr_part0,
-            **common_params,
+        part0_wrapper = self.prefill_wrappers["ragged"]["part0"]
+        self.workspace_buffer = plan_flashinfer_wrapper_with_workspace_growth(
+            part0_wrapper,
+            self.workspace_buffer,
+            lambda w=part0_wrapper: w.plan(
+                qo_indptr=qo_indptr,
+                kv_indptr=kv_indptr_part0,
+                **common_params,
+            ),
+            sibling_wrappers=self._all_wrappers(),
         )
-        self.prefill_wrappers["ragged"]["part1"].plan(
-            qo_indptr=qo_indptr,
-            kv_indptr=kv_indptr_part1,
-            **common_params,
+        part1_wrapper = self.prefill_wrappers["ragged"]["part1"]
+        self.workspace_buffer = plan_flashinfer_wrapper_with_workspace_growth(
+            part1_wrapper,
+            self.workspace_buffer,
+            lambda w=part1_wrapper: w.plan(
+                qo_indptr=qo_indptr,
+                kv_indptr=kv_indptr_part1,
+                **common_params,
+            ),
+            sibling_wrappers=self._all_wrappers(),
         )
 
     def forward(

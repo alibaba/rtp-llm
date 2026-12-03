@@ -60,6 +60,8 @@ class LayerNorm(BaseLayerNorm):
 
 
 class RMSNorm(BaseNorm):
+    is_rms_norm: bool = True
+
     def __init__(self, weight: torch.Tensor, eps: float = 1e-6):
         super().__init__(weight, eps)
 
@@ -72,8 +74,12 @@ class RMSNorm(BaseNorm):
 
 
 class RMSResNorm(BaseResNorm):
-    def __init__(self, weight: torch.Tensor, eps: float = 1e-6):
+    def __init__(
+        self, weight: torch.Tensor, eps: float = 1e-6, hadamard_16: bool = False
+    ):
         super().__init__(weight, eps)
+        if hadamard_16:
+            raise NotImplementedError("hadamard_16 is only supported on CUDA")
 
     def forward(
         self, hidden_states: torch.Tensor, residual: torch.Tensor
@@ -173,6 +179,9 @@ class AddBiasResLayerNormTorch(BaseAddBiasResLayerNorm):
 
 
 class QKRMSNorm(nn.Module):
+    enable_pdl: bool = False
+    supports_split_qkv: bool = False
+
     def __init__(
         self,
         q_weight: torch.Tensor,
@@ -211,6 +220,9 @@ class QKRMSNorm(nn.Module):
 
 
 class FusedQKRMSNorm(nn.Module):
+    enable_pdl: bool = False
+    supports_split_qkv: bool = False
+
     def __init__(
         self,
         q_weight: torch.Tensor,

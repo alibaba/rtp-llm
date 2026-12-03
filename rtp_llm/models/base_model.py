@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import importlib.metadata
 import json
@@ -76,7 +77,33 @@ def _package_version(name: str) -> str:
         return "absent"
 
 
+def _resolve_model_parallelism_config(
+    model_config: ModelConfig, parallelism_config: ParallelismConfig
+) -> ParallelismConfig:
+    """Replicate shared-expert FFN weights per rank (`ffn_tp_size=1`) when enabled in EP mode."""
+    if not model_config.shared_expert_replicated:
+        return parallelism_config
+    moe_style = int(model_config.moe_style or 0)
+    moe_layers = list(model_config.moe_layer_index or [])
+    num_layers = int(model_config.num_layers or 0)
+    if moe_style not in (1, 2) or num_layers <= 0 or len(moe_layers) != num_layers:
+        raise ValueError(
+            "shared_expert_replicated requires all layers to be MoE layers "
+            f"(got moe_style={moe_style}, moe_layers={len(moe_layers)}, num_layers={num_layers})"
+        )
+    if parallelism_config.ep_size <= 1 or parallelism_config.get_ffn_tp_size() <= 1:
+        return parallelism_config
+    resolved = copy.deepcopy(parallelism_config)
+    # ParallelismConfig's pickle state omits local_rank. Preserve the selected
+    # device when making a model-owned copy instead of restoring rank zero.
+    resolved.local_rank = parallelism_config.local_rank
+    resolved.ffn_tp_size = 1
+    resolved.ffn_tp_rank = 0
+    return resolved
+
+
 class BaseModel(object):
+    supports_qwen3_next_mtp_weight_sharing: bool = False
 
     # Independent configuration objects
     model_config: ModelConfig
@@ -115,7 +142,9 @@ class BaseModel(object):
             merge_lora: Whether to merge LoRA weights
         """
         self.model_config = model_config
-        self.parallelism_config = parallelism_config
+        self.parallelism_config = _resolve_model_parallelism_config(
+            model_config, parallelism_config
+        )
         self.hw_kernel_config = hw_kernel_config
         self.kv_cache_config = kv_cache_config
         self.fmha_config = fmha_config
@@ -139,6 +168,7 @@ class BaseModel(object):
         # a draft must never silently become an owner during reload/update.
         self._weight_alias_owner: Optional["BaseModel"] = None
         self._weight_alias_names: tuple[str, ...] = ()
+        self._lm_head_quant_source: Optional[torch.Tensor] = None
 
         self.linear_bias_slopes: Optional[torch.Tensor] = None
         self.prefix_tokens: Optional[torch.Tensor] = None
@@ -240,7 +270,12 @@ class BaseModel(object):
         # record device string for later use (e.g., WeightManager, python model init)
         self.device = device
         aliases = self._resolve_global_weight_aliases()
-        self.weight: ModelWeights = self._resident_or_loaded_weights(device, aliases)
+        try:
+            self.weight: ModelWeights = self._resident_or_loaded_weights(
+                device, aliases
+            )
+        finally:
+            self._lm_head_quant_source = None
         self._load_custom_module()
 
         # 清理checkpoint加载过程中使用的临时资源，释放host内存
@@ -258,7 +293,9 @@ class BaseModel(object):
             # Off means this start neither uses nor contacts the store: records published
             # by earlier runs keep their memory until the user drops or stops them.
             return self.model_weights_loader.load_weights(
-                device=device, global_weight_aliases=aliases
+                device=device,
+                global_weight_aliases=aliases,
+                lm_head_quant_source=self._lm_head_quant_source,
             )
         self._resident_weights = self._create_resident_weights()
         # A draft exists only on the last PP stage and already uses SCRATCH there;
@@ -282,10 +319,16 @@ class BaseModel(object):
             self._resident_weights = None
         if self._resident_weights is None:
             weights = self.model_weights_loader.load_weights(
-                device=device, global_weight_aliases=aliases
+                device=device,
+                global_weight_aliases=aliases,
+                lm_head_quant_source=self._lm_head_quant_source,
             )
         else:
             # The routing tables are rebuilt from the configured placement on every start.
+            if self._lm_head_quant_source is not None:
+                self.model_weights_loader._lm_head_quant_source = (
+                    self._lm_head_quant_source
+                )
             weights = self._resident_weights.attach_or_load_weights(
                 self.model_weights_loader,
                 device,
@@ -385,6 +428,7 @@ class BaseModel(object):
                 else ""
             ),
             "enable_fp32_lm_head": str(config.enable_fp32_lm_head),
+            "quantize_draft_lm_head": str(config.quantize_draft_lm_head),
             "normalize_lm_head_weight": str(config.normalize_lm_head_weight),
             "output_vocab_ids": hashlib.sha256(
                 json.dumps(list(config.output_vocab_ids)).encode()
@@ -502,6 +546,7 @@ class BaseModel(object):
         resident_weights_config: Optional[ResidentWeightsConfig] = None,
         weight_alias_owner: Optional["BaseModel"] = None,
         weight_alias_names: Sequence[str] = (),
+        lm_head_quant_source: Optional[torch.Tensor] = None,
     ) -> "BaseModel":
         """Create model from independent configuration objects.
 
@@ -538,6 +583,7 @@ class BaseModel(object):
             )
         model._weight_alias_owner = weight_alias_owner
         model._weight_alias_names = tuple(weight_alias_names)
+        model._lm_head_quant_source = lm_head_quant_source
 
         import os
 
@@ -658,10 +704,14 @@ class BaseModel(object):
         return self.model_config.mm_model_config.is_multimodal
 
     def _load_model_weights(self):
-        self.weight: ModelWeights = self.model_weights_loader.load_weights(
-            device=self._get_device_str(),
-            global_weight_aliases=self._resolve_global_weight_aliases(),
-        )
+        try:
+            self.weight: ModelWeights = self.model_weights_loader.load_weights(
+                device=self._get_device_str(),
+                global_weight_aliases=self._resolve_global_weight_aliases(),
+                lm_head_quant_source=self._lm_head_quant_source,
+            )
+        finally:
+            self._lm_head_quant_source = None
 
     @timer_wrapper(description="load custom module")
     def _load_custom_module(self):

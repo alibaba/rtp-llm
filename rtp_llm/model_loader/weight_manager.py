@@ -12,6 +12,7 @@ from rtp_llm.model_loader.model_weight_info import ModelWeights
 
 # Assuming these imports are from your project and accessible
 from rtp_llm.model_loader.weight_module import WeightModule
+from rtp_llm.utils.model_weight import W
 
 from .tipc import CudaIpcHelper, SharedMemIpcMeta, SharedMemoryIPCHelper
 
@@ -150,6 +151,15 @@ class WeightManager:
         else:
             return None
 
+    @staticmethod
+    def _requires_restart_for_update(tensor: torch.Tensor | None) -> bool:
+        if tensor is None:
+            return False
+        try:
+            return bool(tensor._rtp_requires_restart_for_update)
+        except AttributeError:
+            return False
+
     def update(self, req: dict[str, str]) -> None:
         """
         Receives an Inter-Process Communication (IPC) tensor description and
@@ -212,10 +222,20 @@ class WeightManager:
             internal_name = rename_function(req["name"])
             if layer_id is not None and 0 <= layer_id < len(self._weights.weights):
                 destination = self._weights.weights[layer_id].get(internal_name)
-                if getattr(destination, "_rtp_requires_restart_for_update", False):
+                if self._requires_restart_for_update(destination):
                     raise PermissionError(
                         f"shared projection {internal_name!r} requires a service restart to update"
                     )
+        else:
+            internal_name = rename_function(req["name"])
+            destination = self._weights.get_global_weight_or_none(internal_name)
+            if self._requires_restart_for_update(destination) or (
+                internal_name == W.lm_head
+                and self._weights.get_global_weight_or_none(W.lm_head_s) is not None
+            ):
+                raise PermissionError(
+                    f"global weight {internal_name!r} requires a service restart to update"
+                )
         method: str = req["method"]
         desc: str = req["desc"]
         name: str = req["name"]

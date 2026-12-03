@@ -45,6 +45,21 @@ class GenericMoeLayer(nn.Module):
     """Generic MoE layer supporting both Qwen3 and internal model."""
 
     _shared_mlp_cls = None
+    layer_idx: int = 0
+    is_moe_layer: bool = False
+    is_dense_mlp: bool = False
+    supports_quantized_input_forward: bool = False
+    needs_quantized_bf16_input: bool = False
+    tp_all_reduce = staticmethod(all_reduce)
+
+    def supports_forward_quantized_ue8m0(self, m: int, k: int) -> bool:
+        return False
+
+    def supports_forward_quantized_fp32(self, m: int, k: int) -> bool:
+        return False
+
+    def clone_for_cuda_graph(self, *, share_mega_buf: bool = False):
+        return self
 
     def __init__(
         self,
@@ -57,9 +72,20 @@ class GenericMoeLayer(nn.Module):
         hw_kernel_config: Optional["HWKernelConfig"] = None,
         linear_factory=None,
         layer_id: int = -1,
+        layer_idx: Optional[int] = None,
     ):
         super().__init__()
-        self.layer_id = layer_id
+        if layer_idx is not None:
+            self.layer_idx = layer_idx
+        elif layer_id >= 0:
+            self.layer_idx = layer_id
+        elif "layer_idx" not in self.__dict__:
+            self.layer_idx = type(self).layer_idx
+        self.layer_id = (
+            layer_id
+            if layer_id >= 0
+            else (layer_idx if layer_idx is not None else -1)
+        )
         self.linear_factory = linear_factory or LinearFactory
         self.config = config
         self.parallelism_config = parallelism_config
@@ -125,14 +151,23 @@ class GenericMoeLayer(nn.Module):
             self.shared_expert_gate = None
             self.sigmoid_gate_scale_add = None
 
-        self.use_ep_shared_allreduce = (
-            self.shared_expert is not None and self.ffn_tp_size > 1 and self.ep_size > 1
-        )
         self.use_unified_tp_allreduce = (
             self.shared_expert is not None
             and self.ffn_tp_size > 1
-            and self.ep_size == 1
+            and (
+                self.ep_size == 1
+                or (
+                    self.parallelism_config.dp_size == 1
+                    and self.ep_size == self.ffn_tp_size
+                )
+            )
             and self._supports_unified_tp_allreduce()
+        )
+        self.use_ep_shared_allreduce = (
+            self.shared_expert is not None
+            and self.ffn_tp_size > 1
+            and self.ep_size > 1
+            and not self.use_unified_tp_allreduce
         )
         logger.debug(
             "MoE unified TP all-reduce %s (backend=%s, ffn_tp_size=%d, ep_size=%d)",
@@ -242,11 +277,22 @@ class GenericMoeLayer(nn.Module):
         x_scale: Optional[torch.Tensor] = None,
         expert_load: Optional[ExpertLoadContext] = None,
     ) -> torch.Tensor:
-        experts_output = self._forward_routed(hidden_states, expert_load)
+        if x_fp8 is not None and x_scale is not None:
+            experts_output = self._forward_routed(
+                hidden_states, x_fp8=x_fp8, x_scale=x_scale, expert_load=expert_load
+            )
+        else:
+            experts_output = self._forward_routed(
+                hidden_states, expert_load=expert_load
+            )
         return self._add_shared_expert(hidden_states, experts_output, x_fp8, x_scale)
 
     def _forward_routed(
-        self, hidden_states: torch.Tensor, expert_load: Optional[ExpertLoadContext] = None
+        self,
+        hidden_states: torch.Tensor,
+        x_fp8: Optional[torch.Tensor] = None,
+        x_scale: Optional[torch.Tensor] = None,
+        expert_load: Optional[ExpertLoadContext] = None,
     ) -> torch.Tensor:
         topk_ids, topk_weights = self._route(hidden_states)
         # In pure-TP mode both the routed experts and the shared expert produce
@@ -254,6 +300,11 @@ class GenericMoeLayer(nn.Module):
         # path separately.  This is especially important for decode, where the
         # hidden dimension is small enough that collective launch latency
         # dominates the payload transfer.
+        fused_kwargs = (
+            {"a1_fp8": x_fp8, "a1_scale": x_scale}
+            if x_fp8 is not None and x_scale is not None and self.fused_moe.router.supports_prequantized_ue8m0_input
+            else {}
+        )
         experts_output = self.fused_moe(
             hidden_states=hidden_states,
             topk_weights=topk_weights,
@@ -261,6 +312,7 @@ class GenericMoeLayer(nn.Module):
             activation="SiGLU",
             skip_tp_allreduce=self.use_unified_tp_allreduce,
             expert_load=expert_load,
+            **fused_kwargs,
         )
         return experts_output
 
@@ -290,20 +342,20 @@ class GenericMoeLayer(nn.Module):
                 experts_output = self._merge_shared_expert_output(
                     hidden_states, experts_output, shared_expert_output
                 )
-                experts_output = getattr(self, "tp_all_reduce", all_reduce)(
+                experts_output = self.tp_all_reduce(
                     experts_output, group=Group.TP
                 )
             elif self.use_ep_shared_allreduce:
                 # EP mode: routed expert output is already complete
                 # (EP combine via all_to_all / all_gather aggregated across ranks).
-                # Only the shared expert output is TP-partial and needs all_reduce.
-                shared_expert_output = self._gate_shared_expert_output(
-                    hidden_states, shared_expert_output
-                )
-                shared_expert_output = getattr(self, "tp_all_reduce", all_reduce)(
+                # Only the shared expert output is TP-partial: reduce it first so
+                # the gate + residual merge runs in one fused kernel.
+                shared_expert_output = self.tp_all_reduce(
                     shared_expert_output, group=Group.TP
                 )
-                experts_output = experts_output + shared_expert_output
+                experts_output = self._merge_shared_expert_output(
+                    hidden_states, experts_output, shared_expert_output
+                )
             else:
                 # Fallback path: each path is already complete independently.
                 # This includes ffn_tp_size == 1 and routers that retain their
@@ -385,6 +437,7 @@ class GenericMoeDecoderLayer(nn.Module):
                 enable_cuda_graph=enable_cuda_graph,
                 hw_kernel_config=hw_kernel_config,
                 layer_id=layer_idx,
+                layer_idx=layer_idx,
             )
 
         # 使用 RMSResNorm 来 fuse residual add 和 layernorm

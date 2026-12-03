@@ -23,6 +23,29 @@ def _get_flashinfer_sm90_fp8_gemm():
         return None
 
 
+def _get_fp8_blockscale_gemm_runner_sm90():
+    try:
+        from flashinfer.gemm.gemm_base import get_fp8_blockscale_gemm_runner_sm90
+
+        return get_fp8_blockscale_gemm_runner_sm90()
+    except Exception:
+        return None
+
+
+# runner_fp8_fp8_->gemm only validates workspace_ != nullptr and never writes to it,
+# so sharing a tiny pre-allocated buffer avoids 85-608 MiB per-call allocations in CUDA graphs.
+_FP8_DUMMY_WORKSPACE_BY_DEVICE: dict[int, torch.Tensor] = {}
+
+
+def _get_dummy_workspace(device: torch.device) -> torch.Tensor:
+    dev_idx = 0 if device.index is None else int(device.index)
+    ws = _FP8_DUMMY_WORKSPACE_BY_DEVICE.get(dev_idx)
+    if ws is None:
+        ws = torch.empty(256, dtype=torch.uint8, device=device)
+        _FP8_DUMMY_WORKSPACE_BY_DEVICE[dev_idx] = ws
+    return ws
+
+
 class CudaFp8FlashinferLinear(LinearBase):
     """CUDA FP8 block-scaled Linear using flashinfer's SM90 kernel."""
 
@@ -67,6 +90,7 @@ class CudaFp8FlashinferLinear(LinearBase):
                 "flashinfer.gemm.fp8_blockscale_gemm_sm90 is unavailable. "
                 "Install flashinfer with the SM90 FP8 block-scale GEMM module."
             )
+        self._fi_runner = _get_fp8_blockscale_gemm_runner_sm90()
 
         self.weight = weight
         self.weight_scales = weight_scales
@@ -118,9 +142,41 @@ class CudaFp8FlashinferLinear(LinearBase):
 
         if not self.weight_scales.is_contiguous():
             self.weight_scales = self.weight_scales.contiguous()
+        if self._fi_runner is not None and self.weight.is_cuda:
+            _get_dummy_workspace(self.weight.device)
+
+    def forward_quantized(
+        self, input_fp8: torch.Tensor, input_scales: torch.Tensor
+    ) -> torch.Tensor:
+        """Execute FlashInfer SM90 FP8 block-scale GEMM on pre-quantized FP8 input."""
+        M = input_fp8.shape[0]
+        output = torch.empty(M, self.N, dtype=torch.bfloat16, device=input_fp8.device)
+        if (
+            self._fi_runner is not None
+            and input_fp8.dtype == torch.float8_e4m3fn
+            and self.weight.dtype == torch.float8_e4m3fn
+            and input_scales is not None
+            and input_scales.dtype == torch.float32
+            and self.weight_scales.dtype == torch.float32
+        ):
+            dummy_ws = _get_dummy_workspace(input_fp8.device)
+            self._fi_runner.configure_workspace(dummy_ws)
+            self._fi_runner.run_gemm(
+                input_fp8, self.weight, output, input_scales, self.weight_scales
+            )
+        else:
+            self._fi_gemm(
+                input_fp8,
+                self.weight,
+                input_scales,
+                self.weight_scales,
+                out=output,
+            )
+        if self.bias is not None:
+            output = output + self.bias.to(output.dtype)
+        return output
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        M = input.shape[0]
         if input.dtype == torch.bfloat16:
             input_fp8, input_scales = sgl_per_token_group_quant_fp8(
                 input,
@@ -134,14 +190,4 @@ class CudaFp8FlashinferLinear(LinearBase):
             input_fp8 = input
             input_scales = self.input_scales
 
-        output = torch.empty(M, self.N, dtype=torch.bfloat16, device=input.device)
-        self._fi_gemm(
-            input_fp8,
-            self.weight,
-            input_scales,
-            self.weight_scales,
-            out=output,
-        )
-        if self.bias is not None:
-            output = output + self.bias.to(output.dtype)
-        return output
+        return self.forward_quantized(input_fp8, input_scales)

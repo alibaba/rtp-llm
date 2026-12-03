@@ -80,6 +80,21 @@ class QuantizationConfig(ABC):
         self._group_size = group_size
         self._is_quanted = is_quanted
         self.exclude_modules: set = set()
+        self.mixed_attention: bool = False
+        self.hybrid_attn_quant_method: Optional[str] = None
+        self.supported_model_types: Optional[Tuple[str, ...]] = None
+        self.quantize_lm_head_fp8: bool = False
+        self.nvfp4_hadamard_block_size: Optional[int] = None
+        self.nvfp4_hadamard_modules: Optional[Tuple[str, ...]] = None
+        self.scale_fmt: Optional[str] = None
+        self._scale_suffix: str = ".weight_scale"
+
+    @property
+    def scale_suffix(self) -> str:
+        return self._scale_suffix
+
+    def is_module_excluded(self, name: str) -> Optional[bool]:
+        return None
 
     @property
     def bits(self):
@@ -129,11 +144,15 @@ class QuantizationConfig(ABC):
 
     @classmethod
     def from_config(cls, config: Dict[str, Any]):
+        method = config.get(
+            "method", config.get("quant_algo", config.get("quant_method"))
+        )
+        if type(method) is not str:
+            raise ValueError(
+                f"config: {config}'s method is not support in {cls._registry.keys()}"
+            )
         for _, c in cls._registry.items():
-            if (
-                c.get_method().upper()
-                == config.get("method", config.get("quant_algo")).upper()
-            ):
+            if c.get_method().upper() == method.upper():
                 return c._from_config(config)
         raise ValueError(
             f"config: {config}'s method is not support in {cls._registry.keys()}"
@@ -345,16 +364,19 @@ class QuantizationConfig(ABC):
         if quant_method == "modelopt":
             exclude_modules = set(quant_config.get("ignore", []) or [])
             exclude_modules.update(quant_config.get("exclude", []) or [])
+            exclude_modules.update(quant_config.get("exclude_modules", []) or [])
 
-            text_config = config_json.get("text_config")
-            if (
-                isinstance(text_config, dict)
-                and "full_attention_interval" in text_config
-            ):
-                full_attention_interval = text_config["full_attention_interval"]
+            if "mixed_attention" in quant_config:
+                mixed_attention = bool(quant_config["mixed_attention"])
             else:
-                full_attention_interval = config_json.get("full_attention_interval", 0)
-            mixed_attention = full_attention_interval != 0
+                text_config = config_json.get("text_config")
+                if type(text_config) is dict and "full_attention_interval" in text_config:
+                    full_attention_interval = text_config["full_attention_interval"]
+                else:
+                    full_attention_interval = config_json.get(
+                        "full_attention_interval", 0
+                    )
+                mixed_attention = full_attention_interval != 0
 
             if "config_groups" in quant_config:
                 config_groups = quant_config["config_groups"]
@@ -379,6 +401,15 @@ class QuantizationConfig(ABC):
                             "mixed_attention": mixed_attention,
                             "exclude_modules": exclude_modules,
                             "scale_fmt": quant_config.get("scale_fmt", None),
+                            "hybrid_attn_quant_method": quant_config.get(
+                                "hybrid_attn_quant_method", None
+                            ),
+                            "nvfp4_hadamard_block_size": quant_config.get(
+                                "nvfp4_hadamard_block_size", None
+                            ),
+                            "nvfp4_hadamard_modules": quant_config.get(
+                                "nvfp4_hadamard_modules", None
+                            ),
                         }
                     )
             else:
@@ -408,8 +439,40 @@ class QuantizationConfig(ABC):
                         "mixed_attention": mixed_attention,
                         "exclude_modules": exclude_modules,
                         "scale_fmt": quant_config.get("scale_fmt", None),
+                        "hybrid_attn_quant_method": quant_config.get(
+                            "hybrid_attn_quant_method", None
+                        ),
+                        "nvfp4_hadamard_block_size": quant_config.get(
+                            "nvfp4_hadamard_block_size", None
+                        ),
+                        "nvfp4_hadamard_modules": quant_config.get(
+                            "nvfp4_hadamard_modules", None
+                        ),
                     }
                 )
+
+        if quant_method == "w4a8_mxfp4":
+            exclude_modules = set(quant_config.get("ignore", []) or [])
+            exclude_modules.update(quant_config.get("exclude", []) or [])
+            exclude_modules.update(quant_config.get("exclude_modules", []) or [])
+            bits = int(quant_config.get("bits", 4))
+            group_size = int(quant_config.get("group_size", 32))
+            scale_suffix = quant_config.get(
+                "scale_suffix", W4a8Mxfp4QuantConfig.DEFAULT_SCALE_SUFFIX
+            )
+            return W4a8Mxfp4QuantConfig.from_config(
+                {
+                    "bits": bits,
+                    "method": W4a8Mxfp4QuantConfig.get_method(),
+                    "group_size": group_size,
+                    "is_quanted": True,
+                    "scale_suffix": scale_suffix,
+                    "exclude_modules": exclude_modules,
+                    "hybrid_attn_quant_method": quant_config.get(
+                        "hybrid_attn_quant_method", None
+                    ),
+                }
+            )
 
         normalized_config = {
             "bits": bits,
@@ -852,7 +915,13 @@ class ModelOptFp4Config(QuantizationConfig):
 
     SUPPORTED_HYBRID_ATTN_METHODS = ("FP8_PER_BLOCK",)
 
-    def __init__(self, bits: int, group_size: int, is_quanted: bool, **kwargs: Any):
+    def __init__(
+        self,
+        bits: int = 4,
+        group_size: int = 16,
+        is_quanted: bool = True,
+        **kwargs: Any,
+    ):
         super().__init__(bits=bits, group_size=group_size, is_quanted=is_quanted)
         self.model_recipe = kwargs.get("model_recipe", None)
         self.dense_storage = kwargs.get("dense_storage", "fp8")
@@ -886,7 +955,21 @@ class ModelOptFp4Config(QuantizationConfig):
             self.hybrid_attn_quant_method = method_norm
         else:
             self.hybrid_attn_quant_method = None
-        self.exclude_modules = set(kwargs.get("exclude_modules", []))
+        exclude_modules = set(kwargs.get("exclude_modules") or [])
+        exclude_modules.update(kwargs.get("ignore") or [])
+        exclude_modules.update(kwargs.get("exclude") or [])
+        self.exclude_modules = exclude_modules
+        hadamard_block_size = kwargs.get("nvfp4_hadamard_block_size", None)
+        if hadamard_block_size is not None and type(hadamard_block_size) is not bool:
+            hadamard_block_size = int(hadamard_block_size)
+        self.nvfp4_hadamard_block_size = hadamard_block_size
+        hadamard_modules = kwargs.get("nvfp4_hadamard_modules", None)
+        if type(hadamard_modules) in (list, tuple):
+            self.nvfp4_hadamard_modules = tuple(str(m) for m in hadamard_modules)
+        elif type(hadamard_modules) is str:
+            self.nvfp4_hadamard_modules = (hadamard_modules,)
+        else:
+            self.nvfp4_hadamard_modules = None
 
     @classmethod
     def get_method(cls) -> str:
@@ -905,6 +988,64 @@ class ModelOptFp4Config(QuantizationConfig):
     @classmethod
     def _from_config(cls, config: Dict[str, Any]) -> "QuantizationConfig":
         return ModelOptFp4Config(**config)
+
+
+class W4a8Mxfp4QuantConfig(QuantizationConfig):
+    """W4A8 MXFP4 configuration for DeepGEMM fp8_fp4_gemm_nt (1x128 UE8M0 FP8 act x 1x32 UE8M0 E2M1 weight)."""
+
+    DEFAULT_SCALE_SUFFIX = ".weight_scale"
+    SUPPORTED_HYBRID_ATTN_METHODS = ("FP8_PER_BLOCK",)
+
+    def __init__(
+        self,
+        bits: int = 4,
+        group_size: int = 32,
+        is_quanted: bool = True,
+        **kwargs: Any,
+    ):
+        assert (
+            bits == 4 and group_size == 32
+        ), f"invalid W4A8_MXFP4 params: bits={bits}, group_size={group_size}"
+        super().__init__(bits=bits, group_size=group_size, is_quanted=is_quanted)
+        self._scale_suffix = kwargs.get("scale_suffix", self.DEFAULT_SCALE_SUFFIX)
+        hybrid_attn_quant_method = kwargs.get("hybrid_attn_quant_method", None)
+        if hybrid_attn_quant_method is not None:
+            method_norm = str(hybrid_attn_quant_method).upper()
+            if method_norm not in self.SUPPORTED_HYBRID_ATTN_METHODS:
+                raise ValueError(
+                    f"hybrid_attn_quant_method={hybrid_attn_quant_method} is not "
+                    f"supported. Supported: {self.SUPPORTED_HYBRID_ATTN_METHODS}"
+                )
+            self.hybrid_attn_quant_method = method_norm
+        else:
+            self.hybrid_attn_quant_method = None
+        exclude_modules = set(kwargs.get("exclude_modules") or [])
+        exclude_modules.update(kwargs.get("ignore") or [])
+        exclude_modules.update(kwargs.get("exclude") or [])
+        self.exclude_modules = exclude_modules
+
+    @classmethod
+    def get_method(cls) -> str:
+        return "W4A8_MXFP4"
+
+    @classmethod
+    def get_algo(cls) -> str:
+        # C++ QuantAlgo encodes W4A8 with group_size=32 and per-token dynamic FP8 activations.
+        return "w4a8_int4_per_channel"
+
+    @property
+    def scale_suffix(self) -> str:
+        return self._scale_suffix
+
+    def get_supported_compute_dtypes(self) -> List[torch.dtype]:
+        return [torch.bfloat16]
+
+    def get_supported_kv_cache_dtypes(self) -> List[torch.dtype]:
+        return [torch.float16, torch.bfloat16, torch.float8_e4m3fn]
+
+    @classmethod
+    def _from_config(cls, config: Dict[str, Any]) -> "QuantizationConfig":
+        return W4a8Mxfp4QuantConfig(**config)
 
 
 class W4a8Int4PerChannelQuantConfig(QuantizationConfig):
@@ -1115,6 +1256,9 @@ DEFAULT_MODELOPT_FP4_HYBRID_FP8_PER_BLOCK_QUANT_CONFIG = ModelOptFp4Config(
     is_quanted=False,
     hybrid_attn_quant_method="FP8_PER_BLOCK",
 )
+DEFAULT_W4A8_MXFP4_QUANT_CONFIG = W4a8Mxfp4QuantConfig(
+    bits=4, group_size=32, is_quanted=True
+)
 
 DEFAULT_W4A8_INT4_PER_CHANNEL_QUANT_CONFIG = W4a8Int4PerChannelQuantConfig(
     bits=4, group_size=128, is_quanted=False
@@ -1145,6 +1289,7 @@ preset_quant_config = {
     "FP8_PER_CHANNEL_QUARK": DEFAULT_FP8_PER_CHANNEL_QUARK_QUANT_CONFIG,
     "QUARKMXFP4": DEFAULT_QUARK_MXFP4_QUANT_CONFIG,
     "MODELOPT_FP4": DEFAULT_MODELOPT_FP4_QUANT_CONFIG,
+    "W4A8_MXFP4": DEFAULT_W4A8_MXFP4_QUANT_CONFIG,
     "QWEN4_FP8_NVFP4": DEFAULT_QWEN4_FP8_NVFP4_QUANT_CONFIG,
     "MODELOPT_FP4_HYBRID_FP8_PER_BLOCK": (
         DEFAULT_MODELOPT_FP4_HYBRID_FP8_PER_BLOCK_QUANT_CONFIG

@@ -7,6 +7,7 @@ from rtp_llm.device.device_type import DeviceType, get_device_type
 from rtp_llm.models_py.distributed.collective_torch import Group, all_reduce
 from rtp_llm.models_py.modules.factory import LinearFactory
 from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import FMHAImplBase
+from rtp_llm.models_py.triton_kernels.common.layernorm_gated import fused_sigmoid_mul
 from rtp_llm.ops import AttentionConfigs, HWKernelConfig, ParallelismConfig
 from rtp_llm.ops.compute_ops import LayerKVCache
 from rtp_llm.utils.model_weight import W
@@ -19,6 +20,11 @@ else:
 
 
 class CausalAttention(nn.Module):
+    supports_quantized_input_forward: bool = False
+    supports_skip_allreduce: bool = False
+
+    def clone_for_cuda_graph(self):
+        return self
 
     def __init__(
         self,
@@ -80,6 +86,7 @@ class CausalAttention(nn.Module):
         fmha_impl: FMHAImplBase,
         kv_cache: Optional[LayerKVCache],
         gate: Optional[torch.Tensor] = None,
+        skip_allreduce: bool = False,
     ) -> torch.Tensor:
         input_shape = hidden_states.shape[:-1]
         qkv = self.qkv_proj(hidden_states)
@@ -88,8 +95,8 @@ class CausalAttention(nn.Module):
         attn_output = fmha_impl.forward(qkv, kv_cache, self.layer_idx)
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         if gate is not None:
-            attn_output = attn_output * torch.sigmoid(gate)
+            attn_output = fused_sigmoid_mul(attn_output, gate)
         output = self.o_proj(attn_output)
-        if self.tp_size > 1:
+        if not skip_allreduce and self.tp_size > 1:
             output = all_reduce(output, group=Group.TP)
         return output

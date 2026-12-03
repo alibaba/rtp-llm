@@ -44,6 +44,17 @@ bool isExplicitGrammarParseError(const std::runtime_error& error) {
     std::transform(message.begin(), message.end(), message.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
+    // Resource exhaustion must stay transient (never cached as invalid input).
+    constexpr const char* oom_markers[] = {
+        "bad_alloc",
+        "out of memory",
+        "cannot allocate memory",
+    };
+    if (std::any_of(std::begin(oom_markers), std::end(oom_markers), [&message](const char* marker) {
+            return message.find(marker) != std::string::npos;
+        })) {
+        return false;
+    }
     constexpr const char* markers[] = {
         "invalid json",
         "json parse",
@@ -73,6 +84,11 @@ bool isExplicitGrammarParseError(const std::runtime_error& error) {
         "structural tag parsing error",
         "structural tag syntax error",
         "structural tag lexer error",
+        "json_schema_converter.cc:",
+        "enum array must not be empty",
+        "invalid schema",
+        "unsupported schema",
+        "must not be empty",
     };
     return std::any_of(std::begin(markers), std::end(markers), [&message](const char* marker) {
         return message.find(marker) != std::string::npos;

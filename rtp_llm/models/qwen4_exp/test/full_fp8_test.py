@@ -519,7 +519,13 @@ class QwenAttentionFp8RuntimeTest(unittest.TestCase):
             spec.loader.exec_module(module)
         names = [args[0].__name__ for args, _ in register.call_args_list]
         self.assertEqual(
-            names, ["CudaF16Linear", "CudaFp8PerTensorLinear", "CudaFp8GEMMLinear"]
+            names,
+            [
+                "CudaF16Linear",
+                "CudaW4A8Fp4DeepGEMMLinear",
+                "CudaFp8PerTensorLinear",
+                "CudaFp8GEMMLinear",
+            ],
         )
 
 

@@ -185,7 +185,7 @@ def init_hw_kernel_group_args(parser, hw_kernel_config):
         "--all_reduce_backend",
         env_name="RTP_LLM_ALL_REDUCE_BACKEND",
         bind_to="all_reduce_backend",
-        choices=("auto", "nccl", "sm120_ipc", "sm120_p2p"),
+        choices=("auto", "nccl", "sm120_ipc", "sm120_p2p", "flashinfer"),
         default="auto",
         help="Automatically select a supported TP AllReduce backend, or override it.",
     )
@@ -525,6 +525,16 @@ def _parse_generation_prefill_capture_config(config: str) -> List[int]:
     )
 
 
+def _parse_positive_int_bucket_list(config: str, label: str) -> List[int]:
+    if not config:
+        return []
+    config = config.strip()
+    if not config:
+        return []
+    buckets = [_positive_int(item.strip(), label) for item in config.split(",")]
+    return sorted(set(buckets))
+
+
 def _parse_decode_capture_config(config: str) -> List[int]:
     """
     Parse decode capture batch sizes configuration string.
@@ -538,16 +548,4 @@ def _parse_decode_capture_config(config: str) -> List[int]:
     Returns:
         List of positive integers (batch sizes), or empty list if config is empty
     """
-    if not config:
-        # Return empty list to use default logic
-        return []
-
-    config = config.strip()
-    if not config:
-        return []
-
-    buckets = [
-        _positive_int(item.strip(), "DECODE_CAPTURE_CONFIG bucket")
-        for item in config.split(",")
-    ]
-    return sorted(set(buckets))
+    return _parse_positive_int_bucket_list(config, "DECODE_CAPTURE_CONFIG bucket")

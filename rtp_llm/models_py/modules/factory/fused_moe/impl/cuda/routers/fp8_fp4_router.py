@@ -20,6 +20,8 @@ from rtp_llm.models_py.modules.factory.fused_moe.defs.type import RouterType
 class Fp8Fp4Router(FusedMoeDataRouter):
     """Pass routing tensors to an executor that owns local token dispatch."""
 
+    is_fp8_fp4_router: bool = True
+
     @classmethod
     def router_type(cls) -> RouterType:
         return RouterType.FUSED_EXECUTOR

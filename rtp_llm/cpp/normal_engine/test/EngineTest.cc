@@ -26,6 +26,7 @@
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
 #undef private
 
+#include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
 #include "rtp_llm/cpp/testing/TestBase.h"
@@ -33,6 +34,7 @@
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 #include "rtp_llm/cpp/normal_engine/pipeline/PPExecutor.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpExecutor.h"
+#include "rtp_llm/cpp/engine_base/schedulers/BatchDecodeScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/PPScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
@@ -54,6 +56,8 @@ using namespace std;
 namespace W = rtp_llm::W;
 
 namespace rtp_llm {
+
+void registerExecCtxOps(pybind11::module& m);
 
 class NormalEngineTest: public DeviceTestBase {
 public:
@@ -365,6 +369,41 @@ TEST(NormalEnginePolicyTest, testBatchDecodeSchedulerCannotSuppressMultiDpMtpFak
         /*has_prefill=*/false, /*use_batch_decode_scheduler=*/false, /*dp_size=*/1));
 }
 
+TEST(NormalEnginePolicyTest, testMultiDpPhaseCoordinationPolicy) {
+    auto check = [](RoleType role,
+                    bool     mtp,
+                    bool     local_p,
+                    bool     local_d,
+                    bool     dp_p,
+                    bool     dp_d,
+                    bool     exp_p,
+                    bool     exp_d,
+                    bool     exp_s) {
+        bool need_p = true, need_d = true, need_s = true;
+        NormalEngine::resolveMultiDpFakeStreamNeeds(
+            role, mtp, local_p, local_d, dp_p, dp_d, need_p, need_d, need_s);
+        EXPECT_EQ(need_p, exp_p);
+        EXPECT_EQ(need_d, exp_d);
+        EXPECT_EQ(need_s, exp_s);
+    };
+    // PDFUSION MTP: pure-decode DP steps never add fake prefill; all-idle adds nothing.
+    check(RoleType::PDFUSION, true, false, false, false, false, false, false, false);
+    check(RoleType::PDFUSION, true, false, true, false, true, false, false, false);
+    check(RoleType::PDFUSION, true, false, false, false, true, false, true, false);
+    check(RoleType::PDFUSION, true, true, false, true, false, false, false, false);
+    check(RoleType::PDFUSION, true, false, false, true, false, true, false, false);
+    check(RoleType::PDFUSION, true, false, true, true, true, true, false, false);
+    check(RoleType::PDFUSION, true, true, false, true, true, false, true, false);
+    check(RoleType::PDFUSION, true, false, false, true, true, true, true, false);
+    // PREFILL / DECODE / non-MTP skip idle rounds when all DP ranks are empty.
+    check(RoleType::PREFILL, true, false, false, false, false, false, false, false);
+    check(RoleType::PREFILL, true, false, false, true, false, true, false, false);
+    check(RoleType::DECODE, true, false, false, false, false, false, false, false);
+    check(RoleType::DECODE, true, false, false, false, true, false, true, false);
+    check(RoleType::PDFUSION, false, false, false, false, false, false, false, false);
+    check(RoleType::PDFUSION, false, false, false, false, true, false, false, true);
+}
+
 TEST_F(NormalEngineTest, testMultiDpSpeculativeFakeStreamsPreserveBothPhases) {
     auto engine = createMockEngine(CustomConfig{});
     ASSERT_TRUE(engine->stop().ok());
@@ -428,6 +467,58 @@ TEST_F(NormalEngineTest, testMultiDpSpeculativeFakeStreamsPreserveBothPhases) {
             }
         }
     }
+}
+
+TEST_F(NormalEngineTest, testMultiDpBatchDecodeSchedulerModeControlsMtpFakePrefill) {
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+    engine->parallelism_config.dp_size                = 2;
+    engine->parallelism_config.role_type              = RoleType::PDFUSION;
+    engine->pd_sep_config.role_type                   = RoleType::PDFUSION;
+    engine->sp_config.type                            = SP_TYPE_MTP;
+    engine->sp_config.gen_num_per_cycle               = 3;
+    engine->runtime_config.use_batch_decode_scheduler = true;
+    EngineInitParams proposal_params;
+    proposal_params.model_id      = 0;
+    proposal_params.model_config_ = engine->model_config_;
+    proposal_params.sp_config     = engine->sp_config;
+    engine->propose_params_       = makeLocalProposalParams(proposal_params);
+
+    auto owned_scheduler =
+        std::make_unique<BatchDecodeScheduler>(engine->runtime_config, engine->resourceContext().cache_manager, nullptr);
+    auto* batch_scheduler = owned_scheduler.get();
+    engine->scheduler_    = std::move(owned_scheduler);
+    EXPECT_TRUE(batch_scheduler->isDecodeOnlyMode());
+
+    // Default kBatchDecode skips injecting fake prefill even when dp_size > 1.
+    std::list<GenerateStreamPtr> empty_streams;
+    engine->mayAddFakeStream(empty_streams);
+    ASSERT_EQ(empty_streams.size(), 1u);
+    EXPECT_TRUE(empty_streams.front()->isFakeStream());
+    EXPECT_FALSE(empty_streams.front()->isContextStream());
+
+    auto query                             = std::make_shared<GenerateInput>();
+    query->input_ids                       = torch::tensor({1, 2}, torch::kInt32);
+    query->generate_config                 = std::make_shared<GenerateConfig>();
+    query->generate_config->max_new_tokens = 2;
+    auto decode_stream                     = engine->makeStream(query);
+    ASSERT_FALSE(decode_stream->hasError());
+    decode_stream->setIsContextStream(false);
+    std::list<GenerateStreamPtr> decode_only_streams{decode_stream};
+    engine->mayAddFakeStream(decode_only_streams);
+    EXPECT_EQ(decode_only_streams.size(), 1u);
+
+    // Switching BatchDecodeScheduler to prefill mode restores the multi-DP fake prefill guard.
+    batch_scheduler->updateSchedulerInfo(R"({"batch_size": 1, "mode": "prefill"})");
+    EXPECT_FALSE(batch_scheduler->isDecodeOnlyMode());
+    std::list<GenerateStreamPtr> prefill_mode_streams;
+    engine->mayAddFakeStream(prefill_mode_streams);
+    ASSERT_EQ(prefill_mode_streams.size(), 2u);
+    EXPECT_TRUE(prefill_mode_streams.front()->isContextStream());
+    EXPECT_FALSE(prefill_mode_streams.back()->isContextStream());
+
+    batch_scheduler->updateSchedulerInfo(R"({"batch_size": 1, "mode": "decode"})");
+    EXPECT_TRUE(batch_scheduler->isDecodeOnlyMode());
 }
 
 TEST_F(NormalEngineTest, testPpFakeStreamsOnlyFillEmptyBatchWithoutLocalProposal) {
@@ -2164,28 +2255,49 @@ TEST_F(NormalEngineTest, testEnqueueMultipleIgnoresInvalidStreamForModeCheck) {
     EXPECT_EQ(engine->getScheduler().onflightStreams(), 1);
 }
 
-class NormalEngineCustomOutputTest: public NormalEngineTest {
-protected:
-    static void SetUpTestSuite() {
-        interpreter_ = std::make_unique<py::scoped_interpreter>();
-        // Observed on the CI ut-sm8x lane: without these two lines the process
-        // segfaults during "import torch" (deepest frame: hashlib.py
-        // __get_openssl_constructor) or aborts at teardown with glibc heap
-        // corruption (corrupted size vs. prev_size) after the tests pass.
-        // The binary links 3rdparty/3fs's libcrypto.so.1.1 and the sandbox puts
-        // nvidia pip repos on sys.path; blocking the _hashlib import (hashlib
-        // falls back to builtin digests) and dropping those sys.path entries
-        // before importing torch makes the suite run to a clean exit. Exact
-        // in-library corruption mechanics were not traced further.
-        py::exec(R"(
+class EmbeddedPythonRuntime {
+public:
+    static void ensureInitialized() {
+        if (!Py_IsInitialized()) {
+            interpreter() = std::make_unique<py::scoped_interpreter>();
+            registerShutdownListener();
+            py::exec(R"(
 import os, sys
+for _root in [os.getcwd(), os.path.join(os.environ.get("TEST_SRCDIR", ""), "_main")]:
+    if _root and os.path.isdir(os.path.join(_root, "rtp_llm")) and _root not in sys.path:
+        sys.path.insert(0, _root)
 sys.path = [p for p in sys.path if not os.path.isdir(os.path.join(p, "nvidia"))]
 sys.modules['_hashlib'] = None
 import torch)");
+        }
     }
 
-    static void TearDownTestSuite() {
-        interpreter_.reset();
+private:
+    class ShutdownListener: public ::testing::EmptyTestEventListener {
+    public:
+        void OnTestProgramEnd(const ::testing::UnitTest&) override {
+            EmbeddedPythonRuntime::interpreter().reset();
+        }
+    };
+
+    static std::unique_ptr<py::scoped_interpreter>& interpreter() {
+        static std::unique_ptr<py::scoped_interpreter> instance;
+        return instance;
+    }
+
+    static void registerShutdownListener() {
+        static bool registered = false;
+        if (!registered) {
+            registered = true;
+            ::testing::UnitTest::GetInstance()->listeners().Append(new ShutdownListener());
+        }
+    }
+};
+
+class NormalEngineCustomOutputTest: public NormalEngineTest {
+protected:
+    static void SetUpTestSuite() {
+        EmbeddedPythonRuntime::ensureInitialized();
     }
 
     static std::shared_ptr<GenerateInput> makeQuery(int max_new_tokens, int first_token = 1) {
@@ -2195,9 +2307,6 @@ import torch)");
         query->generate_config->max_new_tokens = max_new_tokens;
         return query;
     }
-
-    // Keep torch and pybind interpreter state alive across all selector cases.
-    inline static std::unique_ptr<py::scoped_interpreter> interpreter_;
 };
 
 TEST_F(NormalEngineCustomOutputTest, testCustomOutputSelectedOnceBeforeSystemPrefix) {
@@ -2307,6 +2416,120 @@ TEST_F(NormalEngineCustomOutputTest, testPrefillOnlySkipsCustomSelectorAndComple
     EXPECT_TRUE(invalid_stream->hasError());
     EXPECT_EQ(invalid_stream->statusInfo().code(), ErrorCode::INVALID_PARAMS);
     EXPECT_EQ(calls, 3);
+}
+
+TEST_F(NormalEngineCustomOutputTest, testMultiDpPhaseCoordinationEliminatesIdleFakePrefills) {
+    py::module_ ops("rtp_test_dp_phase_ops");
+    registerExecCtxOps(ops);
+    struct CommOpsGuard {
+        py::module_& mod;
+        ~CommOpsGuard() {
+            py::gil_scoped_acquire gil;
+            mod.attr("clear_comm_ops")();
+        }
+    } comm_guard{ops};
+
+    int               peer_prefill = 0;
+    int               peer_decode  = 0;
+    std::vector<int>  recorded_ops;
+    std::vector<int>  recorded_modes;
+    std::vector<bool> recorded_cuda;
+    py::function      noop = py::cpp_function([](py::args) { return py::none(); });
+    py::function      allreduce_cb =
+        py::cpp_function([&](const torch::Tensor& tensor, int op, int mode, py::object dest) {
+            recorded_ops.push_back(op);
+            recorded_modes.push_back(mode);
+            recorded_cuda.push_back(tensor.is_cuda());
+            auto peer_flags = torch::tensor({peer_prefill, peer_decode}, tensor.options());
+            auto reduced    = torch::maximum(tensor, peer_flags);
+            if (!dest.is_none()) {
+                auto dest_tensor = dest.cast<torch::Tensor>();
+                dest_tensor.copy_(reduced);
+                return dest;
+            }
+            tensor.copy_(reduced);
+            return py::cast(tensor);
+        });
+    ops.attr("register_comm_ops")(noop, allreduce_cb, noop, noop, noop);
+    EXPECT_TRUE(isCommOpsRegistered());
+
+    py::gil_scoped_release release;
+    auto                   engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+    engine->parallelism_config.dp_size   = 2;
+    engine->parallelism_config.role_type = RoleType::PDFUSION;
+    engine->pd_sep_config.role_type      = RoleType::PDFUSION;
+    engine->sp_config.type               = SP_TYPE_MTP;
+    engine->sp_config.gen_num_per_cycle  = 3;
+    EngineInitParams proposal_params;
+    proposal_params.model_id      = 0;
+    proposal_params.model_config_ = engine->model_config_;
+    proposal_params.sp_config     = engine->sp_config;
+    engine->propose_params_       = makeLocalProposalParams(proposal_params);
+
+    auto make_typed_stream = [&](bool is_context) {
+        auto query                             = std::make_shared<GenerateInput>();
+        query->input_ids                       = torch::tensor({1, 2}, torch::kInt32);
+        query->generate_config                 = std::make_shared<GenerateConfig>();
+        query->generate_config->max_new_tokens = 2;
+        auto stream                            = engine->makeStream(query);
+        EXPECT_FALSE(stream->hasError());
+        stream->setIsContextStream(is_context);
+        return stream;
+    };
+
+    // 1. Pure decode across all DP ranks: PDFUSION injects zero fake prefill.
+    peer_prefill = 0;
+    peer_decode  = 1;
+    std::list<GenerateStreamPtr> pure_decode_streams{make_typed_stream(/*is_context=*/false)};
+    engine->mayAddFakeStream(pure_decode_streams);
+    ASSERT_EQ(pure_decode_streams.size(), 1u);
+    EXPECT_FALSE(pure_decode_streams.front()->isFakeStream());
+    EXPECT_FALSE(pure_decode_streams.front()->isContextStream());
+
+    // 2. Empty local rank while DP peer only decodes: inject only fake decode.
+    std::list<GenerateStreamPtr> empty_while_peer_decodes;
+    engine->mayAddFakeStream(empty_while_peer_decodes);
+    ASSERT_EQ(empty_while_peer_decodes.size(), 1u);
+    EXPECT_TRUE(empty_while_peer_decodes.front()->isFakeStream());
+    EXPECT_FALSE(empty_while_peer_decodes.front()->isContextStream());
+
+    // 3. All DP ranks idle: inject zero fake streams.
+    peer_prefill = 0;
+    peer_decode  = 0;
+    std::list<GenerateStreamPtr> all_idle_streams;
+    engine->mayAddFakeStream(all_idle_streams);
+    EXPECT_TRUE(all_idle_streams.empty());
+
+    // 4. Peer has prefill while local has decode: align with one fake prefill.
+    peer_prefill = 1;
+    peer_decode  = 0;
+    auto                         decode_stream = make_typed_stream(/*is_context=*/false);
+    std::list<GenerateStreamPtr> mixed_dp_streams{decode_stream};
+    engine->mayAddFakeStream(mixed_dp_streams);
+    ASSERT_EQ(mixed_dp_streams.size(), 2u);
+    EXPECT_EQ(mixed_dp_streams.front(), decode_stream);
+    EXPECT_TRUE(mixed_dp_streams.back()->isFakeStream());
+    EXPECT_TRUE(mixed_dp_streams.back()->isContextStream());
+
+    ASSERT_EQ(recorded_ops.size(), 4u);
+    for (size_t i = 0; i < recorded_ops.size(); ++i) {
+        EXPECT_EQ(recorded_ops[i], static_cast<int>(ReduceOp::Max));
+        EXPECT_EQ(recorded_modes[i], static_cast<int>(ParallelMode::DP));
+        EXPECT_FALSE(recorded_cuda[i]);
+    }
+
+    // 5. Fallback when comm_ops are cleared still preserves legacy fake padding.
+    {
+        py::gil_scoped_acquire gil;
+        ops.attr("clear_comm_ops")();
+    }
+    EXPECT_FALSE(isCommOpsRegistered());
+    std::list<GenerateStreamPtr> fallback_streams;
+    engine->mayAddFakeStream(fallback_streams);
+    ASSERT_EQ(fallback_streams.size(), 2u);
+    EXPECT_TRUE(fallback_streams.front()->isContextStream());
+    EXPECT_FALSE(fallback_streams.back()->isContextStream());
 }
 
 TEST_F(NormalEngineTest, testSimple) {
@@ -3007,6 +3230,46 @@ TEST_F(NormalEngineTest, testAllowsUnsupportedCombosWithoutOutputVocab) {
     auto         proposal = makeLocalProposalParams(params);
     NormalEngine engine(params, std::move(proposal));
     EXPECT_NE(dynamic_cast<MtpExecutor*>(engine.executor_.get()), nullptr);
+}
+
+TEST(NormalEnginePolicyTest, testNeedsDpFakeStreamSyncSkipsDenseDpWithoutCrossDpCollectives) {
+    ParallelismConfig par;
+    ModelConfig       model_cfg;
+    ModelConfig       propose_cfg;
+
+    // Single DP replica never needs cross-DP fake streams regardless of PP/MoE/FFN-TP.
+    par.dp_size          = 1;
+    par.pp_size          = 2;
+    par.tp_size          = 4;
+    par.ffn_tp_size      = 1;
+    model_cfg.expert_num = 8;
+    EXPECT_FALSE(NormalEngine::needsDpFakeStreamSync(par, model_cfg, &propose_cfg));
+
+    // Dense DP>1 with symmetrical TP (e.g. Qwen3.5-27B DP2xTP4) uses Group.TP collectives only.
+    par.dp_size            = 2;
+    par.pp_size            = 1;
+    par.tp_size            = 4;
+    par.ffn_tp_size        = 4;
+    model_cfg.expert_num   = 0;
+    propose_cfg.expert_num = 0;
+    EXPECT_FALSE(NormalEngine::needsDpFakeStreamSync(par, model_cfg, nullptr));
+    EXPECT_FALSE(NormalEngine::needsDpFakeStreamSync(par, model_cfg, &propose_cfg));
+
+    // PP>1, MoE target/draft, or asymmetric FFN TP require DP fake-stream alignment.
+    par.pp_size = 2;
+    EXPECT_TRUE(NormalEngine::needsDpFakeStreamSync(par, model_cfg, &propose_cfg));
+    par.pp_size = 1;
+
+    model_cfg.expert_num = 8;
+    EXPECT_TRUE(NormalEngine::needsDpFakeStreamSync(par, model_cfg, &propose_cfg));
+    model_cfg.expert_num = 0;
+
+    propose_cfg.expert_num = 8;
+    EXPECT_TRUE(NormalEngine::needsDpFakeStreamSync(par, model_cfg, &propose_cfg));
+    propose_cfg.expert_num = 0;
+
+    par.ffn_tp_size = 1;
+    EXPECT_TRUE(NormalEngine::needsDpFakeStreamSync(par, model_cfg, &propose_cfg));
 }
 
 }  // namespace rtp_llm

@@ -976,5 +976,71 @@ class MegaMoeCompositeDelegationTest(unittest.TestCase):
         )
 
 
+class ReplicatedGlobalVocabSplitTest(unittest.TestCase):
+    def test_replicated_lm_head_and_embedding_stay_unsharded_under_tp_dp_ep(self):
+        vocab_size = 16
+        hidden_size = 8
+        lm_src = torch.arange(vocab_size * hidden_size, dtype=torch.bfloat16).reshape(
+            vocab_size, hidden_size
+        )
+        emb_src = torch.arange(
+            1000, 1000 + vocab_size * hidden_size, dtype=torch.bfloat16
+        ).reshape(vocab_size, hidden_size)
+
+        for replicated in (False, True):
+            for tp_rank in (0, 1):
+                with self.subTest(replicated=replicated, tp_rank=tp_rank):
+                    model, parallel, hw = make_minimal_configs()
+                    model.hidden_size = hidden_size
+                    model.vocab_size = vocab_size
+                    model.lm_head_replicated = replicated
+                    model.embedding_replicated = replicated
+                    parallel.tp_size = 2
+                    parallel.tp_rank = tp_rank
+                    parallel.dp_size = 4
+                    parallel.dp_rank = 1
+                    parallel.ep_size = 8
+                    parallel.ep_rank = 3
+                    parallel.world_size = 8
+                    parallel.world_rank = 3
+                    parallel.get_attn_tp_size = lambda: 2
+                    parallel.get_attn_tp_rank = lambda: tp_rank
+                    parallel.get_ffn_tp_size = lambda: 2
+                    parallel.get_ffn_tp_rank = lambda: tp_rank
+
+                    weights_info = ModelDeployWeightInfo(model, parallel, hw, object())
+                    load_config = weights_info.create_load_config(
+                        torch.bfloat16, make_database([])
+                    )
+
+                    lm_desc = AtomicWeight(
+                        W.lm_head,
+                        [CkptWeightInfo("lm_head.weight")],
+                        lambda tensors: tensors[0],
+                    )
+                    emb_desc = AtomicWeight(
+                        W.embedding,
+                        [CkptWeightInfo("model.embed_tokens.weight")],
+                        lambda tensors: tensors[0],
+                    )
+                    lm_split = lm_desc._split(lm_src, load_config)[W.lm_head]
+                    emb_split = emb_desc._split(emb_src, load_config)[W.embedding]
+
+                    if replicated:
+                        self.assertEqual(weights_info.lm_head_tp_size, 1)
+                        self.assertEqual(weights_info.embedding_tp_size, 1)
+                        torch.testing.assert_close(lm_split, lm_src, rtol=0, atol=0)
+                        torch.testing.assert_close(emb_split, emb_src, rtol=0, atol=0)
+                    else:
+                        self.assertEqual(weights_info.lm_head_tp_size, 2)
+                        self.assertEqual(weights_info.embedding_tp_size, 2)
+                        self.assertEqual(
+                            tuple(lm_split.shape), (vocab_size // 2, hidden_size)
+                        )
+                        self.assertEqual(
+                            tuple(emb_split.shape), (vocab_size, hidden_size // 2)
+                        )
+
+
 if __name__ == "__main__":
     unittest.main()

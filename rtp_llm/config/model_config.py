@@ -173,6 +173,7 @@ class ModelConfig(CppModelConfig):
         "dspark_sample_from_anchor",
         "dspark_share_target_lm_head",
         "dspark_confidence_enabled",
+        "quantize_draft_lm_head",
         "dflash_mask_token_id",
         "dflash_target_layer_ids",
         "dflash_layer_types",
@@ -181,8 +182,9 @@ class ModelConfig(CppModelConfig):
         "capture_aux_hidden_layer_ids",
         "mtp_layer_offset",
         "normalize_lm_head_weight",
-        "enable_fp32_lm_head",
         "enable_output_vocab_pruning",
+        "embedding_replicated",
+        "shared_expert_replicated",
         "has_lm_head_bias",
         "tie_word_embeddings",
         "quantization",
@@ -279,6 +281,9 @@ class ModelConfig(CppModelConfig):
         "has_pre_decoder_layernorm",
         "has_post_decoder_layernorm",
         "has_lm_head",
+        "enable_fp32_lm_head",
+        "quantize_lm_head_fp8",
+        "lm_head_replicated",
         "use_attention_linear_bias",
         "use_fp32_to_compute_logit",
         "add_bias_linear",
@@ -287,6 +292,7 @@ class ModelConfig(CppModelConfig):
         "reverse_e_h_norm",
         "output_vocab_ids",
         "output_vocab_padded_size",
+        "linear_attn_norm_activation",
     }
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -779,6 +785,7 @@ class ModelConfig(CppModelConfig):
         super().__init__(*args, **kwargs)
         # Additional Python-only fields
         self.is_mtp: bool = False
+        self.linear_attn_norm_activation: Optional[str] = None
         self.is_deepseek_v41: bool = False
         self.deepseek_v41_config = None
         # DSpARK draft checkpoint metadata. Runtime proposal width comes only
@@ -802,7 +809,11 @@ class ModelConfig(CppModelConfig):
         self.mtp_layer_offset: int = 0
         self.normalize_lm_head_weight: bool = False
         self.enable_fp32_lm_head: bool = True
+        self.quantize_lm_head_fp8: bool = False
+        self.quantize_draft_lm_head: bool = False
         self.enable_output_vocab_pruning: bool = False
+        self.embedding_replicated: bool = False
+        self.shared_expert_replicated: bool = False
         self.has_lm_head_bias: bool = False
         self.tie_word_embeddings: bool = False
         # Model loading related fields
@@ -919,6 +930,18 @@ class ModelConfig(CppModelConfig):
         max_batches = capture_limit("hidden_state_capture_max_pending_batches")
         poll_interval_ms = capture_limit("hidden_state_capture_poll_interval_ms")
 
+        replicated_overrides: Dict[str, bool] = {}
+        for field_name in (
+            "lm_head_replicated",
+            "embedding_replicated",
+            "shared_expert_replicated",
+        ):
+            if field_name in model_override_args:
+                val = model_override_args[field_name]
+                if type(val) is not bool:
+                    raise ValueError(f"{field_name} must be a boolean")
+                replicated_overrides[field_name] = val
+
         # Apply only after all capture overrides have been validated so an
         # invalid later field cannot leave an earlier field partially updated.
         self.apply_rope_scaling_override(model_override_args)
@@ -936,6 +959,14 @@ class ModelConfig(CppModelConfig):
             self.hidden_state_capture_max_pending_batches = max_batches
         if poll_interval_ms is not None:
             self.hidden_state_capture_poll_interval_ms = poll_interval_ms
+        if "lm_head_replicated" in replicated_overrides:
+            self.lm_head_replicated = replicated_overrides["lm_head_replicated"]
+        if "embedding_replicated" in replicated_overrides:
+            self.embedding_replicated = replicated_overrides["embedding_replicated"]
+        if "shared_expert_replicated" in replicated_overrides:
+            self.shared_expert_replicated = replicated_overrides[
+                "shared_expert_replicated"
+            ]
 
     def init_precision_config(
         self, kv_cache_config: Optional[Any], act_type: Optional[str]
@@ -1007,12 +1038,14 @@ class ModelConfig(CppModelConfig):
                 except ValueError:
                     if not quant_config:
                         raise
-            supported_models = getattr(requested, "supported_model_types", None)
+            supported_models = (
+                requested.supported_model_types if requested is not None else None
+            )
             if supported_models and self.model_type not in supported_models:
                 raise ValueError(
                     f"Requested quantization is only valid for {', '.join(supported_models)}"
                 )
-            if not quant_config and requested is not None:
+            if requested is not None and (not quant_config or self.is_mtp):
                 quant_config = requested
                 logging.info(f"need_load_quant by {quant_config.get_method()}")
 
@@ -1324,6 +1357,9 @@ def build_model_config(
     if quantization_config is not None:
         model_config.quantization = quantization_config.get_quantization()
         model_config.w8a8_quant_chunk_rows = quantization_config.w8a8_quant_chunk_rows
+        model_config.quantize_lm_head_fp8 = bool(
+            quantization_config.quantize_lm_head_fp8
+        )
 
     # Initialize precision configuration (uses self.ckpt_path and self.quantization)
     # This will initialize data_type from act_type (or config_dtype), set attn_config.kv_cache_dtype

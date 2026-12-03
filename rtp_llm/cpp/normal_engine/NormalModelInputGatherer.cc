@@ -244,8 +244,9 @@ void gatherMultimodalInputsForContextBatch(const GenerateStreamPtr&    stream,
                             mm_features.size(),
                             stream->streamId());
 
-    auto*     mm_locs_data = mm_locs.data_ptr<int32_t>();
-    const int reuse_length = stream->reuseLength();
+    auto*         mm_locs_data = mm_locs.data_ptr<int32_t>();
+    const int64_t reuse_length = stream->reuseLength();
+    const int64_t chunk_end    = reuse_length + stream->contextLength();
     if (mm_locs.numel() > 1) {
         RTP_LLM_CHECK_WITH_INFO(std::is_sorted(mm_locs_data, mm_locs_data + mm_locs.numel()),
                                 "mm_locs must be sorted in ascending order for reuse handling");
@@ -255,16 +256,17 @@ void gatherMultimodalInputsForContextBatch(const GenerateStreamPtr&    stream,
         const int64_t feature_len = mm_feature.size(0);
         const int64_t feature_loc = mm_locs_data[i];
         const int64_t feature_end = feature_loc + feature_len;
-        if (reuse_length >= feature_end) {
+        if (reuse_length >= feature_end || feature_loc >= chunk_end) {
             continue;
         }
 
-        // ViT still runs on and caches the complete image. Only the rows already
-        // represented by the reused KV prefix are omitted from this model input.
-        // This gatherer owns prefix slicing; downstream injectors receive sliced
-        // features with non-negative local locations only.
+        // ViT still runs on and caches the complete image. Only the rows within
+        // the current [reuse_length, chunk_end) window are materialized into this
+        // model input. This gatherer owns window slicing; downstream injectors
+        // receive sliced features with non-negative local locations only.
         const int64_t token_offset    = std::max<int64_t>(reuse_length - feature_loc, 0);
-        auto          current_feature = mm_feature.slice(0, token_offset, feature_len).contiguous();
+        const int64_t slice_end       = std::min<int64_t>(feature_end, chunk_end) - feature_loc;
+        auto          current_feature = mm_feature.slice(0, token_offset, slice_end).contiguous();
         if (!current_feature.is_cuda()) {
             host_holder.hold_host(current_feature);
             gathered_mm_features.emplace_back(current_feature.to(torch::kCUDA, /*non_blocking=*/true));
@@ -275,13 +277,13 @@ void gatherMultimodalInputsForContextBatch(const GenerateStreamPtr&    stream,
         ctx.mm_features_locs[ctx.mm_feature_index] =
             ctx.token_idx + static_cast<int>(std::max<int64_t>(feature_loc - reuse_length, 0));
         ctx.mm_features_spans[ctx.mm_feature_index * 3]     = ctx.batch_idx - ctx.total_decode_batch_size;
-        ctx.mm_features_spans[ctx.mm_feature_index * 3 + 1] = feature_loc;
-        ctx.mm_features_spans[ctx.mm_feature_index * 3 + 2] = feature_end;
+        ctx.mm_features_spans[ctx.mm_feature_index * 3 + 1] = std::max<int64_t>(feature_loc, reuse_length);
+        ctx.mm_features_spans[ctx.mm_feature_index * 3 + 2] = std::min<int64_t>(feature_end, chunk_end);
         ctx.mm_feature_index++;
 
         if (!mm_extra_input.empty()) {
             auto current_extra_input =
-                sliceMultimodalExtraInput(mm_extra_input[i], mm_feature, token_offset, feature_len);
+                sliceMultimodalExtraInput(mm_extra_input[i], mm_feature, token_offset, slice_end);
             if (!current_extra_input.is_cuda()) {
                 host_holder.hold_host(current_extra_input);
                 gathered_mm_extra_input.emplace_back(current_extra_input.to(torch::kCUDA, /*non_blocking=*/true));
@@ -291,7 +293,9 @@ void gatherMultimodalInputsForContextBatch(const GenerateStreamPtr&    stream,
         }
     }
     auto text_token_mask = stream->textTokensMask();
-    memcpy(ctx.merged_text_mask + ctx.token_idx, text_token_mask.data(), text_token_mask.size() * sizeof(int));
+    if (!text_token_mask.empty()) {
+        memcpy(ctx.merged_text_mask + ctx.token_idx, text_token_mask.data(), text_token_mask.size() * sizeof(int));
+    }
 }
 
 void addCacheUpdateCopy(GatherModelInputContext&              ctx,
@@ -946,6 +950,7 @@ absl::Status NormalModelInputGatherer::processContextStreams(GptModelInputs&    
         model_input.mm_features_locs  = model_input.mm_features_locs.slice(0, 0, ctx.mm_feature_index);
         model_input.mm_features_spans = model_input.mm_features_spans.slice(0, 0, ctx.mm_feature_index);
     }
+    model_input.prefix_lengths_host = prefix_lengths_host;
     // Keep the CPU producer's metadata until the final placement decision.
     // Prefill CP planning and cache publication both need these host lengths;
     // uploading them here would force a D2H read inside the model forward.
@@ -1145,6 +1150,17 @@ absl::StatusOr<GptModelInputs> NormalModelInputGatherer::gather(const StreamGrou
     initializeKvCacheMetadata(model_input);
     RETURN_IF_STATUS_ERROR(processDecodeStreams(model_input, stream_groups));
     RETURN_IF_STATUS_ERROR(processContextStreams(model_input, stream_groups, host_holder));
+    // No host mirrors are kept for ModelInputsLogger: it snapshots every tensor
+    // in place (device-side clone + per-device c10::Event) and only pays the D2H
+    // on its own worker thread, so it reads post-publish CUDA members directly.
+    auto preserve_host = [](const torch::Tensor& src, torch::Tensor& dst) {
+        if (src.defined() && !src.is_cuda() && !dst.defined()) {
+            dst = src;
+        }
+    };
+    preserve_host(model_input.input_lengths, model_input.input_lengths_host);
+    preserve_host(model_input.sequence_lengths, model_input.sequence_lengths_host);
+    preserve_host(model_input.prefix_lengths, model_input.prefix_lengths_host);
     // Prefill starts from known host tokens, lengths and block tables. Preserve
     // that representation for CP planning and cache-store metadata; the model
     // publishes the device views asynchronously immediately before use. Decode

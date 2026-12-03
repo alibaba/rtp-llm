@@ -85,19 +85,22 @@ class DeepGemmHybridExecutorTestBase:
             enable_cuda_graph=enable_cuda_graph,
         )
 
-    def _run_deepep_normal_executor(
+    def _prepare_execution_inputs(
         self,
         use_fp8: bool = True,
         empty_local_experts: bool = False,
         enable_cuda_graph: bool = False,
         cpu_only_expert_num_tokens: bool = False,
+        force_contiguous: bool = False,
     ):
         # generate data
         config = self._generate_config(
             enable_cuda_graph=enable_cuda_graph,
             # CPU-only counts are a contiguous-path contract; the masked
             # path has always required the device-side count tensor.
-            force_contiguous=empty_local_experts or cpu_only_expert_num_tokens,
+            force_contiguous=(
+                force_contiguous or empty_local_experts or cpu_only_expert_num_tokens
+            ),
         )
         payload, weights = generate_payload_and_weights(config)
         # generate ref output
@@ -193,17 +196,7 @@ class DeepGemmHybridExecutorTestBase:
             payload.expert_topk_weights = payload.expert_topk_weights.flatten(0, 1)
             payload.expert_topk_ids.fill_(-1)
             payload.expert_topk_weights.zero_()
-
-            combine_payload = self._execute(
-                executor, payload, enable_cuda_graph=enable_cuda_graph
-            )
-            self.assertEqual(
-                combine_payload.fused_expert_output.shape, payload.expert_x.shape
-            )
-            self.assertEqual(
-                torch.count_nonzero(combine_payload.fused_expert_output).item(), 0
-            )
-            return
+            return payload, ref_output, executor, expert_num_tokens
 
         payload.expert_x = torch.cat(
             [
@@ -237,9 +230,11 @@ class DeepGemmHybridExecutorTestBase:
         if cpu_only_expert_num_tokens:
             self.assertIsNotNone(payload.expert_tokens_meta.expert_num_tokens_cpu)
             payload.expert_tokens_meta.expert_num_tokens = None
-        combine_payload = self._execute(
-            executor, payload, enable_cuda_graph=enable_cuda_graph
-        )
+        return payload, ref_output, executor, expert_num_tokens
+
+    def _assert_outputs_close(
+        self, combine_payload, ref_output: torch.Tensor, expert_num_tokens: torch.Tensor
+    ) -> None:
         token_idx = 0
         for i, num_token in enumerate(expert_num_tokens):
             diff = calc_diff(
@@ -249,6 +244,34 @@ class DeepGemmHybridExecutorTestBase:
             # print('diff:', diff, combine_payload.fused_expert_output[token_idx : token_idx + num_token], ref_output[i, :num_token])
             token_idx += num_token
             assert diff < self.DIFF_THRESHOLD
+
+    def _run_deepep_normal_executor(
+        self,
+        use_fp8: bool = True,
+        empty_local_experts: bool = False,
+        enable_cuda_graph: bool = False,
+        cpu_only_expert_num_tokens: bool = False,
+    ):
+        payload, ref_output, executor, expert_num_tokens = (
+            self._prepare_execution_inputs(
+                use_fp8=use_fp8,
+                empty_local_experts=empty_local_experts,
+                enable_cuda_graph=enable_cuda_graph,
+                cpu_only_expert_num_tokens=cpu_only_expert_num_tokens,
+            )
+        )
+        combine_payload = self._execute(
+            executor, payload, enable_cuda_graph=enable_cuda_graph
+        )
+        if empty_local_experts:
+            self.assertEqual(
+                combine_payload.fused_expert_output.shape, payload.expert_x.shape
+            )
+            self.assertEqual(
+                torch.count_nonzero(combine_payload.fused_expert_output).item(), 0
+            )
+            return
+        self._assert_outputs_close(combine_payload, ref_output, expert_num_tokens)
 
     def _execute(
         self,
@@ -292,6 +315,31 @@ class DeepGemmHybridExecutorQwen35ShapeTestBase(DeepGemmHybridExecutorTestBase):
     M = (MAX_GENERATE_BATCH_SIZE + TP_SIZE - 1) // TP_SIZE * EP_SIZE
     K = HIDDEN_SIZE
     N = MOE_INTERMEDIATE_SIZE * 2
+
+    def test_dispose_input_fp8_false_preserves_input_masked_and_contiguous(self):
+        for force_contiguous in (False, True):
+            with self.subTest(force_contiguous=force_contiguous):
+                payload, ref_output, executor, expert_num_tokens = (
+                    self._prepare_execution_inputs(
+                        use_fp8=True,
+                        force_contiguous=force_contiguous,
+                    )
+                )
+                expected_shape = payload.expert_x.shape
+                combine_payload = executor.execute(
+                    payload,
+                    "silu",
+                    None,
+                    None,
+                    False,
+                    {"dispose_input_fp8": False},
+                )
+                self.assertEqual(payload.expert_x.dim(), 2)
+                self.assertEqual(payload.expert_x.shape, expected_shape)
+                self.assertGreater(payload.expert_x.untyped_storage().nbytes(), 0)
+                self._assert_outputs_close(
+                    combine_payload, ref_output, expert_num_tokens
+                )
 
 
 class DeepGemmHybridExecutorTest(DeepGemmHybridExecutorTestBase, unittest.TestCase):

@@ -464,3 +464,17 @@ def init_vit_group_args(parser, vit_config):
             default=default,
             help=description,
         )
+    vit_group.add_argument(
+        "--enable_vit_fp8",
+        bind_to=(vit_config, "enable_vit_fp8"),
+        type=str2bool,
+        default=False,
+        help="控制SM90 ViT是否启用FP8量化及TRT-LLM FP8 attention（损失精度，默认False关闭；设为True启用）。",
+    )
+    vit_group.add_argument(
+        "--enable_vit_tp_dp",
+        bind_to=(vit_config, "enable_vit_tp_dp"),
+        type=str2bool,
+        default=None,
+        help="控制单机TP多卡下是否启用TP-level ViT数据并行。默认None表示在SM90 Qwen3.5上自动启用，设为False禁用。",
+    )
