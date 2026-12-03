@@ -80,7 +80,10 @@ template<uint32_t kBits>
 SGL_DEVICE uint32_t extract_coarse_bin(float x) {
     static_assert(0 < kBits && kBits < 15);
     const auto     hx   = cast<fp16_t>(x);
-    const uint16_t bits = *reinterpret_cast<const uint16_t*>(&hx);
+    uint16_t bits = *reinterpret_cast<const uint16_t*>(&hx);
+    // Comparisons in the collect pass treat both zeros as equal.
+    if (bits == 0x8000u)
+        bits = 0;
     if ((bits & 0x7fffu) > 0x7c00u)
         return (1u << kBits) - 1u;
     const uint16_t key = (bits & 0x8000) ? ~bits : bits | 0x8000;
@@ -110,6 +113,8 @@ SGL_DEVICE float coarse_bin_lower_bound(uint32_t bin) {
     // fp16 rounds to nearest, so the fp32 boundary is the midpoint between the
     // fp16 values at `key` and `key - 1`, adjusted for ties-to-even below.
     // The two conversions are independent and can issue in parallel.
+    if (key == 0x8000u)
+        return -0x1p-25f;
     if (key - 0x0401u <= 0xFBFFu - 0x0401u && bin < (1u << kBits)) {
         const float midpoint = 0.5f * (to_finite_val(key) + to_finite_val(key - 1));
         // On the negative side the lower ordered key has the even FP16

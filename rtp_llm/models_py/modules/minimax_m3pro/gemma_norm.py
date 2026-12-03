@@ -16,7 +16,7 @@ def _gemma_rms_norm_kernel(
     eps: tl.constexpr,
     block_size: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, block_size)
     mask = offsets < width
     values_fp32 = tl.load(values + row * width + offsets, mask=mask, other=0.0).to(
@@ -45,7 +45,7 @@ def _gemma_rms_res_norm_kernel(
     eps: tl.constexpr,
     block_size: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, block_size)
     mask = offsets < width
     hidden_fp32 = tl.load(

@@ -268,6 +268,15 @@ void registerBasicCudaOps(py::module& rtp_ops_m) {
                   py::arg("sequence_lengths"),
                   py::arg("output_indices"),
                   py::arg("output_values"));
+    rtp_ops_m.def("topk_v3_k128_adaptive_decode",
+                  &topk_v3_k128_adaptive_decode,
+                  "MiniMax-M3Pro causal Top128 with replay-time wide-buffer dispatch",
+                  py::arg("scores"),
+                  py::arg("batch_ids"),
+                  py::arg("positions"),
+                  py::arg("sequence_lengths"),
+                  py::arg("output_indices"),
+                  py::arg("output_values"));
     rtp_ops_m.def("topk_v3_tie_break",
                   &topk_v3_tie_break,
                   "GLM5 prefill stable ragged radix-select TopK",

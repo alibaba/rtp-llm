@@ -1,8 +1,10 @@
+import types
 import unittest
 from unittest.mock import patch
 
 import torch
 
+from rtp_llm.models_py.modules.minimax_m3pro import indexer
 from rtp_llm.models_py.modules.minimax_m3pro.cache_codec import (
     INDEX_ENTRY_BYTES,
     PAGE_SIZE,
@@ -218,6 +220,142 @@ class M3ProIndexerTest(unittest.TestCase):
             native_nvfp4=True,
         )
         self.assertTrue(torch.equal(out.view(torch.int32), expected.view(torch.int32)))
+
+    def test_wide_shared_decode_topk128_replays_with_dynamic_lengths(self):
+        if torch.cuda.get_device_capability() != (10, 3):
+            self.skipTest("SM103 adaptive Decode Top128 required")
+
+        self.assertTrue(hasattr(_rtp_llm_ops, "topk_v3_k128_adaptive_decode"))
+
+        rows, width = 3, 40003
+        device = "cuda"
+        columns = torch.arange(width, device=device)
+        scores = columns.float() + width * torch.arange(rows, device=device)[:, None]
+        q_payload = torch.empty(rows, 4, 64, dtype=torch.uint8, device=device)
+        q_scales = torch.empty(rows, 4, 8, dtype=torch.uint8, device=device)
+        cache = torch.empty(
+            1, PAGE_SIZE, INDEX_ENTRY_BYTES, dtype=torch.uint8, device=device
+        )
+        table = torch.zeros(rows, width, dtype=torch.int32, device=device)
+        batch_ids = torch.arange(rows, dtype=torch.int32, device=device)
+        positions = torch.empty_like(batch_ids)
+        lengths = torch.empty_like(batch_ids)
+        inputs = q_payload, q_scales, cache, table, batch_ids, positions, lengths
+
+        def set_valid_pages(first, second, third):
+            # Position limits the first and third rows; the sequence limits the second.
+            positions.copy_(
+                positions.new_tensor([first, second + 1, third]) * PAGE_SIZE - 1
+            )
+            lengths.copy_(lengths.new_tensor([first + 1, second, third + 1]) * PAGE_SIZE)
+
+        def write_scores(*args, **kwargs):
+            # Keep high scores beyond the causal bound to exercise the native mask.
+            return args[-1].copy_(scores[:, None, :])
+
+        first_pages = (5000, 5000, 63)
+        set_valid_pages(*first_pages)
+        with patch.object(indexer, "index_block_scores_out", side_effect=write_scores):
+            warmup = torch.cuda.Stream()
+            warmup.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(warmup):
+                indexer.index_score_topk_shared(*inputs, is_decode=True)
+            torch.cuda.current_stream().wait_stream(warmup)
+
+            graph = torch.cuda.CUDAGraph()
+            with patch.object(
+                _rtp_llm_ops,
+                "topk_v3_k128_adaptive_decode",
+                wraps=_rtp_llm_ops.topk_v3_k128_adaptive_decode,
+            ) as adaptive_topk:
+                with torch.cuda.graph(graph):
+                    selection = indexer.index_score_topk_shared(
+                        *inputs, is_decode=True, return_all_scores=True
+                    )
+                adaptive_topk.assert_called_once()
+
+        for page_counts in (first_pages, (32769, 5000, 63), (16383, 16384, 16385), first_pages):
+            with self.subTest(page_counts=page_counts):
+                set_valid_pages(*page_counts)
+                graph.replay()
+                valid_pages = columns.new_tensor(page_counts)[:, None]
+                masked = scores.masked_fill(columns >= valid_pages, -float("inf"))
+                expected_values, expected_indices = masked.topk(128)
+                expected_indices.masked_fill_(expected_values.isneginf(), -1)
+                values, order = selection.block_scores.sort(dim=-1, descending=True)
+                indices = selection.block_indices.gather(1, order)
+                torch.testing.assert_close(values, expected_values, rtol=0, atol=0)
+                torch.testing.assert_close(indices, expected_indices.int(), rtol=0, atol=0)
+
+        set_valid_pages(*first_pages)
+        for case, tied_score, high_score in (
+            ("negative FP16 midpoint", -1.98388671875, -1.9833984375),
+            ("negative zero", -0.0, 0.001),
+        ):
+            with self.subTest(scores=case):
+                scores[0].fill_(-3)
+                scores[0, :128] = tied_score
+                scores[0, 3000] = high_score
+                graph.replay()
+
+                self.assertTrue(bool(selection.all_block_scores[0, :128].signbit().all()))
+                valid_scores = scores[0, :first_pages[0]]
+                values = selection.block_scores[0]
+                indices = selection.block_indices[0].long()
+                self.assertTrue(
+                    bool(((indices >= 0) & (indices < valid_scores.numel())).all())
+                )
+                self.assertEqual(indices.unique().numel(), indices.numel())
+                torch.testing.assert_close(values, valid_scores[indices], rtol=0, atol=0)
+                # Equal scores can select different indices, but page 3000 must survive.
+                torch.testing.assert_close(
+                    values.sort(descending=True).values,
+                    valid_scores.topk(128).values,
+                    rtol=0,
+                    atol=0,
+                )
+
+    def test_decode_w5_shared_scores_match_per_centroid(self):
+        if torch.cuda.get_device_capability() != (10, 3):
+            self.skipTest("SM103 NVFP4 W5 scoring required")
+        device = "cuda"
+        queries, pages = 5, 256
+        cache = torch.empty(
+            pages, PAGE_SIZE, INDEX_ENTRY_BYTES, dtype=torch.uint8, device=device
+        )
+        keys = torch.randn(pages * PAGE_SIZE, 128, dtype=torch.bfloat16, device=device)
+        write_index_k(keys, torch.arange(keys.shape[0], device=device), cache)
+        q, scales = quantize_index_q(
+            torch.randn(queries, 4, 128, dtype=torch.bfloat16, device=device)
+        )
+        table = torch.arange(pages, dtype=torch.int32, device=device)[None, :]
+        owners = torch.zeros(queries, dtype=torch.int32, device=device)
+        positions = torch.arange(32, 32 + queries, dtype=torch.int32, device=device)
+        lengths = torch.tensor([pages * PAGE_SIZE], dtype=torch.int32, device=device)
+        inputs = q, scales, cache, table, owners, positions, lengths
+        shared = torch.empty(queries, pages, device=device)
+        per_centroid = torch.empty(queries, 4, pages, device=device)
+        with patch.object(indexer, "_DECODE_SHARED_SCORE", True):
+            index_block_scores_out(*inputs, shared, decode_shared_output=True)
+        index_block_scores_out(*inputs, per_centroid)
+        expected = per_centroid.amax(dim=1)
+        self.assertTrue(torch.equal(shared, expected))
+
+        storage = torch.full((queries, pages + 1), 7.0, device=device)
+        padded = storage[:, :pages]
+        for fmha_module in (None, types.ModuleType("fmha_sm100")):
+            with (
+                self.subTest(fmha_module_present=fmha_module is not None),
+                patch.object(indexer, "_DECODE_SHARED_SCORE", True),
+                patch.dict("sys.modules", {"fmha_sm100": fmha_module}),
+            ):
+                padded.fill_(float("nan"))
+                self.assertIs(
+                    index_block_scores_out(*inputs, padded, decode_shared_output=True),
+                    padded,
+                )
+                self.assertTrue(torch.equal(padded, expected))
+                self.assertTrue((storage[:, -1] == 7.0).all())
 
     def test_four_centroid_fallback_layout_and_fp32_scale_limit(self):
         pages = 3
