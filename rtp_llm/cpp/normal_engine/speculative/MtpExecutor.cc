@@ -1229,6 +1229,8 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
     mtp::DSparkCacheStoreDrainGuard cache_store_drain_guard{
         is_block_draft_ && !model_input.warmup && model_input.pd_separation, model_.get(), sp_prefill_draft_model_.get()};
 
+    // Drain any in-flight decode follower GPU work before releasing model buffers.
+    drainDecodeFollowerEvent();
     // release model input before forward
     releaseAllModelBuffers();
 
@@ -1505,6 +1507,13 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
 
 absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams,
                                      MtpMetricsCollector&                metrics_collector) {
+#if USING_CUDA
+    const bool pipeline_follower = !isTpRank0() && !warm_up_ && !is_block_draft_
+                                   && (role_type_ == RoleType::DECODE || role_type_ == RoleType::PDFUSION)
+                                   && isCpuTpBroadcasterInitialized() && useStreamAsync();
+#else
+    constexpr bool pipeline_follower = false;
+#endif
     MtpTargetLogprobs                  target_logprobs;
     std::shared_ptr<MtpTargetLogprobs> early_target_logprobs_finalize_state;
     RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.mtp.decode_step(decode_stream_size=%zu)", streams.size());
@@ -1537,6 +1546,37 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
     bool                          spec_logits_async_launched              = false;
     bool                          spec_logits_processor_present           = false;
     const int64_t                 step_start_us = autil::TimeUtility::currentTimeInMicroSeconds();
+
+    struct FollowerAbortSyncGuard {
+        std::optional<torch::Event>& pending_event;
+        bool                         active = false;
+
+        void arm() noexcept {
+            active = true;
+        }
+        void dismiss() noexcept {
+            active = false;
+        }
+        ~FollowerAbortSyncGuard() noexcept {
+            if (!active) {
+                return;
+            }
+            // Round N may have queued GPU work before an early error return or
+            // exception. Synchronize the current stream while round-local
+            // buffers are still alive so subsequent drain/finish/destructor
+            // calls cannot outrun this round's kernels.
+            try {
+                cuda_graph::graphGetCurrentStream().synchronize();
+            } catch (const std::exception& e) {
+                RTP_LLM_LOG_WARNING("MtpExecutor decodeStep early exit ignored follower stream sync error: %s",
+                                    e.what());
+            } catch (...) {
+                RTP_LLM_LOG_WARNING("MtpExecutor decodeStep early exit ignored unknown follower stream sync error");
+            }
+            pending_event.reset();
+        }
+    };
+    FollowerAbortSyncGuard follower_abort_sync_guard{decode_follower_forward_done_};
 
     // StreamGroups snapshots scheduling metadata. Wait for any mutable
     // bookkeeping/KV-swap state that has not yet reached a safe snapshot.
@@ -1677,7 +1717,13 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         }
         batch_size = model_input.input_lengths.size(0);
 
-        releaseAllModelBuffers();
+        // A pipelined follower retires buffers by round at the tail, after the
+        // prior GPU work completes. Retiring here could drop the prior inputs early.
+        if (!pipeline_follower) {
+            releaseAllModelBuffers();
+        } else {
+            follower_abort_sync_guard.arm();
+        }
         launchTargetVerifyPrepareAsync(model_input, batch_size);
         if (propose_step_ > 1) {
             RTP_LLM_LOG_DEBUG("[MTP decode] draftModelDecode start");
@@ -2043,11 +2089,29 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
 
-    if (!isTpRank0() || warm_up_ || streams.size() == 0 || model_input.is_fake_stream) {
-        cudaSyncAndCheck();
-        if (writeback_step != 0) {
-            cache_manager_->publishWritebackStep(writeback_step);
+    if (!isTpRank0() || warm_up_ || streams.empty() || model_input.is_fake_stream) {
+        if (pipeline_follower && writeback_step == 0 && !hasAnyHeldEagerAttn()) {
+            // The current draft update is already queued. Retire the previous
+            // round before advancing the buffer hold windows, letting the CPU
+            // get one round ahead of the current GPU work.
+            if (decode_follower_forward_done_) {
+                RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(wait_previous_follower_at_tail)");
+                decode_follower_forward_done_->synchronize();
+            } else {
+                decode_follower_forward_done_.emplace(cuda_graph::makeGraphEvent());
+            }
+            decode_follower_forward_done_->record(cuda_graph::graphGetCurrentStream());
+        } else {
+            // A published writeback step without an event, or an eager attention
+            // object about to be released below, requires this round's GPU work
+            // to be complete first.
+            cudaSyncAndCheck();
+            decode_follower_forward_done_.reset();
+            if (writeback_step != 0) {
+                cache_manager_->publishWritebackStep(writeback_step);
+            }
         }
+        follower_abort_sync_guard.dismiss();
         releaseAllModelBuffers();
         return absl::OkStatus();
     }
@@ -2979,6 +3043,40 @@ absl::Status MtpExecutor::dispatchDecodeOutput(const StreamGroups&              
         }
     }
     return result;
+}
+
+bool MtpExecutor::hasAnyHeldEagerAttn() const {
+    for (const ModelBase* model :
+         {model_.get(), draft_model_.get(), seed_decode_draft_model_.get(), sp_prefill_draft_model_.get()}) {
+        if (model && model->hasHeldEagerAttn()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void MtpExecutor::drainDecodeFollowerEvent() {
+    if (decode_follower_forward_done_) {
+        decode_follower_forward_done_->synchronize();
+        decode_follower_forward_done_.reset();
+    }
+}
+
+MtpExecutor::~MtpExecutor() {
+    try {
+        drainDecodeFollowerEvent();
+    } catch (const std::exception& e) {
+        RTP_LLM_LOG_WARNING("MtpExecutor destructor ignored follower sync error: %s", e.what());
+        decode_follower_forward_done_.reset();
+    } catch (...) {
+        RTP_LLM_LOG_WARNING("MtpExecutor destructor ignored unknown follower sync error");
+        decode_follower_forward_done_.reset();
+    }
+}
+
+absl::Status MtpExecutor::finish() {
+    drainDecodeFollowerEvent();
+    return absl::OkStatus();
 }
 
 void MtpExecutor::releaseAllModelBuffers() {
