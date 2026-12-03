@@ -207,7 +207,12 @@ void GenerateStateMachine::finishPreparation(bool prepare_prefill) {
 }
 
 void GenerateStateMachine::claimPrefill() {
-    RTP_LLM_CHECK(getStatus() == StreamState::READY);
+    const auto state = getStatus();
+    const auto* stream = stream_cache_resource_->stream();
+    RTP_LLM_CHECK_WITH_INFO(state == StreamState::READY,
+                            "Prefill claim requires READY: request=%ld state=%s",
+                            stream ? stream->streamId() : -1L,
+                            StreamStateToString(state).c_str());
     status.store(StreamState::RUNNING, std::memory_order_release);
 }
 

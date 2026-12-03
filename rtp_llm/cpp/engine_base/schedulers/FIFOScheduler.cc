@@ -1503,7 +1503,13 @@ void FIFOScheduler::preparePrefillGroup(bool retry_capacity) {
     for (auto it = new_streams_.begin(); it != new_streams_.end();) {
         auto current = it++;
         const auto& stream = *current;
-        RTP_LLM_CHECK(stream->getStatus() == StreamState::READY && stream->hasPendingAsyncBookkeeping());
+        const auto state = stream->getStatus();
+        const bool has_lease = stream->hasPendingAsyncBookkeeping();
+        RTP_LLM_CHECK_WITH_INFO(state == StreamState::READY && has_lease,
+                                "Prefill group cannot queue request=%ld state=%s has_lease=%d",
+                                stream->streamId(),
+                                StreamStateToString(state).c_str(),
+                                has_lease);
         group.inited_streams += stream->curBlocksNum() > 0;
         group.serial |= needsLocalContinuation(stream);
         group.streams.splice(group.streams.end(), new_streams_, current);
@@ -1837,7 +1843,11 @@ int64_t FIFOScheduler::completeQueuedPrefill(QueuedPrefillBatch batch) {
         pipeline_streams_ -= stream_count;
         if (batch.claim_time_us > 0) {
             std::lock_guard<std::mutex> queue_lock(prefill_queue_mutex_);
-            RTP_LLM_CHECK(prefill_claimed_streams_ >= stream_count);
+            RTP_LLM_CHECK_WITH_INFO(prefill_claimed_streams_ >= stream_count,
+                                    "Prefill completion count mismatch: claim_time_us=%ld claimed=%zu completing=%zu",
+                                    batch.claim_time_us,
+                                    prefill_claimed_streams_,
+                                    stream_count);
             prefill_claimed_streams_ -= stream_count;
         }
         if (!batch.streams.empty()) {

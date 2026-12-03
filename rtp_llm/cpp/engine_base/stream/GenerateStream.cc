@@ -1139,7 +1139,14 @@ bool GenerateStream::claimForExecution(int64_t claim_time_us) {
     if (hasErrorWithoutLock() || hasEventWithoutLock(StreamEvents::GenerateDone)) {
         return false;
     }
-    RTP_LLM_CHECK(hasPendingAsyncBookkeeping() && !stream_cache_resource_->isResourceReleased());
+    const bool has_lease = hasPendingAsyncBookkeeping();
+    const bool released = stream_cache_resource_->isResourceReleased();
+    RTP_LLM_CHECK_WITH_INFO(has_lease && !released,
+                            "Prefill claim lost its KV lease: request=%ld state=%s has_lease=%d kv_released=%d",
+                            streamId(),
+                            StreamStateToString(getStatus()).c_str(),
+                            has_lease,
+                            released);
     generate_status_->claimPrefill();
     prefill_dispatch_time_us_ = claim_time_us;
     consumer_cv_->notify_all();

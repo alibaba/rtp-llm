@@ -364,22 +364,20 @@ void RtpLLMSchedulerMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMSch
         RTP_REPORT_MUTABLE_METRIC(admitted_context_token_size_metric, collector->admitted_context_token_size);
     }
     if (collector->report_queues) {
-        const auto* queue_tags = tags;
-        kmonitor::MetricsTags pipeline_tags;
         if (collector->prefill_pipeline) {
-            pipeline_tags = tags ? *tags : kmonitor::MetricsTags{};
+            auto pipeline_tags = tags ? *tags : kmonitor::MetricsTags{};
             pipeline_tags.AddTag("scheduler_mode", "prefill_pipeline");
-            queue_tags = &pipeline_tags;
-            reportKmonMetric(prefill_ready_stream_size_metric, queue_tags, collector->prefill_ready_stream_size);
-            reportKmonMetric(prefill_queued_stream_size_metric, queue_tags, collector->prefill_queued_stream_size);
+            reportKmonMetric(prefill_ready_stream_size_metric, &pipeline_tags, collector->prefill_ready_stream_size);
+            reportKmonMetric(prefill_queued_stream_size_metric, &pipeline_tags, collector->prefill_queued_stream_size);
         }
-        reportKmonMetric(wait_stream_size_metric, queue_tags, collector->wait_stream_size);
-        reportKmonMetric(running_stream_size_metric, queue_tags, collector->running_stream_size);
+        // Keep the existing series available to legacy dashboards in either scheduler mode.
+        RTP_REPORT_MUTABLE_METRIC(wait_stream_size_metric, collector->wait_stream_size);
+        RTP_REPORT_MUTABLE_METRIC(running_stream_size_metric, collector->running_stream_size);
         RTP_REPORT_MUTABLE_METRIC(remote_running_stream_size_metric, collector->remote_running_stream_size);
-        reportKmonMetric(loading_cache_stream_size_metric, queue_tags, collector->loading_cache_stream_size);
+        RTP_REPORT_MUTABLE_METRIC(loading_cache_stream_size_metric, collector->loading_cache_stream_size);
         REPORT_MUTABLE_METRIC(pending_decode_stream_size_metric, collector->pending_decode_stream_size);
         REPORT_MUTABLE_METRIC(decode_since_prefill_metric, collector->decode_since_prefill);
-        reportKmonMetric(waiting_oldest_age_us_metric, queue_tags, collector->waiting_oldest_age_us);
+        RTP_REPORT_MUTABLE_METRIC(waiting_oldest_age_us_metric, collector->waiting_oldest_age_us);
         if (collector->group_fallback_count > 0) {
             RTP_REPORT_MUTABLE_METRIC(group_fallback_acc_metric, collector->group_fallback_count);
         }

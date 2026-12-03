@@ -341,7 +341,8 @@ TEST_F(FIFOSchedulerAsyncCacheTest, PipelineQueueMetricsReportWithoutTelemetry) 
     EXPECT_EQ(queued.prefill_queued_stream_size, 1);
     EXPECT_EQ(queued.prefill_ready_stream_size, 1);
     EXPECT_GE(queued.waiting_oldest_age_us, 10'000'000);
-    reporter->report<RtpLLMSchedulerMetrics, RtpLLMSchedulerMetricsCollector>(nullptr, &queued);
+    kmonitor::MetricsTags queue_tags("test_scope", "on");
+    reporter->report<RtpLLMSchedulerMetrics, RtpLLMSchedulerMetricsCollector>(&queue_tags, &queued);
 
     a->reportEvent(StreamEvents::GenerateDone);
     scheduler->completeQueuedPrefill(std::move(*executing));
@@ -362,6 +363,7 @@ TEST_F(FIFOSchedulerAsyncCacheTest, PipelineQueueMetricsReportWithoutTelemetry) 
     EXPECT_TRUE(filtered->streams.empty());
     EXPECT_EQ(r->getStatus(), StreamState::FINISHED);
     EXPECT_FALSE(r->hasPendingAsyncBookkeeping());
+    EXPECT_TRUE(r->streamCacheResource().isResourceReleased());
     scheduler->completeQueuedPrefill(std::move(*filtered));
 
     kmonitor::MinMaxCalculator ready_to_candidate;
@@ -380,9 +382,23 @@ TEST_F(FIFOSchedulerAsyncCacheTest, PipelineQueueMetricsReportWithoutTelemetry) 
     kmonitor::MetricsCollector snapshot;
     monitor->GetMetrics(&snapshot, {kmonitor::NORMAL}, 10000);
     std::unordered_map<std::string, std::string> samples;
+    const std::unordered_map<std::string, std::string> expected_modes{
+        {"rtp_llm_wait_stream_size", ""},
+        {"rtp_llm_running_stream_size", ""},
+        {"rtp_llm_loading_cache_stream_size", ""},
+        {"rtp_llm_scheduler_waiting_oldest_age_us", ""},
+        {"rtp_llm_prefill_ready_stream_size", "prefill_pipeline"},
+        {"rtp_llm_prefill_queued_stream_size", "prefill_pipeline"},
+    };
+    std::unordered_map<std::string, size_t> queue_series;
     for (const auto* record : snapshot.GetRecords().getRecords()) {
         for (const auto* value : record->Values()) {
             samples.emplace(value->Name(), value->Value());
+            if (const auto mode = expected_modes.find(value->Name()); mode != expected_modes.end()) {
+                EXPECT_EQ(record->Tags()->FindTag("test_scope"), "on");
+                EXPECT_EQ(record->Tags()->FindTag("scheduler_mode"), mode->second) << value->Name();
+                ++queue_series[value->Name()];
+            }
             if (value->Name() == "rtp_llm_prefill_claim_filtered_total") {
                 EXPECT_EQ(record->Tags()->FindTag("stage"), "claim");
                 EXPECT_EQ(record->Tags()->FindTag("reason"), "cancelled");
@@ -393,7 +409,78 @@ TEST_F(FIFOSchedulerAsyncCacheTest, PipelineQueueMetricsReportWithoutTelemetry) 
     EXPECT_EQ(samples["rtp_llm_prefill_candidate_to_claim_us"], candidate_to_claim.ToString());
     ASSERT_TRUE(samples.count("rtp_llm_prefill_claim_filtered_total"));
     EXPECT_DOUBLE_EQ(std::stod(samples.at("rtp_llm_prefill_claim_filtered_total")), 1.0);
-    EXPECT_TRUE(samples.count("rtp_llm_prefill_queued_stream_size"));
+    for (const auto& [name, _] : expected_modes) {
+        EXPECT_EQ(queue_series[name], 1u) << name;
+    }
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PipelinePrunesTimedOutReadyAndReleasesUnclaimedReadyOnStop) {
+    auto scheduler = createScheduler(1, 0, 0, true);
+    auto monitor = std::make_shared<kmonitor::KMonitor>("prefill_lifecycle_test");
+    monitor->SetServiceName("");
+    scheduler->metrics_reporter_ =
+        std::make_shared<kmonitor::MetricsReporter>(monitor, "", kmonitor::MetricsTags{});
+
+    auto expired = createStream({1}, false, false, 1, {}, RoleType::PREFILL);
+    auto queued = createStream({2}, false, false, 1, {}, RoleType::PREFILL);
+    auto unqueued = createStream({3}, false, false, 1, {}, RoleType::PREFILL);
+    auto pool = cache_manager_->coordinator_manager_->groupBlockPools().front();
+    const auto free_before = pool->freeBlocksNum();
+    for (const auto& stream : {expired, queued, unqueued}) {
+        stream->recordSchedulerEnqueueTime(autil::TimeUtility::currentTimeInMicroSeconds());
+        ASSERT_EQ(stream->preparePrefill(), StreamState::READY);
+        ASSERT_TRUE(stream->hasPendingAsyncBookkeeping());
+        ASSERT_GT(stream->curBlocksNum(), 0);
+        scheduler->cache_ready_streams_.push_back(stream);
+    }
+    ASSERT_LT(pool->freeBlocksNum(), free_before);
+    FIFOScheduler::QueuedPrefillBatch discarded;
+    ASSERT_TRUE(scheduler->prepareQueuedPrefill(discarded, false));
+    ASSERT_FALSE(scheduler->prefill_queue_.empty());
+    ASSERT_EQ(scheduler->prefill_queue_.front().streams, (std::list<GenerateStreamPtr>{expired}));
+    expired->generateConfig()->timeout_ms = 1;
+    expired->resetBeginTime(autil::TimeUtility::currentTimeInMicroSeconds() - 1'000'000);
+
+    {
+        RunningPrefillWorkers workers(*scheduler);
+        std::unique_lock<std::mutex> lock(scheduler->prefill_queue_mutex_);
+        ASSERT_TRUE(scheduler->prefill_queue_changed_.wait_for(lock, std::chrono::seconds(5), [&] {
+            return !scheduler->prefill_queue_.empty()
+                   && scheduler->prefill_queue_.front().streams == std::list<GenerateStreamPtr>{queued};
+        }));
+        for (const auto& stream : {queued, unqueued}) {
+            EXPECT_EQ(stream->getStatus(), StreamState::READY);
+            EXPECT_TRUE(stream->hasPendingAsyncBookkeeping());
+        }
+    }
+
+    EXPECT_EQ(expired->statusInfo().code(), ErrorCode::GENERATE_TIMEOUT);
+    for (const auto& stream : {queued, unqueued}) {
+        EXPECT_EQ(stream->statusInfo().code(), ErrorCode::CANCELLED);
+    }
+    for (const auto& stream : {expired, queued, unqueued}) {
+        EXPECT_EQ(stream->getStatus(), StreamState::FINISHED);
+        EXPECT_FALSE(stream->hasPendingAsyncBookkeeping());
+        EXPECT_TRUE(stream->streamCacheResource().isResourceReleased());
+    }
+    EXPECT_EQ(pool->freeBlocksNum(), free_before);
+    EXPECT_TRUE(scheduler->empty());
+
+    kmonitor::MetricsCollector snapshot;
+    monitor->GetMetrics(&snapshot, {kmonitor::NORMAL}, 10000);
+    std::unordered_map<std::string, std::string> filtered_reasons;
+    for (const auto* record : snapshot.GetRecords().getRecords()) {
+        for (const auto* value : record->Values()) {
+            if (value->Name() == "rtp_llm_prefill_claim_filtered_total") {
+                EXPECT_DOUBLE_EQ(std::stod(value->Value()), 1.0);
+                EXPECT_TRUE(filtered_reasons.emplace(record->Tags()->FindTag("stage"),
+                                                     record->Tags()->FindTag("reason")).second);
+            }
+        }
+    }
+    EXPECT_EQ(filtered_reasons.size(), 2u);
+    EXPECT_EQ(filtered_reasons["prune"], "timeout");
+    EXPECT_EQ(filtered_reasons["shutdown"], "cancelled");
 }
 
 TEST_F(FIFOSchedulerAsyncCacheTest, PipelineExhaustedInitialAllocationDoesNotHoldOnlyCredit) {
