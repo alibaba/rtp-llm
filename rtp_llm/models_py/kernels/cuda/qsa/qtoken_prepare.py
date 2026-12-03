@@ -1,4 +1,4 @@
-"""Prepare FlashInfer G8 QToken routes and publish Qwen4-M11's BF16 KV pages."""
+"""Prepare FlashInfer G8 QToken routes and publish Qwen4 BF16 KV pages."""
 
 import torch
 import triton
@@ -470,13 +470,14 @@ def _zero_tail(
     pages,
     CACHE_STRIDE: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
+    KV_HEADS: tl.constexpr,
 ):
     # Only the partial final atom shares full TMA loads with visible tokens.
     # Clear its masked K/V slots so 0 * NaN in the attention kernel stays safe.
     column = (visible - 1) // PAGE_SIZE
     page = tl.load(table + column, (column >= 0) & (column < columns), other=0)
     if (page > 0) & (page < pages):
-        feature = tl.arange(0, 8 * 256)
+        feature = tl.arange(0, 2 * KV_HEADS * 256)
         head, dim = feature // 256, feature % 256
         offset = (
             page.to(tl.int64) * CACHE_STRIDE
@@ -528,6 +529,8 @@ def _qsa_qtoken_prepare(
     PAGE_SIZE: tl.constexpr,
     LOCATOR_HEADS: tl.constexpr,
     SEARCH_STEPS: tl.constexpr,
+    Q_HEADS: tl.constexpr,
+    KV_HEADS: tl.constexpr,
     HEAD_TILES: tl.constexpr,
     BLOCK_HEADS: tl.constexpr,
     RMS_ROWS: tl.constexpr,
@@ -660,6 +663,7 @@ def _qsa_qtoken_prepare(
                     CACHE_PAGES,
                     CACHE_STRIDE,
                     PAGE_SIZE,
+                    KV_HEADS,
                 )
     elif Qkv is not None:
         token = (pid - ROUTES) // HEAD_TILES
@@ -669,7 +673,7 @@ def _qsa_qtoken_prepare(
             active = token < tl.load(Cu + REQUESTS)
         if Q_ONLY or not active:
             feature = head_tile * BLOCK_HEADS * 256 + tl.arange(0, BLOCK_HEADS * 256)
-            live_q = feature < 64 * 256
+            live_q = feature < Q_HEADS * 256
             if Q_ONLY:
                 value = tl.load(
                     Qkv + token.to(tl.int64) * QKV_STRIDE + feature,
@@ -678,7 +682,7 @@ def _qsa_qtoken_prepare(
                 )
             else:
                 value = tl.full((BLOCK_HEADS * 256,), 0, tl.bfloat16)
-            tl.store(Query + token.to(tl.int64) * (64 * 256) + feature, value, live_q)
+            tl.store(Query + token.to(tl.int64) * (Q_HEADS * 256) + feature, value, live_q)
         else:
             if DECODE_Q1:
                 request = token
@@ -712,6 +716,8 @@ def _qsa_qtoken_prepare(
                 BLOCK_HEADS=BLOCK_HEADS,
                 PREFILL=PREFILL,
                 BASE_ROPE=BASE_ROPE,
+                Q_HEADS=Q_HEADS,
+                KV_HEADS=KV_HEADS,
             )
 
 
@@ -740,6 +746,7 @@ def prepare_qtoken(
     padded_rows=False,
     zero_tail=False,
     base_rope=False,
+    kv_heads=4,
 ):
     """Fill packed Q and FlashInfer's bound locator, mask and length buffers.
 
@@ -789,12 +796,13 @@ def prepare_qtoken(
     singleton_histogram = (
         tune_base and padded_rows and routes == tokens == 4 and histogram_blocks == 8192
     )
-    block_heads = 16 if prefill else 8
+    q_heads = query.shape[1]
+    block_heads = 16 if prefill and q_heads % 16 == 0 else 8
     num_warps = 8 if histogram_blocks > 16384 or singleton_histogram else 4
     if tune_base and decode_q1:
         # Finer head tiles spread one projected token across more SMs.
         block_heads = 4
-    head_tiles = triton.cdiv(64 if q_only else 72, block_heads)
+    head_tiles = triton.cdiv(q_heads if q_only else q_heads + 2 * kv_heads, block_heads)
     launch_options = {}
     interleave_prefill = False
     if (
@@ -839,6 +847,8 @@ def prepare_qtoken(
         128,
         locator_heads,
         0 if requests == 1 else requests.bit_length(),
+        q_heads,
+        kv_heads,
         head_tiles,
         block_heads,
         1 if tokens < 4 else 4,

@@ -225,6 +225,15 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         ):
             return
         pool = runtime.main_cache.kv_cache_base
+        geometry = self.head_num, self.kv_head_num, self.head_dim
+        # The 48L native decode writer derives physical page offsets from
+        # head geometry. Its writes agree with the qtoken view on compact pages.
+        supported_geometry = geometry == (64, 4, 256) or (
+            geometry == (24, 2, 256)
+            and pool.stride(0) == 2 * self.kv_head_num * 128 * 256
+            and not self.is_prefill
+            and not self.is_target_verify
+        )
         if (
             pool.dtype != torch.bfloat16
             or hidden_states.dtype != torch.bfloat16
@@ -232,7 +241,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             or torch.version.hip is not None
             or torch.cuda.get_device_capability(pool.device) not in ((10, 0), (10, 3))
             or self.attn_configs.indexer_topk != 512
-            or (self.head_num, self.kv_head_num, self.head_dim) != (64, 4, 256)
+            or not supported_geometry
             or self.attn_configs.kernel_tokens_per_block != 128
         ):
             return
@@ -286,6 +295,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             inputs,
             hidden_states.shape,
             pool,
+            q_heads=self.head_num,
+            kv_heads=self.kv_head_num,
             split_kv=not self.is_prefill
             or self.is_target_verify
             or max(query_lengths) <= 8,
@@ -558,7 +569,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             and kv_cache.kv_cache_base.stride(0) == 2 * 4 * 128 * 256
         )
         fused_writer = (
-            type(norm) is ZeroCenteredFusedQKRMSNorm
+            self.head_num == 64
+            and type(norm) is ZeroCenteredFusedQKRMSNorm
             and "forward" not in norm.__dict__
             and not self.attn_configs.use_logn_attn
             and (

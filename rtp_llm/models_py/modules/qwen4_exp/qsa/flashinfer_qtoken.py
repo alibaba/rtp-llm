@@ -1,4 +1,4 @@
-"""FlashInfer 0.7.4 QToken-KvBlock paged G8 attention for Qwen4-Max."""
+"""FlashInfer QToken-KvBlock paged G8 attention for Qwen4 QSA."""
 
 from dataclasses import replace
 
@@ -28,7 +28,7 @@ def _build_qtoken_routes(Cu, Out, T, B, ROUTES, B_TILE: tl.constexpr):
 class PagedQTokenG8:
     """One forward's routes and workspace, shared by the attention layers."""
 
-    def __init__(self, inputs, q_shape, pool, *, split_kv):
+    def __init__(self, inputs, q_shape, pool, *, split_kv, q_heads=64, kv_heads=4):
         from rtp_llm.models_py.utils.cutlass import setup_cutlass_import_path
 
         setup_cutlass_import_path()
@@ -40,6 +40,8 @@ class PagedQTokenG8:
         )
 
         tokens = q_shape[0]
+        self.q_heads = q_heads
+        self.kv_heads = kv_heads
         self.prefill = bool(inputs.is_prefill)
         self.draft_padding = (
             self.prefill and not inputs.is_target_verify and inputs.is_cuda_graph
@@ -92,7 +94,7 @@ class PagedQTokenG8:
                 )
 
         self.query = torch.empty(
-            (tokens, 64, 256), dtype=pool.dtype, device=pool.device
+            (tokens, self.q_heads, 256), dtype=pool.dtype, device=pool.device
         )
         # The attention planner sees compacted KV, whose capacity is bounded
         # by selected fragments per route even when the logical context is long.
@@ -104,8 +106,8 @@ class PagedQTokenG8:
             128,
             8,
             max_seq_len_kv=compact_capacity,
-            num_qo_heads=64,
-            num_kv_heads=4,
+            num_qo_heads=self.q_heads,
+            num_kv_heads=self.kv_heads,
             head_dim=256,
             q_dtype=pool.dtype,
             device=pool.device,
@@ -118,7 +120,7 @@ class PagedQTokenG8:
         )
         self.plan, _ = _prepare_prims_ts_batch_decode_plan(
             self.query,
-            self._cache_views(pool),
+            self._cache_views(pool, self.kv_heads),
             self.metadata.attention_workspace_buffer,
             self.metadata.q_token_kv_block_sparse_page_indices,
             self.metadata.seq_lens,
@@ -138,10 +140,12 @@ class PagedQTokenG8:
         )
 
     @staticmethod
-    def _cache_views(pool):
+    def _cache_views(pool, kv_heads: int = 4):
         if pool.ndim == 2:
+            head_stride = 128 * 256
             pool = pool.as_strided(
-                (pool.shape[0], 2, 4, 128, 256), (pool.stride(0), 131072, 32768, 256, 1)
+                (pool.shape[0], 2, kv_heads, 128, 256),
+                (pool.stride(0), kv_heads * head_stride, head_stride, 256, 1),
             )
         return pool.unbind(1)
 
@@ -182,11 +186,12 @@ class PagedQTokenG8:
             padded_rows=self.draft_padding,
             zero_tail=zero_tail,
             base_rope=base_rope,
+            kv_heads=self.kv_heads,
         )
 
     def attend(self, pool, gate):
         plan = self.plan
-        k, v = self._cache_views(pool)
+        k, v = self._cache_views(pool, self.kv_heads)
         if plan._cache.k_cache.data_ptr() != k.data_ptr():
             # This pool's layers share the same physical page geometry. The
             # compiled FlashInfer call receives the layer's actual addresses.
@@ -202,4 +207,4 @@ class PagedQTokenG8:
             apply_qtoken_gate(
                 out, gate, live_tokens=self.cu[-1:] if self.draft_padding else None
             )
-        return out.view(-1, 64 * 256)
+        return out.view(-1, self.q_heads * 256)
