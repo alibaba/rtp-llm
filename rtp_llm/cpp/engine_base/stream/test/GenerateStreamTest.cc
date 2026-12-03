@@ -3128,10 +3128,11 @@ TEST_F(GenerateStreamTest, testChunkedPrefillReturnsOnlyCommittedTokenProbabilit
     GenerateStreamBuilder builder;
     for (auto mode : {ReturnAllProbsMode::DEFAULT, ReturnAllProbsMode::ORIGINAL}) {
         for (const auto role : {RoleType::PREFILL, RoleType::PDFUSION}) {
-            auto stream = builder.createChunkedContextStream(
-                makeInputIds(18), role, 8, mode == ReturnAllProbsMode::DEFAULT
-                    ? [](GenerateInput&, GenerateConfig& c) { c.return_all_probs = ReturnAllProbsMode::DEFAULT; }
-                    : [](GenerateInput&, GenerateConfig& c) { c.return_all_probs = ReturnAllProbsMode::ORIGINAL; });
+            ChunkedInputConfigurer configure =
+                mode == ReturnAllProbsMode::DEFAULT
+                    ? +[](GenerateInput&, GenerateConfig& c) { c.return_all_probs = ReturnAllProbsMode::DEFAULT; }
+                    : +[](GenerateInput&, GenerateConfig& c) { c.return_all_probs = ReturnAllProbsMode::ORIGINAL; };
+            auto stream = builder.createChunkedContextStream(makeInputIds(18), role, 8, configure);
             ASSERT_TRUE(!stream->hasError() && stream->chunkedPrefillEnabled());
             stream->generateConfig()->is_streaming = true; stream->generateConfig()->max_new_tokens = 2;
             markRunning(stream);

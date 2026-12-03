@@ -3908,8 +3908,9 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
     const bool need_snap = (is_linear_attention_model_ || v41_async_cache_reservation_) && useDeviceInput() && kv_cache_block_id.defined()
                            && kv_cache_block_id.is_cuda() && kv_cache_kernel_block_id.defined() && kv_cache_kernel_block_id.is_cuda();
     torch::Tensor next_kb, next_kkb; std::vector<bool> state_block_groups; std::vector<int64_t> pspans, kspans;
-    bool has_legacy_linear = false, snap_has_cap = false; int block_size = 0;
+    bool has_legacy_linear = false, snap_has_cap = false;
 #if USING_CUDA
+    int block_size = 0;
     std::vector<mtp_device_kernels::KvSnapshotPatchDesc> patches; uint64_t linear_mask = 0;
 #endif
     if (need_snap) {
@@ -3919,7 +3920,9 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
             const bool ll = cc.isLegacyLinearGroup((int)g); state_block_groups.push_back(ll); has_legacy_linear |= ll;
             pspans.push_back(groups[g].seqSizePerBlock()); kspans.push_back(groups[g].kernelSeqSizePerBlock());
         }
-        block_size = (int)cc.seq_size_per_block; const int stok = (int)(propose_step_ + 1);
+        const int stok = (int)(propose_step_ + 1);
+#if USING_CUDA
+        block_size = (int)cc.seq_size_per_block;
         const bool mg = (int64_t)groups.size() == kv_cache_block_id.size(0) && (int64_t)groups.size() == kv_cache_kernel_block_id.size(0);
         struct Backup { bool saved = false; std::vector<BlockIndicesType> phys, kern; };
         std::vector<Backup> backups(bs); int64_t pw = kv_cache_block_id.size(2), kw = kv_cache_kernel_block_id.size(2);
@@ -3937,7 +3940,6 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
             return !has_legacy_linear ? (pw > 0 && kw > 0) : hasLinearCacheSnapshotCapacity(all_streams, cc, pw, kw, stok);
         };
         if ((snap_has_cap = try_reserve(0) || try_reserve(stok))) {
-#if USING_CUDA
             for (int64_t b = 0; b < bs; ++b) if (mg && backups[b].saved) for (size_t g = 0; g < groups.size(); ++g) {
                 const auto &v0 = svec[b]->kvCache().blocks(0, groups[g].tag), &v1 = svec[b]->kvCache().kernelBlocks(0, groups[g].tag);
                 for (size_t c = 0; c < v0.size(); ++c) if (c >= backups[b].phys[g].size() || v0[c] != backups[b].phys[g][c]) patches.push_back({(int32_t)g, (int32_t)b, (int32_t)c, v0[c], 0, {0, 0, 0}});
@@ -3954,8 +3956,16 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
                     }
                 }
             }
-#endif
         } else RTP_LLM_LOG_DEBUG("MTP cache snapshot exhausted: phys=%ld kern=%ld batch=%ld", pw, kw, bs);
+#else
+        const int64_t pw = kv_cache_block_id.size(2), kw = kv_cache_kernel_block_id.size(2);
+        snap_has_cap = !has_legacy_linear
+                           ? (pw > 0 && kw > 0)
+                           : hasLinearCacheSnapshotCapacity(all_streams, cc, pw, kw, stok);
+        if (!snap_has_cap) {
+            RTP_LLM_LOG_DEBUG("MTP cache snapshot exhausted: phys=%ld kern=%ld batch=%ld", pw, kw, bs);
+        }
+#endif
     }
     torch::Tensor next_seq_len_all, last_hidden_all; const auto slen = (int64_t)(propose_step_ + 1);
     if (accept_len_gpu_all.defined() && bs > 0) {

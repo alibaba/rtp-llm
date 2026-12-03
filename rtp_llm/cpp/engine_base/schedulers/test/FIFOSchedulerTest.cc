@@ -7891,4 +7891,60 @@ TEST_F(FIFOSchedulerTest, testPDFusionAdaptiveChunkSizeAcrossDecodeBatchSizes) {
     ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {prefill_b10}, {2048}));
 }
 
+TEST_F(FIFOSchedulerTest, testPDFusionRatioAdaptiveShrinkPreservesMultiReturnPrefill) {
+    constexpr int64_t kBlockSize = 1024;
+    CacheConfig         cache_config = makeMhaCacheConfig(1, 256, 1, 1, kBlockSize, rtp_llm::DataType::TYPE_FP16);
+    auto                cache_manager = std::make_shared<KVCacheManager>(cache_config);
+    ASSERT_TRUE(cache_manager->init());
+    ResourceContext resource_context;
+    resource_context.cache_manager = cache_manager;
+    resource_context.role_type     = RoleType::PDFUSION;
+
+    ModelConfig model_config;
+    model_config.max_seq_len                  = 65536;
+    model_config.vocab_size                   = 2048;
+    model_config.attn_config.tokens_per_block = kBlockSize;
+    RuntimeConfig runtime_config;
+    runtime_config.max_generate_batch_size                           = 32;
+    runtime_config.fifo_scheduler_config.max_context_batch_size      = 16;
+    runtime_config.fifo_scheduler_config.max_batch_tokens_size       = 65536;
+    runtime_config.fifo_scheduler_config.pdfusion_scheduler_mode     = "ratio";
+    runtime_config.fifo_scheduler_config.decode_prefill_ratio        = "0";
+    runtime_config.fifo_scheduler_config.prefill_chunk_size          = 8192;
+    runtime_config.fifo_scheduler_config.adaptive_prefill_chunk_size = true;
+
+    PDFusionRatioScheduler scheduler(
+        runtime_config, model_config, makePDFusionPDSepConfig(), ParallelismConfig{}, cache_manager);
+
+    std::vector<GenerateStreamPtr> decodes;
+    for (int i = 0; i < 8; ++i) {
+        auto s = makeStream(std::vector<int>(64, 1), model_config, runtime_config, resource_context, 64);
+        ASSERT_TRUE(scheduler.enqueue(s).ok());
+        ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {s}, {64}));
+        s->update(makeSingleTokenUpdate(100 + i));
+        decodes.push_back(s);
+        for (int step = 0; step < 4 && scheduler.pendingDecodeStreamsSize() > 0; ++step) {
+            ASSERT_TRUE(scheduler.schedule().ok());
+        }
+        ASSERT_EQ(scheduler.pendingDecodeStreamsSize(), 0);
+    }
+    ASSERT_EQ(scheduler.runningStreamsSize(), 8);
+    EXPECT_EQ(scheduler.effectivePrefillChunkSizeForTest(), 2048);
+
+    // rows * kBlockSize = 4 * 1024 = 4096 exceeds the 2048 tier but fits in configured 8192;
+    // the shrink floor lifts effective budget to 4096, granting 4096 / 4 = 1024 tokens per chunk.
+    auto multi_ret = makeStream(std::vector<int>(4096, 1), model_config, runtime_config, resource_context, 8, 4);
+    ASSERT_TRUE(scheduler.enqueue(multi_ret).ok());
+    for (int chunk = 0; chunk < 4; ++chunk) {
+        ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {multi_ret}, {1024}));
+        EXPECT_FALSE(multi_ret->hasError());
+        if (chunk < 3) {
+            ASSERT_TRUE(multi_ret->isMiddleChunk());
+            multi_ret->advanceChunk();
+        } else {
+            ASSERT_TRUE(multi_ret->isLastChunk());
+        }
+    }
+}
+
 }  // namespace rtp_llm

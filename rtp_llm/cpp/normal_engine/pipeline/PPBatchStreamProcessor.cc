@@ -395,6 +395,7 @@ void PPBatchStreamProcessor::fillTargetVerifyModelInput(const std::list<Generate
     // buildPyAttentionInputs cannot substitute stale prompt lengths here.
     model_input.input_lengths_host.reset();
     model_input.lm_output_indexes  = torch::arange(stream_count * score_len, model_input.input_lengths.options());
+    model_input.text_tokens_mask   = torch::Tensor();
     model_input.is_target_verify   = true;
 }
 

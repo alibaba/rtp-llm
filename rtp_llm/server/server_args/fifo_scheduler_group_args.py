@@ -114,5 +114,8 @@ def init_fifo_scheduler_group_args(parser, fifo_scheduler_config):
         type=str2bool,
         default=True,
         help="是否在 pdfusion_scheduler_mode='ratio' 且 prefill_chunk_size>0 时，"
-        "根据活跃 decode batch size (B_dec) 动态缩放 prefill chunk 预算与高并发 decode:prefill 轮次比。",
+        "根据活跃 decode batch size (B_dec) 动态缩放 prefill chunk 预算"
+        "（B_dec==0 放大至 32768；B_dec>0 收缩至 8192/4096/2048 且保留候选流"
+        " num_return_sequences×seq_size_per_block 下界至多为 prefill_chunk_size）"
+        "与高并发 decode:prefill 轮次比；设为 false 可关闭自适应缩放。",
     )

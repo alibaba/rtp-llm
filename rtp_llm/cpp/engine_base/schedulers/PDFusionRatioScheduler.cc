@@ -338,7 +338,20 @@ int64_t PDFusionRatioScheduler::effectivePrefillChunkSize() const {
         if (max_batch_tokens_size_ > 0) cap = std::min<int64_t>(cap, max_batch_tokens_size_);
         if (max_generate_batch_size_ > 0 && max_seq_len_ > 0 && max_seq_len_ <= SIZE_MAX / max_generate_batch_size_)
             cap = std::min<int64_t>(cap, std::max<int64_t>(1, static_cast<int64_t>(max_generate_batch_size_ * max_seq_len_)));
-    } else cap = std::min<int64_t>(prefill_chunk_size_, b <= 3 ? 8192 : (b <= 7 ? 4096 : 2048));
+    } else {
+        cap = std::min<int64_t>(prefill_chunk_size_, b <= 3 ? 8192 : (b <= 7 ? 4096 : 2048));
+        int64_t min_candidate_floor = 0;
+        for (const auto& s : new_streams_) {
+            const int64_t rows = s->currentBatchSize();
+            const int64_t sbs  = s->seqSizePerBlock();
+            if (rows > 0 && sbs > 0 && rows <= std::numeric_limits<int64_t>::max() / sbs) {
+                min_candidate_floor = std::max(min_candidate_floor, rows * sbs);
+            }
+        }
+        if (min_candidate_floor > 0) {
+            cap = std::max(cap, std::min<int64_t>(prefill_chunk_size_, min_candidate_floor));
+        }
+    }
     if (const int64_t bs = cache_manager_ ? cache_manager_->cacheConfig().seq_size_per_block : 0; bs > 0) {
         if (const int64_t al = (cap / bs) * bs; al > 0) cap = al;
         else if (prefill_chunk_size_ >= bs && (!max_batch_tokens_size_ || static_cast<int64_t>(max_batch_tokens_size_) >= bs)) cap = bs;

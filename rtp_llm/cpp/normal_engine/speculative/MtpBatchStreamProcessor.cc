@@ -1553,11 +1553,12 @@ absl::StatusOr<SamplerInputs> MtpBatchStreamProcessor::gatherSpecSamplerInput(co
                                                                               bool has_draft_to_target_mapping) const {
     RTP_LLM_PROFILE_SCOPE("mtp_batch_stream_processor.gather_spec_sampler_input");
     RTP_LLM_CHECK(!stream_groups.empty());
-    auto all_streams         = stream_groups.allStreams();
+    auto all_streams          = stream_groups.allStreams();
     bool need_preserve_logits = stream_groups.needReturnLogProbs();
     for (const auto& stream : all_streams) {
         RTP_LLM_CHECK_WITH_INFO(stream->maxBatchSize() == 1, "stream tile num must be 1 in ScoreExecutor");
-        need_preserve_logits |= (stream->returnLogits() || stream->calculateSoftmaxProbs());
+        need_preserve_logits |= (stream->returnLogits() || stream->calculateSoftmaxProbs()
+                                 || (stream->generateConfig() && stream->generateConfig()->return_logprobs));
     }
     const auto gamma            = static_cast<int64_t>(propose_step_);
     const auto batch_size       = static_cast<int64_t>(stream_groups.size());

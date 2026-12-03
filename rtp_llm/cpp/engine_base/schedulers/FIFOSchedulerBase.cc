@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <mutex>
 #include <string_view>
 #include <unordered_set>
@@ -30,6 +31,26 @@ int64_t computeChunkGrant(int64_t budget, int64_t rows, int64_t remaining, int64
 int64_t FIFOSchedulerBase::computeMaterializedChunkGrant(
     const GenerateStreamPtr& stream, int64_t budget, int64_t rows, int64_t reuse,
     int64_t remaining, int64_t block_size, bool allow_exceed_budget) const {
+    const bool reuse_cache       = stream->streamCacheResource().reuseCache();
+    bool       has_cyclic_banks  = false;
+    if (cache_manager_ && cache_manager_->initialized() && !stream->isFakeStream()
+        && stream->streamCacheResource().curBlocksNum() > 0 && stream->maxChunkSize() > 0 && rows > 0) {
+        const auto& cfg = cache_manager_->cacheConfig();
+        for (const auto& g : cfg.groups()) {
+            const int group_reserve =
+                cfg.isLinearReplayGroup(static_cast<int>(cfg.topology().groupIdForTag(g.tag)))
+                    ? 0
+                    : static_cast<int>(stream->reserveStep());
+            if (g.chunkCacheBlockCount(stream->seqLength(), stream->maxChunkSize(), reuse_cache, group_reserve) > 0) {
+                has_cyclic_banks       = true;
+                const int64_t max_chunk = stream->maxChunkSize();
+                if (max_chunk <= std::numeric_limits<int64_t>::max() / rows) {
+                    budget = std::min(budget, max_chunk * rows);
+                }
+                break;
+            }
+        }
+    }
     const int64_t raw_grant = computeChunkGrant(budget, rows, remaining, block_size);
     if (raw_grant <= 0 || raw_grant == remaining || !cache_manager_ || !cache_manager_->initialized()
         || stream->isFakeStream() || stream->streamCacheResource().curBlocksNum() <= 0)
@@ -38,7 +59,6 @@ int64_t FIFOSchedulerBase::computeMaterializedChunkGrant(
     if (cp_mapper && cp_mapper->isSharded()) return raw_grant;
 
     const auto& cfg = cache_manager_->cacheConfig();
-    const bool reuse_cache = stream->streamCacheResource().reuseCache();
     std::vector<std::string_view> sparse_tags;
     for (const auto& g : cfg.groups()) {
         if (g.policy.group_type == CacheGroupType::LINEAR && !g.policy.shared_chunk_state
@@ -64,7 +84,10 @@ int64_t FIFOSchedulerBase::computeMaterializedChunkGrant(
     int64_t cand = remaining;
     for (size_t pos = max_pos + 1; pos < total_full; ++pos)
         if (is_mat(pos)) { cand = static_cast<int64_t>(pos + 1) * block_size - reuse; break; }
-    return (max_batch_tokens_size_ > 0 && cand > static_cast<int64_t>(max_batch_tokens_size_) / rows) ? 0 : cand;
+    return ((max_batch_tokens_size_ > 0 && cand > static_cast<int64_t>(max_batch_tokens_size_) / rows)
+            || (has_cyclic_banks && cand > stream->maxChunkSize()))
+               ? 0
+               : cand;
 }
 
 FIFOSchedulerBase::FIFOSchedulerBase(const RuntimeConfig&                   runtime_config,
@@ -298,6 +321,7 @@ std::list<GenerateStreamPtr> FIFOSchedulerBase::selectPrefillPrefix(std::list<Ge
     if (prefill_chunk_budget <= 0) {
         return active_streams;
     }
+    const int64_t permanent_budget = std::max(prefill_chunk_size_, prefill_chunk_budget);
 
     struct PrefillCandidate { GenerateStreamPtr stream; int64_t rows = 0, reuse = 0, remaining = 0, block_size = 0; bool selected = false; };
     const auto finish_invalid_stream = [&active_streams](auto it, ErrorCode error_code, const std::string& reason) {
@@ -315,10 +339,19 @@ std::list<GenerateStreamPtr> FIFOSchedulerBase::selectPrefillPrefix(std::list<Ge
                 + std::to_string(reuse) + ", remaining=" + std::to_string(remaining) + ", block_size=" + std::to_string(block_size) + ")");
             continue;
         }
+        if (computeMaterializedChunkGrant(stream, permanent_budget, rows, reuse, remaining, block_size, true) <= 0) {
+            it = finish_invalid_stream(
+                it,
+                ErrorCode::INVALID_PARAMS,
+                "full prefill budget cannot produce a positive aligned grant (configured_budget="
+                    + std::to_string(prefill_chunk_size_) + ", effective_budget=" + std::to_string(prefill_chunk_budget)
+                    + ", rows=" + std::to_string(rows) + ", block_size=" + std::to_string(block_size)
+                    + ", remaining=" + std::to_string(remaining)
+                    + "); increase prefill_chunk_size, reduce num_return_sequences, or disable --adaptive_prefill_chunk_size");
+            continue;
+        }
         if (computeMaterializedChunkGrant(stream, prefill_chunk_budget, rows, reuse, remaining, block_size, true) <= 0) {
-            it = finish_invalid_stream(it, ErrorCode::INVALID_PARAMS, "full prefill budget cannot produce a positive aligned grant (budget="
-                + std::to_string(prefill_chunk_budget) + ", rows=" + std::to_string(rows) + ", block_size=" + std::to_string(block_size)
-                + ", remaining=" + std::to_string(remaining) + "); increase prefill_chunk_size or reduce num_return_sequences");
+            ++it;
             continue;
         }
         candidates.push_back(PrefillCandidate{stream, rows, reuse, remaining, block_size, false}); ++it;
