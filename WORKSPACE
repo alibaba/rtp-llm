@@ -127,13 +127,3 @@ pip_gpu_rocm_torch_install_deps()
 
 load("//:def.bzl", "read_release_version")
 read_release_version(name = "release_version")
-
-# Closed accl-barex overlay used by the PP p2p RDMA transport. Declared here
-# (instead of only --override_repository) so @rtp_llm references inside the
-# overlay resolve to the main repository: otherwise Bazel materializes a
-# second instance of this workspace and the tnet static lib is linked twice.
-local_repository(
-    name = "alibaba_rdma",
-    path = "/data0/ruixuan.zrx/rtp_llm_dev/m3pro_110/pp_deps_111/alibaba_rdma",
-    repo_mapping = {"@rtp_llm": "@"},
-)
