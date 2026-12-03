@@ -13,6 +13,8 @@ from pathlib import Path
 
 import torch
 
+from rtp_llm.utils.torch_extension_lock import locked_build_directory
+
 _TORCH_GIT = "70d99e998b4955e0049d13a98d77ae1b14db1f45"
 _MODULE = None
 _BUILD_FAILED = False
@@ -73,7 +75,7 @@ def _load_module(device):
             if _BUILD_FAILED:
                 return None
             try:
-                from torch.utils.cpp_extension import load_inline
+                from torch.utils.cpp_extension import _get_build_directory, load_inline
 
                 flags = [
                     "-O3",
@@ -83,16 +85,25 @@ def _load_module(device):
                 identity = hashlib.sha256(
                     (_CUDA_SOURCE + _TORCH_GIT + repr(flags)).encode()
                 ).hexdigest()[:16]
-                _MODULE = load_inline(
-                    name="qwen4_qsa_topk_" + identity,
-                    cpp_sources="void qsa_cub_init(); void qsa_cub_topk(torch::Tensor scores, torch::Tensor lengths, torch::Tensor output, int64_t threads, bool finite_only, bool merge); void qsa_cub_topk_draft(torch::Tensor scores, torch::Tensor lengths, torch::Tensor output, torch::Tensor row_lengths, torch::Tensor cu);",
-                    cuda_sources=_CUDA_SOURCE,
-                    functions=["qsa_cub_init", "qsa_cub_topk", "qsa_cub_topk_draft"],
-                    extra_cflags=["-O2"],
-                    extra_cuda_cflags=flags,
-                    with_cuda=True,
-                    verbose=False,
-                )
+                name = "qwen4_qsa_topk_" + identity
+                with locked_build_directory(
+                    _get_build_directory(name, verbose=False)
+                ) as build_directory:
+                    _MODULE = load_inline(
+                        name=name,
+                        cpp_sources="void qsa_cub_init(); void qsa_cub_topk(torch::Tensor scores, torch::Tensor lengths, torch::Tensor output, int64_t threads, bool finite_only, bool merge); void qsa_cub_topk_draft(torch::Tensor scores, torch::Tensor lengths, torch::Tensor output, torch::Tensor row_lengths, torch::Tensor cu);",
+                        cuda_sources=_CUDA_SOURCE,
+                        functions=[
+                            "qsa_cub_init",
+                            "qsa_cub_topk",
+                            "qsa_cub_topk_draft",
+                        ],
+                        extra_cflags=["-O2"],
+                        extra_cuda_cflags=flags,
+                        with_cuda=True,
+                        verbose=False,
+                        build_directory=str(build_directory),
+                    )
                 _MODULE.qsa_cub_init()
                 _INITIALIZED_DEVICES.add(torch.cuda.current_device())
             except Exception:

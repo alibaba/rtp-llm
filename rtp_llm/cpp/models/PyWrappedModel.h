@@ -181,6 +181,10 @@ private:
     const int64_t                                   hidden_size_;
     const GptModelDescription                       description_;
     std::optional<rtp_llm::GroupedCacheLayerLayout> kv_cache_layer_layout_;
+    mutable std::vector<std::string>                cached_kv_cache_group_tags_;
+    mutable std::vector<int64_t>                    cached_kv_cache_payload_rows_;
+    mutable torch::Tensor                           cached_decode_zeros_device_;
+    mutable torch::Tensor                           cached_decode_arange_device_;
     std::shared_ptr<KVCacheManager>                 cache_manager_;  // For cache_store access
     torch::Tensor                                   cp_mtp_last_hidden_states_;
     bool                                            has_py_mtp_last_hidden_getter_ = false;
@@ -213,8 +217,11 @@ private:
     bool bf16_logits_{true};
     bool mtp_sharded_top1_{false};
     bool mtp_point_mass_{false};
-    // Only models explicitly declaring the device-length graph contract may
-    // defer this host scalar. Eager fallbacks materialize the exact value.
+    // Models explicitly declaring the device-length graph contract may also defer
+    // the prefill-graph host scalar. Target-verify batches may defer it for any
+    // CUDA graph. context_total_kv_length_pending_ is the single tracked source of
+    // this deferral: it is resolved by materializeContextTotalKvLength() for eager
+    // fallbacks and for graphs that do not skipsHostBlockTableMirrorD2H().
     bool graph_device_kv_length_{false};
     bool context_total_kv_length_pending_{false};
 

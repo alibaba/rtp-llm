@@ -52,8 +52,13 @@ class Qwen4MoeLayer(GenericMoeLayer):
         if type(shared) is not DenseMLP:
             return
         projections = (shared.up_proj, shared.down_proj, self.shared_expert_gate)
-        fp8_shared = getattr(self.config, "_qwen4_full_fp8_nvfp4", False) and all(
-            type(projection) is Fp8Linear for projection in projections
+        # FP8 shared experts may keep their (1, hidden) gate in BF16/F16; the
+        # BF16 source layout needs all three projections to be BF16 linears.
+        fp8_shared = (
+            getattr(self.config, "_qwen4_full_fp8_nvfp4", False)
+            and type(shared.up_proj) is Fp8Linear
+            and type(shared.down_proj) is Fp8Linear
+            and type(self.shared_expert_gate) in (Fp8Linear, CudaF16Linear)
         )
         bf16_shared = getattr(self.config, "_qwen4_nvfp4_source", False) and all(
             type(projection) is CudaF16Linear
@@ -124,6 +129,7 @@ class Qwen4MoeLayer(GenericMoeLayer):
             stream = self._reused_shared_stream
         if not (
             stream is not None
+            and not torch.are_deterministic_algorithms_enabled()
             and hidden_states.is_cuda
             and hidden_states.device == stream.device
             and hidden_states.dtype == torch.bfloat16

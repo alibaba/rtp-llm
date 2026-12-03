@@ -101,6 +101,11 @@ public:
     bool captureSessionMayBeDirty() const override {
         return false;
     }
+    // A device-length graph reads cu_kv_seqlens_device, not host block-table
+    // mirrors, so it keeps the host KV total deferred while it is prepared.
+    bool skipsHostBlockTableMirrorD2H(const CudaGraphState&) const override {
+        return true;
+    }
     void prepareAttentionInputs(const PyModelInputs& inputs, CudaGraphState&, bool) override {
         RTP_LLM_CHECK_WITH_INFO(inputs.attention_inputs.context_total_kv_length == inputs.attention_inputs.total_tokens,
                                 "host prefix sum was materialized before graph selection");

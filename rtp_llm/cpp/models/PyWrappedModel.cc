@@ -347,6 +347,7 @@ std::optional<std::string> PyWrappedModel::takeDeferredHiddenStateCaptureError()
 torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptModelInputs& inputs) {
     RTP_LLM_PROFILE_SCOPE("py_model.buildPyAttentionInputs");
     torch_ext::PyAttentionInputs py_attn_inputs;
+    // Single tracked source of the deferred host scalar (see materialize...()).
     context_total_kv_length_pending_ = false;
     if (const auto* replay = inputs.targetLinearReplay()) {
         py_attn_inputs.linear_replay = *replay;
@@ -442,18 +443,25 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
 
     if (context_batch_size > 0 && py_attn_inputs.input_lengths.is_cuda()) {
         py_attn_inputs.total_tokens = inputs.combo_tokens.defined() ? static_cast<int>(inputs.combo_tokens.numel()) : 0;
-        // Eager consumers need the exact sum(input_lengths + prefix_lengths).
-        // Device-length graph consumers use cu_kv_seqlens_device instead and
-        // resolve this host scalar only if they fall back to an eager backend.
+        // Eager consumers need the exact sum(input_lengths + prefix_lengths),
+        // which must also match cu_kv_seqlens_device's definition: the CUDA
+        // graph padding fill copies this scalar into the host cu_kv_seqlens
+        // tail, and a prefix-less value makes the array non-monotonic whenever
+        // prefix reuse / target verify is active.
+        // A CUDA prefix tensor would force a stream sync (item()) here. When a
+        // CUDA graph may consume this batch, defer it: graphs declaring
+        // skipsHostBlockTableMirrorD2H() (or the device-length contract's QSA
+        // replay) read cu_kv_seqlens_device instead. Every other consumer
+        // resolves it through materializeContextTotalKvLength() before use.
+        // prefix_lengths here is a source tensor (never a deferred H2D copy),
+        // so summing it is safe.
         int64_t prefix_sum = 0;
         if (py_attn_inputs.prefix_lengths.defined() && py_attn_inputs.prefix_lengths.numel() > 0) {
-            // Qwen QSA replay consumes the live cu_kv_seqlens_device tail,
-            // including graph padding. Do not drain the preceding draft just
-            // to populate an unused host scalar. Resolve it if graph selection
-            // fails, before any eager backend can read it.
             context_total_kv_length_pending_ =
-                graph_device_kv_length_ && graph_runner_ != nullptr && py_attn_inputs.prefix_lengths.is_cuda()
-                && !inputs.warmup && !inputs.is_fake_stream && (inputs.is_target_verify || is_prefill_cuda_graph_mode_);
+                enable_cuda_graph_ && py_attn_inputs.prefix_lengths.is_cuda() && !inputs.warmup
+                && !inputs.is_fake_stream
+                && (inputs.is_target_verify
+                    || (graph_device_kv_length_ && graph_runner_ != nullptr && is_prefill_cuda_graph_mode_));
             if (!context_total_kv_length_pending_) {
                 prefix_sum = py_attn_inputs.prefix_lengths.sum().item<int64_t>();
             }
@@ -494,14 +502,23 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
         py_attn_inputs.cu_seqlens_device       = tensorHoldHostAndToCuda(cu_seqlens);
         py_attn_inputs.cu_kv_seqlens_device    = tensorHoldHostAndToCuda(cu_kv_seqlens);
     } else {
-        py_attn_inputs.total_tokens         = 0;
-        py_attn_inputs.cu_seqlens_device    = torch::zeros({batch_size + 1}, cuda_i32);
-        py_attn_inputs.cu_kv_seqlens_device = torch::zeros({batch_size + 1}, cuda_i32);
+        py_attn_inputs.total_tokens = 0;
+        const int64_t need_len      = batch_size + 1;
+        if (!cached_decode_zeros_device_.defined() || cached_decode_zeros_device_.numel() < need_len) {
+            cached_decode_zeros_device_ = torch::zeros({std::max<int64_t>(need_len, 64)}, cuda_i32);
+        }
+        auto cached_zeros                   = cached_decode_zeros_device_.narrow(0, 0, need_len);
+        py_attn_inputs.cu_seqlens_device    = cached_zeros;
+        py_attn_inputs.cu_kv_seqlens_device = cached_zeros;
         if (py_attn_inputs.sequence_lengths.is_cuda()) {
-            py_attn_inputs.cu_seqlens        = torch::empty({0}, host_i32);
-            py_attn_inputs.decode_cu_seqlens = torch::empty({0}, host_i32);
-            py_attn_inputs.decode_cu_seqlens_device =
-                torch::arange(0, py_attn_inputs.sequence_lengths.size(0) + 1, 1, cuda_i32);
+            const int64_t decode_need = py_attn_inputs.sequence_lengths.size(0) + 1;
+            if (!cached_decode_arange_device_.defined() || cached_decode_arange_device_.numel() < decode_need) {
+                cached_decode_arange_device_ = torch::arange(0, std::max<int64_t>(decode_need, 64), 1, cuda_i32);
+            }
+            const auto empty_host_i32 = cached_zeros.numel() >= 0 ? torch::empty({0}, host_i32) : torch::Tensor();
+            py_attn_inputs.cu_seqlens               = empty_host_i32;
+            py_attn_inputs.decode_cu_seqlens        = empty_host_i32;
+            py_attn_inputs.decode_cu_seqlens_device = cached_decode_arange_device_.narrow(0, 0, decode_need);
         } else {
             py_attn_inputs.cu_seqlens = torch::zeros({batch_size + 1}, host_i32);
             auto decode_cu_seqlens    = torch::arange(0, py_attn_inputs.sequence_lengths.size(0) + 1, 1, host_i32);
@@ -516,7 +533,7 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
     // happen on the host side for host-resident inputs.
     auto plus_1_to_device = [&](const torch::Tensor& t) -> torch::Tensor {
         if (t.defined() && t.is_cuda()) {
-            return t.to(torch::kInt32) + 1;
+            return (t.scalar_type() == torch::kInt32 ? t : t.to(torch::kInt32)) + 1;
         }
         auto host_plus_1 = normalize_i32(t) + 1;
         return to_device_i32(host_plus_1);
@@ -530,6 +547,16 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
     }
 
     return py_attn_inputs;
+}
+
+// Publishes the scalar resolved into the wrapper's attention inputs to a
+// PyModelInputs snapshot that was copied before the deferral was resolved.
+static void syncContextTotalKvLength(PyModelInputs& snapshot, const torch_ext::PyAttentionInputs& source) {
+    snapshot.attention_inputs.context_total_kv_length = source.context_total_kv_length;
+    for (auto& [tag, tagged_inputs] : snapshot.attention_inputs_by_tag) {
+        (void)tag;
+        tagged_inputs.context_total_kv_length = source.context_total_kv_length;
+    }
 }
 
 void PyWrappedModel::materializeContextTotalKvLength() {
@@ -621,15 +648,6 @@ PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_
     RTP_LLM_CHECK_WITH_INFO(group_count > 0 && group_tags.size() == group_count && !model_groups.empty(),
                             "KV block table group count=%zu must match payload tags; model groups must not be empty",
                             group_count);
-    std::unordered_set<std::string> seen_tags;
-    for (const auto& tag : group_tags) {
-        RTP_LLM_CHECK_WITH_INFO(
-            !tag.empty() && seen_tags.insert(tag).second, "empty or duplicate KV payload group tag=%s", tag.c_str());
-    }
-    for (const auto& group : model_groups) {
-        RTP_LLM_CHECK_WITH_INFO(
-            seen_tags.count(group.tag) != 0, "KV payload is missing model cache group tag=%s", group.tag.c_str());
-    }
     RTP_LLM_CHECK_WITH_INFO(!inputs.kv_cache_group_types.defined()
                                 || (inputs.kv_cache_group_types.dim() == 1
                                     && inputs.kv_cache_group_types.size(0) == static_cast<int64_t>(group_count)),
@@ -641,11 +659,32 @@ PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_
                                     && inputs.kv_cache_block_id.size(1) == inputs.kv_cache_kernel_block_id.size(1)),
                             "physical KV block table must match kernel table group and batch dimensions");
 
+    if (cached_kv_cache_payload_rows_.size() != model_groups.size() || cached_kv_cache_group_tags_ != group_tags) {
+        std::unordered_set<std::string> seen_tags;
+        for (const auto& tag : group_tags) {
+            RTP_LLM_CHECK_WITH_INFO(
+                !tag.empty() && seen_tags.insert(tag).second, "empty or duplicate KV payload group tag=%s", tag.c_str());
+        }
+        for (const auto& group : model_groups) {
+            RTP_LLM_CHECK_WITH_INFO(
+                seen_tags.count(group.tag) != 0, "KV payload is missing model cache group tag=%s", group.tag.c_str());
+        }
+        std::vector<int64_t> rows;
+        rows.reserve(model_groups.size());
+        for (const auto& group : model_groups) {
+            rows.push_back(
+                static_cast<int64_t>(std::find(group_tags.begin(), group_tags.end(), group.tag) - group_tags.begin()));
+        }
+        cached_kv_cache_group_tags_   = group_tags;
+        cached_kv_cache_payload_rows_ = std::move(rows);
+    }
+
     /** Match payload rows by tag: a PP stage's local group order can differ from the incoming plan. */
     torch_ext::AttentionInputsByTag by_tag;
-    for (const auto& group : model_groups) {
-        const auto payload_row  = std::find(group_tags.begin(), group_tags.end(), group.tag) - group_tags.begin();
-        auto       group_inputs = py_attn_inputs;
+    for (size_t group_idx = 0; group_idx < model_groups.size(); ++group_idx) {
+        const auto& group        = model_groups[group_idx];
+        const auto  payload_row  = cached_kv_cache_payload_rows_[group_idx];
+        auto        group_inputs = py_attn_inputs;
         group_inputs.kv_cache_kernel_block_id        = inputs.kv_cache_kernel_block_id[payload_row];
         group_inputs.kv_cache_kernel_block_id_device = tensorHoldHostAndToCuda(group_inputs.kv_cache_kernel_block_id);
         if (inputs.kv_cache_block_id.defined()) {
@@ -972,6 +1011,12 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs, bool s
     auto& state           = selectGraphState(attention_inputs_);
     if (moe_forward_allows_graph_ && enable_cuda_graph_ && runner != nullptr
         && runner->canRun(py_model_inputs, state, CudaGraphCheckMode::PREPARE)) {
+        // Graphs that need the host block-table mirrors also read the host
+        // scalar; the rest consume device lengths and keep it deferred.
+        if (context_total_kv_length_pending_ && !runner->skipsHostBlockTableMirrorD2H(state)) {
+            materializeContextTotalKvLength();
+            syncContextTotalKvLength(py_model_inputs, attention_inputs_);
+        }
         RTP_LLM_PROFILE_SCOPE("py_model.prepareAttentionInputs(cuda_graph_prepare)");
         runner->prepareAttentionInputs(py_model_inputs, state, skip_forward_event_sync);
     } else {
@@ -1158,7 +1203,17 @@ GptModelOutputs PyWrappedModel::forwardImpl(const GptModelInputs& inputs, bool w
                 py_model_inputs.attention_inputs.is_prefill,
                 graph_state.current_real_graph_bs);
             py_model_inputs.attention_inputs.is_s_padded = true;
-            py_model_outputs                             = graph_runner->forward(py_model_inputs, graph_state);
+            if (context_total_kv_length_pending_) {
+                // PREPARE and FORWARD eligibility may differ, so decide against
+                // the graph actually replayed. Host-mirror graphs get the exact
+                // scalar; device-length graphs consume cu_kv_seqlens_device.
+                if (!graph_runner->skipsHostBlockTableMirrorD2H(graph_state)) {
+                    materializeContextTotalKvLength();
+                    syncContextTotalKvLength(py_model_inputs, attention_inputs_);
+                }
+                context_total_kv_length_pending_ = false;
+            }
+            py_model_outputs = graph_runner->forward(py_model_inputs, graph_state);
             if (whole_mtp_draft) {
                 auto            draft = graph_runner->mtpDraftOutputs(graph_state);
                 GptModelOutputs result;

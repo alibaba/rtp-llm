@@ -87,6 +87,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             else FusedRopeKVCacheDecodeOp
         )
         self.rope_kvcache_impl = rope_writer_cls(attn_configs)
+        if not self.is_prefill:
+            self.rope_kvcache_impl.use_device_plus_1 = True
         self.rope_params = self.rope_kvcache_impl.prepare(attn_inputs)
         self.write_cache_store_impl = common.create_write_cache_store_impl(attn_inputs)
 
@@ -377,6 +379,11 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             and (not self.is_prefill or self.is_target_verify or self._is_draft_graph())
         )
 
+    @property
+    def skip_host_block_table_mirror_d2h(self) -> bool:
+        """Target-verify and decode graph replay read device block tables only."""
+        return bool(self.is_target_verify or not self.is_prefill)
+
     def prepare_cuda_graph(
         self, attn_inputs: PyAttentionInputs, *, refresh_decode_lengths: bool = True
     ) -> None:
@@ -392,7 +399,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         ):
             offset = self.rope_kvcache_impl.prepare_kv_cache_offset(attn_inputs)
         else:
-            # Decode also refreshes its stable sequence-length buffer.
+            # Decode also refreshes its stable sequence-length buffer on device.
             offset = self.rope_kvcache_impl.prepare(
                 attn_inputs, forbid_reallocation=True
             ).kv_cache_offset

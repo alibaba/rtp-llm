@@ -8,6 +8,9 @@
 #include "rtp_llm/cpp/utils/StringUtil.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
+#if USING_CUDA
+#include "rtp_llm/models_py/bindings/cuda/kernels/mtp_target_verify_prepare.h"
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -17,9 +20,6 @@
 #include <string>
 #include <vector>
 #include <cstring>
-#if USING_CUDA
-#include "rtp_llm/models_py/bindings/cuda/kernels/mtp_target_verify_prepare.h"
-#endif
 
 namespace rtp_llm {
 namespace {
@@ -311,29 +311,38 @@ torch::Tensor MtpBatchStreamProcessor::advanceLinearCacheBlockTable(const torch:
     }
 
 #if USING_CUDA
-    if (group_count <= 64 && group_count * batch_size <= std::numeric_limits<int32_t>::max()
+    // Canonical single-kernel helper (identical swap semantics to the host
+    // reference below). The launch geometry is validated here: at most 64
+    // group-mask bits, contiguous int32 inputs, and an element count whose
+    // 256-thread grid fits the int grid dimension used by the launcher.
+    if (group_count > 0 && group_count <= 64 && current_table.numel() <= std::numeric_limits<int32_t>::max()
         && current_table.is_contiguous() && previous_seq_lengths.is_contiguous() && accept_lengths.is_contiguous()) {
-        uint64_t linear_groups = 0;
-        int64_t  common_span   = 0;
-        for (int64_t group = 0; group < group_count; ++group) {
-            if (group_types[group] == CacheGroupType::LINEAR) {
-                if (common_span && common_span != group_spans[group]) {
-                    common_span = 0;
-                    break;
+        uint64_t linear_group_mask   = 0;
+        int64_t  common_linear_span  = -1;
+        bool     uniform_linear_span = true;
+        for (int64_t g = 0; g < group_count; ++g) {
+            if (group_types[static_cast<size_t>(g)] == CacheGroupType::LINEAR) {
+                linear_group_mask |= (1ULL << g);
+                const int64_t span = group_spans[static_cast<size_t>(g)];
+                if (common_linear_span < 0) {
+                    common_linear_span = span;
+                } else if (common_linear_span != span) {
+                    uniform_linear_span = false;
                 }
-                common_span = group_spans[group];
-                linear_groups |= uint64_t{1} << group;
             }
         }
-        if (common_span) {
+        if (linear_group_mask == 0) {
+            return current_table.clone();
+        }
+        if (uniform_linear_span && common_linear_span > 0) {
             auto next_table = torch::empty_like(current_table);
-            invokeMtpAdvanceLinearCacheBlockTable(current_table,
-                                                  previous_seq_lengths,
-                                                  accept_lengths,
-                                                  next_table,
-                                                  linear_groups,
-                                                  common_span,
-                                                  cuda_graph::graphGetCurrentStream().stream());
+            invokeAdvanceLinearCacheBlockTable(current_table,
+                                               next_table,
+                                               previous_seq_lengths,
+                                               accept_lengths,
+                                               common_linear_span,
+                                               linear_group_mask,
+                                               cuda_graph::graphGetCurrentStream().stream());
             return next_table;
         }
     }
@@ -437,19 +446,12 @@ void MtpBatchStreamProcessor::expandTargetVerifyPositionIds(const StreamGroups& 
                          torch::TensorOptions(torch::kInt32).device(authoritative_prefix_lengths.device()));
         return;
     }
-    // Device-authoritative callers expand verify steps on CUDA; only their
-    // stream-derived base row needs pinned host storage and upload.
-    const size_t host_steps = authoritative_prefix_lengths.defined() ? 1 : target_width;
-    auto         target_combo_position_ids =
-        torch::empty({static_cast<int64_t>(batch_size * host_steps * position_id_len_factor)}, torch::kInt32)
-            .pin_memory();
-
-    int* dst_position_ids = target_combo_position_ids.data_ptr<int>();
     if (stream_groups.empty()) {
         // Non-driver TP ranks only need a correctly shaped placeholder here; draftModelDecode broadcasts rank0's
         // stream-derived combo_position_ids into this storage before target verify.
-        target_combo_position_ids.zero_();
-        model_input.combo_position_ids = std::move(target_combo_position_ids);
+        model_input.combo_position_ids = torch::zeros(
+            {static_cast<int64_t>(batch_size * target_width * position_id_len_factor)},
+            torch::TensorOptions(torch::kInt32).pinned_memory(true));
         return;
     }
 
@@ -458,23 +460,74 @@ void MtpBatchStreamProcessor::expandTargetVerifyPositionIds(const StreamGroups& 
                             stream_groups.size(),
                             batch_size);
 
-    size_t batch_idx = 0;
+    if (authoritative_prefix_lengths.defined()) {
+#if USING_CUDA
+        std::vector<int32_t> base_buf(batch_size * position_id_len_factor);
+        std::vector<int32_t> anchor_buf(batch_size);
+        bool                 all_zero_offset = true;
+        size_t               batch_idx       = 0;
+        for (const auto& stream : stream_groups.allStreams()) {
+            int32_t*      base_ptr = base_buf.data() + batch_idx * position_id_len_factor;
+            const int32_t anchor   = stream->generateNextPositionId(base_ptr, stream->inputLength());
+            anchor_buf[batch_idx]  = anchor;
+            for (size_t dim = 0; dim < position_id_len_factor; ++dim) {
+                if (base_ptr[dim] != anchor) {
+                    all_zero_offset = false;
+                }
+            }
+            ++batch_idx;
+        }
+        if (all_zero_offset) {
+            const auto cuda_i32 =
+                torch::TensorOptions().dtype(torch::kInt32).device(authoritative_prefix_lengths.device());
+            auto out = torch::empty({static_cast<int64_t>(batch_size * target_width * position_id_len_factor)}, cuda_i32);
+            invokeExpandTargetVerifyPositionIds(authoritative_prefix_lengths,
+                                                out,
+                                                static_cast<int64_t>(batch_size),
+                                                static_cast<int64_t>(target_width),
+                                                static_cast<int64_t>(position_id_len_factor),
+                                                cuda_graph::graphGetCurrentStream().stream());
+            model_input.combo_position_ids = std::move(out);
+            return;
+        }
+        // Fallback for non-zero per-axis MRoPE offset (e.g. multimodal).
+        auto target_combo_position_ids = torch::empty(
+            {static_cast<int64_t>(batch_size * position_id_len_factor)},
+            torch::TensorOptions(torch::kInt32).pinned_memory(true));
+        std::memcpy(target_combo_position_ids.data_ptr<int32_t>(), base_buf.data(), base_buf.size() * sizeof(int32_t));
+        auto host_position_anchors = torch::empty(
+            {static_cast<int64_t>(batch_size)}, torch::TensorOptions(torch::kInt32).pinned_memory(true));
+        std::memcpy(
+            host_position_anchors.data_ptr<int32_t>(), anchor_buf.data(), anchor_buf.size() * sizeof(int32_t));
+        const auto cuda_i32 =
+            torch::TensorOptions().dtype(torch::kInt32).device(authoritative_prefix_lengths.device());
+        auto base_gpu = target_combo_position_ids.to(cuda_i32, /*non_blocking=*/true)
+                            .reshape({static_cast<int64_t>(batch_size), static_cast<int64_t>(position_id_len_factor)});
+        auto host_anchor_gpu = host_position_anchors.to(cuda_i32, /*non_blocking=*/true);
+        auto delta           = authoritative_prefix_lengths - host_anchor_gpu;
+        auto steps = torch::arange(target_width, cuda_i32).reshape({1, static_cast<int64_t>(target_width), 1});
+        model_input.combo_position_ids =
+            (base_gpu.unsqueeze(1) + delta.reshape({static_cast<int64_t>(batch_size), 1, 1}) + steps).reshape({-1});
+        return;
+#endif
+    }
+
+    // Host-only or non-CUDA path.
+    const size_t host_steps = authoritative_prefix_lengths.defined() ? 1 : target_width;
+    auto         target_combo_position_ids = torch::empty(
+        {static_cast<int64_t>(batch_size * host_steps * position_id_len_factor)},
+        torch::TensorOptions(torch::kInt32).pinned_memory(true));
+    int*   dst_position_ids = target_combo_position_ids.data_ptr<int>();
+    size_t batch_idx        = 0;
     auto   host_position_anchors =
         authoritative_prefix_lengths.defined() ?
               torch::empty({static_cast<int64_t>(batch_size)}, torch::TensorOptions(torch::kInt32).pinned_memory(true)) :
               torch::Tensor();
-    // Speculative decoding rejects num_return_sequences > 1 and beam search before this path.
     for (const auto& stream : stream_groups.allStreams()) {
-        int* base_position_ids = dst_position_ids + batch_idx * host_steps * position_id_len_factor;
-        // The device-authoritative path must not read seqLength(): async host
-        // bookkeeping can mutate it concurrently. inputLength() is immutable
-        // and only acts as a reference anchor before device-side rebasing.
-        const int32_t host_position_anchor =
-            authoritative_prefix_lengths.defined() ?
-                stream->generateNextPositionId(base_position_ids, stream->inputLength()) :
-                stream->generateNextPositionId(base_position_ids);
-        // Multimodal styles may carry a constant per-axis offset from the
-        // canonical reference anchor returned above.
+        int*          base_position_ids    = dst_position_ids + batch_idx * host_steps * position_id_len_factor;
+        const int32_t host_position_anchor = authoritative_prefix_lengths.defined() ?
+                                                 stream->generateNextPositionId(base_position_ids, stream->inputLength()) :
+                                                 stream->generateNextPositionId(base_position_ids);
         if (host_position_anchors.defined()) {
             host_position_anchors.data_ptr<int32_t>()[batch_idx] = host_position_anchor;
         }

@@ -584,56 +584,76 @@ class PLETransactionCoordinator:
         the final destination.
         """
         if resolved_slot is not None:
+            # The fused accepted-pair resolution already produced this
+            # single-page boundary on device; no per-slot metadata is needed.
             return [self._prepare_boundary_write(stage, *resolved_slot)]
+        from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_commit_prepare import (
+            prepare_boundary_metadata,
+        )
 
         page_size = int(stage.page_size)
         slots = (query_len + page_size - 1) // page_size
-        start_pages = torch.div(stage.prefixes - 1, page_size, rounding_mode="floor")
-        final_pages = torch.div(
-            stage.prefixes + accepted - 1, page_size, rounding_mode="floor"
-        )
+        start_pages = None
+        final_pages = None
         prepared: list[_PLEBoundaryWrite] = []
         for offset in range(slots):
-            boundary = (start_pages + offset + 1) * page_size
-            crossed = boundary < stage.prefixes + accepted
-            base = torch.where(crossed, boundary - stage.prefixes, accepted)
-            pages = torch.where(crossed, start_pages + offset, final_pages)
-            if not graph_capture:
-                table_width = min(
-                    int(PLECacheViews._resolve_block_table(inputs, tag).shape[1])
-                    for inputs, tag in (
-                        (stage.state_inputs, PLE_STATE_TAG),
-                        (stage.ctx_inputs, PLE_NGRAM_CTX_TAG),
-                    )
+            fast_meta = (
+                prepare_boundary_metadata(
+                    stage, accepted, state_blocks, ctx_blocks, offset
                 )
-                if bool(((pages < 0) | (pages >= table_width)).any().item()):
-                    raise RuntimeError(
-                        "qwen4_exp PLE boundary page exceeds its block table"
+                if graph_capture
+                else None
+            )
+            if fast_meta is not None:
+                base, slot_state_blocks, slot_ctx_blocks = fast_meta
+            else:
+                if start_pages is None:
+                    start_pages = torch.div(
+                        stage.prefixes - 1, page_size, rounding_mode="floor"
                     )
-            slot_state_blocks = PLECacheViews._physical_blocks(
-                stage.state_inputs,
-                PLE_STATE_TAG,
-                pages,
-                int(stage.state_pool.shape[0]),
-                stage.state_pool.device,
-                graph_capture=True,
-            )
-            slot_ctx_blocks = PLECacheViews._physical_blocks(
-                stage.ctx_inputs,
-                PLE_NGRAM_CTX_TAG,
-                pages,
-                int(stage.ctx_pool.shape[0]),
-                stage.ctx_pool.device,
-                graph_capture=True,
-            )
-            # A page the allocator left without a block never becomes a
-            # prefix-reuse boundary, so park such writes on the final block.
-            slot_state_blocks = torch.where(
-                slot_state_blocks > 0, slot_state_blocks, state_blocks
-            )
-            slot_ctx_blocks = torch.where(
-                slot_ctx_blocks > 0, slot_ctx_blocks, ctx_blocks
-            )
+                    final_pages = torch.div(
+                        stage.prefixes + accepted - 1, page_size, rounding_mode="floor"
+                    )
+                boundary = (start_pages + offset + 1) * page_size
+                crossed = boundary < stage.prefixes + accepted
+                base = torch.where(crossed, boundary - stage.prefixes, accepted)
+                pages = torch.where(crossed, start_pages + offset, final_pages)
+                if not graph_capture:
+                    table_width = min(
+                        int(PLECacheViews._resolve_block_table(inputs, tag).shape[1])
+                        for inputs, tag in (
+                            (stage.state_inputs, PLE_STATE_TAG),
+                            (stage.ctx_inputs, PLE_NGRAM_CTX_TAG),
+                        )
+                    )
+                    if bool(((pages < 0) | (pages >= table_width)).any().item()):
+                        raise RuntimeError(
+                            "qwen4_exp PLE boundary page exceeds its block table"
+                        )
+                slot_state_blocks = PLECacheViews._physical_blocks(
+                    stage.state_inputs,
+                    PLE_STATE_TAG,
+                    pages,
+                    int(stage.state_pool.shape[0]),
+                    stage.state_pool.device,
+                    graph_capture=True,
+                )
+                slot_ctx_blocks = PLECacheViews._physical_blocks(
+                    stage.ctx_inputs,
+                    PLE_NGRAM_CTX_TAG,
+                    pages,
+                    int(stage.ctx_pool.shape[0]),
+                    stage.ctx_pool.device,
+                    graph_capture=True,
+                )
+                # A page the allocator left without a block never becomes a
+                # prefix-reuse boundary, so park such writes on the final block.
+                slot_state_blocks = torch.where(
+                    slot_state_blocks > 0, slot_state_blocks, state_blocks
+                )
+                slot_ctx_blocks = torch.where(
+                    slot_ctx_blocks > 0, slot_ctx_blocks, ctx_blocks
+                )
             prepared.append(
                 self._prepare_boundary_write(
                     stage, base, slot_state_blocks, slot_ctx_blocks
@@ -732,14 +752,34 @@ class PLETransactionCoordinator:
         # Mark before the first copy so finish(false) restores every destination
         # even if a later launch or synchronization reports an error.
         transaction.commit_started = True
+        from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_commit_prepare import (
+            commit_pair_values,
+        )
+
         for write in transaction.prepared_writes:
             # Boundary slots first: a slot parked on the final destination must
             # not survive the final write below.
             for slot in write.boundary_slots:
-                write.state_pool.index_copy_(0, slot.state_blocks, slot.state_values)
-                write.ctx_pool.index_copy_(0, slot.ctx_blocks, slot.ctx_values)
-            write.state_pool.index_copy_(0, write.state_blocks, write.state_values)
-            write.ctx_pool.index_copy_(0, write.ctx_blocks, write.ctx_values)
+                if not commit_pair_values(
+                    write.state_pool,
+                    write.ctx_pool,
+                    slot.state_blocks,
+                    slot.ctx_blocks,
+                    slot.state_values,
+                    slot.ctx_values,
+                ):
+                    write.state_pool.index_copy_(0, slot.state_blocks, slot.state_values)
+                    write.ctx_pool.index_copy_(0, slot.ctx_blocks, slot.ctx_values)
+            if not commit_pair_values(
+                write.state_pool,
+                write.ctx_pool,
+                write.state_blocks,
+                write.ctx_blocks,
+                write.state_values,
+                write.ctx_values,
+            ):
+                write.state_pool.index_copy_(0, write.state_blocks, write.state_values)
+                write.ctx_pool.index_copy_(0, write.ctx_blocks, write.ctx_values)
         self._synchronize_ple_transaction(transaction)
         transaction.tentative_committed = True
 
