@@ -166,6 +166,26 @@ class CheckpointTest(unittest.TestCase):
         backend.on_session_complete("head-query/lineage")
         self.assertIsNone(backend._client._get(backend._key(name, metadata=True)))
 
+    def test_cold_overwrite_append_does_not_download_previous_payload(self):
+        name = "metadata-append/session/blob"
+        writer = self.backend()
+        writer.put(name, b"old" * 5000)
+        data_key_hash = writer._payload_key(name).hash()
+        cold = self.backend()
+        original = cold._client._call
+        fetched_keys = []
+
+        def observe(nodes, requests, deadline):
+            fetched_keys.extend(r.key_hash for r in requests if r.action == core._Action.GET)
+            return original(nodes, requests, deadline)
+
+        with patch.object(cold._client, "_call", side_effect=observe):
+            cold.put(name, b"new" * 6000)
+        self.assertNotIn(data_key_hash, fetched_keys)
+        self.assertEqual(b"new" * 6000, cold.get(name))
+        self.assertEqual(18000, cold.head(name).size_bytes)
+        cold.on_session_complete("metadata-append/session")
+
     def test_metadata_append_failure_and_partial_index_fall_back_to_validated_payload(self):
         for phase in ("before_append", "partial_index", "lost_ack"):
             with self.subTest(phase=phase):

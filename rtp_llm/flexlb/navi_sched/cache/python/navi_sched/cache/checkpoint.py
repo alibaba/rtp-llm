@@ -166,7 +166,7 @@ class NaviSchedCacheCheckpointBackend(CheckpointStorageBackend):
         else:
             self._client._retry_pending(key)
             if key.hash() not in self._client._positions:
-                self._client._get(key)
+                self._client._prime_append_position(key)
             append = lambda: self._client._append_blocks(key, frames)
         previous = self._position(self._client._positions.get(key.hash()))
         try:

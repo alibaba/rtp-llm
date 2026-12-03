@@ -128,23 +128,58 @@ class NaviSchedCacheClient:
         self._file_bindings[leaf.hash()] = (root, path, generation)
         replicas = self._listed_replicas(leaf.hash(), self._nodes(),
                                          time.monotonic() + self._config.timeout_ms / 1000)
+        position = self._metadata_position(leaf.hash(), replicas)
+        return (NaviSchedCacheFileInfo(path, position.generation, position.length, position.count)
+                if position is not None else None)
+
+    @staticmethod
+    def _metadata_position(key_hash, replicas):
+        """Select the same chain tip as PrefixCollector, without reading payload.
+
+        LIST has checked live ownership/presence on each reporting node. This
+        chooses a position only, never certifies or returns any payload bytes.
+        """
         reachable = {}
         best = None
         for copies in sorted(replicas.values(), key=lambda values: values[0][1].index):
             chunk = copies[0][1]
             if chunk.index == 0:
-                valid = chunk.offset == 0 and chunk.previous_hash == core._prefix_root(leaf.hash(), chunk.generation)
+                valid = chunk.offset == 0 and chunk.previous_hash == core._prefix_root(key_hash, chunk.generation)
             else:
                 parent = reachable.get(chunk.previous_hash)
                 valid = (parent is not None and parent.generation == chunk.generation and parent.index + 1 == chunk.index
                          and parent.offset + parent.length == chunk.offset)
             if valid:
                 reachable[chunk.chain_hash] = chunk
-                if best is None or (chunk.offset + chunk.length, chunk.index, chunk.chain_hash) > (
-                        best.offset + best.length, best.index, best.chain_hash):
+                # Match common/Prefix.cpp exactly: longest end offset, then
+                # lexicographically smallest tip hash (not largest index/hash).
+                if (best is None or chunk.offset + chunk.length > best.offset + best.length
+                        or (chunk.offset + chunk.length == best.offset + best.length
+                            and chunk.chain_hash < best.chain_hash)):
                     best = chunk
-        return (NaviSchedCacheFileInfo(path, best.generation, best.offset + best.length, best.index + 1)
+        return (_Position(best.generation, best.chain_hash, best.index + 1, best.offset + best.length)
                 if best is not None else None)
+
+    def _prime_append_position(self, key):
+        key = core.NaviSchedCacheKey(key)
+        key_hash = key.hash()
+        # Lost ACK retry owns immutable operation IDs and the original tip.
+        # A metadata refresh must not advance it or discard that pending write.
+        if key_hash in self._pending:
+            return self._positions.get(key_hash)
+        replicas = self._listed_replicas(key_hash, self._nodes(),
+                                        time.monotonic() + self._config.timeout_ms / 3000)
+        position = self._metadata_position(key_hash, replicas)
+        if position is None:
+            self._positions.pop(key_hash, None)
+            return None
+        self._positions[key_hash] = position
+        binding = self._file_bindings.get(key_hash)
+        if binding is not None:
+            root, path, _ = binding
+            self._file_bindings[key_hash] = (root, path, position.generation)
+            self._root_groups.setdefault(root.hash(), {})[path] = position.generation
+        return position
 
     def list_files(self, root):
         root = self._root_key(root)
@@ -188,7 +223,7 @@ class NaviSchedCacheClient:
         if create and (not group or leaf.hash() not in self._positions
                        or self._positions[leaf.hash()].generation != group):
             self._file_bindings[leaf.hash()] = (root, path, "")
-            self._get(leaf)
+            self._prime_append_position(leaf)
             position = self._positions.get(leaf.hash())
             group = position.generation if position else uuid.uuid4().hex
             groups[path] = group
@@ -558,7 +593,7 @@ class NaviSchedCacheClient:
         key = core.NaviSchedCacheKey(key)
         key_hash = key.hash()
         if key_hash not in self._positions:
-            self._get(key)
+            self._prime_append_position(key)
         # Initial metadata replies also carry capacity: take a fresh snapshot
         # before selecting the write pool rather than reusing startup unknowns.
         all_nodes = self._nodes()

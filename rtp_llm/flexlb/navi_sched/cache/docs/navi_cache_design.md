@@ -387,3 +387,5 @@ H3 SPI 的完整对象路径映射为 root=case/lineage、file=完整规范化 S
 正常新请求 commit_base/commit_step 不产生 tensor payload GET。启动 probe 从小索引读取 JSON 和对象元数据；实际恢复读取 conditioning 与选中步的 state 两个文件，不读取其他 step 的 tensor。冷客户端续写已有文件需要读取该文件已验证前缀以重建末端链；首次 miss 只有目录 LIST。上文按整 session 读取的历史基准不可作为当前文件布局的读流量口径。
 
 只读清理验收工具 test/inspect_key.py 对新布局必须加 --files，直接检查所有节点的 root 所有权目录，包括不完整文件尾部；只有全部预期节点成功返回且目录均为空，才报告 empty。默认 flat 模式仅用于历史 v2 数据，不能据此宣称 v3 root 已清空。
+
+Append 冷定位及 payload 校验边界见 [append_metadata.md](append_metadata.md)。
