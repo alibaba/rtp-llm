@@ -38,7 +38,7 @@ public:
     bool finishProjection(size_t iteration);
     bool shouldContinue() const;
     bool runFinalRow(size_t workerIndex);
-    bool finalize(int64_t replayRefinementEvaluations = -1);
+    bool finalize(int64_t replayRefinementEvaluations = -1, bool replayAdoptedGreedy = false);
     bool resetWeights(const double *weights, size_t weightCount);
 
     const NaviSchedScheduleContextPtr &context() const;

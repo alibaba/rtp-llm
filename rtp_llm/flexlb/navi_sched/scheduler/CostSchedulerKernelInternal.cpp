@@ -1294,7 +1294,7 @@ double CostSchedulerKernelInternal::forwardDiscreteImpl(
             workspace.lookupMemberWeightSums[nodeIndex] = lookupMembers;
             return true;
         };
-        if (!reuseSourceNode) {
+        if (!reuseSourceNode && firstNode != secondNode) {
             if (!accumulateNode(firstNode, true)) return std::numeric_limits<double>::infinity();
         }
         if (!accumulateNode(secondNode, false)) return std::numeric_limits<double>::infinity();
@@ -1412,6 +1412,106 @@ bool CostSchedulerKernelInternal::refineDiscreteAssignment(
     const int64_t *requestTokenCounts, const double *inverseRequestTokenCounts,
     double tokenNormalizationDenominator, double lambda, double latencyWeightConcavity,
     double &value, int64_t timeBudgetUs, size_t maxEvaluations,
+    DiscreteRefinementStats &stats, DiscreteStart start)
+{
+    if (start == DiscreteStart::Original || context.nodeCount() < 2 || timeBudgetUs == 0) {
+        const auto beginUs = autil::TimeUtility::monotonicTimeUs();
+        const auto ok = improveDiscreteAssignment(
+            context, costs, nodeIndexes, requestTokenCounts, inverseRequestTokenCounts,
+            tokenNormalizationDenominator, lambda, latencyWeightConcavity, value,
+            timeBudgetUs, maxEvaluations, stats);
+        if (ok && stats.evaluations > 0) {
+            context.recordDiscreteSearch(autil::TimeUtility::monotonicTimeUs() - beginUs,
+                                         stats.evaluations, stats.moves);
+        }
+        return ok;
+    }
+    const auto beginUs = autil::TimeUtility::monotonicTimeUs();
+    const auto requestCount = context.requestCount();
+    const auto nodeCount = context.nodeCount();
+    const auto remainingBudget = [&]() -> int64_t {
+        if (timeBudgetUs < 0) return -1;
+        return std::max<int64_t>(0, timeBudgetUs -
+            (autil::TimeUtility::monotonicTimeUs() - beginUs));
+    };
+    // Reserve time for the original search when building a candidate is expensive.
+    const auto constructionBudget = timeBudgetUs < 0 ? -1 : timeBudgetUs / 2;
+    // Build an alternative using only round-local queues. Score each addition
+    // with the same node objective used for discrete moves and final selection.
+    DiscreteForwardWorkspace trial;
+    std::vector<std::vector<size_t>> queues(nodeCount);
+    std::vector<double> committedValues(nodeCount, 0.0);
+    std::vector<uint32_t> candidate;
+    candidate.reserve(requestCount);
+    const auto expired = [&]() {
+        return timeBudgetUs >= 0 &&
+               autil::TimeUtility::monotonicTimeUs() - beginUs >= constructionBudget;
+    };
+    for (size_t request = 0; request < requestCount; ++request) {
+        size_t winner = nodeCount;
+        double bestDelta = std::numeric_limits<double>::infinity();
+        double winnerValue = 0.0;
+        for (size_t node = 0; node < nodeCount; ++node) {
+            if (expired()) break;
+            const auto score = forwardDiscreteImpl(
+                context, costs, nodeIndexes, requestTokenCounts,
+                inverseRequestTokenCounts, tokenNormalizationDenominator, lambda,
+                latencyWeightConcavity, trial, node, node, &queues, request);
+            const auto delta = score - committedValues[node];
+            if (std::isfinite(delta) && delta < bestDelta) {
+                winner = node;
+                winnerValue = score;
+                bestDelta = delta;
+            }
+        }
+        if (winner == nodeCount || expired()) break;
+        queues[winner].push_back(request);
+        committedValues[winner] = winnerValue;
+        candidate.push_back(static_cast<uint32_t>(winner));
+    }
+    const bool complete = candidate.size() == requestCount && !expired();
+    const auto improve = [&](uint32_t *assignment, double &loss, int64_t budget,
+                             DiscreteRefinementStats &work) {
+        return improveDiscreteAssignment(context, costs, assignment, requestTokenCounts,
+            inverseRequestTokenCounts, tokenNormalizationDenominator, lambda,
+            latencyWeightConcavity, loss, budget, maxEvaluations, work);
+    };
+    if (start == DiscreteStart::Greedy && !complete) return false;
+    // Replay executes only the winning start with its recorded evaluation count.
+    // Live searches compare both refined assignments against the same full objective.
+    size_t totalEvaluations = 0;
+    if (start == DiscreteStart::Compare) {
+        auto budget = remainingBudget();
+        if (complete && budget >= 0) budget /= 2;
+        if (!improve(nodeIndexes, value, budget, stats)) return false;
+        totalEvaluations = stats.evaluations;
+    }
+    if (complete) {
+        double candidateValue = 0.0;
+        DiscreteRefinementStats candidateStats;
+        if (improve(candidate.data(), candidateValue, remainingBudget(), candidateStats)) {
+            totalEvaluations += candidateStats.evaluations;
+            if (start == DiscreteStart::Greedy || candidateValue < value) {
+                std::copy(candidate.begin(), candidate.end(), nodeIndexes);
+                stats = candidateStats;
+                stats.adoptedGreedy = true;
+                value = candidateValue;
+            }
+        } else if (start == DiscreteStart::Greedy) {
+            return false;
+        }
+    }
+    if (timeBudgetUs >= 0) stats.budgetExhausted = remainingBudget() == 0;
+    context.recordDiscreteSearch(autil::TimeUtility::monotonicTimeUs() - beginUs,
+                                 totalEvaluations, stats.moves);
+    return true;
+}
+
+bool CostSchedulerKernelInternal::improveDiscreteAssignment(
+    const NaviSchedScheduleContext &context, const float *costs, uint32_t *nodeIndexes,
+    const int64_t *requestTokenCounts, const double *inverseRequestTokenCounts,
+    double tokenNormalizationDenominator, double lambda, double latencyWeightConcavity,
+    double &value, int64_t timeBudgetUs, size_t maxEvaluations,
     DiscreteRefinementStats &stats)
 {
     stats = {};
@@ -1504,8 +1604,6 @@ bool CostSchedulerKernelInternal::refineDiscreteAssignment(
         value = originalValue;
         stats.moves = 0;
     }
-    context.recordDiscreteSearch(autil::TimeUtility::monotonicTimeUs() - beginUs,
-                                 stats.evaluations, stats.moves);
     return true;
 }
 
@@ -1838,7 +1936,8 @@ bool CostSchedulerKernelInternal::optimize(
                                   requestTokenCounts, inverseRequestTokenCounts.data(),
                                   tokenNormalizationDenominator, lambda,
                                   latencyWeightConcavity, bestLoss, refinementBudget,
-                                  std::numeric_limits<size_t>::max(), refinementStats)) {
+                                  std::numeric_limits<size_t>::max(), refinementStats,
+                                  DiscreteStart::Compare)) {
         return false;
     }
     context.recordDiscreteSearchLosses(initialDiscreteLoss, bestLoss);
@@ -1851,7 +1950,7 @@ bool CostSchedulerKernelInternal::optimize(
             requestCount,
             collectTiming ? autil::TimeUtility::monotonicTimeUs() - runBeginUs : 0,
             actualLoopCount, stopReason, refinementStats.evaluations,
-            refinementStats.moves);
+            refinementStats.moves, refinementStats.adoptedGreedy);
         context.addReplayCollectionTimeUs(autil::TimeUtility::monotonicTimeUs() -
                                           collectionBeginUs);
     }
@@ -1917,6 +2016,7 @@ void CostSchedulerKernelInternal::ReplayInfo::OptimizationRun::Jsonize(JsonWrapp
     json.Jsonize("elapsed_us", elapsedUs);
     json.Jsonize("actual_loop_count", actualLoopCount, actualLoopCount);
     json.Jsonize("stop_reason", stopReason, stopReason);
+    json.Jsonize("adopted_greedy", adoptedGreedy, false);
     json.Jsonize("refinement_evaluations", refinementEvaluations, refinementEvaluations);
     json.Jsonize("refinement_moves", refinementMoves, refinementMoves);
 }
@@ -2034,7 +2134,7 @@ void CostSchedulerKernelInternal::ReplayInfo::finishRun(
     const double *weights, size_t weightCount, double finalValue, double bestValue,
     const uint32_t *nodeIndexes, size_t requestCount, int64_t elapsedUsValue,
     size_t actualLoopCountValue, const std::string &stopReasonValue,
-    size_t refinementEvaluationsValue, size_t refinementMovesValue)
+    size_t refinementEvaluationsValue, size_t refinementMovesValue, bool adoptedGreedy)
 {
     if (!enabled) {
         return;
@@ -2049,6 +2149,7 @@ void CostSchedulerKernelInternal::ReplayInfo::finishRun(
     run.stopReason = stopReasonValue;
     run.refinementEvaluations = refinementEvaluationsValue;
     run.refinementMoves = refinementMovesValue;
+    run.adoptedGreedy = adoptedGreedy;
 }
 
 void CostSchedulerKernelInternal::ReplayInfo::finish(NaviSchedScheduleContext &context,
