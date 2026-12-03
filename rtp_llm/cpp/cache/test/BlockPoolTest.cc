@@ -216,6 +216,45 @@ TEST(CacheConfigCreatorTest, UnspecifiedKernelBlockDefaultsToPhysicalBlock) {
     EXPECT_EQ(config.kernelBlocksPerKvBlock(), 1u);
 }
 
+TEST(CacheConfigCreatorTest, UnspecifiedKernelBlockDefaultsToPhysicalBlockForMtp) {
+    auto score_model_config   = makeTestModelConfig(/*num_layers=*/2);
+    auto propose_model_config = makeTestModelConfig(/*num_layers=*/1);
+    for (auto* model_config : {&score_model_config, &propose_model_config}) {
+        model_config->attn_config.use_mla                 = true;
+        model_config->attn_config.tokens_per_block        = 64;
+        model_config->attn_config.kernel_tokens_per_block = 64;
+    }
+
+    ParallelismConfig parallelism_config;
+    RuntimeConfig     runtime_config;
+    KVCacheConfig     kv_cache_config;
+    kv_cache_config.seq_size_per_block        = 64;
+    kv_cache_config.kernel_seq_size_per_block = 0;
+    kv_cache_config.test_block_num            = 16;
+    SpeculativeExecutionConfig sp_config;
+    sp_config.type              = SP_TYPE_MTP;
+    sp_config.gen_num_per_cycle = 3;
+
+    const auto config = CacheConfigCreator::createSpConfig(score_model_config,
+                                                           propose_model_config,
+                                                           parallelism_config,
+                                                           runtime_config,
+                                                           kv_cache_config,
+                                                           sp_config,
+                                                           /*warm_up_result=*/std::nullopt,
+                                                           /*is_mtp=*/true,
+                                                           /*is_eagle=*/false);
+
+    EXPECT_EQ(config.seq_size_per_block, 64u);
+    EXPECT_EQ(config.kernel_seq_size_per_block, 64u);
+    EXPECT_EQ(config.kernelBlocksPerKvBlock(), 1u);
+    ASSERT_EQ(config.mtp_sub_configs.size(), 3u);
+    for (const auto& sub_config : config.mtp_sub_configs) {
+        EXPECT_EQ(sub_config->kernel_seq_size_per_block, 64u);
+        EXPECT_EQ(sub_config->kernelBlocksPerKvBlock(), 1u);
+    }
+}
+
 TEST_F(BlockPoolTest, GpuCacheTensorsCoverWholeMtpAllocation) {
     auto cache_config = makeMtpCacheConfigByCreateSpConfig(2, 2, 4);
     auto config       = BlockPoolConfigHelper::createConfig(cache_config);

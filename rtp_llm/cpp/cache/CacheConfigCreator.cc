@@ -438,16 +438,15 @@ CacheConfig CacheConfigCreator::createSpConfig(const ModelConfig&               
         score_config.kernel_seq_size_per_block   = kernel_seq_size_per_block;
         propose_config.kernel_seq_size_per_block = kernel_seq_size_per_block;
     } else {
-        // Default: kernel block size == physical block size (no split). Keep
-        // any explicit value already set by createBasicConfig (e.g. DSV4
-        // forces kernel_seq_size_per_block = 256 even when physical
-        // seq_size_per_block > 256); only fill in when unset or already
-        // matches the physical block.
-        if (score_config.kernel_seq_size_per_block == 0
+        // Default: kernel block size == physical block size (no split), as in
+        // createConfig. Only typed hybrid-pool creation (DSV4) sets an
+        // explicit kernel block size; other creators inherit CacheConfig's
+        // sentinel default, which must not be mistaken for a 1-token split.
+        if (!hasTypedHybridPoolLayout(score_model_config) || score_config.kernel_seq_size_per_block == 0
             || score_config.kernel_seq_size_per_block == score_config.seq_size_per_block) {
             score_config.kernel_seq_size_per_block = score_config.seq_size_per_block;
         }
-        if (propose_config.kernel_seq_size_per_block == 0
+        if (!hasTypedHybridPoolLayout(propose_model_config) || propose_config.kernel_seq_size_per_block == 0
             || propose_config.kernel_seq_size_per_block == propose_config.seq_size_per_block) {
             propose_config.kernel_seq_size_per_block = propose_config.seq_size_per_block;
         }
