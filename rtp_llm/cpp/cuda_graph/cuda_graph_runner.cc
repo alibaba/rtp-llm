@@ -193,6 +193,7 @@ void callPrepareCudaGraph(py::object attn_pyobj, PyModelInputs& inputs, int vali
 }
 
 bool cudaGraphBackendFlag(py::handle impl, const char* name) {
+    py::gil_scoped_acquire gil;
     if (!impl || impl.is_none()) {
         return false;
     }
@@ -234,17 +235,27 @@ void addCudaGraphPrepareFillRegion(
     region.value = value;
 }
 
-void addCudaGraphValidRequestCountFill(py::handle impl, CudaGraphPrepareFillParams& params, int count) {
+void collectCudaGraphValidRequestCountTensors(py::handle impl, std::vector<torch::Tensor>& tensors) {
     if (!impl || impl.is_none()) {
         return;
     }
     if (py::isinstance<py::dict>(impl)) {
         for (auto item : py::reinterpret_borrow<py::dict>(impl)) {
-            addCudaGraphValidRequestCountFill(item.second, params, count);
+            collectCudaGraphValidRequestCountTensors(item.second, tensors);
         }
     } else if (cudaGraphBackendFlag(impl, "cuda_graph_preparation_in_graph")
                && py::hasattr(impl, "cuda_graph_valid_request_count_device")) {
-        auto tensor = impl.attr("cuda_graph_valid_request_count_device").cast<torch::Tensor>();
+        tensors.push_back(impl.attr("cuda_graph_valid_request_count_device").cast<torch::Tensor>());
+    }
+}
+
+void addCudaGraphValidRequestCountFill(py::handle impl, CudaGraphPrepareFillParams& params, int count) {
+    std::vector<torch::Tensor> tensors;
+    {
+        py::gil_scoped_acquire gil;
+        collectCudaGraphValidRequestCountTensors(impl, tensors);
+    }
+    for (auto& tensor : tensors) {
         RTP_LLM_CHECK_WITH_INFO(tensor.numel() == 1, "CUDA graph live count must be a scalar");
         if (params.region_count < kMaxCudaGraphPrepareFillRegions) {
             addCudaGraphPrepareFillRegion(params, tensor, 0, 1, count);
@@ -574,10 +585,10 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
 
     const size_t graph_idx =
         is_prefill_cuda_graph_mode_ ? state.current_real_graph_seq_len : state.current_real_graph_bs;
-    auto&      py_model_inputs_     = graph_instances_[graph_idx].mem_hold_.py_model_inputs_;
-    auto       attn_pyobj           = graph_instances_[graph_idx].mem_hold_.attn_pyobj_;
-    const bool uses_device_metadata = graph_instances_[graph_idx].mem_hold_.uses_device_metadata_;
-    const bool has_tagged_cache     = !inputs.attention_inputs_by_tag.empty();
+    auto&       py_model_inputs_     = graph_instances_[graph_idx].mem_hold_.py_model_inputs_;
+    const auto& attn_pyobj           = graph_instances_[graph_idx].mem_hold_.attn_pyobj_;
+    const bool  uses_device_metadata = graph_instances_[graph_idx].mem_hold_.uses_device_metadata_;
+    const bool  has_tagged_cache     = !inputs.attention_inputs_by_tag.empty();
     const int  selected_graph_batch_size =
         is_prefill_cuda_graph_mode_ ? static_cast<int>(max_bs_) : state.current_real_graph_bs;
     const bool has_padded_rows = state.current_batch_size < selected_graph_batch_size;
