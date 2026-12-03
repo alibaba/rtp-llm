@@ -106,7 +106,7 @@ def cast_to_fp8(x: torch.Tensor):
 
 
 def per_block_cast_to_fp8(
-    x: torch.Tensor, group_size: int
+    x: torch.Tensor, group_size: int, use_ue8m0: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
     is_2d = x.dim() == 2
     if is_2d:
@@ -123,17 +123,20 @@ def per_block_cast_to_fp8(
         b, m_padded // group_size, group_size, n_padded // group_size, group_size
     )
     x_amax = x_view.abs().float().amax(dim=(2, 4), keepdim=True).clamp(1e-4)
-    x_scaled = (x_view * (FP8_E4M3_MAX / x_amax)).to(torch.float8_e4m3fn)
+    scales = x_amax / FP8_E4M3_MAX
+    if use_ue8m0:
+        scales = torch.pow(2.0, torch.ceil(torch.log2(scales)))
+        x_scaled = (x_view * scales.reciprocal()).to(torch.float8_e4m3fn)
+        scales = (
+            ((scales.view(torch.int32) >> 23) & 0xFF)
+            .to(torch.uint8)
+            .view(torch.float8_e8m0fnu)
+        )
+    else:
+        x_scaled = (x_view * (FP8_E4M3_MAX / x_amax)).to(torch.float8_e4m3fn)
+        scales = scales.to(torch.float32)
     x_quantized = x_scaled.view(b, m_padded, n_padded)[:, :m, :n]
-    scales = (x_amax / FP8_E4M3_MAX).to(torch.float32)
-    squeeze_dims = []
-
-    if scales.size(2) == 1:
-        squeeze_dims.append(2)
-    if scales.size(4) == 1:
-        squeeze_dims.append(4)
-    if squeeze_dims:
-        scales = scales.squeeze(dim=squeeze_dims)
+    scales = scales.squeeze(dim=(2, 4))
 
     if is_2d:
         x_quantized = x_quantized.squeeze(0)
@@ -946,6 +949,10 @@ class LoadQuantPerBlockFp8Weight(PerBlockFp8Weight):
         device: str,
         load_config: LoadConfig,
     ):
+        from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import (
+            is_deep_gemm_e8m0_used,
+        )
+
         kernel = self.kernel._load_raw_tensor(
             tensor_source, layer_id, device, load_config
         )
@@ -954,7 +961,9 @@ class LoadQuantPerBlockFp8Weight(PerBlockFp8Weight):
         scale = None
         if self.scale:
             quant_kernel, scale = per_block_cast_to_fp8(
-                kernel.get(self.kernel.name), self.group_size
+                kernel.get(self.kernel.name),
+                self.group_size,
+                use_ue8m0=is_deep_gemm_e8m0_used() and self.group_size == 128,
             )
             if quant_kernel.dim() == 2:
                 scale = scale.reshape([scale.shape[0], -1])

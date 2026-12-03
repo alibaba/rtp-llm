@@ -41,6 +41,11 @@ from rtp_llm.model_loader.model_weight_info import (
     ModelWeightInfo,
     _apply_mega_moe_fp4_wrappers,
 )
+from rtp_llm.model_loader.online_modelopt_fp4_quant_weight import (
+    OnlineModelOptFp4HybridFp8AttnWeight,
+    OnlineModelOptFp4MoeWeight,
+    quantize_expert_to_nvfp4,
+)
 from rtp_llm.model_loader.per_block_fp8_quant_weight import PerBlockFp8Weight
 from rtp_llm.model_loader.per_group_fp4_quant_weight import PerGroupFp4Weight
 from rtp_llm.model_loader.tensor_source import DatabaseTensorSource, TensorCollector
@@ -59,6 +64,8 @@ from rtp_llm.utils.model_weight import (
     sp_0_w13,
     stack_,
     stack_moe_w1,
+    transpose,
+    transpose_pad,
     transpose_slice_k,
     transpose_slice_v,
 )
@@ -1071,18 +1078,522 @@ class ModelOptNvfp4LoaderTest(unittest.TestCase):
         ):
             moe_w2.create(moe_w2, pure_qcfg)
 
-        # Online MODELOPT_FP4 (is_quanted=False) + MegaMoE must fail fast instead of
-        # passing 1D global scales to MegaMoeWrapper.
+        # Online MODELOPT_FP4 (is_quanted=False) allows mega_moe and keeps
+        # OnlineModelOptFp4MoeWeight untouched; mega_moe_se requires hybrid FP8.
         online_qcfg = ModelOptFp4Config(bits=4, group_size=16, is_quanted=False)
-        with (
-            patch.dict(os.environ, {"MOE_STRATEGY": "mega_moe"}),
-            self.assertRaisesRegex(ValueError, "Online MODELOPT_FP4"),
-        ):
-            _apply_mega_moe_fp4_wrappers(
-                ModelWeightInfo(weights=[], layer_weights=[[moe_w2]]),
-                database=None,
-                quant_config=online_qcfg,
+        with patch.dict(os.environ, {"MOE_STRATEGY": "mega_moe"}):
+            online_wrapped = moe_w2.create(moe_w2, online_qcfg)
+            self.assertIsInstance(online_wrapped, OnlineModelOptFp4MoeWeight)
+            self.assertTrue(online_wrapped._is_mega_moe)
+            self.assertIsNone(online_wrapped.input_scale)
+            wi = ModelWeightInfo(weights=[], layer_weights=[[online_wrapped]])
+            wrapped_after = _apply_mega_moe_fp4_wrappers(
+                wi, database=None, quant_config=online_qcfg
             )
+            self.assertIs(wrapped_after.layer_weights[0][0], online_wrapped)
+
+        with (
+            patch.dict(os.environ, {"MOE_STRATEGY": "mega_moe_se"}),
+            self.assertRaisesRegex(ValueError, "hybrid FP8_PER_BLOCK shared experts"),
+        ):
+            moe_w2.create(moe_w2, online_qcfg)
+
+        for bad_strategy in (
+            "mega_moe_fp8",
+            "mega_moe_fp8_se",
+            "mega_moe_fused",
+            "gc_moe",
+            "gc_moe_se",
+        ):
+            with (
+                self.subTest(online_bad_strategy=bad_strategy),
+                patch.dict(os.environ, {"MOE_STRATEGY": bad_strategy}),
+                self.assertRaisesRegex(ValueError, "MOE_STRATEGY"),
+            ):
+                moe_w2.create(moe_w2, online_qcfg)
+
+    def test_online_modelopt_nvfp4_mega_moe_loading_and_numerics(self) -> None:
+        hybrid_online_qcfg = ModelOptFp4Config(
+            bits=4,
+            group_size=16,
+            is_quanted=False,
+            hybrid_attn_quant_method="FP8_PER_BLOCK",
+        )
+        moe_cfg = MoeConfig(expert_num=4, align_size=16)
+
+        def _make_moe():
+            return MoeWeight(
+                sub_weights=[
+                    MoeAtomicWeight(
+                        W.moe_w1,
+                        [
+                            CkptWeightInfo(
+                                "model.layers.{i}.mlp.experts.{expert_id}.up_proj.weight",
+                                identity,
+                            ),
+                            CkptWeightInfo(
+                                "model.layers.{i}.mlp.experts.{expert_id}.gate_proj.weight",
+                                identity,
+                            ),
+                        ],
+                        stack_moe_w1,
+                        config=moe_cfg,
+                    ),
+                    MoeAtomicWeight(
+                        W.moe_w2,
+                        [
+                            CkptWeightInfo(
+                                "model.layers.{i}.mlp.experts.{expert_id}.down_proj.weight",
+                                identity,
+                            )
+                        ],
+                        stack_,
+                        config=moe_cfg,
+                    ),
+                ],
+                config=moe_cfg,
+            )
+
+        gen = torch.Generator().manual_seed(202612)
+        tensors = {}
+        for e in (3, 1):
+            base = f"model.layers.0.mlp.experts.{e}"
+            # Keep up_proj and gate_proj at distinct scales to verify independent GSF.
+            tensors[base + ".up_proj.weight"] = (
+                torch.randn((32, 64), generator=gen) * (0.05 * (e + 1))
+            ).to(torch.bfloat16)
+            tensors[base + ".gate_proj.weight"] = (
+                torch.randn((32, 64), generator=gen) * (2.5 * (e + 1))
+            ).to(torch.bfloat16)
+            tensors[base + ".down_proj.weight"] = (
+                torch.zeros((64, 32), dtype=torch.bfloat16)
+                if e == 1
+                else (torch.randn((64, 32), generator=gen) * 0.4).to(torch.bfloat16)
+            )
+
+        with _temp_ckpt_database(tensors) as database:
+            load_cfg = self._make_load_cfg(
+                database,
+                ep_size=2,
+                ep_rank=1,
+                phy2log=[[0, 2, 3, 1]],
+                forbid_static_fp4_prepare=True,
+            )
+            for strategy in ("mega_moe", "mega_moe_se"):
+                with (
+                    self.subTest(strategy=strategy),
+                    patch.dict(os.environ, {"MOE_STRATEGY": strategy}),
+                ):
+                    wi = ModelWeightInfo(
+                        weights=[], layer_weights=[[_make_moe()]]
+                    ).to_quant_weight_info(hybrid_online_qcfg)
+                    wi = _apply_mega_moe_fp4_wrappers(
+                        wi, database=database, quant_config=hybrid_online_qcfg
+                    )
+                    q_moe = wi.layer_weights[0][0]
+                    self.assertIsInstance(
+                        q_moe.sub_weights[W.moe_w1], OnlineModelOptFp4MoeWeight
+                    )
+                    self.assertIsInstance(
+                        q_moe.sub_weights[W.moe_w2], OnlineModelOptFp4MoeWeight
+                    )
+                    self.assertTrue(q_moe.sub_weights[W.moe_w1]._is_mega_moe)
+                    self.assertIsNone(q_moe.sub_weights[W.moe_w1].input_scale)
+                    self.assertIsNone(q_moe.sub_weights[W.moe_w2].input_scale)
+
+                    loaded = q_moe.load(
+                        DatabaseTensorSource(database), 0, "cpu", load_cfg
+                    )
+                    self.assertNotIn(W.moe_w1_i_s, loaded)
+                    self.assertNotIn(W.moe_w2_i_s, loaded)
+                    self.assertEqual(tuple(loaded[W.moe_w1].shape), (2, 64, 32))
+                    self.assertEqual(tuple(loaded[W.moe_s1].shape), (2, 64, 4))
+                    self.assertEqual(tuple(loaded[W.moe_w1_s2].shape), (2, 2))
+                    self.assertEqual(tuple(loaded[W.moe_w2].shape), (2, 64, 16))
+                    self.assertEqual(tuple(loaded[W.moe_s2].shape), (2, 64, 2))
+                    self.assertEqual(tuple(loaded[W.moe_w2_s2].shape), (2,))
+
+                    # Selected experts are [3, 1]; W1 keeps [up | gate] ordering.
+                    for idx, e in enumerate((3, 1)):
+                        base = f"model.layers.0.mlp.experts.{e}"
+                        p_up, s_up, g_up = quantize_expert_to_nvfp4(
+                            tensors[base + ".up_proj.weight"]
+                        )
+                        p_gate, s_gate, g_gate = quantize_expert_to_nvfp4(
+                            tensors[base + ".gate_proj.weight"]
+                        )
+                        p_dn, s_dn, g_dn = quantize_expert_to_nvfp4(
+                            tensors[base + ".down_proj.weight"]
+                        )
+                        self.assertTrue(
+                            torch.equal(
+                                loaded[W.moe_w1][idx], torch.cat([p_up, p_gate], dim=0)
+                            )
+                        )
+                        self.assertTrue(
+                            torch.equal(
+                                loaded[W.moe_s1][idx].view(torch.uint8),
+                                torch.cat([s_up, s_gate], dim=0).view(torch.uint8),
+                            )
+                        )
+                        torch.testing.assert_close(
+                            loaded[W.moe_w1_s2][idx],
+                            torch.stack([g_up, g_gate]),
+                            rtol=0,
+                            atol=0,
+                        )
+                        self.assertTrue(torch.equal(loaded[W.moe_w2][idx], p_dn))
+                        self.assertTrue(
+                            torch.equal(
+                                loaded[W.moe_s2][idx].view(torch.uint8),
+                                s_dn.view(torch.uint8),
+                            )
+                        )
+                        torch.testing.assert_close(
+                            loaded[W.moe_w2_s2][idx], g_dn, rtol=0, atol=0
+                        )
+
+                    # All-zero expert (idx=1, e=1) must clamp GSF to 1e-30 / 2688 and
+                    # UE4M3 block scale to 1/512 without NaN/Inf.
+                    torch.testing.assert_close(
+                        loaded[W.moe_w2_s2][1],
+                        torch.tensor(1e-30 / (448.0 * 6.0), dtype=torch.float32),
+                        rtol=0,
+                        atol=0,
+                    )
+                    torch.testing.assert_close(
+                        loaded[W.moe_s2][1].float(),
+                        torch.full((64, 2), 1.0 / 512.0, dtype=torch.float32),
+                        rtol=0,
+                        atol=0,
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            loaded[W.moe_w2][1], torch.zeros((64, 16), dtype=torch.uint8)
+                        )
+                    )
+
+        # Verify DeepGEMM per_block_cast_to_nvfp4 numerics: exact ties-to-even,
+        # UE4M3 [1/512, 448] clamp, and -0.0 sign-bit preservation.
+        edge = torch.zeros((2, 16), dtype=torch.float32)
+        edge[0, 0] = 448.0 * 6.0
+        edge[1] = torch.tensor(
+            [
+                -0.0, 0.25, 0.75, 1.25,
+                1.75, 2.5, 3.5, 5.0,
+                6.0, -0.25, -0.75, -1.75,
+                -2.5, -3.5, -5.0, -6.0,
+            ],
+            dtype=torch.float32,
+        )
+        packed, sf, gsf = quantize_expert_to_nvfp4(edge)
+        torch.testing.assert_close(
+            gsf, torch.tensor(1.0, dtype=torch.float32), rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            sf.float(), torch.tensor([[448.0], [1.0]], dtype=torch.float32), rtol=0, atol=0
+        )
+        codes_row1 = torch.stack((packed[1] & 0x0F, packed[1] >> 4), dim=-1).flatten()
+        expected_codes = torch.tensor(
+            [8, 0, 2, 2, 4, 4, 6, 6, 7, 8, 10, 12, 12, 14, 14, 15], dtype=torch.uint8
+        )
+        self.assertTrue(torch.equal(codes_row1, expected_codes))
+
+    def test_online_hybrid_fp8_single_pass_ue8m0_and_bf16_mla_kc_vc(self) -> None:
+        qcfg = ModelOptFp4Config(
+            bits=4,
+            group_size=16,
+            is_quanted=False,
+            hybrid_attn_quant_method="FP8_PER_BLOCK",
+        )
+        head_num, nope_dim, v_dim, lora_rank = 4, 64, 64, 256
+        mla_cfg = MlaConfig(
+            head_num=head_num,
+            nope_head_dim=nope_dim,
+            rope_head_dim=64,
+            kv_lora_rank=lora_rank,
+            v_head_dim=v_dim,
+            use_mla=True,
+            q_use_lora=True,
+        )
+        ffn_cfg = FfnConfig(is_gated_activation=True, align_size=128)
+        attn_o = AttnAtomicWeight(
+            W.attn_o_w,
+            [CkptWeightInfo("model.layers.{i}.self_attn.o_proj.weight", identity)],
+            transpose,
+            config=AttnConfig(head_num=4, size_per_head=128),
+        )
+        fused_qk = MlaAttnAtomicWeight(
+            W.mla_fusedqkrope_w,
+            [
+                CkptWeightInfo("model.layers.{i}.self_attn.q_a_proj.weight", identity),
+                CkptWeightInfo(
+                    "model.layers.{i}.self_attn.kv_a_proj_with_mqa.weight", identity
+                ),
+            ],
+            concat_0_tranpose,
+            config=mla_cfg,
+        )
+        indexer_qb = MlaAttnAtomicWeight(
+            W.mla_indexer_qb_w,
+            [CkptWeightInfo("model.layers.{i}.self_attn.indexer.wq_b.weight", identity)],
+            transpose,
+            config=mla_cfg,
+        )
+        indexer_wk = MlaAttnAtomicWeight(
+            W.mla_indexer_k_w,
+            [CkptWeightInfo("model.layers.{i}.self_attn.indexer.wk.weight", identity)],
+            transpose,
+            config=mla_cfg,
+        )
+        raw_kc = MlaAttnAtomicWeight(
+            W.mla_kc,
+            [CkptWeightInfo("model.layers.{i}.self_attn.kv_b_proj.weight", identity)],
+            functools.partial(
+                transpose_slice_k,
+                head_num=head_num,
+                nope_head_dim=nope_dim,
+                v_head_dim=v_dim,
+                lora_rank=lora_rank,
+            ),
+            config=mla_cfg,
+        )
+        raw_vc = MlaAttnAtomicWeight(
+            W.mla_vc,
+            [CkptWeightInfo("model.layers.{i}.self_attn.kv_b_proj.weight", identity)],
+            functools.partial(
+                transpose_slice_v,
+                head_num=head_num,
+                nope_head_dim=nope_dim,
+                v_head_dim=v_dim,
+                lora_rank=lora_rank,
+            ),
+            config=mla_cfg,
+        )
+        shared_ffn = FfnWeight(
+            sub_weights=[
+                FfnAtomicWeight(
+                    W.ffn_w1,
+                    [
+                        CkptWeightInfo(
+                            "model.layers.{i}.mlp.shared_experts.gate_proj.weight",
+                            identity,
+                        )
+                    ],
+                    functools.partial(transpose_pad, align_size=128, dim=0),
+                    config=ffn_cfg,
+                ),
+                FfnAtomicWeight(
+                    W.ffn_w3,
+                    [
+                        CkptWeightInfo(
+                            "model.layers.{i}.mlp.shared_experts.up_proj.weight",
+                            identity,
+                        )
+                    ],
+                    functools.partial(transpose_pad, align_size=128, dim=0),
+                    config=ffn_cfg,
+                ),
+                FfnAtomicWeight(
+                    W.ffn_w2,
+                    [
+                        CkptWeightInfo(
+                            "model.layers.{i}.mlp.shared_experts.down_proj.weight",
+                            identity,
+                        )
+                    ],
+                    functools.partial(transpose_pad, align_size=128, dim=1),
+                    config=ffn_cfg,
+                ),
+            ],
+            config=ffn_cfg,
+        )
+
+        q_attn, q_fused, q_idx_qb, q_idx_wk, q_kc, q_vc, q_ffn = (
+            ModelWeightInfo(
+                weights=[],
+                layer_weights=[
+                    [attn_o, fused_qk, indexer_qb, indexer_wk, raw_kc, raw_vc, shared_ffn]
+                ],
+            )
+            .to_quant_weight_info(qcfg)
+            .layer_weights[0]
+        )
+        self.assertIsInstance(q_attn, OnlineModelOptFp4HybridFp8AttnWeight)
+        self.assertIsInstance(q_fused, OnlineModelOptFp4HybridFp8AttnWeight)
+        self.assertIsInstance(q_idx_qb, OnlineModelOptFp4HybridFp8AttnWeight)
+        self.assertIsInstance(q_idx_wk, OnlineModelOptFp4HybridFp8AttnWeight)
+        self.assertIs(type(q_kc), MlaAttnAtomicWeight)
+        self.assertIs(type(q_vc), MlaAttnAtomicWeight)
+        self.assertIsInstance(
+            q_ffn.sub_weights[W.ffn_w13], OnlineModelOptFp4HybridFp8AttnWeight
+        )
+        self.assertIsInstance(
+            q_ffn.sub_weights[W.ffn_w2], OnlineModelOptFp4HybridFp8AttnWeight
+        )
+
+        def _ref_fp8_block128_ue8m0(w: torch.Tensor):
+            rows, cols = w.shape
+            pad_r = (-rows) % 128
+            pad_c = (-cols) % 128
+            padded = torch.nn.functional.pad(w.float(), (0, pad_c, 0, pad_r))
+            blocks = padded.view(
+                padded.shape[0] // 128, 128, padded.shape[1] // 128, 128
+            )
+            amax = blocks.abs().amax(dim=(1, 3), keepdim=True).clamp_min(1e-4)
+            scale = torch.pow(2.0, torch.ceil(torch.log2(amax / 448.0)))
+            q_fp8 = (blocks * scale.reciprocal()).to(torch.float8_e4m3fn)
+            return (
+                q_fp8.reshape(padded.shape)[:rows, :cols].contiguous(),
+                scale.squeeze(3).squeeze(1).contiguous(),
+            )
+
+        gen = torch.Generator().manual_seed(202613)
+        tensors = {
+            "model.layers.0.self_attn.o_proj.weight": (
+                torch.randn((512, 512), generator=gen) * 0.25
+            ).to(torch.bfloat16),
+            "model.layers.0.self_attn.q_a_proj.weight": (
+                torch.randn((256, 512), generator=gen) * 0.5
+            ).to(torch.bfloat16),
+            "model.layers.0.self_attn.kv_a_proj_with_mqa.weight": (
+                torch.randn((64, 512), generator=gen) * 1.25
+            ).to(torch.bfloat16),
+            "model.layers.0.self_attn.indexer.wq_b.weight": (
+                torch.randn((256, 256), generator=gen) * 0.3
+            ).to(torch.bfloat16),
+            "model.layers.0.self_attn.indexer.wk.weight": (
+                torch.randn((128, 512), generator=gen) * 0.3
+            ).to(torch.bfloat16),
+            "model.layers.0.self_attn.kv_b_proj.weight": (
+                torch.randn((head_num * (nope_dim + v_dim), lora_rank), generator=gen)
+            ).to(torch.bfloat16),
+            "model.layers.0.mlp.shared_experts.gate_proj.weight": (
+                torch.randn((256, 512), generator=gen) * 0.2
+            ).to(torch.bfloat16),
+            "model.layers.0.mlp.shared_experts.up_proj.weight": (
+                torch.randn((256, 512), generator=gen) * 0.8
+            ).to(torch.bfloat16),
+            "model.layers.0.mlp.shared_experts.down_proj.weight": (
+                torch.randn((512, 256), generator=gen) * 0.4
+            ).to(torch.bfloat16),
+        }
+
+        ref_o_w, ref_o_s = _ref_fp8_block128_ue8m0(
+            tensors["model.layers.0.self_attn.o_proj.weight"]
+        )
+        ref_qa_w, ref_qa_s = _ref_fp8_block128_ue8m0(
+            tensors["model.layers.0.self_attn.q_a_proj.weight"]
+        )
+        ref_kva_w, ref_kva_s = _ref_fp8_block128_ue8m0(
+            tensors["model.layers.0.self_attn.kv_a_proj_with_mqa.weight"]
+        )
+        ref_gate_w, ref_gate_s = _ref_fp8_block128_ue8m0(
+            tensors["model.layers.0.mlp.shared_experts.gate_proj.weight"]
+        )
+        ref_up_w, ref_up_s = _ref_fp8_block128_ue8m0(
+            tensors["model.layers.0.mlp.shared_experts.up_proj.weight"]
+        )
+        ref_dn_w, ref_dn_s = _ref_fp8_block128_ue8m0(
+            tensors["model.layers.0.mlp.shared_experts.down_proj.weight"]
+        )
+        expected_kc = transpose_slice_k(
+            [tensors["model.layers.0.self_attn.kv_b_proj.weight"]],
+            head_num,
+            nope_dim,
+            v_dim,
+            lora_rank,
+        )
+        expected_vc = transpose_slice_v(
+            [tensors["model.layers.0.self_attn.kv_b_proj.weight"]],
+            head_num,
+            nope_dim,
+            v_dim,
+            lora_rank,
+        )
+
+        with _temp_ckpt_database(tensors) as database:
+            load_cfg = self._make_load_cfg(database, tp_size=4, tp_rank=1, ffn_tp_size=1)
+            collector = TensorCollector(set(tensors.keys()), database=database)
+            for k, v in tensors.items():
+                collector.store_tensor(k, v)
+            sources = (DatabaseTensorSource(database), collector)
+
+            with (
+                patch(
+                    "rtp_llm.models_py.kernels.cuda.deepgemm_wrapper.is_deep_gemm_e8m0_used",
+                    return_value=True,
+                ),
+                patch(
+                    "rtp_llm.models_py.kernels.cuda.fp8_kernel.fp8_kernel._transform_scale_ue8m0",
+                    side_effect=lambda sf, mn: sf.float(),
+                ),
+                patch(
+                    "rtp_llm.models_py.kernels.cuda.fp8_kernel.fp8_kernel.requant_weight_ue8m0",
+                    side_effect=AssertionError("Online UE8M0 FP8 must not double-quantize"),
+                ),
+            ):
+                for source in sources:
+                    loaded_o = q_attn.load(source, 0, "cpu", load_cfg)
+                    loaded_fused = q_fused.load(source, 0, "cpu", load_cfg)
+                    loaded_idx_qb = q_idx_qb.load(source, 0, "cpu", load_cfg)
+                    loaded_idx_wk = q_idx_wk.load(source, 0, "cpu", load_cfg)
+                    loaded_ffn = q_ffn.load(source, 0, "cpu", load_cfg)
+                    loaded_kc = q_kc.load(source, 0, "cpu", load_cfg)[W.mla_kc]
+                    loaded_vc = q_vc.load(source, 0, "cpu", load_cfg)[W.mla_vc]
+
+                    self.assertTrue(
+                        torch.equal(
+                            loaded_o[W.attn_o_w].view(torch.uint8),
+                            ref_o_w[:, 128:256].view(torch.uint8),
+                        )
+                    )
+                    torch.testing.assert_close(
+                        loaded_o[W.attn_o_s], ref_o_s[:, 1:2], rtol=0, atol=0
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            loaded_fused[W.mla_fusedqkrope_w].view(torch.uint8),
+                            torch.cat([ref_qa_w, ref_kva_w], dim=0).view(torch.uint8),
+                        )
+                    )
+                    torch.testing.assert_close(
+                        loaded_fused[W.mla_fusedqkrope_s],
+                        torch.cat([ref_qa_s, ref_kva_s], dim=0),
+                        rtol=0,
+                        atol=0,
+                    )
+                    self.assertEqual(
+                        tuple(loaded_idx_qb[W.mla_indexer_qb_w].shape), (256, 256)
+                    )
+                    self.assertEqual(
+                        tuple(loaded_idx_wk[W.mla_indexer_k_w].shape), (128, 512)
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            loaded_ffn[W.ffn_w13].view(torch.uint8),
+                            torch.cat([ref_gate_w, ref_up_w], dim=0).view(torch.uint8),
+                        )
+                    )
+                    torch.testing.assert_close(
+                        loaded_ffn[W.ffn_s13],
+                        torch.cat([ref_gate_s, ref_up_s], dim=0),
+                        rtol=0,
+                        atol=0,
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            loaded_ffn[W.ffn_w2].view(torch.uint8),
+                            ref_dn_w.view(torch.uint8),
+                        )
+                    )
+                    torch.testing.assert_close(
+                        loaded_ffn[W.ffn_s2], ref_dn_s, rtol=0, atol=0
+                    )
+                    self.assertEqual(loaded_kc.dtype, torch.bfloat16)
+                    self.assertEqual(loaded_vc.dtype, torch.bfloat16)
+                    self.assertTrue(torch.equal(loaded_kc, expected_kc[1:2]))
+                    self.assertTrue(torch.equal(loaded_vc, expected_vc[1:2]))
 
     def test_e8m0_scale_helpers(self) -> None:
         raw = torch.tensor([[125, 126], [127, 128]], dtype=torch.uint8).view(

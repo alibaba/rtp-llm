@@ -53,9 +53,9 @@ def _apply_mega_moe_fp4_wrappers(
     """Walk ``weight_info`` and replace MoE w1/w2 weights with mega-MoE FP4
     load-time quantizers when a MegaMoE strategy is selected.
 
-    Pre-quantized ModelOpt NVFP4 routed experts are already handled in a single
-    pass by :class:`PerGroupFp4Weight` and left untouched here. For MXFP4, FP8,
-    and BF16 checkpoints:
+    ModelOpt NVFP4 routed experts (:class:`PerGroupFp4Weight` and
+    :class:`OnlineModelOptFp4MoeWeight`) are already handled directly and left
+    untouched here. For MXFP4, FP8, and BF16 checkpoints:
       - **Offline FP4 ckpt** (``quantization_config.expert_dtype == "fp4"`` or
         ModelOpt ``quantized_layers`` contains MXFP4; fallback: FP4 expert
         scale keys): replace with :class:`OfflineMegaMoeFp4MoeWeight` (and
@@ -73,6 +73,7 @@ def _apply_mega_moe_fp4_wrappers(
     from rtp_llm.model_loader.online_modelopt_fp4_quant_weight import (
         is_mega_moe_fused_strategy,
         is_mega_moe_strategy,
+        is_nvfp4_mega_moe_strategy,
         wrap_moe_for_mega_moe,
     )
     from rtp_llm.model_loader.per_block_fp8_quant_weight import PerBlockFp8Weight
@@ -80,16 +81,11 @@ def _apply_mega_moe_fp4_wrappers(
     if not is_mega_moe_strategy():
         return weight_info
 
-    if isinstance(quant_config, ModelOptFp4Config) and not quant_config.is_quanted():
-        raise ValueError(
-            "Online MODELOPT_FP4 quantization is not supported with MegaMoE "
-            f"strategy {os.environ.get('MOE_STRATEGY')!r}; use a pre-quantized "
-            "ModelOpt NVFP4 checkpoint or BF16/FP8 with MegaMoE online quantization"
-        )
+    if isinstance(quant_config, ModelOptFp4Config):
+        is_nvfp4_mega_moe_strategy(quant_config)
+        return weight_info
 
-    is_offline = not isinstance(
-        quant_config, ModelOptFp4Config
-    ) and is_offline_mega_moe_fp4_ckpt(database)
+    is_offline = is_offline_mega_moe_fp4_ckpt(database)
     include_shared_expert = is_mega_moe_fused_strategy()
     scale_dtype = (
         PerBlockFp8Weight._get_scale_dtype(getattr(quant_config, "scale_fmt", None))

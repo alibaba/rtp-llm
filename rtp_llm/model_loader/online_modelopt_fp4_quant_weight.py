@@ -53,6 +53,8 @@ from rtp_llm.utils.model_weight import W, identity
 
 FLOAT4_E2M1_MAX = 6.0
 FLOAT8_E4M3_MAX = 448.0
+NVFP4_E4M3_MIN = 1.0 / 512.0
+NVFP4_GSF_AMAX_MIN = 1e-30
 NVFP4_BLOCK_SIZE = 16
 MEGA_MOE_FP4_BLOCK = 32
 FP8_PER_BLOCK = 128
@@ -72,7 +74,7 @@ _MEGA_MOE_KERNEL_NAMES = (W.moe_w1, W.moe_w2)
 def _cast_to_e2m1(x: torch.Tensor) -> torch.Tensor:
     """Map float values in [-6, 6] to packed E2M1 ordinals (uint8 in [0, 15])."""
     device = x.device
-    sign_bit = (x < 0).to(torch.uint8)
+    sign_bit = torch.signbit(x).to(torch.uint8)
     abs_x = x.abs()
     bounds = _E2M1_BOUNDS.to(device=device, dtype=abs_x.dtype)
     ord_ = torch.searchsorted(bounds, abs_x, out_int32=True).to(torch.uint8)
@@ -87,6 +89,9 @@ def quantize_expert_to_nvfp4(
 ):
     """Quantize a 2D BF16/FP16 weight tensor to NVFP4 (per-block fp8 + per-tensor fp32).
 
+    Matches DeepGEMM ``per_block_cast_to_nvfp4`` / ``nvfp4_global_scale``
+    and QAD ``mega_nvfp4_weight`` bit-for-bit.
+
     Args:
         weight: shape ``[N, K]`` with K divisible by ``block_size``.
 
@@ -99,32 +104,34 @@ def quantize_expert_to_nvfp4(
     assert K % block_size == 0, f"K={K} not divisible by block_size={block_size}"
 
     w_fp32 = weight.to(torch.float32)
-    amax = w_fp32.abs().amax().clamp_min(1e-8)
-    weight_scale_2 = (amax / (FLOAT4_E2M1_MAX * FLOAT8_E4M3_MAX)).to(torch.float32)
+    amax = w_fp32.abs().amax().clamp_min(NVFP4_GSF_AMAX_MIN)
+    weight_scale_2 = amax / (FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX)
 
     blocked = w_fp32.view(N, K // block_size, block_size)
-    per_block_amax = blocked.abs().amax(dim=-1)  # [N, K//block_size]
-    per_block_scale = per_block_amax / (FLOAT4_E2M1_MAX * weight_scale_2)
-    per_block_scale = torch.where(
-        per_block_scale == 0,
-        torch.ones_like(per_block_scale),
-        per_block_scale,
+    block_scale = blocked.abs().amax(dim=-1) / FLOAT4_E2M1_MAX
+    per_block_scale_fp8 = (
+        (block_scale / weight_scale_2)
+        .clamp(NVFP4_E4M3_MIN, FLOAT8_E4M3_MAX)
+        .to(torch.float8_e4m3fn)
     )
-    per_block_scale_fp8 = per_block_scale.to(torch.float8_e4m3fn)
 
-    # Re-dequant fp8 scale to use the same value the kernel will see.
-    effective_block_scale = per_block_scale_fp8.to(torch.float32)
-    combined = (effective_block_scale * weight_scale_2).unsqueeze(-1)  # [N, K//bs, 1]
-    scaled = blocked / combined
-    scaled = scaled.clamp(-FLOAT4_E2M1_MAX, FLOAT4_E2M1_MAX).reshape(N, K)
+    dequant_scale = per_block_scale_fp8.to(torch.float32) * weight_scale_2
+    scaled = (
+        (blocked * (1.0 / dequant_scale).unsqueeze(-1))
+        .clamp(-FLOAT4_E2M1_MAX, FLOAT4_E2M1_MAX)
+        .reshape(N, K)
+    )
 
     q = _cast_to_e2m1(scaled)  # uint8 [N, K]
-    packed = (q[..., 1::2].to(torch.uint8) << 4) | q[..., 0::2].to(torch.uint8)
-    packed = packed.contiguous()  # [N, K // 2]
-    return packed, per_block_scale_fp8.contiguous(), weight_scale_2
+    packed = (q[..., 1::2] << 4) | q[..., 0::2]
+    return packed.contiguous(), per_block_scale_fp8.contiguous(), weight_scale_2
 
 
-def _quantize_moe_weight(weight: torch.Tensor, block_size: int = NVFP4_BLOCK_SIZE):
+def _quantize_moe_weight(
+    weight: torch.Tensor,
+    block_size: int = NVFP4_BLOCK_SIZE,
+    split_gate_up: bool = False,
+):
     """Quantize a stacked MoE weight ``[E, N, K]`` to NVFP4."""
     assert weight.dim() == 3, f"expected 3D, got {tuple(weight.shape)}"
     E, N, K = weight.shape
@@ -133,6 +140,18 @@ def _quantize_moe_weight(weight: torch.Tensor, block_size: int = NVFP4_BLOCK_SIZ
     block_scale = torch.empty(
         [E, N, K // block_size], dtype=torch.float8_e4m3fn, device=device
     )
+    if split_gate_up:
+        assert N % 2 == 0, f"expected even N for split_gate_up, got {N}"
+        half = N // 2
+        scale_2 = torch.empty([E, 2], dtype=torch.float32, device=device)
+        for i in range(E):
+            for j, sl in enumerate((slice(0, half), slice(half, N))):
+                p, s, s2 = quantize_expert_to_nvfp4(weight[i, sl], block_size)
+                packed[i, sl].copy_(p)
+                block_scale[i, sl].copy_(s)
+                scale_2[i, j] = s2
+        return packed, block_scale, scale_2
+
     scale_2 = torch.empty([E], dtype=torch.float32, device=device)
     for i in range(E):
         p, s, s2 = quantize_expert_to_nvfp4(weight[i], block_size)
@@ -341,6 +360,7 @@ class OnlineModelOptFp4MoeWeight(CompositeWeight, QuantWeight):
         *args: Any,
         **kwargs: Any,
     ):
+        self._is_mega_moe = is_nvfp4_mega_moe_strategy(quant_config)
         kernel = MoeAtomicWeight(
             name=_moe_kernel_name(src_weight_info.name),
             weights=src_weight_info.weights,
@@ -363,19 +383,21 @@ class OnlineModelOptFp4MoeWeight(CompositeWeight, QuantWeight):
             data_type=torch.float32,
             config=src_weight_info.config,
         )
-        input_scale = MoeAtomicWeight(
-            name=_moe_input_scale_name(src_weight_info.name),
-            weights=[],
-            process_fun=identity,
-            data_type=torch.float32,
-            config=src_weight_info.config,
-        )
         sub_weights = {
             kernel.name: kernel,
             scale.name: scale,
             scale_2.name: scale_2,
-            input_scale.name: input_scale,
         }
+        input_scale = None
+        if not self._is_mega_moe:
+            input_scale = MoeAtomicWeight(
+                name=_moe_input_scale_name(src_weight_info.name),
+                weights=[],
+                process_fun=identity,
+                data_type=torch.float32,
+                config=src_weight_info.config,
+            )
+            sub_weights[input_scale.name] = input_scale
         super().__init__(
             sub_weights,
             quant_config=quant_config,
@@ -405,15 +427,20 @@ class OnlineModelOptFp4MoeWeight(CompositeWeight, QuantWeight):
         )
         weight = kernel_dict[self.kernel.name]
         packed, block_scale, scale_2 = _quantize_moe_weight(
-            weight, block_size=self._block_size
+            weight,
+            block_size=self._block_size,
+            split_gate_up=self._is_mega_moe and self.kernel.name == W.moe_w1,
         )
-        input_scale = torch.ones([1], dtype=torch.float32, device=weight.device)
-        return {
+        out = {
             self.kernel.name: packed,
             self.scale.name: block_scale,
             self.scale_2.name: scale_2,
-            self.input_scale.name: input_scale,
         }
+        if self.input_scale is not None:
+            out[self.input_scale.name] = torch.ones(
+                [1], dtype=torch.float32, device=packed.device
+            )
+        return out
 
     def _postprocess(
         self,
@@ -422,6 +449,8 @@ class OnlineModelOptFp4MoeWeight(CompositeWeight, QuantWeight):
         load_config: LoadConfig,
     ):
         processed = super()._postprocess(tensor, device, load_config)
+        if self._is_mega_moe:
+            return processed
         kernel_w = processed[self.kernel.name]
         scale_w = processed[self.scale.name]
         kernel_w, scale_w = (
@@ -775,6 +804,29 @@ def is_mega_moe_strategy() -> bool:
         "gc_moe",
         "gc_moe_se",
     }
+
+
+def is_nvfp4_mega_moe_strategy(quant_config: QuantizationConfig) -> bool:
+    """Return True when MOE_STRATEGY selects native NVFP4 MegaMoE."""
+    import os
+
+    moe_strategy = os.environ.get("MOE_STRATEGY")
+    if moe_strategy == "mega_moe":
+        return True
+    if moe_strategy == "mega_moe_se":
+        if not quant_config.is_hybrid_fp8_per_block():
+            raise ValueError(
+                "MOE_STRATEGY='mega_moe_se' with ModelOpt NVFP4 requires "
+                "hybrid FP8_PER_BLOCK shared experts; use MOE_STRATEGY='mega_moe' "
+                "for pure NVFP4"
+            )
+        return True
+    if is_mega_moe_strategy() or moe_strategy in ("mega_moe_fp8", "mega_moe_fp8_se"):
+        raise ValueError(
+            "ModelOpt NVFP4 with MegaMoE requires MOE_STRATEGY "
+            f"in ('mega_moe', 'mega_moe_se'), got {moe_strategy!r}"
+        )
+    return False
 
 
 def is_mega_moe_fused_strategy() -> bool:

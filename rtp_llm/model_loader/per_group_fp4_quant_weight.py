@@ -1,6 +1,5 @@
 import copy
 import functools
-import os
 from typing import Any, Dict, List, Union
 
 import torch
@@ -10,7 +9,7 @@ from rtp_llm.model_loader.attn_weight import AttnAtomicWeight
 from rtp_llm.model_loader.ffn_weight import FfnAtomicWeight, MoeAtomicWeight
 from rtp_llm.model_loader.load_config import LoadConfig
 from rtp_llm.model_loader.online_modelopt_fp4_quant_weight import (
-    is_mega_moe_strategy,
+    is_nvfp4_mega_moe_strategy,
 )
 from rtp_llm.model_loader.weight_module import (
     AtomicWeight,
@@ -167,30 +166,10 @@ class PerGroupFp4Weight(CompositeWeight, QuantWeight):
     ):
         kernel: WeightModule = None
         scale: WeightModule = None
-        moe_strategy = os.environ.get("MOE_STRATEGY")
-        if src_weight_info.name in (W.moe_w1, W.moe_w2):
-            if moe_strategy == "mega_moe":
-                self._is_mega_moe = True
-            elif moe_strategy == "mega_moe_se":
-                if not quant_config.is_hybrid_fp8_per_block():
-                    raise ValueError(
-                        "MOE_STRATEGY='mega_moe_se' with ModelOpt NVFP4 requires "
-                        "hybrid FP8_PER_BLOCK shared experts; use MOE_STRATEGY='mega_moe' "
-                        "for pure NVFP4 checkpoints"
-                    )
-                self._is_mega_moe = True
-            elif is_mega_moe_strategy() or moe_strategy in (
-                "mega_moe_fp8",
-                "mega_moe_fp8_se",
-            ):
-                raise ValueError(
-                    "ModelOpt NVFP4 checkpoints with MegaMoE require MOE_STRATEGY "
-                    f"in ('mega_moe', 'mega_moe_se'), got {moe_strategy!r}"
-                )
-            else:
-                self._is_mega_moe = False
-        else:
-            self._is_mega_moe = False
+        self._is_mega_moe = src_weight_info.name in (
+            W.moe_w1,
+            W.moe_w2,
+        ) and is_nvfp4_mega_moe_strategy(quant_config)
 
         if src_weight_info.name == W.attn_qkv_w:
             kernel, scale, scale_2, input_scale = self._get_qkv_quant_weight(src_weight_info)
