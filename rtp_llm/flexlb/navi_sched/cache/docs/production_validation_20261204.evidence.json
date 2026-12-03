@@ -1,0 +1,61 @@
+{
+  "status": "PARTIAL_ACCEPTANCE_NOT_COMPLETE",
+  "scope": "Safe summary artifact identities; originals delivered in workspace outputs, private platform responses excluded",
+  "artifacts": [
+    {
+      "artifact": "h3_post905_whole_interval_acceptance.json",
+      "bytes": 44870,
+      "sha256": "614e84f639c7c03ba24bac7c0443c40efae93dfc5ed5890680acfe7338308301"
+    },
+    {
+      "artifact": "h3_full_6281601_load_window_1796341160000_1796341195739298000.json",
+      "bytes": 615194,
+      "sha256": "da2090a790000142d323d262ab98be333f4a3a956a3483bf0eb76f820b88b11c"
+    },
+    {
+      "artifact": "h3_full_6281601_tensor_resource_metrics_1796341160000_1796341364058529000.json",
+      "bytes": 1708411,
+      "sha256": "126ca7c021e5a13f7ced7f488f42694493fda594ebbcd9e2c9947ac742d17ed3"
+    },
+    {
+      "artifact": "h3_main6281601_real_model_recovery_summary.json",
+      "bytes": 21191,
+      "sha256": "8c8d7227f9f220aaea7f50b125693cc71e8effcf2b17692e1163b29d76e17917"
+    },
+    {
+      "artifact": "h3_main6281601_restored_canonical_delivery.json",
+      "bytes": 2263,
+      "sha256": "c8375438a239999995dfd243ea648905a7a3cc9e7e396d298967bb28115ae204"
+    },
+    {
+      "artifact": "h3_real_gpu_cold_recovery_acceptance.json",
+      "bytes": 6642,
+      "sha256": "98337512edaae68d733efec1e3856eade6d4eab48dc6ab24dd0dacb500a4da89"
+    },
+    {
+      "artifact": "cache_post905_long_run_memory_audit.json",
+      "bytes": 2744,
+      "sha256": "8170a255d382ede6796a97fce554c32dc13e4fb4fa3adfa6d6a8c40e21ff4180"
+    },
+    {
+      "artifact": "cache_existing_memory_pool_metrics.json",
+      "bytes": 15834,
+      "sha256": "a44a0d273d39d36fa9d56d2b5e31d558b32e6185cafaa4576d7655bac4a7ac4a"
+    },
+    {
+      "artifact": "cache_client_inventory_status_collision.json",
+      "bytes": 5444,
+      "sha256": "7c86702487ac9eddeaf133479ddb48a37508086f886e303f9c861dc220eef02a"
+    },
+    {
+      "artifact": "dashboard_accounting_text_publication.json",
+      "bytes": 404,
+      "sha256": "65e3c0d74a1d81aa6d9b3684c4a6095f386fa2a8cdd95d5e26c41cdc51346802"
+    },
+    {
+      "artifact": "h3_read_attribution_v3_release_and_continuation.json",
+      "bytes": 2809,
+      "sha256": "10d3ef3196ced38cba7694f49249d635042d76d4747a829e98c3841eff5e1ba2"
+    }
+  ]
+}
