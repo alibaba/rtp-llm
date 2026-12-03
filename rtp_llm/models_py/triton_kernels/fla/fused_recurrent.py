@@ -71,10 +71,16 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     IS_VARLEN: tl.constexpr,
     IS_CONTINUOUS_BATCHING: tl.constexpr,
     SEQ_SIZE_PER_BLOCK: tl.constexpr,
+    A_log=None,
+    dt_bias=None,
+    FUSE_VERIFY_GATES: tl.constexpr = False,
+    gate_stride: tl.constexpr = 0,
 ):
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
+    if FUSE_VERIFY_GATES:
+        T = 4
     if IS_VARLEN:
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(
             cu_seqlens + i_n + 1
@@ -112,11 +118,18 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     p_q = q + bos * stride_qs + i_h * stride_qh + o_k
     p_k = k + bos * stride_ks + i_h * stride_kh + o_k
     p_v = v + bos * stride_vs + i_hv * stride_vh + o_v
-    if IS_BETA_HEADWISE:
-        p_beta = beta + (bos * HV + i_hv) * V + o_v
+    if FUSE_VERIFY_GATES:
+        # g and beta are the raw a and b views into the gate projection.
+        p_g = g + bos * gate_stride + i_hv
+        p_beta = beta + bos * gate_stride + i_hv
+        neg_exp_A = -tl.exp(tl.load(A_log + i_hv).to(tl.float32))
+        bias = tl.load(dt_bias + i_hv).to(tl.float32)
     else:
-        p_beta = beta + bos * HV + i_hv
-    p_g = g + bos * HV + i_hv
+        p_g = g + bos * HV + i_hv
+        if IS_BETA_HEADWISE:
+            p_beta = beta + (bos * HV + i_hv) * V + o_v
+        else:
+            p_beta = beta + bos * HV + i_hv
     p_o = o + ((i_k * all + bos) * HV + i_hv) * V + o_v
 
     mask_k = o_k < K
@@ -142,11 +155,14 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
         p_h0 = p_h0 + i_hv * K * V + o_v[:, None] * K + o_k[None, :]
         b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
-    for i_t in range(0, T):
+    for i_t in tl.range(0, T, loop_unroll_factor=4 if FUSE_VERIFY_GATES else None):
         b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
         b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
         b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
         b_g = tl.load(p_g).to(tl.float32)
+        if FUSE_VERIFY_GATES:
+            x = b_g + bias
+            b_g = neg_exp_A * tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
 
         if USE_QK_L2NORM_IN_KERNEL:
             b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6)
@@ -160,6 +176,9 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
             b_beta = tl.load(p_beta, mask=mask_v, other=0).to(tl.float32)
         else:
             b_beta = tl.load(p_beta).to(tl.float32)
+        if FUSE_VERIFY_GATES:
+            # The separate CUDA gate kernel stores sigmoid(b) in b.dtype.
+            b_beta = tl.sigmoid(b_beta).to(p_beta.dtype.element_ty).to(tl.float32)
         b_v *= b_beta
         # [BV, BK] = outer(b_v, b_k)
         b_h += b_v[:, None] * b_k[None, :]
@@ -179,14 +198,21 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
         else:
             p_ht = ht + (bos + i_t) * stride_final_state_token
         p_ht = p_ht + i_hv * K * V + o_v[:, None] * K + o_k[None, :]
-        tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+        tl.store(
+            p_ht,
+            b_h.to(p_ht.dtype.element_ty),
+            mask=mask_h,
+            cache_modifier=".cs" if FUSE_VERIFY_GATES else "",
+        )
 
         p_q += stride_qs
         p_k += stride_ks
         p_o += HV * V
         p_v += stride_vs
-        p_g += HV
-        p_beta += HV * (V if IS_BETA_HEADWISE else 1)
+        p_g += gate_stride if FUSE_VERIFY_GATES else HV
+        p_beta += (
+            gate_stride if FUSE_VERIFY_GATES else HV * (V if IS_BETA_HEADWISE else 1)
+        )
 
 
 def fused_recurrent_gated_delta_rule_fwd(
@@ -203,11 +229,14 @@ def fused_recurrent_gated_delta_rule_fwd(
     seq_size_per_block=1,
     sequence_lengths: Optional[torch.Tensor] = None,
     use_qk_l2norm_in_kernel: bool = False,
+    A_log: Optional[torch.Tensor] = None,
+    dt_bias: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
-    BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 8)
+    BK = triton.next_power_of_2(K)
+    BV = 32 if A_log is not None else min(triton.next_power_of_2(V), 8)
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
     num_stages = 3
@@ -277,9 +306,99 @@ def fused_recurrent_gated_delta_rule_fwd(
         num_warps=num_warps,
         num_stages=num_stages,
         SEQ_SIZE_PER_BLOCK=seq_size_per_block,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        FUSE_VERIFY_GATES=A_log is not None,
+        gate_stride=g.stride(0) if A_log is not None else 0,
     )
     o = o.squeeze(0)
     return o, final_state
+
+
+def try_fused_recurrent_gdn_verify(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    initial_state: torch.Tensor,
+    block_map: Optional[torch.Tensor],
+    sequence_lengths: Optional[torch.Tensor],
+    seq_size_per_block: int,
+) -> Optional[torch.Tensor]:
+    """Fuse gating and the four immediate FP32 snapshots for SM120 verification."""
+    if q.ndim != 4 or block_map is None or sequence_lengths is None:
+        return None
+    batch, steps, heads, dim = q.shape
+    if not (
+        batch in (8, 16)
+        and (steps, heads, dim) == (4, 8, 128)
+        and k.shape == q.shape
+        and v.shape == (batch, steps, 24, dim)
+        and q.dtype == k.dtype == v.dtype == a.dtype == b.dtype == torch.bfloat16
+        and initial_state.dtype == torch.float32
+        and initial_state.shape[1:] == (24, dim, dim)
+        and initial_state.stride()[1:] == (dim * dim, dim, 1)
+        and initial_state.stride(0) >= 24 * dim * dim
+        and a.shape == b.shape == (batch * steps, 24)
+        and a.stride() == b.stride()
+        and a.stride(1) == 1
+        and A_log.numel() == dt_bias.numel() == 24
+        and A_log.is_contiguous()
+        and dt_bias.is_contiguous()
+        and A_log.dtype in (torch.bfloat16, torch.float32)
+        and dt_bias.dtype in (torch.bfloat16, torch.float32)
+        and block_map.ndim == 2
+        and block_map.shape[0] >= batch
+        and block_map.stride(1) == 1
+        and block_map.dtype in (torch.int32, torch.int64)
+        and sequence_lengths.ndim == 1
+        and sequence_lengths.numel() >= batch
+        and sequence_lengths.is_contiguous()
+        and sequence_lengths.dtype in (torch.int32, torch.int64)
+        and seq_size_per_block > 0
+        and q.is_cuda
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability(q.device) == (12, 0)
+    ):
+        return None
+    # The recurrent kernel advances batches as contiguous groups of token rows.
+    for x in (q, k, v):
+        if x.stride(-1) != 1 or x.stride(0) != steps * x.stride(1):
+            return None
+    if any(
+        x.device != q.device
+        for x in (
+            k,
+            v,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            initial_state,
+            block_map,
+            sequence_lengths,
+        )
+    ):
+        return None
+    out, _ = fused_recurrent_gated_delta_rule_fwd(
+        q,
+        k,
+        v,
+        a,
+        b,
+        dim**-0.5,
+        initial_state,
+        block_map=block_map,
+        sequence_lengths=sequence_lengths,
+        seq_size_per_block=seq_size_per_block,
+        use_qk_l2norm_in_kernel=True,
+        A_log=A_log,
+        dt_bias=dt_bias,
+    )
+    return out
 
 
 class FusedRecurrentFunction(torch.autograd.Function):

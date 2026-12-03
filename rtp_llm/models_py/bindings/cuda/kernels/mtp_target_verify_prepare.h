@@ -6,6 +6,13 @@
 
 namespace rtp_llm {
 
+// One correction or bonus follows the matching proposal prefix in every row.
+void invokeMtpGreedyVerifyAccept(const torch::Tensor& target,
+                                 const torch::Tensor& draft,
+                                 torch::Tensor&       tokens,
+                                 torch::Tensor&       lengths,
+                                 cudaStream_t         stream);
+
 void invokeMtpTargetVerifyPrepare(const torch::Tensor& sequence_lengths,
                                   torch::Tensor&       input_lengths,
                                   torch::Tensor&       prefix_lengths,
@@ -36,6 +43,16 @@ void invokeMtpDispatchStatePrepare(const torch::Tensor& accept_len,
                                    torch::Tensor&       hidden_idx,
                                    int64_t              batch_size,
                                    cudaStream_t         stream);
+
+// Inputs are contiguous CUDA int32 tensors. The caller reserves enough
+// columns for all active swaps and supplies one bit per linear cache group.
+void invokeMtpAdvanceLinearCacheBlockTable(const torch::Tensor& current_table,
+                                           const torch::Tensor& previous_seq_lengths,
+                                           const torch::Tensor& accept_lengths,
+                                           torch::Tensor&       next_table,
+                                           uint64_t             linear_groups,
+                                           int64_t              seq_size_per_block,
+                                           cudaStream_t         stream);
 
 // Computes the two FP32 terms needed by stable log-softmax without materializing
 // an FP32 [rows, vocab] tensor: row_max and log(sum(exp(logit - row_max))).

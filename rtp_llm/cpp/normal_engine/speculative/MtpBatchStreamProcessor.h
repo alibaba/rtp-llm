@@ -149,10 +149,10 @@ public:
                                          torch::Tensor&                               hidden_states_d_t,
                                          TensorHolder&                                host_holder);
 
-    void updateOneStepDraftSamplerOutput(const StreamGroups& stream_groups,
-                                         SamplerOutput&      draft_sampler_output,
-                                         torch::Tensor&      draft_token_probs_d_t,
-                                         TensorHolder&       host_holder);
+    void updateOneStepDraftSamplerOutput(const StreamGroups&  stream_groups,
+                                         SamplerOutput&       draft_sampler_output,
+                                         torch::Tensor&       draft_token_probs_d_t,
+                                         const torch::Tensor& verify_tokens);
 
     void updateMultiStepDraftSamplerOutput(const StreamGroups&         stream_groups,
                                            SamplerOutput&              draft_sampler_output,

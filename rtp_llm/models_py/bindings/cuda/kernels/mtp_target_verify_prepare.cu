@@ -5,10 +5,30 @@
 #include <algorithm>
 #include <limits>
 #include <math_constants.h>
+#include <c10/cuda/CUDAException.h>
 
 namespace rtp_llm {
 
 namespace {
+
+__global__ void mtpGreedyVerifyAcceptKernel(
+    const int64_t* target, const int32_t* draft, int32_t* tokens, int32_t* lengths, int width, int rows) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) {
+        return;
+    }
+    const auto base       = static_cast<int64_t>(row) * width;
+    const auto draft_base = static_cast<int64_t>(row) * (width - 1);
+    int        length     = width;
+    for (int pos = 0; pos < width; ++pos) {
+        const int32_t id   = static_cast<int32_t>(target[base + pos]);
+        tokens[base + pos] = pos < length ? id : 0;
+        if (length == width && pos < width - 1 && id != draft[draft_base + pos]) {
+            length = pos + 1;
+        }
+    }
+    lengths[row] = length;
+}
 
 __global__ void mtpTargetVerifyPrepareKernel(const int32_t* __restrict__ sequence_lengths,
                                              int32_t* __restrict__ input_lengths,
@@ -106,7 +126,75 @@ void checkCudaI32Vector(const torch::Tensor& tensor, const char* name, int64_t b
         tensor.numel() >= batch_size, "%s numel %ld is smaller than batch_size %ld", name, tensor.numel(), batch_size);
 }
 
+__device__ int64_t swapColumn(int64_t column, int64_t source, int64_t destination) {
+    return column == source ? destination : (column == destination ? source : column);
+}
+
+__global__ void mtpAdvanceLinearCacheBlockTableKernel(const int32_t* current_table,
+                                                      const int32_t* previous_seq_lengths,
+                                                      const int32_t* accept_lengths,
+                                                      int32_t*       next_table,
+                                                      int64_t        batch_size,
+                                                      int64_t        table_width,
+                                                      uint64_t       linear_groups,
+                                                      int64_t        seq_size_per_block) {
+    const int64_t group      = blockIdx.x / batch_size;
+    const int64_t row        = blockIdx.x % batch_size;
+    const int64_t row_offset = blockIdx.x * table_width;
+    const int64_t accept     = accept_lengths[row];
+    const bool    advance    = (linear_groups & (uint64_t{1} << group)) && accept > 1;
+    const int64_t current    = static_cast<int64_t>(previous_seq_lengths[row]) - 1;
+    const int64_t next       = current + accept;
+    const int64_t base       = current / seq_size_per_block;
+    const bool swap_cached = (current + 1) % seq_size_per_block > (next + seq_size_per_block - 1) % seq_size_per_block;
+    for (int64_t column = threadIdx.x; column < table_width; column += blockDim.x) {
+        int64_t source = column;
+        if (advance) {
+            // Trace the host's two sequential swaps backwards from the
+            // destination column, including when the swaps share an index.
+            source = swapColumn(source, base + accept - 1, (next - 1) / seq_size_per_block);
+            if (swap_cached) {
+                source = swapColumn(source,
+                                    base + seq_size_per_block - current % seq_size_per_block - 1,
+                                    next / seq_size_per_block - 1);
+            }
+            CUDA_KERNEL_ASSERT(source >= 0 && source < table_width);
+        }
+        next_table[row_offset + column] = current_table[row_offset + source];
+    }
+}
+
 }  // namespace
+
+void invokeMtpGreedyVerifyAccept(const torch::Tensor& target,
+                                 const torch::Tensor& draft,
+                                 torch::Tensor&       tokens,
+                                 torch::Tensor&       lengths,
+                                 cudaStream_t         stream) {
+    TORCH_CHECK(draft.is_cuda() && draft.dim() == 2 && draft.size(1) > 0 && draft.is_contiguous()
+                    && draft.scalar_type() == torch::kInt32,
+                "greedy MTP draft must be contiguous CUDA int32 [B,gamma]");
+    const auto rows  = draft.size(0);
+    const auto width = draft.size(1) + 1;
+    TORCH_CHECK(target.device() == draft.device() && target.is_contiguous() && target.scalar_type() == torch::kLong
+                    && target.dim() == 2 && target.size(0) == rows && target.size(1) == width,
+                "greedy MTP target must be contiguous int64 [B,gamma+1] on the draft device");
+    TORCH_CHECK(tokens.device() == draft.device() && tokens.is_contiguous() && tokens.scalar_type() == torch::kInt32
+                    && tokens.sizes() == target.sizes() && lengths.device() == draft.device() && lengths.is_contiguous()
+                    && lengths.scalar_type() == torch::kInt32 && lengths.dim() == 1 && lengths.size(0) == rows,
+                "greedy MTP outputs must be contiguous int32 [B,gamma+1] and [B] on the draft device");
+    if (rows == 0) {
+        return;
+    }
+    constexpr int threads = 32;
+    mtpGreedyVerifyAcceptKernel<<<(rows + threads - 1) / threads, threads, 0, stream>>>(target.data_ptr<int64_t>(),
+                                                                                        draft.data_ptr<int32_t>(),
+                                                                                        tokens.data_ptr<int32_t>(),
+                                                                                        lengths.data_ptr<int32_t>(),
+                                                                                        target.size(1),
+                                                                                        rows);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 
 void invokeMtpTargetVerifyPrepare(const torch::Tensor& sequence_lengths,
                                   torch::Tensor&       input_lengths,
@@ -246,6 +334,27 @@ void invokeMtpDispatchStatePrepare(const torch::Tensor& accept_len,
                                                                         next_seq_len.data_ptr<int32_t>(),
                                                                         hidden_idx.data_ptr<int64_t>(),
                                                                         static_cast<int32_t>(batch_size));
+}
+
+void invokeMtpAdvanceLinearCacheBlockTable(const torch::Tensor& current_table,
+                                           const torch::Tensor& previous_seq_lengths,
+                                           const torch::Tensor& accept_lengths,
+                                           torch::Tensor&       next_table,
+                                           uint64_t             linear_groups,
+                                           int64_t              seq_size_per_block,
+                                           cudaStream_t         stream) {
+    const auto    batch_size  = current_table.size(1);
+    const auto    table_width = current_table.size(2);
+    const auto    rows        = current_table.size(0) * batch_size;
+    constexpr int threads     = 128;
+    mtpAdvanceLinearCacheBlockTableKernel<<<rows, threads, 0, stream>>>(current_table.data_ptr<int32_t>(),
+                                                                        previous_seq_lengths.data_ptr<int32_t>(),
+                                                                        accept_lengths.data_ptr<int32_t>(),
+                                                                        next_table.data_ptr<int32_t>(),
+                                                                        batch_size,
+                                                                        table_width,
+                                                                        linear_groups,
+                                                                        seq_size_per_block);
 }
 
 template<typename scalar_t>

@@ -82,10 +82,22 @@ def cached_indexer_padding(context, visible, compressed, state_table, kv_table):
 
 def cached_main_padded_lengths(context, visible, main_table):
     """Use the main KV table's padding mask, independent of the side tables."""
+
+    def materialize():
+        if visible.is_cuda:
+            from rtp_llm.models_py.kernels.cuda.qsa.target_metadata_triton import (
+                try_mask_target_kv_lens,
+            )
+
+            masked = try_mask_target_kv_lens(visible, main_table)
+            if masked is not None:
+                return masked
+        return torch.where(main_table.ne(0).any(dim=1, keepdim=True), visible, 0)
+
     return cached_step_value(
         context,
         ("main_padding", tensor_signature(visible), tensor_signature(main_table)),
-        lambda: torch.where(main_table.ne(0).any(dim=1, keepdim=True), visible, 0),
+        materialize,
     )
 
 

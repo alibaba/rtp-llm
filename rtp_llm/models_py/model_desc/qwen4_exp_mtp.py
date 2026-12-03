@@ -183,14 +183,18 @@ class Qwen4ExpMTPInputProjection(nn.Module):
         ) != (self.hc_hidden_size,):
             raise RuntimeError("qwen4_exp MTP pre-FC norm weight shape is invalid")
 
-        embedding = None
+        embedding = hidden = None
         if inputs_embeds.is_cuda and torch.version.hip is None:
             from rtp_llm.models_py.kernels.cuda.qwen4_mtp_norm import (
                 try_mtp_embedding_rms_norm,
+                try_mtp_hidden_rms_norm,
             )
 
             embedding = try_mtp_embedding_rms_norm(
                 inputs_embeds, self.embedding_gamma, self.norm_eps
+            )
+            hidden = try_mtp_hidden_rms_norm(
+                input_hiddens, self.hidden_gamma, self.norm_eps
             )
         if embedding is None:
             embedding = exact_head_rms_norm(
@@ -199,7 +203,10 @@ class Qwen4ExpMTPInputProjection(nn.Module):
         # The MTP pre-FC norm spans the entire HC stream, before the branch
         # reshape (SGLang Qwen4ExpForCausalLMMTP._fuse_residual_linear_shared).
         # Main-model HC norms remain branch-local.
-        hidden = exact_head_rms_norm(input_hiddens, self.hidden_gamma, self.norm_eps)
+        if hidden is None:
+            hidden = exact_head_rms_norm(
+                input_hiddens, self.hidden_gamma, self.norm_eps
+            )
         hidden = hidden.unflatten(-1, (self.hc_mult, self.hidden_size))
 
         # fc_embedding/fc_hidden are hidden_size-wide matrices.  Apply them to
@@ -214,6 +221,95 @@ class Qwen4ExpMTPInputProjection(nn.Module):
 
 class Qwen4ExpMTPModel(Qwen4ExpModel):
     """One-layer draft model with target-hidden input fusion and QSA."""
+
+    def prepare_mtp_draft_graph_replay(self, inputs, fmha_impl) -> None:
+        """Record one device RoPE page-offset refresh for the entire loop."""
+        groups = get_attention_inputs_value(inputs)
+        for tag, impl in fmha_impl.items():
+            impl.prepare_cuda_graph(groups[tag], refresh_decode_lengths=False)
+
+    def prepare_mtp_draft_graph_step(self, inputs, fmha_impl) -> None:
+        """Record the live logical position consumed by each step's RoPE writer.
+
+        The C++ owner advances/restores the shared plus-one device lengths
+        inside the graph. QSA already reads that storage in its captured
+        forward. Decode RoPE owns a separate stable buffer: refresh it here
+        without calling its host planner. The complete page-offset table is
+        refreshed once for the replay and covers every step, including page
+        crossings. All capture/warmup inputs use the reserved scratch page.
+        """
+        groups = get_attention_inputs_value(inputs)
+        values = tuple(groups.values()) if isinstance(groups, Mapping) else (groups,)
+        anchor = values[0]
+        lengths_plus_one = anchor.sequence_lengths_plus_1_device
+        if (
+            not anchor.is_cuda_graph
+            or anchor.is_prefill
+            or anchor.is_target_verify
+            or not lengths_plus_one.is_cuda
+            or any(
+                value.sequence_lengths_plus_1_device.data_ptr()
+                != lengths_plus_one.data_ptr()
+                for value in values
+            )
+        ):
+            raise RuntimeError("MTP loop Graph requires shared decode device lengths")
+        rope_seq_targets = []
+        for impl in fmha_impl.values():
+            params = impl.rope_params
+            if (
+                not params.sequence_lengths.is_cuda
+                or params.sequence_lengths.shape != lengths_plus_one.shape
+            ):
+                raise RuntimeError("MTP loop Graph RoPE length geometry changed")
+            rope_seq_targets.append(params.sequence_lengths)
+
+        pos_targets = []
+        index_factor = 0
+        if self is not None:
+            self._prepared_step_positions = None
+            cfg = getattr(self, "config", None)
+            input_ids = getattr(inputs, "input_ids", None)
+            if (
+                cfg is not None
+                and isinstance(input_ids, torch.Tensor)
+                and input_ids.numel() == lengths_plus_one.numel()
+            ):
+                index_factor = int(cfg.attn_config.rope_config.index_factor)
+                raw_pos = [getattr(inputs, "combo_position_ids", None)]
+                raw_pos.extend(
+                    getattr(value, "combo_position_ids", None) for value in values
+                )
+                if index_factor > 0 and all(
+                    isinstance(t, torch.Tensor)
+                    and t.dtype == torch.int32
+                    and t.device == lengths_plus_one.device
+                    and t.numel() == lengths_plus_one.numel() * index_factor
+                    for t in raw_pos
+                ):
+                    seen = set()
+                    for t in raw_pos:
+                        if t.data_ptr() not in seen:
+                            pos_targets.append(t)
+                            seen.add(t.data_ptr())
+
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.draft_decode_positions import (
+            try_prepare_mtp_step_positions,
+        )
+
+        if pos_targets and try_prepare_mtp_step_positions(
+            lengths_plus_one, rope_seq_targets, pos_targets, index_factor
+        ):
+            if self is not None:
+                self._prepared_step_positions = (inputs, lengths_plus_one.data_ptr())
+            return
+        if not pos_targets and try_prepare_mtp_step_positions(
+            lengths_plus_one, rope_seq_targets, [], 1
+        ):
+            return
+        lengths = lengths_plus_one - 1
+        for target in rope_seq_targets:
+            target.copy_(lengths)
 
     def cuda_graph_draft_prefill_uses_request_lanes(self) -> bool:
         # QSA reserves speculative token lanes independently of the HC width.
@@ -336,11 +432,34 @@ class Qwen4ExpMTPModel(Qwen4ExpModel):
             hidden_size=model_config.hidden_size,
             norm_eps=model_config.layernorm_eps,
         )
+        from rtp_llm.models_py.modules.qwen4_exp.draft_bf16_projections import (
+            prepare_draft_bf16_projections,
+        )
+
+        prepare_draft_bf16_projections(self)
 
     def forward(self, inputs: PyModelInputs, fmha_impl=None):
-        normalize_mtp_decode_positions(
-            inputs, int(self.config.attn_config.rope_config.index_factor)
-        )
+        prepared = getattr(self, "_prepared_step_positions", None)
+        self._prepared_step_positions = None
+        skip_normalize = False
+        if prepared is not None and prepared[0] is inputs:
+            groups = get_attention_inputs_value(inputs)
+            values = (
+                tuple(groups.values()) if isinstance(groups, Mapping) else (groups,)
+            )
+            if (
+                values
+                and not any(
+                    value.is_prefill or value.is_target_verify for value in values
+                )
+                and values[0].is_cuda_graph
+                and values[0].sequence_lengths_plus_1_device.data_ptr() == prepared[1]
+            ):
+                skip_normalize = True
+        if not skip_normalize:
+            normalize_mtp_decode_positions(
+                inputs, int(self.config.attn_config.rope_config.index_factor)
+            )
         return super().forward(inputs, fmha_impl)
 
     def word_embedding(self, inputs: PyModelInputs) -> torch.Tensor:

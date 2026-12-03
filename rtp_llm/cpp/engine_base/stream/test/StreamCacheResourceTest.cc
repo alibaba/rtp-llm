@@ -3756,28 +3756,41 @@ TEST_F(StreamCacheResourceTest, testP2PHandoffRejectsIncompleteProposalAndMalfor
 
 #if defined(USING_CUDA)
 TEST_F(StreamCacheResourceTest, testP2PHandoffRestoresNonemptyMtpProposal) {
-    prepareResource(/*reuse_cache=*/true, RoleType::DECODE);
-    stream_->generateConfig()->pd_separation = true;
-    PrefillResultStore::SideChannelData data;
-    data.has_first_token = true;
-    data.first_token_id  = 7;
-    data.propose_tokens  = {7, 8};
-    data.propose_probs   = torch::ones({1, 4}, torch::kFloat32);
-    data.propose_hidden  = torch::ones({1, 4}, torch::kFloat16);
-    P2PConnectorStartLoadResponsePB response;
-    ASSERT_TRUE(PrefillResultStore::fillStartLoadResponsePayload(data, response).ok());
-    completeP2PSideChannel(std::move(response));
-    ASSERT_FALSE(stream_->hasError());
-    EXPECT_EQ(stream_->getProposeToken(), (std::vector<int>{7, 8}));
-    EXPECT_TRUE(stream_->contain_propose_token_);
-    ASSERT_NE(stream_->getSPOutputBuffer(), nullptr);
-    const auto output = stream_->getSPOutputBuffer();
-    EXPECT_EQ(output->tokens.numel(), 2);
-    EXPECT_EQ(output->tokens[0][1].item<int32_t>(), 8);
-    EXPECT_TRUE(output->all_probs.is_cuda());
-    EXPECT_TRUE(output->hidden_states.is_cuda());
-    EXPECT_TRUE(torch::equal(output->all_probs.cpu(), data.propose_probs));
-    EXPECT_TRUE(torch::equal(output->hidden_states.cpu(), data.propose_hidden));
+    for (bool point_mass : {false, true}) {
+        SCOPED_TRACE(point_mass);
+        prepareResource(/*reuse_cache=*/true, RoleType::DECODE);
+        stream_->generateConfig()->pd_separation = true;
+        PrefillResultStore::SideChannelData data;
+        data.has_first_token                  = true;
+        data.first_token_id                   = 7;
+        data.propose_tokens                   = {7, 8};
+        data.propose_token_ids_are_point_mass = point_mass;
+        if (!point_mass) {
+            data.propose_probs = torch::ones({1, 4}, torch::kFloat32);
+        }
+        data.propose_hidden = torch::ones({1, 4}, torch::kFloat16);
+        P2PConnectorStartLoadResponsePB response;
+        ASSERT_TRUE(PrefillResultStore::fillStartLoadResponsePayload(data, response).ok());
+        EXPECT_EQ(response.payload().propose_token_ids_are_point_mass(), point_mass);
+        EXPECT_EQ(response.payload().tensors().count("propose_probs"), point_mass ? 0u : 1u);
+        completeP2PSideChannel(std::move(response));
+        ASSERT_FALSE(stream_->hasError());
+        EXPECT_EQ(stream_->getProposeToken(), (std::vector<int>{7, 8}));
+        EXPECT_TRUE(stream_->contain_propose_token_);
+        ASSERT_NE(stream_->getSPOutputBuffer(), nullptr);
+        const auto output = stream_->getSPOutputBuffer();
+        EXPECT_EQ(output->tokens.numel(), 2);
+        EXPECT_EQ(output->tokens[0][1].item<int32_t>(), 8);
+        EXPECT_EQ(output->token_ids_are_point_mass, point_mass);
+        EXPECT_EQ(stream_->draftTokenIdsArePointMass(true), point_mass);
+        ASSERT_EQ(output->all_probs.defined(), !point_mass);
+        EXPECT_TRUE(output->hidden_states.is_cuda());
+        if (!point_mass) {
+            EXPECT_TRUE(output->all_probs.is_cuda());
+            EXPECT_TRUE(torch::equal(output->all_probs.cpu(), data.propose_probs));
+        }
+        EXPECT_TRUE(torch::equal(output->hidden_states.cpu(), data.propose_hidden));
+    }
 }
 
 TEST_F(StreamCacheResourceTest, testP2PRngHandoffContinuesPrefillRandomSequence) {

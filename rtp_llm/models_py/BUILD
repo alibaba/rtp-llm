@@ -195,6 +195,7 @@ py_library(
         ":cutlass_moe_config",
         ":dsv41_jit_sources",
         ":rocm_fp8_ptpc_hipb_solutions",
+        "modules/qwen4_exp/moe/fused_shared_ar.cu",
     ] + select({
         "@//:using_ppu": [":ppu_sources"],
         "//conditions:default": [],

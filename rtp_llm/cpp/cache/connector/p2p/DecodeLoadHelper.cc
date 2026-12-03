@@ -295,6 +295,7 @@ void DecodeLoadHelper::Result::parseSideChannelPayload(P2PSideChannelPayload& si
             }
         }
 
+        side_channel_payload.propose_token_ids_are_point_mass = payload.propose_token_ids_are_point_mass();
         auto it_probs = tensors.find("propose_probs");
         if (it_probs != tensors.end() && it_probs->second.has_tensor()) {
             side_channel_payload.propose_probs.Swap(it_probs->second.mutable_tensor());

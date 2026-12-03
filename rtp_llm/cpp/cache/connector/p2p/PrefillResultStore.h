@@ -35,6 +35,7 @@ public:
         uint32_t                             generation_prefill_cuda_graph_status = 0;
         std::map<int, int> multimodal_lengths;
         std::vector<int>                     propose_tokens;
+        bool                                 propose_token_ids_are_point_mass = false;
         torch::Tensor                        propose_probs;
         torch::Tensor                        propose_hidden;
         std::vector<int32_t>                 position_ids;

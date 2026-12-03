@@ -90,8 +90,13 @@ def _prepare_paged_inputs(
         raise ValueError("qwen4_exp sparse GQA sequence lengths must be non-negative")
     cached = getattr(self, "_qsa_target_visible_lengths", None)
     self._qsa_target_visible_lengths = None
-    use_cached_lengths = graph_paged and self.is_target_verify and cached is not None
-    if use_cached_lengths:
+    target_kv_lens_masked = getattr(self, "_qsa_target_visible_lengths_masked", False)
+    self._qsa_target_visible_lengths_masked = False
+    cached_decode = getattr(self, "_qsa_decode_visible_lengths", None)
+    self._qsa_decode_visible_lengths = None
+    block_table = self.attn_inputs.kv_cache_kernel_block_id_device
+    kv_lens_masked = False
+    if graph_paged and self.is_target_verify and cached is not None:
         owner_inputs, owner_tokens, kv_lens = cached
         if not (
             owner_inputs is self.attn_inputs
@@ -103,7 +108,33 @@ def _prepare_paged_inputs(
             and kv_lens.is_contiguous()
         ):
             raise RuntimeError("qwen4_exp main target metadata owner/geometry changed")
+        kv_lens_masked = bool(target_kv_lens_masked)
+    elif (
+        graph_paged
+        and not self.is_target_verify
+        and query_len == 1
+        and cached_decode is not None
+    ):
+        owner_inputs, owner_tokens, owner_table, kv_lens = cached_decode
+        if (
+            owner_inputs is self.attn_inputs
+            and owner_tokens == tokens
+            and owner_table is block_table
+            and isinstance(kv_lens, torch.Tensor)
+            and kv_lens.device == qkv.device
+            and kv_lens.dtype == torch.int32
+            and tuple(kv_lens.shape) == (batch, query_len)
+            and kv_lens.is_contiguous()
+        ):
+            kv_lens_masked = True
+        else:
+            cached_decode = None
     else:
+        cached_decode = None
+
+    if not (
+        (graph_paged and self.is_target_verify and cached is not None) or kv_lens_masked
+    ):
         device_source = lengths_source
         if graph_paged:
             device_source = (
@@ -119,11 +150,10 @@ def _prepare_paged_inputs(
         )
         kv_lens = sequence_lengths.view(batch, 1) + query_offsets.view(1, query_len)
 
-    block_table = self.attn_inputs.kv_cache_kernel_block_id_device
     page_size, cache_blocks = _validate_main_cache_layout(
         self, kv_cache.kv_cache_base, block_table, batch, qkv.device
     )
-    if self.attn_inputs.is_s_padded and not use_cached_lengths:
+    if self.attn_inputs.is_s_padded and not kv_lens_masked:
         kv_lens = torch.where(block_table.ne(0).any(dim=1, keepdim=True), kv_lens, 0)
 
     if graph_paged:

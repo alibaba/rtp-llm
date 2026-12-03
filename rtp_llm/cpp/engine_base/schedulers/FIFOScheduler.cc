@@ -7,6 +7,8 @@
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 
+#include "autil/EnvUtil.h"
+
 #include <algorithm>
 #include <chrono>
 #include <mutex>
@@ -21,27 +23,25 @@ FIFOScheduler::FIFOScheduler(const RuntimeConfig&                   runtime_conf
                              const std::shared_ptr<KVCacheManager>& cache_manager,
                              const kmonitor::MetricsReporterPtr     metrics_reporter,
                              const int                              max_score_len):
-    FIFOSchedulerBase(runtime_config,
-                      model_config,
-                      pd_sep_config,
-                      parallelism_config,
-                      cache_manager,
-                      metrics_reporter),
+    FIFOSchedulerBase(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager, metrics_reporter),
+    mtp_prompt_batch_wait_ms_(autil::EnvUtil::getEnv("RTP_LLM_MTP_PREFILL_GROUP_WAIT_MS", 0)),
     max_batch_kv_len_(static_cast<size_t>(std::max<int64_t>(runtime_config.fifo_scheduler_config.max_batch_kv_len, 0))),
-    max_batch_tokens_without_cache_(static_cast<size_t>(
-        std::max<int64_t>(runtime_config.fifo_scheduler_config.max_batch_tokens_without_cache, 0))),
+    max_batch_tokens_without_cache_(
+        static_cast<size_t>(std::max<int64_t>(runtime_config.fifo_scheduler_config.max_batch_tokens_without_cache, 0))),
     prefill_cp_size_(parallelism_config.prefill_cp_config.is_enabled() ?
                          static_cast<size_t>(std::max<int64_t>(parallelism_config.tp_size, 1)) :
                          1) {
+    RTP_LLM_CHECK_WITH_INFO(mtp_prompt_batch_wait_ms_ >= 0, "RTP_LLM_MTP_PREFILL_GROUP_WAIT_MS must be nonnegative");
     RTP_LLM_LOG_INFO("max_generate_batch_size is [%zu], max_batch_tokens_size is [%zu], "
                      "max_batch_tokens_without_cache is [%zu], cp_force_single_prefill is [%d], "
-                     "prefill_cp_size is [%zu], max_inited_kv_cache_streams is [%zu]",
+                     "prefill_cp_size is [%zu], max_inited_kv_cache_streams is [%zu], mtp_prompt_batch_wait_ms is [%d]",
                      max_generate_batch_size_,
                      max_batch_tokens_size_,
                      max_batch_tokens_without_cache_,
                      force_single_prefill_,
                      prefill_cp_size_,
-                     max_inited_kv_cache_streams_);
+                     max_inited_kv_cache_streams_,
+                     mtp_prompt_batch_wait_ms_);
 }
 
 FIFOScheduler::~FIFOScheduler() {
@@ -210,8 +210,7 @@ bool FIFOScheduler::evaluateRunningBatch(const std::list<GenerateStreamPtr>& str
                                   new_stream);
 }
 
-bool FIFOScheduler::evaluateRunningMemory(const list<GenerateStreamPtr>& streams,
-                                          const GenerateStreamPtr&       new_stream) {
+bool FIFOScheduler::evaluateRunningMemory(const list<GenerateStreamPtr>& streams, const GenerateStreamPtr& new_stream) {
     // FIFOScheduler's own scheduling loop uses the counter-based evaluateRunningBatch();
     // this list-based FIFOSchedulerBase entry point delegates to the list overload so
     // both paths agree.
@@ -358,13 +357,10 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
     last_admitted_context_token_size_ = 0;
     last_waiting_oldest_age_us_       = 0;
     if (!waiting_streams.empty()) {
-        auto oldest_enqueue_time_us = (*std::min_element(waiting_streams.begin(),
-                                                         waiting_streams.end(),
-                                                         [](const auto& lhs, const auto& rhs) {
-                                                             return lhs->schedulerEnqueueTimeUs()
-                                                                    < rhs->schedulerEnqueueTimeUs();
-                                                         }))
-                                          ->schedulerEnqueueTimeUs();
+        auto oldest_enqueue_time_us =
+            (*std::min_element(waiting_streams.begin(), waiting_streams.end(), [](const auto& lhs, const auto& rhs) {
+                return lhs->schedulerEnqueueTimeUs() < rhs->schedulerEnqueueTimeUs();
+            }))->schedulerEnqueueTimeUs();
         last_waiting_oldest_age_us_ =
             std::max<int64_t>(0, autil::TimeUtility::currentTimeInMicroSeconds() - oldest_enqueue_time_us);
     }
@@ -674,6 +670,38 @@ bool FIFOScheduler::partitionChunkContinuations() {
     return false;
 }
 
+void FIFOScheduler::waitForMtpPromptBatch(std::unique_lock<std::mutex>& lock) {
+    if (mtp_prompt_batch_wait_ms_ == 0 || pd_sep_config_.role_type != RoleType::PREFILL || need_fill_fake_stream_
+        || force_single_prefill_ || prefill_chunk_size_ != 0 || !cache_manager_
+        || cache_manager_->cacheConfig().mtp_sub_configs.size() <= 1 || !running_streams_.empty()
+        || !new_streams_.empty() || !loading_cache_streams_.empty() || !pending_decode_streams_.empty()
+        || !loading_cache_group_queue_.empty() || !waiting_group_queue_.empty() || waiting_streams_.empty()) {
+        return;
+    }
+    const auto head = waiting_streams_.front();
+    const int  size = head->groupSize();
+    if (!head->isGroup() || size < 2 || static_cast<size_t>(size) > max_generate_batch_size_
+        || (max_inited_kv_cache_streams_ && static_cast<size_t>(size) > max_inited_kv_cache_streams_)) {
+        return;
+    }
+
+    // HTTP prompt_batch siblings arrive through individual enqueues. Age the window from the first
+    // enqueue, so revisiting a partially admitted batch cannot restart its wait.
+    const auto age_us =
+        std::max<int64_t>(0, autil::TimeUtility::currentTimeInMicroSeconds() - head->schedulerEnqueueTimeUs());
+    const auto remaining = std::chrono::milliseconds(mtp_prompt_batch_wait_ms_) - std::chrono::microseconds(age_us);
+    const auto deadline  = std::chrono::steady_clock::now() + remaining;
+    while (std::chrono::steady_clock::now() < deadline && !stop_ && waiting_group_queue_.empty()
+           && !waiting_streams_.empty() && waiting_streams_.size() < static_cast<size_t>(size)
+           && std::all_of(waiting_streams_.begin(), waiting_streams_.end(), [&](const auto& stream) {
+                  return stream->groupId() == head->groupId() && stream->groupSize() == size && !stream->hasError()
+                         && !stream->isFinished();
+              })) {
+        // enqueue and stop notify cond_; cancellation is stream-local.
+        cond_.wait_until(lock, std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(1)));
+    }
+}
+
 absl::StatusOr<ScheduleOutput> FIFOScheduler::schedule() {
     unique_lock<mutex> lock(lock_);
     if (need_fill_fake_stream_ || !loading_cache_streams_.empty() || !loading_cache_group_queue_.empty()
@@ -729,6 +757,7 @@ absl::StatusOr<ScheduleOutput> FIFOScheduler::schedule() {
         evaluateAndUpdateStreams(running_streams_);
     }
 
+    waitForMtpPromptBatch(lock);
     const size_t waiting_size_before_admission = waiting_streams_.size();
 
     if (running_streams_.empty()) {

@@ -210,11 +210,7 @@ class GatedResidual(nn.Module):
                 return self._forward_normed(residual, normed, down_input_scale=scale)
         return self(inject_into_residual(hyper_input, sublayer_out, inject_weights))
 
-    def _forward_normed(
-        self, hyper_input: torch.Tensor, normed: torch.Tensor, *, down_input_scale=None
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-
-        inject_weights = None
+    def _project_down_inject(self, normed):
         merged = self.merged_down_inject
         if (
             merged is not None
@@ -227,9 +223,18 @@ class GatedResidual(nn.Module):
                 down_inject_epilogue,
             )
 
-            mix, inject_weights = down_inject_epilogue(
+            return down_inject_epilogue(
                 F.linear(normed, merged), self.mix_down.shape[0], self.hc_mult
             )
+        return None
+
+    def _forward_normed(
+        self, hyper_input: torch.Tensor, normed: torch.Tensor, *, down_input_scale=None
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        inject_weights = None
+        projected = self._project_down_inject(normed)
+        if projected is not None:
+            mix, inject_weights = projected
         else:
             down = (
                 dense_projection(normed, self.mix_down, self.down_projection)

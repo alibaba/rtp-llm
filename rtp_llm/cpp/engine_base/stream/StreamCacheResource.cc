@@ -207,7 +207,7 @@ void applyP2PSideChannel(const P2PSideChannelPayload& payload, GenerateStream* s
     }
     const bool has_probs  = probs.numel() > 0;
     const bool has_hidden = hidden.numel() > 0;
-    if (!payload.propose_tokens.empty() || has_probs || has_hidden) {
+    if (!payload.propose_tokens.empty() || has_probs || has_hidden || payload.propose_token_ids_are_point_mass) {
         if (payload.propose_tokens.size() < 2) {
             stream->setContainProposeToken(false);
             stream->setProposeToken({});
@@ -217,9 +217,6 @@ void applyP2PSideChannel(const P2PSideChannelPayload& payload, GenerateStream* s
                                                "P2P side channel has invalid speculative tokens");
             }
         } else {
-            if (!has_probs) {
-                probs = torch::empty({0}, torch::TensorOptions().dtype(torch::kFloat32));
-            }
             if (!has_hidden) {
                 hidden = torch::empty({0}, torch::TensorOptions().dtype(torch::kFloat16));
             }
@@ -232,9 +229,15 @@ void applyP2PSideChannel(const P2PSideChannelPayload& payload, GenerateStream* s
                    payload.propose_tokens.data(),
                    payload.propose_tokens.size() * sizeof(int));
             // Wire snapshots are CPU-owned; speculative execution consumes device tensors.
-            output->all_probs     = probs.to(torch::kCUDA);
+            output->token_ids_are_point_mass = payload.propose_token_ids_are_point_mass;
+            if (!output->token_ids_are_point_mass) {
+                if (!has_probs) {
+                    probs = torch::empty({0}, torch::TensorOptions().dtype(torch::kFloat32));
+                }
+                output->all_probs = probs.to(torch::kCUDA);
+                output->tensors_holder.emplace_back(std::move(probs));
+            }
             output->hidden_states = hidden.to(torch::kCUDA);
-            output->tensors_holder.emplace_back(std::move(probs));
             output->tensors_holder.emplace_back(std::move(hidden));
             stream->setSPOutputBuffer(output);
         }

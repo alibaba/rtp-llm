@@ -11,6 +11,7 @@
 #include "gmock/gmock-function-mocker.h"
 #include "gtest/gtest.h"
 #include "autil/TimeUtility.h"
+#include "autil/EnvUtil.h"
 
 #define protected public
 #include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
@@ -6587,6 +6588,80 @@ static void verifyGlobalChunkBudgetFourRoundPrefix(RoleType role_type, const std
 
     auto round4 = scheduler.schedule();
     ASSERT_TRUE(expectPrefillBatch(round4, {s4}, {3}));
+}
+
+TEST_F(FIFOSchedulerTest, MtpPrefillCoalesceConfig) {
+    constexpr auto  key = "RTP_LLM_MTP_PREFILL_GROUP_WAIT_MS";
+    autil::EnvGuard restore(key, "0");
+    autil::EnvUtil::unsetEnv(key);
+    ChunkSchedulerTestConfig config;
+    config.prefill_chunk_size                  = 0;
+    const auto                           cache = makeMtpPromptBatchCache();
+    ChunkSchedulerTestEnv<FIFOScheduler> env(config, &cache);
+    ASSERT_TRUE(env.init());
+    EXPECT_EQ(env.scheduler().mtp_prompt_batch_wait_ms_, 0);
+
+    autil::EnvUtil::setEnv(key, "-1");
+    ChunkSchedulerTestEnv<FIFOScheduler> invalid(config, &cache);
+    EXPECT_ANY_THROW(invalid.init());
+}
+
+TEST_F(FIFOSchedulerTest, MtpPrefillCoalesceIdleGroup) {
+    autil::EnvGuard          wait_ms("RTP_LLM_MTP_PREFILL_GROUP_WAIT_MS", "100");
+    ChunkSchedulerTestConfig config;
+    config.prefill_chunk_size                  = 0;
+    const auto                           cache = makeMtpPromptBatchCache();
+    ChunkSchedulerTestEnv<FIFOScheduler> env(config, &cache);
+    ASSERT_TRUE(env.init());
+    auto first  = env.makeStream({1, 2, 3});
+    auto second = env.makeStream({4, 5, 6});
+    for (const auto& stream : {first, second}) {
+        stream->generateInput()->group_id   = 7;
+        stream->generateInput()->group_size = 2;
+    }
+    ASSERT_TRUE(env.scheduler().enqueue(first).ok());
+    auto next = std::async(std::launch::async, [&] { return env.scheduler().schedule(); });
+    EXPECT_EQ(next.wait_for(std::chrono::milliseconds(2)), std::future_status::timeout);
+    ASSERT_TRUE(env.scheduler().enqueue(second).ok());
+    ASSERT_TRUE(expectPrefillBatch(next.get(), {first, second}, {3, 3}));
+}
+
+TEST_F(FIFOSchedulerTest, MtpPrefillCoalesceDeadlineMixedAndCancel) {
+    enum class Wake {
+        Timeout,
+        UnrelatedRequest,
+        Cancel
+    };
+    ChunkSchedulerTestConfig config;
+    config.prefill_chunk_size = 0;
+    const auto cache          = makeMtpPromptBatchCache();
+    for (auto wake : {Wake::Timeout, Wake::UnrelatedRequest, Wake::Cancel}) {
+        autil::EnvGuard wait_ms("RTP_LLM_MTP_PREFILL_GROUP_WAIT_MS", wake == Wake::Timeout ? "30" : "1000");
+        ChunkSchedulerTestEnv<FIFOScheduler> env(config, &cache);
+        ASSERT_TRUE(env.init());
+        auto first                         = env.makeStream({1, 2, 3});
+        auto other                         = env.makeStream({4, 5, 6});
+        first->generateInput()->group_size = 4;
+        first->generateInput()->group_id   = 9;
+        ASSERT_TRUE(env.scheduler().enqueue(first).ok());
+        auto next = std::async(std::launch::async, [&] { return env.scheduler().schedule(); });
+        EXPECT_EQ(next.wait_for(std::chrono::milliseconds(2)), std::future_status::timeout);
+        if (wake == Wake::UnrelatedRequest) {
+            ASSERT_TRUE(env.scheduler().enqueue(other).ok());
+        } else if (wake == Wake::Cancel) {
+            first->reportError(ErrorCode::CANCELLED, "cancelled while collecting prompt batch");
+        }
+        ASSERT_EQ(next.wait_for(std::chrono::milliseconds(300)), std::future_status::ready);
+        if (wake == Wake::UnrelatedRequest) {
+            EXPECT_TRUE(expectPrefillBatch(next.get(), {first, other}, {3, 3}));
+        } else if (wake == Wake::Cancel) {
+            auto batch = next.get();
+            ASSERT_TRUE(batch.ok());
+            EXPECT_TRUE(batch->streams.empty());
+        } else {
+            EXPECT_TRUE(expectPrefillBatch(next.get(), {first}, {3}));
+        }
+    }
 }
 
 TEST_F(FIFOSchedulerTest, testGlobalChunkBudgetSplitsPrefillOnly) {

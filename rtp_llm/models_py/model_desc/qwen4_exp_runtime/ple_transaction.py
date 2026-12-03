@@ -536,6 +536,9 @@ class PLETransactionCoordinator:
                         ctx_blocks,
                         int(transaction.query_len),
                         graph_capture=transaction.graph_key is not None,
+                        resolved_slot=(
+                            resolution.boundary_slot if resolution is not None else None
+                        ),
                     ),
                 )
             )
@@ -560,6 +563,7 @@ class PLETransactionCoordinator:
         query_len: int,
         *,
         graph_capture: bool = False,
+        resolved_slot=None,
     ) -> list[_PLEBoundaryWrite]:
         """Stage the page checkpoints an accepted window completes on the way.
 
@@ -579,9 +583,8 @@ class PLETransactionCoordinator:
         blocks stay tolerated in both modes: parking routes such writes to
         the final destination.
         """
-        from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_commit_prepare import (
-            prepare_commit_values,
-        )
+        if resolved_slot is not None:
+            return [self._prepare_boundary_write(stage, *resolved_slot)]
 
         page_size = int(stage.page_size)
         slots = (query_len + page_size - 1) // page_size
@@ -631,30 +634,32 @@ class PLETransactionCoordinator:
             slot_ctx_blocks = torch.where(
                 slot_ctx_blocks > 0, slot_ctx_blocks, ctx_blocks
             )
-            selected = prepare_commit_values(
-                stage, base, slot_state_blocks, slot_ctx_blocks
-            )
-            if selected is None:
-                selected = self._prepare_ple_values_reference(
-                    stage, base, slot_state_blocks, slot_ctx_blocks
-                )
-            (
-                slot_state_values,
-                slot_ctx_values,
-                slot_state_undo,
-                slot_ctx_undo,
-            ) = selected
             prepared.append(
-                _PLEBoundaryWrite(
-                    state_blocks=slot_state_blocks,
-                    state_values=slot_state_values,
-                    original_state=slot_state_undo,
-                    ctx_blocks=slot_ctx_blocks,
-                    ctx_values=slot_ctx_values,
-                    original_context=slot_ctx_undo,
+                self._prepare_boundary_write(
+                    stage, base, slot_state_blocks, slot_ctx_blocks
                 )
             )
         return prepared
+
+    def _prepare_boundary_write(self, stage, base, state_blocks, ctx_blocks):
+        from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_commit_prepare import (
+            prepare_commit_values,
+        )
+
+        values = prepare_commit_values(stage, base, state_blocks, ctx_blocks)
+        if values is None:
+            values = self._prepare_ple_values_reference(
+                stage, base, state_blocks, ctx_blocks
+            )
+        state_values, ctx_values, state_undo, ctx_undo = values
+        return _PLEBoundaryWrite(
+            state_blocks=state_blocks,
+            state_values=state_values,
+            original_state=state_undo,
+            ctx_blocks=ctx_blocks,
+            ctx_values=ctx_values,
+            original_context=ctx_undo,
+        )
 
     @staticmethod
     def _prepare_ple_values_reference(stage, accepted, state_blocks, ctx_blocks):

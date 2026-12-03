@@ -214,6 +214,13 @@ TEST_F(PrefillResultStoreTest, FillsTokenReuseMtpAndFirstTokenTensors) {
     EXPECT_EQ(payload.tensors().at("propose_hidden").tensor().fp16_data().size(), 16u);
     EXPECT_EQ(payload.tensors().at("position_ids").tensor().int32_data().size(), 2 * sizeof(int32_t));
     EXPECT_EQ(payload.tensors().at("first_token_logits").tensor().shape_size(), 2);
+
+    result.propose_token_ids_are_point_mass = true;
+    ASSERT_TRUE(PrefillResultStore::fillStartLoadResponsePayload(result, response).ok());
+    EXPECT_TRUE(response.payload().propose_token_ids_are_point_mass());
+    EXPECT_EQ(response.payload().tensors().count("propose_probs"), 0u);
+    EXPECT_EQ(response.payload().tensors().at("propose_hidden").tensor().fp16_data().size(), 16u);
+    EXPECT_EQ(response.payload().tensors().at("propose_tokens").tensor().int32_data().size(), 2 * sizeof(int32_t));
 }
 
 TEST_F(PrefillResultStoreTest, RngOffsetPreservesPresenceAndFullWidth) {

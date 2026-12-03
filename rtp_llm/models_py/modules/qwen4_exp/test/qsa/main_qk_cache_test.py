@@ -141,6 +141,38 @@ class MainQkCacheTest(MainQkCacheFixture, unittest.TestCase):
             c = self.case(12, 1, query, [127])
             self.assertIsNone(self.prepared(c, c[-1]))
 
+    def test_graph_replay_respects_sliced_block_table_width_and_row_stride(self):
+        case = list(self.case(12, 16, 4, [127] * 16))
+        dense, lengths, reference = case[-3:]
+        padded = dense.new_full((16, 5), 1)
+        table = padded[:, 1:3]
+        table.copy_(dense)
+        actual = SimpleNamespace(
+            kv_cache_base=reference.kv_cache_base.clone(),
+            kv_scale_base=reference.kv_scale_base.clone(),
+        )
+        dense_writer = self.prepared(case, reference)
+        case[-3] = table
+        sliced_writer = self.prepared(case, actual)
+        sliced_writer.run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = sliced_writer.run()
+        for prefix in (127, 256):
+            lengths.copy_(torch.arange(prefix + 1, prefix + 5, device="cuda"))
+            graph.replay()
+            expected = dense_writer.run()
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+            torch.testing.assert_close(
+                actual.kv_cache_base.view(torch.uint8),
+                reference.kv_cache_base.view(torch.uint8),
+                rtol=0,
+                atol=0,
+            )
+            torch.testing.assert_close(
+                actual.kv_scale_base, reference.kv_scale_base, rtol=0, atol=0
+            )
+
     def test_unsupported_layout_returns_before_any_write(self):
         c = self.case(12, 1, 4, [127])
         initial = c[-1]

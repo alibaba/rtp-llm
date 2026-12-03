@@ -575,13 +575,37 @@ def _target_verify_geometry(
         device=device,
     )
 
-    visible_lengths, compressed_lengths, query_positions, block_starts = (
-        cached_query_geometry(self, prefixes_device, query_len, ratio)
-    )
-    if self.main_inputs.is_s_padded:
-        active, visible_lengths, compressed_lengths = cached_indexer_padding(
-            self, visible_lengths, compressed_lengths, state_table, kv_table
+    fused = None
+    if graph_target and self.main_inputs.is_s_padded:
+        from rtp_llm.models_py.kernels.cuda.qsa.target_metadata_triton import (
+            try_target_metadata_masked,
         )
+
+        fused = cached_step_value(
+            self,
+            (
+                "verify_masked_geometry",
+                tensor_signature(prefixes_device),
+                query_len,
+                ratio,
+                tensor_signature(kv_table),
+                tensor_signature(state_table),
+            ),
+            lambda: try_target_metadata_masked(
+                prefixes_device, kv_table, state_table, query_len, ratio
+            ),
+        )
+    active = None
+    if fused is not None:
+        visible_lengths, compressed_lengths, query_positions, block_starts = fused
+    else:
+        visible_lengths, compressed_lengths, query_positions, block_starts = (
+            cached_query_geometry(self, prefixes_device, query_len, ratio)
+        )
+        if self.main_inputs.is_s_padded:
+            active, visible_lengths, compressed_lengths = cached_indexer_padding(
+                self, visible_lengths, compressed_lengths, state_table, kv_table
+            )
     max_ctx_len = (max(prefix_values) + query_len) // ratio
     if graph_target:
         required_host = (max_ctx_len + kv_entries_per_block - 1) // kv_entries_per_block
