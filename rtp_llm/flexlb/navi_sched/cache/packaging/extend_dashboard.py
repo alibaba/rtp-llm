@@ -59,6 +59,37 @@ def extend_dashboard(original):
     return configure_cache_filters(dashboard)
 
 
+def describe_storage_accounting(panel, role):
+    """Clarify existing byte counters without changing targets or selectors."""
+    metrics = {target.get("metric", "").removeprefix("navi_sched.cache.")
+               for target in panel.get("targets", [])}
+    description = None
+    if role == "cache_server" and metrics & {
+            "budget_bytes", "remaining_bytes", "used_bytes", "utilization_pct"}:
+        description = (
+            "服务端容量口径：budget 是配置的 LRU 缓存预算；used 是 autil Cache GetUsage 的 charge，"
+            "remaining=max(预算-charge,0)，利用率按同一口径计算。charge 包含已提交 payload、"
+            "目录/删除标记等元数据及估计开销、尚未提交的 quota reservation；不是 RSS、"
+            "容器空闲内存或纯 Tensor 大小，也不提供独立 quota 字节分项。"
+            "客户端本地未删除 Key 字节与共享服务端 charge 不能直接对账：还存在多副本、"
+            "其他客户端、元数据和 quota。内存须按同 Host、同时间 bucket 比较。")
+    elif role == "cache_server" and "reclaimed_bytes_per_second" in metrics:
+        description = (
+            "服务端回收字节口径：deleter 按实际释放 Entry.bytes.size() 上报，包含相应记录的"
+            "序列化数据字节，不包含该记录全部 LRU charge 或分配器开销；quota reservation 的"
+            "bytes 为空，回收字节为 0，即使释放了非零 charge。回收吞吐不是完整释放容量，"
+            "不能用它与 used 的变化闭合库存，也不能据此计算 RSS 下降。")
+    elif role == "cache_client" and "client_written_bytes" in metrics:
+        description = (
+            "客户端本地待删字节口径：仅该 SDK 实例观察并确认的、尚未由本实例删除的 Key 前缀，"
+            "不含副本。远端淘汰或其他实例删除不会反向更新此计数；共享服务端 charge 还包含"
+            "其他客户端、多副本、元数据估计开销及 quota reservation，不能与本图直接相减或闭合库存。")
+    if description:
+        before = panel.get("description", "")
+        if description not in before:
+            panel["description"] = before + ("\n" if before else "") + description
+
+
 def configure_cache_observability(original):
     """Add physical chunk and complete client API views to existing cache rows."""
     dashboard = copy.deepcopy(original)
@@ -238,6 +269,8 @@ def configure_cache_observability(original):
                       "downsampleAggregator": "max", "downsampleFillPolicy": "none",
                       "granularity": "1m", "aggregateMethod": "highest average", "aggregateNumber": 2000,
                       "cache_fixed_tags": {}}])
+        for panel in panels:
+            describe_storage_accounting(panel, role)
         for index, panel in enumerate(panels):
             panel["gridPos"] = dict(x=index % 2 * 12, y=row["gridPos"]["y"] + 1 + index // 2 * 8, w=12, h=8)
         y += 1 + (len(panels) + 1) // 2 * 8

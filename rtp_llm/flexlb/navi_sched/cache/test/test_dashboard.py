@@ -2,6 +2,7 @@ import copy
 import importlib.util
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('cache_dashboard', Path(__file__).parents[1]/'packaging/extend_dashboard.py')
 module = importlib.util.module_from_spec(spec)
@@ -166,6 +167,38 @@ class DashboardTest(unittest.TestCase):
                 self.assertEqual('^${host:regex}$', host['filter'])
                 self.assertFalse(any(f['tagk'] in ('key_hash', 'lineage') for f in target['filters']))
         self.assertEqual('2', panels['有效读取吞吐']['targets'][0]['tags']['operation'])
+
+    def test_storage_accounting_descriptions_do_not_change_queries_or_host_selectors(self):
+        with patch.object(module, 'describe_storage_accounting'):
+            before = module.extend_dashboard(dashboard())
+        after = module.extend_dashboard(dashboard())
+        original = copy.deepcopy(after)
+        server = next(row for row in after['panels'] if row['title'] == '缓存服务端')
+        panels = {panel['title']: panel for panel in server['panels']}
+        for name in ('缓存容量', '已用缓存', '缓存利用率'):
+            self.assertIn('charge', panels[name]['description'])
+            self.assertIn('quota reservation', panels[name]['description'])
+            self.assertIn('不是 RSS', panels[name]['description'])
+        for name in ('回收字节吞吐', '淘汰字节吞吐'):
+            self.assertIn('Entry.bytes.size()', panels[name]['description'])
+            self.assertIn('回收字节为 0', panels[name]['description'])
+            self.assertIn('不能用它与 used 的变化闭合库存', panels[name]['description'])
+        client = next(row for row in after['panels'] if row['title'] == '缓存客户端')
+        pending = next(panel for panel in client['panels'] if panel['title'] == '本客户端未删除 Key 总大小')
+        self.assertIn('其他客户端、多副本', pending['description'])
+        self.assertIn('不能与本图直接相减', pending['description'])
+        for row in after['panels']:
+            for panel in row.get('panels', []):
+                module.describe_storage_accounting(panel, 'cache_server' if row['title'] == '缓存服务端' else 'cache_client')
+        self.assertEqual(original, after)  # Description application is idempotent.
+        def remove_descriptions(value):
+            if isinstance(value, dict):
+                return {key: remove_descriptions(item) for key, item in value.items() if key != 'description'}
+            if isinstance(value, list):
+                return [remove_descriptions(item) for item in value]
+            return value
+        # This compares complete targets, variables, units, grouping and layout.
+        self.assertEqual(remove_descriptions(before), remove_descriptions(after))
 
     def test_delete_requests_include_absent_keys_and_failures(self):
         result = module.extend_dashboard(dashboard())

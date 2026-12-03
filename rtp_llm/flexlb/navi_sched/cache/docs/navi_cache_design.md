@@ -16,7 +16,7 @@ KMonitor 使用已有原生机制；没有额外采集线程池或网络客户�
 
 缓存指标前缀为 `navi_sched.cache.`，图例只引用实际参与分组的标签，不包含 key。
 
-- 服务端／缓存容量：`budget_bytes`、`remaining_bytes`；已用缓存与利用率为 `used_bytes`、`utilization_pct`，包含 chunk、目录、删除标记及 quota 记账，不等于进程 RSS。
+- 服务端／缓存容量：`budget_bytes`、`remaining_bytes`；已用缓存与利用率为 `used_bytes`、`utilization_pct`，包含 chunk、目录、删除标记及 quota 记账，不等于进程 RSS。 容量与回收字节的精确边界、客户端待删字节的对账限制及内存时间桶比较见 [缓存存储记账](storage_accounting.md)；回收字节只计 Entry.bytes.size()，不是全部 charge，quota 回收字节为零。
 - 服务端／Chunk 写入 QPS、吞吐、执行延迟：分别筛选 `operation_qps`、`payload_bytes_per_second`、`operation_latency_ms` 的 `operation=0`；成功大小使用 `chunk_write_bytes`。物理写入包含副本和重试，与客户端有效追加字节数分别展示。
 - 客户端／写入、拉取端到端延迟：`client_operation_latency_ms`，`operation=0/2`。完整 get 包括全节点目录查询、一次副本读取、必要重试、重组及校验；完整 append 包括初始恢复、quota 申请、写副本及 ACK。底层 `operation_latency_ms` 仍表示一次 RPC 批次等待时间，不能当作完整 API 延迟。
 - 客户端／写入调用 QPS、新增写入 Key QPS、单次追加大小：`client_operation_qps`、`client_new_key_qps`、`client_operation_bytes`。首次成功写入一轮 generation 计一次新 key，失败调用不增加成功字节数，同一 pending append 重试成功只更新一次本地大小。
