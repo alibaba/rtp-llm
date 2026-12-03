@@ -269,6 +269,7 @@ class Qwen4ExpMTP(Qwen4Exp):
         config.attn_config.rope_config.style = RopeStyle.Base
         config.attn_config.rope_config.base = int(mtp_config["rope_theta"])
         config._qwen4_ple_layer_ids = []
+        config.attn_config.enable_engram_token_windows = False
         # QSA is the released draft attention contract. Config construction may
         # keep it disabled for checkpoint-inspection tools, but shared load
         # validation refuses a silent dense fallback.

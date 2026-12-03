@@ -83,6 +83,7 @@ class ArpcConfig:
         ...
 class AttentionConfigs:
     v41_kv_source_layer_ids: list[int]
+    enable_engram_token_windows: bool
     dtype: torch.dtype
     fuse_qkv_add_bias: bool
     head_num: int

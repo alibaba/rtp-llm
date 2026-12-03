@@ -106,3 +106,90 @@ def try_hashed_ngram_ids(
         num_warps=4,
     )
     return out
+
+
+@triton.jit(do_not_specialize=["NUM_ROWS", "WINDOW_STRIDE"])
+def _hash_engram_windows(
+    WINDOWS,
+    VOCAB,
+    OFFSETS,
+    MULTIPLIERS,
+    OUT,
+    NUM_ROWS,
+    WINDOW_STRIDE,
+    EOS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    head = tl.arange(0, 16)
+    valid = row < NUM_ROWS
+    base = WINDOWS + row * WINDOW_STRIDE
+    raw0 = tl.load(base + 0, valid, other=-1).to(tl.int64)
+    raw1 = tl.load(base + 1, valid, other=-1).to(tl.int64)
+    raw2 = tl.load(base + 2, valid, other=-1).to(tl.int64)
+    current = tl.where(raw0 < 0, EOS, raw0)
+    previous = tl.where(raw1 < 0, EOS, raw1)
+    oldest = tl.where(raw2 < 0, EOS, raw2)
+    values = _hash_two_three(
+        current[:, None],
+        previous[:, None],
+        oldest[:, None],
+        head[None, :],
+        tl.load(VOCAB + head)[None, :],
+        tl.load(OFFSETS + head)[None, :],
+        MULTIPLIERS,
+        EOS,
+    )
+    tl.store(
+        OUT + row[:, None] * 16 + head[None, :],
+        values,
+        valid[:, None],
+    )
+
+
+def try_hashed_engram_windows(
+    windows,
+    vocab_sizes,
+    offsets,
+    multipliers,
+    *,
+    ngram_size,
+    heads_per_ngram,
+    eos_token_id,
+):
+    """Hash packed [N, >=3] engram_token_windows ([t, t-1, t-2, ...], -1 -> EOS)."""
+    if not (
+        windows.is_cuda
+        and torch.version.hip is None
+        and windows.dtype in (torch.int32, torch.int64)
+        and windows.ndim == 2
+        and windows.shape[0] > 0
+        and windows.shape[1] >= 3
+        and windows.stride(0) > 0
+        and windows.stride(1) == 1
+        and ngram_size == 3
+        and heads_per_ngram == 8
+        and vocab_sizes.shape == offsets.shape == (16,)
+        and multipliers.shape == (3,)
+        and all(
+            t.device == windows.device and t.dtype == torch.int64 and t.is_contiguous()
+            for t in (vocab_sizes, offsets, multipliers)
+        )
+        and torch.cuda.get_device_capability(windows.device) in ((9, 0), (12, 0))
+    ):
+        return None
+    num_rows = int(windows.shape[0])
+    out = torch.empty((num_rows, 16), device=windows.device, dtype=torch.int64)
+    _hash_engram_windows[(triton.cdiv(num_rows, 64),)](
+        windows,
+        vocab_sizes,
+        offsets,
+        multipliers,
+        out,
+        NUM_ROWS=num_rows,
+        WINDOW_STRIDE=windows.stride(0),
+        EOS=eos_token_id,
+        BLOCK=64,
+        num_warps=4,
+    )
+    return out

@@ -133,6 +133,7 @@ protected:
     bool                reduceSpeculativeTargetVerdictStatus(bool local_ok);
     static bool         asyncPrepareAllowed(bool requested, bool target_commit_hooks);
     static absl::Status validateSpeculativeTargetExecutionPolicy(bool target_commit_hooks, bool eplb_enabled);
+    bool                deviceSpeculativeHandoffEnabled() const;
     bool                speculativeTargetTransactionsEnabled() const;
     absl::Status        rendezvousSpeculativeTargetPhaseStatus(const absl::Status& local_status, const char* phase);
     absl::Status        rendezvousSpeculativeTargetSamplingStatus(const absl::Status& local_status);
@@ -260,6 +261,12 @@ protected:
                                     const LinearReplayInputs&                             replay,
                                     const std::vector<GenerateStream::LinearReplayRound>& rounds,
                                     const torch::Tensor&                                  accept_lengths);
+    void refreshLinearReplayActiveBlocks(LinearReplayInputs&  replay,
+                                         const torch::Tensor& kv_cache_kernel_block_id) const;
+    bool prepareContinuedLinearReplayRounds(const StreamGroups&                               stream_groups,
+                                            const std::shared_ptr<const MtpDecodeBatchState>& batch,
+                                            const GptModelInputs&                             model_input,
+                                            std::vector<GenerateStream::LinearReplayRound>&   rounds) const;
 
     // Opt-in gate for the post-rejection draft-prefill prepare fork. The
     // forked input is final (post-commit), so the hooks-mode restriction of
@@ -276,14 +283,15 @@ protected:
     // Build an unpublished continuation while the target commit runs. Its GPU
     // operations depend on rejection/extend outputs, not the host verdict.
     std::vector<GenerateStream::MtpAsyncDeviceState>
-    prepareDecodeDeviceStates(const StreamGroups&                          stream_groups,
-                              const speculative::SpeculativeSamplerOutput& spec_decode_output,
-                              const torch::Tensor&                         verify_position_ids,
-                              const torch::Tensor&                         kv_cache_block_id,
-                              const torch::Tensor&                         kv_cache_kernel_block_id,
-                              const MergedOutput&                          draft_prefill_output,
-                              const GptModelInputs*                        draft_input_template,
-                              bool                                         peer_cache_table_refresh_needed = false);
+    prepareDecodeDeviceStates(const StreamGroups&                                   stream_groups,
+                              const speculative::SpeculativeSamplerOutput&          spec_decode_output,
+                              const torch::Tensor&                                  verify_position_ids,
+                              const torch::Tensor&                                  kv_cache_block_id,
+                              const torch::Tensor&                                  kv_cache_kernel_block_id,
+                              const MergedOutput&                                   draft_prefill_output,
+                              const GptModelInputs*                                 draft_input_template,
+                              bool                                                  peer_cache_table_refresh_needed = false,
+                              const std::vector<GenerateStream::LinearReplayRound>* replay_rounds                   = nullptr);
 
     // Proactively grow KV blocks for the next speculative round while the
     // current round is executing on GPU and prior-round host bookkeeping has
@@ -441,6 +449,7 @@ private:
     // Declare target_verdict_runner_ BEFORE target_commit_runner_ so C++
     // reverse-order destruction joins target_commit_runner_ first (preventing
     // new launches onto a destroyed verdict worker) and then target_verdict_runner_.
+    bool                       device_speculative_handoff_enabled_ = false;
     std::optional<AsyncRunner> target_verdict_runner_;
     std::optional<AsyncRunner> target_commit_runner_;
     // GPU continuation can be queued before the host verdict. The next target

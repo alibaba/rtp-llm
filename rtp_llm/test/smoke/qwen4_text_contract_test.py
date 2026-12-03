@@ -57,7 +57,6 @@ class Qwen4TextContractTest(contract.Qwen4ServingContractTest):
                 full=4,
                 linear=1,
                 ple_conv_state=4,
-                ple_ngram_ctx=4,
                 indexer_kv=4,
                 indexer_state=4,
             )

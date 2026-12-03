@@ -1,5 +1,6 @@
 #include "rtp_llm/cpp/observability/ExecutionRecorder.h"
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
+#include "rtp_llm/cpp/normal_engine/EngramTokenHistory.h"
 #include "rtp_llm/cpp/metrics/ServiceStatus.h"
 #include "rtp_llm/cpp/normal_engine/HiddenStateCapturePolicy.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
@@ -84,7 +85,8 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
     profile_step_start_(std::move(profile_step_start)),
     profile_step_finish_(std::move(profile_step_finish)),
     dispatch_runner_(cuda_graph::graphGetStreamFromPool(true)) {
-    has_engram_        = !params.model_config_.attn_config.v41_kv_source_layer_ids.empty();
+    has_engram_ = params.model_config_.attn_config.enable_engram_token_windows
+                  || !params.model_config_.attn_config.v41_kv_source_layer_ids.empty();
     enable_detail_log_ = params.profiling_debug_logging_config.enable_detail_log;
     // Defensively clamp values arriving outside the arg parser (direct C++
     // construction or older pickles use the config default).
@@ -875,10 +877,14 @@ void NormalExecutor::publishNormalDeviceState(const StreamGroups& stream_groups,
             if (!previous.defined()) {
                 // The first publication (including PD admission) owns stable
                 // host history. Later rounds use the immutable GPU tail.
-                auto                 history = stream->completeTokenIdsVec(0);
                 std::vector<int32_t> tail(3, -1);
-                for (int lag = 0; lag < 3 && lag < static_cast<int>(history.size()); ++lag) {
-                    tail[lag] = history[history.size() - 1 - lag];
+                const auto           history_size = static_cast<int>(stream->completeTokenIdsVec(0).size());
+                if (history_size > 0) {
+                    int32_t row[4] = {-1, -1, -1, -1};
+                    fillSemanticEngramTokenWindows(stream, 0, history_size - 1, 1, row);
+                    tail[0] = row[0];
+                    tail[1] = row[1];
+                    tail[2] = row[2];
                 }
                 previous = torch::tensor(tail, cuda_i32).reshape({1, 3});
             }

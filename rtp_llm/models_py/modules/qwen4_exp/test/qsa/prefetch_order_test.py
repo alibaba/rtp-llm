@@ -50,8 +50,8 @@ class PrefetchOrderTest(unittest.TestCase):
         def packed_embedding(_):
             return embedding(_) if packed else None
 
-        def prefetch(_, actual_attention, ple_ids):
-            self.assertIs(ple_ids, inputs.input_ids)
+        def prefetch(_, actual_attention, engram_windows):
+            self.assertIs(engram_windows, inputs.engram_token_windows)
             # PyModelInputs converts native value structs and copies the
             # outer mapping; object identity is not its public contract.
             if isinstance(attention, Mapping):
@@ -79,6 +79,7 @@ class PrefetchOrderTest(unittest.TestCase):
         model._build_attn_meta = stop
         inputs = PyModelInputs()
         inputs.input_ids = torch.zeros(1, dtype=torch.long)
+        inputs.engram_token_windows = torch.full((1, 4), -1, dtype=torch.int32)
         inputs.attention_inputs = attention
         # Keep the native input adapter and tag selection real. Only the
         # downstream CUDA work is replaced, to observe forward call ordering.
@@ -112,7 +113,7 @@ class PrefetchOrderTest(unittest.TestCase):
                     delayed=prefill and not graph and not derived,
                 )
 
-    def test_tagged_inputs_follow_the_ple_context_mode(self):
+    def test_tagged_inputs_follow_the_ple_state_mode(self):
         for prefill, graph in ((True, False), (False, False), (True, True)):
             for packed in (False, True):
                 for readonly_mapping in (False, True):
@@ -126,7 +127,7 @@ class PrefetchOrderTest(unittest.TestCase):
                             "full": self.attention(
                                 prefill=not prefill, graph=not graph
                             ),
-                            qwen4_exp.PLE_NGRAM_CTX_TAG: self.attention(
+                            qwen4_exp.PLE_STATE_TAG: self.attention(
                                 prefill=prefill, graph=graph
                             ),
                         }

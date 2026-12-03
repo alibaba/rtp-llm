@@ -115,11 +115,11 @@ class Qwen4PDCacheStoreTest(unittest.TestCase):
         order = []
         caches = [
             SimpleNamespace(tag=tag, payload=torch.zeros(3))
-            for tag in ("ple_conv_state", "ple_ngram_ctx")
+            for tag in ("ple_conv_state",)
         ]
         main_cache = SimpleNamespace(tag="full")
         inputs_by_tag = {
-            tag: self.inputs(tag) for tag in ("full", "ple_conv_state", "ple_ngram_ctx")
+            tag: self.inputs(tag) for tag in ("full", "ple_conv_state")
         }
 
         class Embed(nn.Module):
@@ -163,13 +163,14 @@ class Qwen4PDCacheStoreTest(unittest.TestCase):
         model.hyper_connection_mixer = Mixer()
         model._initial_hyper_states = lambda hidden: hidden
         model._build_attn_meta = lambda *args: None
-        model._ple_input_ids = lambda inputs: inputs.input_ids
         model._start_eager_ple_prefetch = lambda *args: {}
-        model._apply_ple = lambda layer, hidden, *args, metadata_cache: hidden
+        model._apply_ple = lambda layer, hidden, *args, **kwargs: hidden
         model._attention_tag = lambda layer: "full"
         model._layer_fmha_impl = lambda *args: None
         inputs = SimpleNamespace(
-            input_ids=torch.zeros(1, dtype=torch.long), attention_inputs=inputs_by_tag
+            input_ids=torch.zeros(1, dtype=torch.long),
+            engram_token_windows=torch.full((1, 4), -1, dtype=torch.int32),
+            attention_inputs=inputs_by_tag,
         )
         with (
             patch(
@@ -179,7 +180,7 @@ class Qwen4PDCacheStoreTest(unittest.TestCase):
             patch.object(qwen4_exp, "_is_cuda_graph_forward", return_value=False),
         ):
             model.forward(inputs, fmha_impl=object())
-        self.assertEqual(order, ["layer_completed", "published", "published"])
+        self.assertEqual(order, ["layer_completed", "published"])
 
 
 if __name__ == "__main__":

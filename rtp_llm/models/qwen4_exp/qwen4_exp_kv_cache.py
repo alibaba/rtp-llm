@@ -3,21 +3,20 @@
 Most layers need only the homogeneous per-layer region that
 ``build_hybrid_kv_cache_spec_descs`` produces (LINEAR for gated-delta-net
 layers, MHA for full-attention layers). The PLE layer additionally needs a
-per-sequence fixed state so decode can reproduce its dilated depthwise short
-conv, whose receptive field reaches ``(ple_conv_kernel_size - 1) * ngram_size``
-positions into the past. That history depends on past hidden states, which are
-not otherwise retained, so it must be cached.
+per-sequence fixed state ring so decode, prefix-reuse prefill, chunked prefill,
+and speculative target verify can reproduce its dilated depthwise short conv,
+whose receptive field reaches ``(ple_conv_kernel_size - 1) * ngram_size``
+positions into the past.
 
 The state rides on the generic ``OPAQUE_STATE`` region (``FixedStateCacheSpec``
-in C++), exactly as DeepSeek-V4's indexer/CSA states do in ``dsv4_kv_cache.py``;
-no new C++ spec type is needed. Emitting a multi-region per-layer desc list also
-follows the DSv4 precedent. Each region gets its own pool through the spec
-descriptors.
+in C++), using a fixed 16-slot Token-Owning-Page ring per physical page
+(``logical_page(t) = t // page_size``, ``slot(t) = t & 15``). Because
+``state_len + (gamma + 1) <= 16``, speculative verification reads ``[P-9..P-1]``
+and writes ``[P..P+gamma]`` to strictly disjoint ring slots with no staging,
+commit, or rollback transaction.
 
-The n-gram hash additionally needs the previous ``ngram_size - 1`` token ids,
-which cannot be recovered at decode: ``PyModelInputs.input_ids`` then carries
-only the newly generated token, and no attention input carries token history.
-They therefore get a second, tiny int64 region of their own.
+N-gram token history is carried directly by ``PyModelInputs.engram_token_windows``
+(``[N, 4]`` int32), eliminating the separate ``ple_ngram_ctx`` KV cache pool.
 """
 
 from typing import List
@@ -38,7 +37,7 @@ from rtp_llm.ops import (
 )
 
 PLE_STATE_TAG = "ple_conv_state"
-PLE_NGRAM_CTX_TAG = "ple_ngram_ctx"
+PLE_CONV_RING_SIZE = 16
 INDEXER_KV_TAG = "indexer_kv"
 INDEXER_STATE_TAG = "indexer_state"
 INDEXER_ROPE_POS_TAG = "indexer_rope_positions"
@@ -75,16 +74,22 @@ def ple_state_desc(
     ngram_size: int,
     dtype: DataType = DataType.TYPE_BF16,
 ) -> KVCacheSpecDesc:
-    """Fixed per-sequence conv-activation buffer for the PLE short conv.
+    """Fixed 16-slot Token-Owning-Page ring buffer for the PLE short conv.
 
-    One entry per history position; each entry is one ``hc_hidden_size``-wide
-    row of the (already normalized) conv input.
+    Every token at absolute sequence position ``t`` owns slot ``t & 15`` in
+    logical page ``t // page_size``; each slot stores one ``hc_hidden_size``-wide
+    row of the normalized conv input.
     """
     state_len = ple_short_conv_state_len(ple_conv_kernel_size, ngram_size)
     if state_len <= 0:
         raise ValueError(
             f"ple short conv state length must be positive, got {state_len} "
             f"(kernel={ple_conv_kernel_size}, ngram_size={ngram_size})"
+        )
+    if state_len >= PLE_CONV_RING_SIZE:
+        raise ValueError(
+            f"ple short conv state length {state_len} must be strictly less than "
+            f"PLE_CONV_RING_SIZE={PLE_CONV_RING_SIZE}"
         )
     desc = KVCacheSpecDesc()
     desc.tag = PLE_STATE_TAG
@@ -94,30 +99,7 @@ def ple_state_desc(
     desc.entry_dtype = dtype
     desc.entry_elems = hc_hidden_size
     desc.entry_count_mode = OpaqueBlockEntryCountMode.EXPLICIT
-    desc.explicit_entry_count = state_len
-    return _full_group_state_desc(desc)
-
-
-def ple_ngram_ctx_desc(ngram_size: int) -> KVCacheSpecDesc:
-    """Previous ``ngram_size - 1`` token ids the n-gram hash needs at decode.
-
-    Decode ``input_ids`` carries only the newly generated token, so the hash
-    context must be cached. Stored as int64 (matching the hashing math), one id
-    per entry.
-    """
-    context_len = ngram_size - 1
-    if context_len <= 0:
-        raise ValueError(f"ngram context length must be positive, got {context_len}")
-    desc = KVCacheSpecDesc()
-    desc.tag = PLE_NGRAM_CTX_TAG
-    desc.cache_type = KVCacheSpecType.OPAQUE_STATE
-    desc.is_state_cache = True
-    desc.dtype = DataType.TYPE_INT64
-    desc.entry_dtype = DataType.TYPE_INT64
-    desc.entry_elems = 1
-    desc.entry_count_mode = OpaqueBlockEntryCountMode.EXPLICIT
-    desc.explicit_entry_count = context_len
-    # Page-level context chain, restored together with the conv state above.
+    desc.explicit_entry_count = PLE_CONV_RING_SIZE
     return _full_group_state_desc(desc)
 
 
@@ -233,7 +215,6 @@ def build_qwen4_exp_kv_cache_spec_descs(
             )
         layer_descs[layer_idx] = layer_descs[layer_idx] + [
             ple_state_desc(hc_hidden, ple_conv_kernel_size, ngram_size),
-            ple_ngram_ctx_desc(ngram_size),
         ]
     if indexer_head_dim > 0:
         if indexer_compress_ratio <= 0:

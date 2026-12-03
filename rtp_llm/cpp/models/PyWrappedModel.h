@@ -435,12 +435,12 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                                         || py::hasattr(py_model_, "reduce_speculative_target_verdict_status"),
                                     "Python target verdict status reducer capability requires its reduce hook");
         }
-        if (has_speculative_target_commit_hooks_
-            && (params.parallelism_config.tp_size == 1 || has_speculative_target_status_reducer_)
+        if ((!has_speculative_target_commit_hooks_ || params.parallelism_config.tp_size == 1
+             || has_speculative_target_status_reducer_)
             && py::hasattr(py_model_, "supports_device_speculative_handoff")) {
             supports_device_speculative_handoff_ = py_model_.attr("supports_device_speculative_handoff")().cast<bool>();
         }
-        if (supports_device_speculative_handoff_
+        if (has_speculative_target_commit_hooks_ && supports_device_speculative_handoff_
             && (params.parallelism_config.tp_size == 1 || has_speculative_target_verdict_status_reducer_)
             && py::hasattr(py_model_, "supports_async_speculative_target_verdict")
             && py::hasattr(py_model_, "settle_speculative_target_verdict")) {

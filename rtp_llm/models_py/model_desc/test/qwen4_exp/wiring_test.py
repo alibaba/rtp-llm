@@ -11,7 +11,6 @@ from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import (
     INDEXER_KV_TAG,
     INDEXER_ROPE_POS_TAG,
     INDEXER_STATE_TAG,
-    PLE_NGRAM_CTX_TAG,
     PLE_STATE_TAG,
     build_qwen4_exp_kv_cache_spec_descs,
 )
@@ -147,34 +146,38 @@ class Qwen4ExpDecoderLayerTest(TestCase):
 
 
 class Qwen4ExpMetadataTest(TestCase):
-    def test_target_transactions_require_enabled_ple_not_method_presence(self):
+    def test_ring_ple_disables_target_transactions_and_keeps_handoff_and_engram(self):
         from rtp_llm.models_py.model_desc.qwen4_exp import Qwen4ExpModel
 
         model = SimpleNamespace(ple_layers={}, config=SimpleNamespace(is_mtp=False))
         self.assertFalse(Qwen4ExpModel.requires_speculative_target_commit(model))
+        self.assertEqual(Qwen4ExpModel.cuda_graph_engram_window_size(model), 0)
         model.ple_layers = {"1": object()}
-        self.assertTrue(Qwen4ExpModel.requires_speculative_target_commit(model))
+        self.assertFalse(Qwen4ExpModel.requires_speculative_target_commit(model))
+        self.assertEqual(Qwen4ExpModel.cuda_graph_engram_window_size(model), 4)
         for role in ("DECODE", "PDFUSION", "PREFILL"):
             model.parallelism_config = SimpleNamespace(role_type=role)
+            self.assertFalse(Qwen4ExpModel.requires_speculative_target_commit(model))
             self.assertEqual(
-                Qwen4ExpModel.requires_speculative_target_commit(model),
+                Qwen4ExpModel.supports_device_speculative_handoff(model),
                 role != "PREFILL",
             )
         model.config.is_mtp = True
         self.assertFalse(Qwen4ExpModel.requires_speculative_target_commit(model))
+        self.assertFalse(Qwen4ExpModel.supports_device_speculative_handoff(model))
 
-    def test_ple_region_alias_avoids_equality_sync_but_checks_distinct_values(self):
-        values = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
-        left = SimpleNamespace(input_lengths=values)
-        alias = SimpleNamespace(input_lengths=values.view_as(values))
-        different = SimpleNamespace(input_lengths=values + 1)
-        with patch.object(torch, "equal", wraps=torch.equal) as equal:
-            self.assertTrue(PLECacheViews._same_metadata(left, alias, "input_lengths"))
-            equal.assert_not_called()
-            self.assertFalse(
-                PLECacheViews._same_metadata(left, different, "input_lengths")
-            )
-            equal.assert_called_once()
+    def test_eager_live_rows_filters_padded_zero_block_rows(self):
+        table = torch.tensor([[0, 0], [1, 2], [0, 3]], dtype=torch.int32)
+        inputs = SimpleNamespace(
+            is_cuda_graph=False,
+            is_s_padded=True,
+            kv_cache_block_id_device=table,
+        )
+        self.assertEqual(
+            PLECacheViews.eager_live_rows(inputs).tolist(), [False, True, True]
+        )
+        inputs.is_s_padded = False
+        self.assertIsNone(PLECacheViews.eager_live_rows(inputs))
 
 
 class Qwen4ExpModelConstructionTest(TestCase):
@@ -243,9 +246,9 @@ class Qwen4ExpAttentionTagRoutingTest(TestCase):
         descs = self._descs()
         model = _bare_model(descs)
 
-        self.assertEqual(len(descs[1]), 3)
+        self.assertEqual(len(descs[1]), 2)
         self.assertEqual(model._attention_tag(1), descs[1][0].tag)
-        self.assertNotIn(model._attention_tag(1), (PLE_STATE_TAG, PLE_NGRAM_CTX_TAG))
+        self.assertNotEqual(model._attention_tag(1), PLE_STATE_TAG)
 
     def test_first_linear_layer_metadata_excludes_ple_regions(self):
         descs = build_qwen4_exp_kv_cache_spec_descs(
@@ -264,7 +267,6 @@ class Qwen4ExpAttentionTagRoutingTest(TestCase):
         # accidentally select the right metadata.
         inputs.attention_inputs = {
             PLE_STATE_TAG: side,
-            PLE_NGRAM_CTX_TAG: side,
             descs[0][0].tag: linear,
         }
         for graph in (False, True):

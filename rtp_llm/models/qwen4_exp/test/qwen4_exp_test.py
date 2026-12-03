@@ -215,12 +215,13 @@ class Qwen4ExpTest(unittest.TestCase):
 
     def test_full_checkpoint_owns_all_side_regions(self):
         self.assertEqual(len(self.config.kv_cache_spec_descs), self.config.num_layers)
+        self.assertTrue(self.config.attn_config.enable_engram_token_windows)
         for idx, regions in enumerate(self.config.kv_cache_spec_descs):
             tags = {r.tag for r in regions}
             self.assertEqual("indexer_kv" in tags, (idx + 1) % 4 == 0)
             self.assertEqual("indexer_state" in tags, (idx + 1) % 4 == 0)
             self.assertEqual("ple_conv_state" in tags, idx == 1)
-            self.assertEqual("ple_ngram_ctx" in tags, idx == 1)
+            self.assertNotIn("ple_ngram_ctx", tags)
 
     def test_cpu_ple_residency_and_gpu_vocab_are_fixed(self):
         info = self._weight()._get_weight_info()
@@ -252,6 +253,11 @@ class Qwen4ExpTest(unittest.TestCase):
         model = self._loaded_model(gen_num_per_cycle=4)
         with mock.patch.object(Qwen35Moe, "load") as parent:
             with self.assertRaisesRegex(RuntimeError, "gen_num_per_cycle"):
+                model.load()
+        parent.assert_not_called()
+        model = self._loaded_model(gen_num_per_cycle=8)
+        with mock.patch.object(Qwen35Moe, "load") as parent:
+            with self.assertRaisesRegex(RuntimeError, "ring capacity|gen_num_per_cycle"):
                 model.load()
         parent.assert_not_called()
         model = self._loaded_model()

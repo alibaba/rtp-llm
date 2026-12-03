@@ -65,6 +65,9 @@ struct AttentionConfigs {
     //   value 128 -> HCA (compress every m'=128 raw tokens, dense MQA)
     std::vector<int> layer_compress_ratios;
     std::vector<int> v41_kv_source_layer_ids;
+    // Enable explicit 4-token n-gram history windows ([t, t-1, t-2, t-3]) on
+    // model inputs (used by Qwen4 PLE and DeepSeek-V4.1 Engram).
+    bool enable_engram_token_windows = false;
     // Output projection: grouped (n_h heads -> g groups -> per-group rank -> hidden_size)
     size_t o_groups    = 0;
     size_t o_lora_rank = 0;

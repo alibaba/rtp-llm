@@ -2007,8 +2007,9 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("dtype", &AttentionConfigs::dtype)
         .def_readwrite("max_seq_len", &AttentionConfigs::max_seq_len)
         .def_readwrite("gen_num_per_cycle", &AttentionConfigs::gen_num_per_cycle)
-        // DeepSeek-V4 fields
+        // DeepSeek-V4 / explicit n-gram token window fields
         .def_readwrite("v41_kv_source_layer_ids", &AttentionConfigs::v41_kv_source_layer_ids)
+        .def_readwrite("enable_engram_token_windows", &AttentionConfigs::enable_engram_token_windows)
         .def_readwrite("layer_compress_ratios", &AttentionConfigs::layer_compress_ratios)
         .def_readwrite("o_groups", &AttentionConfigs::o_groups)
         .def_readwrite("o_lora_rank", &AttentionConfigs::o_lora_rank)

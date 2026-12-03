@@ -6,7 +6,7 @@ from rtp_llm.models.qwen4_exp.qwen4_exp import Qwen4Exp
 from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import (
     INDEXER_KV_TAG,
     INDEXER_STATE_TAG,
-    PLE_NGRAM_CTX_TAG,
+    PLE_CONV_RING_SIZE,
     PLE_STATE_TAG,
     build_qwen4_exp_kv_cache_spec_descs,
     indexer_kv_desc,
@@ -113,7 +113,7 @@ class PleStateDescTest(unittest.TestCase):
         self.assertEqual(desc.entry_dtype, DataType.TYPE_BF16)
         self.assertEqual(desc.entry_elems, _HC * _HIDDEN)
         self.assertEqual(desc.entry_count_mode, OpaqueBlockEntryCountMode.EXPLICIT)
-        self.assertEqual(desc.explicit_entry_count, 9)
+        self.assertEqual(desc.explicit_entry_count, PLE_CONV_RING_SIZE)
         # Page checkpoints the model resumes from, so the chain is materialized
         # for the whole request length rather than tail-sparse.
         self.assertEqual(desc.group_type, CacheGroupType.FULL)
@@ -140,32 +140,20 @@ class BuildDescsTest(unittest.TestCase):
 
         self.assertEqual(len(descs), 8)
         self.assertIn(PLE_STATE_TAG, tags[1])
-        self.assertIn(PLE_NGRAM_CTX_TAG, tags[1])
-        # linear region + conv state + ngram context
-        self.assertEqual(len(descs[1]), 3)
+        # linear region + 16-slot conv ring state (n-gram history comes from engram_token_windows)
+        self.assertEqual(len(descs[1]), 2)
         for layer_idx, layer_tags in enumerate(tags):
             if layer_idx != 1:
                 self.assertNotIn(PLE_STATE_TAG, layer_tags)
-                self.assertNotIn(PLE_NGRAM_CTX_TAG, layer_tags)
                 self.assertEqual(len(descs[layer_idx]), 1)
 
-        ctx = next(d for d in descs[1] if d.tag == PLE_NGRAM_CTX_TAG)
-        self.assertEqual(ctx.cache_type, KVCacheSpecType.OPAQUE_STATE)
-        self.assertEqual(ctx.entry_dtype, DataType.TYPE_INT64)
-        self.assertEqual(ctx.entry_elems, 1)
-        self.assertEqual(ctx.explicit_entry_count, _NGRAM - 1)
-        self.assertEqual(ctx.group_type, CacheGroupType.FULL)
-        self.assertTrue(ctx.reuse.enable_prefix_reuse)
-        self.assertEqual(ctx.tail.active_tail_blocks, 0)
-
-        non_ple = [
-            d for d in descs[1] if d.tag not in (PLE_STATE_TAG, PLE_NGRAM_CTX_TAG)
-        ]
+        non_ple = [d for d in descs[1] if d.tag != PLE_STATE_TAG]
         self.assertEqual(len(non_ple), 1)
         self.assertEqual(non_ple[0].cache_type, KVCacheSpecType.LINEAR)
 
         ple = next(d for d in descs[1] if d.tag == PLE_STATE_TAG)
         self.assertEqual(ple.entry_elems, _HC * _HIDDEN)
+        self.assertEqual(ple.explicit_entry_count, PLE_CONV_RING_SIZE)
 
     def test_rejects_out_of_range_ple_layer(self):
         with self.assertRaisesRegex(ValueError, "out of range"):
@@ -225,9 +213,7 @@ class IndexerDescTest(unittest.TestCase):
 class IndexerLayerPlacementTest(unittest.TestCase):
     HEAD_DIM = 128
     RATIO = 4
-    SIDE = frozenset(
-        {INDEXER_KV_TAG, INDEXER_STATE_TAG, PLE_STATE_TAG, PLE_NGRAM_CTX_TAG}
-    )
+    SIDE = frozenset({INDEXER_KV_TAG, INDEXER_STATE_TAG, PLE_STATE_TAG})
 
     def _build(self, **kwargs):
         return build_qwen4_exp_kv_cache_spec_descs(
@@ -316,7 +302,7 @@ class HybridTopologyTest(unittest.TestCase):
         self.assertEqual(tags[4], "linear")
         self.assertEqual(
             [desc.tag for desc in config.kv_cache_spec_descs[0]],
-            ["linear", "ple_conv_state", "ple_ngram_ctx"],
+            ["linear", "ple_conv_state"],
         )
         for tag, layer_descs in zip(tags, config.kv_cache_spec_descs):
             expected = KVCacheSpecType.MHA if tag == "full" else KVCacheSpecType.LINEAR

@@ -1690,6 +1690,73 @@ TEST_F(NormalBatchStreamProcessorTest, EngramDeviceHistoryAdvancesWithoutHostBoo
               (std::vector<int32_t>{43, 42, 3, 2}));
 }
 
+TEST_F(NormalBatchStreamProcessorTest, EngramSemanticWindowsViaConfigFlagAndMultimodal) {
+    ModelConfig model_config;
+    model_config.max_seq_len                             = 128;
+    model_config.vocab_size                              = 1024;
+    model_config.mm_model_config.is_multimodal           = true;
+    model_config.attn_config.enable_engram_token_windows = true;
+    NormalBatchStreamProcessor processor(
+        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, CacheConfig{}, false);
+
+    // Case 1: mm_extra_input carries semantic IDs (works even when multimodal_features is empty,
+    // matching Remote ViT PD decode).
+    auto query_extra              = std::make_shared<GenerateInput>();
+    query_extra->input_ids        = hostIntBuffer({10, 900, 901, 20});
+    query_extra->generate_config  = std::make_shared<GenerateConfig>();
+    query_extra->mm_locs          = torch::tensor({1}, torch::kInt32);
+    query_extra->mm_extra_input   = std::vector<torch::Tensor>{torch::tensor({111, 112}, torch::kInt32)};
+    auto stream_extra             = std::make_shared<NormalGenerateStream>(
+        query_extra, model_config, RuntimeConfig{}, ResourceContext{}, nullptr);
+    stream_extra->generate_status_->status = StreamState::RUNNING;
+
+    // Case 2: text_tokens_mask == 0 without mm_extra_input maps media slots to -1 sentinel.
+    auto query_mask              = std::make_shared<GenerateInput>();
+    query_mask->input_ids        = hostIntBuffer({30, 950, 951, 40});
+    query_mask->generate_config  = std::make_shared<GenerateConfig>();
+    query_mask->text_tokens_mask = torch::tensor({1, 0, 0, 1}, torch::kInt32);
+    auto stream_mask             = std::make_shared<NormalGenerateStream>(
+        query_mask, model_config, RuntimeConfig{}, ResourceContext{}, nullptr);
+    stream_mask->generate_status_->status = StreamState::RUNNING;
+
+    {
+        std::list<GenerateStreamPtr> streams{stream_extra, stream_mask};
+        StreamGroups                 groups(streams);
+        TensorHolder                 holder;
+        auto                         inputs = processor.gatherModelInput(groups, holder);
+        ASSERT_TRUE(inputs.ok());
+        ASSERT_TRUE(inputs->engram_token_windows.defined());
+        EXPECT_EQ(inputs->engram_token_windows.sizes().vec(), (std::vector<int64_t>{8, 4}));
+        EXPECT_EQ(toVec<int32_t>(inputs->engram_token_windows),
+                  (std::vector<int32_t>{
+                      10,  -1,  -1,  -1,
+                      111, 10,  -1,  -1,
+                      112, 111, 10,  -1,
+                      20,  112, 111, 10,
+                      30,  -1,  -1,  -1,
+                      -1,  30,  -1,  -1,
+                      -1,  -1,  30,  -1,
+                      40,  -1,  -1,  30,
+                  }));
+    }
+
+    // Verify first decode publication via NormalExecutor also preserves semantic IDs / -1.
+    stream_extra->setIsContextStream(false);
+    stream_mask->setIsContextStream(false);
+    EngineInitParams params;
+    params.model_config_ = model_config;
+    params.py_model      = py::none();
+    NormalExecutor executor(params, nullptr, true);
+    SamplerOutput  output;
+    auto           options = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    output.token_ids       = torch::tensor({55, 66}, options);
+    executor.publishNormalDeviceState(StreamGroups({stream_extra, stream_mask}), output);
+    EXPECT_EQ(toVec<int32_t>(stream_extra->getNormalAsyncDeviceState().engram_token_window_gpu),
+              (std::vector<int32_t>{55, 20, 112, 111}));
+    EXPECT_EQ(toVec<int32_t>(stream_mask->getNormalAsyncDeviceState().engram_token_window_gpu),
+              (std::vector<int32_t>{66, 40, -1, -1}));
+}
+
 TEST_F(NormalBatchStreamProcessorTest, testDeviceStateFastPathWaitsForBlockingLogitsProcessorState) {
     ScopedEnvVar    device_input_env("RTP_LLM_DEVICE_INPUT", "1");
     ResourceContext resource_context;

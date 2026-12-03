@@ -5,12 +5,13 @@ from unittest.mock import Mock, patch
 import torch
 from torch import nn
 
-from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import PLE_NGRAM_CTX_TAG
+from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import PLE_STATE_TAG
 from rtp_llm.models_py.model_desc import qwen4_exp
 from rtp_llm.models_py.model_desc.test.qwen4_exp.fixtures import (
     _HC,
     _HIDDEN,
     PLERuntimeFixture,
+    make_engram_windows,
 )
 from rtp_llm.models_py.model_desc.test.qwen4_exp.ple_page_reference import (
     _apply_ple as reference_apply_ple,
@@ -18,7 +19,7 @@ from rtp_llm.models_py.model_desc.test.qwen4_exp.ple_page_reference import (
 
 
 class Qwen4ExpPLEForwardPreparationTest(TestCase):
-    def test_each_forward_shares_fresh_text_ids_between_prefetch_and_ple(self):
+    def test_each_forward_passes_engram_windows_to_prefetch_and_ple(self):
         model = qwen4_exp.Qwen4ExpModel.__new__(qwen4_exp.Qwen4ExpModel)
         nn.Module.__init__(model)
         model.config = SimpleNamespace(special_tokens=SimpleNamespace(eos_token_id=7))
@@ -28,7 +29,7 @@ class Qwen4ExpPLEForwardPreparationTest(TestCase):
         model._try_fp8_hyper_embedding = lambda inputs: None
         model._initial_hyper_states = lambda hidden: hidden
         model._build_attn_meta = lambda *args: None
-        model._attention_tag = lambda i: PLE_NGRAM_CTX_TAG
+        model._attention_tag = lambda i: PLE_STATE_TAG
         model._layer_fmha_impl = lambda *args: None
         model.hyper_connection_mixer = lambda hidden: (hidden, None, None)
         model._start_eager_ple_prefetch = Mock(return_value={})
@@ -37,14 +38,14 @@ class Qwen4ExpPLEForwardPreparationTest(TestCase):
         model.word_embedding = lambda frame: (
             events.append("embedding") or torch.zeros(frame.input_ids.numel(), _HIDDEN)
         )
-        normalize = model._ple_input_ids
 
-        def prepare_ids(frame):
-            events.append("ids")
-            return normalize(frame)
+        def record_prefetch(*args):
+            events.append("prefetch")
+            return {}
+
+        model._start_eager_ple_prefetch.side_effect = record_prefetch
 
         with (
-            patch.object(model, "_ple_input_ids", side_effect=prepare_ids) as prepare,
             patch.object(
                 qwen4_exp, "prepare_state_cache_inputs", side_effect=lambda a, k: a
             ),
@@ -55,126 +56,125 @@ class Qwen4ExpPLEForwardPreparationTest(TestCase):
             patch.object(qwen4_exp, "_is_cuda_graph_forward", return_value=False),
         ):
             for prefill in (False, True):
-                previous = None
-                previous_metadata_cache = None
                 for tokens in ([1, 2], [3, 4]):
                     with self.subTest(prefill=prefill, tokens=tokens):
                         events.clear()
-                        prepare.reset_mock()
+                        model._start_eager_ple_prefetch.reset_mock()
+                        model._apply_ple.reset_mock()
+                        windows = make_engram_windows(tokens)
                         frame = SimpleNamespace(
                             input_ids=torch.tensor(tokens),
-                            embedding_inputs=SimpleNamespace(
-                                text_tokens_mask=torch.tensor([True, False])
-                            ),
+                            engram_token_windows=windows,
                             attention_inputs={
-                                PLE_NGRAM_CTX_TAG: SimpleNamespace(
+                                PLE_STATE_TAG: SimpleNamespace(
                                     is_prefill=prefill, is_cuda_graph=False
                                 )
                             },
                         )
                         model._forward_with_ple_prefetch(frame, object())
-                        prepare.assert_called_once_with(frame)
-                        prepared = model._start_eager_ple_prefetch.call_args.args[2]
-                        self.assertIs(model._apply_ple.call_args.args[2], prepared)
-                        metadata_cache = model._apply_ple.call_args.kwargs[
-                            "metadata_cache"
-                        ]
-                        self.assertIsInstance(metadata_cache, dict)
-                        self.assertIsNot(metadata_cache, previous_metadata_cache)
-                        self.assertIsNot(prepared, previous)
-                        self.assertEqual(prepared.tolist(), [tokens[0], 7])
-                        self.assertEqual(frame.input_ids.tolist(), tokens)
+                        self.assertIs(
+                            model._start_eager_ple_prefetch.call_args.args[2], windows
+                        )
+                        self.assertIs(model._apply_ple.call_args.args[2], windows)
                         self.assertEqual(
                             events,
-                            ["embedding", "ids"] if prefill else ["ids", "embedding"],
+                            ["embedding", "prefetch"]
+                            if prefill
+                            else ["prefetch", "embedding"],
                         )
-                        previous = prepared
-                        previous_metadata_cache = metadata_cache
 
 
 class Qwen4ExpPLEPrefetchTest(PLERuntimeFixture, TestCase):
-    def test_async_prefetch_ragged_prefill_preserves_every_page_and_prefix(self):
+    def test_async_cpu_prefetch_matches_eager_prefill_decode_and_target_verify(self):
         embedding = self._enable_async_cpu_ple()
         device = torch.device("cuda")
-        with self.subTest(mode="automatic"):
-            self.state_base.normal_()
-            self.ctx_base.random_(1, 7)
-            before_state, before_context = (
-                self.state_base.clone(),
-                self.ctx_base.clone(),
-            )
-            ids = torch.randint(0, 10, (26,), device=device, dtype=torch.long)
-            hyper = torch.randn(26, _HC * _HIDDEN, device=device, dtype=torch.bfloat16)
-            inputs = self._inputs_by_tag(
-                is_prefill=True,
-                input_lengths=torch.tensor([17, 9], dtype=torch.int32),
-                prefix_lengths=torch.tensor([0, 8], dtype=torch.int32),
-                sequence_lengths=torch.empty(0, dtype=torch.int32),
-            )
-            expected = reference_apply_ple(
-                self.model._ple_execution(), 1, hyper, ids, inputs
-            )
-            expected_state, expected_context = (
-                self.state_base.clone(),
-                self.ctx_base.clone(),
-            )
-            self.state_base.copy_(before_state)
-            self.ctx_base.copy_(before_context)
-            plans = self.model._start_eager_ple_prefetch(
-                SimpleNamespace(input_ids=ids), inputs
-            )
-            torch.testing.assert_close(self.state_base, before_state, atol=0, rtol=0)
-            torch.testing.assert_close(self.ctx_base, before_context, atol=0, rtol=0)
-            actual = self.model._apply_ple(1, hyper, ids, inputs, prefetch=plans[1])
-            embedding.finish_prefetch()
-            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-            torch.testing.assert_close(self.state_base, expected_state, atol=0, rtol=0)
-            torch.testing.assert_close(self.ctx_base, expected_context, atol=0, rtol=0)
 
-    def test_async_target_verify_commit_and_rollback_preserve_state(self):
-        embedding = self._enable_async_cpu_ple()
-        device = torch.device("cuda")
-        prefixes = (self._PAGE - 1, self._PAGE)
-        self._seed_target_history(prefixes)
-        before_state, before_context = self.state_base.clone(), self.ctx_base.clone()
-        ids = torch.tensor([[4, 5, 6], [3, 4, 5]], device=device, dtype=torch.long)
-        hyper = torch.randn(6, _HC * _HIDDEN, device=device, dtype=torch.bfloat16)
-        inputs = self._target_inputs(prefixes, 3)
-        expected = self.model._apply_ple(1, hyper, ids.flatten(), inputs)
-        self.model.prepare_speculative_target_commit(
-            torch.tensor([1, 3], device=device, dtype=torch.int32)
+        # 1. Prefill
+        req0_tokens = [1, 2, 3, 4, 5, 6, 8, 9]
+        req1_tokens = [2, 3, 4]
+        prefill_windows = torch.cat(
+            [make_engram_windows(req0_tokens), make_engram_windows(req1_tokens)], dim=0
+        ).to(device)
+        hyper = torch.randn(
+            len(req0_tokens) + len(req1_tokens),
+            _HC * _HIDDEN,
+            device=device,
+            dtype=torch.bfloat16,
         )
-        self.model.finish_speculative_target_commit(True)
-        committed_state, committed_context = (
-            self.state_base.clone(),
-            self.ctx_base.clone(),
+        inputs = self._inputs_by_tag(
+            is_prefill=True,
+            input_lengths=torch.tensor(
+                [len(req0_tokens), len(req1_tokens)], dtype=torch.int32
+            ),
+            prefix_lengths=torch.zeros(2, dtype=torch.int32),
+            sequence_lengths=torch.empty(0, dtype=torch.int32),
         )
-        self.model.finish_speculative_target_commit(False)
-        plans = self.model._start_eager_ple_prefetch(
-            SimpleNamespace(input_ids=ids.flatten()), inputs
+        before_state = self.state_base.clone()
+        expected = reference_apply_ple(
+            self.model._ple_execution(), 1, hyper, prefill_windows, inputs
         )
+        expected_state = self.state_base.clone()
+
+        self.state_base.copy_(before_state)
+        frame = SimpleNamespace(
+            input_ids=torch.ones(prefill_windows.shape[0], device=device, dtype=torch.long),
+            engram_token_windows=prefill_windows,
+        )
+        plans = self.model._start_eager_ple_prefetch(frame, inputs)
+        self.assertEqual(len(plans[1]), 2)
+        self.assertTrue(all(handle is not None for handle in plans[1]))
         actual = self.model._apply_ple(
-            1, hyper, ids.flatten(), inputs, prefetch=plans[1]
+            1, hyper, prefill_windows, inputs, prefetch=plans[1]
         )
         embedding.finish_prefetch()
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-        torch.testing.assert_close(self.state_base, before_state, atol=0, rtol=0)
-        torch.testing.assert_close(self.ctx_base, before_context, atol=0, rtol=0)
+        torch.testing.assert_close(self.state_base, expected_state, atol=0, rtol=0)
 
-        self.model.prepare_speculative_target_commit(
-            torch.tensor([1, 3], device=device, dtype=torch.int32)
+        # 2. Target Verify with async CPU prefetch (transaction-free ring update)
+        prefixes = (len(req0_tokens), len(req1_tokens))
+        query_len = 3
+        cand0 = [10, 11, 12]
+        cand1 = [5, 6, 8]
+        verify_windows = torch.cat(
+            [
+                make_engram_windows(req0_tokens + cand0, start=prefixes[0], count=query_len),
+                make_engram_windows(req1_tokens + cand1, start=prefixes[1], count=query_len),
+            ],
+            dim=0,
+        ).to(device)
+        verify_hyper = torch.randn(
+            2 * query_len, _HC * _HIDDEN, device=device, dtype=torch.bfloat16
         )
-        self.model.finish_speculative_target_commit(True)
-        torch.testing.assert_close(self.state_base, committed_state, atol=0, rtol=0)
-        torch.testing.assert_close(self.ctx_base, committed_context, atol=0, rtol=0)
-        self.model.finish_speculative_target_commit(False)
-        torch.testing.assert_close(self.state_base, before_state, atol=0, rtol=0)
-        torch.testing.assert_close(self.ctx_base, before_context, atol=0, rtol=0)
+        verify_inputs = self._target_inputs(prefixes, query_len)
+        state_before_verify = self.state_base.clone()
+        expected_verify = self.model._apply_ple(
+            1, verify_hyper, verify_windows, verify_inputs
+        )
+        expected_state_after_verify = self.state_base.clone()
+
+        self.state_base.copy_(state_before_verify)
+        verify_frame = SimpleNamespace(
+            input_ids=torch.ones(verify_windows.shape[0], device=device, dtype=torch.long),
+            engram_token_windows=verify_windows,
+        )
+        verify_plans = self.model._start_eager_ple_prefetch(verify_frame, verify_inputs)
+        self.assertEqual(len(verify_plans[1]), 1)
+        self.assertIsNotNone(verify_plans[1][0])
+        actual_verify = self.model._apply_ple(
+            1, verify_hyper, verify_windows, verify_inputs, prefetch=verify_plans[1]
+        )
+        embedding.finish_prefetch()
+        torch.testing.assert_close(actual_verify, expected_verify, atol=0, rtol=0)
+        torch.testing.assert_close(
+            self.state_base, expected_state_after_verify, atol=0, rtol=0
+        )
 
     def test_async_budget_fallback_preserves_prefill_pages(self):
         embedding = self._enable_async_cpu_ple()
         embedding._prefetcher._max_eager_bytes = 1
-        ids = torch.tensor([1, 2, 3, 4], device="cuda", dtype=torch.long)
+        windows = torch.cat(
+            [make_engram_windows([1, 2, 3]), make_engram_windows([4])], dim=0
+        ).to("cuda")
         hyper = torch.randn(4, _HC * _HIDDEN, device="cuda", dtype=torch.bfloat16)
         inputs = self._inputs_by_tag(
             is_prefill=True,
@@ -182,32 +182,33 @@ class Qwen4ExpPLEPrefetchTest(PLERuntimeFixture, TestCase):
             prefix_lengths=torch.zeros(2, dtype=torch.int32),
             sequence_lengths=torch.empty(0, dtype=torch.int32),
         )
-        before_state, before_context = self.state_base.clone(), self.ctx_base.clone()
+        before_state = self.state_base.clone()
         expected = reference_apply_ple(
-            self.model._ple_execution(), 1, hyper, ids, inputs
+            self.model._ple_execution(), 1, hyper, windows, inputs
         )
-        expected_state, expected_context = (
-            self.state_base.clone(),
-            self.ctx_base.clone(),
-        )
+        expected_state = self.state_base.clone()
         self.state_base.copy_(before_state)
-        self.ctx_base.copy_(before_context)
         plans = self.model._start_eager_ple_prefetch(
-            SimpleNamespace(input_ids=ids), inputs
+            SimpleNamespace(
+                input_ids=torch.ones(4, device="cuda", dtype=torch.long),
+                engram_token_windows=windows,
+            ),
+            inputs,
         )
         self.assertTrue(all(handle is None for handle in plans[1]))
-        actual = self.model._apply_ple(1, hyper, ids, inputs, prefetch=plans[1])
+        actual = self.model._apply_ple(1, hyper, windows, inputs, prefetch=plans[1])
         embedding.finish_prefetch()
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
         torch.testing.assert_close(self.state_base, expected_state, atol=0, rtol=0)
-        torch.testing.assert_close(self.ctx_base, expected_context, atol=0, rtol=0)
 
     def test_async_multimodal_prefetch_uses_eos_and_forward_finally_releases_slots(
         self,
     ):
         embedding = self._enable_async_cpu_ple()
-        ids = torch.tensor([1, 2, 3, 4], device="cuda", dtype=torch.long)
-        mask = torch.tensor([True, False, True, True], device="cuda")
+        # Token 1 is masked (-1 -> EOS=7), so req0 semantic stream is [1, -1, 3].
+        windows = torch.cat(
+            [make_engram_windows([1, -1, 3]), make_engram_windows([4])], dim=0
+        ).to("cuda")
         inputs = self._inputs_by_tag(
             is_prefill=True,
             input_lengths=torch.tensor([3, 1], dtype=torch.int32),
@@ -215,12 +216,16 @@ class Qwen4ExpPLEPrefetchTest(PLERuntimeFixture, TestCase):
             sequence_lengths=torch.empty(0, dtype=torch.int32),
         )
         frame = SimpleNamespace(
-            input_ids=ids, embedding_inputs=SimpleNamespace(text_tokens_mask=mask)
+            input_ids=torch.tensor([1, 2, 3, 4], device="cuda", dtype=torch.long),
+            engram_token_windows=windows,
+            attention_inputs=inputs,
         )
         plans = self.model._start_eager_ple_prefetch(frame, inputs)
         history = torch.tensor([[7, 1, 7, 3]], device="cuda", dtype=torch.long)
-        expected = embedding._gather_torch(embedding.hashed_ids(history, 3).cpu()).to(
-            "cuda"
+        expected = (
+            embedding._gather_torch(embedding.hashed_ids(history, 3).cpu())
+            .squeeze(0)
+            .to("cuda")
         )
         torch.testing.assert_close(
             embedding.consume_prefetch(plans[1][0]), expected, atol=0, rtol=0

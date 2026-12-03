@@ -13,7 +13,10 @@ import torch
 from torch import nn
 
 from rtp_llm.config.qwen4_exp_config import Qwen4ModelConfig as ModelConfig
-from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import PLE_NGRAM_CTX_TAG, PLE_STATE_TAG
+from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import (
+    PLE_CONV_RING_SIZE,
+    PLE_STATE_TAG,
+)
 from rtp_llm.models_py.model_desc import qwen3_next, qwen4_exp
 from rtp_llm.models_py.modules.qwen4_exp.ple.ple import (
     Qwen4ExpNGramEmbedding,
@@ -137,6 +140,21 @@ def _bare_model(descs, layer_types=None):
     return model
 
 
+def make_engram_windows(tokens, *, start=0, count=None, width=4, device=None):
+    """Build [count, width] int32 [t, t-1, t-2, ...] engram windows from token list."""
+    seq = [int(x) for x in tokens]
+    if count is None:
+        count = len(seq) - start
+    rows = []
+    for pos in range(start, start + count):
+        row = []
+        for delta in range(width):
+            idx = pos - delta
+            row.append(seq[idx] if 0 <= idx < len(seq) else -1)
+        rows.append(row)
+    return torch.tensor(rows, dtype=torch.int32, device=device)
+
+
 class PLERuntimeFixture:
     _PAGE = 8
 
@@ -166,11 +184,8 @@ class PLERuntimeFixture:
         )
         self.state_base = torch.zeros(
             12,
-            self.ple.short_conv_state_len * hc_hidden,
+            PLE_CONV_RING_SIZE * hc_hidden,
             dtype=torch.bfloat16,
-        )
-        self.ctx_base = torch.zeros(
-            12, self.ple.ple_embedding.context_len, dtype=torch.int64
         )
 
         class _Cache:
@@ -179,11 +194,6 @@ class PLERuntimeFixture:
                     PLE_STATE_TAG: SimpleNamespace(
                         tag=PLE_STATE_TAG,
                         kv_cache_base=outer.state_base,
-                        seq_size_per_block=outer._PAGE,
-                    ),
-                    PLE_NGRAM_CTX_TAG: SimpleNamespace(
-                        tag=PLE_NGRAM_CTX_TAG,
-                        kv_cache_base=outer.ctx_base,
                         seq_size_per_block=outer._PAGE,
                     ),
                 }
@@ -195,11 +205,10 @@ class PLERuntimeFixture:
         self.model = qwen4_exp.Qwen4ExpModel.__new__(qwen4_exp.Qwen4ExpModel)
         nn.Module.__init__(self.model)
         self.model.ple_layers = nn.ModuleDict({"1": self.ple})
-        self.model._ple_target_transaction = None
-        self.model._ple_graph_target_transactions = {}
         self.model.kv_cache = _Cache(self)
         self.model.config = SimpleNamespace(
-            special_tokens=SimpleNamespace(eos_token_id=7)
+            special_tokens=SimpleNamespace(eos_token_id=7),
+            is_mtp=False,
         )
         self.model.parallelism_config = SimpleNamespace(
             prefill_cp_config=SimpleNamespace(
@@ -207,8 +216,6 @@ class PLERuntimeFixture:
             )
         )
         self.state_blocks = torch.tensor([[1, 5, 7], [2, 4, 8]], dtype=torch.int32)
-        # Independent pools deliberately use different physical block ids.
-        self.ctx_blocks = torch.tensor([[3, 1, 9], [4, 2, 10]], dtype=torch.int32)
 
     @staticmethod
     def _side_inputs(
@@ -227,6 +234,7 @@ class PLERuntimeFixture:
             is_s_padded=False,
             context_parallel_info=None,
             cache_store_inputs=None,
+            cache_store_writer=None,
         )
 
     def _inputs_by_tag(
@@ -245,13 +253,6 @@ class PLERuntimeFixture:
                 sequence_lengths,
                 self.state_blocks,
             ),
-            PLE_NGRAM_CTX_TAG: self._side_inputs(
-                is_prefill,
-                input_lengths.clone(),
-                prefix_lengths.clone(),
-                sequence_lengths.clone(),
-                self.ctx_blocks,
-            ),
         }
 
     def _target_inputs(self, prefixes, query_len):
@@ -265,58 +266,57 @@ class PLERuntimeFixture:
             value.is_target_verify = True
         return inputs
 
+    def _state_pool_view(self):
+        return self.state_base.view(
+            -1, PLE_CONV_RING_SIZE, self.ple.hc_hidden_size
+        )
+
     def _seed_target_history(self, prefixes):
         state_rows = []
-        context_rows = []
+        pool = self._state_pool_view()
+        state_len = self.ple.short_conv_state_len
         for request_idx, prefix in enumerate(prefixes):
-            page = (prefix - 1) // self._PAGE
-            state_row = int(self.state_blocks[request_idx, page])
-            context_row = int(self.ctx_blocks[request_idx, page])
             state = torch.randn(
-                self.ple.short_conv_state_len,
-                _HC * _HIDDEN,
+                state_len,
+                self.ple.hc_hidden_size,
                 dtype=torch.bfloat16,
+                device=self.state_base.device,
             )
-            context = torch.tensor([request_idx + 2], dtype=torch.int64)
-            self.state_base[state_row].copy_(state.reshape(-1))
-            self.ctx_base[context_row].copy_(context)
+            for k in range(state_len):
+                pos = prefix - state_len + k
+                if pos < 0:
+                    state[k].zero_()
+                    continue
+                page = pos // self._PAGE
+                block = int(self.state_blocks[request_idx, page])
+                pool[block, pos & (PLE_CONV_RING_SIZE - 1)].copy_(state[k])
             state_rows.append(state)
-            context_rows.append(context)
-        return torch.stack(state_rows), torch.stack(context_rows)
+        return torch.stack(state_rows)
 
-    def _target_baseline(self, hyper, ids, initial_state, initial_context):
-        batch, query_len = ids.shape
-        state = initial_state
-        context = initial_context
+    def _target_baseline(self, hyper, windows, initial_state):
+        batch, query_len, _ = hyper.shape
+        state = initial_state.clone()
         outputs = []
-        states = []
-        contexts = []
+        normed_steps = []
         for step in range(query_len):
-            step_ids = ids[:, step : step + 1]
-            output, state = self.ple.decode_step(
-                hyper[:, step : step + 1],
-                torch.cat([context, step_ids], dim=1),
-                state,
+            step_win = windows[:, step, :]
+            emb = self.ple.ple_embedding.forward_windows(step_win).view(batch, 1, -1)
+            gated, normed = self.ple._gated_values(
+                hyper[:, step : step + 1], None, embeddings=emb
             )
-            context = torch.cat([context, step_ids], dim=1)[
-                :, -self.ple.ple_embedding.context_len :
-            ]
-            outputs.append(output)
-            states.append(state.clone())
-            contexts.append(context.clone())
-        return torch.cat(outputs, dim=1), states, contexts
-
-    def _prefill(self):
-        ids = torch.tensor([1, 2, 3, 4], dtype=torch.long)
-        hyper = torch.randn(4, _HC * _HIDDEN, dtype=torch.bfloat16)
-        inputs = self._inputs_by_tag(
-            is_prefill=True,
-            input_lengths=torch.tensor([3, 1], dtype=torch.int32),
-            prefix_lengths=torch.zeros(2, dtype=torch.int32),
-            sequence_lengths=torch.empty(0, dtype=torch.int32),
-        )
-        got = self.model._apply_ple(1, hyper, ids, inputs)
-        return ids, hyper, got
+            conv_in = torch.cat([state, normed], dim=1).transpose(1, 2)
+            conv_out = torch.nn.functional.silu(
+                torch.nn.functional.conv1d(
+                    conv_in,
+                    self.ple.conv_weight,
+                    groups=self.ple.hc_hidden_size,
+                    dilation=self.ple.conv_dilation,
+                )
+            ).transpose(1, 2)
+            outputs.append(gated + conv_out)
+            normed_steps.append(normed.squeeze(1).clone())
+            state = torch.cat([state[:, 1:], normed], dim=1)
+        return torch.cat(outputs, dim=1), torch.stack(normed_steps, dim=1)
 
     def _move_ple_to_cuda(self, device, cpu_tables=False):
         embedding = self.ple.ple_embedding
@@ -345,16 +345,13 @@ class PLERuntimeFixture:
             self.ple.norm_conv.to(device),
             hc_mult=_HC,
             hidden_size=_HIDDEN,
-            conv_kernel_size=2,
+            conv_kernel_size=int(self.ple.conv_weight.shape[-1]),
             norm_eps=_EPS,
         )
         self.model.ple_layers = nn.ModuleDict({"1": self.ple})
         self.state_base = self.state_base.to(device)
-        self.ctx_base = self.ctx_base.to(device)
         self.model.kv_cache.layers[PLE_STATE_TAG].kv_cache_base = self.state_base
-        self.model.kv_cache.layers[PLE_NGRAM_CTX_TAG].kv_cache_base = self.ctx_base
         self.state_blocks = self.state_blocks.to(device)
-        self.ctx_blocks = self.ctx_blocks.to(device)
         return gpu_embedding
 
     def _enable_async_cpu_ple(self):

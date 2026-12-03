@@ -134,7 +134,7 @@ GptModelOutputs MtpExecutor::forwardModel(ModelBase* model, const GptModelInputs
     if (model_inputs_logger_) {
         model_inputs_logger_->log(inputs, role, model->model_id_);
     }
-    if (is_block_draft_ && role != ModelInputsModelRole::TARGET && inputs.engram_token_windows.defined()) {
+    if (role != ModelInputsModelRole::TARGET && inputs.engram_token_windows.defined()) {
         auto draft_inputs                 = inputs;
         draft_inputs.engram_token_windows = torch::Tensor();
         return model->forward(draft_inputs);
@@ -411,7 +411,7 @@ bool MtpExecutor::useDeviceInput() const {
     static const bool enabled = []() {
         return readEnvFlag("RTP_LLM_DEVICE_INPUT", "mtp-device-input", "enabled");
     }();
-    return target_commit_runner_.has_value() || enabled;
+    return deviceSpeculativeHandoffEnabled() || enabled;
 }
 
 bool MtpExecutor::checkDeviceInput() const {
@@ -458,6 +458,7 @@ void MtpExecutor::ensureModelInputsOnCuda(GptModelInputs& model_input, const cha
     // residency contract on every rank from the first decode round onward.
     to_cuda(model_input.kv_cache_block_id, "kv_cache_block_id");
     to_cuda(model_input.kv_cache_kernel_block_id, "kv_cache_kernel_block_id");
+    to_cuda(model_input.engram_token_windows, "engram_token_windows");
     checkModelInputsOnCuda(model_input, tag);
 }
 
@@ -485,6 +486,7 @@ void MtpExecutor::checkModelInputsOnCuda(const GptModelInputs& model_input, cons
     check(model_input.kv_cache_block_id, "kv_cache_block_id");
     check(model_input.kv_cache_kernel_block_id, "kv_cache_kernel_block_id");
     check(model_input.lm_output_indexes, "lm_output_indexes");
+    check(model_input.engram_token_windows, "engram_token_windows");
     RTP_LLM_LOG_DEBUG("[mtp-device-input] %s metadata tensors are CUDA", tag);
 }
 
@@ -899,13 +901,17 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     }
     if (!warm_up_ && !is_block_draft_ && role_type_ != RoleType::PREFILL && model_
         && model_->supportsDeviceSpeculativeHandoff()) {
-        if (model_->supportsAsyncSpeculativeTargetVerdict()) {
-            target_verdict_runner_.emplace(cuda_graph::graphGetStreamFromPool(false));
+        device_speculative_handoff_enabled_ = true;
+        if (model_->hasSpeculativeTargetCommitHooks()) {
+            if (model_->supportsAsyncSpeculativeTargetVerdict()) {
+                target_verdict_runner_.emplace(cuda_graph::graphGetStreamFromPool(false));
+            }
+            target_commit_runner_.emplace(cuda_graph::graphGetStreamFromPool(true));
         }
-        target_commit_runner_.emplace(cuda_graph::graphGetStreamFromPool(true));
         RTP_LLM_LOG_INFO(
-            "device speculative handoff enabled: GPU round state, overlapped prepare/commit and async output "
-            "(async_verdict=%d)",
+            "device speculative handoff enabled: GPU round state, overlapped prepare and async output "
+            "(target_commit=%d, async_verdict=%d)",
+            static_cast<int>(target_commit_runner_.has_value()),
             static_cast<int>(target_verdict_runner_.has_value()));
     }
 
@@ -931,7 +937,7 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                                                               cache_config,
                                                               params.sp_config,
                                                               warm_up_,
-                                                              target_commit_runner_.has_value()));
+                                                              deviceSpeculativeHandoffEnabled()));
 
     LogitsProcessorFactory::init(params.model_config_,
                                  params.grammar_config,
@@ -1639,7 +1645,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
     // StreamGroups snapshots scheduling metadata. Wait for any mutable
     // bookkeeping/KV-swap state that has not yet reached a safe snapshot.
     waitPreviousBookkeepingBeforeStreamPreparation(streams);
-    if (useStreamAsync() && target_commit_runner_.has_value() && useDeviceInput() && is_linear_attention_model_) {
+    if (useStreamAsync() && deviceSpeculativeHandoffEnabled() && useDeviceInput() && is_linear_attention_model_) {
         const auto snapshot_count = std::count_if(
             streams.begin(), streams.end(), [](const auto& stream) { return stream->hasMtpCacheSnapshot(); });
         if (snapshot_count > 0 && static_cast<size_t>(snapshot_count) != streams.size()) {
@@ -1687,7 +1693,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         model_input = std::move(model_input_status.value());
         executor_collector.gather_model_input_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
-    const auto                    engram_anchor_windows = model_input.engram_token_windows;
+    torch::Tensor                 engram_anchor_windows = model_input.engram_token_windows;
     std::optional<GptModelInputs> draft_input_template;
     const auto                    continuation         = MtpBatchStreamProcessor::inspectPublishedDecodeBatch(stream_groups);
     const auto&                   continuation_batch   = continuation.batch;
@@ -1787,12 +1793,27 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
                 if (propose_step_ == 1) {
                     batch_stream_processor_->prepareOneStepSpecDecodeModelInput(
                         stream_groups, model_input, buffer_holder_);
+                    if (model_input.engram_token_windows.defined() && stream_groups.size() > 0) {
+                        engram_anchor_windows =
+                            toCudaInt32WithHostHold(model_input.engram_token_windows, buffer_holder_);
+                        auto verify_tokens =
+                            toCudaInt32WithHostHold(model_input.combo_tokens, buffer_holder_)
+                                .reshape({static_cast<int64_t>(stream_groups.size()), 2});
+                        model_input.engram_token_windows =
+                            mtp::makeEngramVerifyWindows(engram_anchor_windows, verify_tokens);
+                    }
                 } else {
                     batch_stream_processor_->prepareDecodeDraftModelInput(stream_groups, model_input, buffer_holder_);
                 }
-                if (cache_manager_) {
-                    RETURN_IF_STATUS_ERROR(batch_stream_processor_->gatherLinearReplayInputs(
-                        stream_groups, cache_manager_->cacheConfig(), model_input, buffer_holder_, replay_rounds));
+                if (cache_manager_ && cache_manager_->cacheConfig().linear_replay.enabled()) {
+                    if (!reuse_local_inputs
+                        || !prepareContinuedLinearReplayRounds(
+                            stream_groups, continuation_batch, model_input, replay_rounds)) {
+                        reuse_local_inputs = {};
+                        replay_rounds.clear();
+                        RETURN_IF_STATUS_ERROR(batch_stream_processor_->gatherLinearReplayInputs(
+                            stream_groups, cache_manager_->cacheConfig(), model_input, buffer_holder_, replay_rounds));
+                    }
                 }
                 if (!refresh_reused_cache) {
                     ensureModelInputsOnCuda(model_input, "decode.prepare_decode_input");
@@ -1831,12 +1852,17 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
             }
             beginProfiledWork();
             ensureModelInputsOnCuda(model_input, "decode.after_tp_sync");
+            if (resumed && model_input.linear_replay && cache_manager_
+                && cache_manager_->cacheConfig().linear_replay.enabled()) {
+                refreshLinearReplayActiveBlocks(*model_input.linear_replay, model_input.kv_cache_kernel_block_id);
+            }
             if (resumed && sp_prefill_draft_model_ && (refresh_reused_cache || !isTpRank0())) {
                 mtp::applyCacheStrideToModelInput(model_input, cache_manager_->getMTPModuleCacheConfig(0));
                 draft_model_->updateKVCacheKernelBlockId(model_input);
             }
             if (propose_step_ > 1) {
-                draft_input_template = model_input;
+                engram_anchor_windows = model_input.engram_token_windows;
+                draft_input_template  = model_input;
             }
         }
         batch_size = model_input.input_lengths.size(0);
@@ -1851,6 +1877,13 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
                              model_forward_us,
                              verify_geometry ? &*verify_geometry : nullptr);
             RTP_LLM_LOG_DEBUG("[MTP decode] draftModelDecode end");
+            if (engram_anchor_windows.defined() && batch_size > 0) {
+                auto anchor_cuda = toCudaInt32WithHostHold(engram_anchor_windows, buffer_holder_);
+                auto verify_tokens =
+                    toCudaInt32WithHostHold(model_input.combo_tokens, buffer_holder_)
+                        .reshape({static_cast<int64_t>(batch_size), static_cast<int64_t>(propose_step_ + 1)});
+                model_input.engram_token_windows = mtp::makeEngramVerifyWindows(anchor_cuda, verify_tokens);
+            }
         }
     }
 
@@ -1938,7 +1971,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
     // preparation with target verify GPU execution (and without waiting for
     // target verify kernels to finish).
     std::shared_ptr<torch::Event> pre_target_draft_prepare_event;
-    if (useAsyncPrepare() || (target_commit_runner_ && (useStreamAsync() || useAsyncDeviceState()))) {
+    if (useAsyncPrepare() || (deviceSpeculativeHandoffEnabled() && (useStreamAsync() || useAsyncDeviceState()))) {
         pre_target_draft_prepare_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
         pre_target_draft_prepare_event->record(cuda_graph::graphGetCurrentStream());
     }
@@ -2263,12 +2296,10 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
     // Every rank already receives the accepted tokens/lengths and computes
     // identical TP-gathered extend logits. Retain these until scheduling decides
     // whether this committed batch can continue without another payload transfer.
-    const bool local_continuation = !is_block_draft_ && target_commit_runner_ && !mtp_indexer_share_enabled_
+    const bool local_continuation = !is_block_draft_ && deviceSpeculativeHandoffEnabled() && !mtp_indexer_share_enabled_
                                     && useStreamAsync() && useDeviceInput() && is_linear_attention_model_
-                                    && speculativeTargetTransactionsEnabled() && draft_input_template
-                                    && !draft_input_template->engram_token_windows.defined()
-                                    && !model_input.linear_replay.has_value() && !warm_up_
-                                    && !model_input.is_fake_stream;
+                                    && draft_input_template
+                                    && !warm_up_ && !model_input.is_fake_stream;
     SamplerOutput draft_prefill_sampler_output;
     torch::Tensor                                    next_history;
     std::vector<GenerateStream::MtpAsyncDeviceState> next_device_states;
@@ -2304,10 +2335,15 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
     } proactive_kv_snapshot_guard{streams};
     if (publish_output) {
         if (engram_anchor_windows.defined()) {
+            const auto anchor_cuda = toCudaInt32WithHostHold(engram_anchor_windows, buffer_holder_);
+            const auto accept_tokens_cuda =
+                toCudaInt32WithHostHold(speculative_sampler_output.accept_tokens, buffer_holder_);
+            const auto accept_len_cuda =
+                toCudaInt32WithHostHold(speculative_sampler_output.accept_len, buffer_holder_);
             next_history = MtpBatchStreamProcessor::advanceEngramTokenWindows(
-                engram_anchor_windows,
-                speculative_sampler_output.accept_tokens,
-                speculative_sampler_output.accept_len.clamp(1, static_cast<int64_t>(propose_step_ + 1)));
+                anchor_cuda,
+                accept_tokens_cuda,
+                accept_len_cuda.clamp(1, static_cast<int64_t>(propose_step_ + 1)));
             if (draft_input_template) {
                 draft_input_template->engram_token_windows = next_history;
             }
@@ -2330,7 +2366,14 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
                                                            next_state_kv_kernel_block_id,
                                                            {draft_prefill_model_output, draft_prefill_sampler_output},
                                                            draft_input_template ? &*draft_input_template : nullptr,
-                                                           proactive_kv_grew);
+                                                           proactive_kv_grew,
+                                                           &replay_rounds);
+            if (next_history.defined()) {
+                for (size_t row = 0; row < next_device_states.size(); ++row) {
+                    next_device_states[row].engram_token_window_gpu =
+                        next_history.narrow(0, static_cast<int64_t>(row), 1);
+                }
+            }
             // Include the selected continuation hidden rows in the worker's
             // readiness contract; they were produced after draft sampling.
             draft_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
@@ -2341,9 +2384,22 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
     if (local_continuation && !isTpRank0()) {
         // Values may still be produced by queued rejection/extend kernels;
         // stream ordering makes this preparation independent of host readback.
-        auto accepted          = speculative_sampler_output;
-        accepted.accept_tokens = model_input.combo_tokens.reshape(
-            {static_cast<int64_t>(batch_size), static_cast<int64_t>(propose_step_ + 1)});
+        auto          accepted = speculative_sampler_output;
+        const int64_t stride   = static_cast<int64_t>(propose_step_ + 1);
+        accepted.accept_tokens = model_input.combo_tokens.reshape({static_cast<int64_t>(batch_size), stride});
+        if (!accepted.accept_len.defined()) {
+            // In FIXED_WIDTH post-rejection layout, rank 0 broadcasts
+            // lm_output_indexes[b] = b * stride + accept_len[b] - 1.
+            auto base = torch::arange(
+                0, static_cast<int64_t>(batch_size) * stride, stride, model_input.lm_output_indexes.options());
+            accepted.accept_len = (model_input.lm_output_indexes - base + 1).to(torch::kInt32);
+        }
+        if (engram_anchor_windows.defined()) {
+            draft_input_template->engram_token_windows = MtpBatchStreamProcessor::advanceEngramTokenWindows(
+                toCudaInt32WithHostHold(engram_anchor_windows, buffer_holder_),
+                accepted.accept_tokens,
+                accepted.accept_len.clamp(1, stride));
+        }
         peer_previous_lengths = draft_input_template->sequence_lengths + 1;
         peer_continuation     = prepareDecodeBatchState(peer_previous_lengths,
                                                     accepted,
@@ -2567,12 +2623,13 @@ std::optional<GptModelInputs> MtpExecutor::launchTargetVerifyPrepareAsync(const 
                                                                           size_t                batch_size) {
     // One-step MTP already has the complete verify input and no intervening
     // draft forward to overlap. Keep its preparation at the consumption site.
-    if ((!is_block_draft_ && propose_step_ == 1) || (!useAsyncPrepare() && !target_commit_runner_)) {
+    if ((!is_block_draft_ && propose_step_ == 1) || (!useAsyncPrepare() && !deviceSpeculativeHandoffEnabled())) {
         return std::nullopt;
     }
     const auto& cache_cfg = cache_manager_->cacheConfig();
     // NOTE: combo_tokens never used in prepare stage, so it is safe to use shallow copy
-    auto model_input_copy = model_input;
+    auto model_input_copy                = model_input;
+    model_input_copy.engram_token_windows = torch::Tensor();
     mtp::applyCacheStrideToModelInput(model_input_copy, cache_cfg);
     if (is_block_draft_) {
         batch_stream_processor_->expandDSparkTargetVerifyPositionIdsFromProposal(model_input_copy);
@@ -2712,14 +2769,15 @@ void MtpExecutor::launchDraftPrefillPrepareAsync(const GptModelInputs&         m
         if (!(useStreamAsync() || useAsyncDeviceState())) {
             return;
         }
-    } else if (!useAsyncPrepare() && !(target_commit_runner_ && (useStreamAsync() || useAsyncDeviceState()))) {
+    } else if (!useAsyncPrepare() && !(deviceSpeculativeHandoffEnabled() && (useStreamAsync() || useAsyncDeviceState()))) {
         return;
     }
     const auto& mtp_cache_cfg = cache_manager_->getMTPModuleCacheConfig(0);
     // AsyncRunner value-captures model_input on its own stream/thread, so later
     // main-stream mutations cannot affect draft prefill prepare.
-    auto* draft_prefill_model         = sp_prefill_draft_model_ ? sp_prefill_draft_model_.get() : draft_model_.get();
-    auto  model_input_copy            = model_input;
+    auto* draft_prefill_model            = sp_prefill_draft_model_ ? sp_prefill_draft_model_.get() : draft_model_.get();
+    auto  model_input_copy               = model_input;
+    model_input_copy.engram_token_windows = torch::Tensor();
     model_input_copy.is_target_verify = is_block_draft_;
     model_input_copy.is_draft_extend  = !is_block_draft_;
     mtp::applyCacheStrideToModelInput(model_input_copy, mtp_cache_cfg);
@@ -2784,8 +2842,9 @@ GptModelOutputs MtpExecutor::runTargetVerifyForward(GptModelInputs& model_input,
     }
     GptModelOutputs model_output = forwardModel(model_.get(), model_input, ModelInputsModelRole::TARGET);
     RTP_LLM_LOG_DEBUG("[MTP decode] target model verify forward end");
-    model_input.is_target_verify    = false;
-    model_input.lm_head_argmax_only = false;
+    model_input.is_target_verify     = false;
+    model_input.lm_head_argmax_only  = false;
+    model_input.engram_token_windows = torch::Tensor();
     return model_output;
 }
 
@@ -2799,6 +2858,10 @@ absl::Status MtpExecutor::validateSpeculativeTargetExecutionPolicy(bool target_c
                             "speculative target commit hooks do not yet support EPLB");
     }
     return absl::OkStatus();
+}
+
+bool MtpExecutor::deviceSpeculativeHandoffEnabled() const {
+    return device_speculative_handoff_enabled_ || target_commit_runner_.has_value();
 }
 
 bool MtpExecutor::speculativeTargetTransactionsEnabled() const {
@@ -4044,21 +4107,21 @@ bool MtpExecutor::useStreamAsync() const {
     static const bool enabled = []() {
         return readEnvFlag("RTP_LLM_STREAM_ASYNC", "stream-async", "useStreamAsync");
     }();
-    return target_commit_runner_.has_value() || enabled;
+    return deviceSpeculativeHandoffEnabled() || enabled;
 }
 
 bool MtpExecutor::useAsyncDeviceState() const {
     static const bool enabled = []() {
         return readEnvFlag("RTP_LLM_MTP_ASYNC_DEVICE_STATE", "async-device-state", "enabled");
     }();
-    return target_commit_runner_.has_value() || enabled;
+    return deviceSpeculativeHandoffEnabled() || enabled;
 }
 
 bool MtpExecutor::useDropBroadSync() const {
     static const bool enabled = []() {
         return readEnvFlag("RTP_LLM_DROP_BROAD_SYNC", "drop-broad-sync", "enabled");
     }();
-    return target_commit_runner_.has_value() || enabled;
+    return deviceSpeculativeHandoffEnabled() || enabled;
 }
 
 bool MtpExecutor::useAsyncPrepare() const {
@@ -4146,6 +4209,76 @@ void MtpExecutor::publishLinearReplayWindows(const StreamGroups&                
         }
         ++row;
     }
+}
+
+void MtpExecutor::refreshLinearReplayActiveBlocks(LinearReplayInputs&  replay,
+                                                  const torch::Tensor& kv_cache_kernel_block_id) const {
+    RTP_LLM_CHECK_WITH_INFO(cache_manager_ != nullptr && cache_manager_->cacheConfig().linear_replay.enabled(),
+                            "LINEAR replay active block refresh requires enabled linear_replay cache config");
+    const auto& cache_config = cache_manager_->cacheConfig();
+    auto        block_ids    = kv_cache_kernel_block_id.dim() == 2 ? kv_cache_kernel_block_id.unsqueeze(0) :
+                                                                     kv_cache_kernel_block_id;
+    const int64_t batch      = replay.slot_ids.size(0);
+    const int64_t groups     = cache_config.groupNums();
+    RTP_LLM_CHECK_WITH_INFO(block_ids.defined() && block_ids.is_cuda() && block_ids.dim() == 3
+                                && block_ids.size(0) == groups && block_ids.size(1) == batch,
+                            "LINEAR replay active block refresh requires a grouped CUDA [group,batch,block] table");
+    replay.active_block_ids = torch::full({groups, batch}, -1, replay.slot_ids.options());
+    const auto active_rows  = replay.slot_ids >= 0;
+    for (const int group_id : cache_config.linear_replay.group_ids) {
+        const auto& group = cache_config.groups().at(static_cast<size_t>(group_id));
+        RTP_LLM_CHECK_WITH_INFO(group.policy.group_type == CacheGroupType::LINEAR && group.seqSizePerBlock() > 0,
+                                "LINEAR replay tag=%s has invalid geometry",
+                                group.tag.c_str());
+        const auto tail =
+            torch::floor_divide(replay.anchor_processed_lengths, static_cast<int64_t>(group.seqSizePerBlock()))
+                .to(torch::kInt64);
+        const auto destination = block_ids.select(0, group_id).gather(1, tail.reshape({batch, 1})).squeeze(1);
+        replay.active_block_ids.select(0, group_id)
+            .copy_(torch::where(active_rows, destination, torch::full_like(destination, -1)));
+    }
+}
+
+bool MtpExecutor::prepareContinuedLinearReplayRounds(const StreamGroups&                               stream_groups,
+                                                     const std::shared_ptr<const MtpDecodeBatchState>& batch,
+                                                     const GptModelInputs&                             model_input,
+                                                     std::vector<GenerateStream::LinearReplayRound>&   rounds) const {
+    if (!batch || !batch->draft_inputs.linear_replay || !model_input.linear_replay) {
+        return false;
+    }
+    const auto streams = stream_groups.allStreams();
+    if (streams.empty() || batch->linear_replay_slot_ids.size() != streams.size()
+        || batch->linear_replay_log_banks.size() != streams.size()) {
+        return false;
+    }
+    rounds.clear();
+    rounds.reserve(streams.size());
+    size_t row = 0;
+    for (const auto& stream : streams) {
+        if (stream->isFakeStream() || stream->nextBatchSize() != 1) {
+            rounds.clear();
+            return false;
+        }
+        auto round_status = stream->prepareLinearReplayRound();
+        if (!round_status.ok()) {
+            rounds.clear();
+            return false;
+        }
+        auto round = std::move(round_status.value());
+        if (!round.lease || !round.previous_window
+            || round.lease->slot_id != batch->linear_replay_slot_ids[row]
+            || round.historyLogBank() != batch->linear_replay_log_banks[row]
+            || round.previous_window->produced_steps != static_cast<int32_t>(propose_step_ + 1)) {
+            rounds.clear();
+            return false;
+        }
+        if (round.previous_window->device_ready) {
+            round.previous_window->device_ready->block(cuda_graph::graphGetCurrentStream());
+        }
+        rounds.push_back(std::move(round));
+        ++row;
+    }
+    return true;
 }
 
 void MtpExecutor::publishSyncMtpDeviceState(const StreamGroups&                          stream_groups,
@@ -4238,8 +4371,10 @@ void MtpExecutor::publishSyncMtpDeviceState(const StreamGroups&                 
 
 void MtpExecutor::prepareNextDraftAttentionInputs(const GptModelInputs& inputs) {
     RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(prepare_next_draft_attention)");
-    auto decode           = inputs;
-    decode.prefix_lengths = torch::empty({0}, inputs.sequence_lengths.options());
+    auto decode                 = inputs;
+    decode.engram_token_windows = torch::Tensor();
+    decode.linear_replay.reset();
+    decode.prefix_lengths       = torch::empty({0}, inputs.sequence_lengths.options());
     mtp::applyCacheStrideToModelInput(decode, cache_manager_->getMTPModuleCacheConfig(0));
     draft_model_->prepareAttentionInputs(decode);
 }
@@ -4313,6 +4448,28 @@ MtpExecutor::prepareDecodeBatchState(const torch::Tensor&                       
         next.sequence_lengths        = batch->next_seq_lengths - 1;
         next.prefix_lengths          = next.sequence_lengths;
         next.sequence_lengths_plus_1 = torch::Tensor();
+        if (draft_input_template->linear_replay) {
+            const auto&        prev        = *draft_input_template->linear_replay;
+            const auto         active_rows = prev.slot_ids >= 0;
+            LinearReplayInputs next_replay;
+            next_replay.slot_ids                 = prev.slot_ids.clone();
+            // Keep a valid [groups, batch] placeholder shape for shape-hint serialization;
+            // active_block_ids is recomputed from the authoritative kv_cache_kernel_block_id
+            // after tpSyncModelInputs (once any page-boundary table growth has landed).
+            next_replay.active_block_ids         = prev.active_block_ids.clone();
+            next_replay.prev_accept_lengths      = torch::where(active_rows, accept_i32, prev.prev_accept_lengths);
+            next_replay.history_valid_lengths    = torch::where(
+                active_rows,
+                torch::full_like(prev.history_valid_lengths, static_cast<int32_t>(width)),
+                prev.history_valid_lengths);
+            next_replay.history_log_banks        =
+                torch::where(active_rows, 1 - prev.history_log_banks, prev.history_log_banks);
+            next_replay.init_kinds               = torch::zeros_like(prev.init_kinds);
+            next_replay.state_read_block_ids     = prev.active_block_ids.clone();
+            next_replay.anchor_processed_lengths =
+                torch::where(active_rows, prev.anchor_processed_lengths + accept_i32, prev.anchor_processed_lengths);
+            next.linear_replay = std::move(next_replay);
+        }
     }
     next.last_hidden_states = torch::Tensor();
     const auto& hidden      = draft_prefill_output.model_output.all_hidden_states;
@@ -4346,7 +4503,7 @@ bool MtpExecutor::proactivelyGrowMtpKvCacheForNextRound(const StreamGroups&     
                                                         const std::vector<std::string>& group_tags,
                                                         torch::Tensor&                  kv_cache_block_id,
                                                         torch::Tensor&                  kv_cache_kernel_block_id) {
-    if (!target_commit_runner_.has_value() || !is_linear_attention_model_ || !useDeviceInput() || is_block_draft_
+    if (!deviceSpeculativeHandoffEnabled() || !is_linear_attention_model_ || !useDeviceInput() || is_block_draft_
         || group_tags.empty() || !batch_stream_processor_
         || (cache_manager_ && cache_manager_->cacheConfig().linear_replay.enabled())
         || !kv_cache_block_id.defined() || !kv_cache_block_id.is_cuda() || !kv_cache_kernel_block_id.defined()
@@ -4410,14 +4567,15 @@ bool MtpExecutor::proactivelyGrowMtpKvCacheForNextRound(const StreamGroups&     
 }
 
 std::vector<GenerateStream::MtpAsyncDeviceState>
-MtpExecutor::prepareDecodeDeviceStates(const StreamGroups&                          stream_groups,
-                                       const speculative::SpeculativeSamplerOutput& spec_decode_output,
-                                       const torch::Tensor&                         verify_position_ids,
-                                       const torch::Tensor&                         kv_cache_block_id,
-                                       const torch::Tensor&                         kv_cache_kernel_block_id,
-                                       const MergedOutput&                          draft_prefill_output,
-                                       const GptModelInputs*                        draft_input_template,
-                                       bool                                         peer_cache_table_refresh_needed) {
+MtpExecutor::prepareDecodeDeviceStates(const StreamGroups&                                   stream_groups,
+                                       const speculative::SpeculativeSamplerOutput&          spec_decode_output,
+                                       const torch::Tensor&                                  verify_position_ids,
+                                       const torch::Tensor&                                  kv_cache_block_id,
+                                       const torch::Tensor&                                  kv_cache_kernel_block_id,
+                                       const MergedOutput&                                   draft_prefill_output,
+                                       const GptModelInputs*                                 draft_input_template,
+                                       bool                                                  peer_cache_table_refresh_needed,
+                                       const std::vector<GenerateStream::LinearReplayRound>* replay_rounds) {
     RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(prepare_device_continuation)");
 
     const auto all_streams = stream_groups.allStreams();
@@ -4494,6 +4652,16 @@ MtpExecutor::prepareDecodeDeviceStates(const StreamGroups&                      
         next_batch->peer_cache_table_refresh_needed = peer_cache_table_refresh_needed;
         for (const auto& stream : all_streams) {
             next_batch->stream_ids.push_back(stream->streamId());
+        }
+        if (next_batch->draft_inputs.linear_replay && replay_rounds
+            && replay_rounds->size() == next_batch->stream_ids.size()) {
+            next_batch->linear_replay_slot_ids.reserve(replay_rounds->size());
+            next_batch->linear_replay_log_banks.reserve(replay_rounds->size());
+            for (const auto& round : *replay_rounds) {
+                next_batch->linear_replay_slot_ids.push_back(round.lease ? round.lease->slot_id : -1);
+                next_batch->linear_replay_log_banks.push_back(
+                    round.lease ? (1 - round.historyLogBank()) : 0);
+            }
         }
     }
 

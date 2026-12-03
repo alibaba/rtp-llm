@@ -722,10 +722,12 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
                 ctx.input_lengths[ctx.batch_idx]    = stream->inputLength();
                 ctx.sequence_lengths[ctx.batch_idx] = stream->seqLength() - 1;
                 if (config_.has_engram) {
-                    fillEngramTokenWindows(stream->completeTokenIdsVec(i),
-                                           stream->seqLength() - 1,
-                                           1,
-                                           model_input.engram_token_windows.data_ptr<int32_t>() + ctx.batch_idx * 4);
+                    fillSemanticEngramTokenWindows(
+                        stream,
+                        i,
+                        stream->seqLength() - 1,
+                        1,
+                        model_input.engram_token_windows.data_ptr<int32_t>() + ctx.batch_idx * 4);
                 }
                 if (model_input.record_lengths) {
                     model_input.record_lengths->q_tokens[ctx.batch_idx]         = 1;
@@ -816,10 +818,12 @@ absl::Status NormalModelInputGatherer::processContextStreams(GptModelInputs&    
             }
             memcpy(ctx.merged_tokens + ctx.token_idx, input_tokens.data(), input_tokens.size() * sizeof(int));
             if (config_.has_engram) {
-                fillEngramTokenWindows(stream->completeTokenIdsVec(i),
-                                       stream->prefixLength(),
-                                       input_tokens.size(),
-                                       model_input.engram_token_windows.data_ptr<int32_t>() + ctx.token_idx * 4);
+                fillSemanticEngramTokenWindows(
+                    stream,
+                    i,
+                    stream->prefixLength(),
+                    input_tokens.size(),
+                    model_input.engram_token_windows.data_ptr<int32_t>() + ctx.token_idx * 4);
             }
             if (model_input.all_input_token_ids) {
                 const auto full_length = std::max(stream->inputLength(), stream->seqLength());

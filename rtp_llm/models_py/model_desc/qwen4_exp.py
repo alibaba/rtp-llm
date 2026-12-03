@@ -1,6 +1,5 @@
 import json
 import logging
-import weakref
 from collections.abc import Mapping
 from typing import Any, Dict, Optional
 
@@ -14,7 +13,6 @@ from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import (
     INDEXER_KV_TAG,
     INDEXER_ROPE_POS_TAG,
     INDEXER_STATE_TAG,
-    PLE_NGRAM_CTX_TAG,
     PLE_STATE_TAG,
 )
 from rtp_llm.models_py.model_desc.block_map import (
@@ -39,13 +37,6 @@ from rtp_llm.models_py.model_desc.qwen4_exp_runtime.pd_publication import (
 )
 from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_execution import (
     PLEExecution,
-    ple_input_ids,
-)
-from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_state import (
-    _PLETargetTransaction,
-)
-from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_transaction import (
-    PLETransactionCoordinator,
 )
 from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_cache_views import (
     qsa_strict_validation_enabled,
@@ -1316,7 +1307,6 @@ class Qwen4ExpModel(Qwen35Model):
     _side_region_tags = frozenset(
         {
             PLE_STATE_TAG,
-            PLE_NGRAM_CTX_TAG,
             INDEXER_KV_TAG,
             INDEXER_STATE_TAG,
             INDEXER_ROPE_POS_TAG,
@@ -1394,8 +1384,6 @@ class Qwen4ExpModel(Qwen35Model):
                 role=getattr(parallelism_config, "role_type", "PDFUSION")
             )
         self.ple_layers = nn.ModuleDict()
-        self._ple_target_transaction: Optional[_PLETargetTransaction] = None
-        self._ple_graph_target_transactions: Dict[int, _PLETargetTransaction] = {}
         self._capture_mtp_target_hidden = bool(getattr(self.config, "is_mtp", False))
         if getattr(self.config, "enable_qwen4_ple", False):
             self._build_ple_layers()
@@ -1451,14 +1439,6 @@ class Qwen4ExpModel(Qwen35Model):
                 head_ipc=self._head_ipc_gather,
                 flashinfer_ar=hopper_communicator,
             )
-        from rtp_llm.models_py.modules.qwen4_exp.cpu_target_status import (
-            prepare_cpu_target_status,
-        )
-
-        self._cpu_target_status = prepare_cpu_target_status(config, parallelism_config)
-        self._cpu_target_verdict_status = prepare_cpu_target_status(
-            config, parallelism_config
-        )
         from rtp_llm.models_py.modules.qwen4_exp.tp_reduce import (
             install_ple_all_reduce,
             install_target_graph_all_reduce,
@@ -1496,20 +1476,6 @@ class Qwen4ExpModel(Qwen35Model):
                 json.dumps(summarize_compute_inventory(inventory), sort_keys=True),
             )
 
-    def _ple_coordinator(self) -> PLETransactionCoordinator:
-        coordinator = self.__dict__.get("_ple_transaction_coordinator")
-        if coordinator is None:
-            owner = weakref.ref(self)
-
-            def fault(phase: str) -> None:
-                model = owner()
-                if model is not None:
-                    model._maybe_inject_speculative_fault(phase)
-
-            coordinator = PLETransactionCoordinator(self.ple_layers, fault)
-            self._ple_transaction_coordinator = coordinator
-        return coordinator
-
     def _ple_execution(self) -> PLEExecution:
         execution = self.__dict__.get("_ple_execution_runtime")
         if execution is None or execution.kv_cache is not self.kv_cache:
@@ -1518,26 +1484,9 @@ class Qwen4ExpModel(Qwen35Model):
                 self.kv_cache,
                 self.parallelism_config,
                 ple_eos_token_id(self.config),
-                self._ple_coordinator(),
             )
             self._ple_execution_runtime = execution
         return execution
-
-    @property
-    def _ple_target_transaction(self):
-        return self._ple_coordinator().active_transaction
-
-    @_ple_target_transaction.setter
-    def _ple_target_transaction(self, value):
-        self._ple_coordinator().active_transaction = value
-
-    @property
-    def _ple_graph_target_transactions(self):
-        return self._ple_coordinator().captured_transactions
-
-    @_ple_graph_target_transactions.setter
-    def _ple_graph_target_transactions(self, value):
-        self._ple_coordinator().captured_transactions = value
 
     def resource_usage(self) -> dict[str, int]:
         totals = {}
@@ -1568,15 +1517,9 @@ class Qwen4ExpModel(Qwen35Model):
         }
         for device in devices:
             torch.cuda.synchronize(device)
-        coordinator = self.__dict__.get("_ple_transaction_coordinator")
-        if coordinator is not None:
-            coordinator.close()
         for ple in self.ple_layers.values():
             ple.ple_embedding.close()
         self._ple_execution_runtime = None
-        status = self.__dict__.get("_cpu_target_status")
-        if status is not None:
-            status.close()
         target_reduce = self.__dict__.get("_target_reduce")
         if target_reduce is not None:
             target_reduce.close()
@@ -1587,9 +1530,6 @@ class Qwen4ExpModel(Qwen35Model):
         workspace = self.__dict__.get("_head_ipc_gather")
         if workspace is not None:
             workspace.close()
-        verdict_status = self.__dict__.get("_cpu_target_verdict_status")
-        if verdict_status is not None:
-            verdict_status.close()
         self._closed = True
 
     def try_gather_fp8_lm_head_for_tp(self, local):
@@ -1793,16 +1733,12 @@ class Qwen4ExpModel(Qwen35Model):
                 layer_weights, W.qwen4_ple_value_proj_w, unit.value_projection
             )
 
-    def _maybe_inject_speculative_fault(self, phase: str) -> None:
-        """Invoke the private transaction test hook with actual phase and rank."""
-        hook = getattr(self, "_speculative_test_hook", None)
-        if hook is not None:
-            hook(phase, int(self.parallelism_config.get_attn_tp_rank()))
+    def cuda_graph_engram_window_size(self) -> int:
+        return 4 if self.ple_layers else 0
 
     def on_cuda_graph_warmup(self, inputs: PyModelInputs) -> None:
         """Release eager-only state after each graph warmup forward."""
-        if get_primary_attention_inputs(inputs).is_target_verify:
-            self._ple_coordinator().clear_speculative_target_graph_capture()
+        return
 
     def on_cuda_graph_capture(self, graph_key: int, inputs: PyModelInputs) -> None:
         """Retain model-owned tensors for this captured graph instance."""
@@ -1811,18 +1747,19 @@ class Qwen4ExpModel(Qwen35Model):
         target_reduce = self.__dict__.get("_target_reduce")
         if target_reduce is not None:
             target_reduce.finish_graph_capture()
-        return self._ple_coordinator().save_speculative_target_graph_capture(graph_key)
 
     def on_cuda_graph_replay(self, graph_key: int, inputs: PyModelInputs) -> None:
         """Activate the model state belonging to the graph that just replayed."""
         if not get_primary_attention_inputs(inputs).is_target_verify:
             return
-        self._ple_coordinator().activate_speculative_target_graph_replay(graph_key)
         head_graph = self.__dict__.get("_target_head_graph")
         if head_graph is not None:
             head_graph.activate(graph_key)
 
     def requires_speculative_target_commit(self) -> bool:
+        return False
+
+    def supports_device_speculative_handoff(self) -> bool:
         parallelism = getattr(self, "parallelism_config", None)
         role = str(getattr(parallelism, "role_type", "PDFUSION")).rsplit(".", 1)[-1]
         return (
@@ -1831,74 +1768,29 @@ class Qwen4ExpModel(Qwen35Model):
             and not bool(getattr(self.config, "is_mtp", False))
         )
 
-    def has_speculative_target_status_reducer(self) -> bool:
-        return self.__dict__.get("_cpu_target_status") is not None
-
-    def has_speculative_target_verdict_status_reducer(self) -> bool:
-        return self.__dict__.get("_cpu_target_verdict_status") is not None
-
-    def supports_device_speculative_handoff(self) -> bool:
-        # The draft reads verify outputs and owns separate cache pools. It
-        # never reads the target PLE state written by the commit worker.
-        return bool(self.ple_layers)
-
-    def supports_async_speculative_target_verdict(self) -> bool:
-        return bool(self.ple_layers)
-
     def supports_fast_greedy_mtp_sampling(self) -> bool:
         return not bool(getattr(self.config, "is_mtp", False))
-
-    def reduce_speculative_target_prepare_status(self, local_ok: bool) -> bool:
-        status = self.__dict__.get("_cpu_target_status")
-        if status is None:
-            raise RuntimeError("CPU target status was not initialized collectively")
-        return status.reduce(local_ok)
-
-    def reduce_speculative_target_verdict_status(self, local_ok: bool) -> bool:
-        status = self.__dict__.get("_cpu_target_verdict_status")
-        if status is None:
-            raise RuntimeError(
-                "CPU target verdict status was not initialized collectively"
-            )
-        return status.reduce(local_ok)
-
-    def prepare_speculative_target_commit(
-        self, accept_len: torch.Tensor, defer_verdict: bool = False
-    ) -> None:
-        return self._ple_coordinator().prepare_speculative_target_commit(
-            accept_len, defer_verdict=defer_verdict
-        )
-
-    def finish_speculative_target_commit(self, commit: bool) -> None:
-        return self._ple_coordinator().finish_speculative_target_commit(commit)
-
-    def finalize_speculative_target_commit(self) -> None:
-        return self._ple_coordinator().finalize_speculative_target_commit()
-
-    def settle_speculative_target_verdict(self) -> None:
-        return self._ple_coordinator().settle_speculative_target_verdict()
 
     def _start_eager_ple_prefetch(
         self,
         inputs: PyModelInputs,
         attention_inputs,
-        ple_ids: torch.Tensor | None = None,
+        engram_windows: torch.Tensor | None = None,
     ):
         if not self.ple_layers:
             return {}
         with record_function_range("qwen4.ple.prefetch"):
             return self._ple_execution()._start_eager_ple_prefetch(
-                inputs, attention_inputs, ple_ids
+                inputs, attention_inputs, engram_windows
             )
 
     def _apply_ple(
         self,
         layer_idx: int,
         hyper_states: torch.Tensor,
-        input_ids: torch.Tensor,
+        engram_windows: torch.Tensor | None,
         attention_inputs: Any,
         prefetch=None,
-        metadata_cache=None,
     ) -> torch.Tensor:
         if str(layer_idx) not in self.ple_layers:
             return hyper_states
@@ -1906,10 +1798,9 @@ class Qwen4ExpModel(Qwen35Model):
             return self._ple_execution()._apply_ple(
                 layer_idx,
                 hyper_states,
-                input_ids,
+                engram_windows,
                 attention_inputs,
                 prefetch,
-                metadata_cache,
             )
 
     def _attention_tag(self, layer_idx: int) -> str:
@@ -2051,9 +1942,6 @@ class Qwen4ExpModel(Qwen35Model):
         ):
             mark_projection_for_restart(weights.global_weights, projection)
 
-    def _ple_input_ids(self, inputs: PyModelInputs) -> torch.Tensor:
-        return ple_input_ids(inputs, ple_eos_token_id(getattr(self, "config", None)))
-
     def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:
         if self.__dict__.get("_closed", False):
             raise RuntimeError("Qwen4 model is closed")
@@ -2102,11 +1990,11 @@ class Qwen4ExpModel(Qwen35Model):
             if head_graph is not None and head_graph.enabled:
                 primary = get_primary_attention_inputs(inputs)
                 if primary.is_cuda_graph and primary.is_target_verify:
-                    transaction = self._ple_target_transaction
-                    if transaction is not None:
-                        head_graph.stage(
-                            self._fp8_lm_head, outputs.hidden_states, transaction.batch_size
-                        )
+                    head_graph.stage(
+                        self._fp8_lm_head,
+                        outputs.hidden_states,
+                        int(primary.input_lengths.numel()),
+                    )
             return outputs
         finally:
             if target_reduce is not None:
@@ -2122,14 +2010,6 @@ class Qwen4ExpModel(Qwen35Model):
     def _forward_with_ple_prefetch(
         self, inputs: PyModelInputs, fmha_impl: Any = None
     ) -> PyModelOutputs:
-        if (
-            self.ple_layers
-            and getattr(self, "_ple_target_transaction", None) is not None
-        ):
-            raise RuntimeError(
-                "qwen4_exp PLE target transaction must be finalized or rolled "
-                "back before the next forward"
-            )
         attention_inputs = get_attention_inputs_value(inputs)
         has_side_caches = bool(self.ple_layers) or any(
             getattr(getattr(layer, "self_attn", None), "qsa_indexer", None) is not None
@@ -2169,24 +2049,19 @@ class Qwen4ExpModel(Qwen35Model):
         # lookup waits for it, despite the independent CUDA streams.
         prefetch_after_embedding = False
         if type(self) is Qwen4ExpModel and self.ple_layers:
-            # Native grouped inputs are a tag mapping. Use the same PLE
-            # context group as _start_eager_ple_prefetch, not the mapping
-            # itself or an unrelated attention group's execution mode.
-            ple_context_inputs = select_attention_inputs_for_tag(
-                attention_inputs, PLE_NGRAM_CTX_TAG
+            ple_state_inputs = select_attention_inputs_for_tag(
+                attention_inputs, PLE_STATE_TAG
             )
             prefetch_after_embedding = bool(
-                ple_context_inputs.is_prefill and not ple_context_inputs.is_cuda_graph
+                ple_state_inputs.is_prefill and not ple_state_inputs.is_cuda_graph
             )
-        ple_input_ids = (
-            self._ple_input_ids(inputs)
-            if self.ple_layers and not prefetch_after_embedding
-            else inputs.input_ids
-        )
+        ple_engram_windows = getattr(inputs, "engram_token_windows", None)
         ple_prefetch = (
             {}
             if prefetch_after_embedding
-            else self._start_eager_ple_prefetch(inputs, attention_inputs, ple_input_ids)
+            else self._start_eager_ple_prefetch(
+                inputs, attention_inputs, ple_engram_windows
+            )
         )
         with record_function_range("qwen4.embedding"):
             prepared_hyper = self._try_fp8_hyper_embedding(inputs)
@@ -2196,9 +2071,8 @@ class Qwen4ExpModel(Qwen35Model):
                 else prepared_hyper
             )
         if prefetch_after_embedding:
-            ple_input_ids = self._ple_input_ids(inputs)
             ple_prefetch = self._start_eager_ple_prefetch(
-                inputs, attention_inputs, ple_input_ids
+                inputs, attention_inputs, ple_engram_windows
             )
 
         is_cuda_graph = _is_cuda_graph_forward(inputs, fmha_impl)
@@ -2251,14 +2125,13 @@ class Qwen4ExpModel(Qwen35Model):
                         pending_injection = None
                     if self.kv_cache is None:
                         raise RuntimeError(
-                            "qwen4_exp PLE requires its two state cache regions"
+                            "qwen4_exp PLE requires its state cache region"
                         )
                     hyper_states = self._apply_ple(
                         i,
                         hyper_states,
-                        ple_input_ids,
+                        ple_engram_windows,
                         attention_inputs,
-                        metadata_cache=qsa_metadata_cache,
                         **({"prefetch": ple_prefetch.pop(i)} if i in ple_prefetch else {}),
                     )
                 if self.kv_cache is None:

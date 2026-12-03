@@ -441,3 +441,20 @@ def validate_qwen4_runtime(config, parallelism):
                 "even rank-local shard split, got "
                 f"split_ngram_parts={shard_count}, attn_tp_size={tp_size}"
             )
+        from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import (
+            PLE_CONV_RING_SIZE,
+            ple_short_conv_state_len,
+        )
+
+        conv_kernel = int(getattr(config, "_qwen4_ple_conv_kernel_size", 0))
+        ngram_size = int(getattr(config, "_qwen4_ngram_size", 0))
+        if conv_kernel > 0 and ngram_size > 0:
+            state_len = ple_short_conv_state_len(conv_kernel, ngram_size)
+            if state_len + (gamma + 1) > PLE_CONV_RING_SIZE:
+                raise RuntimeError(
+                    "qwen4_exp PLE conv ring requires state_len + (gen_num_per_cycle + 1) "
+                    f"<= {PLE_CONV_RING_SIZE}; got {state_len} + ({gamma} + 1) > "
+                    f"{PLE_CONV_RING_SIZE}"
+                )
+        if attn_config is not None and not getattr(config, "is_mtp", False):
+            attn_config.enable_engram_token_windows = True

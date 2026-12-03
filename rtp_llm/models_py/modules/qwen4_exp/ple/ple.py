@@ -308,6 +308,79 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             blocks.append(hashed + head_offsets)
         return torch.cat(blocks, dim=-1)[:, -seq_len:]
 
+    def hashed_ids_from_windows(self, token_windows: torch.Tensor) -> torch.Tensor:
+        """Hash packed [N, >=ngram_size] engram_token_windows ([t, t-1, t-2, ...]).
+
+        Negative entries (``-1`` sentinel for out-of-bounds or masked media tokens)
+        map to ``eos_token_id`` with the exact same EOS reset semantics as
+        :meth:`hashed_ids`.
+        """
+        if token_windows.ndim != 2 or int(token_windows.shape[1]) < self.ngram_size:
+            raise ValueError(
+                "qwen4_exp PLE token_windows must be 2-D with width >= "
+                f"{self.ngram_size}, got shape {tuple(token_windows.shape)}"
+            )
+        if token_windows.shape[0] == 0:
+            return torch.empty(
+                (0, self.vocab_sizes.numel()),
+                device=self.vocab_sizes.device,
+                dtype=torch.int64,
+            )
+        if token_windows.is_cuda and torch.version.hip is None:
+            from rtp_llm.models_py.kernels.cuda.qwen4_ple.hash import (
+                try_hashed_engram_windows,
+            )
+
+            fused = try_hashed_engram_windows(
+                token_windows,
+                self.vocab_sizes,
+                self.offsets,
+                self.multipliers,
+                ngram_size=self.ngram_size,
+                heads_per_ngram=self.heads_per_ngram,
+                eos_token_id=self.eos_token_id,
+            )
+            if fused is not None:
+                return fused
+        w = token_windows[:, : self.ngram_size].to(
+            device=self.vocab_sizes.device, dtype=torch.int64
+        )
+        w = torch.where(w < 0, self.eos_token_id, w)
+        return self.hashed_ids(w.flip(1), 1).squeeze(1)
+
+    def forward_windows(self, token_windows: torch.Tensor) -> torch.Tensor:
+        """Hash and gather embeddings for packed [N, >=ngram_size] token windows."""
+        if (
+            self.shards[0].device.type == "cpu"
+            and self.ngram_size == 3
+            and self.heads_per_ngram == 8
+            and self._cpu_uva_pointers is not None
+            and type(self) is Qwen4ExpNGramEmbedding
+            and type(self).hashed_ids is _NGRAM_HASHED_IDS
+            and type(self).gather is _NGRAM_GATHER
+            and "hashed_ids" not in self.__dict__
+            and "gather" not in self.__dict__
+            and "hashed_ids_from_windows" not in self.__dict__
+        ):
+            from rtp_llm.models_py.kernels.cuda.qwen4_ple.gather import (
+                try_gather_hashed_engram_windows,
+            )
+
+            rows = try_gather_hashed_engram_windows(
+                token_windows,
+                self.vocab_sizes,
+                self.offsets,
+                self.multipliers,
+                self.shards,
+                self._cpu_uva_pointers,
+                self.total_shards,
+                self.eos_token_id,
+                scale=self.weight_scale,
+            )
+            if rows is not None:
+                return self._reduce_rows(rows)
+        return self.gather(self.hashed_ids_from_windows(token_windows))
+
     def _gather_local(self, ngram_ids: torch.Tensor) -> torch.Tensor:
         if self.shards[0].device.type == "cpu":
             if self._graph_gather_required and not self._cpu_uva_enabled:
@@ -1102,26 +1175,8 @@ class Qwen4ExpPLELayer(nn.Module):
         embeddings: Optional[torch.Tensor] = None,
         add_residual: bool = False,
         reuse_conv_buffer: bool = False,
-        conv_read_blocks: Optional[torch.Tensor] = None,
-        conv_write_blocks: Optional[torch.Tensor] = None,
-        conv_write_mode: Optional[torch.Tensor] = None,
-        context_write: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> tuple:
-        """One decode token: PLE output plus the rolled conv buffer.
-
-        ``hyper_state`` is ``[B, 1, hc_hidden]``; ``token_history_step`` is
-        ``[B, context_len + 1]`` (cached context ids followed by the new token);
-        ``conv_buffer`` is ``[B, state_len, hc_hidden]`` of prior conv inputs.
-        Unlike prefill's ``_short_conv``, the real cached history is used instead
-        of a zero left pad. With ``add_residual``, the output includes the
-        outer addition of ``hyper_state`` after the PLE output is rounded.
-        Set ``reuse_conv_buffer`` only for a disposable history buffer. The
-        qualified fused path may write the rolled history into that buffer.
-        With validated ``conv_read_blocks`` from the decode plan,
-        ``conv_buffer`` is the history pool. A plan with ``conv_write_blocks``
-        and ``conv_write_mode`` can commit directly to it and return no buffer.
-        ``context_write`` supplies the matching context pool and destination IDs.
-        """
+        """One decode token: PLE output plus the rolled conv buffer (non-paged reference)."""
         key, value = self._project_key_value(
             hyper_state, token_history_step, embeddings, decode=True
         )
@@ -1140,18 +1195,10 @@ class Qwen4ExpPLELayer(nn.Module):
                 self.norm_eps,
                 self.conv_dilation,
                 add_residual=add_residual,
-                reuse_history=reuse_conv_buffer and conv_read_blocks is None,
-                history_read_blocks=conv_read_blocks,
-                history_write_blocks=conv_write_blocks,
-                history_write_mode=conv_write_mode,
-                context_write=(
-                    (*context_write, token_history_step) if context_write is not None else None
-                ),
+                reuse_history=reuse_conv_buffer,
             )
             if fused is not None:
                 return fused
-        if conv_read_blocks is not None:
-            conv_buffer = conv_buffer.index_select(0, conv_read_blocks)
         gated_value, gated_value_normed = self._gate_projected_values(
             key, value, hyper_state
         )
@@ -1272,3 +1319,376 @@ class Qwen4ExpPLELayer(nn.Module):
             )
         output = gated_value + conv_out
         return (hyper_states + output if add_residual else output), candidate_inputs
+
+    def prefill_ring(
+        self,
+        hyper_states: torch.Tensor,
+        token_windows: torch.Tensor,
+        page_size: int,
+        conv_buffer: Optional[torch.Tensor] = None,
+        *,
+        embeddings: Optional[torch.Tensor] = None,
+        add_residual: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run PLE prefill from packed [L, >=3] engram windows and return (output, normed).
+
+        ``hyper_states`` is ``[1, L, hc_hidden]``; ``normed`` is ``[1, L, hc_hidden]``
+        so the caller can scatter per-page tail slots into the 16-slot ring pool.
+        """
+        if page_size <= 0:
+            raise ValueError("PLE ring prefill page size must be positive")
+        batch, length, width = hyper_states.shape
+        if length <= 0:
+            raise ValueError("PLE ring prefill must contain at least one token")
+        if conv_buffer is not None and (
+            conv_buffer.shape != (batch, self.short_conv_state_len, width)
+            or conv_buffer.device != hyper_states.device
+            or conv_buffer.dtype != hyper_states.dtype
+        ):
+            raise ValueError("PLE ring prefill conv_buffer geometry is invalid")
+        if embeddings is None:
+            embeddings = self.ple_embedding.forward_windows(token_windows).view(
+                batch, length, -1
+            )
+        bf16_prefill = self._bf16_prefill_enabled(
+            hyper_states, embeddings, page_size
+        )
+        if (
+            batch == 1
+            and width == 10240
+            and hyper_states.is_cuda
+            and hyper_states.dtype == torch.bfloat16
+            and torch.version.hip is None
+            and _sm_supported(hyper_states.device)
+            and (
+                bf16_prefill
+                or (
+                    self.key_projection is not None
+                    and self.value_projection is not None
+                    and self.key_projection.use_scaled_mm
+                    and self.value_projection.use_scaled_mm
+                )
+            )
+        ):
+            from rtp_llm.models_py.kernels.cuda.qwen4_ple.gate import try_ple_gate
+            from rtp_llm.models_py.modules.base.common.fp8_linear import (
+                project_fp8_pair,
+            )
+
+            from .ple_page_projection import project_pages_pair
+
+            if bf16_prefill:
+                projected = (
+                    F.linear(embeddings, self.key_proj),
+                    F.linear(embeddings, self.value_proj),
+                    None,
+                )
+            else:
+                projected = project_pages_pair(
+                    embeddings, self.key_projection, self.value_projection, page_size
+                )
+            projection_scales = None
+            projection_done = projected is not None
+            if projection_done:
+                key, value, projection_scales = projected
+            else:
+                keys, values = [], []
+                for start in range(0, length, page_size):
+                    page = embeddings[
+                        :, start : min(start + page_size, length)
+                    ].contiguous()
+                    pair = project_fp8_pair(
+                        page, self.key_projection, self.value_projection
+                    )
+                    if pair is None:
+                        break
+                    keys.append(pair[0])
+                    values.append(pair[1])
+                else:
+                    key = keys[0] if len(keys) == 1 else torch.cat(keys, 1)
+                    value = values[0] if len(values) == 1 else torch.cat(values, 1)
+                    projection_done = True
+            if projection_done:
+                fused = try_ple_gate(
+                    key,
+                    value,
+                    hyper_states,
+                    self.norm_key,
+                    self.norm_query,
+                    self.norm_conv,
+                    self.norm_eps,
+                    projection_scales=projection_scales,
+                    page_size=page_size,
+                )
+                if fused is not None:
+                    gated, normed = fused
+                    from rtp_llm.models_py.kernels.cuda.qwen4_ple.conv import (
+                        try_ple_conv,
+                    )
+
+                    output = try_ple_conv(
+                        gated,
+                        normed,
+                        conv_buffer,
+                        self.conv_weight,
+                        self.conv_dilation,
+                        residual=hyper_states if add_residual else None,
+                        tune_bf16_prefill=bf16_prefill,
+                    )
+                    if output is not None:
+                        return output, normed
+
+        gated_value, normed = self._gated_values(
+            hyper_states, None, embeddings=embeddings
+        )
+        if hyper_states.is_cuda and torch.version.hip is None:
+            from rtp_llm.models_py.kernels.cuda.qwen4_ple.conv import try_ple_conv
+
+            fused = try_ple_conv(
+                gated_value,
+                normed,
+                conv_buffer,
+                self.conv_weight,
+                self.conv_dilation,
+                residual=hyper_states if add_residual else None,
+            )
+            if fused is not None:
+                return fused, normed
+        if conv_buffer is None:
+            conv_out = self._short_conv(normed)
+        else:
+            conv_in = torch.cat([conv_buffer, normed], dim=1).transpose(1, 2)
+            conv_out = F.silu(
+                F.conv1d(
+                    conv_in,
+                    self.conv_weight,
+                    groups=self.hc_hidden_size,
+                    dilation=self.conv_dilation,
+                )
+            ).transpose(1, 2)
+        output = gated_value + conv_out
+        return (hyper_states + output if add_residual else output), normed
+
+    def decode_step_ring(
+        self,
+        hyper_state: torch.Tensor,
+        token_windows: torch.Tensor,
+        state_pool: torch.Tensor,
+        block_table: torch.Tensor,
+        seq_lengths: torch.Tensor,
+        page_size: int,
+        *,
+        pos_offset: int = 0,
+        embeddings: Optional[torch.Tensor] = None,
+        add_residual: bool = False,
+    ) -> torch.Tensor:
+        """Single-token decode reading/writing the 16-slot Token-Owning-Page ring."""
+        batch = int(hyper_state.shape[0])
+        if embeddings is None:
+            embeddings = self.ple_embedding.forward_windows(token_windows).view(
+                batch, 1, -1
+            )
+        elif embeddings.ndim == 2:
+            embeddings = embeddings.view(batch, 1, -1)
+        key, value = self._project_key_value(
+            hyper_state, None, embeddings, decode=True
+        )
+        if hyper_state.is_cuda and torch.version.hip is None:
+            from .ple_decode_fusion_triton import try_ple_decode_ring_fusion
+
+            fused = try_ple_decode_ring_fusion(
+                key,
+                value,
+                hyper_state,
+                self.norm_key,
+                self.norm_query,
+                self.norm_conv,
+                state_pool,
+                block_table,
+                seq_lengths,
+                self.conv_weight,
+                self.norm_eps,
+                self.conv_dilation,
+                page_size,
+                pos_offset=pos_offset,
+                add_residual=add_residual,
+            )
+            if fused is not None:
+                return fused
+
+        # Exact PyTorch ring fallback (CPU / non-SM90 / small test dims).
+        gated_value, normed = self._gate_projected_values(key, value, hyper_state)
+        device = hyper_state.device
+        pool_rows = int(state_pool.shape[0])
+        ring_size = int(state_pool.shape[1])
+        table = block_table.to(device=device, dtype=torch.long)
+        table_width = int(table.shape[1])
+        pos = seq_lengths.to(device=device, dtype=torch.long) + pos_offset
+        live = pos > 0
+        row_idx = torch.arange(batch, device=device, dtype=torch.long)
+
+        # Gather full [B, state_len, width] history from the ring so F.conv1d
+        # works for any kernel_size / dilation.
+        hist_rows = []
+        for offset in range(self.short_conv_state_len, 0, -1):
+            t_tap = pos - offset
+            p_tap = torch.div(t_tap, page_size, rounding_mode="floor")
+            in_bounds = live & (t_tap >= 0) & (p_tap < table_width)
+            safe_p = torch.where(in_bounds, p_tap, 0)
+            b_tap = table[row_idx, safe_p]
+            valid = in_bounds & (b_tap > 0) & (b_tap < pool_rows)
+            safe_b = torch.where(valid, b_tap, 0)
+            safe_s = torch.where(valid, t_tap & (ring_size - 1), 0)
+            gathered = state_pool[safe_b, safe_s].to(hyper_state.dtype)
+            hist_rows.append(torch.where(valid[:, None], gathered, 0))
+        conv_buffer = torch.stack(hist_rows, dim=1)
+
+        conv_in = torch.cat([conv_buffer, normed], dim=1).transpose(1, 2)
+        conv_out = F.silu(
+            F.conv1d(
+                conv_in,
+                self.conv_weight,
+                groups=self.hc_hidden_size,
+                dilation=self.conv_dilation,
+            )
+        ).transpose(1, 2)
+        output = gated_value + conv_out
+        output = torch.where(live[:, None, None], output, 0)
+
+        # Write current normed row to (block_table[b, pos // page_size], pos & 15)
+        # without host syncs so small/CPU fallbacks remain CUDA-Graph capture-safe.
+        w_page = torch.div(pos, page_size, rounding_mode="floor")
+        w_in_bounds = live & (w_page < table_width)
+        safe_wp = torch.where(w_in_bounds, w_page, 0)
+        w_block = table[row_idx, safe_wp]
+        w_valid = w_in_bounds & (w_block > 0) & (w_block < pool_rows)
+        safe_wb = torch.where(w_valid, w_block, 0)
+        safe_ws = torch.where(w_valid, pos & (ring_size - 1), 0)
+        existing = state_pool[safe_wb, safe_ws]
+        new_val = torch.where(
+            w_valid[:, None],
+            normed.squeeze(1).to(state_pool.dtype),
+            existing,
+        )
+        flat_idx = safe_wb * ring_size + safe_ws
+        state_pool.view(-1, self.hc_hidden_size).index_copy_(0, flat_idx, new_val)
+
+        return hyper_state + output if add_residual else output
+
+    def target_verify_ring(
+        self,
+        hyper_states: torch.Tensor,
+        token_windows: torch.Tensor,
+        state_pool: torch.Tensor,
+        block_table: torch.Tensor,
+        prefixes: torch.Tensor,
+        page_size: int,
+        *,
+        embeddings: Optional[torch.Tensor] = None,
+        add_residual: bool = False,
+    ) -> torch.Tensor:
+        """Transaction-free Target Verify over the 16-slot Token-Owning-Page ring.
+
+        Reads committed positions ``[P-state_len .. P-1]`` from the ring and
+        writes ``[P .. P+G-1]`` to strictly disjoint mod-16 slots.
+        """
+        if hyper_states.ndim != 3:
+            raise ValueError(
+                "qwen4_exp PLE target_verify_ring expects [B, G, hc_hidden] states"
+            )
+        batch, query_len, width = hyper_states.shape
+        ring_size = int(state_pool.shape[1])
+        if self.short_conv_state_len + query_len > ring_size:
+            raise RuntimeError(
+                "qwen4_exp PLE ring overflow: state_len + query_len = "
+                f"{self.short_conv_state_len} + {query_len} > {ring_size}"
+            )
+        if embeddings is None:
+            embeddings = self.ple_embedding.forward_windows(token_windows).view(
+                batch, query_len, -1
+            )
+        elif embeddings.ndim == 2:
+            embeddings = embeddings.view(batch, query_len, -1)
+        key, value = self._project_key_value(
+            hyper_states, None, embeddings, decode=False
+        )
+        if hyper_states.is_cuda and torch.version.hip is None:
+            from .ple_decode_fusion_triton import try_ple_target_verify_ring_fusion
+
+            fused = try_ple_target_verify_ring_fusion(
+                key,
+                value,
+                hyper_states,
+                self.norm_key,
+                self.norm_query,
+                self.norm_conv,
+                state_pool,
+                block_table,
+                prefixes,
+                self.conv_weight,
+                self.norm_eps,
+                self.conv_dilation,
+                page_size,
+                add_residual=add_residual,
+            )
+            if fused is not None:
+                return fused
+
+        # Exact PyTorch ring fallback (CPU / non-SM90 / small test dims).
+        gated_value, normed = self._gate_projected_values(key, value, hyper_states)
+        device = hyper_states.device
+        pool_rows = int(state_pool.shape[0])
+        table = block_table.to(device=device, dtype=torch.long)
+        table_width = int(table.shape[1])
+        pref = prefixes.to(device=device, dtype=torch.long)
+        live = pref > 0
+        row_idx = torch.arange(batch, device=device, dtype=torch.long)
+
+        hist_rows = []
+        for offset in range(self.short_conv_state_len, 0, -1):
+            t_tap = pref - offset
+            p_tap = torch.div(t_tap, page_size, rounding_mode="floor")
+            in_bounds = live & (t_tap >= 0) & (p_tap < table_width)
+            safe_p = torch.where(in_bounds, p_tap, 0)
+            b_tap = table[row_idx, safe_p]
+            valid = in_bounds & (b_tap > 0) & (b_tap < pool_rows)
+            safe_b = torch.where(valid, b_tap, 0)
+            safe_s = torch.where(valid, t_tap & (ring_size - 1), 0)
+            gathered = state_pool[safe_b, safe_s].to(hyper_states.dtype)
+            hist_rows.append(torch.where(valid[:, None], gathered, 0))
+        conv_buffer = torch.stack(hist_rows, dim=1)
+
+        conv_in = torch.cat([conv_buffer, normed], dim=1).transpose(1, 2)
+        conv_out = F.silu(
+            F.conv1d(
+                conv_in,
+                self.conv_weight,
+                groups=self.hc_hidden_size,
+                dilation=self.conv_dilation,
+            )
+        ).transpose(1, 2)
+        output = gated_value + conv_out
+        output = torch.where(live[:, None, None], output, 0)
+
+        # Write all G verified candidate positions [P .. P + G - 1] to ring slots
+        # without host syncs so fallbacks remain CUDA-Graph capture-safe.
+        flat_pool = state_pool.view(-1, self.hc_hidden_size)
+        for j in range(query_len):
+            pos = pref + j
+            w_page = torch.div(pos, page_size, rounding_mode="floor")
+            w_in_bounds = live & (w_page < table_width)
+            safe_wp = torch.where(w_in_bounds, w_page, 0)
+            w_block = table[row_idx, safe_wp]
+            w_valid = w_in_bounds & (w_block > 0) & (w_block < pool_rows)
+            safe_wb = torch.where(w_valid, w_block, 0)
+            safe_ws = torch.where(w_valid, pos & (ring_size - 1), 0)
+            existing = state_pool[safe_wb, safe_ws]
+            new_val = torch.where(
+                w_valid[:, None],
+                normed[:, j, :].to(state_pool.dtype),
+                existing,
+            )
+            flat_idx = safe_wb * ring_size + safe_ws
+            flat_pool.index_copy_(0, flat_idx, new_val)
+
+        return hyper_states + output if add_residual else output

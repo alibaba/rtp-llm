@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SM90 BF16 single-token PLE gate, convolution and history roll."""
+"""SM90/SM120 BF16 PLE gate, dilated convolution, and 16-slot ring kernels."""
 
 import math
 
@@ -7,12 +7,25 @@ import torch
 import triton
 import triton.language as tl
 
-from rtp_llm.models_py.utils.device_capability import sm90_pdl_enabled
 from rtp_llm.models_py.kernels.cuda.qwen4_ple.gate import _gate_branch, try_ple_gate
+from rtp_llm.models_py.utils.device_capability import (
+    cached_device_capability,
+    sm90_pdl_enabled,
+)
+
+PLE_CONV_RING_SIZE = 16
+
+
+def _sm_supported(device: torch.device) -> bool:
+    """SM90 (compute capability major 9) or the original SM120 (12, 0)."""
+    cap = cached_device_capability(device)
+    return cap is not None and (cap[0] == 9 or cap == (12, 0))
 
 
 @triton.jit
-def _decode_output(gated, acc, residual_ptr, valid, ADD_RESIDUAL: tl.constexpr):
+def _decode_output(
+    gated, acc, residual_ptr, valid, ADD_RESIDUAL: tl.constexpr, live=True
+):
     conv = acc.to(tl.bfloat16).to(tl.float32)
     activated = (conv * tl.sigmoid(conv)).to(tl.bfloat16)
     # Materialize the rounded PLE result before adding the outer residual.
@@ -26,9 +39,427 @@ def _decode_output(gated, acc, residual_ptr, valid, ADD_RESIDUAL: tl.constexpr):
         pack=1,
     )
     if ADD_RESIDUAL:
-        residual = tl.load(residual_ptr, valid, other=0).to(tl.float32)
-        out = (out.to(tl.float32) + residual).to(tl.bfloat16)
+        residual_bf16 = tl.load(residual_ptr, valid, other=0)
+        added = (out.to(tl.float32) + residual_bf16.to(tl.float32)).to(tl.bfloat16)
+        out = tl.where(live, added, residual_bf16)
+    else:
+        out = tl.where(live, out, tl.zeros_like(out))
     return out
+
+
+@triton.jit
+def _ple_decode_gate_ring_conv(
+    Key,
+    Value,
+    Hidden,
+    GK,
+    GQ,
+    GC,
+    StatePool,
+    BlockTable,
+    SeqLens,
+    Weight,
+    Output,
+    TABLE_STRIDE,
+    TABLE_WIDTH,
+    POOL_ROWS,
+    PAGE_SIZE: tl.constexpr,
+    POS_OFFSET: tl.constexpr,
+    H: tl.constexpr,
+    WIDTH: tl.constexpr,
+    DILATION: tl.constexpr,
+    EPS: tl.constexpr,
+    KEY_STRIDE: tl.constexpr,
+    VALUE_STRIDE: tl.constexpr,
+    HIDDEN_STRIDE: tl.constexpr,
+    ADD_RESIDUAL: tl.constexpr,
+    BLOCK: tl.constexpr,
+    PDL: tl.constexpr = False,
+):
+    batch = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, BLOCK)
+    valid = col < H
+    hc_col = tl.program_id(1).to(tl.int64) * H + col
+
+    gated, normed = _gate_branch(
+        Key,
+        Value,
+        Hidden,
+        GK,
+        GQ,
+        GC,
+        None,
+        None,
+        batch,
+        col,
+        hc_col,
+        valid,
+        H,
+        EPS,
+        KEY_STRIDE,
+        VALUE_STRIDE,
+        HIDDEN_STRIDE,
+        False,
+        128,
+        PDL,
+    )
+
+    pos = tl.load(SeqLens + batch).to(tl.int64) + POS_OFFSET
+    req_live = pos > 0
+    table_row = BlockTable + batch * TABLE_STRIDE
+    weight = Weight + hc_col * 4
+    acc = tl.full((BLOCK,), 0, tl.float32)
+
+    for k in tl.static_range(3):
+        t_tap = pos - (3 - k) * DILATION
+        p_tap = t_tap // PAGE_SIZE
+        tap_in_bounds = req_live & (t_tap >= 0) & (p_tap < TABLE_WIDTH)
+        safe_p = tl.where(tap_in_bounds, p_tap, 0)
+        b_tap = tl.load(table_row + safe_p, mask=tap_in_bounds, other=0).to(tl.int64)
+        tap_valid = tap_in_bounds & (b_tap > 0) & (b_tap < POOL_ROWS)
+        safe_b = tl.where(tap_valid, b_tap, 0)
+        safe_s = tl.where(tap_valid, t_tap & 15, 0)
+        v_tap = tl.load(
+            StatePool + (safe_b * 16 + safe_s) * WIDTH + hc_col,
+            mask=valid & tap_valid,
+            other=0,
+        ).to(tl.float32)
+        w_tap = tl.load(weight + k, mask=valid, other=0).to(tl.float32)
+        acc = tl.fma(v_tap, w_tap, acc)
+
+    w3 = tl.load(weight + 3, mask=valid, other=0).to(tl.float32)
+    acc = tl.fma(normed.to(tl.float32), w3, acc)
+    out = _decode_output(
+        gated,
+        acc,
+        Hidden + batch * HIDDEN_STRIDE + hc_col,
+        valid,
+        ADD_RESIDUAL,
+        req_live,
+    )
+    if PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+    tl.store(Output + batch * WIDTH + hc_col, out, mask=valid)
+
+    w_page = pos // PAGE_SIZE
+    w_in_bounds = req_live & (w_page < TABLE_WIDTH)
+    safe_wp = tl.where(w_in_bounds, w_page, 0)
+    w_block = tl.load(table_row + safe_wp, mask=w_in_bounds, other=0).to(tl.int64)
+    w_valid = valid & w_in_bounds & (w_block > 0) & (w_block < POOL_ROWS)
+    safe_wb = tl.where(w_valid, w_block, 0)
+    safe_ws = tl.where(w_valid, pos & 15, 0)
+    tl.store(
+        StatePool + (safe_wb * 16 + safe_ws) * WIDTH + hc_col,
+        normed,
+        mask=w_valid,
+    )
+
+
+@triton.jit
+def _ple_target_verify_ring_conv(
+    Gated,
+    Normed,
+    Hidden,
+    StatePool,
+    BlockTable,
+    Prefixes,
+    Weight,
+    Output,
+    TABLE_STRIDE,
+    TABLE_WIDTH,
+    POOL_ROWS,
+    QUERY_LEN: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    WIDTH: tl.constexpr,
+    DILATION: tl.constexpr,
+    ADD_RESIDUAL: tl.constexpr,
+    BLOCK: tl.constexpr,
+    PDL: tl.constexpr = False,
+):
+    row = tl.program_id(0).to(tl.int64)
+    batch = row // QUERY_LEN
+    j = row % QUERY_LEN
+    col = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    valid = col < WIDTH
+
+    prefix = tl.load(Prefixes + batch).to(tl.int64)
+    req_live = prefix > 0
+    table_row = BlockTable + batch * TABLE_STRIDE
+    weight = Weight + col * 4
+    acc = tl.full((BLOCK,), 0, tl.float32)
+
+    if PDL:
+        tl.extra.cuda.gdc_wait()
+
+    for k in tl.static_range(3):
+        local_j = j - (3 - k) * DILATION
+        if local_j >= 0:
+            v_tap = tl.load(
+                Normed + (batch * QUERY_LEN + local_j) * WIDTH + col,
+                mask=valid & req_live,
+                other=0,
+            ).to(tl.float32)
+        else:
+            t_tap = prefix + local_j
+            p_tap = t_tap // PAGE_SIZE
+            tap_in_bounds = req_live & (t_tap >= 0) & (p_tap < TABLE_WIDTH)
+            safe_p = tl.where(tap_in_bounds, p_tap, 0)
+            b_tap = tl.load(table_row + safe_p, mask=tap_in_bounds, other=0).to(
+                tl.int64
+            )
+            tap_valid = tap_in_bounds & (b_tap > 0) & (b_tap < POOL_ROWS)
+            safe_b = tl.where(tap_valid, b_tap, 0)
+            safe_s = tl.where(tap_valid, t_tap & 15, 0)
+            v_tap = tl.load(
+                StatePool + (safe_b * 16 + safe_s) * WIDTH + col,
+                mask=valid & tap_valid,
+                other=0,
+            ).to(tl.float32)
+        w_tap = tl.load(weight + k, mask=valid, other=0).to(tl.float32)
+        acc = tl.fma(v_tap, w_tap, acc)
+
+    offset = row * WIDTH + col
+    normed_cur = tl.load(Normed + offset, mask=valid, other=0)
+    gated_cur = tl.load(Gated + offset, mask=valid, other=0)
+    w3 = tl.load(weight + 3, mask=valid, other=0).to(tl.float32)
+    acc = tl.fma(normed_cur.to(tl.float32), w3, acc)
+    out = _decode_output(gated_cur, acc, Hidden + offset, valid, ADD_RESIDUAL, req_live)
+    if PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+    tl.store(Output + offset, out, mask=valid)
+
+    pos = prefix + j
+    w_page = pos // PAGE_SIZE
+    w_in_bounds = req_live & (w_page < TABLE_WIDTH)
+    safe_wp = tl.where(w_in_bounds, w_page, 0)
+    w_block = tl.load(table_row + safe_wp, mask=w_in_bounds, other=0).to(tl.int64)
+    w_valid = valid & w_in_bounds & (w_block > 0) & (w_block < POOL_ROWS)
+    safe_wb = tl.where(w_valid, w_block, 0)
+    safe_ws = tl.where(w_valid, pos & 15, 0)
+    tl.store(
+        StatePool + (safe_wb * 16 + safe_ws) * WIDTH + col,
+        normed_cur,
+        mask=w_valid,
+    )
+
+
+def try_ple_decode_ring_fusion(
+    key,
+    value,
+    hidden,
+    norm_key,
+    norm_query,
+    norm_conv,
+    state_pool,
+    block_table,
+    seq_lengths,
+    weight,
+    eps,
+    dilation,
+    page_size,
+    *,
+    pos_offset=0,
+    add_residual=False,
+):
+    """Single-kernel Decode PLE gate + 3-tap ring conv + 1-slot ring write."""
+    width, hidden_size = 10240, 2560
+    if not (
+        hidden.is_cuda
+        and torch.version.hip is None
+        and _sm_supported(hidden.device)
+        and hidden.ndim == 3
+        and hidden.shape[0] > 0
+        and hidden.shape[1:] == (1, width)
+        and dilation == 3
+        and type(page_size) is int
+        and page_size > 0
+        and pos_offset in (0, -1)
+        and math.isfinite(eps)
+        and eps >= 0
+    ):
+        return None
+    batch = int(hidden.shape[0])
+    if batch > 1 and not hidden.is_contiguous():
+        return None
+    if not (
+        state_pool.is_cuda
+        and state_pool.device == hidden.device
+        and state_pool.dtype == torch.bfloat16
+        and state_pool.ndim == 3
+        and state_pool.shape[0] > 0
+        and state_pool.shape[1:] == (PLE_CONV_RING_SIZE, width)
+        and state_pool.is_contiguous()
+        and block_table.is_cuda
+        and block_table.device == hidden.device
+        and block_table.dtype == torch.int32
+        and block_table.ndim == 2
+        and block_table.shape[0] == batch
+        and block_table.shape[1] > 0
+        and block_table.stride(1) == 1
+        and seq_lengths.is_cuda
+        and seq_lengths.device == hidden.device
+        and seq_lengths.dtype in (torch.int32, torch.int64)
+        and seq_lengths.ndim == 1
+        and seq_lengths.shape[0] == batch
+        and seq_lengths.is_contiguous()
+    ):
+        return None
+    tensors = (
+        (hidden, (batch, 1, width)),
+        (key, (batch, 1, width)),
+        (value, (batch, 1, hidden_size)),
+        (norm_key, (width,)),
+        (norm_query, (width,)),
+        (norm_conv, (width,)),
+        (weight, (width, 1, 4)),
+    )
+    if not weight.is_contiguous() or not all(
+        x.shape == shape
+        and x.device == hidden.device
+        and x.dtype == torch.bfloat16
+        and x.stride(-1) == 1
+        and not x.requires_grad
+        for x, shape in tensors
+    ):
+        return None
+
+    output = torch.empty_like(hidden, memory_format=torch.contiguous_format)
+    pdl = sm90_pdl_enabled(hidden.device)
+    _ple_decode_gate_ring_conv[(batch, width // hidden_size)](
+        key,
+        value,
+        hidden,
+        norm_key,
+        norm_query,
+        norm_conv,
+        state_pool,
+        block_table,
+        seq_lengths,
+        weight,
+        output,
+        TABLE_STRIDE=block_table.stride(0),
+        TABLE_WIDTH=block_table.shape[1],
+        POOL_ROWS=state_pool.shape[0],
+        PAGE_SIZE=page_size,
+        POS_OFFSET=pos_offset,
+        H=hidden_size,
+        WIDTH=width,
+        DILATION=dilation,
+        EPS=eps,
+        KEY_STRIDE=key.stride(0),
+        VALUE_STRIDE=value.stride(0),
+        HIDDEN_STRIDE=hidden.stride(0),
+        ADD_RESIDUAL=add_residual,
+        BLOCK=triton.next_power_of_2(hidden_size),
+        PDL=pdl,
+        num_warps=4,
+        launch_pdl=pdl,
+    )
+    return output
+
+
+def try_ple_target_verify_ring_fusion(
+    key,
+    value,
+    hidden,
+    norm_key,
+    norm_query,
+    norm_conv,
+    state_pool,
+    block_table,
+    prefixes,
+    weight,
+    eps,
+    dilation,
+    page_size,
+    *,
+    add_residual=False,
+):
+    """Parallel [B, G] Target Verify PLE gate + ring conv + ring write."""
+    width, hidden_size = 10240, 2560
+    if not (
+        hidden.is_cuda
+        and torch.version.hip is None
+        and _sm_supported(hidden.device)
+        and hidden.ndim == 3
+        and hidden.shape[0] > 0
+        and hidden.shape[1] > 0
+        and hidden.shape[2] == width
+        and dilation == 3
+        and (3 * dilation) + hidden.shape[1] <= PLE_CONV_RING_SIZE
+        and type(page_size) is int
+        and page_size > 0
+        and math.isfinite(eps)
+        and eps >= 0
+    ):
+        return None
+    batch, query_len, _ = hidden.shape
+    if not (
+        state_pool.is_cuda
+        and state_pool.device == hidden.device
+        and state_pool.dtype == torch.bfloat16
+        and state_pool.ndim == 3
+        and state_pool.shape[0] > 0
+        and state_pool.shape[1:] == (PLE_CONV_RING_SIZE, width)
+        and state_pool.is_contiguous()
+        and block_table.is_cuda
+        and block_table.device == hidden.device
+        and block_table.dtype == torch.int32
+        and block_table.ndim == 2
+        and block_table.shape[0] == batch
+        and block_table.shape[1] > 0
+        and block_table.stride(1) == 1
+        and prefixes.is_cuda
+        and prefixes.device == hidden.device
+        and prefixes.dtype in (torch.int32, torch.int64)
+        and prefixes.ndim == 1
+        and prefixes.shape[0] == batch
+        and prefixes.is_contiguous()
+        and weight.shape == (width, 1, 4)
+        and weight.device == hidden.device
+        and weight.dtype == torch.bfloat16
+        and weight.is_contiguous()
+        and not weight.requires_grad
+    ):
+        return None
+    gates = try_ple_gate(
+        key,
+        value,
+        hidden,
+        norm_key,
+        norm_query,
+        norm_conv,
+        eps,
+    )
+    if gates is None:
+        return None
+    gated, normed = gates
+    output = torch.empty_like(hidden, memory_format=torch.contiguous_format)
+    pdl = sm90_pdl_enabled(hidden.device)
+    block = 512
+    _ple_target_verify_ring_conv[(batch * query_len, triton.cdiv(width, block))](
+        gated,
+        normed,
+        hidden,
+        state_pool,
+        block_table,
+        prefixes,
+        weight,
+        output,
+        TABLE_STRIDE=block_table.stride(0),
+        TABLE_WIDTH=block_table.shape[1],
+        POOL_ROWS=state_pool.shape[0],
+        QUERY_LEN=query_len,
+        PAGE_SIZE=page_size,
+        WIDTH=width,
+        DILATION=dilation,
+        ADD_RESIDUAL=add_residual,
+        BLOCK=block,
+        PDL=pdl,
+        num_warps=4,
+        launch_pdl=pdl,
+    )
+    return output
 
 
 @triton.jit
@@ -43,7 +474,6 @@ def _ple_decode_gate_conv(
     Weight,
     Output,
     NextHistory,
-    ReadBlocks,
     H: tl.constexpr,
     WIDTH: tl.constexpr,
     EPS: tl.constexpr,
@@ -52,7 +482,6 @@ def _ple_decode_gate_conv(
     HIDDEN_STRIDE: tl.constexpr,
     HISTORY_BATCH_STRIDE: tl.constexpr,
     HISTORY_ROW_STRIDE: tl.constexpr,
-    POOL_ROWS: tl.constexpr,
     ADD_RESIDUAL: tl.constexpr,
     BLOCK: tl.constexpr,
     PDL: tl.constexpr = False,
@@ -61,17 +490,31 @@ def _ple_decode_gate_conv(
     col = tl.arange(0, BLOCK)
     valid = col < H
     hc_col = tl.program_id(1) * H + col
-    source_row = batch
-    if POOL_ROWS:
-        block = tl.load(ReadBlocks + batch)
-        source_row = tl.where((block >= 0) & (block < POOL_ROWS), block, 0)
     gated, normed = _gate_branch(
-        Key, Value, Hidden, GK, GQ, GC, None, None, batch, col, hc_col, valid,
-        H, EPS, KEY_STRIDE, VALUE_STRIDE, HIDDEN_STRIDE, False, 128, PDL,
+        Key,
+        Value,
+        Hidden,
+        GK,
+        GQ,
+        GC,
+        None,
+        None,
+        batch,
+        col,
+        hc_col,
+        valid,
+        H,
+        EPS,
+        KEY_STRIDE,
+        VALUE_STRIDE,
+        HIDDEN_STRIDE,
+        False,
+        128,
+        PDL,
     )
 
     # Kernel size 4 and dilation 3 select history rows 0, 3 and 6.
-    previous = History + source_row * HISTORY_BATCH_STRIDE + hc_col
+    previous = History + batch * HISTORY_BATCH_STRIDE + hc_col
     next_row = NextHistory + batch * 9 * WIDTH + hc_col
     weight = Weight + hc_col * 4
     acc = tl.full((BLOCK,), 0, tl.float32)
@@ -93,113 +536,23 @@ def _ple_decode_gate_conv(
     tl.store(next_row + 8 * WIDTH, normed, valid)
 
 
-@triton.jit
-def _ple_decode_conv_roll(
-    Gated,
-    Normed,
-    Hidden,
-    History,
-    Weight,
-    Output,
-    ReadBlocks,
-    WriteBlocks,
-    WriteMode,
-    Scratch,
-    WIDTH: tl.constexpr,
-    BLOCK: tl.constexpr,
-    ADD_RESIDUAL: tl.constexpr,
-    PAGED: tl.constexpr,
-    PDL: tl.constexpr = False,
-):
-    row = tl.program_id(0).to(tl.int64)
-    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    valid = col < WIDTH
-    weight = Weight + col * 4
-    f0 = tl.load(weight, valid, other=0).to(tl.float32)
-    f1 = tl.load(weight + 1, valid, other=0).to(tl.float32)
-    f2 = tl.load(weight + 2, valid, other=0).to(tl.float32)
-    f3 = tl.load(weight + 3, valid, other=0).to(tl.float32)
-    if PAGED:
-        source = tl.load(ReadBlocks + row)
-        target = tl.load(WriteBlocks + row)
-    else:
-        source = row
-    history = History + source * 9 * WIDTH + col
-    oldest = tl.load(history, valid, other=0)
-    if PDL:
-        tl.extra.cuda.gdc_wait()
-    if PAGED:
-        direct = tl.load(WriteMode + row) == 1
-        # Select an integer address so this does not depend on pointer-valued where.
-        direct_addr = (History + target * 9 * WIDTH).to(tl.uint64)
-        staged_addr = (Scratch + row * 9 * WIDTH).to(tl.uint64)
-        next_addr = tl.where(direct, direct_addr, staged_addr)
-        next_history = next_addr.to(tl.pointer_type(tl.bfloat16)) + col
-    else:
-        next_history = History + row * 9 * WIDTH + col
-    offset = row * WIDTH + col
-    normed = tl.load(Normed + offset, valid, other=0)
-    gated = tl.load(Gated + offset, valid, other=0)
-    acc = tl.full((BLOCK,), 0, tl.float32)
-    acc = tl.fma(oldest.to(tl.float32), f0, acc)
-    # Each lane reads one history row and writes it back one row earlier.
-    # Reuse the old values from rows 3 and 6 for convolution in the same pass.
-    for pos in tl.static_range(1, 9):
-        prev = tl.load(history + pos * WIDTH, valid, other=0)
-        if pos == 3:
-            acc = tl.fma(prev.to(tl.float32), f1, acc)
-        elif pos == 6:
-            acc = tl.fma(prev.to(tl.float32), f2, acc)
-        tl.store(next_history + (pos - 1) * WIDTH, prev, valid)
-    acc = tl.fma(normed.to(tl.float32), f3, acc)
-    out = _decode_output(gated, acc, Hidden + offset, valid, ADD_RESIDUAL)
-    if PDL and not PAGED:
-        tl.extra.cuda.gdc_launch_dependents()
-    tl.store(Output + offset, out, valid)
-    if PDL and PAGED:
-        tl.extra.cuda.gdc_launch_dependents()
-    tl.store(next_history + 8 * WIDTH, normed, valid)
-
-
-@triton.jit
-def _commit_decode_pages(
-    History, Scratch, WriteBlocks, WriteMode,
-    ContextPool, ContextBlocks, TokenHistory,
-    BATCH: tl.constexpr, PAGE_ELEMENTS: tl.constexpr, BLOCK: tl.constexpr,
-    WRITE_CONTEXT: tl.constexpr, REQUESTS: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    if WRITE_CONTEXT:
-        ctx_page = tl.load(ContextBlocks + row)
-        if ctx_page > 0:
-            slots = tl.arange(0, REQUESTS)
-            live = (slots > row) & (slots < BATCH)
-            later = tl.load(ContextBlocks + slots, live, other=-1)
-            # A duplicate context destination must write a complete token pair.
-            if tl.max((live & (later == ctx_page)).to(tl.int32), 0) == 0:
-                tl.store(ContextPool + ctx_page * 2, tl.load(TokenHistory + row * 3 + 1))
-                tl.store(ContextPool + ctx_page * 2 + 1, tl.load(TokenHistory + row * 3 + 2))
-    if tl.load(WriteMode + row) == 2:
-        target = tl.load(WriteBlocks + row)
-        for start in range(0, PAGE_ELEMENTS, BLOCK):
-            col = start + tl.arange(0, BLOCK)
-            values = tl.load(
-                Scratch + row * PAGE_ELEMENTS + col, col < PAGE_ELEMENTS, other=0
-            )
-            tl.store(History + target * PAGE_ELEMENTS + col, values, col < PAGE_ELEMENTS)
-
-
 def try_ple_decode_fusion(
-    key, value, hidden, norm_key, norm_query, norm_conv, history, weight, eps, dilation,
+    key,
+    value,
+    hidden,
+    norm_key,
+    norm_query,
+    norm_conv,
+    history,
+    weight,
+    eps,
+    dilation,
     *,
     add_residual=False,
     reuse_history=False,
-    history_read_blocks=None,
-    history_write_blocks=None,
-    history_write_mode=None,
-    context_write=None,
 ):
-    """Return the output and rolled history, optionally reusing a private input."""
+    """Standalone non-paged decode step returning (output, rolled_history)."""
+    del reuse_history
     width, hidden_size, state_len = 10240, 2560, 9
     if not (
         hidden.is_cuda
@@ -216,53 +569,6 @@ def try_ple_decode_fusion(
     batch = hidden.shape[0]
     if batch > 1 and not hidden.is_contiguous():
         return None
-    paged_write = history_write_blocks is not None
-    if paged_write and not (
-        history_read_blocks is not None
-        and history_write_mode is not None
-        and history.is_contiguous()
-        and all(
-            tensor.shape == (batch,)
-            and tensor.device == hidden.device
-            and tensor.dtype == dtype
-            and tensor.is_contiguous()
-            for tensor, dtype in (
-                (history_write_blocks, torch.int64),
-                (history_write_mode, torch.int32),
-            )
-        )
-    ):
-        return None
-    if context_write is not None:
-        context_pool, context_blocks, token_history = context_write
-        if not (
-            paged_write
-            and context_pool.ndim == 2
-            and context_pool.shape[1] == 2
-            and context_blocks.shape == (batch,)
-            and token_history.shape == (batch, 3)
-            and all(
-                tensor.device == hidden.device
-                and tensor.dtype == torch.int64
-                and tensor.is_contiguous()
-                for tensor in context_write
-            )
-        ):
-            return None
-    pool_rows = 0
-    if history_read_blocks is not None:
-        if not (
-            (batch < 16 or paged_write)
-            and not reuse_history
-            and history.ndim == 3
-            and history.shape[0] > 0
-            and history_read_blocks.shape == (batch,)
-            and history_read_blocks.device == hidden.device
-            and history_read_blocks.dtype == torch.int64
-            and history_read_blocks.is_contiguous()
-        ):
-            return None
-        pool_rows = history.shape[0]
     tensors = (
         (hidden, (batch, 1, width)),
         (key, (batch, 1, width)),
@@ -270,7 +576,7 @@ def try_ple_decode_fusion(
         (norm_key, (width,)),
         (norm_query, (width,)),
         (norm_conv, (width,)),
-        (history, (pool_rows or batch, state_len, width)),
+        (history, (batch, state_len, width)),
         (weight, (width, 1, 4)),
     )
     if not weight.is_contiguous() or not all(
@@ -284,42 +590,8 @@ def try_ple_decode_fusion(
         return None
 
     output = torch.empty_like(hidden, memory_format=torch.contiguous_format)
-    pdl = sm90_pdl_enabled(hidden.device)
-    # Use separate tiling for the gate reduction and the history copy.
-    if paged_write or (reuse_history and batch >= 16 and history.is_contiguous()):
-        pages = (
-            (history_read_blocks, history_write_blocks, history_write_mode)
-            if paged_write
-            else None
-        )
-        gates = try_ple_gate(
-            key, value, hidden, norm_key, norm_query, norm_conv, eps, decode_pages=pages,
-        )
-        if gates is not None:
-            block = 512
-            scratch = history.new_empty((batch, state_len, width)) if paged_write else None
-            _ple_decode_conv_roll[(batch, triton.cdiv(width, block))](
-                *gates, hidden, history, weight, output, history_read_blocks,
-                history_write_blocks, history_write_mode, scratch,
-                WIDTH=width, BLOCK=block, ADD_RESIDUAL=add_residual, PAGED=paged_write,
-                PDL=pdl,
-                num_warps=8 if batch < 32 else 4,
-                launch_pdl=pdl,
-            )
-            if paged_write:
-                context = context_write if context_write is not None else (None,) * 3
-                _commit_decode_pages[(batch,)](
-                    history, scratch, history_write_blocks, history_write_mode,
-                    *context, BATCH=batch, PAGE_ELEMENTS=state_len * width, BLOCK=1024,
-                    WRITE_CONTEXT=context_write is not None,
-                    REQUESTS=triton.next_power_of_2(batch), num_warps=4,
-                )
-                return output, None
-            return output, history
-        if paged_write:
-            return None
-
     next_history = history.new_empty((batch, state_len, width))
+    pdl = sm90_pdl_enabled(hidden.device)
     _ple_decode_gate_conv[(batch, width // hidden_size)](
         key,
         value,
@@ -331,7 +603,6 @@ def try_ple_decode_fusion(
         weight,
         output,
         next_history,
-        history_read_blocks,
         H=hidden_size,
         WIDTH=width,
         EPS=eps,
@@ -340,7 +611,6 @@ def try_ple_decode_fusion(
         HIDDEN_STRIDE=hidden.stride(0),
         HISTORY_BATCH_STRIDE=history.stride(0),
         HISTORY_ROW_STRIDE=history.stride(1),
-        POOL_ROWS=pool_rows,
         ADD_RESIDUAL=add_residual,
         BLOCK=triton.next_power_of_2(hidden_size),
         PDL=pdl,

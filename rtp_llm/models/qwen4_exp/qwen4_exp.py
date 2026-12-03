@@ -208,6 +208,11 @@ class Qwen4Exp(Qwen35Moe):
         if config.linear_attn_norm_activation not in ("silu", "sigmoid"):
             raise ValueError("qwen4_exp output gate activation must be silu or sigmoid")
         config._qwen4_ple_layer_ids = list(config_json.get("ple_layer_ids", []))
+        config.attn_config.enable_engram_token_windows = bool(
+            config._qwen4_ple_layer_ids
+            and getattr(config, "enable_qwen4_ple", False)
+            and not getattr(config, "is_mtp", False)
+        )
         config._qwen4_ngram_size = int(config_json.get("ngram_size", 0))
         config._qwen4_ple_conv_kernel_size = int(
             config_json.get("ple_conv_kernel_size", 0)

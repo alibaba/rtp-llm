@@ -50,6 +50,11 @@ struct MtpDecodeBatchState {
     // page tables of this continuation batch so TP peers refresh via async GPU
     // broadcast on the next round instead of advancing their older tables.
     bool                 peer_cache_table_refresh_needed = false;
+    // Rank-0 expected per-row LINEAR replay lease slot and history log bank for
+    // the next round so continued batches can reuse device LinearReplayInputs
+    // while still refreshing per-round leases and block holds.
+    std::vector<int32_t> linear_replay_slot_ids;
+    std::vector<int32_t> linear_replay_log_banks;
 };
 
 // GenerateStream-owned buffers stay on host by default; KV cache is the device-side exception.

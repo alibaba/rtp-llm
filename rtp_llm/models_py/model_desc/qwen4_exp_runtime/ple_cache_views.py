@@ -2,26 +2,21 @@
 
 import torch
 
-from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import PLE_NGRAM_CTX_TAG, PLE_STATE_TAG
+from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import PLE_STATE_TAG
 from rtp_llm.models_py.utils.cache_payload_view import (
     CachePayloadGeometry,
     payload_view,
-    same_tensor_metadata,
 )
 from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs
 
 
 class PLECacheViews:
     @classmethod
-    def eager_live_rows(cls, state_inputs, ctx_inputs):
+    def eager_live_rows(cls, state_inputs):
         if bool(state_inputs.is_cuda_graph) or not bool(state_inputs.is_s_padded):
             return None
         state = cls._resolve_block_table(state_inputs, PLE_STATE_TAG)
-        context = cls._resolve_block_table(ctx_inputs, PLE_NGRAM_CTX_TAG)
-        active = state.ne(0).any(dim=1)
-        if not torch.equal(active, context.ne(0).any(dim=1).to(active.device)):
-            raise RuntimeError("qwen4_exp PLE regions disagree about padded rows")
-        return active
+        return state.ne(0).any(dim=1)
 
     @staticmethod
     def _fixed_state_pool(
@@ -99,14 +94,9 @@ class PLECacheViews:
             and host_table.dtype == table.dtype
             and host_table.shape == table.shape
         )
-        # Native eager inputs upload this exact host table in PyWrappedModel.
-        # Graph/device snapshots have no authoritative host table and retain
-        # the device checks below. Never copy device metadata back for decode.
         lookup_table = host_table if use_host_table else table
         pages = logical_pages.to(device=lookup_table.device, dtype=torch.long)
         if not graph_capture and bool(getattr(attention_inputs, "is_s_padded", False)):
-            # The framework aliases whole dummy rows to block zero. A missing
-            # page in a live row must still fail before any persistent write.
             active = lookup_table.ne(0).any(dim=1)
             if not lookup_table.shape[1] or pool_rows <= 0:
                 raise RuntimeError(f"PLE cache {tag!r} padded table or pool is empty")
@@ -121,19 +111,8 @@ class PLECacheViews:
                 device=device, dtype=torch.long, non_blocking=True
             )
         if graph_capture:
-            # The graph runner owns the fixed-size device table and refreshes
-            # it each step. Clamp invalid indices to
-            # the reserved dummy row so malformed input cannot index outside
-            # the pool while capture/replay is in progress.
             if not pages.numel() or not int(table.shape[1]) or pool_rows <= 0:
                 raise RuntimeError(f"PLE cache {tag!r} graph table is empty")
-            from rtp_llm.models_py.kernels.cuda.qwen4_ple.commit import (
-                resolve_read_blocks,
-            )
-
-            resolved = resolve_read_blocks(table, pages, pool_rows)
-            if resolved is not None:
-                return resolved.to(device=device)
             valid_page = (pages >= 0) & (pages < int(table.shape[1]))
             safe_pages = pages.clamp(0, int(table.shape[1]) - 1)
             blocks = table.gather(1, safe_pages.unsqueeze(1)).squeeze(1)
@@ -161,109 +140,6 @@ class PLECacheViews:
         return blocks.to(device=device, non_blocking=True)
 
     @classmethod
-    def _commit_physical_blocks(
-        cls,
-        attention_inputs: PyAttentionInputs,
-        tag: str,
-        logical_pages: torch.Tensor,
-        pool_rows: int,
-        device: torch.device,
-    ) -> tuple[torch.Tensor, list[int]]:
-        """Validate commit destinations with one host read, before pool writes."""
-        table = cls._resolve_block_table(attention_inputs, tag)
-        if logical_pages.dim() != 1 or int(table.shape[0]) != int(
-            logical_pages.numel()
-        ):
-            raise RuntimeError(f"PLE cache {tag!r} block-table batch is inconsistent")
-        if not logical_pages.numel():
-            raise RuntimeError(f"PLE cache {tag!r} has an invalid logical page")
-        if table.shape[1] == 0 or pool_rows <= 0:
-            raise RuntimeError(f"PLE cache {tag!r} commit table or pool is empty")
-        pages = logical_pages.to(device=table.device, dtype=torch.long)
-        from rtp_llm.models_py.kernels.cuda.qwen4_ple.commit import (
-            resolve_commit_blocks,
-        )
-
-        payload = resolve_commit_blocks(table, pages, pool_rows)
-        if payload is not None:
-            host = payload.tolist()
-            blocks = payload[4:]
-        else:
-            # Clamp only the temporary lookup. The original page validity remains
-            # part of the verdict; an invalid page never becomes a commit plan.
-            blocks = table.gather(
-                1, pages.clamp(0, int(table.shape[1]) - 1).unsqueeze(1)
-            ).squeeze(1)
-            verdict = torch.stack(
-                [
-                    (pages < 0).any(),
-                    (pages >= int(table.shape[1])).any(),
-                    (blocks <= 0).any(),
-                    (blocks >= pool_rows).any(),
-                ]
-            ).to(torch.long)
-            host = torch.cat([verdict, blocks.to(torch.long)]).tolist()
-        cls._check_commit_verdict(tag, host[:4], host[4:], pool_rows)
-        return blocks.to(device=device, dtype=torch.long), host[4:]
-
-    @staticmethod
-    def _check_commit_verdict(tag, flags, host_blocks, pool_rows):
-        if flags[0]:
-            raise RuntimeError(f"PLE cache {tag!r} has an invalid logical page")
-        if flags[1]:
-            raise RuntimeError(
-                f"PLE cache {tag!r} logical page exceeds its block table"
-            )
-        if flags[2]:
-            raise RuntimeError(
-                f"PLE cache {tag!r} has an unallocated logical page; "
-                f"blocks={host_blocks[:32]} pool_rows={pool_rows}"
-            )
-        if flags[3]:
-            raise RuntimeError(f"PLE cache {tag!r} physical block id exceeds its pool")
-
-    @classmethod
-    def _commit_physical_block_pair(cls, stage, accepted):
-        """Try fused resolution after validating both table layouts."""
-        from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import (
-            PLE_NGRAM_CTX_TAG,
-            PLE_STATE_TAG,
-        )
-        from rtp_llm.models_py.kernels.cuda.qwen4_ple.commit import resolve_commit_pair
-
-        tables = []
-        for inputs, tag in (
-            (stage.state_inputs, PLE_STATE_TAG),
-            (stage.ctx_inputs, PLE_NGRAM_CTX_TAG),
-        ):
-            tables.append(cls._resolve_block_table(inputs, tag))
-        if (
-            stage.state_pool.device != accepted.device
-            or stage.ctx_pool.device != accepted.device
-        ):
-            return None
-        payload = resolve_commit_pair(
-            *tables,
-            stage.prefixes,
-            accepted,
-            stage.page_size,
-            int(stage.state_pool.shape[0]),
-            int(stage.ctx_pool.shape[0]),
-        )
-        if payload is None:
-            return None
-        batch = accepted.numel()
-        host = payload.tolist()
-        state_ids, ctx_ids = host[8 : 8 + batch], host[8 + batch :]
-        cls._check_commit_verdict(
-            PLE_STATE_TAG, host[:4], state_ids, stage.state_pool.shape[0]
-        )
-        cls._check_commit_verdict(
-            PLE_NGRAM_CTX_TAG, host[4:8], ctx_ids, stage.ctx_pool.shape[0]
-        )
-        return payload[8 : 8 + batch], state_ids, payload[8 + batch :], ctx_ids
-
-    @classmethod
     def _physical_blocks_for_pairs(
         cls,
         attention_inputs: PyAttentionInputs,
@@ -275,16 +151,7 @@ class PLECacheViews:
         *,
         trusted_host_table: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Resolve (batch row, logical page) pairs, used for per-page writes.
-
-        Returns the physical blocks plus a mask of the pairs that own a block.
-        The allocator keeps the pages it plans to reuse (the request's tail page
-        is always among them) and leaves the rest unallocated, so a checkpoint
-        may legitimately have no home -- GDN's store_ssm_state_to_block_map
-        kernel skips those positions the same way. The trusted host table is
-        valid only when C++ populated the device table from that same CPU
-        source for ordinary eager prefill; all other callers check the GPU.
-        """
+        """Resolve (batch row, logical page) pairs, used for per-page prefill I/O."""
         table = cls._resolve_block_table(attention_inputs, tag)
         if (
             rows.dim() != 1
@@ -292,6 +159,11 @@ class PLECacheViews:
             or int(rows.numel()) != int(pages.numel())
         ):
             raise RuntimeError(f"PLE cache {tag!r} block-table pairs are inconsistent")
+        if int(rows.numel()) == 0:
+            return (
+                torch.empty((0,), dtype=torch.long, device=device),
+                torch.empty((0,), dtype=torch.bool, device=device),
+            )
         host_pairs = (
             rows.device.type == pages.device.type == "cpu"
             and rows.dtype == pages.dtype == torch.long
@@ -328,8 +200,6 @@ class PLECacheViews:
         ):
             raise RuntimeError(f"PLE cache {tag!r} physical block id exceeds its pool")
         if host_pairs:
-            # These indices originate on the host. Validate their bounds there,
-            # then upload together. Untrusted callers also check device blocks.
             host_indices = torch.empty(
                 (2, rows_l.numel()), dtype=torch.long, device="cpu", pin_memory=True
             )
@@ -342,12 +212,4 @@ class PLECacheViews:
             raise RuntimeError(f"PLE cache {tag!r} physical block id exceeds its pool")
         return blocks.to(device=device, dtype=torch.long), (blocks > 0).to(
             device=device
-        )
-
-    @staticmethod
-    def _same_metadata(
-        lhs: PyAttentionInputs, rhs: PyAttentionInputs, name: str, *, cache=None
-    ) -> bool:
-        return same_tensor_metadata(
-            getattr(lhs, name, None), getattr(rhs, name, None), cache=cache
         )

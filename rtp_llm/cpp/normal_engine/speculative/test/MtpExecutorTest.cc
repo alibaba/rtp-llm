@@ -5837,6 +5837,149 @@ TEST_F(MtpExecutorTest, FastGreedyMtpSamplingRequiresModelOptIn) {
     run_case(/*model_opts_in=*/false);
     run_case(/*model_opts_in=*/true);
 }
+
+TEST_F(MtpExecutorTest, DeviceHandoffWithoutCommitHooksUnlocksAsyncPipelineAndEplb) {
+    auto cache_config = test::makeSimpleHybridMhaCacheConfig(
+        /*layer_num=*/4, /*block_num=*/64, /*tokens_per_block=*/16, DataType::TYPE_FP16);
+    auto draft_config = test::makeSingleLayerCacheConfig(
+        test::makeMhaSpec("full1", 16, DataType::TYPE_FP16, 1, 16), CacheGroupType::FULL, 64);
+    cache_config.mtp_sub_configs.push_back(cache_config.mergeMTPModule(draft_config, 0, cache_config.layer_num));
+    cache_config.finalizeBlockNums(64, RuntimeConfig{});
+
+    MtpExecutorTestConfig test_config;
+    test_config.max_seq_len       = 256;
+    test_config.gen_num_per_cycle = 3;
+    auto  components              = createMtpExecutorComponents(test_config, &cache_config);
+    auto* executor                = components.executor.get();
+
+    // Enabling device handoff without speculative target commit hooks keeps
+    // the full GPU async pipeline active while unlocking async prepare & EPLB.
+    executor->device_speculative_handoff_enabled_ = true;
+    EXPECT_FALSE(executor->target_commit_runner_.has_value());
+    EXPECT_FALSE(executor->speculativeTargetTransactionsEnabled());
+    EXPECT_TRUE(executor->deviceSpeculativeHandoffEnabled());
+    EXPECT_TRUE(executor->useDeviceInput());
+    EXPECT_TRUE(executor->useStreamAsync());
+    EXPECT_TRUE(executor->useAsyncDeviceState());
+    EXPECT_TRUE(executor->useDropBroadSync());
+    EXPECT_TRUE(MtpExecutor::asyncPrepareAllowed(/*requested=*/true, executor->speculativeTargetTransactionsEnabled()));
+    EXPECT_TRUE(
+        MtpExecutor::validateSpeculativeTargetExecutionPolicy(executor->speculativeTargetTransactionsEnabled(), true)
+            .ok());
+}
+
+TEST_F(MtpExecutorTest, OrdinaryMtpEngramTokenWindowsExpandVerifyAndStripFromDraft) {
+    constexpr size_t      propose_step = 2;
+    constexpr size_t      vocab_size   = 16;
+    MtpExecutorTestConfig test_config;
+    test_config.gen_num_per_cycle   = propose_step;
+    test_config.vocab_size_override = vocab_size;
+    auto components                 = createMtpExecutorComponents(test_config);
+    components.model_config.attn_config.enable_engram_token_windows = true;
+    components.model_config.vocab_size                              = vocab_size;
+
+    SpeculativeExecutionConfig sp_config;
+    sp_config.type              = test_config.sp_type;
+    sp_config.gen_num_per_cycle = test_config.gen_num_per_cycle;
+    auto* executor              = components.executor.get();
+    executor->setBatchProcessor(std::make_unique<MtpBatchStreamProcessor>(
+        components.model_config,
+        PDSepConfig{},
+        ProfilingDebugLoggingConfig{},
+        executor->cache_manager_->cacheConfig(),
+        sp_config,
+        /*warm_up=*/false,
+        /*device_handoff=*/false));
+
+    // Stream prompt [7, 8, 9] + sampled anchor 10 -> complete tokens [7, 8, 9, 10],
+    // initial draft token 11.
+    auto                 stream_new_tokens        = torch::tensor({{10}}, torch::kInt32);
+    auto                 stream_hidden_states     = torch::tensor({{0.1f, 0.2f}});
+    auto                 stream_draft_token_probs = torch::zeros({1, static_cast<int64_t>(vocab_size)});
+    stream_draft_token_probs[0][11]               = 1.0f;
+    StreamSpecUpdateInfo spec_update_info{
+        stream_new_tokens, 1, torch::tensor({11}, torch::kInt32), stream_hidden_states, stream_draft_token_probs};
+    GenerateStreamPtr stream = createDecodeStream(
+        components.model_config, components.runtime_config, components.resource_context, {7, 8, 9}, spec_update_info);
+
+    const auto cuda_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+    auto       draft_step_out              = GptModelOutputs{};
+    draft_step_out.logits                  = torch::zeros({1, static_cast<int64_t>(vocab_size)}, cuda_f32);
+    draft_step_out.logits[0][12]           = 10.0f;
+    draft_step_out.all_hidden_states       = torch::tensor({{0.3f, 0.4f}}, cuda_f32);
+
+    auto target_output              = GptModelOutputs{};
+    target_output.logits            = torch::zeros({3, static_cast<int64_t>(vocab_size)}, cuda_f32);
+    target_output.all_hidden_states = torch::tensor({{0.1f, 0.2f}, {0.3f, 0.4f}, {0.5f, 0.6f}}, cuda_f32);
+
+    auto post_draft_out              = GptModelOutputs{};
+    post_draft_out.logits            = torch::zeros({1, static_cast<int64_t>(vocab_size)}, cuda_f32);
+    post_draft_out.logits[0][13]     = 10.0f;
+    post_draft_out.all_hidden_states = torch::tensor({{0.7f, 0.8f}, {0.9f, 1.0f}}, cuda_f32);
+
+    torch::Tensor observed_target_windows;
+    bool          draft_saw_engram_windows = false;
+    components.fake_target_model->setSkipInputCheck(true);
+    components.fake_target_model->forward_hook = [&observed_target_windows](GptModelInputs& inputs) {
+        if (inputs.engram_token_windows.defined()) {
+            observed_target_windows = inputs.engram_token_windows.cpu().clone();
+        }
+    };
+    components.fake_target_model->setOutputs({target_output});
+
+    components.fake_draft_model->setSkipInputCheck(true);
+    components.fake_draft_model->forward_hook = [&draft_saw_engram_windows](GptModelInputs& inputs) {
+        if (inputs.engram_token_windows.defined()) {
+            draft_saw_engram_windows = true;
+        }
+    };
+    components.fake_draft_model->setOutputs({draft_step_out, post_draft_out});
+
+    auto draft_sample_1 = spec::FastTopKSamplerOutput{
+        torch::zeros({1, static_cast<int64_t>(vocab_size)}, cuda_f32),
+        torch::tensor({{12}}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA))};
+    auto draft_sample_2 = spec::FastTopKSamplerOutput{
+        torch::zeros({1, static_cast<int64_t>(vocab_size)}, cuda_f32),
+        torch::tensor({{13}}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA))};
+    components.fake_fast_topk_sampler->setInputs({draft_step_out.logits, post_draft_out.logits});
+    components.fake_fast_topk_sampler->setOutputs({draft_sample_1, draft_sample_2});
+
+    auto target_sampler_output = SamplerOutput{
+        torch::tensor({{11}, {15}, {14}}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA))};
+    target_sampler_output.all_probs = torch::zeros({3, static_cast<int64_t>(vocab_size)}, cuda_f32);
+    components.fake_sampler->setInputs({SamplerInputs{target_output.logits.clone()}});
+    components.fake_sampler->setOutputs({target_sampler_output});
+
+    auto accept_tokens                           = torch::tensor({{11, 15, 0}}, torch::kInt32);
+    auto speculative_sampler_output              = spec::SpeculativeSamplerOutput();
+    speculative_sampler_output.accept_tokens_cpu = accept_tokens;
+    speculative_sampler_output.accept_tokens     = accept_tokens.to(torch::kCUDA);
+    speculative_sampler_output.accept_len_cpu    = torch::tensor({2}, torch::kInt32);
+    speculative_sampler_output.accept_len        = speculative_sampler_output.accept_len_cpu.to(torch::kCUDA);
+    components.fake_speculative_sampler->setOutputs({speculative_sampler_output});
+
+    setupFakeModels(components.executor.get(),
+                    std::move(components.fake_target_model),
+                    std::move(components.fake_draft_model),
+                    std::move(components.fake_fast_topk_sampler),
+                    std::move(components.fake_speculative_sampler),
+                    std::move(components.fake_sampler));
+
+    auto status = components.executor->process(ScheduleOutput{{stream}});
+    ASSERT_TRUE(status.ok()) << status.ToString();
+    EXPECT_FALSE(draft_saw_engram_windows);
+    ASSERT_TRUE(observed_target_windows.defined());
+    EXPECT_EQ(observed_target_windows.sizes().vec(), (std::vector<int64_t>{3, 4}));
+    EXPECT_EQ(toVec<int32_t>(observed_target_windows),
+              (std::vector<int32_t>{
+                  10, 9,  8, 7,
+                  11, 10, 9, 8,
+                  12, 11, 10, 9,
+              }));
+    const auto next_window = stream->getMtpAsyncDeviceState().engram_token_window_gpu;
+    ASSERT_TRUE(next_window.defined());
+    EXPECT_EQ(toVec<int32_t>(next_window.cpu()), (std::vector<int32_t>{15, 11, 10, 9}));
+}
 #endif
 
 class MtpCacheSnapshotCapacityTest: public MtpExecutorTest {
@@ -5969,5 +6112,136 @@ TEST_F(MtpCacheSnapshotCapacityTest, FullAndReplayGroupsNeedNoProposalReserve) {
     types[linear_group_id]         = CacheGroupType::FULL;
     EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, types, 1, 1, 4));
 }
+
+#if USING_CUDA
+TEST_F(MtpExecutorTest, LinearReplayLocalContinuationAdvancesMetadataAcrossPageBoundary) {
+    if (!torch::cuda::is_available()) {
+        GTEST_SKIP() << "CUDA is not available";
+    }
+    auto linear      = test::makeLinearSpec("linear", 4, TYPE_FP16, 1, 1);
+    auto full        = test::makeMhaSpec("full", 4, TYPE_FP16, 1, 1);
+    auto config      = test::makeSingleLayerCacheConfig(full, CacheGroupType::FULL, 16);
+    config.layer_num = 2;
+    config.fromGroupedSpecs(
+        {linear, full}, {{0}, {1}}, {CacheGroupType::LINEAR, CacheGroupType::FULL}, {"linear", "full"});
+    auto draft = test::makeSingleLayerCacheConfig(full, CacheGroupType::FULL, 16);
+    config.mtp_sub_configs.push_back(config.mergeMTPModule(draft, 0, config.layer_num));
+    config.finalizeBlockNums(16, RuntimeConfig{});
+    const auto linear_group_id = static_cast<int>(config.topology().groupIdForTag("linear"));
+    config.linear_replay       = LinearReplayPlan::create({linear_group_id}, 1, 4, {1, 1}, {1, 1}, false, TYPE_FP16, 1);
+
+    MtpExecutorTestConfig test_config;
+    test_config.num_layers                    = 2;
+    test_config.gen_num_per_cycle             = 3;
+    auto  components                          = createMtpExecutorComponents(test_config, &config);
+    auto* executor                                 = components.executor.get();
+    executor->device_speculative_handoff_enabled_  = true;
+    components.resource_context.cache_manager      = executor->cache_manager_;
+
+    auto stream =
+        createDecodeStream(components.model_config,
+                           components.runtime_config,
+                           components.resource_context,
+                           {0, 1},
+                           {torch::tensor({2}, torch::kInt32).reshape({1, 1}), 1, torch::tensor({3}, torch::kInt32)});
+    stream->generate_status_->status = StreamState::RUNNING;
+    stream->setIsContextStream(false);
+    stream->setContextPositionIds(torch::tensor({0, 1}, torch::kInt32));
+    ASSERT_TRUE(stream->initKVBlock().ok());
+    ASSERT_TRUE(stream->streamCacheResource().incrKVBlock().ok());
+
+    const auto           cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    std::vector<int32_t> ids0;
+    for (const auto& group : config.groups()) {
+        ids0.push_back(stream->streamCacheResource().kvCache().blocks(0, group.tag).at(0));
+    }
+    auto           table0 = torch::tensor(ids0, cuda_i32).reshape({2, 1, 1});
+    StreamGroups   streams({stream});
+    TensorHolder   holder;
+    GptModelInputs round0;
+    round0.combo_tokens             = torch::tensor({2}, cuda_i32);
+    round0.input_lengths            = torch::ones({1}, cuda_i32);
+    round0.sequence_lengths         = torch::tensor({2}, cuda_i32);
+    round0.prefix_lengths           = torch::tensor({2}, cuda_i32);
+    round0.kv_cache_group_tags      = config.groupTags();
+    round0.kv_cache_block_id        = table0;
+    round0.kv_cache_kernel_block_id = table0;
+    std::vector<GenerateStream::LinearReplayRound> rounds0;
+    ASSERT_TRUE(
+        executor->batch_stream_processor_->gatherLinearReplayInputs(streams, config, round0, holder, rounds0).ok());
+    ASSERT_TRUE(round0.linear_replay.has_value());
+
+    spec::SpeculativeSamplerOutput accepted;
+    accepted.accept_len        = torch::tensor({3}, cuda_i32);
+    accepted.accept_tokens     = torch::tensor({1, 2, 3, 0}, cuda_i32).reshape({1, 4});
+    accepted.accept_len_cpu    = accepted.accept_len.to(torch::kCPU, true);
+    accepted.accept_tokens_cpu = accepted.accept_tokens.to(torch::kCPU, true);
+    accepted.transfer_done_event->record(cuda_graph::graphGetCurrentStream());
+    MergedOutput draft_output;
+    draft_output.sampler_output.token_ids       = torch::tensor({4}, cuda_i32).reshape({1, 1});
+    draft_output.sampler_output.all_probs       = torch::ones({1, 4}, cuda_i32.dtype(torch::kFloat32));
+    draft_output.model_output.all_hidden_states = torch::zeros({4, 2}, cuda_i32.dtype(torch::kFloat32));
+    const auto verify_positions                 = torch::arange(2, 6, cuda_i32);
+
+    auto next_states = executor->prepareDecodeDeviceStates(streams,
+                                                           accepted,
+                                                           verify_positions,
+                                                           table0,
+                                                           table0,
+                                                           draft_output,
+                                                           &round0,
+                                                           /*peer_cache_table_refresh_needed=*/false,
+                                                           &rounds0);
+    ASSERT_EQ(next_states.size(), 1u);
+    ASSERT_NE(next_states[0].batch, nullptr);
+    auto batch = next_states[0].batch;
+    ASSERT_TRUE(batch->draft_inputs.linear_replay.has_value());
+    EXPECT_EQ(batch->linear_replay_slot_ids, (std::vector<int32_t>{rounds0[0].lease->slot_id}));
+    EXPECT_EQ(batch->linear_replay_log_banks, (std::vector<int32_t>{1 - rounds0[0].historyLogBank()}));
+
+    // Publish window for round 0, mutate round0 in-place, and grow stream across page 0 -> page 1.
+    executor->publishLinearReplayWindows(streams, *round0.linear_replay, rounds0, accepted.accept_len.clone());
+    round0.linear_replay->anchor_processed_lengths.fill_(99);
+    round0.linear_replay->active_block_ids.fill_(-1);
+    ASSERT_TRUE(stream->streamCacheResource().incrKVBlock(/*seq_len=*/8).ok());
+
+    std::vector<int32_t> flat_ids;
+    for (const auto& group : config.groups()) {
+        const auto& blks = stream->streamCacheResource().kvCache().blocks(0, group.tag);
+        ASSERT_GE(blks.size(), 2u);
+        flat_ids.push_back(blks.at(0));
+        flat_ids.push_back(blks.at(1));
+    }
+    auto table1 = torch::tensor(flat_ids, cuda_i32).reshape({2, 1, 2});
+
+    // Continued round check succeeds and refreshes active_block_ids onto page 1.
+    auto                                           resumed_input = batch->draft_inputs;
+    std::vector<GenerateStream::LinearReplayRound> continued_rounds;
+    EXPECT_TRUE(executor->prepareContinuedLinearReplayRounds(streams, batch, resumed_input, continued_rounds));
+    ASSERT_EQ(continued_rounds.size(), 1u);
+    EXPECT_EQ(continued_rounds[0].historyLogBank(), 1);
+    resumed_input.kv_cache_kernel_block_id = table1;
+    executor->refreshLinearReplayActiveBlocks(*resumed_input.linear_replay, table1);
+
+    // Compare bit-for-bit across all 8 tensors against fresh gatherLinearReplayInputs.
+    GptModelInputs ref_input;
+    ref_input.kv_cache_group_tags      = config.groupTags();
+    ref_input.kv_cache_kernel_block_id = table1;
+    std::vector<GenerateStream::LinearReplayRound> ref_rounds;
+    ASSERT_TRUE(
+        executor->batch_stream_processor_->gatherLinearReplayInputs(streams, config, ref_input, holder, ref_rounds)
+            .ok());
+    const auto actual_tensors   = resumed_input.linear_replay->tensors();
+    const auto expected_tensors = ref_input.linear_replay->tensors();
+    for (size_t i = 0; i < actual_tensors.size(); ++i) {
+        EXPECT_TRUE(torch::equal(actual_tensors[i]->cpu(), expected_tensors[i]->cpu())) << "tensor index " << i;
+    }
+
+    // Mismatched expected log bank triggers safe fallback to full gather.
+    auto mismatched_batch                        = std::make_shared<MtpDecodeBatchState>(*batch);
+    mismatched_batch->linear_replay_log_banks[0] = 0;
+    EXPECT_FALSE(executor->prepareContinuedLinearReplayRounds(streams, mismatched_batch, resumed_input, continued_rounds));
+}
+#endif
 
 }  // namespace rtp_llm
