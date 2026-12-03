@@ -118,6 +118,14 @@ def init_kv_cache_group_args(parser, kv_cache_config):
     ##############################################################################################################
     kv_cache_group = parser.add_argument_group("KVCache")
     kv_cache_group.add_argument(
+        "--btc_device_copy_backend",
+        env_name="BTC_DEVICE_COPY_BACKEND",
+        bind_to=(kv_cache_config, "btc_device_copy_backend"),
+        choices=["auto", "staged", "3d"],
+        default="auto",
+        help="本地 GPU KV 拷贝方式。staged 使用 gather/scatter，3d 使用 CUDA 13 批量 3D DMA。校验由 ENABLE_CRC 控制。",
+    )
+    kv_cache_group.add_argument(
         "--enable_crc",
         env_name="ENABLE_CRC",
         bind_to=(kv_cache_config, "enable_crc"),

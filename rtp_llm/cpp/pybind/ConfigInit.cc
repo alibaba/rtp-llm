@@ -563,6 +563,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("memory_cache_max_descriptors_per_transfer_batch",
                        &KVCacheConfig::memory_cache_max_descriptors_per_transfer_batch)
         .def_readwrite("btc_transfer_engine_async", &KVCacheConfig::btc_transfer_engine_async)
+        .def_readwrite("btc_device_copy_backend", &KVCacheConfig::btc_device_copy_backend)
         .def_readwrite("btc_crc_slot_count", &KVCacheConfig::btc_crc_slot_count)
         .def_readwrite("block_tree_task_pool_size", &KVCacheConfig::block_tree_task_pool_size)
         .def_readwrite("block_tree_transfer_worker_count", &KVCacheConfig::block_tree_transfer_worker_count)
@@ -675,7 +676,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def(py::pickle(
             [](const KVCacheConfig& self) {
                 return py::make_tuple(std::string("KVCacheConfig"),
-                                      23,
+                                      24,
                                       self.reuse_cache,
                                       self.multi_task_prompt,
                                       self.multi_task_prompt_str,
@@ -770,7 +771,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.block_tree_frozen_recovery_query_timeout_ms,
                                       self.block_tree_task_pool_size,
                                       self.block_tree_frozen_force_release_timeout_ms,
-                                      self.kvcm_model_checkpoint_path);
+                                      self.kvcm_model_checkpoint_path,
+                                      self.btc_device_copy_backend);
             },
             [](py::tuple t) {
                 if (t.size() < 2 || !py::isinstance<py::str>(t[0]) || !py::isinstance<py::int_>(t[1])
@@ -780,7 +782,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                          || (t.size() == 90 && t[1].cast<int>() == 17) || (t.size() == 91 && t[1].cast<int>() == 18)
                          || (t.size() == 92 && t[1].cast<int>() == 19) || (t.size() == 94 && t[1].cast<int>() == 20)
                          || (t.size() == 95 && t[1].cast<int>() == 21) || (t.size() == 96 && t[1].cast<int>() == 22)
-                         || (t.size() == 97 && t[1].cast<int>() == 23))) {
+                         || (t.size() == 97 && t[1].cast<int>() == 23) || (t.size() == 98 && t[1].cast<int>() == 24))) {
                     throw std::runtime_error("invalid KVCacheConfig state");
                 }
 
@@ -891,6 +893,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 if (t.size() >= 96) {
                     c.block_tree_frozen_force_release_timeout_ms = t[95].cast<int64_t>();
                 }
+                if (t.size() >= 98)
+                    c.btc_device_copy_backend = t[97].cast<std::string>();
                 if (t.size() >= 97) {
                     c.kvcm_model_checkpoint_path = t[96].cast<std::string>();
                 }

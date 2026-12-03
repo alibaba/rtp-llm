@@ -17,7 +17,7 @@ namespace rtp_llm {
 std::vector<GroupSetPtr> crcTransferGroups(const std::vector<GroupSetPtr>& groups, bool enable_disk_cache) {
     std::vector<GroupSetPtr> result;
     for (const auto& group : groups) {
-        if (group && group->crcEnabled() && !group->devicePools().empty()
+        if (group && group->usesCopyWorkspace() && !group->devicePools().empty()
             && (group->hostPool() || (enable_disk_cache && group->diskPool())))
             result.push_back(group);
     }
@@ -37,6 +37,74 @@ int64_t steadyNowUs() noexcept {
 
 }  // namespace
 
+std::vector<CrcCopyExecutor::DeviceHostCopyTemplate> CrcCopyExecutor::initializeCopy3DTemplates(const GroupSet& group) {
+    const auto&                         pools = group.devicePools();
+    const auto&                         tags  = group.groupTags();
+    std::vector<DeviceHostCopyTemplate> templates;
+    size_t                              host_offset  = 0;
+    int                                 device_index = -1;
+    for (size_t member = 0; member < pools.size(); ++member) {
+        const auto& pool       = pools[member];
+        const auto& group_base = group.group(tags[member]);
+        const auto  layer_ids  = group.topologyPtr()->layerIdsForGroup(tags[member]);
+        if (!pool->getBaseAddress() || pool->deviceIndex() < 0 || group_base.kvScaleStrideBytes() != 0) {
+            return {};
+        }
+        if (device_index < 0) {
+            device_index = pool->deviceIndex();
+        } else if (device_index != pool->deviceIndex()) {
+            return {};
+        }
+        const size_t width    = group_base.kvBlockStrideBytes();
+        const size_t capacity = pool->getTotalSizeBytes();
+        if (reinterpret_cast<uintptr_t>(pool->getBaseAddress()) > UINTPTR_MAX - capacity) {
+            return {};
+        }
+        size_t layer_begin = 0;
+        for (const auto& layout : pool->config().memory_layouts) {
+            if (width == 0 || layout.block_num == 0 || layout.layer_num == 0 || layout.kv_block_stride_bytes != width
+                || layout.kv_scale_stride_bytes != 0 || layout.hasScale()
+                || layout.block_num > std::numeric_limits<size_t>::max() / width || layer_begin > layer_ids.size()
+                || layout.layer_num > layer_ids.size() - layer_begin) {
+                return {};
+            }
+            const size_t pitch  = layout.block_num * width;
+            const size_t offset = layout.kv_cache_offset_bytes;
+            if (offset > capacity || layout.layer_num > (capacity - offset) / pitch
+                || layout.layer_num > layout.kv_block_pool_size_bytes / pitch || host_offset > group.payloadBytes()
+                || layout.layer_num > (group.payloadBytes() - host_offset) / width) {
+                return {};
+            }
+            auto* base = static_cast<uint8_t*>(pool->getBaseAddress()) + offset;
+            templates.push_back({member, base, host_offset, width, layout.layer_num, pitch});
+            host_offset += width * layout.layer_num;
+            layer_begin += layout.layer_num;
+        }
+        if (layer_begin != layer_ids.size()) {
+            return {};
+        }
+    }
+    if (host_offset != group.payloadBytes()) {
+        return {};
+    }
+    const auto actual = getDeviceHostCopyTiles(group, std::vector<BlockIdxType>(pools.size(), 0));
+    size_t     index  = 0;
+    for (const auto& t : templates) {
+        for (size_t row = 0; row < t.layer_count; ++row) {
+            if (index == actual.size())
+                return {};
+            const auto& tile = actual[index++];
+            if (tile.member_group_id != t.member_index || tile.buffer.size_bytes != t.width_bytes
+                || tile.host_offset != t.host_offset + row * t.width_bytes
+                || tile.buffer.addr != static_cast<uint8_t*>(t.device_base) + row * t.device_pitch)
+                return {};
+        }
+    }
+    if (index != actual.size())
+        return {};
+    return templates;
+}
+
 int CrcCopyExecutor::deviceFor(const GroupSet& group) {
     return group.devicePools().front()->deviceIndex();
 }
@@ -55,13 +123,15 @@ CrcCopyExecutor::CrcCopyExecutor(const std::vector<GroupSetPtr>& groups,
         dump_writer = CrcDumpWriter::forRank(world_rank);
     struct Geometry {
         size_t payload{0}, tiles{0};
+        DeviceCopyBackend backend{DeviceCopyBackend::Auto};
+        bool              checksum{true};
     };
     std::map<int, Geometry> geometry;
     for (const auto& group : groups) {
         if (!group)
             throw std::invalid_argument("null CRC GroupSet");
         groups_.emplace(group.get(), group);
-        if (!group->crcEnabled())
+        if (!group->usesCopyWorkspace())
             continue;
         const auto& device_pools = group->devicePools();
         if (device_pools.empty())
@@ -75,8 +145,17 @@ CrcCopyExecutor::CrcCopyExecutor(const std::vector<GroupSetPtr>& groups,
             || (group->diskPool() && group->diskPool()->strideBytes() < group->storageBytes()))
             throw std::invalid_argument("CRC pool stride cannot hold payload and footer");
         auto& shape   = geometry[device];
+        if (shape.payload && (shape.backend != group->copyBackend() || shape.checksum != group->crcEnabled()))
+            throw std::invalid_argument("inconsistent device copy modes for a GPU");
+        shape.backend  = group->copyBackend();
+        shape.checksum = group->crcEnabled();
         shape.payload = std::max(shape.payload, group->payloadBytes());
         const std::vector<BlockIdxType> blocks(device_pools.size(), 0);
+        if (shape.backend == DeviceCopyBackend::Copy3D) {
+            auto templates = initializeCopy3DTemplates(*group);
+            if (!templates.empty())
+                templates_.emplace(group.get(), std::move(templates));
+        }
         shape.tiles = std::max(shape.tiles, getDeviceHostCopyTiles(*group, blocks).size());
     }
     for (const auto& [device, shape] : geometry) {
@@ -86,7 +165,8 @@ CrcCopyExecutor::CrcCopyExecutor(const std::vector<GroupSetPtr>& groups,
         for (size_t i = 0; i < slots_per_device; ++i) {
             Slot slot;
             slot.device = device;
-            slot.copy   = std::make_unique<CrcCopyWorkspace>(device, max_batch, shape.payload, tiles, dump_writer);
+            slot.copy   = std::make_unique<CrcCopyWorkspace>(
+                device, max_batch, shape.payload, tiles, dump_writer, shape.backend, shape.checksum);
             if (i == 0) {
                 total_device_bytes = checkedMultiply(slots_per_device, slot.copy->deviceMemoryBytes());
                 total_host_bytes   = checkedMultiply(slots_per_device, slot.copy->hostMemoryBytes());
@@ -172,8 +252,24 @@ CrcCopyItem CrcCopyExecutor::makeItem(const HostBufferView&     host,
                                       const GroupSetPtr&        group,
                                       bool                      borrow_descriptor) {
     CrcCopyItem item{host.base, group->payloadBytes(), host.capacity_bytes, {}};
-    for (const auto& tile : getDeviceHostCopyTiles(*group, descriptor.blocksAt(Tier::DEVICE)))
-        item.tiles.push_back({tile.buffer.addr, tile.host_offset, tile.buffer.size_bytes});
+    const auto  layout = templates_.find(group.get());
+    if (layout != templates_.end()) {
+        const auto& blocks = descriptor.blocksAt(Tier::DEVICE);
+        for (const auto& t : layout->second) {
+            const size_t block = static_cast<size_t>(blocks.at(t.member_index));
+            if (block >= t.device_pitch / t.width_bytes)
+                throw std::invalid_argument("device block exceeds 3D layout");
+            auto* device = static_cast<uint8_t*>(t.device_base) + block * t.width_bytes;
+            for (size_t row = 0; row < t.layer_count; ++row)
+                item.tiles.push_back(
+                    {device + row * t.device_pitch, t.host_offset + row * t.width_bytes, t.width_bytes, t.device_base});
+        }
+    } else {
+        for (const auto& tile : getDeviceHostCopyTiles(*group, descriptor.blocksAt(Tier::DEVICE))) {
+            const auto& pool = group->devicePools()[tile.member_group_id];
+            item.tiles.push_back({tile.buffer.addr, tile.host_offset, tile.buffer.size_bytes, pool->getBaseAddress()});
+        }
+    }
     if (borrow_descriptor) {
         // The caller retains descriptor storage through completion. finish()
         // clears these captures before the stage callback can release it.
@@ -206,7 +302,7 @@ bool CrcCopyExecutor::trySubmit(const std::vector<HostBufferView>& hosts,
         return reject();
     }
     const bool evict = direction_ == CrcCopyDirection::EVICT;
-    if (!group->crcEnabled() || groups_.find(group.get()) == groups_.end())
+    if (!group->usesCopyWorkspace() || groups_.find(group.get()) == groups_.end())
         return reject();
     for (size_t i = 0; i < descriptors.size(); ++i) {
         const auto& blocks = descriptors[i].blocksAt(Tier::DEVICE);

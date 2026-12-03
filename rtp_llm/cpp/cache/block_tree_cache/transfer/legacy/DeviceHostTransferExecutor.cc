@@ -82,13 +82,13 @@ TransferResult DeviceHostTransferExecutor::executeBatch(const std::vector<HostBu
             || std::any_of(group_sets.begin(), group_sets.end(), [](const GroupSet* group) { return group == nullptr; })) {
             return unsubmitted(TransferStatus::INVALID_ARGS);
         }
-        const bool enable_crc = group_sets.front()->crcEnabled();
-        if (std::any_of(group_sets.begin(), group_sets.end(), [enable_crc](const GroupSet* group) {
-                return group->crcEnabled() != enable_crc;
+        const bool use_workspace = group_sets.front()->usesCopyWorkspace();
+        if (std::any_of(group_sets.begin(), group_sets.end(), [use_workspace](const GroupSet* group) {
+                return group->usesCopyWorkspace() != use_workspace;
             })) {
             return unsubmitted(TransferStatus::INVALID_ARGS);
         }
-        if (enable_crc) {
+        if (use_workspace) {
             const auto& crc = descriptors.front().source_tier == Tier::DEVICE ? evict_crc_executor_ : load_crc_executor_;
             return crc ? crc->copy(hosts, descriptors, group_sets) : unsubmitted(TransferStatus::INVALID_ARGS);
         }

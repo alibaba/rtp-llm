@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <string>
+#include "rtp_llm/models_py/bindings/CrcBlockCopy.h"
 #include <vector>
 
 #include "rtp_llm/cpp/cache/CacheConfig.h"
@@ -53,13 +54,17 @@ struct BackingLayout {
     size_t storage_bytes{0};
     size_t pool_stride{0};
     bool   crc_enabled{false};
+    DeviceCopyBackend copy_backend{DeviceCopyBackend::Auto};
 };
+
+DeviceCopyBackend parseDeviceCopyBackend(const std::string& name);
 
 bool          buildBlockTreeGroupMembers(const CacheConfig& config, std::vector<std::vector<std::string>>& members);
 BackingLayout computeBlockTreeBackingLayout(const CacheConfig&              config,
                                             const std::vector<std::string>& members,
                                             bool                            enable_crc,
-                                            size_t                          alignment);
+                                            size_t                          alignment,
+                                            DeviceCopyBackend               backend = DeviceCopyBackend::Auto);
 
 // Shared by pre-allocation budgeting and the selected transfer implementation.
 size_t crcTransferWorkspaceCount(size_t workers, size_t slots_per_loop, bool async);

@@ -65,19 +65,33 @@ bool buildBlockTreeGroupMembers(const CacheConfig& config, std::vector<std::vect
     return true;
 }
 
+DeviceCopyBackend parseDeviceCopyBackend(const std::string& name) {
+    if (name == "auto")
+        return DeviceCopyBackend::Auto;
+    if (name == "staged")
+        return DeviceCopyBackend::Staged;
+    if (name == "3d")
+        return DeviceCopyBackend::Copy3D;
+    throw std::invalid_argument("btc_device_copy_backend must be auto, staged or 3d: " + name);
+}
+
 BackingLayout computeBlockTreeBackingLayout(const CacheConfig&              config,
                                             const std::vector<std::string>& members,
                                             bool                            enable_crc,
-                                            size_t                          alignment) {
+                                            size_t                          alignment,
+                                            DeviceCopyBackend               backend) {
     BackingLayout layout;
+    bool          all_device = true;
     for (const auto& tag : members) {
         const auto bytes = config.blockSizeBytesForGroup(tag);
         RTP_LLM_CHECK_WITH_INFO(bytes > 0 && bytes <= std::numeric_limits<size_t>::max() - layout.payload_bytes,
                                 "invalid group set payload for tag=%s",
                                 tag.c_str());
         layout.payload_bytes += bytes;
-        enable_crc = enable_crc && config.topology().group(tag).policy.memory_placement == CacheMemoryPlacement::DEVICE;
+        all_device = all_device && config.topology().group(tag).policy.memory_placement == CacheMemoryPlacement::DEVICE;
     }
+    enable_crc           = enable_crc && all_device;
+    layout.copy_backend  = all_device ? backend : DeviceCopyBackend::Auto;
     layout.crc_enabled   = enable_crc;
     layout.storage_bytes = enable_crc ? CrcCopyWorkspace::encodedBytes(layout.payload_bytes) : layout.payload_bytes;
     RTP_LLM_CHECK_WITH_INFO(alignment > 0
@@ -94,8 +108,9 @@ size_t crcTransferWorkspaceCount(size_t workers, size_t slots_per_loop, bool asy
 }
 
 size_t blockTreeTransferDeviceMemory(const CacheConfig& config, const KVCacheConfig& options) {
-    if (!options.enable_crc || (!options.enable_memory_cache && !options.enable_disk_cache)
-        || !CrcCopyWorkspace::available())
+    const auto backend = parseDeviceCopyBackend(options.btc_device_copy_backend);
+    if ((!options.enable_crc && backend == DeviceCopyBackend::Auto)
+        || (!options.enable_memory_cache && !options.enable_disk_cache) || !CrcCopyWorkspace::available())
         return 0;
     std::vector<std::vector<std::string>> members;
     RTP_LLM_CHECK_WITH_INFO(buildBlockTreeGroupMembers(config, members), "invalid BlockTree group aggregation");

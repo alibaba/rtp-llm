@@ -744,6 +744,7 @@ class KVCacheConfig:
     dsv4_fixed_pool_use_memory: bool
     block_tree_full_prefix_scan_interval_ms: int
     btc_transfer_engine_async: bool
+    btc_device_copy_backend: str
     btc_crc_slot_count: int
     block_tree_task_pool_size: int
     block_tree_transfer_worker_count: int

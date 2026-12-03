@@ -39,8 +39,8 @@ class KVCacheConfigPickleTest(TestCase):
             with self.subTest(enable_crc=enable_crc):
                 config.enable_crc = enable_crc
                 state = config.__getstate__()
-                self.assertEqual(len(state), 97)
-                self.assertEqual(state[:2], ("KVCacheConfig", 23))
+                self.assertEqual(len(state), 98)
+                self.assertEqual(state[:2], ("KVCacheConfig", 24))
                 self.assertEqual(state[96], "/mnt/fuse/checkpoint")
                 self.assertEqual(
                     state[64:69], tuple(list(KV_CACHE_EVENT_FIELD_VALUES.values())[:5])
@@ -106,6 +106,17 @@ class KVCacheConfigPickleTest(TestCase):
                     restored.to_string(),
                 )
 
+    def test_copy_backend_round_trip_and_v23_default(self):
+        config = KVCacheConfig()
+        self.assertEqual(config.btc_device_copy_backend, "auto")
+        for backend in ("3d", "staged"):
+            config.btc_device_copy_backend = backend
+            self.assertEqual(pickle.loads(pickle.dumps(config)).btc_device_copy_backend, backend)
+        state = config.__getstate__()
+        restored = KVCacheConfig.__new__(KVCacheConfig)
+        restored.__setstate__((state[0], 23, *state[2:97]))
+        self.assertEqual(restored.btc_device_copy_backend, "auto")
+
     def test_async_defaults_and_explicit_values_round_trip(self):
         self.assertTrue(KVCacheConfig().btc_transfer_engine_async)
         self.assertEqual(KVCacheConfig().btc_crc_slot_count, 8)
@@ -121,8 +132,8 @@ class KVCacheConfigPickleTest(TestCase):
                 config = KVCacheConfig()
                 config.btc_transfer_engine_async = enabled
                 state = config.__getstate__()
-                self.assertEqual(state[:2], ("KVCacheConfig", 23))
-                self.assertEqual(len(state), 97)
+                self.assertEqual(state[:2], ("KVCacheConfig", 24))
+                self.assertEqual(len(state), 98)
                 self.assertIs(state[87], enabled)
                 self.assertIs(
                     pickle.loads(pickle.dumps(config)).btc_transfer_engine_async,
@@ -222,7 +233,7 @@ class KVCacheConfigPickleTest(TestCase):
         self.assertEqual(restored.kvcm_read_backend_type, 3)
         self.assertEqual(restored.kvcm_min_replica_count, 2)
         self.assertEqual(restored.block_pool_frozen_abort_lower_ratio, 0.3)
-        self.assertEqual(restored.__getstate__()[:2], ("KVCacheConfig", 23))
+        self.assertEqual(restored.__getstate__()[:2], ("KVCacheConfig", 24))
 
     def test_frozen_recovery_timing_defaults_and_boundaries_round_trip(self):
         config = KVCacheConfig()

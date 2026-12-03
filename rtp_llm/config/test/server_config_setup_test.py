@@ -248,7 +248,7 @@ class SingleGpuBackendRankTest(TestCase):
         py_env_configs.server_config.start_port = 20000
 
         def initialize_rank(
-            global_controller, configs, selected_world_rank, pipe_writer
+            global_controller, configs, selected_world_rank, pipe_writer, *, service_draining=None
         ):
             set_parallelism_config(
                 configs.parallelism_config,
@@ -337,6 +337,7 @@ class GenerateConfigTest(TestCase):
             "BLOCK_TREE_TASK_POOL_SIZE": "6",
             "BLOCK_TREE_TRANSFER_WORKER_COUNT": "7",
             "BTC_CRC_SLOT_COUNT": "3",
+            "BTC_DEVICE_COPY_BACKEND": "3d",
             "BTC_TRANSFER_ENGINE_ASYNC": "false",
             "BLOCK_TREE_BUSINESS_QUEUE_MAX_SIZE": "211",
             "BLOCK_TREE_TRANSFER_QUEUE_MAX_SIZE": "307",
@@ -356,6 +357,7 @@ class GenerateConfigTest(TestCase):
         py_env_configs: PyEnvConfigs = setup_args()
         config = py_env_configs.kv_cache_config
 
+        self.assertEqual(config.btc_device_copy_backend, "3d")
         self.assertTrue(config.enable_disk_cache)
         self.assertEqual(config.disk_cache_paths, "/tmp/cache-a,/tmp/cache-b")
         self.assertEqual(config.disk_cache_size_mb, 4096)
@@ -420,6 +422,7 @@ class GenerateConfigTest(TestCase):
     def test_kv_cache_strategy_defaults_are_rollback_safe(self):
         config = PyEnvConfigs().kv_cache_config
 
+        self.assertEqual(config.btc_device_copy_backend, "auto")
         self.assertTrue(config.enable_crc)
         self.assertTrue(config.btc_transfer_engine_async)
         self.assertEqual(config.btc_crc_slot_count, 8)
@@ -681,8 +684,8 @@ class GenerateConfigTest(TestCase):
         config.block_tree_disk_evict_high_watermark_ratio = 0.83
 
         state = config.__getstate__()
-        self.assertEqual(len(state), 97)
-        self.assertEqual(state[:2], ("KVCacheConfig", 23))
+        self.assertEqual(len(state), 98)
+        self.assertEqual(state[:2], ("KVCacheConfig", 24))
 
         restored = pickle.loads(pickle.dumps(config))
         self.assertEqual(restored.disk_cache_staging_block_count, 8)

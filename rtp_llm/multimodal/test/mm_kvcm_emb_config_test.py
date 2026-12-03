@@ -718,6 +718,7 @@ class RtpKvMetaSplitConfigTest(unittest.TestCase):
         self.assertEqual(derived.instance_group, "kve_pace_group_m3")
         self.assertEqual(derived.instance_id, "kve_pace_group_m3")
         self.assertEqual(derived.call_timeout_ms, 1500)
+        self.assertEqual(transfer["sdk_config"]["thread_num"], 16)
         self.assertEqual(derived.write_timeout_seconds, 205)
         self.assertEqual(
             transfer["sdk_config"]["timeout_config"],
