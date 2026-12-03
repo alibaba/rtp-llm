@@ -53,7 +53,8 @@ public:
                                 bool               profile_light = false) override;
 
 private:
-    void                            initScheduler();
+    void                            initScheduler(std::optional<int64_t> fractional_limit);
+    static std::optional<int64_t>   fractionalDSparkBatchLimit(const EngineInitParams& params);
     std::shared_ptr<GenerateStream> createStream(const std::shared_ptr<GenerateInput>& input);
     bool                            validateStreamForScheduling(const GenerateStreamPtr& stream) const;
     std::shared_ptr<GenerateStream> createMinFakeStream(int32_t max_new_tokens);

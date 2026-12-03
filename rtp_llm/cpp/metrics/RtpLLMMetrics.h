@@ -1546,7 +1546,7 @@ public:
     int64_t main_thread_wait_bookkeeping_us = -1;
     int64_t main_thread_wait_spec_verify_us = -1;
     // Current decode decision; zero is a valid anchor-only verification budget.
-    int64_t verify_budget              = -1;
+    double  verify_budget              = -1;
     int64_t decided_draft_token_num    = -1;
     int64_t acceptance_metrics_dropped = 0;
     // Completed verification budget, aligned with accepted tokens and stream

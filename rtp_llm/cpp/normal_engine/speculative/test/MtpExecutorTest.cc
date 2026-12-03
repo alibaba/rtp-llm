@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <condition_variable>
 #include <exception>
@@ -258,6 +259,8 @@ struct MtpExecutorTestConfig {
     SpeculativeType sp_type              = SP_TYPE_MTP;
     int64_t         dspark_mask_token_id = -1;
     RoleType        role_type            = RoleType::PDFUSION;
+    std::optional<double> packed_dspark_budget;
+    std::vector<int64_t>  dspark_draft_rows_by_batch;
 };
 
 template<typename T>
@@ -790,7 +793,7 @@ public:
     void              runDSparkSpecLogitsScenario(std::optional<int64_t> bounded_budget);
     void              runMainThreadWaitScenario(int gamma, bool with_processor, bool bookkeeping_already_done = false);
     void              runDSparkPackedCommitScenario(bool adaptive);
-    void              runPackedDSparkDecodeCases(const std::vector<std::pair<bool, int64_t>>& cases);
+    void              runPackedDSparkDecodeCases(const std::vector<std::pair<bool, double>>& cases);
     GenerateStreamPtr createContextStream(const ModelConfig&     model_config,
                                           const RuntimeConfig&   runtime_config,
                                           const ResourceContext& resource_context,
@@ -874,6 +877,14 @@ public:
         sp_config.type                                     = test_config.sp_type;
         sp_config.gen_num_per_cycle                        = test_config.gen_num_per_cycle;
         sp_config.sp_dspark_mask_token_id                  = test_config.dspark_mask_token_id;
+        if (test_config.packed_dspark_budget) {
+            model_config.model_type                 = "deepseek_v41";
+            sp_config.model_type                    = "deepseek_v41_dspark";
+            sp_config.sp_dspark_confidence_mode     = "bounded";
+            sp_config.sp_dspark_verify_mode         = "packed";
+            sp_config.sp_dspark_verify_budget       = *test_config.packed_dspark_budget;
+            sp_config.sp_dspark_draft_rows_by_batch = test_config.dspark_draft_rows_by_batch;
+        }
 
         resource_context.cache_manager =
             std::make_shared<KVCacheManager>(test::makeSimpleMhaCacheConfig(/*layer_num=*/1,
@@ -888,6 +899,11 @@ public:
         params.sp_config               = sp_config;
         params.pd_sep_config.role_type = test_config.role_type;
         params.parallelism_config.role_type = test_config.role_type;
+        if (!test_config.dspark_draft_rows_by_batch.empty()) {
+            const auto batch_limit = static_cast<int>(test_config.dspark_draft_rows_by_batch.size() - 1);
+            params.concurrency_config.concurrency_limit   = batch_limit;
+            params.runtime_config.max_generate_batch_size = batch_limit;
+        }
         if (test_config.vocab_size_override > 0) {
             params.model_config_.vocab_size = test_config.vocab_size_override;
         }
@@ -946,6 +962,10 @@ public:
             const auto markov_vocab_size = static_cast<int64_t>(params.model_config_.vocab_size);
             mtp_params->gpt_weights.dspark_markov_w1 = torch::zeros({markov_vocab_size, 1}, markov_options);
             mtp_params->gpt_weights.dspark_markov_w2 = torch::zeros({markov_vocab_size, 1}, markov_options);
+            if (test_config.packed_dspark_budget) {
+                mtp_params->gpt_weights.dspark_confidence_head =
+                    torch::zeros({1, params.model_config_.hidden_size + 1}, markov_options);
+            }
         }
 
         mtp_model_params->push_back(std::move(mtp_params));
@@ -3789,6 +3809,15 @@ TEST_F(MtpExecutorTest, testDSparkMetricsKeepCompletedBudgetAcrossZeroAndFullWid
     EXPECT_EQ(full_metrics.sp_engine_collector.total_accepted_token_num, 14);
     EXPECT_EQ(full_metrics.sp_engine_collector.total_verify_draft_token_num, 10);
     EXPECT_TRUE(executor.pending_accept_len_metrics_.empty());
+
+    executor.dspark_verify_budget_ = 1.1;
+    executor.dspark_draft_rows_by_batch_ = {0, 2, 3};
+    const auto          fractional = executor.prepareDSparkVerifyPlan(groups);
+    sampled.accept_len = torch::tensor({2, 1}, torch::kInt32);
+    MtpMetricsCollector fractional_metrics;
+    executor.collectDecodeMetrics(groups, ready, sampled, fractional_metrics, 0, {}, {}, fractional.draft_budget);
+    EXPECT_EQ(fractional_metrics.sp_engine_collector.decided_draft_token_num, 3);
+    EXPECT_DOUBLE_EQ(fractional_metrics.sp_engine_collector.verify_budget, 1.5);
 }
 
 TEST_F(MtpExecutorTest, testAcceptLenMetricsQueueOwnsRowsAndRejectsOverflowWithoutOverwrite) {
@@ -3874,7 +3903,7 @@ TEST_F(MtpExecutorTest, DecodeEndpointSkipsFakeAndUnsampledRoundsBeforeWaitingOn
 TEST_F(MtpExecutorTest, PureFakeDecodeSkipsPublicationAdmissionAndStillDrainsOnError) {
     autil::EnvGuard enabled("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
     test::withDecodePublicationStartup([&] {
-        runPackedDSparkDecodeCases({{true, 1}});
+        runPackedDSparkDecodeCases({{true, 1}, {true, 1.25}});
         MtpExecutorTestConfig config;
         config.role_type                      = RoleType::DECODE;
         config.sp_type                        = SP_TYPE_DSPARK;
@@ -4207,7 +4236,13 @@ TEST_F(MtpExecutorTest, testDSparkBoundedPlanUsesStableIdentitiesAndKeepsSeededB
     // the same bounded budget as the rest of its batch.
     second->generateConfig()->random_seed = 7;
     EXPECT_EQ(executor.prepareDSparkVerifyPlan(groups).draft_budget, 2);
+    executor.dspark_verify_budget_ = 1.1;
+    executor.dspark_draft_rows_by_batch_ = {0, 2, 3};
+    const auto fractional          = executor.prepareDSparkVerifyPlan(groups);
+    EXPECT_EQ(fractional.draft_budget, 3);  // ceil(2 * 1.1) for the whole batch.
+    EXPECT_DOUBLE_EQ(fractional.budget_per_request, 1.1);
     second->generateConfig()->random_seed.reset();
+    executor.dspark_draft_rows_by_batch_.clear();
     executor.dspark_verify_budget_ = 0;
     EXPECT_EQ(executor.prepareDSparkVerifyPlan(groups).draft_budget, 0);
     for (int64_t budget : {-1, 3}) {
@@ -4270,6 +4305,16 @@ TEST_F(MtpExecutorTest, testDSparkCapacityPlanFreezesActualTargetAndCommitBefore
         EXPECT_EQ(frozen.capacity->graph.graph_batch, graph_batch);
     }
     StreamGroups groups({streams[0], streams[1], streams[2]});
+    executor.dspark_verify_budget_ = 3.4;
+    executor.dspark_draft_rows_by_batch_ = {0, 4, 7, 11, 14};
+    target_ptr->capacity           = DSparkCapturedCapacity{4, 18, 4, 14};
+    commit_ptr->capacity           = target_ptr->capacity;
+    auto fractional                = executor.prepareDSparkVerifyPlan(groups);
+    ASSERT_TRUE(fractional.capacity);
+    EXPECT_EQ(fractional.capacity->query_rows, 14);
+    EXPECT_EQ(fractional.draft_budget, 11);
+    executor.dspark_draft_rows_by_batch_.clear();
+    executor.dspark_verify_budget_ = 3;
     target_ptr->capacity = DSparkCapturedCapacity{4, 16, 3};
     commit_ptr->capacity = DSparkCapturedCapacity{8, 32, 3};
     EXPECT_ANY_THROW(executor.prepareDSparkVerifyPlan(groups));
@@ -5467,11 +5512,11 @@ TEST_F(MtpExecutorTest, testDSparkFakeDecodeStartsWithoutProposalState) {
     EXPECT_EQ((std::vector<int32_t>{1, 1, 0}), stream->speculativeAcceptedTokensPerPos());
 }
 
-void MtpExecutorTest::runPackedDSparkDecodeCases(const std::vector<std::pair<bool, int64_t>>& cases) {
+void MtpExecutorTest::runPackedDSparkDecodeCases(const std::vector<std::pair<bool, double>>& cases) {
     constexpr int64_t gamma = 5, vocab = 4, aux_width = 6;
     for (const auto& scenario : cases) {
-        const bool    fake   = scenario.first;
-        const int64_t budget = scenario.second;
+        const bool   fake   = scenario.first;
+        const double budget = scenario.second;
         SCOPED_TRACE(::testing::Message() << "fake=" << fake << " budget=" << budget);
         MtpExecutorTestConfig config;
         config.vocab_size                = vocab;
@@ -5480,14 +5525,15 @@ void MtpExecutorTest::runPackedDSparkDecodeCases(const std::vector<std::pair<boo
         config.dspark_mask_token_id      = 0;
         config.gen_num_per_cycle         = gamma;
         config.role_type                 = RoleType::DECODE;
+        config.packed_dspark_budget      = budget;
+        if (budget != std::floor(budget)) {
+            config.dspark_draft_rows_by_batch = {0, static_cast<int64_t>(std::ceil(budget))};
+        }
         auto       components            = createMtpExecutorComponents(config);
         auto&      executor              = *components.executor;
         const auto f32                   = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
         const auto i32                   = f32.dtype(torch::kInt32);
-        executor.dspark_confidence_mode_ = "bounded";
-        executor.dspark_verify_budget_   = budget;
         executor.dspark_confidence_head_ = torch::zeros({1, 2}, f32);
-        executor.dspark_packed_verify_   = true;
 
         // The shared fixture's standalone stream cache uses tag "default",
         // whereas its executor cache uses tag "full". Fake streams materialize
@@ -5513,7 +5559,7 @@ void MtpExecutorTest::runPackedDSparkDecodeCases(const std::vector<std::pair<boo
         const auto    initial_tokens        = stream->getCompleteTokenIds()->completeTokenIdsVec(0);
         const auto    initial_rounds        = stream->spIterCount();
         const bool    packed                = budget < gamma;
-        const int64_t rows                  = packed ? budget + 1 : gamma + 1;
+        const int64_t rows                  = 1 + static_cast<int64_t>(std::ceil(budget));
         const int32_t anchor                = fake ? 0 : 2;
         const int32_t prefix                = fake ? 1 : 2;
 
@@ -5620,14 +5666,23 @@ void MtpExecutorTest::runPackedDSparkDecodeCases(const std::vector<std::pair<boo
 }
 
 TEST_F(MtpExecutorTest, testDSparkPackedFakeTargetAndCommitKeepRowsAndSeededRealKeepsBoundedRows) {
-    runPackedDSparkDecodeCases({{true, 0}, {true, 1}, {true, 3}, {true, 5}, {false, 1}, {false, 3}});
+    runPackedDSparkDecodeCases({{true, 0},
+                                {true, 1},
+                                {true, 1.25},
+                                {true, 3},
+                                {true, 4.75},
+                                {true, 5},
+                                {false, 1},
+                                {false, 1.25},
+                                {false, 3},
+                                {false, 4.75}});
 }
 
 TEST_F(MtpExecutorTest, testDSparkPackedFakeBudgetRequiresPureFakeDecodeAndIgnoresConfidence) {
     constexpr int64_t batch = 2, gamma = 3, vocab = 4;
     struct Scenario {
         const char* name;
-        int64_t     budget;
+        double      budget;
         bool        first_fake;
         bool        second_fake;
         bool        packed;
@@ -5638,6 +5693,8 @@ TEST_F(MtpExecutorTest, testDSparkPackedFakeBudgetRequiresPureFakeDecodeAndIgnor
     const std::vector<Scenario> scenarios = {
         {"zero", 0, true, true, true, RoleType::DECODE, "bounded", true},
         {"uniform_not_confidence_ranked", 1, true, true, true, RoleType::DECODE, "bounded", true},
+        {"fractional", 1.125, true, true, true, RoleType::DECODE, "bounded", true},
+        {"rounds_to_full", 2.8, true, true, true, RoleType::DECODE, "bounded", true},
         {"full_width", gamma, true, true, true, RoleType::DECODE, "bounded", false},
         {"unconfigured", -1, true, true, true, RoleType::DECODE, "bounded", false},
         {"fake_then_real", 1, true, false, true, RoleType::DECODE, "bounded", false},
@@ -5657,6 +5714,12 @@ TEST_F(MtpExecutorTest, testDSparkPackedFakeBudgetRequiresPureFakeDecodeAndIgnor
         config.dspark_mask_token_id      = 0;
         config.gen_num_per_cycle         = gamma;
         config.role_type                 = RoleType::DECODE;
+        if (scenario.budget != std::floor(scenario.budget)) {
+            config.packed_dspark_budget       = scenario.budget;
+            config.dspark_draft_rows_by_batch = {0,
+                                                 static_cast<int64_t>(std::ceil(scenario.budget)),
+                                                 static_cast<int64_t>(std::ceil(batch * scenario.budget))};
+        }
         auto       components            = createMtpExecutorComponents(config);
         auto&      executor              = *components.executor;
         const auto f32                   = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
@@ -5683,7 +5746,9 @@ TEST_F(MtpExecutorTest, testDSparkPackedFakeBudgetRequiresPureFakeDecodeAndIgnor
             torch::tensor({60.f, 60.f, 60.f, -60.f, -60.f, -60.f}, f32).reshape({batch * gamma, 1});
         components.fake_draft_model->setSkipInputCheck(true);
         components.fake_draft_model->setOutputs({proposal});
+        executor.setTargetModel(std::move(components.fake_target_model));
         executor.setDraftModel(std::move(components.fake_draft_model));
+        executor.setDraftPrefillModel(std::move(components.fake_draft_prefill_model));
         GptModelInputs input;
         input.combo_tokens   = torch::zeros({batch * gamma}, i32);
         input.input_lengths  = torch::full({batch}, gamma, i32);
@@ -5693,7 +5758,7 @@ TEST_F(MtpExecutorTest, testDSparkPackedFakeBudgetRequiresPureFakeDecodeAndIgnor
         round.anchors = torch::zeros({batch}, i32);
         SamplerOutput draft;
         int64_t       forward_us = 0;
-        executor.runDSparkProposal(input, groups, round, draft, forward_us);
+        const auto    plan       = executor.runDSparkProposal(input, groups, round, draft, forward_us);
         const bool pure_fake = scenario.first_fake && scenario.second_fake;
         checkTensorEqual(draft.token_ids, torch::full({batch, gamma}, pure_fake ? 0 : 1, i32));
         ASSERT_EQ(draft.valid_draft_lengths.defined(), scenario.expect_lengths);
@@ -5701,7 +5766,9 @@ TEST_F(MtpExecutorTest, testDSparkPackedFakeBudgetRequiresPureFakeDecodeAndIgnor
             EXPECT_TRUE(draft.valid_draft_lengths.is_cuda());
             EXPECT_EQ(draft.valid_draft_lengths.scalar_type(), torch::kInt32);
             EXPECT_TRUE(draft.valid_draft_lengths.is_contiguous());
-            checkTensorEqual(draft.valid_draft_lengths, torch::full({batch}, scenario.budget, i32));
+            const int64_t expected = static_cast<int64_t>(std::ceil(batch * scenario.budget));
+            EXPECT_EQ(plan.draft_budget, expected);
+            checkTensorEqual(draft.valid_draft_lengths, torch::tensor({(expected + 1) / 2, expected / 2}, i32));
         }
     }
 }

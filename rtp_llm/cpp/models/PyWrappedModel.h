@@ -498,9 +498,9 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
             && params.sp_config.sp_dspark_verify_budget < params.sp_config.gen_num_per_cycle
             && (dspark_model_role_ == DSparkModelRole::COMMIT || is_target_verify_decode);
         if (graph_params.is_packed_target_verify) {
-            // Total query capacity is (k+1)*B; each request's live query
-            // length may still range from 1 to gamma+1.
-            graph_params.num_tokens_per_bs = params.sp_config.sp_dspark_verify_budget + 1;
+            // Dummy rows can hold this width. Fractional banks store physical
+            // token capacity separately for each capture batch.
+            graph_params.num_tokens_per_bs = static_cast<int>(std::ceil(params.sp_config.sp_dspark_verify_budget)) + 1;
         }
         graph_params.role =
             graph_params.is_target_verify ? CudaGraphRole::TARGET_VERIFY :
@@ -551,7 +551,13 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                     budget_params.num_tokens_per_bs           = budget.tokensPerBatch();
                     budget_params.dspark_capacity_query_width = dspark_capacity_query_width_;
                     budget_params.is_packed_target_verify     = budget.packed;
-                    RTP_LLM_LOG_INFO("[dspark-graph] capture role=%s budget=%d packed=%d tokens_per_batch=%d",
+                    if (std::floor(budget.budget) != budget.budget) {
+                        RTP_LLM_CHECK_WITH_INFO(dspark_capacity_query_width_ > 0
+                                                    && !params.sp_config.sp_dspark_draft_rows_by_batch.empty(),
+                                                "fractional DSpARK graph requires a fixed packed budget table");
+                        budget_params.dspark_draft_rows_by_batch = params.sp_config.sp_dspark_draft_rows_by_batch;
+                    }
+                    RTP_LLM_LOG_INFO("[dspark-graph] capture role=%s budget=%.17g packed=%d tokens_per_batch=%d",
                                      dspark_model_role_ == DSparkModelRole::COMMIT ? "commit" : "target",
                                      budget.budget,
                                      budget.packed,

@@ -7,6 +7,7 @@
 #include "gtest/gtest.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
 #include "rtp_llm/cpp/engine_base/stream/StreamCacheResource.h"
+#include "rtp_llm/cpp/normal_engine/NormalEngine.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 #include "rtp_llm/cpp/engine_base/schedulers/BatchDecodeScheduler.h"
 
@@ -48,25 +49,81 @@ TEST(BatchDecodeSchedulerModeTest, RuntimeControlStillOverridesInitialModeAndBat
     RuntimeConfig runtime;
     runtime.batch_decode_scheduler_config.batch_decode_scheduler_batch_size = 1;
     BatchDecodeScheduler scheduler(runtime, nullptr, nullptr, 3, RoleType::PREFILL);
-    scheduler.updateSchedulerInfo(R"({"batch_size":16,"mode":"decode"})");
+    ASSERT_TRUE(scheduler.updateSchedulerInfo(R"({"batch_size":16,"mode":"decode"})").ok());
     EXPECT_EQ(scheduler.scheduler_type_, BatchDecodeScheduler::kBatchDecode);
     EXPECT_EQ(scheduler.batch_size_, 16);
     EXPECT_EQ(scheduler.dp_rank_, 3);
-    scheduler.updateSchedulerInfo(R"({"batch_size":32,"mode":"prefill"})");
+    ASSERT_TRUE(scheduler.updateSchedulerInfo(R"({"batch_size":32,"mode":"prefill"})").ok());
     EXPECT_EQ(scheduler.scheduler_type_, BatchDecodeScheduler::kBatchPrefill);
     EXPECT_EQ(scheduler.batch_size_, 32);
     EXPECT_EQ(scheduler.dp_rank_, 3);
 }
 
+TEST(BatchDecodeSchedulerModeTest, FractionalBudgetRejectsOversizedUpdateBeforeChangingState) {
+    RuntimeConfig        runtime;
+    BatchDecodeScheduler scheduler(runtime, nullptr, nullptr, 0, RoleType::DECODE, 4);
+    ASSERT_TRUE(scheduler.updateSchedulerInfo(R"({"batch_size":4,"mode":"decode","force_perf_test":false})").ok());
+    EXPECT_EQ(scheduler.batch_size_, 4);
+
+    const auto status = scheduler.updateSchedulerInfo(R"({"batch_size":5,"mode":"prefill","force_perf_test":true})");
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_NE(std::string(status.message()).find("[1, 4]"), std::string::npos);
+    EXPECT_EQ(scheduler.updateSchedulerInfo(R"({"batch_size":4294967296})").code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_EQ(scheduler.batch_size_, 4);
+    EXPECT_EQ(scheduler.scheduler_type_, BatchDecodeScheduler::kBatchDecode);
+    EXPECT_FALSE(scheduler.force_perf_test_);
+
+    ASSERT_TRUE(scheduler.updateSchedulerInfo(R"({"batch_size":2,"mode":"prefill","force_perf_test":true})").ok());
+    EXPECT_EQ(scheduler.batch_size_, 2);
+    EXPECT_EQ(scheduler.scheduler_type_, BatchDecodeScheduler::kBatchPrefill);
+    EXPECT_TRUE(scheduler.force_perf_test_);
+}
+
+TEST(BatchDecodeSchedulerModeTest, FractionalBudgetLimitUsesTheApplicableCaptureBuckets) {
+    EngineInitParams params;
+    auto&            runtime                                                = params.runtime_config;
+    runtime.batch_decode_scheduler_config.batch_decode_scheduler_batch_size = 6;
+    runtime.max_generate_batch_size                                         = 6;
+    params.pd_sep_config.role_type                                          = RoleType::DECODE;
+    params.sp_config.type                                                   = SP_TYPE_DSPARK;
+    params.sp_config.sp_dspark_verify_mode                                  = "packed";
+    params.sp_config.sp_dspark_draft_rows_by_batch                          = {0, 3, 5, 8, 10, 13, 15};
+    params.concurrency_config.concurrency_limit                             = 4;
+    const auto eager_limit = NormalEngine::fractionalDSparkBatchLimit(params);
+    ASSERT_EQ(eager_limit, 6);
+    EXPECT_NO_THROW(BatchDecodeScheduler(runtime, nullptr, nullptr, 0, RoleType::DECODE, eager_limit));
+
+    runtime.max_generate_batch_size = 4;
+    const auto model_limit          = NormalEngine::fractionalDSparkBatchLimit(params);
+    ASSERT_EQ(model_limit, 4);
+    EXPECT_ANY_THROW(BatchDecodeScheduler(runtime, nullptr, nullptr, 0, RoleType::DECODE, model_limit));
+
+    runtime.max_generate_batch_size           = 6;
+    params.hw_kernel_config.enable_cuda_graph = true;
+    EXPECT_EQ(NormalEngine::fractionalDSparkBatchLimit(params), 4);
+    params.hw_kernel_config.decode_capture_batch_sizes = {1, 3, 2};
+    const auto captured_limit                          = NormalEngine::fractionalDSparkBatchLimit(params);
+    ASSERT_EQ(captured_limit, 3);
+    EXPECT_ANY_THROW(BatchDecodeScheduler(runtime, nullptr, nullptr, 0, RoleType::DECODE, captured_limit));
+
+    params.sp_config.sp_dspark_verify_mode = "dense";
+    EXPECT_EQ(NormalEngine::fractionalDSparkBatchLimit(params), 6);
+    params.pd_sep_config.role_type = RoleType::PREFILL;
+    EXPECT_FALSE(NormalEngine::fractionalDSparkBatchLimit(params));
+    params.pd_sep_config.role_type = RoleType::DECODE;
+    params.sp_config.sp_dspark_draft_rows_by_batch.clear();
+    EXPECT_FALSE(NormalEngine::fractionalDSparkBatchLimit(params));
+}
+
 TEST(BatchDecodeSchedulerModeTest, RealTokenPolicySurvivesOrdinaryBatchSizeUpdates) {
     RuntimeConfig        runtime;
     BatchDecodeScheduler scheduler(runtime, nullptr, nullptr);
-    scheduler.updateSchedulerInfo(R"({"batch_size":4,"mode":"decode","force_perf_test":false})");
+    ASSERT_TRUE(scheduler.updateSchedulerInfo(R"({"batch_size":4,"mode":"decode","force_perf_test":false})").ok());
     EXPECT_FALSE(scheduler.force_perf_test_);
-    scheduler.updateSchedulerInfo(R"({"batch_size":3,"mode":"decode"})");
+    ASSERT_TRUE(scheduler.updateSchedulerInfo(R"({"batch_size":3,"mode":"decode"})").ok());
     EXPECT_EQ(scheduler.batch_size_, 3);
     EXPECT_FALSE(scheduler.force_perf_test_);
-    scheduler.updateSchedulerInfo(R"({"batch_size":1,"force_perf_test":true})");
+    ASSERT_TRUE(scheduler.updateSchedulerInfo(R"({"batch_size":1,"force_perf_test":true})").ok());
     EXPECT_TRUE(scheduler.force_perf_test_);
 }
 
@@ -99,7 +156,8 @@ TEST(BatchDecodeSchedulerModeTest, RealAdmissionPreservesTokensAndExplicitPerfSt
             RuntimeConfig        runtime;
             BatchDecodeScheduler scheduler(runtime, nullptr, nullptr, 0, RoleType::PREFILL);
             if (!force_perf) {
-                scheduler.updateSchedulerInfo(R"({"batch_size":1,"mode":"prefill","force_perf_test":false})");
+                ASSERT_TRUE(
+                    scheduler.updateSchedulerInfo(R"({"batch_size":1,"mode":"prefill","force_perf_test":false})").ok());
             }
             auto stream                              = makeShutdownStream(StreamState::RUNNING, explicit_perf);
             stream->generateConfig()->max_new_tokens = 10;
@@ -123,7 +181,7 @@ TEST(BatchDecodeSchedulerModeTest, RealCohortWaitsForFourAndControlsTheFinalThre
     autil::EnvGuard      perf_env("PERF_TEST", "0");
     RuntimeConfig        runtime;
     BatchDecodeScheduler scheduler(runtime, nullptr, nullptr, 0, RoleType::PREFILL);
-    scheduler.updateSchedulerInfo(R"({"batch_size":4,"mode":"prefill","force_perf_test":false})");
+    ASSERT_TRUE(scheduler.updateSchedulerInfo(R"({"batch_size":4,"mode":"prefill","force_perf_test":false})").ok());
     for (int index = 0; index < 3; ++index) {
         ASSERT_TRUE(scheduler.enqueue(makeShutdownStream(StreamState::RUNNING)).ok());
     }
@@ -141,7 +199,7 @@ TEST(BatchDecodeSchedulerModeTest, RealCohortWaitsForFourAndControlsTheFinalThre
     auto drained = scheduler.schedule();
     ASSERT_TRUE(drained.ok());
     EXPECT_TRUE(drained->empty());
-    scheduler.updateSchedulerInfo(R"({"batch_size":3,"mode":"prefill"})");
+    ASSERT_TRUE(scheduler.updateSchedulerInfo(R"({"batch_size":3,"mode":"prefill"})").ok());
     for (int index = 0; index < 3; ++index) {
         ASSERT_TRUE(scheduler.enqueue(makeShutdownStream(StreamState::RUNNING)).ok());
     }

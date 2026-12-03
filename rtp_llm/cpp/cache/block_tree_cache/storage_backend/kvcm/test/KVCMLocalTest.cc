@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -878,6 +879,81 @@ TEST(KVCMLocalTest, AutomaticIdentityUsesResolvedCheckpointWithoutChangingEnviro
         EXPECT_EQ(instance("oss://models/stale", "/mnt/fuse/a"), local);
         EXPECT_NE(instance("oss://models/target", ""), local);
         EXPECT_NE(instance("oss://models/target", "/mnt/fuse/b"), local);
+    });
+}
+
+TEST(KVCMLocalTest, DSparkBudgetPreservesHistoricalDraftInstanceId) {
+    autil::EnvGuard feature("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "0");
+    autil::EnvGuard biz("BIZ_NAME", "kvcm-test");
+    ::rtp_llm::test::withDecodePublicationStartup([] {
+        BackendEnvironment environment;
+        auto&              cache = environment.cache_config;
+        const auto         draft = test::makeSimpleMhaCacheConfig(1, 5, 8, DataType::TYPE_FP16, 1, 2);
+        cache                    = draft;
+        cache.mtp_sub_configs.push_back(cache.mergeMTPModule(draft, 0, cache.layer_num));
+        cache.finalizeBlockNums(5, RuntimeConfig{});
+        initializeEnvironmentPools(environment, "historical_dspark", 8);
+        ASSERT_EQ(cache.layer_all_num(), 2u);
+
+        KVCacheConfig settings;
+        settings.kvcm_server_address        = "unused-test-address";
+        settings.kvcm_instance_group        = "historical";
+        settings.kvcm_model_checkpoint_path = "/target";
+        settings.kvcm_model_sdk_config      = R"([{"type":"pace"}])";
+        RuntimeConfig runtime;
+        runtime.model_name = "dspark-target";
+        SpeculativeExecutionConfig spec;
+        spec.type                    = SP_TYPE_DSPARK;
+        spec.model_type              = "dspark_fixture";
+        spec.gen_num_per_cycle       = 5;
+        spec.checkpoint_path         = "/draft";
+        spec.sp_dspark_mask_token_id = 42;
+        const auto instance          = [&] {
+            auto        client = std::make_shared<MockClientWrapper>();
+            std::string id;
+            EXPECT_CALL(*client, initForPools(_, _, _, _))
+                .WillOnce(Invoke([&](const auto& configs, auto, const auto&, const auto&) {
+                    id = configs.at("")->instance_id();
+                    return true;
+                }));
+            EXPECT_CALL(*client, shutdown()).Times(1);
+            BackendHandle backend(std::make_unique<KVCMStorageBackend>(
+                cache, settings, runtime, singleRankConfig(), spec, nullptr, false, nullptr, client));
+            EXPECT_TRUE(initSingleRank(*backend.backend, environment));
+            backend.backend->shutdown();
+            return id;
+        };
+
+        // The historical wire input, including its separators and final byte.
+        // Hash it on this standard library, just as the original writer did.
+        const std::hash<std::string>                hash;
+        const kvcm::KVCMConfig::LocationSpecInfoMap infos{{"tp0_Fdefault", cache.blockSizeBytesForGroup("default")}};
+        const kvcm::KVCMConfig::LocationSpecGroups  groups{{"Fdefault", {"tp0_Fdefault"}}};
+        const std::string wire = "instance_group: historical;block_size:8;model_name:dspark-target;dtype_str:fp16"
+                                 ";use_mla:0;fp8_kv_cache:0;tp_size:1;dp_size:1;extra_info:/kvcm-test/"
+                                 + std::to_string(hash("/target"))
+                                 + ";location_spec_info:" + autil::legacy::ToJsonString(infos, true)
+                                 + ";location_spec_groups:" + autil::legacy::ToJsonString(groups, true)
+                                 + ";default_query_type:2;draft_model_info:{model_type: dspark_fixture\ntype: dspark\n"
+                                   "sp_min_token_match: 2\nsp_max_token_match: 2\ntree_decode_config: \n"
+                                   "gen_num_per_cycle: 5\nforce_stream_sample: 0\nforce_score_context_attention: 1\n"
+                                   "quantization: \ncheckpoint_path: /draft\nsp_dspark_mask_token_id: 42, "
+                                   "sp_dspark_sample_from_anchor: 1}";
+        const auto expected = std::to_string(hash(wire));
+        EXPECT_EQ(instance(), expected);
+        spec.sp_dspark_confidence_mode = "bounded";
+        spec.sp_dspark_verify_mode     = "packed";
+        spec.sp_dspark_verify_budget   = 3;
+        EXPECT_EQ(instance(), expected);
+        spec.sp_dspark_verify_budget       = 3.4;
+        spec.sp_dspark_draft_rows_by_batch = {0, 4};
+        EXPECT_EQ(instance(), expected);
+        spec.sp_dspark_verify_budget      = 3;
+        spec.sp_dspark_verify_budget_mode = "adaptive";
+        spec.sp_dspark_draft_rows_by_batch.clear();
+        EXPECT_EQ(instance(), expected);
+        ++spec.sp_dspark_mask_token_id;
+        EXPECT_NE(instance(), expected);
     });
 }
 

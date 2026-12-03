@@ -241,6 +241,12 @@ EngineInitParams RtpLLMOp::initModel(py::object model, py::object engine_config,
         auto grpc_config            = engine_config.attr("grpc_config").cast<GrpcConfig>();
         auto grammar_config         = engine_config.attr("grammar_config").cast<GrammarConfig>();
 
+        if (sp_config.type == SP_TYPE_DSPARK) {
+            sp_config.sp_dspark_draft_rows_by_batch = py::module_::import("rtp_llm.config.engine_config")
+                                                          .attr("dspark_draft_rows_by_batch")(engine_config)
+                                                          .cast<std::vector<int64_t>>();
+        }
+
         // Extract vit_config
         const VitConfig vit_config_cpp = extractVitConfig(vit_config);
 
