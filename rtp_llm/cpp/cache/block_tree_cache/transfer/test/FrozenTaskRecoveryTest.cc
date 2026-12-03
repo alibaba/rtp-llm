@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <future>
 #include <stdexcept>
 
@@ -757,7 +758,7 @@ TEST(FrozenTaskRecoveryTest, CleanupRunsBeforeRecoveryAndEitherPhaseMayFailIndep
     EXPECT_FALSE(pool->isFrozen(block));
 }
 
-TEST(FrozenTaskRecoveryTest, FailedCleanupWithoutFrozenTasksTriggersSummaryLog) {
+TEST(FrozenTaskRecoveryTest, ReportsFailedCleanupWithoutFrozenTasks) {
     auto cleanup = std::make_shared<TransferCompletionCleanup>();
     cleanup->prepare({false, {{0, "local"}}}, uint64_t{83}).submit();
     bool throws = false;
@@ -773,12 +774,10 @@ TEST(FrozenTaskRecoveryTest, FailedCleanupWithoutFrozenTasksTriggersSummaryLog) 
         });
     for (bool throw_error : {false, true}) {
         throws = throw_error;
-        recovery.next_pending_log_ = {};
         auto summary = recovery.runOnce(75);
         EXPECT_TRUE(summary.cleanup_failed);
         EXPECT_EQ(summary.pending, 0u);
         EXPECT_EQ(cleanup->size(), 1u);
-        EXPECT_GT(recovery.next_pending_log_, std::chrono::steady_clock::time_point{});
     }
 }
 

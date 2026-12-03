@@ -1,7 +1,6 @@
 #pragma once
 
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <functional>
@@ -61,7 +60,6 @@ public:
 
 private:
     void backgroundLoop(int interval_ms, int query_timeout_ms) noexcept;
-    void logPending(const Summary& summary) noexcept;
 
     TaskSource source_;
     Query      query_;
@@ -69,8 +67,6 @@ private:
     OnReleased on_released_;
     const int64_t force_release_timeout_us_;
     std::atomic<bool> running_{false};
-    // Accessed only by the successful running_ claimant.
-    std::chrono::steady_clock::time_point next_pending_log_{};
     bool                      start_attempted_{false};
     std::atomic<bool>         stop_requested_{false};
     std::mutex                wait_mutex_;

@@ -1,6 +1,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/FrozenTaskRecovery.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <exception>
 #include <stdexcept>
@@ -219,7 +220,6 @@ FrozenTaskRecovery::runOnce(int query_timeout_ms, const std::function<bool()>& s
         tasks = source_();
     } catch (...) {
         summary.source_failed = true;
-        logPending(summary);
         return summary;
     }
     for (const auto& task : tasks) {
@@ -280,25 +280,7 @@ FrozenTaskRecovery::runOnce(int query_timeout_ms, const std::function<bool()>& s
         if (task->snapshot().state == FrozenTask::State::FROZEN)
             ++summary.pending;
     }
-    logPending(summary);
     return summary;
-}
-
-void FrozenTaskRecovery::logPending(const Summary& summary) noexcept {
-    if (summary.pending == 0 && summary.query_failed == 0 && !summary.source_failed && !summary.cleanup_failed)
-        return;
-    const auto now = std::chrono::steady_clock::now();
-    if (now < next_pending_log_)
-        return;
-    next_pending_log_ = now + std::chrono::seconds(60);
-    try {
-        RTP_LLM_LOG_INFO("FrozenTask recovery pending inspected=%zu queried=%zu released=%zu pending=%zu "
-                         "query_failed=%zu source_failed=%d cleanup_failed=%d",
-                         summary.inspected, summary.queried, summary.released, summary.pending,
-                         summary.query_failed, static_cast<int>(summary.source_failed),
-                         static_cast<int>(summary.cleanup_failed));
-    } catch (...) {
-    }
 }
 
 }  // namespace rtp_llm
