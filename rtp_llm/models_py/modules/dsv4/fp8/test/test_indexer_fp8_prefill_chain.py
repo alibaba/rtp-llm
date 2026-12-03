@@ -3,7 +3,7 @@
 Path coverage: the chain executes on any CUDA device with the vendored gather/
 topk ops. Stage 2 is served by DeepGEMM ``fp8_mqa_logits`` when the shared
 ``supports_mqa_logits`` predicate accepts this device/wheel and by the Triton
-fallback otherwise (e.g. SM100 with DeepGEMM >= 2.8.1); a counter in
+fallback otherwise (e.g. an MX-only SM100 wheel); a counter in
 ``_run_chain`` pins which path ran, so this glue target can never pass by
 skipping every case.
 
@@ -96,9 +96,9 @@ def _count_mqa_dispatch():
         _legacy_fallback_mod.legacy_fp8_mqa_logits = original_fallback
 
 
-def _assert_mqa_path(counted, fallback) -> None:
+def _assert_mqa_path(counted, fallback, num_heads: int) -> None:
     """The chain's score stage must run on exactly the path the predicate picks."""
-    expects_deepgemm = supports_mqa_logits(torch.device("cuda"))
+    expects_deepgemm = supports_mqa_logits(torch.device("cuda"), num_heads)
     expected_deepgemm = 1 if expects_deepgemm else 0
     expected_fallback = 0 if expects_deepgemm else 1
     assert counted.mqa == expected_deepgemm, (
@@ -231,7 +231,7 @@ class IndexerFP8PrefillChainTest(unittest.TestCase):
                 ke,
                 clean_logits=False,
             )
-        _assert_mqa_path(counted, fallback)
+        _assert_mqa_path(counted, fallback, H)
         self.assertEqual(logits.shape, (N, num_kv_tokens))
         self.assertEqual(logits.dtype, torch.float32)
 

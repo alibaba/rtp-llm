@@ -5,10 +5,7 @@ decode loop in place of the bf16 ``v4_indexer_score`` Triton kernel
 when the cache is FP8 packed (132B/slot).
 
 Device/block contract (shared with dsv4): the FP8 paged/prefill dispatch
-below calls the same predicates that dsv4's production dispatch uses —
-:func:`deepgemm_supports_block_kv`, :func:`supports_paged_mqa_logits` and
-:func:`supports_mqa_logits` are imported from
-``rtp_llm.models_py.modules.dsv4.fp8._indexer_score`` rather than copied.
+uses the group-128 ABI selected by ``rtp_llm.models_py.utils.legacy_mqa``.
 Unlike dsv4, dsv41 has **no Triton fallback** for these two entry points, so
 an unsupported device/block combination raises a diagnosable ``RuntimeError``
 (carrying the device capability and ``block_kv``) instead of hard-failing
@@ -35,19 +32,19 @@ Caller is responsible for FP8 quantizing Q via
 
 from __future__ import annotations
 
-import os
 from typing import Optional
 
 import torch
 
-from rtp_llm.models_py.modules.dsv4.fp8._indexer_score import (
-    deepgemm_supports_block_kv,
-    supports_mqa_logits,
-    supports_paged_mqa_logits,
-)
 from rtp_llm.models_py.modules.dsv41.fp8._indexer_quant_triton import (
     INDEXER_ENTRY_BYTES,
     INDEXER_HEAD_DIM,
+)
+from rtp_llm.models_py.utils.legacy_mqa import (
+    deepgemm_supports_block_kv,
+    legacy_paged_metadata_getter,
+    paged_legacy_scores,
+    supports_legacy_mqa,
 )
 
 # JIT paths are configured centrally by jit_cache_env before loading DeepGEMM.
@@ -56,8 +53,9 @@ from rtp_llm.models_py.modules.dsv41.fp8._indexer_quant_triton import (
 try:
     import deep_gemm as _deep_gemm
 
-    _HAS_DEEP_GEMM = hasattr(_deep_gemm, "fp8_paged_mqa_logits") and hasattr(
-        _deep_gemm, "get_paged_mqa_logits_metadata"
+    _HAS_DEEP_GEMM = hasattr(_deep_gemm, "fp8_paged_mqa_logits") and (
+        hasattr(_deep_gemm, "get_legacy_paged_mqa_logits_metadata")
+        or hasattr(_deep_gemm, "get_paged_mqa_logits_metadata")
     )
     _HAS_DEEP_GEMM_MQA = hasattr(_deep_gemm, "fp8_mqa_logits")
     _HAS_DEEP_GEMM_FP4_MQA = hasattr(_deep_gemm, "fp8_fp4_mqa_logits")
@@ -244,7 +242,7 @@ def _raise_paged_contract_error(device, block_size: int) -> None:
     if not deepgemm_supports_block_kv(device, block_size):
         reason = (
             f"block_kv={block_size} is outside DeepGEMM's paged metadata "
-            "contract for this device (64 is SM90/SM100-only, 32 is SM100-only)"
+            "contract for this device (SM90 supports 64; SM100 supports 32, 64 and 128)"
         )
     else:
         reason = (
@@ -298,7 +296,10 @@ def fp8_paged_indexer_score(
             "dsv41 fp8_paged_indexer_score requires a CUDA tensor, got "
             f"{q_fp8.device}, block_kv={block_size}"
         )
-    if not supports_paged_mqa_logits(q_fp8.device, block_size):
+    get_metadata = legacy_paged_metadata_getter(
+        _deep_gemm, q_fp8.device, block_size, q_fp8.size(-2)
+    )
+    if get_metadata is None:
         _raise_paged_contract_error(q_fp8.device, block_size)
     # DeepGEMM kv_cache shape: [num_blocks, block_size, 1, D+4] uint8.
     # Our pool is a flat [total_slots, 132] view; reshape into the 4D
@@ -307,17 +308,14 @@ def fp8_paged_indexer_score(
     num_blocks = total_slots // block_size
     kv_4d = kv_pool_uint8.view(num_blocks, block_size, 1, INDEXER_ENTRY_BYTES)
 
-    num_sms = _get_num_sms(q_fp8.device)
-    schedule = _deep_gemm.get_paged_mqa_logits_metadata(
-        context_lens, block_size, num_sms
-    )
-    return _deep_gemm.fp8_paged_mqa_logits(
-        q_fp8.contiguous(),
+    return paged_legacy_scores(
+        _deep_gemm,
+        get_metadata,
+        q_fp8,
         kv_4d,
-        w_fold.contiguous(),
+        w_fold,
         context_lens,
         block_table,
-        schedule,
         max_ctx_len,
     )
 
@@ -370,7 +368,7 @@ def fp8_mqa_indexer_score(
         raise RuntimeError(
             f"dsv41 fp8_mqa_indexer_score requires a CUDA tensor, got {q_fp8.device}"
         )
-    if not supports_mqa_logits(q_fp8.device):
+    if not supports_legacy_mqa(_deep_gemm, q_fp8.device, q_fp8.size(-2), max_seqlen_k):
         _raise_mqa_contract_error(q_fp8.device)
     return _deep_gemm.fp8_mqa_logits(
         q_fp8.contiguous(),
@@ -379,5 +377,5 @@ def fp8_mqa_indexer_score(
         cu_seqlen_ks.contiguous(),
         cu_seqlen_ke.contiguous(),
         clean_logits,
-        max_seqlen_k,
+        **({"max_seqlen_k": max_seqlen_k} if max_seqlen_k else {}),
     )

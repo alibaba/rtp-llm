@@ -9,6 +9,10 @@ from rtp_llm.models_py.distributed.collective_torch import Group
 from rtp_llm.models_py.distributed.pynccl_cp import all_gather
 from rtp_llm.models_py.kernels.cuda.fp8_kernel import sgl_per_token_group_quant_fp8
 from rtp_llm.models_py.utils.arch import is_sm10x
+from rtp_llm.models_py.utils.legacy_mqa import (
+    legacy_paged_metadata_getter,
+    supports_legacy_mqa,
+)
 from rtp_llm.ops.compute_ops import LayerKVCache, rtp_llm_ops
 
 # Try to import CUDA dependencies, but don't fail if running on CPU
@@ -31,31 +35,37 @@ from rtp_llm.models_py.triton_kernels.legacy_fp8_indexer_score import (
 )
 
 
-def _fp8_mqa_logits_compat(*args, **kwargs):
-    if deep_gemm is not None and hasattr(deep_gemm, "fp8_mqa_logits"):
-        return deep_gemm.fp8_mqa_logits(*args, **kwargs)
-    return legacy_fp8_mqa_logits(*args, **kwargs)
+def _fp8_mqa_logits_compat(q: torch.Tensor, *args, **kwargs):
+    if supports_legacy_mqa(deep_gemm, q.device, q.shape[-2]):
+        return deep_gemm.fp8_mqa_logits(q, *args, **kwargs)
+    return legacy_fp8_mqa_logits(q, *args, **kwargs)
 
 
 _paged_mqa_context_lens_dim: Optional[int] = None
 
 
 def _get_paged_mqa_logits_metadata_compat(
-    context_lens: torch.Tensor, block_kv: int, num_sms: int
-) -> torch.Tensor:
-    """Prepare a schedule before the logits call has resolved the vendor ABI."""
+    context_lens: torch.Tensor, block_kv: int
+) -> Optional[torch.Tensor]:
+    """Prepare the schedule paired with legacy logits, including pre-NextN wheels."""
+    get_metadata = legacy_paged_metadata_getter(
+        deep_gemm, context_lens.device, block_kv
+    )
+    if get_metadata is None:
+        return None
+    num_sms = deep_gemm.get_num_sms()
     flat = context_lens.reshape(-1).contiguous()
     cached_dim = _paged_mqa_context_lens_dim
     lengths = flat if cached_dim == 1 else flat.view(-1, 1)
     # Metadata acceptance alone does not establish the logits ABI. Only the
     # complete logits call below may publish _paged_mqa_context_lens_dim.
     try:
-        return deep_gemm.get_paged_mqa_logits_metadata(lengths, block_kv, num_sms)
+        return get_metadata(lengths, block_kv, num_sms)
     except (AssertionError, RuntimeError) as error:
         if cached_dim is not None:
             raise
         try:
-            return deep_gemm.get_paged_mqa_logits_metadata(flat, block_kv, num_sms)
+            return get_metadata(flat, block_kv, num_sms)
         except (AssertionError, RuntimeError) as fallback_error:
             raise error from fallback_error
 
@@ -79,7 +89,10 @@ def _fp8_paged_mqa_logits_compat(
     rank only after the complete logits call succeeds, instead of coupling
     RTP-LLM to a vendor package version string.
     """
-    if deep_gemm is None or not hasattr(deep_gemm, "fp8_paged_mqa_logits"):
+    get_metadata = legacy_paged_metadata_getter(
+        deep_gemm, q.device, block_kv, q.shape[-2]
+    )
+    if get_metadata is None:
         return legacy_fp8_paged_mqa_logits(
             q, kv_cache, weights, context_lens, block_table, max_context_len
         )
@@ -100,7 +113,7 @@ def _fp8_paged_mqa_logits_compat(
         try:
             metadata = schedule_metadata
             if metadata is None:
-                metadata = deep_gemm.get_paged_mqa_logits_metadata(
+                metadata = get_metadata(
                     adapted_context_lens,
                     block_kv,
                     deep_gemm.get_num_sms(),
@@ -851,8 +864,7 @@ class IndexerOp(nn.Module):
                 has_schedule_metadata = schedule_metadata.numel() > 0
             except RuntimeError:
                 has_schedule_metadata = False
-        # SM10x can also run CUDA12 wheels with the older 1D context ABI.
-        # Keep the shared shape probe while reusing graph-owned metadata.
+        # The attention planner and logits kernel select the same schedule ABI.
         logits = _fp8_paged_mqa_logits_compat(
             q_fp8.unsqueeze(1),
             kv_cache_fp8.view(dtype=torch.uint8),

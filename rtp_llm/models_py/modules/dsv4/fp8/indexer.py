@@ -80,6 +80,9 @@ _TOPK_V3_OK = hasattr(rtp_llm_ops, "topk_v3")
 _FAST_PREFILL_TOPK_OK = hasattr(rtp_llm_ops, "fast_topk_v2_variable")
 _TOPK_V3_WORKSPACE_SIZE = 1024 * 1024  # 1 MB
 _FAST_PREFILL_TOPK_MAX_INPUT_TOKENS = 12 * 1024
+# fast_topk.cu requests 128 KiB of dynamic shared memory on CUDA, plus
+# its static radix histogram and counters (rounded up to 4 KiB).
+_FAST_PREFILL_TOPK_CUDA_SMEM = (128 + 4) * 1024
 _topk_v3_workspace_cache: Dict[torch.device, torch.Tensor] = {}
 
 
@@ -90,14 +93,26 @@ def _run_prefill_topk(
     out: torch.Tensor,
     topk: int,
     compress_ratio: int,
+    max_seq_k: Optional[int] = None,
 ) -> None:
-    # ``logits`` is over compressed K tokens. Convert back to input-token
-    # length so the 16k policy matches the user-visible prefill length.
-    estimated_input_tokens = int(logits.size(1)) * int(compress_ratio)
+    # ``logits`` is over compressed K tokens (possibly concatenated across a
+    # varlen batch). Prefer per-request ``max_seq_k`` when known so the 12k
+    # fast-topk threshold reflects each request's actual sequence length.
+    seq_k = int(max_seq_k) if max_seq_k is not None else int(logits.size(1))
+    estimated_input_tokens = seq_k * int(compress_ratio)
     if (
         _FAST_PREFILL_TOPK_OK
         and int(topk) in (512, 1024, 2048)
         and estimated_input_tokens <= _FAST_PREFILL_TOPK_MAX_INPUT_TOKENS
+        and (
+            torch.version.hip is not None
+            or getattr(
+                torch.cuda.get_device_properties(logits.device),
+                "shared_memory_per_block_optin",
+                0,
+            )
+            >= _FAST_PREFILL_TOPK_CUDA_SMEM
+        )
     ):
         lengths = (row_ends - row_starts).contiguous()
         rtp_llm_ops.fast_topk_v2_variable(
@@ -222,6 +237,7 @@ class _IndexerFP8PrefillMeta(NamedTuple):
     # with the rest of prefill metadata.
     indexer_cp_plan: Optional[Any]
     indexer_cp_local_cu: Optional[torch.Tensor]
+    max_req_T: Optional[int] = None
 
 
 class IndexerFP8(PoolBackedModule):
@@ -724,6 +740,7 @@ class IndexerFP8(PoolBackedModule):
         if cp_active and cp_ctx.input_lengths_global is not None:
             eff_input_lengths = cp_ctx.input_lengths_global
         host_seq_total_per_req: Optional[tuple[int, ...]] = None
+        max_req_T: Optional[int] = None
         if use_varlen:
             assert cu_seqlens is not None
             assert eff_input_lengths is not None
@@ -768,6 +785,7 @@ class IndexerFP8(PoolBackedModule):
                 host_prefix_lengths = getattr(cp_ctx, "prefix_lengths_host", None)
                 if capturing:
                     T = self._kv_cache_t * batch_size
+                    max_req_T = self._kv_cache_t
                 elif (
                     cp_active
                     and host_input_lengths is not None
@@ -782,8 +800,12 @@ class IndexerFP8(PoolBackedModule):
                         )
                     )
                     T = sum(total // ratio for total in host_seq_total_per_req)
+                    max_req_T = max(
+                        (total // ratio for total in host_seq_total_per_req), default=0
+                    )
                 else:
                     T = int(cu_kv_seqlens[-1].item())
+                    max_req_T = int(T_per_req.max().item()) if batch_size > 0 else 0
                 M = int(position_ids.numel())  # T_total
 
                 positions_d = position_ids.to(
@@ -1019,6 +1041,7 @@ class IndexerFP8(PoolBackedModule):
             compressor_meta=compressor_meta,
             indexer_cp_plan=indexer_cp_plan,
             indexer_cp_local_cu=indexer_cp_local_cu,
+            max_req_T=max_req_T if max_req_T is not None else T,
         )
 
     # --------------------------------------------------------------
@@ -1096,9 +1119,7 @@ class IndexerFP8(PoolBackedModule):
                 )
             del q, weights, q_for_quant, w_for_quant
 
-            assert (
-                has_fp8_mqa_logits()
-            ), (
+            assert has_fp8_mqa_logits(), (
                 "FP8 prefill kernel stack unavailable — IndexerFP8 needs either "
                 "deep_gemm.fp8_mqa_logits or the group-128 Triton fallback"
             )
@@ -1174,6 +1195,7 @@ class IndexerFP8(PoolBackedModule):
                         out_buf[row_start:row_end],
                         K,
                         self.compress_ratio,
+                        max_seq_k=attention_inputs.max_req_T,
                     )
                 del logits
 
@@ -1314,9 +1336,7 @@ class IndexerFP8(PoolBackedModule):
                 )
             del q, weights, q_for_quant, w_for_quant
 
-            assert (
-                has_fp8_mqa_logits()
-            ), (
+            assert has_fp8_mqa_logits(), (
                 "FP8 prefill kernel stack unavailable — IndexerFP8 needs either "
                 "deep_gemm.fp8_mqa_logits or the group-128 Triton fallback"
             )
@@ -1385,6 +1405,7 @@ class IndexerFP8(PoolBackedModule):
                         out_buf[row_start:row_end],
                         K,
                         self.compress_ratio,
+                        max_seq_k=attention_inputs.max_req_T,
                     )
                 del logits
 

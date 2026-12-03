@@ -18,6 +18,7 @@ from .mega_csa_weights import (
     PRO_GEOMETRY,
     CSAGeometry,
 )
+from .mega_support import mega_schedule_getter
 
 
 @dataclass
@@ -233,19 +234,17 @@ class MegaCSARuntime:
 
         import deep_gemm
 
-        # DeepGEMM 2.8.1 removed the non-varlen SM100 metadata branch; the
-        # schedule must use one token per row with each row's request id
-        # (batch-major order keeps the kernel token layout unchanged).
-        rows = int(context_2d.shape[0]) * int(context_2d.shape[1])
+        # The fused CSA kernel writes 256-token splits. Its metadata must
+        # describe the same splits even when the MX getter is also exported.
+        get_metadata = mega_schedule_getter(deep_gemm, entries_per_block)
+        if get_metadata is None:
+            raise RuntimeError("DSV4 Mega CSA requires a split-256 paged MQA schedule")
+        rows = context_2d.numel()
         lengths = context_2d.reshape(rows, 1)
-        request_ids = (
-            torch.arange(
-                int(context_2d.shape[0]), dtype=torch.int32, device=context_2d.device
-            )
-            .repeat_interleave(int(context_2d.shape[1]))
-            .contiguous()
-        )
-        schedule = deep_gemm.get_paged_mqa_logits_metadata(
+        request_ids = torch.arange(
+            context_2d.size(0), dtype=torch.int32, device=context_2d.device
+        ).repeat_interleave(context_2d.size(1))
+        schedule = get_metadata(
             lengths, entries_per_block, deep_gemm.get_num_sms(), indices=request_ids
         )
         # Like the ordinary indexer, let the allocator/capture pool own storage.

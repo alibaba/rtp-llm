@@ -99,6 +99,20 @@ def _assert_paged_path(counted, fallback, block_size: int) -> None:
     fallback and DeepGEMM was not called at all.
     """
     expects_deepgemm = supports_paged_mqa_logits(torch.device("cuda"), block_size)
+    # These tests use 64 heads and 64-token pages, supported by the
+    # restored group-128 kernels on both Hopper and Blackwell.
+    if (
+        callable(
+            getattr(
+                _indexer_score_mod._deep_gemm,
+                "get_legacy_paged_mqa_logits_metadata",
+                None,
+            )
+        )
+        and torch.cuda.get_device_capability()[0] in (9, 10)
+        and block_size == 64
+    ):
+        assert expects_deepgemm, "restored legacy wheel fell back for a supported shape"
     expected_deepgemm = 1 if expects_deepgemm else 0
     expected_fallback = 0 if expects_deepgemm else 1
     assert counted.paged == expected_deepgemm, (
@@ -141,10 +155,6 @@ def _make_packed_cache_with_block_table(k_bf16: torch.Tensor, block_size: int):
 
 def test_decode_equiv():
     """B=1, S=1, T=256, H=64, D=128 — typical decode shape."""
-    # The wrapper picks DeepGEMM or the Triton fallback for this device/block;
-    # both must agree with the reference below, so the case runs either way
-    # (asserting the DeepGEMM entry point unconditionally would turn the ARM
-    # SM100 lane red, where the wheel rejects the group-128 legacy call).
     if not supports_paged_mqa_logits(torch.device("cuda"), 64):
         logging.info(
             "block_kv=64 not served by DeepGEMM here; exercising the Triton fallback"
@@ -210,10 +220,6 @@ def test_decode_equiv():
 def test_decode_partial_context():
     """Cache holds T_max=512 slots but only 100 are live (context_lens=100).
     DeepGEMM should mask past context_lens."""
-    # The wrapper picks DeepGEMM or the Triton fallback for this device/block;
-    # both must agree with the reference below, so the case runs either way
-    # (asserting the DeepGEMM entry point unconditionally would turn the ARM
-    # SM100 lane red, where the wheel rejects the group-128 legacy call).
     if not supports_paged_mqa_logits(torch.device("cuda"), 64):
         logging.info(
             "block_kv=64 not served by DeepGEMM here; exercising the Triton fallback"
@@ -276,10 +282,6 @@ def test_decode_partial_context():
 
 def test_decode_batched():
     """B=4 with varying context_lens."""
-    # The wrapper picks DeepGEMM or the Triton fallback for this device/block;
-    # both must agree with the reference below, so the case runs either way
-    # (asserting the DeepGEMM entry point unconditionally would turn the ARM
-    # SM100 lane red, where the wheel rejects the group-128 legacy call).
     if not supports_paged_mqa_logits(torch.device("cuda"), 64):
         logging.info(
             "block_kv=64 not served by DeepGEMM here; exercising the Triton fallback"
@@ -369,10 +371,6 @@ def test_decode_batched():
 
 def test_decode_batched_mtp_next_n_gt_1():
     """B=2, S=3: DeepGEMM rows must map to block_table[b] with row b*S+s."""
-    # The wrapper picks DeepGEMM or the Triton fallback for this device/block;
-    # both must agree with the reference below, so the case runs either way
-    # (asserting the DeepGEMM entry point unconditionally would turn the ARM
-    # SM100 lane red, where the wheel rejects the group-128 legacy call).
     if not supports_paged_mqa_logits(torch.device("cuda"), 64):
         logging.info(
             "block_kv=64 not served by DeepGEMM here; exercising the Triton fallback"

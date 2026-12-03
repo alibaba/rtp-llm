@@ -3,8 +3,8 @@
 Path coverage: every case executes on any CUDA device — the shared
 ``supports_mqa_logits`` predicate decides which kernel serves it: DeepGEMM
 ``fp8_mqa_logits`` when the installed wheel accepts the group-128 legacy call
-on this device, the Triton fallback otherwise (e.g. SM100 with DeepGEMM
->= 2.8.1). Each case pins the path with a call counter (DeepGEMM calls ==
+on this device, the Triton fallback otherwise (e.g. an MX-only wheel).
+Each case pins the path with a call counter (DeepGEMM calls ==
 number of wrapper invocations when the predicate is true; fallback calls ==
 the same when it is false), so the numeric assertions stay honest about which
 kernel produced the numbers.
@@ -107,6 +107,12 @@ def _assert_mqa_path(counted, fallback, expected_calls: int) -> None:
     on the Triton fallback instead.
     """
     expects_deepgemm = supports_mqa_logits(torch.device("cuda"))
+    if callable(
+        getattr(
+            _indexer_score_mod._deep_gemm, "get_legacy_paged_mqa_logits_metadata", None
+        )
+    ) and torch.cuda.get_device_capability()[0] in (9, 10):
+        assert expects_deepgemm, "restored legacy wheel fell back for a supported shape"
     expected_deepgemm = expected_calls if expects_deepgemm else 0
     expected_fallback = 0 if expects_deepgemm else expected_calls
     assert counted.mqa == expected_deepgemm, (
@@ -373,9 +379,7 @@ def test_prefill_chunked():
 
     ref = _bf16_reference(q_bf16, k_recon, weights, qpos_full, ratio)
     with _count_mqa_dispatch() as (counted, fallback):
-        cand_single = _fp8_path(
-            q_bf16, weights, pool_uint8, T_live, qpos_full, ratio
-        )
+        cand_single = _fp8_path(q_bf16, weights, pool_uint8, T_live, qpos_full, ratio)
 
         # Chunked: split S → [0, mid), [mid, S). Each chunk's own qpos / output.
         mid = S // 2

@@ -33,73 +33,26 @@ from rtp_llm.models_py.modules.dsv4.fp8._indexer_quant_triton import (
     INDEXER_ENTRY_BYTES,
     INDEXER_HEAD_DIM,
 )
+from rtp_llm.models_py.utils.legacy_mqa import (
+    legacy_paged_metadata_getter,
+    paged_legacy_scores,
+    supports_legacy_mqa,
+)
 
 try:
     import deep_gemm as _deep_gemm
-
-    # DeepGEMM 2.8 renamed the group-128 MQA logits entry points to the
-    # fp8_fp4_* family and switched q to a (tensor, sf|None) tuple.
-    _HAS_DEEP_GEMM = hasattr(_deep_gemm, "fp8_paged_mqa_logits") and hasattr(
-        _deep_gemm, "get_paged_mqa_logits_metadata"
-    )
-    _HAS_DEEP_GEMM_MQA = hasattr(_deep_gemm, "fp8_mqa_logits")
-    # DeepGEMM 2.8.1 tightens the SM100 logits contracts: paged MQA requires
-    # varlen indices and non-paged MQA requires per-element MX q scale
-    # factors, so the group-128 legacy calls (q without SF) are rejected on
-    # SM100 there and must fall back to the Triton kernel. 2.8.0 still
-    # accepts them, and the legacy entry points exist in both versions.
-    import re as _re
-
-    _match = _re.match(r"(\d+)\.(\d+)\.(\d+)", getattr(_deep_gemm, "__version__", ""))
-    _DEEP_GEMM_SM100_LEGACY_OK = bool(_match) and tuple(
-        int(x) for x in _match.groups()
-    ) < (2, 8, 1)
 except ImportError:
     _deep_gemm = None
-    _HAS_DEEP_GEMM = False
-    _HAS_DEEP_GEMM_MQA = False
-    _DEEP_GEMM_SM100_LEGACY_OK = False
-
-
-def _sm100_needs_triton_fallback(device) -> bool:
-    """Whether this wheel rejects the group-128 legacy logits calls on SM100."""
-    return (
-        torch.cuda.get_device_capability(device)[0] == 10
-        and not _DEEP_GEMM_SM100_LEGACY_OK
-    )
-
-
-def deepgemm_supports_block_kv(device, block_kv: int) -> bool:
-    """DeepGEMM's paged-MQA metadata contract per device generation.
-
-    ``get_paged_mqa_logits_metadata`` accepts ``block_kv == 64`` on SM90/SM100
-    and ``block_kv == 32`` on SM100 only (a pre-SM90 device such as L20/SM89
-    rejects either); sizes outside that list are unconstrained here.
-    """
-    major = torch.cuda.get_device_capability(device)[0]
-    if block_kv == 32:
-        return major == 10
-    if block_kv == 64:
-        return major in (9, 10)
-    return True
 
 
 def supports_paged_mqa_logits(device, block_kv: Optional[int] = None) -> bool:
-    """Whether :func:`fp8_paged_indexer_score` takes the DeepGEMM path.
-
-    Single source of truth shared by the production dispatch and the
-    capability gates in the tests: the DeepGEMM entry points must exist, the
-    wheel must accept the group-128 legacy call on this device, and (when
-    ``block_kv`` is given) the block size must satisfy the metadata contract.
-    """
-    if not _HAS_DEEP_GEMM or _sm100_needs_triton_fallback(device):
-        return False
-    return block_kv is None or deepgemm_supports_block_kv(device, block_kv)
+    return legacy_paged_metadata_getter(_deep_gemm, device, block_kv) is not None
 
 
-def supports_mqa_logits(device) -> bool:
-    """Whether :func:`fp8_mqa_indexer_score` takes the DeepGEMM path."""
-    return _HAS_DEEP_GEMM_MQA and not _sm100_needs_triton_fallback(device)
+def supports_mqa_logits(
+    device, num_heads: Optional[int] = None, max_seqlen_k: int = 0
+) -> bool:
+    return supports_legacy_mqa(_deep_gemm, device, num_heads, max_seqlen_k)
 
 
 def has_fp8_paged_mqa_logits() -> bool:
@@ -115,17 +68,6 @@ def has_fp8_paged_mqa_logits() -> bool:
 def has_fp8_mqa_logits() -> bool:
     """Kernel availability — not a device/path decision; see above."""
     return True
-
-
-_sched_cache: Optional[torch.Tensor] = None
-_num_sms_cache: int = 0
-
-
-def _get_num_sms(device: torch.device) -> int:
-    global _num_sms_cache
-    if _num_sms_cache == 0:
-        _num_sms_cache = torch.cuda.get_device_properties(device).multi_processor_count
-    return _num_sms_cache
 
 
 def fp8_paged_indexer_score(
@@ -162,7 +104,10 @@ def fp8_paged_indexer_score(
     num_blocks = total_slots // block_size
     kv_4d = kv_pool_uint8.view(num_blocks, block_size, 1, INDEXER_ENTRY_BYTES)
 
-    if not supports_paged_mqa_logits(q_fp8.device, block_size):
+    get_metadata = legacy_paged_metadata_getter(
+        _deep_gemm, q_fp8.device, block_size, q_fp8.size(-2)
+    )
+    if get_metadata is None:
         from rtp_llm.models_py.triton_kernels.legacy_fp8_indexer_score import (
             legacy_fp8_paged_mqa_logits,
         )
@@ -170,17 +115,14 @@ def fp8_paged_indexer_score(
         return legacy_fp8_paged_mqa_logits(
             q_fp8, kv_4d, w_fold, context_lens, block_table, max_ctx_len
         )
-    num_sms = _get_num_sms(q_fp8.device)
-    schedule = _deep_gemm.get_paged_mqa_logits_metadata(
-        context_lens, block_size, num_sms
-    )
-    return _deep_gemm.fp8_paged_mqa_logits(
-        q_fp8.contiguous(),
+    return paged_legacy_scores(
+        _deep_gemm,
+        get_metadata,
+        q_fp8,
         kv_4d,
-        w_fold.contiguous(),
+        w_fold,
         context_lens,
         block_table,
-        schedule,
         max_ctx_len,
     )
 
@@ -236,7 +178,7 @@ def fp8_mqa_indexer_score(
     assert cu_seqlen_ks.shape[0] == q_fp8.shape[0]
     assert cu_seqlen_ke.shape[0] == q_fp8.shape[0]
 
-    if not supports_mqa_logits(q_fp8.device):
+    if not supports_mqa_logits(q_fp8.device, q_fp8.size(-2), max_seqlen_k):
         from rtp_llm.models_py.triton_kernels.legacy_fp8_indexer_score import (
             legacy_fp8_mqa_logits,
         )
@@ -258,5 +200,5 @@ def fp8_mqa_indexer_score(
         cu_seqlen_ks.contiguous(),
         cu_seqlen_ke.contiguous(),
         clean_logits,
-        max_seqlen_k,
+        **({"max_seqlen_k": max_seqlen_k} if max_seqlen_k else {}),
     )

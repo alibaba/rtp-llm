@@ -40,7 +40,14 @@ def _callable_with_parameters(name):
 
 
 def _module_with_symbols(names):
-    return SimpleNamespace(**{name: _callable_with_parameters(name) for name in names})
+    module = SimpleNamespace(
+        **{name: _callable_with_parameters(name) for name in names}
+    )
+    if "get_num_sms" in names:
+        module.get_legacy_paged_mqa_logits_metadata = _callable_with_parameters(
+            "get_legacy_paged_mqa_logits_metadata"
+        )
+    return module
 
 
 def _supported_extension():
@@ -85,6 +92,65 @@ def _pro_args(**overrides):
 
 
 class MegaSupportTest(unittest.TestCase):
+
+    def test_csa_requires_a_split_256_schedule(self) -> None:
+        wheel = _module_with_symbols(_REQUIRED_DEEP_GEMM_SYMBOLS)
+        del wheel.get_legacy_paged_mqa_logits_metadata
+        wheel.__version__ = "2.8.1"
+        wheel.get_paged_mqa_logits_metadata = lambda *args: None
+        with patch.object(
+            torch.cuda, "get_device_capability", return_value=(10, 0)
+        ), patch.dict(
+            sys.modules,
+            {
+                "rtp_kernel": SimpleNamespace(dsv4_mega=_supported_extension()),
+                "deep_gemm": wheel,
+            },
+        ):
+            reason = mega_decode_unavailable_reason(
+                V4Args(ep_size=8), torch.device("cuda:0")
+            )
+            self.assertIn("split-256", reason or "")
+
+    def test_older_csa_schedule_requires_varlen_and_indexer_page_support(self) -> None:
+        for version, kernel_tokens, available in (
+            ("2.4.2", 256, False),  # The getter has no indices argument.
+            ("2.5.0", 256, True),
+            ("2.5.0", 512, False),  # 128 compressed entries per indexer page.
+            ("2.8.0", 512, True),
+        ):
+            wheel = _module_with_symbols(_REQUIRED_DEEP_GEMM_SYMBOLS)
+            del wheel.get_legacy_paged_mqa_logits_metadata
+            wheel.__version__ = version
+            if version == "2.4.2":
+                wheel.get_paged_mqa_logits_metadata = lambda lens, block, sms: None
+            else:
+                wheel.get_paged_mqa_logits_metadata = (
+                    lambda lens, block, sms, indices=None: None
+                )
+            with self.subTest(
+                version=version, kernel_tokens=kernel_tokens
+            ), patch.object(
+                torch.cuda, "get_device_capability", return_value=(10, 0)
+            ), patch.dict(
+                sys.modules,
+                {
+                    "rtp_kernel": SimpleNamespace(dsv4_mega=_supported_extension()),
+                    "deep_gemm": wheel,
+                },
+            ):
+                args = V4Args(
+                    n_layers=1,
+                    compress_ratios=[4],
+                    kernel_tokens_per_block=kernel_tokens,
+                )
+                reason = mega_decode_unavailable_reason(args, torch.device("cuda"))
+                self.assertEqual(reason is None, available, reason)
+                args.compress_ratios = [HCA_COMPRESS_RATIO]
+                self.assertIsNone(
+                    mega_decode_unavailable_reason(args, torch.device("cuda"))
+                )
+
     def test_non_blackwell_device_is_rejected_before_extension_import(self) -> None:
         with patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)):
             reason = mega_decode_unavailable_reason(

@@ -18,6 +18,7 @@ from torch import nn
 from rtp_llm.models_py.kernels.cuda.fast_topk import fast_topk_transform_ragged_fused
 from rtp_llm.models_py.modules import LayerNorm
 from rtp_llm.models_py.modules.factory import LinearFactory
+from rtp_llm.models_py.utils.legacy_mqa import legacy_paged_metadata_getter
 from rtp_llm.ops import AttentionConfigs, HWKernelConfig
 from rtp_llm.ops.compute_ops import KVCache, PyAttentionInputs
 from rtp_llm.utils.model_weight import W
@@ -638,9 +639,15 @@ def prepare_indexer_params(
         slot_mapping = block_numbers.long() * seq_size_per_block + block_offsets.long()
 
     seqlens_32 = seq_lens.to(torch.int32).to("cuda")
-    schedule_metadata = deep_gemm.get_paged_mqa_logits_metadata(
-        seqlens_32.view(-1, 1), blocksize, deep_gemm.get_num_sms()
-    )
+    schedule_metadata = None
+    if not is_prefill:
+        get_metadata = legacy_paged_metadata_getter(
+            deep_gemm, seqlens_32.device, blocksize
+        )
+        assert get_metadata is not None, "DeepGEMM legacy paged oracle unavailable"
+        schedule_metadata = get_metadata(
+            seqlens_32.view(-1, 1), blocksize, deep_gemm.get_num_sms()
+        )
 
     return SimpleNamespace(
         expanded_seq_lens=expanded_seq_lens,
