@@ -154,9 +154,7 @@ class Qwen4MoeLayer(GenericMoeLayer):
                 and torch.version.hip is None
                 and torch.cuda.get_device_capability(hidden_states.device) == (12, 0)
             ):
-                pair = project_fp8_pair(
-                    hidden_states, getattr(self, "gate", None), shared.up_proj
-                )
+                pair = project_fp8_pair(hidden_states, self.gate, shared.up_proj)
                 if pair is not None:
                     routed_args["router_logits"], gate_up = pair
             if not routed_args:

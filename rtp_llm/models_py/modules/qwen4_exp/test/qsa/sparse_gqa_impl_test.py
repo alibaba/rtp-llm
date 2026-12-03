@@ -406,6 +406,7 @@ class SparseGqaImplForwardTest(unittest.TestCase):
         runtime = SimpleNamespace(
             main_cache=cache,
             main_inputs=inputs,
+            prefill_receipt=None,
             validate_before_projection=lambda **kwargs: None,
         )
 
@@ -453,6 +454,7 @@ class SparseGqaImplForwardTest(unittest.TestCase):
         eager_runtime = SimpleNamespace(
             main_cache=cache,
             main_inputs=eager_inputs,
+            prefill_receipt=None,
             validate_before_projection=lambda **kwargs: None,
         )
         expected = forward(eager, eager_runtime)
@@ -672,6 +674,7 @@ class SparseGqaImplForwardTest(unittest.TestCase):
         runtime = SimpleNamespace(
             main_cache=SimpleNamespace(kv_cache_base=padded_rows),
             main_inputs=attn_inputs,
+            prefill_receipt=None,
             validate_before_projection=lambda **kwargs: events.append("side"),
         )
         hidden = torch.zeros(batch * query_len, 16, dtype=torch.bfloat16, device=_DEV)
@@ -695,6 +698,7 @@ class SparseGqaImplForwardTest(unittest.TestCase):
                 kv_cache_base=torch.zeros(1, dtype=torch.bfloat16, device=_DEV)
             ),
             main_inputs=impl.attn_inputs,
+            prefill_receipt=None,
             validate_before_projection=lambda **kwargs: events.append("side"),
         )
         hidden = torch.zeros(1, 16, dtype=torch.bfloat16, device=_DEV)

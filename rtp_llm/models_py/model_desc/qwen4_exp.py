@@ -453,7 +453,7 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                         fmha_impl, "forward_with_qk_norm_and_output_gate", None
                     )
                     if callable(norm_gate_forward):
-                        receipt = getattr(qsa_runtime, "prefill_receipt", None)
+                        receipt = qsa_runtime.prefill_receipt
                         receipt_args = (
                             {"prefill_receipt": receipt} if receipt is not None else {}
                         )
@@ -1474,7 +1474,9 @@ class Qwen4ExpModel(Qwen35Model):
                     attention_inputs,
                     metadata_cache=qsa_metadata_cache,
                     prefill_receipt=(
-                        prefill_receipts.get(i) if prefill_receipts else None
+                        prefill_receipts[i]
+                        if prefill_receipts is not None and i in prefill_receipts
+                        else None
                     ),
                 )
             layer_kwargs = dict(

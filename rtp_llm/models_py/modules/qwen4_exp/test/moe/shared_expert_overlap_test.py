@@ -33,6 +33,7 @@ def make_layer():
     shared.down_proj = linear(2560, 640)
     shared.act_fn = FusedSiluAndMul()
     shared.parallelism_config = SimpleNamespace(get_ffn_tp_size=lambda: 1)
+    layer.gate = torch.nn.Identity()
     layer.shared_expert = shared
     layer.shared_expert_gate = linear(1, 2560)
     layer.sigmoid_gate_scale_add = SigmoidGateScaleAdd()

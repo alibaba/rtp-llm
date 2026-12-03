@@ -111,7 +111,7 @@ class Qwen4ExpPLECacheTest(PLERuntimeFixture, TestCase):
                 and result.is_cuda
             ):
                 self.assertTrue(tensor.is_pinned())
-                self.assertTrue(kwargs.get("non_blocking"))
+                self.assertTrue(kwargs["non_blocking"])
                 uploads.append(tensor.tolist())
             return result
 

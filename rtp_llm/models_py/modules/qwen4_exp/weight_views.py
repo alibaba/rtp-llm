@@ -72,7 +72,7 @@ class Qwen4LinearFactory:
     create_merged_linear = LinearFactory.create_merged_linear
 
     def __init__(self, parallelism_config):
-        self.role = getattr(parallelism_config, "role_type", "PDFUSION")
+        self.role = parallelism_config.role_type
 
     def create_linear_from_weights(
         self,

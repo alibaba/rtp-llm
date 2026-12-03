@@ -101,7 +101,7 @@ class Qwen4ExpQSAConstructionTest(TestCase):
         ):
             attention = qwen4_exp.Qwen4ExpAttention(
                 SimpleNamespace(),
-                SimpleNamespace(),
+                ParallelismConfig(),
                 weights,
                 _EPS,
                 self._config(),
@@ -161,7 +161,7 @@ class Qwen4ExpQSAConstructionTest(TestCase):
         ):
             attention = qwen4_exp.Qwen4ExpAttention(
                 SimpleNamespace(),
-                SimpleNamespace(),
+                ParallelismConfig(),
                 self._weights(),
                 _EPS,
                 self._config(is_mtp=is_mtp),

@@ -357,7 +357,7 @@ def validate_qsa_before_side_write(
         graph_capture=graph_capture,
         checks=checks,
         token_count=int(hidden_states.shape[0]),
-        prefill_receipt=getattr(qsa_runtime, "prefill_receipt", None),
+        prefill_receipt=qsa_runtime.prefill_receipt,
     )
     if not graph_capture and not is_incremental_prefill:
         from rtp_llm.models_py.model_desc.qwen4_exp_runtime.prefill_preflight import (

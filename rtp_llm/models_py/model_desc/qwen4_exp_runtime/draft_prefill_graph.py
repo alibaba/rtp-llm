@@ -155,20 +155,22 @@ class _ReplayWorkspace:
 
     def host_table(self, tag, table, batch):
         layout = (table.data_ptr(), table.shape, table.stride(), batch)
-        binding = self.host_tables.get(tag)
-        if binding is None or binding[0] is not table or binding[1] != layout:
-            if (
-                table.device.type != "cpu"
-                or table.dtype != torch.int32
-                or table.ndim != 2
-                or table.shape[0] != batch
-            ):
-                raise RuntimeError(
-                    "QSA draft graph replay requires host int32 block tables"
-                )
-            binding = (table, layout, table.numpy())
-            self.host_tables[tag] = binding
-        return binding[2]
+        if tag in self.host_tables:
+            owner, previous_layout, view = self.host_tables[tag]
+            if owner is table and previous_layout == layout:
+                return view
+        if (
+            table.device.type != "cpu"
+            or table.dtype != torch.int32
+            or table.ndim != 2
+            or table.shape[0] != batch
+        ):
+            raise RuntimeError(
+                "QSA draft graph replay requires host int32 block tables"
+            )
+        view = table.numpy()
+        self.host_tables[tag] = (table, layout, view)
+        return view
 
     def prepare_positions(
         self,

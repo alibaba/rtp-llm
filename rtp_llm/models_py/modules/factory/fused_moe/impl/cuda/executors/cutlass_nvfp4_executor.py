@@ -124,8 +124,9 @@ class CutlassNvfp4Executor(FusedMoeExpertExecutor):
             and not torch.cuda.is_current_stream_capturing()
         ):
             workspace = (
-                extra_expert_args.get("prefill_workspace")
-                if extra_expert_args
+                extra_expert_args["prefill_workspace"]
+                if extra_expert_args is not None
+                and "prefill_workspace" in extra_expert_args
                 else None
             )
             if workspace is not None and not workspace.matches(expert_x.device, rows):

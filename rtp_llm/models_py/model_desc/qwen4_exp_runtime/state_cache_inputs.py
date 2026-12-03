@@ -74,7 +74,7 @@ def prepare_state_cache_inputs(groups, kv_cache, *, workspace=None) -> Any:
     for tag, inputs in groups.items():
         if tag not in _STATE_TAGS or not inputs.is_cuda_graph:
             continue
-        binding = None if workspace is None else workspace.get(tag)
+        binding = workspace[tag] if workspace is not None and tag in workspace else None
         if binding is not None and binding[2] is kv_cache:
             factor = binding[0][-1]
         else:

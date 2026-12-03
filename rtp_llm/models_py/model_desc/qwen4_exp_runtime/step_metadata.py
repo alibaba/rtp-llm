@@ -160,8 +160,7 @@ def check_prefill_metadata_once(context, checks, key, tensors, add_checks):
         add_checks()
         return
     cache = context.metadata_cache
-    previous = cache.get(key)
-    if previous is not None and previous[0].verified:
+    if key in cache and cache[key][0].verified:
         return
     add_checks()
     cache[key] = (checks, tensors)

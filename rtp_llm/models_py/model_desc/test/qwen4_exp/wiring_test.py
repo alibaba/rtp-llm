@@ -179,7 +179,7 @@ class Qwen4ExpDecoderLayerTest(TestCase):
             ):
                 layer(hyper_states, None, attn_meta=meta)
             self.assertIs(attn.call_args.kwargs["attn_meta"].prefill_workspace, active)
-            extra = experts.call_args.kwargs.get("extra_expert_args")
+            extra = experts.call_args.kwargs["extra_expert_args"]
             if active is None:
                 self.assertIsNone(extra)
             else:
