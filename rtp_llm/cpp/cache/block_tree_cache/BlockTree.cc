@@ -204,7 +204,7 @@ bool BlockTree::insertPrefillCheckpoint(std::shared_ptr<PrefillDeviceCheckpoint>
         prefill_checkpoints_.push_back(node);
     }
     node->checkpoint_read_error = {};
-    node->prefill_checkpoint = std::move(checkpoint);
+    node->prefill_checkpoint    = std::move(checkpoint);
     return true;
 }
 
@@ -294,10 +294,12 @@ PrefixMatchProbe BlockTree::probePrefix(const CacheKeysType&    canonical_keys,
         if (source_identity) {
             for (auto child = parent->children.begin(); child != parent->children.end(); ++child) {
                 const auto& tokens = child->second->token_ids;
-                if (child == keyed || tokens.size() != canonical_stride) {
+                const bool  short_checkpoint =
+                    child->second->prefill_checkpoint && !tokens.empty() && tokens.size() < canonical_stride;
+                if (!short_checkpoint && (child == keyed || tokens.size() != canonical_stride)) {
                     continue;
                 }
-                const size_t count = std::min(remaining, canonical_stride);
+                const size_t count = std::min(remaining, tokens.size());
                 const size_t equal =
                     std::mismatch(tokens.begin(), tokens.begin() + count, request).first - tokens.begin();
                 if (equal == canonical_stride || (equal == 0 && begin == 0)
@@ -379,8 +381,8 @@ BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&            
         result.path.reserve(cache_keys.size());
     }
 
-    TreeNode* current                = root_.get();
-    size_t    inserted_prefix_length = 0;
+    TreeNode*                               current                = root_.get();
+    size_t                                  inserted_prefix_length = 0;
     std::vector<std::array<BlockIdList, 2>> replaced_blocks;
     block_tree_cache_detail::ScopeRollback  settle_references([&]() {
         std::map<std::pair<size_t, Tier>, MultiNodeResource> revoked_sources;
@@ -416,7 +418,7 @@ BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&            
             result.hard_stop = true;
             break;
         }
-        auto         it  = current->children.find(key);
+        auto it = current->children.find(key);
         if (it != current->children.end()) {
             TreeNode* child = it->second;
             if (child->prefill_checkpoint) {

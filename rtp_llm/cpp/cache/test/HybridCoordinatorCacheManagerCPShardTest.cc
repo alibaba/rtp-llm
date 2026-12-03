@@ -24,11 +24,15 @@ namespace {
 
 class CPRecordingBackend: public StorageBackend {
 public:
-    ~CPRecordingBackend() override { shutdown(); }
+    ~CPRecordingBackend() override {
+        shutdown();
+    }
     std::vector<StorageRequest> writes;
 
 protected:
-    bool initImpl() override { return true; }
+    bool initImpl() override {
+        return true;
+    }
     StorageMatchResult matchImpl(const StorageRequest& request) override {
         return {request.local_matched_blocks_num, nullptr};
     }
@@ -43,11 +47,11 @@ private:
 };
 
 // Two-group hybrid: group_id=0 linear (won't be exercised here), group_id=1 full (the CP-shard target).
-CacheConfig makeCPHybridConfig() {
+CacheConfig makeCPHybridConfig(int page_tokens = 4) {
     CacheConfig config;
-    config.dtype              = rtp_llm::DataType::TYPE_FP16;
-    config.layer_num          = 4;
-    config.seq_size_per_block = 4;
+    config.dtype                   = rtp_llm::DataType::TYPE_FP16;
+    config.layer_num               = 4;
+    config.seq_size_per_block      = page_tokens;
     config.reuse_cache_tail_blocks = 2;
 
     auto linear_spec = makeResolvedLinearSpec(config.dtype,
@@ -199,7 +203,7 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, SingleRankPreservesTokenBounds)
     MallocInfo info{batch_res, tokens};
     info.enable_cache_lookup = false;
     info.reuse_cache         = false;
-    auto result = allocator->malloc(info);
+    auto result              = allocator->malloc(info);
     ASSERT_TRUE(result.success);
     EXPECT_EQ(batch_res->blocksNum(0, "full"), 4);
     EXPECT_EQ(result.device_input_length, 16);
@@ -435,38 +439,116 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, ProbeUsesCanonicalStrideAndPres
     allocator->free({resource, source});
 }
 
+class ShortCheckpointProbeTest: public HybridCoordinatorCacheManagerCPShardTest {
+protected:
+    static constexpr int kPage = 256, kParent = 1024, kEnd = 1300, kFork = 1150;
+
+    void SetUp() override {
+        HybridCoordinatorCacheManagerCPShardTest::SetUp();
+        allocator = makeCpAllocator(config, 0, 2);
+        ASSERT_TRUE(allocator->init());
+        const auto projection = allocator->cacheProjection();
+        ASSERT_EQ(projection.canonicalTokenStride(), 512u);
+
+        auto source = makeTokens(1, kEnd, kPage);
+        auto keys   = makeBatchRes(1, config, {});
+        initCacheKeys(keys, source, kPage, config.cache_key_hash_seed);
+        const auto original        = source->completeTokenIdsVec(0);
+        auto       checkpoint      = std::make_shared<PrefillDeviceCheckpoint>();
+        checkpoint->canonical_path = projection.prefixKeys(keys->cacheKeys(), kParent);
+        ASSERT_EQ(checkpoint->canonical_path.size(), 2u);
+        ASSERT_TRUE(seedCompleteBlockTreePath(allocator, checkpoint->canonical_path).success);
+        checkpoint->endpoint = kEnd;
+        checkpoint->key =
+            cacheKeyAtEndpoint(*source, original, keys->cacheKeys(), kEnd, kPage, config.cache_key_hash_seed);
+        checkpoint->edge_tokens.assign(original.begin() + kParent, original.end());
+        for (const auto& group : allocator->cacheGroups()) {
+            const auto pool  = group->blockPool();
+            const auto block = pool->malloc();
+            ASSERT_TRUE(block.has_value());
+            checkpoint->pages.emplace_back(group->tag(), *block, pool);
+        }
+        const auto& cache = allocator->blockTreeCacheOwner();
+        ASSERT_TRUE(cache->publishPrefillCheckpoint(checkpoint, config.groupTags()));
+        leaf = cache->tree()->currentPrefillCheckpoint(*checkpoint);
+        ASSERT_NE(leaf, nullptr);
+    }
+
+    PrefixMatchProbe probe(int length, bool diverge) const {
+        auto request = makeTokens(1, length, kPage);
+        if (diverge)
+            ++request->data(0)[kFork];
+        auto keys = makeBatchRes(1, config, {});
+        initCacheKeys(keys, request, kPage, config.cache_key_hash_seed);
+        return allocator->probePrefix(*request, keys->cacheKeys());
+    }
+
+    CacheConfig                                            config = makeCPHybridConfig(kPage);
+    std::shared_ptr<TestHybridTypeCoordinatorCacheManager> allocator;
+    TreeNode*                                              leaf = nullptr;
+};
+
+TEST_F(ShortCheckpointProbeTest, FindsForkInsideShortEdge) {
+    const auto result = probe(1600, true);
+    EXPECT_EQ(result.farthest_fork, kFork);
+    EXPECT_EQ(result.matched_tokens, kFork);
+    EXPECT_EQ(result.matched_keys, 2u);
+}
+
+TEST_F(ShortCheckpointProbeTest, RejectsChangedSourceTokenBeyondForkAndRequest) {
+    ASSERT_EQ(probe(1200, true).farthest_fork, kFork);
+    {
+        const std::lock_guard<std::mutex> lock(allocator->blockTreeCacheOwner()->mutex_);
+        ++leaf->token_ids.at(1290 - kParent);  // Keep the original K1300.
+    }
+    const auto result = probe(1200, true);
+    EXPECT_FALSE(result.farthest_fork);
+    EXPECT_EQ(result.matched_tokens, kParent);
+    EXPECT_EQ(result.matched_keys, 2u);
+}
+
+TEST_F(ShortCheckpointProbeTest, MatchingOverlapDoesNotForkAtEitherEnd) {
+    for (const int length : {1600, 1200}) {
+        SCOPED_TRACE(length);
+        const auto result = probe(length, false);
+        EXPECT_FALSE(result.farthest_fork);
+        EXPECT_EQ(result.matched_tokens, std::min(length, kEnd));
+        EXPECT_EQ(result.matched_keys, 2u);
+    }
+}
+
 TEST_F(HybridCoordinatorCacheManagerCPShardTest, RemoteReuseCountsFilterCanonicalKeysForEachBatch) {
-    const auto config = makeCPHybridConfig();
+    const auto config    = makeCPHybridConfig();
     auto       allocator = makeCpAllocator(config, 0, 2, AllocationType::DEVICE, RoleType::PREFILL);
     allocator->setSkipRemoteReusedWrite(true);
-    auto backend = std::make_shared<CPRecordingBackend>();
+    auto          backend = std::make_shared<CPRecordingBackend>();
     KVCacheConfig kv_config;
     kv_config.enable_remote_cache = true;
     allocator->setBlockTreeCacheConfigForTest(kv_config);
     allocator->setStorageBackendForTest(backend);
     ASSERT_TRUE(allocator->init());
-    auto resource = makeBatchRes(3, config, {100, 101, 102, 103, 104, 105});
-    const auto& pools = allocator->groupBlockPools();
+    auto        resource = makeBatchRes(3, config, {100, 101, 102, 103, 104, 105});
+    const auto& pools    = allocator->groupBlockPools();
     for (int batch = 0; batch < 3; ++batch) {
         const auto linear = pools[0]->malloc(3).value();
-        const auto full = pools[1]->malloc(3).value();
+        const auto full   = pools[1]->malloc(3).value();
         pools[0]->incRef(linear);
         pools[1]->incRef(full);
-        resource->setBatchBlocks(batch, "linear", {NULL_BLOCK_IDX, linear[0], NULL_BLOCK_IDX, linear[1],
-                                                  NULL_BLOCK_IDX, linear[2]});
+        resource->setBatchBlocks(
+            batch, "linear", {NULL_BLOCK_IDX, linear[0], NULL_BLOCK_IDX, linear[1], NULL_BLOCK_IDX, linear[2]});
         resource->setBatchBlocks(batch, "full", full);
     }
     resource->cacheResource(0).setDeviceReuseBlockNum(1);
     resource->cacheResource(0).setStorageBackendReuseBlockNum(1);
     resource->cacheResource(2).setDeviceReuseBlockNum(2);
     resource->cacheResource(2).setStorageBackendReuseBlockNum(5);  // End extends past publish_prefix.
-    auto tokens = makeTokens(3, 24, 4);
+    auto   tokens   = makeTokens(3, 24, 4);
     size_t resident = 0;
     allocator->insertIntoCache(InsertInfo{resource, tokens, false}, resident);
     backend->shutdown();
     ASSERT_EQ(backend->writes.size(), 3u);
     const std::vector<std::vector<size_t>> kept{{0, 2}, {0, 1, 2}, {0, 1}};
-    const CacheKeysType canonical{101, 103, 105};
+    const CacheKeysType                    canonical{101, 103, 105};
     for (int batch = 0; batch < 3; ++batch) {
         const auto write = std::find_if(backend->writes.begin(), backend->writes.end(), [&](const auto& current) {
             return std::any_of(current.handles.front().begin(), current.handles.front().end(), [&](const auto& handle) {
