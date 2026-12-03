@@ -301,11 +301,28 @@ std::string ModelSpecificConfig::to_string() const {
 }
 
 // SpeculativeExecutionConfig
+int64_t SpeculativeExecutionConfig::verifyDraftWidth() const {
+    if (sp_dspark_ngram_mode == "off") {
+        RTP_LLM_CHECK_WITH_INFO(sp_dspark_verify_max_draft_tokens == 0
+                                    || sp_dspark_verify_max_draft_tokens == gen_num_per_cycle,
+                                "with ngram off the verify width must match the neural width");
+        return gen_num_per_cycle;
+    }
+    const int64_t width = sp_dspark_verify_max_draft_tokens == 0 ? 8 : sp_dspark_verify_max_draft_tokens;
+    RTP_LLM_CHECK_WITH_INFO(type == SP_TYPE_DSPARK && sp_dspark_ngram_mode == "tail_extend" && gen_num_per_cycle == 5
+                                && (width == 7 || width == 8) && sp_dspark_confidence_mode == "bounded"
+                                && sp_dspark_verify_mode == "packed" && sp_dspark_verify_budget_mode == "fixed"
+                                && sp_dspark_verify_budget >= 0 && sp_dspark_verify_budget <= gen_num_per_cycle,
+                            "DSpARK tail extension requires five neural drafts, width 7 or 8, bounded packed "
+                            "verification and a fixed budget in [0, 5]");
+    return width;
+}
+
 size_t SpeculativeExecutionConfig::speculativeReserveStep() const {
     if (type == SP_TYPE_NONE) {
         return 0;
     }
-    const int64_t gamma = gen_num_per_cycle;
+    const int64_t gamma = verifyDraftWidth();
     const int64_t limit = std::numeric_limits<int>::max();
     RTP_LLM_CHECK_WITH_INFO(gamma >= 0, "speculative gen_num_per_cycle must be non-negative: %ld", gamma);
     if (type == SP_TYPE_DSPARK) {

@@ -36,6 +36,8 @@ def _draws(probabilities):
 class _Model:
     """Tiny conditional p/q tables; confidence depends on the previous token."""
 
+    guaranteed_steps = GAMMA
+
     def __init__(self, kind):
         self.kind = kind
 
@@ -61,16 +63,39 @@ class _Model:
         # Includes exact ties at 1; a successor can equal its predecessor.
         return ((F(1), F(1, 4)), (F(1, 2), F(1)))[request][previous]
 
+    def candidate(self, request, committed, prefix):
+        if len(prefix) == GAMMA:
+            return None
+        history = committed + prefix
+        return self.confidence(request, history), self.draft(request, history)
 
-def _draft_paths(model, request, history, width=GAMMA):
-    if not width:
-        return [((), F(1))]
+
+class _TailModel(_Model):
+    """One neural draw, then a deterministic continuation on a lookup hit."""
+
+    guaranteed_steps = 1
+
+    def candidate(self, request, committed, prefix):
+        if not prefix:
+            return (F(1), F(1, 2))[request], self.draft(request, committed)
+        if len(prefix) == 1 and prefix[0] == 0:
+            # This edge is revealed only after the neural token. For request 0
+            # its score ties request 1's root; a miss omits the edge entirely.
+            copied = 1 - committed[-1] if committed else 1 - request
+            return F(1, 2), _binary(F(copied))
+        return None
+
+
+def _draft_paths(model, request, history, prefix=()):
+    candidate = model.candidate(request, history, prefix)
+    if candidate is None:
+        return [(prefix, F(1))]
     paths = []
-    for token, mass in _draws(model.draft(request, history)):
-        for suffix, suffix_mass in _draft_paths(
-            model, request, history + (token,), width - 1
+    for token, mass in _draws(candidate[1]):
+        for path, suffix_mass in _draft_paths(
+            model, request, history, prefix + (token,)
         ):
-            paths.append(((token,) + suffix, mass * suffix_mass))
+            paths.append((path, mass * suffix_mass))
     return paths
 
 
@@ -82,9 +107,11 @@ def _offline_lengths(model, histories, proposals, budget, mutation=None):
         budget = int(proposals[active[0]][0] == 1)
     for request in active:
         score = F(1)
-        for position in range(GAMMA):
+        for position in range(len(proposals[request])):
             history = histories[request] + proposals[request][:position]
-            confidence = model.confidence(request, history)
+            confidence, _ = model.candidate(
+                request, histories[request], proposals[request][:position]
+            )
             if mutation == "current_token":
                 confidence = F(1) if proposals[request][position] else F(1, 4)
             elif mutation == "bad_tie":
@@ -99,7 +126,7 @@ def _offline_lengths(model, histories, proposals, budget, mutation=None):
             else:
                 key = (-score, request, position)
             candidates.append((key, request, position))
-    selected = sorted(candidates)[: min(budget, len(candidates))]
+    selected = sorted(candidates)[: min(budget, model.guaranteed_steps * len(active))]
     lengths = tuple(
         sum(row == request for _, row, _ in selected) for request in REQUESTS
     )
@@ -134,14 +161,13 @@ def _frontier_schedules(model, histories, budget):
         available = []
         for request in active:
             position = len(prefixes[request])
-            if position < GAMMA:
-                confidence = model.confidence(
-                    request, histories[request] + prefixes[request]
-                )
+            candidate = model.candidate(request, histories[request], prefixes[request])
+            if candidate is not None:
+                confidence, _ = candidate
                 score = products[request] * confidence
                 available.append((-score, request, position))
         negative_score, request, _ = min(available)
-        conditional = model.draft(request, histories[request] + prefixes[request])
+        _, conditional = model.candidate(request, histories[request], prefixes[request])
         for token, token_mass in _draws(conditional):
             next_prefixes = list(prefixes)
             next_prefixes[request] += (token,)
@@ -154,7 +180,9 @@ def _frontier_schedules(model, histories, budget):
                 mass * token_mass,
             )
 
-    yield from visit(EMPTY, (F(1), F(1)), min(budget, GAMMA * len(active)), F(1))
+    yield from visit(
+        EMPTY, (F(1), F(1)), min(budget, model.guaranteed_steps * len(active)), F(1)
+    )
 
 
 def _selected_prefix_law(schedules):
@@ -183,7 +211,7 @@ def _verify(model, request, history, proposals, length, wrong_bonus=False):
                 result[output + (token,)] += mass * token_mass
             return
         p = model.target(request, history + output)
-        q = model.draft(request, history + output)
+        _, q = model.candidate(request, history, output)
         token = proposals[position]
         acceptance = min(F(1), p[token] / q[token])
         if acceptance:
@@ -268,6 +296,33 @@ def _total_variation(left, right):
 
 
 class DSparkBoundedDistributionTest(unittest.TestCase):
+
+    def test_ngram_tail_matches_online_frontier_and_two_round_joint_target_law(self):
+        model = _TailModel("different")
+        hit, miss = ((0, 1), (1,)), ((1,), (1,))
+        # One neural draw changes whether the other request gets any draft.
+        # At K=1, the same draw must never change its own eligibility.
+        self.assertEqual(_offline_lengths(model, EMPTY, hit, 2), (2, 0))
+        self.assertEqual(_offline_lengths(model, EMPTY, miss, 2), (1, 1))
+        self.assertEqual(_offline_lengths(model, EMPTY, hit, 1), (1, 0))
+        self.assertEqual(_offline_lengths(model, EMPTY, miss, 1), (1, 0))
+        for budget in (0, 1, 2):
+            for history in (EMPTY, ((0,), (1,)), ((1, 0), (0,))):
+                offline = _selected_prefix_law(
+                    _offline_schedules(model, history, budget)
+                )
+                online = _selected_prefix_law(
+                    _frontier_schedules(model, history, budget)
+                )
+                self.assertEqual(offline, online)
+            for scheduler in ("offline", "frontier"):
+                self.assertEqual(
+                    _output_law(model, budget, scheduler), _target_only_law(model)
+                )
+
+        wrong = _output_law(model, 1, mutation="current_token")
+        self.assertEqual(_total_variation(wrong, _target_only_law(model)), F(4, 45))
+
     def test_offline_selected_prefix_law_matches_independent_frontier(self):
         for kind in ("different", "equal", "fair", "draft_point", "disjoint_points"):
             model = _Model(kind)

@@ -424,11 +424,10 @@ CacheConfig CacheConfigCreator::createConfig(const ModelConfig&                 
                                              bool                                             is_eagle) {
     RTP_LLM_CHECK_WITH_INFO(draft_model_config == nullptr || sp_config.has_value(),
                             "draft cache configuration requires speculative execution configuration");
-    RTP_LLM_CHECK_WITH_INFO(
-        draft_model_config == nullptr
-            || (sp_config->gen_num_per_cycle >= 0 && sp_config->gen_num_per_cycle <= std::numeric_limits<int>::max()),
-        "draft proposal token count must fit a non-negative int");
-    const int gen_num_per_cycle = draft_model_config != nullptr ? sp_config->gen_num_per_cycle : 0;
+    const auto verify_width = draft_model_config ? sp_config->verifyDraftWidth() : 0;
+    RTP_LLM_CHECK_WITH_INFO(verify_width >= 0 && verify_width <= std::numeric_limits<int>::max(),
+                            "draft verification width must fit a non-negative int");
+    const int gen_num_per_cycle = static_cast<int>(verify_width);
     auto      config = createBasicConfig(model_config, parallelism_config, kv_cache_config, gen_num_per_cycle);
     if (draft_model_config != nullptr) {
         auto draft = createBasicConfig(*draft_model_config, parallelism_config, kv_cache_config, gen_num_per_cycle);

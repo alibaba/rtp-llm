@@ -48,6 +48,42 @@ class DSparkRuntimeConfigTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "between 0 and gamma"):
                 ModelFactory._setup_dspark_configs(sp, target, draft)
 
+    def test_ngram_tail_requires_fixed_packed_v41_and_five_neural_heads(self):
+        sp, target, draft = self._configs(5)
+        target.is_deepseek_v41 = draft.is_deepseek_v41 = True
+        sp.sp_dspark_confidence_mode = "bounded"
+        sp.sp_dspark_verify_mode = "packed"
+        sp.sp_dspark_verify_budget_mode = "fixed"
+        sp.sp_dspark_verify_budget = 3.4
+        sp.sp_dspark_ngram_mode = "tail_extend"
+        for config in (target, draft):
+            config.attn_config = SimpleNamespace(sliding_window=128)
+        target.cache_min_replay_tokens = 134
+        draft.cache_min_replay_tokens = 1
+        for width in (0, 7, 8):
+            sp.sp_dspark_verify_max_draft_tokens = width
+            ModelFactory._setup_dspark_configs(sp, target, draft)
+            self.assertEqual(sp.gen_num_per_cycle, 5)
+            self.assertEqual(target.cache_min_replay_tokens, 129 + (width or 8))
+            self.assertEqual(draft.cache_min_replay_tokens, 1)
+        draft.cache_min_replay_tokens = 134
+        ModelFactory._setup_dspark_configs(sp, target, draft)
+        self.assertEqual(draft.cache_min_replay_tokens, 137)
+
+        for key, invalid, error in (
+            ("sp_dspark_verify_max_draft_tokens", 6, "tail extension requires"),
+            ("sp_dspark_verify_budget_mode", "adaptive", "tail extension requires"),
+            ("sp_dspark_verify_mode", "dense", "tail extension requires"),
+            ("sp_dspark_ngram_mode", "unknown", "tail extension requires"),
+            ("sp_dspark_confidence_mode", "observe", "tail extension requires"),
+            ("sp_dspark_verify_budget", 5.1, "between 0 and gamma"),
+            ("gen_num_per_cycle", 4, "tail extension requires"),
+        ):
+            with self.subTest(setting=key, value=invalid):
+                invalid_config = SimpleNamespace(**(vars(sp) | {key: invalid}))
+                with self.assertRaisesRegex(ValueError, error):
+                    ModelFactory._setup_dspark_configs(invalid_config, target, draft)
+
     def test_confidence_config_pickle_roundtrip(self):
         import pickle
 
@@ -170,6 +206,8 @@ class DSparkRuntimeConfigTest(unittest.TestCase):
             gen_num_per_cycle=gamma,
             sp_dspark_mask_token_id=-1,
             sp_dspark_sample_from_anchor=False,
+            sp_dspark_ngram_mode="off",
+            sp_dspark_verify_max_draft_tokens=0,
         )
         target_config = SimpleNamespace(
             num_layers=43,

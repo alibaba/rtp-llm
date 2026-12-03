@@ -92,6 +92,18 @@ public:
         return state_->timed_out.load();
     }
 
+    // Inspect worker-owned host state only while the watchdog still prevents the real worker from updating it.
+    bool checkAndRelease(const std::function<void()>& inspect) {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->timed_out || state_->released) {
+            return false;
+        }
+        inspect();
+        state_->released = true;
+        state_->cv.notify_all();
+        return true;
+    }
+
 private:
     struct State {
         std::mutex              mutex;
@@ -259,6 +271,7 @@ struct MtpExecutorTestConfig {
     SpeculativeType sp_type              = SP_TYPE_MTP;
     int64_t         dspark_mask_token_id = -1;
     RoleType        role_type            = RoleType::PDFUSION;
+    int64_t               dspark_ngram_width   = 0;
     std::optional<double> packed_dspark_budget;
     std::vector<int64_t>  dspark_draft_rows_by_batch;
 };
@@ -455,6 +468,10 @@ public:
         checkTensorField("lm_output_indexes", inputs.lm_output_indexes, expected_inputs.lm_output_indexes);
         checkTensorField("last_hidden_states", inputs.last_hidden_states, expected_inputs.last_hidden_states);
         checkTensorField("combo_position_ids", inputs.combo_position_ids, expected_inputs.combo_position_ids);
+        if (expected_inputs.kv_cache_block_id.defined()) {
+            checkTensorField("physical pages", inputs.kv_cache_block_id, expected_inputs.kv_cache_block_id);
+            checkTensorField("kernel pages", inputs.kv_cache_kernel_block_id, expected_inputs.kv_cache_kernel_block_id);
+        }
         EXPECT_EQ(inputs.skip_lm_head, expected_inputs.skip_lm_head);
         EXPECT_EQ(inputs.capture_hidden_states, expected_inputs.capture_hidden_states);
     }
@@ -793,6 +810,7 @@ public:
     void              runDSparkSpecLogitsScenario(std::optional<int64_t> bounded_budget);
     void              runMainThreadWaitScenario(int gamma, bool with_processor, bool bookkeeping_already_done = false);
     void              runDSparkPackedCommitScenario(bool adaptive);
+    void              runDSparkNgramTwoReorderedRounds(bool gate_bookkeeping);
     void              runPackedDSparkDecodeCases(const std::vector<std::pair<bool, double>>& cases);
     GenerateStreamPtr createContextStream(const ModelConfig&     model_config,
                                           const RuntimeConfig&   runtime_config,
@@ -877,6 +895,10 @@ public:
         sp_config.type                                     = test_config.sp_type;
         sp_config.gen_num_per_cycle                        = test_config.gen_num_per_cycle;
         sp_config.sp_dspark_mask_token_id                  = test_config.dspark_mask_token_id;
+        if (test_config.dspark_ngram_width) {
+            sp_config.sp_dspark_ngram_mode              = "tail_extend";
+            sp_config.sp_dspark_verify_max_draft_tokens = test_config.dspark_ngram_width;
+        }
         if (test_config.packed_dspark_budget) {
             model_config.model_type                 = "deepseek_v41";
             sp_config.model_type                    = "deepseek_v41_dspark";
@@ -897,6 +919,11 @@ public:
 
         EngineInitParams params        = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
         params.sp_config               = sp_config;
+        if (test_config.dspark_ngram_width) {
+            // MockEngine supplies a 20-token context. The ngram fixture emits two full W+1 packets.
+            model_config.max_seq_len         = test_config.max_seq_len;
+            params.model_config_.max_seq_len = test_config.max_seq_len;
+        }
         params.pd_sep_config.role_type = test_config.role_type;
         params.parallelism_config.role_type = test_config.role_type;
         if (!test_config.dspark_draft_rows_by_batch.empty()) {
@@ -931,8 +958,12 @@ public:
         configure_cache_model(score_cache_model_config);
         configure_cache_model(propose_cache_model_config);
 
-        auto cache_sp_config              = sp_config;
-        cache_sp_config.gen_num_per_cycle = 1;
+        auto cache_sp_config = sp_config;
+        // The fixture owns one draft cache module. DSpARK always uses one module, independently
+        // of its neural width, and its cache reservation must see the real N/W configuration.
+        if (cache_sp_config.type != SP_TYPE_DSPARK) {
+            cache_sp_config.gen_num_per_cycle = 1;
+        }
         auto           cache_config       = CacheConfigCreator::createConfig(score_cache_model_config,
                                                              params.parallelism_config,
                                                              test_kv_cache_config,
@@ -3265,6 +3296,401 @@ void MtpExecutorTest::runDSparkPackedCommitScenario(bool adaptive) {
     EXPECT_EQ(streams.front()->getCompleteTokenIds()->completeTokenIdsVec(0), (std::vector<int>{0, 1, 2, 1, 1, 3, 3}));
     EXPECT_EQ(streams.back()->getCompleteTokenIds()->completeTokenIdsVec(0), (std::vector<int>{0, 1, 2, 3, 1, 1, 3}));
 }
+
+#if USING_CUDA
+TEST_F(MtpExecutorTest, testMainThreadWaitDSparkNgramPendingSeedAndSlotRetirement) {
+    constexpr int         n = 5, width = 7;
+    MtpExecutorTestConfig config;
+    config.sp_type                    = SP_TYPE_DSPARK;
+    config.role_type                  = RoleType::DECODE;
+    config.gen_num_per_cycle          = n;
+    config.dspark_mask_token_id       = 0;
+    config.dspark_ngram_width         = width;
+    config.vocab_size_override        = 16;
+    config.max_seq_len                = 64;
+    config.packed_dspark_budget       = 5.0;
+    config.dspark_draft_rows_by_batch = {0, 5};
+    auto  components                  = createMtpExecutorComponents(config);
+    auto& executor                    = *components.executor;
+    auto  pool                        = executor.dspark_ngram_pool_;
+    ASSERT_EQ(pool->slot_count, 1);
+    const auto                         i32 = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kInt32);
+    const std::array<torch::Tensor, 2> pending_neural{torch::tensor({{1, 2, 3, 4, 5}}, i32),
+                                                      torch::tensor({{11, 12, 13, 14, 15}}, i32)};
+    const auto                         next_neural = torch::tensor({{4, 5, 9, 11, 12}}, i32);
+    const auto                         rates       = torch::ones({1, n}, i32.dtype(torch::kFloat32));
+    std::array<torch::Tensor, 2>       packets{torch::tensor({{1, 2, 3, 4, 5, 9, 0, 0}}, i32),
+                                         torch::tensor({{11, 12, 13, 14, 15, 8, 0, 0}}, i32)};
+    std::array<torch::Tensor, 2>       accepted_lengths{torch::tensor({6}, i32), torch::tensor({6}, i32)};
+    auto                               stream = createContextStream(components.model_config,
+                                      components.runtime_config,
+                                      components.resource_context,
+                                                                    {0, 1, 2, 3, 4, 5, 6, 7, 8},
+                                      48);
+    auto                               sp     = std::make_shared<SpeculativeExecutorStreamOutput>();
+    sp->tokens                                = torch::empty({1, 1}, torch::kInt32);
+    stream->setSPOutputBuffer(sp);
+    torch::Tensor ids, scores, lengths;
+    // Warm Torch's strided copy/fill on the real miss path before parking a CUDA callback.
+    // Lazy driver module initialization can otherwise wait for the callback itself.
+    {
+        DSparkNgramRound warm;
+        pool->extend(warm, {}, pending_neural.front(), rates, 0, ids, scores, lengths);
+        cuda_graph::graphGetCurrentStream().synchronize();
+    }
+    auto gate = std::make_unique<ScopedMetricsStreamGate>(cuda_graph::toGraphStream(pool->seed_stream));
+    executor.stageDSparkNgramPrompt(stream);
+    ASSERT_TRUE(stream->dsparkNgramState());
+    EXPECT_EQ(stream->dsparkNgramState()->seeded_end, 9);
+    stream->specUpdate({torch::tensor({{9}}, torch::kInt32), 1, -1, {}, {}});
+    executor.admitDSparkNgramHistory(stream);
+    EXPECT_EQ(stream->dsparkNgramState()->seeded_end, 10);
+    for (size_t i = 0; i < packets.size(); ++i) {
+        DSparkNgramRound pending;
+        pool->extend(pending, {stream->dsparkNgramState()}, pending_neural[i], rates, 0, ids, scores, lengths);
+        ASSERT_TRUE(pending.ready.empty());
+        ASSERT_EQ(pending.pending.size(), 1u);
+        pool->append(pending, packets[i], accepted_lengths[i]);
+        // The side stream has not consumed the sampled packet. Its allocator record must outlive these views.
+        packets[i]          = torch::Tensor();
+        accepted_lengths[i] = torch::Tensor();
+    }
+    EXPECT_FALSE(gate->timedOut());
+    gate->release();
+    checkTensorEqual(lengths, torch::tensor({n}, i32));
+    stream->dsparkNgramState()->ready->synchronize();
+    {
+        // The key spans both accepted packets, including the first packet's correction/bonus (9).
+        DSparkNgramRound ready;
+        pool->extend(ready, {stream->dsparkNgramState()}, next_neural, rates, 0, ids, scores, lengths);
+        ASSERT_EQ(ready.ready.size(), 1u);
+        EXPECT_TRUE(ready.pending.empty());
+        checkTensorEqual(lengths, torch::tensor({width}, i32));
+        checkTensorEqual(ids, torch::tensor({{4, 5, 9, 11, 12, 13, 14}}, i32));
+    }
+    pool->slots[0].last_use->synchronize();
+    stream.reset();
+    // A cancelled RPC can release its lease while CUDA still reads the pinned prompt. Its slot
+    // stays unavailable until the seed completes, then the next owner receives a fresh epoch.
+    auto cancelled = createContextStream(
+        components.model_config, components.runtime_config, components.resource_context, {3, 4}, 32);
+    gate = std::make_unique<ScopedMetricsStreamGate>(cuda_graph::toGraphStream(pool->seed_stream));
+    executor.stageDSparkNgramPrompt(cancelled);
+    ASSERT_TRUE(cancelled->dsparkNgramState());
+    auto old_epoch = cancelled->dsparkNgramState()->epoch;
+    cancelled.reset();
+    EXPECT_FALSE(pool->acquire());
+    EXPECT_FALSE(gate->timedOut());
+    gate->release();
+    pool->slots[0].last_use->synchronize();
+    // Zero means unowned and UINT64_MAX is quarantined. Neither is a valid lease epoch.
+    pool->next_epoch.store(UINT64_MAX);
+    auto replacement = pool->acquire();
+    ASSERT_TRUE(replacement);
+    EXPECT_EQ(replacement->id, 0);
+    EXPECT_EQ(replacement->epoch, 1u);
+    EXPECT_NE(replacement->epoch, old_epoch);
+    EXPECT_FALSE(pool->acquire());
+}
+
+TEST_F(MtpExecutorTest, testMainThreadWaitDSparkNgramZeroBudget) {
+    constexpr int64_t     n = 5, width = 8, vocab = 16;
+    MtpExecutorTestConfig config;
+    config.sp_type                    = SP_TYPE_DSPARK;
+    config.role_type                  = RoleType::DECODE;
+    config.gen_num_per_cycle          = n;
+    config.dspark_mask_token_id       = 0;
+    config.vocab_size                 = vocab;
+    config.packed_dspark_budget       = 0;
+    config.dspark_ngram_width         = width;
+    config.vocab_size_override        = vocab;
+    config.max_seq_len                = 64;
+    config.dspark_draft_rows_by_batch = {0, 0};
+    auto  components                  = createMtpExecutorComponents(config);
+    auto& executor                    = *components.executor;
+    ASSERT_EQ(executor.dspark_ngram_pool_->slot_count, 0);
+    EXPECT_FALSE(executor.dspark_ngram_pool_->storage.defined());
+    EXPECT_FALSE(executor.dspark_ngram_pool_->pinned.defined());
+    EXPECT_FALSE(executor.dspark_ngram_pool_->seed_scratch.defined());
+    const auto i32  = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    const auto f32  = i32.dtype(torch::kFloat32);
+    auto       real = createContextStream(
+        components.model_config, components.runtime_config, components.resource_context, {2, 1}, 64);
+    real->generateConfig()->top_k     = 1;
+    real->generateConfig()->do_sample = false;
+    auto idle                         = MtpExecutor::createMinFakeDecodeStream(
+        width, components.model_config, components.runtime_config, components.resource_context, vocab, true);
+    ASSERT_EQ(idle->getSPOutputBuffer()->propose_step, width);
+    ASSERT_EQ(idle->getMtpAsyncDeviceState().accept_tokens_gpu.sizes().vec(), (std::vector<int64_t>{1, width + 1}));
+    GptModelOutputs proposal;
+    proposal.logits                          = torch::zeros({n, vocab}, f32);
+    proposal.dspark_confidence_hidden_logits = torch::zeros({n, 1}, f32);
+    components.fake_draft_model->setSkipInputCheck(true);
+    components.fake_draft_model->setOutputs({proposal, proposal});
+    executor.setDraftModel(std::move(components.fake_draft_model));
+    executor.setTargetModel(std::move(components.fake_target_model));
+    executor.setDraftPrefillModel(std::move(components.fake_draft_prefill_model));
+    for (const auto& stream : {real, idle}) {
+        executor.admitDSparkNgramHistory(stream);
+        EXPECT_FALSE(stream->dsparkNgramState());
+        GptModelInputs input;
+        input.is_fake_stream = stream->isFakeStream();
+        input.combo_tokens   = torch::zeros({n}, i32);
+        input.input_lengths  = torch::full({1}, n, i32);
+        input.prefix_lengths = torch::ones({1}, i32);
+        DSparkRoundState round;
+        round.anchors        = torch::tensor({1}, i32);
+        round.committed_ends = input.prefix_lengths;
+        SamplerOutput draft;
+        int64_t       elapsed_us = 0;
+        auto          plan       = executor.runDSparkProposal(input, StreamGroups({stream}), round, draft, elapsed_us);
+        ASSERT_TRUE(plan.ngram.ready.empty() && plan.ngram.pending.empty());
+        ASSERT_EQ(plan.draft_budget, 0);
+        ASSERT_EQ(draft.token_ids.sizes().vec(), (std::vector<int64_t>{1, width}));
+        if (stream->isFakeStream()) {
+            checkTensorEqual(draft.valid_draft_lengths, torch::zeros({1}, i32));
+            continue;
+        }
+        checkTensorEqual(draft.candidate_lengths, torch::full({1}, n, i32));
+        GptModelInputs target_input;
+        auto           packed = prepareDSparkBoundedTargetVerifyModelInput(width,
+                                                                 round,
+                                                                 target_input,
+                                                                 draft.token_ids,
+                                                                 draft.confidence_rates,
+                                                                 plan.stable_order,
+                                                                 plan.draft_budget,
+                                                                 executor.buffer_holder_,
+                                                                 draft.valid_draft_lengths,
+                                                                 &draft.token_ids,
+                                                                 true,
+                                                                 draft.candidate_lengths);
+        ASSERT_EQ(packed.packed_to_dense.numel(), 1);
+        checkTensorEqual(target_input.combo_tokens, round.anchors);
+        checkTensorEqual(draft.valid_draft_lengths, torch::zeros({1}, i32));
+        SamplerOutput target;
+        target.token_ids = torch::full({width + 1, 1}, 3, i32);
+        target.all_probs = torch::zeros({1, width + 1, vocab}, f32);
+        target.all_probs.select(2, 3).fill_(1);
+        auto accepted = executor.speculative_sampler_->forward({stream}, draft, target);
+        checkTensorEqual(accepted.accept_len, torch::ones({1}, i32));
+        checkTensorEqual(accepted.accept_tokens.narrow(1, 0, 1), torch::full({1, 1}, 3, i32));
+    }
+}
+
+TEST_F(MtpExecutorTest, testMainThreadWaitDSparkNgramTwoReorderedRounds) {
+    // First execute the complete path, including metrics on their side stream. CUDA lazy module
+    // loading may wait for all streams, so a callback parked during a cold launch cannot measure
+    // overlap. Fresh requests on the warmed path exercise the actual bookkeeping dependency.
+    runDSparkNgramTwoReorderedRounds(/*gate_bookkeeping=*/false);
+    runDSparkNgramTwoReorderedRounds(/*gate_bookkeeping=*/true);
+}
+
+void MtpExecutorTest::runDSparkNgramTwoReorderedRounds(bool gate_bookkeeping) {
+    constexpr int64_t     n = 5, width = 7, vocab = 16;
+    MtpExecutorTestConfig config;
+    config.sp_type                    = SP_TYPE_DSPARK;
+    config.dspark_mask_token_id       = 0;
+    config.gen_num_per_cycle          = n;
+    config.vocab_size                 = vocab;
+    config.role_type                  = RoleType::DECODE;
+    config.packed_dspark_budget       = 3.5;
+    config.dspark_ngram_width         = width;
+    config.vocab_size_override        = vocab;
+    config.max_seq_len                = 64;
+    config.dspark_draft_rows_by_batch = {0, 4, 7};
+    auto  components                  = createMtpExecutorComponents(config);
+    auto& executor                    = *components.executor;
+    ASSERT_EQ(executor.propose_step_, n);
+    ASSERT_EQ(executor.verify_width_, width);
+    const auto f32     = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+    const auto i32     = f32.dtype(torch::kInt32);
+    auto       handoff = [&](int64_t id, const std::vector<int>& prompt) {
+        auto stream = createContextStream(
+            components.model_config, components.runtime_config, components.resource_context, prompt, 64);
+        stream->generateInput()->request_id = id;
+        stream->generateConfig()->do_sample = false;
+        stream->generateConfig()->top_k     = 1;
+        auto sp_buffer                      = std::make_shared<SpeculativeExecutorStreamOutput>();
+        sp_buffer->tokens                   = torch::empty({1, 1}, torch::kInt32);
+        stream->setSPOutputBuffer(sp_buffer);
+        stream->specUpdate({torch::tensor({{9}}, torch::kInt32), 1, -1, {}, {}});
+        executor.admitDSparkNgramHistory(stream);
+        return stream;
+    };
+    auto first                               = handoff(1, {0, 1, 2, 3, 4, 5, 6, 7, 8});
+    auto second                              = handoff(2, {13});
+    first->generateConfig()->return_logprobs = true;
+    const bool device_snapshots              = executor.useDeviceInput() && executor.useStreamAsync();
+    if (device_snapshots) {
+        // Mimic a resumed request: distinguish the physical and kernel page tables for both streams.
+        for (auto& stream : {first, second}) {
+            auto state                              = stream->getMtpAsyncDeviceState();
+            state.accept_tokens_gpu                 = torch::tensor({{9}}, i32);
+            state.accept_len_gpu                    = torch::ones({1}, i32);
+            state.next_seq_len_gpu                  = torch::full({1}, stream->seqLength(), i32);
+            state.previous_seq_len_upper_bound      = stream->seqLength();
+            state.next_seq_len_upper_bound          = stream->seqLength();
+            const int marker                        = stream == first ? 1 : 2;
+            state.next_kv_cache_block_id_gpu        = torch::full({1, 1, 16}, marker, i32);
+            state.next_kv_cache_kernel_block_id_gpu = torch::full({1, 1, 16}, marker + 3, i32);
+            stream->setMtpAsyncDeviceState(std::move(state));
+        }
+    }
+    auto idle =
+        createContextStream(components.model_config, components.runtime_config, components.resource_context, {14}, 64);
+    idle->setIsFakeStream(true);
+    idle->setIsContextStream(false);
+    executor.admitDSparkNgramHistory(idle);
+    // Round one matches the prompt. Round two's key [9,1,2,3,4] only exists
+    // across the first handoff anchor and the preceding round's accepted output.
+    int        staged_round = 0;
+    const auto enqueue      = [&](std::vector<int32_t> proposal_ids,
+                             std::vector<float>   confidence,
+                             std::vector<int32_t> verify_tokens,
+                             std::vector<int32_t> verify_lengths,
+                             std::vector<int32_t> prefixes,
+                             std::vector<int32_t> target_ids) {
+        const int64_t rows   = verify_tokens.size();
+        const auto    logits = [&](const std::vector<int32_t>& ids) {
+            auto scores = torch::zeros({static_cast<int64_t>(ids.size()), vocab}, f32);
+            scores.scatter_(1, torch::tensor(ids, i32).to(torch::kLong).unsqueeze(1), 30.0);
+            return scores;
+        };
+        GptModelOutputs proposal;
+        proposal.logits                          = logits(proposal_ids);
+        proposal.dspark_confidence_hidden_logits = torch::tensor(confidence, f32).reshape({-1, 1});
+        components.fake_draft_model->setOutputs({proposal});
+        GptModelInputs verify;
+        verify.combo_tokens      = torch::tensor(verify_tokens, i32);
+        verify.input_lengths     = torch::tensor(verify_lengths, i32);
+        verify.prefix_lengths    = torch::tensor(prefixes, i32);
+        verify.lm_output_indexes = torch::arange(rows, i32);
+        if (device_snapshots) {
+            const auto a             = staged_round == 0 ? first : second;
+            const auto b             = staged_round == 0 ? second : first;
+            verify.kv_cache_block_id = torch::cat({a->getNextKVCacheBlockIdGpu(), b->getNextKVCacheBlockIdGpu()}, 1);
+            verify.kv_cache_kernel_block_id =
+                torch::cat({a->getNextKVCacheKernelBlockIdGpu(), b->getNextKVCacheKernelBlockIdGpu()}, 1);
+            ++staged_round;
+        }
+        GptModelOutputs target;
+        target.logits                   = logits(target_ids);
+        target.all_hidden_states        = torch::zeros({rows, 2}, f32);
+        target.mtp_target_hidden_states = target.all_hidden_states;
+        components.fake_target_model->setInputs({verify});
+        components.fake_target_model->setOutputs({target});
+        components.fake_sampler->setInputs({SamplerInputs{target.logits}});
+        SamplerOutput sampled;
+        sampled.token_ids = torch::tensor(target_ids, i32).reshape({rows, 1});
+        sampled.all_probs = torch::softmax(target.logits, -1);
+        components.fake_sampler->setOutputs({sampled});
+        verify.last_hidden_states = target.all_hidden_states;
+        components.fake_draft_prefill_model->setInputs({verify});
+        GptModelOutputs commit;
+        commit.hidden_states = target.all_hidden_states;
+        components.fake_draft_prefill_model->setOutputs({commit});
+    };
+    enqueue({1, 2, 3, 4, 5, 1, 2, 3, 4, 5},
+            {60, 60, 60, 60, 60, -60, -60, -60, -60, -60},
+            {9, 1, 2, 3, 4, 5, 6, 7, 9},
+            {8, 1},
+            {9, 1},
+            {1, 2, 3, 4, 5, 6, 7, 9, 9});
+    enqueue({9, 1, 2, 3, 4, 9, 1, 2, 3, 4},
+            {-60, -60, -60, -60, -60, 60, 60, 60, 60, 60},
+            {9, 9, 9, 1, 2, 3, 4, 5, 6},
+            {1, 8},
+            {2, 17},
+            {9, 9, 1, 2, 3, 4, 5, 6, 10});
+    GptModelOutputs idle_proposal;
+    idle_proposal.logits                          = torch::zeros({n, vocab}, f32);
+    idle_proposal.dspark_confidence_hidden_logits = torch::zeros({n, 1}, f32);
+    components.fake_draft_model->setOutputs({idle_proposal});
+
+    // The worker publishes CPU logprobs before it updates either stream. Delay only its own GPU stream:
+    // the actual rejection and final draft events must still be free to release target/commit dependencies.
+    class GatedRejectionSampler: public spec::SpeculativeSampler {
+    public:
+        GatedRejectionSampler(size_t neural, size_t verify, torch::Stream worker_stream):
+            spec::SpeculativeSampler({}, neural, verify), worker_stream_(worker_stream) {}
+        spec::SpeculativeSamplerOutput
+        forward(const std::list<GenerateStreamPtr>& streams, SamplerOutput& draft, SamplerOutput& target) override {
+            auto output = spec::SpeculativeSampler::forward(streams, draft, target);
+            if (!gate)
+                gate = std::make_unique<ScopedMetricsStreamGate>(cuda_graph::toGraphStream(worker_stream_));
+            return output;
+        }
+        torch::Stream                            worker_stream_;
+        std::unique_ptr<ScopedMetricsStreamGate> gate;
+    };
+    int        target_calls      = 0;
+    const bool delay_bookkeeping = gate_bookkeeping && executor.useStreamAsync() && executor.useDropBroadSync();
+    if (delay_bookkeeping) {
+        auto sampler = std::make_unique<GatedRejectionSampler>(n, width, executor.spec_bookkeeping_runner_.stream());
+        components.fake_target_model->setForwardObserver([&target_calls, &first, sampler = sampler.get()] {
+            if (++target_calls == 2) {
+                ASSERT_TRUE(sampler->gate);
+                EXPECT_TRUE(sampler->gate->checkAndRelease([&] {
+                    EXPECT_TRUE(first->hasPendingAsyncBookkeeping());
+                    EXPECT_EQ(first->seqLength(), 10);
+                })) << "second target waited for the first round's bookkeeping";
+            }
+        });
+        executor.setSpeculativeSampler(std::move(sampler));
+    }
+    components.fake_draft_model->setSkipInputCheck(true);
+    executor.setTargetModel(std::move(components.fake_target_model));
+    executor.setDraftModel(std::move(components.fake_draft_model));
+    executor.setDraftPrefillModel(std::move(components.fake_draft_prefill_model));
+    executor.setSampler(std::move(components.fake_sampler));
+    // This case checks strong hits. The separate delayed-seed case exercises our nonblocking first use.
+    first->dsparkNgramState()->ready->synchronize();
+    second->dsparkNgramState()->ready->synchronize();
+    const auto a = executor.process({first, second});
+    ASSERT_TRUE(a.ok()) << a.ToString();
+    const auto b = executor.process({idle, second, first});
+    ASSERT_TRUE(b.ok()) << b.ToString();
+    executor.spec_bookkeeping_runner_.sync(cuda_graph::graphGetCurrentStream());
+    GptModelInputs idle_input;
+    idle_input.combo_tokens   = torch::zeros({n}, i32);
+    idle_input.input_lengths  = torch::full({1}, n, i32);
+    idle_input.prefix_lengths = torch::zeros({1}, i32);
+    idle_input.is_fake_stream = true;
+    DSparkRoundState idle_round;
+    idle_round.anchors = torch::zeros({1}, i32);
+    SamplerOutput idle_draft;
+    int64_t       elapsed = 0;
+    auto idle_plan = executor.runDSparkProposal(idle_input, StreamGroups({idle}), idle_round, idle_draft, elapsed);
+    EXPECT_EQ(idle_plan.draft_budget, 4);
+    EXPECT_TRUE(idle_plan.ngram.ready.empty() && idle_plan.ngram.pending.empty());
+    checkTensorEqual(idle_draft.valid_draft_lengths, torch::tensor({4}, i32));
+    checkTensorEqual(idle_draft.token_ids, torch::zeros({1, width}, i32));
+    ASSERT_TRUE(first->getTokenLogProbs().defined());
+    EXPECT_TRUE(first->getTokenLogProbs().device().is_cpu());
+    if (delay_bookkeeping) {
+        EXPECT_EQ(target_calls, 2);
+    }
+    EXPECT_FALSE(idle->dsparkNgramState());
+    EXPECT_NE(first->dsparkNgramState()->id, second->dsparkNgramState()->id);
+    EXPECT_EQ(first->completeTokenIdsVec(),
+              (std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6, 7, 9, 9, 1, 2, 3, 4, 5, 6, 10}));
+    EXPECT_EQ(second->completeTokenIdsVec(), (std::vector<int>{13, 9, 9, 9}));
+    // Queued requests over the concurrency limit run without an index. Releasing a request
+    // returns its slot even if the next request has the same external ID.
+    auto overflow = handoff(3, {15});
+    EXPECT_FALSE(overflow->dsparkNgramState());
+    auto old_epoch = first->dsparkNgramState()->epoch;
+    auto old_slot  = first->dsparkNgramState()->id;
+    executor.dspark_ngram_pool_->slots[old_slot].last_use->synchronize();
+    first.reset();
+    auto replacement = handoff(1, {14});
+    ASSERT_TRUE(replacement->dsparkNgramState());
+    EXPECT_EQ(replacement->dsparkNgramState()->id, old_slot);
+    EXPECT_NE(replacement->dsparkNgramState()->epoch, old_epoch);
+    EXPECT_NE(replacement->dsparkNgramState()->id, second->dsparkNgramState()->id);
+}
+#endif
 
 TEST_F(MtpExecutorTest, testDSparkPackedCommitPrefersExplicitAuxOverNormalizedAndStaleHiddenTwoRounds) {
     runDSparkPackedCommitScenario(/*adaptive=*/false);

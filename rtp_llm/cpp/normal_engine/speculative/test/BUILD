@@ -181,6 +181,27 @@ cc_test(
     tags = ["L20_CU13"],
 )
 
+# Run the same executor regression with V4.1's published GPU state and asynchronous metadata preparation.
+sh_test(
+    name = "mtp_ngram_device_async_test",
+    srcs = ["//:cc_test_wrapper.sh"],
+    args = [
+        "$(location :mtp_main_thread_wait_test_bin)",
+        "--gtest_filter=MtpExecutorTest.testMainThreadWaitDSparkNgramTwoReorderedRounds",
+    ],
+    data = [":mtp_main_thread_wait_test_bin"],
+    env = {
+        "TEST_USING_DEVICE": "CUDA",
+        "RTP_LLM_STREAM_ASYNC": "1",
+        "RTP_LLM_DROP_BROAD_SYNC": "1",
+        "RTP_LLM_DEVICE_INPUT": "1",
+        "RTP_LLM_MTP_ASYNC_PREPARE": "1",
+        "RTP_LLM_MTP_ASYNC_DEVICE_STATE": "1",
+    },
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)
+
 # Sampling-phase timings + correctness fingerprints for the MTP + DSpARK
 # decode path (draft / target / rejection sampling). Prints one line of
 # SAMPLING_PHASE_BENCH JSON and never fails on latency unless

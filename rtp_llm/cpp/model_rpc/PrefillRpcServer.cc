@@ -556,6 +556,9 @@ GenerateRequestPB PrefillRpcServer::buildAllocateRequest(PrefillGenerateContext&
     GenerateRequestPB alloc_request;
     alloc_request.set_stage(RemoteStage::ALLOCATE);
     alloc_request.set_client_id(process_id_);
+    if (maga_init_params_.sp_config.sp_dspark_ngram_mode == "tail_extend") {
+        alloc_request.set_dspark_tail_verify_width(maga_init_params_.sp_config.verifyDraftWidth());
+    }
     alloc_request.set_request_id(prefill_context.request_id);
 
     GenerateInputPB* new_request = alloc_request.mutable_input();
@@ -664,6 +667,15 @@ void PrefillRpcServer::remoteAllocateResource(PrefillGenerateContext& prefill_co
     prefill_context.supports_prefill_completion = false;
     CLIENT_GRPC_RET_IF_ERROR(
         prefill_context, client_stream->Read(&allocate_response), ErrorCode::REMOTE_ALLOCATE_RESOURCE_READ_FAILED);
+    if (allocate_response.dspark_tail_verify_width() != alloc_request.dspark_tail_verify_width()) {
+        prefill_context.setRetryable(false);
+        setContextError(prefill_context,
+                        ErrorInfo(ErrorCode::INVALID_PARAMS,
+                                  "P/D DSpARK tail verification width mismatch: prefill="
+                                      + std::to_string(alloc_request.dspark_tail_verify_width())
+                                      + ", decode=" + std::to_string(allocate_response.dspark_tail_verify_width())));
+        return;
+    }
     prefill_context.supports_prefill_completion = allocate_response.supports_prefill_completion();
     if (prefillTraceLogEnabled() && allocate_response.has_error_info()
         && allocate_response.error_info().error_code() != 0) {

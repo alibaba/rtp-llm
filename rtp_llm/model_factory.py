@@ -585,6 +585,26 @@ class ModelFactory:
             raise ValueError(
                 "DSpark verify budget must be finite and either -1 or between 0 and gamma"
             )
+        ngram_mode = sp_config.sp_dspark_ngram_mode
+        width = sp_config.sp_dspark_verify_max_draft_tokens
+        if ngram_mode == "off":
+            if width not in (0, gamma):
+                raise ValueError(
+                    "With ngram off the verify width must match the neural width"
+                )
+        elif not (
+            ngram_mode == "tail_extend"
+            and gamma == 5
+            and width in (0, 7, 8)
+            and confidence_mode == "bounded"
+            and verify_mode == "packed"
+            and verify_budget_mode == "fixed"
+            and 0 <= verify_budget <= gamma
+        ):
+            raise ValueError(
+                "DSpARK tail extension requires five neural drafts, width 7 or 8, "
+                "bounded packed verification and a fixed budget in [0, 5]"
+            )
         if confidence_mode != "bounded" and verify_budget != -1:
             raise ValueError("DSpark verify budget requires bounded confidence mode")
         if verify_budget_mode == "adaptive" and (
@@ -605,6 +625,14 @@ class ModelFactory:
                 "Packed DSpark verification requires bounded confidence mode "
                 "and an explicit nonnegative verification budget"
             )
+        if ngram_mode == "tail_extend":
+            # Bounded SWA replay on both P and D must cover the widened verification
+            # suffix. The draft network itself still receives exactly gamma queries.
+            for config in (model_config, propose_model_config):
+                if config.cache_min_replay_tokens > 1:
+                    config.cache_min_replay_tokens = (
+                        config.attn_config.sliding_window + (width or 8) + 1
+                    )
         propose_model_config.dspark_confidence_enabled = confidence_enabled
 
         noise_token_id = int(propose_model_config.dspark_noise_token_id)

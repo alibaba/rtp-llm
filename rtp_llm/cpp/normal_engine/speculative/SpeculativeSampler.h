@@ -63,7 +63,8 @@ private:
 
 class SpeculativeSampler {
 public:
-    SpeculativeSampler(torch::Tensor d2t_map, size_t propose_step): d2t_map_(d2t_map), propose_step_(propose_step) {}
+    SpeculativeSampler(torch::Tensor d2t_map, size_t propose_step, size_t verify_steps = 0):
+        d2t_map_(d2t_map), propose_step_(propose_step), rejection_steps_(verify_steps ? verify_steps : propose_step) {}
 
     virtual SpeculativeSamplerOutput forward(const std::list<GenerateStreamPtr>& streams,
                                              SamplerOutput&                      draft_sampler_output,
@@ -79,6 +80,12 @@ public:
                                               const torch::Tensor& valid_lengths = torch::Tensor(),
                                               const torch::Tensor& eligible_rows = torch::Tensor());
 
+    // Keep the neural q and its candidate IDs in their original [B,N,...] storage.
+    static void appendDSparkNgramTail(SamplerOutput&       draft,
+                                      const torch::Tensor& tail_tokens,
+                                      const torch::Tensor& tail_lengths,
+                                      const torch::Tensor& tail_rates);
+
     // Select exactly total_draft_budget prefix positions from FP32 [B, gamma]
     // rates. Invalid rates become zero; equal scores use stable request identity
     // then position. stable_order_indices is an int64 [B] permutation of original
@@ -88,7 +95,8 @@ public:
     // CPU/CUDA device; no device values are read back to the host.
     static torch::Tensor buildValidDraftLengths(const torch::Tensor& confidence_rates,
                                                 const torch::Tensor& stable_order_indices,
-                                                int64_t              total_draft_budget);
+                                                int64_t              total_draft_budget,
+                                                const torch::Tensor& candidate_lengths = {});
 
     // batch_all_greedy: every stream in the batch is non-stochastic, i.e. the
     // caller pinned all draft temperatures to kMinDraftTemperature and greedy
@@ -165,6 +173,7 @@ private:
 protected:
     torch::Tensor        d2t_map_;
     size_t               propose_step_;
+    size_t               rejection_steps_;
     mutable TensorHolder buffer_holder_;
 
     // Reusable buffer for draft_probs vocab-padding when draft/target vocab sizes differ.

@@ -79,7 +79,7 @@ struct DSparkCapturedCapacity {
 // the next captured G and stores both live query rows Q(B) and capacity C(G).
 inline std::vector<DSparkCapturedCapacity> makeDSparkFractionalCapacityTable(const std::vector<int>& capture_batches,
                                                                              const std::vector<int64_t>& draft_rows) {
-    if (capture_batches.empty() || draft_rows.size() < 2 || draft_rows[1] <= 0
+    if (capture_batches.empty() || draft_rows.size() < 2 || draft_rows[1] < 0
         || draft_rows[1] >= std::numeric_limits<int>::max()) {
         throw std::invalid_argument("invalid fractional DSpARK capture budget");
     }

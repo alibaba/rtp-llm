@@ -873,6 +873,34 @@ TEST_F(MtpRoundHeadPrepareTest, BudgetedVerifyMatchesIndependentDyadicFrontier) 
     }
 }
 
+TEST_F(MtpRoundHeadPrepareTest, NgramHitLengthsExcludeMissesFromFusedPackedRows) {
+    const auto i32 = cudaInt32();
+    for (int width : {7, 8}) {
+        auto rates     = torch::zeros({3, width}, i32.dtype(torch::kFloat));
+        auto proposals = torch::arange(3 * width, i32).reshape({3, width});
+        auto anchors   = torch::tensor({100, 101, 102}, i32);
+        auto prefixes  = torch::tensor({11, 15, 18}, i32);
+        for (int tail_hits : {0, width - 5}) {
+            const auto caps = torch::tensor({5, 5 + tail_hits, 5}, i32);
+            for (int k : {0, 7, 15}) {
+                auto out = tryMtpDSparkBudgetedVerifyPrepare(
+                    rates, {0, 1, 2}, anchors, proposals, {}, {}, prefixes, k, stream_, true, true, caps);
+                ASSERT_TRUE(out.packed.tokens.defined());
+                const int                  first  = std::min(5, k);
+                const int                  second = std::min(5 + tail_hits, k - first);
+                const std::vector<int32_t> lengths{first, second, k - first - second};
+                EXPECT_TRUE(torch::equal(out.valid_draft_lengths, torch::tensor(lengths, i32)));
+                std::vector<int64_t> map;
+                for (int row = 0; row < 3; ++row) {
+                    for (int pos = 0; pos <= lengths[row]; ++pos)
+                        map.push_back(row * (width + 1) + pos);
+                }
+                EXPECT_TRUE(torch::equal(out.packed_to_dense.cpu(), torch::tensor(map, torch::kInt64)));
+            }
+        }
+    }
+}
+
 TEST_F(MtpRoundHeadPrepareTest, BudgetedVerifyMatchesOldPlannerAndPackingForShapesStridesAndOptions) {
     const auto i32 = cudaInt32(), fp32 = i32.dtype(torch::kFloat32);
     for (int64_t batch : {2, 3, 31, 32, 47, 48, 49, 64, 128, 129, 255, 256}) {

@@ -297,8 +297,8 @@ def dspark_draft_rows_by_batch(engine_config: EngineConfig) -> list[int]:
     if (
         spec.sp_dspark_confidence_mode != "bounded"
         or spec.sp_dspark_verify_budget_mode != "fixed"
-        or not 0 < budget <= spec.gen_num_per_cycle
-        or budget.is_integer()
+        or not 0 <= budget <= spec.gen_num_per_cycle
+        or (budget.is_integer() and spec.sp_dspark_ngram_mode == "off")
     ):
         return []
 

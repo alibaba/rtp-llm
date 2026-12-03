@@ -51,16 +51,20 @@ class StartupRealWarmupTest(unittest.TestCase):
 
     @staticmethod
     def _configs(sp_type, gamma):
-        return SimpleNamespace(
-            sp_config=SimpleNamespace(
-                type=sp_type,
-                gen_num_per_cycle=gamma,
-            )
-        )
+        config = PyEnvConfigs()
+        config.sp_config.type = sp_type
+        config.sp_config.gen_num_per_cycle = gamma
+        return config
 
     def test_speculative_reserve_matches_engine(self):
         mtp = self._configs(SpeculativeType.MTP, 3)
         dspark = self._configs(SpeculativeType.DSPARK, 3)
+        self.assertEqual(
+            start_server._get_startup_real_warmup_speculative_reserve_step(
+                self._configs(SpeculativeType.NONE, 3)
+            ),
+            0,
+        )
 
         with patch.dict("os.environ", {"RTP_LLM_STREAM_ASYNC": "0"}):
             self.assertEqual(
@@ -290,13 +294,43 @@ class StartupRealWarmupTest(unittest.TestCase):
             self.assertEqual(len(cases), 1)
             self.assertTrue(all(not s[2] for _, specs in cases for s in specs))
 
-    def test_request_budget_reserves_dspark_tokens(self):
+    def test_dspark_warmup_leaves_room_for_one_output_at_the_sequence_limit(self):
         config = service_configs()
         config.model_args.max_seq_len = 32
-        config.sp_config.type = SpeculativeType.DSPARK
-        config.sp_config.gen_num_per_cycle = 5
-        cases = start_server._get_v41_startup_real_warmup_cases(config)
-        self.assertTrue(all(s[0] <= 16 for _, specs in cases for s in specs))
+        sp = config.sp_config
+        sp.type = SpeculativeType.DSPARK
+        sp.gen_num_per_cycle = 5
+        sp.sp_dspark_confidence_mode = "bounded"
+        sp.sp_dspark_verify_mode = "packed"
+        sp.sp_dspark_verify_budget_mode = "fixed"
+        sp.sp_dspark_verify_budget = 3.4
+        for mode, width, expected_reserve in (
+            ("off", 0, 15),
+            ("tail_extend", 7, 21),
+            ("tail_extend", 8, 24),
+            ("tail_extend", 0, 24),
+        ):
+            with self.subTest(mode=mode, width=width):
+                sp.sp_dspark_ngram_mode = mode
+                sp.sp_dspark_verify_max_draft_tokens = width
+                reserve = (
+                    start_server._get_startup_real_warmup_speculative_reserve_step(
+                        config
+                    )
+                )
+                self.assertEqual(reserve, expected_reserve)
+                size_request = start_server._get_startup_real_warmup_request_token_len
+                self.assertEqual(
+                    size_request(32, 32, reserve), 32 - expected_reserve - 1
+                )
+                self.assertEqual(size_request(32, reserve + 2, reserve), 1)
+                with self.assertRaises(ValueError):
+                    size_request(32, reserve + 1, reserve)
+                cases = start_server._get_v41_startup_real_warmup_cases(config)
+                self.assertEqual(
+                    max(s[0] for _, specs in cases for s in specs),
+                    32 - expected_reserve - 1,
+                )
 
     def test_incomplete_or_empty_response_fails_closed(self):
         for outputs in (

@@ -461,6 +461,9 @@ struct RejectionSamplingParams {
     // Optional CUDA int32 [batch], written by the same rejection kernel.
     // Counts target-verified candidates L (or full gamma), before output clipping.
     torch::Tensor output_verified_draft_lengths_d;
+    // Physical q has this many neural columns; later proposals are deterministic.
+    // -1 requires the historical full-width q shape.
+    int draft_probability_steps = -1;
 };
 
 // One DSpARK draft step's fused distribution build:

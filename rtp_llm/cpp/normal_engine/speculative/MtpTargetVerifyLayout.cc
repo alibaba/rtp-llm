@@ -208,7 +208,8 @@ DSparkPackedTargetLayout prepareDSparkBoundedTargetVerifyModelInput(int         
                                                                     TensorHolder&               host_holder,
                                                                     torch::Tensor&              valid_draft_lengths,
                                                                     torch::Tensor*              owned_proposals,
-                                                                    bool                        force_packed_layout) {
+                                                                    bool                        force_packed_layout,
+                                                                    const torch::Tensor&        candidate_lengths) {
     RTP_LLM_PROFILE_SCOPE("mtp.prepare_dspark_bounded_target");
     RTP_LLM_CHECK_WITH_INFO(round_state.anchors.defined() && round_state.anchors.numel() > 0,
                             "dspark bounded verify: a nonempty round is required");
@@ -244,7 +245,8 @@ DSparkPackedTargetLayout prepareDSparkBoundedTargetVerifyModelInput(int         
                                                        total_draft_budget,
                                                        at::cuda::getCurrentCUDAStream().stream(),
                                                        owned_proposals != nullptr,
-                                                       force_packed_layout);
+                                                       force_packed_layout,
+                                                       candidate_lengths);
         if (fused.packed.tokens.defined()) {
             DSparkPackedTargetLayout result;
             result.packed_to_dense              = std::move(fused.packed_to_dense);
@@ -275,8 +277,8 @@ DSparkPackedTargetLayout prepareDSparkBoundedTargetVerifyModelInput(int         
     auto order_cpu = torch::tensor(stable_order, torch::kInt64).pin_memory();
     host_holder.hold_host(order_cpu);
     auto order = order_cpu.to(confidence_rates.device(), /*non_blocking=*/true);
-    valid_draft_lengths =
-        speculative::SpeculativeSampler::buildValidDraftLengths(confidence_rates, order, total_draft_budget);
+    valid_draft_lengths = speculative::SpeculativeSampler::buildValidDraftLengths(
+        confidence_rates, order, total_draft_budget, candidate_lengths);
     return prepareDSparkPackedTargetVerifyModelInput(propose_step,
                                                      round_state,
                                                      model_input,

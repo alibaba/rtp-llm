@@ -66,6 +66,9 @@ _CAPACITY_CASES = {
         (1, [6, 4, 4, 2]),
         (3, [2, 4, 6, 4]),  # Legacy fixed3 fake geometry remains valid.
         (4, [6, 6, 3, 1]),
+        # W=8 then W=7: a long live prefix must never borrow the padded request's KV blocks.
+        (3, [9, 1, 2, 4]),
+        (3, [1, 8, 3, 4]),
     ),
     8: (
         (8, [4] * 8),
@@ -144,6 +147,11 @@ def _capacity_oracle(lengths, prefixes, tables, entries, spans, live):
 class PackedVerifyCPU(unittest.TestCase):
     def test_nonintegral_shapes_keep_query_ownership_and_inactive_request_slots(self):
         for lengths, groups, width in (
+            (
+                [9, 2, 2, 4],
+                17,
+                1,
+            ),  # tail crosses the first live request's block boundary
             ([1, 3, 3, 6], 13, 1),  # prime token count
             ([2, 3, 3, 6], 7, 2),  # largest admissible exact divisor is 2
             ([2, 4, 3, 6], 5, 3),

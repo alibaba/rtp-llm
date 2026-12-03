@@ -108,6 +108,7 @@ struct StreamSpecUpdateInfo {
     // Target-verified draft candidates for this published row, excluding the
     // anchor/bonus and before EOS/window/output clipping. -1 means unknown.
     int64_t verified_draft_tokens = -1;
+    bool    clip_at_first_stop    = false;
 };
 
 struct SpeculativeExecutorStreamOutput {
@@ -149,6 +150,7 @@ public:
 };
 using SpeculativeExecutorStreamOutputPtr = std::shared_ptr<SpeculativeExecutorStreamOutput>;
 
+struct DSparkNgramLease;
 class GenerateStream;
 
 using GenerateStreamPtr = std::shared_ptr<GenerateStream>;
@@ -438,6 +440,7 @@ public:
     BatchKVCacheResourcePtr     kvCachePtr();
     size_t                      curBlocksNum() const;
 
+    int  firstSpeculativeStopEnd(int old_seq_length) const;
     bool needFinish();
     bool needFinishBySPTokens();
     void matchEosToken();
@@ -685,6 +688,14 @@ public:
     void waitPendingAsyncBookkeeping();
     void markDeferredRelease();
     bool isDeferredReleasePending() const;
+
+    // The request owns its generation of a pooled ngram history slot.
+    const std::shared_ptr<DSparkNgramLease>& dsparkNgramState() const {
+        return dspark_ngram_history_;
+    }
+    void setDSparkNgramHistory(std::shared_ptr<DSparkNgramLease> lease) {
+        dspark_ngram_history_ = std::move(lease);
+    }
 
     // Per-stream CUDA state used to prepare the next MTP decode step while host
     // bookkeeping may still be in flight. It carries accept_len/tokens,
@@ -1132,6 +1143,7 @@ protected:
     // their corresponding async/sync publisher installs a usable state.
     std::shared_ptr<std::mutex>        mtp_async_state_mutex_ = std::make_shared<std::mutex>();
     MtpAsyncDeviceState                mtp_async_state_;
+    std::shared_ptr<DSparkNgramLease>  dspark_ngram_history_;
     uint64_t                           mtp_async_epoch_counter_ = 0;
     NormalAsyncDeviceState             normal_async_state_;
     uint64_t                           normal_async_epoch_counter_       = 0;

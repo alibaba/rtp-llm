@@ -237,6 +237,9 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
         RTP_LLM_CHECK_WITH_INFO(model_config_.output_vocab_padded_size >= static_cast<int64_t>(output_vocab_ids.size()),
                                 "output_vocab_padded_size must be >= output_vocab_ids.size()");
     }
+    RTP_LLM_CHECK_WITH_INFO(sp_config.sp_dspark_ngram_mode != "tail_extend"
+                                || (propose_params_ && propose_params_->sp_type == SP_TYPE_DSPARK),
+                            "DSpARK ngram tail requires a DSpARK proposal model");
     if (propose_params_) {
         RTP_LLM_CHECK_WITH_INFO(sp_config.type == propose_params_->sp_type,
                                 "speculative type mismatch: config=%s proposal=%s",
@@ -264,6 +267,8 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     RTP_LLM_LOG_INFO("ROCm NormalEngine ctor: set device to %d", parallelism_config.local_rank);
 #endif
 
+    // Hold the decode history pool while warmup measures free memory and sizes the KV cache.
+    auto                        ngram_pool     = MtpExecutor::createDSparkNgramPool(params);
     std::optional<WarmUpResult> warm_up_result = std::nullopt;
 #if USING_CUDA
     if (runtime_config.warm_up && (!model_config_.mm_model_config.is_multimodal)
@@ -289,7 +294,7 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     initCacheManager(warm_up_result);
     RTP_LLM_LOG_INFO("create cache manager done");
 
-    initExecutor(params, propose_params_);
+    initExecutor(params, propose_params_, std::move(ngram_pool));
 
     RTP_LLM_LOG_INFO("create normal executor done");
 
@@ -306,10 +311,15 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
 }
 
 void NormalEngine::initExecutor(const EngineInitParams&                        params,
-                                std::unique_ptr<ProposeModelEngineInitParams>& propose_params) {
+                                std::unique_ptr<ProposeModelEngineInitParams>& propose_params,
+                                std::shared_ptr<DSparkNgramPool>               ngram_pool) {
     if (propose_params_) {
-        executor_.reset(new MtpExecutor(
-            params, propose_params, resource_context_.cache_manager, mla_ops_type_, kv_cache_group_num_));
+        executor_.reset(new MtpExecutor(params,
+                                        propose_params,
+                                        resource_context_.cache_manager,
+                                        mla_ops_type_,
+                                        kv_cache_group_num_,
+                                        std::move(ngram_pool)));
     } else {
         executor_.reset(new NormalExecutor(
             params,
@@ -331,7 +341,10 @@ std::optional<int64_t> NormalEngine::fractionalDSparkBatchLimit(const EngineInit
     }
     const int64_t table_limit = spec.sp_dspark_draft_rows_by_batch.size() - 1;
     // The model sizes persistent decode buffers for max_generate_batch_size even in eager mode.
-    const int64_t model_limit = std::min<int64_t>(table_limit, params.runtime_config.max_generate_batch_size);
+    auto model_limit = std::min<int64_t>(table_limit, params.runtime_config.max_generate_batch_size);
+    if (spec.sp_dspark_ngram_mode == "tail_extend") {
+        model_limit = std::min<int64_t>(model_limit, SpeculativeExecutionConfig::kNgramMaxDecodeBatch);
+    }
     if (role == RoleType::DECODE && spec.sp_dspark_verify_mode == "packed"
         && params.hw_kernel_config.enable_cuda_graph) {
         // Packed target and commit replay require a captured decode bucket for every admitted batch.
@@ -593,7 +606,7 @@ WarmUpResult NormalEngine::decodeWarmUp(const EngineInitParams& params) {
     rtp_llm::setTraceMemory(true);
 
     const int cache_gen_num_per_cycle =
-        sp_config.type != SP_TYPE_NONE ? static_cast<int>(sp_config.gen_num_per_cycle) : 0;
+        sp_config.type != SP_TYPE_NONE ? static_cast<int>(sp_config.verifyDraftWidth()) : 0;
     auto cache_config = CacheConfigCreator::createWarmupConfig(
         model_config_, parallelism_config, kv_cache_config, cache_gen_num_per_cycle);
     ParallelismConfig temp_parallelism_config;
@@ -869,6 +882,13 @@ bool NormalEngine::validateStreamForScheduling(const GenerateStreamPtr& stream) 
     if (stream->hasError()) {
         return false;
     }
+    if (sp_config.sp_dspark_ngram_mode == "tail_extend" && !stream->generateConfig()->isPrefillOnly()
+        && static_cast<size_t>(stream->inputLength()) >= stream->maxTokenNum()) {
+        stream->reportError(ErrorCode::LONG_PROMPT_ERROR,
+                            "DSpARK prompt leaves no room for the first output token and the "
+                                + std::to_string(stream->reserveStep()) + "-token verification reserve");
+        return false;
+    }
     if (pd_sep_config.role_type != RoleType::DECODE || !stream->generateConfig()->isPrefillOnly()) {
         return true;
     }
@@ -930,9 +950,25 @@ std::shared_ptr<GenerateStream> NormalEngine::makeStream(const std::shared_ptr<G
     return stream;
 }
 
+void NormalEngine::stageDSparkNgramPrompt(const std::shared_ptr<GenerateStream>& stream) {
+    if (pd_sep_config.role_type == RoleType::DECODE && sp_config.sp_dspark_ngram_mode == "tail_extend") {
+        static_cast<MtpExecutor&>(*executor_).stageDSparkNgramPrompt(stream);
+    }
+}
+
+bool NormalEngine::prepareStreamForEnqueue(const GenerateStreamPtr& stream) const {
+    if (!validateStreamForScheduling(stream)) {
+        return false;
+    }
+    if (pd_sep_config.role_type == RoleType::DECODE && sp_config.sp_dspark_ngram_mode == "tail_extend") {
+        static_cast<MtpExecutor&>(*executor_).admitDSparkNgramHistory(stream);
+    }
+    return true;
+}
+
 void NormalEngine::enqueue(std::shared_ptr<GenerateStream>& stream) {
     stream->setReserveStep(reserveStepForStream(reserve_step_, stream->generateConfig()->isPrefillOnly()));
-    if (!validateStreamForScheduling(stream)) {
+    if (!prepareStreamForEnqueue(stream)) {
         return;
     }
     (void)scheduler_->enqueue(stream);
@@ -976,7 +1012,7 @@ NormalEngine::enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>&
     }
 
     for (size_t i = 0; i < streams.size(); ++i) {
-        if (validateStreamForScheduling(streams[i])) {
+        if (prepareStreamForEnqueue(streams[i])) {
             schedulable_indexes.push_back(i);
             schedulable_streams.push_back(streams[i]);
         }
@@ -1152,7 +1188,7 @@ bool NormalEngine::shouldAddMtpFakePrefill(bool has_prefill, bool use_batch_deco
 
 void NormalEngine::mayAddFakeStream(std::list<GenerateStreamPtr>& streams) {
     if (isMTPEagle()) {
-        int        propose_step   = sp_config.gen_num_per_cycle;
+        int        propose_step   = sp_config.verifyDraftWidth();
         int        mtp_vocab_size = propose_params_->getEngineInitParams().model_config_.vocab_size;
         const bool is_dspark      = propose_params_->sp_type == SP_TYPE_DSPARK;
         switch (pd_sep_config.role_type) {

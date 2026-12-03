@@ -446,6 +446,15 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         graph_params.max_context_batch_size     = params.concurrency_config.concurrency_limit;
         graph_params.prefill_capture_seq_lens   = params.hw_kernel_config.prefill_capture_seq_lens;
         graph_params.decode_capture_batch_sizes = params.hw_kernel_config.decode_capture_batch_sizes;
+        if (!is_prefill_cuda_graph_mode && params.sp_config.sp_dspark_ngram_mode == "tail_extend") {
+            graph_params.max_context_batch_size =
+                std::min<size_t>(graph_params.max_context_batch_size, SpeculativeExecutionConfig::kNgramMaxDecodeBatch);
+            const auto& buckets = graph_params.decode_capture_batch_sizes;
+            RTP_LLM_CHECK_WITH_INFO(buckets.empty()
+                                        || *std::max_element(buckets.begin(), buckets.end())
+                                               <= SpeculativeExecutionConfig::kNgramMaxDecodeBatch,
+                                    "DSpARK ngram decode capture batches must be at most 256");
+        }
         if (params.kv_cache_layer_layout.has_value()) {
             RTP_LLM_CHECK_WITH_INFO(cache_manager_ != nullptr, "cache-backed CUDA graph requires a cache manager");
             graph_params.kv_cache_group_tags = params.kv_cache_layer_layout->topology().groupTags();
@@ -466,26 +475,27 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         // +---------------------------+--------------------------+----------------+----------+-------------------------+
         // | Embedding Model (prefill) | true                     | SP_TYPE_NONE   | -        | max_seq_len             |
         // | DSpARK proposal (decode)  | false                    | DSpARK         | 1        | gen_num_per_cycle + optional anchor |
-        // | DSpARK commit (decode)    | false                    | DSpARK         | 1        | gen_num_per_cycle + 1   |
-        // | Draft commit (prefill)    | true                     | != SP_TYPE_NONE| 1        | gen_num_per_cycle + 1   |
+        // | DSpARK commit (decode)    | false                    | DSpARK         | 1        | verify width + 1        |
+        // | Draft commit (prefill)    | true                     | != SP_TYPE_NONE| 1        | verify width + 1        |
         // | Normal Model (decode)     | false                    | SP_TYPE_NONE   | -        | 1 (default)             |
-        // | Target Model (verify)     | false                    | != SP_TYPE_NONE| 0        | gen_num_per_cycle + 1   |
+        // | Target Model (verify)     | false                    | != SP_TYPE_NONE| 0        | verify width + 1        |
         // | Draft Model (decode)      | false                    | != SP_TYPE_NONE| 1        | 1 (default)             |
         // +---------------------------+--------------------------+----------------+----------+-------------------------+
         // clang-format on
 
+        const auto verify_width = params.sp_config.verifyDraftWidth();
         if (dspark_model_role_ == DSparkModelRole::PROPOSE) {
             graph_params.num_tokens_per_bs =
                 params.sp_config.gen_num_per_cycle + static_cast<int>(!params.sp_config.sp_dspark_sample_from_anchor);
         } else if (dspark_model_role_ == DSparkModelRole::COMMIT) {
-            graph_params.num_tokens_per_bs = params.sp_config.gen_num_per_cycle + 1;
+            graph_params.num_tokens_per_bs = verify_width + 1;
         } else if (is_prefill_cuda_graph_mode && params.sp_config.type == SP_TYPE_NONE) {
             // for embedding model
             graph_params.num_tokens_per_bs = params.max_seq_len;
         } else if (params.sp_config.type != SP_TYPE_NONE && params.sp_config.gen_num_per_cycle > 0
                    && (!params.model_id || is_prefill_cuda_graph_mode)) {
             // for target model verify and draft model prefill
-            graph_params.num_tokens_per_bs = params.sp_config.gen_num_per_cycle + 1;
+            graph_params.num_tokens_per_bs = verify_width + 1;
         } else {
             graph_params.num_tokens_per_bs = 1;
         }
@@ -495,7 +505,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
             params.parallelism_config.role_type == RoleType::DECODE
             && params.sp_config.sp_dspark_verify_mode == "packed"
             && params.sp_config.sp_dspark_confidence_mode == "bounded" && params.sp_config.sp_dspark_verify_budget >= 0
-            && params.sp_config.sp_dspark_verify_budget < params.sp_config.gen_num_per_cycle
+            && params.sp_config.sp_dspark_verify_budget < verify_width
             && (dspark_model_role_ == DSparkModelRole::COMMIT || is_target_verify_decode);
         if (graph_params.is_packed_target_verify) {
             // Dummy rows can hold this width. Fractional banks store physical
@@ -513,7 +523,7 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
 
         if (use_dspark_budget_graphs) {
             dspark_graph_budgets_ =
-                makeDSparkCudaGraphBudgets(params.sp_config.gen_num_per_cycle,
+                makeDSparkCudaGraphBudgets(verify_width,
                                            params.sp_config.sp_dspark_verify_budget,
                                            params.sp_config.sp_dspark_verify_budget_mode == "adaptive");
             dspark_budget_graphs_.reserve(dspark_graph_budgets_.size());
@@ -522,15 +532,15 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                 params.parallelism_config.tp_size == 1 && params.sp_config.model_type == "deepseek_v41_dspark"
                         && params.sp_config.sp_dspark_verify_budget_mode == "fixed" && dspark_graph_budgets_.size() == 1
                         && dspark_graph_budgets_[0].packed && dspark_graph_budgets_[0].budget >= 0
-                        && dspark_graph_budgets_[0].budget < params.sp_config.gen_num_per_cycle ?
-                    static_cast<int>(params.sp_config.gen_num_per_cycle + 1) :
+                        && dspark_graph_budgets_[0].budget < verify_width ?
+                    static_cast<int>(verify_width + 1) :
                     0;
 #endif
-            RTP_LLM_LOG_INFO("[dspark-graph] role=%s mode=%s budgets=%zu gamma=%ld",
+            RTP_LLM_LOG_INFO("[dspark-graph] role=%s mode=%s budgets=%zu verify_width=%ld",
                              dspark_model_role_ == DSparkModelRole::COMMIT ? "commit" : "target",
                              params.sp_config.sp_dspark_verify_budget_mode.c_str(),
                              dspark_graph_budgets_.size(),
-                             params.sp_config.gen_num_per_cycle);
+                             verify_width);
         }
         {
             void* nccl_comm = cuda_graph::getGraphCaptureTpNcclComm();
@@ -551,7 +561,8 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                     budget_params.num_tokens_per_bs           = budget.tokensPerBatch();
                     budget_params.dspark_capacity_query_width = dspark_capacity_query_width_;
                     budget_params.is_packed_target_verify     = budget.packed;
-                    if (std::floor(budget.budget) != budget.budget) {
+                    if (std::floor(budget.budget) != budget.budget
+                        || params.sp_config.sp_dspark_ngram_mode == "tail_extend") {
                         RTP_LLM_CHECK_WITH_INFO(dspark_capacity_query_width_ > 0
                                                     && !params.sp_config.sp_dspark_draft_rows_by_batch.empty(),
                                                 "fractional DSpARK graph requires a fixed packed budget table");

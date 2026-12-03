@@ -143,7 +143,7 @@ void SpeculativeSampler::prepareRejectionGraphs(const torch::Device&    device,
                                                 int                     vocab,
                                                 const std::vector<int>& batch_sizes) {
 #if USING_CUDA
-    if (!device.is_cuda() || vocab <= 0 || propose_step_ == 0 || batch_sizes.empty())
+    if (!device.is_cuda() || vocab <= 0 || rejection_steps_ == 0 || batch_sizes.empty())
         return;
     const c10::cuda::CUDAGuard guard(device);
     auto                       graphs = std::make_shared<RejectionSamplingGraphs>(device, vocab);
@@ -160,10 +160,10 @@ void SpeculativeSampler::prepareRejectionGraphs(const torch::Device&    device,
             auto e      = std::make_shared<RejectionSamplingGraphs::Entry>();
             e->masks_h  = torch::zeros({2, batch}, host.dtype(torch::kBool));
             e->masks_d  = torch::empty({2, batch}, ints.dtype(torch::kBool));
-            e->draft    = torch::zeros({batch, static_cast<int64_t>(propose_step_)}, ints);
-            e->target   = torch::zeros({batch * static_cast<int64_t>(propose_step_ + 1), 1}, ints);
-            e->uniform  = torch::zeros({batch, static_cast<int64_t>(propose_step_ + 1)}, ints.dtype(torch::kFloat32));
-            e->result_d = torch::empty({batch * static_cast<int64_t>(propose_step_ + 3)}, ints);
+            e->draft    = torch::zeros({batch, static_cast<int64_t>(rejection_steps_)}, ints);
+            e->target   = torch::zeros({batch * static_cast<int64_t>(rejection_steps_ + 1), 1}, ints);
+            e->uniform = torch::zeros({batch, static_cast<int64_t>(rejection_steps_ + 1)}, ints.dtype(torch::kFloat32));
+            e->result_d = torch::empty({batch * static_cast<int64_t>(rejection_steps_ + 3)}, ints);
             e->result_h = torch::empty(e->result_d.sizes(), host.dtype(torch::kInt32));
             auto run    = [&]() {
                 // Both probability distributions are point masses. Keep the
@@ -177,10 +177,10 @@ void SpeculativeSampler::prepareRejectionGraphs(const torch::Device&    device,
                     e->target.data_ptr<int32_t>(),
                     1,
                     e->result_d.data_ptr<int32_t>(),
-                    e->result_d.data_ptr<int32_t>() + batch * (propose_step_ + 1),
+                    e->result_d.data_ptr<int32_t>() + batch * (rejection_steps_ + 1),
                     e->masks_d.data_ptr<bool>(),
                     batch,
-                    propose_step_,
+                    rejection_steps_,
                     vocab,
                     stream.stream(),
                     true,
@@ -191,7 +191,7 @@ void SpeculativeSampler::prepareRejectionGraphs(const torch::Device&    device,
                     nullptr,
                     nullptr,
                     nullptr,
-                    e->result_d.data_ptr<int32_t>() + batch * (propose_step_ + 2));
+                    e->result_d.data_ptr<int32_t>() + batch * (rejection_steps_ + 2));
                 C10_CUDA_CHECK(status);
             };
             C10_CUDA_CHECK(cudaMemcpyAsync(e->masks_d.data_ptr(),
@@ -247,11 +247,11 @@ bool SpeculativeSampler::replayRejectionGraph(SpeculativeSamplerOutput& output,
     if (!graphs || !point_mass || draft.device() != graphs->device || target.device() != graphs->device
         || uniform.device() != graphs->device || draft.scalar_type() != torch::kInt32
         || target.scalar_type() != torch::kInt32 || !draft.is_contiguous() || !target.is_contiguous()
-        || draft.dim() != 2 || draft.size(0) == 0 || draft.size(1) != static_cast<int64_t>(propose_step_)
-        || target.dim() != 2 || target.size(1) < 1 || target.size(0) != draft.size(0) * (propose_step_ + 1)
+        || draft.dim() != 2 || draft.size(0) == 0 || draft.size(1) != static_cast<int64_t>(rejection_steps_)
+        || target.dim() != 2 || target.size(1) < 1 || target.size(0) != draft.size(0) * (rejection_steps_ + 1)
         || probs.dim() != 3 || probs.size(2) != graphs->vocab)
         return false;
-    const int64_t batch = draft.size(0), token_count = batch * (propose_step_ + 1);
+    const int64_t batch = draft.size(0), token_count = batch * (rejection_steps_ + 1);
     const auto    found = graphs->entries.lower_bound(batch);
     if (found == graphs->entries.end())
         return false;
@@ -268,7 +268,7 @@ bool SpeculativeSampler::replayRejectionGraph(SpeculativeSamplerOutput& output,
         auto       copy_stream = graphs->copy_stream;
         while (copy_stream == main_stream)
             copy_stream = at::cuda::getStreamFromPool();
-        auto result = torch::empty({batch * static_cast<int64_t>(propose_step_ + 3)}, entry->result_d.options());
+        auto result = torch::empty({batch * static_cast<int64_t>(rejection_steps_ + 3)}, entry->result_d.options());
         C10_CUDA_CHECK(cudaMemcpyAsync(entry->masks_d.data_ptr(),
                                        entry->masks_h.data_ptr(),
                                        entry->masks_d.nbytes(),
@@ -289,8 +289,9 @@ bool SpeculativeSampler::replayRejectionGraph(SpeculativeSamplerOutput& output,
         auto*          verified_lengths = output_lengths + batch;
         auto*          do_sample        = entry->masks_d.data_ptr<bool>();
         auto*          force            = do_sample + found->first;
-        int            rows = batch, steps = propose_step_, vocab = graphs->vocab, stride = target.size(1);
-        bool           draft_point_mass = true, target_point_mass = true, finalize = true;
+        int            rows = batch, steps = rejection_steps_, vocab = graphs->vocab, stride = target.size(1);
+        int            neural_steps      = 0;
+        bool           target_point_mass = true, finalize = true;
         const int32_t* valid_lengths =
             valid_draft_lengths.defined() ? valid_draft_lengths.data_ptr<int32_t>() : nullptr;
         const int32_t* target_candidate_ids = nullptr;
@@ -308,7 +309,7 @@ bool SpeculativeSampler::replayRejectionGraph(SpeculativeSamplerOutput& output,
                                                &rows,
                                                &steps,
                                                &vocab,
-                                               &draft_point_mass,
+                                               &neural_steps,
                                                &target_point_mass,
                                                &force,
                                                &finalize,
@@ -330,12 +331,13 @@ bool SpeculativeSampler::replayRejectionGraph(SpeculativeSamplerOutput& output,
                                        cudaMemcpyDeviceToHost,
                                        copy_stream.stream()));
         c10::cuda::CUDACachingAllocator::recordStream(result.storage().data_ptr(), copy_stream);
-        output.accept_tokens = result.narrow(0, 0, token_count).view({batch, static_cast<int64_t>(propose_step_ + 1)});
+        output.accept_tokens =
+            result.narrow(0, 0, token_count).view({batch, static_cast<int64_t>(rejection_steps_ + 1)});
         output.accept_len    = result.narrow(0, token_count, batch);
         output.accept_tokens_cpu = entry->result_h.narrow(0, 0, token_count).view(output.accept_tokens.sizes());
         output.accept_len_cpu    = entry->result_h.narrow(0, token_count, batch);
         output.verified_draft_lengths_cpu = entry->result_h.narrow(0, token_count + batch, batch);
-        output.verified_draft_length      = valid_draft_lengths.defined() ? -1 : static_cast<int32_t>(propose_step_);
+        output.verified_draft_length      = valid_draft_lengths.defined() ? -1 : static_cast<int32_t>(rejection_steps_);
         entry->ready->record(copy_stream);
         entry->submitted = true;
         // A later logits cap may re-record the public completion event.
@@ -421,9 +423,32 @@ FastTopKSamplerOutput FastTopKSampler::forward(const torch::Tensor& logits, int 
     return output;
 }
 
+void SpeculativeSampler::appendDSparkNgramTail(SamplerOutput&       draft,
+                                               const torch::Tensor& tail_tokens,
+                                               const torch::Tensor& tail_lengths,
+                                               const torch::Tensor& tail_rates) {
+    const auto& ids   = draft.token_ids;
+    const auto& rates = draft.confidence_rates;
+    TORCH_CHECK(ids.defined() && ids.dim() == 2 && ids.scalar_type() == torch::kInt32 && rates.defined()
+                    && rates.sizes() == ids.sizes() && rates.scalar_type() == torch::kFloat32
+                    && rates.device() == ids.device(),
+                "DSpARK neural proposals and rates must be int32/FP32 [B,N]");
+    TORCH_CHECK(tail_tokens.dim() == 2 && tail_tokens.size(0) == ids.size(0) && tail_tokens.size(1) > 0
+                    && tail_tokens.scalar_type() == torch::kInt32 && tail_tokens.device() == ids.device()
+                    && tail_rates.sizes() == tail_tokens.sizes() && tail_rates.scalar_type() == torch::kFloat32
+                    && tail_rates.device() == ids.device() && tail_lengths.dim() == 1
+                    && tail_lengths.size(0) == ids.size(0) && tail_lengths.scalar_type() == torch::kInt32
+                    && tail_lengths.device() == ids.device(),
+                "DSpARK ngram requires tail tokens/rates [B,T] and hit lengths [B] on the proposal device");
+    draft.candidate_lengths = tail_lengths.clamp(0, tail_tokens.size(1)).add_(ids.size(1));
+    draft.token_ids         = torch::cat({ids, tail_tokens}, 1);
+    draft.confidence_rates  = torch::cat({rates, tail_rates}, 1);
+}
+
 torch::Tensor SpeculativeSampler::buildValidDraftLengths(const torch::Tensor& confidence_rates,
                                                          const torch::Tensor& stable_order_indices,
-                                                         int64_t              total_draft_budget) {
+                                                         int64_t              total_draft_budget,
+                                                         const torch::Tensor& candidate_lengths) {
     RTP_LLM_CHECK_WITH_INFO(confidence_rates.defined() && confidence_rates.dim() == 2
                                 && confidence_rates.scalar_type() == torch::kFloat32 && confidence_rates.is_contiguous()
                                 && (confidence_rates.device().is_cpu() || confidence_rates.is_cuda()),
@@ -439,11 +464,16 @@ torch::Tensor SpeculativeSampler::buildValidDraftLengths(const torch::Tensor& co
         "DSpARK prefix planner requires contiguous int64 [B] stable row indices on the rates device");
     RTP_LLM_CHECK_WITH_INFO(total_draft_budget >= 0 && total_draft_budget <= confidence_rates.numel(),
                             "DSpARK prefix planner budget must be between zero and B*gamma");
+    TORCH_CHECK(!candidate_lengths.defined()
+                    || (candidate_lengths.device() == confidence_rates.device()
+                        && candidate_lengths.scalar_type() == torch::kInt32 && candidate_lengths.dim() == 1
+                        && candidate_lengths.size(0) == batch_size && candidate_lengths.is_contiguous()),
+                "DSpARK candidate lengths must be contiguous int32 [B] on the rates device");
     const auto length_options = confidence_rates.options().dtype(torch::kInt32);
     if (batch_size == 0 || total_draft_budget == 0) {
         return torch::zeros({batch_size}, length_options);
     }
-    if (total_draft_budget == confidence_rates.numel()) {
+    if (!candidate_lengths.defined() && total_draft_budget == confidence_rates.numel()) {
         return torch::full({batch_size}, gamma, length_options);
     }
 
@@ -453,7 +483,12 @@ torch::Tensor SpeculativeSampler::buildValidDraftLengths(const torch::Tensor& co
     // Parallel cumprod may use different floating-point association at adjacent
     // positions. A prefix minimum prevents a rounded successor from overtaking
     // its predecessor. It reads only earlier scores, preserving causality.
-    auto scores = std::get<0>(clean.cumprod(1).cummin(1)).index_select(0, stable_order_indices);
+    auto scores = std::get<0>(clean.cumprod(1).cummin(1));
+    if (candidate_lengths.defined()) {
+        // Even a legal zero-confidence neural position must rank above every miss.
+        scores.masked_fill_(torch::arange(gamma, length_options) >= candidate_lengths.unsqueeze(1), -1.0f);
+    }
+    scores = scores.index_select(0, stable_order_indices);
     // Request-major flattening already orders ties by stable identity and then
     // position. A stable score sort preserves that order without epsilon keys.
     auto order    = torch::argsort(scores.reshape({-1}), /*stable=*/true, /*dim=*/0, /*descending=*/true);
@@ -1016,9 +1051,13 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
     torch::Device target_device = getTorchCudaDevice();
 
     int batch_size = streams.size();
+    const bool   tail         = draft_sampler_output.candidate_lengths.defined();
+    const size_t verify_steps = tail ? static_cast<size_t>(draft_sampler_output.token_ids.size(1)) : propose_step_;
+    TORCH_CHECK(!tail || (verify_steps > propose_step_ && draft_sampler_output.valid_draft_lengths.defined()),
+                "ngram rejection requires a planned bounded prefix");
 
     const auto& valid_draft_lengths     = draft_sampler_output.valid_draft_lengths;
-    sample_output.verified_draft_length = valid_draft_lengths.defined() ? -1 : static_cast<int32_t>(propose_step_);
+    sample_output.verified_draft_length = valid_draft_lengths.defined() ? -1 : static_cast<int32_t>(verify_steps);
     if (valid_draft_lengths.defined()) {
         RTP_LLM_CHECK_WITH_INFO(
             valid_draft_lengths.is_cuda()
@@ -1087,7 +1126,7 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
 
     // An undefined force mask retains the ordinary rejection path.
     auto          rand_options      = torch::TensorOptions().device(target_device).dtype(torch::kFloat);
-    torch::Tensor uniform_samples_d = torch::rand({(long)batch_size, (long)propose_step_ + 1}, rand_options);
+    torch::Tensor uniform_samples_d = torch::rand({(long)batch_size, (long)verify_steps + 1}, rand_options);
 
     // Override per-stream uniform samples when random_seed is set, so acceptance
     // is reproducible for a fixed seed.
@@ -1121,13 +1160,13 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
             } else {
                 auto gen = stream->getGenerator();
                 if (gen.defined()) {
-                    uniform_samples_d[idx] = torch::rand({(long)propose_step_ + 1}, gen, std::nullopt, rand_options);
+                    uniform_samples_d[idx] = torch::rand({(long)verify_steps + 1}, gen, std::nullopt, rand_options);
                 }
             }
             ++idx;
         }
         if (!counter_rows.empty()) {
-            const int64_t width     = static_cast<int64_t>(propose_step_) + 1;
+            const int64_t width     = static_cast<int64_t>(verify_steps) + 1;
             auto          host      = torch::empty({static_cast<int64_t>(counter_rows.size()), width},
                                      torch::TensorOptions().dtype(torch::kFloat).pinned_memory(true));
             auto          rows      = torch::empty({static_cast<int64_t>(counter_rows.size())},
@@ -1170,14 +1209,14 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
     // buffers on every path (forced rows included), so the zero inits are dead
     // stores; without it the legacy kernels/ops keep their zero-init contract.
     auto int_out_options      = torch::TensorOptions().device(target_device).dtype(torch::kInt32).requires_grad(false);
-    const int64_t token_count = static_cast<int64_t>(batch_size) * (propose_step_ + 1);
+    const int64_t token_count = static_cast<int64_t>(batch_size) * (verify_steps + 1);
     auto          result_d    = finalize_in_kernel ?
-                                    torch::empty({static_cast<int64_t>(batch_size) * (propose_step_ + 3)}, int_out_options) :
+                                    torch::empty({static_cast<int64_t>(batch_size) * (verify_steps + 3)}, int_out_options) :
                                     torch::Tensor();
     auto          output_token_ids_d =
         finalize_in_kernel ?
-                     result_d.narrow(0, 0, token_count).view({batch_size, static_cast<int64_t>(propose_step_ + 1)}) :
-                     torch::zeros({batch_size, static_cast<int64_t>(propose_step_ + 1)}, int_out_options);
+                     result_d.narrow(0, 0, token_count).view({batch_size, static_cast<int64_t>(verify_steps + 1)}) :
+                     torch::zeros({batch_size, static_cast<int64_t>(verify_steps + 1)}, int_out_options);
     auto output_accepted_token_num_d =
         finalize_in_kernel ? result_d.narrow(0, token_count, batch_size) : torch::zeros({batch_size}, int_out_options);
     auto verified_lengths_d =
@@ -1235,6 +1274,7 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
             draft_candidate_ids,
             target_candidate_ids,
             verified_lengths_d,
+            tail ? static_cast<int>(propose_step_) : -1,
         });
     }
 
@@ -1255,15 +1295,15 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
                 // Extract the bonus token at position propose_step for each batch item.
                 int64_t token_stride = target_token_ids_d_t.size(1);
                 auto    target_bonus_t =
-                    target_token_ids_d_t.reshape({(long)batch_size, (long)(propose_step_ + 1), token_stride});
-                auto target_bonus = target_bonus_t.select(1, propose_step_).select(1, token_stride - 1).unsqueeze(1);
+                    target_token_ids_d_t.reshape({(long)batch_size, (long)(verify_steps + 1), token_stride});
+                auto target_bonus = target_bonus_t.select(1, verify_steps).select(1, token_stride - 1).unsqueeze(1);
                 // forced_tokens: draft tokens [0..propose_step-1] + target bonus
                 auto forced_tokens = torch::cat({draft_token_ids_d_t, target_bonus}, 1);
                 auto force_mask_2d = force_mask.unsqueeze(1).expand_as(output_token_ids_d);
                 output_token_ids_d = torch::where(force_mask_2d, forced_tokens, output_token_ids_d);
                 output_accepted_token_num_d =
                     torch::where(force_mask,
-                                 torch::full_like(output_accepted_token_num_d, (int32_t)(propose_step_ + 1)),
+                                 torch::full_like(output_accepted_token_num_d, (int32_t)(verify_steps + 1)),
                                  output_accepted_token_num_d);
             }
         }

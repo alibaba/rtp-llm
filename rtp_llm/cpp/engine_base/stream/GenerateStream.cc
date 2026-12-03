@@ -1574,6 +1574,28 @@ void GenerateStream::setDecodePublicationCandidates(BatchKVCacheResource::Decode
     resource.decode_provisional_endpoints = std::move(candidates);
 }
 
+int GenerateStream::firstSpeculativeStopEnd(int old_seq_length) const {
+    const auto&   config = *generate_input_->generate_config;
+    const auto*   tokens = complete_token_ids_->data(0);
+    const int     end    = seqLength();
+    const int64_t first =
+        std::max<int64_t>(old_seq_length + 1, static_cast<int64_t>(inputLength()) + config.min_new_tokens);
+    const int eos = special_tokens_.eos_token_id;
+    for (int64_t pos = first; pos < end; ++pos) {
+        if ((!config.ignore_eos && tokens[pos - 1] == eos)
+            || std::any_of(config.stop_words_list.begin(), config.stop_words_list.end(), [&](const auto& word) {
+                   if (word.empty() || word.size() > static_cast<size_t>(pos)
+                       || (config.ignore_eos && word.size() == 1 && word.front() == eos)) {
+                       return false;
+                   }
+                   return std::equal(word.begin(), word.end(), tokens + pos - word.size());
+               })) {
+            return pos;
+        }
+    }
+    return end;
+}
+
 void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
     // Worker-thread MTP bookkeeping updates tokens/output and finish checks
     // before the next async dispatch. The speculative propose_step+1 window
@@ -1582,6 +1604,10 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
     std::lock_guard<std::mutex> lock(*mutex_);
     RTP_LLM_LOG_DEBUG("stream [%s] spec update", streamLogTag().c_str());
     is_context_stream_->store(false, std::memory_order_release);
+    // A later async round can finish after the terminal output is visible but before the scheduler commits FINISHED.
+    if (update_info.clip_at_first_stop && !update_info.force_update_info && generate_status_->checkFinished()) {
+        return;
+    }
     if (reportUpdateErrorWithoutLock(update_info.error_info)) {
         return;
     }
@@ -1619,6 +1645,13 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
                                "output token id:" + std::to_string(error_token_id)
                                    + " out of vocab size: " + std::to_string(vocab_size_));
         return;
+    }
+    const int packet_cached_end = seqLength() - 1;
+    if (update_info.clip_at_first_stop && seqLength() - old_seq_length > 1) {
+        // Tail verification can accept multiple tokens across a stop and max_new_tokens in the same packet.
+        // Restrict processors, KV ownership and logprobs to the first eligible stop. Reset the subsequent
+        // finish check to this endpoint so it cannot select an earlier stop below min_new_tokens.
+        complete_token_ids_->setSeqLength(firstSpeculativeStopEnd(old_seq_length));
     }
     num_new_tokens = std::max(0, seqLength() - old_seq_length);
 
@@ -1747,38 +1780,19 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
         if (unit && resource.dspark_release_computed_end) return;
         const size_t prefix = std::max(0, old_seq_length - 1);
         auto& candidates = resource.decode_provisional_endpoints;
-        if (finished && (unit || std::any_of(candidates.begin(), candidates.end(), [&](const auto& endpoint) {
-                                  return endpoint && endpoint->end > prefix && endpoint->end <= final_computed;
-                              }))) {
-            // Keep the normal output/termination path intact. At maxlen it can
-            // skip checking stops inside the speculative packet. A stop also
-            // limits what can be published, even when the output has advanced
-            // further according to the existing business logic.
-            const auto& config = *generate_input_->generate_config;
-            const auto* tokens = complete_token_ids_->data(0);
-            const int first = std::max(old_seq_length + 1, inputLength() + config.min_new_tokens);
-            const int eos = special_tokens_.eos_token_id;
-            for (int end = first; end < seqLength(); ++end) {
-                const bool is_stop = (!config.ignore_eos && tokens[end - 1] == eos)
-                    || std::any_of(config.stop_words_list.begin(), config.stop_words_list.end(), [&](const auto& word) {
-                        if (word.empty() || word.size() > static_cast<size_t>(end)
-                            || (config.ignore_eos && word.size() == 1 && word.front() == eos)) {
-                            return false;
-                        }
-                        return std::equal(word.begin(), word.end(), tokens + end - word.size());
-                    });
-                if (is_stop) {
-                    final_computed = end - 1;
-                    break;
-                }
-            }
+        if (finished && !update_info.clip_at_first_stop
+            && (unit || std::any_of(candidates.begin(), candidates.end(), [&](const auto& endpoint) {
+                    return endpoint && endpoint->end > prefix && endpoint->end <= final_computed;
+                }))) {
+            final_computed = firstSpeculativeStopEnd(old_seq_length) - 1;
         }
         if (unit) {
             // The original processor fence proves both writers. Record the
             // clipped end for release without scanning pages or enqueuing I/O.
             if (finished && hasEventWithoutLock(StreamEvents::GenerateDone) && !hasErrorWithoutLock()) {
                 resource.dspark_release_computed_end = final_computed;
-                resource.dspark_release_stop_clipped = nxt_cached_len > 0 && final_computed < static_cast<size_t>(nxt_cached_len);
+                resource.dspark_release_stop_clipped =
+                    packet_cached_end > 0 && final_computed < static_cast<size_t>(packet_cached_end);
             }
             return;
         }
@@ -2276,6 +2290,9 @@ int GenerateStream::reuseBlockSize() const {
 }
 
 void GenerateStream::setSeqLength(int seq_length) {
+    if (dspark_ngram_history_ && seq_length != seqLength()) {
+        dspark_ngram_history_.reset();
+    }
     complete_token_ids_->setSeqLength(seq_length);
 }
 
@@ -2298,6 +2315,7 @@ std::shared_ptr<AsyncContext> GenerateStream::takeLoadCompletionContext() {
 
 void GenerateStream::CopyOnWrite(const GenerateStream& other_stream, bool copy_loss, bool share) {
     RTP_LLM_PROFILE_SCOPE_DYNAMIC("GenerateStream::CopyOnWrite(copy_loss=%d, share=%d)", copy_loss, share);
+    dspark_ngram_history_.reset();
     complete_token_ids_ = make_shared<CompleteTokenIds>(*other_stream.complete_token_ids_, share);
     grpc_normal_device_state_pending_ =
         std::make_shared<std::atomic<bool>>(other_stream.hasGrpcNormalDeviceStatePending());

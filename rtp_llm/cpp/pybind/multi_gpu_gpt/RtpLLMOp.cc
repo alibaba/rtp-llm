@@ -241,6 +241,20 @@ EngineInitParams RtpLLMOp::initModel(py::object model, py::object engine_config,
         auto grpc_config            = engine_config.attr("grpc_config").cast<GrpcConfig>();
         auto grammar_config         = engine_config.attr("grammar_config").cast<GrammarConfig>();
 
+        if (sp_config.sp_dspark_ngram_mode != "off" || sp_config.sp_dspark_verify_max_draft_tokens != 0) {
+            sp_config.verifyDraftWidth();
+            if (sp_config.sp_dspark_ngram_mode == "tail_extend") {
+#if USING_CUDA
+                RTP_LLM_CHECK_WITH_INFO(
+                    sp_config.model_type == "deepseek_v41_dspark" && kv_cache_config.fp8_kv_cache
+                        && (pd_sep_config.role_type == RoleType::PREFILL
+                            || (pd_sep_config.role_type == RoleType::DECODE && parallelism_config.tp_size == 1)),
+                    "DSpARK ngram tail requires V4.1 FP8 KV cache and separate prefill / TP=1 decode");
+#else
+                RTP_LLM_CHECK_WITH_INFO(false, "DSpARK ngram tail requires CUDA");
+#endif
+            }
+        }
         if (sp_config.type == SP_TYPE_DSPARK) {
             sp_config.sp_dspark_draft_rows_by_batch = py::module_::import("rtp_llm.config.engine_config")
                                                           .attr("dspark_draft_rows_by_batch")(engine_config)

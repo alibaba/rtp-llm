@@ -159,6 +159,35 @@ TEST(DecodeRpcServerTest, shutdownClosesAndCountsExternalHttpRequests) {
     EXPECT_TRUE(server.waitForDrain(std::chrono::system_clock::now() + std::chrono::milliseconds(30)));
 }
 
+TEST(DecodeRpcServerTest, RejectsTailWidthBeforeAllocatingDecodeResources) {
+    // The real Decode admission handler has no executor or allocator in this fixture.
+    TestDecodeRpcService service;
+    int                  listen_port = 0;
+    grpc::ServerBuilder  builder;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &listen_port);
+    builder.RegisterService(&service);
+    auto server = builder.BuildAndStart();
+    ASSERT_TRUE(server);
+    auto stub = RpcService::NewStub(
+        grpc::CreateChannel("127.0.0.1:" + std::to_string(listen_port), grpc::InsecureChannelCredentials()));
+    for (const auto width : {7u, 8u}) {
+        grpc::ClientContext context;
+        auto                stream = stub->RemoteGenerate(&context);
+        GenerateRequestPB   request;
+        request.set_stage(RemoteStage::ALLOCATE);
+        request.set_dspark_tail_verify_width(width);
+        ASSERT_TRUE(stream->Write(request));
+        stream->WritesDone();
+        GenerateOutputsPB ack;
+        EXPECT_FALSE(stream->Read(&ack));
+        const auto status = stream->Finish();
+        EXPECT_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+        EXPECT_NE(status.error_message().find("prefill=" + std::to_string(width) + ", decode=0"), std::string::npos);
+    }
+    server->Shutdown();
+    server->Wait();
+}
+
 TEST(DecodeRpcServerTest, invalidPrefillOnlyUsesInvalidArgumentWithDetails) {
     TestDecodeRpcService service;
     int                  listen_port = 0;

@@ -116,6 +116,9 @@ public:
     // full-width rejection path. The physical draft/target strides stay gamma
     // and gamma+1; confidence never changes the sampled draft distribution.
     torch::Tensor valid_draft_lengths;
+    // Device int32 [B]. N neural proposals followed by this request's deterministic hits.
+    // Undefined when all physical draft columns are candidates.
+    torch::Tensor candidate_lengths;
 };
 
 struct SamplingLogprobs {

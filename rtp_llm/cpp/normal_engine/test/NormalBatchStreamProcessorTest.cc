@@ -629,6 +629,23 @@ TEST_F(NormalBatchStreamProcessorTest, PrefillRetainsHostMetadataWithDeviceInput
     }
 }
 
+TEST_F(NormalBatchStreamProcessorTest, DSparkTailReservesVerifyWidthAndPreservesCacheIdentity) {
+    SpeculativeExecutionConfig config;
+    config.type                      = SP_TYPE_DSPARK;
+    config.gen_num_per_cycle         = 5;
+    config.sp_dspark_confidence_mode = "bounded";
+    config.sp_dspark_verify_mode     = "packed";
+    config.sp_dspark_verify_budget   = 3.4;
+    auto cache_identity              = config.to_string();
+    EXPECT_EQ(config.speculativeReserveStep(), 15);
+    config.sp_dspark_ngram_mode = "tail_extend";
+    EXPECT_EQ(config.verifyDraftWidth(), 8);
+    EXPECT_EQ(config.speculativeReserveStep(), 24);
+    config.sp_dspark_verify_max_draft_tokens = 7;
+    EXPECT_EQ(config.speculativeReserveStep(), 21);
+    EXPECT_EQ(config.to_string(), cache_identity);
+}
+
 TEST_F(NormalBatchStreamProcessorTest, testSpeculativeReserveStepFormula) {
     SpeculativeExecutionConfig config;
     config.type = SP_TYPE_NONE;

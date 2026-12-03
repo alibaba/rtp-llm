@@ -20,6 +20,7 @@
 #include "rtp_llm/cpp/models/logits_processor/SpecLogitsVerifyRunner.h"
 #include "rtp_llm/cpp/normal_engine/speculative/SpeculativeSampler.h"
 #include "rtp_llm/cpp/normal_engine/speculative/DSparkAdaptiveBudget.h"
+#include "rtp_llm/cpp/normal_engine/speculative/DSparkNgramPool.h"
 
 namespace rtp_llm {
 
@@ -45,7 +46,8 @@ public:
                          std::unique_ptr<ProposeModelEngineInitParams>& propose_params,
                          const std::shared_ptr<KVCacheManager>&         cache_manager,
                          MlaOpsType                                     mla_ops_type       = MlaOpsType::AUTO,
-                         int32_t                                        kv_cache_group_num = 1);
+                         int32_t                                        kv_cache_group_num = 1,
+                         std::shared_ptr<DSparkNgramPool>               dspark_ngram_pool  = nullptr);
 
     absl::Status process(const std::list<GenerateStreamPtr>& streams, int64_t schedule_time_us = 0) override;
 
@@ -78,6 +80,9 @@ public:
     }
 
 public:
+    static std::shared_ptr<DSparkNgramPool> createDSparkNgramPool(const EngineInitParams& params);
+    void                                    stageDSparkNgramPrompt(const GenerateStreamPtr& stream) const;
+    void                                    admitDSparkNgramHistory(const GenerateStreamPtr& stream) const;
     static GenerateStreamPtr createMinFakePrefillStream(int                    max_new_tokens,
                                                         const ModelConfig&     model_config,
                                                         const RuntimeConfig&   runtime_config,
@@ -163,6 +168,7 @@ protected:
         int64_t                           draft_budget = -1;
         std::optional<DSparkCapacityPlan> capacity;
         std::vector<int64_t>              stable_order;
+        DSparkNgramRound                  ngram;
         // Adaptive observations preserve proposal row identities even if the
         // scheduler reorders or retires streams before the D2H copy completes.
         std::vector<int64_t>          request_ids;
@@ -319,6 +325,10 @@ private:
     DataType data_type_;
     size_t   hidden_size_;
     size_t   propose_step_;
+    size_t                           verify_width_;
+    bool                             dspark_ngram_tail_ = false;
+    std::shared_ptr<DSparkNgramPool> dspark_ngram_pool_;
+
     // Fixed-width block diffusion: one draft forward emits gamma proposals;
     // unlike MTP there is no autoregressive draft loop or hidden-state chain.
     bool is_dspark_ = false;
@@ -374,6 +384,7 @@ private:
         torch::Tensor                 accept_len_sum_cpu;
         torch::Tensor                 accept_len_rows_gpu;
         torch::Tensor                 accept_len_rows_cpu;
+        int                           ngram_rate_bank = -1;
         torch::Tensor                 confidence_gpu;
         torch::Tensor                 confidence_cpu;
         torch::Tensor                 confidence_lengths_cpu;

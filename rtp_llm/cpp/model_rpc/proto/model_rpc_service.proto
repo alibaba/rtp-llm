@@ -439,6 +439,8 @@ message GenerateOutputsPB {
     RpcErrorPB error_info = 9;
     // Advertised only by the Decode ALLOCATE response.
     bool supports_prefill_completion = 10;
+    // Decode echoes its admitted DSpARK tail verification width in ALLOCATE.
+    uint32 dspark_tail_verify_width = 11;
 }
 
 // return to python client
@@ -518,6 +520,8 @@ message GenerateRequestPB {
     repeated MultimodalCacheSpanPB multimodal_cache_spans = 12;
     reserved 13;
     reserved "prefill_kv_handoff";
+    // ALLOCATE only. Zero keeps the historical protocol for engines without a tail.
+    uint32 dspark_tail_verify_width = 14;
 }
 
 // In the TP case, the decode master broadcasts to decode workers.
