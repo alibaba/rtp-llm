@@ -528,8 +528,10 @@ class FrontendServer(object):
             format_e = format_exception(e)
             logging.warning(
                 "Frontend streaming failure: request_id=%s http_status=200 error_code=%s error_name=%s message=%s",
-                request.get(request_id_field_name), format_e.get("error_code"),
-                format_e.get("error_code_str"), format_e.get("message"),
+                request.get(request_id_field_name),
+                format_e.get("error_code"),
+                format_e.get("error_code_str"),
+                format_e.get("message"),
             )
             self._access_logger.log_exception_access(request, e, format_e)
             kmonitor.report(
@@ -771,7 +773,9 @@ class FrontendServer(object):
                 request.extra_configs is None or request.extra_configs.aux_info
             )
             request_dict[request_id_field_name] = request_id
-            rep = await self._infer_wrap(request_dict, raw_request, generate_call)
+            rep = await self._infer_wrap(
+                request_dict, raw_request, generate_call, openai_done=True
+            )
         except BaseException as e:
             if trace_state is not None:
                 # re-raise ends in FastAPI's generic exception handler -> 500
@@ -971,8 +975,10 @@ class FrontendServer(object):
         error_code_str = exception_json.get("error_code_str", "")
         logging.warning(
             "Frontend failure: request_id=%s http_status=500 error_code=%s error_name=%s message=%s",
-            request.get(request_id_field_name), exception_json.get("error_code"),
-            error_code_str, exception_json.get("message"),
+            request.get(request_id_field_name),
+            exception_json.get("error_code"),
+            error_code_str,
+            exception_json.get("message"),
         )
         if isinstance(e, ConcurrencyException):
             kmonitor.report(AccMetrics.CONFLICT_QPS_METRIC, 1, metric_tags)

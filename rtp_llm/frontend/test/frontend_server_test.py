@@ -19,7 +19,14 @@ from rtp_llm.cpp.model_rpc.model_rpc_client import (
 )
 from rtp_llm.frontend.frontend_server import FrontendServer
 from rtp_llm.metrics import AccMetrics, GaugeMetrics
-from rtp_llm.openai.api_datatype import ChatCompletionRequest, FinisheReason
+from rtp_llm.openai.api_datatype import (
+    ChatCompletionRequest,
+    ChatCompletionResponseStreamChoice,
+    ChatCompletionStreamResponse,
+    DeltaMessage,
+    FinisheReason,
+    UsageInfo,
+)
 from rtp_llm.ops import RoleType
 from rtp_llm.server.misc import format_client_exception, format_exception
 from rtp_llm.structure.request_constants import request_id_field_name
@@ -257,14 +264,19 @@ class FrontendServerTest(TestCase):
         worker.batch_infer = AsyncMock(return_value=FakePipelinResponse(res="batch"))
         self.frontend_server._frontend_worker = worker
         controller = self.frontend_server._global_controller
-        with patch("rtp_llm.utils.concurrency_controller.time.time_ns", return_value=1_800_000_000_000_000_000):
+        with patch(
+            "rtp_llm.utils.concurrency_controller.time.time_ns",
+            return_value=1_800_000_000_000_000_000,
+        ):
             for count in (4097, 2):
                 asyncio.run(
                     self.frontend_server.batch_infer(
                         {"prompt_batch": ["hello"] * count}, FakeRawRequest()
                     )
                 )
-            single_id = self.frontend_server._request_id_for_slot(controller.increment())
+            single_id = self.frontend_server._request_id_for_slot(
+                controller.increment()
+            )
             controller.decrement()
         ids = [
             request_id
@@ -1461,7 +1473,10 @@ class FrontendServerTest(TestCase):
                     CompleteResponseAsyncGenerator.get_last_value,
                 )
 
-        async def fake_infer_wrap(request_dict, raw_request, generate_call):
+        async def fake_infer_wrap(
+            request_dict, raw_request, generate_call, *, openai_done
+        ):
+            self.assertTrue(openai_done)
             captured["request_dict"] = request_dict
             captured["response"] = await generate_call(
                 SimpleNamespace(observe_tps=lambda response: None)
@@ -1491,8 +1506,76 @@ class FrontendServerTest(TestCase):
                 self.assertFalse(captured["request_dict"]["stream"])
                 self.assertEqual(captured["metric_tags"]["priority"], "70")
 
+    def test_chat_stream_sends_done_after_terminal_event_only_on_success(self):
+        self.frontend_server._frontend_worker.is_streaming = lambda request: request[
+            "stream"
+        ]
+
+        async def collect(fail):
+            async def stream():
+                yield ChatCompletionStreamResponse(
+                    choices=[
+                        ChatCompletionResponseStreamChoice(
+                            index=0, delta=DeltaMessage(content="hello")
+                        )
+                    ]
+                )
+                if fail:
+                    raise RuntimeError("incomplete chat stream")
+                yield ChatCompletionStreamResponse(
+                    choices=[
+                        ChatCompletionResponseStreamChoice(
+                            index=0,
+                            delta=DeltaMessage(),
+                            finish_reason=FinisheReason.tool_calls,
+                        )
+                    ],
+                    usage=UsageInfo(
+                        prompt_tokens=5, total_tokens=6, completion_tokens=1
+                    ),
+                )
+
+            endpoint = SimpleNamespace(
+                model_name="test",
+                chat_completion_async=AsyncMock(
+                    return_value=CompleteResponseAsyncGenerator(
+                        stream(), CompleteResponseAsyncGenerator.get_last_value
+                    )
+                ),
+            )
+            controller = MagicMock()
+            controller.increment.return_value = 21
+            with (
+                patch.object(self.frontend_server, "_openai_endpoint", endpoint),
+                patch.object(self.frontend_server, "_global_controller", controller),
+            ):
+                response = await self.frontend_server.chat_completion(
+                    ChatCompletionRequest(
+                        messages=[{"role": "user", "content": "hello"}], stream=True
+                    ),
+                    FakeRawRequest(),
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.media_type, "text/event-stream")
+                events = [event async for event in response.body_iterator]
+            controller.decrement.assert_called_once_with()
+            return events
+
+        events = asyncio.run(collect(fail=False))
+        self.assertEqual(len(events), 3)
+        self.assertEqual(events[-1], "data: [DONE]\r\n\r\n")
+        terminal = json.loads(events[-2][6:])
+        self.assertEqual(terminal["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(terminal["usage"]["completion_tokens"], 1)
+
+        incomplete = asyncio.run(collect(fail=True))
+        self.assertEqual(len(incomplete), 2)
+        self.assertIn("error_code", json.loads(incomplete[-1][6:]))
+        self.assertNotIn("data: [DONE]\r\n\r\n", incomplete)
+
     def test_chat_extra_config_aux_info_false_is_preserved(self):
-        async def infer(request_dict, raw_request, generate_call):
+        async def infer(request_dict, raw_request, generate_call, *, openai_done):
+            self.assertTrue(openai_done)
             self.assertFalse(FrontendServer._request_aux_info_enabled(request_dict))
             return ORJSONResponse({"ok": True})
 
@@ -1656,7 +1739,7 @@ class FrontendServerTest(TestCase):
                 _response(), CompleteResponseAsyncGenerator.get_last_value
             )
             stream = self.frontend_server.stream_response(
-                {"stream": True, request_id_field_name: 1}, response
+                {"stream": True, request_id_field_name: 1}, response, openai_done=True
             )
             self.assertIn("first", await stream.__anext__())
             await stream.aclose()
@@ -1691,7 +1774,8 @@ class FrontendServerTest(TestCase):
         original_impl = self.frontend_server._infer_impl
         original_endpoint = self.frontend_server._openai_endpoint
 
-        async def _boom(req, raw_request, generate_call):
+        async def _boom(req, raw_request, generate_call, *, openai_done):
+            self.assertTrue(openai_done)
             raise RuntimeError("engine exploded")
 
         self.frontend_server._infer_impl = _boom
@@ -1778,11 +1862,13 @@ class FrontendServerTest(TestCase):
             num_return_sequences=1,
             can_use_pd_separation=True,
         )
-        self.assertIs(_selected_pd_separation(RoleType.PREFILL, pd_config, False), False)
-        self.assertIs(_selected_pd_separation(RoleType.PDFUSION, pd_config, False), False)
         self.assertIs(
-            _selected_pd_separation(RoleType.DECODE, pd_config, False), True
+            _selected_pd_separation(RoleType.PREFILL, pd_config, False), False
         )
+        self.assertIs(
+            _selected_pd_separation(RoleType.PDFUSION, pd_config, False), False
+        )
+        self.assertIs(_selected_pd_separation(RoleType.DECODE, pd_config, False), True)
         self.assertIsNone(_selected_pd_separation(None, pd_config, False))
 
         fallback_updates = (
