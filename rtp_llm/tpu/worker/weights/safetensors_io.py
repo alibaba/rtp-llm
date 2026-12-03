@@ -280,12 +280,24 @@ def _serve_shard_lru_dir(
         def log_message(self, fmt: str, *args: Any) -> None:
             del fmt, args
         def _serve(self, send_body: bool) -> None:
-            rel = urllib.parse.unquote(self.path.split("?", 1)[0]).lstrip("/")
-            parts = [p for p in Path(rel).parts if p]
-            if not rel or not parts or any(p.startswith(".") or p in ("..", ".") for p in parts) or rel.endswith(meta_suf):
+            raw_rel = urllib.parse.unquote(self.path.split("?", 1)[0]).lstrip("/")
+            if not raw_rel or raw_rel.endswith("/") or "\x00" in raw_rel or "\\" in raw_rel or raw_rel.endswith(meta_suf):
                 self.send_error(404)
                 return
-            cand = (root / rel).resolve()
+            parts = raw_rel.split("/")
+            if not parts or any(not p or p.startswith(".") or p in (".", "..") or p.endswith(meta_suf) for p in parts):
+                self.send_error(404)
+                return
+            cur = root
+            for part in parts:
+                nxt: Optional[Path] = None
+                with contextlib.suppress(OSError):
+                    nxt = next((p for p in cur.iterdir() if p.name == part), None)
+                if nxt is None:
+                    self.send_error(404)
+                    return
+                cur = nxt
+            cand = cur.resolve()
             if not cand.is_relative_to(root) or not cand.is_file():
                 self.send_error(404)
                 return

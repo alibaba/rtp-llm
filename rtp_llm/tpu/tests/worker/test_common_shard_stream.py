@@ -617,3 +617,53 @@ def test_spmd_runner_bucketed_future_map_zero_recompile(monkeypatch) -> None:
         )
     assert upd_jit._cache_size() == 2 and res_jit._cache_size() == 2
     assert len(spmd_runner._PAD_1D_JIT_CACHE) == pad_before
+
+
+def test_shard_lru_server_path_injection_and_range_guards(tmp_path: Path) -> None:
+    import http.client
+
+    peer_root = tmp_path / "peer_root"
+    ns_dir = peer_root / "ns_sec"
+    ns_dir.mkdir(parents=True)
+    payload = b"0123456789abcdef"
+    (ns_dir / "s0.safetensors").write_bytes(payload)
+    (ns_dir / ".hidden").write_bytes(b"secret")
+    (ns_dir / "s0.safetensors.lock").write_bytes(b"lock")
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"outside")
+    (ns_dir / "escape.safetensors").symlink_to(outside)
+
+    srv, _, peer_url = rc.start_shard_lru_server(peer_root, host="127.0.0.1", port=0)
+    host_port = peer_url.split("://", 1)[1]
+    try:
+        def _req(method: str, req_path: str, headers: Dict[str, str] | None = None) -> tuple[int, bytes, str | None]:
+            conn = http.client.HTTPConnection(host_port, timeout=5.0)
+            try:
+                conn.request(method, req_path, headers=headers or {})
+                resp = conn.getresponse()
+                body = resp.read()
+                return resp.status, body, resp.getheader("Content-Range")
+            finally:
+                conn.close()
+
+        assert _req("GET", "/ns_sec/s0.safetensors")[:2] == (200, payload)
+        assert _req("GET", "/ns_sec/s0.safetensors?token=ok", {"Range": "bytes=4-9"}) == (206, payload[4:10], "bytes 4-9/16")
+        assert _req("HEAD", "/ns_sec/s0.safetensors", {"Range": "bytes=0-3"}) == (206, b"", "bytes 0-3/16")
+
+        for bad_path in (
+            "/../etc/passwd",
+            "/%2e%2e/etc/passwd",
+            "/ns_sec/s0.safetensors%00.bin",
+            "/ns_sec/.hidden",
+            "/ns_sec/s0.safetensors.lock",
+            "/ns_sec\\..\\outside.bin",
+            "/%5c..%5coutside.bin",
+            "/ns_sec/escape.safetensors",
+            "/ns_sec/s0.safetensors/",
+            "/ns_sec/s0.safetensors/sub",
+        ):
+            status, _, _ = _req("GET", bad_path)
+            assert status == 404, f"expected 404 for {bad_path!r}, got {status}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
