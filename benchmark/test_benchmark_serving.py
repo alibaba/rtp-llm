@@ -233,7 +233,7 @@ class BenchmarkServingAsyncTest(unittest.IsolatedAsyncioTestCase):
         async def handle_chat(request: web.Request) -> web.StreamResponse:
             received_requests.append(
                 {
-                    "auth": request.headers.get("Authorization"),
+                    "auth": request.headers["Authorization"],
                     "body": await request.json(),
                 }
             )
@@ -371,8 +371,8 @@ class BenchmarkServingAsyncTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(metric.itl), 1)
             self.assertGreater(metric.ttft, 0.03)
             self.assertLess(metric.ttft, metric.latency)
-            self.assertEqual(received_headers.get("anthropic-version"), "2023-06-01")
-            self.assertEqual(received_headers.get("x-api-key"), "ak-secret")
+            self.assertEqual(received_headers["anthropic-version"], "2023-06-01")
+            self.assertEqual(received_headers["x-api-key"], "ak-secret")
         finally:
             await runner.cleanup()
 
@@ -531,6 +531,46 @@ class BenchmarkServingAsyncTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 async for _ in benchmark_serving.get_request([("hi", 3, 5)], 0.0):
                     pass
+        finally:
+            await runner.cleanup()
+
+    async def test_semaphore_wait_excluded_from_latency_and_ttft(self):
+        async def handle_chat(request: web.Request) -> web.StreamResponse:
+            body = await request.json()
+            prompt = body["messages"][0]["content"]
+            if prompt == "req1":
+                await asyncio.sleep(0.15)
+            resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(request)
+            await resp.write(
+                b'data: {"choices":[{"index":0,"delta":{"content":"ok"}}]}\n\n'
+            )
+            await resp.write(b"data: [DONE]\n\n")
+            await resp.write_eof()
+            return resp
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", handle_chat)
+        runner, port = await self._start_server(app)
+        try:
+            api_url = benchmark_serving.build_api_url("openai-chat", "127.0.0.1", port)
+            results = await benchmark_serving.benchmark(
+                backend="openai-chat",
+                api_url=api_url,
+                input_requests=[("req1", 4, 4), ("req2", 4, 4)],
+                best_of=1,
+                use_beam_search=False,
+                request_rate=float("inf"),
+                max_batch_size=1,
+                stream=True,
+                retry_backoff=0.01,
+            )
+            self.assertEqual(len(results), 2)
+            self.assertTrue(results[0].success)
+            self.assertTrue(results[1].success)
+            self.assertGreater(results[0].ttft, 0.10)
+            self.assertLess(results[1].ttft, 0.08)
+            self.assertLess(results[1].latency, 0.08)
         finally:
             await runner.cleanup()
 

@@ -258,41 +258,58 @@ def build_request_payload(
     raise ValueError(f"Unknown backend: {backend}")
 
 
+def _openai_choice_has_token(choice: Dict[str, Any]) -> bool:
+    if "delta" not in choice or not choice["delta"]:
+        return False
+    delta = choice["delta"]
+    return any(
+        k in delta and delta[k]
+        for k in ("content", "reasoning_content", "tool_calls")
+    )
+
+
+def _extract_usage_int(payload: Dict[str, Any], token_key: str) -> Optional[int]:
+    if "usage" not in payload or payload["usage"] is None:
+        return None
+    usage = payload["usage"]
+    if token_key not in usage or usage[token_key] is None:
+        return None
+    return int(usage[token_key])
+
+
 def _extract_openai_sse_chunk(data: Dict[str, Any]) -> Tuple[bool, Optional[int]]:
     """Inspect an OpenAI chat streaming chunk for token activity and completion usage."""
     if "error" in data:
         raise RuntimeError(f"Server returned SSE error: {data['error']}")
 
     has_token = False
-    for choice in data.get("choices") or ():
-        delta = choice.get("delta") or {}
-        if delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls"):
-            has_token = True
-            break
+    if "choices" in data and data["choices"]:
+        has_token = any(_openai_choice_has_token(choice) for choice in data["choices"])
 
-    usage = data.get("usage") or {}
-    completion_tokens = usage.get("completion_tokens")
-    usage_tokens = int(completion_tokens) if completion_tokens is not None else None
-    return has_token, usage_tokens
+    return has_token, _extract_usage_int(data, "completion_tokens")
 
 
 def _extract_anthropic_sse_chunk(data: Dict[str, Any]) -> Tuple[bool, Optional[int]]:
     """Inspect an Anthropic Messages SSE payload for token activity and output usage."""
-    event_type = data.get("type")
+    if "type" not in data:
+        return False, None
+
+    event_type = data["type"]
     if event_type == "error":
-        raise RuntimeError(f"Server returned SSE error: {data.get('error', data)}")
+        err = data["error"] if "error" in data else data
+        raise RuntimeError(f"Server returned SSE error: {err}")
 
     if event_type == "content_block_delta":
-        delta = data.get("delta") or {}
-        has_token = bool(
-            delta.get("text") or delta.get("thinking") or delta.get("partial_json")
+        if "delta" not in data or not data["delta"]:
+            return False, None
+        delta = data["delta"]
+        has_token = any(
+            k in delta and delta[k] for k in ("text", "thinking", "partial_json")
         )
         return has_token, None
 
     if event_type == "message_delta":
-        usage = data.get("usage") or {}
-        output_tokens = usage.get("output_tokens")
-        return False, int(output_tokens) if output_tokens is not None else None
+        return False, _extract_usage_int(data, "output_tokens")
 
     return False, None
 
@@ -344,7 +361,7 @@ def _process_sse_line(
             state.itl.append(now - state.last_token_time)
         state.last_token_time = now
 
-    return data.get("type") == "message_stop"
+    return "type" in data and data["type"] == "message_stop"
 
 
 async def _read_sse_stream(
@@ -391,10 +408,6 @@ async def _execute_single_attempt(
 
         raw_body = await response.read()
         output = json.loads(raw_body.decode("utf-8"))
-        if not isinstance(output, dict):
-            raise RuntimeError(
-                f"Expected JSON object response, got {type(output).__name__}"
-            )
         if "error" in output or "error_code" in output:
             raise RuntimeError(f"Server error payload: {output}")
 
@@ -406,13 +419,10 @@ def _extract_non_streaming_output_tokens(
     backend: str,
     output: Dict[str, Any],
 ) -> Optional[int]:
-    usage = output.get("usage")
-    if not isinstance(usage, dict):
-        return None
-    if backend == "openai-chat" and usage.get("completion_tokens") is not None:
-        return int(usage["completion_tokens"])
-    if backend == "anthropic-messages" and usage.get("output_tokens") is not None:
-        return int(usage["output_tokens"])
+    if backend == "openai-chat":
+        return _extract_usage_int(output, "completion_tokens")
+    if backend == "anthropic-messages":
+        return _extract_usage_int(output, "output_tokens")
     return None
 
 
@@ -491,9 +501,9 @@ async def _run_request_with_retries(
     attempts = max(1, max_retries + 1)
 
     for attempt in range(attempts):
-        request_start_time = time.perf_counter()
         try:
             async with sem:
+                request_start_time = time.perf_counter()
                 ttft, itl, usage_tokens = await _execute_single_attempt(
                     session=session,
                     backend=backend,
@@ -503,7 +513,7 @@ async def _run_request_with_retries(
                     use_stream=use_stream,
                     request_start_time=request_start_time,
                 )
-            request_latency = time.perf_counter() - request_start_time
+                request_latency = time.perf_counter() - request_start_time
             resolved_output_len = usage_tokens if usage_tokens is not None else output_len
             if pbar is not None:
                 pbar.update(1)
@@ -669,11 +679,11 @@ def print_metrics(summary: Dict[str, Any]) -> None:
     _print_percentile_row("End-to-end latency", summary["latency_ms"])
     _print_percentile_row("Latency per token", summary["per_token_latency_ms"])
     _print_percentile_row("Latency per output token", summary["per_output_token_latency_ms"])
-    if summary.get("ttft_ms") is not None:
+    if "ttft_ms" in summary and summary["ttft_ms"] is not None:
         _print_percentile_row("TTFT", summary["ttft_ms"])
-    if summary.get("tpot_ms") is not None:
+    if "tpot_ms" in summary and summary["tpot_ms"] is not None:
         _print_percentile_row("TPOT", summary["tpot_ms"])
-    if summary.get("itl_ms") is not None:
+    if "itl_ms" in summary and summary["itl_ms"] is not None:
         _print_percentile_row("ITL", summary["itl_ms"])
     print(f"input token Throughput: {summary['input_tokens_per_s']:.2f} tokens/s")
     print(f"output token Throughput: {summary['output_tokens_per_s']:.2f} tokens/s")
@@ -683,7 +693,7 @@ def print_metrics(summary: Dict[str, Any]) -> None:
 def _format_safe_args(args: argparse.Namespace) -> argparse.Namespace:
     """Return a copy of parsed args with sensitive credentials redacted for logging."""
     safe_dict = dict(vars(args))
-    if safe_dict.get("api_key"):
+    if "api_key" in safe_dict and safe_dict["api_key"]:
         safe_dict["api_key"] = "***"
     return argparse.Namespace(**safe_dict)
 
