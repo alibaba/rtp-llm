@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+
 #include "rtp_llm/cpp/cache/connector/p2p/plan/KVCacheTransferPlanner.h"
 #include "rtp_llm/cpp/model_rpc/proto/model_rpc_service.pb.h"
 
@@ -64,14 +66,14 @@ inline bool decodeP2PShardLayout(const P2PShardLayoutPB& pb, RoleType role, Shar
         || pb.prefill_cp_size() < 0 || pb.cache_key_tokens_per_block() == 0) {
         return false;
     }
-    layout.pc.tp_size                            = pb.tp_size();
-    layout.pc.role_type                          = role;
-    layout.pc.prefill_cp_config.method           = static_cast<CPRotateMethod>(pb.cp_method());
-    layout.pc.prefill_cp_config.kv_cache_sharded = pb.kv_cache_sharded();
-    layout.pc.prefill_cp_config.prefill_cp_size  = pb.prefill_cp_size();
-    layout.cache_key_tokens_per_block            = pb.cache_key_tokens_per_block();
-    layout.use_group_cache_transfer_policy       = pb.use_group_cache_transfer_policy();
-    layout.use_mla                               = pb.use_mla();
+    layout.pc.tp_size                              = pb.tp_size();
+    layout.pc.role_type                            = role;
+    layout.pc.prefill_cp_config.method             = static_cast<CPRotateMethod>(pb.cp_method());
+    layout.pc.prefill_cp_config.kv_cache_sharded   = pb.kv_cache_sharded();
+    layout.pc.prefill_cp_config.prefill_cp_size    = pb.prefill_cp_size();
+    layout.cache_key_tokens_per_block              = pb.cache_key_tokens_per_block();
+    layout.use_group_cache_transfer_policy         = pb.use_group_cache_transfer_policy();
+    layout.use_mla                                 = pb.use_mla();
     layout.local_full_page_rr                      = pb.local_full_page_rr();
     layout.pc.prefill_cp_config.preserve_tp_layout = pb.preserve_tp_layout();
     for (const auto& g : pb.groups()) {
@@ -139,7 +141,32 @@ inline PlanResult planP2PPipelineTransfer(const std::string& prefill_payload,
                 ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
                           "missing or invalid P2P PP peer layout")};
     }
-    return KVCacheTransferPlanner::planStages(*prefill, *decode, unique_key);
+    // Coordinator-only pools (e.g. the DSpARK draft window) exist on the
+    // decode side alone and never receive prefill KV. Feeding them to the
+    // stage planner would demand a source layer that the prefill layout
+    // cannot have, so exclude any decode tag the prefill never announces.
+    std::vector<std::string> prefill_tags;
+    for (const auto& stage : prefill->stages) {
+        for (const auto& tags : stage.layer_tags) {
+            for (const auto& tag : tags) {
+                if (std::find(prefill_tags.begin(), prefill_tags.end(), tag) == prefill_tags.end()) {
+                    prefill_tags.push_back(tag);
+                }
+            }
+        }
+    }
+    std::vector<std::string> excluded_tags;
+    for (const auto& stage : decode->stages) {
+        for (const auto& tags : stage.layer_tags) {
+            for (const auto& tag : tags) {
+                if (std::find(prefill_tags.begin(), prefill_tags.end(), tag) == prefill_tags.end()
+                    && std::find(excluded_tags.begin(), excluded_tags.end(), tag) == excluded_tags.end()) {
+                    excluded_tags.push_back(tag);
+                }
+            }
+        }
+    }
+    return KVCacheTransferPlanner::planStages(*prefill, *decode, unique_key, excluded_tags);
 }
 
 }  // namespace rtp_llm

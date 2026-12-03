@@ -38,11 +38,11 @@ P2PConnectorSchedulerConfig normalizedSchedulerConfig(P2PConnectorSchedulerConfi
 }
 }  // namespace
 
-P2PSchedulerDecodeRead::P2PSchedulerDecodeRead(
-    P2PConnectorSchedulerConfig                config,
-    const kmonitor::MetricsReporterPtr&        metrics_reporter,
-    const std::shared_ptr<P2PBroadcastClient>& tp_broadcast_client):
-    config_(normalizedSchedulerConfig(std::move(config))), metrics_reporter_(metrics_reporter),
+P2PSchedulerDecodeRead::P2PSchedulerDecodeRead(P2PConnectorSchedulerConfig                config,
+                                               const kmonitor::MetricsReporterPtr&        metrics_reporter,
+                                               const std::shared_ptr<P2PBroadcastClient>& tp_broadcast_client):
+    config_(normalizedSchedulerConfig(std::move(config))),
+    metrics_reporter_(metrics_reporter),
     tp_broadcast_client_(tp_broadcast_client) {}
 
 P2PSchedulerDecodeRead::~P2PSchedulerDecodeRead() {
@@ -153,10 +153,13 @@ P2PSchedulerDecodeRead::buildDecodeRankRoutes(const TransferPlan&              p
     try {
         const auto& groups = resource.groupBlockIds();
         groups.validate();
-        if (!config_.topology || groups.size() != config_.topology->groupTags().size()) {
+        if (!config_.topology) {
             return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
-                             "decode route projection: resource group identity does not match topology");
+                             "decode route projection: missing transfer topology");
         }
+        // The request resource may carry coordinator-only pools (e.g. the DSpARK
+        // draft window) that no route targets; require every transfer tag to be
+        // present instead of demanding an exact group-count match.
         for (const auto& tag : config_.topology->groupTags()) {
             (void)groups.blockIds(tag);
         }
@@ -175,10 +178,10 @@ P2PSchedulerDecodeRead::buildDecodeRankRoutes(const TransferPlan&              p
         return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
                          "decode route projection: requested block window is out of range");
     }
-    const size_t window_begin  = static_cast<size_t>(block_range.first);
-    const size_t window_end    = block_range.second > 0 ?
-                                     std::min(logical_count, window_begin + static_cast<size_t>(block_range.second)) :
-                                     logical_count;
+    const size_t window_begin = static_cast<size_t>(block_range.first);
+    const size_t window_end   = block_range.second > 0 ?
+                                    std::min(logical_count, window_begin + static_cast<size_t>(block_range.second)) :
+                                    logical_count;
 
     const auto layout = ShardLayoutFactory::fromTopology(*config_.topology,
                                                          config_.parallelism_config,
@@ -281,20 +284,18 @@ void P2PSchedulerDecodeRead::cancel(const std::shared_ptr<P2PConnectorAsyncReadC
         try {
             context->cancel(tp_broadcast_client_);
         } catch (const std::exception& e) {
-            RTP_LLM_LOG_WARNING("P2P async read cancel failed, unique_key: %s, error: %s",
-                                context->uniqueKey().c_str(),
-                                e.what());
+            RTP_LLM_LOG_WARNING(
+                "P2P async read cancel failed, unique_key: %s, error: %s", context->uniqueKey().c_str(), e.what());
         } catch (...) {
             RTP_LLM_LOG_WARNING("P2P async read cancel failed, unique_key: %s", context->uniqueKey().c_str());
         }
     }
 }
 
-P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(
-    const KVCacheResourcePtr& resource,
-    const std::shared_ptr<Meta>& meta,
-    const std::pair<int, int>& block_range,
-    bool no_transfer) {
+P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(const KVCacheResourcePtr&    resource,
+                                                                          const std::shared_ptr<Meta>& meta,
+                                                                          const std::pair<int, int>&   block_range,
+                                                                          bool                         no_transfer) {
     if (!meta || !resource) {
         RTP_LLM_LOG_WARNING("asyncRead: meta or resource is null");
         return {nullptr, ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED, "meta or resource is null")};
@@ -323,9 +324,9 @@ P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(
     }
     // READ registration and StartLoad stay live while Prefill produces KV.
     const int64_t transfer_deadline_ms = request_deadline_ms;
-    const auto& prefill_addr    = routing->prefill_addr;
-    const int   prefill_tp_size = routing->prefill_tp_size;
-    const int   prefill_cp_size = routing->prefill_cp_size;
+    const auto&   prefill_addr         = routing->prefill_addr;
+    const int     prefill_tp_size      = routing->prefill_tp_size;
+    const int     prefill_cp_size      = routing->prefill_cp_size;
     const bool    pipeline = config_.parallelism_config.pp_size > 1 || !routing->prefill_pipeline_layout.empty();
 
     if (unique_key.empty()) {
@@ -358,11 +359,11 @@ P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(
     // 编排层：计算传输计划并投影成每个 worker 的 route 列表。route 现在**驱动执行**，
     // §2.1 那条「两侧 CP 必须相等」的硬拒因此删除 —— 非对称 CP 由 planner 的白名单
     // （dst.cpSize() ∈ {1, src.cpSize()}）判定，不再由这里一刀切。
-    P2PBroadcastClient::RankRoutes rank_routes;
+    P2PBroadcastClient::RankRoutes  rank_routes;
     std::vector<int>                active_route_ids;
     std::vector<PrefillRouteKeysPB> prefill_route_keys;
-    uint64_t                       plan_digest = 0;
-    const size_t                   worker_num  = config_.worker_grpc_addrs.size();
+    uint64_t                        plan_digest = 0;
+    const size_t                    worker_num  = config_.worker_grpc_addrs.size();
     if (!no_transfer) {
         const auto& pc = config_.parallelism_config;
         if (worker_num == 0
@@ -372,7 +373,7 @@ P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(
             return report_early_failure(
                 ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED, "invalid Decode worker list"));
         }
-        const auto plan_start_us     = currentTimeUs();
+        const auto plan_start_us = currentTimeUs();
         auto       plan = planFor(prefill_tp_size, prefill_cp_size, unique_key, routing->prefill_pipeline_layout);
         collector->decode_schedule_plan_cost_time_us = currentTimeUs() - plan_start_us;
         if (!plan->ok()) {
@@ -482,8 +483,8 @@ P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(
                     {ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED,
                      std::string("P2P kickoff failed after possible RPC dispatch: ") + error.what()});
             } catch (...) {
-                async_context->markKickoffUnconfirmed(
-                    {ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED, "P2P kickoff failed after possible RPC dispatch"});
+                async_context->markKickoffUnconfirmed({ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED,
+                                                       "P2P kickoff failed after possible RPC dispatch"});
             }
         },
         /*isBlocked=*/false,
@@ -527,16 +528,16 @@ P2PSchedulerDecodeRead::startAsyncReadCalls(int64_t                             
 
     const int64_t entry_us = currentTimeUs();
     RTP_LLM_LOG_DEBUG("[PD-DIAG] startAsyncReadCalls entry, unique_key=%s, prefill=%s:%u, timestamp_us=%ld",
-                     unique_key.c_str(),
-                     prefill_ip.c_str(),
-                     prefill_port,
-                     entry_us);
+                      unique_key.c_str(),
+                      prefill_ip.c_str(),
+                      prefill_port,
+                      entry_us);
 
     // Measure dynamic Prefill RPC submission separately from fixed-peer READ
     // dispatch. Fixed worker channels are pinned at init; a first Prefill
     // channel creation can still delay kickoff publication. Cancellation must
     // progress on the independent control pool during that delay.
-    const int64_t server_load_start_us = currentTimeUs();
+    const int64_t server_load_start_us               = currentTimeUs();
     auto          server_call_result                 = server_caller_->load(request_id,
                                                    prefill_ip,
                                                    prefill_port,
@@ -567,7 +568,7 @@ P2PSchedulerDecodeRead::startAsyncReadCalls(int64_t                             
         return std::nullopt;
     }
 
-    const int64_t broadcast_start_us = currentTimeUs();
+    const int64_t                               broadcast_start_us = currentTimeUs();
     std::shared_ptr<P2PBroadcastClient::Result> tp_sync_result;
     // A Prefill channel may have stalled past the local deadline. Bind its
     // result for cancellation, but skip the Decode READ dispatch.
@@ -600,8 +601,8 @@ P2PSchedulerDecodeRead::startAsyncReadCalls(int64_t                             
         collector->decode_schedule_success = false;
         RTP_LLM_LOG_WARNING("asyncRead: broadcast failed");
         server_call_result->cancel();
-        context.markKickoffUnconfirmed({ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED,
-                                        "failed to submit Decode READ broadcast"});
+        context.markKickoffUnconfirmed(
+            {ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED, "failed to submit Decode READ broadcast"});
         return std::nullopt;
     }
 

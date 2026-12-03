@@ -66,23 +66,33 @@ from rtp_llm.models_py.modules.minimax_m3pro.mxfp8_linear import (
     quantize_activation,
 )
 
-
-
 if TYPE_CHECKING:
-    from rtp_llm.models_py.modules.minimax_m3pro.cp_cache import M3ProShardedPrefillCache
+    from rtp_llm.models_py.modules.minimax_m3pro.cp_cache import (
+        M3ProShardedPrefillCache,
+    )
 
 
 _CP_FUSED_MAIN_Q = os.environ.get("M3PRO_CP_FUSED_MAIN_Q") == "1"
-_CP_PREFILL_PAIR_QUERY_ORDER = os.environ.get("M3PRO_CP_PREFILL_PAIR_QUERY_ORDER") == "1"
+_CP_PREFILL_PAIR_QUERY_ORDER = (
+    os.environ.get("M3PRO_CP_PREFILL_PAIR_QUERY_ORDER") == "1"
+)
 _CP_NATIVE_INDEX_SCORE = os.environ.get("M3PRO_CP_NATIVE_INDEX_SCORE")
 _CP_PACKED_KV = os.environ.get("M3PRO_CP_PACKED_KV") == "1"
 _FUSED_INDEX_POOL_QUANTIZE = os.environ.get("RTP_LLM_M3PRO_FUSED_INDEX_POOL_Q4") == "1"
 _DECODE_FUSED_MAIN_Q = os.environ.get("RTP_LLM_M3PRO_DECODE_FUSED_MAIN_Q") == "1"
 _DECODE_FUSED_MAIN_K = os.environ.get("RTP_LLM_M3PRO_DECODE_FUSED_MAIN_K") == "1"
-_DECODE_HEAD_TILE_16_ENABLED = os.environ.get("RTP_LLM_M3PRO_DECODE_HEAD_TILE_16") == "1"
-_DECODE_PREFETCH_PAGE_IDS = os.environ.get("RTP_LLM_M3PRO_DECODE_PREFETCH_PAGE_IDS") == "1"
-_DECODE_SHARED_ATTN_QUANT = os.environ.get("RTP_LLM_M3PRO_DECODE_SHARED_ATTN_QUANT") == "1"
-_PREFILL_SHARED_ATTN_QUANT = os.environ.get("RTP_LLM_M3PRO_PREFILL_SHARED_ATTN_QUANT") == "1"
+_DECODE_HEAD_TILE_16_ENABLED = (
+    os.environ.get("RTP_LLM_M3PRO_DECODE_HEAD_TILE_16") == "1"
+)
+_DECODE_PREFETCH_PAGE_IDS = (
+    os.environ.get("RTP_LLM_M3PRO_DECODE_PREFETCH_PAGE_IDS") == "1"
+)
+_DECODE_SHARED_ATTN_QUANT = (
+    os.environ.get("RTP_LLM_M3PRO_DECODE_SHARED_ATTN_QUANT") == "1"
+)
+_PREFILL_SHARED_ATTN_QUANT = (
+    os.environ.get("RTP_LLM_M3PRO_PREFILL_SHARED_ATTN_QUANT") == "1"
+)
 _DECODE_FUSED_QKK_GEMM = os.environ.get("RTP_LLM_M3PRO_DECODE_FUSED_QKK_GEMM") == "1"
 _QKK_WEIGHT_KEYS = (MAIN_Q_WEIGHT, MAIN_K_WEIGHT, IDX_K_WEIGHT)
 _QKK_SCALE_KEYS = (MAIN_Q_SCALE, MAIN_K_SCALE, IDX_K_SCALE)
@@ -114,7 +124,9 @@ def _merge_qkk_checkpoint_weights(weights: Dict[str, torch.Tensor]) -> bool:
         return False
     merged = torch.cat(tuple(matrix.view(torch.uint8) for matrix in matrices), dim=0)
     merged_scales = torch.cat(scales, dim=0)
-    weights.update(zip(_QKK_WEIGHT_KEYS, merged.view(q_weight.dtype).split(_QKK_WIDTHS)))
+    weights.update(
+        zip(_QKK_WEIGHT_KEYS, merged.view(q_weight.dtype).split(_QKK_WIDTHS))
+    )
     weights.update(zip(_QKK_SCALE_KEYS, merged_scales.split(_QKK_WIDTHS)))
     return True
 
@@ -181,12 +193,18 @@ class M3ProGemmaRMSResNorm(nn.Module):
         self.variance_epsilon = eps
 
     def forward(
-        self, hidden_states: torch.Tensor, residual: torch.Tensor,
-        *, router_input: torch.Tensor | None = None,
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        *,
+        router_input: torch.Tensor | None = None,
         capture_residual: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return gemma_rms_res_norm(
-            hidden_states, residual, self.weight, self.variance_epsilon,
+            hidden_states,
+            residual,
+            self.weight,
+            self.variance_epsilon,
             router_input=router_input,
             capture_residual=capture_residual,
         )
@@ -346,10 +364,13 @@ class M3ProModelAttention(nn.Module):
             native_prefill=(
                 not meta.is_decode
                 and meta.cp_context is not None
-                and meta.cp_context.cp_size == 8
+                and meta.cp_context.cp_size in (4, 8)
                 and (
                     _CP_NATIVE_INDEX_SCORE == "1"
-                    or (_CP_NATIVE_INDEX_SCORE is None and meta.sharded_cache is not None)
+                    or (
+                        _CP_NATIVE_INDEX_SCORE is None
+                        and meta.sharded_cache is not None
+                    )
                 )
             ),
         ).block_indices
@@ -472,8 +493,12 @@ class M3ProModelAttention(nn.Module):
         history_transfers = ()
         if sharded is not None:
             if not isinstance(selected_blocks, tuple):
-                raise RuntimeError("M3Pro sharded prefill must score after the cache write")
-            history_transfers = sharded.gather_history_async(meta.main_cache, meta.index_cache)
+                raise RuntimeError(
+                    "M3Pro sharded prefill must score after the cache write"
+                )
+            history_transfers = sharded.gather_history_async(
+                meta.main_cache, meta.index_cache
+            )
         fused_qkk = (
             self._project_fused_decode_qkk(attn_input, meta, rope_freqs)
             if _DECODE_FUSED_QKK_GEMM
@@ -486,12 +511,17 @@ class M3ProModelAttention(nn.Module):
         cp = meta.cp_context
         fuse_q = fused_qkk is not None or (
             (
-                (_DECODE_FUSED_MAIN_Q and meta.is_decode and cp is None and 0 < tokens <= 256)
+                (
+                    _DECODE_FUSED_MAIN_Q
+                    and meta.is_decode
+                    and cp is None
+                    and 0 < tokens <= 256
+                )
                 or (
                     _CP_FUSED_MAIN_Q
                     and isinstance(selected_blocks, tuple)
                     and cp is not None
-                    and cp.cp_size == 8
+                    and cp.cp_size in (4, 8)
                     and tokens > 0
                 )
             )
@@ -528,8 +558,11 @@ class M3ProModelAttention(nn.Module):
             and isinstance(self.k_norm, M3ProGemmaRMSNorm)
             and isinstance(self.index_k_norm, M3ProGemmaRMSNorm)
             and can_prepare_packed_kv(
-                k[:, 0], index_k[:, 0], self.k_norm.raw_weight,
-                self.index_k_norm.raw_weight, rope_freqs,
+                k[:, 0],
+                index_k[:, 0],
+                self.k_norm.raw_weight,
+                self.index_k_norm.raw_weight,
+                rope_freqs,
             )
             and torch.cuda.get_device_capability(k.device) == (10, 3)
         )
@@ -539,7 +572,9 @@ class M3ProModelAttention(nn.Module):
             and 0 < tokens <= 160
             and rope_freqs is not None
             and isinstance(self.index_k_norm, M3ProGemmaRMSNorm)
-            and can_prepare_index_k(index_k[:, 0], self.index_k_norm.raw_weight, rope_freqs)
+            and can_prepare_index_k(
+                index_k[:, 0], self.index_k_norm.raw_weight, rope_freqs
+            )
             and torch.cuda.get_device_capability(index_k.device) == (10, 3)
         )
         if not fuse_q:
@@ -560,7 +595,9 @@ class M3ProModelAttention(nn.Module):
             elif fuse_k:
                 rope_prefix_reorder_inplace(q, rope_freqs, self.rotary_dim)
             else:
-                self._apply_main_rope_and_reorder(q, k, meta.query_positions, rope_freqs)
+                self._apply_main_rope_and_reorder(
+                    q, k, meta.query_positions, rope_freqs
+                )
             if not fuse_k:
                 k = k.contiguous()
         if not fuse_q:
@@ -572,7 +609,8 @@ class M3ProModelAttention(nn.Module):
 
             if fuse_kv_pack:
                 packed = pack_kv_rows_for_cp(
-                    k[:, 0], index_k[:, 0],
+                    k[:, 0],
+                    index_k[:, 0],
                     main_norm=(self.k_norm.raw_weight, self.k_norm.eps),
                     index_norm=(self.index_k_norm.raw_weight, self.index_k_norm.eps),
                     freqs=rope_freqs,
@@ -589,7 +627,11 @@ class M3ProModelAttention(nn.Module):
             else:
                 restore_rows = cp.unpad_restore
             write_packed_kv_rows(
-                gathered, meta.main_slots, meta.index_slots, meta.main_cache, meta.index_cache,
+                gathered,
+                meta.main_slots,
+                meta.index_slots,
+                meta.main_cache,
+                meta.index_cache,
                 restore_rows=restore_rows,
                 reader=(sharded.reader_slots, sharded.main_cache, sharded.index_cache),
             )
@@ -604,7 +646,7 @@ class M3ProModelAttention(nn.Module):
             _CP_PACKED_KV
             and isinstance(selected_blocks, tuple)
             and cp is not None
-            and cp.cp_size == 8
+            and cp.cp_size in (4, 8)
             and cp.gather_restore_positions is None
             and k.dtype == index_k.dtype == torch.bfloat16
         ):
@@ -650,7 +692,9 @@ class M3ProModelAttention(nn.Module):
                 write_main_k(k[:, 0], meta.main_slots, meta.main_cache)
             if fuse_index_k:
                 write_index_k(
-                    index_k[:, 0], meta.index_slots, meta.index_cache,
+                    index_k[:, 0],
+                    meta.index_slots,
+                    meta.index_cache,
                     norm=(self.index_k_norm.raw_weight, self.index_k_norm.eps),
                     freqs=rope_freqs,
                 )
@@ -659,7 +703,9 @@ class M3ProModelAttention(nn.Module):
         if isinstance(selected_blocks, tuple):
             selected_blocks = self.score_index_q(selected_blocks, meta)
         if fuse_q:
-            q_fp8, q_scale = fuse_main_q(q, self.q_norm.raw_weight, self.q_norm.eps, rope_freqs)
+            q_fp8, q_scale = fuse_main_q(
+                q, self.q_norm.raw_weight, self.q_norm.eps, rope_freqs
+            )
         else:
             q_fp8, q_scale = quantize_main_q(q)
         main_k, main_scale = main_k_views(meta.main_cache)

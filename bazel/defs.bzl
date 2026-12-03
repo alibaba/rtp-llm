@@ -253,7 +253,9 @@ def rpm_library(
         outs.append(shared_lib)
     if not rpms:
         rpms = ["@" + name + "//file:file"]
-    bash_cmd = "mkdir " + name + " && cd " + name
+    # Local (unsandboxed) genrules from different configs share the execroot, so
+    # a fixed scratch dir collides; give every action its own.
+    bash_cmd = "scratch=$$(mktemp -d " + name + ".XXXXXX) && cd $$scratch"
     bash_cmd += " && for e in $(SRCS); do rpm2cpio ../$$e | cpio -idm; done"
     if include_path != None:
         if header_only:

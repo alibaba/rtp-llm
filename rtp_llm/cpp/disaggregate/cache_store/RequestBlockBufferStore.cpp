@@ -30,12 +30,11 @@ bool RequestBlockBufferStore::setRequestBlockBuffer(const std::shared_ptr<Reques
         return false;
     }
 
-    auto                                      blocks = request_block_buffer->getBlocks();
+    const auto                                blocks = request_block_buffer->snapshotBlocks();
     std::vector<std::shared_ptr<BlockBuffer>> valid_blocks;
     std::vector<std::shared_ptr<BlockBuffer>> staging_blocks;
     valid_blocks.reserve(blocks.size());
-    for (auto iter : blocks) {
-        auto& block = iter.second;
+    for (const auto& block : blocks) {
         if (isValidBlock(block)) {
             valid_blocks.push_back(block);
         } else {

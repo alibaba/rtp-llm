@@ -40,6 +40,7 @@ public:
     const torch::Event* getEvent() const;
 
     std::unordered_map<std::string, std::shared_ptr<BlockBuffer>> getBlocks() const;
+    std::vector<std::shared_ptr<BlockBuffer>>                     snapshotBlocks() const;
     std::shared_ptr<BlockBuffer>                                  getBlock(const std::string& id) const;
     size_t                                                        getBlocksCount() const;
     size_t                                                        getBlocksSize() const;

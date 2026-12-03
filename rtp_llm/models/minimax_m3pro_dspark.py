@@ -34,12 +34,7 @@ from rtp_llm.ops import (
     KVCacheSpecDesc,
     KVCacheSpecType,
 )
-from rtp_llm.utils.model_weight import (
-    CkptWeightInfo,
-    W,
-    identity,
-    transpose,
-)
+from rtp_llm.utils.model_weight import CkptWeightInfo, W, identity, transpose
 
 DSPARK_HIDDEN_NORM = "minimax_m3pro_dspark.hidden_norm"
 DSPARK_FINAL_NORM = "minimax_m3pro_dspark.final_norm"
@@ -209,7 +204,9 @@ class MiniMaxM3ProDSpark(MiniMaxM3Pro):
         desc.tag = MAIN_KV_TAG
         desc.cache_type = KVCacheSpecType.MHA
         desc.dtype = DataType.TYPE_BF16
-        pool_blocks = int(os.environ.get("RTP_LLM_M3PRO_DSPARK_WINDOW_POOL_BLOCKS", "0"))
+        pool_blocks = int(
+            os.environ.get("RTP_LLM_M3PRO_DSPARK_WINDOW_POOL_BLOCKS", "0")
+        )
         if pool_blocks:
             window = int(attn.sliding_window)
             window_pages = (window + 30) // 16
@@ -356,7 +353,6 @@ class MiniMaxM3ProDSpark(MiniMaxM3Pro):
             max_generate_batch_size=self.max_generate_batch_size,
             fmha_config=self.fmha_config,
             py_hw_kernel_config=self.hw_kernel_config,
-            device_resource_config=self.device_resource_config,
             math_contract=MiniMaxM3ProDSparkMath(
                 hidden_norm_gemma=True,
                 final_norm_gemma=True,
@@ -367,6 +363,4 @@ class MiniMaxM3ProDSpark(MiniMaxM3Pro):
         return self.py_model
 
 
-register_model(
-    "minimax_m3pro_dspark", MiniMaxM3ProDSpark, ["DSparkMiniMaxDraftModel"]
-)
+register_model("minimax_m3pro_dspark", MiniMaxM3ProDSpark, ["DSparkMiniMaxDraftModel"])

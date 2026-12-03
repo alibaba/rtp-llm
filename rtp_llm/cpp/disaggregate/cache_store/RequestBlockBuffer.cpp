@@ -35,6 +35,16 @@ std::unordered_map<std::string, std::shared_ptr<BlockBuffer>> RequestBlockBuffer
     return blocks_;
 }
 
+std::vector<std::shared_ptr<BlockBuffer>> RequestBlockBuffer::snapshotBlocks() const {
+    std::shared_lock<std::shared_mutex>       lock(blocks_mutex_);
+    std::vector<std::shared_ptr<BlockBuffer>> blocks;
+    blocks.reserve(blocks_.size());
+    for (const auto& entry : blocks_) {
+        blocks.push_back(entry.second);
+    }
+    return blocks;
+}
+
 std::shared_ptr<BlockBuffer> RequestBlockBuffer::getBlock(const std::string& id) const {
     std::shared_lock<std::shared_mutex> lock(blocks_mutex_);
 
@@ -88,7 +98,7 @@ void RequestBlockBuffer::addBlocks(const std::vector<std::shared_ptr<BlockBuffer
 
 bool RequestBlockBuffer::isValid() const {
     std::shared_lock<std::shared_mutex> lock(blocks_mutex_);
-    for (auto iter : blocks_) {
+    for (const auto& iter : blocks_) {
         if (iter.second->addr == nullptr || iter.second->len == 0) {
             return false;
         }

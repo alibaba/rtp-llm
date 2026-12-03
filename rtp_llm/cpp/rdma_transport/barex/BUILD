@@ -42,7 +42,7 @@ cc_library(
             "//aios/network/rdma:accl_rdma",
             "@alibaba_rdma//aios/network/accl-barex:accl-barex",
             "@alibaba_rdma//aios/network/accl-barex/metric:kmonitor_metric_reporter",
-            "//3rdparty/tnet:tnet",
+            "@rtp_llm//3rdparty/tnet:tnet",
         ],
         "//conditions:default": [],
     }),

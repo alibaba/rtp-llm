@@ -45,6 +45,9 @@ def configure_m3pro_vl(config, checkpoint: dict, ckpt_path: str) -> None:
 
 
 class MiniMaxM3ProVL(MiniMaxM3Pro):
+    def support_pp(self) -> bool:
+        return False
+
     @classmethod
     def _create_config(cls, ckpt_path: str):
         config = super()._create_config(ckpt_path)

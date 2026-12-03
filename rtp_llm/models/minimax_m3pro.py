@@ -11,7 +11,7 @@ from rtp_llm.models.minimax_m3pro_config import (
     finalize_m3pro_kv_cache,
 )
 from rtp_llm.models.minimax_m3pro_weights import MiniMaxM3ProWeight
-
+from rtp_llm.ops import TaskType
 
 _OUTER_MODEL_TYPE = "minimax_m3_vl"
 _OUTER_ARCHITECTURE = "MiniMaxM3SparseForConditionalGeneration"
@@ -27,9 +27,7 @@ def _validate_checkpoint_envelope(checkpoint: dict) -> None:
     if checkpoint.get("architectures") != [_OUTER_ARCHITECTURE]:
         raise ValueError("MiniMax-M3 Pro outer checkpoint architecture is unsupported")
     text = checkpoint.get("text_config")
-    if not isinstance(text, dict) or text.get("architectures") != [
-        _TEXT_ARCHITECTURE
-    ]:
+    if not isinstance(text, dict) or text.get("architectures") != [_TEXT_ARCHITECTURE]:
         raise ValueError("MiniMax-M3 Pro text checkpoint architecture is unsupported")
 
 
@@ -73,6 +71,9 @@ class MiniMaxM3Pro(BaseModel):
     def support_cuda_graph(self) -> bool:
         return True
 
+    def support_pp(self) -> bool:
+        return self.model_config.task_type == TaskType.LANGUAGE_MODEL
+
     def _create_python_model(self):
         from rtp_llm.models_py.model_desc.minimax_m3pro import MiniMaxM3ProModel
 
@@ -84,7 +85,6 @@ class MiniMaxM3Pro(BaseModel):
             max_generate_batch_size=self.max_generate_batch_size,
             fmha_config=self.fmha_config,
             py_hw_kernel_config=self.hw_kernel_config,
-            device_resource_config=self.device_resource_config,
         )
         return self.py_model
 

@@ -60,8 +60,8 @@ public:
     uint32_t          layer_num          = 0;  // the number of main model layers
     uint32_t          global_layer_begin = 0;
     // Legacy model-level transport/event metadata; never determines per-group storage layout.
-    bool              use_mla            = false;
-    bool              is_sparse          = false;
+    bool use_mla   = false;
+    bool is_sparse = false;
 
     // Block configuration
     size_t seq_size_per_block = 1;  // tokens/base cache-key block; groups may cover multiple key blocks
@@ -128,6 +128,11 @@ public:
     }
 
     std::shared_ptr<const CacheTopology> activeModelTopologyPtr() const;
+
+    /// @brief Topology visible to the P2P P/D transfer contract. Coordinator-only
+    /// pools (e.g. the DSpARK draft window) have no peer-stage counterpart and
+    /// must not appear in transfer plans.
+    std::shared_ptr<const CacheTopology> p2pTransferTopologyPtr() const;
 
     const GroupBase& group(const std::string& tag) const {
         return topology().group(tag);

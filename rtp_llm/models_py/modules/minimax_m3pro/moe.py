@@ -11,6 +11,14 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+from rtp_llm.models.minimax_m3pro_weights import (
+    DENSE_DOWN_SCALE,
+    DENSE_DOWN_WEIGHT,
+    DENSE_GATE_SCALE,
+    DENSE_GATE_WEIGHT,
+    DENSE_UP_SCALE,
+    DENSE_UP_WEIGHT,
+)
 from rtp_llm.models_py.model_desc.generic_moe import GenericMoeLayer
 from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import (
     CombineForwardPayload,
@@ -34,10 +42,6 @@ from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.fp8_fp4_route
 from rtp_llm.models_py.modules.factory.fused_moe.utils.mega_moe.buffer import (
     _get_or_create_mega_output,
 )
-from rtp_llm.models.minimax_m3pro_weights import (
-    DENSE_DOWN_SCALE, DENSE_DOWN_WEIGHT, DENSE_GATE_SCALE, DENSE_GATE_WEIGHT,
-    DENSE_UP_SCALE, DENSE_UP_WEIGHT,
-)
 from rtp_llm.models_py.modules.minimax_m3pro.dense_mlp import M3ProDenseMLP
 from rtp_llm.models_py.modules.minimax_m3pro.moe_pack import pack_m3pro_nvfp4_inputs
 from rtp_llm.models_py.triton_kernels.common.router_sigmoid_bias import (
@@ -51,7 +55,9 @@ _NVFP4_BUFFERS = {}
 _NVFP4_PARTIAL_OUTPUTS = {}
 _NVFP4_WARMED_KEYS = set()
 # The full-width experiment changes where the routed projection narrows to BF16.
-_M3PRO_MOE_PARTS = 1 if os.environ.get("M3PRO_NVFP4_MOE_FULL_INTERMEDIATE") == "1" else 2
+_M3PRO_MOE_PARTS = (
+    1 if os.environ.get("M3PRO_NVFP4_MOE_FULL_INTERMEDIATE") == "1" else 2
+)
 
 
 class M3ProRouterGate(nn.Module):
@@ -156,7 +162,9 @@ def _run_prefill_chunks(hidden, weights, ids, forward, plan):
     return output
 
 
-def _nvfp4_buffer(config, intermediate_hidden: int, device: torch.device, *, include_shared=False):
+def _nvfp4_buffer(
+    config, intermediate_hidden: int, device: torch.device, *, include_shared=False
+):
     import deep_gemm
 
     device = torch.device(device)
@@ -182,7 +190,11 @@ def _nvfp4_buffer(config, intermediate_hidden: int, device: torch.device, *, inc
                 hidden=config.dim,
                 intermediate_hidden=intermediate_hidden,
                 activation="swiglu_oai",
-                **({"num_shared_experts": config.n_shared_experts} if include_shared else {}),
+                **(
+                    {"num_shared_experts": config.n_shared_experts}
+                    if include_shared
+                    else {}
+                ),
             )
         _NVFP4_BUFFERS[key] = buffer
     return buffer
@@ -269,7 +281,8 @@ class M3ProNVFP4MegaExecutor(Fp8Fp4ExecutorBase):
         cfg = self.cfg
         if cfg.max_tokens_per_rank < 1 or cfg.max_tokens_per_rank > 16384:
             raise ValueError("M3Pro MegaMoE requires Prefill chunking to 16384 rows")
-        if cfg.ep_size <= 1 or cfg.world_size != cfg.ep_size:
+        pp_size = getattr(getattr(cfg, "parallelism_config", None), "pp_size", 1) or 1
+        if cfg.ep_size <= 1 or cfg.world_size != cfg.ep_size * pp_size:
             raise ValueError("M3Pro MegaMoE requires EP=WORLD>1")
         if (
             cfg.dim != 7168
@@ -369,7 +382,10 @@ class M3ProNVFP4MegaExecutor(Fp8Fp4ExecutorBase):
             if self.includes_shared_expert:
                 self._setup_mxfp8_shared_weights(weights, deep_gemm)
             self.buffer = _nvfp4_buffer(
-                cfg, part_intermediate, first_device, include_shared=self.includes_shared_expert
+                cfg,
+                part_intermediate,
+                first_device,
+                include_shared=self.includes_shared_expert,
             )
             output_capacity = _mega_output_capacity(
                 self.buffer, cfg.max_tokens_per_rank
@@ -554,34 +570,48 @@ class M3ProNVFP4MegaSEExecutor(M3ProNVFP4MegaExecutor):
     def _setup_mxfp8_shared_weights(self, weights, deep_gemm):
         cfg = self.cfg
         if cfg.n_shared_experts != 1 or cfg.has_shared_expert_gate:
-            raise ValueError("M3Pro MegaMoE-SE requires one ungated MXFP8 shared expert")
+            raise ValueError(
+                "M3Pro MegaMoE-SE requires one ungated MXFP8 shared expert"
+            )
         if not hasattr(deep_gemm, "transform_shared_weights_for_mega_moe_nvfp4"):
-            raise RuntimeError("M3Pro MegaMoE-SE requires DeepGEMM NVFP4 shared support")
+            raise RuntimeError(
+                "M3Pro MegaMoE-SE requires DeepGEMM NVFP4 shared support"
+            )
 
         def projection(weight_key, scale_key, shape):
             weight = weights.pop(weight_key)
             scales = weights.pop(scale_key)
             n, k = shape
             if (
-                tuple(weight.shape) != shape or weight.dtype != torch.float8_e4m3fn
-                or scales.shape != (n, k // 32) or scales.dtype != torch.uint8
+                tuple(weight.shape) != shape
+                or weight.dtype != torch.float8_e4m3fn
+                or scales.shape != (n, k // 32)
+                or scales.dtype != torch.uint8
                 or scales.device != weight.device
             ):
                 raise ValueError(f"Invalid checkpoint MXFP8 geometry for {weight_key}")
             return weight, scales
 
         hidden, inter = cfg.dim, cfg.moe_inter_dim
-        gate, gate_scale = projection(DENSE_GATE_WEIGHT, DENSE_GATE_SCALE, (inter, hidden))
+        gate, gate_scale = projection(
+            DENSE_GATE_WEIGHT, DENSE_GATE_SCALE, (inter, hidden)
+        )
         up, up_scale = projection(DENSE_UP_WEIGHT, DENSE_UP_SCALE, (inter, hidden))
-        down, down_scale = projection(DENSE_DOWN_WEIGHT, DENSE_DOWN_SCALE, (hidden, inter))
-        w13 = torch.cat((gate.view(torch.uint8), up.view(torch.uint8)), dim=0).view(gate.dtype)
+        down, down_scale = projection(
+            DENSE_DOWN_WEIGHT, DENSE_DOWN_SCALE, (hidden, inter)
+        )
+        w13 = torch.cat((gate.view(torch.uint8), up.view(torch.uint8)), dim=0).view(
+            gate.dtype
+        )
         s13 = torch.cat((gate_scale, up_scale), dim=0)
 
         def pack(weight, scale):
             n, k = weight.shape
             # Preserve the standalone M3Pro MXFP8 zero-scale normalization.
             scale = torch.exp2(scale.float().clamp_min(1) - 127.0)
-            return weight, deep_gemm.transform_sf_into_required_layout(scale, n, k, (1, 32))
+            return weight, deep_gemm.transform_sf_into_required_layout(
+                scale, n, k, (1, 32)
+            )
 
         l1, l2 = deep_gemm.transform_shared_weights_for_mega_moe_nvfp4(
             pack(w13, s13), pack(down.contiguous(), down_scale)
@@ -603,18 +633,29 @@ class M3ProNVFP4MegaSEExecutor(M3ProNVFP4MegaExecutor):
             return
         buf = self.buffer
         block_m = deep_gemm.get_block_m_for_mega_moe_nvfp4(
-            self.cfg.ep_size, buf.num_experts, buf.num_max_tokens_per_rank, rows, buf.num_topk
+            self.cfg.ep_size,
+            buf.num_experts,
+            buf.num_max_tokens_per_rank,
+            rows,
+            buf.num_topk,
         )
         if _FUSED_MEGA_SE_SHARED_INPUT and try_pack_mega_moe_se_shared_l1_input(
             x, buf.shared_l1_acts.view(torch.uint8), buf.shared_l1_acts_sf, block_m
         ):
             return
         q, scale = flashinfer.mxfp8_quantize(
-            x, is_sf_swizzled_layout=False, alignment=32,
+            x,
+            is_sf_swizzled_layout=False,
+            alignment=32,
             backend="cuda" if x.numel() > 2**31 - 1 else "cute-dsl",
         )
         buf.shared_l1_acts[:rows].view(q.dtype).copy_(q)
-        packed = scale.reshape(rows, hidden // 32).contiguous().clamp_min(1).view(torch.int32)
+        packed = (
+            scale.reshape(rows, hidden // 32)
+            .contiguous()
+            .clamp_min(1)
+            .view(torch.int32)
+        )
         stage_mega_moe_se_shared_l1_scales(packed, buf.shared_l1_acts_sf, rows, block_m)
 
 
@@ -656,7 +697,7 @@ class M3ProMoeLayer(GenericMoeLayer):
             self.config.swiglu_limit,
         )
 
-    def _create_fused_moe(self, config_adapter, weights):
+    def _fused_moe_from_adapter(self, config_adapter, weights):
         # Dedicated Decode only runs proposal/verify rounds. With an explicit
         # Decode token bound, reserving space for a Prefill batch wastes HBM.
         if (

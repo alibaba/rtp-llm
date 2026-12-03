@@ -94,7 +94,6 @@ class MiniMaxM3ProDSparkModel(DSparkProposerMixin, GptModelBase):
         max_generate_batch_size=0,
         fmha_config=None,
         py_hw_kernel_config=None,
-        device_resource_config=None,
         *,
         math_contract: MiniMaxM3ProDSparkMath,
     ):
@@ -151,7 +150,9 @@ class MiniMaxM3ProDSparkModel(DSparkProposerMixin, GptModelBase):
         if self.cache_cp_size > 1 and int(
             os.environ.get("RTP_LLM_M3PRO_DSPARK_WINDOW_POOL_BLOCKS", "0")
         ):
-            raise ValueError("M3Pro sharded prefill requires the full DSpARK cache on Prefill")
+            raise ValueError(
+                "M3Pro sharded prefill requires the full DSpARK cache on Prefill"
+            )
         # Non-CP proposal and commit graphs use device metadata and no CPU replan.
         self.skip_cuda_graph_host_attention_mirrors = (
             self.cp_size == 1
@@ -444,7 +445,10 @@ class MiniMaxM3ProDSparkModel(DSparkProposerMixin, GptModelBase):
         out = self.run_propose_step(inputs, fmha_impl, self.feature_projection.device)
         import os as _os
 
-        if _os.environ.get("M3PRO_VERIFY_DEBUG") and not torch.cuda.is_current_stream_capturing():
+        if (
+            _os.environ.get("M3PRO_VERIFY_DEBUG")
+            and not torch.cuda.is_current_stream_capturing()
+        ):
             import sys as _sys
 
             try:
@@ -463,7 +467,11 @@ class MiniMaxM3ProDSparkModel(DSparkProposerMixin, GptModelBase):
                         _field,
                         tuple(_t.shape) if _t is not None else None,
                         float(_t.abs().mean()) if _t is not None else None,
-                        _t.reshape(-1)[:6].detach().float().cpu().tolist() if _t is not None else None,
+                        (
+                            _t.reshape(-1)[:6].detach().float().cpu().tolist()
+                            if _t is not None
+                            else None
+                        ),
                     ),
                     file=_sys.stderr,
                     flush=True,

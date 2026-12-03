@@ -730,12 +730,12 @@ void GenerateStream::setPrefillReuseLength(int64_t total,
                                            bool    independent_pools,
                                            int     writeback_first_use_len) {
     prefill_writeback_first_use_length_ = writeback_first_use_len;
-    prefill_independent_block_pools_ = independent_pools;
-    prefill_total_reuse_len_         = total;
-    prefill_local_reuse_len_         = local;
-    prefill_remote_reuse_len_        = remote;
-    prefill_memory_reuse_len_        = memory;
-    prefill_disk_reuse_len_          = disk;
+    prefill_independent_block_pools_    = independent_pools;
+    prefill_total_reuse_len_            = total;
+    prefill_local_reuse_len_            = local;
+    prefill_remote_reuse_len_           = remote;
+    prefill_memory_reuse_len_           = memory;
+    prefill_disk_reuse_len_             = disk;
 }
 
 bool GenerateStream::prefillUsesIndependentBlockPools() const {
@@ -1640,7 +1640,6 @@ int GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info,
             reportEventWithoutLock(StreamEvents::Error, error->code(), error->ToString());
             return 0;
         }
-    }
     }
 
     if (update_info.speculative_propose_step > 0) {

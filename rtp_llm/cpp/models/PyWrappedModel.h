@@ -114,20 +114,19 @@ public:
 private:
     friend struct test::PyWrappedModelTestPeer;
 
-    void prepareAttentionInputs(const GptModelInputs& inputs,
-                                bool                  skip_forward_event_sync,
-                                const torch::Tensor&  cp_input_lengths_host = {});
-    std::optional<PyCacheStoreInputs> prepareWriteCacheParams(const GptModelInputs& inputs,
+    void                              prepareAttentionInputs(const GptModelInputs& inputs,
+                                                             bool                  skip_forward_event_sync,
                                                              const torch::Tensor&  cp_input_lengths_host = {});
+    std::optional<PyCacheStoreInputs> prepareWriteCacheParams(const GptModelInputs& inputs,
+                                                              const torch::Tensor&  cp_input_lengths_host = {});
 
 private:
     // Helper functions to reduce code duplication
-    GptModelOutputs                 forwardMicroBatched(const GptModelInputs& inputs, bool capture_hidden_states);
     torch_ext::PyAttentionInputs    buildPyAttentionInputs(const GptModelInputs& inputs);
     torch_ext::PyEmbeddingInputs    buildPyEmbeddingInputs(const GptModelInputs& inputs);
     torch_ext::PyMultimodalInputs   buildPyMultimodalInputs(const GptModelInputs& inputs);
-    torch_ext::BertEmbeddingInputs  buildBertEmbeddingInputs(const GptModelInputs&              inputs,
-                                                             const torch::Tensor&               device_position_ids,
+    torch_ext::BertEmbeddingInputs  buildBertEmbeddingInputs(const GptModelInputs&               inputs,
+                                                             const torch::Tensor&                device_position_ids,
                                                              const torch_ext::PyEmbeddingInputs& embedding_inputs);
     torch_ext::AttentionInputsByTag setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_attn_inputs,
                                                                    const GptModelInputs&         inputs);
@@ -499,9 +498,9 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         // per-rank capacity from the (smaller) override, so capturing buckets
         // at the raw concurrency limit makes the eager probe forward exceed
         // max_tokens_per_rank and abort engine startup.
-        graph_params.max_context_batch_size     = std::min<size_t>(
-            static_cast<size_t>(std::max(params.concurrency_config.concurrency_limit, 1)),
-            static_cast<size_t>(std::max(params.runtime_config.max_generate_batch_size, int64_t(1))));
+        graph_params.max_context_batch_size =
+            std::min<size_t>(static_cast<size_t>(std::max(params.concurrency_config.concurrency_limit, 1)),
+                             static_cast<size_t>(std::max(params.runtime_config.max_generate_batch_size, int64_t(1))));
         graph_params.prefill_capture_seq_lens   = params.hw_kernel_config.prefill_capture_seq_lens;
         graph_params.decode_capture_batch_sizes = params.hw_kernel_config.decode_capture_batch_sizes;
         if (params.kv_cache_layer_layout.has_value()) {
@@ -554,8 +553,8 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         } else if (params.sp_config.type != SP_TYPE_NONE && params.sp_config.gen_num_per_cycle > 0
                    && (!params.model_id || is_prefill_cuda_graph_mode)) {
             // Target verification uses the selected width; the other MTP paths retain the full width.
-            graph_params.num_tokens_per_bs = !params.model_id ? params.sp_config.dsparkTargetVerifyWidth()
-                                                             : params.sp_config.gen_num_per_cycle + 1;
+            graph_params.num_tokens_per_bs =
+                !params.model_id ? params.sp_config.dsparkTargetVerifyWidth() : params.sp_config.gen_num_per_cycle + 1;
         } else {
             graph_params.num_tokens_per_bs = 1;
         }

@@ -371,6 +371,8 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
         auto                 request_blocks = std::make_shared<RequestBlockBuffer>(std::to_string(request_id), event);
         std::vector<int64_t> publication_lease_keys;
         std::vector<int32_t> publication_lease_blocks;
+        std::vector<std::shared_ptr<BlockBuffer>> planned_blocks;
+        planned_blocks.reserve(total_logical_blocks * 4);
         RTP_LLM_LOG_DEBUG("write cache store, request id is %ld, blocks num is %zu",
                           static_cast<long>(request_id),
                           total_logical_blocks);
@@ -443,27 +445,33 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
                               kv_block_stride_bytes,
                               kv_block_transfer_bytes);
             if (use_opaque_key_prefix) {
-                request_blocks->addBlock(
-                    "kv_" + cache_key, kv_block_addr, static_cast<uint32_t>(kv_block_transfer_bytes), kv_gpu_mem, true);
+                planned_blocks.push_back(std::make_shared<BlockBuffer>("kv_" + cache_key,
+                                                                       kv_block_addr,
+                                                                       static_cast<uint32_t>(kv_block_transfer_bytes),
+                                                                       kv_gpu_mem,
+                                                                       true));
             } else {
                 RTP_LLM_CHECK_WITH_INFO(kv_block_transfer_bytes % 2 == 0,
                                         "KV transfer bytes must split evenly into K/V");
                 const auto            kv_half = static_cast<uint32_t>(kv_block_transfer_bytes / 2);
                 std::shared_ptr<void> k_block_addr(kv_cache_owner, kv_addr);
                 std::shared_ptr<void> v_block_addr(kv_cache_owner, static_cast<uint8_t*>(kv_addr) + kv_half);
-                request_blocks->addBlock("k_" + cache_key, k_block_addr, kv_half, kv_gpu_mem, true);
-                request_blocks->addBlock("v_" + cache_key, v_block_addr, kv_half, kv_gpu_mem, true);
+                planned_blocks.push_back(
+                    std::make_shared<BlockBuffer>("k_" + cache_key, k_block_addr, kv_half, kv_gpu_mem, true));
+                planned_blocks.push_back(
+                    std::make_shared<BlockBuffer>("v_" + cache_key, v_block_addr, kv_half, kv_gpu_mem, true));
             }
 
             if (kv_scale_data) {
                 void* kv_scale_addr = kv_scale_data + static_cast<size_t>(block_id) * kv_scale_stride_bytes;
                 std::shared_ptr<void> kv_scale_block_addr(kv_scale_owner, kv_scale_addr);
                 if (use_opaque_key_prefix) {
-                    request_blocks->addBlock("kv_scale_" + cache_key,
-                                             kv_scale_block_addr,
-                                             static_cast<uint32_t>(kv_scale_transfer_bytes),
-                                             kv_scale_gpu_mem,
-                                             true);
+                    planned_blocks.push_back(
+                        std::make_shared<BlockBuffer>("kv_scale_" + cache_key,
+                                                      kv_scale_block_addr,
+                                                      static_cast<uint32_t>(kv_scale_transfer_bytes),
+                                                      kv_scale_gpu_mem,
+                                                      true));
                 } else {
                     RTP_LLM_CHECK_WITH_INFO(kv_scale_transfer_bytes % 2 == 0,
                                             "scale transfer bytes must split evenly into K/V");
@@ -471,10 +479,10 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
                     std::shared_ptr<void> k_scale_block_addr(kv_scale_owner, kv_scale_addr);
                     std::shared_ptr<void> v_scale_block_addr(kv_scale_owner,
                                                              static_cast<uint8_t*>(kv_scale_addr) + sc_half);
-                    request_blocks->addBlock(
-                        "k_scale_" + cache_key, k_scale_block_addr, sc_half, kv_scale_gpu_mem, true);
-                    request_blocks->addBlock(
-                        "v_scale_" + cache_key, v_scale_block_addr, sc_half, kv_scale_gpu_mem, true);
+                    planned_blocks.push_back(std::make_shared<BlockBuffer>(
+                        "k_scale_" + cache_key, k_scale_block_addr, sc_half, kv_scale_gpu_mem, true));
+                    planned_blocks.push_back(std::make_shared<BlockBuffer>(
+                        "v_scale_" + cache_key, v_scale_block_addr, sc_half, kv_scale_gpu_mem, true));
                 }
             }
         };
@@ -494,8 +502,13 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
         for (const auto& pair : block_plan) {
             addBlock(pair.key_index, pair.offset_index);
         }
+        if (!planned_blocks.empty()) {
+            // Publish the whole layer plan to the private buffer once: same
+            // keys and buffers, one lock acquisition and one watcher pass.
+            request_blocks->addBlocks(planned_blocks);
+        }
 
-        if (param.p2p_layer_write && request_blocks->getBlocksCount() > 0) {
+        if (param.p2p_layer_write && !planned_blocks.empty()) {
             // The block planner above combines the relative input window and its prefix.
             // Publish the resulting request-global keys and rank-local block IDs.
             const int64_t deadline_ms = param.request_deadline_ms.defined() ?
@@ -514,7 +527,7 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
             }
         }
 
-        if (cache_store && request_blocks->getBlocksCount() > 0) {
+        if (cache_store && !planned_blocks.empty()) {
             CacheStoreCompletionCallback store_completion;
             if (register_store_completion) {
                 store_completion =

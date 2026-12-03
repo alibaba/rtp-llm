@@ -78,7 +78,7 @@ std::vector<TaggedBlockIdPair> decodeCacheUpdateMapping(const torch::Tensor&    
                                 "cache update mapping tags must be non-empty and unique: tag=%s",
                                 tag.c_str());
     }
-    std::vector<TaggedBlockIdPair>        mappings;
+    std::vector<TaggedBlockIdPair> mappings;
     mappings.reserve(static_cast<size_t>(copy_mapping.size(0)));
     const auto* rows = copy_mapping.data_ptr<int32_t>();
     for (int64_t i = 0; i < copy_mapping.size(0); ++i) {
@@ -302,6 +302,8 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
     sp_enabled_(params.sp_config.type != SP_TYPE_NONE),
     is_dspark_(params.sp_config.type == SP_TYPE_DSPARK),
     propose_step_(params.sp_config.gen_num_per_cycle),
+    dspark_retained_proposals_(is_dspark_ ? static_cast<size_t>(params.sp_config.dsparkTargetVerifyWidth() - 1) :
+                                            static_cast<size_t>(params.sp_config.gen_num_per_cycle)),
     position_id_len_factor_(params.model_config_.attn_config.rope_config.index_factor),
     track_dspark_cache_store_(is_dspark_ && role_type_ == RoleType::PREFILL && !warm_up_),
     draft_input_layout_(readPPDraftInputLayout()),
@@ -649,8 +651,7 @@ std::optional<ErrorInfo> PPExecutor::validateStream(const GenerateStream& stream
     /** Requests with max_new_tokens == 0 need no generated tokens, so skip sampling compatibility checks. */
     if (sp_enabled && !config.isPrefillOnly()) {
         if (sp_type == SP_TYPE_DSPARK && stream.maxBatchSize() != 1) {
-            return ErrorInfo(ErrorCode::INVALID_PARAMS,
-                             "PP DSpARK does not support num_return_sequences > 1");
+            return ErrorInfo(ErrorCode::INVALID_PARAMS, "PP DSpARK does not support num_return_sequences > 1");
         }
         if (auto error = LogitsProcessorFactory::validateMtpCompatibility(stream.getAllLogitsProcessorPtr());
             error.has_value()) {
@@ -966,9 +967,12 @@ PPDraftOutput PPExecutor::runDraftStep(const PPExecutionPlan&  plan,
                                                                             hidden_states_d_t,
                                                                             buffer_holder_);
                 } else {
-                    batch_stream_processor_->prepareDraftPrefillAfterTargetPrefill(
-                        draft_input, target_hidden_states, sampler_output.token_ids, draft_next_position_ids, buffer_holder_,
-                        plan.middle_chunk_boundary_tokens);
+                    batch_stream_processor_->prepareDraftPrefillAfterTargetPrefill(draft_input,
+                                                                                   target_hidden_states,
+                                                                                   sampler_output.token_ids,
+                                                                                   draft_next_position_ids,
+                                                                                   buffer_holder_,
+                                                                                   plan.middle_chunk_boundary_tokens);
                 }
             } else if (is_verify && draft_input_layout_ == mtp::DraftInputLayout::FIXED_WIDTH) {
                 /** Fixed-width rejection sync skips shape exchange; allocate peer buffers for its CUDA broadcasts. */
@@ -1001,9 +1005,10 @@ PPDraftOutput PPExecutor::runDraftStep(const PPExecutionPlan&  plan,
         if (!is_dspark_ && isStageRoot()) {
             /** With no final rows, use the first middle request for DP alignment and discard its proposals. */
             const auto proposal_rows = std::max<int64_t>(sampling_plan.sequence_lengths.numel(), 1);
-            auto draft_logits = PPBatchStreamProcessor::gatherMtpProposalLogits(draft_prefill_output.logits, proposal_rows);
-            auto draft_sample  = fast_topk_sampler_->forward(draft_logits, 1);
-            auto draft_tokens  = to_i32_flat(draft_sample.token_ids);
+            auto       draft_logits =
+                PPBatchStreamProcessor::gatherMtpProposalLogits(draft_prefill_output.logits, proposal_rows);
+            auto draft_sample = fast_topk_sampler_->forward(draft_logits, 1);
+            auto draft_tokens = to_i32_flat(draft_sample.token_ids);
             if (!middle_only) {
                 proposed_token_ids = draft_tokens.unsqueeze(1);
             }
@@ -1013,8 +1018,7 @@ PPDraftOutput PPExecutor::runDraftStep(const PPExecutionPlan&  plan,
                 torch::Tensor hidden_states;
                 if (cp_enabled) {
                     hidden_states = draft_model_->getMtpLastHiddenStates(request_batch_size);
-                    RTP_LLM_CHECK_WITH_INFO(hidden_states.defined()
-                                                && hidden_states.dim() == 2
+                    RTP_LLM_CHECK_WITH_INFO(hidden_states.defined() && hidden_states.dim() == 2
                                                 && hidden_states.size(0) == request_batch_size,
                                             "PP CP draft last hidden states must be a 2-D tensor with %ld rows "
                                             "(one per request)",
@@ -1063,7 +1067,8 @@ PPDraftOutput PPExecutor::runDraftStep(const PPExecutionPlan&  plan,
                                                                            draft_temperature,
                                                                            dspark_markov_w1_,
                                                                            dspark_markov_w2_,
-                                                                           draft_vocab_size_);
+                                                                           draft_vocab_size_,
+                                                                           dspark_retained_proposals_);
                 if (should_cache_draft_probs) {
                     const auto* request_ids = sampling_plan.request_ids.data_ptr<RequestId>();
                     for (int64_t request_idx = 0; request_idx < batch_size; ++request_idx) {
@@ -1165,8 +1170,8 @@ absl::Status PPExecutor::processImpl(const ScheduleOutput& schedule_output, int6
     }
 
     /** 1. Build or receive the plan and retain its CPU payload for forwarding. */
-    PPExecutionPlan plan;
-    torch::Tensor   plan_payload;
+    PPExecutionPlan     plan;
+    torch::Tensor       plan_payload;
     PPExecutionSnapshot execution_snapshot;
     if (isFirstStage()) {
         const StreamGroups stream_groups(streams);
@@ -1264,8 +1269,7 @@ absl::Status PPExecutor::processImpl(const ScheduleOutput& schedule_output, int6
             RTP_LLM_PROFILE_SCOPE("executor.pp.kv_cache_update");
             if (model_input.kv_cache_update_mapping.defined()) {
                 cache_manager_->blockBatchCopyByGroup(
-                    decodeCacheUpdateMapping(model_input.kv_cache_update_mapping,
-                                             model_input.kv_cache_group_tags));
+                    decodeCacheUpdateMapping(model_input.kv_cache_update_mapping, model_input.kv_cache_group_tags));
             }
         }
 
@@ -1285,7 +1289,8 @@ absl::Status PPExecutor::processImpl(const ScheduleOutput& schedule_output, int6
             auto target_input             = model_input;
             target_input.pp_intermediates = std::move(input_tensors.tensors);
             {
-                RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.pp.target_forward(verify=%d,batch=%" PRId64 ",tokens=%" PRId64 ")",
+                RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.pp.target_forward(verify=%d,batch=%" PRId64 ",tokens=%" PRId64
+                                              ")",
                                               model_input.is_target_verify,
                                               model_input.input_lengths.numel(),
                                               model_input.combo_tokens.numel());
@@ -1332,10 +1337,10 @@ absl::Status PPExecutor::processImpl(const ScheduleOutput& schedule_output, int6
         if (cache_manager_ && model_input.pd_separation && !model_input.warmup && !model_input.is_fake_stream
             && !model_input.skip_lm_head) {
             cache_manager_->finishP2PPublication(model_input.p2p_final_prefill,
-                                                model_input.request_pd_separation,
-                                                model_input.request_id,
-                                                model_input.request_deadline_ms,
-                                                model_input.p2p_deadline_clock_offset_ms);
+                                                 model_input.request_pd_separation,
+                                                 model_input.request_id,
+                                                 model_input.request_deadline_ms,
+                                                 model_input.p2p_deadline_clock_offset_ms);
         }
 
         last_compute_done_.record(cuda_graph::graphGetCurrentStream());
@@ -1569,7 +1574,8 @@ void PPExecutor::collectTokenCounts(const PPExecutionSnapshot&               sna
             counts.context_with_cache += execute_tokens;
             counts.total += execute_tokens;
             if (execution.reuse_length_for_tps > 0) {
-                counts.context_with_cache += static_cast<int64_t>(execution.reuse_length_for_tps) * execution.batch_size;
+                counts.context_with_cache +=
+                    static_cast<int64_t>(execution.reuse_length_for_tps) * execution.batch_size;
             }
         } else if (!result.request_errors[row].hasError()) {
             auto&         counts = token_counts_by_priority[execution.priority];
@@ -1604,10 +1610,10 @@ void PPExecutor::reportResultMetrics(int64_t                                    
      * This deferred report also carries the result-time dispatch and the returned last-stage sampling. */
     metrics_reporter_->report<RtpLLMExecutorMetrics, RtpLLMExecutorMetricsCollector>(nullptr, &executor_collector);
 
-    int64_t context_tokens = 0;
+    int64_t context_tokens            = 0;
     int64_t context_tokens_with_cache = 0;
-    int64_t generate_tokens = 0;
-    int64_t total_tokens    = 0;
+    int64_t generate_tokens           = 0;
+    int64_t total_tokens              = 0;
     for (const auto& entry : token_counts_by_priority) {
         context_tokens += entry.second.context;
         context_tokens_with_cache += entry.second.context_with_cache;
@@ -1615,11 +1621,8 @@ void PPExecutor::reportResultMetrics(int64_t                                    
         total_tokens += entry.second.total;
     }
     RtpLLMTokenPSMetricsCollector tps_collector;
-    tps_collector.addTokenSize(context_tokens,
-                               context_tokens_with_cache,
-                               generate_tokens,
-                               total_tokens,
-                               batch_latency_us);
+    tps_collector.addTokenSize(
+        context_tokens, context_tokens_with_cache, generate_tokens, total_tokens, batch_latency_us);
     tps_collector.addTokenSizeByPriority(token_counts_by_priority, batch_latency_us);
     tps_reporter_.report(&tps_collector);
     wall_tps_reporter_.report(&tps_collector);

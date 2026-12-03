@@ -868,7 +868,8 @@ void P2PConnectorAsyncReadContextChecker::checkRetainedResources(
             oldest_hold_ms = std::max(oldest_hold_ms, (now_us - hold_start_us) / 1000);
         }
         const auto& groups = context->resource_->groupBlockIds();
-        RTP_LLM_CHECK_WITH_INFO(groups.size() == group_block_bytes_.size(), "P2P retained KV topology mismatch");
+        // The resource may also hold coordinator-only pools (e.g. the DSpARK
+        // draft window); only groups named by the transfer topology are tallied.
         for (const auto& [tag, block_bytes] : group_block_bytes_) {
             for (const auto block : groups.blocks(tag)) {
                 if (!isNullBlockIdx(block) && block > 0) {
@@ -1363,8 +1364,7 @@ void P2PConnectorAsyncWriteContext::setPeerCallResult(std::shared_ptr<DecodeWrit
         // The helper proved no Start RPC was dispatched, so no rank could have started a write.
         peer_pending_      = false;
         metrics_.submitted = false;
-        failLocked(ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED,
-                             "StartWriteBack did not dispatch"));
+        failLocked(ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED, "StartWriteBack did not dispatch"));
         tryFinishLocked(error_);
         return;
     }

@@ -238,8 +238,11 @@ class MegaMoeExecutor(Fp8Fp4ExecutorBase):
         else:
             super().check_conditions(checker, config)
             checker.check(config.ep_size > 1)
-        checker.check(config.world_size == config.ep_size)
-        checker.check(config.world_rank == config.ep_rank)
+        pp_size = (
+            getattr(getattr(config, "parallelism_config", None), "pp_size", 1) or 1
+        )
+        checker.check(config.world_size == config.ep_size * pp_size)
+        checker.check(config.ep_rank == config.world_rank % config.ep_size)
         if prepared:
             kernel, allocator = cls._kernel_spec(config)
             checker.check(

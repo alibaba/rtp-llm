@@ -119,6 +119,91 @@ class ModelFactory:
         return model
 
     @staticmethod
+    def _share_pp_speculative_aliases(model, engine_config, propose_model_config):
+        """Hand target-owned global weights to the last PP stage.
+
+        A draft model is built only on the last stage but borrows weights
+        (embedding/head) that are loaded on other stages. Broadcast each
+        owner-stage tensor along the PP lane so alias resolution sees the
+        same tensors as a single-stage run.
+        """
+        pc = engine_config.parallelism_config
+        if pc.pp_size <= 1 or propose_model_config is None:
+            return
+        if engine_config.sp_config.type in (
+            SpeculativeType.NONE,
+            SpeculativeType.DETERMINISTIC,
+        ):
+            return
+        from rtp_llm.models_py.distributed import collective_torch
+        from rtp_llm.utils.model_weight import W
+
+        model_cls = ModelFactory.get_model_cls(propose_model_config.model_type)
+        names = tuple(
+            model_cls.speculative_weight_alias_names(model, propose_model_config)
+        )
+        if not names:
+            return
+        owner_stage = {W.embedding: 0, W.lm_head: pc.pp_size - 1}
+        names = tuple(name for name in names if name in owner_stage)
+        if not names:
+            return
+
+        import torch
+        import torch.distributed as dist
+
+        dtype_codes = {
+            torch.bfloat16: 0,
+            torch.float16: 1,
+            torch.float32: 2,
+            torch.int8: 3,
+            torch.uint8: 4,
+            torch.int32: 5,
+        }
+        code_dtypes = {code: dtype for dtype, code in dtype_codes.items()}
+        group = collective_torch._get_group(collective_torch.Group.PP)
+        lane_stride = pc.dp_size * pc.tp_size
+        world_rank = dist.get_rank()
+        if (
+            lane_stride * pc.pp_size != dist.get_world_size()
+            or world_rank // lane_stride != pc.pp_rank
+        ):
+            raise ValueError(
+                "PP alias broadcast expects contiguous pp-major stage layout: "
+                f"dp*tp*pp={lane_stride * pc.pp_size}, world={dist.get_world_size()}, "
+                f"rank={world_rank}, pp_rank={pc.pp_rank}"
+            )
+        for name in names:
+            owner = owner_stage[name]
+            src = world_rank - pc.pp_rank * lane_stride + owner * lane_stride
+            meta = torch.zeros(8, dtype=torch.int64, device="cuda")
+            if pc.pp_rank == owner:
+                tensor = model.weight.get_global_weight(name).contiguous()
+                meta[0] = tensor.dim()
+                meta[1 : 1 + tensor.dim()] = torch.tensor(
+                    tensor.shape, dtype=torch.int64, device="cuda"
+                )
+                meta[1 + tensor.dim()] = dtype_codes[tensor.dtype]
+                dist.broadcast(meta, src=src, group=group)
+                dist.broadcast(tensor, src=src, group=group)
+                logging.info(
+                    f"shared speculative alias {name!r} from pp stage {owner} "
+                    f"shape={tuple(tensor.shape)} dtype={tensor.dtype}"
+                )
+            else:
+                dist.broadcast(meta, src=src, group=group)
+                ndim = int(meta[0])
+                shape = [int(x) for x in meta[1 : 1 + ndim]]
+                dtype = code_dtypes[int(meta[1 + ndim])]
+                tensor = torch.empty(shape, dtype=dtype, device="cuda")
+                dist.broadcast(tensor, src=src, group=group)
+                model.weight.set_global_weight(name, tensor)
+                logging.info(
+                    f"received speculative alias {name!r} from pp stage {owner} "
+                    f"shape={shape} dtype={dtype}"
+                )
+
+    @staticmethod
     def get_sp_model(
         model_config: ModelConfig,
         propose_model_config: Optional[ModelConfig],
@@ -326,6 +411,10 @@ class ModelFactory:
             logging.info("create fake_model")
 
         logging.info(f"create model finish")
+
+        ModelFactory._share_pp_speculative_aliases(
+            model, engine_config, propose_model_config
+        )
 
         # Create propose model if provided
         propose_model = ModelFactory.get_sp_model(
@@ -684,7 +773,10 @@ class ModelFactory:
         layer_ids = [int(layer_id) for layer_id in layer_ids]
         if not layer_ids or layer_ids != sorted(set(layer_ids)):
             raise ValueError("dflash target layer ids must be unique and ordered")
-        if any(layer_id < 0 or layer_id >= model_config.num_layers for layer_id in layer_ids):
+        if any(
+            layer_id < 0 or layer_id >= model_config.num_layers
+            for layer_id in layer_ids
+        ):
             raise ValueError(
                 f"dflash target layer ids {layer_ids} are invalid for target layers={model_config.num_layers}"
             )
@@ -694,10 +786,15 @@ class ModelFactory:
                 "dflash layer_types count must equal draft num_layers: "
                 f"{len(layer_types)} != {propose_model_config.num_layers}"
             )
-        if any(layer_type not in ("sliding_attention", "full_attention") for layer_type in layer_types):
+        if any(
+            layer_type not in ("sliding_attention", "full_attention")
+            for layer_type in layer_types
+        ):
             raise ValueError(f"unsupported dflash layer types: {layer_types}")
         if "sliding_attention" in layer_types and (window is None or int(window) <= 0):
-            raise ValueError("dflash sliding_attention requires a positive sliding_window")
+            raise ValueError(
+                "dflash sliding_attention requires a positive sliding_window"
+            )
         if native_block_size is None:
             raise ValueError(
                 "sp_type dflash requires checkpoint dflash_native_block_size "
@@ -726,7 +823,9 @@ class ModelFactory:
                 "dflash requires input_vocab_size to match the target shared embedding: "
                 f"{input_vocab} != {target_input_vocab}"
             )
-        config_dtype = str(getattr(propose_model_config, "config_dtype", None) or "").lower()
+        config_dtype = str(
+            getattr(propose_model_config, "config_dtype", None) or ""
+        ).lower()
         effective_dtype = getattr(propose_model_config, "data_type", None)
         # The effective dtype is resolved by init_precision_config from
         # --act_type or the checkpoint dtype, so a checkpoint json without an
@@ -742,7 +841,11 @@ class ModelFactory:
                 "DFlash V1 supports BF16 draft weights and activations only, got "
                 f"config_dtype={config_dtype!r}, data_type={effective_dtype!r}"
             )
-        if getattr(propose_model_config, "quantization", None) not in (None, "", "none"):
+        if getattr(propose_model_config, "quantization", None) not in (
+            None,
+            "",
+            "none",
+        ):
             raise ValueError("DFlash V1 does not support quantized draft weights")
         if getattr(propose_model_config, "quant_config", None) is not None:
             raise ValueError("DFlash V1 does not support a draft quant_config")
@@ -767,9 +870,7 @@ class ModelFactory:
                 "the target cannot back a BF16-only DFlash draft"
             )
         for geometry_field in ("kv_head_num", "size_per_head"):
-            draft_value = int(
-                getattr(propose_model_config.attn_config, geometry_field)
-            )
+            draft_value = int(getattr(propose_model_config.attn_config, geometry_field))
             target_value = int(getattr(model_config.attn_config, geometry_field))
             if draft_value != target_value:
                 raise ValueError(

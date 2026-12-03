@@ -206,6 +206,41 @@ void CacheConfig::setGroupBlockLayout(const std::vector<std::string>& group_tags
     cache_topology = CacheTopology::create(std::move(groups), topology().layers());
 }
 
+std::shared_ptr<const CacheTopology> CacheConfig::p2pTransferTopologyPtr() const {
+    const auto&                     topology = topologyPtr();
+    std::unordered_set<std::string> removed_tags;
+    std::vector<GroupBase>          groups;
+    groups.reserve(topology->groups().size());
+    for (const auto& group : topology->groups()) {
+        if (group.tag == "m3pro_dspark_window") {
+            removed_tags.emplace(group.tag);
+            continue;
+        }
+        groups.push_back(group);
+    }
+    if (removed_tags.empty()) {
+        return topology;
+    }
+    std::vector<LayerBase> layers;
+    layers.reserve(topology->layers().size());
+    for (const auto& layer : topology->layers()) {
+        bool kept = true;
+        for (const auto& tag : layer.group_tags) {
+            if (removed_tags.count(tag) != 0) {
+                kept = false;
+                break;
+            }
+        }
+        if (!kept) {
+            continue;
+        }
+        LayerBase projected = layer;
+        projected.layer_id  = static_cast<int>(layers.size());
+        layers.push_back(std::move(projected));
+    }
+    return CacheTopology::create(std::move(groups), std::move(layers));
+}
+
 std::shared_ptr<const CacheTopology> CacheConfig::activeModelTopologyPtr() const {
     const auto& allocated_topology = topologyPtr();
     if (mtp_sub_configs.empty()) {
@@ -240,11 +275,9 @@ CacheConfig::mergeMTPModule(const CacheConfig& propose_config, int module_index,
     bool       any_group                = false;
     for (const auto& propose_group : propose_config.topology().groups()) {
         const auto& tag              = propose_group.tag;
-        const bool  has_exact_target = std::any_of(target_groups.begin(),
-                                                  target_groups.end(),
-                                                  [&tag](const auto& group) { return group.tag == tag; });
-        if (!has_exact_target && tag == "m3pro_dspark_window"
-            && propose_group.policy.group_type == CacheGroupType::SWA
+        const bool  has_exact_target = std::any_of(
+            target_groups.begin(), target_groups.end(), [&tag](const auto& group) { return group.tag == tag; });
+        if (!has_exact_target && tag == "m3pro_dspark_window" && propose_group.policy.group_type == CacheGroupType::SWA
             && propose_group.policy.sliding_window_size > 0) {
             // The coordinator owns this pool, but only draft layers use it.
             target_groups.push_back(propose_group);
@@ -407,8 +440,7 @@ const GroupBase& CacheConfig::physicalGroupForLayer(int layer_id, const std::str
             sub_config != nullptr, "CacheConfig has null MTP configuration at module=%zu", module_index);
         const auto first_layer_id =
             mtpGlobalLayerId(layer_num, static_cast<int>(module_index), sub_config->layer_num, 0);
-        if (first_layer_id != std::numeric_limits<uint32_t>::max()
-            && static_cast<uint64_t>(layer_id) >= first_layer_id
+        if (first_layer_id != std::numeric_limits<uint32_t>::max() && static_cast<uint64_t>(layer_id) >= first_layer_id
             && static_cast<uint64_t>(layer_id) - first_layer_id < sub_config->layer_num) {
             return sub_config->topology().groupForLayer(layer_id - static_cast<int>(first_layer_id), tag);
         }
@@ -497,10 +529,8 @@ uint32_t CacheConfig::blockNumForGroup(const GroupBase& group, uint32_t baseline
     RTP_LLM_CHECK_WITH_INFO(weight > 0, "cache pool '%s' block weight must be positive", group.tag.c_str());
     // Main's #1574 rule: a group either pins its own explicit block count or
     // follows the global baseline; pool weights scale the baseline share.
-    const uint64_t blocks =
-        group.policy.explicit_block_num > 0 ?
-            group.policy.explicit_block_num :
-            static_cast<uint64_t>(baseline) * weight;
+    const uint64_t blocks = group.policy.explicit_block_num > 0 ? group.policy.explicit_block_num :
+                                                                  static_cast<uint64_t>(baseline) * weight;
     RTP_LLM_CHECK_WITH_INFO(
         blocks <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),
         "cache pool '%s' block count exceeds int32 block ID range: baseline=%u weight=%u blocks=%lu",
@@ -525,7 +555,7 @@ uint32_t CacheConfig::maxBaselineBlockNum() const {
         RTP_LLM_CHECK_WITH_INFO(weight > 0, "cache pool '%s' block weight must be positive", group.tag.c_str());
         // Baseline * weight must stay inside the int32 block-ID range.
         const uint64_t limit = static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) / weight;
-        maximum = std::min(maximum, limit);
+        maximum              = std::min(maximum, limit);
     }
     return static_cast<uint32_t>(maximum);
 }
@@ -558,7 +588,8 @@ void CacheConfig::finalizeBlockNums(uint32_t                   global_block_num,
             const auto it = pp_overrides->find(group.tag);
             RTP_LLM_CHECK_WITH_INFO(
                 it != pp_overrides->end(), "cache group [%s] is missing from PP block overrides", group.tag.c_str());
-            RTP_LLM_CHECK_WITH_INFO(it->second > 0, "cache group [%s] requires positive block count", group.tag.c_str());
+            RTP_LLM_CHECK_WITH_INFO(
+                it->second > 0, "cache group [%s] requires positive block count", group.tag.c_str());
             group.block_num = it->second;
         } else {
             group.block_num = blockNumForGroup(group, global_block_num);

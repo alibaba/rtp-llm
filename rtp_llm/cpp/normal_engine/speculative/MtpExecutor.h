@@ -100,12 +100,12 @@ public:
                                                              bool cache_snapshot_ready = false);
     static int               selectMtpPreviousSeqLenUpperBound(bool pending, int previous_next_bound, int host_seq_len);
 
-    static bool              hasLinearCacheSnapshotCapacity(const std::list<GenerateStreamPtr>& streams,
-                                                            const CacheConfig&                  cache_config,
-                                                            const std::vector<CacheGroupType>&  group_types,
-                                                            int64_t                             physical_width,
-                                                            int64_t                             kernel_width,
-                                                            int64_t                             max_accept_length);
+    static bool hasLinearCacheSnapshotCapacity(const std::list<GenerateStreamPtr>& streams,
+                                               const CacheConfig&                  cache_config,
+                                               const std::vector<CacheGroupType>&  group_types,
+                                               int64_t                             physical_width,
+                                               int64_t                             kernel_width,
+                                               int64_t                             max_accept_length);
 
 protected:
     static bool speculativePrefillCPRoleIsValid(const PrefillCPConfig& prefill_cp_config, RoleType role_type);
@@ -132,8 +132,8 @@ protected:
     absl::Status        rendezvousSpeculativeTargetSamplingStatus(const absl::Status& local_status);
     absl::Status
     prepareAndCommitSpeculativeTargetState(torch::Tensor& accept_len, size_t batch_size, bool is_fake_stream = false);
-    void                rollbackSpeculativeTargetStateOrFailStop(const char* phase);
-    void                rollbackSpeculativeTargetStateBestEffort(const char* phase) noexcept;
+    void rollbackSpeculativeTargetStateOrFailStop(const char* phase);
+    void rollbackSpeculativeTargetStateBestEffort(const char* phase) noexcept;
 
     void maybePrintModelInput(const GptModelInputs& model_input, const std::string& prefix) const;
     void beginProfiledWork();
@@ -203,11 +203,11 @@ protected:
                                       SamplerOutput                                draft_prefill_sampler_output,
                                       const std::optional<LinearReplayInputs>&     linear_replay,
                                       const std::vector<GenerateStream::LinearReplayRound>& replay_rounds,
-                                      std::shared_ptr<torch::Event>                rejection_event,
-                                      std::shared_ptr<torch::Event>                draft_event,
-                                      std::shared_ptr<RecordedBatch>               recorded_batch,
-                                      MtpTargetLogprobs                            target_logprobs,
-                                      DecodeWindowTraceKey                         trace_key);
+                                      std::shared_ptr<torch::Event>                         rejection_event,
+                                      std::shared_ptr<torch::Event>                         draft_event,
+                                      std::shared_ptr<RecordedBatch>                        recorded_batch,
+                                      MtpTargetLogprobs                                     target_logprobs,
+                                      DecodeWindowTraceKey                                  trace_key);
 
     torch::Tensor gatherPreviousTargetTokens(const StreamGroups& stream_groups,
                                              int64_t             batch_size,
@@ -265,18 +265,18 @@ protected:
     // Attach next-step device state, then fork a worker that waits on caller-
     // recorded rejection/draft events and runs D2H/specUpdate/KV release off
     // the main thread.
-    absl::Status dispatchDecodeAsync(const StreamGroups&                          stream_groups,
-                                     const speculative::SpeculativeSamplerOutput& spec_decode_output,
-                                     const torch::Tensor&                         verify_position_ids,
-                                     const torch::Tensor&                         kv_cache_block_id,
-                                     const torch::Tensor&                         kv_cache_kernel_block_id,
-                                     MergedOutput                                 draft_prefill_output,
+    absl::Status dispatchDecodeAsync(const StreamGroups&                                   stream_groups,
+                                     const speculative::SpeculativeSamplerOutput&          spec_decode_output,
+                                     const torch::Tensor&                                  verify_position_ids,
+                                     const torch::Tensor&                                  kv_cache_block_id,
+                                     const torch::Tensor&                                  kv_cache_kernel_block_id,
+                                     MergedOutput                                          draft_prefill_output,
                                      const std::optional<LinearReplayInputs>&              linear_replay,
                                      const std::vector<GenerateStream::LinearReplayRound>& replay_rounds,
-                                     std::shared_ptr<torch::Event>                rejection_event,
-                                     std::shared_ptr<torch::Event>                draft_event,
-                                     MtpTargetLogprobs                            target_logprobs,
-                                     DecodeWindowTraceKey                         trace_key);
+                                     std::shared_ptr<torch::Event>                         rejection_event,
+                                     std::shared_ptr<torch::Event>                         draft_event,
+                                     MtpTargetLogprobs                                     target_logprobs,
+                                     DecodeWindowTraceKey                                  trace_key);
 
     // Synchronous dispatch also publishes the same per-stream device state as
     // the async path, using the host seqLength after specUpdate as truth.
@@ -328,6 +328,7 @@ private:
     // unlike MTP there is no autoregressive draft loop or hidden-state chain.
     bool is_block_draft_ = false;
     bool is_dflash_      = false;
+    bool is_dspark_      = false;
     // Dedicated PREFILL workers only seed DSpARK's draft feature KV and must
     // not construct proposal wrappers or require proposal-only Markov weights.
     bool          dspark_prefill_commit_only_ = false;

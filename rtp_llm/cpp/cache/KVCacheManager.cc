@@ -736,16 +736,16 @@ void KVCacheManager::initLinearReplayPool() {
     const auto layout = coordinator_manager_->allLayerCacheBase();
     const auto slots  = plan.slotCount();
     for (const int group_id : config_.linear_replay.group_ids) {
-        const auto& group = config_.groups().at(static_cast<size_t>(group_id));
-        auto& layers = linear_replay_by_tag_[group.tag];
+        const auto& group  = config_.groups().at(static_cast<size_t>(group_id));
+        auto&       layers = linear_replay_by_tag_[group.tag];
         layers.resize(config_.layer_num);
         for (const int layer_id : config_.layerIdsForGroup(group.tag)) {
             if (layer_id < 0 || layer_id >= static_cast<int>(config_.layer_num)) {
                 continue;
             }
             const auto& base = layout.at(group.tag, static_cast<size_t>(layer_id)).kv_addr;
-            RTP_LLM_CHECK_WITH_INFO(base.defined(), "LINEAR replay layer %d tag=%s has no cache buffer",
-                                    layer_id, group.tag.c_str());
+            RTP_LLM_CHECK_WITH_INFO(
+                base.defined(), "LINEAR replay layer %d tag=%s has no cache buffer", layer_id, group.tag.c_str());
             auto                              f32 = torch::TensorOptions().device(base.device()).dtype(torch::kFloat32);
             torch_ext::LinearReplayLayerCache replay;
             replay.k = torch::empty(c10::IntArrayRef(plan.k_shape.data(), plan.k_shape.size()), f32);
@@ -757,7 +757,7 @@ void KVCacheManager::initLinearReplayPool() {
             layers[static_cast<size_t>(layer_id)] = std::move(replay);
         }
     }
-    linear_replay_slots_ = std::make_shared<LinearReplaySlotPool>(static_cast<size_t>(slots));
+    linear_replay_slots_      = std::make_shared<LinearReplaySlotPool>(static_cast<size_t>(slots));
     linear_replay_retirement_ = std::make_shared<LinearReplayRetirementQueue>();
 }
 
@@ -777,11 +777,11 @@ std::shared_ptr<LinearReplayBlockHold> KVCacheManager::holdLinearReplayBlocks(co
     std::vector<std::pair<DeviceBlockPoolPtr, BlockIndicesType>> held;
     for (const int group_id : config_.linear_replay.group_ids) {
         const auto& group = config_.groups().at(static_cast<size_t>(group_id));
-        const auto& pool = coordinator_manager_->groupBlockPools().at(static_cast<size_t>(group_id));
+        const auto& pool  = coordinator_manager_->groupBlockPools().at(static_cast<size_t>(group_id));
         std::unordered_set<BlockIdxType> unique;
         for (int batch = 0; batch < resource->batchSize(); ++batch) {
             const auto& blocks = resource->blocks(batch, group.tag);
-            size_t begin = resource->cacheResource(batch).linearReplayActiveBegin(group.tag, blocks.size());
+            size_t      begin  = resource->cacheResource(batch).linearReplayActiveBegin(group.tag, blocks.size());
             size_t      end    = blocks.size();
             if (state_token_position >= 0) {
                 begin = static_cast<size_t>(state_token_position) / group.seqSizePerBlock();
@@ -832,22 +832,26 @@ bool KVCacheManager::makeLinearReplayTailsPrivate(
         }
     }
     struct Replacement {
-        int batch;
-        std::string tag;
-        size_t position;
-        BlockIdxType source;
-        BlockIdxType destination;
+        int                batch;
+        std::string        tag;
+        size_t             position;
+        BlockIdxType       source;
+        BlockIdxType       destination;
         DeviceBlockPoolPtr pool;
     };
     std::vector<Replacement> replacements;
-    struct ActiveBegin { int batch; std::string tag; size_t begin; };
+    struct ActiveBegin {
+        int         batch;
+        std::string tag;
+        size_t      begin;
+    };
     std::vector<ActiveBegin> active_begins;
     for (const int group_id : config_.linear_replay.group_ids) {
         const auto& group = config_.groups().at(static_cast<size_t>(group_id));
-        const auto& pool = coordinator_manager_->groupBlockPools().at(static_cast<size_t>(group_id));
+        const auto& pool  = coordinator_manager_->groupBlockPools().at(static_cast<size_t>(group_id));
         for (int batch = 0; batch < resource->batchSize(); ++batch) {
             const auto& blocks = resource->blocks(batch, group.tag);
-            size_t begin = blocks.size() > 2 ? blocks.size() - 2 : 0;
+            size_t      begin  = blocks.size() > 2 ? blocks.size() - 2 : 0;
             if (min_processed_length >= 0) {
                 // Capacity checks require two tail slots at seqLength (processed + 1).
                 // Proposal slots and previous reservations must not move that tail forward.
@@ -857,7 +861,7 @@ bool KVCacheManager::makeLinearReplayTailsPrivate(
             }
             active_begins.push_back({batch, group.tag, begin});
             for (size_t position = begin; position < blocks.size(); ++position) {
-                const auto source = blocks[position];
+                const auto source           = blocks[position];
                 uint32_t   owned_references = 1;
                 for (const auto* hold : owned_holds) {
                     owned_references += hold->contains(pool.get(), source);
@@ -879,8 +883,12 @@ bool KVCacheManager::makeLinearReplayTailsPrivate(
                 if (!destination) {
                     RTP_LLM_LOG_WARNING("LINEAR replay tail copy failed tag=%s batch=%d position=%zu free=%zu "
                                         "total=%zu staged=%zu",
-                                        group.tag.c_str(), batch, position, pool->freeBlocksNum(),
-                                        pool->totalBlocksNum(), replacements.size());
+                                        group.tag.c_str(),
+                                        batch,
+                                        position,
+                                        pool->freeBlocksNum(),
+                                        pool->totalBlocksNum(),
+                                        replacements.size());
                     for (const auto& item : replacements) {
                         item.pool->decRef(item.destination);
                     }
@@ -909,7 +917,7 @@ void KVCacheManager::markLinearReplayStarted(const BatchKVCacheResourcePtr& reso
         return;
     }
     for (const int group_id : config_.linear_replay.group_ids) {
-        const auto& group = config_.groups().at(static_cast<size_t>(group_id));
+        const auto&  group    = config_.groups().at(static_cast<size_t>(group_id));
         const size_t position = static_cast<size_t>(std::max(0, processed_length)) / group.seqSizePerBlock();
         for (int batch = 0; batch < resource->batchSize(); ++batch) {
             resource->cacheResource(batch).restrictLinearReplayPrefix(group.tag, position);
@@ -1224,8 +1232,12 @@ bool KVCacheManager::executeFunction(const FunctionRequestPB& request, FunctionR
         return p2p_connector_ && p2p_connector_->executeFunction(request, response);
     }
     const int rank = parallelism_config_.pp_rank * parallelism_config_.tp_size + parallelism_config_.tp_rank;
-    return BlockTreeCache::executeFunction(block_tree_cache_.get(), rank, request, response,
-                                           std::chrono::steady_clock::time_point::max(), parallelism_config_.pp_size > 1);
+    return BlockTreeCache::executeFunction(block_tree_cache_.get(),
+                                           rank,
+                                           request,
+                                           response,
+                                           std::chrono::steady_clock::time_point::max(),
+                                           parallelism_config_.pp_size > 1);
 }
 
 void KVCacheManager::initCacheEventPublisher(std::shared_ptr<KVCacheEventReporter> reporter) {
@@ -1476,7 +1488,7 @@ bool KVCacheManager::initP2PConnector() {
         const auto& draft = *config_.mtp_sub_configs.front();
         append_layout(draft, draft.layer_num, local_stage.mutable_draft_shards());
     }
-    const bool decode                = pd_sep_config_.role_type == RoleType::DECODE;
+    const bool decode = pd_sep_config_.role_type == RoleType::DECODE;
     if (decode && cache_store_config_.p2p_writeback_enable && config_.local_kv_cache_sharded
         && parallelism_config_.tp_size > 1) {
         RTP_LLM_LOG_ERROR("KVCacheManager: p2p_writeback_enable does not support sharded local Decode KV cache "
@@ -1532,7 +1544,7 @@ bool KVCacheManager::initP2PConnector() {
                                                  pd_sep_config_,
                                                  static_cast<uint32_t>(topology->layers().size()),
                                                  config_.totalGroupBlockSizeBytes());
-    p2p_config.scheduler_config.topology                        = topology;
+    p2p_config.scheduler_config.topology                        = config_.p2pTransferTopologyPtr();
     p2p_config.scheduler_config.pipeline_layout                 = p2p_pipeline_layout_;
     p2p_config.scheduler_config.use_group_cache_transfer_policy = config_.usesGroupCacheTransferPolicy();
     p2p_config.scheduler_config.use_mla                         = config_.use_mla;
@@ -1559,8 +1571,8 @@ bool KVCacheManager::initP2PConnector() {
     }
     p2p_config.scheduler_config.physical_block_bytes_by_group = std::move(instance_block_bytes);
     p2p_config.scheduler_config.cache_key_tokens_per_block    = config_.seq_size_per_block;
-    p2p_config.scheduler_config.cache_key_hash_seed        = config_.cache_key_hash_seed;
-    p2p_config.worker_config.cache_key_tokens_per_block    = config_.seq_size_per_block;
+    p2p_config.scheduler_config.cache_key_hash_seed           = config_.cache_key_hash_seed;
+    p2p_config.worker_config.cache_key_tokens_per_block       = config_.seq_size_per_block;
     const int cp_size =
         parallelism_config_.prefill_cp_config.kv_cache_sharded ? static_cast<int>(parallelism_config_.tp_size) : 1;
     p2p_config.scheduler_config.cp_size = cp_size;
@@ -1713,15 +1725,15 @@ std::shared_ptr<AsyncContext> KVCacheManager::asyncWriteBack(const BatchKVCacheR
         if (!tokens->imageCacheIdentity(0, input_length).empty()) {
             return skip("unsupported_image_cache_identity");
         }
-        const size_t block_size    = config_.seq_size_per_block;
-        const size_t cp_size       = routing->prefill_cp_size;
-        const size_t ready_units   = kv_ready_token_count / block_size / cp_size;
-        const size_t prompt_units  = input_length / block_size / cp_size;
+        const size_t block_size   = config_.seq_size_per_block;
+        const size_t cp_size      = routing->prefill_cp_size;
+        const size_t ready_units  = kv_ready_token_count / block_size / cp_size;
+        const size_t prompt_units = input_length / block_size / cp_size;
         if (ready_units <= prompt_units) {
             return skip("no_complete_suffix");
         }
-        const size_t ready_tokens = ready_units * cp_size * block_size;
-        const auto   groups       = coordinator_manager_->cacheGroups();
+        const size_t    ready_tokens = ready_units * cp_size * block_size;
+        const auto      groups       = coordinator_manager_->cacheGroups();
         KVCacheResource selected;
         selected.initGroups(config_.topologyPtr());
         for (const auto& group : groups) {

@@ -262,24 +262,26 @@ private:
     /** The local execution loop has processed the terminal plan. */
     bool stopped_ = false;
 
-    bool    sp_enabled_             = false;
-    bool    is_dspark_              = false;
-    int64_t propose_step_           = 0;
-    size_t  position_id_len_factor_ = 1;
+    bool    sp_enabled_   = false;
+    bool    is_dspark_    = false;
+    int64_t propose_step_ = 0;
+    /** DSpARK sampler keeps target_verify_width - 1 proposals per round. */
+    size_t dspark_retained_proposals_ = 0;
+    size_t position_id_len_factor_    = 1;
 
     const bool track_dspark_cache_store_;
 
     const mtp::DraftInputLayout                      draft_input_layout_;
-    size_t                                           draft_vocab_size_   = 0;
+    size_t                                           draft_vocab_size_ = 0;
     torch::Tensor                                    d2t_map_;
     torch::Tensor                                    dspark_markov_w1_;
     torch::Tensor                                    dspark_markov_w2_;
     std::unique_ptr<SpecLogitsVerifyRunner>          spec_logits_verify_runner_;
     std::unique_ptr<speculative::SpeculativeSampler> speculative_sampler_;
     /** DSpARK separates PROPOSE/COMMIT wrappers over a shared model and KV; eager MTP/EAGLE reuses draft_model_. */
-    std::unique_ptr<ModelBase>                       draft_model_;
-    std::unique_ptr<ModelBase>                       draft_commit_model_;
-    std::unique_ptr<speculative::FastTopKSampler>    fast_topk_sampler_;
+    std::unique_ptr<ModelBase>                    draft_model_;
+    std::unique_ptr<ModelBase>                    draft_commit_model_;
+    std::unique_ptr<speculative::FastTopKSampler> fast_topk_sampler_;
 
     const ParallelismConfig      parallelism_config_;
     const RankLayout             pp_layout_;
