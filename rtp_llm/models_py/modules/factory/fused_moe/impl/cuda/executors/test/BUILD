@@ -346,6 +346,15 @@ py_test(
     exec_properties = {"gpu": "RTX_5000_PRO_CU13", "gpu_count": "1"},
 )
 
+py_test(
+    name = "sm120_nvfp4_moe_test",
+    srcs = ["sm120_nvfp4_moe_test.py"],
+    deps = ["//rtp_llm/models_py/standalone:auto_model"],
+    env = {"GPU_COUNT": "1"},
+    tags = ["RTX_5000_PRO_CU13"],
+    exec_properties = {"gpu": "RTX_5000_PRO_CU13", "gpu_count": "1"},
+)
+
 models_py_test(
     name = "small_moe_gemv_test",
     src = "small_moe_gemv_test.py",

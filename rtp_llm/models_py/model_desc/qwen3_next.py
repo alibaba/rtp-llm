@@ -1384,6 +1384,27 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             return project(value, gate, self.out_proj)
         return self.out_proj(self.norm(value, gate))
 
+    def _output_project_all_reduce(
+        self, attn_output, gate, *, group, fallback_all_reduce
+    ):
+        value = attn_output.reshape(-1, self.local_num_v_heads * self.head_v_dim)
+        project_ar = getattr(self.norm, "forward_project_all_reduce", None)
+        if callable(project_ar):
+            return project_ar(
+                value,
+                gate,
+                self.out_proj,
+                group=group,
+                fallback_all_reduce=fallback_all_reduce,
+            )
+        if hasattr(self.out_proj, "forward_all_reduce"):
+            return self.out_proj.forward_all_reduce(
+                self.norm(value, gate),
+                group=group,
+                fallback_all_reduce=fallback_all_reduce,
+            )
+        return fallback_all_reduce(self._output_project(attn_output, gate), group=group)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1420,11 +1441,22 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 kv_cache,
                 attn_meta,
             )
-        attn_output = self._output_project(attn_output, z)
         if self.parallelism_config.get_attn_tp_size() > 1:
             reduce_output = getattr(self, "tp_all_reduce", all_reduce)
-            attn_output = reduce_output(attn_output, group=Group.TP)
-        return attn_output
+            from rtp_llm.models_py.distributed.sm120_fused_gemm_allreduce import (
+                get_sm120_fused_gemm_allreduce,
+            )
+
+            if get_sm120_fused_gemm_allreduce() is not None:
+                return self._output_project_all_reduce(
+                    attn_output,
+                    z,
+                    group=Group.TP,
+                    fallback_all_reduce=reduce_output,
+                )
+            attn_output = self._output_project(attn_output, z)
+            return reduce_output(attn_output, group=Group.TP)
+        return self._output_project(attn_output, z)
 
 
 class Qwen3NextDecoderLayer(nn.Module):

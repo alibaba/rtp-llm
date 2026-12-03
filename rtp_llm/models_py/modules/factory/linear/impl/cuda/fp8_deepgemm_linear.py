@@ -325,6 +325,81 @@ class CudaFp8DeepGEMMLinear(LinearBase):
         # Prepare output tensor
         return self.forward_quantized(input_fp8, input_scales, out=out)
 
+    def forward_quantized_all_reduce(
+        self,
+        input_fp8: torch.Tensor,
+        input_scales: torch.Tensor,
+        group,
+        *,
+        out: Optional[torch.Tensor] = None,
+        fallback_all_reduce=None,
+        outer_module: Optional[object] = None,
+        fallback_gemm=None,
+        skip_agree: bool = False,
+    ) -> torch.Tensor:
+        """Run FP8 group128 GEMM + TP AllReduce via SM120 fused path when agreed, else fallback."""
+        from rtp_llm.models_py.distributed.sm120_fused_gemm_allreduce import (
+            fused_fp8_linear_all_reduce,
+        )
+
+        return fused_fp8_linear_all_reduce(
+            self,
+            input_fp8,
+            input_scales,
+            group=group,
+            out=out,
+            fallback_all_reduce=fallback_all_reduce,
+            outer_module=outer_module,
+            fallback_gemm=fallback_gemm,
+            skip_agree=skip_agree,
+        )
+
+    def forward_all_reduce(
+        self,
+        input: torch.Tensor,
+        group,
+        *,
+        out: Optional[torch.Tensor] = None,
+        input_scales: Optional[torch.Tensor] = None,
+        fallback_all_reduce=None,
+    ) -> torch.Tensor:
+        """Quantize input (if BF16) and execute fused FP8 GEMM + TP AllReduce with consensus fallback."""
+        from rtp_llm.models_py.distributed.rank_layout import Group
+        from rtp_llm.models_py.distributed.sm120_fused_gemm_allreduce import (
+            _reduce_into,
+            get_sm120_fused_gemm_allreduce,
+            has_linear_hooks,
+        )
+
+        comm = get_sm120_fused_gemm_allreduce()
+        if comm is not None and group == Group.TP:
+            local_ok = False
+            input_fp8 = None
+            resolved_scales = None
+            if self.scale_ue8m0 and self.bias is None and not has_linear_hooks(self):
+                self._validate_input(input)
+                input_fp8, resolved_scales = self.quantize_input(input, input_scales)
+                local_ok = comm.can_fuse(
+                    input_fp8,
+                    resolved_scales,
+                    self.weight,
+                    self.weight_scales,
+                    out=out,
+                )
+            if comm.agree_fuse(local_ok):
+                return comm.fused_gemm_allreduce(
+                    input_fp8,
+                    resolved_scales,
+                    self.weight,
+                    self.weight_scales,
+                    out=out,
+                )
+
+        output = self(input, out=out, input_scales=input_scales)
+        return _reduce_into(
+            output, group, out=out, fallback_all_reduce=fallback_all_reduce
+        )
+
     def forward_silu_and_mul_quantized(
         self, gate_up: torch.Tensor
     ) -> Optional[torch.Tensor]:
@@ -354,3 +429,60 @@ class CudaFp8DeepGEMMLinear(LinearBase):
             preserve_silu_mul_rounding=True,
         )
         return self.forward_quantized(input_fp8, input_scales)
+
+    def forward_silu_and_mul_quantized_all_reduce(
+        self,
+        gate_up: torch.Tensor,
+        group,
+        *,
+        fallback_all_reduce=None,
+        outer_module: Optional[object] = None,
+        allow_local: bool = True,
+    ) -> Optional[torch.Tensor]:
+        """Consume dense SwiGLU input directly into fused FP8 GEMM + TP AllReduce."""
+        if (
+            not self.scale_ue8m0
+            or gate_up.dim() != 2
+            or gate_up.shape[-1] != 2 * self.K
+            or self.K % 512 != 0
+        ):
+            return None
+        from rtp_llm.models_py.distributed.rank_layout import Group
+        from rtp_llm.models_py.distributed.sm120_fused_gemm_allreduce import (
+            get_sm120_fused_gemm_allreduce,
+            has_linear_hooks,
+        )
+
+        comm = get_sm120_fused_gemm_allreduce()
+        if comm is None or group != Group.TP:
+            return None
+
+        local_ok = False
+        input_fp8 = None
+        input_scales = None
+        if (
+            allow_local
+            and gate_up.dtype == torch.bfloat16
+            and gate_up.is_contiguous()
+            and self.bias is None
+            and not has_linear_hooks(self)
+            and (outer_module is None or not has_linear_hooks(outer_module))
+        ):
+            input_fp8, input_scales = sgl_per_token_group_quant_fp8(
+                gate_up,
+                group_size=128,
+                eps=1e-4,
+                column_major_scales=True,
+                scale_tma_aligned=True,
+                scale_ue8m0=True,
+                fuse_silu_and_mul=True,
+                preserve_silu_mul_rounding=True,
+            )
+            local_ok = comm.can_fuse(
+                input_fp8, input_scales, self.weight, self.weight_scales
+            )
+        if comm.agree_fuse(local_ok):
+            return comm.fused_gemm_allreduce(
+                input_fp8, input_scales, self.weight, self.weight_scales
+            )
+        return None

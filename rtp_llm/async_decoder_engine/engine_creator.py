@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import TYPE_CHECKING, Optional
 
@@ -43,11 +44,34 @@ def create_engine(
     torch.ops.rtp_llm.init_engine(alog_conf_path)
 
     from rtp_llm.models_py.distributed.all_reduce import prepare_collective_workspaces
+    from rtp_llm.models_py.distributed.sm120_fused_gemm_allreduce import (
+        prepare_model_gemm_allreduce,
+    )
 
-    model_configs = [model.model_config]
+    models = [model]
     if propose_model is not None and propose_model.model is not None:
-        model_configs.append(propose_model.model.model_config)
-    prepare_collective_workspaces(model_configs, engine_config)
+        models.append(propose_model.model)
+    # Reserve persistent scratch before the collective and KV memory budgets are sized.
+    for loaded in models:
+        py_model = getattr(loaded, "py_model", None)
+        prepare = getattr(py_model, "prepare_inference_workspaces", None)
+        if prepare is not None:
+            params = inspect.signature(prepare).parameters.values()
+            accepts_config = any(
+                p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.VAR_POSITIONAL,
+                )
+                for p in params
+            )
+            if accepts_config:
+                prepare(engine_config)
+            else:
+                prepare()
+    prepare_collective_workspaces([m.model_config for m in models], engine_config)
+    prepare_model_gemm_allreduce(models, engine_config)
 
     if model.model_config.task_type == TaskType.LANGUAGE_MODEL:
         from rtp_llm.async_decoder_engine.rpc_engine import LanguageCppEngine

@@ -6,7 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
-from rtp_llm.models_py.triton_kernels.gated_residual.norm import _norm_fp8_scale
+from rtp_llm.models_py.triton_kernels.gated_residual.norm import norm_fp8_scale
 
 
 @triton.jit
@@ -79,14 +79,7 @@ def _inject_grouped_norm(x, sublayer, gates, gamma, eps=1e-6, *, collect_scale=T
     )
     scale = None
     if collect:
-        scale = torch.empty(1, device=x.device, dtype=torch.float32)
-        _norm_fp8_scale[(1,)](
-            partial,
-            scale,
-            N=rows * 4,
-            BLOCK=triton.next_power_of_2(rows * 4),
-            num_warps=4 if rows < 4096 else 16,
-        )
+        scale = norm_fp8_scale(partial)
     return residual, norm, scale
 
 
@@ -99,10 +92,7 @@ def try_inject_grouped_norm(x, sublayer, gates, gamma, eps, *, collect_scale=Tru
         and sublayer.shape == (*x.shape[:-1], 2560)
         and gates.shape == (*x.shape[:-1], 4)
         and gamma.shape == (10240,)
-        and (
-            1 <= x.numel() // 10240 <= (32 if collect_scale else 64)
-            or 4093 <= x.numel() // 10240 <= 16384
-        )
+        and (1 <= x.numel() // 10240 <= 1024 or 4093 <= x.numel() // 10240 <= 16384)
         and all(
             t.dtype == torch.bfloat16
             and t.device == x.device

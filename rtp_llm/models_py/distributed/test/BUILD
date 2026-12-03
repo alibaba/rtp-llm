@@ -274,3 +274,27 @@ py_test(
     tags = ["H20_CU13", "open_skip"],
     timeout = "moderate",
 )
+
+py_test(
+    name = "sm120_fused_gemm_allreduce_unit_test",
+    srcs = ["sm120_fused_gemm_allreduce_unit_test.py"],
+    deps = [
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py:modules",
+        "//rtp_llm/models_py/distributed:collective_torch",
+    ],
+    timeout = "short",
+)
+
+py_test(
+    name = "sm120_fused_gemm_allreduce_integration_test",
+    srcs = ["sm120_fused_gemm_allreduce_integration_test.py"],
+    deps = [
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py/distributed:collective_torch",
+    ],
+    env = {"GPU_COUNT": "8", "TEST_USING_DEVICE": "CUDA"},
+    tags = ["manual", "open_skip", "RTX_5000_PRO_CU13"],
+    exec_properties = {"gpu": "RTX_5000_PRO_CU13", "gpu_count": "8"},
+    timeout = "moderate",
+)

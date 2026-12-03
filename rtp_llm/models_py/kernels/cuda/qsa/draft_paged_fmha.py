@@ -5,9 +5,11 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from rtp_llm.models_py.kernels.cuda.qsa.chunk_paged_gqa import _can_use_direct_fp8
 from rtp_llm.models_py.kernels.cuda.qsa.draft_layout_triton import _enabled
 from rtp_llm.models_py.kernels.cuda.qsa.grouped_sparse_paged_fmha import (
     _grouped_sparse_paged_split_kernel,
+    _short_config,
 )
 from rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha import main_kv_scale_view
 
@@ -22,7 +24,6 @@ def _merge_draft_metadata_splits(
     RB: tl.constexpr,
     SPLITS: tl.constexpr,
     WITH_GATE: tl.constexpr,
-    GATE_ROW_STRIDE: tl.constexpr = 3072,
 ):
     packed, head = tl.program_id(0), tl.program_id(1)
     request = tl.arange(0, RB)
@@ -48,8 +49,7 @@ def _merge_draft_metadata_splits(
     value = tl.where(valid, value, 0).to(tl.float32)
     offset = packed * 3072 + head * 256 + dim
     if WITH_GATE:
-        gate_offset = packed * GATE_ROW_STRIDE + head * 256 + dim
-        gate = tl.load(GATE + gate_offset).to(tl.float32)
+        gate = tl.load(GATE + offset).to(tl.float32)
         sigmoid = (1.0 / (1.0 + libdevice.exp(-gate))).to(tl.bfloat16).to(tl.float32)
         value *= sigmoid
     tl.store(OUT + offset, value)
@@ -70,13 +70,15 @@ def try_draft_paged_attention(
     page_size,
     kv_scale=None,
     gate=None,
+    kv_scale_is_unity=False,
     packed_qsa_tail=False,
 ):
     """Return None outside the measured domain, before launching any work.
 
     Request lengths and cumulative offsets are validated by the owner.
     Address fusion keeps the same
-    grouped split policy, compensated BF16 PV and BF16 output/gate boundaries.
+    grouped split policy and BF16 output/gate boundaries. FP8 uses single PV;
+    skipping scales requires a promise covering the whole visible cache.
     """
     if not (
         _enabled(qkv)
@@ -86,7 +88,7 @@ def try_draft_paged_attention(
         and qkv.stride(1) == 1
         and qkv.stride(0) >= qkv.shape[1]
         and lengths.ndim == prefixes.ndim == cu.ndim == 1
-        and 1 <= lengths.numel() <= 16
+        and 1 <= lengths.numel() <= 8
         and qkv.shape[0] == 4 * lengths.numel()
         and prefixes.shape == lengths.shape
         and cu.numel() == lengths.numel() + 1
@@ -124,8 +126,7 @@ def try_draft_paged_attention(
                 gate.shape == (qkv.shape[0], 3072)
                 and gate.dtype == torch.bfloat16
                 and gate.device == qkv.device
-                and gate.stride(1) == 1
-                and gate.stride(0) >= 3072
+                and gate.is_contiguous()
                 and not gate.requires_grad
             )
         )
@@ -158,11 +159,19 @@ def try_draft_paged_attention(
         return None
     if scales.stride(0) < 256:
         return None
+    direct_fp8 = kv_scale_is_unity and _can_use_direct_fp8(qkv.device)
     batch = lengths.numel()
     rows = batch * 4
     splits = 32 if batch in (1, 4) else 8
     use_packed_tail = bool(packed_qsa_tail)
     block_k = 128 if batch == 1 and not use_packed_tail else 64
+    num_warps, num_stages = 4, 2
+    rotate_tiles = False
+    tuned = batch in (1, 2, 4, 8)
+    if tuned and not use_packed_tail:
+        splits, block_k, num_warps, num_stages, rotate_tiles = _short_config(
+            batch, 4, 1
+        )
     partial = torch.empty(
         (batch, 12, 4, splits, 258), device=qkv.device, dtype=torch.float32
     )
@@ -199,16 +208,19 @@ def try_draft_paged_attention(
         SKV=scales.stride(1),
         SH=scales.stride(2),
         ST=scales.stride(3),
-        ROTATE_TILES=batch in (1, 4),
+        ROTATE_TILES=rotate_tiles,
         FP16_PV=False,
+        DIRECT_FP8=direct_fp8,
+        UNIT_SCALE=kv_scale_is_unity,
+        PACKED_QSA_TAIL=use_packed_tail,
+        COMPENSATED_PV=use_packed_tail,
         DRAFT_CU=cu,
         DRAFT_LENGTHS=lengths,
         DRAFT_PREFIX=prefixes,
         DRAFT_INPUT=True,
         DRAFT_QS=qkv.stride(0),
-        PACKED_QSA_TAIL=use_packed_tail,
-        num_warps=4,
-        num_stages=2,
+        num_warps=num_warps,
+        num_stages=num_stages,
         enable_fp_fusion=False,
     )
     _merge_draft_metadata_splits[(rows, 12)](
@@ -220,6 +232,5 @@ def try_draft_paged_attention(
         RB=triton.next_power_of_2(batch),
         SPLITS=splits,
         WITH_GATE=gate is not None,
-        GATE_ROW_STRIDE=gate.stride(0) if gate is not None else 3072,
     )
     return output

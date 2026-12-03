@@ -1,5 +1,6 @@
 """Qwen4 BF16 HC consumer with the existing residual/norm rounding order."""
 
+import logging
 from functools import lru_cache
 
 import torch
@@ -26,6 +27,7 @@ class Qwen4GatedResidual(GatedResidual):
             and self.merged_down_inject is not None
             and self.down_projection is None
             and self.inject_projection is None
+            and self.mix_down.is_cuda
             and tuple(self.mix_down.shape) == (320, 10240)
             and torch.cuda.get_device_capability(self.mix_down.device) == (12, 0)
         ):
@@ -52,6 +54,37 @@ class Qwen4GatedResidual(GatedResidual):
             self._bf16_mix_counters = torch.zeros(
                 (2,), device=self.mix_down.device, dtype=torch.int32
             )
+
+        self._decode_gr = None
+        if (
+            self._hc_role == "DECODE"
+            and self.hc_mult == 4
+            and all(
+                projection is None
+                for projection in (
+                    self.down_projection,
+                    self.up_projection,
+                    self.inject_projection,
+                )
+            )
+        ):
+            from .sm120_gr import DecodeGrMixer
+
+            self._decode_gr = DecodeGrMixer.create(
+                self.mix_down, self.mix_up, self.inject
+            )
+            if self._decode_gr is not None:
+                logging.info(
+                    "Qwen4 fused GR enabled: rank=%d role=%s is_mtp=%s write_gate=%s",
+                    (
+                        torch.distributed.get_rank()
+                        if torch.distributed.is_initialized()
+                        else -1
+                    ),
+                    self._hc_role,
+                    is_mtp,
+                    self.inject is not None,
+                )
 
     def _project_down_inject(self, normed):
         side = self._inject_stream
@@ -82,6 +115,13 @@ class Qwen4GatedResidual(GatedResidual):
         return super()._project_down_inject(normed)
 
     def _forward_normed(self, hyper_input, normed, *, down_input_scale=None):
+        if (
+            self._decode_gr is not None
+            and down_input_scale is None
+            and self._decode_gr.supports(normed)
+        ):
+            mixed, gates = self._decode_gr(normed, self.mix_down, self.inject)
+            return mixed, hyper_input, gates
         if (
             self._bf16_mix_raw is not None
             and self.down_projection is None

@@ -53,6 +53,9 @@ from rtp_llm.models_py.modules import FMHAImplBase
 from rtp_llm.models_py.modules.base.common.zero_centered_rms_norm import (
     ZeroCenteredFusedQKRMSNorm,
 )
+from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.sm120_nvfp4_moe import (
+    SM120_MOE_DECODE_FORWARD,
+)
 from rtp_llm.models_py.modules.hybrid.causal_attention import CausalAttention
 from rtp_llm.models_py.modules.hybrid.gated_residual import inject_into_residual
 from rtp_llm.models_py.modules.qwen4_exp.gated_residual import (
@@ -567,11 +570,30 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                     attention = attention.reshape(
                         *hidden_states.shape[:-1], -1
                     ).contiguous()
-                    output = self.o_proj(attention)
-                    if self.tp_size > 1:
-                        output = getattr(self, "tp_all_reduce", all_reduce)(
-                            output, group=Group.TP
+                    if self.tp_size > 1 and hasattr(self.o_proj, "forward_all_reduce"):
+                        from rtp_llm.models_py.distributed.sm120_fused_gemm_allreduce import (
+                            get_sm120_fused_gemm_allreduce,
                         )
+
+                        if get_sm120_fused_gemm_allreduce() is not None:
+                            output = self.o_proj.forward_all_reduce(
+                                attention,
+                                group=Group.TP,
+                                fallback_all_reduce=getattr(
+                                    self, "tp_all_reduce", all_reduce
+                                ),
+                            )
+                        else:
+                            output = self.o_proj(attention)
+                            output = getattr(self, "tp_all_reduce", all_reduce)(
+                                output, group=Group.TP
+                            )
+                    else:
+                        output = self.o_proj(attention)
+                        if self.tp_size > 1:
+                            output = getattr(self, "tp_all_reduce", all_reduce)(
+                                output, group=Group.TP
+                            )
                 else:
                     output = CausalAttention.forward(
                         self, hidden_states, fmha_impl, kv_cache, gate
@@ -653,10 +675,11 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
             self.mlp.select_topk = Qwen4ExpMoeTopk(self.mlp.select_topk)
             self.mlp.prepare_shared_expert_overlap()
         from rtp_llm.models_py.modules.qwen4_exp.tp_reduce import (
-            install_target_graph_all_reduce,
+            all_reduce_with_graph_input,
+            install_tp_all_reduce,
         )
 
-        install_target_graph_all_reduce(self.self_attn, self.mlp)
+        install_tp_all_reduce(self.self_attn, self.mlp, all_reduce_with_graph_input)
         # Full-attention layers only; linear-attention layers have no qk norm.
         # The checkpoint's q/k gamma is stored raw for this reason, so the fused
         # version would silently drop upstream's +1 -- see norm.py.
@@ -891,8 +914,26 @@ class Qwen4ExpModel(Qwen35Model):
             fmha_config,
             py_hw_kernel_config,
         )
+        from rtp_llm.models_py.modules.qwen4_exp.sm120_gr import share_model_workspaces
+
+        share_model_workspaces(self)
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.sm120_nvfp4_moe import (
+            share_model_nvfp4_moe_workspaces,
+        )
+
+        share_model_nvfp4_moe_workspaces(self)
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.sm120_sa4 import (
+            Sm120Sa4ModelWorkspaces,
+        )
+
+        self._sm120_sa4_workspaces = Sm120Sa4ModelWorkspaces()
+        from rtp_llm.config.qwen4_exp_config import uses_decode_vocab_shard
+
+        vocab_parallel = uses_decode_vocab_shard(config, parallelism_config)
         fp8_embedding = (
             getattr(self.config, "_qwen4_full_fp8_nvfp4", False)
+            and not vocab_parallel
+            and self.embed_tokens is not None
             and self.embed_tokens.weight.dtype == torch.float8_e4m3fn
         )
         if fp8_embedding:
@@ -924,7 +965,7 @@ class Qwen4ExpModel(Qwen35Model):
 
         self._cpu_target_status = prepare_cpu_target_status(config, parallelism_config)
         from rtp_llm.models_py.modules.qwen4_exp.tp_reduce import (
-            install_target_graph_all_reduce,
+            install_tp_all_reduce,
             prepare_target_reduce,
         )
 
@@ -932,7 +973,36 @@ class Qwen4ExpModel(Qwen35Model):
         dispatch = self._target_reduce
         if dispatch is not None:
             for layer in self.layers:
-                install_target_graph_all_reduce(layer.self_attn, layer.mlp, dispatch)
+                install_tp_all_reduce(layer.self_attn, layer.mlp, dispatch)
+
+        from rtp_llm.models_py.modules.qwen4_exp.decode_communication import (
+            DecodeVocabEmbedding,
+            prepare_decode_reduce,
+        )
+
+        self._decode_reduce = (
+            prepare_decode_reduce(config, parallelism_config)
+            if self.embed_tokens is not None
+            else None
+        )
+        if vocab_parallel and self.embed_tokens is not None:
+            self.embed_tokens = DecodeVocabEmbedding(
+                weights.global_weights[W.embedding],
+                self._decode_reduce,
+                rank=parallelism_config.tp_rank,
+                vocab_size=config.vocab_size,
+                scales=weights.global_weights.get(
+                    W.embedding + FP8_STORAGE_SCALE_SUFFIX
+                ),
+            )
+        if self._decode_reduce is not None:
+            for ple in self.ple_layers.values():
+                ple.ple_embedding.tp_all_reduce = self._decode_reduce
+            if getattr(config, "is_mtp", False):
+                for layer in self.layers:
+                    install_tp_all_reduce(
+                        layer.self_attn, layer.mlp, self._decode_reduce
+                    )
 
     def _ple_coordinator(self) -> PLETransactionCoordinator:
         coordinator = self.__dict__.get("_ple_transaction_coordinator")
@@ -977,6 +1047,17 @@ class Qwen4ExpModel(Qwen35Model):
     def _ple_graph_target_transactions(self, value):
         self._ple_coordinator().captured_transactions = value
 
+    def prepare_inference_workspaces(self, engine_config=None) -> None:
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.sm120_nvfp4_moe import (
+            prepare_model_nvfp4_moe_workspaces,
+        )
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.sm120_sa4 import (
+            prepare_model_sa4_workspaces,
+        )
+
+        prepare_model_nvfp4_moe_workspaces(self)
+        prepare_model_sa4_workspaces(self, engine_config)
+
     def resource_usage(self) -> dict[str, int]:
         totals = {}
         tables = {}
@@ -1004,6 +1085,24 @@ class Qwen4ExpModel(Qwen35Model):
             for ple in self.ple_layers.values()
             if ple.ple_embedding.vocab_sizes.is_cuda
         }
+        sa4_workspaces = self.__dict__.get("_sm120_sa4_workspaces")
+        if sa4_workspaces is not None:
+            devices.update(d for d in sa4_workspaces.devices() if d.type == "cuda")
+        if "_modules" in self.__dict__:
+            for module in self.modules():
+                for obj in (module, getattr(module, "fused_experts", None)):
+                    moe = getattr(obj, "sm120_nvfp4_moe", None)
+                    if moe is not None and moe._workspace_pool:
+                        devices.update(
+                            d for d in moe._workspace_pool if d.type == "cuda"
+                        )
+                mixer = getattr(module, "_decode_gr", None)
+                if (
+                    mixer is not None
+                    and mixer.workspaces
+                    and mixer.device.type == "cuda"
+                ):
+                    devices.add(mixer.device)
         for device in devices:
             torch.cuda.synchronize(device)
         coordinator = self.__dict__.get("_ple_transaction_coordinator")
@@ -1022,6 +1121,21 @@ class Qwen4ExpModel(Qwen35Model):
         target_reduce = self.__dict__.get("_target_reduce")
         if target_reduce is not None:
             target_reduce.close()
+        decode_reduce = self.__dict__.get("_decode_reduce")
+        if decode_reduce is not None:
+            decode_reduce.close()
+        if sa4_workspaces is not None:
+            sa4_workspaces.close()
+        if "_modules" in self.__dict__:
+            from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.sm120_nvfp4_moe import (
+                close_model_nvfp4_moe_workspaces,
+            )
+            from rtp_llm.models_py.modules.qwen4_exp.sm120_gr import (
+                close_model_workspaces,
+            )
+
+            close_model_nvfp4_moe_workspaces(self)
+            close_model_workspaces(self)
         self._closed = True
 
     def initialize(self, init_resource) -> bool:
@@ -1219,6 +1333,10 @@ class Qwen4ExpModel(Qwen35Model):
 
     def on_cuda_graph_capture(self, graph_key: int, inputs: PyModelInputs) -> None:
         """Retain model-owned tensors for this captured graph instance."""
+        # Draft proposal and post-verify Graphs also own registered IPC inputs.
+        decode_reduce = self.__dict__.get("_decode_reduce")
+        if decode_reduce is not None:
+            decode_reduce.finish_graph_capture()
         if not get_primary_attention_inputs(inputs).is_target_verify:
             return
         if self.__dict__.get("_warming_fused_ar") is not None:
@@ -1333,6 +1451,15 @@ class Qwen4ExpModel(Qwen35Model):
             inputs, device, is_cuda_graph, linear_attention_inputs=linear_inputs
         )
 
+    def prepare_fmha_impl(self, *args, **kwargs):
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.sm120_sa4 import (
+            bind_model_sa4_workspaces,
+        )
+
+        impls = super().prepare_fmha_impl(*args, **kwargs)
+        bind_model_sa4_workspaces(self, impls)
+        return impls
+
     def _get_fmha_group_tags(self) -> Optional[list[str]]:
         """The attention regions only; side regions need no FMHA impl.
 
@@ -1441,20 +1568,30 @@ class Qwen4ExpModel(Qwen35Model):
     def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:
         if self.__dict__.get("_closed", False):
             raise RuntimeError("Qwen4 model is closed")
+        groups = get_attention_inputs_value(inputs)
+        groups_iter = groups.values() if isinstance(groups, Mapping) else (groups,)
+        is_target_verify = any(
+            bool(getattr(a, "is_target_verify", False)) for a in groups_iter
+        )
+        # MTP target verify and post-verify draft extend use prefill attention
+        # metadata, but both execute within a decode step.
+        is_decode = all(
+            not getattr(a, "is_prefill", True)
+            or getattr(a, "is_target_verify", False)
+            or getattr(a, "is_draft_extend", False)
+            for a in groups_iter
+        )
         target_reduce = self.__dict__.get("_target_reduce")
         if target_reduce is not None:
-            groups = get_attention_inputs_value(inputs)
-            groups = groups.values() if isinstance(groups, dict) else (groups,)
-            target_reduce.active = any(
-                bool(getattr(a, "is_target_verify", False)) for a in groups
-            )
+            target_reduce.active = is_target_verify
+        phase = SM120_MOE_DECODE_FORWARD.set(is_decode)
         try:
             from .qwen4_exp_runtime.prefill_preflight import prefill_geometry_scope
 
             with prefill_geometry_scope(self, inputs, fmha_impl):
-                outputs = self._forward_with_ple_prefetch(inputs, fmha_impl)
-            return outputs
+                return self._forward_with_ple_prefetch(inputs, fmha_impl)
         finally:
+            SM120_MOE_DECODE_FORWARD.reset(phase)
             if target_reduce is not None:
                 target_reduce.active = False
             for ple in self.ple_layers.values():
@@ -1585,7 +1722,7 @@ class Qwen4ExpModel(Qwen35Model):
             and torch.version.hip is None
             and hyper_states.ndim == 2
             and hyper_states.shape[1] == 10240
-            and 4093 <= hyper_states.shape[0] <= 16384
+            and 1 <= hyper_states.shape[0] <= 1024
             and hyper_states.dtype == torch.bfloat16
             and torch.cuda.get_device_capability(hyper_states.device) == (12, 0)
         )

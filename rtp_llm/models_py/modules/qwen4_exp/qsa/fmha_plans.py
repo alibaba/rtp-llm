@@ -76,6 +76,8 @@ class IncrementalPrefillInputs:
     selected_indices: torch.Tensor
     prefixes_device: torch.Tensor
     cu_seqlens: Optional[torch.Tensor] = None
+    # The device cu_seqlens was checked against these host lengths before the KV write.
+    partition_validated: bool = False
 
     @property
     def lengths_host(self) -> tuple[int, ...]:

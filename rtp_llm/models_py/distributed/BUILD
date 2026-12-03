@@ -16,6 +16,7 @@ py_library(
         "flashinfer_ipc_all_reduce.py",
         "all_reduce.py",
         "rocm_rccl.py",
+        "sm120_fused_gemm_allreduce.py",
         "symm_mem.py",
     ],
     deps = [

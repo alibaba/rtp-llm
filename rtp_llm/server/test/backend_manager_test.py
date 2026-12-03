@@ -6,12 +6,7 @@ from unittest.mock import MagicMock, Mock, patch
 from rtp_llm.config.collective_config import CollectiveConfig
 from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.config.server_config_setup import set_parallelism_config
-from rtp_llm.ops import (
-    NcclCommConfig,
-    RoleType,
-    SpeculativeType,
-    TaskType,
-)
+from rtp_llm.ops import NcclCommConfig, RoleType, SpeculativeType, TaskType
 from rtp_llm.server import backend_manager
 from rtp_llm.server.backend_manager import BackendManager
 
@@ -86,6 +81,7 @@ class BackendManagerStartupTest(unittest.TestCase):
             nccl_init_port=29501,
             backend="nccl",
             collective_config=CollectiveConfig("nccl", False),
+            defer_fused_gemm_ar=True,
             timeout=configs.distribute_config.dist_comm_timeout,
         )
 
@@ -292,9 +288,7 @@ class BackendManagerServiceStartTest(unittest.TestCase):
             ),
             kv_cache_config=object(),
             profiling_debug_logging_config=profiling,
-            moe_config=SimpleNamespace(
-                use_deepep_moe=False, use_all_gather=False
-            ),
+            moe_config=SimpleNamespace(use_deepep_moe=False, use_all_gather=False),
             sp_config=SimpleNamespace(type=SpeculativeType.MTP),
             # Graph validation returns early when the master switch is off.
             hw_kernel_config=SimpleNamespace(
@@ -304,9 +298,7 @@ class BackendManagerServiceStartTest(unittest.TestCase):
             concurrency_config=SimpleNamespace(concurrency_limit=1),
         )
         model_config = SimpleNamespace(expert_num=0, task_type=TaskType.LANGUAGE_MODEL)
-        engine = SimpleNamespace(
-            task_type=TaskType.LANGUAGE_MODEL, set_serving=Mock()
-        )
+        engine = SimpleNamespace(task_type=TaskType.LANGUAGE_MODEL, set_serving=Mock())
         return manager, py_config, engine_config, model_config, engine
 
     def test_start_prepares_then_start_service_binds_listeners(self):
@@ -317,25 +309,29 @@ class BackendManagerServiceStartTest(unittest.TestCase):
         events = []
         engine.start_service = Mock(side_effect=lambda: events.append("listeners"))
         engine.set_serving.side_effect = lambda serving: events.append("serving")
-        with patch(
-            "rtp_llm.server.backend_manager.EngineConfig.create",
-            return_value=engine_config,
-        ), patch(
-            "rtp_llm.server.backend_manager.get_template_lifecycle"
-        ), patch(
-            "rtp_llm.server.backend_manager.get_world_info", return_value=None
-        ), patch(
-            "rtp_llm.server.backend_manager.ModelFactory.create_model_config",
-            return_value=model_config,
-        ), patch(
-            "rtp_llm.server.backend_manager.ModelFactory.update_engine_config_from_model_config"
-        ), patch(
-            "rtp_llm.server.backend_manager.ModelFactory.create_propose_model_config",
-            return_value=None,
-        ), patch(
-            "rtp_llm.server.backend_manager.ModelFactory.from_model_configs",
-            return_value=engine,
-        ) as create_engine:
+        with (
+            patch(
+                "rtp_llm.server.backend_manager.EngineConfig.create",
+                return_value=engine_config,
+            ),
+            patch("rtp_llm.server.backend_manager.get_template_lifecycle"),
+            patch("rtp_llm.server.backend_manager.get_world_info", return_value=None),
+            patch(
+                "rtp_llm.server.backend_manager.ModelFactory.create_model_config",
+                return_value=model_config,
+            ),
+            patch(
+                "rtp_llm.server.backend_manager.ModelFactory.update_engine_config_from_model_config"
+            ),
+            patch(
+                "rtp_llm.server.backend_manager.ModelFactory.create_propose_model_config",
+                return_value=None,
+            ),
+            patch(
+                "rtp_llm.server.backend_manager.ModelFactory.from_model_configs",
+                return_value=engine,
+            ) as create_engine,
+        ):
             manager.py_env_configs = py_config
             manager.start()
             engine.start_service.assert_not_called()
@@ -362,30 +358,37 @@ class BackendManagerServiceStartTest(unittest.TestCase):
             self._manager_and_config()
         )
         model_config.task_type = TaskType.DENSE_EMBEDDING
-        with patch(
-            "rtp_llm.server.backend_manager.EngineConfig.create",
-            return_value=engine_config,
-        ), patch(
-            "rtp_llm.server.backend_manager.get_world_info", return_value=None
-        ), patch(
-            "rtp_llm.server.backend_manager.ModelFactory.create_model_config",
-            return_value=model_config,
-        ), patch(
-            "rtp_llm.server.backend_manager.ModelFactory.update_engine_config_from_model_config"
-        ), patch(
-            "rtp_llm.server.backend_manager.ModelFactory.create_propose_model_config",
-            return_value=None,
-        ), patch(
-            "rtp_llm.server.backend_manager.ModelFactory.from_model_configs"
-        ) as create_engine, patch(
-            "rtp_llm.server.backend_manager.template_phase_active",
-            return_value=True,
+        with (
+            patch(
+                "rtp_llm.server.backend_manager.EngineConfig.create",
+                return_value=engine_config,
+            ),
+            patch("rtp_llm.server.backend_manager.get_world_info", return_value=None),
+            patch(
+                "rtp_llm.server.backend_manager.ModelFactory.create_model_config",
+                return_value=model_config,
+            ),
+            patch(
+                "rtp_llm.server.backend_manager.ModelFactory.update_engine_config_from_model_config"
+            ),
+            patch(
+                "rtp_llm.server.backend_manager.ModelFactory.create_propose_model_config",
+                return_value=None,
+            ),
+            patch(
+                "rtp_llm.server.backend_manager.ModelFactory.from_model_configs"
+            ) as create_engine,
+            patch(
+                "rtp_llm.server.backend_manager.template_phase_active",
+                return_value=True,
+            ),
         ):
             manager.py_env_configs = py_config
             with self.assertRaisesRegex(RuntimeError, "does not support embedding"):
                 manager.start()
 
         create_engine.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

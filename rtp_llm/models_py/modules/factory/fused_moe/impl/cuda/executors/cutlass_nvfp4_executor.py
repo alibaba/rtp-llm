@@ -102,6 +102,22 @@ class CutlassNvfp4Executor(FusedMoeExpertExecutor):
 
             self.sm120_prefill = Sm120Prefill073(pinned, self.w1.device)
 
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.sm120_nvfp4_moe import (
+            Sm120Nvfp4MoE,
+        )
+
+        pc = getattr(config, "parallelism_config", None)
+        role = str(getattr(pc, "role_type", "PDFUSION")).rsplit(".", 1)[-1]
+        self.sm120_nvfp4_moe = Sm120Nvfp4MoE.create(
+            self.w1,
+            self.w2,
+            self.quant_scales,
+            ep_size=self.ep_size,
+            ep_rank=self.ep_rank,
+            tp_size=self.tp_size,
+            role=role,
+        )
+
     @property
     def local_num_experts(self):
         return self.w1.shape[0]
@@ -157,6 +173,22 @@ class CutlassNvfp4Executor(FusedMoeExpertExecutor):
                 ep_rank=self.ep_rank,
             )
             return CombineForwardPayload(fused_expert_output=output)
+        output_dtype = payload.expert_x_origin_dtype or torch.bfloat16
+        if self.sm120_nvfp4_moe is not None and self.sm120_nvfp4_moe.supports(
+            expert_x,
+            payload.expert_topk_ids,
+            payload.expert_topk_weights,
+            output_dtype,
+        ):
+            output = self.sm120_nvfp4_moe(
+                expert_x,
+                payload.expert_topk_ids,
+                payload.expert_topk_weights,
+                self.w1,
+                self.w2,
+                self.quant_scales,
+            )
+            return CombineForwardPayload(fused_expert_output=output)
         output = cutlass_fused_moe(
             input=expert_x,
             input_sf=None,
@@ -164,7 +196,7 @@ class CutlassNvfp4Executor(FusedMoeExpertExecutor):
             token_final_scales=payload.expert_topk_weights.to(torch.float32),
             fc1_expert_weights=self.w1,
             fc2_expert_weights=self.w2,
-            output_dtype=payload.expert_x_origin_dtype or torch.bfloat16,
+            output_dtype=output_dtype,
             quant_scales=self.quant_scales,
             tp_size=self.tp_size,
             tp_rank=self.tp_rank,

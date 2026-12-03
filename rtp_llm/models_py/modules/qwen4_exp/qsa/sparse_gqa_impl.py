@@ -80,6 +80,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         self._qsa_target_visible_lengths = None
         self._qsa_target_visible_lengths_masked = False
         self._qsa_main_geometry = None
+        self._sm120_sa4_decode_ws = None
+        self._sm120_sa4_pool = None
         self._validate_runtime_mode()
         rope_writer_cls = (
             FusedRopeKVCachePrefillOpQKVOut
@@ -89,6 +91,17 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         self.rope_kvcache_impl = rope_writer_cls(attn_configs)
         self.rope_params = self.rope_kvcache_impl.prepare(attn_inputs)
         self.write_cache_store_impl = common.create_write_cache_store_impl(attn_inputs)
+
+    def _can_skip_main_kv_scales(self, cache, *, prefix):
+        # Only the current writer's complete visible range is certified. Reused
+        # and remote prefixes retain scale reads until their format is known.
+        return (
+            prefix == 0
+            and cache.kv_cache_base.dtype == torch.float8_e4m3fn
+            and getattr(
+                getattr(self, "rope_kvcache_impl", None), "fp8_kv_scale_is_unity", False
+            )
+        )
 
     def _paged_kv_scale_args(self, cache):
         from rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha import (
@@ -790,6 +803,41 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         kv_lens = plan.kv_lens
         block_table = plan.block_table
         page_size = int(plan.page_size)
+        kv_scale_args = self._paged_kv_scale_args(kv_cache)
+
+        if getattr(self.attn_configs, "indexer_topk", None) == 512:
+            from .sm120_sa4 import (
+                get_or_create_graph_decode_workspace,
+                try_sm120_sa4_decode,
+            )
+
+            is_graph = bool(
+                getattr(getattr(self, "attn_inputs", None), "is_cuda_graph", False)
+            )
+            graph_ws = (
+                get_or_create_graph_decode_workspace(self, q.device, tokens)
+                if is_graph
+                else None
+            )
+            sa4_out = try_sm120_sa4_decode(
+                q,
+                kv_cache.kv_cache_base,
+                block_table,
+                kv_lens,
+                selected_indices,
+                batch=batch,
+                query_len=query_len,
+                head_num=self.head_num,
+                kv_head_num=self.kv_head_num,
+                head_dim=self.head_dim,
+                page_size=page_size,
+                kv_scale=kv_scale_args.get("kv_scale"),
+                output_gate=output_gate,
+                workspace=graph_ws,
+                workspace_pool=getattr(self, "_sm120_sa4_pool", None),
+            )
+            if sa4_out is not None:
+                return sa4_out
 
         from rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha import (
             sparse_paged_gqa_attn,
@@ -820,7 +868,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 if output_gate is not None
                 else {}
             ),
-            **self._paged_kv_scale_args(kv_cache),
+            **kv_scale_args,
             **({"graph_capture": True} if self.attn_inputs.is_cuda_graph else {}),
             **packed_kwargs,
             **(
@@ -856,6 +904,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         page_size = int(plan.page_size)
         requests = plan.requests
         lengths = plan.lengths_host
+        kv_scale_args = self._paged_kv_scale_args(kv_cache)
         max_rows = max(lengths)
         batch_rows = self._is_mtp_draft and len(requests) > 1 and max_rows <= 4
         if batch_rows:
@@ -900,13 +949,43 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 selected.contiguous(),
                 page_size=page_size,
                 kv_head_num=self.kv_head_num,
-                **self._paged_kv_scale_args(kv_cache),
+                **kv_scale_args,
             )
             return (
                 output.transpose(1, 2)
                 .reshape(len(requests) * max_rows, self.q_width)
                 .index_select(0, packed_positions)
             )
+
+        if (
+            trusted_selected
+            and getattr(self.attn_configs, "indexer_topk", None) == 512
+            and (plan.partition_validated or plan.cu_seqlens is not None)
+        ):
+            from .sm120_sa4 import try_sm120_sa4_ragged_prefill
+
+            all_unity = bool(plan.prefixes_host) and all(
+                self._can_skip_main_kv_scales(kv_cache, prefix=p)
+                for p in plan.prefixes_host
+            )
+            sa4_out = try_sm120_sa4_ragged_prefill(
+                q,
+                kv_cache.kv_cache_base,
+                block_table,
+                plan.selected_indices,
+                lengths,
+                plan.prefixes_host,
+                None if plan.partition_validated else plan.cu_seqlens,
+                plan.prefixes_device,
+                head_num=self.head_num,
+                kv_head_num=self.kv_head_num,
+                head_dim=self.head_dim,
+                page_size=page_size,
+                kv_scale=None if all_unity else kv_scale_args.get("kv_scale"),
+                workspace_pool=getattr(self, "_sm120_sa4_pool", None),
+            )
+            if sa4_out is not None:
+                return sa4_out
 
         if (
             trusted_selected
@@ -928,7 +1007,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 plan.prefixes_device,
                 page_size=page_size,
                 kv_head_num=self.kv_head_num,
-                **self._paged_kv_scale_args(kv_cache),
+                **kv_scale_args,
             )
             if output is not None:
                 return output
@@ -965,6 +1044,9 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                     page_size=page_size,
                     kv_head_num=self.kv_head_num,
                     validate_selected=not trusted_selected,
+                    kv_scale_is_unity=self._can_skip_main_kv_scales(
+                        kv_cache, prefix=request.prefix
+                    ),
                     **self._paged_kv_scale_args(kv_cache),
                 )
             outputs.append(

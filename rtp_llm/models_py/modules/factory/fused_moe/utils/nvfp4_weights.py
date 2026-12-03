@@ -14,8 +14,8 @@ class Nvfp4WeightViews:
         self.w1 = weights[W.moe_w1].contiguous().view(torch.int64)
         self.w2 = weights[W.moe_w2].contiguous().view(torch.int64)
         self.block_scales = (
-            weights[W.moe_s1].view(torch.int32),
-            weights[W.moe_s2].view(torch.int32),
+            weights[W.moe_s1].contiguous().view(torch.int32),
+            weights[W.moe_s2].contiguous().view(torch.int32),
         )
         self.ep_size = config.ep_size
         self.ep_rank = config.ep_rank

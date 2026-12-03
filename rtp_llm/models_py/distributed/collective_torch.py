@@ -85,6 +85,7 @@ def _tp_group_is_single_node(parallelism_config: ParallelismConfig) -> bool:
 def _init_all_reduce(
     parallelism_config: ParallelismConfig,
     collective_config: CollectiveConfig,
+    defer_fused_gemm_ar: bool = False,
 ) -> None:
     global _canonical_p2p
     if parallelism_config.tp_size <= 1:
@@ -98,6 +99,26 @@ def _init_all_reduce(
         collective_config,
     )
     _canonical_p2p = module.get_canonical_p2p()
+
+    from rtp_llm.models_py.utils.arch import is_cuda
+
+    if (
+        is_cuda()
+        and torch.distributed.is_initialized()
+        and parallelism_config.tp_size in (2, 4, 8)
+        and _tp_group_is_single_node(parallelism_config)
+    ):
+        from rtp_llm.models_py.distributed.sm120_fused_gemm_allreduce import (
+            defer_model_gemm_allreduce,
+            init_sm120_fused_gemm_allreduce,
+        )
+
+        group = _get_group(Group.TP)
+        device = torch.device("cuda", parallelism_config.local_rank)
+        if defer_fused_gemm_ar:
+            defer_model_gemm_allreduce(group, device)
+        else:
+            init_sm120_fused_gemm_allreduce(group, device)
 
 
 def _make_cpu_tp_broadcaster_base_path(
@@ -174,6 +195,7 @@ def init_distributed_environment(
     timeout: Optional[int] = None,
     *,
     collective_config: Optional[CollectiveConfig] = None,
+    defer_fused_gemm_ar: bool = False,
 ):
     """Initialize distributed environment and create process groups.
 
@@ -189,6 +211,7 @@ def init_distributed_environment(
         timeout: Timeout in seconds for process group initialization
         collective_config: AllReduce policy; omitted means automatic selection.
             Independent of the Torch process group backend.
+        defer_fused_gemm_ar: Size this optional workspace after model loading.
 
     Raises:
         RuntimeError: If changing a live collective policy without destroying it
@@ -218,7 +241,7 @@ def init_distributed_environment(
         rocm_rccl = _get_rocm_rccl()
         if rocm_rccl is not None and parallelism_config.tp_size > 1:
             rocm_rccl.prepare_comm_if_needed(parallelism_config, _get_group(Group.TP))
-        _init_all_reduce(parallelism_config, collective_config)
+        _init_all_reduce(parallelism_config, collective_config, defer_fused_gemm_ar)
         _init_glm5_cp_comm(parallelism_config)
         return
 
@@ -253,7 +276,7 @@ def init_distributed_environment(
         _register_process_groups_to_cpp()
         if rocm_rccl is not None and parallelism_config.tp_size > 1:
             rocm_rccl.prepare_comm_if_needed(parallelism_config, _get_group(Group.TP))
-        _init_all_reduce(parallelism_config, collective_config)
+        _init_all_reduce(parallelism_config, collective_config, defer_fused_gemm_ar)
         _init_glm5_cp_comm(parallelism_config)
         return
 
@@ -295,7 +318,7 @@ def init_distributed_environment(
         rocm_rccl.prepare_comm_if_needed(parallelism_config, _get_group(Group.TP))
     _init_glm5_cp_comm(parallelism_config)
     init_user_buffers_environment(parallelism_config)
-    _init_all_reduce(parallelism_config, collective_config)
+    _init_all_reduce(parallelism_config, collective_config, defer_fused_gemm_ar)
 
 
 def _create_process_groups(
@@ -825,10 +848,14 @@ def destroy_distributed_environment():
     from rtp_llm.models_py.utils.arch import is_cuda
 
     if is_cuda():
+        from rtp_llm.models_py.distributed.sm120_fused_gemm_allreduce import (
+            destroy_sm120_fused_gemm_allreduce,
+        )
         from rtp_llm.models_py.distributed.user_buffers import (
             destroy_user_buffers_communicator,
         )
 
+        destroy_sm120_fused_gemm_allreduce()
         destroy_user_buffers_communicator()
     _get_all_reduce_module().destroy_all_reduce()
 

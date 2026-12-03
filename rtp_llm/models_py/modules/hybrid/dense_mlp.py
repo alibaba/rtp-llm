@@ -135,11 +135,27 @@ class DenseMLP(nn.Module):
         x_fp8: "Optional[torch.Tensor]" = None,
         x_scale: "Optional[torch.Tensor]" = None,
     ):
+        need_tp_ar = (
+            not skip_allreduce and self.parallelism_config.get_ffn_tp_size() > 1
+        )
+        reduce_output = getattr(self, "tp_all_reduce", all_reduce)
+        use_fused_gemm_ar = False
+        if need_tp_ar and hasattr(self.down_proj, "forward_all_reduce"):
+            from rtp_llm.models_py.distributed.sm120_fused_gemm_allreduce import (
+                get_sm120_fused_gemm_allreduce,
+            )
+
+            use_fused_gemm_ar = get_sm120_fused_gemm_allreduce() is not None
+
         if not self.is_gated and self.activation_type == ActivationType.Gelu:
             activated = self.up_proj.forward_with_bias_gelu(x)
+            if use_fused_gemm_ar:
+                return self.down_proj.forward_all_reduce(
+                    activated, group=Group.TP, fallback_all_reduce=reduce_output
+                )
             output = self.down_proj(activated)
-            if not skip_allreduce and self.parallelism_config.get_ffn_tp_size() > 1:
-                output = all_reduce(output, group=Group.TP)
+            if need_tp_ar:
+                output = reduce_output(output, group=Group.TP)
             return output
         if x_fp8 is not None and x_scale is not None and self.accepts_fp8_input:
             up = self.up_proj(x_fp8, input_scales=x_scale)
@@ -149,7 +165,25 @@ class DenseMLP(nn.Module):
         if self.is_gated and getattr(
             self.down_proj, "supports_fused_silu_quant", False
         ):
-            output = self.down_proj.forward_silu_and_mul_quantized(up)
+            silu_quant_ar_eligible = (
+                use_fused_gemm_ar
+                and hasattr(self.down_proj, "forward_silu_and_mul_quantized_all_reduce")
+                and getattr(self.down_proj, "scale_ue8m0", False)
+                and up.dim() == 2
+                and getattr(self.down_proj, "K", 0) > 0
+                and up.shape[-1] == 2 * self.down_proj.K
+                and self.down_proj.K % 512 == 0
+            )
+            if silu_quant_ar_eligible:
+                output = self.down_proj.forward_silu_and_mul_quantized_all_reduce(
+                    up, group=Group.TP, fallback_all_reduce=reduce_output
+                )
+                if output is not None:
+                    return output
+                # All TP ranks already voted False on this layer; skip any second consensus vote.
+                use_fused_gemm_ar = False
+            elif not use_fused_gemm_ar:
+                output = self.down_proj.forward_silu_and_mul_quantized(up)
         if output is not None:
             pass
         elif self._fuse_silu_quant and up.dim() == 2:
@@ -161,10 +195,23 @@ class DenseMLP(nn.Module):
                     scale_ue8m0=scale_ue8m0,
                 )
             )
+            if use_fused_gemm_ar and hasattr(
+                self.down_proj, "forward_quantized_all_reduce"
+            ):
+                return self.down_proj.forward_quantized_all_reduce(
+                    fp8_out,
+                    scale_out,
+                    group=Group.TP,
+                    fallback_all_reduce=reduce_output,
+                )
             output = self.down_proj(fp8_out, input_scales=scale_out)
         else:
             activated = self.act_fn(up)
+            if use_fused_gemm_ar:
+                return self.down_proj.forward_all_reduce(
+                    activated, group=Group.TP, fallback_all_reduce=reduce_output
+                )
             output = self.down_proj(activated)
-        if not skip_allreduce and self.parallelism_config.get_ffn_tp_size() > 1:
-            output = all_reduce(output, group=Group.TP)
+        if need_tp_ar:
+            output = reduce_output(output, group=Group.TP)
         return output
