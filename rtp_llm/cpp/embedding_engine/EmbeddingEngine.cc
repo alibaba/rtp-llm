@@ -4,12 +4,147 @@
 #include "rtp_llm/cpp/utils/StatusUtil.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
+#include "rtp_llm/cpp/utils/TorchCudaOom.h"
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstdlib>
 #include <c10/core/InferenceMode.h>
+#include <c10/util/Exception.h>
 #include <exception>
 #include <utility>
 
+#if defined(USING_CUDA) && USING_CUDA
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <cuda_runtime.h>
+#elif defined(USING_ROCM) && USING_ROCM
+#include <hip/hip_runtime.h>
+#endif
+
 using namespace std;
 namespace rtp_llm {
+
+namespace {
+
+std::string toLowerCase(const std::string& input) {
+    std::string lower = input;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    return lower;
+}
+
+bool containsAnyMarker(const std::string& haystack, const char* const* markers, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        if (haystack.find(markers[i]) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isRecoverableGpuOomMessage(const std::string& error_msg) {
+    static constexpr std::array<const char*, 10> kOomMarkers = {
+        "cuda out of memory",
+        "cuda error: out of memory",
+        "cuda runtime error: out of memory",
+        "cudaerrormemoryallocation",
+        "cublas_status_alloc_failed",
+        "hip out of memory",
+        "hip error: out of memory",
+        "hip runtime error: out of memory",
+        "hiperroroutofmemory",
+        "trackerallocator failed to allocate",
+    };
+    return containsAnyMarker(toLowerCase(error_msg), kOomMarkers.data(), kOomMarkers.size());
+}
+
+bool isRecoverableGpuOomException(const std::exception& e) {
+    return isTorchCudaOom(e) || isRecoverableGpuOomMessage(e.what() ? e.what() : "");
+}
+
+bool isFatalGpuRuntimeError(const std::string& error_msg) {
+    static constexpr std::array<const char*, 5> kFatalMarkers = {
+        "cuda driver error",
+        "cuda error",
+        "cuda runtime error",
+        "hip error",
+        "hip runtime error",
+    };
+    return containsAnyMarker(toLowerCase(error_msg), kFatalMarkers.data(), kFatalMarkers.size());
+}
+
+#if (defined(USING_CUDA) && USING_CUDA) || (defined(USING_ROCM) && USING_ROCM)
+template<typename ErrorT, typename GetLastErrorFn, typename SyncFn, typename ErrStrFn>
+void drainAndSyncStickyGpuOom(const char*    backend_name,
+                              ErrorT         ok_code,
+                              ErrorT         oom_code,
+                              GetLastErrorFn get_last_error,
+                              SyncFn         device_sync,
+                              ErrStrFn       get_error_str) {
+    constexpr int kMaxStickyErrorsToDrain = 16;
+    for (int i = 0; i < kMaxStickyErrorsToDrain; ++i) {
+        const ErrorT err = get_last_error();
+        if (err == ok_code) {
+            break;
+        }
+        if (err != oom_code) {
+            RTP_LLM_LOG_ERROR("detect non-OOM sticky %s error after OOM (%d: %s), do abort",
+                              backend_name,
+                              static_cast<int>(err),
+                              get_error_str(err));
+            abort();
+        }
+    }
+    const ErrorT sync_err = device_sync();
+    if (sync_err == oom_code) {
+        (void)get_last_error();
+    } else if (sync_err != ok_code) {
+        RTP_LLM_LOG_ERROR("%sDeviceSynchronize failed after OOM (%d: %s), do abort",
+                          backend_name,
+                          static_cast<int>(sync_err),
+                          get_error_str(sync_err));
+        abort();
+    }
+}
+#endif
+
+void clearStickyGpuOomState() {
+#if defined(USING_CUDA) && USING_CUDA
+    drainAndSyncStickyGpuOom(
+        "CUDA", cudaSuccess, cudaErrorMemoryAllocation, cudaGetLastError, cudaDeviceSynchronize, cudaGetErrorString);
+    try {
+        c10::cuda::CUDACachingAllocator::emptyCache();
+    } catch (const std::exception& cache_err) {
+        RTP_LLM_LOG_WARNING("CUDACachingAllocator::emptyCache failed after OOM: %s", cache_err.what());
+    }
+#elif defined(USING_ROCM) && USING_ROCM
+    drainAndSyncStickyGpuOom(
+        "HIP", hipSuccess, hipErrorOutOfMemory, hipGetLastError, hipDeviceSynchronize, hipGetErrorString);
+#endif
+}
+
+bool handleStepFailure(const std::list<EmbeddingStreamPtr>& streams,
+                       const std::string&                   error_msg,
+                       bool                                 recoverable_oom) {
+    RTP_LLM_LOG_WARNING("run engine failed, stream size: %zu, error: %s", streams.size(), error_msg.c_str());
+    for (const auto& stream : streams) {
+        stream->setError(error_msg);
+        RTP_LLM_LOG_WARNING("error_stream_info: length: %d", stream->inputLength());
+    }
+    if (recoverable_oom) {
+        RTP_LLM_LOG_WARNING("detect recoverable GPU OOM in embedding step, isolating failed batch and resetting runtime state");
+        clearStickyGpuOomState();
+        return true;
+    }
+    if (isFatalGpuRuntimeError(error_msg)) {
+        RTP_LLM_LOG_ERROR("detect fatal GPU runtime error, do abort: %s", error_msg.c_str());
+        abort();
+    }
+    return false;
+}
+
+}  // namespace
 
 EmbeddingEngine::EmbeddingEngine(const EngineInitParams& params, py::object handler):
     model_config_(params.model_config_),
@@ -24,8 +159,8 @@ EmbeddingEngine::EmbeddingEngine(const EngineInitParams& params, py::object hand
     }
     warmupNoBlockCopy();
     executor_.reset(new EmbeddingExecutor(params, handler));
-    scheduler_.reset(
-        new EmbeddingScheduler(model_config_, concurrency_config, params.runtime_config, metrics_reporter_));
+    scheduler_.reset(new EmbeddingScheduler(
+        model_config_, concurrency_config, params.runtime_config, metrics_reporter_, params.fmha_config));
     step_profiler_.configureFromConfig(params.profiling_debug_logging_config);
 
     (void)startLoop();
@@ -129,23 +264,15 @@ absl::Status EmbeddingEngine::step() {
         try {
             auto status = executor_->process(streams);
             if (!status.ok()) {
-                for (auto& stream : streams) {
-                    stream->setError(status.ToString());
-                    RTP_LLM_LOG_WARNING("error_stream_info: length: %d, exception: %s",
-                                        stream->inputLength(),
-                                        status.ToString().c_str());
+                const std::string error_msg = status.ToString();
+                if (handleStepFailure(streams, error_msg, isRecoverableGpuOomMessage(error_msg))) {
+                    return absl::OkStatus();
                 }
             }
         } catch (const exception& e) {
-            std::string error_msg = e.what();
-            RTP_LLM_LOG_WARNING("run engine failed, stream size: %d, error: %s", streams.size(), error_msg.c_str());
-            for (auto& stream : streams) {
-                stream->setError(error_msg);
-                RTP_LLM_LOG_WARNING("error_stream_info: length: %d", stream->inputLength());
-            }
-            if (error_msg.find("CUDA Driver error") != string::npos || error_msg.find("CUDA error") != string::npos) {
-                RTP_LLM_LOG_ERROR("detect CUDA error, do abort");
-                abort();
+            const std::string error_msg = e.what() ? e.what() : "";
+            if (handleStepFailure(streams, error_msg, isRecoverableGpuOomException(e))) {
+                return absl::OkStatus();
             }
         }
         cudaSyncAndCheck();
