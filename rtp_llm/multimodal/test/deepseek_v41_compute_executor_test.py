@@ -455,6 +455,54 @@ class SharedMemoryOwnershipTest(unittest.TestCase):
         b.close()
         self.assertEqual(client.buffer_stats()["cached"], 0)
 
+    def test_grown_slot_replaces_old_input_and_reuses_new_capacity(self):
+        from multiprocessing import shared_memory
+
+        client = self.make_client()
+
+        def prepare(width):
+            rgb = torch.arange(3 * width, dtype=torch.uint8).reshape(1, width, 3)
+            batch = client.prepare([[(rgb, (1, width))]], 32)
+            shm = client._buffers[batch.batch_id][0]
+            self.assertEqual(bytes(shm.buf[: rgb.numel()]), rgb.numpy().tobytes())
+            batch.close()
+            return shm.name
+
+        small = prepare(2)
+        large = prepare(7)
+        self.assertNotEqual(small, large)
+        self.assertEqual(large, prepare(3))
+        self.assertEqual(client.buffer_stats()["cached"], 1)
+        with self.assertRaises(FileNotFoundError):
+            shared_memory.SharedMemory(name=small)
+
+    def test_control_timeout_retires_active_and_cached_slots(self):
+        from multiprocessing import shared_memory
+
+        group = [[(torch.zeros(1, 2, 3, dtype=torch.uint8), (1, 2))]]
+        for operation in ("prepare", "drop"):
+            with self.subTest(operation=operation):
+                client = self.make_client()
+                first = client.prepare(group, 16)
+                second = client.prepare(group, 16)
+                names = [s.name for pair in client._buffers.values() for s in pair]
+                second.close()
+                client._receive.side_effect = TimeoutError("late control reply")
+                with self.assertRaises(TimeoutError):
+                    if operation == "prepare":
+                        client.prepare(group, 16)
+                    else:
+                        first.close()
+                self.assertTrue(client._closed)
+                sends = client._control.send.call_count
+                with self.assertRaises(RuntimeError):
+                    client.prepare(group, 16)
+                self.assertEqual(client._control.send.call_count, sends)
+                self.assertEqual(client.buffer_stats()["bytes"], 0)
+                for name in names:
+                    with self.assertRaises(FileNotFoundError):
+                        shared_memory.SharedMemory(name=name)
+
     def test_prepare_failure_unlinks_owned_segments(self):
         from multiprocessing import shared_memory
 
