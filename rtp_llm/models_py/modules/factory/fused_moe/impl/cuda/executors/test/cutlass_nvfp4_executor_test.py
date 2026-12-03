@@ -161,6 +161,29 @@ class CutlassNvfp4ExecutorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "uniform finite positive"):
             views.cutlass_quant_scales()
 
+        from rtp_llm.config.quant_config import ModelOptFp4Config
+
+        weights[W.moe_w1_i_s] = torch.tensor([[0.25], [0.25]])
+        weights[W.moe_w2_i_s] = torch.tensor([[0.2], [0.5]])
+        weights[W.moe_w1_s2] = torch.tensor([[2.0], [3.0]])
+        weights[W.moe_w2_s2] = torch.tensor([[4.0], [6.0]])
+        prequant_views = Nvfp4WeightViews(
+            SimpleNamespace(
+                ep_size=1,
+                ep_rank=0,
+                model_config=SimpleNamespace(
+                    quant_config=ModelOptFp4Config(bits=4, group_size=16, is_quanted=True)
+                ),
+            ),
+            None,
+            weights,
+        )
+        scales = prequant_views.cutlass_quant_scales()
+        self.assertTrue(torch.allclose(scales[0], torch.tensor(4.0)))
+        self.assertTrue(torch.allclose(scales[2], torch.tensor([0.5, 0.75])))
+        self.assertTrue(torch.allclose(scales[3], torch.tensor(2.0)))
+        self.assertTrue(torch.allclose(scales[5], torch.tensor([2.0, 3.0])))
+
     def test_marlin_layout_requires_matching_strategy_before_loading(self):
         import sys
 

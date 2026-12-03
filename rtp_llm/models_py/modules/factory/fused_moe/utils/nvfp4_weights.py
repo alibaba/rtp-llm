@@ -27,21 +27,32 @@ class Nvfp4WeightViews:
 
     def cutlass_quant_scales(self):
         weights = self.weights
+        model_quant = getattr(
+            getattr(self.config, "model_config", None), "quant_config", None
+        )
+        allow_per_expert_input_scale = bool(
+            model_quant is not None and model_quant.is_quanted()
+        )
         for name in (W.moe_w1_i_s, W.moe_w2_i_s):
             scale = weights[name]
             if (
                 not bool(torch.isfinite(scale).all())
                 or not bool((scale > 0).all())
-                or not bool((scale == scale.flatten()[0]).all())
+                or (
+                    not allow_per_expert_input_scale
+                    and not bool((scale == scale.flatten()[0]).all())
+                )
             ):
                 raise ValueError(
                     "CUTLASS online NVFP4 requires uniform finite positive activation scales"
                 )
+        w1_input_scale = weights[W.moe_w1_i_s].amax()
+        w2_input_scale = weights[W.moe_w2_i_s].amax()
         return [
-            weights[W.moe_w1_i_s].reciprocal().min(),
+            w1_input_scale.reciprocal(),
             self.block_scales[0],
-            weights[W.moe_w1_i_s].reshape(-1) * weights[W.moe_w1_s2].reshape(-1),
-            weights[W.moe_w2_i_s].reciprocal().min(),
+            (w1_input_scale * weights[W.moe_w1_s2].reshape(-1)).contiguous(),
+            w2_input_scale.reciprocal(),
             self.block_scales[1],
-            weights[W.moe_w2_i_s].reshape(-1) * weights[W.moe_w2_s2].reshape(-1),
+            (w2_input_scale * weights[W.moe_w2_s2].reshape(-1)).contiguous(),
         ]
