@@ -34,6 +34,8 @@ public:
                     const std::string &generation = "");
     StoreResult get(const std::string &id, const std::string &expectedHash,
                     int64_t nowUs, std::string &bytes);
+    bool contains(const std::string &id, const std::string &expectedHash,
+                  size_t expectedBytes, int64_t nowUs) const;
     void erase(const std::string &id);
     size_t erasePrefix(const std::string &prefix, const std::string &generation);
     size_t expire(int64_t nowUs, size_t maxEntries = 4096);

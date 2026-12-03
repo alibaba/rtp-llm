@@ -212,7 +212,11 @@ std::shared_ptr<OperationData> StoreR::executeImpl(const OperationData &request,
         for (size_t bucket = 0; bucket < BUCKET_COUNT; ++bucket) {
             OperationData catalog;
             readCatalog(bucket, catalog);
-            reply->chunks.insert(reply->chunks.end(), catalog.chunks.begin(), catalog.chunks.end());
+            for (const auto &chunk : catalog.chunks) {
+                if (_store->contains(chunkPrefix + chunk.chainHash, chunk.contentHash, chunk.length, now)) {
+                    reply->chunks.push_back(chunk);
+                }
+            }
         }
         reply->status = static_cast<uint32_t>(StoreResult::OK);
         return reply;

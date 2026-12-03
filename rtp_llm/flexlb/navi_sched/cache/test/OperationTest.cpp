@@ -92,5 +92,46 @@ TEST(OperationTest, GenerationDeleteReclaimsChunkWithoutItsCatalog) {
     EXPECT_EQ(static_cast<uint32_t>(StoreResult::MISS), resource.execute(request)->status);
 }
 
+TEST(OperationTest, ListOmitsPayloadRemovedWhileCatalogSurvives) {
+    StoreR resource;
+    resource._store = std::make_unique<MemoryStore>(1024 * 1024);
+    OperationData request;
+    request.keyHash = sha256("stale-catalog-test");
+    request.generation = "generation";
+    request.chunk.keyHash = request.keyHash;
+    request.chunk.generation = request.generation;
+    request.chunk.attemptId = "test-attempt";
+    request.chunk.previousHash = prefixRoot(request.keyHash, request.generation);
+    const std::string value(1024, 'x');
+    request.chunk.length = value.size();
+    request.chunk.contentHash = sha256(value);
+    request.chunk.chainHash = request.chunk.calculateHash();
+    request.recordId = request.chunk.chainHash;
+    request.action = Action::RESERVE;
+    ASSERT_EQ(0, resource.execute(request, 7)->status);
+    request.action = Action::PUT;
+    request.bytes = value;
+    ASSERT_EQ(0, resource.execute(request, 7)->status);
+    request.action = Action::LIST;
+    request.bytes.clear();
+    ASSERT_EQ(1, resource.execute(request)->chunks.size());
+    const size_t bucket = std::stoul(request.chunk.chainHash.substr(0, 2), nullptr, 16) % 64;
+    const auto catalogId = "catalog:" + request.keyHash + ":" + std::to_string(bucket);
+    const auto payloadId = "chunk:" + request.keyHash + ":" + request.chunk.chainHash;
+    auto *pinnedCatalog = resource._store->_cache->Lookup(catalogId);
+    ASSERT_TRUE(pinnedCatalog);
+    const std::string pressure(32768, 'p');
+    for (int i = 0; i < 100; ++i) {
+        ASSERT_EQ(StoreResult::OK, resource._store->put("pressure:" + std::to_string(i), pressure,
+                                                      sha256(pressure), INT64_MAX));
+    }
+    ASSERT_FALSE(resource._store->contains(payloadId, request.chunk.contentHash, value.size(), 1));
+    std::string catalog;
+    ASSERT_EQ(StoreResult::OK, resource._store->get(catalogId, "", 1, catalog));
+    ASSERT_EQ(1, OperationData::decode(catalog)->chunks.size());
+    EXPECT_TRUE(resource.execute(request)->chunks.empty());
+    resource._store->_cache->Release(pinnedCatalog);
+}
+
 } // namespace cache
 } // namespace navi_sched

@@ -186,6 +186,18 @@ StoreResult MemoryStore::put(const std::string &id, const std::string &bytes,
     return StoreResult::OK;
 }
 
+bool MemoryStore::contains(const std::string &id, const std::string &expectedHash,
+                           size_t expectedBytes, int64_t nowUs) const {
+    // Lookup is authoritative even when an evicted entry remains pinned by a concurrent GET.
+    auto *handle = _cache->Lookup(id);
+    if (!handle) { return false; }
+    const auto *entry = static_cast<const Entry *>(_cache->Value(handle));
+    const bool present = entry->expiresAtUs > nowUs && entry->bytes.size() == expectedBytes
+        && entry->hash == expectedHash;
+    _cache->Release(handle);
+    return present;
+}
+
 StoreResult MemoryStore::get(const std::string &id, const std::string &expectedHash,
                              int64_t nowUs, std::string &bytes) {
     bytes.clear();

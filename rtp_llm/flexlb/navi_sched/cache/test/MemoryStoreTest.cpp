@@ -204,5 +204,19 @@ TEST(MemoryStoreTest, PrefixDeletionReclaimsOrphansAndPreservesOtherGenerations)
     EXPECT_EQ(0, store.usedBytes());
 }
 
+TEST(MemoryStoreTest, ContainsChecksMetadataWithoutReadingPayload) {
+    MemoryStore store(2 * 1024 * 1024);
+    const std::string value(1024 * 1024, 'x');
+    const auto hash = sha256(value);
+    ASSERT_EQ(StoreResult::OK, store.put("chunk:key", value, hash, 100));
+    EXPECT_TRUE(store.contains("chunk:key", hash, value.size(), 1));
+    EXPECT_FALSE(store.contains("chunk:key", sha256("wrong"), value.size(), 1));
+    EXPECT_FALSE(store.contains("chunk:key", hash, value.size() + 1, 1));
+    EXPECT_FALSE(store.contains("chunk:key", hash, value.size(), 100));
+    EXPECT_FALSE(store.contains("absent", hash, value.size(), 1));
+    store.erase("chunk:key");
+    EXPECT_FALSE(store.contains("chunk:key", hash, value.size(), 1));
+}
+
 } // namespace cache
 } // namespace navi_sched
