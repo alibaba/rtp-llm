@@ -73,15 +73,19 @@ class MlaAttention(nn.Module):
         self.reuse_topk_indices = bool(reuse_topk_indices)
 
         if self.has_indexer:
+            source_indexer = bool(
+                getattr(attn_config, "glm54_indexer_source_semantics", False)
+            )
             self.indexer = Indexer(
                 attn_config,
                 weights,
                 global_weights,
                 layer_idx,
-                layernorm_eps,
+                1e-6 if source_indexer else layernorm_eps,
                 quant_config,
                 hw_kernel_config,
                 parallelism_config,
+                scale_fmt="ue8m0" if source_indexer else "none",
                 stable_topk=stable_topk,
             )
         else:

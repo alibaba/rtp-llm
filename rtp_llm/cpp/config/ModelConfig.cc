@@ -216,9 +216,13 @@ int64_t ModelConfig::effectiveCacheKeyHashSeed() const {
     constexpr int64_t kGlm54UnitFp8CacheKeyNamespace      = 0x474c4d3534554e31LL;
     constexpr int64_t kGlm54PackedSparseCacheKeyNamespace = 0x474c4d3534504b34LL;
     constexpr int64_t kGlm54SourceFp32CacheKeyNamespace  = 0x474c4d3546503332LL;
-    const auto base_seed = attn_config.glm54_source_fp32_linear
+    constexpr int64_t kGlm54IndexerCacheKeyNamespace = 0x474c4d3549445831LL;
+    auto base_seed = attn_config.glm54_source_fp32_linear
                                ? cache_key_hash_seed ^ kGlm54SourceFp32CacheKeyNamespace
                                : cache_key_hash_seed;
+    if (attn_config.glm54_indexer_source_semantics) {
+        base_seed ^= kGlm54IndexerCacheKeyNamespace;
+    }
     if (attn_config.mla_fp8_glm54_packed_sparse) {
         return base_seed ^ kGlm54PackedSparseCacheKeyNamespace;
     }

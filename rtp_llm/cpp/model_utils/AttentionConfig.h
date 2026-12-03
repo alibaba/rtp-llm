@@ -50,6 +50,8 @@ struct AttentionConfigs {
     bool   mla_fp8_glm54_unit_scales   = false;
     bool   mla_fp8_glm54_packed_sparse = false;
     bool   glm54_source_fp32_linear    = false;
+    // Source Indexer uses power-of-two FP8 scales and a separate 1e-6 K norm.
+    bool   glm54_indexer_source_semantics = false;
 
     // softmax config
     float           softmax_extra_scale = 1.0f;

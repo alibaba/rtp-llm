@@ -38,6 +38,11 @@ KVCacheSpecPtr SpecBuilder::build(const KVCacheSpecDesc& desc, const SpecBuildCo
         static_cast<int>(desc.cache_type),
         static_cast<int>(mode));
     spec->tp_transfer.mode = mode;
+    // Top-K selection changes subsequent activations, so every cache group
+    // (including MLA and indexer_kv) must reject mixed old/new PD workers.
+    if (ctx.attn_config != nullptr && ctx.attn_config->glm54_indexer_source_semantics) {
+        spec->storage_format_version |= 1u << 9;
+    }
     return spec;
 }
 

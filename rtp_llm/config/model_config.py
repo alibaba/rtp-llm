@@ -577,7 +577,9 @@ class ModelConfig(CppModelConfig):
             and not getattr(self, "is_mtp", False)
             and self.vit_separation != VitSeparation.VIT_SEPARATION_REMOTE
         ):
-            param_count += get_model_multimodal_mixin_cls(self).eval_mm_model_param_count(
+            param_count += get_model_multimodal_mixin_cls(
+                self
+            ).eval_mm_model_param_count(
                 self.mm_related_params, self.extra_data_path, self.local_extra_data_path
             )
         param_count += self._extra_weight_param_count
@@ -1332,12 +1334,12 @@ def build_model_config(
     glm54_sparse_mla = sparse_mla_v32 and getattr(
         model_config, "_glm_loop_checkpoint", False
     )
+    # Keep frontend cache keys and target/NextN worker arithmetic in agreement.
+    attn_config.glm54_indexer_source_semantics = glm54_sparse_mla
     glm54_packed_sparse = (
         glm54_sparse_mla and os.environ.get("GLM54_MLA_PACKED_SPARSE") == "1"
     )
-    glm54_unit_scales = (
-        glm54_sparse_mla and os.environ.get("GLM54_MLA_UNIT_FP8") == "1"
-    )
+    glm54_unit_scales = glm54_sparse_mla and os.environ.get("GLM54_MLA_UNIT_FP8") == "1"
     glm54_v32_scales = glm54_sparse_mla and (
         glm54_unit_scales or os.environ.get("GLM54_MLA_V32_CACHE") == "1"
     )
@@ -1368,8 +1370,8 @@ def build_model_config(
     attn_config.mla_fp8_glm54_packed_sparse = glm54_packed_sparse
     attn_config.mla_fp8_glm54_unit_scales = glm54_unit_scales
     attn_config.mla_fp8_glm54_v32_scales = glm54_v32_scales
-    attn_config.mla_fp8_power_of_two_scales = (
-        sparse_mla_v32 and not (glm54_packed_sparse or glm54_v32_scales)
+    attn_config.mla_fp8_power_of_two_scales = sparse_mla_v32 and not (
+        glm54_packed_sparse or glm54_v32_scales
     )
     model_config.attn_config.tokens_per_block = kv_cache_config.seq_size_per_block
     model_config.attn_config.kernel_tokens_per_block = (

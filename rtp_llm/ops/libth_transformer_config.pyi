@@ -97,6 +97,7 @@ class AttentionConfigs:
     mla_fp8_glm54_unit_scales: bool
     mla_fp8_glm54_packed_sparse: bool
     glm54_source_fp32_linear: bool
+    glm54_indexer_source_semantics: bool
     kv_head_num: int
     kv_lora_rank: int
     max_seq_len: int

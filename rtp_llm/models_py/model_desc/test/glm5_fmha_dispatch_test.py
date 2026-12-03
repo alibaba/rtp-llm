@@ -81,6 +81,49 @@ class RecordingLayer(nn.Module):
 
 
 class Glm5FmhaDispatchTest(unittest.TestCase):
+    def test_source_indexer_semantics_reach_target_and_nextn_attention(self):
+        # Both target and NextN construct this attention class. Stop at the
+        # Indexer constructor so the CPU test observes its actual arguments.
+        for source in (None, False, True):
+            for layer_idx in (3, 78):
+                with self.subTest(source=source, layer_idx=layer_idx):
+                    attn = SimpleNamespace(
+                        head_num=64,
+                        nope_head_dim=128,
+                        rope_head_dim=64,
+                        kv_lora_rank=512,
+                        v_head_dim=128,
+                        q_lora_rank=1536,
+                        kernel_tokens_per_block=64,
+                        is_sparse=True,
+                    )
+                    if source is not None:
+                        attn.glm54_indexer_source_semantics = source
+                    parallel = SimpleNamespace(get_attn_tp_size=lambda: 1)
+                    with patch(
+                        "rtp_llm.models_py.modules.hybrid.mla_attention.Indexer",
+                        side_effect=LookupError("indexer constructor reached"),
+                    ) as indexer:
+                        with self.assertRaisesRegex(LookupError, "constructor reached"):
+                            MlaAttention(
+                                attn,
+                                parallel,
+                                {},
+                                layer_idx,
+                                1e-5,
+                                None,
+                                global_weights={},
+                                stable_topk=True,
+                            )
+                    self.assertEqual(
+                        indexer.call_args.args[4], 1e-6 if source else 1e-5
+                    )
+                    self.assertEqual(
+                        indexer.call_args.kwargs["scale_fmt"],
+                        "ue8m0" if source else "none",
+                    )
+                    self.assertTrue(indexer.call_args.kwargs["stable_topk"])
+
     def test_cmp_requires_fp8_kv_cache_before_loading_operators(self):
         for cache_type, torch_dtype, cache_width, enabled in (
             (KvCacheDataType.BASE, torch.bfloat16, 576, False),

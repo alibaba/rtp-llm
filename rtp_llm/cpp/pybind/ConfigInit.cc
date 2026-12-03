@@ -2089,6 +2089,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("mla_fp8_glm54_unit_scales", &AttentionConfigs::mla_fp8_glm54_unit_scales)
         .def_readwrite("mla_fp8_glm54_packed_sparse", &AttentionConfigs::mla_fp8_glm54_packed_sparse)
         .def_readwrite("glm54_source_fp32_linear", &AttentionConfigs::glm54_source_fp32_linear)
+        .def_readwrite("glm54_indexer_source_semantics", &AttentionConfigs::glm54_indexer_source_semantics)
         .def_readwrite("need_rope_kv_cache", &AttentionConfigs::need_rope_kv_cache)
         .def_readwrite("is_sparse", &AttentionConfigs::is_sparse)
         .def_readwrite("use_sparse_gqa_fmha", &AttentionConfigs::use_sparse_gqa_fmha)

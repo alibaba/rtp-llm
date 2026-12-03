@@ -259,6 +259,49 @@ TEST(PPStageCacheConfigTest, SparseMlaFp8VersionChangesKeysWithoutChangingCacheG
     EXPECT_THROW(CacheConfigCreator::createConfig(model, prefill_layout, KVCacheConfig{}), std::exception);
 }
 
+TEST(PPStageCacheConfigTest, Glm54IndexerSemanticsVersionEveryGroupAndPreserveGeometry) {
+    auto model = makeSingleModelConfig(8);
+    model.cache_key_hash_seed = 123;
+    model.attn_config.use_mla = true;
+    model.attn_config.is_sparse = true;
+    model.attn_config.kv_lora_rank = 512;
+    model.attn_config.rope_head_dim = 64;
+    model.attn_config.kv_cache_dtype = KvCacheDataType::FP8;
+    model.attn_config.mla_fp8_power_of_two_scales = true;
+    KVCacheSpecDesc indexer;
+    indexer.tag = "indexer_kv";
+    indexer.cache_type = KVCacheSpecType::OpaqueKV;
+    indexer.entry_dtype = DataType::TYPE_UINT8;
+    indexer.entry_elems = 132;
+    indexer.entry_count_mode = OpaqueBlockEntryCountMode::KERNEL_BLOCK_COMPRESSED;
+    indexer.compression_ratio = 1;
+    model.kv_cache_spec_descs.assign(
+        8, {KVCacheSpecDesc{"full", KVCacheSpecType::MultiHeadLatentAttention}, indexer});
+    auto p_layout = makePpConfig(8, 2, 0);
+    auto d_layout = makePpConfig(8, 2, 1);
+    p_layout.role_type = RoleType::PREFILL;
+    d_layout.role_type = RoleType::DECODE;
+    const auto legacy = CacheConfigCreator::createConfig(model, p_layout, KVCacheConfig{});
+    const auto legacy_seed = model.effectiveCacheKeyHashSeed();
+    model.attn_config.glm54_indexer_source_semantics = true;
+    const auto prefill = CacheConfigCreator::createConfig(model, p_layout, KVCacheConfig{});
+    const auto decode = CacheConfigCreator::createConfig(model, d_layout, KVCacheConfig{});
+    EXPECT_NE(model.effectiveCacheKeyHashSeed(), legacy_seed);
+    EXPECT_EQ(prefill.cache_key_hash_seed, decode.cache_key_hash_seed);
+    ASSERT_EQ(legacy.topology().groups().size(), 2u);
+    ASSERT_EQ(prefill.topology().groups().size(), 2u);
+    ASSERT_EQ(decode.topology().groups().size(), 2u);
+    for (size_t i = 0; i < 2; ++i) {
+        const auto& old_spec = *legacy.topology().groups()[i].spec;
+        const auto& p_spec = *prefill.topology().groups()[i].spec;
+        const auto& d_spec = *decode.topology().groups()[i].spec;
+        EXPECT_EQ(p_spec.storage_format_version, old_spec.storage_format_version | (1u << 9));
+        EXPECT_EQ(p_spec.storage_format_version, d_spec.storage_format_version);
+        EXPECT_EQ(p_spec.block_size_bytes(), old_spec.block_size_bytes());
+        EXPECT_NE(p_spec.fingerprint(), old_spec.fingerprint());
+    }
+}
+
 TEST(PPStageCacheConfigTest, WarmupUsesStageLocalTopologyAndSmallFinalizedPools) {
     const auto    model = makeHybridModelConfig(8);
     KVCacheConfig kv_cache_config;
