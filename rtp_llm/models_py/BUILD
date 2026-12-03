@@ -2,7 +2,10 @@ load("@arch_config//:arch_select.bzl", "requirement", "triton_deps")
 load("@local_config_cuda//cuda:build_defs.bzl", "cuda_default_copts_without_arch")
 
 exports_files(
-    ["modules/factory/linear/fixed_m_linear.py"],
+    [
+        "modules/factory/linear/fixed_m_linear.py",
+        "modules/factory/linear/glm54_router_linear.py",
+    ],
     visibility = ["//rtp_llm/models_py/modules/factory/linear/test:__pkg__"],
 )
 

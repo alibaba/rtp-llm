@@ -359,6 +359,66 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
                         out.residual, residual if fused else normalized_residual
                     )
 
+    def test_loop_router_precision_covers_generic_mega_and_mtp(self):
+        from rtp_llm.models_py.modules.factory.linear.glm54_router_linear import (
+            Glm54RouterLinear,
+        )
+
+        for layer_cls, model_type in (
+            (GenericMoeLayer, "glm_5"),
+            (Glm5MoeLayer, "glm_5"),
+            (Glm5MoeLayer, "glm_5_mtp"),
+        ):
+            for loop in (False, True):
+                with self.subTest(layer=layer_cls, model=model_type, loop=loop):
+                    config = SimpleNamespace(
+                        model_type=model_type,
+                        _glm_loop_checkpoint=loop,
+                        hidden_size=2,
+                        inter_size=4,
+                        expert_num=2,
+                        eplb_config=SimpleNamespace(phy_exp_num=lambda n: n),
+                        moe_k=1,
+                        quant_config=None,
+                        moe_style=0,
+                    )
+                    parallel = SimpleNamespace(
+                        role_type=RoleType.PREFILL,
+                        prefill_cp_config=SimpleNamespace(is_enabled=lambda: True),
+                        get_attn_tp_size=lambda: 1,
+                        get_ffn_tp_size=lambda: 1,
+                        ep_size=1,
+                    )
+                    gate = nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
+                    gate.weight.data.copy_(torch.tensor([[1, 0.002], [1, 0.003]]))
+                    backend = Mock(includes_shared_expert=False)
+                    with (
+                        patch("rtp_llm.models_py.model_desc.generic_moe.SelectTopk"),
+                        patch(
+                            "rtp_llm.models_py.model_desc.generic_moe.LinearFactory.create_linear_from_weights",
+                            return_value=gate,
+                        ),
+                        patch.object(
+                            layer_cls, "_create_fused_moe", return_value=backend
+                        ),
+                    ):
+                        layer = layer_cls(
+                            config,
+                            parallel,
+                            {},
+                            SimpleNamespace(
+                                fake_balance_expert=False, moe_strategy="auto"
+                            ),
+                        )
+                    self.assertEqual(isinstance(layer.gate, Glm54RouterLinear), loop)
+                    inputs = torch.ones((1, 2), dtype=torch.bfloat16)
+                    logits = layer._gate_logits(inputs)
+                    if loop:
+                        self.assertGreater(logits[0, 1], logits[0, 0])
+                        self.assertEqual(logits.dtype, torch.float32)
+                    else:
+                        self.assertEqual(logits[0, 1], logits[0, 0])
+
     def test_factory_fallback_respects_shared_expert_ownership(self):
         for gated in (False, True):
             with self.subTest(gated=gated):
@@ -722,7 +782,7 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
         self.assertEqual(primary.kv_cache_kernel_block_id.tolist(), [[1, 2, 5]])
         self.assertIs(routes["indexer_kv"].attn_inputs, indexer)
 
-    def test_loop_draft_graph_ignores_only_target_swa_tag(self):
+    def test_loop_draft_eager_and_graph_ignore_only_target_swa_tag(self):
         model = GenericMoeMTPModel.__new__(GenericMoeMTPModel)
         nn.Module.__init__(model)
         model.config = SimpleNamespace(
@@ -737,24 +797,25 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
             None,
             None,
         )
-        for prefill in (False, True):
-            routes = {
-                tag: SimpleNamespace(is_prefill=prefill)
-                for tag in ("default", "indexer_kv", "loop_swa_kv")
-            }
-            with patch.object(
-                AttnImplFactory, "get_fmha_impl", side_effect=lambda **kw: kw
-            ):
-                result = model.prepare_fmha_impl(
-                    SimpleNamespace(attention_inputs=routes), True, "legacy"
-                )
-            self.assertEqual(set(result), {"default", "indexer_kv"})
-            self.assertEqual(set(routes), {"default", "indexer_kv", "loop_swa_kv"})
-            for tag in result:
-                self.assertIs(result[tag]["attn_inputs"], routes[tag])
-                self.assertTrue(result[tag]["is_cuda_graph"])
-                self.assertEqual(result[tag]["cuda_graph_selection_mode"], "legacy")
-                self.assertEqual(result[tag]["force_sparse_prefill"], prefill)
+        for graph in (False, True):
+            for prefill in (False, True):
+                routes = {
+                    tag: SimpleNamespace(is_prefill=prefill)
+                    for tag in ("default", "indexer_kv", "loop_swa_kv")
+                }
+                with patch.object(
+                    AttnImplFactory, "get_fmha_impl", side_effect=lambda **kw: kw
+                ):
+                    result = model.prepare_fmha_impl(
+                        SimpleNamespace(attention_inputs=routes), graph, "legacy"
+                    )
+                self.assertEqual(set(result), {"default", "indexer_kv"})
+                self.assertEqual(set(routes), {"default", "indexer_kv", "loop_swa_kv"})
+                for tag in result:
+                    self.assertIs(result[tag]["attn_inputs"], routes[tag])
+                    self.assertEqual(result[tag]["is_cuda_graph"], graph)
+                    self.assertEqual(result[tag]["cuda_graph_selection_mode"], "legacy")
+                    self.assertEqual(result[tag]["force_sparse_prefill"], prefill)
         for tags in (("default", "loop_swa_kv"), ("default", "indexer_kv", "unknown")):
             with self.assertRaisesRegex(RuntimeError, "requires exactly"):
                 model.prepare_fmha_impl(

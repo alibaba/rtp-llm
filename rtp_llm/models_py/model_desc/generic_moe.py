@@ -73,6 +73,17 @@ class GenericMoeLayer(nn.Module):
         self.gate = self.linear_factory.create_linear_from_weights(
             weights, W.moe_gate, None, None, quant_config, hw_kernel_config
         )
+        if getattr(config, "_glm_loop_checkpoint", False) and torch.version.hip is None:
+            from rtp_llm.models_py.modules.factory.linear.glm54_router_linear import (
+                Glm54RouterLinear,
+            )
+            from rtp_llm.models_py.modules.factory.linear.impl.cuda.f16_linear import (
+                CudaF16Linear,
+            )
+
+            # Other factories may own packed or pre-swizzled weights.
+            if type(self.gate) in (CudaF16Linear, nn.Linear):
+                self.gate = Glm54RouterLinear(self.gate.weight, self.gate.bias)
         self.select_topk = SelectTopk(config=config)
         if moe_config.fake_balance_expert:
             self.fake_balance_expert = FakeBalanceExpert(
