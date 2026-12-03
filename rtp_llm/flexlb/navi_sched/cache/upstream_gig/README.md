@@ -1,0 +1,61 @@
+# GIG heartbeat cancellation patch
+
+This patch belongs to the upstream AIOS GIG implementation in `alibaba.git`
+(host `gitlab.alibaba-inc.com`), base commit
+`a72c82bd8719e484200bff47aa898247e913f5b6`. It is kept here as a pinned build
+input; do not commit it to an unrelated upstream branch or modify an existing
+checkout to apply it.
+
+The original server queue retains cancelled `HeartbeatServerStream` objects
+until its condition variable is notified, another stream is added, or shutdown
+flushes the map. `receiveCancel` sets the cancellation flag without waking the
+owner. The queue has no periodic reap. These objects retain their server handler,
+ServerContext, HTTP/2 transport and TCP_CLOSE descriptors even after the Navi
+request graphs finish. Normal `Runtime.stop` does call GIG shutdown; it is not a
+missing server-stop call. The existing `receiveCancel` also locks its nonrecursive
+flush mutex before trying to acquire it again, preventing its intended best-effort
+cancel send.
+
+The patch binds each stream weakly to the already shared queue after insertion.
+Cancellation notifies this existing queue without holding stream locks. Binding
+checks cancellation again, covering cancel-before-add and insertion/binding races.
+A pending predicate under the existing condition mutex prevents notifications
+from being lost before the worker starts waiting. Atomic flags make cancellation
+state safe to observe across these threads. No thread, timer, network transport,
+biz/VIP publication or Navi snapshot reload is added.
+
+Map changes are serialized under the existing stream mutex. Handler stop calls
+run after unlocking. Removal requires the same observed stream instance, so a
+stale flush cannot remove a replacement with the same ID. Production IDs already
+come from the manager's monotonic atomic counter; the replacement test deliberately
+forces ID reuse to verify this guard. Stopped queues reject new streams. Weak
+ownership permits callbacks after queue destruction without creating a cycle.
+
+The internal C++ class layout changes. Rebuild GIG and the native core from the
+same patched source; do not mix old/new objects or reuse an old native hash. Public
+pybind APIs and cache wire/key/proto formats do not change. Both existing queue
+objects and their worker threads are reused; no unique-to-shared conversion is
+needed.
+
+`apply_cancel_reap.py` accepts only a separately marked isolated git worktree at
+the pinned upstream HEAD, verifies the patch and every before/after checksum, and
+rejects symlink escapes, the primary checkout and partially applied sources.
+`--check` performs no writes. Already applied identical input is recognized
+without applying twice. Use a new build output base and preserve the existing
+build overlay separately, including checksums and its replayable private patch.
+The historical release did not record every transitive baseline file hash; keep
+that provenance gap explicit rather than inferring equality from HEAD alone.
+
+Focused C++ fixtures cover cancellation before insertion/binding, lost wakeups,
+active peers, unique 257-stream concurrent insertion, overlapping producer/cancel workloads with an exact healthy-ID set, repeated cancellation,
+replacement identity, busy flush mutex and callbacks after stop/destruction.
+Native validation must also exercise real 1,500 persistent streams over two waves,
+require graph/transport/socket-descriptor cleanup within the fixed 30-second bound after
+a small warmup, and read the same stored payload using a new client after the
+first closes. Record total descriptors, anonymous poller descriptors, threads and RSS separately; a socket cleanup pass does not mean every anonymous descriptor returns to its initial value. The second wave must not grow either descriptor class. These focused queue fixtures create no real sockets: only the persistent-session harness validates socket ownership. Keep CPU/GPU SPI and mixed-version regressions separate from this
+single-machine session-capacity evidence.
+
+Every candidate manifest must bind cache native source hashes, this patch SHA,
+the upstream HEAD, the full baseline overlay hashes, the new core SHA/BuildID and
+runtime libraries. No production restart, configuration reload or deployment is
+part of applying or testing this patch.

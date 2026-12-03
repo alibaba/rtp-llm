@@ -100,6 +100,49 @@ TEST(HeartbeatCancelReapTest, concurrentAddCancelAndFlushDoesNotLoseUpdates) {
     ASSERT_TRUE(queue->getStreamMap()->count(active->getClientId()));
     queue->stop();
 }
+TEST(HeartbeatCancelReapTest, producerAndCancellationOverlapPreservesExactHealthySet) {
+    auto manager = std::make_shared<HeartbeatServerManager>();
+    auto queue = std::make_shared<HeartbeatServerStreamQueue>(1);
+    ASSERT_TRUE(queue->init());
+    std::set<int64_t> healthyIds, allIds;
+    std::vector<HeartbeatServerStreamPtr> healthy, transient;
+    for (size_t i=0;i<32;++i) {
+        auto value = stream(manager); healthy.push_back(value);
+        ASSERT_TRUE(healthyIds.insert(value->getClientId()).second);
+        ASSERT_TRUE(allIds.insert(value->getClientId()).second);
+        queue->addStream(value); value->setOwnerQueue(queue);
+    }
+    constexpr size_t count = 256;
+    std::atomic<size_t> inserted{0}, cancelled{0};
+    for (size_t i=0;i<count;++i) {
+        transient.push_back(stream(manager));
+        ASSERT_TRUE(allIds.insert(transient.back()->getClientId()).second);
+    }
+    std::thread producer([&] {
+        for (size_t i=0;i<count;++i) {
+            queue->addStream(transient[i]); transient[i]->setOwnerQueue(queue);
+            inserted.store(i+1);
+            // Force cancellation while the producer still has more insertions.
+            if (i==0) { while (cancelled.load()==0) { std::this_thread::yield(); } }
+        }
+    });
+    std::thread consumer([&] {
+        for (size_t i=0;i<count;++i) {
+            while (inserted.load()<=i) { std::this_thread::yield(); }
+            cancel(transient[i]); cancel(transient[i]); cancelled.store(i+1);
+        }
+    });
+    producer.join(); consumer.join();
+    ASSERT_EQ(count, inserted.load()); ASSERT_EQ(count, cancelled.load());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (queue->getStreamMap()->size()!=healthyIds.size() && std::chrono::steady_clock::now()<deadline) {
+        std::this_thread::yield();
+    }
+    std::set<int64_t> actualIds;
+    for (const auto &entry : *queue->getStreamMap()) { actualIds.insert(entry.first); }
+    ASSERT_EQ(healthyIds, actualIds);
+    queue->stop();
+}
 TEST(HeartbeatCancelReapTest, lateCancelAndAddAfterStopCannotResurrectQueue) {
     auto manager = std::make_shared<HeartbeatServerManager>();
     auto queue = std::make_shared<HeartbeatServerStreamQueue>(1);

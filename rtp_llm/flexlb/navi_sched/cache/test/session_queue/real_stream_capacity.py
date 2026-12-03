@@ -25,6 +25,7 @@ def proc_stats(pid, port=None):
     base = Path('/proc') / str(pid)
     status = dict(line.split(':', 1) for line in (base / 'status').read_text().splitlines() if ':' in line)
     inodes = set()
+    non_socket_types = {}
     fds = list((base / 'fd').iterdir())
     for fd in fds:
         try:
@@ -34,6 +35,10 @@ def proc_stats(pid, port=None):
         match = re.fullmatch(r'socket:\[(\d+)\]', target)
         if match:
             inodes.add(match[1])
+        else:
+            kind = target if target.startswith(('anon_inode:', 'pipe:[')) else 'regular_or_other'
+            if kind.startswith('pipe:'): kind = 'pipe'
+            non_socket_types[kind] = non_socket_types.get(kind,0)+1
     established = 0
     states = {}
     for name in ('tcp', 'tcp6'):
@@ -74,7 +79,7 @@ def proc_stats(pid, port=None):
     return {'pid': pid, 'rss_kib': int(status['VmRSS'].split()[0]),
             'threads': int(status['Threads']), 'fds': len(fds),
             'owned_established_tcp_sockets': established,
-            'socket_fds': len(inodes), 'unix_socket_fds': len(unix_inodes), 'socket_fd_kernel_types': socket_types, 'tcp_info_state_counts': tcp_kernel_states, 'tcp_info_fd_states': tcp_fd_states, 'owned_tcp_states': states,
+            'socket_fds': len(inodes), 'non_socket_fd_types': non_socket_types, 'unix_socket_fds': len(unix_inodes), 'socket_fd_kernel_types': socket_types, 'tcp_info_state_counts': tcp_kernel_states, 'tcp_info_fd_states': tcp_fd_states, 'owned_tcp_states': states,
             'nofile_soft': resource.getrlimit(resource.RLIMIT_NOFILE)[0]}
 
 
@@ -145,7 +150,7 @@ def request(action, index, generation=''):
     return value
 
 
-def close_wave(client, process, port, count, baseline):
+def close_wave(client, process, port, count, baseline, require_fd_baseline=False):
     report = {'server_before': baseline}
     close_started = time.monotonic()
     close_deadline = close_started + 30
@@ -199,23 +204,33 @@ def close_wave(client, process, port, count, baseline):
         socket_samples.append({'elapsed_seconds': time.monotonic() - close_started,
             'fds': released['fds'], 'socket_fds': released['socket_fds'],
             'owned_tcp_states': released['owned_tcp_states'], 'unix_socket_fds': released['unix_socket_fds']})
-        if released['owned_tcp_states'] == report['server_before']['owned_tcp_states']:
+        at_baseline = released['owned_tcp_states'] == baseline['owned_tcp_states']
+        if require_fd_baseline:
+            at_baseline = at_baseline and released['socket_fds'] == baseline['socket_fds'] and released['tcp_info_state_counts'] == baseline['tcp_info_state_counts']
+        if at_baseline:
             break
         time.sleep(0.1)
     report['server_after_bounded_socket_release'] = released
     report['socket_release_samples'] = socket_samples
     report['close_elapsed_seconds'] = time.monotonic() - close_started
     report['close_bound_seconds'] = 30
+    Path('close-wave-observation.json').write_text(json.dumps(report, indent=2)+'\n')
     assert report['close_elapsed_seconds'] <= 30, 'Close exceeded fixed30s bound'
     assert released['owned_established_tcp_sockets'] == 0
     assert released['owned_tcp_states'] == report['server_before']['owned_tcp_states'], 'TCP transports did not return to baseline within30s'
     report['retained_auxiliary_socket_fds'] = released['socket_fds'] - report['server_before']['socket_fds']
-    report['fd_scope'] = 'All original TCP transports and graph slots released; retained socket descriptors outside TCP tables reported separately, not claimed reclaimed.'
+    report['fd_scope'] = 'Existing socket FDs measured directly; retained TCP_CLOSE descriptors are not called a bounded pool.'
+    if require_fd_baseline:
+        report['total_fd_delta_from_single_stream_warmup'] = released['fds']-baseline['fds']
+        report['non_socket_fd_scope'] = 'Measured separately: total FD is not claimed reclaimed when lazy eventpoll/eventfd initialization remains.'
+        assert released['socket_fds'] == baseline['socket_fds'], 'Socket FDs did not return to warm baseline within30s'
+        assert released['tcp_info_state_counts'] == baseline['tcp_info_state_counts'], 'Kernel TCP FD states differ from warm baseline'
+        report['strict_warm_socket_fd_baseline_verified'] = True
 
     return report
 
 
-def exercise(count, capacity, batch, waves=1, session_only=False, observe_idle=0):
+def exercise(count, capacity, batch, waves=1, session_only=False, observe_idle=0, require_fd_baseline=False):
     limit, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if limit < 8192:
         resource.setrlimit(resource.RLIMIT_NOFILE, (min(8192, hard), hard))
@@ -244,6 +259,27 @@ def exercise(count, capacity, batch, waves=1, session_only=False, observe_idle=0
         client = core._Runtime()
         report['client_before'] = proc_stats(os.getpid())
         process.stdin.write('stats\n'); process.stdin.flush(); report['server_before'] = read_tag(process, 'STATS')
+        if require_fd_baseline:
+            # Exactly one small stream warms the standard gRPC pollers. This is
+            # not a full-load baseline and cannot absorb a per-session leak.
+            report['server_cold_baseline'] = report['server_before']
+            warm = core._Runtime()
+            warm_config = NaviSchedCacheClientConfig(diagnostic_nodes=[('127.0.0.1', port)], replicas=1)
+            warm.start('isolated_single_stream_warmup', 'navi_sched.cache.client', runtime_config(warm_config), 0)
+            warm_node = core._Node(); warm_node.host, warm_node.port, warm_node.biz = '127.0.0.1', port, 'navi_sched.cache.server'
+            reply = warm.call([warm_node], [request(core._Action.LIST, count+10)], 5000)[0]
+            assert reply is not None and reply.status == 0
+            warm.close()
+            deadline, previous = time.monotonic()+30, None
+            while time.monotonic()<deadline:
+                process.stdin.write('stats\n'); process.stdin.flush(); sample = read_tag(process, 'STATS')
+                signature = (sample['fds'], sample['socket_fds'], sample['owned_tcp_states'])
+                if sample['socket_fds']==report['server_cold_baseline']['socket_fds'] and signature==previous:
+                    break
+                previous=signature; time.sleep(0.1)
+            assert sample['socket_fds']==report['server_cold_baseline']['socket_fds'], 'Single-stream warmup did not release sockets'
+            report['server_before'] = sample
+            report['warmup_streams'] = 1
         client.start('isolated_session_client', 'navi_sched.cache.client', json.dumps(value), 0)
         started = time.monotonic(); admitted = []; batches = []
         for begin in range(0, count, batch):
@@ -320,7 +356,7 @@ def exercise(count, capacity, batch, waves=1, session_only=False, observe_idle=0
             assert len(admitted) == 1023  # The persistent maintenance graph holds one slot.
             assert report['queue_after_io']['max_logged_processing'] == 1024
             assert report['queue_after_io']['last_cap_skip']['queue'] == count - 1023
-        report.update(close_wave(client, process, port, count, report['server_before']))
+        report.update(close_wave(client, process, port, count, report['server_before'], require_fd_baseline))
         client = None
         if waves == 2:
             assert capacity > 1024
@@ -332,10 +368,31 @@ def exercise(count, capacity, batch, waves=1, session_only=False, observe_idle=0
                 replies = client.call(nodes[begin:begin + len(indices)], requests, 10000)
                 assert all(reply is not None and reply.status == 0 and reply.key_hash == req.key_hash
                            for req, reply in zip(requests, replies))
+            if not session_only:
+                # Same server and StoreR; new client must still read every byte
+                # after the first client's graph/heartbeat owners are reaped.
+                read_nodes, requests = [], []
+                for i in admitted:
+                    req = request(core._Action.GET, i, chunks[i].generation)
+                    req.chunk = chunks[i]; req.record_id = chunks[i].chain_hash
+                    read_nodes.append(nodes[i]); requests.append(req)
+                replies = client.call(read_nodes, requests, 15000)
+                for i, reply in zip(admitted, replies):
+                    assert reply is not None and reply.status == 0
+                    assert reply.data == payloads[i] and core._sha256(reply.data)==chunks[i].content_hash
+                report['second_wave_retained_payload_read'] = {'requests':len(requests), 'verified':len(replies),
+                    'total_bytes':sum(map(len,payloads.values())), 'server_restarted':False}
             process.stdin.write('stats\n'); process.stdin.flush()
             report['second_wave_server_held'] = read_tag(process, 'STATS')
-            report['second_wave_release'] = close_wave(client, process, port, count, report['server_before'])
+            report['second_wave_release'] = close_wave(client, process, port, count, report['server_before'], require_fd_baseline)
             client = None
+            if require_fd_baseline:
+                first_released = report['server_after_bounded_socket_release']
+                second_released = report['second_wave_release']['server_after_bounded_socket_release']
+                report['total_fd_growth_second_wave'] = second_released['fds']-first_released['fds']
+                report['non_socket_fd_types_stable_second_wave'] = second_released['non_socket_fd_types']==first_released['non_socket_fd_types']
+                assert report['total_fd_growth_second_wave']==0
+                assert report['non_socket_fd_types_stable_second_wave']
             report['auxiliary_socket_fd_growth_second_wave'] = (
                 report['second_wave_release']['retained_auxiliary_socket_fds'] - report['retained_auxiliary_socket_fds'])
         if observe_idle:
@@ -372,12 +429,13 @@ if __name__ == '__main__':
     parser.add_argument('--server', action='store_true'); parser.add_argument('--capacity', type=int, default=8192)
     parser.add_argument('--observe-idle', type=int, choices=(0, 120), default=0)
     parser.add_argument('--session-only', action='store_true')
+    parser.add_argument('--require-fd-baseline', action='store_true')
     parser.add_argument('--waves', type=int, choices=(1, 2), default=1)
     parser.add_argument('--count', type=int, default=1500); parser.add_argument('--batch', type=int, default=64)
     args = parser.parse_args()
     if args.server:
         server_main(args.capacity)
     else:
-        result = exercise(args.count, args.capacity, args.batch, args.waves, args.session_only, args.observe_idle)
+        result = exercise(args.count, args.capacity, args.batch, args.waves, args.session_only, args.observe_idle, args.require_fd_baseline)
         Path('real-stream-capacity.json').write_text(json.dumps(result, indent=2) + '\n')
         print('REAL_STREAM_RESULT=' + json.dumps(result), flush=True)

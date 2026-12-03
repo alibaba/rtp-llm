@@ -11,6 +11,8 @@ def apply(root, check=False):
     assert marker['isolated_build'] is True and marker['allow_dependency_patch'] is True
     original = Path(marker['upstream_checkout']).resolve()
     assert root != original and original not in root.parents and root not in original.parents
+    actual_root = subprocess.check_output(['git','-C',str(root),'rev-parse','--show-toplevel'],text=True).strip()
+    assert Path(actual_root).resolve() == root
     assert subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip()==manifest['upstream_base_head']
     patch = home/manifest['patch_file']
     assert sha(patch)==manifest['patch_sha256']
