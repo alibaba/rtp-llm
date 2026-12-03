@@ -505,8 +505,22 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         }
         finish_snapshot_gather();
 
-        CHECK_AND_RETURN_REF(sampler_input,
-                             batch_stream_processor_->gatherSamplerInput(stream_groups, model_input, model_output));
+        int32_t common_prompt = 0;
+#if USING_ROCM
+        // The SID vocabulary accepts only the stateless MultiSeq logits processor.
+        // All beams of a stream share its immutable prompt, including after reordering.
+        common_prompt = static_cast<int32_t>(stream_groups.maxSeqLen());
+        for (const auto& stream : stream_groups.allStreams()) {
+            if (stream->currentNumBeams() == stream->nextNumBeams() || stream->outputVocabSize() <= 0) {
+                common_prompt = 0;
+                break;
+            }
+            common_prompt = std::min(common_prompt, stream->inputLength());
+        }
+#endif
+        CHECK_AND_RETURN_REF(
+            sampler_input,
+            batch_stream_processor_->gatherSamplerInput(stream_groups, model_input, model_output, common_prompt));
         holdSamplerInputHostBuffers(buffer_holder_, sampler_input);
         sampler_output = std::move(sampler_->forward(sampler_input));
         RTP_LLM_LOG_DEBUG("sampler forward done");

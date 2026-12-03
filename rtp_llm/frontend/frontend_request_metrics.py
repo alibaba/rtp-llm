@@ -831,12 +831,12 @@ class FrontendRequestMetricState:
             ttft_ms = max(self._first_output_ms - self._start_ms, 0.0)
             report(GaugeMetrics.FRONTEND_TTFT_MS_METRIC, ttft_ms, tags)
 
-        snapshot = _merge_snapshots(self._unit_snapshots.values())
-        if snapshot is None:
-            return
         backend_snapshot = _merge_snapshots(
             _latest_attempt_snapshots(self._tps_unit_snapshots)
         )
+        snapshot = _merge_snapshots(self._unit_snapshots.values()) or backend_snapshot
+        if snapshot is None:
+            return
         if backend_snapshot is not None:
             private_lengths: Dict[str, int] = {}
             if backend_snapshot.private_input_len is not None:

@@ -129,6 +129,21 @@ py_test(
 )
 
 py_test(
+    name = "native_bf16_lm_head_test_rocm",
+    args = ["NativeLmHeadTest.test_bf16_head_preserves_fp32_logits"],
+    srcs = [
+        "native_lm_head_test.py",
+        "pywrapped_model_cache_store_integration_test.py",
+    ],
+    main = "native_lm_head_test.py",
+    data = [":th_pywrapped_model_cache_store_integration_test"],
+    deps = pywrapped_model_test_deps,
+    env = {"TEST_USING_DEVICE": "ROCM"},
+    exec_properties = {"gpu": "MI308X-ROCM7"},
+    tags = ["rocm"],
+)
+
+py_test(
     name = "native_lm_head_tp_test",
     srcs = [
         "native_lm_head_test.py",

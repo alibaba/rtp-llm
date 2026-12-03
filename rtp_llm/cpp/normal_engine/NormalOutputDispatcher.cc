@@ -694,7 +694,8 @@ void NormalOutputDispatcher::dispatchSingleStream(GenerateStreamPtr    stream,
     }
 
     auto         new_tokens     = new_tokens_all.narrow(0, batch_idx_out, next_batch_size);
-    const size_t token_position = has_beam_search ? stream->seqLength() : token_stride - 1;
+    const size_t token_position =
+        has_beam_search ? stream->seqLength() - sampler_output.beam_history_offset : token_stride - 1;
     RTP_LLM_CHECK(token_position < token_stride);
     for (size_t i = 0; i < next_batch_size; ++i) {
         new_tokens.data_ptr<int32_t>()[i] =
@@ -813,6 +814,7 @@ void NormalOutputDispatcher::dispatchSingleStream(GenerateStreamPtr    stream,
         top_logprobs,
         stream->generateConfig()->return_logprobs ? stream->logprobsContentOffset(new_tokens, 1) : 0};
     update_info.kv_ready_token_count = stream->seqLength();
+    update_info.beam_history_offset = sampler_output.beam_history_offset;
     stream->update(update_info, true, recorded_timings, cur_batch_size);
 }
 

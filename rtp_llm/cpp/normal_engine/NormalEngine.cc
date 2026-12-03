@@ -314,7 +314,7 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
         }
         dynamic_decode_gate_enabled_ = gate_result.value();
     }
-    initCacheManager(warm_up_result);
+    initCacheManager(warm_up_result, params);
     RTP_LLM_LOG_INFO("create cache manager done");
 
     initExecutor(params);
@@ -1040,7 +1040,7 @@ absl::StatusOr<bool> NormalEngine::runAttentionAccuracyCheck(const EngineInitPar
 #endif
 }
 
-void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) {
+void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result, [[maybe_unused]] const EngineInitParams& params) {
     normalizeSystemPromptCacheConfig();
     const bool use_device_malloc_block_pool =
         shouldUseDeviceMallocKVCacheBacking(pd_sep_config, cache_store_config, kv_cache_config);
@@ -1051,6 +1051,13 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
         model_config_, parallelism_config, kv_cache_config, sp_config, draft_model_config, isMTPEagle(), isEagle());
     CacheConfigCreator::configureLinearReplay(
         config, model_config_, parallelism_config, runtime_config, sp_config, isMTPEagle());
+#if USING_ROCM
+    // Generation prefill and beam decode on this route both select AITER's shuffled V writer.
+    config.rocm_asm_beam_copy = model_config_.model_type == "qwen_3" && !draft_model_config
+                                && params.fmha_config.use_asm_pa && params.fmha_config.use_triton_pa
+                                && params.hw_kernel_config.enable_decode_cascade_attention
+                                && !params.hw_kernel_config.enable_dynamic_decode_backend;
+#endif
     auto block_tree_layout = planBlockTreeCacheLayout(config, kv_cache_config);
     RTP_LLM_CHECK_WITH_INFO(block_tree_layout != nullptr, "failed to plan BlockTreeCache layout");
     const auto local_block_num     = CacheConfigCreator::computeLocalBlockNum(config,

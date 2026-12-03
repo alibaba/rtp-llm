@@ -1304,13 +1304,7 @@ class FrontendServerTest(TestCase):
         self.assertTrue(self.frontend_server._frontend_worker.close_called)
         self.assertEqual(close_order, ["worker", "metrics"])
 
-    def test_internal_aux_info_is_forced_but_can_be_hidden_from_response(self):
-        request = {"generate_config": {"aux_info": False}}
-        self.assertFalse(FrontendServer._request_aux_info_enabled(request))
-
-        FrontendServer._force_internal_aux_info(request)
-        self.assertTrue(request["generate_config"]["aux_info"])
-
+    def test_aux_info_can_be_hidden_from_response(self):
         response = FakeAuxResponse(aux_info={"input_len": 10})
         FrontendServer._hide_aux_info(response)
         self.assertEqual(response.aux_info, {})
@@ -1419,28 +1413,29 @@ class FrontendServerTest(TestCase):
                 self.assertEqual(
                     FrontendServer._request_aux_info_enabled(request), enabled
                 )
-                copied = FrontendServer._copy_for_internal_aux_info(request)
-                self.assertTrue(copied["generate_config"]["aux_info"])
-                self.assertEqual(request["generate_config"]["aux_info"], enabled)
-                self.assertIs(copied["generation_config"], request["generation_config"])
                 request["aux_info"] = not enabled
                 self.assertEqual(
                     FrontendServer._request_aux_info_enabled(request), not enabled
                 )
 
-    def test_internal_aux_info_copy_does_not_deepcopy_payload(self):
-        images = [object()]
-        request = {
-            "images": images,
-            "generate_config": {"aux_info": False, "top_k": 1},
-        }
-
-        copied = FrontendServer._copy_for_internal_aux_info(request)
-
-        self.assertIs(copied["images"], images)
-        self.assertIsNot(copied["generate_config"], request["generate_config"])
-        self.assertFalse(request["generate_config"]["aux_info"])
-        self.assertTrue(copied["generate_config"]["aux_info"])
+    def test_inference_preserves_aux_info_with_metrics_enabled(self):
+        for config in (
+            {"aux_info": False},
+            {"generate_config": {"aux_info": False}},
+            {"generation_config": {"aux_info": True}, "aux_info": False},
+            {"aux_info": True},
+            {},
+        ):
+            with self.subTest(config=config):
+                server = self.frontend_server
+                response = asyncio.run(
+                    server.inference({"prompt": "test", **config}, FakeRawRequest())
+                )
+                self.assertEqual(response.status_code, 200)
+                received = server._frontend_worker.last_inference_kwargs
+                self.assertIsNotNone(received["frontend_metric_observer"])
+                for key in ("aux_info", "generate_config", "generation_config"):
+                    self.assertEqual(received.get(key), config.get(key))
 
     def test_request_can_disable_speculative_metrics(self):
         self.assertTrue(

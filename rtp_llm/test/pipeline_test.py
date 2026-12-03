@@ -506,9 +506,26 @@ class PipelineDecodeTest(unittest.TestCase):
 
 
 class PipelineFrontendMetricsTest(unittest.IsolatedAsyncioTestCase):
+    async def test_incremental_response_with_aux_disabled(self):
+        from rtp_llm.frontend.frontend_worker import FrontendWorker, PipelineResponse
+        from rtp_llm.utils.complete_response_async_generator import (
+            CompleteResponseAsyncGenerator,
+        )
+
+        chunks = [PipelineResponse(response=text) for text in ("a", "b")]
+        response = await FrontendWorker.collect_complete_response(
+            CompleteResponseAsyncGenerator.generate_from_list(chunks),
+            incremental=True,
+            batch_infer=False,
+            num_return_sequences=0,
+        )
+        self.assertEqual(response.response, "ab")
+        self.assertEqual(response.aux_info, {})
+
     async def test_private_observer_and_consumer_close(self):
         import asyncio
-        from types import SimpleNamespace
+
+        from rtp_llm.cpp.model_rpc.model_rpc_client import trans_input
 
         closed = asyncio.Event()
         captured = []
@@ -564,7 +581,9 @@ class PipelineFrontendMetricsTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(config.frontend_metric_streaming)
         self.assertFalse(config.aux_info)
         self.assertTrue(captured[0].generate_config.frontend_metric_streaming)
-        self.assertTrue(captured[0].generate_config.aux_info)
+        wire_config = trans_input(captured[0]).generate_config
+        self.assertTrue(wire_config.HasField("aux_info"))
+        self.assertFalse(wire_config.aux_info.value)
         self.assertEqual((captured[0].group_size, captured[0].group_id), (2, 1))
         self.assertEqual(observed[0].frontend_sp_tpot_samples, [(1, 2500.0)])
         self.assertEqual(observed[0]._frontend_metric_attempt, 1)

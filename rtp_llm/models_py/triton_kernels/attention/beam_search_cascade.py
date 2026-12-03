@@ -350,6 +350,20 @@ class TritonBeamSearchCascadeAttention:
             and dtype == torch.bfloat16
             and page_size == 16
         )
+        self._wave64_tail = None
+        if (
+            self.native_prefix
+            and heads // kv_heads == 2
+            and head_dim == 128
+            and torch.version.hip is not None
+            and torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+            == "gfx942"
+        ):
+            from rtp_llm.models_py.triton_kernels.attention.rocm_beam_search_tail import (
+                wave64_private_tail_merge,
+            )
+
+            self._wave64_tail = wave64_private_tail_merge
         self.BEAMS_PER_TILE = (
             min(16, 64 // (heads // kv_heads))
             if self.hnd
@@ -626,6 +640,25 @@ class TritonBeamSearchCascadeAttention:
                 **self._prefix_launch_options,
             )
             prefix_output, prefix_lse = partial_out, partial_lse
+        if native_prefix and self._wave64_tail is not None:
+            self._wave64_tail[(self.rows, self.kv_heads)](
+                q,
+                kv_cache,
+                self.table,
+                self.lengths,
+                self.row_cuts,
+                prefix_output,
+                prefix_lse,
+                output,
+                *args[:6],
+                self.rows,
+                self.heads,
+                scale,
+                large_pool,
+                num_warps=1,
+                enable_fp_fusion=False,
+            )
+            return output
         # Bound the FP32 reduction tile for wide GQA. Keeping all 32 heads in
         # one tile with head_dim=256 exceeds the shared-memory limit on SM120.
         tail_group = min(group, 8) if self.hnd else group

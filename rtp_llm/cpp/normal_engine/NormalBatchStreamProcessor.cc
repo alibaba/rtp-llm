@@ -97,9 +97,11 @@ absl::StatusOr<GptModelInputs> NormalBatchStreamProcessor::gatherModelInput(cons
     return model_input_gatherer_->gather(stream_groups, host_holder, record_lengths);
 }
 
-absl::StatusOr<SamplerInputs> NormalBatchStreamProcessor::gatherSamplerInput(
-    const StreamGroups& stream_groups, const GptModelInputs& model_inputs, const GptModelOutputs& model_output) const {
-    return sampler_input_gatherer_->gather(stream_groups, model_inputs, model_output);
+absl::StatusOr<SamplerInputs> NormalBatchStreamProcessor::gatherSamplerInput(const StreamGroups&    stream_groups,
+                                                                             const GptModelInputs&  model_inputs,
+                                                                             const GptModelOutputs& model_output,
+                                                                             int32_t beam_history_offset) const {
+    return sampler_input_gatherer_->gather(stream_groups, model_inputs, model_output, beam_history_offset);
 }
 
 absl::StatusOr<torch::Tensor> NormalBatchStreamProcessor::gatherKvCacheKernelBlockId(

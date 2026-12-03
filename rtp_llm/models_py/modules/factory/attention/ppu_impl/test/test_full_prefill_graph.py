@@ -62,23 +62,24 @@ class PpuFullPrefillGraphTest(unittest.TestCase):
         inputs = PyAttentionInputs()
         inputs.is_prefill = True
         inputs.is_cuda_graph = graph
-        inputs.input_lengths = torch.tensor(
-            [real_tokens, self.CAPACITY - real_tokens], dtype=torch.int32
-        ).pin_memory()
-        inputs.prefix_lengths = torch.zeros(2, dtype=torch.int32, pin_memory=True)
+        real = [real_tokens] if isinstance(real_tokens, int) else list(real_tokens)
+        lengths = real + [self.CAPACITY - sum(real)]
+        slots = len(lengths)
+        inputs.input_lengths = torch.tensor(lengths, dtype=torch.int32).pin_memory()
+        inputs.prefix_lengths = torch.zeros(slots, dtype=torch.int32, pin_memory=True)
         inputs.sequence_lengths = torch.empty(0, dtype=torch.int32)
-        inputs.cu_seqlens = torch.tensor(
-            [0, real_tokens, self.CAPACITY], dtype=torch.int32
-        ).pin_memory()
+        inputs.cu_seqlens = torch.zeros(slots + 1, dtype=torch.int32, pin_memory=True)
+        torch.cumsum(inputs.input_lengths, dim=0, out=inputs.cu_seqlens[1:])
         inputs.cu_seqlens_device = inputs.cu_seqlens.cuda()
         inputs.cu_kv_seqlens_device = inputs.cu_seqlens.cuda()
         # input_lengths_device/prefix_lengths_device are C++ runner-owned,
         # read-only properties. Both this adapter and the eager reference plan
         # from host lengths, so standalone inputs leave those mirrors unset.
         # Two disjoint banks for real/scratch, with another bank on odd steps.
-        start = 1 + (2 * self.width if alternate else 0)
-        table = torch.arange(start, start + 2 * self.width, dtype=torch.int32)
-        table = table.reshape(2, self.width)
+        bank = slots * self.width
+        start = 1 + (bank if alternate else 0)
+        table = torch.arange(start, start + bank, dtype=torch.int32)
+        table = table.reshape(slots, self.width)
         if alternate:
             table = table.flip(1)
         inputs.kv_cache_kernel_block_id = table.pin_memory()
@@ -278,6 +279,41 @@ class PpuFullPrefillGraphTest(unittest.TestCase):
                 self._assert_next_decode(
                     graph_cache, eager_cache, reference_inputs, k, v
                 )
+
+    def test_twelve_requests_with_sixteen_token_pages(self):
+        self.PAGE = 16
+        self.config.tokens_per_block = self.config.kernel_tokens_per_block = self.PAGE
+        self.config.max_seq_len = 64
+        self.width = self.CAPACITY // self.PAGE + 1
+        slots = 13
+        self.num_pages = 2 * slots * self.width + 1
+        capture = self._inputs([0] * 12)
+        cache = self._cache()
+        impl = PpuFlashinferFullPrefillGraphImpl(self.config, capture)
+        pointers = self._pointers(impl)
+        source = self._qkv(self.CAPACITY)
+        work = source.clone()
+        impl.forward(work, cache)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            work.copy_(source)
+            output = impl.forward(work, cache)
+        layouts = ([16] * 12, [0, 31, 17, 0, 16, 1, 33, 0, 0, 4, 8, 0], [1] * 12, [0] * 12)
+        for step, lengths in enumerate(layouts):
+            with self.subTest(lengths=lengths):
+                inputs = self._inputs(lengths, graph=False, alternate=bool(step % 2))
+                source.copy_(self._qkv(self.CAPACITY))
+                cache.kv_cache_base.fill_(self.SENTINEL)
+                impl.prepare_cuda_graph(inputs)
+                self.assertEqual(self._pointers(impl), pointers)
+                graph.replay()
+                torch.cuda.synchronize()
+                expected, k, v = self._reference(source, inputs)
+                torch.testing.assert_close(output.cpu(), expected, atol=0.02, rtol=0.02)
+                self._assert_cache(cache, inputs, k, v)
+        with self.assertRaisesRegex(ValueError, "invalid token capacity"):
+            impl.prepare_cuda_graph(self._inputs([65] + [0] * 11, graph=False))
 
     def test_factory_selects_only_ppu_full_prefill_graph(self):
         inputs = self._inputs(0)

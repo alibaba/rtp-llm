@@ -1543,6 +1543,12 @@ class FrontendRequestMetricsTest(unittest.TestCase):
         state.finish(now_ms=1100)
 
         self.assertEqual(
+            [100], self.sink.values(GaugeMetrics.FRONTEND_INPUT_LENGTH_METRIC)
+        )
+        self.assertEqual(
+            [11], self.sink.values(GaugeMetrics.FRONTEND_OUTPUT_LENGTH_METRIC)
+        )
+        self.assertEqual(
             [2000.0],
             self.sink.values(GaugeMetrics.FRONTEND_INPUT_TOKEN_TPS_METRIC),
         )

@@ -42,6 +42,8 @@ class DenseMLP(nn.Module):
     - For GELU (Gelu): Uses intermediate_proj + GELU activation + output_proj
     """
 
+    _use_mi308_silu_ptpc = False
+
     def __init__(
         self,
         activation_type: ActivationType,
@@ -111,6 +113,12 @@ class DenseMLP(nn.Module):
 
         from rtp_llm.models_py.utils.fuse_config import fuse_kernels_enabled
 
+        self._use_mi308_silu_ptpc = (
+            fuse_kernels_enabled(hw_kernel_config)
+            and self.is_gated
+            and getattr(self.down_proj, "supports_mi308_ptpc_fusion", False)
+            and self.down_proj.hidden_size == 3072
+        )
         self._fuse_silu_quant = (
             fuse_kernels_enabled(hw_kernel_config)
             and self.is_gated
@@ -134,6 +142,7 @@ class DenseMLP(nn.Module):
         *,
         x_fp8: "Optional[torch.Tensor]" = None,
         x_scale: "Optional[torch.Tensor]" = None,
+        ptpc_scales: Optional[torch.Tensor] = None,
     ):
         if not self.is_gated and self.activation_type == ActivationType.Gelu:
             activated = self.up_proj.forward_with_bias_gelu(x)
@@ -141,12 +150,25 @@ class DenseMLP(nn.Module):
             if not skip_allreduce and self.parallelism_config.get_ffn_tp_size() > 1:
                 output = all_reduce(output, group=Group.TP)
             return output
-        if x_fp8 is not None and x_scale is not None and self.accepts_fp8_input:
+        if ptpc_scales is not None:
+            up = self.up_proj.forward_ptpc(x, ptpc_scales)
+        elif x_fp8 is not None and x_scale is not None and self.accepts_fp8_input:
             up = self.up_proj(x_fp8, input_scales=x_scale)
         else:
             up = self.up_proj(x)
         output = None
-        if self.is_gated and getattr(
+        if (
+            self._use_mi308_silu_ptpc
+            and up.ndim == 2
+            and up.shape[1] == 6144
+            and up.dtype == torch.bfloat16
+            and up.is_contiguous()
+        ):
+            from rtp_llm.models_py.kernels.rocm.fused_ptpc import silu_and_mul_ptpc
+
+            x_fp8, x_scale = silu_and_mul_ptpc(up)
+            output = self.down_proj.forward_ptpc(x_fp8, x_scale)
+        elif self.is_gated and getattr(
             self.down_proj, "supports_fused_silu_quant", False
         ):
             output = self.down_proj.forward_silu_and_mul_quantized(up)

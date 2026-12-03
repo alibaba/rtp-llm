@@ -303,6 +303,73 @@ class RocmFp8PTPCLinearWithSwizzleTest(unittest.TestCase):
         self.assertEqual(linear.weight.stride(), (1, self.hidden_size))
         self.assertEqual(linear.weight.shape, (self.hidden_size, self.output_size))
 
+    def test_mi308_rms_norm_ptpc_preserves_residual_and_scales(self):
+        from rtp_llm.models_py.kernels.rocm.fp8_kernel import rocm_per_token_quant_fp8
+        from rtp_llm.models_py.kernels.rocm.fused_ptpc import rms_norm_ptpc
+        from rtp_llm.models_py.modules.factory.linear.impl.rocm.fp8_ptpc_linear import (
+            _mi308_ptpc_fusion_supported,
+        )
+
+        if not _mi308_ptpc_fusion_supported(torch.device(self.device)):
+            self.skipTest("requires the validated MI308X AITER build")
+        # All BF16 encodings include denormals, infinities, signed zeros and NaNs.
+        x = (
+            torch.arange(65536, device=self.device, dtype=torch.int32)
+            .short()
+            .view(torch.bfloat16)
+            .reshape(-1, 1024)
+        )
+        weight = torch.ones_like(x[0])
+        for skip in (None, -x, torch.randn_like(x)):
+            with self.subTest(add_residual=skip is not None):
+                residual = x if skip is None else x + skip
+                expected, expected_scales = rocm_per_token_quant_fp8(
+                    aiter.rms_norm(residual, weight, 1e-6)
+                )
+                actual, scales, saved = rms_norm_ptpc(x, weight, 1e-6, skip)
+                self.assertTrue(
+                    torch.equal(expected.view(torch.uint8), actual.view(torch.uint8))
+                )
+                self.assertTrue(
+                    torch.equal(
+                        expected_scales.view(torch.int32), scales.view(torch.int32)
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(residual.view(torch.int16), saved.view(torch.int16))
+                )
+
+    def test_mi308_swiglu_ptpc_preserves_aiter_rounding(self):
+        from rtp_llm.models_py.kernels.rocm.fp8_kernel import rocm_per_token_quant_fp8
+        from rtp_llm.models_py.kernels.rocm.fused_ptpc import silu_and_mul_ptpc
+        from rtp_llm.models_py.modules.factory.linear.impl.rocm.fp8_ptpc_linear import (
+            _mi308_ptpc_fusion_supported,
+        )
+
+        if not _mi308_ptpc_fusion_supported(torch.device(self.device)):
+            self.skipTest("requires the validated MI308X AITER build")
+        gates = (
+            torch.arange(65536, device=self.device, dtype=torch.int32)
+            .short()
+            .view(torch.bfloat16)
+        )
+        gates = F.pad(gates, (0, -gates.numel() % 3072)).reshape(-1, 3072)
+        for up in (0.0, 1.0, -0.5, 3.25, 1e-33, float("inf"), float("nan")):
+            with self.subTest(up=up):
+                x = torch.cat((gates, torch.full_like(gates, up)), dim=1)
+                activated = torch.empty_like(gates)
+                aiter.silu_and_mul(activated, x)
+                expected, expected_scales = rocm_per_token_quant_fp8(activated)
+                actual, scales = silu_and_mul_ptpc(x)
+                self.assertTrue(
+                    torch.equal(expected.view(torch.uint8), actual.view(torch.uint8))
+                )
+                self.assertTrue(
+                    torch.equal(
+                        expected_scales.view(torch.int32), scales.view(torch.int32)
+                    )
+                )
+
     def test_factory_selects_fp8_ptpc_strategy_by_swizzle_config(self):
         from rtp_llm.models_py.kernels.rocm.fp8_kernel import rocm_per_token_quant_fp8
         from rtp_llm.models_py.modules.factory import LinearFactory

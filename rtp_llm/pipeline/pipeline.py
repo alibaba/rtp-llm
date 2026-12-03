@@ -562,7 +562,7 @@ class Pipeline(object):
         backend_generate_config = generate_config
         if frontend_metric_side_channel:
             backend_generate_config = generate_config.model_copy(
-                update={"frontend_metric_streaming": True, "aux_info": True},
+                update={"frontend_metric_streaming": True},
                 deep=True,
             )
         context_batch_size = (

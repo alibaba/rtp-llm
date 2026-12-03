@@ -35,6 +35,18 @@ class _TargetMismatch(Enum):
     STALE_AITER_VERSION = "stale_aiter_version"
 
 
+@lru_cache(maxsize=None)
+def _mi308_ptpc_fusion_supported(device: torch.device) -> bool:
+    gpu = torch.cuda.get_device_properties(device)
+    if gpu.gcnArchName.split(":")[0] != "gfx942" or gpu.multi_processor_count != 80:
+        return False
+    # SiLU and norm reproduce the pinned AITER operators' BF16 rounding.
+    try:
+        return importlib_metadata.version("amd-aiter") == "0.1.23.dev134+g8449f416b"
+    except importlib_metadata.PackageNotFoundError:
+        return False
+
+
 class RocmFp8PTPCLinearBase(LinearBase):
     """Common ROCm FP8 PTPC helpers shared by concrete layout strategies."""
 
@@ -225,6 +237,11 @@ class RocmFp8PTPCLinearWithSwizzle(RocmFp8PTPCLinearBase):
         )
         self.weight = self._as_hipb_weight_view(weight)
         self.weight_scales = self._as_hipb_scale_b(weight_scales, self.output_size)
+        self.supports_mi308_ptpc_fusion = (
+            weight.is_cuda
+            and weight.dtype == torch.float8_e4m3fnuz
+            and _mi308_ptpc_fusion_supported(weight.device)
+        )
 
     @staticmethod
     def _solution_cache_path() -> Path:
@@ -373,10 +390,19 @@ class RocmFp8PTPCLinearWithSwizzle(RocmFp8PTPCLinearBase):
     def _forward_hipb(
         self, input: torch.Tensor, add_bias: bool, use_gelu: bool = False
     ) -> torch.Tensor:
+        input_fp8, input_scales, _, original_dtype = self._quantize_input(input)
+        output = self.forward_ptpc(input_fp8, input_scales, add_bias, use_gelu)
+        return self._restore_dtype(output, original_dtype)
+
+    def forward_ptpc(
+        self,
+        input_fp8: torch.Tensor,
+        input_scales: torch.Tensor,
+        add_bias: bool = True,
+        use_gelu: bool = False,
+    ) -> torch.Tensor:
+        """Consume per-token FNUZ input and FP32 [M, 1] scales."""
         self.init_hipblas()
-        input_fp8, input_scales, input_bf16, original_dtype = self._quantize_input(
-            input
-        )
         bias = self.bias if add_bias else None
         epilogue = self._epilogue_name(add_bias, self.bias is not None, use_gelu)
         solution_index = self._get_solution_index(
@@ -384,15 +410,14 @@ class RocmFp8PTPCLinearWithSwizzle(RocmFp8PTPCLinearBase):
         )
         kwargs = dict(
             bias=bias,
-            out_dtype=input_bf16.dtype,
+            out_dtype=torch.bfloat16,
             scaleA=input_scales,
             scaleB=self.weight_scales,
             bpreshuffle=True,
         )
         if use_gelu:
             kwargs["use_gelu"] = True
-        output = aiter.hipb_mm(input_fp8, self.weight, solution_index, **kwargs)
-        return self._restore_dtype(output, original_dtype)
+        return aiter.hipb_mm(input_fp8, self.weight, solution_index, **kwargs)
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         return self._forward_hipb(input, add_bias=True)

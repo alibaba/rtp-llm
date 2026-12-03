@@ -148,6 +148,16 @@ def pip_deps():
 
     pip_parse(
         name = "pip_gpu_rocm_torch",
+        annotations = {
+            "amd-aiter": package_annotation(
+                whl_patches = {
+                    "@rtp_llm//patches/aiter:0001-mi308-unified-attention-profile.patch": json.encode({
+                        "whls": ["amd_aiter-0.1.23.dev134+g8449f416b-cp310-cp310-linux_x86_64.whl"],
+                        "patch_strip": 1,
+                    }),
+                },
+            ),
+        },
         requirements_lock = "@rtp_pip_deps//:requirements_lock_rocm.txt",
         python_interpreter = "/opt/conda310/bin/python3",
         extra_pip_args = PIP_EXTRA_ARGS + PIP_INDEX_ARGS,

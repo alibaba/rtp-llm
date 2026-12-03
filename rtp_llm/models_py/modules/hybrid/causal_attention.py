@@ -80,12 +80,22 @@ class CausalAttention(nn.Module):
         fmha_impl: FMHAImplBase,
         kv_cache: Optional[LayerKVCache],
         gate: Optional[torch.Tensor] = None,
+        *,
+        ptpc_scales: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         input_shape = hidden_states.shape[:-1]
-        qkv = self.qkv_proj(hidden_states)
-        if self.qk_fuse_norm is not None:
-            qkv = self.qk_fuse_norm(qkv)
-        attn_output = fmha_impl.forward(qkv, kv_cache, self.layer_idx)
+        qkv = (
+            self.qkv_proj(hidden_states)
+            if ptpc_scales is None
+            else self.qkv_proj.forward_ptpc(hidden_states, ptpc_scales)
+        )
+        fused = getattr(fmha_impl, "forward_with_qk_norm", None)
+        if self.qk_fuse_norm is not None and fused is not None:
+            attn_output = fused(qkv, kv_cache, self.layer_idx, self.qk_fuse_norm)
+        else:
+            if self.qk_fuse_norm is not None:
+                qkv = self.qk_fuse_norm(qkv)
+            attn_output = fmha_impl.forward(qkv, kv_cache, self.layer_idx)
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         if gate is not None:
             attn_output = attn_output * torch.sigmoid(gate)

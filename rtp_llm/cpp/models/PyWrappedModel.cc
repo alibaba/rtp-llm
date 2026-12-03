@@ -32,6 +32,9 @@
 #include "rtp_llm/models_py/bindings/cuda/kernels/scaled_fp8_quant.h"
 #include <ATen/ops/_scaled_mm.h>
 #endif
+#if USING_ROCM
+#include <ATen/ops/mm.h>
+#endif
 
 using namespace std;
 
@@ -1644,6 +1647,10 @@ torch::Tensor PyWrappedModel::computeLogits(const torch::Tensor& hidden) {
 #if USING_CUDA
             if (kernel.scalar_type() == torch::kBFloat16) {
                 logits = torch_ext::cublas_gemm_bf16_bf16_fp32(hidden.to(torch::kBFloat16), kernel);
+            } else
+#elif USING_ROCM
+            if (kernel.is_cuda() && kernel.scalar_type() == torch::kBFloat16) {
+                logits = at::mm(hidden.to(torch::kBFloat16), kernel.t(), at::kFloat);
             } else
 #endif
             {

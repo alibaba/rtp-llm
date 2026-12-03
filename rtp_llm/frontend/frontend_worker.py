@@ -556,7 +556,7 @@ class FrontendWorker:
             )
         complete_response = ""
         finished = False
-        aux_info = None
+        aux_info = {}
         output_ids = None
         input_ids = None
         logits = None

@@ -183,6 +183,45 @@ TEST(GpuBlockCopyTest, OpaquePagesBeyondFourGiB) {
     EXPECT_TRUE(torch::equal(device[high_page + 1].cpu(), source));
 }
 
+#if USING_ROCM
+TEST(GpuBlockCopyTest, AsmPackedBeamTailPreservesUnusedSlotsAtEveryLength) {
+    c10::InferenceMode inference;
+    constexpr int      heads = 8, dim = 128, page = 16, width = 8, plane_elements = heads * dim * page;
+    constexpr int      bytes = 2 * plane_elements * sizeof(uint16_t);
+    constexpr int      rows = 21;
+    auto               lengths = torch::arange(0, page + 1, torch::kInt32);
+    std::vector<int32_t> ids;
+    auto                 host = pattern(rows, bytes + 32);
+    host.slice(0, 3).fill_(0xcd);
+    auto                 reference = host.clone();
+    for (int live = 0; live <= page; ++live) {
+        const int src = live % 3;
+        const int dst = live + 3;
+        ids.insert(ids.end(), {0, src, dst});
+        const int valid = live == 0 ? page : live;
+        const auto* source = reinterpret_cast<const uint16_t*>(host[src].data_ptr<uint8_t>());
+        auto*       target = reinterpret_cast<uint16_t*>(reference[dst].data_ptr<uint8_t>());
+        for (int h = 0; h < heads; ++h) {
+            for (int token = 0; token < valid; ++token) {
+                for (int d = 0; d < dim; ++d) {
+                    const int k = ((h * (dim / width) + d / width) * page + token) * width + d % width;
+                    const int v = plane_elements + ((h * (page / width) + token / width) * dim + d) * width
+                                  + token % width;
+                    target[k] = source[k];
+                    target[v] = source[v];
+                }
+            }
+        }
+    }
+    ids.insert(ids.end(), {0, 2, 2});
+    lengths = torch::cat({lengths, torch::tensor({5}, torch::kInt32)});
+    auto device = host.cuda();
+    auto copy = GpuBlockCopy::create({{device, bytes, page, dim * sizeof(uint16_t), true}});
+    copy->copy(mapping(ids), lengths);
+    EXPECT_TRUE(torch::equal(device.cpu(), reference));
+}
+#endif
+
 TEST(GpuBlockCopyTest, HndLivePrefixesAcrossLayersAndMixedParents) {
     c10::InferenceMode inference;
     constexpr int      tokens = 16, token_bytes = 256, kv_heads = 16;
