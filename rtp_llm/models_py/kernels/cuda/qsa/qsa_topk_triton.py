@@ -49,9 +49,11 @@ def _expand_tokens(
         finite = (value == value) & (tl.abs(value) != float("inf"))
     else:
         finite = value > float("-inf")
-    token = tl.where((index < K) & finite, block * 4 + slot % 4, -1)
     length = tl.load(lengths + row * LENGTH_STRIDE).to(tl.int64)
     complete = (length - tl.where(length < 0, 3, 0)) // 4
+    token = tl.where(
+        (index < K) & finite & (block < complete), block * 4 + slot % 4, -1
+    )
     tail_offset = slot - 2048
     tail = tl.where(tail_offset < length - complete * 4, complete * 4 + tail_offset, -1)
     token = tl.where(slot >= 2048, tail, token)

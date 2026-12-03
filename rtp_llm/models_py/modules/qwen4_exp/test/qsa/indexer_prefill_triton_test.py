@@ -327,6 +327,9 @@ class IndexerPrefillTritonTest(unittest.TestCase):
         joint_qk[:, -128:].copy_(raw)
         raw = joint_qk[:, -128:]
         raw[:4, 0] = raw.new_tensor([2**25, 1, -(2**25), 1])
+        # A parallel sum loses a different small term than the eager four-key mean.
+        small = 2.0**-26
+        raw[:4, 2::2] = raw.new_tensor([1.0, small, -1.0, 3 * small])[:, None]
         device = raw.device
         cu_storage = torch.empty((cu.numel(), 2), device=device, dtype=cu.dtype)
         cu_storage[:, 0].copy_(cu)

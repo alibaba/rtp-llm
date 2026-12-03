@@ -13,6 +13,47 @@ from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer import build_qsa_rope
 
 
 class Qwen4ExpQSAMtpTest(QSARuntimeFixture, TestCase):
+    @skipUnless(torch.cuda.is_available(), "CUDA is required for QSA page checks")
+    def test_prefill_alias_verdict_is_scoped_to_live_tables_and_layout(self):
+        from types import SimpleNamespace
+
+        from rtp_llm.models_py.model_desc.qwen4_exp_runtime import qsa_geometry
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_compressor import (
+            AlignedPrefillWritePlan,
+        )
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.validation import DeviceChecks
+
+        state = torch.tensor([3, 4], device="cuda", dtype=torch.int32)
+        kv = torch.tensor([5, 6], device="cuda", dtype=torch.int32)
+        context = SimpleNamespace(metadata_cache={})
+        layout = object()
+
+        def check(layout, *, readonly=True, invalid=False):
+            checks = DeviceChecks()
+            checks.prefill_metadata_readonly = readonly
+            if invalid:
+                checks.add(kv.new_tensor(True), "invalid layer position")
+            plan = AlignedPrefillWritePlan(layout, state.clone(), kv.clone())
+            return qsa_geometry._check_aligned_prefill_pages(
+                context, checks, plan, (state, kv), None
+            )
+
+        with patch.object(
+            qsa_geometry, "_has_aliased_pages", wraps=qsa_geometry._has_aliased_pages
+        ) as sort_pages:
+            self.assertFalse(check(layout))
+            self.assertFalse(check(layout))
+            with self.assertRaisesRegex(RuntimeError, "invalid layer position"):
+                check(layout, invalid=True)
+            self.assertEqual(sort_pages.call_count, 2)
+            kv[1] = kv[0]
+            self.assertTrue(check(layout))
+            self.assertTrue(check(layout))
+            self.assertEqual(sort_pages.call_count, 4)
+            self.assertTrue(check(object()))
+            self.assertTrue(check(layout, readonly=False))
+            self.assertEqual(sort_pages.call_count, 8)
+
     @skipUnless(torch.cuda.is_available(), "CUDA is required for QSA MRoPE")
     def test_eager_prefill_mrope_shares_queries_but_reads_layer_history(self):
         from types import SimpleNamespace

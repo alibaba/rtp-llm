@@ -4,6 +4,11 @@ import torch
 from flashinfer import ActivationType
 from flashinfer.fused_moe import cutlass_fused_moe
 
+try:
+    from flashinfer.fused_moe import cutlass_fused_moe_workspace_size
+except ImportError:
+    cutlass_fused_moe_workspace_size = None
+
 from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import (
     CombineForwardPayload,
     FusedMoeExpertExecutor,
@@ -88,22 +93,100 @@ class CutlassNvfp4Executor(FusedMoeExpertExecutor):
                 "CUTLASS NVFP4 requires global expert IDs and output router weighting"
             )
         expert_x = payload.expert_x
-        output = cutlass_fused_moe(
-            input=expert_x,
-            input_sf=None,
-            token_selected_experts=payload.expert_topk_ids.to(torch.int32),
-            token_final_scales=payload.expert_topk_weights.to(torch.float32),
-            fc1_expert_weights=self.w1,
-            fc2_expert_weights=self.w2,
-            output_dtype=payload.expert_x_origin_dtype or torch.bfloat16,
-            quant_scales=self.quant_scales,
-            tp_size=self.tp_size,
-            tp_rank=self.tp_rank,
+        ids = payload.expert_topk_ids.to(torch.int32)
+        scales = payload.expert_topk_weights.to(torch.float32)
+        dtype = payload.expert_x_origin_dtype or torch.bfloat16
+        rows = expert_x.size(0)
+        if (
+            rows > 32768
+            and expert_x.shape == (rows, 2560)
+            and expert_x.is_cuda
+            and torch.version.hip is None
+            and expert_x.dtype == dtype == torch.bfloat16
+            and ids.shape == scales.shape == (rows, 10)
+            and self.ep_size == 2
+            and self.tp_size == 1
+            and self.w1.shape == (256, 1280, 160)
+            and self.w2.shape == (256, 2560, 40)
+            and expert_x.is_contiguous()
+            and ids.is_contiguous()
+            and scales.is_contiguous()
+            and not (expert_x.requires_grad or scales.requires_grad)
+            and cutlass_fused_moe_workspace_size is not None
+            and torch.cuda.get_device_capability(expert_x.device) == (12, 0)
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            output = self._tiled_prefill(expert_x, ids, scales, dtype)
+        else:
+            output = cutlass_fused_moe(
+                input=expert_x,
+                token_selected_experts=ids,
+                token_final_scales=scales,
+                input_sf=None,
+                fc1_expert_weights=self.w1,
+                fc2_expert_weights=self.w2,
+                output_dtype=dtype,
+                quant_scales=self.quant_scales,
+                tp_size=self.tp_size,
+                tp_rank=self.tp_rank,
+                ep_size=self.ep_size,
+                ep_rank=self.ep_rank,
+                activation_type=ActivationType.Swiglu,
+                enable_pdl=False,
+            )
+            if isinstance(output, list):
+                output = output[0]
+        return CombineForwardPayload(fused_expert_output=output)
+
+    def _tiled_prefill(self, expert_x, ids, scales, dtype):
+        rows = expert_x.size(0)
+        # Routing and the EP combine are outside this local expert operation.
+        # Every tile retains all ten routes for its tokens. Its exclusive
+        # scratch is reused in stream order.
+        from rtp_llm.models_py.utils.memory import current_prefill_workspace
+
+        shared = current_prefill_workspace(expert_x.device, rows)
+        # Four 12K tiles keep the shared buffer close to the adjacent
+        # GDN FP32 chunk state. Each token retains all expert routes.
+        tile_rows = 12288 if shared is not None else 24576
+        size = cutlass_fused_moe_workspace_size(
+            tile_rows,
+            expert_x.shape[1],
+            self.w1.shape[1] // 2,
+            self.w2.shape[0] * self.ep_size,
+            ids.shape[1],
+            x_dtype=expert_x.dtype,
+            weight_dtype=self.w1.dtype,
+            output_dtype=dtype,
             ep_size=self.ep_size,
             ep_rank=self.ep_rank,
             activation_type=ActivationType.Swiglu,
-            enable_pdl=False,
+            device=expert_x.device,
         )
-        if isinstance(output, list):
-            output = output[0]
-        return CombineForwardPayload(fused_expert_output=output)
+        workspace = (
+            shared.bytes(size)
+            if shared is not None
+            else torch.empty(size, dtype=torch.uint8, device=expert_x.device)
+        )
+        output = torch.empty_like(expert_x)
+        for start in range(0, rows, tile_rows):
+            tile = slice(start, start + tile_rows)
+            cutlass_fused_moe(
+                input=expert_x[tile],
+                token_selected_experts=ids[tile],
+                token_final_scales=scales[tile],
+                output=output[tile],
+                workspace_buffer=workspace,
+                input_sf=None,
+                fc1_expert_weights=self.w1,
+                fc2_expert_weights=self.w2,
+                output_dtype=dtype,
+                quant_scales=self.quant_scales,
+                tp_size=self.tp_size,
+                tp_rank=self.tp_rank,
+                ep_size=self.ep_size,
+                ep_rank=self.ep_rank,
+                activation_type=ActivationType.Swiglu,
+                enable_pdl=False,
+            )
+        return output

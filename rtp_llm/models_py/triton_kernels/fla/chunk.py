@@ -174,6 +174,9 @@ def chunk_gated_delta_rule_fwd(
     initial_state: Optional[torch.Tensor],
     output_final_state: bool,
     cu_seqlens: Optional[torch.LongTensor] = None,
+    *,
+    return_intermediates: bool = True,
+    state_workspace=None,
 ):
     # AMD: scale g to log2 domain (multiply cumsum by 1/ln2) so AMD-side
     # downstream kernels can use the single-instruction exp2.
@@ -217,6 +220,9 @@ def chunk_gated_delta_rule_fwd(
             cu_seqlens=cu_seqlens,
         )
 
+    if not return_intermediates:
+        # The solve matrix is no longer needed once w and u have been enqueued.
+        A = None
     h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
         k=k,
         w=w,
@@ -225,7 +231,11 @@ def chunk_gated_delta_rule_fwd(
         initial_state=initial_state,
         output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
+        reuse_u=state_workspace is not None and not is_amd,
+        state_workspace=state_workspace,
     )
+    if not return_intermediates:
+        w = None
     o = chunk_fwd_o(
         q=q,
         k=k,
@@ -404,6 +414,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         output_final_state: bool,
         cu_seqlens: Optional[torch.LongTensor] = None,
         use_qk_l2norm_in_kernel: bool = False,
+        state_workspace=None,
     ):
         q_orig = q
         k_orig = k
@@ -427,6 +438,8 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             initial_state=initial_state,
             output_final_state=output_final_state,
             cu_seqlens=cu_seqlens,
+            return_intermediates=state_workspace is None,
+            state_workspace=state_workspace,
         )
         return o.to(q.dtype), h, final_state
 
@@ -444,6 +457,7 @@ def chunk_gated_delta_rule(
     cu_seqlens: Optional[torch.LongTensor] = None,
     head_first: bool = False,
     use_qk_l2norm_in_kernel: bool = False,
+    state_workspace=None,
 ):
     r"""
     Args:
@@ -579,6 +593,7 @@ def chunk_gated_delta_rule(
         output_final_state,
         cu_seqlens,
         use_qk_l2norm_in_kernel,
+        state_workspace,
     )
     if head_first:
         o = rearrange(o, "b t h ... -> b h t ...")

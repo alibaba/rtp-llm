@@ -274,9 +274,6 @@ class PLEExecution:
             cache = self.kv_cache.get_layer_cache(layer_idx, PLE_NGRAM_CTX_TAG)
             page_size = int(cache.seq_size_per_block)
             if ctx_inputs.is_prefill:
-                contexts = ids.new_full(
-                    (len(lengths), embedding.context_len), embedding.eos_token_id
-                )
                 if any(prefixes):
                     pool = self._fixed_state_pool(
                         cache, torch.int64, embedding.context_len, 1
@@ -295,9 +292,21 @@ class PLEExecution:
                         int(pool.shape[0]),
                         pool.device,
                     )
-                    cached = pool.index_select(0, blocks)
-                    mask = torch.tensor(prefixes, device=ids.device).gt(0).unsqueeze(1)
-                    contexts = torch.where(mask, cached, contexts)
+                    contexts = pool.index_select(0, blocks)
+                    if not all(prefixes):
+                        mask = torch.tensor(
+                            [prefix > 0 for prefix in prefixes],
+                            dtype=torch.bool,
+                            device="cpu",
+                            pin_memory=ids.is_cuda,
+                        ).to(device=ids.device, non_blocking=True)
+                        contexts = torch.where(
+                            mask.unsqueeze(1), contexts, embedding.eos_token_id
+                        )
+                else:
+                    contexts = ids.new_full(
+                        (len(lengths), embedding.context_len), embedding.eos_token_id
+                    )
                 if ctx_inputs.is_target_verify:
                     width = lengths[0]
                     history = torch.cat(
@@ -434,7 +443,9 @@ class PLEExecution:
             )
         )
         # Eager fallback must never reuse rows prepared for a captured graph.
-        with ple.ple_embedding.lookup_context(graph_capture):
+        with ple.ple_embedding.lookup_context(
+            graph_capture, target_verify=is_target_verify
+        ):
             local_rows = (
                 [
                     (
