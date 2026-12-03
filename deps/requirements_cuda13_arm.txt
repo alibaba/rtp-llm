@@ -30,6 +30,7 @@ apache-tvm-ffi==0.1.12
 
 # MiniMax M3 Pro sparse main attention on Blackwell.
 fmha_sm100[main-prefill,main-decode,main-scores] @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/fmha_sm100/fmha_sm100-0.1.1+a3e585f.cu132-py3-none-any.whl
+gc-moe @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/gc_moe/gc_moe-0.8.0+b68a8a6.cu132-py3-none-any.whl
 z3-solver==4.13.0.0
 tile-kernels==0.1.dev0+ali.git36d9e45
 

@@ -23,6 +23,8 @@ MOE_STRATEGY_CHOICES = (
     "fp4_no_dp",
     "mega_moe",
     "mega_moe_se",
+    "gc_moe",
+    "gc_moe_se",
     "grouped_fp4",
     "local_loop",
     "rocm_ep_normal",
@@ -198,7 +200,8 @@ def init_moe_group_args(parser, moe_config, eplb_config, deep_ep_config):
         default="auto",
         help=(
             "指定 MoE strategy，默认为 auto。具体策略的适用性由当前模型配置、"
-            "并行拓扑和运行时后端共同校验。"
+            "并行拓扑和运行时后端共同校验。MiniMax M3 Pro 的 gc_moe 和 gc_moe_se "
+            "仅用于独立 decode 进程，分别独立计算和融合计算共享专家。M3 Pro 默认使用 mega_moe_se。"
         ),
     )
     moe_group.add_argument(

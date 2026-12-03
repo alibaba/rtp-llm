@@ -10,11 +10,13 @@ def setup_cutlass_import_path() -> None:
         return
 
     for package_root in nvidia_cutlass_dsl.__path__:
-        python_packages = Path(package_root) / "python_packages"
-        if not python_packages.is_dir():
-            continue
-
-        python_packages_path = str(python_packages)
-        if python_packages_path not in sys.path:
-            sys.path.insert(0, python_packages_path)
-        return
+        # Bazel skips .pth files. Ignore individual fragments of split wheels.
+        for name in ("python_packages", "dsl_packages"):
+            path = Path(package_root) / name
+            package = path / "cutlass"
+            if (name == "python_packages" and path.is_dir()) or (
+                (package / "cute").is_dir() and (package / "_mlir").is_dir()
+            ):
+                if str(path) not in sys.path:
+                    sys.path.insert(0, str(path))
+                return

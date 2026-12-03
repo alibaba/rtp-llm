@@ -98,9 +98,9 @@ public:
                                       || role_ == CudaGraphRole::GENERATION_PREFILL;
         is_target_verify_ = role_ == CudaGraphRole::TARGET_VERIFY;
 #if USING_CUDA
-        skip_host_attention_mirrors_ =
-            is_target_verify_ && py::hasattr(py_instance_, "skip_cuda_graph_host_attention_mirrors")
-            && py_instance_.attr("skip_cuda_graph_host_attention_mirrors").cast<bool>();
+        skip_host_attention_mirrors_ = is_target_verify_
+                                       && py::hasattr(py_instance_, "skip_cuda_graph_host_attention_mirrors")
+                                       && py_instance_.attr("skip_cuda_graph_host_attention_mirrors").cast<bool>();
 #endif
         if (role_ == CudaGraphRole::GENERATION_PREFILL) {
             RTP_LLM_CHECK_WITH_INFO(generation_prefill_cuda_graph_max_requests_ > 0
@@ -156,7 +156,13 @@ public:
             }
         }
         py::gil_scoped_acquire gil;
-        py_instance_.release();
+        // Model-owned kernel bindings can be released by the last Python
+        // reference. Retire the graphs before dropping that reference.
+        graph_instances_.clear();
+        capture_mem_hold_.attn_pyobj_ = py::object();
+        py_forward_method_            = py::object();
+        py_attn_pyobj_method_         = py::object();
+        py_instance_                  = py::object();
         RTP_LLM_LOG_INFO("Release CudaGraphRunner Successfully");
     }
     void           captureDecode();

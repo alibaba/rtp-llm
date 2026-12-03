@@ -47,32 +47,32 @@ public:
     void startTimelineProfiling(const std::string& trace_name, int start_step, int num_steps) override;
 
 private:
-    void                            initScheduler();
-    std::shared_ptr<GenerateStream> createStream(const std::shared_ptr<GenerateInput>& input);
-    bool                            validateStreamForScheduling(const GenerateStreamPtr& stream) const;
-    std::shared_ptr<GenerateStream> createMinFakeStream(int32_t max_new_tokens);
-    WarmUpResult                    warmUp(const EngineInitParams& params);
-    WarmUpResult                    prefillWarmUp(const EngineInitParams& params);
-    WarmUpResult                    decodeWarmUp(const EngineInitParams& params);
+    void                              initScheduler();
+    std::shared_ptr<GenerateStream>   createStream(const std::shared_ptr<GenerateInput>& input);
+    bool                              validateStreamForScheduling(const GenerateStreamPtr& stream) const;
+    std::shared_ptr<GenerateStream>   createMinFakeStream(int32_t max_new_tokens);
+    WarmUpResult                      warmUp(const EngineInitParams& params);
+    WarmUpResult                      prefillWarmUp(const EngineInitParams& params);
+    WarmUpResult                      decodeWarmUp(const EngineInitParams& params);
     absl::StatusOr<GenerateStreamPtr> runPrefillWarmupShape(const std::shared_ptr<GenerateInput>& generate_input,
-                                                            const ResourceContext& resource_context,
-                                                            int                    reuse_length,
-                                                            int64_t                token_budget);
-    std::shared_ptr<KVCacheManager> createWarmupCacheManager();
-    void                            initLoadBalance();
-    absl::Status                    trySaveStepError() const;
-    void                            loop();
-    void                            normalizeSystemPromptCacheConfig();
-    void                            initCacheManager(std::optional<WarmUpResult> warm_up_result);
-    static void                     initializeAndPublishCacheManager(ResourceContext&                            resource_context,
-                                                                     int&                                        kv_cache_group_num,
-                                                                     RoleType                                    role_type,
-                                                                     std::shared_ptr<KVCacheManager>             cache_manager,
-                                                                     const std::function<bool(KVCacheManager&)>& initializer);
-    absl::Status                    initSystemPrompt();
-    std::shared_ptr<GenerateInput>  makeFakeInput(size_t seq_len);
-    size_t                          getWarmUpInputLength() const;
-    static size_t                   reserveStepForStream(size_t configured_reserve_step, bool is_prefill_only);
+                                                            const ResourceContext&                resource_context,
+                                                            int                                   reuse_length,
+                                                            int64_t                               token_budget);
+    std::shared_ptr<KVCacheManager>   createWarmupCacheManager();
+    void                              initLoadBalance();
+    absl::Status                      trySaveStepError() const;
+    void                              loop();
+    void                              normalizeSystemPromptCacheConfig();
+    void                              initCacheManager(std::optional<WarmUpResult> warm_up_result);
+    static void                       initializeAndPublishCacheManager(ResourceContext&                            resource_context,
+                                                                       int&                                        kv_cache_group_num,
+                                                                       RoleType                                    role_type,
+                                                                       std::shared_ptr<KVCacheManager>             cache_manager,
+                                                                       const std::function<bool(KVCacheManager&)>& initializer);
+    absl::Status                      initSystemPrompt();
+    std::shared_ptr<GenerateInput>    makeFakeInput(size_t seq_len);
+    size_t                            getWarmUpInputLength() const;
+    static size_t                     reserveStepForStream(size_t configured_reserve_step, bool is_prefill_only);
     static size_t warmUpReservedBlockCount(size_t seq_len, size_t reserve_tokens, size_t tokens_per_block);
     static bool   shouldEarlyReturnEmptyBatch(bool streams_empty, int64_t tp_size, bool enable_ffn_disaggregate);
     static bool   shouldAddMtpFakePrefill(bool has_prefill, bool use_batch_decode_scheduler, int64_t dp_size);
@@ -86,6 +86,7 @@ private:
 
 private:
     autil::ThreadPtr                              loop_thread_;
+    const bool                                    keep_gc_python_thread_state_;
     std::atomic<bool>                             running_{false};
     std::unique_ptr<Executor>                     executor_;
     ModelConfig                                   model_config_;
@@ -104,7 +105,7 @@ private:
     std::unique_ptr<ProposeModelEngineInitParams> propose_params_;
     StepWindowProfiler                            step_profiler_;
     uint64_t                                      decode_window_step_sequence_ = 0;
-    int                                           reserve_step_ = 0;
+    int                                           reserve_step_                = 0;
 };
 
 }  // namespace rtp_llm

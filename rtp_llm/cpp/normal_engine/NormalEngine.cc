@@ -1,3 +1,4 @@
+#include <optional>
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "rtp_llm/cpp/engine_base/EngineBase.h"
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
@@ -96,7 +97,7 @@ public:
         resource_context_.cache_manager = std::move(previous_cache_manager_);
     }
 
-    ScopedWarmUpCacheManagerBinding(const ScopedWarmUpCacheManagerBinding&) = delete;
+    ScopedWarmUpCacheManagerBinding(const ScopedWarmUpCacheManagerBinding&)            = delete;
     ScopedWarmUpCacheManagerBinding& operator=(const ScopedWarmUpCacheManagerBinding&) = delete;
 
 private:
@@ -160,6 +161,10 @@ private:
 NormalEngine::NormalEngine(const EngineInitParams&                       params,
                            std::unique_ptr<ProposeModelEngineInitParams> propose_params):
     EngineBase(params),
+    keep_gc_python_thread_state_(
+        params.parallelism_config.role_type == RoleType::DECODE
+        && (params.moe_config.moe_strategy == "gc_moe" || params.moe_config.moe_strategy == "gc_moe_se")
+        && params.py_model && !params.py_model.is_none()),
     model_config_(params.model_config_),
     parallelism_config(params.parallelism_config),
     runtime_config(params.runtime_config),
@@ -377,7 +382,7 @@ absl::StatusOr<GenerateStreamPtr> NormalEngine::preRun(const std::shared_ptr<Gen
     RuntimeConfig stream_runtime_config                            = runtime_config;
     stream_runtime_config.fifo_scheduler_config.prefill_chunk_size = 0;
 
-    auto stream = std::make_shared<NormalGenerateStream>(generate_input,
+    auto       stream       = std::make_shared<NormalGenerateStream>(generate_input,
                                                          model_config_,
                                                          stream_runtime_config,
                                                          resource_context_,
@@ -548,14 +553,14 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
     RTP_LLM_FAIL("prefillWarmUp is not supported on non-CUDA platforms");
     return {};
 #else
-    const int64_t token_budget = runtime_config.fifo_scheduler_config.prefill_chunk_size;
-    const bool use_global_budget_warmup = token_budget > 0 && !runtime_config.warm_up_with_loss;
-    const int64_t token_heavy_seq_len = std::max<int64_t>(1, static_cast<int64_t>(getWarmUpInputLength()));
+    const int64_t token_budget             = runtime_config.fifo_scheduler_config.prefill_chunk_size;
+    const bool    use_global_budget_warmup = token_budget > 0 && !runtime_config.warm_up_with_loss;
+    const int64_t token_heavy_seq_len      = std::max<int64_t>(1, static_cast<int64_t>(getWarmUpInputLength()));
 
     auto fake_input = makeFakeInput(static_cast<size_t>(token_heavy_seq_len));
     fake_input->generate_config->num_return_sequences =
         use_global_budget_warmup ? 1 : runtime_config.fifo_scheduler_config.max_context_batch_size;
-    fake_input->generate_config->calculate_loss       = int(runtime_config.warm_up_with_loss);
+    fake_input->generate_config->calculate_loss = int(runtime_config.warm_up_with_loss);
     if (!use_global_budget_warmup) {
         const bool generation_prefill_cuda_graph_requested =
             shouldCreateGenerationPrefillCudaGraph(params.hw_kernel_config,
@@ -643,9 +648,8 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
         max_consumed = memory_tracker->maxConsumedBytes();
         token_heavy_result.value().reset();
 
-        const int64_t block_size       = model_config_.attn_config.tokens_per_block;
-        const int64_t row_count =
-            std::min(token_budget, runtime_config.fifo_scheduler_config.max_context_batch_size);
+        const int64_t block_size = model_config_.attn_config.tokens_per_block;
+        const int64_t row_count  = std::min(token_budget, runtime_config.fifo_scheduler_config.max_context_batch_size);
         const int64_t row_heavy_tokens = std::min(token_budget, token_heavy_seq_len);
         const int64_t row_heavy_reuse  = (token_heavy_seq_len - row_heavy_tokens) / block_size * block_size;
         auto          row_heavy_input  = makeFakeInput(static_cast<size_t>(row_heavy_reuse + row_heavy_tokens));
@@ -653,8 +657,8 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
 
         // Conservatively combine multiple rows with a full chunk per row and a long prefix.
         // Run once without splitting by the scheduler's global token budget.
-        auto row_heavy_result = runPrefillWarmupShape(
-            row_heavy_input, warmup_resource_context, static_cast<int>(row_heavy_reuse), 0);
+        auto row_heavy_result =
+            runPrefillWarmupShape(row_heavy_input, warmup_resource_context, static_cast<int>(row_heavy_reuse), 0);
         THROW_IF_STATUSOR_ERROR(row_heavy_result);
         max_consumed = std::max(max_consumed, memory_tracker->maxConsumedBytes());
         row_heavy_result.value().reset();
@@ -704,7 +708,7 @@ WarmUpResult NormalEngine::decodeWarmUp(const EngineInitParams& params) {
         ScopedWarmUpCacheManagerBinding cache_binding(resource_context_, cache_manager);
         THROW_IF_STATUSOR_ERROR(preRun(fake_input, preRunMode::decode_warm_up));
     }
-    const auto max_consumed         = getGpuExecStatus().device_memory_status.max_consumed_bytes;
+    const auto max_consumed = getGpuExecStatus().device_memory_status.max_consumed_bytes;
     rtp_llm::setTraceMemory(false);
     (void)executor_.reset(nullptr);
     cudaDeviceSynchronize();
@@ -785,8 +789,8 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
     normalizeSystemPromptCacheConfig();
 #if USING_CUDA
     const char* release_unused = std::getenv("RTP_LLM_M3PRO_DSPARK_TRIM_BEFORE_KV");
-    if (pd_sep_config.role_type == RoleType::DECODE && sp_config.type == SP_TYPE_DSPARK
-        && !warm_up_result && release_unused != nullptr && std::strcmp(release_unused, "1") == 0) {
+    if (pd_sep_config.role_type == RoleType::DECODE && sp_config.type == SP_TYPE_DSPARK && !warm_up_result
+        && release_unused != nullptr && std::strcmp(release_unused, "1") == 0) {
         const auto before = getGpuExecStatus().device_memory_status.free_bytes;
         c10::cuda::CUDACachingAllocator::emptyCache();
         const auto after = getGpuExecStatus().device_memory_status.free_bytes;
@@ -864,6 +868,15 @@ absl::Status NormalEngine::stop() {
 void NormalEngine::loop() {
     RTP_LLM_PROFILE_FUNCTION();
     RTP_LLM_LOG_INFO("loop begin");
+    // The GC wheel caches its role graphs in Python thread-local storage. Keep
+    // this native worker's Python thread state until shutdown, without holding
+    // the GIL while scheduling or waiting for other ranks.
+    std::optional<py::gil_scoped_acquire> thread_state;
+    std::optional<py::gil_scoped_release> release_gil;
+    if (keep_gc_python_thread_state_) {
+        thread_state.emplace();
+        release_gil.emplace();
+    }
     c10::InferenceMode inference_guard(true);
     setCurrentThreadDevice(getDeviceId());
     while (running_) {
@@ -1006,8 +1019,8 @@ NormalEngine::enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>&
 
 absl::Status NormalEngine::step() try {
     RTP_LLM_PROFILE_SCOPE("engine.normal.step_work");
-    const bool trace_decode_window = pd_sep_config.role_type == RoleType::DECODE
-                                     && sp_config.type == SP_TYPE_DSPARK && parallelism_config.tp_rank == 0
+    const bool trace_decode_window = pd_sep_config.role_type == RoleType::DECODE && sp_config.type == SP_TYPE_DSPARK
+                                     && parallelism_config.tp_rank == 0
                                      && MtpBatchStreamProcessor::decodeWindowTraceEnabled();
     const auto window_sequence = trace_decode_window ? ++decode_window_step_sequence_ : 0;
     while (pause_) {
@@ -1050,8 +1063,8 @@ absl::Status NormalEngine::step() try {
         }
     }
 
-    const bool trace_this_step = trace_decode_window && !step_profiler_.enabled()
-                                 && (streams.size() == 16 || streams.size() == 24);
+    const bool trace_this_step =
+        trace_decode_window && !step_profiler_.enabled() && (streams.size() == 16 || streams.size() == 24);
 
     {
         // NormalExecutor drives startStep/finishStep via callbacks; MtpExecutor
@@ -1076,14 +1089,13 @@ absl::Status NormalEngine::step() try {
         const auto step_end_us = autil::TimeUtility::currentTimeInMicroSeconds();
         reportMetrics({step_end_us - step_begin_time_us});
         if (trace_this_step && status.ok()) {
-            RTP_LLM_LOG_INFO(
-                "M3PRO_DECODE_STEP rank=%ld seq=%llu schedule_us=%ld begin_us=%ld end_us=%ld batch=%zu",
-                parallelism_config.dp_rank,
-                static_cast<unsigned long long>(window_sequence),
-                tps_schedule_time_us,
-                step_begin_time_us,
-                step_end_us,
-                streams.size());
+            RTP_LLM_LOG_INFO("M3PRO_DECODE_STEP rank=%ld seq=%llu schedule_us=%ld begin_us=%ld end_us=%ld batch=%zu",
+                             parallelism_config.dp_rank,
+                             static_cast<unsigned long long>(window_sequence),
+                             tps_schedule_time_us,
+                             step_begin_time_us,
+                             step_end_us,
+                             streams.size());
         }
     }
 

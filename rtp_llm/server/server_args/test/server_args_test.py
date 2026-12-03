@@ -315,6 +315,16 @@ class ServerArgsPyEnvConfigsTest(TestCase):
         self.assertEqual(grouped.moe_config.moe_strategy, "grouped_fp4")
         self.assertEqual(local.moe_config.moe_strategy, "local_loop")
 
+    def test_m3pro_gc_moe_public_choices(self):
+        from rtp_llm.server.server_args import server_args
+
+        for strategy in ("gc_moe", "gc_moe_se"):
+            with self.subTest(strategy=strategy), patch.dict(
+                os.environ, {}, clear=True
+            ):
+                parsed = server_args.setup_args(["--moe_strategy", strategy])
+                self.assertEqual(parsed.moe_config.moe_strategy, strategy)
+
     def test_dsv4_single_card_strategy_from_environment(self):
         from rtp_llm.server.server_args import server_args
 
@@ -636,9 +646,7 @@ class ServerArgsSetTest(TestCase):
         self.assertEqual(legacy_fifo_config.max_inited_kv_cache_streams, 0)
         self.assertEqual(legacy_fifo_config.max_batch_tokens_without_cache, 0)
         seven_slot_fifo_config = fifo_config_type.__new__(fifo_config_type)
-        seven_slot_fifo_config.__setstate__(
-            (32, 8192, "ratio", "2", False, 16, 2048)
-        )
+        seven_slot_fifo_config.__setstate__((32, 8192, "ratio", "2", False, 16, 2048))
         self.assertEqual(seven_slot_fifo_config.max_batch_tokens_without_cache, 2048)
         self.assertEqual(seven_slot_fifo_config.prefill_chunk_size, 0)
 
@@ -1818,10 +1826,14 @@ class GenerateArgsFromEnvTest(TestCase):
         with patch.dict(os.environ, {"ENABLE_CRC": "0"}, clear=True):
             value = read_env_value("ENABLE_CRC", True, str2bool)
         self.assertIs(value, False)
-        self.assertEqual(format_argument_pair("--enable_crc", value), ["--enable_crc", "0"])
+        self.assertEqual(
+            format_argument_pair("--enable_crc", value), ["--enable_crc", "0"]
+        )
 
     def test_invalid_str2bool_environment_value_is_rejected(self):
-        from rtp_llm.server.server_args.generate_args_from_env_clean import read_env_value
+        from rtp_llm.server.server_args.generate_args_from_env_clean import (
+            read_env_value,
+        )
         from rtp_llm.server.server_args.util import str2bool
 
         with patch.dict(os.environ, {"ENABLE_CRC": "not-a-bool"}, clear=True):

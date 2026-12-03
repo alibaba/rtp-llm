@@ -69,7 +69,7 @@ _PPU_LOCK_SKIPPED = [
 
 def requirement(names):
     for name in names:
-        if name == "fmha-sm100":
+        if name in ("fmha-sm100", "gc-moe"):
             native.py_library(
                 name = name,
                 deps = select({
@@ -139,6 +139,7 @@ def subscribe_deps():
     )
 
 _M3PRO_FMHA_REQUIREMENT = "fmha-sm100[main-prefill,main-decode,main-scores] @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/fmha_sm100/fmha_sm100-0.1.1+a3e585f.cu132-py3-none-any.whl#sha256=bea6c47560d31a27e3640dc45e7c0a671e8bdec2ca4f32581d7818f3025309e8"
+_M3PRO_GC_MOE_REQUIREMENT = "gc-moe @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/gc_moe/gc_moe-0.8.0+b68a8a6.cu132-py3-none-any.whl#sha256=bae911946abce4f1f1f7591cd728bc0cd5b5afcb6cb98e24f7309d20a01aeba0"
 
 def whl_deps():
     return select({
@@ -186,6 +187,7 @@ def whl_deps():
             "apache-tvm-ffi==0.1.12",
             "cuda-python==13.2.0",
             _M3PRO_FMHA_REQUIREMENT,
+            _M3PRO_GC_MOE_REQUIREMENT,
             # flash_attn_3 is deferred for torch2.11+cu130.
         ],
         "@rtp_llm//:using_cuda13_arm": [
@@ -203,6 +205,7 @@ def whl_deps():
             "tilelang==0.1.15+cuda.gita35f8ddf",
             "apache-tvm-ffi==0.1.12",
             _M3PRO_FMHA_REQUIREMENT,
+            _M3PRO_GC_MOE_REQUIREMENT,
             # flash_attn / flash_attn_3 / fast_hadamard remain deferred.
         ],
         "@rtp_llm//:using_cuda12_9_x86": [

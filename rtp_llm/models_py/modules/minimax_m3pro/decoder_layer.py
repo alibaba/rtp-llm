@@ -40,6 +40,7 @@ class M3ProDecoderLayer(nn.Module):
         max_generate_batch_size: int = 0,
         enable_cuda_graph: bool = False,
         hw_kernel_config: Optional[HWKernelConfig] = None,
+        gc_workspaces: Optional[dict] = None,
     ) -> None:
         super().__init__()
         self.layer_idx = layer_idx
@@ -67,6 +68,7 @@ class M3ProDecoderLayer(nn.Module):
                 max_generate_batch_size,
                 enable_cuda_graph=enable_cuda_graph,
                 hw_kernel_config=hw_kernel_config,
+                gc_workspaces=gc_workspaces,
             )
         else:
             self.mlp = M3ProDenseMLP(

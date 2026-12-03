@@ -115,13 +115,15 @@ class BackendManager(object):
             deepep_init_success = False
             moriep_init_success = False
 
-            # MegaMoE runs on DeepGEMM symmetric buffers and never uses the
+            # MegaMoE and GC MoE own their symmetric buffers and do not use the
             # DeepEP/NVSHMEM wrapper. Initializing it anyway poisons the CUDA
             # context when unused NVSHMEM device state cannot start, so the
             # wrapper is skipped for those strategies.
             skip_deepep = engine_config.moe_config.moe_strategy in (
                 "mega_moe",
                 "mega_moe_se",
+                "gc_moe",
+                "gc_moe_se",
             )
             if skip_deepep and engine_config.moe_config.use_deepep_moe:
                 logging.info(
