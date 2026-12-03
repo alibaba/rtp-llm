@@ -25,6 +25,11 @@
 - 客户端本地 key 和字节计数只覆盖该实例记录的写入。服务端容量覆盖所有实例、历史任务和副本，两者不能直接相减解释为泄漏。
 - 清理请求、清理失败、服务端实际回收和淘汰分别统计。失败日志记录阶段和请求身份，指标标签不加入 key 或 lineage 等高基数字段。
 - QPS 和吞吐在空闲时报告零。延迟、大小等样本指标没有操作时不伪造零。标题区分端到端耗时、RPC 批次耗时和服务端处理耗时，统一单位。
+- 原有延迟 GAUGE 是 SDK 采样均值；不能对这些均值再次求 P95/P99 并称为请求尾延迟。真实请求分布使用官方 SUMMARY：客户端 `navi_sched.cache.client_operation_latency_distribution_ms.p95/.p99`，服务端 `navi_sched.cache.operation_latency_distribution_ms.p95/.p99`，保留原有标签和毫秒单位。
+- 尾延迟面板标题为“实例 P95/P99 最大值”，查询聚合和时间下采样均使用 max，图例显示所选 Host 范围内的最大值，不平均分位数，也不称为全局 P95/P99。每个点是实例 SDK 采样窗口内的分位数在所选 Host 和绘图时间桶上的最大值；按应用、Deployment 和角色维度分组。Host 仍使用全页唯一选择器，但这些图对所选 Host 取 max，不逐 Host 展开；容器资源图和原有明细图继续按 Host 展开。
+- SUMMARY 的 PUT/GET 尾延迟仅展示成功请求；DELETE 沿用 Key 回收请求口径，不限定返回状态。服务端 DELETE 表示一次 Key 回收请求执行耗时，可能删除多个 Chunk，不表示每个 Chunk 的回收耗时或后台 TTL/LRU 淘汰耗时。
+- 客户端尾延迟的边界是 client._report_operation 对 append/append_file、get/get_file、delete/delete_files 单次 SDK 调用的端到端计时，不是整次视频或整 Key 所有文件的耗时，也不是纯网络耗时。一次 SPI put_tensors 可能对应多次 append。服务端统计单次 RPC 请求执行阶段，不包含序列化和网络传输。SUMMARY 少于 100 个样本时使用精确样本分位数，至少 100 个样本时使用 DDSketch，约 1% 相对精度。
+- SDK FATAL 指标采样周期为 1 秒；QPS/吞吐按原始每秒点积分，不按相邻时间戳间隔推算。GAUGE 和 QPS 各自持锁，采样可能穿过一次报告过程；不能把同秒大小均值乘同秒 QPS 强行当成精确总量。Druid count 是存储采样行数，不是 SDK 更新次数。共享服务端窗口没有请求方应用/请求身份标签时，额外流量须保留未归因，不能凭时间窗归给某个客户端。
 
 ## 发布和链接
 

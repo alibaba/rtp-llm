@@ -109,7 +109,11 @@ class DashboardTest(unittest.TestCase):
                         self.assertEqual(1, link.count('var-host='))
                         self.assertIn('var-host=${__cell:raw}', link)
                         continue
-                    self.assertIn('$tag_host_ip', target['alias'])
+                    if target.get('cache_instance_percentile'):
+                        self.assertNotIn('$tag_host_ip', target['alias'])
+                        self.assertFalse(filters['host_ip']['groupBy'])
+                    else:
+                        self.assertIn('$tag_host_ip', target['alias'])
                     self.assertNotIn('$tag_container_ip', target['alias'])
                     if 'cache_fixed_tags' in target:
                         for k, v in target['cache_fixed_tags'].items():
@@ -207,8 +211,51 @@ class DashboardTest(unittest.TestCase):
             for panel in row.get('panels', []):
                 for target in panel.get('targets', []):
                     if target.get('metric', '').startswith('navi_sched.cache.'):
-                        self.assertEqual(1, target['alias'].count('$tag_host_ip'))
+                        self.assertEqual(0 if target.get('cache_instance_percentile') else 1,
+                                         target['alias'].count('$tag_host_ip'))
                         self.assertNotIn('$tag_container_ip', target['alias'])
+
+    def test_request_percentiles_use_summary_scalars_and_max_not_gauge_quantiles(self):
+        result = module.extend_dashboard(dashboard())
+        rows = {row['title']: row for row in result['panels'][1:]}
+        for title, family in [('缓存客户端', 'client_operation_latency_distribution_ms'),
+                              ('缓存服务端', 'operation_latency_distribution_ms')]:
+            row = rows[title]
+            tails = [p for p in row['panels'] if '实例 P95/P99 最大值' in p['title']]
+            self.assertEqual(3, len(tails))
+            self.assertEqual({'0', '2', '3'}, {p['targets'][0]['tags']['operation'] for p in tails})
+            for panel in tails:
+                self.assertEqual('ms', panel['yaxes'][0]['format'])
+                self.assertTrue(panel['legend']['max'])
+                self.assertFalse(panel['legend']['avg'])
+                self.assertIn('不是合并请求后的全局分位数', panel['description'])
+                self.assertEqual(['A', 'B'], [t['refId'] for t in panel['targets']])
+                self.assertEqual(2, len({t['alias'] for t in panel['targets']}))
+                for target, percentile in zip(panel['targets'], ('p95', 'p99')):
+                    self.assertEqual('navi_sched.cache.' + family + '.' + percentile, target['metric'])
+                    self.assertEqual('max', target['aggregator'])
+                    self.assertEqual('max', target['downsampleAggregator'])
+                    self.assertEqual('none', target['downsampleFillPolicy'])
+                    self.assertEqual('20s', target['downsampleInterval'])
+                    self.assertTrue(target['cache_instance_percentile'])
+                    filters = {f['tagk']: f for f in target['filters']}
+                    for tag in ('host_ip', 'container_ip'):
+                        self.assertEqual('^${host:regex}$', filters[tag]['filter'])
+                        self.assertFalse(filters[tag]['groupBy'])
+                        self.assertNotIn('$tag_' + tag, target['alias'])
+                    self.assertEqual('[[app]]', target['tags']['hippo_app'])
+                    self.assertIn('所选 Host 最大值', target['alias'])
+                    if target['tags']['operation'] == '3':
+                        self.assertNotIn('status', target['tags'])
+                        self.assertIn('一次请求可回收多个 Chunk', panel['description'])
+                    else:
+                        self.assertEqual('0', target['tags']['status'])
+            # Existing mean views continue to query the original Gauge family.
+            means = [t for p in row['panels'] for t in p.get('targets', [])
+                     if t['metric'].endswith('operation_latency_ms')]
+            self.assertTrue(means)
+            self.assertTrue(all(t['aggregator'] == 'global_avg' for t in means))
+        self.assertEqual(result, module.configure_cache_filters(result))
 
     def test_same_metric_statistics_are_not_mapped_to_the_first_query(self):
         original = dashboard()

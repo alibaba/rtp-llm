@@ -139,6 +139,51 @@ def configure_cache_observability(original):
                 panels[panels.index(existing)] = panel
             else:
                 panels.append(panel)
+        # SUMMARY exports distinct scalar metrics. Never ask Druid to compute
+        # request percentiles from the existing per-snapshot Gauge averages.
+        role = "cache_server" if row["title"] == "缓存服务端" else "cache_client"
+        family = ("operation_latency_distribution_ms" if row["title"] == "缓存服务端"
+                  else "client_operation_latency_distribution_ms")
+        operations = ([("Chunk 写入请求执行", "0"), ("Chunk 读取请求执行", "2"),
+                       ("Key 回收请求执行", "3")] if row["title"] == "缓存服务端" else
+                      [("写入端到端延迟", "0"), ("拉取端到端延迟", "2"),
+                       ("回收 Key 端到端延迟", "3")])
+        for name, operation in operations:
+            title = name + " / 实例 P95/P99 最大值"
+            existing = next((p for p in panels if p["title"] == title), None)
+            panel_id += 1
+            panel = copy.deepcopy(template)
+            measurement = ("服务端单次 RPC 请求执行阶段耗时，不包含序列化和网络传输。"
+                           if role == "cache_server" else
+                           {"0": "SDK append/append_file 单次调用端到端耗时；SPI put_tensors 可能包含多次 append。",
+                            "2": "SDK get/get_file 单次调用端到端耗时。",
+                            "3": "SDK delete/delete_files 单次调用端到端耗时。"}[operation]
+                           + "计时范围为 client._report_operation，不是整次视频或整 Key 所有文件的总耗时，也不是纯网络延迟。")
+            panel.update(id=existing["id"] if existing else panel_id, title=title,
+                         fill=0, decimals=2, description="navi_sched_cache_instance_percentile\n"
+                         + measurement
+                         + "少于 100 个样本时使用精确样本分位数；至少 100 个样本时使用 DDSketch，约 1% 相对精度。"
+                         "SDK 实例采样窗口内请求的 P95/P99；跨所选 Host 实例及绘图下采样窗口取最大值。"
+                         "不是合并请求后的全局分位数，不平均 P95/P99；没有请求时不填零。"
+                         + ("Key 回收包含所有请求状态；一次请求可回收多个 Chunk，不表示被动淘汰耗时。"
+                            if operation == "3" else "仅包含成功请求。"))
+            panel["yaxes"][0]["format"] = "ms"
+            panel["legend"] = dict(show=True, max=True, avg=False, min=False, current=False)
+            tags = {"operation": operation, **({"status": "0"} if operation != "3" else {})}
+            panel["targets"] = []
+            for index, percentile in enumerate(("p95", "p99")):
+                target = copy.deepcopy(template["targets"][0])
+                target.update(metric="navi_sched.cache." + family + "." + percentile,
+                              aggregator="max", downsampleAggregator="max",
+                              downsampleFillPolicy="none", refId=chr(65 + index),
+                              alias=percentile.upper(), cache_percentile_label=percentile.upper(),
+                              cache_instance_percentile=True, cache_fixed_tags=tags,
+                              tags=dict(role=role, **tags), isFirst=index == 0, hide=False)
+                panel["targets"].append(target)
+            if existing:
+                panels[panels.index(existing)] = panel
+            else:
+                panels.append(panel)
         host_table = next((p for p in panels if p.get("description") == "navi_sched_cache_host_list"), None)
         if host_table is None:
             panel_id += 1
@@ -369,15 +414,23 @@ def standardize_dashboard(original):
                     dict(tagk=name, type="wildcard", filter="*", groupBy=True)
                     for name, value in sorted(tags.items()) if value.startswith("[[")
                 ] + target["filters"]
+            if target.get("cache_instance_percentile"):
+                # Keep the one shared Host selector as a filter, but aggregate
+                # selected instances by max rather than returning per-host p99s.
+                for item in target.get("filters", []):
+                    if item["tagk"] in ("host_ip", "container_ip", "physical_host_ip"):
+                        item["groupBy"] = False
             if panel.get("description") == "navi_sched_cache_host_list":
                 target["alias"] = "$tag_host_ip"
             elif target.get("metric", "").startswith("navi_sched."):
                 tags = target.get("tags", {})
                 alias = target.get("alias", "")
+                if target.get("cache_instance_percentile"):
+                    alias = target["cache_percentile_label"] + " / 所选 Host 最大值"
                 if target["metric"].startswith("navi_sched.cache."):
                     alias = alias.split(" / $tag_hippo_app")[0]
                 for tag, value in sorted(tags.items()):
-                    if tag in ("container_ip", "physical_host_ip"):
+                    if tag in ("container_ip", "physical_host_ip") or (target.get("cache_instance_percentile") and tag == "host_ip"):
                         continue
                     if ("[[" in value or "${" in value or "*" in value) and "$tag_" + tag not in alias:
                         alias += " / $tag_" + tag
