@@ -327,6 +327,9 @@ class TraceClient:
     def configure_scheduler(self, *args, **kwargs):
         return self.client.configure_scheduler(*args, **kwargs)
 
+    def insert_kv_cache(self, *args, **kwargs):
+        return self.client.insert_kv_cache(*args, **kwargs)
+
     def request(self, **kwargs):
         if kwargs["phase"] == "measure":
             self.capture.start()
@@ -374,6 +377,11 @@ class ProfiledRunner:
                     "transport", DEFAULT_PREFILL_TRANSPORT
                 )
                 == "dashsc_input_ids",
+                synthetic_cache_reuse=(
+                    bool(self.config["workload"]["synthetic_cache_reuse"])
+                    if "synthetic_cache_reuse" in self.config["workload"]
+                    else True
+                ),
                 cache_block_size=resolve_probe_block_size(self.config),
             ).run_case(diagnostic)
             if result["status"] == "ok":

@@ -380,6 +380,7 @@ class PrefillBackendIntegrationTest(unittest.TestCase):
             run_root = root / "run"
             source = default_executor_source(root)
             source["workload"]["transport"] = "http_text"
+            source["workload"]["synthetic_cache_reuse"] = False
             source["engine"]["concurrency_limit"] = 4
             source["workload"].update(batch_sizes=[4], compute_steps=[8, 4])
             parsed = parse_config(source)

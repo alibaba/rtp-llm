@@ -26,6 +26,7 @@
   "workload": {
     "kind": "cache_grid",
     "transport": "dashsc_input_ids",
+    "synthetic_cache_reuse": false,
     "probe_block_size": 64,
     "workspace_tokens": 2560,
     "cache_alignment": 64,

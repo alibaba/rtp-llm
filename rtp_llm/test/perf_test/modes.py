@@ -246,6 +246,11 @@ def create_prefill_adapter(config: Mapping[str, Any], tokenizer: Any) -> Prefill
     workload = config["workload"]
     commit_tail = int(workload["commit_tail_tokens"])
     block_size = resolve_probe_block_size(config)
+    synthetic_cache_reuse = (
+        bool(workload["synthetic_cache_reuse"])
+        if "synthetic_cache_reuse" in workload
+        else True
+    )
     return PrefillAdapter(
         lambda context: PrefillRunner(
             context.session.client,
@@ -255,10 +260,15 @@ def create_prefill_adapter(config: Mapping[str, Any], tokenizer: Any) -> Prefill
             workspace_tokens=workload.get("workspace_tokens"),
             input_ids_only=workload.get("transport", DEFAULT_PREFILL_TRANSPORT)
             == "dashsc_input_ids",
+            synthetic_cache_reuse=synthetic_cache_reuse,
             cache_block_size=block_size,
             **resolve_warmup_settings(workload),
         ),
         probe=lambda context: probe_cache_block(
-            context.session.client, tokenizer, block_size, commit_tail
+            context.session.client,
+            tokenizer,
+            block_size,
+            commit_tail,
+            synthetic_cache_reuse=synthetic_cache_reuse,
         ),
     )

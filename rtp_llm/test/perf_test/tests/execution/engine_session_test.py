@@ -149,6 +149,39 @@ class RuntimeAdapterTest(unittest.TestCase):
         self.assertIn("--pp_size=1", spec.argv)
         self.assertIn("--max_batch_tokens_size=8192", spec.argv)
         self.assertIn("--enable_cuda_graph=0", spec.argv)
+        self.assertEqual("1", spec.environment["ENABLE_SYNTHETIC_KV_CACHE"])
+        self.assertTrue(bool(spec.environment["SYNTHETIC_KV_CACHE_AUTH_TOKEN"]))
+
+        disabled_plan = runtime_adapter_plan()
+        disabled_cfg = thaw(disabled_plan.resolved_config)
+        disabled_cfg["workload"]["synthetic_cache_reuse"] = False
+        disabled_spec = build_engine_launch_spec(
+            replace(disabled_plan, resolved_config=disabled_cfg)
+        )
+        self.assertNotIn("ENABLE_SYNTHETIC_KV_CACHE", disabled_spec.environment)
+        self.assertNotIn("SYNTHETIC_KV_CACHE_AUTH_TOKEN", disabled_spec.environment)
+
+    def test_http_prefill_client_insert_kv_cache_sends_auth_header(self):
+        response = Mock()
+        response.status_code = 200
+        response.json.return_value = {
+            "status": "ok",
+            "inserted_tokens": 4,
+            "inserted_blocks": 1,
+            "already_cached_tokens": 0,
+        }
+        post = Mock(return_value=response)
+        client = HttpPrefillClient(
+            "http://127.0.0.1:8080",
+            post=post,
+            synthetic_kv_cache_auth_token="session-secret",
+        )
+        result = client.insert_kv_cache([1, 2, 3, 4])
+        self.assertEqual(result["inserted_tokens"], 4)
+        self.assertEqual(
+            post.call_args.kwargs["headers"],
+            {"X-RTP-LLM-Synthetic-KV-Cache-Token": "session-secret"},
+        )
 
     def test_launch_spec_preserves_pipeline_topology(self):
         plan = runtime_adapter_plan()

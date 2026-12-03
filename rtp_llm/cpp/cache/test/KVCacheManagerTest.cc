@@ -100,7 +100,7 @@ private:
 };
 
 static CacheConfig makeLinearReplayLifetimeConfig(int block_num) {
-    auto config                      = makeSimpleLinearCacheConfig(1, block_num, 4, DataType::TYPE_BF16, 1, 2);
+    auto config          = makeSimpleLinearCacheConfig(1, block_num, 4, DataType::TYPE_BF16, 1, 2);
     config.linear_replay = LinearReplayPlan::create({0}, 1, 2, {1, 2}, {1, 2}, false, DataType::TYPE_BF16, 1);
     return config;
 }
@@ -1038,8 +1038,8 @@ TEST_F(KVCacheManagerTest, CandidateConfigAllocatesMergedDraftSegmentsWithinBudg
         EXPECT_EQ(sub->group("default").block_num, 0u);
     }
     candidate_config.finalizeBlockNums(candidate, RuntimeConfig{});
-    const auto     child    = candidate_config.mtp_sub_configs[0];
-    const auto     topology = candidate_config.topologyPtr();
+    const auto        child    = candidate_config.mtp_sub_configs[0];
+    const auto        topology = candidate_config.topologyPtr();
     ParallelismConfig parallelism;
     parallelism.role_type = RoleType::PREFILL;
     RuntimeConfig runtime;
@@ -1091,7 +1091,7 @@ TEST_F(KVCacheManagerTest, DecodeWritebackRejectsLocalShardedKvCache) {
     options.reuse_cache         = true;
     options.enable_device_cache = true;
     ParallelismConfig parallelism;
-    parallelism.role_type  = RoleType::DECODE;
+    parallelism.role_type                          = RoleType::DECODE;
     parallelism.tp_size                            = 2;
     parallelism.tp_rank                            = 0;
     parallelism.world_size                         = 2;
@@ -1274,11 +1274,11 @@ TEST_F(KVCacheManagerTest, ProductionHybridConfigUsesHybridPoolWithDistinctPhysi
 
 TEST_F(KVCacheManagerTest, DecodeConnectorReportsOnlyLocallyBackedGroupsIncludingDraftLayers) {
     PDSepConfig pd_sep;
-    pd_sep.role_type = RoleType::DECODE;
+    pd_sep.role_type             = RoleType::DECODE;
     pd_sep.cache_store_rdma_mode = false;
     RuntimeConfig runtime;
     runtime.worker_grpc_addrs = {"127.0.0.1:12345"};
-    const auto draft = makeSimpleLinearCacheConfig(1, 4, 2, DataType::TYPE_INT8);
+    const auto draft          = makeSimpleLinearCacheConfig(1, 4, 2, DataType::TYPE_INT8);
     for (const bool with_draft : {false, true}) {
         SCOPED_TRACE(with_draft);
         auto config = makeSimpleMhaCacheConfig(1, 4, 2, DataType::TYPE_INT8);
@@ -1287,8 +1287,14 @@ TEST_F(KVCacheManagerTest, DecodeConnectorReportsOnlyLocallyBackedGroupsIncludin
             config.mtp_sub_configs.push_back(config.mergeMTPModule(draft, 0, config.layer_num));
         }
         config.finalizeBlockNums(4, RuntimeConfig{});
-        auto manager = std::make_shared<KVCacheManager>(
-            config, false, nullptr, KVCacheConfig{}, ParallelismConfig{}, runtime, SpeculativeExecutionConfig{}, pd_sep);
+        auto manager = std::make_shared<KVCacheManager>(config,
+                                                        false,
+                                                        nullptr,
+                                                        KVCacheConfig{},
+                                                        ParallelismConfig{},
+                                                        runtime,
+                                                        SpeculativeExecutionConfig{},
+                                                        pd_sep);
         ASSERT_TRUE(manager->init());
         const auto& bytes = manager->p2p_connector_->config_.scheduler_config.physical_block_bytes_by_group;
         EXPECT_EQ(bytes.at("default"), config.blockSizeBytesForGroup("default"));
@@ -1642,10 +1648,10 @@ TEST_F(KVCacheManagerTest, WriteP2PLayer_HoldsAllocatorReferenceUntilLayerCleanu
     connector_config.worker_config.topology      = cache_config.topologyPtr();
     auto worker = std::make_shared<P2PWorkerPrefillRead>(connector_config.worker_config, nullptr, nullptr, nullptr);
     ASSERT_TRUE(worker->init());
-    auto connector = std::make_shared<P2PConnector>(connector_config, nullptr, nullptr);
-    connector->prefill_ = std::make_unique<P2PConnectorPrefill>(connector_config, nullptr, nullptr);
+    auto connector                    = std::make_shared<P2PConnector>(connector_config, nullptr, nullptr);
+    connector->prefill_               = std::make_unique<P2PConnectorPrefill>(connector_config, nullptr, nullptr);
     connector->prefill_->read_worker_ = worker;
-    manager->p2p_connector_ = connector;
+    manager->p2p_connector_           = connector;
 
     const auto free_before = manager->freeBlocksNum();
     auto       resource    = makeDSV4BatchResource(cache_config);
@@ -2507,7 +2513,7 @@ TEST_F(KVCacheManagerTest, ExecuteFunctionFormsNoResponseForUnsupportedRequestTy
 }
 
 TEST_F(KVCacheManagerTest, CompletionRequestsBeforeAndAfterInit) {
-    const auto cache_config = makeSimpleMhaCacheConfig(1, 4, 2, DataType::TYPE_INT8);
+    const auto        cache_config = makeSimpleMhaCacheConfig(1, 4, 2, DataType::TYPE_INT8);
     ParallelismConfig parallel;
     parallel.tp_size = 2;
     parallel.tp_rank = 1;
@@ -2724,13 +2730,13 @@ TEST_F(KVCacheManagerTest, FrozenForceReleaseTimeoutReachesRecoveryWorker) {
         ASSERT_TRUE(manager->init());
         auto& reclaimer = manager->blockTreeCache()->reclaimer();
         manager->block_tree_cache_->stopBackgroundTasks();
-        reclaimer.stopped_ = false;
+        reclaimer.stopped_       = false;
         const auto& groups       = manager->blockTreeCache()->groupSets();
         auto        engine       = std::make_shared<RecordingBatchTransferEngine>(groups);
         engine->completion_error = ErrorInfo(ErrorCode::TRANSFER_COMPLETION_UNKNOWN, "local I/O outcome unknown");
-        auto& dispatcher = manager->block_tree_cache_->transfer_dispatcher_;
+        auto& dispatcher         = manager->block_tree_cache_->transfer_dispatcher_;
         dispatcher = std::make_unique<BlockTransferDispatcher>(engine, manager->block_tree_cache_->reclaimer_);
-        auto pool = groups.front()->hostPool();
+        auto pool  = groups.front()->hostPool();
         ASSERT_NE(pool, nullptr);
         const auto block = pool->malloc();
         ASSERT_TRUE(block.has_value());
@@ -2740,7 +2746,8 @@ TEST_F(KVCacheManagerTest, FrozenForceReleaseTimeoutReachesRecoveryWorker) {
             [&](TransferResult result) {
                 EXPECT_EQ(result.status.code(), ErrorCode::TRANSFER_COMPLETION_UNKNOWN);
                 pool->decTreeRef(*block, BlockTreeRefType::EVICT);
-            }, "evict");
+            },
+            "evict");
         ASSERT_EQ(reclaimer.frozen_.size(), 1u);
         ASSERT_NE(engine->last_proof, nullptr);
         const auto trace = engine->last_trace;
@@ -2773,8 +2780,8 @@ TEST_F(KVCacheManagerTest, FrozenForceReleaseTimeoutReachesRecoveryWorker) {
 }
 
 TEST_F(KVCacheManagerTest, ForgetProgressesWithRecoveryDisabledAndWhileItsWorkerIsBlocked) {
-    auto cache_config = makeSimpleMhaCacheConfig(1, 4, 2, DataType::TYPE_INT8);
-    KVCacheConfig config;
+    auto           cache_config = makeSimpleMhaCacheConfig(1, 4, 2, DataType::TYPE_INT8);
+    KVCacheConfig  config;
     KVCacheManager manager(cache_config, false, nullptr, config);
     ASSERT_TRUE(manager.init());
     auto& reclaimer = manager.block_tree_cache_->reclaimer();
@@ -2788,15 +2795,16 @@ TEST_F(KVCacheManagerTest, ForgetProgressesWithRecoveryDisabledAndWhileItsWorker
         ASSERT_TRUE(reclaimer.registerTask(trace, {false, 1}, {}));
         reclaimer.unregisterTask(trace);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (reclaimer.localState(id) != BlockTreeReclaimer::State::UNKNOWN && std::chrono::steady_clock::now() < deadline)
+        while (reclaimer.localState(id) != BlockTreeReclaimer::State::UNKNOWN
+               && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         EXPECT_EQ(reclaimer.localState(id), BlockTreeReclaimer::State::UNKNOWN);
     };
     ASSERT_NO_FATAL_FAILURE(check_cleanup(1001));
     reclaimer.stop();
     std::promise<void> entered, release;
-    auto entered_future = entered.get_future();
-    auto released = release.get_future().share();
+    auto               entered_future = entered.get_future();
+    auto               released       = release.get_future().share();
     ASSERT_TRUE(reclaimer.registerOnWorkerTaskWithTraceID("1003", [&](auto) {
         entered.set_value();
         released.wait_for(std::chrono::seconds(5));
@@ -4009,6 +4017,217 @@ TEST_F(KVCacheManagerTest, CompletionEvidenceUsesUniquePipelineAndTensorParticip
             EXPECT_EQ(manager.isAllocatorOwner(), pp_rank == 0 && tp_rank == 0);
         }
     }
+}
+
+TEST_F(KVCacheManagerTest, InsertKVCacheRespectsGateAndValidatesInput) {
+    const auto config = makeSimpleMhaCacheConfig(1, 8, 4, rtp_llm::DataType::TYPE_BF16);
+
+    // Default enable_synthetic_kv_cache=false must reject insertKVCache even if
+    // use_batch_decode_scheduler=true.
+    RuntimeConfig runtime_config;
+    runtime_config.use_batch_decode_scheduler = true;
+    auto disabled_manager                     = std::make_shared<KVCacheManager>(
+        config, /*warmup=*/false, nullptr, KVCacheConfig{}, ParallelismConfig{}, runtime_config);
+    ASSERT_TRUE(disabled_manager->init());
+    const auto gated = disabled_manager->insertKVCache({1, 2, 3, 4}, "secret");
+    ASSERT_FALSE(gated.ok());
+    EXPECT_EQ(gated.status().code(), absl::StatusCode::kPermissionDenied);
+
+    // Enabling synthetic KV cache without a secret token must fail init.
+    KVCacheConfig missing_token_cfg;
+    missing_token_cfg.reuse_cache               = true;
+    missing_token_cfg.enable_synthetic_kv_cache = true;
+    auto missing_token_manager                  = std::make_shared<KVCacheManager>(
+        config, /*warmup=*/false, nullptr, missing_token_cfg, ParallelismConfig{}, runtime_config);
+    EXPECT_FALSE(missing_token_manager->init());
+
+    // Enabling synthetic KV cache with a token rejects missing/wrong tokens and empty inputs.
+    KVCacheConfig kv_cache_config;
+    kv_cache_config.reuse_cache                   = true;
+    kv_cache_config.enable_synthetic_kv_cache     = true;
+    kv_cache_config.synthetic_kv_cache_auth_token = "bench-secret";
+    auto enabled_manager                          = std::make_shared<KVCacheManager>(
+        config, /*warmup=*/false, nullptr, kv_cache_config, ParallelismConfig{}, runtime_config);
+    ASSERT_TRUE(enabled_manager->init());
+
+    const auto missing_auth = enabled_manager->insertKVCache({1, 2, 3, 4}, "");
+    ASSERT_FALSE(missing_auth.ok());
+    EXPECT_EQ(missing_auth.status().code(), absl::StatusCode::kUnauthenticated);
+
+    const auto wrong_auth = enabled_manager->insertKVCache({1, 2, 3, 4}, "wrong-secret");
+    ASSERT_FALSE(wrong_auth.ok());
+    EXPECT_EQ(wrong_auth.status().code(), absl::StatusCode::kUnauthenticated);
+
+    const auto empty = enabled_manager->insertKVCache({}, "bench-secret");
+    ASSERT_FALSE(empty.ok());
+    EXPECT_EQ(empty.status().code(), absl::StatusCode::kInvalidArgument);
+}
+
+TEST_F(KVCacheManagerTest, InsertKVCacheRejectsRemoteHostAndDiskTiers) {
+    const auto config = makeSimpleMhaCacheConfig(1, 8, 4, rtp_llm::DataType::TYPE_BF16);
+
+    RuntimeConfig runtime_config;
+    runtime_config.use_batch_decode_scheduler = true;
+
+    // 1. Reject when a remote storage backend is attached.
+    {
+        KVCacheConfig kv_cache_config;
+        kv_cache_config.reuse_cache                   = true;
+        kv_cache_config.enable_synthetic_kv_cache     = true;
+        kv_cache_config.synthetic_kv_cache_auth_token = "bench-secret";
+        auto manager                                  = std::make_shared<KVCacheManager>(
+            config, /*warmup=*/false, nullptr, kv_cache_config, ParallelismConfig{}, runtime_config);
+        ASSERT_TRUE(manager->init());
+        manager->block_tree_cache_->storage_backend_ = std::make_shared<EventControlStorageBackend>();
+
+        const auto res = manager->insertKVCache({1, 2, 3, 4}, "bench-secret");
+        ASSERT_FALSE(res.ok());
+        EXPECT_EQ(res.status().code(), absl::StatusCode::kFailedPrecondition);
+        EXPECT_NE(res.status().message().find("remote cache"), std::string_view::npos);
+    }
+
+    // 2. Reject when HOST (memory) cache tier is enabled.
+    {
+        KVCacheConfig kv_cache_config;
+        kv_cache_config.reuse_cache                   = true;
+        kv_cache_config.enable_synthetic_kv_cache     = true;
+        kv_cache_config.synthetic_kv_cache_auth_token = "bench-secret";
+        kv_cache_config.enable_memory_cache           = true;
+        kv_cache_config.memory_cache_size_mb          = 64;
+        auto manager                                  = std::make_shared<KVCacheManager>(
+            config, /*warmup=*/false, nullptr, kv_cache_config, ParallelismConfig{}, runtime_config);
+        ASSERT_TRUE(manager->init());
+        ASSERT_TRUE(manager->blockTreeCache()->isHostCacheEnabled());
+
+        const auto res = manager->insertKVCache({1, 2, 3, 4}, "bench-secret");
+        ASSERT_FALSE(res.ok());
+        EXPECT_EQ(res.status().code(), absl::StatusCode::kFailedPrecondition);
+        EXPECT_NE(res.status().message().find("HOST/DISK"), std::string_view::npos);
+    }
+
+    // 3. Reject when DISK cache tier is enabled.
+    {
+        KVCacheConfig kv_cache_config;
+        kv_cache_config.reuse_cache                   = true;
+        kv_cache_config.enable_synthetic_kv_cache     = true;
+        kv_cache_config.synthetic_kv_cache_auth_token = "bench-secret";
+        auto manager                                  = std::make_shared<KVCacheManager>(
+            config, /*warmup=*/false, nullptr, kv_cache_config, ParallelismConfig{}, runtime_config);
+        ASSERT_TRUE(manager->init());
+        manager->block_tree_cache_->config_.enable_disk_cache = true;
+        ASSERT_TRUE(manager->blockTreeCache()->isDiskCacheEnabled());
+
+        const auto res = manager->insertKVCache({1, 2, 3, 4}, "bench-secret");
+        ASSERT_FALSE(res.ok());
+        EXPECT_EQ(res.status().code(), absl::StatusCode::kFailedPrecondition);
+        EXPECT_NE(res.status().message().find("HOST/DISK"), std::string_view::npos);
+    }
+}
+
+TEST_F(KVCacheManagerTest, InsertKVCachePublishesPrefixAndPrefillsNonZeroPool) {
+    const int  spb    = 4;
+    const auto config = makeSimpleMhaCacheConfig(1, 8, spb, rtp_llm::DataType::TYPE_BF16);
+
+    KVCacheConfig kv_cache_config;
+    kv_cache_config.reuse_cache                   = true;
+    kv_cache_config.reserve_block_ratio           = 0;
+    kv_cache_config.enable_synthetic_kv_cache     = true;
+    kv_cache_config.synthetic_kv_cache_auth_token = "bench-secret";
+
+    RuntimeConfig runtime_config;
+    runtime_config.use_batch_decode_scheduler = true;
+
+    auto manager = std::make_shared<KVCacheManager>(
+        config, /*warmup=*/false, nullptr, kv_cache_config, ParallelismConfig{}, runtime_config);
+    ASSERT_TRUE(manager->init());
+
+    // Option 2: KV pool backing buffer is prefilled with finite non-zero byte 0x38.
+    ASSERT_EQ(manager->coordinator_manager_->groupBlockPools().size(), 1u);
+    const auto kv_bases = manager->coordinator_manager_->groupBlockPools().front()->allLayerCacheBase();
+    ASSERT_FALSE(kv_bases.empty());
+    auto cpu_bytes = kv_bases.front().view(torch::kUInt8).to(torch::kCPU);
+    EXPECT_TRUE(torch::all(cpu_bytes == KVCacheManager::kNonZeroPoolFillByte).item<bool>());
+
+    const size_t free_before = manager->freeBlocksNum();
+
+    // Pass 2 full blocks + 3 trailing tokens; only the 2 full blocks should be inserted.
+    std::vector<int32_t> seed_tokens(2 * spb + 3);
+    std::iota(seed_tokens.begin(), seed_tokens.end(), 100);
+    const auto inserted = manager->insertKVCache(seed_tokens, "bench-secret");
+    ASSERT_TRUE(inserted.ok()) << inserted.status().message();
+    EXPECT_EQ(inserted->inserted_tokens, static_cast<size_t>(2 * spb));
+    EXPECT_EQ(inserted->inserted_blocks, 2u);
+    EXPECT_EQ(inserted->already_cached_tokens, 0u);
+    EXPECT_EQ(
+        manager->coordinator_manager_->groupBlockPools().front()->referencedBlocksNum(DeviceBlockRefType::REQUEST), 0u);
+
+    // Subsequent formal request with the same prefix + 1 new block must genuinely hit 2 full blocks.
+    std::vector<int32_t> formal_ids(3 * spb);
+    std::iota(formal_ids.begin(), formal_ids.end(), 100);
+    auto gi = std::make_shared<GenerateInput>();
+    gi->input_ids =
+        torch::from_blob(formal_ids.data(), {static_cast<int64_t>(formal_ids.size())}, torch::kInt32).clone();
+    auto formal_tokens = std::make_shared<CompleteTokenIds>(1, 1, 4 * spb, spb);
+    formal_tokens->init(gi);
+
+    auto formal_res = std::make_shared<BatchKVCacheResource>();
+    formal_res->resetBatchSize(1);
+    formal_res->initGroups(config.topologyPtr());
+
+    MallocInfo malloc_info{formal_res, formal_tokens};
+    malloc_info.reuse_cache         = true;
+    malloc_info.enable_cache_lookup = true;
+    const auto reuse_result         = manager->malloc(malloc_info);
+    ASSERT_TRUE(reuse_result.success);
+    EXPECT_EQ(reuse_result.reuse_len, 2 * spb);
+
+    manager->free(FreeInfo{formal_res, formal_tokens});
+    BlockTreeCacheTestPeer::dropBlocksForTest(*manager->blockTreeCache(), /*num_blocks=*/4096);
+    EXPECT_EQ(manager->freeBlocksNum(), free_before);
+}
+
+TEST_F(KVCacheManagerTest, InsertKVCacheSupportsDSV4MultiGroupHybridCache) {
+    auto manager_config =
+        makeProductionDSV4Config(/*full_block_num=*/8, /*max_concurrency=*/1, /*hca_state_pool_blocks=*/12);
+    KVCacheConfig kv_cache_config;
+    kv_cache_config.reuse_cache                   = true;
+    kv_cache_config.reserve_block_ratio           = 0;
+    kv_cache_config.enable_synthetic_kv_cache     = true;
+    kv_cache_config.synthetic_kv_cache_auth_token = "bench-secret";
+
+    RuntimeConfig runtime_config;
+    runtime_config.use_batch_decode_scheduler = true;
+
+    auto manager = std::make_shared<KVCacheManager>(
+        manager_config, /*warmup=*/false, nullptr, kv_cache_config, ParallelismConfig{}, runtime_config);
+    ASSERT_TRUE(manager->init());
+
+    const size_t free_before = manager->freeBlocksNum();
+    const int    spb         = static_cast<int>(manager_config.seq_size_per_block);
+
+    std::vector<int32_t> seed_tokens(2 * spb);
+    std::iota(seed_tokens.begin(), seed_tokens.end(), 0);
+    const auto inserted = manager->insertKVCache(seed_tokens, "bench-secret");
+    ASSERT_TRUE(inserted.ok()) << inserted.status().message();
+    EXPECT_EQ(inserted->inserted_tokens, static_cast<size_t>(2 * spb));
+    EXPECT_EQ(inserted->inserted_blocks, 2u);
+
+    auto gi           = std::make_shared<GenerateInput>();
+    gi->input_ids     = torch::arange(0, 3 * spb, torch::kInt32);
+    auto reuse_tokens = std::make_shared<CompleteTokenIds>(1, 1, 4 * spb, spb);
+    reuse_tokens->init(gi);
+
+    auto       reuse_res = makeDSV4BatchResource(manager_config);
+    MallocInfo reuse_malloc{reuse_res, reuse_tokens};
+    reuse_malloc.reuse_cache         = true;
+    reuse_malloc.enable_cache_lookup = true;
+    const auto reuse_result          = manager->malloc(reuse_malloc);
+    ASSERT_TRUE(reuse_result.success);
+    EXPECT_EQ(reuse_result.reuse_len, 2 * spb);
+
+    manager->free(FreeInfo{reuse_res, reuse_tokens});
+    BlockTreeCacheTestPeer::dropBlocksForTest(*manager->blockTreeCache(), /*num_blocks=*/4096);
+    EXPECT_EQ(manager->freeBlocksNum(), free_before);
 }
 
 }  // namespace test
