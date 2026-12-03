@@ -5,6 +5,7 @@
 #include <string>
 
 #include "kmonitor/client/MetricsReporter.h"
+#include "common/CallFailure.h"
 
 namespace navi_sched {
 namespace cache {
@@ -16,6 +17,8 @@ CacheMetrics createMetrics(const std::string &role);
 void refreshIdleRates(const kmonitor::MetricsReporterPtr &reporter);
 void reportOperation(const kmonitor::MetricsReporterPtr &reporter, uint32_t action,
                      uint32_t status, size_t bytes, double latencyMs);
+void reportCallFailure(const kmonitor::MetricsReporterPtr &reporter, uint32_t action,
+                       const CallFailure &failure);
 void reportClientOperation(const kmonitor::MetricsReporterPtr &reporter, uint32_t action,
                            uint32_t status, size_t bytes, double latencyMs);
 void reportClientReadSuccess(const kmonitor::MetricsReporterPtr &reporter, size_t chunks, size_t bytes);

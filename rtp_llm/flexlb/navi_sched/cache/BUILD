@@ -14,7 +14,7 @@ package(default_visibility = ["//aios/navi_sched/cache:__subpackages__"])
 cc_library(
     name = "cache_metrics",
     srcs = ["common/Metrics.cpp"],
-    hdrs = ["common/Metrics.h"],
+    hdrs = ["common/Metrics.h", "common/CallFailure.h"],
     includes = ["."],
     deps = ["//aios/autil:env_util", "//aios/kmonitor:kmonitor_client_cpp"],
 )
@@ -53,14 +53,14 @@ cc_library(
 cc_library(
     name = "cache_runtime",
     srcs = ["graph/Runtime.cpp", "resource/ChannelR.cpp"],
-    hdrs = ["graph/Runtime.h", "resource/ChannelR.h", "data/CallData.h"],
+    hdrs = ["graph/Runtime.h", "resource/ChannelR.h", "data/CallData.h", "data/BlockingCall.h"],
     includes = ["."],
     deps = [":cache_navi", "//aios/autil:scope", "//aios/kmonitor:metrics_report_navi_resource", "//aios/autil:time", "//aios/network/gig:multi_call", "@vipserver"],
 )
 
 cc_test(
     name = "cache_operation_test",
-    srcs = ["test/OperationTest.cpp", "test/MetricsTest.cpp"],
+    srcs = ["test/OperationTest.cpp", "test/MetricsTest.cpp", "test/CallFailureTest.cpp"],
     copts = ["-fno-access-control"],
     deps = [":cache_runtime", "//aios/kmonitor:kmonitor_cpp_test_helper", "//aios/unittest_framework"],
 )

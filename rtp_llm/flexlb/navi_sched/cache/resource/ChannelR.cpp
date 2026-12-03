@@ -43,13 +43,15 @@ public:
         auto keepAlive = shared_from_this();
         bool eof = !result;
         while (!eof) { navi::NaviUserData data; result->nextData(data, eof); }
+        int32_t naviError = 0;
         if (result) {
             auto status = result->getNaviResult();
             if (status && status->hasError()) {
-                NAVI_KERNEL_LOG(WARN, "cache channel [%s] ended, ec [%d]: %s", id.c_str(), status->getErrorCode(), status->getErrorMessage().c_str());
+                naviError = status->getErrorCode();
+                NAVI_KERNEL_LOG(WARN, "cache channel [%s] ended, ec [%d]", id.c_str(), naviError);
             }
         }
-        if (auto owner = channel.lock()) { owner->closed(id, generation); }
+        if (auto owner = channel.lock()) { owner->closed(id, generation, naviError); }
     }
 };
 std::shared_ptr<OperationData> copyRequest(const OperationData &source, uint64_t id) {
@@ -95,11 +97,13 @@ public:
         { autil::ScopedLock lock(mutex); pipe = manager; }
         if (pipe) { pipe->setDataOverride(std::make_shared<OperationData>(), true); }
     }
-    void deliver(const Pending &pending, const std::shared_ptr<OperationData> &reply) {
+    void deliver(const Pending &pending, const std::shared_ptr<OperationData> &reply,
+                 const CallFailure &failure = {}) {
         auto data = std::make_shared<ReplyData>();
         data->closure = pending.command->closure;
         data->index = pending.command->index;
         data->reply = reply;
+        data->failure = failure;
         navi::AsyncPipePtr pipe;
         {
             autil::ScopedLock lock(mutex);
@@ -338,7 +342,7 @@ void ChannelR::receive(const std::string &id, uint64_t generation, const std::sh
     _impl->deliver(pending, reply);
 }
 
-void ChannelR::closed(const std::string &id, uint64_t generation) {
+void ChannelR::closed(const std::string &id, uint64_t generation, int32_t naviError) {
     std::map<uint64_t, Pending> pending;
     {
         autil::ScopedLock lock(_impl->mutex);
@@ -354,7 +358,7 @@ void ChannelR::closed(const std::string &id, uint64_t generation) {
         pending.swap(session.pending);
     }
     for (auto &entry : pending) {
-        _impl->deliver(entry.second, nullptr);
+        _impl->deliver(entry.second, nullptr, {CallFailureReason::STREAM_CLOSED, naviError});
     }
     _impl->wake();
 }
@@ -542,7 +546,7 @@ public:
         if (_pipe->getData(input, eof) && input) {
             auto reply = std::dynamic_pointer_cast<ReplyData>(input);
             if (!reply || !reply->closure) { return navi::EC_ABORT; }
-            try { reply->closure->run(reply->index, reply->reply); }
+            try { reply->dispatch(); }
             catch (...) { NAVI_KERNEL_LOG(ERROR, "cache call closure threw"); }
         }
         if (eof) { return ctx.setOutput(0, nullptr, true) ? navi::EC_NONE : navi::EC_ABORT; }

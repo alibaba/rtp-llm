@@ -34,7 +34,7 @@ public:
     bool refresh();
     bool install(const std::string &id, uint64_t generation, const navi::AsyncPipePtr &pipe);
     void receive(const std::string &id, uint64_t generation, const std::shared_ptr<OperationData> &reply);
-    void closed(const std::string &id, uint64_t generation);
+    void closed(const std::string &id, uint64_t generation, int32_t naviError = 0);
 
 private:
     std::shared_ptr<ChannelR> self();

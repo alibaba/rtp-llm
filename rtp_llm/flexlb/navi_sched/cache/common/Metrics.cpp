@@ -178,6 +178,18 @@ void reportOperation(const kmonitor::MetricsReporterPtr &reporter, uint32_t acti
     }
 }
 
+void reportCallFailure(const kmonitor::MetricsReporterPtr &reporter, uint32_t action,
+                       const CallFailure &failure) {
+    if (!reporter) { return; }
+    if (action == 6) { action = 1; }
+    if (action == 7) { action = 3; }
+    const auto reason = failure.reason == CallFailureReason::NONE ? CallFailureReason::UNKNOWN : failure.reason;
+    const kmonitor::MetricsTags tags(std::map<std::string, std::string>{
+        {"operation", std::to_string(action)}, {"status", "100"},
+        {"failure_reason", callFailureReasonName(reason)}, {"navi_ec", std::to_string(failure.naviError)}});
+    reporter->report(1, "cache.call_failure_qps", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
+}
+
 void reportClientOperation(const kmonitor::MetricsReporterPtr &reporter, uint32_t action,
                            uint32_t status, size_t bytes, double latencyMs) {
     if (!reporter) { return; }

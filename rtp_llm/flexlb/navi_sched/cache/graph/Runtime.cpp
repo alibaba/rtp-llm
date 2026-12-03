@@ -4,6 +4,7 @@
 #include <vipclient.h>
 
 #include "graph/Runtime.h"
+#include "data/BlockingCall.h"
 #include "autil/Scope.h"
 #include "autil/TimeUtility.h"
 #include "kmonitor/client/MetricsReporterR.h"
@@ -18,38 +19,7 @@
 
 namespace navi_sched {
 namespace cache {
-namespace {
-// Application-owned closure. Waiting is confined to Runtime::call's caller;
-// Resources only route DataPtrs and kernels only invoke run().
-class BlockingCall : public CallClosure {
-public:
-    explicit BlockingCall(size_t count) : replies(count), remaining(count) {}
-    void run(size_t index, const std::shared_ptr<OperationData> &reply) override {
-        autil::ScopedLock lock(condition);
-        if (retired || index >= replies.size() || delivered.count(index)) { return; }
-        delivered.insert(index);
-        replies[index] = reply;
-        --remaining;
-        condition.broadcast();
-    }
-    std::vector<std::shared_ptr<OperationData>> wait(int64_t deadline) {
-        autil::ScopedLock lock(condition);
-        while (remaining) {
-            const auto duration = deadline - autil::TimeUtility::monotonicTimeUs();
-            if (duration <= 0) { break; }
-            condition.wait(duration);
-        }
-        retired = true;
-        return std::move(replies);
-    }
-private:
-    autil::ThreadCond condition;
-    std::vector<std::shared_ptr<OperationData>> replies;
-    std::set<size_t> delivered;
-    size_t remaining;
-    bool retired = false;
-};
-} // namespace
+
 Runtime::Runtime() = default;
 Runtime::~Runtime() { stop(); }
 void Runtime::start(const std::string &name, const std::string &biz, const std::string &config,
@@ -264,7 +234,8 @@ std::vector<std::shared_ptr<OperationData>> Runtime::call(
     const auto begin = autil::TimeUtility::monotonicTimeUs();
     auto closure = std::make_shared<BlockingCall>(nodes.size());
     const auto tickets = channels->submit(nodes, requests, closure);
-    auto replies = closure->wait(deadline);
+    auto outcome = closure->wait(deadline);
+    auto &replies = outcome.replies;
     const auto latencyMs = (autil::TimeUtility::monotonicTimeUs() - begin) / 1000.0;
     for (size_t index = 0; index < replies.size(); ++index) {
         const auto &reply = replies[index];
@@ -272,9 +243,13 @@ std::vector<std::shared_ptr<OperationData>> Runtime::call(
                         reply ? reply->status : 100,
                         reply && reply->status == 0 ? requests[index]->bytes.size() + reply->bytes.size() : 0,
                         latencyMs);
+        if (!reply) {
+            reportCallFailure(_metrics.events, static_cast<uint32_t>(requests[index]->action),
+                              outcome.failures[index]);
+        }
     }
     channels->cancel(tickets);
-    return replies;
+    return std::move(outcome.replies);
 }
 
 } // namespace cache
