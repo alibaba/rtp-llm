@@ -36,7 +36,7 @@ from rtp_llm.models_py.modules.minimax_m3pro.moe import (
 from rtp_llm.models_py.modules.minimax_m3pro.runtime_metadata import (
     build_runtime_metadata,
 )
-from rtp_llm.ops import DeviceResourceConfig, MoeConfig, ParallelismConfig, RoleType
+from rtp_llm.ops import MoeConfig, ParallelismConfig, RoleType
 from rtp_llm.ops.compute_ops import PyModelInitResources, PyModelInputs, PyModelOutputs
 from rtp_llm.utils.model_weight import W
 
