@@ -104,7 +104,7 @@ class CPSourceCohortPlanCPU(unittest.TestCase):
                 tiles = STREAM._prefill_projected_x_cohorts(
                     x,
                     cp,
-                    [(0, 2, 0, 8)],
+                    [(0, 2, 0, 8, None)],
                     [weight],
                     direct_map=True,
                     resources=resources,
@@ -128,7 +128,7 @@ class CPSourceCohortPlanCPU(unittest.TestCase):
         cp = types.SimpleNamespace(
             cp_size=4, cp_rank=0, chunk_length=4, unpad_restore=torch.arange(16)
         )
-        cohorts = [(0, 2, 0, 8), (2, 4, 8, 16)]
+        cohorts = [(0, 2, 0, 8, None), (2, 4, 8, 16, None)]
 
         def gather(send, _, gathered):
             for shard in gathered.chunk(4)[1:]:
@@ -261,7 +261,7 @@ class CPSourceCohortPlanCPU(unittest.TestCase):
                 all(
                     cp_size * (local_end - local_start) * 4096
                     <= STREAM._CP_SOURCE_RECEIVE_BYTES
-                    for local_start, local_end, _, _ in plan
+                    for local_start, local_end, _, _, _ in plan
                 )
             )
 
@@ -312,6 +312,7 @@ class CPSourceCohortPlanCPU(unittest.TestCase):
                     local_end,
                     global_start,
                     global_end,
+                    owner,
                 ) in enumerate(plan):
                     self.assertGreater(local_end, local_start)
                     self.assertGreater(global_end, global_start)
@@ -330,6 +331,10 @@ class CPSourceCohortPlanCPU(unittest.TestCase):
                         fresh = position - request_start
                         half = chunks[request] // 2
                         segment, offset = divmod(fresh, half)
+                        if owner is not None:
+                            self.assertEqual(
+                                owner, min(segment, 2 * cp.cp_size - 1 - segment)
+                            )
                         local = local_starts[request] + offset
                         if segment >= cp.cp_size:
                             local += half
@@ -357,7 +362,7 @@ class CPSourceCohortPlanCPU(unittest.TestCase):
                     self.assertEqual(plan[0][2], 0)
                     self.assertEqual(plan[-1][3], length)
                     self.assertTrue(all(a[3] == b[2] for a, b in zip(plan, plan[1:])))
-                    for local_begin, local_end, global_begin, global_end in plan:
+                    for local_begin, local_end, global_begin, global_end, _ in plan:
                         self.assertLessEqual(
                             4 * (local_end - local_begin) * row_bytes,
                             STREAM._CP_SOURCE_RECEIVE_BYTES,
@@ -392,6 +397,28 @@ class CPSourceCohortPlanCPU(unittest.TestCase):
                             [(a, b) for a, b, _ in tiles],
                             source_ranges,
                         )
+
+    def test_mixed_owner_boundary_keeps_legacy_projection_group(self):
+        cp, _, _ = _case((163848, 32768))
+        cohorts = STREAM._prefill_x_cohort_plan(cp, projected_row_bytes=4096)
+        groups, broadcasts = STREAM._prefill_source_groups(
+            cohorts, max_local_rows=20480, broadcast_row_bytes=4096
+        )
+        first, stop, owner = groups[-1]
+        self.assertEqual([cohort[4] for cohort in cohorts[first:stop]], [0, None])
+        self.assertEqual(cohorts[stop - 1][1] - cohorts[first][0], 8193)
+        self.assertIsNone(owner)
+        self.assertTrue(broadcasts)
+        self.assertNotIn(len(groups) - 1, broadcasts)
+
+    def test_ordinary_ag_has_no_broadcast_plan(self):
+        cp, _, _ = _case((5120,) * 32)
+        cohorts = STREAM._prefill_x_cohort_plan(cp, projected_row_bytes=4096)
+        groups, broadcasts = STREAM._prefill_source_groups(
+            cohorts, max_local_rows=20480, broadcast_row_bytes=4096
+        )
+        self.assertEqual(groups, [(0, 1, None), (1, 2, None)])
+        self.assertIsNone(broadcasts)
 
     def test_replay_layout_is_rejected_before_collective(self):
         cp, _, _ = _case((129, 1024))
