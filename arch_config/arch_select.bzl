@@ -140,7 +140,7 @@ def subscribe_deps():
         }),
     )
 
-_M3PRO_FMHA_REQUIREMENT = "fmha-sm100[main-prefill,main-decode,main-scores] @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/fmha_sm100/fmha_sm100-0.1.1+a3e585f.cu132-py3-none-any.whl#sha256=bea6c47560d31a27e3640dc45e7c0a671e8bdec2ca4f32581d7818f3025309e8"
+_M3PRO_FMHA_REQUIREMENT = "fmha-sm100[main-prefill,main-decode,main-scores] @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/fmha_sm100/fmha_sm100-0.1.1+31c1f21.cu132-py3-none-any.whl#sha256=be881a73fc05270955d640a9836302ffb068d390ec7e65723c8f5f43c6cdfb4b"
 _M3PRO_GC_MOE_REQUIREMENT = "gc-moe @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/gc_moe/gc_moe-0.8.0+b68a8a6.cu132-py3-none-any.whl#sha256=bae911946abce4f1f1f7591cd728bc0cd5b5afcb6cb98e24f7309d20a01aeba0"
 
 # Keep the release metadata aligned with both CUDA 13 requirements locks.
