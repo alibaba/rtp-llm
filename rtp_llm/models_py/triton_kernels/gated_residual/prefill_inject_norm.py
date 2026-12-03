@@ -6,7 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
-from rtp_llm.models_py.triton_kernels.gated_residual.norm import norm_fp8_scale
+from rtp_llm.models_py.triton_kernels.gated_residual.norm import _norm_fp8_scale
 
 
 @triton.jit
@@ -51,13 +51,10 @@ def _hc_prefill_inject_norm(
         tl.store(AMAX + row * 4 + group, tl.max(absolute, 0))
 
 
-def _inject_grouped_norm(x, sublayer, gates, gamma, eps=1e-6, *, collect_scale=True):
+def _inject_grouped_norm(x, sublayer, gates, gamma, eps, collect):
     rows = x.numel() // 10240
     residual = torch.empty_like(x)
     norm = torch.empty_like(x)
-    collect = collect_scale and (
-        7 <= rows <= 32 or 4093 <= rows <= 4096 or 8192 <= rows <= 16384
-    )
     partial = (
         torch.empty(rows * 4, device=x.device, dtype=torch.float32)
         if collect
@@ -77,14 +74,11 @@ def _inject_grouped_norm(x, sublayer, gates, gamma, eps=1e-6, *, collect_scale=T
         num_warps=4,
         enable_fp_fusion=True,
     )
-    scale = None
-    if collect:
-        scale = norm_fp8_scale(partial)
-    return residual, norm, scale
+    return residual, norm, partial if collect else None
 
 
-def try_inject_grouped_norm(x, sublayer, gates, gamma, eps, *, collect_scale=True):
-    if not (
+def _supported(x, sublayer, gates, gamma, eps):
+    return (
         x.is_cuda
         and torch.version.hip is None
         and x.ndim >= 2
@@ -92,7 +86,7 @@ def try_inject_grouped_norm(x, sublayer, gates, gamma, eps, *, collect_scale=Tru
         and sublayer.shape == (*x.shape[:-1], 2560)
         and gates.shape == (*x.shape[:-1], 4)
         and gamma.shape == (10240,)
-        and (1 <= x.numel() // 10240 <= 1024 or 4093 <= x.numel() // 10240 <= 16384)
+        and (1 <= x.numel() // 10240 <= 1024 or 4093 <= x.numel() // 10240 <= 49152)
         and all(
             t.dtype == torch.bfloat16
             and t.device == x.device
@@ -104,8 +98,59 @@ def try_inject_grouped_norm(x, sublayer, gates, gamma, eps, *, collect_scale=Tru
         and math.isfinite(eps)
         and eps >= 0
         and torch.cuda.get_device_capability(x.device) == (12, 0)
+    )
+
+
+def try_inject_grouped_norm(x, sublayer, gates, gamma, eps, *, collect_scale=True):
+    if not _supported(x, sublayer, gates, gamma, eps):
+        return None
+    rows = x.numel() // 10240
+    collect = collect_scale and (
+        7 <= rows <= 32 or 4093 <= rows <= 4096 or 8192 <= rows <= 16384
+    )
+    residual, norm, partial = _inject_grouped_norm(
+        x, sublayer, gates, gamma, eps, collect
+    )
+    scale = None
+    if collect:
+        scale = torch.empty(1, device=x.device, dtype=torch.float32)
+        _norm_fp8_scale[(1,)](
+            partial,
+            scale,
+            N=rows * 4,
+            BLOCK=triton.next_power_of_2(rows * 4),
+            num_warps=4 if rows < 4096 else 16,
+        )
+    return residual, norm, scale
+
+
+def try_inject_quantized_norm(x, sublayer, gates, gamma, eps):
+    """Produce BF16 residual/norm and the FP8 HC down input in two launches."""
+    if (
+        x.ndim != 2
+        or not 1 <= x.shape[0] <= 64
+        or not _supported(x, sublayer, gates, gamma, eps)
     ):
         return None
-    return _inject_grouped_norm(
-        x, sublayer, gates, gamma, eps, collect_scale=collect_scale
+    from rtp_llm.models_py.triton_kernels.common.silu_fp8_quant import _partial_quant
+
+    rows = x.shape[0]
+    residual, norm, partial = _inject_grouped_norm(x, sublayer, gates, gamma, eps, True)
+    quant = torch.empty(
+        (triton.cdiv(rows, 16) * 16, 10240), device=x.device, dtype=torch.float8_e4m3fn
     )
+    scale = torch.empty(1, device=x.device, dtype=torch.float32)
+    _partial_quant[(triton.cdiv(quant.numel(), 1024),)](
+        norm,
+        partial,
+        quant,
+        scale,
+        N=norm.numel(),
+        OUT=quant.numel(),
+        PARTS=rows * 4,
+        PTILE=triton.next_power_of_2(rows * 4),
+        BLOCK=1024,
+        num_warps=4,
+        enable_fp_fusion=False,
+    )
+    return residual, norm, quant, scale

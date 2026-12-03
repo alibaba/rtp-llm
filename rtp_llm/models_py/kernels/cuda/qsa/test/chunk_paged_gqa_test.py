@@ -175,6 +175,36 @@ class ChunkPagedGqaTest(unittest.TestCase):
         torch.testing.assert_close(actual, torch.zeros_like(actual), rtol=0, atol=0)
         graph.reset()
 
+    def test_gated_windows_cross_request_boundaries(self):
+        args = list(self.fixture(True))
+        q, cache, table, lengths, selected, scale = args
+        batch, heads, queries, dim = q.shape
+        # The writer returns Q sliced out of packed token-major QKV.
+        packed = q.new_empty((batch, queries, heads + 2, dim))
+        args[0] = packed[:, :, :heads].transpose(1, 2)
+        args[0].copy_(q)
+        gate = torch.randn((batch, queries, heads, dim), dtype=q.dtype, device=q.device)
+        per_request = [
+            self.run_attention(
+                (
+                    q[i : i + 1],
+                    cache,
+                    table[i : i + 1],
+                    lengths[i : i + 1],
+                    selected[i : i + 1],
+                    scale,
+                )
+            )
+            for i in range(batch)
+        ]
+        expected = torch.cat(per_request) * torch.sigmoid(gate.transpose(1, 2))
+        with patch(
+            "rtp_llm.models_py.kernels.cuda.qsa.chunk_paged_gqa._SLOT_WINDOW_ROWS", 11
+        ):
+            actual = self.run_attention(args, output_gate=gate)
+        self.assertTrue(actual.transpose(1, 2).is_contiguous())
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
     def test_trusted_path_skips_redundant_value_scan_and_keeps_shape_checks(self):
         args = self.fixture(True)
         expected = self.run_attention(args)

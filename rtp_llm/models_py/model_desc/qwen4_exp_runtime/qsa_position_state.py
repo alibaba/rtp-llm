@@ -12,6 +12,7 @@ from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer import (
 from rtp_llm.models_py.modules.qwen4_exp.qsa.validation import DeviceChecks
 
 from .qsa_cache_views import _block_table, _typed_2d_pool
+from .step_metadata import rope_config_signature
 
 
 def _tensor_key(tensor):
@@ -40,6 +41,7 @@ class _PositionGeometry:
     invalid: torch.Tensor | None
     checked_by: DeviceChecks | None = None
     group_lookup: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    groups_all_current: bool | None = None
     undo_slots: torch.Tensor | None = None
     rope_cache: dict = field(default_factory=dict)
 
@@ -259,10 +261,12 @@ class QSAPositionState:
         saved = self.pool.flatten(0, 1)[slots]
         return torch.where(in_current[:, None], current, saved)
 
-    def group_rope_inputs(self, config, dtype=torch.bfloat16, *, frequency=None):
+    def group_rope_inputs(
+        self, config, dtype=torch.bfloat16, *, frequency=None, eager_prefill=False
+    ):
         g = self.geometry
         if (
-            self.is_graph
+            (self.is_graph or eager_prefill)
             and self.pool.is_cuda
             and torch.version.hip is None
             and torch.cuda.get_device_capability(self.pool.device) == (12, 0)
@@ -313,30 +317,29 @@ class QSAPositionState:
             )
         return g.rope_cache[key]
 
-    def rope(self, config, *, group=False, dtype=torch.bfloat16):
+    def groups_in_current_chunk(self):
+        _, in_current, _ = self._group_lookup()
+        return in_current.all()
+
+    def rope(self, config, *, group=False, dtype=torch.bfloat16, eager_prefill=False):
         g = self.geometry
-        key = (
-            str(config.style),
-            config.dim,
-            config.base,
-            getattr(config, "scale", 1.0),
-            config.index_factor,
-            getattr(config, "mrope_dim1", 0),
-            getattr(config, "mrope_dim2", 0),
-            getattr(config, "mrope_dim3", 0),
-            getattr(config, "mrope_interleaved", False),
-            dtype,
-        )
-        if not group and key in g.rope_cache:
+        share = not group or g.groups_all_current is True
+        key = (group, rope_config_signature(config), dtype, self.pool.device)
+        if share and key in g.rope_cache:
             return g.rope_cache[key]
-        if group:
-            inputs = self.group_rope_inputs(config, dtype)
+        if not group:
+            positions = g.positions
+        elif share:
+            positions = self._group_lookup()[2]
+        else:
+            inputs = self.group_rope_inputs(config, dtype, eager_prefill=eager_prefill)
             if inputs is not None:
                 from rtp_llm.models_py.kernels.cuda.qsa.position_state import (
                     group_position_rope,
                 )
 
                 return group_position_rope(*inputs)
+            positions = self.group_positions()
         if self.is_target_graph and self.pool.is_cuda:
             from rtp_llm.models_py.kernels.cuda.qsa.rope_triton import (
                 try_build_group_mrope,
@@ -366,7 +369,6 @@ class QSAPositionState:
                 if fused is not None:
                     g.rope_cache[key] = fused
                     return fused
-        positions = self.group_positions() if group else g.positions
         result = build_qsa_rope(
             positions.reshape(-1),
             config,
@@ -374,7 +376,7 @@ class QSAPositionState:
             dtype=dtype,
             device=self.pool.device,
         )
-        if not group:
+        if share:
             g.rope_cache[key] = result
         return result
 

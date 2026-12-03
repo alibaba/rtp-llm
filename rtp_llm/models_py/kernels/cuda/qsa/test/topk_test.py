@@ -81,6 +81,29 @@ class QsaTopkTritonTest(unittest.TestCase):
                 self.assertIsNotNone(actual)
                 torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
+    def test_wide_premasked_decode_keeps_native_order_and_partial_tails(self):
+        columns = 32769
+        scores = torch.randint(-8, 9, (8, columns), device="cuda").float()
+        lengths = torch.tensor(
+            [0, 3, 2049, 8192, 8703, 10240, 10751, columns * 4],
+            device="cuda",
+            dtype=torch.int32,
+        )
+        scores[2:, :4] = torch.tensor(
+            [torch.nan, torch.inf, -torch.inf, -0.0], device="cuda"
+        )
+        scores.masked_fill_(
+            torch.arange(columns, device="cuda") >= lengths[:, None] // 4, -torch.inf
+        )
+        options = dict(compress_ratio=4, token_budget=2048)
+        self.assertIsNone(try_select_qsa_tokens(scores, lengths, **options))
+        selected = try_select_qsa_tokens(
+            scores, lengths, scores_are_masked=True, **options
+        )
+        torch.testing.assert_close(
+            selected, self.reference(scores, lengths), atol=0, rtol=0
+        )
+
     def test_graph_replay_refreshes_strided_scores_and_lengths(self):
         scores = torch.randn(17, 2048, device="cuda")[:, ::2]
         lengths = torch.full((34,), 4096, device="cuda", dtype=torch.int32)[::2]

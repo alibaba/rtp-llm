@@ -565,6 +565,57 @@ class TmaPrefillTest(unittest.TestCase):
             with self.subTest(changes=list(changes)):
                 self.assertIsNone(run(**changes))
 
+    def test_uniform_long_prefix_uses_one_gated_chunk_batch(self):
+        from rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha import (
+            sparse_paged_gqa_attn,
+        )
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.fmha_plans import (
+            IncrementalPrefillInputs,
+            _PrefillRequests,
+        )
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.sparse_gqa_impl import (
+            SparseGqaFmhaImpl,
+        )
+
+        lengths, prefixes = [17, 17], [6144, 7168]
+        q, backing, cache, table, ids, scale, cu, pd = self._paged_batch_case(
+            3, lengths, prefixes, True
+        )
+        visible = (
+            pd[:, None] + torch.arange(1, 18, device=q.device, dtype=torch.int32)
+        ).flatten()
+        plan = IncrementalPrefillInputs(
+            2,
+            34,
+            table,
+            128,
+            _PrefillRequests(lengths, prefixes, visible, ids),
+            ids,
+            pd,
+            cu,
+            visible,
+        )
+        layer = SimpleNamespace(kv_cache_base=backing, kv_scale_base=scale)
+        impl = object.__new__(SparseGqaFmhaImpl)
+        impl.head_num, impl.kv_head_num, impl.head_dim, impl.q_width = 3, 1, 256, 768
+        impl.attn_configs = SimpleNamespace(kernel_tokens_per_block=128)
+        gate = torch.randn(q.shape, dtype=q.dtype, device=q.device)
+        with patch(
+            "rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha.sparse_paged_gqa_attn",
+            wraps=sparse_paged_gqa_attn,
+        ) as fmha:
+            actual = impl._try_uniform_chunk_prefill(q, layer, plan, gate)
+        fmha.assert_called_once()
+        self.assertEqual(fmha.call_args.args[0].data_ptr(), q.data_ptr())
+        self.assertEqual(
+            fmha.call_args.kwargs["output_gate"].data_ptr(), gate.data_ptr()
+        )
+        expected = (
+            self._paged_batch_reference(q, cache, table, ids, lengths, prefixes, scale)
+            * gate.sigmoid()
+        )
+        torch.testing.assert_close(actual, expected, atol=0.0078125, rtol=0.008)
+
     def test_batched_paged_runtime_requires_trusted_selection_and_plan(self):
         from rtp_llm.models_py.modules.qwen4_exp.qsa import sparse_gqa_impl
         from rtp_llm.models_py.modules.qwen4_exp.qsa.fmha_plans import (
@@ -652,6 +703,7 @@ class TmaPrefillTest(unittest.TestCase):
         impl.head_num, impl.kv_head_num, impl.head_dim, impl.q_width = 12, 1, 256, 3072
         impl.kv_width = 256
         impl.is_prefill, impl.is_target_verify, impl._is_mtp_draft = True, False, False
+        impl._model_prefill_geometry = None
         impl.attn_configs = SimpleNamespace(
             indexer_topk=512, kernel_tokens_per_block=128
         )

@@ -5,6 +5,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from rtp_llm.models_py.modules.base.common.fp8_linear import (
+    Fp8Linear,
     dense_projection,
     make_projection,
 )
@@ -188,11 +189,19 @@ class GatedResidual(nn.Module):
         sublayer_out: torch.Tensor,
         inject_weights: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        if (
-            not self._has_forward_hooks()
-            and self.down_projection is not None
-            and self.down_projection.use_scaled_mm
-            and tuple(self.down_projection.weight.shape) == (320, 10240)
+        if not self._has_forward_hooks() and (
+            (
+                self.down_projection is not None
+                and self.down_projection.use_scaled_mm
+                and tuple(self.down_projection.weight.shape) == (320, 10240)
+            )
+            or (
+                self.down_projection is None
+                and self.hc_mult == 4
+                and self.hidden_size == 2560
+                and hyper_input.ndim == 2
+                and 32768 < hyper_input.shape[0] <= 49152
+            )
         ):
             from rtp_llm.models_py.triton_kernels.gated_residual.prefill_inject_norm import (
                 try_inject_grouped_norm,
@@ -229,30 +238,57 @@ class GatedResidual(nn.Module):
         return None
 
     def _forward_normed(
-        self, hyper_input: torch.Tensor, normed: torch.Tensor, *, down_input_scale=None
+        self,
+        hyper_input: torch.Tensor,
+        normed: torch.Tensor,
+        *,
+        down_input_scale=None,
+        down=None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         inject_weights = None
-        projected = self._project_down_inject(normed)
+        projected = self._project_down_inject(normed) if down is None else None
         if projected is not None:
             mix, inject_weights = projected
         else:
-            down = (
-                dense_projection(normed, self.mix_down, self.down_projection)
-                if down_input_scale is None
-                else self.down_projection(normed, input_scale=down_input_scale)
-            )
+            if down is None:
+                down = (
+                    dense_projection(normed, self.mix_down, self.down_projection)
+                    if down_input_scale is None
+                    else self.down_projection(normed, input_scale=down_input_scale)
+                )
             fused = None
-            if (
-                self.inject_projection is not None
-                and self.inject_projection.compute_weight is not None
+            inject_weight = None
+            if self.inject_projection is not None:
+                inject_weight = self.inject_projection.compute_weight
+            elif normed.ndim == 2 and (
+                4 <= normed.shape[0] <= 32 or normed.shape[0] == 64
             ):
+                # Some checkpoints store the four injection rows directly in BF16.
+                inject_weight = self.inject
+            if inject_weight is not None:
                 from rtp_llm.models_py.triton_kernels.gated_residual.splitk_inject import (
                     try_splitk_down_inject,
+                    try_splitk_up_mix,
                 )
 
-                fused = try_splitk_down_inject(
-                    normed, self.inject_projection.compute_weight, down
-                )
+                up = self.up_projection
+                if (
+                    self.hc_mult == 4
+                    and type(up) is Fp8Linear
+                    and up.bias is None
+                    and up.role in ("DECODE", "PDFUSION")
+                    and not self._has_forward_hooks()
+                    and not up._forward_pre_hooks
+                    and not up._forward_hooks
+                    and "forward" not in up.__dict__
+                ):
+                    mixed_gate = try_splitk_up_mix(
+                        normed, inject_weight, down, up.weight, up.scale
+                    )
+                    if mixed_gate is not None:
+                        mixed, gate = mixed_gate
+                        return mixed, hyper_input, gate
+                fused = try_splitk_down_inject(normed, inject_weight, down)
             if (
                 fused is None
                 and self.hc_mult == 4
@@ -294,6 +330,12 @@ class GatedResidual(nn.Module):
             mixed = try_fp8_prefill_up_mix(
                 mix, up.weight, up.scale, normed, self.hc_mult
             )
+        if up is None and mix.dim() == 2 and mix.shape[0] > 32768:
+            from rtp_llm.models_py.triton_kernels.gated_residual.mix import (
+                try_large_bf16_up_mix,
+            )
+
+            mixed = try_large_bf16_up_mix(mix, self.mix_up, normed, self.hc_mult)
         if mixed is None:
             mix_logits = dense_projection(mix, self.mix_up, self.up_projection)
             if normed.is_cuda and torch.version.hip is None:

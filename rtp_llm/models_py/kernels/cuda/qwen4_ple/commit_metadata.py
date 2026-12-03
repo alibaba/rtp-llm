@@ -97,5 +97,30 @@ def _resolve_accepted_pair(
     state_dup = tl.sum(tl.sum(state_dup_mask.to(tl.int32), 1), 0) > 0
     ctx_dup_mask = pair & (ctx_block[:, None] == ctx_block[None, :])
     ctx_dup = tl.sum(tl.sum(ctx_dup_mask.to(tl.int32), 1), 0) > 0
-    tl.store(OUT, invalid | state_invalid | ctx_invalid | state_dup | ctx_dup)
+    verdict = (invalid | state_invalid | ctx_invalid | state_dup | ctx_dup).to(tl.int32)
+    if SINGLE_BOUNDARY:
+        # Q <= PAGE. A completed interior page immediately precedes the final
+        # page. Starting on a boundary uses the initial state (offset zero).
+        until_boundary = (PAGE - prefix % PAGE) % PAGE
+        crossed = live & (until_boundary < safe_accepted)
+        boundary_page = page - 1
+        sb = _boundary_block(
+            STATE_TABLE, row, boundary_page, crossed, state_block, SC, SR, SS, SP
+        )
+        cb = _boundary_block(
+            CTX_TABLE, row, boundary_page, crossed, ctx_block, CC, CR, CS, CP
+        )
+        tl.store(
+            OUT + 10 + 3 * B + row,
+            tl.where(crossed, until_boundary, safe_accepted),
+            live,
+        )
+        tl.store(OUT + 10 + 4 * B + row, sb, live)
+        tl.store(OUT + 10 + 5 * B + row, cb, live)
+        distinct = (
+            tl.sum((live & ((sb != state_block) | (cb != ctx_block))).to(tl.int32), 0)
+            > 0
+        )
+        verdict |= distinct.to(tl.int32) << 1
+    tl.store(OUT, verdict)
     tl.store(OUT + 1, invalid)

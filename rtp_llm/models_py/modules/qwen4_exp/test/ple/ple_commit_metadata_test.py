@@ -133,7 +133,25 @@ class PLECommitMetadataTest(unittest.TestCase):
         resolution = self.begin(transaction, accept_len)
         self.assertIsNone(resolution)
 
-    def test_repeated_resolution_reuses_channel(self):
+    def test_outstanding_resolutions_keep_their_own_verdict(self):
+        transaction, _, _, _ = self.fixture()
+        ready = self.begin(transaction, self.accept([1, 2, 3, 1]))
+        failed = self.begin(transaction, self.accept([1, 99, 3, 1]))
+        failed.stream.synchronize()
+        ready.verify()
+        with self.assertRaisesRegex(RuntimeError, "accept_len must be in"):
+            failed.verify()
+
+    def test_graph_resolves_one_boundary_for_small_and_large_batches(self):
+        for batch in (2, 4, 8, 16):
+            transaction, _, _, _ = self.fixture(batch=batch, query=4, table_cols=batch)
+            for graph in (False, True):
+                transaction.graph_key = batch if graph else None
+                resolution = self.begin(transaction, self.accept([1] * batch))
+                self.assertEqual(resolution.boundary_slot is not None, graph)
+                resolution.verify()
+
+    def test_repeated_resolution(self):
         transaction, _, _, _ = self.fixture()
         for _ in range(3):
             resolution = self.begin(transaction, self.accept([1, 2, 3, 1]))

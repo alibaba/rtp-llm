@@ -26,23 +26,20 @@ _CUDA_SOURCE = Path(__file__).with_name("topk.cuh").read_text()
 
 
 def is_supported(scores, lengths):
-    decode = (
-        scores.ndim == 2
-        and 1 <= scores.shape[0] <= 32
-        and (2047 <= scores.shape[1] <= 2176 or 4095 <= scores.shape[1] <= 4352)
-    )
-    large_prefill = (
-        scores.ndim == 2
-        and 2144 < scores.shape[1] <= 16384
-        and 1 <= scores.shape[0] <= 8192
-    )
+    if scores.ndim != 2:
+        return False
+    rows, columns = scores.shape
+    decode = 1 <= rows <= 32 and (2047 <= columns <= 2176 or 4095 <= columns <= 4352)
+    large_prefill = 2144 < columns <= 16384 and 1 <= rows <= 8192
+    # One, two or four 2K suffixes in a paged 8K context. Native TopK
+    # otherwise runs several radix-selection passes before token expansion.
+    prefix_prefill = columns == 2048 and rows in (2048, 4096, 8192)
     return (
         scores.is_cuda
         and torch.version.hip is None
         and torch.version.git_version == _TORCH_GIT
         and scores.dtype == torch.float32
-        and scores.ndim == 2
-        and (large_prefill or decode)
+        and (large_prefill or prefix_prefill or decode)
         and scores.is_contiguous()
         and lengths.dtype == torch.int32
         and lengths.shape == (scores.shape[0],)

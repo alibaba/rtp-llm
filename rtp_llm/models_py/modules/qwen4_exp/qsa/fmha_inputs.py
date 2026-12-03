@@ -12,7 +12,11 @@ from .fmha_plans import (
     PrefillRequest,
     _PrefillRequests,
 )
-from .fmha_validation import _validate_main_cache_layout, consume_main_geometry
+from .fmha_validation import (
+    _validate_main_cache_layout,
+    consume_main_geometry,
+    matching_model_prefill_geometry,
+)
 
 
 def _prepare_paged_inputs(
@@ -246,13 +250,19 @@ def _prepare_incremental_prefill_inputs(
     qkv: torch.Tensor,
     kv_cache: Optional[LayerKVCache],
     selected_indices: torch.Tensor,
+    *,
+    prefix_reuse_confirmed: bool = False,
 ) -> IncrementalPrefillInputs:
     """Build ragged per-request paged plans before the production writer."""
     prefixes = self.attn_inputs.prefix_lengths
     if (
         not self.is_prefill
         or self.is_target_verify
-        or (prefixes.device.type == "cpu" and not self._is_prefix_reuse_prefill())
+        or (
+            not prefix_reuse_confirmed
+            and prefixes.device.type == "cpu"
+            and not self._has_nonzero_prefill_prefix()
+        )
     ):
         raise RuntimeError("qwen4_exp incremental prefill requires an explicit prefix")
     if qkv.dim() != 2:
@@ -273,7 +283,6 @@ def _prepare_incremental_prefill_inputs(
         )
 
     input_lengths = self.attn_inputs.input_lengths
-    prefixes = self.attn_inputs.prefix_lengths
     if input_lengths.dim() != 1 or prefixes.dim() != 1:
         raise ValueError(
             "qwen4_exp incremental prefill lengths and prefixes must be rank 1"
@@ -300,10 +309,11 @@ def _prepare_incremental_prefill_inputs(
     )
     prefixes_wide = prefixes.to(device=qkv.device, dtype=torch.int64, non_blocking=True)
     checks = DeviceChecks()
-    checks.add(
-        ~(prefixes_wide != 0).any(),
-        "qwen4_exp incremental prefill requires an explicit prefix",
-    )
+    if not prefix_reuse_confirmed and prefixes.device.type != "cpu":
+        checks.add(
+            ~(prefixes_wide != 0).any(),
+            "qwen4_exp incremental prefill requires an explicit prefix",
+        )
     checks.add(
         (lengths_device <= 0).any(),
         "qwen4_exp incremental prefill input lengths must be positive",
@@ -387,6 +397,7 @@ def _prepare_incremental_prefill_inputs(
     # Partition data and every verdict cross the device/host boundary together.
     cu_host = checks.verify(expected_cu)
     prefixes_device = prefixes_wide.to(torch.int32)
+    visible = visible.to(torch.int32)
     prefix_host = prefixes.tolist() if prefixes.device.type == "cpu" else None
     requests = []
     for request_idx in range(batch):
@@ -395,7 +406,7 @@ def _prepare_incremental_prefill_inputs(
             PrefillRequest(
                 start,
                 end,
-                visible[None, start:end].to(torch.int32).contiguous(),
+                visible[None, start:end],
                 selected_indices[None, start:end].contiguous(),
                 None if prefix_host is None else int(prefix_host[request_idx]),
             )
@@ -410,22 +421,17 @@ def _prepare_incremental_prefill_inputs(
         prefixes_device,
         cu_seqlens,
         partition_validated=True,
+        visible_lengths=visible,
     )
 
 
 def _try_prepare_host_incremental_prefill(
     self, qkv, cache, selected, lengths, prefixes
 ):
-    """Derive request offsets on CPU and validate the device partition once.
-
-    All device contents are checked for this invocation. Nothing is cached across
-    layers or calls; in-place metadata updates still take effect before KV writes.
-    """
+    """Validate the device partition using the current host lengths."""
     from rtp_llm.models_py.kernels.cuda.qsa.prefill_validation import (
         validate_prefill_inputs,
     )
-
-    from .fmha_validation import _validate_main_cache_layout
 
     cu = self.attn_inputs.cu_seqlens_device
     tokens = int(qkv.shape[0])
@@ -441,33 +447,48 @@ def _try_prepare_host_incremental_prefill(
         and cu.is_contiguous()
         and selected.ndim == 2
         and selected.shape[0] == tokens
-        and selected.shape[1] > 0
-        and selected.shape[1] <= 8192
+        and 0 < selected.shape[1] <= 8192
         and selected.dtype == torch.int32
         and selected.device == qkv.device
-        and max(batch, tokens) < 2**30
+        and tokens < 2**30
         and batch <= 256
     ):
         return None
-    lens = lengths.tolist()
-    prefix_host = prefixes.tolist()
-    if any(x <= 0 for x in lens):
-        raise ValueError("qwen4_exp incremental prefill input lengths must be positive")
-    if any(x < 0 for x in prefix_host):
-        raise ValueError("qwen4_exp incremental prefill prefixes must be non-negative")
-    if sum(lens) != tokens:
+    table = self.attn_inputs.kv_cache_kernel_block_id_device
+    receipt = matching_model_prefill_geometry(
+        self, cache.kv_cache_base, table, prefixes, lengths, qkv.device
+    )
+    if receipt is None:
+        lens = lengths.tolist()
+        prefix_host = prefixes.tolist()
+        if any(x <= 0 for x in lens):
+            raise ValueError(
+                "qwen4_exp incremental prefill input lengths must be positive"
+            )
+        if any(x < 0 for x in prefix_host):
+            raise ValueError(
+                "qwen4_exp incremental prefill prefixes must be non-negative"
+            )
+        token_count = sum(lens)
+        max_end = max((p + s for p, s in zip(prefix_host, lens)), default=0)
+    else:
+        lens, prefix_host, token_count, max_end = receipt.host_geometry
+    if token_count != tokens:
         raise ValueError(
             "qwen4_exp incremental prefill cu_seqlens do not partition qkv"
         )
     # Keep int32 visible positions and device lengths inside their supported range.
-    if any(p + s >= 2**31 for p, s in zip(prefix_host, lens)):
+    if max_end >= 2**31:
         raise ValueError("qwen4_exp incremental prefill visible KV exceeds int32 range")
-    ld = lengths.to(device=qkv.device, dtype=torch.int32, non_blocking=True)
-    pd = prefixes.to(device=qkv.device, dtype=torch.int32, non_blocking=True)
-    table = self.attn_inputs.kv_cache_kernel_block_id_device
-    page_size, cache_blocks = _validate_main_cache_layout(
-        self, cache.kv_cache_base, table, batch, qkv.device
-    )
+    if receipt is None:
+        page_size, cache_blocks = _validate_main_cache_layout(
+            self, cache.kv_cache_base, table, batch, qkv.device
+        )
+        ld = lengths.to(device=qkv.device, dtype=torch.int32, non_blocking=True)
+        pd = prefixes.to(device=qkv.device, dtype=torch.int32, non_blocking=True)
+    else:
+        page_size, cache_blocks = receipt.page_size, int(cache.kv_cache_base.shape[0])
+        ld, pd = receipt.device_lengths
     visible = validate_prefill_inputs(
         selected,
         cu,
@@ -477,6 +498,7 @@ def _try_prepare_host_incremental_prefill(
         page_size,
         cache_blocks,
         bool(self.attn_inputs.is_s_padded),
+        check_pages=receipt is None,
     )
     requests = (
         [
@@ -497,4 +519,5 @@ def _try_prepare_host_incremental_prefill(
         pd,
         cu,
         partition_validated=True,
+        visible_lengths=visible,
     )

@@ -549,7 +549,10 @@ class PLETransactionCoordinator:
         # synchronize observes their failures without draining unrelated
         # streams (async bookkeeping) the way a device-wide sync does.
         if resolution is not None:
-            resolution.verify()
+            if not resolution.verify():
+                # Every boundary write aliases its own final destination. The
+                # final values and undo already cover both physical pools.
+                prepared_writes[0].boundary_slots.clear()
         else:
             self._synchronize_ple_transaction(transaction)
         owner.prepared_writes = prepared_writes

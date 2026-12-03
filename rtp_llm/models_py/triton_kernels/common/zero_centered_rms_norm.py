@@ -258,7 +258,10 @@ def try_prefill_qk_rmsnorm_(qkv, q_gamma, k_gamma, q_heads, kv_heads, head_dim, 
         and qkv.dtype == torch.bfloat16
         and qkv.ndim == 2
         and qkv.is_contiguous()
-        and 33 <= qkv.shape[0] <= 32768
+        and (
+            33 <= qkv.shape[0] <= 32768
+            or (32768 < qkv.shape[0] <= 49152 and q_heads == 12)
+        )
         and (q_heads, kv_heads, head_dim) in ((3, 1, 256), (6, 1, 256), (12, 1, 256))
         and qkv.shape[1] == (q_heads + 2 * kv_heads) * 256
         and q_gamma.shape == k_gamma.shape == (256,)

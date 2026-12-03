@@ -29,6 +29,42 @@ import triton.language as tl
 _BLOCK_N = 64
 
 
+@triton.jit
+def _score_tile(
+    q,
+    weights,
+    pool,
+    table,
+    output,
+    rn,
+    length,
+    max_ctx_len,
+    max_blocks,
+    pool_blocks,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    PAGE: tl.constexpr,
+    BN: tl.constexpr,
+):
+    d = tl.arange(0, D)
+    logical = rn // PAGE
+    in_context = (rn < max_ctx_len) & (rn < length) & (logical < max_blocks)
+    physical = tl.load(table + logical, mask=in_context, other=0)
+    valid = in_context & (physical > 0) & (physical < pool_blocks)
+    slot = physical.to(tl.int64) * PAGE + rn % PAGE
+    keys = tl.load(
+        pool + slot[:, None] * D + d[None, :], mask=valid[:, None], other=0.0
+    ).to(tl.float32)
+
+    acc = tl.zeros((BN,), dtype=tl.float32)
+    for h in tl.static_range(H):
+        query = tl.load(q + h * D + d).to(tl.float32)
+        weight = tl.load(weights + h)
+        dot = tl.sum(query[None, :] * keys, axis=1)
+        acc += tl.where(valid, tl.maximum(dot, 0.0) * weight, 0.0)
+    tl.store(output + rn, tl.where(valid, acc, -float("inf")), mask=rn < max_ctx_len)
+
+
 @triton.jit(do_not_specialize=["max_ctx_len", "max_blocks", "pool_blocks", "next_n"])
 def _qsa_paged_score_kernel(
     q_ptr,
@@ -46,66 +82,63 @@ def _qsa_paged_score_kernel(
     D: tl.constexpr,
     block_size: tl.constexpr,
     BN: tl.constexpr,
+    BOUNDED_GRID: tl.constexpr = False,
 ):
-    rd = tl.arange(0, D)
     row = tl.program_id(0).to(tl.int64)
-    blk = tl.program_id(1)
-    batch_idx = row // next_n
-
-    rn = blk * BN + tl.arange(0, BN)
-    n_mask = rn < max_ctx_len
-
-    T = tl.load(ctx_ptr + row)
-    if blk * BN >= T:
-        tl.store(out_ptr + row * max_ctx_len + rn, float("-inf"), mask=n_mask)
-        return
-    in_context = n_mask & (rn < T)
-
-    bi = rn // block_size
-    ei = rn % block_size
-    in_block_table = bi < max_blocks
-    physical_bt = tl.load(
-        bt_ptr + batch_idx * max_blocks + bi,
-        mask=in_context & in_block_table,
-        other=0,
-    )
-    # Block zero (and negative IDs) are allocation sentinels.  The upper bound
-    # is checked again in the kernel even though the wrapper validates it, so a
-    # bad table can never turn into an out-of-bounds pool read.
-    has_block = (
-        in_context & in_block_table & (physical_bt > 0) & (physical_bt < pool_blocks)
-    )
-    slot = physical_bt.to(tl.int64) * block_size + ei
-
-    k = (
-        tl.load(
-            pool_ptr + slot[:, None] * D + rd[None, :],
-            mask=has_block[:, None],
-            other=0.0,
+    cta = tl.program_id(1)
+    q = q_ptr + row * stride_q_row
+    weights = w_ptr + row * H
+    table = bt_ptr + (row // next_n) * max_blocks
+    output = out_ptr + row * max_ctx_len
+    length = tl.load(ctx_ptr + row)
+    if BOUNDED_GRID:
+        # SGLang QSA decode (6bcf1e5f): split the visible groups across a
+        # fixed number of CTAs per row, independent of graph capacity.
+        step = tl.num_programs(1)
+        live = tl.minimum(tl.maximum(length, 0), max_ctx_len).to(tl.int64)
+        live_tiles = tl.cdiv(live, BN)
+        for tile in range(cta, live_tiles, step):
+            rn = tile * BN + tl.arange(0, BN)
+            _score_tile(
+                q,
+                weights,
+                pool_ptr,
+                table,
+                output,
+                rn,
+                length,
+                max_ctx_len,
+                max_blocks,
+                pool_blocks,
+                H,
+                D,
+                block_size,
+                BN,
+            )
+        # Native TopK consumes the full row. Fill the remaining suffix in wide
+        # stores, disjoint from the partially visible last scoring tile.
+        tail = tl.minimum(live_tiles * BN, max_ctx_len)
+        for tile in range(cta, tl.cdiv(max_ctx_len - tail, 1024), step):
+            rn = tail + tile * 1024 + tl.arange(0, 1024)
+            tl.store(output + rn, -float("inf"), mask=rn < max_ctx_len)
+    else:
+        rn = cta * BN + tl.arange(0, BN)
+        _score_tile(
+            q,
+            weights,
+            pool_ptr,
+            table,
+            output,
+            rn,
+            length,
+            max_ctx_len,
+            max_blocks,
+            pool_blocks,
+            H,
+            D,
+            block_size,
+            BN,
         )
-        .to(tl.bfloat16)
-        .to(tl.float32)
-    )
-    acc = tl.zeros((BN,), dtype=tl.float32)
-    for h in tl.static_range(H):
-        qh = (
-            tl.load(q_ptr + row * stride_q_row + h * D + rd)
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
-        w_h = tl.load(w_ptr + row * H + h)
-        dot = tl.sum(qh[None, :] * k, axis=1)
-        # The model contract is ``weight * relu(dot)``.  Applying ReLU after
-        # the multiply happens to agree for the released positive dequant
-        # weights, but changes the public helper's semantics for negative
-        # weights and can turn a negative contribution into zero.
-        acc += tl.where(has_block, tl.maximum(dot, 0.0) * w_h, 0.0)
-
-    tl.store(
-        out_ptr + row * max_ctx_len + rn,
-        tl.where(has_block, acc, float("-inf")),
-        mask=n_mask,
-    )
 
 
 def qsa_paged_indexer_score(
@@ -222,7 +255,17 @@ def qsa_paged_indexer_score(
 
     logits = torch.empty((M, max_ctx_len), device=q_bf16.device, dtype=torch.float32)
     # The flattened (batch, token) rows are contiguous, each with H * D values.
-    grid = (M, triton.cdiv(max_ctx_len, block_n))
+    tiles = triton.cdiv(max_ctx_len, block_n)
+    bounded = (
+        max_ctx_len > 16384
+        and next_n < 16
+        and (H, D, block_n) == (4, 128, _BLOCK_N)
+        and torch.version.hip is None
+    )
+    if bounded:
+        sms = torch.cuda.get_device_properties(q_bf16.device).multi_processor_count
+        tiles = min(tiles, triton.cdiv(4 * sms, M))
+    grid = (M, tiles)
     _qsa_paged_score_kernel[grid](
         q_bf16,
         weight,
@@ -239,5 +282,6 @@ def qsa_paged_indexer_score(
         D=D,
         block_size=block_size,
         BN=block_n,
+        BOUNDED_GRID=bounded,
     )
     return logits

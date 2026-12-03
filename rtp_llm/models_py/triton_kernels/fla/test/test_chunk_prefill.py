@@ -9,6 +9,9 @@ import torch.nn.functional as F
 from einops import rearrange, repeat
 
 from rtp_llm.models_py.triton_kernels.fla.chunk import chunk_gated_delta_rule
+from rtp_llm.models_py.triton_kernels.fla.chunk_delta_h import (
+    chunk_gated_delta_rule_fwd_h,
+)
 from rtp_llm.models_py.triton_kernels.fla.utils import assert_close, device
 
 logging.basicConfig(
@@ -217,7 +220,28 @@ def test_chunk_varlen(
     assert_close("ht", ref_ht, tri_ht.transpose(-1, -2), 0.005)
 
 
+def test_recurrence_reuses_private_u():
+    torch.manual_seed(421)
+    dtype = torch.bfloat16
+    cu_seqlens = torch.tensor([0, 9, 74, 141], dtype=torch.int32, device=device)
+    k = torch.randn(1, 141, 2, 128, dtype=dtype, device=device) * 0.1
+    w = torch.randn(1, 141, 6, 128, dtype=dtype, device=device) * 0.1
+    u = torch.randn(1, 141, 6, 96, dtype=dtype, device=device)
+    initial = torch.randn(3, 6, 96, 128, device=device)
+    scratch = u.clone()
+    args = dict(initial_state=initial, output_final_state=True, cu_seqlens=cu_seqlens)
+    expected = chunk_gated_delta_rule_fwd_h(k, w, u, **args)
+    assert expected[1].data_ptr() != u.data_ptr()
+    torch.testing.assert_close(u, scratch, rtol=0, atol=0)
+    actual = chunk_gated_delta_rule_fwd_h(k, w, scratch, reuse_u=True, **args)
+    assert actual[1].data_ptr() == scratch.data_ptr()
+    for before, after in zip(expected, actual):
+        torch.testing.assert_close(before, after, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
+    if torch.version.hip is None:
+        test_recurrence_reuses_private_u()
     test_params = [
         # (H, D, mask_p, cu_seqlens, dtype, state_dtype)
         (4, 64, 0, [0, 15], torch.bfloat16),

@@ -27,6 +27,7 @@ def is_supported(
     kv_tokens_per_block: int,
     state_tokens_per_block: int,
     ratio: int,
+    allow_strided_rows: bool = False,
 ) -> bool:
     if not raw_keys.is_cuda or torch.version.hip is not None:
         return False
@@ -34,8 +35,6 @@ def is_supported(
     device = raw_keys.device
     tensors = (
         positions,
-        rope_cos,
-        rope_sin,
         gamma,
         kv_pool,
         kv_table,
@@ -48,6 +47,11 @@ def is_supported(
         and raw_keys.dtype == torch.bfloat16
         and raw_keys.stride(1) == 1
         and raw_keys.stride(0) >= 128
+        and rope_cos.device == rope_sin.device == device
+        and (
+            allow_strided_rows
+            or (rope_cos.is_contiguous() and rope_sin.is_contiguous())
+        )
         and all(t.device == device and t.is_contiguous() for t in tensors)
         and positions.shape == (batch,)
         and positions.dtype == torch.int32
@@ -280,8 +284,8 @@ def write_target_window_with_undo_(
     if not is_supported(
         raw_keys[:batch],
         prefixes,
-        rope_cos[:batch].contiguous(),
-        rope_sin[:batch].contiguous(),
+        rope_cos[:batch],
+        rope_sin[:batch],
         gamma,
         kv_pool,
         kv_table,
@@ -290,6 +294,7 @@ def write_target_window_with_undo_(
         kv_tokens_per_block=128,
         state_tokens_per_block=128,
         ratio=4,
+        allow_strided_rows=True,
     ):
         raise ValueError("unsupported Qwen4 QSA target writer layout")
 
@@ -417,8 +422,8 @@ def write_draft_window_with_undo_(
     if not is_supported(
         raw_keys[:batch],
         prefixes,
-        rope_cos[:batch].contiguous(),
-        rope_sin[:batch].contiguous(),
+        rope_cos[:batch],
+        rope_sin[:batch],
         gamma,
         kv_pool,
         kv_table,
@@ -427,6 +432,7 @@ def write_draft_window_with_undo_(
         kv_tokens_per_block=128,
         state_tokens_per_block=128,
         ratio=4,
+        allow_strided_rows=True,
     ):
         raise ValueError("unsupported Qwen4 QSA draft writer layout")
 

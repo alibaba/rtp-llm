@@ -27,6 +27,7 @@ from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer import (
 )
 
 from .step_metadata import (
+    cached_indexer_padding,
     cached_query_geometry,
     cached_step_value,
     cached_text_rope,
@@ -50,6 +51,7 @@ def select_decode_tokens(
     compression group, to the compressed KV pool).  The same projected q is
     then rotated and scored against every visible compressed entry.
     """
+    self.require_idle_side_cache()
     graph_decode = bool(self.main_inputs.is_cuda_graph)
     checks = self.take_prewrite_checks()
     input_lengths = self._validate_mode_and_metadata(
@@ -366,8 +368,6 @@ def select_decode_tokens(
             "qwen4_exp QSA Graph decode requires the fixed-shape Triton writer"
         )
     if fused_writer:
-        if self._side_cache_undo is not None:
-            raise RuntimeError("qwen4_exp QSA side-cache transaction is already active")
         undo = write_decode_key_with_undo_(
             raw_keys,
             sequence_lengths,
@@ -380,11 +380,11 @@ def select_decode_tokens(
             state_table,
             norm_eps=float(indexer.norm_eps),
         )
-        object.__setattr__(self, "_side_cache_undo", undo)
+        self._side_cache_undo = undo
     else:
         raw_keys = raw_keys.contiguous()
         cu_seqlens = torch.arange(batch_size + 1, dtype=torch.int32, device=q.device)
-        self._write_indexer_cache_transactional(
+        self._write_indexer_cache_with_undo(
             raw_keys,
             cu_seqlens,
             sequence_lengths.to(torch.int64),
@@ -399,6 +399,7 @@ def select_decode_tokens(
             kv_tokens_per_block=kv_tokens_per_block,
             state_tokens_per_block=int(self.indexer_state_cache.seq_size_per_block),
             norm_eps=float(indexer.norm_eps),
+            collect_stats=False,
             rope_is_token_aligned=True,
         )
 

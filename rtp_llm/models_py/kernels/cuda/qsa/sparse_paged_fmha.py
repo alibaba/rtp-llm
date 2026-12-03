@@ -118,6 +118,136 @@ def main_kv_scale_view(cache, scale, *, kv_heads, page_size):
 
 
 @triton.jit
+def _sparse_paged_online_split_kernel(
+    q_ptr,
+    cache_ptr,
+    cache_scale_ptr,
+    block_table_ptr,
+    kv_lens_ptr,
+    selected_ptr,
+    partial_ptr,
+    stride_q_b,
+    stride_q_h,
+    stride_q_s,
+    stride_cache_page,
+    stride_cache_kv,
+    stride_cache_h,
+    stride_cache_token,
+    stride_scale_page,
+    stride_scale_kv,
+    stride_scale_h,
+    stride_scale_token,
+    stride_bt_b,
+    stride_bt_block,
+    stride_len_b,
+    stride_len_s,
+    stride_sel_b,
+    stride_sel_s,
+    selected_width,
+    max_blocks,
+    cache_blocks,
+    HAS_COUNT: tl.constexpr,
+    FP8_CACHE: tl.constexpr,
+    H_Q: tl.constexpr,
+    H_KV: tl.constexpr,
+    QUERY_LEN: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    D: tl.constexpr,
+    SCALE: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    BLOCKS_PER_SPLIT: tl.constexpr,
+):
+    batch = tl.program_id(1).to(tl.int64)
+    head = tl.program_id(2)
+    query = tl.program_id(0).to(tl.int64) // NUM_SPLITS
+    split = tl.program_id(0) % NUM_SPLITS
+    kv_head = head // (H_Q // H_KV)
+    rd = tl.arange(0, D)
+    q = tl.load(
+        q_ptr
+        + batch * stride_q_b
+        + head.to(tl.int64) * stride_q_h
+        + query * stride_q_s
+        + rd
+    ).to(tl.float32)
+    row = selected_ptr + batch * stride_sel_b + query * stride_sel_s
+    kv_len = tl.load(kv_lens_ptr + batch * stride_len_b + query * stride_len_s)
+    maximum = tl.full((), float("-inf"), tl.float32)
+    normalizer = tl.zeros((), tl.float32)
+    acc = tl.zeros((D,), tl.float32)
+    count = (
+        tl.minimum(tl.maximum(tl.load(row + selected_width), 0), selected_width)
+        if HAS_COUNT
+        else selected_width
+    )
+    limit = tl.maximum(
+        0,
+        tl.minimum(
+            BLOCKS_PER_SPLIT, tl.cdiv(count - split * BLOCK_K, NUM_SPLITS * BLOCK_K)
+        ),
+    )
+    for block in range(limit):
+        # Interleave chunks so a short valid prefix is not concentrated in
+        # one partition when the selected tensor has a fixed wide capacity.
+        offset = (block * NUM_SPLITS + split) * BLOCK_K + tl.arange(0, BLOCK_K)
+        index = tl.load(row + offset, mask=offset < count, other=-1)
+        logical = index // PAGE_SIZE
+        candidate = (offset < count) & (index >= 0) & (index < kv_len)
+        physical = tl.load(
+            block_table_ptr + batch * stride_bt_b + logical * stride_bt_block,
+            mask=candidate & (logical < max_blocks),
+            other=0,
+        ).to(tl.int64)
+        valid = (
+            candidate
+            & (logical < max_blocks)
+            & (physical > 0)
+            & (physical < cache_blocks)
+        )
+        key_ptr = (
+            cache_ptr
+            + physical[:, None] * stride_cache_page
+            + kv_head * stride_cache_h
+            + (index % PAGE_SIZE)[:, None] * stride_cache_token
+            + rd[None, :]
+        )
+        key = tl.load(key_ptr, mask=valid[:, None], other=0.0).to(tl.float32)
+        if FP8_CACHE:
+            scale_ptr = (
+                cache_scale_ptr
+                + physical * stride_scale_page
+                + kv_head * stride_scale_h
+                + (index % PAGE_SIZE) * stride_scale_token
+            )
+            key *= tl.load(scale_ptr, mask=valid, other=1.0)[:, None]
+        score = tl.sum(q[None, :] * key, axis=1) * SCALE
+        score = tl.where(valid, score, float("-inf"))
+        next_max = tl.maximum(maximum, tl.max(score, axis=0))
+        alpha = tl.where(next_max == float("-inf"), 0.0, tl.exp(maximum - next_max))
+        weights = tl.where(valid, tl.exp(score - next_max), 0.0)
+        value = tl.load(key_ptr + stride_cache_kv, mask=valid[:, None], other=0.0).to(
+            tl.float32
+        )
+        if FP8_CACHE:
+            value *= tl.load(scale_ptr + stride_scale_kv, mask=valid, other=1.0)[
+                :, None
+            ]
+        acc = acc * alpha + tl.sum(weights[:, None] * value, axis=0)
+        normalizer = normalizer * alpha + tl.sum(weights)
+        maximum = next_max
+    output_row = (batch * H_Q + head) * QUERY_LEN + query
+    if NUM_SPLITS == 1:
+        out = tl.where(normalizer > 0, acc / normalizer, 0.0)
+        tl.store(partial_ptr + output_row * D + rd, out.to(q_ptr.dtype.element_ty))
+    else:
+        base = partial_ptr + (output_row * NUM_SPLITS + split) * (D + 2)
+        tl.store(base + rd, acc)
+        tl.store(base + D, maximum)
+        tl.store(base + D + 1, normalizer)
+
+
+@triton.jit
 def _merge_sparse_paged_splits_kernel(
     partial_ptr,
     out_ptr,
@@ -243,6 +373,21 @@ def finish_sa4_long_decode(
         GATE_ROW_STRIDE=(
             gate.stride(0) if gate is not None and not gate.is_contiguous() else 0
         ),
+    )
+
+
+def supports_chunk_paged_gqa(q, kv_heads, selected_width):
+    _, heads, queries, dim = q.shape
+    return (
+        queries >= 16
+        and dim == 256
+        and kv_heads in (1, 2)
+        and heads % kv_heads == 0
+        and heads // kv_heads in (3, 6, 12)
+        and selected_width == 2051
+        and torch.version.hip is None
+        and q.is_cuda
+        and torch.cuda.get_device_capability(q.device) == (12, 0)
     )
 
 
@@ -436,30 +581,22 @@ def sparse_paged_gqa_attn(
             cache_blocks=cache_blocks,
         )
 
-    q = q.contiguous()
+    # The split and chunk kernels address B, H and S with their actual strides.
+    if q.stride(-1) != 1:
+        q = q.contiguous()
     block_table = block_table.contiguous()
     kv_lens = kv_lens.contiguous()
     selected = selected.contiguous()
-    output = torch.empty_like(q)
     if batch == 0 or query_len == 0:
-        return output
+        return q.new_empty(q.shape)
 
     selected_width = int(selected.shape[2]) - int(selected_has_count)
     if selected_width == 0:
-        output.zero_()
+        output = q.new_zeros(q.shape)
         if output_gate is not None:
             output = output * torch.sigmoid(output_gate.transpose(1, 2))
         return output
-    if (
-        query_len >= 16
-        and head_dim == 256
-        and kv_heads in (1, 2)
-        and q_heads % kv_heads == 0
-        and q_heads // kv_heads in (3, 6, 12)
-        and selected_width == 2051
-        and torch.version.hip is None
-        and _supports_tensor_core_arch(torch.cuda.get_device_capability(q.device))
-    ):
+    if supports_chunk_paged_gqa(q, kv_heads, selected_width):
         from rtp_llm.models_py.kernels.cuda.qsa.chunk_paged_gqa import chunk_paged_gqa
 
         return chunk_paged_gqa(
@@ -492,6 +629,11 @@ def sparse_paged_gqa_attn(
     if tuned_splits is not None:
         splits = tuned_splits
 
+    if output_gate is not None and splits > 1:
+        output = q.new_empty((batch, query_len, q_heads, head_dim)).transpose(1, 2)
+    else:
+        # Generic split/merge writes flat head-major rows, even for strided Q.
+        output = q.new_empty(q.shape)
     partial = (
         torch.empty(
             (batch, q_heads, query_len, splits, head_dim + 2),

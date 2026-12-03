@@ -19,7 +19,7 @@ class MediumHCConsumerTest(unittest.TestCase):
         w = (torch.randn(10240, 320, device="cuda") * 0.1).to(torch.float8_e4m3fn)
         sw = torch.tensor([0.119713], device="cuda")
         quant_module = "rtp_llm.models_py.triton_kernels.common.fp8_small_quant"
-        for rows in (8, 12, 16, 20, 24, 28, 32):
+        for rows in (8, 12, 16, 20, 24, 28, 32, 64):
             x = torch.randn(rows, 320, device="cuda", dtype=torch.bfloat16)
             norm = torch.randn(rows, 10240, device="cuda", dtype=torch.bfloat16)
             for kind in ("random", "zero", "subnormal", "nonfinite"):
@@ -40,7 +40,7 @@ class MediumHCConsumerTest(unittest.TestCase):
 
     def test_up_consumer_non_power_of_two_scales(self):
         torch.manual_seed(28173)
-        for rows in (8, 16, 20, 24, 28, 32):
+        for rows in (8, 16, 20, 24, 28, 32, 64):
             for magnitude, scale in ((0.01, 0.013475), (1.0, 0.119713), (10.0, 0.2719)):
                 with self.subTest(rows=rows, magnitude=magnitude, scale=scale):
                     x = (

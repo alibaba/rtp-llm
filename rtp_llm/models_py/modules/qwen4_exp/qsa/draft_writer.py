@@ -23,6 +23,8 @@ def try_write_draft_window(
         and 1 <= prefixes.numel() <= 16
         and raw.stride(1) == 1
         and raw.stride(0) >= 128
+        and cos.is_contiguous()
+        and sin.is_contiguous()
     ):
         return None
     batch = prefixes.numel()

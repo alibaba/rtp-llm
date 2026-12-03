@@ -11,6 +11,7 @@ from functools import lru_cache
 import torch
 
 from rtp_llm.models_py.model_desc.generic_moe import GenericMoeLayer
+from rtp_llm.models_py.modules.base.common.fp8_linear import project_fp8_pair
 from rtp_llm.models_py.modules.qwen4_exp.dense_mlp import Qwen4DenseMLP
 
 
@@ -130,6 +131,34 @@ class Qwen4MoeLayer(GenericMoeLayer):
             and hidden_states.shape[1] == 2560
             and hidden_states.is_contiguous()
         ):
+            shared = self.shared_expert
+            # Routing and the shared gate/up projection see the same unsharded
+            # tokens. Keep their two weight scales and GEMMs independent.
+            if (
+                stream is None
+                and type(shared) is Qwen4DenseMLP
+                and shared.is_gated
+                and not shared._forward_pre_hooks
+                and not shared._forward_hooks
+                and "forward" not in shared.__dict__
+                and hidden_states.is_cuda
+                and hidden_states.ndim == 2
+                and hidden_states.shape[0] > 0
+                and hidden_states.shape[1] == 2560
+                and torch.version.hip is None
+                and torch.cuda.get_device_capability(hidden_states.device) == (12, 0)
+            ):
+                pair = project_fp8_pair(
+                    hidden_states, getattr(self, "gate", None), shared.up_proj
+                )
+                if pair is not None:
+                    router_logits, gate_up = pair
+                    experts = self._forward_routed(
+                        hidden_states, router_logits=router_logits
+                    )
+                    return self._add_shared_expert(
+                        hidden_states, experts, shared_gate_up=gate_up
+                    )
             return super().forward(hidden_states)
 
         main = torch.cuda.current_stream(hidden_states.device)

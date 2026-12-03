@@ -49,9 +49,11 @@ def _expand_tokens(
         finite = (value == value) & (tl.abs(value) != float("inf"))
     else:
         finite = value > float("-inf")
-    token = tl.where((index < K) & finite, block * 4 + slot % 4, -1)
     length = tl.load(lengths + row * LENGTH_STRIDE).to(tl.int64)
     complete = (length - tl.where(length < 0, 3, 0)) // 4
+    token = tl.where(
+        (index < K) & finite & (block < complete), block * 4 + slot % 4, -1
+    )
     tail_offset = slot - 2048
     tail = tl.where(tail_offset < length - complete * 4, complete * 4 + tail_offset, -1)
     token = tl.where(slot >= 2048, tail, token)
@@ -151,7 +153,11 @@ def try_select_qsa_tokens(
         and scores.dtype == torch.float32
         and scores.ndim == 2
         and 0 < scores.shape[0] <= 32768
-        and 0 < scores.shape[1] <= 16384
+        and scores.shape[1] > 0
+        # The 16K limit applies to the single-tile mask kernel. Wide paged
+        # logits are already masked, so native TopK can feed the same fused
+        # token expansion at any graph width.
+        and (scores.shape[1] <= 16384 or (scores_are_masked and scores.is_contiguous()))
         and scores.stride(0) > 0
         and scores.stride(1) > 0
         and lengths.shape == (scores.shape[0],)

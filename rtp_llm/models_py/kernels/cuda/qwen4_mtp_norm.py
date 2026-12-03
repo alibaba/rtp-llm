@@ -1,4 +1,4 @@
-"""Pinned CUDA mean order for the Qwen4 MTP input RMSNorms."""
+"""Pre-projection MTP RMSNorm with FP32 gains and the native CUDA mean order."""
 
 import math
 
@@ -18,8 +18,6 @@ def _mtp_embedding_rms_norm(
     L: tl.constexpr,
     EPS: tl.constexpr,
     WRITE_VARIANCE: tl.constexpr = False,
-    WIDTH: tl.constexpr = 2560,
-    TORCH_BLOCK_X: tl.constexpr = 0,
 ):
     row = tl.program_id(0)
     lane = tl.arange(0, L)
@@ -27,46 +25,31 @@ def _mtp_embedding_rms_norm(
     b = tl.full((L,), 0, tl.float32)
     c = tl.full((L,), 0, tl.float32)
     d = tl.full((L,), 0, tl.float32)
-    for block in tl.static_range(triton.cdiv(WIDTH, L * 4)):
+    for block in tl.static_range(triton.cdiv(2560, L * 4)):
         col = block * L * 4 + lane * 4
-        x0 = tl.load(X + row * WIDTH + col, col < WIDTH, other=0.0).to(tl.float32)
-        x1 = tl.load(X + row * WIDTH + col + 1, col + 1 < WIDTH, other=0.0).to(
-            tl.float32
-        )
-        x2 = tl.load(X + row * WIDTH + col + 2, col + 2 < WIDTH, other=0.0).to(
-            tl.float32
-        )
-        x3 = tl.load(X + row * WIDTH + col + 3, col + 3 < WIDTH, other=0.0).to(
-            tl.float32
-        )
+        x0 = tl.load(X + row * 2560 + col, col < 2560, other=0.0).to(tl.float32)
+        x1 = tl.load(X + row * 2560 + col + 1, col + 1 < 2560, other=0.0).to(tl.float32)
+        x2 = tl.load(X + row * 2560 + col + 2, col + 2 < 2560, other=0.0).to(tl.float32)
+        x3 = tl.load(X + row * 2560 + col + 3, col + 3 < 2560, other=0.0).to(tl.float32)
         a += x0 * x0
         b += x1 * x1
         c += x2 * x2
         d += x3 * x3
     sums = ((a + b) + c) + d
-    if 0 < TORCH_BLOCK_X and L > TORCH_BLOCK_X:
-        sums = sums.reshape(L // TORCH_BLOCK_X, TORCH_BLOCK_X)
-        if TORCH_BLOCK_X > 32:
-            sums = tl.sum(sums.reshape(L // TORCH_BLOCK_X, TORCH_BLOCK_X // 32, 32), 1)
-        total = tl.sum(tl.sum(sums, 1), 0)
-    else:
-        if L > 32:
-            sums = tl.sum(sums.reshape(L // 32, 32), 0)
-        total = tl.sum(sums, 0)
-    variance = total * (1.0 / WIDTH)
+    if L > 32:
+        sums = tl.sum(sums.reshape(L // 32, 32), 0)
+    variance = tl.sum(sums, 0) * (1.0 / 2560.0)
     if WRITE_VARIANCE:
         tl.store(V + row, variance)
     inverse = tl.rsqrt(variance + EPS)
-    columns = tl.arange(0, triton.next_power_of_2(WIDTH))
-    values = tl.load(X + row * WIDTH + columns, columns < WIDTH, other=0.0).to(
-        tl.float32
-    )
-    gain = 1.0 + tl.load(G + columns, columns < WIDTH, other=0.0).to(tl.float32)
-    tl.store(Y + row * WIDTH + columns, (values * inverse) * gain, columns < WIDTH)
+    columns = tl.arange(0, 4096)
+    values = tl.load(X + row * 2560 + columns, columns < 2560, other=0.0).to(tl.float32)
+    gain = 1.0 + tl.load(G + columns, columns < 2560, other=0.0).to(tl.float32)
+    tl.store(Y + row * 2560 + columns, (values * inverse) * gain, columns < 2560)
 
 
-def _try_mtp_rms_norm(x, gamma, eps, width, max_rows):
-    if not (
+def _supports_mtp_norm(x, gamma, eps, width, max_rows):
+    return (
         x.is_cuda
         and torch.version.hip is None
         and torch.version.git_version == _TORCH_GIT
@@ -85,14 +68,16 @@ def _try_mtp_rms_norm(x, gamma, eps, width, max_rows):
         and math.isfinite(eps)
         and eps >= 0
         and torch.cuda.get_device_capability(x.device) == (12, 0)
-    ):
+    )
+
+
+def try_mtp_embedding_rms_norm(x, gamma, eps):
+    if not _supports_mtp_norm(x, gamma, eps, 2560, 32768):
         return None
     rows = x.shape[0]
     # CUDA uses four input elements per lane and up to 512 threads. Output
     # rows select its x/y block dimensions; preserve that reduction order.
-    block_x = max(32, 512 // (1 << (rows.bit_length() - 1)))
-    # Torch splits the wider reduction across block.y after reducing block.x.
-    lanes = 512 if width == 10240 else block_x
+    lanes = max(32, 512 // (1 << (rows.bit_length() - 1)))
     output = torch.empty_like(x)
     _mtp_embedding_rms_norm[(rows,)](
         x,
@@ -101,17 +86,41 @@ def _try_mtp_rms_norm(x, gamma, eps, width, max_rows):
         output,
         L=lanes,
         EPS=eps,
-        WIDTH=width,
-        TORCH_BLOCK_X=block_x,
-        num_warps=8 if width == 10240 else 4,
+        num_warps=4,
         enable_fp_fusion=False,
     )
     return output
 
 
-def try_mtp_embedding_rms_norm(x, gamma, eps):
-    return _try_mtp_rms_norm(x, gamma, eps, width=2560, max_rows=32768)
+@triton.jit
+def _mtp_hidden_square(X, Squares, BLOCK: tl.constexpr):
+    offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(X + offset).to(tl.float32)
+    tl.store(Squares + offset, x * x)
+
+
+@triton.jit
+def _mtp_hidden_apply(X, Variance, Gamma, Y, EPS: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    offset = row * 10240 + col
+    x = tl.load(X + offset).to(tl.float32)
+    gain = 1.0 + tl.load(Gamma + col).to(tl.float32)
+    inverse = tl.rsqrt(tl.load(Variance + row) + EPS)
+    tl.store(Y + offset, (x * inverse) * gain)
 
 
 def try_mtp_hidden_rms_norm(x, gamma, eps):
-    return _try_mtp_rms_norm(x, gamma, eps, width=10240, max_rows=64)
+    if not _supports_mtp_norm(x, gamma, eps, 10240, 64):
+        return None
+    # Keep the native reduction tree for the full HC width. Both tokenwise
+    # elementwise passes use contiguous tiles; 512 divides each 10240-wide row.
+    block = 512
+    squares = torch.empty_like(x, dtype=torch.float32)
+    _mtp_hidden_square[(x.numel() // block,)](x, squares, BLOCK=block)
+    variance = squares.mean(dim=-1)
+    output = torch.empty_like(x)
+    _mtp_hidden_apply[(x.shape[0], x.shape[1] // block)](
+        x, variance, gamma, output, EPS=eps, BLOCK=block, enable_fp_fusion=False
+    )
+    return output

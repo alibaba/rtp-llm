@@ -74,6 +74,49 @@ def fused_mix_reduce(
     return result
 
 
+def try_large_bf16_up_mix(mix, weight, normed, branches):
+    """Bound the BF16 projection temporary for large SM120 prefill batches."""
+    if not (
+        mix.dim() == 2
+        and 32768 < mix.shape[0] <= 49152
+        and mix.shape[1] == 320
+        and weight.shape == (10240, 320)
+        and normed.shape == (mix.shape[0], 10240)
+        and branches == 4
+        and mix.is_cuda
+        and torch.version.hip is None
+        and all(
+            t.dtype == torch.bfloat16
+            and t.device == mix.device
+            and t.is_contiguous()
+            and not t.requires_grad
+            for t in (mix, weight, normed)
+        )
+        and torch.cuda.get_device_capability(mix.device) == (12, 0)
+    ):
+        return None
+
+    # Each tile has the same K reduction and BF16 logits, sigmoid and product
+    # as the full projection. Its temporary belongs to this invocation and stream.
+    tile_rows = 4096
+    scratch = mix.new_empty((tile_rows, 10240))
+    result = mix.new_empty((mix.shape[0], 2560))
+    for offset in range(0, mix.shape[0], tile_rows):
+        rows = slice(offset, offset + tile_rows)
+        count = min(tile_rows, mix.shape[0] - offset)
+        torch.mm(mix[rows], weight.t(), out=scratch[:count])
+        _mix_reduce_kernel[(count, 20)](
+            scratch,
+            normed[rows],
+            result[rows],
+            HIDDEN=2560,
+            BRANCHES=4,
+            BLOCK=128,
+            num_warps=4,
+        )
+    return result
+
+
 def try_fused_mix_reduce(logits, normed, branches):
     if not is_supported(logits, normed, branches):
         return None

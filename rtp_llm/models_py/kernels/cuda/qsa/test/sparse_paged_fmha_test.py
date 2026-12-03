@@ -459,6 +459,23 @@ class SparsePagedOnlineSplitTest(unittest.TestCase):
                 actual[0, :, 3], torch.zeros_like(actual[0, :, 3])
             )
 
+    def test_strided_query_for_single_and_multiple_splits(self):
+        for width in (5, 257):
+            q, cache, table, lengths, selected = self._inputs(width)
+            batch, heads, queries, dim = q.shape
+            expected = sparse_paged_gqa_attn(
+                q, cache, table, lengths, selected, page_size=32
+            )
+            for inner_stride in (1, 2):
+                packed = q.new_empty((batch, queries, heads + 2, dim * inner_stride))
+                view = packed[:, :, :heads, ::inner_stride].transpose(1, 2)
+                view.copy_(q)
+                actual = sparse_paged_gqa_attn(
+                    view, cache, table, lengths, selected, page_size=32
+                )
+                self.assertTrue(actual.is_contiguous())
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
     def test_wide_selection_and_padded_pool_match_original(self):
         inputs = self._inputs(2051, head_dim=256)
         q, cache, table, lengths, selected = inputs
@@ -559,6 +576,7 @@ class GroupedSparsePagedAttentionTest(unittest.TestCase):
         import rtp_llm.models_py.kernels.cuda.qsa.grouped_sparse_paged_fmha as candidate
 
         q, cache, table, lengths, selected = self.inputs()
+        q = q.transpose(1, 2).contiguous().transpose(1, 2)
         width = cache[0].numel()
         packed = torch.full(
             (cache.shape[0], width + 37),
@@ -575,6 +593,7 @@ class GroupedSparsePagedAttentionTest(unittest.TestCase):
         ) as invoked:
             actual = sparse_paged_gqa_attn(*inputs, page_size=128, kv_head_num=1)
             self.assertEqual(invoked.call_count, 1)
+            self.assertIs(invoked.call_args.args[0], q)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 actual = sparse_paged_gqa_attn(

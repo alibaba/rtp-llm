@@ -44,6 +44,24 @@ class PrefillSiluQuantTest(unittest.TestCase):
                             torch.equal(a.view(torch.uint8), b.view(torch.uint8))
                         )
 
+    def test_tp_shard_and_long_prefix_batches(self):
+        for width in (80, 160, 640):
+            for rows in (4096, 6144, 24576, 32768, 49152):
+                gate_up = torch.randn(
+                    rows, width * 2, device="cuda", dtype=torch.bfloat16
+                )
+                if width == 640 and rows > 16384:
+                    self.assertIsNone(try_silu_mul_quant(gate_up))
+                    continue
+                expected = scaled_fp8_per_tensor_quant(
+                    flashinfer.activation.silu_and_mul(gate_up)
+                )
+                actual = try_silu_mul_quant(gate_up)
+                for a, b in zip(actual, expected):
+                    self.assertTrue(
+                        torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+                    )
+
     def test_unsupported_inputs_and_output_aliases_are_untouched(self):
         good = torch.ones(4093, 640, device="cuda", dtype=torch.bfloat16)
         for x in (
@@ -53,7 +71,7 @@ class PrefillSiluQuantTest(unittest.TestCase):
             good[:, ::2],
             good.clone().requires_grad_(),
             torch.empty(4092, 640, device="cuda", dtype=torch.bfloat16),
-            torch.empty(16385, 640, device="cuda", dtype=torch.bfloat16),
+            torch.empty(49153, 640, device="cuda", dtype=torch.bfloat16),
             torch.empty(4093, 638, device="cuda", dtype=torch.bfloat16),
         ):
             self.assertIsNone(try_silu_mul_quant(x))
